@@ -177,16 +177,20 @@ function chunks(s: string, size: number): string[] {
 // Schema and migrations (GATEWAY-DESIGN §13.2, SEC-91): the tolerant reader. MIGRATIONS[i] holds the steps that take the
 // store from version i to i + 1, and the code version is MIGRATIONS.length. The constructor runs migrateSchema inside
 // one transaction, so a failing step rolls back every statement and write of that open. `schema_meta` holds `version`
-// (the applied version) and, once a contracting migration writes it, `min_reader` (the oldest code version that may
-// still open the store; absent = equal to `version`). The rules:
+// (the applied version) and `min_reader` (the oldest code version that may still open the
+// store; written by migrations, absent = equal to `version`). The rules:
 //   - stored > code: refuse to start (throw) only if min_reader > code; otherwise run nothing and write nothing. Code one
 //     step behind a newer schema can therefore always open the store, and the version is never written downward (a
 //     downward write would make the next roll-forward re-run a migration).
 //   - stored == code: nothing runs and nothing is written.
 //   - stored < code: run the missing migrations in order, then write version = code (never below the stored value).
 //   - A stored version or min_reader that is not a non-negative integer throws 'invalid schema_meta' before any step runs.
-//   - min_reader is never written here. An additive migration leaves it alone; a contracting migration may raise it to
-//     N only if the deploy it would roll back to already runs code version >= N, and only as max(existing, N).
+//   - migrateSchema (the reader) never writes min_reader, and an absent row counts as equal to the stored version. So every
+//     migration that raises the version must record min_reader itself, explicitly (e.g. an INSERT that does nothing on
+//     conflict): at or below the previous code's version when the change is additive and older code can still read the
+//     store (v4: 3), so a one-step rollback still opens it; higher only when older code genuinely cannot read the new
+//     schema. A migration that omits it leaves the row absent, the previous code then refuses the store, and a one-step
+//     rollback locks the owner out (including passkey sign-in).
 // Rules for every migration from v4 on (v1-v3 are frozen as shipped):
 //   - Every statement is re-runnable: CREATE ... IF NOT EXISTS, or a guarded { addColumn } step (SQLite has no
 //     ADD COLUMN IF NOT EXISTS), so a migration that runs twice is harmless.
