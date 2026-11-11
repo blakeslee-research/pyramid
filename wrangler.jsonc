@@ -12,27 +12,27 @@
   // id make `wrangler deploy` fail, PUBLIC_HOSTNAME makes every request answer 503, MAIL_ADDRESS turns the mail
   // families off (`mail_address_invalid`) and DAV_USERNAME the calendar and contacts families (`dav_user_missing`).
   // The route pattern is your PUBLIC_HOSTNAME (a hostname you own on Cloudflare).
-  "routes": [{ "pattern": "REPLACE_ME", "custom_domain": true }],
+  "routes": [{ "pattern": "pyramid.blakeslee.xyz", "custom_domain": true }],
   "limits": { "cpu_ms": 60000 },
   "observability": {
     "enabled": true,
     "head_sampling_rate": 1,
     "logs": { "enabled": true, "invocation_logs": false }
   },
-  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "REPLACE_ME" }],
+  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "70ca52e87b80439481dfdf45ae9e0eee" }],
   "durable_objects": { "bindings": [{ "name": "STATE", "class_name": "BridgeState" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BridgeState"] }],
   "ratelimits": [
-    { "name": "RL_MCP", "namespace_id": "41001", "simple": { "limit": 120, "period": 60 } },
-    { "name": "RL_AUTH", "namespace_id": "41002", "simple": { "limit": 30, "period": 60 } }
+    { "name": "RL_MCP", "namespace_id": "745797", "simple": { "limit": 120, "period": 60 } },
+    { "name": "RL_AUTH", "namespace_id": "753996", "simple": { "limit": 30, "period": 60 } }
   ],
   "triggers": { "crons": ["17 3 * * *"] },
   // Secrets (set with `wrangler secret put`, never listed here): APPLE_APP_PASSWORD, SETUP_TOKEN.
   "vars": {
-    "PUBLIC_HOSTNAME": "REPLACE_ME",
-    "MAIL_ADDRESS": "REPLACE_ME",
+    "PUBLIC_HOSTNAME": "pyramid.blakeslee.xyz",
+    "MAIL_ADDRESS": "andrew@blakeslee.me",
     "IMAP_USERNAME": "",
-    "DAV_USERNAME": "REPLACE_ME",
+    "DAV_USERNAME": "andrew@blakeslee.me",
     "OWNER_TIMEZONE": "America/Los_Angeles",
     // Empty = nobody: every email the agent writes is saved as a draft for you to review. Add exact addresses
     // (comma-separated) only for recipients the agent may email directly.
