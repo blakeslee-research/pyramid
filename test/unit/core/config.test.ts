@@ -59,8 +59,9 @@ describe('defaults (nothing configured)', () => {
     expect(c.problems).toEqual([]);
   });
 
-  it('FAMILIES lists the seven families in order', () => {
-    expect([...FAMILIES]).toEqual(['mail.read', 'mail.write', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read', 'contacts.write']);
+  it('FAMILIES lists the seven iCloud families, then the two linked work-account read families, in order', () => {
+    expect([...FAMILIES]).toEqual(['mail.read', 'mail.write', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read', 'contacts.write',
+      'm365.mail.read', 'gmail.mail.read']);
   });
 
   it('the whole config is frozen', () => {
@@ -115,6 +116,7 @@ describe('capability flags and effective families (SEC-16)', () => {
   const VARS: Record<Family, string> = {
     'mail.read': 'CAP_MAIL_READ', 'mail.write': 'CAP_MAIL_WRITE', 'mail.send': 'CAP_MAIL_SEND', 'calendar.read': 'CAP_CALENDAR_READ',
     'calendar.write': 'CAP_CALENDAR_WRITE', 'contacts.read': 'CAP_CONTACTS_READ', 'contacts.write': 'CAP_CONTACTS_WRITE',
+    'm365.mail.read': 'CAP_M365_MAIL_READ', 'gmail.mail.read': 'CAP_GMAIL_MAIL_READ',
   };
 
   it('all 128 flag combinations: effective = flag && prerequisites; write never needs read', () => {

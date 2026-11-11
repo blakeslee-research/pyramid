@@ -15,7 +15,7 @@ Commands use `pnpm exec wrangler …` because Wrangler is a project dependency. 
 
 > ⚠️ **Before you start: the agent-exfiltration warning.** Any other internet-capable tool or connector that is active in the same agent session as this bridge can carry data read through the bridge out of your control. The bridge cannot prevent that. Read [SECURITY.md](SECURITY.md) and decide in step 4 which read capabilities you actually want.
 
-Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · Security checklist
+Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · Security checklist
 
 ---
 
@@ -445,6 +445,86 @@ Then try one read-only call per enabled family: *"List my mail folders"*, *"What
 
 Now work through [LIVE-TEST.md](LIVE-TEST.md). It settles the items that cannot be verified offline and checks each safety gate against your real account.
 
+## 14. Optional: work mail accounts (Microsoft 365, Gmail), read-only
+
+You can let your agents **read** your work mail through this same connector, instead of adding the official Microsoft 365 or Gmail connectors. The work account is read-only through the bridge: agents can list folders, search, and read messages and text attachments. They cannot mark, move, draft, send or delete anything there, and the bridge refuses to store a token that could. The design is in [DESIGN.md §14](DESIGN.md#14-linked-work-mail-accounts-microsoft-365-gmail-read-only).
+
+> ⚠️ **Check your employer's policy first.** Connecting work mail to a personal agent setup may be against it, and your organization's administrators can see and revoke the app. Everything in [SECURITY.md](SECURITY.md#1-the-most-important-warning) about read access being an exfiltration path applies to work mail too.
+
+You set up each provider once: an app registration at the provider, three variables, a client secret. Both providers share one more secret, `LINKED_TOKEN_KEY`. Then you link the account on the owner page and switch it on. Set up only the providers you use.
+
+The redirect URI for both providers is exactly:
+
+```
+https://mcp.example.com/owner/link/callback
+```
+
+### 14.1 Microsoft 365: register an app in Microsoft Entra ID
+
+1. Sign in to the Microsoft Entra admin center (`https://entra.microsoft.com`) with your **work** account, open **Identity → Applications → App registrations**, and choose **New registration**.
+2. Name: something you will recognise, such as `Mail bridge (read-only)`. Supported account types: **Accounts in this organizational directory only (single tenant)**. Redirect URI: platform **Web**, the URI above. Register.
+3. On the app's **Overview**, copy the **Application (client) ID** into `M365_CLIENT_ID` and the **Directory (tenant) ID** into `M365_TENANT_ID`.
+4. **API permissions**: keep exactly these **delegated** Microsoft Graph permissions: `Mail.Read`, `User.Read` and `offline_access`. Remove any other permission. ⚠️ Do not add `Mail.ReadWrite`, `Mail.Send` or anything else: linking is refused if the token carries more than read access. If your organization requires an administrator to consent (the portal says "Admin consent required" or you see "Need admin approval" when linking), ask an administrator to **Grant admin consent** for these three permissions.
+5. **Certificates & secrets → New client secret.** Choose an expiry (at most 24 months), copy the secret **Value** (not its ID) and store it in your own terminal:
+
+   ```bash
+   pnpm exec wrangler secret put M365_CLIENT_SECRET
+   ```
+
+   Put a reminder in your calendar a few weeks before the expiry; see [OPERATIONS.md](OPERATIONS.md#work-mail-accounts).
+
+6. Set `M365_MAIL_ADDRESS` to your work address. Linking only succeeds when you sign in as exactly that account.
+
+### 14.2 Gmail (Google Workspace): create an OAuth client
+
+1. Open the Google Cloud console (`https://console.cloud.google.com`) signed in with your **work** account and create a project (for example `mail-bridge`).
+2. **APIs & Services → Library**: enable the **Gmail API**.
+3. **Google Auth Platform** (formerly "OAuth consent screen"): app name of your choice; **Audience: Internal**. Internal apps are limited to your Workspace organization and need no Google verification. ⚠️ An "External" app left in "Testing" status issues refresh tokens that expire after 7 days, so you would have to re-link every week. Under **Data access**, add only the scope `https://www.googleapis.com/auth/gmail.readonly`.
+4. **Clients → Create client**: type **Web application**, authorized redirect URI: the URI above. Copy the **Client ID** into `GMAIL_CLIENT_ID` (it ends in `.apps.googleusercontent.com`) and store the **Client secret**:
+
+   ```bash
+   pnpm exec wrangler secret put GMAIL_CLIENT_SECRET
+   ```
+
+5. Set `GMAIL_ADDRESS` to your work address.
+6. If your Workspace restricts third-party apps (**Admin console → Security → Access and data control → API controls**), an administrator must mark this client ID as trusted.
+
+### 14.3 The sealing key, the variables, deploy
+
+Generate the key that seals the stored refresh tokens, and store it (strong, like the setup token):
+
+```bash
+openssl rand -base64 36
+pnpm exec wrangler secret put LINKED_TOKEN_KEY
+```
+
+Keep this secret set. Deleting or changing it makes every stored work-account token unreadable, and you then have to link again (nothing leaks; the bridge just asks you to re-link).
+
+In `wrangler.jsonc`, fill in the provider variables and leave the switches off for now:
+
+```jsonc
+"CAP_M365_MAIL_READ": "false",
+"M365_MAIL_ADDRESS": "you@work.example",
+"M365_TENANT_ID": "11111111-2222-3333-4444-555555555555",
+"M365_CLIENT_ID": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+"CAP_GMAIL_MAIL_READ": "false",
+"GMAIL_ADDRESS": "you@corp.example",
+"GMAIL_CLIENT_ID": "123456789012-abc123.apps.googleusercontent.com",
+```
+
+Run `pnpm run test:boot`, then `pnpm exec wrangler deploy`. On the owner page, **Configuration problems** must not show any `m365_…`, `gmail_…` or `linked_token_key_missing` code.
+
+### 14.4 Link, then switch on
+
+1. Sign in on `/owner`. Under **Linked work accounts**, click **Link** next to the provider.
+2. Sign in at Microsoft or Google with your work account and approve the read-only access.
+3. The browser returns to a **Finish linking** page on your bridge. Click **Finish linking**. (Your owner session lasts 10 minutes; if it ran out, sign in again and link again.)
+4. The owner page shows **linked as you@work.example**. Linking fails with a clear message if you signed in with another account, if the token would allow more than reading mail, or if no refresh token was issued.
+5. Set `CAP_M365_MAIL_READ` and/or `CAP_GMAIL_MAIL_READ` to `"true"` and deploy again.
+6. In Claude, ask for `account_info`. `mailAccounts` lists `m365` or `gmail` with `"linked": true`. Then try *"Search my work inbox (account m365) for messages from last week"*.
+
+To stop agents from reading a work account, set its switch back to `"false"` and deploy, or click **Unlink** on the owner page (immediate). Unlinking deletes the stored token. To revoke the app at the provider too, remove it under My Apps (`https://myapps.microsoft.com`) or Google Account → Security → Third-party connections.
+
 ---
 
 ## Security checklist: mistakes that weaken security
@@ -469,3 +549,7 @@ Now work through [LIVE-TEST.md](LIVE-TEST.md). It settles the items that cannot 
 | Changing `PUBLIC_HOSTNAME` after enrolling passkeys | Passkeys stop working. |
 | A value other than `false` in `BRIDGE_DISABLED` | Not a risk, but the bridge is off (`bridge_disabled_invalid`). |
 | Running `pnpm install` without `--frozen-lockfile`, or loosening version pins | Unreviewed dependency changes. |
+| Granting the work-account app more than read access (`Mail.ReadWrite`, `Mail.Send`, `gmail.modify`, …) | Linking is refused; even so, keep the app registration read-only so a leaked token could never write. |
+| Putting `M365_CLIENT_SECRET`, `GMAIL_CLIENT_SECRET` or `LINKED_TOKEN_KEY` under `vars` | They are visible in the file and the dashboard; use `wrangler secret put`. |
+| A Google consent screen that is "External" and in "Testing" | Refresh tokens expire after 7 days; use "Internal". |
+| Linking work mail without checking your employer's policy | A compliance problem, and the organization can revoke the app at any time. |

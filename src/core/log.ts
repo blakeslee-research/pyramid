@@ -7,7 +7,7 @@ export type LogEvent = 'request' | 'auth_reject' | 'ip_reject' | 'rate_limited' 
 
 export interface LogFields {
   cid?: string; route?: string; method?: string; status?: number; durMs?: number; tool?: string; code?: string;
-  upstream?: 'imap' | 'smtp' | 'caldav' | 'carddav'; attempt?: number; count?: number; decision?: string;
+  upstream?: 'imap' | 'smtp' | 'caldav' | 'carddav' | 'graph' | 'gmail' | 'm365-token' | 'google-token'; attempt?: number; count?: number; decision?: string;
   reason?: string; family?: Family; adjust?: string; errName?: string;   // errName: constructor name only
 }
 
@@ -24,9 +24,10 @@ const EVENTS: ReadonlySet<string> = new Set<LogEvent>([
 
 const STRING_FIELDS = ['cid', 'route', 'method', 'tool', 'code', 'upstream', 'decision', 'reason', 'family', 'adjust', 'errName'] as const;
 const NUMBER_FIELDS = ['status', 'durMs', 'attempt', 'count'] as const;
-const UPSTREAMS: ReadonlySet<string> = new Set(['imap', 'smtp', 'caldav', 'carddav']);
+const UPSTREAMS: ReadonlySet<string> = new Set(['imap', 'smtp', 'caldav', 'carddav', 'graph', 'gmail', 'm365-token', 'google-token']);
 const FAMILIES: ReadonlySet<string> = new Set([
   'mail.read', 'mail.write', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read', 'contacts.write',
+  'm365.mail.read', 'gmail.mail.read',
 ]);
 const MAX_CHARS = 64;
 /**

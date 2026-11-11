@@ -105,7 +105,16 @@ export const ComposeSend = ComposeBase.superRefine((v, ctx) => {
   if (n === 0 && v.replyToId === undefined) ctx.addIssue({ code: 'custom', path: ['to'], message: 'no_recipients' });
 });
 
+/** Which mail account a read tool works on (DESIGN §14). Work accounts (m365, gmail) are read-only. */
+export const MailAccountZ = z.enum(['icloud', 'm365', 'gmail'])
+  .describe('Mail account: icloud (personal), m365 (work, Microsoft 365) or gmail (work, Gmail). Default: the first enabled of these. account_info lists the enabled accounts.');
+/** A message id of any account (iCloud 'm1.', Microsoft 365 'mo1.', Gmail 'mg1.'): the id decides the account. */
+export const AnyMessageIdZ = z.string().regex(ID_PATTERNS.anyMessage);
+
+export const MailListFoldersInput = z.object({ account: MailAccountZ.optional() }).strict();
+
 export const MailSearchInput = z.object({
+  account: MailAccountZ.optional(),
   folder: Folder.default('inbox'),
   from: Line(200).optional(), to: Line(200).optional(), subject: Line(200).optional(), text: Line(200).optional(),
   since: DateZ.optional().describe('On or after this date (YYYY-MM-DD).'),
@@ -117,12 +126,12 @@ export const MailSearchInput = z.object({
 }).strict();
 
 export const MailGetInput = z.object({
-  id: MessageIdZ,
+  id: AnyMessageIdZ,
   maxChars: z.number().int().min(1000).max(LIMITS.bodyCharsMax).default(LIMITS.bodyCharsDefault),
 }).strict();
 
 export const MailGetAttachmentInput = z.object({
-  id: MessageIdZ,
+  id: AnyMessageIdZ,
   index: z.number().int().min(0).max(99),
   maxChars: z.number().int().min(1000).max(LIMITS.bodyCharsMax).default(LIMITS.attachmentCharsDefault),
 }).strict();

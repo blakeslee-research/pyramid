@@ -37,6 +37,10 @@ export type BackupKind = 'event' | 'contact';
 export interface BackupMeta { id: number; at: number; cid: string; kind: BackupKind; target: string; op: 'update' | 'delete'; bytes: number }
 /** storageStats(): what the object holds against its storage bounds (LIMITS.auditMaxRows, LIMITS.backupMaxTotalBytes). */
 export interface StorageStats { auditRows: number; auditMaxRows: number; backups: number; backupBytes: number; backupMaxBytes: number }
+/** A linked work mail account (DESIGN §14). `sealed` is the AES-GCM-sealed refresh token (linked/seal.ts), never plaintext. */
+export type LinkedProviderKey = 'm365' | 'gmail';
+export interface LinkedAccountInfo { provider: LinkedProviderKey; address: string; linkId: string; linkedAt: number; updatedAt: number }
+export interface LinkedAccountRecord extends LinkedAccountInfo { sealed: string }
 
 export interface BridgeStateApi {
   getControl(): Promise<ControlState>;
@@ -90,6 +94,14 @@ export interface BridgeStateApi {
   advanceGrantsNotBefore(): Promise<number>;   // invalidates every grant stamped so far; returns the new grantsNotBefore
   // ----- storage-bounds review addition (2026-11-11) -----
   storageStats(): Promise<StorageStats>;   // audit row count, backup count and their total UTF-8 bytes, with the bounds
+  // ----- linked work mail accounts (DESIGN §14) -----
+  linkedGet(provider: LinkedProviderKey): Promise<LinkedAccountRecord | null>;
+  linkedPut(provider: LinkedProviderKey, address: string, sealed: string): Promise<LinkedAccountInfo>;
+     // links (or re-links): replaces any earlier link of `provider` and issues a fresh random linkId
+  linkedRotate(provider: LinkedProviderKey, linkId: string, sealed: string): Promise<boolean>;
+     // replaces the sealed token only while link `linkId` is still the current one (an unlink or re-link wins); false otherwise
+  linkedDelete(provider: LinkedProviderKey): Promise<boolean>;   // unlinks; false when nothing was linked
+  linkedList(): Promise<LinkedAccountInfo[]>;                     // without the sealed tokens, in provider order
 }
 
 export const STATE_OBJECT_NAME = 'bridge-state-v1';

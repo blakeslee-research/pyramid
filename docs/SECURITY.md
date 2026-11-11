@@ -22,7 +22,7 @@ Everything else in this document is about limiting the damage a manipulated agen
 
 **Overriding requirement:** nobody but the owner may ever reach the data. Every other choice gives way to this.
 
-**Assets:** your mail, calendar and contacts; the ability to send as you; the app-specific password; OAuth tokens and the client secret; your passkeys; the integrity of your address book and calendars.
+**Assets:** your mail, calendar and contacts; the ability to send as you; the app-specific password; OAuth tokens and the client secret; your passkeys; the integrity of your address book and calendars. If you link work accounts ([DESIGN §14](DESIGN.md#14-linked-work-mail-accounts-microsoft-365-gmail-read-only)): your work mail, the stored work-account refresh tokens, the providers' client secrets and `LINKED_TOKEN_KEY`.
 
 | Adversary | What they might try | Main defences |
 |---|---|---|
@@ -36,6 +36,9 @@ Everything else in this document is about limiting the damage a manipulated agen
 | A leaked or abused token | Replay a stolen access or refresh token | 15-minute access tokens, rotating refresh tokens, audience binding, immediate revoke-all, kill switch |
 | Leakage through logs, errors and caches | Read secrets or content from telemetry | Allowlisted structured logging; generic error messages; `Cache-Control: no-store` on every response |
 | SSRF and protocol injection | Make the Worker call arbitrary hosts, or smuggle IMAP, SMTP, iCalendar, XML or path content | One egress module with hard-coded targets and re-validated redirects; strict encoders; header hygiene; parameter sanitizing plus a participant check before every calendar write; href validation |
+| A manipulated agent, against a linked work account | Change, send or delete work mail; read another person's mailbox in the organization | Read-only by construction: egress sends only GET to the two mail APIs, only under the signed-in user's own mailbox (`/v1.0/me`, `/users/me/`); the bridge stores a link only when the granted scopes are read-only (`Mail.Read`, `gmail.readonly`); no write tool accepts a work-account id |
+| Someone linking *their* account into your bridge, or tricking you into it | Make your agents read mail they control, or plant content | Linking needs your passkey session; the state is bound to that session, expires after 15 minutes and is single use; the callback exchanges nothing; the token's account must equal the configured address |
+| Theft of the stored work-account tokens | Read your work mail outside the bridge | Refresh tokens are stored only sealed (AES-256-GCM, key from the `LINKED_TOKEN_KEY` secret, bound to provider and address); access tokens never leave isolate memory; provider client secrets are Worker secrets attached only by egress |
 | Availability abuse | Exhaust Apple connections or trigger Apple lockouts | Rate limits, connection leases, login-rate cap, circuit breaker; unauthenticated traffic never reaches Apple |
 
 **Out of scope** (the bridge cannot defend against these): a compromised Cloudflare account; a compromised owner device; a compromise on Anthropic's side that holds a *validly granted* token (bounded by the gates, backups, the audit trail, any optional daily caps you set, and the kill switch, but not prevented).
@@ -52,7 +55,7 @@ Everything else in this document is about limiting the damage a manipulated agen
 
 The **root of trust** is, in order of power:
 
-1. **Your Cloudflare account.** It holds the Worker code, the configuration (allowlist, capability switches, limits), the secrets (`APPLE_APP_PASSWORD`, `SETUP_TOKEN`), the data stores, and the break-glass recovery. Whoever controls it controls the bridge and can read the app-specific password. The bridge cannot defend against its own host.
+1. **Your Cloudflare account.** It holds the Worker code, the configuration (allowlist, capability switches, limits), the secrets (`APPLE_APP_PASSWORD`, `SETUP_TOKEN`, and for work accounts the client secrets and `LINKED_TOKEN_KEY`), the data stores, and the break-glass recovery. Whoever controls it controls the bridge and can read the app-specific password. The bridge cannot defend against its own host.
 2. **Your passkeys.** They authenticate you on the owner and consent pages, so they decide who can arm connections, revoke grants, flip the kill switch and download backups.
 3. **Your Claude account.** The connector lives there; whoever controls it can use what the connector's token allows.
 
@@ -62,6 +65,7 @@ Other parties and what they get:
 |---|---|---|
 | Cloudflare | Running the code; holding secrets and state | Total loss of confidentiality of the bridge's secrets and of the data passing through it |
 | Apple | Your data; the app-specific password's scope | Outside the bridge's control |
+| Microsoft, Google (work accounts) | Your work mail; the app registration; the refresh token's validity | Outside the bridge's control; your organization's administrators can see, limit and revoke the app |
 | Anthropic / the agent | A 15-minute bearer token, refreshable for up to 30 days | Can do what the gates allow, including reading everything in enabled read families |
 | The agent's other tools | Nothing | See [section 1](#1-the-most-important-warning) |
 | Your devices | Passkeys; the OAuth client secret in your password manager | An attacker with a passkey can administer the bridge |
@@ -205,15 +209,19 @@ Stated plainly. These are what remains after the design; some are consequences o
 22. **Data held in the bridge.** Backups (full copies of events and contacts, 30 days) and audit rows (identifiers and outcomes) are stored in the Durable Object. Message ids contain mailbox names; event and contact ids contain server paths. Backups are served only to a signed-in owner session.
 23. **Lockouts per address group.** Someone sharing your address group (the same IPv4 address, or the same IPv6 /56) can lock you out of sign-in for up to 15 minutes; they cannot lock out other groups. Anyone can pause setup for up to an hour with 50 wrong guesses; setting a new setup token ends that at once.
 24. **No human in the loop (assumption).** The design assumes Duet does not ask a human to confirm tool calls. How it actually treats custom connectors, including scheduled runs, is unverified (U-2, U-19).
-25. **Unverified behaviour.** Twenty items (U-1 … U-20, see [LIVE-TEST.md](LIVE-TEST.md)) can only be settled against live iCloud and Claude. Some fallbacks are weaker: the fallback client mode (item 6); turning the IP allowlist off removes a layer.
+25. **Unverified behaviour.** Twenty-six items (U-1 … U-26, see [LIVE-TEST.md](LIVE-TEST.md)) can only be settled against live iCloud and Claude. Some fallbacks are weaker: the fallback client mode (item 6); turning the IP allowlist off removes a layer.
 26. **Logging exception.** The OAuth provider library may log grant and client ids in some failure paths (identifiers only; accepted).
 27. **Supply chain.** Dependencies are exact-pinned and locked, but you still trust those packages and your own upgrade discipline.
+28. **Work mail is now an exfiltration path too.** Once a work account is linked and switched on, everything in that mailbox can be read by the agent and, through the agent's other tools, leave your control (risk 1). Your employer may forbid this; check its policy before linking. Switch a work account off or unlink it when you do not need it.
+29. **Stored work-account tokens.** The refresh tokens sit sealed in the Durable Object; whoever controls your Cloudflare account can read both the sealed tokens and `LINKED_TOKEN_KEY`, and so can read your work mail directly at the provider, without any bridge gate (as with the app-specific password, risk 2). Microsoft refresh tokens last about 90 days of inactivity and rotate; Gmail tokens last until revoked. Unlinking deletes the bridge's copy; revoking the app at the provider (My Apps; Google Account → Third-party connections) invalidates it everywhere.
+30. **Read-only rests on two layers, not on the provider.** The bridge refuses to store a token whose scopes allow more than reading mail and never sends anything but GET to the mail APIs. If someone later adds write permissions to the app registration, the next refresh may return a broader token; the bridge still never uses it to write, but a stolen copy could. Keep the app registration read-only.
+31. **Organization controls.** Your organization's administrators can see the app, restrict it, require re-consent, or revoke it at any time; Conditional Access policies can shorten sessions. The bridge then answers `upstream_auth_failed` with `relink_required` until you link again.
 
 ---
 
 ## 8. Security requirements
 
-These are the design's numbered requirements (SEC-n). Each has an automated test in the repository, listed with the requirement in [DESIGN.md §8.2](DESIGN.md#82-requirements). They are the contract the implementation is verified against. SEC-51 to SEC-58 came from the auth-boundary review, SEC-59 to SEC-63 from the data-path review, and SEC-64 to SEC-66 from the completeness review.
+These are the design's numbered requirements (SEC-n). Each has an automated test in the repository, listed with the requirement in [DESIGN.md §8.2](DESIGN.md#82-requirements). They are the contract the implementation is verified against. SEC-51 to SEC-58 came from the auth-boundary review, SEC-59 to SEC-63 from the data-path review, SEC-64 to SEC-66 from the completeness review, and SEC-67 to SEC-74 with the linked work accounts.
 
 | ID | Requirement (summary) |
 |---|---|
@@ -283,6 +291,14 @@ These are the design's numbered requirements (SEC-n). Each has an automated test
 | SEC-64 | Moves to Trash are capped per UTC day only when the owner sets `LIMIT_MAIL_TRASH_PER_DAY` (off by default; by either route), charged all-or-nothing before any write; past the cap the whole call is refused (`daily_cap_reached`, reason `daily_trash_cap`) and nothing is moved. With no cap, Trash moves are counted but not limited. |
 | SEC-65 | Durable Object storage is bounded: at most 100,000 audit rows (oldest dropped in the same transaction); backups at most 1,000,000,000 UTF-8 bytes in total, beyond which the backup and therefore the write are refused; the owner page shows both against their bounds. |
 | SEC-66 | Nothing test-only runs in a deployment: every test hook is inert outside test mode (the Durable Object's clock seam included), and no module does work at load time that the Workers runtime refuses; enforced by a source scan and by booting the Worker on the real runtime. |
+| SEC-67 | Work accounts are read-only by construction: only GET to the mail APIs, only under the signed-in user's own mailbox; only POST to the two token endpoints with a fixed grant form; no redirect followed; any other host, path or method refused before a credential is attached. |
+| SEC-68 | The providers' client secrets are attached only by egress and only to token requests; `LINKED_TOKEN_KEY` is read only by the sealing module; no secret or token appears in logs, results, pages or errors. |
+| SEC-69 | Refresh tokens are stored only sealed (AES-256-GCM under a key derived from `LINKED_TOKEN_KEY`, bound to provider and address); the Durable Object refuses an unsealed value. |
+| SEC-70 | Linking needs the owner session that started it: Origin, session, a state MAC bound to that session, 15-minute expiry and single use are checked before the code is exchanged (PKCE S256); the provider's redirect itself exchanges nothing. |
+| SEC-71 | A link is stored only when the granted scopes are read-only, a refresh token was issued, and the account is exactly the configured work address. |
+| SEC-72 | Unlinking, re-linking and configuration changes take effect on the next call; a token refresh never resurrects or overwrites a newer link. |
+| SEC-73 | Work-account mail gets exactly the iCloud content hygiene (same parser, same envelope), including messages too large to fetch raw. |
+| SEC-74 | The account a call reaches comes from the validated `account`, id or cursor, and its switch is re-checked per call; the write tools accept iCloud ids only. |
 
 ---
 

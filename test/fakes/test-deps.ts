@@ -105,7 +105,7 @@ export interface TestDeps {
   log: Logger; logs: string[]; records: () => Record<string, string | number>[];
   scope: RequestScope; sctx: ServiceContext;
   /** Every egress call, in order (spy for "no egress" assertions). */
-  egressCalls: { kind: 'tcp' | 'dav'; detail: string }[];
+  egressCalls: { kind: 'tcp' | 'dav' | 'linked'; detail: string }[];
 }
 
 export function createTestDeps(o: TestDepsOptions = {}): TestDeps {
@@ -123,6 +123,7 @@ export function createTestDeps(o: TestDepsOptions = {}): TestDeps {
   const egress: Egress = {
     openTcp: (service, timeoutMs) => { egressCalls.push({ kind: 'tcp', detail: service }); return real.openTcp(service, timeoutMs); },
     davFetch: (req) => { egressCalls.push({ kind: 'dav', detail: `${req.method} ${req.url}` }); return real.davFetch(req); },
+    linkedFetch: (req) => { egressCalls.push({ kind: 'linked', detail: `${req.target} ${req.path}` }); return real.linkedFetch(req); },
   };
   const scope = testScope();
   const sctx = testServiceContext(log, o.budgetMs ?? 120_000, scope.correlationId);

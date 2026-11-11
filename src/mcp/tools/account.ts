@@ -1,6 +1,6 @@
 // account_info (DESIGN §7 tool 1). Always listed; makes no iCloud calls (Durable Object reads only).
 import type { McpServer } from '@modelcontextprotocol/server';
-import { FAMILIES, type Config, type Family } from '../../core/config';
+import { FAMILIES, LINKED_FAMILY, LINKED_PROVIDERS, type Config, type Family, type LinkedProvider } from '../../core/config';
 import type { DailyQuotaKey } from '../../core/state';
 import { EmptyInput } from '../schemas';
 import { READ_ONLY, registerBridgeTool, type ToolDeps } from '../server';
@@ -65,11 +65,36 @@ async function accountInfo(t: ToolDeps): Promise<unknown> {
   const capabilities = {} as Record<Family, boolean>;
   for (const f of FAMILIES) capabilities[f] = cfg.effective[f] === true;
 
+  // The mail accounts the mail read tools can reach (§14). Linked accounts: whether the owner has linked them (a DO
+  // read; null when it failed). Nothing here contacts a provider.
+  let links: { provider: LinkedProvider; linkedAt: number }[] | null = null;
+  if (LINKED_PROVIDERS.some((p) => cfg.effective[LINKED_FAMILY[p]])) {
+    try {
+      links = await state.linkedList();
+    } catch (e) {
+      log.warn('audit', { cid, tool: 'account_info', reason: 'linked_list', errName: e instanceof Error ? e.constructor.name : typeof e });
+    }
+  }
+  const mailAccounts: Record<string, unknown>[] = [];
+  if (cfg.effective['mail.read'] || cfg.effective['mail.write'] || cfg.effective['mail.send']) {
+    mailAccounts.push({ account: 'icloud', address: cfg.mail?.address ?? null, access: cfg.effective['mail.read'] ? 'read-write' : 'write-only' });
+  }
+  for (const p of LINKED_PROVIDERS) {
+    if (!cfg.effective[LINKED_FAMILY[p]]) continue;
+    const link = links?.find((l) => l.provider === p);
+    mailAccounts.push({
+      account: p, address: cfg.linked[p]?.address ?? null, access: 'read-only',
+      linked: links === null ? null : link !== undefined,
+      linkedAt: link === undefined ? null : new Date(link.linkedAt).toISOString(),
+    });
+  }
+
   return {
     now: new Date(now).toISOString(),
     ownerTimeZone: cfg.timeZone,
     nowLocal: localIso(now, cfg.timeZone),
     mailAddress: cfg.mail?.address ?? null,
+    mailAccounts,
     capabilities,
     outboundAllowlist: [...cfg.allowlist].sort(),
     writableSharedCalendars: [...cfg.calendarWriteShared].sort(),
@@ -84,7 +109,7 @@ export function registerAccountTools(server: McpServer, t: ToolDeps): void {
   registerBridgeTool(server, t, {
     name: 'account_info',
     title: 'Account and bridge status',
-    description: 'Current date and time, the owner\'s time zone, enabled capabilities, the outbound allowlist (read-only), '
+    description: 'Current date and time, the owner\'s time zone, the mail accounts (mailAccounts: iCloud and any linked, read-only work accounts), enabled capabilities, the outbound allowlist (read-only), '
       + 'today\'s usage of each write action (usageToday) and its daily limit (limits; null means the owner has set no limit). '
       + 'Makes no iCloud calls.',
     family: 'always',

@@ -76,7 +76,15 @@ const KNOWN_VARS = new Set([
   'OAUTH_CLIENT_MODE', 'OAUTH_EXTRA_REDIRECT_URI', 'IP_ALLOWLIST_MODE', 'IP_ALLOWLIST_EXTRA', 'LIMIT_SEND_PER_DAY', 'LIMIT_DRAFTS_PER_DAY',
   'LIMIT_MAIL_UPDATES_PER_DAY', 'LIMIT_MAIL_TRASH_PER_DAY', 'LIMIT_CALENDAR_WRITES_PER_DAY', 'LIMIT_CONTACT_WRITES_PER_DAY', 'LIMIT_DELETES_PER_DAY', 'IMAP_MAX_CONNECTIONS',
   'MAILBOX_OVERRIDES', 'BRIDGE_DISABLED',
+  // Linked work mail accounts (DESIGN §14): switches, addresses, tenant and client ids. The secrets are never vars.
+  'CAP_M365_MAIL_READ', 'CAP_GMAIL_MAIL_READ', 'M365_MAIL_ADDRESS', 'M365_TENANT_ID', 'M365_CLIENT_ID', 'GMAIL_ADDRESS', 'GMAIL_CLIENT_ID',
 ]);
+/** Public identifiers that may look like a token: allowed only in their exact documented format. */
+const ID_VARS: Readonly<Record<string, RegExp>> = {
+  M365_TENANT_ID: /^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[a-z0-9.-]+)$/,
+  M365_CLIENT_ID: /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/,
+  GMAIL_CLIENT_ID: /^[0-9]{1,30}-[a-z0-9]{1,64}\.apps\.googleusercontent\.com$/,
+};
 
 describe('wrangler.jsonc (SEC-40, SEC-31, U-10)', () => {
   it('serves only from the custom domain: workers.dev and preview URLs disabled', () => {
@@ -133,7 +141,8 @@ describe('wrangler.jsonc (SEC-40, SEC-31, U-10)', () => {
       expect(KNOWN_VARS.has(k), `unknown var ${k}`).toBe(true);
       expect(k).not.toMatch(/PASSWORD|SECRET|TOKEN|PRIVATE|CREDENTIAL|API_?KEY/i);
       expect(typeof v, k).toBe('string');
-      expect(String(v)).not.toMatch(/[A-Za-z0-9+/_-]{24,}={0,2}$/); // nothing that looks like a key or token
+      if (Object.prototype.hasOwnProperty.call(ID_VARS, k) && String(v) !== '') expect(String(v), k).toMatch(ID_VARS[k]!);
+      else expect(String(v)).not.toMatch(/[A-Za-z0-9+/_-]{24,}={0,2}$/); // nothing that looks like a key or token
     }
     expect(vars).not.toHaveProperty('APPLE_APP_PASSWORD');
     expect(vars).not.toHaveProperty('SETUP_TOKEN');
@@ -207,7 +216,8 @@ describe('wrangler.jsonc (SEC-40, SEC-31, U-10)', () => {
     } as unknown as Env;
     const cfg = parseConfig(env);
     expect(cfg.problems).toEqual([]);
-    for (const f of FAMILIES) expect(cfg.effective[f], f).toBe(true);
+    // Every iCloud family; the linked work-account families stay off (they need their own variables and secrets).
+    for (const f of FAMILIES) expect(cfg.effective[f], f).toBe(!f.startsWith('m365.') && !f.startsWith('gmail.'));
     expect([...cfg.allowlist]).toEqual([]);
     expect(decideRecipients(cfg, ['owner@icloud.com']).decision).toBe('draft');
     expect(decideRecipients(cfg, ['someone@icloud.com']).decision).toBe('draft');

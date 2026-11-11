@@ -44,7 +44,7 @@ export interface Harness extends TestDeps {
   lastScope: RequestScope | null;
 }
 
-export interface HarnessOptions { env?: Partial<Env>; clock?: FakeClock; state?: FakeState; kv?: KVNamespace }
+export interface HarnessOptions { env?: Partial<Env>; clock?: FakeClock; state?: FakeState; kv?: KVNamespace; fetch?: typeof fetch }
 
 export function harness(o: HarnessOptions = {}): Harness {
   const clock = o.clock ?? new FakeClock(Date.now());
@@ -53,6 +53,7 @@ export function harness(o: HarnessOptions = {}): Harness {
     env: { OAUTH_KV: o.kv ?? workerEnv.OAUTH_KV, SETUP_TOKEN, ...o.env },
     state,
     now: clock.now,
+    ...(o.fetch !== undefined ? { fetch: o.fetch } : {}),
   });
   const mcpCalls: McpCall[] = [];
   const mcpApi: ExportedHandlerWithFetch<Env> = {

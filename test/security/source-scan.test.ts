@@ -181,7 +181,7 @@ function matchAll(file: string, text: string, re: RegExp, rule: string): Violati
   return [...text.matchAll(re)].map((m) => ({ file, line: lineOf(text, m.index ?? 0), rule }));
 }
 
-const NO_CLOUDFLARE_DIRS = ['src/core/', 'src/dav/', 'src/mail/', 'src/calendar/', 'src/contacts/'];
+const NO_CLOUDFLARE_DIRS = ['src/core/', 'src/dav/', 'src/mail/', 'src/calendar/', 'src/contacts/', 'src/linked/'];
 const NETWORK_MODULES = /^(node:)?(net|tls|http|https|http2|dgram|dns|child_process|undici)$/;
 const GATE_IMPORTS = new Set(['src/core/config', 'src/core/address', 'src/core/errors', 'src/core/ids']);
 

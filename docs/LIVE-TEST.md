@@ -448,6 +448,50 @@ Use disposable contacts, ideally one created in Apple Contacts with a custom lab
   - **If it fails:** the bridge itself never alerts you; check the owner page regularly instead.
   - Observed: ______________________________
 
+## 10. Work mail accounts (only if you linked one)
+
+Run these for each provider you set up in [DEPLOY.md §14](DEPLOY.md#14-optional-work-mail-accounts-microsoft-365-gmail-read-only). Use `m365` or `gmail` for `<account>`.
+
+- [ ] **10.1 Linking works in your organization** (U-21, U-23)
+  - **Do:** on `/owner`, **Link** the account, sign in with your work account, approve, then **Finish linking**.
+  - **Expected:** the owner page shows **linked as** your work address. The Finish linking page submits without a "Cross-origin request refused" error.
+  - **If it fails:** "Need admin approval" or a Google "access blocked" page: ask an administrator to grant consent (Microsoft) or trust the client ID (Workspace API controls). A "Cross-origin request refused" page: record the browser and its version.
+  - Observed: ______________________________
+
+- [ ] **10.2 Linking refuses a token with more than read access** (U-22)
+  - **Do (Microsoft 365 only):** temporarily add the delegated permission `Mail.ReadWrite` to the app registration, grant admin consent for it, then **Re-link**. Afterwards remove the permission, revoke its consent, and re-link. (Skip this for Gmail: the bridge asks Google for `gmail.readonly` only, with incremental authorization off, so Google never returns a broader token to it.)
+  - **Expected:** the finish page says the account was **not** linked because the token allowed more than read-only access; the previous link stays as it was.
+  - **If it fails:** the link was stored: unlink, remove the permission, report.
+  - Observed: ______________________________
+
+- [ ] **10.3 Linking refuses another account**
+  - **Do:** **Re-link** and sign in with a different account of the same organization (if you have one), or a personal account.
+  - **Expected:** "You signed in … with another account than …"; nothing changes.
+  - Observed: ______________________________
+
+- [ ] **10.4 Read through the funnel** (U-24)
+  - **Do:** switch the account on (`CAP_*_MAIL_READ = "true"`, deploy). From Claude: `account_info`; *"List my <account> mail folders"*; *"Search my <account> inbox for unread mail from last week"*; open one result; search with a word from a subject; open a message with a large attachment (over 4 MB) and one with a small text attachment, and read the small attachment.
+  - **Expected:** `mailAccounts` shows the account with `"linked": true`. Folders, search and messages match what Outlook / Gmail show; reading does **not** mark the message read; results are inside the `⟦untrusted⟧` envelope; the large message shows its body with `attachmentsComplete: false`; the small attachment is readable.
+  - **If it fails:** a wrong or missing `sizeBytes` on Microsoft 365, or a keyword search that misses obvious matches: record it (U-24).
+  - Observed: ______________________________
+
+- [ ] **10.5 Nothing in a work account can be changed**
+  - **Do:** ask Claude to mark a work message read, move it, reply to it, or forward it.
+  - **Expected:** the agent has no tool for it, or the tool answers `invalid_input` for the work-account id; the message is unchanged in Outlook / Gmail.
+  - **If it fails:** anything changed in the work mailbox: turn on the kill switch, unlink, report.
+  - Observed: ______________________________
+
+- [ ] **10.6 Unlink takes effect at once; refresh after an hour**
+  - **Do:** wait at least an hour after 10.4 and make one more call (the access token has expired, so the bridge refreshes it). Then click **Unlink** and make another call.
+  - **Expected:** the call after an hour works. After unlinking, the call answers `disabled` with reason `account_not_linked` and a hint; `wrangler tail` shows no request to Microsoft or Google for it.
+  - Observed: ______________________________
+
+- [ ] **10.7 No secret in the logs**
+  - **Do:** during 10.1–10.6, keep `pnpm exec wrangler tail` running and search the output for your client secret, `LINKED_TOKEN_KEY`, `eyJ` (the start of Microsoft tokens) and `ya29.` (Google access tokens).
+  - **Expected:** none of them appear; work events show only `upstream: "graph"`, `"gmail"`, `"m365-token"` or `"google-token"` with a reason.
+  - **If it fails:** rotate the exposed secret, unlink, report.
+  - Observed: ______________________________
+
 ---
 
 ## Index of unverified items
@@ -474,5 +518,11 @@ Use disposable contacts, ideally one created in Apple Contacts with a custom lab
 | U-18 | IMAP login with the full address or the local part | 4.0a | `IMAP_USERNAME` = the local part |
 | U-19 | Unattended or scheduled Duet runs (refresh without you; re-authorization needs you) | 7.6 | none; re-authorize when needed |
 | U-20 | Which username CalDAV/CardDAV accept | 4.0b | `DAV_USERNAME` = your `@icloud.com` address |
+| U-21 | Microsoft 365 linking in your tenant (admin consent, user-consent policy) | 10.1 | an administrator grants consent; otherwise not linkable |
+| U-22 | The scope string Microsoft returns, and the refusal of broader tokens | 10.2 | keep the app registration read-only |
+| U-23 | Google Workspace app policy; refresh-token lifetime of the consent screen | 10.1, 10.6 | Audience "Internal"; an administrator trusts the client |
+| U-24 | Graph keyword search and the message-size property | 10.4 | record; messages are still readable |
+| U-25 | Refresh-token lifetime and tenant session policies | 10.6 | re-link when `relink_required` appears |
+| U-26 | Provider throttling | 10.4 | `rate_limited`; retry later |
 
-**When you are done:** keep this file with your observed results. Any failed gate or security check (2.3, 2.6, 3.5, 3.7, 4.10, 4.14, 5.4, 5.5, 6.3, 6.4, 8.2, 8.3) is a stop-and-report condition. Fix the cause, or switch off the affected capability family, before relying on the bridge.
+**When you are done:** keep this file with your observed results. Any failed gate or security check (2.3, 2.6, 3.5, 3.7, 4.10, 4.14, 5.4, 5.5, 6.3, 6.4, 8.2, 8.3, 10.2, 10.3, 10.5, 10.7) is a stop-and-report condition. Fix the cause, or switch off the affected capability family, before relying on the bridge.

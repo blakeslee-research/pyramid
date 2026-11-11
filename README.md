@@ -10,13 +10,14 @@ The bridge logs in to iCloud with an Apple **app-specific password** that exists
 >
 > Suppose the agent session that uses this connector also has *any* other tool that can reach the internet or another party: web fetch or search, code execution with network access, another connector, another MCP server. Then anything read through this bridge (mail bodies, calendar details, contacts) can be sent out through that other tool. A malicious email or invitation can try to steer the agent into doing exactly that (prompt injection). The bridge's safety rules govern only the bridge's *own* outbound actions (sending mail, inviting attendees, editing contacts). They cannot govern what the agent does with other tools.
 >
-> Read access is an exfiltration path. Either run sessions that use this connector **without** network-capable tools and untrusted connectors, or accept that risk knowingly. You can reduce it by switching off the read capabilities you do not need ([docs/DEPLOY.md](docs/DEPLOY.md), step 4). Details: [docs/SECURITY.md](docs/SECURITY.md).
+> Read access is an exfiltration path, for linked work mail as much as for iCloud. Either run sessions that use this connector **without** network-capable tools and untrusted connectors, or accept that risk knowingly. You can reduce it by switching off the read capabilities you do not need ([docs/DEPLOY.md](docs/DEPLOY.md), step 4). Details: [docs/SECURITY.md](docs/SECURITY.md).
 
 ## What this is, and is not
 
 **It is:**
 
 - A stateless MCP server (Streamable HTTP at `https://<your-host>/mcp`) with 19 tools for mail, calendar and contacts ([docs/TOOLS.md](docs/TOOLS.md)).
+- Optionally, one funnel for your **work mail** too: link a Microsoft 365 and/or a Google Workspace (Gmail) mailbox on the owner page, and the same mail tools read it (`account: "m365"` or `"gmail"`). Work accounts are **read-only** by construction: the bridge only ever sends read requests to them and refuses to store a token that could do more ([docs/DEPLOY.md](docs/DEPLOY.md#14-optional-work-mail-accounts-microsoft-365-gmail-read-only)). Check your employer's policy before linking work mail.
 - Its own OAuth 2.1 authorization server. You approve each connection with a **passkey** on the bridge's own consent page. An approval succeeds only within 10 minutes of you clicking **Connect Claude now** on the owner page.
 - A set of server-side safety gates for an agent that may be manipulated:
   - mail goes out only to an allowlist of addresses, otherwise it becomes a draft for you to review;
@@ -55,6 +56,7 @@ The bridge logs in to iCloud with an Apple **app-specific password** that exists
    └───────────────────────────────┬────────────────────────────────────┘
                                    │  the only outbound path, hard-coded targets
         imap.mail.me.com:993 (TLS) · smtp.mail.me.com:587 (STARTTLS) · CalDAV/CardDAV *.icloud.com (HTTPS)
+        optional, read-only work mail: graph.microsoft.com · gmail.googleapis.com (GET only) + their token endpoints
 ```
 
 No unauthenticated request reaches Apple. Every route needs a valid OAuth token for this exact resource, a passkey, or the setup token.

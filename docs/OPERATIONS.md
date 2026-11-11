@@ -133,6 +133,24 @@ On `/owner`: add a new passkey first, sign in with it to test it, then delete th
 
 ---
 
+## Work mail accounts
+
+Linked Microsoft 365 and Gmail accounts are read-only through the bridge ([DEPLOY.md §14](DEPLOY.md#14-optional-work-mail-accounts-microsoft-365-gmail-read-only)). The owner page section **Linked work accounts** shows, per provider, the configured address, whether agents can use it (its `CAP_*_MAIL_READ` switch), and whether and since when it is linked.
+
+- **Link or re-link:** click **Link** / **Re-link**, sign in at the provider, then **Finish linking**. Re-linking replaces the stored token at once.
+- **Unlink:** click **Unlink**. The bridge deletes its stored token; the next agent call answers `disabled` (`account_not_linked`). To revoke the app at the provider as well: My Apps (`https://myapps.microsoft.com`) for Microsoft 365, Google Account → Security → Third-party connections for Gmail.
+- **Stop agent access without unlinking:** set the account's switch to `"false"` and deploy.
+
+**When to re-link.** Calls answer `upstream_auth_failed` or `disabled` with reason `relink_required` when the provider no longer accepts the stored token: about 90 days without use or a tenant policy (Microsoft), a password change or revocation (both), an External Google app in Testing status (every 7 days), a changed `M365_MAIL_ADDRESS`/`GMAIL_ADDRESS`, or a changed `LINKED_TOKEN_KEY`. Link again.
+
+**Rotating a client secret.** Microsoft client secrets expire (at most 24 months). Before the expiry: create a new secret in the app registration, `pnpm exec wrangler secret put M365_CLIENT_SECRET` with the new value, deploy, check one work-account call, then delete the old secret in Entra. No re-link is needed: the stored refresh token stays valid for the same app. Gmail: create a second client secret in the Google client, update `GMAIL_CLIENT_SECRET`, then disable the old one.
+
+**Rotating `LINKED_TOKEN_KEY`.** Changing it makes every stored work-account token unreadable (they are sealed under the old key), so plan to re-link each account right after: `pnpm exec wrangler secret put LINKED_TOKEN_KEY`, deploy, link again. Rotate it if you suspect it leaked, and revoke the app at the provider in that case too.
+
+**Errors you may see in tool results:** `rate_limited` with `retryAfterSec` (provider throttling; retry later); `unsupported` with reason `m365_rejected` or `gmail_rejected` (the provider rejected a search or id); `upstream_unavailable` with reason `m365_status`, `gmail_status` or `linked_token` (provider outage).
+
+---
+
 ## When the Apple Account password changes
 
 Changing your Apple Account password makes Apple **revoke every app-specific password**. The bridge then sees IMAP login refusals, SMTP `535` answers and DAV `401` answers, all at once. The same happens if the stored password is simply wrong.
@@ -524,3 +542,6 @@ First check `account_info` (from Claude) and the owner page: they show the capab
 | `calendar_write_shared_invalid` | A `CALENDAR_WRITE_SHARED` entry ignored | Use ids exactly as `calendar_list_calendars` returns them. |
 | `bridge_disabled_invalid` | `BRIDGE_DISABLED` has an unrecognised value; the bridge is **off** | Set it to `"false"` or `"true"`. |
 | `limit_send_per_day_invalid`, `limit_drafts_per_day_invalid`, `limit_mail_updates_per_day_invalid`, `limit_mail_trash_per_day_invalid`, `limit_calendar_writes_per_day_invalid`, `limit_contact_writes_per_day_invalid`, `limit_deletes_per_day_invalid` | The matching optional `LIMIT_*_PER_DAY` variable is set to something other than a whole number in its range (a sign, a fraction, text, or a number above the maximum). It is **not** read as "no cap": the cap counts as `0`, so that action is refused (for sends, every message becomes a draft) | Set a whole number in the range, or delete the variable (or set it to `""`) for no cap, then deploy. |
+| `m365_config_invalid`, `gmail_config_invalid` | A work account is configured (a variable is set or its switch is on) but an address, tenant or client id is missing or malformed (`common`, `organizations` and `consumers` are not accepted as tenant); that account is off | Set all of its variables as in DEPLOY.md §14, or clear them all. |
+| `m365_client_secret_missing`, `gmail_client_secret_missing` | The account's client secret is not set; it cannot be linked or used | `pnpm exec wrangler secret put M365_CLIENT_SECRET` (or `GMAIL_CLIENT_SECRET`). |
+| `linked_token_key_missing` | A work account is configured but `LINKED_TOKEN_KEY` is missing or weak; no work account can be linked or used | Generate one with `openssl rand -base64 36` and `wrangler secret put LINKED_TOKEN_KEY`; then link again. |

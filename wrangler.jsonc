@@ -27,7 +27,8 @@
     { "name": "RL_AUTH", "namespace_id": "753996", "simple": { "limit": 30, "period": 60 } }
   ],
   "triggers": { "crons": ["17 3 * * *"] },
-  // Secrets (set with `wrangler secret put`, never listed here): APPLE_APP_PASSWORD, SETUP_TOKEN.
+  // Secrets (set with `wrangler secret put`, never listed here): APPLE_APP_PASSWORD, SETUP_TOKEN; for linked work
+  // accounts also LINKED_TOKEN_KEY and M365_CLIENT_SECRET and/or GMAIL_CLIENT_SECRET (docs/DEPLOY.md, "Work mail accounts").
   "vars": {
     "PUBLIC_HOSTNAME": "pyramid.blakeslee.xyz",
     "MAIL_ADDRESS": "andrew@blakeslee.me",
@@ -57,6 +58,15 @@
     //   LIMIT_CONTACT_WRITES_PER_DAY (0–1000), LIMIT_DELETES_PER_DAY (0–100: event and contact deletions).
     "IMAP_MAX_CONNECTIONS": "2",
     "MAILBOX_OVERRIDES": "",
+    // Linked work mail accounts, read-only (docs/DEPLOY.md, "Work mail accounts"). Off until you fill these in, set the
+    // secrets, deploy, link the account on the owner page and switch its CAP_*_MAIL_READ to "true".
+    "CAP_M365_MAIL_READ": "false",
+    "M365_MAIL_ADDRESS": "",
+    "M365_TENANT_ID": "",
+    "M365_CLIENT_ID": "",
+    "CAP_GMAIL_MAIL_READ": "false",
+    "GMAIL_ADDRESS": "",
+    "GMAIL_CLIENT_ID": "",
     "BRIDGE_DISABLED": "false"
   }
 }

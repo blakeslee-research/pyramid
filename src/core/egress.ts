@@ -34,6 +34,57 @@ export interface DavHttpResponse { status: number; headers: Headers; body: strin
 export interface Egress {
   openTcp(service: TcpService, timeoutMs: number): Promise<ByteTransport>;
   davFetch(req: DavHttpRequest): Promise<DavHttpResponse>;
+  linkedFetch(req: LinkedHttpRequest): Promise<LinkedHttpResponse>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Linked work mail accounts (DESIGN §14). Read-only by construction: the two mail APIs accept GET only, the two token
+// endpoints POST only (a fixed grant form; the client credentials are attached here, never by the caller), every host
+// is hard-coded, every path is pinned to the signed-in user's own mailbox, and redirects are never followed.
+
+export type LinkedTarget = 'graph' | 'gmail' | 'm365-token' | 'google-token';
+
+export const LINKED_HOSTS: Readonly<Record<LinkedTarget, string>> = Object.freeze({
+  graph: 'graph.microsoft.com',
+  gmail: 'gmail.googleapis.com',
+  'm365-token': 'login.microsoftonline.com',
+  'google-token': 'oauth2.googleapis.com',
+});
+
+export interface LinkedHttpRequest {
+  target: LinkedTarget;
+  /** Path plus optional query, already percent-encoded. API targets: within the user's own mailbox (see LINKED_API_PATH). */
+  path: string;
+  /** API targets only (required): the access token. */
+  bearer?: string;
+  /** Token targets only (required): the grant parameters; client_id and client_secret are added by egress. */
+  form?: Readonly<Record<string, string>>;
+  timeoutMs: number; maxResponseBytes: number;
+}
+export interface LinkedHttpResponse { status: number; headers: Headers; bytes: Uint8Array }
+
+/** API path prefixes: Graph `/v1.0/me` (the signed-in user only) and Gmail `/gmail/v1/users/me/`. */
+export const LINKED_API_PATH: Readonly<Record<'graph' | 'gmail', RegExp>> = Object.freeze({
+  graph: /^\/v1\.0\/me(?:[/?]|$)/,
+  gmail: /^\/gmail\/v1\/users\/me\//,
+});
+/** RFC 3986 path and query characters (no fragment, no space, no backslash). */
+const LINKED_PATH_RE = /^\/[A-Za-z0-9\-._~%!$&'()*+,;=:@/?]{0,8190}$/;
+const LINKED_BEARER_RE = /^[A-Za-z0-9\-._~+/=]{10,8192}$/;
+const LINKED_FORM_KEYS: ReadonlySet<string> = new Set(['grant_type', 'code', 'redirect_uri', 'code_verifier', 'refresh_token', 'scope']);
+const LINKED_GRANT_TYPES: ReadonlySet<string> = new Set(['authorization_code', 'refresh_token']);
+/** Graph: immutable ids, so a message keeps its id when it moves between folders. */
+const GRAPH_PREFER = 'IdType="ImmutableId"';
+
+/** A path segment that is a dot segment, literally or percent-encoded. */
+const DOT_SEGMENT_RE = /^(?:\.|%2e){1,2}$/i;
+
+/** Allowed characters only, and a pathname without dot segments or empty segments (no `//`). */
+export function cleanLinkedPath(path: unknown): path is string {
+  if (typeof path !== 'string' || !LINKED_PATH_RE.test(path)) return false;
+  const pathname = path.split('?', 1)[0] ?? '';
+  const segs = pathname.split('/').slice(1);
+  return !segs.some((s, i) => DOT_SEGMENT_RE.test(s) || (s === '' && i < segs.length - 1));
 }
 
 export type ConnectFn = (addr: { hostname: string; port: number }, opts: { secureTransport: 'on' | 'starttls'; allowHalfOpen: false }) => ByteTransport;
@@ -110,6 +161,37 @@ async function readBodyCapped(res: Response, maxBytes: number): Promise<string> 
     out += decoder.decode(chunk, { stream: true });
   }
   return out + decoder.decode();
+}
+
+/** The whole body as bytes, refusing more than `maxBytes` (declared or actual) with too_large. */
+async function readBytesCapped(res: Response, maxBytes: number, reason: string): Promise<Uint8Array> {
+  const declared = res.headers.get('content-length');
+  if (declared !== null && /^\d+$/.test(declared) && Number(declared) > maxBytes) {
+    await res.body?.cancel().catch(() => undefined);
+    throw new BridgeError('too_large', { reason });
+  }
+  if (res.body === null) return new Uint8Array(0);
+  const reader = res.body.getReader();
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const chunk = value instanceof Uint8Array ? value : new Uint8Array(value as ArrayBuffer);
+    total += chunk.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new BridgeError('too_large', { reason });
+    }
+    parts.push(chunk);
+  }
+  const out = new Uint8Array(total);
+  let o = 0;
+  for (const p of parts) {
+    out.set(p, o);
+    o += p.byteLength;
+  }
+  return out;
 }
 
 /** Test-only replacements for the final I/O call (never passed by production code; source-scanned). */
@@ -233,5 +315,83 @@ function buildEgress(env: Env, cfg: Config, impl?: EgressImpl): Egress {
     }
   }
 
-  return { openTcp, davFetch };
+  /** The OAuth client of a token target: from the config and the provider's secret; missing → disabled. */
+  function linkedClient(target: 'm365-token' | 'google-token'): { clientId: string; secret: string; path: string } {
+    if (target === 'm365-token') {
+      const a = cfg.linked.m365;
+      const secret = env.M365_CLIENT_SECRET;
+      if (a === null || typeof secret !== 'string' || secret.length === 0) throw new BridgeError('disabled');
+      return { clientId: a.clientId, secret, path: `/${a.tenant}/oauth2/v2.0/token` };
+    }
+    const a = cfg.linked.gmail;
+    const secret = env.GMAIL_CLIENT_SECRET;
+    if (a === null || typeof secret !== 'string' || secret.length === 0) throw new BridgeError('disabled');
+    return { clientId: a.clientId, secret, path: '/token' };
+  }
+
+  async function linkedFetch(req: LinkedHttpRequest): Promise<LinkedHttpResponse> {
+    // 1. Validate everything before any credential is attached.
+    if (req === null || typeof req !== 'object' || !Object.prototype.hasOwnProperty.call(LINKED_HOSTS, req.target)) throw new BridgeError('internal');
+    if (!Number.isFinite(req.timeoutMs) || req.timeoutMs <= 0 || !Number.isFinite(req.maxResponseBytes) || req.maxResponseBytes <= 0) {
+      throw new BridgeError('internal');
+    }
+    if (!cleanLinkedPath(req.path)) throw new BridgeError('internal');
+    const headers = new Headers();
+    let method: 'GET' | 'POST';
+    let body: string | undefined;
+    if (req.target === 'graph' || req.target === 'gmail') {
+      if (req.form !== undefined || !LINKED_API_PATH[req.target].test(req.path)) throw new BridgeError('internal');
+      if (typeof req.bearer !== 'string' || !LINKED_BEARER_RE.test(req.bearer)) throw new BridgeError('internal');
+      method = 'GET';
+      headers.set('Authorization', `Bearer ${req.bearer}`);
+      if (req.target === 'graph') headers.set('Prefer', GRAPH_PREFER);
+    } else {
+      if (req.bearer !== undefined || req.form === null || typeof req.form !== 'object') throw new BridgeError('internal');
+      const client = linkedClient(req.target);
+      if (req.path !== client.path) throw new BridgeError('internal');
+      const form = new URLSearchParams();
+      for (const [k, v] of Object.entries(req.form)) {
+        if (!LINKED_FORM_KEYS.has(k) || typeof v !== 'string' || v.length === 0 || v.length > 8192) throw new BridgeError('internal');
+        form.set(k, v);
+      }
+      if (!LINKED_GRANT_TYPES.has(form.get('grant_type') ?? '')) throw new BridgeError('internal');
+      // 2. Only after validation: the client credentials (client_secret_post, accepted by both providers).
+      form.set('client_id', client.clientId);
+      form.set('client_secret', client.secret);
+      method = 'POST';
+      body = form.toString();
+      headers.set('Content-Type', 'application/x-www-form-urlencoded');
+    }
+    headers.set('User-Agent', USER_AGENT);
+    const url = `https://${LINKED_HOSTS[req.target]}${req.path}`;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), req.timeoutMs);
+    try {
+      let res: Response;
+      try {
+        res = await fetchImpl(url, {
+          method, headers, ...(body !== undefined ? { body } : {}), redirect: 'manual', signal: controller.signal,
+        });
+      } catch {
+        throw new BridgeError('upstream_unavailable', { reason: controller.signal.aborted ? 'timeout' : 'network' });
+      }
+      // Never followed: none of these endpoints redirects a legitimate request.
+      if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel().catch(() => undefined);
+        throw new BridgeError('upstream_unavailable', { reason: 'redirect_rejected' });
+      }
+      try {
+        const bytes = await readBytesCapped(res, req.maxResponseBytes, `${req.target}_response`);
+        return { status: res.status, headers: res.headers, bytes };
+      } catch (e) {
+        if (e instanceof BridgeError) throw e;
+        throw new BridgeError('upstream_unavailable', { reason: controller.signal.aborted ? 'timeout' : 'network' });
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return { openTcp, davFetch, linkedFetch };
 }

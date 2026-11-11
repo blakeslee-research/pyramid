@@ -8,10 +8,20 @@ export type EventId = string;      // 'e1.' + b64url(resource path as received)
 export type ContactId = string;    // 'c1.' + b64url(resource path as received)
 export type RecurrenceId = string; // ORIGINAL instance start: timed 'YYYY-MM-DDTHH:MM:SSZ' (UTC); all-day 'YYYY-MM-DD'
 
+// Linked work accounts (DESIGN §14), read-only, so these ids are accepted only by the mail read tools:
+export type M365MessageId = string;   // 'mo1.' + b64url(utf8 Microsoft Graph immutable message id)
+export type GmailMessageId = string;  // 'mg1.' + Gmail message id (lowercase hex)
+/** Which mail account a message id belongs to. */
+export type MailAccount = 'icloud' | 'm365' | 'gmail';
+
 export const ID_PATTERNS: {
-  message: RegExp; calendar: RegExp; event: RegExp; contact: RegExp; cursor: RegExp;
+  message: RegExp; m365Message: RegExp; gmailMessage: RegExp; anyMessage: RegExp;
+  calendar: RegExp; event: RegExp; contact: RegExp; cursor: RegExp;
 } = {
   message: /^m1\.[A-Za-z0-9_-]{1,700}\.[1-9]\d{0,9}\.[1-9]\d{0,9}$/,
+  m365Message: /^mo1\.[A-Za-z0-9_-]{8,700}$/,
+  gmailMessage: /^mg1\.[0-9a-f]{6,32}$/,
+  anyMessage: /^(?:m1\.[A-Za-z0-9_-]{1,700}\.[1-9]\d{0,9}\.[1-9]\d{0,9}|mo1\.[A-Za-z0-9_-]{8,700}|mg1\.[0-9a-f]{6,32})$/,
   calendar: /^k1\.[A-Za-z0-9_-]{4,1400}$/,
   event: /^e1\.[A-Za-z0-9_-]{4,1400}$/,
   contact: /^c1\.[A-Za-z0-9_-]{4,1400}$/,
@@ -57,6 +67,47 @@ export function decodeMessageId(id: string): { mailbox: string; uidValidity: num
   return { mailbox, uidValidity, uid };
 }
 
+/** The account a well-formed message id of any account belongs to; null when it matches none of the patterns. */
+export function messageAccount(id: unknown): MailAccount | null {
+  if (typeof id !== 'string') return null;
+  if (ID_PATTERNS.message.test(id)) return 'icloud';
+  if (ID_PATTERNS.m365Message.test(id)) return 'm365';
+  if (ID_PATTERNS.gmailMessage.test(id)) return 'gmail';
+  return null;
+}
+
+/** A Graph message id: printable ASCII without spaces (Graph ids are base64 with '-', '_', '=' or '/'), ≤ 512 chars. */
+const GRAPH_ID_RE = /^[!-~]{1,512}$/;
+/** A Gmail message id: lowercase hex. */
+const GMAIL_ID_RE = /^[0-9a-f]{6,32}$/;
+
+export function encodeM365MessageId(graphId: string): M365MessageId {
+  if (typeof graphId !== 'string' || !GRAPH_ID_RE.test(graphId)) throw new BridgeError('internal');
+  const id = `mo1.${b64urlEncode(graphId)}`;
+  if (!ID_PATTERNS.m365Message.test(id)) throw new BridgeError('internal');
+  return id;
+}
+
+/** Throws invalid_input{field} unless the id is a well-formed Microsoft 365 message id. */
+export function decodeM365MessageId(id: string, field = 'id'): string {
+  const bad = (): never => { throw new BridgeError('invalid_input', { field }); };
+  if (typeof id !== 'string' || !ID_PATTERNS.m365Message.test(id)) return bad();
+  const graphId = decodeUtf8B64(id.slice(4));
+  if (graphId === null || !GRAPH_ID_RE.test(graphId)) return bad();
+  return graphId;
+}
+
+export function encodeGmailMessageId(gmailId: string): GmailMessageId {
+  if (typeof gmailId !== 'string' || !GMAIL_ID_RE.test(gmailId)) throw new BridgeError('internal');
+  return `mg1.${gmailId}`;
+}
+
+/** Throws invalid_input{field} unless the id is a well-formed Gmail message id. */
+export function decodeGmailMessageId(id: string, field = 'id'): string {
+  if (typeof id !== 'string' || !ID_PATTERNS.gmailMessage.test(id)) throw new BridgeError('invalid_input', { field });
+  return id.slice(4);
+}
+
 type PathKind = 'k1' | 'e1' | 'c1';
 const PATH_PATTERN: Record<PathKind, RegExp> = { k1: ID_PATTERNS.calendar, e1: ID_PATTERNS.event, c1: ID_PATTERNS.contact };
 const PATH_FIELD: Record<PathKind, string> = { k1: 'calendarId', e1: 'eventId', c1: 'id' };
@@ -81,7 +132,11 @@ export function decodePathId(kind: PathKind, id: string): string {
   return path;
 }
 
-export type CursorKind = 'mail' | 'cal' | 'card';
+/** 'graph' and 'gmail': mail_search pages of the linked accounts (f: folder reference, t: the provider's page token). */
+export type CursorKind = 'mail' | 'cal' | 'card' | 'graph' | 'gmail';
+
+/** A provider page token carried in a linked-account cursor (each provider re-validates its own form). */
+const PAGE_TOKEN_RE = /^[A-Za-z0-9._~%+/=:!*'(),-]{1,4096}$/;
 export interface CursorState { k: CursorKind; q: string; [field: string]: string | number }
 
 /** Longest mail folder name (UTF-16 code units) a cursor carries; shared by encodeCursor and decodeCursor. */
@@ -108,8 +163,27 @@ function validCursorFields(s: Record<string, unknown>, kind: CursorKind): boolea
       && typeof s.uv === 'number' && isUint32Positive(s.uv)
       && typeof s.u === 'number' && isUint32Positive(s.u);
   }
+  if (kind === 'graph' || kind === 'gmail') {
+    if (keys !== 'f,k,q,t') return false;
+    const f = s.f;
+    return typeof f === 'string' && f.length > 0 && f.length <= MAX_CURSOR_FOLDER_CHARS && !/[\u0000-\u001f\u007f]/.test(f)
+      && typeof s.t === 'string' && PAGE_TOKEN_RE.test(s.t);
+  }
   if (keys !== 'k,o,q') return false;
   return typeof s.o === 'number' && Number.isInteger(s.o) && s.o >= 0 && s.o <= 1_000_000;
+}
+
+/** The kind a cursor claims (for routing only: decodeCursor still validates it in full); null when unreadable. */
+export function cursorKindOf(c: unknown): CursorKind | null {
+  if (typeof c !== 'string' || !ID_PATTERNS.cursor.test(c)) return null;
+  const json = decodeUtf8B64(c.slice(3));
+  if (json === null) return null;
+  try {
+    const k: unknown = (JSON.parse(json) as { k?: unknown } | null)?.k;
+    return k === 'mail' || k === 'cal' || k === 'card' || k === 'graph' || k === 'gmail' ? k : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Throws invalid_input{field:'cursor'} on any malformation or kind/query mismatch. */

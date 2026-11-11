@@ -19,6 +19,7 @@ Goals:
 - **G4** Outbound gate "allowlist, else draft". Mail is sent only when every recipient is allowlisted; otherwise it is saved as a draft. Calendar attendees follow the same allowlist. No tool can edit the allowlist; it is never derived from contacts.
 - **G5** Integrity: writes to shared/published calendars are refused by default; contact email/phone/URL/address values the bridge did not create can be added to but never replaced, and the identity (names, nickname, organization) of such contacts can only be filled in; no two contacts may share a display name; nothing is moved into Drafts or Sent; overwritten or deleted events and contacts are backed up for 30 days; every write is in an audit log.
 - **G5a** Optional volume caps (owner decision of 2026-11-11, Appendix E.3): each per-day action cap (sends, drafts, mail updates, moves to Trash, calendar writes, contact writes, deletes) exists only if the owner configures it. None is set in the shipped configuration, so by default the bridge does not bound how much the agent does in a day; usage is still counted and shown.
+- **G5b** Read-only work mail (§14): the owner's Microsoft 365 and Gmail work mailboxes can be linked on `/owner` and read through the same mail tools; nothing in a work account can be changed or sent through the bridge.
 - **G6** Strong offline verification (workerd unit tests, protocol integration tests against open-source servers) plus a live checklist for the owner.
 
 Non-goals for v1:
@@ -1102,6 +1103,14 @@ Test paths are relative to `test/`.
 | SEC-64 | Moves into Trash (`trash`, or `moveTo` resolving to a Trash folder) are counted in `mail-trash` for every message not already there, after `mail-updates` and before any write. The count is a cap only when the owner sets `LIMIT_MAIL_TRASH_PER_DAY` (off by default): then it is all-or-nothing and, when refused, → `daily_cap_reached{reason:'daily_trash_cap', limit, hint}` and nothing moves. With no cap the moves are counted but not limited. `account_info` reports `mailTrash` and `mailTrashPerDay` (`null` = no cap). | M, T | `unit/mail/service.test.ts`, `unit/mcp/tools-account.test.ts`, `unit/core/config.test.ts`, `e2e/mcp.test.ts`, `integration/imap.itest.ts` |
 | SEC-65 | DO storage is bounded: `recordAudit` keeps at most `LIMITS.auditMaxRows` (100,000) rows, dropping the oldest in the same transaction; `putBackup` refuses (rolled back, no id) when the stored bodies plus the new one would exceed `LIMITS.backupMaxTotalBytes` (10⁹ UTF-8 bytes), so the write that needs it fails closed (`internal{reason:'backup_failed'}`). With no daily caps, these two bounds (plus iCloud's own limits) are the only limits on how much can be written and deleted in a day; a flood of actions can push older audit rows out. `/owner` shows `storageStats()` against both bounds, highlighted at ≥ 90 %. | A, C, K | `unit/state/audit.test.ts`, `unit/state/backup.test.ts`, `unit/auth/pages.test.ts`, `unit/auth/owner.test.ts` |
 | SEC-66 | Nothing test-only runs in a deployment, and nothing at module load is refused by the runtime: every exported function-valued or mutable `__` hook (and the DO's replaceable clock) is inert unless `isTestMode()` (the canonical `import.meta.env?.MODE === 'test'` check, defined in the module that uses it); no module calls random, crypto, timers or clocks at load time; the Worker boots under `wrangler dev`. | S, A, T | `security/source-scan.test.ts` (test-seam and module-scope rules), `pnpm run test:boot` (`e2e/boot-smoke.sh`) |
+| SEC-67 | Work accounts are read-only by construction: `linkedFetch` sends only GET to `graph.microsoft.com` under `/v1.0/me` and to `gmail.googleapis.com` under `/gmail/v1/users/me/`, only POST to the two token endpoints (configured tenant path or `/token`) with an allowlisted grant form, follows no redirect, and refuses dot segments, empty segments and any other host or path before attaching a credential. | S | `unit/linked/egress.test.ts`, `unit/linked/graph.test.ts`, `unit/linked/gmail.test.ts`, `e2e/linked.test.ts` |
+| SEC-68 | Provider client secrets are read only by `core/egress.ts` and attached only to token-endpoint requests; `LINKED_TOKEN_KEY` is read only by `linked/seal.ts`; neither, nor any refresh or access token, appears in a log line, tool result, page or error. | S, A | `unit/linked/egress.test.ts`, `unit/linked/graph.test.ts`, `unit/linked/gmail.test.ts`, `unit/auth/link-account.test.ts`, `e2e/linked.test.ts` |
+| SEC-69 | Refresh tokens are stored only sealed (AES-256-GCM, key by HKDF from `LINKED_TOKEN_KEY`, AAD bound to provider and address); the DO refuses an unsealed value; a token opens only for its provider and address under the same key. | A | `unit/linked/seal-config.test.ts`, `unit/state/linked.test.ts` |
+| SEC-70 | Linking requires the owner session that started it: the callback exchanges nothing; finish checks `Origin`, the session, the state's MAC under that session, its 15-minute expiry and single use, and only then exchanges the code (PKCE S256). | A | `unit/auth/link-account.test.ts` |
+| SEC-71 | A link is stored only when the granted scopes are within the read-only set, a refresh token was issued, and the token's identity equals the configured work address; otherwise nothing is stored. | A | `unit/auth/link-account.test.ts`, `unit/linked/seal-config.test.ts` |
+| SEC-72 | Unlinking, re-linking and configuration changes take effect on the next call: each call reads the link from the DO; a cached access token is used only for the same `linkId`; rotation never resurrects or overwrites a newer link; an address mismatch or an unopenable token needs a re-link. | A, M | `unit/linked/graph.test.ts`, `unit/state/linked.test.ts` |
+| SEC-73 | Linked-account content gets exactly the iCloud hygiene: raw messages go through `parseMessage`/`extractAttachment`; large messages are rebuilt from allowlisted headers and one body part through the same parser; listings use `parseHeaderFields` on single-line header values; every result is in the untrusted envelope. | M, T | `unit/linked/graph.test.ts`, `unit/linked/gmail.test.ts`, `e2e/linked.test.ts` |
+| SEC-74 | The account a call reaches is decided by the validated `account`, id or cursor, and its family is re-checked per call (`disabled` before any service call); the write tools accept iCloud ids only. | T | `unit/mcp/tools-linked.test.ts` |
 
 ---
 
@@ -1570,6 +1579,12 @@ None of the automated layers covers the real Claude client (Duet included), real
 - **U-18 The IMAP login name.** Default: the full `MAIL_ADDRESS`. Fallback: `IMAP_USERNAME` = the local part.
 - **U-19 Unattended or scheduled Duet runs.** Whether Duet uses a custom connector while the owner is away (refreshing tokens by itself), and how a run behaves once a new authorization is needed (arming and the passkey require the owner). No bridge-side fallback; the requirement is deliberate.
 - **U-20 The DAV login name.** Default: the Apple Account email in `DAV_USERNAME` (it must be an email address). Fallback for accounts that sign in with a phone number or whose Apple Account email differs: the `@icloud.com` address.
+- **U-21 Microsoft 365 linking in the owner's tenant.** The tenant may require admin consent for `Mail.Read`, or block user consent to third-party apps. Fallback: an administrator grants consent to the app registration; otherwise the account cannot be linked.
+- **U-22 The scope string Microsoft returns.** The check accepts both `Mail.Read` and `https://graph.microsoft.com/Mail.Read` forms. If an admin pre-consented broader permissions to the app, linking is refused by design; fix the registration.
+- **U-23 Google Workspace policy.** The Workspace admin may restrict third-party API access or require the app to be trusted. An OAuth consent screen in "Testing" status issues refresh tokens that expire after 7 days; use user type "Internal" (Workspace) or publish the app. Fallback: re-link weekly.
+- **U-24 Graph KQL search and the size property.** `$search` word semantics and the `Integer 0x0E08` size property are as documented; if the size is missing, messages are fetched raw up to 4 MiB and otherwise rebuilt.
+- **U-25 Refresh-token lifetime.** Microsoft refresh tokens last 90 days and rotate on use; tenant policies (Conditional Access sign-in frequency) can shorten that. Gmail tokens stay valid until revoked (except U-23). When one expires, calls answer `upstream_auth_failed{relink_required}` and the owner re-links.
+- **U-26 Provider throttling.** Graph and Gmail per-user quotas are far above a single agent's use; a 429 is surfaced as `rate_limited` with `Retry-After`.
 
 `docs/LIVE-TEST.md` has a concrete check, expected result and fallback for every U-item (its index maps them).
 
@@ -1614,6 +1629,114 @@ None required. Defaults chosen: no daily action caps (owner decision of 2026-11-
 - Dev: `wrangler@4.160.0`, `vitest@5.1.0`, `@cloudflare/vitest-plugin@1.7.0`, `typescript@6.0.3`, and `@types/node` (latest 22.x at scaffold time, pinned exactly; used only by the Node integration adapters): `22.20.5`.
 - vitest's required peer `vite` is not a direct dependency; pnpm's `autoInstallPeers` (default) installs it and the lockfile pins it (`vite@8.3.7`). Optional peers (wrangler's `@cloudflare/workers-types`) are not installed (Appendix C).
 - Runtime types come from `wrangler types --include-env=false`; `@cloudflare/workers-types` is not installed.
+
+---
+
+## 14. Linked work mail accounts (Microsoft 365, Gmail), read-only
+
+Added 2026-11-11 at the owner's request: agents read the owner's **work** mail through the same connector as the
+personal iCloud mail, instead of through separate official Microsoft 365 or Gmail connectors. One funnel means one
+place where the owner's gates, envelope, audit trail and kill switches apply, and one connector to arm and approve.
+
+**Scope.** Mail only, and **read only**: list folders, search, read a message, read a text-like attachment. Nothing in
+a work account can be changed, moved, drafted, sent or deleted through the bridge, and the design makes that
+structural (§14.2, §14.3), not a matter of which tools happen to be listed. Calendar and contacts of work accounts are
+out of scope. One account per provider.
+
+### 14.1 Configuration
+| Variable / secret | Meaning |
+|---|---|
+| `CAP_M365_MAIL_READ`, `CAP_GMAIL_MAIL_READ` | Family switches `m365.mail.read`, `gmail.mail.read` (`"true"` = on; anything else off). Shipped `"false"`. |
+| `M365_MAIL_ADDRESS`, `M365_TENANT_ID`, `M365_CLIENT_ID` | The work address the link must belong to; the Entra tenant (GUID or verified domain; `common`, `organizations` and `consumers` are refused, so only an account of that tenant can be linked); the app registration's client id (GUID). |
+| `GMAIL_ADDRESS`, `GMAIL_CLIENT_ID` | The work address; the Google OAuth client id (type "Web application"). |
+| secrets `M365_CLIENT_SECRET`, `GMAIL_CLIENT_SECRET` | The providers' client secrets; read only by `core/egress.ts`, which attaches them to token requests itself. |
+| secret `LINKED_TOKEN_KEY` | ≥ 32 random characters (the `SETUP_TOKEN` strength rule). HKDF-SHA-256 derives from it the AES-256-GCM key that seals stored refresh tokens and the HMAC key of the linking state. Read only by `linked/seal.ts`. |
+
+A provider is *configured* once any of its variables is set (or its switch is on); then all must be valid, else it is
+`null` with `<p>_config_invalid`. It is *linkable* when configured, its client secret is set and `LINKED_TOKEN_KEY` is
+strong (`m365_client_secret_missing`, `gmail_client_secret_missing`, `linked_token_key_missing` otherwise). Its family
+is *effective* when its switch is on and it is linkable. The linked families are independent of the Apple password and
+of the iCloud families.
+
+### 14.2 Egress (`core/egress.ts` `linkedFetch`)
+Four hard-coded hosts: `graph.microsoft.com`, `gmail.googleapis.com` (the APIs), `login.microsoftonline.com`,
+`oauth2.googleapis.com` (the token endpoints). Rules, all checked before any credential is attached:
+- API targets accept **GET only** (there is no way to pass a method or a body), require a bearer token, and a path under
+  `/v1.0/me` (Graph) or `/gmail/v1/users/me/` (Gmail): the signed-in user's own mailbox, never another user's. Graph
+  requests carry `Prefer: IdType="ImmutableId"` so message ids survive moves.
+- Token targets accept **POST only**, exactly `/<configured tenant>/oauth2/v2.0/token` or `/token`, with a form whose
+  keys are limited to `grant_type` (`authorization_code` or `refresh_token`), `code`, `redirect_uri`, `code_verifier`,
+  `refresh_token`, `scope`; egress then adds `client_id` and `client_secret` (client_secret_post).
+- Paths: RFC 3986 path/query characters only, no fragment, no dot segments (literal or `%2e`), no empty segments.
+- Redirects are never followed (any 3xx → `upstream_unavailable{redirect_rejected}`); bodies are bounded.
+
+### 14.3 Linking and token storage
+Linking is an owner action (passkey session) with OAuth 2.0 authorization code + PKCE S256 (`auth/link-account.ts`):
+1. `GET /owner/link/start?provider=…` (session required) → 303 to the provider's authorize endpoint with
+   `redirect_uri=https://<host>/owner/link/callback`, the read-only scopes (`offline_access Mail.Read User.Read`;
+   `gmail.readonly` with `access_type=offline&prompt=consent`), a `login_hint` of the configured address, and
+   `state = <p>.<nonce>.<exp>.<HMAC(p, nonce, exp, session token hash)>` (15 minutes). The PKCE verifier is
+   `HMAC('pkce.' + nonce)`, so nothing is stored between start and finish.
+2. `GET /owner/link/callback` — the provider's redirect is a cross-site navigation, so the `SameSite=Strict` session
+   cookie is **not** sent. The callback therefore exchanges nothing: it checks the state's form and expiry and shows a
+   "Finish linking" form (referrer policy `same-origin`, so its POST carries `Origin`). A provider `error` is shown as a
+   code from `[a-z_]` only.
+3. `POST /owner/link/finish` — `Origin` = ours, owner session, the state's MAC under **this** session, not expired, and
+   single use (`claimUse('owner-action', sha256('link:' + state))`). Then: code exchange; the granted scopes must be a
+   subset of the read-only set (`Mail.Read`, `User.Read`, OpenID scopes; `gmail.readonly`) — anything more (an app
+   registration with `Mail.ReadWrite` or `Mail.Send`, say) is refused and nothing is stored; a refresh token must be
+   present; the token's identity (`/me` mail or UPN; Gmail profile address) must equal the configured address. The
+   refresh token is sealed (AES-GCM, AAD `linked:<p>:<address>`) and stored with `linkedPut`, which issues a random
+   `linkId`.
+
+The Durable Object (schema v3) holds one row per provider: address, sealed token, `linkId`, timestamps.
+`linkedRotate(p, linkId, sealed)` replaces the sealed token only while that link is current, so a refresh racing an
+unlink or re-link can neither resurrect nor overwrite it. Unlinking (`linked-unlink` owner action) deletes the row.
+
+### 14.4 Access per call (`linked/access.ts`)
+Every call first reads the link from the DO (not linked → `disabled{account_not_linked}` with a hint; linked to another
+address than the configured one, or not openable with the current key → `disabled{relink_required}`), so an unlink
+takes effect on the next call. Access tokens live only in isolate memory, keyed by `linkId`; a refresh opens the sealed
+token, calls the token endpoint and, when the provider rotates (Microsoft), seals and stores the new refresh token.
+Refreshes are single-flight within a call (folder listings run requests in parallel). A 401 refreshes once and retries;
+a 5xx/429 without `Retry-After` is retried once. Status mapping: 401/403 → `upstream_auth_failed` (`linked_auth`,
+`linked_forbidden`), refused grant → `upstream_auth_failed{relink_required}`, 404/410 → `not_found`, 429 →
+`rate_limited{retryAfterSec}`, 400 → `unsupported`, else `upstream_unavailable`, each with a provider-specific hint
+and never upstream text.
+
+### 14.5 Services (`linked/graph.ts`, `linked/gmail.ts`)
+Both implement `ReadMailService` (`listFolders`, `search`, `get`, `getAttachment`) with the iCloud DTOs.
+- **Ids.** `mo1.` + base64url(Graph immutable id); `mg1.` + Gmail hex id. Cursors of kind `graph` / `gmail` carry the
+  folder reference and the provider's page token only (the bridge rebuilds every request; a `nextLink` is never
+  followed as given).
+- **Folders.** Graph: all folders breadth first (≤ 1,000, ≤ 60 listing requests) named by path (`Inbox/Clients`), roles
+  from the well-known folders. Gmail: labels as folders (system labels INBOX, SENT, DRAFT, SPAM, TRASH, STARRED,
+  IMPORTANT; views such as UNREAD and CATEGORY_* are not listed) plus the pseudo-folder `All Mail`; Gmail has no
+  archive role (an `archive` search explains this).
+- **Search.** Graph without text terms: `$filter` (receivedDateTime first, as Graph requires) + `$orderby`; with text
+  terms one KQL `$search` (words per property, special characters dropped) and unread/flagged filtered locally (a page
+  can hold fewer items). Gmail: one `q` with quoted terms, `after:`/`before:` as UTC epoch seconds, `is:unread`,
+  `is:starred`, plus `labelIds`; then one metadata GET per hit (≤ 5 in parallel), headers parsed by
+  `parseHeaderFields` from a single-line header block.
+- **Read.** Messages ≤ `fullParseMaxBytes` are fetched raw (Graph `/$value`; Gmail `format=raw`) and parsed by
+  `parseMessage`, so hygiene, the envelope and attachment indexes are exactly those of iCloud; `getAttachment` uses
+  `extractAttachment` on the same bytes. Larger messages are never fetched raw: their transport headers and one body
+  part (HTML preferred) come from the structured form and are run through the same parser
+  (`common.ts synthesizeAndParse`); attachments are listed from metadata with `readable: false`,
+  `attachmentsComplete: false`, and `getAttachment` answers `too_large`, as for large iCloud messages.
+- Gmail flags: seen = no `UNREAD`, flagged = `STARRED`; Graph: `isRead`, `flag.flagStatus`. `answered` is always false.
+
+### 14.6 Tools
+The four mail read tools serve every effective mail account and are listed when at least one is effective (their family
+is any of `mail.read`, `m365.mail.read`, `gmail.mail.read`). `mail_list_folders` and `mail_search` take an optional
+`account` (`icloud` | `m365` | `gmail`; default the first effective in that order, or the cursor's account);
+`mail_get` and `mail_get_attachment` take the account from the id. Each call re-checks the family of the account it
+reaches (`disabled{<account>_disabled}`). Results carry `account`. The write tools keep accepting iCloud ids only, so a
+work-account id is `invalid_input` there. `account_info` lists `mailAccounts` (address, access, and for work accounts
+whether they are linked, from a DO read; no provider call).
+
+### 14.7 Requirements (SEC-67 … SEC-74) and unverified items
+See the table in §8.2. Live-only items U-21 … U-26 are in §12.2 and `docs/LIVE-TEST.md` §10.
 
 ---
 

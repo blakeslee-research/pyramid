@@ -3,10 +3,16 @@
 import { createCalendarService } from '../calendar/service';
 import { createContactsService } from '../contacts/service';
 import type { AppDeps, ServiceContext } from '../core/context';
-import type { CalendarService, ContactsService, MailService } from '../core/services';
+import type { CalendarService, ContactsService, MailService, ReadMailService } from '../core/services';
+import { createGmailMailService } from '../linked/gmail';
+import { createGraphMailService } from '../linked/graph';
 import { createMailService } from '../mail/service';
 
-export type Services = { mail: MailService | null; calendar: CalendarService | null; contacts: ContactsService | null };
+/** `m365` and `gmail`: the linked work mail accounts (DESIGN §14), read-only. */
+export type Services = {
+  mail: MailService | null; calendar: CalendarService | null; contacts: ContactsService | null;
+  m365: ReadMailService | null; gmail: ReadMailService | null;
+};
 
 type ServicesFactory = (deps: AppDeps, sctx: ServiceContext) => Services;
 
@@ -56,5 +62,7 @@ export function createServices(deps: AppDeps, sctx: ServiceContext): Services {
     mail: buildGroup(sctx, 'mail', e['mail.read'] || e['mail.write'] || e['mail.send'], () => createMailService(deps, sctx)),
     calendar: buildGroup(sctx, 'calendar', e['calendar.read'] || e['calendar.write'], () => createCalendarService(deps, sctx)),
     contacts: buildGroup(sctx, 'contacts', e['contacts.read'] || e['contacts.write'], () => createContactsService(deps, sctx)),
+    m365: buildGroup(sctx, 'm365', e['m365.mail.read'], () => createGraphMailService(deps, sctx)),
+    gmail: buildGroup(sctx, 'gmail', e['gmail.mail.read'], () => createGmailMailService(deps, sctx)),
   };
 }

@@ -246,7 +246,8 @@ describe('every tool, end to end, with the outbound gates', () => {
     const r = plainResult(await mcp.call('account_info', {}));
     expect(r).toMatchObject({ mailAddress: OWNER, ownerTimeZone: 'UTC' });
     expect([...r.outboundAllowlist].sort()).toEqual([FRIEND, OWNER]);
-    expect(Object.values(r.capabilities)).toEqual(Array(7).fill(true));
+    // The seven iCloud families on; the two linked work-account families are not configured in this world.
+    expect(Object.values(r.capabilities)).toEqual([...Array(7).fill(true), false, false]);
     expect(r.health).toEqual({ circuitOpen: false, configProblems: [] });
     expect(w.egressCalls.length).toBe(before);
   });

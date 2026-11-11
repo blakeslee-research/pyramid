@@ -280,6 +280,7 @@ describe('BridgeState (real object only)', () => {
     await s.state.setOAuthClientId('kept-across-migration');
     await s.state.claimOnce('authcode', 'kept-claim', 600);
     await runInDurableObject(s.stub!, (_i, st) => {
+      st.storage.sql.exec('DROP TABLE linked_accounts');   // v3
       for (const col of ['challenge_key', 'grants_not_before', 'grant_clock']) st.storage.sql.exec(`ALTER TABLE control DROP COLUMN ${col}`);
       st.storage.sql.exec(`UPDATE schema_meta SET v = 1 WHERE k = 'version'`);
     });

@@ -11,7 +11,7 @@ import type {
   AppleService, AuditEntry, BackupKind, BackupMeta, BridgeStateApi, CacheKey, CardIndexEntry, ChallengePurpose, CircuitState,
   ConnectArmTake, ControlState, EnrollInput, EnrollOutcome, EnrollmentState, IdemBeginResult, LeaseKind, LeaseResult, LockoutScope,
   LockoutStatus, OnceNamespace, QuotaKey, QuotaResult, StorageStats, StoredCredential, UseKind,
-  DailyQuotaKey,
+  DailyQuotaKey, LinkedAccountInfo, LinkedAccountRecord, LinkedProviderKey,
 } from '../../src/core/state';
 
 /** A manually advanced clock. */
@@ -39,6 +39,8 @@ const QUOTA_KEYS = ['send', 'drafts', 'mail-updates', 'mail-trash', 'calendar-wr
 const DAILY_QUOTA_KEYS = ['send', 'drafts', 'mail-updates', 'mail-trash', 'calendar-writes', 'contact-writes', 'deletes'] as const;
 const CACHE_KEYS = ['dav:caldav', 'dav:carddav', 'mail:folders'] as const;
 const BACKUP_KINDS = ['event', 'contact'] as const;
+const LINKED_PROVIDER_KEYS = ['m365', 'gmail'] as const;
+const SEALED_RE = /^s1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{24,16384}$/;
 
 const LOCKOUT = {
   passkey: { max: 5, windowMs: 15 * 60_000, lockMs: 15 * 60_000 },
@@ -137,6 +139,8 @@ export class FakeState implements BridgeStateApi {
   /** Grant epoch and the logical clock issuing grant stamps (see BridgeState). */
   grantsNotBefore = 0;
   grantClock = 0;
+  /** Linked work mail accounts by provider (sealed refresh tokens). */
+  readonly linked = new Map<LinkedProviderKey, LinkedAccountRecord>();
   private nextBackupId = 1;
   private challengeSeq = 0;
 
@@ -725,5 +729,54 @@ export class FakeState implements BridgeStateApi {
       auditRows: this.audit.length, auditMaxRows: LIMITS.auditMaxRows,
       backups: this.backups.length, backupBytes: this.backupBytes(), backupMaxBytes: LIMITS.backupMaxTotalBytes,
     };
+  }
+
+  // ----- linked work mail accounts (mirror BridgeState exactly) -----
+
+  async linkedGet(provider: LinkedProviderKey): Promise<LinkedAccountRecord | null> {
+    this.enter('linkedGet', [provider]);
+    const p = oneOf(provider, LINKED_PROVIDER_KEYS, 'provider');
+    const r = this.linked.get(p);
+    return r === undefined ? null : clone(r);
+  }
+
+  async linkedPut(provider: LinkedProviderKey, address: string, sealed: string): Promise<LinkedAccountInfo> {
+    this.enter('linkedPut', [provider, address, sealed]);
+    const p = oneOf(provider, LINKED_PROVIDER_KEYS, 'provider');
+    str(address, 'address', 254);
+    if (typeof sealed !== 'string' || !SEALED_RE.test(sealed)) throw invalidArg('sealed');
+    const b = new Uint8Array(16);
+    crypto.getRandomValues(b);
+    const t = this.now();
+    const info: LinkedAccountInfo = { provider: p, address, linkId: b64urlEncode(b), linkedAt: t, updatedAt: t };
+    this.linked.set(p, { ...info, sealed });
+    return clone(info);
+  }
+
+  async linkedRotate(provider: LinkedProviderKey, linkId: string, sealed: string): Promise<boolean> {
+    this.enter('linkedRotate', [provider, linkId, sealed]);
+    const p = oneOf(provider, LINKED_PROVIDER_KEYS, 'provider');
+    if (typeof linkId !== 'string' || !/^[A-Za-z0-9_-]{22}$/.test(linkId)) throw invalidArg('linkId');
+    if (typeof sealed !== 'string' || !SEALED_RE.test(sealed)) throw invalidArg('sealed');
+    const r = this.linked.get(p);
+    if (r === undefined || r.linkId !== linkId) return false;
+    this.linked.set(p, { ...r, sealed, updatedAt: this.now() });
+    return true;
+  }
+
+  async linkedDelete(provider: LinkedProviderKey): Promise<boolean> {
+    this.enter('linkedDelete', [provider]);
+    const p = oneOf(provider, LINKED_PROVIDER_KEYS, 'provider');
+    return this.linked.delete(p);
+  }
+
+  async linkedList(): Promise<LinkedAccountInfo[]> {
+    this.enter('linkedList', []);
+    return LINKED_PROVIDER_KEYS.flatMap((p) => {
+      const r = this.linked.get(p);
+      if (r === undefined) return [];
+      const { sealed: _sealed, ...info } = r;
+      return [clone(info)];
+    });
   }
 }

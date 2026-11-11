@@ -8,8 +8,10 @@
 // Errors: argument violations throw a plain `Error` (they arrive at the caller as a plain Error over RPC
 // and surface as `internal`); every expected outcome is a typed return value (§6.6).
 //
-// Storage hygiene: no secrets are stored. Sessions are stored by token hash; audit rows carry ids, not
-// content; backups carry the previous ICS/VCF body and are deleted after 30 days.
+// Storage hygiene: no plaintext secrets are stored. Sessions are stored by token hash; audit rows carry ids, not
+// content; backups carry the previous ICS/VCF body and are deleted after 30 days. The refresh tokens of linked work
+// mail accounts (§14) are stored only sealed (AES-GCM under a key derived from the LINKED_TOKEN_KEY Worker secret,
+// which this object never sees).
 //
 // Storage bounds (review 2026-11-11), so neither can approach the object's storage limit (after which quotas and
 // leases would fail closed and the owner could not sign in): at most LIMITS.auditMaxRows audit rows (the oldest are
@@ -24,7 +26,7 @@ import type {
   AppleService, AuditEntry, BackupKind, BackupMeta, BridgeStateApi, CacheKey, CardIndexEntry, ChallengePurpose, CircuitState,
   ConnectArmTake, ControlState, EnrollInput, EnrollOutcome, EnrollmentState, IdemBeginResult, LeaseKind, LeaseResult, LockoutScope,
   LockoutStatus, OnceNamespace, QuotaKey, QuotaResult, StorageStats, StoredCredential, UseKind,
-  DailyQuotaKey,
+  DailyQuotaKey, LinkedAccountInfo, LinkedAccountRecord, LinkedProviderKey,
 } from '../core/state';
 
 // ---------------------------------------------------------------------------------------------
@@ -45,6 +47,11 @@ const BACKUP_KINDS = ['event', 'contact'] as const;
 const BACKUP_OPS = ['update', 'delete'] as const;
 const IDEM_OUTCOMES = ['done', 'unknown', 'failed'] as const;
 const ENROLL_MODES = ['setup', 'add'] as const;
+const LINKED_PROVIDER_KEYS = ['m365', 'gmail'] as const;
+/** A sealed refresh token ('s1.' + iv + '.' + ciphertext, base64url): bounded well above any real token. */
+const SEALED_RE = /^s1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{24,16384}$/;
+const LINK_ID_RE = /^[A-Za-z0-9_-]{22}$/;
+const MAX_ADDRESS = 254;
 
 const LOCKOUT = {
   passkey: { max: 5, windowMs: 15 * 60_000, lockMs: 15 * 60_000 },
@@ -221,6 +228,11 @@ const MIGRATIONS: readonly (readonly string[])[] = [
     `ALTER TABLE control ADD COLUMN grants_not_before INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE control ADD COLUMN grant_clock INTEGER NOT NULL DEFAULT 0`,
   ],
+  // v3 (linked work mail accounts, §14): one row per provider; the refresh token only sealed.
+  [
+    `CREATE TABLE linked_accounts (provider TEXT PRIMARY KEY, address TEXT NOT NULL, sealed TEXT NOT NULL, link_id TEXT NOT NULL,
+      linked_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+  ],
 ];
 
 /** The schema version this code expects (exported for tests). */
@@ -240,6 +252,11 @@ interface CredentialRow extends Row {
   id: string; public_key: ArrayBuffer; counter: number; transports: string; name: string; created_at: number; last_used_at: number | null;
 }
 interface BackupRow extends Row { id: number; at: number; cid: string; kind: string; target: string; op: string; bytes: number }
+interface LinkedRow extends Row { provider: string; address: string; sealed: string; link_id: string; linked_at: number; updated_at: number }
+
+function linkedInfoOf(r: LinkedRow): LinkedAccountInfo {
+  return { provider: r.provider as LinkedProviderKey, address: r.address, linkId: r.link_id, linkedAt: r.linked_at, updatedAt: r.updated_at };
+}
 
 const CLOSED: CircuitState = { open: false, consecutiveFailures: 0, openedAt: null };
 
@@ -989,6 +1006,60 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
       return {
         auditRows: audit, auditMaxRows: AUDIT_MAX_ROWS, backups, backupBytes: this.#backupBytes(), backupMaxBytes: BACKUP_MAX_TOTAL_BYTES,
       };
+    });
+  }
+
+  // ----- linked work mail accounts (§14) -----
+
+  async linkedGet(provider: LinkedProviderKey): Promise<LinkedAccountRecord | null> {
+    const p = oneOf(provider, LINKED_PROVIDER_KEYS, 'provider');
+    return this.#tx(() => {
+      const r = this.#first<LinkedRow>('SELECT * FROM linked_accounts WHERE provider = ?', p);
+      return r === undefined ? null : { ...linkedInfoOf(r), sealed: r.sealed };
+    });
+  }
+
+  async linkedPut(provider: LinkedProviderKey, address: string, sealed: string): Promise<LinkedAccountInfo> {
+    const p = oneOf(provider, LINKED_PROVIDER_KEYS, 'provider');
+    const a = str(address, 'address', MAX_ADDRESS);
+    if (typeof sealed !== 'string' || !SEALED_RE.test(sealed)) throw invalidArg('sealed');
+    const b = new Uint8Array(16);
+    crypto.getRandomValues(b);
+    const linkId = b64urlEncode(b);
+    return this.#tx(() => {
+      const t = this.#now();
+      this.#sql.exec(`INSERT INTO linked_accounts (provider, address, sealed, link_id, linked_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT (provider) DO UPDATE SET address = excluded.address, sealed = excluded.sealed, link_id = excluded.link_id,
+        linked_at = excluded.linked_at, updated_at = excluded.updated_at`, p, a, sealed, linkId, t, t);
+      return { provider: p, address: a, linkId, linkedAt: t, updatedAt: t };
+    });
+  }
+
+  async linkedRotate(provider: LinkedProviderKey, linkId: string, sealed: string): Promise<boolean> {
+    const p = oneOf(provider, LINKED_PROVIDER_KEYS, 'provider');
+    if (typeof linkId !== 'string' || !LINK_ID_RE.test(linkId)) throw invalidArg('linkId');
+    if (typeof sealed !== 'string' || !SEALED_RE.test(sealed)) throw invalidArg('sealed');
+    return this.#tx(() => {
+      const r = this.#first<LinkedRow>('SELECT link_id FROM linked_accounts WHERE provider = ?', p);
+      if (r === undefined || r.link_id !== linkId) return false;
+      this.#sql.exec('UPDATE linked_accounts SET sealed = ?, updated_at = ? WHERE provider = ?', sealed, this.#now(), p);
+      return true;
+    });
+  }
+
+  async linkedDelete(provider: LinkedProviderKey): Promise<boolean> {
+    const p = oneOf(provider, LINKED_PROVIDER_KEYS, 'provider');
+    return this.#tx(() => {
+      const existed = this.#first<{ n: number }>('SELECT count(*) AS n FROM linked_accounts WHERE provider = ?', p)!.n > 0;
+      this.#sql.exec('DELETE FROM linked_accounts WHERE provider = ?', p);
+      return existed;
+    });
+  }
+
+  async linkedList(): Promise<LinkedAccountInfo[]> {
+    return this.#tx(() => {
+      const rows = this.#rows<LinkedRow>('SELECT * FROM linked_accounts');
+      return LINKED_PROVIDER_KEYS.flatMap((p) => rows.filter((r) => r.provider === p).map(linkedInfoOf));
     });
   }
 }

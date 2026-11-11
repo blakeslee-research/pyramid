@@ -85,7 +85,7 @@ describe('test seams', () => {
   });
 
   it('the services seam replaces createServices and resets with null', () => {
-    const fake: Services = { mail: null, calendar: null, contacts: null };
+    const fake: Services = { mail: null, calendar: null, contacts: null, m365: null, gmail: null };
     let seen: AppDeps | null = null;
     __setServicesFactoryForTest((deps) => { seen = deps; return fake; });
     const cfg = parseConfig(envWith());
@@ -96,7 +96,7 @@ describe('test seams', () => {
     // With no family effective, the real registry builds no service (constructors are never reached).
     const off = parseConfig(envWith({ CAP_MAIL_READ: 'false', CAP_MAIL_WRITE: 'false', CAP_MAIL_SEND: 'false', CAP_CALENDAR_READ: 'false',
       CAP_CALENDAR_WRITE: 'false', CAP_CONTACTS_READ: 'false', CAP_CONTACTS_WRITE: 'false' }));
-    expect(createServices({ cfg: off } as AppDeps, testServiceContext(captureLogger().log))).toEqual({ mail: null, calendar: null, contacts: null });
+    expect(createServices({ cfg: off } as AppDeps, testServiceContext(captureLogger().log))).toEqual({ mail: null, calendar: null, contacts: null, m365: null, gmail: null });
   });
 });
 

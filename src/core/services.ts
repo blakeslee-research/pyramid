@@ -48,6 +48,9 @@ export interface MailService {
   send(r: ComposeRequest): Promise<SendResult>;     // gate + quotas enforced inside; T cannot bypass them
 }
 
+/** A linked work mail account (DESIGN §14): the read half of MailService only. Ids are 'mo1.' (M365) or 'mg1.' (Gmail). */
+export type ReadMailService = Pick<MailService, 'listFolders' | 'search' | 'get' | 'getAttachment'>;
+
 export type PartStat = 'needs-action' | 'accepted' | 'declined' | 'tentative' | 'delegated';
 export interface Participant { email: string; name: string | null; partStat: PartStat | null; role: string | null }
 export type EventTimeOut = { date: string } | { dateTime: string; timeZone: string | null };   // dateTime: ISO with offset

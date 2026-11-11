@@ -9,7 +9,7 @@ Starting the Worker under `wrangler dev` is itself a check: workerd refuses work
 (for example generating random values at module load), which the unit-test runtime tolerates. If the Worker does not
 come up, `start-worker.sh` exits and the log in `/tmp/wrangler.log` shows why.
 
-What it covers, in order (112 checks in the script; it prints each as PASS or FAIL; the numbering below groups them by topic, and the script's own step numbers differ slightly in order):
+What it covers, in order (113 checks in the script; it prints each as PASS or FAIL; the numbering below groups them by topic, and the script's own step numbers differ slightly in order):
 
 1. **First-time setup.**
    - The throwaway `SETUP_TOKEN` is strong (random, 48 characters).

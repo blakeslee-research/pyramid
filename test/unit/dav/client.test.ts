@@ -317,7 +317,7 @@ describe('status mapping', () => {
   it('a final URL that is not this service\'s host is rejected even if egress admitted it (defence in depth)', async () => {
     const { t } = setup();
     for (const finalUrl of ['https://p42-contacts.icloud.com/123/', 'https://evil.tld/123/', 'https://caldav.icloud.com.evil.tld/123/', 'not a url', '']) {
-      const egress = { openTcp: t.egress.openTcp, davFetch: async () => ({ status: 207, headers: new Headers(), body: '<d:multistatus xmlns:d="DAV:"/>', finalUrl }) };
+      const egress = { openTcp: t.egress.openTcp, linkedFetch: t.egress.linkedFetch, davFetch: async () => ({ status: 207, headers: new Headers(), body: '<d:multistatus xmlns:d="DAV:"/>', finalUrl }) };
       const c = new DavClient({ egress, service: 'caldav', state: t.deps.state, fingerprint: () => credentialFingerprint(t.env), log: t.log, sctx: t.sctx });
       expect(await failure(c.propfind(URL_CAL, 0, BODY)), finalUrl).toBe('upstream_unavailable:redirect_rejected');
     }

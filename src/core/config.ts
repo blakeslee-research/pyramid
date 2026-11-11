@@ -4,7 +4,14 @@ import { normalizeAddress } from './address';
 import type { Env } from './env';
 import { ID_PATTERNS } from './ids';
 
-export type Family = 'mail.read' | 'mail.write' | 'mail.send' | 'calendar.read' | 'calendar.write' | 'contacts.read' | 'contacts.write';
+export type Family = 'mail.read' | 'mail.write' | 'mail.send' | 'calendar.read' | 'calendar.write' | 'contacts.read' | 'contacts.write'
+  // Linked work mail accounts (read-only, DESIGN §14): Microsoft 365 through Microsoft Graph, Gmail through the Gmail API.
+  | 'm365.mail.read' | 'gmail.mail.read';
+/** A linked work mail provider (DESIGN §14). */
+export type LinkedProvider = 'm365' | 'gmail';
+export const LINKED_PROVIDERS: readonly LinkedProvider[] = Object.freeze(['m365', 'gmail'] as const);
+/** The read family of each linked provider. */
+export const LINKED_FAMILY: Readonly<Record<LinkedProvider, Family>> = Object.freeze({ m365: 'm365.mail.read', gmail: 'gmail.mail.read' });
 export type MailboxRole = 'inbox' | 'sent' | 'drafts' | 'trash' | 'junk' | 'archive';
 export type ConfigProblem = 'hostname_invalid' | 'mail_address_invalid' | 'imap_user_invalid' | 'dav_user_missing'
   | 'password_missing' | 'timezone_invalid' | 'allowlist_invalid' | 'extra_redirect_invalid' | 'ip_extra_invalid'
@@ -13,7 +20,21 @@ export type ConfigProblem = 'hostname_invalid' | 'mail_address_invalid' | 'imap_
   // An optional per-day cap (LIMIT_*_PER_DAY) set to something that is not a whole number in range: that cap is 0.
   | 'limit_send_per_day_invalid' | 'limit_drafts_per_day_invalid' | 'limit_mail_updates_per_day_invalid'
   | 'limit_mail_trash_per_day_invalid' | 'limit_calendar_writes_per_day_invalid' | 'limit_contact_writes_per_day_invalid'
-  | 'limit_deletes_per_day_invalid';
+  | 'limit_deletes_per_day_invalid'
+  // Linked work mail accounts (§14): a provider's identity/app variables incomplete or malformed, its OAuth client secret
+  // absent, or LINKED_TOKEN_KEY (seals the stored refresh tokens) absent or weak while a provider is configured.
+  | 'm365_config_invalid' | 'm365_client_secret_missing' | 'gmail_config_invalid' | 'gmail_client_secret_missing'
+  | 'linked_token_key_missing';
+
+/** Microsoft 365: the work address, the Entra tenant (GUID or verified domain) and the app registration's client ID. */
+export interface M365Config { address: string; tenant: string; clientId: string; hasSecret: boolean }
+/** Gmail (Google Workspace): the work address and the Google OAuth web client's ID. */
+export interface GmailConfig { address: string; clientId: string; hasSecret: boolean }
+export interface LinkedConfig {
+  m365: M365Config | null; gmail: GmailConfig | null;
+  /** LINKED_TOKEN_KEY is set and strong (the SETUP_TOKEN rule). */
+  hasKey: boolean;
+}
 
 export interface Config {
   hostname: string; origin: string; resource: string;     // 'mcp.example.com' | 'https://mcp.example.com' | origin + '/mcp'
@@ -39,7 +60,15 @@ export interface Config {
             calendarWritesPerDay: DailyCap; contactWritesPerDay: DailyCap; deletesPerDay: DailyCap };
   imapMaxConnections: 1 | 2 | 3;
   mailboxOverrides: Readonly<Partial<Record<MailboxRole, string>>>;
+  /** Linked work mail accounts (§14). A provider is null when it is not configured (or its variables are invalid). */
+  linked: Readonly<LinkedConfig>;
   problems: readonly ConfigProblem[];
+}
+
+/** Whether the owner can link `p` now: its variables are valid, and its client secret and LINKED_TOKEN_KEY are set. */
+export function isLinkable(cfg: Pick<Config, 'linked'>, p: LinkedProvider): boolean {
+  const a = cfg.linked[p];
+  return a !== null && a.hasSecret && cfg.linked.hasKey;
 }
 
 /** One optional per-day action cap: `null` = no cap configured; a number = that many per UTC day (0 = none allowed). */
@@ -65,13 +94,22 @@ export const DAILY_CAP_SETTINGS: Readonly<Record<keyof Config['limits'], Readonl
 
 export const FAMILIES: readonly Family[] = Object.freeze([
   'mail.read', 'mail.write', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read', 'contacts.write',
+  'm365.mail.read', 'gmail.mail.read',
 ] as const);
 
 const FLAG_VARS: Readonly<Record<Family, keyof Env>> = {
   'mail.read': 'CAP_MAIL_READ', 'mail.write': 'CAP_MAIL_WRITE', 'mail.send': 'CAP_MAIL_SEND',
   'calendar.read': 'CAP_CALENDAR_READ', 'calendar.write': 'CAP_CALENDAR_WRITE',
   'contacts.read': 'CAP_CONTACTS_READ', 'contacts.write': 'CAP_CONTACTS_WRITE',
+  'm365.mail.read': 'CAP_M365_MAIL_READ', 'gmail.mail.read': 'CAP_GMAIL_MAIL_READ',
 };
+
+/** An Entra ID GUID (tenant or application id). */
+const GUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+/** Tenant-independent authorities: refused, so only an account of the owner's own work tenant can be linked. */
+const SHARED_AUTHORITIES: ReadonlySet<string> = new Set(['common', 'organizations', 'consumers']);
+/** A Google OAuth client ID ("Web application" type). */
+const GOOGLE_CLIENT_ID_RE = /^[0-9]{1,30}-[a-z0-9]{1,64}\.apps\.googleusercontent\.com$/;
 
 /** Same values as `ANTHROPIC_CIDRS` in auth/ip.ts (core must not import auth). */
 const DEFAULT_CIDRS = ['160.79.104.0/21', '153.61.208.0/20'] as const;
@@ -423,6 +461,44 @@ export function parseConfig(env: Env): Config {
 
   if (e.RL_MCP === undefined || e.RL_MCP === null || e.RL_AUTH === undefined || e.RL_AUTH === null) problem('ratelimit_binding_missing');
 
+  // Linked work mail accounts (§14). A provider counts as configured once any of its variables is set (or its switch is
+  // on); then all of them must be valid, else it is null and `<provider>_config_invalid` is raised.
+  const secretSet = (v: unknown): boolean => typeof v === 'string' && v.length > 0;
+  const hasKey = setupTokenStrength(e.LINKED_TOKEN_KEY) === 'strong';
+  let m365: M365Config | null = null;
+  {
+    const rawAddr = opt(e.M365_MAIL_ADDRESS);
+    const rawTenant = opt(e.M365_TENANT_ID)?.toLowerCase();
+    const rawClient = opt(e.M365_CLIENT_ID);
+    if (rawAddr !== undefined || rawTenant !== undefined || rawClient !== undefined || flags['m365.mail.read']) {
+      const address = rawAddr === undefined ? null : normalizeAddress(rawAddr);
+      const tenant = rawTenant !== undefined && !SHARED_AUTHORITIES.has(rawTenant)
+        && (GUID_RE.test(rawTenant) || parseHostname(rawTenant) !== null) ? rawTenant : null;
+      const clientId = rawClient !== undefined && GUID_RE.test(rawClient) ? rawClient.toLowerCase() : null;
+      if (address === null || tenant === null || clientId === null) problem('m365_config_invalid');
+      else m365 = { address, tenant, clientId, hasSecret: secretSet(e.M365_CLIENT_SECRET) };
+    }
+  }
+  let gmail: GmailConfig | null = null;
+  {
+    const rawAddr = opt(e.GMAIL_ADDRESS);
+    const rawClient = opt(e.GMAIL_CLIENT_ID);
+    if (rawAddr !== undefined || rawClient !== undefined || flags['gmail.mail.read']) {
+      const address = rawAddr === undefined ? null : normalizeAddress(rawAddr);
+      const clientId = rawClient !== undefined && GOOGLE_CLIENT_ID_RE.test(rawClient) ? rawClient : null;
+      if (address === null || clientId === null) problem('gmail_config_invalid');
+      else gmail = { address, clientId, hasSecret: secretSet(e.GMAIL_CLIENT_SECRET) };
+    }
+  }
+  if (m365 !== null && !m365.hasSecret) problem('m365_client_secret_missing');
+  if (gmail !== null && !gmail.hasSecret) problem('gmail_client_secret_missing');
+  if ((m365 !== null || gmail !== null) && !hasKey) problem('linked_token_key_missing');
+  const linked: LinkedConfig = {
+    m365: m365 === null ? null : Object.freeze(m365), gmail: gmail === null ? null : Object.freeze(gmail), hasKey,
+  };
+  effective['m365.mail.read'] = flags['m365.mail.read'] && isLinkable({ linked }, 'm365');
+  effective['gmail.mail.read'] = flags['gmail.mail.read'] && isLinkable({ linked }, 'gmail');
+
   return Object.freeze({
     hostname: hostname ?? '', origin, resource,
     disabledByEnv: bridgeDisabled.disabled,
@@ -441,6 +517,7 @@ export function parseConfig(env: Env): Config {
     limits: Object.freeze(limits),
     imapMaxConnections,
     mailboxOverrides: Object.freeze(mailboxOverrides),
+    linked: Object.freeze(linked),
     problems: Object.freeze(problems),
   });
 }
@@ -451,7 +528,8 @@ const CONFIG_VARS = [
   'CAP_CONTACTS_READ', 'CAP_CONTACTS_WRITE', 'OAUTH_CLIENT_MODE', 'OAUTH_EXTRA_REDIRECT_URI', 'IP_ALLOWLIST_MODE',
   'IP_ALLOWLIST_EXTRA', 'LIMIT_SEND_PER_DAY', 'LIMIT_DRAFTS_PER_DAY', 'LIMIT_MAIL_UPDATES_PER_DAY', 'LIMIT_MAIL_TRASH_PER_DAY',
   'LIMIT_CALENDAR_WRITES_PER_DAY', 'LIMIT_CONTACT_WRITES_PER_DAY', 'LIMIT_DELETES_PER_DAY', 'IMAP_MAX_CONNECTIONS',
-  'MAILBOX_OVERRIDES', 'BRIDGE_DISABLED',
+  'MAILBOX_OVERRIDES', 'BRIDGE_DISABLED', 'CAP_M365_MAIL_READ', 'CAP_GMAIL_MAIL_READ', 'M365_MAIL_ADDRESS', 'M365_TENANT_ID',
+  'M365_CLIENT_ID', 'GMAIL_ADDRESS', 'GMAIL_CLIENT_ID',
 ] as const;
 
 /** Memo key: every var value plus secret presence (and SETUP_TOKEN strength) and rate-limit binding presence. No secret value. */
@@ -460,7 +538,9 @@ function configKey(env: Env): string {
   const vars = CONFIG_VARS.map((k) => (typeof e[k] === 'string' ? e[k] : null));
   const pw = typeof e.APPLE_APP_PASSWORD === 'string' && e.APPLE_APP_PASSWORD.length > 0;
   const st = setupTokenStrength(e.SETUP_TOKEN);
-  return JSON.stringify([vars, pw, st, e.RL_MCP != null, e.RL_AUTH != null]);
+  const set = (v: unknown): boolean => typeof v === 'string' && v.length > 0;
+  const linked = [set(e.M365_CLIENT_SECRET), set(e.GMAIL_CLIENT_SECRET), setupTokenStrength(e.LINKED_TOKEN_KEY)];
+  return JSON.stringify([vars, pw, st, e.RL_MCP != null, e.RL_AUTH != null, linked]);
 }
 
 let memo: { key: string; cfg: Config } | null = null;

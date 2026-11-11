@@ -2,9 +2,12 @@
 // and the Sent copy all live in the service; this layer only validates, calls and explains the outcome.
 import type { McpServer } from '@modelcontextprotocol/server';
 import type { z } from 'zod';
-import type { ComposeRequest, SendResult } from '../../core/services';
+import type { Family } from '../../core/config';
+import { BridgeError } from '../../core/errors';
+import { cursorKindOf, messageAccount, type MailAccount } from '../../core/ids';
+import type { ComposeRequest, ReadMailService, SendResult } from '../../core/services';
 import {
-  Compose, ComposeSend, EmptyInput, MailGetAttachmentInput, MailGetInput, MailSearchInput, MailUpdateInput, normEmail,
+  Compose, ComposeSend, MailGetAttachmentInput, MailGetInput, MailListFoldersInput, MailSearchInput, MailUpdateInput, normEmail,
 } from '../schemas';
 import { familyAvailable, READ_ONLY, registerBridgeTool, requireService, writeHints, type ToolDeps } from '../server';
 
@@ -45,38 +48,92 @@ export function explainSend(r: SendResult): SendResult & { outcome: string } {
   };
 }
 
+// ----- mail accounts (DESIGN §14): the read tools serve every enabled account; ids and cursors carry their account -----
+
+const ACCOUNTS: readonly MailAccount[] = ['icloud', 'm365', 'gmail'];
+const READ_FAMILY: Readonly<Record<MailAccount, Family>> = { icloud: 'mail.read', m365: 'm365.mail.read', gmail: 'gmail.mail.read' };
+const GROUP: Readonly<Record<MailAccount, 'mail' | 'm365' | 'gmail'>> = { icloud: 'mail', m365: 'm365', gmail: 'gmail' };
+const CURSOR_ACCOUNT: Readonly<Partial<Record<string, MailAccount>>> = { mail: 'icloud', graph: 'm365', gmail: 'gmail' };
+const ACCOUNT_LABEL: Readonly<Record<MailAccount, string>> = {
+  icloud: 'icloud (personal iCloud Mail)', m365: 'm365 (work Microsoft 365, read-only)', gmail: 'gmail (work Gmail, read-only)',
+};
+
+/** The accounts whose read family is effective and whose service exists, in the default order. */
+export function readableAccounts(t: ToolDeps): MailAccount[] {
+  return ACCOUNTS.filter((a) => familyAvailable(t, READ_FAMILY[a], GROUP[a]));
+}
+
+/** The read service of `account`; its family must be effective (fail closed even if the tool is listed). */
+function readService(t: ToolDeps, account: MailAccount): ReadMailService {
+  if (t.deps.cfg.effective[READ_FAMILY[account]] !== true) {
+    throw new BridgeError('disabled', { reason: `${account}_disabled`, hint: `The ${account} mail account is not enabled on this bridge.` });
+  }
+  return requireService(t, GROUP[account]);
+}
+
+/** Explicit account, else the cursor's, else the first readable. A mismatching explicit account and cursor → invalid cursor. */
+function pickAccount(t: ToolDeps, explicit: MailAccount | undefined, cursor?: string): MailAccount {
+  const fromCursor = cursor === undefined ? undefined : CURSOR_ACCOUNT[cursorKindOf(cursor) ?? ''];
+  if (cursor !== undefined && fromCursor === undefined) throw new BridgeError('invalid_input', { field: 'cursor' });
+  if (explicit !== undefined && fromCursor !== undefined && explicit !== fromCursor) throw new BridgeError('invalid_input', { field: 'cursor' });
+  return explicit ?? fromCursor ?? readableAccounts(t)[0] ?? 'icloud';
+}
+
+function accountOfId(id: string): MailAccount {
+  const a = messageAccount(id);
+  if (a === null) throw new BridgeError('invalid_input', { field: 'id' });
+  return a;
+}
+
 export function registerMailTools(server: McpServer, t: ToolDeps): void {
-  if (familyAvailable(t, 'mail.read', 'mail')) {
+  const readable = readableAccounts(t);
+  if (readable.length > 0) {
+    const families = readable.map((a) => READ_FAMILY[a]);
+    const accounts = `Accounts: ${readable.map((a) => ACCOUNT_LABEL[a]).join(', ')}; account defaults to ${readable[0]}.`;
     registerBridgeTool(server, t, {
       name: 'mail_list_folders', title: 'List mail folders',
-      description: 'List mail folders with their role and message and unread counts.',
-      family: 'mail.read', annotations: READ_ONLY, input: EmptyInput, write: false,
-      run: async () => ({ folders: await requireService(t, 'mail').listFolders() }),
+      description: `List the mail folders of one account with their role and message and unread counts. ${accounts}`,
+      family: families, annotations: READ_ONLY, input: MailListFoldersInput, write: false,
+      run: async (i) => {
+        const account = pickAccount(t, i.account);
+        return { account, folders: await readService(t, account).listFolders() };
+      },
     });
     registerBridgeTool(server, t, {
       name: 'mail_search', title: 'Search mail',
-      description: 'Search one folder, newest first. Returns sender, recipients, subject, date, flags and a short snippet; use mail_get for the full text. Page with nextCursor.',
-      family: 'mail.read', annotations: READ_ONLY, input: MailSearchInput, write: false,
-      run: (i) => requireService(t, 'mail').search(defined({ ...i })),
+      description: 'Search one folder of one account, newest first. Returns sender, recipients, subject, date, flags and a short snippet; use mail_get for the full text. Page with nextCursor (the cursor keeps its account). '
+        + `${accounts} Gmail folders are labels plus "All Mail".`,
+      family: families, annotations: READ_ONLY, input: MailSearchInput, write: false,
+      run: async (i) => {
+        const { account: explicit, ...query } = i;
+        const account = pickAccount(t, explicit, i.cursor);
+        return { account, ...(await readService(t, account).search(defined({ ...query }))) };
+      },
     });
     registerBridgeTool(server, t, {
       name: 'mail_get', title: 'Read an email',
-      description: 'Read one email as plain text (HTML converted) without marking it read. Lists attachments. Very large emails are returned truncated.',
-      family: 'mail.read', annotations: READ_ONLY, input: MailGetInput, write: false,
-      run: (i) => requireService(t, 'mail').get(i.id, { maxChars: i.maxChars }),
+      description: 'Read one email (of any account: the id decides) as plain text (HTML converted) without marking it read. Lists attachments. Very large emails are returned truncated.',
+      family: families, annotations: READ_ONLY, input: MailGetInput, write: false,
+      run: async (i) => {
+        const account = accountOfId(i.id);
+        return { account, ...(await readService(t, account).get(i.id, { maxChars: i.maxChars })) };
+      },
     });
     registerBridgeTool(server, t, {
       name: 'mail_get_attachment', title: 'Read an email attachment',
-      description: 'Read a text-like attachment (plain text, HTML, calendar, CSV, JSON, attached email) as text. Binary attachments and attachments of emails over 4 MB are not supported.',
-      family: 'mail.read', annotations: READ_ONLY, input: MailGetAttachmentInput, write: false,
-      run: (i) => requireService(t, 'mail').getAttachment(i.id, i.index, { maxChars: i.maxChars }),
+      description: 'Read a text-like attachment (plain text, HTML, calendar, CSV, JSON, attached email) of an email of any account as text. Binary attachments and attachments of emails over 4 MB are not supported.',
+      family: families, annotations: READ_ONLY, input: MailGetAttachmentInput, write: false,
+      run: async (i) => {
+        const account = accountOfId(i.id);
+        return { account, ...(await readService(t, account).getAttachment(i.id, i.index, { maxChars: i.maxChars })) };
+      },
     });
   }
 
   if (familyAvailable(t, 'mail.write', 'mail')) {
     registerBridgeTool(server, t, {
       name: 'mail_update', title: 'Flag, move or trash emails',
-      description: 'Mark emails read or unread, flag or unflag them, move them to a folder, or move them to Trash. Never deletes permanently. '
+      description: 'Mark iCloud emails read or unread, flag or unflag them, move them to a folder, or move them to Trash (work accounts are read-only). Never deletes permanently. '
         + 'Moving messages into Drafts or Sent is refused by policy (gate_refused); moving them out works. '
         + 'iCloud empties Trash after about 30 days. A daily limit on moves to Trash (trash, or moveTo naming Trash) or on '
         + 'updates applies only if the owner has set one: past it the whole call is refused (daily_cap_reached; reason '
@@ -87,7 +144,7 @@ export function registerMailTools(server: McpServer, t: ToolDeps): void {
     });
     registerBridgeTool(server, t, {
       name: 'mail_draft', title: 'Save an email draft',
-      description: 'Save a draft in Drafts for the owner to review and send from Apple Mail. Can reply to or forward an existing email.',
+      description: 'Save a draft in the iCloud Drafts folder for the owner to review and send from Apple Mail. Can reply to or forward an existing iCloud email (work accounts are read-only).',
       family: 'mail.write', annotations: writeHints({ destructive: false }), input: Compose, write: true,
       run: (i) => requireService(t, 'mail').saveDraft(composeRequest(i)),
     });
@@ -96,7 +153,7 @@ export function registerMailTools(server: McpServer, t: ToolDeps): void {
   if (familyAvailable(t, 'mail.send', 'mail')) {
     registerBridgeTool(server, t, {
       name: 'mail_send', title: 'Send an email (or draft if not allowlisted)',
-      description: 'Send an email from the owner\'s address. If any recipient is not on the owner\'s allowlist, or the owner has set a daily send limit and today\'s is reached, the email is saved as a draft instead and the result says so.',
+      description: 'Send an email from the owner\'s iCloud address (work accounts are read-only). If any recipient is not on the owner\'s allowlist, or the owner has set a daily send limit and today\'s is reached, the email is saved as a draft instead and the result says so.',
       family: 'mail.send', annotations: writeHints({ destructive: true, openWorld: true }), input: ComposeSend, write: true,
       run: async (i) => {
         const r = explainSend(await requireService(t, 'mail').send(composeRequest(i)));

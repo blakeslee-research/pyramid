@@ -13,7 +13,9 @@ import { ALL_TOOLS, callTool, errorOf, harness, listTools, modernRequest, post, 
 
 afterEach(resetSeam);
 
-const FAMILY_TOOLS: Record<Family, string[]> = {
+/** The iCloud families (the linked work-account families are covered in tools-linked.test.ts). */
+type IcloudFamily = Exclude<Family, 'm365.mail.read' | 'gmail.mail.read'>;
+const FAMILY_TOOLS: Record<IcloudFamily, string[]> = {
   'mail.read': ['mail_list_folders', 'mail_search', 'mail_get', 'mail_get_attachment'],
   'mail.write': ['mail_update', 'mail_draft'],
   'mail.send': ['mail_send'],
@@ -22,12 +24,12 @@ const FAMILY_TOOLS: Record<Family, string[]> = {
   'contacts.read': ['contacts_search', 'contacts_get'],
   'contacts.write': ['contacts_upsert', 'contacts_delete'],
 };
-const FLAG: Record<Family, keyof Env> = {
+const FLAG: Record<IcloudFamily, keyof Env> = {
   'mail.read': 'CAP_MAIL_READ', 'mail.write': 'CAP_MAIL_WRITE', 'mail.send': 'CAP_MAIL_SEND',
   'calendar.read': 'CAP_CALENDAR_READ', 'calendar.write': 'CAP_CALENDAR_WRITE',
   'contacts.read': 'CAP_CONTACTS_READ', 'contacts.write': 'CAP_CONTACTS_WRITE',
 };
-const FAMILIES = Object.keys(FAMILY_TOOLS) as Family[];
+const FAMILIES = Object.keys(FAMILY_TOOLS) as IcloudFamily[];
 
 /** §7 table: [title, readOnly, destructive, idempotent, openWorld]. */
 const CATALOG: Record<string, [string, boolean, boolean, boolean, boolean]> = {
@@ -97,7 +99,7 @@ describe('tools/list', () => {
   });
 
   it('each write family off on its own removes only its tools', async () => {
-    for (const f of ['mail.write', 'mail.send', 'calendar.write', 'contacts.write'] as Family[]) {
+    for (const f of ['mail.write', 'mail.send', 'calendar.write', 'contacts.write'] as IcloudFamily[]) {
       const on = new Set(FAMILIES.filter((x) => x !== f));
       const h = harness({ env: envFor(on) });
       const names = (await listTools(h)).map((t) => t.name);

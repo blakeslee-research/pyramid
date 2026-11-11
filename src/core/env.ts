@@ -15,6 +15,11 @@ export interface Env {
   LIMIT_SEND_PER_DAY?: string; LIMIT_DRAFTS_PER_DAY?: string; LIMIT_MAIL_UPDATES_PER_DAY?: string; LIMIT_MAIL_TRASH_PER_DAY?: string;
   LIMIT_CALENDAR_WRITES_PER_DAY?: string; LIMIT_CONTACT_WRITES_PER_DAY?: string; LIMIT_DELETES_PER_DAY?: string;
   IMAP_MAX_CONNECTIONS?: string; MAILBOX_OVERRIDES?: string; BRIDGE_DISABLED?: string;
+  // Linked work mail accounts (DESIGN §14), read-only. Vars: the switches, and each provider's identity and app ids.
+  CAP_M365_MAIL_READ?: string; CAP_GMAIL_MAIL_READ?: string;
+  M365_MAIL_ADDRESS?: string; M365_TENANT_ID?: string; M365_CLIENT_ID?: string; GMAIL_ADDRESS?: string; GMAIL_CLIENT_ID?: string;
+  // Secrets: each provider's OAuth client secret, and the key that seals the stored refresh tokens.
+  M365_CLIENT_SECRET?: string; GMAIL_CLIENT_SECRET?: string; LINKED_TOKEN_KEY?: string;
 }
 
 /**

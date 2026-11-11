@@ -22,7 +22,8 @@ import { expect, vi } from 'vitest';
 import worker from '../../src/index';
 import { __setServicesFactoryForTest } from '../../src/app';
 import type { AppDeps, ServiceContext } from '../../src/core/context';
-import { createEgress, type ConnectFn, type Egress } from '../../src/core/egress';
+import { createEgress, LINKED_HOSTS, type ConnectFn, type Egress } from '../../src/core/egress';
+import type { FakeLinked } from '../fakes/fake-linked';
 import type { Env } from '../../src/core/env';
 import { encodeMessageId, encodePathId } from '../../src/core/ids';
 import { STATE_OBJECT_NAME, type BridgeStateApi } from '../../src/core/state';
@@ -112,7 +113,7 @@ function seedDav(dav: FakeDav): Seeds {
 // The World
 
 export interface Exchange { n: number; method: string; url: string; status: number; headers: [string, string][]; body: string }
-export interface EgressCall { kind: 'tcp' | 'dav'; detail: string }
+export interface EgressCall { kind: 'tcp' | 'dav' | 'linked'; detail: string }
 
 let current: World | null = null;
 let worldSeq = 0;
@@ -187,6 +188,8 @@ export class World {
   breakCalendarConstruction = false;
   /** When set, every socket connect throws this (e.g. an error whose message carries a secret). */
   connectError: Error | null = null;
+  /** When set, the linked work-account providers (Microsoft, Google) answer here; everything else goes to the fake iCloud. */
+  linked: FakeLinked | null = null;
   private n = 0;
 
   private constructor(name: string, env: Env) {
@@ -231,10 +234,16 @@ export class World {
       if (this.connectError !== null) throw this.connectError;
       return this.connector.connect(addr, opts);
     };
-    const real = createEgress(deps.env, deps.cfg, { fetch: this.dav.fetch, connect });
+    const linkedHosts = new Set(Object.values(LINKED_HOSTS));
+    const fetchImpl: typeof fetch = (input, init) => {
+      const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
+      return this.linked !== null && linkedHosts.has(host) ? this.linked.fetch(input, init) : this.dav.fetch(input, init);
+    };
+    const real = createEgress(deps.env, deps.cfg, { fetch: fetchImpl, connect });
     return {
       openTcp: (service, timeoutMs) => { this.egressCalls.push({ kind: 'tcp', detail: service }); return real.openTcp(service, timeoutMs); },
       davFetch: (req) => { this.egressCalls.push({ kind: 'dav', detail: `${req.method} ${req.url}` }); return real.davFetch(req); },
+      linkedFetch: (req) => { this.egressCalls.push({ kind: 'linked', detail: `${req.target} ${req.path}` }); return real.linkedFetch(req); },
     };
   }
 

@@ -456,7 +456,12 @@ try {
 
   step('3c. Read-only capability / allowlist display');
   const fam = await page.locator('h2:text("Capabilities") + table tbody tr').allTextContents();
-  check('seven families shown, all switched on and effective', fam.length === 7 && fam.every((t) => /onon$/.test(t.replace(/\s/g, ''))), fam);
+  check('seven iCloud families on and effective, the two linked work-account families off',
+    fam.length === 9 && fam.slice(0, 7).every((t) => /onon$/.test(t.replace(/\s/g, '')))
+      && fam[7].replace(/\s/g, '') === 'm365.mail.readoffoff' && fam[8].replace(/\s/g, '') === 'gmail.mail.readoffoff', fam);
+  const linkedRows = await page.locator('h2:text("Linked work accounts") + table tbody tr').allTextContents();
+  check('linked work accounts listed as not configured, with no Link button', linkedRows.length === 2
+    && linkedRows.every((t) => t.includes('not configured')) && (await page.locator('a[href^="/owner/link/start"]').count()) === 0, linkedRows);
   const allow = await page.locator('h2:text("Outbound allowlist") + ul li').allTextContents();
   check('outbound allowlist shows owner@icloud.com', allow.length === 1 && allow[0] === 'owner@icloud.com', allow);
   const ipText = await page.locator('h3:text("IP allowlist") + p').textContent();
@@ -609,9 +614,10 @@ try {
   rpc = rpcOf(a);
   let info = null;
   try { info = JSON.parse(rpc?.result?.content?.[0]?.text ?? 'null')?.result ?? null; } catch { /* reported below */ }
-  check('account_info (no upstream I/O) → 200 with now, time zone, seven capabilities and no configuration problems',
+  check('account_info (no upstream I/O) → 200 with now, time zone, seven iCloud capabilities on, two linked ones off, no configuration problems',
     a.status === 200 && rpc?.result?.isError !== true && info?.ownerTimeZone === 'Europe/Berlin' && typeof info?.now === 'string'
-      && Object.values(info?.capabilities ?? {}).length === 7 && Object.values(info.capabilities).every(Boolean)
+      && Object.values(info?.capabilities ?? {}).length === 9 && Object.values(info.capabilities).slice(0, 7).every(Boolean)
+      && info.capabilities['m365.mail.read'] === false && info.capabilities['gmail.mail.read'] === false
       && Array.isArray(info?.health?.configProblems) && info.health.configProblems.length === 0 && info?.health?.circuitOpen === false,
     { status: a.status, tz: info?.ownerTimeZone, caps: info?.capabilities, health: info?.health, error: rpc?.error });
   a = await tokenRequest(clientId, clientSecret, { grant_type: 'refresh_token', refresh_token: tok.refresh_token, resource: RESOURCE });

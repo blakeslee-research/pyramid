@@ -26,7 +26,7 @@ describe('account_info', () => {
     expect(r.ownerTimeZone).toBe('Europe/Berlin');
     expect(r.nowLocal).toBe('2026-11-11T10:30:15+01:00');
     expect(r.mailAddress).toBe('owner@icloud.com');
-    expect(Object.values(r.capabilities)).toEqual([true, true, true, true, true, true, true]);
+    expect(Object.values(r.capabilities)).toEqual([true, true, true, true, true, true, true, false, false]);
     expect(r.outboundAllowlist).toEqual(['friend@example.org', 'owner@icloud.com']);
     expect(r.writableSharedCalendars).toEqual([]);
     // Configured caps as numbers; every unset cap as null (no limit). The shape is the same either way.

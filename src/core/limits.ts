@@ -14,4 +14,9 @@ export const LIMITS = {
   // backup bodies beyond backupMaxTotalBytes (UTF-8) is refused, so the write that needs it fails closed.
   auditMaxRows: 100_000, backupMaxTotalBytes: 1_000_000_000,
   imapLoginsPerMinute: 20, sessionTtlSec: 600, challengeTtlSec: 300, connectArmMs: 600_000,
+  // Linked work mail accounts (§14): one HTTP request; a JSON answer; a raw message (Gmail sends it base64url inside
+  // JSON, 4/3 larger); folders whose counts are fetched one by one (Gmail labels); concurrent requests per call;
+  // the linking flow's state lifetime.
+  linkedRequestMs: 20_000, linkedJsonMaxBytes: 2 * 1024 * 1024, linkedRawMaxBytes: 6 * 1024 * 1024,
+  linkedFolderCountsMax: 50, linkedConcurrency: 5, linkStateTtlSec: 900,
 } as const;

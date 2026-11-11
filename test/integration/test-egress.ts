@@ -238,7 +238,9 @@ export function createTestEgress(ep: Endpoints, options: TestEgressOptions = {})
     }
   }
 
-  return { openTcp, davFetch, calls };
+  // The protocol servers have no work-account counterpart: linked egress is never used by these tests.
+  const linkedFetch = async (): Promise<never> => { throw new Error('test-egress: linkedFetch is not available in integration tests'); };
+  return { openTcp, davFetch, linkedFetch, calls };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

@@ -65,6 +65,21 @@ export interface OwnerView {
   backups: readonly BackupMeta[];
   /** What the state object holds against its storage bounds (null: could not be read; undefined: not shown). */
   storage?: StorageStats | null;
+  /** Linked work mail accounts (DESIGN §14); undefined: section not shown. */
+  linked?: readonly LinkedAccountView[];
+}
+
+/** One linked-account provider on the owner page. `link` null: not linked; `linkState` null: the DO could not be read. */
+export interface LinkedAccountView {
+  provider: 'm365' | 'gmail'; name: string;
+  /** The configured work address, or null when the provider is not configured. */
+  address: string | null;
+  /** Variables, client secret and LINKED_TOKEN_KEY are all in place. */
+  linkable: boolean;
+  /** The read switch is on and the provider is linkable (agents can use it once linked). */
+  enabled: boolean;
+  link: { address: string; linkedAt: number; updatedAt: number } | null;
+  linkStateUnavailable?: boolean;
 }
 
 export interface ClientCreatedView { clientId: string; clientSecret: string; rotated: boolean; oldClientRemovalFailed: boolean }
@@ -85,6 +100,12 @@ export const NOTICES: Readonly<Record<string, string>> = Object.freeze({
   'grant-invalid': 'That grant id is not valid.',
   armed: 'Connection armed for 10 minutes. Now start adding or reconnecting the connector from your own Claude and approve with your passkey. Deny any request you did not just start yourself.',
   disarmed: 'Connection disarmed.',
+  'linked-m365': 'Microsoft 365 account linked (read-only).',
+  'linked-gmail': 'Gmail account linked (read-only).',
+  'unlinked-m365': 'Microsoft 365 account unlinked: the bridge deleted its stored token. To revoke the app\'s access entirely, also remove it under My Apps (myapps.microsoft.com).',
+  'unlinked-gmail': 'Gmail account unlinked: the bridge deleted its stored token. To revoke the app\'s access entirely, also remove it under Google Account → Security → Third-party connections.',
+  'unlink-none': 'That account was not linked.',
+  'link-invalid': 'Unknown account type.',
 });
 
 /** Owner page: the configured redirect URIs differ from those registered on the active client (own mode). */
@@ -294,6 +315,36 @@ ${v.oldClientRemovalFailed ? '<p class="warn">The previous client record could n
   return layout('OAuth client', 'client', nonce, body, false);
 }
 
+/**
+ * After the work provider's sign-in (link-account.ts): the session cookie is SameSite=Strict and was not sent with the
+ * provider's redirect, so linking finishes with this same-origin form. 'same-origin' referrer: the POST must carry Origin.
+ */
+export function linkFinishPage(v: { providerName: string; address: string; code: string; state: string }, nonce: string): string {
+  const body = `
+<h1>Finish linking ${esc(v.providerName)}</h1>
+<p>Link the ${esc(v.providerName)} account <strong>${esc(v.address)}</strong> to this bridge, read-only?</p>
+<p class="warn">Continue only if you started linking from your own owner page a moment ago.</p>
+<form method="post" action="/owner/link/finish"><input type="hidden" name="code" value="${esc(v.code)}"><input type="hidden" name="state" value="${esc(v.state)}"><button type="submit">Finish linking</button></form>
+<p><a href="/owner">Cancel</a></p>`;
+  return layout('Finish linking', 'link-finish', nonce, body, false, 'same-origin');
+}
+
+function linkedSection(v: OwnerView, t: FormTokens): string {
+  const rows = (v.linked ?? []).map((a) => {
+    let status: string;
+    let actions = '';
+    if (a.address === null) status = 'not configured';
+    else if (a.linkStateUnavailable === true) status = 'status unavailable';
+    else if (a.link === null) status = 'not linked';
+    else status = `linked as <code>${esc(a.link.address)}</code> since ${esc(fmtTime(a.link.linkedAt))}`;
+    if (a.linkable) actions += `<a class="button" href="/owner/link/start?provider=${esc(a.provider)}">${a.link === null ? 'Link' : 'Re-link'}</a> `;
+    if (a.link !== null) actions += actionForm(t, 'linked-unlink', 'Unlink', { fields: { provider: a.provider }, confirm: `Unlink ${a.name}? Agents lose access to it at once.` });
+    return `<tr><td>${esc(a.name)}</td><td>${a.address === null ? '—' : `<code>${esc(a.address)}</code>`}</td><td>${onOff(a.enabled, 'on', 'off')}</td><td>${status}</td><td>${actions}</td></tr>`;
+  }).join('');
+  return `<table><thead><tr><th>Account</th><th>Configured address</th><th>Agent access</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+<p>Read-only: agents can list folders, search and read mail of a linked account, never change, send or delete. Linking signs you in to the work account in this browser; the bridge keeps only a sealed refresh token. Agent access also needs the account's <code>CAP_*_MAIL_READ</code> switch.</p>`;
+}
+
 /** The two tokens every owner form carries: the session's CSRF token and this page's single-use action token. */
 interface FormTokens { csrf: string; actionToken: string }
 
@@ -365,6 +416,7 @@ ${grants}
 <p>${actionForm(v, 'grants-revoke-all', 'Revoke all grants', { confirm: 'Revoke every grant? Claude must reconnect (with arming) afterwards.' })}</p>
 <p id="grants-lag">${esc(GRANTS_LAG_TEXT)}</p>
 
+${v.linked !== undefined ? `<h2>Linked work accounts</h2>\n${linkedSection(v, v)}\n` : ''}
 <h2>Passkeys</h2>
 ${passkeys}
 <label>New passkey name (optional) <input id="new-passkey-name" type="text" maxlength="64" autocomplete="off"></label>

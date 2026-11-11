@@ -16,7 +16,7 @@ import type {
 } from '../../src/core/services';
 import type { Services } from '../../src/services/registry';
 
-export type ServiceGroup = 'mail' | 'calendar' | 'contacts';
+export type ServiceGroup = 'mail' | 'calendar' | 'contacts' | 'm365' | 'gmail';
 export interface FakeCall { group: ServiceGroup; method: string; args: unknown[] }
 
 // ----- canned identifiers -----
@@ -180,6 +180,8 @@ export class FakeContactsService extends Recorder<ContactsService> implements Co
 
 export interface FakeServices {
   mail: FakeMailService; calendar: FakeCalendarService; contacts: FakeContactsService;
+  /** The linked work accounts (only their read methods are part of the contract). */
+  m365: FakeMailService; gmail: FakeMailService;
   /** All calls across the three services, in order. */
   calls: FakeCall[];
   callsTo(group: ServiceGroup, method: string): FakeCall[];
@@ -199,23 +201,29 @@ export function createFakeServices(): FakeServices {
   const mail = new FakeMailService('mail', calls);
   const calendar = new FakeCalendarService('calendar', calls);
   const contacts = new FakeContactsService('contacts', calls);
+  const m365 = new FakeMailService('m365', calls);
+  const gmail = new FakeMailService('gmail', calls);
   const contexts: ServiceContext[] = [];
   return {
-    mail, calendar, contacts, calls, contexts,
+    mail, calendar, contacts, m365, gmail, calls, contexts,
     callsTo: (group, method) => calls.filter((c) => c.group === group && c.method === method),
     services: (disabled = []) => ({
       mail: disabled.includes('mail') ? null : mail,
       calendar: disabled.includes('calendar') ? null : calendar,
       contacts: disabled.includes('contacts') ? null : contacts,
+      m365: disabled.includes('m365') ? null : m365,
+      gmail: disabled.includes('gmail') ? null : gmail,
     }),
     factory: (o = {}) => (deps, sctx) => {
       contexts.push(sctx);
-      if (o.respectConfig === false) return { mail, calendar, contacts };
+      if (o.respectConfig === false) return { mail, calendar, contacts, m365, gmail };
       const e = deps.cfg.effective;
       return {
         mail: e['mail.read'] || e['mail.write'] || e['mail.send'] ? mail : null,
         calendar: e['calendar.read'] || e['calendar.write'] ? calendar : null,
         contacts: e['contacts.read'] || e['contacts.write'] ? contacts : null,
+        m365: e['m365.mail.read'] ? m365 : null,
+        gmail: e['gmail.mail.read'] ? gmail : null,
       };
     },
   };

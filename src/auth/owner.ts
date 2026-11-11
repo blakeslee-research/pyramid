@@ -5,7 +5,11 @@
 // form cannot repeat an action. Nothing here can change the allowlist, capability flags or limits.
 import type { AppDeps, RequestScope } from '../core/context';
 import type { Env } from '../core/env';
-import { FAMILIES } from '../core/config';
+import { FAMILIES, isLinkable, LINKED_FAMILY, LINKED_PROVIDERS } from '../core/config';
+import type { LinkedAccountInfo } from '../core/state';
+import { forgetLinkedAccessTokens } from '../linked/access';
+import { PROVIDER_NAMES } from '../linked/oauth';
+import { linkCallback, linkFinish, linkStart } from './link-account';
 import { sha256Hex } from '../core/crypto';
 import { baseHeaders, htmlResponse, jsonResponse, newNonce } from '../core/http';
 import { LIMITS } from '../core/limits';
@@ -14,7 +18,9 @@ import {
   errName, hasMediaType, isSameOrigin, jsonPostGate, methodNotAllowed, notFound, readJsonObject, readTextLimited,
 } from './edge';
 import { ipKey } from './ip';
-import { NOTICES, clientCreatedPage, errorPage, loginPage, ownerPage, type OwnerGrantView, type RegisteredRedirectsView } from './pages';
+import {
+  NOTICES, clientCreatedPage, errorPage, loginPage, ownerPage, type LinkedAccountView, type OwnerGrantView, type RegisteredRedirectsView,
+} from './pages';
 import { authenticationOptions, checkAuthentication, checkRegistration, credentialName, registrationOptions } from './passkey';
 import { OWNER_USER_ID, oauthHelpers, revokeAllOwnerGrants } from './provider';
 import {
@@ -34,7 +40,7 @@ const CREDENTIAL_ID_RE = /^[A-Za-z0-9_-]{1,512}$/;
 const BACKUP_PATH_RE = /^\/owner\/backup\/([1-9][0-9]{0,15})$/;
 export const OWNER_ACTIONS = [
   'logout', 'client-rotate', 'grant-revoke', 'grants-revoke-all', 'kill-on', 'kill-off', 'circuit-reset',
-  'passkey-delete', 'connect-arm', 'connect-disarm',
+  'passkey-delete', 'connect-arm', 'connect-disarm', 'linked-unlink',
 ] as const;
 export type OwnerAction = (typeof OWNER_ACTIONS)[number];
 
@@ -54,6 +60,10 @@ export async function handleOwner(req: Request, env: Env, deps: AppDeps, scope: 
     case '/owner/action': return m === 'POST' ? ownerAction(req, env, deps, scope) : methodNotAllowed('POST');
     case '/owner/passkeys/options': return m === 'POST' ? passkeyOptions(req, deps, scope) : methodNotAllowed('POST');
     case '/owner/passkeys/verify': return m === 'POST' ? passkeyVerify(req, deps, scope) : methodNotAllowed('POST');
+    // Linking a work mail account (link-account.ts, DESIGN §14.3).
+    case '/owner/link/start': return m === 'GET' ? linkStart(req, url, env, deps, scope) : methodNotAllowed('GET');
+    case '/owner/link/callback': return m === 'GET' ? linkCallback(url, deps, scope) : methodNotAllowed('GET');
+    case '/owner/link/finish': return m === 'POST' ? linkFinish(req, env, deps, scope) : methodNotAllowed('POST');
     default: {
       const b = BACKUP_PATH_RE.exec(path);
       if (b !== null) return m === 'GET' ? backupDownload(req, Number(b[1]), deps, scope) : methodNotAllowed('GET');
@@ -137,6 +147,22 @@ async function dashboard(req: Request, url: URL, env: Env, deps: AppDeps, scope:
     }),
     registeredRedirects(api, cfg.oauth.mode, control.oauthClientId, deps, scope),
   ]);
+  // Linked work accounts (display only: a failure shows "status unavailable").
+  let links: LinkedAccountInfo[] | null = null;
+  try {
+    links = await state.linkedList();
+  } catch (e) {
+    deps.log.warn('owner_action', { cid: scope.correlationId, reason: 'linked_list_failed', errName: errName(e) });
+  }
+  const linked: LinkedAccountView[] = LINKED_PROVIDERS.map((p) => {
+    const l = links?.find((x) => x.provider === p);
+    return {
+      provider: p, name: PROVIDER_NAMES[p], address: cfg.linked[p]?.address ?? null, linkable: isLinkable(cfg, p),
+      enabled: cfg.effective[LINKED_FAMILY[p]] === true,
+      link: l === undefined ? null : { address: l.address, linkedAt: l.linkedAt, updatedAt: l.updatedAt },
+      linkStateUnavailable: links === null,
+    };
+  });
   const grants: OwnerGrantView[] = grantPage.items
     .map((g) => ({
       id: String(g.id),
@@ -174,6 +200,7 @@ async function dashboard(req: Request, url: URL, env: Env, deps: AppDeps, scope:
     audit,
     backups,
     storage,
+    linked,
   }, nonce);
   return htmlResponse(html, nonce);
 }
@@ -277,6 +304,13 @@ async function ownerAction(req: Request, env: Env, deps: AppDeps, scope: Request
     case 'connect-disarm':
       await state.disarmConnect();
       return seeOther(deps, '/owner?notice=disarmed');
+    case 'linked-unlink': {
+      const p = params.get('provider');
+      if (p !== 'm365' && p !== 'gmail') return seeOther(deps, '/owner?notice=link-invalid');
+      const removed = await state.linkedDelete(p);
+      forgetLinkedAccessTokens();
+      return seeOther(deps, removed ? `/owner?notice=unlinked-${p}` : '/owner?notice=unlink-none');
+    }
   }
 }
 
