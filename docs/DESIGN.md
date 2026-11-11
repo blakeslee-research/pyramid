@@ -1213,11 +1213,11 @@ PROPFIND https://caldav.icloud.com/<dsid>/principal/   Depth: 0
 <d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/" xmlns:ic="http://apple.com/ns/ical/">
  <d:prop><d:resourcetype/><d:displayname/><cs:getctag/><c:supported-calendar-component-set/>
   <d:current-user-privilege-set/><ic:calendar-color/><ic:calendar-order/>
-  <cs:invite/><cs:publish-url/><cs:pre-publish-url/><cs:shared-url/><cs:source/></d:prop></d:propfind>
+  <cs:invite/><cs:publish-url/><cs:shared-url/><cs:source/></d:prop></d:propfind>
 ```
 Keep a collection only if its resourcetype contains `{urn:ietf:params:xml:ns:caldav}calendar`, its component set includes VEVENT (or is absent), and it is not an inbox, outbox or notification collection. Then:
 - `readOnly`: the privilege set has neither `{DAV:}write` nor `{DAV:}write-content`.
-- `shared` is true if any of these hold: the resourcetype contains `{http://calendarserver.org/ns/}shared` or `{http://calendarserver.org/ns/}shared-owner`; a 2xx `cs:invite` contains at least one `{http://calendarserver.org/ns/}user` (or `{DAV:}sharee`) element; a 2xx `cs:publish-url`, `cs:pre-publish-url` or `cs:shared-url` contains an href; a 2xx `cs:source` is present (subscribed). Props returned with 404 count as absent.
+- `shared` is true if any of these hold: the resourcetype contains `{http://calendarserver.org/ns/}shared` or `{http://calendarserver.org/ns/}shared-owner`; a 2xx `cs:invite` contains at least one `{http://calendarserver.org/ns/}user` (or `{DAV:}sharee`) element; a 2xx `cs:publish-url` or `cs:shared-url` contains a non-empty href; a 2xx `cs:source` contains a non-empty href (subscribed). Props returned with 404 count as absent. `cs:pre-publish-url` is **not** a signal: real iCloud returns a non-empty href for it on every collection (verified against a live account), so counting it flagged every calendar as shared.
 - `writable` per §6.7. `isDefault` marks the writable, non-shared calendar with the lowest `calendar-order`, ties broken by name.
 - Pre-write probe: every write PROPFINDs the target collection at Depth 0 with this body (no cache) and applies `checkCalendarWrite`. If the probe fails, its error is returned and nothing is written.
 

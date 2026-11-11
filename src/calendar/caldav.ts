@@ -30,7 +30,7 @@ const PREFIXES = { d: NS.DAV, c: NS.CALDAV, cs: NS.CS, ic: NS.ICAL };
 export const CALENDAR_PROPFIND_BODY: string = renderXml(el(NS.DAV, 'propfind', [el(NS.DAV, 'prop', [
   el(NS.DAV, 'resourcetype'), el(NS.DAV, 'displayname'), el(NS.CS, 'getctag'), el(NS.CALDAV, 'supported-calendar-component-set'),
   el(NS.DAV, 'current-user-privilege-set'), el(NS.ICAL, 'calendar-color'), el(NS.ICAL, 'calendar-order'),
-  el(NS.CS, 'invite'), el(NS.CS, 'publish-url'), el(NS.CS, 'pre-publish-url'), el(NS.CS, 'shared-url'), el(NS.CS, 'source'),
+  el(NS.CS, 'invite'), el(NS.CS, 'publish-url'), el(NS.CS, 'shared-url'), el(NS.CS, 'source'),
 ])]), PREFIXES);
 
 const GETETAG_BODY = renderXml(el(NS.DAV, 'propfind', [el(NS.DAV, 'prop', [el(NS.DAV, 'getetag')])]), { d: NS.DAV });
@@ -80,7 +80,10 @@ export function toCalendarEntry(home: DavHome, r: DavResponse): CalendarEntry | 
   if (invite !== null && (descendants(invite, CS('user')) || descendants(invite, D('sharee')))) sharedByProps = true;
   // Published / shared-URL / subscribed: only a NON-EMPTY href counts (trimmed). Some servers (Radicale) answer
   // 200 with an empty <href/> for every calendar, which means "not published / not subscribed".
-  for (const p of [CS('publish-url'), CS('pre-publish-url'), CS('shared-url'), CS('source')]) if (hrefInside(propOk(r, p))) sharedByProps = true;
+  // cs:pre-publish-url is deliberately NOT a signal: real iCloud answers it with a non-empty webcal:// href on EVERY
+  // collection (plain calendars, inbox, outbox, Reminders). It is the address the calendar would have if it were
+  // published, not evidence that it is. Treating it as sharing made every calendar look shared (no default, all refused).
+  for (const p of [CS('publish-url'), CS('shared-url'), CS('source')]) if (hrefInside(propOk(r, p))) sharedByProps = true;
 
   const dn = propOk(r, D('displayname'))?.text.trim() ?? '';
   const seg = path.slice(0, -1).split('/').pop() ?? '';

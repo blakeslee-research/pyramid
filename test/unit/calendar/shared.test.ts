@@ -124,11 +124,11 @@ describe('the probe is fresh and fails closed', () => {
 describe('empty or whitespace-only hrefs in the sharing props are NOT sharing signals (Radicale answers 200 with <href/>)', () => {
   const CSNS = 'http://calendarserver.org/ns/';
   const WS = `  ${String.fromCharCode(10)}${String.fromCharCode(9)} `;   // spaces, LF, TAB — built at runtime
-  const URL_PROPS = ['source', 'publish-url', 'pre-publish-url', 'shared-url'] as const;
+  const URL_PROPS = ['source', 'publish-url', 'shared-url'] as const;
   const props = (inner: string): Record<string, string> => Object.fromEntries(URL_PROPS.map((p) => [`{${CSNS}}${p}`, inner]));
 
   it.each([['an empty <href/>', '<d:href/>'], ['an empty <href></href>', '<d:href></d:href>'], ['a whitespace-only href', `<d:href>${WS}</d:href>`],
-    ['no href at all', '']])('%s in source/publish-url/pre-publish-url/shared-url → unshared, writable, writes allowed', async (_l, inner) => {
+    ['no href at all', '']])('%s in source/publish-url/shared-url → unshared, writable, writes allowed', async (_l, inner) => {
     const bed = calendarBed();
     bed.dav.addCalendar(CAL.home, { displayname: 'Home', order: 1, props: props(inner) });
     expect((await bed.svc.listCalendars()).find((c) => c.name === 'Home')).toMatchObject({ shared: false, writable: true, isDefault: true });
@@ -161,7 +161,7 @@ describe('empty or whitespace-only hrefs in the sharing props are NOT sharing si
       + '<resourcetype><collection/><C:calendar/></resourcetype>'
       + `<displayname>${name}</displayname><ICAL:calendar-order>${order}</ICAL:calendar-order>`
       + '<current-user-privilege-set><privilege><read/></privilege><privilege><write/></privilege></current-user-privilege-set>'
-      + '<CS:source><href /></CS:source><CS:publish-url><href /></CS:publish-url><CS:pre-publish-url><href /></CS:pre-publish-url>'
+      + '<CS:source><href /></CS:source><CS:publish-url><href /></CS:publish-url>'
       + '<CS:shared-url><href /></CS:shared-url><CS:invite /></prop><status>HTTP/1.1 200 OK</status></propstat></response>';
     const body = '<?xml version="1.0" encoding="utf-8"?><multistatus xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" '
       + 'xmlns:CS="http://calendarserver.org/ns/" xmlns:ICAL="http://apple.com/ns/ical/">'
@@ -174,5 +174,29 @@ describe('empty or whitespace-only hrefs in the sharing props are NOT sharing si
     // SHARING_PROPS_TRUSTED = false (U-14 fallback) still treats all but the lowest-order writable calendar as shared.
     const untrusted = toCalendarInfos(entries.map((e) => e!), testConfig(), false);
     expect(untrusted.map((c) => [c.name, c.shared, c.writable])).toEqual([['Personal', false, true], ['Scratch', true, false]]);
+  });
+});
+
+describe('verbatim iCloud shape: cs:pre-publish-url is non-empty on EVERY collection and is not a sharing signal', () => {
+  it('plain calendars are unshared and writable (one is the default); a calendar with <cs:shared/> and an invite list is shared', () => {
+    const home: DavHome = { origin: 'https://caldav.icloud.com', principalPath: '/123/', homePath: '/123/calendars/', collectionPath: null };
+    const prePub = (t: string): string => `<pre-publish-url xmlns="http://calendarserver.org/ns/"><href xmlns="DAV:">webcal://p1-caldav.icloud.com/published/2/${t}</href></pre-publish-url>`;
+    const privs = '<current-user-privilege-set><privilege><read/></privilege><privilege><write/></privilege></current-user-privilege-set>';
+    const comps = '<C:supported-calendar-component-set><C:comp name="VEVENT"/></C:supported-calendar-component-set>';
+    const cal = (path: string, name: string, rt: string, extra: string): string => `<response><href>${path}</href><propstat><prop>`
+      + `<resourcetype><collection/><C:calendar/>${rt}</resourcetype><displayname>${name}</displayname>${comps}${privs}${extra}${prePub(name)}`
+      + '</prop><status>HTTP/1.1 200 OK</status></propstat>'
+      // iCloud answers the other sharing props with 404 on a plain calendar.
+      + '<propstat><prop><CS:publish-url/><CS:shared-url/><CS:source/></prop><status>HTTP/1.1 404 Not Found</status></propstat></response>';
+    const invite = '<CS:invite><CS:user><href>mailto:spouse@example.net</href><CS:invite-accepted/><CS:access><CS:read-write/></CS:access></CS:user>'
+      + '<CS:organizer><href>organizer@example.net</href></CS:organizer></CS:invite>';
+    const body = '<?xml version="1.0" encoding="UTF-8"?><multistatus xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:CS="http://calendarserver.org/ns/">'
+      + cal('/123/calendars/work/', 'Work', '', '') + cal('/123/calendars/home/', 'Home', '', '')
+      + cal('/123/calendars/ab12/', 'Family', '<CS:shared/>', invite) + '</multistatus>';
+    const log = { info: () => undefined, warn: () => undefined, error: () => undefined };
+    const entries = parseMultistatus(body, log).map((r) => toCalendarEntry(home, r)!);
+    const infos = toCalendarInfos(entries, testConfig(), true);
+    expect(infos.map((c) => [c.name, c.shared, c.writable])).toEqual([['Family', true, false], ['Home', false, true], ['Work', false, true]]);   // no calendar-order: sorted by name
+    expect(infos.filter((c) => c.isDefault).map((c) => c.name)).toEqual(['Home']);
   });
 });

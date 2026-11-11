@@ -23,7 +23,7 @@ export const CALENDARS_PROPFIND = '<?xml version="1.0" encoding="UTF-8"?>\n'
   + `<d:response><d:href>/123/calendars/inbox/</d:href>${ok('<d:resourcetype><d:collection/><c:schedule-inbox/></d:resourcetype>')}</d:response>`
   + `<d:response><d:href>/123/calendars/outbox/</d:href>${ok('<d:resourcetype><d:collection/><c:schedule-outbox/></d:resourcetype>')}</d:response>`
   + `<d:response><d:href>/123/calendars/notification/</d:href>${ok('<d:resourcetype><d:collection/><cs:notification/></d:resourcetype>')}</d:response>`
-  + cal('/123/calendars/home/', 'Home', 2, '', '', '<cs:invite/><cs:publish-url/><cs:pre-publish-url/><cs:shared-url/><cs:source/>')
+  + cal('/123/calendars/home/', 'Home', 2, '', '', '<cs:invite/><cs:publish-url/><cs:shared-url/><cs:source/>')
   + cal('/123/calendars/work/', 'Work', 1, '', '', '<cs:invite/><cs:publish-url/><cs:source/>')
   + cal('/123/calendars/family/', 'Family', 0, '<cs:shared-owner/>',
     '<cs:invite><cs:user><d:href>mailto:spouse@example.net</d:href><cs:invite-accepted/><cs:access><cs:read-write/></cs:access></cs:user></cs:invite>')

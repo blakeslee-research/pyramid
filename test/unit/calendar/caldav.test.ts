@@ -32,7 +32,7 @@ describe('calendar listing (§9.4)', () => {
   it('sends the §9.4 PROPFIND body', () => {
     expect(CALENDAR_PROPFIND_BODY).toBe('<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/" xmlns:ic="http://apple.com/ns/ical/">'
       + '<d:prop><d:resourcetype/><d:displayname/><cs:getctag/><c:supported-calendar-component-set/><d:current-user-privilege-set/>'
-      + '<ic:calendar-color/><ic:calendar-order/><cs:invite/><cs:publish-url/><cs:pre-publish-url/><cs:shared-url/><cs:source/></d:prop></d:propfind>');
+      + '<ic:calendar-color/><ic:calendar-order/><cs:invite/><cs:publish-url/><cs:shared-url/><cs:source/></d:prop></d:propfind>');
   });
 
   it('keeps event calendars only and derives readOnly / shared from the sharing properties', async () => {
@@ -46,7 +46,7 @@ describe('calendar listing (§9.4)', () => {
     expect(byName['Family']!.sharedByProps).toBe(true);                // shared-owner + invite
     expect(byName['From a friend']!.sharedByProps).toBe(true);         // cs:shared
     expect(byName['Public']!.sharedByProps).toBe(true);                // publish-url
-    expect(byName['Pre-published']!.sharedByProps).toBe(true);         // pre-publish-url
+    expect(byName['Pre-published']!.sharedByProps).toBe(false);        // iCloud sends a pre-publish-url on EVERY calendar: not a signal
     expect(byName['Holidays']).toMatchObject({ sharedByProps: true, readOnly: true });   // subscribed
     expect(byName['Read only']).toMatchObject({ sharedByProps: false, readOnly: true });
     expect(byName['Absolute href']!.path).toBe('/123/calendars/absolute/');
@@ -57,7 +57,7 @@ describe('calendar listing (§9.4)', () => {
     const entries = await c.listCalendarsAt(HOME);
     const infos = toCalendarInfos(entries, testConfig());
     expect(SHARING_PROPS_TRUSTED).toBe(true);
-    expect(infos.filter((i) => i.writable).map((i) => i.name)).toEqual(['Work', 'Home', 'Absolute href']);
+    expect(infos.filter((i) => i.writable).map((i) => i.name)).toEqual(['Work', 'Home', 'Pre-published', 'Absolute href']);
     expect(infos.filter((i) => i.isDefault).map((i) => i.name)).toEqual(['Work']);   // lowest order among writable, non-shared
     const famId = encodePathId('k1', '/123/calendars/family/');
     const withException = toCalendarInfos(entries, testConfig({ CALENDAR_WRITE_SHARED: famId }));
