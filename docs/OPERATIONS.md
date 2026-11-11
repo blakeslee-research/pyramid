@@ -394,6 +394,7 @@ Every dependency is pinned to an exact version, and `pnpm-lock.yaml` pins the re
    - **`ical.js`.** The recurrence guard (`src/calendar/rrule-safety.ts`) models exactly how version 2.2.1 iterates. After any change to `ical.js`, re-run `pnpm test test/unit/calendar/rrule-safety.test.ts` (its corpus, witness and property tests) and `pnpm test test/review/data-path.review.test.ts`; a newer version may iterate differently, and the guard's bounds would no longer hold.
    - **`@modelcontextprotocol/server`.** Header handling and result shapes; `pnpm run test:e2e` covers them.
 6. Deploy, then re-run [LIVE-TEST.md](LIVE-TEST.md). At minimum: the endpoints (section 1), the consent flow (sections 2–3), one read and one write per family, and the log check (item 9.1).
+7. If the deploy misbehaves, roll back one step to the version id you noted before deploying: `pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate` ([DEPLOY.md, "Rolling back"](DEPLOY.md#rolling-back)).
 
 ---
 

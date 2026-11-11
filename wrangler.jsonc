@@ -5,7 +5,8 @@
   "compatibility_date": "2026-11-10", // ≤ bundled workerd 1.20261110.1 (SEC-40)
   // nodejs_compat is default-on from 2026-08-04; listed explicitly anyway.
   // global_fetch_strictly_public is required by the OAuth provider for CIMD.
-  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  // nodejs_compat_do_not_populate_process_env keeps vars and secrets out of process.env (SEC-99).
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public", "nodejs_compat_do_not_populate_process_env"],
   "workers_dev": false,
   "preview_urls": false,
   // Every "REPLACE_ME" below must be replaced before deploying. Unreplaced, each one fails closed: the route and the KV
@@ -20,7 +21,12 @@
     "logs": { "enabled": true, "invocation_logs": false }
   },
   "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "70ca52e87b80439481dfdf45ae9e0eee" }],
-  "durable_objects": { "bindings": [{ "name": "STATE", "class_name": "BridgeState" }] },
+  // A running object adopts new code at deploy time, not after the default 300 s delay (SEC-105). This setting is read
+  // per deploy; run every rollback with `--durable-objects-code-update-mode immediate` (docs/DEPLOY.md, "Rolling back").
+  "durable_objects": {
+    "bindings": [{ "name": "STATE", "class_name": "BridgeState" }],
+    "code_update_strategy": { "mode": "immediate" }
+  },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BridgeState"] }],
   "ratelimits": [
     { "name": "RL_MCP", "namespace_id": "745797", "simple": { "limit": 120, "period": 60 } },

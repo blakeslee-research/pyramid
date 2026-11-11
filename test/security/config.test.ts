@@ -55,7 +55,8 @@ interface Wrangler {
   name: string; main: string; compatibility_date: string; compatibility_flags: string[]; workers_dev?: boolean; preview_urls?: boolean;
   routes?: { pattern: string; custom_domain?: boolean; zone_name?: string }[]; route?: unknown;
   observability?: { enabled?: boolean; head_sampling_rate?: number; logs?: { enabled?: boolean; invocation_logs?: boolean } };
-  kv_namespaces?: { binding: string; id: string }[]; durable_objects?: { bindings: { name: string; class_name: string }[] };
+  kv_namespaces?: { binding: string; id: string }[];
+  durable_objects?: { bindings: { name: string; class_name: string }[]; code_update_strategy?: { mode: string; max_delay?: number } };
   migrations?: { tag: string; new_sqlite_classes?: string[]; new_classes?: string[] }[];
   ratelimits?: { name: string; namespace_id: string; simple: { limit: number; period: number } }[];
   triggers?: { crons?: string[] }; vars?: Record<string, unknown>; secrets?: unknown; env?: unknown; limits?: { cpu_ms?: number };
@@ -121,7 +122,17 @@ describe('wrangler.jsonc (SEC-40, SEC-31, U-10)', () => {
       bundled = `${m![1]}-${m![2]}-${m![3]}`;
     }
     expect(wrangler.compatibility_date <= bundled).toBe(true);
-    expect(wrangler.compatibility_flags).toEqual(expect.arrayContaining(['nodejs_compat', 'global_fetch_strictly_public']));
+    expect(wrangler.compatibility_flags).toEqual(expect.arrayContaining([
+      'nodejs_compat', 'global_fetch_strictly_public', 'nodejs_compat_do_not_populate_process_env',
+    ]));
+    // SEC-99: secrets never reach process.env, and `env` is not made importable (disallow_importable_env is deferred to
+    // P4b because the vitest plugin's runtime imports `env`; source-scan bans that import under src/ meanwhile).
+    expect(wrangler.compatibility_flags).not.toContain('nodejs_compat_populate_process_env');
+    expect(wrangler.compatibility_flags).not.toContain('allow_importable_env');
+  });
+
+  it('adopts Durable Object code immediately on deploy (SEC-105)', () => {
+    expect(wrangler.durable_objects?.code_update_strategy).toEqual({ mode: 'immediate' });
   });
 
   it('declares the bindings the Worker needs, and the entry point', () => {

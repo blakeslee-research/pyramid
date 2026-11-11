@@ -1,7 +1,7 @@
 // Durable Object RPC contract (DESIGN §6.6). Implemented by A in src/state/bridge-state.ts.
-// Types only plus getState(); no runtime `cloudflare:*` import.
+// Types plus getState() and stateCall(); no runtime `cloudflare:*` import.
 import type { Env } from './env';
-import type { ErrorCode } from './errors';
+import { BridgeError, type ErrorCode } from './errors';
 
 export type AppleService = 'imap' | 'smtp' | 'caldav' | 'carddav';
 export interface CircuitState { open: boolean; consecutiveFailures: number; openedAt: number | null }
@@ -35,8 +35,11 @@ export interface CardIndexEntry { href: string; etag: string; summaryJson: strin
 export interface AuditEntry { at: number; cid: string; tool: string; outcome: 'ok' | ErrorCode; targets: string[]; decision: string | null }
 export type BackupKind = 'event' | 'contact';
 export interface BackupMeta { id: number; at: number; cid: string; kind: BackupKind; target: string; op: 'update' | 'delete'; bytes: number }
-/** storageStats(): what the object holds against its storage bounds (LIMITS.auditMaxRows, LIMITS.backupMaxTotalBytes). */
-export interface StorageStats { auditRows: number; auditMaxRows: number; backups: number; backupBytes: number; backupMaxBytes: number }
+/** storageStats(): what the object holds against its storage bounds (LIMITS.auditMaxRows, LIMITS.backupMaxTotalBytes),
+ *  and its schema: the stored version, the oldest code version that may open it (min_reader; the version when unset)
+ *  and the object's own code version. The schema fields are optional: an object running older code omits them. */
+export interface StorageStats { auditRows: number; auditMaxRows: number; backups: number; backupBytes: number; backupMaxBytes: number;
+  schemaVersion?: number; minReader?: number; codeVersion?: number }
 /** A linked work mail account (DESIGN §14). `sealed` is the AES-GCM-sealed refresh token (linked/seal.ts), never plaintext. */
 export type LinkedProviderKey = 'm365' | 'gmail';
 export interface LinkedAccountInfo { provider: LinkedProviderKey; address: string; linkId: string; linkedAt: number; updatedAt: number }
@@ -112,4 +115,26 @@ export function getState(env: Env): BridgeStateApi {
   const stub = ns.get(ns.idFromName(STATE_OBJECT_NAME), { locationHint: 'enam' });
   // The RPC stub exposes every public method of BridgeState (which implements BridgeStateApi) as an async call.
   return stub as unknown as BridgeStateApi;
+}
+
+/**
+ * Calls a Durable Object method (GATEWAY-DESIGN §13.4, SEC-105). During deploy skew the newest Worker can reach an object
+ * still running the previous code; a method that object lacks becomes internal{state_method_missing}, never a fallback
+ * to another path. A real RPC stub reports every name as a function and rejects the call with
+ * `TypeError: The RPC receiver does not implement "<name>".`; a plain object simply lacks the property. Every other
+ * error is rethrown unchanged.
+ */
+export async function stateCall<M extends keyof BridgeStateApi>(stub: BridgeStateApi, m: M,
+  ...args: Parameters<BridgeStateApi[M]>): Promise<Awaited<ReturnType<BridgeStateApi[M]>>> {
+  const missing = (cause?: unknown): BridgeError =>
+    new BridgeError('internal', { reason: 'state_method_missing' }, cause === undefined ? undefined : { cause });
+  const fn: unknown = (stub as unknown as Record<string, unknown>)[m];
+  if (typeof fn !== 'function') throw missing();
+  try {
+    // Reflect.apply: on an RPC stub, `fn.apply` would itself be read as a remote property.
+    return await (Reflect.apply(fn, stub, args) as Promise<Awaited<ReturnType<BridgeStateApi[M]>>>);
+  } catch (e) {
+    if (e instanceof TypeError && e.message.includes(`does not implement "${m}"`)) throw missing(e);
+    throw e;
+  }
 }

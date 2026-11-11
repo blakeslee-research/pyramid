@@ -1,7 +1,8 @@
-# Pyramid gateway: architecture proposal
+# Pyramid gateway: architecture design
 
-Status: **proposal for owner sign-off**, 2026-11-11. Nothing here is implemented. `docs/DESIGN.md` stays the
-authoritative spec for today's system until each phase in §18 lands and updates it.
+Status: **approved by the owner on 2026-11-11** (decision 38). Nothing here is implemented yet; the first build run
+covers phases P0 through P6. `docs/DESIGN.md` stays the authoritative spec for today's system until each phase in §18
+lands and updates it.
 
 Companion documents:
 
@@ -11,12 +12,13 @@ Companion documents:
   vocabularies, the three code skeletons, the conformance kit and the config schemas. This document refers to its
   sections as "C§n".
 
-Sources: the owner's 25 binding decisions, reproduced with the owner's original request in Appendix A and cited
-throughout as "decision N", and the code at `f082ab8`. File references are `path:line` at that commit. Where a
-description of today's system and the code disagree, this document follows the code. **[unverified]** marks a claim
-that could not be checked against the code or official documentation; Appendix B collects them.
+Sources: the owner's 38 binding decisions (1–25 before the design, 26–38 at sign-off), reproduced with the owner's
+original request in Appendix A and cited throughout as "decision N", and the code at `f082ab8`. File references are
+`path:line` at that commit. Where a description of today's system and the code disagree, this document follows the
+code. **[unverified]** marks a claim that could not be checked against the code or official documentation; Appendix B
+collects them.
 
-## 1. Summary for sign-off
+## 1. Summary
 
 ### 1.1 What Pyramid becomes
 
@@ -58,9 +60,11 @@ the fixed `Services` record (`src/services/registry.ts:12`). After this change P
 9. **Old ids stop working at the switch to the new tool surface.** The agent gets `stale_id` and searches again.
 10. **Today's safety variables keep restricting** until you remove them. `OUTBOUND_ALLOWLIST=""` in `wrangler.jsonc`
     means "nobody" today and keeps meaning that, on top of the config file, until you delete the variable (§7.6).
-11. **Your existing Claude authorization sees every tag.** It was approved before tags existed, so it counts as "all
-    tags": it sees every account you add later, work mail included, until you reconnect Claude with narrower access on
-    the owner page (§11.1, open decision 6).
+11. **You reconnect Claude once, when tag scoping ships (P7).** Your existing Claude authorization was approved before
+    tags existed and is never treated as a tag choice. Right after the deploy that turns on tag choice at consent
+    (D7b), you arm "Connect Claude now" on the owner page, reconnect the connector from Claude, tick the tags it may see
+    (or "Everything, including accounts added later") and approve with your passkey. Claude is interrupted only for
+    that reconnect. The next deploy (D7c) refuses any authorization approved before tags existed (§11.6, decision 31).
 12. **Narrowing an OAuth account unlinks it.** If you remove a service (mail or calendar) from a Microsoft or Google
     account, or turn its writes off, the stored link now has more access than the config asks for. Pyramid deletes
     that link, and every read of that account stops until you link it again on the owner page (§8.6).
@@ -68,27 +72,35 @@ the fixed `Services` record (`src/services/registry.ts:12`). After this change P
     emailed or invited directly: every `mail_send` becomes a draft and new attendees are stripped (§8.2, decision 22).
 
 What does not change: the auth front (passkeys, PKCE, the pinned client, connect arming, the grant epoch, CSRF tokens,
-the IP allowlist, rate limits, the kill switch), Claude's existing authorization, the hostname, the Durable Object and
-its name, the KV namespace, every secret name and the token-seal constants. Tool names stay; one tool is added.
+the IP allowlist, rate limits, the kill switch), the hostname, the Durable Object and its name, the KV namespace,
+every secret name and the token-seal constants. Claude's existing authorization keeps working until the reconnect in
+item 11. Tool names stay; one tool is added.
 
 ### 1.3 Your actions per phase
 
+You run every deploy (decision 36). For each deploy step the agent hands you one tested commit on branch
+`nucleic/jolly-breezy-newt-fnki` (decision 37) and a short checklist: the deploy command, the checks to run, and the
+rollback command. You deploy, run the checks and confirm that the step is live; the agent builds nothing that depends
+on a step until you have confirmed it. The per-step checks are in §13.7.
+
 | Phase | What you do |
 |---|---|
-| P0 | Deploy; sign in with your passkey; confirm the owner page shows schema v3. |
-| P1–P2 | Deploy and spot-check `account_info`. Nothing to configure. |
-| P3 | Wait at least one day after P0 is live, then deploy. Optionally run the rollback rehearsal (§17). |
-| P4a–P4c | Deploy each step; run the live checks L9 (sign-in) and a mail search. Do not link work accounts until P8. |
-| P6 | Deploy. Claude sees the same tools with new selectors and one new tool; old ids answer `stale_id`. |
-| P7 | Deploy twice (accept, then issue). Optionally reconnect Claude with narrower tag access. |
-| P8 | Write your accounts into `pyramid.config.ts`; `wrangler secret put` each new password and client secret; register the Entra and Google apps with the link redirect URI (DEPLOY.md); link each OAuth account on the owner page; remove the legacy variables the owner page lists. |
-| P9 | Add calendar and write scopes to the Entra and Google app registrations; set the opt-ins in the config; redeploy; re-link those accounts. |
-| P10 | Deploy; confirm Claude shows "Pyramid". |
+| P0 | Run `pnpm test:boot` on the Mac before deploying; deploy D0; sign in with your passkey; confirm the owner page shows schema v3. |
+| P1–P2 | Deploy D1, then D2, and spot-check `account_info` after each. Nothing to configure. |
+| P3 | Wait at least one day after D0 is live, then deploy D3. Optionally run the rollback rehearsal (§17). |
+| P4a–P4c | Deploy each step (D4a, D4b, then D4c-mail, D4c-calendar, D4c-contacts); run the live checks L9 (sign-in) and a mail search after each, and L12 after D4c-contacts. Do not link work accounts until P8. |
+| P5 | Nothing: P5 does not deploy. |
+| P6 | Deploy D6. Claude sees the same tools with new selectors and one new tool; old ids answer `stale_id`. |
+| P7 | Deploy D7a and run its checks. Deploy D7b; **immediately afterwards reconnect Claude**: click "Connect Claude now" on the owner page, reconnect the connector from Claude, tick the tags it may see (or "Everything, including accounts added later"), approve with your passkey, and confirm that the owner page lists one tag-scoped authorization and no pre-tag one. Then deploy D7c; Claude keeps working. |
+| P8 | Write your accounts into `pyramid.config.ts`; `wrangler secret put` each new password and client secret; register the Entra and Google apps with the link redirect URI (DEPLOY.md); deploy D8; link each OAuth account on the owner page; remove the legacy variables the owner page lists. If Claude should see a tag that its authorization did not tick, reconnect it and tick the tag. |
+| P9 | Add calendar and write scopes to the Entra and Google app registrations; set the opt-ins in the config; deploy D9; re-link those accounts. |
+| P10 | Deploy D10; confirm Claude shows "Pyramid". |
 
 ### 1.4 Effort
 
-Eleven phases (P0–P10), fifteen production deploys (P4 is three sub-phases with one deploy per category in P4c, and P7
-is two deploys). Roughly 48k changed lines, of which P4 accounts for about 25k, mostly file moves. The largest phases
+Eleven phases (P0–P10), sixteen production deploys (P4 is three sub-phases with one deploy per category in P4c, and P7
+is three deploys), each its own commit. The first build run covers P0–P6, ten deploys (decision 38). Roughly 48k
+changed lines, of which P4 accounts for about 25k, mostly file moves. The largest phases
 are P4 (150+ files), P6 (about 30 files and 7k lines, including a rewrite of the 941-line e2e MCP test) and P9 (about
 25 files and 6k lines). Per-phase sizes are in §18.
 
@@ -98,7 +110,8 @@ are P4 (150+ files), P6 (about 30 files and 7k lines, including a rewrite of the
   reader that tolerates newer schemas and never rewrites the version downward; every later migration is re-runnable
   and tested forward, back and forward again (§13.3).
 - **The auth boundary (P7).** Grant props move from `v:1` to `v:2`. The first deploy that accepts `v:2` also enforces
-  visibility on every tool; any earlier build answers 401, so a rollback can never fail open (§11.4).
+  visibility on every tool; any earlier build answers 401, so a rollback can never fail open (§11.4). The pre-tag
+  (`v:1`) authorization is replaced by your reconnect right after D7b and refused from D7c (§11.6).
 - **Volume (P4).** Split into a pure move, a handle layer behind today's service shapes, and one category at a time,
   with the e2e test files unchanged except their helpers.
 - **Same-isolate trust.** Connectors run in the gateway's isolate. Static rules, frozen handles and compatibility
@@ -108,18 +121,18 @@ are P4 (150+ files), P6 (about 30 files and 7k lines, including a rewrite of the
 - **Visibility widening.** Under decision 21, tagging an account can expose it to an existing authorization (item 7
   above).
 
-### 1.6 Open decisions (details in §19)
+### 1.6 Decisions settled at sign-off
 
-1. **MAC on ids**: no; every container and id is validated against the account and its listing anyway.
-2. **`account_info` and `accounts_list`**: keep both.
-3. **CardDAV provenance marker**: keep writing `X-ICLOUD-MCP-BRIDGE:1`.
-4. **Draft-only and invitations**: draft-only covers every outbound channel, invitations included.
-5. **A stored token with more scope than policy allows**: refuse it and delete it (revoking at Google).
-6. **The live v1 grant**: keep treating it as "all tags"; do not rewrite it in place.
-7. **The config file**: committed at `src/config/pyramid.config.ts`.
-8. **Default tags of the synthesized iCloud account**: `personal`.
-9. **Graph mail move destinations**: Inbox, Archive, Deleted Items, or any listed non-protected folder.
-10. **A deploy that widens an authorization's view**: show it on the owner page; do not hold the services back.
+The owner approved this design on 2026-11-11 and settled every question it had left open; Appendix A records the
+answers as decisions 26–38, and §19 maps each to the sections that carry it out. In short: ids carry no MAC (26);
+`account_info` and `accounts_list` both stay (27); new contacts carry the marker `X-PYRAMID-CREATED:1` and the old
+`X-ICLOUD-MCP-BRIDGE:1` stays recognized forever (28, §10.3); draft-only covers every outbound channel (29); an
+over-scoped token is refused, deleted and revoked where the provider allows (30); the pre-tag Claude authorization is
+replaced by a reconnect at P7 (31, §11.6); the config file is committed at `src/config/pyramid.config.ts` (32); the
+synthesized iCloud account is tagged `personal` (33); Microsoft 365 moves may target Inbox, Archive, Deleted Items or
+any listed non-protected folder (34); a deploy that widens an authorization's view is flagged and keeps serving (35);
+the owner runs every deploy from a per-step commit and checklist (36, 37); the first build run covers P0–P6 (38). No
+question is open.
 
 ## 2. Vocabulary
 
@@ -218,8 +231,8 @@ HTTPS POST /mcp
   └─ index.ts → app.ts handleFetch: BRIDGE_DISABLED → getConfig(env) {globals + accounts, memoized} → makeDeps
      └─ auth/front.ts: edgeGuard (Host, IP allowlist, anon RL) → OAuthProvider (bearer, audience)
         └─ authenticatedMcpApi: grant stamp ≥ grantsNotBefore; RL per grant; grantId → scope.grantId
-           └─ mcp/handler.ts: Host/Origin; props v1|v2 → scope.grant {tags:'*'|Tag[]}; scope 'mcp'; client pin
-              └─ gateway/accounts.ts: visible bindings = effective tags ∩ grant tags ≠ ∅ (v1 = all)
+           └─ mcp/handler.ts: Host/Origin; props v2 → scope.grant {tags:'*'|Tag[]} (v1 → 401, §11.6); scope 'mcp'; client pin
+              └─ gateway/accounts.ts: visible bindings = effective tags ∩ grant tags ≠ ∅ ('*' = all)
                  └─ mcp/server.ts buildServer: account_info, accounts_list, then each category's tools
                     ── tools/call ──
                     registerBridgeTool: (category, op) re-check → zod (category fields + core selectors)
@@ -256,7 +269,7 @@ HTTPS POST /mcp
 | `src/core/gate.ts` | same rules over `EffectivePolicy` | P2 |
 | `src/core/config.ts` | keeps the globals; account parts move to `src/config/` | P1 |
 | `src/core/ids.ts` | keeps `canonicalJson`, `queryHash`, and the v1 decoders used only for stored data (§13.6) | P6 |
-| `src/mcp/handler.ts` | accepts props v2 together with visibility enforcement | P7 |
+| `src/mcp/handler.ts` | accepts props v2 together with visibility enforcement (D7a); refuses v1 (D7c) | P7 |
 | `src/mcp/server.ts`, `tools/*` | `family` becomes `{category, op}`; per-category tools move to `categories/*/tools.ts` | P6 |
 | `src/state/bridge-state.ts` | tolerant reader (P0); schema v4 (P3) | P0, P3 |
 | `src/mail/imap/*`, `smtp/*`, `mime/*` | `protocols/{imap,smtp,mime}` (re-export shims at the old paths until P6) | P4a |
@@ -456,7 +469,7 @@ before credentials are attached. Each ships in the same phase as the connector t
 | `graph-move` | Graph `POST /me/messages/{id}/move` | `destinationId` is `inbox`, `archive`, `deleteditems`, or the exact id the core resolved for this call (§10.1) |
 | `gmail-modify` | Gmail `messages/{id}/modify` | added labels exclude `SENT`, `DRAFT`, and any label not in the call's resolved set |
 | `composed-mime` | Graph and Gmail draft creation | the body carries exactly the MIME bytes the core composed in this call |
-| `vcard-contact` | CardDAV contact `PUT` | on a card Pyramid did not create, every existing contact point and identity line is kept (add-only, SEC-46) |
+| `vcard-contact` | CardDAV contact `PUT` | on a card Pyramid did not create, every existing contact point and identity line is kept (add-only, SEC-46); on any update, the provenance lines equal the snapshot's (§10.3, SEC-113) |
 
 Inspectors and the snapshot parsers share one parsing module per format (C§5), so the participants the gate sees and
 the participants on the wire come from the same code.
@@ -556,12 +569,21 @@ oversized strings. It cannot stop a malicious author with commit access: regex s
 shares memory. Three platform-level measures narrow this:
 
 - **Secrets are not reachable through globals.** At the compatibility date in `wrangler.jsonc` (2026-11-10),
-  `nodejs_compat` populates `process.env` with every text binding, secrets included (default since 2025-04-01). P0 adds
-  the compatibility flags `disallow_importable_env` (no `env` import from `cloudflare:workers`, and no `process.env`
-  population) and `nodejs_compat_do_not_populate_process_env`
-  ([compatibility flags](https://developers.cloudflare.com/workers/configuration/compatibility-flags/)). Nothing in
-  `src/` imports `env` from `cloudflare:workers` today (only `DurableObject`, `src/state/bridge-state.ts:20`). The
-  config test pins both flags; the `process` ban stays as a second layer (SEC-99).
+  `nodejs_compat` populates `process.env` with every text binding, secrets included (default since 2025-04-01). Two
+  compatibility flags close the two routes
+  ([compatibility flags](https://developers.cloudflare.com/workers/configuration/compatibility-flags/)):
+  `nodejs_compat_do_not_populate_process_env` (no `process.env` population) and `disallow_importable_env` (no `env`
+  import from `cloudflare:workers`). **P0 ships the first**, together with the immediate DO code-update mode and a
+  source-scan rule that forbids importing `env` from `cloudflare:workers` anywhere under `src/`; nothing in `src/`
+  does today (only `DurableObject`, `src/state/bridge-state.ts:20`). **`disallow_importable_env` ships in P4b**, where
+  connectors, the code it protects against, first exist. It cannot ship earlier: with the flag in `wrangler.jsonc`
+  every vitest run fails to start, because the Cloudflare vitest plugin's own runtime imports `env` from
+  `cloudflare:workers`, and adding the opposite flag through the test configuration is refused by the runtime as
+  contradictory (the plugin merges flags as a union). P4b therefore settles the test strategy for it: the test
+  configurations use a derived Wrangler configuration that omits only this flag, and the boot smoke test
+  (`pnpm test:boot`) runs under the real production flags. Only that smoke test can confirm behaviour under
+  `disallow_importable_env`; the unit and e2e suites cannot. The config test pins the shipped flags of each phase, and
+  the `process` ban stays as a second layer (SEC-99).
 - **No code generation**: Workers refuse `eval` and `new Function` at runtime **[from Cloudflare documentation; not
   re-checked]**.
 - **Frozen closures** for handles, so no core object is reachable by walking a handle. (`globalThis.fetch` is not
@@ -758,7 +780,7 @@ CI before it reaches a deploy (SEC-94).
 When `accounts` is empty and `legacyEnv !== 'off'`, `load.ts` rebuilds today's behaviour from the variables listed in
 `src/core/env.ts` and `CONFIG_VARS` (`src/core/config.ts:525-533`):
 
-- **`icloud`**, label "iCloud", tags `['personal']` (open decision 8), address `MAIL_ADDRESS`, secret
+- **`icloud`**, label "iCloud", tags `['personal']` (decision 33), address `MAIL_ADDRESS`, secret
   `APPLE_APP_PASSWORD`. Mail uses `icloud-mail` if `MAIL_ADDRESS` is valid, with ops from `CAP_MAIL_*`, username
   `IMAP_USERNAME` or `MAIL_ADDRESS`, and settings `mailboxOverrides` and `maxConnections` from `MAILBOX_OVERRIDES` and
   `IMAP_MAX_CONNECTIONS` (at most the manifest's lease limit). Calendar and contacts are bound if `DAV_USERNAME` is
@@ -851,7 +873,7 @@ never loosens a binding's *policy*; a property test enforces this (SEC-83). Visi
 binding if *any* of its effective tags was granted (decision 21), so adding a tag to a binding can make it visible to an
 existing grant. §11.3 describes how that is surfaced.
 
-**`draftOnly`** sets the effective allowlist to ∅ for every outbound channel (open decision 4): `mail_send` saves a
+**`draftOnly`** sets the effective allowlist to ∅ for every outbound channel (decision 29): `mail_send` saves a
 draft (never refused, as today) and reports the recipient-gate reason `draft_only`; new calendar attendees are
 stripped; edits and deletions of events that have other participants are refused (gate rule 3); `calendar_respond` is
 refused (rule 4). On a binding without `mail.draft`, a send that must become a draft is refused with
@@ -921,7 +943,7 @@ calendar together.
   write-scoped link, or a service such as calendar was removed from the account), the core refuses the token, **deletes the sealed token**, and revokes it at the provider where
   an endpoint exists (Google's token revocation endpoint). Microsoft has no per-token revocation the gateway can call;
   the owner page tells the owner to remove the app's consent in their Microsoft account. Status becomes
-  `relink_required` (open decision 5).
+  `relink_required` (decision 30).
 - **Rollback of a broadened link.** If a deploy that broadened a link (P9) is rolled back, the previous deploy's
   bundled config lacks the opt-in, sees excess scopes and deletes the token. Reads of that account stop until the owner
   rolls forward and re-links. This fails closed and never writes.
@@ -999,8 +1021,9 @@ whose effective tags include any given tag ∩ accounts implied by ids in the in
 - The result is rendered inside the untrusted envelope; labels are owner config, sanitized, but still data.
 
 `account_info` keeps the time, time zone and limits view. Its usage, limits, health, tag names and account ids are
-filtered to what the grant can see. Global-scope counters and limits are shown only to an all-tags grant (`'*'`),
-because they aggregate accounts the grant may not see (SEC-103). Open decision 2 keeps both tools.
+filtered to what the grant can see. Global-scope counters and limits are shown only to a grant whose consent chose
+"Everything, including accounts added later" (tags `'*'`), because they aggregate accounts any narrower grant may not
+see (SEC-103). Both tools are kept (decision 27).
 
 ### 9.4 Ids, source labels and old ids
 
@@ -1018,10 +1041,10 @@ container's role (SEC-97). Writes resolve against a listing taken in this call: 
 method with `{fresh: true}`, which bypasses any connector cache (for IMAP, the 10-minute `mail:folders` cache). Reads
 may use the cached listing. The connector receives the listed entry's LocalId.
 
-**No MAC** (open decision 1). A relabelled id such as `m2.icloud.<payload from m365>` is resolved inside `icloud` and
-never reaches `m365`, and container ids are validated against the listing regardless. A MAC would add defence in depth
-against fabricated message and event ids within one account, at the cost of about 22 characters per id and a key to
-manage.
+**No MAC** (decision 26). A relabelled id such as `m2.icloud.<payload from m365>` is resolved inside `icloud` and
+never reaches `m365`, and container ids are validated against the listing regardless. Ids are therefore not signed; a
+fabricated message or event id inside a visible account reaches only what the agent could find by searching that
+account (GATEWAY-SECURITY.md §5).
 
 **Source labels.** Every item carries `account` and `tags` (the binding's effective tags), set by the core after DTO
 validation and never copied from connector data. Fan-out results also carry `sources` (§9.6).
@@ -1180,7 +1203,8 @@ folder name is accepted only with a single target. On a label account, `moveTo` 
 connector reports with role `system` (Graph's recoverable-items and other hidden folders, which `graph-mail` excludes
 from its listing anyway). A move into, or a label addition of, a protected container is refused after resolution
 (SEC-60, generalized). The wire adds a second check: `graph-move` admits only `inbox`, `archive`, `deleteditems` or the
-exact id the core resolved for this call, and `gmail-modify` refuses `SENT` and `DRAFT` (open decision 9).
+exact id the core resolved for this call, and `gmail-modify` refuses `SENT` and `DRAFT`. A Microsoft 365 move may therefore target Inbox, Archive, Deleted Items
+or any folder in the account's listing that is not protected (decision 34).
 
 Protected roles are only as good as the roles a connector reports, so role assignment is specified, not left to
 display names. IMAP connectors use the binding's `mailboxOverrides` (from `MAILBOX_OVERRIDES` while that variable is
@@ -1349,9 +1373,42 @@ vCard lines byte-identical. Existing card contents for protection checks and bac
 (`ctx.snapshotOf()`, `ctx.backup(op)`), and the CardDAV update and delete routes declare `item` (the card) and `owner`
 (the address-book collection), as for calendar.
 
-**Provenance marker.** CardDAV keeps writing and recognizing `X-ICLOUD-MCP-BRIDGE:1` (`src/contacts/vcard-map.ts:11`;
-open decision 3). Future Google and Graph contacts connectors would use a provider field named `pyramid-created`. The
-capability `contacts.provenance.marker` says which applies.
+**Provenance markers (decision 28).** A card the gateway created carries an ungrouped provenance line. Two markers mean
+"created by the gateway", and both are recognized forever:
+
+| Marker | Written by | Recognized by |
+|---|---|---|
+| `X-ICLOUD-MCP-BRIDGE:1` (today's `BRIDGE_MARKER`, `src/contacts/vcard-map.ts:11`) | today's code and every build up to D4c-calendar | every build, forever (GATEWAY-SECURITY.md §6.2) |
+| `X-PYRAMID-CREATED:1` | every build from D4c-contacts on, on create only | every build from D0 on |
+
+Recognition applies today's rule (`isBridgeCreated`, `src/contacts/vcard-map.ts:124-126`) to each name: a line with
+that property name (case-insensitive, `VCardDoc.find`, `src/contacts/vcard.ts:266-269`), no group, and the value `1`
+after unescaping and trimming. A grouped line, another value or another property name is not a marker.
+`X-PYRAMID-CREATED` is a vCard extension name of the form `X-` followed by letters, digits and hyphens, as RFC 2426's
+`x-name` rule allows **[unverified]**. It names the product and what the line asserts, and it
+matches the `pyramid-created` field that REST contacts connectors would use.
+
+**Updates never touch provenance lines.** Only create writes a marker. An update of any card (old marker, new marker or
+none) keeps every provenance line byte-identical and never adds, removes or rewrites one, so a card created before
+D4c-contacts keeps `X-ICLOUD-MCP-BRIDGE:1`. The alternatives (rewrite the old marker to the new one, or add the new one
+beside it) were rejected for four reasons. No update path can then make a card look gateway-created, so neither a bug
+nor an injected instruction can lift the add-only protection (SEC-46) from a card the gateway did not create, whereas
+a rewrite would put a marker-writing step on the update path, guarded only by the provenance check of the same call.
+Nothing is lost, because the old marker is recognized forever. Cards created before D4c-contacts stay recognizable even
+to today's code, beyond the one-step rollback guarantee. And it is the rule the CardDAV connector already follows for
+untouched lines. The `vcard-contact` inspector refuses an update whose provenance lines differ from the snapshot's
+(SEC-113).
+
+**Rollout, reader before writer.** D0 ships the reader: `isBridgeCreated` accepts either marker, and nothing writes the
+new one yet. D4c-contacts ships the writer: the contacts category's create writes `X-PYRAMID-CREATED:1` and never the
+old marker. A one-step rollback from D4c-contacts lands on D4c-calendar, which has recognized both markers since D0, so
+contacts created after the writer shipped never look foreign to the running code. Only a rollback to before D0, which
+§13.7 does not support, would treat new-marker cards as foreign; that fails safe, since foreign cards are add-only. The
+contacts index stores no provenance (`ContactSummaryRawDto`, C§8), so nothing is migrated.
+
+**Other providers.** Future Google and Graph contacts connectors would use a provider field named `pyramid-created`.
+The capability `contacts.provenance.marker` says whether a connector reports provenance; without it every card is
+treated as foreign (C§9).
 
 ## 11. Client scope
 
@@ -1362,11 +1419,11 @@ type GrantProps = { v: 1; grantedAt: number } | { v: 2; grantedAt: number; tags:
 ```
 
 The tags are stored in the encrypted props, where `/mcp` reads them, and mirrored into plaintext `metadata.tags` so the
-owner page can show them. The OAuth scope stays exactly `['mcp']` (SEC-6; `src/auth/authorize.ts:209`). **v1 means
-`'*'`**: all tags, including future ones, so the live Claude grant keeps working unchanged. The provider's
-`tokenExchangeCallback` could return new props on refresh (`newProps`, in
-`node_modules/@cloudflare/workers-oauth-provider/dist/oauth-provider.d.ts`), which would allow upgrading the v1 grant in
-place; open decision 6 recommends not doing so.
+owner page can show them. The OAuth scope stays exactly `['mcp']` (SEC-6; `src/auth/authorize.ts:209`). `'*'` exists
+only as an explicit consent choice ("Everything, including accounts added later", §11.5). **A v1 grant is never a tag
+choice** (decision 31): it is the authorization approved before tags existed (`props: { v: 1, grantedAt }`,
+`src/auth/authorize.ts:234`), it is honoured unchanged only until the cut-over in §11.6, and from D7c it gets 401. It
+is not upgraded in place to a v2 grant.
 
 **Tags that leave the vocabulary.** If a v2 grant names a tag that the deployed config no longer declares (the owner
 removed or renamed it), that tag is ignored: the grant keeps working with its remaining tags and sees only what they
@@ -1391,8 +1448,8 @@ visible at every point where it can happen:
 - **On the owner page**, each grant shows its tags and what it can currently see.
 - **After a deploy**, the server compares, per grant, the bindings visible under the new config with those recorded for
   the previous config (`grant_views` table, keyed by grant id and config hash; computed on the owner page and on the
-  grant's first call under the new config). A widened view is flagged on the owner page until acknowledged (open
-  decision 10 keeps serving meanwhile).
+  grant's first call under the new config). A widened view is flagged on the owner page until acknowledged, and the
+  grant keeps being served meanwhile; nothing is held back (decision 35).
 - **Before a deploy**, `pnpm check:config` prints the tag diff of every binding that gained a tag (§7.7).
 
 ### 11.4 Accepting v2 props never fails open
@@ -1420,12 +1477,51 @@ never an unfiltered view. A test issues a v2 grant and runs it against the build
   script that altered the tags after the owner's gesture would need a fresh user-verified assertion over the altered
   list (SEC-104). This is the only change to the stateless-challenge machinery (SEC-52), and it keeps its storage-free
   design.
-- A new approval revokes the client's earlier grants (the `revokeExistingGrants` default), so "Reconnect with narrower
-  access" on the owner page replaces the v1 grant.
+- A new approval revokes the client's earlier grants (the `revokeExistingGrants` default **[unverified]**), so the
+  reconnect after D7b replaces the v1 grant, and any later reconnect replaces the previous v2 grant. The cut-over does
+  not depend on that default: D7c refuses v1 by its version, and the owner page's per-grant "Revoke" removes a leftover
+  grant (§11.6).
+
+### 11.6 Retiring the v1 grant (decision 31)
+
+Claude's existing authorization (props `v:1`) was approved before tags existed. It is never read as a tag choice:
+once tag scoping is fully live it is refused, and the owner re-authorizes Claude with an explicit choice of tags (or
+the explicit "Everything" option). The cut-over takes the three P7 deploys and one owner action between the second and
+the third:
+
+| Step | `/mcp` accepts | Consent issues | v1 grant | Rollback by one step |
+|---|---|---|---|---|
+| up to D6 | v1 only (v2 → 401) | v1 | honoured exactly as today: it sees every binding, because nothing is filtered yet | — |
+| D7a | v1, and v2 with full enforcement (§11.4) | v1 | honoured exactly as today: the handler maps it to an unscoped view of every binding | D6: v2 → 401; no v2 grant exists yet |
+| D7b | v1, and v2 with full enforcement | v2 only, with the tag choice | honoured exactly as today, for the few minutes until the owner reconnects | D7a: the new v2 grant stays enforced; a v1 grant, if one still exists, is honoured as in D7a |
+| owner action after D7b | — | — | the owner reconnects Claude and ticks tags; the approval revokes the v1 grant | — |
+| D7c (cut-off) | v2 with full enforcement; **v1 → 401** | v2 only | refused | D7b: v2 stays enforced; v1 is honoured again, but none exists once the reconnect revoked it |
+
+So v1 is honoured, unchanged, through D7b and until the owner's reconnect, and never after D7c. No v1 grant ever sees
+more than it sees today: until P8 the only accounts are the ones synthesized from today's settings (§7.5), and D8 and
+later never honour v1.
+
+**The interruption.** No deploy interrupts Claude on the planned path. The only interruption is the owner's reconnect
+immediately after D7b is confirmed live, and it lasts as long as that reconnect: the v1 token is revoked when the owner
+approves the new consent, and Claude works again once it has exchanged the new code. The owner's steps are: click
+"Connect Claude now" on the owner page (connect arming, SEC-45); reconnect the connector from Claude; tick the tags (or
+"Everything, including accounts added later") on the consent screen; approve with the passkey; check that Claude
+answers a tool call and that the owner page lists one v2 grant and no v1 grant. D7c is built and deployed only after
+the owner has confirmed this (decision 36). If a v1 grant is somehow still listed, the owner revokes it on the owner
+page before D7c; if D7c is deployed with one still present, that grant gets 401 and the owner reconnects then.
+
+**The owner page** shows each grant's version and tags. From D7a a v1 grant is labelled "approved before tags: stops
+working when tag scoping is complete", and from D7b the label adds "reconnect Claude now to choose tags" with the
+reconnect steps. D7c lists any remaining v1 grant as "refused" with its "Revoke" action.
+
+**Rules kept.** Every step is rollback-safe by one step (the table's last column). No build parses a v2 grant without
+fully enforcing it: v2 is accepted from D7a, the first build with enforcement, and every earlier build answers 401
+(§11.4). D7c changes only the handler's version check and the owner page label, so its rollback target D7b differs from
+it only in honouring v1 again.
 
 ## 12. Security summary
 
-The full analysis is in `docs/GATEWAY-SECURITY.md`: §2 assigns an owner to each of SEC-1..74, §3 states SEC-75..112
+The full analysis is in `docs/GATEWAY-SECURITY.md`: §2 assigns an owner to each of SEC-1..74, §3 states SEC-75..113
 with their tests, §4 analyses the new risks, §5 lists the residual risks, and §6 holds the naming lists.
 
 ### 12.1 How the existing requirements are kept
@@ -1445,7 +1541,7 @@ envelope. Linked accounts (SEC-69–73) become per account, with scopes checked 
 | SEC-80–82 | account resolution: cross-account write refusal, grant authorization of every reference, per-grant listing with static schemas |
 | SEC-83–86 | policy: monotone resolver, structural read-only, core-only sends, calendar participants |
 | SEC-87–90 | fan-out bounds, core-set labels, server-side cursors, per-account isolation |
-| SEC-91–92, 105 | rollout safety: re-runnable migrations and the tolerant reader, v2 props only with enforcement, DO method skew |
+| SEC-91–92, 105, 113 | rollout safety: re-runnable migrations and the tolerant reader, v2 props only with enforcement and the v1 cut-off, DO method skew, contact provenance markers read before written |
 | SEC-93–96, 101, 112 | credentials and config: sealing constants, config validation and secret names, work-mail writes, account-scoped audit, link scope rules, legacy link rows |
 | SEC-97–100, 108–111 | container resolution, anchored patterns, env isolation, the IMAP chokepoint, backup binding, manifest scan, mail body inspectors, untrusted-text production |
 | SEC-102–104, 106–107 | legacy safety variables, `account_info` filtering, consent binding, visibility widening, old ids |
@@ -1479,8 +1575,7 @@ undocumented; the residual risk is low because Workers egress has no route into 
 If any effective tag of the binding is `readOnly`, step 3 adds no write scope and step 4 never happens.
 
 The residual risks that matter most are fresh-compose exfiltration, same-isolate trust, visibility widening by tagging,
-weak concurrency on Graph calendars, Graph's 202 not being a delivery confirmation, and the v1 grant seeing every
-account until the owner reconnects (GATEWAY-SECURITY.md §5).
+weak concurrency on Graph calendars, and Graph's 202 not being a delivery confirmation (GATEWAY-SECURITY.md §5).
 
 ## 13. State and migration
 
@@ -1513,6 +1608,12 @@ SQLite has no `ADD COLUMN IF NOT EXISTS`, so `MIGRATIONS` entries become either 
 schema change; only their argument validation is widened. The `cursors` and `grant_views` tables are bounded by the
 alarm sweep (SEC-65). `FakeState` mirrors every addition.
 
+Three rules keep every migration readable by the previous code: a column added to an existing table must be nullable
+or carry a `DEFAULT`; every `INSERT` names its columns (all current ones do), so a table with an extra column still
+accepts the older code's statements; and a schema-changing deploy step is never rolled out as a split or gradual
+version deployment, because two code versions would then serve one store at once outside the one-step rollback that
+the tolerant reader covers.
+
 **New RPC methods** (shipped in P3, called from P4b onward): `checkCircuitFor`, `noteAuthFor`, `resetCircuitFor`,
 `healthFor`; `consumeQuotas` (shipped in P2); `linkGet`, `linkPut`, `linkDelete`, `linkList`; `cardIndex2Get`,
 `cardIndex2Apply`; `cursorPut`, `cursorTake`; `grantViewGet`, `grantViewPut`; an optional `account` on `recordAudit`
@@ -1526,23 +1627,30 @@ would rewrite the version **downward**, the next roll-forward would re-run the m
 TABLE` would fail inside the constructor's `transactionSync(#migrate)` (`:295`), and every DO call, passkey sign-in
 included, would fail.
 
-P0 replaces `#migrate` with these rules (SEC-91):
+P0 replaces `#migrate` with an exported pure function, `migrateSchema(sql, migrations)`, over an exported `MIGRATIONS`
+list, and these rules (SEC-91):
 
-1. Read `version` and `min_reader`; a missing `min_reader` equals the stored version, so today's behaviour holds until
-   a migration writes it.
-2. **stored > code**: refuse to start only if `min_reader > code`. Otherwise run nothing and **write nothing**: the
-   version is never written downward and `min_reader` is never touched.
-3. **stored < code**: run the missing migrations, then write `version = code`.
-4. Every migration from v4 on is re-runnable (§13.1).
-5. An additive migration leaves `min_reader` alone. A contracting migration may raise `min_reader` to N only if the
+1. `stored` is the `version` row, or 0 when it is absent. `min_reader` defaults to `stored` when its row is absent, so
+   today's behaviour holds until a migration writes it.
+2. **stored > code**: the object opens only if `min_reader` is at or below the code's version; otherwise it refuses to
+   start. When it opens it runs nothing and **writes nothing**: the version is never written downward and
+   `min_reader` is never touched.
+3. **stored = code**: write nothing.
+4. **stored < code**: run the missing migrations, then write `version = code`. The version is only ever raised.
+5. Every migration from v4 on is re-runnable (§13.1). P0 itself never writes `min_reader`. A `version` or `min_reader` value that is not a non-negative integer makes the object refuse to start.
+6. An additive migration leaves `min_reader` alone. A contracting migration may raise `min_reader` to N only if the
    deploy it would roll back to already runs code version ≥ N, and only with `max(existing, N)`.
+
+Known limit: the v1–v3 statements are not re-runnable, so a store whose `version` row has gone missing (`stored` read
+as 0) re-runs them and refuses to start, which is fail-closed. This is accepted, and the v1–v3 statements are left
+untouched, because a live store at v3 never re-runs them.
 
 ### 13.3 Testing the storage path
 
 `test/unit/state/migration-compat.test.ts` runs, at every schema step from v3 to the latest: migrate forward, open with
 the previous code version (a frozen copy of its `MIGRATIONS` and `#migrate`), open with the new code again, and assert
 that the version never decreased, no statement failed, every row survived, and the previous version's frozen queries
-still return the same results. A scripted rehearsal (`test/e2e/rollback-rehearsal.sh`, opt-in like `test:boot`) does the
+still return the same results. A scripted rehearsal (`test/e2e/rollback-rehearsal.sh`, an owner-run check like `pnpm test:boot`) does the
 same with real builds under `wrangler dev --persist-to`.
 
 ### 13.4 Deploy skew between the Worker and the Durable Object
@@ -1553,7 +1661,12 @@ previous version ([known issues: code updates](https://developers.cloudflare.com
 
 - A new DO method ships **one deploy before** its first caller. The phase plan (§18) places every method that way.
 - Callers reach new methods through one wrapper, `stateCall`, which turns a missing method into
-  `BridgeError('internal')` and never falls back to a path that skips a check.
+  `BridgeError('internal')` with reason `state_method_missing` and never falls back to a path that skips a check. It
+  cannot detect the gap by checking that the property is a function: a real Durable Object RPC stub reports
+  `typeof stub.anything === 'function'` for any name, and calling a missing method rejects with
+  `TypeError: The RPC receiver does not implement "<name>".` The helper recognizes that rejection (and a non-function
+  property on a plain object), maps it to the fail-closed error, and rethrows every other error unchanged.
+  `test/unit/state/state-call.test.ts` pins the runtime's message, so a runtime change is noticed.
 - Existing methods keep their signatures and semantics forever; a changed behaviour gets a new method name.
 - P0 sets `"durable_objects": { "code_update_strategy": { "mode": "immediate" } }` in `wrangler.jsonc`, so an active
   object adopts new code at deploy time instead of after the default `deferred` delay of 300 s
@@ -1564,10 +1677,11 @@ previous version ([known issues: code updates](https://developers.cloudflare.com
 - **A rollback must ask for the immediate mode too.** The strategy is chosen per deployment, in this order: the
   `--durable-objects-code-update-mode` flag (`immediate`, or `deferred <duration>`), then
   `durable_objects.code_update_strategy` in the Wrangler configuration, then the default (`deferred`, `max_delay`
-  300 s). The page lists `wrangler rollback` among the commands that accept the flag but does not say whether a
-  rollback reads the configuration file (**[unverified]**), so every rollback is run as
-  `wrangler rollback <version-id> --durable-objects-code-update-mode immediate` (same page, checked 2026-11-11; last
-  updated 2026-10-30). DEPLOY.md states this from P0.
+  300 s). The pinned Wrangler (4.160.0) supports `durable_objects.code_update_strategy` and the flag on `deploy`,
+  `versions deploy` and `rollback`, and a rollback does read the strategy from the configuration file when one is
+  found in the directory it runs from (verified). The flag is still passed on every rollback as belt and braces:
+  `wrangler rollback <version-id> --durable-objects-code-update-mode immediate` (documentation page checked
+  2026-11-11; last updated 2026-10-30). DEPLOY.md states this from P0.
 
 ### 13.5 The legacy alias for the live iCloud account
 
@@ -1591,21 +1705,33 @@ or fixed key and are unaffected.
 
 ### 13.7 Expand-then-contract sequence (decision 13)
 
-| Deploy | Phase | Changes | Why the previous deploy still runs against it | Verify before moving on |
+| Deploy | Phase | Changes | Why the previous deploy still runs against it | Owner checks before confirming (besides L9) |
 |---|---|---|---|---|
-| D0 | P0 | tolerant reader; compatibility flags; DO code-update mode; owner page shows schema version | schema unchanged (v3) | sign-in, `/mcp`, all suites; owner page shows v3 |
+| D0 | P0 | tolerant reader; `nodejs_compat_do_not_populate_process_env` and the `env`-import scan rule (`disallow_importable_env` waits for D4b, §6.9); DO code-update mode; owner page shows the schema version through optional fields on `storageStats()`; contacts provenance **reader** accepts both markers (§10.3) | schema unchanged (v3); nothing writes the new marker yet | `/mcp` from Claude; owner page shows v3; `pnpm test:boot` on the Mac (owner pre-deploy check) |
 | D1 | P1 | config model, synthesis, legacy safety layer | no state change | `account_info` identical to the D0 capture |
-| D2 | P2 | policy resolver; gate over `EffectivePolicy`; `consumeQuotas` method (no caller); widened DO argument validation: quota keys (§8.4), lease kinds gain the per-account forms `imap@<account>` and `smtp@<account>`, and the cache-key pattern gains the capability-probe prefix `caps:` and the connector-cache prefix `c:<account>:<connector>:` (C§2.4) | DO API additive; nothing writes the new forms before D4b | usage counters continue |
-| D3 | P3 | schema v4; the new DO methods (no callers) | D2 has the tolerant reader: v4 > 3 but `min_reader` 3 ≤ 3, so it opens and ignores the new tables and NULL columns | rehearsal D3 → D2 → D3; owner page shows v4/3 |
-| D4a | P4a | protocol code moved, re-export shims | no behaviour change | e2e unchanged |
-| D4b | P4b | handles, sessions, secrets broker, send recipes behind today's Services and Egress shapes; first callers of the P3 methods | D3 has the methods; rollback leaves new tables unused | e2e unchanged |
-| D4c×3 | P4c | mail, then calendar, then contacts become category + connectors behind today's tools; v2 id decoder added (not yet emitted) | rows shared through the alias | e2e unchanged; conformance per connector |
-| D6 | P6 | new tool surface: v2 ids and `p2` cursors emitted; `accounts_list`; fan-out; old ids answer `stale_id` | D4c reads v2 ids; it ignores the cursors table | L1–L3 |
-| D7a | P7 | `/mcp` accepts v2 **with** full visibility enforcement; tag-bound challenge endpoint; `grant_views` used | no v2 grant exists yet | v2 fixtures enforced; D6 answers 401 to v2 |
-| D7b | P7 | consent issues v2 | D7a enforces v2 | L4 |
-| D8 | P8 | several accounts per provider; `links` writer with scope union; generic hosts; declared config | D7b ignores links of accounts its bundled config lacks; a rollback restores the previous config | L7; a second Gmail account linked |
+| D2 | P2 | policy resolver; gate over `EffectivePolicy`; `consumeQuotas` method (no caller); widened DO argument validation: quota keys (§8.4), lease kinds gain the per-account forms `imap@<account>` and `smtp@<account>`, and the cache-key pattern gains the capability-probe prefix `caps:` and the connector-cache prefix `c:<account>:<connector>:` (C§2.4) | DO API additive; nothing writes the new forms before D4b | usage counters in `account_info` continue |
+| D3 | P3 | schema v4; the new DO methods (no callers) | D2 has the tolerant reader: v4 > 3 but `min_reader` 3 ≤ 3, so it opens and ignores the new tables and NULL columns | at least one day after D0; owner page shows v4/3; optionally L10 |
+| D4a | P4a | protocol code moved, re-export shims | no behaviour change | a mail search from Claude |
+| D4b | P4b | handles, sessions, secrets broker, send recipes behind today's Services and Egress shapes; first callers of the P3 methods; `disallow_importable_env` (§6.9) | D3 has the methods; rollback leaves new tables unused | a mail search and a calendar listing from Claude |
+| D4c-mail | P4c | mail becomes category + connectors behind today's tools; v2 id decoder added (not yet emitted) | rows shared through the alias | a mail search and a draft from Claude |
+| D4c-calendar | P4c | calendar becomes category + connectors behind today's tools | rows shared through the alias | a calendar listing from Claude |
+| D4c-contacts | P4c | contacts becomes category + connectors behind today's tools; contacts provenance **writer**: create writes `X-PYRAMID-CREATED:1` (§10.3) | rows shared through the alias; D4c-calendar recognizes both markers (since D0) | L12 |
+| D6 | P6 | new tool surface: v2 ids and `p2` cursors emitted; `accounts_list`; fan-out; old ids answer `stale_id` | D4c-contacts reads v2 ids; it ignores the cursors table | L1–L3 |
+| D7a | P7 | `/mcp` accepts v2 **with** full visibility enforcement, and still honours v1 as today; tag-bound challenge endpoint; `grant_views` used; owner page shows grant versions | no v2 grant exists yet | Claude still works (v1); owner page labels the v1 grant |
+| D7b | P7 | consent issues v2 with the tag choice; v1 still honoured | D7a enforces v2 and honours v1 | **then reconnect Claude at once (§11.6)**; L4 |
+| D7c | P7 | `/mcp` refuses v1 (401); owner page lists any v1 grant as refused | D7b enforces v2; it would honour v1 again, but none remains after the reconnect | precondition: owner page listed no v1 grant; L11 |
+| D8 | P8 | several accounts per provider; `links` writer with scope union; generic hosts; declared config | D7c ignores links of accounts its bundled config lacks; a rollback restores the previous config | L7; a second Gmail account linked |
 | D9 | P9 | Google and Graph calendars; work-mail writes; their inspectors | D8 lacks the opt-ins; it deletes an over-scoped token (§8.6) | L5, L6 |
 | D10 | P10 | rename strings | no state change | L8 |
+
+**Who deploys (decisions 36, 37).** The owner runs every deploy. For each row the agent delivers exactly one git
+commit on branch `nucleic/jolly-breezy-newt-fnki`, with `pnpm typecheck && pnpm test && pnpm test:e2e` passing, and a
+short checklist: the deploy command (`wrangler deploy` from that commit), the checks in the last column plus L9 (owner
+sign-in), any owner action the step needs (the reconnect after D7b; the config, secrets and links of P8 and P9), and
+the rollback command for that step. The owner deploys, runs the checks and confirms that the step is live. The agent
+builds nothing that depends on a step until the owner has confirmed it, and the next row always depends on the
+previous one. P5 has no deploy; its commit carries only the authoring kit and needs no confirmation. The first build run
+ends with D6 (decision 38).
 
 Rollback is always one step (`wrangler rollback` to the previous version, with
 `--durable-objects-code-update-mode immediate`, §13.4). Two-step rollbacks that cross D3 back to
@@ -1617,7 +1743,8 @@ owner page says "linking returns in a later update" during that window.
 
 ### 13.8 Grant and sealed-token continuity
 
-The live grant is v1 and is accepted as `'*'` (open decision 6). The seal salt literal
+The live grant is v1. It is honoured as today until the owner's reconnect after D7b replaces it, and D7c refuses it
+(§11.6, decision 31). The seal salt literal
 `'icloud-mcp-bridge/linked-accounts'` (`src/linked/seal.ts:15`), the derivation template `` `${purpose}-v1` `` with the
 purposes `seal` and `link-state` (`seal.ts:31`), and the `s1.` sealed format are pinned by a test and never renamed. New
 links use the AAD `link2:<account>:<provider>:<address>`, so a token never opens under another account. The link-state
@@ -1656,8 +1783,10 @@ Writes are never retried by the handle (idempotency is the agent's retry path).
   `--durable-objects-code-update-mode immediate`, §13.4).
 - **P1–P3**: DESIGN.md (config, policy, schema v4); OPERATIONS.md (legacy variable checklist, schema view).
 - **P4–P5**: DESIGN.md (gateway layers); SECURITY.md (connector rules); new CONNECTORS.md.
+- **P0, P4c**: DESIGN.md and SECURITY.md (both contact provenance markers recognized; the new one written from
+  D4c-contacts).
 - **P6–P7**: TOOLS.md (selectors, `accounts_list`, ids); SECURITY.md and OPERATIONS.md (grant scope, consent, grants
-  view); LIVE-TEST.md (L1–L4).
+  view, the reconnect after D7b and the v1 cut-off at D7c); LIVE-TEST.md (L1–L4, L11, L12).
 - **P8–P9**: DEPLOY.md (config file, per-account secrets, Entra and Google app registration, redirect URI and scopes for
   calendar and writes, Fastmail); OPERATIONS.md (linking, re-linking, removal); TOOLS.md; LIVE-TEST.md (L5–L7).
 - **P10**: README and every document (Pyramid naming).
@@ -1710,7 +1839,7 @@ appear in output); a 3-page fixture yields each item once; the deadline is respe
 |---|---|
 | Mail | containers carry a role or null, and the fixture's well-known folders (Sent, Drafts, Outbox, Trash) come back with exactly their roles; `fetch` returns MIME that parses; no route can send, permanently delete or reach settings; `saveSentCopy` only with `sentCopy:'client'`; an IMAP read session refuses select→store and append; a forged container id is refused; Graph PATCH and move bodies pass their inspectors |
 | Calendar | every participant-bearing write route has an inspector; stripped attendees never reach the wire; update, delete and respond issue a snapshot GET first; a write whose `item` or `owner` differs from the recorded snapshot (another calendar, or the series after an occurrence snapshot) is refused; a response that changes any status but self's, or the participant set, is refused, and one with a non-allowlisted co-invitee passes; a connector-supplied `sendUpdates` is refused; an RRULE outside the subset gives `unsupported`; 412 gives `conflict`; a retried create reuses `clientEventId`; expansion respects the shared budget |
-| Contacts | `sync` is idempotent and complete over the fixtures, and resumes from a partial state; updates to foreign cards are add-only on the wire; the provenance marker is set on create |
+| Contacts | `sync` is idempotent and complete over the fixtures, and resumes from a partial state; updates to foreign cards are add-only on the wire; create writes `X-PYRAMID-CREATED:1`; cards carrying either marker read as gateway-created; an update leaves every provenance line byte-identical (§10.3) |
 
 ### 16.2 Adding a connector, and adding a category
 
@@ -1760,18 +1889,26 @@ Pinned paths move with the files: `NO_CLOUDFLARE_DIRS`, `GATE_IMPORTS`, the pinn
 tests: the connector rules (§6.8, SEC-75); only `gateway/tools.ts` and `mcp/tools/*` call `registerBridgeTool`; only
 `core/secrets.ts` indexes `env` with a computed key, with `configKey` in `src/core/config.ts:537-543` exempted by name;
 `process` banned outside `core/secrets.ts`; `cloudflare:workers` imported only for `DurableObject` and
-`WorkerEntrypoint`.
+`WorkerEntrypoint`, so `env` is never imported from it under `src/` (from P0). `test/security/env-isolation.test.ts`
+asserts at runtime that `process.env` holds no secret. Neither suite runs under `disallow_importable_env`: the test
+configurations omit that flag (§6.9), and only `pnpm test:boot` on the Mac, run by the owner before a deploy, boots the
+Worker under the production flags; a Linux container gives it a false failure even on unchanged code, so it is not an
+automated exit criterion of any phase.
 
-`config.test.ts` keeps pinning the `wrangler.jsonc` safety vars and adds: the compatibility flags
-`disallow_importable_env` and `nodejs_compat_do_not_populate_process_env`; the DO code-update mode `immediate`;
+`config.test.ts` keeps pinning the `wrangler.jsonc` safety vars and adds: the compatibility flag
+`nodejs_compat_do_not_populate_process_env` from P0, and `disallow_importable_env` from P4b; the DO code-update mode
+`immediate`;
 `pyramid.config.ts` holds names only in `secret` and `clientSecret`; every tag used is declared; every secret name
 passes §7.4; `load.ts` reports zero problems on the CI fixtures.
 
 ### 17.3 Security, rollout and property tests
 
 Each SEC requirement names its test in GATEWAY-SECURITY.md §3. The rollout-specific ones: migrations forward, back and
-forward at every schema step (§13.3); a stub DO lacking a new method makes `stateCall` raise `internal`; a v2 grant
-against the build one deploy earlier gets full enforcement or 401 (§11.4). The **scope matrix** runs every tool,
+forward at every schema step (§13.3); a stub DO lacking a new method, and a real RPC stub rejecting with the runtime's "does not implement" message, make `stateCall` raise `internal{state_method_missing}`; a v2 grant
+against the build one deploy earlier gets full enforcement or 401 (§11.4); a v1 grant is honoured by the D7a and D7b
+handlers and refused by D7c's, and a v2 grant keeps full enforcement in all three (§11.6, SEC-92); a card created by
+the D4c-contacts writer reads as gateway-created to the D4c-calendar reader, an update never changes a provenance line,
+and a foreign card never gains one (§10.3, SEC-113). The **scope matrix** runs every tool,
 including `account_info` and `accounts_list`, against grants `'*'`, single tags and tag pairs over the §7.2 fixture
 config, and asserts that nothing outside the visible bindings appears in any output, error or hint. Property tests
 (seeded PRNG, no new dependency) cover policy monotonicity, fan-out merge and cursors under random failures, timeouts
@@ -1787,34 +1924,45 @@ category connector interface and replaces `fake-services.ts` in P6.
 | L1 | fan-out search across iCloud and one linked account, from Claude |
 | L2 | a cross-account write is refused |
 | L3 | the v1 grant still works after D6, and an old id answers `stale_id` |
-| L4 | after re-consenting with only `work`, iCloud tools and data are hidden; the consent page listed exactly the work bindings |
+| L4 | the reconnect after D7b: the consent page listed exactly the bindings the ticked tags expose; afterwards Claude sees only those bindings, and the owner page lists one v2 grant with those tags and no v1 grant |
 | L5 | a Graph event with attendees invites only the allowlisted person |
 | L6 | a work-mail send goes through the Graph recipe |
 | L7 | Fastmail works over IMAP (port 465), CalDAV and CardDAV |
 | L8 | the Claude connector is unaffected by the `serverInfo.name` change |
 | L9 | owner sign-in works after every deploy |
 | L10 | optional: a D3 → D2 → D3 rehearsal on the live Worker before D4a |
+| L11 | after D7c, Claude keeps working without another reconnect, and the owner page lists no v1 grant |
+| L12 | after D4c-contacts, `contacts_get` reports `createdByBridge: true` both for a contact Claude created before D4c-contacts (if one exists) and for a test contact it creates afterwards (deleted again after the check), and `false` for a contact made in Apple Contacts |
 
 ## 18. Phased implementation plan
 
-Eleven phases, P0–P10. P4 has three sub-phases and P4c deploys once per category; P7 deploys twice; P5 does not deploy.
+Eleven phases, P0–P10. P4 has three sub-phases and P4c deploys once per category; P7 deploys three times; P5 does not
+deploy. The first build run covers P0–P6 (D0 through D6); P7–P10 follow in a later run (decision 38).
+
+**How each deploy step is delivered (decisions 36, 37).** Every deploy step in §13.7 is one git commit on branch
+`nucleic/jolly-breezy-newt-fnki`, tested with `pnpm typecheck && pnpm test && pnpm test:e2e` (§17.1), and handed to
+the owner with a short deploy-and-verification checklist (the deploy command, the step's checks from §13.7 plus L9, any
+owner action, and the rollback command). The owner runs the deploy and confirms when the step is live; the agent does
+not build anything that depends on the step before that confirmation. Since each step depends on the one before it,
+deploys proceed strictly one at a time.
+
 Every phase passes `pnpm typecheck && pnpm test && pnpm test:e2e` (§17.1). Sizes are estimates
 (files touched / lines changed). The SEC numbers in the exit criteria are the phases GATEWAY-SECURITY.md §3 tags
 each requirement with; a requirement counts as met only when its test passes in that phase.
 
 | Phase | Goal | Main files | Size | Exit criteria | Rollback target | Risk |
 |---|---|---|---|---|---|---|
-| P0 | tolerant reader; re-runnable migration harness; compatibility flags; DO code-update mode; schema view on owner page | `state/bridge-state.ts`, `wrangler.jsonc`, `auth/pages.ts`, `security/config.test.ts`, `unit/state/migration-compat.test.ts` | 5 / ~0.3k | SEC-91, 99 (flags), 105; D0 live; sign-in works | today's code | low, **ships first** |
+| P0 | tolerant reader (exported pure `migrateSchema(sql, migrations)`, exported `MIGRATIONS`, guarded add-column step type); re-runnable migration harness; `nodejs_compat_do_not_populate_process_env`, the `env`-import scan rule and the DO code-update mode (`disallow_importable_env` moves to P4b); `stateCall`; schema view on owner page (optional `schemaVersion`, `minReader`, `codeVersion` on the existing `storageStats()`); contacts provenance reader for both markers | `state/bridge-state.ts`, `core/state.ts` (`StorageStats`, `stateCall`), `fakes/fake-state.ts`, `auth/pages.ts`, `contacts/vcard-map.ts`, `wrangler.jsonc`, `security/config.test.ts`, `security/source-scan.test.ts`, new `unit/state/migration-compat.test.ts`, `unit/state/state-call.test.ts`, `security/env-isolation.test.ts`, `unit/contacts/provenance-marker.test.ts`, updated `unit/state/backup.test.ts`, `unit/auth/pages.test.ts`; operator docs `DEPLOY.md`, `SECURITY.md`, `OPERATIONS.md` | ~17 / ~0.5k | SEC-91, 99 (P0 part: process.env flag, `env`-import scan rule, runtime test), 105, 113 (reader); D0 live; sign-in works; the owner runs `pnpm test:boot` on the Mac before deploying | today's code | low, **ships first** |
 | P1 | typed config, synthesis, legacy safety layer, `check:config` | `config/*`, `core/config.ts`, `app.ts`, `security/config.test.ts`, the scan hook list | 10 / ~1.8k | SEC-94, 102; `account_info` and `tools/list` byte-identical to D0 | D0 | low |
 | P2 | policy resolver; gate over `EffectivePolicy`; `consumeQuotas` method; widened quota, lease and cache key validation | `core/policy.ts`, `core/gate.ts`, `state/*`, `fake-state.ts` | 12 / ~1.5k | SEC-83 property test; gate tests unchanged | D1 | low |
 | P3 | schema v4; new DO methods without callers | `state/bridge-state.ts`, `core/state.ts`, `fake-state.ts` | 8 / ~1.8k | SEC-91 (migration tests at the v4 step); D3 → D2 → D3 rehearsal | D2 | **high: the storage step** |
 | P4a | move protocol code; re-export shims | `protocols/*`, shims, scan paths | ~100 moved, small diff | e2e files unchanged | D3 | low |
-| P4b | contract types, handles, IMAP chokepoint, sessions, secrets broker, send recipes, oauth vault; Services facade and today's Egress shape kept | `gateway/*`, `core/egress.ts`, `core/secrets.ts`, `protocols/imap/client.ts`, scan rules | ~30 / ~8k | SEC-75, 76, 77 (manifest hosts and host patterns), 78, 84, 85, 90, 93, 98, 99, 100, 109; e2e files unchanged except helpers | D4a | medium |
-| P4c | mail, then calendar, then contacts as category + connectors behind today's tools; their conformance kits; v2 id decoder | `categories/*`, `connectors/{icloud-*,imap,caldav,carddav,graph-mail,gmail-mail}` | ~20 each / ~5k each, mostly moves | SEC-79, 86 (CalDAV), 96, 108, 111; conformance passes; e2e files unchanged except helpers | previous P4 step | medium: **volume** |
+| P4b | contract types, handles, IMAP chokepoint, sessions, secrets broker, send recipes, oauth vault; Services facade and today's Egress shape kept | `gateway/*`, `core/egress.ts`, `core/secrets.ts`, `protocols/imap/client.ts`, scan rules | ~30 / ~8k | SEC-75, 76, 77 (manifest hosts and host patterns), 78, 84, 85, 90, 93, 98, 99 (P4b part: `disallow_importable_env` pinned, the test strategy for it settled, connector-tree scan rules), 100, 109; e2e files unchanged except helpers; the owner's `pnpm test:boot` on the Mac passes under the production flags | D4a | medium |
+| P4c | D4c-mail, D4c-calendar, D4c-contacts: each category + connectors behind today's tools; their conformance kits; v2 id decoder; the contacts step writes `X-PYRAMID-CREATED:1` on create | `categories/*`, `connectors/{icloud-*,imap,caldav,carddav,graph-mail,gmail-mail}` | ~20 each / ~5k each, mostly moves | SEC-79, 86 (CalDAV), 96, 108, 111, 113 (writer); conformance passes; e2e files unchanged except helpers; L12 | previous P4 step | medium: **volume** |
 | P5 | authoring kit: guide, template, kit docs | `docs/CONNECTORS.md`, `connectors/_template` | 5 / ~0.8k | the template passes the kit | none (no deploy) | low |
-| P6 | **first visible value**: selectors, `accounts_list`, fan-out, v2 ids and cursors, cross-account checks, container resolution, labels; old ids `stale_id`; registry and services deleted; e2e seam replaced | `gateway/{tools,resolve,fanout,ids,cursors}.ts`, `categories/*/tools.ts`, `mcp/*`, `test/e2e/*` | 30 / ~7k | SEC-80–82, 87–89, 96, 97, 107; L1–L3 | D4c (reads v2 ids) | medium |
-| P7 | grant scope: D7a accept-and-enforce, D7b issue; tag-bound challenge; grants view; widening report | `auth/authorize.ts`, `auth/pages.ts`, `auth/owner.ts`, `mcp/handler.ts`, `gateway/accounts.ts` | 10 / ~1.2k | SEC-81 (completed), 92, 103, 104, 106; L4 | D6, then D7a | **high: auth boundary** |
-| P8 | several accounts per provider; per-account links with scope union; generic hosts; declared config | `auth/link-account.ts`, `auth/owner.ts`, `gateway/oauth/*`, `config/load.ts`, `connectors/imap` settings | 15 / ~2.5k | a second Gmail account linked in e2e; SEC-77 (configured hosts), 84 (link scopes), 93 (link AAD), 94 (secret names), 101, 112; L7 | D7b | medium |
+| P6 | **first visible value**: selectors, `accounts_list`, fan-out, v2 ids and cursors, cross-account checks, container resolution, labels; old ids `stale_id`; registry and services deleted; e2e seam replaced | `gateway/{tools,resolve,fanout,ids,cursors}.ts`, `categories/*/tools.ts`, `mcp/*`, `test/e2e/*` | 30 / ~7k | SEC-80–82, 87–89, 96, 97, 107; L1–L3 | D4c-contacts (reads v2 ids) | medium |
+| P7 | grant scope: D7a accept-and-enforce v2 (v1 still honoured), D7b issue v2, then the owner's reconnect, D7c refuse v1; tag-bound challenge; grants view with versions; widening report | `auth/authorize.ts`, `auth/pages.ts`, `auth/owner.ts`, `mcp/handler.ts`, `gateway/accounts.ts` | 11 / ~1.3k | SEC-81 (completed), 92 (including the v1 cut-off), 103, 104, 106; L4 after D7b's reconnect; L11 after D7c; D7c deployed only once the owner page lists no v1 grant | D6, then D7a, then D7b | **high: auth boundary** |
+| P8 | several accounts per provider; per-account links with scope union; generic hosts; declared config | `auth/link-account.ts`, `auth/owner.ts`, `gateway/oauth/*`, `config/load.ts`, `connectors/imap` settings | 15 / ~2.5k | a second Gmail account linked in e2e; SEC-77 (configured hosts), 84 (link scopes), 93 (link AAD), 94 (secret names), 101, 112; L7 | D7c | medium |
 | P9 | `google-calendar`, `graph-calendar`, calendar inspectors and snapshot recording; work-mail writes with mail inspectors | `connectors/*`, `gateway/{send,inspect}.ts`, `categories/*/inspectors.ts` | 25 / ~6k | SEC-86 (Google and Graph), 95, 110; L5–L6 | D8 | medium |
 | P10 | rename to Pyramid; documents | strings, docs, tests asserting them | 30 / ~0.3k | L8 | D9 | low |
 
@@ -1830,46 +1978,31 @@ before P3. P6 is the first phase with visible value.
 The P4 sub-phases together touch 150+ files and about 25k lines, mostly moves; the split exists so that no single
 deploy carries that volume.
 
-## 19. Open decisions for the owner
+## 19. Decisions settled at sign-off
 
-Settled by the owner and no longer open: grant tag matching (any tag, decision 21), the allowlist ceiling (decision
-22), tag level (account with per-service override, decision 23), legacy links (none to preserve, decision 24), legacy
-ids (no compatibility window, decision 25), and refusing calls beyond the fan-out cap with `too_many_targets`.
+Every question the design left to the owner was answered at sign-off on 2026-11-11. Appendix A records the answers as
+decisions 26–38; the sections below carry them out. Settled earlier: grant tag matching (any tag, decision 21), the
+allowlist ceiling (decision 22), tag level (account with per-service override, decision 23), legacy links (none to
+preserve, decision 24), legacy ids (no compatibility window, decision 25), and refusing calls beyond the fan-out cap
+with `too_many_targets` (§9.2).
 
-1. **Should ids carry a MAC?** (a) No MAC; every id is checked against the grant on decode, every write against its
-   account, and every container id against the account's listing. (b) An HMAC under a key held in the DO.
-   *Recommend (a).* Validation against the listing is required regardless, because a LocalId means whatever the
-   connector makes of it (§9.4). A MAC would add defence in depth against fabricated message and event ids inside one
-   visible account, which the agent could reach by searching anyway, at the cost of longer ids and key management.
-2. **Keep `account_info` and `accounts_list` separate?** (a) Keep both: time, limits and usage in one; accounts in the
-   other. (b) Merge. *Recommend (a):* the existing name, and Claude's per-tool settings, survive.
-3. **Which CardDAV provenance marker should new cards carry?** (a) Keep writing `X-ICLOUD-MCP-BRIDGE:1`. (b) Write
-   `X-PYRAMID:1` and recognize both. *Recommend (a):* the marker is invisible, and (a) keeps one code path; renaming it
-   would make every existing card look foreign.
-4. **What does draft-only cover?** (a) Every outbound channel: mail becomes drafts, new attendees are stripped, edits
-   to events with other participants and invitation responses are refused. (b) Mail only. *Recommend (a):* calendar
-   invitations are outbound mail in another form.
-5. **A stored token with more scope than policy now allows.** (a) Refuse it, delete it, and revoke it at the provider
-   where possible. (b) Refuse it but keep it until the owner re-links. (c) Keep using it, restricted by egress.
-   *Recommend (a):* decision 14 wants no write scope held when writes are off. The cost is a re-link after turning
-   writes back on, or after rolling back a deploy that broadened a link (§8.6).
-6. **The live v1 grant.** (a) Treat it as all tags indefinitely; the owner page nudges a narrower reconnect. (b)
-   Upgrade it in place to an explicit v2 tag list through the provider's `tokenExchangeCallback` on the next refresh.
-   (c) Force re-consent at P7. *Recommend (a):* (b) adds token-exchange code to the auth front for no safety gain,
-   since `'*'` is what the owner approved; (c) breaks Claude until the owner re-arms the connection.
-7. **Where does the config file live?** (a) Committed at `src/config/pyramid.config.ts`, addresses included;
-   `wrangler.jsonc` already holds the owner's address and hostname. (b) A gitignored file supplied by CI.
-   *Recommend (a):* the repository is the owner's own, and secrets stay Worker secrets.
-8. **Default tags of the synthesized iCloud account.** (a) `personal`. (b) A dedicated `icloud` tag. *Recommend
-   (a):* it is what the account is, and a declared config replaces it anyway.
-9. **Graph mail move destinations.** (a) Inbox, Archive, Deleted Items, or the exact id of a listed, non-protected
-   folder the core resolved in this call. (b) Only Inbox, Archive and Deleted Items. *Recommend (a):* resolution
-   against the listing already excludes hidden and protected folders, and (b) would make moving to the owner's own
-   folders impossible on work mail.
-10. **A deploy that widens what an existing grant sees** (decision 21). (a) Keep serving, flag the grant on the owner
-    page until acknowledged, and record it in the consent log. (b) Hold the newly visible bindings back from that grant
-    until the owner confirms on the owner page. *Recommend (a):* it matches the owner's choice of "any tag" and never makes
-    a working tool fail; (b) is available if the owner prefers exposure to be confirmed before it takes effect.
+| Decision | Subject | Carried out in |
+|---|---|---|
+| 26 | no MAC on ids | §9.4; GATEWAY-SECURITY.md §5 |
+| 27 | keep `account_info` and `accounts_list` | §9.1, §9.3 |
+| 28 | new marker `X-PYRAMID-CREATED:1`; `X-ICLOUD-MCP-BRIDGE:1` recognized forever | §10.3, §13.7 (D0, D4c-contacts), §16.1; SEC-46, SEC-113, GATEWAY-SECURITY.md §6; C§8, C§9, C§15 |
+| 29 | draft-only covers every outbound channel | §1.2 item 4, §8.2 |
+| 30 | over-scoped token refused, deleted, revoked where possible | §8.6; SEC-101 |
+| 31 | the pre-tag Claude authorization stops working; the owner reconnects choosing tags | §1.2 item 11, §1.3, §11.1, §11.5, §11.6, §13.7 (D7a–D7c), §18 (P7); SEC-92, SEC-103 |
+| 32 | config committed at `src/config/pyramid.config.ts` | §7.1, §7.2 |
+| 33 | the synthesized iCloud account is tagged `personal` | §7.5 |
+| 34 | Microsoft 365 moves: Inbox, Archive, Deleted Items or any listed non-protected folder | §6.3 (`graph-move`), §10.1; SEC-110 |
+| 35 | a widening deploy is flagged and keeps serving | §1.2 item 7, §11.3; SEC-106 |
+| 36 | the owner runs every deploy from a tested commit and checklist; the agent waits for confirmation | §1.3, §13.7, §18 |
+| 37 | one commit per deploy step on `nucleic/jolly-breezy-newt-fnki` | §1.3, §13.7, §18 |
+| 38 | approved 2026-11-11; the first build run covers P0–P6 | status line, §1.4, §18 |
+
+**Open questions for the owner:** none.
 
 ## Appendix A. The owner's binding decisions
 
@@ -1879,8 +2012,10 @@ abstract type, like a 'mail' connector, 'calendar', etc., and the system provide
 to implement some kind of service tagging too, so, for example, a user can tag a mail connector as 'personal', 'work',
 'school', etc.; the agent would see a single set of mail tools that apply to all connected mailboxes."
 
-The owner made these decisions in answer to explicit questions. They are binding: the design may not silently deviate
-from them, and a genuine conflict is raised as an open decision (§19). All three documents cite them as "decision N".
+The owner made these decisions in answer to explicit questions: 1–25 before the design was written, and 26–38 at
+sign-off on 2026-11-11, when the owner approved the design. They are binding: the design may not silently deviate from
+them, and a genuine conflict is put to the owner before the design changes. All three documents cite them as
+"decision N".
 
 1. Connectors are in-repo TypeScript modules implementing a category interface, statically registered and bundled at
    deploy. No runtime loading, no separate packages. Keep the interface shaped (plain serializable data, capability
@@ -1909,7 +2044,8 @@ from them, and a genuine conflict is raised as an open decision (§19). All thre
     tool list and every call are filtered by it; one MCP endpoint.
 11. Tool surface: keep the existing tool names where they still fit; change selectors to instance/tag; add an
     accounts-listing capability; issue new instance-scoped ids.
-12. Continuity: migrate the LIVE deployment in place. Passkeys and Claude's OAuth grant keep working.
+12. Continuity: migrate the LIVE deployment in place. Passkeys and Claude's OAuth grant keep working. *(Claude's grant
+    keeps working until the tag-scoping cut-over, per decision 31.)*
 13. Cut-over must be ROLLBACK-SAFE: expand-then-contract steps so every deploy can be rolled back one step.
 14. Work-mail writes: per-instance opt-in in the config file plus re-link with the broader OAuth scope; egress allows
     write routes for that instance only; a read-only tag policy still wins and stays structural (no write scope ever
@@ -1938,10 +2074,35 @@ from them, and a genuine conflict is raised as an open decision (§19). All thre
     tokens need no preservation. Fail closed if one is unexpectedly found.
 25. Old-format ids and cursors stop working at cut-over; there is no legacy-id compatibility window.
 
+Answered at sign-off, 2026-11-11:
+
+26. Ids are not signed: no MAC on ids.
+27. Keep both tools, `account_info` and `accounts_list`.
+28. Contacts: write a NEW Pyramid-named provenance marker from now on, and keep recognizing the old
+    `X-ICLOUD-MCP-BRIDGE:1` marker forever. Both mean "created by the gateway".
+29. Draft-only covers EVERY outbound channel: emails become drafts, calendar events are saved without their attendees
+    so no invitations go out, and responding to an invitation is refused.
+30. A stored token with more scope than policy allows is refused, DELETED from storage, and revoked at the provider
+    where the provider allows.
+31. The existing Claude authorization is NOT treated as "all tags" indefinitely. When tag scoping ships, the old (v1)
+    authorization stops working and the owner reconnects Claude, choosing tags on the consent screen. A brief
+    interruption is accepted.
+32. The typed config file is committed in the repo at `src/config/pyramid.config.ts`.
+33. The iCloud account carried over automatically from today's settings gets the tag `personal`.
+34. Microsoft 365 mail moves may target Inbox, Archive, Deleted Items, or any folder that appears in the account's
+    listing and is not protected.
+35. A deploy that lets an existing authorization see more than before is FLAGGED on the owner page and keeps serving;
+    nothing is held back.
+36. The OWNER runs every deploy. For each deploy step the agent delivers a tested commit plus a short
+    deploy-and-verification checklist and waits for the owner to confirm it is live before building anything that
+    depends on it.
+37. One git commit per deploy step, on branch `nucleic/jolly-breezy-newt-fnki`.
+38. The design was approved by the owner on 2026-11-11, and the first build run covers phases P0 through P6.
+
 Where each is carried out: 1 (§6, §6.10); 2 (§9.1, §9.6, §9.8); 3 (§9.2, §9.4, §8, §11); 4 (§5, §16.2); 5 (§6.2–§6.9);
-6 (§6.6); 7 (§6.7, §9.9, C§6–C§9); 8 (§7); 9 (§8); 10 (§11); 11 (§9.1); 12 (§11.1, §13.5, §13.8); 13 (§13.7);
+6 (§6.6); 7 (§6.7, §9.9, C§6–C§9); 8 (§7); 9 (§8); 10 (§11); 11 (§9.1); 12 (§11.1, §11.6, §13.5, §13.8); 13 (§13.7);
 14 (§8.5, §12.4); 15 (§9.8); 16 (§7.2, §10, §12.4); 17 (§15, C§14); 18 (GATEWAY-SECURITY.md §6); 19 (§16); 20 (§17.1,
-§18); 21 (§11.2, §11.3); 22 (§8.2); 23 (§7.1); 24 (§8.6, §13.5); 25 (§9.4).
+§18); 21 (§11.2, §11.3); 22 (§8.2); 23 (§7.1); 24 (§8.6, §13.5); 25 (§9.4); 26–38 (§19).
 
 ## Appendix B. Unverified claims
 
@@ -1952,8 +2113,6 @@ Where each is carried out: 1 (§6, §6.10); 2 (§9.1, §9.6, §9.8); 3 (§9.2, �
   either (§10.2).
 - What Google's `sendUpdates=all` does on an attendee's own PATCH (notify the organizer, or every attendee). Until
   verified, the core forces `none` for responses (§10.2).
-- Whether `wrangler rollback` applies `durable_objects.code_update_strategy` from the Wrangler configuration; the
-  Cloudflare page does not say, so every rollback passes the flag (§13.4).
 - Whether Google honours a narrowed `scope` on refresh-token requests.
 - Google's token revocation endpoint, and the absence of a per-token revocation API for Microsoft refresh tokens
   (§8.6), are stated from memory.
@@ -1968,8 +2127,17 @@ Where each is carried out: 1 (§6, §6.10); 2 (§9.1, §9.6, §9.8); 3 (§9.2, �
 - The open GitHub issues anthropics/claude-agent-sdk-typescript#525 and anthropics/claude-code#88483, cited as
   reports that Claude clients do not pick up `list_changed` notifications or changed tool schemas (§9.2); the design
   does not depend on them, because validated strings keep `tools/list` stable either way.
-- Whether any bundled dependency reads `process.env` at runtime; P0's `pnpm run test:boot` and the e2e suite confirm
-  that nothing breaks under `disallow_importable_env`.
+- Whether any bundled dependency reads `process.env` at runtime; the owner's `pnpm test:boot` on the Mac confirms that
+  the Worker boots under the production flags (from P4b, `disallow_importable_env` included); the unit and e2e suites
+  cannot (§6.9).
+- That `completeAuthorization` in `@cloudflare/workers-oauth-provider` revokes the client's earlier grants by default
+  (`revokeExistingGrants`); the package was not installed where this was checked. The v1
+  cut-over does not depend on it: D7c refuses v1 by version, and the owner page can revoke a leftover grant (§11.6).
+- That `X-PYRAMID-CREATED` fits RFC 2426's `x-name` rule (`X-` followed by letters, digits and hyphens), from memory of
+  the RFC; today's parser matches any property name case-insensitively (`src/contacts/vcard.ts:266-269`), so the
+  design does not depend on it.
+- How Claude reacts when a token that still refreshes gets 401 from `/mcp` (a leftover v1 grant after D7c); the
+  planned path avoids it, because the owner reconnects before D7c (§11.6).
 
 None of these is load-bearing for the safety argument, which rests on the core's own checks.
 

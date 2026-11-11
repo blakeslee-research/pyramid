@@ -174,10 +174,33 @@ function chunks(s: string, size: number): string[] {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Schema and migrations. Each migration runs once, in order, inside one transaction; the applied
-// version is stored in `schema_meta`. A stored version newer than this code fails closed.
+// Schema and migrations (GATEWAY-DESIGN §13.2, SEC-91): the tolerant reader. MIGRATIONS[i] holds the steps that take the
+// store from version i to i + 1, and the code version is MIGRATIONS.length. The constructor runs migrateSchema inside
+// one transaction, so a failing step rolls back every statement and write of that open. `schema_meta` holds `version`
+// (the applied version) and `min_reader` (the oldest code version that may still open the
+// store; written by migrations, absent = equal to `version`). The rules:
+//   - stored > code: refuse to start (throw) only if min_reader > code; otherwise run nothing and write nothing. Code one
+//     step behind a newer schema can therefore always open the store, and the version is never written downward (a
+//     downward write would make the next roll-forward re-run a migration).
+//   - stored == code: nothing runs and nothing is written.
+//   - stored < code: run the missing migrations in order, then write version = code (never below the stored value).
+//   - A stored version or min_reader that is not a non-negative integer throws 'invalid schema_meta' before any step runs.
+//   - migrateSchema (the reader) never writes min_reader, and an absent row counts as equal to the stored version. So every
+//     migration that raises the version must record min_reader itself, explicitly (e.g. an INSERT that does nothing on
+//     conflict): at or below the previous code's version when the change is additive and older code can still read the
+//     store (v4: 3), so a one-step rollback still opens it; higher only when older code genuinely cannot read the new
+//     schema. A migration that omits it leaves the row absent, the previous code then refuses the store, and a one-step
+//     rollback locks the owner out (including passkey sign-in).
+// Rules for every migration from v4 on (v1-v3 are frozen as shipped):
+//   - Every statement is re-runnable: CREATE ... IF NOT EXISTS, or a guarded { addColumn } step (SQLite has no
+//     ADD COLUMN IF NOT EXISTS), so a migration that runs twice is harmless.
+//   - A column added to an existing table is nullable or has a DEFAULT, and every INSERT names its columns, so the code
+//     one step behind keeps writing rows the newer schema accepts.
 
-const MIGRATIONS: readonly (readonly string[])[] = [
+/** One migration step: an SQL statement, or a column added only when `pragma_table_info(table)` lacks it. */
+export type MigrationStep = string | { addColumn: [table: string, column: string, decl: string] };
+
+export const MIGRATIONS: readonly (readonly MigrationStep[])[] = [
   [
     `CREATE TABLE control (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -238,6 +261,48 @@ const MIGRATIONS: readonly (readonly string[])[] = [
 /** The schema version this code expects (exported for tests). */
 export const SCHEMA_VERSION = MIGRATIONS.length;
 
+const SQL_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** The stored `version` (0 when absent) and `min_reader` (equal to the version when absent). */
+function readSchemaMeta(sql: SqlStorage): { version: number; minReader: number } {
+  const rows = sql.exec<{ k: string; v: number }>(`SELECT k, v FROM schema_meta WHERE k IN ('version', 'min_reader')`).toArray();
+  // The column has INTEGER affinity but SQLite still stores text or reals; any present value must be a non-negative integer.
+  const valid = (x: unknown): x is number => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0;
+  const rawVersion = rows.find((r) => r.k === 'version')?.v;
+  const rawMin = rows.find((r) => r.k === 'min_reader')?.v;
+  if ((rawVersion !== undefined && !valid(rawVersion)) || (rawMin !== undefined && !valid(rawMin))) throw new Error('bridge-state: invalid schema_meta');
+  const version = rawVersion ?? 0;
+  return { version, minReader: rawMin ?? version };
+}
+
+function runStep(sql: SqlStorage, step: MigrationStep): void {
+  if (typeof step === 'string') {
+    sql.exec(step);
+    return;
+  }
+  const [table, column, decl] = step.addColumn;
+  if (!SQL_IDENT.test(table) || !SQL_IDENT.test(column)) throw new Error('bridge-state: invalid migration step');
+  if (sql.exec('SELECT 1 AS x FROM pragma_table_info(?) WHERE name = ?', table, column).toArray().length > 0) return;
+  sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
+}
+
+/**
+ * Brings the store to `migrations.length` under the tolerant-reader rules above. Call it inside a transaction: any
+ * throw (a failing step, or a store this code may not open) must roll back everything it did. Never writes min_reader.
+ */
+export function migrateSchema(sql: SqlStorage, migrations: readonly (readonly MigrationStep[])[]): void {
+  sql.exec('CREATE TABLE IF NOT EXISTS schema_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)');
+  const { version: stored, minReader } = readSchemaMeta(sql);
+  const code = migrations.length;
+  if (stored > code) {
+    if (minReader > code) throw new Error('bridge-state: schema requires newer code');
+    return;
+  }
+  if (stored === code) return;
+  for (let v = stored; v < code; v++) for (const step of migrations[v]!) runStep(sql, step);
+  sql.exec(`INSERT INTO schema_meta (k, v) VALUES ('version', ?) ON CONFLICT (k) DO UPDATE SET v = MAX(schema_meta.v, excluded.v)`, code);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Row shapes
 
@@ -292,24 +357,13 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.#sql = ctx.storage.sql;
-    ctx.storage.transactionSync(() => this.#migrate());
+    ctx.storage.transactionSync(() => migrateSchema(this.#sql, MIGRATIONS));
     void ctx.blockConcurrencyWhile(async () => {
       if ((await ctx.storage.getAlarm()) === null) await ctx.storage.setAlarm(Date.now() + ALARM_INTERVAL_MS);
     });
   }
 
   // ----- internals -----
-
-  #migrate(): void {
-    this.#sql.exec('CREATE TABLE IF NOT EXISTS schema_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)');
-    const row = this.#sql.exec<{ v: number }>(`SELECT v FROM schema_meta WHERE k = 'version'`).toArray()[0];
-    const current = row?.v ?? 0;
-    if (current > MIGRATIONS.length) throw new Error('bridge-state: schema is newer than this code');
-    for (let v = current; v < MIGRATIONS.length; v++) for (const stmt of MIGRATIONS[v]!) this.#sql.exec(stmt);
-    if (current !== MIGRATIONS.length) {
-      this.#sql.exec(`INSERT INTO schema_meta (k, v) VALUES ('version', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, MIGRATIONS.length);
-    }
-  }
 
   #tx<T>(fn: () => T): T {
     return this.ctx.storage.transactionSync(fn);
@@ -1003,8 +1057,10 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
       this.#pruneRetention(this.#now());
       const audit = this.#first<{ n: number }>('SELECT count(*) AS n FROM audit')!.n;
       const backups = this.#first<{ n: number }>('SELECT count(*) AS n FROM backups')!.n;
+      const schema = readSchemaMeta(this.#sql);
       return {
         auditRows: audit, auditMaxRows: AUDIT_MAX_ROWS, backups, backupBytes: this.#backupBytes(), backupMaxBytes: BACKUP_MAX_TOTAL_BYTES,
+        schemaVersion: schema.version, minReader: schema.minReader, codeVersion: MIGRATIONS.length,
       };
     });
   }

@@ -1,6 +1,6 @@
 # Pyramid gateway: security companion
 
-Status: **proposal for owner sign-off**, 2026-11-11, companion to `docs/GATEWAY-DESIGN.md` (the main document, cited
+Status: **approved by the owner on 2026-11-11** (decision 38), companion to `docs/GATEWAY-DESIGN.md` (the main document, cited
 here as "D§n") and `docs/GATEWAY-CONTRACTS.md` ("C§n"). `docs/SECURITY.md` stays authoritative for today's system until
 each phase lands and updates it. File references are `path:line` at commit `f082ab8`. "Decision N" is the owner's
 binding decision N, listed in D Appendix A.
@@ -9,7 +9,7 @@ Contents:
 
 1. How the requirements are organised
 2. SEC-1..74: who owns each existing requirement
-3. SEC-75..112: the new requirements, each with its test
+3. SEC-75..113: the new requirements, each with its test
 4. New risks and their mitigations
 5. Residual risks
 6. Naming: what is renamed, and what must never be renamed
@@ -80,7 +80,7 @@ in the phase listed in D§18.
 | 43 | iCal parameter injection, participant re-parse | CONN(caldav) + CORE inspector | — |
 | 44 | derived-header injection | CORE (`protocols/mime`) | — |
 | 45 | connect arming | AF | — |
-| 46 | contact-point protection | CAT(contacts) | marker unchanged |
+| 46 | contact-point protection | CAT(contacts) | R: "created by the gateway" means either provenance marker, `X-ICLOUD-MCP-BRIDGE:1` or `X-PYRAMID-CREATED:1`, both recognized forever; new cards carry the new one; an update never adds, removes or changes a marker (SEC-113) |
 | 47 | backup before overwrite or delete | CORE store + CAT ordering | R: the backup body is the core-recorded snapshot, bound to the write's target (SEC-108) |
 | 48 | audit every write | CORE | adds an account column |
 | 49 | challenge storage bounds | AF | — |
@@ -112,7 +112,7 @@ in the phase listed in D§18.
 
 ---
 
-## 3. SEC-75..112: new requirements
+## 3. SEC-75..113: new requirements
 
 Each requirement lists the phase whose exit criteria include it.
 
@@ -237,17 +237,26 @@ state and 5,000 rows. A cursor of another grant or query gives `invalid_input{fi
 account. One account's failures never open another's breaker. *Test:* `unit/gateway/sessions.test.ts`,
 `unit/state/*`.
 
-**SEC-91. Schema rollback safety (P0, P3, then every later schema change).** `#migrate` never writes the version downward and
-never touches `min_reader` when the stored version exceeds the code; it refuses to start only if `min_reader` exceeds
-the code; every migration from v4 on is re-runnable; a contracting migration may raise `min_reader` only to a version
-the rollback target already runs. *Test:* `unit/state/migration-compat.test.ts` runs forward, back and forward again at
+**SEC-91. Schema rollback safety (P0, P3, then every later schema change).** `migrateSchema` (D§13.2) never writes the
+version downward and never touches `min_reader` when the stored version exceeds the code; with `stored` the version row
+or 0 and `min_reader` defaulting to `stored`, a store newer than the code opens only if `min_reader` is at or below the
+code's version, and then executes and writes nothing; an equal version writes nothing; the version is only ever raised;
+P0 never writes `min_reader`; a `version` or `min_reader` that is not a non-negative integer is refused (fail-closed). Every migration from v4 on is re-runnable; a column added to an existing table is
+nullable or has a `DEFAULT`; every `INSERT` names its columns; a schema-changing deploy step is never rolled out as a
+split or gradual version deployment; a contracting migration may raise `min_reader` only to a version the rollback
+target already runs. Known limit: the v1–v3 statements are not re-runnable, so a store whose version row is missing
+refuses to start (fail-closed; accepted). *Test:* `unit/state/migration-compat.test.ts` runs forward, back and forward again at
 every schema step and checks rows, version monotonicity and frozen older queries; the opt-in rehearsal script.
 
-**SEC-92. Grant props acceptance (P7).** `/mcp` accepts `v:1` (meaning all tags) and `v:2` with validated tags, and
-nothing else (401). A tag in a v2 grant that the deployed config no longer declares is ignored, never a 401: the grant
-keeps working with its remaining tags. No build accepts `v:2` unless it enforces visibility on every tool, selector, id, cursor,
-container and on `account_info` and `accounts_list`. *Test:* `unit/mcp/handler.test.ts`; a rollback test running a v2
-grant against the previous build's handler, expecting 401.
+**SEC-92. Grant props acceptance and the v1 cut-off (P7).** From D7c, `/mcp` accepts only `v:2` with validated tags
+(a declared-tag list or the explicit `'*'` chosen at consent) and answers anything else, `v:1` included, with 401. D7a
+and D7b also honour `v:1` exactly as today's build does (an unscoped view of every binding), and only until D7c; a
+`v:1` grant is never read as a tag choice (decision 31). A tag in a v2 grant that the deployed config no longer
+declares is ignored, never a 401: the grant keeps working with its remaining tags. No build accepts `v:2` unless it
+enforces visibility on every tool, selector, id, cursor, container and on `account_info` and `accounts_list`. Every
+step is rollback-safe by one step (D§11.6). *Test:* `unit/mcp/handler.test.ts` (v1 honoured by the D7a and D7b
+handlers, 401 from the D7c handler; v2 enforced by all three); a rollback test running a v2 grant against the previous
+build's handler, expecting 401 from D6.
 
 **SEC-93. Sealing constants and link AAD (P4b, P8).** A test pins the salt literal `'icloud-mcp-bridge/linked-accounts'`
 (`src/linked/seal.ts:15`), the derivation template `` `${purpose}-v1` `` with purposes `seal` and `link-state`
@@ -281,11 +290,18 @@ pattern is a regex over the leftmost labels plus a literal registrable suffix; a
 suffix is rejected. Every host matched by a pattern passes SEC-77. *Test:* `unit/gateway/patterns.test.ts`, with
 unanchored and suffix-escaping fixtures.
 
-**SEC-99. Environment isolation (P0, P4b).** `wrangler.jsonc` carries the compatibility flags `disallow_importable_env`
-and `nodejs_compat_do_not_populate_process_env`. Only `core/secrets.ts` reads secrets; only it indexes `env` with a
-computed key (with `configKey`, `src/core/config.ts:537-543`, exempted by name); `process` appears nowhere else;
-`cloudflare:workers` is imported only for `DurableObject` and `WorkerEntrypoint`. *Test:* `security/config.test.ts`
-pins the flags; source-scan rules; a runtime test asserting `process.env` has no secret keys.
+**SEC-99. Environment isolation (P0, P4b).** *P0:* `wrangler.jsonc` carries the compatibility flag
+`nodejs_compat_do_not_populate_process_env`; no file under `src/` imports `env` from `cloudflare:workers`. *P4b:*
+`wrangler.jsonc` also carries `disallow_importable_env`, which cannot ship earlier because the Cloudflare vitest
+plugin's runtime imports `env` from `cloudflare:workers` and every test run would fail to start; only `core/secrets.ts`
+reads secrets; only it indexes `env` with a computed key (with `configKey`, `src/core/config.ts:537-543`, exempted by
+name); `process` appears nowhere else; `cloudflare:workers` is imported only for `DurableObject` and
+`WorkerEntrypoint`. *Test, P0:* `security/config.test.ts` pins the `process.env` flag in the shipped config; the
+`source-scan.test.ts` rule forbidding the `env` import under `src/`; `security/env-isolation.test.ts` asserts at runtime
+that `process.env` holds no secret. *Test, P4b:* `security/config.test.ts` pins `disallow_importable_env`; the
+connector-tree scan rules; the test strategy for the flag (test configurations use a derived Wrangler configuration
+omitting only it) and the boot smoke test (`pnpm test:boot`, an owner pre-deploy check on the Mac) under the real
+production flags. The unit and e2e suites do not run under `disallow_importable_env`.
 
 **SEC-100. IMAP session kind (P4b).** The IMAP client has a session kind fixed at construction. In a read session,
 `exec` refuses every command marked `write` before rendering it, and `select` is refused. The connector's session
@@ -307,7 +323,9 @@ including a `MAILBOX_OVERRIDES` that makes a non-standard folder the Sent role, 
 refused.
 
 **SEC-103. `account_info` is scoped (P7).** Usage, limits, health, tag names and account ids in `account_info` cover
-only the grant's visible bindings; global-scope counters appear only for an all-tags grant. *Test:* the scope matrix in
+only the grant's visible bindings; global-scope counters appear only for a v2 grant whose consent chose "Everything,
+including accounts added later" (`'*'`); a v1 grant, honoured only by D7a and D7b, sees what today's build shows
+(SEC-92). *Test:* the scope matrix in
 `unit/mcp/scope-matrix.test.ts`.
 
 **SEC-104. Consent binds the tags (P7).** The decision POST must contain `tags` (a declared-tag array or `'*'`); a
@@ -316,14 +334,18 @@ assertion over one list never approves another. The server recomputes the expose
 categories). *Test:* `unit/auth/consent.test.ts`.
 
 **SEC-105. Durable Object version skew (P0, every phase).** A new DO method ships one deploy before its first caller;
-callers reach new methods through `stateCall`, which maps a missing method to `internal` and never falls back; existing
+callers reach new methods through `stateCall`, which maps a missing method to `internal{state_method_missing}` and never
+falls back (it recognizes the runtime's `The RPC receiver does not implement "<name>"` rejection, because a real RPC stub
+reports every property as a function, and rethrows any other error unchanged); existing
 methods never change semantics; `wrangler.jsonc` sets `durable_objects.code_update_strategy.mode` to `immediate`, and
 DEPLOY.md runs every rollback with `--durable-objects-code-update-mode immediate`, because the strategy is chosen per
-deployment (flag, then configuration, then the deferred 300 s default) (D§13.4). *Test:* `unit/state/state-call.test.ts` with a stub DO lacking the method; `security/config.test.ts` pins the mode.
+deployment (flag, then configuration, then the deferred 300 s default); a rollback does read the configuration, and the
+flag is passed as well (D§13.4). *Test:* `unit/state/state-call.test.ts` with a stub DO lacking the method and a pin of
+the runtime's rejection message; `security/config.test.ts` pins the mode.
 
-**SEC-106. Visibility is any-tag, and widening is surfaced (P7).** A grant sees a binding iff it is `'*'` or shares at
-least one effective tag with it. When a deploy makes a grant see a binding it did not see under the previous config, the
-grant is flagged on the owner page until acknowledged. `pnpm check:config` prints every binding that gained a tag.
+**SEC-106. Visibility is any-tag, and widening is surfaced (P7).** A v2 grant sees a binding iff its tags are `'*'` or
+share at least one effective tag with it. When a deploy makes a grant see a binding it did not see under the previous
+config, the grant is flagged on the owner page until acknowledged and keeps being served (decision 35). `pnpm check:config` prints every binding that gained a tag.
 *Test:* `unit/gateway/accounts.test.ts`, `unit/state/grant-views.test.ts`.
 
 **SEC-107. Old ids (P6).** From P6, any v1 id or `p1.` cursor in tool input gives
@@ -355,6 +377,18 @@ through `untrusted(raw, maxChars)` from raw connector material; no connector DTO
 left untouched, and the owner page shows "re-link required" for the matching synthesized account. *Test:*
 `unit/gateway/oauth/legacy.test.ts` with a seeded row.
 
+**SEC-113. Contact provenance markers (P0 for the reader, P4c for the writer).** A card counts as created by the
+gateway iff it has an ungrouped line named `X-ICLOUD-MCP-BRIDGE` or `X-PYRAMID-CREATED` (case-insensitive) whose value
+is `1` after unescaping and trimming; every build from D0 on recognizes both, forever (decision 28). From D4c-contacts,
+create writes `X-PYRAMID-CREATED:1` and never the old marker. No update adds, removes or changes a provenance line on
+any card, so a card the gateway did not create can never gain a marker and an old-marker card keeps its marker; the
+`vcard-contact` inspector refuses an update body whose provenance lines differ from the recorded snapshot's. *Test:*
+`unit/contacts/provenance-marker.test.ts` for the D0 reader (both markers, grouped and wrong-value lines, case variants),
+then `unit/contacts/vcard-map.test.ts` and `unit/contacts/protection.test.ts` for the writer (they move with the code in P4a); a reader test
+running the D4c-calendar build's reader over a card written by the D4c-contacts writer (gateway-created); the contacts
+conformance case for create and update; an inspector fixture whose update body adds a marker to a foreign card
+(refused).
+
 ---
 
 ## 4. New risks and their mitigations
@@ -373,6 +407,8 @@ left untouched, and the owner page shows "re-link required" for the matching syn
 | Secrets read through `process.env` or an importable `env` | compatibility flags, scan rules, frozen handles (SEC-99, 78) |
 | Unanchored or over-broad host patterns | anchored compilation, literal suffixes, SEC-77 on every match (SEC-98) |
 | A rollback of the deploy that accepts v2 props exposes everything to a narrowed grant | accept-implies-enforce, 401 in every earlier build (SEC-92) |
+| The pre-tag (v1) authorization keeps an unscoped view after tag scoping ships | the owner reconnects with a tag choice right after D7b; D7c refuses v1; each P7 step rolls back by one step (SEC-92, D§11.6) |
+| A rollback makes gateway-created contacts look foreign, or an update makes a foreign contact look gateway-created | reader of both markers from D0, writer from D4c-contacts; markers written only on create (SEC-113) |
 | A rollback followed by a roll-forward locks the owner out | tolerant reader that never writes downward; re-runnable migrations (SEC-91) |
 | A new Worker calls a Durable Object running older code | methods before callers; `stateCall`; immediate code updates on deploy and on rollback (SEC-105) |
 | Declaring accounts silently drops today's safety variables | restrictive legacy layer (SEC-102) |
@@ -398,16 +434,18 @@ These remain after the design and are accepted explicitly:
 2. **Same-isolate trust.** A deliberately malicious in-repo connector can defeat static rules; only a later RPC boundary
    gives real isolation (D§6.10).
 3. **Visibility widening by tagging.** Under decision 21, adding a tag can expose a binding to an existing grant. It is
-   surfaced (SEC-106), not prevented (open decision 10).
+   surfaced (SEC-106) and keeps being served, not prevented (decision 35).
 4. **Weak concurrency on Graph calendars.** Only the pre-write ETag comparison applies; a change between the snapshot
    and the write can be overwritten, and Graph may then notify participants added in that window.
 5. **Graph `sendMail`'s 202 is not a delivery confirmation.** Idempotency is the only guard against duplicates.
-6. **The v1 grant sees every account** until the owner reconnects with narrower access (open decision 6).
+6. **The v1 grant is unscoped until the reconnect after D7b.** From D7a until the owner reconnects, it sees what it
+   sees today; no account beyond the ones synthesized from today's settings exists before P8, and D7c refuses it
+   (decision 31).
 7. **Microsoft tokens cannot be revoked by the gateway.** After a refuse-and-delete, the owner removes the app's consent
    in their Microsoft account.
 8. **Rolling back the deploy that broadened a link deletes the token** (availability, not safety); a re-link follows.
 9. **DNS rebinding through `fetch`** is undocumented; Workers egress has no route into the owner's network.
-10. **Fabricated ids inside a visible account.** Without a MAC (open decision 1), an agent can try message or event ids
+10. **Fabricated ids inside a visible account.** Ids carry no MAC (decision 26), so an agent can try message or event ids
     it was never shown, within accounts it may already search.
 11. Every residual risk in `docs/SECURITY.md` §7 still applies.
 
@@ -428,13 +466,18 @@ These remain after the design and are accepted explicitly:
 | `PRODID` (ICS and vCard), `X-Generated-By`, the schema `vendor` | `src/calendar/ical-map.ts:24`, `src/contacts/vcard-map.ts:12`, `compose.ts`, `src/mcp/schemas.ts:307` |
 | README and docs; the tests that assert these strings | all; `test/unit/mcp/server.test.ts`, `handler.test.ts`, `test/e2e/mcp.test.ts` |
 
+The contacts provenance marker is not renamed in P10 and is never renamed: new cards carry the new marker
+`X-PYRAMID-CREATED:1` from D4c-contacts (its reader ships in D0, reader before writer), and the old marker stays
+recognized forever (§6.2, SEC-113, decision 28).
+
 ### 6.2 Never renamed
 
 | Item | Why it must stay |
 |---|---|
 | the seal salt `'icloud-mcp-bridge/linked-accounts'` (`src/linked/seal.ts:15`), the template `` `${purpose}-v1` `` and the purposes `seal`, `link-state` (`seal.ts:31`) | sealed tokens and in-flight link states become unreadable |
 | `STATE_OBJECT_NAME 'bridge-state-v1'` (`src/core/state.ts:107`) and the class `BridgeState` | a new name is an empty object: passkeys, audit, backups and counters would be lost |
-| the `X-ICLOUD-MCP-BRIDGE` vCard marker (`src/contacts/vcard-map.ts:11`) | existing cards would look foreign and be protected (open decision 3) |
+| recognition of the `X-ICLOUD-MCP-BRIDGE:1` vCard marker (`src/contacts/vcard-map.ts:11`); it must never stop being recognized, although new cards carry `X-PYRAMID-CREATED:1` | every card created before D4c-contacts carries only the old marker and would otherwise look foreign and become add-only (decision 28, SEC-113) |
+| the `X-PYRAMID-CREATED:1` vCard marker | every card created from D4c-contacts on carries it |
 | `OWNER_USER_ID` (`src/auth/provider.ts:10`) | part of the grant keys `grant:<userId>:…` in KV |
 | the account id `icloud` | the storage alias (circuit, quotas, leases, cache, card index, idempotency keys, NULL account columns) depends on it |
 | the secret names (`APPLE_APP_PASSWORD`, `M365_CLIENT_SECRET`, `GMAIL_CLIENT_SECRET`, `LINKED_TOKEN_KEY`, `SETUP_TOKEN`) | the owner would have to re-set them; synthesis and the example config reference them |

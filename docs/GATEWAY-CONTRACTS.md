@@ -1,6 +1,6 @@
 # Pyramid gateway: contracts companion
 
-Status: **proposal for owner sign-off**, 2026-11-11, companion to `docs/GATEWAY-DESIGN.md` (cited as "D§n") and
+Status: **approved by the owner on 2026-11-11** (decision 38), companion to `docs/GATEWAY-DESIGN.md` (cited as "D§n") and
 `docs/GATEWAY-SECURITY.md` ("SEC-n"). Nothing here is implemented. Code is written against the repository's
 TypeScript 6 (strict) and zod 4.6 and is meant to compile, but it has not been compiled. File references are
 `path:line` at commit `f082ab8`. "Decision N" is the owner's binding decision N, listed in D Appendix A.
@@ -655,7 +655,7 @@ status rule. An unparseable body is refused.
 | `graph-move` | json | — | exactly `{destinationId}`, one of `inbox`, `archive`, `deleteditems` or a member of `resolved` | `graph-mail` |
 | `gmail-modify` | json | — | keys ⊆ {`addLabelIds`, `removeLabelIds`}; added labels ⊆ {`UNREAD`, `STARRED`, `INBOX`, `TRASH`} ∪ `resolved`, never `SENT` or `DRAFT` | `gmail-mail` |
 | `composed-mime` | mime | — | the decoded MIME (Graph `text/plain` base64 body, Gmail `message.raw`) hashes to a member of `composed` | `graph-mail`, `gmail-mail` |
-| `vcard-contact` | vcard | `ContactSnapshot` (C§8) | on a card whose snapshot has `provenance: false`, every existing contact point and identity line is still present unchanged (add-only, SEC-46) | `carddav`, `icloud-contacts` |
+| `vcard-contact` | vcard | `ContactSnapshot` (C§8) | on a card whose snapshot has `provenance: false`, every existing contact point and identity line is still present unchanged (add-only, SEC-46); on every update, the provenance lines (`X-ICLOUD-MCP-BRIDGE`, `X-PYRAMID-CREATED`) equal the snapshot's (SEC-113) | `carddav`, `icloud-contacts` |
 
 The same `parse` functions feed `ctx.snapshotOf()` and `check`, so the gate and the wire read participants with one
 parser (D§6.3). They live in `src/protocols/ical/participants.ts`, `src/protocols/vcard/snapshot.ts` and
@@ -1043,7 +1043,7 @@ export const ContactSyncPageDto = z.object({
 }).strict();
 export const ContactRawDto = z.object({
   local: LocalIdZ, etag: EtagZ.nullable(), fields: ContactFieldsDto, isGroup: z.boolean(),
-  provenance: z.boolean().nullable(),                   // created by Pyramid; null without contacts.provenance.marker
+  provenance: z.boolean().nullable(),                   // created by the gateway (either marker); null without contacts.provenance.marker
 }).strict();
 export const ContactSnapshot = z.object({ provenance: z.boolean().nullable(), fields: ContactFieldsDto }).strict();   // vcard-contact parse
 
@@ -1079,8 +1079,15 @@ issues on a snapshot route with `owner: 'path'`. Partial birthdays (`--MM-DD`) n
 `contacts.birthday.partial`; labels other than `home`, `work`, `mobile`, `main`, `other` need `contacts.labels.free`;
 either missing gives `unsupported{reason:'capability_missing'}` on write. `update` is strong-concurrency only (CardDAV
 `If-Match`; Google People's etag): a provider without a token cannot implement it. Protection (SEC-46, SEC-61) runs in
-the category on `ContactSnapshot`, and `vcard-contact` repeats it on the wire. The marker is `X-ICLOUD-MCP-BRIDGE:1`
-(open decision 3).
+the category on `ContactSnapshot`, and `vcard-contact` repeats it on the wire.
+
+**Provenance (decision 28, D§10.3, SEC-113).** For CardDAV, `provenance` is `true` iff the card has an ungrouped
+`X-ICLOUD-MCP-BRIDGE` or `X-PYRAMID-CREATED` line (property name case-insensitive) whose value is `1` after unescaping
+and trimming. Both markers are recognized forever, by `protocols/vcard` (and before P4a by `src/contacts/vcard-map.ts`)
+from D0 on. `create` writes `X-PYRAMID-CREATED:1` (from D4c-contacts) and never the old marker. `update` never adds,
+removes or changes a provenance line, on any card: an old-marker card keeps `X-ICLOUD-MCP-BRIDGE:1`, and a card with no
+marker never gains one. `vcard-contact` refuses an update body whose provenance lines differ from the snapshot's, with
+`internal{inspector_refused}`.
 
 ## C§9 Capability vocabulary
 
@@ -1108,7 +1115,7 @@ falls back to `baseCapabilities` (D§14); `accounts_list` shows them per binding
 | `cal.concurrency.strong` / `cal.concurrency.weak` (exactly one) | gate, field | weak: only the pre-write comparison; disclosed in `accounts_list` |
 | `cal.respond` | tool | `calendar_respond` not served for that binding |
 | `cal.alarms`, `cal.transparency` | param (refuse), field | the parameter is `unsupported`; the result field is `null` |
-| `contacts.provenance.marker` | gate, field | `createdByBridge` is `null`; every card is treated as foreign (add-only) |
+| `contacts.provenance.marker` (the connector reports provenance: for CardDAV, either `X-ICLOUD-MCP-BRIDGE:1` or `X-PYRAMID-CREATED:1`; for a REST provider, a `pyramid-created` field) | gate, field | `createdByBridge` is `null`; every card is treated as foreign (add-only) |
 | `contacts.birthday.partial`, `contacts.labels.free` | param (refuse) | `--MM-DD` birthdays, or labels outside the fixed five, are `unsupported` |
 
 Considered and dropped, with the reason: `mail.flags.*` and `mail.roles.*` (a `null` value says it);
@@ -1233,7 +1240,10 @@ export function decodeGlobalId(s: string): { letter: string; account: AccountId;
  *  lowercase) or as an uppercase UUID; 16 random bytes when key is null. Asynchronous (crypto.subtle.digest): the core
  *  awaits it for both formats before `run` and serves the results through the synchronous `ctx.clientId` (C§2.2). */
 export function deriveClientId(tool: string, account: AccountId, key: string | null, f: 'base32hex' | 'uuid'): Promise<string>;
-/** Calls a Durable Object method; a missing method (deploy skew) becomes internal{state_method_missing}, never a fallback. */
+/** Calls a Durable Object method; a missing method (deploy skew) becomes internal{state_method_missing}, never a fallback.
+ *  A real RPC stub reports typeof stub.anything === 'function' for every name, so the helper recognizes the runtime's
+ *  rejection (TypeError: The RPC receiver does not implement "<name>".), and a non-function property on a plain object,
+ *  and rethrows every other error unchanged. */
 export async function stateCall<M extends keyof BridgeStateApi>(stub: BridgeStateApi, m: M,
   ...args: Parameters<BridgeStateApi[M]>): Promise<Awaited<ReturnType<BridgeStateApi[M]>>>;
 /** The storage key for one account and concern: today's bare keys for 'icloud' (D§13.5), suffixed keys otherwise. */
@@ -1869,7 +1879,7 @@ upstream error bodies never appear in errors or logs; a passed deadline stops fu
 |---|---|
 | mail | containers carry a role or `null` and a `path`; the fixture's well-known folders (Sent, Drafts, Outbox, Trash, and for Graph the hidden recoverable-items folder as `system` if listed) come back with exactly their roles, whatever their display names (Graph through the well-known-folder routes, C§6.4); `listContainers({fresh: true})` re-lists instead of reading the cache; `fetch` returns MIME that parses; an IMAP read session refuses `select`→`store` and `append` (`internal{read_session}`); `update` with a container LocalId the world does not list is never sent (the core refuses it first; the kit calls the connector directly to check it does not crash or write); Graph and Gmail bodies pass `graph-message-patch`, `graph-move`, `gmail-modify`, `composed-mime`; `saveSentCopy` only with `sentCopy:'client'`; with `mail.ids.stable`, `newLocal` is `null` |
 | calendar | `snapshot` issues exactly one request on a `snapshot` route whose owner key matches a listed calendar; update, delete and respond without a prior snapshot are refused; a write whose `item` or `owner` capture differs from the recorded snapshot's (the same event id under another calendar, or the series after an occurrence snapshot) is refused with `snapshot_missing`; a response whose body changes the participant set or any status other than self's is refused, and a response to an event with a co-invitee outside the allowlist passes; a body with an attendee outside `outbound.allowed` is refused before the wire; a connector-set `sendUpdates` is refused; a retried `createEvent` with the same `clientEventId` returns the same event; `etag` mismatch gives `conflict`; with `cal.list.clientExpand`, an over-budget series comes back with `recurrenceUnexpanded` |
-| contacts | `sync` from `null` to `complete` yields the world's cards once, resumes from any intermediate `state`, and reports deletions; an update to a card with `provenance:false` that drops a contact point is refused by `vcard-contact`; `create` writes the provenance marker |
+| contacts | `sync` from `null` to `complete` yields the world's cards once, resumes from any intermediate `state`, and reports deletions; an update to a card with `provenance:false` that drops a contact point is refused by `vcard-contact`; `create` writes `X-PYRAMID-CREATED:1` (with `contacts.provenance.marker`); fixture cards carrying `X-ICLOUD-MCP-BRIDGE:1` and cards carrying `X-PYRAMID-CREATED:1` both come back `provenance:true`, while grouped or wrong-value marker lines come back `false`; an update of an old-marker card leaves `X-ICLOUD-MCP-BRIDGE:1` byte-identical and adds no new marker; an update body that adds a marker to a foreign card is refused by `vcard-contact` |
 | any write | a write against a LocalId encoding another account's item is not reachable (asserted in core tests, SEC-80); every `requiresSnapshot` or `overwrites` route declares `item` and `owner`; `overwrites` without a backup of the recorded snapshot is refused |
 
 A connector author runs `pnpm test test/unit/connectors/<id>.test.ts`:

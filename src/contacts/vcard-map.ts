@@ -8,7 +8,12 @@ import type { ContactId } from '../core/ids';
 import type { Contact, ContactFields, Labeled, PostalAddress } from '../core/services';
 import { components, escapeText, newLine, splitEscaped, typeValues, paramValue, unescapeText, VCardDoc, type VLine, type VParam } from './vcard';
 
+/** The provenance marker new cards carry today (written on create only). Recognized forever (decision 28, SEC-113). */
 export const BRIDGE_MARKER = 'X-ICLOUD-MCP-BRIDGE';
+/** The gateway's provenance marker (GATEWAY-DESIGN §10.3). Recognized from D0 on; nothing writes it before D4c-contacts. */
+export const PYRAMID_MARKER = 'X-PYRAMID-CREATED';
+/** Every property name that marks a card as created by the gateway. Reading only: create writes BRIDGE_MARKER. */
+export const PROVENANCE_MARKERS: readonly string[] = [BRIDGE_MARKER, PYRAMID_MARKER];
 export const PRODID = '-//icloud-mcp-bridge//EN';
 
 /** Caps on what a read returns (a hostile card cannot blow up a result with one field). */
@@ -120,9 +125,13 @@ function labeledList(doc: VCardDoc, name: string): Labeled[] {
   return out;
 }
 
-/** True iff the card carries the bridge-created marker `X-ICLOUD-MCP-BRIDGE:1` (ungrouped). */
+/**
+ * True iff the card carries a provenance marker, `X-ICLOUD-MCP-BRIDGE:1` or `X-PYRAMID-CREATED:1`: an ungrouped line
+ * of that name (case-insensitive) whose value is `1` after unescaping and trimming. A grouped line, another value or
+ * another name is not a marker.
+ */
 export function isBridgeCreated(doc: VCardDoc): boolean {
-  return doc.find(BRIDGE_MARKER).some((l) => l.group === null && unescapeText(l.value).trim() === '1');
+  return PROVENANCE_MARKERS.some((name) => doc.find(name).some((l) => l.group === null && unescapeText(l.value).trim() === '1'));
 }
 
 /** A card with `X-ADDRESSBOOKSERVER-KIND:group`. */

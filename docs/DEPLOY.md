@@ -317,6 +317,26 @@ pnpm exec wrangler deploy
 
 (`pnpm run deploy` does the same.) On the first deploy Wrangler creates the Durable Object (migration `v1`) and attaches the custom domain, creating its DNS record and certificate in your zone. If the deploy complains about the hostname, check that the zone is on Cloudflare in the same account and that no conflicting DNS record already exists for that exact hostname.
 
+### Rolling back
+
+Before every deploy after the first, note the version that is live now:
+
+```bash
+pnpm exec wrangler deployments list
+```
+
+The newest entry's version id is the one to return to. If the new deploy misbehaves, roll back to it, and ask for the Durable Object's code to be replaced at once:
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+`wrangler.jsonc` asks for immediate Durable Object code updates, and wrangler 4.160 reads the code-update strategy from it when run in the repo, but pass the flag anyway so the rollback does not depend on the current file. Without the flag the Durable Object may keep running the newer code for up to 5 minutes after the Worker has gone back.
+
+- **Roll back one step only:** to the version that was live just before the deploy you are undoing. Every update is built to run against the stored state of the version immediately before it, not of older ones, so a rollback across two or more deploys is not supported.
+- **Never use split or gradual version deployments** (`wrangler versions deploy` with percentages) for this Worker. Two versions serving at once is the mixed state these rules avoid.
+- After a rollback, sign in on the owner page with a passkey to check that the bridge works.
+
 ## 8. Check the domain
 
 1. In the Cloudflare dashboard open your Worker → **Settings** → **Domains & Routes**. The custom domain must show as active, and the `workers.dev` route and **Preview URLs** must both be **disabled**. ⚠️ If either is enabled, fix `wrangler.jsonc` (step 5) and deploy again.

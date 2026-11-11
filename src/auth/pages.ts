@@ -147,6 +147,17 @@ function storageLine(s: StorageStats | null | undefined, which: 'audit' | 'backu
   return `<p id="backups-storage"${s.backupBytes * 10 >= s.backupMaxBytes * 9 ? ' class="warn"' : ''}>${esc(text)}</p>`;
 }
 
+/** The state object's schema line (GATEWAY-DESIGN §13.7). 'unavailable' when the figures could not be read or the object
+ *  runs older code that does not report them. */
+function schemaLine(s: StorageStats | null | undefined): string {
+  if (s === undefined) return '';
+  const ok = (n: number | undefined): n is number => typeof n === 'number' && Number.isSafeInteger(n);
+  const text = s !== null && ok(s.schemaVersion) && ok(s.minReader) && ok(s.codeVersion)
+    ? `Storage schema v${s.schemaVersion} (oldest compatible code: v${s.minReader}; this code: v${s.codeVersion})`
+    : 'Storage schema: unavailable';
+  return `<p id="schema-version">${esc(text)}</p>`;
+}
+
 /** Order-insensitive equality of two URI lists. */
 function sameUriSet(a: readonly string[], b: readonly string[]): boolean {
   const x = new Set(a);
@@ -442,6 +453,7 @@ ${storageLine(v.storage, 'audit')}
 
 <h2>Backups (30 days)</h2>
 ${backups}
-${storageLine(v.storage, 'backups')}`;
+${storageLine(v.storage, 'backups')}
+${schemaLine(v.storage)}`;
   return layout('Bridge owner', 'owner', nonce, body, true, 'same-origin');
 }
