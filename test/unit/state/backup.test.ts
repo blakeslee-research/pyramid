@@ -118,6 +118,7 @@ describeBoth('storageStats', (make) => {
     const { state, clock } = await make();
     expect(await state.storageStats()).toEqual({
       auditRows: 0, auditMaxRows: 100_000, backups: 0, backupBytes: 0, backupMaxBytes: 1_000_000_000,
+      schemaVersion: 3, minReader: 3, codeVersion: 3,
     });
     await state.recordAudit({ cid: 'c', tool: 'contacts_delete', outcome: 'ok', targets: [], decision: null });
     await state.recordAudit({ cid: 'd', tool: 'contacts_delete', outcome: 'ok', targets: [], decision: null });
@@ -125,6 +126,7 @@ describeBoth('storageStats', (make) => {
     await state.putBackup(b({ body: 'abc' }));
     expect(await state.storageStats()).toEqual({
       auditRows: 2, auditMaxRows: 100_000, backups: 2, backupBytes: utf8Len(ICS) + 3, backupMaxBytes: 1_000_000_000,
+      schemaVersion: 3, minReader: 3, codeVersion: 3,
     });
     clock.advance(30 * DAY);
     expect(await state.storageStats()).toMatchObject({ auditRows: 0, backups: 0, backupBytes: 0 });

@@ -179,7 +179,30 @@ describe('owner page: registered vs configured redirect URIs (own mode)', () => 
 });
 
 describe('owner page: storage figures and the grant-list note', () => {
-  const stats = { auditRows: 1, auditMaxRows: 100_000, backups: 2, backupBytes: 1_234_567, backupMaxBytes: 1_000_000_000 };
+  const stats = { auditRows: 1, auditMaxRows: 100_000, backups: 2, backupBytes: 1_234_567, backupMaxBytes: 1_000_000_000,
+    schemaVersion: 3, minReader: 3, codeVersion: 3 };
+  const schemaUnavailable = `<p id="schema-version">${htmlEscape('Storage schema: unavailable')}</p>`;
+
+  it('shows the storage schema version after the backup storage line (GATEWAY-DESIGN §13.7)', () => {
+    const html = ownerPage(ownerView({ storage: stats }), newNonce());
+    expect(html).toContain(`<p id="schema-version">${htmlEscape('Storage schema v3 (oldest compatible code: v3; this code: v3)')}</p>`);
+    expect(html.indexOf('id="schema-version"')).toBeGreaterThan(html.indexOf('id="backups-storage"'));
+    const newer = ownerPage(ownerView({ storage: { ...stats, schemaVersion: 4, minReader: 3 } }), newNonce());
+    expect(newer).toContain(`<p id="schema-version">${htmlEscape('Storage schema v4 (oldest compatible code: v3; this code: v3)')}</p>`);
+  });
+
+  it('says the schema is unavailable when the object omits the schema fields (Worker newer than the object)', () => {
+    const { schemaVersion: _s, minReader: _m, codeVersion: _c, ...older } = stats;
+    const html = ownerPage(ownerView({ storage: older }), newNonce());
+    expect(html).toContain(schemaUnavailable);
+    expect(html).toContain('<p id="backups-storage">Stored: 2 backups');
+    expect(ownerPage(ownerView({ storage: { ...stats, minReader: undefined } }), newNonce())).toContain(schemaUnavailable);
+  });
+
+  it('says the schema is unavailable when the storage figures could not be read, and omits it when not shown', () => {
+    expect(ownerPage(ownerView({ storage: null }), newNonce())).toContain(schemaUnavailable);
+    expect(ownerPage(ownerView({ storage: undefined }), newNonce())).not.toContain('id="schema-version"');
+  });
 
   it('shows the audit and backup storage next to their views', () => {
     const html = ownerPage(ownerView({ storage: stats }), newNonce());

@@ -185,6 +185,32 @@ const NO_CLOUDFLARE_DIRS = ['src/core/', 'src/dav/', 'src/mail/', 'src/calendar/
 const NETWORK_MODULES = /^(node:)?(net|tls|http|https|http2|dgram|dns|child_process|undici)$/;
 const GATE_IMPORTS = new Set(['src/core/config', 'src/core/address', 'src/core/errors', 'src/core/ids']);
 
+/**
+ * SEC-99 (P0, in place of `disallow_importable_env`, deferred to P4b): the lines where a module takes `env` from
+ * `cloudflare:workers`, meaning a named `env` (aliased or not), a namespace or default import, an `export *` re-export,
+ * or a dynamic `import()`/`require()` of the module. Named imports of anything else (`DurableObject`,
+ * `WorkerEntrypoint`) and `import type` are allowed.
+ */
+export function workersEnvImports(noComments: string): number[] {
+  const lines: number[] = [];
+  const lineAt = (idx: number): number => noComments.slice(0, idx).split('\n').length;
+  // Quotes are allowed only inside the braces (`{ 'env' as e }`), so a match never runs across an earlier statement.
+  const stat = /(?:^|[;\n}])\s*(import|export)\s*(type(?:\s+|(?=[{*]))\s*)?([^'";{}]*(?:\{[^{}]*\})?[^'";{}]*?)\s*from\s*(['"])cloudflare:workers\4/g;
+  for (const m of noComments.matchAll(stat)) {
+    if (m[2] !== undefined) continue;
+    const clause = (m[3] ?? '').trim();
+    const brace = clause.indexOf('{');
+    // Anything before the braces (a default import, `* as ns`, `export *`) exposes the whole module.
+    const exposesAll = brace < 0 ? clause.length > 0 : clause.slice(0, brace).replace(/,\s*$/, '').trim().length > 0;
+    const named = brace < 0 ? [] : clause.slice(brace + 1, clause.lastIndexOf('}')).split(',');
+    const takesEnv = named.some((s) => s.trim().replace(/^type\s+/, '').split(/\s+as\s+/)[0]!.trim().replace(/^(['"])(.*)\1$/, '$2') === 'env');
+    if (exposesAll || takesEnv) lines.push(lineAt(m.index ?? 0));
+  }
+  const dyn = /(?<![\w.$])(?:import|require)\s*\(\s*(['"`])cloudflare:workers\1\s*\)/g;
+  for (const m of noComments.matchAll(dyn)) lines.push(lineAt(m.index ?? 0));
+  return lines;
+}
+
 export function scanFile(file: string, src: string): Violation[] {
   const { noComments, code } = stripSource(src);
   const v: Violation[] = [];
@@ -233,6 +259,8 @@ export function scanFile(file: string, src: string): Violation[] {
   if (file.startsWith('src/auth/')) v.push(...matchAll(file, noComments, /(?<![\w$])remember['"`]?\s*:/g, 'remember: in src/auth'));
   // SEC-17: the allowlist is never written outside config.ts.
   if (file !== 'src/core/config.ts') v.push(...matchAll(file, code, /\ballowlist\b(?:[^;\n()]{0,60}\))?\s*\.\s*(add|delete|clear)\s*\(/g, 'allowlist mutated outside config.ts'));
+  // SEC-99: `env` is never imported from cloudflare:workers; it reaches code only as the handler argument.
+  for (const line of workersEnvImports(noComments)) v.push({ file, line, rule: 'env imported from cloudflare:workers' });
   return v;
 }
 
@@ -362,6 +390,30 @@ describe('the scanner itself (precision)', () => {
     expect(rules('src/mail/mime/compose.ts', "import { card } from '../../contacts/vcard';")).toContain('imports src/contacts');
     expect(rules('src/mail/service.ts', "import { createContactsService } from '../contacts/service';")).toContain('imports src/contacts');
     expect(rules('src/calendar/service.ts', "import { x } from '../contacts/service';")).toEqual([]);
+  });
+
+  it('flags every way of taking env from cloudflare:workers, anywhere in src/, but not DurableObject or WorkerEntrypoint (SEC-99)', () => {
+    const ENV = 'env imported from cloudflare:workers';
+    for (const src of [
+      "import { env } from 'cloudflare:workers';", "import { DurableObject, env } from 'cloudflare:workers';",
+      "import { env as e } from 'cloudflare:workers';", "import {\n  WorkerEntrypoint,\n  env as workerEnv,\n} from \"cloudflare:workers\";",
+      "import { 'env' as e } from 'cloudflare:workers';", "import * as cf from 'cloudflare:workers';", "import cf from 'cloudflare:workers';",
+      "import cf, { DurableObject } from 'cloudflare:workers';", "import{env}from'cloudflare:workers'", "import*as cf from'cloudflare:workers'",
+      "export{env}from\"cloudflare:workers\"", "export*from'cloudflare:workers'", "export { env } from 'cloudflare:workers';", "export * from 'cloudflare:workers';",
+      "const { env } = await import('cloudflare:workers');", "const cf = require('cloudflare:workers');",
+    ]) {
+      expect(rules('src/state/bridge-state.ts', src), src).toContain(ENV);
+      expect(rules('src/app.ts', src), src).toContain(ENV);
+    }
+    for (const src of [
+      "import { DurableObject } from 'cloudflare:workers';", "import { WorkerEntrypoint, DurableObject as DO } from 'cloudflare:workers';",
+      "import type { Env } from 'cloudflare:workers';", "import type{Env}from'cloudflare:workers'", "import{DurableObject}from'cloudflare:workers'", "import { environment } from 'cloudflare:workers';", "import { env } from './env';",
+      "// import { env } from 'cloudflare:workers';", "const s = \"import { env } from 'cloudflare:workers'\";",
+      "import env from './env'\nimport { DurableObject } from 'cloudflare:workers'",
+    ]) {
+      expect(rules('src/state/bridge-state.ts', src), src).not.toContain(ENV);
+    }
+    expect(scanFile('src/state/bridge-state.ts', FILES.get('src/state/bridge-state.ts')!)).toEqual([]);
   });
 });
 

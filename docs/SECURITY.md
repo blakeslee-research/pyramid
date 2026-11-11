@@ -106,6 +106,8 @@ An important consequence: **the gates exist only inside the bridge.** The app-sp
 | Logging | Allowlisted fields only; no tokens, addresses, subjects or ids | Telemetry leaks |
 | Test seams inert | Every test hook in the code does nothing outside the test runner (enforced by a source scan) | A test-only bypass reaching production |
 
+**Secrets stay out of `process.env`, and a rollback cannot lock you out.** `wrangler.jsonc` sets the compatibility flag `nodejs_compat_do_not_populate_process_env`, so the app-specific password, the other secrets and the variables never appear in `process.env`. The code reads them only from the environment the runtime passes to each request, and a source scan forbids importing that environment from `cloudflare:workers`; a test checks that `process.env` holds none of them. The Durable Object's schema reader is tolerant. Code one deploy older than the stored schema opens it only when the newer schema records that older code may read it (`min_reader`); a migration that does not record it locks older code out. Opening the store never writes its version downward. So a one-step rollback (see [DEPLOY.md, "Rolling back"](DEPLOY.md#rolling-back)) keeps the owner page and passkey sign-in working, and the next deploy forward does not re-run a migration.
+
 ---
 
 ## 5. Prompt injection and the server-side gates

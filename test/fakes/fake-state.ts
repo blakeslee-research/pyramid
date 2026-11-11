@@ -728,6 +728,8 @@ export class FakeState implements BridgeStateApi {
     return {
       auditRows: this.audit.length, auditMaxRows: LIMITS.auditMaxRows,
       backups: this.backups.length, backupBytes: this.backupBytes(), backupMaxBytes: LIMITS.backupMaxTotalBytes,
+      // Mirrors a real object at schema v3 running v3 code with no min_reader row.
+      schemaVersion: 3, minReader: 3, codeVersion: 3,
     };
   }
 
