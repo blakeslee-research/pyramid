@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "icloud-mcp-bridge",
+  "name": "pyramid",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-10", // ≤ bundled workerd 1.20261110.1 (SEC-40)
   // nodejs_compat is default-on from 2026-08-04; listed explicitly anyway.
