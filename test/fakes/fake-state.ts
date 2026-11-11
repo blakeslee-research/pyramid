@@ -1,0 +1,729 @@
+// FakeState (DESIGN §10.1): a complete in-memory BridgeStateApi with the §6.6 semantics and argument limits.
+// Faithful to the real Durable Object in the ways that matter to callers:
+//  - every method does all of its work synchronously before its first await point, so each call is atomic;
+//  - argument violations throw a plain Error (a BridgeError thrown inside a DO arrives over RPC as a plain Error);
+//  - results are structured-cloned, so callers cannot alias internal state (as with RPC).
+// Time comes from `now()` (default Date.now); pass a FakeClock to control expiry.
+import { b64urlEncode } from '../../src/core/crypto';
+import type { ErrorCode } from '../../src/core/errors';
+import { LIMITS } from '../../src/core/limits';
+import type {
+  AppleService, AuditEntry, BackupKind, BackupMeta, BridgeStateApi, CacheKey, CardIndexEntry, ChallengePurpose, CircuitState,
+  ConnectArmTake, ControlState, EnrollInput, EnrollOutcome, EnrollmentState, IdemBeginResult, LeaseKind, LeaseResult, LockoutScope,
+  LockoutStatus, OnceNamespace, QuotaKey, QuotaResult, StorageStats, StoredCredential, UseKind,
+  DailyQuotaKey,
+} from '../../src/core/state';
+
+/** A manually advanced clock. */
+export class FakeClock {
+  constructor(private t: number = Date.UTC(2026, 10, 11, 12, 0, 0)) {}
+  readonly now = (): number => this.t;
+  advance(ms: number): void { this.t += ms; }
+  set(ms: number): void { this.t = ms; }
+}
+
+const ERROR_CODES: ReadonlySet<string> = new Set<ErrorCode>([
+  'invalid_input', 'not_found', 'stale_id', 'conflict', 'gate_refused', 'readonly_calendar', 'daily_cap_reached', 'busy',
+  'rate_limited', 'too_large', 'unsupported', 'upstream_unavailable', 'upstream_auth_failed', 'circuit_open', 'disabled',
+  'outcome_unknown', 'in_progress', 'internal',
+]);
+const APPLE_SERVICES = ['imap', 'smtp', 'caldav', 'carddav'] as const;
+const ONCE_NS = ['authcode', 'sent-append'] as const;
+const PURPOSES = ['register', 'login', 'consent', 'add-passkey'] as const;
+const LOCKOUT_SCOPES = ['passkey', 'setup', 'setup-global'] as const;
+const USE_KINDS = ['webauthn', 'owner-action'] as const;
+/** The claims-map key separator (NUL, as in the other `${ns}…${key}` keys of this file), built at runtime. */
+const SEP = String.fromCharCode(0);
+const LEASE_KINDS = ['imap', 'smtp'] as const;
+const QUOTA_KEYS = ['send', 'drafts', 'mail-updates', 'mail-trash', 'calendar-writes', 'contact-writes', 'deletes', 'imap-logins'] as const;
+const DAILY_QUOTA_KEYS = ['send', 'drafts', 'mail-updates', 'mail-trash', 'calendar-writes', 'contact-writes', 'deletes'] as const;
+const CACHE_KEYS = ['dav:caldav', 'dav:carddav', 'mail:folders'] as const;
+const BACKUP_KINDS = ['event', 'contact'] as const;
+
+const LOCKOUT = {
+  passkey: { max: 5, windowMs: 15 * 60_000, lockMs: 15 * 60_000 },
+  setup: { max: 5, windowMs: 60 * 60_000, lockMs: 60 * 60_000 },
+  'setup-global': { max: 50, windowMs: 60 * 60_000, lockMs: 60 * 60_000 },
+} as const;
+const CHALLENGES_PER_IP = 10;
+const CHALLENGES_TOTAL = 10_000;
+const MAX_CREDENTIALS = 10;
+const CIRCUIT_THRESHOLD = 3;
+const IDEM_TTL_MS = 24 * 3600_000;
+const RETENTION_MS = 30 * 86_400_000;
+
+// ---------------------------------------------------------------------------------------------
+// Argument validation (§6.6): a violation throws a plain Error.
+
+const invalidArg = (what: string): Error => new Error(`fake-state: invalid argument ${what}`);
+
+function str(v: unknown, what: string, max: number, allowEmpty = false): string {
+  if (typeof v !== 'string' || v.length > max || (!allowEmpty && v.length === 0)) throw invalidArg(what);
+  return v;
+}
+function num(v: unknown, what: string, integer = true): number {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || (integer && !Number.isInteger(v))) throw invalidArg(what);
+  return v;
+}
+function oneOf<T extends string>(v: unknown, allowed: readonly T[], what: string): T {
+  if (typeof v !== 'string' || !(allowed as readonly string[]).includes(v)) throw invalidArg(what);
+  return v as T;
+}
+function bool(v: unknown, what: string): boolean {
+  if (typeof v !== 'boolean') throw invalidArg(what);
+  return v;
+}
+const S512 = (v: unknown, what: string): string => str(v, what, 512);
+const S2048 = (v: unknown, what: string): string => str(v, what, 2048);
+/** An absolute expiry; throws like the real object if the arithmetic leaves the finite range. */
+function expiry(t: number, ms: number, what: string): number {
+  const e = t + ms;
+  if (!Number.isFinite(e)) throw invalidArg(what);
+  return e;
+}
+
+function validateCredential(c: unknown): StoredCredential {
+  if (c === null || typeof c !== 'object') throw invalidArg('credential');
+  const x = c as Record<string, unknown>;
+  S512(x.id, 'credential.id');
+  if (!(x.publicKey instanceof Uint8Array) || x.publicKey.byteLength === 0 || x.publicKey.byteLength > 1024) throw invalidArg('credential.publicKey');
+  num(x.counter, 'credential.counter');
+  if (!Array.isArray(x.transports) || x.transports.length > 10) throw invalidArg('credential.transports');
+  for (const t of x.transports) str(t, 'credential.transports[]', 32);
+  str(x.name, 'credential.name', 64, true);
+  num(x.createdAt, 'credential.createdAt');
+  if (x.lastUsedAt !== null) num(x.lastUsedAt, 'credential.lastUsedAt');
+  return c as StoredCredential;
+}
+
+const clone = <T>(v: T): T => structuredClone(v);
+
+// ---------------------------------------------------------------------------------------------
+
+interface Challenge { purpose: ChallengePurpose; challenge: string; bind: string; ipKey: string; expiresAt: number; seq: number }
+interface IdemRecord { tool: string; fingerprint: string; state: 'in_progress' | 'done' | 'unknown'; resultJson: string | null; expiresAt: number }
+interface StoredBackup { meta: BackupMeta; body: string }
+
+export interface FakeStateOptions {
+  now?: () => number;
+}
+
+export class FakeState implements BridgeStateApi {
+  readonly now: () => number;
+
+  // Inspectable internals (read them in tests; mutate only through the API or the helpers below).
+  killSwitch = false;
+  oauthClientId: string | null = null;
+  connectArmedUntil: number | null = null;
+  circuit: CircuitState = { open: false, consecutiveFailures: 0, openedAt: null };
+  circuitFingerprint: string | null = null;
+  readonly claims = new Map<string, number>();                 // `${ns}\u0000${key}` → expiresAt
+  readonly challenges: Challenge[] = [];
+  readonly lockouts = new Map<string, { failures: number[]; lockedUntil: number | null }>();
+  credentials: StoredCredential[] = [];
+  consumedSetupHash: string | null = null;
+  webauthnUserId: string | null = null;
+  readonly sessions = new Map<string, { csrfHash: string; expiresAt: number }>();
+  readonly leases = new Map<LeaseKind, Map<string, number>>();  // kind → holder → expiresAt
+  readonly quotas = new Map<string, number>();                  // `${key}\u0000${windowId}` → used
+  readonly idem = new Map<string, IdemRecord>();
+  readonly cache = new Map<CacheKey, { value: string; expiresAt: number }>();
+  cardIndexCollection: string | null = null;
+  readonly cardIndex = new Map<string, CardIndexEntry>();
+  readonly audit: AuditEntry[] = [];
+  readonly backups: StoredBackup[] = [];
+  /** Stateless-challenge HMAC key (b64url), created on first getChallengeKey(). */
+  challengeKey: string | null = null;
+  /** Grant epoch and the logical clock issuing grant stamps (see BridgeState). */
+  grantsNotBefore = 0;
+  grantClock = 0;
+  private nextBackupId = 1;
+  private challengeSeq = 0;
+
+  /** Every call, in order: method name and (cloned) arguments. */
+  readonly calls: { method: keyof BridgeStateApi; args: unknown[] }[] = [];
+  private readonly failures = new Map<keyof BridgeStateApi, { remaining: number; error: () => Error }>();
+
+  constructor(opts: FakeStateOptions = {}) {
+    this.now = opts.now ?? (() => Date.now());
+  }
+
+  /** Makes the next `times` calls of `method` throw (a plain Error by default), e.g. to test fail-closed paths. */
+  failNext(method: keyof BridgeStateApi, times = 1, error: () => Error = () => new Error(`fake-state: injected ${String(method)} failure`)): void {
+    this.failures.set(method, { remaining: times, error });
+  }
+
+  /** Number of recorded calls to `method`. */
+  callCount(method: keyof BridgeStateApi): number {
+    return this.calls.filter((c) => c.method === method).length;
+  }
+
+  /** Current usage of a quota in the window that contains now. */
+  quotaUsed(key: QuotaKey, window: 'utc-day' | 'minute'): number {
+    return this.quotas.get(`${key}\u0000${this.windowId(window)}`) ?? 0;
+  }
+
+  /** Records the call and applies an injected failure; synchronous. */
+  private enter(method: keyof BridgeStateApi, args: unknown[]): void {
+    let copy: unknown[];
+    try { copy = clone(args); } catch { copy = args; }
+    this.calls.push({ method, args: copy });
+    const f = this.failures.get(method);
+    if (f !== undefined && f.remaining > 0) {
+      f.remaining--;
+      if (f.remaining === 0) this.failures.delete(method);
+      throw f.error();
+    }
+  }
+
+  private windowId(window: 'utc-day' | 'minute'): number {
+    return Math.floor(this.now() / (window === 'utc-day' ? 86_400_000 : 60_000));
+  }
+
+  // ----- control -----
+
+  async getControl(): Promise<ControlState> {
+    this.enter('getControl', []);
+    const t = this.now();
+    return clone({
+      killSwitch: this.killSwitch,
+      circuit: this.circuit,
+      oauthClientId: this.oauthClientId,
+      hasCredentials: this.credentials.length > 0,
+      connectArmedUntil: this.connectArmedUntil !== null && this.connectArmedUntil > t ? this.connectArmedUntil : null,
+      grantsNotBefore: this.grantsNotBefore,
+    });
+  }
+
+  async setKillSwitch(on: boolean): Promise<void> {
+    this.enter('setKillSwitch', [on]);
+    this.killSwitch = bool(on, 'on');
+  }
+
+  async setOAuthClientId(clientId: string | null): Promise<void> {
+    this.enter('setOAuthClientId', [clientId]);
+    this.oauthClientId = clientId === null ? null : S512(clientId, 'clientId');
+  }
+
+  async armConnect(untilMs: number): Promise<void> {
+    this.enter('armConnect', [untilMs]);
+    // Defence in depth, as in the real object: arming never lasts longer than LIMITS.connectArmMs from now.
+    this.connectArmedUntil = Math.min(num(untilMs, 'untilMs'), this.now() + LIMITS.connectArmMs);
+  }
+
+  async disarmConnect(): Promise<void> {
+    this.enter('disarmConnect', []);
+    this.connectArmedUntil = null;
+  }
+
+  // ----- circuit breaker -----
+
+  async checkCircuit(fingerprint: string): Promise<CircuitState> {
+    this.enter('checkCircuit', [fingerprint]);
+    S512(fingerprint, 'fingerprint');
+    if (this.circuit.open && fingerprint !== this.circuitFingerprint) {
+      this.circuit = { open: false, consecutiveFailures: 0, openedAt: null };
+      this.circuitFingerprint = fingerprint;
+    }
+    return clone(this.circuit);
+  }
+
+  async noteAppleAuth(svc: AppleService, outcome: 'ok' | 'failed', fingerprint: string): Promise<CircuitState> {
+    this.enter('noteAppleAuth', [svc, outcome, fingerprint]);
+    oneOf(svc, APPLE_SERVICES, 'svc');
+    oneOf(outcome, ['ok', 'failed'] as const, 'outcome');
+    S512(fingerprint, 'fingerprint');
+    if (outcome === 'ok') {
+      this.circuit = { open: false, consecutiveFailures: 0, openedAt: null };
+      this.circuitFingerprint = fingerprint;
+    } else {
+      // Failures count consecutively for one credential; a new fingerprint starts the count afresh.
+      const failures = fingerprint === this.circuitFingerprint ? this.circuit.consecutiveFailures + 1 : 1;
+      this.circuitFingerprint = fingerprint;
+      const open = this.circuit.open || failures >= CIRCUIT_THRESHOLD;
+      this.circuit = { open, consecutiveFailures: failures, openedAt: open ? (this.circuit.openedAt ?? this.now()) : null };
+    }
+    return clone(this.circuit);
+  }
+
+  async resetCircuit(): Promise<void> {
+    this.enter('resetCircuit', []);
+    this.circuit = { open: false, consecutiveFailures: 0, openedAt: null };
+  }
+
+  // ----- single-use claims -----
+
+  async claimOnce(ns: OnceNamespace, key: string, ttlSec: number): Promise<boolean> {
+    this.enter('claimOnce', [ns, key, ttlSec]);
+    oneOf(ns, ONCE_NS, 'ns');
+    S512(key, 'key');
+    if (num(ttlSec, 'ttlSec') === 0) throw invalidArg('ttlSec');
+    const k = `${ns}\u0000${key}`;
+    const exp = this.claims.get(k);
+    if (exp !== undefined && exp > this.now()) return false;
+    this.claims.set(k, expiry(this.now(), ttlSec * 1000, 'ttlSec'));
+    return true;
+  }
+
+  async releaseOnce(ns: OnceNamespace, key: string): Promise<void> {
+    this.enter('releaseOnce', [ns, key]);
+    oneOf(ns, ONCE_NS, 'ns');
+    this.claims.delete(`${ns}\u0000${S512(key, 'key')}`);
+  }
+
+  // ----- WebAuthn challenges -----
+
+  async putChallenge(purpose: ChallengePurpose, challenge: string, bind: string, ttlSec: number, ipKey: string): Promise<void> {
+    this.enter('putChallenge', [purpose, challenge, bind, ttlSec, ipKey]);
+    oneOf(purpose, PURPOSES, 'purpose');
+    S512(challenge, 'challenge');
+    S512(bind, 'bind');
+    S512(ipKey, 'ipKey');
+    if (num(ttlSec, 'ttlSec') === 0) throw invalidArg('ttlSec');
+    const exp = expiry(this.now(), ttlSec * 1000, 'ttlSec');
+    // Computed first and applied only on success, like the real object's transaction (a refusal changes nothing).
+    const t = this.now();
+    // Expired entries go; the same challenge value replaces the old entry.
+    const live = this.challenges.filter((c) => c.expiresAt > t && c.challenge !== challenge);
+    // ≤ 10 per ipKey: this ipKey's own oldest make room.
+    const mine = live.filter((c) => c.ipKey === ipKey).sort((a, b) => a.seq - b.seq);
+    const drop = new Set(mine.slice(0, Math.max(0, mine.length - (CHALLENGES_PER_IP - 1))));
+    const kept = live.filter((c) => !drop.has(c));
+    // ≤ 10,000 in total, never by evicting another ipKey's live challenge: at the cap the new one is refused.
+    if (kept.length >= CHALLENGES_TOTAL) throw new Error('fake-state: challenge store full');
+    this.challenges.splice(0, this.challenges.length, ...kept, { purpose, challenge, bind, ipKey, expiresAt: exp, seq: this.challengeSeq++ });
+  }
+
+  async takeChallenge(purpose: ChallengePurpose, challenge: string, bind: string): Promise<boolean> {
+    this.enter('takeChallenge', [purpose, challenge, bind]);
+    oneOf(purpose, PURPOSES, 'purpose');
+    S512(challenge, 'challenge');
+    S512(bind, 'bind');
+    const i = this.challenges.findIndex((c) => c.challenge === challenge);
+    if (i < 0) return false;
+    const c = this.challenges[i]!;
+    // Single use: any take of an existing challenge consumes it, matching or not.
+    this.challenges.splice(i, 1);
+    return c.purpose === purpose && c.bind === bind && c.expiresAt > this.now();
+  }
+
+  // ----- per-IP lockouts -----
+
+  private lockoutEntry(scope: LockoutScope, ipKey: string): { failures: number[]; lockedUntil: number | null } {
+    const k = `${scope}\u0000${ipKey}`;
+    let e = this.lockouts.get(k);
+    if (e === undefined) {
+      e = { failures: [], lockedUntil: null };
+      this.lockouts.set(k, e);
+    }
+    const t = this.now();
+    if (e.lockedUntil !== null && e.lockedUntil <= t) {
+      e.lockedUntil = null;
+      e.failures = [];
+    }
+    const windowMs = LOCKOUT[scope].windowMs;
+    e.failures = e.failures.filter((f) => f > t - windowMs);
+    return e;
+  }
+
+  private lockoutView(e: { failures: number[]; lockedUntil: number | null }): LockoutStatus {
+    const t = this.now();
+    const locked = e.lockedUntil !== null && e.lockedUntil > t;
+    return { locked, retryAfterSec: locked ? Math.ceil((e.lockedUntil! - t) / 1000) : 0, failures: e.failures.length };
+  }
+
+  async lockoutStatus(scope: LockoutScope, ipKey: string): Promise<LockoutStatus> {
+    this.enter('lockoutStatus', [scope, ipKey]);
+    oneOf(scope, LOCKOUT_SCOPES, 'scope');
+    return this.lockoutView(this.lockoutEntry(scope, S512(ipKey, 'ipKey')));
+  }
+
+  async recordFailure(scope: LockoutScope, ipKey: string): Promise<LockoutStatus> {
+    this.enter('recordFailure', [scope, ipKey]);
+    oneOf(scope, LOCKOUT_SCOPES, 'scope');
+    const e = this.lockoutEntry(scope, S512(ipKey, 'ipKey'));
+    const t = this.now();
+    e.failures.push(t);
+    if (e.lockedUntil === null && e.failures.length >= LOCKOUT[scope].max) e.lockedUntil = t + LOCKOUT[scope].lockMs;
+    return this.lockoutView(e);
+  }
+
+  async clearFailures(scope: LockoutScope, ipKey: string): Promise<void> {
+    this.enter('clearFailures', [scope, ipKey]);
+    oneOf(scope, LOCKOUT_SCOPES, 'scope');
+    this.lockouts.delete(`${scope}\u0000${S512(ipKey, 'ipKey')}`);
+  }
+
+  // ----- enrollment and credentials -----
+
+  async getEnrollment(): Promise<EnrollmentState> {
+    this.enter('getEnrollment', []);
+    if (this.webauthnUserId === null) {
+      const b = new Uint8Array(32);
+      crypto.getRandomValues(b);
+      this.webauthnUserId = b64urlEncode(b);
+    }
+    return { hasCredentials: this.credentials.length > 0, consumedSetupHash: this.consumedSetupHash, webauthnUserId: this.webauthnUserId };
+  }
+
+  async listCredentials(): Promise<StoredCredential[]> {
+    this.enter('listCredentials', []);
+    return clone(this.credentials);
+  }
+
+  async enrollCredential(input: EnrollInput): Promise<EnrollOutcome> {
+    this.enter('enrollCredential', [input]);
+    if (input === null || typeof input !== 'object') throw invalidArg('input');
+    const mode = oneOf(input.mode, ['setup', 'add'] as const, 'mode');
+    const credential = clone(validateCredential(input.credential));
+    if (mode === 'setup') {
+      const setupHash = S512((input as { setupHash: unknown }).setupHash, 'setupHash');
+      if (this.consumedSetupHash === setupHash) return { ok: false, reason: 'setup_consumed' };
+      const replaced = this.credentials.length;
+      this.credentials = [credential];
+      this.consumedSetupHash = setupHash;
+      this.sessions.clear();
+      this.connectArmedUntil = null;
+      this.advanceEpoch();
+      return { ok: true, replaced };
+    }
+    if (this.credentials.some((c) => c.id === credential.id)) return { ok: false, reason: 'duplicate' };
+    if (this.credentials.length >= MAX_CREDENTIALS) return { ok: false, reason: 'too_many' };
+    this.credentials.push(credential);
+    return { ok: true, replaced: 0 };
+  }
+
+  async updateCredentialUse(id: string, counter: number): Promise<void> {
+    this.enter('updateCredentialUse', [id, counter]);
+    S512(id, 'id');
+    num(counter, 'counter');
+    const c = this.credentials.find((x) => x.id === id);
+    if (c !== undefined) {
+      c.counter = counter;
+      c.lastUsedAt = this.now();
+    }
+  }
+
+  async deleteCredential(id: string): Promise<boolean> {
+    this.enter('deleteCredential', [id]);
+    S512(id, 'id');
+    const i = this.credentials.findIndex((c) => c.id === id);
+    if (i < 0 || this.credentials.length <= 1) return false;
+    this.credentials.splice(i, 1);
+    return true;
+  }
+
+  // ----- owner sessions -----
+
+  async createSession(tokenHash: string, csrfHash: string, ttlSec: number): Promise<void> {
+    this.enter('createSession', [tokenHash, csrfHash, ttlSec]);
+    S512(tokenHash, 'tokenHash');
+    S512(csrfHash, 'csrfHash');
+    if (num(ttlSec, 'ttlSec') === 0) throw invalidArg('ttlSec');
+    this.sessions.set(tokenHash, { csrfHash, expiresAt: expiry(this.now(), ttlSec * 1000, 'ttlSec') });
+  }
+
+  async getSession(tokenHash: string): Promise<{ csrfHash: string; expiresAt: number } | null> {
+    this.enter('getSession', [tokenHash]);
+    const s = this.sessions.get(S512(tokenHash, 'tokenHash'));
+    if (s === undefined) return null;
+    if (s.expiresAt <= this.now()) {
+      this.sessions.delete(tokenHash);
+      return null;
+    }
+    return clone(s);
+  }
+
+  async deleteSession(tokenHash: string): Promise<void> {
+    this.enter('deleteSession', [tokenHash]);
+    this.sessions.delete(S512(tokenHash, 'tokenHash'));
+  }
+
+  // ----- leases -----
+
+  async acquireLease(kind: LeaseKind, holder: string, ttlMs: number, max: number): Promise<LeaseResult> {
+    this.enter('acquireLease', [kind, holder, ttlMs, max]);
+    oneOf(kind, LEASE_KINDS, 'kind');
+    S512(holder, 'holder');
+    if (num(ttlMs, 'ttlMs') === 0) throw invalidArg('ttlMs');
+    if (num(max, 'max') === 0) throw invalidArg('max');
+    const t = this.now();
+    const exp = expiry(t, ttlMs, 'ttlMs');
+    let m = this.leases.get(kind);
+    if (m === undefined) {
+      m = new Map();
+      this.leases.set(kind, m);
+    }
+    for (const [h, exp] of m) if (exp <= t) m.delete(h);
+    if (m.has(holder) || m.size < max) {
+      m.set(holder, exp);
+      return { granted: true };
+    }
+    let soonest = Infinity;
+    for (const exp of m.values()) soonest = Math.min(soonest, exp - t);
+    return { granted: false, retryAfterMs: Math.max(1, Math.ceil(soonest)) };
+  }
+
+  async releaseLease(kind: LeaseKind, holder: string): Promise<void> {
+    this.enter('releaseLease', [kind, holder]);
+    oneOf(kind, LEASE_KINDS, 'kind');
+    const h = S512(holder, 'holder');
+    this.leases.get(kind)?.delete(h);
+  }
+
+  /** Live lease holders of a kind (test helper). */
+  leaseHolders(kind: LeaseKind): string[] {
+    const t = this.now();
+    return [...(this.leases.get(kind) ?? new Map<string, number>()).entries()].filter(([, e]) => e > t).map(([h]) => h);
+  }
+
+  // ----- quotas -----
+
+  async consumeQuota(key: QuotaKey, amount: number, limit: number, window: 'utc-day' | 'minute'): Promise<QuotaResult> {
+    this.enter('consumeQuota', [key, amount, limit, window]);
+    oneOf(key, QUOTA_KEYS, 'key');
+    num(amount, 'amount');
+    num(limit, 'limit');
+    oneOf(window, ['utc-day', 'minute'] as const, 'window');
+    const k = `${key}\u0000${this.windowId(window)}`;
+    const used = this.quotas.get(k) ?? 0;
+    const allowed = used + amount <= limit;
+    if (allowed && amount > 0) this.quotas.set(k, used + amount);
+    return { allowed, used: allowed ? used + amount : used, limit };
+  }
+
+  /** Non-enforcing per-day count (mirror of BridgeState.countQuota): same counter as consumeQuota's 'utc-day' window. */
+  async countQuota(key: DailyQuotaKey, amount: number): Promise<{ used: number }> {
+    this.enter('countQuota', [key, amount]);
+    oneOf(key, DAILY_QUOTA_KEYS, 'key');
+    num(amount, 'amount');
+    const k = `${key}${SEP}${this.windowId('utc-day')}`;
+    const used = this.quotas.get(k) ?? 0;
+    if (amount === 0) return { used };
+    const next = Math.min(Number.MAX_SAFE_INTEGER, used + amount);
+    this.quotas.set(k, next);
+    return { used: next };
+  }
+
+  // ----- idempotency -----
+
+  async idemBegin(key: string, tool: string, fingerprint: string): Promise<IdemBeginResult> {
+    this.enter('idemBegin', [key, tool, fingerprint]);
+    S512(key, 'key');
+    S512(tool, 'tool');
+    S512(fingerprint, 'fingerprint');
+    const t = this.now();
+    const r = this.idem.get(key);
+    if (r === undefined || r.expiresAt <= t) {
+      this.idem.set(key, { tool, fingerprint, state: 'in_progress', resultJson: null, expiresAt: t + IDEM_TTL_MS });
+      return { state: 'new' };
+    }
+    if (r.tool !== tool || r.fingerprint !== fingerprint) return { state: 'mismatch' };
+    if (r.state === 'done') return { state: 'done', resultJson: r.resultJson ?? 'null' };
+    return { state: r.state };
+  }
+
+  async idemFinish(key: string, outcome: 'done' | 'unknown' | 'failed', resultJson?: string): Promise<void> {
+    this.enter('idemFinish', [key, outcome, resultJson]);
+    S512(key, 'key');
+    oneOf(outcome, ['done', 'unknown', 'failed'] as const, 'outcome');
+    if (outcome === 'done') str(resultJson, 'resultJson', 262_144, true);
+    else if (resultJson !== undefined) str(resultJson, 'resultJson', 262_144, true);
+    const r = this.idem.get(key);
+    if (r === undefined) return;
+    if (outcome === 'failed') this.idem.delete(key);
+    else if (outcome === 'done') { r.state = 'done'; r.resultJson = resultJson!; }
+    else r.state = 'unknown';
+  }
+
+  // ----- cache -----
+
+  async cacheGet(key: CacheKey): Promise<string | null> {
+    this.enter('cacheGet', [key]);
+    oneOf(key, CACHE_KEYS, 'key');
+    const e = this.cache.get(key);
+    if (e === undefined) return null;
+    if (e.expiresAt <= this.now()) {
+      this.cache.delete(key);
+      return null;
+    }
+    return e.value;
+  }
+
+  async cachePut(key: CacheKey, value: string, ttlSec: number): Promise<void> {
+    this.enter('cachePut', [key, value, ttlSec]);
+    oneOf(key, CACHE_KEYS, 'key');
+    str(value, 'value', 524_288, true);
+    if (num(ttlSec, 'ttlSec') === 0) throw invalidArg('ttlSec');
+    this.cache.set(key, { value, expiresAt: expiry(this.now(), ttlSec * 1000, 'ttlSec') });
+  }
+
+  async cacheDelete(key: CacheKey): Promise<void> {
+    this.enter('cacheDelete', [key]);
+    this.cache.delete(oneOf(key, CACHE_KEYS, 'key'));
+  }
+
+  // ----- contact index -----
+
+  private switchCollection(collection: string): void {
+    if (this.cardIndexCollection !== collection) {
+      this.cardIndex.clear();
+      this.cardIndexCollection = collection;
+    }
+  }
+
+  async cardIndexGet(collection: string): Promise<CardIndexEntry[]> {
+    this.enter('cardIndexGet', [collection]);
+    S2048(collection, 'collection');
+    // Entries stored for another collection are deleted on read.
+    this.switchCollection(collection);
+    return clone([...this.cardIndex.values()].sort((a, b) => (a.href < b.href ? -1 : a.href > b.href ? 1 : 0)));
+  }
+
+  async cardIndexApply(collection: string, upserts: CardIndexEntry[], deleteHrefs: string[]): Promise<void> {
+    this.enter('cardIndexApply', [collection, upserts, deleteHrefs]);
+    S2048(collection, 'collection');
+    if (!Array.isArray(upserts) || !Array.isArray(deleteHrefs) || upserts.length + deleteHrefs.length > 500) throw invalidArg('upserts/deleteHrefs');
+    for (const u of upserts) {
+      if (u === null || typeof u !== 'object') throw invalidArg('upsert');
+      S2048(u.href, 'upsert.href');
+      S512(u.etag, 'upsert.etag');
+      str(u.summaryJson, 'upsert.summaryJson', 65_536);
+    }
+    for (const h of deleteHrefs) S2048(h, 'deleteHref');
+    this.switchCollection(collection);
+    for (const h of deleteHrefs) this.cardIndex.delete(h);
+    for (const u of upserts) this.cardIndex.set(u.href, { href: u.href, etag: u.etag, summaryJson: u.summaryJson });
+  }
+
+  // ----- audit -----
+
+  private pruneRetention(): void {
+    const cutoff = this.now() - RETENTION_MS;
+    for (let i = this.audit.length - 1; i >= 0; i--) if (this.audit[i]!.at <= cutoff) this.audit.splice(i, 1);
+    for (let i = this.backups.length - 1; i >= 0; i--) if (this.backups[i]!.meta.at <= cutoff) this.backups.splice(i, 1);
+  }
+
+  async recordAudit(e: Omit<AuditEntry, 'at'>): Promise<void> {
+    this.enter('recordAudit', [e]);
+    if (e === null || typeof e !== 'object') throw invalidArg('audit');
+    S512(e.cid, 'cid');
+    S512(e.tool, 'tool');
+    if (e.outcome !== 'ok' && !ERROR_CODES.has(e.outcome)) throw invalidArg('outcome');
+    if (!Array.isArray(e.targets) || e.targets.length > 50) throw invalidArg('targets');
+    for (const t of e.targets) S2048(t, 'targets[]');
+    if (e.decision !== null) str(e.decision, 'decision', 64);
+    this.pruneRetention();
+    this.audit.push({ at: this.now(), cid: e.cid, tool: e.tool, outcome: e.outcome, targets: [...e.targets], decision: e.decision });
+    // Storage bound, as in the real object: at most LIMITS.auditMaxRows rows, the oldest beyond it dropped.
+    if (this.audit.length > LIMITS.auditMaxRows) this.audit.splice(0, this.audit.length - LIMITS.auditMaxRows);
+  }
+
+  async listAudit(limit: number): Promise<AuditEntry[]> {
+    this.enter('listAudit', [limit]);
+    if (num(limit, 'limit') > 500) throw invalidArg('limit');
+    this.pruneRetention();
+    return clone([...this.audit].reverse().slice(0, limit));
+  }
+
+  // ----- backups -----
+
+  async putBackup(b: { cid: string; kind: BackupKind; target: string; op: 'update' | 'delete'; body: string }): Promise<number> {
+    this.enter('putBackup', [b]);
+    if (b === null || typeof b !== 'object') throw invalidArg('backup');
+    S512(b.cid, 'cid');
+    oneOf(b.kind, BACKUP_KINDS, 'kind');
+    S2048(b.target, 'target');
+    oneOf(b.op, ['update', 'delete'] as const, 'op');
+    str(b.body, 'body', 1_000_000, true);
+    const bytes = new TextEncoder().encode(b.body).byteLength;
+    this.pruneRetention();
+    // Storage bound, as in the real object: refused (nothing stored, the id counter untouched) beyond the total.
+    if (this.backupBytes() + bytes > LIMITS.backupMaxTotalBytes) throw new Error('fake-state: backup store full');
+    const id = this.nextBackupId++;
+    const meta: BackupMeta = { id, at: this.now(), cid: b.cid, kind: b.kind, target: b.target, op: b.op, bytes };
+    this.backups.push({ meta, body: b.body });
+    return id;
+  }
+
+  private backupBytes(): number {
+    return this.backups.reduce((n, x) => n + x.meta.bytes, 0);
+  }
+
+  async listBackups(limit: number): Promise<BackupMeta[]> {
+    this.enter('listBackups', [limit]);
+    if (num(limit, 'limit') > 500) throw invalidArg('limit');
+    this.pruneRetention();
+    return clone([...this.backups].reverse().slice(0, limit).map((x) => x.meta));
+  }
+
+  async getBackup(id: number): Promise<{ meta: BackupMeta; body: string } | null> {
+    this.enter('getBackup', [id]);
+    num(id, 'id');
+    this.pruneRetention();
+    const b = this.backups.find((x) => x.meta.id === id);
+    return b === undefined ? null : clone(b);
+  }
+
+  // ----- auth-boundary review additions (mirror BridgeState exactly) -----
+
+  /** The grant clock's next value: the wall clock, but strictly above every stamp and epoch issued so far. */
+  private nextGrantClock(): number {
+    return Math.max(this.now(), this.grantClock + 1);
+  }
+
+  private advanceEpoch(): number {
+    const e = this.nextGrantClock();
+    this.grantsNotBefore = e;
+    this.grantClock = e;
+    return e;
+  }
+
+  async getChallengeKey(): Promise<string> {
+    this.enter('getChallengeKey', []);
+    if (this.challengeKey === null) {
+      const b = new Uint8Array(32);
+      crypto.getRandomValues(b);
+      this.challengeKey = b64urlEncode(b);
+    }
+    return this.challengeKey;
+  }
+
+  async claimUse(kind: UseKind, key: string, ttlSec: number): Promise<boolean> {
+    this.enter('claimUse', [kind, key, ttlSec]);
+    const ns = `use:${oneOf(kind, USE_KINDS, 'kind')}`;
+    S512(key, 'key');
+    if (num(ttlSec, 'ttlSec') === 0) throw invalidArg('ttlSec');
+    const k = `${ns}${SEP}${key}`;
+    const exp = this.claims.get(k);
+    if (exp !== undefined && exp > this.now()) return false;
+    this.claims.set(k, expiry(this.now(), ttlSec * 1000, 'ttlSec'));
+    return true;
+  }
+
+  async takeConnectArmForGrant(): Promise<ConnectArmTake> {
+    this.enter('takeConnectArmForGrant', []);
+    const live = this.connectArmedUntil !== null && this.connectArmedUntil > this.now();
+    this.connectArmedUntil = null;
+    if (!live) return { armed: false };
+    const grantedAt = this.nextGrantClock();
+    this.grantClock = grantedAt;
+    return { armed: true, grantedAt };
+  }
+
+  async advanceGrantsNotBefore(): Promise<number> {
+    this.enter('advanceGrantsNotBefore', []);
+    return this.advanceEpoch();
+  }
+
+  // ----- storage-bounds review addition (mirror BridgeState exactly) -----
+
+  async storageStats(): Promise<StorageStats> {
+    this.enter('storageStats', []);
+    this.pruneRetention();
+    return {
+      auditRows: this.audit.length, auditMaxRows: LIMITS.auditMaxRows,
+      backups: this.backups.length, backupBytes: this.backupBytes(), backupMaxBytes: LIMITS.backupMaxTotalBytes,
+    };
+  }
+}

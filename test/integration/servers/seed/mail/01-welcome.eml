@@ -1,0 +1,11 @@
+From: Friend Example <friend@example.org>
+To: Owner <owner@icloud.com>
+Subject: Welcome to the harness
+Date: Thu, 01 Oct 2026 09:00:00 +0000
+Message-ID: <welcome-001@itest.example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+Hello from the integration harness.
+This message is unread and lives in INBOX.

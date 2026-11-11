@@ -1,0 +1,80 @@
+# Protocol integration servers for an owner's machine (DESIGN §10.4). Opt-in:
+#
+#   docker compose -f test/integration/docker-compose.yml up -d --build --wait
+#   pnpm test:integration
+#   docker compose -f test/integration/docker-compose.yml down        # state stays in ITEST_STATE_DIR on the host
+#
+# The same image/config is used by servers/start-local.sh (native, no Docker). State — the generated test CA and server
+# certificate, seeded mail and DAV data, the SMTP outbox and endpoints.json — lives in ITEST_STATE_DIR on the host
+# (default /tmp/icloud-mcp-bridge-itest), which is where the tests look for endpoints.json. Nothing in it is committed.
+# Ports are published on 127.0.0.1 only. Defaults: IMAPS 9993 (MOVE+UIDPLUS), 9994 (UIDPLUS only), submission 9587
+# (STARTTLS), Radicale 5232. The base image is pinned by digest in servers/Dockerfile.
+
+x-itest: &itest
+  build:
+    context: ./servers
+  image: icloud-mcp-bridge-itest:local
+  restart: "no"
+  volumes:
+    - ${ITEST_STATE_DIR:-/tmp/icloud-mcp-bridge-itest}:/state
+  environment:
+    ITEST_HOST_STATE_DIR: ${ITEST_STATE_DIR:-/tmp/icloud-mcp-bridge-itest}
+    ITEST_PASSWORD: ${ITEST_PASSWORD:-itest-app-password}
+    ITEST_IMAP_PORT: "9993"
+    ITEST_IMAP_NOMOVE_PORT: "9994"
+    ITEST_SMTP_PORT: "9587"
+    ITEST_DAV_PORT: "5232"
+
+services:
+  # One-shot: generates certificates, seeds data and writes endpoints.json, then the servers start.
+  init:
+    <<: *itest
+    command: ["init"]
+
+  imap:
+    <<: *itest
+    command: ["imap"]
+    depends_on:
+      init: { condition: service_completed_successfully }
+    ports: ["127.0.0.1:9993:9993"]
+    healthcheck:
+      test: ["CMD", "/opt/itest/servers/docker-entrypoint.sh", "probe", "imaps", "127.0.0.1", "9993"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  imap-nomove:
+    <<: *itest
+    command: ["imap-nomove"]
+    depends_on:
+      init: { condition: service_completed_successfully }
+    ports: ["127.0.0.1:9994:9994"]
+    healthcheck:
+      test: ["CMD", "/opt/itest/servers/docker-entrypoint.sh", "probe", "imaps", "127.0.0.1", "9994"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  smtp:
+    <<: *itest
+    command: ["smtp"]
+    depends_on:
+      init: { condition: service_completed_successfully }
+    ports: ["127.0.0.1:9587:9587"]
+    healthcheck:
+      test: ["CMD", "/opt/itest/servers/docker-entrypoint.sh", "probe", "smtp", "127.0.0.1", "9587"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  radicale:
+    <<: *itest
+    command: ["radicale"]
+    depends_on:
+      init: { condition: service_completed_successfully }
+    ports: ["127.0.0.1:5232:5232"]
+    healthcheck:
+      test: ["CMD", "/opt/itest/servers/docker-entrypoint.sh", "probe", "http", "127.0.0.1", "5232"]
+      interval: 2s
+      timeout: 5s
+      retries: 30

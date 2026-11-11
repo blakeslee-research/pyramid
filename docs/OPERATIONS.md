@@ -1,0 +1,526 @@
+# Operations guide
+
+This guide covers running the bridge after the first deployment: the owner page, re-authorizing, rotation, the kill switches, the audit trail, backups and storage, limits, logs and alerts, upgrades, incident response and troubleshooting. First deployment is in [DEPLOY.md](DEPLOY.md). Security background is in [SECURITY.md](SECURITY.md). Tool behaviour and error results are in [TOOLS.md](TOOLS.md).
+
+Placeholders: `mcp.example.com` is your bridge hostname. Commands use `pnpm exec wrangler …`; project scripts are run as `pnpm run <script>`.
+
+Contents: [The owner page](#the-owner-page) · [Re-authorizing](#re-authorizing-claude) · [Revocation timing](#revocation-timing) · [Rotation](#rotation) · [Apple Account password changes](#when-the-apple-account-password-changes) · [The circuit breaker](#the-circuit-breaker) · [Kill switches](#kill-switches) · [The audit trail](#the-audit-trail) · [Backups and storage](#restoring-from-backups) · [Daily caps and limits](#daily-caps-and-limits) · [Logs and alerts](#logs-and-alerts) · [Upgrading](#upgrading-dependencies-safely) · [Incident response](#incident-response-runbook) · [Passkey loss recovery](#passkey-loss-recovery) · [Troubleshooting](#troubleshooting)
+
+---
+
+## The owner page
+
+`https://mcp.example.com/owner` is your control panel. You can reach it from any browser; it is **not** subject to the Anthropic IP allowlist, and it is protected by a passkey sign-in.
+
+- **Sign-in:** `https://mcp.example.com/owner/login` → **Sign in with passkey** (user verification required). Without a session, `/owner` redirects there.
+- **Session:** lasts **10 minutes** (cookie `__Host-owner`, `HttpOnly; Secure; SameSite=Strict`). Sign in again when it ends.
+- **Throttling:** five failed passkey sign-ins within 15 minutes lock that client address group out for 15 minutes, even for a correct passkey. An address group is one IPv4 address, or one IPv6 /56 network. Other addresses are unaffected. A sign-in whose challenge expired or went missing (for example, a page left open too long) does not count as a failure; reload the page and try again.
+- The kill switch and `BRIDGE_DISABLED` do **not** disable the owner page.
+
+### What the page shows
+
+From top to bottom:
+
+- your hostname, when the session ends, and **Sign out**;
+- a red warning while only one passkey is enrolled;
+- **Status:** the kill switch, the iCloud circuit breaker (open or closed, since when, consecutive failures), and the configuration problems (codes only);
+- **Connect Claude:** "Not armed" or "Armed until …";
+- **OAuth client:** the mode, the active client ID (never the secret), and the redirect URIs. In `own` mode these are the URIs **registered on the client**; if your configuration (`OAUTH_EXTRA_REDIRECT_URI`) differs from them, a warning tells you to rotate the client. It also warns if the client cannot be found or read;
+- **Grants:** the active connections (up to 100), with a note that this list is read from Workers KV and can lag by a minute or so;
+- **Passkeys:** name, created, last used;
+- read-only configuration: capabilities (switch and effective state), the outbound allowlist, writable shared calendars, the IP allowlist, the limits (each optional daily cap as its number, or **no daily cap** when you have not set one, plus `imapMaxConnections`; today's usage is not shown on the page, read it from `account_info`), and the owner time zone;
+- **Audit:** the latest 100 write calls, and a line with the stored row count against its bound;
+- **Backups (30 days):** the stored backups with **Download** links, and a line with the stored count and bytes against the bound.
+
+The two storage lines turn into warnings at 90 % of their bound. If the figures cannot be read, both say "Storage figures are unavailable right now."
+
+### What each control does
+
+Every control is a form protected by your session, a CSRF token, an `Origin` check and a **single-use action token**. Use the page itself rather than scripts. If a form is submitted twice (a reload, the Back button, a double click), the second submission gets a **409 page: "This owner form was already submitted, so nothing was changed this time…"** with a link back. Nothing changes; open the owner page again to continue.
+
+| Button | Effect |
+|---|---|
+| **Sign out** | Ends your owner session. |
+| **Turn ON** / **Turn off** (kill switch) | Soft kill switch on or off ([below](#kill-switches)). Turning it on asks for confirmation. |
+| **Reset** (circuit breaker) | Closes the circuit breaker ([below](#the-circuit-breaker)). |
+| **Connect Claude now** | Opens a 10-minute window in which one new connection can be approved. |
+| **Disarm** | Closes that window at once. |
+| **Create OAuth client** | Shown while no client exists. Creates the confidential client for `own` mode and shows its id and secret **once**. |
+| **Rotate OAuth client** | Shown once a client exists. Creates a new client, shows its id and secret once, and invalidates **every** existing grant immediately. The old client can no longer authenticate. |
+| **Revoke** (per grant) | Revokes one connection ([timing below](#revocation-timing)). |
+| **Revoke all grants** | Revokes every connection, effective immediately. |
+| **Add a passkey** | Registers an additional passkey (up to 10). |
+| **Delete** (per passkey) | Deletes a passkey. Shown only while two or more exist; the last passkey cannot be deleted. |
+| **Download** (per backup) | Downloads one stored backup as a file (`GET /owner/backup/<id>`). |
+
+### What the page cannot do
+
+It cannot change the allowlist, the capability switches or the daily caps (if you set any). Those are deploy-time configuration only: edit `wrangler.jsonc` and run `pnpm exec wrangler deploy`. This is deliberate: nothing that an attacker reaches through the agent, or through a stolen session, can widen the bridge's permissions.
+
+---
+
+## Re-authorizing Claude
+
+A connection stops working when:
+
+- its refresh token expires (30-day lifetime, 14-day idle timeout);
+- you revoke its grant, or **Revoke all grants**;
+- you rotate the OAuth client;
+- you enroll passkeys with a setup token (this revokes all grants);
+- you switch `OAUTH_CLIENT_MODE`;
+- you connect Claude again: a new approval **replaces** the client's previous grant, so the earlier connection's tokens stop working.
+
+Access tokens last 15 minutes and Claude refreshes them by itself; that needs nothing from you. Be prepared to re-authorize roughly monthly.
+
+To re-authorize:
+
+1. Sign in to `/owner` and click **Connect Claude now**.
+2. In Claude, reconnect the connector, or remove and re-add it (in `own` mode, with the current OAuth client id and secret).
+3. Approve on the consent page with your passkey.
+
+If Duet reports the connector as unauthorized or disconnected, this is almost always the cause. A scheduled or unattended Duet run cannot re-authorize on its own; it fails until you do the steps above.
+
+## Revocation timing
+
+| Action | When the old tokens stop working |
+|---|---|
+| **Revoke all grants** | Immediately, everywhere. A "grants not valid before" time in the Durable Object rejects every older grant on `/mcp` and at `/token`. |
+| **Rotate OAuth client** | Immediately (same mechanism). |
+| Passkey enrollment or recovery with a setup token | Immediately (same mechanism). |
+| **Revoke** on one grant | Usually within about a minute. This relies on Workers KV, which is eventually consistent, so an access token issued moments before can, in rare cases, keep working until it expires (at most 15 minutes). Use **Revoke all grants** when that matters. |
+| Kill switch | Immediately, for all traffic to `/mcp` and `/token`, but it revokes nothing: turning it off restores the existing connections. |
+
+---
+
+## Rotation
+
+### Apple app-specific password
+
+Rotate it on a schedule you choose, whenever it may have been exposed, and after any suspected compromise.
+
+1. At `https://account.apple.com` → **Sign-In and Security** → **App-Specific Passwords**, **create a new** password.
+2. Update the secret in your own terminal (never paste the password into an agent session):
+
+   ```bash
+   pnpm exec wrangler secret put APPLE_APP_PASSWORD
+   ```
+
+3. Check from Claude (`account_info`, then one read call) that everything works.
+4. **Revoke the old** app-specific password at account.apple.com.
+
+The circuit breaker resets by itself when the stored password changes (it compares a fingerprint of the password), so no manual reset is needed. In this order there is no outage.
+
+### OAuth client (id and secret)
+
+1. On `/owner`, click **Rotate OAuth client** and confirm. Every existing grant stops working at once.
+2. Store the new id and secret in your password manager (shown once). If you reload the page you get the 409 page; the values you were shown stay valid.
+3. Click **Connect Claude now**, then re-add the connector in Claude with the new id and secret, and approve with your passkey.
+
+Rotate whenever the secret may have been seen by anyone else, and after changing `OAUTH_EXTRA_REDIRECT_URI` (a client keeps the callback URIs it was created with).
+
+### Setup token
+
+`SETUP_TOKEN` is a break-glass enrollment key and should normally be **unset** (deleted after enrollment).
+
+- A token that has been used is spent: the bridge remembers its hash and treats it like a wrong token. If you find a used token still set, delete it with `pnpm exec wrangler secret delete SETUP_TOKEN`.
+- ⚠️ **Setting a new token reopens enrollment**, and completing enrollment replaces all passkeys and revokes all grants. Do this only deliberately ([Passkey loss recovery](#passkey-loss-recovery)), and delete the token afterwards.
+- If an *unused* token may have leaked, delete it at once with `pnpm exec wrangler secret delete SETUP_TOKEN`, or replace it (`openssl rand -base64 36`, then `pnpm exec wrangler secret put SETUP_TOKEN`).
+- A weak token (shorter than 32 characters, or too repetitive) counts as no token and shows the problem `setup_token_weak`.
+
+### Passkeys
+
+On `/owner`: add a new passkey first, sign in with it to test it, then delete the old one. Keep at least two. Up to 10 are allowed. Passkeys are bound to `PUBLIC_HOSTNAME`; do not change the hostname.
+
+---
+
+## When the Apple Account password changes
+
+Changing your Apple Account password makes Apple **revoke every app-specific password**. The bridge then sees IMAP login refusals, SMTP `535` answers and DAV `401` answers, all at once. The same happens if the stored password is simply wrong.
+
+What you see:
+
+- Tools return `upstream_auth_failed` ("iCloud rejected the app-specific password…").
+- After **three consecutive** Apple authentication failures, the circuit breaker opens and tools return `circuit_open`. No further traffic is sent to Apple, so the bridge does not keep hammering a revoked login.
+- `account_info` shows `health.circuitOpen: true`. The owner page shows the breaker as **OPEN** with the time it opened.
+- The Worker log has `circuit` events with reason `auth_failed`, then `opened`.
+
+What to do:
+
+1. Create a new app-specific password at account.apple.com.
+2. `pnpm exec wrangler secret put APPLE_APP_PASSWORD`.
+3. The breaker closes by itself on the next call, because the password changed. If it stays open, click **Reset** on `/owner`.
+4. Verify with `account_info` and one read call.
+
+---
+
+## The circuit breaker
+
+Purpose: stop repeated bad logins to Apple, which could trigger throttling or a lockout, while the stored app-specific password is wrong or revoked.
+
+- **Opens** after 3 consecutive Apple authentication failures (IMAP, SMTP or DAV).
+- **While open**, every iCloud-backed tool returns `circuit_open` immediately, with no network traffic. Tools that need no iCloud (`account_info`) still work.
+- **Closes** when you click **Reset** on `/owner`, or by itself when `APPLE_APP_PASSWORD` changes.
+- ⚠️ Fix the cause *first*, then reset. Resetting with a still-wrong password spends three more login attempts and opens the breaker again.
+
+---
+
+## Kill switches
+
+Use these to stop the bridge from serving the agent. Both affect only `/mcp` and `/token`; the owner and setup pages keep working, so you can still investigate and recover.
+
+| | Soft | Hard |
+|---|---|---|
+| **How** | On `/owner`, kill switch **Turn ON** (and **Turn off** to restore). | Set `"BRIDGE_DISABLED": "true"` in the `vars` of `wrangler.jsonc` and run `pnpm exec wrangler deploy`; **or** detach the custom-domain route (remove it from `wrangler.jsonc` and deploy, or remove the domain in the dashboard). |
+| **Needs** | A passkey sign-in and a working Durable Object. | Only your Cloudflare access. No passkey, no Durable Object. |
+| **Effect** | `/mcp` and `/token` answer `503 {"error":"temporarily_unavailable"}` before any Apple call. Immediate. | `/mcp` and `/token` answer 503 (with `BRIDGE_DISABLED`); with the route detached nothing is reachable at all. |
+| **Undo** | **Turn off**. | Set `"BRIDGE_DISABLED": "false"` and deploy; re-attach the route. |
+
+`BRIDGE_DISABLED` fails closed: only an absent, empty or `false` value (any case) keeps the bridge running. Any other value, including typos such as `"flase"` or values such as `"1"` or `"yes"`, disables it and shows the problem `bridge_disabled_invalid`.
+
+Existing grants and tokens are untouched by either switch; use **Revoke all grants** to invalidate them. While the soft switch is on, Claude gets 503s; once it is off again, the connector recovers without re-authorizing (live-test item 7.4 confirms this for Duet).
+
+Choose the soft switch for a quick pause or while investigating; the hard switch when you cannot sign in to the owner page or suspect the Durable Object itself.
+
+---
+
+## The audit trail
+
+Every **write** tool call is recorded, whether it succeeded, failed or replayed an idempotent result. Reads are not in the audit trail; they appear only as content-free `tool_call` log lines. Rows are kept 30 days, and at most 100,000 rows are kept (beyond that the oldest are dropped, so a very large burst of actions can push older rows out early). The owner page shows the **newest 100**.
+
+Each row has: time · tool · outcome (`ok` or the error code) · decision · targets · correlation id.
+
+- **Targets** are identifiers, never content: the input ids (message, event, contact, calendar), the result ids (new message id, draft id, event id, contact id, the sent mail's `Message-ID` header), and backups as `b<id>` (for example `b17`, which is the file `/owner/backup/17`).
+- A call that **fails input validation** is recorded with its tool and outcome but **no targets**, whatever it sent.
+- **No addresses, subjects or other content** are ever recorded. Calendar and contact ids do contain your Apple Account's numeric identifier, because iCloud's server paths do.
+- The **correlation id** is also returned to the agent in error results and in the `X-Correlation-Id` header, and appears in the Worker's log lines, so you can follow one call across the audit row and the logs.
+
+Decision values:
+
+| Decision | Meaning |
+|---|---|
+| `send` | Mail sent directly (all recipients allowlisted). |
+| `draft:not_allowlisted` | At least one recipient is not on the allowlist; saved as a draft. |
+| `draft:allowlist_invalid` | The configured allowlist has an invalid entry; everything becomes a draft. |
+| `draft:daily_send_cap` | Only if you set `LIMIT_SEND_PER_DAY` and it is reached; saved as a draft. |
+| `none` / `allow` | Calendar: no attendees involved / attendees written (all allowlisted). |
+| `stripped` | Calendar: non-allowlisted attendees were removed; the event was written without any. |
+| `refused:<reason>` | Calendar write refused (`participants_not_allowlisted`, `organizer_not_allowlisted`). |
+| (empty) | Other tools. |
+
+What to look for:
+
+- repeated `draft:not_allowlisted` or `stripped`: something is trying to reach people outside the allowlist;
+- `gate_refused` outcomes: something tried to move mail into Drafts or Sent, change a protected contact, create a duplicate contact name, or write to a shared calendar;
+- a burst of deletes, moves to Trash, or changes of any kind. With no daily caps set, nothing in the bridge limits how many happen in a day ([Daily caps and limits](#daily-caps-and-limits)), so the audit trail is where you notice them;
+- `daily_cap_reached`, if you have set a cap;
+- outcomes you cannot match to anything you asked an agent to do.
+
+Review the trail regularly, and always during an incident. Also check **Drafts**, **Sent** and **Trash** in Apple Mail, because mail changes are audited but not backed up.
+
+---
+
+## Restoring from backups
+
+Before every calendar-event or contact **update that overwrites**, and every **delete**, the bridge stores the previous version of that item (the whole `.ics` or `.vcf`) for **30 days**. If it cannot store the backup, it does **not** make the change:
+
+- an item over 1,000,000 characters: `too_large` with reason `backup_too_large`;
+- the backup store is full, or the storage write failed: `internal` with reason `backup_failed`.
+
+**Storage bound.** Backups together may take at most 1,000,000,000 bytes. While a new backup would exceed that, calendar and contact changes that need a backup are refused until older backups expire (after 30 days). Creating new events and contacts still works. The owner page shows how close you are.
+
+Not backed up: mail (changes are limited to flags, moves and moves to Trash, and are recorded in the audit trail; the bridge never permanently deletes mail, but **iCloud empties Trash after about 30 days**), and newly created items (nothing to restore).
+
+To restore:
+
+1. Sign in to `/owner` and find the backup. Each row shows time, kind (`event` or `contact`), operation (`update` or `delete`), target and size. Match it to the audit row (`b<id>`).
+2. Click **Download**. You get `backup-<id>.ics` (events) or `backup-<id>.vcf` (contacts). Only a signed-in owner session can download.
+3. Import the file on your Mac or iPhone: open the `.ics` with Calendar (**File → Import**, choose the calendar), or the `.vcf` with Contacts (**File → Import**).
+4. **Check the result.** For a deleted item, the import recreates it. For an overwritten item, the import may create a second copy instead of replacing the changed one; if so, delete the unwanted copy yourself. Importing does not pass through the bridge, so none of its gates apply; for events with attendees, make sure Calendar does not send invitations you do not want.
+
+Treat downloaded backups as sensitive personal data and delete them when you are done.
+
+A restored contact card is an ordinary card again. A card that carries the line `X-ICLOUD-MCP-BRIDGE:1` (the bridge's marker for cards it created) is treated as bridge-created and is **not** protected; do not import cards from untrusted sources that might carry that line.
+
+---
+
+## Daily caps and limits
+
+### Daily caps (optional; none set by default; UTC day)
+
+**The shipped configuration sets no daily caps**, by the owner's decision: the bridge does not bound how many sends, drafts, mail updates, Trash moves, calendar changes, contact changes or deletes happen in a day. Each cap below is optional and exists only if you add its variable to `vars` in `wrangler.jsonc` and deploy.
+
+- **Absent or `""` (empty or only spaces):** no cap for that action.
+- **A whole number in the range shown** (digits only; no sign, fraction or exponent; `0` allowed): that many per UTC day, applied as described in the table. `0` allows none.
+- **Anything else** (`"unlimited"`, `"-1"`, `"2.5"`, a number above the range): the cap fails closed. It counts as `0` (the action is refused or, for sends, becomes a draft) and a configuration problem `limit_<name>_per_day_invalid` is reported ([codes below](#configuration-problem-codes-account_info-and-owner)).
+
+All counters reset at **00:00 UTC**. Every action is counted whether or not a cap is set. Today's usage is returned by `account_info` (`usageToday`: `send`, `drafts`, `mailUpdates`, `mailTrash`, `calendarWrites`, `contactWrites`, `deletes`), next to each cap (`limits`; `null` means no cap is set). The owner page shows the caps (or **no daily cap**) but not today's usage.
+
+| Variable | Range | When reached (only if set) |
+|---|---|---|
+| `LIMIT_SEND_PER_DAY` | 0–500 | `mail_send` saves a draft instead (`draft:daily_send_cap`). |
+| `LIMIT_DRAFTS_PER_DAY` | 0–1000 | Drafting (including `mail_send`'s fallback draft) fails with `daily_cap_reached`. |
+| `LIMIT_MAIL_UPDATES_PER_DAY` | 0–5000 | `mail_update` fails with `daily_cap_reached` (counted per message id); nothing is changed. |
+| `LIMIT_MAIL_TRASH_PER_DAY` | 0–500 | Moves to Trash (by `trash`, or `moveTo` naming Trash) fail with `daily_cap_reached`, reason `daily_trash_cap`; nothing is moved. Also counted in the previous limit. |
+| `LIMIT_CALENDAR_WRITES_PER_DAY` | 0–1000 | Calendar create, update, delete and respond fail with `daily_cap_reached`. |
+| `LIMIT_CONTACT_WRITES_PER_DAY` | 0–1000 | Contact upsert and delete fail with `daily_cap_reached`. |
+| `LIMIT_DELETES_PER_DAY` | 0–100 | `contacts_delete` and `calendar_delete_event` with scope `all` fail with `daily_cap_reached`. These also count toward their family's limit. |
+
+For example, to cap Trash moves at 50 and deletes at 10 a day, add these to `vars` and run `pnpm exec wrangler deploy`:
+
+```jsonc
+"LIMIT_MAIL_TRASH_PER_DAY": "50",
+"LIMIT_DELETES_PER_DAY": "10",
+```
+
+To remove a cap again, delete its line (or set it to `""`) and deploy. Changing a cap always means editing `vars` and deploying. A value of `0` blocks that action entirely (for sends: every message becomes a draft). To stop activity in an emergency without waiting for a deploy, use the soft kill switch.
+
+If the Durable Object that holds the counters fails, an action with a cap set is refused (fails closed). An action with no cap set goes ahead, and the failed count is logged as `event = "quota"` with `decision = "count_failed"`.
+
+**Why this matters.** With no caps set, nothing limits the volume of what a manipulated agent can do in a day, within the other gates. In particular, iCloud empties Trash after about 30 days, so a large Trash move that you do not notice in that time becomes permanent. Consider setting at least `LIMIT_MAIL_TRASH_PER_DAY` and `LIMIT_DELETES_PER_DAY` ([SECURITY.md](SECURITY.md#7-residual-risks)). Without caps, noticing runaway activity is up to you. Check the `account_info` usage figures, the audit trail (also for a flood that pushes older rows out), and Trash in Apple Mail regularly, and set up the log alerts described under [Logs and alerts](#logs-and-alerts).
+
+Because the counters reset at 00:00 UTC, an agent can use a full day's allowance just before midnight UTC and another just after it: in practice, up to twice a configured cap within a short time. This applies only to caps you have set.
+
+### Fixed limits (not configurable)
+
+| Limit | Value |
+|---|---|
+| IMAP logins to iCloud | 20 per minute (then `rate_limited`) |
+| IMAP sessions | `IMAP_MAX_CONNECTIONS` (default 2, max 3); SMTP 1 at a time |
+| Rate limit on `/mcp` | 120 requests per 60 s. Requests **without** a valid-looking token are counted per client address group (IPv4 address or IPv6 /56); requests with your token are counted per grant, after the token is validated, so strangers cannot use up your budget. |
+| Rate limit on everything else (`/token`, `/authorize`, `/setup`, `/owner`, metadata) | 30 requests per 60 s per client address group |
+| Rate-limit answer | 429 with `Retry-After: 60` |
+| One tool call | 120 s time budget |
+| Tool result | 120,000 characters (long text fields are shortened first; `too_large` only if that is not enough) |
+| Request body to `/mcp` | 1 MiB (else 413); JSON-RPC batches refused (400) |
+| Mail search page | 50; `mail_update` ids per call: 50 |
+| Recipients per message | 50 in total (To + Cc + Bcc) |
+| Event query range | 93 days; events per page 200; recurrence expansion 50,000 steps per series |
+| Contacts per page | 100 |
+| Audit rows kept | 30 days, at most 100,000 |
+| Backups kept | 30 days, at most 1,000,000,000 bytes in total; each item at most 1,000,000 characters |
+
+Apple's own sending limits (about 1,000 messages and 500 recipients per day, 20 MB per message) apply whatever the optional send cap is. With no `LIMIT_SEND_PER_DAY` set they are the only daily bound on sending to allowlisted recipients.
+
+---
+
+## Logs and alerts
+
+### Where logs go
+
+Logs go to Cloudflare Workers Logs (enabled in `wrangler.jsonc`). To watch live:
+
+```bash
+pnpm exec wrangler tail
+```
+
+To search past logs, use the Cloudflare dashboard: **Workers & Pages → Observability**, where the Query Builder and the search bar filter on any field of a log line. How long Cloudflare keeps these logs depends on your plan and settings (Cloudflare documents up to 7 days for Workers Logs), which the bridge does not control.
+
+Each log line is one JSON object: `level` (`info`, `warn` or `error`), `event`, and a short list of allowed fields (`cid`, `route`, `method`, `status`, `durMs`, `tool`, `code`, `upstream`, `attempt`, `count`, `decision`, `reason`, `family`, `adjust`, `errName`).
+
+Events: `request`, `auth_reject`, `ip_reject`, `rate_limited`, `kill_switch`, `oauth_error`, `consent`, `passkey`, `setup`, `owner_action`, `tool_call`, `upstream`, `circuit`, `gate`, `quota`, `compat`, `config`, `audit`, `internal_error`.
+
+**Never logged:** request or response objects, headers, URLs with query strings, bodies, tokens, email addresses, subjects, ids of messages, events or contacts, transcripts, error messages and stack traces. Strings are stripped of control and invisible characters and cut to 64 characters. The platform's own invocation logging is off (`invocation_logs: false`).
+
+Known exception, accepted by the design: the OAuth provider library may itself log grant ids, client ids and client-metadata fetch errors in some failure paths. These are identifiers, not secrets. The bridge supplies its own error handler so that token-endpoint error descriptions are not printed.
+
+Check the "no sensitive data in logs" property yourself once ([LIVE-TEST.md](LIVE-TEST.md) item 9.1).
+
+### Nothing alerts you automatically
+
+The bridge sends no email, push message or other alert. The owner page and `account_info` show the current state only when you look. If you want to be told, set it up in Cloudflare yourself. Useful filters on the log fields:
+
+| What it means | Filter |
+|---|---|
+| iCloud login is failing; the breaker opened | `event = "circuit"` and `reason = "opened"` (failures before that: `reason = "auth_failed"`) |
+| A tool failed (any code) | `event = "tool_call"` and `code != "ok"`; for example `code = "upstream_auth_failed"` or `code = "circuit_open"` |
+| A daily cap you set was hit, or counting an uncapped action failed | `event = "quota"` (`reason` names the counter: `send`, `drafts`, `mail-updates`, `mail-trash`, `calendar-writes`, `contact-writes`, `deletes`, `imap-logins`; `decision = "count_failed"` marks a failed count). `imap-logins` is the fixed iCloud login throttle, not an optional cap. |
+| Unusual volume of writes (matters most with no daily caps set) | `event = "tool_call"` and `tool = "mail_update"` (or `calendar_delete_event`, `contacts_delete`, and so on), counted over a period; each call is one line, so compare the count with what you expect |
+| A gate refused or rerouted something | `event = "gate"`; `decision = "refused"` with `reason` `protected_folder` or `duplicate_contact_name`, or `decision = "draft"` / `"stripped"` |
+| Someone is guessing the setup token, or the token is weak | `event = "setup"` with `reason` `bad_token`, `locked`, `locked_global` or `setup_token_weak` |
+| Failed passkey sign-ins or consents | `event = "passkey"` |
+| A connection was approved, denied or refused for not being armed | `event = "consent"` (`decision = "approve"`, `"deny"`, `"rejected"`; `reason = "not_armed"`) |
+| Owner actions (who changed what, and refused forms) | `event = "owner_action"` |
+| Kill switch blocking traffic | `event = "kill_switch"` (`reason` `soft` or `env`) |
+| Rejected tokens or origins | `event = "auth_reject"` |
+| Traffic from outside the IP allowlist | `event = "ip_reject"` (also from internet scanners; mostly noise) |
+| Something broke | `level = "error"`, or `event = "internal_error"` |
+| The daily maintenance did not run cleanly | `event = "internal_error"` and `route = "scheduled"` |
+
+Cloudflare offers several ways to be notified, which change over time; check its current documentation. At the time of writing these include **Monitors** in **Notifications** (alerts from queries over your logs), and **Workers Issues** (grouping of Worker errors, with automations that can notify you). A minimal useful set: an alert on `event = "circuit"` with `reason = "opened"`, one on any `level = "error"`, and one on `event = "gate"` with `decision = "refused"`. With no daily caps set, also consider an alert on the call count of the destructive tools (`mail_update`, `calendar_delete_event`, `contacts_delete`), because nothing else in the bridge reacts to a flood of them.
+
+Maintenance happens automatically: a daily cron (03:17 UTC) purges expired OAuth data, and an hourly Durable Object alarm deletes expired rows (challenges, sessions, single-use markers, leases, quota windows, lockouts, idempotency records after 24 h, caches, and audit rows and backups after 30 days).
+
+---
+
+## Upgrading dependencies safely
+
+Every dependency is pinned to an exact version, and `pnpm-lock.yaml` pins the rest. The configuration test fails if any version in `package.json` uses `^` or `~`. Upgrade deliberately, one change at a time.
+
+1. Work on a branch. Change one dependency to an **exact** version (for example `pnpm add --save-exact <package>@<version>`; `.npmrc` already sets `save-exact`). Never loosen a pin, and never allow build scripts beyond `esbuild` and `workerd`.
+2. Keep the updated `package.json` and `pnpm-lock.yaml` together.
+3. Run, in order:
+
+   ```bash
+   pnpm install --frozen-lockfile
+   pnpm run typecheck
+   pnpm test
+   pnpm run test:e2e
+   pnpm run test:boot                 # startup on the real runtime; nothing else catches startup-time failures
+   pnpm run test:integration          # when mail, calendar or contacts code or their libraries changed (servers must be running)
+   pnpm exec wrangler deploy --dry-run --outdir dist
+   ```
+
+4. If you upgraded `wrangler`, `compatibility_date` must stay **no later than the date of the workerd bundled with that Wrangler** (a test enforces it).
+5. Read the release notes of `@modelcontextprotocol/server`, `@cloudflare/workers-oauth-provider`, `@simplewebauthn/server` and `ical.js` carefully. The design relies on specific behaviour of exactly the pinned versions:
+   - **`@cloudflare/workers-oauth-provider`.** The token guard reads the library's internal grant record, and the consent step checks the library's consent cookie. Two tests pin these internals and fail loudly when they change: "the provider's grant record has the layout the guard relies on" in `test/unit/auth/token-guard.test.ts`, and the consent-cookie assertions (`__Host-oauth-consent-…`) in `test/unit/auth/authorize.test.ts`. If either fails after an upgrade, do not deploy until the guard is adapted.
+   - **`ical.js`.** The recurrence guard (`src/calendar/rrule-safety.ts`) models exactly how version 2.2.1 iterates. After any change to `ical.js`, re-run `pnpm test test/unit/calendar/rrule-safety.test.ts` (its corpus, witness and property tests) and `pnpm test test/review/data-path.review.test.ts`; a newer version may iterate differently, and the guard's bounds would no longer hold.
+   - **`@modelcontextprotocol/server`.** Header handling and result shapes; `pnpm run test:e2e` covers them.
+6. Deploy, then re-run [LIVE-TEST.md](LIVE-TEST.md). At minimum: the endpoints (section 1), the consent flow (sections 2–3), one read and one write per family, and the log check (item 9.1).
+
+---
+
+## Incident response runbook
+
+Use this when you suspect that someone else has used the connector, that a secret or token has leaked, that an agent was manipulated into doing something, or that a device holding your passkey is lost. Do the steps in order; stop and think before skipping any.
+
+1. **Stop the traffic: turn on the kill switch.**
+   - On `/owner`: kill switch **Turn ON**.
+   - If you cannot sign in, or the page does not respond: the **hard** switch (`"BRIDGE_DISABLED": "true"` and `pnpm exec wrangler deploy`, or detach the domain route).
+   - Note the time.
+2. **Invalidate every token: Revoke all grants** on `/owner`. This takes effect immediately.
+3. **Rotate the OAuth client: Rotate OAuth client.** This invalidates the client secret in case it leaked.
+4. **Rotate the Apple app-specific password:** create a new one, `pnpm exec wrangler secret put APPLE_APP_PASSWORD`, then **revoke the old one** at account.apple.com. If you believe your Apple Account itself is at risk, also review its signed-in devices and change its password, which in itself revokes all app-specific passwords; then create a fresh one.
+5. **Review what happened:**
+   - the audit rows on `/owner` (the last 100 are shown; correlate by time and correlation id);
+   - the backups list;
+   - in Apple Mail: **Sent**, **Drafts** and **Trash** (mail you did not write, drafts you did not ask for, messages moved). Recover anything you need from Trash soon: iCloud empties it after about 30 days;
+   - in Calendar and Contacts: new, changed or removed items, and contacts with addresses you do not recognise (the bridge allows *adding* addresses to existing contacts);
+   - the Worker logs (`pnpm exec wrangler tail` or the dashboard), looking for `ip_reject`, `auth_reject`, `oauth_error`, `consent`, `passkey`, `owner_action`, `gate`, `setup`.
+6. **Restore** damaged calendar events and contacts from the backups ([above](#restoring-from-backups)). Mail you must repair by hand from Trash and Drafts.
+7. **If the passkeys may be compromised** (a device lost or stolen, `passkey` or `owner_action` log entries you cannot explain), recover with a new setup token ([Passkey loss recovery](#passkey-loss-recovery)). That replaces all passkeys. Also review your Cloudflare account security: it is the root of trust.
+8. **Close the incident:** fix the cause (remove the malicious email, fix the allowlist, drop a capability family you do not need, remove the risky other tool from the agent's sessions), then turn the kill switch off or set `BRIDGE_DISABLED` back to `"false"`, click **Connect Claude now**, and reconnect with the new client credentials.
+
+If you suspect your Cloudflare account was compromised, the bridge cannot protect itself. Secure that account first (reset credentials, revoke API tokens and sessions, review Workers and DNS changes), then rotate everything above.
+
+---
+
+## Passkey loss recovery
+
+If you cannot sign in because every enrolled passkey is lost, the break-glass path runs through your **Cloudflare account**, the root of trust.
+
+1. Generate a new, strong setup token and store it:
+
+   ```bash
+   openssl rand -base64 36
+   pnpm exec wrangler secret put SETUP_TOKEN
+   ```
+
+   A token different from the one used before reopens enrollment, with a fresh failed-attempt budget.
+2. Open `https://mcp.example.com/setup`, enter the token and click **Create passkey**. Completing it **replaces all existing passkeys, revokes every grant (immediately), ends all owner sessions and disarms** any connection window.
+3. On `/owner`, add a second passkey, then delete the token: `pnpm exec wrangler secret delete SETUP_TOKEN`. (`/setup` keeps showing the same page; that is expected.)
+4. Reconnect: click **Rotate OAuth client** (or **Create OAuth client**), then **Connect Claude now**, and re-add the connector.
+5. If the loss might have been a theft rather than an accident, run the [incident runbook](#incident-response-runbook), including rotating the Apple app-specific password.
+
+---
+
+## Troubleshooting
+
+First check `account_info` (from Claude) and the owner page: they show the capability state, configuration problem codes and whether the circuit is open. Then the logs (`pnpm exec wrangler tail`).
+
+### Connection, routes and the owner pages
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| Every request returns 503, including `/owner` | `PUBLIC_HOSTNAME` missing, invalid or still `REPLACE_ME` (`hostname_invalid`), or the `OAUTH_KV` or `STATE` binding is missing | Fix `wrangler.jsonc`, deploy again. |
+| `/mcp` and `/token` return 503 `temporarily_unavailable`; `/owner` works | The soft kill switch is on, or `BRIDGE_DISABLED` is anything other than absent, empty or `false` | **Turn off** on `/owner`, or set `BRIDGE_DISABLED` to `"false"` and deploy. |
+| Problem `bridge_disabled_invalid` | `BRIDGE_DISABLED` has a value other than `true` or `false` (a typo, `1`, `yes`); the bridge is off | Set it to `"false"` (on) or `"true"` (off). |
+| Everything returns 404 | The request's `Host` is not `PUBLIC_HOSTNAME` (wrong hostname, or a `workers.dev` or preview URL, which are disabled) | Use the configured hostname. |
+| `/.well-known/oauth-protected-resource` returns 404 | Correct: the document is served only at `/.well-known/oauth-protected-resource/mcp` | None. |
+| `/mcp/<anything>` returns 404 | By design | The connector URL must be exactly `https://mcp.example.com/mcp`. |
+| GET or DELETE on `/mcp` returns 405; `OPTIONS` anywhere returns 405 | By design (no CORS, stateless server) | None. |
+| 400 with JSON-RPC error `-32600` on `/mcp` | A batch (several calls in one request) | One call per request. |
+| 403 on `/mcp` or `/token` | The source IP is not in Anthropic's ranges (`ip_reject`), a foreign `Origin` header (`auth_reject`), or your WAF rule | From your own machine this is expected. For Claude: check the logs; if Claude arrives from other ranges (for example IPv6), add them to `IP_ALLOWLIST_EXTRA` and the WAF rule (U-7). An `Origin` is accepted only if absent, your own origin, `https://claude.ai` or `https://claude.com`. |
+| 429 on `/mcp` with `Retry-After: 60` | Your connection made more than 120 requests in 60 s (counted per grant), or anonymous traffic from that address group did | Wait; look for a looping agent. Strangers cannot use up your own connection's budget. |
+| 429 elsewhere | More than 30 requests in 60 s from your address group to the owner, setup, authorize, token or metadata routes | Wait a minute. |
+| 413 | Request body over 1 MiB | Send smaller requests. |
+| 401 `invalid_token` on `/mcp` | Token expired or revoked; after **Revoke all grants**, client rotation or passkey recovery every older connection is refused; after a new approval the previous connection is replaced; or a client mismatch (`OAUTH_CLIENT_MODE` changed) | Claude normally refreshes expired tokens; otherwise [re-authorize](#re-authorizing-claude). |
+| 401 `invalid_client` on `/token` | Wrong client id or secret; client rotated; mode mismatch | Re-add the connector with the current credentials. |
+| 400 `invalid_grant` on `/token` | Authorization code reused or expired (codes are single use; a replay also revokes the grant), or a grant older than the last **Revoke all grants** | Arm and reconnect. |
+| `/authorize` shows "This connection request does not come from the configured Claude client." | The `client_id` is not the active client (a connector left over from before a rotation, or the wrong mode) | Re-add the connector with the current client id and secret. |
+| `/authorize` shows "This authorization request is invalid." or the PKCE message | Wrong redirect URI or `resource`, or the request lacks PKCE S256 | Use the connector URL `https://mcp.example.com/mcp`. If Claude uses a different callback, see `OAUTH_EXTRA_REDIRECT_URI` (and rotate the client after changing it). |
+| The consent page appears although you did not arm | Correct: the page never reveals the arming | Approving without a live arming is refused after your passkey (next row). Click **Deny** if you did not start it. |
+| After approving: "Not approved: this bridge was not armed for a new connection…" (403 `not_armed`) | You did not click **Connect Claude now**, the 10 minutes passed, or the arming was already used | Click **Connect Claude now**, then start again **from Claude** (do not reuse the old page). |
+| "This consent page expired or was already used. Start again from Claude." | The consent page is older than 10 minutes, was used already, or was opened in another browser | Start again from Claude. |
+| Owner page: "Redirect URIs" warning about the configuration differing from the client | `OAUTH_EXTRA_REDIRECT_URI` changed after the client was created | **Rotate OAuth client**, then re-add the connector. |
+| A 409 page "This owner form was already submitted, so nothing was changed this time…" | A reload, the Back button or a double click resubmitted an owner form | Nothing changed. Open the owner page again. After creating or rotating the client, the id and secret you were shown are still current. |
+| Sign-in or consent: "Too many failed attempts from this network." (429 `locked`) | 5 failed passkey attempts in 15 minutes from your address group; setup: 5 failures in 60 minutes | Wait (15 or 60 minutes), or use another network. |
+| Setup: "Setup is paused after too many failed attempts…" (429 `setup_locked`) | 50 failed setup attempts in 60 minutes across all addresses | Wait up to an hour, or set a new `SETUP_TOKEN` (it gets a fresh budget). Check the logs for `setup` events: someone may be guessing. |
+| Setup: "The setup token is wrong." with the right token | The token was already used; no token is set; or the token is weak (problem `setup_token_weak`) | Set a new strong token (`openssl rand -base64 36`). |
+| Problem `setup_token_weak` | `SETUP_TOKEN` is shorter than 32 characters or too repetitive; enrollment is closed | Use a token from `openssl rand -base64 36`, or delete it if you are not enrolling. |
+| Passkey creation fails at once ("The passkey prompt was cancelled or failed.") | The authenticator cannot create a discoverable passkey, or you cancelled | Use a platform authenticator (Touch ID, Face ID, Windows Hello) or a security key that supports resident keys. |
+| Passkeys stop working | `PUBLIC_HOSTNAME` changed (passkeys are bound to it) | Restore the old hostname, or [recover](#passkey-loss-recovery). |
+| An owner action asks you to sign in again, or says "The page is out of date…" | The session expired (10 minutes), or the CSRF or `Origin` check failed | Sign in again; use the page itself. |
+| Duet says the connector needs re-authorization | Refresh token expired (30 days, or 14 days idle), grants revoked, client rotated, or a newer connection replaced this one | [Re-authorize](#re-authorizing-claude). |
+
+### Tool results
+
+| Symptom (error code) | Likely cause | Fix |
+|---|---|---|
+| A tool is missing from the tool list | Its family is off (switch not `"true"`), a prerequisite is missing, or that service group failed to start (`internal_error` with reason `service_unavailable_<group>` in the logs) | Check `account_info` `capabilities` and `health.configProblems`; fix `vars` or secrets, deploy. |
+| `upstream_auth_failed` | App-specific password wrong or revoked; wrong username variable (mail and calendar/contacts use different logins); the Apple Account password was changed | Check the usernames; create a new app-specific password and update the secret. |
+| `circuit_open` | Three consecutive Apple authentication failures | Fix the password, then see [The circuit breaker](#the-circuit-breaker). |
+| `busy` | All IMAP sessions are in use | Retry in a few seconds. Do not raise `IMAP_MAX_CONNECTIONS` above 3 (Apple allows about 5 per account). |
+| `rate_limited` | More than 20 IMAP logins per minute | Retry later. |
+| `upstream_unavailable` | iCloud was briefly unavailable (intermittent 503s on DAV are common and retried automatically); reasons such as `starttls_missing`, `recipient_rejected`, `xml_rejected` | Retry. If it persists, check Apple's system status. |
+| `stale_id` | The mailbox was reorganised since the id was issued | Search again for fresh ids. |
+| `conflict` | The item changed since it was read | Read it again, retry with the new etag. |
+| `gate_refused`, `participants_not_allowlisted` or `organizer_not_allowlisted` | An event involves people outside the allowlist | By design. Edit it in Apple Calendar, or allowlist the addresses (configuration change). |
+| `gate_refused`, `shared_calendar` | The target is a shared, published or subscribed calendar | By design. To allow one calendar, add its id to `CALENDAR_WRITE_SHARED` and deploy. |
+| `gate_refused`, `protected_folder` | `mail_update` tried to move messages **into** Drafts or Sent | By design: only drafts the bridge writes may appear in Drafts. Moving messages out of those folders works. |
+| `gate_refused`, `contact_point_protected` | An update would drop or clear an existing email, phone, URL or address, or change or clear the name, a name part, the nickname or the organization, of a contact the bridge did not create | By design. Add to the lists instead, or make the change in Apple Contacts. |
+| `gate_refused`, `duplicate_contact_name` | A new contact, or a rename, would have the same display name as an existing contact (`ids` lists it) | By design. Update the existing contact instead, or rename in Apple Contacts. |
+| `gate_refused`, `participant_mismatch` | The calendar data the bridge built did not have exactly the intended attendees; nothing was written | Should not occur normally. Report it with the correlation id; it is a safety backstop. |
+| `readonly_calendar` | The server reports the calendar as read-only | Choose another calendar. |
+| `daily_cap_reached` | Only if you set a daily cap (`LIMIT_*_PER_DAY`): it was used up (`limit` gives its value; `0` can also mean the value was invalid, see `limit_*_invalid` below) | Wait for 00:00 UTC, or raise or remove the cap (configuration). |
+| `daily_cap_reached`, reason `daily_trash_cap` | Only if you set `LIMIT_MAIL_TRASH_PER_DAY`: that many messages were already moved to Trash today; nothing was moved | Wait for 00:00 UTC, move them yourself in Apple Mail, or raise or remove the limit. Look at what was trashed today first. |
+| `mail_send` returned `disposition: "draft"` | Expected: a recipient is not allowlisted, the allowlist is empty or invalid, or the send cap you set (`LIMIT_SEND_PER_DAY`) is used | Review and send the draft from Apple Mail (check every recipient, including Bcc), or allowlist the address (configuration). |
+| `too_large`, reason `search_result` | A mailbox search matched an enormous number of messages | Add filters (sender, dates, subject). |
+| `too_large`, reason `backup_too_large` | The item to be overwritten or deleted exceeds 1,000,000 characters and cannot be backed up | Make the change in Apple's apps. |
+| `internal`, reason `backup_failed` | The backup could not be stored: usually the backup store is full (see the storage line on `/owner`) | Wait until older backups expire, or make the change in Apple's apps. |
+| `too_large`, reason `result_too_large` | Even with every text field shortened, the result exceeded 120,000 characters | Lower `limit` or `maxChars`. (`resultTruncated: true` in a successful result means text fields were shortened.) |
+| `unsupported`, reason `search_criteria` | iCloud rejected the search (for example non-ASCII or `text`; unverified, U-6) | Simplify the search. |
+| `unsupported`, reason `move_unavailable` | The IMAP server offers neither MOVE nor UIDPLUS (U-3) | None in the bridge; flagging and reading still work. |
+| `unsupported`, reason `folder_role_missing` | A folder role (Sent, Drafts, Trash …) could not be found | Set `MAILBOX_OVERRIDES`, for example `{"sent":"Sent Messages"}`. |
+| `unsupported`, reason `binary_attachment` | The attachment is not text-like | By design. |
+| `unsupported`, reason `recurrence_unsafe` | A per-instance operation on a recurring event whose rule the bridge cannot expand safely | Edit or delete the whole series (scope `all`), or use Apple Calendar. |
+| A listing has `skipped` and a `note`; an event has `recurrenceUnexpanded: true` | A recurring event's rule cannot be expanded safely, so it is shown once as stored | Check the event in Apple Calendar. If it came from an untrusted invitation, delete it. |
+| `invalid_input` with field `rrule` | The recurrence rule is not allowed, can never occur, or never occurs from that start | Use a simpler rule ([TOOLS.md](TOOLS.md#calendar_create_event)). |
+| `not_found` for a folder | The name is neither a role keyword nor an exact folder name | Use `mail_list_folders`. |
+| `outcome_unknown` after `mail_send` | The connection dropped after the message was transmitted; it may or may not have been delivered. The Sent folder has no copy either way | **Do not resend automatically.** Ask the recipients, or check their replies. |
+| `outcome_unknown` (other writes) | The connection dropped after the request was sent; the write may have happened | **Check first**: read the item or list the time range. Do not blindly retry. |
+| `in_progress` | The same idempotency key is still running | Retry shortly. |
+| `invalid_input` with `field` | A parameter was invalid; the value is never echoed | Fix that field. `calendarId` on create means no default calendar exists; pass one explicitly. |
+| First `contacts_search` is slow or times out | First sync of a large address book (unverified U-16; may approach the 120 s budget above about 10,000 cards) | Retry; record the timings in the live test. |
+| An event shows `shared: true` unexpectedly, or a shared calendar is *not* flagged | Sharing detection depends on properties iCloud reports (U-14) | See [LIVE-TEST.md](LIVE-TEST.md) item 5.1 for the fallback. |
+| Event times are off by hours | `OWNER_TIMEZONE` is wrong, or iCloud mishandles the generated time-zone data (U-4) | Check the variable; see live-test item 5.2. |
+| `sentCopySaved: false` after a send | Saving the Sent copy failed after iCloud accepted the message | The mail was delivered; it is just missing from Sent. |
+
+### Configuration problem codes (`account_info` and `/owner`)
+
+| Code | Meaning | Fix |
+|---|---|---|
+| `hostname_invalid` | `PUBLIC_HOSTNAME` missing, invalid or still `REPLACE_ME`; every request answers 503 | Set a valid lowercase hostname. |
+| `mail_address_invalid` | `MAIL_ADDRESS` missing, invalid or still `REPLACE_ME`; mail off | Set your iCloud Mail address. |
+| `imap_user_invalid` | `IMAP_USERNAME` invalid; mail off | Fix it, or leave it empty. |
+| `dav_user_missing` | `DAV_USERNAME` missing, not an email address, or still `REPLACE_ME`; calendar and contacts off | Set your Apple Account email. |
+| `password_missing` | `APPLE_APP_PASSWORD` not set; all Apple families off | `pnpm exec wrangler secret put APPLE_APP_PASSWORD`. |
+| `timezone_invalid` | `OWNER_TIMEZONE` is not a valid IANA zone; `UTC` is used | Fix it. |
+| `allowlist_invalid` | An allowlist entry is invalid (a typo, or an empty entry from a trailing or doubled comma); the whole allowlist is treated as empty (drafts only) | Fix the entry. |
+| `extra_redirect_invalid` | `OAUTH_EXTRA_REDIRECT_URI` ignored | Use an `https://claude.ai/…` or `https://claude.com/…` URL without query or fragment. |
+| `ip_extra_invalid` | An `IP_ALLOWLIST_EXTRA` entry ignored | Fix the CIDR. |
+| `mailbox_overrides_invalid` | `MAILBOX_OVERRIDES` ignored | Valid JSON, known roles only. |
+| `ratelimit_binding_missing` | `RL_MCP` or `RL_AUTH` missing; that limit is not applied | Restore the `ratelimits` entries. |
+| `setup_token_weak` | `SETUP_TOKEN` too short or too repetitive; enrollment closed | Generate one with `openssl rand -base64 36`, or delete it. |
+| `calendar_write_shared_invalid` | A `CALENDAR_WRITE_SHARED` entry ignored | Use ids exactly as `calendar_list_calendars` returns them. |
+| `bridge_disabled_invalid` | `BRIDGE_DISABLED` has an unrecognised value; the bridge is **off** | Set it to `"false"` or `"true"`. |
+| `limit_send_per_day_invalid`, `limit_drafts_per_day_invalid`, `limit_mail_updates_per_day_invalid`, `limit_mail_trash_per_day_invalid`, `limit_calendar_writes_per_day_invalid`, `limit_contact_writes_per_day_invalid`, `limit_deletes_per_day_invalid` | The matching optional `LIMIT_*_PER_DAY` variable is set to something other than a whole number in its range (a sign, a fraction, text, or a number above the maximum). It is **not** read as "no cap": the cap counts as `0`, so that action is refused (for sends, every message becomes a draft) | Set a whole number in the range, or delete the variable (or set it to `""`) for no cap, then deploy. |

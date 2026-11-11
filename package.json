@@ -1,0 +1,36 @@
+{
+  "name": "icloud-mcp-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.34.9",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:e2e": "vitest run -c vitest.e2e.config.ts",
+    "test:boot": "bash test/e2e/boot-smoke.sh",
+    "test:integration": "vitest run -c vitest.integration.config.ts",
+    "types": "wrangler types --include-env=false",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "@cloudflare/workers-oauth-provider": "1.2.4",
+    "@modelcontextprotocol/server": "2.4.0",
+    "@simplewebauthn/server": "14.1.0",
+    "fast-xml-parser": "5.12.0",
+    "html-to-text": "10.0.1",
+    "ical.js": "2.2.1",
+    "postal-mime": "4.2.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.7.0",
+    "@types/node": "22.20.5",
+    "typescript": "6.0.3",
+    "vitest": "5.1.0",
+    "wrangler": "4.160.0"
+  }
+}

@@ -1,0 +1,181 @@
+# Real-browser check of the owner flows (opt-in, manual)
+
+`owner-flows.mjs` runs the owner-facing pages and their inline WebAuthn script in a real browser. It uses headless
+Chromium with a virtual authenticator (the Chrome DevTools Protocol `WebAuthn` domain) against the Worker running on
+the real runtime (`wrangler dev`: workerd with local KV and Durable Object storage). It is **not** part of `pnpm test`
+and needs no change to `package.json`. Playwright is installed outside the project's dependency tree.
+
+Starting the Worker under `wrangler dev` is itself a check: workerd refuses work that is forbidden in the global scope
+(for example generating random values at module load), which the unit-test runtime tolerates. If the Worker does not
+come up, `start-worker.sh` exits and the log in `/tmp/wrangler.log` shows why.
+
+What it covers, in order (112 checks in the script; it prints each as PASS or FAIL; the numbering below groups them by topic, and the script's own step numbers differ slightly in order):
+
+1. **First-time setup.**
+   - The throwaway `SETUP_TOKEN` is strong (random, 48 characters).
+   - Open `/setup`. Registration options require a **resident key** and user verification. An authenticator that
+     **cannot** create a discoverable credential cannot enroll: the browser refuses, the page says "The passkey prompt
+     was cancelled or failed.", and nothing is stored.
+   - A wrong setup token is refused (403 `invalid_setup_token`). Submit the real token and register a passkey
+     (resident key, user verification on). The run lands signed in on `/owner?notice=enrolled`.
+   - `/setup` then still answers **200 with the same static page** (it never reveals whether enrollment is open), and
+     a setup attempt with the consumed token is answered **exactly like a wrong token** (403, identical body).
+2. **Sign out and back in.** Sign out, then check that `/owner` redirects to the login page. Sign in with the
+   passkey: the sign-in options carry an **empty `allowCredentials`**, so the browser must find the passkey as a
+   discoverable credential. A credential imported **without** discoverability cannot sign in (the page ends on "The
+   passkey prompt was cancelled or failed."); the same passkey as a discoverable credential can.
+3. **Owner page.**
+   - Every owner form carries the CSRF token and a **single-use action token**. Create the OAuth client: the id and
+     secret are shown once. **Reloading that page (form resubmission) shows the 409 "already submitted" page**, no
+     secret, and the client id is unchanged.
+   - Add a second passkey from a second virtual authenticator.
+   - Check the read-only display: capabilities, outbound allowlist, IP allowlist, limits and time zone. The unset
+     daily caps show `no daily cap`, the deletes cap shows `10` (set by `start-worker.sh`), and the IMAP connection
+     limit shows `2`.
+   - Turn the kill switch on: `/token` and `/mcp` answer 503. Turn it off again. **Replaying the earlier "Turn ON"
+     form** (spent action token) answers 409 and changes nothing.
+   - **Connect Claude now**, then **Disarm**: an approval after Disarm is refused.
+4. **OAuth authorization-code flow, acting as Claude's client.**
+   - Read the RFC 9728 and RFC 8414 metadata.
+   - Open `/authorize` with PKCE S256, the exact redirect URI `https://claude.ai/api/mcp/auth_callback` and
+     `resource=https://<host>/mcp`. The browser's navigation to claude.ai is intercepted and never leaves the machine.
+   - The consent page has **no arming information**. Approve with a fresh passkey assertion (empty
+     `allowCredentials` on this page too).
+   - Exchange the code with the client secret that was shown **before** the page was reloaded (`client_secret_basic`).
+   - Call MCP `tools/list` in the 2026-07-28 stateless form and assert that **every DESIGN §7 tool of the mail,
+     calendar and contacts families is listed** (19 tools with all families on). No mail, calendar or contacts tool
+     is called. `account_info` is called, because the design says it reads Durable Object state only and makes no
+     upstream (iCloud) call.
+   - Refresh the token and call `/mcp` again with the new access token.
+5. **Negative checks.**
+   - `/authorize` without arming shows the normal consent page; approving it with the passkey is refused with 403
+     `not_armed` and the "start again from your own Claude" message, no redirect.
+   - Deny redirects with `error=access_denied` and no code.
+   - Arming is single use: a second approval after an approval is refused (403 `not_armed`).
+   - Every page is watched for `securitypolicyviolation` events, uncaught script errors, console errors and warnings,
+     and failed requests. Only the HTTP 4xx console lines of the deliberate negative steps are allowed.
+6. **Revoke all grants** (the "grants not valid before" epoch). The previously working access token is rejected at
+   `/mcp` (401 `invalid_token`) and its refresh token is refused. Then arm, authorize again, and the new token works.
+7. **Re-connecting replaces the grant** (the OAuth library keeps one grant per user, client and resource): the older
+   token is rejected and one grant is listed. **Revoke a single grant** with the row's button: its tokens stop working.
+8. **Reset the circuit breaker.**
+9. **Rotate the OAuth client.** A new id and secret are shown once (the reloaded page is again a 409). The old
+   client id is refused at `/authorize`, the old grant's tokens are rejected, there are no grants left, and a fresh
+   authorization with the new client works.
+10. **Passkeys.** Sign in with the first passkey after the second was added; both show a last-used time. **Delete the
+    second passkey**: only one is left, the one-passkey warning returns and the last passkey has no Delete button; a
+    forged delete of the last passkey is refused by the server (`?notice=passkey-last`). The deleted passkey can no
+    longer sign in ("The passkey check failed. Reload this page to try again."), the remaining one can.
+11. **MCP rate limiting.** A burst of 140 anonymous `POST /mcp` exhausts the anonymous budget (429 with
+    `Retry-After`), while a holder of a valid token is still served (its budget is per grant).
+12. Console, CSP and failed-request checks across every page visited.
+
+The script exits 0 only when every check passes, and writes a JSON report to `$WORK/report.json`.
+
+## How the local run satisfies the Worker and WebAuthn
+
+- The Worker only serves `https://` requests whose host is `PUBLIC_HOSTNAME`. WebAuthn needs a secure context, an
+  RP ID equal to that hostname, and an origin without a port.
+- `start-worker.sh` therefore runs `wrangler dev --local-protocol https --port 443 --local-upstream <host>` with a
+  throwaway CA and leaf certificate that it generates.
+- Chromium maps the hostname to 127.0.0.1 with `--host-resolver-rules`, and every other name to NOTFOUND, so nothing
+  reaches the internet. It accepts the leaf certificate with `--ignore-certificate-errors-spki-list` (an SPKI pin),
+  not with a blanket "ignore all certificate errors". The Node-side client in the script trusts the throwaway CA only.
+- The default test hostname is `mcp.example.com`; override it with `BRIDGE_HOST`. The shipped `wrangler.jsonc` holds
+  `REPLACE_ME` placeholders, which the Worker never sees in this run: the script writes a copy of `wrangler.jsonc` to
+  `$WORK/wrangler.jsonc` (absolute `main`, the route pattern set to the test hostname) and passes it with `--config`.
+- The identity and settings it needs come from the script as well. Secrets and local overrides go into
+  `$WORK/bridge.env`, which is loaded with `wrangler dev --env-file` and lives outside the repository:
+  - a random 48-character alphanumeric `SETUP_TOKEN` (weak tokens are treated as no token by the Worker; the script
+    refuses a draw with fewer than 32 characters or fewer than 12 distinct ones)
+  - a dummy `APPLE_APP_PASSWORD` (no Apple connection is made)
+  - `PUBLIC_HOSTNAME` (the test hostname), `MAIL_ADDRESS=owner@icloud.com`, `DAV_USERNAME=owner@example.com`,
+    `OUTBOUND_ALLOWLIST=owner@icloud.com` and `OWNER_TIMEZONE=Europe/Berlin` (the identity the script's checks expect)
+  - `IP_ALLOWLIST_MODE=enforce` and `IP_ALLOWLIST_EXTRA=127.0.0.1/32`, so the allowlist stays on and only loopback
+    is added (workerd reports `CF-Connecting-IP: 127.0.0.1`)
+  - `LIMIT_DELETES_PER_DAY=10`, the only daily cap set. The daily caps are optional and off by default (an absent or
+    empty `LIMIT_*_PER_DAY` means no cap; `wrangler.jsonc` sets none), so the other daily limits stay unset and show
+    `no daily cap`.
+- Local KV and Durable Object state go to `$WORK/state` (`--persist-to`). Nothing is written into the working tree:
+  because the configuration is a copy in `$WORK`, wrangler's own bundling directory `.wrangler/` lands in `$WORK` too, so
+  removing `$WORK` removes it. (Wrangler also writes its logs outside the tree: under `~/.config/.wrangler/logs/` on
+  Linux and `~/Library/Preferences/.wrangler/logs/` on macOS. Under `sudo` that is root's home, not yours.)
+- `RL_AUTH` allows 30 requests per minute per address group, and the local rate limiter enforces it. The script counts
+  its requests and pauses (about a minute at a time) when needed, so a full run takes about 6–8 minutes. `/mcp` is
+  charged to `RL_MCP` (120 per minute): anonymous requests per address group, authenticated ones per grant.
+
+## Prerequisites
+
+You need Node 22+, `pnpm` (through corepack), `openssl`, the project's dependencies installed (`pnpm install`, not
+repeated here), and permission to listen on port 443. Run it as root in a throwaway container, or grant
+`CAP_NET_BIND_SERVICE`. On macOS, binding 127.0.0.1:443 needs root (a normal user gets `bind(): Permission denied`), so the
+Worker is started with `sudo` (see "Run on macOS" below). Do not bind 0.0.0.0 instead.
+
+Install Playwright and its Chromium headless shell **outside** the repository. In a container with a small root disk,
+mount a tmpfs first (`mount -t tmpfs -o size=1500m tmpfs /tmp/pw`); Chromium needs about 300 MB:
+
+```bash
+mkdir -p /tmp/pw && cd /tmp/pw && echo '{"name":"pw-runner","private":true}' > package.json
+npm install --no-audit --no-fund playwright
+PLAYWRIGHT_BROWSERS_PATH=/tmp/pw/browsers npx playwright install --only-shell chromium
+# On a minimal Debian/Ubuntu also: npx playwright install-deps chromium
+```
+
+## Run
+
+From the repository root, using a fresh `$WORK`. The script expects setup not yet completed, so delete `$WORK/state`
+before every run.
+
+```bash
+export COREPACK_ENABLE_DOWNLOAD_PROMPT=0 CI=1 WRANGLER_SEND_METRICS=false
+export WORK=/tmp/bridge-browser
+rm -rf "$WORK/state"                                 # fresh Worker state (setup open again)
+test/browser/start-worker.sh > /tmp/wrangler.log 2>&1 &   # wait for "Ready on https://127.0.0.1:443"
+# Wait for readiness, but stop (and show the log) if startup fails or the Worker exits:
+until grep -q 'Ready on' /tmp/wrangler.log; do
+  if grep -q -E 'ERROR|Uncaught|Disallowed operation' /tmp/wrangler.log || ! kill -0 $! 2>/dev/null; then
+    cat /tmp/wrangler.log; echo 'Worker failed to start' >&2; break
+  fi
+  sleep 2
+done
+PW_DIR=/tmp/pw PLAYWRIGHT_BROWSERS_PATH=/tmp/pw/browsers node test/browser/owner-flows.mjs
+kill %1; pkill -f '[w]rangler dev'; pkill -f '[w]orkerd'   # stop wrangler dev and workerd
+rm -rf "$WORK"                                       # throwaway CA, secrets, state, config copy, bundle
+```
+
+The script writes nothing into the repository, so there is no `.wrangler/` to delete.
+
+### Run on macOS
+
+Binding 127.0.0.1:443 needs root on macOS, so start the Worker with `sudo`, passing `PATH` so that `node` and `pnpm`
+are found (the work directory then belongs to root):
+
+```bash
+export WORK=/tmp/bridge-browser
+sudo rm -rf "$WORK/state"
+sudo env PATH="$PATH" WORK="$WORK" test/browser/start-worker.sh > /tmp/wrangler.log 2>&1 &
+until grep -q 'Ready on' /tmp/wrangler.log; do
+  if grep -q -E 'ERROR|Uncaught|Disallowed operation' /tmp/wrangler.log; then cat /tmp/wrangler.log; break; fi
+  sleep 2
+done
+# The browser script reads and writes $WORK. Either give it to yourself once the Worker is ready:
+sudo chown -R "$USER" "$WORK"
+PW_DIR=/tmp/pw PLAYWRIGHT_BROWSERS_PATH=/tmp/pw/browsers node test/browser/owner-flows.mjs
+#   ... or run the browser script with sudo as well (sudo env PATH="$PATH" PW_DIR=... PLAYWRIGHT_BROWSERS_PATH=... WORK="$WORK" node ...).
+sudo pkill -f '[w]rangler dev'; sudo pkill -f '[w]orkerd'   # stop wrangler dev and workerd
+sudo rm -rf "$WORK"
+```
+
+`PW_DIR` is the directory where Playwright was installed; the script loads `playwright` from there. The Worker's
+structured log in `/tmp/wrangler.log` shows every request with its correlation id. For example,
+`owner_action … reason: origin` means a refused owner form POST, `reason: stale_form` a refused resubmission.
+
+## Notes
+
+- A weak `SETUP_TOKEN` is not tested by the script (it needs a second Worker start). To try it by hand, start the
+  Worker with a bridge.env whose `SETUP_TOKEN` is short (`short-token-123`) or repetitive (`a1b2c3` × 8): the token is
+  treated as none, `/setup/options` answers 403 `invalid_setup_token` even for that very token, and the Worker log
+  logs a `setup` warning with `reason: setup_token_weak` (only the owner reads the log).
+- `wrangler dev` reloads when files under `src/` change. Avoid editing sources during a run.
+- Chromium headless ends a sign-in ceremony at once when no discoverable credential matches; a desktop browser shows
+  its own "no passkeys" sheet instead, until the owner cancels or the 120 s ceremony timeout ends it.

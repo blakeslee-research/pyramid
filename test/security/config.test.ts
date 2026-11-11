@@ -1,0 +1,300 @@
+// Deployment and supply-chain configuration (DESIGN §4.3, §11, §13; SEC-31, SEC-37, SEC-40, SEC-58; U-10).
+import { describe, expect, it } from 'vitest';
+import { DAILY_CAP_SETTINGS, FAMILIES, parseBridgeDisabled, parseConfig } from '../../src/core/config';
+import type { Env } from '../../src/core/env';
+import { decideRecipients } from '../../src/core/gate';
+
+declare global {
+  interface ImportMeta {
+    glob(pattern: string, options: { query: '?raw'; import: 'default'; eager: true }): Record<string, string>;
+  }
+}
+
+const RAW: Record<string, string> = {
+  ...import.meta.glob('/wrangler.jsonc', { query: '?raw', import: 'default', eager: true }),
+  ...import.meta.glob('/package.json', { query: '?raw', import: 'default', eager: true }),
+  ...import.meta.glob('/tsconfig.json', { query: '?raw', import: 'default', eager: true }),
+  ...import.meta.glob('/pnpm-workspace.yaml', { query: '?raw', import: 'default', eager: true }),
+  ...import.meta.glob('/pnpm-lock.yaml', { query: '?raw', import: 'default', eager: true }),
+  ...import.meta.glob('/.npmrc', { query: '?raw', import: 'default', eager: true }),
+  ...import.meta.glob('/.gitignore', { query: '?raw', import: 'default', eager: true }),
+  ...import.meta.glob('/node_modules/wrangler/package.json', { query: '?raw', import: 'default', eager: true }),
+};
+
+function file(name: string): string {
+  const v = RAW[`/${name}`];
+  if (v === undefined) throw new Error(`could not load ${name}`);
+  return v;
+}
+
+/** Strips // and /* *\/ comments outside JSON strings (JSONC), then parses. */
+function parseJsonc(src: string): unknown {
+  let out = '';
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i]!;
+    if (c === '"') {
+      let j = i + 1;
+      while (j < src.length && src[j] !== '"') j += src[j] === '\\' ? 2 : 1;
+      out += src.slice(i, j + 1);
+      i = j + 1;
+    } else if (c === '/' && src[i + 1] === '/') {
+      while (i < src.length && src[i] !== '\n') i++;
+    } else if (c === '/' && src[i + 1] === '*') {
+      const j = src.indexOf('*/', i + 2);
+      i = j < 0 ? src.length : j + 2;
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return JSON.parse(out);
+}
+
+interface Wrangler {
+  name: string; main: string; compatibility_date: string; compatibility_flags: string[]; workers_dev?: boolean; preview_urls?: boolean;
+  routes?: { pattern: string; custom_domain?: boolean; zone_name?: string }[]; route?: unknown;
+  observability?: { enabled?: boolean; head_sampling_rate?: number; logs?: { enabled?: boolean; invocation_logs?: boolean } };
+  kv_namespaces?: { binding: string; id: string }[]; durable_objects?: { bindings: { name: string; class_name: string }[] };
+  migrations?: { tag: string; new_sqlite_classes?: string[]; new_classes?: string[] }[];
+  ratelimits?: { name: string; namespace_id: string; simple: { limit: number; period: number } }[];
+  triggers?: { crons?: string[] }; vars?: Record<string, unknown>; secrets?: unknown; env?: unknown; limits?: { cpu_ms?: number };
+  [k: string]: unknown;
+}
+
+const wrangler = parseJsonc(file('wrangler.jsonc')) as Wrangler;
+const pkg = JSON.parse(file('package.json')) as {
+  name: string; private?: boolean; packageManager?: string; engines?: Record<string, string>; scripts?: Record<string, string>;
+  dependencies?: Record<string, string>; devDependencies?: Record<string, string>; optionalDependencies?: Record<string, string>;
+  peerDependencies?: Record<string, string>; overrides?: unknown; pnpm?: unknown; resolutions?: unknown;
+};
+
+/** Every var name the Worker reads (§4.1); vars may contain nothing else. */
+const KNOWN_VARS = new Set([
+  'PUBLIC_HOSTNAME', 'MAIL_ADDRESS', 'IMAP_USERNAME', 'DAV_USERNAME', 'OWNER_TIMEZONE', 'OUTBOUND_ALLOWLIST', 'CALENDAR_WRITE_SHARED',
+  'CAP_MAIL_READ', 'CAP_MAIL_WRITE', 'CAP_MAIL_SEND', 'CAP_CALENDAR_READ', 'CAP_CALENDAR_WRITE', 'CAP_CONTACTS_READ', 'CAP_CONTACTS_WRITE',
+  'OAUTH_CLIENT_MODE', 'OAUTH_EXTRA_REDIRECT_URI', 'IP_ALLOWLIST_MODE', 'IP_ALLOWLIST_EXTRA', 'LIMIT_SEND_PER_DAY', 'LIMIT_DRAFTS_PER_DAY',
+  'LIMIT_MAIL_UPDATES_PER_DAY', 'LIMIT_MAIL_TRASH_PER_DAY', 'LIMIT_CALENDAR_WRITES_PER_DAY', 'LIMIT_CONTACT_WRITES_PER_DAY', 'LIMIT_DELETES_PER_DAY', 'IMAP_MAX_CONNECTIONS',
+  'MAILBOX_OVERRIDES', 'BRIDGE_DISABLED',
+]);
+
+describe('wrangler.jsonc (SEC-40, SEC-31, U-10)', () => {
+  it('serves only from the custom domain: workers.dev and preview URLs disabled', () => {
+    expect(wrangler.workers_dev).toBe(false);
+    expect(wrangler.preview_urls).toBe(false);
+    expect(wrangler.route).toBeUndefined();
+    expect(Array.isArray(wrangler.routes) && wrangler.routes.length > 0).toBe(true);
+    for (const r of wrangler.routes!) {
+      expect(r.custom_domain).toBe(true);
+      expect(r.pattern).not.toMatch(/workers\.dev|\*|\//);
+    }
+    expect(JSON.stringify(wrangler)).not.toMatch(/workers\.dev/);
+  });
+
+  it('has no environment overrides that could re-enable anything', () => {
+    expect(wrangler.env).toBeUndefined();
+  });
+
+  it('disables invocation logs (no platform header logging) while keeping our structured logs', () => {
+    expect(wrangler.observability?.logs?.invocation_logs).toBe(false);
+    expect(wrangler.observability?.logs?.enabled).toBe(true);
+    expect(wrangler.observability?.enabled).toBe(true);
+  });
+
+  it('pins a compatibility date no later than the bundled workerd, with the required flags', () => {
+    expect(wrangler.compatibility_date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    let bundled = '2026-11-10';
+    const wpkg = RAW['/node_modules/wrangler/package.json'];
+    if (wpkg !== undefined) {
+      const w = JSON.parse(wpkg) as { version: string; dependencies?: Record<string, string> };
+      expect(w.version).toBe('4.160.0');
+      const m = /^1\.(\d{4})(\d{2})(\d{2})\.\d+$/.exec(w.dependencies?.workerd ?? '');
+      expect(m).not.toBeNull();
+      bundled = `${m![1]}-${m![2]}-${m![3]}`;
+    }
+    expect(wrangler.compatibility_date <= bundled).toBe(true);
+    expect(wrangler.compatibility_flags).toEqual(expect.arrayContaining(['nodejs_compat', 'global_fetch_strictly_public']));
+  });
+
+  it('declares the bindings the Worker needs, and the entry point', () => {
+    expect(wrangler.main).toBe('src/index.ts');
+    expect(wrangler.kv_namespaces?.map((k) => k.binding)).toEqual(['OAUTH_KV']);
+    expect(wrangler.durable_objects?.bindings).toEqual([{ name: 'STATE', class_name: 'BridgeState' }]);
+    expect(wrangler.migrations).toEqual([{ tag: 'v1', new_sqlite_classes: ['BridgeState'] }]);
+    expect(wrangler.ratelimits?.map((r) => [r.name, r.simple.limit, r.simple.period])).toEqual([['RL_MCP', 120, 60], ['RL_AUTH', 30, 60]]);
+    expect(new Set(wrangler.ratelimits?.map((r) => r.namespace_id)).size).toBe(2);
+    expect(wrangler.triggers?.crons).toEqual(['17 3 * * *']);
+  });
+
+  it('puts no secret in vars and lists no secrets.required (secrets come only from `wrangler secret put`)', () => {
+    expect(wrangler.secrets).toBeUndefined();
+    const vars = wrangler.vars ?? {};
+    for (const [k, v] of Object.entries(vars)) {
+      expect(KNOWN_VARS.has(k), `unknown var ${k}`).toBe(true);
+      expect(k).not.toMatch(/PASSWORD|SECRET|TOKEN|PRIVATE|CREDENTIAL|API_?KEY/i);
+      expect(typeof v, k).toBe('string');
+      expect(String(v)).not.toMatch(/[A-Za-z0-9+/_-]{24,}={0,2}$/); // nothing that looks like a key or token
+    }
+    expect(vars).not.toHaveProperty('APPLE_APP_PASSWORD');
+    expect(vars).not.toHaveProperty('SETUP_TOKEN');
+  });
+
+  it('ships fail-safe defaults for the security switches', () => {
+    const vars = wrangler.vars ?? {};
+    expect(vars.BRIDGE_DISABLED).toBe('false');
+    // The kill switch fails closed (SEC-58): the shipped value must be one that keeps the bridge running.
+    expect(parseBridgeDisabled(vars.BRIDGE_DISABLED)).toEqual({ disabled: false, invalid: false });
+    expect(vars.IP_ALLOWLIST_MODE).toBe('enforce');
+    expect(vars.OAUTH_CLIENT_MODE).toBe('own');
+    expect(vars.CALENDAR_WRITE_SHARED).toBe('');
+    expect(vars.OAUTH_EXTRA_REDIRECT_URI).toBe('');
+    expect(vars.IP_ALLOWLIST_EXTRA).toBe('');
+    expect(String(vars.OUTBOUND_ALLOWLIST)).not.toMatch(/\*/);
+  });
+
+  it('ships NO daily action cap (owner decision): no LIMIT_*_PER_DAY var, and every per-day limit parses as null', () => {
+    const vars = wrangler.vars ?? {};
+    for (const k of Object.keys(vars)) expect(k, k).not.toMatch(/^LIMIT_.*_PER_DAY$/);
+    for (const s of Object.values(DAILY_CAP_SETTINGS)) {
+      expect(vars, s.variable).not.toHaveProperty(s.variable);
+      expect(KNOWN_VARS.has(s.variable), s.variable).toBe(true);   // still a recognised optional var
+    }
+    const cfg = parseConfig({ ...vars, RL_MCP: {}, RL_AUTH: {} } as unknown as Env);
+    for (const [k, v] of Object.entries(cfg.limits)) expect(v, k).toBeNull();
+    expect(cfg.problems.filter((p) => p.startsWith('limit_'))).toEqual([]);
+    // The comment that replaced them names every optional variable, so the owner can reinstate a cap.
+    const text = file('wrangler.jsonc');
+    for (const s of Object.values(DAILY_CAP_SETTINGS)) expect(text, s.variable).toContain(s.variable);
+  });
+
+  it('ships an EMPTY outbound allowlist: unedited, every email becomes a draft (nobody is mailed directly)', () => {
+    expect(wrangler.vars?.OUTBOUND_ALLOWLIST).toBe('');
+  });
+
+  it('ships every value the owner must replace as the obvious, non-validating placeholder REPLACE_ME', () => {
+    const vars = wrangler.vars ?? {};
+    expect(vars.PUBLIC_HOSTNAME).toBe('REPLACE_ME');
+    expect(vars.MAIL_ADDRESS).toBe('REPLACE_ME');
+    expect(vars.DAV_USERNAME).toBe('REPLACE_ME');
+    expect(wrangler.routes).toEqual([{ pattern: 'REPLACE_ME', custom_domain: true }]);
+    expect(wrangler.kv_namespaces).toEqual([{ binding: 'OAUTH_KV', id: 'REPLACE_ME' }]);
+    // No real-looking address or hostname anywhere in the shipped configuration.
+    const text = file('wrangler.jsonc').replace(/\/\/[^\n]*/g, '');
+    expect(text).not.toMatch(/@/);
+    expect(text).not.toMatch(/example\.(com|org|net)/);
+  });
+
+  it('ships the seven family switches on, as the design intends (§4.2: owner decision; the gates always apply)', () => {
+    const vars = wrangler.vars ?? {};
+    for (const k of ['CAP_MAIL_READ', 'CAP_MAIL_WRITE', 'CAP_MAIL_SEND', 'CAP_CALENDAR_READ', 'CAP_CALENDAR_WRITE', 'CAP_CONTACTS_READ', 'CAP_CONTACTS_WRITE']) {
+      expect(vars[k], k).toBe('true');
+    }
+  });
+
+  it('the shipped vars, unedited (even with the secrets set), fail closed: no family effective, problems reported, nothing throws', () => {
+    const env = { ...(wrangler.vars ?? {}), APPLE_APP_PASSWORD: 'x', RL_MCP: {}, RL_AUTH: {} } as unknown as Env;
+    const cfg = parseConfig(env);
+    expect(cfg.problems).toEqual(expect.arrayContaining(['hostname_invalid', 'mail_address_invalid', 'dav_user_missing']));
+    for (const f of FAMILIES) expect(cfg.effective[f], f).toBe(false);
+    expect([...cfg.allowlist]).toEqual([]);
+    expect(cfg.limits.mailTrashPerDay).toBeNull();
+  });
+
+  it('an owner who edits only the identity (hostname, address, Apple Account) still mails nobody directly', () => {
+    const env = {
+      ...(wrangler.vars ?? {}), PUBLIC_HOSTNAME: 'mcp.owner.test', MAIL_ADDRESS: 'someone@icloud.com', DAV_USERNAME: 'someone@icloud.com',
+      APPLE_APP_PASSWORD: 'x', RL_MCP: {}, RL_AUTH: {},
+    } as unknown as Env;
+    const cfg = parseConfig(env);
+    expect(cfg.problems).toEqual([]);
+    for (const f of FAMILIES) expect(cfg.effective[f], f).toBe(true);
+    expect([...cfg.allowlist]).toEqual([]);
+    expect(decideRecipients(cfg, ['owner@icloud.com']).decision).toBe('draft');
+    expect(decideRecipients(cfg, ['someone@icloud.com']).decision).toBe('draft');
+  });
+
+  it('keeps local secret files out of git', () => {
+    const gi = file('.gitignore').split('\n').map((l) => l.trim());
+    expect(gi).toEqual(expect.arrayContaining(['.dev.vars', '.env']));
+    expect(gi.some((l) => /^\/?node_modules\/?$/.test(l))).toBe(true);
+  });
+});
+
+describe('package.json and the lockfile (SEC-37)', () => {
+  const EXPECTED: Record<string, string> = {
+    '@modelcontextprotocol/server': '2.4.0', '@cloudflare/workers-oauth-provider': '1.2.4', '@simplewebauthn/server': '14.1.0', 'postal-mime': '4.2.1',
+    'ical.js': '2.2.1', 'fast-xml-parser': '5.12.0', 'html-to-text': '10.0.1', zod: '4.6.7',
+  };
+  const EXPECTED_DEV: Record<string, string> = {
+    wrangler: '4.160.0', vitest: '5.1.0', '@cloudflare/vitest-plugin': '1.7.0', typescript: '6.0.3', '@types/node': '22.20.5',
+  };
+
+  it('pins every dependency exactly (no ^, ~, ranges, tags, URLs, git, file or workspace specs)', () => {
+    for (const group of [pkg.dependencies, pkg.devDependencies, pkg.optionalDependencies, pkg.peerDependencies]) {
+      for (const [name, spec] of Object.entries(group ?? {})) expect(spec, name).toMatch(/^\d+\.\d+\.\d+$/);
+    }
+  });
+
+  it('matches the §13 pins exactly, with no extra dependencies', () => {
+    expect(pkg.dependencies).toEqual(EXPECTED);
+    expect(pkg.devDependencies).toEqual(EXPECTED_DEV);
+    expect(pkg.optionalDependencies).toBeUndefined();
+    expect(pkg.overrides).toBeUndefined();
+    expect(pkg.resolutions).toBeUndefined();
+  });
+
+  it('pins the package manager and Node, and is private', () => {
+    expect(pkg.packageManager).toBe('pnpm@10.34.9');
+    expect(pkg.private).toBe(true);
+    expect(pkg.engines?.node).toBe('>=22');
+  });
+
+  it('has no install-time lifecycle scripts and the documented scripts', () => {
+    for (const k of ['preinstall', 'install', 'postinstall', 'prepare', 'prepublish', 'preprepare', 'postprepare']) expect(pkg.scripts?.[k], k).toBeUndefined();
+    expect(pkg.scripts).toMatchObject({
+      typecheck: 'tsc --noEmit', test: 'vitest run', 'test:e2e': 'vitest run -c vitest.e2e.config.ts',
+      'test:integration': 'vitest run -c vitest.integration.config.ts', types: 'wrangler types --include-env=false', deploy: 'wrangler deploy',
+    });
+  });
+
+  it('.npmrc saves exact versions', () => {
+    expect(file('.npmrc').split('\n').map((l) => l.trim())).toContain('save-exact=true');
+  });
+
+  it('allows build scripts only for esbuild and workerd', () => {
+    const ws = file('pnpm-workspace.yaml');
+    const lines = ws.split('\n');
+    const start = lines.findIndex((l) => /^onlyBuiltDependencies:\s*$/.test(l));
+    expect(start).toBeGreaterThanOrEqual(0);
+    const list: string[] = [];
+    for (const l of lines.slice(start + 1)) {
+      const m = /^\s+-\s+(\S+)\s*$/.exec(l);
+      if (m === null) break;
+      list.push(m[1]!);
+    }
+    expect(list.sort()).toEqual(['esbuild', 'workerd']);
+    expect(ws).not.toMatch(/dangerouslyAllowAllBuilds|neverBuiltDependencies|ignoredBuiltDependencies:\s*\[\s*\]/);
+  });
+
+  it('the committed lockfile resolves every direct dependency to exactly its pinned version', () => {
+    const lock = file('pnpm-lock.yaml');
+    expect(lock).toMatch(/^lockfileVersion: '?\d+(\.\d+)?'?/m);
+    const importer = /\nimporters:\s*\n\s+\.:\s*\n([\s\S]*?)\n(?:packages|snapshots):/.exec(lock)?.[1] ?? '';
+    expect(importer).not.toBe('');
+    for (const [name, version] of Object.entries({ ...EXPECTED, ...EXPECTED_DEV })) {
+      const esc = name.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+      const m = new RegExp(`\\n\\s+'?${esc}'?:\\s*\\n\\s+specifier: '?([^'\\n]+)'?\\s*\\n\\s+version: '?([^'\\n(]+)`).exec(importer);
+      expect(m, name).not.toBeNull();
+      expect(m![1], `${name} specifier`).toBe(version);
+      expect(m![2], `${name} resolved`).toBe(version);
+    }
+  });
+});
+
+describe('tsconfig.json (§5.1)', () => {
+  it('is strict with noUncheckedIndexedAccess', () => {
+    const ts = parseJsonc(file('tsconfig.json')) as { compilerOptions: Record<string, unknown> };
+    expect(ts.compilerOptions.strict).toBe(true);
+    expect(ts.compilerOptions.noUncheckedIndexedAccess).toBe(true);
+  });
+});

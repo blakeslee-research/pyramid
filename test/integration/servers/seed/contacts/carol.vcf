@@ -1,0 +1,8 @@
+BEGIN:VCARD
+VERSION:3.0
+PRODID:-//icloud-mcp-bridge//itest seed//EN
+N:Plain;Carol;;;
+FN:Carol Plain
+EMAIL;type=INTERNET:carol@example.org
+UID:seed-carol@itest
+END:VCARD

@@ -1,0 +1,471 @@
+# Deployment guide
+
+This guide takes you from nothing to a working connector, in order. Follow it top to bottom the first time. Every place where a mistake would **weaken security** is marked with ⚠️.
+
+Placeholders used throughout. Replace them with your own values:
+
+| Placeholder | Meaning |
+|---|---|
+| `mcp.example.com` | your bridge hostname |
+| `you@icloud.com` | your iCloud Mail address |
+| `you@example.com` | the email address you sign in to your Apple Account with (it may be a non-iCloud address) |
+| `REPLACE_ME` | the literal placeholder in the shipped `wrangler.jsonc`; every one must be replaced |
+
+Commands use `pnpm exec wrangler …` because Wrangler is a project dependency. Project scripts are run as `pnpm run <script>`; do not write `pnpm deploy`, which is a different, built-in pnpm command.
+
+> ⚠️ **Before you start: the agent-exfiltration warning.** Any other internet-capable tool or connector that is active in the same agent session as this bridge can carry data read through the bridge out of your control. The bridge cannot prevent that. Read [SECURITY.md](SECURITY.md) and decide in step 4 which read capabilities you actually want.
+
+Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · Security checklist
+
+---
+
+## 1. Prerequisites
+
+| Item | Notes |
+|---|---|
+| Cloudflare account on the **Workers Paid** plan | Required by the design. |
+| A domain whose DNS zone is **on Cloudflare** | The bridge runs on a custom domain such as `mcp.example.com`. `workers.dev` and preview URLs are disabled on purpose. |
+| Node.js **22 or 24 LTS** | These include corepack (on macOS, for example, `brew install node@22`, or use the official installer). `package.json` sets `engines.node` to `>=22`, and `.npmrc` sets `engine-strict`. Node 25 and newer no longer ship corepack (and Homebrew's default `node` formula is that new): install it first with `npm install -g corepack`. |
+| **pnpm 10.34.9** | Pinned in the `packageManager` field. Enable it with `corepack enable` (see the Node.js row if `corepack` is not found). |
+| `openssl`, `bash`, `curl` | To generate the setup token, and for the boot check in step 7. |
+| An **Apple Account with two-factor authentication** | Needed to create an app-specific password. |
+| **iCloud Mail turned on** | See below. Without an `@icloud.com` address the mail tools cannot work. |
+| A **Claude plan with custom connectors** | The connector is added on your Claude account; Claude Duet uses the connectors on your account. |
+| Two passkey authenticators | Each must create **discoverable** passkeys (also called resident keys) with **user verification** (biometric or PIN): for example Touch ID or Face ID with iCloud Keychain, Windows Hello, Android, or a FIDO2 security key with a PIN. Some older security keys cannot store discoverable passkeys; they cannot be enrolled. |
+
+### Your iCloud addresses
+
+The bridge needs two addresses from you. They may be the same.
+
+1. **Your iCloud Mail address (`you@icloud.com`).** iCloud Mail must be turned on for your Apple Account. If it is not, turn it on from an Apple device: on iPhone or iPad, **Settings → [your name] → iCloud → iCloud Mail**; on a Mac, **System Settings → [your name] → iCloud → iCloud Mail**. Turning it on for the first time asks you to choose an `@icloud.com` address. To see the address you already have, look in the same place, or sign in at `https://www.icloud.com/mail` and open the Mail settings. (Apple's menus change between versions; look for "iCloud Mail".) An older account may use `@me.com` or `@mac.com`; those work too.
+2. **Your Apple Account email (`you@example.com`).** This is the address you type when you sign in to Apple, at `https://account.apple.com` for example. It may be a Gmail or other non-Apple address, or it may be your `@icloud.com` address. If your Apple Account signs in with a phone number rather than an email, use your `@icloud.com` address here and check it in the live test (item 4.0b); this case is unverified.
+
+## 2. Get the code, install dependencies and log in to Cloudflare
+
+You have this repository as a working directory. It contains one initial commit, and the build process left the rest of the tree uncommitted; nothing here assumes a published copy. Before you change anything, consider committing the tree to a private repository of your own so that you can see your configuration changes. Then, in the repository directory:
+
+```bash
+corepack enable
+pnpm install --frozen-lockfile
+```
+
+⚠️ Always install with `--frozen-lockfile`. All dependencies are pinned to exact versions and `pnpm-lock.yaml` pins everything else; this is a supply-chain control (SEC-37). Build scripts are allowed only for `esbuild` and `workerd` (`pnpm-workspace.yaml`). Do not loosen the pins or add other build-script exceptions.
+
+Check the code before you touch any configuration:
+
+```bash
+pnpm run typecheck && pnpm test && pnpm run test:e2e
+```
+
+Then log in to Cloudflare. This needs the dependencies installed above, because Wrangler is one of them:
+
+```bash
+pnpm exec wrangler login
+```
+
+## 3. Create the Cloudflare resources and bindings
+
+The Worker uses these bindings; two need action from you.
+
+| Binding | What it is | Action |
+|---|---|---|
+| `OAUTH_KV` | KV namespace for the OAuth provider's storage | **Create it** (below). The binding name must be exactly `OAUTH_KV`. |
+| `STATE` | Durable Object `BridgeState` (SQLite) | Nothing to create. Migration `v1` in `wrangler.jsonc` creates it on the first deploy. Do not rename the class or edit the migration tag. |
+| `RL_MCP`, `RL_AUTH` | Rate-limit bindings: `/mcp` 120 requests per 60 s per budget; everything else 30 per 60 s per client address group | **Check that the `namespace_id`s are unique** in your account (below). |
+
+Create the KV namespace:
+
+```bash
+pnpm exec wrangler kv namespace create OAUTH_KV
+```
+
+Wrangler prints an `id`. Put it in `wrangler.jsonc` in place of `REPLACE_ME`:
+
+```jsonc
+"kv_namespaces": [{ "binding": "OAUTH_KV", "id": "<the id Wrangler printed>" }],
+```
+
+Rate-limit namespace ids must be unique within your Cloudflare account. The shipped file uses `"41001"` and `"41002"`. If other Workers on this account already use rate-limit bindings with these ids, pick different numbers:
+
+```jsonc
+"ratelimits": [
+  { "name": "RL_MCP",  "namespace_id": "41001", "simple": { "limit": 120, "period": 60 } },
+  { "name": "RL_AUTH", "namespace_id": "41002", "simple": { "limit": 30,  "period": 60 } }
+],
+```
+
+⚠️ If a rate-limit binding is missing, the bridge keeps working without that limit and reports the configuration problem `ratelimit_binding_missing` (in `account_info` and on the owner page). Do not ignore it.
+
+## 4. Choose capabilities and the allowlist
+
+Decide this **before the first deploy**. The values go into `wrangler.jsonc` in step 5. Later they can only be changed by editing the file and deploying again; no tool and no owner page can change them. That is deliberate: an injected agent must not be able to widen its own permissions.
+
+### Capability switches
+
+There is one switch per capability family. A switch is on only when its value is exactly the string `"true"`. Anything else, including a missing or misspelled variable, means **off**. Tools of an off family are not listed to the agent at all.
+
+| Variable | Enables | Tools |
+|---|---|---|
+| `CAP_MAIL_READ` | reading mail | `mail_list_folders`, `mail_search`, `mail_get`, `mail_get_attachment` |
+| `CAP_MAIL_WRITE` | flagging, moving, moving to Trash, drafting | `mail_update`, `mail_draft` |
+| `CAP_MAIL_SEND` | sending mail (allowlisted recipients only; others become drafts) | `mail_send` |
+| `CAP_CALENDAR_READ` | reading calendars | `calendar_list_calendars`, `calendar_list_events`, `calendar_get_event` |
+| `CAP_CALENDAR_WRITE` | creating, changing, deleting, responding | `calendar_create_event`, `calendar_update_event`, `calendar_delete_event`, `calendar_respond` |
+| `CAP_CONTACTS_READ` | reading contacts | `contacts_search`, `contacts_get` |
+| `CAP_CONTACTS_WRITE` | creating, changing, deleting | `contacts_upsert`, `contacts_delete` |
+
+`account_info` is always available. A write family does not need its read switch. `mail_send` saves its fallback drafts itself, so it does not need `CAP_MAIL_WRITE`. A family also needs its prerequisites, otherwise it stays off: a valid `MAIL_ADDRESS` and `APPLE_APP_PASSWORD` for mail; a valid `DAV_USERNAME` and `APPLE_APP_PASSWORD` for calendar and contacts.
+
+The shipped file turns all seven on. That is a convenience default, not a recommendation: **turn on only what you will use.** Every enabled read family is something a manipulated agent can read and, through another tool, leak (see the warning at the top). Every enabled write family is something it can change within the gates described in [SECURITY.md](SECURITY.md), and with no daily cap on how much unless you set one (below).
+
+### The recipient allowlist
+
+`OUTBOUND_ALLOWLIST` is a comma-separated list of exact email addresses (case-insensitive). The rules:
+
+- `mail_send` delivers directly only if **every** To, Cc and Bcc address is on the list. Otherwise the message is saved as a draft for you to review and send from Apple Mail.
+- Calendar invitations follow the same list: attendees are written only if all of them are allowlisted; otherwise the event is created without attendees.
+- **The shipped value is empty (`""`), which means nobody**: every email the agent writes becomes a draft. Add addresses only for recipients the agent may email directly.
+- If the variable is removed entirely, the list is just your `MAIL_ADDRESS`.
+- One invalid entry makes the **whole** list empty (drafts only) and reports `allowlist_invalid`. This includes an empty entry, so a **trailing comma** (`"a@example.org,"`) or a doubled comma invalidates the list. Spaces around entries are fine.
+- Exact addresses only: no wildcards, no domains. The list is never derived from your contacts, and no tool can edit it.
+
+⚠️ Add only addresses you control or fully trust, and whose mailbox cannot automatically forward or publish mail elsewhere. An allowlisted address is, by definition, somewhere a manipulated agent may send your data. Do not add mailing lists, shared inboxes or addresses with auto-forwarding rules.
+
+### Shared calendars
+
+Leave `CALENDAR_WRITE_SHARED` empty unless you need it. Writes to shared, published or subscribed calendars are refused by default (a write there can notify other people). To allow one, add its calendar id exactly as `calendar_list_calendars` returns it. You learn the id only after the first connection, so the normal path is: deploy with it empty, connect, list calendars, then add the id and deploy again.
+
+### Daily limits (optional; none are set)
+
+**The shipped configuration sets no daily caps on what the agent may do**, because the owner chose that. The bridge then does not bound how many messages, events or contacts a manipulated agent can send, draft, change, move to Trash or delete in a day. The other gates still apply: only allowlisted recipients get mail directly, mail is never permanently deleted by the bridge, and overwritten or deleted events and contacts are backed up first. See [SECURITY.md](SECURITY.md#7-residual-risks) for what is and is not bounded.
+
+Each cap is an optional variable (the table in step 5 lists all seven):
+
+- absent or `""`: no cap (usage is still counted and shown in `account_info`);
+- a whole number in the variable's range: that many per UTC day;
+- anything else (a sign, a fraction, text, a number above the range): a configuration problem (`limit_..._per_day_invalid`) is reported, and that action is refused until you fix it.
+
+You can set any of them now or later. If you want a bound on the damage a manipulated agent could do in one day, consider at least `LIMIT_MAIL_TRASH_PER_DAY` (iCloud empties Trash after about 30 days, so mail moved there and not noticed becomes permanent) and `LIMIT_DELETES_PER_DAY`. To set them, add the lines to `vars` in step 5:
+
+```jsonc
+"LIMIT_MAIL_TRASH_PER_DAY": "50",
+"LIMIT_DELETES_PER_DAY": "10",
+```
+
+## 5. Configure `wrangler.jsonc`
+
+Open `wrangler.jsonc` and change the things below; leave everything else as shipped.
+
+⚠️ **Replace every `REPLACE_ME`.** There are five: the route pattern, the KV namespace id (step 3), `PUBLIC_HOSTNAME`, `MAIL_ADDRESS` and `DAV_USERNAME`. Each one fails closed if left in place: `PUBLIC_HOSTNAME` makes every request answer 503, `MAIL_ADDRESS` turns the mail families off (`mail_address_invalid`), and `DAV_USERNAME` turns calendar and contacts off (`dav_user_missing`). The file's comment says Wrangler refuses to deploy with the placeholder route or KV id; that has not been verified with a real deploy.
+
+**Route and domain.** Set the custom-domain route to your hostname:
+
+```jsonc
+"routes": [{ "pattern": "mcp.example.com", "custom_domain": true }],
+```
+
+**Keep these exactly as they are** ⚠️:
+
+```jsonc
+"workers_dev": false,
+"preview_urls": false,
+```
+
+Each extra public URL for the Worker would be another way into the bridge that bypasses your custom domain, the Host pin and the optional firewall rule. Do not enable either.
+
+Also leave `compatibility_date`, `compatibility_flags`, `limits`, `observability` (including `"invocation_logs": false`, which stops the platform from logging request headers), `durable_objects`, `migrations` and `triggers` as shipped. The daily cron (`17 3 * * *`) runs the maintenance purge.
+
+**Variables.** The `vars` block as shipped, with the placeholders filled in for this example:
+
+```jsonc
+"vars": {
+  "PUBLIC_HOSTNAME": "mcp.example.com",
+  "MAIL_ADDRESS": "you@icloud.com",
+  "IMAP_USERNAME": "",
+  "DAV_USERNAME": "you@example.com",
+  "OWNER_TIMEZONE": "America/Los_Angeles",
+  "OUTBOUND_ALLOWLIST": "",
+  "CAP_MAIL_READ": "true",
+  "CAP_MAIL_WRITE": "true",
+  "CAP_MAIL_SEND": "true",
+  "CAP_CALENDAR_READ": "true",
+  "CAP_CALENDAR_WRITE": "true",
+  "CAP_CONTACTS_READ": "true",
+  "CAP_CONTACTS_WRITE": "true",
+  "CALENDAR_WRITE_SHARED": "",
+  "OAUTH_CLIENT_MODE": "own",
+  "OAUTH_EXTRA_REDIRECT_URI": "",
+  "IP_ALLOWLIST_MODE": "enforce",
+  "IP_ALLOWLIST_EXTRA": "",
+  "IMAP_MAX_CONNECTIONS": "2",
+  "MAILBOX_OVERRIDES": "",
+  "BRIDGE_DISABLED": "false"
+}
+```
+
+Set `OWNER_TIMEZONE` to your own zone, the `CAP_*` values according to step 4, and `OUTBOUND_ALLOWLIST` if you want any direct sends. The file sets no `LIMIT_*_PER_DAY` variables: the daily caps are optional and off (step 4, "Daily limits"; the table below lists them).
+
+An empty string counts as "not set" for every variable except `OUTBOUND_ALLOWLIST`, where an empty value means "nobody". Every configuration problem is reported as a code, never the value, in `account_info` and on the owner page.
+
+### The variables
+
+| Variable | Default | What to put in it |
+|---|---|---|
+| `PUBLIC_HOSTNAME` | required | Your bridge hostname, **lowercase**, no scheme, no path: `mcp.example.com`. It must equal the route pattern. The connector URL becomes `https://<hostname>/mcp`. The hostname is also the passkeys' **relying-party ID**, so passkeys are bound to it. Missing or invalid → every request returns 503 (`hostname_invalid`). Requests whose `Host` differs get 404. ⚠️ Do not change it after enrolling passkeys; they would stop working and you would have to recover ([OPERATIONS.md](OPERATIONS.md#passkey-loss-recovery)). |
+| `MAIL_ADDRESS` | none | Your iCloud Mail address (`you@icloud.com`). Used as the From address, the SMTP login, the default IMAP login, and to recognise you in invitations. Missing or invalid → mail families off (`mail_address_invalid`). |
+| `IMAP_USERNAME` | `MAIL_ADDRESS` | The IMAP login. Leave it empty to use the full address. If IMAP login fails with the full address, set it to the **part before the @** (`you`). Unverified which form iCloud needs; see [LIVE-TEST.md](LIVE-TEST.md) item 4.0a. Invalid → mail families off (`imap_user_invalid`). |
+| `DAV_USERNAME` | none | Your **Apple Account email** (`you@example.com`), for CalDAV and CardDAV. It must be an email address. Missing or invalid → calendar and contacts off (`dav_user_missing`). |
+| `OWNER_TIMEZONE` | `UTC` | An IANA time zone (`Europe/Berlin`, `America/New_York`) used for times given without a zone. An invalid name falls back to `UTC` and reports `timezone_invalid`. |
+| `OUTBOUND_ALLOWLIST` | shipped `""` (nobody); if removed, `MAIL_ADDRESS` | See step 4. |
+| `CAP_MAIL_READ`, `CAP_MAIL_WRITE`, `CAP_MAIL_SEND`, `CAP_CALENDAR_READ`, `CAP_CALENDAR_WRITE`, `CAP_CONTACTS_READ`, `CAP_CONTACTS_WRITE` | off | `"true"` or off. See step 4. |
+| `CALENDAR_WRITE_SHARED` | empty | Comma-separated calendar ids of shared or published calendars that may be written. Entries that do not look like a calendar id are ignored (`calendar_write_shared_invalid`). |
+| `OAUTH_CLIENT_MODE` | `own` | `own` = one pre-registered confidential client with an id and secret (recommended). `cimd` = fallback if Claude does not let you enter your own OAuth client (step 12). Unknown value → `own`. |
+| `OAUTH_EXTRA_REDIRECT_URI` | none | A third exact OAuth callback URI, only if the live test shows Claude using one other than the two registered by default (`https://claude.ai/api/mcp/auth_callback`, `https://claude.com/api/mcp/auth_callback`). It must start with `https://claude.ai/` or `https://claude.com/` and have no query or fragment; otherwise it is ignored (`extra_redirect_invalid`). ⚠️ A client keeps the callback URIs it was created with, so after changing this you must **rotate the OAuth client** and re-add the connector with the new id and secret. The owner page warns you while the two differ. |
+| `IP_ALLOWLIST_MODE` | `enforce` | The in-Worker allowlist of Anthropic IP ranges on `/mcp` and `/token`. Anything other than exactly `"off"` enforces. ⚠️ Leave it on `enforce`. |
+| `IP_ALLOWLIST_EXTRA` | none | Extra IPv4 or IPv6 CIDRs added to the built-in `160.79.104.0/21` and `153.61.208.0/20`. Invalid entries are ignored (`ip_extra_invalid`). Needed only if Claude connects from other ranges (step 9). |
+| `LIMIT_SEND_PER_DAY` | none (optional, 0–500) | Optional cap on direct sends per UTC day; beyond it, mail becomes a draft. |
+| `LIMIT_DRAFTS_PER_DAY` | none (optional, 0–1000) | Optional cap on drafts per UTC day, including the drafts `mail_send` saves instead of sending. |
+| `LIMIT_MAIL_UPDATES_PER_DAY` | none (optional, 0–5000) | Optional cap on messages changed by `mail_update` per UTC day. |
+| `LIMIT_MAIL_TRASH_PER_DAY` | none (optional, 0–500) | Optional cap on messages moved to Trash per UTC day (also counted in the previous limit). iCloud empties Trash after about 30 days, so this is the cap that bounds how much mail an agent can make permanently disappear. |
+| `LIMIT_CALENDAR_WRITES_PER_DAY` | none (optional, 0–1000) | Optional cap on calendar creates, updates, deletes and responses. |
+| `LIMIT_CONTACT_WRITES_PER_DAY` | none (optional, 0–1000) | Optional cap on contact upserts and deletes. |
+| `LIMIT_DELETES_PER_DAY` | none (optional, 0–100) | Optional cap on `contacts_delete` plus `calendar_delete_event` with scope `all` (these also count toward their family's limit). |
+| `IMAP_MAX_CONNECTIONS` | 2 (1–3) | Concurrent IMAP sessions. Apple allows only about five per account. |
+| `MAILBOX_OVERRIDES` | none | JSON mapping roles to exact folder names, only if folders are not recognised: `{"sent":"Sent Messages","trash":"Deleted Messages"}`. Roles: `inbox`, `sent`, `drafts`, `trash`, `junk`, `archive`. Invalid JSON or an unknown role → the whole value is ignored (`mailbox_overrides_invalid`). |
+| `BRIDGE_DISABLED` | `false` | The hard kill switch ([OPERATIONS.md](OPERATIONS.md#kill-switches)). The bridge serves the agent only when this is absent, empty or `false` (any case). `"true"` disables it. ⚠️ **Any other value** (`"1"`, `"yes"`, a typo) **also disables it** and reports `bridge_disabled_invalid`. Keep `"false"` for normal operation. |
+
+The `LIMIT_*_PER_DAY` variables are all optional. Absent, `""` or only spaces means **no cap**. A whole number of digits (no sign, fraction or exponent) from 0 up to the maximum shown is the cap (`0` = none allowed). Anything else, including a number above the maximum, fails closed: the cap counts as `0` (that action is refused; for sends, every message becomes a draft) and the configuration problem `limit_<name>_per_day_invalid` (for example `limit_mail_trash_per_day_invalid`) is shown in `account_info` and on the owner page. Usage is counted and shown whether or not a cap is set. Caps are changed only by editing `wrangler.jsonc` and deploying. `IMAP_MAX_CONNECTIONS` is different: a value that is not a whole number falls back to the default, and out-of-range values are clamped.
+
+### The two iCloud usernames
+
+iCloud uses **different login names for different protocols**, and the bridge has a variable for each:
+
+| Protocol | Variable | What goes in it |
+|---|---|---|
+| Mail, reading (IMAP) | `IMAP_USERNAME` | Empty (= your full iCloud Mail address), or the part before the @ if the full address is refused. |
+| Mail, sending (SMTP) | `MAIL_ADDRESS` | Your full iCloud Mail address (`you@icloud.com`). |
+| Calendar and contacts (CalDAV, CardDAV) | `DAV_USERNAME` | Your **Apple Account email** (`you@example.com`), the address you sign in to Apple with. |
+
+The same app-specific password is used for all three. If your Apple Account email *is* your iCloud address, `MAIL_ADDRESS` and `DAV_USERNAME` are the same. If mail works but calendar and contacts return `upstream_auth_failed` (or the other way round), a wrong username variable is the first thing to check.
+
+The `@me.com` and `@mac.com` forms of an `@icloud.com` address are recognised as you automatically (for invitations); there is no variable for other aliases.
+
+### Do not put secrets here
+
+⚠️ Everything under `vars` is plain text in the file and visible in the Cloudflare dashboard. **Never** put `APPLE_APP_PASSWORD` or `SETUP_TOKEN` in `wrangler.jsonc`, in a `.env` or `.dev.vars` file, or on a command line. They go in only through `wrangler secret put` (next step).
+
+## 6. Secrets
+
+There are two secrets. You type both into **your own terminal**. ⚠️ Never paste either into a chat, an issue, a commit, or any session with an AI agent, including an AI coding assistant that is helping you deploy. The whole premise of this project is that no agent ever holds your iCloud credentials. If a secret ends up somewhere it should not, treat it as compromised: revoke the app-specific password at `account.apple.com` and create a new one, or generate a new setup token.
+
+### 6.1 The Apple app-specific password
+
+An app-specific password lets one application use your mail, calendar and contacts without your Apple Account password, and it can be revoked on its own.
+
+1. Sign in at `https://account.apple.com` with your Apple Account. Two-factor authentication must be on.
+2. Open **Sign-In and Security** → **App-Specific Passwords** and choose to generate a new one. (Apple renames these menus from time to time; look for "app-specific passwords".)
+3. Give it a name you will recognise, such as `icloud-mcp-bridge`, so you can revoke exactly this one later.
+4. Apple shows the password once, in the form `xxxx-xxxx-xxxx-xxxx`. Keep that window open until step 5, and also store the password in your password manager.
+5. Store it as a Worker secret:
+
+   ```bash
+   pnpm exec wrangler secret put APPLE_APP_PASSWORD
+   ```
+
+   Paste the password at the prompt and press Enter.
+
+Enter the password exactly as Apple shows it, with the hyphens. Whether iCloud also needs it without hyphens has not been verified. If the first call fails with `upstream_auth_failed` and the usernames are right, store it again without hyphens (see [LIVE-TEST.md](LIVE-TEST.md) item 4.0a, and do not retry more than twice: three failures in a row pause iCloud access until you fix the password).
+
+Without this secret, all Apple families are off (`password_missing`).
+
+> **Important:** if you ever change your Apple Account password, Apple revokes **all** app-specific passwords at once. The bridge then stops working until you create a new one and update the secret (see [OPERATIONS.md](OPERATIONS.md#when-the-apple-account-password-changes)).
+
+### 6.2 The setup token
+
+The setup token authorizes the one-time passkey enrollment. The bridge accepts only a **strong** token: at least 32 characters, at least 6 different characters, no single character filling half of it, not a repetition of a shorter block, and not mostly a run like `abcd…` or `1234…`. A weak token is treated as **no token** (enrollment stays closed) and is reported as `setup_token_weak`. Generate one at random:
+
+```bash
+openssl rand -base64 36
+pnpm exec wrangler secret put SETUP_TOKEN
+```
+
+Paste the printed value (48 characters) at the prompt. (`openssl rand -hex 24` works too.) Keep the value in your password manager until you finish step 10; you will type it into the setup page.
+
+If Wrangler says the Worker does not exist yet and offers to create it, accept: that is how the secret is attached before the first deploy. Deploying first and setting the secrets afterwards is also safe, because everything fails closed until the secrets exist.
+
+## 7. Check and deploy
+
+First check that the Worker starts on the real Workers runtime. This is the only check that catches startup-time failures, which the other tests cannot see:
+
+```bash
+pnpm run test:boot
+```
+
+It starts the Worker locally with `wrangler dev`, using a temporary copy of the configuration with test values, makes a few requests with `curl`, and stops it again. It needs no connection to iCloud. Optionally, also check that the bundle builds with your configuration:
+
+```bash
+pnpm exec wrangler deploy --dry-run --outdir dist
+```
+
+The dry run writes `dist/` and `.wrangler/` into the project folder; both are ignored by git and can be deleted.
+
+Then deploy:
+
+```bash
+pnpm exec wrangler deploy
+```
+
+(`pnpm run deploy` does the same.) On the first deploy Wrangler creates the Durable Object (migration `v1`) and attaches the custom domain, creating its DNS record and certificate in your zone. If the deploy complains about the hostname, check that the zone is on Cloudflare in the same account and that no conflicting DNS record already exists for that exact hostname.
+
+## 8. Check the domain
+
+1. In the Cloudflare dashboard open your Worker → **Settings** → **Domains & Routes**. The custom domain must show as active, and the `workers.dev` route and **Preview URLs** must both be **disabled**. ⚠️ If either is enabled, fix `wrangler.jsonc` (step 5) and deploy again.
+2. The domain must resolve over IPv4 (Anthropic publishes only IPv4 ranges):
+
+   ```bash
+   dig +short A mcp.example.com
+   ```
+
+3. The public metadata endpoints answer to anyone:
+
+   ```bash
+   curl -s https://mcp.example.com/.well-known/oauth-authorization-server
+   curl -s https://mcp.example.com/.well-known/oauth-protected-resource/mcp
+   ```
+
+   The first must **not** contain a `registration_endpoint` (dynamic client registration is never enabled). The second must name `https://mcp.example.com/mcp`. The bare `/.well-known/oauth-protected-resource` answers 404; that is correct.
+4. From your own machine, `curl -i -X POST https://mcp.example.com/mcp` returns **403**, because your IP is not in Anthropic's ranges. That is the in-Worker IP allowlist working. (Claude's own first request without a token gets 401; [LIVE-TEST.md](LIVE-TEST.md) item 1.2 shows how to observe it.)
+5. `https://mcp.example.com/setup` shows the enrollment page. It shows the same page in every state (before, during and after enrollment), so you cannot tell from it whether enrollment is open.
+
+## 9. Optional: edge firewall rule
+
+The Worker already enforces Anthropic's IP ranges on `/mcp` and `/token`. A Cloudflare WAF custom rule enforces the same thing **before** the Worker runs, which also keeps junk traffic from costing Worker invocations. It is optional defence in depth. Anthropic's ranges are shared by all Claude users, so this limits *where* requests come from, not *who* sends them; authentication is still the OAuth token.
+
+In the Cloudflare dashboard, select your zone → **Security** → **WAF** → **Custom rules**, and create a rule with the **Block** action and this expression (edit the hostname):
+
+```
+(http.host eq "mcp.example.com" and (starts_with(http.request.uri.path, "/mcp") or http.request.uri.path eq "/token") and not ip.src in {160.79.104.0/21 153.61.208.0/20})
+```
+
+⚠️ Scope it exactly like this:
+
+- Cover only `/mcp*` and `/token`. **Do not** extend it to `/authorize`, `/setup`, `/owner` or `/.well-known/`. Your own browser uses those (and Claude reads the metadata paths); they are protected by passkeys, not by IP. Blocking them locks you out.
+- Keep the `not`. Without it, the rule blocks Anthropic and lets everyone else through.
+- Compare the ranges with Anthropic's published list of outbound addresses when you set this up, and occasionally afterwards. If Anthropic adds ranges, update both this rule and `IP_ALLOWLIST_EXTRA`.
+
+**IPv6 (unverified, U-7).** Only IPv4 ranges are published. If the live test ([LIVE-TEST.md](LIVE-TEST.md) items 3.3 and 9.2) shows `ip_reject` events for Claude's connection, Claude is reaching you from another range, probably over IPv6. Add the observed range to **both** `IP_ALLOWLIST_EXTRA` and the WAF expression (inside the braces), and deploy again. As a last resort, set `IP_ALLOWLIST_MODE` to `"off"` and remove the WAF rule. Turning the IP allowlist off removes one layer; the OAuth token, the passkey and the other gates remain.
+
+## 10. Enroll your first passkey, then a second
+
+Do this on a device and network you trust, **promptly after step 7**: until enrollment completes, whoever holds the setup token can enroll their own passkey.
+
+1. Open `https://mcp.example.com/setup`.
+2. Enter the setup token from step 6.2, optionally a name for the passkey, and click **Create passkey**. Your browser asks for your biometric or PIN. The bridge requires a discoverable passkey with user verification and records no attestation.
+3. On success you are signed in on `/owner` (the owner page), which shows a red warning until a second passkey exists. Completing enrollment replaces all existing passkeys, records the token as used, ends all owner sessions, disarms any connection arming and revokes all existing grants.
+4. **Add a second passkey** on the owner page with **Add a passkey**, on a different authenticator (another device, or a hardware security key). If you lose your only passkey you must recover through your Cloudflare account ([OPERATIONS.md](OPERATIONS.md#passkey-loss-recovery)). Up to 10 passkeys can be enrolled. **Delete** appears next to each passkey only while two or more exist; the last one cannot be deleted.
+5. Delete the setup token. Enrollment is already closed for that token; this is hygiene:
+
+   ```bash
+   pnpm exec wrangler secret delete SETUP_TOKEN
+   ```
+
+6. `https://mcp.example.com/setup` still shows the same page. That is correct. Entering the used token there now gives "The setup token is wrong."
+
+Notes ⚠️:
+
+- Failed setup attempts are limited per client address group (one IPv4 address, or one IPv6 /56): 5 failures in 60 minutes lock that group out for 60 minutes. Across all addresses together, 50 failures in 60 minutes **pause setup for everyone** for up to 60 minutes (the page then says "Setup is paused after too many failed attempts…"). Setting a **new** `SETUP_TOKEN` gives it a fresh budget at once. Do not share the token.
+- ⚠️ Setting a **new** `SETUP_TOKEN` reopens enrollment, and completing it replaces all your passkeys. Treat the token as a break-glass key and leave it unset in normal operation.
+- A passkey synced through iCloud Keychain is only as safe as your Apple Account. A hardware security key as one of your two passkeys avoids that dependency ([SECURITY.md](SECURITY.md#9-hardening-your-accounts)).
+- Owner sessions last 10 minutes. When you return, sign in at `https://mcp.example.com/owner/login` with **Sign in with passkey**. Five failed sign-ins within 15 minutes lock that address group out for 15 minutes.
+
+## 11. Create the OAuth client
+
+In the default `own` mode, Claude connects as one pre-registered confidential client.
+
+1. Sign in at `https://mcp.example.com/owner` with a passkey.
+2. Under **OAuth client**, click **Create OAuth client** and confirm.
+3. The page shows a **client ID** and a **client secret, exactly once**. Copy both into your password manager immediately. They are never shown again; if you lose them, rotate the client and re-add the connector.
+
+If you reload that page, or submit any owner form a second time, you get a **409 page: "This owner form was already submitted, so nothing was changed this time…"**. Nothing changes, and the client ID and secret you were shown remain the current ones. Every owner form carries a single-use token for exactly this reason.
+
+⚠️ The client secret is a credential. Do not paste it into chats, issues or AI-agent sessions. You enter it only into Claude's connector form in step 12.
+
+(In `cimd` mode there is no client to create; skip to step 12.)
+
+## 12. Arm a connection and add the connector in Claude
+
+The bridge accepts a new connection only within a **10-minute window that you open yourself** on the owner page. This is what stops a stranger from sending you a link that connects *their* Claude to *your* mail.
+
+1. On `/owner`, under **Connect Claude**, click **Connect Claude now**. The page shows "Armed until …". The window lasts 10 minutes and is used up by the first successful approval.
+2. In Claude (claude.ai, or the Claude app), open the settings for connectors and choose to add a **custom connector**. Enter:
+   - **Name:** anything you like, for example `iCloud`.
+   - **Remote MCP server URL:** `https://mcp.example.com/mcp`
+   - **In `own` mode:** the option to use your own OAuth client, with the **client ID** and **client secret** from step 11. (Claude's form has called this "Use your own OAuth client"; the exact labels, and whether the fields sit under an "advanced" section, may differ. Whether the option is offered on your account is unverified item U-1.)
+   - **In `cimd` mode:** only the URL; leave any OAuth client fields empty.
+3. Claude opens your browser at the bridge's consent page, **"Connect Claude to this bridge?"**. Check that it shows client **Claude** and "Access is sent to" **`claude.ai`** (or `claude.com`). The warning reads: *"Approve only if you started this connection from your own Claude a moment ago. If you did not start it yourself, or someone sent you this link, click Deny…"*. Approve **only if you just started this yourself**: click **Approve with passkey** and confirm with your passkey. Consent is never remembered; every new connection asks again.
+4. The page says "Approved. Returning to Claude." and Claude shows the connector as connected.
+
+The consent page looks the same whether or not you armed the connection; it never reveals the arming. If you approve without a live arming (you did not click **Connect Claude now**, the 10 minutes passed, or the arming was already used), the approval is refused **after** your passkey with this message:
+
+> Not approved: this bridge was not armed for a new connection. If you are connecting your own Claude, click Connect Claude now on your owner page, then start again from Claude itself; do not reuse this page or any link someone sent you. If you did not start this from your own Claude, close this page.
+
+⚠️ Mistakes to avoid:
+
+- **Never approve a consent page you did not start.** If a link from anyone asks you to authorize, close it.
+- If you armed but did not connect, click **Disarm** on `/owner` rather than leaving the window open.
+- **Deny** never uses up the arming.
+- Refreshing an existing connection does not need arming; only a *new* authorization does (for example after the refresh token expires, or after you revoke grants).
+- Connecting again replaces the previous connection: the earlier connection's tokens stop working.
+
+### Fallback: Claude does not let you enter your own OAuth client (unverified item U-1)
+
+Whether your Claude account offers this can only be confirmed by trying. If it does not:
+
+1. Set `"OAUTH_CLIENT_MODE": "cimd"` in `wrangler.jsonc` and run `pnpm exec wrangler deploy`.
+2. On `/owner`, click **Connect Claude now** (arming still applies).
+3. Add the connector in Claude with just the URL and no client credentials. In this mode Claude identifies itself with its published client-metadata ID, `https://claude.ai/oauth/mcp-oauth-client-metadata`. The bridge accepts exactly that identifier and nothing else, and never fetches metadata documents for any other URL. The consent page then also shows **Client domain**. Consent still needs your passkey.
+4. Record in [LIVE-TEST.md](LIVE-TEST.md) that you used the fallback, and run item 3.7.
+
+⚠️ What changes: there is no client secret. **Every Claude user's connector presents the same public client id**, so the bridge cannot tell your Claude from a stranger's at the authorization step. Only the arming window, your passkey and your vigilance protect against someone else starting a connection while you are armed. Arm only immediately before you connect, and never approve a consent page you did not start. Any grants issued in the earlier mode stop working after you switch; connect again. Prefer `own` mode whenever it is available.
+
+## 13. Verify from Claude and from Duet
+
+**From Claude (chat).** Start a conversation with the connector enabled and ask: *"Call account_info and show me the result."* Check that:
+
+- `mailAddress`, `ownerTimeZone` and `nowLocal` are what you configured;
+- `capabilities` shows exactly the switches you set to `"true"` (a capability you enabled that shows `false` means a missing prerequisite, such as `DAV_USERNAME` or the secret);
+- `outboundAllowlist` is exactly the list you intended (empty if you kept the shipped value);
+- `health.configProblems` is empty and `health.circuitOpen` is `false`.
+
+Then try one read-only call per enabled family: *"List my mail folders"*, *"What is on my calendar tomorrow?"*, *"Search my contacts for <a name you know>"*. If anything returns `upstream_auth_failed`, re-check the app-specific password and the usernames (step 5). Three consecutive Apple authentication failures open the circuit breaker; see [OPERATIONS.md](OPERATIONS.md#the-circuit-breaker).
+
+**From Duet.** Duet uses the connectors on your Claude account. Start a Duet session with this connector available (how Duet lets you choose connectors per session depends on Duet's interface, which this project cannot check) and ask it for `account_info` and one read-only call. How Duet handles custom connectors (token refresh, parallel calls, error results, and runs while you are away) is unverified (U-2, U-19); [LIVE-TEST.md](LIVE-TEST.md) section 7 records what you observe. Remember that a Duet run cannot re-authorize on its own: when its connection needs a new authorization, you have to arm and approve.
+
+⚠️ **Agent hygiene.** Where possible, use this connector only in Duet sessions with **no web fetch, no code execution with network access and no untrusted connectors**. Otherwise anything the agent reads through the bridge can leave through those tools, and the bridge cannot prevent that.
+
+Now work through [LIVE-TEST.md](LIVE-TEST.md). It settles the items that cannot be verified offline and checks each safety gate against your real account.
+
+---
+
+## Security checklist: mistakes that weaken security
+
+| ⚠️ Mistake | Consequence |
+|---|---|
+| Pasting `APPLE_APP_PASSWORD` or `SETUP_TOKEN` into a chat, an AI-agent session, a file, a commit or a command line | The credential is exposed; revoke it and start over. The app-specific password bypasses *all* bridge gates for whoever holds it. |
+| Putting a secret under `vars` in `wrangler.jsonc` | It is in the file and visible in the dashboard. |
+| Enabling `workers_dev` or `preview_urls` | Extra public entry points around your domain and firewall rule. |
+| Setting `IP_ALLOWLIST_MODE` to `"off"` without a reason | Removes the IP layer. |
+| A WAF rule that also covers `/authorize`, `/owner`, `/setup`, `/.well-known/` (or lacks the `not`) | Locks you out, or blocks Anthropic and admits everyone else. |
+| Allowlisting an address you do not fully control, or one that auto-forwards | A manipulated agent may send your data there directly. |
+| A trailing comma or typo in `OUTBOUND_ALLOWLIST` | Not a security risk (the whole list becomes empty, so everything becomes a draft), but direct sends stop working. |
+| Enabling more capability families than you need | A larger blast radius for prompt injection. |
+| Using `cimd` mode when `own` mode is available | No client secret; any Claude user's connector looks the same to the bridge. |
+| Leaving `SETUP_TOKEN` set | Anyone who obtains it can replace your passkeys. Delete it after enrollment. |
+| A weak `SETUP_TOKEN` | Enrollment stays closed (`setup_token_weak`); generate one with `openssl`. |
+| Enrolling only one passkey | Losing it forces break-glass recovery. |
+| Approving a consent page you did not start | Connects someone else's client to your data. |
+| Leaving the connection window armed | Widens the time in which a stray consent could be approved. |
+| Using the connector in sessions with web, code-execution or untrusted tools | Read access becomes an exfiltration path. |
+| Changing `PUBLIC_HOSTNAME` after enrolling passkeys | Passkeys stop working. |
+| A value other than `false` in `BRIDGE_DISABLED` | Not a risk, but the bridge is off (`bridge_disabled_invalid`). |
+| Running `pnpm install` without `--frozen-lockfile`, or loosening version pins | Unreviewed dependency changes. |

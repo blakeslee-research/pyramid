@@ -1,0 +1,19 @@
+From: Friend Example <friend@example.org>
+To: owner@icloud.com
+Subject: Notes attached
+Date: Sun, 04 Oct 2026 12:00:00 +0000
+Message-ID: <attach-004@itest.example.org>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mix-boundary-004"
+
+--mix-boundary-004
+Content-Type: text/plain; charset=utf-8
+
+See the attached notes.
+--mix-boundary-004
+Content-Type: text/plain; charset=utf-8; name="notes.txt"
+Content-Disposition: attachment; filename="notes.txt"
+
+These are the attached notes.
+Second line of notes.
+--mix-boundary-004--

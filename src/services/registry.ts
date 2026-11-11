@@ -1,0 +1,60 @@
+// Service registry (DESIGN §5.1). A group is null when none of its families is effective, or when its constructor
+// throws (then only that group is missing; the others stay available). Constructors do no I/O.
+import { createCalendarService } from '../calendar/service';
+import { createContactsService } from '../contacts/service';
+import type { AppDeps, ServiceContext } from '../core/context';
+import type { CalendarService, ContactsService, MailService } from '../core/services';
+import { createMailService } from '../mail/service';
+
+export type Services = { mail: MailService | null; calendar: CalendarService | null; contacts: ContactsService | null };
+
+type ServicesFactory = (deps: AppDeps, sctx: ServiceContext) => Services;
+
+let override: ServicesFactory | null = null;
+
+/** Test mode (Vite/Vitest set `import.meta.env.MODE`; the wrangler bundle leaves it undefined). Same check as app.ts. */
+function isTestMode(): boolean {
+  return (import.meta as { env?: { MODE?: string } }).env?.MODE === 'test';
+}
+
+/**
+ * Internal hook for app.ts's `__setServicesFactoryForTest` seam. Inert outside test mode (it neither sets nor is
+ * read), so a deployed Worker can never have its services replaced. Never call this from anywhere else.
+ */
+export function __setServicesOverride(f: ServicesFactory | null): void {
+  if (!isTestMode()) return;
+  override = f;
+}
+
+function errName(e: unknown): string {
+  return e !== null && typeof e === 'object' && typeof (e as { constructor?: unknown }).constructor === 'function'
+    ? (e as { constructor: { name: string } }).constructor.name : typeof e;
+}
+
+/**
+ * One service group, built independently of the others: a constructor that throws makes only its own group null
+ * (its tools are then not listed) and is logged with a reason code and the error's class name only.
+ */
+function buildGroup<T>(sctx: ServiceContext, group: keyof Services, enabled: boolean, build: () => T): T | null {
+  if (!enabled) return null;
+  try {
+    return build();
+  } catch (e) {
+    try {
+      sctx.log.error('internal_error', { cid: sctx.correlationId, reason: `service_unavailable_${group}`, errName: errName(e) });
+    } catch {
+      // logging never breaks the other groups
+    }
+    return null;
+  }
+}
+
+export function createServices(deps: AppDeps, sctx: ServiceContext): Services {
+  if (override !== null && isTestMode()) return override(deps, sctx);
+  const e = deps.cfg.effective;
+  return {
+    mail: buildGroup(sctx, 'mail', e['mail.read'] || e['mail.write'] || e['mail.send'], () => createMailService(deps, sctx)),
+    calendar: buildGroup(sctx, 'calendar', e['calendar.read'] || e['calendar.write'], () => createCalendarService(deps, sctx)),
+    contacts: buildGroup(sctx, 'contacts', e['contacts.read'] || e['contacts.write'], () => createContactsService(deps, sctx)),
+  };
+}

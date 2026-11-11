@@ -1,0 +1,13 @@
+BEGIN:VCARD
+VERSION:3.0
+PRODID:-//Apple Inc.//iOS 17.0//EN
+N:Builder;Bob;;;
+FN:Bob Builder
+NICKNAME:Bobby
+item1.EMAIL;type=INTERNET:bob@example.net
+item1.X-ABLabel:Golf Buddy
+ADR;type=HOME;type=pref:;;1 Main Street;Springfield;IL;62701;USA
+BDAY:1985-03-14
+NOTE:Seeded contact with a custom label.
+UID:seed-bob@itest
+END:VCARD

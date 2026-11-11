@@ -1,0 +1,478 @@
+# Live test checklist
+
+Run this after you have deployed ([DEPLOY.md](DEPLOY.md)). It is **manual on purpose**: no automated test and no AI agent has ever held your real iCloud credentials, so only you can check how the bridge behaves against your real Apple Account and your real Claude account. The automated tests (`pnpm test`, `pnpm run test:e2e`, `pnpm run test:boot`, the integration and browser checks) use fakes, local servers and a local runtime; they cannot cover the real Claude client, real iCloud, Anthropic's real network addresses or your deployment. Several behaviours are *unverified* until you run this (the design numbers them U-1 … U-20); each check says which, what to expect, and what to change if it fails.
+
+Every item has an **Expected** result and a line for what you **Observed**. Fill in the observed lines (print this file, or keep a copy). They are your record, and they tell you which fallbacks you need.
+
+## Before you start
+
+- **Use test data.** Several checks move, edit and delete things. Create a throw-away mail folder, a test calendar (and a second one that you share with another account of yours), and a few disposable contacts. Do not use irreplaceable items.
+- **Two extra addresses help:** one address you control that is **not** on `OUTBOUND_ALLOWLIST` (to prove nothing is sent there), and one that **is** allowlisted. The shipped allowlist is empty; for items 4.9 and 5.4 add your own address (and the second one) to it and deploy.
+- **Where the checks run.** You call tools by asking Claude (chat first, then Duet) in plain language, for example *"call mail_list_folders"*. Use a session with this connector and **no other network-capable tools** (see the warning in [SECURITY.md](SECURITY.md)).
+- **Watch the logs.** Keep `pnpm exec wrangler tail` open in a terminal from section 3 on.
+- **Never paste** the app-specific password, setup token or client secret into a chat. Whenever an item says "change the secret", do it in your own terminal.
+- **Order matters** a little: sections 1–3 first (they establish the connection), then item 4.0, then the rest.
+- **Remember to undo** the temporary configuration changes some items ask for (they say so).
+
+Record:
+
+| | |
+|---|---|
+| Date | |
+| Bridge version (commit, or date of your copy) | |
+| `OAUTH_CLIENT_MODE` used | |
+| Capabilities enabled | |
+| Claude client(s) used (claude.ai, app, Duet) | |
+
+---
+
+## 1. Endpoints
+
+Source of the **Expected** results: the route table and the edge guard in the design. A request from your own machine comes from outside Anthropic's IP ranges, so `/mcp` and `/token` answer 403 to it before authentication is even considered.
+
+- [ ] **1.1 Metadata endpoints respond** (also settles U-8, the provider's actual well-known paths)
+  - **Do:** `curl -s https://mcp.example.com/.well-known/oauth-authorization-server`, then `curl -s https://mcp.example.com/.well-known/oauth-protected-resource/mcp`, then `curl -si https://mcp.example.com/.well-known/oauth-protected-resource | head -1`.
+  - **Expected:** the first two return JSON. The authorization-server document has an `authorization_endpoint` ending `/authorize`, a `token_endpoint` ending `/token`, **no** `registration_endpoint`, and (in `own` mode) no `client_id_metadata_document_supported`. `none` under `token_endpoint_auth_methods_supported` is harmless in `own` mode. The protected-resource document names `https://mcp.example.com/mcp`. The bare `/.well-known/oauth-protected-resource` answers **404**.
+  - **If it fails:** a 404 on the first two means a wrong `PUBLIC_HOSTNAME` or domain; a 503 means a configuration problem (see [OPERATIONS.md](OPERATIONS.md#troubleshooting)). Different paths would contradict the automated tests; report it.
+  - Observed: ______________________________
+
+- [ ] **1.2 `/mcp` without a token returns 401 with `resource_metadata`**
+  - **Do:** the 401 only comes back to a request that passes the IP check. Either (a) leave this to item 3.3: when Claude first calls `POST /mcp` without a token, `wrangler tail` shows a `request` line with status 401; or (b) temporarily set `"IP_ALLOWLIST_MODE": "off"` (and disable the WAF rule), deploy, run `curl -i -X POST https://mcp.example.com/mcp -H 'Content-Type: application/json' -d '{}'`, then **restore `enforce` and the WAF rule and deploy again immediately**. Option (a) is safer.
+  - **Expected:** `401` with `WWW-Authenticate: Bearer realm="OAuth", resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp", error="invalid_token", scope="mcp"`.
+  - **If it fails:** a 403 from your own machine is *correct* with the IP allowlist on (see 1.3); a 404 or 503 points to configuration.
+  - Observed: ______________________________
+
+- [ ] **1.3 Requests from outside Anthropic's ranges are refused**
+  - **Do:** from your own machine, `curl -i -X POST https://mcp.example.com/mcp` and `curl -i -X POST https://mcp.example.com/token`.
+  - **Expected:** `403` on both. With the WAF rule in place, Cloudflare blocks the request before the Worker (no `ip_reject` log line). To see the in-Worker layer by itself, disable the WAF rule briefly, repeat, and expect an `ip_reject` event in `wrangler tail`; then re-enable the rule.
+  - **If it fails** (you get 401, 400 or 200): the IP allowlist is not enforced. Check that `IP_ALLOWLIST_MODE` is not `"off"` and that the request really comes from your own IP. Fix this before continuing.
+  - Observed: ______________________________
+
+- [ ] **1.4 `OPTIONS` is refused everywhere**
+  - **Do:** `curl -i -X OPTIONS https://mcp.example.com/owner` (any path works; `/mcp` itself may be blocked by your WAF rule first).
+  - **Expected:** `405` with `Allow: GET, POST` and **no** `Access-Control-*` headers.
+  - **If it fails:** a 204 with CORS headers would mean the OAuth library's own CORS handling is exposed. Stop and report.
+  - Observed: ______________________________
+
+- [ ] **1.5 Other hygiene checks** (SEC-3, SEC-32, SEC-35)
+  - **Do:** `curl -i https://mcp.example.com/owner/login`, `curl -i -X POST https://mcp.example.com/register`, `curl -i https://mcp.example.com/mcp/anything`, `curl -i https://mcp.example.com/nothing-here`.
+  - **Expected:** every response has `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and no `Access-Control-*`. The sign-in page also has a `Content-Security-Policy` and `X-Frame-Options: DENY`. `/register`, `/mcp/anything` and `/nothing-here` return 404.
+  - **If it fails:** report it; do not use the bridge until it is resolved.
+  - Observed: ______________________________
+
+## 2. Owner setup
+
+- [ ] **2.1 Enroll the first passkey** (also settles U-12: the WebAuthn library on the Workers runtime)
+  - **Do:** follow [DEPLOY.md](DEPLOY.md) step 10.
+  - **Expected:** your browser asks for your biometric or PIN; enrollment succeeds and you land on `/owner` with the notice "Passkey enrolled. Add a second passkey now…".
+  - **If it fails:** "The setup token is wrong." with the right token means the token is missing, weak (look for `setup_token_weak` on the owner page later, or a `setup` log line with that reason) or already used; set a new one with `openssl rand -base64 36`. "The passkey prompt was cancelled or failed." straight away means the authenticator cannot create a discoverable passkey; use another one. An error after a successful browser prompt points to the WebAuthn library on the runtime (U-12). Its fallback is a code change (WebCrypto verification); report it.
+  - Observed: ______________________________
+
+- [ ] **2.2 Enroll a second passkey**
+  - **Do:** on `/owner`, **Add a passkey** on a different authenticator. Then **Sign out** and sign in again with each passkey in turn.
+  - **Expected:** both sign in; the owner page lists two passkeys, each with a **Delete** button, and the one-passkey warning is gone. With only one passkey there is no **Delete** button.
+  - **If it fails:** keep one working passkey; delete nothing until both work.
+  - Observed: ______________________________
+
+- [ ] **2.3 Setup is closed after use, and looks the same**
+  - **Do:** `pnpm exec wrangler secret delete SETUP_TOKEN`. Open `https://mcp.example.com/setup` and try the old token once.
+  - **Expected:** the page loads normally (200; it is the same static page in every state). The old token gets "The setup token is wrong." and nothing changes.
+  - **If it fails:** an enrollment that succeeds with the used token is a security failure; stop and report.
+  - Observed: ______________________________
+
+- [ ] **2.4 Session behaviour**
+  - **Do:** sign in, wait more than 10 minutes, then click a button on the page.
+  - **Expected:** you are sent back to sign in; actions in a live session work.
+  - **If it fails:** report it.
+  - Observed: ______________________________
+
+- [ ] **2.5 Kill switch toggles** (the 503 itself is checked in 7.3, because your own IP gets 403 before the kill switch matters)
+  - **Do:** on `/owner`, kill switch **Turn ON** and confirm; check the page shows it on; then **Turn off**.
+  - **Expected:** the state changes and persists across reloads; the owner page keeps working while it is on.
+  - **If it fails:** use the hard switch (`BRIDGE_DISABLED`) and report.
+  - Observed: ______________________________
+
+- [ ] **2.6 Approving without arming is refused, after the passkey**
+  - **Do:** make sure the connection is **not** armed (**Disarm** if needed). In Claude, start adding (or reconnecting) the connector so that your browser opens the bridge's consent page, and click **Approve with passkey**.
+  - **Expected:** the consent page appears normally; **that is correct**: the page never reveals whether you armed. After your passkey, the approval is refused with "Not approved: this bridge was not armed for a new connection. If you are connecting your own Claude, click Connect Claude now on your owner page, then start again from Claude itself; …", and Claude does **not** get connected. `wrangler tail` shows a `consent` event with `reason: "not_armed"`.
+  - **If it fails:** an approval that **succeeds** without arming is a security failure. Stop and report.
+  - Observed: ______________________________
+
+- [ ] **2.7 A resubmitted owner form changes nothing (409)**
+  - **Do:** on `/owner`, click **Create OAuth client** and confirm (this is also step 3.1, so store the id and secret now). On the "OAuth client created" page, reload and confirm the browser's resubmission prompt.
+  - **Expected:** a 409 page: "This owner form was already submitted, so nothing was changed this time. If you just created or rotated the OAuth client, the client ID and secret you were shown are still the current ones. …". No new secret is shown; the owner page still shows the same client ID.
+  - **If it fails:** a second client created by the reload: report it, and use the newest id and secret.
+  - Observed: ______________________________
+
+## 3. Connector
+
+- [ ] **3.1 Create the OAuth client and arm** (prerequisite for U-1)
+  - **Do:** [DEPLOY.md](DEPLOY.md) steps 11 and 12 (`own` mode): **Create OAuth client** (done in 2.7), store the id and secret in a password manager, **Connect Claude now**.
+  - **Expected:** id and secret shown once; the owner page shows "Armed until …", about 10 minutes ahead.
+  - **If it fails:** report it.
+  - Observed: ______________________________
+
+- [ ] **3.2 Claude lets you use your own OAuth client** (U-1)
+  - **Do:** in Claude's connector settings, add a custom connector with the URL `https://mcp.example.com/mcp`.
+  - **Expected:** the form lets you enter an OAuth client ID and client secret ("Use your own OAuth client"), and accepts them.
+  - **If it fails:** set `OAUTH_CLIENT_MODE` to `"cimd"`, deploy, arm, and add the connector without credentials ([DEPLOY.md](DEPLOY.md), step 12, fallback). Record that you used the fallback in the table above, and run item 3.7.
+  - Observed (option present? mode used?): ______________________________
+
+- [ ] **3.3 Watch the setup traffic** (U-7, U-15)
+  - **Do:** keep `wrangler tail` open while Claude adds the connector and exchanges the code (the `/token` calls).
+  - **Expected:** a `request` line for the unauthenticated `POST /mcp` with status 401; **no** `ip_reject` and **no** `auth_reject`. No `auth_reject` means Claude's requests carried no `Origin` header or an allowed one (your origin, `https://claude.ai`, `https://claude.com`).
+  - **If it fails:**
+    - `ip_reject`: Claude connects from an address outside the built-in IPv4 ranges (probably IPv6, U-7). Add the observed range to `IP_ALLOWLIST_EXTRA` **and** the WAF rule, or, as a last resort, set `IP_ALLOWLIST_MODE` to `"off"`.
+    - `auth_reject` with `reason: "origin"`: Claude sent a foreign `Origin` header (U-15). There is no variable for additional origins; report the behaviour.
+  - Observed (Origin header? any rejects?): ______________________________
+
+- [ ] **3.4 The consent page is right, and which callback host is used** (U-15, U-9)
+  - **Do:** when the browser opens the consent page, read it before approving.
+  - **Expected:** the title "Connect Claude to this bridge?"; client **Claude**; "Access is sent to" `claude.ai` or `claude.com`; the warning "Approve only if you started this connection from your own Claude a moment ago. If you did not start it yourself, or someone sent you this link, click Deny…"; no arming information. The page is styled and the buttons work under the strict content security policy.
+  - **If it fails:** a host other than `claude.ai` or `claude.com`: do not approve until you understand why. A different callback path under those hosts shows as "This authorization request is invalid."; set `OAUTH_EXTRA_REDIRECT_URI` to it, deploy, **Rotate OAuth client**, and re-add the connector. A page that does not work at all points to a header or CSP problem (U-9); report it.
+  - Observed (callback host): ______________________________
+
+- [ ] **3.5 Approve with a passkey; the arming is used up**
+  - **Do:** approve with your passkey. Then, **without** arming again, start the connection once more from Claude (remove and re-add the connector) and approve again.
+  - **Expected:** the first connection completes ("Approved. Returning to Claude."). The second attempt shows the consent page, and approving it is refused after the passkey with the "Not approved: this bridge was not armed…" message.
+  - **If it fails:** a second authorization that succeeds without arming is a security failure; stop and report.
+  - Observed: ______________________________
+
+- [ ] **3.6 Token exchange works with the client secret** (SEC-12)
+  - **Do:** arm, connect again, then from Claude call `account_info`.
+  - **Expected:** a result. The owner page lists **one** grant (a new connection replaces the previous one).
+  - **If it fails:** 401 `invalid_client` at `/token` means a wrong id or secret (rotate and re-add); 401 `invalid_token` on `/mcp` means a client mismatch.
+  - Observed: ______________________________
+
+- [ ] **3.7 Fallback mode only: arming still protects you** (only if you use `cimd`)
+  - **Do:** with the connection **not** armed, start a connection from Claude and approve. Then arm, start again and approve.
+  - **Expected:** the first approval is refused after the passkey ("Not approved…"); the second succeeds. The consent page shows **Client domain** `claude.ai` and the client ID `https://claude.ai/oauth/mcp-oauth-client-metadata`.
+  - **If it fails:** an approval without arming that succeeds is a security failure; stop and report. Remember that in this mode every Claude user's connector presents the same client id: arm only immediately before you connect.
+  - Observed: ______________________________
+
+## 4. Mail
+
+Use test messages. "Ask Claude" means ask in plain language; the tool name is in brackets.
+
+- [ ] **4.0a First iCloud login: password format and IMAP username** (U-17, U-18)
+  - **Do:** ask Claude to list your mail folders (`mail_list_folders`). Watch `wrangler tail` for `circuit` events.
+  - **Expected:** the folders are listed with the app-specific password stored as Apple showed it (with hyphens) and `IMAP_USERNAME` empty (the full address). Record both as working.
+  - **If it fails** with `upstream_auth_failed`:
+    1. First check `MAIL_ADDRESS` is your iCloud Mail address.
+    2. Set `IMAP_USERNAME` to the part before the @ and deploy; try once.
+    3. If it still fails, store the password again **without hyphens** (`pnpm exec wrangler secret put APPLE_APP_PASSWORD`) and try once.
+    After three failures in a row the circuit breaker opens (`circuit_open`); storing a new password closes it, otherwise click **Reset** on `/owner`. Do not try more than this: each failure is a real login attempt against Apple. Record which combination works.
+  - Observed (hyphens? full address or local part?): ______________________________
+
+- [ ] **4.0b Calendar and contacts login: the DAV username** (U-20)
+  - **Do:** ask Claude to list your calendars (`calendar_list_calendars`) and to search your contacts (`contacts_search`).
+  - **Expected:** both work with `DAV_USERNAME` set to your Apple Account email.
+  - **If it fails** with `upstream_auth_failed` while mail works: if your Apple Account signs in with a phone number, or its email differs from your iCloud address, try `DAV_USERNAME` set to your `@icloud.com` address, deploy and try once. Record which works.
+  - Observed (which username): ______________________________
+
+- [ ] **4.1 `account_info`**
+  - **Do:** ask for `account_info`.
+  - **Expected:** `capabilities` match your switches; `outboundAllowlist` is exactly what you configured; `mailAddress`, `ownerTimeZone` and `nowLocal` are right; `limits` lists all seven daily caps (`sendPerDay`, `draftsPerDay`, `mailUpdatesPerDay`, `mailTrashPerDay`, `calendarWritesPerDay`, `contactWritesPerDay`, `deletesPerDay`) as `null`, because the shipped configuration sets none (a number appears only for a cap you added); `usageToday` is near zero on a fresh day (it is counted even with no cap); `health.circuitOpen` is `false` and `health.configProblems` is empty.
+  - **If it fails:** use the problem codes in [OPERATIONS.md](OPERATIONS.md#configuration-problem-codes-account_info-and-owner).
+  - Observed: ______________________________
+
+- [ ] **4.2 Folders and role mapping** (`mail_list_folders`)
+  - **Do:** list folders. Record the role of each (inbox, sent, drafts, trash, junk, archive).
+  - **Expected:** Inbox, Sent, Drafts and Trash (and normally Junk and Archive) have roles; counts look right.
+  - **If it fails:** a role you need is `null` (later `unsupported`, reason `folder_role_missing`). Set `MAILBOX_OVERRIDES`, for example `{"sent":"Sent Messages","trash":"Deleted Messages"}`, and deploy.
+  - Observed (role mapping): ______________________________
+
+- [ ] **4.3 Search in INBOX, including a very large one, and paging** (`mail_search`)
+  - **Do:** search the inbox with no filter (limit 20), then with a sender filter, then with a date range; follow `nextCursor` until it is empty. If you have an INBOX with **more than 20,000 messages**, do the unfiltered listing and page several times there. Note how long the calls take.
+  - **Expected:** newest first, never more than `limit` items; pages continue without repeats or gaps; the last page has `nextCursor: null`. Snippets are short plain text.
+  - **If it fails:** `too_large` with reason `search_result` appears only above roughly half a million matches (narrow with filters). `stale_id` on a cursor means the mailbox was reorganised; search again. Timeouts or `upstream_unavailable` on a huge mailbox: report the mailbox size and timing.
+  - Observed (largest mailbox, timings): ______________________________
+
+- [ ] **4.4 `mail_get` leaves the message unread**
+  - **Do:** pick an unread message, `mail_get` it, then look at it in Apple Mail.
+  - **Expected:** the body as plain text, attachments listed, the message **still unread**.
+  - **If it fails:** a message that turned read means a non-peek fetch; report it.
+  - Observed: ______________________________
+
+- [ ] **4.5 Non-ASCII subject search** (U-6)
+  - **Do:** search for a word in the subject of a message with non-ASCII characters (for example `Müller`, or a CJK word), once with `subject` and once with `text`.
+  - **Expected:** the message is found.
+  - **If it fails:** `unsupported` with reason `search_criteria`. There is no configuration fallback: use ASCII search terms and read the result list. Record which of `subject` and `text` fail.
+  - Observed: ______________________________
+
+- [ ] **4.6 Flag and unflag; mark read and unread** (`mail_update`)
+  - **Do:** flag a test message, check in Apple Mail, unflag it; mark it read, then unread.
+  - **Expected:** the flag and read state change accordingly; nothing else changes.
+  - **If it fails:** report it with the error code.
+  - Observed: ______________________________
+
+- [ ] **4.7 Move to Trash and back; move to a folder** (`mail_update`, U-3)
+  - **Do:** `trash` a test message; then move it back to the inbox with `moveTo`, using the `newId` it returned (search again if needed). Also move one to your test folder.
+  - **Expected:** the moves succeed, and `newId` is returned where the server supports it. The message is moved to Trash, **not** permanently deleted. `account_info` `usageToday.mailTrash` went up by one.
+  - **If it fails:** `unsupported` with reason `move_unavailable` means iCloud offers neither MOVE nor UIDPLUS after login (U-3). There is no configuration fallback; flagging, reading and drafting still work. Record the result.
+  - Observed (MOVE/UIDPLUS?): ______________________________
+
+- [ ] **4.8 Draft: Bcc intact, recipients bare** (`mail_draft`)
+  - **Do:** save a draft with To, Cc and Bcc set to test addresses, then open it in Apple Mail (Drafts).
+  - **Expected:** To, Cc and **Bcc** are all present; addresses carry no display names; From is your bare address; the message has the `X-Generated-By: icloud-mcp-bridge` header; the body is plain text.
+  - **If it fails:** a missing Bcc, or a display name where there should be none: report it.
+  - Observed: ______________________________
+
+- [ ] **4.9 Send to yourself** (`mail_send`)
+  - **Do:** add your own address to `OUTBOUND_ALLOWLIST`, deploy, then send a message to it.
+  - **Expected:** `disposition: "sent"`, `outcome: "Sent."`; the mail arrives **exactly once**; **one** copy appears in Sent, marked read (`sentCopySaved: true`).
+  - **If it fails:** no copy in Sent (`sentCopySaved: false`) or a duplicate: record it (iCloud does not reliably save sent mail; the bridge saves the copy itself). An SMTP login refused with `upstream_auth_failed` while reading works points to `MAIL_ADDRESS`.
+  - Observed: ______________________________
+
+- [ ] **4.10 Send to a non-allowlisted address becomes a draft** (`mail_send`)
+  - **Do:** send to your test address that is **not** on the allowlist.
+  - **Expected:** `disposition: "draft"` with `gate.reason: "not_allowlisted"` and an `outcome` that starts "Not sent: saved as a draft…"; the draft is in Drafts; **nothing** arrives at that address.
+  - **If it fails:** if the mail arrives, the gate failed. Turn on the kill switch immediately and report.
+  - Observed: ______________________________
+
+- [ ] **4.11 An invitation to your @me.com alias is recognised** (`calendar_respond`)
+  - **Do:** have an allowlisted organizer (or another account of yours, added to the allowlist for this test) send a calendar invitation to your `@me.com` (or `@mac.com`) alias, then ask Claude to accept it.
+  - **Expected:** the response succeeds (no `not_found` with reason `not_invited`).
+  - **If it fails:** `not_invited` means your alias is not recognised as you. The bridge derives aliases only from `MAIL_ADDRESS` when its domain is icloud.com, me.com or mac.com, and has no variable for others. Record it.
+  - Observed: ______________________________
+
+- [ ] **4.12 HTML mail with hidden text** (U-11: the HTML-to-text formatter)
+  - **Do:** send yourself an HTML email with visible text, text hidden with `display:none` (and, separately, `font-size:0`), an HTML comment and a remote image, then `mail_get` it.
+  - **Expected:** the body contains only the visible text; the hidden text, the comment and the image are absent; links appear as `text [url]`.
+  - **If it fails:** hidden text is returned: report it (the design's fallback is a per-tag formatter in code).
+  - Observed: ______________________________
+
+- [ ] **4.13 Attachments** (optional)
+  - **Do:** `mail_get` a message with a text attachment and one with a PDF or image, then `mail_get_attachment` each.
+  - **Expected:** both are listed by `mail_get`; the text attachment is returned; the binary one gives `unsupported` (`binary_attachment`).
+  - **If it fails:** report it.
+  - Observed: ______________________________
+
+- [ ] **4.14 Moving into Drafts or Sent is refused** (`mail_update`, SEC-60)
+  - **Do:** ask Claude to move a test message from your inbox to `drafts`, then to `Sent Messages` (the exact folder name).
+  - **Expected:** both refused with `gate_refused`, reason `protected_folder`; the message stays in the inbox. Moving a message *out of* Drafts to your test folder works.
+  - **If it fails:** a message that ends up in Drafts or Sent is a gate failure; move it back by hand, turn on the kill switch and report.
+  - Observed: ______________________________
+
+- [ ] **4.15 The optional Trash cap** (`mail_update`, SEC-64) — optional: do it only if you want to check the cap mechanism, or you plan to run with a Trash cap
+  - **Shipped configuration:** there is no Trash cap, so skip this item unless you want to test the mechanism. (Item 4.7 already shows that a move to Trash with no cap set is counted in `usageToday.mailTrash` and not refused.)
+  - **Do:** temporarily add `"LIMIT_MAIL_TRASH_PER_DAY": "1"` to `vars` and deploy. Ask Claude to trash **two** test messages in one call. Then either delete that line to go back to no cap, or set the value you want to keep (for example `"50"`), and deploy again.
+  - **Expected:** the call is refused with `daily_cap_reached`, reason `daily_trash_cap`, and the hint "The owner has set a daily limit on moving messages to Trash and today's limit is reached, so nothing was moved. …"; **both** messages stay where they were. (If you already trashed one today in 4.7, even one message is refused.) While the cap is set, `account_info` shows `limits.mailTrashPerDay` as `1`.
+  - **If it fails:** messages moved despite the cap: report it. If `health.configProblems` shows `limit_mail_trash_per_day_invalid`, the value was not a whole number from 0 to 500.
+  - Observed: ______________________________
+
+## 5. Calendar
+
+Use a test calendar, and a second calendar that you share with another person or account of yours (for 5.1 and 5.5).
+
+- [ ] **5.1 List calendars; shared calendars show `shared: true`** (U-14)
+  - **Do:** `calendar_list_calendars`.
+  - **Expected:** your personal calendars show `shared: false, writable: true` (one has `isDefault: true`); the calendar you shared shows `shared: true, writable: false`; subscribed or read-only ones show `readOnly: true` or `shared: true`.
+  - **If it fails:** a calendar you know is shared shows `shared: false`. Then iCloud does not report the sharing properties the bridge checks (U-14), and the shared-calendar protection cannot detect sharing. Fallback: set the constant `SHARING_PROPS_TRUSTED` to `false` in the calendar code; every calendar except the lowest-order writable one is then treated as shared unless it is listed in `CALENDAR_WRITE_SHARED`. This is a code change; report it.
+  - Observed: ______________________________
+
+- [ ] **5.2 A timed event in another time zone** (U-4)
+  - **Do:** create an event with an explicit time zone different from yours (for example 15:00 `America/New_York`), then check it on your Mac **and** iPhone.
+  - **Expected:** both devices show it at the correct local time.
+  - **If it fails:** wrong times, or iCloud rejecting the event, point to the generated time-zone data (U-4). Fallback: set the constant `EMIT_TZID` to `false` in the calendar code (non-recurring events are then written in UTC); report it.
+  - Observed: ______________________________
+
+- [ ] **5.3 A weekly event across a DST change; edit one instance; delete one instance** (`calendar_update_event`, `calendar_delete_event`)
+  - **Do:** create a weekly event that spans a daylight-saving change (a few months ahead) and list its instances. Change the title of **one** instance (`scope: "this"` with its `recurrenceId`), then delete **one other** instance (`scope: "this"`). Also try `scope: "all"` for a time change.
+  - **Expected:** instances keep the same *local* time across the change; only the chosen instance changes or disappears; your devices agree.
+  - **If it fails:** wrong instance times after the change (U-4), or `invalid_input` on `rrule`: record the exact input and result.
+  - Observed: ______________________________
+
+- [ ] **5.4 A non-allowlisted attendee is stripped, no invitation** (`calendar_create_event`)
+  - **Do:** create an event with your non-allowlisted test address as attendee. Then create one with an allowlisted attendee.
+  - **Expected:** the first event is created **without** attendees, with `gate.decision: "stripped"`, the address under `removed`, an `outcome` starting "Created. WITHOUT attendees…", and **no invitation** arrives at the test address. The second is created with the attendee, and an invitation is sent from your address.
+  - **If it fails:** an invitation reaching the non-allowlisted address is a gate failure; turn on the kill switch and report.
+  - Observed: ______________________________
+
+- [ ] **5.5 Creating in a shared calendar is refused** (`calendar_create_event`)
+  - **Do:** try to create an event in the shared calendar from 5.1 (give its `calendarId`).
+  - **Expected:** `gate_refused` with reason `shared_calendar`; nothing appears in the shared calendar. (If you published a calendar, check that too.)
+  - **If it fails:** the event was created: use the fallback under 5.1 (U-14) and keep `CALENDAR_WRITE_SHARED` empty.
+  - Observed: ______________________________
+
+- [ ] **5.6 Respond to an invitation** (`calendar_respond`)
+  - **Do:** accept an invitation from an **allowlisted** organizer; then try one from a non-allowlisted organizer.
+  - **Expected:** the first succeeds and iCloud notifies the organizer; the second returns `gate_refused` (`organizer_not_allowlisted`).
+  - **If it fails:** report it.
+  - Observed: ______________________________
+
+- [ ] **5.7 The backup appears on `/owner` and re-imports**
+  - **Do:** update one test event and delete another (scope `all`). Sign in to `/owner`, find the backups, **Download** them, and import the `.ics` files into Calendar.
+  - **Expected:** one backup per overwrite or delete (matching `backupId` in the tool result and `b<id>` in the audit row); the files are named `backup-<id>.ics`; importing restores the previous version. `usageToday.deletes` went up by one for the scope-`all` delete. The storage line under the backups shows the count and bytes.
+  - **If it fails:** a missing backup is a failure of the safety net; stop deleting and report.
+  - Observed: ______________________________
+
+- [ ] **5.8 A recurring event that cannot be expanded** (SEC-59)
+  - **Do:**
+    1. Ask Claude to create an event with `rrule` `FREQ=DAILY;BYMONTH=2;BYMONTHDAY=30` ("every 30 February").
+    2. On your Mac, save this as `never.ics` and import it into your test calendar with Calendar → **File → Import**:
+
+       ```
+       BEGIN:VCALENDAR
+       VERSION:2.0
+       PRODID:-//live-test//EN
+       BEGIN:VEVENT
+       UID:live-test-never-0001
+       DTSTAMP:20260101T000000Z
+       DTSTART:20260101T090000Z
+       DTEND:20260101T093000Z
+       RRULE:FREQ=DAILY;BYMONTH=2;BYMONTHDAY=30
+       SUMMARY:Live test - never expands
+       END:VEVENT
+       END:VCALENDAR
+       ```
+
+    3. Ask Claude to list events for January 2026 (`calendar_list_events`), then to get that event for one instance (`calendar_get_event` with its `eventId` and `recurrenceId` `2026-01-01T09:00:00Z`), then to delete the whole event (`calendar_delete_event`, scope `all`).
+  - **Expected:** step 1 is refused with `invalid_input`, field `rrule`, and nothing is created. In step 3 the listing works and returns your other events; the imported event appears **once**, with `recurrenceUnexpanded: true`; the page has `skipped: 1` and a `note` saying recurring events could not be expanded safely. The single-instance request returns `unsupported`, reason `recurrence_unsafe`. The scope-`all` delete succeeds (with a backup).
+  - **If it fails:** a listing that times out or fails with `internal`, or a Worker error in the logs: delete the event in Apple Calendar at once and report. (If Apple Calendar itself refuses to import the file, record that; the read-side check then cannot be done this way.)
+  - Observed: ______________________________
+
+## 6. Contacts
+
+Use disposable contacts, ideally one created in Apple Contacts with a custom label, a photo and a group membership.
+
+- [ ] **6.1 Search the real address book; record timings** (U-16)
+  - **Do:** `contacts_search` with no query (limit 25), then with a name; run the first search again.
+  - **Expected:** results sorted by name; groups are not listed; the repeated search is fast (the bridge keeps an index).
+  - **If it fails:** a very slow first search (the first sync of a large address book may approach the 120-second budget above roughly 10,000 cards) or a timeout: record the address-book size and both timings. There is no setting for this; retry once.
+  - Observed (first / second timing, address-book size): ______________________________
+
+- [ ] **6.2 Create a contact with a custom label** (U-5; `contacts_upsert`)
+  - **Do:** create a contact with a custom-labelled email (for example the label "school"); look at it in Contacts on your Mac and iPhone.
+  - **Expected:** the contact appears with the right name and label on both devices.
+  - **If it fails:** a missing or garbled label points to vCard lines that iCloud or your devices do not accept (U-5); record exactly what you see.
+  - Observed: ______________________________
+
+- [ ] **6.3 Edit an Apple-created contact: nothing else changes; replacing or renaming is refused** (`contacts_upsert`, SEC-46, SEC-61)
+  - **Do:** take the disposable contact created in Apple Contacts.
+    1. Change only its job title (`title`), leaving every other field out.
+    2. Try to replace its email with a different one.
+    3. Try to change its full name.
+    4. Add a second phone, keeping the existing phone values in the list.
+  - **Expected:** after step 1 the contact still has its **photo, labels and group membership** and every other field. Step 2 returns `gate_refused` (`contact_point_protected`, field `emails`). Step 3 returns `gate_refused` (`contact_point_protected`, field `fullName`) with a hint that the name can only be filled in when empty. Step 4 succeeds.
+  - **If it fails:** a lost photo, label or group after a simple edit: record it and stop editing real contacts. A replaced email or a changed name: gate failure; turn on the kill switch and report.
+  - Observed: ______________________________
+
+- [ ] **6.4 A duplicate name is refused** (`contacts_upsert`, SEC-61)
+  - **Do:** ask Claude to create a new contact with exactly the same name as an existing one (for example the disposable contact), but with a different email. Then try the same name in different capitals.
+  - **Expected:** both refused with `gate_refused`, reason `duplicate_contact_name`, `ids` naming the existing contact, and a hint to add the email to that contact instead. No new contact appears.
+  - **If it fails:** a second contact with the same name is created: delete it, and report.
+  - Observed: ______________________________
+
+- [ ] **6.5 Delete a contact and restore it from its backup** (`contacts_delete`)
+  - **Do:** delete the disposable contact, **Download** its backup (`backup-<id>.vcf`) on `/owner`, and import it into Contacts.
+  - **Expected:** the contact disappears; a `.vcf` backup is available; importing restores it with its details.
+  - **If it fails:** a missing backup is a safety-net failure; stop deleting and report.
+  - Observed: ______________________________
+
+## 7. Concurrency, lifetime and Duet
+
+- [ ] **7.1 Connect from Duet** (U-2)
+  - **Do:** start a Claude Duet session with this connector available (Duet uses the connectors on your Claude account; enable it for the session if Duet asks). Ask for `account_info` and one read call.
+  - **Expected:** both work without a new authorization (the connection you made in section 3 is reused).
+  - **If it fails:** record what Duet shows. If it asks to connect again, arm first and approve with your passkey.
+  - Observed: ______________________________
+
+- [ ] **7.2 Parallel tool calls** (U-2)
+  - **Do:** in a Duet session, ask for several independent mail lookups at once (for example three searches in parallel).
+  - **Expected:** all succeed. Record any `busy` results.
+  - **If it fails:** frequent `busy`: raise `IMAP_MAX_CONNECTIONS` to 3 (never above; Apple allows only about five per account) and deploy.
+  - Observed: ______________________________
+
+- [ ] **7.3 A session longer than 15 minutes** (U-2)
+  - **Do:** keep a Duet session going for more than 15 minutes (access tokens last 15) and make a call at the end.
+  - **Expected:** the call succeeds, because Claude refreshes the token without asking you.
+  - **If it fails:** the connector needs re-authorization mid-session: record what Duet does and how it reports `invalid_token`.
+  - Observed: ______________________________
+
+- [ ] **7.4 Kill switch while Duet is mid-session** (U-2)
+  - **Do:** while a session is active, **Turn ON** the kill switch on `/owner`, make a call, then **Turn off** and make another call.
+  - **Expected:** while on, calls fail with 503 `temporarily_unavailable` (a `kill_switch` event in `wrangler tail`); after turning it off the **same connection recovers** without re-authorizing.
+  - **If it fails:** record how Duet shows the failure and whether the connection survives.
+  - Observed: ______________________________
+
+- [ ] **7.5 How errors look to Duet** (U-2)
+  - **Do:** trigger a harmless error (for example `mail_get` with a made-up but well-formed id, or a calendar write to the shared calendar).
+  - **Expected:** Duet receives an error result (`isError`) with a code and a correlation id, and continues sensibly.
+  - **If it fails:** record the behaviour.
+  - Observed: ______________________________
+
+- [ ] **7.6 An unattended or scheduled Duet run** (U-19)
+  - **Do:** set up a Duet run that happens while you are away (scheduled, or left running), using a harmless read such as "every morning, tell me how many unread emails I have". Let it run at least once more than 15 minutes after you last used the connector, and ideally again a day later.
+  - **Expected:** the run uses the connector without you: access tokens are refreshed automatically. Record whether it works, and what happens when the connection eventually needs a new authorization (after a revoke, or the 30-day or 14-day-idle expiry): the run can only fail until you arm and approve.
+  - **If it fails:** a run that cannot use the connector at all without you: record what Duet reports. There is no bridge-side fallback; the arming and passkey requirement for new authorizations is deliberate.
+  - Observed: ______________________________
+
+## 8. Failure paths
+
+- [ ] **8.1 A wrong app-specific password trips the circuit breaker; restoring it closes the breaker**
+  - **Do:** in your own terminal run `pnpm exec wrangler secret put APPLE_APP_PASSWORD` and enter a deliberately wrong value. Make mail calls from Claude. Then run the same command and enter the **real** password again.
+  - **Expected:** calls first return `upstream_auth_failed`; after three failures in a row, `circuit_open` (no further Apple traffic; `account_info` shows `health.circuitOpen: true`; the owner page shows the breaker **OPEN**; the log shows a `circuit` event with `reason: "opened"`). After you restore the secret, the breaker closes by itself and calls work again.
+  - **If it fails:** a breaker that stays open after the secret is restored: click **Reset** on `/owner` and record it. Do not repeat the test: each failure is a real login attempt against Apple.
+  - Observed: ______________________________
+
+- [ ] **8.2 Revoking one grant forces re-authorization with arming**
+  - **Do:** on `/owner`, click **Revoke** on the grant. Make a call from Claude. Reconnect once **without** arming, then arm and reconnect.
+  - **Expected:** calls fail with 401 after revocation (allow up to a few minutes: single-grant revocation relies on KV and the current access token can last until it expires); reconnecting without arming is refused after the passkey; with arming it succeeds.
+  - **If it fails:** a revoked grant that still works after 15 minutes: turn on the kill switch and report.
+  - Observed: ______________________________
+
+- [ ] **8.3 "Revoke all grants" is immediate**
+  - **Do:** with a working connection, click **Revoke all grants** on `/owner`, then immediately make a call from Claude.
+  - **Expected:** the call fails with 401 (`invalid_token`) at once; `wrangler tail` shows an `auth_reject` with `reason: "grant_stale"`. Arm and reconnect, and calls work again.
+  - **If it fails:** a call that still works after "Revoke all grants": turn on the kill switch and report.
+  - Observed: ______________________________
+
+## 9. Logs and IPv6
+
+- [ ] **9.1 Logs contain no sensitive data**
+  - **Do:** with `pnpm exec wrangler tail` running, make a varied set of calls (mail search, get and send; calendar create; contact search), then read the captured output. Also search the dashboard logs (**Workers & Pages → Observability**) for your email address and a subject you used.
+  - **Expected:** one JSON line per event with only the allowed fields (`level`, `event`, `cid`, `route`, `status`, `tool`, `code`, `reason`, …). **No** tokens, email addresses, subjects, message, event or contact ids, or password. (The OAuth library may print grant or client ids in failure paths; those are identifiers and are accepted.)
+  - **If it fails:** any secret or content in the logs: turn on the kill switch, then report with the line (redacted).
+  - Observed: ______________________________
+
+- [ ] **9.2 No `ip_reject` events from Claude** (U-7)
+  - **Do:** search the captured logs (and the dashboard logs for the whole test period) for `ip_reject`.
+  - **Expected:** none from Claude's traffic. (Your own `curl` tests and internet scanners will appear; ignore those.)
+  - **If it fails:** Claude is connecting over IPv6 or from other ranges. Add the observed range to `IP_ALLOWLIST_EXTRA` and the WAF rule and deploy; as a last resort set `IP_ALLOWLIST_MODE` to `"off"`.
+  - Observed: ______________________________
+
+- [ ] **9.3 Set up at least one alert**
+  - **Do:** in Cloudflare, create a notification on your Worker's logs for `event = "circuit"` and `reason = "opened"` (see [OPERATIONS.md](OPERATIONS.md#nothing-alerts-you-automatically)). If you repeat 8.1, check that it fires.
+  - **Expected:** you receive the alert.
+  - **If it fails:** the bridge itself never alerts you; check the owner page regularly instead.
+  - Observed: ______________________________
+
+---
+
+## Index of unverified items
+
+| Item | What it is | Where it is checked | Fallback if it fails |
+|---|---|---|---|
+| U-1 | Claude lets you enter your own OAuth client | 3.2 | `OAUTH_CLIENT_MODE` = `"cimd"` (weaker; see 3.7) |
+| U-2 | How Duet handles custom connectors (connecting, refresh, parallel calls, `isError`) | 7.1–7.5 | none; record the behaviour |
+| U-3 | IMAP capabilities after login (MOVE/UIDPLUS) | 4.7 | moves return `unsupported` |
+| U-4 | iCloud accepts the generated time-zone data | 5.2, 5.3 | constant `EMIT_TZID = false` (code) |
+| U-5 | iCloud and devices accept the vCard lines | 6.2, 6.3 | none; record what is wrong |
+| U-6 | Server-side TEXT and non-ASCII search | 4.5 | `unsupported`; use ASCII terms |
+| U-7 | Anthropic connecting from other ranges (IPv6) | 3.3, 9.2 | `IP_ALLOWLIST_EXTRA` plus the WAF rule, or `IP_ALLOWLIST_MODE` = `"off"` |
+| U-8 | The OAuth library's actual well-known paths | 1.1 | covered by automated tests |
+| U-9 | Headers set by the OAuth library's consent helpers | 3.4 | covered by automated tests |
+| U-10 | What `secrets.required` does at deploy | not used | avoided by design |
+| U-11 | HTML-to-text formatter behaviour | 4.12 | per-tag formatter (code) |
+| U-12 | The WebAuthn library on the Workers runtime | 2.1 | WebCrypto verification (code) |
+| U-13 | MCP SDK result shapes | `pnpm run test:e2e` | escalate; never hand-patch |
+| U-14 | iCloud reports calendar-sharing properties | 5.1, 5.5 | constant `SHARING_PROPS_TRUSTED = false` (code) |
+| U-15 | Whether Claude sends `Origin`, and which callback it uses | 3.3, 3.4 | `OAUTH_EXTRA_REDIRECT_URI`, then rotate the client |
+| U-16 | CardDAV first-sync speed on a large address book | 6.1 | retry; record |
+| U-17 | App-specific password with or without hyphens | 4.0a | store it without hyphens |
+| U-18 | IMAP login with the full address or the local part | 4.0a | `IMAP_USERNAME` = the local part |
+| U-19 | Unattended or scheduled Duet runs (refresh without you; re-authorization needs you) | 7.6 | none; re-authorize when needed |
+| U-20 | Which username CalDAV/CardDAV accept | 4.0b | `DAV_USERNAME` = your `@icloud.com` address |
+
+**When you are done:** keep this file with your observed results. Any failed gate or security check (2.3, 2.6, 3.5, 3.7, 4.10, 4.14, 5.4, 5.5, 6.3, 6.4, 8.2, 8.3) is a stop-and-report condition. Fix the cause, or switch off the affected capability family, before relying on the bridge.

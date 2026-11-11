@@ -1,0 +1,11 @@
+# folder|maildir flags (sorted letters: D draft, F flagged, R answered, S seen)|file|INTERNALDATE (UTC)
+INBOX||01-welcome.eml|2026-10-01T09:00:00Z
+INBOX|S|02-umlaut.eml|2026-10-02T08:30:00Z
+INBOX|FS|03-flagged.eml|2026-10-03T08:15:00Z
+INBOX|S|04-attachment.eml|2026-10-04T12:00:00Z
+INBOX|S|05-thread-root.eml|2026-10-05T09:00:00Z
+INBOX|RS|06-thread-reply.eml|2026-10-05T11:00:00Z
+Sent Messages|S|10-sent.eml|2026-10-06T14:00:00Z
+Drafts|DS|11-draft.eml|2026-10-07T15:00:00Z
+Junk||12-junk.eml|2026-10-08T03:00:00Z
+Archive|S|13-archive.eml|2026-10-09T16:00:00Z

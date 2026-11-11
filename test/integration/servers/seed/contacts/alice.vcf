@@ -1,0 +1,14 @@
+BEGIN:VCARD
+VERSION:3.0
+PRODID:-//Apple Inc.//iOS 17.0//EN
+N:Example;Alice;;;
+FN:Alice Example
+ORG:Example Corp;
+item1.EMAIL;type=INTERNET;type=pref:alice@example.com
+item1.X-ABLabel:_$!<Work>!$_
+TEL;type=CELL;type=VOICE;type=pref:+1 555 0100
+item2.URL;type=pref:https://alice.example.com
+item2.X-ABLabel:_$!<HomePage>!$_
+X-CUSTOM-LINE:keep me exactly
+UID:seed-alice@itest
+END:VCARD

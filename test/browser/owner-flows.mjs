@@ -1,0 +1,820 @@
+// Real-browser check of the owner-facing flows (opt-in, manual; not part of `pnpm test`). See README.md.
+//
+// Drives headless Chromium with a CDP virtual authenticator against `wrangler dev` (start-worker.sh) and covers:
+// first-time setup (resident key required; a non-discoverable authenticator cannot enroll), sign-out/sign-in with
+// discoverable credentials, the owner page and every owner action (OAuth client create/rotate, single-use action
+// tokens, second passkey and its deletion, kill switch, arm/disarm, circuit reset, revoke one/all grants), complete
+// OAuth authorization-code flows acting as Claude's client (metadata, PKCE S256, consent with a fresh passkey
+// assertion, code exchange, MCP tools/list with every family, refresh), the grants-not-valid-before epoch, the MCP
+// rate-limit keying, and the negative checks. Every page is watched for CSP violations, script errors and console
+// errors.
+//
+//   PW_DIR=/tmp/pw WORK=/tmp/bridge-browser node test/browser/owner-flows.mjs
+//
+// Expects a FRESH Worker state (setup not yet completed): start-worker.sh with an empty $WORK/state.
+import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
+import https from 'node:https';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import tls from 'node:tls';
+
+const HOST = process.env.BRIDGE_HOST ?? 'mcp.example.com';
+const ORIGIN = `https://${HOST}`;
+const RESOURCE = `${ORIGIN}/mcp`;
+const WORK = process.env.WORK ?? '/tmp/bridge-browser';
+const REDIRECT_URI = 'https://claude.ai/api/mcp/auth_callback';
+const MCP_VERSION = '2026-07-28';
+const RL_AUTH_BUDGET = 26; // RL_AUTH allows 30 requests / 60 s per IP; keep a margin.
+// Sent by /authorize/decision (and shown) only after a successful passkey assertion: src/auth/authorize.ts NOT_ARMED_MESSAGE.
+const NOT_ARMED_TEXT = 'Not approved: this bridge was not armed for a new connection. If you are connecting your own Claude, click Connect Claude now on your owner page, then start again from Claude itself; do not reuse this page or any link someone sent you. If you did not start this from your own Claude, close this page.';
+// src/auth/owner.ts STALE_FORM_MESSAGE: a resubmitted or stale owner form.
+const STALE_FORM_TEXT = 'This owner form was already submitted, so nothing was changed this time. If you just created or rotated the OAuth client, the client ID and secret you were shown are still the current ones. Open the owner page again to continue.';
+const PASSKEY_FAILED_TEXT = 'The passkey prompt was cancelled or failed.';
+// DESIGN §7: every tool of the seven enabled families (account_info is always listed).
+const EXPECTED_TOOLS = [
+  'account_info',
+  'mail_list_folders', 'mail_search', 'mail_get', 'mail_get_attachment', 'mail_update', 'mail_draft', 'mail_send',
+  'calendar_list_calendars', 'calendar_list_events', 'calendar_get_event', 'calendar_create_event', 'calendar_update_event',
+  'calendar_delete_event', 'calendar_respond',
+  'contacts_search', 'contacts_get', 'contacts_upsert', 'contacts_delete',
+];
+
+const requireFrom = createRequire(process.env.PW_DIR ? path.join(process.env.PW_DIR, 'package.json') : import.meta.url);
+const { chromium } = requireFrom('playwright');
+
+const ca = readFileSync(path.join(WORK, 'ca.pem'));
+const spki = readFileSync(path.join(WORK, 'leaf.spki'), 'utf8').trim();
+const envFile = readFileSync(path.join(WORK, 'bridge.env'), 'utf8');
+const SETUP_TOKEN = /^SETUP_TOKEN=(.+)$/m.exec(envFile)?.[1]?.trim();
+if (!SETUP_TOKEN) throw new Error(`no SETUP_TOKEN in ${WORK}/bridge.env`);
+
+// ----------------------------------------------------------------------------------------------- reporting
+const results = [];
+const issues = { csp: [], pageErrors: [], consoleErrors: [], consoleExpected: [], requestFailed: [] };
+let currentStep = 'init';
+function step(name) {
+  currentStep = name;
+  console.log(`\n=== ${name}`);
+}
+function check(name, ok, evidence) {
+  results.push({ step: currentStep, name, ok: Boolean(ok), evidence });
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${evidence !== undefined ? `  — ${typeof evidence === 'string' ? evidence : JSON.stringify(evidence)}` : ''}`);
+  return Boolean(ok);
+}
+const notes = [];
+function note(name, text) {
+  notes.push({ step: currentStep, name, text });
+  console.log(`NOTE  ${name}  — ${text}`);
+}
+function must(name, ok, evidence) {
+  if (!check(name, ok, evidence)) throw new Error(`required check failed: ${name}`);
+}
+
+// ----------------------------------------------------------------------------------------------- RL_AUTH pacing
+const authHits = [];
+function noteHit(url) {
+  try {
+    const u = new URL(url);
+    if (u.host === HOST && u.pathname !== '/mcp') authHits.push(Date.now());
+  } catch { /* ignore */ }
+}
+async function budget(needed) {
+  for (;;) {
+    const now = Date.now();
+    while (authHits.length > 0 && authHits[0] < now - 61_000) authHits.shift();
+    if (authHits.length + needed <= RL_AUTH_BUDGET) return;
+    const wait = authHits[0] + 61_500 - now;
+    console.log(`  (pacing for RL_AUTH: ${authHits.length} requests in the last minute, waiting ${Math.ceil(wait / 1000)} s)`);
+    await new Promise((r) => setTimeout(r, wait));
+  }
+}
+
+// ----------------------------------------------------------------------------------------------- Node client (acts as Claude)
+function api(method, p, { headers = {}, body, count = true } = {}) {
+  if (count) noteHit(`${ORIGIN}${p}`);
+  return new Promise((resolve, reject) => {
+    const data = body === undefined ? undefined : Buffer.from(body);
+    const req = https.request({
+      host: '127.0.0.1', port: 443, servername: HOST, ca, method, path: p,
+      checkServerIdentity: (_h, cert) => tls.checkServerIdentity(HOST, cert),
+      headers: { Host: HOST, ...(data ? { 'Content-Length': String(data.length) } : {}), ...headers },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+    if (data) req.write(data);
+    req.end();
+  });
+}
+const json = (r) => { try { return JSON.parse(r.text); } catch { return null; } };
+const b64u = (buf) => Buffer.from(buf).toString('base64url');
+const basic = (id, secret) => `Basic ${Buffer.from(`${encodeURIComponent(id)}:${encodeURIComponent(secret)}`).toString('base64')}`;
+
+function rpcOf(r) {
+  const ct = String(r.headers['content-type'] ?? '');
+  if (ct.includes('text/event-stream')) {
+    const line = r.text.split('\n').find((l) => l.startsWith('data:'));
+    return line ? JSON.parse(line.slice(5)) : null;
+  }
+  return json(r);
+}
+let rpcId = 1;
+function mcpCall(accessToken, method, params = {}, name) {
+  const body = {
+    jsonrpc: '2.0', id: rpcId++, method,
+    params: { ...params, _meta: {
+      'io.modelcontextprotocol/protocolVersion': MCP_VERSION,
+      'io.modelcontextprotocol/clientCapabilities': {},
+      'io.modelcontextprotocol/clientInfo': { name: 'browser-check', version: '1' },
+    } },
+  };
+  return api('POST', '/mcp', {
+    headers: {
+      Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
+      'MCP-Protocol-Version': MCP_VERSION, 'Mcp-Method': method, ...(name ? { 'Mcp-Name': name } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+}
+const toolsList = (accessToken) => mcpCall(accessToken, 'tools/list');
+/** /token with client_secret_basic. */
+function tokenRequest(clientId, secret, params) {
+  return api('POST', '/token', {
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: basic(clientId, secret) },
+    body: new URLSearchParams(params).toString(),
+  });
+}
+/** The grant id inside an issued token (`<user>:<grant>:<secret>`). */
+const grantIdOf = (token) => String(token).split(':')[1];
+
+// ----------------------------------------------------------------------------------------------- browser
+const browser = await chromium.launch({
+  args: [
+    `--host-resolver-rules=MAP ${HOST} 127.0.0.1, MAP * ~NOTFOUND`,
+    `--ignore-certificate-errors-spki-list=${spki}`,
+  ],
+});
+const context = await browser.newContext({ ignoreHTTPSErrors: false });
+const intercepted = [];
+await context.route('https://claude.ai/**', (route) => {
+  intercepted.push(route.request().url());
+  return route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>intercepted</title><p>intercepted callback</p>' });
+});
+await context.exposeBinding('__cspViolation', (_src, v) => {
+  issues.csp.push({ step: currentStep, ...v });
+  console.log(`  CSP VIOLATION ${JSON.stringify(v)}`);
+});
+await context.addInitScript(() => {
+  document.addEventListener('securitypolicyviolation', (e) => {
+    window.__cspViolation({ directive: e.violatedDirective, blocked: e.blockedURI, line: e.lineNumber, source: e.sourceFile, url: location.href });
+  });
+});
+let expectHttpErrors = false;
+const page = await context.newPage();
+page.on('dialog', (d) => { console.log(`  dialog accepted: ${d.message()}`); d.accept(); });
+page.on('pageerror', (e) => { issues.pageErrors.push({ step: currentStep, message: String(e) }); console.log(`  PAGE ERROR ${e}`); });
+page.on('console', (m) => {
+  const entry = { step: currentStep, type: m.type(), text: m.text(), url: page.url() };
+  if (m.type() === 'error' || m.type() === 'warning') {
+    const resourceLoad = /^Failed to load resource: the server responded with a status of (4\d\d)/.exec(m.text());
+    if (resourceLoad && expectHttpErrors) { issues.consoleExpected.push(entry); console.log(`  console (expected): ${m.text()}`); return; }
+    issues.consoleErrors.push(entry);
+    console.log(`  CONSOLE ${m.type()}: ${m.text()} @ ${page.url()}`);
+  }
+});
+page.on('request', (r) => noteHit(r.url()));
+page.on('requestfailed', (r) => {
+  const u = r.url();
+  if (u.startsWith('https://claude.ai/')) return;
+  issues.requestFailed.push({ step: currentStep, url: u, failure: r.failure()?.errorText });
+  console.log(`  REQUEST FAILED ${u} ${r.failure()?.errorText}`);
+});
+const htmlResponses = [];
+page.on('response', (r) => {
+  if (r.request().resourceType() === 'document' && new URL(r.url()).host === HOST) {
+    htmlResponses.push({ url: r.url(), status: r.status(), csp: r.headers()['content-security-policy'] ?? null });
+  }
+});
+
+const cdp = await context.newCDPSession(page);
+await cdp.send('WebAuthn.enable', { enableUI: false });
+async function addAuthenticator({ resident = true } = {}) {
+  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
+    options: {
+      protocol: 'ctap2', ctap2Version: 'ctap2_1', transport: 'internal', hasResidentKey: resident,
+      hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true,
+    },
+  });
+  return authenticatorId;
+}
+const removeAuthenticator = (authenticatorId) => cdp.send('WebAuthn.removeVirtualAuthenticator', { authenticatorId });
+const creds = async (id) => (await cdp.send('WebAuthn.getCredentials', { authenticatorId: id })).credentials;
+/** A fresh authenticator holding copies of `saved` credentials ("the same device again"); `resident:false` strips discoverability. */
+async function authenticatorWith(saved, { resident = true, bump = 1 } = {}) {
+  const id = await addAuthenticator({ resident });
+  for (const c of saved) {
+    await cdp.send('WebAuthn.addCredential', { authenticatorId: id, credential: {
+      credentialId: c.credentialId, isResidentCredential: resident && c.isResidentCredential, rpId: c.rpId, privateKey: c.privateKey,
+      userHandle: c.userHandle, signCount: c.signCount + bump,
+    } });
+  }
+  return id;
+}
+
+const statusText = (id = 'status') => page.locator(`#${id}`).textContent();
+async function waitStatus(id, re) {
+  await page.waitForFunction(([i, src]) => new RegExp(src).test(document.getElementById(i)?.textContent ?? ''), [id, re.source], { timeout: 15_000 });
+  return (await statusText(id)).trim();
+}
+const actionButton = (action) => page.locator(`form:has(input[name="action"][value="${action}"]) button[type="submit"]`);
+async function goto(p) {
+  const r = await page.goto(`${ORIGIN}${p}`);
+  return r;
+}
+const dd = (label) => page.locator(`dt:text-is("${label}") + dd`);
+function authorizeUrl(clientId, challenge, state) {
+  const q = new URLSearchParams({
+    response_type: 'code', client_id: clientId, redirect_uri: REDIRECT_URI, code_challenge: challenge,
+    code_challenge_method: 'S256', resource: RESOURCE, scope: 'mcp', state,
+  });
+  return `${ORIGIN}/authorize?${q}`;
+}
+function pkce() {
+  const verifier = b64u(randomBytes(32));
+  return { verifier, challenge: b64u(createHash('sha256').update(verifier).digest()) };
+}
+/** Owner page → "Connect Claude now". */
+async function arm() {
+  await goto('/owner');
+  await actionButton('connect-arm').click();
+  await page.waitForURL(`${ORIGIN}/owner?notice=armed`);
+}
+/** Authorize as `clientId`, approve with a fresh passkey assertion, return the code and the PKCE verifier. */
+async function authorizeAndApprove(clientId, state) {
+  const p = pkce();
+  const r = await page.goto(authorizeUrl(clientId, p.challenge, state));
+  if (r.status() !== 200) throw new Error(`consent page answered ${r.status()}`);
+  await page.click('#approve');
+  await page.waitForURL((u) => u.href.startsWith(REDIRECT_URI), { timeout: 20_000 });
+  const cb = new URL(intercepted.at(-1));
+  const code = cb.searchParams.get('code');
+  if (!code || cb.searchParams.get('state') !== state) throw new Error(`no code in ${cb.href}`);
+  return { code, verifier: p.verifier };
+}
+const exchange = (clientId, secret, { code, verifier }) =>
+  tokenRequest(clientId, secret, { grant_type: 'authorization_code', code, redirect_uri: REDIRECT_URI, code_verifier: verifier, resource: RESOURCE });
+/** Arm, authorize, approve, exchange: returns the token response (must be 200). */
+async function connect(clientId, secret, state) {
+  await arm();
+  const a = await authorizeAndApprove(clientId, state);
+  const r = await exchange(clientId, secret, a);
+  const tok = json(r);
+  if (r.status !== 200 || !tok?.access_token) throw new Error(`token exchange failed: ${r.status} ${r.text}`);
+  return tok;
+}
+/** The hidden fields of the (visible) owner form for `action`. */
+const formFields = (action) => page.locator(`form:has(input[name="action"][value="${action}"])`).first().evaluate((f) => Object.fromEntries([...f.querySelectorAll('input')].map((i) => [i.name, i.value])));
+/** Re-POST an owner form from outside the page (the browser's cookies, the page's Origin). */
+async function replayForm(fields) {
+  const cookie = (await context.cookies(ORIGIN)).map((c) => `${c.name}=${c.value}`).join('; ');
+  return api('POST', '/owner/action', {
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: ORIGIN, Cookie: cookie },
+    body: new URLSearchParams(fields).toString(),
+  });
+}
+const mcpStatus = async (access) => (await toolsList(access)).status;
+const grantIdsOnPage = () => page.locator('h2:text-is("Grants") + table tbody tr td:first-child code').allTextContents();
+
+let fatal = null;
+try {
+  // ============================================================================================ 0. configuration
+  step('0. Local configuration');
+  check('SETUP_TOKEN is strong: random, at least 32 characters, at least 12 distinct',
+    SETUP_TOKEN.length >= 32 && new Set(SETUP_TOKEN).size >= 12, { length: SETUP_TOKEN.length, distinct: new Set(SETUP_TOKEN).size });
+
+  // ============================================================================================ 1. setup
+  step('1. First-time setup');
+  await budget(10);
+  const nonResident = await addAuthenticator({ resident: false });
+  let r = await goto('/setup');
+  must('GET /setup answers 200', r.status() === 200, r.status());
+  const csp = r.headers()['content-security-policy'] ?? '';
+  check('setup page carries the nonce CSP', /script-src 'nonce-[A-Za-z0-9_-]+'/.test(csp) && csp.includes("default-src 'none'"), csp);
+  check('setup page text', (await page.locator('h1').textContent()) === 'Enroll the owner passkey', await page.locator('h1').textContent());
+
+  // A resident (discoverable) key is REQUIRED at registration: an authenticator that cannot create one cannot enroll,
+  // so an owner cannot end up with a passkey they can enroll but not sign in with.
+  await page.fill('#setup-token', SETUP_TOKEN);
+  const optsResp = page.waitForResponse((x) => x.url().endsWith('/setup/options'));
+  await page.click('#enroll');
+  const optsBody = await (await optsResp).json();
+  const nrText = await waitStatus('status', /passkey prompt was cancelled or failed/);
+  check('registration options require a resident key and user verification',
+    optsBody.options?.authenticatorSelection?.residentKey === 'required' && optsBody.options?.authenticatorSelection?.requireResidentKey === true
+      && optsBody.options?.authenticatorSelection?.userVerification === 'required', optsBody.options?.authenticatorSelection);
+  check('a NON-resident authenticator cannot enroll: the browser refuses, the page says so, no credential, nothing stored',
+    nrText === PASSKEY_FAILED_TEXT && (await creds(nonResident)).length === 0 && (await page.isEnabled('#enroll')), nrText);
+  await removeAuthenticator(nonResident);
+  const authA0 = await addAuthenticator();
+  let authA = authA0;
+
+  // Negative: a wrong setup token is refused (one failure; 5 lock the address).
+  await goto('/setup');
+  expectHttpErrors = true;
+  await page.fill('#setup-token', 'x'.repeat(48));
+  const wrongResp = page.waitForResponse((x) => x.url().endsWith('/setup/options'));
+  await page.click('#enroll');
+  const wr = await wrongResp;
+  const wrongText = await waitStatus('status', /setup token is wrong|failed/);
+  expectHttpErrors = false;
+  const wrongBody = await wr.text();
+  check('NEG wrong setup token → 403 invalid_setup_token, message shown, no passkey created',
+    wr.status() === 403 && wrongText === 'The setup token is wrong.' && (await creds(authA)).length === 0,
+    { status: wr.status(), body: wrongBody, statusText: wrongText });
+  check('enroll button re-enabled after the refusal', await page.isEnabled('#enroll'));
+
+  await page.fill('#setup-token', SETUP_TOKEN);
+  await page.fill('#passkey-name', 'Laptop');
+  await page.click('#enroll');
+  await page.waitForURL(`${ORIGIN}/owner?notice=enrolled`, { timeout: 20_000 });
+  must('setup lands on /owner?notice=enrolled', true, page.url());
+  check('enrolled notice shown', ((await page.locator('#notice').textContent()) ?? '').startsWith('Passkey enrolled.'), await page.locator('#notice').textContent());
+  check('owner page warns that only one passkey is enrolled', (await page.locator('.danger').first().textContent())?.includes('Only one passkey is enrolled'));
+  const credsA = await creds(authA);
+  check('one discoverable credential created for the RP ID', credsA.length === 1 && credsA[0].isResidentCredential && credsA[0].rpId === HOST,
+    credsA.map((c) => ({ rpId: c.rpId, resident: c.isResidentCredential, signCount: c.signCount })));
+  check('passkey listed with its name', (await page.locator('h2:text("Passkeys") + table tbody tr td').first().textContent()) === 'Laptop');
+  // Enrollment is closed now, but /setup does not say so (review R-7): the same static page, and a setup attempt is
+  // answered exactly like a wrong token: 403 with the same body.
+  const closed = await api('GET', '/setup');
+  const openPageText = closed.text.replace(/nonce="[^"]*"/g, '');
+  const consumed = await api('POST', '/setup/options', {
+    headers: { 'Content-Type': 'application/json', Origin: ORIGIN }, body: JSON.stringify({ setupToken: SETUP_TOKEN }),
+  });
+  check('once the token is consumed, GET /setup is still the static page (200, not 404)',
+    closed.status === 200 && openPageText.includes('Enroll the owner passkey') && openPageText.includes('id="enroll"'), closed.status);
+  check('a setup attempt while closed is answered exactly like a wrong token (403, identical body)',
+    consumed.status === 403 && wr.status() === 403 && consumed.text === wrongBody && json(consumed)?.error === 'invalid_setup_token',
+    { closed: { status: consumed.status, body: consumed.text }, wrong: { status: wr.status(), body: wrongBody } });
+
+  // ============================================================================================ 2. sign out / in
+  step('2. Sign out and sign in (discoverable credential, empty allowCredentials)');
+  await budget(10);
+  await actionButton('logout').click();
+  await page.waitForURL(`${ORIGIN}/owner/login`);
+  check('sign-out lands on /owner/login', true, page.url());
+  await goto('/owner');
+  check('/owner without a session redirects to the login page', page.url() === `${ORIGIN}/owner/login`, page.url());
+  const loginOpts = page.waitForResponse((x) => x.url().endsWith('/owner/login/options'));
+  await page.click('#login');
+  const loginOptsBody = await (await loginOpts).json();
+  await page.waitForURL(`${ORIGIN}/owner`, { timeout: 20_000 });
+  check('passkey sign-in lands on /owner', page.url() === `${ORIGIN}/owner`, page.url());
+  check('sign-in options carry an EMPTY allowCredentials and require user verification; the browser found the resident passkey',
+    Array.isArray(loginOptsBody.options?.allowCredentials) && loginOptsBody.options.allowCredentials.length === 0 && loginOptsBody.options.userVerification === 'required',
+    { allowCredentials: loginOptsBody.options?.allowCredentials, uv: loginOptsBody.options?.userVerification });
+  check('signCount advanced on the authenticator', (await creds(authA))[0].signCount > credsA[0].signCount, (await creds(authA))[0].signCount);
+
+  step('2b. A NON-discoverable credential cannot sign in');
+  await budget(8);
+  // The owner's passkey as it would exist if it had been created without a resident key: the same key material
+  // on an authenticator with no discoverable-credential storage.
+  const savedA1 = await creds(authA);
+  await actionButton('logout').click();
+  await page.waitForURL(`${ORIGIN}/owner/login`);
+  await removeAuthenticator(authA);
+  const authNR = await authenticatorWith(savedA1, { resident: false });
+  check('the imported credential is not discoverable', (await creds(authNR)).every((c) => !c.isResidentCredential));
+  await page.click('#login');
+  // With an empty allowCredentials the browser looks only for discoverable credentials; the non-resident one is
+  // invisible. Headless Chromium with a virtual authenticator ends the ceremony at once with NotAllowedError (a
+  // real browser shows its own "no passkeys" sheet until the owner cancels or the 120 s ceremony timeout ends it).
+  await page.waitForFunction(() => /cancelled or failed/.test(document.getElementById('status')?.textContent ?? ''), null, { timeout: 150_000 });
+  const nrLoginText = (await statusText()).trim();
+  check('sign-in with a non-discoverable credential never succeeds: the page says "The passkey prompt was cancelled or failed.", still on the login page, button usable again',
+    nrLoginText === PASSKEY_FAILED_TEXT && page.url() === `${ORIGIN}/owner/login` && (await page.isEnabled('#login')), { text: nrLoginText, url: page.url() });
+  await removeAuthenticator(authNR);
+  authA = await authenticatorWith(savedA1, { resident: true });
+  await page.reload();
+  await page.click('#login');
+  await page.waitForURL(`${ORIGIN}/owner`, { timeout: 20_000 });
+  check('the same passkey as a discoverable credential signs in again', page.url() === `${ORIGIN}/owner`, page.url());
+
+  // ============================================================================================ 3. owner page
+  step('3a. Create the OAuth client (single-use action token)');
+  await budget(10);
+  check('every owner form carries the csrf token and a non-empty single-use action token',
+    await page.locator('form[action="/owner/action"]').evaluateAll((fs) => fs.length > 0 && fs.every((f) => f.querySelector('input[name="csrf"]')?.value && f.querySelector('input[name="at"]')?.value)),
+    await page.locator('form[action="/owner/action"]').count());
+  check('Active client ID is "none" before creation', (await dd('Active client ID').textContent()) === 'none');
+  await actionButton('client-rotate').click();
+  await page.waitForSelector('#client-secret');
+  let clientId = (await page.locator('#client-id').textContent()).trim();
+  let clientSecret = (await page.locator('#client-secret').textContent()).trim();
+  check('client page shows id and secret once', clientId.length > 0 && clientSecret.length > 0 && (await page.locator('h1').textContent()) === 'OAuth client created',
+    { clientId, secretLength: clientSecret.length, url: page.url() });
+
+  // Reloading the result page re-POSTs the form: the action token is spent, so nothing changes.
+  expectHttpErrors = true;
+  const reloaded = await page.reload();
+  expectHttpErrors = false;
+  const reloadText = (await page.locator('.warn').first().textContent())?.trim();
+  check('reloading the "OAuth client created" page (form resubmission) → 409 "already submitted" page, no secret shown',
+    reloaded?.status() === 409 && (await page.locator('h1').textContent()) === 'Cannot continue' && reloadText === STALE_FORM_TEXT
+      && (await page.locator('#client-secret').count()) === 0 && !(await page.content()).includes(clientSecret),
+    { status: reloaded?.status(), text: reloadText?.slice(0, 80) });
+  check('the 409 page offers "Open the owner page"', (await page.locator('a[href="/owner"]').textContent()) === 'Open the owner page');
+  await page.click('a[href="/owner"]');
+  await page.waitForURL(`${ORIGIN}/owner`);
+  check('owner page shows the active client id (unchanged by the resubmission), not the secret',
+    (await dd('Active client ID').textContent()) === clientId && !(await page.content()).includes(clientSecret));
+  check('redirect URI listed', (await dd('Redirect URIs').textContent()).includes(REDIRECT_URI));
+  let a;
+  // The secret captured BEFORE the reload is the one used for the first real code exchange below (step 4c) and for
+  // every later /token call of this client: that is the proof it still works. (A bogus authorization code is
+  // answered invalid_grant whatever the secret, so a probe with a fake code would prove nothing.)
+
+  step('3b. Add a second passkey');
+  await budget(8);
+  const savedA = await creds(authA);
+  await removeAuthenticator(authA); // "another device"
+  const authB = await addAuthenticator();
+  await page.fill('#new-passkey-name', 'Phone');
+  const addOpts = page.waitForResponse((x) => x.url().endsWith('/owner/passkeys/options'));
+  await page.click('#add-passkey');
+  const addOptsBody = await (await addOpts).json();
+  await page.waitForURL(`${ORIGIN}/owner?notice=passkey-added`, { timeout: 20_000 });
+  check('second passkey added', (await page.locator('#notice').textContent()) === 'Passkey added.', page.url());
+  check('add-passkey options exclude the enrolled credential and require a resident key',
+    addOptsBody.options?.excludeCredentials?.length === 1 && addOptsBody.options?.authenticatorSelection?.residentKey === 'required', addOptsBody.options?.excludeCredentials?.length);
+  const rows = await page.locator('h2:text("Passkeys") + table tbody tr').allTextContents();
+  check('two passkeys listed, the one-passkey warning is gone', rows.length === 2 && (await page.locator('.danger').count()) === 0, rows);
+  check('authenticator B holds one credential', (await creds(authB)).length === 1);
+
+  step('3c. Read-only capability / allowlist display');
+  const fam = await page.locator('h2:text("Capabilities") + table tbody tr').allTextContents();
+  check('seven families shown, all switched on and effective', fam.length === 7 && fam.every((t) => /onon$/.test(t.replace(/\s/g, ''))), fam);
+  const allow = await page.locator('h2:text("Outbound allowlist") + ul li').allTextContents();
+  check('outbound allowlist shows owner@icloud.com', allow.length === 1 && allow[0] === 'owner@icloud.com', allow);
+  const ipText = await page.locator('h3:text("IP allowlist") + p').textContent();
+  const cidrs = await page.locator('h3:text("IP allowlist") + p + ul li').allTextContents();
+  check('IP allowlist shown as enforced with the Anthropic ranges and the local extra', ipText === 'Enforced' && cidrs.includes('160.79.104.0/21') && cidrs.includes('153.61.208.0/20') && cidrs.includes('127.0.0.1/32'), { ipText, cidrs });
+  const limits = await page.locator('h3:text("Limits") + dl dt').allTextContents();
+  check('limits and owner time zone shown', limits.length >= 8 && (await dd('Owner time zone').textContent()) === 'Europe/Berlin', limits);
+  // start-worker.sh sets only LIMIT_DELETES_PER_DAY=10; every other daily cap is unset (wrangler.jsonc ships none).
+  const capText = {};
+  for (const k of ['sendPerDay', 'draftsPerDay', 'mailUpdatesPerDay', 'mailTrashPerDay', 'calendarWritesPerDay', 'contactWritesPerDay', 'deletesPerDay', 'imapMaxConnections']) {
+    capText[k] = await dd(k).textContent();
+  }
+  check('unset daily caps show "no daily cap"; the one set shows its number; IMAP connections unchanged',
+    ['sendPerDay', 'draftsPerDay', 'mailUpdatesPerDay', 'mailTrashPerDay', 'calendarWritesPerDay', 'contactWritesPerDay'].every((k) => capText[k] === 'no daily cap')
+      && capText.deletesPerDay === '10' && capText.imapMaxConnections === '2', capText);
+  check('no forms change capabilities or the allowlist', (await page.locator('form input[name="action"]').evaluateAll((els) => els.map((e) => e.value)))
+    .every((x) => ['logout', 'client-rotate', 'grant-revoke', 'grants-revoke-all', 'kill-on', 'kill-off', 'circuit-reset', 'passkey-delete', 'connect-arm', 'connect-disarm'].includes(x)));
+  check('configuration problems: none', (await dd('Configuration problems').textContent()) === 'none', await dd('Configuration problems').textContent());
+
+  step('3d. Soft kill switch, and a replayed form changes nothing');
+  await budget(12);
+  const killOnFields = await formFields('kill-on');
+  await actionButton('kill-on').click();
+  await page.waitForURL(`${ORIGIN}/owner?notice=kill-on`);
+  check('kill switch ON shown', (await page.locator('dt:text-is("Kill switch") + dd span').textContent()) === 'ON');
+  a = await api('POST', '/token', { headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'grant_type=refresh_token&refresh_token=x' });
+  const m = await api('POST', '/mcp', { headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  check('while ON: /token and /mcp answer 503 temporarily_unavailable', a.status === 503 && m.status === 503 && json(a)?.error === 'temporarily_unavailable', { token: a.status, mcp: m.status, body: a.text });
+  await actionButton('kill-off').click();
+  await page.waitForURL(`${ORIGIN}/owner?notice=kill-off`);
+  check('kill switch restored to off', (await page.locator('dt:text-is("Kill switch") + dd span').textContent()) === 'off');
+  const replay = await replayForm(killOnFields);
+  a = await api('POST', '/mcp', { headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  check('replaying the earlier "Turn ON" form (spent action token) → 409 and the kill switch stays off',
+    replay.status === 409 && replay.text.includes('already submitted') && a.status === 401, { replay: replay.status, mcp: a.status });
+  check('after OFF: /mcp without a token is back to 401', a.status === 401, a.status);
+
+  // ============================================================================================ 5a. unarmed authorize
+  step('5a. NEG authorize without arming');
+  await budget(6);
+  const p0 = pkce();
+  // Review R-5: the consent page is the same armed or not; only a successful passkey assertion learns "not armed".
+  r = await page.goto(authorizeUrl(clientId, p0.challenge, 'state-unarmed'));
+  check('unarmed /authorize still shows the consent page (200)', r.status() === 200 && (await page.locator('h1').textContent()) === 'Connect Claude to this bridge?', r.status());
+  check('the consent page has no "Armed until" row or any arming information', !/armed/i.test(await page.locator('main').innerText()));
+  expectHttpErrors = true;
+  const unarmed = page.waitForResponse((x) => x.url().endsWith('/authorize/decision'));
+  await page.click('#approve');
+  const ur = await unarmed;
+  const unarmedBody = await ur.json();
+  const unarmedText = await waitStatus('status', /Not approved/);
+  expectHttpErrors = false;
+  check('approving unarmed → 403 not_armed after the passkey, the "start again from your own Claude" text, no redirect',
+    ur.status() === 403 && unarmedBody.error === 'not_armed' && unarmedText === NOT_ARMED_TEXT && page.url().startsWith(`${ORIGIN}/authorize`) && intercepted.length === 0,
+    { status: ur.status(), error: unarmedBody.error, text: unarmedText });
+
+  step('3e. Connect Claude now (arm) and Disarm');
+  await budget(8);
+  await goto('/owner');
+  await actionButton('connect-arm').click();
+  await page.waitForURL(`${ORIGIN}/owner?notice=armed`);
+  const armedText = await page.locator('h2:text("Connect Claude") + p').textContent();
+  check('arming confirmed on the page (Armed until …, a Disarm button)', armedText.startsWith('Armed until') && (await actionButton('connect-disarm').count()) === 1, armedText);
+  check('armed notice text', (await page.locator('#notice').textContent())?.startsWith('Connection armed for 10 minutes.'), await page.locator('#notice').textContent());
+  await actionButton('connect-disarm').click();
+  await page.waitForURL(`${ORIGIN}/owner?notice=disarmed`);
+  check('Disarm: "Connection disarmed.", back to "Not armed." with the Connect Claude now button',
+    (await page.locator('#notice').textContent()) === 'Connection disarmed.' && (await page.locator('h2:text("Connect Claude") + p').textContent()).startsWith('Not armed.') && (await actionButton('connect-arm').count()) === 1);
+  const pd = pkce();
+  r = await page.goto(authorizeUrl(clientId, pd.challenge, 'state-disarmed'));
+  expectHttpErrors = true;
+  const disarmedResp = page.waitForResponse((x) => x.url().endsWith('/authorize/decision'));
+  await page.click('#approve');
+  const dr = await disarmedResp;
+  const disarmedText = await waitStatus('status', /Not approved/);
+  expectHttpErrors = false;
+  check('after Disarm an approval is refused (403 not_armed)', dr.status() === 403 && disarmedText === NOT_ARMED_TEXT, { status: dr.status() });
+  await arm();
+  check('armed again', (await page.locator('h2:text("Connect Claude") + p').textContent()).startsWith('Armed until'));
+
+  // ============================================================================================ 4. OAuth flow
+  step('4a. Metadata (as Claude)');
+  await budget(6);
+  a = await api('POST', '/mcp', { headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  const challengeHdr = String(a.headers['www-authenticate'] ?? '');
+  check('POST /mcp without a token → 401 with resource_metadata', a.status === 401 && challengeHdr.includes(`resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/mcp"`), challengeHdr);
+  a = await api('GET', '/.well-known/oauth-protected-resource/mcp');
+  const prm = json(a);
+  check('protected-resource metadata', a.status === 200 && prm?.resource === RESOURCE && prm?.authorization_servers?.[0] === ORIGIN, prm);
+  a = await api('GET', '/.well-known/oauth-authorization-server');
+  const asm = json(a);
+  check('authorization-server metadata: S256, no registration_endpoint, no CIMD field',
+    a.status === 200 && asm?.authorization_endpoint === `${ORIGIN}/authorize` && asm?.token_endpoint === `${ORIGIN}/token`
+      && asm?.code_challenge_methods_supported?.includes('S256') && !('registration_endpoint' in asm) && !('client_id_metadata_document_supported' in asm),
+    asm);
+
+  step('5b. NEG deny');
+  await budget(6);
+  const pDeny = pkce();
+  r = await page.goto(authorizeUrl(clientId, pDeny.challenge, 'state-deny'));
+  check('consent page shown (200)', r.status() === 200 && (await page.locator('h1').textContent()) === 'Connect Claude to this bridge?', r.status());
+  await page.click('#deny');
+  await page.waitForURL((u) => u.href.startsWith(REDIRECT_URI), { timeout: 15_000 });
+  const denied = new URL(intercepted.at(-1));
+  check('deny redirects to the callback with error=access_denied, the state, and NO code',
+    denied.searchParams.get('error') === 'access_denied' && denied.searchParams.get('state') === 'state-deny' && !denied.searchParams.has('code'),
+    denied.href);
+
+  step('4b. Authorize, consent, approve with a fresh passkey assertion');
+  await budget(6);
+  const p1 = pkce();
+  r = await page.goto(authorizeUrl(clientId, p1.challenge, 'state-approve'));
+  check('consent page still available after deny (deny does not consume arming)', r.status() === 200, r.status());
+  const dl = Object.fromEntries((await page.locator('dl dt').allTextContents()).map((k, i) => [k, i]));
+  const dds = await page.locator('dl dd').allTextContents();
+  check('consent page shows client, callback host and resource',
+    dds[dl['Client ID']] === clientId && dds[dl['Access is sent to']] === 'claude.ai' && dds[dl.Resource] === RESOURCE && dds[dl.Client] === 'Claude',
+    { client: dds[dl.Client], clientId: dds[dl['Client ID']], host: dds[dl['Access is sent to']], resource: dds[dl.Resource] });
+  const consentOptions = JSON.parse(await page.locator('#ceremony').getAttribute('data-options'));
+  check('consent options carry an EMPTY allowCredentials (discoverable) and require user verification',
+    consentOptions.allowCredentials?.length === 0 && consentOptions.userVerification === 'required', { allow: consentOptions.allowCredentials, uv: consentOptions.userVerification });
+  const signBefore = (await creds(authB))[0].signCount;
+  const consentCookie = (await context.cookies(ORIGIN)).find((c) => c.name.startsWith('__Host-oauth-consent-'));
+  check('browser-binding consent cookie set (__Host-, Secure, SameSite=Lax)', consentCookie && consentCookie.secure && consentCookie.sameSite === 'Lax', consentCookie && { name: consentCookie.name, secure: consentCookie.secure, sameSite: consentCookie.sameSite, httpOnly: consentCookie.httpOnly });
+  await page.click('#approve');
+  await page.waitForURL((u) => u.href.startsWith(REDIRECT_URI), { timeout: 20_000 });
+  const cb = new URL(intercepted.at(-1));
+  const code = cb.searchParams.get('code');
+  check('approve redirects to the exact callback with a code and the state', cb.origin + cb.pathname === REDIRECT_URI && !!code && cb.searchParams.get('state') === 'state-approve',
+    { url: `${cb.origin}${cb.pathname}?code=<${code?.length} chars>&state=${cb.searchParams.get('state')}` });
+  check('a fresh assertion was made with the discoverable credential (signCount advanced on authenticator B)', (await creds(authB))[0].signCount > signBefore);
+
+  step('4c. Token exchange, MCP tools/list (every family), account_info, refresh');
+  await budget(6);
+  a = await exchange(clientId, clientSecret, { code, verifier: p1.verifier });
+  const tok = json(a);
+  must('code exchange → 200 with access and refresh tokens', a.status === 200 && tok?.access_token && tok?.refresh_token && tok?.token_type?.toLowerCase() === 'bearer',
+    { status: a.status, token_type: tok?.token_type, expires_in: tok?.expires_in, scope: tok?.scope, error: tok?.error });
+  a = await toolsList(tok.access_token);
+  let rpc = rpcOf(a);
+  const names = rpc?.result?.tools?.map((t) => t.name) ?? [];
+  check('MCP tools/list (2026-07-28 stateless) → 200 with a tools result', a.status === 200 && rpc?.jsonrpc === '2.0' && names.includes('account_info') && rpc?.error === undefined,
+    { status: a.status, contentType: a.headers['content-type'], sessionId: a.headers['mcp-session-id'] ?? null, count: names.length, error: rpc?.error });
+  const missing = EXPECTED_TOOLS.filter((n) => !names.includes(n));
+  check('tools/list lists mail, calendar and contacts tools (all families enabled): every DESIGN §7 tool present',
+    names.some((n) => n.startsWith('mail_')) && names.some((n) => n.startsWith('calendar_')) && names.some((n) => n.startsWith('contacts_')) && missing.length === 0,
+    { count: names.length, missing, extra: names.filter((n) => !EXPECTED_TOOLS.includes(n)), names });
+  // DESIGN §7: account_info reads Durable Object state only ("Makes no iCloud calls"), so it is safe to call here.
+  a = await mcpCall(tok.access_token, 'tools/call', { name: 'account_info', arguments: {} }, 'account_info');
+  rpc = rpcOf(a);
+  let info = null;
+  try { info = JSON.parse(rpc?.result?.content?.[0]?.text ?? 'null')?.result ?? null; } catch { /* reported below */ }
+  check('account_info (no upstream I/O) → 200 with now, time zone, seven capabilities and no configuration problems',
+    a.status === 200 && rpc?.result?.isError !== true && info?.ownerTimeZone === 'Europe/Berlin' && typeof info?.now === 'string'
+      && Object.values(info?.capabilities ?? {}).length === 7 && Object.values(info.capabilities).every(Boolean)
+      && Array.isArray(info?.health?.configProblems) && info.health.configProblems.length === 0 && info?.health?.circuitOpen === false,
+    { status: a.status, tz: info?.ownerTimeZone, caps: info?.capabilities, health: info?.health, error: rpc?.error });
+  a = await tokenRequest(clientId, clientSecret, { grant_type: 'refresh_token', refresh_token: tok.refresh_token, resource: RESOURCE });
+  const tok2 = json(a);
+  check('refresh → 200 with a new access token and a rotated refresh token',
+    a.status === 200 && tok2?.access_token && tok2.access_token !== tok.access_token && tok2?.refresh_token && tok2.refresh_token !== tok.refresh_token,
+    { status: a.status, expires_in: tok2?.expires_in, error: tok2?.error });
+  a = await toolsList(tok2.access_token);
+  rpc = rpcOf(a);
+  check('refreshed access token works on /mcp', a.status === 200 && Array.isArray(rpc?.result?.tools), a.status);
+
+  step('5c. NEG arming is single use');
+  await budget(6);
+  const p2 = pkce();
+  r = await page.goto(authorizeUrl(clientId, p2.challenge, 'state-again'));
+  expectHttpErrors = true;
+  const again = page.waitForResponse((x) => x.url().endsWith('/authorize/decision'));
+  await page.click('#approve');
+  const ar = await again;
+  const againText = await waitStatus('status', /Not approved/);
+  expectHttpErrors = false;
+  check('after an approval the arming is consumed: a second approval is refused (403 not_armed)',
+    r.status() === 200 && ar.status() === 403 && againText === NOT_ARMED_TEXT, { page: r.status(), decision: ar.status() });
+
+  // ============================================================================================ 6. revoke all
+  step('6. Revoke all grants: the grants-not-valid-before epoch');
+  await budget(12);
+  await goto('/owner');
+  check('the grant from the OAuth flow is listed', (await grantIdsOnPage()).length === 1 && (await grantIdsOnPage())[0] === grantIdOf(tok2.access_token), await grantIdsOnPage());
+  check('the access token works before revoking', (await mcpStatus(tok2.access_token)) === 200);
+  await actionButton('grants-revoke-all').click();
+  await page.waitForURL(`${ORIGIN}/owner?notice=grants-revoked`);
+  check('"All grants revoked." and the grant table is empty',
+    (await page.locator('#notice').textContent()) === 'All grants revoked.' && (await page.locator('h2:text-is("Grants") + p').textContent()) === 'No grants.');
+  a = await toolsList(tok2.access_token);
+  check('the previously working access token is rejected at /mcp (401, WWW-Authenticate invalid_token)',
+    a.status === 401 && String(a.headers['www-authenticate'] ?? '').includes('invalid_token'), { status: a.status, www: a.headers['www-authenticate'] });
+  a = await tokenRequest(clientId, clientSecret, { grant_type: 'refresh_token', refresh_token: tok2.refresh_token, resource: RESOURCE });
+  check('its refresh token is refused at /token (no new tokens)', (a.status === 400 || a.status === 401) && !json(a)?.access_token, { status: a.status, body: a.text });
+  await budget(8);
+  const tok3 = await connect(clientId, clientSecret, 'state-fresh');
+  a = await toolsList(tok3.access_token);
+  check('arm, fresh authorization right after revoke-all: the new token works at /mcp (the epoch does not block new grants)', a.status === 200 && Array.isArray(rpcOf(a)?.result?.tools), a.status);
+  check('the old token is still rejected', (await mcpStatus(tok2.access_token)) === 401);
+
+  // ============================================================================================ 7. revoke one grant
+  step('7. Re-connecting replaces the grant; revoke a single grant');
+  await budget(12);
+  // workers-oauth-provider replaces an earlier grant of the same user, client and resource when a new one is approved
+  // (completeAuthorization revokeExistingGrants defaults to true): reconnecting never leaves two grants behind.
+  const tok4 = await connect(clientId, clientSecret, 'state-second');
+  await goto('/owner');
+  const ids = await grantIdsOnPage();
+  check('connecting again replaces the earlier grant: exactly one grant is listed (the new one)', ids.length === 1 && ids[0] === grantIdOf(tok4.access_token), ids);
+  check('the replaced grant\'s token is rejected, the new grant\'s token works', (await mcpStatus(tok3.access_token)) === 401 && (await mcpStatus(tok4.access_token)) === 200);
+  await page.locator(`tr:has(code:text-is("${grantIdOf(tok4.access_token)}")) button`).click();
+  await page.waitForURL(`${ORIGIN}/owner?notice=grant-revoked`);
+  check('Revoke on a grant row: "Grant revoked." and the grant table is empty', (await page.locator('#notice').textContent()) === 'Grant revoked.' && (await page.locator('h2:text-is("Grants") + p').textContent()) === 'No grants.');
+  check('the revoked grant\'s access token is rejected at /mcp', (await mcpStatus(tok4.access_token)) === 401);
+  a = await tokenRequest(clientId, clientSecret, { grant_type: 'refresh_token', refresh_token: tok4.refresh_token, resource: RESOURCE });
+  check('the revoked grant\'s refresh token is refused', (a.status === 400 || a.status === 401) && !json(a)?.access_token, a.status);
+
+  // ============================================================================================ 8. circuit breaker
+  step('8. Reset the circuit breaker');
+  await budget(6);
+  await goto('/owner');
+  const circuitBefore = (await dd('iCloud circuit breaker').textContent()).replace(/\s+/g, ' ').trim();
+  await actionButton('circuit-reset').click();
+  await page.waitForURL(`${ORIGIN}/owner?notice=circuit-reset`);
+  check('"Circuit breaker reset." shown and the breaker reads closed',
+    (await page.locator('#notice').textContent()) === 'Circuit breaker reset.' && /closed/.test(await dd('iCloud circuit breaker').textContent()),
+    { before: circuitBefore, after: (await dd('iCloud circuit breaker').textContent()).replace(/\s+/g, ' ').trim() });
+
+  // ============================================================================================ 9. rotate the client
+  step('9. Rotate the OAuth client');
+  await budget(14);
+  const tok6 = await connect(clientId, clientSecret, 'state-before-rotation');
+  check('a grant exists before the rotation and works', (await mcpStatus(tok6.access_token)) === 200);
+  await goto('/owner');
+  const oldClientId = clientId;
+  const oldSecret = clientSecret;
+  check('the form says "Rotate OAuth client"', (await actionButton('client-rotate').textContent()) === 'Rotate OAuth client');
+  await actionButton('client-rotate').click();
+  await page.waitForSelector('#client-secret');
+  clientId = (await page.locator('#client-id').textContent()).trim();
+  clientSecret = (await page.locator('#client-secret').textContent()).trim();
+  check('rotation shows a NEW id and secret once ("OAuth client rotated")',
+    (await page.locator('h1').textContent()) === 'OAuth client rotated' && clientId !== oldClientId && clientSecret !== oldSecret, { clientId, oldClientId });
+  expectHttpErrors = true;
+  const reloaded2 = await page.reload();
+  expectHttpErrors = false;
+  check('reloading the "rotated" page → 409 "already submitted"', reloaded2?.status() === 409 && (await page.locator('.warn').first().textContent())?.trim() === STALE_FORM_TEXT, reloaded2?.status());
+  await page.click('a[href="/owner"]');
+  await page.waitForURL(`${ORIGIN}/owner`);
+  check('the active client id is the rotated one, unchanged by the resubmission', (await dd('Active client ID').textContent()) === clientId);
+  check('the old grant\'s access token is rejected (client and grants gone)', (await mcpStatus(tok6.access_token)) === 401);
+  a = await tokenRequest(oldClientId, oldSecret, { grant_type: 'refresh_token', refresh_token: tok6.refresh_token, resource: RESOURCE });
+  check('the OLD client id and secret with the old grant\'s refresh token get no tokens (401 invalid_client: the old client is gone)',
+    a.status === 401 && json(a)?.error === 'invalid_client' && !json(a)?.access_token, { status: a.status, body: a.text });
+  await goto('/owner');
+  check('no grants are listed after rotation', (await page.locator('h2:text-is("Grants") + p').textContent()) === 'No grants.');
+  await arm();
+  expectHttpErrors = true;
+  r = await page.goto(authorizeUrl(oldClientId, pkce().challenge, 'state-old-client'));
+  await page.waitForTimeout(300);
+  expectHttpErrors = false;
+  check('/authorize with the OLD client id is refused (400, "does not come from the configured Claude client")',
+    r.status() === 400 && (await page.locator('.warn').textContent())?.includes('does not come from the configured Claude client'), r.status());
+  const aNew = await authorizeAndApprove(clientId, 'state-new-client');
+  a = await exchange(clientId, clientSecret, aNew);
+  const tok5 = json(a);
+  check('fresh authorization with the new client and secret → 200 token', a.status === 200 && !!tok5?.access_token, { status: a.status, error: tok5?.error });
+  check('the new token works at /mcp', (await mcpStatus(tok5.access_token)) === 200);
+
+  // ============================================================================================ 10. passkeys
+  step('10a. The first passkey still signs in');
+  await budget(10);
+  const savedB = await creds(authB);
+  await removeAuthenticator(authB);
+  const authA2 = await authenticatorWith(savedA);
+  await context.clearCookies();
+  await goto('/owner/login');
+  await page.click('#login');
+  await page.waitForURL(`${ORIGIN}/owner`, { timeout: 20_000 });
+  check('sign-in with the first passkey (Laptop) works after adding the second', page.url() === `${ORIGIN}/owner`);
+  const grantRows = await page.locator('h2:text("Grants") + table tbody tr').count();
+  check('the grant from the latest OAuth flow is listed on the owner page', grantRows === 1, grantRows);
+  const lastUsed = await page.locator('h2:text("Passkeys") + table tbody tr').allTextContents();
+  check('both passkeys show a last-used time', lastUsed.every((t) => /UTC.*UTC/.test(t)), lastUsed);
+
+  step('10b. Delete the second passkey; the last one cannot be deleted');
+  await budget(12);
+  check('with two passkeys every row has a Delete button', (await actionButton('passkey-delete').count()) === 2);
+  await page.locator('tr:has(td:text-is("Phone")) button').click();
+  await page.waitForURL(`${ORIGIN}/owner?notice=passkey-deleted`);
+  const afterDelete = await page.locator('h2:text("Passkeys") + table tbody tr').allTextContents();
+  check('"Passkey deleted." — only Laptop is left, the one-passkey warning is back, and there is no Delete button for the last passkey',
+    (await page.locator('#notice').textContent()) === 'Passkey deleted.' && afterDelete.length === 1 && afterDelete[0].startsWith('Laptop')
+      && (await page.locator('.danger').first().textContent())?.includes('Only one passkey is enrolled') && (await actionButton('passkey-delete').count()) === 0,
+    afterDelete);
+  // The UI hides the button; the server must refuse a forged request too.
+  const lastId = Buffer.from((await creds(authA2))[0].credentialId, 'base64').toString('base64url');
+  const forged = await replayForm({ ...(await formFields('logout')), action: 'passkey-delete', credentialId: lastId });
+  check('a forged delete of the LAST passkey is refused by the server (303 to ?notice=passkey-last)',
+    forged.status === 303 && String(forged.headers.location ?? '').endsWith('/owner?notice=passkey-last'), { status: forged.status, location: forged.headers.location });
+  await goto('/owner?notice=passkey-last');
+  check('the owner page then says "The last passkey cannot be deleted." and Laptop is still listed',
+    (await page.locator('#notice').textContent()) === 'The last passkey cannot be deleted.' && (await page.locator('h2:text("Passkeys") + table tbody tr').count()) === 1);
+
+  step('10c. The deleted passkey no longer signs in; the remaining one does');
+  await budget(10);
+  const savedA3 = await creds(authA2);
+  await actionButton('logout').click();
+  await page.waitForURL(`${ORIGIN}/owner/login`);
+  await removeAuthenticator(authA2);
+  const authB2 = await authenticatorWith(savedB);
+  expectHttpErrors = true;
+  await page.click('#login');
+  const deletedText = await waitStatus('status', /passkey check failed|cancelled or failed/);
+  await page.waitForTimeout(300);
+  expectHttpErrors = false;
+  check('signing in with the DELETED passkey is refused: "The passkey check failed. Reload this page to try again."',
+    deletedText === 'The passkey check failed. Reload this page to try again.' && page.url() === `${ORIGIN}/owner/login`, deletedText);
+  await removeAuthenticator(authB2);
+  const authA3 = await authenticatorWith(savedA3);
+  await page.reload();
+  await page.click('#login');
+  await page.waitForURL(`${ORIGIN}/owner`, { timeout: 20_000 });
+  check('the remaining passkey signs in', page.url() === `${ORIGIN}/owner`, page.url());
+
+  // ============================================================================================ 11. MCP rate limit keying
+  step('11. MCP rate limiting: anonymous requests are charged to the address group, not to the grant');
+  const anon = [];
+  for (let i = 0; i < 140; i += 10) {
+    anon.push(...await Promise.all(Array.from({ length: 10 }, () => api('POST', '/mcp', { headers: { 'Content-Type': 'application/json' }, body: '{}' }))));
+  }
+  const limited = anon.filter((x) => x.status === 429);
+  check('140 anonymous POST /mcp in a burst: the anonymous budget (RL_MCP, 120/min per address group) is exhausted → 429 with Retry-After',
+    limited.length > 0 && limited.every((x) => x.headers['retry-after'] !== undefined) && anon.filter((x) => x.status === 401).length >= 100,
+    { total: anon.length, unauthorized: anon.filter((x) => x.status === 401).length, limited: limited.length, retryAfter: limited[0]?.headers['retry-after'] });
+  a = await toolsList(tok5.access_token);
+  check('while the anonymous budget is spent, a holder of a valid token is NOT affected (charged to its own grant)', a.status === 200, a.status);
+
+  await actionButton('logout').click().catch(() => undefined);
+  void authA3;
+} catch (e) {
+  fatal = e;
+  console.log(`\nFATAL in step "${currentStep}": ${e?.stack ?? e}`);
+  try { console.log(`  page: ${page.url()}\n  status: ${await page.locator('.status').allTextContents()}`); } catch { /* ignore */ }
+}
+
+// ============================================================================================== 5d. console / CSP
+step('12. Console and CSP across every page');
+const noCsp = htmlResponses.filter((h) => h.status !== 404 && h.status !== 303 && !(h.csp ?? '').includes("script-src 'nonce-"));
+check('every HTML page carried the nonce CSP', noCsp.length === 0, noCsp.length === 0 ? `${htmlResponses.length} documents` : noCsp);
+check('no securitypolicyviolation events', issues.csp.length === 0, issues.csp);
+check('no uncaught script errors', issues.pageErrors.length === 0, issues.pageErrors);
+check('no unexpected console errors or warnings', issues.consoleErrors.length === 0, issues.consoleErrors);
+check('no failed requests', issues.requestFailed.length === 0, issues.requestFailed);
+
+await browser.close();
+const failed = results.filter((x) => !x.ok);
+const report = { when: new Date().toISOString(), host: HOST, fatal: fatal ? String(fatal) : null, passed: results.length - failed.length, failed: failed.length, results, notes, issues, documents: htmlResponses };
+writeFileSync(path.join(WORK, 'report.json'), JSON.stringify(report, null, 2));
+console.log(`\n${results.length - failed.length} passed, ${failed.length} failed${fatal ? ', aborted early' : ''}. Report: ${path.join(WORK, 'report.json')}`);
+process.exit(failed.length === 0 && !fatal ? 0 : 1);

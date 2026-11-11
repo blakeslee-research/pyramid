@@ -1,0 +1,10 @@
+# Single-package project; this file exists for pnpm settings only (SEC-37).
+# Build scripts are allowed only for esbuild and workerd.
+onlyBuiltDependencies:
+  - esbuild
+  - workerd
+# Required peers are auto-installed and locked (this supplies vitest's required
+# peer `vite`). Optional peers are never auto-installed, so wrangler's optional
+# peer @cloudflare/workers-types stays absent (runtime types come from `wrangler types`).
+autoInstallPeers: true
+strictPeerDependencies: false

@@ -1,0 +1,175 @@
+// Audit records (DESIGN §6.13; SEC-48): ids and decisions, never content; written on success, failure and replay.
+import { afterEach, describe, expect, it } from 'vitest';
+import { BridgeError } from '../../../src/core/errors';
+import { encodeMessageId } from '../../../src/core/ids';
+import { auditRecord, MAX_TARGET_CHARS, MAX_TARGETS } from '../../../src/mcp/audit';
+import { FAKE_IDS } from '../../fakes/fake-services';
+import { callTool, enveloped, errorOf, harness, resetSeam } from './helpers';
+
+afterEach(resetSeam);
+
+const CID = 'cid-audit-01';
+
+describe('auditRecord', () => {
+  it('mail_send sent: input ids plus messageIdHeader, decision send', () => {
+    const rec = auditRecord('mail_send', { to: ['friend@example.org'], subject: 'Secret plans', body: 'b', replyToId: FAKE_IDS.message }, {
+      result: { disposition: 'sent', gate: { decision: 'send', recipients: ['friend@example.org'] }, messageIdHeader: '<AAA@icloud.com>', draftId: null, sentCopySaved: true },
+    }, CID);
+    expect(rec).toEqual({ cid: CID, tool: 'mail_send', outcome: 'ok', targets: [FAKE_IDS.message, '<AAA@icloud.com>'], decision: 'send' });
+  });
+
+  it('mail_send drafted: draftId target, decision draft:<reason>', () => {
+    const rec = auditRecord('mail_send', { to: ['x@evil.example'] }, {
+      result: { disposition: 'draft', gate: { decision: 'draft', reason: 'not_allowlisted', notAllowlisted: ['x@evil.example'] }, messageIdHeader: '<B@icloud.com>', draftId: FAKE_IDS.draft, sentCopySaved: null },
+    }, CID);
+    expect(rec.decision).toBe('draft:not_allowlisted');
+    expect(rec.targets).toEqual([FAKE_IDS.draft, '<B@icloud.com>']);
+    expect(JSON.stringify(rec)).not.toContain('evil.example');
+  });
+
+  it('mail_update: all input ids and every newId; no folder name', () => {
+    const moved = encodeMessageId('Archive', 5, 9);
+    const rec = auditRecord('mail_update', { ids: [FAKE_IDS.message, FAKE_IDS.draft], moveTo: 'Private Stuff' }, {
+      result: { results: [{ id: FAKE_IDS.message, ok: true, newId: moved, error: null }, { id: FAKE_IDS.draft, ok: false, newId: null, error: 'stale_id' }] },
+    }, CID);
+    expect(rec.targets).toEqual([FAKE_IDS.message, FAKE_IDS.draft, moved]);
+    expect(rec.decision).toBeNull();
+    expect(JSON.stringify(rec)).not.toContain('Private');
+  });
+
+  it('calendar writes: eventId, calendarId, backup b<id>, attendee decision', () => {
+    const rec = auditRecord('calendar_create_event', { calendarId: FAKE_IDS.calendar, summary: 'Doctor', attendees: [{ email: 'a@b.example' }] }, {
+      result: { eventId: FAKE_IDS.event, etag: '"e"', recurrenceId: null, gate: { decision: 'stripped', removed: ['a@b.example'] }, backupId: null },
+    }, CID);
+    expect(rec.targets).toEqual([FAKE_IDS.calendar, FAKE_IDS.event]);
+    expect(rec.decision).toBe('stripped');
+    const upd = auditRecord('calendar_update_event', { eventId: FAKE_IDS.event }, {
+      result: { eventId: FAKE_IDS.event, etag: null, recurrenceId: null, gate: { decision: 'allow', attendees: ['friend@example.org'] }, backupId: 12 },
+    }, CID);
+    expect(upd.targets).toEqual([FAKE_IDS.event, 'b12']);
+    expect(upd.decision).toBe('allow');
+  });
+
+  it('a calendar gate refusal error becomes refused:<reason>; unknown reasons are not copied', () => {
+    expect(auditRecord('calendar_delete_event', { eventId: FAKE_IDS.event }, { error: new BridgeError('gate_refused', { reason: 'shared_calendar' }) }, CID))
+      .toMatchObject({ outcome: 'gate_refused', decision: 'refused:shared_calendar', targets: [FAKE_IDS.event] });
+    expect(auditRecord('calendar_respond', {}, { error: new BridgeError('gate_refused', { reason: 'free text from upstream' }) }, CID).decision).toBe('refused');
+  });
+
+  it('failures: outcome is the error code (internal for non-BridgeErrors); no result targets', () => {
+    expect(auditRecord('contacts_delete', { id: FAKE_IDS.contact }, { error: new BridgeError('conflict') }, CID))
+      .toEqual({ cid: CID, tool: 'contacts_delete', outcome: 'conflict', targets: [FAKE_IDS.contact], decision: null });
+    expect(auditRecord('contacts_delete', { id: FAKE_IDS.contact }, { error: new Error('boom') }, CID).outcome).toBe('internal');
+  });
+
+  it('only well-formed ids are recorded (invalid or hostile input is dropped), deduplicated, ≤ 50', () => {
+    const rec = auditRecord('mail_update', { ids: ['not-an-id', 'friend@example.org', FAKE_IDS.message, FAKE_IDS.message] }, { error: new BridgeError('invalid_input') }, CID);
+    expect(rec.targets).toEqual([FAKE_IDS.message]);
+    const many = Array.from({ length: 60 }, (_, i) => encodeMessageId('INBOX', 1, i + 1));
+    expect(auditRecord('mail_update', { ids: many }, { result: { results: [] } }, CID).targets).toHaveLength(50);
+    expect(auditRecord('mail_update', 'garbage', { error: new BridgeError('invalid_input') }, CID).targets).toEqual([]);
+  });
+
+  it('contacts upsert: input id and result id plus backup', () => {
+    const rec = auditRecord('contacts_upsert', { id: FAKE_IDS.contact, etag: '"c"', fields: { fullName: 'Ada', emails: [{ value: 'ada@example.org' }] } }, {
+      result: { id: FAKE_IDS.contact, etag: '"d"', created: false, backupId: 4 },
+    }, CID);
+    expect(rec.targets).toEqual([FAKE_IDS.contact, 'b4']);
+    expect(JSON.stringify(rec)).not.toMatch(/Ada|ada@/);
+  });
+});
+
+describe('audit through the tool layer', () => {
+  const send = { to: ['friend@example.org'], subject: 'Quarterly numbers', body: 'see attached' };
+
+  it('success is audited once with ids and decision only', async () => {
+    const h = harness();
+    enveloped(await callTool(h, 'mail_send', send));
+    expect(h.state.audit).toHaveLength(1);
+    const a = h.state.audit[0]!;
+    expect(a).toMatchObject({ cid: h.scope.correlationId, tool: 'mail_send', outcome: 'ok', decision: 'send' });
+    expect(JSON.stringify(a)).not.toMatch(/friend@|Quarterly|attached/);
+  });
+
+  it('failure is audited with the error code', async () => {
+    const h = harness();
+    h.fake.contacts.impl.delete = async () => { throw new BridgeError('daily_cap_reached'); };
+    errorOf(await callTool(h, 'contacts_delete', { id: FAKE_IDS.contact, etag: '"c1"' }));
+    expect(h.state.audit.map((a) => [a.tool, a.outcome, a.targets])).toEqual([['contacts_delete', 'daily_cap_reached', [FAKE_IDS.contact]]]);
+  });
+
+  it('invalid input on a write tool is audited as invalid_input', async () => {
+    const h = harness();
+    errorOf(await callTool(h, 'contacts_delete', { id: FAKE_IDS.contact }));
+    expect(h.state.audit.map((a) => a.outcome)).toEqual(['invalid_input']);
+    expect(h.fake.calls).toHaveLength(0);
+  });
+
+  it('idempotent replay is audited again and returns the stored result without a second service call', async () => {
+    const h = harness();
+    const args = { ...send, idempotencyKey: 'retry-key-0001' };
+    const first = enveloped(await callTool(h, 'mail_send', args));
+    const second = enveloped(await callTool(h, 'mail_send', args));
+    expect(second.result).toEqual(first.result);
+    expect(h.fake.callsTo('mail', 'send')).toHaveLength(1);
+    expect(h.state.audit.map((a) => [a.tool, a.outcome, a.decision])).toEqual([['mail_send', 'ok', 'send'], ['mail_send', 'ok', 'send']]);
+  });
+
+  it('read tools are not audited', async () => {
+    const h = harness();
+    enveloped(await callTool(h, 'mail_search', {}));
+    enveloped(await callTool(h, 'contacts_get', { id: FAKE_IDS.contact }));
+    expect(h.state.audit).toHaveLength(0);
+  });
+
+  it('a failure to record the audit is logged and does not change the result', async () => {
+    const h = harness();
+    h.state.failNext('recordAudit');
+    const r = enveloped(await callTool(h, 'contacts_delete', { id: FAKE_IDS.contact, etag: '"c1"' }));
+    expect(r.result.deleted).toBe(true);
+    expect(h.records().some((x) => x.event === 'audit' && x.level === 'warn')).toBe(true);
+  });
+});
+
+describe('audit rows stay small whatever the caller sends (review D-6)', () => {
+  const long = (prefix: string, n: number, i = 0): string => `${prefix}.${'A'.repeat(n)}${String(i).padStart(4, '0')}`;
+
+  it('each input key accepts only its own id type', () => {
+    const rec = auditRecord('mail_update', {
+      ids: [FAKE_IDS.event, FAKE_IDS.contact, FAKE_IDS.message], id: FAKE_IDS.message, eventId: FAKE_IDS.contact,
+      calendarId: FAKE_IDS.event, replyToId: FAKE_IDS.calendar, forwardId: FAKE_IDS.event,
+    }, { error: new BridgeError('not_found') }, CID);
+    expect(rec.targets).toEqual([FAKE_IDS.message]);
+    // Result keys likewise: a draftId that is not a message id, an id that is not a contact id, are dropped.
+    const r = auditRecord('mail_draft', {}, { result: { draftId: FAKE_IDS.event, id: FAKE_IDS.message, eventId: FAKE_IDS.contact, results: [{ newId: FAKE_IDS.event }] } }, CID);
+    expect(r.targets).toEqual([]);
+  });
+
+  it('the targets of one row are capped at MAX_TARGET_CHARS, with a "+n more" marker for what was dropped', () => {
+    const ids = Array.from({ length: 50 }, (_, i) => `m1.${'A'.repeat(690)}${String(i).padStart(4, '0')}.1.${i + 1}`);
+    const rec = auditRecord('mail_update', { ids }, { result: { results: ids.map((id) => ({ id, ok: true, newId: id.replace('m1.A', 'm1.B'), error: null })) } }, CID);
+    const chars = rec.targets.reduce((n, t) => n + t.length, 0);
+    expect(chars).toBeLessThanOrEqual(MAX_TARGET_CHARS);
+    expect(rec.targets.length).toBeLessThanOrEqual(MAX_TARGETS);
+    expect(rec.targets[rec.targets.length - 1]).toMatch(/^\+\d+ more$/);
+    const kept = rec.targets.length - 1;
+    expect(rec.targets.at(-1)).toBe(`+${100 - kept} more`);
+  });
+
+  it('long but valid ids of each kind still fit: one contact write is recorded in full', () => {
+    const contact = long('c1', 1396);
+    const rec = auditRecord('contacts_upsert', { id: contact }, { result: { id: contact, backupId: 7 } }, CID);
+    expect(rec.targets).toEqual([contact, 'b7']);
+  });
+
+  it('through the tool layer, a call that fails validation leaves a fixed row with no targets', async () => {
+    const h = harness();
+    const bulky = Array.from({ length: 50 }, (_, i) => long('e1', 1396, i));
+    errorOf(await callTool(h, 'mail_update', { ids: bulky, trash: true }));
+    errorOf(await callTool(h, 'contacts_delete', { id: FAKE_IDS.contact, etag: 'x'.repeat(10_000) }));
+    expect(h.state.audit.map((a) => [a.tool, a.outcome, a.targets, a.decision])).toEqual([
+      ['mail_update', 'invalid_input', [], null], ['contacts_delete', 'invalid_input', [], null],
+    ]);
+    expect(h.fake.calls).toHaveLength(0);
+  });
+});

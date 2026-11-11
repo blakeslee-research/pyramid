@@ -1,0 +1,145 @@
+// Audit record builder (DESIGN §6.13, SEC-48). Ids and decisions only: never addresses, subjects or other content.
+import { BridgeError, ERROR_MESSAGES, type ErrorCode } from '../core/errors';
+import { ID_PATTERNS } from '../core/ids';
+import type { AuditEntry } from '../core/state';
+
+/** Most targets per row (the DO accepts ≤ 50). */
+export const MAX_TARGETS = 50;
+/**
+ * Most characters of targets per row (review D-6: one row must stay small whatever the caller sends). Targets that do
+ * not fit are dropped and counted in a final `+<n> more` marker.
+ */
+export const MAX_TARGET_CHARS = 8_192;
+const MAX_DECISION = 64;
+/** The §9.3 Message-ID syntax; only bridge-generated Message-IDs reach results. */
+const MESSAGE_ID_HEADER = /^<[!-;=?-~]{1,250}@[!-;=?-~]{1,250}>$/;
+
+type IdKind = keyof Pick<typeof ID_PATTERNS, 'message' | 'calendar' | 'event' | 'contact'>;
+
+/**
+ * Input keys that carry ids, each with the ONE id type it may hold (review D-6). `id` is a contact id: the only write
+ * tools with an `id` input are contacts_upsert and contacts_delete.
+ */
+const INPUT_ID_KEYS: readonly (readonly [string, IdKind])[] = [
+  ['id', 'contact'], ['ids', 'message'], ['eventId', 'event'], ['calendarId', 'calendar'], ['replyToId', 'message'], ['forwardId', 'message'],
+];
+/** Result keys that carry ids, likewise typed. */
+const RESULT_ID_KEYS: readonly (readonly [string, IdKind])[] = [['draftId', 'message'], ['eventId', 'event'], ['id', 'contact']];
+
+function isIdOf(kind: IdKind, v: unknown): v is string {
+  return typeof v === 'string' && ID_PATTERNS[kind].test(v);
+}
+
+function obj(v: unknown): Record<string, unknown> | null {
+  return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
+
+/** Ids from VALIDATED tool input only (the caller passes undefined when validation failed). */
+function inputTargets(input: unknown): string[] {
+  const o = obj(input);
+  if (o === null) return [];
+  const out: string[] = [];
+  for (const [k, kind] of INPUT_ID_KEYS) {
+    const v = o[k];
+    if (Array.isArray(v)) {
+      for (const x of v.slice(0, MAX_TARGETS)) if (isIdOf(kind, x)) out.push(x);
+    } else if (isIdOf(kind, v)) {
+      out.push(v);
+    }
+  }
+  return out;
+}
+
+function resultTargets(result: unknown): string[] {
+  const o = obj(result);
+  if (o === null) return [];
+  const out: string[] = [];
+  // mail_update: per-item newId (the input ids are already listed).
+  if (Array.isArray(o.results)) {
+    for (const r of o.results.slice(0, MAX_TARGETS)) {
+      const ro = obj(r);
+      if (ro !== null && isIdOf('message', ro.newId)) out.push(ro.newId);
+    }
+  }
+  for (const [k, kind] of RESULT_ID_KEYS) {
+    const v = o[k];
+    if (isIdOf(kind, v)) out.push(v);
+  }
+  if (typeof o.messageIdHeader === 'string' && MESSAGE_ID_HEADER.test(o.messageIdHeader)) out.push(o.messageIdHeader);
+  if (typeof o.backupId === 'number' && Number.isInteger(o.backupId) && o.backupId > 0) out.push(`b${o.backupId}`);
+  return out;
+}
+
+function errorCode(e: unknown): ErrorCode {
+  return e instanceof BridgeError && Object.prototype.hasOwnProperty.call(ERROR_MESSAGES, e.code) ? e.code : 'internal';
+}
+
+const MAIL_DRAFT_REASONS: ReadonlySet<string> = new Set(['not_allowlisted', 'allowlist_invalid', 'daily_send_cap']);
+const ATTENDEE_DECISIONS: ReadonlySet<string> = new Set(['none', 'allow', 'stripped']);
+const REFUSE_REASONS: ReadonlySet<string> = new Set([
+  'participants_not_allowlisted', 'organizer_not_allowlisted', 'shared_calendar', 'participant_mismatch',
+]);
+
+/** `send` | `draft:<reason>` for mail_send; `none` | `allow` | `stripped` | `refused:<reason>` for calendar writes; else null. */
+function decisionOf(tool: string, outcome: { result?: unknown; error?: unknown }): string | null {
+  if (outcome.error !== undefined) {
+    if (tool.startsWith('calendar_') && outcome.error instanceof BridgeError && outcome.error.code === 'gate_refused') {
+      const reason = outcome.error.detail.reason;
+      return typeof reason === 'string' && REFUSE_REASONS.has(reason) ? `refused:${reason}` : 'refused';
+    }
+    return null;
+  }
+  const gate = obj(obj(outcome.result)?.gate);
+  if (gate === null) return null;
+  if (tool === 'mail_send') {
+    if (gate.decision === 'send') return 'send';
+    if (gate.decision === 'draft') return typeof gate.reason === 'string' && MAIL_DRAFT_REASONS.has(gate.reason) ? `draft:${gate.reason}` : 'draft';
+    return null;
+  }
+  if (tool.startsWith('calendar_')) {
+    if (typeof gate.decision === 'string' && ATTENDEE_DECISIONS.has(gate.decision)) return gate.decision;
+    if (gate.decision === 'refused') {
+      return typeof gate.reason === 'string' && REFUSE_REASONS.has(gate.reason) ? `refused:${gate.reason}` : 'refused';
+    }
+  }
+  return null;
+}
+
+/** Deduplicated targets within MAX_TARGETS and MAX_TARGET_CHARS; what does not fit is counted in a `+<n> more` marker. */
+function boundTargets(all: readonly string[]): string[] {
+  const unique = [...new Set(all)].filter((t) => t.length <= 2048);
+  const total = unique.reduce((n, t) => n + t.length, 0);
+  if (unique.length <= MAX_TARGETS && total <= MAX_TARGET_CHARS) return unique;
+  // Over a bound: keep what fits, leaving one slot and a few characters for the marker.
+  const out: string[] = [];
+  let chars = 0;
+  for (const t of unique) {
+    if (out.length >= MAX_TARGETS - 1 || chars + t.length > MAX_TARGET_CHARS - 16) break;
+    out.push(t);
+    chars += t.length;
+  }
+  out.push(`+${unique.length - out.length} more`);
+  return out;
+}
+
+/**
+ * The audit row for one write-tool call. `input` must be the VALIDATED input, or undefined when validation failed:
+ * such a call then leaves a fixed, small row (tool, outcome, no targets), whatever its raw arguments were.
+ */
+export function auditRecord(
+  tool: string,
+  input: unknown,
+  outcome: { result?: unknown; error?: unknown },
+  cid: string,
+): Omit<AuditEntry, 'at'> {
+  const all = [...inputTargets(input), ...(outcome.error === undefined ? resultTargets(outcome.result) : [])];
+  const targets = boundTargets(all);
+  const decision = decisionOf(tool, outcome);
+  return {
+    cid,
+    tool,
+    outcome: outcome.error === undefined ? 'ok' : errorCode(outcome.error),
+    targets,
+    decision: decision === null ? null : decision.slice(0, MAX_DECISION),
+  };
+}

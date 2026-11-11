@@ -1,0 +1,62 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "icloud-mcp-bridge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-10", // ≤ bundled workerd 1.20261110.1 (SEC-40)
+  // nodejs_compat is default-on from 2026-08-04; listed explicitly anyway.
+  // global_fetch_strictly_public is required by the OAuth provider for CIMD.
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "workers_dev": false,
+  "preview_urls": false,
+  // Every "REPLACE_ME" below must be replaced before deploying. Unreplaced, each one fails closed: the route and the KV
+  // id make `wrangler deploy` fail, PUBLIC_HOSTNAME makes every request answer 503, MAIL_ADDRESS turns the mail
+  // families off (`mail_address_invalid`) and DAV_USERNAME the calendar and contacts families (`dav_user_missing`).
+  // The route pattern is your PUBLIC_HOSTNAME (a hostname you own on Cloudflare).
+  "routes": [{ "pattern": "REPLACE_ME", "custom_domain": true }],
+  "limits": { "cpu_ms": 60000 },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "logs": { "enabled": true, "invocation_logs": false }
+  },
+  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "REPLACE_ME" }],
+  "durable_objects": { "bindings": [{ "name": "STATE", "class_name": "BridgeState" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BridgeState"] }],
+  "ratelimits": [
+    { "name": "RL_MCP", "namespace_id": "41001", "simple": { "limit": 120, "period": 60 } },
+    { "name": "RL_AUTH", "namespace_id": "41002", "simple": { "limit": 30, "period": 60 } }
+  ],
+  "triggers": { "crons": ["17 3 * * *"] },
+  // Secrets (set with `wrangler secret put`, never listed here): APPLE_APP_PASSWORD, SETUP_TOKEN.
+  "vars": {
+    "PUBLIC_HOSTNAME": "REPLACE_ME",
+    "MAIL_ADDRESS": "REPLACE_ME",
+    "IMAP_USERNAME": "",
+    "DAV_USERNAME": "REPLACE_ME",
+    "OWNER_TIMEZONE": "America/Los_Angeles",
+    // Empty = nobody: every email the agent writes is saved as a draft for you to review. Add exact addresses
+    // (comma-separated) only for recipients the agent may email directly.
+    "OUTBOUND_ALLOWLIST": "",
+    "CAP_MAIL_READ": "true",
+    "CAP_MAIL_WRITE": "true",
+    "CAP_MAIL_SEND": "true",
+    "CAP_CALENDAR_READ": "true",
+    "CAP_CALENDAR_WRITE": "true",
+    "CAP_CONTACTS_READ": "true",
+    "CAP_CONTACTS_WRITE": "true",
+    "CALENDAR_WRITE_SHARED": "",
+    "OAUTH_CLIENT_MODE": "own",
+    "OAUTH_EXTRA_REDIRECT_URI": "",
+    "IP_ALLOWLIST_MODE": "enforce",
+    "IP_ALLOWLIST_EXTRA": "",
+    // No daily action caps are set. Each is optional; absent or "" = no cap (usage is still counted and shown).
+    // Set one to a whole number to cap that action per UTC day (0 = none allowed; anything else is refused as 0):
+    //   LIMIT_SEND_PER_DAY (0–500: direct sends; past it mail_send saves a draft),
+    //   LIMIT_DRAFTS_PER_DAY (0–1000), LIMIT_MAIL_UPDATES_PER_DAY (0–5000: messages flagged/moved),
+    //   LIMIT_MAIL_TRASH_PER_DAY (0–500: messages moved to Trash), LIMIT_CALENDAR_WRITES_PER_DAY (0–1000),
+    //   LIMIT_CONTACT_WRITES_PER_DAY (0–1000), LIMIT_DELETES_PER_DAY (0–100: event and contact deletions).
+    "IMAP_MAX_CONNECTIONS": "2",
+    "MAILBOX_OVERRIDES": "",
+    "BRIDGE_DISABLED": "false"
+  }
+}

@@ -1,0 +1,128 @@
+// The /mcp API handler (DESIGN §2.2 steps 3–8, §9.6). The OAuth provider calls it only after validating the bearer
+// token and its audience, with `ctx.props` (the grant's props) and `ctx.auth` (what the provider verified).
+//
+// Order: Host/Origin re-check → auth props/scope/client pin (401 invalid_token) → POST only (405) → drop
+// Mcp-Session-Id (SEC-41: no session state) → normalizeMcpRequest (1 MiB cap, header repair) → a fresh SDK handler
+// whose factory builds a fresh McpServer with only the effective families' tools.
+import { createMcpHandler, type AuthInfo } from '@modelcontextprotocol/server';
+import type { AppDeps, RequestScope } from '../core/context';
+import { makeServiceContext } from '../core/context';
+import { randomToken } from '../core/crypto';
+import type { Env, ExportedHandlerWithFetch } from '../core/env';
+import { jsonResponse } from '../core/http';
+import type { ControlState } from '../core/state';
+import { createServices, type Services } from '../services/registry';
+import { checkHostAndOrigin, MCP_MAX_BODY_BYTES, normalizeMcpRequest } from './compat';
+import { buildServer, type ToolDeps } from './server';
+
+/** The scope every bridge token must carry (A's SCOPE_MCP). */
+const REQUIRED_SCOPE = 'mcp';
+
+interface VerifiedAuth { token: string; clientId: string; scopes: string[]; expiresAt?: number }
+
+function invalidToken(): Response {
+  return jsonResponse(401, { error: 'invalid_token' }, { 'WWW-Authenticate': 'Bearer error="invalid_token"' });
+}
+
+function errName(e: unknown): string {
+  return e instanceof Error ? e.constructor.name : typeof e;
+}
+
+/** Reads and checks ctx.props / ctx.auth (§2.2 step 3). Returns null on any mismatch (fail closed). */
+async function verifyAuth(ctx: unknown, deps: AppDeps, scope: RequestScope): Promise<{ auth: VerifiedAuth } | { reason: string }> {
+  const c = (ctx ?? {}) as { props?: unknown; auth?: unknown };
+  const props = c.props as { v?: unknown } | null | undefined;
+  if (props === null || typeof props !== 'object' || props.v !== 1) return { reason: 'props' };
+  const a = c.auth as { token?: unknown; scope?: unknown; clientId?: unknown; expiresAt?: unknown } | null | undefined;
+  if (a === null || typeof a !== 'object') return { reason: 'auth_missing' };
+  if (typeof a.token !== 'string' || a.token === '') return { reason: 'token' };
+  if (!Array.isArray(a.scope) || !a.scope.every((s) => typeof s === 'string') || !a.scope.includes(REQUIRED_SCOPE)) return { reason: 'scope' };
+  if (typeof a.clientId !== 'string' || a.clientId === '') return { reason: 'client' };
+
+  if (deps.cfg.oauth.mode === 'own') {
+    let control: ControlState | undefined = scope.control;
+    if (control === undefined) {
+      control = await deps.state.getControl();
+      scope.control = control;
+    }
+    if (control.oauthClientId === null || control.oauthClientId !== a.clientId) return { reason: 'client' };
+  } else if (!deps.cfg.oauth.cimdClientIds.includes(a.clientId)) {
+    return { reason: 'client' };
+  }
+
+  const expiresAt = typeof a.expiresAt === 'number' && Number.isFinite(a.expiresAt) ? a.expiresAt : undefined;
+  return { auth: { token: a.token, clientId: a.clientId, scopes: [...(a.scope as string[])], ...(expiresAt !== undefined ? { expiresAt } : {}) } };
+}
+
+function withoutSessionHeader(r: Response): Response {
+  if (!r.headers.has('mcp-session-id')) return r;
+  const headers = new Headers(r.headers);
+  headers.delete('mcp-session-id');
+  return new Response(r.body, { status: r.status, statusText: r.statusText, headers });
+}
+
+export function createMcpApiHandler(deps: AppDeps, scope: RequestScope): ExportedHandlerWithFetch<Env> {
+  const serve = async (req: Request, ctx: unknown): Promise<Response> => {
+    const cid = scope.correlationId;
+    const log = deps.log;
+
+    const rejected = checkHostAndOrigin(req, deps.cfg);
+    if (rejected !== null) {
+      log.warn('auth_reject', { cid, route: '/mcp', reason: rejected.status === 403 ? 'origin' : 'host', status: rejected.status });
+      return rejected;
+    }
+
+    const verified = await verifyAuth(ctx, deps, scope);
+    if ('reason' in verified) {
+      log.warn('auth_reject', { cid, route: '/mcp', reason: verified.reason, status: 401 });
+      return invalidToken();
+    }
+
+    if (req.method !== 'POST') {
+      return jsonResponse(405, { error: 'method_not_allowed' }, { Allow: 'POST' });
+    }
+
+    // SEC-41: no MCP session state; a client-sent session id is ignored.
+    let request = req;
+    if (req.headers.has('mcp-session-id')) {
+      const headers = new Headers(req.headers);
+      headers.delete('mcp-session-id');
+      request = new Request(req, { headers });
+    }
+
+    const normalized = await normalizeMcpRequest(request, MCP_MAX_BODY_BYTES);
+    if (normalized instanceof Response) {
+      log.warn('compat', { cid, reason: normalized.status === 413 ? 'body_too_large' : 'batch_rejected', status: normalized.status });
+      return normalized;
+    }
+    for (const adjust of normalized.adjustments) log.info('compat', { cid, adjust });
+
+    let services: Services | undefined;
+    const toolDeps: ToolDeps = {
+      deps,
+      scope,
+      services: () => (services ??= createServices(deps, makeServiceContext(scope, log))),
+      nonce: randomToken(6),
+    };
+    const authInfo: AuthInfo = {
+      token: verified.auth.token,
+      clientId: verified.auth.clientId,
+      scopes: verified.auth.scopes,
+      ...(verified.auth.expiresAt !== undefined ? { expiresAt: verified.auth.expiresAt } : {}),
+      resource: new URL(deps.cfg.resource),
+    };
+    const handler = createMcpHandler(() => buildServer(toolDeps), {
+      legacy: 'stateless',
+      responseMode: 'json',
+      keepAliveMs: 0,
+      maxRequestBodySize: MCP_MAX_BODY_BYTES,
+      onerror: (e) => log.error('internal_error', { cid, route: '/mcp', errName: errName(e) }),
+    });
+    const res = await handler.fetch(normalized.request, { parsedBody: normalized.parsedBody, authInfo });
+    return withoutSessionHeader(res);
+  };
+
+  return {
+    fetch: async (req, _env, ctx) => serve(req, ctx),
+  };
+}

@@ -1,0 +1,90 @@
+// Allowlisted structured logger (DESIGN §6.4). The only module allowed to touch `console.`.
+import type { Family } from './config';
+
+export type LogEvent = 'request' | 'auth_reject' | 'ip_reject' | 'rate_limited' | 'kill_switch' | 'oauth_error' | 'consent'
+  | 'passkey' | 'setup' | 'owner_action' | 'tool_call' | 'upstream' | 'circuit' | 'gate' | 'quota' | 'compat' | 'config'
+  | 'audit' | 'internal_error';
+
+export interface LogFields {
+  cid?: string; route?: string; method?: string; status?: number; durMs?: number; tool?: string; code?: string;
+  upstream?: 'imap' | 'smtp' | 'caldav' | 'carddav'; attempt?: number; count?: number; decision?: string;
+  reason?: string; family?: Family; adjust?: string; errName?: string;   // errName: constructor name only
+}
+
+export interface Logger {
+  info(e: LogEvent, f?: LogFields): void;
+  warn(e: LogEvent, f?: LogFields): void;
+  error(e: LogEvent, f?: LogFields): void;
+}
+
+const EVENTS: ReadonlySet<string> = new Set<LogEvent>([
+  'request', 'auth_reject', 'ip_reject', 'rate_limited', 'kill_switch', 'oauth_error', 'consent', 'passkey', 'setup',
+  'owner_action', 'tool_call', 'upstream', 'circuit', 'gate', 'quota', 'compat', 'config', 'audit', 'internal_error',
+]);
+
+const STRING_FIELDS = ['cid', 'route', 'method', 'tool', 'code', 'upstream', 'decision', 'reason', 'family', 'adjust', 'errName'] as const;
+const NUMBER_FIELDS = ['status', 'durMs', 'attempt', 'count'] as const;
+const UPSTREAMS: ReadonlySet<string> = new Set(['imap', 'smtp', 'caldav', 'carddav']);
+const FAMILIES: ReadonlySet<string> = new Set([
+  'mail.read', 'mail.write', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read', 'contacts.write',
+]);
+const MAX_CHARS = 64;
+/**
+ * Code points stripped from every logged string, as inclusive [first, last] ranges: C0, DEL, C1, the U+2028/U+2029
+ * line separators, and every invisible/format character that `sanitizeText` removes (content.ts
+ * INVISIBLE_CODE_POINT_RANGES; kept here, not imported, so the logger has no dependencies \u2014 a unit test keeps the two
+ * in sync). The class is built from numbers so the source stays pure ASCII.
+ */
+export const LOG_STRIPPED_CODE_POINT_RANGES: readonly (readonly [number, number])[] = Object.freeze([
+  [0x0000, 0x001f], [0x007f, 0x009f], [0x00ad, 0x00ad], [0x034f, 0x034f], [0x061c, 0x061c], [0x115f, 0x1160],
+  [0x17b4, 0x17b5], [0x180b, 0x180f], [0x200b, 0x200f], [0x2028, 0x2029], [0x202a, 0x202e], [0x2060, 0x206f],
+  [0x3164, 0x3164], [0xfe00, 0xfe0f], [0xfeff, 0xfeff], [0xffa0, 0xffa0], [0xfff0, 0xfffb], [0x1bca0, 0x1bca3],
+  [0x1d173, 0x1d17a], [0xe0000, 0xe0fff],
+] as const);
+const CONTROL_RE = new RegExp(
+  `[${LOG_STRIPPED_CODE_POINT_RANGES.map(([lo, hi]) => `\\u{${lo.toString(16)}}-\\u{${hi.toString(16)}}`).join('')}]`, 'gu');
+
+/** Control-strips and truncates to 64 code points. */
+function cleanString(s: string): string {
+  const stripped = s.replace(CONTROL_RE, '');
+  const cps = Array.from(stripped);
+  return cps.length > MAX_CHARS ? cps.slice(0, MAX_CHARS).join('') : stripped;
+}
+
+/** Builds the allowlisted record. Exported for tests only through `createLogger`'s sink. */
+function buildRecord(level: 'info' | 'warn' | 'error', e: LogEvent, f: LogFields | undefined): Record<string, string | number> {
+  const rec: Record<string, string | number> = { level, event: EVENTS.has(e) ? e : 'internal_error' };
+  if (!f || typeof f !== 'object') return rec;
+  const src = f as Record<string, unknown>;
+  for (const k of STRING_FIELDS) {
+    const v = src[k];
+    if (typeof v !== 'string') continue;
+    if (k === 'upstream' && !UPSTREAMS.has(v)) continue;
+    if (k === 'family' && !FAMILIES.has(v)) continue;
+    // A route is a path: never a query or fragment.
+    const value = k === 'route' ? v.split(/[?#]/, 1)[0] ?? '' : v;
+    rec[k] = cleanString(value);
+  }
+  for (const k of NUMBER_FIELDS) {
+    const v = src[k];
+    if (typeof v === 'number' && Number.isFinite(v)) rec[k] = Math.round(v);
+  }
+  return rec;
+}
+
+/** One JSON line per event; default sink `console.log`. A failing sink never throws. */
+export function createLogger(sink?: (line: string) => void): Logger {
+  const out = sink ?? ((line: string) => console.log(line));
+  const emit = (level: 'info' | 'warn' | 'error', e: LogEvent, f?: LogFields): void => {
+    try {
+      out(JSON.stringify(buildRecord(level, e, f)));
+    } catch {
+      // Logging must never break a request.
+    }
+  };
+  return {
+    info: (e, f) => emit('info', e, f),
+    warn: (e, f) => emit('warn', e, f),
+    error: (e, f) => emit('error', e, f),
+  };
+}

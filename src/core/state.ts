@@ -1,0 +1,103 @@
+// Durable Object RPC contract (DESIGN §6.6). Implemented by A in src/state/bridge-state.ts.
+// Types only plus getState(); no runtime `cloudflare:*` import.
+import type { Env } from './env';
+import type { ErrorCode } from './errors';
+
+export type AppleService = 'imap' | 'smtp' | 'caldav' | 'carddav';
+export interface CircuitState { open: boolean; consecutiveFailures: number; openedAt: number | null }
+export interface ControlState { killSwitch: boolean; circuit: CircuitState; oauthClientId: string | null; hasCredentials: boolean;
+  connectArmedUntil: number | null;
+  /** Grants stamped before this value are invalid (revoke-all, enrollment/recovery, client rotation). 0 = never advanced.
+   *  Optional only for source compatibility of hand-built objects; the Durable Object always reports it. */
+  grantsNotBefore?: number }
+export type OnceNamespace = 'authcode' | 'sent-append';
+export type ChallengePurpose = 'register' | 'login' | 'consent' | 'add-passkey';
+/** 'setup-global': the failed setup-token attempts of ALL addresses, keyed by the configured token (see auth/setup.ts). */
+export type LockoutScope = 'passkey' | 'setup' | 'setup-global';
+/** Single-use markers claimed only after the thing they guard verified: a WebAuthn challenge, an owner form token. */
+export type UseKind = 'webauthn' | 'owner-action';
+/** takeConnectArmForGrant: the arming is always cleared; when it was live, the grant stamp to record in the new grant. */
+export type ConnectArmTake = { armed: true; grantedAt: number } | { armed: false };
+export interface LockoutStatus { locked: boolean; retryAfterSec: number; failures: number }
+export interface StoredCredential { id: string; publicKey: Uint8Array; counter: number; transports: string[]; name: string; createdAt: number; lastUsedAt: number | null }
+export interface EnrollmentState { hasCredentials: boolean; consumedSetupHash: string | null; webauthnUserId: string }
+export type EnrollInput = { mode: 'setup'; setupHash: string; credential: StoredCredential } | { mode: 'add'; credential: StoredCredential };
+export type EnrollOutcome = { ok: true; replaced: number } | { ok: false; reason: 'setup_consumed' | 'duplicate' | 'too_many' };
+export type LeaseKind = 'imap' | 'smtp';
+export type LeaseResult = { granted: true } | { granted: false; retryAfterMs: number };
+export type QuotaKey = 'send' | 'drafts' | 'mail-updates' | 'mail-trash' | 'calendar-writes' | 'contact-writes' | 'deletes' | 'imap-logins';
+export interface QuotaResult { allowed: boolean; used: number; limit: number }
+/** The per-UTC-day action quota keys: every QuotaKey but the per-minute `imap-logins` (which always has a limit). */
+export type DailyQuotaKey = Exclude<QuotaKey, 'imap-logins'>;
+export type IdemBeginResult = { state: 'new' } | { state: 'in_progress' } | { state: 'done'; resultJson: string } | { state: 'unknown' } | { state: 'mismatch' };
+export type CacheKey = 'dav:caldav' | 'dav:carddav' | 'mail:folders';
+export interface CardIndexEntry { href: string; etag: string; summaryJson: string }   // summaryJson: §9.8 "Index"
+export interface AuditEntry { at: number; cid: string; tool: string; outcome: 'ok' | ErrorCode; targets: string[]; decision: string | null }
+export type BackupKind = 'event' | 'contact';
+export interface BackupMeta { id: number; at: number; cid: string; kind: BackupKind; target: string; op: 'update' | 'delete'; bytes: number }
+/** storageStats(): what the object holds against its storage bounds (LIMITS.auditMaxRows, LIMITS.backupMaxTotalBytes). */
+export interface StorageStats { auditRows: number; auditMaxRows: number; backups: number; backupBytes: number; backupMaxBytes: number }
+
+export interface BridgeStateApi {
+  getControl(): Promise<ControlState>;
+  setKillSwitch(on: boolean): Promise<void>;
+  setOAuthClientId(clientId: string | null): Promise<void>;
+  armConnect(untilMs: number): Promise<void>;
+  disarmConnect(): Promise<void>;
+  checkCircuit(fingerprint: string): Promise<CircuitState>;    // open + fingerprint ≠ stored → closes
+  noteAppleAuth(svc: AppleService, outcome: 'ok' | 'failed', fingerprint: string): Promise<CircuitState>; // 3 consecutive fails → open
+  resetCircuit(): Promise<void>;
+  claimOnce(ns: OnceNamespace, key: string, ttlSec: number): Promise<boolean>;  // true exactly once per (ns,key) until expiry/release
+  releaseOnce(ns: OnceNamespace, key: string): Promise<void>;
+  putChallenge(purpose: ChallengePurpose, challenge: string, bind: string, ttlSec: number, ipKey: string): Promise<void>;
+     // ≤ 10 live challenges per ipKey (that ipKey's oldest is evicted) and ≤ 10,000 in total: at the total cap a new
+     // challenge is refused (throws); a live challenge of another ipKey is never evicted
+  takeChallenge(purpose: ChallengePurpose, challenge: string, bind: string): Promise<boolean>;  // single use
+  lockoutStatus(scope: LockoutScope, ipKey: string): Promise<LockoutStatus>;
+  recordFailure(scope: LockoutScope, ipKey: string): Promise<LockoutStatus>; // per (scope, ipKey): passkey 5/15 min → 15 min; setup 5/60 min → 60 min; setup-global 50/60 min → 60 min (a failed setup attempt is counted under both 'setup' and 'setup-global')
+  clearFailures(scope: LockoutScope, ipKey: string): Promise<void>;
+  getEnrollment(): Promise<EnrollmentState>;                   // creates webauthnUserId (32 random bytes, b64url) on first call
+  listCredentials(): Promise<StoredCredential[]>;
+  enrollCredential(input: EnrollInput): Promise<EnrollOutcome>; // 'setup': replace all + consume hash + delete sessions + disarm + advance the grants-not-valid-before epoch (every older grant stops working); 'add': one more credential, max 10 creds
+  updateCredentialUse(id: string, counter: number): Promise<void>;
+  deleteCredential(id: string): Promise<boolean>;              // false when it is the last credential
+  createSession(tokenHash: string, csrfHash: string, ttlSec: number): Promise<void>;
+  getSession(tokenHash: string): Promise<{ csrfHash: string; expiresAt: number } | null>;
+  deleteSession(tokenHash: string): Promise<void>;
+  acquireLease(kind: LeaseKind, holder: string, ttlMs: number, max: number): Promise<LeaseResult>;
+  releaseLease(kind: LeaseKind, holder: string): Promise<void>;
+  consumeQuota(key: QuotaKey, amount: number, limit: number, window: 'utc-day' | 'minute'): Promise<QuotaResult>; // all-or-nothing; 0 = read
+  countQuota(key: DailyQuotaKey, amount: number): Promise<{ used: number }>;
+     // non-enforcing: adds `amount` to today's (UTC day) usage of `key` — the same counter consumeQuota reads — and
+     // returns the new total (saturating at Number.MAX_SAFE_INTEGER); 0 = read. For a per-day action with no cap configured.
+  idemBegin(key: string, tool: string, fingerprint: string): Promise<IdemBeginResult>;   // records kept 24 h
+  idemFinish(key: string, outcome: 'done' | 'unknown' | 'failed', resultJson?: string): Promise<void>; // 'failed' deletes
+  cacheGet(key: CacheKey): Promise<string | null>;
+  cachePut(key: CacheKey, value: string, ttlSec: number): Promise<void>;
+  cacheDelete(key: CacheKey): Promise<void>;
+  cardIndexGet(collection: string): Promise<CardIndexEntry[]>;  // entries stored for another collection are deleted on read
+  cardIndexApply(collection: string, upserts: CardIndexEntry[], deleteHrefs: string[]): Promise<void>;
+  recordAudit(e: Omit<AuditEntry, 'at'>): Promise<void>;        // kept 30 days; at most LIMITS.auditMaxRows rows (oldest dropped)
+  listAudit(limit: number): Promise<AuditEntry[]>;              // newest first, limit ≤ 500
+  putBackup(b: { cid: string; kind: BackupKind; target: string; op: 'update' | 'delete'; body: string }): Promise<number>; // kept 30 days;
+     // refused (throws, nothing stored) when the stored backups would exceed LIMITS.backupMaxTotalBytes (UTF-8 bytes)
+  listBackups(limit: number): Promise<BackupMeta[]>;            // newest first, limit ≤ 500
+  getBackup(id: number): Promise<{ meta: BackupMeta; body: string } | null>;
+  // ----- auth-boundary review additions (2026-11-11) -----
+  getChallengeKey(): Promise<string>;   // HMAC key for stateless WebAuthn challenges: 32 random bytes (b64url), made once, never rotated
+  claimUse(kind: UseKind, key: string, ttlSec: number): Promise<boolean>;  // true exactly once per (kind,key) until expiry; no release
+  takeConnectArmForGrant(): Promise<ConnectArmTake>;  // always clears the arming; when it was live, also issues a grant stamp
+  advanceGrantsNotBefore(): Promise<number>;   // invalidates every grant stamped so far; returns the new grantsNotBefore
+  // ----- storage-bounds review addition (2026-11-11) -----
+  storageStats(): Promise<StorageStats>;   // audit row count, backup count and their total UTF-8 bytes, with the bounds
+}
+
+export const STATE_OBJECT_NAME = 'bridge-state-v1';
+
+/** The single BridgeState instance, as its RPC stub. */
+export function getState(env: Env): BridgeStateApi {
+  const ns = env.STATE;
+  const stub = ns.get(ns.idFromName(STATE_OBJECT_NAME), { locationHint: 'enam' });
+  // The RPC stub exposes every public method of BridgeState (which implements BridgeStateApi) as an async call.
+  return stub as unknown as BridgeStateApi;
+}
