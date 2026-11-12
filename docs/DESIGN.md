@@ -238,6 +238,15 @@ The seven `LIMIT_*_PER_DAY` rows are one mechanism (`DAILY_CAP_SETTINGS` in `cor
 ```
 Secrets are not listed under `secrets.required` (U-10); the owner sets them with `wrangler secret put`. Runtime types: `wrangler types --include-env=false` writes `worker-configuration.d.ts` (runtime only; the one `Env` is `src/core/env.ts`).
 
+### 4.4 The typed gateway config (Pyramid phase P1)
+The Pyramid re-architecture (`docs/GATEWAY-DESIGN.md` §7) adds a typed config model in `src/config/`. It sits **alongside** `Config`: `parseConfig` and `getConfig` are unchanged (a frozen copy of the D0 parser, `test/fixtures/config-d0.ts`, pins that over a fixed matrix and 2,000 seeded random environments), and `Config` is not derived from the model. Nothing reads the model yet; the policy phase (P2) is its first consumer.
+
+- `config/pyramid.config.ts` is the owner-edited literal (`defineConfig({...})`). As shipped it declares the tags `personal` and `work` and **no accounts**, so nothing moves out of `wrangler.jsonc`. Only `config/load.ts` imports it, and it imports only `./schema` (source-scan rules).
+- `config/schema.ts` holds the file's types, the zod schemas (C§16), the quota actions with today's daily maxima, the `ConfigIssue` codes (D§7.3 plus `config_invalid`) and the model types (`GatewayConfig`, `GatewayAccount`, `GatewayBinding`, `LegacyLayer`: frozen plain data). `config/connectors.ts` is a provisional table of each connector's category, auth kind, operations and settings schema, replaced by connector manifests in P4.
+- `getGatewayConfig(env)` (`config/load.ts`) calls `getConfig(env)`. With no accounts declared it **synthesizes** them from that `Config` (D§7.5): `icloud` (tag `personal`) with mail, calendar and contacts bindings exactly where today's families are effective, and `m365` / `gmail` (tag `work`) only when that provider is configured. With accounts declared it validates the literal item by item (fail closed, never a value in an issue) and records the legacy safety variables still present as a restrictive `LegacyLayer` (D§7.6). It never throws, and is memoized per isolate on the `Config` object and the presence of the secrets the literal names.
+- `src/app.ts` calls it after `getConfig` as a dark launch: the result is unused, and a throw is logged as one `config` warning with reason `gateway_config_error` and the error class only. Model issues are not logged and do not appear in `Config.problems`, `account_info` or `/owner`.
+- `pnpm check:config` validates the committed file against the `wrangler.jsonc` vars in plain Node ([OPERATIONS.md](OPERATIONS.md#checking-the-gateway-config-file)).
+
 ---
 
 ## 5. File tree, ownership, tests

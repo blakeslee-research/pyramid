@@ -414,7 +414,7 @@ export interface HttpEndpoint {
 }
 export interface LimitsDecl {
   readonly concurrency: 1 | 2 | 3 | 4;                 // requests in flight per binding
-  readonly imapLeases?: 1 | 2 | 3;                     // settings.maxConnections may lower it
+  readonly imapLeases?: 1 | 2 | 3;                     // ceiling (3 for iCloud and generic IMAP); settings.maxConnections may lower it
   readonly loginsPerMinute?: number;                   // ≤ 20 (LIMITS.imapLoginsPerMinute)
   readonly requestMs: number;                          // per request, ≤ 30 000
   readonly maxResponseBytes: number;                   // default for routes, ≤ 8 MiB
@@ -468,7 +468,9 @@ export type ForcedQuery = 'calendar.sendUpdates';      // closed; filled by the 
   subscriptions (the D§6.2 list).
 - `send` is set only for mail connectors; `sentCopy: 'client'` requires a `saveSentCopy` method.
 - A setting named by `HostDecl.setting`, `extraHostsSetting` or `portSetting` exists in the settings schema; its value
-  passes the owner-host rules (D§12.3) at config load (`host_invalid`, `host_forbidden`).
+  passes the owner-host rules (D§12.3: lowercase; no IP literal in any form the URL parser accepts, so a numeric or
+  `0x` last label is refused; canonical hostname equal to the configured string) at config load (`host_invalid`,
+  `host_forbidden`).
 
 ## C§4 Handles a connector receives, and what each refuses
 
@@ -1180,7 +1182,15 @@ export interface FanoutResult<T> {
 **Config problem codes** are the D§7.3 table: `account_id_invalid`, `account_id_duplicate`, `tag_undeclared`,
 `tags_invalid`, `connector_unknown`, `connector_category_mismatch`, `connector_settings_invalid`, `host_invalid`,
 `host_forbidden`, `secret_name_invalid`, `secret_missing`, `secret_reserved`, `oauth_app_invalid`, `oauth_app_unknown`,
-`auth_kind_mismatch`, `policy_invalid`, `ops_unsupported`, `fanout_cap_invalid`, `legacy_env_restricting` (info).
+`auth_kind_mismatch`, `policy_invalid`, `ops_unsupported`, `fanout_cap_invalid`, `legacy_env_restricting` (info), and
+`config_invalid` (the file's top level fails the schema: no accounts and no synthesis; also raised with `account` or
+`category`, dropping only that account or binding, for a malformed part with no dedicated code: a bad label, an
+unknown key, a bad address, alias or time zone, a malformed `auth` or `ops` shape). `oauth_app_invalid` is raised once
+with no fields and once per account that uses the app; `fanout_cap_invalid` covers a fractional, out-of-range (not
+1..12) or non-numeric global cap, uses 8, and leaves the rest of the file validated. Each is reported as a
+`ConfigIssue`, `{ code, account?, category?, tag?, variable? }` (today's code already has a different type named
+`ConfigProblem`). `variable` carries an environment variable **name**, for the legacy-variable checklist. An issue never
+carries a configured value, and `account` appears only when the id itself is valid.
 
 **Auth kinds** use one vocabulary, `password`, `oauth2`, `custom`, in `AuthDecl.kind`, `AccountSpec.auth.kind` and on
 the owner page. `auth_kind_mismatch` fires when an account's kind differs from its connector's.
@@ -1462,7 +1472,7 @@ import { attachmentsHint, headerFields } from '../../protocols/mime/headers';
 export const ImapSettings = z.object({
   imapHost: z.string().max(253), smtpHost: z.string().max(253),   // owner-host rules applied at config load
   smtpPort: z.union([z.literal(465), z.literal(587)]).optional(), // one of egress.smtp.ports; default the first
-  maxConnections: z.number().int().min(1).max(3).optional(),      // may only lower limits.imapLeases
+  maxConnections: z.number().int().min(1).max(3).optional(),      // 1–3, default 2; may only lower limits.imapLeases (3)
   mailboxOverrides: z.partialRecord(MailRoleZ, z.string().min(1).max(200)).optional(),
 }).strict();
 type S = { mailboxOverrides?: Partial<Record<MailRole, string>> };
@@ -1474,7 +1484,8 @@ const Pos = z.object({ uv: z.number().int().positive(), below: z.number().int().
 export const imapCommon = {
   category: 'mail', contract: 1,
   auth: { kind: 'password', protocols: ['imap', 'smtp'] },
-  limits: { concurrency: 1, imapLeases: 2, loginsPerMinute: 10, requestMs: 30_000, maxResponseBytes: 6_291_456 },
+  // imapLeases is 3, not 2: today's IMAP_MAX_CONNECTIONS accepts 1..3 (default 2), and the carry-over must not change the live account
+  limits: { concurrency: 1, imapLeases: 3, loginsPerMinute: 10, requestMs: 30_000, maxResponseBytes: 6_291_456 },
   send: 'smtp', sentCopy: 'client', baseCapabilities: BASE,
   capabilities: (h: ConnectorHandles<S>) => h.imap!('read', async (s) => {
     const caps = await s.capability();
@@ -1897,10 +1908,22 @@ Category authors write `conformance.ts` with `cases()` over the shared helpers (
 
 ## C§16 The typed config file
 
-The TypeScript shape is D§7.1. The loader validates the imported literal with these schemas lazily in `getConfig`,
-**item by item**: a bad account, binding or policy item is dropped or fails closed with its problem code (D§7.3); the
+The TypeScript shape is D§7.1. `getGatewayConfig` (`src/config/load.ts`, D§7.3) validates the imported literal with
+these schemas lazily, memoized per isolate, **item by item**: a bad account, binding or policy item is dropped or fails closed with its problem code (D§7.3); the
 rest of the config still loads. Cross-field checks (declared tags, connector category, auth kind, secret names, owner
-hosts, settings against the manifest) run after the shape pass.
+hosts, settings against the manifest) run after the shape pass. Before the connector manifests exist (they arrive in P4),
+the schema takes the category ids, the connector table (category, auth kind, OAuth provider, supported operations,
+settings schema) and the quota actions from provisional tables in `src/config/connectors.ts`, which the manifests
+replace in P4. A file whose top level fails `PyramidConfigZ` raises `config_invalid`, with no accounts and no synthesis.
+
+`PyramidConfigZ` is deliberately not strict about the values of `policy` and `oauthApps` (they are `z.unknown()` at the
+top level): each policy is parsed key by key (`PolicySpecZ` documents its shape, the loader applies per-key schemas) and
+each OAuth app separately, so one bad policy or app does not fail the whole file. A config-supplied key is only ever
+looked up as an own property (`Object.hasOwn`), so `constructor` or `__proto__` is an ordinary unknown name, and a value
+that is not a plain object (a `Map`, a class instance, an object with a custom prototype) is not accepted where an
+object is expected and fails closed for that position. `AccountSpecZ` likewise leaves `tags`, `policy`, `auth` and each
+`services` value as `z.unknown()`, parsed afterwards; a binding's `ops` default to read on, write off, send off. Owner-host
+settings must be lowercase; `extraHosts` hold at most 8 entries.
 
 ```ts
 // src/config/schema.ts
@@ -1938,10 +1961,10 @@ export const AccountSpecZ = z.object({
 export const PyramidConfigZ = z.object({
   version: z.literal(1),
   legacyEnv: z.enum(['synthesize', 'off']).optional(),
-  global: z.object({ policy: PolicySpecZ.optional(),
-    fanout: z.object({ maxAccounts: z.number().int() }).partial().strict().optional() }).strict().optional(),
-  tags: z.record(TagZ, z.object({ description: z.string().max(200).optional(), policy: PolicySpecZ.optional() }).strict()),
-  oauthApps: z.record(AccountIdZ, OAuthAppZ).optional(),
+  global: z.object({ policy: z.unknown().optional(),                              // parsed key by key (PolicySpecZ shape)
+    fanout: z.object({ maxAccounts: z.unknown() }).partial().strict().optional() }).strict().optional(),  // 1..12 integer, checked by the loader (`fanout_cap_invalid`)
+  tags: z.record(TagZ, z.object({ description: z.string().max(200).optional(), policy: z.unknown().optional() }).strict()),
+  oauthApps: z.record(z.string(), z.unknown()).optional(),                        // each parsed with OAuthAppZ
   accounts: z.array(z.unknown()).max(32),                                         // each parsed with AccountSpecZ
 }).strict();
 ```
@@ -1950,12 +1973,12 @@ Per-connector settings (each manifest's `settings`):
 
 | Connector | Settings |
 |---|---|
-| `icloud-mail` | `maxConnections?`, `mailboxOverrides?` |
-| `imap` | `imapHost`, `smtpHost`, `smtpPort?` (465 or 587), `maxConnections?`, `mailboxOverrides?` |
+| `icloud-mail` | `maxConnections?` (1–3, default 2; may lower the lease limit of 3, never raise it), `mailboxOverrides?` |
+| `imap` | `imapHost`, `smtpHost` (owner-host rules: lowercase, no IP literal), `smtpPort?` (465 or 587), `maxConnections?` (1–3, default 2; lease limit 3), `mailboxOverrides?` |
 | `graph-mail`, `gmail-mail`, `icloud-contacts` | none (`{}`) |
 | `icloud-calendar`, `google-calendar`, `graph-calendar` | `writableShared?` (`CalendarSettingsBase`) |
-| `caldav` | `root` (an `https://` URL; its host passes the owner-host rules), `extraHosts?`, `writableShared?` |
-| `carddav` | `root`, `extraHosts?` |
+| `caldav` | `root` (an `https://` URL; its host passes the owner-host rules), `extraHosts?` (at most 8 entries, each passing the owner-host rules), `writableShared?` |
+| `carddav` | `root`, `extraHosts?` (at most 8 entries) |
 
 **The complete example is D§7.2**; it parses with these schemas and is the fixture of the scope matrix (D§17.3).
 It is not repeated here, so there is one copy to keep current. The optional fields it does not use

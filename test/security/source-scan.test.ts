@@ -181,7 +181,7 @@ function matchAll(file: string, text: string, re: RegExp, rule: string): Violati
   return [...text.matchAll(re)].map((m) => ({ file, line: lineOf(text, m.index ?? 0), rule }));
 }
 
-const NO_CLOUDFLARE_DIRS = ['src/core/', 'src/dav/', 'src/mail/', 'src/calendar/', 'src/contacts/', 'src/linked/'];
+const NO_CLOUDFLARE_DIRS = ['src/core/', 'src/dav/', 'src/mail/', 'src/calendar/', 'src/contacts/', 'src/linked/', 'src/config/'];
 const NETWORK_MODULES = /^(node:)?(net|tls|http|https|http2|dgram|dns|child_process|undici)$/;
 const GATE_IMPORTS = new Set(['src/core/config', 'src/core/address', 'src/core/errors', 'src/core/ids']);
 
@@ -233,6 +233,9 @@ export function scanFile(file: string, src: string): Violation[] {
     if ((file.startsWith('src/mail/') || file === 'src/core/gate.ts') && resolved.startsWith('src/contacts/')) v.push({ file, line: imp.line, rule: 'imports src/contacts' });
     // SEC-17: gate.ts imports only config, address, errors, ids.
     if (file === 'src/core/gate.ts' && !GATE_IMPORTS.has(resolved)) v.push({ file, line: imp.line, rule: `gate.ts imports ${imp.spec}` });
+    // GATEWAY-DESIGN §7: the config literal is read only through the loader, and stays a pure literal over ./schema.
+    if (resolved === 'src/config/pyramid.config' && file !== 'src/config/load.ts') v.push({ file, line: imp.line, rule: 'imports config/pyramid.config outside config/load.ts' });
+    if (file === 'src/config/pyramid.config.ts' && resolved !== 'src/config/schema') v.push({ file, line: imp.line, rule: `pyramid.config.ts imports ${imp.spec}` });
   }
 
   if (file !== 'src/core/egress.ts') {
@@ -269,7 +272,8 @@ export function scanFile(file: string, src: string): Violation[] {
 describe('the scanned file set', () => {
   it('covers src/**/*.ts including the pinned modules', () => {
     expect(FILES.size).toBeGreaterThanOrEqual(30);
-    for (const f of ['src/core/egress.ts', 'src/core/log.ts', 'src/core/gate.ts', 'src/dav/client.ts', 'src/app.ts', 'src/index.ts']) expect(FILES.has(f), f).toBe(true);
+    for (const f of ['src/core/egress.ts', 'src/core/log.ts', 'src/core/gate.ts', 'src/dav/client.ts', 'src/app.ts', 'src/index.ts',
+      'src/config/schema.ts', 'src/config/connectors.ts', 'src/config/pyramid.config.ts', 'src/config/load.ts']) expect(FILES.has(f), f).toBe(true);
     for (const f of FILES.keys()) expect(f).toMatch(/^src\/.+\.ts$/);
   });
 });
@@ -390,6 +394,28 @@ describe('the scanner itself (precision)', () => {
     expect(rules('src/mail/mime/compose.ts', "import { card } from '../../contacts/vcard';")).toContain('imports src/contacts');
     expect(rules('src/mail/service.ts', "import { createContactsService } from '../contacts/service';")).toContain('imports src/contacts');
     expect(rules('src/calendar/service.ts', "import { x } from '../contacts/service';")).toEqual([]);
+  });
+
+  it('config rules: only config/load.ts imports pyramid.config, and pyramid.config.ts imports only ./schema', () => {
+    const OUTSIDE = 'imports config/pyramid.config outside config/load.ts';
+    expect(rules('src/config/load.ts', "import shippedConfig from './pyramid.config';")).toEqual([]);
+    for (const [file, src] of [
+      ['src/app.ts', "import cfg from './config/pyramid.config';"], ['src/config/schema.ts', "import cfg from './pyramid.config';"],
+      ['src/core/gate.ts', "import type cfg from '../config/pyramid.config';"], ['src/mcp/x.ts', "const c = await import('../config/pyramid.config.ts');"],
+      ['src/config/other.ts', "export { default } from './pyramid.config';"],
+    ] as const) {
+      expect(rules(file, src), `${file}: ${src}`).toContain(OUTSIDE);
+    }
+    expect(rules('src/app.ts', "import { getGatewayConfig } from './config/load';")).toEqual([]);
+    expect(rules('src/app.ts', "// import cfg from './config/pyramid.config';")).toEqual([]);
+    expect(rules('src/config/pyramid.config.ts', "import { defineConfig } from './schema';\nexport default defineConfig({ version: 1, tags: {}, accounts: [] });")).toEqual([]);
+    expect(rules('src/config/pyramid.config.ts', "import { defineConfig } from './schema.ts';")).toEqual([]);
+    for (const src of ["import { z } from 'zod';", "import { getConfig } from '../core/config';", "import { CONNECTOR_SPECS } from './connectors';",
+      "import type { Env } from '../core/env';", "const x = require('./load');", "export * from './load';"]) {
+      expect(rules('src/config/pyramid.config.ts', src), src).toEqual([`pyramid.config.ts imports ${importsOf(src)[0]!.spec}`]);
+    }
+    expect(rules('src/config/load.ts', "import { env } from 'cloudflare:workers';")).toContain('cloudflare:workers import in a Node-loadable module');
+    expect(rules('src/config/load.ts', "import { DurableObject } from 'cloudflare:workers';")).toContain('cloudflare:workers import in a Node-loadable module');
   });
 
   it('flags every way of taking env from cloudflare:workers, anywhere in src/, but not DurableObject or WorkerEntrypoint (SEC-99)', () => {
@@ -696,6 +722,7 @@ describe('test seams stay inert in a deployed Worker (test-seam rule)', () => {
     expect(found.sort()).toEqual([
       'src/app.ts __setFrontFactoryForTest', 'src/app.ts __setServicesFactoryForTest',
       'src/calendar/rrule-safety.ts __clearRuleCacheForTest', 'src/calendar/service.ts __setIcsMutatorForTest',
+      'src/config/load.ts __setGatewayConfigForTest',
       'src/services/registry.ts __setServicesOverride',
     ]);
     const ds = stripSource(FILES.get('src/state/bridge-state.ts')!).code;
