@@ -191,6 +191,11 @@ describe('owner page: storage figures and the grant-list note', () => {
     expect(newer).toContain(`<p id="schema-version">${htmlEscape('Storage schema v4 (oldest compatible code: v3; this code: v3)')}</p>`);
   });
 
+  it('shows the D3 schema line: schema v4, oldest compatible code v3, this code v4 (GATEWAY-DESIGN §13.7)', () => {
+    const html = ownerPage(ownerView({ storage: { ...stats, schemaVersion: 4, minReader: 3, codeVersion: 4 } }), newNonce());
+    expect(html).toContain(`<p id="schema-version">${htmlEscape('Storage schema v4 (oldest compatible code: v3; this code: v4)')}</p>`);
+  });
+
   it('says the schema is unavailable when the object omits the schema fields (Worker newer than the object)', () => {
     const { schemaVersion: _s, minReader: _m, codeVersion: _c, ...older } = stats;
     const html = ownerPage(ownerView({ storage: older }), newNonce());

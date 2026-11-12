@@ -17,6 +17,13 @@
 // leases would fail closed and the owner could not sign in): at most LIMITS.auditMaxRows audit rows (the oldest are
 // dropped), and stored backup bodies of at most LIMITS.backupMaxTotalBytes UTF-8 bytes (a new backup beyond that is
 // refused, so the write that needs it fails closed). storageStats() reports both for the owner page.
+//
+// Schema v4 (GATEWAY-DESIGN §13.1, deploy D3) adds per-account rows with methods that have no caller yet (their first
+// callers ship in D4b, SEC-105): `circuits` (breaker and health per account; at most 256 rows), `links` (per-account
+// OAuth links, sealed tokens only; at most 64 rows), `card_index2` (per-account contact index), an optional `account`
+// on audit and backup rows, and the `cursors` and `grant_views` tables (created, not yet used). The live `icloud`
+// account (the legacy alias, §13.5) keeps today's rows: its breaker in `control`, its index in `card_index`, NULL
+// account columns.
 import { DurableObject } from 'cloudflare:workers';
 import { b64urlEncode } from '../core/crypto';
 import type { Env } from '../core/env';
@@ -28,8 +35,11 @@ import type {
   LockoutStatus, OnceNamespace, QuotaKey, QuotaResult, StorageStats, StoredCredential, UseKind,
   DailyQuotaKey, LinkedAccountInfo, LinkedAccountRecord, LinkedProviderKey,
   AccountLeaseKind, QuotaItem, QuotasResult, ScopedCacheKey, ScopedDailyQuotaKey, ScopedQuotaKey,
+  AccountArg, AccountHealth, LinkInfo, LinkProvider, LinkRecord,
 } from '../core/state';
-import { isCacheKey, isDailyQuotaKey, isLeaseKind, isQuotaKey, MAX_QUOTA_ITEMS } from './state-keys';
+import {
+  isAccountId, isCacheKey, isDailyQuotaKey, isLeaseKind, isQuotaKey, LEGACY_STORAGE_ACCOUNT, LINK_PROVIDERS, MAX_QUOTA_ITEMS,
+} from './state-keys';
 
 // ---------------------------------------------------------------------------------------------
 // Constants
@@ -51,6 +61,21 @@ const LINKED_PROVIDER_KEYS = ['m365', 'gmail'] as const;
 const SEALED_RE = /^s1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{24,16384}$/;
 const LINK_ID_RE = /^[A-Za-z0-9_-]{22}$/;
 const MAX_ADDRESS = 254;
+// Schema v4 per-account rows (GATEWAY-DESIGN §13.1, §14): argument limits and storage bounds.
+/** One granted OAuth scope: 1-256 printable ASCII characters, no space. */
+const LINK_SCOPE_RE = /^[\x21-\x7e]{1,256}$/;
+const MAX_LINK_SCOPES = 32;
+const MAX_HEALTH_ACCOUNTS = 32;
+/** At most this many `circuits` rows. One is kept for the health row of `icloud`, so a new other account is refused
+ *  once 255 other accounts have a row, and recording icloud's health is never refused. */
+const MAX_CIRCUIT_ROWS = 256;
+/** At most this many `links` rows; linking a new account beyond it is refused. */
+const MAX_LINK_ROWS = 64;
+/** At most this many DISTINCT accounts (other than icloud, which uses the legacy `card_index`) may hold rows in `card_index2`;
+ *  the first apply of a new account beyond it is refused. The number of ROWS per account is unbounded, as in today's index. */
+const MAX_INDEX_ACCOUNTS = 64;
+/** The error code a failed authentication records as an account's last error. */
+const AUTH_FAILED_CODE = 'upstream_auth_failed';
 
 const LOCKOUT = {
   passkey: { max: 5, windowMs: 15 * 60_000, lockMs: 15 * 60_000 },
@@ -159,6 +184,60 @@ function expiry(t: number, ms: number, what: string): number {
   return e;
 }
 
+// Schema v4 arguments.
+/** A config account id, `icloud` (the legacy alias) included. */
+function accountArg(v: unknown, what = 'account'): string {
+  return keyArg<string>(v, isAccountId, what);
+}
+/** The account of a link: never `icloud`, which has no row in `links` (its mail needs no OAuth link). */
+function linkAccountArg(v: unknown): string {
+  const a = accountArg(v);
+  if (a === LEGACY_STORAGE_ACCOUNT) throw invalidArg('account');
+  return a;
+}
+/** The optional account of recordAudit/putBackup: absent, null or `icloud` → NULL (the legacy alias); another account id as is. */
+function optionalAccountArg(v: unknown): string | null {
+  if (v === undefined || v === null || v === LEGACY_STORAGE_ACCOUNT) return null;
+  return accountArg(v);
+}
+function sealedArg(v: unknown): string {
+  if (typeof v !== 'string' || !SEALED_RE.test(v)) throw invalidArg('sealed');
+  return v;
+}
+function linkIdArg(v: unknown): string {
+  if (typeof v !== 'string' || !LINK_ID_RE.test(v)) throw invalidArg('linkId');
+  return v;
+}
+/** 1-32 scopes, each 1-256 printable ASCII characters without a space; returned sorted and de-duplicated. */
+function scopesArg(v: unknown): string[] {
+  if (!Array.isArray(v) || v.length < 1 || v.length > MAX_LINK_SCOPES) throw invalidArg('scopes');
+  for (const s of v) if (typeof s !== 'string' || !LINK_SCOPE_RE.test(s)) throw invalidArg('scopes[]');
+  return [...new Set(v as string[])].sort();
+}
+/** 1-32 distinct account ids. */
+function accountsArg(v: unknown): string[] {
+  if (!Array.isArray(v) || v.length < 1 || v.length > MAX_HEALTH_ACCOUNTS) throw invalidArg('accounts');
+  // Array.from visits every index (a hole is read as undefined and refused); map would skip holes.
+  const list = Array.from(v as unknown[], (a) => accountArg(a, 'accounts[]'));
+  if (new Set(list).size !== list.length) throw invalidArg('accounts');
+  return list;
+}
+/** cardIndex2Apply's operations: the same rules (and messages) as cardIndexApply's, plus: no hole, undefined or null entry
+ *  in either array (Array.from visits every index; the live cardIndexApply keeps its exact behaviour and does not use this). */
+function cardIndexOpsArg(upserts: unknown, deleteHrefs: unknown): { ups: CardIndexEntry[]; dels: string[] } {
+  if (!Array.isArray(upserts) || !Array.isArray(deleteHrefs) || upserts.length + deleteHrefs.length > MAX_INDEX_OPS) {
+    throw invalidArg('upserts/deleteHrefs');
+  }
+  const ups = Array.from(upserts as unknown[], (u): CardIndexEntry => {
+    const x = obj(u, 'upsert');
+    return {
+      href: S2048(x.href, 'upsert.href'), etag: S512(x.etag, 'upsert.etag'),
+      summaryJson: str(x.summaryJson, 'upsert.summaryJson', MAX_SUMMARY_JSON),
+    };
+  });
+  return { ups, dels: Array.from(deleteHrefs as unknown[], (h) => S2048(h, 'deleteHref')) };
+}
+
 function validateCredential(c: unknown): StoredCredential {
   const x = obj(c, 'credential');
   const id = S512(x.id, 'credential.id');
@@ -219,6 +298,18 @@ function chunks(s: string, size: number): string[] {
 //     ADD COLUMN IF NOT EXISTS), so a migration that runs twice is harmless.
 //   - A column added to an existing table is nullable or has a DEFAULT, and every INSERT names its columns, so the code
 //     one step behind keeps writing rows the newer schema accepts.
+// Schema v4 (GATEWAY-DESIGN §13.1, P3 / deploy D3) is PURELY ADDITIVE: nothing existing is copied, rewritten or deleted,
+// and `linked_accounts` is left untouched (SEC-112). Every statement is re-runnable (CREATE ... IF NOT EXISTS, guarded
+// add-column steps, an insert that does nothing on conflict). The two added `account` columns are nullable with no
+// DEFAULT (NULL = the legacy alias `icloud`, or not account-bound), so the D2 code keeps writing rows this schema accepts.
+// The `icloud` account keeps today's rows (§13.5): its breaker in `control`, bare quota keys, lease kinds and cache keys,
+// its contact index in `card_index`, NULL account columns; old and new code never disagree about where a row lives.
+// v4's last statement records min_reader 3, so the D2 code (three migrations) still opens the store after a one-step
+// rollback; without it the absent row would read as 4 and that rollback would lock the owner out. `cursors` and
+// `grant_views` are created by v4 (one schema step) but have no methods yet; their methods, and their alarm-sweep
+// bounds, ship one deploy before their first callers.
+// (Keep long comments out of the MIGRATIONS literal: test/security/source-scan.test.ts blanks comments to whitespace,
+// and its import regex backtracks steeply over long whitespace runs there.)
 
 /** One migration step: an SQL statement, or a column added only when `pragma_table_info(table)` lacks it. */
 export type MigrationStep = string | { addColumn: [table: string, column: string, decl: string] };
@@ -278,6 +369,23 @@ export const MIGRATIONS: readonly (readonly MigrationStep[])[] = [
   [
     `CREATE TABLE linked_accounts (provider TEXT PRIMARY KEY, address TEXT NOT NULL, sealed TEXT NOT NULL, link_id TEXT NOT NULL,
       linked_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+  ],
+  // v4 (GATEWAY-DESIGN §13.1, P3 / deploy D3): per-account rows, purely additive (see "Schema v4" above).
+  [
+    `CREATE TABLE IF NOT EXISTS circuits (account TEXT PRIMARY KEY, open INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
+      opened_at INTEGER, fp TEXT, last_ok_at INTEGER, last_error_code TEXT, last_error_at INTEGER)`,
+    `CREATE TABLE IF NOT EXISTS links (account TEXT PRIMARY KEY, provider TEXT NOT NULL, address TEXT NOT NULL, sealed TEXT NOT NULL,
+      link_id TEXT NOT NULL, scopes TEXT NOT NULL, linked_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS card_index2 (account TEXT NOT NULL, collection TEXT NOT NULL, href TEXT NOT NULL, etag TEXT NOT NULL,
+      summary_json TEXT NOT NULL, PRIMARY KEY (account, collection, href))`,
+    `CREATE TABLE IF NOT EXISTS cursors (handle TEXT PRIMARY KEY, grant_id TEXT NOT NULL, tool TEXT NOT NULL, qhash TEXT NOT NULL,
+      state TEXT NOT NULL, expires_at INTEGER NOT NULL)`,
+    `CREATE INDEX IF NOT EXISTS cursors_exp ON cursors (expires_at)`,
+    `CREATE TABLE IF NOT EXISTS grant_views (grant_id TEXT NOT NULL, config_hash TEXT NOT NULL, view_json TEXT NOT NULL,
+      widened INTEGER NOT NULL DEFAULT 0, computed_at INTEGER NOT NULL, PRIMARY KEY (grant_id, config_hash))`,
+    { addColumn: ['audit', 'account', 'TEXT'] },
+    { addColumn: ['backups', 'account', 'TEXT'] },
+    `INSERT INTO schema_meta (k, v) VALUES ('min_reader', 3) ON CONFLICT (k) DO NOTHING`,
   ],
 ];
 
@@ -339,8 +447,37 @@ interface ControlRow extends Row {
 interface CredentialRow extends Row {
   id: string; public_key: ArrayBuffer; counter: number; transports: string; name: string; created_at: number; last_used_at: number | null;
 }
-interface BackupRow extends Row { id: number; at: number; cid: string; kind: string; target: string; op: string; bytes: number }
+interface BackupRow extends Row { id: number; at: number; cid: string; kind: string; target: string; op: string; bytes: number;
+  account: string | null }
 interface LinkedRow extends Row { provider: string; address: string; sealed: string; link_id: string; linked_at: number; updated_at: number }
+/** Schema v4. For `icloud` a `circuits` row holds only the health columns (its breaker stays in `control`). */
+interface CircuitRow extends Row {
+  account: string; open: number; failures: number; opened_at: number | null; fp: string | null;
+  last_ok_at: number | null; last_error_code: string | null; last_error_at: number | null;
+}
+interface LinkRow extends Row {
+  account: string; provider: string; address: string; sealed: string; link_id: string; scopes: string; linked_at: number; updated_at: number;
+}
+interface IndexRow extends Row { href: string; etag: string; summary_json: string }
+
+function linkInfoOf(r: LinkRow): LinkInfo {
+  return {
+    account: r.account, provider: r.provider as LinkProvider, address: r.address, linkId: r.link_id,
+    scopes: JSON.parse(r.scopes) as string[], linkedAt: r.linked_at, updatedAt: r.updated_at,
+  };
+}
+
+/** Today's breaker transition (noteAppleAuth's rule), for any account: an ok closes it; failures count consecutively for
+ *  one credential fingerprint (a new one restarts the count) and CIRCUIT_THRESHOLD of them open it. */
+function breakerAfter(cur: CircuitState, storedFp: string | null, o: 'ok' | 'failed', fp: string, t: number): CircuitState {
+  if (o === 'ok') return { ...CLOSED };
+  const failures = fp === storedFp ? cur.consecutiveFailures + 1 : 1;
+  const open = cur.open || failures >= CIRCUIT_THRESHOLD;
+  return { open, consecutiveFailures: failures, openedAt: open ? (cur.openedAt ?? t) : null };
+}
+function circuitRowOf(r: CircuitRow): CircuitState {
+  return { open: r.open === 1, consecutiveFailures: r.failures, openedAt: r.opened_at };
+}
 
 function linkedInfoOf(r: LinkedRow): LinkedAccountInfo {
   return { provider: r.provider as LinkedProviderKey, address: r.address, linkId: r.link_id, linkedAt: r.linked_at, updatedAt: r.updated_at };
@@ -358,7 +495,11 @@ function credentialOf(r: CredentialRow): StoredCredential {
   };
 }
 function backupMetaOf(r: BackupRow): BackupMeta {
-  return { id: r.id, at: r.at, cid: r.cid, kind: r.kind as BackupKind, target: r.target, op: r.op as 'update' | 'delete', bytes: r.bytes };
+  return {
+    id: r.id, at: r.at, cid: r.cid, kind: r.kind as BackupKind, target: r.target, op: r.op as 'update' | 'delete', bytes: r.bytes,
+    // Schema v4: only a non-NULL account is reported, so a legacy row's metadata is exactly as before.
+    ...(typeof r.account === 'string' ? { account: r.account } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -971,7 +1112,7 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
 
   // ----- audit (ids and decisions only; never content) -----
 
-  async recordAudit(e: Omit<AuditEntry, 'at'>): Promise<void> {
+  async recordAudit(e: Omit<AuditEntry, 'at' | 'account'> & AccountArg): Promise<void> {
     const x = obj(e, 'audit');
     const cid = S512(x.cid, 'cid');
     const tool = S512(x.tool, 'tool');
@@ -980,11 +1121,12 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
     if (!Array.isArray(x.targets) || x.targets.length > MAX_TARGETS) throw invalidArg('targets');
     const targets = x.targets.map((t) => S2048(t, 'targets[]'));
     const decision = x.decision === null ? null : str(x.decision, 'decision', MAX_DECISION);
+    const account = optionalAccountArg(x.account);   // schema v4: NULL for the legacy alias (absent, null or 'icloud')
     this.#tx(() => {
       const t = this.#now();
       this.#pruneRetention(t);
-      this.#sql.exec('INSERT INTO audit (at, cid, tool, outcome, targets, decision) VALUES (?, ?, ?, ?, ?, ?)',
-        t, cid, tool, outcome, JSON.stringify(targets), decision);
+      this.#sql.exec('INSERT INTO audit (at, cid, tool, outcome, targets, decision, account) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        t, cid, tool, outcome, JSON.stringify(targets), decision, account);
       // Storage bound: at most AUDIT_MAX_ROWS rows; the oldest beyond it are dropped (seq is the insertion order).
       this.#sql.exec('DELETE FROM audit WHERE seq <= (SELECT seq FROM audit ORDER BY seq DESC LIMIT 1 OFFSET ?)', AUDIT_MAX_ROWS);
     });
@@ -994,24 +1136,27 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
     if (num(limit, 'limit') > MAX_LIST_LIMIT) throw invalidArg('limit');
     return this.#tx(() => {
       this.#pruneRetention(this.#now());
-      return this.#rows<{ at: number; cid: string; tool: string; outcome: string; targets: string; decision: string | null }>(
-        'SELECT at, cid, tool, outcome, targets, decision FROM audit ORDER BY seq DESC LIMIT ?', limit)
+      return this.#rows<{ at: number; cid: string; tool: string; outcome: string; targets: string; decision: string | null; account: string | null }>(
+        'SELECT at, cid, tool, outcome, targets, decision, account FROM audit ORDER BY seq DESC LIMIT ?', limit)
         .map((r): AuditEntry => ({
           at: r.at, cid: r.cid, tool: r.tool, outcome: r.outcome as AuditEntry['outcome'],
           targets: JSON.parse(r.targets) as string[], decision: r.decision,
+          // Schema v4: only a non-NULL account is reported, so a legacy entry is exactly as before.
+          ...(typeof r.account === 'string' ? { account: r.account } : {}),
         }));
     });
   }
 
   // ----- backups (previous ICS/VCF, kept 30 days) -----
 
-  async putBackup(b: { cid: string; kind: BackupKind; target: string; op: 'update' | 'delete'; body: string }): Promise<number> {
+  async putBackup(b: { cid: string; kind: BackupKind; target: string; op: 'update' | 'delete'; body: string } & AccountArg): Promise<number> {
     const x = obj(b, 'backup');
     const cid = S512(x.cid, 'cid');
     const kind = oneOf(x.kind, BACKUP_KINDS, 'kind');
     const target = S2048(x.target, 'target');
     const op = oneOf(x.op, BACKUP_OPS, 'op');
     const body = str(x.body, 'body', MAX_BACKUP_BODY, true);
+    const account = optionalAccountArg(x.account);   // schema v4: NULL for the legacy alias (absent, null or 'icloud')
     const bytes = new TextEncoder().encode(body).byteLength;
     return this.#tx(() => {
       const t = this.#now();
@@ -1022,8 +1167,8 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
       // Ids come from a counter that never goes back, so a backup id is never reused.
       const id = this.#control().next_backup_id;
       this.#sql.exec('UPDATE control SET next_backup_id = ? WHERE id = 1', id + 1);
-      this.#sql.exec('INSERT INTO backups (id, at, cid, kind, target, op, bytes) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        id, t, cid, kind, target, op, bytes);
+      this.#sql.exec('INSERT INTO backups (id, at, cid, kind, target, op, bytes, account) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        id, t, cid, kind, target, op, bytes, account);
       chunks(body, BACKUP_CHUNK_CHARS).forEach((data, idx) => {
         this.#sql.exec('INSERT INTO backup_chunks (backup_id, idx, data) VALUES (?, ?, ?)', id, idx, data);
       });
@@ -1035,7 +1180,7 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
     if (num(limit, 'limit') > MAX_LIST_LIMIT) throw invalidArg('limit');
     return this.#tx(() => {
       this.#pruneRetention(this.#now());
-      return this.#rows<BackupRow>('SELECT id, at, cid, kind, target, op, bytes FROM backups ORDER BY id DESC LIMIT ?', limit)
+      return this.#rows<BackupRow>('SELECT id, at, cid, kind, target, op, bytes, account FROM backups ORDER BY id DESC LIMIT ?', limit)
         .map(backupMetaOf);
     });
   }
@@ -1044,7 +1189,7 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
     num(id, 'id');
     return this.#tx(() => {
       this.#pruneRetention(this.#now());
-      const r = this.#first<BackupRow>('SELECT id, at, cid, kind, target, op, bytes FROM backups WHERE id = ?', id);
+      const r = this.#first<BackupRow>('SELECT id, at, cid, kind, target, op, bytes, account FROM backups WHERE id = ?', id);
       if (r === undefined) return null;
       const body = this.#rows<{ data: string }>('SELECT data FROM backup_chunks WHERE backup_id = ? ORDER BY idx', id)
         .map((c) => c.data).join('');
@@ -1173,6 +1318,217 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
     return this.#tx(() => {
       const rows = this.#rows<LinkedRow>('SELECT * FROM linked_accounts');
       return LINKED_PROVIDER_KEYS.flatMap((p) => rows.filter((r) => r.provider === p).map(linkedInfoOf));
+    });
+  }
+
+  // ----- schema v4: per-account circuits and health (GATEWAY-DESIGN §13.1, §14; no caller before D4b, SEC-105) -----
+  // `icloud` is the legacy alias (§13.5): its breaker is today's, in `control`, read and written with exactly the SQL of
+  // checkCircuit / noteAppleAuth / resetCircuit, so the old and new methods are interchangeable for it. Its `circuits`
+  // row holds only the health columns (its open / failures / opened_at / fp there stay 0 / 0 / NULL / NULL, never read).
+  // HEALTH ONLY: the `icloud` row's open / failures / opened_at / fp columns always look like a closed breaker, because
+  // icloud's real breaker lives in the `control` row; any future code that scans the whole `circuits` table must
+  // special-case `icloud` (read its breaker from `control`, as healthFor and checkCircuitFor do).
+
+  #circuitRow(account: string): CircuitRow | undefined {
+    return this.#first<CircuitRow>('SELECT * FROM circuits WHERE account = ?', account);
+  }
+
+  /** Storage bound: a new `circuits` row for an account other than icloud is refused once MAX_CIRCUIT_ROWS - 1 exist. */
+  #circuitRoom(account: string): void {
+    if (account === LEGACY_STORAGE_ACCOUNT) return;
+    const n = this.#first<{ n: number }>('SELECT count(*) AS n FROM circuits WHERE account != ?', LEGACY_STORAGE_ACCOUNT)!.n;
+    if (n >= MAX_CIRCUIT_ROWS - 1) throw new Error('bridge-state: circuit store full');
+  }
+
+  async checkCircuitFor(account: string, fingerprint: string): Promise<CircuitState> {
+    const a = accountArg(account);
+    const fp = S512(fingerprint, 'fingerprint');
+    return this.#tx(() => {
+      if (a === LEGACY_STORAGE_ACCOUNT) {
+        // checkCircuit, unchanged.
+        const c = this.#control();
+        if (c.circuit_open === 1 && fp !== c.circuit_fp) {
+          this.#sql.exec(`UPDATE control SET circuit_open = 0, circuit_failures = 0, circuit_opened_at = NULL, circuit_fp = ? WHERE id = 1`, fp);
+          return { ...CLOSED };
+        }
+        return circuitOf(c);
+      }
+      const r = this.#circuitRow(a);
+      if (r === undefined) return { ...CLOSED };   // no row: closed, and nothing is written
+      if (r.open === 1 && fp !== r.fp) {
+        this.#sql.exec('UPDATE circuits SET open = 0, failures = 0, opened_at = NULL, fp = ? WHERE account = ?', fp, a);
+        return { ...CLOSED };
+      }
+      return circuitRowOf(r);
+    });
+  }
+
+  async noteAuthFor(account: string, outcome: 'ok' | 'failed', fingerprint: string): Promise<CircuitState> {
+    const a = accountArg(account);
+    const o = oneOf(outcome, ['ok', 'failed'] as const, 'outcome');
+    const fp = S512(fingerprint, 'fingerprint');
+    return this.#tx(() => {
+      const t = this.#now();
+      const row = this.#circuitRow(a);
+      if (row === undefined) this.#circuitRoom(a);
+      const okAt = o === 'ok' ? t : null;
+      const errorCode = o === 'failed' ? AUTH_FAILED_CODE : null;
+      const errorAt = o === 'failed' ? t : null;
+      // The health columns keep their earlier values unless this outcome sets them.
+      const health = `last_ok_at = coalesce(excluded.last_ok_at, circuits.last_ok_at),
+        last_error_code = coalesce(excluded.last_error_code, circuits.last_error_code),
+        last_error_at = coalesce(excluded.last_error_at, circuits.last_error_at)`;
+      if (a === LEGACY_STORAGE_ACCOUNT) {
+        // noteAppleAuth's breaker update on the control row, unchanged.
+        const c = this.#control();
+        const next = breakerAfter(circuitOf(c), c.circuit_fp, o, fp, t);
+        this.#sql.exec(`UPDATE control SET circuit_open = ?, circuit_failures = ?, circuit_opened_at = ?, circuit_fp = ? WHERE id = 1`,
+          next.open ? 1 : 0, next.consecutiveFailures, next.openedAt, fp);
+        this.#sql.exec(`INSERT INTO circuits (account, open, failures, opened_at, fp, last_ok_at, last_error_code, last_error_at)
+          VALUES (?, 0, 0, NULL, NULL, ?, ?, ?) ON CONFLICT (account) DO UPDATE SET ${health}`, a, okAt, errorCode, errorAt);
+        return next;
+      }
+      const next = breakerAfter(row === undefined ? CLOSED : circuitRowOf(row), row?.fp ?? null, o, fp, t);
+      this.#sql.exec(`INSERT INTO circuits (account, open, failures, opened_at, fp, last_ok_at, last_error_code, last_error_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (account) DO UPDATE SET open = excluded.open, failures = excluded.failures,
+        opened_at = excluded.opened_at, fp = excluded.fp, ${health}`,
+      a, next.open ? 1 : 0, next.consecutiveFailures, next.openedAt, fp, okAt, errorCode, errorAt);
+      return next;
+    });
+  }
+
+  async resetCircuitFor(account: string): Promise<void> {
+    const a = accountArg(account);
+    this.#tx(() => {
+      // resetCircuit, unchanged, for icloud; otherwise the same on the account's row (fingerprint and health kept).
+      if (a === LEGACY_STORAGE_ACCOUNT) this.#sql.exec('UPDATE control SET circuit_open = 0, circuit_failures = 0, circuit_opened_at = NULL WHERE id = 1');
+      else this.#sql.exec('UPDATE circuits SET open = 0, failures = 0, opened_at = NULL WHERE account = ?', a);
+    });
+  }
+
+  async healthFor(accounts: readonly string[]): Promise<AccountHealth[]> {
+    const list = accountsArg(accounts);
+    return this.#tx(() => list.map((a): AccountHealth => {
+      const r = this.#circuitRow(a);
+      const circuit = a === LEGACY_STORAGE_ACCOUNT ? circuitOf(this.#control()) : (r === undefined ? { ...CLOSED } : circuitRowOf(r));
+      return {
+        account: a, circuit, lastOkAt: r?.last_ok_at ?? null,
+        lastErrorCode: (r?.last_error_code ?? null) as AccountHealth['lastErrorCode'], lastErrorAt: r?.last_error_at ?? null,
+      };
+    }));
+  }
+
+  // ----- schema v4: per-account OAuth links (GATEWAY-DESIGN §8.6, §13.1; `linked_accounts` is never read or written here) -----
+
+  async linkGet(account: string): Promise<LinkRecord | null> {
+    const a = linkAccountArg(account);
+    return this.#tx(() => {
+      const r = this.#first<LinkRow>('SELECT * FROM links WHERE account = ?', a);
+      return r === undefined ? null : { ...linkInfoOf(r), sealed: r.sealed };
+    });
+  }
+
+  async linkPut(account: string, provider: LinkProvider, address: string, sealed: string, scopes: string[]): Promise<LinkInfo> {
+    const a = linkAccountArg(account);
+    const p = oneOf(provider, LINK_PROVIDERS, 'provider');
+    const addr = str(address, 'address', MAX_ADDRESS);
+    const s = sealedArg(sealed);
+    const sc = scopesArg(scopes);
+    const b = new Uint8Array(16);
+    crypto.getRandomValues(b);
+    const linkId = b64urlEncode(b);
+    return this.#tx(() => {
+      const t = this.#now();
+      // Storage bound: linking a new account is refused once MAX_LINK_ROWS accounts are linked (a re-link always fits).
+      if (this.#first('SELECT 1 AS x FROM links WHERE account = ?', a) === undefined
+        && this.#first<{ n: number }>('SELECT count(*) AS n FROM links')!.n >= MAX_LINK_ROWS) throw new Error('bridge-state: link store full');
+      this.#sql.exec(`INSERT INTO links (account, provider, address, sealed, link_id, scopes, linked_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (account) DO UPDATE SET provider = excluded.provider, address = excluded.address, sealed = excluded.sealed,
+        link_id = excluded.link_id, scopes = excluded.scopes, linked_at = excluded.linked_at, updated_at = excluded.updated_at`,
+      a, p, addr, s, linkId, JSON.stringify(sc), t, t);
+      return { account: a, provider: p, address: addr, linkId, scopes: sc, linkedAt: t, updatedAt: t };
+    });
+  }
+
+  async linkRotate(account: string, linkId: string, sealed: string): Promise<boolean> {
+    const a = linkAccountArg(account);
+    const id = linkIdArg(linkId);
+    const s = sealedArg(sealed);
+    return this.#tx(() => {
+      const r = this.#first<{ link_id: string }>('SELECT link_id FROM links WHERE account = ?', a);
+      if (r === undefined || r.link_id !== id) return false;
+      this.#sql.exec('UPDATE links SET sealed = ?, updated_at = ? WHERE account = ?', s, this.#now(), a);
+      return true;
+    });
+  }
+
+  async linkDelete(account: string, linkId?: string): Promise<boolean> {
+    const a = linkAccountArg(account);
+    const id = linkId === undefined ? null : linkIdArg(linkId);
+    return this.#tx(() => {
+      const r = this.#first<{ link_id: string }>('SELECT link_id FROM links WHERE account = ?', a);
+      // With a linkId, only that link: a refusal that arrives late never deletes a newer re-link.
+      if (r === undefined || (id !== null && r.link_id !== id)) return false;
+      this.#sql.exec('DELETE FROM links WHERE account = ?', a);
+      return true;
+    });
+  }
+
+  async linkList(): Promise<LinkInfo[]> {
+    return this.#tx(() => this.#rows<LinkRow>('SELECT * FROM links ORDER BY account').map(linkInfoOf));
+  }
+
+  // ----- schema v4: per-account contact index (`card_index2`; `icloud` keeps today's `card_index`, §13.5) -----
+
+  async cardIndex2Get(account: string, collection: string): Promise<CardIndexEntry[]> {
+    const a = accountArg(account);
+    S2048(collection, 'collection');
+    return this.#tx(() => {
+      let rows: IndexRow[];
+      if (a === LEGACY_STORAGE_ACCOUNT) {
+        // cardIndexGet, unchanged: entries stored for another collection are deleted on read.
+        this.#sql.exec('DELETE FROM card_index WHERE collection != ?', collection);
+        rows = this.#rows<IndexRow>('SELECT href, etag, summary_json FROM card_index WHERE collection = ?', collection);
+      } else {
+        // The same, for this account's rows only.
+        this.#sql.exec('DELETE FROM card_index2 WHERE account = ? AND collection != ?', a, collection);
+        rows = this.#rows<IndexRow>('SELECT href, etag, summary_json FROM card_index2 WHERE account = ? AND collection = ?', a, collection);
+      }
+      const entries = rows.map((r): CardIndexEntry => ({ href: r.href, etag: r.etag, summaryJson: r.summary_json }));
+      // JS code-unit order (SQLite's BINARY collation compares UTF-8 bytes, which differs for astral chars).
+      return entries.sort((x, y) => (x.href < y.href ? -1 : x.href > y.href ? 1 : 0));
+    });
+  }
+
+  async cardIndex2Apply(account: string, collection: string, upserts: CardIndexEntry[], deleteHrefs: string[]): Promise<void> {
+    const a = accountArg(account);
+    S2048(collection, 'collection');
+    // Validated BEFORE delegating: the new method is strict for every account (icloud included); cardIndexApply is unchanged.
+    const { ups, dels } = cardIndexOpsArg(upserts, deleteHrefs);
+    this.#tx(() => {
+      if (a === LEGACY_STORAGE_ACCOUNT) {
+        // cardIndexApply, unchanged.
+        this.#sql.exec('DELETE FROM card_index WHERE collection != ?', collection);
+        for (const h of dels) this.#sql.exec('DELETE FROM card_index WHERE collection = ? AND href = ?', collection, h);
+        for (const u of ups) {
+          this.#sql.exec(`INSERT INTO card_index (collection, href, etag, summary_json) VALUES (?, ?, ?, ?)
+            ON CONFLICT (collection, href) DO UPDATE SET etag = excluded.etag, summary_json = excluded.summary_json`,
+          collection, u.href, u.etag, u.summaryJson);
+        }
+        return;
+      }
+      // Storage bound: an account with no rows yet is refused once MAX_INDEX_ACCOUNTS other accounts hold rows; an account that
+      // holds rows always fits, and one whose rows were all deleted has freed its place. Rows per account are unbounded.
+      if (this.#first('SELECT 1 AS x FROM card_index2 WHERE account = ? LIMIT 1', a) === undefined
+        && this.#first<{ n: number }>('SELECT count(*) AS n FROM (SELECT DISTINCT account FROM card_index2 WHERE account != ? LIMIT ?)',
+          a, MAX_INDEX_ACCOUNTS)!.n >= MAX_INDEX_ACCOUNTS) throw new Error('bridge-state: contact index store full');
+      this.#sql.exec('DELETE FROM card_index2 WHERE account = ? AND collection != ?', a, collection);
+      for (const h of dels) this.#sql.exec('DELETE FROM card_index2 WHERE account = ? AND collection = ? AND href = ?', a, collection, h);
+      for (const u of ups) {
+        this.#sql.exec(`INSERT INTO card_index2 (account, collection, href, etag, summary_json) VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT (account, collection, href) DO UPDATE SET etag = excluded.etag, summary_json = excluded.summary_json`,
+        a, collection, u.href, u.etag, u.summaryJson);
+      }
     });
   }
 }

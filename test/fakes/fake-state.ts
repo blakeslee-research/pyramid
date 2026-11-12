@@ -13,8 +13,11 @@ import type {
   LockoutStatus, OnceNamespace, QuotaKey, QuotaResult, StorageStats, StoredCredential, UseKind,
   DailyQuotaKey, LinkedAccountInfo, LinkedAccountRecord, LinkedProviderKey,
   AccountLeaseKind, QuotaItem, QuotasResult, ScopedCacheKey, ScopedDailyQuotaKey, ScopedQuotaKey,
+  AccountArg, AccountHealth, LinkInfo, LinkProvider, LinkRecord,
 } from '../../src/core/state';
-import { isCacheKey, isDailyQuotaKey, isLeaseKind, isQuotaKey, MAX_QUOTA_ITEMS } from '../../src/state/state-keys';
+import {
+  isAccountId, isCacheKey, isDailyQuotaKey, isLeaseKind, isQuotaKey, LEGACY_STORAGE_ACCOUNT, LINK_PROVIDERS, MAX_QUOTA_ITEMS,
+} from '../../src/state/state-keys';
 
 /** A manually advanced clock. */
 export class FakeClock {
@@ -42,6 +45,14 @@ type AnyCacheKey = CacheKey | ScopedCacheKey;
 const BACKUP_KINDS = ['event', 'contact'] as const;
 const LINKED_PROVIDER_KEYS = ['m365', 'gmail'] as const;
 const SEALED_RE = /^s1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{24,16384}$/;
+const LINK_ID_RE = /^[A-Za-z0-9_-]{22}$/;
+// Schema v4 (mirror of BridgeState): argument limits and storage bounds of the per-account rows.
+const LINK_SCOPE_RE = /^[\x21-\x7e]{1,256}$/;
+const MAX_LINK_SCOPES = 32;
+const MAX_HEALTH_ACCOUNTS = 32;
+const MAX_CIRCUIT_ROWS = 256;   // one kept for icloud's health row
+const MAX_LINK_ROWS = 64;
+const MAX_INDEX_ACCOUNTS = 64;   // distinct accounts (other than icloud) holding card_index2 rows; rows per account are unbounded
 
 const LOCKOUT = {
   passkey: { max: 5, windowMs: 15 * 60_000, lockMs: 15 * 60_000 },
@@ -124,6 +135,56 @@ function validateCredential(c: unknown): StoredCredential {
 
 const clone = <T>(v: T): T => structuredClone(v);
 
+// Schema v4 arguments (mirror of BridgeState's).
+function accountArg(v: unknown, what = 'account'): string {
+  return keyArg<string>(v, isAccountId, what);
+}
+function linkAccountArg(v: unknown): string {
+  const a = accountArg(v);
+  if (a === LEGACY_STORAGE_ACCOUNT) throw invalidArg('account');
+  return a;
+}
+function optionalAccountArg(v: unknown): string | null {
+  if (v === undefined || v === null || v === LEGACY_STORAGE_ACCOUNT) return null;
+  return accountArg(v);
+}
+function sealedArg(v: unknown): string {
+  if (typeof v !== 'string' || !SEALED_RE.test(v)) throw invalidArg('sealed');
+  return v;
+}
+function linkIdArg(v: unknown): string {
+  if (typeof v !== 'string' || !LINK_ID_RE.test(v)) throw invalidArg('linkId');
+  return v;
+}
+function scopesArg(v: unknown): string[] {
+  if (!Array.isArray(v) || v.length < 1 || v.length > MAX_LINK_SCOPES) throw invalidArg('scopes');
+  for (const s of v) if (typeof s !== 'string' || !LINK_SCOPE_RE.test(s)) throw invalidArg('scopes[]');
+  return [...new Set(v as string[])].sort();
+}
+function accountsArg(v: unknown): string[] {
+  if (!Array.isArray(v) || v.length < 1 || v.length > MAX_HEALTH_ACCOUNTS) throw invalidArg('accounts');
+  const list = Array.from(v as unknown[], (a) => accountArg(a, 'accounts[]'));   // visits every index: a hole is refused
+  if (new Set(list).size !== list.length) throw invalidArg('accounts');
+  return list;
+}
+/** cardIndex2Apply's operation checks (cardIndexApply keeps its own, looser ones): no hole, undefined, null or array entry. */
+function cardIndexOpsArg(upserts: unknown, deleteHrefs: unknown): { ups: CardIndexEntry[]; dels: string[] } {
+  if (!Array.isArray(upserts) || !Array.isArray(deleteHrefs) || upserts.length + deleteHrefs.length > 500) throw invalidArg('upserts/deleteHrefs');
+  const ups = Array.from(upserts as unknown[], (u: unknown): CardIndexEntry => {
+    if (u === null || typeof u !== 'object' || Array.isArray(u)) throw invalidArg('upsert');
+    const x = u as Record<string, unknown>;
+    return { href: S2048(x.href, 'upsert.href'), etag: S512(x.etag, 'upsert.etag'), summaryJson: str(x.summaryJson, 'upsert.summaryJson', 65_536) };
+  });
+  return { ups, dels: Array.from(deleteHrefs as unknown[], (h: unknown) => S2048(h, 'deleteHref')) };
+}
+/** noteAppleAuth's breaker rule, for any account. */
+function breakerAfter(cur: CircuitState, storedFp: string | null, o: 'ok' | 'failed', fp: string, t: number): CircuitState {
+  if (o === 'ok') return { open: false, consecutiveFailures: 0, openedAt: null };
+  const failures = fp === storedFp ? cur.consecutiveFailures + 1 : 1;
+  const open = cur.open || failures >= CIRCUIT_THRESHOLD;
+  return { open, consecutiveFailures: failures, openedAt: open ? (cur.openedAt ?? t) : null };
+}
+
 // ---------------------------------------------------------------------------------------------
 
 interface Challenge { purpose: ChallengePurpose; challenge: string; bind: string; ipKey: string; expiresAt: number; seq: number }
@@ -165,6 +226,13 @@ export class FakeState implements BridgeStateApi {
   grantClock = 0;
   /** Linked work mail accounts by provider (sealed refresh tokens). */
   readonly linked = new Map<LinkedProviderKey, LinkedAccountRecord>();
+  /** Schema v4 `circuits` rows by account (for icloud only the health fields are used: its breaker is `circuit` above). */
+  readonly circuits = new Map<string, { circuit: CircuitState; fp: string | null; lastOkAt: number | null;
+    lastErrorCode: AccountHealth['lastErrorCode']; lastErrorAt: number | null }>();
+  /** Schema v4 `links` rows by account. */
+  readonly links = new Map<string, LinkRecord>();
+  /** Schema v4 `card_index2`: per account (never icloud, whose index is `cardIndex` above), one collection at a time. */
+  readonly cardIndex2 = new Map<string, { collection: string; entries: Map<string, CardIndexEntry> }>();
   private nextBackupId = 1;
   private challengeSeq = 0;
 
@@ -656,7 +724,7 @@ export class FakeState implements BridgeStateApi {
     for (let i = this.backups.length - 1; i >= 0; i--) if (this.backups[i]!.meta.at <= cutoff) this.backups.splice(i, 1);
   }
 
-  async recordAudit(e: Omit<AuditEntry, 'at'>): Promise<void> {
+  async recordAudit(e: Omit<AuditEntry, 'at' | 'account'> & AccountArg): Promise<void> {
     this.enter('recordAudit', [e]);
     if (e === null || typeof e !== 'object') throw invalidArg('audit');
     S512(e.cid, 'cid');
@@ -665,8 +733,10 @@ export class FakeState implements BridgeStateApi {
     if (!Array.isArray(e.targets) || e.targets.length > 50) throw invalidArg('targets');
     for (const t of e.targets) S2048(t, 'targets[]');
     if (e.decision !== null) str(e.decision, 'decision', 64);
+    const account = optionalAccountArg(e.account);
     this.pruneRetention();
-    this.audit.push({ at: this.now(), cid: e.cid, tool: e.tool, outcome: e.outcome, targets: [...e.targets], decision: e.decision });
+    this.audit.push({ at: this.now(), cid: e.cid, tool: e.tool, outcome: e.outcome, targets: [...e.targets], decision: e.decision,
+      ...(account !== null ? { account } : {}) });
     // Storage bound, as in the real object: at most LIMITS.auditMaxRows rows, the oldest beyond it dropped.
     if (this.audit.length > LIMITS.auditMaxRows) this.audit.splice(0, this.audit.length - LIMITS.auditMaxRows);
   }
@@ -680,7 +750,7 @@ export class FakeState implements BridgeStateApi {
 
   // ----- backups -----
 
-  async putBackup(b: { cid: string; kind: BackupKind; target: string; op: 'update' | 'delete'; body: string }): Promise<number> {
+  async putBackup(b: { cid: string; kind: BackupKind; target: string; op: 'update' | 'delete'; body: string } & AccountArg): Promise<number> {
     this.enter('putBackup', [b]);
     if (b === null || typeof b !== 'object') throw invalidArg('backup');
     S512(b.cid, 'cid');
@@ -688,12 +758,14 @@ export class FakeState implements BridgeStateApi {
     S2048(b.target, 'target');
     oneOf(b.op, ['update', 'delete'] as const, 'op');
     str(b.body, 'body', 1_000_000, true);
+    const account = optionalAccountArg(b.account);
     const bytes = new TextEncoder().encode(b.body).byteLength;
     this.pruneRetention();
     // Storage bound, as in the real object: refused (nothing stored, the id counter untouched) beyond the total.
     if (this.backupBytes() + bytes > LIMITS.backupMaxTotalBytes) throw new Error('fake-state: backup store full');
     const id = this.nextBackupId++;
-    const meta: BackupMeta = { id, at: this.now(), cid: b.cid, kind: b.kind, target: b.target, op: b.op, bytes };
+    const meta: BackupMeta = { id, at: this.now(), cid: b.cid, kind: b.kind, target: b.target, op: b.op, bytes,
+      ...(account !== null ? { account } : {}) };
     this.backups.push({ meta, body: b.body });
     return id;
   }
@@ -776,8 +848,8 @@ export class FakeState implements BridgeStateApi {
     return {
       auditRows: this.audit.length, auditMaxRows: LIMITS.auditMaxRows,
       backups: this.backups.length, backupBytes: this.backupBytes(), backupMaxBytes: LIMITS.backupMaxTotalBytes,
-      // Mirrors a real object at schema v3 running v3 code with no min_reader row.
-      schemaVersion: 3, minReader: 3, codeVersion: 3,
+      // Mirrors a real object at schema v4 (which records min_reader 3) running v4 code.
+      schemaVersion: 4, minReader: 3, codeVersion: 4,
     };
   }
 
@@ -828,5 +900,175 @@ export class FakeState implements BridgeStateApi {
       const { sealed: _sealed, ...info } = r;
       return [clone(info)];
     });
+  }
+
+  // ----- schema v4: per-account circuits and health (mirror BridgeState exactly; icloud uses `circuit` above) -----
+
+  private circuitRoom(account: string): void {
+    if (account === LEGACY_STORAGE_ACCOUNT) return;
+    const others = [...this.circuits.keys()].filter((a) => a !== LEGACY_STORAGE_ACCOUNT).length;
+    if (others >= MAX_CIRCUIT_ROWS - 1) throw new Error('fake-state: circuit store full');
+  }
+
+  async checkCircuitFor(account: string, fingerprint: string): Promise<CircuitState> {
+    this.enter('checkCircuitFor', [account, fingerprint]);
+    const a = accountArg(account);
+    const fp = S512(fingerprint, 'fingerprint');
+    if (a === LEGACY_STORAGE_ACCOUNT) {
+      if (this.circuit.open && fp !== this.circuitFingerprint) {
+        this.circuit = { open: false, consecutiveFailures: 0, openedAt: null };
+        this.circuitFingerprint = fp;
+      }
+      return clone(this.circuit);
+    }
+    const r = this.circuits.get(a);
+    if (r === undefined) return { open: false, consecutiveFailures: 0, openedAt: null };
+    if (r.circuit.open && fp !== r.fp) {
+      r.circuit = { open: false, consecutiveFailures: 0, openedAt: null };
+      r.fp = fp;
+    }
+    return clone(r.circuit);
+  }
+
+  async noteAuthFor(account: string, outcome: 'ok' | 'failed', fingerprint: string): Promise<CircuitState> {
+    this.enter('noteAuthFor', [account, outcome, fingerprint]);
+    const a = accountArg(account);
+    const o = oneOf(outcome, ['ok', 'failed'] as const, 'outcome');
+    const fp = S512(fingerprint, 'fingerprint');
+    const t = this.now();
+    let r = this.circuits.get(a);
+    if (r === undefined) {
+      this.circuitRoom(a);
+      r = { circuit: { open: false, consecutiveFailures: 0, openedAt: null }, fp: null, lastOkAt: null, lastErrorCode: null, lastErrorAt: null };
+      this.circuits.set(a, r);
+    }
+    if (o === 'ok') r.lastOkAt = t;
+    else { r.lastErrorCode = 'upstream_auth_failed'; r.lastErrorAt = t; }
+    if (a === LEGACY_STORAGE_ACCOUNT) {
+      this.circuit = breakerAfter(this.circuit, this.circuitFingerprint, o, fp, t);
+      this.circuitFingerprint = fp;
+      return clone(this.circuit);
+    }
+    r.circuit = breakerAfter(r.circuit, r.fp, o, fp, t);
+    r.fp = fp;
+    return clone(r.circuit);
+  }
+
+  async resetCircuitFor(account: string): Promise<void> {
+    this.enter('resetCircuitFor', [account]);
+    const a = accountArg(account);
+    if (a === LEGACY_STORAGE_ACCOUNT) {
+      this.circuit = { open: false, consecutiveFailures: 0, openedAt: null };
+      return;
+    }
+    const r = this.circuits.get(a);
+    if (r !== undefined) r.circuit = { open: false, consecutiveFailures: 0, openedAt: null };
+  }
+
+  async healthFor(accounts: readonly string[]): Promise<AccountHealth[]> {
+    this.enter('healthFor', [accounts]);
+    return accountsArg(accounts).map((a): AccountHealth => {
+      const r = this.circuits.get(a);
+      const circuit = a === LEGACY_STORAGE_ACCOUNT ? this.circuit : (r?.circuit ?? { open: false, consecutiveFailures: 0, openedAt: null });
+      return clone({ account: a, circuit, lastOkAt: r?.lastOkAt ?? null, lastErrorCode: r?.lastErrorCode ?? null, lastErrorAt: r?.lastErrorAt ?? null });
+    });
+  }
+
+  // ----- schema v4: per-account OAuth links (mirror BridgeState exactly; `linked` is never touched) -----
+
+  async linkGet(account: string): Promise<LinkRecord | null> {
+    this.enter('linkGet', [account]);
+    const r = this.links.get(linkAccountArg(account));
+    return r === undefined ? null : clone(r);
+  }
+
+  async linkPut(account: string, provider: LinkProvider, address: string, sealed: string, scopes: string[]): Promise<LinkInfo> {
+    this.enter('linkPut', [account, provider, address, sealed, scopes]);
+    const a = linkAccountArg(account);
+    const p = oneOf(provider, LINK_PROVIDERS, 'provider');
+    str(address, 'address', 254);
+    sealedArg(sealed);
+    const sc = scopesArg(scopes);
+    if (!this.links.has(a) && this.links.size >= MAX_LINK_ROWS) throw new Error('fake-state: link store full');
+    const b = new Uint8Array(16);
+    crypto.getRandomValues(b);
+    const t = this.now();
+    const info: LinkInfo = { account: a, provider: p, address, linkId: b64urlEncode(b), scopes: sc, linkedAt: t, updatedAt: t };
+    this.links.set(a, { ...info, sealed });
+    return clone(info);
+  }
+
+  async linkRotate(account: string, linkId: string, sealed: string): Promise<boolean> {
+    this.enter('linkRotate', [account, linkId, sealed]);
+    const a = linkAccountArg(account);
+    const id = linkIdArg(linkId);
+    sealedArg(sealed);
+    const r = this.links.get(a);
+    if (r === undefined || r.linkId !== id) return false;
+    this.links.set(a, { ...r, sealed, updatedAt: this.now() });
+    return true;
+  }
+
+  async linkDelete(account: string, linkId?: string): Promise<boolean> {
+    this.enter('linkDelete', [account, linkId]);
+    const a = linkAccountArg(account);
+    const id = linkId === undefined ? null : linkIdArg(linkId);
+    const r = this.links.get(a);
+    if (r === undefined || (id !== null && r.linkId !== id)) return false;
+    return this.links.delete(a);
+  }
+
+  async linkList(): Promise<LinkInfo[]> {
+    this.enter('linkList', []);
+    return [...this.links.keys()].sort().map((a) => {
+      const { sealed: _sealed, ...info } = this.links.get(a)!;
+      return clone(info);
+    });
+  }
+
+  // ----- schema v4: per-account contact index (mirror BridgeState exactly; icloud uses `cardIndex` above) -----
+
+  private index2For(account: string, collection: string): Map<string, CardIndexEntry> {
+    let e = this.cardIndex2.get(account);
+    if (e === undefined || e.collection !== collection) {
+      e = { collection, entries: new Map() };
+      this.cardIndex2.set(account, e);
+    }
+    return e.entries;
+  }
+
+  async cardIndex2Get(account: string, collection: string): Promise<CardIndexEntry[]> {
+    this.enter('cardIndex2Get', [account, collection]);
+    const a = accountArg(account);
+    S2048(collection, 'collection');
+    let entries: Map<string, CardIndexEntry>;
+    if (a === LEGACY_STORAGE_ACCOUNT) {
+      this.switchCollection(collection);
+      entries = this.cardIndex;
+    } else {
+      entries = this.index2For(a, collection);
+    }
+    return clone([...entries.values()].sort((x, y) => (x.href < y.href ? -1 : x.href > y.href ? 1 : 0)));
+  }
+
+  async cardIndex2Apply(account: string, collection: string, upserts: CardIndexEntry[], deleteHrefs: string[]): Promise<void> {
+    this.enter('cardIndex2Apply', [account, collection, upserts, deleteHrefs]);
+    const a = accountArg(account);
+    S2048(collection, 'collection');
+    const { ups, dels } = cardIndexOpsArg(upserts, deleteHrefs);
+    let entries: Map<string, CardIndexEntry>;
+    if (a === LEGACY_STORAGE_ACCOUNT) {
+      this.switchCollection(collection);
+      entries = this.cardIndex;
+    } else {
+      // Storage bound, as in BridgeState: a new account is refused once 64 other accounts hold rows.
+      const holds = (k: string): boolean => (this.cardIndex2.get(k)?.entries.size ?? 0) > 0;
+      if (!holds(a) && [...this.cardIndex2.keys()].filter((k) => k !== a && holds(k)).length >= MAX_INDEX_ACCOUNTS) {
+        throw new Error('fake-state: contact index store full');
+      }
+      entries = this.index2For(a, collection);
+    }
+    for (const h of dels) entries.delete(h);
+    for (const u of ups) entries.set(u.href, u);
   }
 }

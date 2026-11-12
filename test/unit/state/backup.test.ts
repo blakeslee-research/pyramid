@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { BridgeError } from '../../../src/core/errors';
 import { LIMITS } from '../../../src/core/limits';
 import type { BackupKind } from '../../../src/core/state';
-import { count, DAY, describeBoth, expectInvalid, makeReal, seedBackupBytes } from './helpers';
+import { count, DAY, describeBoth, expectInvalid, makeReal, seedBackupBytes, sql } from './helpers';
 
 type In = { cid: string; kind: BackupKind; target: string; op: 'update' | 'delete'; body: string };
 const ICS = 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nSUMMARY:Lunch – café ☕\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n';
@@ -118,7 +118,7 @@ describeBoth('storageStats', (make) => {
     const { state, clock } = await make();
     expect(await state.storageStats()).toEqual({
       auditRows: 0, auditMaxRows: 100_000, backups: 0, backupBytes: 0, backupMaxBytes: 1_000_000_000,
-      schemaVersion: 3, minReader: 3, codeVersion: 3,
+      schemaVersion: 4, minReader: 3, codeVersion: 4,
     });
     await state.recordAudit({ cid: 'c', tool: 'contacts_delete', outcome: 'ok', targets: [], decision: null });
     await state.recordAudit({ cid: 'd', tool: 'contacts_delete', outcome: 'ok', targets: [], decision: null });
@@ -126,14 +126,59 @@ describeBoth('storageStats', (make) => {
     await state.putBackup(b({ body: 'abc' }));
     expect(await state.storageStats()).toEqual({
       auditRows: 2, auditMaxRows: 100_000, backups: 2, backupBytes: utf8Len(ICS) + 3, backupMaxBytes: 1_000_000_000,
-      schemaVersion: 3, minReader: 3, codeVersion: 3,
+      schemaVersion: 4, minReader: 3, codeVersion: 4,
     });
     clock.advance(30 * DAY);
     expect(await state.storageStats()).toMatchObject({ auditRows: 0, backups: 0, backupBytes: 0 });
   });
 });
 
+describeBoth('backup account (schema v4)', (make) => {
+  it('absent, null and icloud store no account, so their metadata is exactly as before', async () => {
+    const { state, clock } = await make();
+    const meta = (id: number) => ({ id, at: clock.now(), cid: 'cid-1', kind: 'event', target: 'e1.abcd', op: 'update', bytes: utf8Len(ICS) });
+    const a = await state.putBackup(b());
+    const n = await state.putBackup({ ...b(), account: null });
+    const i = await state.putBackup({ ...b(), account: 'icloud' });
+    for (const id of [a, n, i]) {
+      const got = await state.getBackup(id);
+      expect(got).toEqual({ meta: meta(id), body: ICS });
+      expect(Object.keys(got!.meta)).toEqual(['id', 'at', 'cid', 'kind', 'target', 'op', 'bytes']);
+    }
+    expect(await state.listBackups(10)).toEqual([meta(i), meta(n), meta(a)]);
+  });
+
+  it('another account id is stored and reported', async () => {
+    const { state, clock } = await make();
+    const legacy = await state.putBackup(b());
+    const id = await state.putBackup({ ...b({ kind: 'contact', target: 'c1.x' }), account: 'gmail-2' });
+    const m = { id, at: clock.now(), cid: 'cid-1', kind: 'contact', target: 'c1.x', op: 'update', bytes: utf8Len(ICS), account: 'gmail-2' };
+    expect(await state.getBackup(id)).toEqual({ meta: m, body: ICS });
+    expect((await state.listBackups(10)).map((x) => x.account)).toEqual(['gmail-2', undefined]);
+    expect(await state.getBackup(legacy)).not.toHaveProperty('meta.account');
+  });
+
+  it('refuses an invalid account (nothing stored, no id used)', async () => {
+    const { state } = await make();
+    for (const account of ['', 'Gmail', 'x', `a${'b'.repeat(31)}`, '1abc', 'icloud ', 5, {}, true]) {
+      await expectInvalid(state.putBackup({ ...b(), account: account as string }));
+    }
+    expect(await state.listBackups(500)).toEqual([]);
+    expect(await state.putBackup(b())).toBe(1);
+  });
+});
+
 describe('backup (real object only)', () => {
+  it('a backup without an account stores NULL in the account column', async () => {
+    const s = await makeReal();
+    await s.state.putBackup(b());
+    await s.state.putBackup({ ...b(), account: 'icloud' });
+    await s.state.putBackup({ ...b(), account: 'm365' });
+    expect(await sql(s, 'SELECT id, account FROM backups ORDER BY id')).toEqual([
+      { id: 1, account: null }, { id: 2, account: null }, { id: 3, account: 'm365' },
+    ]);
+  });
+
   it('never reuses an id after retention deletes every backup', async () => {
     const s = await makeReal();
     const first = await s.state.putBackup(b());

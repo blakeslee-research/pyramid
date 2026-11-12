@@ -45,9 +45,16 @@ export interface QuotaItem { key: DailyQuotaKey | ScopedDailyQuotaKey; amount: n
 /** Allowed: each item's new total, in order. Refused: the first capped item that would exceed its limit (nothing written). */
 export type QuotasResult = { allowed: true; used: number[] } | { allowed: false; index: number; used: number; limit: number };
 export interface CardIndexEntry { href: string; etag: string; summaryJson: string }   // summaryJson: §9.8 "Index"
-export interface AuditEntry { at: number; cid: string; tool: string; outcome: 'ok' | ErrorCode; targets: string[]; decision: string | null }
+/** `account` (schema v4): present only for a row recorded for an account other than `icloud`; rows of `icloud` (the
+ *  legacy alias) and rows written before v4 carry none, so their entries are exactly as before. */
+export interface AuditEntry { at: number; cid: string; tool: string; outcome: 'ok' | ErrorCode; targets: string[]; decision: string | null;
+  account?: string }
 export type BackupKind = 'event' | 'contact';
-export interface BackupMeta { id: number; at: number; cid: string; kind: BackupKind; target: string; op: 'update' | 'delete'; bytes: number }
+/** `account`: as on AuditEntry. */
+export interface BackupMeta { id: number; at: number; cid: string; kind: BackupKind; target: string; op: 'update' | 'delete'; bytes: number;
+  account?: string }
+/** The optional account of recordAudit and putBackup: absent, null or 'icloud' stores none (NULL); another account id is stored. */
+export interface AccountArg { account?: string | null }
 /** storageStats(): what the object holds against its storage bounds (LIMITS.auditMaxRows, LIMITS.backupMaxTotalBytes),
  *  and its schema: the stored version, the oldest code version that may open it (min_reader; the version when unset)
  *  and the object's own code version. The schema fields are optional: an object running older code omits them. */
@@ -57,6 +64,19 @@ export interface StorageStats { auditRows: number; auditMaxRows: number; backups
 export type LinkedProviderKey = 'm365' | 'gmail';
 export interface LinkedAccountInfo { provider: LinkedProviderKey; address: string; linkId: string; linkedAt: number; updatedAt: number }
 export interface LinkedAccountRecord extends LinkedAccountInfo { sealed: string }
+// ----- schema v4 (GATEWAY-DESIGN §13.1; P3/D3): per-account rows. Shipped without callers (first callers from D4b). -----
+/** Per-account health (GATEWAY-DESIGN §14): the breaker, and the last success and last error (a code, never upstream text).
+ *  The last error code and time are KEPT after a later success (and the last success time after a later failure): a reader
+ *  decides which is current by comparing lastOkAt with lastErrorAt. */
+export interface AccountHealth { account: string; circuit: CircuitState; lastOkAt: number | null; lastErrorCode: ErrorCode | null;
+  lastErrorAt: number | null }
+/** The provider of a per-account OAuth link (the config schema's OAuth providers). */
+export type LinkProvider = 'microsoft' | 'google';
+/** A per-account OAuth link (`links` table). `scopes`: the granted scopes, sorted and de-duplicated. */
+export interface LinkInfo { account: string; provider: LinkProvider; address: string; linkId: string; scopes: string[]; linkedAt: number;
+  updatedAt: number }
+/** `sealed`: the AES-GCM-sealed refresh token (the `s1.` form), never plaintext. */
+export interface LinkRecord extends LinkInfo { sealed: string }
 
 export interface BridgeStateApi {
   getControl(): Promise<ControlState>;
@@ -102,9 +122,9 @@ export interface BridgeStateApi {
   cacheDelete(key: CacheKey | ScopedCacheKey): Promise<void>;
   cardIndexGet(collection: string): Promise<CardIndexEntry[]>;  // entries stored for another collection are deleted on read
   cardIndexApply(collection: string, upserts: CardIndexEntry[], deleteHrefs: string[]): Promise<void>;
-  recordAudit(e: Omit<AuditEntry, 'at'>): Promise<void>;        // kept 30 days; at most LIMITS.auditMaxRows rows (oldest dropped)
+  recordAudit(e: Omit<AuditEntry, 'at' | 'account'> & AccountArg): Promise<void>;   // kept 30 days; at most LIMITS.auditMaxRows rows (oldest dropped)
   listAudit(limit: number): Promise<AuditEntry[]>;              // newest first, limit ≤ 500
-  putBackup(b: { cid: string; kind: BackupKind; target: string; op: 'update' | 'delete'; body: string }): Promise<number>; // kept 30 days;
+  putBackup(b: { cid: string; kind: BackupKind; target: string; op: 'update' | 'delete'; body: string } & AccountArg): Promise<number>; // kept 30 days;
      // refused (throws, nothing stored) when the stored backups would exceed LIMITS.backupMaxTotalBytes (UTF-8 bytes)
   listBackups(limit: number): Promise<BackupMeta[]>;            // newest first, limit ≤ 500
   getBackup(id: number): Promise<{ meta: BackupMeta; body: string } | null>;
@@ -123,6 +143,38 @@ export interface BridgeStateApi {
      // replaces the sealed token only while link `linkId` is still the current one (an unlink or re-link wins); false otherwise
   linkedDelete(provider: LinkedProviderKey): Promise<boolean>;   // unlinks; false when nothing was linked
   linkedList(): Promise<LinkedAccountInfo[]>;                     // without the sealed tokens, in provider order
+  // ----- schema v4 (GATEWAY-DESIGN §13.1, P3): no caller before D4b (SEC-105). `account` is a config account id. -----
+  // For `icloud` (the legacy alias, §13.5) the circuit methods read and write today's breaker in `control` and the
+  // contact-index methods today's `card_index` rows, exactly as checkCircuit/noteAppleAuth/resetCircuit/cardIndexGet/
+  // cardIndexApply do; the link methods refuse `icloud` (invalid argument).
+  checkCircuitFor(account: string, fingerprint: string): Promise<CircuitState>;
+     // as checkCircuit, per account: no row = closed (nothing written); open + fingerprint ≠ stored → closes
+  noteAuthFor(account: string, outcome: 'ok' | 'failed', fingerprint: string): Promise<CircuitState>;
+     // as noteAppleAuth, per account (3 consecutive failures open it); also records health: 'ok' → lastOkAt, 'failed' →
+     // lastErrorCode 'upstream_auth_failed' and lastErrorAt. At most 256 circuit rows, one of them kept for icloud's
+     // health: a new account beyond that is refused (throws)
+  resetCircuitFor(account: string): Promise<void>;   // as resetCircuit; keeps the fingerprint and health
+  healthFor(accounts: readonly string[]): Promise<AccountHealth[]>;   // 1-32 distinct accounts, in input order; reads only;
+     // a sparse array (a hole), undefined or null item is an invalid argument
+  linkGet(account: string): Promise<LinkRecord | null>;
+  linkPut(account: string, provider: LinkProvider, address: string, sealed: string, scopes: string[]): Promise<LinkInfo>;
+     // links (or re-links) `account`: replaces its earlier link and issues a fresh random linkId; 1-32 scopes; at most
+     // 64 links (a new account beyond that is refused, throws)
+  linkRotate(account: string, linkId: string, sealed: string): Promise<boolean>;
+     // replaces the sealed token only while link `linkId` is still the current one (an unlink or re-link wins); false otherwise
+  linkDelete(account: string, linkId?: string): Promise<boolean>;
+     // unlinks; with `linkId`, only while that link is still the current one (a newer re-link is never deleted); false
+     // when nothing was deleted
+  linkList(): Promise<LinkInfo[]>;                                // without the sealed tokens, ordered by account
+  cardIndex2Get(account: string, collection: string): Promise<CardIndexEntry[]>;
+     // as cardIndexGet, per account: this account's entries for another collection are deleted on read
+  cardIndex2Apply(account: string, collection: string, upserts: CardIndexEntry[], deleteHrefs: string[]): Promise<void>;
+     // as cardIndexApply, per account (≤ 500 operations): clears only this account's entries for other collections.
+     // Stricter than cardIndexApply for every account (icloud included): a hole, undefined or null entry in either array,
+     // or an array where an upsert object is expected, is an invalid argument. At most 64 DISTINCT accounts (other than
+     // icloud) may hold rows: the first apply of a further account is refused (throws) while 64 others hold rows; an
+     // account that holds rows keeps working, and one whose rows were all deleted frees its place. Rows per account are
+     // unbounded, as in today's index.
 }
 
 export const STATE_OBJECT_NAME = 'bridge-state-v1';

@@ -93,9 +93,52 @@ describe('audit (real object only)', () => {
     const s = await makeReal();
     await s.state.recordAudit(rec());
     const cols = await sql<{ name: string }>(s, `SELECT name FROM pragma_table_info('audit') ORDER BY cid`);
-    expect(cols.map((c) => c.name)).toEqual(['seq', 'at', 'cid', 'tool', 'outcome', 'targets', 'decision']);
-    expect(await sql(s, 'SELECT cid, tool, outcome, targets, decision FROM audit')).toEqual([
-      { cid: 'cid-1', tool: 'mail_send', outcome: 'ok', targets: '["m1.x.1.2"]', decision: 'send' },
+    // `account` was added by schema v4 (nullable; NULL for the legacy alias icloud).
+    expect(cols.map((c) => c.name)).toEqual(['seq', 'at', 'cid', 'tool', 'outcome', 'targets', 'decision', 'account']);
+    expect(await sql(s, 'SELECT cid, tool, outcome, targets, decision, account FROM audit')).toEqual([
+      { cid: 'cid-1', tool: 'mail_send', outcome: 'ok', targets: '["m1.x.1.2"]', decision: 'send', account: null },
     ]);
+  });
+
+  it('stores NULL for absent, null and icloud, and another account id as given', async () => {
+    const s = await makeReal();
+    await s.state.recordAudit(rec({ cid: 'a' }));
+    await s.state.recordAudit({ ...rec({ cid: 'b' }), account: null });
+    await s.state.recordAudit({ ...rec({ cid: 'c' }), account: 'icloud' });
+    await s.state.recordAudit({ ...rec({ cid: 'd' }), account: 'm365' });
+    expect(await sql(s, 'SELECT cid, account FROM audit ORDER BY seq')).toEqual([
+      { cid: 'a', account: null }, { cid: 'b', account: null }, { cid: 'c', account: null }, { cid: 'd', account: 'm365' },
+    ]);
+  });
+});
+
+describeBoth('audit account (schema v4)', (make) => {
+  it('absent, null and icloud record no account, so their entries are exactly as before', async () => {
+    const { state, clock } = await make();
+    const t = clock.now();
+    await state.recordAudit(rec({ cid: 'a' }));
+    await state.recordAudit({ ...rec({ cid: 'b' }), account: null });
+    await state.recordAudit({ ...rec({ cid: 'c' }), account: 'icloud' });
+    const list = await state.listAudit(10);
+    expect(list).toEqual(['c', 'b', 'a'].map((cid) => ({ at: t, cid, tool: 'mail_send', outcome: 'ok', targets: ['m1.x.1.2'], decision: 'send' })));
+    for (const e of list) expect(Object.keys(e)).toEqual(['at', 'cid', 'tool', 'outcome', 'targets', 'decision']);
+  });
+
+  it('another account id is recorded and listed', async () => {
+    const { state, clock } = await make();
+    await state.recordAudit(rec({ cid: 'legacy' }));
+    await state.recordAudit({ ...rec({ cid: 'work' }), account: 'gmail-2' });
+    expect(await state.listAudit(10)).toEqual([
+      { at: clock.now(), cid: 'work', tool: 'mail_send', outcome: 'ok', targets: ['m1.x.1.2'], decision: 'send', account: 'gmail-2' },
+      { at: clock.now(), cid: 'legacy', tool: 'mail_send', outcome: 'ok', targets: ['m1.x.1.2'], decision: 'send' },
+    ]);
+  });
+
+  it('refuses an invalid account and records nothing', async () => {
+    const { state } = await make();
+    for (const account of ['', 'M365', 'x', `a${'b'.repeat(31)}`, '1abc', 'icloud ', 'a_b', 5, {}, false]) {
+      await expectInvalid(state.recordAudit({ ...rec(), account: account as string }));
+    }
+    expect(await state.listAudit(500)).toEqual([]);
   });
 });
