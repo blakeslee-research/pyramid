@@ -19,6 +19,8 @@ import { credentialFingerprint } from '../core/credentials';
 import { BridgeError } from '../core/errors';
 import { decodeCursor, decodePathId, encodeCursor, encodePathId, queryHash, type ContactId } from '../core/ids';
 import { LIMITS } from '../core/limits';
+import { capFor, type EffectivePolicy } from '../core/policy';
+import { requireBindingPolicy } from '../config/binding-policy';
 import type { Contact, ContactFields, ContactsService, ContactSummary, Page } from '../core/services';
 import { DavClient } from '../dav/client';
 import { discoverHome, type DavHome } from '../dav/discovery';
@@ -73,6 +75,17 @@ export function createContactsService(deps: AppDeps, sctx: ServiceContext): Cont
 
   function requireFamily(f: 'contacts.read' | 'contacts.write'): void {
     if (cfg.effective[f] !== true) throw new BridgeError('disabled');
+  }
+
+  /**
+   * The contacts binding's effective policy (GATEWAY-DESIGN §8), resolved once per instance. Every write resolves it
+   * after input validation and before any I/O (its first quota charge): no policy → internal{policy_unavailable},
+   * read-only → disabled{read_only}, and nothing is written. Reads never call it.
+   */
+  let resolvedPolicy: EffectivePolicy | null = null;
+  function writePolicy(): EffectivePolicy {
+    if (resolvedPolicy === null) resolvedPolicy = requireBindingPolicy(deps, 'contacts');
+    return resolvedPolicy;
   }
 
   /**
@@ -219,7 +232,7 @@ export function createContactsService(deps: AppDeps, sctx: ServiceContext): Cont
       if (i.id === undefined) {
         // Create.
         if (!hasName(fields)) throw new BridgeError('invalid_input', { field: 'fields' });
-        await consume('contact-writes', cfg.limits.contactWritesPerDay);
+        await consume('contact-writes', capFor(writePolicy(), 'contact-writes'));
         // No second contact under an existing name (after the quota, which is charged before any request, SEC-22).
         await refuseDuplicateName(displayNameOf(fields), null);
         const home = await cardDav.home();
@@ -234,7 +247,7 @@ export function createContactsService(deps: AppDeps, sctx: ServiceContext): Cont
       // Update: GET (etag check), protection + edit, backup, PUT If-Match, index.
       const { id, path } = idArg(i.id);
       const etag = etagArg(i.etag);
-      await consume('contact-writes', cfg.limits.contactWritesPerDay);
+      await consume('contact-writes', capFor(writePolicy(), 'contact-writes'));
       const home = await cardDav.home();
       const cur = await readForWrite(home, path, etag);
       const nameBefore = nameKey(readCard(cur.doc).fn);
@@ -259,10 +272,10 @@ export function createContactsService(deps: AppDeps, sctx: ServiceContext): Cont
       const i = plain(input, 'input', ['id', 'etag']);
       const { id, path } = idArg(i.id);
       const etag = etagArg(i.etag);
-      await consume('contact-writes', cfg.limits.contactWritesPerDay);
+      await consume('contact-writes', capFor(writePolicy(), 'contact-writes'));
       const home = await cardDav.home();
       const cur = await readForWrite(home, path, etag);
-      await consume('deletes', cfg.limits.deletesPerDay);
+      await consume('deletes', capFor(writePolicy(), 'deletes'));
       const backupId = await backup(id, 'delete', cur.body);
       await cardDav.remove(home, path, cur.etag);
       await indexAfterWrite(home, null, path);

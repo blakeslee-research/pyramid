@@ -6,12 +6,13 @@ import {
 } from '../../../src/calendar/ical-map';
 import { findInstance, masterOccurrence, parseIcs, withZones } from '../../../src/calendar/recurrence';
 import { BridgeError } from '../../../src/core/errors';
+import { policyOfConfig } from '../../../src/core/gate';
 import { APPLE_INVITATION, PLAIN, PLAIN_WITH_EMAIL_ALARM, WEEKLY_DST } from '../../fixtures/ical/events';
 import { testConfig } from '../../fakes/test-deps';
 
 const cfg = testConfig({ OWNER_TIMEZONE: 'Europe/Berlin' });
 const NOW = Date.UTC(2026, 10, 11, 12, 0, 0);
-const ctx: BuildContext = { cfg, nowMs: NOW };
+const ctx: BuildContext = { cfg, nowMs: NOW, gate: { policy: policyOfConfig(cfg), selfAddresses: cfg.selfAddresses } };
 
 function lines(ics: string): string[] {
   return ics.replace(/\r\n[ \t]/g, '').split(/\r\n/).filter((l) => l.length > 0);
@@ -122,7 +123,7 @@ describe('buildNewEvent', () => {
 
   it('refuses attendee invitations when no MAIL_ADDRESS is configured (no organizer to write)', () => {
     const noMail = testConfig({ MAIL_ADDRESS: '' });
-    expect(code(() => buildNewEvent({ ...base, attendees: [{ email: 'friend@example.org' }] }, { cfg: noMail, nowMs: NOW }))).toBe('unsupported:attendees:organizer_unavailable');
+    expect(code(() => buildNewEvent({ ...base, attendees: [{ email: 'friend@example.org' }] }, { cfg: noMail, nowMs: NOW, gate: { policy: policyOfConfig(noMail), selfAddresses: noMail.selfAddresses } }))).toBe('unsupported:attendees:organizer_unavailable');
   });
 });
 

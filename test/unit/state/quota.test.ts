@@ -141,3 +141,35 @@ describeBoth('countQuota (no cap configured: count, never refuse)', (make) => {
     expect(await state.consumeQuota('imap-logins', 0, 20, 'minute')).toEqual({ allowed: true, used: 0, limit: 20 });
   });
 });
+
+// D2 (GATEWAY-DESIGN §8.4): the widened key forms are accepted, kept apart from today's counters, and window-checked.
+describeBoth('quota: scoped keys (D2)', (make) => {
+  it('accepts global, tag and account daily keys in the UTC-day window, each a separate counter from the bare key', async () => {
+    const { state } = await make();
+    await state.consumeQuota('send', 2, 10, 'utc-day');
+    expect(await state.consumeQuota('send@g', 1, 10, 'utc-day')).toEqual({ allowed: true, used: 1, limit: 10 });
+    expect(await state.consumeQuota('send@t:work', 3, 10, 'utc-day')).toEqual({ allowed: true, used: 3, limit: 10 });
+    expect(await state.consumeQuota('send@a:m365', 4, 10, 'utc-day')).toEqual({ allowed: true, used: 4, limit: 10 });
+    expect(await state.countQuota('send@a:m365', 1)).toEqual({ used: 5 });
+    expect(await state.consumeQuota('send', 0, 10, 'utc-day')).toEqual({ allowed: true, used: 2, limit: 10 });
+  });
+
+  it('accepts per-account login keys in the minute window, separate from imap-logins', async () => {
+    const { state } = await make();
+    expect(await state.consumeQuota('imap-logins@a:m365', 1, 20, 'minute')).toEqual({ allowed: true, used: 1, limit: 20 });
+    expect(await state.consumeQuota('imap-logins', 0, 20, 'minute')).toEqual({ allowed: true, used: 0, limit: 20 });
+  });
+
+  it('refuses a scoped key in the wrong window, icloud-suffixed keys and malformed scopes', async () => {
+    const { state } = await make();
+    await expectInvalid(state.consumeQuota('send@g', 1, 5, 'minute'));
+    await expectInvalid(state.consumeQuota('imap-logins@a:m365', 1, 5, 'utc-day'));
+    for (const k of ['send@a:icloud', 'imap-logins@a:icloud', 'send@t:Work', 'send@x', `send@a:a${'b'.repeat(31)}`, 'imap-logins@g']) {
+      await expectInvalid(state.consumeQuota(k as QuotaKey, 1, 5, 'utc-day'));
+      await expectInvalid(state.consumeQuota(k as QuotaKey, 1, 5, 'minute'));
+    }
+    await expectInvalid(state.countQuota('imap-logins@a:m365' as DailyQuotaKey, 1));
+    await expectInvalid(state.countQuota('send@a:icloud' as DailyQuotaKey, 1));
+    expect(await state.countQuota('send', 0)).toEqual({ used: 0 });
+  });
+});

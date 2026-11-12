@@ -31,6 +31,19 @@ export interface QuotaResult { allowed: boolean; used: number; limit: number }
 export type DailyQuotaKey = Exclude<QuotaKey, 'imap-logins'>;
 export type IdemBeginResult = { state: 'new' } | { state: 'in_progress' } | { state: 'done'; resultJson: string } | { state: 'unknown' } | { state: 'mismatch' };
 export type CacheKey = 'dav:caldav' | 'dav:carddav' | 'mail:folders';
+// ----- widened key forms (GATEWAY-DESIGN §8.4, §13.5; C§2.4). Accepted from D2; nothing writes them before D4b. The
+// Durable Object validates them with src/state/state-keys.ts; a suffixed `icloud` key or lease kind is refused. -----
+/** `<action>@g`, `<action>@t:<tag>`, `<action>@a:<account>` (UTC day only) and `imap-logins@a:<account>` (minute only). */
+export type ScopedDailyQuotaKey = `${DailyQuotaKey}@g` | `${DailyQuotaKey}@t:${string}` | `${DailyQuotaKey}@a:${string}`;
+export type ScopedQuotaKey = ScopedDailyQuotaKey | `imap-logins@a:${string}`;
+/** `imap@<account>`, `smtp@<account>`: a separate lease pool per account. */
+export type AccountLeaseKind = `${LeaseKind}@${string}`;
+/** Capability probes (`caps:…`) and per-account connector caches (`c:<account>:<connector>:<key>`). */
+export type ScopedCacheKey = `caps:${string}` | `c:${string}`;
+/** One counter of a `consumeQuotas` batch: a per-UTC-day key; `limit` null = count only (never refused). */
+export interface QuotaItem { key: DailyQuotaKey | ScopedDailyQuotaKey; amount: number; limit: number | null }
+/** Allowed: each item's new total, in order. Refused: the first capped item that would exceed its limit (nothing written). */
+export type QuotasResult = { allowed: true; used: number[] } | { allowed: false; index: number; used: number; limit: number };
 export interface CardIndexEntry { href: string; etag: string; summaryJson: string }   // summaryJson: §9.8 "Index"
 export interface AuditEntry { at: number; cid: string; tool: string; outcome: 'ok' | ErrorCode; targets: string[]; decision: string | null }
 export type BackupKind = 'event' | 'contact';
@@ -71,17 +84,22 @@ export interface BridgeStateApi {
   createSession(tokenHash: string, csrfHash: string, ttlSec: number): Promise<void>;
   getSession(tokenHash: string): Promise<{ csrfHash: string; expiresAt: number } | null>;
   deleteSession(tokenHash: string): Promise<void>;
-  acquireLease(kind: LeaseKind, holder: string, ttlMs: number, max: number): Promise<LeaseResult>;
-  releaseLease(kind: LeaseKind, holder: string): Promise<void>;
-  consumeQuota(key: QuotaKey, amount: number, limit: number, window: 'utc-day' | 'minute'): Promise<QuotaResult>; // all-or-nothing; 0 = read
-  countQuota(key: DailyQuotaKey, amount: number): Promise<{ used: number }>;
+  acquireLease(kind: LeaseKind | AccountLeaseKind, holder: string, ttlMs: number, max: number): Promise<LeaseResult>;
+  releaseLease(kind: LeaseKind | AccountLeaseKind, holder: string): Promise<void>;
+  consumeQuota(key: QuotaKey | ScopedQuotaKey, amount: number, limit: number, window: 'utc-day' | 'minute'): Promise<QuotaResult>; // all-or-nothing; 0 = read
+  countQuota(key: DailyQuotaKey | ScopedDailyQuotaKey, amount: number): Promise<{ used: number }>;
      // non-enforcing: adds `amount` to today's (UTC day) usage of `key` — the same counter consumeQuota reads — and
      // returns the new total (saturating at Number.MAX_SAFE_INTEGER); 0 = read. For a per-day action with no cap configured.
+  consumeQuotas(items: readonly QuotaItem[]): Promise<QuotasResult>;
+     // (D2; no caller before D4b; signature frozen) 1-32 distinct per-UTC-day keys in ONE transaction: every row is read
+     // first; if any capped item would exceed its limit, the first such index is returned and NOTHING is written;
+     // otherwise each item with amount > 0 is added (capped: used + amount; null limit: counted, saturating like
+     // countQuota). Shares rows with consumeQuota/countQuota for the same key.
   idemBegin(key: string, tool: string, fingerprint: string): Promise<IdemBeginResult>;   // records kept 24 h
   idemFinish(key: string, outcome: 'done' | 'unknown' | 'failed', resultJson?: string): Promise<void>; // 'failed' deletes
-  cacheGet(key: CacheKey): Promise<string | null>;
-  cachePut(key: CacheKey, value: string, ttlSec: number): Promise<void>;
-  cacheDelete(key: CacheKey): Promise<void>;
+  cacheGet(key: CacheKey | ScopedCacheKey): Promise<string | null>;
+  cachePut(key: CacheKey | ScopedCacheKey, value: string, ttlSec: number): Promise<void>;
+  cacheDelete(key: CacheKey | ScopedCacheKey): Promise<void>;
   cardIndexGet(collection: string): Promise<CardIndexEntry[]>;  // entries stored for another collection are deleted on read
   cardIndexApply(collection: string, upserts: CardIndexEntry[], deleteHrefs: string[]): Promise<void>;
   recordAudit(e: Omit<AuditEntry, 'at'>): Promise<void>;        // kept 30 days; at most LIMITS.auditMaxRows rows (oldest dropped)

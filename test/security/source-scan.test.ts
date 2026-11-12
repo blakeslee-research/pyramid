@@ -184,6 +184,8 @@ function matchAll(file: string, text: string, re: RegExp, rule: string): Violati
 const NO_CLOUDFLARE_DIRS = ['src/core/', 'src/dav/', 'src/mail/', 'src/calendar/', 'src/contacts/', 'src/linked/', 'src/config/'];
 const NETWORK_MODULES = /^(node:)?(net|tls|http|https|http2|dgram|dns|child_process|undici)$/;
 const GATE_IMPORTS = new Set(['src/core/config', 'src/core/address', 'src/core/errors', 'src/core/ids']);
+/** What src/core/policy.ts may import with a value import (src/config/schema: `import type` only). */
+const POLICY_IMPORTS = new Set(['src/core/address', 'src/core/errors']);
 
 /**
  * SEC-99 (P0, in place of `disallow_importable_env`, deferred to P4b): the lines where a module takes `env` from
@@ -236,6 +238,14 @@ export function scanFile(file: string, src: string): Violation[] {
     // GATEWAY-DESIGN §7: the config literal is read only through the loader, and stays a pure literal over ./schema.
     if (resolved === 'src/config/pyramid.config' && file !== 'src/config/load.ts') v.push({ file, line: imp.line, rule: 'imports config/pyramid.config outside config/load.ts' });
     if (file === 'src/config/pyramid.config.ts' && resolved !== 'src/config/schema') v.push({ file, line: imp.line, rule: `pyramid.config.ts imports ${imp.spec}` });
+    // GATEWAY-DESIGN §8.1 (P2): the policy resolver stays pure: address and errors, plus config schema types only.
+    if (file === 'src/core/policy.ts' && !(POLICY_IMPORTS.has(resolved) || (resolved === 'src/config/schema' && imp.typeOnly))) {
+      v.push({ file, line: imp.line, rule: `policy.ts imports ${imp.spec}` });
+    }
+    // GATEWAY-CONTRACTS C§2.4 (P2): the Durable Object's key validators import nothing.
+    if (file === 'src/state/state-keys.ts') v.push({ file, line: imp.line, rule: `state-keys.ts imports ${imp.spec}` });
+    // C§2.4: the Durable Object never imports config (or, through it, connector) code.
+    if (file.startsWith('src/state/') && resolved.startsWith('src/config/')) v.push({ file, line: imp.line, rule: 'src/state imports src/config' });
   }
 
   if (file !== 'src/core/egress.ts') {
@@ -273,7 +283,8 @@ describe('the scanned file set', () => {
   it('covers src/**/*.ts including the pinned modules', () => {
     expect(FILES.size).toBeGreaterThanOrEqual(30);
     for (const f of ['src/core/egress.ts', 'src/core/log.ts', 'src/core/gate.ts', 'src/dav/client.ts', 'src/app.ts', 'src/index.ts',
-      'src/config/schema.ts', 'src/config/connectors.ts', 'src/config/pyramid.config.ts', 'src/config/load.ts']) expect(FILES.has(f), f).toBe(true);
+      'src/config/schema.ts', 'src/config/connectors.ts', 'src/config/pyramid.config.ts', 'src/config/load.ts',
+      'src/core/policy.ts', 'src/state/state-keys.ts']) expect(FILES.has(f), f).toBe(true);
     for (const f of FILES.keys()) expect(f).toMatch(/^src\/.+\.ts$/);
   });
 });
@@ -416,6 +427,39 @@ describe('the scanner itself (precision)', () => {
     }
     expect(rules('src/config/load.ts', "import { env } from 'cloudflare:workers';")).toContain('cloudflare:workers import in a Node-loadable module');
     expect(rules('src/config/load.ts', "import { DurableObject } from 'cloudflare:workers';")).toContain('cloudflare:workers import in a Node-loadable module');
+  });
+
+  it('policy.ts imports only address, errors and config schema types (P2)', () => {
+    const P = 'src/core/policy.ts';
+    expect(rules(P, "import { normalizeAddress } from './address';\nimport { BridgeError } from './errors';\nimport type { GatewayPolicy } from '../config/schema';")).toEqual([]);
+    expect(rules(P, "import type { QuotaAction } from '../config/schema.ts';")).toEqual([]);
+    for (const src of ["import { QUOTA_ACTIONS } from '../config/schema';", "import { getGatewayConfig } from '../config/load';",
+      "import type { Config } from './config';", "import { isQuotaKey } from '../state/state-keys';", "import { z } from 'zod';",
+      "const s = require('./state');", "export * from './gate';"]) {
+      expect(rules(P, src), src).toEqual([`policy.ts imports ${importsOf(src)[0]!.spec}`]);
+    }
+    expect(scanFile(P, FILES.get(P)!)).toEqual([]);
+  });
+
+  it('state-keys.ts imports nothing (P2)', () => {
+    const S = 'src/state/state-keys.ts';
+    expect(rules(S, 'export const QUOTA_ACTIONS = [\'send\'] as const;')).toEqual([]);
+    for (const src of ["import type { QuotaKey } from '../core/state';", "import { QUOTA_ACTIONS } from '../config/schema';", "import 'zod';",
+      "const x = await import('./bridge-state');"]) {
+      expect(rules(S, src), src).toContain(`state-keys.ts imports ${importsOf(src)[0]!.spec}`);
+    }
+    expect(scanFile(S, FILES.get(S)!)).toEqual([]);
+  });
+
+  it('nothing under src/state imports from src/config (P2)', () => {
+    for (const src of ["import { QUOTA_ACTIONS } from '../config/schema';", "import type { GatewayConfig } from '../config/schema';",
+      "import { getGatewayConfig } from '../config/load';", "export { x } from '../config/connectors';"]) {
+      expect(rules('src/state/bridge-state.ts', src), src).toContain('src/state imports src/config');
+    }
+    expect(rules('src/state/bridge-state.ts', "import { isQuotaKey } from './state-keys';")).toEqual([]);
+    expect(rules('src/state/bridge-state.ts', "import { LIMITS } from '../core/limits';")).toEqual([]);
+    expect(rules('src/core/policy.ts', "import type { GatewayPolicy } from '../config/schema';")).not.toContain('src/state imports src/config');
+    for (const [file, src] of FILES) if (file.startsWith('src/state/')) expect(scanFile(file, src), file).toEqual([]);
   });
 
   it('flags every way of taking env from cloudflare:workers, anywhere in src/, but not DurableObject or WorkerEntrypoint (SEC-99)', () => {

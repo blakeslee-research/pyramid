@@ -12,7 +12,9 @@ import type {
   ConnectArmTake, ControlState, EnrollInput, EnrollOutcome, EnrollmentState, IdemBeginResult, LeaseKind, LeaseResult, LockoutScope,
   LockoutStatus, OnceNamespace, QuotaKey, QuotaResult, StorageStats, StoredCredential, UseKind,
   DailyQuotaKey, LinkedAccountInfo, LinkedAccountRecord, LinkedProviderKey,
+  AccountLeaseKind, QuotaItem, QuotasResult, ScopedCacheKey, ScopedDailyQuotaKey, ScopedQuotaKey,
 } from '../../src/core/state';
+import { isCacheKey, isDailyQuotaKey, isLeaseKind, isQuotaKey, MAX_QUOTA_ITEMS } from '../../src/state/state-keys';
 
 /** A manually advanced clock. */
 export class FakeClock {
@@ -34,10 +36,9 @@ const LOCKOUT_SCOPES = ['passkey', 'setup', 'setup-global'] as const;
 const USE_KINDS = ['webauthn', 'owner-action'] as const;
 /** The claims-map key separator (NUL, as in the other `${ns}…${key}` keys of this file), built at runtime. */
 const SEP = String.fromCharCode(0);
-const LEASE_KINDS = ['imap', 'smtp'] as const;
-const QUOTA_KEYS = ['send', 'drafts', 'mail-updates', 'mail-trash', 'calendar-writes', 'contact-writes', 'deletes', 'imap-logins'] as const;
-const DAILY_QUOTA_KEYS = ['send', 'drafts', 'mail-updates', 'mail-trash', 'calendar-writes', 'contact-writes', 'deletes'] as const;
-const CACHE_KEYS = ['dav:caldav', 'dav:carddav', 'mail:folders'] as const;
+// Quota keys, lease kinds and cache keys: the same validators as the real object (src/state/state-keys.ts).
+type AnyLeaseKind = LeaseKind | AccountLeaseKind;
+type AnyCacheKey = CacheKey | ScopedCacheKey;
 const BACKUP_KINDS = ['event', 'contact'] as const;
 const LINKED_PROVIDER_KEYS = ['m365', 'gmail'] as const;
 const SEALED_RE = /^s1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{24,16384}$/;
@@ -74,6 +75,29 @@ function oneOf<T extends string>(v: unknown, allowed: readonly T[], what: string
 function bool(v: unknown, what: string): boolean {
   if (typeof v !== 'boolean') throw invalidArg(what);
   return v;
+}
+function keyArg<T extends string>(v: unknown, ok: (x: unknown) => boolean, what: string): T {
+  if (typeof v !== 'string' || !ok(v)) throw invalidArg(what);
+  return v as T;
+}
+/** Mirror of BridgeState's consumeQuotas argument check. */
+function quotaItemsArg(v: unknown): QuotaItem[] {
+  if (!Array.isArray(v) || v.length < 1 || v.length > MAX_QUOTA_ITEMS) throw invalidArg('items');
+  const seen = new Set<string>();
+  return v.map((x: unknown): QuotaItem => {
+    if (x === null || typeof x !== 'object' || Array.isArray(x)) throw invalidArg('items[]');
+    const proto = Object.getPrototypeOf(x) as unknown;
+    if (proto !== Object.prototype && proto !== null) throw invalidArg('items[]');
+    const keys = Object.keys(x);
+    if (keys.length !== 3 || !keys.includes('key') || !keys.includes('amount') || !keys.includes('limit')) throw invalidArg('items[]');
+    const o = x as Record<string, unknown>;
+    const key = keyArg<QuotaItem['key']>(o.key, isDailyQuotaKey, 'items[].key');
+    if (seen.has(key)) throw invalidArg('items[].key');
+    seen.add(key);
+    const amount = num(o.amount, 'items[].amount');
+    const limit = o.limit === null ? null : num(o.limit, 'items[].limit');
+    return { key, amount, limit };
+  });
 }
 const S512 = (v: unknown, what: string): string => str(v, what, 512);
 const S2048 = (v: unknown, what: string): string => str(v, what, 2048);
@@ -126,10 +150,10 @@ export class FakeState implements BridgeStateApi {
   consumedSetupHash: string | null = null;
   webauthnUserId: string | null = null;
   readonly sessions = new Map<string, { csrfHash: string; expiresAt: number }>();
-  readonly leases = new Map<LeaseKind, Map<string, number>>();  // kind → holder → expiresAt
+  readonly leases = new Map<AnyLeaseKind, Map<string, number>>();  // kind → holder → expiresAt
   readonly quotas = new Map<string, number>();                  // `${key}\u0000${windowId}` → used
   readonly idem = new Map<string, IdemRecord>();
-  readonly cache = new Map<CacheKey, { value: string; expiresAt: number }>();
+  readonly cache = new Map<AnyCacheKey, { value: string; expiresAt: number }>();
   cardIndexCollection: string | null = null;
   readonly cardIndex = new Map<string, CardIndexEntry>();
   readonly audit: AuditEntry[] = [];
@@ -163,7 +187,7 @@ export class FakeState implements BridgeStateApi {
   }
 
   /** Current usage of a quota in the window that contains now. */
-  quotaUsed(key: QuotaKey, window: 'utc-day' | 'minute'): number {
+  quotaUsed(key: QuotaKey | ScopedQuotaKey, window: 'utc-day' | 'minute'): number {
     return this.quotas.get(`${key}\u0000${this.windowId(window)}`) ?? 0;
   }
 
@@ -445,9 +469,9 @@ export class FakeState implements BridgeStateApi {
 
   // ----- leases -----
 
-  async acquireLease(kind: LeaseKind, holder: string, ttlMs: number, max: number): Promise<LeaseResult> {
+  async acquireLease(kind: AnyLeaseKind, holder: string, ttlMs: number, max: number): Promise<LeaseResult> {
     this.enter('acquireLease', [kind, holder, ttlMs, max]);
-    oneOf(kind, LEASE_KINDS, 'kind');
+    keyArg(kind, isLeaseKind, 'kind');
     S512(holder, 'holder');
     if (num(ttlMs, 'ttlMs') === 0) throw invalidArg('ttlMs');
     if (num(max, 'max') === 0) throw invalidArg('max');
@@ -468,27 +492,28 @@ export class FakeState implements BridgeStateApi {
     return { granted: false, retryAfterMs: Math.max(1, Math.ceil(soonest)) };
   }
 
-  async releaseLease(kind: LeaseKind, holder: string): Promise<void> {
+  async releaseLease(kind: AnyLeaseKind, holder: string): Promise<void> {
     this.enter('releaseLease', [kind, holder]);
-    oneOf(kind, LEASE_KINDS, 'kind');
+    keyArg(kind, isLeaseKind, 'kind');
     const h = S512(holder, 'holder');
     this.leases.get(kind)?.delete(h);
   }
 
   /** Live lease holders of a kind (test helper). */
-  leaseHolders(kind: LeaseKind): string[] {
+  leaseHolders(kind: AnyLeaseKind): string[] {
     const t = this.now();
     return [...(this.leases.get(kind) ?? new Map<string, number>()).entries()].filter(([, e]) => e > t).map(([h]) => h);
   }
 
   // ----- quotas -----
 
-  async consumeQuota(key: QuotaKey, amount: number, limit: number, window: 'utc-day' | 'minute'): Promise<QuotaResult> {
+  async consumeQuota(key: QuotaKey | ScopedQuotaKey, amount: number, limit: number, window: 'utc-day' | 'minute'): Promise<QuotaResult> {
     this.enter('consumeQuota', [key, amount, limit, window]);
-    oneOf(key, QUOTA_KEYS, 'key');
+    keyArg(key, (x) => isQuotaKey(x, 'utc-day') || isQuotaKey(x, 'minute'), 'key');
     num(amount, 'amount');
     num(limit, 'limit');
     oneOf(window, ['utc-day', 'minute'] as const, 'window');
+    if (!isQuotaKey(key, window)) throw invalidArg('window');
     const k = `${key}\u0000${this.windowId(window)}`;
     const used = this.quotas.get(k) ?? 0;
     const allowed = used + amount <= limit;
@@ -497,9 +522,9 @@ export class FakeState implements BridgeStateApi {
   }
 
   /** Non-enforcing per-day count (mirror of BridgeState.countQuota): same counter as consumeQuota's 'utc-day' window. */
-  async countQuota(key: DailyQuotaKey, amount: number): Promise<{ used: number }> {
+  async countQuota(key: DailyQuotaKey | ScopedDailyQuotaKey, amount: number): Promise<{ used: number }> {
     this.enter('countQuota', [key, amount]);
-    oneOf(key, DAILY_QUOTA_KEYS, 'key');
+    keyArg(key, isDailyQuotaKey, 'key');
     num(amount, 'amount');
     const k = `${key}${SEP}${this.windowId('utc-day')}`;
     const used = this.quotas.get(k) ?? 0;
@@ -507,6 +532,29 @@ export class FakeState implements BridgeStateApi {
     const next = Math.min(Number.MAX_SAFE_INTEGER, used + amount);
     this.quotas.set(k, next);
     return { used: next };
+  }
+
+  /** Mirror of BridgeState.consumeQuotas: all-or-nothing over today's (UTC day) rows, shared with the single-key methods. */
+  async consumeQuotas(items: readonly QuotaItem[]): Promise<QuotasResult> {
+    this.enter('consumeQuotas', [items]);
+    const list = quotaItemsArg(items);
+    const day = this.windowId('utc-day');
+    const used = list.map((it) => this.quotas.get(`${it.key}${SEP}${day}`) ?? 0);
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i]!;
+      const u = used[i]!;
+      if (it.limit !== null && u + it.amount > it.limit) return { allowed: false, index: i, used: u, limit: it.limit };
+    }
+    const out: number[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i]!;
+      const u = used[i]!;
+      if (it.amount === 0) { out.push(u); continue; }
+      const next = it.limit === null ? Math.min(Number.MAX_SAFE_INTEGER, u + it.amount) : u + it.amount;
+      this.quotas.set(`${it.key}${SEP}${day}`, next);
+      out.push(next);
+    }
+    return { allowed: true, used: out };
   }
 
   // ----- idempotency -----
@@ -542,9 +590,9 @@ export class FakeState implements BridgeStateApi {
 
   // ----- cache -----
 
-  async cacheGet(key: CacheKey): Promise<string | null> {
+  async cacheGet(key: AnyCacheKey): Promise<string | null> {
     this.enter('cacheGet', [key]);
-    oneOf(key, CACHE_KEYS, 'key');
+    keyArg(key, isCacheKey, 'key');
     const e = this.cache.get(key);
     if (e === undefined) return null;
     if (e.expiresAt <= this.now()) {
@@ -554,17 +602,17 @@ export class FakeState implements BridgeStateApi {
     return e.value;
   }
 
-  async cachePut(key: CacheKey, value: string, ttlSec: number): Promise<void> {
+  async cachePut(key: AnyCacheKey, value: string, ttlSec: number): Promise<void> {
     this.enter('cachePut', [key, value, ttlSec]);
-    oneOf(key, CACHE_KEYS, 'key');
+    keyArg(key, isCacheKey, 'key');
     str(value, 'value', 524_288, true);
     if (num(ttlSec, 'ttlSec') === 0) throw invalidArg('ttlSec');
     this.cache.set(key, { value, expiresAt: expiry(this.now(), ttlSec * 1000, 'ttlSec') });
   }
 
-  async cacheDelete(key: CacheKey): Promise<void> {
+  async cacheDelete(key: AnyCacheKey): Promise<void> {
     this.enter('cacheDelete', [key]);
-    this.cache.delete(oneOf(key, CACHE_KEYS, 'key'));
+    this.cache.delete(keyArg<AnyCacheKey>(key, isCacheKey, 'key'));
   }
 
   // ----- contact index -----

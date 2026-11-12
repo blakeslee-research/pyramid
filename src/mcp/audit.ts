@@ -74,10 +74,10 @@ function errorCode(e: unknown): ErrorCode {
   return e instanceof BridgeError && Object.prototype.hasOwnProperty.call(ERROR_MESSAGES, e.code) ? e.code : 'internal';
 }
 
-const MAIL_DRAFT_REASONS: ReadonlySet<string> = new Set(['not_allowlisted', 'allowlist_invalid', 'daily_send_cap']);
+const MAIL_DRAFT_REASONS: ReadonlySet<string> = new Set(['not_allowlisted', 'allowlist_invalid', 'draft_only', 'daily_send_cap']);
 const ATTENDEE_DECISIONS: ReadonlySet<string> = new Set(['none', 'allow', 'stripped']);
 const REFUSE_REASONS: ReadonlySet<string> = new Set([
-  'participants_not_allowlisted', 'organizer_not_allowlisted', 'shared_calendar', 'participant_mismatch',
+  'participants_not_allowlisted', 'organizer_not_allowlisted', 'draft_only', 'shared_calendar', 'participant_mismatch',
 ]);
 
 /** `send` | `draft:<reason>` for mail_send; `none` | `allow` | `stripped` | `refused:<reason>` for calendar writes; else null. */

@@ -14,7 +14,7 @@ import { normalizeAddress } from '../core/address';
 import { isValidTimeZone, type Config } from '../core/config';
 import { sanitizeText, truncateChars, untrusted } from '../core/content';
 import { BridgeError } from '../core/errors';
-import { decideExistingParticipants, decideNewAttendees, decideRespond, type AttendeeGate } from '../core/gate';
+import { decideExistingParticipantsFor, decideNewAttendeesFor, decideRespondFor, type AttendeeGate, type GateView } from '../core/gate';
 import type { CalendarId, EventId } from '../core/ids';
 import type { EventDetail, EventFields, EventInstance, EventTimeIn, Participant, PartStat } from '../core/services';
 import { findInstance, formatDate, isFloating, isUtc, recurrenceIdOf, series, timeOut, toUtcMs, wallOf, type Occurrence } from './recurrence';
@@ -132,9 +132,9 @@ export function assertParticipants(ics: string, expected: ReadonlySet<string>): 
 }
 
 /** Rule 3 over every VEVENT of the resource; refused → gate_refused{reason}. Returns the decision otherwise. */
-export function existingParticipantsGate(root: ICAL.Component, cfg: Pick<Config, 'allowlist' | 'selfAddresses'>): AttendeeGate {
+export function existingParticipantsGate(root: ICAL.Component, view: GateView): AttendeeGate {
   const { organizers, attendees } = collectParticipants(root);
-  const g = decideExistingParticipants(cfg, organizers, attendees);
+  const g = decideExistingParticipantsFor(view, organizers, attendees);
   if (g.decision === 'refused') throw new BridgeError('gate_refused', { reason: g.reason });
   return g;
 }
@@ -486,7 +486,11 @@ function stamp(ev: ICAL.Component, nowMs: number, bumpSequence: boolean): void {
   }
 }
 
-export interface BuildContext { cfg: Pick<Config, 'allowlist' | 'selfAddresses' | 'timeZone' | 'mail'>; nowMs: number }
+/**
+ * `gate`: the outbound policy the gate rules read (the allowlist and draft-only come only from it, GATEWAY-DESIGN §8.3)
+ * with the owner's own addresses; `cfg` gives identity and time only.
+ */
+export interface BuildContext { cfg: Pick<Config, 'selfAddresses' | 'timeZone' | 'mail'>; gate: GateView; nowMs: number }
 
 export interface CreateFields extends EventFields { summary: string; start: EventTimeIn; end: EventTimeIn }
 
@@ -511,7 +515,7 @@ export function buildNewEvent(i: CreateFields, ctx: BuildContext): BuiltEvent {
     throw new BridgeError('invalid_input', { field: 'transparency' });
   }
   const { emails, names } = normalizeAttendees(i.attendees ?? []);
-  const gate = decideNewAttendees(ctx.cfg, emails);
+  const gate = decideNewAttendeesFor(ctx.gate, emails);
 
   const uid = crypto.randomUUID().toUpperCase();
   const root = new ICAL.Component(['vcalendar', [], []]);
@@ -696,7 +700,7 @@ function hasAnyChange(c: EventFields): boolean {
  */
 export function editEvent(root: ICAL.Component, req: EditRequest, ctx: BuildContext): EditOutcome {
   const ownerTz = ctx.cfg.timeZone;
-  const existing = existingParticipantsGate(root, ctx.cfg);
+  const existing = existingParticipantsGate(root, ctx.gate);
   const st = new EditState(root);
   const { master, overrides } = onlySeries(root);
   const recurring = isRecurringMaster(master);
@@ -738,7 +742,7 @@ export function editEvent(root: ICAL.Component, req: EditRequest, ctx: BuildCont
     st.touched.add(primary);
     if (changes.attendees !== undefined) {
       const { emails, names } = normalizeAttendees(changes.attendees);
-      gate = decideNewAttendees(ctx.cfg, emails);
+      gate = decideNewAttendeesFor(ctx.gate, emails);
       for (const t of attendeeTargets) {
         st.replaced.set(t, writeNewParticipants(t, gate, names, ctx.cfg.mail?.address ?? null));
         st.touched.add(t);
@@ -758,7 +762,7 @@ export function editEvent(root: ICAL.Component, req: EditRequest, ctx: BuildCont
     stamp(master, ctx.nowMs, true);
   } else {
     const { organizers } = collectParticipants(root);
-    const g = decideRespond(ctx.cfg, organizers);
+    const g = decideRespondFor(ctx.gate, organizers);
     if (g.decision === 'refused') throw new BridgeError('gate_refused', { reason: g.reason });
     if (g.decision === 'none') throw new BridgeError('not_found', { reason: 'not_invited' });
     gate = g;

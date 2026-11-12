@@ -221,6 +221,30 @@ export interface CallContext<Cap extends string> {
   claimOnce(purpose: 'sent-append', key: string): Promise<boolean>;
 }
 
+/** src/core/policy.ts (pure). Folds four levels only, in this order: global, the legacy safety layer, each effective tag
+ *  (sorted, de-duplicated), the account. There is no binding-level policy: a binding supplies its tags (which may replace
+ *  the account's), never a policy. `tag.policy` is null for a tag missing from the vocabulary, which forces read-only.
+ *  Legacy-layer caps belong to the global scope. Each level is re-checked (`sanitizeLevel`): anything malformed fails
+ *  closed (readOnly, allowlist emptied with `invalid`, cap 0). The result is frozen. */
+export interface EffectivePolicy {
+  readonly readOnly: boolean;
+  readonly draftOnly: boolean;
+  readonly allowlist: { readonly set: ReadonlySet<string>; readonly invalid: boolean };
+  readonly caps: readonly { readonly scope: 'global' | `tag:${Tag}` | `account:${AccountId}`;
+                            readonly action: QuotaAction; readonly limit: number }[];
+}
+export function resolvePolicy(global: PolicySpec, legacy: PolicySpec | null,
+  tags: readonly { tag: Tag; policy: PolicySpec | null }[], account: { id: AccountId; policy: PolicySpec }): EffectivePolicy;
+export function capFor(policy: EffectivePolicy, action: QuotaAction): number | null;   // minimum limit over every scope
+/** null when the model is invalid or the account or binding is missing. */
+export function policyForBinding(model: GatewayConfig, account: AccountId, category: CategoryId): EffectivePolicy | null;
+
+/** What the gate (src/core/gate.ts) reads: the `EffectivePolicy` itself. The Config-based gate functions are thin
+ *  adapters over the policy-based ones until the category phase. Reason precedence for recipients: invalid allowlist,
+ *  then draft-only, then not allowlisted. With draft-only set, an invitation response is refused with `draft_only`
+ *  whenever an organizer other than self remains. */
+export type GatePolicy = Pick<EffectivePolicy, 'draftOnly' | 'allowlist'>;
+
 export interface QuotaCharge { readonly action: QuotaAction; readonly n: number }
 export type QuotaOutcome = { readonly ok: true } | { readonly ok: false; readonly action: QuotaAction; readonly limit: number };
 export type OutboundDecision =
@@ -356,7 +380,10 @@ connector code: `QUOTA_ACTIONS` (every action name), `ID_LETTERS`, the cache-key
 (`^(?:dav:caldav|dav:carddav|mail:folders|caps:[a-z0-9:-]{1,80}|c:[a-z][a-z0-9-]{1,30}:[a-z0-9-]{1,31}:[a-z0-9:_-]{1,64})$`)
 and `LEASE_KINDS` (`imap`, `smtp`, and `imap@<account>`, `smtp@<account>`). A registry test asserts that the arrays equal
 what the modules declare, so adding a quota action without updating `state-keys.ts` fails CI; the new key must ship in
-the DO one deploy before its first caller (D§13.4).
+the DO one deploy before its first caller (D§13.4). The module is pure and is imported by both the real object and the
+test fake. Its validators reject the suffixed quota-key forms (`@g`, `@t:`, `@a:`) and the suffixed lease kinds for the
+literal account `icloud`: a suffixed key would split today's counter, and a suffixed lease kind would double the
+connection pool.
 
 `registry.test.ts` also asserts: category ids are unique; id letters are unique across categories; every tool name is
 unique and in `snake_case` starting with the category id (`mail_`, `calendar_`, …) except the two core tools; every
@@ -1149,12 +1176,14 @@ Codes are today's `ErrorCode` set (`src/core/errors.ts:3-5`); none is added. Rea
 | `upstream_unavailable` | `deadline`, `connector_output_invalid`, `redirect_rejected`, `forbidden`, `malformed`, `upstream_status`, `unexpected_status`, `connect_failed` | core, conn | retry later; other sources are unaffected |
 | `upstream_auth_failed` | `linked_auth` (OAuth); none (password) | core, conn (401) | tell the owner to re-link or renew the password |
 | `circuit_open` | — | core | tell the owner (reset on the owner page) |
-| `disabled` | `read_only`, `op_disabled`, `insufficient_scope`, `account_not_linked` | core | not possible for this account; tell the owner |
+| `disabled` | `read_only` (also raised at the P2 binding-policy accessor on write and send paths), `op_disabled`, `insufficient_scope`, `account_not_linked` | core | not possible for this account; tell the owner |
 | `outcome_unknown` | — (hint names what to check) | core (send, IMAP writes), conn (a write sent, response lost) | check the current state before any retry |
 | `in_progress` | — | core (idempotency) | retry with the same key shortly |
-| `internal` | `route_refused`, `host_refused`, `gate_missing`, `inspector_refused`, `snapshot_missing`, `backup_missing`, `read_session`, `session_closed`, `secret_slot`, `cache_refused`, `backup_failed`, `state_unavailable`, `state_method_missing` | core | report the `correlationId`; do not retry blindly |
+| `internal` | `route_refused`, `host_refused`, `gate_missing`, `inspector_refused`, `snapshot_missing`, `backup_missing`, `read_session`, `session_closed`, `secret_slot`, `cache_refused`, `backup_failed`, `state_unavailable`, `state_method_missing`, `policy_unavailable` (the effective policy cannot be computed on a write or send path; nothing is sent, saved or written) | core | report the `correlationId`; do not retry blindly |
 
-`RecipientGate` (`src/core/gate.ts:7-9`) gains the draft reason `draft_only`; `AttendeeGate` is unchanged.
+`RecipientGate` (`src/core/gate.ts:7-9`) gains the draft reason `draft_only`; `AttendeeGate` is unchanged. Reason
+precedence for recipients: invalid allowlist, then `draft_only`, then not allowlisted. With draft-only set, an
+invitation response is refused with `gate_refused{reason:'draft_only'}` whenever an organizer other than self remains.
 
 **Binding status** (per category in `accounts_list`; the account's `status` is the worst over its visible bindings, in
 this order): `config_problem` › `circuit_open` › `relink_required` › `not_linked` › `insufficient_scope` › `ok`.
@@ -1256,6 +1285,17 @@ export function deriveClientId(tool: string, account: AccountId, key: string | n
  *  and rethrows every other error unchanged. */
 export async function stateCall<M extends keyof BridgeStateApi>(stub: BridgeStateApi, m: M,
   ...args: Parameters<BridgeStateApi[M]>): Promise<Awaited<ReturnType<BridgeStateApi[M]>>>;
+/** src/state/state-keys.ts (pure; imported by the real object and by the test fake). Global → `<action>@g`, tag →
+ *  `<action>@t:<tag>`, account → `<action>@a:<account>`, except the legacy account `icloud`, which keeps the bare
+ *  `<action>` key (D§8.4). */
+export function quotaKeyFor(scope: 'global' | `tag:${Tag}` | `account:${AccountId}`, action: QuotaAction): string;
+/** Multi-scope quota method of the state API (frozen once shipped; ships in D2 with no caller). 1 to 32 items with
+ *  distinct daily keys; a null limit counts without capping; all rows are read first and nothing is written if any
+ *  capped item would exceed its limit. Shares rows with the single-key methods. */
+export type ConsumeQuotasResult =
+  | { readonly allowed: true; readonly used: number[] }
+  | { readonly allowed: false; readonly index: number; readonly used: number[]; readonly limit: number };
+// BridgeStateApi: consumeQuotas(items: readonly { key: string; amount: number; limit: number | null }[]): Promise<ConsumeQuotasResult>;
 /** The storage key for one account and concern: today's bare keys for 'icloud' (D§13.5), suffixed keys otherwise. */
 export function storageKeyFor(account: AccountId, c: { quota: QuotaAction } | { lease: 'imap' | 'smtp' } | { cache: string }
   | { logins: true } | { idem: { tool: string; key: string } }): string;
@@ -1270,8 +1310,8 @@ export function mergePages<T>(pages: Readonly<Record<string, ConnectorPage<T>>>,
 
 | Concern | `icloud` | any other account |
 |---|---|---|
-| quota | `<action>` (`send`, `drafts`, …) | `<action>@a:<account>` (plus `@g`, `@t:<tag>` scopes, D§8.4) |
-| lease | `imap`, `smtp` | `imap@<account>`, `smtp@<account>` |
+| quota | `<action>` (`send`, `drafts`, …); the validators reject its suffixed forms | `<action>@a:<account>` (plus `@g`, `@t:<tag>` scopes, D§8.4) |
+| lease | `imap`, `smtp`; the validators reject `imap@icloud` and `smtp@icloud` | `imap@<account>`, `smtp@<account>` |
 | IMAP logins | `imap-logins` | `imap-logins@a:<account>` |
 | connector cache | `mail:folders`, `dav:caldav`, `dav:carddav` for those keys | `c:<account>:<connector>:<key>` |
 | idempotency | `tool:key` | `tool:account:key` |

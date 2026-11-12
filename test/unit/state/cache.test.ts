@@ -47,3 +47,28 @@ describeBoth('cache', (make) => {
     expect(await state.cacheGet('dav:caldav')).toBeNull();
   });
 });
+
+// D2 (GATEWAY-CONTRACTS C§2.4): the capability-probe and per-account connector-cache prefixes are accepted.
+describeBoth('cache: widened keys (D2)', (make) => {
+  it('stores caps: and c:<account>:<connector>: keys separately from today\'s keys', async () => {
+    const { state } = await make();
+    await state.cachePut('caps:m365:mail', 'p', 60);
+    await state.cachePut('c:m365:graph-mail:folders', 'f', 60);
+    await state.cachePut('mail:folders', 'today', 60);
+    expect(await state.cacheGet('caps:m365:mail')).toBe('p');
+    expect(await state.cacheGet('c:m365:graph-mail:folders')).toBe('f');
+    expect(await state.cacheGet('mail:folders')).toBe('today');
+    await state.cacheDelete('c:m365:graph-mail:folders');
+    expect(await state.cacheGet('c:m365:graph-mail:folders')).toBeNull();
+    expect(await state.cacheGet('caps:m365:mail')).toBe('p');
+  });
+
+  it('refuses keys outside the pattern', async () => {
+    const { state } = await make();
+    for (const k of ['caps:', 'caps:A', `caps:${'a'.repeat(81)}`, 'c:m365:x:', 'c:x:y:z', 'c:m365:graph-mail:K', 'dav:other']) {
+      await expectInvalid(state.cachePut(k as CacheKey, 'v', 60));
+      await expectInvalid(state.cacheGet(k as CacheKey));
+      await expectInvalid(state.cacheDelete(k as CacheKey));
+    }
+  });
+});
