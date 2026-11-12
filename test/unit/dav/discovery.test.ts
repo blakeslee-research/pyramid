@@ -1,9 +1,10 @@
 // Principal/home discovery and its DO cache (DESIGN §6.11, §9.4, C-10, C-11): iCloud-shaped fixtures, hostile servers,
 // cache validation and poisoning between the two DAV services, withHome's single rediscovery.
 import { describe, expect, it } from 'vitest';
-import { credentialFingerprint } from '../../../src/core/credentials';
+import { secretFingerprint } from '../../../src/core/secrets';
 import { BridgeError } from '../../../src/core/errors';
 import { DavClient } from '../../../src/dav/client';
+import { davCircuitPort, LEGACY_ACCOUNT } from '../../../src/gateway/account-state';
 import { discoverHome, DISCOVERY_BODIES, invalidateHome, withHome, type DavHome } from '../../../src/dav/discovery';
 import { FakeDav } from '../../fakes/fake-dav';
 import { createTestDeps, TEST_PASSWORD, type TestDeps } from '../../fakes/test-deps';
@@ -27,7 +28,7 @@ const CARD_HOME: DavHome = {
 };
 
 function client(t: TestDeps, service: 'caldav' | 'carddav'): DavClient {
-  return new DavClient({ egress: t.egress, service, state: t.deps.state, fingerprint: () => credentialFingerprint(t.env), log: t.log, sctx: t.sctx });
+  return new DavClient({ egress: t.egress, service, circuit: davCircuitPort(t.deps.state, LEGACY_ACCOUNT, () => secretFingerprint(t.env, 'APPLE_APP_PASSWORD')), log: t.log, sctx: t.sctx });
 }
 
 /** A FakeDav that serves only the fixture bodies (iCloud's real discovery shape). */
@@ -179,7 +180,7 @@ describe('discoverHome against hostile servers (nothing is cached)', () => {
     dav.authFailure = true;
     const t = createTestDeps({ dav });
     expect(await failure(discoverHome(client(t, 'caldav'), 'caldav', t.state))).toBe('upstream_auth_failed');
-    expect(t.state.calls.some((c) => c.method === 'noteAppleAuth' && c.args[1] === 'failed')).toBe(true);
+    expect(t.state.calls.some((c) => c.method === 'noteAuthFor' && c.args[0] === 'icloud' && c.args[1] === 'failed')).toBe(true);
   });
 });
 

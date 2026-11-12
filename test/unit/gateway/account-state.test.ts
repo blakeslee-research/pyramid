@@ -4,7 +4,7 @@
 // planned one-for-one switch to the per-account methods under the `icloud` alias. Another account gets suffixed keys
 // and its own breaker, lease pool and login quota. A missing Durable Object method stays internal{state_method_missing}.
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { credentialFingerprint } from '../../../src/core/credentials';
+import { secretFingerprint } from '../../../src/core/secrets';
 import { BridgeError } from '../../../src/core/errors';
 import { LIMITS } from '../../../src/core/limits';
 import type { BridgeStateApi, CardIndexEntry } from '../../../src/core/state';
@@ -82,13 +82,32 @@ describe('keys: icloud keeps today\'s bare keys, another account gets suffixed o
     expect([leaseKindFor('icloud', 'imap'), leaseKindFor('icloud', 'smtp')]).toEqual([...LEGACY_LEASE_KINDS]);
   });
 
-  it('the literals today\'s code passes are exactly these (src/mail/session.ts, src/protocols/dav/discovery.ts)', () => {
-    const session = Object.values(import.meta.glob('/src/mail/session.ts', { query: '?raw', import: 'default', eager: true }))[0]!;
+  it('the literals the session code passes are exactly these (src/gateway/sessions/imap.ts, src/gateway/send.ts, src/mail/session.ts, src/protocols/dav/discovery.ts)', () => {
+    const imap = Object.values(import.meta.glob('/src/gateway/sessions/imap.ts', { query: '?raw', import: 'default', eager: true }))[0]! as string;
+    const send = Object.values(import.meta.glob('/src/gateway/send.ts', { query: '?raw', import: 'default', eager: true }))[0]! as string;
+    const wrapper = Object.values(import.meta.glob('/src/mail/session.ts', { query: '?raw', import: 'default', eager: true }))[0]! as string;
     const discovery = Object.values(import.meta.glob('/src/protocols/dav/discovery.ts', { query: '?raw', import: 'default', eager: true }))[0]!;
-    expect(session).toContain(`consumeQuota('${loginQuotaKeyFor('icloud')}', 1, LIMITS.imapLoginsPerMinute, 'minute')`);
-    expect(session).toContain(`acquireLease(deps, sctx, '${leaseKindFor('icloud', 'imap')}', deps.cfg.imapMaxConnections)`);
-    expect(session).toContain(`acquireLease(deps, sctx, '${leaseKindFor('icloud', 'smtp')}', 1)`);
-    for (const m of ['cacheGet', 'cachePut', 'cacheDelete']) expect(session).toContain(`deps.state.${m}('${cacheKeyFor('icloud', 'mail:folders')}'`);
+    // The icloud keys the helpers produce are today's bare keys.
+    expect([leaseKindFor('icloud', 'imap'), leaseKindFor('icloud', 'smtp'), loginQuotaKeyFor('icloud'), cacheKeyFor('icloud', 'mail:folders')])
+      .toEqual(['imap', 'smtp', 'imap-logins', 'mail:folders']);
+    // The sessions reach those keys only through the per-account helpers, with today's arguments.
+    expect(imap).toContain('consumeLoginFor(deps.state, account.id, LIMITS.imapLoginsPerMinute)');
+    expect(imap).toContain("acquireLease(deps, sctx, account, 'imap', account.maxLeases)");
+    expect(imap).toContain("releaseLease(deps, sctx, account, 'imap', holder)");
+    expect(imap).toContain('acquireLeaseFor(deps.state, account.id, svc, holder, LIMITS.imapLeaseTtlMs, max)');
+    expect(imap).toContain('releaseLeaseFor(deps.state, account.id, svc, holder)');
+    expect(imap).toContain(`const FOLDER_CACHE_KEY = '${cacheKeyFor('icloud', 'mail:folders')}';`);
+    expect(imap).toContain('cacheGetFor(deps.state, account.id, FOLDER_CACHE_KEY)');
+    expect(imap).toContain('cachePutFor(deps.state, account.id, FOLDER_CACHE_KEY, value, FOLDER_CACHE_TTL_SEC)');
+    expect(imap).toContain('cacheDeleteFor(deps.state, account.id, FOLDER_CACHE_KEY)');
+    expect(send).toContain("acquireLease(deps, sctx, account, 'smtp', 1)");
+    expect(send).toContain("releaseLease(deps, sctx, account, 'smtp', holder)");
+    // No session module calls the Durable Object directly (every call goes through src/gateway/account-state.ts).
+    for (const src of [imap, send, wrapper]) expect(src).not.toMatch(/\bstate\s*\.\s*(?:checkCircuit|noteAppleAuth|consumeQuota|acquireLease|releaseLease|cache(?:Get|Put|Delete))\b/);
+    // The wrapper runs them for the icloud account, whose lease limit is today's IMAP_MAX_CONNECTIONS.
+    expect(wrapper.match(/icloudSessionAccount\(deps\.cfg\)/g)).toHaveLength(2);
+    expect(icloudSessionAccount(testConfig())!.id).toBe(LEGACY_ACCOUNT);
+    expect(icloudSessionAccount(testConfig())!.maxLeases).toBe(testConfig().imapMaxConnections);
     expect(discovery).toContain(`caldav: '${cacheKeyFor('icloud', 'dav:caldav')}', carddav: '${cacheKeyFor('icloud', 'dav:carddav')}'`);
   });
 
@@ -113,10 +132,12 @@ describe('call equivalence with today\'s code for icloud (only the planned per-a
     const h = await harness([[...imapLogin(), ...logout('a2')]], { cachedFolders: false });
     await withImapSession(h.deps, h.sctx, 'read', async () => 1);
     h.connector.assertDone();
-    const today = calls(h.state);
-    expect(today.map((l) => l.split(' ')[0])).toEqual(['checkCircuit', 'consumeQuota', 'acquireLease', 'noteAppleAuth', 'releaseLease']);
+    const now = calls(h.state);
+    // P4b (WC): the session itself now makes the per-account calls; nothing of today's names is left to translate.
+    expect(now.map((l) => l.split(' ')[0])).toEqual(['checkCircuitFor', 'consumeQuota', 'acquireLease', 'noteAuthFor', 'releaseLease']);
+    expect(planned(now)).toEqual(now);
 
-    const fp = await credentialFingerprint(h.env);
+    const fp = await secretFingerprint(h.env, 'APPLE_APP_PASSWORD');
     const acct = icloudSessionAccount(h.cfg)!;
     const s = new FakeState();
     const c = ctx(s, acct.id);
@@ -125,7 +146,7 @@ describe('call equivalence with today\'s code for icloud (only the planned per-a
     expect((await acquireLeaseFor(s, acct.id, 'imap', 'cid-x.holder', LIMITS.imapLeaseTtlMs, acct.maxLeases)).granted).toBe(true);
     await noteAuthOutcome(c, 'imap', 'ok', fp);
     await releaseLeaseFor(s, acct.id, 'imap', 'cid-x.holder');
-    expect(calls(s)).toEqual(planned(today));
+    expect(calls(s)).toEqual(now);
   });
 
   it('SMTP submission: circuit, the smtp lease (max 1), auth signal, release', async () => {
@@ -135,17 +156,18 @@ describe('call equivalence with today\'s code for icloud (only the planned per-a
     const h = await harness([smtpSend(m.bytes, [FRIEND])], { clock, cachedFolders: false });
     await submitSmtp(h.deps, h.sctx, { from: OWNER, recipients: [FRIEND], message: m.bytes, messageIdHeader: FIXED_MESSAGE_ID });
     h.connector.assertDone();
-    const today = calls(h.state);
-    expect(today.map((l) => l.split(' ')[0])).toEqual(['checkCircuit', 'acquireLease', 'noteAppleAuth', 'releaseLease']);
+    const now = calls(h.state);
+    expect(now.map((l) => l.split(' ')[0])).toEqual(['checkCircuitFor', 'acquireLease', 'noteAuthFor', 'releaseLease']);
+    expect(planned(now)).toEqual(now);
 
-    const fp = await credentialFingerprint(h.env);
+    const fp = await secretFingerprint(h.env, 'APPLE_APP_PASSWORD');
     const s = new FakeState();
     const c = ctx(s);
     await requireCircuitClosed(c, 'smtp', fp);
     await acquireLeaseFor(s, 'icloud', 'smtp', 'cid-x.holder', LIMITS.imapLeaseTtlMs, 1);
     await noteAuthOutcome(c, 'smtp', 'ok', fp);
     await releaseLeaseFor(s, 'icloud', 'smtp', 'cid-x.holder');
-    expect(calls(s)).toEqual(planned(today));
+    expect(calls(s)).toEqual(now);
   });
 
   it('the folder cache: cacheGet / cachePut / cacheDelete of mail:folders', async () => {
@@ -156,21 +178,29 @@ describe('call equivalence with today\'s code for icloud (only the planned per-a
     expect(calls(s)).toEqual(['cachePut ["mail:folders","[]",600]', 'cacheGet ["mail:folders"]', 'cacheDelete ["mail:folders"]']);
   });
 
-  it.each([['caldav', 207, 'ok'], ['carddav', 401, 'failed']] as const)('DAV (%s, %s): the port makes the circuit calls DavClient makes today', async (service, _status, outcome) => {
+  it.each([['caldav', 207, 'ok'], ['carddav', 401, 'failed']] as const)('DAV (%s, %s): the client, through the port, makes today\'s circuit calls under the planned switch', async (service, _status, outcome) => {
     const dav = FakeDav.icloud({ user: 'owner@example.com', password: TEST_PASSWORD });
     dav.authFailure = outcome === 'failed';
     const t = createTestDeps({ dav });
-    const client = new DavClient({ egress: t.egress, service, state: t.deps.state, fingerprint: () => credentialFingerprint(t.env), log: t.log, sctx: t.sctx });
+    const client = new DavClient({ egress: t.egress, service, circuit: davCircuitPort(t.deps.state, LEGACY_ACCOUNT, () => secretFingerprint(t.env, 'APPLE_APP_PASSWORD')), log: t.log, sctx: t.sctx });
     const url = service === 'caldav' ? 'https://caldav.icloud.com/' : 'https://contacts.icloud.com/';
     await client.propfind(url, 0, '<d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>').catch(() => undefined);
-    const today = calls(t.state);
-    expect(today.map((l) => l.split(' ')[0])).toEqual(['checkCircuit', 'noteAppleAuth']);
+    const now = calls(t.state);
+    // Today's DavClient (D3) called exactly these, with today's fingerprint, and nothing else.
+    const fp = await secretFingerprint(t.env, 'APPLE_APP_PASSWORD');
+    const today = [`checkCircuit ${JSON.stringify([fp])}`, `noteAppleAuth ${JSON.stringify([service, outcome, fp])}`];
+    expect(now).toEqual(planned(today));
 
+    // And they are exactly what the helpers produce for icloud.
     const s = new FakeState();
-    const port = davCircuitPort(s, 'icloud', () => credentialFingerprint(t.env));
-    const fp = await port.check();
+    const port = davCircuitPort(s, 'icloud', () => secretFingerprint(t.env, 'APPLE_APP_PASSWORD'));
+    expect(await port.check()).toBe(fp);
     await port.note(outcome, fp);
-    expect(calls(s)).toEqual(planned(today));
+    expect(calls(s)).toEqual(now);
+    const raw = new FakeState();
+    await checkCircuitFor(raw, 'icloud', fp);
+    await noteAuthFor(raw, 'icloud', outcome, fp);
+    expect(calls(raw)).toEqual(now);
   });
 
   it('the breaker is today\'s: three failures through the helpers open what checkCircuit sees, and the reverse', async () => {

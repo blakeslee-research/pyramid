@@ -1,5 +1,5 @@
 // Minimal IMAP client over the injected ByteTransport (DESIGN §9.1). Strictly sequential: one command at a time.
-// The session layer (src/mail/session.ts) opens the transport, runs greeting() → login() → work → logout() → close(),
+// The session layer (src/gateway/sessions/imap.ts) opens the transport, runs greeting() → login() → work → logout() → close(),
 // and turns login() outcomes into circuit-breaker signals (see isImapAuthFailure).
 //
 // Safety properties (SEC-21, SEC-25, §9.1, §9.9):
@@ -11,7 +11,12 @@
 //  - credentials are written to the transport only (SASL PLAIN, base64) and never logged or placed in an error;
 //  - every read has a deadline and size caps; any protocol or I/O failure leaves the client unusable ("broken");
 //  - a failure after a state-changing command was completely sent → outcome_unknown (writes are never retried here);
-//  - a UIDVALIDITY that differs from the selected mailbox's → stale_id (reads) / outcome_unknown (writes).
+//  - a UIDVALIDITY that differs from the selected mailbox's → stale_id (reads) / outcome_unknown (writes);
+//  - session kind (SEC-100, GATEWAY-P4b plan §4(c)): every client is created for a 'read' or a 'write' session (a
+//    required option). In a read session every state-changing command (anything `exec` runs with `write: true`: STORE,
+//    COPY, MOVE, the uid expunge, APPEND) and SELECT are refused with internal{read_session} before anything is
+//    rendered or written; EXAMINE, SEARCH, FETCH, STATUS, LIST and CAPABILITY are unaffected. A write session behaves
+//    exactly as before.
 import { BridgeError } from '../../core/errors';
 import { LIMITS } from '../../core/limits';
 import type { Logger } from '../../core/log';
@@ -32,7 +37,12 @@ import { decode as utf7Decode, encode as utf7Encode } from './utf7';
 export type { AppendFlag, SearchCriteria, StoreFlag } from './commands';
 export type { FolderEntry } from './folders';
 
+/** What a session may do: 'read' never sends a state-changing command or SELECT (SEC-100). */
+export type ImapClientKind = 'read' | 'write';
+
 export interface ImapClientOptions {
+  /** Required: the session kind, fixed for the client's lifetime. */
+  kind: ImapClientKind;
   /** Deadline of each command, from its start (LIMITS.imapCommandMs). */
   commandTimeoutMs: number;
   /** Largest literal accepted from the server (LIMITS.imapMaxLiteralBytes); also the largest APPEND. */
@@ -134,6 +144,7 @@ interface ExecOptions {
 interface CommandCtx { bytes: number; malformed: number; malformedSearch: boolean; uidValidityChanged: boolean }
 
 const internal = (): BridgeError => new BridgeError('internal');
+const readSession = (): BridgeError => new BridgeError('internal', { reason: 'read_session' });
 const malformedFetch = (): BridgeError => new BridgeError('upstream_unavailable', { reason: 'malformed_fetch' });
 
 function utf8Length(s: string): number {
@@ -304,6 +315,8 @@ export class ImapClient {
   private readonly reader: StreamReader;
   private readonly writer: StreamWriter;
   private readonly o: ImapClientOptions;
+  /** The session kind (constructor option), fixed for the client's lifetime. */
+  readonly kind: ImapClientKind;
   private caps = new Set<string>();
   private capsKnown = false;
   private phase: Phase = 'new';
@@ -317,9 +330,12 @@ export class ImapClient {
     const positive = (n: unknown): boolean => typeof n === 'number' && Number.isFinite(n) && n > 0;
     const posInt = (n: unknown): boolean => typeof n === 'number' && Number.isInteger(n) && n > 0;
     if (typeof o !== 'object' || o === null || !positive(o.commandTimeoutMs) || !posInt(o.maxLiteralBytes)
-      || !posInt(o.searchMaxLineBytes) || (o.maxCommandBytes !== undefined && !posInt(o.maxCommandBytes))) {
+      || !posInt(o.searchMaxLineBytes) || (o.maxCommandBytes !== undefined && !posInt(o.maxCommandBytes))
+      || (o.kind !== 'read' && o.kind !== 'write')) {
       throw internal();
     }
+    this.kind = o.kind;
+    Object.defineProperty(this, 'kind', { value: o.kind, writable: false, configurable: false, enumerable: true });   // frozen
     this.o = { ...o };
     this.reader = new StreamReader(t.readable, { maxLineBytes: LIMITS.imapMaxLineBytes });
     this.writer = new StreamWriter(t.writable);
@@ -512,6 +528,7 @@ export class ImapClient {
 
   /** SELECT, for writes (the only mode that permits storeFlags/move). `expectUidValidity` that differs → stale_id. */
   async select(mailbox: string, o: { expectUidValidity?: number } = {}): Promise<SelectedMailbox> {
+    this.requireWriteSession();   // a read session never SELECTs (nothing is sent)
     return this.open(mailbox, 'select', o.expectUidValidity);
   }
 
@@ -683,8 +700,14 @@ export class ImapClient {
     return this.sel.info;
   }
 
+  /** SEC-100: a read session refuses every state-changing command and SELECT, before anything is sent. */
+  private requireWriteSession(): void {
+    if (this.kind !== 'write') throw readSession();
+  }
+
   /** EXAMINE is never trusted to be read-only, so it never permits a write either: writes need SELECT. */
   private requireWritable(): void {
+    this.requireWriteSession();
     if (this.requireSelected().mode !== 'select') throw internal();
   }
 
@@ -769,6 +792,7 @@ export class ImapClient {
 
   /** Sends one tagged command (waiting for '+' before each synchronizing literal) and returns its completion. */
   private async exec(command: Command, o: ExecOptions = {}): Promise<ImapResponse> {
+    if (o.write === true) this.requireWriteSession();   // the single write chokepoint: refused before any I/O
     this.assertReady();
     const tag = `a${this.tagSeq + 1}`;
     const segments = renderCommand(tag, command, (n) => this.nonSync(n));   // invalid input fails before any I/O
@@ -870,7 +894,7 @@ export class ImapClient {
     if (r.kind !== 'OK') throw this.rejected(r, 'select');
     const uidValidity = got.uidValidity ?? (r.code?.name === 'UIDVALIDITY' ? tokenUint32(r.code.args[0]) : null);
     if (got.conflict || uidValidity === null) throw new BridgeError('upstream_unavailable', { reason: 'uidvalidity_missing' });
-    const info: SelectedMailbox = { name: isInbox(mailbox) ? 'INBOX' : mailbox, mode, uidValidity, exists: got.exists };
+    const info: SelectedMailbox = Object.freeze({ name: isInbox(mailbox) ? 'INBOX' : mailbox, mode, uidValidity, exists: got.exists });   // frozen: callers hold the very record the client consults
     this.sel = { info, stale: false };
     if (expectUidValidity !== undefined && expectUidValidity !== uidValidity) {
       this.sel.stale = true;

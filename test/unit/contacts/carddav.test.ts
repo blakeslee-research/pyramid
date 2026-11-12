@@ -1,9 +1,10 @@
 // CardDAV requests (DESIGN §9.4 "Address book"): listing, adaptive multiget, conditional writes, href validation.
 import { describe, expect, it } from 'vitest';
-import { credentialFingerprint } from '../../../src/core/credentials';
+import { secretFingerprint } from '../../../src/core/secrets';
 import { BridgeError } from '../../../src/core/errors';
 import { CardDav, LISTING_BODY, multigetBody, type MultigetBatch } from '../../../src/contacts/carddav';
 import { DavClient } from '../../../src/dav/client';
+import { davCircuitPort, LEGACY_ACCOUNT } from '../../../src/gateway/account-state';
 import { discoverHome } from '../../../src/dav/discovery';
 import { FakeDav } from '../../fakes/fake-dav';
 import { createTestDeps, TEST_PASSWORD, type TestDeps } from '../../fakes/test-deps';
@@ -14,7 +15,7 @@ const BOOK = '/123/carddavhome/card/';
 
 function setup(dav: FakeDav = FakeDav.icloud({ user: 'owner@example.com', password: TEST_PASSWORD })): { dav: FakeDav; t: TestDeps; cd: CardDav } {
   const t = createTestDeps({ dav });
-  const client = new DavClient({ egress: t.egress, service: 'carddav', state: t.deps.state, fingerprint: () => credentialFingerprint(t.env), log: t.log, sctx: t.sctx });
+  const client = new DavClient({ egress: t.egress, service: 'carddav', circuit: davCircuitPort(t.deps.state, LEGACY_ACCOUNT, () => secretFingerprint(t.env, 'APPLE_APP_PASSWORD')), log: t.log, sctx: t.sctx });
   const cd = new CardDav(client, () => discoverHome(client, 'carddav', t.deps.state), t.log);
   return { dav, t, cd };
 }

@@ -151,7 +151,7 @@ beforeAll(() => {
 | Field | What it is |
 |---|---|
 | `egress` | an `Egress`: `openTcp('imap' \| 'smtp', timeoutMs)` → `ByteTransport` (implicit TLS / plain-then-`startTls()`), `davFetch(req)`; `egress.calls` records every call |
-| `credentials` | `{ imap: {user,password}, smtp: {user,password} }` — what `appleCredentials()` returns for the test Config (`owner@icloud.com` / test password) |
+| `credentials` | `{ imap: {user,password}, smtp: {user,password} }` — the IMAP user (`cfg.mail.imapUser`), the SMTP user (`cfg.mail.smtpUser`) and the app password from the secrets broker, for the test Config (`owner@icloud.com` / test password) |
 | `deps` (`AppDeps`), `sctx` (`ServiceContext`, 60 s budget), `scope`, `cfg`, `env`, `log`/`logs`, `state` (`FakeState`) | pass `ctx.deps, ctx.sctx` to `createMailService`, `createCalendarService`, `createContactsService`; `cfg.allowlist` = owner + friend, all seven families on, `OWNER_TIMEZONE` overridable via `env` |
 | `davClient(service)` | `new DavClient({ egress, service, state, fingerprint, log, sctx })` for `'caldav'` / `'carddav'` |
 | `endpoints` | the parsed `endpoints.json` (ports, outbox directory, seeded paths) |

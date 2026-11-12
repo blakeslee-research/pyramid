@@ -1,12 +1,11 @@
 // src/gateway/accounts.ts and src/gateway/contract.ts (GATEWAY-P4b plan §3). The icloud session account is derived from
-// today's parsed Config exactly as today's mail code derives the logins (src/core/credentials.ts appleCredentials), names
+// today's parsed Config exactly as today's mail code derives the logins (cfg.mail.imapUser and cfg.mail.smtpUser), names
 // its secret without holding it, and carries no secret value anywhere. contract.ts is types only.
 import { describe, expect, it } from 'vitest';
-import { appleCredentials } from '../../../src/core/credentials';
 import type { Env } from '../../../src/core/env';
 import * as contract from '../../../src/gateway/contract';
 import { icloudSessionAccount, type SessionAccount } from '../../../src/gateway/accounts';
-import { TEST_PASSWORD, testConfig, testEnv } from '../../fakes/test-deps';
+import { TEST_PASSWORD, testConfig } from '../../fakes/test-deps';
 import { importsOf, stripSource } from '../../security/scan-lib';
 
 const OTHER_PASSWORD = 'zz-distinct-app-password-91';
@@ -31,28 +30,32 @@ function account(env: Partial<Env> = {}): SessionAccount {
 
 describe('icloudSessionAccount(cfg)', () => {
   it('is the icloud account with today\'s logins, the secret NAME, the lease limit, overrides and writability', () => {
-    const env = testEnv();
     const cfg = testConfig();
     const a = account();
     expect(a).toEqual({
       id: 'icloud', address: 'owner@icloud.com',
-      imapUser: appleCredentials(env, cfg, 'imap').user, smtpUser: appleCredentials(env, cfg, 'smtp').user,
+      imapUser: cfg.mail!.imapUser, smtpUser: cfg.mail!.smtpUser,
       secret: 'APPLE_APP_PASSWORD', maxLeases: cfg.imapMaxConnections, overrides: cfg.mailboxOverrides, writable: true,
     });
     expect(a.maxLeases).toBe(2);
     expect(Object.isFrozen(a)).toBe(true);
   });
 
-  it('IMAP logs in as IMAP_USERNAME when set, SMTP always as MAIL_ADDRESS (as appleCredentials derives them)', () => {
+  it('IMAP logs in as IMAP_USERNAME when set, SMTP always as MAIL_ADDRESS (the per-protocol users in the parsed config)', () => {
     for (const IMAP_USERNAME of ['owner.login', 'Other@Example.com']) {
-      const env = testEnv({ IMAP_USERNAME });
       const cfg = testConfig({ IMAP_USERNAME });
       const a = account({ IMAP_USERNAME });
-      expect(a.imapUser).toBe(appleCredentials(env, cfg, 'imap').user);
-      expect(a.smtpUser).toBe(appleCredentials(env, cfg, 'smtp').user);
+      expect(a.imapUser).toBe(cfg.mail!.imapUser);
+      expect(a.smtpUser).toBe(cfg.mail!.smtpUser);
       expect(a.smtpUser).toBe('owner@icloud.com');
       expect(a.imapUser).not.toBe(a.smtpUser);
     }
+    // Pinned literals (moved from the deleted credentials test): the default, the override, and never DAV_USERNAME.
+    expect(account().imapUser).toBe('owner@icloud.com');
+    expect(account({ IMAP_USERNAME: 'owner' }).imapUser).toBe('owner');
+    expect(account({ IMAP_USERNAME: 'owner' }).smtpUser).toBe('owner@icloud.com');
+    expect(account({ DAV_USERNAME: 'dav@example.org' }).imapUser).toBe('owner@icloud.com');
+    expect(account({ DAV_USERNAME: 'dav@example.org' }).smtpUser).toBe('owner@icloud.com');
   });
 
   it('follows IMAP_MAX_CONNECTIONS and MAILBOX_OVERRIDES', () => {
@@ -69,8 +72,12 @@ describe('icloudSessionAccount(cfg)', () => {
     expect(account({ CAP_MAIL_WRITE: 'false', CAP_MAIL_SEND: 'false' }).writable).toBe(false);
   });
 
-  it('is null when mail is not configured (today\'s appleCredentials answers disabled then)', () => {
+  it('is null when mail is not configured (the mail service answers disabled then, as today)', () => {
     expect(icloudSessionAccount(testConfig({ MAIL_ADDRESS: 'not-an-address' }))).toBeNull();
+    // The other mail-config failures the removed credentials module's test listed (each made it answer disabled).
+    expect(icloudSessionAccount(testConfig({ MAIL_ADDRESS: 'bad' }))).toBeNull();
+    expect(icloudSessionAccount(testConfig({ MAIL_ADDRESS: undefined }))).toBeNull();
+    expect(icloudSessionAccount(testConfig({ IMAP_USERNAME: 'a b' }))).toBeNull();
   });
 
   it('carries no secret value: neither the password nor any encoding of it, whatever the password', () => {

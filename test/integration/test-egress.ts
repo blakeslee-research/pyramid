@@ -17,13 +17,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseConfig, type Config } from '../../src/core/config';
 import type { AppDeps, RequestScope, ServiceContext } from '../../src/core/context';
-import { credentialFingerprint, appleCredentials } from '../../src/core/credentials';
 import type { ConnectFn, DavHttpRequest, DavHttpResponse, DavService, Egress, TcpService } from '../../src/core/egress';
 import type { Env } from '../../src/core/env';
 import { BridgeError } from '../../src/core/errors';
 import { createLogger, type Logger } from '../../src/core/log';
 import type { ByteTransport } from '../../src/core/transport';
 import { DavClient } from '../../src/dav/client';
+import { loginPassword, secretFingerprint } from '../../src/core/secrets';
+import { davCircuitPort, LEGACY_ACCOUNT } from '../../src/gateway/account-state';
 import { FakeState } from '../fakes/fake-state';
 import { createNodeConnect, isLoopbackHost, type NodeTransportOptions } from './node-transport';
 
@@ -274,7 +275,7 @@ export interface IntegrationContext {
   sctx: ServiceContext;
   /** AppDeps with the test egress — hand it to `createMailService`, `createCalendarService`, … */
   deps: AppDeps;
-  /** `appleCredentials(env, cfg, svc)`: the same user/password the product would send for IMAP and SMTP. */
+  /** The user/password the product sends for IMAP (`cfg.mail.imapUser`) and SMTP (`cfg.mail.smtpUser`); the password comes from the secrets broker. */
   credentials: { imap: { user: string; password: string }; smtp: { user: string; password: string } };
   /** A DavClient wired to the test egress for the given service. */
   davClient(service: DavService): DavClient;
@@ -299,8 +300,10 @@ export function createIntegrationContext(o: IntegrationContextOptions = {}): Int
   const scope: RequestScope = { correlationId: 'cid-itest-0001', startedAt: Date.now(), clientIp: '160.79.104.10' };
   const sctx: ServiceContext = { correlationId: scope.correlationId, deadlineAt: Date.now() + budgetMs, signal: AbortSignal.timeout(budgetMs), log };
   const deps: AppDeps = { env, cfg, log, state, egress, now: () => Date.now() };
-  const credentials = { imap: appleCredentials(env, cfg, 'imap'), smtp: appleCredentials(env, cfg, 'smtp') };
+  const password = loginPassword(env, 'APPLE_APP_PASSWORD');
+  if (cfg.mail === null || password === null) throw new Error('integration env: mail address or app password missing');
+  const credentials = { imap: { user: cfg.mail.imapUser, password }, smtp: { user: cfg.mail.smtpUser, password } };
   const davClient = (service: DavService): DavClient =>
-    new DavClient({ egress, service, state, fingerprint: () => credentialFingerprint(env), log, sctx });
+    new DavClient({ egress, service, circuit: davCircuitPort(state, LEGACY_ACCOUNT, () => secretFingerprint(env, 'APPLE_APP_PASSWORD')), log, sctx });
   return { endpoints, env, cfg, egress, log, logs: lines, state, scope, sctx, deps, credentials, davClient };
 }

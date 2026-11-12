@@ -1,6 +1,6 @@
 // SMTP submission client (DESIGN §9.2; SEC-26, SEC-31/33 canary).
 import { describe, expect, it } from 'vitest';
-import { appleCredentials } from '../../../src/core/credentials';
+import { loginPassword } from '../../../src/core/secrets';
 import { BridgeError, toToolError } from '../../../src/core/errors';
 import type { ByteTransport } from '../../../src/core/transport';
 import { dotStuff, parseEhlo, SmtpClient } from '../../../src/mail/smtp/client';
@@ -113,7 +113,7 @@ describe('SmtpClient happy path', () => {
     const transport = await td.deps.egress.openTcp('smtp', 5000);
     const c = new SmtpClient(transport, { stepTimeoutMs: 2000, ehloName: td.cfg.hostname, deadlineAt: td.sctx.deadlineAt });
     await c.start();
-    await c.authenticate(appleCredentials(td.env, td.cfg, 'smtp'));
+    await c.authenticate({ user: td.cfg.mail!.smtpUser, password: loginPassword(td.env, 'APPLE_APP_PASSWORD')! });
     await c.send({ from: td.cfg.mail!.address, recipients: ['friend@example.org'] }, MESSAGE);
     await c.quit();
     connector.assertDone();

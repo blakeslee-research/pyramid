@@ -237,7 +237,7 @@ describe('upsert: no look-alike contacts (review D-3)', () => {
 
   it('a failing index sync fails closed (no PUT)', async () => {
     const w = world();
-    w.t.state.failNext('cardIndexGet');
+    w.t.state.failNext('cardIndex2Get');
     await expect(w.svc.upsert({ fields: { fullName: 'Brand New' } })).rejects.toBeInstanceOf(BridgeError);
     expect(w.dav.requestsFor('PUT')).toHaveLength(0);
   });

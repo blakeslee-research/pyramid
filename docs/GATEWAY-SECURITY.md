@@ -212,7 +212,9 @@ allowlist) can only narrow.
 
 **SEC-84. Read-only is structural (P4b, P8).** For a binding that is `readOnly` at any level or lacks the write op:
 no write or send tool runs; its handles expose no write route, no IMAP write session and no send recipe; for OAuth
-accounts it contributes only read scopes to the account's requested set. *Test:* handles, IMAP and link-flow tests.
+accounts it contributes only read scopes to the account's requested set. In P4b a write session, and a send, for an
+account that is not writable is refused (`disabled{read_only}`) before any network or storage call. *Test:* handles,
+IMAP and link-flow tests; `unit/gateway/sessions.test.ts` and `unit/gateway/send.test.ts` (nothing contacted, nothing stored).
 
 **SEC-85. Sends are core-only (P4b).** Mail leaves only through `gateway/send.ts` recipes, carrying bytes the core
 composed in this call, to exactly the gate's recipients. *Test:* `unit/gateway/send.test.ts` (in P4b, the `smtp` recipe's
@@ -263,8 +265,12 @@ state and 5,000 rows. A cursor of another grant or query gives `invalid_input{fi
 `unit/state/cursors.test.ts`, `unit/gateway/cursors.test.ts`.
 
 **SEC-90. Per-account isolation (P4b).** Circuit, leases, login quota, caches, contacts index and health are per
-account. One account's failures never open another's breaker. *Test:* `unit/gateway/sessions.test.ts`,
-`unit/state/*`.
+account. One account's failures never open another's breaker. For the legacy account the per-account methods delegate to
+today's storage under today's keys, and the one stored addition is its health rows. One breaker serves a whole account,
+so storage does not record which DAV service a 401 came from (only the log line does). The DAV client takes its circuit as
+an injected port whose type lives in the protocol module and which the gateway satisfies structurally; it imports no
+state and no secret. *Test:* `unit/gateway/sessions.test.ts`, `unit/gateway/dav-circuit.test.ts`,
+`unit/gateway/account-state.test.ts`, `unit/state/*`.
 
 **SEC-91. Schema rollback safety (P0, P3, then every later schema change).** `migrateSchema` (D§13.2) never writes the
 version downward and never touches `min_reader` when the stored version exceeds the code; with `stored` the version row
@@ -358,8 +364,11 @@ the scan rules. (The connector-tree scan rules are SEC-75.)
 `exec` refuses every command marked `write` before rendering it, and `select` is refused. The connector's session
 handle exposes only typed methods and never the raw client (P4b: the typed `ImapReadSession` and `ImapWriteSession`
 handles of C§4, frozen, with no `client`, `login`, `logout` or raw-command property, and refusing use after the session
-callback returns). *Test:* `unit/protocols/imap/client.test.ts` (in P4b, the read-session refusals happen before any byte
-is written) and `unit/gateway/imap-handle.test.ts`; conformance cases attempting select→store and append in a read
+callback returns; the read handle has no write method at all, and the mail service never holds the client). *Test:*
+`unit/protocols/imap/client-kind.test.ts` (in P4b, every write command and `select` is refused with
+`internal{read_session}` before any byte is written, and read transcripts are unchanged) and
+`unit/gateway/imap-handle.test.ts`; a source-scan pin that only the session module constructs an IMAP client and the
+mail service never references one; conformance cases attempting select→store and append in a read
 session, which arrive with the connectors in P4c.
 
 **SEC-101. Link scopes (P8).** A link is per account. Requested scopes are the union over the account's OAuth bindings
@@ -401,8 +410,14 @@ reports every property as a function, and rethrows any other error unchanged); e
 methods never change semantics; `wrangler.jsonc` sets `durable_objects.code_update_strategy.mode` to `immediate`, and
 DEPLOY.md runs every rollback with `--durable-objects-code-update-mode immediate`, because the strategy is chosen per
 deployment (flag, then configuration, then the deferred 300 s default); a rollback does read the configuration, and the
-flag is passed as well (D§13.4). *Test:* `unit/state/state-call.test.ts` with a stub DO lacking the method and a pin of
-the runtime's rejection message; `security/config.test.ts` pins the mode.
+flag is passed as well (D§13.4). In the sessions, every gating call (circuit check, login quota, lease acquisition,
+auth-outcome note, folder-cache get and put) rethrows `state_method_missing` unchanged. Two approved exceptions log it at
+error level and do not rethrow, because they can run after an upstream write has completed and rethrowing would
+misreport that write and invite a repeat: releasing the lease in the final cleanup, and clearing the folder cache between
+mailbox groups during an update. Two best-effort contact-index paths (the group-name read, and the index update after a
+write, which logs its failure) keep swallowing storage errors as before. *Test:* `unit/state/state-call.test.ts` with a
+stub DO lacking the method and a pin of the runtime's rejection message; `unit/gateway/sessions.test.ts` (propagation
+from every gating call, and the two exceptions); `unit/gateway/dav-circuit.test.ts`; `security/config.test.ts` pins the mode.
 
 **SEC-106. Visibility is any-tag, and widening is surfaced (P7).** A v2 grant sees a binding iff its tags are `'*'` or
 share at least one effective tag with it. When a deploy makes a grant see a binding it did not see under the previous

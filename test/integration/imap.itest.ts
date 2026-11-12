@@ -5,7 +5,7 @@
 // create (by Message-ID); `servers/start-local.sh --reset` restores the pristine seed.
 import { randomUUID } from 'node:crypto';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { credentialFingerprint } from '../../src/core/credentials';
+import { secretFingerprint } from '../../src/core/secrets';
 import { BridgeError } from '../../src/core/errors';
 import { encodeMessageId } from '../../src/core/ids';
 import type { MailEnvelope, MailService } from '../../src/core/services';
@@ -148,7 +148,7 @@ async function purgeEverywhere(ctx: IntegrationContext, messageId: string): Prom
 
 /** APPENDs a raw message to INBOX with the real ImapClient and returns its MessageId. */
 async function appendToInbox(ctx: IntegrationContext, raw: string): Promise<string> {
-  const c = new ImapClient(await ctx.egress.openTcp('imap', 10_000), { ...IMAP_DEFAULTS, commandTimeoutMs: 15_000 });
+  const c = new ImapClient(await ctx.egress.openTcp('imap', 10_000), { ...IMAP_DEFAULTS, kind: 'write', commandTimeoutMs: 15_000 });
   try {
     await c.greeting();
     await c.login(ctx.credentials.imap.user, ctx.credentials.imap.password);
@@ -165,7 +165,7 @@ async function appendToInbox(ctx: IntegrationContext, raw: string): Promise<stri
 describe('ImapClient against Dovecot (unmodified client, both profiles)', () => {
   it.each(['move', 'nomove'] as const)('%s: greeting, SASL-IR login, capabilities, LIST, STATUS, read-only EXAMINE', async (profile) => {
     const ctx = context(profile);
-    const c = new ImapClient(await ctx.egress.openTcp('imap', 10_000), { ...IMAP_DEFAULTS, commandTimeoutMs: 15_000 });
+    const c = new ImapClient(await ctx.egress.openTcp('imap', 10_000), { ...IMAP_DEFAULTS, kind: 'write', commandTimeoutMs: 15_000 });
     try {
       await c.greeting();
       await c.login(ctx.credentials.imap.user, ctx.credentials.imap.password);
@@ -190,7 +190,7 @@ describe('ImapClient against Dovecot (unmodified client, both profiles)', () => 
 
   it('a wrong password is a tagged NO: upstream_auth_failed, the circuit failure signal', async () => {
     const ctx = context('move');
-    const c = new ImapClient(await ctx.egress.openTcp('imap', 10_000), { ...IMAP_DEFAULTS, commandTimeoutMs: 30_000 });
+    const c = new ImapClient(await ctx.egress.openTcp('imap', 10_000), { ...IMAP_DEFAULTS, kind: 'read', commandTimeoutMs: 30_000 });
     try {
       await c.greeting();
       const e = await caught(c.login(ctx.credentials.imap.user, 'definitely-not-the-password'));
@@ -410,14 +410,14 @@ describe('MailService over Dovecot: flags, move, trash, drafts', () => {
 describe('session behaviour against a real server', () => {
   it('a wrong app-specific password: upstream_auth_failed and a failure signal; the breaker then opens with no further connection', async () => {
     const ctx = context('move', { APPLE_APP_PASSWORD: 'wrong-app-password-for-itest' });
-    const fp = await credentialFingerprint(ctx.env);
+    const fp = await secretFingerprint(ctx.env, 'APPLE_APP_PASSWORD');
     // Two earlier failures with this credential (Dovecot delays each failed login, so only one real one here).
     await ctx.state.noteAppleAuth('imap', 'failed', fp);
     await ctx.state.noteAppleAuth('imap', 'failed', fp);
     const svc = service(ctx);
     const e = await caught(svc.listFolders());
     expect(e.code).toBe('upstream_auth_failed');
-    expect(ctx.state.calls.filter((c) => c.method === 'noteAppleAuth').map((c) => c.args)).toContainEqual(['imap', 'failed', fp]);
+    expect(ctx.state.calls.filter((c) => c.method === 'noteAuthFor').map((c) => c.args)).toContainEqual(['icloud', 'failed', fp]);
     expect(ctx.state.circuit.open).toBe(true);
     const connections = ctx.egress.calls.length;
     expect((await caught(svc.listFolders())).code).toBe('circuit_open');
@@ -428,10 +428,10 @@ describe('session behaviour against a real server', () => {
 
   it('withImapSession logs in once, logs out and releases its lease', async () => {
     const ctx = context('nomove');
-    const caps = await withImapSession(ctx.deps, ctx.sctx, 'read', async (s) => [...s.client.capabilities]);
+    const caps = await withImapSession(ctx.deps, ctx.sctx, 'read', async (s) => [...(await s.imap.capability())]);
     expect(caps).toContain('UIDPLUS');
     expect(caps).not.toContain('MOVE');
     expect(ctx.state.leaseHolders('imap')).toEqual([]);
-    expect(ctx.state.calls.filter((c) => c.method === 'noteAppleAuth').map((c) => c.args.slice(0, 2))).toEqual([['imap', 'ok']]);
+    expect(ctx.state.calls.filter((c) => c.method === 'noteAuthFor').map((c) => c.args.slice(0, 2))).toEqual([['icloud', 'ok']]);
   });
 });

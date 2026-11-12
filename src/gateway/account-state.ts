@@ -7,7 +7,7 @@
 //  - every other account gets suffixed keys (`imap@<id>`, `imap-logins@a:<id>`, `c:<id>:<key>`) and its own rows;
 //  - a method the Durable Object lacks (deploy skew) is internal{state_method_missing} and is NEVER swallowed or turned
 //    into internal{state_unavailable}: every helper here rethrows it unchanged.
-// Nothing calls these helpers yet (the sessions and DAV workstreams switch to them). No I/O at module load.
+// No I/O at module load.
 import { BridgeError } from '../core/errors';
 import type { Logger } from '../core/log';
 import { stateCall } from '../core/state';

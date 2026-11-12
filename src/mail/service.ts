@@ -45,7 +45,7 @@ import { internalDateToIso, toMailFlags, type AppendFlag, type AppendResult, typ
 import { isSelectable, roleOf, sameFolder } from '../protocols/imap/folders';
 import { composeMessage, originalFromParsed, type ComposeResult, type OriginalMessage } from '../protocols/mime/compose';
 import { extractAttachment, isFullParse, parseHeaderFields, parseMessage, snippetFromPartial } from '../protocols/mime/parse';
-import { submitSmtp, withImapSession, type ImapSession } from './session';
+import { submitSmtp, withImapSession, type ImapSession, type WriteImapSession } from './session';
 
 /** Addresses returned per field: search listings and mail_get (bounded so one hostile message cannot blow the cap). */
 export const LIST_ADDRESSES_MAX = 20;
@@ -327,7 +327,7 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
   /** EXAMINE the id's mailbox, requiring the id's UIDVALIDITY (else stale_id). A missing mailbox → not_found. */
   async function examineRef(s: ImapSession, ref: MessageRef, field?: string): Promise<SelectedMailbox> {
     try {
-      return await s.client.examine(ref.mailbox, { expectUidValidity: ref.uidValidity });
+      return await s.imap.examine(ref.mailbox, { expectUidValidity: ref.uidValidity });
     } catch (e) {
       if (e instanceof BridgeError && e.code === 'not_found') {
         await s.forgetFolders();
@@ -341,7 +341,7 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
   /** EXAMINE a folder resolved from user input (a vanished folder invalidates the folder cache). */
   async function examineFolder(s: ImapSession, mailbox: string, expectUidValidity?: number): Promise<SelectedMailbox> {
     try {
-      return await s.client.examine(mailbox, expectUidValidity !== undefined ? { expectUidValidity } : {});
+      return await s.imap.examine(mailbox, expectUidValidity !== undefined ? { expectUidValidity } : {});
     } catch (e) {
       if (e instanceof BridgeError && e.code === 'not_found') await s.forgetFolders();
       throw e;
@@ -354,9 +354,9 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
     if (ref === undefined) return undefined;
     const field = req.reply !== undefined ? 'replyToId' : 'forwardId';
     await examineRef(s, ref, field);
-    const size = await s.client.fetchSize(ref.uid);
+    const size = await s.imap.fetchSize(ref.uid);
     if (size === null) throw new BridgeError('not_found', { field });
-    const raw = await s.client.fetchBody(ref.uid, isFullParse(size) ? {} : { partialBytes: LIMITS.partialFetchBytes });
+    const raw = await s.imap.fetchBody(ref.uid, isFullParse(size) ? {} : { partialBytes: LIMITS.partialFetchBytes });
     if (raw === null) throw new BridgeError('not_found', { field });
     return originalFromParsed(await parseMessage(raw, { sizeBytes: size, maxChars: LIMITS.composeBodyMax }));
   }
@@ -373,9 +373,9 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
   }
 
   /** APPEND; a lost completion → outcome_unknown with a hint naming where to look for the Message-ID. */
-  async function appendWithHint(s: ImapSession, mailbox: string, bytes: Uint8Array, flags: readonly AppendFlag[], hint: string): Promise<AppendResult | null> {
+  async function appendWithHint(s: WriteImapSession, mailbox: string, bytes: Uint8Array, flags: readonly AppendFlag[], hint: string): Promise<AppendResult | null> {
     try {
-      return await s.client.append(mailbox, bytes, flags);
+      return await s.imap.append(mailbox, bytes, flags);
     } catch (e) {
       if (e instanceof BridgeError && e.code === 'outcome_unknown') throw new BridgeError('outcome_unknown', { ...e.detail, hint });
       if (e instanceof BridgeError && e.code === 'not_found') await s.forgetFolders();
@@ -384,7 +384,7 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
   }
 
   /** Saves `draft` in the Drafts role folder (\Seen \Draft) after consuming the drafts quota. */
-  async function storeDraft(s: ImapSession, draft: ComposeResult): Promise<MessageId | null> {
+  async function storeDraft(s: WriteImapSession, draft: ComposeResult): Promise<MessageId | null> {
     const drafts = await s.roleFolder('drafts');
     await consumeDaily('drafts', 1, capFor(writePolicy(), 'drafts'));
     const appended = await appendWithHint(s, drafts, draft.bytes, ['\\Seen', '\\Draft'], `check Drafts for ${draft.messageIdHeader}`);
@@ -395,7 +395,7 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
    * After a confirmed SMTP 250: APPEND the submitted bytes to Sent with \Seen, at most once per Message-ID
    * (claimOnce). Best effort: never throws, never causes a re-send; false when the copy could not be confirmed.
    */
-  async function saveSentCopy(s: ImapSession, sent: ComposeResult): Promise<boolean> {
+  async function saveSentCopy(s: WriteImapSession, sent: ComposeResult): Promise<boolean> {
     try {
       const folder = await s.roleFolder('sent');
       if (!(await state.claimOnce('sent-append', sent.messageIdHeader, SENT_CLAIM_TTL_SEC))) {
@@ -403,7 +403,7 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
         return false;
       }
       try {
-        await s.client.append(folder, sent.bytes, ['\\Seen']);
+        await s.imap.append(folder, sent.bytes, ['\\Seen']);
         return true;
       } catch (e) {
         // A definite refusal frees the claim; an unknown outcome keeps it (the copy may exist).
@@ -455,10 +455,10 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
 
   // ----- mail_update -----
 
-  async function updateGroup(s: ImapSession, mailbox: string, refs: readonly MessageRef[], dest: string | null,
+  async function updateGroup(s: WriteImapSession, mailbox: string, refs: readonly MessageRef[], dest: string | null,
     req: UpdateArgs, out: Map<MessageId, UpdateItem>): Promise<void> {
     const fail = (ref: MessageRef, error: ErrorCode): void => { out.set(ref.id, { id: ref.id, ok: false, newId: null, error }); };
-    const sel = await s.client.select(mailbox);
+    const sel = await s.imap.select(mailbox);
     const live = refs.filter((ref) => {
       if (ref.uidValidity === sel.uidValidity) return true;
       fail(ref, 'stale_id');
@@ -466,7 +466,7 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
     });
     if (live.length === 0) return;
     // UID STORE/MOVE silently skip missing UIDs: find out which messages exist first (BODY.PEEK, changes nothing).
-    const present = new Set((await s.client.fetchSummaries(live.map((r) => r.uid))).map((m) => m.uid));
+    const present = new Set((await s.imap.fetchSummaries(live.map((r) => r.uid))).map((m) => m.uid));
     const targets = live.filter((ref) => {
       if (present.has(ref.uid)) return true;
       fail(ref, 'not_found');
@@ -478,16 +478,17 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
     const minus: StoreFlag[] = [];
     if (req.markRead !== undefined) (req.markRead ? plus : minus).push('\\Seen');
     if (req.flagged !== undefined) (req.flagged ? plus : minus).push('\\Flagged');
-    if (plus.length > 0) await s.client.storeFlags(uids, '+', plus);
-    if (minus.length > 0) await s.client.storeFlags(uids, '-', minus);
+    if (plus.length > 0) await s.imap.storeFlags(uids, '+', plus);
+    if (minus.length > 0) await s.imap.storeFlags(uids, '-', minus);
     if (dest === null || sameFolder(dest, sel.name)) {
       for (const t of targets) out.set(t.id, { id: t.id, ok: true, newId: null, error: null });
       return;
     }
-    const moved = await s.client.move(uids, dest);
-    const mapped = moved.uidValidity !== null && moved.newUids.size > 0;
+    const moved = await s.imap.move(uids, dest);
+    const newUids = new Map(moved.newUids);   // plain [source, destination] pairs from the handle
+    const mapped = moved.uidValidity !== null && newUids.size > 0;
     for (const t of targets) {
-      const newUid = moved.newUids.get(t.uid);
+      const newUid = newUids.get(t.uid);
       // With a COPYUID mapping, a UID it does not list was not moved (it vanished meanwhile).
       if (mapped && newUid === undefined) fail(t, 'not_found');
       else out.set(t.id, { id: t.id, ok: true, newId: messageIdOrNull(dest, moved.uidValidity, newUid), error: null });
@@ -527,14 +528,14 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
     return TRASH_NAMES.has(dest.toLowerCase());
   }
 
-  async function runUpdate(s: ImapSession, req: UpdateArgs): Promise<MailUpdateResult> {
+  async function runUpdate(s: WriteImapSession, req: UpdateArgs): Promise<MailUpdateResult> {
     let dest: string | null = null;
     if (req.trash) dest = await s.roleFolder('trash');
     else if (req.moveTo !== undefined) dest = await s.resolveFolder(req.moveTo, 'moveTo');
     if (dest !== null) await refuseProtectedDestination(s, dest, req.trash ? 'trash' : 'moveTo');
     const target = dest;
     const needsMove = target !== null && req.refs.some((ref) => !sameFolder(ref.mailbox, target));
-    if (needsMove && !s.client.hasCapability('MOVE') && !s.client.hasCapability('UIDPLUS')) {
+    if (needsMove && !s.imap.hasCapability('MOVE') && !s.imap.hasCapability('UIDPLUS')) {
       throw new BridgeError('unsupported', { reason: 'move_unavailable' });
     }
     // Every message that would land in Trash (one not already there), by either route, counts against the trash cap.
@@ -562,7 +563,7 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
         if (e.code === 'not_found' && e.detail.reason === 'mailbox') await s.forgetFolders();
         for (const ref of refs) if (!out.has(ref.id)) out.set(ref.id, { id: ref.id, ok: false, newId: null, error: e.code });
         if (firstFatal === null && e.code !== 'not_found' && e.code !== 'stale_id' && e.code !== 'outcome_unknown') firstFatal = e;
-        if (!s.client.usable) broken = true;
+        if (!s.imap.usable) broken = true;
       }
     }
     const results = req.refs.map((ref): UpdateItem => out.get(ref.id) ?? { id: ref.id, ok: false, newId: null, error: 'internal' });
@@ -592,11 +593,11 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
           if (isSelectable(e) && statusCalls < STATUS_MAX && sctx.deadlineAt - Date.now() > STATUS_RESERVE_MS) {
             statusCalls++;
             try {
-              const st = await s.client.status(e.name);
+              const st = await s.imap.status(e.name);
               messages = st.messages;
               unseen = st.unseen;
             } catch (err) {
-              if (!(err instanceof BridgeError) || !s.client.usable) throw err;
+              if (!(err instanceof BridgeError) || !s.imap.usable) throw err;
               if (err.code === 'not_found') vanished = true;   // counts stay null; the folder list is re-read next time
             }
           }
@@ -643,8 +644,8 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
         if (unreadOnly) criteria.unseen = true;
         if (flaggedOnly) criteria.flagged = true;
         if (cursor !== null) criteria.uidBelow = cursor.u;
-        const found = await s.client.search(criteria, limit);
-        const summaries = await s.client.fetchSummaries(found.uids, includeSnippets ? { snippetBytes: LIMITS.snippetFetchBytes } : {});
+        const found = await s.imap.search(criteria, limit);
+        const summaries = await s.imap.fetchSummaries(found.uids, includeSnippets ? { snippetBytes: LIMITS.snippetFetchBytes } : {});
         const items: MailEnvelope[] = [];
         for (const m of summaries) items.push(await envelopeOf(sel.name, sel.uidValidity, m, includeSnippets));
         const last = found.uids[found.uids.length - 1];
@@ -662,11 +663,11 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
       return withImapSession(deps, sctx, 'read', async (s) => {
         const sel = await examineRef(s, ref);
         // FLAGS, RFC822.SIZE and INTERNALDATE in one listing FETCH (BODY.PEEK: never sets \Seen).
-        const [m] = await s.client.fetchSummaries([ref.uid]);
+        const [m] = await s.imap.fetchSummaries([ref.uid]);
         if (m === undefined) throw new BridgeError('not_found');
-        const size = m.size ?? (await s.client.fetchSize(ref.uid));
+        const size = m.size ?? (await s.imap.fetchSize(ref.uid));
         if (size === null) throw new BridgeError('not_found');
-        const raw = await s.client.fetchBody(ref.uid, isFullParse(size) ? {} : { partialBytes: LIMITS.partialFetchBytes });
+        const raw = await s.imap.fetchBody(ref.uid, isFullParse(size) ? {} : { partialBytes: LIMITS.partialFetchBytes });
         if (raw === null) throw new BridgeError('not_found');
         const p = await parseMessage(raw, { sizeBytes: size, maxChars });
         const attachments = p.attachments.slice(0, ATTACHMENTS_LISTED_MAX);
@@ -701,11 +702,11 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
       const maxChars = intArg(objectArg(o, 'options', ['maxChars']).maxChars, 'maxChars', 1000, LIMITS.bodyCharsMax);
       return withImapSession(deps, sctx, 'read', async (s) => {
         await examineRef(s, ref);
-        const size = await s.client.fetchSize(ref.uid);
+        const size = await s.imap.fetchSize(ref.uid);
         if (size === null) throw new BridgeError('not_found');
         // Attachments of messages over 4 MiB are not read at all (nothing is fetched).
         if (!isFullParse(size)) throw new BridgeError('too_large', { limit: LIMITS.fullParseMaxBytes });
-        const raw = await s.client.fetchBody(ref.uid);
+        const raw = await s.imap.fetchBody(ref.uid);
         if (raw === null) throw new BridgeError('not_found');
         return extractAttachment(raw, idx, { sizeBytes: size, maxChars });
       });

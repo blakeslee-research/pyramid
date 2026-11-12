@@ -4,9 +4,10 @@ import { describe, expect, it } from 'vitest';
 import {
   CALENDAR_PROPFIND_BODY, CalDav, calendarQueryBody, SHARING_PROPS_TRUSTED, toCalendarInfos,
 } from '../../../src/calendar/caldav';
-import { credentialFingerprint } from '../../../src/core/credentials';
+import { secretFingerprint } from '../../../src/core/secrets';
 import { encodePathId } from '../../../src/core/ids';
 import { DavClient } from '../../../src/dav/client';
+import { davCircuitPort, LEGACY_ACCOUNT } from '../../../src/gateway/account-state';
 import { discoverHome, type DavHome } from '../../../src/dav/discovery';
 import { CALENDARS_PROPFIND } from '../../fixtures/dav/calendar/propfind';
 import { CAL, rejectsWith } from '../../fixtures/dav/calendar/setup';
@@ -18,7 +19,7 @@ const HOME: DavHome = { origin: 'https://p42-caldav.icloud.com', principalPath: 
 
 function setup(dav: FakeDav): { t: TestDeps; c: CalDav } {
   const t = createTestDeps({ dav });
-  const client = new DavClient({ egress: t.egress, service: 'caldav', state: t.deps.state, fingerprint: () => credentialFingerprint(t.env), log: t.log, sctx: t.sctx });
+  const client = new DavClient({ egress: t.egress, service: 'caldav', circuit: davCircuitPort(t.deps.state, LEGACY_ACCOUNT, () => secretFingerprint(t.env, 'APPLE_APP_PASSWORD')), log: t.log, sctx: t.sctx });
   return { t, c: new CalDav(client, () => discoverHome(client, 'caldav', t.deps.state)) };
 }
 

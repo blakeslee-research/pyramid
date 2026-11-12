@@ -1,7 +1,7 @@
 // Mail sessions (DESIGN §9.1 "Session", §9.2, §9.5; SEC-15 circuit breaker, SEC-39 leases and login quota,
 // SEC-23 pinned egress, SEC-26 STARTTLS, SEC-31/33 canary) through the REAL egress with scripted iCloud transcripts.
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { credentialFingerprint } from '../../../src/core/credentials';
+import { secretFingerprint } from '../../../src/core/secrets';
 import { BridgeError } from '../../../src/core/errors';
 import { LIMITS } from '../../../src/core/limits';
 import { encodeFolderCache } from '../../../src/mail/imap/folders';
@@ -32,7 +32,7 @@ describe('IMAP session lifecycle (SEC-39)', () => {
     let heldDuringWork: string[] = [];
     const out = await withImapSession(h.deps, h.sctx, 'read', async (s) => {
       heldDuringWork = h.state.leaseHolders('imap');
-      expect(s.client.hasCapability('UIDPLUS')).toBe(true);   // the post-login capability set
+      expect(s.imap.hasCapability('UIDPLUS')).toBe(true);   // the post-login capability set
       return 42;
     });
     expect(out).toBe(42);
@@ -42,12 +42,13 @@ describe('IMAP session lifecycle (SEC-39)', () => {
     expect(h.connector.transports[0]!.clientClosed).toBe(true);
     expectLeasesReleased(h);
     expect(h.state.quotaUsed('imap-logins', 'minute')).toBe(1);
-    const fp = await credentialFingerprint(h.env);
+    const fp = await secretFingerprint(h.env, 'APPLE_APP_PASSWORD');
     // circuit check → login quota → lease → (connect, login) → 'ok' signal → release
-    expect(h.state.calls.map((c) => c.method)).toEqual(['checkCircuit', 'consumeQuota', 'acquireLease', 'noteAppleAuth', 'releaseLease']);
+    expect(h.state.calls.map((c) => c.method)).toEqual(['checkCircuitFor', 'consumeQuota', 'acquireLease', 'noteAuthFor', 'releaseLease']);
+    expect(h.state.calls[0]!.args).toEqual(['icloud', fp]);
     expect(h.state.calls[1]!.args).toEqual(['imap-logins', 1, LIMITS.imapLoginsPerMinute, 'minute']);
     expect(h.state.calls[2]!.args).toEqual(['imap', expect.stringMatching(/^cid-test-0001\./), LIMITS.imapLeaseTtlMs, 2]);
-    expect(h.state.calls[3]!.args).toEqual(['imap', 'ok', fp]);
+    expect(h.state.calls[3]!.args).toEqual(['icloud', 'ok', fp]);
     expect(h.state.calls[4]!.args).toEqual(['imap', h.state.calls[2]!.args[1]]);
     expectNoSecrets(h);
   });
@@ -97,13 +98,13 @@ describe('IMAP session lifecycle (SEC-39)', () => {
 describe('circuit breaker (SEC-15)', () => {
   it('an open circuit means circuit_open with no network I/O, no login quota and no lease (IMAP and SMTP)', async () => {
     const h = await harness([]);
-    const fp = await credentialFingerprint(h.env);
+    const fp = await secretFingerprint(h.env, 'APPLE_APP_PASSWORD');
     for (let i = 0; i < 3; i++) await h.state.noteAppleAuth('imap', 'failed', fp);
     h.state.calls.length = 0;
     expect((await caught(withImapSession(h.deps, h.sctx, 'read', okWork))).code).toBe('circuit_open');
     expect((await caught(submitSmtp(h.deps, h.sctx, message(h.clock)))).code).toBe('circuit_open');
     expectNoEgress(h);
-    expect(h.state.calls.map((c) => c.method)).toEqual(['checkCircuit', 'checkCircuit']);
+    expect(h.state.calls.map((c) => c.method)).toEqual(['checkCircuitFor', 'checkCircuitFor']);
     expect(h.records().some((r) => r.event === 'circuit' && r.reason === 'open')).toBe(true);
   });
 
@@ -118,8 +119,8 @@ describe('circuit breaker (SEC-15)', () => {
     expect(state.circuit.open).toBe(true);
     expect((await caught(withImapSession(h.deps, h.sctx, 'read', okWork))).code).toBe('circuit_open');
     expect(h.connector.calls).toHaveLength(3);
-    expect(state.calls.filter((c) => c.method === 'noteAppleAuth').map((c) => c.args.slice(0, 2))).toEqual([
-      ['imap', 'failed'], ['imap', 'failed'], ['imap', 'failed'],
+    expect(state.calls.filter((c) => c.method === 'noteAuthFor').map((c) => c.args.slice(0, 2))).toEqual([
+      ['icloud', 'failed'], ['icloud', 'failed'], ['icloud', 'failed'],
     ]);
     expectLeasesReleased(h);
     // The owner rotates the app-specific password: the fingerprint changes and the breaker closes by itself.
@@ -136,14 +137,14 @@ describe('circuit breaker (SEC-15)', () => {
   ])('a throttled or temporary login answer (%j) is %s{%s} and never counts against the breaker', async (answer, code, reason) => {
     const h = await harness([imapLoginRejected(answer)]);
     expect(await caught(withImapSession(h.deps, h.sctx, 'read', okWork))).toMatchObject({ code, detail: { reason } });
-    expect(h.state.callCount('noteAppleAuth')).toBe(0);
+    expect(h.state.callCount('noteAuthFor')).toBe(0);
     expect(h.connector.calls).toHaveLength(1);   // no session retry before a successful login
     expectLeasesReleased(h);
   });
 
   it('a failing circuit check fails closed (internal) before any connection', async () => {
     const h = await harness([]);
-    h.state.failNext('checkCircuit', 2);
+    h.state.failNext('checkCircuitFor', 2);
     expect(await caught(withImapSession(h.deps, h.sctx, 'read', okWork))).toMatchObject({ code: 'internal', detail: { reason: 'state_unavailable' } });
     expect((await caught(submitSmtp(h.deps, h.sctx, message(h.clock)))).code).toBe('internal');
     expectNoEgress(h);
@@ -151,7 +152,7 @@ describe('circuit breaker (SEC-15)', () => {
 
   it('a failing breaker signal after a good login does not fail the call', async () => {
     const h = await harness([[...imapLogin(), ...logout('a2')]]);
-    h.state.failNext('noteAppleAuth');
+    h.state.failNext('noteAuthFor');
     expect(await withImapSession(h.deps, h.sctx, 'read', okWork)).toBe('done');
     expect(h.records().some((r) => r.event === 'circuit' && r.reason === 'note_failed')).toBe(true);
   });
@@ -374,8 +375,8 @@ describe('SMTP submission (§9.2, SEC-26)', () => {
     expect(h.connector.calls).toEqual([{ hostname: 'smtp.mail.me.com', port: 587, secureTransport: 'starttls' }]);
     expect(h.connector.transports[0]!.upgraded).toBe(true);
     expectPinned(h);
-    const fp = await credentialFingerprint(h.env);
-    expect(h.state.calls.filter((c) => c.method === 'noteAppleAuth').map((c) => c.args)).toEqual([['smtp', 'ok', fp]]);
+    const fp = await secretFingerprint(h.env, 'APPLE_APP_PASSWORD');
+    expect(h.state.calls.filter((c) => c.method === 'noteAuthFor').map((c) => c.args)).toEqual([['icloud', 'ok', fp]]);
     expect(h.state.calls.find((c) => c.method === 'acquireLease')!.args).toEqual(['smtp', expect.any(String), LIMITS.imapLeaseTtlMs, 1]);
     expect(h.state.quotaUsed('imap-logins', 'minute')).toBe(0);
     expectLeasesReleased(h);
@@ -387,7 +388,7 @@ describe('SMTP submission (§9.2, SEC-26)', () => {
     const h = await harness([[...PLAIN_EHLO, ...STARTTLS, ...tlsEhlo(), ...smtpAuth(OWNER, PW, '535 5.7.8 Error: authentication failed')]], { clock });
     const e = await caught(submitSmtp(h.deps, h.sctx, message(clock)));
     expect(e.code).toBe('upstream_auth_failed');
-    expect(h.state.calls.filter((c) => c.method === 'noteAppleAuth').map((c) => c.args.slice(0, 2))).toEqual([['smtp', 'failed']]);
+    expect(h.state.calls.filter((c) => c.method === 'noteAuthFor').map((c) => c.args.slice(0, 2))).toEqual([['icloud', 'failed']]);
     expect(h.connector.calls).toHaveLength(1);
     expectLeasesReleased(h);
     expectNoSecrets(h, e);
@@ -399,7 +400,7 @@ describe('SMTP submission (§9.2, SEC-26)', () => {
     expect(await caught(submitSmtp(h.deps, h.sctx, message(clock)))).toMatchObject({ code: 'upstream_unavailable', detail: { reason: 'starttls_missing' } });
     expect(written(h, 0)).not.toMatch(/AUTH|MAIL FROM|RCPT/);
     expect(h.connector.calls).toHaveLength(1);
-    expect(h.state.callCount('noteAppleAuth')).toBe(0);
+    expect(h.state.callCount('noteAuthFor')).toBe(0);
     expectLeasesReleased(h);
   });
 

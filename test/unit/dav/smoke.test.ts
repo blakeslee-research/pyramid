@@ -1,9 +1,10 @@
 // DAV plumbing smoke tests (S): discovery + PROPFIND through FakeDav and the real egress pin; href traversal
 // rejection; DOCTYPE rejection. The full src/dav suites are written by a later worker.
 import { describe, expect, it } from 'vitest';
-import { credentialFingerprint } from '../../../src/core/credentials';
+import { secretFingerprint } from '../../../src/core/secrets';
 import { BridgeError } from '../../../src/core/errors';
 import { DavClient } from '../../../src/dav/client';
+import { davCircuitPort, LEGACY_ACCOUNT } from '../../../src/gateway/account-state';
 import { discoverHome, type DavHome } from '../../../src/dav/discovery';
 import { isValidHref, pathFromHref, resolveResourcePath } from '../../../src/dav/href';
 import { hasResourceType, parseMultistatus, propOk } from '../../../src/dav/multistatus';
@@ -12,7 +13,7 @@ import { FakeDav } from '../../fakes/fake-dav';
 import { createTestDeps, TEST_PASSWORD, type TestDeps } from '../../fakes/test-deps';
 
 function client(t: TestDeps, service: 'caldav' | 'carddav'): DavClient {
-  return new DavClient({ egress: t.egress, service, state: t.deps.state, fingerprint: () => credentialFingerprint(t.env), log: t.log, sctx: t.sctx });
+  return new DavClient({ egress: t.egress, service, circuit: davCircuitPort(t.deps.state, LEGACY_ACCOUNT, () => secretFingerprint(t.env, 'APPLE_APP_PASSWORD')), log: t.log, sctx: t.sctx });
 }
 
 const LIST_BODY = renderXml(
@@ -49,8 +50,8 @@ describe('discovery and PROPFIND through FakeDav', () => {
     ]);
     expect(dav.requests[0]!.body).toBe('<d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>');
     expect(dav.requests[0]!.headers.get('authorization')).toMatch(/^Basic /);
-    expect(t.state.callCount('checkCircuit')).toBe(1);
-    expect(t.state.callCount('noteAppleAuth')).toBe(1);
+    expect(t.state.callCount('checkCircuitFor')).toBe(1);
+    expect(t.state.callCount('noteAuthFor')).toBe(1);
 
     // Cached for 24 h: a second discovery makes no request.
     expect(await discoverHome(c, 'caldav', t.deps.state)).toEqual(home);
@@ -124,7 +125,7 @@ describe('discovery and PROPFIND through FakeDav', () => {
     const changes = await c.report('https://p42-caldav.icloud.com/123/calendars/home/', 1, sync);
     expect(changes.map((r) => `${r.href} ${r.status ?? 'props'}`)).toEqual(['/123/calendars/home/B.ics 404', '/123/calendars/home/C.ics props']);
 
-    // Wrong password → 401 → noteAppleAuth('failed') → upstream_auth_failed; the third failure opens the circuit.
+    // Wrong password → 401 → noteAuthFor('icloud', 'failed') → upstream_auth_failed; the third failure opens the circuit.
     dav.authFailure = true;
     for (let i = 0; i < 3; i++) await rejects(client(t, 'caldav').get(url), 'upstream_auth_failed');
     expect(t.state.circuit.open).toBe(true);

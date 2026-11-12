@@ -1,6 +1,6 @@
 // ImapClient driven by iCloud-shaped transcripts (DESIGN §9.1, §9.9; SEC-15 signal, SEC-21, SEC-25, SEC-31/33 canary).
 import { describe, expect, it } from 'vitest';
-import { appleCredentials, credentialFingerprint } from '../../../src/core/credentials';
+import { loginPassword, secretFingerprint } from '../../../src/core/secrets';
 import { BridgeError } from '../../../src/core/errors';
 import { decodeCursor, decodeMessageId, encodeCursor, encodeMessageId } from '../../../src/core/ids';
 import { LIMITS } from '../../../src/core/limits';
@@ -21,7 +21,7 @@ const dec = new TextDecoder();
 const PW = TEST_PASSWORD;
 const IR = plainIr(ICLOUD_USER, PW);
 const UV = 1_700_000_001;
-const BASE: ImapClientOptions = { ...IMAP_DEFAULTS, commandTimeoutMs: 2_000 };
+const BASE: ImapClientOptions = { ...IMAP_DEFAULTS, kind: 'write', commandTimeoutMs: 2_000 };
 
 interface Harness { t: ScriptedTransport; c: ImapClient; lines: string[] }
 
@@ -206,8 +206,9 @@ describe('greeting, capabilities and login', () => {
     const throttled: ScriptStep[] = [{ s: ICLOUD_GREETING }, { c: `a1 AUTHENTICATE PLAIN ${IR}` }, { s: 'a1 NO [UNAVAILABLE] Try later' }];
     const conn = new ScriptedConnector([reject(), throttled, reject(), icloudLogin(PW), reject(), reject(), reject()]);
     const deps = createTestDeps({ connect: conn.connect });
-    const fp = await credentialFingerprint(deps.env);
-    const { user, password } = appleCredentials(deps.env, deps.cfg, 'imap');
+    const fp = await secretFingerprint(deps.env, 'APPLE_APP_PASSWORD');
+    const user = deps.cfg.mail!.imapUser;
+    const password = loginPassword(deps.env, 'APPLE_APP_PASSWORD')!;
     // What src/mail/session.ts does with a login outcome (DESIGN §9.1 step 4).
     const attempt = async (): Promise<string> => {
       const transport = await deps.egress.openTcp('imap', LIMITS.imapConnectMs);

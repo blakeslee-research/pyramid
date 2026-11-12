@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { credentialFingerprint } from '../../src/core/credentials';
+import { secretFingerprint } from '../../src/core/secrets';
 import { BridgeError } from '../../src/core/errors';
 import { withIdempotency } from '../../src/core/idempotency';
 import { encodeMessageId } from '../../src/core/ids';
@@ -140,7 +140,7 @@ async function cleanup(ctx: IntegrationContext, messageId: string): Promise<void
 }
 
 async function appendToInbox(ctx: IntegrationContext, raw: string): Promise<string> {
-  const c = new ImapClient(await ctx.egress.openTcp('imap', 10_000), { ...IMAP_DEFAULTS, commandTimeoutMs: 15_000 });
+  const c = new ImapClient(await ctx.egress.openTcp('imap', 10_000), { ...IMAP_DEFAULTS, kind: 'write', commandTimeoutMs: 15_000 });
   try {
     await c.greeting();
     await c.login(ctx.credentials.imap.user, ctx.credentials.imap.password);
@@ -348,8 +348,8 @@ describe('MailService.send: the outbound gate against a real submission server',
     const m = composeMessage({ mode: 'send', from: OWNER, to: [FRIEND], subject: unique('badpw'), body: 'x', now: Date.now() });
     const e = await caught(submitSmtp(ctx.deps, ctx.sctx, { from: OWNER, recipients: [FRIEND], message: m.bytes, messageIdHeader: m.messageIdHeader }));
     expect(e.code).toBe('upstream_auth_failed');
-    const fp = await credentialFingerprint(ctx.env);
-    expect(ctx.state.calls.filter((c) => c.method === 'noteAppleAuth').map((c) => c.args)).toEqual([['smtp', 'failed', fp]]);
+    const fp = await secretFingerprint(ctx.env, 'APPLE_APP_PASSWORD');
+    expect(ctx.state.calls.filter((c) => c.method === 'noteAuthFor').map((c) => c.args)).toEqual([['icloud', 'failed', fp]]);
     expect(outbox(m.messageIdHeader)).toEqual([]);
     expect(ctx.state.leaseHolders('smtp')).toEqual([]);
     expect(ctx.logs.join('\n')).not.toContain('wrong-smtp-password-for-itest');

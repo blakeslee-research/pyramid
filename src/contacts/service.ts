@@ -15,7 +15,7 @@
 //  - nothing in a card (PHOTO URIs, URLs) is ever fetched (SEC-24).
 import type { DailyCap } from '../core/config';
 import type { AppDeps, ServiceContext } from '../core/context';
-import { credentialFingerprint } from '../core/credentials';
+import { secretFingerprint } from '../core/secrets';
 import { BridgeError } from '../core/errors';
 import { decodeCursor, decodePathId, encodeCursor, encodePathId, queryHash, type ContactId } from '../core/ids';
 import { LIMITS } from '../core/limits';
@@ -23,6 +23,7 @@ import { capFor, type EffectivePolicy } from '../core/policy';
 import { requireBindingPolicy } from '../config/binding-policy';
 import type { Contact, ContactFields, ContactsService, ContactSummary, Page } from '../core/services';
 import { DavClient } from '../protocols/dav/client';
+import { cardIndexApplyFor, cardIndexGetFor, davCircuitPort, LEGACY_ACCOUNT } from '../gateway/account-state';
 import { discoverHome, type DavHome } from '../protocols/dav/discovery';
 import { CardDav } from './carddav';
 import { entryFor, groupNamesFor, isPerson, matchesQuery, parseSummary, prepareQuery, syncIndex, toSummary } from './card-index';
@@ -57,7 +58,8 @@ export function createContactsService(deps: AppDeps, sctx: ServiceContext): Cont
   const { state, cfg } = deps;
   const log = sctx.log;
   const cid = sctx.correlationId;
-  const dav = new DavClient({ egress: deps.egress, service: 'carddav', state, fingerprint: () => credentialFingerprint(deps.env), log, sctx });
+  const dav = new DavClient({ egress: deps.egress, service: 'carddav',
+    circuit: davCircuitPort(state, LEGACY_ACCOUNT, () => secretFingerprint(deps.env, 'APPLE_APP_PASSWORD')), log, sctx });
   const cardDav = new CardDav(dav, () => discoverHome(dav, 'carddav', state), log);
   const collator = new Intl.Collator('en', { sensitivity: 'base' });
 
@@ -126,7 +128,7 @@ export function createContactsService(deps: AppDeps, sctx: ServiceContext): Cont
       const entry = upsert === null ? null : entryFor(upsert.path, upsert.etag, upsert.text);
       const deletes = deletePath !== null ? [deletePath] : upsert !== null && entry === null ? [upsert.path] : [];
       if (entry === null && deletes.length === 0) return;
-      await state.cardIndexApply(home.collectionPath, entry === null ? [] : [entry], deletes);
+      await cardIndexApplyFor(state, LEGACY_ACCOUNT, home.collectionPath, entry === null ? [] : [entry], deletes);
     } catch {
       log.warn('upstream', { cid, upstream: 'carddav', reason: 'index_update_failed' });
     }
@@ -215,7 +217,7 @@ export function createContactsService(deps: AppDeps, sctx: ServiceContext): Cont
       const data = readCard(doc);
       let groups: string[] = [];
       try {
-        groups = groupNamesFor(await state.cardIndexGet(home.collectionPath!), data.uid);
+        groups = groupNamesFor(await cardIndexGetFor(state, LEGACY_ACCOUNT, home.collectionPath!), data.uid);
       } catch {
         groups = [];   // group names are informational; the index may be unavailable
       }
