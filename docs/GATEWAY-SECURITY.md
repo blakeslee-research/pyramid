@@ -185,8 +185,17 @@ policy. Tool schemas and descriptions never contain account ids, labels or tags 
 and grants. *Test:* `unit/mcp/server.test.ts` over config × grant combinations.
 
 **SEC-83. Policy is monotone (P2).** `resolvePolicy` never loosens any field when a tag, policy item, cap or legacy
-layer is added. Invalid items fail closed (D§7.3). This property covers policy only; visibility is governed by SEC-106.
-*Test:* seeded property test over generated policies.
+layer is added. Policy comes from four levels only (global, the legacy layer, each effective tag, the account); a
+binding carries tags, never a policy. Each level is re-checked (`sanitizeLevel`) and a malformed one fails closed
+(read-only forced, allowlist emptied and marked invalid, cap 0, D§7.3), as does a tag missing from the vocabulary
+(read-only). From P2 the mail, calendar and contacts services also fail closed on write and send paths: a policy that
+cannot be computed gives `internal{reason:'policy_unavailable'}` and nothing is sent, saved or written; a read-only
+policy gives `disabled{reason:'read_only'}`. This property covers policy only; visibility is governed by SEC-106.
+The one inherent exception: declaring a global outbound allowlist where none was declared widens the effective set from
+nobody to that list (an undeclared global list means nobody, and the global list is the ceiling), so the property test
+excludes exactly that item; every other addition (a tag, an account-level item, a cap, a legacy layer, a tag or account
+allowlist) can only narrow.
+*Test:* seeded property test over generated policies; accessor tests for the two refusals.
 
 **SEC-84. Read-only is structural (P4b, P8).** For a binding that is `readOnly` at any level or lacks the write op:
 no write or send tool runs; its handles expose no write route, no IMAP write session and no send recipe; for OAuth

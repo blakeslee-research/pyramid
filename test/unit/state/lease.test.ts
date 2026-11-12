@@ -80,3 +80,27 @@ describe('lease (real object only)', () => {
     await expectInvalid(s.state.releaseLease('pop' as LeaseKind, 'h'));
   });
 });
+
+// D2 (GATEWAY-DESIGN §13.5): per-account lease kinds are their own pools; icloud keeps the bare kinds.
+describeBoth('lease: per-account kinds (D2)', (make) => {
+  it('imap@x is a separate pool from imap (and from imap@y)', async () => {
+    const { state } = await make();
+    expect(await state.acquireLease('imap', 'a', TTL, 1)).toEqual({ granted: true });
+    expect(await state.acquireLease('imap@m365', 'b', TTL, 1)).toEqual({ granted: true });
+    expect(await state.acquireLease('imap@gmail', 'c', TTL, 1)).toEqual({ granted: true });
+    expect((await state.acquireLease('imap@m365', 'd', TTL, 1)).granted).toBe(false);
+    expect((await state.acquireLease('imap', 'd', TTL, 1)).granted).toBe(false);
+    await state.releaseLease('imap@m365', 'b');
+    expect(await state.acquireLease('imap@m365', 'd', TTL, 1)).toEqual({ granted: true });
+    expect((await state.acquireLease('imap', 'e', TTL, 1)).granted).toBe(false);
+    expect(await state.acquireLease('smtp@m365', 'f', TTL, 1)).toEqual({ granted: true });
+  });
+
+  it('refuses icloud-suffixed and malformed kinds', async () => {
+    const { state } = await make();
+    for (const k of ['imap@icloud', 'smtp@icloud', 'imap@', 'imap@x', 'imap@M365', 'caldav@m365', 'imap@a:m365']) {
+      await expectInvalid(state.acquireLease(k as LeaseKind, 'h', TTL, 1));
+      await expectInvalid(state.releaseLease(k as LeaseKind, 'h'));
+    }
+  });
+});

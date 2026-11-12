@@ -32,6 +32,7 @@ function composeRequest(i: z.output<typeof Compose>): ComposeRequest {
 const DRAFT_REASON_TEXT: Record<string, string> = {
   not_allowlisted: 'some recipients are not on the owner\'s outbound allowlist',
   allowlist_invalid: 'the owner\'s outbound allowlist is misconfigured',
+  draft_only: 'the owner has set this account to save drafts instead of sending',
   daily_send_cap: 'the daily direct-send limit the owner has set has been reached for today',
 };
 

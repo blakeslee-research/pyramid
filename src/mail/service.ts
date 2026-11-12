@@ -5,17 +5,18 @@
 //  - family flags: reads need mail.read, flag/move/draft need mail.write, send needs mail.send; otherwise `disabled`;
 //  - every input is re-validated before any I/O (ids, folders, search terms, dates, limits, addresses, sizes);
 //  - outbound gate (§6.9 rule 1, SEC-18): the composed message's final envelope (To + Cc + Bcc after reply defaults,
-//    which come from the attacker-controlled original) goes through decideRecipients; SMTP is used if and only if
-//    EVERY recipient is allowlisted, the allowlist is valid and the daily send cap (only when the owner configured
-//    one) permits, and then RCPT TO is sent for exactly the gate's list (re-checked against the allowlist and the
-//    envelope right before submission).
+//    which come from the attacker-controlled original) goes through the policy-based recipient decision
+//    (decideRecipientsFor, over the resolved policy); SMTP is used if and only if EVERY recipient is allowlisted, the
+//    allowlist is valid, the policy is not draft-only and the daily send cap (only when the policy sets one) permits,
+//    and then RCPT TO is sent for exactly the gate's list (re-checked against the policy and the envelope right
+//    before submission).
 //    Otherwise the message is saved in Drafts and the result says so. A DO failure on the way fails closed (no send);
 //  - replies and forwards derive recipients, subject and threading headers only through composeMessage (header hygiene,
 //    bare addresses, Message-ID syntax checks, SEC-44); nothing from the original reaches the gate any other way;
 //  - reads use EXAMINE and BODY.PEEK only (never \Seen); trash is a move to the Trash role folder, never permanent
 //    deletion (SEC-21); a move within one folder is a no-op; nothing is ever moved INTO Drafts or Sent (review D-2:
 //    the owner sends what is in Drafts, so a planted "draft" would bypass the outbound gate);
-//  - daily caps (SEC-22), each optional (Config.limits, null = no cap): send, drafts and mail-updates per UTC day in
+//  - daily caps (SEC-22), each optional (the resolved policy's caps, none = no cap): send, drafts and mail-updates per UTC day in
 //    the DO, plus mail-trash (messages moved into Trash by either route, charged before the move: iCloud empties Trash
 //    after ~30 days). A configured cap fails closed on a DO failure; with no cap the action is only counted (best
 //    effort: a failure to count never blocks it). IMAP logins per minute (always limited) in ./session;
@@ -30,7 +31,9 @@ import type { DailyCap, Family } from '../core/config';
 import { untrusted } from '../core/content';
 import type { AppDeps, ServiceContext } from '../core/context';
 import { BridgeError, type ErrorCode } from '../core/errors';
-import { decideRecipients, type RecipientGate } from '../core/gate';
+import { decideRecipientsFor, isAllowlistedFor, type RecipientGate } from '../core/gate';
+import { capFor, type EffectivePolicy } from '../core/policy';
+import { requireBindingPolicy } from '../config/binding-policy';
 import { decodeCursor, decodeMessageId, encodeCursor, encodeMessageId, ID_PATTERNS, queryHash, type MessageId } from '../core/ids';
 import { LIMITS } from '../core/limits';
 import type {
@@ -261,6 +264,17 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
     return { address };
   }
 
+  /**
+   * The mail binding's effective policy (GATEWAY-DESIGN §8), resolved once per instance. Called by every write and
+   * send method after input validation and before any I/O: no policy → internal{policy_unavailable}, read-only →
+   * disabled{read_only}, and nothing is sent, saved or changed. Reads never call it.
+   */
+  let resolvedPolicy: EffectivePolicy | null = null;
+  function writePolicy(): EffectivePolicy {
+    if (resolvedPolicy === null) resolvedPolicy = requireBindingPolicy(deps, 'mail');
+    return resolvedPolicy;
+  }
+
   // ----- daily caps (DO). A configured cap fails closed when the DO fails; with no cap (null) the action is only
   // counted, and a failure to count is logged and never blocks it. -----
 
@@ -297,7 +311,7 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
 
   /** One unit of today's send quota; refused → false (the caller saves a draft instead). No cap → counted, always true. */
   async function sendAllowedToday(): Promise<boolean> {
-    const limit = cfg.limits.sendPerDay;
+    const limit = capFor(writePolicy(), 'send');
     if (limit === null) {
       await countOnly('send', 1);
       return true;
@@ -372,7 +386,7 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
   /** Saves `draft` in the Drafts role folder (\Seen \Draft) after consuming the drafts quota. */
   async function storeDraft(s: ImapSession, draft: ComposeResult): Promise<MessageId | null> {
     const drafts = await s.roleFolder('drafts');
-    await consumeDaily('drafts', 1, cfg.limits.draftsPerDay);
+    await consumeDaily('drafts', 1, capFor(writePolicy(), 'drafts'));
     const appended = await appendWithHint(s, drafts, draft.bytes, ['\\Seen', '\\Draft'], `check Drafts for ${draft.messageIdHeader}`);
     return appended === null ? null : messageIdOrNull(drafts, appended.uidValidity, appended.uid);
   }
@@ -406,16 +420,16 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
 
   /**
    * Defence in depth right before RCPT TO: the gate's list must be non-empty, ≤ maxRecipients, bare normalized,
-   * every entry allowlisted (with a valid allowlist), and exactly the composed envelope. Anything else → internal,
-   * nothing is sent.
+   * every entry allowlisted by the same policy the gate used (a valid list, draft-only off), and exactly the composed
+   * envelope. Anything else → internal, nothing is sent.
    */
-  function checkedRecipients(gateRecipients: readonly string[], envelope: readonly string[]): string[] {
+  function checkedRecipients(policy: EffectivePolicy, gateRecipients: readonly string[], envelope: readonly string[]): string[] {
     const mismatch = (): BridgeError => new BridgeError('internal', { reason: 'gate_mismatch' });
-    if (cfg.problems.includes('allowlist_invalid')) throw mismatch();
+    if (policy.allowlist.invalid !== false || policy.draftOnly !== false) throw mismatch();
     const env = new Set(envelope);
     const out: string[] = [];
     for (const r of gateRecipients) {
-      if (typeof r !== 'string' || normalizeAddress(r) !== r || !cfg.allowlist.has(r) || !env.has(r) || out.includes(r)) throw mismatch();
+      if (typeof r !== 'string' || normalizeAddress(r) !== r || !isAllowlistedFor(policy, r) || !env.has(r) || out.includes(r)) throw mismatch();
       out.push(r);
     }
     if (out.length === 0 || out.length > LIMITS.maxRecipients || out.length !== env.size) throw mismatch();
@@ -528,9 +542,9 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
       ? req.refs.filter((ref) => !sameFolder(ref.mailbox, target)).length
       : 0;
     // All or nothing, before the first write: the general cap, then the trash cap (a refusal moves nothing).
-    await consumeDaily('mail-updates', req.refs.length, cfg.limits.mailUpdatesPerDay);
+    await consumeDaily('mail-updates', req.refs.length, capFor(writePolicy(), 'mail-updates'));
     if (toTrash > 0) {
-      await consumeDaily('mail-trash', toTrash, cfg.limits.mailTrashPerDay, { reason: TRASH_CAP_REASON, hint: TRASH_CAP_HINT });
+      await consumeDaily('mail-trash', toTrash, capFor(writePolicy(), 'mail-trash'), { reason: TRASH_CAP_REASON, hint: TRASH_CAP_HINT });
     }
 
     const out = new Map<MessageId, UpdateItem>();
@@ -700,12 +714,14 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
     update: (r: MailUpdateRequest) => guarded('mail_update', async (): Promise<MailUpdateResult> => {
       requireFamily('mail.write');
       const req = updateArg(r);
+      writePolicy();
       return withImapSession(deps, sctx, 'write', (s) => runUpdate(s, req));
     }),
 
     saveDraft: (r: ComposeRequest) => guarded('mail_draft', async (): Promise<DraftResult> => {
       const { address } = requireFamily('mail.write');
       const req = composeArg(r);
+      writePolicy();
       return withImapSession(deps, sctx, 'write', async (s) => {
         await s.roleFolder('drafts');   // fail before any work when there is no Drafts folder
         const orig = await loadOriginal(s, req);
@@ -720,6 +736,7 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
       const req = composeArg(r);
       // ≥ 1 recipient after defaults (§7 tool 8): without a reply there are no defaults to wait for.
       if (req.to.length + (req.cc?.length ?? 0) + (req.bcc?.length ?? 0) === 0 && req.reply === undefined) throw invalid('to');
+      const policy = writePolicy();
       return withImapSession(deps, sctx, 'write', async (s) => {
         await s.folders();
         const orig = await loadOriginal(s, req);
@@ -728,12 +745,12 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
         // The message exactly as it would be submitted; its envelope (To + Cc + Bcc after reply defaults) is what the
         // gate decides on. No recipients at all → invalid_input{to}.
         const sendForm = compose('send', address, req, orig, uuid, now);
-        let gate: RecipientGate = decideRecipients(cfg, sendForm.envelopeRecipients);
+        let gate: RecipientGate = decideRecipientsFor(policy, sendForm.envelopeRecipients);
         if (gate.decision === 'send' && !(await sendAllowedToday())) {
           gate = { decision: 'draft', reason: 'daily_send_cap', notAllowlisted: [] };
         }
         if (gate.decision === 'send') {
-          const recipients = checkedRecipients(gate.recipients, sendForm.envelopeRecipients);
+          const recipients = checkedRecipients(policy, gate.recipients, sendForm.envelopeRecipients);
           try {
             await submitSmtp(deps, sctx, { from: address, recipients, message: sendForm.bytes, messageIdHeader: sendForm.messageIdHeader });
           } catch (e) {

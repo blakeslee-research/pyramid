@@ -163,8 +163,8 @@ question is open.
 4. Adding a connector or a whole category follows one documented pattern with a template, skeletons and a
    conformance kit.
 5. The live deployment migrates in place, and every deploy can be rolled back by one step.
-6. Typecheck and the test suites stay green after every phase. Baseline (after P0): `pnpm test` 3,611 passing with 2 expected
-   failures (`test/security/config.test.ts`); `pnpm test:e2e` 53/53.
+6. Typecheck and the test suites stay green after every phase. The current baseline (pass counts, the 2 expected
+   failures in `test/security/config.test.ts`, and `pnpm test:e2e`) is kept in §17.1 only, so it cannot go stale here.
 
 **Non-goals**: runtime-loaded or third-party connectors (the interface only keeps an RPC boundary possible, §6.10);
 multiple owners or tenants; raw provider passthrough or provider-specific tools; a taint or sticky-tag model of the
@@ -906,21 +906,33 @@ declared and appear on the same checklist as removable.
 
 ```ts
 // src/core/policy.ts (pure; imports only types, address, errors)
-export interface EffectivePolicy {
+export interface EffectivePolicy {                       // frozen
   readOnly: boolean;
   draftOnly: boolean;
   allowlist: { set: ReadonlySet<string>; invalid: boolean };
   caps: readonly { scope: 'global' | `tag:${Tag}` | `account:${AccountId}`; action: QuotaAction; limit: number }[];
 }
-export function resolvePolicy(global: PolicySpec, legacy: PolicySpec | null, tags: readonly PolicySpec[],
-                              account: PolicySpec): EffectivePolicy;
+export function resolvePolicy(global: PolicySpec, legacy: PolicySpec | null,
+                              tags: readonly { tag: Tag; policy: PolicySpec | null }[],
+                              account: { id: AccountId; policy: PolicySpec }): EffectivePolicy;
+export function capFor(policy: EffectivePolicy, action: QuotaAction): number | null;   // minimum limit over every scope
+export function policyForBinding(model: GatewayConfig, account: AccountId, category: CategoryId): EffectivePolicy | null;
 ```
 
-The resolver runs per **binding**: `tags` are the policies of the binding's effective tags.
+The resolver takes the already-parsed per-level policies together with the tag names and the account id, which it needs
+to label each cap's scope. It runs per **binding**: `tags` are the binding's effective tags (a per-service binding may
+replace the account's tags), each with its policy, or `null` when the tag is missing from the vocabulary. There is no
+binding-level policy: a binding contributes its tags, never a policy of its own.
+
+`capFor(policy, action)` is the minimum limit over every scope that caps the action (`null` when none does).
+`policyForBinding` returns `null` when the model is invalid or the account or binding is missing; a tag missing from
+the vocabulary forces read-only. Every level is defensively re-checked (`sanitizeLevel`): anything malformed fails
+closed, which means read-only forced, the allowlist emptied and marked `invalid`, and every cap 0.
 
 ### 8.2 "More restrictive", defined per kind
 
-`resolvePolicy` folds `meet` over global, the legacy layer (§7.6), each effective tag in sorted order, then the account.
+`resolvePolicy` folds `meet` over exactly four levels, in this order: global, the legacy layer (§7.6), each effective tag
+(sorted and de-duplicated), then the account. The caps of the legacy layer belong to the global scope.
 
 | Kind | Order (⊑ = at least as restrictive) | Meet |
 |---|---|---|
@@ -934,12 +946,18 @@ from it can never be emailed or invited directly.
 **Monotonicity holds for policy, not for visibility.** Every meet is monotone, so adding a tag, policy item or cap
 never loosens a binding's *policy*; a property test enforces this (SEC-83). Visibility is different: a grant sees a
 binding if *any* of its effective tags was granted (decision 21), so adding a tag to a binding can make it visible to an
-existing grant. §11.3 describes how that is surfaced.
+existing grant. §11.3 describes how that is surfaced. Monotonicity has exactly one inherent exception: declaring a
+*global* outbound allowlist where none was declared widens the effective set from "nobody" to that list, because an
+undeclared global list means nobody and the global list is the ceiling; every other addition can only narrow.
 
 **`draftOnly`** sets the effective allowlist to ∅ for every outbound channel (decision 29): `mail_send` saves a
 draft (never refused, as today) and reports the recipient-gate reason `draft_only`; new calendar attendees are
 stripped; edits and deletions of events that have other participants are refused (gate rule 3); `calendar_respond` is
-refused (rule 4). On a binding without `mail.draft`, a send that must become a draft is refused with
+refused with reason `draft_only` whenever an organizer other than self remains (rule 4; an empty allowlist alone would
+not refuse a response to an event with no organizer, so the flag is checked explicitly). An invitation one can respond
+to always has another participant, so under draft-only the response is in practice refused with reason `draft_only` by
+the existing-participants rule (rule 3), which runs before the respond rule. The gate's reason precedence
+for recipients is: invalid allowlist, then draft-only, then not allowlisted. On a binding without `mail.draft`, a send that must become a draft is refused with
 `gate_refused{reason:'draft_unavailable'}`.
 
 **An undeclared global allowlist means nobody.** Under a declared config, a missing global `outboundAllowlist` is ∅,
@@ -947,6 +965,23 @@ not "everyone": every `mail_send` becomes a draft and every new attendee is stri
 (decision 22). Legacy synthesis keeps today's default (`[MAIL_ADDRESS]` when `OUTBOUND_ALLOWLIST` is absent, §7.5).
 
 ### 8.3 Where each policy is enforced
+
+**P2 plugs in as a strangler.** The mail, calendar and contacts services obtain the effective policy of the legacy
+`icloud` account's binding through `requireBindingPolicy(deps, category)`. It derives the typed model from the same
+parsed `Config` the service already holds (`getGatewayConfigFor(env, cfg)`) and resolves the policy. It is called after
+input validation and the capability check and before the first upstream call, on write and send paths only; reads never
+consult policy. It fails closed: if the policy cannot be computed (the model throws or is invalid, or the account or
+binding is missing), a send or write fails with `internal` and reason `policy_unavailable`, so nothing is sent, no draft
+is saved and nothing is written; if the effective policy is read-only, it fails with `disabled` and reason `read_only`.
+This cannot reduce availability on the live worker, because the binding is synthesized under exactly the condition under
+which the capability family is effective today. Read-only is therefore enforced at this accessor from P2 on; the
+structural enforcement (§8.5: no write routes, no write scopes) still arrives with the connector phases.
+
+What stays on the flat `Config` until later phases: the shared-calendar write rule and the calendar writable flags (a
+binding setting, not policy); self addresses (identity); account information and the owner page (until the new tool
+surface phase); the capability-family switches and the tool listing; the linked read-only services; the IMAP login
+quota. The existing `Config`-based gate functions remain as thin adapters over the policy-based ones until the category
+phase, so the existing gate tests stay unchanged.
 
 | Step | What it enforces |
 |---|---|
@@ -969,6 +1004,25 @@ to the scheme below one deploy before anything writes it.
 | account | `<action>@a:<account>` |
 | legacy alias: account `icloud` | bare `<action>` (today's `send`, `drafts`, …) |
 | IMAP logins per minute | `imap-logins` for `icloud`; `imap-logins@a:<account>` otherwise |
+
+The legacy `icloud` account keeps the bare `<action>` key, the bare login-rate key and the bare lease kinds. Keys are
+built by `quotaKeyFor(scope, action)` and `storageKeyFor(account, concern)` in `src/state/state-keys.ts`, a pure module
+that both the real Durable Object and the test fake import. The Durable Object's validators reject the suffixed forms
+for the literal account `icloud`: a suffixed quota key would split today's counter, and a suffixed lease kind would
+double the connection pool.
+
+**In P2 every service still uses today's bare keys** through the existing single-key methods, with the limit from
+`capFor`. A global or tag cap is thereby enforced against the bare counter, which is exact while only one account
+writes. When the category phase moves to per-scope counters, a newly scoped counter starts at zero that day: a one-day
+loosening that only arises if the file declares such caps. This is a known, accepted limit.
+
+**The multi-scope method** (signature frozen once shipped):
+`consumeQuotas(items: readonly { key: string; amount: number; limit: number | null }[])` returns
+`{ allowed: true, used: number[] }` or `{ allowed: false, index, used, limit }`. It takes 1 to 32 items with distinct
+daily keys; a `null` limit counts without capping; all rows are read first and nothing is written if any capped item
+would exceed its limit. It shares rows with the single-key methods. It ships in D2 with no caller; the existing
+non-atomic double charges (mail updates then trash; deletes then calendar writes) stay as they are until the category
+phase switches to it.
 
 Every scope a write touches is counted even without a cap, matching today's `countQuota`, so usage can be reported per
 tag and per account. Cap maxima come from each category's `quotaActions` (`maxDaily`); today's values
@@ -1755,7 +1809,10 @@ previous version ([known issues: code updates](https://developers.cloudflare.com
 The `icloud` account keeps using exactly today's storage: the circuit in `control.circuit_*`; quota keys `send`,
 `drafts`, … and `imap-logins`; lease kinds `imap` and `smtp`; cache keys `dav:caldav`, `dav:carddav` and
 `mail:folders`; the `card_index` table; idempotency keys `tool:key`; and NULL `account` columns in `audit` and
-`backups`. One function, `storageKeyFor(account, concern)`, selects the path. v4 copies no data, so during deploy
+`backups`. Two pure functions in `src/state/state-keys.ts`, `quotaKeyFor(scope, action)` and
+`storageKeyFor(account, concern)`, select the path; the real object and the test fake import the same module. The
+Durable Object's validators reject the suffixed quota-key and lease-kind forms for the literal account `icloud`, so a
+suffixed key cannot split today's counter and a suffixed lease kind cannot double the connection pool. v4 copies no data, so during deploy
 overlap and after any rollback, old and new code read and write the same rows for the live account. The cost is that
 the id `icloud` is immutable. No other account has an alias: nothing is linked on the live deployment (decision 24), so
 `m365` and `gmail` start in the new tables.
@@ -1776,7 +1833,7 @@ or fixed key and are unaffected.
 |---|---|---|---|---|
 | D0 | P0 | tolerant reader; `nodejs_compat_do_not_populate_process_env` and the `env`-import scan rule (`disallow_importable_env` waits for D4b, §6.9); DO code-update mode; owner page shows the schema version through optional fields on `storageStats()`; contacts provenance **reader** accepts both markers (§10.3) | schema unchanged (v3); nothing writes the new marker yet | `/mcp` from Claude; owner page shows v3; `pnpm test:boot` on the Mac (owner pre-deploy check) |
 | D1 | P1 | typed config model built alongside today's `Config` (§7.3); dark-launch call of `getGatewayConfig` whose result nothing consumes; synthesis; legacy safety layer (inactive until accounts are declared) | no state change; `Config` and its parser are unchanged | `account_info` identical to the D0 capture |
-| D2 | P2 | policy resolver; gate over `EffectivePolicy`; `consumeQuotas` method (no caller); widened DO argument validation: quota keys (§8.4), lease kinds gain the per-account forms `imap@<account>` and `smtp@<account>`, and the cache-key pattern gains the capability-probe prefix `caps:` and the connector-cache prefix `c:<account>:<connector>:` (C§2.4) | DO API additive; nothing writes the new forms before D4b | usage counters in `account_info` continue |
+| D2 | P2 | pure policy resolver; gate over `EffectivePolicy`, with the `Config`-based gate functions kept as adapters; binding-policy accessor `requireBindingPolicy` called by the mail, calendar and contacts services on write and send paths (§8.3); `consumeQuotas` method (no caller); `src/state/state-keys.ts`; widened DO argument validation: quota keys (§8.4), lease kinds gain the per-account forms `imap@<account>` and `smtp@<account>`, and the cache-key pattern gains the capability-probe prefix `caps:` and the connector-cache prefix `c:<account>:<connector>:` (C§2.4); the suffixed forms are rejected for the literal account `icloud` | DO API additive; D2 changes no schema and writes only forms D1 already writes (no caller for the new method, and no service passes a scoped key, lease kind or cache key), so rolling back to D1 is safe; a rollout test pins this | usage counters in `account_info` continue; a mail send and a draft from Claude behave as before |
 | D3 | P3 | schema v4; the new DO methods (no callers) | D2 has the tolerant reader: v4 > 3 but `min_reader` 3 ≤ 3, so it opens and ignores the new tables and NULL columns | at least one day after D0; owner page shows v4/3; optionally L10 |
 | D4a | P4a | protocol code moved, re-export shims | no behaviour change | a mail search from Claude |
 | D4b | P4b | handles, sessions, secrets broker, send recipes behind today's Services and Egress shapes; first callers of the P3 methods; `disallow_importable_env` (§6.9) | D3 has the methods; rollback leaves new tables unused | a mail search and a calendar listing from Claude |
@@ -1936,7 +1993,7 @@ query lists, snapshot routes, inspectors by id, scopes), implement the interface
 
 ### 17.1 Keeping the suites green
 
-Every phase ends with `pnpm typecheck` clean, `pnpm test` at 3,611+N passing with exactly the 2 known failures
+Every phase ends with `pnpm typecheck` clean, `pnpm test` at 3,775+N passing (the count after P1) with exactly the 2 known failures
 (`test/security/config.test.ts:206`), and `pnpm test:e2e` passing in full. Tests whose assertions change (tool shapes in
 P6, strings in P10) are rewritten in the same PR, never deleted without a replacement, and each PR states its
 pass-count delta.
@@ -2023,7 +2080,7 @@ each requirement with; a requirement counts as met only when its test passes in 
 |---|---|---|---|---|---|---|
 | P0 | tolerant reader (exported pure `migrateSchema(sql, migrations)`, exported `MIGRATIONS`, guarded add-column step type); re-runnable migration harness; `nodejs_compat_do_not_populate_process_env`, the `env`-import scan rule and the DO code-update mode (`disallow_importable_env` moves to P4b); `stateCall`; schema view on owner page (optional `schemaVersion`, `minReader`, `codeVersion` on the existing `storageStats()`); contacts provenance reader for both markers | `state/bridge-state.ts`, `core/state.ts` (`StorageStats`, `stateCall`), `fakes/fake-state.ts`, `auth/pages.ts`, `contacts/vcard-map.ts`, `wrangler.jsonc`, `security/config.test.ts`, `security/source-scan.test.ts`, new `unit/state/migration-compat.test.ts`, `unit/state/state-call.test.ts`, `security/env-isolation.test.ts`, `unit/contacts/provenance-marker.test.ts`, updated `unit/state/backup.test.ts`, `unit/auth/pages.test.ts`; operator docs `DEPLOY.md`, `SECURITY.md`, `OPERATIONS.md` | ~17 / ~0.5k | SEC-91, 99 (P0 part: process.env flag, `env`-import scan rule, runtime test), 105, 113 (reader); D0 live; sign-in works; the owner runs `pnpm test:boot` on the Mac before deploying | today's code | low, **ships first** |
 | P1 | typed config model built alongside today's `Config` (not derived from it), synthesis, legacy safety layer, `getGatewayConfig` dark launch, `check:config` self-check (no tag diff; that is P7) | `src/config/{schema,connectors,load,pyramid.config}.ts`, new exports in `core/config.ts`, the dark-launch call in `app.ts`, the scan and shipped-config tests, a frozen copy of the D0 parser under `test/fixtures/`, five new test files under `test/unit/config/`, the self-check runner and its vitest config, `package.json`, `tsconfig.json`, two operator docs | ~20 / ~2.2k, mostly tests | SEC-94, SEC-102 (model-level test; its end-to-end clause lands with the phase where the mail connector consumes the binding, P4c); `account_info` and `tools/list` byte-identical to D0, by construction and guarded by the frozen-parser comparison (§7.7) | D0 | low |
-| P2 | policy resolver; gate over `EffectivePolicy`; `consumeQuotas` method; widened quota, lease and cache key validation | `core/policy.ts`, `core/gate.ts`, `state/*`, `fake-state.ts` | 12 / ~1.5k | SEC-83 property test; gate tests unchanged | D1 | low |
+| P2 | policy resolver; gate over `EffectivePolicy` (the `Config`-based gate functions stay as adapters); binding-policy accessor wired into the mail, calendar and contacts services; `consumeQuotas` method; widened quota, lease and cache key validation | the pure policy module, the gate, the binding-policy accessor, `getGatewayConfigFor` in the loader, `state/state-keys.ts`, the state API, the Durable Object and `fake-state.ts`, the three services and the iCal mapping, two small tool and audit vocabularies, a frozen copy of the D1 gate under `test/fixtures/`, about a dozen test files | ~30 / ~1.7k, mostly tests | SEC-83 property test; gate tests unchanged, through the adapters; the policy-based gate equals the frozen D1 gate over a fixed matrix and 2,000 seeded random environments; D2 → D1 rollout test | D1 | low |
 | P3 | schema v4; new DO methods without callers | `state/bridge-state.ts`, `core/state.ts`, `fake-state.ts` | 8 / ~1.8k | SEC-91 (migration tests at the v4 step); D3 → D2 → D3 rehearsal | D2 | **high: the storage step** |
 | P4a | move protocol code; re-export shims | `protocols/*`, shims, scan paths | ~100 moved, small diff | e2e files unchanged | D3 | low |
 | P4b | contract types, handles, IMAP chokepoint, sessions, secrets broker, send recipes, oauth vault; Services facade and today's Egress shape kept | `gateway/*`, `core/egress.ts`, `core/secrets.ts`, `protocols/imap/client.ts`, scan rules | ~30 / ~8k | SEC-75, 76, 77 (manifest hosts and host patterns), 78, 84, 85, 90, 93, 98, 99 (P4b part: `disallow_importable_env` pinned, the test strategy for it settled, connector-tree scan rules), 100, 109; e2e files unchanged except helpers; the owner's `pnpm test:boot` on the Mac passes under the production flags | D4a | medium |
@@ -2132,7 +2189,7 @@ them, and a genuine conflict is put to the owner before the design changes. All 
 19. Connector authoring is a first-class deliverable: an authoring guide, a minimal template connector, and a reusable
     conformance test kit every connector in a category must pass.
 20. Delivery: after sign-off, a phased build that keeps typecheck and the test suites green after every phase
-    (baseline after P0: typecheck clean; `pnpm test` 3,611 pass with 2 expected failures in
+    (baseline after P1: typecheck clean; `pnpm test` 3,775 pass with 2 expected failures in
     test/security/config.test.ts; `pnpm test:e2e` 53/53).
 21. Grant visibility is ANY matching tag: a grant sees a service of an account if at least one of that service's
     effective tags was ticked at consent.

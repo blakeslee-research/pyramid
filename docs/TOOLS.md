@@ -159,7 +159,7 @@ Besides `code`, `message`, `retryable` and `correlationId`, an error can carry `
 | `not_found` | no | The item no longer exists (`reason: "not_invited"` when you are not among an event's attendees). |
 | `stale_id` | no | The mailbox changed since this id was issued; search again for fresh ids. |
 | `conflict` | no | The item changed since it was read; fetch it again and retry with the new etag. |
-| `gate_refused` | no | Refused by the safety policy. `reason` is one of `participants_not_allowlisted`, `organizer_not_allowlisted`, `shared_calendar`, `participant_mismatch`, `protected_folder` (with `field`), `contact_point_protected` (with `field`), `duplicate_contact_name` (with `field` and `ids`). Most come with a `hint`. |
+| `gate_refused` | no | Refused by the safety policy. `reason` is one of `participants_not_allowlisted`, `organizer_not_allowlisted`, `draft_only`, `shared_calendar`, `participant_mismatch`, `protected_folder` (with `field`), `contact_point_protected` (with `field`), `duplicate_contact_name` (with `field` and `ids`). Most come with a `hint`.<br>`draft_only`: the account is set to drafts only, so `calendar_respond` to an invitation, and any edit or deletion of an event that has other participants, is refused with this reason. It cannot occur with the shipped config file. |
 | `readonly_calendar` | no | That calendar is read-only. |
 | `daily_cap_reached` | no | Returned only if the owner has set a daily limit for this action and it has been reached (`limit`; the Trash limit adds `reason: "daily_trash_cap"` and a `hint`). With the shipped configuration no limit is set and this error does not occur. |
 | `busy` | yes | The mailbox is busy with other requests; retry in a few seconds. |
@@ -169,10 +169,10 @@ Besides `code`, `message`, `retryable` and `correlationId`, an error can carry `
 | `upstream_unavailable` | yes | iCloud is temporarily unavailable; retry later (`reason` may be `starttls_missing`, `recipient_rejected`, `xml_rejected`, and others). |
 | `upstream_auth_failed` | no | iCloud rejected the app-specific password. If the Apple Account password was changed, all app-specific passwords were revoked; the owner must create a new one and update the Worker secret. |
 | `circuit_open` | no | iCloud access is paused after repeated authentication failures. The owner must update the app-specific password and reset the breaker on the owner page. |
-| `disabled` | no | This capability is disabled. |
+| `disabled` | no | This capability is disabled.<br>`reason: "read_only"`: a write or send to a service whose policy is read-only; nothing was changed. It cannot occur with the shipped config file, which declares no policies. |
 | `outcome_unknown` | no | The write may or may not have been applied. Check the current state before retrying. |
 | `in_progress` | yes | The same idempotency key is still being processed. |
-| `internal` | no | Internal error. `reason: "backup_failed"` means the backup that must precede a change could not be stored, so nothing was changed. |
+| `internal` | no | Internal error. `reason: "backup_failed"` means the backup that must precede a change could not be stored, so nothing was changed.<br>`reason: "policy_unavailable"`: the service's policy could not be resolved, so the write or send was refused before anything was sent, saved or written; reads still work. With the shipped config file this happens only on an internal failure. |
 
 For the owner's view of causes and fixes, see [OPERATIONS.md](OPERATIONS.md#troubleshooting).
 
@@ -349,7 +349,7 @@ At least one action is required.
 | Field | Meaning |
 |---|---|
 | `disposition` | `sent` = accepted by iCloud's SMTP server; `draft` = **not sent**, saved in Drafts. |
-| `gate` | `{ "decision": "send", "recipients": […] }` or `{ "decision": "draft", "reason": "not_allowlisted" \| "allowlist_invalid" \| "daily_send_cap", "notAllowlisted": […] }` |
+| `gate` | `{ "decision": "send", "recipients": […] }` or `{ "decision": "draft", "reason": "not_allowlisted" \| "allowlist_invalid" \| "draft_only" \| "daily_send_cap", "notAllowlisted": […] }`. `draft_only`: the owner set this account to drafts only, so every send is saved as a draft (cannot occur with the shipped config file). |
 | `draftId` | The saved draft's id when it was saved as a draft. |
 | `sentCopySaved` | After sending, whether a copy was saved to Sent. `null` when nothing was sent. |
 | `outcome` | A plain-English sentence: "Sent." (plus a note if the Sent copy failed), or "Not sent: saved as a draft …". |

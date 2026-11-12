@@ -11,7 +11,9 @@ import type { DailyCap } from '../core/config';
 import type { AppDeps, ServiceContext } from '../core/context';
 import { credentialFingerprint } from '../core/credentials';
 import { BridgeError } from '../core/errors';
-import { checkCalendarWrite, type AttendeeGate } from '../core/gate';
+import { checkCalendarWrite, type AttendeeGate, type GateView } from '../core/gate';
+import { capFor, type EffectivePolicy } from '../core/policy';
+import { requireBindingPolicy } from '../config/binding-policy';
 import { decodeCursor, decodePathId, encodeCursor, encodePathId, queryHash, type CalendarId, type EventId } from '../core/ids';
 import { LIMITS } from '../core/limits';
 import type { DailyQuotaKey } from '../core/state';
@@ -64,7 +66,19 @@ export function createCalendarService(deps: AppDeps, sctx: ServiceContext): Cale
   const dav = new DavClient({ egress: deps.egress, service: 'caldav', state, fingerprint: () => credentialFingerprint(deps.env), log, sctx });
   const caldav = new CalDav(dav, () => discoverHome(dav, 'caldav', state));
   const ownerTz = cfg.timeZone;
-  const ctx = (): BuildContext => ({ cfg, nowMs: deps.now() });
+  /**
+   * The calendar binding's effective policy (GATEWAY-DESIGN §8), resolved once per instance. Called by every write
+   * after input validation and before any I/O: no policy → internal{policy_unavailable}, read-only →
+   * disabled{read_only}, and nothing is written. Reads never call it.
+   */
+  let resolvedPolicy: EffectivePolicy | null = null;
+  function writePolicy(): EffectivePolicy {
+    if (resolvedPolicy === null) resolvedPolicy = requireBindingPolicy(deps, 'calendar');
+    return resolvedPolicy;
+  }
+  /** The gate rules' input: the policy's allowlist and draft-only flag, and the owner's own addresses (identity). */
+  const gateView = (): GateView => ({ policy: writePolicy(), selfAddresses: cfg.selfAddresses });
+  const ctx = (): BuildContext => ({ cfg, nowMs: deps.now(), gate: gateView() });
 
   function require(family: 'calendar.read' | 'calendar.write'): void {
     if (cfg.dav === null || cfg.effective[family] !== true) throw new BridgeError('disabled');
@@ -179,7 +193,7 @@ export function createCalendarService(deps: AppDeps, sctx: ServiceContext): Cale
   async function commitEdit(eventId: EventId, home: DavHome, path: string, etag: string, original: string,
     out: ReturnType<typeof editEvent>, op: string): Promise<CalendarWriteResult> {
     const body = assertBody(out.ics, out.expected);
-    await consume('calendar-writes', cfg.limits.calendarWritesPerDay);
+    await consume('calendar-writes', capFor(writePolicy(), 'calendar-writes'));
     const backupId = await backup('update', eventId, original);
     const res = await withOutcomeHint(() => caldav.putEvent(home, path, body, etag));
     logGate(out.gate, op);
@@ -288,7 +302,9 @@ export function createCalendarService(deps: AppDeps, sctx: ServiceContext): Cale
     async createEvent(i): Promise<CalendarWriteResult> {
       require('calendar.write');
       if (i === null || typeof i !== 'object') throw new BridgeError('invalid_input', { field: 'summary' });
-      // 1. Typed input only → the complete body (pure; fails before any network I/O).
+      // 1. Typed input only → the complete body (pure; fails before any network I/O). It validates and applies the
+      // attendee gate together, so the policy is resolved just before it.
+      writePolicy();
       const built = buildNewEvent(i, ctx());
       // 2. Target calendar: the given id, or the default from a listing.
       let home: DavHome;
@@ -308,7 +324,7 @@ export function createCalendarService(deps: AppDeps, sctx: ServiceContext): Cale
       await probeWritable(home, calendarPath);
       // 4. SEC-43 assertion on the exact bytes, then quota, then PUT If-None-Match: *.
       const body = assertBody(built.ics, built.expected);
-      await consume('calendar-writes', cfg.limits.calendarWritesPerDay);
+      await consume('calendar-writes', capFor(writePolicy(), 'calendar-writes'));
       const res = await withOutcomeHint(() => caldav.createEvent(home, calendarPath, built.uid, body));
       logGate(built.gate, 'create');
       return { eventId: encodePathId('e1', res.path), etag: res.etag, recurrenceId: null, gate: built.gate, backupId: null };
@@ -320,6 +336,7 @@ export function createCalendarService(deps: AppDeps, sctx: ServiceContext): Cale
       if (i.scope !== 'this' && i.scope !== 'all') throw new BridgeError('invalid_input', { field: 'scope' });
       const changes: EventFields = i.changes;
       if (changes === null || typeof changes !== 'object') throw new BridgeError('invalid_input', { field: 'changes' });
+      writePolicy();
       const { home, path, original } = await readForWrite(i.eventId, etag);
       const req: EditRequest = { kind: 'update', scope: i.scope, changes, ...(i.recurrenceId !== undefined ? { recurrenceId: i.recurrenceId } : {}) };
       const out = runEdit(original, req, 'update');
@@ -331,6 +348,7 @@ export function createCalendarService(deps: AppDeps, sctx: ServiceContext): Cale
       const etag = checkEtag(i?.etag);
       if (i.scope !== 'this' && i.scope !== 'all') throw new BridgeError('invalid_input', { field: 'scope' });
       if (i.scope === 'this' && i.recurrenceId === undefined) throw new BridgeError('invalid_input', { field: 'recurrenceId' });
+      writePolicy();
       const { home, path, original } = await readForWrite(i.eventId, etag);
       if (i.scope === 'this') {
         const out = runEdit(original, { kind: 'delete-instance', recurrenceId: i.recurrenceId! }, 'delete');
@@ -340,13 +358,13 @@ export function createCalendarService(deps: AppDeps, sctx: ServiceContext): Cale
       const root = parseIcs(original);
       let gate: AttendeeGate;
       try {
-        gate = existingParticipantsGate(root, cfg);
+        gate = existingParticipantsGate(root, gateView());
       } catch (e) {
         if (e instanceof BridgeError && e.code === 'gate_refused') log.warn('gate', { cid, decision: `refused:${e.detail.reason ?? ''}`, reason: 'delete' });
         throw e;
       }
-      await consume('deletes', cfg.limits.deletesPerDay);
-      await consume('calendar-writes', cfg.limits.calendarWritesPerDay);
+      await consume('deletes', capFor(writePolicy(), 'deletes'));
+      await consume('calendar-writes', capFor(writePolicy(), 'calendar-writes'));
       const backupId = await backup('delete', i.eventId, original);
       await withOutcomeHint(() => caldav.deleteEvent(home, path, etag));
       logGate(gate, 'delete');
@@ -357,6 +375,7 @@ export function createCalendarService(deps: AppDeps, sctx: ServiceContext): Cale
       require('calendar.write');
       const etag = checkEtag(i?.etag);
       if (i.response !== 'accepted' && i.response !== 'declined' && i.response !== 'tentative') throw new BridgeError('invalid_input', { field: 'response' });
+      writePolicy();
       const { home, path, original } = await readForWrite(i.eventId, etag);
       const req: EditRequest = { kind: 'respond', response: i.response, ...(i.recurrenceId !== undefined ? { recurrenceId: i.recurrenceId } : {}) };
       const out = runEdit(original, req, 'respond');

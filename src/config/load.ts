@@ -691,8 +691,24 @@ let memo: { cfg: Config; generation: number; names: readonly string[]; presence:
 export function getGatewayConfig(env: Env): GatewayConfig {
   const override = isTestMode() ? gatewayOverride : null;
   if (override !== null && override.failWith !== null) throw override.failWith;
+  let cfg: Config;
   try {
-    const cfg = getConfig(env);
+    cfg = getConfig(env);
+  } catch {
+    return invalidModel(false);
+  }
+  return getGatewayConfigFor(env, cfg);
+}
+
+/**
+ * The gateway model for `env`, derived from `cfg` (the `Config` the caller already holds: getConfig(env) in the Worker,
+ * a parsed test Config in tests). Same memo and test seam as getGatewayConfig. Never throws (outside the test seam's
+ * forced failure).
+ */
+export function getGatewayConfigFor(env: Env, cfg: Config): GatewayConfig {
+  const override = isTestMode() ? gatewayOverride : null;
+  if (override !== null && override.failWith !== null) throw override.failWith;
+  try {
     const generation = overrideGeneration;
     if (memo !== null && memo.cfg === cfg && memo.generation === generation && memo.presence === presenceOf(env, memo.names)) return memo.model;
     const literal = override !== null ? override.literal : shippedConfig;

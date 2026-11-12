@@ -6,12 +6,13 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { assertParticipants, buildNewEvent, type BuildContext } from '../../../src/calendar/ical-map';
 import { __setIcsMutatorForTest } from '../../../src/calendar/service';
 import { BridgeError } from '../../../src/core/errors';
+import { policyOfConfig } from '../../../src/core/gate';
 import { PLAIN } from '../../fixtures/ical/events';
 import { CAL, calendarBed, rejectsWith } from '../../fixtures/dav/calendar/setup';
 import { testConfig, TEST_PASSWORD } from '../../fakes/test-deps';
 
 const cfg = testConfig({ OWNER_TIMEZONE: 'Europe/Berlin' });
-const ctx: BuildContext = { cfg, nowMs: Date.UTC(2026, 10, 11, 12) };
+const ctx: BuildContext = { cfg, nowMs: Date.UTC(2026, 10, 11, 12), gate: { policy: policyOfConfig(cfg), selfAddresses: cfg.selfAddresses } };
 const ATTACK = { email: 'friend@example.org', name: 'x:mailto:evil@x.com;X=' };
 const when = { start: { dateTime: '2026-11-20T12:00', timeZone: 'Europe/Berlin' }, end: { dateTime: '2026-11-20T13:00', timeZone: 'Europe/Berlin' } };
 

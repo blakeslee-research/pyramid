@@ -27,7 +27,9 @@ import type {
   ConnectArmTake, ControlState, EnrollInput, EnrollOutcome, EnrollmentState, IdemBeginResult, LeaseKind, LeaseResult, LockoutScope,
   LockoutStatus, OnceNamespace, QuotaKey, QuotaResult, StorageStats, StoredCredential, UseKind,
   DailyQuotaKey, LinkedAccountInfo, LinkedAccountRecord, LinkedProviderKey,
+  AccountLeaseKind, QuotaItem, QuotasResult, ScopedCacheKey, ScopedDailyQuotaKey, ScopedQuotaKey,
 } from '../core/state';
+import { isCacheKey, isDailyQuotaKey, isLeaseKind, isQuotaKey, MAX_QUOTA_ITEMS } from './state-keys';
 
 // ---------------------------------------------------------------------------------------------
 // Constants
@@ -37,12 +39,9 @@ const ONCE_NS = ['authcode', 'sent-append'] as const;
 const PURPOSES = ['register', 'login', 'consent', 'add-passkey'] as const;
 const LOCKOUT_SCOPES = ['passkey', 'setup', 'setup-global'] as const;
 const USE_KINDS = ['webauthn', 'owner-action'] as const;
-const LEASE_KINDS = ['imap', 'smtp'] as const;
-const QUOTA_KEYS = ['send', 'drafts', 'mail-updates', 'mail-trash', 'calendar-writes', 'contact-writes', 'deletes', 'imap-logins'] as const;
-/** Keys countQuota accepts: the per-day action families (never the per-minute imap-logins). */
-const DAILY_QUOTA_KEYS = ['send', 'drafts', 'mail-updates', 'mail-trash', 'calendar-writes', 'contact-writes', 'deletes'] as const;
+// Quota keys, lease kinds and cache keys are checked by ./state-keys (today's fixed forms plus the per-scope and
+// per-account forms of GATEWAY-DESIGN §8.4; countQuota and consumeQuotas take per-day keys only, never imap-logins).
 const QUOTA_WINDOWS = ['utc-day', 'minute'] as const;
-const CACHE_KEYS = ['dav:caldav', 'dav:carddav', 'mail:folders'] as const;
 const BACKUP_KINDS = ['event', 'contact'] as const;
 const BACKUP_OPS = ['update', 'delete'] as const;
 const IDEM_OUTCOMES = ['done', 'unknown', 'failed'] as const;
@@ -122,6 +121,30 @@ function oneOf<T extends string>(v: unknown, allowed: readonly T[], what: string
 function bool(v: unknown, what: string): boolean {
   if (typeof v !== 'boolean') throw invalidArg(what);
   return v;
+}
+/** A key/kind accepted by a ./state-keys validator. */
+function keyArg<T extends string>(v: unknown, ok: (x: unknown) => boolean, what: string): T {
+  if (typeof v !== 'string' || !ok(v)) throw invalidArg(what);
+  return v as T;
+}
+/** consumeQuotas items: a plain array of 1..MAX_QUOTA_ITEMS plain objects with exactly key/amount/limit; distinct per-day keys. */
+function quotaItemsArg(v: unknown): QuotaItem[] {
+  if (!Array.isArray(v) || v.length < 1 || v.length > MAX_QUOTA_ITEMS) throw invalidArg('items');
+  const seen = new Set<string>();
+  return v.map((x: unknown): QuotaItem => {
+    if (x === null || typeof x !== 'object' || Array.isArray(x)) throw invalidArg('items[]');
+    const proto = Object.getPrototypeOf(x) as unknown;
+    if (proto !== Object.prototype && proto !== null) throw invalidArg('items[]');
+    const keys = Object.keys(x);
+    if (keys.length !== 3 || !keys.includes('key') || !keys.includes('amount') || !keys.includes('limit')) throw invalidArg('items[]');
+    const o = x as Record<string, unknown>;
+    const key = keyArg<QuotaItem['key']>(o.key, isDailyQuotaKey, 'items[].key');
+    if (seen.has(key)) throw invalidArg('items[].key');
+    seen.add(key);
+    const amount = num(o.amount, 'items[].amount');
+    const limit = o.limit === null ? null : num(o.limit, 'items[].limit');
+    return { key, amount, limit };
+  });
 }
 function obj(v: unknown, what: string): Record<string, unknown> {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) throw invalidArg(what);
@@ -739,8 +762,8 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
 
   // ----- leases -----
 
-  async acquireLease(kind: LeaseKind, holder: string, ttlMs: number, max: number): Promise<LeaseResult> {
-    oneOf(kind, LEASE_KINDS, 'kind');
+  async acquireLease(kind: LeaseKind | AccountLeaseKind, holder: string, ttlMs: number, max: number): Promise<LeaseResult> {
+    keyArg(kind, isLeaseKind, 'kind');
     S512(holder, 'holder');
     const ttl = positive(ttlMs, 'ttlMs');
     const cap = positive(max, 'max');
@@ -760,19 +783,21 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
     });
   }
 
-  async releaseLease(kind: LeaseKind, holder: string): Promise<void> {
-    oneOf(kind, LEASE_KINDS, 'kind');
+  async releaseLease(kind: LeaseKind | AccountLeaseKind, holder: string): Promise<void> {
+    keyArg(kind, isLeaseKind, 'kind');
     S512(holder, 'holder');
     this.#tx(() => { this.#sql.exec('DELETE FROM leases WHERE kind = ? AND holder = ?', kind, holder); });
   }
 
   // ----- quotas -----
 
-  async consumeQuota(key: QuotaKey, amount: number, limit: number, window: 'utc-day' | 'minute'): Promise<QuotaResult> {
-    oneOf(key, QUOTA_KEYS, 'key');
+  async consumeQuota(key: QuotaKey | ScopedQuotaKey, amount: number, limit: number, window: 'utc-day' | 'minute'): Promise<QuotaResult> {
+    keyArg(key, (k) => isQuotaKey(k, 'utc-day') || isQuotaKey(k, 'minute'), 'key');
     num(amount, 'amount');
     num(limit, 'limit');
     const win = oneOf(window, QUOTA_WINDOWS, 'window');
+    // A scoped daily key needs the UTC-day window, a scoped login key the minute window (today's keys take either).
+    if (!isQuotaKey(key, win)) throw invalidArg('window');
     return this.#tx((): QuotaResult => {
       const span = WINDOW_MS[win];
       const winId = Math.floor(this.#now() / span);
@@ -792,8 +817,8 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
    * Non-enforcing count for a per-day action with no cap configured: adds `amount` to today's (UTC day) row of the same
    * counter consumeQuota uses, so a cap set later the same day sees today's usage. Saturates at MAX_SAFE_INTEGER; 0 reads.
    */
-  async countQuota(key: DailyQuotaKey, amount: number): Promise<{ used: number }> {
-    oneOf(key, DAILY_QUOTA_KEYS, 'key');
+  async countQuota(key: DailyQuotaKey | ScopedDailyQuotaKey, amount: number): Promise<{ used: number }> {
+    keyArg(key, isDailyQuotaKey, 'key');
     num(amount, 'amount');
     return this.#tx((): { used: number } => {
       const span = WINDOW_MS['utc-day'];
@@ -805,6 +830,38 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
       this.#sql.exec(`INSERT INTO quotas (key, win, win_id, used, expires_at) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT (key, win, win_id) DO UPDATE SET used = excluded.used`, key, 'utc-day', winId, next, (winId + 1) * span);
       return { used: next };
+    });
+  }
+
+  /**
+   * Several per-day counters in ONE transaction (GATEWAY-DESIGN §8.2; D2: no caller yet, signature frozen). Every row is
+   * read first; if any capped item would exceed its limit, the first such index is returned and nothing is written;
+   * otherwise each item with amount > 0 is added (capped: used + amount; null limit: saturating, as countQuota). Same
+   * rows as consumeQuota('…', …, 'utc-day') and countQuota for the same key.
+   */
+  async consumeQuotas(items: readonly QuotaItem[]): Promise<QuotasResult> {
+    const list = quotaItemsArg(items);
+    return this.#tx((): QuotasResult => {
+      const span = WINDOW_MS['utc-day'];
+      const winId = Math.floor(this.#now() / span);
+      const used = list.map((it) => this.#first<{ used: number }>(
+        'SELECT used FROM quotas WHERE key = ? AND win = ? AND win_id = ?', it.key, 'utc-day', winId)?.used ?? 0);
+      for (let i = 0; i < list.length; i++) {
+        const it = list[i]!;
+        const u = used[i]!;
+        if (it.limit !== null && u + it.amount > it.limit) return { allowed: false, index: i, used: u, limit: it.limit };
+      }
+      const out: number[] = [];
+      for (let i = 0; i < list.length; i++) {
+        const it = list[i]!;
+        const u = used[i]!;
+        if (it.amount === 0) { out.push(u); continue; }
+        const next = it.limit === null ? Math.min(Number.MAX_SAFE_INTEGER, u + it.amount) : u + it.amount;
+        this.#sql.exec(`INSERT INTO quotas (key, win, win_id, used, expires_at) VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT (key, win, win_id) DO UPDATE SET used = excluded.used`, it.key, 'utc-day', winId, next, (winId + 1) * span);
+        out.push(next);
+      }
+      return { allowed: true, used: out };
     });
   }
 
@@ -844,8 +901,8 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
 
   // ----- cache -----
 
-  async cacheGet(key: CacheKey): Promise<string | null> {
-    oneOf(key, CACHE_KEYS, 'key');
+  async cacheGet(key: CacheKey | ScopedCacheKey): Promise<string | null> {
+    keyArg(key, isCacheKey, 'key');
     return this.#tx(() => {
       const e = this.#first<{ value: string; expires_at: number }>('SELECT value, expires_at FROM cache WHERE key = ?', key);
       if (e === undefined) return null;
@@ -857,8 +914,8 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
     });
   }
 
-  async cachePut(key: CacheKey, value: string, ttlSec: number): Promise<void> {
-    oneOf(key, CACHE_KEYS, 'key');
+  async cachePut(key: CacheKey | ScopedCacheKey, value: string, ttlSec: number): Promise<void> {
+    keyArg(key, isCacheKey, 'key');
     str(value, 'value', MAX_CACHE_VALUE, true);
     const ttl = positive(ttlSec, 'ttlSec');
     this.#tx(() => {
@@ -868,8 +925,8 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
     });
   }
 
-  async cacheDelete(key: CacheKey): Promise<void> {
-    oneOf(key, CACHE_KEYS, 'key');
+  async cacheDelete(key: CacheKey | ScopedCacheKey): Promise<void> {
+    keyArg(key, isCacheKey, 'key');
     this.#tx(() => { this.#sql.exec('DELETE FROM cache WHERE key = ?', key); });
   }
 

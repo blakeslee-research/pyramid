@@ -2,11 +2,11 @@
 // throws, and never echoes a configured value; the secret-name rule; the per-isolate memo.
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  __setGatewayConfigForTest, buildGatewayConfig, checkOwnerHost, checkOwnerUrl, checkSecretName, getGatewayConfig, parsePolicy,
+  __setGatewayConfigForTest, buildGatewayConfig, checkOwnerHost, checkOwnerUrl, checkSecretName, getGatewayConfig, getGatewayConfigFor, parsePolicy,
   RESERVED_BINDING_NAMES, RESERVED_SECRET_NAMES,
 } from '../../../src/config/load';
 import { AccountIdZ, CONFIG_ISSUE_CODES, type ConfigIssue, type GatewayConfig } from '../../../src/config/schema';
-import { CONFIG_VARS, parseConfig } from '../../../src/core/config';
+import { CONFIG_VARS, getConfig, parseConfig } from '../../../src/core/config';
 import type { Env } from '../../../src/core/env';
 import { clone, stubBindings, WORKED_EXAMPLE, WORKED_EXAMPLE_SECRETS } from './helpers';
 
@@ -582,5 +582,55 @@ describe('getGatewayConfig: memo and the test seam', () => {
     }
     __setGatewayConfigForTest(null, new TypeError('forced'));
     expect(() => getGatewayConfig(cleanEnv())).toThrow(TypeError);
+  });
+});
+
+// P2: the policy phase reads the model; the shipped file must stay policy-free, because account_info and the owner page
+// still display today's Config (its allowlist and limits), which is only what the services enforce while the file
+// declares no global or tag policy.
+describe('the shipped config file declares no global or tag policy (P2)', () => {
+  it('has no global policy and no tag policy', async () => {
+    const shipped = (await import('../../../src/config/pyramid.config')).default as unknown as {
+      global?: { policy?: unknown }; tags: Record<string, { policy?: unknown }>; accounts: readonly unknown[];
+    };
+    expect(shipped.global?.policy).toBeUndefined();
+    for (const [tag, t] of Object.entries(shipped.tags)) expect(t.policy, tag).toBeUndefined();
+    expect(shipped.accounts).toEqual([]);
+    const m = getGatewayConfig(cleanEnv({ MAIL_ADDRESS: 'owner@icloud.com' }));
+    expect(m.global.policy).toMatchObject({ readOnly: false, draftOnly: false, dailyCaps: {} });
+    for (const t of Object.values(m.tags)) expect(t.policy).toBeNull();
+  });
+});
+
+describe('getGatewayConfigFor (P2): the model of a given Config, sharing the memo and the test seam', () => {
+  afterEach(() => __setGatewayConfigForTest(null));
+
+  it('shares the memo with getGatewayConfig for the same Config object, and rebuilds for another', () => {
+    const env = cleanEnv({ MAIL_ADDRESS: 'owner@icloud.com', DAV_USERNAME: 'owner@example.com', APPLE_APP_PASSWORD: 'pw-value-x' });
+    const a = getGatewayConfig(env);
+    expect(getGatewayConfigFor(env, getConfig(env))).toBe(a);
+    const other = parseConfig(env);
+    const b = getGatewayConfigFor(env, other);
+    expect(b).not.toBe(a);
+    expect(b).toEqual(a);
+    expect(getGatewayConfigFor(env, other)).toBe(b);
+  });
+
+  it('derives the accounts from the Config it is given', () => {
+    const env = cleanEnv({ MAIL_ADDRESS: 'owner@icloud.com', APPLE_APP_PASSWORD: 'pw-value-x' });
+    const narrowed = parseConfig({ ...env, OUTBOUND_ALLOWLIST: 'friend@example.org', LIMIT_SEND_PER_DAY: '4' } as unknown as Env);
+    const m = getGatewayConfigFor(env, narrowed);
+    expect(m.global.policy.outboundAllowlist).toEqual(['friend@example.org']);
+    expect(m.accounts.find((x) => x.id === 'icloud')!.policy.dailyCaps).toEqual({ send: 4 });
+  });
+
+  it('honours the test seam: an override literal and a forced failure', () => {
+    const env = cleanEnv();
+    __setGatewayConfigForTest({ version: 99 });
+    expect(getGatewayConfigFor(env, parseConfig(env)).mode).toBe('invalid');
+    __setGatewayConfigForTest(null, new TypeError('forced'));
+    expect(() => getGatewayConfigFor(env, parseConfig(env))).toThrow(TypeError);
+    __setGatewayConfigForTest(null);
+    expect(getGatewayConfigFor(env, parseConfig(env)).mode).toBe('synthesized');
   });
 });
