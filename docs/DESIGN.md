@@ -256,6 +256,17 @@ From P2 the write and send paths read the outbound allowlist, draft-only and the
 - The daily caps take their limits from `capFor(policy, action)` and still charge today's bare quota keys with the existing single-key methods, in the same order. The Durable Object now also accepts the scoped key forms of GATEWAY-DESIGN §8.4, the per-account lease kinds and the widened cache keys (validators in `state/state-keys.ts`), plus `consumeQuotas`. Nothing writes these before D4b; `test/unit/rollout/d2-legacy-forms.test.ts` pins that.
 - `account_info` and the owner page still show `Config`'s allowlist and limits. Those are what the services enforce only while the config file declares no global or tag policy, which `test/unit/config/load.test.ts` checks.
 
+### 4.6 Durable Object schema v4 (Pyramid phase P3)
+Deploy step D3 adds the fourth migration of `BridgeState` (`docs/GATEWAY-DESIGN.md` §13.1) and the per-account methods that will use it. Nothing calls those methods yet; their first callers ship in D4b, one deploy later (SEC-105).
+
+- **New tables.** `circuits`: one circuit breaker per account, with its health (last success, last error code and time). `links`: one OAuth link per account (provider `microsoft` or `google`, address, sealed refresh token only, link id, granted scopes). `card_index2`: the contact summary index per account. `cursors` and `grant_views`: created now so that the schema changes in one step, but unused until their methods ship (one deploy before their callers).
+- **New columns.** `audit.account` and `backups.account`, nullable with no default. NULL means the live iCloud account, or a row not tied to an account. The list and get outputs carry an `account` field only when it is set, so today's outputs are unchanged.
+- **Nothing is copied.** v4 is purely additive: no existing row is copied, rewritten or deleted, and `linked_accounts` is left untouched. Every statement can safely run twice (`CREATE … IF NOT EXISTS`, guarded column adds, an insert that does nothing on conflict).
+- **The legacy alias.** The live `icloud` account keeps using today's rows: its breaker in `control`, bare quota keys, lease kinds and cache keys, its contact index in `card_index`, NULL account columns. For `icloud` the new circuit and contact-index methods read and write exactly those rows, so old and new code never disagree about where a row lives. The link methods refuse `icloud`.
+- **min_reader.** v4 records `min_reader` 3, so the D2 code (three migrations) still opens the store after a one-step rollback, and then reads and writes nothing new. Without that row the store would read as needing version 4 and a rollback would lock the owner out.
+- **Bounds.** At most 256 `circuits` rows (one is kept for `icloud`'s health row) and 64 `links` rows. A new account beyond either bound is refused; an existing account still updates.
+- **Tests.** `test/unit/state/rollback-d3.test.ts` opens one store with a frozen copy of the D2 Durable Object (`test/fixtures/bridge-state-d2.ts`) and the current one in turn, compares every pre-existing method between the two classes, and covers a failed and a repeated migration. `pnpm test:rehearsal` repeats D2 → D3 → D2 → D3 with real `wrangler dev` builds ([OPERATIONS.md](OPERATIONS.md#storage-schema)).
+
 ---
 
 ## 5. File tree, ownership, tests

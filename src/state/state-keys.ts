@@ -39,6 +39,18 @@ export function isTagName(t: unknown): t is string {
   return typeof t === 'string' && TAG_RE.test(t);
 }
 
+/**
+ * An account id as the config schema's AccountIdZ accepts it, `icloud` included (schema v4's per-account methods,
+ * GATEWAY-DESIGN §13.1): `icloud` is the legacy alias whose rows stay where they are today (§13.5).
+ */
+export function isAccountId(a: unknown): a is string {
+  return typeof a === 'string' && ACCOUNT_RE.test(a);
+}
+
+/** The providers a `links` row may name (the config schema's OAuth providers, in this order; a test pins it). */
+export const LINK_PROVIDERS = ['microsoft', 'google'] as const;
+export type StateLinkProvider = (typeof LINK_PROVIDERS)[number];
+
 /** An account id that may carry a suffixed key: the config schema's AccountIdZ, except `icloud` (which keeps bare keys). */
 export function isSuffixAccount(a: unknown): a is string {
   return typeof a === 'string' && ACCOUNT_RE.test(a) && a !== LEGACY_STORAGE_ACCOUNT;

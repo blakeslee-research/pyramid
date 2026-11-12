@@ -337,6 +337,20 @@ pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode imme
 - **Never use split or gradual version deployments** (`wrangler versions deploy` with percentages) for this Worker. Two versions serving at once is the mixed state these rules avoid.
 - After a rollback, sign in on the owner page with a passkey to check that the bridge works.
 
+**Schema steps (D3, storage schema v4).** D3 changes the storage schema of the Durable Object that holds your passkeys, so take more care with it:
+
+- Run `pnpm run test:rehearsal` first ([OPERATIONS.md, "Storage schema"](OPERATIONS.md#storage-schema)); if it prints `FAIL` (or ends with "NOT safe to deploy D3"), do **not** deploy D3. Then deploy D3 only as **one full deployment** (`pnpm exec wrangler deploy`), never as a split or gradual rollout.
+- Immediately before you deploy it, record the exact time in UTC:
+
+  ```bash
+  date -u +%FT%TZ
+  ```
+
+  Keep it with the version id you noted. If the store itself ever had to be restored, Durable Object point-in-time recovery can only be started from code, and it needs that time.
+- After deploying, sign in with a passkey **first**, then check that the owner page reads `Storage schema v4 (oldest compatible code: v3; this code: v4)`.
+- Roll back **at most one step**, to D2. D2 opens the v4 store because v4 records oldest compatible code v3. After a rollback to D2 the owner page reads `Storage schema v4 (oldest compatible code: v3; this code: v3)`; that is expected and not a fault. Never roll back from D3 to anything older than D2: code from before D0 refuses a store newer than itself, and every sign-in would then fail.
+- Never edit the store by hand (no SQL against the Durable Object, no deleting rows or tables). A rollback needs no data change.
+
 ## 8. Check the domain
 
 1. In the Cloudflare dashboard open your Worker → **Settings** → **Domains & Routes**. The custom domain must show as active, and the `workers.dev` route and **Preview URLs** must both be **disabled**. ⚠️ If either is enabled, fix `wrangler.jsonc` (step 5) and deploy again.

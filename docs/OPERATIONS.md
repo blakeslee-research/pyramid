@@ -556,3 +556,17 @@ pnpm run check:config
 ```
 
 It prints one line, for example `0 problems, synthesized: icloud{mail,calendar,contacts}`, then one line per issue code (codes, account ids and variable names only, never values), and exits non-zero if any issue other than the informational `legacy_env_restricting` is found. Secrets are not read: stand-ins are used, so the check cannot tell you that a real secret is unset on the deployed worker; that shows up at runtime as a missing-secret issue (`secret_missing`) for the binding that needs it. Once accounts are declared, it also prints the list of legacy variables that are safe to remove (those that still appear in `wrangler.jsonc` but no longer restrict anything). The checklist for removing legacy variables from `wrangler.jsonc` arrives with the update that declares accounts in this file; until then, change nothing.
+
+### Storage schema
+
+The owner page shows the storage schema of the Durable Object under the backups line, for example `Storage schema v4 (oldest compatible code: v3; this code: v4)`. The first number is the schema the store is at, the second is the oldest code version that may still open it, and the third is the code version now running.
+
+Schema v4 (deploy step D3, [DESIGN.md](DESIGN.md) §4.6) only adds things: a circuit breaker and health record per account (`circuits`), one OAuth link per account (`links`), a contact index per account (`card_index2`), two tables for later updates (`cursors`, `grant_views`), and an optional account on audit and backup rows. Nothing existing is copied or changed: your iCloud account keeps using exactly the rows it uses today, so its breaker, counters, contact index, audit and backups carry on as before. Nothing uses the new tables yet. Because v4 records "oldest compatible code: v3", rolling back one step to D2 still opens the store ([DEPLOY.md, "Rolling back"](DEPLOY.md#rolling-back)).
+
+Before deploying a schema step, rehearse the rollback on your Mac:
+
+```sh
+pnpm run test:rehearsal
+```
+
+It starts the previous step (D2) and this checkout in turn with `wrangler dev --local`, alternately on one local store, in the order D2 → D3 → D2 → D3. After each start it checks that the stored data still reads back, and after each stop that the schema is v3 (after D2 on an empty store) or v4 with oldest compatible code v3 (every later step). It prints one `OK` line per step, or `FAIL in step …` with the wrangler log. It never touches the repository or the deployed worker; everything lives in a temporary directory that is removed afterwards (`REHEARSAL_KEEP=1` keeps it). It needs Node 22.13 or later, and takes under a minute.

@@ -99,7 +99,7 @@ in the phase listed in D§18.
 | 62 | linear, invisible-free sanitizing | CORE | — |
 | 63 | audit targets only from validated input | CORE | accepts the v2 id patterns |
 | 64 | Trash counting | CAT(mail) | per scope |
-| 65 | DO storage bounds | CORE | plus bounds on `cursors` and `grant_views` |
+| 65 | DO storage bounds | CORE | plus bounds on `circuits` (256 rows), `links` (64 rows; 1 to 32 scopes each, stored sorted and de-duplicated) and `card_index2` (at most 64 distinct accounts, `icloud` not counted; rows per account are unbounded, as in today's index) from P3, and on `cursors` (5,000 rows of up to 64 KiB, about 320 MB worst case) and `grant_views` in the phases that ship their methods (D4c-contacts and D6); those two tables exist from v4 but are not swept or bounded before then |
 | 66 | inert seams; no work at module load | CORE | the new hook `__setGatewayConfigForTest` is listed |
 | 67 | work accounts read-only by construction | CORE | R: SEC-84, 95, 101 (structure driven by policy) |
 | 68 | client secrets read only in egress/secrets | CORE | R: `core/secrets.ts` and egress (SEC-99) |
@@ -257,9 +257,18 @@ code's version, and then executes and writes nothing; an equal version writes no
 P0 never writes `min_reader`; a `version` or `min_reader` that is not a non-negative integer is refused (fail-closed). Every migration from v4 on is re-runnable; a column added to an existing table is
 nullable or has a `DEFAULT`; every `INSERT` names its columns; a schema-changing deploy step is never rolled out as a
 split or gradual version deployment; a contracting migration may raise `min_reader` only to a version the rollback
-target already runs. Known limit: the v1–v3 statements are not re-runnable, so a store whose version row is missing
-refuses to start (fail-closed; accepted). *Test:* `unit/state/migration-compat.test.ts` runs forward, back and forward again at
-every schema step and checks rows, version monotonicity and frozen older queries; the opt-in rehearsal script.
+target already runs. The v4 migration creates five tables only if absent, adds the nullable `account` column to `audit`
+and `backups` through guarded steps, and inserts `min_reader` = 3 with no effect on conflict; it copies, seeds,
+rewrites and deletes nothing. Known limit: the v1–v3 statements are not re-runnable, so a store whose version row is
+missing refuses to start (fail-closed; accepted). *Test:* `unit/state/migration-compat.test.ts` runs forward, back and
+forward again at every schema step and checks rows, version monotonicity and frozen older queries; for v4 it alternates
+a frozen copy of the D2 Durable Object (under `test/fixtures/`) and the current code on the same real storage (D2 writes
+nothing to `schema_meta` on the v4 store), and adds a forced-back version, an atomically failing step, an unexpected
+legacy linked-account row (untouched; the new link read returns nothing) and a differential test of every pre-existing
+method; the owner-run `pnpm test:rehearsal` (`test/e2e/rollback-rehearsal.sh`, introduced in P3) performs D2 → D3 → D2 →
+D3 with real local worker builds on one persisted store. Recovery: a one-step rollback to D2, never further; if neither
+version opens the store, an agreed emergency recovery commit restores to the UTC time the owner recorded before the
+deploy (point-in-time recovery is driven only from code in the object; there is no CLI or dashboard restore, D§13.3).
 
 **SEC-92. Grant props acceptance and the v1 cut-off (P7).** From D7c, `/mcp` accepts only `v:2` with validated tags
 (a declared-tag list or the explicit `'*'` chosen at consent) and answers anything else, `v:1` included, with 401. D7a
@@ -356,7 +365,9 @@ missing or empty field is a 400. The approval assertion's challenge binds `sha25
 assertion over one list never approves another. The server recomputes the exposed bindings and logs them (ids, labels,
 categories). *Test:* `unit/auth/consent.test.ts`.
 
-**SEC-105. Durable Object version skew (P0, every phase).** A new DO method ships one deploy before its first caller;
+**SEC-105. Durable Object version skew (P0, every phase).** A new DO method ships one deploy before its first caller
+(the P3 methods in D3 for callers from D4b; the cursor methods with D4c-contacts for D6; the grant-view methods with D6
+for D7a; the account-purge method one deploy before the phase that first lets an account be removed; D§13.1);
 callers reach new methods through `stateCall`, which maps a missing method to `internal{state_method_missing}` and never
 falls back (it recognizes the runtime's `The RPC receiver does not implement "<name>"` rejection, because a real RPC stub
 reports every property as a function, and rethrows any other error unchanged); existing
@@ -397,8 +408,10 @@ through `untrusted(raw, maxChars)` from raw connector material; no connector DTO
 *Test:* DTO schemas reject the shape; a scan rule in `src/connectors/**`.
 
 **SEC-112. Legacy link rows are never used (P8).** The new code never reads `linked_accounts`. If a row exists, it is
-left untouched, and the owner page shows "re-link required" for the matching synthesized account. *Test:*
-`unit/gateway/oauth/legacy.test.ts` with a seeded row.
+left untouched, and the owner page shows "re-link required" for the matching synthesized account. The v4 `links`
+table is never seeded from it, and `linkGet` returns nothing for an account that only has a legacy row; the link
+methods refuse the legacy account `icloud`. *Test:* `unit/gateway/oauth/legacy.test.ts` with a seeded row; the v4
+migration test with an unexpected legacy linked-account row (P3).
 
 **SEC-113. Contact provenance markers (P0 for the reader, P4c for the writer).** A card counts as created by the
 gateway iff it has an ungrouped line named `X-ICLOUD-MCP-BRIDGE` or `X-PYRAMID-CREATED` (case-insensitive) whose value

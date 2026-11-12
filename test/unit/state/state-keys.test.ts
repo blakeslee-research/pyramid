@@ -1,10 +1,11 @@
 // The Durable Object's key validators (GATEWAY-DESIGN §8.4, §13.5; GATEWAY-CONTRACTS C§2.4, C§11): accept and reject
 // matrices for every form, today's keys for `icloud`, and every built key passing its validator.
 import { describe, expect, it } from 'vitest';
-import { QUOTA_ACTIONS as SCHEMA_QUOTA_ACTIONS } from '../../../src/config/schema';
+import type { OAuthProvider } from '../../../src/config/connectors';
+import { AccountIdZ, OAuthAppZ, QUOTA_ACTIONS as SCHEMA_QUOTA_ACTIONS } from '../../../src/config/schema';
 import {
-  CACHE_KEY_RE, isCacheKey, isDailyQuotaKey, isLeaseKind, isQuotaKey, LEGACY_CACHE_KEYS, LEGACY_LEASE_KINDS, LEGACY_QUOTA_KEYS,
-  QUOTA_ACTIONS, quotaKeyFor, storageKeyFor,
+  CACHE_KEY_RE, isAccountId, isCacheKey, isDailyQuotaKey, isLeaseKind, isQuotaKey, isSuffixAccount, LEGACY_CACHE_KEYS, LEGACY_LEASE_KINDS,
+  LEGACY_QUOTA_KEYS, LINK_PROVIDERS, QUOTA_ACTIONS, quotaKeyFor, storageKeyFor,
 } from '../../../src/state/state-keys';
 
 const LONG_TAG = `t${'a'.repeat(23)}`;          // 24 chars: the longest tag
@@ -146,5 +147,25 @@ describe('quotaKeyFor and storageKeyFor', () => {
         expect(isCacheKey(storageKeyFor(acct, { cache }))).toBe(true);
       }
     }
+  });
+});
+
+describe('isAccountId and LINK_PROVIDERS (schema v4)', () => {
+  it('isAccountId accepts exactly what the config schema AccountIdZ accepts, icloud included', () => {
+    const samples = ['icloud', 'm365', 'gmail', 'gmail-2', 'ab', LONG_ACCOUNT, `${LONG_ACCOUNT}c`, 'a', '1abc', 'M365', 'a_b', 'a b', '-ab',
+      'ab-', 'icloud ', ' icloud', 'ICLOUD', '', 'a\n', 'ä-b', 'fastmail'];
+    for (const a of samples) expect(isAccountId(a), JSON.stringify(a)).toBe(AccountIdZ.safeParse(a).success);
+    expect(isAccountId('icloud')).toBe(true);
+    // The suffix validator still refuses icloud (unchanged): only the per-account v4 methods take it.
+    expect(isSuffixAccount('icloud')).toBe(false);
+    for (const a of samples) if (a !== 'icloud') expect(isSuffixAccount(a), JSON.stringify(a)).toBe(isAccountId(a));
+    for (const v of NON_STRINGS) expect(isAccountId(v)).toBe(false);
+  });
+
+  it('LINK_PROVIDERS equals the config schema OAuth providers, in order', () => {
+    expect([...LINK_PROVIDERS]).toEqual(['microsoft', 'google']);
+    expect(OAuthAppZ.options.map((o) => o.shape.provider.value)).toEqual([...LINK_PROVIDERS]);
+    const pinned: readonly OAuthProvider[] = LINK_PROVIDERS;
+    expect(pinned).toHaveLength(2);
   });
 });

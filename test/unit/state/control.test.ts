@@ -333,7 +333,8 @@ describe('BridgeState (real object only)', () => {
     const remote = s.stub as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
     // Internals are JS #private members (TS `private` methods would sit on the prototype and be RPC-callable).
     for (const name of ['clock', 'sql', 'migrate', 'tx', 'rows', 'first', 'control', 'credentialCount', 'insertCredential',
-      'pruneRetention', 'lockoutEntry', 'lockoutView', 'purgeExpired', 'nextGrantClock', 'advanceEpoch', 'backupBytes']) {
+      'pruneRetention', 'lockoutEntry', 'lockoutView', 'purgeExpired', 'nextGrantClock', 'advanceEpoch', 'backupBytes',
+      'circuitRow', 'circuitRoom']) {
       await expect(Promise.resolve().then(() => remote[name]!()), name).rejects.toThrow();
     }
   });

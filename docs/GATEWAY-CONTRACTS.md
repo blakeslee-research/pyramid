@@ -1296,6 +1296,46 @@ export type ConsumeQuotasResult =
   | { readonly allowed: true; readonly used: number[] }
   | { readonly allowed: false; readonly index: number; readonly used: number[]; readonly limit: number };
 // BridgeStateApi: consumeQuotas(items: readonly { key: string; amount: number; limit: number | null }[]): Promise<ConsumeQuotasResult>;
+/** Per-account methods of the state API shipped in D3 (schema v4), each with no caller until P4b (D§13.1). Frozen once
+ *  shipped. `icloud` is the legacy account: the circuit methods delegate to the breaker state in the `control` row (its
+ *  `circuits` row holds only health columns); the contact-index methods delegate to the existing `card_index` table
+ *  unchanged; the link methods refuse it; `recordAudit` and `putBackup` store NULL for it and their outputs carry
+ *  `account` only when it is non-null. Bounds: at most 256 `circuits` rows, 64 `links` rows, and 64 DISTINCT accounts
+ *  (not counting `icloud`) holding rows in the contact index `card_index2` (rows per account are unbounded, as in today's
+ *  index; an account whose rows were all deleted frees its place). */
+// BridgeStateApi (circuit and health):
+//   checkCircuitFor(account: AccountId, fp: string): Promise<CircuitStatus>;
+//   noteAuthFor(account: AccountId, outcome: 'ok' | 'failed', fp: string): Promise<CircuitStatus>;   // the circuit state
+//                                                       // after this outcome (not void); health records only auth
+//                                                       // outcomes: last_ok_at; last_error_code 'upstream_auth_failed' + time
+//   resetCircuitFor(account: AccountId): Promise<void>;
+//   healthFor(accounts: readonly AccountId[]): Promise<AccountHealth[]>;   // 1 to 32 distinct accounts, one consistent
+//                                                       // snapshot, results in input order
+// BridgeStateApi (links; `provider` is 'microsoft' | 'google', never a legacy account id; `scopes` are 1 to 32 tokens,
+// stored sorted and de-duplicated):
+//   linkGet(account: AccountId): Promise<StoredLink | null>;
+//   linkPut(account: AccountId, provider: 'microsoft' | 'google', address: string, sealed: string,
+//           scopes: readonly string[]): Promise<Omit<StoredLink, 'sealed'>>;   // the link's metadata record (account,
+//                                                       // provider, address, linkId, scopes, linkedAt, updatedAt), not just a link id
+//   linkRotate(account: AccountId, linkId: string, sealed: string): Promise<boolean>;   // compare-and-swap on the link id,
+//                                                       // exactly like today's rotation; false when the link is no longer current
+//   linkDelete(account: AccountId, linkId?: string): Promise<boolean>;   // with linkId: only if that link is still
+//                                                       // current, so a late refusal never deletes a newer re-link
+//   linkList(): Promise<Omit<StoredLink, 'sealed'>[]>;   // never returns sealed tokens
+// BridgeStateApi (contact index; rows of `account`, same shape as today's card_index logic):
+//   cardIndex2Get(account: AccountId, collection: string): Promise<IndexedCard[]>;
+//   cardIndex2Apply(account: AccountId, collection: string, upserts: readonly IndexedCard[], deletes: readonly string[]): Promise<void>;
+//                                                       // for an account other than icloud, clears only rows of the same
+//                                                       // account in other collections; at most 64 distinct accounts
+//                                                       // (icloud not counted) hold rows: the first apply of a further
+//                                                       // account throws; rows per account are unbounded
+// BridgeStateApi: `recordAudit` and `putBackup` keep their single entry-object argument; the optional `account?: AccountId`
+// is a PROPERTY of that entry object, not an extra positional argument.
+/** Shipping later (the tables exist from v4 and stay unused until then; D§13.1): `cursorPut` and `cursorTake` ship with
+ *  D4c-contacts, one deploy before D6 calls them; `grantViewGet` and `grantViewPut` ship with D6, one deploy before D7a
+ *  calls them; an account-purge method ships one deploy before the phase that first lets an account be removed. Their
+ *  signatures are not part of this contract yet, because a shipped method's signature cannot change and two semantics are
+ *  open (whether taking a cursor consumes it; how many grant views are kept per authorization and when they expire). */
 /** The storage key for one account and concern: today's bare keys for 'icloud' (D§13.5), suffixed keys otherwise. */
 export function storageKeyFor(account: AccountId, c: { quota: QuotaAction } | { lease: 'imap' | 'smtp' } | { cache: string }
   | { logins: true } | { idem: { tool: string; key: string } }): string;

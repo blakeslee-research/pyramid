@@ -87,7 +87,7 @@ on a step until you have confirmed it. The per-step checks are in §13.7.
 |---|---|
 | P0 | Run `pnpm test:boot` on the Mac before deploying; deploy D0; sign in with your passkey; confirm the owner page shows schema v3. |
 | P1–P2 | Deploy D1, then D2, and spot-check `account_info` after each. Nothing to configure. |
-| P3 | Wait at least one day after D0 is live, then deploy D3. Optionally run the rollback rehearsal (§17). |
+| P3 | Confirm D2 is live and wait at least one day after D0. Run `pnpm test:rehearsal` and `pnpm test:boot` on the Mac; note the owner page schema line, the audit and backup counts and the exact UTC time. Deploy D3 as one full deployment (never split or gradual). Verify passkey sign-in **first**, then that the schema line reads version 4 with oldest compatible code version 3. Never roll back further than D2. Do not link a work account before D8: linking stays possible in the interface until then, but the phase that moves the token vault onto the new `links` table ignores the old table's rows. |
 | P4a–P4c | Deploy each step (D4a, D4b, then D4c-mail, D4c-calendar, D4c-contacts); run the live checks L9 (sign-in) and a mail search after each, and L12 after D4c-contacts. Do not link work accounts until P8. |
 | P5 | Nothing: P5 does not deploy. |
 | P6 | Deploy D6. Claude sees the same tools with new selectors and one new tool; old ids answer `stale_id`. |
@@ -1703,7 +1703,10 @@ weak concurrency on Graph calendars, and Graph's 202 not being a delivery confir
 ### 13.1 Durable Object schema v4
 
 Every statement is re-runnable, so a migration that runs twice (after an unexpected version rewrite, or in a rehearsal)
-is harmless:
+is harmless. The migration creates five tables only if absent, adds a nullable `account` column to `audit` and to
+`backups` through guarded steps, and inserts `min_reader`. It copies nothing, seeds nothing, rewrites nothing and
+deletes nothing. All five tables ship in this one step even where their methods ship later, because adding a table
+later would be another schema step and another high-risk deploy:
 
 ```sql
 CREATE TABLE IF NOT EXISTS circuits (account TEXT PRIMARY KEY, open INTEGER NOT NULL DEFAULT 0,
@@ -1726,8 +1729,10 @@ INSERT INTO schema_meta (k, v) VALUES ('min_reader', 3) ON CONFLICT (k) DO NOTHI
 
 SQLite has no `ADD COLUMN IF NOT EXISTS`, so `MIGRATIONS` entries become either SQL strings or guarded steps
 (`{ addColumn: [table, column, decl] }`) that check `pragma_table_info` first. `leases`, `quotas` and `cache` need no
-schema change; only their argument validation is widened. The `cursors` and `grant_views` tables are bounded by the
-alarm sweep (SEC-65). `FakeState` mirrors every addition.
+schema change; only their argument validation is widened. `FakeState` mirrors every addition. The `cursors` and
+`grant_views` tables exist from v4 but stay unused until their methods ship (below); until then they hold no rows and
+are not part of the alarm sweep or the storage bounds (SEC-65). Provider values stored in `links` are `microsoft` and
+`google` (as in the config schema), never the legacy account ids.
 
 Three rules keep every migration readable by the previous code: a column added to an existing table must be nullable
 or carry a `DEFAULT`; every `INSERT` names its columns (all current ones do), so a table with an extra column still
@@ -1735,10 +1740,48 @@ accepts the older code's statements; and a schema-changing deploy step is never 
 version deployment, because two code versions would then serve one store at once outside the one-step rollback that
 the tolerant reader covers.
 
-**New RPC methods** (shipped in P3, called from P4b onward): `checkCircuitFor`, `noteAuthFor`, `resetCircuitFor`,
-`healthFor`; `consumeQuotas` (shipped in P2); `linkGet`, `linkPut`, `linkDelete`, `linkList`; `cardIndex2Get`,
-`cardIndex2Apply`; `cursorPut`, `cursorTake`; `grantViewGet`, `grantViewPut`; an optional `account` on `recordAudit`
-and `putBackup`. Every existing method keeps its signature and semantics.
+**New RPC methods shipped in D3 (P3), none with a caller** (first callers from P4b onward; signatures in C§11):
+`checkCircuitFor(account, fp)`, `noteAuthFor(account, outcome, fp)`, `resetCircuitFor(account)`,
+`healthFor(accounts)` (1 to 32 distinct accounts, one consistent snapshot, results in input order); `linkGet`,
+`linkPut(account, provider, address, sealed, scopes)`, `linkRotate(account, linkId, sealed)` (a compare-and-swap on
+the link id, exactly like today's rotation; the token vault needs it in the phase that first calls the link methods),
+`linkDelete(account, linkId?)` (with a link id it deletes only if that link is still current, so a late refusal can
+never delete a newer re-link), `linkList()` (never returns sealed tokens); `cardIndex2Get`, `cardIndex2Apply`; an
+optional `account` on `recordAudit` and `putBackup`. `consumeQuotas` shipped in P2. Every existing method keeps its
+signature and semantics.
+
+**How each per-account method treats the legacy account `icloud`.** The circuit methods delegate to the existing
+breaker state in the `control` row (a `circuits` row for `icloud` holds only its health columns). The contact-index
+methods delegate to the existing `card_index` table and logic unchanged; for any other account `cardIndex2Apply`
+clears only rows of the same account in other collections. The link methods refuse `icloud` (it is not an OAuth
+account). `recordAudit` and `putBackup` store NULL `account` for `icloud`, and their outputs carry an `account` field
+only when it is non-null, so today's outputs are byte-identical.
+
+**Bounds as built.** At most 256 rows in `circuits` and 64 in `links`; at most 64 DISTINCT accounts (not counting
+`icloud`, which uses the legacy `card_index`) may hold rows in `card_index2`: the first apply of a further account is
+refused, an account that holds rows keeps working at the bound, and an account whose rows were all deleted frees its
+place; rows per account are unbounded, as in today's index. A link's scopes are 1 to 32 tokens, stored
+sorted and de-duplicated. The `circuits` row of `icloud` holds HEALTH ONLY: its open, failures and fingerprint columns
+are never read and always look like a closed breaker, because icloud's real breaker lives in the `control` row, so any
+future code that scans the whole table must special-case `icloud`. A separate compare-and-swap method for recording a
+link's narrowed scopes (`linkRotate` deliberately does not change scopes) must ship one deploy before the phase that
+first writes links. Health in P3 records only authentication outcomes (last success time; last error code
+`upstream_auth_failed` and its time); a general per-account last-error record can be added by a later method before
+the accounts listing needs it.
+
+**Methods that ship later.** A Durable Object method's signature cannot change once shipped, and two points of the
+cursor and grant-view semantics are not settled: whether taking a cursor consumes it (the plan leans to
+non-consuming, so a retried call still works), and how many grant views are kept per authorization and when they
+expire. So these methods are not part of D3, and each ships one deploy before its first caller (SEC-105):
+
+| Methods | Ships with | First caller |
+|---|---|---|
+| `cursorPut`, `cursorTake` (store and take a fan-out cursor) | D4c-contacts, the last category deploy step before the new tool surface | D6 |
+| `grantViewGet`, `grantViewPut` (read and record what an authorization could see under a given config) | D6 | D7a |
+| a purge method for the data of a removed account (§14) | one deploy before the phase that first lets an account be removed | that phase |
+
+Worst-case storage for the cursor table when its methods ship (5,000 rows of up to 64 KiB) is about 320 MB, well
+inside the object's limit.
 
 ### 13.2 The tolerant reader
 
@@ -1759,8 +1802,10 @@ list, and these rules (SEC-91):
 3. **stored = code**: write nothing.
 4. **stored < code**: run the missing migrations, then write `version = code`. The version is only ever raised.
 5. Every migration from v4 on is re-runnable (§13.1). P0 itself never writes `min_reader`. A `version` or `min_reader` value that is not a non-negative integer makes the object refuse to start.
-6. An additive migration leaves `min_reader` alone. A contracting migration may raise `min_reader` to N only if the
-   deploy it would roll back to already runs code version ≥ N, and only with `max(existing, N)`.
+6. Every migration that raises the version writes its own `min_reader` (v4 writes 3, doing nothing on conflict), and an
+   additive migration never RAISES `min_reader` above the previous code's version. A contracting migration may raise
+   `min_reader` to N only if the deploy it would roll back to already runs code version ≥ N, and only with
+   `max(existing, N)`.
 
 Known limit: the v1–v3 statements are not re-runnable, so a store whose `version` row has gone missing (`stored` read
 as 0) re-runs them and refuses to start, which is fail-closed. This is accepted, and the v1–v3 statements are left
@@ -1771,8 +1816,27 @@ untouched, because a live store at v3 never re-runs them.
 `test/unit/state/migration-compat.test.ts` runs, at every schema step from v3 to the latest: migrate forward, open with
 the previous code version (a frozen copy of its `MIGRATIONS` and `#migrate`), open with the new code again, and assert
 that the version never decreased, no statement failed, every row survived, and the previous version's frozen queries
-still return the same results. A scripted rehearsal (`test/e2e/rollback-rehearsal.sh`, an owner-run check like `pnpm test:boot`) does the
-same with real builds under `wrangler dev --persist-to`.
+still return the same results.
+
+For the v4 step the unit-level rehearsal runs a **frozen copy of the D2 Durable Object code** (kept under
+`test/fixtures/`, outside `src/`) and the current code alternately on the same real storage: D2 builds and exercises a
+v3 store; current code migrates it (version 4, `min_reader` 3, existing data intact); D2 reopens it and writes nothing
+to `schema_meta` while all its paths still work; current code reopens it. Further cases: a re-run with the version
+forced back; an atomically failing step; a store holding an unexpected legacy linked-account row (left untouched; the
+new link read returns nothing for it); and a differential test that every pre-existing method behaves identically.
+
+The scripted end-to-end rehearsal, `pnpm test:rehearsal` (`test/e2e/rollback-rehearsal.sh`, introduced in P3 and run
+by the owner like `pnpm test:boot`), performs D2 → D3 → D2 → D3 with real local worker builds on one persisted store.
+
+**Recovery net.** Point-in-time recovery exists for SQLite-backed Durable Objects and covers the whole database for 30
+days, but it can only be driven from code inside the object (get a bookmark for a time, schedule a restore to it on
+next start, abort); there is no command-line or dashboard restore for Durable Objects, and it is not supported in
+local development (checked against Cloudflare's documentation). The design therefore adds no bookmark action. Instead
+the owner records the exact UTC time immediately before a schema deploy. If D3 goes wrong the order is: a one-step
+rollback to D2 (safe, because D2's tolerant reader opens a v4 store with `min_reader` 3 and writes nothing); and only
+if neither version opens the store, an emergency recovery commit, built by the agent and agreed with the owner, that
+restores to the recorded time before migrating. The dashboard's Data Studio is for looking only; storage is never
+edited by hand.
 
 ### 13.4 Deploy skew between the Worker and the Durable Object
 
@@ -1834,14 +1898,14 @@ or fixed key and are unaffected.
 | D0 | P0 | tolerant reader; `nodejs_compat_do_not_populate_process_env` and the `env`-import scan rule (`disallow_importable_env` waits for D4b, §6.9); DO code-update mode; owner page shows the schema version through optional fields on `storageStats()`; contacts provenance **reader** accepts both markers (§10.3) | schema unchanged (v3); nothing writes the new marker yet | `/mcp` from Claude; owner page shows v3; `pnpm test:boot` on the Mac (owner pre-deploy check) |
 | D1 | P1 | typed config model built alongside today's `Config` (§7.3); dark-launch call of `getGatewayConfig` whose result nothing consumes; synthesis; legacy safety layer (inactive until accounts are declared) | no state change; `Config` and its parser are unchanged | `account_info` identical to the D0 capture |
 | D2 | P2 | pure policy resolver; gate over `EffectivePolicy`, with the `Config`-based gate functions kept as adapters; binding-policy accessor `requireBindingPolicy` called by the mail, calendar and contacts services on write and send paths (§8.3); `consumeQuotas` method (no caller); `src/state/state-keys.ts`; widened DO argument validation: quota keys (§8.4), lease kinds gain the per-account forms `imap@<account>` and `smtp@<account>`, and the cache-key pattern gains the capability-probe prefix `caps:` and the connector-cache prefix `c:<account>:<connector>:` (C§2.4); the suffixed forms are rejected for the literal account `icloud` | DO API additive; D2 changes no schema and writes only forms D1 already writes (no caller for the new method, and no service passes a scoped key, lease kind or cache key), so rolling back to D1 is safe; a rollout test pins this | usage counters in `account_info` continue; a mail send and a draft from Claude behave as before |
-| D3 | P3 | schema v4; the new DO methods (no callers) | D2 has the tolerant reader: v4 > 3 but `min_reader` 3 ≤ 3, so it opens and ignores the new tables and NULL columns | at least one day after D0; owner page shows v4/3; optionally L10 |
+| D3 | P3 | schema v4 (all five tables and the two nullable columns); the circuit, health, link and contact-index DO methods and the optional `account` on `recordAudit` and `putBackup` (no callers, §13.1); `pnpm test:rehearsal` introduced | D2 has the tolerant reader: v4 > 3 but `min_reader` 3 ≤ 3, so it opens, writes nothing and ignores the new tables and NULL columns | D2 confirmed live; at least one day after D0; one full deployment, never split or gradual; before deploying run `pnpm test:rehearsal` and `pnpm test:boot` on the Mac and note the schema line, the audit and backup counts and the exact UTC time; after deploying, **passkey sign-in first**, then the owner page schema line reads version 4 with oldest compatible code version 3; never roll back further than D2; optionally L10 |
 | D4a | P4a | protocol code moved, re-export shims | no behaviour change | a mail search from Claude |
-| D4b | P4b | handles, sessions, secrets broker, send recipes behind today's Services and Egress shapes; first callers of the P3 methods; `disallow_importable_env` (§6.9) | D3 has the methods; rollback leaves new tables unused | a mail search and a calendar listing from Claude |
+| D4b | P4b | handles, sessions, secrets broker, send recipes behind today's Services and Egress shapes; first callers of the P3 methods (circuit, health, link, contact index, audit and backup account); `disallow_importable_env` (§6.9) | D3 has the methods; rollback leaves new tables unused | a mail search and a calendar listing from Claude |
 | D4c-mail | P4c | mail becomes category + connectors behind today's tools; v2 id decoder added (not yet emitted) | rows shared through the alias | a mail search and a draft from Claude |
 | D4c-calendar | P4c | calendar becomes category + connectors behind today's tools | rows shared through the alias | a calendar listing from Claude |
-| D4c-contacts | P4c | contacts becomes category + connectors behind today's tools; contacts provenance **writer**: create writes `X-PYRAMID-CREATED:1` (§10.3) | rows shared through the alias; D4c-calendar recognizes both markers (since D0) | L12 |
-| D6 | P6 | new tool surface: v2 ids and `p2` cursors emitted; `accounts_list`; fan-out; old ids answer `stale_id` | D4c-contacts reads v2 ids; it ignores the cursors table | L1–L3 |
-| D7a | P7 | `/mcp` accepts v2 **with** full visibility enforcement, and still honours v1 as today; tag-bound challenge endpoint; `grant_views` used; owner page shows grant versions | no v2 grant exists yet | Claude still works (v1); owner page labels the v1 grant |
+| D4c-contacts | P4c | contacts becomes category + connectors behind today's tools; contacts provenance **writer**: create writes `X-PYRAMID-CREATED:1` (§10.3); the cursor methods `cursorPut`, `cursorTake` (no callers) | rows shared through the alias; D4c-calendar recognizes both markers (since D0); nothing calls the cursor methods yet | L12 |
+| D6 | P6 | new tool surface: v2 ids and `p2` cursors emitted (first callers of the cursor methods shipped in D4c-contacts); `accounts_list`; fan-out; old ids answer `stale_id`; the grant-view methods `grantViewGet`, `grantViewPut` (no callers) | D4c-contacts reads v2 ids; it ignores the cursors table | L1–L3 |
+| D7a | P7 | `/mcp` accepts v2 **with** full visibility enforcement, and still honours v1 as today; tag-bound challenge endpoint; first callers of the grant-view methods shipped in D6 (`grant_views` used); owner page shows grant versions | no v2 grant exists yet | Claude still works (v1); owner page labels the v1 grant |
 | D7b | P7 | consent issues v2 with the tag choice; v1 still honoured | D7a enforces v2 and honours v1 | **then reconnect Claude at once (§11.6)**; L4 |
 | D7c | P7 | `/mcp` refuses v1 (401); owner page lists any v1 grant as refused | D7b enforces v2; it would honour v1 again, but none remains after the reconnect | precondition: owner page listed no v1 grant; L11 |
 | D8 | P8 | several accounts per provider; `links` writer with scope union; generic hosts; declared config | D7c ignores links of accounts its bundled config lacks; a rollback restores the previous config | L7; a second Gmail account linked |
@@ -1859,11 +1923,14 @@ ends with D6 (decision 38).
 
 Rollback is always one step (`wrangler rollback` to the previous version, with
 `--durable-objects-code-update-mode immediate`, §13.4). Two-step rollbacks that cross D3 back to
-before D0 are not supported; D0 must be live and verified for at least one day before D3.
+before D0 are not supported, and a rollback from D3 never goes further than D2; D0 must be live and verified for at
+least one day before D3. The recovery net if even that fails is in §13.3.
 
 Linking a work account is unavailable from D4b to D8: D4b moves the token vault onto the `links` table, and the
 per-account link flow that writes it ships in D8. Nothing is linked today (decision 24), so nothing stops working; the
-owner page says "linking returns in a later update" during that window.
+owner page says "linking returns in a later update" during that window. Until D4b linking is still possible in the
+interface, but no work account should be linked before D8, because the phase that moves the token vault onto the new
+`links` table ignores the old table's rows (SEC-112).
 
 ### 13.8 Grant and sealed-token continuity
 
@@ -1882,16 +1949,18 @@ where the hash covers the connector id, its manifest and the binding's settings;
 misses the old entry, and one that changes none reuses it. The owner page offers "re-probe" per binding. A failed probe
 yields the manifest's `baseCapabilities`, never an assumed capability.
 
-**Health per account.** `circuits` gains `last_ok_at`, `last_error_code` and `last_error_at` (for `icloud`, a
-`circuits` row holds only these columns; its breaker stays in `control`). The owner page shows per account and binding:
+**Health per account.** `circuits` carries `last_ok_at`, `last_error_code` and `last_error_at` (for `icloud`, a
+`circuits` row holds only these columns; its breaker stays in `control`). From P3 they record authentication outcomes
+only (last success; `upstream_auth_failed` and its time); a general last-error record comes with a later method. The owner page shows per account and binding:
 status, link and scope state, circuit, last success, last error code and time (never upstream text), effective tags,
 custom secret slots and config problems.
 
 **Removing an account.** Removing an account from the config and redeploying makes it absent at once: no tool, id,
 cursor or selector reaches it. Its rows stay, because a one-step rollback would bring the account back. The owner page
 lists "data of removed accounts" with a purge action (an owner action token, SEC-55) that deletes the link (revoking it
-at Google), circuit row, `card_index2` rows, cache keys and cursors. Quota rows expire daily; audit rows and backups
-keep their normal retention.
+at Google), circuit row, `card_index2` rows, cache keys and cursors. This needs a purge method on the Durable Object,
+which is not part of P3 and ships one deploy before the phase that first lets an account be removed (§13.1). Quota
+rows expire daily; audit rows and backups keep their normal retention.
 
 **Time zones.** An account's time zone is its `timeZone`, or `OWNER_TIMEZONE`. It sets the day boundaries of mail date
 filters and the offsets of calendar output. `account_info` reports `OWNER_TIMEZONE` as the owner's zone.
@@ -1993,7 +2062,7 @@ query lists, snapshot routes, inspectors by id, scopes), implement the interface
 
 ### 17.1 Keeping the suites green
 
-Every phase ends with `pnpm typecheck` clean, `pnpm test` at 3,775+N passing (the count after P1) with exactly the 2 known failures
+Every phase ends with `pnpm typecheck` clean, `pnpm test` at 3,948+N passing (the count after P2) with exactly the 2 known failures
 (`test/security/config.test.ts:206`), and `pnpm test:e2e` passing in full. Tests whose assertions change (tool shapes in
 P6, strings in P10) are rewritten in the same PR, never deleted without a replacement, and each PR states its
 pass-count delta.
@@ -2081,13 +2150,13 @@ each requirement with; a requirement counts as met only when its test passes in 
 | P0 | tolerant reader (exported pure `migrateSchema(sql, migrations)`, exported `MIGRATIONS`, guarded add-column step type); re-runnable migration harness; `nodejs_compat_do_not_populate_process_env`, the `env`-import scan rule and the DO code-update mode (`disallow_importable_env` moves to P4b); `stateCall`; schema view on owner page (optional `schemaVersion`, `minReader`, `codeVersion` on the existing `storageStats()`); contacts provenance reader for both markers | `state/bridge-state.ts`, `core/state.ts` (`StorageStats`, `stateCall`), `fakes/fake-state.ts`, `auth/pages.ts`, `contacts/vcard-map.ts`, `wrangler.jsonc`, `security/config.test.ts`, `security/source-scan.test.ts`, new `unit/state/migration-compat.test.ts`, `unit/state/state-call.test.ts`, `security/env-isolation.test.ts`, `unit/contacts/provenance-marker.test.ts`, updated `unit/state/backup.test.ts`, `unit/auth/pages.test.ts`; operator docs `DEPLOY.md`, `SECURITY.md`, `OPERATIONS.md` | ~17 / ~0.5k | SEC-91, 99 (P0 part: process.env flag, `env`-import scan rule, runtime test), 105, 113 (reader); D0 live; sign-in works; the owner runs `pnpm test:boot` on the Mac before deploying | today's code | low, **ships first** |
 | P1 | typed config model built alongside today's `Config` (not derived from it), synthesis, legacy safety layer, `getGatewayConfig` dark launch, `check:config` self-check (no tag diff; that is P7) | `src/config/{schema,connectors,load,pyramid.config}.ts`, new exports in `core/config.ts`, the dark-launch call in `app.ts`, the scan and shipped-config tests, a frozen copy of the D0 parser under `test/fixtures/`, five new test files under `test/unit/config/`, the self-check runner and its vitest config, `package.json`, `tsconfig.json`, two operator docs | ~20 / ~2.2k, mostly tests | SEC-94, SEC-102 (model-level test; its end-to-end clause lands with the phase where the mail connector consumes the binding, P4c); `account_info` and `tools/list` byte-identical to D0, by construction and guarded by the frozen-parser comparison (§7.7) | D0 | low |
 | P2 | policy resolver; gate over `EffectivePolicy` (the `Config`-based gate functions stay as adapters); binding-policy accessor wired into the mail, calendar and contacts services; `consumeQuotas` method; widened quota, lease and cache key validation | the pure policy module, the gate, the binding-policy accessor, `getGatewayConfigFor` in the loader, `state/state-keys.ts`, the state API, the Durable Object and `fake-state.ts`, the three services and the iCal mapping, two small tool and audit vocabularies, a frozen copy of the D1 gate under `test/fixtures/`, about a dozen test files | ~30 / ~1.7k, mostly tests | SEC-83 property test; gate tests unchanged, through the adapters; the policy-based gate equals the frozen D1 gate over a fixed matrix and 2,000 seeded random environments; D2 → D1 rollout test | D1 | low |
-| P3 | schema v4; new DO methods without callers | `state/bridge-state.ts`, `core/state.ts`, `fake-state.ts` | 8 / ~1.8k | SEC-91 (migration tests at the v4 step); D3 → D2 → D3 rehearsal | D2 | **high: the storage step** |
+| P3 | schema v4 (all five tables, two nullable columns); circuit, health, link (including `linkRotate`) and contact-index DO methods without callers; the cursor, grant-view and purge methods are deferred (§13.1) | `state/bridge-state.ts`, `core/state.ts`, `fake-state.ts`, a frozen copy of the D2 object under `test/fixtures/`, `test/e2e/rollback-rehearsal.sh` | 8 / ~1.8k | SEC-91 (migration tests at the v4 step, §13.3); `pnpm test:rehearsal` D2 → D3 → D2 → D3 (introduced here); baseline after P2: 3,948 unit tests passing with the same 2 expected failures, 53 of 53 e2e | D2 | **high: the storage step** |
 | P4a | move protocol code; re-export shims | `protocols/*`, shims, scan paths | ~100 moved, small diff | e2e files unchanged | D3 | low |
 | P4b | contract types, handles, IMAP chokepoint, sessions, secrets broker, send recipes, oauth vault; Services facade and today's Egress shape kept | `gateway/*`, `core/egress.ts`, `core/secrets.ts`, `protocols/imap/client.ts`, scan rules | ~30 / ~8k | SEC-75, 76, 77 (manifest hosts and host patterns), 78, 84, 85, 90, 93, 98, 99 (P4b part: `disallow_importable_env` pinned, the test strategy for it settled, connector-tree scan rules), 100, 109; e2e files unchanged except helpers; the owner's `pnpm test:boot` on the Mac passes under the production flags | D4a | medium |
-| P4c | D4c-mail, D4c-calendar, D4c-contacts: each category + connectors behind today's tools; their conformance kits; v2 id decoder; the contacts step writes `X-PYRAMID-CREATED:1` on create | `categories/*`, `connectors/{icloud-*,imap,caldav,carddav,graph-mail,gmail-mail}` | ~20 each / ~5k each, mostly moves | SEC-79, 86 (CalDAV), 96, 108, 111, 113 (writer); conformance passes; e2e files unchanged except helpers; L12 | previous P4 step | medium: **volume** |
+| P4c | D4c-mail, D4c-calendar, D4c-contacts: each category + connectors behind today's tools; their conformance kits; v2 id decoder; the contacts step writes `X-PYRAMID-CREATED:1` on create and ships the cursor methods (no callers) | `categories/*`, `connectors/{icloud-*,imap,caldav,carddav,graph-mail,gmail-mail}` | ~20 each / ~5k each, mostly moves | SEC-79, 86 (CalDAV), 96, 108, 111, 113 (writer); conformance passes; e2e files unchanged except helpers; L12 | previous P4 step | medium: **volume** |
 | P5 | authoring kit: guide, template, kit docs | `docs/CONNECTORS.md`, `connectors/_template` | 5 / ~0.8k | the template passes the kit | none (no deploy) | low |
-| P6 | **first visible value**: selectors, `accounts_list`, fan-out, v2 ids and cursors, cross-account checks, container resolution, labels; old ids `stale_id`; registry and services deleted; e2e seam replaced | `gateway/{tools,resolve,fanout,ids,cursors}.ts`, `categories/*/tools.ts`, `mcp/*`, `test/e2e/*` | 30 / ~7k | SEC-80–82, 87–89, 96, 97, 107; L1–L3 | D4c-contacts (reads v2 ids) | medium |
-| P7 | grant scope: D7a accept-and-enforce v2 (v1 still honoured), D7b issue v2, then the owner's reconnect, D7c refuse v1; tag-bound challenge; grants view with versions; widening report | `auth/authorize.ts`, `auth/pages.ts`, `auth/owner.ts`, `mcp/handler.ts`, `gateway/accounts.ts` | 11 / ~1.3k | SEC-81 (completed), 92 (including the v1 cut-off), 103, 104, 106; L4 after D7b's reconnect; L11 after D7c; D7c deployed only once the owner page lists no v1 grant | D6, then D7a, then D7b | **high: auth boundary** |
+| P6 | **first visible value**: selectors, `accounts_list`, fan-out, v2 ids and cursors (first callers of the cursor methods that shipped in D4c-contacts), cross-account checks, container resolution, labels; ships the grant-view methods (no callers); old ids `stale_id`; registry and services deleted; e2e seam replaced | `gateway/{tools,resolve,fanout,ids,cursors}.ts`, `categories/*/tools.ts`, `mcp/*`, `test/e2e/*` | 30 / ~7k | SEC-80–82, 87–89, 96, 97, 107; L1–L3 | D4c-contacts (reads v2 ids) | medium |
+| P7 | grant scope (first callers of the grant-view methods): D7a accept-and-enforce v2 (v1 still honoured), D7b issue v2, then the owner's reconnect, D7c refuse v1; tag-bound challenge; grants view with versions; widening report | `auth/authorize.ts`, `auth/pages.ts`, `auth/owner.ts`, `mcp/handler.ts`, `gateway/accounts.ts` | 11 / ~1.3k | SEC-81 (completed), 92 (including the v1 cut-off), 103, 104, 106; L4 after D7b's reconnect; L11 after D7c; D7c deployed only once the owner page lists no v1 grant | D6, then D7a, then D7b | **high: auth boundary** |
 | P8 | several accounts per provider; per-account links with scope union; generic hosts; declared config | `auth/link-account.ts`, `auth/owner.ts`, `gateway/oauth/*`, `config/load.ts`, `connectors/imap` settings | 15 / ~2.5k | a second Gmail account linked in e2e; SEC-77 (configured hosts), 84 (link scopes), 93 (link AAD), 94 (secret names), 101, 112; L7 | D7c | medium |
 | P9 | `google-calendar`, `graph-calendar`, calendar inspectors and snapshot recording; work-mail writes with mail inspectors | `connectors/*`, `gateway/{send,inspect}.ts`, `categories/*/inspectors.ts` | 25 / ~6k | SEC-86 (Google and Graph), 95, 110; L5–L6 | D8 | medium |
 | P10 | rename to Pyramid; documents | strings, docs, tests asserting them | 30 / ~0.3k | L8 | D9 | low |
@@ -2253,6 +2322,9 @@ Where each is carried out: 1 (§6, §6.10); 2 (§9.1, §9.6, §9.8); 3 (§9.2, �
 - The open GitHub issues anthropics/claude-agent-sdk-typescript#525 and anthropics/claude-code#88483, cited as
   reports that Claude clients do not pick up `list_changed` notifications or changed tool schemas (§9.2); the design
   does not depend on them, because validated strings keep `tools/list` stable either way.
+- Whether the cursor methods consume a cursor when it is taken (planned: non-consuming, so a retried call works), and
+  how many grant views are kept per authorization and when they expire; both are settled before the methods ship
+  (§13.1).
 - Whether any bundled dependency reads `process.env` at runtime; the owner's `pnpm test:boot` on the Mac confirms that
   the Worker boots under the production flags (from P4b, `disallow_importable_env` included); the unit and e2e suites
   cannot (§6.9).
