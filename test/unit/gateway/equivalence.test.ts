@@ -71,6 +71,16 @@ export interface ExpectedRename {
 export const EXPECTED_RENAMES: readonly ExpectedRename[] = [
   { from: 'linkedGet', to: 'linkGet', why: 'P4b §3 Vault (WE): the token vault reads the per-account `links` table; account id = provider kind' },
   { from: 'linkedRotate', to: 'linkRotate', why: 'P4b §3 Vault (WE): rotation is a compare-and-swap on the `links` row of the account' },
+  // --- WC (IMAP / SMTP sessions and the smtp send recipe): mail scenarios only ---
+  { from: 'checkCircuit', to: 'checkCircuitFor', prependArgs: ['icloud'], scenario: 'mail.', why: 'P4b §4(d) (WC): the IMAP session and the smtp recipe check the breaker through requireCircuitClosed(account icloud)' },
+  { from: 'noteAppleAuth', to: 'noteAuthFor', when: { arg: 0, in: ['imap', 'smtp'] }, dropArgs: [0], prependArgs: ['icloud'], scenario: 'mail.', why: 'P4b §4(d) (WC): the IMAP session and the smtp recipe note auth through noteAuthOutcome(account icloud); the service argument is dropped' },
+  // --- WD (DAV circuit port and per-account contact index): calendar and contacts scenarios only ---
+  { from: 'checkCircuit', to: 'checkCircuitFor', prependArgs: ['icloud'], scenario: 'calendar.', why: 'P4b §4(d) (WD): the DAV client checks the breaker through davCircuitPort(state, icloud)' },
+  { from: 'noteAppleAuth', to: 'noteAuthFor', when: { arg: 0, in: ['caldav'] }, dropArgs: [0], prependArgs: ['icloud'], scenario: 'calendar.', why: 'P4b §4(d) (WD): the DAV client notes auth through davCircuitPort(state, icloud); the service argument is dropped' },
+  { from: 'checkCircuit', to: 'checkCircuitFor', prependArgs: ['icloud'], scenario: 'contacts.', why: 'P4b §4(d) (WD): the DAV client checks the breaker through davCircuitPort(state, icloud)' },
+  { from: 'noteAppleAuth', to: 'noteAuthFor', when: { arg: 0, in: ['carddav'] }, dropArgs: [0], prependArgs: ['icloud'], scenario: 'contacts.', why: 'P4b §4(d) (WD): the DAV client notes auth through davCircuitPort(state, icloud); the service argument is dropped' },
+  { from: 'cardIndexGet', to: 'cardIndex2Get', prependArgs: ['icloud'], scenario: 'contacts.', why: 'P4b §4(d) (WD): the contact index reads through cardIndexGetFor(state, icloud, …)' },
+  { from: 'cardIndexApply', to: 'cardIndex2Apply', prependArgs: ['icloud'], scenario: 'contacts.', why: 'P4b §4(d) (WD): the contact index writes through cardIndexApplyFor(state, icloud, …)' },
 ];
 
 const RECORD = (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_EQUIVALENCE_RECORD === '1';
@@ -343,7 +353,7 @@ const SCENARIOS: readonly Scenario[] = [
     async (w) => { await w.call('mail_get', { id: encodeGmailMessageId(GMID) }); }),
 ];
 
-/** Today's circuit fingerprint of the canary password (credentialFingerprint's formula), for seeding an open breaker. */
+/** Today's circuit fingerprint of the canary password (secretFingerprint's formula), for seeding an open breaker. */
 async function fpOf(): Promise<string> {
   return (await sha256Hex(`fp1:${TEST_PASSWORD}`)).slice(0, 16);
 }

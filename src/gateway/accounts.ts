@@ -1,7 +1,7 @@
 // The session accounts the gateway serves in P4b (GATEWAY-P4b plan §3 "Per-account sessions"). Today there is one: the
 // live iCloud account `icloud`, built from the parsed Config exactly as today's mail code derives it:
 //  - IMAP logs in as cfg.mail.imapUser (IMAP_USERNAME, else MAIL_ADDRESS) and SMTP as cfg.mail.smtpUser (MAIL_ADDRESS),
-//    as src/core/credentials.ts appleCredentials does;
+//    which is the rule the mail code has always followed (IMAP and SMTP use different names);
 //  - the secret is named, never read: `APPLE_APP_PASSWORD` (the session asks the secrets broker for it at login);
 //  - at most cfg.imapMaxConnections IMAP leases; the mailbox overrides are cfg.mailboxOverrides.
 // Reading the usernames and the secret name from the gateway binding instead of Config waits for P4c (the binding model

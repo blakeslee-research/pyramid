@@ -67,15 +67,6 @@ const R2_PINNED: ReadonlyMap<string, { count: number; rule: string; why: string 
   ['src/auth/front.ts', { count: 1, rule: R2_SPREAD, why: 'perRequestEnv: `{ ...env, OAUTH_PROVIDER: undefined }` for the OAuth provider' }],
 ]);
 
-/**
- * TEMPORARY allow-list: sites other workstreams of P4b own. Each entry allows AT MOST `count` violations of `rule` in
- * `file` (at most, so the owning workstream can remove its site without waiting for this file); the integration step
- * (WG) deletes this list and the "at most" leniency once every entry is gone.
- */
-const TEMPORARY: readonly { file: string; rule: string; count: number; removedBy: string }[] = [
-  // (empty: WE moved the sealing to src/gateway/oauth/seal.ts, which asks the broker; src/linked/seal.ts is deleted)
-];
-
 // ---------------------------------------------------------------------------------------------
 // The rules
 
@@ -196,18 +187,13 @@ export function r3(file: string, src: string): Violation[] {
   return v;
 }
 
-/** `rule` over every file, minus the R2 pins (checked separately) and the temporary allow-list (at most its count). */
+/** `rule` over every file, minus the R2 pins (checked separately): the only exemptions, each pinned by count. */
 function outsideExemptions(rule: (file: string, src: string) => Violation[], files: ReadonlyMap<string, string> = FILES): string[] {
   const out: string[] = [];
   for (const [file, src] of files) {
     let vs = rule(file, src);
     const pin = R2_PINNED.get(file);
     if (pin !== undefined) vs = vs.filter((x) => x.rule !== pin.rule);
-    for (const t of TEMPORARY) {
-      if (t.file !== file) continue;
-      const hit = vs.filter((x) => x.rule === t.rule);
-      if (hit.length <= t.count) vs = vs.filter((x) => x.rule !== t.rule);
-    }
     out.push(...vs.map((x) => `${x.file}:${x.line} ${x.rule}`));
   }
   return out;
@@ -222,7 +208,7 @@ describe('environment rules hold for src/ (P4b)', () => {
     for (const n of SECRETS) expect(envTypes, n).toMatch(new RegExp(`(?<![\\w$])${n}\\?:\\s*string;`));
   });
 
-  it('R1: no secret is named as an identifier or read by a quoted key outside the broker (temporary list aside)', () => {
+  it('R1: no secret is named as an identifier or read by a quoted key outside the broker', () => {
     expect(outsideExemptions(r1)).toEqual([]);
   });
 
@@ -238,15 +224,9 @@ describe('environment rules hold for src/ (P4b)', () => {
     expect(runRule(FILES, r3)).toEqual([]);
   });
 
-  it('the broker really is where env is indexed, and the temporary list names only sites that exist or have gone', () => {
+  it('the broker really is where env is indexed', () => {
     const broker = FILES.get(BROKER)!;
     expect(stripSource(broker).code).toMatch(/\benv\s+as\s+unknown\s+as\s+Record<string,\s*unknown>/);
-    for (const t of TEMPORARY) {
-      const src = FILES.get(t.file);
-      if (src === undefined) continue;   // its owner removed the file: fine (WG deletes the entry)
-      const rule = t.rule.startsWith('R1') ? r1 : t.rule.startsWith('R2') ? r2 : r3;
-      expect(rule(t.file, src).filter((x) => x.rule === t.rule).length, t.file).toBeLessThanOrEqual(t.count);
-    }
   });
 });
 
@@ -538,8 +518,7 @@ describe('the environment rules themselves (precision)', () => {
     for (const src of R3_CLEAN) expect(hits(r3, src), src).toEqual([]);
   });
 
-  it('the temporary allow-list is empty: the old sealing module path reading the linked-token key is flagged', () => {
-    expect(TEMPORARY).toEqual([]);
+  it('there is no allow-list beyond the pinned R2 sites: the old sealing module path reading the linked-token key is flagged', () => {
     const once = 'const a = env.LINKED_TOKEN_KEY;';
     expect(outsideExemptions(r1, new Map([['src/linked/seal.ts', once]]))).toEqual([`src/linked/seal.ts:1 ${R1_IDENT}`]);
     expect(outsideExemptions(r1, new Map([['src/gateway/oauth/seal.ts', once]]))).toEqual([`src/gateway/oauth/seal.ts:1 ${R1_IDENT}`]);

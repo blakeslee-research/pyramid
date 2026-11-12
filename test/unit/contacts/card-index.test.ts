@@ -1,12 +1,13 @@
 // The DO-backed contact summary index (DESIGN §9.8 "Index"): ETag-diffed sync, deletions, overflow splitting,
 // PHOTO stripping, summaries and local search matching.
 import { describe, expect, it } from 'vitest';
-import { credentialFingerprint } from '../../../src/core/credentials';
+import { secretFingerprint } from '../../../src/core/secrets';
 import { CardDav } from '../../../src/contacts/carddav';
 import {
   groupNamesFor, matchesQuery, normalizeSearch, parseSummary, prepareQuery, summarize, syncIndex, type PersonSummary,
 } from '../../../src/contacts/card-index';
 import { DavClient } from '../../../src/dav/client';
+import { davCircuitPort, LEGACY_ACCOUNT } from '../../../src/gateway/account-state';
 import { discoverHome } from '../../../src/dav/discovery';
 import { FakeDav } from '../../fakes/fake-dav';
 import { FakeState } from '../../fakes/fake-state';
@@ -17,7 +18,7 @@ const BOOK = '/123/carddavhome/card/';
 
 function setup(dav: FakeDav, state?: FakeState): { t: TestDeps; sync: () => ReturnType<typeof syncIndex> } {
   const t = createTestDeps({ dav, ...(state !== undefined ? { state } : {}) });
-  const client = new DavClient({ egress: t.egress, service: 'carddav', state: t.deps.state, fingerprint: () => credentialFingerprint(t.env), log: t.log, sctx: t.sctx });
+  const client = new DavClient({ egress: t.egress, service: 'carddav', circuit: davCircuitPort(t.deps.state, LEGACY_ACCOUNT, () => secretFingerprint(t.env, 'APPLE_APP_PASSWORD')), log: t.log, sctx: t.sctx });
   const cardDav = new CardDav(client, () => discoverHome(client, 'carddav', t.deps.state), t.log);
   return { t, sync: () => syncIndex({ cardDav, state: t.deps.state, log: t.log, cid: t.sctx.correlationId }) };
 }

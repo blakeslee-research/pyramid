@@ -3,7 +3,6 @@
 // that nothing a function throws or logs carries a secret value.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseConfig, setupTokenStrength } from '../../../src/core/config';
-import { appleCredentials, credentialFingerprint } from '../../../src/core/credentials';
 import { sha256Hex } from '../../../src/core/crypto';
 import type { Env } from '../../../src/core/env';
 import { BridgeError } from '../../../src/core/errors';
@@ -153,15 +152,16 @@ describe('loginPassword', () => {
     for (const v of NON_STRINGS) expect(loginPassword(envWith({ APPLE_APP_PASSWORD: v }), 'APPLE_APP_PASSWORD')).toBeNull();
   });
 
-  it('is what appleCredentials hands to the IMAP and SMTP logins (its results are unchanged)', () => {
+  it('reads the password from env at call time, never from the parsed config (migrated from the removed credentials module\'s test)', () => {
     const env = testEnv();
     const cfg = parseConfig(env);
-    expect(appleCredentials(env, cfg, 'imap')).toEqual({ user: 'owner@icloud.com', password: loginPassword(env, 'APPLE_APP_PASSWORD') });
-    expect(appleCredentials(env, cfg, 'smtp').password).toBe(TEST_PASSWORD);
-    for (const v of ['', ...NON_STRINGS]) {
-      const e = thrown(() => appleCredentials(envWith({ APPLE_APP_PASSWORD: v }), cfg, 'imap'));
-      expect((e as BridgeError).code).toBe('disabled');
-    }
+    expect(JSON.stringify(cfg)).not.toContain(TEST_PASSWORD);
+    expect(loginPassword(env, 'APPLE_APP_PASSWORD')).toBe(TEST_PASSWORD);
+    // The same config with the secret gone from env: the broker answers null (the callers then answer `disabled`).
+    expect(loginPassword({ ...env, APPLE_APP_PASSWORD: undefined }, 'APPLE_APP_PASSWORD')).toBeNull();
+    // An unusable password never carries a value into an error: asking for a non-password name is a bare internal.
+    expectInternalWithoutDetail(thrown(() => loginPassword(env, 'caldav' as PasswordSecretName)));
+    expectInternalWithoutDetail(thrown(() => loginPassword(env, 'pop3' as PasswordSecretName)));
   });
 });
 
@@ -203,11 +203,15 @@ describe('secretFingerprint (the circuit breaker\'s fingerprint: its derivation 
     for (const v of NON_STRINGS) expect(await secretFingerprint(envWith({ APPLE_APP_PASSWORD: v }), 'APPLE_APP_PASSWORD')).toBe(none);
   });
 
-  it('is what credentialFingerprint returns (callers and the equivalence golden see the same value)', async () => {
-    for (const over of [{}, { APPLE_APP_PASSWORD: 'other' }, { APPLE_APP_PASSWORD: '' }, { APPLE_APP_PASSWORD: undefined }, { MAIL_ADDRESS: 'x@y.zz' }]) {
-      const env = envWith(over);
-      expect(await credentialFingerprint(env)).toBe(await secretFingerprint(env, 'APPLE_APP_PASSWORD'));
-    }
+  it('changes when the password changes, is stable otherwise, and is defined and distinct without a password (migrated from the removed credentials module\'s test)', async () => {
+    const a = await secretFingerprint(testEnv(), 'APPLE_APP_PASSWORD');
+    expect(a).toMatch(/^[0-9a-f]{16}$/);
+    expect(await secretFingerprint(testEnv({ MAIL_ADDRESS: 'x@y.zz' }), 'APPLE_APP_PASSWORD')).toBe(a);
+    expect(await secretFingerprint(testEnv({ APPLE_APP_PASSWORD: `${TEST_PASSWORD}x` }), 'APPLE_APP_PASSWORD')).not.toBe(a);
+    const none = await secretFingerprint(testEnv({ APPLE_APP_PASSWORD: undefined }), 'APPLE_APP_PASSWORD');
+    expect(none).toBe((await sha256Hex('fp1:')).slice(0, 16));
+    expect(none).not.toBe(a);
+    expect(a).not.toContain(TEST_PASSWORD);
   });
 
   it('never contains the password', async () => {

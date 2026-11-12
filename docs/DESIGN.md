@@ -298,7 +298,7 @@ src/core/http.ts              S  base headers, CORS stripping, htmlEscape, respo
 src/core/limits.ts            S  LIMITS
 src/core/transport.ts         S  ByteTransport, StreamReader, StreamWriter
 src/core/egress.ts            S  Egress — the only outbound path
-src/core/credentials.ts       S  appleCredentials, credentialFingerprint
+src/core/secrets.ts           S  secrets broker: the only reader of secret values (login password, its fingerprint, tokens)
 src/core/retry.ts             S  withRetry
 src/core/ids.ts               S  opaque ids and cursors
 src/core/content.ts           S  UntrustedText, sanitizeText, htmlToSafeText, sanitizeTree
@@ -338,7 +338,10 @@ src/protocols/smtp/client.ts    M  SmtpClient
 src/protocols/mime/headers.ts   M  RFC 2047, header-value hygiene, Message-ID validation, Date
 src/protocols/mime/compose.ts   M  composeMessage
 src/protocols/mime/parse.ts     M  postal-mime → DTOs (full and partial)
-src/mail/session.ts           M  quota + lease + connect + login + circuit
+src/gateway/sessions/imap.ts  M  per-account IMAP session: circuit + login quota + lease + connect + login; the typed handle
+src/gateway/sessions/smtp.ts  M  per-account SMTP connect and AUTH
+src/gateway/send.ts           M  the SMTP send recipe (lease, circuit, submission)
+src/mail/session.ts           M  thin wrapper: binds the `icloud` session account to the gateway sessions
 src/mail/service.ts           M  createMailService
 src/calendar/caldav.ts        C  CalDAV requests, collection sharing/privilege probe
 src/protocols/ical/ical-map.ts      C  VEVENT ↔ DTO, read-modify-write, param sanitizing, assertParticipants
@@ -362,7 +365,7 @@ src/mcp/tools/mail.ts         T  mail_* tools
 src/mcp/tools/calendar.ts     T  calendar_* tools
 src/mcp/tools/contacts.ts     T  contacts_* tools
 test/fakes/{scripted-transport,fake-dav,fake-state,fake-services,test-deps,soft-authenticator}.ts   S
-test/unit/core/{app,config,context,crypto,http,transport,egress,credentials,retry,ids,content,
+test/unit/core/{app,config,context,crypto,http,transport,egress,secrets,retry,ids,content,
            address,gate,idempotency,errors,log,smoke}.test.ts                                     S
 test/unit/dav/{xml,multistatus,client,href,discovery}.test.ts  test/fixtures/dav/discovery/**    S
 test/security/{source-scan,config}.test.ts                                                       S
@@ -427,7 +430,7 @@ ESM TypeScript, `strict`, `noUncheckedIndexedAccess`. Files under `src/core`, `s
 - `src/auth/maintenance.ts`: `runMaintenance(deps): Promise<void>` — `purgeExpiredData` in batches via `getOAuthApi(providerOptions(...), env)`.
 - `src/state/bridge-state.ts`: `export class BridgeState extends DurableObject<Env> implements BridgeStateApi` (§6.6).
 
-**M**: `src/mail/service.ts`: `createMailService(deps, sctx): MailService`. `new ImapClient(t: ByteTransport, o: { commandTimeoutMs; maxLiteralBytes; searchMaxLineBytes })`; `new SmtpClient(t, o: { stepTimeoutMs; ehloName })` (constructible from a transport alone). `src/mail/session.ts` is the only mail code calling `egress.openTcp`. `src/protocols/mime/compose.ts`: `composeMessage(i: ComposeInput): { bytes: Uint8Array; messageIdHeader: string; envelopeRecipients: string[] }` (`ComposeInput` M-local).
+**M**: `src/mail/service.ts`: `createMailService(deps, sctx): MailService`. `new ImapClient(t: ByteTransport, o: { commandTimeoutMs; maxLiteralBytes; searchMaxLineBytes })`; `new SmtpClient(t, o: { stepTimeoutMs; ehloName })` (constructible from a transport alone). The gateway sessions (`src/gateway/sessions/`, reached through `src/mail/session.ts`) are the only code calling `egress.openTcp`, and the only code that constructs an `ImapClient` or `SmtpClient`; the mail service receives a frozen typed session handle (`s.imap`, §9.1) and never the raw client. The IMAP client is constructed with a required `kind` (`'read'` or `'write'`). `src/protocols/mime/compose.ts`: `composeMessage(i: ComposeInput): { bytes: Uint8Array; messageIdHeader: string; envelopeRecipients: string[] }` (`ComposeInput` M-local).
 
 **C**: `src/calendar/service.ts`: `createCalendarService(deps, sctx): CalendarService`. `src/calendar/caldav.ts`: `class CalDav { constructor(dav: DavClient, home: () => Promise<DavHome>) }`. `src/protocols/ical/ical-map.ts` exports `assertParticipants(ics: string, expected: ReadonlySet<string>): void`.
 
@@ -595,7 +598,7 @@ export function createLogger(sink?: (line: string) => void): Logger;   // one JS
 ```
 Each line is `{ level, event, …fields }`. The logger drops keys not in `LogFields`; strings have C0/C1 controls, U+2028/U+2029 and the same invisible code points as `sanitizeText` (§6.8; `LOG_STRIPPED_CODE_POINT_RANGES`, kept in sync by a unit test) removed, and are truncated to 64 code points. Nothing alerts the owner; OPERATIONS.md lists the event/reason pairs worth a Cloudflare alert (`circuit`/`opened`, `gate`/`refused`, `setup`/`locked_global`, `level: error`). Never logged: request/response objects, headers, URLs with queries, bodies, tokens, email addresses, subjects, ids of mail/events/contacts, transcripts, error messages or stacks. `invocation_logs: false` stops platform header logging. The provider itself may `console.warn` grant ids, client ids and CIMD fetch errors (not secrets; accepted, SEC-31); we pass our own `onError` so token-endpoint error descriptions are not printed.
 
-### 6.5 Transport, egress, credentials
+### 6.5 Transport, egress, secrets
 ```ts
 // src/core/transport.ts
 export interface ByteTransport {
@@ -629,9 +632,11 @@ export interface Egress { openTcp(service: TcpService, timeoutMs: number): Promi
 export type ConnectFn = (addr: { hostname: string; port: number }, opts: { secureTransport: 'on' | 'starttls'; allowHalfOpen: false }) => ByteTransport;
 export function createEgress(env: Env, cfg: Config, impl?: { connect?: ConnectFn; fetch?: typeof fetch }): Egress;
 
-// src/core/credentials.ts
-export function appleCredentials(env: Env, cfg: Config, svc: 'imap' | 'smtp'): { user: string; password: string }; // 'disabled' if absent
-export function credentialFingerprint(env: Env): Promise<string>;   // 16 hex of sha256('fp1:' + APPLE_APP_PASSWORD)
+// src/core/secrets.ts — the secrets broker, the only module that reads a secret's value (there is no credentials module)
+export function loginPassword(env: Env, name: 'APPLE_APP_PASSWORD'): string | null;           // null when missing, empty or not a string
+export function secretFingerprint(env: Env, name: 'APPLE_APP_PASSWORD'): Promise<string>;   // 16 hex of sha256('fp1:' + password); '' when absent
+// The login names are not secrets: IMAP logs in as cfg.mail.imapUser, SMTP as cfg.mail.smtpUser; both are carried by the
+// session account (src/gateway/accounts.ts), which names the secret and never holds its value.
 ```
 **`davFetch` rules.** URL must be `https:`, port empty or 443, no userinfo, host matching `DAV_HOST_RE`. Caller headers: names (case-insensitive) must be in `DAV_REQUEST_HEADERS`, values free of CR/LF/NUL; anything else → `BridgeError('internal')`. Only after validation: `Authorization: Basic b64(dav.user + ':' + password)` and `User-Agent: icloud-mcp-bridge/1`. `redirect: 'manual'`; on 301/302/307/308 resolve `Location`, re-validate, re-issue the same method and body; at most 3 hops, then `upstream_unavailable`. Abort at `timeoutMs`; stream the body and abort past `maxResponseBytes` → `too_large`.
 **`openTcp`** uses only `TCP_TARGETS`; a failure before `opened` resolves is retried up to 3 times (250 ms base, full jitter).
@@ -934,8 +939,15 @@ export function parseMultistatus(body: string, log: Logger): DavResponse[];  // 
 export function propOk(r: DavResponse, clark: string): XmlNode | null;      // the prop from a 2xx propstat
 
 // src/protocols/dav/client.ts
+// The breaker bookkeeping is injected, so the protocol module never touches storage or the secret: the services pass
+// `davCircuitPort(state, 'icloud', () => secretFingerprint(env, 'APPLE_APP_PASSWORD'))` (src/gateway/account-state.ts),
+// which satisfies this type structurally.
+export interface DavCircuit {
+  check(): Promise<string>;                                            // the fingerprint once the breaker is closed; open → circuit_open
+  note(outcome: 'ok' | 'failed', fingerprint: string): Promise<void>;  // advisory: only internal{state_method_missing} rejects
+}
 export class DavClient {
-  constructor(o: { egress: Egress; service: DavService; state: BridgeStateApi; fingerprint: () => Promise<string>; log: Logger; sctx: ServiceContext });
+  constructor(o: { egress: Egress; service: DavService; circuit: DavCircuit; log: Logger; sctx: ServiceContext });
   propfind(url: string, depth: 0 | 1, body: string): Promise<DavResponse[]>;
   report(url: string, depth: 0 | 1, body: string): Promise<DavResponse[]>;
   get(url: string): Promise<{ body: string; etag: string | null }>;
@@ -953,7 +965,7 @@ export function isValidHref(href: string): boolean;     // a path, or an https U
 export function resolveResourcePath(home: DavHome, path: string, kind: 'calendar' | 'event' | 'contact'): string;  // absolute URL
 export function pathFromHref(home: DavHome, href: string): string;     // absolute → must share home.origin; returns the path unchanged
 ```
-**Status mapping**: 401 → `noteAppleAuth(failed)`, `upstream_auth_failed`; 404 → `not_found`; 412 → `conflict`; 413 → `too_large`; 403 → `readonly_calendar` for writes, `not_found` for reads; 503/429/500/502/504/network/timeout → retry per §9.5, then `upstream_unavailable`; first 2xx per client → `noteAppleAuth(ok)`. `checkCircuit()` runs before each client's first request (open → `circuit_open`). A cached home returning 403/404 → `invalidateHome` and rediscover once.
+**Status mapping**: 401 → `circuit.note('failed', fp)`, `upstream_auth_failed`; 404 → `not_found`; 412 → `conflict`; 413 → `too_large`; 403 → `readonly_calendar` for writes, `not_found` for reads; 503/429/500/502/504/network/timeout → retry per §9.5, then `upstream_unavailable`; first 2xx per client → `circuit.note('ok', fp)`. `circuit.check()` runs before each client's first request (open → `circuit_open`). The breaker is per account and shared by IMAP, SMTP, CalDAV and CardDAV; storage no longer records which DAV service a 401 came from (only the log line does). A cached home returning 403/404 → `invalidateHome` and rediscover once.
 
 **Paths are stored, compared and encoded into ids exactly as the server sent them (percent-encoded form); nothing decodes them.** `resolveResourcePath` rejects a path that does not start with `/`; contains `//`, `/./`, `/../`, `%2e`, `%2f`, `%5c` (case-insensitive), `\`, `?` or `#`; contains a `%` not followed by two hex digits; contains a char outside `[A-Za-z0-9._~%@+=,:/-]`; is not under `home.homePath`; or has the wrong ending (`.ics` events, `.vcf` contacts, `/` calendars). Returns `home.origin + path`.
 
@@ -1148,11 +1160,11 @@ Test paths are relative to `test/`.
 ## 9. Protocol notes
 
 ### 9.1 IMAP (M)
-**Session (`mail/session.ts`).**
-1. `checkCircuit(fp)`; if `consumeQuota('imap-logins', 1, 20, 'minute')` is refused → `rate_limited`.
+**Session (`gateway/sessions/imap.ts`, reached through `mail/session.ts`).** The session layer lives in the gateway and is keyed by account (today one: `icloud`, from `icloudSessionAccount(cfg)`). `withImapSession(deps, sctx, kind, fn)` runs the steps below and hands `fn` a session whose `imap` member is a frozen typed handle, never the client. A read handle has `capability`, `hasCapability`, `usable`, `status`, `examine`, `search`, `fetchSummaries`, `fetchSize`, `fetchBody`; a write handle adds `select`, `storeFlags`, `move` (plain-data `[old, new]` UID pairs, not a Map) and `append`. It has no `login`, `logout`, `list` or raw client, and every method throws `internal{session_closed}` once `fn` returns. The client is constructed for the same kind: a read session refuses every write command and `SELECT` with `internal{read_session}` before anything is written. A write session for an account that is not writable is refused (`disabled{read_only}`) before any network or storage call. The password and its fingerprint come from the secrets broker (§6.5); the per-account storage calls are `checkCircuitFor`, `consumeLoginFor`, `acquireLeaseFor`, `noteAuthFor`, `cacheGetFor` and friends (`gateway/account-state.ts`), which for `icloud` delegate to today's storage.
+1. `checkCircuit(fp)` (`checkCircuitFor('icloud', fp)`); if `consumeQuota('imap-logins', 1, 20, 'minute')` is refused → `rate_limited`.
 2. `acquireLease('imap', cid + random, 150000, cfg.imapMaxConnections)`; retry every 250–500 ms (jitter) until `leaseWaitMs`, then `busy`.
 3. `egress.openTcp('imap')` (TLS, 993): `* OK` continues; `* BYE` → `upstream_unavailable`.
-4. `CAPABILITY`, then `AUTHENTICATE PLAIN <b64("\0"+user+"\0"+password)>` (SASL-IR; without SASL-IR send `AUTHENTICATE PLAIN` and supply the credentials after `+`). Tagged NO → `noteAppleAuth('imap','failed')`, `upstream_auth_failed`; OK → `noteAppleAuth('imap','ok')`.
+4. `CAPABILITY`, then `AUTHENTICATE PLAIN <b64("\0"+user+"\0"+password)>` (SASL-IR; without SASL-IR send `AUTHENTICATE PLAIN` and supply the credentials after `+`). Tagged NO → `noteAuthFor('icloud','failed')`, `upstream_auth_failed`; OK → `noteAuthFor('icloud','ok')`.
 5. Capabilities from `[CAPABILITY …]` on the OK, else a fresh `CAPABILITY`; adapt to `MOVE`, `UIDPLUS`, `LITERAL+`, `SPECIAL-USE`; never send `ENABLE`, `ID`, `IDLE` or `ESEARCH … PARTIAL`.
 6. Do the work, send `LOGOUT` (best effort), close; release the lease in `finally`.
 
@@ -1198,7 +1210,7 @@ C: EHLO <cfg.hostname>          S: 250-… STARTTLS …   (no STARTTLS → upstr
 C: STARTTLS                     S: 220 …
    release StreamReader/StreamWriter locks; t2 = t.startTls(); new reader/writer on t2
 C: EHLO <cfg.hostname>          S: 250-AUTH LOGIN PLAIN … 250 SIZE 28319744
-C: AUTH PLAIN <b64("\0"+user+"\0"+pass)>   S: 235   (535/534 → noteAppleAuth('smtp','failed') → upstream_auth_failed)
+C: AUTH PLAIN <b64("\0"+user+"\0"+pass)>   S: 235   (535/534 → noteAuthFor('icloud','failed') → upstream_auth_failed)
 C: MAIL FROM:<MAIL_ADDRESS> SIZE=<n>       (SIZE only if advertised; n > limit → too_large)
 C: RCPT TO:<addr>  (only gate.recipients; any non-2xx → RSET, QUIT → upstream_unavailable{reason:'recipient_rejected'})
 C: DATA                         S: 354
@@ -1392,10 +1404,10 @@ Bridge-created cards use plain replace (subject to the duplicate-name rule). A c
 **Index (`card-index.ts`).** `syncIndex()` runs these steps:
 1. Discover the home and `collectionPath`.
 2. Run the listing PROPFIND (§9.4 step 2).
-3. `cardIndexGet(collectionPath)`.
+3. `cardIndexGet(collectionPath)` (the per-account `cardIndexGetFor(state, 'icloud', collectionPath)`; for `icloud` it reads today's `card_index` rows).
 4. Changed = listed hrefs whose etag differs or is absent; removed = indexed hrefs that are no longer listed.
 5. Multiget the changed hrefs (§9.4 step 3), `stripPhoto`, parse.
-6. `cardIndexApply` in chunks of ≤ 500 operations.
+6. `cardIndexApply` in chunks of ≤ 500 operations (`cardIndexApplyFor`). The two index paths that are best effort keep swallowing storage errors: the group-name read behind `contacts_get`, and the index update after a contact write (that one logs its failure).
 
 `summaryJson` is `JSON.stringify({ v:1, uid, fn, org, emails, phones, search })` for a person (`search` = the normalized search key below; ≤ 2048 chars, with lists truncated to fit), or `{ v:1, uid, fn, group: true, members: [uid…] }` for a group (≤ 65,536 chars). `contacts_search` runs `syncIndex()`, then filters, sorts and pages in memory. `contacts_get` GETs the card itself (not the index) and takes group names from the index.
 

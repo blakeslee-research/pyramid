@@ -8,7 +8,6 @@ import { BridgeError } from '../../core/errors';
 import { LIMITS } from '../../core/limits';
 import type { Logger } from '../../core/log';
 import { withRetry } from '../../core/retry';
-import type { BridgeStateApi } from '../../core/state';
 import { isValidPath, splitAbsoluteHref } from './href';
 import { parseMultistatus, parseMultistatusDetailed, type DavResponse } from './multistatus';
 import { childNamed, parseXml } from './xml';
@@ -48,8 +47,23 @@ function retryAfterMs(h: string | null, now: number): number | undefined {
   return ms === undefined ? undefined : Math.min(ms, RETRY_AFTER_MAX_MS);
 }
 
+/**
+ * The circuit breaker as the DAV client sees it (GATEWAY-P4b plan §4(d)). Declared here, not in gateway code, because
+ * protocol modules import only core and protocol modules; `davCircuitPort` in src/gateway/account-state.ts satisfies it
+ * structurally and is what the services pass. The client never calls the Durable Object for circuits itself.
+ *  - `check()`: before the client's first request; resolves to the credential fingerprint once the breaker is closed,
+ *    rejects with circuit_open when it is open and with a BridgeError (internal, or internal{state_method_missing},
+ *    which must stay distinguishable) when the check fails.
+ *  - `note(outcome, fp)`: after the first 2xx and after every 401. Advisory: it swallows ordinary failures itself and
+ *    rejects only for an error that must not be swallowed (internal{state_method_missing}).
+ */
+export interface DavCircuit {
+  check(): Promise<string>;
+  note(outcome: 'ok' | 'failed', fingerprint: string): Promise<void>;
+}
+
 export interface DavClientOptions {
-  egress: Egress; service: DavService; state: BridgeStateApi; fingerprint: () => Promise<string>; log: Logger; sctx: ServiceContext;
+  egress: Egress; service: DavService; circuit: DavCircuit; log: Logger; sctx: ServiceContext;
 }
 
 export class DavClient {
@@ -140,24 +154,34 @@ export class DavClient {
     return SERVICE_HOST_RE[this.service].test(abs.origin.slice('https://'.length));
   }
 
-  /** `checkCircuit()` before this client's first request; open → circuit_open with no network I/O. */
+  /**
+   * The circuit port's `check()` before this client's first request; open → circuit_open with no network I/O. A
+   * BridgeError from the port (circuit_open, internal, internal{state_method_missing}) passes through unchanged; any
+   * other failure is `internal`, as today.
+   */
   private ensureCircuit(): Promise<string> {
     if (this.circuit === null) {
       this.circuit = (async () => {
-        let fp: string;
-        let open: boolean;
         try {
-          fp = await this.o.fingerprint();
-          open = (await this.o.state.checkCircuit(fp)).open;
-        } catch {
+          return await this.o.circuit.check();
+        } catch (e) {
+          if (e instanceof BridgeError) throw e;
           throw new BridgeError('internal');
         }
-        if (open) throw new BridgeError('circuit_open');
-        return fp;
       })();
       this.circuit.catch(() => { this.circuit = null; });
     }
     return this.circuit;
+  }
+
+  /**
+   * The breaker signal through the port. Advisory, as today: an ordinary failure is swallowed; a BridgeError the port
+   * rejects with (internal{state_method_missing}) is rethrown, never turned into anything else.
+   */
+  private async noteAuth(outcome: 'ok' | 'failed', fp: string): Promise<void> {
+    await this.o.circuit.note(outcome, fp).catch((e: unknown) => {
+      if (e instanceof BridgeError) throw e;
+    });
   }
 
   private deadlineError(): BridgeError {
@@ -209,18 +233,18 @@ export class DavClient {
 
   private async mapStatus(res: DavHttpResponse, method: Method, write: boolean, attempt: number, createOnly: boolean,
     retryStatuses: ReadonlySet<number>, fp: string, syncPrecondition = false): Promise<DavHttpResponse> {
-    const { sctx, log, state } = this.o;
+    const { sctx, log } = this.o;
     const s = res.status;
     if (s >= 200 && s <= 299) {
       if (!this.authOkNoted) {
         this.authOkNoted = true;
-        await state.noteAppleAuth(this.service, 'ok', fp).catch(() => undefined);
+        await this.noteAuth('ok', fp);
       }
       return res;
     }
     log.warn('upstream', { cid: sctx.correlationId, upstream: this.service, status: s, attempt, reason: method.toLowerCase() });
     if (s === 401) {
-      await state.noteAppleAuth(this.service, 'failed', fp).catch(() => undefined);
+      await this.noteAuth('failed', fp);
       throw new BridgeError('upstream_auth_failed');
     }
     if (retryStatuses.has(s)) {

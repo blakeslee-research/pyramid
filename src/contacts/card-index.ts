@@ -11,6 +11,7 @@ import { encodePathId } from '../core/ids';
 import type { ContactSummary } from '../core/services';
 import type { DavHome } from '../protocols/dav/discovery';
 import { withHome } from '../protocols/dav/discovery';
+import { cardIndexApplyFor, cardIndexGetFor, LEGACY_ACCOUNT } from '../gateway/account-state';
 import type { CardDav, MultigetBatch } from './carddav';
 import { stripPhoto, VCardDoc } from '../protocols/vcard/vcard';
 import { readCard } from '../protocols/vcard/vcard-map';
@@ -153,7 +154,7 @@ async function applyChunked(state: BridgeStateApi, collection: string, upserts: 
     d += del.length;
     const up = upserts.slice(u, u + (APPLY_CHUNK - del.length));
     u += up.length;
-    await state.cardIndexApply(collection, up, del);
+    await cardIndexApplyFor(state, LEGACY_ACCOUNT, collection, up, del);
   }
 }
 
@@ -168,7 +169,7 @@ export async function syncIndex(o: { cardDav: CardDav; state: BridgeStateApi; lo
   if (collection === null) throw new BridgeError('not_found', { reason: 'addressbook_missing' });
   // 3. Current index.
   const current = new Map<string, CardIndexEntry>();
-  for (const e of await state.cardIndexGet(collection)) current.set(e.href, e);
+  for (const e of await cardIndexGetFor(state, LEGACY_ACCOUNT, collection)) current.set(e.href, e);
   // 4. Diff.
   const listedEtag = new Map<string, string | null>();
   for (const l of listed) listedEtag.set(l.path, l.etag);

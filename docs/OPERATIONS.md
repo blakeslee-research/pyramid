@@ -23,7 +23,7 @@ From top to bottom:
 
 - your hostname, when the session ends, and **Sign out**;
 - a red warning while only one passkey is enrolled;
-- **Status:** the kill switch, the iCloud circuit breaker (open or closed, since when, consecutive failures), the **iCloud sign-in health** line (last successful sign-in, and the last error code with its time; **no data yet** until a later update starts recording it, so expect that on a fresh deploy), and the configuration problems (codes only);
+- **Status:** the kill switch, the iCloud circuit breaker (open or closed, since when, consecutive failures), the **iCloud sign-in health** line (last successful sign-in, and the last error code with its time; it shows **no data yet** until the first sign-in attempt to the mail or DAV server after the data-path update, accepted or rejected, then fills in. A rejected sign-in also records the last error code and time, so until one succeeds the line reads that no successful sign-in is recorded yet, followed by the last error. The last error is kept after a later success, so compare the two times: an error older than the last success is history, and one newer is marked "since the last success". After a rollback to the previous version the line stops updating until you roll forward again, because the earlier code records only the circuit breaker), and the configuration problems (codes only);
 - **Connect Claude:** "Not armed" or "Armed until …";
 - **OAuth client:** the mode, the active client ID (never the secret), and the redirect URIs. In `own` mode these are the URIs **registered on the client**; if your configuration (`OAUTH_EXTRA_REDIRECT_URI`) differs from them, a warning tells you to rotate the client. It also warns if the client cannot be found or read;
 - **Grants:** the active connections (up to 100), with a note that this list is read from Workers KV and can lag by a minute or so;
@@ -343,6 +343,8 @@ Events: `request`, `auth_reject`, `ip_reject`, `rate_limited`, `kill_switch`, `o
 
 Known exception, accepted by the design: the OAuth provider library may itself log grant ids, client ids and client-metadata fetch errors in some failure paths. These are identifiers, not secrets. The bridge supplies its own error handler so that token-endpoint error descriptions are not printed.
 
+**A warning on every request that is not a fault.** The Worker logs show one warn-level line per MCP request reading `responseMode: 'json' drops mid-call notifications. ...`. The MCP server library prints it whenever its handler is configured for JSON responses; it has been there since the first deploy. It does not mean anything is wrong: this server sends no mid-call notifications, so nothing is dropped. The plan is to remove the line by switching the handler to the library's automatic response mode, as its own small change with its own deploy and a live check of the Claude connector, after the gateway re-architecture phase. Until then, ignore it (or filter it out of searches).
+
 Check the "no sensitive data in logs" property yourself once ([LIVE-TEST.md](LIVE-TEST.md) item 9.1).
 
 ### Nothing alerts you automatically
@@ -563,7 +565,7 @@ It prints one line, for example `0 problems, synthesized: icloud{mail,calendar,c
 
 The owner page shows the storage schema of the Durable Object under the backups line, for example `Storage schema v4 (oldest compatible code: v3; this code: v4)`. The first number is the schema the store is at, the second is the oldest code version that may still open it, and the third is the code version now running.
 
-Schema v4 (deploy step D3, [DESIGN.md](DESIGN.md) §4.6) only adds things: a circuit breaker and health record per account (`circuits`), one OAuth link per account (`links`), a contact index per account (`card_index2`), two tables for later updates (`cursors`, `grant_views`), and an optional account on audit and backup rows. Nothing existing is copied or changed: your iCloud account keeps using exactly the rows it uses today, so its breaker, counters, contact index, audit and backups carry on as before. Nothing uses the new tables yet. Because v4 records "oldest compatible code: v3", rolling back one step to D2 still opens the store ([DEPLOY.md, "Rolling back"](DEPLOY.md#rolling-back)).
+Schema v4 (deploy step D3, [DESIGN.md](DESIGN.md) §4.6) only adds things: a circuit breaker and health record per account (`circuits`), one OAuth link per account (`links`), a contact index per account (`card_index2`), two tables for later updates (`cursors`, `grant_views`), and an optional account on audit and backup rows. Nothing existing is copied or changed: your iCloud account keeps using exactly the rows it uses today, so its breaker, counters, contact index, audit and backups carry on as before. Nothing uses the new tables yet except the health record that feeds the sign-in health line on the owner page. Because v4 records "oldest compatible code: v3", rolling back one step to D2 still opens the store ([DEPLOY.md, "Rolling back"](DEPLOY.md#rolling-back)).
 
 Before deploying a schema step, rehearse the rollback on your Mac:
 

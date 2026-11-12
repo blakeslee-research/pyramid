@@ -41,7 +41,9 @@ const SHIM_MODULES: ReadonlySet<string> = new Set([...SHIMS.keys()].map((f) => f
 /** The third-party packages protocol code uses (P4a: exactly what the moved files imported). */
 const PROTOCOL_PACKAGES: ReadonlySet<string> = new Set(['ical.js', 'fast-xml-parser', 'postal-mime']);
 /** Sources of the SEC-17 "mail code never reaches contacts code" rule (plus src/core/gate.ts). */
-const MAIL_DIRS = ['src/mail/', 'src/protocols/imap/', 'src/protocols/smtp/', 'src/protocols/mime/', 'src/protocols/mailrest/'];
+const MAIL_DIRS = ['src/mail/', 'src/protocols/imap/', 'src/protocols/smtp/', 'src/protocols/mime/', 'src/protocols/mailrest/',
+  // P4b (WC): the mail sessions and the smtp send recipe moved out of src/mail/; the rule follows them.
+  'src/gateway/sessions/', 'src/gateway/send.ts'];
 const NETWORK_MODULES = /^(node:)?(net|tls|http|https|http2|dgram|dns|child_process|undici)$/;
 const GATE_IMPORTS = new Set(['src/core/config', 'src/core/address', 'src/core/errors', 'src/core/ids']);
 /** What src/core/policy.ts may import with a value import (src/config/schema: `import type` only). */
@@ -192,6 +194,89 @@ describe('the scanned file set', () => {
       .find((r) => resolveSpec('src/gateway/oauth/seal.ts', r.spec) === 'src/core/secrets');
     expect(ref?.typeOnly).toBe(false);
   });
+
+  it('P4b sessions (WC): the gateway session and send modules exist, only they build IMAP/SMTP clients, and the mail session module is a wrapper over them', () => {
+    const SESSION_FILES = ['src/gateway/sessions/imap.ts', 'src/gateway/sessions/smtp.ts', 'src/gateway/send.ts'];
+    for (const f of [...SESSION_FILES, 'src/mail/session.ts', 'src/mail/service.ts', 'src/protocols/imap/client.ts']) expect(FILES.has(f), f).toBe(true);
+    const builders = (re: RegExp): string[] => [...FILES].filter(([, s]) => re.test(stripSource(s).code)).map(([f]) => f).sort();
+    // Every IMAP client is created by the session, for the kind the session was asked for; no one else holds one.
+    expect(builders(/(?<![\w$])new\s+ImapClient\b/)).toEqual(['src/gateway/sessions/imap.ts']);
+    expect(builders(/(?<![\w$])new\s+SmtpClient\b/)).toEqual(['src/gateway/sessions/smtp.ts']);
+    expect(stripSource(FILES.get('src/gateway/sessions/imap.ts')!).noComments).toMatch(/new ImapClient\(transport, \{ \.\.\.IMAP_DEFAULTS, kind, /);
+    // The mail service reaches IMAP only through the typed handle (`s.imap.<method>`), never a raw client.
+    const service = stripSource(FILES.get('src/mail/service.ts')!).code;
+    expect(service).not.toMatch(/\.\s*client\b/);
+    expect(service).not.toMatch(/(?<![\w$])ImapClient(?![\w$])/);
+    expect(service).toMatch(/\bs\.imap\.select\(/);
+    // The wrapper and the session modules make no Durable Object call of their own (only through account-state) and
+    // never import the removed credentials module (the password and its fingerprint come from the secrets broker).
+    for (const f of [...SESSION_FILES, 'src/mail/session.ts', 'src/mail/service.ts']) {
+      const s = stripSource(FILES.get(f)!);
+      const targets = importsOf(s.noComments).map((r) => resolveSpec(f, r.spec));
+      expect(targets, f).not.toContain('src/core/credentials');
+      if (f === 'src/mail/service.ts') continue;   // the service's own daily caps and claims call the DO directly, as today
+      expect(s.code, f).not.toMatch(/\.\s*(checkCircuit|noteAppleAuth|checkCircuitFor|noteAuthFor|consumeQuota|acquireLease|releaseLease|cacheGet|cachePut|cacheDelete)\s*\(/);
+    }
+    for (const f of ['src/gateway/sessions/imap.ts', 'src/gateway/send.ts']) {
+      expect(importsOf(stripSource(FILES.get(f)!).noComments).map((r) => resolveSpec(f, r.spec)), f).toContain('src/gateway/account-state');
+    }
+    expect(importsOf(stripSource(FILES.get('src/gateway/sessions/imap.ts')!).noComments).find((r) => resolveSpec('src/gateway/sessions/imap.ts', r.spec) === 'src/core/secrets')?.typeOnly).toBe(false);
+    // The send recipe takes its circuit fingerprint from the broker as well (a value import, not a type).
+    expect(importsOf(stripSource(FILES.get('src/gateway/send.ts')!).noComments).find((r) => resolveSpec('src/gateway/send.ts', r.spec) === 'src/core/secrets')?.typeOnly).toBe(false);
+    const wrapper = stripSource(FILES.get('src/mail/session.ts')!).noComments;
+    expect(wrapper.match(/icloudSessionAccount\(deps\.cfg\)/g)).toHaveLength(2);
+    expect(isReexportOnly(wrapper)).toBe(false);
+  });
+
+  it('P4b (WG): src/core/credentials.ts does not exist, and no file under src/ imports it (the secrets broker is the only reader of the password)', () => {
+    expect(FILES.has('src/core/credentials.ts')).toBe(false);
+    expect(FILES.has('src/core/secrets.ts')).toBe(true);
+    for (const [f, src] of FILES) {
+      expect(importsOf(stripSource(src).noComments).map((r) => resolveSpec(f, r.spec)), f).not.toContain('src/core/credentials');
+    }
+  });
+
+  it('P4b sessions (WC): the IMAP client\'s single write chokepoint refuses a read session before any byte is written (SEC-100)', () => {
+    const F = 'src/protocols/imap/client.ts';
+    const s = stripSource(FILES.get(F)!);
+    // The client imports only core and protocol code (never gateway code), as every protocol module.
+    expect(importsOf(s.noComments).map((r) => resolveSpec(F, r.spec)).filter((t) => t.startsWith('.') || t.startsWith('src/'))
+      .filter((t) => !t.startsWith('src/core/') && !t.startsWith('src/protocols/'))).toEqual([]);
+    // exec checks the kind first, before assertReady and renderCommand; select and every write method check it first too.
+    expect(s.noComments).toMatch(/private async exec\(command: Command, o: ExecOptions = \{\}\): Promise<ImapResponse> \{\s*if \(o\.write === true\) this\.requireWriteSession\(\);[^\n]*\n\s*this\.assertReady\(\);\s*const tag = [^\n]*\n\s*const segments = renderCommand\(/);
+    expect(s.noComments).toMatch(/private requireWriteSession\(\): void \{\s*if \(this\.kind !== 'write'\) throw readSession\(\);\s*\}/);
+    expect(s.noComments).toMatch(/async select\([^)]*\)[^{]*\{\s*this\.requireWriteSession\(\);/);
+    expect(s.noComments).toMatch(/private requireWritable\(\): void \{\s*this\.requireWriteSession\(\);/);
+    expect(s.noComments).toMatch(/const readSession = \(\): BridgeError => new BridgeError\('internal', \{ reason: 'read_session' \}\);/);
+    // A single chokepoint: every state-changing command is an exec(…, { write: true }) (STORE, MOVE, COPY, \Deleted, the
+    // uid expunge, APPEND), and the transport is written only by exec's transact and by authenticate.
+    const writes = [...s.noComments.matchAll(/write: true/g)].length;
+    const viaExec = [...s.noComments.matchAll(/this\.exec\(build(?:UidStoreFlags|UidCopy|UidStoreDeleted|UidExpunge|Append)\([^;]*\{ write: true \}\)|this\.exec\(command, \{\s*write: true,/g)].length;
+    expect(writes).toBe(6);
+    expect(viaExec).toBe(writes);
+    expect([...s.code.matchAll(/this\.writer\.write\(/g)].length).toBe(4);
+    expect(s.noComments.indexOf('this.writer.write(')).toBeGreaterThan(s.noComments.indexOf('private async transact('));
+    // The kind is required and frozen.
+    expect(s.noComments).toMatch(/\n {2}kind: ImapClientKind;/);
+    expect(s.noComments).toMatch(/Object\.defineProperty\(this, 'kind', \{ value: o\.kind, writable: false, configurable: false/);
+  });
+
+  it('P4b sessions (WC): the moved mail session code keeps the mail rules (no contacts import, no sockets, no cloudflare:*)', () => {
+    const rules = (file: string, src: string): string[] => scanFile(file, src).map((x) => x.rule);
+    for (const f of ['src/gateway/sessions/imap.ts', 'src/gateway/sessions/smtp.ts', 'src/gateway/send.ts']) {
+      const depth = f.split('/').length - 2;
+      const up = '../'.repeat(depth);
+      expect(rules(f, `import { x } from '${up}contacts/service';`), f).toContain('imports src/contacts');
+      expect(rules(f, `import { x } from '${up}protocols/vcard/vcard-map';`), f).toContain('imports src/contacts');
+      expect(rules(f, "import { connect } from 'cloudflare:sockets';"), f).toContain('cloudflare:sockets outside egress.ts');
+      expect(rules(f, 'const s = connect({ hostname: h, port: 993 });'), f).toContain('socket connect( outside egress.ts');
+      expect(rules(f, `import { createEgress } from '${up}core/egress';`), f).toEqual([]);   // allowed by the generic rules; the next pin forbids it
+    }
+    for (const f of ['src/gateway/sessions/imap.ts', 'src/gateway/sessions/smtp.ts', 'src/gateway/send.ts', 'src/mail/session.ts']) {
+      const refs = importsOf(stripSource(FILES.get(f)!).noComments).filter((r) => resolveSpec(f, r.spec) === 'src/core/egress');
+      expect(refs.every((r) => r.typeOnly), f).toBe(true);   // the egress is injected (deps.egress), never imported as a value
+    }
+  });
 });
 
 describe('source rules hold for every file in src/', () => {
@@ -210,6 +295,34 @@ describe('source rules hold for every file in src/', () => {
     const refs = importsOf(stripSource(FILES.get('src/protocols/dav/client.ts')!).noComments).filter((r) => resolveSpec('src/protocols/dav/client.ts', r.spec) === 'src/core/egress');
     expect(refs.length).toBeGreaterThan(0);
     expect(refs.every((r) => r.typeOnly)).toBe(true);
+  });
+
+  it('P4b (WD): src/protocols/dav/client.ts takes its circuit as an injected port: no state, credentials, secrets, env or gateway import, no circuit or state call of its own', () => {
+    const F = 'src/protocols/dav/client.ts';
+    const s = stripSource(FILES.get(F)!);
+    const targets = importsOf(s.noComments).map((r) => resolveSpec(F, r.spec));
+    for (const banned of ['src/core/state', 'src/core/credentials', 'src/core/secrets', 'src/core/env']) expect(targets, banned).not.toContain(banned);
+    expect(targets.filter((t) => !t.startsWith('src/core/') && !t.startsWith('src/protocols/'))).toEqual([]);
+    expect(s.code).not.toMatch(/(?<![\w$])(checkCircuit|checkCircuitFor|noteAppleAuth|noteAuthFor|resetCircuit|resetCircuitFor|stateCall|getState)(?![\w$])/);
+    expect(s.code).toMatch(/this\.o\.circuit\.check\(\)/);
+    expect(s.code).toMatch(/this\.o\.circuit\.note\(outcome, fp\)/);
+  });
+
+  it('P4b (WD): only the calendar and contacts services build a DAV client, each for the legacy account through davCircuitPort; DAV, calendar and contacts code neither imports core/credentials nor calls the pre-P4b circuit or contact-index methods', () => {
+    const builders = [...FILES].filter(([, src]) => /(?<![\w$])new\s+DavClient\s*\(/.test(stripSource(src).code)).map(([f]) => f).sort();
+    expect(builders).toEqual(['src/calendar/service.ts', 'src/contacts/service.ts']);
+    for (const f of builders) {
+      expect(stripSource(FILES.get(f)!).noComments, f)
+        .toMatch(/new DavClient\(\{[^}]*\bcircuit: davCircuitPort\(state, LEGACY_ACCOUNT, \(\) => secretFingerprint\(deps\.env, 'APPLE_APP_PASSWORD'\)\)/);
+    }
+    const dirs = ['src/protocols/dav/', 'src/dav/', 'src/calendar/', 'src/contacts/'];
+    const scoped = [...FILES].filter(([f]) => dirs.some((d) => f.startsWith(d)));
+    expect(scoped.length).toBeGreaterThan(10);
+    for (const [f, src] of scoped) {
+      const s = stripSource(src);
+      expect(importsOf(s.noComments).map((r) => resolveSpec(f, r.spec)), f).not.toContain('src/core/credentials');
+      expect(s.code, f).not.toMatch(/\.\s*(checkCircuit|noteAppleAuth|cardIndexGet|cardIndexApply)\s*\(/);
+    }
   });
 
   it('every pinned P4a shim is exactly `export * from` its module, and no other file is re-export-only', () => {
@@ -495,7 +608,7 @@ const MODULE_SCOPE_CALLS: readonly { re: RegExp; what: string }[] = [
   { re: /(?<![\w$])crypto\s*\.\s*(?:getRandomValues|randomUUID)\s*\(/g, what: 'random values' },
   { re: /(?<![\w$])crypto\s*\.\s*subtle\s*\.\s*\w+\s*\(/g, what: 'crypto.subtle' },
   // Project helpers that draw random values or use crypto.subtle (src/core/crypto.ts, context.ts, http.ts, mime/headers.ts).
-  { re: /(?<![\w$.])(?:randomToken|newNonce|newCorrelationId|createRequestScope|timingSafeEqualStr|sha256Hex|newMessageId|credentialFingerprint)\s*\(/g, what: 'a random/crypto helper' },
+  { re: /(?<![\w$.])(?:randomToken|newNonce|newCorrelationId|createRequestScope|timingSafeEqualStr|sha256Hex|newMessageId|secretFingerprint)\s*\(/g, what: 'a random/crypto helper' },
   { re: /(?<![\w$.])(?:setTimeout|setInterval|queueMicrotask)\s*\(|(?<![\w$])(?:AbortSignal\s*\.\s*timeout|scheduler\s*\.\s*wait)\s*\(/g, what: 'a timer' },
   { re: /(?<![\w$])(?:Date\s*\.\s*now|performance\s*\.\s*now)\s*\(|(?<![\w$])new\s+Date\s*\(\s*\)/g, what: 'a clock (frozen at module load)' },
 ];
@@ -788,7 +901,7 @@ describe('no work the Workers runtime rejects at module load (module-scope rule)
 
   it('every helper the rule names still exists in src/ (the list cannot silently rot)', () => {
     const all = [...FILES.values()].join('\n');
-    for (const h of ['randomToken', 'newNonce', 'newCorrelationId', 'createRequestScope', 'timingSafeEqualStr', 'sha256Hex', 'newMessageId', 'credentialFingerprint']) {
+    for (const h of ['randomToken', 'newNonce', 'newCorrelationId', 'createRequestScope', 'timingSafeEqualStr', 'sha256Hex', 'newMessageId', 'secretFingerprint']) {
       expect(all, h).toMatch(new RegExp(`(?:function|const)\\s+${h}\\b`));
     }
   });
@@ -805,6 +918,7 @@ describe('the module-scope rule itself (precision)', () => {
       ['const KEY = randomToken(32);', 'module-scope a random/crypto helper'],
       ['export const NONCE = newNonce();', 'module-scope a random/crypto helper'],
       ['const H = sha256Hex("x");', 'module-scope a random/crypto helper'],
+      ["const FP = secretFingerprint(env, 'APPLE_APP_PASSWORD');", 'module-scope a random/crypto helper'],
       ['const cfg = { key: randomToken(), n: 1 };', 'module-scope a random/crypto helper'],
       ['const list = [randomToken()];', 'module-scope a random/crypto helper'],
       ['register(crypto.randomUUID());', 'module-scope random values'],

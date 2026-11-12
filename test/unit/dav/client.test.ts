@@ -1,10 +1,11 @@
 // DavClient (DESIGN §6.11 status mapping, §9.5 retries, SEC-15, SEC-23): URL/service checks before any I/O, the circuit
 // breaker, status mapping, 503/Retry-After behaviour, ambiguous writes, deadlines — all through the REAL egress pin.
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { credentialFingerprint } from '../../../src/core/credentials';
+import { secretFingerprint } from '../../../src/core/secrets';
 import { BridgeError } from '../../../src/core/errors';
 import { LIMITS } from '../../../src/core/limits';
 import { DavClient } from '../../../src/dav/client';
+import { davCircuitPort, LEGACY_ACCOUNT } from '../../../src/gateway/account-state';
 import { el, NS, renderXml } from '../../../src/dav/xml';
 import { FakeDav } from '../../fakes/fake-dav';
 import { createTestDeps, TEST_PASSWORD, type TestDeps } from '../../fakes/test-deps';
@@ -29,7 +30,7 @@ function setup(o: { budgetMs?: number; auth?: boolean } = {}): { dav: FakeDav; t
 }
 
 function client(t: TestDeps, service: 'caldav' | 'carddav'): DavClient {
-  return new DavClient({ egress: t.egress, service, state: t.deps.state, fingerprint: () => credentialFingerprint(t.env), log: t.log, sctx: t.sctx });
+  return new DavClient({ egress: t.egress, service, circuit: davCircuitPort(t.deps.state, LEGACY_ACCOUNT, () => secretFingerprint(t.env, 'APPLE_APP_PASSWORD')), log: t.log, sctx: t.sctx });
 }
 
 async function failure(p: Promise<unknown>): Promise<string> {
@@ -132,22 +133,22 @@ describe('circuit breaker (SEC-15)', () => {
     const { t, c } = setup();
     await c.propfind(URL_CAL, 0, BODY);
     await c.propfind(URL_CAL, 0, BODY);
-    expect(t.state.callCount('checkCircuit')).toBe(1);
-    const fp = await credentialFingerprint(t.env);
-    expect(t.state.calls.find((x) => x.method === 'checkCircuit')!.args).toEqual([fp]);
-    expect(t.state.calls[0]!.method).toBe('checkCircuit');
+    expect(t.state.callCount('checkCircuitFor')).toBe(1);
+    const fp = await secretFingerprint(t.env, 'APPLE_APP_PASSWORD');
+    expect(t.state.calls.find((x) => x.method === 'checkCircuitFor')!.args).toEqual(['icloud', fp]);
+    expect(t.state.calls[0]!.method).toBe('checkCircuitFor');
   });
 
   it('an open circuit → circuit_open with no network I/O', async () => {
     const { dav, t, c } = setup();
     t.state.circuit = { open: true, consecutiveFailures: 3, openedAt: 1 };
-    t.state.circuitFingerprint = await credentialFingerprint(t.env);
+    t.state.circuitFingerprint = await secretFingerprint(t.env, 'APPLE_APP_PASSWORD');
     expect(await failure(c.propfind(URL_CAL, 0, BODY))).toBe('circuit_open');
     expect(await failure(c.put(URL_EV, ICS, TYPE, { ifNoneMatch: '*' }))).toBe('circuit_open');
     expect(dav.requests).toHaveLength(0);
   });
 
-  it('a changed credential closes an open circuit (checkCircuit with a new fingerprint)', async () => {
+  it('a changed credential closes an open circuit (checkCircuitFor with a new fingerprint)', async () => {
     const { dav, t, c } = setup();
     t.state.circuit = { open: true, consecutiveFailures: 3, openedAt: 1 };
     t.state.circuitFingerprint = 'old-fingerprint0';
@@ -155,25 +156,51 @@ describe('circuit breaker (SEC-15)', () => {
     expect(dav.requests).toHaveLength(1);
   });
 
-  it('a failing checkCircuit fails closed as internal and is retried on the next call', async () => {
+  it('a failing checkCircuitFor fails closed as internal and is retried on the next call', async () => {
     const { dav, t, c } = setup();
-    t.state.failNext('checkCircuit', 1);
+    t.state.failNext('checkCircuitFor', 1);
     expect(await failure(c.propfind(URL_CAL, 0, BODY))).toBe('internal');
     expect(dav.requests).toHaveLength(0);
     expect(await c.propfind(URL_CAL, 0, BODY)).toHaveLength(1);
-    expect(t.state.callCount('checkCircuit')).toBe(2);
+    expect(t.state.callCount('checkCircuitFor')).toBe(2);
   });
 
   it('notes auth ok once on the first 2xx; a 401 notes a failure and is never retried', async () => {
     const { dav, t, c } = setup();
     await c.propfind(URL_CAL, 0, BODY);
     await c.propfind(URL_CAL, 0, BODY);
-    expect(t.state.calls.filter((x) => x.method === 'noteAppleAuth').map((x) => x.args.slice(0, 2))).toEqual([['caldav', 'ok']]);
+    expect(t.state.calls.filter((x) => x.method === 'noteAuthFor').map((x) => x.args.slice(0, 2))).toEqual([['icloud', 'ok']]);
     dav.authFailure = true;
     const before = dav.requests.length;
     expect(await failure(c.get(URL_EV))).toBe('upstream_auth_failed');
     expect(dav.requests.length - before).toBe(1);
-    expect(t.state.calls.filter((x) => x.method === 'noteAppleAuth').map((x) => x.args.slice(0, 2))).toEqual([['caldav', 'ok'], ['caldav', 'failed']]);
+    expect(t.state.calls.filter((x) => x.method === 'noteAuthFor').map((x) => x.args.slice(0, 2))).toEqual([['icloud', 'ok'], ['icloud', 'failed']]);
+  });
+
+  it('only a 401 records a breaker failure: 403, 404, 412 and 503 (until retries run out) never do, on any method', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const failed = (t: TestDeps): unknown[][] => t.state.calls.filter((x) => x.method === 'noteAuthFor' && x.args[1] === 'failed').map((x) => x.args);
+    const run = (c: DavClient, method: 'GET' | 'PUT' | 'DELETE' | 'PROPFIND'): Promise<unknown> => method === 'GET' ? c.get(URL_EV)
+      : method === 'PUT' ? c.put(URL_EV, ICS, TYPE, { ifMatch: '"x"' }) : method === 'DELETE' ? c.delete(URL_EV, '"x"') : c.propfind(URL_CAL, 0, BODY);
+    for (const status of [403, 404, 412, 503]) {
+      for (const method of ['GET', 'PUT', 'DELETE', 'PROPFIND'] as const) {
+        const { dav, t, c } = setup();
+        dav.putResource(EV, ICS);
+        dav.inject({ method, status, times: Infinity, headers: { 'Retry-After': '0' } });
+        expect(await failure(run(c, method)), `${status} ${method}`).not.toBe('ok');
+        expect(dav.requestsFor(method).length, `${status} ${method}`).toBeGreaterThanOrEqual(1);
+        expect(failed(t), `${status} ${method}`).toEqual([]);
+        expect(t.state.circuit.open, `${status} ${method}`).toBe(false);
+        expect(t.state.circuit.consecutiveFailures, `${status} ${method}`).toBe(0);
+      }
+    }
+    // ...while a 401 records exactly one failure, on the same paths.
+    for (const method of ['GET', 'PUT', 'DELETE', 'PROPFIND'] as const) {
+      const { dav, t, c } = setup();
+      dav.authFailure = true;
+      expect(await failure(run(c, method)), `401 ${method}`).toBe('upstream_auth_failed');
+      expect(failed(t), `401 ${method}`).toHaveLength(1);
+    }
   });
 
   it('three 401s open the circuit; the next client makes no request', async () => {
@@ -187,9 +214,9 @@ describe('circuit breaker (SEC-15)', () => {
     noLeak(t);
   });
 
-  it('a noteAppleAuth failure never changes the outcome', async () => {
+  it('a noteAuthFor failure never changes the outcome', async () => {
     const { t, c } = setup();
-    t.state.failNext('noteAppleAuth', 1);
+    t.state.failNext('noteAuthFor', 1);
     expect(await c.propfind(URL_CAL, 0, BODY)).toHaveLength(1);
   });
 });
@@ -270,7 +297,7 @@ describe('status mapping', () => {
     dav.redirect({ host: 'p42-caldav.icloud.com', path: CAL, to: URL_CARD });
     expect(await failure(c.propfind(URL_CAL, 0, BODY))).toBe('upstream_unavailable:redirect_rejected');
     expect(dav.requestsFor('PROPFIND').map((r) => r.host)).toEqual(['p42-caldav.icloud.com', 'p42-contacts.icloud.com']);
-    expect(t.state.calls.filter((x) => x.method === 'noteAppleAuth')).toHaveLength(0);   // a foreign-service 207 is not auth evidence
+    expect(t.state.calls.filter((x) => x.method === 'noteAuthFor')).toHaveLength(0);   // a foreign-service 207 is not auth evidence
     noLeak(t);
   });
 
@@ -282,7 +309,7 @@ describe('status mapping', () => {
     dav.redirect({ host: 'p42-contacts.icloud.com', path: CARD, to: URL_CAL, status: 307 });
     expect(await failure(c.propfind(URL_CARD, 0, BODY))).toBe('upstream_unavailable:redirect_rejected');
     expect(dav.requestsFor('PROPFIND')).toHaveLength(2);
-    expect(t.state.calls.filter((x) => x.method === 'noteAppleAuth')).toHaveLength(0);
+    expect(t.state.calls.filter((x) => x.method === 'noteAuthFor')).toHaveLength(0);
   });
 
   it('applies to every operation: propfindDetailed, report, reportDetailed, get, put and delete', async () => {
@@ -318,7 +345,7 @@ describe('status mapping', () => {
     const { t } = setup();
     for (const finalUrl of ['https://p42-contacts.icloud.com/123/', 'https://evil.tld/123/', 'https://caldav.icloud.com.evil.tld/123/', 'not a url', '']) {
       const egress = { openTcp: t.egress.openTcp, linkedFetch: t.egress.linkedFetch, davFetch: async () => ({ status: 207, headers: new Headers(), body: '<d:multistatus xmlns:d="DAV:"/>', finalUrl }) };
-      const c = new DavClient({ egress, service: 'caldav', state: t.deps.state, fingerprint: () => credentialFingerprint(t.env), log: t.log, sctx: t.sctx });
+      const c = new DavClient({ egress, service: 'caldav', circuit: davCircuitPort(t.deps.state, LEGACY_ACCOUNT, () => secretFingerprint(t.env, 'APPLE_APP_PASSWORD')), log: t.log, sctx: t.sctx });
       expect(await failure(c.propfind(URL_CAL, 0, BODY)), finalUrl).toBe('upstream_unavailable:redirect_rejected');
     }
   });
@@ -409,12 +436,12 @@ describe('retries (§9.5)', () => {
 
   it('an expired deadline or aborted signal fails before any I/O', async () => {
     const { dav, t } = setup();
-    const expired = new DavClient({ egress: t.egress, service: 'caldav', state: t.deps.state, fingerprint: () => credentialFingerprint(t.env), log: t.log,
+    const expired = new DavClient({ egress: t.egress, service: 'caldav', circuit: davCircuitPort(t.deps.state, LEGACY_ACCOUNT, () => secretFingerprint(t.env, 'APPLE_APP_PASSWORD')), log: t.log,
       sctx: { ...t.sctx, deadlineAt: Date.now() - 1 } });
     expect(await failure(expired.propfind(URL_CAL, 0, BODY))).toBe('upstream_unavailable:deadline');
     const ac = new AbortController();
     ac.abort();
-    const aborted = new DavClient({ egress: t.egress, service: 'caldav', state: t.deps.state, fingerprint: () => credentialFingerprint(t.env), log: t.log,
+    const aborted = new DavClient({ egress: t.egress, service: 'caldav', circuit: davCircuitPort(t.deps.state, LEGACY_ACCOUNT, () => secretFingerprint(t.env, 'APPLE_APP_PASSWORD')), log: t.log,
       sctx: { ...t.sctx, signal: ac.signal } });
     expect(await failure(aborted.get(URL_EV))).toBe('upstream_unavailable:deadline');
     expect(dav.requests).toHaveLength(0);
@@ -424,7 +451,7 @@ describe('retries (§9.5)', () => {
     const { t } = setup({ budgetMs: 5_000 });
     const seen: number[] = [];
     const egress = { ...t.egress, davFetch: async (r: Parameters<typeof t.egress.davFetch>[0]) => { seen.push(r.timeoutMs); return t.egress.davFetch(r); } };
-    const c = new DavClient({ egress, service: 'caldav', state: t.deps.state, fingerprint: () => credentialFingerprint(t.env), log: t.log, sctx: t.sctx });
+    const c = new DavClient({ egress, service: 'caldav', circuit: davCircuitPort(t.deps.state, LEGACY_ACCOUNT, () => secretFingerprint(t.env, 'APPLE_APP_PASSWORD')), log: t.log, sctx: t.sctx });
     await c.propfind(URL_CAL, 0, BODY);
     expect(seen[0]).toBeLessThanOrEqual(5_000);
     expect(seen[0]).toBeGreaterThan(4_000);

@@ -1,0 +1,46 @@
+// Per-account SMTP session steps (GATEWAY-P4b plan §3; DESIGN §9.2; SEC-26): connect over the pinned submission
+// endpoint, the mandatory STARTTLS (egress keeps the pinned hostname for the upgrade) and the login the core runs with
+// the password the secrets broker returns at login. Nothing else: the circuit, the lease, the auth-outcome bookkeeping
+// and the transaction belong to the `smtp` send recipe (src/gateway/send.ts). It asks the injected egress for a
+// transport and never imports the egress module as a value, so it loads under Node for the integration tests.
+// Nothing here logs or returns a credential.
+import type { AppDeps, ServiceContext } from '../../core/context';
+import { LIMITS } from '../../core/limits';
+import type { ByteTransport } from '../../core/transport';
+import { SmtpClient } from '../../protocols/smtp/client';
+import type { SessionAccount } from '../accounts';
+import { connectTimeoutMs, isUnavailable, loginSecret, MIN_RETRY_BUDGET_MS, remainingMs } from './imap';
+
+/**
+ * Opens the pinned submission connection and runs greeting, EHLO, the mandatory STARTTLS and EHLO again. A connection
+ * that dropped during that phase (before AUTH; only EHLO/STARTTLS were sent) gets one more attempt; a missing or failed
+ * STARTTLS never does (fail closed).
+ */
+export async function connectSmtp(deps: AppDeps, sctx: ServiceContext): Promise<SmtpClient> {
+  for (let attempt = 0; ; attempt++) {
+    const transport: ByteTransport = await deps.egress.openTcp('smtp', connectTimeoutMs(sctx));
+    let client: SmtpClient;
+    try {
+      client = new SmtpClient(transport, { stepTimeoutMs: LIMITS.smtpStepMs, ehloName: deps.cfg.hostname, deadlineAt: sctx.deadlineAt });
+    } catch (e) {
+      await transport.close().catch(() => undefined);
+      throw e;
+    }
+    try {
+      await client.start();
+      return client;
+    } catch (e) {
+      await client.close();
+      if (attempt === 0 && isUnavailable(e, ['eof', 'read_error']) && remainingMs(sctx) > MIN_RETRY_BUDGET_MS) {
+        sctx.log.warn('upstream', { cid: sctx.correlationId, upstream: 'smtp', reason: 'retry_connect', attempt: 1 });
+        continue;
+      }
+      throw e;
+    }
+  }
+}
+
+/** AUTH PLAIN as the account's SMTP login, with the password read from the broker now. Errors are the client's. */
+export async function authenticateSmtp(deps: AppDeps, client: SmtpClient, account: SessionAccount): Promise<void> {
+  await client.authenticate({ user: account.smtpUser, password: loginSecret(deps, account) });
+}

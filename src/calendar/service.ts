@@ -9,7 +9,7 @@
 //   PUT/DELETE with If-None-Match / If-Match.
 import type { DailyCap } from '../core/config';
 import type { AppDeps, ServiceContext } from '../core/context';
-import { credentialFingerprint } from '../core/credentials';
+import { secretFingerprint } from '../core/secrets';
 import { BridgeError } from '../core/errors';
 import { checkCalendarWrite, type AttendeeGate, type GateView } from '../core/gate';
 import { capFor, type EffectivePolicy } from '../core/policy';
@@ -21,6 +21,7 @@ import type {
   CalendarInfo, CalendarService, CalendarWriteResult, EventDetail, EventFields, EventInstance, ListEventsQuery, Page,
 } from '../core/services';
 import { DavClient } from '../protocols/dav/client';
+import { davCircuitPort, LEGACY_ACCOUNT } from '../gateway/account-state';
 import { discoverHome, withHome, type DavHome } from '../protocols/dav/discovery';
 import { resolveResourcePath } from '../protocols/dav/href';
 import { CalDav, parentCollection, toCalendarInfos } from './caldav';
@@ -63,7 +64,8 @@ export function createCalendarService(deps: AppDeps, sctx: ServiceContext): Cale
   const { cfg, state } = deps;
   const log = sctx.log;
   const cid = sctx.correlationId;
-  const dav = new DavClient({ egress: deps.egress, service: 'caldav', state, fingerprint: () => credentialFingerprint(deps.env), log, sctx });
+  const dav = new DavClient({ egress: deps.egress, service: 'caldav',
+    circuit: davCircuitPort(state, LEGACY_ACCOUNT, () => secretFingerprint(deps.env, 'APPLE_APP_PASSWORD')), log, sctx });
   const caldav = new CalDav(dav, () => discoverHome(dav, 'caldav', state));
   const ownerTz = cfg.timeZone;
   /**

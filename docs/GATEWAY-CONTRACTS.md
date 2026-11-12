@@ -599,6 +599,14 @@ export interface ConnectorLog { event(code: ConnectorLogCode, f?: SafeLogFields)
 The `icloud` account's handles map to today's storage keys (`mail:folders`, `dav:caldav`, `dav:carddav`) through
 `storageKeyFor` (C§11, D§13.5). Handles are frozen closures built per binding (D§6.4).
 
+**The IMAP handle as built in P4b** (`src/gateway/contract.ts`, `gateway/sessions/imap.ts`) has these methods, and the
+types above are the target the mail category step (P4c) reaches. A read handle: `capability`, `hasCapability`, `usable`,
+`status`, `examine`, `search`, `fetchSummaries`, `fetchSize`, `fetchBody`. A write handle adds `select`, `storeFlags`,
+`move` (plain-data `[source, destination]` pairs) and `append`. `folders` and `resolveFolder` are not on the P4b handle:
+they stay on the session object that carries the handle (`session.imap`, with `resolveFolder`, `roleFolder` and
+`forgetFolders` beside `folders`) until P4c. There is no raw client and no `login`, `logout` or `list` on it, and every
+method throws `internal{session_closed}` once the session callback returns.
+
 **What P4b ships of this section.** `src/gateway/contract.ts` carries the C§1 primitives and, from this section, only
 the account-descriptor, IMAP-session and cache types; the route specs, the HTTP handle, inspectors, manifests, the
 connector log and `gateway/kit.ts` (C§11) arrive with the first manifests in the mail category step (D§18). The IMAP

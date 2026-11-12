@@ -3,7 +3,7 @@
 // originals (SEC-18, SEC-44), read-only reads, never-permanent trash (SEC-21), quotas (SEC-22), idempotent replays and
 // outcome_unknown (SEC-38), leases (SEC-39), the circuit breaker (SEC-15) and the canary password (SEC-31/33).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { credentialFingerprint } from '../../../src/core/credentials';
+import { secretFingerprint } from '../../../src/core/secrets';
 import { withIdempotency } from '../../../src/core/idempotency';
 import { decodeCursor, encodeCursor, encodeMessageId, queryHash } from '../../../src/core/ids';
 import { LIMITS } from '../../../src/core/limits';
@@ -1201,7 +1201,7 @@ describe('send: the outbound gate (SEC-18): delivered only when EVERY recipient 
   });
 
   it('fail closed when the circuit check or lease store fails: internal, no connection at all', async () => {
-    for (const method of ['checkCircuit', 'acquireLease'] as const) {
+    for (const method of ['checkCircuitFor', 'acquireLease'] as const) {
       const h = await harness([]);
       h.state.failNext(method);
       expect((await caught(svcOf(h).send({ to: [FRIEND], subject: 'x', body: 'y' }))).code).toBe('internal');
@@ -1294,8 +1294,8 @@ describe('send: delivery outcomes and the Sent copy', () => {
     const svc = svcOf(h);
     const auth = await caught(svc.send(req));
     expect(auth.code).toBe('upstream_auth_failed');
-    const fp = await credentialFingerprint(h.env);
-    expect(h.state.calls.filter((c) => c.method === 'noteAppleAuth').map((c) => c.args)).toContainEqual(['smtp', 'failed', fp]);
+    const fp = await secretFingerprint(h.env, 'APPLE_APP_PASSWORD');
+    expect(h.state.calls.filter((c) => c.method === 'noteAuthFor').map((c) => c.args)).toContainEqual(['icloud', 'failed', fp]);
     expect(await caught(svc.send(req))).toMatchObject({ code: 'upstream_unavailable', detail: { reason: 'recipient_rejected' } });
     h.connector.assertDone();
     expect(h.state.quotaUsed('drafts', 'utc-day')).toBe(0);
@@ -1341,7 +1341,7 @@ describe('idempotent replays (SEC-38)', () => {
 describe('circuit breaker, leases and the canary across the service (SEC-15, SEC-39, SEC-31)', () => {
   it('an open circuit: every method is circuit_open with zero egress and no lease', async () => {
     const h = await harness([]);
-    const fp = await credentialFingerprint(h.env);
+    const fp = await secretFingerprint(h.env, 'APPLE_APP_PASSWORD');
     for (let i = 0; i < 3; i++) await h.state.noteAppleAuth('imap', 'failed', fp);
     for (const call of Object.values(calls(svcOf(h)))) expect((await caught(call())).code).toBe('circuit_open');
     expectNoEgress(h);
@@ -1375,7 +1375,7 @@ describe('circuit breaker, leases and the canary across the service (SEC-15, SEC
     ]]);
     const e = await caught(svcOf(h).listFolders());
     expect(e.code).toBe('upstream_auth_failed');
-    expect(h.state.calls.filter((c) => c.method === 'noteAppleAuth').map((c) => c.args.slice(0, 2))).toEqual([['imap', 'failed']]);
+    expect(h.state.calls.filter((c) => c.method === 'noteAuthFor').map((c) => c.args.slice(0, 2))).toEqual([['icloud', 'failed']]);
     expectNoSecrets(h, e);
     expectLeasesReleased(h);
   });

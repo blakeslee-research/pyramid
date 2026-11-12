@@ -120,6 +120,10 @@ Each answer reaches the same place at the same point in each flow as before. Egr
 
 A missing, empty or non-string secret gets the same fail-closed answer as before. The secret names it reads directly are a fixed list. Names that you declare in the typed configuration are checked only for presence, and that lookup happens in the broker too.
 
+The older `src/core/credentials.ts` is gone: the mail password and its fingerprint now come from the broker alone, and a source-scan assertion checks that the file does not exist and that nothing imports it.
+
+**A read session cannot write.** Mail sessions live in the gateway and are keyed by account. The mail service never holds the IMAP client; it receives a frozen handle with only the methods its session kind allows. A read session's handle has no write method at all, and the client behind it is created for the same kind, so it refuses every write command (`STORE`, `COPY`, `MOVE`, the expunge, `APPEND`) and `SELECT` with `internal{read_session}` before anything reaches the wire. A write session on an account that cannot write is refused before any network or storage call. The handle stops working the moment its session ends.
+
 Three scan rules in `test/security/env-rules.test.ts` keep it this way:
 - **R1:** outside the broker, no code names a secret as an identifier (`env.SETUP_TOKEN`, `{ SETUP_TOKEN }`) or reads one by a quoted key (`env['SETUP_TOKEN']`). A string that only names a secret, such as configuration text or page text, is allowed.
 - **R2:** only the broker indexes, casts or reflectively reads the environment object. The exception is a count-pinned list: the configuration parser, the memo key and the legacy layer, which index non-secret variable names from constant lists, and the passkey module's check that the `STATE` binding exists. Any new site fails the pin.
