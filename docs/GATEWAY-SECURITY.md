@@ -420,7 +420,7 @@ create writes `X-PYRAMID-CREATED:1` and never the old marker. No update adds, re
 any card, so a card the gateway did not create can never gain a marker and an old-marker card keeps its marker; the
 `vcard-contact` inspector refuses an update body whose provenance lines differ from the recorded snapshot's. *Test:*
 `unit/contacts/provenance-marker.test.ts` for the D0 reader (both markers, grouped and wrong-value lines, case variants),
-then `unit/contacts/vcard-map.test.ts` and `unit/contacts/protection.test.ts` for the writer (they move with the code in P4a); a reader test
+then `unit/contacts/vcard-map.test.ts` and `unit/contacts/protection.test.ts` for the writer (they stay at their paths behind the P4a shims and move with the category phase); a reader test
 running the D4c-calendar build's reader over a card written by the D4c-contacts writer (gateway-created); the contacts
 conformance case for create and update; an inspector fixture whose update body adds a marker to a foreign card
 (refused).
@@ -499,7 +499,7 @@ These remain after the design and are accepted explicitly:
 | owner page h1 and titles; consent text | `src/auth/pages.ts` |
 | the envelope notice "comes from iCloud" | `src/mcp/render.ts:19` |
 | error messages naming iCloud → "the account's provider", with per-account hints | `src/core/errors.ts:33-39` |
-| `PRODID` (ICS and vCard), `X-Generated-By`, the schema `vendor` | `src/calendar/ical-map.ts:24`, `src/contacts/vcard-map.ts:12`, `compose.ts`, `src/mcp/schemas.ts:307` |
+| `PRODID` (ICS and vCard), `X-Generated-By`, the schema `vendor` | `src/protocols/ical/ical-map.ts:24`, `src/protocols/vcard/vcard-map.ts:12`, `compose.ts`, `src/mcp/schemas.ts:307` |
 | README and docs; the tests that assert these strings | all; `test/unit/mcp/server.test.ts`, `handler.test.ts`, `test/e2e/mcp.test.ts` |
 
 The contacts provenance marker is not renamed in P10 and is never renamed: new cards carry the new marker
@@ -512,7 +512,7 @@ recognized forever (§6.2, SEC-113, decision 28).
 |---|---|
 | the seal salt `'icloud-mcp-bridge/linked-accounts'` (`src/linked/seal.ts:15`), the template `` `${purpose}-v1` `` and the purposes `seal`, `link-state` (`seal.ts:31`) | sealed tokens and in-flight link states become unreadable |
 | `STATE_OBJECT_NAME 'bridge-state-v1'` (`src/core/state.ts:107`) and the class `BridgeState` | a new name is an empty object: passkeys, audit, backups and counters would be lost |
-| recognition of the `X-ICLOUD-MCP-BRIDGE:1` vCard marker (`src/contacts/vcard-map.ts:11`); it must never stop being recognized, although new cards carry `X-PYRAMID-CREATED:1` | every card created before D4c-contacts carries only the old marker and would otherwise look foreign and become add-only (decision 28, SEC-113) |
+| recognition of the `X-ICLOUD-MCP-BRIDGE:1` vCard marker (`src/protocols/vcard/vcard-map.ts:12`); it must never stop being recognized, although new cards carry `X-PYRAMID-CREATED:1` | every card created before D4c-contacts carries only the old marker and would otherwise look foreign and become add-only (decision 28, SEC-113) |
 | the `X-PYRAMID-CREATED:1` vCard marker | every card created from D4c-contacts on carries it |
 | `OWNER_USER_ID` (`src/auth/provider.ts:10`) | part of the grant keys `grant:<userId>:…` in KV |
 | the account id `icloud` | the storage alias (circuit, quotas, leases, cache, card index, idempotency keys, NULL account columns) depends on it |

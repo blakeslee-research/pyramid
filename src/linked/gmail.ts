@@ -9,12 +9,12 @@ import { BridgeError } from '../core/errors';
 import { decodeCursor, decodeGmailMessageId, encodeCursor, encodeGmailMessageId, ID_PATTERNS, queryHash } from '../core/ids';
 import { LIMITS } from '../core/limits';
 import type { AttachmentContent, MailEnvelope, MailFlags, MailFolder, MailMessage, MailSearchQuery, Page, ReadMailService } from '../core/services';
-import { decodeCharset, extractAttachment, isFullParse, parseHeaderFields, parseMessage } from '../mail/mime/parse';
+import { decodeCharset, extractAttachment, isFullParse, parseHeaderFields, parseMessage } from '../protocols/mime/parse';
 import { openLinkedApi, parseJsonObject, type LinkedApi } from './access';
 import {
   capAddresses, dateToEpochSec, errName, intArg, LIST_ADDRESSES_MAX, mapLimit, maxCharsArg, messageFromParsed, plainSnippet,
   quoteTerm, searchArgs, searchHashInput, synthesizeAndParse, unescapeHtmlText,
-} from './common';
+} from '../protocols/mailrest/common';
 
 /** System labels for the bridge's roles. Gmail has no archive label: archived mail is in "All Mail" without INBOX. */
 export const GMAIL_ROLE_LABELS: Readonly<Partial<Record<MailboxRole, string>>> = Object.freeze({

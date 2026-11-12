@@ -22,12 +22,12 @@ import { LIMITS } from '../core/limits';
 import { capFor, type EffectivePolicy } from '../core/policy';
 import { requireBindingPolicy } from '../config/binding-policy';
 import type { Contact, ContactFields, ContactsService, ContactSummary, Page } from '../core/services';
-import { DavClient } from '../dav/client';
-import { discoverHome, type DavHome } from '../dav/discovery';
+import { DavClient } from '../protocols/dav/client';
+import { discoverHome, type DavHome } from '../protocols/dav/discovery';
 import { CardDav } from './carddav';
 import { entryFor, groupNamesFor, isPerson, matchesQuery, parseSummary, prepareQuery, syncIndex, toSummary } from './card-index';
-import { VCardDoc } from './vcard';
-import { applyFields, displayNameOf, hasName, isGroupCard, nameKey, newCardText, readCard, toContact, validateFields } from './vcard-map';
+import { VCardDoc } from '../protocols/vcard/vcard';
+import { applyFields, displayNameOf, hasName, isGroupCard, nameKey, newCardText, readCard, toContact, validateFields } from '../protocols/vcard/vcard-map';
 
 /** Most existing contact ids named in a duplicate-name refusal. */
 const DUPLICATE_IDS_MAX = 5;

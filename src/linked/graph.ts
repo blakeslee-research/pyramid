@@ -10,13 +10,13 @@ import type {
   AttachmentContent, EmailAddress, MailEnvelope, MailFolder, MailFlags, MailMessage, MailSearchQuery, Page, ReadMailService,
 } from '../core/services';
 import type { MailboxRole } from '../core/config';
-import { HEADER_VALUE_MAX, sanitizeHeaderValue } from '../mail/mime/headers';
-import { extractAttachment, isFullParse, parseMessage } from '../mail/mime/parse';
+import { HEADER_VALUE_MAX, sanitizeHeaderValue } from '../protocols/mime/headers';
+import { extractAttachment, isFullParse, parseMessage } from '../protocols/mime/parse';
 import { openLinkedApi, parseJsonObject, type LinkedApi } from './access';
 import {
   capAddresses, errName, intArg, LIST_ADDRESSES_MAX, maxCharsArg, messageFromParsed, plainSnippet, searchArgs, searchHashInput,
   structuredAddress, synthesizeAndParse, type SearchArgs,
-} from './common';
+} from '../protocols/mailrest/common';
 
 /** Graph's well-known folder names for the bridge's roles. */
 export const GRAPH_ROLE_FOLDERS: Readonly<Record<MailboxRole, string>> = Object.freeze({

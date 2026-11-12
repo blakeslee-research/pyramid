@@ -563,7 +563,7 @@ export interface ImapSelected {
   readonly name: string; readonly mode: 'examine' | 'select'; readonly uidValidity: number; readonly exists: number | null;
 }
 export interface ImapMailboxStatus { readonly messages: number | null; readonly unseen: number | null; readonly uidValidity: number | null }
-export interface ImapSearchCriteria {                  // today's SearchCriteria (src/mail/imap/commands.ts:195)
+export interface ImapSearchCriteria {                  // today's SearchCriteria (src/protocols/imap/commands.ts:195)
   readonly since?: string; readonly before?: string;   // YYYY-MM-DD, SINCE inclusive, BEFORE exclusive
   readonly from?: string; readonly to?: string; readonly subject?: string; readonly text?: string;
   readonly unseen?: boolean; readonly flagged?: boolean; readonly uidBelow?: number;
@@ -672,7 +672,7 @@ rule would refuse every response that has a co-invitee outside the allowlist. Th
 `allowed` = the snapshot's participants (organizer and attendees) and `notify` = the organizer is not self, and the
 inspector requires: the outgoing organizer and attendee set equal the snapshot's and equal `allowed`; `statuses` has the
 same length and, entry by entry, the same participants; and every status equals the snapshot's except self's. This is
-today's respond check (`assertParticipants`, `src/calendar/ical-map.ts:118-132`, equality with the existing set) plus the
+today's respond check (`assertParticipants`, `src/protocols/ical/ical-map.ts:118-132`, equality with the existing set) plus the
 status rule. An unparseable body is refused.
 
 | Inspector | Format | `parse` returns | `check` rule | Used by |
@@ -2150,5 +2150,5 @@ client-chosen id (documented as "already exists" in the insert reference, not re
 calendar segment of `/me/calendars/{id}/events/{id}` against the event's calendar, and the `$expand=calendar` form of
 its snapshot GET (the owner is taken from the body, so the design does not depend on the former); zod 4.6's
 `partialRecord` and `.required({…})` on object schemas (present in zod 4 docs, not compiled here). `fetchSummaries`
-returns items in request order, which the skeleton relies on (`src/mail/imap/client.ts:551-555`).
+returns items in request order, which the skeleton relies on (`src/protocols/imap/client.ts:551-555`).
 

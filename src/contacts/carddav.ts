@@ -8,11 +8,11 @@
 import { BridgeError } from '../core/errors';
 import { LIMITS } from '../core/limits';
 import type { Logger } from '../core/log';
-import type { DavClient } from '../dav/client';
-import type { DavHome } from '../dav/discovery';
-import { pathFromHref, resolveResourcePath } from '../dav/href';
-import { propOk, type DavResponse } from '../dav/multistatus';
-import { el, NS, renderXml } from '../dav/xml';
+import type { DavClient } from '../protocols/dav/client';
+import type { DavHome } from '../protocols/dav/discovery';
+import { pathFromHref, resolveResourcePath } from '../protocols/dav/href';
+import { propOk, type DavResponse } from '../protocols/dav/multistatus';
+import { el, NS, renderXml } from '../protocols/dav/xml';
 
 const D = (local: string): string => `{${NS.DAV}}${local}`;
 const CARD = (local: string): string => `{${NS.CARDDAV}}${local}`;

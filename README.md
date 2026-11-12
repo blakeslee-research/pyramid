@@ -109,10 +109,12 @@ src/index.ts, src/app.ts      Worker entry and composition root
 src/core/                     config, errors, logger, egress (the only outbound path), gates, ids, limits, content hygiene
 src/auth/                     edge guard, OAuth provider setup, token guard, /authorize, /setup, /owner, passkeys, maintenance
 src/state/bridge-state.ts     the Durable Object (all atomic state)
-src/dav/                      shared WebDAV plumbing (XML, multistatus, client, discovery)
-src/mail/                     IMAP, SMTP, MIME, mail service
-src/calendar/                 CalDAV, iCalendar mapping, recurrence and its safety guard, time zones, calendar service
-src/contacts/                 CardDAV, contact index, vCard editor, contacts service
+src/protocols/                protocol code: IMAP, SMTP, MIME, WebDAV plumbing (XML, multistatus, client, discovery),
+                              iCalendar mapping, recurrence and its safety guard, time zones, vCard editor, mail-REST mapping
+src/dav/                      re-export shims to src/protocols/dav (until the tool-surface phase)
+src/mail/                     mail session and service (src/mail/{imap,smtp,mime}: re-export shims to src/protocols)
+src/calendar/                 CalDAV, calendar service (plus re-export shims to src/protocols/ical)
+src/contacts/                 CardDAV, contact index, contacts service (plus re-export shims to src/protocols/vcard)
 src/mcp/                      MCP handler, compatibility shim, tool registration, rendering, audit
 test/unit, test/security      unit tests in workerd; source-scan and configuration tests
 test/review                   proof-of-concept tests from the security reviews, kept as regression tests

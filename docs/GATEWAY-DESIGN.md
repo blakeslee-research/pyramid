@@ -507,7 +507,7 @@ an `ImapSessionHandle` of the requested kind. It exposes typed methods only (C§
 `src/mail/session.ts:55`), `login`, `logout` or any way to send a raw command.
 
 Read-only is enforced inside the client, not by the handle's method list alone. Today "writable" only means "the
-mailbox was opened with SELECT" (`src/mail/imap/client.ts:686-688`), and `append()` checks only that the client is
+mailbox was opened with SELECT" (`src/protocols/imap/client.ts:686-688`), and `append()` checks only that the client is
 authenticated (`client.ts:647-651`). The client gains a session kind fixed at construction. The single chokepoint
 `exec(command, {write:true})` (`client.ts:771`) refuses every write command in a read session before anything is
 rendered, and `select` is refused in a read session (reads use EXAMINE). A write session is opened only when the
@@ -1344,7 +1344,7 @@ a draft on a binding without `mail.draft` is refused with `gate_refused{reason:'
 fallback text no longer says "Apple Mail" (`mail.ts:47`).
 
 **Search.** `MailQueryDto` keeps today's fields. Dates are YYYY-MM-DD in the account's time zone, mapped by each
-connector (note Gmail's UTC-day caveat, `src/linked/common.ts:205`). How a provider matches text differs; sources whose
+connector (note Gmail's UTC-day caveat, `src/protocols/mailrest/common.ts:205`). How a provider matches text differs; sources whose
 matching is not substring-exact are marked `approximate`.
 
 **Never delete permanently (SEC-21).** No route allows it, and the IMAP session handle has no raw command. `UID EXPUNGE`
@@ -1411,7 +1411,7 @@ empty set. A DELETE has no body; its safety comes from rule 3 over the snapshot.
 **Responding to an invitation.** Rule 4 allowlists only the organizer (`src/core/gate.ts:84-90`), but the CalDAV PUT
 and the Google PATCH of a response carry every attendee, so the create-and-update rule would refuse a response
 whenever a co-invitee is not allowlisted. Today's respond instead requires the participant set to stay exactly the
-existing one (`assertParticipants`, `src/calendar/ical-map.ts:118-132`). Pyramid keeps that meaning explicitly:
+existing one (`assertParticipants`, `src/protocols/ical/ical-map.ts:118-132`). Pyramid keeps that meaning explicitly:
 
 - Rule 4 runs over the snapshot's organizer. An event with no organizer other than self, or with no self attendee, is
   refused with `gate_refused{reason:'not_invited'}`.
@@ -1444,7 +1444,7 @@ Graph's event PATCH with If-Match is undocumented, so `graph-calendar` is weak; 
 the shared `statusToError` helper (C§11): 412 becomes `conflict`, 404 and 410 `not_found`, 401 `upstream_auth_failed`,
 429 `rate_limited`.
 
-**Recurrence.** RRULE strings stay canonical. The D-1 check (`validateRrule`, `src/calendar/ical-map.ts:329`, SEC-59)
+**Recurrence.** RRULE strings stay canonical. The D-1 check (`validateRrule`, `src/protocols/ical/ical-map.ts:329`, SEC-59)
 is the calendar's `hooks.validate`, so it runs for every connector before any call. Each connector declares
 `cal.recurrence.full` or `cal.recurrence.subset:<name>`; a rule outside the subset gets
 `unsupported{reason:'rrule_not_representable'}` (Graph's `patternedRecurrence` is lossy). The expansion guard
@@ -1495,11 +1495,11 @@ vCard lines byte-identical. Existing card contents for protection checks and bac
 
 | Marker | Written by | Recognized by |
 |---|---|---|
-| `X-ICLOUD-MCP-BRIDGE:1` (today's `BRIDGE_MARKER`, `src/contacts/vcard-map.ts:11`) | today's code and every build up to D4c-calendar | every build, forever (GATEWAY-SECURITY.md §6.2) |
+| `X-ICLOUD-MCP-BRIDGE:1` (today's `BRIDGE_MARKER`, `src/protocols/vcard/vcard-map.ts:12`) | today's code and every build up to D4c-calendar | every build, forever (GATEWAY-SECURITY.md §6.2) |
 | `X-PYRAMID-CREATED:1` | every build from D4c-contacts on, on create only | every build from D0 on |
 
-Recognition applies today's rule (`isBridgeCreated`, `src/contacts/vcard-map.ts:124-126`) to each name: a line with
-that property name (case-insensitive, `VCardDoc.find`, `src/contacts/vcard.ts:266-269`), no group, and the value `1`
+Recognition applies today's rule (`isBridgeCreated`, `src/protocols/vcard/vcard-map.ts:124-126`) to each name: a line with
+that property name (case-insensitive, `VCardDoc.find`, `src/protocols/vcard/vcard.ts:266-269`), no group, and the value `1`
 after unescaping and trimming. A grouped line, another value or another property name is not a marker.
 `X-PYRAMID-CREATED` is a vCard extension name of the form `X-` followed by letters, digits and hyphens, as RFC 2426's
 `x-name` rule allows **[unverified]**. It names the product and what the line asserts, and it
@@ -2070,15 +2070,25 @@ pass-count delta.
 Through P4 the e2e test files stay unchanged except `test/e2e/helpers.ts`. The e2e seam imports `createServices` and
 `__setServicesOverride` (`helpers.ts:32,137`) and wraps today's `Egress` shape (`helpers.ts:232-246`); about 27
 assertions in `test/e2e/mcp.test.ts` read the World's egress call records, and 57 test files import modules that P4
-moves. P4 therefore keeps re-export shims at the old paths, keeps the `Services` facade (now built over connectors) and
+moves. P4 therefore keeps re-export shims at the old paths (from P4a, a shim for every one of the 21 moved protocol
+files; tests keep importing the old paths through them until P6, the tool-surface phase, re-points roughly 45 test
+files and deletes the shims; nothing under `src/` imports a shim), keeps the `Services` facade (now built over connectors) and
 today's `Egress` shape, and keeps the seam. The linked e2e test seeds links through `linkDirect`
 (`test/fakes/fake-linked.ts`), which writes the `links` table from P4b on. P6 replaces the seam with `__setGatewayConfigForTest` plus fake upstreams
 and rewrites the 941-line e2e MCP test.
 
 ### 17.2 Source-scan and config tests
 
-Pinned paths move with the files: `NO_CLOUDFLARE_DIRS`, `GATE_IMPORTS`, the pinned module list, the EXPUNGE rule (to
-`protocols/imap`), and the `dav/client` type-import rule (to `protocols/dav/client.ts`). New rules, each with precision
+Pinned paths move with the files: `NO_CLOUDFLARE_DIRS`, `GATE_IMPORTS`, the pinned module list, the pinned test-hook
+list (`protocols/ical/rrule-safety.ts`), the EXPUNGE rule (to `protocols/imap/parser.ts`; the shim at the old path
+loses the exemption), and the `dav/client` type-import rule (to `protocols/dav/client.ts`). P4a widens three rules that
+would otherwise silently lose coverage: `NO_CLOUDFLARE_DIRS` gains `src/protocols/` (the old directories stay listed);
+the egress type-import-only rule covers `src/dav/` and all of `src/protocols/`; and the SEC-17 rule's sources become
+`src/mail/`, `protocols/{imap,smtp,mime,mailrest}` and the gate, its forbidden targets `src/contacts/` or
+`protocols/vcard/`. P4a adds three rules: a pinned map of the 21 shims (each exactly `export * from` its module, which
+exists, and no other file under `src/` consists solely of re-exports); no file under `src/` imports a shim, so the
+bundle never contains one; and layering: `src/protocols/` imports only `src/core/*`, other `src/protocols/*` modules and
+its pinned packages (`ical.js`, `fast-xml-parser`, `postal-mime`). Further new rules, each with precision
 tests: the connector rules (§6.8, SEC-75); only `gateway/tools.ts` and `mcp/tools/*` call `registerBridgeTool`; only
 `core/secrets.ts` indexes `env` with a computed key, with `configKey` in `src/core/config.ts:537-543` exempted by name
 (`src/config/load.ts` performs exactly such a lookup for the secret-name rule and the memo, so P4b must either route
@@ -2151,7 +2161,7 @@ each requirement with; a requirement counts as met only when its test passes in 
 | P1 | typed config model built alongside today's `Config` (not derived from it), synthesis, legacy safety layer, `getGatewayConfig` dark launch, `check:config` self-check (no tag diff; that is P7) | `src/config/{schema,connectors,load,pyramid.config}.ts`, new exports in `core/config.ts`, the dark-launch call in `app.ts`, the scan and shipped-config tests, a frozen copy of the D0 parser under `test/fixtures/`, five new test files under `test/unit/config/`, the self-check runner and its vitest config, `package.json`, `tsconfig.json`, two operator docs | ~20 / ~2.2k, mostly tests | SEC-94, SEC-102 (model-level test; its end-to-end clause lands with the phase where the mail connector consumes the binding, P4c); `account_info` and `tools/list` byte-identical to D0, by construction and guarded by the frozen-parser comparison (§7.7) | D0 | low |
 | P2 | policy resolver; gate over `EffectivePolicy` (the `Config`-based gate functions stay as adapters); binding-policy accessor wired into the mail, calendar and contacts services; `consumeQuotas` method; widened quota, lease and cache key validation | the pure policy module, the gate, the binding-policy accessor, `getGatewayConfigFor` in the loader, `state/state-keys.ts`, the state API, the Durable Object and `fake-state.ts`, the three services and the iCal mapping, two small tool and audit vocabularies, a frozen copy of the D1 gate under `test/fixtures/`, about a dozen test files | ~30 / ~1.7k, mostly tests | SEC-83 property test; gate tests unchanged, through the adapters; the policy-based gate equals the frozen D1 gate over a fixed matrix and 2,000 seeded random environments; D2 → D1 rollout test | D1 | low |
 | P3 | schema v4 (all five tables, two nullable columns); circuit, health, link (including `linkRotate`) and contact-index DO methods without callers; the cursor, grant-view and purge methods are deferred (§13.1) | `state/bridge-state.ts`, `core/state.ts`, `fake-state.ts`, a frozen copy of the D2 object under `test/fixtures/`, `test/e2e/rollback-rehearsal.sh` | 8 / ~1.8k | SEC-91 (migration tests at the v4 step, §13.3); `pnpm test:rehearsal` D2 → D3 → D2 → D3 (introduced here); baseline after P2: 3,948 unit tests passing with the same 2 expected failures, 53 of 53 e2e | D2 | **high: the storage step** |
-| P4a | move protocol code; re-export shims | `protocols/*`, shims, scan paths | ~100 moved, small diff | e2e files unchanged | D3 | low |
+| P4a | move protocol code; re-export shims | `protocols/*`, shims, scan paths | 21 moved (plus 21 shims), small diff | e2e files unchanged | D3 | low |
 | P4b | contract types, handles, IMAP chokepoint, sessions, secrets broker, send recipes, oauth vault; Services facade and today's Egress shape kept | `gateway/*`, `core/egress.ts`, `core/secrets.ts`, `protocols/imap/client.ts`, scan rules | ~30 / ~8k | SEC-75, 76, 77 (manifest hosts and host patterns), 78, 84, 85, 90, 93, 98, 99 (P4b part: `disallow_importable_env` pinned, the test strategy for it settled, connector-tree scan rules), 100, 109; e2e files unchanged except helpers; the owner's `pnpm test:boot` on the Mac passes under the production flags | D4a | medium |
 | P4c | D4c-mail, D4c-calendar, D4c-contacts: each category + connectors behind today's tools; their conformance kits; v2 id decoder; the contacts step writes `X-PYRAMID-CREATED:1` on create and ships the cursor methods (no callers) | `categories/*`, `connectors/{icloud-*,imap,caldav,carddav,graph-mail,gmail-mail}` | ~20 each / ~5k each, mostly moves | SEC-79, 86 (CalDAV), 96, 108, 111, 113 (writer); conformance passes; e2e files unchanged except helpers; L12 | previous P4 step | medium: **volume** |
 | P5 | authoring kit: guide, template, kit docs | `docs/CONNECTORS.md`, `connectors/_template` | 5 / ~0.8k | the template passes the kit | none (no deploy) | low |
@@ -2332,7 +2342,7 @@ Where each is carried out: 1 (§6, §6.10); 2 (§9.1, §9.6, §9.8); 3 (§9.2, �
   (`revokeExistingGrants`); the package was not installed where this was checked. The v1
   cut-over does not depend on it: D7c refuses v1 by version, and the owner page can revoke a leftover grant (§11.6).
 - That `X-PYRAMID-CREATED` fits RFC 2426's `x-name` rule (`X-` followed by letters, digits and hyphens), from memory of
-  the RFC; today's parser matches any property name case-insensitively (`src/contacts/vcard.ts:266-269`), so the
+  the RFC; today's parser matches any property name case-insensitively (`src/protocols/vcard/vcard.ts:266-269`), so the
   design does not depend on it.
 - How Claude reacts when a token that still refreshes gets 401 from `/mcp` (a leftover v1 grant after D7c); the
   planned path avoids it, because the owner reconnects before D7c (§11.6).
