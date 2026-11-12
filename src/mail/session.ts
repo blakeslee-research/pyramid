@@ -24,12 +24,12 @@ import { BridgeError } from '../core/errors';
 import { LIMITS } from '../core/limits';
 import type { CircuitState, LeaseKind, LeaseResult, QuotaResult } from '../core/state';
 import type { ByteTransport } from '../core/transport';
-import { IMAP_DEFAULTS, ImapClient, isImapAuthFailure } from './imap/client';
+import { IMAP_DEFAULTS, ImapClient, isImapAuthFailure } from '../protocols/imap/client';
 import {
   decodeFolderCache, encodeFolderCache, requireRole, resolveFolder, resolveRoles, type FolderEntry, type FolderRoles,
-} from './imap/folders';
-import { validMessageId } from './mime/headers';
-import { SmtpClient } from './smtp/client';
+} from '../protocols/imap/folders';
+import { validMessageId } from '../protocols/mime/headers';
+import { SmtpClient } from '../protocols/smtp/client';
 
 /** LIST results are cached in the Durable Object for 10 minutes (DESIGN §7 tool 2); counts are never cached. */
 export const FOLDER_CACHE_TTL_SEC = 600;

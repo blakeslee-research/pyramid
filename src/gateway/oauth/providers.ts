@@ -1,12 +1,14 @@
-// OAuth 2.0 with the two work providers (DESIGN §14.3): the authorization URL the owner's browser is sent to, the
-// authorization-code and refresh-token grants (through egress.linkedFetch, which adds the client credentials), the
-// granted-scope check, and the identity check that pins a link to the configured work address.
-import { normalizeAddress } from '../core/address';
-import type { Config, LinkedProvider } from '../core/config';
-import type { AppDeps } from '../core/context';
-import type { LinkedHttpResponse } from '../core/egress';
-import { BridgeError } from '../core/errors';
-import { LIMITS } from '../core/limits';
+// OAuth 2.0 with the two work providers (DESIGN §14.3; GATEWAY-DESIGN §8.6, moved from src/linked/oauth.ts in P4b): the
+// authorization URL the owner's browser is sent to, the authorization-code and refresh-token grants (through
+// egress.linkedFetch, which adds the client credentials), the granted-scope check and the stored-scope check, the
+// identity check that pins a link to the configured work address, and the provider names of the `links` table.
+import { normalizeAddress } from '../../core/address';
+import type { Config, LinkedProvider } from '../../core/config';
+import type { AppDeps } from '../../core/context';
+import type { LinkedHttpResponse } from '../../core/egress';
+import { BridgeError } from '../../core/errors';
+import { LIMITS } from '../../core/limits';
+import type { LinkProvider } from '../../core/state';
 
 /** Least privilege: read mail, read the signed-in user's own profile (for the identity check), and a refresh token. */
 export const LINKED_SCOPES: Readonly<Record<LinkedProvider, string>> = Object.freeze({
@@ -28,6 +30,9 @@ const REQUIRED_SCOPE: Readonly<Record<LinkedProvider, string>> = Object.freeze({
 });
 
 export const PROVIDER_NAMES: Readonly<Record<LinkedProvider, string>> = Object.freeze({ m365: 'Microsoft 365', gmail: 'Gmail' });
+
+/** The provider a `links` row names for each kind of work account (the config schema's OAuth providers). */
+export const LINK_PROVIDER_OF: Readonly<Record<LinkedProvider, LinkProvider>> = Object.freeze({ m365: 'microsoft', gmail: 'google' });
 
 /** The redirect URI registered with both providers: the bridge's own owner-page callback. */
 export function linkRedirectUri(cfg: Pick<Config, 'origin'>): string {
@@ -55,12 +60,26 @@ export function authorizeUrl(cfg: Pick<Config, 'origin' | 'linked'>, p: LinkedPr
   return `https://accounts.google.com/o/oauth2/v2/auth?${q.toString()}`;
 }
 
+/** A scope as the allowlists hold it: lowercase, without the Graph resource prefix (by URL or by application id). */
+function normalizeScope(s: string): string {
+  return s.toLowerCase().replace(/^https:\/\/graph\.microsoft\.com\//, '').replace(/^00000003-0000-0000-c000-000000000000\//, '');
+}
+
 /** 'ok', or why the granted scopes are unacceptable. */
 export function checkScopes(p: LinkedProvider, granted: unknown): 'ok' | 'missing' | 'excess' {
   if (typeof granted !== 'string' || granted.trim() === '') return 'missing';
-  const scopes = granted.trim().split(/\s+/).map((s) => s.toLowerCase().replace(/^https:\/\/graph\.microsoft\.com\//, '').replace(/^00000003-0000-0000-c000-000000000000\//, ''));
+  const scopes = granted.trim().split(/\s+/).map(normalizeScope);
   if (scopes.some((s) => !ALLOWED_SCOPES[p].has(s))) return 'excess';
   return scopes.includes(REQUIRED_SCOPE[p]) ? 'ok' : 'missing';
+}
+
+/**
+ * Whether the scopes stored with a link are all within today's read-only allowlist for `p` (the vault checks this on
+ * every use, so a link recorded with more than read access is never used, whatever wrote it). Not empty, all strings.
+ */
+export function storedScopesAllowed(p: LinkedProvider, scopes: unknown): boolean {
+  if (!Array.isArray(scopes) || scopes.length === 0) return false;
+  return scopes.every((s) => typeof s === 'string' && s.length > 0 && ALLOWED_SCOPES[p].has(normalizeScope(s)));
 }
 
 export interface TokenGrant { accessToken: string; expiresInSec: number; refreshToken: string | null; scope: string | null }

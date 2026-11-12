@@ -20,12 +20,12 @@ import type { DailyQuotaKey } from '../core/state';
 import type {
   CalendarInfo, CalendarService, CalendarWriteResult, EventDetail, EventFields, EventInstance, ListEventsQuery, Page,
 } from '../core/services';
-import { DavClient } from '../dav/client';
-import { discoverHome, withHome, type DavHome } from '../dav/discovery';
-import { resolveResourcePath } from '../dav/href';
+import { DavClient } from '../protocols/dav/client';
+import { discoverHome, withHome, type DavHome } from '../protocols/dav/discovery';
+import { resolveResourcePath } from '../protocols/dav/href';
 import { CalDav, parentCollection, toCalendarInfos } from './caldav';
-import { assertParticipants, buildNewEvent, editEvent, existingParticipantsGate, matchesText, parseTimeIn, toDetail, toInstance, type BuildContext, type EditRequest } from './ical-map';
-import { expandInWindow, findInstance, masterOccurrence, newExpansionBudget, newZoneBudget, parseIcs, withZones } from './recurrence';
+import { assertParticipants, buildNewEvent, editEvent, existingParticipantsGate, matchesText, parseTimeIn, toDetail, toInstance, type BuildContext, type EditRequest } from '../protocols/ical/ical-map';
+import { expandInWindow, findInstance, masterOccurrence, newExpansionBudget, newZoneBudget, parseIcs, withZones } from '../protocols/ical/recurrence';
 
 const DAY_MS = 86_400_000;
 const MAX_INSTANCES = 10_000;

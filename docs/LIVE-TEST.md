@@ -452,6 +452,8 @@ Use disposable contacts, ideally one created in Apple Contacts with a custom lab
 
 Run these for each provider you set up in [DEPLOY.md §14](DEPLOY.md#14-optional-work-mail-accounts-microsoft-365-gmail-read-only). Use `m365` or `gmail` for `<account>`.
 
+> **Interim: linking is paused.** In this update the owner link routes refuse with "Linking a work account returns in a later update. Nothing was linked.", the owner page shows each provider's link status and offers **Unlink** only, and nothing is linked on the live deployment. Steps 10.1 to 10.3 (and any step that says to link or re-link) are not currently available; keep them for when per-account linking returns. Until then, the only check here is that the owner page shows each configured provider as not linked and that the link routes refuse.
+
 - [ ] **10.1 Linking works in your organization** (U-21, U-23)
   - **Do:** on `/owner`, **Link** the account, sign in with your work account, approve, then **Finish linking**.
   - **Expected:** the owner page shows **linked as** your work address. The Finish linking page submits without a "Cross-origin request refused" error.

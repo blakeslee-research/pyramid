@@ -4,7 +4,8 @@ import { describe, expect, it } from 'vitest';
 import { NOT_ARMED_MESSAGE } from '../../../src/auth/authorize';
 import { WEBAUTHN_HELPERS_JS } from '../../../src/auth/browser-js';
 import {
-  CLIENT_LOOKUP_FAILED_TEXT, CLIENT_MISSING_TEXT, GRANTS_LAG_TEXT, NOTICES, REDIRECT_MISMATCH_TEXT, STORAGE_UNAVAILABLE_TEXT,
+  CLIENT_LOOKUP_FAILED_TEXT, CLIENT_MISSING_TEXT, GRANTS_LAG_TEXT, HEALTH_NO_DATA_TEXT, HEALTH_UNAVAILABLE_TEXT, LINKING_PAUSED_NOTE, NOTICES,
+  REDIRECT_MISMATCH_TEXT, STORAGE_UNAVAILABLE_TEXT,
   clientCreatedPage, consentPage, errorPage, loginPage, ownerPage, setupPage, type ConsentView, type OwnerView,
 } from '../../../src/auth/pages';
 import { cspFor, htmlEscape, htmlResponse, newNonce } from '../../../src/core/http';
@@ -297,5 +298,53 @@ describe('the inline WebAuthn script', () => {
     expect(NOT_ARMED_MESSAGE).toContain('start again from Claude itself');
     expect(NOT_ARMED_MESSAGE).toContain('do not reuse this page or any link someone sent you');
     expect(WEBAUTHN_HELPERS_JS).toContain('setup_locked:');
+  });
+});
+
+describe('owner page: the interim linking area and the health line (P4b)', () => {
+  const now = Date.UTC(2026, 10, 11, 12);
+  const page = (over: Partial<OwnerView>): string => ownerPage(ownerView({ notice: null, ...over }), newNonce());
+  const work = (over: Partial<NonNullable<OwnerView['linked']>[number]> = {}): NonNullable<OwnerView['linked']>[number] => ({
+    provider: 'm365', name: 'Microsoft 365', address: 'owner@work.example', linkable: true, enabled: true, link: null, linkStateUnavailable: false, ...over,
+  });
+
+  it('says linking returns in a later update, offers no Link button, and lists configured accounts with their status', () => {
+    const html = page({ linked: [work(), work({ provider: 'gmail', name: 'Gmail', address: null })] });
+    expect(html).toContain(`<p class="notice" id="linking-paused">${htmlEscape(LINKING_PAUSED_NOTE)}</p>`);
+    expect(LINKING_PAUSED_NOTE).toBe('Linking returns in a later update.');
+    expect(html).not.toContain('/owner/link/start');
+    expect(html).toContain('<td>Microsoft 365</td><td><code>owner@work.example</code></td>');
+    expect(html).toContain('not linked');
+    expect(html).not.toContain('<td>Gmail</td>');   // neither configured nor linked: not listed
+    expect(page({ linked: [work({ address: null })] })).toContain('No work account is configured.');
+    expect(page({ linked: [work({ linkStateUnavailable: true })] })).toContain('status unavailable');
+  });
+
+  it('a link shows its address and time and an Unlink form; an unconfigured account that still holds a link is listed', () => {
+    const html = page({ linked: [work({ address: null, link: { address: XSS, linkedAt: now, updatedAt: now } })] });
+    expect(html).toContain('<td>not configured</td>');
+    expect(html).toContain(`linked as <code>${XSS_ESCAPED}</code> since 2026-11-11 12:00:00 UTC`);
+    expect(html).toContain('value="linked-unlink"');
+    expect(html).toContain('<input type="hidden" name="provider" value="m365">');
+    expect(html).not.toContain('<script>alert');
+  });
+
+  it('the health line: absent when not given, unavailable, no data yet, last success, last error (escaped)', () => {
+    expect(page({})).not.toContain('sign-in health');
+    expect(page({ health: null })).toContain(`<dt>Account health</dt><dd>${htmlEscape(HEALTH_UNAVAILABLE_TEXT)}</dd>`);
+    const none = { account: 'icloud', lastOkAt: null, lastErrorCode: null, lastErrorAt: null };
+    expect(page({ health: [none] })).toContain(`<dt>iCloud sign-in health</dt><dd data-health="icloud">${HEALTH_NO_DATA_TEXT}</dd>`);
+    expect(HEALTH_NO_DATA_TEXT).toBe('no data yet');
+    const ok = page({ health: [{ ...none, lastOkAt: now }] });
+    expect(ok).toContain('last successful sign-in 2026-11-11 12:00:00 UTC</dd>');
+    const failedAfter = page({ health: [{ ...none, lastOkAt: now, lastErrorCode: 'upstream_auth_failed', lastErrorAt: now + 60_000 }] });
+    expect(failedAfter).toContain('last error <code>upstream_auth_failed</code> at 2026-11-11 12:01:00 UTC (since the last success)');
+    const recovered = page({ health: [{ ...none, lastOkAt: now + 120_000, lastErrorCode: 'upstream_auth_failed', lastErrorAt: now }] });
+    expect(recovered).not.toContain('(since the last success)');
+    expect(page({ health: [{ ...none, lastErrorCode: 'upstream_auth_failed', lastErrorAt: now }] })).toContain('last successful sign-in none recorded');
+    const hostile = page({ health: [{ account: XSS, lastOkAt: null, lastErrorCode: XSS, lastErrorAt: now }] });
+    expectEscaped(hostile);
+    expect(hostile).toContain(`<dt>${XSS_ESCAPED} sign-in health</dt><dd data-health="${XSS_ESCAPED}">`);
+    expect(hostile).toContain(`last error <code>${XSS_ESCAPED}</code> at 2026-11-11 12:00:00 UTC`);
   });
 });

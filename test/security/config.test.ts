@@ -126,10 +126,12 @@ describe('wrangler.jsonc (SEC-40, SEC-31, U-10)', () => {
     }
     expect(wrangler.compatibility_date <= bundled).toBe(true);
     expect(wrangler.compatibility_flags).toEqual(expect.arrayContaining([
-      'nodejs_compat', 'global_fetch_strictly_public', 'nodejs_compat_do_not_populate_process_env',
+      'nodejs_compat', 'global_fetch_strictly_public', 'nodejs_compat_do_not_populate_process_env', 'disallow_importable_env',
     ]));
-    // SEC-99: secrets never reach process.env, and `env` is not made importable (disallow_importable_env is deferred to
-    // P4b because the vitest plugin's runtime imports `env`; source-scan bans that import under src/ meanwhile).
+    // SEC-99: secrets never reach process.env, and `env` is not made importable. The vitest pools run on a derived copy of
+    // this file without disallow_importable_env (test/tools/wrangler-test-config.ts, because the plugin's runtime imports
+    // `env`), so this pin on the REAL file is what keeps the flag in production; source-scan also bans the import under src/.
+    expect(wrangler.compatibility_flags.filter((f) => f === 'disallow_importable_env')).toHaveLength(1);
     expect(wrangler.compatibility_flags).not.toContain('nodejs_compat_populate_process_env');
     expect(wrangler.compatibility_flags).not.toContain('allow_importable_env');
   });

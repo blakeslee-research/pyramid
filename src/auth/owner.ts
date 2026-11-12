@@ -6,9 +6,9 @@
 import type { AppDeps, RequestScope } from '../core/context';
 import type { Env } from '../core/env';
 import { FAMILIES, isLinkable, LINKED_FAMILY, LINKED_PROVIDERS } from '../core/config';
-import type { LinkedAccountInfo } from '../core/state';
-import { forgetLinkedAccessTokens } from '../linked/access';
-import { PROVIDER_NAMES } from '../linked/oauth';
+import type { LinkInfo } from '../core/state';
+import { forgetAccessTokens } from '../gateway/oauth/access';
+import { PROVIDER_NAMES } from '../gateway/oauth/providers';
 import { linkCallback, linkFinish, linkStart } from './link-account';
 import { sha256Hex } from '../core/crypto';
 import { baseHeaders, htmlResponse, jsonResponse, newNonce } from '../core/http';
@@ -19,7 +19,8 @@ import {
 } from './edge';
 import { ipKey } from './ip';
 import {
-  NOTICES, clientCreatedPage, errorPage, loginPage, ownerPage, type LinkedAccountView, type OwnerGrantView, type RegisteredRedirectsView,
+  NOTICES, clientCreatedPage, errorPage, loginPage, ownerPage, type AccountHealthView, type LinkedAccountView, type OwnerGrantView,
+  type RegisteredRedirectsView,
 } from './pages';
 import { authenticationOptions, checkAuthentication, checkRegistration, credentialName, registrationOptions } from './passkey';
 import { OWNER_USER_ID, oauthHelpers, revokeAllOwnerGrants } from './provider';
@@ -147,15 +148,25 @@ async function dashboard(req: Request, url: URL, env: Env, deps: AppDeps, scope:
     }),
     registeredRedirects(api, cfg.oauth.mode, control.oauthClientId, deps, scope),
   ]);
-  // Linked work accounts (display only: a failure shows "status unavailable").
-  let links: LinkedAccountInfo[] | null = null;
+  // Linked work accounts, from the per-account `links` table (display only: a failure shows "status unavailable"). The
+  // account id of a work account of kind p is p (m365, gmail); a legacy `linked_accounts` row is never read.
+  let links: LinkInfo[] | null = null;
   try {
-    links = await state.linkedList();
+    links = await state.linkList();
   } catch (e) {
     deps.log.warn('owner_action', { cid: scope.correlationId, reason: 'linked_list_failed', errName: errName(e) });
   }
+  // Per-account health (display only: a failure shows "unavailable"). Until the data path records it, there is none.
+  let health: AccountHealthView[] | null = null;
+  try {
+    health = (await state.healthFor(['icloud'])).map((x) => ({
+      account: x.account, lastOkAt: x.lastOkAt, lastErrorCode: x.lastErrorCode, lastErrorAt: x.lastErrorAt,
+    }));
+  } catch (e) {
+    deps.log.warn('owner_action', { cid: scope.correlationId, reason: 'health_failed', errName: errName(e) });
+  }
   const linked: LinkedAccountView[] = LINKED_PROVIDERS.map((p) => {
-    const l = links?.find((x) => x.provider === p);
+    const l = links?.find((x) => x.account === p);
     return {
       provider: p, name: PROVIDER_NAMES[p], address: cfg.linked[p]?.address ?? null, linkable: isLinkable(cfg, p),
       enabled: cfg.effective[LINKED_FAMILY[p]] === true,
@@ -201,6 +212,7 @@ async function dashboard(req: Request, url: URL, env: Env, deps: AppDeps, scope:
     backups,
     storage,
     linked,
+    health,
   }, nonce);
   return htmlResponse(html, nonce);
 }
@@ -289,7 +301,7 @@ async function ownerAction(req: Request, env: Env, deps: AppDeps, scope: Request
       await state.setKillSwitch(false);
       return seeOther(deps, '/owner?notice=kill-off');
     case 'circuit-reset':
-      await state.resetCircuit();
+      await state.resetCircuitFor('icloud');
       return seeOther(deps, '/owner?notice=circuit-reset');
     case 'passkey-delete': {
       const id = params.get('credentialId') ?? '';
@@ -307,8 +319,8 @@ async function ownerAction(req: Request, env: Env, deps: AppDeps, scope: Request
     case 'linked-unlink': {
       const p = params.get('provider');
       if (p !== 'm365' && p !== 'gmail') return seeOther(deps, '/owner?notice=link-invalid');
-      const removed = await state.linkedDelete(p);
-      forgetLinkedAccessTokens();
+      const removed = await state.linkDelete(p);
+      forgetAccessTokens();
       return seeOther(deps, removed ? `/owner?notice=unlinked-${p}` : '/owner?notice=unlink-none');
     }
   }

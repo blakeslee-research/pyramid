@@ -5,11 +5,11 @@ import type { Config } from '../core/config';
 import { BridgeError } from '../core/errors';
 import { encodePathId, type CalendarId } from '../core/ids';
 import type { CalendarInfo } from '../core/services';
-import type { DavClient } from '../dav/client';
-import type { DavHome } from '../dav/discovery';
-import { pathFromHref, resolveResourcePath } from '../dav/href';
-import { hasResourceType, propOk, type DavResponse } from '../dav/multistatus';
-import { childrenNamed, el, NS, renderXml, type XmlNode } from '../dav/xml';
+import type { DavClient } from '../protocols/dav/client';
+import type { DavHome } from '../protocols/dav/discovery';
+import { pathFromHref, resolveResourcePath } from '../protocols/dav/href';
+import { hasResourceType, propOk, type DavResponse } from '../protocols/dav/multistatus';
+import { childrenNamed, el, NS, renderXml, type XmlNode } from '../protocols/dav/xml';
 
 /**
  * U-14 fallback switch. When false, the CalendarServer sharing properties are treated as untrusted: every calendar

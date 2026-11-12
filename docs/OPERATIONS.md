@@ -23,7 +23,7 @@ From top to bottom:
 
 - your hostname, when the session ends, and **Sign out**;
 - a red warning while only one passkey is enrolled;
-- **Status:** the kill switch, the iCloud circuit breaker (open or closed, since when, consecutive failures), and the configuration problems (codes only);
+- **Status:** the kill switch, the iCloud circuit breaker (open or closed, since when, consecutive failures), the **iCloud sign-in health** line (last successful sign-in, and the last error code with its time; **no data yet** until a later update starts recording it, so expect that on a fresh deploy), and the configuration problems (codes only);
 - **Connect Claude:** "Not armed" or "Armed until …";
 - **OAuth client:** the mode, the active client ID (never the secret), and the redirect URIs. In `own` mode these are the URIs **registered on the client**; if your configuration (`OAUTH_EXTRA_REDIRECT_URI`) differs from them, a warning tells you to rotate the client. It also warns if the client cannot be found or read;
 - **Grants:** the active connections (up to 100), with a note that this list is read from Workers KV and can lag by a minute or so;
@@ -136,6 +136,8 @@ On `/owner`: add a new passkey first, sign in with it to test it, then delete th
 ## Work mail accounts
 
 Linked Microsoft 365 and Gmail accounts are read-only through the bridge ([DEPLOY.md §14](DEPLOY.md#14-optional-work-mail-accounts-microsoft-365-gmail-read-only)). The owner page section **Linked work accounts** shows, per provider, the configured address, whether agents can use it (its `CAP_*_MAIL_READ` switch), and whether and since when it is linked.
+
+**Interim: linking is unavailable.** Since the gateway token-vault update, the section says **"Linking returns in a later update"** and has no **Link** button; `/owner/link/start`, `/callback` and `/finish` answer 409 with the same message and change nothing. **Unlink** still works for an existing link. Links made before that update (the old storage) are not carried over: such an account shows as **not linked**, and agent calls answer `disabled` (`account_not_linked`). The Link / Re-link steps below apply again once linking returns.
 
 - **Link or re-link:** click **Link** / **Re-link**, sign in at the provider, then **Finish linking**. Re-linking replaces the stored token at once.
 - **Unlink:** click **Unlink**. The bridge deletes its stored token; the next agent call answers `disabled` (`account_not_linked`). To revoke the app at the provider as well: My Apps (`https://myapps.microsoft.com`) for Microsoft 365, Google Account → Security → Third-party connections for Gmail.
@@ -391,7 +393,7 @@ Every dependency is pinned to an exact version, and `pnpm-lock.yaml` pins the re
 4. If you upgraded `wrangler`, `compatibility_date` must stay **no later than the date of the workerd bundled with that Wrangler** (a test enforces it).
 5. Read the release notes of `@modelcontextprotocol/server`, `@cloudflare/workers-oauth-provider`, `@simplewebauthn/server` and `ical.js` carefully. The design relies on specific behaviour of exactly the pinned versions:
    - **`@cloudflare/workers-oauth-provider`.** The token guard reads the library's internal grant record, and the consent step checks the library's consent cookie. Two tests pin these internals and fail loudly when they change: "the provider's grant record has the layout the guard relies on" in `test/unit/auth/token-guard.test.ts`, and the consent-cookie assertions (`__Host-oauth-consent-…`) in `test/unit/auth/authorize.test.ts`. If either fails after an upgrade, do not deploy until the guard is adapted.
-   - **`ical.js`.** The recurrence guard (`src/calendar/rrule-safety.ts`) models exactly how version 2.2.1 iterates. After any change to `ical.js`, re-run `pnpm test test/unit/calendar/rrule-safety.test.ts` (its corpus, witness and property tests) and `pnpm test test/review/data-path.review.test.ts`; a newer version may iterate differently, and the guard's bounds would no longer hold.
+   - **`ical.js`.** The recurrence guard (`src/protocols/ical/rrule-safety.ts`) models exactly how version 2.2.1 iterates. After any change to `ical.js`, re-run `pnpm test test/unit/calendar/rrule-safety.test.ts` (its corpus, witness and property tests) and `pnpm test test/review/data-path.review.test.ts`; a newer version may iterate differently, and the guard's bounds would no longer hold.
    - **`@modelcontextprotocol/server`.** Header handling and result shapes; `pnpm run test:e2e` covers them.
 6. Deploy, then re-run [LIVE-TEST.md](LIVE-TEST.md). At minimum: the endpoints (section 1), the consent flow (sections 2–3), one read and one write per family, and the log check (item 9.1).
 7. If the deploy misbehaves, roll back one step to the version id you noted before deploying: `pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate` ([DEPLOY.md, "Rolling back"](DEPLOY.md#rolling-back)).

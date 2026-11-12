@@ -3,6 +3,7 @@
 import { normalizeAddress } from './address';
 import type { Env } from './env';
 import { ID_PATTERNS } from './ids';
+import { secretPresent, secretStrength } from './secrets';
 
 export type Family = 'mail.read' | 'mail.write' | 'mail.send' | 'calendar.read' | 'calendar.write' | 'contacts.read' | 'contacts.write'
   // Linked work mail accounts (read-only, DESIGN §14): Microsoft 365 through Microsoft Graph, Gmail through the Gmail API.
@@ -367,9 +368,9 @@ export function parseConfig(env: Env): Config {
   if (dav === null && (anyDav || rawDav !== undefined)) problem('dav_user_missing');
 
   // Secrets (presence only).
-  const hasApplePassword = typeof e.APPLE_APP_PASSWORD === 'string' && e.APPLE_APP_PASSWORD.length > 0;
+  const hasApplePassword = secretPresent(env, 'APPLE_APP_PASSWORD');
   if (!hasApplePassword && (anyMail || anyDav)) problem('password_missing');
-  if (setupTokenStrength(e.SETUP_TOKEN) === 'weak') problem('setup_token_weak');
+  if (secretStrength(env, 'SETUP_TOKEN') === 'weak') problem('setup_token_weak');
 
   // Hard kill switch (fails closed; an unrecognised value disables and is a problem).
   const bridgeDisabled = parseBridgeDisabled(e.BRIDGE_DISABLED);
@@ -479,8 +480,7 @@ export function parseConfig(env: Env): Config {
 
   // Linked work mail accounts (§14). A provider counts as configured once any of its variables is set (or its switch is
   // on); then all of them must be valid, else it is null and `<provider>_config_invalid` is raised.
-  const secretSet = (v: unknown): boolean => typeof v === 'string' && v.length > 0;
-  const hasKey = setupTokenStrength(e.LINKED_TOKEN_KEY) === 'strong';
+  const hasKey = secretStrength(env, 'LINKED_TOKEN_KEY') === 'strong';
   let m365: M365Config | null = null;
   {
     const rawAddr = opt(e.M365_MAIL_ADDRESS);
@@ -492,7 +492,7 @@ export function parseConfig(env: Env): Config {
         && (GUID_RE.test(rawTenant) || parseHostname(rawTenant) !== null) ? rawTenant : null;
       const clientId = rawClient !== undefined && GUID_RE.test(rawClient) ? rawClient.toLowerCase() : null;
       if (address === null || tenant === null || clientId === null) problem('m365_config_invalid');
-      else m365 = { address, tenant, clientId, hasSecret: secretSet(e.M365_CLIENT_SECRET) };
+      else m365 = { address, tenant, clientId, hasSecret: secretPresent(env, 'M365_CLIENT_SECRET') };
     }
   }
   let gmail: GmailConfig | null = null;
@@ -503,7 +503,7 @@ export function parseConfig(env: Env): Config {
       const address = rawAddr === undefined ? null : normalizeAddress(rawAddr);
       const clientId = rawClient !== undefined && GOOGLE_CLIENT_ID_RE.test(rawClient) ? rawClient : null;
       if (address === null || clientId === null) problem('gmail_config_invalid');
-      else gmail = { address, clientId, hasSecret: secretSet(e.GMAIL_CLIENT_SECRET) };
+      else gmail = { address, clientId, hasSecret: secretPresent(env, 'GMAIL_CLIENT_SECRET') };
     }
   }
   if (m365 !== null && !m365.hasSecret) problem('m365_client_secret_missing');
@@ -552,10 +552,9 @@ export const CONFIG_VARS = [
 export function configKey(env: Env): string {
   const e = env as unknown as Record<string, unknown>;
   const vars = CONFIG_VARS.map((k) => (typeof e[k] === 'string' ? e[k] : null));
-  const pw = typeof e.APPLE_APP_PASSWORD === 'string' && e.APPLE_APP_PASSWORD.length > 0;
-  const st = setupTokenStrength(e.SETUP_TOKEN);
-  const set = (v: unknown): boolean => typeof v === 'string' && v.length > 0;
-  const linked = [set(e.M365_CLIENT_SECRET), set(e.GMAIL_CLIENT_SECRET), setupTokenStrength(e.LINKED_TOKEN_KEY)];
+  const pw = secretPresent(env, 'APPLE_APP_PASSWORD');
+  const st = secretStrength(env, 'SETUP_TOKEN');
+  const linked = [secretPresent(env, 'M365_CLIENT_SECRET'), secretPresent(env, 'GMAIL_CLIENT_SECRET'), secretStrength(env, 'LINKED_TOKEN_KEY')];
   return JSON.stringify([vars, pw, st, e.RL_MCP != null, e.RL_AUTH != null, linked]);
 }
 

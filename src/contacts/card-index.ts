@@ -9,11 +9,11 @@ import type { CardIndexEntry, BridgeStateApi } from '../core/state';
 import type { Logger } from '../core/log';
 import { encodePathId } from '../core/ids';
 import type { ContactSummary } from '../core/services';
-import type { DavHome } from '../dav/discovery';
-import { withHome } from '../dav/discovery';
+import type { DavHome } from '../protocols/dav/discovery';
+import { withHome } from '../protocols/dav/discovery';
 import type { CardDav, MultigetBatch } from './carddav';
-import { stripPhoto, VCardDoc } from './vcard';
-import { readCard } from './vcard-map';
+import { stripPhoto, VCardDoc } from '../protocols/vcard/vcard';
+import { readCard } from '../protocols/vcard/vcard-map';
 
 const APPLY_CHUNK = 500;
 const SEARCH_MAX = 2_048;

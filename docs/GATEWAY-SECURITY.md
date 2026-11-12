@@ -131,10 +131,21 @@ Each requirement lists the phase whose exit criteria include it.
 - does no work at module scope (the existing rule: no random, crypto, timer or clock calls,
   `test/security/source-scan.test.ts:379-385`), exports no `__` hook, and does not use `console`.
 
-*Test:* `test/security/source-scan.test.ts`, with each rule's precision tests (a positive and a negative fixture per
-rule).
+The protocol-library import is further limited to a pinned list: a scan test computes which protocol modules have a
+transitive value-import closure inside an allowed base (`src/core/{errors,content,address,limits,crypto,transport,retry}`,
+`src/protocols/**` except SMTP and `*session*`, and four pinned packages: ical.js, fast-xml-parser, postal-mime and html-to-text, the last because the shared content
+module imports it) and pins that list, so a connector may
+import only modules on it. Three iCal modules are outside the list today: the mapping module, because it imports the
+outbound gate and the config module, and the recurrence and time-zone modules, because they import the config module
+for a time-zone validity check. They join when that check moves to a base module and the gate-dependent parts move into
+the calendar category. `src/gateway/kit` does not exist
+until the mail category step (P4c), so its allowlist entry matches nothing before then.
 
-**SEC-76. Connector HTTP requests match the manifest (P4b; inspectors with their connectors).** A request through
+*Test:* `test/security/source-scan.test.ts` and the connector-tree rule tests, each rule with precision tests (a positive
+and a negative fixture per rule, run over synthetic files and the empty `src/connectors/` tree), plus the pinned
+connector-safe protocol list (the test also pins that the iCal mapping module is not on it).
+
+**SEC-76. Connector HTTP requests match the manifest (P4c; inspectors with their connectors).** A request through
 `h.http` reaches the network only if: the endpoint and route exist; the route's class is allowed by the binding's
 effective mode; the method matches; the path matches the route regex compiled as `^(?:…)$` and has no dot or empty
 segments; every query key is in the route's `query.allowed`; no key in `query.forced` and neither `sendUpdates` nor
@@ -149,7 +160,7 @@ after all of the above. Redirects are manual, at most 3, each re-validated again
 connector-supplied `sendUpdates`, write route in read-only mode, connector-supplied `Authorization`, write without
 snapshot, write whose `item` or `owner` differs from the recorded snapshot's.
 
-**SEC-77. Owner-configured hosts (P4b for manifest hosts and host patterns, which SEC-98 builds on; P8 for hosts
+**SEC-77. Owner-configured hosts (P4c for manifest hosts and host patterns, which SEC-98 builds on; P8 for hosts
 from config).** Every host from config, from a manifest, or matched by a manifest pattern
 (including DAV hrefs and redirect targets) is a lowercase DNS name passing `HOSTNAME_RE` (`src/core/config.ts:206`), with no IP
 literal, userinfo or port; is refused as an IP literal when its last label is a number in any form the URL parser
@@ -161,11 +172,13 @@ STARTTLS and a pinned `expectedServerHostname`; a port setting must be in the ma
 `127.1`, a bare `0x` last label, uppercase names, and names the URL parser canonicalizes differently),
 `unit/core/egress.test.ts`, a manifest evaluation test over `CONNECTORS`.
 
-**SEC-78. Connectors never receive credentials (P4b).** Passwords, bearer, refresh and access tokens never reach
+**SEC-78. Connectors never receive credentials (P4c).** Passwords, bearer, refresh and access tokens never reach
 connector code. The core performs IMAP and SMTP logins and attaches Basic and bearer headers. A `custom` connector
 reads only the slots its manifest declares, and `accounts_list`, the owner page and a test list every such connector.
 Handles are frozen closures that reference no core object. *Test:* a canary e2e with a fake connector that tries every
-handle and walks every returned object (SEC-31 extended); `connectors-custom-secrets.test.ts`.
+handle and walks every returned object (SEC-31 extended); `connectors-custom-secrets.test.ts`. (Neither exists before
+the mail category step: until then no connector exists. In P4b the structural part is covered by the broker rules of
+SEC-99 and by the frozen IMAP handle of SEC-100.)
 
 **SEC-79. Output re-validation (P4c).** Every connector result is parsed by the category's strict DTO schema before
 use. Unknown keys, oversize strings or malformed LocalIds give `upstream_unavailable{reason:'connector_output_invalid'}`
@@ -202,7 +215,10 @@ no write or send tool runs; its handles expose no write route, no IMAP write ses
 accounts it contributes only read scopes to the account's requested set. *Test:* handles, IMAP and link-flow tests.
 
 **SEC-85. Sends are core-only (P4b).** Mail leaves only through `gateway/send.ts` recipes, carrying bytes the core
-composed in this call, to exactly the gate's recipients. *Test:* `unit/gateway/send.test.ts`; SEC-109's manifest scan.
+composed in this call, to exactly the gate's recipients. *Test:* `unit/gateway/send.test.ts` (in P4b, the `smtp` recipe's
+recipient set equals the gate's list exactly and an envelope that does not is rejected before connecting; the "bytes
+composed in this call" clause needs a per-call compose registry, which arrives with the mail category step); SEC-109's
+manifest scan (P4c).
 
 **SEC-86. Calendar participants (P4c for CalDAV, P9 for Google and Graph).**
 
@@ -281,9 +297,10 @@ handlers, 401 from the D7c handler; v2 enforced by all three); a rollback test r
 build's handler, expecting 401 from D6.
 
 **SEC-93. Sealing constants and link AAD (P4b, P8).** A test pins the salt literal `'icloud-mcp-bridge/linked-accounts'`
-(`src/linked/seal.ts:15`), the derivation template `` `${purpose}-v1` `` with purposes `seal` and `link-state`
-(`seal.ts:31`), and the `s1.` sealed format. New links use AAD `link2:<account>:<provider>:<address>`. A token sealed
-for one account never opens under another. *Test:* `unit/gateway/oauth/seal.test.ts`.
+(`src/gateway/oauth/seal.ts:19`), the derivation template `` `${purpose}-v1` `` with purposes `seal` and `link-state`
+(`seal.ts:31`, `seal.ts:35`), and the `s1.` sealed format. New links use AAD `link2:<account>:<provider>:<address>`. A token sealed
+for one account never opens under another. (P4b changes only the associated data, which becomes account-bound; the salt,
+the template and the `s1.` prefix stay as above.) *Test:* `unit/gateway/oauth/seal.test.ts`.
 
 **SEC-94. Config validation (P1, P8).** Config problems fail closed as in D§7.3 and never echo values. A duplicate
 account id removes both entries. An undeclared tag is an error, never a new tag. A secret name must match the pattern,
@@ -311,7 +328,7 @@ Outbox roles from the well-known folder ids it reads through declared routes, ne
 `outbox`, IMAP "Sent Messages", and Gmail `SENT` and `DRAFT`; the mail conformance case on the roles of the fixture's
 well-known folders.
 
-**SEC-98. Anchored patterns (P4b).** The core compiles every manifest path and host pattern as `^(?:…)$`. A host
+**SEC-98. Anchored patterns (P4c).** The core compiles every manifest path and host pattern as `^(?:…)$`. A host
 pattern is a regex over the leftmost labels plus a literal registrable suffix; a pattern that could match outside that
 suffix is rejected. Every host matched by a pattern passes SEC-77. *Test:* `unit/gateway/patterns.test.ts`, with
 unanchored and suffix-escaping fixtures.
@@ -319,21 +336,31 @@ unanchored and suffix-escaping fixtures.
 **SEC-99. Environment isolation (P0, P4b).** *P0:* `wrangler.jsonc` carries the compatibility flag
 `nodejs_compat_do_not_populate_process_env`; no file under `src/` imports `env` from `cloudflare:workers`. *P4b:*
 `wrangler.jsonc` also carries `disallow_importable_env`, which cannot ship earlier because the Cloudflare vitest
-plugin's runtime imports `env` from `cloudflare:workers` and every test run would fail to start; only `core/secrets.ts`
-reads secrets; only it indexes `env` with a computed key (with `configKey`, `src/core/config.ts:537-543`, exempted by
-name; `src/config/load.ts` performs exactly such a computed lookup for the secret-name rule and the memo, so P4b must
-either route it through `core/secrets.ts` or exempt it explicitly); `process` appears nowhere else; `cloudflare:workers` is imported only for `DurableObject` and
-`WorkerEntrypoint`. *Test, P0:* `security/config.test.ts` pins the `process.env` flag in the shipped config; the
+plugin's runtime imports `env` from `cloudflare:workers` and every test run would fail to start; it ships in the first
+P4b deploy (D4b-1). Only the secrets broker, `core/secrets.ts`, reads a secret value or looks one up by a computed name
+(the setup token included), under three rules: **R1**, no access to a secret's name as a property outside the broker;
+**R2**, indexing or casting the environment object only in the broker plus a count-pinned list of exempt sites that
+index non-secret variable names from constant lists (two in the config parser module, one in the config loader's legacy
+layer, one in the passkey module), so a new cast anywhere fails; **R3**, the identifier `process` appears nowhere under
+`src/`. Known limits of R2: spreading the environment object and following an uncast alias are not detected.
+`cloudflare:workers` is imported only for `DurableObject` and `WorkerEntrypoint`. *Test, P0:* `security/config.test.ts` pins the `process.env` flag in the shipped config; the
 `source-scan.test.ts` rule forbidding the `env` import under `src/`; `security/env-isolation.test.ts` asserts at runtime
-that `process.env` holds no secret. *Test, P4b:* `security/config.test.ts` pins `disallow_importable_env`; the
-connector-tree scan rules; the test strategy for the flag (test configurations use a derived Wrangler configuration
-omitting only it) and the boot smoke test (`pnpm test:boot`, an owner pre-deploy check on the Mac) under the real
-production flags. The unit and e2e suites do not run under `disallow_importable_env`.
+that `process.env` holds no secret. *Test, P4b:* `security/config.test.ts` pins `disallow_importable_env` in the real
+`wrangler.jsonc`; `security/env-rules.test.ts` (R1–R3, each with precision fixtures, and the exempt-site count pins);
+`security/test-config.test.ts` (the derived Wrangler configuration the unit and e2e pools run under differs from the real
+one in exactly that flag, and the generator refuses a configuration where the flag is missing or duplicated);
+`unit/core/secrets.test.ts`; and the boot smoke test (`pnpm test:boot`, an owner pre-deploy check on the Mac, run with the
+real configuration; the rollback rehearsal, the dry-run build and the deploy use it too). **Residual risk:** no unit or
+e2e test runs under `disallow_importable_env`; the owner's boot check before each deploy is what exercises it, backed by
+the scan rules. (The connector-tree scan rules are SEC-75.)
 
 **SEC-100. IMAP session kind (P4b).** The IMAP client has a session kind fixed at construction. In a read session,
 `exec` refuses every command marked `write` before rendering it, and `select` is refused. The connector's session
-handle exposes only typed methods and never the raw client. *Test:* `unit/protocols/imap/client.test.ts`; conformance
-cases attempting select→store and append in a read session.
+handle exposes only typed methods and never the raw client (P4b: the typed `ImapReadSession` and `ImapWriteSession`
+handles of C§4, frozen, with no `client`, `login`, `logout` or raw-command property, and refusing use after the session
+callback returns). *Test:* `unit/protocols/imap/client.test.ts` (in P4b, the read-session refusals happen before any byte
+is written) and `unit/gateway/imap-handle.test.ts`; conformance cases attempting select→store and append in a read
+session, which arrive with the connectors in P4c.
 
 **SEC-101. Link scopes (P8).** A link is per account. Requested scopes are the union over the account's OAuth bindings
 of read, write-if-writable and send-if-sendable scopes. Every refresh passes the explicit scope list. A binding whose
@@ -366,7 +393,7 @@ assertion over one list never approves another. The server recomputes the expose
 categories). *Test:* `unit/auth/consent.test.ts`.
 
 **SEC-105. Durable Object version skew (P0, every phase).** A new DO method ships one deploy before its first caller
-(the P3 methods in D3 for callers from D4b; the cursor methods with D4c-contacts for D6; the grant-view methods with D6
+(the P3 methods in D3, for callers in the P4b deploys: the link, health and circuit-reset methods gain callers in the first P4b deploy (D4b-1), the per-account circuit, lease and contact-index methods in the second (D4b-2); the cursor methods with D4c-contacts for D6; the grant-view methods with D6
 for D7a; the account-purge method one deploy before the phase that first lets an account be removed; D§13.1);
 callers reach new methods through `stateCall`, which maps a missing method to `internal{state_method_missing}` and never
 falls back (it recognizes the runtime's `The RPC receiver does not implement "<name>"` rejection, because a real RPC stub
@@ -394,7 +421,7 @@ backed-up mark; any other recording clears it. *Test:* `unit/gateway/handles.tes
 the same `item`, `owner` and `etag` (inherits, so the write is sent) and a re-read with a different `item`, `owner` or
 `etag` (clears, so the write is refused with `internal{backup_missing}`).
 
-**SEC-109. Manifest scan (P4b).** No registered manifest declares a route reaching sending, permanent deletion,
+**SEC-109. Manifest scan (P4c).** No registered manifest declares a route reaching sending, permanent deletion,
 mailbox settings, rules or filters, forwarding, delegation, send-as, calendar ACLs or settings, or subscriptions (the
 path list in D§6.2). *Test:* `unit/connectors/manifest-scan.test.ts`.
 
@@ -407,11 +434,13 @@ MIME the core composed in this call. *Test:* inspector fixtures per route.
 through `untrusted(raw, maxChars)` from raw connector material; no connector DTO contains an untrusted-text object.
 *Test:* DTO schemas reject the shape; a scan rule in `src/connectors/**`.
 
-**SEC-112. Legacy link rows are never used (P8).** The new code never reads `linked_accounts`. If a row exists, it is
-left untouched, and the owner page shows "re-link required" for the matching synthesized account. The v4 `links`
-table is never seeded from it, and `linkGet` returns nothing for an account that only has a legacy row; the link
-methods refuse the legacy account `icloud`. *Test:* `unit/gateway/oauth/legacy.test.ts` with a seeded row; the v4
-migration test with an unexpected legacy linked-account row (P3).
+**SEC-112. Legacy link rows are never used (P4b for the behaviour and its test; P8 for the owner-page text).** The new
+code never reads `linked_accounts`: from the token vault of D4b-1 an account with only a legacy row reads as not linked
+(fail closed). If a row exists, it is left untouched, and from P8 the owner page shows "re-link required" for the
+matching synthesized account (P4b shows nothing for it). The v4 `links` table is never seeded from it, and `linkGet`
+returns nothing for an account that only has a legacy row; the link methods refuse the legacy account `icloud`. *Test:*
+`unit/gateway/oauth/legacy.test.ts` with a seeded row, shipping with the vault in P4b rather than with the
+multi-account phase; the v4 migration test with an unexpected legacy linked-account row (P3).
 
 **SEC-113. Contact provenance markers (P0 for the reader, P4c for the writer).** A card counts as created by the
 gateway iff it has an ungrouped line named `X-ICLOUD-MCP-BRIDGE` or `X-PYRAMID-CREATED` (case-insensitive) whose value
@@ -420,7 +449,7 @@ create writes `X-PYRAMID-CREATED:1` and never the old marker. No update adds, re
 any card, so a card the gateway did not create can never gain a marker and an old-marker card keeps its marker; the
 `vcard-contact` inspector refuses an update body whose provenance lines differ from the recorded snapshot's. *Test:*
 `unit/contacts/provenance-marker.test.ts` for the D0 reader (both markers, grouped and wrong-value lines, case variants),
-then `unit/contacts/vcard-map.test.ts` and `unit/contacts/protection.test.ts` for the writer (they move with the code in P4a); a reader test
+then `unit/contacts/vcard-map.test.ts` and `unit/contacts/protection.test.ts` for the writer (they stay at their paths behind the P4a shims and move with the category phase); a reader test
 running the D4c-calendar build's reader over a card written by the D4c-contacts writer (gateway-created); the contacts
 conformance case for create and update; an inspector fixture whose update body adds a marker to a foreign card
 (refused).
@@ -499,7 +528,7 @@ These remain after the design and are accepted explicitly:
 | owner page h1 and titles; consent text | `src/auth/pages.ts` |
 | the envelope notice "comes from iCloud" | `src/mcp/render.ts:19` |
 | error messages naming iCloud → "the account's provider", with per-account hints | `src/core/errors.ts:33-39` |
-| `PRODID` (ICS and vCard), `X-Generated-By`, the schema `vendor` | `src/calendar/ical-map.ts:24`, `src/contacts/vcard-map.ts:12`, `compose.ts`, `src/mcp/schemas.ts:307` |
+| `PRODID` (ICS and vCard), `X-Generated-By`, the schema `vendor` | `src/protocols/ical/ical-map.ts:24`, `src/protocols/vcard/vcard-map.ts:12`, `compose.ts`, `src/mcp/schemas.ts:307` |
 | README and docs; the tests that assert these strings | all; `test/unit/mcp/server.test.ts`, `handler.test.ts`, `test/e2e/mcp.test.ts` |
 
 The contacts provenance marker is not renamed in P10 and is never renamed: new cards carry the new marker
@@ -510,9 +539,9 @@ recognized forever (§6.2, SEC-113, decision 28).
 
 | Item | Why it must stay |
 |---|---|
-| the seal salt `'icloud-mcp-bridge/linked-accounts'` (`src/linked/seal.ts:15`), the template `` `${purpose}-v1` `` and the purposes `seal`, `link-state` (`seal.ts:31`) | sealed tokens and in-flight link states become unreadable |
+| the seal salt `'icloud-mcp-bridge/linked-accounts'` (`src/gateway/oauth/seal.ts:19`), the template `` `${purpose}-v1` `` and the purposes `seal`, `link-state` (`seal.ts:31`, `seal.ts:35`) | sealed tokens and in-flight link states become unreadable |
 | `STATE_OBJECT_NAME 'bridge-state-v1'` (`src/core/state.ts:107`) and the class `BridgeState` | a new name is an empty object: passkeys, audit, backups and counters would be lost |
-| recognition of the `X-ICLOUD-MCP-BRIDGE:1` vCard marker (`src/contacts/vcard-map.ts:11`); it must never stop being recognized, although new cards carry `X-PYRAMID-CREATED:1` | every card created before D4c-contacts carries only the old marker and would otherwise look foreign and become add-only (decision 28, SEC-113) |
+| recognition of the `X-ICLOUD-MCP-BRIDGE:1` vCard marker (`src/protocols/vcard/vcard-map.ts:12`); it must never stop being recognized, although new cards carry `X-PYRAMID-CREATED:1` | every card created before D4c-contacts carries only the old marker and would otherwise look foreign and become add-only (decision 28, SEC-113) |
 | the `X-PYRAMID-CREATED:1` vCard marker | every card created from D4c-contacts on carries it |
 | `OWNER_USER_ID` (`src/auth/provider.ts:10`) | part of the grant keys `grant:<userId>:…` in KV |
 | the account id `icloud` | the storage alias (circuit, quotas, leases, cache, card index, idempotency keys, NULL account columns) depends on it |

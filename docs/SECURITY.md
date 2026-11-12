@@ -37,8 +37,8 @@ Everything else in this document is about limiting the damage a manipulated agen
 | Leakage through logs, errors and caches | Read secrets or content from telemetry | Allowlisted structured logging; generic error messages; `Cache-Control: no-store` on every response |
 | SSRF and protocol injection | Make the Worker call arbitrary hosts, or smuggle IMAP, SMTP, iCalendar, XML or path content | One egress module with hard-coded targets and re-validated redirects; strict encoders; header hygiene; parameter sanitizing plus a participant check before every calendar write; href validation |
 | A manipulated agent, against a linked work account | Change, send or delete work mail; read another person's mailbox in the organization | Read-only by construction: egress sends only GET to the two mail APIs, only under the signed-in user's own mailbox (`/v1.0/me`, `/users/me/`); the bridge stores a link only when the granted scopes are read-only (`Mail.Read`, `gmail.readonly`); no write tool accepts a work-account id |
-| Someone linking *their* account into your bridge, or tricking you into it | Make your agents read mail they control, or plant content | Linking needs your passkey session; the state is bound to that session, expires after 15 minutes and is single use; the callback exchanges nothing; the token's account must equal the configured address |
-| Theft of the stored work-account tokens | Read your work mail outside the bridge | Refresh tokens are stored only sealed (AES-256-GCM, key from the `LINKED_TOKEN_KEY` secret, bound to provider and address); access tokens never leave isolate memory; provider client secrets are Worker secrets attached only by egress |
+| Someone linking *their* account into your bridge, or tricking you into it | Make your agents read mail they control, or plant content | Linking is paused in this update (the link routes refuse and nothing is linked). When it returns: linking needs your passkey session; the state is bound to that session, expires after 15 minutes and is single use; the callback exchanges nothing; the token's account must equal the configured address |
+| Theft of the stored work-account tokens | Read your work mail outside the bridge | Refresh tokens are stored only sealed (AES-256-GCM, key from the `LINKED_TOKEN_KEY` secret, bound to account, provider and address); access tokens never leave isolate memory; provider client secrets are Worker secrets attached only by egress |
 | Availability abuse | Exhaust Apple connections or trigger Apple lockouts | Rate limits, connection leases, login-rate cap, circuit breaker; unauthenticated traffic never reaches Apple |
 
 **Out of scope** (the bridge cannot defend against these): a compromised Cloudflare account; a compromised owner device; a compromise on Anthropic's side that holds a *validly granted* token (bounded by the gates, backups, the audit trail, any optional daily caps you set, and the kill switch, but not prevented).
@@ -107,6 +107,23 @@ An important consequence: **the gates exist only inside the bridge.** The app-sp
 | Test seams inert | Every test hook in the code does nothing outside the test runner (enforced by a source scan) | A test-only bypass reaching production |
 
 **Secrets stay out of `process.env`, and a rollback cannot lock you out.** `wrangler.jsonc` sets the compatibility flag `nodejs_compat_do_not_populate_process_env`, so the app-specific password, the other secrets and the variables never appear in `process.env`. The code reads them only from the environment the runtime passes to each request, and a source scan forbids importing that environment from `cloudflare:workers`; a test checks that `process.env` holds none of them. The Durable Object's schema reader is tolerant. Code one deploy older than the stored schema opens it only when the newer schema records that older code may read it (`min_reader`); a migration that does not record it locks older code out. Opening the store never writes its version downward. So a one-step rollback (see [DEPLOY.md, "Rolling back"](DEPLOY.md#rolling-back)) keeps the owner page and passkey sign-in working, and the next deploy forward does not re-run a migration.
+
+**One module reads secrets.** `src/core/secrets.ts`, the secrets broker, is the only code that reads a secret's value or looks up the environment by a computed name. Everything else asks it a narrow question:
+- Is a named secret set?
+- How strong is the setup token or the token key?
+- What is the `Authorization` header for the calendar and contacts servers?
+- What is a provider's OAuth client secret, or the password for a mail login?
+- What is the setup token, or the token-sealing key?
+- What is the password's fingerprint for the circuit breaker?
+
+Each answer reaches the same place at the same point in each flow as before. Egress still attaches credentials only after a request has been validated. The broker never logs, and its errors carry neither a value nor a name.
+
+A missing, empty or non-string secret gets the same fail-closed answer as before. The secret names it reads directly are a fixed list. Names that you declare in the typed configuration are checked only for presence, and that lookup happens in the broker too.
+
+Three scan rules in `test/security/env-rules.test.ts` keep it this way:
+- **R1:** outside the broker, no code names a secret as an identifier (`env.SETUP_TOKEN`, `{ SETUP_TOKEN }`) or reads one by a quoted key (`env['SETUP_TOKEN']`). A string that only names a secret, such as configuration text or page text, is allowed.
+- **R2:** only the broker indexes, casts or reflectively reads the environment object. The exception is a count-pinned list: the configuration parser, the memo key and the legacy layer, which index non-secret variable names from constant lists, and the passkey module's check that the `STATE` binding exists. Any new site fails the pin.
+- **R3:** the identifier `process` appears nowhere in `src/`.
 
 ---
 
@@ -294,10 +311,10 @@ These are the design's numbered requirements (SEC-n). Each has an automated test
 | SEC-65 | Durable Object storage is bounded: at most 100,000 audit rows (oldest dropped in the same transaction); backups at most 1,000,000,000 UTF-8 bytes in total, beyond which the backup and therefore the write are refused; the owner page shows both against their bounds. |
 | SEC-66 | Nothing test-only runs in a deployment: every test hook is inert outside test mode (the Durable Object's clock seam included), and no module does work at load time that the Workers runtime refuses; enforced by a source scan and by booting the Worker on the real runtime. |
 | SEC-67 | Work accounts are read-only by construction: only GET to the mail APIs, only under the signed-in user's own mailbox; only POST to the two token endpoints with a fixed grant form; no redirect followed; any other host, path or method refused before a credential is attached. |
-| SEC-68 | The providers' client secrets are attached only by egress and only to token requests; `LINKED_TOKEN_KEY` is read only by the sealing module; no secret or token appears in logs, results, pages or errors. |
-| SEC-69 | Refresh tokens are stored only sealed (AES-256-GCM under a key derived from `LINKED_TOKEN_KEY`, bound to provider and address); the Durable Object refuses an unsealed value. |
-| SEC-70 | Linking needs the owner session that started it: Origin, session, a state MAC bound to that session, 15-minute expiry and single use are checked before the code is exchanged (PKCE S256); the provider's redirect itself exchanges nothing. |
-| SEC-71 | A link is stored only when the granted scopes are read-only, a refresh token was issued, and the account is exactly the configured work address. |
+| SEC-68 | The providers' client secrets are attached only by egress and only to token requests; `LINKED_TOKEN_KEY` is read only by the secrets broker, from which the sealing module obtains it; no secret or token appears in logs, results, pages or errors. |
+| SEC-69 | Refresh tokens are stored only sealed (AES-256-GCM under a key derived from `LINKED_TOKEN_KEY`, bound to account, provider and address); the Durable Object refuses an unsealed value. |
+| SEC-70 | While linking is paused the routes refuse and exchange nothing. For the full flow: linking needs the owner session that started it: Origin, session, a state MAC bound to that session, 15-minute expiry and single use are checked before the code is exchanged (PKCE S256); the provider's redirect itself exchanges nothing. |
+| SEC-71 | While linking is paused nothing is stored. For the full flow: a link is stored only when the granted scopes are read-only, a refresh token was issued, and the account is exactly the configured work address. |
 | SEC-72 | Unlinking, re-linking and configuration changes take effect on the next call; a token refresh never resurrects or overwrites a newer link. |
 | SEC-73 | Work-account mail gets exactly the iCloud content hygiene (same parser, same envelope), including messages too large to fetch raw. |
 | SEC-74 | The account a call reaches comes from the validated `account`, id or cursor, and its switch is re-checked per call; the write tools accept iCloud ids only. |

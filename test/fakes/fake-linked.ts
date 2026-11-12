@@ -7,7 +7,8 @@
 import type { LinkedProvider } from '../../src/core/config';
 import type { Env } from '../../src/core/env';
 import type { BridgeStateApi } from '../../src/core/state';
-import { sealToken } from '../../src/linked/seal';
+import { LINK_PROVIDER_OF } from '../../src/gateway/oauth/providers';
+import { sealToken } from '../../src/gateway/oauth/seal';
 
 export const M365_ADDRESS = 'owner@work.example';
 export const GMAIL_ADDRESS = 'owner@corp.example';
@@ -115,10 +116,16 @@ export class FakeLinked {
   };
 }
 
-/** Links `p` directly in the state (as /owner/link/finish would), with the fake's current refresh token. */
+/**
+ * Links `p` directly in the per-account `links` table (account id `p`, its provider, the configured address), with the
+ * fake's current refresh token sealed for that binding and the scopes the fake grants. Linking itself is switched off
+ * in the interim (src/auth/link-account.ts); tests seed links here.
+ */
 export async function linkDirect(env: Env, state: BridgeStateApi, fake: FakeLinked, p: LinkedProvider): Promise<void> {
   const address = p === 'm365' ? M365_ADDRESS : GMAIL_ADDRESS;
-  await state.linkedPut(p, address, await sealToken(env, p, address, fake.tokens[p].refresh));
+  const provider = LINK_PROVIDER_OF[p];
+  const sealed = await sealToken(env, { account: p, provider, address }, fake.tokens[p].refresh);
+  await state.linkPut(p, provider, address, sealed, fake.tokens[p].scope.trim().split(/\s+/));
 }
 
 /** RFC 822 bytes of a small message, as both providers deliver raw. */

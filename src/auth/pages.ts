@@ -67,7 +67,19 @@ export interface OwnerView {
   storage?: StorageStats | null;
   /** Linked work mail accounts (DESIGN §14); undefined: section not shown. */
   linked?: readonly LinkedAccountView[];
+  /** Per-account health (GATEWAY-DESIGN §14; today only `icloud`): null when it could not be read; undefined: not shown. */
+  health?: readonly AccountHealthView[] | null;
 }
+
+/** One account's health line: its last successful sign-in and its last error (a code, never upstream text). */
+export interface AccountHealthView { account: string; lastOkAt: number | null; lastErrorCode: string | null; lastErrorAt: number | null }
+
+/** The linking area while linking is switched off (GATEWAY-P4b plan §3). */
+export const LINKING_PAUSED_NOTE = 'Linking returns in a later update.';
+/** The health line when nothing has been recorded for an account yet. */
+export const HEALTH_NO_DATA_TEXT = 'no data yet';
+/** The health line when the health could not be read. */
+export const HEALTH_UNAVAILABLE_TEXT = 'Health is unavailable right now.';
 
 /** One linked-account provider on the owner page. `link` null: not linked; `linkState` null: the DO could not be read. */
 export interface LinkedAccountView {
@@ -340,20 +352,49 @@ export function linkFinishPage(v: { providerName: string; address: string; code:
   return layout('Finish linking', 'link-finish', nonce, body, false, 'same-origin');
 }
 
+/**
+ * The linking area while linking is switched off: the interim note, then each configured work account (and any account
+ * still holding a link) with its link status. There is no Link button; Unlink stays for an existing link.
+ */
 function linkedSection(v: OwnerView, t: FormTokens): string {
-  const rows = (v.linked ?? []).map((a) => {
+  const shown = (v.linked ?? []).filter((a) => a.address !== null || a.link !== null);
+  const rows = shown.map((a) => {
     let status: string;
     let actions = '';
-    if (a.address === null) status = 'not configured';
-    else if (a.linkStateUnavailable === true) status = 'status unavailable';
+    if (a.linkStateUnavailable === true) status = 'status unavailable';
     else if (a.link === null) status = 'not linked';
     else status = `linked as <code>${esc(a.link.address)}</code> since ${esc(fmtTime(a.link.linkedAt))}`;
-    if (a.linkable) actions += `<a class="button" href="/owner/link/start?provider=${esc(a.provider)}">${a.link === null ? 'Link' : 'Re-link'}</a> `;
     if (a.link !== null) actions += actionForm(t, 'linked-unlink', 'Unlink', { fields: { provider: a.provider }, confirm: `Unlink ${a.name}? Agents lose access to it at once.` });
-    return `<tr><td>${esc(a.name)}</td><td>${a.address === null ? '—' : `<code>${esc(a.address)}</code>`}</td><td>${onOff(a.enabled, 'on', 'off')}</td><td>${status}</td><td>${actions}</td></tr>`;
+    return `<tr><td>${esc(a.name)}</td><td>${a.address === null ? 'not configured' : `<code>${esc(a.address)}</code>`}</td><td>${onOff(a.enabled, 'on', 'off')}</td><td>${status}</td><td>${actions}</td></tr>`;
   }).join('');
-  return `<table><thead><tr><th>Account</th><th>Configured address</th><th>Agent access</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table>
-<p>Read-only: agents can list folders, search and read mail of a linked account, never change, send or delete. Linking signs you in to the work account in this browser; the bridge keeps only a sealed refresh token. Agent access also needs the account's <code>CAP_*_MAIL_READ</code> switch.</p>`;
+  const table = shown.length === 0
+    ? '<p>No work account is configured.</p>'
+    : `<table><thead><tr><th>Account</th><th>Configured address</th><th>Agent access</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
+  return `<p class="notice" id="linking-paused">${esc(LINKING_PAUSED_NOTE)}</p>
+${table}
+<p>Read-only: agents can list folders, search and read mail of a linked account, never change, send or delete. The bridge keeps only a sealed refresh token. Agent access also needs the account's <code>CAP_*_MAIL_READ</code> switch.</p>`;
+}
+
+/** The display name of an account on the health line. */
+function accountLabel(account: string): string {
+  return account === 'icloud' ? 'iCloud' : account;
+}
+
+/** One `<dt>/<dd>` per account: last successful sign-in, last error and when; "no data yet" before anything is recorded. */
+function healthRows(health: readonly AccountHealthView[] | null): string {
+  if (health === null) return `<dt>Account health</dt><dd>${esc(HEALTH_UNAVAILABLE_TEXT)}</dd>`;
+  return health.map((h) => {
+    let text: string;
+    if (h.lastOkAt === null && h.lastErrorAt === null) text = esc(HEALTH_NO_DATA_TEXT);
+    else {
+      text = `last successful sign-in ${h.lastOkAt === null ? 'none recorded' : esc(fmtTime(h.lastOkAt))}`;
+      if (h.lastErrorAt !== null) {
+        const current = h.lastOkAt === null || h.lastErrorAt > h.lastOkAt;
+        text += ` · last error <code>${esc(h.lastErrorCode ?? 'unknown')}</code> at ${esc(fmtTime(h.lastErrorAt))}${current ? ' (since the last success)' : ''}`;
+      }
+    }
+    return `<dt>${esc(accountLabel(h.account))} sign-in health</dt><dd data-health="${esc(h.account)}">${text}</dd>`;
+  }).join('\n');
 }
 
 /** The two tokens every owner form carries: the session's CSRF token and this page's single-use action token. */
@@ -406,7 +447,7 @@ ${v.passkeys.length < 2 ? '<p class="danger"><strong>Only one passkey is enrolle
 <dl>
 <dt>Kill switch</dt><dd>${onOff(c.killSwitch)} ${c.killSwitch ? actionForm(v, 'kill-off', 'Turn off') : actionForm(v, 'kill-on', 'Turn ON', { confirm: 'Turn the kill switch on? /mcp and /token will answer 503.' })}</dd>
 <dt>iCloud circuit breaker</dt><dd>${c.circuit.open ? `<span class="on">OPEN</span> since ${esc(fmtTime(c.circuit.openedAt))}` : '<span class="off">closed</span>'} (consecutive failures: ${esc(String(c.circuit.consecutiveFailures))}) ${actionForm(v, 'circuit-reset', 'Reset')}</dd>
-<dt>Configuration problems</dt><dd>${v.problems.length === 0 ? 'none' : v.problems.map((p) => `<code>${esc(p)}</code>`).join(' ')}</dd>
+${v.health !== undefined ? `${healthRows(v.health)}\n` : ''}<dt>Configuration problems</dt><dd>${v.problems.length === 0 ? 'none' : v.problems.map((p) => `<code>${esc(p)}</code>`).join(' ')}</dd>
 </dl>
 
 <h2>Connect Claude</h2>

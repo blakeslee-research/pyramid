@@ -4,184 +4,44 @@
 // inline browser JavaScript held in a string, or on property-form handlers (`{ fetch: async () => … }`); member calls
 // (`handler.fetch(…)`) are excluded by the §10.3 regex itself.
 import { describe, expect, it } from 'vitest';
+import {
+  deferredRanges, importsOf, isReexportOnly, lineOf, matchAll, matchingBracket, relativeSpec, resolveSpec, runRule, SRC_FILES, stripSource,
+  type Violation,
+} from './scan-lib';
 
-declare global {
-  interface ImportMeta {
-    glob(pattern: string, options: { query: '?raw'; import: 'default'; eager: true }): Record<string, string>;
-  }
-}
+// The lexer, import resolution, file set and rule runner live in ./scan-lib (extracted in P4b, unchanged); they are
+// re-exported here under their old names for anything that imported them from this file.
+export { deferredRanges, importsOf, isReexportOnly, relativeSpec, resolveSpec, stripSource };
+export type { ImportRef, Stripped, Violation } from './scan-lib';
 
-const RAW = import.meta.glob('/src/**/*.ts', { query: '?raw', import: 'default', eager: true });
-const FILES: ReadonlyMap<string, string> = new Map(Object.entries(RAW).map(([k, v]) => [k.replace(/^\//, ''), v]));
-
-// ---------------------------------------------------------------------------------------------
-// Lexer
-
-export interface Stripped {
-  /** Comments blanked; string, template and regex literals kept verbatim. */
-  noComments: string;
-  /** Comments blanked and the contents of every literal blanked (delimiters and `${…}` code kept). */
-  code: string;
-}
-
-const REGEX_KEYWORDS = new Set(['return', 'typeof', 'case', 'do', 'else', 'in', 'of', 'new', 'delete', 'void', 'throw', 'instanceof', 'yield', 'await']);
-const blank = (s: string): string => s.replace(/[^\n]/g, ' ');
-
-export function stripSource(src: string): Stripped {
-  let nc = '';
-  let code = '';
-  let i = 0;
-  let depth = 0;
-  const tplStack: number[] = [];
-  let prevSig = '';
-  let prevWord = '';
-  const out = (s: string, inCode: string = s): void => { nc += s; code += inCode; };
-
-  const readTemplate = (): void => {
-    let raw = '';
-    while (i < src.length) {
-      const c = src[i]!;
-      if (c === '\\') { raw += src.slice(i, i + 2); i += 2; continue; }
-      if (c === '`') { out(`${raw}\``, `${blank(raw)}\``); i++; prevSig = '`'; prevWord = ''; return; }
-      if (c === '$' && src[i + 1] === '{') {
-        out(`${raw}\${`, `${blank(raw)}\${`);
-        i += 2;
-        tplStack.push(depth);
-        depth++;
-        prevSig = '{';
-        prevWord = '';
-        return;
-      }
-      raw += c;
-      i++;
-    }
-    out(raw, blank(raw));
-  };
-
-  while (i < src.length) {
-    const c = src[i]!;
-    const d = src[i + 1];
-    if (c === '/' && d === '/') {
-      const j = src.indexOf('\n', i);
-      const end = j < 0 ? src.length : j;
-      const s = blank(src.slice(i, end));
-      out(s, s);
-      i = end;
-      continue;
-    }
-    if (c === '/' && d === '*') {
-      const j = src.indexOf('*/', i + 2);
-      const end = j < 0 ? src.length : j + 2;
-      const s = blank(src.slice(i, end));
-      out(s, s);
-      i = end;
-      continue;
-    }
-    if (c === "'" || c === '"') {
-      let j = i + 1;
-      while (j < src.length && src[j] !== c && src[j] !== '\n') j += src[j] === '\\' ? 2 : 1;
-      const lit = src.slice(i, j + 1);
-      out(lit, `${c}${blank(lit.slice(1, -1))}${lit.length > 1 ? lit.slice(-1) : ''}`);
-      i = j + 1;
-      prevSig = c;
-      prevWord = '';
-      continue;
-    }
-    if (c === '`') {
-      out('`');
-      i++;
-      readTemplate();
-      continue;
-    }
-    if (c === '/' && (prevSig === '' || '(,=:[!&|?{};+-*%<>~^'.includes(prevSig) || REGEX_KEYWORDS.has(prevWord))) {
-      let j = i + 1;
-      let inClass = false;
-      while (j < src.length && src[j] !== '\n') {
-        const ch = src[j]!;
-        if (ch === '\\') { j += 2; continue; }
-        if (ch === '[') inClass = true;
-        else if (ch === ']') inClass = false;
-        else if (ch === '/' && !inClass) break;
-        j++;
-      }
-      j++;
-      while (j < src.length && /[a-z]/.test(src[j]!)) j++;
-      const lit = src.slice(i, j);
-      out(lit, `/${blank(lit.slice(1))}`);
-      i = j;
-      prevSig = ')';
-      prevWord = '';
-      continue;
-    }
-    if (c === '{') depth++;
-    if (c === '}') {
-      depth--;
-      if (tplStack.length > 0 && tplStack[tplStack.length - 1] === depth) {
-        tplStack.pop();
-        out('}');
-        i++;
-        readTemplate();
-        continue;
-      }
-    }
-    out(c);
-    if (/[A-Za-z0-9_$]/.test(c)) {
-      prevWord = /[A-Za-z0-9_$]/.test(src[i - 1] ?? '') ? prevWord + c : c;
-      prevSig = c;
-    } else if (!/\s/.test(c)) {
-      prevWord = '';
-      prevSig = c;
-    }
-    i++;
-  }
-  return { noComments: nc, code };
-}
-
-// ---------------------------------------------------------------------------------------------
-// Imports
-
-export interface ImportRef { spec: string; typeOnly: boolean; line: number }
-
-export function importsOf(noComments: string): ImportRef[] {
-  const refs: ImportRef[] = [];
-  const lineAt = (idx: number): number => noComments.slice(0, idx).split('\n').length;
-  const stat = /(?:^|[;\n}])\s*(import|export)\s+(type\s+)?([^'";]*?)\s*from\s*(['"])([^'"\n]+)\4/g;
-  for (const m of noComments.matchAll(stat)) {
-    const clause = m[3] ?? '';
-    // `import { type A, type B } from` is not `import type`: the module may still be loaded.
-    refs.push({ spec: m[5]!, typeOnly: m[2] !== undefined, line: lineAt(m.index ?? 0) });
-    void clause;
-  }
-  for (const m of noComments.matchAll(/(?:^|[;\n}])\s*import\s*(['"])([^'"\n]+)\1/g)) refs.push({ spec: m[2]!, typeOnly: false, line: lineAt(m.index ?? 0) });
-  for (const m of noComments.matchAll(/(?<![\w.$])import\s*\(\s*(['"`])([^'"`\n]+)\1\s*\)/g)) refs.push({ spec: m[2]!, typeOnly: false, line: lineAt(m.index ?? 0) });
-  for (const m of noComments.matchAll(/(?<![\w.$])require\s*\(\s*(['"`])([^'"`\n]+)\1\s*\)/g)) refs.push({ spec: m[2]!, typeOnly: false, line: lineAt(m.index ?? 0) });
-  return refs;
-}
-
-/** Resolves a relative specifier against a file path ('src/a/b.ts' + '../c/d' → 'src/c/d'). */
-export function resolveSpec(file: string, spec: string): string {
-  if (!spec.startsWith('.')) return spec;
-  const parts = file.split('/').slice(0, -1);
-  for (const seg of spec.split('/')) {
-    if (seg === '.' || seg === '') continue;
-    if (seg === '..') parts.pop();
-    else parts.push(seg);
-  }
-  return parts.join('/').replace(/\.(ts|js)$/, '');
-}
+const FILES: ReadonlyMap<string, string> = SRC_FILES;
 
 // ---------------------------------------------------------------------------------------------
 // Rules
 
-export interface Violation { file: string; line: number; rule: string }
-
-const lineOf = (text: string, idx: number): number => text.slice(0, idx).split('\n').length;
-
-function matchAll(file: string, text: string, re: RegExp, rule: string): Violation[] {
-  return [...text.matchAll(re)].map((m) => ({ file, line: lineOf(text, m.index ?? 0), rule }));
-}
-
-const NO_CLOUDFLARE_DIRS = ['src/core/', 'src/dav/', 'src/mail/', 'src/calendar/', 'src/contacts/', 'src/linked/', 'src/config/'];
+const NO_CLOUDFLARE_DIRS = ['src/core/', 'src/dav/', 'src/mail/', 'src/calendar/', 'src/contacts/', 'src/linked/', 'src/config/', 'src/protocols/'];
+/**
+ * GATEWAY-DESIGN P4a: the protocol code moved to src/protocols/; each old path keeps a re-export shim (old file → the
+ * module it re-exports) until the tool-surface phase. Tests import the shims; nothing under src/ may.
+ */
+export const SHIMS: ReadonlyMap<string, string> = new Map([
+  ['src/mail/imap/client.ts', 'src/protocols/imap/client'], ['src/mail/imap/commands.ts', 'src/protocols/imap/commands'],
+  ['src/mail/imap/folders.ts', 'src/protocols/imap/folders'], ['src/mail/imap/parser.ts', 'src/protocols/imap/parser'],
+  ['src/mail/imap/utf7.ts', 'src/protocols/imap/utf7'], ['src/mail/smtp/client.ts', 'src/protocols/smtp/client'],
+  ['src/mail/mime/compose.ts', 'src/protocols/mime/compose'], ['src/mail/mime/headers.ts', 'src/protocols/mime/headers'],
+  ['src/mail/mime/parse.ts', 'src/protocols/mime/parse'], ['src/dav/client.ts', 'src/protocols/dav/client'],
+  ['src/dav/discovery.ts', 'src/protocols/dav/discovery'], ['src/dav/href.ts', 'src/protocols/dav/href'],
+  ['src/dav/multistatus.ts', 'src/protocols/dav/multistatus'], ['src/dav/xml.ts', 'src/protocols/dav/xml'],
+  ['src/calendar/ical-map.ts', 'src/protocols/ical/ical-map'], ['src/calendar/recurrence.ts', 'src/protocols/ical/recurrence'],
+  ['src/calendar/rrule-safety.ts', 'src/protocols/ical/rrule-safety'], ['src/calendar/vtimezone.ts', 'src/protocols/ical/vtimezone'],
+  ['src/contacts/vcard.ts', 'src/protocols/vcard/vcard'], ['src/contacts/vcard-map.ts', 'src/protocols/vcard/vcard-map'],
+  ['src/linked/common.ts', 'src/protocols/mailrest/common'],
+]);
+const SHIM_MODULES: ReadonlySet<string> = new Set([...SHIMS.keys()].map((f) => f.replace(/\.ts$/, '')));
+/** The third-party packages protocol code uses (P4a: exactly what the moved files imported). */
+const PROTOCOL_PACKAGES: ReadonlySet<string> = new Set(['ical.js', 'fast-xml-parser', 'postal-mime']);
+/** Sources of the SEC-17 "mail code never reaches contacts code" rule (plus src/core/gate.ts). */
+const MAIL_DIRS = ['src/mail/', 'src/protocols/imap/', 'src/protocols/smtp/', 'src/protocols/mime/', 'src/protocols/mailrest/'];
 const NETWORK_MODULES = /^(node:)?(net|tls|http|https|http2|dgram|dns|child_process|undici)$/;
 const GATE_IMPORTS = new Set(['src/core/config', 'src/core/address', 'src/core/errors', 'src/core/ids']);
 /** What src/core/policy.ts may import with a value import (src/config/schema: `import type` only). */
@@ -229,10 +89,22 @@ export function scanFile(file: string, src: string): Violation[] {
     }
     // SEC-23/24: no alternative network stack anywhere in src.
     if (NETWORK_MODULES.test(imp.spec)) v.push({ file, line: imp.line, rule: `network module ${imp.spec}` });
-    // §5.1, C-9: src/dav/** imports egress.ts with `import type` only.
-    if (file.startsWith('src/dav/') && resolved === 'src/core/egress' && !imp.typeOnly) v.push({ file, line: imp.line, rule: 'value import of core/egress in src/dav' });
-    // SEC-17: neither src/mail/** nor gate.ts imports src/contacts/**.
-    if ((file.startsWith('src/mail/') || file === 'src/core/gate.ts') && resolved.startsWith('src/contacts/')) v.push({ file, line: imp.line, rule: 'imports src/contacts' });
+    // §5.1, C-9: src/dav/** and src/protocols/** (where the DAV client now lives) import egress.ts with `import type` only.
+    if ((file.startsWith('src/dav/') || file.startsWith('src/protocols/')) && resolved === 'src/core/egress' && !imp.typeOnly) {
+      v.push({ file, line: imp.line, rule: 'value import of core/egress in src/dav' });
+    }
+    // SEC-17: neither mail code (src/mail/**, the IMAP/SMTP/MIME/mail-REST protocol code) nor gate.ts imports contacts
+    // code (src/contacts/** or src/protocols/vcard/**).
+    if ((MAIL_DIRS.some((d) => file.startsWith(d)) || file === 'src/core/gate.ts') && (resolved.startsWith('src/contacts/') || resolved.startsWith('src/protocols/vcard/'))) {
+      v.push({ file, line: imp.line, rule: 'imports src/contacts' });
+    }
+    // P4a: nothing under src/ imports a re-export shim, so the bundle never contains one.
+    if (imp.spec.startsWith('.') && SHIM_MODULES.has(resolved)) v.push({ file, line: imp.line, rule: `imports the shim ${resolved}` });
+    // P4a layering: protocol code imports only src/core/*, other protocol modules and its pinned packages.
+    if (file.startsWith('src/protocols/')) {
+      const ok = imp.spec.startsWith('.') ? resolved.startsWith('src/core/') || resolved.startsWith('src/protocols/') : PROTOCOL_PACKAGES.has(imp.spec);
+      if (!ok) v.push({ file, line: imp.line, rule: `protocol code imports ${imp.spec}` });
+    }
     // SEC-17: gate.ts imports only config, address, errors, ids.
     if (file === 'src/core/gate.ts' && !GATE_IMPORTS.has(resolved)) v.push({ file, line: imp.line, rule: `gate.ts imports ${imp.spec}` });
     // GATEWAY-DESIGN §7: the config literal is read only through the loader, and stays a pure literal over ./schema.
@@ -263,9 +135,10 @@ export function scanFile(file: string, src: string): Violation[] {
   // §10.3: console. only in log.ts.
   if (file !== 'src/core/log.ts') v.push(...matchAll(file, code, /(?<![\w.$])console\s*[.[]/g, 'console. outside log.ts'));
   // §10.3, SEC-21 (rule agreed with the IMAP worker): a match of /(?<!UID )EXPUNGE/ is allowed only in
-  // src/mail/imap/parser.ts, which must recognise the untagged `* n EXPUNGE` response; everything else may only say
-  // `UID EXPUNGE` (emitted on the wire solely by the builder in src/mail/imap/commands.ts). Comments are not code.
-  if (file !== 'src/mail/imap/parser.ts') {
+  // src/protocols/imap/parser.ts, which must recognise the untagged `* n EXPUNGE` response; everything else may only say
+  // `UID EXPUNGE` (emitted on the wire solely by the builder in src/protocols/imap/commands.ts). Comments are not code.
+  // The P4a shim at src/mail/imap/parser.ts has no exemption.
+  if (file !== 'src/protocols/imap/parser.ts') {
     v.push(...matchAll(file, noComments, /(?<!UID )EXPUNGE/g, 'EXPUNGE without UID outside imap/parser.ts'));
   }
   // §10.3: `remember:` never in src/auth/** (consent is never remembered).
@@ -277,23 +150,53 @@ export function scanFile(file: string, src: string): Violation[] {
   return v;
 }
 
+/**
+ * P4a shim rule: every pinned shim is exactly `export * from '<relative path to its module>';` (comments aside) and its
+ * module exists; no other file under src/ consists solely of re-exports, so an unregistered shim cannot appear.
+ */
+export function shimProblems(files: ReadonlyMap<string, string>): string[] {
+  const out: string[] = [];
+  for (const [shim, target] of SHIMS) {
+    const src = files.get(shim);
+    if (src === undefined) { out.push(`${shim}: missing`); continue; }
+    if (stripSource(src).noComments.trim() !== `export * from '${relativeSpec(shim, target)}';`) out.push(`${shim}: not exactly a re-export of ${target}`);
+    if (!files.has(`${target}.ts`)) out.push(`${shim}: target ${target}.ts missing`);
+  }
+  for (const [file, src] of files) if (!SHIMS.has(file) && isReexportOnly(stripSource(src).noComments)) out.push(`${file}: an unregistered re-export-only module`);
+  return out;
+}
+
 // ---------------------------------------------------------------------------------------------
 
 describe('the scanned file set', () => {
   it('covers src/**/*.ts including the pinned modules', () => {
     expect(FILES.size).toBeGreaterThanOrEqual(30);
-    for (const f of ['src/core/egress.ts', 'src/core/log.ts', 'src/core/gate.ts', 'src/dav/client.ts', 'src/app.ts', 'src/index.ts',
+    for (const f of ['src/core/egress.ts', 'src/core/log.ts', 'src/core/gate.ts', 'src/protocols/dav/client.ts', 'src/app.ts', 'src/index.ts',
       'src/config/schema.ts', 'src/config/connectors.ts', 'src/config/pyramid.config.ts', 'src/config/load.ts',
-      'src/core/policy.ts', 'src/state/state-keys.ts']) expect(FILES.has(f), f).toBe(true);
+      'src/core/policy.ts', 'src/state/state-keys.ts', 'src/core/secrets.ts',
+      'src/gateway/contract.ts', 'src/gateway/account-state.ts', 'src/gateway/accounts.ts',
+      'src/gateway/oauth/seal.ts', 'src/gateway/oauth/providers.ts', 'src/gateway/oauth/access.ts',
+      'src/protocols/imap/parser.ts', 'src/protocols/imap/commands.ts', 'src/protocols/ical/rrule-safety.ts']) expect(FILES.has(f), f).toBe(true);
     for (const f of FILES.keys()) expect(f).toMatch(/^src\/.+\.ts$/);
+  });
+
+  it('P4b vault: the old linked sealing and OAuth modules are gone, and only the sealing module asks the broker for the linked-token key', () => {
+    for (const f of ['src/linked/seal.ts', 'src/linked/oauth.ts']) expect(FILES.has(f), f).toBe(false);
+    const askers: string[] = [];
+    for (const [file, src] of FILES) {
+      if (file === 'src/core/secrets.ts') continue;
+      if (/(?<![\w$])linkedTokenKey(?![\w$])/.test(stripSource(src).code)) askers.push(file);
+    }
+    expect(askers).toEqual(['src/gateway/oauth/seal.ts']);
+    const ref = importsOf(stripSource(FILES.get('src/gateway/oauth/seal.ts')!).noComments)
+      .find((r) => resolveSpec('src/gateway/oauth/seal.ts', r.spec) === 'src/core/secrets');
+    expect(ref?.typeOnly).toBe(false);
   });
 });
 
 describe('source rules hold for every file in src/', () => {
   it('has no violations', () => {
-    const all: Violation[] = [];
-    for (const [file, src] of FILES) all.push(...scanFile(file, src));
-    expect(all.map((x) => `${x.file}:${x.line} ${x.rule}`)).toEqual([]);
+    expect(runRule(FILES, scanFile)).toEqual([]);
   });
 
   it('egress.ts really is the one module with cloudflare:sockets and the fetch call', () => {
@@ -303,10 +206,29 @@ describe('source rules hold for every file in src/', () => {
     expect(/console\s*\./.test(stripSource(FILES.get('src/core/log.ts')!).code)).toBe(true);
   });
 
-  it('src/dav/client.ts imports Egress only via `import type`', () => {
-    const refs = importsOf(stripSource(FILES.get('src/dav/client.ts')!).noComments).filter((r) => resolveSpec('src/dav/client.ts', r.spec) === 'src/core/egress');
+  it('src/protocols/dav/client.ts imports Egress only via `import type`', () => {
+    const refs = importsOf(stripSource(FILES.get('src/protocols/dav/client.ts')!).noComments).filter((r) => resolveSpec('src/protocols/dav/client.ts', r.spec) === 'src/core/egress');
     expect(refs.length).toBeGreaterThan(0);
     expect(refs.every((r) => r.typeOnly)).toBe(true);
+  });
+
+  it('every pinned P4a shim is exactly `export * from` its module, and no other file is re-export-only', () => {
+    expect(SHIMS.size).toBe(21);
+    expect(shimProblems(FILES)).toEqual([]);
+  });
+
+  it('no file under src/ imports a shim, and protocol code imports only core, protocols and its pinned packages (P4a)', () => {
+    const packages = new Set<string>();
+    let shimImports = 0;
+    for (const [file, src] of FILES) {
+      for (const r of importsOf(stripSource(src).noComments)) {
+        if (file.startsWith('src/protocols/') && !r.spec.startsWith('.')) packages.add(r.spec);
+        if (r.spec.startsWith('.') && SHIM_MODULES.has(resolveSpec(file, r.spec))) shimImports++;
+      }
+    }
+    expect(shimImports).toBe(0);
+    // The package list is pinned to exactly what protocol code uses, so it cannot quietly grow or rot.
+    expect([...packages].sort()).toEqual([...PROTOCOL_PACKAGES].sort());
   });
 
   it('gate.ts imports exactly from the four allowed modules', () => {
@@ -360,6 +282,13 @@ describe('the scanner itself (precision)', () => {
     expect(rules('src/dav/client.ts', "import { type Egress } from '../core/egress';")).toContain('value import of core/egress in src/dav');
     expect(rules('src/dav/client.ts', "import type { Egress, DavService } from '../core/egress';")).toEqual([]);
     expect(rules('src/dav/discovery.ts', "export { DAV_HOST_RE } from '../core/egress';")).toContain('value import of core/egress in src/dav');
+    expect(rules('src/protocols/dav/client.ts', "import { createEgress, type Egress } from '../../core/egress';")).toContain('value import of core/egress in src/dav');
+    expect(rules('src/protocols/dav/client.ts', "import { type Egress } from '../../core/egress';")).toContain('value import of core/egress in src/dav');
+    expect(rules('src/protocols/mime/x.ts', "export { DAV_HOST_RE } from '../../core/egress';")).toContain('value import of core/egress in src/dav');
+    expect(rules('src/protocols/dav/client.ts', "import type { Egress, DavService } from '../../core/egress';")).toEqual([]);
+    expect(rules('src/protocols/imap/x.ts', "import { connect } from 'cloudflare:sockets';"))
+      .toEqual(expect.arrayContaining(['cloudflare:sockets outside egress.ts', 'cloudflare:sockets import in a Node-loadable module']));
+    expect(rules('src/protocols/ical/x.ts', "import { DurableObject } from 'cloudflare:workers';")).toContain('cloudflare:workers import in a Node-loadable module');
     expect(rules('src/core/state.ts', "import type { DurableObjectNamespace } from 'cloudflare:workers';")).toEqual([]);
     expect(rules('src/core/state.ts', "import { DurableObject } from 'cloudflare:workers';")).toContain('cloudflare:workers import in a Node-loadable module');
     expect(rules('src/calendar/x.ts', "import { env } from 'cloudflare:workers';")).toContain('cloudflare:workers import in a Node-loadable module');
@@ -381,15 +310,18 @@ describe('the scanner itself (precision)', () => {
     expect(rules('src/auth/browser-js.ts', "export const JS = 'console.log(1)';")).toEqual([]);
     expect(rules('src/core/log.ts', 'console.log(line)')).toEqual([]);
     const EXP = 'EXPUNGE without UID outside imap/parser.ts';
+    expect(rules('src/protocols/imap/client.ts', "await this.cmd('EXPUNGE')")).toContain(EXP);
+    expect(rules('src/protocols/imap/client.ts', "if (r.kind === 'EXPUNGE') n--;")).toContain(EXP);
+    expect(rules('src/protocols/imap/commands.ts', 'const c = `EXPUNGE`;')).toContain(EXP);
+    expect(rules('src/protocols/imap/commands.ts', 'const c = `${tag} EXPUNGE`;')).toContain(EXP);
+    expect(rules('src/protocols/imap/commands.ts', "const c = 'UID  EXPUNGE';")).toContain(EXP);
+    expect(rules('src/protocols/imap/commands.ts', 'export const uidExpunge = (set: string) => `UID EXPUNGE ${set}`;')).toEqual([]);
+    expect(rules('src/protocols/imap/commands.ts', '// never send a bare EXPUNGE')).toEqual([]);
+    expect(rules('src/protocols/imap/parser.ts', "type Kind = 'EXISTS' | 'EXPUNGE';")).toEqual([]);
+    expect(rules('src/protocols/imap/parser.ts', "if (word === 'EXPUNGE') return { kind: 'EXPUNGE' };")).toEqual([]);
+    // The P4a shim path lost the exemption.
+    expect(rules('src/mail/imap/parser.ts', "type Kind = 'EXISTS' | 'EXPUNGE';")).toContain(EXP);
     expect(rules('src/mail/imap/client.ts', "await this.cmd('EXPUNGE')")).toContain(EXP);
-    expect(rules('src/mail/imap/client.ts', "if (r.kind === 'EXPUNGE') n--;")).toContain(EXP);
-    expect(rules('src/mail/imap/commands.ts', 'const c = `EXPUNGE`;')).toContain(EXP);
-    expect(rules('src/mail/imap/commands.ts', 'const c = `${tag} EXPUNGE`;')).toContain(EXP);
-    expect(rules('src/mail/imap/commands.ts', "const c = 'UID  EXPUNGE';")).toContain(EXP);
-    expect(rules('src/mail/imap/commands.ts', 'export const uidExpunge = (set: string) => `UID EXPUNGE ${set}`;')).toEqual([]);
-    expect(rules('src/mail/imap/commands.ts', '// never send a bare EXPUNGE')).toEqual([]);
-    expect(rules('src/mail/imap/parser.ts', "type Kind = 'EXISTS' | 'EXPUNGE';")).toEqual([]);
-    expect(rules('src/mail/imap/parser.ts', "if (word === 'EXPUNGE') return { kind: 'EXPUNGE' };")).toEqual([]);
     expect(rules('src/auth/authorize.ts', 'await approveConsent(req, h, { scope: ["mcp"], remember: true })')).toContain('remember: in src/auth');
     expect(rules('src/auth/authorize.ts', "approveConsent(req, h, { 'remember': true })")).toContain('remember: in src/auth');
     expect(rules('src/auth/authorize.ts', '// remember: never set')).toEqual([]);
@@ -405,6 +337,67 @@ describe('the scanner itself (precision)', () => {
     expect(rules('src/mail/mime/compose.ts', "import { card } from '../../contacts/vcard';")).toContain('imports src/contacts');
     expect(rules('src/mail/service.ts', "import { createContactsService } from '../contacts/service';")).toContain('imports src/contacts');
     expect(rules('src/calendar/service.ts', "import { x } from '../contacts/service';")).toEqual([]);
+    // P4a: the rule follows mail and contacts code into src/protocols/.
+    expect(rules('src/protocols/mime/compose.ts', "import { VCardDoc } from '../vcard/vcard';")).toContain('imports src/contacts');
+    expect(rules('src/protocols/imap/client.ts', "import { x } from '../vcard/vcard-map';")).toContain('imports src/contacts');
+    expect(rules('src/protocols/smtp/client.ts', "import type { X } from '../../contacts/service';")).toContain('imports src/contacts');
+    expect(rules('src/protocols/mailrest/common.ts', "import { readCard } from '../vcard/vcard-map';")).toContain('imports src/contacts');
+    expect(rules('src/mail/service.ts', "import { readCard } from '../protocols/vcard/vcard-map';")).toContain('imports src/contacts');
+    expect(rules('src/core/gate.ts', "import { VCardDoc } from '../protocols/vcard/vcard';")).toEqual(expect.arrayContaining(['imports src/contacts']));
+    expect(rules('src/protocols/vcard/vcard-map.ts', "import { VCardDoc } from './vcard';")).toEqual([]);
+    expect(rules('src/protocols/ical/ical-map.ts', "import { x } from '../vcard/vcard';")).toEqual([]);
+  });
+
+  it('flags any import of a P4a shim from src/ and accepts the new paths', () => {
+    for (const [file, src] of [
+      ['src/mail/service.ts', "import { composeMessage } from './mime/compose';"], ['src/calendar/service.ts', "import { parseIcs } from './recurrence';"],
+      ['src/contacts/service.ts', "import type { VCardDoc } from './vcard';"], ['src/linked/gmail.ts', "export { toMessage } from './common';"],
+      ['src/app.ts', "const d = await import('./dav/client');"], ['src/protocols/ical/x.ts', "import { x } from '../../calendar/vtimezone';"],
+      ['src/mcp/x.ts', "import { ImapClient } from '../mail/imap/client.ts';"],
+    ] as const) {
+      expect(rules(file, src).some((r) => r.startsWith('imports the shim ')), `${file}: ${src}`).toBe(true);
+    }
+    expect(rules('src/mail/service.ts', "import { composeMessage } from '../protocols/mime/compose';")).toEqual([]);
+    expect(rules('src/calendar/service.ts', "import { parseIcs } from '../protocols/ical/recurrence';")).toEqual([]);
+    expect(rules('src/contacts/service.ts', "import { createContactsService } from './service';")).toEqual([]);
+  });
+
+  it('protocol layering: src/protocols/ imports only src/core/*, src/protocols/* and the pinned packages (P4a)', () => {
+    for (const src of ["import { BridgeError } from '../../core/errors';", "import type { Egress } from '../../core/egress';",
+      "import { parseXml } from '../dav/xml';", "import { encode } from './utf7';", "import ICAL from 'ical.js';",
+      "import { XMLParser } from 'fast-xml-parser';", "import PostalMime from 'postal-mime';"]) {
+      expect(rules('src/protocols/imap/x.ts', src), src).toEqual([]);
+    }
+    for (const src of ["import { createMailService } from '../../mail/service';", "import { getGatewayConfig } from '../../config/load';",
+      "import type { X } from '../../state/bridge-state';", "import { x } from '../../auth/front';", "import { x } from '../../mcp/tools';",
+      "import { x } from '../../services/registry';", "import { x } from '../../linked/access';", "import { z } from 'zod';",
+      "import { convert } from 'html-to-text';", "const m = await import('../../app');", "export * from '../../calendar/service';"]) {
+      expect(rules('src/protocols/mime/x.ts', src), src).toContain(`protocol code imports ${importsOf(src)[0]!.spec}`);
+    }
+    expect(rules('src/protocols/imap/x.ts', "import { connect } from 'cloudflare:sockets';")).toContain('protocol code imports cloudflare:sockets');
+    expect(rules('src/mail/x.ts', "import { z } from 'zod';")).toEqual([]);
+  });
+
+  it('the shim rule rejects a shim that does anything else, a missing target, and an unregistered re-export module', () => {
+    const base = new Map(FILES);
+    expect(shimProblems(base)).toEqual([]);
+    expect(relativeSpec('src/mail/imap/client.ts', 'src/protocols/imap/client')).toBe('../../protocols/imap/client');
+    expect(relativeSpec('src/linked/common.ts', 'src/protocols/mailrest/common')).toBe('../protocols/mailrest/common');
+    const withShim = (src: string): string[] => shimProblems(new Map([...base, ['src/dav/href.ts', src]]));
+    expect(withShim("// P4a shim\nexport * from '../protocols/dav/href';\n")).toEqual([]);
+    for (const src of ["export * from '../protocols/dav/xml';", "export * from '../protocols/dav/href';\nexport const x = 1;",
+      "export { isValidPath } from '../protocols/dav/href';", "export * from '../protocols/dav/href'", "import '../protocols/dav/href';"]) {
+      expect(withShim(src), src).toEqual(['src/dav/href.ts: not exactly a re-export of src/protocols/dav/href']);
+    }
+    const noTarget = new Map(base);
+    noTarget.delete('src/protocols/dav/href.ts');
+    expect(shimProblems(noTarget)).toEqual(['src/dav/href.ts: target src/protocols/dav/href.ts missing']);
+    for (const src of ["export * from '../protocols/dav/href';", "export { a, type B } from './a';\nexport * as ns from './b'", "export type { T } from './t';"]) {
+      expect(shimProblems(new Map([...base, ['src/mail/x.ts', src]])), src).toEqual(['src/mail/x.ts: an unregistered re-export-only module']);
+    }
+    for (const src of ["export { a } from './a';\nexport const b = 1;", "export {};", '']) {
+      expect(isReexportOnly(stripSource(src).noComments), src).toBe(false);
+    }
   });
 
   it('config rules: only config/load.ts imports pyramid.config, and pyramid.config.ts imports only ./schema', () => {
@@ -507,68 +500,6 @@ const MODULE_SCOPE_CALLS: readonly { re: RegExp; what: string }[] = [
   { re: /(?<![\w$])(?:Date\s*\.\s*now|performance\s*\.\s*now)\s*\(|(?<![\w$])new\s+Date\s*\(\s*\)/g, what: 'a clock (frozen at module load)' },
 ];
 
-// Not `<`/`>`: before a brace they end a type (`): Promise<T> {`, a function body) or start one (`Map<{…}>`).
-const EAGER_BEFORE_BRACE = new Set(['=', '(', ',', ':', '[', '?', '!', '&', '|', '+', '-', '*', '%', '~', '^']);
-const EAGER_WORDS_BEFORE_BRACE = new Set(['default', 'return', 'yield', 'await', 'typeof', 'void', 'in', 'of']);
-
-/** Byte ranges of `code` that are NOT evaluated at module load (see above). */
-export function deferredRanges(code: string): [number, number][] {
-  const pairs: { open: number; close: number; ch: string }[] = [];
-  const stack: { open: number; ch: string }[] = [];
-  for (let i = 0; i < code.length; i++) {
-    const c = code[i]!;
-    if (c === '(' || c === '[' || c === '{') stack.push({ open: i, ch: c });
-    else if (c === ')' || c === ']' || c === '}') {
-      const top = stack.pop();
-      if (top !== undefined) pairs.push({ open: top.open, close: i, ch: top.ch });
-    }
-  }
-  const prevSig = (i: number): { ch: string; word: string } => {
-    let j = i - 1;
-    while (j >= 0 && /\s/.test(code[j]!)) j--;
-    if (j < 0) return { ch: '', word: '' };
-    let k = j;
-    while (k >= 0 && /[\w$]/.test(code[k]!)) k--;
-    return { ch: code[j]!, word: code.slice(k + 1, j + 1) };
-  };
-  const nextSig = (i: number): string => {
-    let j = i + 1;
-    while (j < code.length && /\s/.test(code[j]!)) j++;
-    return code.slice(j, j + 2);
-  };
-  const out: [number, number][] = [];
-  for (const p of pairs) {
-    if (p.ch === '{') {
-      const before = prevSig(p.open);
-      const arrowBody = code.slice(0, p.open).trimEnd().endsWith('=>');
-      // Object literals (after `=`, `(`, `,`, `:` … or `export default`) are evaluated eagerly; every other brace
-      // (function/method/arrow/class bodies, statement blocks) is treated as deferred.
-      const literal = !arrowBody && ((before.word === '' && EAGER_BEFORE_BRACE.has(before.ch)) || EAGER_WORDS_BEFORE_BRACE.has(before.word));
-      if (!literal) out.push([p.open, p.close + 1]);
-    } else if (p.ch === '(') {
-      // A parameter list: `) {`, `) =>` or `): Type` follows (function, method, arrow); its defaults are deferred.
-      const n = nextSig(p.close);
-      if (n.startsWith('{') || n === '=>' || n.startsWith(':')) out.push([p.open, p.close + 1]);
-    }
-  }
-  // Arrow expression bodies: from `=>` to the end of the enclosing group or the next `;` at the same depth.
-  for (let i = code.indexOf('=>'); i >= 0; i = code.indexOf('=>', i + 2)) {
-    if (nextSig(i + 1).startsWith('{')) continue;
-    let depth = 0;
-    let j = i + 2;
-    for (; j < code.length; j++) {
-      const c = code[j]!;
-      if (c === '(' || c === '[' || c === '{') depth++;
-      else if (c === ')' || c === ']' || c === '}') {
-        if (depth === 0) break;
-        depth--;
-      } else if (c === ';' && depth === 0) break;
-    }
-    out.push([i, j]);
-  }
-  return out;
-}
-
 export function scanModuleScope(file: string, src: string): Violation[] {
   const { code } = stripSource(src);
   const ranges = deferredRanges(code);
@@ -587,6 +518,259 @@ export function scanModuleScope(file: string, src: string): Violation[] {
   }
   return v;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Hardening after the two independent reviews of P4b: unicode-escaped identifiers, lexer tripwires, and the link-storage
+// methods. Each rule is a separate function (scanFile above is unchanged) with its own precision self-checks.
+import { decodeEscapes, lexerTripwires, unicodeEscapeOffsets } from './scan-lib';
+
+const UNICODE_ESCAPE_RULE = 'unicode escape (\\u) in code: an escaped identifier';
+const LEXER_TRIPWIRE_RULE = 'a division the lexer would read as a regex literal (hides code from every rule)';
+
+/**
+ * No unicode-escaped identifiers anywhere under src/. `export const go = (u: string) => \u0066etch(u);` typechecks and,
+ * at runtime, the escaped identifier IS `fetch`, `globalThis` or `.constructor`; every rule above matches identifiers by
+ * their spelling. The lexer blanks the contents of string, template and regex literals and of comments, so a `\u` that
+ * remains in lexed code can only be an identifier escape: it is a violation, in the four-digit and the braced form.
+ * Legitimate `\u` text lives in literals (regex classes such as /[\u0000-\u001f]/, strings, templates) and is blanked.
+ */
+export function scanUnicodeEscapes(file: string, src: string): Violation[] {
+  const { code } = stripSource(src);
+  return unicodeEscapeOffsets(code).map((at) => ({ file, line: lineOf(code, at), rule: UNICODE_ESCAPE_RULE }));
+}
+
+/**
+ * The lexer reads a `/` after a postfix `++`/`--`, a non-null `!`, a keyword-named property or a variable `of` as the
+ * start of a regex literal and blanks the code up to the next slash on the line: `a++ / 2; fetch(u); a++ / 2;` would
+ * hide the call from every rule here (and from the connector rules). These spellings are refused instead.
+ */
+export function scanLexerTripwires(file: string, src: string): Violation[] {
+  const { code } = stripSource(src);
+  return lexerTripwires(code).map((x) => ({ file, line: lineOf(code, x.at), rule: `${LEXER_TRIPWIRE_RULE}: ${x.what}` }));
+}
+
+describe('no unicode-escaped identifiers and no lexer-confusing divisions under src/', () => {
+  it('holds for every file in src/', () => {
+    expect(runRule(FILES, scanUnicodeEscapes)).toEqual([]);
+    expect(runRule(FILES, scanLexerTripwires)).toEqual([]);
+  });
+
+  it('is not vacuous: the tree has many `\\u` escapes, all of them inside regex literals, strings or templates', () => {
+    let raw = 0;
+    for (const src of FILES.values()) raw += [...src.matchAll(/\\u/g)].length;
+    expect(raw).toBeGreaterThan(30);
+  });
+});
+
+describe('the unicode-escape rule itself (precision)', () => {
+  const hits = (src: string, file = 'src/mail/x.ts'): string[] => scanUnicodeEscapes(file, src).map((x) => x.rule);
+  /** `name` with its first character written as an escape: four-digit and braced. */
+  const escaped = (name: string): string[] => {
+    const hex = name.charCodeAt(0).toString(16).padStart(4, '0');
+    const mid = Math.floor(name.length / 2);
+    return [`\\u${hex}${name.slice(1)}`, `\\u{${name.charCodeAt(0).toString(16)}}${name.slice(1)}`, `${name.slice(0, mid)}\\u${name.charCodeAt(mid).toString(16).padStart(4, '0')}${name.slice(mid + 1)}`];
+  };
+
+  it('flags an escaped fetch, globalThis, constructor, env and process, in both forms and at any position', () => {
+    let n = 0;
+    for (const name of ['fetch', 'globalThis', 'constructor', 'env', 'process']) {
+      for (const id of escaped(name)) {
+        for (const src of [`export const go = (u: string) => ${id}(u);`, `const x = ${id};`, `const x = obj.${id};`, `const { ${id}: f } = h;`, `const t = \`\${${id}}\`;`]) {
+          expect(hits(src), src).toEqual([UNICODE_ESCAPE_RULE]);
+          n++;
+        }
+      }
+    }
+    expect(n).toBe(75);
+    // The exact evasion of the review: a file with one escaped call.
+    expect(hits('export const go = (u: string) => \\u0066etch(u);')).toEqual([UNICODE_ESCAPE_RULE]);
+    expect(scanUnicodeEscapes('src/mail/x.ts', 'const a = 1;\nconst b = \\u{66}etch(u);\n')[0]?.line).toBe(2);
+    // Every file under src/ is subject to it, egress.ts and the broker included.
+    expect(hits('const f = \\u0066etch(u);', 'src/core/egress.ts')).toEqual([UNICODE_ESCAPE_RULE]);
+    expect(hits('const f = \\u0066etch(u);', 'src/core/secrets.ts')).toEqual([UNICODE_ESCAPE_RULE]);
+    // After a division or inside an unclosed-looking construct the escape is still code.
+    expect(hits('const q = a / \\u0066etch / b;')).toEqual([UNICODE_ESCAPE_RULE]);
+    expect(hits('const x = cond ? \\u0065nv : null;')).toEqual([UNICODE_ESCAPE_RULE]);
+  });
+
+  it('does not flag the same sequences inside a string, a template, a regex literal or a comment', () => {
+    for (const id of [...escaped('fetch'), ...escaped('globalThis'), ...escaped('constructor'), ...escaped('env'), ...escaped('process')]) {
+      for (const src of [
+        `const s = '${id}';`, `const s = "${id}";`, `const s = \`${id}\`;`, `const s = \`a \${b} ${id} \${c}\`;`,
+        `const r = /${id}/g;`, `const r = /[${id}]+/u;`, `const t = x.test(/${id}/);`, `if (!/${id}/.test(v)) throw 1;`,
+        `// ${id}\nconst a = 1;`, `/* ${id} */ const a = 1;`, `const a = 1; // call ${id}(u)`, `/**\n * ${id}\n */\nconst a = 1;`,
+      ]) {
+        expect(hits(src), src).toEqual([]);
+      }
+    }
+    // The legitimate shapes of the real tree.
+    for (const src of [
+      'const RE = /[\\u0000-\\u001f\\u007f-\\u009f]/;', 'const bad = !/[\\u0000\\r\\n]/.test(f);', "return v.replace(/\\u301A/g, '[');", "const s = `${a}\\u001f${b}`;",
+      "const esc = (cp: number): string => `\\\\u{${cp.toString(16)}}`;", "if (user.includes('\\u0000')) throw 1;", 'z.string().regex(/^[^\\u0000-\\u001f]*$/);',
+      "const s = 'a \\\\u0066 b';", 'const r = [/\\u0041/, /\\u{42}/u];', '// \\u0066etch is blanked\nconst x = 1;',
+    ]) {
+      expect(hits(src), src).toEqual([]);
+    }
+  });
+
+  it('a backslash-u in a literal does not hide a later escape in code on the same line', () => {
+    expect(hits("const s = '\\u0066'; const f = \\u0066etch(u);")).toEqual([UNICODE_ESCAPE_RULE]);
+    expect(hits('const r = /\\u0066/; const f = \\u0066etch(u);')).toEqual([UNICODE_ESCAPE_RULE]);
+    expect(hits('const s = `\\u0066 ${\\u0066etch(u)}`;')).toEqual([UNICODE_ESCAPE_RULE]);
+  });
+});
+
+describe('the lexer-tripwire rule itself (precision)', () => {
+  const hits = (src: string): string[] => scanLexerTripwires('src/mail/x.ts', src).map((x) => x.rule.split(': ')[1]!);
+
+  it('the evasion is real: after a postfix ++ the lexer swallows code up to the next slash', () => {
+    const src = 'let a = 1;\na++ / 2; fetch(u); a++ / 2;\n';
+    expect(stripSource(src).code).not.toContain('fetch(u)');
+    expect(rulesFor(src)).toEqual([]);
+    expect(hits(src).length).toBeGreaterThan(0);
+  });
+
+  it('flags a division after ++, --, a non-null assertion, a keyword-named property and a variable called of', () => {
+    for (const [src, what] of [
+      ['a++ / 2; fetch(u); a++ / 2;', 'a division after a postfix ++/--'],
+      ['a-- / 2; fetch(u); a-- / 2;', 'a division after a postfix ++/--'],
+      ['const x = i++/2; fetch(u); const y = j++/3;', 'a division after a postfix ++/--'],
+      ['const x = m.get(k)! / 2; fetch(u); const y = m.get(j)! / 3;', 'a division after a non-null assertion'],
+      ['const x = v! / 2; fetch(u); const y = w! / 3;', 'a division after a non-null assertion'],
+      ['const x = o.in / 2; fetch(u); const y = o.of / 3;', 'a division after a property named like a keyword'],
+      ['const x = o?.delete / 2; fetch(u); const y = o.new / 3;', 'a division after a property named like a keyword'],
+      ['const x = o.return / 2; fetch(u); const y = o.typeof / 3;', 'a division after a property named like a keyword'],
+      ['const of = 4; const x = of / 2; fetch(u); const y = of / 3;', 'a division after a variable called of'],
+    ] as const) {
+      expect(hits(src), src).toContain(what);
+    }
+  });
+
+  it('does not flag ordinary divisions, regex literals after operators, comparisons and comments', () => {
+    for (const src of [
+      'const x = a / 2; const y = (a++) / 2; const z = (b--) / 3;', 'const x = (a + 1) / 2; const y = arr[i] / n; const z = f(x) / g(y);',
+      'const ok = !/[a-z]/.test(v); const n = x != /re/ ? 1 : 2;', 'if (a !== b) /x/.test(c);', 'return /fetch/.test(x);', 'const r = x.replace(/a/g, "b");',
+      'const t = a! + b!; const u = a!.b; const v = a![0]; const w = a! == b;', 'const i = j++; const k = --j; const l = j++ + 1;',
+      'const x = o.index / 2; const y = o.offsetof / 3; const z = o.interval / 4; const s = a.of();', 'const of2 = 1; const f = x.of(1); const o = { of: 1, in: 2 };',
+      '// a++ / 2\nconst a = 1;', "const s = 'a++ / 2 !/';", 'const x = a + 3;',
+      'for (const x of items) { use(x); }', 'for (const k in obj) { use(k); }', 'const r = [/a/, /b/];', 'const w = a ? /x/ : /y/;',
+    ]) {
+      expect(hits(src), src).toEqual([]);
+    }
+  });
+});
+
+/** The rules of scanFile for one file, formatted (used to show an evasion passes the old rules). */
+function rulesFor(src: string, file = 'src/mail/x.ts'): string[] {
+  return scanFile(file, src).map((x) => x.rule);
+}
+
+// ---------------------------------------------------------------------------------------------
+// No link creation, no retired linked-account methods outside the Durable Object module.
+
+/** The storage method that CREATES a per-account link (src/state/bridge-state.ts `linkPut`; BridgeStateApi.linkPut). */
+const LINK_CREATE_METHODS = ['linkPut'] as const;
+/** The retired legacy linked-account table's methods: get, put, rotate, delete and list. Nothing calls them any more. */
+const RETIRED_LINKED_METHODS = ['linkedGet', 'linkedPut', 'linkedRotate', 'linkedDelete', 'linkedList'] as const;
+/** The Durable Object module that DEFINES the storage methods, and the state API interface that DECLARES them. */
+const STATE_METHOD_FILES: ReadonlySet<string> = new Set(['src/state/bridge-state.ts', 'src/core/state.ts']);
+/**
+ * THE one place to allow link creation. Linking is not in the build today, so no file outside the two above may call
+ * `linkPut`. The phase that reintroduces the link flow adds the path of the file that calls it here (and nowhere else);
+ * the retired linked-account methods stay forbidden for everyone. The per-account link READ, ROTATE, DELETE and LIST
+ * methods (linkGet, linkRotate, linkDelete, linkList) are not covered by this rule.
+ */
+export const LINK_CREATE_ALLOWED_FILES: readonly string[] = [];
+
+/**
+ * Any reference to a link-creating or retired linked-account storage method outside the allowed files: a call
+ * (`state.linkPut(…)`, `state?.linkPut?.(…)`, `.call`/`.bind`), a bracket or quoted-name use (`state['linkPut']`,
+ * `stateCall(stub, 'linkPut', …)`), a destructuring or alias (`const { linkPut } = state`), a type reference. The text
+ * searched is the code plus string-literal contents with `\u`/`\x` escapes decoded, so `'link\x50ut'` is the name too;
+ * comments are not searched. A name assembled at run time (`'link' + 'Put'`) is not seen: see the report on open evasions.
+ */
+export function scanLinkMethods(file: string, src: string, createAllowed: readonly string[] = LINK_CREATE_ALLOWED_FILES): Violation[] {
+  if (STATE_METHOD_FILES.has(file)) return [];
+  const text = decodeEscapes(stripSource(src).noComments);
+  const names = [...LINK_CREATE_METHODS, ...RETIRED_LINKED_METHODS].filter((n) => !((LINK_CREATE_METHODS as readonly string[]).includes(n) && createAllowed.includes(file)));
+  if (names.length === 0) return [];
+  return matchAll(file, text, new RegExp(`(?<![\\w$])(?:${names.join('|')})(?![\\w$])`, 'g'), 'link-creating or retired linked-account storage method outside the Durable Object module');
+}
+
+describe('no link creation and no retired linked-account methods outside the Durable Object module', () => {
+  it('holds for every file in src/', () => {
+    expect(runRule(FILES, scanLinkMethods)).toEqual([]);
+  });
+
+  it('is not vacuous: the Durable Object module defines every method, the state interface declares every method, and the allow-list is empty', () => {
+    expect(LINK_CREATE_ALLOWED_FILES).toEqual([]);
+    for (const f of STATE_METHOD_FILES) {
+      expect(FILES.has(f), f).toBe(true);
+      const code = stripSource(FILES.get(f)!).code;
+      for (const n of [...LINK_CREATE_METHODS, ...RETIRED_LINKED_METHODS, 'linkGet', 'linkRotate', 'linkDelete', 'linkList']) expect(code, `${f} ${n}`).toMatch(new RegExp(`(?<![\\w$])${n}\\(`));
+    }
+    // The per-account methods the rest of src/ really calls stay allowed.
+    const callers = [...FILES].filter(([f, s]) => !STATE_METHOD_FILES.has(f) && /\.\s*link(?:Get|Rotate|Delete|List)\s*\(/.test(stripSource(s).code)).map(([f]) => f);
+    expect(callers.length).toBeGreaterThan(0);
+  });
+});
+
+describe('the link-method rule itself (precision)', () => {
+  const hits = (src: string, file: string, allowed?: readonly string[]): number => scanLinkMethods(file, src, allowed).length;
+
+  it('flags a call of linkPut or of any retired linked-account method in an auth, gateway, linked or maintenance file', () => {
+    const files = ['src/auth/link-account.ts', 'src/auth/owner.ts', 'src/gateway/oauth/access.ts', 'src/gateway/accounts.ts', 'src/linked/gmail.ts', 'src/maintenance/prune.ts', 'src/mcp/tools/account.ts', 'src/app.ts'];
+    let n = 0;
+    for (const file of files) {
+      for (const name of [...LINK_CREATE_METHODS, ...RETIRED_LINKED_METHODS]) {
+        for (const src of [`await state.${name}(a, b, c);`, `const r = await h.state.${name}('m365');`]) {
+          expect(hits(src, file), `${file}: ${src}`).toBe(1);
+          n++;
+        }
+      }
+    }
+    expect(n).toBe(files.length * 6 * 2);
+  });
+
+  it('flags the other spellings: optional call, brackets, quoted name, stateCall, destructuring, alias, bind, type reference, escapes', () => {
+    for (const src of [
+      'await state?.linkPut?.(a, p, addr, sealed, scopes);', "await state['linkPut'](a, p, addr, s, sc);", 'await state[`linkPut`](a);', 'await state["linkedGet"]("m365");',
+      "await stateCall(state, 'linkPut', a, p, addr, s, sc);", "await stateCall(stub, 'linkedList');", 'const { linkPut } = state; await linkPut(a);', 'const { linkPut: put } = state;',
+      'const put = state.linkPut;', 'const put = state.linkPut.bind(state);', 'await state.linkPut.call(state, a);', 'await Reflect.apply(state.linkedPut, state, args);',
+      "type P = BridgeStateApi['linkPut'];", "type P = Pick<BridgeStateApi, 'linkPut' | 'linkGet'>;", "await state['link\\x50ut'](a);", "await state['linked\\u0047et']('m365');",
+      "await state['linked\\u{47}et']('m365');", 'const calls = [state.linkedRotate, state.linkedDelete];', 'x.linkedPut\n  (a, b);',
+    ]) {
+      expect(hits(src, 'src/auth/link-account.ts'), src).toBeGreaterThan(0);
+    }
+  });
+
+  it('does not flag the definitions, the interface, the per-account read/rotate/delete/list methods, look-alikes, comments or strings that only contain the words', () => {
+    const def = 'async linkPut(account: string): Promise<LinkInfo> { return x; }\nasync linkedGet(p: string) { return y; }\nlinkedPut(p: string): Promise<void>;';
+    expect(hits(def, 'src/state/bridge-state.ts')).toBe(0);
+    expect(hits('linkPut(account: string, provider: LinkProvider): Promise<LinkInfo>;\nlinkedList(): Promise<LinkedAccountInfo[]>;', 'src/core/state.ts')).toBe(0);
+    for (const src of [
+      'const l = await state.linkGet(account); await state.linkRotate(account, id, sealed); await state.linkDelete(account, id); const all = await state.linkList();',
+      "await stateCall(state, 'linkGet', a); await stateCall(state, 'linkRotate', a, id, s); await stateCall(state, 'linkList');", 'const { linkGet, linkList } = state;',
+      'const a = linkPutter(x); const b = x.linkPutAll; const c = relinkPut; const d = linkedGetter; const e = unlinkedPut(1); const f = linked_put;',
+      '// await state.linkPut(a, b); state.linkedGet()\nconst a = 1;', '/* linkedRotate linkedDelete */ const a = 1;',
+      "const msg = 'link put and linked get are gone'; const s = `link${'P'}ut`;", 'const linkedAt = 1; const link = state.link; const linkId = 2;',
+    ]) {
+      expect(hits(src, 'src/auth/link-account.ts'), src).toBe(0);
+    }
+    // The definitions and the interface are exempt ONLY in their own two files.
+    expect(hits(def, 'src/state/other.ts')).toBeGreaterThan(0);
+    expect(hits(def, 'src/auth/owner.ts')).toBeGreaterThan(0);
+  });
+
+  it('LINK_CREATE_ALLOWED_FILES is the one place to allow linkPut: it allows that call in that file only, never a retired method', () => {
+    const allowed = ['src/auth/link-flow.ts'];
+    expect(hits('await state.linkPut(a, p, addr, s, sc);', 'src/auth/link-flow.ts', allowed)).toBe(0);
+    expect(hits('await state.linkPut(a, p, addr, s, sc);', 'src/auth/other.ts', allowed)).toBe(1);
+    expect(hits('await state.linkPut(a, p, addr, s, sc);', 'src/auth/link-flow.ts')).toBe(1);
+    expect(hits('await state.linkedPut(p, addr, s);', 'src/auth/link-flow.ts', allowed)).toBe(1);
+    expect(hits('await state.linkedGet(p); await state.linkedList();', 'src/auth/link-flow.ts', allowed)).toBe(2);
+  });
+});
 
 describe('no work the Workers runtime rejects at module load (module-scope rule)', () => {
   it('holds for every file in src/', () => {
@@ -680,20 +864,6 @@ describe('the module-scope rule itself (precision)', () => {
 
 const CANONICAL_TEST_MODE = /function\s+isTestMode\s*\(\s*\)\s*:\s*boolean\s*\{\s*return\s+\(\s*import\.meta\s+as\s+\{\s*env\?\s*:\s*\{\s*MODE\?\s*:\s*string\s*\}\s*\}\s*\)\s*\.\s*env\?\.\s*MODE\s*===\s*'test'\s*;?\s*\}/g;
 
-/** Index of the bracket matching the one at `open` in `code` (literals already blanked), or -1. */
-function matchingBracket(code: string, open: number): number {
-  const pairs: Record<string, string> = { '(': ')', '{': '}', '[': ']' };
-  const close = pairs[code[open]!];
-  if (close === undefined) return -1;
-  let depth = 0;
-  for (let i = open; i < code.length; i++) {
-    const c = code[i]!;
-    if (c === code[open]) depth++;
-    else if (c === close && --depth === 0) return i;
-  }
-  return -1;
-}
-
 /** The test hooks of a module: name, and the [start, end) range of the code that implements it. */
 export function testHooksOf(code: string): { name: string; at: number; body: [number, number] | null }[] {
   const hooks: { name: string; at: number; body: [number, number] | null }[] = [];
@@ -755,9 +925,7 @@ export function scanTestSeams(file: string, src: string): Violation[] {
 
 describe('test seams stay inert in a deployed Worker (test-seam rule)', () => {
   it('holds for every file in src/', () => {
-    const all: Violation[] = [];
-    for (const [file, src] of FILES) all.push(...scanTestSeams(file, src));
-    expect(all.map((x) => `${x.file}:${x.line} ${x.rule}`)).toEqual([]);
+    expect(runRule(FILES, scanTestSeams)).toEqual([]);
   });
 
   it('is not vacuous: it finds every known hook and the Durable Object time seam', () => {
@@ -765,8 +933,9 @@ describe('test seams stay inert in a deployed Worker (test-seam rule)', () => {
     for (const [file, src] of FILES) for (const h of testHooksOf(stripSource(src).code)) found.push(`${file} ${h.name}`);
     expect(found.sort()).toEqual([
       'src/app.ts __setFrontFactoryForTest', 'src/app.ts __setServicesFactoryForTest',
-      'src/calendar/rrule-safety.ts __clearRuleCacheForTest', 'src/calendar/service.ts __setIcsMutatorForTest',
+      'src/calendar/service.ts __setIcsMutatorForTest',
       'src/config/load.ts __setGatewayConfigForTest',
+      'src/protocols/ical/rrule-safety.ts __clearRuleCacheForTest',
       'src/services/registry.ts __setServicesOverride',
     ]);
     const ds = stripSource(FILES.get('src/state/bridge-state.ts')!).code;

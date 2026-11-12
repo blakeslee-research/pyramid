@@ -10,13 +10,13 @@ import type {
   AttachmentContent, EmailAddress, MailEnvelope, MailFolder, MailFlags, MailMessage, MailSearchQuery, Page, ReadMailService,
 } from '../core/services';
 import type { MailboxRole } from '../core/config';
-import { HEADER_VALUE_MAX, sanitizeHeaderValue } from '../mail/mime/headers';
-import { extractAttachment, isFullParse, parseMessage } from '../mail/mime/parse';
-import { openLinkedApi, parseJsonObject, type LinkedApi } from './access';
+import { HEADER_VALUE_MAX, sanitizeHeaderValue } from '../protocols/mime/headers';
+import { extractAttachment, isFullParse, parseMessage } from '../protocols/mime/parse';
+import { linkedAccountFor, openVault, parseJsonObject, type LinkedApi } from '../gateway/oauth/access';
 import {
   capAddresses, errName, intArg, LIST_ADDRESSES_MAX, maxCharsArg, messageFromParsed, plainSnippet, searchArgs, searchHashInput,
   structuredAddress, synthesizeAndParse, type SearchArgs,
-} from './common';
+} from '../protocols/mailrest/common';
 
 /** Graph's well-known folder names for the bridge's roles. */
 export const GRAPH_ROLE_FOLDERS: Readonly<Record<MailboxRole, string>> = Object.freeze({
@@ -120,7 +120,7 @@ export function createGraphMailService(deps: AppDeps, sctx: ServiceContext): Rea
   async function guarded<T>(op: string, fn: (api: LinkedApi) => Promise<T>): Promise<T> {
     if (cfg.effective['m365.mail.read'] !== true) throw new BridgeError('disabled');
     try {
-      return await fn(await openLinkedApi(deps, sctx, 'm365'));
+      return await fn(await openVault(deps, sctx, linkedAccountFor(cfg, 'm365')));
     } catch (e) {
       if (e instanceof BridgeError) throw e;
       log.error('internal_error', { cid, reason: op, errName: errName(e) });

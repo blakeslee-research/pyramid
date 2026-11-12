@@ -198,7 +198,7 @@ beforeAll(() => {
 * **Faults / custom sockets.** `createIntegrationContext({ connect })` replaces the socket layer (wrap `createNodeConnect(...)` from
   `./node-transport`); `{ fetch }` replaces the HTTP layer.
 * **Production code is untouched.** Nothing under `src/` imports from `test/`; no production path calls `createEgress(` with a third
-  argument (the source-scan rule). The Node `Egress` is an independent implementation of the `Egress` interface, which `src/dav/**` and the mail
+  argument (the source-scan rule). The Node `Egress` is an independent implementation of the `Egress` interface, which `src/protocols/dav/**` and the mail
   clients import only as a type.
 
 ## Behavioural differences from iCloud that tests should keep in mind

@@ -3,40 +3,43 @@ import { describe, expect, it } from 'vitest';
 import { FAMILIES, isLinkable, parseConfig } from '../../../src/core/config';
 import { ID_PATTERNS, cursorKindOf, decodeCursor, decodeGmailMessageId, decodeM365MessageId, encodeCursor, encodeGmailMessageId, encodeM365MessageId, messageAccount } from '../../../src/core/ids';
 import { BridgeError } from '../../../src/core/errors';
-import { linkMac, openToken, sealToken } from '../../../src/linked/seal';
-import { checkScopes, authorizeUrl } from '../../../src/linked/oauth';
+import { linkMac, openToken, sealToken, type SealBinding } from '../../../src/gateway/oauth/seal';
+import { checkScopes, authorizeUrl } from '../../../src/gateway/oauth/providers';
 import { GMAIL_ADDRESS, GMAIL_CLIENT, LINK_KEY, LINKED_ENV, M365_ADDRESS, M365_CLIENT, M365_TENANT } from '../../fakes/fake-linked';
 import { testConfig, testEnv } from '../../fakes/test-deps';
+
+const M: SealBinding = { account: 'm365', provider: 'microsoft', address: M365_ADDRESS };
+const G: SealBinding = { account: 'gmail', provider: 'google', address: GMAIL_ADDRESS };
 
 describe('sealToken / openToken', () => {
   const env = testEnv({ ...LINKED_ENV });
 
   it('round-trips, and the sealed form reveals nothing of the token', async () => {
     const token = '0.AXoA-refresh-token-value_with.chars~';
-    const sealed = await sealToken(env, 'm365', M365_ADDRESS, token);
+    const sealed = await sealToken(env, M, token);
     expect(sealed).toMatch(/^s1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{24,}$/);
     expect(sealed).not.toContain('refresh');
-    expect(await openToken(env, 'm365', M365_ADDRESS, sealed)).toBe(token);
+    expect(await openToken(env, M, sealed)).toBe(token);
     // A fresh IV every time.
-    expect(await sealToken(env, 'm365', M365_ADDRESS, token)).not.toBe(sealed);
+    expect(await sealToken(env, M, token)).not.toBe(sealed);
   });
 
-  it('opens only for the provider and address it was sealed for, and only under the same key', async () => {
-    const sealed = await sealToken(env, 'gmail', GMAIL_ADDRESS, 'gmail-refresh-token');
-    expect(await openToken(env, 'm365', GMAIL_ADDRESS, sealed)).toBeNull();
-    expect(await openToken(env, 'gmail', 'other@corp.example', sealed)).toBeNull();
-    expect(await openToken(testEnv({ ...LINKED_ENV, LINKED_TOKEN_KEY: `${LINK_KEY}-rotated` }), 'gmail', GMAIL_ADDRESS, sealed)).toBeNull();
-    expect(await openToken(testEnv({ ...LINKED_ENV, LINKED_TOKEN_KEY: undefined }), 'gmail', GMAIL_ADDRESS, sealed)).toBeNull();
+  it('opens only for the binding (account, provider, address) it was sealed for, and only under the same key', async () => {
+    const sealed = await sealToken(env, G, 'gmail-refresh-token');
+    expect(await openToken(env, { ...G, provider: 'microsoft' }, sealed)).toBeNull();
+    expect(await openToken(env, { ...G, address: 'other@corp.example' }, sealed)).toBeNull();
+    expect(await openToken(testEnv({ ...LINKED_ENV, LINKED_TOKEN_KEY: `${LINK_KEY}-rotated` }), G, sealed)).toBeNull();
+    expect(await openToken(testEnv({ ...LINKED_ENV, LINKED_TOKEN_KEY: undefined }), G, sealed)).toBeNull();
     const parts = sealed.split('.');
     const flipped = `${parts[0]}.${parts[1]}.${parts[2]!.slice(0, -2)}${parts[2]!.endsWith('AA') ? 'BA' : 'AA'}`;
-    expect(await openToken(env, 'gmail', GMAIL_ADDRESS, flipped)).toBeNull();
-    expect(await openToken(env, 'gmail', GMAIL_ADDRESS, 'garbage')).toBeNull();
+    expect(await openToken(env, G, flipped)).toBeNull();
+    expect(await openToken(env, G, 'garbage')).toBeNull();
   });
 
   it('refuses to seal without a strong key, or a token that is not a printable string', async () => {
-    await expect(sealToken(testEnv({ ...LINKED_ENV, LINKED_TOKEN_KEY: 'short' }), 'm365', M365_ADDRESS, 'refresh-1234')).rejects.toThrow();
-    await expect(sealToken(env, 'm365', M365_ADDRESS, 'has space in it')).rejects.toThrow();
-    await expect(sealToken(env, 'm365', M365_ADDRESS, '')).rejects.toThrow();
+    await expect(sealToken(testEnv({ ...LINKED_ENV, LINKED_TOKEN_KEY: 'short' }), M, 'refresh-1234')).rejects.toThrow();
+    await expect(sealToken(env, M, 'has space in it')).rejects.toThrow();
+    await expect(sealToken(env, M, '')).rejects.toThrow();
   });
 
   it('linkMac is deterministic per key and null without a key', async () => {

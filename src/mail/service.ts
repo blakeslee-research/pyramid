@@ -41,10 +41,10 @@ import type {
   MailService, MailUpdateRequest, MailUpdateResult, Page, SendResult,
 } from '../core/services';
 import type { QuotaResult } from '../core/state';
-import { internalDateToIso, toMailFlags, type AppendFlag, type AppendResult, type MessageSummary, type SearchCriteria, type SelectedMailbox, type StoreFlag } from './imap/client';
-import { isSelectable, roleOf, sameFolder } from './imap/folders';
-import { composeMessage, originalFromParsed, type ComposeResult, type OriginalMessage } from './mime/compose';
-import { extractAttachment, isFullParse, parseHeaderFields, parseMessage, snippetFromPartial } from './mime/parse';
+import { internalDateToIso, toMailFlags, type AppendFlag, type AppendResult, type MessageSummary, type SearchCriteria, type SelectedMailbox, type StoreFlag } from '../protocols/imap/client';
+import { isSelectable, roleOf, sameFolder } from '../protocols/imap/folders';
+import { composeMessage, originalFromParsed, type ComposeResult, type OriginalMessage } from '../protocols/mime/compose';
+import { extractAttachment, isFullParse, parseHeaderFields, parseMessage, snippetFromPartial } from '../protocols/mime/parse';
 import { submitSmtp, withImapSession, type ImapSession } from './session';
 
 /** Addresses returned per field: search listings and mail_get (bounded so one hostile message cannot blow the cap). */

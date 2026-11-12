@@ -6,7 +6,9 @@
   // nodejs_compat is default-on from 2026-08-04; listed explicitly anyway.
   // global_fetch_strictly_public is required by the OAuth provider for CIMD.
   // nodejs_compat_do_not_populate_process_env keeps vars and secrets out of process.env (SEC-99).
-  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public", "nodejs_compat_do_not_populate_process_env"],
+  // disallow_importable_env stops Worker code importing `env` from cloudflare:workers (SEC-99). The vitest pools cannot run
+  // under it, so they use a derived copy without it (test/tools/wrangler-test-config.ts); every other tool reads this file.
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public", "nodejs_compat_do_not_populate_process_env", "disallow_importable_env"],
   "workers_dev": false,
   "preview_urls": false,
   // Every "REPLACE_ME" below must be replaced before deploying. Unreplaced, each one fails closed: the route and the KV
