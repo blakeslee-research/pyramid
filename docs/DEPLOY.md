@@ -317,6 +317,23 @@ pnpm exec wrangler deploy
 
 (`pnpm run deploy` does the same.) On the first deploy Wrangler creates the Durable Object (migration `v1`) and attaches the custom domain, creating its DNS record and certificate in your zone. If the deploy complains about the hostname, check that the zone is on Cloudflare in the same account and that no conflicting DNS record already exists for that exact hostname.
 
+### Checked deploy (`pnpm run deploy:checked`)
+
+Instead of typing the sequence of checks and the deploy by hand, run it from a checkout of the branch with everything committed:
+
+```bash
+pnpm run deploy:checked                 # checks, live state, confirmation, deploy, verification list
+pnpm run deploy:checked --checks-only   # the checks only; nothing is deployed and Cloudflare is not contacted
+```
+
+It refuses to start if the working tree is not clean. It then runs, stopping at the first failure: `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm test`, `pnpm test:e2e`, `pnpm check:config`, `pnpm run test:boot`, `pnpm test:rehearsal` and `wrangler deploy --dry-run`. `pnpm test` is accepted with exactly two failures, the placeholder checks in `test/security/config.test.ts` that fail because `wrangler.jsonc` holds your real values; any other failing test, failing file or incomplete run stops it. It then shows `wrangler deployments status` and `list`, takes the live version id (the rollback target) from wrangler's JSON output (if it cannot read it with confidence it prints the raw output and asks you to type the id, never guessing), records the UTC time, lists what only you can do before deploying, and asks you to type `deploy`. Then it runs `wrangler deploy --durable-objects-code-update-mode immediate`, shows the status again and prints the verification steps and the exact rollback command with the recorded version id filled in.
+
+Flags (after the script name): `--checks-only`; `--yes` (skip typing `deploy`; without it, standard input must be a terminal); `--skip-boot`; `--skip-rehearsal`; `--help`. Skipping a check is printed in the summary.
+
+The log (command output included) is written to `.wrangler/deploy-logs/deploy-checked-<UTC time>.log`, which git ignores. It contains no secrets.
+
+The script never rolls back by itself. A rollback stays your decision and **one step only**, as described below. It does not replace the human checks after a deploy: sign in with a passkey first, then the storage-schema line, the account information, a mail search, a test draft and the logs. If the deploy command fails, the script says the deploy may have happened: check `wrangler deployments status` and sign in before doing anything else.
+
 ### Rolling back
 
 Before every deploy after the first, note the version that is live now:
