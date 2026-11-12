@@ -1,6 +1,6 @@
 // account_info (DESIGN §7 tool 1). Always listed; makes no iCloud calls (Durable Object reads only).
 import type { McpServer } from '@modelcontextprotocol/server';
-import { FAMILIES, LINKED_FAMILY, LINKED_PROVIDERS, type Config, type Family, type LinkedProvider } from '../../core/config';
+import { FAMILIES, LINKED_FAMILY, LINKED_PROVIDERS, type Config, type Family } from '../../core/config';
 import type { DailyQuotaKey } from '../../core/state';
 import { EmptyInput } from '../schemas';
 import { READ_ONLY, registerBridgeTool, type ToolDeps } from '../server';
@@ -66,11 +66,12 @@ async function accountInfo(t: ToolDeps): Promise<unknown> {
   for (const f of FAMILIES) capabilities[f] = cfg.effective[f] === true;
 
   // The mail accounts the mail read tools can reach (§14). Linked accounts: whether the owner has linked them (a DO
-  // read; null when it failed). Nothing here contacts a provider.
-  let links: { provider: LinkedProvider; linkedAt: number }[] | null = null;
+  // read of the per-account `links` table, where the account id of kind p is p; null when it failed). Nothing here
+  // contacts a provider.
+  let links: { account: string; linkedAt: number }[] | null = null;
   if (LINKED_PROVIDERS.some((p) => cfg.effective[LINKED_FAMILY[p]])) {
     try {
-      links = await state.linkedList();
+      links = await state.linkList();
     } catch (e) {
       log.warn('audit', { cid, tool: 'account_info', reason: 'linked_list', errName: e instanceof Error ? e.constructor.name : typeof e });
     }
@@ -81,7 +82,7 @@ async function accountInfo(t: ToolDeps): Promise<unknown> {
   }
   for (const p of LINKED_PROVIDERS) {
     if (!cfg.effective[LINKED_FAMILY[p]]) continue;
-    const link = links?.find((l) => l.provider === p);
+    const link = links?.find((l) => l.account === p);
     mailAccounts.push({
       account: p, address: cfg.linked[p]?.address ?? null, access: 'read-only',
       linked: links === null ? null : link !== undefined,

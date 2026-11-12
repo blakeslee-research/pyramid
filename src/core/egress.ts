@@ -6,6 +6,7 @@ import type { Config } from './config';
 import type { Env } from './env';
 import { BridgeError } from './errors';
 import { withRetry } from './retry';
+import { basicAuthorization, oauthClientSecret } from './secrets';
 import type { ByteTransport } from './transport';
 
 export type TcpService = 'imap' | 'smtp';
@@ -129,13 +130,6 @@ function validateDavUrl(raw: string): URL | null {
   if (!DAV_HOST_RE.test(u.hostname)) return null;
   u.hash = '';
   return u;
-}
-
-function basicAuth(user: string, password: string): string {
-  const bytes = new TextEncoder().encode(`${user}:${password}`);
-  let bin = '';
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return `Basic ${btoa(bin)}`;
 }
 
 async function readBodyCapped(res: Response, maxBytes: number): Promise<string> {
@@ -264,9 +258,10 @@ function buildEgress(env: Env, cfg: Config, impl?: EgressImpl): Egress {
       }
     }
     // 2. Only after validation: credentials and the fixed User-Agent.
-    const password = env.APPLE_APP_PASSWORD;
-    if (cfg.dav === null || typeof password !== 'string' || password.length === 0) throw new BridgeError('disabled');
-    headers.set('Authorization', basicAuth(cfg.dav.user, password));
+    if (cfg.dav === null) throw new BridgeError('disabled');
+    const authorization = basicAuthorization(env, cfg.dav.user, 'APPLE_APP_PASSWORD');
+    if (authorization === null) throw new BridgeError('disabled');
+    headers.set('Authorization', authorization);
     headers.set('User-Agent', USER_AGENT);
 
     const controller = new AbortController();
@@ -319,13 +314,13 @@ function buildEgress(env: Env, cfg: Config, impl?: EgressImpl): Egress {
   function linkedClient(target: 'm365-token' | 'google-token'): { clientId: string; secret: string; path: string } {
     if (target === 'm365-token') {
       const a = cfg.linked.m365;
-      const secret = env.M365_CLIENT_SECRET;
-      if (a === null || typeof secret !== 'string' || secret.length === 0) throw new BridgeError('disabled');
+      const secret = oauthClientSecret(env, 'M365_CLIENT_SECRET');
+      if (a === null || secret === null) throw new BridgeError('disabled');
       return { clientId: a.clientId, secret, path: `/${a.tenant}/oauth2/v2.0/token` };
     }
     const a = cfg.linked.gmail;
-    const secret = env.GMAIL_CLIENT_SECRET;
-    if (a === null || typeof secret !== 'string' || secret.length === 0) throw new BridgeError('disabled');
+    const secret = oauthClientSecret(env, 'GMAIL_CLIENT_SECRET');
+    if (a === null || secret === null) throw new BridgeError('disabled');
     return { clientId: a.clientId, secret, path: '/token' };
   }
 

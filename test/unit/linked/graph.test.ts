@@ -7,7 +7,7 @@ import { decodeCursor, encodeM365MessageId } from '../../../src/core/ids';
 import { LIMITS } from '../../../src/core/limits';
 import { forgetLinkedAccessTokens } from '../../../src/linked/access';
 import { createGraphMailService } from '../../../src/linked/graph';
-import { openToken } from '../../../src/linked/seal';
+import { openToken } from '../../../src/gateway/oauth/seal';
 import { FakeLinked, json, LINKED_ENV, linkDirect, M365_ADDRESS, M365_SECRET, rawMessage } from '../../fakes/fake-linked';
 import { createTestDeps, type TestDeps } from '../../fakes/test-deps';
 
@@ -87,13 +87,13 @@ describe('access to the linked account', () => {
     const { svc, t, fake } = setup();
     withMailbox(fake);
     await linkDirect(t.env, t.state, fake, 'm365');
-    const before = await t.state.linkedGet('m365');
+    const before = await t.state.linkGet('m365');
     await svc.listFolders();
     expect(fake.tokens.m365.refreshes).toBe(1);
-    const after = await t.state.linkedGet('m365');
+    const after = await t.state.linkGet('m365');
     expect(after?.linkId).toBe(before?.linkId);
     expect(after?.sealed).not.toBe(before?.sealed);
-    expect(await openToken(t.env, 'm365', M365_ADDRESS, after!.sealed)).toBe(fake.tokens.m365.refresh);
+    expect(await openToken(t.env, { account: 'm365', provider: 'microsoft', address: M365_ADDRESS }, after!.sealed)).toBe(fake.tokens.m365.refresh);
     await createGraphMailService(t.deps, t.sctx).listFolders();
     expect(fake.tokens.m365.refreshes).toBe(1);   // cached
   });
@@ -124,7 +124,7 @@ describe('access to the linked account', () => {
     withMailbox(fake);
     await linkDirect(t.env, t.state, fake, 'm365');
     await svc.listFolders();
-    await t.state.linkedDelete('m365');
+    await t.state.linkDelete('m365');
     expect((await failure(svc.listFolders())).detail.reason).toBe('account_not_linked');
   });
 

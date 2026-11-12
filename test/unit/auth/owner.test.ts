@@ -378,6 +378,39 @@ describe('each owner action', () => {
     expect(await ownerHtml(b)).toContain('OPEN');
     await ownerAction(b, 'circuit-reset');
     expect(h.state.circuit.open).toBe(false);
+    // Through the per-account method (which delegates to today's breaker for icloud), never the old one.
+    expect(h.state.calls.filter((c) => c.method === 'resetCircuitFor').map((c) => c.args)).toEqual([['icloud']]);
+    expect(h.state.callCount('resetCircuit')).toBe(0);
+  });
+  it('the iCloud health line: no data yet, then the last successful sign-in and the last error from healthFor', async () => {
+    const { h, b } = await enrolled();
+    let html = await ownerHtml(b);
+    expect(html).toContain('<dt>iCloud sign-in health</dt><dd data-health="icloud">no data yet</dd>');
+    expect(h.state.calls.filter((c) => c.method === 'healthFor').map((c) => c.args)).toEqual([[['icloud']]]);
+    await h.state.noteAuthFor('icloud', 'ok', 'fp');
+    const okAt = h.clock.now();
+    html = await ownerHtml(b);
+    expect(html).toContain(`last successful sign-in ${new Date(okAt).toISOString().slice(0, 19).replace('T', ' ')} UTC`);
+    expect(html).not.toContain('last error');
+    h.clock.advance(60_000);
+    await h.state.noteAuthFor('icloud', 'failed', 'fp');
+    html = await ownerHtml(b);
+    expect(html).toContain('last error <code>upstream_auth_failed</code> at ');
+    expect(html).toContain('(since the last success)');
+  });
+  it('a healthFor failure shows "unavailable" and the page still renders', async () => {
+    const { h, b } = await enrolled();
+    h.state.failNext('healthFor');
+    expect(await ownerHtml(b)).toContain('Health is unavailable right now.');
+  });
+  it('the linked-accounts area reads linkList (never the legacy list) and shows the interim note', async () => {
+    const { h, b } = await enrolled();
+    const html = await ownerHtml(b);
+    expect(html).toContain('Linking returns in a later update.');
+    expect(html).toContain('No work account is configured.');
+    expect(html).not.toContain('/owner/link/start');
+    expect(h.state.callCount('linkList')).toBe(1);
+    expect(h.state.callCount('linkedList')).toBe(0);
   });
   it('connect-arm arms for exactly 10 minutes; connect-disarm clears it', async () => {
     const { h, b } = await enrolled();

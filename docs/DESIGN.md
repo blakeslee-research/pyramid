@@ -1135,10 +1135,10 @@ Test paths are relative to `test/`.
 | SEC-65 | DO storage is bounded: `recordAudit` keeps at most `LIMITS.auditMaxRows` (100,000) rows, dropping the oldest in the same transaction; `putBackup` refuses (rolled back, no id) when the stored bodies plus the new one would exceed `LIMITS.backupMaxTotalBytes` (10⁹ UTF-8 bytes), so the write that needs it fails closed (`internal{reason:'backup_failed'}`). With no daily caps, these two bounds (plus iCloud's own limits) are the only limits on how much can be written and deleted in a day; a flood of actions can push older audit rows out. `/owner` shows `storageStats()` against both bounds, highlighted at ≥ 90 %. | A, C, K | `unit/state/audit.test.ts`, `unit/state/backup.test.ts`, `unit/auth/pages.test.ts`, `unit/auth/owner.test.ts` |
 | SEC-66 | Nothing test-only runs in a deployment, and nothing at module load is refused by the runtime: every exported function-valued or mutable `__` hook (and the DO's replaceable clock) is inert unless `isTestMode()` (the canonical `import.meta.env?.MODE === 'test'` check, defined in the module that uses it); no module calls random, crypto, timers or clocks at load time; the Worker boots under `wrangler dev`. | S, A, T | `security/source-scan.test.ts` (test-seam and module-scope rules), `pnpm run test:boot` (`e2e/boot-smoke.sh`) |
 | SEC-67 | Work accounts are read-only by construction: `linkedFetch` sends only GET to `graph.microsoft.com` under `/v1.0/me` and to `gmail.googleapis.com` under `/gmail/v1/users/me/`, only POST to the two token endpoints (configured tenant path or `/token`) with an allowlisted grant form, follows no redirect, and refuses dot segments, empty segments and any other host or path before attaching a credential. | S | `unit/linked/egress.test.ts`, `unit/linked/graph.test.ts`, `unit/linked/gmail.test.ts`, `e2e/linked.test.ts` |
-| SEC-68 | Provider client secrets are read only by `core/egress.ts` and attached only to token-endpoint requests; `LINKED_TOKEN_KEY` is read only by `linked/seal.ts`; neither, nor any refresh or access token, appears in a log line, tool result, page or error. | S, A | `unit/linked/egress.test.ts`, `unit/linked/graph.test.ts`, `unit/linked/gmail.test.ts`, `unit/auth/link-account.test.ts`, `e2e/linked.test.ts` |
-| SEC-69 | Refresh tokens are stored only sealed (AES-256-GCM, key by HKDF from `LINKED_TOKEN_KEY`, AAD bound to provider and address); the DO refuses an unsealed value; a token opens only for its provider and address under the same key. | A | `unit/linked/seal-config.test.ts`, `unit/state/linked.test.ts` |
-| SEC-70 | Linking requires the owner session that started it: the callback exchanges nothing; finish checks `Origin`, the session, the state's MAC under that session, its 15-minute expiry and single use, and only then exchanges the code (PKCE S256). | A | `unit/auth/link-account.test.ts` |
-| SEC-71 | A link is stored only when the granted scopes are within the read-only set, a refresh token was issued, and the token's identity equals the configured work address; otherwise nothing is stored. | A | `unit/auth/link-account.test.ts`, `unit/linked/seal-config.test.ts` |
+| SEC-68 | Provider client secrets are attached only by `core/egress.ts` and only to token-endpoint requests; `LINKED_TOKEN_KEY` is read only by the secrets broker (`core/secrets.ts` `linkedTokenKey`), from which `gateway/oauth/seal.ts` obtains it; neither, nor any refresh or access token, appears in a log line, tool result, page or error. | S, A | `unit/linked/egress.test.ts`, `unit/linked/graph.test.ts`, `unit/linked/gmail.test.ts`, `unit/auth/link-account.test.ts`, `e2e/linked.test.ts` |
+| SEC-69 | Refresh tokens are stored only sealed (AES-256-GCM, key by HKDF from `LINKED_TOKEN_KEY`, AAD `link2:<account>:<provider>:<address>`, bound to account, provider and address); the DO refuses an unsealed value; a token opens only for its account, provider and address under the same key. | A | `unit/linked/seal-config.test.ts`, `unit/state/linked.test.ts` |
+| SEC-70 | Linking requires the owner session that started it: the callback exchanges nothing; finish checks `Origin`, the session, the state's MAC under that session, its 15-minute expiry and single use, and only then exchanges the code (PKCE S256). While linking is paused (§14.3) the routes still require the session and `Origin` and exchange nothing. | A | `unit/auth/link-account.test.ts` (the paused flow; the checks of the full flow are tested when linking returns) |
+| SEC-71 | A link is stored only when the granted scopes are within the read-only set, a refresh token was issued, and the token's identity equals the configured work address; otherwise nothing is stored. While linking is paused (§14.3) nothing is stored at all. | A | `unit/auth/link-account.test.ts` (the paused flow), `unit/linked/seal-config.test.ts` (the scope check) |
 | SEC-72 | Unlinking, re-linking and configuration changes take effect on the next call: each call reads the link from the DO; a cached access token is used only for the same `linkId`; rotation never resurrects or overwrites a newer link; an address mismatch or an unopenable token needs a re-link. | A, M | `unit/linked/graph.test.ts`, `unit/state/linked.test.ts` |
 | SEC-73 | Linked-account content gets exactly the iCloud hygiene: raw messages go through `parseMessage`/`extractAttachment`; large messages are rebuilt from allowlisted headers and one body part through the same parser; listings use `parseHeaderFields` on single-line header values; every result is in the untrusted envelope. | M, T | `unit/linked/graph.test.ts`, `unit/linked/gmail.test.ts`, `e2e/linked.test.ts` |
 | SEC-74 | The account a call reaches is decided by the validated `account`, id or cursor, and its family is re-checked per call (`disabled` before any service call); the write tools accept iCloud ids only. | T | `unit/mcp/tools-linked.test.ts` |
@@ -1681,7 +1681,7 @@ out of scope. One account per provider.
 | `M365_MAIL_ADDRESS`, `M365_TENANT_ID`, `M365_CLIENT_ID` | The work address the link must belong to; the Entra tenant (GUID or verified domain; `common`, `organizations` and `consumers` are refused, so only an account of that tenant can be linked); the app registration's client id (GUID). |
 | `GMAIL_ADDRESS`, `GMAIL_CLIENT_ID` | The work address; the Google OAuth client id (type "Web application"). |
 | secrets `M365_CLIENT_SECRET`, `GMAIL_CLIENT_SECRET` | The providers' client secrets; read only by `core/egress.ts`, which attaches them to token requests itself. |
-| secret `LINKED_TOKEN_KEY` | ≥ 32 random characters (the `SETUP_TOKEN` strength rule). HKDF-SHA-256 derives from it the AES-256-GCM key that seals stored refresh tokens and the HMAC key of the linking state. Read only by `linked/seal.ts`. |
+| secret `LINKED_TOKEN_KEY` | ≥ 32 random characters (the `SETUP_TOKEN` strength rule). HKDF-SHA-256 derives from it the AES-256-GCM key that seals stored refresh tokens and the HMAC key of the linking state. Read only by the secrets broker (`core/secrets.ts`), for `gateway/oauth/seal.ts` (P4b). |
 
 A provider is *configured* once any of its variables is set (or its switch is on); then all must be valid, else it is
 `null` with `<p>_config_invalid`. It is *linkable* when configured, its client secret is set and `LINKED_TOKEN_KEY` is
@@ -1702,6 +1702,16 @@ Four hard-coded hosts: `graph.microsoft.com`, `gmail.googleapis.com` (the APIs),
 - Redirects are never followed (any 3xx → `upstream_unavailable{redirect_rejected}`); bodies are bounded.
 
 ### 14.3 Linking and token storage
+> **Since P4b (the gateway token vault).** Linking is **switched off** until a later update: `/owner/link/start`,
+> `/callback` and `/finish` answer 409 "Linking a work account returns in a later update" (start and finish still
+> require the owner session, finish also our `Origin`), and no code path writes a link except the vault's rotation of
+> an existing one. Links live in schema v4's per-account `links` table (account id = `m365` / `gmail`, provider
+> `microsoft` / `google`, address, sealed token, `linkId`, scopes); the legacy `linked_accounts` table is never read,
+> so an account with only a legacy row reads as not linked. Sealing moved to `gateway/oauth/seal.ts`: salt, HKDF info
+> `<purpose>-v1`, purposes and the `s1.` form are unchanged, the key comes from the secrets broker
+> (`core/secrets.ts` `linkedTokenKey`), and the AAD is now `link2:<account>:<provider>:<address>` (SEC-93). The
+> description below is the flow as it will return.
+
 Linking is an owner action (passkey session) with OAuth 2.0 authorization code + PKCE S256 (`auth/link-account.ts`):
 1. `GET /owner/link/start?provider=…` (session required) → 303 to the provider's authorize endpoint with
    `redirect_uri=https://<host>/owner/link/callback`, the read-only scopes (`offline_access Mail.Read User.Read`;
@@ -1717,14 +1727,19 @@ Linking is an owner action (passkey session) with OAuth 2.0 authorization code +
    subset of the read-only set (`Mail.Read`, `User.Read`, OpenID scopes; `gmail.readonly`) — anything more (an app
    registration with `Mail.ReadWrite` or `Mail.Send`, say) is refused and nothing is stored; a refresh token must be
    present; the token's identity (`/me` mail or UPN; Gmail profile address) must equal the configured address. The
-   refresh token is sealed (AES-GCM, AAD `linked:<p>:<address>`) and stored with `linkedPut`, which issues a random
-   `linkId`.
+   refresh token is sealed (AES-GCM, AAD `link2:<account>:<provider>:<address>`) and stored with `linkPut`, which issues
+   a random `linkId`.
 
-The Durable Object (schema v3) holds one row per provider: address, sealed token, `linkId`, timestamps.
-`linkedRotate(p, linkId, sealed)` replaces the sealed token only while that link is current, so a refresh racing an
-unlink or re-link can neither resurrect nor overwrite it. Unlinking (`linked-unlink` owner action) deletes the row.
+The Durable Object (schema v4) holds one row per account in `links`: provider, address, sealed token, `linkId`, scopes,
+timestamps. `linkRotate(account, linkId, sealed)` replaces the sealed token only while that link is current, so a
+refresh racing an unlink or re-link can neither resurrect nor overwrite it. Unlinking (`linked-unlink` owner action)
+deletes the row (`linkDelete`).
 
-### 14.4 Access per call (`linked/access.ts`)
+### 14.4 Access per call (`gateway/oauth/access.ts`; `linked/access.ts` is a thin wrapper until P4c)
+Since P4b the vault reads the account's row with `linkGet(account)` and, before the stored token is touched, requires
+the expected provider, the configured address, and scopes within today's read-only allowlist (otherwise
+`disabled{relink_required}`); access tokens are cached by account and `linkId`, and a rotated refresh token is stored
+with `linkRotate(account, linkId, sealed)` (compare-and-swap). Requests and their order are otherwise as below.
 Every call first reads the link from the DO (not linked → `disabled{account_not_linked}` with a hint; linked to another
 address than the configured one, or not openable with the current key → `disabled{relink_required}`), so an unlink
 takes effect on the next call. Access tokens live only in isolate memory, keyed by `linkId`; a refresh opens the sealed

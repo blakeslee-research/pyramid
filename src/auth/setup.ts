@@ -14,6 +14,7 @@ import type { AppDeps, RequestScope } from '../core/context';
 import { SETUP_TOKEN_MIN_LENGTH, setupTokenStrength } from '../core/config';
 import { randomToken, sha256Hex, timingSafeEqualStr } from '../core/crypto';
 import type { Env } from '../core/env';
+import { setupToken } from '../core/secrets';
 import { htmlResponse, jsonResponse, newNonce } from '../core/http';
 import { errName, jsonPostGate, methodNotAllowed, notFound, readJsonObject } from './edge';
 import { ipKey } from './ip';
@@ -44,7 +45,7 @@ type SetupState =
  * the configured token, so a new token (the owner's recovery move) starts with a fresh budget.
  */
 async function setupState(deps: AppDeps): Promise<SetupState> {
-  const token = deps.env.SETUP_TOKEN;
+  const token = setupToken(deps.env);
   const enrollment = await deps.state.getEnrollment();
   const strength = setupTokenStrength(token);
   const hash = await sha256Hex(typeof token === 'string' ? token : '');

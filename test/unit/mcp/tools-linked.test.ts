@@ -108,7 +108,7 @@ describe('routing', () => {
 describe('account_info', () => {
   it('lists the mail accounts with their access and link status (a state read only)', async () => {
     const h = harness({ env: { ...LINKED_ENV } });
-    await h.state.linkedPut('m365', M365_ADDRESS, `s1.${'A'.repeat(16)}.${'B'.repeat(40)}`);
+    await h.state.linkPut('m365', 'microsoft', M365_ADDRESS, `s1.${'A'.repeat(16)}.${'B'.repeat(40)}`, ['mail.read']);
     const result = JSON.parse(textOf(await callTool(h, 'account_info', {}))).result;
     expect(result.mailAccounts).toEqual([
       { account: 'icloud', address: 'owner@icloud.com', access: 'read-write' },

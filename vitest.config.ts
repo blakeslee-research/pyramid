@@ -1,9 +1,10 @@
 // Unit + security tests in workerd (DESIGN §10.1). `pnpm test`.
 import { defineConfig } from 'vitest/config';
 import { cloudflareTest } from '@cloudflare/vitest-plugin';
+import { derivedWranglerConfig } from './test/tools/wrangler-test-config';
 
 export default defineConfig({
-  plugins: [cloudflareTest({ wrangler: { configPath: './wrangler.jsonc' }, miniflare: { bindings: {
+  plugins: [cloudflareTest({ wrangler: { configPath: derivedWranglerConfig() }, miniflare: { bindings: {
     PUBLIC_HOSTNAME: 'bridge.test', MAIL_ADDRESS: 'owner@icloud.com', DAV_USERNAME: 'owner@example.com',
     APPLE_APP_PASSWORD: 'canary-pw-7Q2xZ-do-not-log', OUTBOUND_ALLOWLIST: 'owner@icloud.com,friend@example.org',
     CAP_MAIL_READ: 'true', CAP_MAIL_WRITE: 'true', CAP_MAIL_SEND: 'true', CAP_CALENDAR_READ: 'true',

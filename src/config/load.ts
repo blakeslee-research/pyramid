@@ -12,6 +12,7 @@ import { normalizeAddress } from '../core/address';
 import { CONFIG_VARS, DAILY_CAP_SETTINGS, getConfig, isValidGoogleClientId, isValidM365ClientId, isValidM365Tenant,
   parseHostname, type Config } from '../core/config';
 import type { Env } from '../core/env';
+import { secretPresent } from '../core/secrets';
 import { connectorSpec, OP_CLASSES, type CategoryId, type ConnectorId, type ConnectorSpec,
   type OpClass } from './connectors';
 import shippedConfig from './pyramid.config';
@@ -53,8 +54,7 @@ export const RESERVED_SECRET_NAMES = Object.freeze(['SETUP_TOKEN', 'LINKED_TOKEN
 const RESERVED_NAMES: ReadonlySet<string> = new Set<string>([...RESERVED_BINDING_NAMES, ...CONFIG_VARS, ...RESERVED_SECRET_NAMES]);
 
 function isSecretSet(env: Env, name: string): boolean {
-  const v = (env as unknown as Record<string, unknown>)[name];
-  return typeof v === 'string' && v.length > 0;
+  return secretPresent(env, name);
 }
 
 /**

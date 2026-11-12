@@ -12,7 +12,7 @@ import type {
 import type { MailboxRole } from '../core/config';
 import { HEADER_VALUE_MAX, sanitizeHeaderValue } from '../protocols/mime/headers';
 import { extractAttachment, isFullParse, parseMessage } from '../protocols/mime/parse';
-import { openLinkedApi, parseJsonObject, type LinkedApi } from './access';
+import { linkedAccountFor, openVault, parseJsonObject, type LinkedApi } from '../gateway/oauth/access';
 import {
   capAddresses, errName, intArg, LIST_ADDRESSES_MAX, maxCharsArg, messageFromParsed, plainSnippet, searchArgs, searchHashInput,
   structuredAddress, synthesizeAndParse, type SearchArgs,
@@ -120,7 +120,7 @@ export function createGraphMailService(deps: AppDeps, sctx: ServiceContext): Rea
   async function guarded<T>(op: string, fn: (api: LinkedApi) => Promise<T>): Promise<T> {
     if (cfg.effective['m365.mail.read'] !== true) throw new BridgeError('disabled');
     try {
-      return await fn(await openLinkedApi(deps, sctx, 'm365'));
+      return await fn(await openVault(deps, sctx, linkedAccountFor(cfg, 'm365')));
     } catch (e) {
       if (e instanceof BridgeError) throw e;
       log.error('internal_error', { cid, reason: op, errName: errName(e) });

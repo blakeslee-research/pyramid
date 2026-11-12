@@ -542,7 +542,9 @@ export interface ImapHandle {                          // core-run circuit, logi
 }
 export type ImapSessionHandle = ImapReadSession | ImapWriteSession;
 export interface ImapReadSession {
-  capability(): Promise<readonly string[]>;                                     // uppercase atoms
+  capability(): Promise<readonly string[]>;                                     // uppercase atoms, as cached after login
+  hasCapability(name: string): boolean;                // synchronous check against the same cached capabilities
+  readonly usable: boolean;                            // whether the connection can still carry a command
   folders(o?: { fresh?: boolean }): Promise<readonly ImapFolder[]>;             // LIST, DO-cached 10 min; fresh: re-LIST
   resolveFolder(name: string): Promise<string>;        // an exact, listed, selectable name (re-lists once) or not_found
   status(mailbox: string): Promise<ImapMailboxStatus>;
@@ -575,9 +577,9 @@ export interface ImapSummary {
   readonly header: Uint8Array | null;                  // FROM TO CC SUBJECT DATE MESSAGE-ID CONTENT-TYPE fields
   readonly snippet: Uint8Array | null;
 }
-export interface ImapMoveResult {                      // today's MoveResult, with the Map made plain data
+export interface ImapMoveResult {                      // today's MoveResult, with its Map made plain data
   readonly method: 'move' | 'copy'; readonly uidValidity: number | null;
-  readonly newUids: readonly (readonly [number, number])[];   // [source uid, destination uid]
+  readonly newUids: readonly (readonly [number, number])[];   // [source uid, destination uid] pairs, never a Map, so the result stays serializable
 }
 export interface ImapAppended { readonly uidValidity: number; readonly uid: number }
 
@@ -596,6 +598,14 @@ export interface ConnectorLog { event(code: ConnectorLogCode, f?: SafeLogFields)
 
 The `icloud` account's handles map to today's storage keys (`mail:folders`, `dav:caldav`, `dav:carddav`) through
 `storageKeyFor` (C§11, D§13.5). Handles are frozen closures built per binding (D§6.4).
+
+**What P4b ships of this section.** `src/gateway/contract.ts` carries the C§1 primitives and, from this section, only
+the account-descriptor, IMAP-session and cache types; the route specs, the HTTP handle, inspectors, manifests, the
+connector log and `gateway/kit.ts` (C§11) arrive with the first manifests in the mail category step (D§18). The IMAP
+handle types differ from the listing above in one respect until then: `folders` and `resolveFolder` stay on today's
+session object (`src/mail/session.ts`) and are not part of the P4b handle. The read session's `usable` flag, its
+synchronous `hasCapability` and the plain-data `newUids` pairs are part of the listing above; the P4b handle converts
+the client's `Map` of new uids into the pairs inside the handle.
 
 **What each handle refuses.** A refusal that can only come from a connector bug is `internal` with a closed `reason`
 and is logged with the route name and the rule, never a value. Conformance tests hit every row (C§15).
@@ -1227,7 +1237,8 @@ the owner page. `auth_kind_mismatch` fires when an account's kind differs from i
 ## C§11 Helpers
 
 Connectors may import only `src/gateway/kit.ts` (values) and `src/gateway/contract.ts` (types) from the gateway
-(SEC-75). Everything else here is core.
+(SEC-75). Everything else here is core. `src/gateway/kit.ts` does not exist until the mail category step (P4c); this
+section specifies it ahead of time.
 
 ```ts
 // src/gateway/kit.ts (connector-importable; pure)

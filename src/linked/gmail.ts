@@ -10,7 +10,7 @@ import { decodeCursor, decodeGmailMessageId, encodeCursor, encodeGmailMessageId,
 import { LIMITS } from '../core/limits';
 import type { AttachmentContent, MailEnvelope, MailFlags, MailFolder, MailMessage, MailSearchQuery, Page, ReadMailService } from '../core/services';
 import { decodeCharset, extractAttachment, isFullParse, parseHeaderFields, parseMessage } from '../protocols/mime/parse';
-import { openLinkedApi, parseJsonObject, type LinkedApi } from './access';
+import { linkedAccountFor, openVault, parseJsonObject, type LinkedApi } from '../gateway/oauth/access';
 import {
   capAddresses, dateToEpochSec, errName, intArg, LIST_ADDRESSES_MAX, mapLimit, maxCharsArg, messageFromParsed, plainSnippet,
   quoteTerm, searchArgs, searchHashInput, synthesizeAndParse, unescapeHtmlText,
@@ -116,7 +116,7 @@ export function createGmailMailService(deps: AppDeps, sctx: ServiceContext): Rea
   async function guarded<T>(op: string, fn: (api: LinkedApi) => Promise<T>): Promise<T> {
     if (cfg.effective['gmail.mail.read'] !== true) throw new BridgeError('disabled');
     try {
-      return await fn(await openLinkedApi(deps, sctx, 'gmail'));
+      return await fn(await openVault(deps, sctx, linkedAccountFor(cfg, 'gmail')));
     } catch (e) {
       if (e instanceof BridgeError) throw e;
       log.error('internal_error', { cid, reason: op, errName: errName(e) });
