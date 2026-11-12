@@ -16,7 +16,8 @@
     "test:integration": "vitest run -c vitest.integration.config.ts",
     "check:config": "vitest run -c vitest.check-config.ts",
     "types": "wrangler types --include-env=false",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "deploy:checked": "bash scripts/deploy-checked.sh"
   },
   "dependencies": {
     "@cloudflare/workers-oauth-provider": "1.2.4",
