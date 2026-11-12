@@ -885,6 +885,155 @@ describe('the link-method rule itself (precision)', () => {
   });
 });
 
+// ---------------------------------------------------------------------------------------------
+// No server-initiated MCP messages.
+//
+// src/mcp/handler.ts creates the MCP handler with response mode 'auto': a reply is one JSON body unless the code
+// serving the request emits a message tied to it before the result, which turns the reply into an event stream the
+// connector and the design do not expect. The library never does that by itself (checked against its source for 2.4.0),
+// so the only way to get there is code under src/ asking for it. This rule keeps that code out. LIFTING THIS RULE (or
+// allowing a file) REQUIRES REVISITING THE RESPONSE MODE in src/mcp/handler.ts and docs/DESIGN.md first.
+
+/** Names the library exposes only for server-initiated messages (notifications, requests to the client, event bus). */
+export const SERVER_MESSAGE_NAMES = [
+  'sendLoggingMessage', 'sendResourceUpdated', 'sendResourceListChanged', 'sendToolListChanged', 'sendPromptListChanged',
+  'createElicitationCompletionNotifier', 'elicitInput', 'createMessage', 'requestSampling', 'listRoots',
+  // `ctx.mcpReq` carries notify (progress and any other related notification), log, send, elicitInput, requestSampling.
+  'mcpReq', 'onprogress', 'progressToken', 'InMemoryServerEventBus',
+  // The related-request id is what ties a message to the in-flight request (the transport's send option and field).
+  'relatedRequestId', '_requestId',
+] as const;
+/** Generic names that count only as members, brackets or destructured names: `x.notify`, `x['ping']`, `{ notify } = h`. */
+const SERVER_MESSAGE_MEMBERS = ['notification', 'notify', 'ping', 'bus'] as const;
+/**
+ * Members banned only in files under src/mcp/: the MCP server object's `transport`, from which a message can be sent
+ * straight to the client tied to the in-flight request. Scoped because protocol clients under src/protocols/ and
+ * src/gateway/ legitimately own a byte transport with the same name (`this.transport`), while the MCP server object
+ * is constructed, held and passed to tool code only under src/mcp/. RESIDUAL GAP: a transport bypass written outside
+ * src/mcp/ that also avoids `relatedRequestId` and `_requestId` (banned everywhere above) is not flagged by this rule;
+ * the differential test (test/unit/mcp/response-mode.test.ts) and its single-JSON-body assertion are the behavioural backstop.
+ */
+const SERVER_MESSAGE_MCP_ONLY_MEMBERS = ['transport'] as const;
+
+/**
+ * Any use of the library's server-initiated messaging in a file under src/: the unambiguous names anywhere
+ * (SERVER_MESSAGE_NAMES), the generic ones as members or destructured (`handler.notify.toolListChanged()`,
+ * `server.server.notification(…)`, `server.ping()`), `server.request(…)`, and the method strings `notifications/…`,
+ * `sampling/…`, `elicitation/…`, `roots/…` and `'ping'`. The searched text is the code plus string contents with
+ * `\u`/`\x` escapes decoded; comments are not searched. A name assembled at run time is not seen.
+ */
+export function scanServerMessages(file: string, src: string): Violation[] {
+  const text = decodeEscapes(stripSource(src).noComments);
+  const what = 'server-initiated MCP message (notification, progress, log, list-changed, elicitation, sampling or resource update)';
+  const members = (file.startsWith('src/mcp/') ? [...SERVER_MESSAGE_MEMBERS, ...SERVER_MESSAGE_MCP_ONLY_MEMBERS] : [...SERVER_MESSAGE_MEMBERS]).join('|');
+  return [
+    ...matchAll(file, text, new RegExp(`(?<![\\w$])(?:${SERVER_MESSAGE_NAMES.join('|')})(?![\\w$])`, 'g'), what),
+    ...matchAll(file, text, new RegExp(`(?:\\.|\\?\\.|\\[\\s*['"\`])\\s*(?:${members})(?![\\w$])`, 'g'), what),
+    ...matchAll(file, text, new RegExp(`\\{[^{}]*(?<![\\w$.])(?:${members})(?![\\w$])[^{}]*\\}\\s*=(?!=)`, 'g'), what),
+    ...matchAll(file, text, /(?<![\w$])server\s*(?:\?\.|\.)\s*request\s*\(/g, what),
+    ...matchAll(file, text, /(['"`])(?:notifications|sampling|elicitation|roots)\/\w[\w/]*\1|(['"`])ping\2/g, what),
+  ].sort((a, b) => a.line - b.line);
+}
+
+describe('no server-initiated MCP messages under src/ (keeps the MCP response mode safe)', () => {
+  it('holds for every file in src/', () => {
+    expect(runRule(FILES, scanServerMessages)).toEqual([]);
+  });
+
+  it('is not vacuous: it scans the MCP files, and those files really use the library (so the rule sees real code)', () => {
+    for (const f of ['src/mcp/handler.ts', 'src/mcp/server.ts', 'src/mcp/tools/account.ts', 'src/mcp/tools/mail.ts']) expect(FILES.has(f), f).toBe(true);
+    expect(stripSource(FILES.get('src/mcp/handler.ts')!).code).toMatch(/createMcpHandler\(/);
+    expect(stripSource(FILES.get('src/mcp/server.ts')!).code).toMatch(/server\.registerTool\(/);
+    // The names are the ones in @modelcontextprotocol/server 2.4.0's types (Server, McpServer, ServerContext, handler.notify).
+    expect(SERVER_MESSAGE_NAMES).toEqual(expect.arrayContaining(['sendLoggingMessage', 'sendToolListChanged', 'elicitInput', 'createMessage', 'mcpReq']));
+  });
+});
+
+describe('the server-message rule itself (precision)', () => {
+  const hits = (src: string, file = 'src/mcp/tools/mail.ts'): number => scanServerMessages(file, src).length;
+
+  it('flags every unambiguous name, in any position', () => {
+    for (const name of SERVER_MESSAGE_NAMES) {
+      for (const src of [`await server.${name}(x);`, `const f = ${name};`, `x?.${name}?.(y)`, `x['${name}']()`, `type T = Pick<S, '${name}'>;`]) {
+        expect(hits(src), `${name}: ${src}`).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it('flags progress, logging, list-changed, resource, elicitation and sampling calls as written in tool code', () => {
+    for (const src of [
+      'await ctx.mcpReq.notify({ method: "notifications/progress", params: { progressToken: t, progress: 1 } });',
+      'await ctx.mcpReq.log("info", "x");', 'const { mcpReq } = ctx; await mcpReq.send(r);', 'server.server.sendLoggingMessage({ level: "info", data: 1 });',
+      'server.sendToolListChanged();', 'await server.server.elicitInput(p);', 'await server.server.createMessage(p);', 'await server.server.listRoots();',
+      'await server.server.sendResourceUpdated({ uri });', 'await ctx.mcpReq.requestSampling(p);',
+      'const done = server.server.createElicitationCompletionNotifier(id);', 'await server.server.notification({ method: "x" });',
+      'await server.server.ping();', 'await handler.notify.toolListChanged();', 'const { notify } = handler; notify.toolListChanged();',
+      'const { bus, notify: n } = handler;', "await server['server']['notification'](n);", 'await server.request(r, schema);',
+      "send('notifications/message');", 'const m = `notifications/tools/list_changed`;', "const m = 'sampling/createMessage';", "const m = 'elicitation/create';",
+      "const m = 'roots/list';", "const m = 'ping';", "await h['notify']()", "await h[`notification`](x)", "await server['sendToolList\\x43hanged']();",
+      'new InMemoryServerEventBus(onError);', 'handler.bus.publish(e);',
+      // Straight to the transport with the in-flight request's id (the reviewer's bypass, and near variants).
+      "const tr = (server.server as any).transport; await tr?.send({ jsonrpc: '2.0', method: `notifications/${'message'}`, params: {} }, { relatedRequestId: tr._requestId });",
+      "const { transport: t } = server.server as any; await t.send({ jsonrpc: '2.0', method: 'notifications/message', params: {} }, { relatedRequestId: t._requestId });",
+      "const { transport } = server.server as any; await transport.send({ jsonrpc: '2.0', method: 'no' + 'tifications/message' });",
+      "const t = (server.server as any)['transport']; await t.send({ jsonrpc: '2.0', method: ['notifications', 'message'].join('/') });",
+    ]) {
+      expect(hits(src), src).toBeGreaterThan(0);
+    }
+  });
+
+  describe('the transport member ban is scoped to src/mcp/', () => {
+    const BYPASSES = [
+      "const tr = (server.server as any).transport; await tr?.send({ jsonrpc: '2.0', method: `notifications/${'message'}`, params: {} }, { relatedRequestId: tr._requestId });",
+      "const { transport: t } = server.server as any; await t.send({ jsonrpc: '2.0', method: 'notifications/message', params: {} }, { relatedRequestId: t._requestId });",
+    ];
+    const NAMELESS = [
+      "const { transport } = server.server as any; await transport.send({ jsonrpc: '2.0', method: 'no' + 'tifications/message' });",
+      "const t = (server.server as any)['transport']; await t.send({ jsonrpc: '2.0', method: ['notifications', 'message'].join('/') });",
+    ];
+
+    it('flags the bypass and all variants in an MCP file, the name-free ones through the transport member', () => {
+      for (const src of [...BYPASSES, ...NAMELESS]) expect(hits(src, 'src/mcp/tools/mail.ts'), src).toBeGreaterThan(0);
+      for (const src of NAMELESS) expect(hits(src, 'src/mcp/server.ts'), src).toBeGreaterThan(0);
+    });
+
+    it('does not flag a protocol client or gateway file owning a byte transport', () => {
+      const own = 'this.transport = t; await this.transport.close(); const t2 = this.transport; const { transport } = this;';
+      for (const f of ['src/protocols/smtp/client.ts', 'src/protocols/imap/client.ts', 'src/gateway/router.ts']) expect(hits(own, f), f).toBe(0);
+    });
+
+    it('still flags the related-request-id variants outside src/mcp/ by the name bans', () => {
+      for (const f of ['src/protocols/smtp/client.ts', 'src/gateway/router.ts', 'src/core/x.ts']) {
+        for (const src of BYPASSES) expect(hits(src, f), `${f}: ${src}`).toBeGreaterThan(0);
+      }
+    });
+
+    it('documents the residual gap: a name-free transport bypass outside src/mcp/ is not flagged by this rule', () => {
+      for (const src of NAMELESS) expect(hits(src, 'src/gateway/router.ts'), src).toBe(0);
+    });
+  });
+
+  it('does not flag look-alikes, the same words in comments, or unrelated uses of generic words', () => {
+    for (const src of [
+      '// await ctx.mcpReq.notify(x); server.sendToolListChanged(); notifications/progress\nconst a = 1;', '/* elicitInput createMessage listRoots */ const a = 1;',
+      'const sendLoggingMessages = 1; const mcpRequest = 2; const myprogressToken = 3; const elicitInputs = 4; const createMessages = 5;',
+      'const notification = makeNotice(); const notify2 = 1; const pingTime = 2; const ping = 3; const bus = 4; const o = { notify: 1 };',
+      "log.info('notify', { ping: 1 }); const x = notifications; const y = 'notificationsX'; const z = 'pings';",
+      'const s = `ping ${x}`; const t = "roots"; const u = "sampling"; const v = "elicitation/";', 'await deps.state.notifyOwner(x); await fetchPing();',
+      'if (a === b) { const { notifyAll } = c; }', 'const { a } = notificationCenter;', 'x.bus2 = 1; x.pingback(); x.notification2();',
+      'await server.requestId; server.requested(r);', 'const response = await fetch(u); const req = new Request(u);',
+    ]) {
+      expect(hits(src), src).toBe(0);
+    }
+  });
+
+  it('reports each use with its line and sorts by line', () => {
+    const v = scanServerMessages('src/mcp/tools/x.ts', 'const a = 1;\nawait ctx.mcpReq.notify(x);\nconst b = 2;\nserver.sendToolListChanged();');
+    expect(v.map((x) => x.line)).toEqual([...v.map((x) => x.line)].sort((a, b) => a - b));
+    expect(new Set(v.map((x) => x.line))).toEqual(new Set([2, 4]));
+  });
+});
+
 describe('no work the Workers runtime rejects at module load (module-scope rule)', () => {
   it('holds for every file in src/', () => {
     const all: Violation[] = [];

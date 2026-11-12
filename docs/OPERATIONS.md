@@ -343,7 +343,7 @@ Events: `request`, `auth_reject`, `ip_reject`, `rate_limited`, `kill_switch`, `o
 
 Known exception, accepted by the design: the OAuth provider library may itself log grant ids, client ids and client-metadata fetch errors in some failure paths. These are identifiers, not secrets. The bridge supplies its own error handler so that token-endpoint error descriptions are not printed.
 
-**A warning on every request that is not a fault.** The Worker logs show one warn-level line per MCP request reading `responseMode: 'json' drops mid-call notifications. ...`. The MCP server library prints it whenever its handler is configured for JSON responses; it has been there since the first deploy. It does not mean anything is wrong: this server sends no mid-call notifications, so nothing is dropped. The plan is to remove the line by switching the handler to the library's automatic response mode, as its own small change with its own deploy and a live check of the Claude connector, after the gateway re-architecture phase. Until then, ignore it (or filter it out of searches).
+**The old `responseMode: 'json' drops mid-call notifications` line.** The MCP handler now uses the library's automatic response mode, so that warn-level line no longer appears in new log entries; if you see it in old logs (from before that deploy, one per MCP request), it was never a fault, because this server sends no mid-call notifications and nothing was dropped.
 
 Check the "no sensitive data in logs" property yourself once ([LIVE-TEST.md](LIVE-TEST.md) item 9.1).
 

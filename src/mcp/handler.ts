@@ -111,9 +111,18 @@ export function createMcpApiHandler(deps: AppDeps, scope: RequestScope): Exporte
       ...(verified.auth.expiresAt !== undefined ? { expiresAt: verified.auth.expiresAt } : {}),
       resource: new URL(deps.cfg.resource),
     };
+    // Response mode 'auto' (set explicitly so a library default change cannot alter it): one JSON body unless
+    // tool code emits a message tied to the request before its result, which would turn the reply into an event
+    // stream. No code under src/ does (the source-scan rule "no server-initiated MCP messages" enforces that), and
+    // the library never emits one on its own, so every reply this server gives to a request stays a single JSON body
+    // (the one exception is a `subscriptions/listen` stream, which the library serves as an event stream in every mode,
+    // unchanged by this option). Forced 'json' gives
+    // identical replies (test/unit/mcp/response-mode.test.ts) but makes the library log a warning on every handler
+    // creation, i.e. on every /mcp request. Legacy-era requests go through the library's separate stateless
+    // transport, which ignores this option.
     const handler = createMcpHandler(() => buildServer(toolDeps), {
       legacy: 'stateless',
-      responseMode: 'json',
+      responseMode: 'auto',
       keepAliveMs: 0,
       maxRequestBodySize: MCP_MAX_BODY_BYTES,
       onerror: (e) => log.error('internal_error', { cid, route: '/mcp', errName: errName(e) }),

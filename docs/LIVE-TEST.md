@@ -448,6 +448,12 @@ Use disposable contacts, ideally one created in Apple Contacts with a custom lab
   - **If it fails:** the bridge itself never alerts you; check the owner page regularly instead.
   - Observed: ______________________________
 
+- [ ] **9.4 After the response-mode deploy: the connector still works and the library warning is gone**
+  - **Do:** with `pnpm exec wrangler tail` running, ask Claude to list the bridge's tools, then to call a read tool (for example `account_info` or a mail folder listing) and a write tool (save a draft), and make one call with invalid input (for example open a message with a malformed id). Read the captured output.
+  - **Expected:** Claude lists and calls the tools as before; the invalid call returns its error as before; no captured line contains `responseMode: 'json' drops mid-call notifications` (old log entries from before the deploy may).
+  - **If it fails:** the connector no longer lists or calls tools, or the line is still there: roll back one step to the second P4b deploy (safe, nothing stored changes) and report.
+  - Observed: ______________________________
+
 ## 10. Work mail accounts (only if you linked one)
 
 Run these for each provider you set up in [DEPLOY.md §14](DEPLOY.md#14-optional-work-mail-accounts-microsoft-365-gmail-read-only). Use `m365` or `gmail` for `<account>`.
