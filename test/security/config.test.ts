@@ -3,6 +3,9 @@ import { describe, expect, it } from 'vitest';
 import { DAILY_CAP_SETTINGS, FAMILIES, parseBridgeDisabled, parseConfig } from '../../src/core/config';
 import type { Env } from '../../src/core/env';
 import { decideRecipients } from '../../src/core/gate';
+import { buildGatewayConfig, checkSecretName } from '../../src/config/load';
+import shippedGatewayConfig from '../../src/config/pyramid.config';
+import { CONFIG_VARS } from '../../src/core/config';
 
 declare global {
   interface ImportMeta {
@@ -309,6 +312,64 @@ describe('package.json and the lockfile (SEC-37)', () => {
       expect(m![1], `${name} specifier`).toBe(version);
       expect(m![2], `${name} resolved`).toBe(version);
     }
+  });
+});
+
+describe('the typed config file src/config/pyramid.config.ts (GATEWAY-DESIGN §7, §17.2; SEC-94)', () => {
+  const SECRET_NAME_RE = /^[A-Z][A-Z0-9_]{2,63}$/;
+  /** Every string in `v` that looks like a secret name, with the key path it sits at. */
+  function secretLike(v: unknown, path: string[] = []): { path: string[]; name: string }[] {
+    if (typeof v === 'string') return SECRET_NAME_RE.test(v) ? [{ path, name: v }] : [];
+    if (typeof v !== 'object' || v === null) return [];
+    return Object.entries(v).flatMap(([k, x]) => secretLike(x, [...path, k]));
+  }
+  /** A secret name may sit only under `secret`, `clientSecret`, or as a value of `secrets` (custom auth slots). */
+  const inSecretPosition = (p: string[]): boolean => {
+    const last = p[p.length - 1];
+    return last === 'secret' || last === 'clientSecret' || p[p.length - 2] === 'secrets';
+  };
+  const bindingNames = [
+    ...(wrangler.kv_namespaces ?? []).map((k) => k.binding), ...(wrangler.durable_objects?.bindings ?? []).map((b) => b.name),
+    ...(wrangler.ratelimits ?? []).map((r) => r.name),
+  ];
+  const varNames = Object.keys(wrangler.vars ?? {});
+
+  it('ships version 1 with NO accounts (pinned until the phase that declares them) and declares personal and work', () => {
+    expect(shippedGatewayConfig.version).toBe(1);
+    expect(shippedGatewayConfig.accounts).toEqual([]);
+    expect(Object.keys(shippedGatewayConfig.tags)).toEqual(expect.arrayContaining(['personal', 'work']));
+    expect((shippedGatewayConfig as { legacyEnv?: string }).legacyEnv).not.toBe('off');
+  });
+
+  it('holds secret names only in secret and client-secret positions (and the check itself is not vacuous)', () => {
+    for (const s of secretLike(shippedGatewayConfig)) expect(inSecretPosition(s.path), s.path.join('.')).toBe(true);
+    const probe = { oauthApps: { a: { clientSecret: 'APP_SECRET' } }, accounts: [{ label: 'LEAKED_NAME', auth: { secret: 'PW_SECRET' },
+      services: { mail: { auth: { secret: 'MAIL_SECRET' } } } }, { auth: { secrets: { key: 'API_SECRET' } } }] };
+    expect(secretLike(probe).filter((s) => !inSecretPosition(s.path)).map((s) => s.name)).toEqual(['LEAKED_NAME']);
+  });
+
+  it('every secret name it uses passes the secret-name rule against the bindings and vars of wrangler.jsonc', () => {
+    expect(bindingNames).toEqual(['OAUTH_KV', 'STATE', 'RL_MCP', 'RL_AUTH']);
+    const names = secretLike(shippedGatewayConfig).filter((s) => inSecretPosition(s.path)).map((s) => s.name);
+    const env = Object.fromEntries(names.map((n) => [n, 'stand-in'])) as unknown as Env;
+    for (const n of names) expect(checkSecretName(n, env, [...bindingNames, ...varNames]), n).toBeNull();
+    // The rule refuses every binding and var actually present in wrangler.jsonc, even when set.
+    for (const n of [...bindingNames, ...varNames]) expect(checkSecretName(n, { [n]: 'x' } as unknown as Env), n).toBe('secret_reserved');
+  });
+
+  it('the shipped vars (with stubbed bindings and the password) yield a model with zero issues', () => {
+    const env = { ...(wrangler.vars ?? {}), APPLE_APP_PASSWORD: 'x', OAUTH_KV: {}, STATE: {}, RL_MCP: {}, RL_AUTH: {} } as unknown as Env;
+    const m = buildGatewayConfig(shippedGatewayConfig, env, parseConfig(env));
+    expect(m.issues).toEqual([]);
+    expect(m.mode).toBe('synthesized');
+  });
+
+  it("this test's list of known vars is exactly CONFIG_VARS", () => {
+    expect([...KNOWN_VARS].sort()).toEqual([...CONFIG_VARS].sort());
+  });
+
+  it('package.json has the check:config script, run by its own Node vitest config', () => {
+    expect(pkg.scripts?.['check:config']).toBe('vitest run -c vitest.check-config.ts');
   });
 });
 

@@ -163,7 +163,7 @@ question is open.
 4. Adding a connector or a whole category follows one documented pattern with a template, skeletons and a
    conformance kit.
 5. The live deployment migrates in place, and every deploy can be rolled back by one step.
-6. Typecheck and the test suites stay green after every phase. Baseline: `pnpm test` 3,575 passing with 2 expected
+6. Typecheck and the test suites stay green after every phase. Baseline (after P0): `pnpm test` 3,611 passing with 2 expected
    failures (`test/security/config.test.ts`); `pnpm test:e2e` 53/53.
 
 **Non-goals**: runtime-loaded or third-party connectors (the interface only keeps an RPC boundary possible, §6.10);
@@ -219,7 +219,7 @@ MIME itself. Connectors are the only constrained tier (§6.8).
 |---|---|
 | Only about 6 connections may be waiting for response headers at once per invocation, and TCP `connect()` counts; further connections queue rather than fail | The fan-out semaphore of 4 bounds latency and queueing, not correctness (§9.6). |
 | CPU limit 60 s (`wrangler.jsonc:16`); tool budget 120 s (`src/core/limits.ts:3`, applied in `src/core/context.ts:26-30`) | Per-wave account deadlines and a per-call account cap. |
-| No work at module load (the source-scan module-scope rule) | The config file is a pure literal, validated lazily in `getConfig`. |
+| No work at module load (the source-scan module-scope rule) | The config file is a pure literal, validated lazily in `getGatewayConfig` (§7.3); `getConfig` is unchanged. |
 | A promise must not be shared across requests | Single-flight token refresh stays per call (`src/linked/access.ts:114`). |
 | A request can reach a new Worker that calls a Durable Object still running the previous version | DO methods ship one deploy before their callers (§13.4). |
 | Connectors share the gateway's isolate | §6.9. |
@@ -228,7 +228,8 @@ MIME itself. Connectors are the only constrained tier (§6.8).
 
 ```
 HTTPS POST /mcp
-  └─ index.ts → app.ts handleFetch: BRIDGE_DISABLED → getConfig(env) {globals + accounts, memoized} → makeDeps
+  └─ index.ts → app.ts handleFetch: BRIDGE_DISABLED → getConfig(env) {today's Config, memoized} → makeDeps
+     │     (getGatewayConfig(env) {accounts, bindings, tags, policies; memoized per isolate}: P1 dark launch, result unused)
      └─ auth/front.ts: edgeGuard (Host, IP allowlist, anon RL) → OAuthProvider (bearer, audience)
         └─ authenticatedMcpApi: grant stamp ≥ grantsNotBefore; RL per grant; grantId → scope.grantId
            └─ mcp/handler.ts: Host/Origin; props v2 → scope.grant {tags:'*'|Tag[]} (v1 → 401, §11.6); scope 'mcp'; client pin
@@ -261,13 +262,13 @@ HTTPS POST /mcp
 | Today | Afterwards | Phase |
 |---|---|---|
 | `src/index.ts`, `src/auth/*` (except below), `src/core/*` (except below) | unchanged; `core/errors.ts` messages lose "iCloud" | — |
-| `src/app.ts` | builds accounts through `config/load.ts`; seams kept | P1 |
+| `src/app.ts` | P1: calls `getGatewayConfig` per request in its own try/catch as a dark launch (result unused; a throw logs one warning); consumers switch over later (see `src/core/config.ts` below); seams kept | P1 |
 | `src/auth/front.ts` | puts `grantId` into `RequestScope` (computed at `front.ts:77`) | P7 |
 | `src/auth/authorize.ts`, `pages.ts` | consent tags, tag-bound challenge, exposure list; props v2 | P7 |
 | `src/auth/owner.ts`, `link-account.ts` | per-account section, grants view; `?account=<id>`; scope union | P7, P8 |
 | `src/core/egress.ts` | still the only `fetch` and socket module; host constants become manifest and config data | P4b |
 | `src/core/gate.ts` | same rules over `EffectivePolicy` | P2 |
-| `src/core/config.ts` | keeps the globals; account parts move to `src/config/` | P1 |
+| `src/core/config.ts` | P1: untouched except for new exports; `parseConfig` and `getConfig` keep producing today's `Config`, and the typed model in `src/config/` is built alongside it, not derived from it (§7.3). The account-specific parts move out in the phase that switches their consumers to the model: policy (P2), connectors per binding (P4b, P4c), the accounts listing (P6), declared accounts (P8) | P1, then P2–P8 |
 | `src/core/ids.ts` | keeps `canonicalJson`, `queryHash`, and the v1 decoders used only for stored data (§13.6) | P6 |
 | `src/mcp/handler.ts` | accepts props v2 together with visibility enforcement (D7a); refuses v1 (D7c) | P7 |
 | `src/mcp/server.ts`, `tools/*` | `family` becomes `{category, op}`; per-category tools move to `categories/*/tools.ts` | P6 |
@@ -406,7 +407,10 @@ the allowed ports; an optional setting picks one of them. A value outside the li
 
 **Limits.** `LimitsDecl` holds `concurrency` (1–4), `imapLeases` (1–3), `loginsPerMinute`, `requestMs` and
 `maxResponseBytes` (the default response cap for routes, at most 8 MiB). Settings
-such as `maxConnections` may only lower these; a higher value is a config error (`connector_settings_invalid`).
+such as `maxConnections` may only lower these; a higher value is a config error (`connector_settings_invalid`). The
+`icloud-mail` and `imap` manifests declare `imapLeases: 3` (default in use 2), because today's `IMAP_MAX_CONNECTIONS`
+accepts 1 to 3 (default 2) and the carry-over must not change the live account's behaviour; a setting may lower the
+ceiling but never raise it above 3.
 
 ### 6.2 Routes
 
@@ -739,29 +743,62 @@ What this config produces:
 
 ### 7.3 Validation and fail-closed behaviour
 
-`config/load.ts` validates the imported literal lazily inside `getConfig`: typecheck catches shape errors, and a strict
-zod pass catches bad values. Problems never echo values; each carries `{code, account?, category?, tag?}` (C§10).
+`config/load.ts` exports `getGatewayConfig(env)`, which builds the typed model and validates it lazily: typecheck
+catches shape errors, and a strict zod pass catches bad values. Validation runs there, not inside `getConfig`. The
+model is built **alongside** today's `Config`, never derived from it, because projecting the model back to `Config`
+would lose information: today's `Config` keeps the raw capability switches even when an identity is invalid, keeps the
+mail identity even when the password is missing, and keeps a linked provider's switch true even when that provider is
+unconfigured, while the model drops the binding in each of those cases. So `parseConfig` and `getConfig` in
+`src/core/config.ts` stay untouched in P1 (the file only gains exports). `getGatewayConfig` builds the model in
+synthesis mode **from the parsed `Config`** and in declared mode from the file's literal. Nothing consumes the model
+until P2 (policy), then P4b and P4c (connectors per binding), P6 (accounts listing) and P8 (declared accounts). In P1
+the worker's request handler (not its scheduled handler) calls `getGatewayConfig` on each request inside its own
+try/catch as a dark launch: the result is unused, and a throw logs a single warning (reason `gateway_config_error`, the
+error's name only).
+
+The top-level schema is deliberately **not** strict about the values of `policy` and `oauthApps`: each policy is parsed
+key by key and each OAuth app separately, so one bad policy or app does not fail the whole file. A key supplied by the
+config is only ever looked up as an **own** property of its object (`Object.hasOwn`), so names such as `constructor` or
+`__proto__` are ordinary unknown names. A value that is not a plain object (a `Map`, a class instance, an object with a
+custom prototype) is not accepted where an object is expected and takes the fail-closed path for that position.
+
+Each problem is a `ConfigIssue`, `{ code, account?, category?, tag?, variable? }` (C§10); `variable` carries an
+environment variable **name** for the legacy-variable checklist. An issue never carries a configured value, and
+`account` appears only when the id itself is valid (today's different type `ConfigProblem` keeps its name). A file
+whose top level fails the schema raises `config_invalid`: the result has no accounts and no synthesis. `config_invalid`
+is also raised, carrying the account (or the category) and dropping only that account (or binding), for a malformed
+part that has no dedicated code below.
 
 | Code | Trigger | Effect |
 |---|---|---|
+| `config_invalid` | the file's top level fails the schema; or a part with no dedicated code is malformed: a bad label, an unknown key, a bad address, alias or time zone, a malformed `auth` or `ops` shape | at the top level, no accounts and no synthesis; otherwise only that account (or binding) is dropped |
 | `account_id_invalid` | id fails the regex | account absent |
 | `account_id_duplicate` | the same id appears twice | **both** entries absent |
 | `tag_undeclared`, `tags_invalid` | a tag not in `tags`, bad syntax, or 0 or more than 8 tags on an account or binding | account (or binding) absent |
 | `connector_unknown`, `connector_category_mismatch` | id not in `CONNECTORS`, or bound under the wrong category | binding absent |
 | `connector_settings_invalid` | settings fail the manifest schema, or raise a manifest limit | binding absent |
-| `host_invalid`, `host_forbidden` | breaks the owner-host rules (§12.3) | binding absent |
+| `host_invalid`, `host_forbidden` | breaks the owner-host rules (§12.3): not lowercase, not a `HOSTNAME_RE` name, an IP literal in any form the URL parser accepts, a host the URL parser canonicalizes differently, or a forbidden name; more than 8 `extraHosts` for CalDAV or CardDAV | binding absent |
 | `secret_name_invalid`, `secret_missing`, `secret_reserved` | §7.4 | binding absent |
-| `oauth_app_invalid`, `oauth_app_unknown` | fails today's GUID, tenant and client-id rules (`config.ts:107-112`) | account absent |
+| `oauth_app_invalid`, `oauth_app_unknown` | fails today's GUID, tenant and client-id rules (`config.ts:107-112`); an invalid app raises `oauth_app_invalid` once with no fields, and once per account that uses it (with `account`) | account absent |
 | `auth_kind_mismatch` | the binding's connector needs a different auth kind, or a per-service secret on an OAuth account | binding absent |
 | `policy_invalid` | unknown key, cap out of range, bad address | fails closed item by item (below) |
 | `ops_unsupported` | `send` on a connector without a recipe, or `write` on a read-only connector | that op off |
-| `fanout_cap_invalid` | outside 1..12 | 8 is used |
-| `legacy_env_restricting` (info) | a legacy safety variable is still set (§7.6) | the variable restricts as a policy layer |
+| `fanout_cap_invalid` | the global fan-out cap is fractional, outside 1..12, or not a number | 8 is used, and the rest of the file is still validated |
+| `legacy_env_restricting` (info) | a legacy safety variable is present (§7.6); carries `variable` | the variable restricts as a policy layer |
 
 `policy_invalid` fails closed: a bad cap becomes 0; a bad allowlist becomes empty and marked invalid, so mail drafts
-everything (as today's `allowlist_invalid`, `src/core/gate.ts:48`); a bad or unknown flag becomes `readOnly: true`. The
-memo key (today `configKey`, `src/core/config.ts:537-543`) gains a hash of the literal and the presence of every named
-secret.
+everything (as today's `allowlist_invalid`, `src/core/gate.ts:48`); a bad or unknown flag becomes `readOnly: true`.
+
+A binding's `ops` default to read on, write off and send off.
+
+**Memoization.** `getGatewayConfig` memoizes its result per isolate, keyed on the identity of the parsed `Config`
+object (which `getConfig` already memoizes, so the key follows every environment change), a test-override generation
+counter, and the presence of every secret name the declared file references. It is not keyed on a hash of the file's
+literal: the literal cannot change within a bundle, and hashing would need asynchronous crypto.
+
+**Provisional tables.** Connector manifests arrive in P4. Until then the schema needs the category ids, the connector
+table (category, auth kind, OAuth provider, supported operations, settings schema) and the quota actions; P1 ships
+them as provisional tables in `src/config/connectors.ts`, which the manifests replace in P4.
 
 ### 7.4 Secret names
 
@@ -772,28 +809,42 @@ A `SecretName` must match `/^[A-Z][A-Z0-9_]{2,63}$/` and, at runtime, name an `e
 - a var name (anything in `CONFIG_VARS`, `src/core/config.ts:525-533`, or in the `vars` block of `wrangler.jsonc`);
 - a reserved secret: `SETUP_TOKEN`, `LINKED_TOKEN_KEY`.
 
-`security/config.test.ts` checks the committed config against `wrangler.jsonc` with the same rules, so a mistake fails
-CI before it reaches a deploy (SEC-94).
+The loader cannot read `wrangler.jsonc` at runtime. At runtime the reserved names are constant lists: the binding names,
+every recognized configuration variable, and the two reserved secrets. `security/config.test.ts` compares those lists
+with `wrangler.jsonc` and checks the committed config against the same rules, so a mistake fails the test run before
+it reaches a deploy (SEC-94).
+
+`src/config/load.ts` looks secrets up in the environment by a computed name. The planned scan rule "only
+`core/secrets.ts` indexes `env` with a computed key" (§17.2, SEC-99, P4b) must therefore either route that lookup
+through the secrets module or exempt it explicitly.
 
 ### 7.5 Legacy-env synthesis
 
-When `accounts` is empty and `legacyEnv !== 'off'`, `load.ts` rebuilds today's behaviour from the variables listed in
-`src/core/env.ts` and `CONFIG_VARS` (`src/core/config.ts:525-533`):
+When `accounts` is empty and `legacyEnv !== 'off'`, `getGatewayConfig` rebuilds today's behaviour from the parsed
+`Config` (§7.3), which reads the variables listed in `src/core/env.ts` and `CONFIG_VARS`
+(`src/core/config.ts:525-533`). Tags used by synthesis count as declared even if the file omits them. The file shipped
+in P1 is version 1 with the tags `personal` and `work` and **no accounts**; nothing moves out of the environment until
+the phase that declares accounts.
 
 - **`icloud`**, label "iCloud", tags `['personal']` (decision 33), address `MAIL_ADDRESS`, secret
-  `APPLE_APP_PASSWORD`. Mail uses `icloud-mail` if `MAIL_ADDRESS` is valid, with ops from `CAP_MAIL_*`, username
+  `APPLE_APP_PASSWORD`. Synthesized accounts carry no time zone of their own (the owner's default applies). Mail uses
+  `icloud-mail` if `MAIL_ADDRESS` is valid, with ops from `CAP_MAIL_*`, username
   `IMAP_USERNAME` or `MAIL_ADDRESS`, and settings `mailboxOverrides` and `maxConnections` from `MAILBOX_OVERRIDES` and
-  `IMAP_MAX_CONNECTIONS` (at most the manifest's lease limit). Calendar and contacts are bound if `DAV_USERNAME` is
-  valid, with ops from `CAP_CALENDAR_*` and `CAP_CONTACTS_*` and the per-service username `DAV_USERNAME`;
-  `CALENDAR_WRITE_SHARED` becomes the calendar setting `writableShared` (`k1.` → `k2.icloud.`). Self addresses are
+  `IMAP_MAX_CONNECTIONS` (1 to 3, default 2, at most the manifest's lease limit of 3). Calendar and contacts are bound if `DAV_USERNAME` is
+  valid, with ops from `CAP_CALENDAR_*` and `CAP_CONTACTS_*` and the per-service username `DAV_USERNAME`. The account's
+  username falls back to the DAV username when only that one is valid.
+  `CALENDAR_WRITE_SHARED` becomes the calendar setting `writableShared`, rewriting the id prefix `k1.` to `k2.icloud.`. Self addresses are
   `MAIL_ADDRESS`, `DAV_USERNAME` and the Apple-domain aliases (`config.ts:395-407`). `LIMIT_*_PER_DAY` become
   account-level caps on `icloud`, stored on today's quota keys.
-- **`m365`** and **`gmail`**, tags `['work']`, read-only `graph-mail` and `gmail-mail` bindings from
-  `CAP_*_MAIL_READ` and the `M365_*` / `GMAIL_*` addresses, tenant and client ids, with a synthesized OAuth app each
-  using the secrets `M365_CLIENT_SECRET` and `GMAIL_CLIENT_SECRET`. Nothing is linked on the live deployment (decision
-  24), so these accounts start with no link and use only the new `links` table.
+- **`m365`** and **`gmail`**, labels "Microsoft 365" and "Gmail", tags `['work']`, synthesized only when that provider is actually configured in the
+  environment (the live worker has neither, so it gains no account and no new problem): read-only `graph-mail` and
+  `gmail-mail` bindings from `CAP_*_MAIL_READ` and the `M365_*` / `GMAIL_*` addresses, tenant and client ids, with a
+  synthesized OAuth app each using the secrets `M365_CLIENT_SECRET` and `GMAIL_CLIENT_SECRET`. Nothing is linked on the
+  live deployment (decision 24), so these accounts start with no link and use only the new `links` table.
 - **Global**: `outboundAllowlist` from `OUTBOUND_ALLOWLIST` (absent means `[MAIL_ADDRESS]`, present but empty means
-  `[]`, invalid stays invalid). `PUBLIC_HOSTNAME`, `OWNER_TIMEZONE`, `OAUTH_*`, `IP_ALLOWLIST_*` and `BRIDGE_DISABLED`
+  `[]`, invalid stays invalid); in synthesis mode an outbound allowlist declared in the file can only narrow the
+  environment's allowlist. OAuth apps declared in the file are validated for issues but unused until accounts are
+  declared. `PUBLIC_HOSTNAME`, `OWNER_TIMEZONE`, `OAUTH_*`, `IP_ALLOWLIST_*` and `BRIDGE_DISABLED`
   stay global vars; `SETUP_TOKEN` and `LINKED_TOKEN_KEY` stay global secrets.
 
 Synthesis stays for the first deploys and for tests: the e2e harness's per-request env overrides keep working through
@@ -804,22 +855,28 @@ it. Tests assert that synthesis yields the same `account_info`, tool list and ga
 Declaring accounts must never silently loosen a safety setting. Once `accounts` is non-empty, every legacy safety
 variable that is still **present** keeps restricting: the policy variables act as an additional, most-restrictive
 policy layer, folded into the meet beside the global level, and `MAILBOX_OVERRIDES` keeps assigning folder roles
-(SEC-102):
+(SEC-102). The layer exists only in declared mode, so it is never active on the live worker before P8. The general
+principle: for every legacy safety variable, the layer is at least as restrictive as today's parser for the same value,
+including non-string values (JSON `null`, a number, a boolean). What "present" means differs per variable:
 
-| Variable present | Effect while present |
-|---|---|
-| `OUTBOUND_ALLOWLIST` | intersected with the global allowlist; empty means nobody; invalid means invalid |
-| `LIMIT_*_PER_DAY` | an extra global-scope counter for that action at that limit; invalid means 0 |
-| `CAP_MAIL_*`, `CAP_CALENDAR_*`, `CAP_CONTACTS_*` set to anything but `"true"` | that op off for every binding of that category |
-| `CAP_M365_MAIL_READ`, `CAP_GMAIL_MAIL_READ` set to anything but `"true"` | mail read off for every `graph-mail` or `gmail-mail` binding |
-| `MAILBOX_OVERRIDES` | becomes the `mailboxOverrides` setting of the `icloud` account's mail binding, unless that binding sets its own `mailboxOverrides`; an invalid value applies no overrides and raises the problem, as today (`src/core/config.ts:455-459`); no effect if the config declares no `icloud` mail binding |
+| Variable | Counts as present when | Effect while present |
+|---|---|---|
+| `OUTBOUND_ALLOWLIST` | it is a string, including the empty string | intersected with the global allowlist; empty means nobody; invalid means invalid |
+| `LIMIT_*_PER_DAY` | it is non-empty after trimming | a global-scope cap for that action at that limit; invalid means 0 |
+| `CAP_MAIL_*`, `CAP_CALENDAR_*`, `CAP_CONTACTS_*` | it is defined and not the exact string `"true"` (only an undefined variable is absent; JSON `null`, a number or a boolean restricts) | that op off for every binding of that category |
+| `CAP_M365_MAIL_READ`, `CAP_GMAIL_MAIL_READ` | it is defined and not the exact string `"true"` (as above) | read off for every binding of the `graph-mail` or `gmail-mail` connector |
+| `MAILBOX_OVERRIDES` | it is non-empty | becomes the `mailboxOverrides` setting of the `icloud` account's mail binding, unless that binding sets its own `mailboxOverrides`; an invalid value applies none and raises the problem, as today (`src/core/config.ts:455-459`); no effect if the config declares no `icloud` mail binding |
 
 `MAILBOX_OVERRIDES` counts as a safety variable because it assigns roles: it can make a non-standard folder the Sent
 or Drafts role, which is what makes moves into that folder refused (§10.1). Ignoring it once accounts are declared would
 silently allow those moves again.
 
-A `"true"` value of a `CAP_*` variable adds nothing (the config decides). Each present variable raises
-`legacy_env_restricting`, and the owner page lists them as a **removal checklist**: move the value into the config file
+A `"true"` value of a `CAP_*` variable adds nothing (the config decides); today's parser treats anything but the exact
+string `"true"` as off, and the layer matches it. Each restricting variable raises the
+informational issue `legacy_env_restricting` with its name (`variable`); switches set to `"true"` and non-safety
+variables are listed as removable, not as issues. The owner page's config checklist and its display of model issues
+are not part of P1 (they would be empty on the live worker); they arrive with the phase that declares accounts (P8).
+That page lists them as a **removal checklist**: move the value into the config file
 if you still want it (for `MAILBOX_OVERRIDES`, as `settings.mailboxOverrides` of the `icloud` mail binding), delete the
 variable from the `vars` block of `wrangler.jsonc`, redeploy. Today's `wrangler.jsonc` sets `OUTBOUND_ALLOWLIST: ""`
 and both `CAP_*_MAIL_READ: "false"`, so until they are removed, mail to anyone becomes a draft and linked mail stays
@@ -832,10 +889,16 @@ declared and appear on the same checklist as removable.
 - `pyramid.config.ts` is a pure literal; the module-scope rule already rejects random, crypto, timer and clock calls at
   load.
 - Fixture configs are injected with `__setGatewayConfigForTest(cfg | null)` in `config/load.ts`, guarded by
-  `isTestMode()` and added to the pinned hook list in `source-scan.test.ts`.
-- `pnpm check:config` (also run in CI) validates the committed config, lists every problem, and prints a **tag diff**
-  against the previous commit: each binding whose effective tags gained a tag, which is exactly the set of bindings that
-  existing grants may newly see (§11.3).
+  `isTestMode()` and added to the pinned hook list in `source-scan.test.ts`; each call bumps the generation counter in
+  the memo key (§7.3).
+- `pnpm check:config` validates the committed config and lists every problem. It is a plain-Node vitest run (the repo
+  has no TypeScript runner and no CI). It uses stand-in secrets, so it cannot detect a secret that is unset on the
+  deployed worker; in declared mode it also prints the legacy variables that are safe to remove. Its **tag diff** against the previous commit (each binding whose effective tags
+  gained a tag, which is exactly the set of bindings that existing grants may newly see, §11.3) belongs to the
+  tag-scoping phase (P7), not P1.
+- P1's exit criterion, that `account_info` and the tool list are byte-identical to D0, holds by construction, because
+  `parseConfig` and `getConfig` are untouched. A test guards it by comparing the parser with a frozen copy of the D0
+  parser, kept under `test/fixtures/` (outside `src/`), over a fixed matrix and 2,000 seeded random environments.
 
 ## 8. Policy engine
 
@@ -1552,7 +1615,11 @@ Hosts come only from manifest constants or the bundled config, never from tool i
 redirects) are accepted only if they are in the binding's host set (`host` ∪ `extraHosts`) or match the manifest's host
 pattern, and every accepted host, including pattern matches, passes the owner-host rules (SEC-77, SEC-98):
 
-- a DNS name passing `HOSTNAME_RE` (`config.ts:206`), with no IP literal, userinfo or port;
+- a lowercase DNS name passing `HOSTNAME_RE` (`config.ts:206`), with no IP literal, userinfo or port. A host is refused
+  as an IP literal when its **last** label is a number in any form the URL parser accepts: all digits (which covers
+  decimal and octal) or `0x`-prefixed hexadecimal, including a bare `0x`. It is also refused whenever the URL parser's
+  canonical hostname differs from the configured string. Refused, for example: `127.0.0.0x1`, `0x7f.0x1`, `0x7f000001`,
+  `2130706433`, `127.1`. A CalDAV or CardDAV binding's `extraHosts` hold at most 8 entries;
 - not `PUBLIC_HOSTNAME` or a name under it, and not `localhost`, `*.local`, `*.internal`, `*.arpa` or `*.workers.dev`;
 - host patterns are a regex over the leftmost labels plus a fixed literal registrable suffix (for example
   `p[0-9]{2}-caldav` under `icloud.com`); the core compiles every path and host pattern as `^(?:…)$`;
@@ -1708,7 +1775,7 @@ or fixed key and are unaffected.
 | Deploy | Phase | Changes | Why the previous deploy still runs against it | Owner checks before confirming (besides L9) |
 |---|---|---|---|---|
 | D0 | P0 | tolerant reader; `nodejs_compat_do_not_populate_process_env` and the `env`-import scan rule (`disallow_importable_env` waits for D4b, §6.9); DO code-update mode; owner page shows the schema version through optional fields on `storageStats()`; contacts provenance **reader** accepts both markers (§10.3) | schema unchanged (v3); nothing writes the new marker yet | `/mcp` from Claude; owner page shows v3; `pnpm test:boot` on the Mac (owner pre-deploy check) |
-| D1 | P1 | config model, synthesis, legacy safety layer | no state change | `account_info` identical to the D0 capture |
+| D1 | P1 | typed config model built alongside today's `Config` (§7.3); dark-launch call of `getGatewayConfig` whose result nothing consumes; synthesis; legacy safety layer (inactive until accounts are declared) | no state change; `Config` and its parser are unchanged | `account_info` identical to the D0 capture |
 | D2 | P2 | policy resolver; gate over `EffectivePolicy`; `consumeQuotas` method (no caller); widened DO argument validation: quota keys (§8.4), lease kinds gain the per-account forms `imap@<account>` and `smtp@<account>`, and the cache-key pattern gains the capability-probe prefix `caps:` and the connector-cache prefix `c:<account>:<connector>:` (C§2.4) | DO API additive; nothing writes the new forms before D4b | usage counters in `account_info` continue |
 | D3 | P3 | schema v4; the new DO methods (no callers) | D2 has the tolerant reader: v4 > 3 but `min_reader` 3 ≤ 3, so it opens and ignores the new tables and NULL columns | at least one day after D0; owner page shows v4/3; optionally L10 |
 | D4a | P4a | protocol code moved, re-export shims | no behaviour change | a mail search from Claude |
@@ -1869,7 +1936,7 @@ query lists, snapshot routes, inspectors by id, scopes), implement the interface
 
 ### 17.1 Keeping the suites green
 
-Every phase ends with `pnpm typecheck` clean, `pnpm test` at 3,575+N passing with exactly the 2 known failures
+Every phase ends with `pnpm typecheck` clean, `pnpm test` at 3,611+N passing with exactly the 2 known failures
 (`test/security/config.test.ts:206`), and `pnpm test:e2e` passing in full. Tests whose assertions change (tool shapes in
 P6, strings in P10) are rewritten in the same PR, never deleted without a replacement, and each PR states its
 pass-count delta.
@@ -1887,7 +1954,9 @@ and rewrites the 941-line e2e MCP test.
 Pinned paths move with the files: `NO_CLOUDFLARE_DIRS`, `GATE_IMPORTS`, the pinned module list, the EXPUNGE rule (to
 `protocols/imap`), and the `dav/client` type-import rule (to `protocols/dav/client.ts`). New rules, each with precision
 tests: the connector rules (§6.8, SEC-75); only `gateway/tools.ts` and `mcp/tools/*` call `registerBridgeTool`; only
-`core/secrets.ts` indexes `env` with a computed key, with `configKey` in `src/core/config.ts:537-543` exempted by name;
+`core/secrets.ts` indexes `env` with a computed key, with `configKey` in `src/core/config.ts:537-543` exempted by name
+(`src/config/load.ts` performs exactly such a lookup for the secret-name rule and the memo, so P4b must either route
+that lookup through the secrets module or exempt it explicitly);
 `process` banned outside `core/secrets.ts`; `cloudflare:workers` imported only for `DurableObject` and
 `WorkerEntrypoint`, so `env` is never imported from it under `src/` (from P0). `test/security/env-isolation.test.ts`
 asserts at runtime that `process.env` holds no secret. Neither suite runs under `disallow_importable_env`: the test
@@ -1953,7 +2022,7 @@ each requirement with; a requirement counts as met only when its test passes in 
 | Phase | Goal | Main files | Size | Exit criteria | Rollback target | Risk |
 |---|---|---|---|---|---|---|
 | P0 | tolerant reader (exported pure `migrateSchema(sql, migrations)`, exported `MIGRATIONS`, guarded add-column step type); re-runnable migration harness; `nodejs_compat_do_not_populate_process_env`, the `env`-import scan rule and the DO code-update mode (`disallow_importable_env` moves to P4b); `stateCall`; schema view on owner page (optional `schemaVersion`, `minReader`, `codeVersion` on the existing `storageStats()`); contacts provenance reader for both markers | `state/bridge-state.ts`, `core/state.ts` (`StorageStats`, `stateCall`), `fakes/fake-state.ts`, `auth/pages.ts`, `contacts/vcard-map.ts`, `wrangler.jsonc`, `security/config.test.ts`, `security/source-scan.test.ts`, new `unit/state/migration-compat.test.ts`, `unit/state/state-call.test.ts`, `security/env-isolation.test.ts`, `unit/contacts/provenance-marker.test.ts`, updated `unit/state/backup.test.ts`, `unit/auth/pages.test.ts`; operator docs `DEPLOY.md`, `SECURITY.md`, `OPERATIONS.md` | ~17 / ~0.5k | SEC-91, 99 (P0 part: process.env flag, `env`-import scan rule, runtime test), 105, 113 (reader); D0 live; sign-in works; the owner runs `pnpm test:boot` on the Mac before deploying | today's code | low, **ships first** |
-| P1 | typed config, synthesis, legacy safety layer, `check:config` | `config/*`, `core/config.ts`, `app.ts`, `security/config.test.ts`, the scan hook list | 10 / ~1.8k | SEC-94, 102; `account_info` and `tools/list` byte-identical to D0 | D0 | low |
+| P1 | typed config model built alongside today's `Config` (not derived from it), synthesis, legacy safety layer, `getGatewayConfig` dark launch, `check:config` self-check (no tag diff; that is P7) | `src/config/{schema,connectors,load,pyramid.config}.ts`, new exports in `core/config.ts`, the dark-launch call in `app.ts`, the scan and shipped-config tests, a frozen copy of the D0 parser under `test/fixtures/`, five new test files under `test/unit/config/`, the self-check runner and its vitest config, `package.json`, `tsconfig.json`, two operator docs | ~20 / ~2.2k, mostly tests | SEC-94, SEC-102 (model-level test; its end-to-end clause lands with the phase where the mail connector consumes the binding, P4c); `account_info` and `tools/list` byte-identical to D0, by construction and guarded by the frozen-parser comparison (§7.7) | D0 | low |
 | P2 | policy resolver; gate over `EffectivePolicy`; `consumeQuotas` method; widened quota, lease and cache key validation | `core/policy.ts`, `core/gate.ts`, `state/*`, `fake-state.ts` | 12 / ~1.5k | SEC-83 property test; gate tests unchanged | D1 | low |
 | P3 | schema v4; new DO methods without callers | `state/bridge-state.ts`, `core/state.ts`, `fake-state.ts` | 8 / ~1.8k | SEC-91 (migration tests at the v4 step); D3 → D2 → D3 rehearsal | D2 | **high: the storage step** |
 | P4a | move protocol code; re-export shims | `protocols/*`, shims, scan paths | ~100 moved, small diff | e2e files unchanged | D3 | low |
@@ -2063,7 +2132,7 @@ them, and a genuine conflict is put to the owner before the design changes. All 
 19. Connector authoring is a first-class deliverable: an authoring guide, a minimal template connector, and a reusable
     conformance test kit every connector in a category must pass.
 20. Delivery: after sign-off, a phased build that keeps typecheck and the test suites green after every phase
-    (baseline today: typecheck clean; `pnpm test` 3,575 pass with 2 expected failures in
+    (baseline after P0: typecheck clean; `pnpm test` 3,611 pass with 2 expected failures in
     test/security/config.test.ts; `pnpm test:e2e` 53/53).
 21. Grant visibility is ANY matching tag: a grant sees a service of an account if at least one of that service's
     effective tags was ticked at consent.

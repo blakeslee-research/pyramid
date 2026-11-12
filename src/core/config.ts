@@ -111,11 +111,27 @@ const SHARED_AUTHORITIES: ReadonlySet<string> = new Set(['common', 'organization
 /** A Google OAuth client ID ("Web application" type). */
 const GOOGLE_CLIENT_ID_RE = /^[0-9]{1,30}-[a-z0-9]{1,64}\.apps\.googleusercontent\.com$/;
 
+/**
+ * The M365_TENANT_ID rule of parseConfig, for the typed config's OAuth apps (src/config/load.ts): `v` is already
+ * lowercased, and is a GUID or a hostname, never one of the shared authorities.
+ */
+export function isValidM365Tenant(v: string): boolean {
+  return !SHARED_AUTHORITIES.has(v) && (GUID_RE.test(v) || parseHostname(v) !== null);
+}
+/** The M365_CLIENT_ID rule of parseConfig: an application GUID. */
+export function isValidM365ClientId(v: string): boolean {
+  return GUID_RE.test(v);
+}
+/** The GMAIL_CLIENT_ID rule of parseConfig: a Google OAuth web client id. */
+export function isValidGoogleClientId(v: string): boolean {
+  return GOOGLE_CLIENT_ID_RE.test(v);
+}
+
 /** Same values as `ANTHROPIC_CIDRS` in auth/ip.ts (core must not import auth). */
 const DEFAULT_CIDRS = ['160.79.104.0/21', '153.61.208.0/20'] as const;
 const DEFAULT_REDIRECT_URIS = ['https://claude.ai/api/mcp/auth_callback', 'https://claude.com/api/mcp/auth_callback'] as const;
 const CIMD_CLIENT_IDS = ['https://claude.ai/oauth/mcp-oauth-client-metadata'] as const;
-const MAILBOX_ROLES: ReadonlySet<string> = new Set<MailboxRole>(['inbox', 'sent', 'drafts', 'trash', 'junk', 'archive']);
+export const MAILBOX_ROLES: ReadonlySet<string> = new Set<MailboxRole>(['inbox', 'sent', 'drafts', 'trash', 'junk', 'archive']);
 const APPLE_MAIL_DOMAINS: ReadonlySet<string> = new Set(['icloud.com', 'me.com', 'mac.com']);
 
 const TZ_RE = /^[A-Za-z][A-Za-z0-9_+-]*(\/[A-Za-z0-9_+-]+){0,2}$/;
@@ -204,9 +220,9 @@ function opt(v: unknown): string | undefined {
 }
 
 const HOST_LABEL = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
-const HOSTNAME_RE = new RegExp(`^${HOST_LABEL}(?:\\.${HOST_LABEL})+$`);
+export const HOSTNAME_RE = new RegExp(`^${HOST_LABEL}(?:\\.${HOST_LABEL})+$`);
 
-function parseHostname(v: string | undefined): string | null {
+export function parseHostname(v: string | undefined): string | null {
   if (v === undefined || v.length > 253 || !HOSTNAME_RE.test(v)) return null;
   const tld = v.slice(v.lastIndexOf('.') + 1);
   if (/^\d+$/.test(tld)) return null; // not an IPv4 literal
@@ -296,7 +312,7 @@ function parseExtraRedirect(v: string): string | null {
   return v;
 }
 
-function parseMailboxOverrides(v: string): Partial<Record<MailboxRole, string>> | null {
+export function parseMailboxOverrides(v: string): Partial<Record<MailboxRole, string>> | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(v);
@@ -522,7 +538,7 @@ export function parseConfig(env: Env): Config {
   });
 }
 
-const CONFIG_VARS = [
+export const CONFIG_VARS = [
   'PUBLIC_HOSTNAME', 'MAIL_ADDRESS', 'IMAP_USERNAME', 'DAV_USERNAME', 'OWNER_TIMEZONE', 'OUTBOUND_ALLOWLIST',
   'CALENDAR_WRITE_SHARED', 'CAP_MAIL_READ', 'CAP_MAIL_WRITE', 'CAP_MAIL_SEND', 'CAP_CALENDAR_READ', 'CAP_CALENDAR_WRITE',
   'CAP_CONTACTS_READ', 'CAP_CONTACTS_WRITE', 'OAUTH_CLIENT_MODE', 'OAUTH_EXTRA_REDIRECT_URI', 'IP_ALLOWLIST_MODE',
@@ -533,7 +549,7 @@ const CONFIG_VARS = [
 ] as const;
 
 /** Memo key: every var value plus secret presence (and SETUP_TOKEN strength) and rate-limit binding presence. No secret value. */
-function configKey(env: Env): string {
+export function configKey(env: Env): string {
   const e = env as unknown as Record<string, unknown>;
   const vars = CONFIG_VARS.map((k) => (typeof e[k] === 'string' ? e[k] : null));
   const pw = typeof e.APPLE_APP_PASSWORD === 'string' && e.APPLE_APP_PASSWORD.length > 0;

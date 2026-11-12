@@ -151,11 +151,15 @@ snapshot, write whose `item` or `owner` differs from the recorded snapshot's.
 
 **SEC-77. Owner-configured hosts (P4b for manifest hosts and host patterns, which SEC-98 builds on; P8 for hosts
 from config).** Every host from config, from a manifest, or matched by a manifest pattern
-(including DAV hrefs and redirect targets) is a DNS name passing `HOSTNAME_RE` (`src/core/config.ts:206`), with no IP
-literal, userinfo or port; is not `PUBLIC_HOSTNAME` or under it; and is not `localhost`, `*.local`, `*.internal`,
+(including DAV hrefs and redirect targets) is a lowercase DNS name passing `HOSTNAME_RE` (`src/core/config.ts:206`), with no IP
+literal, userinfo or port; is refused as an IP literal when its last label is a number in any form the URL parser
+accepts (all digits, covering decimal and octal, or `0x`-prefixed hexadecimal, including bare `0x`), and whenever the URL
+parser's canonical hostname differs from the configured string; is not `PUBLIC_HOSTNAME` or under it; and is not `localhost`, `*.local`, `*.internal`,
 `*.arpa` or `*.workers.dev`. Ports are fixed: HTTPS 443; IMAP 993 over TLS; SMTP 465 over TLS, or 587 with mandatory
 STARTTLS and a pinned `expectedServerHostname`; a port setting must be in the manifest's allowed list. *Test:*
-`unit/config/hosts.test.ts`, `unit/core/egress.test.ts`, a manifest evaluation test over `CONNECTORS`.
+`unit/config/hosts.test.ts` (including the IP-literal forms `127.0.0.0x1`, `0x7f.0x1`, `0x7f000001`, `2130706433` and
+`127.1`, a bare `0x` last label, uppercase names, and names the URL parser canonicalizes differently),
+`unit/core/egress.test.ts`, a manifest evaluation test over `CONNECTORS`.
 
 **SEC-78. Connectors never receive credentials (P4b).** Passwords, bearer, refresh and access tokens never reach
 connector code. The core performs IMAP and SMTP logins and attaches Basic and bearer headers. A `custom` connector
@@ -265,8 +269,12 @@ for one account never opens under another. *Test:* `unit/gateway/oauth/seal.test
 
 **SEC-94. Config validation (P1, P8).** Config problems fail closed as in D§7.3 and never echo values. A duplicate
 account id removes both entries. An undeclared tag is an error, never a new tag. A secret name must match the pattern,
-name a non-empty string in `env`, and not be a binding name, a var name or a reserved secret. *Test:*
-`unit/config/load.test.ts`, `security/config.test.ts`.
+name a non-empty string in `env`, and not be a binding name, a var name or a reserved secret. At runtime the reserved
+names are constant lists (binding names, every recognized configuration variable, the two reserved secrets), because
+the loader cannot read `wrangler.jsonc`. A config issue never carries a configured value, and carries `account` only
+when the id itself is valid. A config-supplied key is only ever looked up as an own property (`constructor` and
+`__proto__` are ordinary unknown names), and a value that is not a plain object fails closed for its position. *Test:* `unit/config/load.test.ts`; `security/config.test.ts`, which compares the constant
+lists with `wrangler.jsonc` and checks the shipped config.
 
 **SEC-95. Work-mail writes (P9).** A write or send on an OAuth mail binding needs the binding's `ops.write`/`ops.send`,
 no `readOnly` at any level, and a link whose stored scopes include that op's scopes. Write routes and the send recipe
@@ -295,7 +303,8 @@ unanchored and suffix-escaping fixtures.
 `wrangler.jsonc` also carries `disallow_importable_env`, which cannot ship earlier because the Cloudflare vitest
 plugin's runtime imports `env` from `cloudflare:workers` and every test run would fail to start; only `core/secrets.ts`
 reads secrets; only it indexes `env` with a computed key (with `configKey`, `src/core/config.ts:537-543`, exempted by
-name); `process` appears nowhere else; `cloudflare:workers` is imported only for `DurableObject` and
+name; `src/config/load.ts` performs exactly such a computed lookup for the secret-name rule and the memo, so P4b must
+either route it through `core/secrets.ts` or exempt it explicitly); `process` appears nowhere else; `cloudflare:workers` is imported only for `DurableObject` and
 `WorkerEntrypoint`. *Test, P0:* `security/config.test.ts` pins the `process.env` flag in the shipped config; the
 `source-scan.test.ts` rule forbidding the `env` import under `src/`; `security/env-isolation.test.ts` asserts at runtime
 that `process.env` holds no secret. *Test, P4b:* `security/config.test.ts` pins `disallow_importable_env`; the
@@ -314,13 +323,18 @@ stored scopes do not cover an op's scopes refuses that op with `disabled{reason:
 stored scopes exceed the requested set is refused, its sealed token deleted, and it is revoked at the provider where an
 endpoint exists. *Test:* `unit/gateway/oauth/scopes.test.ts`.
 
-**SEC-102. Legacy safety variables restrict (P1).** Once accounts are declared, every legacy safety variable that is
-present (`OUTBOUND_ALLOWLIST`, `LIMIT_*_PER_DAY`, `CAP_*`) is folded into the policy meet as a most-restrictive layer as
-specified in D§7.6, and `MAILBOX_OVERRIDES` keeps assigning folder roles as the `icloud` mail binding's
-`mailboxOverrides` unless that binding sets its own; each is reported with `legacy_env_restricting` and listed on the
-removal checklist. *Test:* `unit/config/legacy.test.ts` over every variable with valid, empty and invalid values,
-including a `MAILBOX_OVERRIDES` that makes a non-standard folder the Sent role, after which a move into it is still
-refused.
+**SEC-102. Legacy safety variables restrict (P1, P4c).** Once accounts are declared, every legacy safety variable that
+is present (`OUTBOUND_ALLOWLIST`, `LIMIT_*_PER_DAY`, `CAP_*`; "present" is defined per variable in D§7.6: for the
+capability switches only an undefined variable is absent, and any defined value other than the exact string `"true"`,
+including JSON `null`, a number or a boolean, restricts) is folded
+into the policy meet as a most-restrictive layer, and `MAILBOX_OVERRIDES` keeps assigning folder roles as the `icloud`
+mail binding's `mailboxOverrides` unless that binding sets its own; each restricting variable is reported with
+`legacy_env_restricting` and listed on the removal checklist. For every legacy safety variable the layer is at least as
+restrictive as today's parser for the same value, including non-string values. The layer exists only in declared mode.
+*Test, P1:* `unit/config/legacy.test.ts` over every variable with valid, empty, invalid and non-string values, at the model level: the layer
+reaches the binding (including a `MAILBOX_OVERRIDES` that makes a non-standard folder the Sent role) and a declaration
+can never loosen it. *Test, P4c:* the end-to-end clause, added in the phase where the mail connector consumes the
+binding: a move into a legacy-overridden Sent or Drafts folder is still refused once accounts are declared.
 
 **SEC-103. `account_info` is scoped (P7).** Usage, limits, health, tag names and account ids in `account_info` cover
 only the grant's visible bindings; global-scope counters appear only for a v2 grant whose consent chose "Everything,

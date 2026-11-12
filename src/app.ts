@@ -1,6 +1,7 @@
 // Composition root (DESIGN §2.2, §5.1). The only place that wires config, deps, the auth front and the MCP handler.
 import { createAuthFront } from './auth/front';
 import { runMaintenance } from './auth/maintenance';
+import { getGatewayConfig } from './config/load';
 import { getConfig, isBridgeDisabled, type Config } from './core/config';
 import { createRequestScope, newCorrelationId, type AppDeps } from './core/context';
 import { createEgress } from './core/egress';
@@ -69,6 +70,13 @@ export async function handleFetch(req: Request, env: Env, ctx: ExecutionContext)
       res = unavailable(cid);
     } else {
       const cfg = getConfig(env);
+      // P1 dark launch (GATEWAY-DESIGN §18): build and validate the gateway model; the result is not used yet. A
+      // failure is logged by error class only and never affects the request.
+      try {
+        getGatewayConfig(env);
+      } catch (e) {
+        log.warn('config', { cid, reason: 'gateway_config_error', errName: e instanceof Error ? e.constructor.name : typeof e });
+      }
       if (cfg.problems.includes('hostname_invalid') || !env.OAUTH_KV || !env.STATE) {
         log.error('config', { cid, reason: cfg.problems.includes('hostname_invalid') ? 'hostname_invalid' : 'binding_missing' });
         res = unavailable(cid);

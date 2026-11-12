@@ -546,3 +546,13 @@ First check `account_info` (from Claude) and the owner page: they show the capab
 | `m365_config_invalid`, `gmail_config_invalid` | A work account is configured (a variable is set or its switch is on) but an address, tenant or client id is missing or malformed (`common`, `organizations` and `consumers` are not accepted as tenant); that account is off | Set all of its variables as in DEPLOY.md §14, or clear them all. |
 | `m365_client_secret_missing`, `gmail_client_secret_missing` | The account's client secret is not set; it cannot be linked or used | `pnpm exec wrangler secret put M365_CLIENT_SECRET` (or `GMAIL_CLIENT_SECRET`). |
 | `linked_token_key_missing` | A work account is configured but `LINKED_TOKEN_KEY` is missing or weak; no work account can be linked or used | Generate one with `openssl rand -base64 36` and `wrangler secret put LINKED_TOKEN_KEY`; then link again. |
+
+### Checking the gateway config file
+
+`src/config/pyramid.config.ts` is the typed config of the Pyramid gateway ([DESIGN.md](DESIGN.md) §4.4). It declares no accounts yet, so the bridge still builds everything from the variables in `wrangler.jsonc` and behaves exactly as before. To validate the file against those variables before a deploy, run:
+
+```sh
+pnpm run check:config
+```
+
+It prints one line, for example `0 problems, synthesized: icloud{mail,calendar,contacts}`, then one line per issue code (codes, account ids and variable names only, never values), and exits non-zero if any issue other than the informational `legacy_env_restricting` is found. Secrets are not read: stand-ins are used, so the check cannot tell you that a real secret is unset on the deployed worker; that shows up at runtime as a missing-secret issue (`secret_missing`) for the binding that needs it. Once accounts are declared, it also prints the list of legacy variables that are safe to remove (those that still appear in `wrangler.jsonc` but no longer restrict anything). The checklist for removing legacy variables from `wrangler.jsonc` arrives with the update that declares accounts in this file; until then, change nothing.
