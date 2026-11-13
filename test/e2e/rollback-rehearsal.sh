@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
 # Rollback rehearsal for a schema deploy step, with REAL Worker builds (`pnpm run test:rehearsal`; GATEWAY-DESIGN §13.3,
-# SEC-91). One persisted local store is opened in turn by the previous deploy step (D2, commit b73d3e8, schema v3) and by
-# this tree (D3, schema v4), each under `wrangler dev --local`:
+# SEC-91). One persisted local store is opened in turn by the previous deploy step (D4c-0a, commit daa6545, schema v4) and
+# by this tree (D4c-0b, schema v5), each under `wrangler dev --local`:
 #
-#   1/4  D2 on an empty store       builds schema v3; a passkey challenge key and a setup lockout are stored
-#   2/4  D3 opens the D2 store      v4 runs once: version 4, min_reader 3; the D2 rows read back unchanged
-#   3/4  D2 reopens the v4 store    the one-step rollback: it opens (min_reader 3 <= 3), reads the same rows, writes nothing
-#   4/4  D3 reopens the store       the roll-forward again: nothing re-runs, nothing is lost
+#   1/4  D4c-0a on an empty store         builds schema v4 (min_reader 3, no `control.mail_remove_to`); a passkey
+#                                         challenge key, the WebAuthn user id and a setup lockout are stored
+#   2/4  D4c-0b opens the D4c-0a store    v5 runs once: version 5, min_reader still 3, `mail_remove_to` = 'archive';
+#                                         the control row's identity fields and the lockout read back unchanged
+#   3/4  D4c-0a reopens the v5 store      the one-step rollback: it opens (min_reader 3 <= 4), reads the same rows,
+#                                         and changes neither schema_meta, the table definitions nor the new column
+#   4/4  D4c-0b reopens the store         the roll-forward again: nothing re-runs, nothing is lost
+#
+# What each schema step expects lives in the constants at the top of the script (the labels, the previous commit, the
+# expected schema_meta of each side, and the query and answers that tell the two schemas apart), so the next schema step
+# changes only those constants.
 #
 # After each start it calls two unauthenticated routes that construct the Durable Object and read its state:
 # POST /setup/options (lockout rows; the setup lockout written in step 1 must answer 429 'locked' in every later step) and
 # POST /owner/login/options (lockout rows and the stored challenge key). After each stop it reads `schema_meta`, the
-# control row and the table list straight from the persisted SQLite file (node:sqlite, read-only).
+# control row, the table list and every table definition straight from the persisted SQLite file (node:sqlite, read-only).
 #
 # Nothing is written to the repository or its git metadata: the previous tree is `git archive`d into a throwaway
 # directory outside the repository (with a symlink to this repository's node_modules), the wrangler configurations, the
@@ -20,7 +27,7 @@
 #
 #   pnpm run test:rehearsal                                # or: bash test/e2e/rollback-rehearsal.sh
 #   REHEARSAL_KEEP=1 pnpm run test:rehearsal               # keep the throwaway directory (logs, store) for inspection
-#   REHEARSAL_PREVIOUS_REF=<commit> pnpm run test:rehearsal   # rehearse against another previous commit (default b73d3e8)
+#   REHEARSAL_PREVIOUS_REF=<commit> pnpm run test:rehearsal   # rehearse against another previous commit (default daa6545)
 #   REHEARSAL_CURRENT_TREE=<abs dir> pnpm run test:rehearsal  # rehearse another "current" tree (default: this checkout)
 #
 # Portable: bash 3.2 (macOS /bin/bash) and bash 5.x, BSD or GNU userlands. Unlike boot-smoke.sh it does not depend on a
@@ -33,15 +40,33 @@
 set -eu
 set -o pipefail
 
+# --- what this schema step expects (change only these at the next schema step) -----------------------------------------
+PREVIOUS_LABEL="D4c-0a"                 # the deploy step a one-step rollback returns to
+CURRENT_LABEL="D4c-0b"                  # this tree
+PREVIOUS_DEFAULT_REF="daa6545"          # the previous deploy step's commit
+PREVIOUS_SCHEMA="v4"
+CURRENT_SCHEMA="v5"
+# schema_meta as the previous code leaves an empty store, and as the current code leaves any store (min_reader stays 3).
+PREVIOUS_META='[{"k":"min_reader","v":3},{"k":"version","v":4}]'
+CURRENT_META='[{"k":"min_reader","v":3},{"k":"version","v":5}]'
+# What the current schema adds: the exact shape of the new column (absent under the previous schema), and its value.
+ADDED_Q="SELECT name, type, \"notnull\" AS nn, dflt_value AS d FROM pragma_table_info('control') WHERE name = 'mail_remove_to'"
+ADDED_PREVIOUS='[]'
+ADDED_CURRENT='[{"name":"mail_remove_to","type":"TEXT","nn":1,"d":"'"'archive'"'"}]'
+ADDED_VALUE_Q="SELECT mail_remove_to FROM control"
+ADDED_VALUE='[{"mail_remove_to":"archive"}]'
+ADDED_TEXT="mail_remove_to = 'archive'"
+# -------------------------------------------------------------------------------------------------------------------------
+
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-PREVIOUS_REF="${REHEARSAL_PREVIOUS_REF:-b73d3e8}"
+PREVIOUS_REF="${REHEARSAL_PREVIOUS_REF:-$PREVIOUS_DEFAULT_REF}"
 CURRENT_TREE="${REHEARSAL_CURRENT_TREE:-$ROOT}"
 HOST="${REHEARSAL_HOST:-rehearsal.example.com}"
 ORIGIN="https://$HOST"
 WRANGLER="$ROOT/node_modules/wrangler/bin/wrangler.js"
 READY_TIMEOUT="${REHEARSAL_READY_TIMEOUT:-120}"
 
-NOT_SAFE="rehearsal: it is NOT safe to deploy D3 until this rehearsal passes."
+NOT_SAFE="rehearsal: it is NOT safe to deploy $CURRENT_LABEL (schema $CURRENT_SCHEMA) until this rehearsal passes: a one-step rollback to $PREVIOUS_LABEL might not open its store."
 TRAPPED=0        # 1 once the cleanup trap is installed (it then prints the NOT_SAFE line as the very last output)
 INTERRUPTED=0    # set by the INT / TERM trap
 
@@ -280,63 +305,75 @@ NEW_TABLES_Q="SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('
 ACCOUNT_COLS_Q="SELECT count(*) AS n FROM pragma_table_info('audit') WHERE name = 'account' UNION ALL SELECT count(*) FROM pragma_table_info('backups') WHERE name = 'account'"
 CONTROL_Q="SELECT webauthn_user_id IS NOT NULL AS u, challenge_key IS NOT NULL AS k, webauthn_user_id || '/' || challenge_key AS v FROM control"
 LOCK_Q="SELECT scope, locked_until > 0 AS locked FROM lockouts ORDER BY scope, ip_key"
+META_Q="SELECT k, v FROM schema_meta ORDER BY k"
+# Every table and index definition (SQLite's own and Cloudflare's internal tables excluded): a schema change by either
+# side after step 2 shows up here.
+SCHEMA_Q="SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\' ORDER BY type, name"
 
 # Every step: the setup lockout written in step 1 answers 429 'locked'; the login options route answers with a challenge.
 check_reads() {
   expect_post /setup/options "{\"setupToken\":\"$token\"}" 429 '"error":"locked"'
   expect_post /owner/login/options '{}' 200 '"challenge"'
 }
-check_v4_store() {
-  expect_sql "SELECT k, v FROM schema_meta ORDER BY k" '[{"k":"min_reader","v":3},{"k":"version","v":4}]'
+# The store as the current code leaves it, after any step from 2 on: the current schema_meta, the per-account tables and
+# account columns (from v4), the added column with its exact shape and default, the control row's identity fields and the
+# lockout exactly as step 1 stored them, and (once recorded after step 2) every table definition unchanged.
+check_current_store() {
+  expect_sql "$META_Q" "$CURRENT_META"
   expect_sql "$NEW_TABLES_Q" "$V4_TABLES"
   expect_sql "$ACCOUNT_COLS_Q" '[{"n":1},{"n":1}]'
+  expect_sql "$ADDED_Q" "$ADDED_CURRENT"
+  expect_sql "$ADDED_VALUE_Q" "$ADDED_VALUE"
   expect_sql "$CONTROL_Q" "$CONTROL_1"
   expect_sql "$LOCK_Q" "$LOCKS_1"
   expect_sql "SELECT count(*) AS n FROM linked_accounts" '[{"n":0}]'
+  if [ -n "${SCHEMA_2:-}" ]; then expect_sql "$SCHEMA_Q" "$SCHEMA_2"; fi
 }
 
 # --- 1/4: the previous code on an empty store ------------------------------------------------------------------------
-STEP="1/4 (D2 on an empty store)"
-start_worker d2-first "$PREV"
+STEP="1/4 ($PREVIOUS_LABEL on an empty store)"
+start_worker previous-first "$PREV"
 expect_post /setup/options "{\"setupToken\":\"$token\"}" 200 '"challenge"'
 expect_post /owner/login/options '{}' 200 '"challenge"'
 for i in 1 2 3 4 5; do expect_post /setup/options '{"setupToken":"wrong-token"}' 403 'invalid_setup_token'; done
 check_reads
 stop_worker
-expect_sql "SELECT k, v FROM schema_meta ORDER BY k" '[{"k":"version","v":3}]'
-expect_sql "$NEW_TABLES_Q" '[]'
-expect_sql "$ACCOUNT_COLS_Q" '[{"n":0},{"n":0}]'
+expect_sql "$META_Q" "$PREVIOUS_META"
+expect_sql "$NEW_TABLES_Q" "$V4_TABLES"
+expect_sql "$ACCOUNT_COLS_Q" '[{"n":1},{"n":1}]'
+expect_sql "$ADDED_Q" "$ADDED_PREVIOUS"
 CONTROL_1="$(sql "$CONTROL_Q")"
 case "$CONTROL_1" in '[{"u":1,"k":1,'*) ;; *) fail "the control row lacks the WebAuthn user id or the challenge key: $CONTROL_1" ;; esac
 LOCKS_1="$(sql "$LOCK_Q")"
 case "$LOCKS_1" in *'"scope":"setup","locked":1'*) ;; *) fail "no setup lockout was stored: $LOCKS_1" ;; esac
-say "step $STEP: OK (schema v3; challenge key, WebAuthn user id and a setup lockout stored)"
+say "step $STEP: OK (schema $PREVIOUS_SCHEMA, min_reader 3, without the $CURRENT_SCHEMA column; challenge key, WebAuthn user id and a setup lockout stored)"
 
 # --- 2/4: this code opens the previous code's store --------------------------------------------------------------------
-STEP="2/4 (D3 opens the D2 store)"
-start_worker d3-first "$CURRENT_TREE"
+STEP="2/4 ($CURRENT_LABEL opens the $PREVIOUS_LABEL store)"
+start_worker current-first "$CURRENT_TREE"
 check_reads
 stop_worker
-check_v4_store
-say "step $STEP: OK (schema v4, min_reader 3; the D2 rows read back unchanged)"
+check_current_store
+SCHEMA_2="$(sql "$SCHEMA_Q")"
+say "step $STEP: OK (schema $CURRENT_SCHEMA, min_reader 3, $ADDED_TEXT; the $PREVIOUS_LABEL rows read back unchanged)"
 
 # --- 3/4: the one-step rollback ----------------------------------------------------------------------------------------
-STEP="3/4 (D2 reopens the v4 store: the one-step rollback)"
-start_worker d2-rollback "$PREV"
+STEP="3/4 ($PREVIOUS_LABEL reopens the $CURRENT_SCHEMA store: the one-step rollback)"
+start_worker previous-rollback "$PREV"
 check_reads
 expect_post /setup/options '{"setupToken":"wrong-token"}' 429 '"error":"locked"'
 stop_worker
-check_v4_store
-say "step $STEP: OK (opened, read the same rows, wrote no schema change)"
+check_current_store
+say "step $STEP: OK (opened, read the same rows, wrote no schema change; $ADDED_TEXT kept)"
 
 # --- 4/4: roll forward again -------------------------------------------------------------------------------------------
-STEP="4/4 (D3 reopens the store: roll forward again)"
-start_worker d3-again "$CURRENT_TREE"
+STEP="4/4 ($CURRENT_LABEL reopens the store: roll forward again)"
+start_worker current-again "$CURRENT_TREE"
 check_reads
 stop_worker
-check_v4_store
+check_current_store
 say "step $STEP: OK (nothing re-ran, nothing lost)"
 
 STEP="end"
 if [ "$HAD_DOT_WRANGLER" = 0 ] && [ -e "$ROOT/.wrangler" ]; then fail "wrangler created $ROOT/.wrangler"; fi
-say "OK — D2 -> D3 -> D2 -> D3 on one persisted store ($PREVIOUS_REF -> $CURRENT_TREE)"
+say "OK — $PREVIOUS_LABEL -> $CURRENT_LABEL -> $PREVIOUS_LABEL -> $CURRENT_LABEL on one persisted store ($PREVIOUS_REF -> $CURRENT_TREE)"

@@ -1353,7 +1353,7 @@ Otherwise, for each master VEVENT, instances come from the guarded iterator with
 
 **Update (read-modify-write).**
 1. Pre-write probe (§9.4) and `checkCalendarWrite`.
-2. GET the resource; an etag mismatch → `conflict`.
+2. GET the resource; an etag mismatch → `conflict`. Tags are compared as the same version (RFC 9110 weak comparison, `sameEtagVersion` in `src/core/etag.ts`), and `If-Match` carries the strong form of the tag just read.
 3. Parse it and apply rule 3 over all VEVENTs.
 4. Change only the touched properties; bump SEQUENCE, DTSTAMP and LAST-MODIFIED.
 5. Serialize the whole VCALENDAR with `toString()`, then run `assertParticipants`.

@@ -236,3 +236,68 @@ describe('SoftAuthenticator', () => {
     expect(tv.verified).toBe(false);
   });
 });
+
+// Schema v5 (D4c-0b): FakeState's getMailRemoveDefault / setMailRemoveDefault behave like BridgeState's (the real object
+// runs the same assertions in test/unit/state/mail-remove.test.ts), and go through the fake's call recording.
+describe('FakeState: the removed-mail preference (schema v5)', () => {
+  const INVALID: readonly unknown[] = ['Trash', 'ARCHIVE', '', 'junk', null, undefined, 1, true, {}, ['trash']];
+
+  it('defaults to archive, round-trips to trash and back, and records every call', async () => {
+    const s = new FakeState();
+    expect(s.mailRemoveTo).toBe('archive');
+    expect(await s.getMailRemoveDefault()).toBe('archive');
+    await s.setMailRemoveDefault('trash');
+    expect(s.mailRemoveTo).toBe('trash');
+    expect(await s.getMailRemoveDefault()).toBe('trash');
+    await s.setMailRemoveDefault('archive');
+    expect(await s.getMailRemoveDefault()).toBe('archive');
+    expect(s.calls.map((c) => [c.method, c.args])).toEqual([
+      ['getMailRemoveDefault', []], ['setMailRemoveDefault', ['trash']], ['getMailRemoveDefault', []],
+      ['setMailRemoveDefault', ['archive']], ['getMailRemoveDefault', []],
+    ]);
+  });
+
+  it('refuses every other value with a plain invalid-argument Error naming `to`, and keeps the stored value', async () => {
+    const s = new FakeState();
+    await s.setMailRemoveDefault('trash');
+    for (const v of INVALID) {
+      const e: unknown = await s.setMailRemoveDefault(v as 'trash').then(() => undefined, (x: unknown) => x);
+      expect(e, String(v)).toBeInstanceOf(Error);
+      expect(e).not.toBeInstanceOf(BridgeError);
+      expect((e as Error).message).toBe('fake-state: invalid argument to');
+      expect(s.mailRemoveTo).toBe('trash');
+    }
+    expect(await s.getMailRemoveDefault()).toBe('trash');
+    expect(s.callCount('setMailRemoveDefault')).toBe(1 + INVALID.length);
+  });
+
+  it('reads any stored value other than exactly trash as archive', async () => {
+    const s = new FakeState();
+    for (const raw of ['junk', 'Trash', 'TRASH', ' trash', '', 'archive']) {
+      s.mailRemoveTo = raw;
+      expect(await s.getMailRemoveDefault(), raw).toBe('archive');
+    }
+    s.mailRemoveTo = 'trash';
+    expect(await s.getMailRemoveDefault()).toBe('trash');
+  });
+
+  it('honours failNext for both methods without changing the value', async () => {
+    const s = new FakeState();
+    s.failNext('getMailRemoveDefault');
+    await expect(s.getMailRemoveDefault()).rejects.toThrow('fake-state: injected getMailRemoveDefault failure');
+    expect(await s.getMailRemoveDefault()).toBe('archive');
+    s.failNext('setMailRemoveDefault');
+    await expect(s.setMailRemoveDefault('trash')).rejects.toThrow('fake-state: injected setMailRemoveDefault failure');
+    expect(s.mailRemoveTo).toBe('archive');
+    await s.setMailRemoveDefault('trash');
+    expect(s.mailRemoveTo).toBe('trash');
+  });
+
+  it('leaves getControl\'s shape unchanged and reports schema v5 (min_reader 3) in storageStats', async () => {
+    const s = new FakeState();
+    await s.setMailRemoveDefault('trash');
+    expect(Object.keys(await s.getControl()).sort()).toEqual(
+      ['circuit', 'connectArmedUntil', 'grantsNotBefore', 'hasCredentials', 'killSwitch', 'oauthClientId']);
+    expect(await s.storageStats()).toMatchObject({ schemaVersion: 5, minReader: 3, codeVersion: 5 });
+  });
+});

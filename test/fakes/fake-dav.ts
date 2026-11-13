@@ -3,7 +3,7 @@
 //
 // Supports: PROPFIND (Depth 0/1, named props or allprop), REPORT (calendar-query, calendar-multiget,
 // addressbook-multiget, addressbook-query, sync-collection), GET, PUT (If-Match / If-None-Match: *), DELETE (If-Match),
-// strong ETags, getctag/sync-token per collection, Basic auth checking, injected faults (status codes, network
+// strong ETags (opt-in `etagStyle` shows them weak where iCloud does), getctag/sync-token per collection, Basic auth checking, injected faults (status codes, network
 // errors before or after the write is applied), redirects, and custom per-route handlers / fixture bodies.
 // Routing ignores the host (both p42-caldav and caldav share one path space); the host is recorded in `requests`.
 import { escapeXml, childNamed, childrenNamed, NS, parseXml, type XmlNode } from '../../src/dav/xml';
@@ -90,7 +90,19 @@ export interface FakeDavOptions {
   calHost?: string; cardHost?: string;
   /** PUT responses carry no ETag header (exercises the PROPFIND fallback). */
   omitPutEtag?: boolean;
+  /** How stored (always strong) tags are shown; default 'strong' (see FakeEtagStyle). */
+  etagStyle?: FakeEtagStyle;
 }
+
+/**
+ * How the fake shows its tags (D4c-0a). Stored tags are always strong `"eN"`; only what is shown changes.
+ *  - 'strong' (default): every tag as stored.
+ *  - 'weak-get': only the GET `ETag` header is weak (`W/"eN"`), the live iCloud observation.
+ *  - 'weak-all': the GET header, the PUT response header and the getetag prop are weak; the server still holds the
+ *    strong tag, so `If-Match: "eN"` succeeds.
+ *  - 'weak-only': as 'weak-all', but no strong validator exists: any If-Match other than `*` gets 412.
+ */
+export type FakeEtagStyle = 'strong' | 'weak-get' | 'weak-all' | 'weak-only';
 
 export class FakeDav {
   readonly requests: FakeDavRequest[] = [];
@@ -100,6 +112,8 @@ export class FakeDav {
   readonly calHost: string;
   readonly cardHost: string;
   omitPutEtag: boolean;
+  /** Public and mutable (like omitPutEtag) so a bed built elsewhere can switch it. */
+  etagStyle: FakeEtagStyle;
   authFailure = false;
   private readonly opts: FakeDavOptions;
   private readonly injects: InjectRule[] = [];
@@ -114,6 +128,7 @@ export class FakeDav {
     this.calHost = opts.calHost ?? 'p42-caldav.icloud.com';
     this.cardHost = opts.cardHost ?? 'p42-contacts.icloud.com';
     this.omitPutEtag = opts.omitPutEtag === true;
+    this.etagStyle = opts.etagStyle ?? 'strong';
     this.nodes.set('/', { path: '/', kind: 'root', opts: {}, seq: 0, changes: [] });
   }
 
@@ -291,6 +306,18 @@ export class FakeDav {
     return `"e${++this.etagSeq}"`;
   }
 
+  /** The stored tag as `etagStyle` shows it at `where` (identity under the default 'strong'). */
+  private shownEtag(tag: string, where: 'get' | 'put' | 'prop'): string {
+    const s = this.etagStyle;
+    const weak = s === 'weak-all' || s === 'weak-only' || (s === 'weak-get' && where === 'get');
+    return weak ? `W/${tag}` : tag;
+  }
+
+  /** 'weak-only' has no strong validator, so every If-Match except `*` fails (RFC 9110 strong comparison). */
+  private noStrongMatch(ifMatch: string): boolean {
+    return this.etagStyle === 'weak-only' && ifMatch.trim() !== '*';
+  }
+
   private noteChange(path: string): void {
     const parent = this.nodes.get(parentOf(path));
     if (parent === undefined) return;
@@ -320,7 +347,7 @@ export class FakeDav {
     if (res !== undefined) {
       const data = escapeXml(res.body);
       return {
-        [D('getetag')]: escapeXml(res.etag),
+        [D('getetag')]: escapeXml(this.shownEtag(res.etag, 'prop')),
         [D('getcontenttype')]: escapeXml(res.contentType),
         [D('resourcetype')]: '',
         [C('calendar-data')]: path.endsWith('.ics') ? data : null,
@@ -467,7 +494,7 @@ export class FakeDav {
   private get(r: FakeDavRequest): Response {
     const res = this.resources.get(r.path);
     if (res === undefined) return new Response(null, { status: this.nodes.has(r.path) ? 405 : 404 });
-    return new Response(res.body, { status: 200, headers: { ETag: res.etag, 'Content-Type': res.contentType } });
+    return new Response(res.body, { status: 200, headers: { ETag: this.shownEtag(res.etag, 'get'), 'Content-Type': res.contentType } });
   }
 
   private put(r: FakeDavRequest): Response {
@@ -479,11 +506,11 @@ export class FakeDav {
     const ifNoneMatch = r.headers.get('if-none-match');
     const ifMatch = r.headers.get('if-match');
     if (ifNoneMatch !== null && ifNoneMatch.trim() === '*' && existing !== undefined) return new Response(null, { status: 412 });
-    if (ifMatch !== null && (existing === undefined || (ifMatch.trim() !== '*' && ifMatch.trim() !== existing.etag))) {
+    if (ifMatch !== null && (existing === undefined || (ifMatch.trim() !== '*' && ifMatch.trim() !== existing.etag) || this.noStrongMatch(ifMatch))) {
       return new Response(null, { status: 412 });
     }
     const etag = this.putResource(r.path, r.body, r.headers.get('content-type') ?? undefined);
-    const headers: Record<string, string> = this.omitPutEtag ? {} : { ETag: etag };
+    const headers: Record<string, string> = this.omitPutEtag ? {} : { ETag: this.shownEtag(etag, 'put') };
     return new Response(null, { status: existing === undefined ? 201 : 204, headers });
   }
 
@@ -492,7 +519,7 @@ export class FakeDav {
     const existing = this.resources.get(r.path);
     if (existing === undefined) return new Response(null, { status: 404 });
     const ifMatch = r.headers.get('if-match');
-    if (ifMatch !== null && ifMatch.trim() !== '*' && ifMatch.trim() !== existing.etag) return new Response(null, { status: 412 });
+    if (ifMatch !== null && ((ifMatch.trim() !== '*' && ifMatch.trim() !== existing.etag) || this.noStrongMatch(ifMatch))) return new Response(null, { status: 412 });
     this.deleteResource(r.path);
     return new Response(null, { status: 204 });
   }

@@ -2,6 +2,7 @@
 // Hrefs are kept exactly as received (only surrounding whitespace is trimmed; never percent-decoded);
 // a response whose href fails isValidHref is skipped and logged, never fatal.
 import { BridgeError } from '../../core/errors';
+import { strongEtag } from '../../core/etag';
 import type { Logger } from '../../core/log';
 import { isValidHref } from './href';
 import { childNamed, childrenNamed, NS, parseXml, type XmlNode } from './xml';
@@ -77,6 +78,17 @@ export function propOk(r: DavResponse, clarkName: string): XmlNode | null {
     if (p !== undefined) return p;
   }
   return null;
+}
+
+/**
+ * A response's {DAV:}getetag (from a 2xx propstat): the trimmed text in strong form (D4c-0a; src/core/etag.ts), or null
+ * when absent, not 2xx, or empty. The one place a getetag value is read from XML.
+ */
+export function getetagOf(r: DavResponse): string | null {
+  const p = propOk(r, D('getetag'));
+  if (p === null) return null;
+  const t = p.text.trim();
+  return t.length > 0 ? strongEtag(t) : null;
 }
 
 /** The trimmed text of the first {DAV:}href child of a prop (e.g. current-user-principal), or null. */

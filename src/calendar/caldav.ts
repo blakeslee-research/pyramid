@@ -8,7 +8,7 @@ import type { CalendarInfo } from '../core/services';
 import type { DavClient } from '../protocols/dav/client';
 import type { DavHome } from '../protocols/dav/discovery';
 import { pathFromHref, resolveResourcePath } from '../protocols/dav/href';
-import { hasResourceType, propOk, type DavResponse } from '../protocols/dav/multistatus';
+import { getetagOf, hasResourceType, propOk, type DavResponse } from '../protocols/dav/multistatus';
 import { childrenNamed, el, NS, renderXml, type XmlNode } from '../protocols/dav/xml';
 
 /**
@@ -232,8 +232,7 @@ export class CalDav {
       if (parentCollection(path) !== calendarPath) continue;
       const data = propOk(r, C('calendar-data'));
       if (data === null) continue;
-      const etag = propOk(r, D('getetag'))?.text.trim() ?? null;
-      out.push({ path, etag: etag === '' ? null : etag, ics: data.text });
+      out.push({ path, etag: getetagOf(r), ics: data.text });
     }
     return out;
   }
@@ -247,8 +246,8 @@ export class CalDav {
   async fetchEtag(home: DavHome, path: string): Promise<string | null> {
     const rs = await this.dav.propfind(resolveResourcePath(home, path, 'event'), 0, GETETAG_BODY);
     for (const r of rs) {
-      const t = propOk(r, D('getetag'))?.text.trim();
-      if (t !== undefined && t.length > 0) return t;
+      const t = getetagOf(r);
+      if (t !== null) return t;
     }
     return null;
   }
@@ -316,7 +315,7 @@ export class CalDav {
       }
       if (parentCollection(path) !== calendarPath) continue;
       if (r.status === 404) removed.push(path);
-      else changed.push({ path, etag: propOk(r, D('getetag'))?.text.trim() || null });
+      else changed.push({ path, etag: getetagOf(r) });
     }
     return { token: newToken, changed, removed, reset };
   }

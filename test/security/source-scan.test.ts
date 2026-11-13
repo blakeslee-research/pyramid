@@ -886,6 +886,127 @@ describe('the link-method rule itself (precision)', () => {
 });
 
 // ---------------------------------------------------------------------------------------------
+// The removed-mail preference (schema v5, deploy D4c-0b; owner decisions 43-44): where its two storage methods may be used.
+
+/** Sets where mail_update's `remove` sends mail (src/state/bridge-state.ts; BridgeStateApi.setMailRemoveDefault). */
+const MAIL_REMOVE_SET_METHOD = 'setMailRemoveDefault';
+/** Reads it (src/state/bridge-state.ts; BridgeStateApi.getMailRemoveDefault). */
+const MAIL_REMOVE_GET_METHOD = 'getMailRemoveDefault';
+/**
+ * THE one place to allow the setter. D4c-0b ships the method with no caller, so this is empty. D4c-0c adds the owner page
+ * (`src/auth/owner.ts`), whose actions need an owner session, the same Origin, the CSRF token and a single-use action
+ * token; no MCP or gateway path may ever change the setting, so every entry must stay under src/auth/ (checked below).
+ */
+export const MAIL_REMOVE_SET_ALLOWED_FILES: readonly string[] = [];
+/** THE one place to allow the getter. Empty in D4c-0b; D4c-0c adds `src/auth/owner.ts` and `src/mail/service.ts`. */
+export const MAIL_REMOVE_GET_ALLOWED_FILES: readonly string[] = [];
+
+/**
+ * Any reference to the removed-mail preference's storage methods outside their allowed files and the two definition
+ * files (the Durable Object module and the state interface): a call (`state.getMailRemoveDefault()`, optional calls,
+ * `.call`/`.bind`), a bracket or quoted-name use (`state['setMailRemoveDefault']`, `stateCall(stub, 'getMailRemoveDefault')`),
+ * a destructuring or alias, a type reference. As in scanLinkMethods, the text searched is the code plus string-literal
+ * contents with `\u`/`\x` escapes decoded; comments are not searched; a name assembled at run time is not seen.
+ */
+export function scanMailRemoveMethods(file: string, src: string, setAllowed: readonly string[] = MAIL_REMOVE_SET_ALLOWED_FILES,
+  getAllowed: readonly string[] = MAIL_REMOVE_GET_ALLOWED_FILES): Violation[] {
+  if (STATE_METHOD_FILES.has(file)) return [];
+  const names = [
+    ...(setAllowed.includes(file) ? [] : [MAIL_REMOVE_SET_METHOD]), ...(getAllowed.includes(file) ? [] : [MAIL_REMOVE_GET_METHOD]),
+  ];
+  if (names.length === 0) return [];
+  const text = decodeEscapes(stripSource(src).noComments);
+  return matchAll(file, text, new RegExp(`(?<![\\w$])(?:${names.join('|')})(?![\\w$])`, 'g'), 'removed-mail preference storage method outside its allowed files');
+}
+
+describe('the removed-mail preference methods are used only where allowed (none in D4c-0b)', () => {
+  it('holds for every file in src/', () => {
+    expect(runRule(FILES, scanMailRemoveMethods)).toEqual([]);
+  });
+
+  it('is not vacuous: both definition files define both methods, every allowed file exists and uses its method, and the setter stays on the owner page', () => {
+    for (const f of STATE_METHOD_FILES) {
+      expect(FILES.has(f), f).toBe(true);
+      const code = stripSource(FILES.get(f)!).code;
+      for (const n of [MAIL_REMOVE_SET_METHOD, MAIL_REMOVE_GET_METHOD]) expect(code, `${f} ${n}`).toMatch(new RegExp(`(?<![\\w$])${n}\\(`));
+    }
+    for (const [list, n] of [[MAIL_REMOVE_SET_ALLOWED_FILES, MAIL_REMOVE_SET_METHOD], [MAIL_REMOVE_GET_ALLOWED_FILES, MAIL_REMOVE_GET_METHOD]] as const) {
+      for (const f of list) {
+        expect(FILES.has(f), `${n} allowed in ${f}: no such file`).toBe(true);
+        expect(STATE_METHOD_FILES.has(f), f).toBe(false);
+        expect(decodeEscapes(stripSource(FILES.get(f)!).noComments), `${n} allowed in ${f}, which does not use it`).toMatch(new RegExp(`(?<![\\w$])${n}(?![\\w$])`));
+      }
+    }
+    for (const f of MAIL_REMOVE_SET_ALLOWED_FILES) expect(f, `${MAIL_REMOVE_SET_METHOD} allowed outside src/auth/`).toMatch(/^src\/auth\//);
+    // The rule really runs over the files that will call these methods in D4c-0c.
+    for (const f of ['src/auth/owner.ts', 'src/mail/service.ts']) expect(FILES.has(f), f).toBe(true);
+  });
+});
+
+describe('the removed-mail preference rule itself (precision)', () => {
+  const hits = (src: string, file: string, setAllowed?: readonly string[], getAllowed?: readonly string[]): number =>
+    scanMailRemoveMethods(file, src, setAllowed, getAllowed).length;
+
+  it('flags a call of either method in an auth, mail, MCP, gateway, connector or other file', () => {
+    const files = ['src/auth/owner.ts', 'src/auth/pages.ts', 'src/mail/service.ts', 'src/mcp/tools/mail.ts', 'src/mcp/audit.ts', 'src/gateway/accounts.ts',
+      'src/connectors/icloud/mail.ts', 'src/app.ts', 'src/state/other.ts'];
+    let n = 0;
+    for (const file of files) {
+      for (const src of ['await state.getMailRemoveDefault();', "await h.state.setMailRemoveDefault('trash');", 'const to = await this.state.getMailRemoveDefault();']) {
+        expect(hits(src, file), `${file}: ${src}`).toBe(1);
+        n++;
+      }
+    }
+    expect(n).toBe(files.length * 3);
+  });
+
+  it('flags the other spellings: optional call, brackets, quoted name, stateCall, destructuring, alias, bind, type reference, escapes', () => {
+    for (const src of [
+      'await state?.getMailRemoveDefault?.();', "await state['setMailRemoveDefault']('trash');", 'await state[`getMailRemoveDefault`]();',
+      'await state["setMailRemoveDefault"]("archive");', "await stateCall(state, 'getMailRemoveDefault');", "await stateCall(stub, 'setMailRemoveDefault', 'trash');",
+      'await stateCall(stub, "getMailRemoveDefault");', 'await stateCall(stub, `setMailRemoveDefault`, to);',
+      'const { getMailRemoveDefault } = state; await getMailRemoveDefault();', 'const { setMailRemoveDefault: set } = state;',
+      'const get = state.getMailRemoveDefault;', 'const set = state.setMailRemoveDefault.bind(state);', "await state.setMailRemoveDefault.call(state, 'trash');",
+      'await Reflect.apply(state.getMailRemoveDefault, state, []);', "type G = BridgeStateApi['getMailRemoveDefault'];",
+      "type P = Pick<BridgeStateApi, 'setMailRemoveDefault' | 'getControl'>;", "await state['getMail\\x52emoveDefault']();",
+      "await state['setMailRemove\\u0044efault']('trash');", "await stateCall(state, 'get\\u{4d}ailRemoveDefault');",
+      'const fns = [state.getMailRemoveDefault, state.setMailRemoveDefault];', 'x.setMailRemoveDefault\n  (a);',
+    ]) {
+      expect(hits(src, 'src/mcp/tools/mail.ts'), src).toBeGreaterThan(0);
+    }
+  });
+
+  it('does not flag the definitions, the interface, look-alikes, comments or strings that only contain the words', () => {
+    const def = "async getMailRemoveDefault(): Promise<MailRemoveTarget> { return 'archive'; }\nasync setMailRemoveDefault(to: MailRemoveTarget): Promise<void> { void to; }";
+    expect(hits(def, 'src/state/bridge-state.ts')).toBe(0);
+    expect(hits('getMailRemoveDefault(): Promise<MailRemoveTarget>;\nsetMailRemoveDefault(to: MailRemoveTarget): Promise<void>;', 'src/core/state.ts')).toBe(0);
+    for (const src of [
+      'const a = getMailRemoveDefaults(x); const b = x.setMailRemoveDefaultTo; const c = resetMailRemoveDefault; const d = mailRemoveDefault;',
+      'const e = getMailRemoveDefault_; const f = $getMailRemoveDefault; const g = MAIL_REMOVE_TARGETS; type T = MailRemoveTarget;',
+      '// await state.getMailRemoveDefault(); state.setMailRemoveDefault()\nconst a = 1;', '/* setMailRemoveDefault getMailRemoveDefault */ const a = 1;',
+      "const msg = 'get mail remove default'; const s = `get${'MailRemove'}Default`;", 'const removeTo = req.remove ? 1 : 0; const mailRemoveTo = 2;',
+    ]) {
+      expect(hits(src, 'src/mail/service.ts'), src).toBe(0);
+    }
+    // The definitions and the interface are exempt ONLY in their own two files.
+    expect(hits(def, 'src/state/other.ts')).toBe(2);
+    expect(hits(def, 'src/auth/owner.ts')).toBe(2);
+  });
+
+  it('the allow-lists are the one place to allow each method: in the listed file only, and only that method', () => {
+    const get = 'const to = await stateCall(state, \'getMailRemoveDefault\');';
+    const set = 'await stateCall(state, \'setMailRemoveDefault\', \'trash\');';
+    expect(hits(get, 'src/mail/service.ts', [], ['src/mail/service.ts'])).toBe(0);
+    expect(hits(set, 'src/mail/service.ts', [], ['src/mail/service.ts'])).toBe(1);
+    expect(hits(get, 'src/mail/other.ts', [], ['src/mail/service.ts'])).toBe(1);
+    expect(hits(`${get}\n${set}`, 'src/auth/owner.ts', ['src/auth/owner.ts'], ['src/auth/owner.ts'])).toBe(0);
+    expect(hits(`${get}\n${set}`, 'src/auth/owner.ts', ['src/auth/owner.ts'], [])).toBe(1);
+    expect(hits(`${get}\n${set}`, 'src/auth/owner.ts')).toBe(2);
+    expect(scanMailRemoveMethods('src/auth/owner.ts', `const a = 1;\n${get}\n${set}`).map((v) => v.line)).toEqual([2, 3]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
 // No server-initiated MCP messages.
 //
 // src/mcp/handler.ts creates the MCP handler with response mode 'auto': a reply is one JSON body unless the code

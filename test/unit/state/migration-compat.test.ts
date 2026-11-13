@@ -1,8 +1,9 @@
 // The tolerant schema reader (GATEWAY-DESIGN §13.2-13.3, SEC-91). Two techniques: the real constructor path (alter
 // schema_meta inside the object, evict it, call the stub), and code-version simulation (run migrateSchema inside the
-// object's own transaction with MIGRATIONS.slice(0, k), or with a synthetic, re-runnable, additive v5 on top of the
-// shipped v4). Each test uses its own Durable Object. The D2 -> D3 -> D2 -> D3 rehearsal with the frozen D2 class is in
-// rollback-d3.test.ts.
+// object's own transaction with MIGRATIONS.slice(0, k), or with a synthetic, re-runnable, additive migration NEXT =
+// SCHEMA_VERSION + 1 on top of the shipped code). Each test uses its own Durable Object. The D2 -> D3 -> D2 -> D3
+// rehearsal with the frozen D2 class is in rollback-d3.test.ts; schema v5 itself (D4c-0b) is pinned here and in
+// mail-remove.test.ts.
 import { evictDurableObject, runInDurableObject } from 'cloudflare:test';
 import { describe, expect, it } from 'vitest';
 import { MIGRATIONS, SCHEMA_VERSION, migrateSchema, type MigrationStep } from '../../../src/state/bridge-state';
@@ -11,18 +12,28 @@ import { makeReal, reinstallClock, type Subject } from './helpers';
 type Migrations = readonly (readonly MigrationStep[])[];
 interface MetaRow extends Record<string, SqlStorageValue> { k: string; v: number }
 
+/** The synthetic next schema version, one above the shipped code (so these tests follow every real schema step). */
+const NEXT = SCHEMA_VERSION + 1;
 /**
- * A test-only v5 in the shape §13.1 prescribes: every step re-runnable and additive. It raises min_reader to 4 with
- * max(existing, 4) (§13.2 rule 6), since v4 already recorded 3.
+ * A test-only migration to NEXT in the shape §13.1 prescribes: every step re-runnable and additive. It raises min_reader
+ * to SCHEMA_VERSION (the code one step behind it) with max(existing, SCHEMA_VERSION) (§13.2 rule 6).
  */
-const SYNTH_V5: readonly MigrationStep[] = [
-  'CREATE TABLE IF NOT EXISTS synth_v5 (k TEXT PRIMARY KEY, v TEXT NOT NULL)',
-  'CREATE INDEX IF NOT EXISTS synth_v5_v ON synth_v5 (v)',
+const SYNTH_NEXT: readonly MigrationStep[] = [
+  'CREATE TABLE IF NOT EXISTS synth_next (k TEXT PRIMARY KEY, v TEXT NOT NULL)',
+  'CREATE INDEX IF NOT EXISTS synth_next_v ON synth_next (v)',
   { addColumn: ['audit', 'synth_note', 'TEXT'] },
   { addColumn: ['backups', 'synth_note', 'TEXT'] },
-  `INSERT INTO schema_meta (k, v) VALUES ('min_reader', 4) ON CONFLICT (k) DO UPDATE SET v = MAX(schema_meta.v, excluded.v)`,
+  `INSERT INTO schema_meta (k, v) VALUES ('min_reader', ${SCHEMA_VERSION}) ON CONFLICT (k) DO UPDATE SET v = MAX(schema_meta.v, excluded.v)`,
 ];
-const WITH_V5: Migrations = [...MIGRATIONS, SYNTH_V5];
+const WITH_NEXT: Migrations = [...MIGRATIONS, SYNTH_NEXT];
+
+/** The exact v5 steps (deploy D4c-0b): one guarded column on `control`, then min_reader kept at 3. */
+const V5_STEPS: readonly MigrationStep[] = [
+  { addColumn: ['control', 'mail_remove_to', "TEXT NOT NULL DEFAULT 'archive'"] },
+  `INSERT INTO schema_meta (k, v) VALUES ('min_reader', 3) ON CONFLICT (k) DO NOTHING`,
+];
+/** The store this code leaves behind. */
+const META_NOW = [{ k: 'min_reader', v: 3 }, { k: 'version', v: SCHEMA_VERSION }];
 
 /** The statements migrateSchema executes for these steps (a guarded addColumn reads pragma_table_info first). */
 function executed(steps: readonly MigrationStep[], absent: boolean): string[] {
@@ -102,18 +113,30 @@ const V3_TABLES = ['control', 'claims', 'challenges', 'lockouts', 'lockout_failu
 const V4_TABLES = ['circuits', 'links', 'card_index2', 'cursors', 'grant_views'];
 const V4_STEP = /^(CREATE (TABLE|INDEX) IF NOT EXISTS|INSERT .* ON CONFLICT \(k\) DO NOTHING)/;
 
-/** Takes a fresh (v4) store back to exactly a v3 store: the v4 tables and columns and the min_reader row removed. */
+/** Takes a fresh store back to exactly a v4 store: the v5 column removed, the version row back to 4 (min_reader 3 kept). */
+function toV4(st: DurableObjectState): void {
+  st.storage.sql.exec('ALTER TABLE control DROP COLUMN mail_remove_to');
+  setMeta(st, { version: 4, min_reader: 3 });
+}
+
+/** Takes a fresh store back to exactly a v3 store: the v5 column, the v4 tables and columns and the min_reader row removed. */
 function toV3(st: DurableObjectState): void {
+  toV4(st);
   for (const t of V4_TABLES) st.storage.sql.exec(`DROP TABLE ${t}`);
   st.storage.sql.exec('ALTER TABLE audit DROP COLUMN account');
   st.storage.sql.exec('ALTER TABLE backups DROP COLUMN account');
   setMeta(st, { version: 3 });
 }
 
+/** The whole control row, as stored. */
+function controlRow(st: DurableObjectState): Record<string, SqlStorageValue> {
+  return st.storage.sql.exec('SELECT * FROM control').toArray()[0]!;
+}
+
 describe('tolerant schema reader (SEC-91)', () => {
-  it('the shipped code is schema v4; v1-v3 are plain statements and every v4 step is re-runnable', () => {
-    expect(SCHEMA_VERSION).toBe(4);
-    expect(MIGRATIONS.length).toBe(4);
+  it('the shipped code is schema v5; v1-v3 are plain statements and every v4 and v5 step is re-runnable', () => {
+    expect(SCHEMA_VERSION).toBe(5);
+    expect(MIGRATIONS.length).toBe(5);
     for (const steps of MIGRATIONS.slice(0, 3)) for (const step of steps) expect(typeof step).toBe('string');
     for (const step of MIGRATIONS[3]!) {
       if (typeof step === 'string') expect(step).toMatch(V4_STEP);
@@ -122,17 +145,22 @@ describe('tolerant schema reader (SEC-91)', () => {
     expect(MIGRATIONS[3]!.filter((s) => typeof s !== 'string')).toEqual([{ addColumn: ['audit', 'account', 'TEXT'] }, { addColumn: ['backups', 'account', 'TEXT'] }]);
     // v4 itself records min_reader 3, as its last step, so the D2 code (three migrations) still opens the store.
     expect(MIGRATIONS[3]!.at(-1)).toBe(`INSERT INTO schema_meta (k, v) VALUES ('min_reader', 3) ON CONFLICT (k) DO NOTHING`);
+    // v5 is exactly one guarded column with a DEFAULT (NOT NULL is safe: the only insert into control names only `id`) and
+    // the explicit min_reader 3, so the v4 code (D4c-0a) still opens the store after a one-step rollback.
+    expect(MIGRATIONS[4]).toEqual(V5_STEPS);
+    for (const step of MIGRATIONS[4]!) if (typeof step === 'string') expect(step).toMatch(V4_STEP);
   });
 
-  it('a fresh store migrates to the code version (every v1-v4 table) with min_reader 3, recorded by v4', async () => {
+  it('a fresh store migrates to the code version (every v1-v5 table and column) with min_reader 3, recorded by v4 and v5', async () => {
     const s = await makeReal();
     await inObject(s, (st) => {
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 4 }]);
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 5 }]);
       for (const t of [...V3_TABLES, ...V4_TABLES]) expect(hasTable(st, t), t).toBe(true);
       expect(hasColumn(st, 'audit', 'account')).toBe(true);
       expect(hasColumn(st, 'backups', 'account')).toBe(true);
+      expect(controlRow(st)).toMatchObject({ mail_remove_to: 'archive' });
     });
-    expect(await s.state.storageStats()).toMatchObject({ schemaVersion: 4, minReader: 3, codeVersion: 4 });
+    expect(await s.state.storageStats()).toMatchObject({ schemaVersion: 5, minReader: 3, codeVersion: 5 });
   });
 
   it('runs every migration on an empty store (simulated), then writes only the version (min_reader comes from v4\'s own step)', async () => {
@@ -144,8 +172,9 @@ describe('tolerant schema reader (SEC-91)', () => {
       expect(r.statements[0]).toBe(SCHEMA_META_CREATE);
       expect(r.statements.slice(2, -1)).toEqual(executed(MIGRATIONS.flat(), true));
       expect(r.statements.at(-1)).toMatch(/^INSERT INTO schema_meta .*MAX\(schema_meta\.v, excluded\.v\)/);
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 4 }]);
+      expect(meta(st)).toEqual(META_NOW);
       for (const t of [...V3_TABLES, ...V4_TABLES]) expect(hasTable(st, t), t).toBe(true);
+      expect(controlRow(st)).toMatchObject({ mail_remove_to: 'archive' });
     });
   });
 
@@ -177,15 +206,15 @@ describe('tolerant schema reader (SEC-91)', () => {
   it('a store newer by one with min_reader <= code opens through the constructor, serves reads and writes, and writes no schema_meta', async () => {
     const s = await makeReal();
     await s.state.setOAuthClientId('kept');
-    await inObject(s, (st) => setMeta(st, { version: 5, min_reader: 4 }));
+    await inObject(s, (st) => setMeta(st, { version: NEXT, min_reader: SCHEMA_VERSION }));
     await reopen(s);
     await reinstallClock(s);
     expect(await s.state.getControl()).toMatchObject({ oauthClientId: 'kept', killSwitch: false });
     await s.state.setKillSwitch(true);
     expect((await s.state.getControl()).killSwitch).toBe(true);
-    expect(await s.state.storageStats()).toMatchObject({ schemaVersion: 5, minReader: 4, codeVersion: 4 });
+    expect(await s.state.storageStats()).toMatchObject({ schemaVersion: NEXT, minReader: SCHEMA_VERSION, codeVersion: SCHEMA_VERSION });
     await inObject(s, (st) => {
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 4 }, { k: 'version', v: 5 }]);
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: SCHEMA_VERSION }, { k: 'version', v: NEXT }]);
       const r = recording(st.storage.sql);
       openAs(st, MIGRATIONS, r.sql);
       expect(r.statements).toHaveLength(2);
@@ -210,7 +239,7 @@ describe('tolerant schema reader (SEC-91)', () => {
 
   it('a newer store without min_reader refuses to open: the constructor throws and every call fails', async () => {
     const s = await makeReal();
-    await inObject(s, (st) => setMeta(st, { version: 5 }));
+    await inObject(s, (st) => setMeta(st, { version: NEXT }));
     await reopen(s);
     const e = await rejection(s.state.getControl());
     expect(e).toBeInstanceOf(Error);
@@ -222,15 +251,15 @@ describe('tolerant schema reader (SEC-91)', () => {
   it('min_reader above the code refuses and leaves schema_meta untouched (simulated and through the constructor)', async () => {
     const s = await makeReal();
     await inObject(s, (st) => {
-      setMeta(st, { version: 6, min_reader: 5 });
+      setMeta(st, { version: NEXT + 1, min_reader: NEXT });
       expect(() => openAs(st, MIGRATIONS)).toThrow('bridge-state: schema requires newer code');
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 5 }, { k: 'version', v: 6 }]);
-      // Version 5 code may open it (5 >= min_reader 5), still writing nothing.
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: NEXT }, { k: 'version', v: NEXT + 1 }]);
+      // Code at NEXT may open it (NEXT >= min_reader NEXT), still writing nothing.
       const r = recording(st.storage.sql);
-      openAs(st, WITH_V5, r.sql);
+      openAs(st, WITH_NEXT, r.sql);
       expect(r.rowsWritten()).toBe(0);
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 5 }, { k: 'version', v: 6 }]);
-      expect(hasTable(st, 'synth_v5')).toBe(false);
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: NEXT }, { k: 'version', v: NEXT + 1 }]);
+      expect(hasTable(st, 'synth_next')).toBe(false);
     });
     await reopen(s);
     expect(String(await rejection(s.state.getControl()))).toMatch(/schema requires newer code/);
@@ -243,65 +272,177 @@ describe('tolerant schema reader (SEC-91)', () => {
       toV3(st);   // back to exactly v3
       const r = recording(st.storage.sql);
       openAs(st, MIGRATIONS, r.sql);
-      expect(r.statements.slice(2, -1)).toEqual(executed(MIGRATIONS[3]!, true));
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 4 }]);
+      // v4 then v5, in order, and nothing else.
+      expect(r.statements.slice(2, -1)).toEqual(executed(MIGRATIONS.slice(3).flat(), true));
+      expect(r.statements.slice(2, -1)).toEqual([...executed(MIGRATIONS[3]!, true), ...executed(V5_STEPS, true)]);
+      expect(meta(st)).toEqual(META_NOW);
       for (const t of V4_TABLES) expect(hasTable(st, t), t).toBe(true);
-      // Older code (v3) on this v4 store, allowed by min_reader 3: opens, and the version stays 4.
-      setMeta(st, { version: 4, min_reader: 3 });
-      openAs(st, MIGRATIONS.slice(0, 3));
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 4 }]);
+      expect(controlRow(st)).toMatchObject({ oauth_client_id: 'kept', mail_remove_to: 'archive' });
+      // Older code (v3) on this v5 store, allowed by min_reader 3: opens, writes nothing, and the version stays 5.
+      const old = recording(st.storage.sql);
+      openAs(st, MIGRATIONS.slice(0, 3), old.sql);
+      expect(old.rowsWritten()).toBe(0);
+      expect(meta(st)).toEqual(META_NOW);
     });
     expect((await s.state.getControl()).oauthClientId).toBe('kept');
   });
 
-  it('forward, back, forward with a synthetic v5: rows survive, v4-era queries agree, and v5 re-runs cleanly', async () => {
+  it('v5 on a v4 store runs only the v5 steps (the guarded column and the min_reader insert), keeps every row, writes min_reader 3 no higher', async () => {
+    const s = await makeReal();
+    await s.state.setOAuthClientId('kept');
+    await s.state.setKillSwitch(true);
+    await inObject(s, (st) => {
+      toV4(st);   // back to exactly v4 (as D4c-0a leaves it)
+      expect(hasColumn(st, 'control', 'mail_remove_to')).toBe(false);
+      const before = controlRow(st);
+      const r = recording(st.storage.sql);
+      openAs(st, MIGRATIONS, r.sql);
+      expect(r.statements.slice(2, -1)).toEqual(executed(V5_STEPS, true));
+      expect(r.statements.slice(2, -1)).toEqual([
+        'SELECT 1 AS x FROM pragma_table_info(?) WHERE name = ?',
+        `ALTER TABLE control ADD COLUMN mail_remove_to TEXT NOT NULL DEFAULT 'archive'`,
+        `INSERT INTO schema_meta (k, v) VALUES ('min_reader', 3) ON CONFLICT (k) DO NOTHING`,
+      ]);
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 5 }]);
+      expect(controlRow(st)).toEqual({ ...before, mail_remove_to: 'archive' });
+    });
+    expect(await s.state.getControl()).toMatchObject({ oauthClientId: 'kept', killSwitch: true });
+    expect(await s.state.getMailRemoveDefault()).toBe('archive');
+  });
+
+  it('v5 on a v4 store that somehow lacks min_reader records 3 (never the version), so the v4 and v3 code can still open it', async () => {
+    const s = await makeReal();
+    await inObject(s, (st) => {
+      toV4(st);
+      setMeta(st, { version: 4 });
+      openAs(st, MIGRATIONS);
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 5 }]);
+      const r = recording(st.storage.sql);
+      openAs(st, MIGRATIONS.slice(0, 4), r.sql);
+      openAs(st, MIGRATIONS.slice(0, 3), r.sql);
+      expect(r.rowsWritten()).toBe(0);
+    });
+  });
+
+  it('the v4 code (D4c-0a: the first four migrations) opens a v5 store and writes nothing; v4-era writes keep the v5 value', async () => {
+    const s = await makeReal();
+    await s.state.setMailRemoveDefault('trash');
+    await inObject(s, (st) => {
+      const before = { meta: meta(st), control: controlRow(st) };
+      expect(before.meta).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 5 }]);
+      const r = recording(st.storage.sql);
+      openAs(st, MIGRATIONS.slice(0, 4), r.sql);
+      expect(r.statements).toEqual([SCHEMA_META_CREATE, `SELECT k, v FROM schema_meta WHERE k IN ('version', 'min_reader')`]);
+      expect(r.rowsWritten()).toBe(0);
+      expect(meta(st)).toEqual(before.meta);
+      expect(controlRow(st)).toEqual(before.control);
+      // Every UPDATE of control in the v4 code names its own columns, so the v5 column is untouched by them.
+      st.storage.sql.exec('UPDATE control SET kill_switch = 1, oauth_client_id = ? WHERE id = 1', 'v4-client');
+      expect(controlRow(st)).toMatchObject({ kill_switch: 1, oauth_client_id: 'v4-client', mail_remove_to: 'trash' });
+      // The only insert into control (v1's, which names only `id`) still succeeds and gets the default.
+      st.storage.sql.exec('DELETE FROM control');
+      st.storage.sql.exec('INSERT INTO control (id) VALUES (1)');
+      expect(controlRow(st)).toMatchObject({ mail_remove_to: 'archive' });
+    });
+  });
+
+  it('forward (v5), back (v4 code), forward (v5) through the real constructor keeps the stored trash', async () => {
     const s = await makeReal();
     await s.state.setOAuthClientId('cid');
+    await s.state.setMailRemoveDefault('trash');
+    // Back: the v4 code opens the v5 store (as a one-step rollback to D4c-0a would) and works through the methods it shares.
+    await inObject(s, (st) => {
+      const r = recording(st.storage.sql);
+      openAs(st, MIGRATIONS.slice(0, 4), r.sql);
+      expect(r.rowsWritten()).toBe(0);
+    });
+    await s.state.setKillSwitch(true);
+    await s.state.armConnect(Date.now() + 60_000);
+    await s.state.disarmConnect();
+    // Forward again through the real constructor: equal version, nothing runs, the choice is still there.
+    await reopen(s);
+    await reinstallClock(s);
+    await inObject(s, (st) => {
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 5 }]);
+      const r = recording(st.storage.sql);
+      openAs(st, MIGRATIONS, r.sql);
+      expect(r.statements).toHaveLength(2);
+      expect(r.rowsWritten()).toBe(0);
+    });
+    expect(await s.state.getMailRemoveDefault()).toBe('trash');
+    expect(await s.state.getControl()).toMatchObject({ oauthClientId: 'cid', killSwitch: true, connectArmedUntil: null });
+  });
+
+  it('a version forced back to 4 under a v5 store re-runs v5 cleanly (no ALTER), simulated and through the real constructor, keeping trash', async () => {
+    const s = await makeReal();
+    await s.state.setMailRemoveDefault('trash');
+    await inObject(s, (st) => {
+      const before = controlRow(st);
+      st.storage.sql.exec(`UPDATE schema_meta SET v = 4 WHERE k = 'version'`);
+      const r = recording(st.storage.sql);
+      openAs(st, MIGRATIONS, r.sql);
+      expect(r.statements.slice(2, -1)).toEqual(executed(V5_STEPS, false));
+      expect(r.statements.some((q) => q.startsWith('ALTER TABLE'))).toBe(false);
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 5 }]);
+      expect(controlRow(st)).toEqual(before);
+      st.storage.sql.exec(`UPDATE schema_meta SET v = 4 WHERE k = 'version'`);
+    });
+    await reopen(s);
+    await reinstallClock(s);
+    await inObject(s, (st) => expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 5 }]));
+    expect(await s.state.getMailRemoveDefault()).toBe('trash');
+  });
+
+  it('forward, back, forward with a synthetic next migration: rows survive, the current code\'s queries agree, and it re-runs cleanly', async () => {
+    const s = await makeReal();
+    await s.state.setOAuthClientId('cid');
+    await s.state.setMailRemoveDefault('trash');
     await s.state.recordAudit({ cid: 'a1', tool: 'contacts_update', outcome: 'ok', targets: ['k1.x'], decision: null });
     const backupId = await s.state.putBackup({ cid: 'b1', kind: 'contact', target: 'k1.x', op: 'update', body: 'BEGIN:VCARD' });
     expect(await s.state.claimOnce('authcode', 'once', 600)).toBe(true);
-    // The v4 code's own queries (frozen as the API answers them now).
-    const v4Reads = async (): Promise<unknown> => ({
+    // The current code's own queries (frozen as the API answers them now).
+    const currentReads = async (): Promise<unknown> => ({
       control: await s.state.getControl(), audit: await s.state.listAudit(100), backups: await s.state.listBackups(100),
-      backup: await s.state.getBackup(backupId), linked: await s.state.linkedList(),
+      backup: await s.state.getBackup(backupId), linked: await s.state.linkedList(), mailRemove: await s.state.getMailRemoveDefault(),
     });
-    const before = await v4Reads();
+    const before = await currentReads();
 
-    // Forward to v5.
+    // Forward to NEXT.
     await inObject(s, (st) => {
-      openAs(st, WITH_V5);
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 4 }, { k: 'version', v: 5 }]);
-      expect(hasTable(st, 'synth_v5')).toBe(true);
+      openAs(st, WITH_NEXT);
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: SCHEMA_VERSION }, { k: 'version', v: NEXT }]);
+      expect(hasTable(st, 'synth_next')).toBe(true);
       expect(hasColumn(st, 'audit', 'synth_note')).toBe(true);
       expect(hasColumn(st, 'backups', 'synth_note')).toBe(true);
-      st.storage.sql.exec(`INSERT INTO synth_v5 (k, v) VALUES ('row', 'v5-data')`);
+      st.storage.sql.exec(`INSERT INTO synth_next (k, v) VALUES ('row', 'next-data')`);
     });
 
-    // Back: the v4 code (the real constructor) opens the v5 store and works as before.
+    // Back: the current code (the real constructor) opens the NEXT store and works as before.
     await reopen(s);
     await reinstallClock(s);
-    expect(await v4Reads()).toEqual(before);
+    expect(await currentReads()).toEqual(before);
     expect(await s.state.claimOnce('authcode', 'once', 600)).toBe(false);
     await s.state.recordAudit({ cid: 'a2', tool: 'contacts_update', outcome: 'ok', targets: [], decision: null });
     await s.state.putBackup({ cid: 'b2', kind: 'event', target: 'e1.y', op: 'delete', body: 'BEGIN:VCALENDAR' });
     await inObject(s, (st) => {
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 4 }, { k: 'version', v: 5 }]);
-      // Rows the v4 code wrote under the v5 schema carry NULL in the added columns.
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: SCHEMA_VERSION }, { k: 'version', v: NEXT }]);
+      // Rows the current code wrote under the NEXT schema carry NULL in the added columns.
       expect(st.storage.sql.exec(`SELECT synth_note FROM audit WHERE cid = 'a2'`).toArray()).toEqual([{ synth_note: null }]);
     });
 
-    // Forward again: v5 = v5, nothing runs.
+    // Forward again: NEXT = NEXT, nothing runs.
     await inObject(s, (st) => {
       const r = recording(st.storage.sql);
-      openAs(st, WITH_V5, r.sql);
+      openAs(st, WITH_NEXT, r.sql);
       expect(r.rowsWritten()).toBe(0);
-      // Even if the version were forced back to 4, re-running v5 succeeds and loses nothing.
-      st.storage.sql.exec(`UPDATE schema_meta SET v = 4 WHERE k = 'version'`);
-      openAs(st, WITH_V5);
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 4 }, { k: 'version', v: 5 }]);
-      expect(st.storage.sql.exec('SELECT k, v FROM synth_v5').toArray()).toEqual([{ k: 'row', v: 'v5-data' }]);
+      // Even if the version were forced back to SCHEMA_VERSION, re-running NEXT succeeds and loses nothing.
+      st.storage.sql.exec(`UPDATE schema_meta SET v = ? WHERE k = 'version'`, SCHEMA_VERSION);
+      openAs(st, WITH_NEXT);
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: SCHEMA_VERSION }, { k: 'version', v: NEXT }]);
+      expect(st.storage.sql.exec('SELECT k, v FROM synth_next').toArray()).toEqual([{ k: 'row', v: 'next-data' }]);
       expect(st.storage.sql.exec('SELECT cid FROM audit ORDER BY seq').toArray()).toEqual([{ cid: 'a1' }, { cid: 'a2' }]);
     });
+    expect(await s.state.getMailRemoveDefault()).toBe('trash');
     expect((await s.state.listBackups(100)).map((b) => b.cid)).toEqual(['b2', 'b1']);
     expect((await s.state.getControl()).oauthClientId).toBe('cid');
   });
@@ -315,7 +456,7 @@ describe('tolerant schema reader (SEC-91)', () => {
       expect(() => openAs(st, bad)).toThrow();
       expect(hasTable(st, 'synth_partial')).toBe(false);
       expect(hasColumn(st, 'control', 'synth_col')).toBe(false);
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 4 }]);
+      expect(meta(st)).toEqual(META_NOW);
     });
     expect(await s.state.getControl()).toMatchObject({ killSwitch: false });
   });
@@ -326,11 +467,11 @@ describe('tolerant schema reader (SEC-91)', () => {
       const r = recording(st.storage.sql);
       openAs(st, [...MIGRATIONS, [{ addColumn: ['control', 'kill_switch', 'INTEGER NOT NULL DEFAULT 0'] }]], r.sql);
       expect(r.statements.some((q) => q.startsWith('ALTER TABLE'))).toBe(false);
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 5 }]);
-      setMeta(st, { version: 4, min_reader: 3 });
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: NEXT }]);
+      setMeta(st, { version: SCHEMA_VERSION, min_reader: 3 });
       openAs(st, [...MIGRATIONS, [{ addColumn: ['control', 'synth_col', 'TEXT'] }]]);
       expect(hasColumn(st, 'control', 'synth_col')).toBe(true);
-      setMeta(st, { version: 4, min_reader: 3 });
+      setMeta(st, { version: SCHEMA_VERSION, min_reader: 3 });
       expect(() => openAs(st, [...MIGRATIONS, [{ addColumn: ['control; DROP TABLE audit', 'x', 'TEXT'] }]])).toThrow(/invalid migration step/);
       expect(hasTable(st, 'audit')).toBe(true);
     });
@@ -341,14 +482,14 @@ describe('tolerant schema reader (SEC-91)', () => {
       const s = await makeReal();
       const raw = (st: DurableObjectState): unknown => st.storage.sql.exec('SELECT k, v, typeof(v) AS t FROM schema_meta ORDER BY k').toArray();
       await inObject(s, (st) => {
-        setMeta(st, { version: 4 });
+        setMeta(st, { version: SCHEMA_VERSION });
         if (key === 'version') st.storage.sql.exec(`UPDATE schema_meta SET v = ${lit} WHERE k = 'version'`);
         else st.storage.sql.exec(`INSERT INTO schema_meta (k, v) VALUES ('min_reader', ${lit})`);
         const before = raw(st);
         expect(() => openAs(st, MIGRATIONS)).toThrow('bridge-state: invalid schema_meta');
-        expect(() => openAs(st, WITH_V5)).toThrow('bridge-state: invalid schema_meta');
+        expect(() => openAs(st, WITH_NEXT)).toThrow('bridge-state: invalid schema_meta');
         expect(raw(st)).toEqual(before);
-        expect(hasTable(st, 'synth_v5')).toBe(false);
+        expect(hasTable(st, 'synth_next')).toBe(false);
       });
       await reopen(s);
       expect(String(await rejection(s.state.getControl()))).toMatch(/invalid schema_meta/);
@@ -359,19 +500,19 @@ describe('tolerant schema reader (SEC-91)', () => {
   it('the frozen PRE-P0 rule throws on a newer store, which is why D0 must ship before any schema change', async () => {
     const s = await makeReal();
     await inObject(s, (st) => {
-      // The store this code (v4) leaves behind; and a synthetic v5 store above it.
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 4 }]);
+      // The store this code leaves behind; and a synthetic NEXT store above it.
+      expect(meta(st)).toEqual(META_NOW);
       const v3 = MIGRATIONS.slice(0, 3) as readonly (readonly string[])[];
       // Rolling back to pre-P0 code (schema v3): every Durable Object call, passkey sign-in included, would fail.
       expect(() => st.storage.transactionSync(() => preP0Migrate(st.storage.sql, v3))).toThrow('bridge-state: schema is newer than this code');
-      openAs(st, WITH_V5);
-      const v4 = MIGRATIONS as readonly (readonly string[])[];   // never executed: the rule throws before any step
-      expect(() => st.storage.transactionSync(() => preP0Migrate(st.storage.sql, v4))).toThrow('bridge-state: schema is newer than this code');
+      openAs(st, WITH_NEXT);
+      const current = MIGRATIONS as readonly (readonly string[])[];   // never executed: the rule throws before any step
+      expect(() => st.storage.transactionSync(() => preP0Migrate(st.storage.sql, current))).toThrow('bridge-state: schema is newer than this code');
       // The tolerant reader opens the same store and writes nothing.
       const r = recording(st.storage.sql);
       openAs(st, MIGRATIONS, r.sql);
       expect(r.rowsWritten()).toBe(0);
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 4 }, { k: 'version', v: 5 }]);
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: SCHEMA_VERSION }, { k: 'version', v: NEXT }]);
     });
   });
 });

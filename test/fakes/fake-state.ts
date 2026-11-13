@@ -13,7 +13,7 @@ import type {
   LockoutStatus, OnceNamespace, QuotaKey, QuotaResult, StorageStats, StoredCredential, UseKind,
   DailyQuotaKey, LinkedAccountInfo, LinkedAccountRecord, LinkedProviderKey,
   AccountLeaseKind, QuotaItem, QuotasResult, ScopedCacheKey, ScopedDailyQuotaKey, ScopedQuotaKey,
-  AccountArg, AccountHealth, LinkInfo, LinkProvider, LinkRecord,
+  AccountArg, AccountHealth, LinkInfo, LinkProvider, LinkRecord, MailRemoveTarget,
 } from '../../src/core/state';
 import {
   isAccountId, isCacheKey, isDailyQuotaKey, isLeaseKind, isQuotaKey, LEGACY_STORAGE_ACCOUNT, LINK_PROVIDERS, MAX_QUOTA_ITEMS,
@@ -202,6 +202,8 @@ export class FakeState implements BridgeStateApi {
   killSwitch = false;
   oauthClientId: string | null = null;
   connectArmedUntil: number | null = null;
+  /** Schema v5 `control.mail_remove_to` (default 'archive'). A test may store any other string here to mimic a raw stored value. */
+  mailRemoveTo: string = 'archive';
   circuit: CircuitState = { open: false, consecutiveFailures: 0, openedAt: null };
   circuitFingerprint: string | null = null;
   readonly claims = new Map<string, number>();                 // `${ns}\u0000${key}` → expiresAt
@@ -310,6 +312,17 @@ export class FakeState implements BridgeStateApi {
   async disarmConnect(): Promise<void> {
     this.enter('disarmConnect', []);
     this.connectArmedUntil = null;
+  }
+
+  // Schema v5 (mirror BridgeState exactly): any stored value other than exactly 'trash' reads as 'archive'.
+  async getMailRemoveDefault(): Promise<MailRemoveTarget> {
+    this.enter('getMailRemoveDefault', []);
+    return this.mailRemoveTo === 'trash' ? 'trash' : 'archive';
+  }
+
+  async setMailRemoveDefault(to: MailRemoveTarget): Promise<void> {
+    this.enter('setMailRemoveDefault', [to]);
+    this.mailRemoveTo = oneOf(to, ['archive', 'trash'] as const, 'to');
   }
 
   // ----- circuit breaker -----
@@ -848,8 +861,9 @@ export class FakeState implements BridgeStateApi {
     return {
       auditRows: this.audit.length, auditMaxRows: LIMITS.auditMaxRows,
       backups: this.backups.length, backupBytes: this.backupBytes(), backupMaxBytes: LIMITS.backupMaxTotalBytes,
-      // Mirrors a real object at schema v4 (which records min_reader 3) running v4 code.
-      schemaVersion: 4, minReader: 3, codeVersion: 4,
+      // Mirrors a real object at schema v5 (v4 and v5 both record min_reader 3) running v5 code. The shared storageStats
+      // suite (test/unit/state/backup.test.ts) pins both variants to SCHEMA_VERSION, so the two cannot drift apart.
+      schemaVersion: 5, minReader: 3, codeVersion: 5,
     };
   }
 

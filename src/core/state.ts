@@ -18,6 +18,8 @@ export type LockoutScope = 'passkey' | 'setup' | 'setup-global';
 export type UseKind = 'webauthn' | 'owner-action';
 /** takeConnectArmForGrant: the arming is always cleared; when it was live, the grant stamp to record in the new grant. */
 export type ConnectArmTake = { armed: true; grantedAt: number } | { armed: false };
+/** Where mail_update's `remove` sends mail: the owner's choice on the owner page (schema v5, `control.mail_remove_to`). */
+export type MailRemoveTarget = 'archive' | 'trash';
 export interface LockoutStatus { locked: boolean; retryAfterSec: number; failures: number }
 export interface StoredCredential { id: string; publicKey: Uint8Array; counter: number; transports: string[]; name: string; createdAt: number; lastUsedAt: number | null }
 export interface EnrollmentState { hasCredentials: boolean; consumedSetupHash: string | null; webauthnUserId: string }
@@ -175,6 +177,9 @@ export interface BridgeStateApi {
      // icloud) may hold rows: the first apply of a further account is refused (throws) while 64 others hold rows; an
      // account that holds rows keeps working, and one whose rows were all deleted frees its place. Rows per account are
      // unbounded, as in today's index.
+  // ----- owner preference (schema v5, deploy D4c-0b; first callers in D4c-0c). Never change these two. -----
+  getMailRemoveDefault(): Promise<MailRemoveTarget>;   // 'trash' only when the stored value is exactly 'trash'; otherwise 'archive'
+  setMailRemoveDefault(to: MailRemoveTarget): Promise<void>;   // exactly 'archive' or 'trash'; anything else is an invalid argument (nothing written)
 }
 
 export const STATE_OBJECT_NAME = 'bridge-state-v1';

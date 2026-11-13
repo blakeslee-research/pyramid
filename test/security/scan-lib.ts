@@ -527,7 +527,7 @@ export const CONNECTOR_BASES: ReadonlyMap<string, string> = new Map([
 const PROTOCOL_DIRS = ['imap', 'mime', 'dav', 'ical', 'vcard', 'mailrest'];
 
 /** The src/core modules a connector-safe protocol module may value-import (transitively): pure, no gate, config or I/O. */
-export const BASE_CORE: ReadonlySet<string> = new Set(['address', 'content', 'crypto', 'errors', 'limits', 'retry', 'transport'].map((m) => `src/core/${m}.ts`));
+export const BASE_CORE: ReadonlySet<string> = new Set(['address', 'content', 'crypto', 'errors', 'etag', 'limits', 'retry', 'transport'].map((m) => `src/core/${m}.ts`));
 /**
  * The packages allowed in a safe closure: the three P4a protocol packages plus `html-to-text`, which src/core/content.ts
  * (a base module that the mime, mailrest, vcard and ical code value-imports) imports. Without it nothing that sanitizes

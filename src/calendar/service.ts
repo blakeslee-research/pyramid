@@ -11,6 +11,7 @@ import type { DailyCap } from '../core/config';
 import type { AppDeps, ServiceContext } from '../core/context';
 import { secretFingerprint } from '../core/secrets';
 import { BridgeError } from '../core/errors';
+import { sameEtagVersion } from '../core/etag';
 import { checkCalendarWrite, type AttendeeGate, type GateView } from '../core/gate';
 import { capFor, type EffectivePolicy } from '../core/policy';
 import { requireBindingPolicy } from '../config/binding-policy';
@@ -169,15 +170,19 @@ export function createCalendarService(deps: AppDeps, sctx: ServiceContext): Cale
     return { path, calendarPath: parentCollection(path) };
   }
 
-  /** Steps 1–2 of §9.7 "Update": probe + writability, then GET with the etag check. */
-  async function readForWrite(eventId: EventId, etag: string): Promise<{ home: DavHome; path: string; original: string }> {
+  /**
+   * Steps 1–2 of §9.7 "Update": probe + writability, then GET with the etag check. The client's etag must name the
+   * same version as the GET's (RFC 9110 weak comparison, D4c-0a); the returned `etag` is the GET's (strong form),
+   * which is what the write sends in If-Match.
+   */
+  async function readForWrite(eventId: EventId, etag: string): Promise<{ home: DavHome; path: string; original: string; etag: string }> {
     const home = await caldav.getHome();
     const { path, calendarPath } = eventLocation(home, eventId);
     await probeWritable(home, calendarPath);
     const cur = await caldav.getEvent(home, path);
     if (cur.etag === null) throw new BridgeError('upstream_unavailable', { reason: 'etag_missing' });
-    if (cur.etag !== etag) throw new BridgeError('conflict');
-    return { home, path, original: cur.ics };
+    if (!sameEtagVersion(cur.etag, etag)) throw new BridgeError('conflict');
+    return { home, path, original: cur.ics, etag: cur.etag };
   }
 
   function runEdit(original: string, req: EditRequest, op: string): ReturnType<typeof editEvent> {
@@ -339,10 +344,10 @@ export function createCalendarService(deps: AppDeps, sctx: ServiceContext): Cale
       const changes: EventFields = i.changes;
       if (changes === null || typeof changes !== 'object') throw new BridgeError('invalid_input', { field: 'changes' });
       writePolicy();
-      const { home, path, original } = await readForWrite(i.eventId, etag);
+      const { home, path, original, etag: current } = await readForWrite(i.eventId, etag);
       const req: EditRequest = { kind: 'update', scope: i.scope, changes, ...(i.recurrenceId !== undefined ? { recurrenceId: i.recurrenceId } : {}) };
       const out = runEdit(original, req, 'update');
-      return commitEdit(i.eventId, home, path, etag, original, out, 'update');
+      return commitEdit(i.eventId, home, path, current, original, out, 'update');
     },
 
     async deleteEvent(i): Promise<CalendarWriteResult> {
@@ -351,10 +356,10 @@ export function createCalendarService(deps: AppDeps, sctx: ServiceContext): Cale
       if (i.scope !== 'this' && i.scope !== 'all') throw new BridgeError('invalid_input', { field: 'scope' });
       if (i.scope === 'this' && i.recurrenceId === undefined) throw new BridgeError('invalid_input', { field: 'recurrenceId' });
       writePolicy();
-      const { home, path, original } = await readForWrite(i.eventId, etag);
+      const { home, path, original, etag: current } = await readForWrite(i.eventId, etag);
       if (i.scope === 'this') {
         const out = runEdit(original, { kind: 'delete-instance', recurrenceId: i.recurrenceId! }, 'delete');
-        return commitEdit(i.eventId, home, path, etag, original, out, 'delete');
+        return commitEdit(i.eventId, home, path, current, original, out, 'delete');
       }
       // Scope 'all': rule 3 over every VEVENT, then deletes + calendar-writes quotas, backup, DELETE If-Match.
       const root = parseIcs(original);
@@ -368,7 +373,7 @@ export function createCalendarService(deps: AppDeps, sctx: ServiceContext): Cale
       await consume('deletes', capFor(writePolicy(), 'deletes'));
       await consume('calendar-writes', capFor(writePolicy(), 'calendar-writes'));
       const backupId = await backup('delete', i.eventId, original);
-      await withOutcomeHint(() => caldav.deleteEvent(home, path, etag));
+      await withOutcomeHint(() => caldav.deleteEvent(home, path, current));
       logGate(gate, 'delete');
       return { eventId: i.eventId, etag: null, recurrenceId: null, gate, backupId };
     },
@@ -378,10 +383,10 @@ export function createCalendarService(deps: AppDeps, sctx: ServiceContext): Cale
       const etag = checkEtag(i?.etag);
       if (i.response !== 'accepted' && i.response !== 'declined' && i.response !== 'tentative') throw new BridgeError('invalid_input', { field: 'response' });
       writePolicy();
-      const { home, path, original } = await readForWrite(i.eventId, etag);
+      const { home, path, original, etag: current } = await readForWrite(i.eventId, etag);
       const req: EditRequest = { kind: 'respond', response: i.response, ...(i.recurrenceId !== undefined ? { recurrenceId: i.recurrenceId } : {}) };
       const out = runEdit(original, req, 'respond');
-      return commitEdit(i.eventId, home, path, etag, original, out, 'respond');
+      return commitEdit(i.eventId, home, path, current, original, out, 'respond');
     },
   };
 }
