@@ -38,7 +38,7 @@ const CATALOG: Record<string, [string, boolean, boolean, boolean, boolean]> = {
   mail_search: ['Search mail', true, false, true, false],
   mail_get: ['Read an email', true, false, true, false],
   mail_get_attachment: ['Read an email attachment', true, false, true, false],
-  mail_update: ['Flag, move or trash emails', false, false, true, false],
+  mail_update: ['Flag, move or remove emails', false, false, true, false],
   mail_draft: ['Save an email draft', false, false, false, false],
   mail_send: ['Send an email (or draft if not allowlisted)', false, true, false, true],
   calendar_list_calendars: ['List calendars', true, false, true, false],

@@ -15,7 +15,7 @@ Commands use `pnpm exec wrangler …` because Wrangler is a project dependency. 
 
 > ⚠️ **Before you start: the agent-exfiltration warning.** Any other internet-capable tool or connector that is active in the same agent session as this bridge can carry data read through the bridge out of your control. The bridge cannot prevent that. Read [SECURITY.md](SECURITY.md) and decide in step 4 which read capabilities you actually want.
 
-Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · Security checklist
+Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · 18 Updating a live deployment: D4c-0c (remove) · Security checklist
 
 ---
 
@@ -369,7 +369,7 @@ pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode imme
 
   Keep it with the version id you noted. If the store itself ever had to be restored, Durable Object point-in-time recovery can only be started from code, and it needs that time.
 - After deploying, sign in with a passkey **first**, then check that the owner page reads `Storage schema v4 (oldest compatible code: v3; this code: v4)`.
-- Roll back **at most one step**, to D2. D2 opens the v4 store because v4 records oldest compatible code v3. After a rollback to D2 the owner page reads `Storage schema v4 (oldest compatible code: v3; this code: v3)`; that is expected and not a fault. The rollback rehearsal compares the previous deploy step with the current tree (for D3 that was D2; since D4c-0b it is D4c-0a); its expected values are constants at the top of `test/e2e/rollback-rehearsal.sh`, which each schema step updates. Never roll back from D3 to anything older than D2: code from before D0 refuses a store newer than itself, and every sign-in would then fail.
+- Roll back **at most one step**, to D2. D2 opens the v4 store because v4 records oldest compatible code v3. After a rollback to D2 the owner page reads `Storage schema v4 (oldest compatible code: v3; this code: v3)`; that is expected and not a fault. The rollback rehearsal compares the previous deploy step with the current tree (for D3 that was D2; for D4c-0b it was D4c-0a; since D4c-0c it is D4c-0b); its expected values are constants at the top of `test/e2e/rollback-rehearsal.sh`, which each schema step updates. Never roll back from D3 to anything older than D2: code from before D0 refuses a store newer than itself, and every sign-in would then fail.
 - Never edit the store by hand (no SQL against the Durable Object, no deleting rows or tables). A rollback needs no data change.
 
 ## 8. Check the domain
@@ -588,6 +588,8 @@ To stop agents from reading a work account, set its switch back to `"false"` and
 
 Sections 1–14 take you from nothing to a working connector. This section is for a deployment that is already live. It is the checklist for **D4c-0 ("machinery")**, the first of four deploys that move mail, calendar and contacts onto the gateway's connector layer ([GATEWAY-DESIGN.md §6.11](GATEWAY-DESIGN.md#611-what-ships-in-d4c-0-the-checker-in-observe-mode-and-the-routes-as-declared) and §13.7). Deploy it from a committed checkout, the way you deployed the response-mode update before it.
 
+> **Committed deploy steps still to do, in order.** The small deploys that follow D4c-0 are each built and committed on their own, and each is deployed and confirmed on its own, in this order: first D4c-0a ([section 16](#16-updating-a-live-deployment-d4c-0a-the-etag-fix)), then D4c-0b ([section 17](#17-updating-a-live-deployment-d4c-0b-remove-storage)), then D4c-0c ([section 18](#18-updating-a-live-deployment-d4c-0c-remove)). Skip a step you have already deployed and confirmed. Never deploy two of them in one step, and never deploy a later one before the one before it is confirmed; in particular, D4c-0c must never go out together with D4c-0b.
+
 ### What this deploy changes
 
 - **Nothing you can see.** Tools, results and the owner page behave as before.
@@ -759,7 +761,7 @@ This section is for a deployment that already runs D4c-0a (section 16). D4c-0b i
 
 > **D4c-0a must be live, and its checks passed, before you deploy D4c-0b.** D4c-0b contains D4c-0a, so deploying it first would deploy both at once, and a failed check could not be traced to one of them. Deploy D4c-0a on its own and confirm it first.
 >
-> **The next deploy, D4c-0c (the `remove` action and the owner-page switch), must never be combined with this one.** It must not go out in the same step as D4c-0b, or before you have confirmed D4c-0b: callers must never ship alongside the storage methods they use. D4c-0c is not built yet; it is built only after D4c-0b is live.
+> **The next deploy, D4c-0c (the `remove` action and the owner-page switch), must never be combined with this one.** It must not go out in the same step as D4c-0b, or before you have confirmed D4c-0b: callers must never ship alongside the storage methods they use. D4c-0c is built and committed after D4c-0b: it is the next deploy step ([section 18](#18-updating-a-live-deployment-d4c-0c-remove)), and you deploy it only after D4c-0b is live and confirmed.
 
 ### What this deploy changes
 
@@ -827,6 +829,89 @@ pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode imme
 ```
 
 Then sign in with a passkey. There is **nothing to undo in storage**. The D4c-0a code opens the version 5 store: the stored version, 5, is above its own code version, 4, but the stored oldest compatible code, 3, is not, so it opens the store, writes nothing, and never writes the version downward. Reading the control record only carries the extra column along, every update names its own columns, and nothing in D4c-0a calls the new methods. Rolling forward again finds version 5 and runs nothing, so a stored value survives. After a rollback the owner page reads `Storage schema v5 (oldest compatible code: v3; this code: v4)`; that is expected and not a fault. **Never roll back further than one step** (see [Rolling back](#rolling-back)). Roll back for a failed sign-in, a failed check above, or one of the log failures listed under "Check the logs". Do not edit the Durable Object's storage by hand: a rollback needs no data change.
+
+## 18. Updating a live deployment: D4c-0c (remove)
+
+This section is for a deployment that already runs D4c-0b (section 17). D4c-0c is the second of the two small deploys, made on their own between D4c-0a and D4c-mail ([GATEWAY-DESIGN.md §13.7](GATEWAY-DESIGN.md#137-expand-then-contract-sequence-decision-13), decisions 43 to 46), that let your AI client remove mail by moving it to Archive instead of Trash, with a switch on the owner page for choosing Trash instead. D4c-0b prepared the storage; D4c-0c adds the `remove` action and the switch, and is the first deploy that uses it.
+
+> **D4c-0b must be live, and its checks passed, before you deploy D4c-0c.** Confirm it first: sign in with a passkey and check that the owner page's storage-schema line reads `Storage schema v5 (oldest compatible code: v3; this code: v5)`.
+>
+> **Never combine D4c-0c with D4c-0b.** Do not deploy them in the same step, and do not deploy D4c-0c before you have confirmed D4c-0b. D4c-0c calls the two storage methods that D4c-0b added, and callers must never ship in the same step as the methods they call: for a short time after a deploy, a new Worker can reach a storage object that still runs the older code, and a call to a method that is not there yet would fail. Deploy D4c-0b on its own, confirm it, and only then deploy this.
+
+### What this deploy changes
+
+- **`mail_update` gains a `remove` action.** It is the action to use when the AI client is asked to remove or delete an email. The owner's setting decides where the mail goes: **Archive** by default, or **Trash** if you choose it on the owner page. The setting is read only when a call uses `remove`. Per message: a draft goes to Trash (drafts are not archived); a message already in Trash stays there; a message already in Archive stays there when Archive is chosen, and goes to Trash when Trash is chosen; any other message goes to Archive or to Trash. Nothing is deleted permanently.
+- **The result says where each message went.** A `remove` call's result has a `removal` label for each message (`archived`, `trashed`, `draft_trashed`, `already_archived` or `already_in_trash`), `removeTo` (`archive` or `trash`) and a plain `outcome` sentence. No other call's result changes.
+- **A missing Archive folder is refused.** If Archive is chosen and the iCloud account has no usable Archive folder, `remove` is refused with `unsupported` (reason `folder_role_missing`) and nothing is moved or changed, before any quota is counted. The client is told not to use Trash instead. Check for the folder in step 3 of the verification below.
+- **The audit shows the destination.** A successful `remove` is audited with the decision `remove:archive` or `remove:trash`; every other `mail_update` is audited as before.
+- **New tool texts.** The tool is titled "Flag, move or remove emails". Its description and the descriptions of `remove` and `trash` tell the client to use `remove` when asked to remove or delete mail, and `trash` only when you explicitly ask for Trash.
+- **The owner page has a "Removed mail" section**, between "Connect Claude" and "OAuth client". It says where removed mail goes, and has one button to switch to the other place (switching to Trash asks for a confirmation; switching back does not), and a note. If the setting cannot be read, it says so and offers no button. The page's two new actions are protected like its other buttons (session, CSRF token, `Origin` check and a single-use token).
+
+### What it does not change
+
+No storage-schema change (still v5), no new Durable Object method (it uses the two that D4c-0b added), no new error code, no new quota kind, no change to `wrangler.jsonc`, to your variables or to your secrets, and no change to the number of tools (19) or to the account information. `trash`, `moveTo`, `markRead` and `flagged` work exactly as before, and none of them reads the setting. A removal counts as a mail update toward `LIMIT_MAIL_UPDATES_PER_DAY`, and a message that lands in Trash counts toward `LIMIT_MAIL_TRASH_PER_DAY` (a message that goes to Archive does not); the limits are optional and none is set by default. The owner page still cannot change the allowlist, the capability switches, the policies or the limits: the one preference it now stores widens nothing, because an AI client can already put mail in Trash with `trash` and `moveTo`. The request checker of section 15 still only observes.
+
+### Deploy
+
+1. Before deploying: confirm that D4c-0b is live and that its checks passed. Then run your AI client's account information tool and **save its output**, and note the owner page's storage-schema line (it reads v5, and stays v5) and the audit and backup counts, as in section 15. Have a few test emails ready in your inbox, and one test draft (or ask the client to save one).
+2. Run the checked deploy and note the **rollback target** (the D4c-0b version) and the UTC time it prints:
+
+   ```bash
+   pnpm deploy:checked
+   ```
+
+   The rehearsal inside it pairs D4c-0b with this tree. Both are schema v5, so it checks that a one-step rollback opens the store and changes nothing in it: after its second step it writes the non-default choice (Trash) into the stored control record, and compares the whole record, not only the new column, across the rollback and the roll-forward. It prints four step lines (`rehearsal: step 1/4 (D4c-0b on an empty store): OK …` through `rehearsal: step 4/4 (D4c-0c reopens the store: roll forward again): OK …`) and ends with `rehearsal: OK — D4c-0b -> D4c-0c -> D4c-0b -> D4c-0c on one persisted store (…)`. If it fails, its last line says `rehearsal: it is NOT safe to deploy D4c-0c (schema v5) until this rehearsal passes: a one-step rollback to D4c-0b might not open its store.` Do not deploy, and do not skip the rehearsal.
+
+Do not:
+
+- deploy D4c-0c in the same step as D4c-0b, or before D4c-0b is live and confirmed;
+- roll back more than one step;
+- use split or gradual deployments (`wrangler versions deploy` with percentages);
+- edit the Durable Object's storage by hand.
+
+### Verify, in this order
+
+Stop and roll back at the first real failure (see "Rolling back D4c-0c" below). Use test emails and a test draft; remove nothing you want to keep.
+
+1. **Sign in on the owner page with a passkey. This first.** The storage-schema line is unchanged (v5).
+2. **The owner page shows a "Removed mail" section** between "Connect Claude" and "OAuth client". It says that removed mail goes to **Archive**, and has a "Send to Trash instead" button. Do not click it yet.
+3. **Ask your AI client for your mail folders** (`mail_list_folders`) and confirm that one of them has the role `archive`. If none does, create a folder named Archive in iCloud Mail, or choose Trash on the owner page, before going on. Without an Archive folder, every removal is refused while Archive is chosen (nothing is lost or moved).
+4. **Ask the client to remove a test email** ("delete this email"). The result says it was archived (`removal` is `archived`, and the `outcome` reads "Removed: 1 moved to Archive. The owner has chosen Archive for removed mail. Nothing was deleted permanently."), and Apple Mail shows the email in Archive and no longer in the Inbox.
+5. **Ask again for the same email** (the client uses the new id from the first result). The result says it is already in Archive ("1 already in Archive, left there"), and nothing moves.
+6. **Ask the client to delete a test draft.** The draft goes to Trash, and the result says that drafts are not archived ("1 draft(s) moved to Trash (drafts are not archived)").
+7. **Ask explicitly for Trash for another test email** ("move it to the Trash"). It goes to Trash.
+8. **On the owner page, click "Send to Trash instead"** and confirm the prompt: the page says "Removed mail now goes to Trash." and now offers "Send to Archive instead". Ask the client to remove a test email: it goes to Trash, and the result says so. Then click "Send to Archive instead" (no prompt): the page says "Removed mail now goes to Archive." and the section says Archive again.
+9. **The owner page's audit table** lists the removals with the decisions `remove:archive` (steps 4, 5 and 6) and `remove:trash` (step 8), and the plain `trash` call of step 7 with no decision.
+10. The AI client's account information is **identical** to the copy you saved.
+11. **Check the logs** (next subsection).
+
+### Check the logs
+
+Watch live with `pnpm exec wrangler tail` while you do the checks above, as in section 15, and afterwards search the Cloudflare dashboard (Workers & Pages → Observability). Every line of one tool call carries the same `cid`.
+
+**It is working** when you see, for the switch clicks of step 8, one `"event":"owner_action"` line with `"decision":"mail-remove-trash"` and one with `"decision":"mail-remove-archive"`, and for each removal and the `trash` call, one `"event":"tool_call"` line with `"tool":"mail_update"` and `"code":"ok"`.
+
+**Report these** (copy the line and the step that produced it):
+
+| Search | Meaning and action |
+|---|---|
+| `"event":"tool_call"` with `"tool":"mail_update"` and `"code":"unsupported"` on a removal | The account has no usable Archive folder (or no Trash folder, or the server cannot move mail). This is not a fault of the deploy. Create a folder named Archive in iCloud Mail, or choose Trash on the owner page, and repeat the step |
+| `"reason":"state_method_missing"` (on an `internal_error` line, or an `owner_action` warning) | The storage object does not have the methods D4c-0b should have added, so D4c-0b is not live. Roll back and report |
+| `"reason":"remove_setting_unavailable"` (event `internal_error`) | A removal could not read the owner's setting and moved nothing. Roll back and report |
+| `"reason":"remove_setting_invalid"` (event `internal_error`) | The stored setting is neither `archive` nor `trash`; a removal moved nothing. Roll back and report |
+| `"reason":"mail_remove_read_failed"` (event `owner_action`, level `warn`) | The owner page could not read the setting and said "unavailable". Roll back and report |
+
+Section 15's checks still apply: none of its four failure searches should appear (`"code":"upstream_auth_failed"`, `"event":"circuit"`, `"reason":"state_method_missing"`, `"reason":"policy_unavailable"`), and a checker line is a finding, not a reason to roll back. The log check after about a day, owed from D4c-0, is still owed.
+
+### Rolling back D4c-0c
+
+Roll back **one step**, to the version `deploy:checked` printed as the rollback target (the D4c-0b version), with the same command as in section 15:
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+Then sign in with a passkey. There is **nothing to undo in storage**: this deploy changes no schema and adds no storage method. D4c-0b still has the two methods and nothing calls them, and the choice you stored stays where it is (it is used again when you roll forward). After a rollback, the owner page has no "Removed mail" section and no switch; the AI client's `remove` is refused as an unknown field (`invalid_input`, field `remove`, reason `unknown_field`) and nothing moves, while `trash`, `moveTo` and flag changes work as before; the tool is titled "Flag, move or trash emails" again; and a click on a "Removed mail" button of an owner page that was opened before the rollback is refused as an unknown action (nothing changes: open the page again), while that page's other buttons still work. The storage-schema line still reads `Storage schema v5 (oldest compatible code: v3; this code: v5)`. Mail that was archived or trashed stays where it is. **Never roll back further than one step** (see [Rolling back](#rolling-back)): a rollback to D4c-0a is a second step and is not supported. Roll back for a failed sign-in, a failed check above that is not a missing Archive folder, or one of the log failures listed under "Check the logs". Do not edit the Durable Object's storage by hand: a rollback needs no data change.
 
 ---
 

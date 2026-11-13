@@ -2,7 +2,10 @@
 import { env as workerEnv } from 'cloudflare:workers';
 import { describe, expect, it } from 'vitest';
 import { OWNER_ACTIONS } from '../../../src/auth/owner';
+import { NOTICES, REMOVED_MAIL_NOTE, REMOVED_MAIL_TRASH_CONFIRM, REMOVED_MAIL_UNAVAILABLE_TEXT } from '../../../src/auth/pages';
 import { oauthHelpers } from '../../../src/auth/provider';
+import { htmlEscape } from '../../../src/core/http';
+import { FakeState } from '../../fakes/fake-state';
 import { createOwnerSession } from '../../../src/auth/session';
 import {
   Browser, CLAUDE_CALLBACK, ORIGIN, OWNER_IP, STRANGER_IP, actionTokenFrom, approveFlow, callMcp, connectedOwner, createOAuthClient,
@@ -237,6 +240,75 @@ describe('POST /owner/action enforcement (SEC-9, SEC-45)', () => {
     expect(h.state.connectArmedUntil).toBeNull();
     expect((await b.postForm('/owner/action', { action: 'connect-arm', csrf: 'nope' })).status).toBe(403);
     expect(h.state.connectArmedUntil).toBeNull();
+  });
+  // The same table for the removed-mail switch (owner decision 44), for BOTH of its actions. Every refused request
+  // carries everything else right (including a fresh action token), so each row tests exactly one protection.
+  for (const action of ['mail-remove-trash', 'mail-remove-archive'] as const) {
+    it(`${action}: needs a session, our Origin, a bounded form body, the CSRF token and a fresh action token; nothing is stored otherwise`, async () => {
+      const { h, b, auth } = await enrolled();
+      const html = await ownerHtml(b);
+      const csrf = csrfFrom(html);
+      const at = actionTokenFrom(html);
+      const other = await otherSessionCsrf(h);
+      const attempts: [string, Record<string, string>, { origin?: string | null; contentType?: string }, Browser, number][] = [
+        ['no CSRF token', { action, at }, {}, b, 403],
+        ['a wrong CSRF token', { action, csrf: 'x'.repeat(43), at }, {}, b, 403],
+        ['another session’s CSRF token', { action, csrf: other, at }, {}, b, 403],
+        ['a foreign Origin', { action, csrf, at }, { origin: 'https://evil.test' }, b, 403],
+        ['a null Origin', { action, csrf, at }, { origin: null }, b, 403],
+        ['text/plain', { action, csrf, at }, { contentType: 'text/plain' }, b, 400],
+        ['application/json', { action, csrf, at }, { contentType: 'application/json' }, b, 400],
+        ['an oversized body', { action, csrf, at, pad: 'x'.repeat(4096) }, {}, b, 400],
+        ['no session', { action, csrf, at }, {}, new Browser(h), 303],
+      ];
+      for (const [label, fields, opts, browser, status] of attempts) {
+        const res = await browser.postForm('/owner/action', fields, opts);
+        expect(res.status, label).toBe(status);
+      }
+      // A missing, empty, forged or other session's action token: 409, before the Durable Object is asked to claim it.
+      const b2 = new Browser(h);
+      expect((await login(b2, auth)).status).toBe(200);
+      const otherAt = actionTokenFrom(await ownerHtml(b2));
+      for (const bad of [undefined, '', 'x', `${'A'.repeat(22)}.${'B'.repeat(22)}`, otherAt]) {
+        const res = await b.postForm('/owner/action', { action, csrf, ...(bad !== undefined ? { at: bad } : {}) });
+        expect(res.status, String(bad)).toBe(409);
+      }
+      expect(h.state.callCount('setMailRemoveDefault')).toBe(0);
+      expect(h.state.mailRemoveTo).toBe('archive');
+      expect(h.state.calls.filter((c) => c.method === 'claimUse' && c.args[0] === 'owner-action')).toHaveLength(0);
+      // With everything right it works once; the same form again (an already-used token) is 409 and stores nothing.
+      const form = { action, csrf, at };
+      expect((await b.postForm('/owner/action', form)).status).toBe(303);
+      expect(h.state.callCount('setMailRemoveDefault')).toBe(1);
+      const used = await b.postForm('/owner/action', form);
+      expect(used.status).toBe(409);
+      expect(await used.text()).toContain('This owner form was already submitted, so nothing was changed this time.');
+      // So is the page's other removed-mail form (one token per page).
+      const flip = action === 'mail-remove-trash' ? 'mail-remove-archive' : 'mail-remove-trash';
+      expect((await b.postForm('/owner/action', { action: flip, csrf, at })).status).toBe(409);
+      expect(h.state.callCount('setMailRemoveDefault')).toBe(1);
+      expect(h.state.mailRemoveTo).toBe(action === 'mail-remove-trash' ? 'trash' : 'archive');
+    });
+  }
+  it('any other removed-mail action name is an unknown action (400): nothing stored, the action token not spent', async () => {
+    const { h, b } = await enrolled();
+    const html = await ownerHtml(b);
+    const fields = { csrf: csrfFrom(html), at: actionTokenFrom(html) };
+    for (const action of ['mail-remove-junk', 'mail-remove', 'mail-remove-Trash', 'mail-remove-trash ', 'MAIL-REMOVE-TRASH', 'mail-remove-to']) {
+      const res = await b.postForm('/owner/action', { ...fields, action, to: 'trash' });
+      expect(res.status, action).toBe(400);
+      expect(await res.text()).toContain('Unknown action.');
+    }
+    expect(h.state.callCount('setMailRemoveDefault')).toBe(0);
+    expect(h.state.mailRemoveTo).toBe('archive');
+    expect(h.state.calls.filter((c) => c.method === 'claimUse' && c.args[0] === 'owner-action')).toHaveLength(0);
+    // The value comes from the action name alone: a `to` (or any other) field in the body is ignored.
+    expect((await b.postForm('/owner/action', { ...fields, action: 'mail-remove-archive', to: 'trash', value: 'trash' })).status).toBe(303);
+    expect(h.state.calls.filter((c) => c.method === 'setMailRemoveDefault').map((c) => c.args)).toEqual([['archive']]);
+    expect(h.state.mailRemoveTo).toBe('archive');
+    expect((await ownerAction(b, 'mail-remove-trash', { to: 'archive', value: 'archive' })).status).toBe(303);
+    expect(h.state.calls.filter((c) => c.method === 'setMailRemoveDefault').map((c) => c.args)).toEqual([['archive'], ['trash']]);
+    expect(h.state.mailRemoveTo).toBe('trash');
   });
 });
 
@@ -477,6 +549,115 @@ describe('each owner action', () => {
     expect(res.status).toBe(303);
     expect(res.headers.get('Location')).toBe(`${ORIGIN}/owner/login?notice=session-expired`);
     expect(h.state.killSwitch).toBe(false);
+  });
+});
+
+describe('the removed-mail switch (owner decision 44)', () => {
+  /** The removed-mail paragraph and the action values of the forms in it. */
+  const section = (html: string): { p: string; actions: string[] } => {
+    const p = /<p id="mail-remove"[^>]*>[\s\S]*?<\/p>/.exec(html)?.[0] ?? '';
+    return { p, actions: [...p.matchAll(/name="action" value="([^"]+)"/g)].map((m) => m[1] ?? '') };
+  };
+
+  it('the default page says Archive and offers one button, to Trash, which asks for confirmation; reading it changes nothing', async () => {
+    const { h, b } = await enrolled();
+    const html = await ownerHtml(b);
+    expect(html).toContain('<h2>Removed mail</h2>');
+    const s = section(html);
+    expect(s.p).toContain('<p id="mail-remove" data-mail-remove="archive">');
+    expect(s.p).toContain('When you ask your AI client to remove or delete an email, it goes to <strong>Archive</strong>.');
+    expect(s.actions).toEqual(['mail-remove-trash']);
+    expect(s.p).toContain(`data-confirm="${htmlEscape(REMOVED_MAIL_TRASH_CONFIRM)}"`);
+    expect(s.p).toContain('>Send to Trash instead</button>');
+    expect(html).toContain(htmlEscape(REMOVED_MAIL_NOTE));
+    // The section sits between "Connect Claude" and "OAuth client".
+    const at = (x: string): number => html.indexOf(x);
+    expect(at('<h2>Connect Claude</h2>')).toBeLessThan(at('<h2>Removed mail</h2>'));
+    expect(at('<h2>Removed mail</h2>')).toBeLessThan(at('<h2>OAuth client</h2>'));
+    // One read per page, through the getter; the page never writes.
+    expect(h.state.callCount('getMailRemoveDefault')).toBe(1);
+    expect(h.state.callCount('setMailRemoveDefault')).toBe(0);
+  });
+
+  it('round trip: the Trash action stores trash and the page offers Archive (no confirmation); the Archive action switches back', async () => {
+    const { h, b } = await enrolled();
+    const toTrash = await ownerAction(b, 'mail-remove-trash');
+    expect(toTrash.status).toBe(303);
+    expect(toTrash.headers.get('Location')).toBe(`${ORIGIN}/owner?notice=mail-remove-trash`);
+    expect(h.state.mailRemoveTo).toBe('trash');
+    let html = await ownerHtml(b, '/owner?notice=mail-remove-trash');
+    expect(html).toContain(`<p class="notice" id="notice">${htmlEscape(NOTICES['mail-remove-trash'] ?? '')}</p>`);
+    expect(NOTICES['mail-remove-trash']).toBe('Removed mail now goes to Trash. iCloud deletes messages in Trash after about 30 days.');
+    let s = section(html);
+    expect(s.p).toContain('<p id="mail-remove" data-mail-remove="trash">');
+    expect(s.p).toContain('it goes to <strong>Trash</strong> (iCloud deletes messages in Trash after about 30 days).');
+    expect(s.actions).toEqual(['mail-remove-archive']);
+    expect(s.p).toContain('>Send to Archive instead</button>');
+    expect(s.p).not.toContain('data-confirm');
+    // The other controls are untouched.
+    expect(h.state.killSwitch).toBe(false);
+    const toArchive = await ownerAction(b, 'mail-remove-archive');
+    expect(toArchive.status).toBe(303);
+    expect(toArchive.headers.get('Location')).toBe(`${ORIGIN}/owner?notice=mail-remove-archive`);
+    expect(h.state.mailRemoveTo).toBe('archive');
+    html = await ownerHtml(b, '/owner?notice=mail-remove-archive');
+    expect(html).toContain(`<p class="notice" id="notice">${htmlEscape(NOTICES['mail-remove-archive'] ?? '')}</p>`);
+    expect(NOTICES['mail-remove-archive']).toBe('Removed mail now goes to Archive.');
+    s = section(html);
+    expect(s.p).toContain('data-mail-remove="archive"');
+    expect(s.actions).toEqual(['mail-remove-trash']);
+    // Exactly two writes, each with its fixed value; the generic owner-action line names each.
+    expect(h.state.calls.filter((c) => c.method === 'setMailRemoveDefault').map((c) => c.args)).toEqual([['trash'], ['archive']]);
+    expect(h.records().filter((r) => r.event === 'owner_action' && typeof r.decision === 'string' && r.decision.startsWith('mail-remove'))
+      .map((r) => r.decision)).toEqual(['mail-remove-trash', 'mail-remove-archive']);
+  });
+
+  it('a failed read still renders the page (200), says "unavailable" and offers no switch; a missing method is logged as such', async () => {
+    const { h, b } = await enrolled();
+    h.state.failNext('getMailRemoveDefault');
+    let res = await b.get('/owner');
+    expect(res.status).toBe(200);
+    let html = await res.text();
+    expect(html).toContain('<h2>Removed mail</h2>');
+    expect(html).toContain(`<p id="mail-remove">${htmlEscape(REMOVED_MAIL_UNAVAILABLE_TEXT)}</p>`);
+    expect(html).not.toContain('data-mail-remove');
+    expect(html).not.toMatch(/value="mail-remove-/);
+    expect(html).toContain('value="kill-on"');   // the rest of the page is there
+    expect(h.records().filter((r) => r.event === 'owner_action' && r.reason === 'mail_remove_read_failed')).toHaveLength(1);
+    // Deploy skew: an object without the method (stateCall's state_method_missing).
+    Object.defineProperty(h.state, 'getMailRemoveDefault', { value: undefined, configurable: true });
+    res = await b.get('/owner');
+    expect(res.status).toBe(200);
+    html = await res.text();
+    expect(html).toContain(htmlEscape(REMOVED_MAIL_UNAVAILABLE_TEXT));
+    expect(html).not.toMatch(/value="mail-remove-/);
+    expect(h.records().filter((r) => r.event === 'owner_action' && r.reason === 'state_method_missing')).toHaveLength(1);
+    expect(h.records().filter((r) => r.event === 'owner_action' && r.reason === 'mail_remove_read_failed')).toHaveLength(1);
+  });
+
+  it('an unexpected stored value is shown as unavailable, with no switch', async () => {
+    const { h, b } = await enrolled();
+    Object.defineProperty(h.state, 'getMailRemoveDefault', { value: async () => '<b>junk</b>', configurable: true });
+    const html = await ownerHtml(b);
+    expect(html).toContain(htmlEscape(REMOVED_MAIL_UNAVAILABLE_TEXT));
+    expect(html).not.toContain('junk');
+    expect(html).not.toMatch(/value="mail-remove-/);
+  });
+
+  it('a failing setter does not report success: the error propagates (the app answers 500), no notice redirect, nothing stored', async () => {
+    // The auth front lets it through, exactly as for a failing kill switch; src/app.ts turns it into its generic 500.
+    const { h, b } = await enrolled();
+    h.state.failNext('setMailRemoveDefault');
+    await expect(ownerAction(b, 'mail-remove-trash')).rejects.toThrow('fake-state: injected setMailRemoveDefault failure');
+    expect(h.state.mailRemoveTo).toBe('archive');
+    // Deploy skew on the setter (an object without it): internal{state_method_missing}, never a fallback.
+    Object.defineProperty(h.state, 'setMailRemoveDefault', { value: undefined, configurable: true });
+    await expect(ownerAction(b, 'mail-remove-trash')).rejects.toMatchObject({ code: 'internal', detail: { reason: 'state_method_missing' } });
+    expect(h.state.mailRemoveTo).toBe('archive');
+    // A later click with a working setter goes through.
+    Object.defineProperty(h.state, 'setMailRemoveDefault', { value: FakeState.prototype.setMailRemoveDefault, configurable: true });
+    expect((await ownerAction(b, 'mail-remove-trash')).headers.get('Location')).toBe(`${ORIGIN}/owner?notice=mail-remove-trash`);
+    expect(h.state.mailRemoveTo).toBe('trash');
   });
 });
 

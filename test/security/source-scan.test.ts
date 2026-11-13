@@ -796,6 +796,22 @@ const STATE_METHOD_FILES: ReadonlySet<string> = new Set(['src/state/bridge-state
 export const LINK_CREATE_ALLOWED_FILES: readonly string[] = [];
 
 /**
+ * Whole-word hits of each name in BOTH decodings of `noComments`: with line continuations stripped (a name split across
+ * lines in an ordinary string) and with them kept (a raw template, where a backslash and line break survive, so stripping
+ * them could join the name to its neighbour and hide it). A hit in either is flagged; per name, the decoding with more hits
+ * is reported (so a name is not counted twice), in line order.
+ */
+function namesInEitherDecoding(file: string, noComments: string, names: readonly string[], rule: string): Violation[] {
+  const decodings = [decodeEscapes(noComments), decodeEscapes(noComments, { keepContinuations: true })];
+  const out: Violation[] = [];
+  for (const n of names) {
+    const [stripped, kept] = decodings.map((t) => matchAll(file, t, new RegExp(`(?<![\\w$])${n}(?![\\w$])`, 'g'), rule));
+    out.push(...(kept!.length > stripped!.length ? kept! : stripped!));
+  }
+  return out.sort((a, b) => a.line - b.line);
+}
+
+/**
  * Any reference to a link-creating or retired linked-account storage method outside the allowed files: a call
  * (`state.linkPut(…)`, `state?.linkPut?.(…)`, `.call`/`.bind`), a bracket or quoted-name use (`state['linkPut']`,
  * `stateCall(stub, 'linkPut', …)`), a destructuring or alias (`const { linkPut } = state`), a type reference. The text
@@ -804,10 +820,9 @@ export const LINK_CREATE_ALLOWED_FILES: readonly string[] = [];
  */
 export function scanLinkMethods(file: string, src: string, createAllowed: readonly string[] = LINK_CREATE_ALLOWED_FILES): Violation[] {
   if (STATE_METHOD_FILES.has(file)) return [];
-  const text = decodeEscapes(stripSource(src).noComments);
   const names = [...LINK_CREATE_METHODS, ...RETIRED_LINKED_METHODS].filter((n) => !((LINK_CREATE_METHODS as readonly string[]).includes(n) && createAllowed.includes(file)));
   if (names.length === 0) return [];
-  return matchAll(file, text, new RegExp(`(?<![\\w$])(?:${names.join('|')})(?![\\w$])`, 'g'), 'link-creating or retired linked-account storage method outside the Durable Object module');
+  return namesInEitherDecoding(file, stripSource(src).noComments, names, 'link-creating or retired linked-account storage method outside the Durable Object module');
 }
 
 describe('no link creation and no retired linked-account methods outside the Durable Object module', () => {
@@ -886,20 +901,230 @@ describe('the link-method rule itself (precision)', () => {
 });
 
 // ---------------------------------------------------------------------------------------------
-// The removed-mail preference (schema v5, deploy D4c-0b; owner decisions 43-44): where its two storage methods may be used.
+// The two definition files (the Durable Object module and the state interface) are exempt from the link-method rule and the
+// removed-mail rule WHOLE, so a forwarding helper placed in one of them (`export const f = (s) => s.getMailRemoveDefault();`)
+// and called from anywhere would not be flagged by either rule. This closes that gap: in each exempt file's code, comments
+// stripped, each pinned method name appears EXACTLY as often as the file needs to define or declare it, and a new
+// occurrence (a forwarder, an alias, a quoted name) is a red test. Adding a method to either file changes none of these pins
+// (they name only the methods the two rules guard); a deliberate second occurrence must be pinned here, with a reason.
+
+/** Occurrences of `name` as a whole word in a file's code with comments stripped, string contents (escapes decoded) included. */
+export function nameCount(src: string, name: string): number {
+  // Both decodings (continuations stripped, and kept as in a raw template), the larger count: see namesInEitherDecoding.
+  const noComments = stripSource(src).noComments;
+  return Math.max(...[decodeEscapes(noComments), decodeEscapes(noComments, { keepContinuations: true })]
+    .map((text) => [...text.matchAll(new RegExp(`(?<![\\w$])${name}(?![\\w$])`, 'g'))].length));
+}
+
+type DefinitionCounts = Readonly<Record<string, Readonly<Record<string, number>>>>;
+
+/**
+ * What each pinned name is, today, in each exempt file (verified against the tree at D4c-0c; nothing is a forwarder):
+ *  - src/state/bridge-state.ts: ONE occurrence per name, the `async name(...)` method definition of the Durable Object class;
+ *  - src/core/state.ts: ONE occurrence per name, the member declaration in `BridgeStateApi`.
+ * (The doc comments and header comments that also mention the removed-mail method names are comments, so they are not counted.)
+ */
+export const LINK_METHOD_DEFINITION_COUNTS: DefinitionCounts = {
+  'src/state/bridge-state.ts': { linkPut: 1, linkedGet: 1, linkedPut: 1, linkedRotate: 1, linkedDelete: 1, linkedList: 1 },
+  'src/core/state.ts': { linkPut: 1, linkedGet: 1, linkedPut: 1, linkedRotate: 1, linkedDelete: 1, linkedList: 1 },
+};
+/** Same for the removed-mail rule's two methods (D4c-0b: the definition and the declaration, no caller). */
+export const MAIL_REMOVE_DEFINITION_COUNTS: DefinitionCounts = {
+  'src/state/bridge-state.ts': { getMailRemoveDefault: 1, setMailRemoveDefault: 1 },
+  'src/core/state.ts': { getMailRemoveDefault: 1, setMailRemoveDefault: 1 },
+};
+
+/** Every (file, name) whose count in `files` differs from the pin, as `file: name appears N times, pinned M` (also when the file is missing). */
+export function definitionCountProblems(files: ReadonlyMap<string, string>, pins: DefinitionCounts): string[] {
+  const out: string[] = [];
+  for (const [file, names] of Object.entries(pins)) {
+    const src = files.get(file);
+    if (src === undefined) { out.push(`${file}: no such file`); continue; }
+    for (const [name, pinned] of Object.entries(names)) {
+      const n = nameCount(src, name);
+      if (n !== pinned) out.push(`${file}: ${name} appears ${n} times in its code, pinned ${pinned}`);
+    }
+  }
+  return out;
+}
+
+describe('the exempt definition files hold only the definitions: pinned occurrence counts', () => {
+  it('the pins cover exactly the exempt files and exactly the names of each rule', () => {
+    for (const pins of [LINK_METHOD_DEFINITION_COUNTS, MAIL_REMOVE_DEFINITION_COUNTS]) expect(Object.keys(pins).sort()).toEqual([...STATE_METHOD_FILES].sort());
+    for (const f of STATE_METHOD_FILES) {
+      expect(Object.keys(LINK_METHOD_DEFINITION_COUNTS[f]!).sort(), f).toEqual([...LINK_CREATE_METHODS, ...RETIRED_LINKED_METHODS].sort());
+      expect(Object.keys(MAIL_REMOVE_DEFINITION_COUNTS[f]!).sort(), f).toEqual([MAIL_REMOVE_GET_METHOD, MAIL_REMOVE_SET_METHOD].sort());
+    }
+  });
+
+  it('link rule: each of its six method names appears exactly once in the code of each exempt file (the definition, the declaration)', () => {
+    expect(definitionCountProblems(FILES, LINK_METHOD_DEFINITION_COUNTS)).toEqual([]);
+  });
+
+  it('removed-mail rule: each of its two method names appears exactly once in the code of each exempt file (the definition, the declaration)', () => {
+    expect(definitionCountProblems(FILES, MAIL_REMOVE_DEFINITION_COUNTS)).toEqual([]);
+  });
+});
+
+describe('the definition-count assertion itself (a forwarder in an exempt file turns the rule red)', () => {
+  const withAppended = (file: string, extra: string): Map<string, string> => new Map([...FILES].map(([f, s]) => [f, f === file ? `${s}\n${extra}\n` : s] as const));
+  const forwarders: readonly (readonly [string, string, string])[] = [
+    ['src/core/state.ts', 'getMailRemoveDefault', 'export const fwd = (s: BridgeStateApi) => s.getMailRemoveDefault();'],
+    ['src/core/state.ts', 'setMailRemoveDefault', "export const fwd = (s: BridgeStateApi, to: MailRemoveTarget) => stateCall(s, 'setMailRemoveDefault', to);"],
+    ['src/state/bridge-state.ts', 'getMailRemoveDefault', 'export async function fwd(s: BridgeState) { return s.getMailRemoveDefault(); }'],
+    ['src/state/bridge-state.ts', 'setMailRemoveDefault', 'export const fwd = (s: BridgeState) => s["setMailRemoveDefault"].bind(s);'],
+    ['src/state/bridge-state.ts', 'linkPut', 'export const fwd = (s: BridgeState) => s.linkPut;'],
+    ['src/core/state.ts', 'linkPut', "export const fwd = (s: BridgeStateApi) => stateCall(s, 'link\\x50ut');"],
+    ['src/core/state.ts', 'linkedPut', 'export const fwd = (s: BridgeStateApi) => s.linkedPut;'],
+    ['src/state/bridge-state.ts', 'linkedList', 'export const fwd = async (s: BridgeState) => s.linkedList();'],
+    ['src/state/bridge-state.ts', 'linkedGet', "export const fwd = (s: BridgeState) => s['linked\\\nGet'];"],
+  ];
+
+  it('is green on the unmodified tree and when only comments or look-alikes are added', () => {
+    expect(definitionCountProblems(FILES, LINK_METHOD_DEFINITION_COUNTS)).toEqual([]);
+    expect(definitionCountProblems(FILES, MAIL_REMOVE_DEFINITION_COUNTS)).toEqual([]);
+    const harmless = '// getMailRemoveDefault setMailRemoveDefault linkPut linkedGet\n/* linkedPut linkedList */\nexport const a = getMailRemoveDefaults; export const b = relinkPut; export const c = linkPutter;';
+    for (const f of STATE_METHOD_FILES) {
+      expect(definitionCountProblems(withAppended(f, harmless), LINK_METHOD_DEFINITION_COUNTS), f).toEqual([]);
+      expect(definitionCountProblems(withAppended(f, harmless), MAIL_REMOVE_DEFINITION_COUNTS), f).toEqual([]);
+    }
+  });
+
+  it('a forwarding helper, alias or quoted name added to an exempt file is reported by file and name, for both rules', () => {
+    for (const [file, name, extra] of forwarders) {
+      const files = withAppended(file, extra);
+      const pins = name.includes('MailRemove') ? MAIL_REMOVE_DEFINITION_COUNTS : LINK_METHOD_DEFINITION_COUNTS;
+      expect(definitionCountProblems(files, pins), `${file}: ${extra}`).toEqual([`${file}: ${name} appears 2 times in its code, pinned 1`]);
+      // The call-site rules alone stay quiet about the exempt file (that is the gap), and the caller elsewhere is not flagged by them either when allowed.
+      expect(scanMailRemoveMethods(file, files.get(file)!)).toEqual([]);
+      expect(scanLinkMethods(file, files.get(file)!)).toEqual([]);
+    }
+  });
+
+  it('a definition that goes missing from an exempt file, or a missing file, is reported too', () => {
+    const files = new Map(FILES);
+    files.set('src/core/state.ts', FILES.get('src/core/state.ts')!.replace(/^\s*getMailRemoveDefault\(\).*$/m, ''));
+    expect(definitionCountProblems(files, MAIL_REMOVE_DEFINITION_COUNTS)).toEqual(['src/core/state.ts: getMailRemoveDefault appears 0 times in its code, pinned 1']);
+    files.delete('src/state/bridge-state.ts');
+    expect(definitionCountProblems(files, LINK_METHOD_DEFINITION_COUNTS)).toEqual(['src/state/bridge-state.ts: no such file']);
+  });
+});
+
+describe('a method name split across a line continuation inside a string literal is seen (decodeEscapes strips backslash + line terminator)', () => {
+  const lf = '\\\n';
+  const crlf = '\\\r\n';
+  const cr = '\\\r';
+  const ls = '\\\u2028';
+
+  it('removed-mail rule: flagged in every spelling that can carry a continuation, for both methods and every terminator', () => {
+    let n = 0;
+    for (const t of [lf, crlf, cr, ls, `${lf}${lf}`]) {
+      for (const src of [
+        `await state['setMailRemove${t}Default']('trash');`, `await stateCall(state, 'get${t}MailRemoveDefault');`, `await stateCall(stub, "getMailRemoveDe${t}fault");`,
+        `await state[\`setMail${t}RemoveDefault\`]('archive');`, `type G = BridgeStateApi['get${t}MailRemoveDefault'];`,
+        `await state['set${t}MailRemove\\u0044efault']('x');`,
+      ]) {
+        expect(scanMailRemoveMethods('src/mcp/tools/mail.ts', src, [], []).length, JSON.stringify(src)).toBe(1);
+        n++;
+      }
+    }
+    expect(n).toBe(30);
+    // Allowed where allowed (the continuation does not change which file may use the name), and a lone escaped backslash is not a continuation.
+    expect(scanMailRemoveMethods('src/mail/service.ts', `await stateCall(state, 'get${lf}MailRemoveDefault');`, [], ['src/mail/service.ts'])).toEqual([]);
+    expect(scanMailRemoveMethods('src/mail/service.ts', `await stateCall(state, 'set${lf}MailRemoveDefault', 'x');`, [], ['src/mail/service.ts']).length).toBe(1);
+    expect(scanMailRemoveMethods('src/mcp/tools/mail.ts', "const s = 'get\\\\\nMailRemoveDefault';", [], [])).toEqual([]);
+  });
+
+  it('link rule (an older rule using the same decoder): flagged the same way', () => {
+    let n = 0;
+    for (const t of [lf, crlf, cr, ls]) {
+      for (const src of [
+        `await state['link${t}Put'](a);`, `await stateCall(state, 'linked${t}Get', a);`, `await state["linkedRot${t}ate"](p);`, `type P = BridgeStateApi['linked${t}List'];`,
+      ]) {
+        expect(scanLinkMethods('src/auth/link-account.ts', src).length, JSON.stringify(src)).toBe(1);
+        n++;
+      }
+    }
+    expect(n).toBe(16);
+  });
+
+  it('the other decoder user checked here, the server-message rule, sees a continuation too', () => {
+    expect(scanServerMessages('src/mcp/handler.ts', `await server['sendLogging${lf}Message']({});`).length).toBeGreaterThan(0);
+    expect(scanServerMessages('src/mcp/handler.ts', `const m = 'notifications/${lf}progress';`).length).toBeGreaterThan(0);
+  });
+});
+
+describe('a method name beside a line continuation inside a RAW template is seen (both decodings are scanned)', () => {
+  // In String.raw (or any tagged template's raw strings) a backslash and line break survive at run time, so stripping them
+  // would join the name to its neighbour (`xgetMailRemoveDefault`) and hide it; the storage-method rules also scan the
+  // decoding that keeps them.
+  const lf = '\\\n';
+  const crlf = '\\\r\n';
+  const ls = '\\\u2028';
+  const raw = (body: string): string => 'const n = String.raw`' + body + '`.split(/\\\\\\s/)[1]; await stateCall(state, n as never);';
+  const strippedOnly = (src: string, name: string): boolean => new RegExp(`(?<![\\w$])${name}(?![\\w$])`).test(decodeEscapes(stripSource(src).noComments));
+
+  it('removed-mail rule: flagged once, for both methods, with the name after or before the continuation, for every terminator', () => {
+    let n = 0;
+    for (const t of [lf, crlf, ls]) {
+      for (const [src, name] of [
+        [raw(`x${t}getMailRemoveDefault`), 'getMailRemoveDefault'], [raw(`setMailRemoveDefault${t}x`), 'setMailRemoveDefault'],
+        [raw(`a${t}getMailRemoveDefault${t}b`), 'getMailRemoveDefault'], ['const k = tag`x' + t + 'setMailRemove\\u0044efault`;', 'setMailRemoveDefault'],
+      ] as const) {
+        expect(scanMailRemoveMethods('src/mcp/tools/mail.ts', src, [], []).length, JSON.stringify(src)).toBe(1);
+        // The gap this closes: the continuation-stripped decoding alone does not see the name.
+        expect(strippedOnly(src, name), JSON.stringify(src)).toBe(false);
+        n++;
+      }
+    }
+    expect(n).toBe(12);
+    // Allowed where allowed; a plain use is still counted once, not once per decoding.
+    expect(scanMailRemoveMethods('src/mail/service.ts', raw(`x${lf}getMailRemoveDefault`), [], ['src/mail/service.ts'])).toEqual([]);
+    expect(scanMailRemoveMethods('src/mcp/tools/mail.ts', `await stateCall(state, 'getMailRemoveDefault');\n${raw(`x${lf}setMailRemoveDefault`)}`, [], [])
+      .map((v) => v.line)).toEqual([1, 3]);   // the raw name is on line 3, after the kept line break
+    expect(scanMailRemoveMethods('src/mcp/tools/mail.ts', "await stateCall(state, 'getMailRemoveDefault');", [], []).length).toBe(1);
+  });
+
+  it('link rule: flagged once the same way', () => {
+    let n = 0;
+    for (const t of [lf, crlf, ls]) {
+      for (const [src, name] of [[raw(`x${t}linkPut`), 'linkPut'], [raw(`linkedGet${t}x`), 'linkedGet'], [raw(`a${t}linkedList${t}b`), 'linkedList']] as const) {
+        expect(scanLinkMethods('src/auth/link-account.ts', src).length, JSON.stringify(src)).toBe(1);
+        expect(strippedOnly(src, name), JSON.stringify(src)).toBe(false);
+        n++;
+      }
+    }
+    expect(n).toBe(9);
+  });
+
+  it('a raw-template forwarder added to an exempt definition file breaks its occurrence pin', () => {
+    const files = new Map(FILES);
+    files.set('src/core/state.ts', `${FILES.get('src/core/state.ts')!}\n${raw(`x${lf}getMailRemoveDefault`)}\n`);
+    expect(definitionCountProblems(files, MAIL_REMOVE_DEFINITION_COUNTS)).toEqual(['src/core/state.ts: getMailRemoveDefault appears 2 times in its code, pinned 1']);
+    files.set('src/state/bridge-state.ts', `${FILES.get('src/state/bridge-state.ts')!}\n${raw(`linkPut${lf}x`)}\n`);
+    expect(definitionCountProblems(files, LINK_METHOD_DEFINITION_COUNTS)).toEqual(['src/state/bridge-state.ts: linkPut appears 2 times in its code, pinned 1']);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// The removed-mail preference (schema v5, deploy D4c-0b; first callers in D4c-0c; owner decisions 43-44): where its two
+// storage methods may be used.
 
 /** Sets where mail_update's `remove` sends mail (src/state/bridge-state.ts; BridgeStateApi.setMailRemoveDefault). */
 const MAIL_REMOVE_SET_METHOD = 'setMailRemoveDefault';
 /** Reads it (src/state/bridge-state.ts; BridgeStateApi.getMailRemoveDefault). */
 const MAIL_REMOVE_GET_METHOD = 'getMailRemoveDefault';
 /**
- * THE one place to allow the setter. D4c-0b ships the method with no caller, so this is empty. D4c-0c adds the owner page
- * (`src/auth/owner.ts`), whose actions need an owner session, the same Origin, the CSRF token and a single-use action
+ * THE one place to allow the setter. D4c-0b shipped the method with no caller (this list was empty); D4c-0c adds the owner
+ * page (`src/auth/owner.ts`), whose actions need an owner session, the same Origin, the CSRF token and a single-use action
  * token; no MCP or gateway path may ever change the setting, so every entry must stay under src/auth/ (checked below).
  */
-export const MAIL_REMOVE_SET_ALLOWED_FILES: readonly string[] = [];
-/** THE one place to allow the getter. Empty in D4c-0b; D4c-0c adds `src/auth/owner.ts` and `src/mail/service.ts`. */
-export const MAIL_REMOVE_GET_ALLOWED_FILES: readonly string[] = [];
+export const MAIL_REMOVE_SET_ALLOWED_FILES: readonly string[] = ['src/auth/owner.ts'];
+/**
+ * THE one place to allow the getter: the owner page (`src/auth/owner.ts`, which displays the setting) and the mail service
+ * (`src/mail/service.ts`, whose `remove` action reads it, and only when `remove` is given).
+ */
+export const MAIL_REMOVE_GET_ALLOWED_FILES: readonly string[] = ['src/auth/owner.ts', 'src/mail/service.ts'];
 
 /**
  * Any reference to the removed-mail preference's storage methods outside their allowed files and the two definition
@@ -915,13 +1140,17 @@ export function scanMailRemoveMethods(file: string, src: string, setAllowed: rea
     ...(setAllowed.includes(file) ? [] : [MAIL_REMOVE_SET_METHOD]), ...(getAllowed.includes(file) ? [] : [MAIL_REMOVE_GET_METHOD]),
   ];
   if (names.length === 0) return [];
-  const text = decodeEscapes(stripSource(src).noComments);
-  return matchAll(file, text, new RegExp(`(?<![\\w$])(?:${names.join('|')})(?![\\w$])`, 'g'), 'removed-mail preference storage method outside its allowed files');
+  return namesInEitherDecoding(file, stripSource(src).noComments, names, 'removed-mail preference storage method outside its allowed files');
 }
 
-describe('the removed-mail preference methods are used only where allowed (none in D4c-0b)', () => {
+describe('the removed-mail preference methods are used only where allowed (D4c-0c: the owner page and the mail service)', () => {
   it('holds for every file in src/', () => {
     expect(runRule(FILES, scanMailRemoveMethods)).toEqual([]);
+  });
+
+  it('the allow-lists are exactly the D4c-0c callers', () => {
+    expect([...MAIL_REMOVE_SET_ALLOWED_FILES]).toEqual(['src/auth/owner.ts']);
+    expect([...MAIL_REMOVE_GET_ALLOWED_FILES]).toEqual(['src/auth/owner.ts', 'src/mail/service.ts']);
   });
 
   it('is not vacuous: both definition files define both methods, every allowed file exists and uses its method, and the setter stays on the owner page', () => {
@@ -944,7 +1173,8 @@ describe('the removed-mail preference methods are used only where allowed (none 
 });
 
 describe('the removed-mail preference rule itself (precision)', () => {
-  const hits = (src: string, file: string, setAllowed?: readonly string[], getAllowed?: readonly string[]): number =>
+  // The precision cases run with EMPTY allow-lists unless a case passes its own: they test the rule, not today's callers.
+  const hits = (src: string, file: string, setAllowed: readonly string[] = [], getAllowed: readonly string[] = []): number =>
     scanMailRemoveMethods(file, src, setAllowed, getAllowed).length;
 
   it('flags a call of either method in an auth, mail, MCP, gateway, connector or other file', () => {
@@ -1002,7 +1232,15 @@ describe('the removed-mail preference rule itself (precision)', () => {
     expect(hits(`${get}\n${set}`, 'src/auth/owner.ts', ['src/auth/owner.ts'], ['src/auth/owner.ts'])).toBe(0);
     expect(hits(`${get}\n${set}`, 'src/auth/owner.ts', ['src/auth/owner.ts'], [])).toBe(1);
     expect(hits(`${get}\n${set}`, 'src/auth/owner.ts')).toBe(2);
-    expect(scanMailRemoveMethods('src/auth/owner.ts', `const a = 1;\n${get}\n${set}`).map((v) => v.line)).toEqual([2, 3]);
+    expect(scanMailRemoveMethods('src/auth/owner.ts', `const a = 1;\n${get}\n${set}`, [], []).map((v) => v.line)).toEqual([2, 3]);
+    // The real allow-lists, applied to the real call sites' spelling: the setter only in the owner page, the getter in the owner page and the mail service.
+    expect(scanMailRemoveMethods('src/auth/owner.ts', `${get}\n${set}`)).toEqual([]);
+    expect(scanMailRemoveMethods('src/mail/service.ts', get)).toEqual([]);
+    expect(scanMailRemoveMethods('src/mail/service.ts', set).length).toBe(1);
+    for (const f of ['src/mcp/tools/mail.ts', 'src/auth/pages.ts', 'src/gateway/accounts.ts', 'src/app.ts']) {
+      expect(scanMailRemoveMethods(f, get).length, f).toBe(1);
+      expect(scanMailRemoveMethods(f, set).length, f).toBe(1);
+    }
   });
 });
 

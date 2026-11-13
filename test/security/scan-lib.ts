@@ -488,9 +488,19 @@ export function topLevelArgs(code: string, open: number): string[] {
   return args;
 }
 
-/** `\uXXXX`, `\u{…}` and `\xXX` escapes replaced by the characters they denote (what a string literal's text means at runtime). */
-export function decodeEscapes(text: string): string {
-  return text
+/**
+ * `\uXXXX`, `\u{…}` and `\xXX` escapes replaced by the characters they denote (what a string literal's text means at
+ * runtime), and a backslash followed by a line terminator (LF, CR, CRLF, U+2028, U+2029: a line continuation) removed, so
+ * a name split across lines inside a string literal reads as the name. An escaped backslash (two backslashes) is skipped
+ * as a pair, so a backslash that is then followed by a real newline is not joined.
+ *
+ * In a RAW template (`String.raw` or any tagged template's raw strings) a backslash and line break SURVIVE at run time,
+ * so stripping them can join a name to the text beside it and hide it (`String.raw` with `x`, backslash, newline, then
+ * the name). `keepContinuations: true` gives the decoding without that step (the `\u`/`\x` decoding only, as before the
+ * continuation step was added); a rule that must not be evaded scans both decodings and flags a hit in either.
+ */
+export function decodeEscapes(text: string, o: { keepContinuations?: boolean } = {}): string {
+  return (o.keepContinuations === true ? text : text.replace(/\\\\|\\(?:\r\n|[\n\r\u2028\u2029])/g, (m: string) => (m === '\\\\' ? m : '')))
     .replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (_m, h: string) => { const n = parseInt(h, 16); return n <= 0x10ffff ? String.fromCodePoint(n) : ''; })
     .replace(/\\u([0-9a-fA-F]{4})/g, (_m, h: string) => String.fromCharCode(parseInt(h, 16)))
     .replace(/\\x([0-9a-fA-F]{2})/g, (_m, h: string) => String.fromCharCode(parseInt(h, 16)));

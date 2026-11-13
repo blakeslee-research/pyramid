@@ -136,18 +136,27 @@ export const MailGetAttachmentInput = z.object({
   maxChars: z.number().int().min(1000).max(LIMITS.bodyCharsMax).default(LIMITS.attachmentCharsDefault),
 }).strict();
 
+/** mail_update parameter texts (owner decision 43: clients use `remove` to remove or delete, `trash` only when asked for Trash). */
+export const MAIL_REMOVE_PARAM_TEXT = 'Remove the emails. Use this when asked to remove or delete emails. They go to Archive, or to Trash if the '
+  + 'owner has chosen Trash for removed mail; drafts go to Trash. Never deletes permanently. Cannot be combined with trash or moveTo.';
+export const MAIL_TRASH_PARAM_TEXT = 'Move to Trash specifically: use only when the owner explicitly asks for Trash; otherwise use remove. '
+  + 'Never deletes permanently; limited per day only if the owner has set a limit.';
+
 export const MailUpdateInput = z.object({
   ids: z.array(MessageIdZ).min(1).max(LIMITS.mailUpdateMaxIds),
   markRead: z.boolean().optional(),
   flagged: z.boolean().optional(),
-  trash: z.boolean().optional().describe('Move to Trash (never deletes permanently; limited per day only if the owner has set a limit).'),
+  trash: z.boolean().optional().describe(MAIL_TRASH_PARAM_TEXT),
+  remove: z.boolean().optional().describe(MAIL_REMOVE_PARAM_TEXT),
   moveTo: Folder.optional(),
   idempotencyKey: IdemKey,
 }).strict().superRefine((v, ctx) => {
-  if (v.markRead === undefined && v.flagged === undefined && v.moveTo === undefined && v.trash !== true) {
+  if (v.markRead === undefined && v.flagged === undefined && v.moveTo === undefined && v.trash !== true && v.remove !== true) {
     ctx.addIssue({ code: 'custom', path: [], message: 'no_action' });
   }
   if (v.moveTo !== undefined && v.trash === true) ctx.addIssue({ code: 'custom', path: ['moveTo'], message: 'move_and_trash' });
+  if (v.remove === true && v.trash === true) ctx.addIssue({ code: 'custom', path: ['remove'], message: 'remove_and_trash' });
+  if (v.remove === true && v.moveTo !== undefined) ctx.addIssue({ code: 'custom', path: ['remove'], message: 'remove_and_move' });
   if (new Set(v.ids).size !== v.ids.length) ctx.addIssue({ code: 'custom', path: ['ids'], message: 'duplicate_ids' });
 });
 

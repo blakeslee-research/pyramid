@@ -16,6 +16,11 @@
 //  - reads use EXAMINE and BODY.PEEK only (never \Seen); trash is a move to the Trash role folder, never permanent
 //    deletion (SEC-21); a move within one folder is a no-op; nothing is ever moved INTO Drafts or Sent (review D-2:
 //    the owner sends what is in Drafts, so a planted "draft" would bypass the outbound gate);
+//  - `remove` moves to the Archive role folder, or to Trash if the owner chose Trash on the owner page (Durable Object
+//    `control.mail_remove_to`, read only for `remove`). Drafts go to Trash; a message already in Trash is left there,
+//    and so is one already in Archive when removed mail goes to Archive; a missing Archive folder is refused before
+//    any quota or write. Nothing is ever deleted permanently,
+//    and nothing goes to Trash unless `trash`, a `moveTo` naming Trash, the owner's Trash setting or a draft put it there;
 //  - daily caps (SEC-22), each optional (the resolved policy's caps, none = no cap): send, drafts and mail-updates per UTC day in
 //    the DO, plus mail-trash (messages moved into Trash by either route, charged before the move: iCloud empties Trash
 //    after ~30 days). A configured cap fails closed on a DO failure; with no cap the action is only counted (best
@@ -38,14 +43,14 @@ import { decodeCursor, decodeMessageId, encodeCursor, encodeMessageId, ID_PATTER
 import { LIMITS } from '../core/limits';
 import type {
   AttachmentContent, ComposeRequest, DraftResult, EmailAddress, MailEnvelope, MailFolder, MailMessage, MailSearchQuery,
-  MailService, MailUpdateRequest, MailUpdateResult, Page, SendResult,
+  MailRemoval, MailService, MailUpdateRequest, MailUpdateResult, Page, SendResult,
 } from '../core/services';
-import type { QuotaResult } from '../core/state';
+import { stateCall, type MailRemoveTarget, type QuotaResult } from '../core/state';
 import { internalDateToIso, toMailFlags, type AppendFlag, type AppendResult, type MessageSummary, type SearchCriteria, type SelectedMailbox, type StoreFlag } from '../protocols/imap/client';
 import { isSelectable, roleOf, sameFolder } from '../protocols/imap/folders';
 import { composeMessage, originalFromParsed, type ComposeResult, type OriginalMessage } from '../protocols/mime/compose';
 import { extractAttachment, isFullParse, parseHeaderFields, parseMessage, snippetFromPartial } from '../protocols/mime/parse';
-import { submitSmtp, withImapSession, type ImapSession, type WriteImapSession } from './session';
+import { submitSmtp, withImapSession, type FolderView, type ImapSession, type WriteImapSession } from './session';
 
 /** Addresses returned per field: search listings and mail_get (bounded so one hostile message cannot blow the cap). */
 export const LIST_ADDRESSES_MAX = 20;
@@ -77,6 +82,13 @@ export const TRASH_CAP_HINT = 'The owner has set a daily limit on moving message
   + 'was moved. Marking or flagging messages and moving them to other folders still work. Tell the owner if more messages need '
   + 'to go to Trash today.';
 
+/** `remove` refusals (owner decision 45): unsupported{folder_role_missing, field: 'remove'} with these hints, before any quota or write. */
+export const REMOVE_ARCHIVE_MISSING_HINT = 'The owner has chosen Archive for removed mail, but this iCloud account has no usable Archive '
+  + 'folder, so nothing was moved or changed. Do not use trash instead unless the owner explicitly asks for Trash. Tell the owner: '
+  + 'they can create a folder named Archive in iCloud Mail, or choose Trash for removed mail on the bridge\'s owner page.';
+export const REMOVE_TRASH_MISSING_HINT = 'This iCloud account has no Trash folder, so nothing was moved or changed. Tell the owner.';
+const DRAFTS_FLAG = '\\drafts';
+
 /** The outcome_unknown hint of a send whose SMTP answer was lost after the message was transmitted (SEC-38). */
 export function uncertainSendHint(messageIdHeader: string): string {
   return `The message ${messageIdHeader} may or may not have been delivered. Do not retry it automatically. The Sent folder `
@@ -85,7 +97,7 @@ export function uncertainSendHint(messageIdHeader: string): string {
 }
 
 const SEARCH_KEYS = ['folder', 'from', 'to', 'subject', 'text', 'since', 'before', 'unreadOnly', 'flaggedOnly', 'limit', 'cursor', 'includeSnippets'] as const;
-const UPDATE_KEYS = ['ids', 'markRead', 'flagged', 'moveTo', 'trash'] as const;
+const UPDATE_KEYS = ['ids', 'markRead', 'flagged', 'moveTo', 'trash', 'remove'] as const;
 const COMPOSE_KEYS = ['to', 'cc', 'bcc', 'subject', 'body', 'replyToId', 'forwardId', 'quoteOriginal'] as const;
 
 /** Single-line input: no C0/C1 control at all. */
@@ -102,7 +114,7 @@ interface ComposeArgs {
   to: string[]; cc?: string[]; bcc?: string[]; subject: string; body: string;
   reply?: MessageRef; forward?: MessageRef; quoteOriginal?: boolean;
 }
-interface UpdateArgs { refs: MessageRef[]; markRead?: boolean; flagged?: boolean; moveTo?: string; trash: boolean }
+interface UpdateArgs { refs: MessageRef[]; markRead?: boolean; flagged?: boolean; moveTo?: string; trash: boolean; remove: boolean }
 type UpdateItem = MailUpdateResult['results'][number];
 
 // ---------------------------------------------------------------------------------------------
@@ -208,9 +220,11 @@ function updateArg(r: unknown): UpdateArgs {
   const trash = boolArg(o.trash, 'trash') === true;
   const moveTo = o.moveTo === undefined ? undefined : lineArg(o.moveTo, 'moveTo', 200, 1);
   if (moveTo !== undefined && trash) throw invalid('moveTo');
-  if (markRead === undefined && flagged === undefined && moveTo === undefined && !trash) throw invalid('action');
+  const remove = boolArg(o.remove, 'remove') === true;
+  if (remove && (trash || moveTo !== undefined)) throw invalid('remove');
+  if (markRead === undefined && flagged === undefined && moveTo === undefined && !trash && !remove) throw invalid('action');
   return {
-    refs, trash, ...(markRead !== undefined ? { markRead } : {}), ...(flagged !== undefined ? { flagged } : {}),
+    refs, trash, remove, ...(markRead !== undefined ? { markRead } : {}), ...(flagged !== undefined ? { flagged } : {}),
     ...(moveTo !== undefined ? { moveTo } : {}),
   };
 }
@@ -503,7 +517,7 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
    * name table, case variants all resolve to them), any folder flagged \Drafts or \Sent, and any folder named like
    * the standard ones. Refused before any quota or write; moves out of those folders are unaffected.
    */
-  async function refuseProtectedDestination(s: ImapSession, dest: string, field: 'moveTo' | 'trash'): Promise<void> {
+  async function refuseProtectedDestination(s: ImapSession, dest: string, field: 'moveTo' | 'trash' | 'remove'): Promise<void> {
     const view = await s.folders();
     const isRole = PROTECTED_ROLES.some((role) => {
       const r = view.roles[role];
@@ -574,6 +588,151 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
       if (firstFatal !== null) throw firstFatal;
     }
     return { results };
+  }
+
+  // ----- mail_update `remove` (owner decisions 43-46) -----
+
+  /**
+   * Where `remove` sends mail: the owner's choice (Durable Object, owner page), read only for `remove`, after the
+   * write-policy check and before any session. Fails closed: a missing method stays internal{state_method_missing}
+   * (GATEWAY-DESIGN §13.4); any other failure, or a value that is neither 'archive' nor 'trash', is
+   * internal{state_unavailable}, and nothing moves.
+   */
+  async function removeSetting(): Promise<MailRemoveTarget> {
+    let to: unknown;
+    try {
+      to = await stateCall(state, 'getMailRemoveDefault');
+    } catch (e) {
+      // Only stateCall's missing-method error is state_method_missing (the check of src/gateway/account-state.ts, restated).
+      const methodMissing = e instanceof BridgeError && e.code === 'internal' && e.detail.reason === 'state_method_missing';
+      log.error('internal_error', { cid, reason: methodMissing ? 'state_method_missing' : 'remove_setting_unavailable', errName: errName(e) });
+      if (e instanceof BridgeError) throw e;
+      throw new BridgeError('internal', { reason: 'state_unavailable' });
+    }
+    if (to !== 'archive' && to !== 'trash') {
+      log.error('internal_error', { cid, reason: 'remove_setting_invalid', errName: typeof to });
+      throw new BridgeError('internal', { reason: 'state_unavailable' });
+    }
+    return to;
+  }
+
+  /** The Archive or Trash role folder for `remove`; unresolved (after one fresh LIST) → unsupported with field and hint. */
+  async function removeRole(s: WriteImapSession, role: 'archive' | 'trash'): Promise<string> {
+    try {
+      return await s.roleFolder(role);
+    } catch (e) {
+      if (e instanceof BridgeError && e.code === 'unsupported' && e.detail.reason === 'folder_role_missing') throw missingRemoveFolder(role);
+      throw e;
+    }
+  }
+
+  function missingRemoveFolder(role: 'archive' | 'trash'): BridgeError {
+    return new BridgeError('unsupported', {
+      reason: 'folder_role_missing', field: 'remove', hint: role === 'archive' ? REMOVE_ARCHIVE_MISSING_HINT : REMOVE_TRASH_MISSING_HINT,
+    });
+  }
+
+  /** A Drafts folder: the Drafts role folder, any folder flagged \Drafts, or a folder named "drafts" in any case. */
+  function isDraftsIn(view: FolderView, name: string): boolean {
+    const role = view.roles.drafts;
+    if (role !== null && role !== undefined && sameFolder(role, name)) return true;
+    if (view.entries.some((e) => sameFolder(e.name, name) && e.flags.some((f) => f.toLowerCase() === DRAFTS_FLAG))) return true;
+    return name.toLowerCase() === 'drafts';
+  }
+
+  /** A Trash folder: the Trash role folder, any folder flagged \Trash, or a folder named like the standard ones. */
+  function isTrashIn(view: FolderView, name: string): boolean {
+    const role = view.roles.trash;
+    if (role !== null && role !== undefined && sameFolder(role, name)) return true;
+    if (view.entries.some((e) => sameFolder(e.name, name) && e.flags.some((f) => f.toLowerCase() === TRASH_FLAG))) return true;
+    return TRASH_NAMES.has(name.toLowerCase());
+  }
+
+  /**
+   * `remove`, per source folder: a Trash folder stays (already_in_trash); Drafts go to Trash (draft_trashed when the
+   * owner chose Archive, trashed when Trash); the Archive folder stays when the owner chose Archive (already_archived);
+   * everything else goes to Archive (archived) or Trash (trashed). Every refusal comes before any quota or write; the
+   * writes reuse updateGroup unchanged (a group that stays is still selected, checked and flag-updated, never moved).
+   */
+  async function runRemove(s: WriteImapSession, req: UpdateArgs, setting: MailRemoveTarget): Promise<MailUpdateResult> {
+    interface Route { to: 'archive' | 'trash' | null; removal: MailRemoval }
+    const groups = groupByMailbox(req.refs);
+    let view = await s.folders();
+    // Owner decision 45: with Archive chosen, a usable Archive folder is required, whatever the batch holds.
+    let archive: string | null = null;
+    if (setting === 'archive') {
+      archive = await removeRole(s, 'archive');
+      view = await s.folders();   // the view roleFolder resolved against (it may have re-listed)
+      if (isTrashIn(view, archive)) throw missingRemoveFolder('archive');   // "Archive" must never quietly mean Trash
+    }
+    const route = (v: FolderView, mailbox: string): Route => {
+      if (isTrashIn(v, mailbox)) return { to: null, removal: 'already_in_trash' };
+      if (isDraftsIn(v, mailbox)) return { to: 'trash', removal: setting === 'archive' ? 'draft_trashed' : 'trashed' };
+      if (setting === 'archive') {
+        return archive !== null && sameFolder(mailbox, archive) ? { to: null, removal: 'already_archived' } : { to: 'archive', removal: 'archived' };
+      }
+      return { to: 'trash', removal: 'trashed' };
+    };
+    const routeAll = (v: FolderView): Map<string, Route> => new Map([...groups.keys()].map((m) => [m, route(v, m)]));
+    let routes = routeAll(view);
+    let trash: string | null = null;
+    if (setting === 'trash' || [...routes.values()].some((r) => r.to === 'trash')) {
+      trash = await removeRole(s, 'trash');
+      view = await s.folders();
+      if (setting === 'archive') {
+        // Finding Trash may have re-listed the folders: re-read Archive and repeat its guard against that listing.
+        archive = await removeRole(s, 'archive');
+        view = await s.folders();
+        if (isTrashIn(view, archive)) throw missingRemoveFolder('archive');
+      }
+      routes = routeAll(view);
+    }
+    for (const dest of [archive, trash]) if (dest !== null) await refuseProtectedDestination(s, dest, 'remove');
+    const destOf = (r: Route): string | null => (r.to === 'archive' ? archive : r.to === 'trash' ? trash : null);
+    const needsMove = [...groups.keys()].some((m) => {
+      const dest = destOf(routes.get(m)!);
+      return dest !== null && !sameFolder(m, dest);
+    });
+    if (needsMove && !s.imap.hasCapability('MOVE') && !s.imap.hasCapability('UIDPLUS')) {
+      throw new BridgeError('unsupported', { reason: 'move_unavailable' });
+    }
+    // Only messages that will land in Trash count against the trash cap (one already there never does).
+    const toTrash = trash === null ? 0 : req.refs.filter((ref) => routes.get(ref.mailbox)!.to === 'trash' && !sameFolder(ref.mailbox, trash)).length;
+    // All or nothing, before the first write: the general cap (every id), then the trash cap.
+    await consumeDaily('mail-updates', req.refs.length, capFor(writePolicy(), 'mail-updates'));
+    if (toTrash > 0) {
+      await consumeDaily('mail-trash', toTrash, capFor(writePolicy(), 'mail-trash'), { reason: TRASH_CAP_REASON, hint: TRASH_CAP_HINT });
+    }
+
+    const out = new Map<MessageId, UpdateItem>();
+    let firstFatal: BridgeError | null = null;
+    let broken = false;
+    for (const [mailbox, refs] of groups) {
+      if (broken) {
+        for (const ref of refs) out.set(ref.id, { id: ref.id, ok: false, newId: null, error: 'upstream_unavailable' });
+        continue;
+      }
+      try {
+        await updateGroup(s, mailbox, refs, destOf(routes.get(mailbox)!), req, out);
+      } catch (e) {
+        if (!(e instanceof BridgeError)) throw e;
+        if (e.code === 'not_found' && e.detail.reason === 'mailbox') await s.forgetFolders();
+        for (const ref of refs) if (!out.has(ref.id)) out.set(ref.id, { id: ref.id, ok: false, newId: null, error: e.code });
+        if (firstFatal === null && e.code !== 'not_found' && e.code !== 'stale_id' && e.code !== 'outcome_unknown') firstFatal = e;
+        if (!s.imap.usable) broken = true;
+      }
+    }
+    const results = req.refs.map((ref): UpdateItem => {
+      const item = out.get(ref.id) ?? { id: ref.id, ok: false, newId: null, error: 'internal' };
+      return { ...item, removal: item.ok ? routes.get(ref.mailbox)!.removal : null };
+    });
+    if (!results.some((x) => x.ok)) {
+      // Nothing was confirmed: report the whole call as such (an ambiguous write first, SEC-38).
+      const unknown = results.filter((x) => x.error === 'outcome_unknown').map((x) => x.id);
+      if (unknown.length > 0) throw new BridgeError('outcome_unknown', { ids: unknown });
+      if (firstFatal !== null) throw firstFatal;
+    }
+    return { results, removeTo: setting };
   }
 
   // ----- the service -----
@@ -716,7 +875,10 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
       requireFamily('mail.write');
       const req = updateArg(r);
       writePolicy();
-      return withImapSession(deps, sctx, 'write', (s) => runUpdate(s, req));
+      if (!req.remove) return withImapSession(deps, sctx, 'write', (s) => runUpdate(s, req));
+      // `remove` only: the owner's setting, read after the read-only check and before any session or login.
+      const setting = await removeSetting();
+      return withImapSession(deps, sctx, 'write', (s) => runRemove(s, req, setting));
     }),
 
     saveDraft: (r: ComposeRequest) => guarded('mail_draft', async (): Promise<DraftResult> => {

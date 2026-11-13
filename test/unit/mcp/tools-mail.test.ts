@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { untrusted } from '../../../src/core/content';
 import { BridgeError } from '../../../src/core/errors';
 import { encodeMessageId } from '../../../src/core/ids';
-import type { SendResult } from '../../../src/core/services';
+import type { MailRemoval, MailUpdateResult, SendResult } from '../../../src/core/services';
+import { explainRemove } from '../../../src/mcp/tools/mail';
 import { FAKE_IDS, fakeEnvelope } from '../../fakes/fake-services';
 import { callTool, enveloped, errorOf, expectNoCanary, harness, listTools, resetSeam } from './helpers';
 
@@ -142,6 +143,126 @@ describe('mail_update', () => {
     expect(errorOf(await callTool(h, 'mail_update', { ids: [FAKE_IDS.message], flagged: true })).code).toBe('daily_cap_reached');
     h.fake.mail.impl.update = async () => { throw new BridgeError('unsupported', { reason: 'move_unavailable' }); };
     expect(errorOf(await callTool(h, 'mail_update', { ids: [FAKE_IDS.message], moveTo: 'Archive' }))).toMatchObject({ reason: 'move_unavailable' });
+  });
+
+  it('remove is passed to the service only when given; calls without it get no outcome and send exactly what they sent before', async () => {
+    const h = harness();
+    const ids = [FAKE_IDS.message];
+    for (const a of [{ ids, markRead: true }, { ids, trash: true }, { ids, moveTo: 'Archive' }, { ids, flagged: true, remove: false }]) {
+      const { result } = enveloped(await callTool(h, 'mail_update', a));
+      expect(result, JSON.stringify(a)).toEqual({ results: [{ id: FAKE_IDS.message, ok: true, newId: null, error: null }] });
+    }
+    expect(h.fake.callsTo('mail', 'update').map((c) => c.args)).toEqual([
+      [{ ids, markRead: true }], [{ ids, trash: true }], [{ ids, moveTo: 'Archive' }], [{ ids, flagged: true, remove: false }],
+    ]);
+    expect(h.state.audit.map((a) => a.decision)).toEqual([null, null, null, null]);
+    h.fake.mail.impl.update = async (r) => ({ results: r.ids.map((id) => ({ id, ok: true, newId: null, error: null, removal: 'archived' as const })), removeTo: 'archive' });
+    const { result } = enveloped(await callTool(h, 'mail_update', { ids, remove: true, markRead: true }));
+    expect(args0(h, 'update', 4)).toEqual([{ ids, markRead: true, remove: true }]);
+    expect(result).toEqual({
+      results: [{ id: FAKE_IDS.message, ok: true, newId: null, error: null, removal: 'archived' }], removeTo: 'archive',
+      outcome: 'Removed: 1 moved to Archive. The owner has chosen Archive for removed mail. Nothing was deleted permanently.',
+    });
+    expect(h.state.audit[4]).toMatchObject({ tool: 'mail_update', outcome: 'ok', decision: 'remove:archive' });
+  });
+
+  it('the remove outcome counts each label in a fixed order and says where removed mail goes', async () => {
+    const ids = Array.from({ length: 6 }, (_, i) => encodeMessageId('INBOX', 1, i + 1));
+    const item = (i: number, removal: MailRemoval | null) => ({ id: ids[i]!, ok: removal !== null, newId: null, error: removal === null ? 'not_found' as const : null, removal });
+    const r = (removeTo: 'archive' | 'trash', ...labels: (MailRemoval | null)[]): MailUpdateResult => ({ results: labels.map((l, i) => item(i, l)), removeTo });
+    expect(explainRemove(r('archive', 'already_in_trash', null, 'archived', 'draft_trashed', 'archived', 'already_archived')).outcome).toBe(
+      'Removed: 2 moved to Archive; 1 draft(s) moved to Trash (drafts are not archived); 1 already in Archive, left there; '
+      + "1 already in Trash, left there; 1 not removed (see each result's error). The owner has chosen Archive for removed mail. "
+      + 'Nothing was deleted permanently.');
+    expect(explainRemove(r('trash', 'trashed', 'trashed', 'already_in_trash')).outcome).toBe(
+      'Removed: 2 moved to Trash; 1 already in Trash, left there. The owner has chosen Trash for removed mail. Nothing was deleted permanently.');
+    expect(explainRemove(r('archive', null, null)).outcome).toBe(
+      "Nothing was removed: 2 not removed (see each result's error). Nothing was deleted permanently.");
+    expect(explainRemove(r('archive', 'already_archived')).outcome).toBe(
+      'Removed: 1 already in Archive, left there. The owner has chosen Archive for removed mail. Nothing was deleted permanently.');
+    // The result itself is passed through unchanged.
+    const whole = r('trash', 'trashed');
+    expect(explainRemove(whole)).toEqual({ ...whole, outcome: expect.any(String) });
+  });
+
+  it('the remove outcome never calls an outcome_unknown item not removed: it is counted apart, after the failures, and never as nothing removed', async () => {
+    type Part = MailRemoval | 'failed' | 'unknown';
+    const ids = Array.from({ length: 9 }, (_, i) => encodeMessageId('INBOX', 1, i + 1));
+    const item = (i: number, p: Part) => (p === 'failed' || p === 'unknown'
+      ? { id: ids[i]!, ok: false, newId: null, error: p === 'failed' ? 'upstream_unavailable' as const : 'outcome_unknown' as const, removal: null }
+      : { id: ids[i]!, ok: true, newId: null, error: null, removal: p });
+    const r = (removeTo: 'archive' | 'trash', ...parts: Part[]): MailUpdateResult => ({ results: parts.map((p, i) => item(i, p)), removeTo });
+    const UNKNOWN = 'may or may not have been moved (outcome unknown: check the folders before retrying)';
+    const FAILED = "not removed (see each result's error)";
+    // All five labels, a failure and an unknown outcome.
+    expect(explainRemove(r('archive', 'unknown', 'archived', 'trashed', 'failed', 'draft_trashed', 'already_archived', 'already_in_trash', 'unknown')).outcome).toBe(
+      'Removed: 1 moved to Archive; 1 moved to Trash; 1 draft(s) moved to Trash (drafts are not archived); 1 already in Archive, left there; '
+      + `1 already in Trash, left there; 1 ${FAILED}; 2 ${UNKNOWN}. The owner has chosen Archive for removed mail. Nothing was deleted permanently.`);
+    // All failed (none unknown): nothing was removed.
+    expect(explainRemove(r('archive', 'failed', 'failed')).outcome).toBe(`Nothing was removed: 2 ${FAILED}. Nothing was deleted permanently.`);
+    // Unknown only: not "nothing was removed".
+    expect(explainRemove(r('archive', 'unknown')).outcome).toBe(
+      `No removal was confirmed: 1 ${UNKNOWN}. The owner has chosen Archive for removed mail. Nothing was deleted permanently.`);
+    // Unknown plus successes.
+    expect(explainRemove(r('archive', 'archived', 'unknown', 'archived')).outcome).toBe(
+      `Removed: 2 moved to Archive; 1 ${UNKNOWN}. The owner has chosen Archive for removed mail. Nothing was deleted permanently.`);
+    // Unknown plus failures (no success).
+    expect(explainRemove(r('archive', 'unknown', 'failed', 'failed')).outcome).toBe(
+      `No removal was confirmed: 2 ${FAILED}; 1 ${UNKNOWN}. The owner has chosen Archive for removed mail. Nothing was deleted permanently.`);
+    // Trash chosen.
+    expect(explainRemove(r('trash', 'trashed', 'failed', 'unknown', 'already_in_trash')).outcome).toBe(
+      `Removed: 1 moved to Trash; 1 already in Trash, left there; 1 ${FAILED}; 1 ${UNKNOWN}. The owner has chosen Trash for removed mail. `
+      + 'Nothing was deleted permanently.');
+    expect(explainRemove(r('trash', 'unknown', 'failed')).outcome).toBe(
+      `No removal was confirmed: 1 ${FAILED}; 1 ${UNKNOWN}. The owner has chosen Trash for removed mail. Nothing was deleted permanently.`);
+  });
+
+  it('a remove that fails as a whole is an error, not an outcome; its audit row has no decision', async () => {
+    const h = harness();
+    h.fake.mail.impl.update = async () => { throw new BridgeError('unsupported', { reason: 'folder_role_missing', field: 'remove', hint: 'x' }); };
+    expect(errorOf(await callTool(h, 'mail_update', { ids: [FAKE_IDS.message], remove: true }))).toMatchObject({ code: 'unsupported', reason: 'folder_role_missing', field: 'remove' });
+    expect(h.state.audit.map((a) => [a.outcome, a.decision])).toEqual([['unsupported', null]]);
+  });
+
+  it('validates remove: refused with trash or moveTo (field remove) before the service is called', async () => {
+    const h = harness();
+    const ids = [FAKE_IDS.message];
+    expect(errorOf(await callTool(h, 'mail_update', { ids, remove: true, trash: true }))).toMatchObject({ code: 'invalid_input', field: 'remove' });
+    expect(errorOf(await callTool(h, 'mail_update', { ids, remove: true, moveTo: 'Archive' }))).toMatchObject({ code: 'invalid_input', field: 'remove' });
+    expect(errorOf(await callTool(h, 'mail_update', { ids, remove: false }))).toMatchObject({ code: 'invalid_input', field: 'arguments' });
+    expect(errorOf(await callTool(h, 'mail_update', { ids, remove: 1 }))).toMatchObject({ code: 'invalid_input', field: 'remove' });
+    expect(h.fake.calls).toHaveLength(0);
+  });
+
+  it('the description and parameter texts steer remove and delete requests to remove, and trash to explicit Trash requests', async () => {
+    const h = harness();
+    const tool = (await listTools(h)).find((t) => t.name === 'mail_update')!;
+    expect(tool.title).toBe('Flag, move or remove emails');
+    expect(tool.description).toBe('Mark iCloud emails read or unread, flag or unflag them, move them to a folder, or remove them (work accounts are read-only). '
+      + 'When asked to remove or delete emails, use remove: the owner chooses where removed mail goes (Archive unless the owner has chosen Trash), '
+      + 'and the result says where each email went. Use trash only when the owner explicitly asks for Trash. Never deletes permanently. '
+      + 'Drafts are removed to Trash, never archived; an email already in Trash is left there, and so is one already in Archive when removed '
+      + 'mail goes to Archive. If removed mail goes to Archive and the '
+      + 'account has no Archive folder, the call is refused (unsupported, reason folder_role_missing) and nothing is moved. Moving messages into '
+      + 'Drafts or Sent is refused by policy (gate_refused); moving them out works. iCloud empties Trash after about 30 days. A daily limit on '
+      + 'moves to Trash (trash, remove when it sends to Trash, or moveTo naming Trash) or on updates applies only if the owner has set one: past '
+      + 'it the whole call is refused (daily_cap_reached; reason daily_trash_cap for the Trash limit) and nothing is moved. account_info shows '
+      + "today's usage (mailTrash, mailUpdates) and any limits (mailTrashPerDay, mailUpdatesPerDay; null = no limit).");
+    expect(tool.description).toMatch(/use remove/);
+    expect(tool.description).toMatch(/owner chooses where removed mail goes/);
+    expect(tool.description).toMatch(/Use trash only when the owner explicitly asks for Trash/);
+    expect(tool.description).toMatch(/Never deletes permanently/);
+    expect(tool.description).toMatch(/folder_role_missing/);
+    // The frozen e2e pattern (test/e2e/mcp.test.ts) still matches.
+    expect(tool.description).toMatch(/daily limit[\s\S]*applies only if the owner has set one[\s\S]*daily_trash_cap/);
+    const props = tool.inputSchema.properties as Record<string, { type?: string; description?: string }>;
+    expect(props.remove).toMatchObject({ type: 'boolean' });
+    expect(props.remove!.description).toBe('Remove the emails. Use this when asked to remove or delete emails. They go to Archive, or to Trash if '
+      + 'the owner has chosen Trash for removed mail; drafts go to Trash. Never deletes permanently. Cannot be combined with trash or moveTo.');
+    expect(props.trash!.description).toBe('Move to Trash specifically: use only when the owner explicitly asks for Trash; otherwise use remove. '
+      + 'Never deletes permanently; limited per day only if the owner has set a limit.');
+    expect(props.trash!.description).toMatch(/limited per day only if the owner has set a limit/);
+    expect(tool.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false });
   });
 });
 

@@ -1011,7 +1011,7 @@ const Compose = z.object({ to: z.array(Email).max(50).default([]), cc: z.array(E
 | 3 | mail_search | Search mail | mail.read | readOnly, idempotent |
 | 4 | mail_get | Read an email | mail.read | readOnly, idempotent |
 | 5 | mail_get_attachment | Read an email attachment | mail.read | readOnly, idempotent |
-| 6 | mail_update | Flag, move or trash emails | mail.write | destructive: false, idempotent |
+| 6 | mail_update | Flag, move or remove emails | mail.write | destructive: false, idempotent |
 | 7 | mail_draft | Save an email draft | mail.write | destructive: false |
 | 8 | mail_send | Send an email (or draft if not allowlisted) | mail.send | destructive: true, openWorld: true |
 | 9 | calendar_list_calendars | List calendars | calendar.read | readOnly, idempotent |

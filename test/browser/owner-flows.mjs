@@ -478,7 +478,7 @@ try {
     ['sendPerDay', 'draftsPerDay', 'mailUpdatesPerDay', 'mailTrashPerDay', 'calendarWritesPerDay', 'contactWritesPerDay'].every((k) => capText[k] === 'no daily cap')
       && capText.deletesPerDay === '10' && capText.imapMaxConnections === '2', capText);
   check('no forms change capabilities or the allowlist', (await page.locator('form input[name="action"]').evaluateAll((els) => els.map((e) => e.value)))
-    .every((x) => ['logout', 'client-rotate', 'grant-revoke', 'grants-revoke-all', 'kill-on', 'kill-off', 'circuit-reset', 'passkey-delete', 'connect-arm', 'connect-disarm'].includes(x)));
+    .every((x) => ['logout', 'client-rotate', 'grant-revoke', 'grants-revoke-all', 'kill-on', 'kill-off', 'circuit-reset', 'passkey-delete', 'connect-arm', 'connect-disarm', 'linked-unlink', 'mail-remove-archive', 'mail-remove-trash'].includes(x)));
   check('configuration problems: none', (await dd('Configuration problems').textContent()) === 'none', await dd('Configuration problems').textContent());
 
   step('3d. Soft kill switch, and a replayed form changes nothing');

@@ -37,6 +37,24 @@ describe('auditRecord', () => {
     expect(JSON.stringify(rec)).not.toContain('Private');
   });
 
+  it('mail_update remove: decision remove:<where removed mail went>, ids and newIds as usual; nothing else changes', () => {
+    const moved = encodeMessageId('Archive', 5, 9);
+    const item = { id: FAKE_IDS.message, ok: true, newId: moved, error: null, removal: 'archived' };
+    for (const to of ['archive', 'trash'] as const) {
+      const rec = auditRecord('mail_update', { ids: [FAKE_IDS.message], remove: true }, { result: { results: [item], removeTo: to } }, CID);
+      expect(rec).toEqual({ cid: CID, tool: 'mail_update', outcome: 'ok', targets: [FAKE_IDS.message, moved], decision: `remove:${to}` });
+    }
+    // Any other value, no value, another tool, or an error: no decision (every non-remove mail_update records null).
+    for (const removeTo of ['Archive', 'junk', '', null, 1, ['archive'], { to: 'trash' }, undefined]) {
+      expect(auditRecord('mail_update', { ids: [FAKE_IDS.message] }, { result: { results: [item], removeTo } }, CID).decision, JSON.stringify(removeTo)).toBeNull();
+    }
+    expect(auditRecord('mail_update', { ids: [FAKE_IDS.message], trash: true }, { result: { results: [item] } }, CID).decision).toBeNull();
+    expect(auditRecord('mail_update', { ids: [FAKE_IDS.message] }, { result: { results: [item], gate: { decision: 'send' } } }, CID).decision).toBeNull();
+    expect(auditRecord('mail_send', { to: [] }, { result: { removeTo: 'trash' } }, CID).decision).toBeNull();
+    expect(auditRecord('mail_update', { ids: [FAKE_IDS.message], remove: true }, { error: new BridgeError('unsupported', { reason: 'folder_role_missing' }) }, CID))
+      .toEqual({ cid: CID, tool: 'mail_update', outcome: 'unsupported', targets: [FAKE_IDS.message], decision: null });
+  });
+
   it('calendar writes: eventId, calendarId, backup b<id>, attendee decision', () => {
     const rec = auditRecord('calendar_create_event', { calendarId: FAKE_IDS.calendar, summary: 'Doctor', attendees: [{ email: 'a@b.example' }] }, {
       result: { eventId: FAKE_IDS.event, etag: '"e"', recurrenceId: null, gate: { decision: 'stripped', removed: ['a@b.example'] }, backupId: null },

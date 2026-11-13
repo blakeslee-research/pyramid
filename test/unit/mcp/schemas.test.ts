@@ -125,6 +125,26 @@ describe('tool input refinements', () => {
     expect(ok(MailUpdateInput, { ids, trash: true })).toBe(true);
   });
 
+  it('mail_update remove: an action on its own or with flags; never with trash or moveTo; existing inputs keep their first issue', () => {
+    const ids = [FAKE_IDS.message];
+    expect(ok(MailUpdateInput, { ids, remove: true })).toBe(true);
+    expect(ok(MailUpdateInput, { ids, remove: true, markRead: true, flagged: false })).toBe(true);
+    expect(ok(MailUpdateInput, { ids, remove: false, markRead: true })).toBe(true);
+    expect(ok(MailUpdateInput, { ids, remove: false, trash: true })).toBe(true);
+    expect(fieldOf(MailUpdateInput, { ids, remove: false }).field).toBe('arguments');
+    expect(fieldOf(MailUpdateInput, { ids, remove: false, trash: false }).field).toBe('arguments');
+    expect(fieldOf(MailUpdateInput, { ids, remove: true, trash: true }).field).toBe('remove');
+    expect(fieldOf(MailUpdateInput, { ids, remove: true, moveTo: 'Archive' }).field).toBe('remove');
+    expect(fieldOf(MailUpdateInput, { ids, remove: true, trash: false, moveTo: 'Archive' }).field).toBe('remove');
+    expect(fieldOf(MailUpdateInput, { ids, remove: 'yes' }).field).toBe('remove');
+    // The existing refusal stays first: trash with moveTo is still reported on moveTo, with or without remove.
+    expect(fieldOf(MailUpdateInput, { ids, trash: true, moveTo: 'Archive' }).field).toBe('moveTo');
+    expect(fieldOf(MailUpdateInput, { ids, trash: true, moveTo: 'Archive', remove: true }).field).toBe('moveTo');
+    expect(fieldOf(MailUpdateInput, { ids: [FAKE_IDS.message, FAKE_IDS.message], remove: true }).field).toBe('ids');
+    expect(fieldOf(MailUpdateInput, { ids: [FAKE_IDS.message, FAKE_IDS.message], trash: true }).field).toBe('ids');
+    expect(fieldOf(MailUpdateInput, { ids, trash: 'yes' }).field).toBe('trash');
+  });
+
   it('calendar inputs: time zone errors name the timeZone field; limits; changes need a key; scope this needs a recurrenceId', () => {
     const base = { start: { date: '2026-11-13' }, end: { date: '2026-11-14' } };
     expect(fieldOf(ListEventsInput, { ...base, start: { dateTime: '2026-11-13T09:00', timeZone: 'Nowhere/City' } }).field).toBe('start.timeZone');

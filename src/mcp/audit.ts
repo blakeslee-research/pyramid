@@ -80,7 +80,10 @@ const REFUSE_REASONS: ReadonlySet<string> = new Set([
   'participants_not_allowlisted', 'organizer_not_allowlisted', 'draft_only', 'shared_calendar', 'participant_mismatch',
 ]);
 
-/** `send` | `draft:<reason>` for mail_send; `none` | `allow` | `stripped` | `refused:<reason>` for calendar writes; else null. */
+/**
+ * `send` | `draft:<reason>` for mail_send; `remove:archive` | `remove:trash` for a mail_update `remove`; `none` | `allow` |
+ * `stripped` | `refused:<reason>` for calendar writes; else null.
+ */
 function decisionOf(tool: string, outcome: { result?: unknown; error?: unknown }): string | null {
   if (outcome.error !== undefined) {
     if (tool.startsWith('calendar_') && outcome.error instanceof BridgeError && outcome.error.code === 'gate_refused') {
@@ -88,6 +91,11 @@ function decisionOf(tool: string, outcome: { result?: unknown; error?: unknown }
       return typeof reason === 'string' && REFUSE_REASONS.has(reason) ? `refused:${reason}` : 'refused';
     }
     return null;
+  }
+  if (tool === 'mail_update') {
+    // Only a `remove` result carries removeTo (owner decision 43); every other mail_update records no decision.
+    const to = obj(outcome.result)?.removeTo;
+    return to === 'archive' || to === 'trash' ? `remove:${to}` : null;
   }
   const gate = obj(obj(outcome.result)?.gate);
   if (gate === null) return null;

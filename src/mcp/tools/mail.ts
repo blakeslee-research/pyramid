@@ -5,7 +5,7 @@ import type { z } from 'zod';
 import type { Family } from '../../core/config';
 import { BridgeError } from '../../core/errors';
 import { cursorKindOf, messageAccount, type MailAccount } from '../../core/ids';
-import type { ComposeRequest, ReadMailService, SendResult } from '../../core/services';
+import type { ComposeRequest, MailRemoval, MailUpdateResult, ReadMailService, SendResult } from '../../core/services';
 import {
   Compose, ComposeSend, MailGetAttachmentInput, MailGetInput, MailListFoldersInput, MailSearchInput, MailUpdateInput, normEmail,
 } from '../schemas';
@@ -47,6 +47,41 @@ export function explainSend(r: SendResult): SendResult & { outcome: string } {
     ...r,
     outcome: `Not sent: saved as a draft for the owner to review in Apple Mail, because ${reason}. Nothing was delivered to anyone.`,
   };
+}
+
+/**
+ * The `remove` outcome parts, in this fixed order. A failed item (removal null) is 'failed', or 'unknown' when its error
+ * is outcome_unknown: that message may already be in the destination (and possibly still in its source), so it is
+ * never reported as not removed (SEC-38: a retry could make a second copy).
+ */
+type RemovalPart = MailRemoval | 'failed' | 'unknown';
+const REMOVAL_TEXT: readonly (readonly [RemovalPart, (n: number) => string])[] = [
+  ['archived', (n) => `${n} moved to Archive`],
+  ['trashed', (n) => `${n} moved to Trash`],
+  ['draft_trashed', (n) => `${n} draft(s) moved to Trash (drafts are not archived)`],
+  ['already_archived', (n) => `${n} already in Archive, left there`],
+  ['already_in_trash', (n) => `${n} already in Trash, left there`],
+  ['failed', (n) => `${n} not removed (see each result's error)`],
+  ['unknown', (n) => `${n} may or may not have been moved (outcome unknown: check the folders before retrying)`],
+];
+
+/** The `remove` result plus a plain statement of where the emails went (owner decision 43: the result says so). */
+export function explainRemove(r: MailUpdateResult): MailUpdateResult & { outcome: string } {
+  const partOf = (x: MailUpdateResult['results'][number]): RemovalPart | null =>
+    (x.ok ? x.removal ?? null : x.error === 'outcome_unknown' ? 'unknown' : 'failed');
+  const parts: string[] = [];
+  for (const [label, text] of REMOVAL_TEXT) {
+    const n = r.results.filter((x) => partOf(x) === label).length;
+    if (n > 0) parts.push(text(n));
+  }
+  const counts = parts.join('; ');
+  const chosen = `The owner has chosen ${r.removeTo === 'trash' ? 'Trash' : 'Archive'} for removed mail.`;
+  const outcome = r.results.some((x) => x.ok)
+    ? `Removed: ${counts}. ${chosen} Nothing was deleted permanently.`
+    : r.results.some((x) => partOf(x) === 'unknown')
+      ? `No removal was confirmed: ${counts}. ${chosen} Nothing was deleted permanently.`
+      : `Nothing was removed: ${counts}. Nothing was deleted permanently.`;
+  return { ...r, outcome };
 }
 
 // ----- mail accounts (DESIGN §14): the read tools serve every enabled account; ids and cursors carry their account -----
@@ -133,15 +168,26 @@ export function registerMailTools(server: McpServer, t: ToolDeps): void {
 
   if (familyAvailable(t, 'mail.write', 'mail')) {
     registerBridgeTool(server, t, {
-      name: 'mail_update', title: 'Flag, move or trash emails',
-      description: 'Mark iCloud emails read or unread, flag or unflag them, move them to a folder, or move them to Trash (work accounts are read-only). Never deletes permanently. '
+      name: 'mail_update', title: 'Flag, move or remove emails',
+      description: 'Mark iCloud emails read or unread, flag or unflag them, move them to a folder, or remove them (work accounts are read-only). '
+        + 'When asked to remove or delete emails, use remove: the owner chooses where removed mail goes (Archive unless the owner '
+        + 'has chosen Trash), and the result says where each email went. Use trash only when the owner explicitly asks for Trash. '
+        + 'Never deletes permanently. Drafts are removed to Trash, never archived; an email already in Trash is left there, and so is '
+        + 'one already in Archive when removed mail goes to Archive. '
+        + 'If removed mail goes to Archive and the account has no Archive folder, the call is refused (unsupported, reason '
+        + 'folder_role_missing) and nothing is moved. '
         + 'Moving messages into Drafts or Sent is refused by policy (gate_refused); moving them out works. '
-        + 'iCloud empties Trash after about 30 days. A daily limit on moves to Trash (trash, or moveTo naming Trash) or on '
-        + 'updates applies only if the owner has set one: past it the whole call is refused (daily_cap_reached; reason '
-        + 'daily_trash_cap for the Trash limit) and nothing is moved. account_info shows today\'s usage (mailTrash, mailUpdates) '
-        + 'and any limits (mailTrashPerDay, mailUpdatesPerDay; null = no limit).',
+        + 'iCloud empties Trash after about 30 days. A daily limit on moves to Trash (trash, remove when it sends to Trash, or '
+        + 'moveTo naming Trash) or on updates applies only if the owner has set one: past it the whole call is refused '
+        + '(daily_cap_reached; reason daily_trash_cap for the Trash limit) and nothing is moved. account_info shows today\'s usage '
+        + '(mailTrash, mailUpdates) and any limits (mailTrashPerDay, mailUpdatesPerDay; null = no limit).',
       family: 'mail.write', annotations: writeHints({ destructive: false, idempotent: true }), input: MailUpdateInput, write: true,
-      run: (i) => requireService(t, 'mail').update(defined({ ids: i.ids, markRead: i.markRead, flagged: i.flagged, moveTo: i.moveTo, trash: i.trash })),
+      run: async (i) => {
+        const r = await requireService(t, 'mail').update(defined({
+          ids: i.ids, markRead: i.markRead, flagged: i.flagged, moveTo: i.moveTo, trash: i.trash, remove: i.remove,
+        }));
+        return i.remove === true ? explainRemove(r) : r;
+      },
     });
     registerBridgeTool(server, t, {
       name: 'mail_draft', title: 'Save an email draft',

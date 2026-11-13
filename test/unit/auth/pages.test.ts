@@ -5,7 +5,7 @@ import { NOT_ARMED_MESSAGE } from '../../../src/auth/authorize';
 import { WEBAUTHN_HELPERS_JS } from '../../../src/auth/browser-js';
 import {
   CLIENT_LOOKUP_FAILED_TEXT, CLIENT_MISSING_TEXT, GRANTS_LAG_TEXT, HEALTH_NO_DATA_TEXT, HEALTH_UNAVAILABLE_TEXT, LINKING_PAUSED_NOTE, NOTICES,
-  REDIRECT_MISMATCH_TEXT, STORAGE_UNAVAILABLE_TEXT,
+  REDIRECT_MISMATCH_TEXT, REMOVED_MAIL_NOTE, REMOVED_MAIL_TRASH_CONFIRM, REMOVED_MAIL_UNAVAILABLE_TEXT, STORAGE_UNAVAILABLE_TEXT,
   clientCreatedPage, consentPage, errorPage, loginPage, ownerPage, setupPage, type ConsentView, type OwnerView,
 } from '../../../src/auth/pages';
 import { cspFor, htmlEscape, htmlResponse, newNonce } from '../../../src/core/http';
@@ -346,5 +346,71 @@ describe('owner page: the interim linking area and the health line (P4b)', () =>
     expectEscaped(hostile);
     expect(hostile).toContain(`<dt>${XSS_ESCAPED} sign-in health</dt><dd data-health="${XSS_ESCAPED}">`);
     expect(hostile).toContain(`last error <code>${XSS_ESCAPED}</code> at 2026-11-11 12:00:00 UTC`);
+  });
+});
+
+describe('owner page: the removed-mail switch (owner decision 44)', () => {
+  const page = (over: Partial<OwnerView>): string => ownerPage(ownerView({ notice: null, csrf: 'csrf-token', actionToken: 'action-token', ...over }), newNonce());
+  const section = (html: string): string => /<h2>Removed mail<\/h2>[\s\S]*?<h2>OAuth client<\/h2>/.exec(html)?.[0] ?? '';
+  const actions = (html: string): string[] => [...section(html).matchAll(/name="action" value="([^"]+)"/g)].map((m) => m[1] ?? '');
+
+  it('is absent when the view has no value', () => {
+    const html = page({});
+    expect(html).not.toContain('Removed mail');
+    expect(html).not.toContain('mail-remove');
+  });
+
+  it('Archive: says so and offers one button, to Trash, behind the fixed confirmation; then the note', () => {
+    const html = page({ mailRemove: 'archive' });
+    const s = section(html);
+    expect(s).toContain('<p id="mail-remove" data-mail-remove="archive">When you ask your AI client to remove or delete an email, it goes to <strong>Archive</strong>. <form class="inline" method="post" action="/owner/action"');
+    expect(actions(html)).toEqual(['mail-remove-trash']);
+    expect(s).toContain(`data-confirm="${htmlEscape(REMOVED_MAIL_TRASH_CONFIRM)}"`);
+    expect(REMOVED_MAIL_TRASH_CONFIRM).toBe('Send removed mail to Trash from now on? iCloud deletes messages in Trash after about 30 days.');
+    expect(s).toContain('<button type="submit">Send to Trash instead</button>');
+    expect(s).toContain('<input type="hidden" name="csrf" value="csrf-token"><input type="hidden" name="at" value="action-token">');
+    expect(s).toContain(`<p id="mail-remove-note">${htmlEscape(REMOVED_MAIL_NOTE)}</p>`);
+    expect(REMOVED_MAIL_NOTE).toBe('Drafts always go to Trash. Mail you explicitly ask to put in Trash still goes there, and the bridge never '
+      + 'deletes anything permanently. If Archive is chosen and your iCloud account has no Archive folder, removing is refused and nothing moves.');
+  });
+
+  it('Trash: says so with the 30-day note and offers one button, to Archive, with no confirmation', () => {
+    const html = page({ mailRemove: 'trash' });
+    const s = section(html);
+    expect(s).toContain('<p id="mail-remove" data-mail-remove="trash">When you ask your AI client to remove or delete an email, it goes to <strong>Trash</strong> (iCloud deletes messages in Trash after about 30 days). <form class="inline" method="post" action="/owner/action">');
+    expect(actions(html)).toEqual(['mail-remove-archive']);
+    expect(s).toContain('<button type="submit">Send to Archive instead</button>');
+    expect(s).not.toContain('data-confirm');
+    expect(s).toContain(htmlEscape(REMOVED_MAIL_NOTE));
+  });
+
+  it('unavailable (null): the fixed text, no switch, no value attribute', () => {
+    const html = page({ mailRemove: null });
+    const s = section(html);
+    expect(s).toContain(`<p id="mail-remove">${htmlEscape(REMOVED_MAIL_UNAVAILABLE_TEXT)}</p>`);
+    expect(REMOVED_MAIL_UNAVAILABLE_TEXT).toBe('Where removed mail goes is unavailable right now.');
+    expect(actions(html)).toEqual([]);
+    expect(s).not.toContain('<form');
+    expect(s).not.toContain('data-mail-remove');
+  });
+
+  it('escapes the value and the form tokens, adds no script or inline handler, and keeps the page nonce-only', () => {
+    const nonce = newNonce();
+    const plain = ownerPage(ownerView(), nonce);
+    const html = ownerPage(ownerView({ mailRemove: XSS as unknown as 'archive' }), nonce);
+    expectEscaped(html);
+    expectNonceOnly(html, nonce);
+    const s = /<h2>Removed mail<\/h2>[\s\S]*?<h2>OAuth client<\/h2>/.exec(html)?.[0] ?? '';
+    expect(s).toContain(`data-mail-remove="${XSS_ESCAPED}"`);
+    expect(s).toContain(`<input type="hidden" name="csrf" value="${XSS_ESCAPED}">`);
+    expect(s).not.toContain('<script');
+    expect([...html.matchAll(/<script\b/g)]).toHaveLength([...plain.matchAll(/<script\b/g)].length);
+    for (const v of ['archive', 'trash', null] as const) expectNonceOnly(ownerPage(ownerView({ mailRemove: v }), nonce), nonce);
+  });
+
+  it('the two notices are fixed texts', () => {
+    expect(NOTICES['mail-remove-archive']).toBe('Removed mail now goes to Archive.');
+    expect(NOTICES['mail-remove-trash']).toBe('Removed mail now goes to Trash. iCloud deletes messages in Trash after about 30 days.');
+    expect(page({ notice: 'mail-remove-trash' })).toContain(`<p class="notice" id="notice">${htmlEscape(NOTICES['mail-remove-trash'] ?? '')}</p>`);
   });
 });

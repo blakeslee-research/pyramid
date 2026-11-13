@@ -516,3 +516,33 @@ describe('tolerant schema reader (SEC-91)', () => {
     });
   });
 });
+
+// A SHIPPED migration entry may never be edited. The tests above simulate "the previous code" with slices of the current
+// MIGRATIONS list (MIGRATIONS.slice(0, k)); if an old entry were changed, the simulated previous code and the code that is
+// really deployed would silently drift apart, and every rollback test would keep passing against a build that never
+// existed. This pins the first FIVE entries (v1 to v5, all deployed or committed for deploy: v5 is D4c-0b). A new schema step
+// APPENDS a sixth entry and adds a NEW pin here (for the first six entries); it never changes this one.
+describe('the shipped migration entries are pinned', () => {
+  const SHIPPED_ENTRIES = 5;
+  const SHIPPED_SHA256 = '9b70027a9df5f2dcf48fe0cc2f870efdae2419881f6445fd06efabf4223b7ce9';
+  async function sha256Hex(text: string): Promise<string> {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  it('the first five entries (v1 to v5) hash to the pinned value, so none of them has been edited', async () => {
+    expect(MIGRATIONS.length).toBeGreaterThanOrEqual(SHIPPED_ENTRIES);
+    expect(await sha256Hex(JSON.stringify(MIGRATIONS.slice(0, SHIPPED_ENTRIES)))).toBe(SHIPPED_SHA256);
+  });
+
+  it('the hash changes with any character of an entry (the pin has teeth), and it covers steps given as objects', async () => {
+    const entries = JSON.parse(JSON.stringify(MIGRATIONS.slice(0, SHIPPED_ENTRIES))) as string[][];
+    const pinned = await sha256Hex(JSON.stringify(entries));
+    expect(pinned).toBe(await sha256Hex(JSON.stringify(MIGRATIONS.slice(0, SHIPPED_ENTRIES))));
+    const v3 = entries[2]!;
+    const first = v3[0]!;
+    v3[0] = `${first.slice(0, 1)}${first.slice(1, 2) === first.slice(1, 2).toUpperCase() ? first.slice(1, 2).toLowerCase() : first.slice(1, 2).toUpperCase()}${first.slice(2)}`;
+    expect(await sha256Hex(JSON.stringify(entries))).not.toBe(pinned);
+    expect(JSON.stringify(MIGRATIONS[4])).toContain('mail_remove_to');
+  });
+});
