@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { BridgeError } from '../../../src/core/errors';
 import { LIMITS } from '../../../src/core/limits';
 import type { BackupKind } from '../../../src/core/state';
+import { SCHEMA_VERSION } from '../../../src/state/bridge-state';
 import { count, DAY, describeBoth, expectInvalid, makeReal, seedBackupBytes, sql } from './helpers';
 
 type In = { cid: string; kind: BackupKind; target: string; op: 'update' | 'delete'; body: string };
@@ -118,7 +119,7 @@ describeBoth('storageStats', (make) => {
     const { state, clock } = await make();
     expect(await state.storageStats()).toEqual({
       auditRows: 0, auditMaxRows: 100_000, backups: 0, backupBytes: 0, backupMaxBytes: 1_000_000_000,
-      schemaVersion: 4, minReader: 3, codeVersion: 4,
+      schemaVersion: SCHEMA_VERSION, minReader: 3, codeVersion: SCHEMA_VERSION,
     });
     await state.recordAudit({ cid: 'c', tool: 'contacts_delete', outcome: 'ok', targets: [], decision: null });
     await state.recordAudit({ cid: 'd', tool: 'contacts_delete', outcome: 'ok', targets: [], decision: null });
@@ -126,7 +127,7 @@ describeBoth('storageStats', (make) => {
     await state.putBackup(b({ body: 'abc' }));
     expect(await state.storageStats()).toEqual({
       auditRows: 2, auditMaxRows: 100_000, backups: 2, backupBytes: utf8Len(ICS) + 3, backupMaxBytes: 1_000_000_000,
-      schemaVersion: 4, minReader: 3, codeVersion: 4,
+      schemaVersion: SCHEMA_VERSION, minReader: 3, codeVersion: SCHEMA_VERSION,
     });
     clock.advance(30 * DAY);
     expect(await state.storageStats()).toMatchObject({ auditRows: 0, backups: 0, backupBytes: 0 });

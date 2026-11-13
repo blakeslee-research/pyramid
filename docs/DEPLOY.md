@@ -15,7 +15,7 @@ Commands use `pnpm exec wrangler …` because Wrangler is a project dependency. 
 
 > ⚠️ **Before you start: the agent-exfiltration warning.** Any other internet-capable tool or connector that is active in the same agent session as this bridge can carry data read through the bridge out of your control. The bridge cannot prevent that. Read [SECURITY.md](SECURITY.md) and decide in step 4 which read capabilities you actually want.
 
-Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · Security checklist
+Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · Security checklist
 
 ---
 
@@ -360,7 +360,7 @@ pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode imme
 
 **Schema steps (D3, storage schema v4).** D3 changes the storage schema of the Durable Object that holds your passkeys, so take more care with it:
 
-- Run `pnpm run test:rehearsal` first ([OPERATIONS.md, "Storage schema"](OPERATIONS.md#storage-schema)); if it prints `FAIL` (or ends with "NOT safe to deploy D3"), do **not** deploy D3. Then deploy D3 only as **one full deployment** (`pnpm exec wrangler deploy`), never as a split or gradual rollout.
+- Run `pnpm run test:rehearsal` first ([OPERATIONS.md, "Storage schema"](OPERATIONS.md#storage-schema)); if it exits non-zero (it prints `FAIL` in the failing step, and a failure after startup ends with a line beginning "rehearsal: it is NOT safe to deploy", naming the step and schema), do **not** deploy that step. Then deploy D3 only as **one full deployment** (`pnpm exec wrangler deploy`), never as a split or gradual rollout.
 - Immediately before you deploy it, record the exact time in UTC:
 
   ```bash
@@ -369,7 +369,7 @@ pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode imme
 
   Keep it with the version id you noted. If the store itself ever had to be restored, Durable Object point-in-time recovery can only be started from code, and it needs that time.
 - After deploying, sign in with a passkey **first**, then check that the owner page reads `Storage schema v4 (oldest compatible code: v3; this code: v4)`.
-- Roll back **at most one step**, to D2. D2 opens the v4 store because v4 records oldest compatible code v3. After a rollback to D2 the owner page reads `Storage schema v4 (oldest compatible code: v3; this code: v3)`; that is expected and not a fault. The rollback rehearsal compares the D2 tree with the current tree rather than D3 with the current tree; that stays a valid check while the storage code is unchanged from D3. Never roll back from D3 to anything older than D2: code from before D0 refuses a store newer than itself, and every sign-in would then fail.
+- Roll back **at most one step**, to D2. D2 opens the v4 store because v4 records oldest compatible code v3. After a rollback to D2 the owner page reads `Storage schema v4 (oldest compatible code: v3; this code: v3)`; that is expected and not a fault. The rollback rehearsal compares the previous deploy step with the current tree (for D3 that was D2; since D4c-0b it is D4c-0a); its expected values are constants at the top of `test/e2e/rollback-rehearsal.sh`, which each schema step updates. Never roll back from D3 to anything older than D2: code from before D0 refuses a store newer than itself, and every sign-in would then fail.
 - Never edit the store by hand (no SQL against the Durable Object, no deleting rows or tables). A rollback needs no data change.
 
 ## 8. Check the domain
@@ -694,7 +694,7 @@ The cause is older than D4c-0. iCloud can report an event's ETag in weak form (a
 - **Changing and deleting work with the etag from any read.** `calendar_update_event`, `calendar_delete_event` (both scopes), `calendar_respond`, `contacts_upsert` (update) and `contacts_delete` accept an etag in either form, and one you saved earlier in either form still works. The bridge compares it with the item's current etag as a *version*: `"x"` and `W/"x"` are the same version. The precondition it then sends to iCloud is always the strong form of the etag it has just read.
 - **An item that really changed is still refused.** A different etag value, in either form, gives `conflict` before any quota, backup or write is used.
 - **If iCloud still answers 412** (the item changed between the bridge's read and its write, or iCloud holds only a weak validator for it), the result is `conflict` and nothing is overwritten. The backup and the quota were already taken by then; that is by design.
-- **A precondition of `*` is refused.** The bridge never sends `If-Match: *`, which would overwrite whatever is there. It can only come up in `contacts_upsert` or `contacts_delete`, when the read returned no ETag and the etag you gave was `*`; the result is `internal` and no request is sent.
+- **A precondition of `*` is refused.** The bridge never sends `If-Match: *`, which would overwrite whatever is there: the write is refused as `internal` and is never sent. It can be reached in the contacts tools when a read returned no ETag and the etag you gave was `*`, and in the calendar and contacts tools when a server's read answers a literal `*` tag and the client sends `*`. The refusal comes after the quota and the backup were taken, so only the write is never sent. Neither case occurs with iCloud.
 
 ### What it does not change
 
@@ -752,6 +752,81 @@ pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode imme
 ```
 
 Then sign in with a passkey. There is **nothing to undo in storage**: this deploy changes no schema, adds no storage method and stores no new kind of value. The strong etags it may have written into the contact index and into saved write results are values the earlier code already produces and reads; at worst one index card is fetched again once. Rolling back **restores the bug and nothing else**: reading an event can show a weak etag again, and changing or deleting an event whose read shows one is refused with a conflict again. **Never roll back further than one step** (see [Rolling back](#rolling-back)). Roll back for a failed sign-in, a failed tool in the checklist above that is not the etag problem this deploy fixes, or one of the four failures of section 15. Do not roll back for a refusal that the logs show came from iCloud's 412: the earlier version fails on those items too.
+
+## 17. Updating a live deployment: D4c-0b (remove storage)
+
+This section is for a deployment that already runs D4c-0a (section 16). D4c-0b is the first of two small deploys, made on their own between D4c-0a and D4c-mail ([GATEWAY-DESIGN.md §13.7](GATEWAY-DESIGN.md#137-expand-then-contract-sequence-decision-13), decisions 43 to 46), that let your AI client remove mail by moving it to Archive instead of Trash, with a switch on the owner page for choosing Trash instead. D4c-0b only prepares storage for that.
+
+> **D4c-0a must be live, and its checks passed, before you deploy D4c-0b.** D4c-0b contains D4c-0a, so deploying it first would deploy both at once, and a failed check could not be traced to one of them. Deploy D4c-0a on its own and confirm it first.
+>
+> **The next deploy, D4c-0c (the `remove` action and the owner-page switch), must never be combined with this one.** It must not go out in the same step as D4c-0b, or before you have confirmed D4c-0b: callers must never ship alongside the storage methods they use. D4c-0c is not built yet; it is built only after D4c-0b is live.
+
+### What this deploy changes
+
+- **A new storage schema, v5.** One column is added to the stored control record of the Durable Object: `mail_remove_to`, with the default `archive`. It is added once, on the first start of the new code, by a step that is harmless if it runs twice. Nothing already stored is copied or changed, and the oldest compatible code stays v3.
+- **Two new storage methods, `getMailRemoveDefault` and `setMailRemoveDefault`, which nothing calls yet.** A source-scan test with empty allow-lists keeps it so until D4c-0c, which brings their first callers.
+- **The owner page's storage-schema line** reads `Storage schema v5 (oldest compatible code: v3; this code: v5)`. Nothing else on the page changes; there is no switch yet.
+- **The rollback rehearsal in `pnpm run deploy:checked`** now pairs the previous deploy step (D4c-0a, schema v4) with this one (schema v5).
+
+### What it does not change
+
+No tool, tool description or tool input, no change to `wrangler.jsonc`, to your variables or to your secrets, and no change to what the agent may do: `mail_update` still moves mail to Trash only when it is asked to with `trash`. The account information and the control state the worker reads are identical to before. The request checker of section 15 still only observes.
+
+### Deploy
+
+1. Before deploying: confirm that D4c-0a is live and that its checks passed. Then run your AI client's account information tool and **save its output**, and note the owner page's storage-schema line (it reads v4 now) and the audit and backup counts, as in section 15.
+2. Run the checked deploy and note the **rollback target** (the D4c-0a version) and the UTC time it prints:
+
+   ```bash
+   pnpm deploy:checked
+   ```
+
+   The rehearsal inside it prints four step lines (`rehearsal: step 1/4 (D4c-0a on an empty store): OK …` through `rehearsal: step 4/4 (D4c-0b reopens the store: roll forward again): OK …`) and ends with `rehearsal: OK — D4c-0a -> D4c-0b -> D4c-0a -> D4c-0b on one persisted store (…)`. If it fails, its last line says `rehearsal: it is NOT safe to deploy D4c-0b (schema v5) until this rehearsal passes: a one-step rollback to D4c-0a might not open its store.` Do not deploy, and do not skip the rehearsal.
+
+Do not:
+
+- deploy D4c-0b before D4c-0a is live and confirmed;
+- deploy D4c-0c in the same step as D4c-0b, or before D4c-0b is confirmed;
+- roll back more than one step;
+- use split or gradual deployments (`wrangler versions deploy` with percentages);
+- edit the Durable Object's storage by hand.
+
+### Verify, in this order
+
+Stop and roll back at the first real failure (see "Rolling back D4c-0b" below).
+
+1. **Sign in on the owner page with a passkey. This first.** Do nothing else before it.
+2. The storage-schema line reads `Storage schema v5 (oldest compatible code: v3; this code: v5)`. Nothing else on the page differs from before; there is no switch for removed mail yet.
+3. The AI client's account information is **identical** to the copy you saved.
+4. **Mail:** one read: search, then open a message.
+5. **Calendar:** one read: list your calendars and events, then open an event.
+6. **Contacts:** one read: search for a contact.
+7. **Check the logs** (next subsection).
+
+This deploy changes no write path, so the checks only read.
+
+### Check the logs
+
+Watch live with `pnpm exec wrangler tail` while you do the checks above, as in section 15, and afterwards search the Cloudflare dashboard (Workers & Pages → Observability). Nothing should log differently from before this deploy. Roll back and report if any of these appear:
+
+| Search | Meaning and action |
+|---|---|
+| an exception whose message starts `bridge-state:`, in particular `bridge-state: schema requires newer code` or `bridge-state: invalid schema_meta` | The Durable Object refused to start on its stored schema, so sign-in and everything else fails. Roll back and report |
+| `"reason":"state_method_missing"` | The code called a storage method the deployed storage object does not have. It should not happen in this deploy, which has no callers: roll back and report |
+| `"reason":"state_unavailable"` | A call to the storage object failed. Roll back and report |
+| `"event":"internal_error"` with a `route` under `/owner` (for example `/owner/login/options` or `/owner/login/verify`) | An internal error during passkey sign-in. Roll back and report |
+
+Section 15's checks still apply: none of its four failure searches should appear, and a checker line is a finding, not a reason to roll back. The log check after about a day, owed from D4c-0, is still owed.
+
+### Rolling back D4c-0b
+
+Roll back **one step**, to the version `deploy:checked` printed as the rollback target (the D4c-0a version), with the same command as in section 15:
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+Then sign in with a passkey. There is **nothing to undo in storage**. The D4c-0a code opens the version 5 store: the stored version, 5, is above its own code version, 4, but the stored oldest compatible code, 3, is not, so it opens the store, writes nothing, and never writes the version downward. Reading the control record only carries the extra column along, every update names its own columns, and nothing in D4c-0a calls the new methods. Rolling forward again finds version 5 and runs nothing, so a stored value survives. After a rollback the owner page reads `Storage schema v5 (oldest compatible code: v3; this code: v4)`; that is expected and not a fault. **Never roll back further than one step** (see [Rolling back](#rolling-back)). Roll back for a failed sign-in, a failed check above, or one of the log failures listed under "Check the logs". Do not edit the Durable Object's storage by hand: a rollback needs no data change.
 
 ---
 

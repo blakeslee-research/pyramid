@@ -1,16 +1,18 @@
 // The D3 rollback rehearsal on REAL Durable Object storage (GATEWAY-DESIGN §13.3, SEC-91): one store opened in turn by
-// the frozen D2 code (test/fixtures/bridge-state-d2.ts, three migrations) and by the current code (schema v4).
+// the frozen D2 code (test/fixtures/bridge-state-d2.ts, three migrations) and by the current code (the current schema
+// version, SCHEMA_VERSION).
 //
 // Technique: `runInDurableObject` hands us the object's own storage, on which `new BridgeStateD2(state, env)` runs the
 // D2 constructor (its migrateSchema) exactly as a rolled-back deployment would; `evictDurableObject` makes the next call
-// construct the current class. A fresh object is built by the current class (v4), so a D2-era store is made by dropping
-// every table first and letting the D2 constructor build schema v3 from empty, as it did in production.
+// construct the current class. A fresh object is built by the current class (at the current schema version), so a
+// D2-era store is made by dropping every table first and letting the D2 constructor build schema v3 from empty, as it
+// did in production.
 import { evictDurableObject, runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { describe, expect, it } from 'vitest';
 import type { Env } from '../../../src/core/env';
 import type { AuditEntry, BridgeStateApi, CardIndexEntry, StoredCredential } from '../../../src/core/state';
-import { MIGRATIONS, migrateSchema, type BridgeState, type MigrationStep } from '../../../src/state/bridge-state';
+import { MIGRATIONS, migrateSchema, SCHEMA_VERSION, type BridgeState, type MigrationStep } from '../../../src/state/bridge-state';
 import { FakeClock } from '../../fakes/fake-state';
 import { BridgeStateD2 } from '../../fixtures/bridge-state-d2';
 import { credential, DAY, makeReal, MIN, reinstallClock, type Subject } from './helpers';
@@ -73,12 +75,18 @@ function dump(st: DurableObjectState): Dump {
   return out;
 }
 
-/** The dump as the D2 schema sees it: no v4 tables, no `account` column (each one asserted NULL first), no schema_meta. */
+/** The dump as the D2 schema sees it: no v4 tables, no `account` column (each one asserted NULL first), no v5
+ *  `control.mail_remove_to` column (asserted 'archive' first: nothing in this file sets it), no schema_meta. */
 function asD2(d: Dump, nullAccountsOnly = true): Dump {
   const out: Dump = {};
   for (const [t, rows] of Object.entries(d)) {
     if (V4_TABLES.includes(t) || t === 'schema_meta') continue;
     out[t] = rows.map((r) => {
+      if (t === 'control' && 'mail_remove_to' in r) {
+        expect(r.mail_remove_to, 'control.mail_remove_to').toBe('archive');
+        const { mail_remove_to: _m, ...rest } = r;
+        return rest;
+      }
       if (!('account' in r) || !(t === 'audit' || t === 'backups')) return r;
       if (nullAccountsOnly) expect(r.account, `${t}.account`).toBeNull();
       const { account: _a, ...rest } = r;
@@ -207,7 +215,7 @@ describe('D2 -> D3 -> D2 -> D3 on one store (SEC-91, GATEWAY-DESIGN §13.3)', ()
     // (b) The current code opens it: v4 runs once, additively.
     await reopenCurrent(s);
     const b = await inObject(s, (st) => {
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 4 }]);
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: SCHEMA_VERSION }]);
       expect(tables(st)).toEqual([...V3_TABLES, ...V4_TABLES].sort());
       for (const [t, cols] of Object.entries(V4_COLUMNS)) expect(columns(st, t), t).toEqual(cols);
       expect(st.storage.sql.exec(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'cursors_exp'`).toArray()).toHaveLength(1);
@@ -231,7 +239,7 @@ describe('D2 -> D3 -> D2 -> D3 on one store (SEC-91, GATEWAY-DESIGN §13.3)', ()
     expect(await st.cacheGet('mail:folders')).toBe(a.reads.cache);
     expect(await st.cardIndexGet(COL)).toEqual(a.reads.index);
     expect(await st.claimOnce('authcode', 'code-1', 600)).toBe(false);
-    expect(await st.storageStats()).toMatchObject({ schemaVersion: 4, minReader: 3, codeVersion: 4 });
+    expect(await st.storageStats()).toMatchObject({ schemaVersion: SCHEMA_VERSION, minReader: 3, codeVersion: SCHEMA_VERSION });
     // Passkey paths of the current code on the migrated store.
     await st.updateCredentialUse(cred.id, 7);
     const cred2 = credential();
@@ -258,7 +266,7 @@ describe('D2 -> D3 -> D2 -> D3 on one store (SEC-91, GATEWAY-DESIGN §13.3)', ()
       expect(rec.rowsWritten()).toBe(0);
       expect(dump(sto)).toEqual(before);
       const api = d2 as unknown as D2Api;
-      expect(await api.storageStats()).toMatchObject({ schemaVersion: 4, minReader: 3, codeVersion: 3 });
+      expect(await api.storageStats()).toMatchObject({ schemaVersion: SCHEMA_VERSION, minReader: 3, codeVersion: 3 });
       expect((await api.listCredentials()).map((c2) => c2.id)).toEqual([cred.id, cred2.id]);
       await api.updateCredentialUse(cred2.id, 3);
       const cred3 = credential();
@@ -291,7 +299,7 @@ describe('D2 -> D3 -> D2 -> D3 on one store (SEC-91, GATEWAY-DESIGN §13.3)', ()
       await api.alarm();
       // Nothing D2 did touched schema_meta beyond reading it.
       for (const q of rec.statements.filter((x) => x.includes('schema_meta'))) expect(q).toMatch(/^(CREATE TABLE IF NOT EXISTS schema_meta|SELECT )/);
-      expect(meta(sto)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 4 }]);
+      expect(meta(sto)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: SCHEMA_VERSION }]);
       // Rows D2 wrote carry a NULL account, and the current code reads them identically.
       expect(sto.storage.sql.exec(`SELECT account FROM audit WHERE cid = 'audit-rollback'`).toArray()).toEqual([{ account: null }]);
       expect(sto.storage.sql.exec('SELECT account FROM backups WHERE id = ?', backupId).toArray()).toEqual([{ account: null }]);
@@ -322,7 +330,7 @@ describe('D2 -> D3 -> D2 -> D3 on one store (SEC-91, GATEWAY-DESIGN §13.3)', ()
     await reopenCurrent(s);
     await inObject(s, (sto) => {
       expect(dump(sto)).toEqual(c.dump);
-      expect(meta(sto)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 4 }]);
+      expect(meta(sto)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: SCHEMA_VERSION }]);
     });
     expect((await st.listAudit(100)).map((e) => [e.cid, e.account])).toEqual([['audit-rollback', undefined], ['audit-d3', 'gmail'], ['audit-d2', undefined]]);
     expect(await st.getBackup(c.backupId)).toMatchObject({ meta: { cid: 'backup-rollback' }, body: ICS });
@@ -333,7 +341,7 @@ describe('D2 -> D3 -> D2 -> D3 on one store (SEC-91, GATEWAY-DESIGN §13.3)', ()
     expect(await st.cardIndex2Get('gmail', COL)).toEqual([entry(`${COL}G.vcf`)]);
     expect(await st.linkedGet('m365')).toMatchObject({ address: 'legacy@work.example', sealed: SEALED });
     expect(await st.getSession('tok-2')).not.toBeNull();
-    expect(await st.storageStats()).toMatchObject({ schemaVersion: 4, minReader: 3, codeVersion: 4 });
+    expect(await st.storageStats()).toMatchObject({ schemaVersion: SCHEMA_VERSION, minReader: 3, codeVersion: SCHEMA_VERSION });
   });
 
   it('(e) a version row forced back to 3 under the v4 objects: v4 re-runs cleanly and every v4 row survives', async () => {
@@ -350,15 +358,20 @@ describe('D2 -> D3 -> D2 -> D3 on one store (SEC-91, GATEWAY-DESIGN §13.3)', ()
     await inObject(s, (st) => {
       const r = recording(st.storage.sql);
       st.storage.transactionSync(() => migrateSchema(r.sql, MIGRATIONS));
-      const expected = MIGRATIONS[3]!.flatMap((step: MigrationStep) => typeof step === 'string' ? [step] : ['SELECT 1 AS x FROM pragma_table_info(?) WHERE name = ?']);
+      const rerun = (steps: readonly MigrationStep[]): string[] =>
+        steps.flatMap((step: MigrationStep) => typeof step === 'string' ? [step] : ['SELECT 1 AS x FROM pragma_table_info(?) WHERE name = ?']);
+      const expected = rerun(MIGRATIONS.slice(3).flat());
       expect(r.statements.slice(2, -1)).toEqual(expected);
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 4 }]);
+      // Every migration above the forced version re-runs, in order: the v4 steps, then the v5 steps (and nothing else).
+      expect(r.statements.slice(2, -1)).toEqual([...rerun(MIGRATIONS[3]!), ...rerun(MIGRATIONS[4]!)]);
+      expect(SCHEMA_VERSION).toBe(5);
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: SCHEMA_VERSION }]);
       st.storage.sql.exec(`UPDATE schema_meta SET v = 3 WHERE k = 'version'`);
     });
     // Then through the real constructor.
     await reopenCurrent(s);
     await inObject(s, (st) => {
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 4 }]);
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: SCHEMA_VERSION }]);
       const after = dump(st);
       expect({ ...after, schema_meta: [] }).toEqual({ ...before, schema_meta: [] });
       expect(after.circuits).toHaveLength(1);
@@ -409,7 +422,7 @@ describe('D2 -> D3 -> D2 -> D3 on one store (SEC-91, GATEWAY-DESIGN §13.3)', ()
     expect(before.record).toEqual({ ...before.info, sealed: SEALED });
     await reopenCurrent(s);
     await inObject(s, async (st) => {
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 4 }]);
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: SCHEMA_VERSION }]);
       expect(raw(st)).toEqual(before.raw);
       expect(st.storage.sql.exec('SELECT count(*) AS n FROM links').toArray()).toEqual([{ n: 0 }]);
       // Under the D2 code again (a rollback), the row reads the same.
@@ -568,7 +581,7 @@ describe('(h) differential: every pre-existing method gives the same outputs and
 
     expect(curRun.outputs).toEqual(d2Run.outputs);
     expect(curRun.outputs.length).toBeGreaterThan(100);
-    expect(curRun.stats).toMatchObject({ schemaVersion: 4, minReader: 3, codeVersion: 4 });
+    expect(curRun.stats).toMatchObject({ schemaVersion: SCHEMA_VERSION, minReader: 3, codeVersion: SCHEMA_VERSION });
     expect(d2Run.stats).toMatchObject({ schemaVersion: 3, minReader: 3, codeVersion: 3 });
     // Equal rows, ignoring the v4 tables (empty: no pre-existing method writes them), the account column (NULL) and schema_meta.
     for (const t of V4_TABLES) expect(curRun.dump[t], t).toEqual([]);

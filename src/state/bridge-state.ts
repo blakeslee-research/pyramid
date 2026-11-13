@@ -24,6 +24,10 @@
 // on audit and backup rows, and the `cursors` and `grant_views` tables (created, not yet used). The live `icloud`
 // account (the legacy alias, §13.5) keeps today's rows: its breaker in `control`, its index in `card_index`, NULL
 // account columns.
+//
+// Schema v5 (deploy D4c-0b, owner decisions 43-44) adds `control.mail_remove_to`, where mail_update's `remove` sends mail
+// ('archive' unless the owner chooses 'trash' on the owner page), read and set only by getMailRemoveDefault and
+// setMailRemoveDefault, which have no caller yet (their first callers ship in D4c-0c).
 import { DurableObject } from 'cloudflare:workers';
 import { b64urlEncode } from '../core/crypto';
 import type { Env } from '../core/env';
@@ -35,7 +39,7 @@ import type {
   LockoutStatus, OnceNamespace, QuotaKey, QuotaResult, StorageStats, StoredCredential, UseKind,
   DailyQuotaKey, LinkedAccountInfo, LinkedAccountRecord, LinkedProviderKey,
   AccountLeaseKind, QuotaItem, QuotasResult, ScopedCacheKey, ScopedDailyQuotaKey, ScopedQuotaKey,
-  AccountArg, AccountHealth, LinkInfo, LinkProvider, LinkRecord,
+  AccountArg, AccountHealth, LinkInfo, LinkProvider, LinkRecord, MailRemoveTarget,
 } from '../core/state';
 import {
   isAccountId, isCacheKey, isDailyQuotaKey, isLeaseKind, isQuotaKey, LEGACY_STORAGE_ACCOUNT, LINK_PROVIDERS, MAX_QUOTA_ITEMS,
@@ -57,6 +61,8 @@ const BACKUP_OPS = ['update', 'delete'] as const;
 const IDEM_OUTCOMES = ['done', 'unknown', 'failed'] as const;
 const ENROLL_MODES = ['setup', 'add'] as const;
 const LINKED_PROVIDER_KEYS = ['m365', 'gmail'] as const;
+/** Schema v5: the values setMailRemoveDefault accepts (`control.mail_remove_to`). */
+const MAIL_REMOVE_TARGETS: readonly MailRemoveTarget[] = ['archive', 'trash'];
 /** A sealed refresh token ('s1.' + iv + '.' + ciphertext, base64url): bounded well above any real token. */
 const SEALED_RE = /^s1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{24,16384}$/;
 const LINK_ID_RE = /^[A-Za-z0-9_-]{22}$/;
@@ -308,6 +314,11 @@ function chunks(s: string, size: number): string[] {
 // rollback; without it the absent row would read as 4 and that rollback would lock the owner out. `cursors` and
 // `grant_views` are created by v4 (one schema step) but have no methods yet; their methods, and their alarm-sweep
 // bounds, ship one deploy before their first callers.
+// Schema v5 (owner decisions 43-44, deploy D4c-0b) is purely additive too: one guarded add-column step gives `control` the
+// column `mail_remove_to TEXT NOT NULL DEFAULT 'archive'` (the only insert into `control` is v1's `(id)`, so older code
+// that writes the row gets the default), and the insert that does nothing on conflict keeps min_reader at 3 (on a v4
+// store it already holds 3), so the v4 code (D4c-0a) still opens the store after a one-step rollback and writes nothing.
+// There is no CHECK constraint: getMailRemoveDefault reads anything other than 'trash' as 'archive'.
 // (Keep long comments out of the MIGRATIONS literal: test/security/source-scan.test.ts blanks comments to whitespace,
 // and its import regex backtracks steeply over long whitespace runs there.)
 
@@ -387,6 +398,11 @@ export const MIGRATIONS: readonly (readonly MigrationStep[])[] = [
     { addColumn: ['backups', 'account', 'TEXT'] },
     `INSERT INTO schema_meta (k, v) VALUES ('min_reader', 3) ON CONFLICT (k) DO NOTHING`,
   ],
+  // v5 (owner decisions 43-44, deploy D4c-0b): where mail_update `remove` sends mail; 'archive' unless set on the owner page.
+  [
+    { addColumn: ['control', 'mail_remove_to', "TEXT NOT NULL DEFAULT 'archive'"] },
+    `INSERT INTO schema_meta (k, v) VALUES ('min_reader', 3) ON CONFLICT (k) DO NOTHING`,
+  ],
 ];
 
 /** The schema version this code expects (exported for tests). */
@@ -443,6 +459,7 @@ interface ControlRow extends Row {
   circuit_failures: number; circuit_opened_at: number | null; circuit_fp: string | null; consumed_setup_hash: string | null;
   webauthn_user_id: string | null; next_backup_id: number;
   challenge_key: string | null; grants_not_before: number; grant_clock: number;
+  mail_remove_to: string;   // schema v5
 }
 interface CredentialRow extends Row {
   id: string; public_key: ArrayBuffer; counter: number; transports: string; name: string; created_at: number; last_used_at: number | null;
@@ -660,6 +677,17 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
 
   async disarmConnect(): Promise<void> {
     this.#tx(() => { this.#sql.exec('UPDATE control SET connect_armed_until = NULL WHERE id = 1'); });
+  }
+
+  // Schema v5 (D4c-0b; first callers in D4c-0c): where mail_update's `remove` sends mail. Fail-safe read: any stored value
+  // other than exactly 'trash' reads as 'archive'.
+  async getMailRemoveDefault(): Promise<MailRemoveTarget> {
+    return this.#tx(() => (this.#control().mail_remove_to === 'trash' ? 'trash' : 'archive'));
+  }
+
+  async setMailRemoveDefault(to: MailRemoveTarget): Promise<void> {
+    const v = oneOf(to, MAIL_REMOVE_TARGETS, 'to');
+    this.#tx(() => { this.#sql.exec('UPDATE control SET mail_remove_to = ? WHERE id = 1', v); });
   }
 
   // ----- circuit breaker -----
