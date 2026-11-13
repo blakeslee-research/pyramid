@@ -11,7 +11,7 @@ import type { Logger } from '../core/log';
 import type { DavClient } from '../protocols/dav/client';
 import type { DavHome } from '../protocols/dav/discovery';
 import { pathFromHref, resolveResourcePath } from '../protocols/dav/href';
-import { propOk, type DavResponse } from '../protocols/dav/multistatus';
+import { getetagOf, propOk, type DavResponse } from '../protocols/dav/multistatus';
 import { el, NS, renderXml } from '../protocols/dav/xml';
 
 const D = (local: string): string => `{${NS.DAV}}${local}`;
@@ -40,10 +40,7 @@ export interface MultigetBatch { cards: FetchedCard[]; missing: string[]; skippe
 const MAX_IN_FLIGHT = 2;
 
 function etagOf(r: DavResponse): string | null {
-  const p = propOk(r, D('getetag'));
-  if (p === null) return null;
-  const t = p.text.trim();
-  return t.length > 0 ? t : null;
+  return getetagOf(r);
 }
 
 export class CardDav {

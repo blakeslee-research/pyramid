@@ -5,6 +5,7 @@
 // before parsing) → cardIndexApply in chunks of ≤ 500 operations. Search runs locally over the index; iCloud's
 // addressbook-query is never used.
 import { BridgeError } from '../core/errors';
+import { sameEtagVersion } from '../core/etag';
 import type { CardIndexEntry, BridgeStateApi } from '../core/state';
 import type { Logger } from '../core/log';
 import { encodePathId } from '../core/ids';
@@ -173,7 +174,10 @@ export async function syncIndex(o: { cardDav: CardDav; state: BridgeStateApi; lo
   // 4. Diff.
   const listedEtag = new Map<string, string | null>();
   for (const l of listed) listedEtag.set(l.path, l.etag);
-  const changed = listed.filter((l) => l.etag === null || current.get(l.path)?.etag !== l.etag).map((l) => l.path);
+  const changed = listed.filter((l) => {
+    const c = current.get(l.path);
+    return l.etag === null || c === undefined || !sameEtagVersion(c.etag, l.etag);
+  }).map((l) => l.path);
   const removed = [...current.keys()].filter((h) => !listedEtag.has(h));
   if (removed.length > 0) {
     await applyChunked(state, collection, [], removed);

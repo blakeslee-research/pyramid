@@ -5,6 +5,7 @@
 import type { ServiceContext } from '../../core/context';
 import type { DavHttpResponse, DavService, Egress } from '../../core/egress';
 import { BridgeError } from '../../core/errors';
+import { strongEtag, strongEtagOrNull } from '../../core/etag';
 import { LIMITS } from '../../core/limits';
 import type { Logger } from '../../core/log';
 import { withRetry } from '../../core/retry';
@@ -106,15 +107,17 @@ export class DavClient {
     return { responses: parsed.responses, finalUrl: res.finalUrl, syncToken: parsed.syncToken };
   }
 
-  /** GET a single resource; the ETag comes from the response header. */
+  /** GET a single resource; the ETag comes from the response header, in strong form (D4c-0a: iCloud may send W/). */
   async get(url: string): Promise<{ body: string; etag: string | null }> {
     const res = await this.exchange('GET', url, {}, undefined);
-    return { body: res.body, etag: res.headers.get('etag') };
+    return { body: res.body, etag: strongEtagOrNull(res.headers.get('etag')) };
   }
 
   /**
    * Conditional PUT. `{ ifNoneMatch: '*' }` creates; `{ ifMatch }` updates. Network errors and timeouts are
    * `outcome_unknown` (never retried); a 412 on a retried create is `outcome_unknown` too.
+   * If-Match is sent in strong form (it uses strong comparison, RFC 9110 §13.1.1); `*` is refused (`internal`) before
+   * any request, since it would overwrite unconditionally. The returned ETag is in strong form.
    */
   async put(url: string, body: string, contentType: string, cond: { ifMatch: string } | { ifNoneMatch: '*' }): Promise<{ etag: string | null }> {
     const headers: Record<string, string> = { 'Content-Type': contentType };
@@ -124,18 +127,20 @@ export class DavClient {
       headers['If-None-Match'] = '*';
       createOnly = true;
     } else if (typeof cond.ifMatch === 'string' && cond.ifMatch.length > 0) {
-      headers['If-Match'] = cond.ifMatch;
+      if (cond.ifMatch.trim() === '*') throw new BridgeError('internal');
+      headers['If-Match'] = strongEtag(cond.ifMatch);
     } else {
       throw new BridgeError('internal');
     }
     const res = await this.exchange('PUT', url, headers, body, createOnly);
-    return { etag: res.headers.get('etag') };
+    return { etag: strongEtagOrNull(res.headers.get('etag')) };
   }
 
-  /** Conditional DELETE with If-Match. */
+  /** Conditional DELETE with If-Match, sent in strong form; `*` is refused (`internal`) before any request. */
   async delete(url: string, ifMatch: string): Promise<void> {
     if (typeof ifMatch !== 'string' || ifMatch.length === 0) throw new BridgeError('internal');
-    await this.exchange('DELETE', url, { 'If-Match': ifMatch }, undefined);
+    if (ifMatch.trim() === '*') throw new BridgeError('internal');
+    await this.exchange('DELETE', url, { 'If-Match': strongEtag(ifMatch) }, undefined);
   }
 
   // -------------------------------------------------------------------------------------------

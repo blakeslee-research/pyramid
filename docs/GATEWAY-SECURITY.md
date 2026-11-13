@@ -676,6 +676,28 @@ every DAV write route that lists `if-match` or `if-none-match` declares the matc
 mark and its inheritance on a re-read, and the `If-Match` comparison with the recorded snapshot's etag: D4c-calendar
 (CalDAV) and D4c-contacts (CardDAV). That comparison must also refuse `if-match: *`, which satisfies a `'match'` route today.
 
+*Status after D4c-0a (the etag fix, a standalone deploy between D4c-0 and D4c-mail).* Not overwriting a concurrent change
+rests on an etag precondition, and on iCloud it was not satisfiable: a direct read could answer a weak tag (`W/"x"`)
+while listings and creates showed the strong one, so the bridge's own comparison or the server's `If-Match` refused every
+value a client could hold. D4c-0a changes three things, and weakens no requirement. (1) Tags are compared as versions:
+`sameEtagVersion` in `src/core/etag.ts` is RFC 9110 weak comparison for well-formed tags (`"x"` and `W/"x"` are one
+version, two different opaque values never are, whatever their prefixes) and exact string equality for anything else, as
+before. The calendar and contacts services use it against the fresh read before any quota, backup or write. *Tests:*
+`test/unit/core/etag.test.ts` (`sameEtagVersion`, including the seeded properties), the "a genuinely changed item is
+refused before any write, backup or quota" block of `test/unit/calendar/etag-forms.test.ts` and the "a changed card is
+refused with conflict in both forms of the old tag" cases of `test/unit/contacts/etag-forms.test.ts`. (2) The strong form is always what is sent: every `If-Match` the DAV client sends
+is the strong form of the tag just read (calendar and contacts alike, so the server's check covers the window between the
+read and the write), and a server that holds only a weak validator answers 412, which is `conflict` with nothing
+overwritten, so a genuinely weak tag fails closed. *Tests:* `test/unit/dav/etag-wire.test.ts` ("writes: If-Match in strong
+form", including the `weak-only` fake that refuses every strong `If-Match`) and the "server-side refusals still fail
+closed" cases of `test/unit/calendar/etag-forms.test.ts`. (3) A wildcard precondition is refused: the DAV client throws
+`internal` for `If-Match: *` (after trimming) on a `PUT` or `DELETE` before any request, so it cannot overwrite
+unconditionally; a create still sends `If-None-Match: *`. *Test:* `test/unit/dav/etag-wire.test.ts` ("If-Match * is
+refused before any request"). One consequence: the client's own etag is no longer sent to the server, so a stale client
+etag is stopped by the bridge's comparison, and the server's `If-Match` guards only the window between the read and the
+write. **Remains:** the comparison with the recorded snapshot's etag that D4c-calendar and D4c-contacts owe (above) must
+use this same `sameEtagVersion`, not a string comparison, and must still refuse `*`.
+
 *Added after the review of the D4c-0 build: no manifest can declare an unconditional overwrite or delete.* The first
 version of the compile rules fired `overwrites_unconditional` only when a route set `overwrites` itself, and left
 `conditional` and `requiresSnapshot` optional, so a manifest could declare a `PUT` or `DELETE` with no precondition and no

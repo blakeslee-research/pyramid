@@ -15,7 +15,7 @@ Commands use `pnpm exec wrangler …` because Wrangler is a project dependency. 
 
 > ⚠️ **Before you start: the agent-exfiltration warning.** Any other internet-capable tool or connector that is active in the same agent session as this bridge can carry data read through the bridge out of your control. The bridge cannot prevent that. Read [SECURITY.md](SECURITY.md) and decide in step 4 which read capabilities you actually want.
 
-Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · 15 Updating a live deployment: D4c-0 (the request checker, observing) · Security checklist
+Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · Security checklist
 
 ---
 
@@ -681,6 +681,77 @@ pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode imme
 ```
 
 Then sign in with a passkey. There is **nothing to undo in storage**: this deploy changes no schema, adds no storage method and stores nothing new, and the earlier version reads and writes the same rows. Rolling back is also safe for the logins: the earlier code derives the same names from the same variables. **Never roll back further than one step.** A rollback to any version older than the target `deploy:checked` printed is not supported (see [Rolling back](#rolling-back)). Do not roll back for a checker line alone; roll back for a failed sign-in, a failed tool in the checklist above, or one of the four failures listed under "Check the logs".
+
+## 16. Updating a live deployment: D4c-0a (the etag fix)
+
+This section is for a deployment that already runs D4c-0 (section 15). D4c-0a is a small fix, deployed on its own between D4c-0 and D4c-mail ([GATEWAY-DESIGN.md §13.7](GATEWAY-DESIGN.md#137-expand-then-contract-sequence-decision-13)). It exists because one step of the D4c-0 checklist failed: changing the title of the just-created test calendar event, and then deleting it, were both refused with a conflict. Nothing was overwritten or lost.
+
+The cause is older than D4c-0. iCloud can report an event's ETag in weak form (a `W/` prefix, as in `W/"x"`) when the event is read directly, and in strong form (`"x"`) in listings and on create. The bridge compared the two as plain strings and sent the value you gave it as the write's precondition, so no etag could work: the strong one failed the comparison, and the weak one passed it but can never satisfy a precondition. The test event ("Pyramid test event 2") is still on your calendar with its original title. Each of the two attempts that got as far as iCloud stored a backup of the unchanged event; that is harmless and the backup expires on its own.
+
+### What this deploy changes
+
+- **A read now shows the same etag as a listing or a create.** `calendar_get_event` and `contacts_get` show the strong form, `"x"`, even when the server answered `W/"x"`. A value that is not a well-formed entity tag is shown as the server sent it, as before.
+- **Changing and deleting work with the etag from any read.** `calendar_update_event`, `calendar_delete_event` (both scopes), `calendar_respond`, `contacts_upsert` (update) and `contacts_delete` accept an etag in either form, and one you saved earlier in either form still works. The bridge compares it with the item's current etag as a *version*: `"x"` and `W/"x"` are the same version. The precondition it then sends to iCloud is always the strong form of the etag it has just read.
+- **An item that really changed is still refused.** A different etag value, in either form, gives `conflict` before any quota, backup or write is used.
+- **If iCloud still answers 412** (the item changed between the bridge's read and its write, or iCloud holds only a weak validator for it), the result is `conflict` and nothing is overwritten. The backup and the quota were already taken by then; that is by design.
+- **A precondition of `*` is refused.** The bridge never sends `If-Match: *`, which would overwrite whatever is there. It can only come up in `contacts_upsert` or `contacts_delete`, when the read returned no ETag and the etag you gave was `*`; the result is `internal` and no request is sent.
+
+### What it does not change
+
+No storage-schema change (still v4), no new Durable Object method, nothing stored differently or newly stored (the contact index and the saved results of retried writes hold strong etags, a form the earlier code already produced and handles), no change to `wrangler.jsonc`, to your variables or to your secrets, no change to the tools, their descriptions or their inputs, and no change to error codes. The request checker of section 15 still only observes: it logs and does not refuse.
+
+### Deploy
+
+Follow the same two steps as in section 15: run your AI client's account information tool and **save its output**, note the owner page's storage-schema line and the audit and backup counts, then run the checked deploy and note the **rollback target** (the D4c-0 version) and the UTC time it prints:
+
+```bash
+pnpm deploy:checked
+```
+
+### Verify, in this order
+
+Stop and roll back at the first real failure (see "Rolling back D4c-0a" below).
+
+1. **Sign in on the owner page with a passkey. This first.** The storage-schema line is unchanged (v4).
+2. The AI client's account information is **identical** to the copy you saved.
+3. **First, the test event left over from the D4c-0 check ("Pyramid test event 2").** Read it with `calendar_get_event` and confirm that the etag shown has **no `W/` prefix**. Change its title using that etag. Then delete it using the etag that the change returned.
+4. **Then the remaining steps of section 15's checklist:** steps 3 to 5 (mail) and step 6 (calendar). For the calendar step, create a **new** test event with a description of a few hundred characters, so that the response to reading it is large enough to have been compressed (which is when iCloud answers with the weak form). Open it, change its title, then delete it, each time with the etag from the latest read or write.
+5. **Contacts** (step 7 of section 15): create a test contact, change its note, then delete it.
+6. **Owner page:** the backup count may include **up to two** backups of the leftover test event, from the two failed attempts after D4c-0, in addition to the new ones. That is expected.
+7. **Check the logs** (next subsection), which is step 8 of section 15.
+
+### Check the logs
+
+Watch live with `pnpm exec wrangler tail` while you do the checks above, as in section 15, and afterwards search the Cloudflare dashboard (Workers & Pages → Observability). Every line of one tool call carries the same `cid`.
+
+**The fix is working** when the update and the delete of step 3 (and of step 4) each show one `"event":"tool_call"` line with `"tool":"calendar_update_event"` or `"tool":"calendar_delete_event"` and `"code":"ok"`, and there is **no** line with `"event":"upstream"`, `"upstream":"caldav"` and `"status":412`. The same holds for the contacts step, with `contacts_upsert` or `contacts_delete` and `"upstream":"carddav"`.
+
+**The bridge still refused (report it).** A `tool_call` line with `"code":"conflict"` and **no** `"status":412` upstream line with the same `cid`. The bridge's own comparison refused the etag you gave it. Copy the line and the step that produced it, and report it.
+
+**iCloud refused (report it, and do not retry repeatedly).** An `"event":"upstream"` line with `"level":"warn"`, `"upstream":"caldav"` (or `"carddav"`), `"status":412` and `"reason":"put"` or `"reason":"delete"`, followed by a `tool_call` line with `"code":"conflict"` and the same `cid`. iCloud refused the strong precondition, which means its validator for that item really is weak. The bridge failed closed: nothing was overwritten. Copy the lines and report them; a repeated attempt will only be refused again, and each one takes another backup and counts against the quota.
+
+What one attempt costs once it reaches iCloud (the quota and the backup are taken before the write). The quota keys are the names the code uses; the owner page lists their caps as `calendarWritesPerDay`, `contactWritesPerDay` and `deletesPerDay`.
+
+| Attempt | `calendar-writes` | `contact-writes` | `deletes` | Backups |
+|---|---|---|---|---|
+| `calendar_update_event`, `calendar_respond`, or `calendar_delete_event` with scope `this` | 1 | – | – | 1 |
+| `calendar_delete_event` with scope `all` | 1 | – | 1 | 1 |
+| `contacts_upsert` (update) | – | 1 | – | 1 |
+| `contacts_delete` | – | 1 | 1 | 1 |
+
+Every attempt also writes one audit row, whatever its outcome. A `conflict` that the bridge raises before the write costs nothing on the calendar side; a contact change takes its `contact-writes` before the comparison, so a refused contact change still costs one.
+
+**Section 15's checks still apply.** None of its ten checker observation codes (`route_unmatched`, `host_unmatched`, `final_host_unmatched`, `url_differs`, `limit_differs`, `write_ambiguous`, `connector_unknown`, `checker_unavailable`, `checker_error`, `observe_capped`) should be new, and none of its four failure searches (`"code":"upstream_auth_failed"`, `"event":"circuit"`, `"reason":"state_method_missing"`, `"reason":"policy_unavailable"`) should appear. A checker line is a finding, not a reason to roll back, as in section 15. The log check after about a day, owed from D4c-0, is still owed.
+
+### Rolling back D4c-0a
+
+Roll back **one step**, to the version `deploy:checked` printed as the rollback target (the D4c-0 version), with the same command as in section 15:
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+Then sign in with a passkey. There is **nothing to undo in storage**: this deploy changes no schema, adds no storage method and stores no new kind of value. The strong etags it may have written into the contact index and into saved write results are values the earlier code already produces and reads; at worst one index card is fetched again once. Rolling back **restores the bug and nothing else**: reading an event can show a weak etag again, and changing or deleting an event whose read shows one is refused with a conflict again. **Never roll back further than one step** (see [Rolling back](#rolling-back)). Roll back for a failed sign-in, a failed tool in the checklist above that is not the etag problem this deploy fixes, or one of the four failures of section 15. Do not roll back for a refusal that the logs show came from iCloud's 412: the earlier version fails on those items too.
 
 ---
 

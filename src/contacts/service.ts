@@ -17,6 +17,7 @@ import type { DailyCap } from '../core/config';
 import type { AppDeps, ServiceContext } from '../core/context';
 import { secretFingerprint } from '../core/secrets';
 import { BridgeError } from '../core/errors';
+import { sameEtagVersion } from '../core/etag';
 import { decodeCursor, decodePathId, encodeCursor, encodePathId, queryHash, type ContactId } from '../core/ids';
 import { LIMITS } from '../core/limits';
 import { capFor, type EffectivePolicy } from '../core/policy';
@@ -160,10 +161,10 @@ export function createContactsService(deps: AppDeps, sctx: ServiceContext): Cont
     throw new BridgeError('gate_refused', { reason: 'duplicate_contact_name', field: 'fullName', ids, hint: DUPLICATE_NAME_HINT });
   }
 
-  /** GET the card, comparing its ETag with the one the caller read (mismatch → conflict). */
+  /** GET the card, comparing its ETag with the one the caller read (another version → conflict; RFC 9110 weak comparison, D4c-0a). */
   async function readForWrite(home: DavHome, path: string, etag: string): Promise<{ body: string; etag: string; doc: VCardDoc }> {
     const res = await cardDav.get(home, path);
-    if (res.etag !== null && res.etag !== etag) throw new BridgeError('conflict');
+    if (res.etag !== null && !sameEtagVersion(res.etag, etag)) throw new BridgeError('conflict');
     const doc = VCardDoc.parse(res.body);
     // Groups are read-only (§1 non-goals).
     if (isGroupCard(doc)) throw new BridgeError('unsupported', { reason: 'contact_group' });
