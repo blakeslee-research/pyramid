@@ -4,6 +4,7 @@ import { createCalendarService } from '../calendar/service';
 import { createContactsService } from '../contacts/service';
 import type { AppDeps, ServiceContext } from '../core/context';
 import type { CalendarService, ContactsService, MailService, ReadMailService } from '../core/services';
+import { checkedEgress } from '../gateway/checked-egress';
 import { createGmailMailService } from '../linked/gmail';
 import { createGraphMailService } from '../linked/graph';
 import { createMailService } from '../mail/service';
@@ -57,6 +58,28 @@ function buildGroup<T>(sctx: ServiceContext, group: keyof Services, enabled: boo
 
 export function createServices(deps: AppDeps, sctx: ServiceContext): Services {
   if (override !== null && isTestMode()) return override(deps, sctx);
+  // GATEWAY-P4c D4c-0: every service built here sees the observe-mode checked egress (the request always goes out as
+  // today; a request no declared route matches is only logged). See src/gateway/checked-egress.ts. A transparent view of
+  // `deps`: every read passes through unchanged, and `egress` is wrapped only when a constructor reads it (inside its
+  // group, so a failing read still disables only that group, with the same error); the wrapper is reused per egress.
+  // REQUIRES that `deps.egress` is not a non-configurable, non-writable data property: a Proxy `get` trap may not return
+  // another value for one (TypeError). The deps object app.ts makeDeps builds is a plain extensible object with a
+  // writable, configurable `egress`; freezing deps would make the calendar and contacts groups unavailable.
+  // test/unit/gateway/deps-view.test.ts pins both.
+  const raw = deps;
+  let wrapped: { inner: unknown; outer: unknown } | null = null;
+  deps = new Proxy(raw, {
+    get(t, p) {
+      const v: unknown = Reflect.get(t, p);
+      if (p !== 'egress' || v === null || typeof v !== 'object') return v;
+      if (wrapped === null || wrapped.inner !== v) {
+        let publicHostname = '';
+        try { publicHostname = t.cfg.hostname; } catch { /* the observer then applies no public-hostname rule */ }
+        wrapped = { inner: v, outer: checkedEgress(v as AppDeps['egress'], { log: sctx.log, publicHostname }) };
+      }
+      return wrapped.outer;
+    },
+  });
   const e = deps.cfg.effective;
   return {
     mail: buildGroup(sctx, 'mail', e['mail.read'] || e['mail.write'] || e['mail.send'], () => createMailService(deps, sctx)),

@@ -110,6 +110,33 @@ in the phase listed in D§18.
 | 73 | linked content gets the same hygiene | CAT(mail) | generalized: every connector returns raw material (SEC-111) |
 | 74 | account chosen by validated account, id or cursor; writes iCloud-only | CORE | R: SEC-80, 81 |
 
+**Status notes after D4c-0 (the first P4c deploy).** No requirement above is weakened or renumbered. Four are touched by
+the machinery deploy:
+
+- **SEC-23 (one egress module, pinned targets).** The manifests of the eight connectors of today's providers now declare
+  the hosts, and `test/unit/connectors/manifest-hosts.test.ts` asserts that every declared or matched host passes the
+  egress pin of its own service and that every pinned target is reachable from some manifest. The egress constants
+  stay the outer pin (a double pin with an equality test); removing them waits for P8, when configured hosts need
+  per-binding pins. `src/core/egress.ts` remains the only module that calls `fetch` and `cloudflare:sockets`
+  (`source-scan.test.ts`: R-NET below, and the existing rule).
+- **SEC-31 (allowlisted logging; canary).** The logger gained one closed field, `connector`, which carries a connector id
+  and nothing else: a value that is not exactly an id (`LOG_CONNECTOR_ID_RE` in `src/core/log.ts`) is dropped whole,
+  never truncated into one (`test/unit/core/log.test.ts`). The observe-mode checker's lines and the connector log handle
+  use only closed fields (SEC-76, SEC-78 below). The canary is extended to connectors by `canary.test.ts` (SEC-78). Both
+  streams are bounded. The observe-mode decorator writes at most ten lines per isolate for each (connector, observation,
+  rule code), then one `observe_capped` line (which carries the capped observation as `code` and the capped rule code as
+  `decision`) and silence for that combination; the keys come from closed lists. The connector handles bound their own
+  refusal lines per instance, at most one per (route, rule) and 16 in all, then one closed `refusals_capped` line, in
+  addition to the 64-event bound on the connector's own log events (`handles.test.ts`, `canary.test.ts`).
+- **SEC-47 (backup before overwrite or delete).** The backup requirement is served by SEC-108, and D4c-0 closes a hole
+  in how a route could dodge it: a DAV create route and a replace route share one path, so without a declared
+  precondition a connector could overwrite an existing item *through the create route*, which carries no snapshot
+  requirement, and so skip the snapshot binding and the backup. The route field `conditional` (C§18, amendment A6) closes
+  it; see SEC-108 for what enforces it.
+- **SEC-66 (inert seams; no work at module load).** The observe-mode decorator has no reset hook: built checkers and
+  line counts are keyed per checker source, which production holds exactly once, so the state is per isolate and tests
+  get fresh state by passing a fresh source (the test-seam rule would otherwise flag the hook).
+
 ---
 
 ## 3. SEC-75..113: new requirements
@@ -138,12 +165,31 @@ module imports it) and pins that list, so a connector may
 import only modules on it. Three iCal modules are outside the list today: the mapping module, because it imports the
 outbound gate and the config module, and the recurrence and time-zone modules, because they import the config module
 for a time-zone validity check. They join when that check moves to a base module and the gate-dependent parts move into
-the calendar category. `src/gateway/kit` does not exist
-until the mail category step (P4c), so its allowlist entry matches nothing before then.
+the calendar category. `src/gateway/kit` exists from D4c-0; before then
+its allowlist entry matched nothing.
 
 *Test:* `test/security/source-scan.test.ts` and the connector-tree rule tests, each rule with precision tests (a positive
 and a negative fixture per rule, run over synthetic files and the empty `src/connectors/` tree), plus the pinned
 connector-safe protocol list (the test also pins that the iCal mapping module is not on it).
+
+*Status after D4c-0.* The connector tree now holds files, so the rules scan real code: the eight manifest files
+`src/connectors/*/manifest.ts` (declarations only) are scanned by C0–C9 and the C1 import-target and `cloudflare:*`
+checks (`test/security/connector-rules.test.ts`, "the real manifests under src/connectors/"; the checkers and their pinned
+tables moved to `test/security/scan-lib.ts` unchanged). Three further pins hold: the set of directories under
+`src/connectors/` equals the registry's (`CONNECTOR_DECLS`; only `_template`, `google-calendar` and `graph-calendar`
+remain as table entries without a directory); each directory's category equals its declaration's; and every manifest
+file is its imports plus one `defineConnectorDecl` declaration and nothing else (`manifestShapeProblems`). The pinned list
+of connector-safe protocol modules is **unchanged**: the iCal mapping, recurrence and time-zone modules stay off it until
+D4c-calendar. The rules for `src/connectors/**` do not yet include a rule for `UntrustedText` (SEC-111). Also from D4c-0,
+two rules outside the connector tree (`test/security/source-scan.test.ts`): **R-REG**, `registerBridgeTool` may appear
+only in its definition (`src/mcp/server.ts`) and the four tool files `src/mcp/tools/{account,calendar,contacts,mail}.ts`,
+as a plain named import or a direct call, `registerTool` only in `server.ts`, `setRequestHandler` nowhere, and
+`src/mcp/server` may be value-imported only by those files and `src/mcp/handler.ts`, always as a static named-only import
+(`gateway/tools.ts` joins the pins at P6, D§17.2); and **R-NET**, no file under `src/gateway/` uses `fetch` in any
+spelling (aliases, destructuring, brackets, a global object, escapes), `eval`, `Function`, `.constructor(` or
+`createEgress`, so the gateway reaches the network only through injected egress functions. R-NET's pin
+`GATEWAY_FETCH_ALLOWED_FILES` is **empty**, because the token vault and the providers go through
+`deps.egress.linkedFetch`; a pin validator (`gatewayFetchPinProblems`) keeps it from rotting.
 
 **SEC-76. Connector HTTP requests match the manifest (P4c; inspectors with their connectors).** A request through
 `h.http` reaches the network only if: the endpoint and route exist; the route's class is allowed by the binding's
@@ -160,6 +206,51 @@ after all of the above. Redirects are manual, at most 3, each re-validated again
 connector-supplied `sendUpdates`, write route in read-only mode, connector-supplied `Authorization`, write without
 snapshot, write whose `item` or `owner` differs from the recorded snapshot's.
 
+*Status after D4c-0.* **What enforces it now:** nothing on the live path; what exists is the checker, observing. The
+route-spec checker is built (`src/gateway/routes.ts`: `compileManifest`, `bindSettings`, `checkRequest`; tests
+`test/unit/gateway/routes.test.ts`, `manifest-compile.test.ts`), and the handle that sends only the checker's outputs
+(`src/gateway/handles.ts`; tests `handles.test.ts`, `canary.test.ts`) is built and tested but wired to no live request.
+On the live path the checker runs in **observe mode**: `src/gateway/checked-egress.ts`, wired in `createServices`, checks
+every live DAV and linked-mail request against the real manifest and logs a mismatch, while the request goes out
+unchanged (`checked-egress.test.ts`; the replay of every recorded request, `route-corpus.test.ts`). The egress pin
+keeps enforcing throughout. The checker is **stricter than this requirement states**: nothing is normalized, so anything
+non-canonical is refused and the string checked is the string sent (encoded dots, separators and percent signs, escaped
+unreserved characters, encoded controls, dot and empty segments, fragments, backslashes, a second `?`, a `;` in a query;
+query keys compared decoded and case-sensitively; header values printable ASCII and capped; a wide forbidden header
+list; a body only on a route that declares a limit, never on `GET` or `DELETE`; unknown fields on a route or endpoint are
+compile problems), and a `conditional` precondition keeps a create route from overwriting (SEC-108). Redirects, as
+built: the DAV egress follows them against its coarse host pin, so a hop cannot be checked against the binding's host
+set one by one; the pin bounds every hop and the handle checks the final URL (https, port 443, no userinfo, a host of the
+endpoint). **What remains:** enforcement per category (Graph and Gmail in D4c-mail, CalDAV in D4c-calendar, CardDAV in
+D4c-contacts, each after clean logs of the deploy before it); the snapshot binding, the inspectors and the forced
+`sendUpdates` value become reachable only with D4c-calendar; five live-shape findings (D§6.11, R1 to R5) are open and
+must be decided before the connector they concern is enforced. Linked mail is paused, so the logs say nothing about
+Graph and Gmail; the replay corpus covers them. Two compile rules are owed before the routes they concern are declared
+(D§18, "Owed after D4c-0"): a rule for destructive `POST` routes and a ban on method-override query keys (before any
+Graph or Gmail write route), and forced query keys compared in the alias form of allowed keys (before a Google or
+Graph calendar connector).
+
+*Added after the review of the D4c-0 build (no requirement weakened).* The checker was made stricter in four places, each
+recorded as an amendment in C§18.1 with its tests. (1) **Destructive methods need all their protections at compile
+time** (A8): a `DELETE` or `PATCH` without `conditional: 'match'`, `requiresSnapshot` and `overwrites`, or a `PUT`
+without `conditional` (with both of the others when it is `'match'`), does not compile, and a `POST` is always a write
+route; SEC-108 below says what this closes. (2) **A byte body is a plain `Uint8Array`, copied once by the checker, and
+the copy is what is measured, inspected and sent** (A9): the limit and the sent bytes can no longer be made to differ by
+a subclass or a Proxy. The request itself is read from its own data properties only. (3) **Core query keys are matched in
+alias form** (A10): `send_updates` is `sendUpdates`. (4) **The handle's refusal log is bounded** (A11). The observe-mode
+decorator's final-URL check now reads a URL as the enforcing handle does (https, port 443 or none, no userinfo), so
+`https://host:443/…` is not a finding. **Limits of observe mode, stated so that clean logs are not over-read:** the
+decorator does not predict handle-level refusals (snapshot, backup, inspector, write-call), header order, a response's
+size after re-encoding, concurrency or deadlines; DAV discovery is cached for 24 hours, so its routes run about once a
+day; the etag-after-write routes run only when the server omits an ETag; and the production-flags boot check never builds
+services, so the wrap and the lazy compile first run under production flags in the deployed Worker. **Owed, with the
+deploy that owes it (details in D§18, "Owed after D4c-0"):** a per-auth-kind header allowlist before any transport
+carries caller headers beyond today's five DAV names (the forbidden-header list is a denylist); a per-declaration weight
+cap or per-check step budget before third-party manifests (a hostile pattern costs about 0.8 s per 2,048-character match
+within the caps); writes must not follow redirects, or every hop must be re-checked against the route, before CalDAV
+is enforced (the egress layer replays a `PUT` or `DELETE` to a path that is never re-checked, so the risk is the path,
+not only the host).
+
 **SEC-77. Owner-configured hosts (P4c for manifest hosts and host patterns, which SEC-98 builds on; P8 for hosts
 from config).** Every host from config, from a manifest, or matched by a manifest pattern
 (including DAV hrefs and redirect targets) is a lowercase DNS name passing `HOSTNAME_RE` (`src/core/config.ts:206`), with no IP
@@ -172,6 +263,23 @@ STARTTLS and a pinned `expectedServerHostname`; a port setting must be in the ma
 `127.1`, a bare `0x` last label, uppercase names, and names the URL parser canonicalizes differently),
 `unit/core/egress.test.ts`, a manifest evaluation test over `CONNECTORS`.
 
+*Status after D4c-0 (manifest hosts and host patterns).* **Enforced in the checker and tested:** `src/gateway/hosts.ts`
+(`hostAcceptable`, which reuses the config model's own `checkOwnerHost`) applies the shape rule (lowercase ASCII DNS
+name, at least two labels, no port, userinfo, brackets or IP literal) and the owner-host rule to every fixed host, every
+pattern suffix, every host a setting names, every extra host, and every host a request or a final URL names at match
+time; the same code binds a checker to a binding's settings (`bindSettings`) and fails closed with a closed code that
+never echoes the value. A setting may hold a bare hostname or an `https://` URL, taken after the config model's own
+owner-URL rule (`checkOwnerUrl`: https only, no userinfo, no port, no query or fragment; printable ASCII, at most 2,048
+characters; a path is ignored); extra hosts and the IMAP and SMTP hosts hold bare hostnames only (`bindMailHost`: a mail host given as a URL fails to bind,
+as it fails at config load). The config model permits no port at all, so a
+setting with `:443` is refused as well. Tests: `test/unit/gateway/patterns.test.ts`, `manifest-compile.test.ts`,
+`routes.test.ts`, `test/unit/connectors/manifest-hosts.test.ts` (the declared hosts equal the egress pins), and the
+owner-host rule's own cases in `test/unit/config/load.test.ts` (the `unit/config/hosts.test.ts` named above does not
+exist as a file). **Remains:** configured hosts from config are P8. Two known gaps, owed to the
+generic-connector phase (D§18, owed items after D4c-0): the checker ignores the path of a URL setting and every route is
+rooted at `/`, so a DAV root under a path would be refused; and the config loader itself still lets a control character
+through in a URL setting's path (bind refuses it).
+
 **SEC-78. Connectors never receive credentials (P4c).** Passwords, bearer, refresh and access tokens never reach
 connector code. The core performs IMAP and SMTP logins and attaches Basic and bearer headers. A `custom` connector
 reads only the slots its manifest declares, and `accounts_list`, the owner page and a test list every such connector.
@@ -180,9 +288,41 @@ handle and walks every returned object (SEC-31 extended); `connectors-custom-sec
 the mail category step: until then no connector exists. In P4b the structural part is covered by the broker rules of
 SEC-99 and by the frozen IMAP handle of SEC-100.)
 
+*Status after D4c-0.* **Enforced now (structural part, tested, not on the live path):** the handles are frozen closures
+over injected parts (`src/gateway/handles.ts`), and the fake-connector canary exists as a unit test, not an e2e one,
+because the e2e files are frozen (`test/unit/gateway/canary.test.ts`, its shared harness `canary-connector.ts`; the
+unit pool runs in the Workers runtime). It registers a hostile connector that, through the **real** handles over a
+recording egress, tries an undeclared host, method, route, query key, forced key and `sendUpdates`, an `authorization`
+header, a write route in read mode, `h.imap('write')` in a read call, a write command on a read facade, and the use of
+every handle after the call ended, and asserts that each refusal carries its closed code and that **the egress recorder
+saw nothing**. It also walks every property, accessor and prototype reachable from the handles and finds no `env`,
+state stub, dependency record or secret, and runs the connector rules on the canary's source to prove that
+`globalThis.fetch` is flagged. `test/unit/connectors/connectors-custom-secrets.test.ts` asserts that no registered
+declaration uses auth kind `custom`, a `custom` endpoint or `secretHeaders`, and that no handle has a `secret` member.
+**The `secret` handle is not built:** custom-auth endpoints have no transport in D4c-0, and the owner's decision 6
+exception (a connector reads its own instance's secret through a handle its manifest declares) is **not implemented
+yet**: nothing is relaxed by that, since no registered connector uses auth kind `custom`. **Remains:** the `secret` handle
+and the `accounts_list` and owner-page listing of custom connectors before the first custom connector; the handles' use
+on the live path (D4c-mail onward). **Owed before the first connector code lands (D4c-mail): shared built-ins.** A
+connector module can reassign a built-in that core code shares (`TextDecoder`, `Object.freeze`, `Number.isInteger`,
+`decodeURIComponent`, `JSON.stringify`, `URL`, `WeakMap`, `Error.prepareStackTrace` and the like) and so subvert the
+handles, and the connector rules do not flag plain assignments (rule C8 bans module-scope calls). Through the real
+handles the review showed a swapped `TextDecoder` making the inspector see a benign body while the DAV adapter sent a
+different one, and a swapped `decodeURIComponent` letting a delete of a different item pass the snapshot comparison.
+**There is no exposure in D4c-0:** no connector code exists, and a manifest may hold only imports and one declaration
+(`connector-rules.test.ts`). The mail deploy must add a connector rule against assignment, `delete` and property
+definition on anything not declared in the file, and make core modules capture the intrinsics they rely on at load time
+(or lock them down at the Worker entry), before the first connector code lands. Capturing is not yet done even for the checker: connector modules are evaluated before `src/gateway/routes.ts` (the registry is imported ahead of the checker), and `Reflect.apply` and `Object.getOwnPropertyDescriptor` are looked up when called, not captured at load; the checker must be imported first and these two captured. The no-`fetch`-under-`src/gateway/` rule (R-NET, SEC-75) backs the structural claim.
+
 **SEC-79. Output re-validation (P4c).** Every connector result is parsed by the category's strict DTO schema before
 use. Unknown keys, oversize strings or malformed LocalIds give `upstream_unavailable{reason:'connector_output_invalid'}`
 for that source only. Only the core emits global ids. *Test:* `unit/gateway/boundary.test.ts`; the conformance kit.
+
+*Status after D4c-0.* **Built:** the strict schema primitives in `src/gateway/dto-common.ts` (`LocalIdZ`, `RawText`, `Bytes`,
+`Instant`, `SourceLabelZ`, `ConnectorPageZ`, `PositionZ`), tested in `test/unit/gateway/kit.test.ts`; an instant must be a
+real calendar time with a valid offset, a connector page has at most 500 items and one position per item, and a source
+label refuses duplicate tags and more than eight. **Remains:** the per-category DTO schemas and the re-validation of
+connector output (`connector_output_invalid`) need a connector that returns data: D4c-mail first.
 
 **SEC-80. Cross-account writes (P6).** Writes obey W1–W5 (D§9.8). A referenced id from another account gives
 `invalid_input{reason:'cross_account_reference'}` before idempotency, quota, connector or egress. *Test:*
@@ -216,11 +356,25 @@ accounts it contributes only read scopes to the account's requested set. In P4b 
 account that is not writable is refused (`disabled{read_only}`) before any network or storage call. *Test:* handles,
 IMAP and link-flow tests; `unit/gateway/sessions.test.ts` and `unit/gateway/send.test.ts` (nothing contacted, nothing stored).
 
+*Status after D4c-0.* **Built and tested, not on the live path:** the HTTP handle refuses a `write` route while the binding
+is not writable (`disabled{read_only}`) and in a call that is not a write call (`internal{route_refused}`), and
+`h.imap('write')` on a read-only binding or in a read call (`disabled{read_only}`, `internal{read_session}`), before any
+egress, state or session (`test/unit/gateway/handles.test.ts`, `canary.test.ts`). The declared `graph-mail` and
+`gmail-mail` manifests contain read routes only and request no write scope. **Remains:** the live use of the handles
+(D4c-mail onward), and the link-scope parts (P8).
+
 **SEC-85. Sends are core-only (P4b).** Mail leaves only through `gateway/send.ts` recipes, carrying bytes the core
 composed in this call, to exactly the gate's recipients. *Test:* `unit/gateway/send.test.ts` (in P4b, the `smtp` recipe's
 recipient set equals the gate's list exactly and an envelope that does not is rejected before connecting; the "bytes
 composed in this call" clause needs a per-call compose registry, which arrives with the mail category step); SEC-109's
 manifest scan (P4c).
+
+*Status after D4c-0.* SEC-109's manifest scan now exists and proves that no declared route reaches sending. The compose
+registry is not built (D4c-mail). The SMTP login now reads its username from the mail binding's `smtpUsername`; the
+equivalence recording pins the PLAIN login (`test/unit/gateway/equivalence.test.ts`, golden unchanged), and
+`test/unit/gateway/accounts.test.ts` pins the binding-derived descriptor equal to the `Config`-derived one over the same
+matrix of environments. With the shipped `OUTBOUND_ALLOWLIST=""` every send becomes a draft, so a live send, and with it
+the live SMTP login, cannot be exercised by the owner's checklist; only the recording covers it.
 
 **SEC-86. Calendar participants (P4c for CalDAV, P9 for Google and Graph).**
 
@@ -248,6 +402,29 @@ a non-allowlisted co-invitee (passes) and a response that alters another attende
 test whose method results claim no attendees while the recorded event has an external attendee; a connector that
 snapshots an event under one calendar and writes it under another (refused).
 
+*Status after D4c-0.* **Built:** the inspector framework (`src/gateway/inspect.ts`: registry, `runInspector`, and
+`forcedValuesFor`, which supplies `calendar.sendUpdates` `all` or `none` from the recorded decision), tested in
+`test/unit/gateway/inspect.test.ts`; it fails closed on an unknown or unregistered inspector, a missing outbound
+decision, an over-large body, a throwing inspector, a malformed verdict and an inspector that ran over its time budget.
+**The production registry is empty**, so any route that names an inspector (`event-create`, `event-put` and `card-put`
+do) is refused with `internal{inspector_refused}` until it ships, and no snapshot is ever recorded, so every
+snapshot-bound route is refused (SEC-108). No D4c-0 manifest declares a forced query. **Remains:** the
+`ics-participants` inspector and participants parser, snapshot recording, and the lying-connector and wrong-calendar
+tests: D4c-calendar; Google and Graph: P9.
+
+*Added after the review of the D4c-0 build.* The inspector's input is the same bytes the wire gets. A byte body must be a
+genuine `Uint8Array` (a subclass, Proxy or other view is `body_malformed`); the checker copies it once without running any
+of its code, and the copy is what is measured, inspected and sent, with the inspector given its own copy of that copy
+(`inspector_body_malformed` otherwise), so a connector can neither show the inspector one body and send another nor
+change the bytes after the check (A9 in C§18.1; `routes.test.ts`, `handles.test.ts`, `inspect.test.ts`, and
+`canary.test.ts`, where the hostile code runs zero times). **Owed with snapshot recording (D4c-calendar, D4c-contacts):**
+the recorded snapshot's binding must cover more than it does now. `owner` captures only the last collection segment and
+the comparison ignores the host, so a snapshot of `{item: 'abc.vcf', owner: 'card'}` taken under one principal would not
+stop a delete of the same-named item under another principal's collection or on another partition host. The binding must
+cover the whole collection path including the principal segment, the recorded snapshot must hold the host and the full
+pathname, and both must be compared (consider also binding the principal segment to the discovered principal). Nothing
+records a snapshot in D4c-0, so every snapshot-bound route is refused and no write can be sent through a handle.
+
 **SEC-87. Fan-out bounds (P6).** A fan-out refuses more than `maxAccounts` targets with `too_many_targets`; runs at
 most 4 accounts concurrently and `limits.concurrency` per binding; gives a single target the full call deadline less
 the 5 s reserve, and each of several targets `min(callDeadline − 5 s, scheduledAt + 45 s)`; shares the render and
@@ -271,6 +448,16 @@ so storage does not record which DAV service a 401 came from (only the log line 
 an injected port whose type lives in the protocol module and which the gateway satisfies structurally; it imports no
 state and no secret. *Test:* `unit/gateway/sessions.test.ts`, `unit/gateway/dav-circuit.test.ts`,
 `unit/gateway/account-state.test.ts`, `unit/state/*`.
+
+*Status after D4c-0 (cache keys).* A connector's cache keys are namespaced `<connector>:<key>` and stored under
+`c:<account>:<connector>:<key>`, except exactly three pairs of the `icloud` account that keep today's bare keys
+(`mail:folders`, `dav:caldav`, `dav:carddav`). Nothing weakens this isolation: the connector ids `dav` and `mail`, the
+first segments of those bare keys, are reserved at compile time (`connector_id_reserved`; `RESERVED_CONNECTOR_IDS` in
+`src/gateway/routes.ts`), so no other connector can write a key that today's DAV discovery or folder cache reads, and the
+handle independently refuses any namespaced key that spells a bare legacy key (`cache_refused`). Tests:
+`test/unit/gateway/constants-tied.test.ts` (the reserved ids are the first segments of `LEGACY_CACHE_KEYS`, which agree
+with the state layer's keys), `routes.test.ts`, `handles.test.ts`, `canary.test.ts`. The handles are not on the live path
+in D4c-0, and nothing has been stored through them.
 
 **SEC-91. Schema rollback safety (P0, P3, then every later schema change).** `migrateSchema` (D§13.2) never writes the
 version downward and never touches `min_reader` when the stored version exceeds the code; with `stored` the version row
@@ -325,6 +512,9 @@ are exposed for that binding only. *Test:* `unit/gateway/oauth/scopes.test.ts`; 
 idempotency keys are `tool:account:key`, except the `icloud` legacy alias `tool:key`. *Test:* `unit/mcp/audit.test.ts`,
 `unit/core/idempotency.test.ts`.
 
+*Status after D4c-0.* Not started: passing the account into audit and backup is plumbing for the mail category deploy
+(D4c-mail), and the per-account storage methods that carry it shipped in D3. D4c-0 stores nothing new.
+
 **SEC-97. Container resolution (P6).** Every container reference (mail folder and `moveTo`, `calendarId`, address
 book) is resolved against a listing of that account's containers (for writes, taken in this call with
 `{fresh: true}`, bypassing any connector cache), refused with `not_found` if absent, and the protected-role rules
@@ -338,6 +528,18 @@ well-known folders.
 pattern is a regex over the leftmost labels plus a literal registrable suffix; a pattern that could match outside that
 suffix is rejected. Every host matched by a pattern passes SEC-77. *Test:* `unit/gateway/patterns.test.ts`, with
 unanchored and suffix-escaping fixtures.
+
+*Status after D4c-0.* **Enforced and tested** (`src/gateway/hosts.ts`, `src/gateway/routes.ts`;
+`test/unit/gateway/patterns.test.ts`, `manifest-compile.test.ts`): patterns, for paths and for host labels, are written
+in a restricted dialect and run by the module's own linear-time matcher, never by the platform's regular-expression
+engine; the compiler anchors them (`^` and `$` cannot be written), so an unanchored-looking source cannot match a
+substring. A host pattern matches exactly **one** label under a literal suffix of at least two labels that passes the
+owner-host rule; a dot (escaped or not), a negated class, a top-level alternative, a pattern that can match the empty
+string, and a suffix-escaping source (`.*`, `[^x]+`, `a|evil\.com`) are compile problems and yield no checker; a matched
+label that is a reserved-hyphen label (`xn--…`, any `??--` prefix) never matches; an IP-literal last label is refused
+(SEC-77). Entry hosts and mail hosts cannot be patterns. A path pattern starts with `/`. **Remains:** nothing for D4c-0;
+the iCloud partition patterns (`p<1-3 digits>-caldav` and `p<1-3 digits>-contacts` under `icloud.com`) are the only
+host patterns declared today.
 
 **SEC-99. Environment isolation (P0, P4b).** *P0:* `wrangler.jsonc` carries the compatibility flag
 `nodejs_compat_do_not_populate_process_env`; no file under `src/` imports `env` from `cloudflare:workers`. *P4b:*
@@ -371,6 +573,13 @@ callback returns; the read handle has no write method at all, and the mail servi
 mail service never references one; conformance cases attempting select→store and append in a read
 session, which arrive with the connectors in P4c.
 
+*Status after D4c-0.* The connector handle's IMAP part is built on top of the P4b handle: `h.imap('write', …)` in a call
+that is not a write call, or an unknown session kind, is `internal{read_session}`; a write on a non-writable binding is
+`disabled{read_only}`; each call hands the connector a fresh frozen facade whose read variant has no write method and
+which refuses use after the callback returned (`test/unit/gateway/handles.test.ts`, `canary.test.ts`; the P4b tests above
+are unchanged). **Remains:** the conformance cases (select→store and append in a read session) arrive with the mail
+conformance kit in D4c-mail; the call-scoped session (one session per tool call) is also D4c-mail.
+
 **SEC-101. Link scopes (P8).** A link is per account. Requested scopes are the union over the account's OAuth bindings
 of read, write-if-writable and send-if-sendable scopes. Every refresh passes the explicit scope list. A binding whose
 stored scopes do not cover an op's scopes refuses that op with `disabled{reason:'insufficient_scope'}`. A link whose
@@ -389,6 +598,14 @@ restrictive as today's parser for the same value, including non-string values. T
 reaches the binding (including a `MAILBOX_OVERRIDES` that makes a non-standard folder the Sent role) and a declaration
 can never loosen it. *Test, P4c:* the end-to-end clause, added in the phase where the mail connector consumes the
 binding: a move into a legacy-overridden Sent or Drafts folder is still refused once accounts are declared.
+
+*Status after D4c-0.* **The end-to-end clause is built and passes:** since D4c-0 the iCloud mail session reads its
+mailbox overrides (and its logins) from the icloud mail binding, and `test/unit/mail/legacy-overrides.test.ts` drives the
+**real mail service** with a declared config (injected through the gated `__setGatewayConfigForTest` hook) and a
+`MAILBOX_OVERRIDES` variable that marks a non-standard folder as the Sent or Drafts role: a move into that folder is still
+refused before any quota or write (`gate_refused{protected_folder}`), and the login in the IMAP transcript is the
+declared one, which differs from the `Config`'s, so the session demonstrably runs on the binding. **Remains:** nothing for
+this clause; the model-level tests of P1 are unchanged.
 
 **SEC-103. `account_info` is scoped (P7).** Usage, limits, health, tag names and account ids in `account_info` cover
 only the grant's visible bindings; global-scope counters appear only for a v2 grant whose consent chose "Everything,
@@ -436,9 +653,55 @@ backed-up mark; any other recording clears it. *Test:* `unit/gateway/handles.tes
 the same `item`, `owner` and `etag` (inherits, so the write is sent) and a re-read with a different `item`, `owner` or
 `etag` (clears, so the write is refused with `internal{backup_missing}`).
 
+*Status after D4c-0.* **The comparison and the refusal side are built and tested; the recording side is not.**
+`src/gateway/handles.ts` computes the snapshot binding (the decoded `item` and `owner` of the request, compared with the
+recorded snapshot's, so `%40` in a path equals `@`; for `overwrites`, also the backed-up mark), complete and tested through
+injected call-state views (`handles.test.ts`). In D4c-0 nothing records a snapshot or sets the mark
+(`NO_CALL_STATE` in `src/gateway/inspect.ts`), so **every `requiresSnapshot` or `overwrites` route is refused**
+(`snapshot_missing`); the declared DAV routes `event-put`, `event-delete`, `card-put` and `card-delete` are such routes, and
+none of them can be sent through a handle yet. **The create-versus-overwrite hole, and its fix.** A DAV create route and a
+replace route share one path. Without a declared precondition, a connector could overwrite an existing item *through the
+create route*, which has no snapshot requirement, and so skip the snapshot binding and the backup this requirement
+exists to guarantee (SEC-47). D4c-0 closes it with the route field `conditional` (C§3, C§18 amendment A6):
+(1) a `'create'` route is an unbound `PUT` that must carry `if-none-match: *` exactly and no `if-match`, so the server
+itself refuses to replace an existing item; (2) an overwriting `PUT` or `DELETE` must be a snapshot-bound `'match'`
+route, which carries a non-empty `if-match` and no `if-none-match`; (3) the compiler refuses a declaration in which two
+same-method routes with intersecting path languages are anything but plain reads or one create route and one match
+route (`PUT`), so a request cannot be claimed by an unbound route instead of the bound one. *Tests:*
+`test/unit/gateway/routes.test.ts` ("the create/replace precondition": an existing item cannot be overwritten through the
+create route, whatever precondition header it carries or omits; `event-put` and `event-delete` without `if-match` are
+refused), `manifest-compile.test.ts` (every overwriting route in the real manifests is a snapshot-bound `match` route;
+every DAV write route that lists `if-match` or `if-none-match` declares the matching `conditional`), and `canary.test.ts`
+(an overwrite through the create route is refused with no egress call). **Remains:** snapshot recording, the `ctx.backup`
+mark and its inheritance on a re-read, and the `If-Match` comparison with the recorded snapshot's etag: D4c-calendar
+(CalDAV) and D4c-contacts (CardDAV). That comparison must also refuse `if-match: *`, which satisfies a `'match'` route today.
+
+*Added after the review of the D4c-0 build: no manifest can declare an unconditional overwrite or delete.* The first
+version of the compile rules fired `overwrites_unconditional` only when a route set `overwrites` itself, and left
+`conditional` and `requiresSnapshot` optional, so a manifest could declare a `PUT` or `DELETE` with no precondition and no
+snapshot binding; through the real handles such a request reached the DAV egress with no `If-Match` and no
+`snapshot_missing`. A protection must not depend on a flag the author sets about their own route, so the compiler now
+requires it (amendment A8, C§18.1): `DELETE` and `PATCH` need `conditional: 'match'`, `requiresSnapshot` and `overwrites`;
+`PUT` needs `conditional` (`'create'` with neither of the other two, or `'match'` with both); `POST` is always a write
+route; the codes are `conditional_missing`, `requires_snapshot_missing`, `overwrites_missing`, `conditional_binding` and
+`overwrites_unconditional`. A later, reviewed amendment may add a narrower non-destructive mutation kind; until then the
+strict rule stands, and the real manifests already comply. *Tests:* `test/unit/gateway/handles.test.ts` ("an
+unconditional replace and delete added to the real icloud-contacts declaration do not compile, so no handle can be built
+to send them"), `routes.test.ts` ("the compliant shape of each destructive method compiles, and nothing weaker does", and
+every missing or contradictory field per method), `manifest-compile.test.ts` (every `DELETE`, `PATCH` and `PUT` of the real
+declarations has its protections) and `canary.test.ts`.
+
 **SEC-109. Manifest scan (P4c).** No registered manifest declares a route reaching sending, permanent deletion,
 mailbox settings, rules or filters, forwarding, delegation, send-as, calendar ACLs or settings, or subscriptions (the
 path list in D§6.2). *Test:* `unit/connectors/manifest-scan.test.ts`.
+
+*Status after D4c-0.* **Enforced and tested:** `test/unit/connectors/manifest-scan.test.ts` ("SEC-109") runs the scan over
+all eight registered declarations and has teeth (each forbidden shape is flagged in a synthetic declaration). The
+Graph and Gmail declarations contain read routes only (`GET`), request no write scope, and declare no write route of any
+kind (no send, move, draft, delete or settings route); the DAV declarations contain only the routes today's code sends. The compiler
+adds structural limits: `PUT`, `PATCH` and `DELETE` are class `write` and so exist only on a writable binding, and an
+unknown field on a route is a compile problem. **Remains:** the scan is re-run over every declaration added later (the
+calendar REST connectors in P9, the write routes in P9).
 
 **SEC-110. Mail write bodies (P9).** Graph `PATCH /me/messages/{id}` may carry only `isRead`, `flag` and `categories`;
 Graph `move` only `destinationId` equal to `inbox`, `archive`, `deleteditems` or the id the core resolved in this call;
@@ -448,6 +711,10 @@ MIME the core composed in this call. *Test:* inspector fixtures per route.
 **SEC-111. Untrusted text is made in category code (P4c).** Every `UntrustedText` value is produced by category code
 through `untrusted(raw, maxChars)` from raw connector material; no connector DTO contains an untrusted-text object.
 *Test:* DTO schemas reject the shape; a scan rule in `src/connectors/**`.
+
+*Status after D4c-0.* **Not yet enforced.** `src/gateway/dto-common.ts` offers the raw-material primitives (`RawText`,
+`Bytes`), and no connector or DTO exists to hold an untrusted-text object, but the DTO-shape test and the scan rule in
+`src/connectors/**` are not built; both arrive with the first DTOs in D4c-mail.
 
 **SEC-112. Legacy link rows are never used (P4b for the behaviour and its test; P8 for the owner-page text).** The new
 code never reads `linked_accounts`: from the token vault of D4b-1 an account with only a legacy row reads as not linked

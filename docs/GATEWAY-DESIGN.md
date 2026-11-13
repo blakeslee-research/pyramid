@@ -12,7 +12,7 @@ Companion documents:
   vocabularies, the three code skeletons, the conformance kit and the config schemas. This document refers to its
   sections as "C§n".
 
-Sources: the owner's 40 binding decisions (1–25 before the design, 26–38 at sign-off, 39–40 answered during the build), reproduced with the owner's
+Sources: the owner's 42 binding decisions (1–25 before the design, 26–38 at sign-off, 39–42 answered during the build), reproduced with the owner's
 original request in Appendix A and cited throughout as "decision N", and the code at `f082ab8`. File references are
 `path:line` at that commit. Where a description of today's system and the code disagree, this document follows the
 code. **[unverified]** marks a claim that could not be checked against the code or official documentation; Appendix B
@@ -88,7 +88,7 @@ on a step until you have confirmed it. The per-step checks are in §13.7.
 | P0 | Run `pnpm test:boot` on the Mac before deploying; deploy D0; sign in with your passkey; confirm the owner page shows schema v3. |
 | P1–P2 | Deploy D1, then D2, and spot-check `account_info` after each. Nothing to configure. |
 | P3 | Confirm D2 is live and wait at least one day after D0. Run `pnpm test:rehearsal` and `pnpm test:boot` on the Mac; note the owner page schema line, the audit and backup counts and the exact UTC time. Deploy D3 as one full deployment (never split or gradual). Verify passkey sign-in **first**, then that the schema line reads version 4 with oldest compatible code version 3. Never roll back further than D2. Do not link a work account before D8: linking stays possible in the interface until then, but the phase that moves the token vault onto the new `links` table ignores the old table's rows. |
-| P4a–P4c | P4a is committed on its own but not deployed on its own: it ships with the first P4b deploy. Deploy D4b-1 ("edges"), then D4b-2 ("data path"), then D4c-mail, D4c-calendar, D4c-contacts. Before each, run `pnpm deploy:checked`, whose boot check runs under the production flags (D4b-1 is the first deploy to carry `disallow_importable_env`), and note the UTC time and the live version id it prints. After each, run L9 (sign-in, first), a mail search and open a message, a calendar listing, a contact search and a draft, and check the logs for new errors. After D4b-1 also confirm that the owner page's work-account area shows the interim linking text and lists no link. After D4b-2 also confirm that, after a mail search, the owner page's "iCloud sign-in health" line reads "last successful sign-in" followed by a time from just now (UTC), that marking a message read works and that the circuit-reset button works. Run L12 after D4c-contacts. Do not link work accounts until P8. |
+| P4a–P4c | P4a is committed on its own but not deployed on its own: it ships with the first P4b deploy. Deploy D4b-1 ("edges"), then D4b-2 ("data path"), then D4c-0 ("machinery"), D4c-mail, D4c-calendar, D4c-contacts (decision 41). D4c-0 changes nothing you can see: its route checker only logs; after it, search the logs as DEPLOY.md section 15 says, and again after about a day, because clean logs gate the first enforcing deploy. Before each, run `pnpm deploy:checked`, whose boot check runs under the production flags (D4b-1 is the first deploy to carry `disallow_importable_env`), and note the UTC time and the live version id it prints. After each, run L9 (sign-in, first), a mail search and open a message, a calendar listing, a contact search and a draft, and check the logs for new errors. After D4b-1 also confirm that the owner page's work-account area shows the interim linking text and lists no link. After D4b-2 also confirm that, after a mail search, the owner page's "iCloud sign-in health" line reads "last successful sign-in" followed by a time from just now (UTC), that marking a message read works and that the circuit-reset button works. Run L12 after D4c-contacts. Do not link work accounts until P8. |
 | P5 | Nothing: P5 does not deploy. |
 | P6 | Deploy D6. Claude sees the same tools with new selectors and one new tool; old ids answer `stale_id`. |
 | P7 | Deploy D7a and run its checks. Deploy D7b; **immediately afterwards reconnect Claude**: click "Connect Claude now" on the owner page, reconnect the connector from Claude, tick the tags it may see (or "Everything, including accounts added later"), approve with your passkey, and confirm that the owner page lists one tag-scoped authorization and no pre-tag one. Then deploy D7c; Claude keeps working. |
@@ -98,8 +98,9 @@ on a step until you have confirmed it. The per-step checks are in §13.7.
 
 ### 1.4 Effort
 
-Eleven phases (P0–P10), sixteen production deploys (P4 is three sub-phases with one deploy per category in P4c, and P7
-is three deploys), each its own commit. The first build run covers P0–P6, ten deploys (decision 38). Roughly 48k
+Eleven phases (P0–P10), seventeen production deploys (P4 is three sub-phases; P4c is four deploys, a machinery deploy
+and then one per category, decision 41; and P7 is three deploys), each its own commit, plus the standalone response-mode
+follow-up (§18). The first build run covers P0–P6, eleven deploys (decision 38). Roughly 48k
 changed lines, of which P4 accounts for about 25k, mostly file moves. The largest phases
 are P4 (150+ files), P6 (about 30 files and 7k lines, including a rewrite of the 941-line e2e MCP test) and P9 (about
 25 files and 6k lines). Per-phase sizes are in §18.
@@ -520,7 +521,8 @@ one, is refused (`disabled{read_only}`) before any network or storage call. The 
 checker, inspectors and snapshot hooks), `secret`, and the connector kit module `gateway/kit.ts` (C§11) are not built
 in P4b: no connector or manifest exists before the mail category step (P4c), so nothing would use them. The contract
 module `gateway/contract.ts` ships in P4b with the primitive types and the account-descriptor, IMAP-session and cache
-types only.
+types only. D4c-0 (the first P4c deploy) then builds the rest of the contract, the checker, the handles and the first
+manifests, as §6.11 describes.
 
 Read-only is enforced inside the client, not by the handle's method list alone. Today "writable" only means "the
 mailbox was opened with SELECT" (`src/protocols/imap/client.ts:686-688`), and `append()` checks only that the client is
@@ -597,7 +599,8 @@ compose registry, which comes with the mail category (P4c, `ctx.compose`); in P4
 recipient set (the envelope equals the gate's list exactly and is rejected before connecting). Credentials are still
 derived from today's `Config`: its typed model has one username per binding, while iCloud logs in with different
 usernames for IMAP, SMTP and DAV, so the model needs per-protocol usernames before the iCloud mail connector reads from
-it (P4c).
+it (P4c). D4c-0 added the optional `smtpUsername` to a mail binding and made the iCloud mail session read its logins
+from the binding; DAV Basic authentication still comes from `Config` (`DAV_USERNAME`) until P8.
 
 ### 6.7 Output re-validation
 
@@ -686,6 +689,137 @@ A later `ConnectorHost extends WorkerEntrypoint`, deployed as a separate Worker 
 session handle too, which is chatty but correct); the gateway keeps a local manifest stub with the settings schema.
 Nothing in the contract passes functions to a connector except handle methods.
 
+### 6.11 What ships in D4c-0: the checker in observe mode, and the routes as declared
+
+D4c-0 ("machinery", decision 41) is the first of four P4c deploys. It ships everything of the connector contract that
+needs no category, and it puts the route-spec checker on the live traffic in **observe mode**. It changes no behaviour
+an agent or the owner can see, adds no schema change and no Durable Object method, and stores nothing new. The
+category deploys that follow each switch the checker from observing to enforcing for their category, after the logs
+of the previous deploy have been read (decision 41).
+
+**What it contains.** The connector declaration types, the rest of C§4 and C§5, `gateway/kit.ts` and
+`gateway/dto-common.ts` (C§18 lists the amendments and what is built); the route-spec checker (`gateway/routes.ts`,
+`gateway/hosts.ts`: compile once per isolate, bind per binding, check per request); the manifests of the eight
+connectors of today's providers and the registry (`gateway/registry.ts`, `src/connectors/*/manifest.ts`, declarations
+only); the connector handles and the inspector framework (`gateway/handles.ts`, `gateway/inspect.ts`), tested against a
+fake connector that attempts every refusal (`test/unit/gateway/canary.test.ts`, SEC-78) but **not on the live path**;
+the token vault's non-throwing raw request (`LinkedApi.request`); the observe-mode decorator (`gateway/checked-egress.ts`,
+wired in `createServices`); the per-protocol logins of the iCloud mail binding (`smtpUsername`; the mail session reads its
+logins from the binding, with an interim fallback to today's derivation that D4c-mail removes); and the scan rules of
+GATEWAY-SECURITY.md (tool registration only from the pinned tool files, no direct network under `src/gateway/`, the real
+manifest files scanned by the connector rules with the set of connector directories pinned to the registry).
+
+**Exit criteria.** `pnpm typecheck`; the unit and security suites with exactly the two expected failures, the
+placeholder checks of `test/security/config.test.ts`; `pnpm test:e2e` (53 of 53); the 35-scenario equivalence golden
+unchanged, with its renames list unchanged (so every upstream call, storage call and tool result of the recorded
+scenarios is identical with the decorator on the path); `test/e2e` and `test/fixtures` untouched; the pinned list of
+connector-safe protocol modules unchanged; the fake-connector canary shows that every refusal reaches no egress; the
+boot check under the production flags (`pnpm test:boot`, inside `pnpm deploy:checked`). The owner's checklist is
+DEPLOY.md section 15.
+
+**Observe mode.**
+
+- *What is observed.* Every DAV request (CalDAV and CardDAV) and every linked-mail API request (Graph and Gmail) that a
+  service built by `createServices` sends is also checked against the real manifest of its connector. The connector and
+  endpoint come from the call's own closed argument, never from the URL: `davFetch` service `caldav` is
+  `icloud-calendar`, endpoint `caldav`; `carddav` is `icloud-contacts`, endpoint `carddav`; `linkedFetch` target `graph`
+  is `graph-mail`, endpoint `graph`; `gmail` is `gmail-mail`, endpoint `gmail`. In D4c-0 every DAV request is the
+  `icloud` account's, because the egress pin admits only iCloud hosts.
+- *The request is always sent unchanged.* The wrapper calls the egress with the original arguments, synchronously, and
+  returns the same promise (or rethrows the same error); the check runs after the call has been handed over, adds no
+  `await`, and never throws, so the recorded call order cannot change. Headers are lowercased for the check only.
+- *Excluded on purpose.* IMAP and SMTP (`openTcp`) pass through unchecked. The token-endpoint calls (`m365-token`,
+  `google-token`) and the linking flow's two identity reads (`/v1.0/me?$select=mail,userPrincipalName` and
+  `/gmail/v1/users/me/profile`, matched byte for byte) are core OAuth traffic, not connector routes. Any other `/me`
+  path is still checked.
+- *What it predicts.* A mismatch is one of the observation codes: `route_unmatched` (no route of the endpoint with the
+  request's method accepts it; enforcing would refuse it), `host_unmatched` (the request host fails the endpoint's host
+  check), `final_host_unmatched` (the URL a DAV response finally came from has a host the endpoint does not declare; the URL is
+  read as the enforcing handle reads it: https, port 443 or none, so an explicit `:443` is not a finding, no userinfo,
+  then the parsed hostname),
+  `url_differs` (a route accepts, but the string the enforcing handle would send is not byte-identical to the string
+  sent today), `limit_differs` (routes accept, but none declares the response limit this call passes), and
+  `write_ambiguous` (a write is accepted by more than one route); and four about the observer itself,
+  `connector_unknown`, `checker_unavailable`, `checker_error`, `observe_capped`. It does **not** predict handle-level
+  refusals (snapshot binding, inspectors, forced query values), which arrive with D4c-calendar and D4c-contacts, nor
+  the order of request headers, a response's size after re-encoding, concurrency or the call's deadline.
+- *The log line.* One `warn` line with event `upstream` per observation, through the allowlisted logger, with only
+  closed fields: `reason` (the observation code), `connector` (the connector id), `upstream` (the endpoint name),
+  `method` (a known HTTP method only), `route` (a declared route name only), `code` (a rule or problem code from the
+  checker's closed lists only), `count` (`write_ambiguous` only) and `decision` (`observe_capped` only: the capped rule
+  code). The logger writes the fields in its own fixed order, so a capped line reads
+  `{"level":"warn","event":"upstream","code":"route_unmatched","upstream":"caldav","decision":"path_double_encoding","reason":"observe_capped","connector":"icloud-calendar"}`.
+  `connector_unknown`, and a `checker_error` raised before the connector is known, carry no `connector` field. A URL,
+  path, query, host, header value, body, id or correlation id never appears. The owner's table of codes and what to do about each is in DEPLOY.md section 15.
+- *Bounds.* Each declaration is compiled (and bound) at most once per isolate, on first use; a declaration that fails
+  gives one `checker_unavailable` line and then stays silent. At most ten lines per isolate for each (connector,
+  observation, rule code); the eleventh is one `observe_capped` line (its `code` is the observation, its `decision` the
+  capped rule code), then nothing more for that combination, so a frequent rule cannot use up the lines of a rarer
+  one. Every part of the key is from a closed list (an unknown rule string collapses to one fixed code), so the number
+  of lines one isolate can write is bounded: at most ten lines, then one capped line, for each combination. The measured cost is about half a millisecond per decorated call in the test pool; the
+  review of this deploy also measured 18 to 26 ms and one transient copy for an 8 MiB PUT body, 1 to 3 ms to compile a
+  connector's declaration on an isolate's first request, and a bundle that grew from 3,794.76 to 3,893.89 KiB (gzip
+  801.57 to 823.49 KiB). The decorator marks every DAV promise as handled.
+- *What observe mode cannot show.* Clean logs show that the declared route lists match today's traffic, and nothing
+  about the checks of the enforcing layer (snapshot, backup, inspector, write call), which are tested in the calendar
+  and contacts deploys. DAV discovery is cached for 24 hours (`CACHE_TTL_SEC` in `src/protocols/dav/discovery.ts`), so
+  the principal, home-set and partition-redirect routes run about once a day, which is why the owner repeats the log
+  check after a day; the etag-after-write routes (`event-etag`, `card-etag`) run only when the server leaves the ETag out
+  of its reply. The production-flags boot check loads the new modules but never builds services, so the wrap and the
+  lazy compile first run under production flags in the deployed Worker, and a failure there would surface only as
+  `checker_unavailable` lines; no e2e test asserts that no observation line appears (the unit-pool replay does). The
+  rollback rehearsal still pairs the D2 tree with the current one.
+- *What it gates.* The egress pin keeps enforcing throughout, so observe mode weakens nothing. A day of clean logs is
+  the gate for switching the checker to enforcing, one category per deploy: Graph and Gmail in D4c-mail, CalDAV in
+  D4c-calendar, CardDAV in D4c-contacts. **Linked mail is paused and nothing is linked on the live deployment**, so
+  the logs can say nothing about Graph and Gmail; those routes are covered by the replay of every recorded request
+  (`test/unit/gateway/route-corpus.test.ts`: the 81 requests of the recorded scenarios, 20 of the 35 of which make HTTP
+  calls, each accepted with a byte-identical target and an equal response limit, a write by exactly one route, plus about
+  1,600 negative variants, all refused) and by the e2e and linked fakes.
+
+**Live-shape findings: open before enforcing.** Replaying today's traffic through the checker gives zero observations,
+but today's code can send things that the checker, which normalizes nothing, would refuse. Each is logged in observe
+mode if it occurs, and each needs a decision before the connector it concerns is enforced:
+
+| # | What today's code can send | Observation | Decision owed |
+|---|---|---|---|
+| R1 | A Graph id containing `/`, which `encodeURIComponent` writes as `%2F` (the egress accepts it) | `graph-mail` `route_unmatched`, `code` `path_encoded_separator`, no route named | whether an id capture may hold `%2F` (D4c-mail). DAV can never send it: its own address rules refuse `%2F` |
+| R2 | In server-supplied DAV addresses sent back verbatim: escaped unreserved characters (`%7E`, `%2D`, `%41`), or an escape that is not valid UTF-8 (`caf%E9.ics`) | `route_unmatched`, `code` `path_noncanonical_escape` or `path_percent_invalid`, `route` the attempted route (`event-get` for a GET) | normalize such an address when it is read, or allow it in the checker (D4c-calendar, D4c-contacts). **Can appear on the live deployment** |
+| R3 | In a Graph paging link, `;` or a second `?`; or a child-folder link spelled `mailFolders('id')/childFolders`, which no route matches | `route_unmatched`, `code` `query_char`, `query_second_question` or `path_unmatched` | only the folder listings reuse the raw paging link; whether Graph uses the second spelling could not be confirmed from the code or the fixtures (D4c-mail). Cannot appear live: nothing is linked |
+| R4 | `%25` in a DAV path (an address containing a literal percent sign) | `route_unmatched`, `code` `path_double_encoding`, route `event-get` or `event-delete` | whether to allow `%25` (D4c-calendar, D4c-contacts). **Can appear live** |
+| R5 | A non-ASCII (Latin-1) server ETag echoed back in `If-Match` | `route_unmatched`, `code` `header_value_non_ascii`, route `event-put` | rare; whether to allow it (D4c-calendar). **Can appear live** |
+
+A sixth candidate was settled as no finding: the checker refuses a pathname over 2,048 characters (`path_too_long`),
+and today's DAV code cannot send one, because `DavClient.checkUrl` passes every request URL through `splitAbsoluteHref`
+(`src/protocols/dav/href.ts`), which refuses an address over 2,048 characters; `constants-tied.test.ts` pins that the
+checker's cap is at least today's.
+
+**The routes as declared.** Each route list is an exact inventory of the requests today's code sends, with each route's
+response limit equal to the value today's code enforces for that request. Hosts equal the egress pins
+(`test/unit/connectors/manifest-hosts.test.ts` asserts it, and that every pinned host is reachable from some manifest);
+the egress constants stay the outer pin, and removing them waits for P8, when configured hosts need per-binding pins.
+
+| Connector | Endpoint and hosts | Routes (method, class) |
+|---|---|---|
+| `icloud-calendar` (preset of `caldav`) | `caldav`, auth `basic`; entry host `caldav.icloud.com`, and the server-assigned partitions `p<1-3 digits>-caldav.icloud.com` | `principal`, `home-set`, `home-list` (PROPFIND, read); `calendar-probe` (PROPFIND, read, `owner`); `events-query` (REPORT, read, `owner`); `event-get` (GET, read, the snapshot route, `item` and `owner`); `event-etag` (PROPFIND, read); `event-create` (PUT, write, `conditional: 'create'`, inspector `ics-participants`); `event-put` (PUT, write, snapshot-bound, overwrites, `conditional: 'match'`, inspector); `event-delete` (DELETE, write, snapshot-bound, overwrites, `conditional: 'match'`) |
+| `icloud-contacts` (preset of `carddav`) | `carddav`, auth `basic`; `contacts.icloud.com` and `p<1-3 digits>-contacts.icloud.com` | `principal`, `home-set`, `home-list` (PROPFIND, read); `book-list` (PROPFIND, read, `owner`); `multiget` (REPORT, read, `owner`); `card-get` (GET, read, snapshot route, parser `vcard-contact`); `card-etag` (PROPFIND, read); `card-create` (PUT, write, `conditional: 'create'`); `card-put` (PUT, write, snapshot-bound, overwrites, `conditional: 'match'`, inspector `vcard-contact`); `card-delete` (DELETE, write, snapshot-bound, overwrites, `conditional: 'match'`) |
+| `graph-mail` | `graph`, auth `bearer`; `graph.microsoft.com`; every path under `/v1.0/me/`; read only | `folders`, `folder-children`, `well-known`, `folder-get`, `messages-list`, `message-meta`, `message-raw` (`/$value`), `attachments` (all GET, read) |
+| `gmail-mail` | `gmail`, auth `bearer`; `gmail.googleapis.com`; every path under `/gmail/v1/users/me/`; read only | `labels`, `label`, `messages-list`, `message`, `message-raw` (all GET, read) |
+| `icloud-mail` | IMAP `imap.mail.me.com` (993); SMTP `smtp.mail.me.com`, port 587 | no HTTP routes |
+| `imap` | IMAP and SMTP hosts from the `imapHost` and `smtpHost` settings; SMTP ports 465 or 587 by `smtpPort` | no HTTP routes |
+| `caldav`, `carddav` (generic) | the host of the `root` setting, plus the `extraHosts` setting | the same route lists as the iCloud presets, which are iCloud-shaped (`/<dsid>/principal/`, `/<dsid>/calendars/…`, `/<dsid>/carddavhome/…`) until the generic connectors ship |
+
+Differences from the planned lists. Added: a separate home-set discovery route (`home-set`), a CardDAV etag route
+(`card-etag`), a Graph folder-get route (`folder-get`), and a Gmail raw-message route (`message-raw`, which has a larger
+response limit). Not declared, because no code sends them today: the CalDAV sync-collection REPORT and sync-token
+PROPFIND, and a Gmail attachment endpoint (attachments come from the raw message). Response limits: DAV 8 MiB on every
+route; Graph and Gmail JSON 2 MiB; the Graph raw message 4 MiB; the Gmail raw and full forms 6 MiB. DAV request bodies:
+4 KiB for discovery and queries, 64 KiB for the multiget, and a **new** cap of 8 MiB on the `PUT` bodies, where today's
+code has none. Logins per minute: 20 (today's). Query keys are compared decoded. A query spec can force only the
+calendar `sendUpdates` key, so a constant provider query value is an allowed key, not a pinned value. The settings
+schemas are restated inline in each manifest (the connector rules forbid a connector importing the config module), and
+`registry.test.ts` pins their equivalence with the provisional table in `src/config/connectors.ts`.
+
 ## 7. Accounts, tags and the typed config file
 
 ### 7.1 Schema
@@ -730,7 +864,8 @@ export interface Binding<C extends CategoryId> {
   connector: ConnectorIdOf<C>;                              // typed from CONNECTORS
   ops?: { read?: boolean; write?: boolean; send?: boolean };   // default: read only
   tags?: readonly Tag[];                                    // 1..8; REPLACES the account's tags for this service
-  auth?: { username?: string; secret?: SecretName };        // password accounts only: per-service login
+  auth?: { username?: string; smtpUsername?: string; secret?: SecretName };   // password accounts only: per-service login;
+                                                            // smtpUsername only on a connector that sends (D4c-0), default `username`
   settings?: SettingsOf<ConnectorIdOf<C>>;
 }
 export type SecretName = string;                            // /^[A-Z][A-Z0-9_]{2,63}$/, see §7.4
@@ -743,7 +878,10 @@ the (account, category) binding. An account can therefore be visible to a grant 
 
 **Per-service credentials.** iCloud already uses different usernames for IMAP and DAV (`IMAP_USERNAME` and
 `DAV_USERNAME`), and Fastmail issues app passwords per protocol. A password account's binding may override the
-username and the secret for that service. The OAuth link is per account and shared by its bindings (§8.6).
+username and the secret for that service. The OAuth link is per account and shared by its bindings (§8.6). iCloud mail
+logs in with a third name for SMTP (`MAIL_ADDRESS`, while IMAP uses `IMAP_USERNAME`, else `MAIL_ADDRESS`), so a mail
+binding that sends may also carry `smtpUsername` (built in D4c-0; absent means `username`). Synthesis sets both on the
+live mail binding, and since D4c-0 the iCloud mail session reads its logins from that binding (§18, owed items).
 
 **Global settings** that belong to the deployment stay wrangler vars or secrets: `PUBLIC_HOSTNAME` (also the passkey
 rpID), `OAUTH_*`, `IP_ALLOWLIST_*`, `OWNER_TIMEZONE`, `BRIDGE_DISABLED` (read before the config, `src/app.ts:67`), and
@@ -1858,9 +1996,10 @@ first writes links. Health in P3 records only authentication outcomes (last succ
 the accounts listing needs it.
 
 **Methods that ship later.** A Durable Object method's signature cannot change once shipped, and two points of the
-cursor and grant-view semantics are not settled: whether taking a cursor consumes it (the plan leans to
-non-consuming, so a retried call still works), and how many grant views are kept per authorization and when they
-expire. So these methods are not part of D3, and each ships one deploy before its first caller (SEC-105):
+cursor and grant-view semantics were not settled when D3 shipped. Taking a cursor does not consume it, so a retried
+call still works and a cursor is reusable until it expires (decision 42, 2026-11-12); how many grant views are kept per
+authorization and when they expire is still open. So these methods are not part of D3, and each ships one deploy before
+its first caller (SEC-105):
 
 | Methods | Ships with | First caller |
 |---|---|---|
@@ -1993,9 +2132,10 @@ or fixed key and are unaffected.
 | D4b-1 "edges" | P4b | the P4a move; `disallow_importable_env` (§6.9, the first deploy to carry it); the secrets broker, with every secret read routed through it and the scan rules R1–R3; the token vault on the `links` table (keyed by account, account-bound associated data, legacy rows never read) with the link flow answering an interim refusal; the owner page's link status (unlink only) and a per-account health line; the connector-tree scan rules (SEC-75). It must not change how mail, calendar or contacts are fetched. Needs no schema change and no new DO method | schema unchanged (v4); every per-account call uses a method D3 shipped; **one-step rollback target: the D3 deployment**, functionally identical to P4a, which ignores the `links` rows and the health rows | the boot check passed under `disallow_importable_env` (`pnpm test:boot`, inside `pnpm deploy:checked`); a mail search and opening a message, a calendar listing, a contact search, a draft and a send to self if the allowlist permits it, all as before; the owner page's "Linked work accounts" area shows the interim linking text and lists no link; no new `internal_error`, `state_method_missing`, `state_unavailable`, `circuit`, `read_session` or `lease_failed` entries in the logs |
 | D4b-2 "data path" | P4b | IMAP and SMTP sessions keyed per account (`gateway/sessions/{imap,smtp}.ts`, `gateway/send.ts`; `mail/session.ts` a thin wrapper), with the typed session handle (§6.4: the mail service never holds the raw client) and read-session enforcement at the IMAP client's write chokepoint and on `select`; a write session or a send for a non-writable account refused before any network or storage call; the DAV circuit port (type in `protocols/dav/client.ts`, built by `davCircuitPort`); the contact index on the per-account methods (`cardIndex2Get`, `cardIndex2Apply`); the rule for a storage method missing on older code (§6.4: gating calls rethrow, two approved exceptions log); the old credentials module deleted (the P4b R1–R3 assertion goes live over all of `src/`); first callers of the P3 circuit and health methods and of the contact-index methods. Still no schema change and no new DO method | D4b-1 and D3 run against what D4b-2 stores: its only new stored effect is `icloud` health rows in `circuits`, which they ignore; for `icloud` the per-account methods run the same SQL and the same keys as today's (the equivalence golden, §17.1), so **one-step rollback to D4b-1** keeps the flag, broker and vault in place | passkey sign-in works; the schema line is unchanged (v4); after a mail search and a calendar or contacts read, the owner page's health line shows a last successful sign-in time (proof the per-account methods are live); `account_info` is unchanged; a mail search and opening a message; marking a message read and unread; saving and deleting a draft; a calendar listing; a contact search; the logs have no `state_method_missing`, `read_session`, `policy_unavailable` or `bridge-state:` entries; **one-step rollback to D4b-1** if any check fails (safe: the only new stored effect is the health rows the earlier code ignores; after a rollback the owner page's health line stops updating until you roll forward again, because D4b-1 records only the breaker) |
 | DR "response mode" (standalone, between D4b-2 and D4c-mail) | follow-up after P4b | one option in `src/mcp/handler.ts`: the MCP handler's response mode goes from forced JSON to the library's automatic mode, which removes the library's warning line on every request; replies are byte-identical (the differential test `test/unit/mcp/response-mode.test.ts`), and a source-scan rule keeps server-initiated MCP messages out of `src/`; no schema, storage, config or secret change | nothing stored changes; D4b-2 runs the same data | the connector lists tools and calls a read tool and a write tool; an invalid call returns its error; the warning line is absent from new log entries; **one-step rollback to D4b-2** if any check fails (safe: nothing stored changes) |
-| D4c-mail | P4c | mail becomes category + connectors behind today's tools; v2 id decoder added (not yet emitted) | rows shared through the alias | a mail search and a draft from Claude |
-| D4c-calendar | P4c | calendar becomes category + connectors behind today's tools | rows shared through the alias | a calendar listing from Claude |
-| D4c-contacts | P4c | contacts becomes category + connectors behind today's tools; contacts provenance **writer**: create writes `X-PYRAMID-CREATED:1` (§10.3); the cursor methods `cursorPut`, `cursorTake` (no callers) | rows shared through the alias; D4c-calendar recognizes both markers (since D0); nothing calls the cursor methods yet | L12 |
+| D4c-0 "machinery" | P4c | the connector contract types, `gateway/kit.ts`, `gateway/dto-common.ts`; the route-spec checker (`gateway/routes.ts`, `gateway/hosts.ts`); the declarations of the eight connectors of today's providers and the registry; the connector handles, the inspector framework (empty registry) and the fake-connector canary, built and tested but not on the live path; the token vault's raw request; **the checker in observe mode** on every live DAV and linked-mail API request (§6.11): a mismatch is one structured `upstream` log line and the request is sent unchanged; the iCloud mail logins read from the binding (`smtpUsername`; interim fallback to today's derivation); the scan rules for tool registration, the gateway's network use and the real manifests (SEC-75, SEC-78). No schema change and no new Durable Object method | nothing stored changes and nothing new is stored; stateless code on D4b-2's data, whose equivalence golden is unchanged, so **one-step rollback to the response-mode deploy (DR)** | passkey sign-in; `account_info` identical to before; a mail search and opening a message (the IMAP login now comes from the binding); marking a message read and unread; saving and deleting a draft; a calendar listing, opening an event, creating and deleting a test event; a contact search, get, create and delete of a test contact; **the logs have no observation line** (`"event":"upstream"` with `"reason":"route_unmatched"`, `host_unmatched`, `final_host_unmatched`, `url_differs`, `limit_differs`, `write_ambiguous`, `connector_unknown`, `checker_unavailable`, `checker_error` or `observe_capped`; DEPLOY.md section 15 says what each means) and none of `upstream_auth_failed`, `circuit`, `state_method_missing`, `policy_unavailable`; **repeat the log check after about a day of normal use: it is the gate for the enforcing deploys** |
+| D4c-mail | P4c | mail becomes category + connectors behind today's tools; the checker **enforcing** for the linked-mail endpoints (Graph, Gmail) once D4c-0's logs are clean and the live-shape findings R1 and R3 are decided (§6.11); v2 id decoder added (not yet emitted); the call-scoped IMAP session; the interim login fallback removed | rows shared through the alias | a mail search and a draft from Claude |
+| D4c-calendar | P4c | calendar becomes category + connectors behind today's tools; the checker **enforcing** for CalDAV, with snapshot recording, the backup mark, the `ics-participants` inspector and the `If-Match` comparison live; findings R2, R4 and R5 decided | rows shared through the alias | a calendar listing from Claude |
+| D4c-contacts | P4c | contacts becomes category + connectors behind today's tools; the checker **enforcing** for CardDAV with the `vcard-contact` inspector (findings R2, R4 and R5 decided for CardDAV as for CalDAV); contacts provenance **writer**: create writes `X-PYRAMID-CREATED:1` (§10.3); the cursor methods `cursorPut`, `cursorTake` (no callers; semantics: fan-out cursors are reusable until they expire, decision 42) | rows shared through the alias; D4c-calendar recognizes both markers (since D0); nothing calls the cursor methods yet | L12 |
 | D6 | P6 | new tool surface: v2 ids and `p2` cursors emitted (first callers of the cursor methods shipped in D4c-contacts); `accounts_list`; fan-out; old ids answer `stale_id`; the grant-view methods `grantViewGet`, `grantViewPut` (no callers) | D4c-contacts reads v2 ids; it ignores the cursors table | L1–L3 |
 | D7a | P7 | `/mcp` accepts v2 **with** full visibility enforcement, and still honours v1 as today; tag-bound challenge endpoint; first callers of the grant-view methods shipped in D6 (`grant_views` used); owner page shows grant versions | no v2 grant exists yet | Claude still works (v1); owner page labels the v1 grant |
 | D7b | P7 | consent issues v2 with the tag choice; v1 still honoured | D7a enforces v2 and honours v1 | **then reconnect Claude at once (§11.6)**; L4 |
@@ -2260,8 +2400,8 @@ category connector interface and replaces `fake-services.ts` in P6.
 
 ## 18. Phased implementation plan
 
-Eleven phases, P0–P10. P4 has three sub-phases and P4c deploys once per category; P7 deploys three times; P5 does not
-deploy. The first build run covers P0–P6 (D0 through D6); P7–P10 follow in a later run (decision 38).
+Eleven phases, P0–P10. P4 has three sub-phases and P4c deploys four times (a machinery deploy, then once per category);
+P7 deploys three times; P5 does not deploy. The first build run covers P0–P6 (D0 through D6); P7–P10 follow in a later run (decision 38).
 
 **How each deploy step is delivered (decisions 36, 37).** Every deploy step in §13.7 is one git commit on branch
 `nucleic/jolly-breezy-newt-fnki`, tested with `pnpm typecheck && pnpm test && pnpm test:e2e` (§17.1), and handed to
@@ -2282,7 +2422,7 @@ each requirement with; a requirement counts as met only when its test passes in 
 | P3 | schema v4 (all five tables, two nullable columns); circuit, health, link (including `linkRotate`) and contact-index DO methods without callers; the cursor, grant-view and purge methods are deferred (§13.1) | `state/bridge-state.ts`, `core/state.ts`, `fake-state.ts`, a frozen copy of the D2 object under `test/fixtures/`, `test/e2e/rollback-rehearsal.sh` | 8 / ~1.8k | SEC-91 (migration tests at the v4 step, §13.3); `pnpm test:rehearsal` D2 → D3 → D2 → D3 (introduced here); baseline after P2: 3,948 unit tests passing with the same 2 expected failures, 53 of 53 e2e | D2 | **high: the storage step** |
 | P4a | move protocol code; re-export shims | `protocols/*`, shims, scan paths | 21 moved (plus 21 shims), small diff | e2e files unchanged; committed on its own, **not deployed separately** (decision 39): it ships with D4b-1 | D3 (functionally identical to P4a) | low |
 | P4b | two deploys. **D4b-1 "edges"**: the P4a move, `disallow_importable_env` with the derived test configuration, the secrets broker and its scan rules, the token vault on `links` with the interim link flow, the owner-page health line, the connector-tree scan rules. **D4b-2 "data path"**: IMAP and SMTP sessions per account with the typed session handle and read-session enforcement (at the client's write chokepoint and on `select`), the DAV circuit port, the contact index on the per-account methods, the missing-storage-method rule (§6.4), removal of the old credentials module (decision 40); the owner's checks are in §13.7. Services facade and today's Egress shape kept; no schema change and no new DO method. Deferred to the mail category step (P4c) because nothing would use them before the first manifests and REST connectors exist: the route-spec checker, the HTTP handle with its inspector and snapshot hooks, host patterns and the manifest scan, `gateway/kit.ts`, moving the egress host constants into manifests, the fake-connector canary test, the send recipes other than SMTP, and passing the account into audit and backup | `gateway/{contract,account-state,accounts,send}.ts`, `gateway/sessions/*`, `gateway/oauth/*`, `core/egress.ts`, `core/secrets.ts`, `protocols/imap/client.ts`, scan rules, `test/tools/wrangler-test-config.ts` | ~30 / ~8k | SEC-75, 84 (IMAP and link-flow parts), 85 (the SMTP recipe's recipient test), 90, 93, 99 (P4b part: `disallow_importable_env` pinned in the real file, the derived test configuration, R1–R3, the boot check), 100, and the legacy-links test of SEC-112; the 35-scenario equivalence golden matches (§17.1); e2e files unchanged except helpers; the owner's `pnpm test:boot` on the Mac passes under the production flags before each deploy | D3 for D4b-1; D4b-1 for D4b-2 | medium |
-| P4c | D4c-mail, D4c-calendar, D4c-contacts: each category + connectors behind today's tools; their conformance kits; v2 id decoder; the contacts step writes `X-PYRAMID-CREATED:1` on create and ships the cursor methods (no callers) | `categories/*`, `connectors/{icloud-*,imap,caldav,carddav,graph-mail,gmail-mail}` | ~20 each / ~5k each, mostly moves | SEC-79, 86 (CalDAV), 96, 108, 111, 113 (writer); conformance passes; e2e files unchanged except helpers; L12. In D4c-mail, also what P4b deferred: SEC-76, 77 (manifest hosts and host patterns), 78 (the fake-connector canary), 98 and 109, with the route-spec checker, HTTP handle, `gateway/kit.ts` and the first manifests (the `graph-sendmail` and `gmail-send` recipes wait for P9); the account passed into audit and backup (SEC-96); per-protocol usernames in the typed config model; a per-call compose registry for the "bytes composed in this call" rule; calendar-category move of the gate-dependent parts of the iCal mapping | previous P4 step | medium: **volume** |
+| P4c | four deploys (decision 41). **D4c-0 "machinery"**: what P4b deferred that needs no category: the connector contract, `gateway/kit.ts`, `gateway/dto-common.ts`, the route-spec checker and host patterns, the manifests of the eight connectors of today's providers and the registry, the handles, the inspector framework and the fake-connector canary (built, not on the live path), per-protocol usernames with the iCloud logins read from the binding, the scan rules, and **the checker in observe mode** on the live traffic (§6.11); then **D4c-mail, D4c-calendar, D4c-contacts**: each category + connectors behind today's tools, the checker switched to enforcing for that category once the logs are clean; their conformance kits; v2 id decoder; the contacts step writes `X-PYRAMID-CREATED:1` on create and ships the cursor methods (no callers). The `graph-sendmail` and `gmail-send` recipes wait for P9 | D4c-0: `gateway/{contract,kit,dto-common,hosts,routes,registry,handles,inspect,checked-egress}.ts`, `connectors/*/manifest.ts`; then `categories/*`, `connectors/{icloud-*,imap,caldav,carddav,graph-mail,gmail-mail}` | D4c-0 as built: about 50 files / about 13k added lines, roughly two thirds of them tests (the plan said ~30 / ~4.5k); then ~20 each / ~5k each, mostly moves | D4c-0: SEC-75 (real manifests scanned), 76 and 77 (checker, manifest hosts and host patterns; the handle tested, the checker observing), 78 (the canary), 98, 109, 102 (end-to-end clause), and the tool-registration and network rules (GATEWAY-SECURITY.md); the logs clean after a day. Then SEC-79, 86 (CalDAV), 96 (the account passed into audit and backup, in D4c-mail), 108, 111, 113 (writer); conformance passes; e2e files unchanged except helpers; L12. D4c-mail also brings a per-call compose registry for the "bytes composed in this call" rule; D4c-calendar the move of the gate-dependent parts of the iCal mapping into the calendar category | D4c-0: the response-mode deploy (DR); then the previous P4 step | medium: **volume** |
 | P5 | authoring kit: guide, template, kit docs | `docs/CONNECTORS.md`, `connectors/_template` | 5 / ~0.8k | the template passes the kit | none (no deploy) | low |
 | P6 | **first visible value**: selectors, `accounts_list`, fan-out, v2 ids and cursors (first callers of the cursor methods that shipped in D4c-contacts), cross-account checks, container resolution, labels; ships the grant-view methods (no callers); old ids `stale_id`; registry and services deleted; e2e seam replaced | `gateway/{tools,resolve,fanout,ids,cursors}.ts`, `categories/*/tools.ts`, `mcp/*`, `test/e2e/*` | 30 / ~7k | SEC-80–82, 87–89, 96, 97, 107; L1–L3 | D4c-contacts (reads v2 ids) | medium |
 | P7 | grant scope (first callers of the grant-view methods): D7a accept-and-enforce v2 (v1 still honoured), D7b issue v2, then the owner's reconnect, D7c refuse v1; tag-bound challenge; grants view with versions; widening report | `auth/authorize.ts`, `auth/pages.ts`, `auth/owner.ts`, `mcp/handler.ts`, `gateway/accounts.ts` | 11 / ~1.3k | SEC-81 (completed), 92 (including the v1 cut-off), 103, 104, 106; L4 after D7b's reconnect; L11 after D7c; D7c deployed only once the owner page lists no v1 grant | D6, then D7a, then D7b | **high: auth boundary** |
@@ -2308,8 +2448,114 @@ before P3. P6 is the first phase with visible value.
   same status, headers and body bytes for everything this server serves, and a source-scan rule keeps
   server-initiated MCP messages out of `src/` (lifting it means revisiting the response mode). Its own deploy with
   a live check of the Claude connector; rollback is one step to D4b-2 and safe.
-- **Logins from the binding.** Reading the usernames and the secret name from the gateway binding instead of `Config`
-  waits for P4c, together with the username-model fix (§7.1, "Per-service credentials").
+- **Logins from the binding (done in D4c-0).** Reading the usernames and the secret name from the gateway binding
+  instead of `Config`, together with the username-model fix (§7.1, "Per-service credentials"): the mail binding gained
+  `smtpUsername`, and the iCloud mail session reads its logins, secret name, lease count and mailbox overrides from the
+  binding. The `Config`-derived fallback that remains is interim (see the owed items below).
+
+**Owed after D4c-0.** What D4c-0 deliberately left for later, by the deploy that owes it. Each item here also has a row
+in the table of C§18.3, which is organized by element rather than by deploy.
+
+- *D4c-mail.*
+  - Remove the interim login fallback: `icloudSessionAccount` falls back to the `Config`-derived descriptor when the
+    typed model has no icloud mail binding to read. In the mail deploy the session instances are built from bindings
+    only.
+  - Decide the connector concurrency ceiling. The contract's `limits.concurrency` is 1 to 4, but today's linked-mail
+    code runs up to 5 requests at once (`LIMITS.linkedConcurrency`), so the Graph and Gmail declarations (which say 4)
+    are below today's behaviour: either the ceiling is raised or the concurrency lowered, and that must be decided
+    before the checker enforces for them.
+  - Build the call-scoped IMAP session (one session per tool call, opened lazily) and the session and folder helpers
+    (`folders`, `resolveFolder`, role resolution) on the IMAP handle, where D4c-0 opens one session per `h.imap` call
+    and the helpers still live beside the handle.
+  - Decide the live-shape findings R1 and R3 (§6.11) before enforcing for Graph and Gmail.
+  - Everything of the mail category, the compose registry, the audit and backup account plumbing (SEC-96) and the
+    v2 id decoder, as §13.7 lists.
+  - **Settle the shared built-ins of connector code before the first connector code lands (this deploy).** A connector
+    module can reassign a built-in that core code shares and so subvert the handles. The connector rules do not flag
+    plain assignments (`TextDecoder = …`, `Object.freeze = x => x`, `Number.isInteger = () => true`,
+    `decodeURIComponent = …`, `JSON.stringify = …`, `URL = …`, `WeakMap = …`, `Error.prepareStackTrace = …`), because
+    connector rule C8 (`test/security/connector-rules.test.ts`) bans module-scope calls, not assignments. Through the real handles the review showed a swapped `TextDecoder`
+    making the inspector see a benign body while the DAV adapter sent a different one, a swapped `decodeURIComponent`
+    letting a DELETE of a different item pass the snapshot comparison, and a swapped `Number.isInteger` letting
+    fractional numbers reach a log line. **There is no exposure in D4c-0:** no connector code exists, and the
+    manifest-shape rule allows a manifest only imports and one declaration. Owed design work: a connector rule against
+    assignment, compound assignment, `delete` and property definition on anything not declared in the file (with alias
+    tracking), and core modules that capture the intrinsics they rely on at load time (or an intrinsic lock-down at the
+    Worker entry, minding the override-mistake hazard for libraries). Three smaller items belong with it: the string
+    well-formedness check on a request body calls `String.prototype.isWellFormed`, which a reassigned built-in could
+    subvert; `compileManifest` and `createConnectorHandles` read a declaration with plain property reads (the real
+    declarations are plain data, which a test checks, but the manifest-shape rule does not forbid getter syntax); and a
+    Proxy passed as a request, a headers object or a log-fields object still runs its traps once per read, which
+    JavaScript cannot detect (each value is read once and the value read is what is used).
+  - **Capture the checker's own intrinsics, and evaluate it first (with the item above).** Today connector modules are
+    evaluated before the checker captures anything: `src/gateway/checked-egress.ts` imports the registry (which imports
+    every manifest) before it imports the route checker, so in the bundle the manifests run before
+    `src/gateway/routes.ts`; and two functions the checker and handles rely on, `Reflect.apply` (in `routes.ts`) and
+    `Object.getOwnPropertyDescriptor` (in `routes.ts` and `handles.ts`), are looked up when called rather than captured
+    at load. No exposure in D4c-0. Owed: import the checker before the registry (or capture at the entry point) and
+    capture those functions.
+  - **Destructive `POST` routes, and method-override query keys (before any Graph or Gmail write route is declared).**
+    Under the current compile rules a `POST` route needs no snapshot or precondition, and a method-override query key
+    is not forbidden (the three override headers are). Provider operations that delete or move are `POST`s (permanent
+    delete, move, batch delete, trash). Owed: a rule for destructive `POST` routes (the reviewed non-destructive
+    mutation kind listed below belongs with it) and forbidding method-override query keys.
+  - Copy the other arguments of the IMAP facade. `append`'s message already reaches core code only as a genuine copy
+    (as request bodies do); the uid arrays, option objects and search criteria are still passed by reference.
+  - The mail-model amendments that today's recorded call sequences force (to be folded into the contracts document, C§6): unresolved
+    container references (`resolveContainer`, returning the local id, role and `fullName`, run inside the call's
+    session), `containerName` on the envelope and `fullName` on the container (the provider's own names), fetch modes
+    (`fetch(id, {maxBytes, envelope, oversize})`, because today's original-message load and attachment read skip the
+    summaries FETCH that `mail_get` issues), and `roleHints` on the container so that the protected-folder and trash
+    checks use the role together with the roles implied by `\Sent`, `\Drafts`, `\Trash` flags and standard names.
+    Without `roleHints` SEC-60 weakens for flagged or standard-named folders.
+  - Give the v2 id decoder's spec an optional `listing` schema (today's v1 pattern, which the tool input schemas
+    publish as the validator) beside a validating schema that accepts v1 and v2, and map `f2.icloud.…` in the `folder`
+    and `moveTo` strings; `p2` cursors give `invalid_input{cursor}` after a rollback.
+  - Keep today's single-key quota calls (`consumeQuota`, `countQuota`) for the `icloud` account, because the recording
+    pins them; `ctx.quota` becomes multi-scope in P6 or P8, when tag or account scopes can carry caps.
+  - A narrower non-destructive mutation kind (for example a flag change) is a later, reviewed contract amendment, to be
+    made only when a provider needs one. Until then every PUT, PATCH and DELETE route is bound as C§3 says (a
+    PATCH or DELETE needs `conditional: 'match'`, `requiresSnapshot` and `overwrites`).
+  - Note: the platform's URL parser percent-encodes `'` in a query (`$filter=subject eq 'x'` goes out with `%27`),
+    which is semantically identical; it was the only difference found across 120,000 accepted targets.
+- *D4c-calendar.* Snapshot recording on a snapshot route's response, the `ctx.backup` mark (including its inheritance on
+  a re-read), the participants inspector (`ics-participants`, SEC-86), and comparing the `If-Match` value with the
+  recorded snapshot's etag; the live-shape findings R2, R4 and R5.
+  - **That `If-Match` comparison must also refuse `*`.** Today `if-match: *` satisfies a `'match'` route (the checker
+    asks only for a non-empty `if-match`), so a replace or delete would be sent unconditionally.
+  - **Bind the snapshot to the principal and the host (with snapshot recording, here and in D4c-contacts).** Today the
+    `owner` capture holds only the last collection segment, and the comparison ignores the host. With a snapshot of
+    `{item: 'abc.vcf', owner: 'card'}` taken under `/111/`, a DELETE on another partition host with the path
+    `/999/carddavhome/card/abc.vcf` would be sent. The binding must cover the whole collection path including the
+    principal segment: `owner` captures it, the recorded snapshot holds the host and the full pathname, and both are
+    compared; consider binding the principal segment to the discovered principal.
+  - **Writes must not follow redirects, or every hop must be re-checked against the route.** On a DAV redirect the
+    egress layer replays the PUT or DELETE method and body to a path that is never re-checked; only the final host is.
+    The risk is the path, not only the host: a redirected write can land on a path no route would accept.
+  - Tie every inspector name in a real manifest to the inspector registry with a test; an unknown name compiles today
+    and fails closed at run time.
+  - The call-order change the recording pins: an optional pure connector method `containerOf(id)` and
+    `listCalendars({fresh: true, only})`, which issues exactly today's Depth-0 probe before the GET.
+- *D4c-contacts.* The `vcard-contact` inspector; the cursor methods; the live-shape findings for CardDAV; the snapshot
+  binding above for CardDAV.
+- *Before a transport carries caller headers beyond today's five DAV names, and before third-party manifests.* The
+  forbidden-header list is a denylist: a manifest may list headers such as `x-original-url`, `x-rewrite-url`,
+  `x-forwarded-port`, `true-client-ip`, `cf-access-client-secret`, `x-api-key`, `x-anchormailbox`, `schedule-reply`,
+  `destination`, `overwrite`, `range`, `origin`, `via`, `max-forwards` and `cache-control`. Owed: a per-auth-kind
+  allowlist. Also owed before third-party manifests: a per-declaration weight cap or a per-check step budget, because
+  within the caps a hostile pattern costs about 0.8 s per 2,048-character match and the observe decorator tries every
+  same-method route (the real manifests cost about 16,000 steps).
+- *Generic and provider phases (P8, P9).* A path prefix for generic DAV roots: the checker ignores the path of a host
+  setting's URL and every route is rooted at `/`, so a server whose DAV root is under a path (such as
+  `https://host/remote.php/dav/`) would see its requests refused by the route patterns; either a path-prefix
+  declaration is added or `root` is restricted to a bare origin. The config loader should also refuse control
+  characters in a URL setting (`checkOwnerUrl` lets them through in the path; bind refuses them now). The Google and Graph
+  calendar connectors have no declaration yet (P9); when the first is declared, a forced query key must be compared in the
+same alias form as allowed keys (lowercased, underscores and hyphens removed), or required to have a core key's alias
+form, because today a manifest could force one spelling and allow another spelling of the same key and both values
+would be sent. The `secret` handle and a transport for
+  `custom` endpoints (the owner's decision 6 exception) are not built.
+- *P8.* Removing the egress host constants: they stay as the outer pin until configured hosts need per-binding pins.
 
 The P4 sub-phases together touch 150+ files and about 25k lines, mostly moves; the split exists so that no single
 deploy carries that volume.
@@ -2349,7 +2595,7 @@ to implement some kind of service tagging too, so, for example, a user can tag a
 'school', etc.; the agent would see a single set of mail tools that apply to all connected mailboxes."
 
 The owner made these decisions in answer to explicit questions: 1–25 before the design was written, 26–38 at
-sign-off on 2026-11-11, when the owner approved the design, and 39–40 during the build of P4. They are binding: the design may not silently deviate from
+sign-off on 2026-11-11, when the owner approved the design, and 39–42 during the build of P4 (39–40 for P4a and P4b, 41–42 for P4c). They are binding: the design may not silently deviate from
 them, and a genuine conflict is put to the owner before the design changes. All three documents cite them as
 "decision N".
 
@@ -2447,10 +2693,21 @@ Answered during the build of P4, 2026-11-12:
     session handle and read-session enforcement, the DAV circuit port, the contact index on the per-account methods,
     and removal of the old credentials module.
 
+Answered during the build of P4c, 2026-11-12:
+
+41. Phase P4c ships as FOUR deploys, not three. First "machinery" (D4c-0): the connector contract, the route-spec
+    checker, the manifests and the registry, the handles and the inspector framework, with the checker in OBSERVE mode
+    on the live traffic (a mismatch is logged and the request is sent unchanged). Then D4c-mail, D4c-calendar and
+    D4c-contacts, each switching the checker to enforcing for its category, after the logs of the deploy before it have
+    been read and are clean.
+42. Fan-out cursors are reusable until they expire: taking a cursor does not consume it, so a retried call works. A
+    cursor lives at most one hour and is bound to the authorization (grant), the tool and the query; a mismatch is
+    refused. (The cursor methods ship in D4c-contacts with no callers.)
+
 Where each is carried out: 1 (§6, §6.10); 2 (§9.1, §9.6, §9.8); 3 (§9.2, §9.4, §8, §11); 4 (§5, §16.2); 5 (§6.2–§6.9);
 6 (§6.6); 7 (§6.7, §9.9, C§6–C§9); 8 (§7); 9 (§8); 10 (§11); 11 (§9.1); 12 (§11.1, §11.6, §13.5, §13.8); 13 (§13.7);
 14 (§8.5, §12.4); 15 (§9.8); 16 (§7.2, §10, §12.4); 17 (§15, C§14); 18 (GATEWAY-SECURITY.md §6); 19 (§16); 20 (§17.1,
-§18); 21 (§11.2, §11.3); 22 (§8.2); 23 (§7.1); 24 (§8.6, §13.5); 25 (§9.4); 26–38 (§19); 39–40 (§1.3, §13.7, §18).
+§18); 21 (§11.2, §11.3); 22 (§8.2); 23 (§7.1); 24 (§8.6, §13.5); 25 (§9.4); 26–38 (§19); 39–40 (§1.3, §13.7, §18); 41 (§1.3, §6.11, §13.7, §18); 42 (§13.1, §13.7).
 
 ## Appendix B. Unverified claims
 
@@ -2475,9 +2732,8 @@ Where each is carried out: 1 (§6, §6.10); 2 (§9.1, §9.6, §9.8); 3 (§9.2, �
 - The open GitHub issues anthropics/claude-agent-sdk-typescript#525 and anthropics/claude-code#88483, cited as
   reports that Claude clients do not pick up `list_changed` notifications or changed tool schemas (§9.2); the design
   does not depend on them, because validated strings keep `tools/list` stable either way.
-- Whether the cursor methods consume a cursor when it is taken (planned: non-consuming, so a retried call works), and
-  how many grant views are kept per authorization and when they expire; both are settled before the methods ship
-  (§13.1).
+- How many grant views are kept per authorization and when they expire; settled before the methods ship (§13.1). (That
+  the cursor methods do not consume a cursor when it is taken was settled by decision 42.)
 - Whether any bundled dependency reads `process.env` at runtime; the owner's `pnpm test:boot` on the Mac confirms that
   the Worker boots under the production flags (from D4b-1, `disallow_importable_env` included); the unit and e2e suites
   cannot, because they run under a derived configuration without that flag (§6.9). No automated test exercises the

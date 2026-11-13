@@ -31,14 +31,14 @@ describe('createLogger', () => {
     const c = capture();
     const fields = {
       cid: 'c', route: '/r', method: 'GET', status: 1, durMs: 2, tool: 't', code: 'x', upstream: 'imap', attempt: 3, count: 4, decision: 'd',
-      reason: 'r', family: 'mail.read', adjust: 'a', errName: 'E',
+      reason: 'r', family: 'mail.read', adjust: 'a', errName: 'E', connector: 'icloud-calendar',
       // not allowlisted:
       password: TEST_PASSWORD, token: TEST_PASSWORD, authorization: `Basic ${TEST_PASSWORD}`, email: 'owner@icloud.com', subject: 'Secret',
       url: 'https://x/?token=1', headers: { a: 1 }, body: 'b', message: TEST_PASSWORD, stack: 'at x', cause: TEST_PASSWORD, level: 'fatal', event: 'x',
     };
     c.log.info('tool_call', fields as unknown as LogFields);
     const rec = c.recs()[0]!;
-    expect(Object.keys(rec).sort()).toEqual(['adjust', 'attempt', 'cid', 'code', 'count', 'decision', 'durMs', 'errName', 'event', 'family',
+    expect(Object.keys(rec).sort()).toEqual(['adjust', 'attempt', 'cid', 'code', 'connector', 'count', 'decision', 'durMs', 'errName', 'event', 'family',
       'level', 'method', 'reason', 'route', 'status', 'tool', 'upstream'].sort());
     expect(rec.level).toBe('info');
     expect(rec.event).toBe('tool_call');
@@ -136,5 +136,69 @@ describe('the logger strips every character the content sanitizer removes (revie
     const chars = Array.from(all);
     for (let i = 0; i < chars.length; i += 40) log.info('compat', { reason: `a${chars.slice(i, i + 40).join('')}b` });
     for (const l of lines) expect((JSON.parse(l) as { reason: string }).reason).toBe('ab');
+  });
+});
+
+describe('the closed `connector` field (GATEWAY-P4c D4c-0: the observe decorator and the connector log handle)', () => {
+  it('keeps a connector id, and drops anything that is not one, whole (never truncated or cleaned into one)', () => {
+    const c = capture();
+    for (const id of ['icloud-calendar', 'graph-mail', 'gmail-mail', 'ab', `a${'b'.repeat(30)}`]) c.log.warn('upstream', { connector: id });
+    const kept = c.recs().map((r) => r.connector);
+    expect(kept).toEqual(['icloud-calendar', 'graph-mail', 'gmail-mail', 'ab', `a${'b'.repeat(30)}`]);
+    const d = capture();
+    const refused = [
+      '', 'a', `a${'b'.repeat(31)}`, 'Icloud-calendar', '1cloud', '-x', 'icloud.calendar', 'icloud_calendar', 'icloud calendar',
+      'icloud-calendar\n', 'icloud-calendar\u0000', '\u200bicloud-calendar', 'icloud-calendar\u202e', '\u00edcloud', 'evil.tld',
+      'https://caldav.icloud.com/', '/v1.0/me/messages', 'owner@icloud.com', 'Connector', 'x'.repeat(100),
+    ];
+    for (const v of refused) d.log.warn('upstream', { connector: v, reason: 'r' });
+    expect(d.recs()).toEqual(refused.map(() => ({ level: 'warn', event: 'upstream', reason: 'r' })));
+  });
+
+  it('a secret-shaped, over-long or non-string value never appears in the line', () => {
+    const c = capture();
+    const values: unknown[] = [
+      TEST_PASSWORD, `Basic ${TEST_PASSWORD}`, `icloud-${TEST_PASSWORD}`, `${'a'.repeat(31)}${TEST_PASSWORD}`, 'a'.repeat(5000),
+      { toString: () => TEST_PASSWORD }, [TEST_PASSWORD], 42, null, true, new String('icloud-calendar'),
+    ];
+    for (const v of values) c.log.error('upstream', { connector: v } as unknown as LogFields);
+    expect(c.recs()).toEqual(values.map(() => ({ level: 'error', event: 'upstream' })));
+    const all = c.lines.join('\n');
+    expect(all).not.toContain(TEST_PASSWORD);
+    expect(all).not.toContain('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+    expect(all).not.toContain('"connector"');
+  });
+
+  it('a getter on the field is never trusted to produce a connector id more than once', () => {
+    const c = capture();
+    let reads = 0;
+    const f = Object.defineProperty({}, 'connector', { enumerable: true, get: () => (++reads === 1 ? 'icloud-calendar' : TEST_PASSWORD) });
+    c.log.info('upstream', f as LogFields);
+    expect(c.lines.join('')).not.toContain(TEST_PASSWORD);
+    expect(reads).toBe(1);
+  });
+
+  it('the logger\'s pattern is the checker\'s connector-id rule, and every registered connector id passes it', async () => {
+    const { LOG_CONNECTOR_ID_RE } = await import('../../../src/core/log');
+    const { CONNECTOR_IDS } = await import('../../../src/config/connectors');
+    const { CONNECTOR_DECLS } = await import('../../../src/gateway/registry');
+    const { compileManifest } = await import('../../../src/gateway/routes');
+    for (const id of CONNECTOR_IDS) expect(LOG_CONNECTOR_ID_RE.test(id), id).toBe(true);
+    for (const id of Object.keys(CONNECTOR_DECLS)) expect(LOG_CONNECTOR_ID_RE.test(id), id).toBe(true);
+    // Same verdict as the route checker's compile step, over boundary and hostile spellings.
+    const base = (CONNECTOR_DECLS as Record<string, object>)['icloud-calendar']!;
+    const samples = ['ab', 'a1', 'a-', `a${'b'.repeat(30)}`, `a${'b'.repeat(31)}`, 'a', '', '1a', '-a', 'Ab', 'a.b', 'a_b', 'a b',
+      'a\n', 'icloud-calendar', '\u00e9', 'a/b'];
+    for (const id of samples) {
+      const r = compileManifest({ ...base, id }, 'bridge.test');
+      const checkerAccepts = r.ok || !r.problems.some((p) => p.code === 'connector_id_invalid');
+      expect(LOG_CONNECTOR_ID_RE.test(id), JSON.stringify(id)).toBe(checkerAccepts);
+    }
+  });
+
+  it('no line written before this field existed changes: it appears only when a caller passes it', () => {
+    const c = capture();
+    c.log.warn('upstream', { upstream: 'caldav', attempt: 1, reason: 'server_busy', decision: 'icloud-calendar' });
+    expect(c.recs()).toEqual([{ level: 'warn', event: 'upstream', upstream: 'caldav', decision: 'icloud-calendar', reason: 'server_busy', attempt: 1 }]);
   });
 });

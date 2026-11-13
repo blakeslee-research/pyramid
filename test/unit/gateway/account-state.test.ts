@@ -105,9 +105,9 @@ describe('keys: icloud keeps today\'s bare keys, another account gets suffixed o
     // No session module calls the Durable Object directly (every call goes through src/gateway/account-state.ts).
     for (const src of [imap, send, wrapper]) expect(src).not.toMatch(/\bstate\s*\.\s*(?:checkCircuit|noteAppleAuth|consumeQuota|acquireLease|releaseLease|cache(?:Get|Put|Delete))\b/);
     // The wrapper runs them for the icloud account, whose lease limit is today's IMAP_MAX_CONNECTIONS.
-    expect(wrapper.match(/icloudSessionAccount\(deps\.cfg\)/g)).toHaveLength(2);
-    expect(icloudSessionAccount(testConfig())!.id).toBe(LEGACY_ACCOUNT);
-    expect(icloudSessionAccount(testConfig())!.maxLeases).toBe(testConfig().imapMaxConnections);
+    expect(wrapper.match(/icloudSessionAccount\(deps\)/g)).toHaveLength(2);
+    expect(icloudSessionAccount(createTestDeps().deps)!.id).toBe(LEGACY_ACCOUNT);
+    expect(icloudSessionAccount(createTestDeps().deps)!.maxLeases).toBe(testConfig().imapMaxConnections);
     expect(discovery).toContain(`caldav: '${cacheKeyFor('icloud', 'dav:caldav')}', carddav: '${cacheKeyFor('icloud', 'dav:carddav')}'`);
   });
 
@@ -138,7 +138,7 @@ describe('call equivalence with today\'s code for icloud (only the planned per-a
     expect(planned(now)).toEqual(now);
 
     const fp = await secretFingerprint(h.env, 'APPLE_APP_PASSWORD');
-    const acct = icloudSessionAccount(h.cfg)!;
+    const acct = icloudSessionAccount(h.deps)!;
     const s = new FakeState();
     const c = ctx(s, acct.id);
     await requireCircuitClosed(c, 'imap', fp);
@@ -330,7 +330,7 @@ describe('a missing Durable Object method is internal{state_method_missing}, nev
 
 describe('the session account feeds the helpers', () => {
   it('icloudSessionAccount(cfg).id is the legacy account, so its keys are today\'s', () => {
-    const acct = icloudSessionAccount(testConfig())!;
+    const acct = icloudSessionAccount(createTestDeps().deps)!;
     expect(acct.id).toBe(LEGACY_ACCOUNT);
     expect(leaseKindFor(acct.id, 'imap')).toBe('imap');
   });

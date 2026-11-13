@@ -60,6 +60,16 @@ export interface LinkedApi {
   get(path: string, o?: { maxBytes?: number; notFound?: 'throw' | 'null' }): Promise<LinkedHttpResponse | null>;
   /** GET and parse a JSON object. */
   getJson(path: string, o?: { maxBytes?: number }): Promise<Record<string, unknown>>;
+  /**
+   * P4c (GATEWAY-P4c plan §4): the RAW exchange behind `get`, for the connector HTTP handle of a bearer endpoint, which
+   * maps statuses itself through the kit. The same token handling as `get` (cached token, one refresh and retry on 401,
+   * one retry of a transient 5xx/429 without Retry-After when the budget allows), the same host pin and path rules (the
+   * egress), the same response cap semantics (`maxBytes`, default LIMITS.linkedJsonMaxBytes; over it → too_large), but it
+   * never throws on an HTTP status: the final response is returned whatever its status. A 401 that survives the refresh
+   * still drops the cached token, as `get` does. `timeoutMs` only LOWERS the per-request timeout `get` uses (the remaining
+   * budget, at most LIMITS.linkedRequestMs). Egress, deadline and state failures still throw, exactly as in `get`.
+   */
+  request(path: string, o?: { maxBytes?: number; timeoutMs?: number }): Promise<LinkedHttpResponse>;
 }
 
 function errName(e: unknown): string {
@@ -226,5 +236,38 @@ export async function openVault(deps: AppDeps, sctx: ServiceContext, acct: Vault
     return body;
   }
 
-  return { provider: p, address: link.address, get, getJson };
+  /**
+   * The raw exchange (LinkedApi.request). Deliberately a copy of `get`'s exchange rather than a refactor of it, so `get`
+   * stays byte-for-byte what the equivalence recording pins; the two differ only after the exchange (no status mapping,
+   * no `upstream status` log line, which belongs to whoever maps the status) and in the optional timeout cap.
+   */
+  async function request(path: string, o: { maxBytes?: number; timeoutMs?: number } = {}): Promise<LinkedHttpResponse> {
+    const maxBytes = o.maxBytes ?? LIMITS.linkedJsonMaxBytes;
+    const cap = o.timeoutMs;
+    if (cap !== undefined && (typeof cap !== 'number' || !Number.isFinite(cap) || cap <= 0)) throw new BridgeError('internal');
+    const once = (token: string): Promise<LinkedHttpResponse> => deps.egress.linkedFetch({
+      target: upstream, path, bearer: token, timeoutMs: cap === undefined ? remainingMs() : Math.min(remainingMs(), cap), maxResponseBytes: maxBytes,
+    });
+    let res: LinkedHttpResponse;
+    try {
+      let token = await accessToken(null);
+      res = await once(token);
+      if (res.status === 401) {
+        token = await accessToken(token);
+        res = await once(token);
+      }
+      if ((res.status >= 500 || res.status === 429) && sctx.deadlineAt - Date.now() > 5_000 && retryAfterSec(res.headers) === undefined) {
+        await new Promise((r) => setTimeout(r, 300));
+        res = await once(await accessToken(null));
+      }
+    } catch (e) {
+      if (e instanceof BridgeError) throw e;
+      log.error('internal_error', { cid, reason: `${upstream}_get`, errName: errName(e) });
+      throw new BridgeError('internal');
+    }
+    if (res.status === 401) accessCache.delete(key);
+    return res;
+  }
+
+  return { provider: p, address: link.address, get, getJson, request };
 }

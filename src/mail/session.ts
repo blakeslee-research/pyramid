@@ -1,6 +1,6 @@
 // Mail sessions for the live iCloud account (DESIGN §9.1 "Session", §9.2, §9.5; SEC-15, SEC-39). A thin wrapper until
 // P4c (GATEWAY-P4b plan §3 "Thin wrappers"): the session logic lives in src/gateway/sessions/imap.ts (IMAP) and
-// src/gateway/send.ts (the `smtp` send recipe), keyed by account; this module runs them for `icloudSessionAccount(cfg)`
+// src/gateway/send.ts (the `smtp` send recipe), keyed by account; this module runs them for the account `icloudSessionAccount` returns,
 // so the mail service and its tests keep today's names. See those modules for the full sequences, the typed session
 // handle (`s.imap`, never the raw client) and the per-account keys (for `icloud`, today's bare keys).
 import type { AppDeps, ServiceContext } from '../core/context';
@@ -24,10 +24,10 @@ export type WriteImapSession = ImapSession<ImapWriteSession>;
  */
 export async function withImapSession<K extends SessionKind, T>(deps: AppDeps, sctx: ServiceContext, kind: K,
   work: (s: ImapSessionOf<K>) => Promise<T>): Promise<T> {
-  return withAccountImapSession(deps, sctx, icloudSessionAccount(deps.cfg), kind, work);
+  return withAccountImapSession(deps, sctx, icloudSessionAccount(deps), kind, work);
 }
 
 /** Submits one message from the iCloud account over SMTP to exactly `m.recipients` (the `smtp` send recipe). */
 export async function submitSmtp(deps: AppDeps, sctx: ServiceContext, m: SmtpSubmission): Promise<void> {
-  return submitSmtpFor(deps, sctx, icloudSessionAccount(deps.cfg), m);
+  return submitSmtpFor(deps, sctx, icloudSessionAccount(deps), m);
 }

@@ -224,7 +224,7 @@ describe('the scanned file set', () => {
     // The send recipe takes its circuit fingerprint from the broker as well (a value import, not a type).
     expect(importsOf(stripSource(FILES.get('src/gateway/send.ts')!).noComments).find((r) => resolveSpec('src/gateway/send.ts', r.spec) === 'src/core/secrets')?.typeOnly).toBe(false);
     const wrapper = stripSource(FILES.get('src/mail/session.ts')!).noComments;
-    expect(wrapper.match(/icloudSessionAccount\(deps\.cfg\)/g)).toHaveLength(2);
+    expect(wrapper.match(/icloudSessionAccount\(deps\)/g)).toHaveLength(2);
     expect(isReexportOnly(wrapper)).toBe(false);
   });
 
@@ -903,8 +903,8 @@ export const SERVER_MESSAGE_NAMES = [
   // The related-request id is what ties a message to the in-flight request (the transport's send option and field).
   'relatedRequestId', '_requestId',
 ] as const;
-/** Generic names that count only as members, brackets or destructured names: `x.notify`, `x['ping']`, `{ notify } = h`. */
-const SERVER_MESSAGE_MEMBERS = ['notification', 'notify', 'ping', 'bus'] as const;
+/** Generic names that count only as members, brackets or destructured names: `x.notification`, `x['ping']`, `{ bus } = h`. */
+const SERVER_MESSAGE_MEMBERS = ['notification', 'ping', 'bus'] as const;
 /**
  * Members banned only in files under src/mcp/: the MCP server object's `transport`, from which a message can be sent
  * straight to the client tied to the in-flight request. Scoped because protocol clients under src/protocols/ and
@@ -914,18 +914,39 @@ const SERVER_MESSAGE_MEMBERS = ['notification', 'notify', 'ping', 'bus'] as cons
  * the differential test (test/unit/mcp/response-mode.test.ts) and its single-JSON-body assertion are the behavioural backstop.
  */
 const SERVER_MESSAGE_MCP_ONLY_MEMBERS = ['transport'] as const;
+/**
+ * Members banned where an MCP object can be reached by construction: in files under src/mcp/, and in ANY file under
+ * src/ whose code or strings name the MCP library (`@modelcontextprotocol/…`: a value, type or dynamic import), since
+ * only such a file can build or type a handler or context itself. The library's only `notify` members are the HTTP
+ * handler's (`handler.notify.…`, built by createMcpHandler in src/mcp/handler.ts) and the request context's
+ * (`ctx.mcpReq.notify`, whose `mcpReq` is banned everywhere above). Elsewhere `notify` is an ordinary word: the connector
+ * contract's outbound decision has a boolean `notify` (src/gateway/contract.ts `OutboundDecision`), read as a plain
+ * property by the gateway. RESIDUAL GAP (the same as `transport`'s): a handler passed out of src/mcp/ as a value into a
+ * file that never names the library, and used there as `h.notify…`, is not flagged; nothing passes one out today
+ * (tool code receives only its arguments and ToolDeps), and test/unit/mcp/response-mode.test.ts is the behavioural
+ * backstop.
+ */
+const SERVER_MESSAGE_MCP_REACH_MEMBERS = ['notify'] as const;
+/** A file reaches the MCP library: its code or string contents name the package (comments are not searched). */
+const MCP_LIBRARY_REF_RE = /@modelcontextprotocol\//;
 
 /**
  * Any use of the library's server-initiated messaging in a file under src/: the unambiguous names anywhere
- * (SERVER_MESSAGE_NAMES), the generic ones as members or destructured (`handler.notify.toolListChanged()`,
- * `server.server.notification(…)`, `server.ping()`), `server.request(…)`, and the method strings `notifications/…`,
+ * (SERVER_MESSAGE_NAMES), the generic ones as members or destructured (`server.server.notification(…)`, `server.ping()`;
+ * `handler.notify.toolListChanged()` where an MCP object is reachable, see SERVER_MESSAGE_MCP_REACH_MEMBERS),
+ * `server.request(…)`, and the method strings `notifications/…`,
  * `sampling/…`, `elicitation/…`, `roots/…` and `'ping'`. The searched text is the code plus string contents with
  * `\u`/`\x` escapes decoded; comments are not searched. A name assembled at run time is not seen.
  */
 export function scanServerMessages(file: string, src: string): Violation[] {
   const text = decodeEscapes(stripSource(src).noComments);
   const what = 'server-initiated MCP message (notification, progress, log, list-changed, elicitation, sampling or resource update)';
-  const members = (file.startsWith('src/mcp/') ? [...SERVER_MESSAGE_MEMBERS, ...SERVER_MESSAGE_MCP_ONLY_MEMBERS] : [...SERVER_MESSAGE_MEMBERS]).join('|');
+  const inMcp = file.startsWith('src/mcp/');
+  const members = [
+    ...SERVER_MESSAGE_MEMBERS,
+    ...(inMcp || MCP_LIBRARY_REF_RE.test(text) ? SERVER_MESSAGE_MCP_REACH_MEMBERS : []),
+    ...(inMcp ? SERVER_MESSAGE_MCP_ONLY_MEMBERS : []),
+  ].join('|');
   return [
     ...matchAll(file, text, new RegExp(`(?<![\\w$])(?:${SERVER_MESSAGE_NAMES.join('|')})(?![\\w$])`, 'g'), what),
     ...matchAll(file, text, new RegExp(`(?:\\.|\\?\\.|\\[\\s*['"\`])\\s*(?:${members})(?![\\w$])`, 'g'), what),
@@ -1010,6 +1031,70 @@ describe('the server-message rule itself (precision)', () => {
 
     it('documents the residual gap: a name-free transport bypass outside src/mcp/ is not flagged by this rule', () => {
       for (const src of NAMELESS) expect(hits(src, 'src/gateway/router.ts'), src).toBe(0);
+    });
+  });
+
+  describe('the notify member ban applies wherever an MCP object is reachable (src/mcp/, or a file naming the library)', () => {
+    const SENDS = [
+      'await handler.notify.toolListChanged();', 'const { notify } = handler; notify.toolListChanged();', 'const { bus, notify: n } = handler;',
+      "await h['notify']();", 'await h?.notify?.resourceListChanged();', 'await h[`notify`].toolListChanged();',
+      'const n = h.notify; await n.toolListChanged();', "const { 'notify': n } = handler;",
+    ];
+    const LIBRARY_REFS = [
+      "import { createMcpHandler } from '@modelcontextprotocol/server';", "import type { McpHttpHandler } from '@modelcontextprotocol/server';",
+      "const m = await import('@modelcontextprotocol/server');", 'export type { ServerContext } from "@modelcontextprotocol/server";',
+      "import type { McpHttpHandler } from '\\x40modelcontextprotocol/server';",
+    ];
+    const OUTSIDE = ['src/gateway/x.ts', 'src/core/x.ts', 'src/mail/x.ts', 'src/categories/calendar/x.ts'];
+    // The connector contract's boolean field, read as a plain property (src/gateway/contract.ts OutboundDecision).
+    const CONTRACT_READS = [
+      "const forced = outbound.notify ? 'all' : 'none';", 'if (decision.notify === true) x();', "return { sendUpdates: d?.notify ? 'all' : 'none' };",
+      'const { notify } = outbound;', 'function f({ notify }: OutboundDecision): boolean { return notify; }', "const n = outbound['notify'];",
+      "const o: OutboundDecision = { kind: 'attendees', notify: true };", 'readonly notify: boolean;',
+    ];
+
+    it('flags every notify spelling in every MCP file', () => {
+      for (const f of ['src/mcp/tools/mail.ts', 'src/mcp/server.ts', 'src/mcp/handler.ts', 'src/mcp/render.ts']) {
+        for (const src of SENDS) expect(hits(src, f), `${f}: ${src}`).toBeGreaterThan(0);
+      }
+    });
+
+    it('flags every notify spelling in a file outside src/mcp/ that names the library in any import form (escapes decoded)', () => {
+      for (const f of OUTSIDE) {
+        for (const ref of LIBRARY_REFS) for (const src of SENDS) expect(hits(`${ref}\n${src}`, f), `${f}: ${ref} ${src}`).toBeGreaterThan(0);
+      }
+    });
+
+    it('a contract read is flagged in an MCP file and in a file naming the library (the stricter scope stays there)', () => {
+      for (const src of CONTRACT_READS.filter((s) => /\.notify|\['notify'\]|\{ notify \} =/.test(s))) {
+        expect(hits(src, 'src/mcp/tools/calendar.ts'), src).toBeGreaterThan(0);
+        expect(hits(`${LIBRARY_REFS[1]!}\n${src}`, 'src/gateway/x.ts'), src).toBeGreaterThan(0);
+      }
+    });
+
+    it('does not flag a plain read of the contract field outside src/mcp/ in a file that does not name the library', () => {
+      for (const f of [...OUTSIDE, 'src/gateway/inspect.ts', 'src/gateway/handles.ts']) {
+        for (const src of CONTRACT_READS) expect(hits(src, f), `${f}: ${src}`).toBe(0);
+        // A comment naming the library does not widen the scope (comments are not searched).
+        expect(hits(`// see @modelcontextprotocol/server\n${CONTRACT_READS[0]!}`, f)).toBe(0);
+      }
+    });
+
+    it('still flags the context route and the related-request id everywhere, by the name bans', () => {
+      for (const f of OUTSIDE) {
+        for (const src of ['await ctx.mcpReq.notify({ method: "x" });', 'const { mcpReq } = ctx; await mcpReq.notify(n);', "await ctx['mcpReq'].notify(n);",
+          'await t.send(m, { relatedRequestId: id });', "const s = 'notifications/progress';"]) expect(hits(src, f), `${f}: ${src}`).toBeGreaterThan(0);
+      }
+    });
+
+    it('documents the residual gap: a handler passed out of src/mcp/ into a file that never names the library is not flagged by this member', () => {
+      expect(hits(SENDS[0]!, 'src/gateway/router.ts')).toBe(0);
+    });
+
+    it('the scoping assumption holds in the real tree: only files under src/mcp/ name the MCP library', () => {
+      const naming = [...FILES].filter(([, src]) => MCP_LIBRARY_REF_RE.test(decodeEscapes(stripSource(src).noComments))).map(([f]) => f);
+      expect(naming.length).toBeGreaterThan(0);
+      expect(naming.filter((f) => !f.startsWith('src/mcp/'))).toEqual([]);
     });
   });
 
@@ -1252,5 +1337,389 @@ describe('the test-seam rule itself (precision)', () => {
     expect(hits(`${DEF}class S { private clock = () => Date.now(); m(): number { return this.clock(); } }`)).toEqual(['time seam read outside isTestMode()']);
     expect(hits('class S { m(): number { return isTestMode() ? this.clock() : Date.now(); } }'))
       .toEqual(expect.arrayContaining(['time seam read outside isTestMode()']));
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// P4c (W6a): where tools are registered, and where the gateway may touch the network.
+import { moduleRefsOf, resolveModuleFile } from './scan-lib';
+
+// RULE R-REG: tool registration happens in exactly the places the design allows (GATEWAY-DESIGN §5.2 and the closing
+// list of rules in §17.2: "`gateway/tools.ts` and `mcp/tools/*` call `registerBridgeTool`; `registerBridgeTool`
+// (src/mcp/server.ts) stays the only function that calls `server.registerTool`"). Every audited property of a tool call
+// (family re-check, zod validation, the one audit path, idempotency, error rendering) lives in that function, so a
+// connector or category module that registered a tool itself, or called `server.registerTool` / `setRequestHandler`
+// directly, would be a tool outside the audited path.
+//
+// Scope: every file under src/.
+//  - The identifier `registerBridgeTool` may appear only in REGISTER_DEFINITION_FILE (as its `export function`
+//    definition) and in REGISTER_CALL_FILES. In a call file every occurrence must be a plain named import specifier of the
+//    server module or a direct call `registerBridgeTool(` / `registerBridgeTool<…>(`; an alias (`as`), a member access, a
+//    destructuring, a re-export, an optional call, a value reference (`.map(registerBridgeTool)`, `.call`, `typeof`) or a
+//    local redefinition is a finding there too.
+//  - `registerTool` and `setRequestHandler` (the library's own registration, raw and wrapped) appear nowhere but
+//    src/mcp/server.ts, and `setRequestHandler` not even there.
+//  - Only SERVER_MODULE_IMPORTERS may import src/mcp/server with a value import, and every such import is a static
+//    named-only import (`import { a, b } from`): a namespace or default import, `export … from`, a side-effect import and a
+//    dynamic `import()` / `require()` of it are findings, so the name cannot be reached through a computed key.
+// The name is searched in code AND string contents with `\u`/`\x` escapes decoded (so `registerBridgeTool`,
+// `m['registerBridgeTool']` and a quoted key are found); comments are not searched. A name assembled at run time
+// (`'register' + 'BridgeTool'`) is not seen, which is why the import-shape rule above exists: without a namespace or
+// default import of the server module there is no object to index. RESIDUAL: a tool file that is itself allowed may pass
+// the function on only under the shapes above, nothing else.
+//
+// THE PIN: today's call sites are the four tool files. The design's `gateway/tools.ts` does not exist yet; the phase that
+// creates it (P6) adds its path to REGISTER_CALL_FILES (and SERVER_MODULE_IMPORTERS) in the same commit.
+
+/** The one file that defines `registerBridgeTool` and calls the library's `server.registerTool`. */
+export const REGISTER_DEFINITION_FILE = 'src/mcp/server.ts';
+/** The files that call `registerBridgeTool` today (one per tool category). Why each: it registers that category's tools. */
+export const REGISTER_CALL_FILES: readonly string[] = [
+  'src/mcp/tools/account.ts', 'src/mcp/tools/calendar.ts', 'src/mcp/tools/contacts.ts', 'src/mcp/tools/mail.ts',
+];
+/** Files that may import src/mcp/server with a value import: the call files, plus the handler that builds the server (`buildServer`). */
+export const SERVER_MODULE_IMPORTERS: readonly string[] = [...REGISTER_CALL_FILES, 'src/mcp/handler.ts'];
+const SERVER_MODULE = 'src/mcp/server';
+
+const REG_CALL = /(?<![\w$.])registerBridgeTool\s*(?:<[^()]*>\s*)?\(/g;
+const REG_DEFINITION = /(?<![\w$.])export\s+function\s+registerBridgeTool\s*[<(]/g;
+const REG_SHADOW = /(?:\bfunction\s*\*?|\bconst|\blet|\bvar|\bclass|\bnew|\.\.\.)\s*$/;
+
+export function scanToolRegistration(
+  file: string, src: string,
+  o: { definition?: string; callFiles?: readonly string[]; importers?: readonly string[] } = {},
+): Violation[] {
+  const definition = o.definition ?? REGISTER_DEFINITION_FILE;
+  const callFiles = o.callFiles ?? REGISTER_CALL_FILES;
+  const importers = o.importers ?? SERVER_MODULE_IMPORTERS;
+  const s = stripSource(src);
+  const text = decodeEscapes(s.noComments);
+  const v: Violation[] = [];
+  const rule = (at: number, what: string): void => { v.push({ file, line: lineOf(text, at), rule: what }); };
+
+  // 1. The name.
+  const NAME = 'registerBridgeTool';
+  const names = [...text.matchAll(/(?<![\w$])registerBridgeTool(?![\w$])/g)].map((m) => m.index ?? 0);
+  if (file === definition) {
+    const defs = new Set([...text.matchAll(REG_DEFINITION)].map((m) => (m.index ?? 0) + m[0].indexOf(NAME)));
+    for (const at of names) if (!defs.has(at)) rule(at, 'registerBridgeTool used in its own module other than by its definition');
+  } else if (callFiles.includes(file)) {
+    const calls = new Set([...text.matchAll(REG_CALL)].filter((m) => !REG_SHADOW.test(text.slice(Math.max(0, (m.index ?? 0) - 16), m.index ?? 0))).map((m) => m.index ?? 0));
+    const specifiers = new Set<number>();
+    for (const m of text.matchAll(/(?<![\w$.])import\s*(?:type\s*)?\{([^{}]*)\}\s*from\s*(['"])([^'"\n]+)\2/g)) {
+      if (resolveSpec(file, m[3]!) !== SERVER_MODULE) continue;
+      const base = (m.index ?? 0) + m[0].indexOf('{') + 1;
+      for (const sp of m[1]!.matchAll(/(?<=^|,)\s*(?:type\s+)?(registerBridgeTool)\s*(?=,|$)/g)) specifiers.add(base + sp.index! + sp[0].indexOf(NAME));
+    }
+    for (const at of names) if (!calls.has(at) && !specifiers.has(at)) rule(at, 'registerBridgeTool referenced other than by a direct call or a named import (alias, member, re-export, value use or redefinition)');
+  } else {
+    for (const at of names) rule(at, 'registerBridgeTool outside the pinned registration files');
+  }
+
+  // 2. The library's own registration.
+  for (const m of text.matchAll(/(?<![\w$])(?:registerTool|setRequestHandler)(?![\w$])/g)) {
+    if (file === definition && m[0] === 'registerTool') continue;
+    rule(m.index ?? 0, `${m[0]} outside src/mcp/server.ts (tools are registered only through registerBridgeTool)`);
+  }
+
+  // 3. Imports of the server module.
+  if (file !== definition) {
+    for (const ref of moduleRefsOf(s)) {
+      if (ref.spec === null || resolveModuleFile(FILES, file, ref.spec) !== `${SERVER_MODULE}.ts`) continue;
+      if (ref.typeOnly && ref.form === 'import') continue;
+      if (!importers.includes(file)) { v.push({ file, line: ref.line, rule: 'value import of src/mcp/server outside the pinned importers' }); continue; }
+      if (ref.form !== 'import') v.push({ file, line: ref.line, rule: `${ref.form} reference to src/mcp/server (only a static named import is allowed)` });
+    }
+    // A static import of the server module must be named-only: no namespace and no default import.
+    for (const m of s.noComments.matchAll(/(?<![\w$.])import\b(?!\s*(?:type\b|\())\s*([^;'"`{}]*)(?:\{[^{}]*\})?([^;'"`{}]*?)\s*from\s*(['"])([^'"\n]+)\3/g)) {
+      if (resolveSpec(file, m[4]!) !== SERVER_MODULE) continue;
+      if (`${m[1]}${m[2]}`.replace(/[\s,]/g, '') !== '') v.push({ file, line: lineOf(s.noComments, m.index ?? 0), rule: 'namespace or default import of src/mcp/server (only a named import is allowed)' });
+    }
+  }
+  return v.sort((a, b) => a.line - b.line || a.rule.localeCompare(b.rule));
+}
+
+describe('tool registration happens only in the pinned places (R-REG)', () => {
+  it('holds for every file in src/', () => {
+    expect(runRule(FILES, scanToolRegistration)).toEqual([]);
+  });
+
+  it('is not vacuous: the pinned files exist and each call file really calls registerBridgeTool, the definition file defines it, and nothing else does', () => {
+    expect(REGISTER_CALL_FILES).toEqual(['src/mcp/tools/account.ts', 'src/mcp/tools/calendar.ts', 'src/mcp/tools/contacts.ts', 'src/mcp/tools/mail.ts']);
+    for (const f of [...REGISTER_CALL_FILES, REGISTER_DEFINITION_FILE, 'src/mcp/handler.ts']) expect(FILES.has(f), f).toBe(true);
+    for (const f of REGISTER_CALL_FILES) {
+      const code = stripSource(FILES.get(f)!).code;
+      expect([...code.matchAll(REG_CALL)].length, f).toBeGreaterThan(0);
+      expect(importsOf(stripSource(FILES.get(f)!).noComments).some((r) => resolveSpec(f, r.spec) === SERVER_MODULE), f).toBe(true);
+    }
+    const def = stripSource(FILES.get(REGISTER_DEFINITION_FILE)!).code;
+    expect([...def.matchAll(REG_DEFINITION)]).toHaveLength(1);
+    expect([...def.matchAll(/(?<![\w$])registerTool\s*\(/g)]).toHaveLength(1);   // the library's only registration call in src/
+    const callers = [...FILES].filter(([f, src]) => f !== REGISTER_DEFINITION_FILE && /(?<![\w$.])registerBridgeTool\s*[(<]/.test(stripSource(src).code)).map(([f]) => f).sort();
+    expect(callers).toEqual([...REGISTER_CALL_FILES]);
+    const importers = [...FILES].filter(([f, src]) => importsOf(stripSource(src).noComments).some((r) => !r.typeOnly && resolveSpec(f, r.spec) === SERVER_MODULE)).map(([f]) => f).sort();
+    expect(importers).toEqual([...SERVER_MODULE_IMPORTERS].sort());
+  });
+});
+
+describe('the tool-registration rule itself (precision)', () => {
+  const hits = (src: string, file: string): string[] => scanToolRegistration(file, src).map((x) => x.rule);
+  const TOOL = 'src/mcp/tools/mail.ts';
+  const IMPORT = "import { familyAvailable, READ_ONLY, registerBridgeTool, requireService, type ToolDeps } from '../server';\n";
+  let flagged = 0;
+  let clean = 0;
+  const mustFlag = (cases: readonly (readonly [src: string, file: string])[], expected: string): void => {
+    for (const [src, file] of cases) { expect(hits(src, file).some((r) => r.includes(expected)), `${file}: ${src}\n  expected "${expected}" in ${JSON.stringify(hits(src, file))}`).toBe(true); flagged++; }
+  };
+
+  it('flags a connector, a category module, a service, the kit or any new file calling or referencing registerBridgeTool', () => {
+    const SPELLINGS = [
+      "import { registerBridgeTool } from '../../mcp/server';", 'registerBridgeTool(server, t, spec);', 'await registerBridgeTool(server, t, spec);',
+      'const reg = registerBridgeTool;', "import { registerBridgeTool as reg } from '../../mcp/server'; reg(server, t, spec);", "export { registerBridgeTool } from '../../mcp/server';",
+      "export { registerBridgeTool as add } from '../../mcp/server';", "import * as srv from '../../mcp/server'; srv.registerBridgeTool(server, t, spec);",
+      "const m = await import('../../mcp/server'); m.registerBridgeTool(server, t, spec);", "const { registerBridgeTool: r } = await import('../../mcp/server');",
+      "const { registerBridgeTool } = require('../../mcp/server');", "srv['registerBridgeTool'](server, t, spec);", 'srv[`registerBridgeTool`](server, t, spec);',
+      'srv?.registerBridgeTool?.(server, t, spec);', 'specs.forEach(registerBridgeTool);', 'registerBridgeTool.call(null, server, t, spec);', 'Reflect.apply(registerBridgeTool, null, args);',
+      'type R = typeof registerBridgeTool;', 'export const tools = { registerBridgeTool };', 'function registerBridgeTool() {}', 'registerBridgeTool<S>(server, t, spec);',
+      // Unicode-escaped spellings (four-digit, braced, in the middle, and inside a quoted key).
+      '\\u0072egisterBridgeTool(server, t, spec);', '\\u{72}egisterBridgeTool(server, t, spec);', 'registerBridge\\u0054ool(server, t, spec);',
+      "srv['\\u0072egisterBridgeTool'](server, t, spec);", "srv['register\\x42ridgeTool'](server, t, spec);",
+    ];
+    for (const file of ['src/connectors/icloud-mail/index.ts', 'src/connectors/imap/manifest.ts', 'src/categories/mail/tools.ts', 'src/categories/mail/module.ts', 'src/services/registry.ts',
+      'src/gateway/kit.ts', 'src/gateway/tools.ts', 'src/mcp/render.ts', 'src/mcp/tools/index.ts', 'src/mcp/tools/new-category.ts', 'src/app.ts']) {
+      mustFlag(SPELLINGS.map((s) => [s, file] as const), 'registerBridgeTool');
+    }
+  });
+
+  it('inside a pinned call file only a named import and a direct call are allowed; every other spelling is flagged', () => {
+    for (const src of [
+      `${IMPORT}const r = registerBridgeTool;`, `${IMPORT}export { registerBridgeTool };`, `${IMPORT}tools.push(registerBridgeTool);`, `${IMPORT}const a = [registerBridgeTool];`,
+      `${IMPORT}srv.registerBridgeTool(server, t, spec);`, `${IMPORT}registerBridgeTool?.(server, t, spec);`, `${IMPORT}registerBridgeTool.bind(null)(server, t, spec);`,
+      `${IMPORT}function registerBridgeTool() {}`, `${IMPORT}const { registerBridgeTool: r } = h;`, `${IMPORT}h['registerBridgeTool'](server, t, spec);`,
+      "import { registerBridgeTool as r } from '../server';\nr(server, t, spec);", "import { x as registerBridgeTool } from '../x';\nregisterBridgeTool(server, t, spec);",
+      "import { registerBridgeTool } from '../elsewhere';\nregisterBridgeTool(server, t, spec);", `${IMPORT}new registerBridgeTool(server);`,
+      `${IMPORT}export { registerBridgeTool } from '../server';`,`${IMPORT}\\u0072egisterBridgeTool.call(null);`,
+    ]) {
+      expect(hits(src, TOOL).some((r) => r.includes('registerBridgeTool referenced other than')), src).toBe(true);
+      flagged++;
+    }
+  });
+
+  it('a namespace or default import, a re-export, a side-effect, dynamic or require reference of the server module is flagged, even where the module may be imported', () => {
+    for (const file of [TOOL, 'src/mcp/handler.ts']) {
+      const spec = file === TOOL ? '../server' : './server';
+      mustFlag([
+        [`import * as srv from '${spec}';`, file], [`import srv from '${spec}';`, file], [`import srv, { READ_ONLY } from '${spec}';`, file], [`import srv, * as ns from '${spec}';`, file],
+        [`import {\n  READ_ONLY } from '${spec}';\nimport * as other from '${spec}';`, file],
+      ], 'namespace or default import of src/mcp/server');
+      mustFlag([
+        [`export * from '${spec}';`, file], [`export { buildServer } from '${spec}';`, file], [`import '${spec}';`, file], [`const m = await import('${spec}');`, file],
+        [`const m = require('${spec}');`, file], [`export * as ns from '${spec}';`, file],
+      ], 'reference to src/mcp/server');
+    }
+  });
+
+  it('flags a value import of the server module from any file outside the pinned importers, and a direct library registration anywhere but server.ts', () => {
+    for (const file of ['src/gateway/kit.ts', 'src/gateway/tools.ts', 'src/connectors/imap/index.ts', 'src/categories/mail/tools.ts', 'src/services/registry.ts', 'src/mcp/render.ts', 'src/app.ts']) {
+      const to = relativeSpec(file, SERVER_MODULE);
+      mustFlag([[`import { buildServer } from '${to}';`, file], [`import { READ_ONLY } from '${to}.ts';`, file], [`const m = await import('${to}');`, file]],
+        'value import of src/mcp/server outside the pinned importers');
+    }
+    for (const file of [TOOL, 'src/mcp/handler.ts', 'src/gateway/kit.ts', 'src/connectors/imap/index.ts', 'src/categories/mail/tools.ts', 'src/services/registry.ts']) {
+      mustFlag([
+        ['server.registerTool(name, cfg, h);', file], ['await server.server.setRequestHandler(schema, h);', file], ["server['registerTool'](name, cfg, h);", file],
+        ['const { registerTool } = server;', file], ['const f = server.registerTool.bind(server);', file], ["server['regis\\u0074erTool'](name, cfg, h);", file], ['server.setRequestHandler(s, h);', 'src/mcp/server.ts'],
+      ], 'outside src/mcp/server.ts');
+    }
+  });
+
+  it('flags the definition module using the name any other way than its definition', () => {
+    mustFlag([['export function registerBridgeTool<S>(a: A): void {}\nconst r = registerBridgeTool;', 'src/mcp/server.ts'], ['export function registerBridgeTool(a: A): void {}\nexport { registerBridgeTool as r };', 'src/mcp/server.ts'],
+      ['const registerBridgeTool = () => 1;', 'src/mcp/server.ts'], ['export function registerBridgeTool(a: A): void { registerBridgeTool(a); }', 'src/mcp/server.ts']], 'its own module');
+  });
+
+  it('accepts the real shapes: a definition, named imports, direct and generic calls, type-only imports, comments and look-alike names', () => {
+    const DEF = "export function registerBridgeTool<S extends z.ZodType>(server: McpServer, t: ToolDeps, spec: BridgeToolSpec<S>): void {\n  server.registerTool(spec.name, { description: 'd' }, handler);\n}\n";
+    const ok: (readonly [string, string])[] = [
+      [DEF, 'src/mcp/server.ts'], [`${DEF}export const READ_ONLY = {};\nexport function buildServer(): void {}`, 'src/mcp/server.ts'],
+      [`${IMPORT}export function registerMail(server: McpServer, t: ToolDeps): void {\n  registerBridgeTool(server, t, { name: 'mail_search' });\n  registerBridgeTool<typeof S>(server, t, spec);\n  registerBridgeTool(\n    server, t, spec);\n}`, TOOL],
+      ["import { registerBridgeTool, READ_ONLY } from '../server.ts';\nregisterBridgeTool(server, t, spec);", TOOL], ["import {\n  READ_ONLY,\n  registerBridgeTool,\n} from '../server';\nregisterBridgeTool(server, t, spec);", 'src/mcp/tools/account.ts'],
+      ["import type { registerBridgeTool } from '../server';", TOOL], ["import { buildServer, type ToolDeps } from './server';", 'src/mcp/handler.ts'], ["import { buildServer } from './server.ts';", 'src/mcp/handler.ts'],
+      ["import type { ToolDeps } from '../mcp/server';", 'src/gateway/kit.ts'], ["import type { ToolDeps } from '../../mcp/server';", 'src/connectors/imap/index.ts'],
+      ["import type * as srv from '../mcp/server';", 'src/gateway/kit.ts'],
+      ["// registerBridgeTool(server, t, spec) is the only way; server.registerTool( is not\nconst a = 1;", 'src/connectors/imap/index.ts'], ['/* registerBridgeTool setRequestHandler */ const a = 1;', 'src/gateway/kit.ts'],
+      ['const registerBridgeToolSpec = 1; const myregisterBridgeTool = 2; const unregisterBridgeTool = 3; x.registerBridgeToolsFor(1); const registerBridgeTools = 4;', 'src/gateway/kit.ts'],
+      ['const registerToolbar = 1; x.registerToolTip(); const setRequestHandlers = 2; const registerTools = (t) => t;', 'src/gateway/kit.ts'],
+      ["import { z } from 'zod';", 'src/mcp/tools/mail.ts'], ["import { x } from '../mcp/schemas';", 'src/gateway/kit.ts'],
+    ];
+    for (const [src, file] of ok) { expect(hits(src, file), `${file}: ${src}`).toEqual([]); clean++; }
+  });
+
+  it('reports the line of each use, and the tally is high enough to mean something', () => {
+    expect(scanToolRegistration('src/gateway/kit.ts', 'const a = 1;\nconst b = 2;\nregisterBridgeTool(s, t, c);\n').map((x) => x.line)).toEqual([3]);
+    expect(scanToolRegistration('src/gateway/kit.ts', "const a = 1;\n\nserver.registerTool('x', c, h);").map((x) => x.line)).toEqual([3]);
+    expect(flagged).toBeGreaterThanOrEqual(300);
+    expect(clean).toBeGreaterThanOrEqual(15);
+  });
+});
+
+// RULE R-NET: no file under src/gateway/ reaches the network by itself. The only module that calls the global `fetch` is
+// src/core/egress.ts (the first rule of this file); the gateway's token vault (src/gateway/oauth/access.ts) and OAuth
+// providers (src/gateway/oauth/providers.ts) already reach the network only through the injected egress
+// (`deps.egress.linkedFetch(…)`), and so must everything added to the gateway: the connector handles
+// (src/gateway/handles.ts) and the observe-mode / enforcing decorator (src/gateway/checked-egress.ts) take their network
+// ONLY through injected egress functions (`davFetch`, `linkedFetch`), never through a global. A handle or decorator that
+// called `fetch` itself would bypass the host pin, the header allowlist and the response caps that egress enforces.
+//
+// Scope: every file under src/gateway/ (subdirectories included) except GATEWAY_FETCH_ALLOWED_FILES. In the code of
+// such a file (literals and comments blanked, `\u`/`\x` escapes decoded) the following are findings:
+//  - the identifier `fetch` in any position (a call, `globalThis.fetch`, `self.fetch`, `x.fetch`, an alias, passing it as a
+//    value, `typeof fetch`, a destructuring, an object key): the match is by token, so `davFetch`/`linkedFetch`/`prefetch` are
+//    not hit;
+//  - a string that is exactly `fetch` (`g['fetch']`, a quoted destructuring key, `Reflect.get(o, 'fetch')`);
+//  - the global objects `globalThis`, `self`, `window` and `global` as free identifiers (they are how `g['fe' + 'tch']`,
+//    `const g = globalThis; g.fetch(u)` or a computed or concatenated key would reach the network without writing the word),
+//    except as a declared member name (`readonly self: …`, `{ window: 1 }`: the name followed by `:` after `{`, `,`, `;` or a
+//    modifier);
+//  - `eval` and `Function`, and `.constructor` followed by a call, another `.constructor` or an index (`x.constructor.constructor('…')`);
+//    `x.constructor.name` (the error-class name in the log lines) is not one;
+//  - the identifier `createEgress` (building an egress inside the gateway is a network capability, not an injected one).
+// GATEWAY_FETCH_ALLOWED_FILES is the pin for files that may call the global `fetch` anyway. It is EMPTY: the plan expected
+// the vault and the providers to be on it, but both go through `deps.egress.linkedFetch`. An entry must exist, lie under
+// src/gateway/ and still contain a `fetch` call or reference (gatewayFetchPinProblems), so the pin cannot rot into a blanket
+// allowance; adding one is a reviewed diff here.
+// NOT DEFENDED (and why it does not matter): a function built from a string by a name this rule cannot see (`const C =
+// e.constructor; new C('return fetch')`) - the Workers runtime refuses code generation from strings (`EvalError`), and the
+// connector rules (C2, C4) ban the same names for connectors; a global reached through an imported package's export.
+// Importing a network module or `cloudflare:sockets` is already refused for every file by the first rule of this file.
+
+/** Gateway files that may call the global `fetch`. Empty today; see above. */
+export const GATEWAY_FETCH_ALLOWED_FILES: readonly string[] = [];
+
+const GATEWAY_DIR = 'src/gateway/';
+const GLOBAL_OBJECTS = ['globalThis', 'self', 'window', 'global'] as const;
+
+export function scanGatewayNetwork(file: string, src: string, pinned: readonly string[] = GATEWAY_FETCH_ALLOWED_FILES): Violation[] {
+  if (!file.startsWith(GATEWAY_DIR) || pinned.includes(file)) return [];
+  const s = stripSource(src);
+  const code = decodeEscapes(s.code);
+  const text = decodeEscapes(s.noComments);
+  const v: Violation[] = [];
+  const rule = (hay: string, at: number, what: string): void => { v.push({ file, line: lineOf(hay, at), rule: `gateway network: ${what}` }); };
+  for (const m of code.matchAll(/(?<![\w$])fetch(?![\w$])/g)) rule(code, m.index ?? 0, 'the identifier fetch (the gateway reaches the network only through injected egress functions)');
+  for (const m of text.matchAll(/(['"`])fetch\1/g)) rule(text, m.index ?? 0, "the string 'fetch' (a computed or quoted access to the global)");
+  for (const m of code.matchAll(new RegExp(`(?<![\\w$.])(?:${GLOBAL_OBJECTS.join('|')})(?![\\w$])`, 'g'))) {
+    const at = m.index ?? 0;
+    const member = /^\s*\??\s*:(?!:)/.test(code.slice(at + m[0].length)) && /(?:[{;,]|\breadonly|\bpublic|\bprivate|\bprotected|\bstatic)\s*$/.test(code.slice(Math.max(0, at - 24), at));
+    if (!member) rule(code, at, `the global object ${m[0]} (it reaches fetch under any spelling)`);
+  }
+  for (const m of code.matchAll(/(?<![\w$.])(?:eval|Function)(?![\w$])/g)) rule(code, m.index ?? 0, `${m[0]} (code built from a string)`);
+  for (const m of code.matchAll(/\.\s*constructor\s*(?:\(|\.\s*constructor\b|\[)/g)) rule(code, m.index ?? 0, '.constructor called or traversed (reaches Function)');
+  for (const m of text.matchAll(/\[\s*(['"`])constructor\1\s*\]/g)) rule(text, m.index ?? 0, "['constructor'] (reaches Function)");
+  for (const m of code.matchAll(/(?<![\w$.])createEgress(?![\w$])/g)) rule(code, m.index ?? 0, 'createEgress (an egress is injected into the gateway, never built in it)');
+  return v.sort((a, b) => a.line - b.line || a.rule.localeCompare(b.rule));
+}
+
+/** Problems with a pin: each entry must be under src/gateway/, exist, and still contain a `fetch` call or reference. */
+export function gatewayFetchPinProblems(files: ReadonlyMap<string, string>, pinned: readonly string[] = GATEWAY_FETCH_ALLOWED_FILES): string[] {
+  const out: string[] = [];
+  for (const f of pinned) {
+    const src = files.get(f);
+    if (!f.startsWith(GATEWAY_DIR)) out.push(`${f}: not under ${GATEWAY_DIR}`);
+    else if (src === undefined) out.push(`${f}: missing (remove it from the pin)`);
+    else if (!/(?<![\w$])fetch(?![\w$])/.test(decodeEscapes(stripSource(src).code))) out.push(`${f}: no longer uses fetch (remove it from the pin)`);
+  }
+  if (new Set(pinned).size !== pinned.length) out.push('the pin lists a file twice');
+  return out;
+}
+
+describe('the gateway reaches the network only through injected egress functions (R-NET)', () => {
+  it('holds for every file under src/gateway/ (the pin is empty, so for every one of them)', () => {
+    expect(GATEWAY_FETCH_ALLOWED_FILES).toEqual([]);
+    expect(runRule(FILES, scanGatewayNetwork)).toEqual([]);
+    expect(gatewayFetchPinProblems(FILES)).toEqual([]);
+  });
+
+  it('is not vacuous: the gateway directory is scanned, the vault and providers reach the network through deps.egress, and src/core/egress.ts alone calls fetch', () => {
+    const gw = [...FILES.keys()].filter((f) => f.startsWith(GATEWAY_DIR));
+    expect(gw.length).toBeGreaterThanOrEqual(15);
+    for (const f of ['src/gateway/oauth/access.ts', 'src/gateway/oauth/providers.ts']) {
+      expect(gw, f).toContain(f);
+      expect(stripSource(FILES.get(f)!).code, f).toMatch(/deps\.egress\.linkedFetch\(/);
+    }
+    expect([...FILES].filter(([, src]) => /(?<![\w.$])fetch\s*\(/.test(stripSource(src).code)).map(([f]) => f)).toEqual(['src/core/egress.ts']);
+  });
+
+  it('a pin must name an existing gateway file that still calls fetch', () => {
+    const files = new Map<string, string>([['src/gateway/oauth/a.ts', 'const r = await fetch(u);'], ['src/gateway/b.ts', 'const r = await deps.egress.linkedFetch(q);'], ['src/core/egress.ts', 'fetch(u)']]);
+    expect(gatewayFetchPinProblems(files, ['src/gateway/oauth/a.ts'])).toEqual([]);
+    expect(gatewayFetchPinProblems(files, ['src/gateway/b.ts'])).toEqual(['src/gateway/b.ts: no longer uses fetch (remove it from the pin)']);
+    expect(gatewayFetchPinProblems(files, ['src/gateway/gone.ts'])).toEqual(['src/gateway/gone.ts: missing (remove it from the pin)']);
+    expect(gatewayFetchPinProblems(files, ['src/core/egress.ts'])).toEqual(['src/core/egress.ts: not under src/gateway/']);
+    expect(gatewayFetchPinProblems(files, ['src/gateway/oauth/a.ts', 'src/gateway/oauth/a.ts'])).toEqual(['the pin lists a file twice']);
+    expect(gatewayFetchPinProblems(files, [])).toEqual([]);
+  });
+});
+
+describe('the gateway network rule itself (precision)', () => {
+  const hits = (src: string, file = 'src/gateway/handles.ts', pinned?: readonly string[]): string[] => scanGatewayNetwork(file, src, pinned).map((x) => x.rule.replace('gateway network: ', ''));
+  const CASES_FLAGGED: readonly string[] = [
+    'await fetch(url)', 'const r = fetch (u, {})', 'globalThis.fetch(u)', 'globalThis?.fetch?.(u)', 'self.fetch(u)', 'window.fetch(u)', 'global.fetch(u)', '(globalThis as any).fetch(u)',
+    "globalThis['fetch'](u)", 'globalThis[`fetch`](u)', 'globalThis["fe" + "tch"](u)', "globalThis['fe' + 'tch'](u)", "globalThis[['fe', 'tch'].join('')](u)",
+    'const g = globalThis; await g.fetch(u);', 'const g = self; g[k](u);', 'const f = fetch;', 'const f = globalThis.fetch.bind(globalThis);', 'const { fetch } = globalThis;',
+    'const { fetch: f } = globalThis; await f(u);', "const { 'fetch': f } = globalThis;", 'run(fetch);', 'Promise.resolve(u).then(fetch);', 'const f = cond ? fetch : other;',
+    'type F = typeof fetch;', 'const send = (u: string) => fetch(u);', 'x.fetch(u);', 'await deps.fetch(u);', 'handle.fetch = fetch;', 'const o = { fetch };', 'const o = { fetch: realFetch };',
+    "const f = Reflect.get(globalThis, 'fetch');", "Reflect.apply(Reflect.get(self, 'fetch'), self, [u]);", 'const t = `${fetch(u)}`;', 'if (ok) { await fetch(u); }',
+    '\\u0066etch(u);', 'fet\\u0063h(u);', '\\u{66}etch(u);', 'const f = \\u0066etch;', 'globalThis.\\u0066etch(u);', '\\u0067lobalThis.fetch(u);', 'glob\\u0061lThis[k](u);',
+    "const F = Function('return fetch')(); await F(u);", "eval('fetch(u)');", "new Function('u', 'return fetch(u)')(u);", "x.constructor.constructor('return fetch')()(u);",
+    "(async () => {}).constructor('return fetch')();", "const F = x['constructor']; ", "x.constructor['constructor']('return 1')();",
+    'const e = createEgress(env, cfg);', "import { createEgress } from '../core/egress';", 'const { createEgress: mk } = mod;',
+  ];
+
+  it('flags the global fetch in every spelling, the global objects that reach it, string-built code and createEgress, in any file under src/gateway/', () => {
+    let n = 0;
+    for (const file of ['src/gateway/handles.ts', 'src/gateway/checked-egress.ts', 'src/gateway/kit.ts', 'src/gateway/oauth/vault.ts', 'src/gateway/sessions/imap.ts', 'src/gateway/new/deep/file.ts']) {
+      for (const src of CASES_FLAGGED) { expect(hits(src, file).length, `${file}: ${src}`).toBeGreaterThan(0); n++; }
+    }
+    expect(n).toBe(6 * CASES_FLAGGED.length);
+    expect(n).toBeGreaterThanOrEqual(300);
+  });
+
+  it('names the right rule for the main spellings, and reports the line', () => {
+    expect(hits('const a = 1;\n\nawait fetch(u);')).toEqual([expect.stringContaining('the identifier fetch')]);
+    expect(scanGatewayNetwork('src/gateway/handles.ts', 'const a = 1;\n\nawait fetch(u);').map((x) => x.line)).toEqual([3]);
+    expect(hits("g['fetch'](u)")).toEqual([expect.stringContaining("the string 'fetch'")]);
+    expect(hits('const x = globalThis;')).toEqual([expect.stringContaining('the global object globalThis')]);
+    expect(hits('const x = eval(s);')).toEqual([expect.stringContaining('eval')]);
+    expect(hits('x.constructor.constructor("a")')).toEqual([expect.stringContaining('.constructor called or traversed')]);
+    expect(hits('createEgress(env, cfg)')).toEqual([expect.stringContaining('createEgress')]);
+  });
+
+  it('does not flag the injected egress functions, look-alike names, member names, type-only imports, comments, strings or other directories', () => {
+    let n = 0;
+    for (const src of [
+      'const r = await deps.egress.davFetch({ service: "caldav", method: "GET", url, headers: {}, timeoutMs: 1, maxResponseBytes: 2 });', 'await egress.linkedFetch({ target: "graph", path, bearer, timeoutMs, maxResponseBytes });',
+      'const davFetch = deps.egress.davFetch; await davFetch(req);', 'const { davFetch, linkedFetch } = deps.egress;', 'const prefetch = refetch(1); const fetcher = 2; const fetchCount = 3; const FETCH_MS = 4;',
+      'type Egress = { davFetch: (r: R) => Promise<Resp>; linkedFetch: (r: L) => Promise<Resp> };', 'await this.http.send(req);', 'const f = options.send ?? send;',
+      'interface Account {\n  readonly self: ReadonlySet<string>;\n  readonly window: number;\n  global?: boolean;\n}', 'const o = { self: 1, window: 2, global: 3, globalThis: 4 };', 'const w = o.window + o.self + o.global + o.globalThis;',
+      'const windowMs = 1; const selfAddresses = []; const globalId = 1; const globalThisIsNot = 2; const selfie = 3;', 'private static window: number;',
+      "import type { Egress, LinkedHttpResponse } from '../core/egress';", "import type { Egress } from '../../core/egress';", 'const name = e instanceof Error ? e.constructor.name : typeof e;',
+      "const n = (e as { constructor: { name: string } }).constructor.name;", 'class A { constructor(readonly code: number) {} }', 'const f = x.constructors; const g = constructorName;',
+      '// we never call fetch(x) or globalThis.fetch here; createEgress, eval and Function are named in this comment\nconst a = 1;', '/* fetch(u) self window global */ const a = 1;',
+      "const JS = 'await fetch(\"/authorize/decision\")'; const t = `fetch(${u})`; const s = \"globalThis.fetch\"; const r = 'eval(x)';", 'const re = /fetch\\(/; const re2 = /globalThis/;',
+      'const msg = "fetching failed"; const t = `prefetch ${x}`;', "const key = 'fetcher'; const k2 = 'Fetch'; const k3 = ' fetch';",
+      'const x = a?.self; const y = a.window?.size; const z = a?.global;',
+    ]) { expect(hits(src), src).toEqual([]); n++; }
+    // Other directories are not this rule's scope (the first rule of this file covers them).
+    for (const file of ['src/auth/x.ts', 'src/core/egress.ts', 'src/mcp/server.ts', 'src/gatewayx/y.ts', 'src/connectors/imap/index.ts', 'src/services/registry.ts']) { expect(hits('await fetch(u); globalThis.fetch(u);', file), file).toEqual([]); n++; }
+    expect(n).toBeGreaterThanOrEqual(30);
+  });
+
+  it('the pin exempts exactly its listed files and nothing else', () => {
+    const pinned = ['src/gateway/oauth/vault.ts'];
+    expect(hits('await fetch(u); globalThis.fetch(u);', 'src/gateway/oauth/vault.ts', pinned)).toEqual([]);
+    expect(hits('await fetch(u);', 'src/gateway/oauth/other.ts', pinned).length).toBeGreaterThan(0);
+    expect(hits('await fetch(u);', 'src/gateway/handles.ts', pinned).length).toBeGreaterThan(0);
+    expect(hits('await fetch(u);', 'src/gateway/oauth/vault.ts').length).toBeGreaterThan(0);
   });
 });

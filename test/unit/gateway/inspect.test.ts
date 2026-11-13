@@ -1,0 +1,223 @@
+// SEC-76 / SEC-86 (GATEWAY-P4c plan §5(d), §5(e) step 7, §7 W4): the inspector framework of src/gateway/inspect.ts.
+// The registry (malformed specs and duplicates refused at build; the production registry is EMPTY in D4c-0), running
+// one inspector (fail closed on an unknown id, a missing gate decision, an oversize body, a throwing inspector, a
+// malformed or asynchronous verdict, and a slow inspector; verdicts mapped to the closed C§10 refusals), what the
+// inspector is shown (frozen, private copies), the forced-query values and the D4c-0 call state. Test inspectors are
+// injected through the framework's own seam (createInspectorRegistry); the last block proves through the REAL handles
+// and the REAL CalDAV declaration that a declared inspector with no registered inspector refuses the request.
+import { describe, expect, it } from 'vitest';
+import type { InspectedRequest, InspectionContext, InspectorSpec, OutboundDecision } from '../../../src/gateway/contract';
+import { BridgeError } from '../../../src/core/errors';
+import {
+  type CheckedForInspection, createInspectorRegistry, forcedValuesFor, INSPECT_RULES, INSPECTOR_BUDGET_MS, INSPECTORS, type InspectionInputs,
+  MAX_INSPECTED_BODY, MAX_INSPECTORS, NO_CALL_STATE, runInspector,
+} from '../../../src/gateway/inspect';
+import { CONNECTOR_DECLS } from '../../../src/gateway/registry';
+import { harness, rejection } from './canary-connector';
+
+const REQ: CheckedForInspection = {
+  route: 'event-create', method: 'PUT', pathname: '/1/calendars/home/a.ics', query: { x: ['1'] }, body: new TextEncoder().encode('BEGIN:VCALENDAR'),
+};
+const INPUTS: InspectionInputs = { outbound: null, self: [' Owner@Example.com '], snapshot: null, resolved: ['r1'], composed: ['c1'] };
+const clock = (): (() => number) => { let t = 0; return () => t; };
+const spec = (check: InspectorSpec['check'], o: Partial<InspectorSpec> = {}): InspectorSpec => ({ id: 'test-inspector', format: 'ics', needsOutbound: false, check, ...o });
+const run = (s: InspectorSpec, req = REQ, inputs = INPUTS, now = clock()) => runInspector(createInspectorRegistry([s]), s.id, req, inputs, now);
+const outcome = (o: ReturnType<typeof runInspector>) => (o.ok ? 'ok' : { code: o.error.code, reason: o.error.detail.reason, rule: o.rule });
+
+describe('the registry', () => {
+  it('the production registry is empty in D4c-0 (ics-participants arrives with D4c-calendar, vcard-contact with D4c-contacts)', () => {
+    expect(INSPECTORS.ids).toEqual([]);
+    expect(Object.isFrozen(INSPECTORS)).toBe(true);
+  });
+
+  it.each([
+    ['a bad id', [spec(() => ({ ok: true }), { id: 'Bad Id' })]],
+    ['a duplicate id', [spec(() => ({ ok: true })), spec(() => ({ ok: true }))]],
+    ['an unknown format', [spec(() => ({ ok: true }), { format: 'xml' as 'ics' })]],
+    ['needsOutbound not boolean', [spec(() => ({ ok: true }), { needsOutbound: 1 as unknown as boolean })]],
+    ['check not a function', [{ id: 'x-y', format: 'ics', needsOutbound: false, check: 'yes' } as unknown as InspectorSpec]],
+    ['parse not a function', [spec(() => ({ ok: true }), { parse: 1 as unknown as InspectorSpec['parse'] })]],
+    ['not an array', 'nope' as unknown as InspectorSpec[]],
+    ['too many', Array.from({ length: MAX_INSPECTORS + 1 }, (_, i) => spec(() => ({ ok: true }), { id: `i-${i}` }))],
+  ] as [string, InspectorSpec[]][])('refuses %s at build', (_name, specs) => {
+    expect(() => createInspectorRegistry(specs)).toThrow(BridgeError);
+  });
+
+  it('captures check once: changing the spec object afterwards changes nothing', () => {
+    const s = { ...spec(() => ({ ok: true })) } as { -readonly [K in keyof InspectorSpec]: InspectorSpec[K] };
+    const reg = createInspectorRegistry([s]);
+    s.check = () => ({ ok: false, reason: 'forbidden_field' });
+    expect(runInspector(reg, 'test-inspector', REQ, INPUTS, clock()).ok).toBe(true);
+  });
+});
+
+describe('fail closed', () => {
+  it('an unknown inspector id → internal{inspector_refused}', () => {
+    expect(outcome(runInspector(INSPECTORS, 'ics-participants', REQ, INPUTS, clock()))).toEqual({ code: 'internal', reason: 'inspector_refused', rule: 'inspector_unknown' });
+    expect(outcome(runInspector(createInspectorRegistry([spec(() => ({ ok: true }))]), 'other-one', REQ, INPUTS, clock()))).toMatchObject({ rule: 'inspector_unknown' });
+    expect(outcome(runInspector({ ids: ['test-inspector'] }, 'test-inspector', REQ, INPUTS, clock()))).toMatchObject({ rule: 'inspector_unknown' });   // a forged registry
+  });
+
+  it('needsOutbound without a recorded decision → internal{gate_missing}, and the inspector is not even called', () => {
+    let called = false;
+    const s = spec(() => { called = true; return { ok: true }; }, { needsOutbound: true });
+    expect(outcome(run(s))).toEqual({ code: 'internal', reason: 'gate_missing', rule: 'inspector_gate_missing' });
+    expect(called).toBe(false);
+    expect(run(s, REQ, { ...INPUTS, outbound: { kind: 'email', recipients: [] } }).ok).toBe(true);
+  });
+
+  it('a body over the bound is refused unread', () => {
+    let called = false;
+    const s = spec(() => { called = true; return { ok: true }; });
+    expect(outcome(run(s, { ...REQ, body: new Uint8Array(MAX_INSPECTED_BODY + 1) }))).toMatchObject({ reason: 'inspector_refused', rule: 'inspector_body_too_large' });
+    expect(called).toBe(false);
+  });
+
+  it('a throwing inspector is refused', () => {
+    expect(outcome(run(spec(() => { throw new Error('boom'); })))).toMatchObject({ reason: 'inspector_refused', rule: 'inspector_threw' });
+  });
+
+  it.each([
+    ['undefined', undefined], ['null', null], ['true', true], ['{ok:"yes"}', { ok: 'yes' }], ['{ok:true,extra}', { ok: true, reason: 'x' }],
+    ['{ok:false} without a reason', { ok: false }], ['an unknown reason', { ok: false, reason: 'nope' }], ['a Promise', Promise.resolve({ ok: true })],
+    ['an array', [{ ok: true }]], ['{ok:1}', { ok: 1 }],
+  ])('a malformed verdict (%s) is refused', (_n, v) => {
+    expect(outcome(run(spec(() => v as never)))).toMatchObject({ code: 'internal', reason: 'inspector_refused', rule: 'inspector_verdict' });
+  });
+
+  it(`an inspector that runs past ${INSPECTOR_BUDGET_MS} ms is refused, even when it approves`, () => {
+    let t = 0;
+    const now = (): number => t;
+    expect(outcome(run(spec(() => { t += INSPECTOR_BUDGET_MS + 1; return { ok: true }; }), REQ, INPUTS, now))).toMatchObject({ rule: 'inspector_slow' });
+    t = 0;
+    expect(run(spec(() => { t += INSPECTOR_BUDGET_MS; return { ok: true }; }), REQ, INPUTS, now).ok).toBe(true);
+    const broken = (): number => NaN;
+    expect(outcome(run(spec(() => ({ ok: true })), REQ, INPUTS, broken))).toMatchObject({ rule: 'inspector_slow' });
+  });
+});
+
+describe('verdicts map to the closed refusals', () => {
+  it('participant_mismatch → gate_refused{participant_mismatch}; every other refusal → internal{inspector_refused}', () => {
+    expect(outcome(run(spec(() => ({ ok: false, reason: 'participant_mismatch' }))))).toEqual({ code: 'gate_refused', reason: 'participant_mismatch', rule: 'participant_mismatch' });
+    for (const reason of ['forbidden_field', 'forbidden_destination', 'body_mismatch', 'unparseable'] as const) {
+      expect(outcome(run(spec(() => ({ ok: false, reason }))))).toEqual({ code: 'internal', reason: 'inspector_refused', rule: reason });
+    }
+    expect(run(spec(() => ({ ok: true }))).ok).toBe(true);
+  });
+
+  it('the rules list is closed and contains every rule produced', () => {
+    expect(new Set(INSPECT_RULES).size).toBe(INSPECT_RULES.length);
+  });
+});
+
+describe('what the inspector is shown', () => {
+  it('a frozen request with private copies; normalized self; fresh sets each run', () => {
+    let seenReq: InspectedRequest | null = null;
+    let seenCx: InspectionContext | null = null;
+    const s = spec((req, cx) => {
+      seenReq = req;
+      seenCx = cx;
+      req.body!.fill(0);
+      (cx.resolved as Set<string>).add('injected');
+      return { ok: true };
+    });
+    const reg = createInspectorRegistry([s]);
+    runInspector(reg, s.id, REQ, INPUTS, clock());
+    expect(new TextDecoder().decode(REQ.body!)).toBe('BEGIN:VCALENDAR');   // the caller's bytes are untouched
+    expect(Object.isFrozen(seenReq)).toBe(true);
+    expect(Object.isFrozen(seenReq!.query)).toBe(true);
+    expect(Object.isFrozen(seenReq!.query.x)).toBe(true);
+    expect(seenReq!.path).toBe('/1/calendars/home/a.ics');
+    expect([...seenCx!.self]).toEqual(['owner@example.com']);
+    expect([...seenCx!.composed]).toEqual(['c1']);
+    runInspector(reg, s.id, REQ, INPUTS, clock());
+    expect([...seenCx!.resolved]).toEqual(['r1', 'injected']);   // the earlier run's set …
+    let second: InspectionContext | null = null;
+    runInspector(createInspectorRegistry([spec((_r, cx) => { second = cx; return { ok: true }; })]), 'test-inspector', REQ, INPUTS, clock());
+    expect([...second!.resolved]).toEqual(['r1']);                 // … never reaches a later run
+  });
+});
+
+describe('the D4c-0 call state and forced values', () => {
+  it('NO_CALL_STATE: no decision, no snapshot, nothing resolved or composed; frozen', () => {
+    expect([NO_CALL_STATE.outbound(), NO_CALL_STATE.snapshot(), NO_CALL_STATE.resolved(), NO_CALL_STATE.composed()]).toEqual([null, null, [], []]);
+    expect(Object.isFrozen(NO_CALL_STATE)).toBe(true);
+  });
+
+  it.each([
+    [null, {}],
+    [{ kind: 'email', recipients: ['a@example.com'] }, {}],
+    [{ kind: 'attendee', mode: 'write', allowed: [], notify: true }, { 'calendar.sendUpdates': 'all' }],
+    [{ kind: 'attendee', mode: 'write', allowed: [], notify: false }, { 'calendar.sendUpdates': 'none' }],
+    [{ kind: 'attendee', mode: 'respond', allowed: [], notify: true }, { 'calendar.sendUpdates': 'none' }],
+  ] as [OutboundDecision | null, object][])('forcedValuesFor(%j) = %j', (o, expected) => {
+    expect(forcedValuesFor(o)).toEqual(expected);
+  });
+});
+
+describe('through the real handles and the real CalDAV declaration', () => {
+  it('event-create declares ics-participants, which is not registered in D4c-0: refused, nothing sent', async () => {
+    const t = harness({ decl: CONNECTOR_DECLS['icloud-calendar'], imap: null });
+    const e = await rejection(t.h.http({
+      route: 'event-create', method: 'PUT', host: 'p42-caldav.icloud.com', path: '/123/calendars/home/NEW.ics',
+      headers: { 'content-type': 'text/calendar; charset=utf-8', 'if-none-match': '*' }, body: 'BEGIN:VCALENDAR',
+    }));
+    expect({ code: e.code, reason: e.detail.reason }).toEqual({ code: 'internal', reason: 'inspector_refused' });
+    expect(t.egress.calls).toBe(0);
+    expect(t.lines.map((l) => JSON.parse(l))).toEqual([{ level: 'warn', event: 'upstream', cid: 'cid-canary-0001', route: 'event-create', code: 'inspector_refused', reason: 'inspector_unknown' }]);
+  });
+
+  it('the same request passes once a test inspector of that id is injected through the seam', async () => {
+    const reg = createInspectorRegistry([{ id: 'ics-participants', format: 'ics', needsOutbound: false, check: () => ({ ok: true }) }]);
+    const t = harness({ decl: CONNECTOR_DECLS['icloud-calendar'], imap: null, inspectors: reg });
+    await t.h.http({
+      route: 'event-create', method: 'PUT', host: 'p42-caldav.icloud.com', path: '/123/calendars/home/NEW.ics',
+      headers: { 'content-type': 'text/calendar; charset=utf-8', 'if-none-match': '*' }, body: 'BEGIN:VCALENDAR',
+    });
+    expect(t.egress.calls).toBe(1);
+  });
+});
+
+// =====================================================================================================================
+// D4c-0 review (B-F2): the inspector's body is its own copy of the checker's copy, examined without running any code of
+// the object it is handed.
+describe('the inspector body (B-F2)', () => {
+  it('a genuine body is copied for the inspector: its own buffer, exactly the view\'s window, and nothing it does reaches the original', () => {
+    const backing = new TextEncoder().encode('xxBEGIN:VCALENDARyy');
+    const body = new Uint8Array(backing.buffer, 2, 15);
+    let seen: Uint8Array | null = null;
+    const s = spec((r) => { seen = r.body; r.body!.fill(0x5a); return { ok: true }; });
+    expect(run(s, { ...REQ, body }).ok).toBe(true);
+    expect(seen).not.toBe(body);
+    expect(seen!.buffer).not.toBe(backing.buffer);
+    expect(seen!.byteLength).toBe(15);
+    expect(new TextDecoder().decode(backing)).toBe('xxBEGIN:VCALENDARyy');
+  });
+
+  it('a body that is not a genuine Uint8Array is refused before the inspector runs, without running any of its code', () => {
+    let ran = 0;
+    let called = false;
+    class Sub extends Uint8Array {
+      override get byteLength(): number { ran++; return 1; }
+      override slice(): Uint8Array<ArrayBuffer> { ran++; return new TextEncoder().encode('benign') as Uint8Array<ArrayBuffer>; }
+    }
+    const s = spec(() => { called = true; return { ok: true }; });
+    for (const body of [new Sub(4), new Proxy(new Uint8Array(4), { get: () => { ran++; return 1; } }), Object.setPrototypeOf(new Uint16Array(2), Uint8Array.prototype)]) {
+      expect(outcome(run(s, { ...REQ, body: body as Uint8Array }))).toEqual({ code: 'internal', reason: 'inspector_refused', rule: 'inspector_body_malformed' });
+    }
+    const detached = new Uint8Array(4);
+    structuredClone(detached.buffer, { transfer: [detached.buffer] });
+    expect(outcome(run(s, { ...REQ, body: detached }))).toEqual({ code: 'internal', reason: 'inspector_refused', rule: 'inspector_body_malformed' });
+    expect(ran).toBe(0);
+    expect(called).toBe(false);
+    expect(INSPECT_RULES).toContain('inspector_body_malformed');
+  });
+
+  it('the size bound reads the internal length, not an own or inherited byteLength', () => {
+    let called = false;
+    const big = new Uint8Array(MAX_INSPECTED_BODY + 1);
+    Object.defineProperty(big, 'byteLength', { value: 1 });
+    expect(outcome(run(spec(() => { called = true; return { ok: true }; }), { ...REQ, body: big }))).toMatchObject({ rule: 'inspector_body_too_large' });
+    expect(called).toBe(false);
+  });
+});

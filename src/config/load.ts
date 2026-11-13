@@ -103,9 +103,15 @@ export function checkOwnerHost(host: unknown, publicHostname: string): 'host_inv
   return null;
 }
 
-/** The owner-host rule for an `https://host/path` URL: no userinfo, port, query or fragment; the host as above. */
+/** Printable ASCII only (U+0021-U+007E): no control character, space, DEL or non-ASCII character anywhere in an owner URL. */
+const OWNER_URL_CHARS_RE = /^[\x21-\x7e]*$/;
+
+/**
+ * The owner-host rule for an `https://host/path` URL: printable ASCII only (anywhere, the path included), no userinfo,
+ * port, query or fragment; the host as above.
+ */
 export function checkOwnerUrl(url: unknown, publicHostname: string): 'host_invalid' | 'host_forbidden' | null {
-  if (typeof url !== 'string') return 'host_invalid';
+  if (typeof url !== 'string' || !OWNER_URL_CHARS_RE.test(url)) return 'host_invalid';
   const m = /^https:\/\/([^/?#\s]*)(?:\/[^?#\s]*)?$/.exec(url);
   return m === null ? 'host_invalid' : checkOwnerHost(m[1], publicHostname);
 }
@@ -287,7 +293,9 @@ export function synthesizeFromLegacy(cfg: Config): Synthesized {
       services.mail = {
         category: 'mail', connector: 'icloud-mail', tags,
         ops: { read: f['mail.read'], write: f['mail.write'], send: f['mail.send'] },
-        username: cfg.mail.imapUser, secret: 'APPLE_APP_PASSWORD',
+        // Today's two logins, copied field for field: IMAP as cfg.mail.imapUser, SMTP as cfg.mail.smtpUser (always set, even
+        // when equal, so the session descriptor built from this binding is the Config-derived one by construction).
+        username: cfg.mail.imapUser, smtpUsername: cfg.mail.smtpUser, secret: 'APPLE_APP_PASSWORD',
         settings: { maxConnections: cfg.imapMaxConnections, mailboxOverrides: { ...cfg.mailboxOverrides } },
       };
     }
@@ -295,13 +303,13 @@ export function synthesizeFromLegacy(cfg: Config): Synthesized {
       services.calendar = {
         category: 'calendar', connector: 'icloud-calendar', tags,
         ops: { read: f['calendar.read'], write: f['calendar.write'], send: false },
-        username: cfg.dav.user, secret: 'APPLE_APP_PASSWORD',
+        username: cfg.dav.user, smtpUsername: null, secret: 'APPLE_APP_PASSWORD',
         settings: { writableShared: [...cfg.calendarWriteShared].map(k1ToK2Icloud) },
       };
       services.contacts = {
         category: 'contacts', connector: 'icloud-contacts', tags,
         ops: { read: f['contacts.read'], write: f['contacts.write'], send: false },
-        username: cfg.dav.user, secret: 'APPLE_APP_PASSWORD', settings: {},
+        username: cfg.dav.user, smtpUsername: null, secret: 'APPLE_APP_PASSWORD', settings: {},
       };
     }
     accounts.push({
@@ -320,7 +328,7 @@ export function synthesizeFromLegacy(cfg: Config): Synthesized {
     const services: Partial<Record<CategoryId, GatewayBinding>> = {};
     if (m365.hasSecret) {
       services.mail = { category: 'mail', connector: 'graph-mail', tags: ['work'], ops: { read: f['m365.mail.read'], write: false, send: false },
-        username: null, secret: 'M365_CLIENT_SECRET', settings: {} };
+        username: null, smtpUsername: null, secret: 'M365_CLIENT_SECRET', settings: {} };
     }
     accounts.push({ id: 'm365', label: 'Microsoft 365', tags: ['work'], address: m365.address, selfAliases: [], timeZone: null,
       policy: EMPTY_POLICY, auth: { kind: 'oauth2', app: 'm365' }, services });
@@ -331,7 +339,7 @@ export function synthesizeFromLegacy(cfg: Config): Synthesized {
     const services: Partial<Record<CategoryId, GatewayBinding>> = {};
     if (gmail.hasSecret) {
       services.mail = { category: 'mail', connector: 'gmail-mail', tags: ['work'], ops: { read: f['gmail.mail.read'], write: false, send: false },
-        username: null, secret: 'GMAIL_CLIENT_SECRET', settings: {} };
+        username: null, smtpUsername: null, secret: 'GMAIL_CLIENT_SECRET', settings: {} };
     }
     accounts.push({ id: 'gmail', label: 'Gmail', tags: ['work'], address: gmail.address, selfAliases: [], timeZone: null,
       policy: EMPTY_POLICY, auth: { kind: 'oauth2', app: 'gmail' }, services });
@@ -455,15 +463,20 @@ function parseBinding(ctx: DeclaredContext, account: { id: string; tags: Tag[]; 
 
   if (spec.auth !== account.auth.kind) return raise('auth_kind_mismatch');
   let username: string | null = null;
+  let smtpUsername: string | null = null;
   let secret: string | null = null;
   if (account.auth.kind === 'password') {
-    let own: { username?: string; secret?: string } = {};
+    let own: { username?: string; smtpUsername?: string; secret?: string } = {};
     if (b.auth !== undefined) {
       const r = BindingAuthZ.safeParse(b.auth);
       if (!r.success) return raise('config_invalid');
       own = r.data;
     }
+    // An SMTP login only means something on a connector that sends (icloud-mail, imap); anywhere else it is a shape
+    // failure of the binding's auth, handled like any other (config_invalid, binding dropped).
+    if (own.smtpUsername !== undefined && !spec.ops.send) return raise('config_invalid');
     username = own.username ?? account.auth.username;
+    smtpUsername = own.smtpUsername ?? null;
     secret = own.secret ?? account.auth.secret;
   } else if (account.auth.kind === 'oauth2') {
     if (b.auth !== undefined) return raise('auth_kind_mismatch');
@@ -489,7 +502,7 @@ function parseBinding(ctx: DeclaredContext, account: { id: string; tags: Tag[]; 
   for (const op of OP_CLASSES) {
     if (ops[op] && !spec.ops[op]) { ops[op] = false; ctx.issues.add('ops_unsupported', f); }
   }
-  return { category, connector: (raw as { connector: ConnectorId }).connector, tags, ops, username, secret, settings };
+  return { category, connector: (raw as { connector: ConnectorId }).connector, tags, ops, username, smtpUsername, secret, settings };
 }
 
 function parseAccount(ctx: DeclaredContext, id: string, raw: Record<string, unknown>): GatewayAccount | null {

@@ -42,7 +42,7 @@ function calls(s: FakeState): string[] {
 }
 
 function icloud(h: Harness): SessionAccount {
-  return icloudSessionAccount(h.cfg)!;
+  return icloudSessionAccount(h.deps)!;
 }
 
 function other(h: Harness, id = 'fastmail', over: Partial<SessionAccount> = {}): SessionAccount {
@@ -518,7 +518,7 @@ describe('a missing password answers what the live code answered, ahead of the r
   it('the descriptor the config yields for a missing password (not writable) is what the check order is for', async () => {
     for (const [label, pw] of MISSING) {
       const h = await harness([], { env: envWith(pw) });
-      const account = icloudSessionAccount(h.cfg);
+      const account = icloudSessionAccount(h.deps);
       // Whether the config keeps a descriptor or not, a write session answers the live code's bare disabled.
       const e = await caught(withImapSession(h.deps, h.sctx, account, 'write', okWork));
       expect([e.code, e.detail.reason], label).toEqual(['disabled', undefined]);

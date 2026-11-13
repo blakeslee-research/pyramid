@@ -34,7 +34,7 @@ async function fp1(password: string): Promise<string> {
 }
 
 function send(h: Harness, m: SmtpSubmission): Promise<void> {
-  return submitSmtp(h.deps, h.sctx, icloudSessionAccount(h.cfg), m);
+  return submitSmtp(h.deps, h.sctx, icloudSessionAccount(h.deps), m);
 }
 
 describe('today\'s sequence', () => {
@@ -181,7 +181,7 @@ describe('a missing password is answered before the read-only check (SEC-84)', (
   it('undefined, empty and non-string password: a bare disabled for a writable, a not-writable and an absent descriptor; nothing called', async () => {
     const m = submission();
     const good = await harness([]);
-    const base = icloudSessionAccount(good.cfg)!;
+    const base = icloudSessionAccount(good.deps)!;
     const descriptors: [string, typeof base | null][] = [['writable', base], ['not writable', Object.freeze({ ...base, writable: false })], ['absent', null]];
     for (const [label, pw] of MISSING) {
       for (const [dlabel, account] of descriptors) {
@@ -201,7 +201,7 @@ describe('a missing password is answered before the read-only check (SEC-84)', (
     const m = submission();
     for (const [label, pw] of MISSING) {
       const h = await harness([], { env: { APPLE_APP_PASSWORD: pw } as unknown as Record<string, string> });
-      const e = await caught(submitSmtp(h.deps, h.sctx, icloudSessionAccount(h.cfg), m));
+      const e = await caught(submitSmtp(h.deps, h.sctx, icloudSessionAccount(h.deps), m));
       expect([e.code, e.detail.reason], label).toEqual(['disabled', undefined]);
       expect(h.state.calls, label).toEqual([]);
     }
@@ -210,7 +210,7 @@ describe('a missing password is answered before the read-only check (SEC-84)', (
   it('password present but the account not writable: disabled{read_only} before any storage or network call', async () => {
     const m = submission();
     const h = await harness([]);
-    const ro = Object.freeze({ ...icloudSessionAccount(h.cfg)!, writable: false });
+    const ro = Object.freeze({ ...icloudSessionAccount(h.deps)!, writable: false });
     expect(await caught(submitSmtp(h.deps, h.sctx, ro, m))).toMatchObject({ code: 'disabled', detail: { reason: 'read_only' } });
     expect(h.state.calls).toEqual([]);
     expect(h.connector.calls).toEqual([]);

@@ -1,0 +1,1157 @@
+// SEC-76 / SEC-98 / SEC-108 (GATEWAY-P4c plan §5(e), §7 W2): the route-spec checker of src/gateway/routes.ts.
+// Compile (every problem code, fail closed, no value echoed), bind (setting-derived hosts), and check (one accepting and
+// several refusing cases per rule; forced-query override attempts; capture extraction; limits at the boundary; the
+// create/replace precondition rule; a canary placed everywhere and absent from every refusal, problem and error; and a
+// seeded property test: check never throws, an accepted request re-checks identically from the returned target, and
+// the target differs from the input only by the forced pairs). Synthetic declarations only: no real manifest, no
+// registry.
+import { describe, expect, it } from 'vitest';
+import {
+  bindSettings, type BoundChecker, boundHosts, checkHost, checkRequest, type CheckResult, COMPILE_PROBLEM_CODES, compileManifest, copyBytes, CORE_QUERY_KEYS, genuineByteLength,
+  type CompileProblem, type CompileProblemCode, type ForcedValues, MAX_HEADER_VALUE, MAX_HEADERS, MAX_PATHNAME, MAX_QUERY_PAIRS,
+  MAX_TARGET, parseTarget, REFUSAL_RULES, type RefusalRule, type RouteMatch, type RouteRefusal, TARGET_RULES,
+} from '../../../src/gateway/routes';
+
+const PUBLIC = 'pyramid.example.net';
+const CANARY = 'zqCANARYq7';
+const Settings = { safeParse: (x: unknown) => ({ success: true as const, data: x }) };
+const LIMITS = { concurrency: 2, requestMs: 30_000, maxResponseBytes: 1_048_576 } as const;
+const EV = '/[0-9]+/calendars/(?<owner>[^/]+)/(?<item>[^/]+\\.ics)';
+
+/** A CalDAV-shaped declaration as the plan's §4 table describes it, with the create/replace conditional field. */
+const DAV = {
+  id: 'test-caldav', category: 'calendar', label: 'Test', contract: 1, settings: Settings, limits: LIMITS, baseCapabilities: [],
+  auth: { kind: 'password', protocols: ['http-basic'] },
+  egress: {
+    http: [{
+      name: 'caldav', host: { fixed: 'caldav.example.com' }, alsoHosts: [{ labels: 'p[0-9]{1,3}-caldav', suffix: 'example.com' }],
+      extraHostsSetting: 'extraHosts', auth: 'basic',
+      routes: [
+        { name: 'principal', method: 'PROPFIND', path: '/', class: 'read', headers: ['depth', 'content-type'], maxBodyBytes: 4096 },
+        { name: 'home-list', method: 'PROPFIND', path: '/[0-9]+/calendars/', class: 'read', headers: ['depth', 'content-type'], maxBodyBytes: 4096 },
+        { name: 'events-query', method: 'REPORT', path: '/[0-9]+/calendars/(?<owner>[^/]+)/', class: 'read', owner: 'owner',
+          headers: ['depth', 'content-type'], maxBodyBytes: 65_536 },
+        { name: 'event-get', method: 'GET', path: EV, class: 'read', item: 'item', owner: 'owner',
+          snapshot: { owner: 'path', etag: 'header', parse: 'ics-participants' } },
+        { name: 'event-create', method: 'PUT', path: EV, class: 'write', item: 'item', owner: 'owner', conditional: 'create',
+          headers: ['content-type', 'if-none-match'], inspect: 'ics-participants', maxBodyBytes: 1000 },
+        { name: 'event-put', method: 'PUT', path: EV, class: 'write', item: 'item', owner: 'owner', requiresSnapshot: true, overwrites: true,
+          conditional: 'match', headers: ['content-type', 'if-match'], inspect: 'ics-participants', maxBodyBytes: 1000 },
+        { name: 'event-delete', method: 'DELETE', path: EV, class: 'write', item: 'item', owner: 'owner', requiresSnapshot: true,
+          overwrites: true, conditional: 'match', headers: ['if-match'] },
+      ],
+    }],
+  },
+} as const;
+
+/** Graph/Gmail-shaped read routes with today's query keys, plus a Google-Calendar-shaped forced-query write. */
+const REST = {
+  id: 'test-rest', category: 'mail', label: 'Test', contract: 1, settings: Settings, limits: LIMITS, baseCapabilities: [],
+  auth: { kind: 'oauth2', provider: 'microsoft', scopes: { read: ['Mail.Read'], write: [] } },
+  egress: {
+    http: [{
+      name: 'graph', host: { fixed: 'graph.example.com' }, auth: 'bearer',
+      routes: [
+        { name: 'folders', method: 'GET', path: '/v1\\.0/me/mailFolders', class: 'read', query: { allowed: ['$select', '$top', '$skiptoken'] } },
+        { name: 'well-known', method: 'GET', path: '/v1\\.0/me/mailFolders/(?:inbox|drafts|sentitems)', class: 'read', query: { allowed: ['$select'] } },
+        { name: 'folder', method: 'GET', path: '/v1\\.0/me/mailFolders/(?<folder>[A-Za-z0-9_%-]+)', class: 'read', query: { allowed: ['$select'] } },
+        { name: 'messages-list', method: 'GET', path: '/v1\\.0/me/mailFolders/(?<folder>[A-Za-z0-9_%-]+)/messages', class: 'read',
+          query: { allowed: ['$select', '$expand', '$top', '$filter', '$orderby', '$search', '$skiptoken', '$skip'] } },
+        { name: 'message-raw', method: 'GET', path: '/v1\\.0/me/messages/(?<item>[A-Za-z0-9_%-]+)/\\$value', class: 'read', item: 'item',
+          maxResponseBytes: 524_288 },
+        { name: 'gmail-message', method: 'GET', path: '/gmail/v1/users/me/messages/(?<item>[0-9a-f]{1,32})', class: 'read', item: 'item',
+          query: { allowed: ['format', 'metadataHeaders'] } },
+        { name: 'event-get', method: 'GET', path: '/calendar/v3/calendars/(?<owner>[^/]+)/events/(?<item>[^/]+)', class: 'read',
+          item: 'item', owner: 'owner', snapshot: { owner: 'path', etag: { json: '/etag' } } },
+        { name: 'event-patch', method: 'PATCH', path: '/calendar/v3/calendars/(?<owner>[^/]+)/events/(?<item>[^/]+)', class: 'write',
+          item: 'item', owner: 'owner', requiresSnapshot: true, overwrites: true, conditional: 'match', headers: ['content-type', 'if-match'],
+          query: { allowed: ['conferenceDataVersion'], forced: { sendUpdates: 'calendar.sendUpdates' } }, maxBodyBytes: 65_536,
+          inspect: 'google-event-json' },
+      ],
+    }],
+  },
+} as const;
+
+/** Odd shapes the real manifests do not need: a capture that can end inside an escape, many headers, a second endpoint,
+ *  a forced key that is not a core key. */
+const MISC = {
+  id: 'test-misc', category: 'contacts', label: 'Test', contract: 1, settings: Settings, limits: LIMITS, baseCapabilities: [],
+  auth: { kind: 'password', protocols: ['http-basic'] },
+  egress: {
+    http: [
+      {
+        name: 'misc', host: { fixed: 'api.example.com' }, auth: 'basic',
+        routes: [
+          { name: 'split', method: 'GET', path: '/s/(?<x>[a-z%]+)[0-9][0-9]', class: 'read', item: 'x' },
+          { name: 'many-headers', method: 'POST', path: '/h', class: 'write', maxBodyBytes: 16,
+            headers: Array.from({ length: MAX_HEADERS }, (_, i) => `x-h${i}`) },
+          { name: 'notify', method: 'POST', path: '/n', class: 'write', query: { allowed: ['a'], forced: { notifyMode: 'calendar.sendUpdates' } } },
+        ],
+      },
+      { name: 'other', host: { fixed: 'other.example.com' }, auth: 'none', routes: [{ name: 'o', method: 'GET', path: '/o', class: 'read' }] },
+    ],
+  },
+} as const;
+
+function bind(decl: unknown, settings: unknown = {}): BoundChecker {
+  const c = compileManifest(decl, PUBLIC);
+  if (!c.ok) throw new Error(`fixture does not compile: ${JSON.stringify(c.problems)}`);
+  const b = bindSettings(c.manifest, settings);
+  if (!b.ok) throw new Error(`fixture does not bind: ${JSON.stringify(b.problems)}`);
+  return b.checker;
+}
+const dav = bind(DAV, { extraHosts: ['dav-extra.example.org'] });
+const rest = bind(REST);
+const misc = bind(MISC);
+
+function ok(r: CheckResult): RouteMatch {
+  if (!r.ok) throw new Error(`expected a match, got ${r.reason}/${r.rule}`);
+  return r;
+}
+function refused(r: CheckResult): RouteRefusal {
+  if (r.ok) throw new Error(`expected a refusal, got a match on ${r.route}`);
+  return r;
+}
+const enc = new TextEncoder();
+const EVPATH = '/123456/calendars/home/abc.def%40example.com.ics';
+
+/** Clone a declaration and apply edits (plain data; the settings schema object is kept). */
+type Loose = any; // eslint-disable-line @typescript-eslint/no-explicit-any
+function edit(decl: unknown, f: (d: Loose) => void): unknown {
+  const { settings, ...data } = decl as { settings: unknown };
+  const copy = JSON.parse(JSON.stringify(data)) as Record<string, unknown>;
+  copy.settings = settings;
+  f(copy);
+  return copy;
+}
+const R0 = { name: 'r', method: 'GET', path: '/a/(?<id>[a-z]+)', class: 'read' };
+function withRoutes(...routes: unknown[]): unknown {
+  return edit(DAV, (d) => { d.egress.http[0].routes = routes; });
+}
+function problemsOf(decl: unknown): readonly CompileProblem[] {
+  const c = compileManifest(decl, PUBLIC);
+  return c.ok ? [] : c.problems;
+}
+
+// =====================================================================================================================
+
+describe('compile: accepted declarations', () => {
+  it('compiles the three fixtures into frozen, opaque handles', () => {
+    const c = compileManifest(DAV, PUBLIC);
+    expect(c.ok).toBe(true);
+    if (!c.ok) return;
+    expect(c.manifest.id).toBe('test-caldav');
+    expect(c.manifest.endpoints).toEqual(['caldav']);
+    expect(c.manifest.routes).toEqual(['principal', 'home-list', 'events-query', 'event-get', 'event-create', 'event-put', 'event-delete']);
+    expect(Object.isFrozen(c)).toBe(true);
+    expect(Object.isFrozen(c.manifest)).toBe(true);
+    expect(Object.isFrozen(c.manifest.routes)).toBe(true);
+    expect(Object.keys(c.manifest).sort()).toEqual(['endpoints', 'id', 'routes']);
+  });
+
+  it('a forged handle is not a checker', () => {
+    const forgedManifest = { id: 'test-caldav', endpoints: ['caldav'], routes: ['principal'] };
+    expect(bindSettings(forgedManifest, {})).toEqual({ ok: false, problems: [{ code: 'checker_unknown' }] });
+    const forged = { id: 'test-caldav' } as BoundChecker;
+    expect(checkRequest(forged, 'caldav', { route: 'principal', method: 'PROPFIND', path: '/' })).toEqual(
+      { ok: false, reason: 'route_refused', rule: 'checker_unknown', route: null });
+    expect(checkHost(forged, 'caldav', 'caldav.example.com')).toBe('checker_unknown');
+    expect(boundHosts(forged)).toBeNull();
+  });
+
+  it('later changes to the declaration object do not change the compiled checker', () => {
+    const d = edit(REST, () => undefined) as Loose;
+    const c = compileManifest(d, PUBLIC);
+    if (!c.ok) throw new Error('fixture');
+    d.egress.http[0].routes[0].query.allowed.push('$expand');
+    d.egress.http[0].routes[0].path = '/.*';
+    d.egress.http[0].host.fixed = 'evil.example.com';
+    const b = bindSettings(c.manifest, {});
+    if (!b.ok) throw new Error('fixture');
+    expect(refused(checkRequest(b.checker, 'graph', { route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders?$expand=x' })).rule).toBe('query_key_unknown');
+    expect(ok(checkRequest(b.checker, 'graph', { route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders' })).host).toBe('graph.example.com');
+  });
+});
+
+describe('compile: every problem code, failing closed', () => {
+  const endpoints = (n: number, routesEach = 1): unknown[] => Array.from({ length: n }, (_, i) => ({
+    name: `e${i}`, host: { fixed: `e${i}.example.com` }, auth: 'basic',
+    routes: Array.from({ length: routesEach }, (_, j) => ({ name: `r${i}-${j}`, method: 'GET', path: `/r${j}`, class: 'read' })),
+  }));
+  const W = { ...R0, method: 'PUT', class: 'write', maxBodyBytes: 9 };
+  const D = { ...R0, method: 'DELETE', class: 'write' };
+  const P = { ...R0, method: 'PATCH', class: 'write', maxBodyBytes: 9 };
+  /** The three fields every DELETE, PATCH and replacing PUT must carry (B-F1). */
+  const BOUND = { requiresSnapshot: true, overwrites: true, conditional: 'match' } as const;
+  const CASES: readonly [string, unknown, CompileProblemCode][] = [
+    ['not an object', 'decl', 'declaration_malformed'],
+    ['null', null, 'declaration_malformed'],
+    ['a bad connector id', edit(DAV, (d) => { d.id = 'Bad_Id'; }), 'connector_id_invalid'],
+    ['an unknown auth kind', edit(DAV, (d) => { d.auth = { kind: 'apikey' }; }), 'auth_invalid'],
+    ['an unknown password protocol', edit(DAV, (d) => { d.auth.protocols = ['pop3']; }), 'auth_invalid'],
+    ['a custom slot name', edit(DAV, (d) => { d.auth = { kind: 'custom', slots: ['Key'] }; }), 'auth_invalid'],
+    ['a response limit over 8 MiB', edit(DAV, (d) => { d.limits.maxResponseBytes = 9 * 1024 * 1024; }), 'limits_invalid'],
+    ['no request deadline', edit(DAV, (d) => { delete d.limits.requestMs; }), 'limits_invalid'],
+    ['egress not an object', edit(DAV, (d) => { d.egress = null; }), 'egress_invalid'],
+    ['http not an array', edit(DAV, (d) => { d.egress.http = {}; }), 'egress_invalid'],
+    ['nine endpoints', edit(DAV, (d) => { d.egress.http = endpoints(9); }), 'too_many_endpoints'],
+    ['129 routes', edit(DAV, (d) => { d.egress.http = endpoints(3, 43); }), 'too_many_routes'],
+    ['an IMAP host pattern', edit(DAV, (d) => { d.egress.imap = { host: { labels: 'imap', suffix: 'example.com' } }; }), 'mail_host_pattern'],
+    ['SMTP port 25', edit(DAV, (d) => { d.egress.smtp = { host: { fixed: 'smtp.example.com' }, ports: [25] }; }), 'smtp_ports_invalid'],
+    ['SMTP ports duplicated', edit(DAV, (d) => { d.egress.smtp = { host: { fixed: 'smtp.example.com' }, ports: [587, 587] }; }), 'smtp_ports_invalid'],
+    ['a port setting name', edit(DAV, (d) => { d.egress.smtp = { host: { fixed: 'smtp.example.com' }, ports: [587], portSetting: '1port' }; }), 'port_setting_invalid'],
+    ['an endpoint that is not an object', edit(DAV, (d) => { d.egress.http = ['caldav']; }), 'endpoint_malformed'],
+    ['an unknown endpoint field', edit(DAV, (d) => { d.egress.http[0].hosts = []; }), 'endpoint_unknown_field'],
+    ['an endpoint name', edit(DAV, (d) => { d.egress.http[0].name = 'CalDAV'; }), 'endpoint_name_invalid'],
+    ['a duplicate endpoint', edit(DAV, (d) => { d.egress.http = endpoints(2); d.egress.http[1].name = 'e0'; d.egress.http[1].routes[0].name = 'x'; }), 'endpoint_name_duplicate'],
+    ['an unknown endpoint auth', edit(DAV, (d) => { d.egress.http[0].auth = 'digest'; }), 'endpoint_auth_invalid'],
+    ['bearer on a password manifest', edit(DAV, (d) => { d.egress.http[0].auth = 'bearer'; }), 'endpoint_auth_mismatch'],
+    ['basic on an OAuth manifest', edit(REST, (d) => { d.egress.http[0].auth = 'basic'; }), 'endpoint_auth_mismatch'],
+    ['basic without http-basic', edit(DAV, (d) => { d.auth.protocols = ['imap', 'smtp']; }), 'basic_without_http_basic'],
+    ['secret headers on a basic endpoint', edit(DAV, (d) => { d.egress.http[0].secretHeaders = ['x-key']; }), 'secret_headers_not_custom'],
+    ['an uppercase secret header', edit(DAV, (d) => { d.auth = { kind: 'custom', slots: ['key'] }; Object.assign(d.egress.http[0], { auth: 'custom', secretHeaders: ['X-Key'] }); }), 'secret_header_invalid'],
+    ['authorization as a secret header', edit(DAV, (d) => { d.auth = { kind: 'custom', slots: ['key'] }; Object.assign(d.egress.http[0], { auth: 'custom', secretHeaders: ['authorization'] }); }), 'secret_header_forbidden'],
+    ['an entry host pattern', edit(DAV, (d) => { d.egress.http[0].host = { labels: 'p[0-9]+', suffix: 'example.com' }; }), 'entry_host_pattern'],
+    ['an IP entry host', edit(DAV, (d) => { d.egress.http[0].host = { fixed: '127.0.0.1' }; }), 'host_fixed_invalid'],
+    ['a forbidden entry host', edit(DAV, (d) => { d.egress.http[0].host = { fixed: 'x.workers.dev' }; }), 'host_fixed_forbidden'],
+    ['a one-label suffix', edit(DAV, (d) => { d.egress.http[0].alsoHosts = [{ labels: 'p1', suffix: 'com' }]; }), 'host_suffix_too_short'],
+    ['a suffix-escaping label pattern', edit(DAV, (d) => { d.egress.http[0].alsoHosts = [{ labels: '.*', suffix: 'example.com' }]; }), 'host_label_pattern_invalid'],
+    ['alsoHosts not an array', edit(DAV, (d) => { d.egress.http[0].alsoHosts = { fixed: 'a.example.com' }; }), 'also_hosts_invalid'],
+    ['a host decl with two kinds', edit(DAV, (d) => { d.egress.http[0].alsoHosts = [{ fixed: 'a.example.com', setting: 'x' }]; }), 'host_decl_invalid'],
+    ['a host setting name', edit(DAV, (d) => { d.egress.http[0].host = { setting: '9root' }; }), 'host_setting_name_invalid'],
+    ['an extras setting name', edit(DAV, (d) => { d.egress.http[0].extraHostsSetting = 'extra hosts'; }), 'extra_hosts_setting_invalid'],
+    ['routes not an array', edit(DAV, (d) => { d.egress.http[0].routes = 'principal'; }), 'routes_invalid'],
+    ['a route that is not an object', withRoutes('principal'), 'route_malformed'],
+    ['requiresSnapshot not a boolean', withRoutes({ ...R0, requiresSnapshot: 'yes' }), 'route_malformed'],
+    ['a misspelt route field', withRoutes({ ...R0, requireSnapshot: true }), 'route_unknown_field'],
+    ['a route name', withRoutes({ ...R0, name: 'Route!' }), 'route_name_invalid'],
+    ['a duplicate route name', withRoutes(R0, { ...R0, path: '/b' }), 'route_name_duplicate'],
+    ['a duplicate route name across endpoints', edit(DAV, (d) => { d.egress.http = endpoints(2); d.egress.http[1].routes[0].name = 'r0-0'; }), 'route_name_duplicate'],
+    ['a lowercase method', withRoutes({ ...R0, method: 'get' }), 'route_method_invalid'],
+    ['an unknown method', withRoutes({ ...R0, method: 'MKCOL' }), 'route_method_invalid'],
+    ['an unknown class', withRoutes({ ...R0, class: 'admin' }), 'route_class_invalid'],
+    ['a read PUT', withRoutes({ ...R0, method: 'PUT', maxBodyBytes: 10 }), 'route_class_mismatch'],
+    ['a read DELETE', withRoutes({ ...R0, method: 'DELETE' }), 'route_class_mismatch'],
+    ['a top-level alternation', withRoutes({ ...R0, path: '/a|/b' }), 'route_path_invalid'],
+    ['an unrooted path', withRoutes({ ...R0, path: '.*' }), 'route_path_invalid'],
+    ['a query that is not an object', withRoutes({ ...R0, query: 'a' }), 'query_malformed'],
+    ['a query with an unknown field', withRoutes({ ...R0, query: { allowed: [], deny: [] } }), 'query_malformed'],
+    ['allowed not an array', withRoutes({ ...R0, query: { allowed: 'a' } }), 'query_malformed'],
+    ['an encoded allowed key', withRoutes({ ...R0, query: { allowed: ['%24top'] } }), 'query_key_invalid'],
+    ['an allowed key with a space', withRoutes({ ...R0, query: { allowed: ['a b'] } }), 'query_key_invalid'],
+    ['keys differing by case', withRoutes({ ...R0, query: { allowed: ['top', 'TOP'] } }), 'query_key_duplicate'],
+    ['sendUpdates allowed', withRoutes({ ...R0, query: { allowed: ['sendUpdates'] } }), 'query_key_forbidden'],
+    ['SENDNOTIFICATIONS allowed', withRoutes({ ...R0, query: { allowed: ['SENDNOTIFICATIONS'] } }), 'query_key_forbidden'],
+    ['an unknown forced kind', withRoutes({ ...R0, query: { allowed: [], forced: { x: 'mail.anything' } } }), 'forced_kind_invalid'],
+    ['a forced key also allowed (other case)', withRoutes({ ...R0, query: { allowed: ['notify'], forced: { Notify: 'calendar.sendUpdates' } } }), 'forced_key_allowed'],
+    ['headers not an array', withRoutes({ ...R0, headers: 'depth' }), 'headers_malformed'],
+    ['an uppercase header', withRoutes({ ...R0, headers: ['Depth'] }), 'header_name_invalid'],
+    ['a duplicate header', withRoutes({ ...R0, headers: ['depth', 'depth'] }), 'header_duplicate'],
+    ['cookie listed', withRoutes({ ...R0, headers: ['cookie'] }), 'header_forbidden'],
+    ['content-length listed', withRoutes({ ...R0, headers: ['content-length'] }), 'header_forbidden'],
+    ['a method override listed', withRoutes({ ...R0, headers: ['x-http-method-override'] }), 'header_forbidden'],
+    ['a negative body limit', withRoutes({ ...R0, method: 'POST', maxBodyBytes: -1 }), 'body_limit_invalid'],
+    ['a fractional body limit', withRoutes({ ...R0, method: 'POST', maxBodyBytes: 1.5 }), 'body_limit_invalid'],
+    ['a body limit over 8 MiB', withRoutes({ ...R0, method: 'POST', maxBodyBytes: 9 * 1024 * 1024 }), 'body_limit_invalid'],
+    ['a body on GET', withRoutes({ ...R0, maxBodyBytes: 10 }), 'body_not_allowed'],
+    ['a response limit raising the manifest\'s', withRoutes({ ...R0, maxResponseBytes: 2_000_000 }), 'response_limit_invalid'],
+    ['an inspector id', withRoutes({ ...R0, inspect: 'ICS' }), 'inspector_id_invalid'],
+    ['item naming no capture', withRoutes({ ...R0, item: 'event' }), 'capture_unknown'],
+    ['item whose name only appears as text', withRoutes({ ...R0, path: '/a/(?<x>[a-z]+)/id', item: 'id' }), 'capture_unknown'],
+    ['owner naming no capture', withRoutes({ ...R0, owner: 'calendar' }), 'capture_unknown'],
+    ['a snapshot owner of an unknown kind', withRoutes({ ...R0, item: 'id', owner: 'id', snapshot: { owner: 'body', etag: 'header' } }), 'snapshot_invalid'],
+    ['a snapshot JSON pointer', withRoutes({ ...R0, item: 'id', snapshot: { owner: { json: 'calendar/id' }, etag: 'header' } }), 'snapshot_invalid'],
+    ['a snapshot field', withRoutes({ ...R0, item: 'id', owner: 'id', snapshot: { owner: 'path', etag: 'header', store: true } }), 'snapshot_invalid'],
+    ['a snapshot on a write route', withRoutes({ ...W, item: 'id', owner: 'id', snapshot: { owner: 'path', etag: 'header' } }), 'snapshot_shape'],
+    ['a snapshot without item', withRoutes({ ...R0, owner: 'id', snapshot: { owner: 'path', etag: 'header' } }), 'snapshot_shape'],
+    ['a path-owned snapshot without owner', withRoutes({ ...R0, item: 'id', snapshot: { owner: 'path', etag: 'header' } }), 'snapshot_shape'],
+    ['requiresSnapshot without owner', withRoutes({ ...D, item: 'id', requiresSnapshot: true }), 'requires_snapshot_captures'],
+    ['requiresSnapshot on a read route', withRoutes({ ...R0, item: 'id', owner: 'id', requiresSnapshot: true }), 'requires_snapshot_read_route'],
+    ['overwrites without requiresSnapshot', withRoutes({ ...D, item: 'id', owner: 'id', overwrites: true }), 'overwrites_without_snapshot'],
+    ['an unknown conditional', withRoutes({ ...W, conditional: 'always' }), 'conditional_invalid'],
+    ['create on a snapshot-bound route', withRoutes({ ...W, item: 'id', owner: 'id', requiresSnapshot: true, headers: ['if-none-match'], conditional: 'create' }), 'conditional_binding'],
+    ['create on a DELETE', withRoutes({ ...D, headers: ['if-none-match'], conditional: 'create' }), 'conditional_binding'],
+    ['match on an unbound route', withRoutes({ ...W, headers: ['if-match'], conditional: 'match' }), 'conditional_binding'],
+    ['create without listing if-none-match', withRoutes({ ...W, headers: ['content-type'], conditional: 'create' }), 'conditional_headers'],
+    ['create also listing if-match', withRoutes({ ...W, headers: ['if-none-match', 'if-match'], conditional: 'create' }), 'conditional_headers'],
+    ['match also listing if-none-match', withRoutes({ ...D, item: 'id', owner: 'id', requiresSnapshot: true, headers: ['if-match', 'if-none-match'], conditional: 'match' }), 'conditional_headers'],
+    ['an overwriting DELETE without match', withRoutes({ ...D, item: 'id', owner: 'id', requiresSnapshot: true, overwrites: true, headers: ['if-match'] }), 'overwrites_unconditional'],
+    ['an overwriting PUT without match', withRoutes({ ...W, item: 'id', owner: 'id', requiresSnapshot: true, overwrites: true, headers: ['if-match'] }), 'overwrites_unconditional'],
+    // Overlaps. Since the D4c-0 review (B-F1) an unbound PUT or DELETE no longer compiles at all (conditional_missing,
+    // below), so the overlapping pairs are built from routes that compile on their own.
+    ['two overlapping create PUT routes', withRoutes(
+      { name: 'create', method: 'PUT', path: EV, class: 'write', maxBodyBytes: 9, headers: ['if-none-match'], conditional: 'create' },
+      { name: 'put2', method: 'PUT', path: '/[0-9]+/calendars/[^/]+/[^/]+', class: 'write', maxBodyBytes: 9, headers: ['if-none-match'], conditional: 'create' }), 'route_overlap'],
+    ['two overlapping match PUT routes', withRoutes(
+      { name: 'put', method: 'PUT', path: EV, class: 'write', maxBodyBytes: 9, item: 'item', owner: 'owner', ...BOUND, headers: ['if-match'] },
+      { name: 'put2', method: 'PUT', path: EV, class: 'write', maxBodyBytes: 9, item: 'item', owner: 'owner', ...BOUND, headers: ['if-match'] }), 'route_overlap'],
+    ['a plain read overlapping an inspected read', withRoutes(R0, { ...R0, name: 'r2', path: '/a/(?:inbox|x)', inspect: 'ics-participants' }), 'route_overlap'],
+    ['a read PROPFIND overlapping a write PROPFIND', withRoutes({ ...R0, method: 'PROPFIND' }, { ...R0, name: 'w', method: 'PROPFIND', class: 'write' }), 'route_overlap'],
+    ['two overlapping write POST routes', withRoutes({ ...R0, method: 'POST', class: 'write' }, { ...R0, name: 'w', method: 'POST', class: 'write' }), 'route_overlap'],
+    ['a plain read overlapping a forced-query read', withRoutes(R0, { ...R0, name: 'f', query: { allowed: [], forced: { sendUpdates: 'calendar.sendUpdates' } } }), 'route_overlap'],
+    ['two overlapping bound DELETE routes', withRoutes(
+      { ...D, name: 'del', item: 'id', owner: 'id', ...BOUND, headers: ['if-match'] },
+      { ...D, name: 'del2', item: 'id', owner: 'id', ...BOUND, headers: ['if-match'] }), 'route_overlap'],
+    // Destructive methods (B-F1, B-N2): every missing or contradictory field, per method.
+    ['a read POST', withRoutes({ ...R0, method: 'POST' }), 'route_class_mismatch'],
+    ['a read POST with a body', withRoutes({ ...R0, method: 'POST', maxBodyBytes: 9 }), 'route_class_mismatch'],
+    ['a PUT without conditional', withRoutes({ ...W, headers: ['if-none-match'] }), 'conditional_missing'],
+    ['a PUT with the snapshot and overwrite but no conditional', withRoutes({ ...W, item: 'id', owner: 'id', requiresSnapshot: true, overwrites: true, headers: ['if-match'] }), 'conditional_missing'],
+    ['a match PUT without requiresSnapshot', withRoutes({ ...W, item: 'id', owner: 'id', overwrites: true, conditional: 'match', headers: ['if-match'] }), 'requires_snapshot_missing'],
+    ['a match PUT without overwrites', withRoutes({ ...W, item: 'id', owner: 'id', requiresSnapshot: true, conditional: 'match', headers: ['if-match'] }), 'overwrites_missing'],
+    ['a create PUT with overwrites', withRoutes({ ...W, item: 'id', owner: 'id', overwrites: true, conditional: 'create', headers: ['if-none-match'] }), 'conditional_binding'],
+    ['a create PUT with requiresSnapshot and overwrites', withRoutes({ ...W, item: 'id', owner: 'id', ...BOUND, conditional: 'create', headers: ['if-none-match'] }), 'conditional_binding'],
+    ['a plain DELETE', withRoutes({ ...D }), 'conditional_missing'],
+    ['a DELETE without conditional', withRoutes({ ...D, item: 'id', owner: 'id', requiresSnapshot: true, overwrites: true, headers: ['if-match'] }), 'conditional_missing'],
+    ['a DELETE without requiresSnapshot', withRoutes({ ...D, item: 'id', owner: 'id', overwrites: true, conditional: 'match', headers: ['if-match'] }), 'requires_snapshot_missing'],
+    ['a DELETE without overwrites', withRoutes({ ...D, item: 'id', owner: 'id', requiresSnapshot: true, conditional: 'match', headers: ['if-match'] }), 'overwrites_missing'],
+    ['a create DELETE', withRoutes({ ...D, item: 'id', owner: 'id', ...BOUND, conditional: 'create', headers: ['if-none-match'] }), 'conditional_binding'],
+    ['a plain PATCH', withRoutes({ ...P }), 'conditional_missing'],
+    ['a PATCH without conditional', withRoutes({ ...P, item: 'id', owner: 'id', requiresSnapshot: true, overwrites: true, headers: ['if-match'] }), 'conditional_missing'],
+    ['a PATCH without requiresSnapshot', withRoutes({ ...P, item: 'id', owner: 'id', overwrites: true, conditional: 'match', headers: ['if-match'] }), 'requires_snapshot_missing'],
+    ['a PATCH without overwrites', withRoutes({ ...P, item: 'id', owner: 'id', requiresSnapshot: true, conditional: 'match', headers: ['if-match'] }), 'overwrites_missing'],
+    ['a create PATCH', withRoutes({ ...P, item: 'id', owner: 'id', ...BOUND, conditional: 'create', headers: ['if-none-match'] }), 'conditional_binding'],
+    ['an overwriting PATCH without match', withRoutes({ ...P, item: 'id', owner: 'id', requiresSnapshot: true, overwrites: true, headers: ['if-match'] }), 'overwrites_unconditional'],
+    ['a reserved connector id (dav)', edit(DAV, (d) => { d.id = 'dav'; }), 'connector_id_reserved'],
+    ['a reserved connector id (mail)', edit(DAV, (d) => { d.id = 'mail'; }), 'connector_id_reserved'],
+    ['an alias of a core key allowed (send_updates)', withRoutes({ ...R0, query: { allowed: ['send_updates'] } }), 'query_key_forbidden'],
+    ['an alias of a core key allowed (Send-Notifications)', withRoutes({ ...R0, query: { allowed: ['Send-Notifications'] } }), 'query_key_forbidden'],
+  ];
+  for (const [label, decl, code] of CASES) {
+    it(`${label} → ${code}, and no checker`, () => {
+      const c = compileManifest(decl, PUBLIC);
+      expect(c.ok).toBe(false);
+      if (c.ok) return;
+      expect(c.problems.map((p) => p.code)).toContain(code);
+      expect(Object.isFrozen(c.problems)).toBe(true);
+    });
+  }
+
+  it('covers every compile code (route_overlap_undecided is the intersection budget, tested in patterns.test.ts)', () => {
+    const seen = new Set(CASES.map(([, , c]) => c));
+    for (const c of COMPILE_PROBLEM_CODES) if (c !== 'route_overlap_undecided') expect(seen.has(c), c).toBe(true);
+  });
+
+  it('the compliant shape of each destructive method compiles, and nothing weaker does (B-F1, B-N2)', () => {
+    const good: unknown[] = [
+      { ...W, headers: ['if-none-match'], conditional: 'create' },
+      { ...W, item: 'id', owner: 'id', ...BOUND, headers: ['if-match'] },
+      { ...D, item: 'id', owner: 'id', ...BOUND, headers: ['if-match'] },
+      { ...P, item: 'id', owner: 'id', ...BOUND, headers: ['if-match'] },
+      { ...R0, method: 'POST', class: 'write' },
+      { ...R0, method: 'POST', class: 'write', item: 'id', owner: 'id', requiresSnapshot: true },
+      { ...R0, method: 'PROPFIND', class: 'read' }, { ...R0, method: 'REPORT', class: 'read' },
+    ];
+    for (const r of good) expect(problemsOf(withRoutes(r)), JSON.stringify(r)).toEqual([]);
+    // Every subset of the three fields on DELETE and PATCH except all three, and every PUT shape except the two, fails.
+    const subsets = [0, 1, 2, 3, 4, 5, 6].map((m) => ({
+      ...(m & 1 ? { requiresSnapshot: true } : {}), ...(m & 2 ? { overwrites: true } : {}), ...(m & 4 ? { conditional: 'match' } : {}),
+    }));
+    for (const base of [D, P, W]) {
+      for (const s of subsets) {
+        const r = { ...base, item: 'id', owner: 'id', headers: ['if-match'], ...s };
+        expect(compileManifest(withRoutes(r), PUBLIC).ok, JSON.stringify(r)).toBe(false);
+      }
+    }
+    for (const s of [{ requiresSnapshot: true }, { overwrites: true }, { requiresSnapshot: true, overwrites: true }]) {
+      expect(compileManifest(withRoutes({ ...W, item: 'id', owner: 'id', headers: ['if-none-match'], conditional: 'create', ...s }), PUBLIC).ok).toBe(false);
+    }
+  });
+
+  it('problems name the route and endpoint only when they are valid names, and carry the dialect code', () => {
+    const p = problemsOf(withRoutes({ ...R0, path: '/a|/b' }));
+    expect(p).toEqual([{ code: 'route_path_invalid', endpoint: 'caldav', route: 'r', pattern: 'alternation_top_level' }]);
+    const q = problemsOf(withRoutes(R0, { ...R0, name: 'r2', path: '/a/(?:inbox|x)', inspect: 'ics-participants' }));
+    expect(q).toEqual([{ code: 'route_overlap', endpoint: 'caldav', route: 'r2', other: 'r' }]);
+    const bad = problemsOf(withRoutes({ ...R0, name: `${CANARY}!` }));
+    expect(bad).toEqual([{ code: 'route_name_invalid', endpoint: 'caldav' }]);
+  });
+
+  it('the two allowed overlaps compile: plain reads, and a create/match PUT pair', () => {
+    expect(compileManifest(REST, PUBLIC).ok).toBe(true);   // well-known overlaps folder
+    expect(compileManifest(DAV, PUBLIC).ok).toBe(true);    // event-create overlaps event-put
+    expect(problemsOf(withRoutes({ ...R0, item: 'id', owner: 'id', snapshot: { owner: 'path', etag: 'header' } }, { ...R0, name: 'r2' }))).toEqual([]);
+  });
+
+  it('collects every problem, not just the first', () => {
+    const p = problemsOf(withRoutes({ ...R0, name: 'Bad', method: 'get', headers: ['cookie'] }, { ...R0, query: { allowed: ['sendUpdates'] } }));
+    expect(p.map((x) => x.code).sort()).toEqual(['header_forbidden', 'query_key_forbidden', 'route_method_invalid', 'route_name_invalid']);
+  });
+
+  it('never throws, even on a declaration whose properties throw; nothing echoed', () => {
+    const hostile = new Proxy({}, { get() { throw new Error(CANARY); }, getOwnPropertyDescriptor() { throw new Error(CANARY); }, ownKeys() { throw new Error(CANARY); } });
+    expect(compileManifest(hostile, PUBLIC)).toEqual({ ok: false, problems: [{ code: 'declaration_malformed' }] });
+    const hostileRoute = { ...R0 } as Record<string, unknown>;
+    Object.defineProperty(hostileRoute, 'path', { get() { throw new Error(CANARY); }, enumerable: true });
+    const d = withRoutes(R0) as Loose;
+    d.egress.http[0].routes = [hostileRoute];
+    const r = compileManifest(d, PUBLIC);
+    expect(r.ok).toBe(false);
+    expect(JSON.stringify(r)).not.toContain(CANARY);
+  });
+
+  it('a canary in every declared value never appears in a problem', () => {
+    const decls = [
+      edit(DAV, (d) => { d.id = `${CANARY}!`; }),
+      edit(DAV, (d) => { d.egress.http[0].name = `${CANARY}!`; }),
+      edit(DAV, (d) => { d.egress.http[0].host = { fixed: `${CANARY.toLowerCase()}.local` }; }),
+      edit(DAV, (d) => { d.egress.http[0].alsoHosts = [{ labels: `${CANARY}.*`, suffix: 'example.com' }]; }),
+      edit(DAV, (d) => { d.egress.http[0].extraHostsSetting = `${CANARY} x`; }),
+      withRoutes({ ...R0, path: `/${CANARY}|x` }),
+      withRoutes({ ...R0, path: `/(?<${CANARY}>a)`, item: `${CANARY}x` }),
+      withRoutes({ ...R0, query: { allowed: [`${CANARY} `], forced: { [`${CANARY}`]: `${CANARY}` } } }),
+      withRoutes({ ...R0, headers: [CANARY], inspect: CANARY, [CANARY]: 1 }),
+      withRoutes({ ...R0, method: CANARY, class: CANARY, conditional: CANARY }),
+    ];
+    for (const d of decls) {
+      const r = compileManifest(d, PUBLIC);
+      expect(r.ok).toBe(false);
+      expect(JSON.stringify(r).toLowerCase()).not.toContain(CANARY.toLowerCase());
+    }
+  });
+});
+
+describe('bind: hosts from settings', () => {
+  const ROOTED = edit(DAV, (d) => { d.egress.http[0].host = { setting: 'root' }; });
+  it('resolves the entry host and the extras from the validated settings', () => {
+    const c = compileManifest(ROOTED, PUBLIC);
+    if (!c.ok) throw new Error('fixture');
+    const b = bindSettings(c.manifest, { root: 'dav.example.org', extraHosts: ['p9.example.org'] });
+    if (!b.ok) throw new Error('fixture');
+    expect(boundHosts(b.checker)).toEqual({
+      endpoints: { caldav: { entry: 'dav.example.org', exact: ['dav.example.org', 'p9.example.org'], patterns: 1 } }, imap: null, smtp: null,
+    });
+    expect(ok(checkRequest(b.checker, 'caldav', { route: 'principal', method: 'PROPFIND', path: '/' })).url).toBe('https://dav.example.org/');
+    expect(ok(checkRequest(b.checker, 'caldav', { route: 'principal', method: 'PROPFIND', path: '/', host: 'p9.example.org' })).host).toBe('p9.example.org');
+    expect(checkHost(b.checker, 'caldav', 'p12-caldav.example.com')).toBeNull();
+    expect(checkHost(b.checker, 'caldav', 'evil.example.org')).toBe('host_not_declared');
+    expect(checkHost(b.checker, 'nope', 'dav.example.org')).toBe('checker_unknown');
+  });
+  it('fails closed on a missing, non-https URL, IP, forbidden or malformed setting value, naming the endpoint only', () => {
+    const c = compileManifest(ROOTED, PUBLIC);
+    if (!c.ok) throw new Error('fixture');
+    const BAD: readonly [unknown, string][] = [
+      [{}, 'host_setting_missing'], [{ root: 'http://dav.example.org/' }, 'host_setting_invalid'], [{ root: '10.0.0.1' }, 'host_setting_invalid'],
+      [{ root: `${CANARY}.example.org` }, 'host_setting_invalid'], [{ root: 'a.workers.dev' }, 'host_setting_forbidden'],
+      [{ root: 'dav.example.org', extraHosts: [`${CANARY.toLowerCase()}.local`] }, 'host_setting_forbidden'],
+    ];
+    for (const [s, code] of BAD) {
+      const b = bindSettings(c.manifest, s);
+      expect(b).toEqual({ ok: false, problems: [{ code, endpoint: 'caldav' }] });
+      expect(JSON.stringify(b).toLowerCase()).not.toContain(CANARY.toLowerCase());
+    }
+  });
+  it('resolves IMAP and SMTP hosts', () => {
+    const d = edit(DAV, (x) => { x.egress.imap = { host: { fixed: 'imap.example.com' } }; x.egress.smtp = { host: { setting: 'smtpHost' }, ports: [465, 587] }; });
+    const c = compileManifest(d, PUBLIC);
+    if (!c.ok) throw new Error(JSON.stringify(c.problems));
+    const b = bindSettings(c.manifest, { smtpHost: 'smtp.example.org' });
+    if (!b.ok) throw new Error('fixture');
+    expect(boundHosts(b.checker)?.imap).toBe('imap.example.com');
+    expect(boundHosts(b.checker)?.smtp).toBe('smtp.example.org');
+    expect(bindSettings(c.manifest, {})).toEqual({ ok: false, problems: [{ code: 'host_setting_missing', host: 'smtp' }] });
+  });
+});
+
+// =====================================================================================================================
+
+describe('check: accepted requests carry exactly what is sent', () => {
+  it('a PROPFIND on the entry host', () => {
+    const m = ok(checkRequest(dav, 'caldav', { route: 'principal', method: 'PROPFIND', path: '/', headers: { depth: '0', 'content-type': 'application/xml; charset=utf-8' }, body: '<propfind/>' }));
+    expect(m).toMatchObject({ route: 'principal', class: 'read', method: 'PROPFIND', auth: 'basic', host: 'caldav.example.com', target: '/', url: 'https://caldav.example.com/',
+      maxBodyBytes: 4096, maxResponseBytes: 1_048_576, inspect: null, snapshot: null, requiresSnapshot: false, overwrites: false, conditional: null });
+    expect({ ...m.headers }).toEqual({ depth: '0', 'content-type': 'application/xml; charset=utf-8' });
+    expect([...m.body!]).toEqual([...enc.encode('<propfind/>')]);
+    expect(Object.isFrozen(m)).toBe(true);
+  });
+
+  it('a snapshot GET on a partition host, with captures raw and decoded', () => {
+    const m = ok(checkRequest(dav, 'caldav', { route: 'event-get', method: 'GET', path: EVPATH, host: 'p07-caldav.example.com' }));
+    expect(m.url).toBe(`https://p07-caldav.example.com${EVPATH}`);
+    expect({ ...m.captures.owner }).toEqual({ raw: 'home', decoded: 'home' });
+    expect({ ...m.captures.item }).toEqual({ raw: 'abc.def%40example.com.ics', decoded: 'abc.def@example.com.ics' });
+    expect(m.item).toBe('abc.def@example.com.ics');
+    expect(m.owner).toBe('home');
+    expect(m.snapshot).toEqual({ owner: 'path', etag: 'header', parse: 'ics-participants' });
+    expect(m.body).toBeNull();
+  });
+
+  it('a host from the extras setting', () => {
+    expect(ok(checkRequest(dav, 'caldav', { route: 'event-get', method: 'GET', path: EVPATH, host: 'dav-extra.example.org' })).host).toBe('dav-extra.example.org');
+  });
+
+  it('create, replace and delete with their preconditions; the body is a private copy', () => {
+    const c = ok(checkRequest(dav, 'caldav', { route: 'event-create', method: 'PUT', path: EVPATH, headers: { 'if-none-match': '*', 'content-type': 'text/calendar' }, body: 'BEGIN:VCALENDAR' }));
+    expect(c).toMatchObject({ conditional: 'create', requiresSnapshot: false, inspect: 'ics-participants' });
+    const bytes = enc.encode('BEGIN:VCALENDAR');
+    const p = ok(checkRequest(dav, 'caldav', { route: 'event-put', method: 'PUT', path: EVPATH, headers: { 'if-match': '"7"' }, body: bytes }));
+    expect(p).toMatchObject({ conditional: 'match', requiresSnapshot: true, overwrites: true, item: 'abc.def@example.com.ics', owner: 'home' });
+    bytes[0] = 0;
+    expect(p.body![0]).toBe('B'.charCodeAt(0));
+    expect(ok(checkRequest(dav, 'caldav', { route: 'event-delete', method: 'DELETE', path: EVPATH, headers: { 'if-match': '"7"' } })).method).toBe('DELETE');
+  });
+
+  it("today's Graph listing path passes byte-identical, with the inspector's decoded view", () => {
+    const path = "/v1.0/me/mailFolders/inbox/messages?$select=id,receivedDateTime,from,subject&$expand=singleValueExtendedProperties(%24filter%3Did%20eq%20'Integer%200x0E08')&$top=25&$filter=isRead%20eq%20false&$orderby=receivedDateTime%20desc";
+    const m = ok(checkRequest(rest, 'graph', { route: 'messages-list', method: 'GET', path }));
+    expect(m.target).toBe(path);
+    expect(m.pathname).toBe('/v1.0/me/mailFolders/inbox/messages');
+    expect(m.query.$filter).toEqual(['isRead eq false']);
+    expect(m.query.$expand).toEqual(["singleValueExtendedProperties($filter=id eq 'Integer 0x0E08')"]);
+    expect({ ...m.captures.folder }).toEqual({ raw: 'inbox', decoded: 'inbox' });
+    const raw = ok(checkRequest(rest, 'graph', { route: 'message-raw', method: 'GET', path: '/v1.0/me/messages/AAMk_-AA%3D/$value' }));
+    expect(raw.maxResponseBytes).toBe(524_288);
+    expect(raw.item).toBe('AAMk_-AA=');
+    expect(ok(checkRequest(rest, 'graph', { route: 'well-known', method: 'GET', path: '/v1.0/me/mailFolders/inbox?$select=id,displayName' })).route).toBe('well-known');
+  });
+
+  it('a paging link with percent-encoded keys passes unchanged; the keys are compared decoded', () => {
+    const path = '/v1.0/me/mailFolders?%24select=id%2cdisplayName&%24top=100&%24skiptoken=AbC%3d%3d';
+    const m = ok(checkRequest(rest, 'graph', g(path)));
+    expect(m.target).toBe(path);
+    expect(Object.keys(m.query).sort()).toEqual(['$select', '$skiptoken', '$top']);
+    expect(m.query.$skiptoken).toEqual(['AbC==']);
+    expect(refused(checkRequest(rest, 'graph', g('/v1.0/me/mailFolders?%24expand=x'))).rule).toBe('query_key_unknown');
+    expect(refused(checkRequest(rest, 'graph', g('/v1.0/me/mailFolders?%24Select=x'))).rule).toBe('query_key_case');
+  });
+
+  it("today's Gmail metadata path with a repeated key", () => {
+    const path = '/gmail/v1/users/me/messages/18c2f0a?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject';
+    const m = ok(checkRequest(rest, 'graph', { route: 'gmail-message', method: 'GET', path }));
+    expect(m.target).toBe(path);
+    expect(m.query.metadataHeaders).toEqual(['From', 'To', 'Subject']);
+  });
+
+  it('forced query values are appended by the checker from the core-supplied decision', () => {
+    const base = { route: 'event-patch', method: 'PATCH', path: '/calendar/v3/calendars/primary/events/ev1', headers: { 'if-match': '"e"', 'content-type': 'application/json' }, body: '{}' };
+    const m = ok(checkRequest(rest, 'graph', base, { 'calendar.sendUpdates': 'all' }));
+    expect(m.target).toBe('/calendar/v3/calendars/primary/events/ev1?sendUpdates=all');
+    expect(m.query.sendUpdates).toEqual(['all']);
+    const q = ok(checkRequest(rest, 'graph', { ...base, path: `${base.path}?conferenceDataVersion=1` }, { 'calendar.sendUpdates': 'none' }));
+    expect(q.target).toBe('/calendar/v3/calendars/primary/events/ev1?conferenceDataVersion=1&sendUpdates=none');
+  });
+});
+
+describe('check: forced-query override attempts', () => {
+  const base = { route: 'event-patch', method: 'PATCH', path: '/calendar/v3/calendars/primary/events/ev1', headers: { 'if-match': '"e"' } };
+  const F: ForcedValues = { 'calendar.sendUpdates': 'none' };
+  const CASES: readonly [string, RefusalRule][] = [
+    ['?sendUpdates=all', 'query_core_key'],
+    ['?SENDUPDATES=all', 'query_core_key'],
+    ['?sendupdates=all', 'query_core_key'],
+    ['?conferenceDataVersion=1&sendUpdates=all', 'query_core_key'],
+    ['?sendNotifications=true', 'query_core_key'],
+    ['?send%55pdates=all', 'query_core_key'],
+    ['?%73endUpdates=all', 'query_core_key'],
+    ['?sendUpdates%3Dall=1', 'query_key_invalid'],
+    ['?conferenceDataVersion=1;sendUpdates=all', 'query_char'],
+    ['?conferenceDataVersion=1?sendUpdates=all', 'query_second_question'],
+    ['?conferenceDataVersion=1#&sendUpdates=all', 'path_fragment'],
+    ['?conferenceDataVersion=1%0D%0AsendUpdates=all', 'query_encoded_control'],
+    ['?conferenceDataVersion=1&&sendUpdates=all', 'query_empty_pair'],
+  ];
+  for (const [suffix, rule] of CASES) {
+    it(`refuses ${suffix} (${rule})`, () => {
+      const r = refused(checkRequest(rest, 'graph', { ...base, path: base.path + suffix }, F));
+      expect(r).toEqual({ ok: false, reason: 'route_refused', rule, route: 'event-patch' });
+    });
+  }
+  it('a non-core forced key cannot be supplied in any case or encoding', () => {
+    for (const s of ['?notifyMode=all', '?NOTIFYMODE=all', '?a=1&notifymode=x', '?notify%4Dode=x']) {
+      expect(refused(checkRequest(misc, 'misc', { route: 'notify', method: 'POST', path: `/n${s}` }, F)).rule).toBe('query_forced_key');
+    }
+  });
+  it('without the decision value the request is gate_missing; a malformed value is refused', () => {
+    expect(refused(checkRequest(rest, 'graph', base))).toEqual({ ok: false, reason: 'gate_missing', rule: 'forced_value_missing', route: 'event-patch' });
+    expect(refused(checkRequest(rest, 'graph', base, { 'calendar.sendUpdates': 'all&x=1' })).rule).toBe('forced_value_invalid');
+    expect(refused(checkRequest(rest, 'graph', base, { 'calendar.sendUpdates': '' })).rule).toBe('forced_value_invalid');
+    expect(refused(checkRequest(rest, 'graph', base, Object.create({ 'calendar.sendUpdates': 'all' }) as ForcedValues)).reason).toBe('gate_missing');
+  });
+  it('a value that encodes an ampersand stays one value of an allowed key', () => {
+    const m = ok(checkRequest(rest, 'graph', { ...base, path: `${base.path}?conferenceDataVersion=1%26sendUpdates%3Dall` }, F));
+    expect(m.query.conferenceDataVersion).toEqual(['1&sendUpdates=all']);
+    expect(m.query.sendUpdates).toEqual(['none']);
+  });
+});
+
+describe('check: the create/replace precondition (conditional)', () => {
+  const put = (headers: Record<string, string>, route = 'event-create'): CheckResult =>
+    checkRequest(dav, 'caldav', { route, method: 'PUT', path: EVPATH, headers, body: 'x' });
+  it('an existing item cannot be overwritten through the create route', () => {
+    expect(refused(put({})).rule).toBe('conditional_header');
+    expect(refused(put({ 'content-type': 'text/calendar' })).rule).toBe('conditional_header');
+    expect(refused(put({ 'if-none-match': '"abc"' })).rule).toBe('conditional_header');
+    expect(refused(put({ 'if-none-match': '*, "abc"' })).rule).toBe('conditional_header');
+    expect(refused(put({ 'if-none-match': '"abc", *' })).rule).toBe('conditional_header');
+    expect(refused(put({ 'if-none-match': '**' })).rule).toBe('conditional_header');
+    expect(refused(put({ 'if-none-match': 'W/*' })).rule).toBe('conditional_header');
+    expect(refused(put({ 'if-none-match': ' *' })).rule).toBe('header_value_whitespace');
+    expect(refused(put({ 'if-none-match': '*\t' })).rule).toBe('header_value_whitespace');
+    expect(refused(put({ 'If-None-Match': '*' })).rule).toBe('header_name_case');
+    expect(refused(put({ 'if-none-match': '*', 'if-match': '"7"' })).rule).toBe('header_not_listed');
+    expect(put({ 'if-none-match': '*' }).ok).toBe(true);
+  });
+  it('the replace and delete routes need a non-empty if-match and no if-none-match', () => {
+    expect(refused(put({}, 'event-put')).rule).toBe('conditional_header');
+    expect(refused(put({ 'if-match': '' }, 'event-put')).rule).toBe('header_value_empty');
+    expect(refused(put({ 'if-none-match': '*' }, 'event-put')).rule).toBe('header_not_listed');
+    expect(put({ 'if-match': '"7"' }, 'event-put').ok).toBe(true);
+    expect(refused(checkRequest(dav, 'caldav', { route: 'event-delete', method: 'DELETE', path: EVPATH })).rule).toBe('conditional_header');
+  });
+});
+
+// =====================================================================================================================
+
+type Case = readonly [string, BoundChecker, string, Record<string, unknown> | null, RefusalRule, RouteRefusal['reason']?];
+function g(path: unknown, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return { route: 'folders', method: 'GET', path, ...extra };
+}
+function pf(extra: Record<string, unknown>): Record<string, unknown> {
+  return { route: 'principal', method: 'PROPFIND', path: '/', ...extra };
+}
+function big(n: number): string {
+  return 'a'.repeat(n);
+}
+
+const REFUSALS: readonly Case[] = [
+  // the target
+  ['a numeric path', rest, 'graph', g(42), 'path_not_string'],
+  ['a missing path', rest, 'graph', { route: 'folders', method: 'GET' }, 'path_not_string'],
+  ['a target over the limit', rest, 'graph', g(`/v1.0/me/mailFolders?$select=${big(MAX_TARGET)}`), 'path_too_long'],
+  ['a pathname over the limit', rest, 'graph', g(`/${big(MAX_PATHNAME)}`), 'path_too_long'],
+  ['CR LF', rest, 'graph', g('/v1.0/me/mailFolders\r\nHost: evil'), 'path_control'],
+  ['NUL', rest, 'graph', g('/v1.0/me/mailFolders\u0000'), 'path_control'],
+  ['TAB', rest, 'graph', g('/v1.0/me/\tmailFolders'), 'path_control'],
+  ['DEL', rest, 'graph', g('/v1.0/me/mailFolders\u007f'), 'path_control'],
+  ['non-ASCII', rest, 'graph', g('/v1.0/me/mailFoldérs'), 'path_non_ascii'],
+  ['a line separator', rest, 'graph', g('/v1.0/me/mailFolders\u2028'), 'path_non_ascii'],
+  ['a fragment', rest, 'graph', g('/v1.0/me/mailFolders#x'), 'path_fragment'],
+  ['a backslash', rest, 'graph', g('/v1.0/me\\..\\mailFolders'), 'path_backslash'],
+  ['a space', rest, 'graph', g('/v1.0/me/mail Folders'), 'path_char'],
+  ['a quote', rest, 'graph', g('/v1.0/me/"mailFolders"'), 'path_char'],
+  ['braces', rest, 'graph', g('/v1.0/me/{x}'), 'path_char'],
+  ['brackets', rest, 'graph', g('/v1.0/me/[x]'), 'path_char'],
+  ['a pipe', rest, 'graph', g('/v1.0/me/a|b'), 'path_char'],
+  ['an absolute URL', rest, 'graph', g('https://evil.example.com/v1.0/me/mailFolders'), 'path_not_rooted'],
+  ['an empty path', rest, 'graph', g(''), 'path_not_rooted'],
+  ['a relative path', rest, 'graph', g('v1.0/me/mailFolders'), 'path_not_rooted'],
+  ['a scheme-relative path', rest, 'graph', g('//evil.example.com/v1.0/me/mailFolders'), 'path_scheme_relative'],
+  ['a lone percent', rest, 'graph', g('/v1.0/me/mail%Folders'), 'path_percent_invalid'],
+  ['a short escape', rest, 'graph', g('/v1.0/me/mailFolders%4'), 'path_percent_invalid'],
+  ['an overlong UTF-8 dot', rest, 'graph', g('/v1.0/me/%C0%AE%C0%AE/mailFolders'), 'path_percent_invalid'],
+  ['invalid UTF-8', rest, 'graph', g('/v1.0/me/%FF'), 'path_percent_invalid'],
+  ['an encoded slash', rest, 'graph', g('/v1.0/me%2FmailFolders'), 'path_encoded_separator'],
+  ['an encoded slash, lowercase', rest, 'graph', g('/v1.0/me%2fmailFolders'), 'path_encoded_separator'],
+  ['an encoded backslash', rest, 'graph', g('/v1.0/me%5CmailFolders'), 'path_encoded_separator'],
+  ['an encoded dot segment', rest, 'graph', g('/v1.0/me/%2e%2e/mailFolders'), 'path_encoded_dot'],
+  ['a mixed dot segment', rest, 'graph', g('/v1.0/me/.%2E/mailFolders'), 'path_encoded_dot'],
+  ['a double-encoded dot segment', rest, 'graph', g('/v1.0/me/%252e%252e/mailFolders'), 'path_double_encoding'],
+  ['an encoded letter', rest, 'graph', g('/v1.0/m%65/mailFolders'), 'path_noncanonical_escape'],
+  ['an encoded tilde', rest, 'graph', g('/v1.0/me/%7Ex'), 'path_noncanonical_escape'],
+  ['an encoded NUL', rest, 'graph', g('/v1.0/me/mailFolders%00'), 'path_encoded_control'],
+  ['an encoded CR LF', rest, 'graph', g('/v1.0/me/mailFolders%0D%0A'), 'path_encoded_control'],
+  ['a dot-dot segment', rest, 'graph', g('/v1.0/me/../me/mailFolders'), 'path_dot_segment'],
+  ['a dot segment', rest, 'graph', g('/v1.0/./me/mailFolders'), 'path_dot_segment'],
+  ['a trailing dot-dot', rest, 'graph', g('/v1.0/me/mailFolders/..'), 'path_dot_segment'],
+  ['an empty segment', rest, 'graph', g('/v1.0/me//mailFolders'), 'path_empty_segment'],
+  ['an empty query', rest, 'graph', g('/v1.0/me/mailFolders?'), 'query_empty'],
+  ['a second question mark', rest, 'graph', g('/v1.0/me/mailFolders?$top=1?$top=2'), 'query_second_question'],
+  ['a semicolon in the query', rest, 'graph', g('/v1.0/me/mailFolders?$top=1;$top=2'), 'query_char'],
+  ['a bracket in the query', rest, 'graph', g('/v1.0/me/mailFolders?$top=[1]'), 'query_char'],
+  ['a bad escape in the query', rest, 'graph', g('/v1.0/me/mailFolders?$top=%zz'), 'query_percent_invalid'],
+  ['a bad escape in a key', rest, 'graph', g('/v1.0/me/mailFolders?%zztop=1'), 'query_percent_invalid'],
+  ['an overlong escape in the query', rest, 'graph', g('/v1.0/me/mailFolders?$top=%C0%AE'), 'query_percent_invalid'],
+  ['an encoded LF in the query', rest, 'graph', g('/v1.0/me/mailFolders?$top=1%0A'), 'query_encoded_control'],
+  ['65 pairs', rest, 'graph', g(`/v1.0/me/mailFolders?${Array.from({ length: MAX_QUERY_PAIRS + 1 }, () => '$top=1').join('&')}`), 'query_too_many'],
+  ['a trailing ampersand', rest, 'graph', g('/v1.0/me/mailFolders?$top=1&'), 'query_empty_pair'],
+  ['a key without a value', rest, 'graph', g('/v1.0/me/mailFolders?$top'), 'query_no_value'],
+  ['a key decoding to key=value', rest, 'graph', g('/v1.0/me/mailFolders?%24top%3D1=1'), 'query_key_invalid'],
+  ['an empty key', rest, 'graph', g('/v1.0/me/mailFolders?=1'), 'query_key_invalid'],
+  ['a plus in a key', rest, 'graph', g('/v1.0/me/mailFolders?$to+p=1'), 'query_key_invalid'],
+  // route and method
+  ['a null request', rest, 'graph', null, 'request_malformed'],
+  ['an unknown route', rest, 'graph', { route: 'send-mail', method: 'GET', path: '/v1.0/me/sendMail' }, 'route_unknown'],
+  ['a prototype route name', rest, 'graph', { route: '__proto__', method: 'GET', path: '/' }, 'route_unknown'],
+  ['an inherited route name', rest, 'graph', { route: 'toString', method: 'GET', path: '/' }, 'route_unknown'],
+  ['a route of another endpoint', misc, 'misc', { route: 'o', method: 'GET', path: '/o' }, 'route_endpoint_mismatch'],
+  ['a lowercase method', rest, 'graph', g('/v1.0/me/mailFolders', { method: 'get' }), 'method_mismatch'],
+  ['another method', rest, 'graph', g('/v1.0/me/mailFolders', { method: 'DELETE' }), 'method_mismatch'],
+  ['a padded method', rest, 'graph', g('/v1.0/me/mailFolders', { method: 'GET ' }), 'method_mismatch'],
+  ['a path off the route', rest, 'graph', g('/v1.0/me/mailFolders/inbox'), 'path_unmatched'],
+  ['a path under another user', rest, 'graph', g('/v1.0/users/other/mailFolders'), 'path_unmatched'],
+  ['a trailing slash', rest, 'graph', g('/v1.0/me/mailFolders/'), 'path_unmatched'],
+  ['a capture ending inside an escape', misc, 'misc', { route: 'split', method: 'GET', path: '/s/a%40' }, 'capture_encoding'],
+  // query keys
+  ['a core key', rest, 'graph', g('/v1.0/me/mailFolders?sendUpdates=all'), 'query_core_key'],
+  ['a forced key', misc, 'misc', { route: 'notify', method: 'POST', path: '/n?notifyMode=x' }, 'query_forced_key'],
+  ['a key in the wrong case', rest, 'graph', g('/v1.0/me/mailFolders?$Select=id'), 'query_key_case'],
+  ['an undeclared key', rest, 'graph', g('/v1.0/me/mailFolders?$expand=x'), 'query_key_unknown'],
+  // headers
+  ['headers as an array', dav, 'caldav', pf({ headers: ['depth'] }), 'headers_malformed'],
+  ['headers as a Map', dav, 'caldav', pf({ headers: new Map([['depth', '0']]) }), 'headers_malformed'],
+  ['inherited headers', dav, 'caldav', pf({ headers: Object.create({ depth: '0' }) }), 'headers_malformed'],
+  ['a header getter', dav, 'caldav', pf({ headers: Object.defineProperty({}, 'depth', { get: () => '0', enumerable: true }) }), 'headers_malformed'],
+  ['a symbol header', dav, 'caldav', pf({ headers: { [Symbol('x')]: '0' } }), 'headers_malformed'],
+  ['17 headers', misc, 'misc', { route: 'many-headers', method: 'POST', path: '/h', headers: Object.fromEntries(Array.from({ length: MAX_HEADERS + 1 }, (_, i) => [`x-h${i}`, '1'])) }, 'headers_too_many'],
+  ['over 4 KiB of headers', misc, 'misc', { route: 'many-headers', method: 'POST', path: '/h', headers: Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`x-h${i}`, big(1000)])) }, 'headers_too_large'],
+  ['a header name with an underscore', dav, 'caldav', pf({ headers: { de_pth: '0' } }), 'header_name_invalid'],
+  ['a header name with a space', dav, 'caldav', pf({ headers: { 'de pth': '0' } }), 'header_name_invalid'],
+  ['a capitalized header name', dav, 'caldav', pf({ headers: { Depth: '0' } }), 'header_name_case'],
+  ['authorization', dav, 'caldav', pf({ headers: { authorization: 'Basic eDp5' } }), 'header_forbidden'],
+  ['Authorization', dav, 'caldav', pf({ headers: { Authorization: 'Bearer x' } }), 'header_forbidden'],
+  ['cookie', dav, 'caldav', pf({ headers: { cookie: 'a=b' } }), 'header_forbidden'],
+  ['host', dav, 'caldav', pf({ headers: { host: 'evil.example.com' } }), 'header_forbidden'],
+  ['transfer-encoding', dav, 'caldav', pf({ headers: { 'transfer-encoding': 'chunked' } }), 'header_forbidden'],
+  ['an unlisted header', dav, 'caldav', pf({ headers: { prefer: 'return=minimal' } }), 'header_not_listed'],
+  ['a numeric header value', dav, 'caldav', pf({ headers: { depth: 0 } }), 'header_value_invalid'],
+  ['CR LF in a value', dav, 'caldav', pf({ headers: { depth: '0\r\nAuthorization: x' } }), 'header_value_crlf'],
+  ['LF in a value', dav, 'caldav', pf({ headers: { depth: '0\n' } }), 'header_value_crlf'],
+  ['NUL in a value', dav, 'caldav', pf({ headers: { depth: '0\u0000' } }), 'header_value_control'],
+  ['BEL in a value', dav, 'caldav', pf({ headers: { depth: '\u0007' } }), 'header_value_control'],
+  ['non-ASCII in a value', dav, 'caldav', pf({ headers: { depth: 'é' } }), 'header_value_non_ascii'],
+  ['an empty value', dav, 'caldav', pf({ headers: { depth: '' } }), 'header_value_empty'],
+  ['a leading space', dav, 'caldav', pf({ headers: { depth: ' 0' } }), 'header_value_whitespace'],
+  ['a trailing tab', dav, 'caldav', pf({ headers: { depth: '0\t' } }), 'header_value_whitespace'],
+  ['a value over the limit', dav, 'caldav', pf({ headers: { depth: big(MAX_HEADER_VALUE + 1) } }), 'header_value_too_long'],
+  ['a create without if-none-match', dav, 'caldav', { route: 'event-create', method: 'PUT', path: EVPATH, body: 'x' }, 'conditional_header'],
+  // body
+  ['a body on GET', dav, 'caldav', { route: 'event-get', method: 'GET', path: EVPATH, body: '' }, 'body_not_allowed'],
+  ['a body on DELETE', dav, 'caldav', { route: 'event-delete', method: 'DELETE', path: EVPATH, headers: { 'if-match': '"7"' }, body: 'x' }, 'body_not_allowed'],
+  ['a body on a route without a body limit', misc, 'misc', { route: 'notify', method: 'POST', path: '/n', body: 'x' }, 'body_not_allowed'],
+  ['a numeric body', dav, 'caldav', pf({ body: 42 }), 'body_malformed'],
+  ['an ArrayBuffer body', dav, 'caldav', pf({ body: new ArrayBuffer(2) }), 'body_malformed'],
+  ['a lone surrogate', dav, 'caldav', pf({ body: 'a\ud800b' }), 'body_malformed'],
+  ['a body over the limit', dav, 'caldav', pf({ body: big(4097) }), 'body_too_large'],
+  // host
+  ['an uppercase host', dav, 'caldav', pf({ host: 'CalDAV.example.com' }), 'host_malformed', 'host_refused'],
+  ['an IP host', dav, 'caldav', pf({ host: '127.0.0.1' }), 'host_malformed', 'host_refused'],
+  ['a host with a port', dav, 'caldav', pf({ host: 'caldav.example.com:8443' }), 'host_malformed', 'host_refused'],
+  ['a host with userinfo', dav, 'caldav', pf({ host: 'u@caldav.example.com' }), 'host_malformed', 'host_refused'],
+  ['a trailing-dot host', dav, 'caldav', pf({ host: 'caldav.example.com.' }), 'host_malformed', 'host_refused'],
+  ['a forbidden host', dav, 'caldav', pf({ host: `p01-caldav.${PUBLIC}` }), 'host_forbidden', 'host_refused'],
+  ['a foreign host', dav, 'caldav', pf({ host: 'evil.example.org' }), 'host_not_declared', 'host_refused'],
+  ['a pattern host under a deeper name', dav, 'caldav', pf({ host: 'a.p01-caldav.example.com' }), 'host_not_declared', 'host_refused'],
+  ['the bare pattern suffix', dav, 'caldav', pf({ host: 'example.com' }), 'host_not_declared', 'host_refused'],
+  // forced values and the final target
+  ['no forced value', rest, 'graph', { route: 'event-patch', method: 'PATCH', path: '/calendar/v3/calendars/p/events/e', headers: { 'if-match': '"e"' } }, 'forced_value_missing', 'gate_missing'],
+  ['a malformed forced value', rest, 'graph', { route: 'event-patch', method: 'PATCH', path: '/calendar/v3/calendars/p/events/e', headers: { 'if-match': '"e"' } }, 'forced_value_invalid'],
+  ['a target that the forced pair pushes over the limit', misc, 'misc', { route: 'notify', method: 'POST', path: `/n?a=${big(MAX_TARGET - 5)}` }, 'target_too_long'],
+];
+
+describe('check: refusals, one closed reason and rule each', () => {
+  for (const [label, checker, ep, req, rule, reason] of REFUSALS) {
+    it(`${label} → ${rule}`, () => {
+      const forced: ForcedValues = label === 'no forced value' ? {} : { 'calendar.sendUpdates': label === 'a malformed forced value' ? 'a b' : 'none' };
+      const r = refused(checkRequest(checker, ep, req, forced));
+      expect(r.rule).toBe(rule);
+      expect(r.reason).toBe(reason ?? 'route_refused');
+      expect(Object.keys(r).sort()).toEqual(['ok', 'reason', 'route', 'rule']);
+      expect(Object.isFrozen(r)).toBe(true);
+    });
+  }
+
+  it('the refusal names the route only when it is declared', () => {
+    expect(refused(checkRequest(rest, 'graph', { route: CANARY, method: 'GET', path: '/' })).route).toBeNull();
+    expect(refused(checkRequest(rest, 'graph', g('/x'))).route).toBe('folders');
+  });
+
+  it('covers every refusal rule (checker_unknown and internal_error are tested separately)', () => {
+    const seen = new Set<string>(REFUSALS.map((c) => c[4]));
+    for (const r of REFUSAL_RULES) if (r !== 'checker_unknown' && r !== 'internal_error') expect(seen.has(r), r).toBe(true);
+    for (const r of TARGET_RULES) expect(REFUSAL_RULES).toContain(r);
+  });
+
+  it('a hostile request object (throwing traps) is internal_error, never a throw', () => {
+    const hostile = new Proxy({ route: 'folders' }, { getOwnPropertyDescriptor() { throw new Error(CANARY); }, get() { throw new Error(CANARY); } });
+    expect(checkRequest(rest, 'graph', hostile)).toEqual({ ok: false, reason: 'route_refused', rule: 'internal_error', route: null });
+    const hostileHeaders = new Proxy({}, { ownKeys() { throw new Error(CANARY); } });
+    const r2 = checkRequest(dav, 'caldav', pf({ headers: hostileHeaders }));
+    expect(r2.ok).toBe(false);
+    expect(JSON.stringify(r2)).not.toContain(CANARY);
+  });
+});
+
+describe('check: limits at the boundary', () => {
+  it('body: the limit passes, one byte more is refused, measured in UTF-8 bytes', () => {
+    expect(ok(checkRequest(dav, 'caldav', pf({ body: big(4096) }))).body!.byteLength).toBe(4096);
+    expect(refused(checkRequest(dav, 'caldav', pf({ body: big(4097) }))).rule).toBe('body_too_large');
+    expect(ok(checkRequest(dav, 'caldav', pf({ body: 'é'.repeat(2048) }))).body!.byteLength).toBe(4096);
+    expect(refused(checkRequest(dav, 'caldav', pf({ body: `${'é'.repeat(2048)}a` }))).rule).toBe('body_too_large');
+    expect(ok(checkRequest(dav, 'caldav', pf({ body: '\u{1F600}'.repeat(1024) }))).body!.byteLength).toBe(4096);
+    expect(refused(checkRequest(dav, 'caldav', pf({ body: '€'.repeat(1366) }))).rule).toBe('body_too_large');
+    expect(ok(checkRequest(dav, 'caldav', pf({ body: new Uint8Array(4096) }))).body!.byteLength).toBe(4096);
+    expect(refused(checkRequest(dav, 'caldav', pf({ body: new Uint8Array(4097) }))).rule).toBe('body_too_large');
+    expect(ok(checkRequest(misc, 'misc', { route: 'many-headers', method: 'POST', path: '/h', body: new Uint8Array(16) })).maxBodyBytes).toBe(16);
+  });
+  it('header value, count and total size', () => {
+    expect(checkRequest(dav, 'caldav', pf({ headers: { depth: big(MAX_HEADER_VALUE) } })).ok).toBe(true);
+    expect(refused(checkRequest(dav, 'caldav', pf({ headers: { depth: big(MAX_HEADER_VALUE + 1) } }))).rule).toBe('header_value_too_long');
+    const sixteen = Object.fromEntries(Array.from({ length: MAX_HEADERS }, (_, i) => [`x-h${i}`, '1']));
+    expect(checkRequest(misc, 'misc', { route: 'many-headers', method: 'POST', path: '/h', headers: sixteen }).ok).toBe(true);
+    const over = Object.fromEntries(Array.from({ length: 4 }, (_, i) => [`x-h${i}`, big(1021)]));   // 4 × (4 + 1021 + 4) = 4116 > 4096
+    expect(refused(checkRequest(misc, 'misc', { route: 'many-headers', method: 'POST', path: '/h', headers: over })).rule).toBe('headers_too_large');
+    const fits = Object.fromEntries(Array.from({ length: 4 }, (_, i) => [`x-h${i}`, big(1016)]));   // 4 × (4 + 1016 + 4) = 4096
+    expect(checkRequest(misc, 'misc', { route: 'many-headers', method: 'POST', path: '/h', headers: fits }).ok).toBe(true);
+  });
+  it('pathname, target and pair count', () => {
+    const seg = (n: number): string => `/v1.0/me/mailFolders/${big(n - '/v1.0/me/mailFolders/'.length)}`;
+    expect(parseTarget(seg(MAX_PATHNAME)).ok).toBe(true);
+    expect(parseTarget(seg(MAX_PATHNAME + 1))).toEqual({ ok: false, rule: 'path_too_long' });
+    const q = (n: number): string => { const p = '/v1.0/me/mailFolders?$select='; return p + big(n - p.length); };
+    expect(ok(checkRequest(rest, 'graph', g(q(MAX_TARGET)))).target.length).toBe(MAX_TARGET);
+    expect(refused(checkRequest(rest, 'graph', g(q(MAX_TARGET + 1)))).rule).toBe('path_too_long');
+    const pairs = (n: number): string => `/v1.0/me/mailFolders?${Array.from({ length: n }, () => '$top=1').join('&')}`;
+    expect(checkRequest(rest, 'graph', g(pairs(MAX_QUERY_PAIRS))).ok).toBe(true);
+    expect(refused(checkRequest(rest, 'graph', g(pairs(MAX_QUERY_PAIRS + 1)))).rule).toBe('query_too_many');
+    // The forced pair '&notifyMode=none' is 16 characters.
+    const n = (len: number): string => { const p = '/n?a='; return p + big(len - p.length); };
+    expect(ok(checkRequest(misc, 'misc', { route: 'notify', method: 'POST', path: n(MAX_TARGET - 16) }, { 'calendar.sendUpdates': 'none' })).target.length).toBe(MAX_TARGET);
+    expect(refused(checkRequest(misc, 'misc', { route: 'notify', method: 'POST', path: n(MAX_TARGET - 15) }, { 'calendar.sendUpdates': 'none' })).rule).toBe('target_too_long');
+  });
+});
+
+describe('the canary never leaves through a refusal, a problem or an error', () => {
+  const C = CANARY;
+  const Cl = C.toLowerCase();
+  const placements: readonly [BoundChecker, string, unknown][] = [
+    [rest, 'graph', g(`/v1.0/me/${C}`)],
+    [rest, 'graph', g(`/v1.0/me/mailFolders/${C}/../x`)],
+    [rest, 'graph', g(`/${C}\r\n`)],
+    [rest, 'graph', g(`/v1.0/me/mailFolders?${C}=1`)],
+    [rest, 'graph', g(`/v1.0/me/mailFolders?$select=${C};x`)],
+    [rest, 'graph', g(`/v1.0/me/mailFolders?$select=${C}%zz`)],
+    [rest, 'graph', g(`https://${C}.example.com/x`)],
+    [rest, 'graph', { route: C, method: 'GET', path: '/' }],
+    [rest, 'graph', { route: 'folders', method: C, path: '/' }],
+    [dav, 'caldav', pf({ headers: { [C]: '0' } })],
+    [dav, 'caldav', pf({ headers: { depth: `${C}\r\n` } })],
+    [dav, 'caldav', pf({ headers: { authorization: `Basic ${C}` } })],
+    [dav, 'caldav', pf({ headers: { 'x-api': C } })],
+    [dav, 'caldav', pf({ body: C.repeat(1000) })],
+    [dav, 'caldav', { route: 'event-get', method: 'GET', path: EVPATH, body: C }],
+    [dav, 'caldav', pf({ host: `${Cl}.example.org` })],
+    [dav, 'caldav', pf({ host: `${C}.example.com` })],
+    [dav, 'caldav', { route: 'event-create', method: 'PUT', path: EVPATH, headers: { 'if-none-match': C }, body: C }],
+    [rest, 'graph', { route: 'event-patch', method: 'PATCH', path: '/calendar/v3/calendars/p/events/e', headers: { 'if-match': C } }],
+    [misc, C, { route: 'o', method: 'GET', path: '/o' }],
+  ];
+  it('in every refusal', () => {
+    for (const [checker, ep, req] of placements) {
+      const r = checkRequest(checker, ep, req, { 'calendar.sendUpdates': `${C}!` } as ForcedValues);
+      expect(r.ok, JSON.stringify(req)).toBe(false);
+      expect(JSON.stringify(r).toLowerCase()).not.toContain(Cl);
+    }
+  });
+  it('in a forced value the core supplies', () => {
+    const r = checkRequest(rest, 'graph', { route: 'event-patch', method: 'PATCH', path: '/calendar/v3/calendars/p/events/e', headers: { 'if-match': '"e"' } },
+      { 'calendar.sendUpdates': `${C}&x` });
+    expect(r.ok).toBe(false);
+    expect(JSON.stringify(r).toLowerCase()).not.toContain(Cl);
+  });
+  it('no function of the checker throws on hostile input', () => {
+    const inputs: unknown[] = [undefined, null, 1, C, [], {}, new Proxy({}, { get() { throw new Error(C); } }), Object.create(null)];
+    for (const x of inputs) {
+      expect(() => compileManifest(x, PUBLIC)).not.toThrow();
+      expect(() => parseTarget(x)).not.toThrow();
+      expect(() => checkRequest(dav, 'caldav', x)).not.toThrow();
+      expect(() => checkRequest(dav, 'caldav', pf({ headers: x }))).not.toThrow();
+      expect(() => checkHost(dav, 'caldav', x)).not.toThrow();
+      expect(() => checkRequest(x as BoundChecker, 'caldav', pf({}))).not.toThrow();
+      expect(() => bindSettings(x as never, x)).not.toThrow();
+    }
+  });
+});
+
+// =====================================================================================================================
+// Property: seeded random requests
+
+function rng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+describe('property: seeded random requests', () => {
+  interface Spec {
+    readonly checker: BoundChecker; readonly ep: string; readonly route: string; readonly method: string; readonly paths: readonly string[];
+    readonly keys: readonly string[]; readonly headers: readonly string[]; readonly forced: boolean;
+  }
+  const ROUTES: readonly Spec[] = [
+    { checker: dav, ep: 'caldav', route: 'principal', method: 'PROPFIND', paths: ['/'], keys: [], headers: ['depth', 'content-type'], forced: false },
+    { checker: dav, ep: 'caldav', route: 'events-query', method: 'REPORT', paths: ['/1/calendars/home/', '/42/calendars/a-b/'], keys: [], headers: ['depth'], forced: false },
+    { checker: dav, ep: 'caldav', route: 'event-get', method: 'GET', paths: [EVPATH, '/9/calendars/w/x.ics'], keys: [], headers: [], forced: false },
+    { checker: dav, ep: 'caldav', route: 'event-create', method: 'PUT', paths: [EVPATH], keys: [], headers: ['if-none-match', 'content-type'], forced: false },
+    { checker: dav, ep: 'caldav', route: 'event-put', method: 'PUT', paths: [EVPATH], keys: [], headers: ['if-match'], forced: false },
+    { checker: rest, ep: 'graph', route: 'messages-list', method: 'GET', paths: ['/v1.0/me/mailFolders/inbox/messages', '/v1.0/me/mailFolders/AA%3D/messages'],
+      keys: ['$select', '%24top', '$filter', '$skiptoken'], headers: [], forced: false },
+    { checker: rest, ep: 'graph', route: 'gmail-message', method: 'GET', paths: ['/gmail/v1/users/me/messages/abc123'], keys: ['format', 'metadataHeaders'], headers: [], forced: false },
+    { checker: rest, ep: 'graph', route: 'event-patch', method: 'PATCH', paths: ['/calendar/v3/calendars/primary/events/e1'], keys: ['conferenceDataVersion'],
+      headers: ['if-match', 'content-type'], forced: true },
+  ];
+  const FRAGMENTS = ['/../', '/./', '%2e', '%2E%2e', '%2F', '%5c', '//', '?', '#', '\r\n', '%00', 'é', '%25', '%252e', ';', '&', '=', '%zz', '.', '..',
+    '%41', '\\', ' ', 'sendUpdates=all', '%40', '$value', '~', '%C0%AE', '\u0000', 'x', 'home', '/', '%3D', '+', "'", '(', ')'];
+  const VALUES = ['1', 'id,subject', 'isRead%20eq%20false', '%22a%20b%22', "x'y", 'a%26b', '%zz', 'a;b', '', 'all', 'a+b', '%0A'];
+  const HEADER_VALUES = ['0', '1', '*', '"7"', 'text/calendar', ' *', '*\r\n', '', 'é', 'Basic x', 'W/"x"'];
+  const HOSTS = [undefined, undefined, 'caldav.example.com', 'p01-caldav.example.com', 'graph.example.com', 'evil.example.com', '127.0.0.1', 'CALDAV.example.com',
+    'p01-caldav.example.com.', 'dav-extra.example.org'];
+  const FORCED: ForcedValues = { 'calendar.sendUpdates': 'none' };
+
+  it('never throws; an accepted request re-checks identically and differs from the target only by the forced pairs', () => {
+    const r = rng(20261112);
+    const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(r() * xs.length)]!;
+    let accepted = 0;
+    let refusedCount = 0;
+    for (let n = 0; n < 24_000; n++) {
+      const spec = pick(ROUTES);
+      let path = pick(spec.paths);
+      const mutations = Math.floor(r() * 3);
+      for (let k = 0; k < mutations; k++) {
+        const at = Math.floor(r() * (path.length + 1));
+        path = path.slice(0, at) + pick(FRAGMENTS) + path.slice(at);
+      }
+      if (r() < 0.6) {
+        const pairs = Array.from({ length: Math.floor(r() * 4) },
+          () => `${r() < 0.85 ? pick(spec.keys.length > 0 ? spec.keys : ['k']) : pick(['sendUpdates', '$expand', 'X'])}=${pick(VALUES)}`);
+        if (pairs.length > 0) path += `?${pairs.join('&')}`;
+      }
+      const headers: Record<string, string> = {};
+      for (const h of spec.headers) if (r() < 0.7) headers[h] = pick(HEADER_VALUES);
+      if (r() < 0.1) headers[pick(['authorization', 'prefer', 'Depth', 'x'])] = pick(HEADER_VALUES);
+      if (spec.route === 'event-create' && r() < 0.6) headers['if-none-match'] = '*';
+      if ((spec.route === 'event-put' || spec.route === 'event-patch') && r() < 0.6) headers['if-match'] = '"7"';
+      const req: Record<string, unknown> = {
+        route: r() < 0.95 ? spec.route : pick(['nope', 'principal', 'folders']),
+        method: r() < 0.95 ? spec.method : pick(['get', 'POST', 'DELETE']),
+        path,
+        ...(Object.keys(headers).length > 0 ? { headers } : {}),
+        ...(r() < 0.3 ? { body: pick<unknown>(['x', '', 'é'.repeat(3), new Uint8Array(3)]) } : {}),
+      };
+      const host = pick(HOSTS);
+      if (host !== undefined) req.host = host;
+      // A throw here fails the test: checkRequest must return a refusal for anything it cannot accept.
+      const m = checkRequest(spec.checker, spec.ep, req, FORCED);
+      expect(JSON.stringify(checkRequest(spec.checker, spec.ep, req, FORCED))).toBe(JSON.stringify(m));   // deterministic
+      if (!m.ok) {
+        refusedCount++;
+        expect(REFUSAL_RULES).toContain(m.rule);
+        continue;
+      }
+      accepted++;
+      const isForced = spec.forced && m.route === 'event-patch';
+      const suffix = isForced ? `${path.includes('?') ? '&' : '?'}sendUpdates=none` : '';
+      expect(m.target).toBe(path + suffix);
+      expect(m.url).toBe(`https://${m.host}${m.target}`);
+      // The URL parser leaves the checked pathname and host unchanged: no dot segment or backslash survives to be resolved.
+      const u = new URL(m.url);
+      expect(u.pathname).toBe(m.pathname);
+      expect(u.hostname).toBe(m.host);
+      if (!isForced) {
+        const again = checkRequest(spec.checker, spec.ep, { ...req, path: m.target }, FORCED);
+        expect(again.ok).toBe(true);
+        if (again.ok) {
+          expect(again.route).toBe(m.route);
+          expect(again.target).toBe(m.target);
+        }
+      } else {
+        // Replaying the sent target as a connector request is refused: the forced key never comes from a connector.
+        expect(refused(checkRequest(spec.checker, spec.ep, { ...req, path: m.target }, FORCED)).rule).toBe('query_core_key');
+      }
+    }
+    expect(accepted).toBeGreaterThan(800);
+    expect(refusedCount).toBeGreaterThan(800);
+  });
+});
+
+describe('bind: a host setting holding an https URL', () => {
+  const ROOTED = edit(DAV, (d) => { d.egress.http[0].host = { setting: 'root' }; });
+  const bound = (root: unknown): BoundChecker => {
+    const c = compileManifest(ROOTED, PUBLIC);
+    if (!c.ok) throw new Error('fixture');
+    const b = bindSettings(c.manifest, { root });
+    if (!b.ok) throw new Error('fixture');
+    return b.checker;
+  };
+
+  it('binds the URL that the bare-hostname-only rule used to refuse, to exactly its host and nothing derived from its path', () => {
+    for (const root of ['https://dav.example.org/', 'https://dav.example.org', 'https://dav.example.org/dav/calendars/x/']) {
+      const checker = bound(root);
+      expect(boundHosts(checker)).toEqual({ endpoints: { caldav: { entry: 'dav.example.org', exact: ['dav.example.org'], patterns: 1 } }, imap: null, smtp: null });
+      expect(checkHost(checker, 'caldav', 'dav.example.org')).toBeNull();
+      for (const h of ['dav', 'calendars', 'x.dav.example.org', 'example.org', 'dav.example.org.evil.test', 'calendars.example.org', 'x.example.org']) {
+        expect(checkHost(checker, 'caldav', h), h).not.toBeNull();
+      }
+      // The request goes to the URL's host; its path is not a prefix the checker applies.
+      expect(ok(checkRequest(checker, 'caldav', { route: 'principal', method: 'PROPFIND', path: '/' })).url).toBe('https://dav.example.org/');
+    }
+  });
+
+  it('refuses the URL forms the config model refuses, naming the endpoint only', () => {
+    const c = compileManifest(ROOTED, PUBLIC);
+    if (!c.ok) throw new Error('fixture');
+    for (const root of [
+      `http://${CANARY}.example.org/`, `https://u:${CANARY}@dav.example.org/`, `https://${CANARY}.example.org:8443/`,
+      `https://${CANARY}.example.org/?q=1`, `https://${CANARY}.example.org/#f`, `https://${PUBLIC}/${CANARY}`,
+    ]) {
+      const b = bindSettings(c.manifest, { root });
+      expect(b.ok).toBe(false);
+      expect(JSON.stringify(b).toLowerCase()).not.toContain(CANARY.toLowerCase());
+      if (!b.ok) expect(b.problems.map((p) => Object.keys(p).sort().join())).toEqual(['code,endpoint']);
+    }
+  });
+});
+
+// =====================================================================================================================
+// D4c-0 review fixes: byte bodies (B-F2), request reads, core query key aliases (B-N3), the JSON pointer class (C-F2).
+
+describe('check: a byte body is a genuine Uint8Array, copied once; the copy is what is measured and returned (B-F2)', () => {
+  const body = (b: unknown): CheckResult => checkRequest(dav, 'caldav', { route: 'principal', method: 'PROPFIND', path: '/', body: b });
+  const bytesOf = (r: CheckResult): string => new TextDecoder().decode(ok(r).body!);
+
+  it('a view with an offset contributes only its own window; the match holds a fresh buffer of exactly that length', () => {
+    const backing = enc.encode('xx<propfind/>yy');
+    const v = new Uint8Array(backing.buffer, 2, 11);
+    const m = ok(body(v));
+    expect(bytesOf(m)).toBe('<propfind/>');
+    expect(m.body).not.toBe(v);
+    expect(m.body!.buffer).not.toBe(backing.buffer);
+    expect(m.body!.byteOffset).toBe(0);
+    expect(m.body!.buffer.byteLength).toBe(11);
+  });
+
+  it('a body changed after the check changes nothing in the match', () => {
+    const v = enc.encode('<a/>');
+    const m = ok(body(v));
+    v.fill(0x41);
+    expect(bytesOf(m)).toBe('<a/>');
+  });
+
+  it('a view over a shared buffer is copied into an unshared one', () => {
+    expect(typeof SharedArrayBuffer).toBe('function');
+    const v = new Uint8Array(new SharedArrayBuffer(4));
+    v.set(enc.encode('<a/>'));
+    const m = ok(body(v));
+    expect(bytesOf(m)).toBe('<a/>');
+    expect(Object.prototype.toString.call(m.body!.buffer)).toBe('[object ArrayBuffer]');
+    v.fill(0x41);
+    expect(bytesOf(m)).toBe('<a/>');
+  });
+
+  it('a view over a resizable buffer: a length-tracking view is copied at its current length, the copy is fixed; a view out of bounds of the shrunk buffer is malformed', () => {
+    const rab = new ArrayBuffer(4, { maxByteLength: 8192 });
+    const tracking = new Uint8Array(rab);
+    tracking.set(enc.encode('<a/>'));
+    const m = ok(body(tracking));
+    rab.resize(8192);
+    expect(m.body!.byteLength).toBe(4);
+    expect((m.body!.buffer as ArrayBuffer).resizable).toBe(false);
+    // Grown past the route's limit, the same view is measured at its current length (4096 is principal's limit).
+    expect(refused(body(tracking)).rule).toBe('body_too_large');
+    const fixed = new Uint8Array(rab, 4, 4);
+    rab.resize(4);
+    expect(refused(body(fixed)).rule).toBe('body_malformed');
+  });
+
+  it('a detached buffer is malformed (never an empty body)', () => {
+    const v = enc.encode('<a/>');
+    structuredClone(v.buffer, { transfer: [v.buffer] });
+    expect(refused(body(v)).rule).toBe('body_malformed');
+  });
+
+  it('nothing of the object runs: own or inherited length and slice, the buffer\'s constructor and species are never read', () => {
+    let ran = 0;
+    const v = new Uint8Array(5000);
+    for (const k of ['byteLength', 'length', 'byteOffset']) Object.defineProperty(v, k, { get: () => { ran++; return 1; } });
+    for (const k of ['slice', 'subarray', 'at', Symbol.iterator]) Object.defineProperty(v, k, { value: () => { ran++; return new Uint8Array(1); } });
+    Object.defineProperty(v.buffer, 'constructor', { get: () => { ran++; return ArrayBuffer; } });
+    expect(refused(body(v)).rule).toBe('body_too_large');   // its internal length (5000), not the 1 it reports
+    const small = new Uint8Array(4);
+    Object.defineProperty(small.buffer, 'constructor', { get: () => { ran++; return ArrayBuffer; } });
+    ok(body(small));
+    expect(ran).toBe(0);
+  });
+
+  it('anything but a genuine Uint8Array is malformed: a subclass, a Proxy, another view re-prototyped, a DataView, an ArrayBuffer, an array, an array-like', () => {
+    let ran = 0;
+    class Sub extends Uint8Array { override slice(): Uint8Array<ArrayBuffer> { ran++; return new Uint8Array(1); } }
+    const proxy = new Proxy(new Uint8Array(4), { get: () => { ran++; return 1; }, getPrototypeOf: () => { ran++; return Uint8Array.prototype; } });
+    const bodies: unknown[] = [
+      new Sub(4), proxy, Object.setPrototypeOf(new Uint16Array(2), Uint8Array.prototype), Object.setPrototypeOf(new Int8Array(4), Uint8Array.prototype),
+      Object.setPrototypeOf(new DataView(new ArrayBuffer(4)), Uint8Array.prototype), new DataView(new ArrayBuffer(4)), new ArrayBuffer(4),
+      [60, 97, 47, 62], { length: 4, 0: 60 }, Object.create(Uint8Array.prototype) as unknown, 42, null,
+    ];
+    bodies.forEach((b, i) => { expect(refused(body(b)).rule, `body #${i}`).toBe('body_malformed'); });
+    expect(ran).toBe(0);
+  });
+
+  it('copyBytes and genuineByteLength agree with the checker', () => {
+    const v = new Uint8Array([1, 2, 3]);
+    expect(genuineByteLength(v)).toBe(3);
+    expect([...copyBytes(v)!]).toEqual([1, 2, 3]);
+    expect(copyBytes(v)).not.toBe(v);
+    for (const bad of [new (class extends Uint8Array {})(3), new Proxy(v, {}), new Uint16Array(3), 'abc', undefined]) {
+      expect(genuineByteLength(bad)).toBeNull();
+      expect(copyBytes(bad)).toBeNull();
+    }
+  });
+});
+
+describe('check: the request is read through its own data properties only', () => {
+  it('an accessor property is never run: request_malformed', () => {
+    let ran = 0;
+    for (const k of ['route', 'method', 'path', 'host', 'headers', 'body']) {
+      const req: Record<string, unknown> = { route: 'principal', method: 'PROPFIND', path: '/' };
+      Object.defineProperty(req, k, { get: () => { ran++; return (req as Record<string, unknown>)[`_${k}`]; }, enumerable: true });
+      expect(checkRequest(dav, 'caldav', req)).toEqual({ ok: false, reason: 'route_refused', rule: 'request_malformed', route: null });
+    }
+    expect(ran).toBe(0);
+  });
+
+  it('a Proxy is read through its descriptors (its get trap never runs), and inherited fields are not read', () => {
+    let gets = 0;
+    const req = new Proxy({ route: 'principal', method: 'PROPFIND', path: '/' }, { get: () => { gets++; return 'zq'; } });
+    expect(ok(checkRequest(dav, 'caldav', req)).url).toBe('https://caldav.example.com/');
+    expect(gets).toBe(0);
+    expect(refused(checkRequest(dav, 'caldav', Object.create({ route: 'principal', method: 'PROPFIND', path: '/' }))).rule).toBe('route_unknown');
+  });
+});
+
+describe('check: every alias spelling of a core query key is the core key (B-N3)', () => {
+  it.each([
+    'sendUpdates', 'sendupdates', 'SENDUPDATES', 'send_updates', 'send-updates', 'Send_Updates', 'send__updates', '_sendupdates_',
+    'sendNotifications', 'send_notifications', 'send-Notifications', 'SEND_NOTIFICATIONS', 'send%5Fupdates', 'send%5fnotifications',
+  ])('%s → query_core_key', (key) => {
+    expect(refused(checkRequest(rest, 'graph', { route: 'folders', method: 'GET', path: `/v1.0/me/mailFolders?${key}=all` })).rule).toBe('query_core_key');
+  });
+
+  it('other keys are not core keys (only case, `_` and `-` are folded)', () => {
+    for (const key of ['send.updates', 'send~updates', 'sendupdate', 'sendUpdatesX']) {
+      expect(refused(checkRequest(rest, 'graph', { route: 'folders', method: 'GET', path: `/v1.0/me/mailFolders?${key}=all` })).rule, key).toBe('query_key_unknown');
+    }
+    expect(ok(checkRequest(rest, 'graph', { route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders?$select=id' })).target).toBe('/v1.0/me/mailFolders?$select=id');
+  });
+
+  it('a manifest cannot allow any alias of a core key, and the core key list is the two keys', () => {
+    expect([...CORE_QUERY_KEYS].sort()).toEqual(['sendnotifications', 'sendupdates']);
+    for (const k of ['send_updates', 'SEND-UPDATES', 'Send_Notifications', '-sendupdates']) {
+      expect(problemsOf(withRoutes({ ...R0, query: { allowed: [k] } })).map((p) => p.code), k).toEqual(['query_key_forbidden']);
+    }
+    expect(problemsOf(withRoutes({ ...R0, query: { allowed: ['send.updates', 'updates'] } }))).toEqual([]);
+  });
+});
+
+describe('compile: the JSON pointer character class (C-F2: the escaped class means the same range)', () => {
+  const pointer = (p: string): readonly CompileProblem[] => problemsOf(withRoutes({ ...R0, item: 'id', owner: 'id', snapshot: { owner: 'path', etag: { json: p } } }));
+  it('accepts printable ASCII except `~` and `/` inside a token, and the two escapes', () => {
+    for (const p of ['/etag', '/a b', '/}', '/!', '/~0', '/~1', '/a/b', '/', '/\u0020', '/\u007d']) expect(pointer(p), JSON.stringify(p)).toEqual([]);
+  });
+  it('refuses controls, DEL, everything from U+0080 up to U+FFFF (both ends), astral characters (their surrogates) and bare `~`', () => {
+    for (const p of ['/\u001f', '/\u007f', '/\u0080', '/\u00ff', '/\ud7ff', '/\ud800', '/\ue000', '/\ufffe', '/\uffff', '/\u{1f600}', '/~', '/~2', 'etag']) {
+      expect(pointer(p).map((x) => x.code), JSON.stringify(p)).toEqual(['snapshot_invalid']);
+    }
+  });
+});

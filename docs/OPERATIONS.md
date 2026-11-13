@@ -335,7 +335,7 @@ pnpm exec wrangler tail
 
 To search past logs, use the Cloudflare dashboard: **Workers & Pages → Observability**, where the Query Builder and the search bar filter on any field of a log line. How long Cloudflare keeps these logs depends on your plan and settings (Cloudflare documents up to 7 days for Workers Logs), which the bridge does not control.
 
-Each log line is one JSON object: `level` (`info`, `warn` or `error`), `event`, and a short list of allowed fields (`cid`, `route`, `method`, `status`, `durMs`, `tool`, `code`, `upstream`, `attempt`, `count`, `decision`, `reason`, `family`, `adjust`, `errName`).
+Each log line is one JSON object: `level` (`info`, `warn` or `error`), `event`, and a short list of allowed fields (`cid`, `route`, `method`, `status`, `durMs`, `tool`, `code`, `upstream`, `attempt`, `count`, `decision`, `reason`, `family`, `adjust`, `errName`, `connector`). The `connector` field carries a connector id and nothing else (a value that is not exactly an id is dropped); it appears on the request checker's `upstream` lines, whose `reason` and `code` values are explained in [DEPLOY.md section 15](DEPLOY.md#15-updating-a-live-deployment-d4c-0-the-request-checker-observing), under "Check the logs".
 
 Events: `request`, `auth_reject`, `ip_reject`, `rate_limited`, `kill_switch`, `oauth_error`, `consent`, `passkey`, `setup`, `owner_action`, `tool_call`, `upstream`, `circuit`, `gate`, `quota`, `compat`, `config`, `audit`, `internal_error`.
 

@@ -15,7 +15,7 @@ Commands use `pnpm exec wrangler …` because Wrangler is a project dependency. 
 
 > ⚠️ **Before you start: the agent-exfiltration warning.** Any other internet-capable tool or connector that is active in the same agent session as this bridge can carry data read through the bridge out of your control. The bridge cannot prevent that. Read [SECURITY.md](SECURITY.md) and decide in step 4 which read capabilities you actually want.
 
-Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · Security checklist
+Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · 15 Updating a live deployment: D4c-0 (the request checker, observing) · Security checklist
 
 ---
 
@@ -583,6 +583,104 @@ Run `pnpm run test:boot`, then `pnpm exec wrangler deploy`. On the owner page, *
 6. In Claude, ask for `account_info`. `mailAccounts` lists `m365` or `gmail` with `"linked": true`. Then try *"Search my work inbox (account m365) for messages from last week"*.
 
 To stop agents from reading a work account, set its switch back to `"false"` and deploy, or click **Unlink** on the owner page (immediate). Unlinking deletes the stored token. To revoke the app at the provider too, remove it under My Apps (`https://myapps.microsoft.com`) or Google Account → Security → Third-party connections.
+
+## 15. Updating a live deployment: D4c-0 (the request checker, observing)
+
+Sections 1–14 take you from nothing to a working connector. This section is for a deployment that is already live. It is the checklist for **D4c-0 ("machinery")**, the first of four deploys that move mail, calendar and contacts onto the gateway's connector layer ([GATEWAY-DESIGN.md §6.11](GATEWAY-DESIGN.md#611-what-ships-in-d4c-0-the-checker-in-observe-mode-and-the-routes-as-declared) and §13.7). Deploy it from a committed checkout, the way you deployed the response-mode update before it.
+
+### What this deploy changes
+
+- **Nothing you can see.** Tools, results and the owner page behave as before.
+- **Logins are now read from the account's mail binding** instead of straight from the configuration variables. The binding is built from the same variables, so the names are the same: IMAP logs in as `IMAP_USERNAME` (else `MAIL_ADDRESS`) and SMTP as `MAIL_ADDRESS`. If the binding cannot be read, the code falls back to the old derivation. You change no variable.
+- **A request checker watches calendar and contacts traffic, and only watches.** Every CalDAV and CardDAV request the bridge sends is also compared with the declared list of requests it is expected to make. A request that does not match is **logged** and still sent exactly as before. (Work mail through Microsoft or Google would be watched the same way, but nothing is linked, so there is no such traffic.) The checker is switched from watching to enforcing, one category at a time, in the next three deploys, and only after you have read the logs.
+
+### What it does not change
+
+No storage-schema change (still v4), no new Durable Object method, nothing newly stored, no change to `wrangler.jsonc`, to your variables or to your secrets, no change to what the agent may do, and the hosts the bridge may contact are the same. The egress allowlist of hosts keeps enforcing as before; the checker is an extra layer that logs.
+
+**Do not link a work account yet.** Linking is paused (section 14), nothing is linked on the live deployment, and the checker's logs can say nothing about work mail while that is so.
+
+### Deploy
+
+1. Before deploying: run your AI client's account information tool and **save its output**, and note the owner page's storage-schema line and the audit and backup counts, as `pnpm run deploy:checked` reminds you.
+2. Run the checked deploy (it runs the tests, the production-flag boot check and the rollback rehearsal, then asks you to type `deploy`):
+
+   ```bash
+   pnpm run deploy:checked
+   ```
+
+   Note the **rollback target** and the UTC time it prints.
+
+### Verify, in this order
+
+Stop and roll back at the first real failure (see "Rolling back D4c-0" below).
+
+1. **Sign in on the owner page with a passkey. This first.** The storage-schema line is unchanged (v4).
+2. The AI client's account information is **identical** to the copy you saved.
+3. **Mail:** search, then open a message. This is the check of the login change: the IMAP login now comes from the binding.
+4. **Mail:** mark a message read, then unread.
+5. **Mail:** save a draft, then delete it.
+6. **Calendar:** list your calendars and events, open an event, create a test event, change its title, then delete it.
+7. **Contacts:** search, get a contact, create a test contact, change its note, then delete it.
+8. **Check the logs** (next subsection). The create, change and delete steps above send the write requests the checker knows best, so a wrong entry in its list would show up now.
+
+Changing the test event's title and the test contact's note before deleting them is deliberate: each change sends the request that replaces an existing item, which is a route that creating and deleting alone never exercise.
+
+Live sends cannot be checked here: with `OUTBOUND_ALLOWLIST` empty, every send becomes a draft, so the SMTP login is covered only by the automated recordings.
+
+### Check the logs
+
+Logs are described in [OPERATIONS.md](OPERATIONS.md#logs-and-alerts). Watch live with `pnpm exec wrangler tail` while you do the checks above, and afterwards search the Cloudflare dashboard (Workers & Pages → Observability).
+
+A checker line is one JSON object with `"level":"warn"` and `"event":"upstream"` and these fields only: `reason` (which observation), `connector` (the connector's id: `icloud-calendar`, `icloud-contacts`, `graph-mail` or `gmail-mail`), `upstream` (`caldav`, `carddav`, `graph` or `gmail`), `method`, `route` (the name of a declared route), `code` (the rule that refused it) and, for two observations only, `count` (`write_ambiguous`) and `decision` (`observe_capped`). For example:
+
+```json
+{"level":"warn","event":"upstream","route":"event-get","method":"GET","code":"path_double_encoding","upstream":"caldav","reason":"route_unmatched","connector":"icloud-calendar"}
+```
+
+A line never contains a URL, a path, an address, an id, a header value or a body, so it is safe to paste when you report it. **The simplest search** is any line with `"event":"upstream"` whose `reason` is one of the ten codes below. `connector_unknown`, and a `checker_error` raised before the connector is known, carry no `connector` field, so do not search for that field. Or search for each of these exact strings:
+
+`"reason":"route_unmatched"` · `"reason":"host_unmatched"` · `"reason":"final_host_unmatched"` · `"reason":"url_differs"` · `"reason":"limit_differs"` · `"reason":"write_ambiguous"` · `"reason":"connector_unknown"` · `"reason":"checker_unavailable"` · `"reason":"checker_error"` · `"reason":"observe_capped"`
+
+**A checker line is not a failure of this deploy.** The request it names still went out and worked. A line is a **finding**: the checker's list is wrong, or today's code sends something the list does not allow. Do not roll back for it. Copy the line (with the step that produced it) and report it before the next deploy, which waits for every finding to be decided. Each isolate logs at most ten lines for each combination of connector, observation and rule `code`; the eleventh is one `observe_capped` line and then nothing for that combination, so a handful of lines can stand for many requests. A frequent rule does not hide a rarer one, because each rule has its own ten.
+
+**What clean logs do and do not show.** Clean logs show that the declared route lists match today's traffic. They do not test the snapshot, backup, inspector and write-call checks of the enforcing layer, which arrive with the calendar and contacts deploys and are tested there. The checker also does not predict the order of request headers, the size of a response after it is re-encoded, how many requests run at once, or the time limit of a call. Two kinds of request are rarer than they look: discovery (the principal, the home set and the partition redirect) is cached for 24 hours, so those routes run about once a day, which is one reason to repeat the check after a day; and the request that fetches an ETag after a write runs only when the server leaves the ETag out of its reply.
+
+| `reason` | What it means | What to do |
+|---|---|---|
+| `route_unmatched` | No declared route of that connector accepts this request. The `code` says why and `route` names the nearest route when one can be told. Enforcing would refuse it. Known cases: `path_double_encoding` (a percent sign in an item address), `path_noncanonical_escape` or `path_percent_invalid` (an address the server sent in an unusual spelling, or one that is not valid UTF-8), `header_value_non_ascii` (an ETag with non-ASCII characters) | Report it with the step you were doing. These are the expected kinds of finding; each needs a decision before CalDAV or CardDAV is enforced |
+| `host_unmatched` | The host of the request is not a host the connector declares | Report it. The bridge's own host allowlist still applied |
+| `final_host_unmatched` | A DAV response finally came from a host the connector does not declare, after a redirect (or from an address that is not plain https, or that has a user name in it). An explicit default port, as in `https://host:443/…`, is not a finding | Report it |
+| `url_differs` | A route accepts the request, but the address the enforcing checker would send is not byte-identical to the one sent today | Report it |
+| `limit_differs` | A route accepts, but none declares the response size limit this call used | Report it |
+| `write_ambiguous` | A write request is accepted by more than one route (`count` says how many) | Report it |
+| `connector_unknown` | A request was made through a service the checker has no connector for. The line has no `connector` field | Report it: some code sends requests the checker was not told about |
+| `checker_unavailable` | The declaration for that connector failed to compile or bind, so **nothing is checked for it** (`code` names the problem) | Report it: this is a defect in the deploy, not in your account. The bridge itself is unaffected |
+| `checker_error` | The checker failed while looking at one request (the line has no `connector` field when the failure came before the connector was known) | Report it. The request was sent normally |
+| `observe_capped` | The cap of ten lines for one connector, observation and rule was reached. `code` names the observation and `decision` the rule code that was capped (`decision` is absent when that observation has no rule code) | Not a new problem by itself, but note it: later lines of that kind are not shown. For example: `{"level":"warn","event":"upstream","code":"route_unmatched","upstream":"caldav","decision":"path_double_encoding","reason":"observe_capped","connector":"icloud-calendar"}` |
+
+Also check that **none** of these appear, because they are failures of the bridge, not of the checker (all existed before this deploy):
+
+| Search | Meaning and action |
+|---|---|
+| `"code":"upstream_auth_failed"` (event `tool_call`) | Apple rejected a login. After this deploy the first thing to suspect is the mail login you just tested; see "The two iCloud usernames" in step 5 and [OPERATIONS.md](OPERATIONS.md#the-circuit-breaker). Roll back if mail now fails and did not before |
+| `"event":"circuit"` (with `"reason":"auth_failed"`, `"opened"` or `"open"`) | The login circuit breaker is counting failures or is open. Do not retry repeatedly: three failures in a row pause Apple access |
+| `"reason":"state_method_missing"` | The code called a storage method the deployed storage object does not have. It should not happen in this deploy, which adds none: roll back and report |
+| `"reason":"policy_unavailable"` (event `config`) | A write was refused because the effective policy could not be computed. Roll back and report |
+
+### Repeat the log check after about a day
+
+Do the same searches again after about a day of normal use. **Clean logs are what allow the next deploy**, which is the first one that enforces the checker (D4c-mail). Lines may appear then that did not appear during your checks, because they come from addresses and servers you did not touch. Mail through Microsoft and Google cannot appear in the logs (nothing is linked), so those routes are covered by the automated replay of recorded traffic only.
+
+### Rolling back D4c-0
+
+Roll back **one step**, to the version `deploy:checked` printed as the rollback target (the response-mode deploy), as in [Rolling back](#rolling-back):
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+Then sign in with a passkey. There is **nothing to undo in storage**: this deploy changes no schema, adds no storage method and stores nothing new, and the earlier version reads and writes the same rows. Rolling back is also safe for the logins: the earlier code derives the same names from the same variables. **Never roll back further than one step.** A rollback to any version older than the target `deploy:checked` printed is not supported (see [Rolling back](#rolling-back)). Do not roll back for a checker line alone; roll back for a failed sign-in, a failed tool in the checklist above, or one of the four failures listed under "Check the logs".
 
 ---
 

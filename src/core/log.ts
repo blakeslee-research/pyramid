@@ -9,6 +9,7 @@ export interface LogFields {
   cid?: string; route?: string; method?: string; status?: number; durMs?: number; tool?: string; code?: string;
   upstream?: 'imap' | 'smtp' | 'caldav' | 'carddav' | 'graph' | 'gmail' | 'm365-token' | 'google-token'; attempt?: number; count?: number; decision?: string;
   reason?: string; family?: Family; adjust?: string; errName?: string;   // errName: constructor name only
+  connector?: string;   // a connector id only (LOG_CONNECTOR_ID_RE); anything else is dropped
 }
 
 export interface Logger {
@@ -22,13 +23,18 @@ const EVENTS: ReadonlySet<string> = new Set<LogEvent>([
   'owner_action', 'tool_call', 'upstream', 'circuit', 'gate', 'quota', 'compat', 'config', 'audit', 'internal_error',
 ]);
 
-const STRING_FIELDS = ['cid', 'route', 'method', 'tool', 'code', 'upstream', 'decision', 'reason', 'family', 'adjust', 'errName'] as const;
+const STRING_FIELDS = ['cid', 'route', 'method', 'tool', 'code', 'upstream', 'decision', 'reason', 'family', 'adjust', 'errName', 'connector'] as const;
 const NUMBER_FIELDS = ['status', 'durMs', 'attempt', 'count'] as const;
 const UPSTREAMS: ReadonlySet<string> = new Set(['imap', 'smtp', 'caldav', 'carddav', 'graph', 'gmail', 'm365-token', 'google-token']);
 const FAMILIES: ReadonlySet<string> = new Set([
   'mail.read', 'mail.write', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read', 'contacts.write',
   'm365.mail.read', 'gmail.mail.read',
 ]);
+/**
+ * The only values the `connector` field carries: a connector id, the rule of src/gateway/routes.ts and the contract
+ * (`ConnectorDecl.id`). Restated, not imported, so the logger has no dependencies; a unit test keeps the two equal.
+ */
+export const LOG_CONNECTOR_ID_RE = /^[a-z][a-z0-9-]{1,30}$/;
 const MAX_CHARS = 64;
 /**
  * Code points stripped from every logged string, as inclusive [first, last] ranges: C0, DEL, C1, the U+2028/U+2029
@@ -62,6 +68,7 @@ function buildRecord(level: 'info' | 'warn' | 'error', e: LogEvent, f: LogFields
     if (typeof v !== 'string') continue;
     if (k === 'upstream' && !UPSTREAMS.has(v)) continue;
     if (k === 'family' && !FAMILIES.has(v)) continue;
+    if (k === 'connector' && !LOG_CONNECTOR_ID_RE.test(v)) continue;
     // A route is a path: never a query or fragment.
     const value = k === 'route' ? v.split(/[?#]/, 1)[0] ?? '' : v;
     rec[k] = cleanString(value);
