@@ -9,8 +9,9 @@
 //     (today's `ImapClient.hasCapability`); `capability()` stays and never sends a command.
 //  3. `ImapMoveResult.newUids` is plain data, `[source uid, destination uid]` pairs, never a Map, so a result can cross a
 //     later RPC boundary. The P4b handle converts today's `ImapClient.move` Map inside the handle.
-// The P4b session handle also differs from C§4 in what it leaves to the session helpers: `folders`/`resolveFolder`
-// stay on today's session object (src/mail/session.ts) until P4c, so they are not part of the handle types below.
+// The P4b session handle also differed from C§4 in what it left to the session helpers: `folders`/`resolveFolder`
+// stayed on today's session object (src/mail/session.ts). D4c-mail-1 (plan §2.2) adds them to `ImapReadSession` with
+// exactly the signatures the session module provides (`folders`, `resolveFolder`, `roleFolder`, `forgetFolders`).
 
 // ---------------------------------------------------------------------------------------------------------------------
 // C§1 Conventions and shared primitives
@@ -71,6 +72,29 @@ export interface ImapReadSession {
   fetchSize(uid: number): Promise<number | null>;
   /** null: the message no longer exists. */
   fetchBody(uid: number, o?: { partialBytes?: number }): Promise<Uint8Array | null>;
+  // D4c-mail-1 (plan §2.2): the session's folder helpers, the same closures the session module builds, so the view memo
+  // stays in the session (one folder-cache read per session). The view returned is deep-frozen.
+  /** The folder list: the DO cache when present, else LIST (which refreshes the cache). `fresh` forces a LIST. */
+  folders(o?: { fresh?: boolean }): Promise<ImapFolderView>;
+  /** A user-supplied folder: a role keyword (case-insensitive) or an exact, selectable LIST name → the mailbox name.
+   *  Unknown → not_found{field}; an unresolved role → unsupported{reason:'folder_role_missing'}. A miss against cached
+   *  entries re-lists once before failing. */
+  resolveFolder(input: string, field: string): Promise<string>;
+  /** The mailbox holding `role`; unresolved → unsupported{reason:'folder_role_missing'} (after one fresh LIST). */
+  roleFolder(role: ImapFolderRole): Promise<string>;
+  /** Drops the cached folder list (a cached mailbox turned out not to exist). Never throws. */
+  forgetFolders(): Promise<void>;
+}
+
+/** The roles the session resolves (today's MailboxRole, src/core/config.ts). */
+export type ImapFolderRole = 'inbox' | 'sent' | 'drafts' | 'trash' | 'junk' | 'archive';
+/** The session's folder view (today's FolderView, src/gateway/sessions/imap.ts), deep-frozen. */
+export interface ImapFolderView {
+  readonly entries: readonly ImapFolder[];
+  /** Overrides, SPECIAL-USE, then names; null = no folder holds the role. */
+  readonly roles: Readonly<Record<ImapFolderRole, string | null>>;
+  /** True when the entries came from the DO cache rather than a LIST on this connection. */
+  readonly fromCache: boolean;
 }
 
 export interface ImapWriteSession extends ImapReadSession {
@@ -417,8 +441,17 @@ type MailOnlyProblems<D> = D extends { readonly category: infer C extends string
     : | (D extends { readonly send: SendRecipe } ? `category ${C}: send is for mail connectors only` : never)
       | (D extends { readonly sentCopy: 'client' | 'server' } ? `category ${C}: sentCopy is for mail connectors only` : never)
   : never;
+// D4c-mail-1: a literal base capability outside the declared category's vocabulary (C§9, CapabilityFor below). A wide
+// category or a wide capability list reports nothing, like the other literal-level checks (a category union is checked
+// against the union of its vocabularies, so it never reports more than a single category would).
+type CapabilityProblems<D> = D extends { readonly category: infer C; readonly baseCapabilities: readonly (infer X)[] }
+  ? [C] extends [CategoryName]
+    ? CategoryName extends C ? never
+      : string extends X ? never : DeclMsg<Exclude<X, CapabilityFor<C & CategoryName>>, `category ${C & string}: unknown base capability `>
+    : never
+  : never;
 /** never when declaration D passes every literal-level check; otherwise a union of messages. */
-export type ConnectorDeclProblems<D> = EndpointProblems<EndpointsOf<D>> | MailOnlyProblems<D>;
+export type ConnectorDeclProblems<D> = EndpointProblems<EndpointsOf<D>> | MailOnlyProblems<D> | CapabilityProblems<D>;
 
 // ---------------------------------------------------------------------------------------------------------------------
 // C§4 The HTTP handle
@@ -492,7 +525,10 @@ export interface ConnectorHandles<S = unknown> {
 export type InternalReason =
   | 'route_refused' | 'host_refused' | 'gate_missing' | 'inspector_refused' | 'snapshot_missing' | 'backup_missing'
   | 'read_session' | 'session_closed' | 'secret_slot' | 'cache_refused' | 'backup_failed' | 'state_unavailable'
-  | 'state_method_missing' | 'policy_unavailable';
+  | 'state_method_missing' | 'policy_unavailable'
+  /** D4c-mail-1 (plan §2.4): ctx.send refused bytes not composed for sending in this call, a missing `email` decision,
+   *  or recipients other than the composed envelope's. */
+  | 'gate_mismatch';
 
 // ---------------------------------------------------------------------------------------------------------------------
 // C§2.2 What the category records for the handle layer
@@ -562,4 +598,327 @@ export interface ParticipantSet {
   readonly attendees: readonly string[];
   /** Per VEVENT (ICS) or for the one event (JSON), in document order: each participant's participation status. */
   readonly statuses: readonly Readonly<Record<string, string | null>>[];
+}
+
+// =====================================================================================================================
+// D4c-mail-1 "realm" (plan §1.4, §2.4; GATEWAY-CONTRACTS C§2.1, C§2.2, C§3, C§9, C§15): the category module, the call
+// context, the full connector manifest, the conformance kit and the capability vocabulary, as TYPES. Nothing on the live
+// path uses them in this deploy; the mail category and its connectors build on them in D4c-mail-2. As above, this module
+// imports nothing, so zod schemas are typed structurally (DtoSchema, like SettingsSchema) and the policy and compose
+// types are restated here and tied to their core definitions by test/unit/gateway/contract.test.ts. Amendments to C§2
+// and C§3 made here (to be folded into the contracts document as C§19):
+//  B1. `ConnectorManifest` nests the declaration by identity (`decl`) beside `capabilities` and `create`, instead of
+//      spreading its fields, so the registry can check that a connector presents the very declaration it holds.
+//  B2. `CallContext.quota` is single-key (today's semantics: no cap → counted, best effort; a cap → consumed, failing
+//      closed); `quotaAllows` is the send variant that answers false instead of refusing. C§2.2's multi-scope form
+//      (QuotaCharge, QuotaOutcome) stays a type for P6/P8.
+//  B3. `CallContext.compose(mode, request)` composes in this call's registry; `releaseOnce` frees a claim after a
+//      definite failure (today's Sent copy); `liveCapabilities()` evaluates the manifest's capabilities inside the call.
+//  B4. `ConnectorMethodTable[m].optional` must agree with whether the method is optional in the connector interface, and
+//      `output` must parse to the method's result type; `QuotaActionSpec.name` is one of the seven state-layer actions.
+//  B5. The category's tool list is empty until P6 (`tools: readonly []`).
+//  B6. `ConformanceTarget.connector(h)` creates the connector under test over handles from `handles()`.
+
+// ---------------------------------------------------------------------------------------------------------------------
+// C§9 The capability vocabulary (closed per category)
+
+export type MailCapability =
+  | 'mail.containers.folders' | 'mail.containers.labels' | 'mail.ids.stable' | 'mail.search.substring'
+  | 'mail.search.unread' | 'mail.search.flagged' | 'mail.search.ordered' | 'mail.update.move' | 'mail.draft' | 'mail.send'
+  | 'mail.sentCopy.client' | 'mail.sentCopy.server';
+export type CalendarCapability =
+  | 'cal.list.clientExpand' | 'cal.list.serverExpand' | 'cal.search.text' | 'cal.recurrence.full'
+  | `cal.recurrence.subset:${string}` | 'cal.scope.instance' | 'cal.concurrency.strong' | 'cal.concurrency.weak'
+  | 'cal.respond' | 'cal.alarms' | 'cal.transparency';
+export type ContactsCapability = 'contacts.provenance.marker' | 'contacts.birthday.partial' | 'contacts.labels.free';
+/** The vocabulary of category C (a declaration's `baseCapabilities` are checked against it, ConnectorDeclProblems). */
+export type CapabilityFor<C extends CategoryName> =
+  C extends 'mail' ? MailCapability : C extends 'calendar' ? CalendarCapability : C extends 'contacts' ? ContactsCapability : never;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Shared shapes
+
+/** Structurally what the core needs of a DTO schema (every zod schema satisfies it): the parse result, and on failure
+ *  the issue paths only (SEC-79 logs the connector id and the path, never a value). */
+export interface DtoSchema<T = unknown> {
+  safeParse(input: unknown):
+    | { readonly success: true; readonly data: T }
+    | { readonly success: false; readonly error: { readonly issues: readonly { readonly path: readonly PropertyKey[] }[] } };
+}
+
+/** The seven per-UTC-day quota actions (src/state/state-keys.ts QUOTA_ACTIONS; src/config/schema.ts QuotaAction). */
+export type QuotaActionName = 'send' | 'drafts' | 'mail-updates' | 'mail-trash' | 'calendar-writes' | 'contact-writes' | 'deletes';
+
+// ---------------------------------------------------------------------------------------------------------------------
+// C§2.1 The category module
+
+/** A connector method's result type (the awaited return of a possibly optional method). */
+export type ConnectorMethodResult<F> = NonNullable<F> extends (...args: never[]) => Promise<infer R> ? R : never;
+
+/** One row of the method table: the op it needs, the DTO its result must parse as, whether it may be absent, and the
+ *  capability without which the core never calls it. */
+export interface ConnectorMethodSpec<R, Cap extends string, Optional extends boolean = boolean> {
+  /** A method of a disabled op is never called (the core throws `disabled` first). */
+  readonly op: OpClass;
+  /** The result is parsed with this before category code sees it (SEC-79); category code only sees the parse output. */
+  readonly output: DtoSchema<R>;
+  /** Amendment B4: true exactly when the method is optional in the connector interface. */
+  readonly optional: Optional;
+  readonly requires?: Cap;
+}
+/** Which connector methods exist (every key of the connector interface, optional ones included). */
+export type ConnectorMethodTable<Conn, Cap extends string> = {
+  readonly [M in keyof Conn & string]-?: ConnectorMethodSpec<ConnectorMethodResult<Conn[M]>, Cap, {} extends Pick<Conn, M> ? true : false>;
+};
+/** The connector as category code sees it: each method wrapped by the core so that its result is the DTO parse output,
+ *  a method of a disabled op throws `disabled`, and a method whose `requires` capability is absent throws
+ *  `unsupported{reason:'capability_missing'}` (C§2.3). Optional methods may be undefined. */
+export type Checked<Conn> = Readonly<Conn>;
+
+export interface ContainerSpec {
+  /** The connector method that lists them (it takes `{fresh?: boolean}`; the core passes `fresh: true` for a write). */
+  readonly list: string;
+  /** Accepted in place of an id ('inbox', …). */
+  readonly roleKeywords: readonly string[];
+  /** The role of a listed entry (a validated DTO). */
+  roleOf(entry: Json): string | null;
+  /** 'exact': an exact name, single target only. */
+  readonly nameMatch: 'exact' | 'none';
+}
+export interface IdKindSpec {
+  /** /^[a-z]$/, unique across all categories. */
+  readonly letter: string;
+  readonly container?: ContainerSpec;
+}
+export interface QuotaActionSpec {
+  /** Amendment B4: one of the state layer's actions (a new action ships in the DO one deploy before its first caller). */
+  readonly name: QuotaActionName;
+  readonly maxDaily: number;
+}
+export type OutboundKind = OutboundDecision['kind'];
+export type BackupStrategy = 'snapshot' | 'providerVersioning' | 'refuse' | 'none';
+
+export interface CategoryHooks<Cap extends string> {
+  /** Checks that must hold for every connector (calendar: the D-1 RRULE guard). Throw BridgeError to refuse. */
+  validate?(tool: string, input: Json, caps: ReadonlySet<Cap>): void;
+  /** Per id kind: roles a write may never target, move into, or add as a label (mail: drafts, sent, outbox, system). */
+  readonly protectedRoles: Readonly<Record<string, readonly string[]>>;
+  /** Tools that open an outbound channel, and which (mail: mail_send → email). Drives the gate and draft-only. */
+  readonly outbound: Readonly<Record<string, OutboundKind>>;
+  /** Every write or send tool must appear here; a missing entry fails the registry test. */
+  readonly backup: Readonly<Record<string, BackupStrategy>>;
+  /** Body inspectors and snapshot parsers by id (C§5). */
+  readonly inspectors: Readonly<Record<string, InspectorSpec>>;
+}
+
+export interface CategoryModule<C extends string, Conn, Cap extends string> {
+  readonly id: C;
+  readonly title: string;
+  /** Contacts: send=false. */
+  readonly ops: Readonly<Record<OpClass, boolean>>;
+  /** The closed vocabulary (C§9). */
+  readonly capabilities: readonly Cap[];
+  readonly idKinds: Readonly<Record<string, IdKindSpec>>;
+  readonly quotaActions: readonly QuotaActionSpec[];
+  /** Every connector-facing schema, by name. */
+  readonly dto: Readonly<Record<string, DtoSchema>>;
+  readonly connectorMethods: ConnectorMethodTable<Conn, Cap>;
+  /** Amendment B5: the tool specs (C§2.3) arrive with the new tool surface (P6); empty until then. */
+  readonly tools: readonly [];
+  readonly hooks: CategoryHooks<Cap>;
+  /** One sentence for SERVER_INSTRUCTIONS. */
+  readonly instructions: string;
+  readonly conformance: ConformanceSuite<Conn>;
+}
+/** The connector interface of a category module type. */
+export type ConnectorOfModule<M> = M extends CategoryModule<string, infer Conn, string> ? Conn : never;
+/** The capability vocabulary of a category module type. */
+export type CapabilityOfModule<M> = M extends CategoryModule<string, unknown, infer Cap> ? Cap : never;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// C§2.2 What category code receives (with the P4c amendments of plan §2.4)
+
+export interface AccountSummary {
+  readonly id: AccountId;
+  readonly label: string;
+  /** The effective tags of this binding. */
+  readonly tags: readonly Tag[];
+  readonly address: string | null;
+  readonly selfAddresses: readonly string[];
+  readonly timeZone: string;
+}
+
+/** One daily cap of the resolved policy (src/core/policy.ts PolicyCap). */
+export interface CallPolicyCap {
+  readonly scope: 'global' | `tag:${Tag}` | `account:${AccountId}`;
+  readonly action: QuotaActionName;
+  readonly limit: number;
+}
+/** The binding's resolved policy (src/core/policy.ts EffectivePolicy, restated; frozen). */
+export interface CallPolicy {
+  readonly readOnly: boolean;
+  readonly draftOnly: boolean;
+  /** The effective outbound allowlist: empty when invalid or draft-only. */
+  readonly allowlist: { readonly set: ReadonlySet<string>; readonly invalid: boolean };
+  readonly caps: readonly CallPolicyCap[];
+}
+
+/** C§2.2 multi-scope quota (P6/P8): not on CallContext yet (amendment B2). */
+export interface QuotaCharge { readonly action: QuotaActionName; readonly n: number }
+export type QuotaOutcome = { readonly ok: true } | { readonly ok: false; readonly action: QuotaActionName; readonly limit: number };
+/** What a refused cap adds to daily_cap_reached (besides `limit`). */
+export interface QuotaRefusalDetail { readonly reason?: string; readonly hint?: string }
+
+/** The parts of an existing message a reply or forward uses (src/protocols/mime/compose.ts OriginalMessage, restated). */
+export interface ComposeOriginal {
+  readonly subject: string | null;
+  readonly from: readonly string[];
+  readonly replyTo: readonly string[];
+  readonly to: readonly string[];
+  readonly date: string | null;
+  readonly messageIdHeader: string | null;
+  readonly references: readonly string[] | string | null;
+  readonly text: string;
+}
+/** What category code asks ctx.compose for (today's ComposeInput without mode, from, now and uuid, which the core
+ *  fills: the account address, and one clock reading and one uuid per call). */
+export interface ComposeRequest {
+  readonly to: readonly string[];
+  readonly cc?: readonly string[];
+  readonly bcc?: readonly string[];
+  readonly subject: string;
+  readonly body: string;
+  /** Exclusive with `forward`. */
+  readonly reply?: ComposeOriginal;
+  readonly forward?: ComposeOriginal;
+  /** Default true; replies only. */
+  readonly quoteOriginal?: boolean;
+}
+/** A message ctx.compose produced in this call (C§6.1 ComposedMessageDto's shape); never built by a connector. */
+export interface ComposedMessage {
+  readonly mode: 'send' | 'draft';
+  /** RFC 5322, 7-bit, CRLF. The call context keeps its own private copy (the compose registry). */
+  readonly bytes: Uint8Array;
+  /** `<…>` exactly as in the Message-ID header; the send and draft forms of one call share it. */
+  readonly messageIdHeader: string;
+  readonly from: string;
+  /** Normalized, de-duplicated To + Cc + Bcc: the gate decides on these. */
+  readonly envelopeRecipients: readonly string[];
+}
+export interface SendRequest {
+  readonly message: ComposedMessage;
+  /** The gmail-send recipe's thread; absent or null otherwise. */
+  readonly threadRef?: string | null;
+}
+/** false for graph-sendmail's 202 (D§6.6). A failure throws (outcome_unknown when the outcome is unknown). */
+export interface SendOutcome { readonly confirmed: boolean }
+export interface IdEncoder {
+  /** `kind` must be one of this category's idKinds. */
+  encode(kind: string, local: LocalId): string;
+}
+export interface ToolLog { event(code: 'gate' | 'quota' | 'upstream' | 'source', f: SafeLogFields): void }
+
+export interface CallContext<Cap extends string> {
+  readonly tool: string;
+  readonly account: AccountSummary;
+  /** The binding's capabilities as known before the call (D§14; in P4c its baseCapabilities). */
+  readonly caps: ReadonlySet<Cap>;
+  readonly policy: CallPolicy;
+  readonly ids: IdEncoder;
+  /** Wall clock, epoch ms. */
+  readonly deadlineAt: number;
+  readonly signal: AbortSignal;
+  readonly budget: { readonly expansionIterations: Counter };
+  readonly log: ToolLog;
+  readonly idempotencyKey: string | null;
+  /** The client-chosen id in that format, computed before the operation runs (C§11 deriveClientId). */
+  clientId(format: 'base32hex' | 'uuid'): string;
+  /**
+   * Amendment B2: one single-key daily quota, today's semantics. No cap for `action` → counted, best effort (a failure
+   * is logged and never blocks). A cap → consumed; a state failure → internal{state_unavailable}; refused →
+   * daily_cap_reached{...detail, limit}. Several actions are separate calls in the category's order (not atomic).
+   */
+  quota(action: QuotaActionName, n: number, detail?: QuotaRefusalDetail): Promise<void>;
+  /** Amendment B2, the send variant: as `quota`, but a refused cap answers false instead of throwing. */
+  quotaAllows(action: QuotaActionName, n: number): Promise<boolean>;
+  /** Records the gate's decision for this call; inspectors, forced queries and send recipes refuse without it. */
+  outbound(d: OutboundDecision): void;
+  /** Amendment B3: composes MIME (protocols/mime/compose.ts) with the account address and the call's one clock reading
+   *  and one uuid (taken at the first compose), and registers a private copy of the bytes (the compose registry). */
+  compose(mode: 'send' | 'draft', request: ComposeRequest): ComposedMessage;
+  /** The last snapshot the handle layer recorded in this call (C§3), or null. Not used by mail. */
+  snapshotOf(): RecordedSnapshot | null;
+  /** Stores the snapshot recorded in this call as the backup (SEC-108). Not used by mail (backup strategy none). */
+  backup(op: 'update' | 'delete'): Promise<number>;
+  /** Runs the binding's send recipe. Refuses with internal{gate_mismatch} before connecting unless the bytes equal a
+   *  `send`-mode message composed in this call, an `email` decision is recorded, and its recipients equal the message's
+   *  envelope recipients exactly. */
+  send(r: SendRequest): Promise<SendOutcome>;
+  /** True the first time (purpose, key) is claimed in the DO (the Sent copy, D§10.1). */
+  claimOnce(purpose: 'sent-append', key: string): Promise<boolean>;
+  /** Amendment B3: frees a claim after a definite failure (today's Sent copy keeps it on an unknown outcome). */
+  releaseOnce(purpose: 'sent-append', key: string): Promise<void>;
+  /** Amendment B3: the manifest's capabilities evaluated inside this call (IMAP: from the call's session, no command). */
+  liveCapabilities(): Promise<ReadonlySet<Cap>>;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// C§3 The full connector manifest: the declaration plus `capabilities` and `create`
+
+/** The code half a connector supplies (C§3). Both are called with the handles of one binding. */
+export interface ConnectorImpl<Conn, Cap extends string = string, S = unknown> {
+  /** May probe; read handles only. In P4c called only inside a call (ctx.liveCapabilities). */
+  capabilities(h: ConnectorHandles<S>): Promise<readonly Cap[]>;
+  /** No I/O; once per call per binding. */
+  create(h: ConnectorHandles<S>): Conn;
+}
+/** Amendment B1: what the kit's defineConnector returns (frozen): the declaration by identity, and the code half. */
+export interface ConnectorManifest<
+  C extends CategoryName = CategoryName, Conn = unknown, Cap extends string = CapabilityFor<C>, S = unknown,
+  D extends ConnectorManifestDecl = ConnectorManifestDecl<C, Cap, S>,
+> extends ConnectorImpl<Conn, Cap, S> {
+  readonly decl: D;
+}
+export type AnyConnectorManifest = ConnectorManifest<CategoryName, unknown, string, unknown>;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// C§15 The conformance kit (types; the runner and fakes live under test/kit/ from D4c-mail-2)
+
+export interface ConformanceCase {
+  readonly name: string;
+  /** The SEC item it checks. */
+  readonly sec?: string;
+  /** A capability the case needs; it may be skipped (with a reason) only when the manifest lacks it. */
+  readonly needs?: string;
+  run(): Promise<void>;
+}
+/** One call the fake handles recorded. */
+export interface RecordedCall {
+  /** 'http': h.http (name = the route); 'imap': a session method (name = the method); 'cache': a cache call. */
+  readonly kind: 'http' | 'imap' | 'cache';
+  readonly name: string;
+  /** http: the target (path and query) as checked; imap: the mailbox argument, if any; else null. */
+  readonly target: string | null;
+  /** Null when it went through; else the closed rule that refused it. */
+  readonly refused: string | null;
+}
+export interface ConformanceHandleOptions {
+  readonly mode?: 'read' | 'write';
+  readonly now?: number;
+  readonly deadlineMs?: number;
+  readonly outbound?: OutboundDecision;
+}
+export interface ConformanceTarget<Conn, World = unknown> {
+  readonly manifest: AnyConnectorManifest;
+  readonly settings: Json;
+  /** Fresh handles over the author's wire script and the real route checker; `calls` records every request. */
+  handles(o?: ConformanceHandleOptions): ConnectorHandles<unknown> & { readonly calls: readonly RecordedCall[]; readonly world: World };
+  /** Amendment B6: the connector under test, created over handles from `handles()`. */
+  connector(h: ConnectorHandles<unknown>): Conn;
+}
+export interface ConformanceSuite<Conn, World = unknown> {
+  readonly category: string;
+  /** Canonical containers and items, at least 3 pages of each list (plain data; the kit builds a mutable world). */
+  readonly fixtures: Json;
+  cases(t: ConformanceTarget<Conn, World>): readonly ConformanceCase[];
 }

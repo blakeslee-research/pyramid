@@ -2,6 +2,8 @@
 import { BridgeError, ERROR_MESSAGES, type ErrorCode } from '../core/errors';
 import { ID_PATTERNS } from '../core/ids';
 import type { AuditEntry } from '../core/state';
+import type { AccountId } from '../gateway/contract';
+import { accountArg } from '../gateway/category-kit';
 
 /** Most targets per row (the DO accepts ≤ 50). */
 export const MAX_TARGETS = 50;
@@ -133,13 +135,19 @@ function boundTargets(all: readonly string[]): string[] {
 /**
  * The audit row for one write-tool call. `input` must be the VALIDATED input, or undefined when validation failed:
  * such a call then leaves a fixed, small row (tool, outcome, no targets), whatever its raw arguments were.
+ *
+ * `account` (SEC-96): the account the call acted for. Omitted, null or `icloud` (the legacy account, every write today)
+ * adds NO property, so the row is exactly the pre-SEC-96 one; any other valid account id adds `account`. An invalid id
+ * throws BridgeError('internal') (accountArg; the value is never echoed), so nothing is recorded for it.
  */
 export function auditRecord(
   tool: string,
   input: unknown,
   outcome: { result?: unknown; error?: unknown },
   cid: string,
+  account?: AccountId | null,
 ): Omit<AuditEntry, 'at'> {
+  const acct = accountArg(account);
   const all = [...inputTargets(input), ...(outcome.error === undefined ? resultTargets(outcome.result) : [])];
   const targets = boundTargets(all);
   const decision = decisionOf(tool, outcome);
@@ -149,5 +157,6 @@ export function auditRecord(
     outcome: outcome.error === undefined ? 'ok' : errorCode(outcome.error),
     targets,
     decision: decision === null ? null : decision.slice(0, MAX_DECISION),
+    ...acct,
   };
 }

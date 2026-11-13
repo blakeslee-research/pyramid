@@ -354,6 +354,7 @@ export class VCardDoc {
     return max + 1;
   }
 }
+Object.freeze(VCardDoc); // the static `parse` must not be replaceable by an importer (the prototype object is not frozen here)
 
 /** All TYPE values of a line (from `TYPE=a,b`, repeated `type=` params, and bare params), uppercased. */
 export function typeValues(l: VLine): string[] {

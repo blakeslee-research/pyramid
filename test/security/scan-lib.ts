@@ -548,6 +548,10 @@ export const BASE_PACKAGES: ReadonlySet<string> = new Set(['fast-xml-parser', 'h
 export const BANNED_IDENTIFIERS = [
   'fetch', 'connect', 'XMLHttpRequest', 'WebSocket', 'env', 'process', 'globalThis', 'self', 'caches', 'navigator', 'scheduler',
   'WebAssembly', 'Function', 'eval', 'Reflect', 'Proxy', 'importScripts', 'global',
+  // The platform's crypto object: the core's sign-in and token code relies on it (its random source for session tokens
+  // and nonces, its signing function under the constant-time comparison, its digest for ids and idempotency keys), and a
+  // connector has no use for it (Message-IDs and random parts come from the core and the protocol modules).
+  'crypto',
 ] as const;
 const PROTOTYPE_NAMES = ['getPrototypeOf', 'setPrototypeOf', 'defineProperty', 'defineProperties', 'getOwnPropertyDescriptor', 'getOwnPropertyDescriptors'] as const;
 export const CLOUDFLARE_BAN_DIRS = ['src/connectors/', 'src/gateway/', 'src/categories/'] as const;
@@ -610,6 +614,15 @@ function freeIdentifiers(code: string, names: readonly string[]): { name: string
 
 const QUOTED_KEY = (names: readonly string[]): RegExp => new RegExp(`\\[\\s*(['"\`])(${names.join('|')})\\1\\s*\\]`, 'g');
 
+/**
+ * C1's table of the modules outside src/connectors/ and src/protocols/ that a connector may VALUE-import (D4c-mail-1:
+ * until then `src/core/errors` was on it too). Together with SAFE_PROTOCOLS this is everything a connector shares
+ * with the core by import; test/security/connector-exports.test.ts walks exactly that set (connectorValueImportable).
+ */
+export const CONNECTOR_VALUE_MODULES: ReadonlySet<string> = new Set(['src/gateway/kit']);
+/** C1's table of the modules a connector may import with `import type` only (the import is erased; nothing is shared). */
+export const CONNECTOR_TYPE_ONLY_MODULES: ReadonlySet<string> = new Set(['src/core/errors']);
+
 /** C1 for one reference: the violation message, or null when the import is allowed. */
 function importProblem(id: string, file: string, ref: ModuleRef & { spec: string }, safe: ReadonlySet<string>): string | null {
   const { spec, typeOnly } = ref;
@@ -624,7 +637,10 @@ function importProblem(id: string, file: string, ref: ModuleRef & { spec: string
   const base = CONNECTOR_BASES.get(id);
   const category = CONNECTOR_CATEGORY.get(id);
   if (r === 'src/gateway/contract') return typeOnly ? null : 'C1 import of gateway/contract must be `import type` (the module holds types only)';
-  if (r === 'src/gateway/kit' || r === 'src/core/errors') return null;
+  // D4c-mail-1: src/core/errors is TYPE-ONLY for connectors (its message table is only shallowly frozen and core
+  // code reads its inner records); a connector takes BridgeError from the kit, which re-exports it.
+  if (CONNECTOR_TYPE_ONLY_MODULES.has(r)) return typeOnly ? null : `C1 import of ${r.replace(/^src\//, '')} must be \`import type\` (connectors take BridgeError from gateway/kit, which re-exports it)`;
+  if (CONNECTOR_VALUE_MODULES.has(r)) return null;
   if (category !== undefined && r === `src/categories/${category}/dto`) return typeOnly ? null : `C1 import of categories/${category}/dto must be \`import type\``;
   if (inDir(own)) return null;
   if (base !== undefined && inDir(`src/connectors/${base}`)) return null;
@@ -858,4 +874,1567 @@ export function connectorFilePathProblems(paths: Iterable<string>): string[] {
     else if (/\.d\.ts$/.test(base)) out.push(`${p}: a .d.ts declaration file`);
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Added in D4c-mail-1 "realm" (plan §2.9 item 1): connector rules C10–C13. Additive; the only change above is C1's
+// import table (CONNECTOR_VALUE_MODULES / CONNECTOR_TYPE_ONLY_MODULES: a connector may no longer value-import
+// src/core/errors). The rules' prose, their must-flag / must-not-flag self-checks and the realistic sample connector are in
+// test/security/connector-rules.test.ts.
+//
+// WHY. Connector modules share one JavaScript realm with the gateway core. C0–C9 keep a connector from NAMING the global
+// object, reflection, prototypes or computed keys, but not from WRITING to what it can name: a free global (`TextDecoder`,
+// `JSON.parse`, `Number.isInteger`, `decodeURIComponent`, `URL`, `WeakMap`, `Error.prepareStackTrace`, …), an import
+// binding (zod's `z`, a kit or protocol export) or a value the core handed it (a handle, a handle's result). C10–C13 are a
+// LINT against careless or good-faith mistakes and obvious abuse, not a sandbox (GATEWAY-DESIGN §6.9): the runtime side is
+// the captured built-ins (src/core/intrinsics.ts), the frozen exports (connector-exports.test.ts) and the observe-only
+// tamper check.
+//
+// HOW. On lexed code (comments blanked; string, template and regex contents blanked and read back only where a rule says
+// so, decoded both with and without line continuations; `\u` escapes in identifiers decoded, which C9 also flags), the file
+// is tokenized and its BINDINGS are found with their lexical scope: imports; `const` / `let` / `var` (plain and
+// destructured, `for … of / in` heads included); `function`, `class` and `enum` declarations; parameters (functions,
+// methods, arrows, `catch`). An identifier resolves to the innermost binding whose scope holds it; no binding means a
+// GLOBAL. A binding is FRESH when it holds a value this file created: its initializer (and every later re-assignment) is
+// an object or array literal, a literal, a function or class expression, `new` of a plain container (FRESH_CONSTRUCTORS) or
+// of a class declared in the file, a call of a function declared in the file whose every `return` is fresh, a call of a
+// FRESH_GLOBAL_FUNCTIONS / FRESH_STATIC_CALLS entry (`String(x)`, `Object.keys(o)`, `Array.from(x)`, `JSON.parse(s)`, …),
+// a FRESH_RESULT_METHODS call on anything (`.map(`, `.filter(`, `.slice(`, `.split(`, …: they return a new array or a
+// primitive), an operator expression with a primitive result, another fresh binding, or something read off a fresh value
+// that holds only fresh values. Everything else is SHARED: imports, parameters, `catch` values, loop variables,
+// destructured names, and locals initialized (or re-assigned) from any other expression — a handle's result above all
+// (`const view = await s.folders()` is shared: it is the core's object).
+//
+// CONTAINER TRACKING (D4c-mail-1 fix pass; the full statement is at the code, "container tracking"). A fresh value is
+// fresh only as deep as what was put into it: a local that holds, or may hold, a shared value (a literal with a shared
+// member, element or spread; a later `box.c = s`, `out.push(s)`, `m.set(k, s)`, `s2.add(s)`, `Object.assign(box, src)`;
+// a class field; a copy of a shared array, whose elements are the original's) stays writable itself (`box.k = 1`,
+// `out.push(x)`), but what is read off it is shared, so a write, delete, update, mutating call, freeze or assign THROUGH
+// one of its members is flagged (`box.c.x = 1`, `out[0].flag = true`, `m.get(k).push(x)`, `Object.freeze(box.s)`). Stores
+// follow aliases, values read off a node, nodes placed in other nodes and functions of the file that return them; a Map
+// keeps its keys one level below its values (a map keyed by shared strings still hands out its own fresh values); a
+// built-in prototype member read off a fresh value (`out.push`, `m.get`, `f.call`) is shared.
+//
+// WHAT NONE OF THEM CAN SEE (stated once here; each rule repeats what applies to it; pinned in connector-rules.test.ts):
+//  - a value handed to a function of ANOTHER module, which may store a shared value into it (`stash(box); box.c.x = 1`);
+//    the other direction is seen: anything an imported function returns is shared;
+//  - a METHOD_RESULTS name on an object whose method of that name is not the built-in one (a library or local object with
+//    its own `.slice` that returns a shared value);
+//  - `this` inside a class body is trusted to be the instance (`inst.method.call(shared)` is caught only because C11 flags
+//    `.call/.apply/.bind` with a non-fresh first argument);
+//  - an inherited built-in member read BEFORE the file stores an own member of the same name (own keys are not ordered);
+//  - values built at run time: a property name assembled from strings is refused by C5 (computed keys), but C10 / C11
+//    cannot know the name, nor a method or property reached through such a name inside an allowed library;
+//  - code the lexer hides (C9 flags the spellings that make it), and generic-call or type-parameter-default spellings the
+//    small parser does not model (a misread there flags more, never less, except where a `<…>(` is read as a comparison).
+
+/** One token of lexed connector code. */
+export interface Tok {
+  /** An identifier: its name, `\u` escapes decoded. A string: its RAW text (see literalValues). Otherwise the source text. */
+  v: string;
+  /** id, number, string, template open / close backtick, punctuator. */
+  k: 'id' | 'num' | 'str' | 'tplo' | 'tplc' | 'p';
+  at: number;
+  /** A line terminator comes between the previous token and this one (for automatic semicolon insertion). */
+  nl: boolean;
+}
+
+const PUNCTUATORS = ['>>>=', '...', '===', '!==', '**=', '<<=', '>>=', '>>>', '&&=', '||=', '??=', '=>', '==', '!=', '<=', '>=', '&&', '||', '??', '?.', '++', '--',
+  '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '**', '<<', '>>'];
+const IDENT_RE = /(?:[\p{ID_Start}$_#]|\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]+\}))(?:[\p{ID_Continue}$\u200c\u200d]|\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]+\}))*/uy;
+const NUMBER_RE = /(?:0[xXbBoO][\da-fA-F_]+n?|(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?\d[\d_]*)?n?)/y;
+const LINE_TERMINATOR = /[\n\r\u2028\u2029]/;
+
+/** The tokens of lexed source (`code` of stripSource; string values are read from `noComments` at the same offsets). */
+export function tokenize(s: Stripped): Tok[] {
+  const { code, noComments } = s;
+  const out: Tok[] = [];
+  let i = 0;
+  let nl = false;
+  let depth = 0;
+  const tpl: number[] = [];
+  const push = (v: string, k: Tok['k'], at: number): void => { out.push({ v, k, at, nl }); nl = false; };
+  const tplText = (): void => {
+    let j = i;
+    while (j < code.length && code[j] !== '`' && !(code[j] === '$' && code[j + 1] === '{')) { if (LINE_TERMINATOR.test(code[j]!)) nl = true; j++; }
+    if (j >= code.length) { i = j; return; }
+    if (code[j] === '`') { push('`', 'tplc', j); i = j + 1; return; }
+    push('${', 'p', j);
+    tpl.push(depth);
+    depth++;
+    i = j + 2;
+  };
+  while (i < code.length) {
+    const c = code[i]!;
+    if (/\s/.test(c)) { if (LINE_TERMINATOR.test(c)) nl = true; i++; continue; }
+    if (c === '`') { push('`', 'tplo', i); i++; tplText(); continue; }
+    if (c === "'" || c === '"') {
+      let j = code.indexOf(c, i + 1);
+      if (j < 0) j = code.length;
+      push(noComments.slice(i + 1, j), 'str', i);
+      i = j + 1;
+      continue;
+    }
+    if (c === '}' && tpl.length > 0 && tpl[tpl.length - 1] === depth - 1) { depth--; tpl.pop(); push('}', 'p', i); i++; tplText(); continue; }
+    IDENT_RE.lastIndex = i;
+    const id = /[\d.]/.test(c) ? null : IDENT_RE.exec(code);
+    if (id !== null) { push(decodeEscapes(id[0], { keepContinuations: true }), 'id', i); i += id[0].length; continue; }
+    if (/\d/.test(c) || (c === '.' && /\d/.test(code[i + 1] ?? ''))) {
+      NUMBER_RE.lastIndex = i;
+      const m = NUMBER_RE.exec(code);
+      const len = m === null ? 1 : m[0].length;
+      push(code.slice(i, i + len), 'num', i);
+      i += len;
+      continue;
+    }
+    let v = PUNCTUATORS.find((x) => code.startsWith(x, i)) ?? c;
+    if (v === '?.' && /\d/.test(code[i + 2] ?? '')) v = '?';
+    if (v === '{') depth++;
+    else if (v === '}') depth--;
+    push(v, 'p', i);
+    i += v.length;
+  }
+  return out;
+}
+
+/**
+ * The value(s) a string literal's raw text denotes, decoded the two ways the hazards require: with line continuations
+ * removed and with them kept (decodeEscapes), and with identity escapes (`\S` is `S`) resolved in both.
+ */
+export function literalValues(raw: string): string[] {
+  const identity = (t: string): string => t.replace(/\\\\|\\([^bfnrtv0-9xu\n\r\u2028\u2029])/g, (m: string, ch: string | undefined) => (m === '\\\\' ? '\\' : ch ?? ''));
+  return [...new Set([identity(decodeEscapes(raw)), identity(decodeEscapes(raw, { keepContinuations: true }))])];
+}
+
+// ---------------------------------------------------------------------------------------------
+// The pinned vocabularies of C10–C13
+
+/** C11: a call of one of these method names mutates its receiver (the array, map / set, regex and date mutators). */
+export const MUTATING_METHODS: ReadonlySet<string> = new Set([
+  'push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin', 'set', 'add', 'delete', 'clear', 'compile',
+  'setTime', 'setFullYear', 'setMonth', 'setDate', 'setHours', 'setMinutes', 'setSeconds', 'setMilliseconds', 'setYear',
+  'setUTCFullYear', 'setUTCMonth', 'setUTCDate', 'setUTCHours', 'setUTCMinutes', 'setUTCSeconds', 'setUTCMilliseconds',
+]);
+/** C11: these functions change (or, for assign, write into) their FIRST argument. */
+export const FREEZE_LIKE: ReadonlySet<string> = new Set(['freeze', 'seal', 'preventExtensions', 'assign']);
+/** C11: these rebind `this` to their first argument. */
+export const THIS_BINDERS: ReadonlySet<string> = new Set(['call', 'apply', 'bind']);
+/**
+ * C11: handle methods whose names are on MUTATING_METHODS but which are core operations, not writes into a shared object,
+ * written as `<receiver>.<via>.<method>(` (the contract's CacheHandle.delete, reached as `h.cache.delete(key)`). Tied to
+ * src/gateway/contract.ts by a test.
+ */
+export const HANDLE_METHOD_EXEMPTIONS: readonly { readonly via: string; readonly method: string }[] = [{ via: 'cache', method: 'delete' }];
+/** Constructors whose `new` makes a fresh, plain value. */
+export const FRESH_CONSTRUCTORS: ReadonlySet<string> = new Set([
+  'Map', 'Set', 'WeakMap', 'WeakSet', 'Array', 'Object', 'Date', 'RegExp', 'URLSearchParams', 'ArrayBuffer', 'DataView', 'TextEncoder', 'TextDecoder',
+  'Uint8Array', 'Uint8ClampedArray', 'Int8Array', 'Uint16Array', 'Int16Array', 'Uint32Array', 'Int32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
+  'Error', 'TypeError', 'RangeError',
+]);
+/** Global functions whose call returns a new value or a primitive (never their argument object). */
+export const FRESH_GLOBAL_FUNCTIONS: ReadonlySet<string> = new Set([
+  'String', 'Number', 'Boolean', 'BigInt', 'Symbol', 'Array', 'Date', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'encodeURIComponent', 'decodeURIComponent',
+  'encodeURI', 'decodeURI', 'structuredClone', 'atob', 'btoa',
+]);
+/** Static calls on globals that return a new value or a primitive (NOT Object.freeze / assign / …, which return their argument). */
+export const FRESH_STATIC_CALLS: ReadonlySet<string> = new Set([
+  'Object.keys', 'Object.values', 'Object.entries', 'Object.fromEntries', 'Object.getOwnPropertyNames', 'Object.is', 'Object.hasOwn', 'Object.isFrozen',
+  'Object.isSealed', 'Object.isExtensible', 'Object.create', 'Array.from', 'Array.of', 'Array.isArray', 'JSON.parse', 'JSON.stringify',
+  'Number.isInteger', 'Number.isSafeInteger', 'Number.isFinite', 'Number.isNaN', 'Number.parseInt', 'Number.parseFloat', 'String.fromCharCode', 'String.fromCodePoint',
+  'String.raw', 'Date.now', 'Date.parse', 'Date.UTC', 'Promise.all', 'Promise.allSettled', 'Math.max', 'Math.min', 'Math.floor', 'Math.ceil', 'Math.round',
+  'Math.abs', 'Math.trunc', 'Math.sign', 'Math.pow', 'Math.sqrt', 'Math.log', 'Math.log2', 'Math.log10', 'Math.random',
+]);
+/**
+ * What a call of a method of this name returns, read as the built-in method of that name (a library object whose method
+ * of the same name returns something else is a stated blind spot):
+ *  - primitive: a string, number, boolean or an array of strings: fresh all the way down;
+ *  - copy: a NEW array or iterator whose elements are the receiver's (and, for concat / with / toSpliced, the
+ *    arguments'): the copy is fresh, its elements are as shared as the receiver's (`[...xs].sort()` is fine,
+ *    `xs.slice()[0].x = 1` writes into an element of xs);
+ *  - flat / map / flatMap: a new array of the receiver's nested elements (`keys` too: a Map's keys sit one level below
+ *    its values, see the container tracking) / of the callback's results;
+ *  - parse: a schema's parse result, which may BE its argument (zod passes unknown values through);
+ *  - receiver: the receiver itself (`sort`, `reverse`, `fill`, `copyWithin`, `valueOf`, `Map#set`, `Set#add`);
+ *  - element: one of the receiver's elements (`get`, `at`, `find`, `findLast`, `pop`, `shift`, an iterator's `next`);
+ *  - call / bind: the called function's result / the function itself.
+ * A method not on this table returns, as far as the scan knows, anything reachable from its receiver: fresh only when the
+ * receiver is fresh all the way down.
+ */
+export const METHOD_RESULTS: ReadonlyMap<string, 'primitive' | 'copy' | 'flat' | 'map' | 'flatMap' | 'parse' | 'receiver' | 'element' | 'call' | 'bind'> = new Map([
+  ...(['split', 'join', 'toString', 'toLowerCase', 'toUpperCase', 'toLocaleLowerCase', 'toLocaleUpperCase', 'trim', 'trimStart', 'trimEnd', 'replace',
+    'replaceAll', 'padStart', 'padEnd', 'repeat', 'substring', 'substr', 'charAt', 'charCodeAt', 'codePointAt', 'normalize', 'toFixed', 'toISOString',
+    'toUTCString', 'match', 'matchAll', 'exec', 'encode', 'decode', 'indexOf', 'lastIndexOf', 'includes', 'startsWith', 'endsWith', 'some', 'every',
+    'findIndex', 'findLastIndex', 'has', 'test', 'localeCompare', 'getTime'] as const).map((m) => [m, 'primitive'] as const),
+  ...(['slice', 'filter', 'concat', 'toSorted', 'toReversed', 'toSpliced', 'with', 'values', 'entries'] as const).map((m) => [m, 'copy'] as const),
+  ['flat', 'flat'], ['keys', 'flat'], ['map', 'map'], ['flatMap', 'flatMap'], ['parse', 'parse'], ['safeParse', 'parse'],
+  ...(['valueOf', 'sort', 'reverse', 'fill', 'copyWithin', 'set', 'add'] as const).map((m) => [m, 'receiver'] as const),
+  ...(['get', 'at', 'find', 'findLast', 'pop', 'shift', 'next'] as const).map((m) => [m, 'element'] as const),
+  ['call', 'call'], ['apply', 'call'], ['bind', 'bind'],
+]);
+/** Method names whose call returns a new array or a primitive (the copy-making and primitive entries of METHOD_RESULTS). */
+export const FRESH_RESULT_METHODS: ReadonlySet<string> = new Set([...METHOD_RESULTS].filter(([, k]) => k !== 'receiver' && k !== 'element' && k !== 'call' && k !== 'bind').map(([m]) => m));
+/** Container tracking: a call of one of these stores its arguments into the receiver (`splice` from its third, `fill` its first). */
+export const STORING_METHODS: ReadonlySet<string> = new Set(['push', 'unshift', 'splice', 'set', 'add', 'fill']);
+/**
+ * Container tracking: member names that the built-in prototypes hold as an object, a function or an accessor (read from
+ * the runtime's own prototypes, `constructor` excluded: C4 refuses it). Reading one off a fresh value that does not hold
+ * it as an own key reaches the shared built-in (`out.push`, `o.toString`, `m.get`, `f.call`), so the result is shared:
+ * `out.push.x = 1` writes into Array.prototype.push.
+ */
+export const INHERITED_NAMES: ReadonlySet<string> = (() => {
+  const out = new Set<string>();
+  const protos: unknown[] = [
+    Object.prototype, Array.prototype, Function.prototype, String.prototype, Number.prototype, Boolean.prototype, Symbol.prototype, BigInt.prototype,
+    Map.prototype, Set.prototype, WeakMap.prototype, WeakSet.prototype, RegExp.prototype, Date.prototype, Promise.prototype, Error.prototype,
+    ArrayBuffer.prototype, DataView.prototype, Uint8Array.prototype, Object.getPrototypeOf(Uint8Array.prototype), URLSearchParams.prototype,
+    TextEncoder.prototype, TextDecoder.prototype, Object.getPrototypeOf([][Symbol.iterator]()), Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())),
+  ];
+  for (const p of protos) {
+    if (p === null || typeof p !== 'object') continue;
+    for (const name of Object.getOwnPropertyNames(p)) {
+      if (name === 'constructor') continue;
+      const desc = Object.getOwnPropertyDescriptor(p, name);
+      if (desc === undefined) continue;
+      if (desc.get !== undefined || typeof desc.value === 'function' || (typeof desc.value === 'object' && desc.value !== null)) out.add(name);
+    }
+  }
+  return out;
+})();
+/** C13: names whose only use is global configuration (zod's global config and registry, the V8 error-stack hooks). */
+export const GLOBAL_CONFIG_NAMES: readonly string[] = ['globalConfig', 'globalRegistry', 'setErrorMap', 'prepareStackTrace', 'stackTraceLimit', 'captureStackTrace'];
+/** C12: the untrusted-text names (src/core/content.ts: the `untrusted` constructor and the `UntrustedText` type). */
+export const UNTRUSTED_TEXT_NAMES: readonly string[] = ['untrusted', 'UntrustedText'];
+/** C12: modules that build untrusted text (categories use them; a connector never imports them, type-only included). */
+export const UNTRUSTED_TEXT_MODULES: readonly string[] = ['src/core/content', 'src/gateway/category-kit'];
+
+const ASSIGN_OPS: ReadonlySet<string> = new Set(['=', '+=', '-=', '*=', '/=', '%=', '**=', '<<=', '>>=', '>>>=', '&=', '|=', '^=', '&&=', '||=', '??=']);
+const LOGICAL_ASSIGN: ReadonlySet<string> = new Set(['&&=', '||=', '??=']);
+const BINARY_OPS: ReadonlySet<string> = new Set(['+', '-', '*', '/', '%', '**', '==', '!=', '===', '!==', '<', '>', '<=', '>=', '&', '|', '^', '<<', '>>', '>>>']);
+const LITERAL_WORDS: ReadonlySet<string> = new Set(['true', 'false', 'null', 'undefined', 'NaN', 'Infinity']);
+/** Words after which `(`, `[` or `.` do not continue an expression. */
+const NOT_EXPRESSION_END: ReadonlySet<string> = new Set([...NOT_AN_ACCESS_WORDS, 'if', 'while', 'for', 'switch', 'catch', 'with', 'function', 'class', 'enum', 'interface', 'extends', 'implements', 'from']);
+const STATEMENT_WORDS: ReadonlySet<string> = new Set(['const', 'let', 'var', 'function', 'class', 'export', 'import', 'return', 'if', 'for', 'while', 'do', 'switch', 'try', 'throw', 'break', 'continue', 'interface', 'type', 'enum', 'declare']);
+const CONTINUING_WORDS: ReadonlySet<string> = new Set(['as', 'satisfies', 'instanceof', 'in', 'of']);
+const MODIFIERS: ReadonlySet<string> = new Set(['public', 'private', 'protected', 'readonly', 'override', 'static', 'abstract', 'declare']);
+
+type BindingKind = 'import' | 'param' | 'catch' | 'loop' | 'pattern' | 'init' | 'noinit' | 'function' | 'class' | 'enum';
+interface Binding {
+  name: string; kind: BindingKind; a: number; b: number; at: number;
+  /** The initializer (token range) of an `init` binding. */
+  init?: readonly [number, number];
+  /** An import: the module specifier and the imported name ('*' for a namespace, 'default'). */
+  spec?: string; imported?: string;
+  /** A function declared in this file (declaration or a const bound to a function expression): its return expressions. */
+  fn?: Fn;
+  /** For C13: the initializer range a destructured or plain binding was taken from. */
+  from?: readonly [number, number];
+  /** A destructured binding: the property key it was taken under (`const { assign: put } = Object` → 'assign'). */
+  key?: string;
+}
+interface Fn { open: number; close: number; body?: readonly [number, number]; expr?: readonly [number, number] }
+interface Target { s: number; e: number; key?: string }
+interface Write { s: number; e: number; op: string; rhs: readonly [number, number] | 'primitive' | null; at: number }
+type Root = { kind: 'id'; name: string; at: number } | { kind: 'new'; name: string; at: number } | { kind: 'group'; open: number; close: number } | { kind: 'lit'; at: number };
+interface Step { kind: 'member' | 'index' | 'call'; names: string[]; at: number; open?: number }
+interface Chain { root: Root; steps: Step[]; ok: boolean }
+
+/** The analysis C10–C13 share: tokens, bracket structure, bindings with scopes, and the fresh / shared classification. */
+function analyzeRealm(src: string) {
+  const s = stripSource(src);
+  const toks = tokenize(s);
+  const n = toks.length;
+  const T = (i: number): Tok | undefined => (i >= 0 && i < n ? toks[i] : undefined);
+  const isP = (i: number, v: string): boolean => { const t = T(i); return t !== undefined && t.k === 'p' && t.v === v; };
+  const isW = (i: number, v: string): boolean => { const t = T(i); return t !== undefined && t.k === 'id' && t.v === v; };
+
+  // Brackets.
+  const match = new Array<number>(n).fill(-1);
+  const parent = new Array<number>(n).fill(-1);
+  {
+    const stack: number[] = [];
+    const opens = (t: Tok): boolean => t.k === 'tplo' || (t.k === 'p' && (t.v === '(' || t.v === '[' || t.v === '{' || t.v === '${'));
+    const closes = (t: Tok): string | null => (t.k === 'tplc' ? 'tplo' : t.k === 'p' && t.v === ')' ? '(' : t.k === 'p' && t.v === ']' ? '[' : t.k === 'p' && t.v === '}' ? '{' : null);
+    toks.forEach((t, i) => {
+      parent[i] = stack.length > 0 ? stack[stack.length - 1]! : -1;
+      if (opens(t)) { stack.push(i); return; }
+      const want = closes(t);
+      if (want === null) return;
+      for (let d = stack.length - 1; d >= 0; d--) {
+        const o = stack[d]!;
+        const ot = toks[o]!;
+        const kind = ot.k === 'tplo' ? 'tplo' : ot.v === '${' ? '{' : ot.v;
+        if (kind !== want) continue;
+        stack.length = d;
+        match[o] = i;
+        match[i] = o;
+        parent[i] = parent[o]!;
+        return;
+      }
+    });
+  }
+  const isOpen = (i: number): boolean => { const t = T(i); return t !== undefined && match[i]! > i && (t.k === 'tplo' || t.k === 'p'); };
+  const isClose = (i: number): boolean => { const t = T(i); return t !== undefined && match[i]! >= 0 && match[i]! < i; };
+  const isExprEnd = (i: number): boolean => {
+    const t = T(i);
+    if (t === undefined) return false;
+    // A member name is an expression end whatever it is called (`.set`, `.delete`, `.of`).
+    if (t.k === 'id') return !NOT_EXPRESSION_END.has(t.v) || t.v === 'this' || t.v === 'super' || isP(i - 1, '.') || isP(i - 1, '?.');
+    if (t.k === 'num' || t.k === 'str' || t.k === 'tplc') return true;
+    return t.k === 'p' && (t.v === ')' || t.v === ']');
+  };
+
+  /** The index closing generic arguments that open at `i` (`<`), or -1. */
+  const angleClose = (i: number): number => {
+    let d = 0;
+    for (let j = i; j < n && j < i + 400; j++) {
+      const t = toks[j]!;
+      if (t.k !== 'p') continue;
+      if (isOpen(j)) { j = match[j]!; continue; }
+      if (t.v === '<') d++;
+      else if (t.v === '>') d--;
+      else if (t.v === '>>') d -= 2;
+      else if (t.v === '>>>') d -= 3;
+      else if ([';', '=', '&&', '||', '??', '?', ':', '}', ')', ']', '+', '-', '*', '/', '!', '==', '===', '!=', '!=='].includes(t.v)) return -1;
+      if (d <= 0) return d === 0 || j > i ? j : -1;
+    }
+    return -1;
+  };
+  /** Indexes of [s, e] at the top level (brackets and generic call arguments jumped; the open token itself is yielded). */
+  const top = (s0: number, e: number): number[] => {
+    const out: number[] = [];
+    for (let j = s0; j <= e; j++) {
+      out.push(j);
+      if (isOpen(j)) { j = match[j]!; continue; }
+      if (isP(j, '<') && j > s0 && T(j - 1)?.k === 'id') {
+        const g = angleClose(j);
+        if (g > j && g <= e && (isP(g + 1, '(') || T(g + 1)?.k === 'tplo')) j = g;
+      }
+    }
+    return out;
+  };
+  const splitTop = (s0: number, e: number): [number, number][] => {
+    const out: [number, number][] = [];
+    let a = s0;
+    for (const j of top(s0, e)) if (isP(j, ',')) { out.push([a, j - 1]); a = j + 1; }
+    if (a <= e || out.length > 0) out.push([a, e]);
+    return out;
+  };
+  const findTop = (s0: number, e: number, v: string): number => top(s0, e).find((j) => isP(j, v)) ?? -1;
+
+  /** The last index of the expression that starts at `s0` (it stops at `;`, a top-level `,` when `comma`, an unmatched close, or an automatic semicolon). */
+  const exprEnd = (s0: number, comma = true): number => {
+    let last = s0 - 1;
+    for (let j = s0; j < n;) {
+      const t = toks[j]!;
+      if (t.k === 'p' && (t.v === ';' || (comma && t.v === ','))) break;
+      if (isClose(j)) break;
+      if (j > s0 && t.nl && isExprEnd(j - 1) && (t.k === 'num' || t.k === 'str' || (t.k === 'id' && !CONTINUING_WORDS.has(t.v)))) break;
+      last = isOpen(j) ? match[j]! : j;
+      j = last + 1;
+    }
+    return last;
+  };
+  /** Where a type annotation that starts at `s0` ends: at `=`, `,`, `;` or a close (and, for a return type, at the body `{` or `=>`). */
+  const skipType = (s0: number, returnType: boolean): number => {
+    let angle = 0;
+    for (let j = s0; j < n; j++) {
+      const t = toks[j]!;
+      if (t.k === 'p') {
+        if (t.v === '<') { angle++; continue; }
+        if (t.v === '>' || t.v === '>>' || t.v === '>>>') { angle = Math.max(0, angle - t.v.length); continue; }
+        if (isClose(j)) return j;
+        if (angle === 0 && (t.v === '=' || t.v === ',' || t.v === ';')) return j;
+        if (returnType && angle === 0 && t.v === '=>') return j;
+        if (t.v === '{' && returnType && angle === 0 && j > s0 && !['|', '&', ':', '<', ',', '(', '=>', '?'].includes(toks[j - 1]!.v)) return j;
+        if (isOpen(j)) { j = match[j]!; continue; }
+      } else if (t.k === 'id' && angle === 0 && j > s0 && (t.v === 'of' || t.v === 'in') && !returnType) return j;
+      else if (t.k === 'id' && t.nl && j > s0 && STATEMENT_WORDS.has(t.v) && angle === 0) return j;
+    }
+    return n;
+  };
+
+  // ---- bindings and their scopes
+  const bindings: Binding[] = [];
+  const skipEq = new Set<number>();
+  const fns: Fn[] = [];
+  const fnAt = new Map<number, Fn>();   // keyed by the parameter group's `(` (or a single parameter's token)
+  const classBodies: [number, number][] = [];
+  const scopeOf = (d: number): [number, number] => {
+    const p = parent[d]!;
+    if (p < 0) return [0, n - 1];
+    if (isP(p, '(') && (isW(p - 1, 'for') || (isW(p - 1, 'await') && isW(p - 2, 'for')))) {
+      const c = match[p]!;
+      return [p, isP(c + 1, '{') ? match[c + 1]! : exprEnd(c + 1, false)];
+    }
+    return [p, match[p]! >= 0 ? match[p]! : n - 1];
+  };
+  const bind = (name: string, kind: BindingKind, at: number, scope: [number, number], extra: Partial<Binding> = {}): void => {
+    if (name === '' || name === 'this') return;
+    bindings.push({ name, kind, a: scope[0], b: scope[1], at, ...extra });
+  };
+
+  /** The targets of a destructuring pattern at `open` (marks its default `=` tokens as declarations). */
+  const patternTargets = (open: number, out: Target[] = []): Target[] => {
+    const close = match[open]!;
+    if (close < 0) return out;
+    const obj = isP(open, '{');
+    for (const [a, b] of splitTop(open + 1, close - 1)) {
+      if (a > b) continue;
+      let s0 = a;
+      if (isP(s0, '...')) s0++;
+      let key: string | undefined;
+      if (obj && !isP(a, '...')) {
+        const eq0 = findTop(s0, b, '=');
+        const colon = findTop(s0, eq0 >= 0 ? eq0 - 1 : b, ':');
+        const kt = T(s0)!;
+        key = kt.k === 'id' ? kt.v : kt.k === 'str' ? literalValues(kt.v)[0] : undefined;
+        if (colon >= 0) s0 = colon + 1;
+      }
+      const eq = findTop(s0, b, '=');
+      const te = eq >= 0 ? eq - 1 : b;
+      if (eq >= 0) skipEq.add(eq);
+      if (te >= s0 && (isP(s0, '{') || isP(s0, '[')) && match[s0] === te) {
+        const inner = patternTargets(s0, []);
+        out.push(...inner.map((x) => ({ ...x, key: x.key ?? key })));
+        if (key !== undefined) out.push({ s: -1, e: -1, key });
+      } else out.push({ s: s0, e: te, key });
+    }
+    return out;
+  };
+  const patternNames = (open: number): { name: string; at: number; key?: string }[] =>
+    patternTargets(open).filter((t) => t.s >= 0 && t.s === t.e && T(t.s)?.k === 'id').map((t) => ({ name: toks[t.s]!.v, at: t.s, key: t.key }));
+  const patternKeys = (open: number): string[] => patternTargets(open).map((t) => t.key).filter((k): k is string => k !== undefined);
+
+  // Classes and enums. (classBodyOfKeyword / classNameAt: which body a `class` keyword opens, and the token of its name.)
+  const classBodyOfKeyword = new Map<number, number>();
+  const classNameAt = new Map<number, number>();
+  for (let i = 0; i < n; i++) {
+    if (isW(i, 'class') && !isP(i - 1, '.')) {
+      let j = i + 1;
+      let nameTok = -1;
+      if (T(j)?.k === 'id' && !['extends', 'implements'].includes(toks[j]!.v)) { bind(toks[j]!.v, 'class', j, scopeOf(i)); nameTok = j; j++; }
+      let angle = 0;
+      for (; j < n; j++) {
+        const t = toks[j]!;
+        if (t.k === 'p' && t.v === '<') angle++;
+        else if (t.k === 'p' && (t.v === '>' || t.v === '>>')) angle -= t.v.length;
+        else if (isP(j, '{') && angle <= 0) break;
+        else if (isOpen(j)) j = match[j]!;
+        else if (t.k === 'p' && t.v === ';') { j = n; break; }
+      }
+      if (j < n && match[j]! > j) {
+        classBodies.push([j, match[j]!]);
+        classBodyOfKeyword.set(i, j);
+        if (nameTok >= 0) classNameAt.set(j, nameTok);
+      }
+    }
+    if (isW(i, 'enum') && !isP(i - 1, '.') && T(i + 1)?.k === 'id' && isP(i + 2, '{')) {
+      bind(toks[i + 1]!.v, 'enum', i + 1, scopeOf(i));
+      const close = match[i + 2]!;
+      for (let j = i + 3; j < close; j++) if (isP(j, '=') && parent[j] === i + 2) skipEq.add(j);
+    }
+  }
+  const inClass = (i: number): boolean => classBodies.some(([a, b]) => i > a && i < b);
+  // Class fields (`x = 1;` directly in a class body) and type aliases (`type X = …`) are declarations, not writes.
+  // A field's initializer is recorded (classFields): it is a value stored into the class's `this` (container tracking).
+  const classFields: { body: number; eq: number; key?: string }[] = [];
+  for (let i = 0; i < n; i++) {
+    if (!isP(i, '=')) continue;
+    const p = parent[i]!;
+    if (p >= 0 && classBodies.some(([a]) => a === p)) {
+      skipEq.add(i);
+      // The member's first token: back to a `;`, a member body's `}`, the class body's `{` or a line break.
+      let k = i - 1;
+      while (k > p + 1) {
+        if (isClose(k)) { k = match[k]!; if (toks[k]!.nl) break; k--; continue; }
+        if (toks[k]!.nl || isP(k - 1, ';') || (isP(k - 1, '}') && parent[k - 1] === p)) break;
+        k--;
+      }
+      while (k < i && T(k)?.k === 'id' && (MODIFIERS.has(toks[k]!.v) || toks[k]!.v === 'accessor') && !isP(k + 1, '=') && !isP(k + 1, ':') && !isP(k + 1, '?') && !isP(k + 1, '!')) k++;
+      const kt = T(k);
+      const key = kt === undefined ? undefined : kt.k === 'id' ? kt.v : kt.k === 'str' ? literalValues(kt.v)[0] : kt.k === 'num' ? kt.v : undefined;
+      classFields.push({ body: p, eq: i, key });
+      continue;
+    }
+    let j = i - 1;
+    if (isP(j, '>')) { let d = 0; for (; j >= 0; j--) { if (isP(j, '>')) d++; else if (isP(j, '<') && --d === 0) break; } j--; }
+    if (T(j)?.k === 'id' && isW(j - 1, 'type')) { skipEq.add(i); continue; }
+    // A type-parameter default (`<T = X>`): an unclosed `<` before it on the same declaration.
+    let d = 0;
+    for (let k = i - 1; k >= 0 && k > i - 40; k--) {
+      const t = toks[k]!;
+      if (t.k === 'p' && [';', '{', '}', '(', ')', '='].includes(t.v)) break;
+      if (isP(k, '>')) d++;
+      else if (isP(k, '<')) { if (d === 0) { if (T(k - 1)?.k === 'id') skipEq.add(i); break; } d--; }
+    }
+  }
+
+  // Imports.
+  for (let i = 0; i < n; i++) {
+    if (!isW(i, 'import') || isP(i - 1, '.') || isP(i + 1, '(') || isP(i + 1, '.')) continue;
+    let j = i + 1;
+    if (isW(j, 'type') && !isP(j + 1, ',') && !isW(j + 1, 'from')) j++;
+    if (T(j)?.k === 'str') continue;
+    // `import x = require('…')` (TypeScript import-equals).
+    if (T(j)?.k === 'id' && isP(j + 1, '=')) { skipEq.add(j + 1); bind(toks[j]!.v, 'import', j, [0, n - 1], { spec: '', imported: 'default' }); continue; }
+    let from = -1;
+    for (let k = j; k < n && k < j + 400; k++) { if (isW(k, 'from') && T(k + 1)?.k === 'str') { from = k; break; } if (isP(k, ';')) break; if (isOpen(k)) k = match[k]!; }
+    if (from < 0) continue;
+    const spec = literalValues(toks[from + 1]!.v)[0] ?? '';
+    for (let k = j; k < from; k++) {
+      const t = toks[k]!;
+      if (isP(k, '*') && isW(k + 1, 'as') && T(k + 2)?.k === 'id') { bind(toks[k + 2]!.v, 'import', k + 2, [0, n - 1], { spec, imported: '*' }); k += 2; continue; }
+      if (isP(k, '{')) {
+        for (const [a, b] of splitTop(k + 1, match[k]! - 1)) {
+          let x = a;
+          if (isW(x, 'type') && x < b) x++;
+          if (x > b) continue;
+          const importedTok = T(x)!;
+          const imported = importedTok.k === 'str' ? (literalValues(importedTok.v)[0] ?? '') : importedTok.v;
+          const local = isW(x + 1, 'as') && x + 2 <= b ? toks[x + 2]!.v : imported;
+          bind(local, 'import', x, [0, n - 1], { spec, imported });
+        }
+        k = match[k]!;
+        continue;
+      }
+      if (t.k === 'id' && t.v !== 'type') bind(t.v, 'import', k, [0, n - 1], { spec, imported: 'default' });
+    }
+  }
+
+  // Parameter groups, function bodies and the functions' names.
+  const heritageCall = (i: number): boolean => {
+    for (let k = i - 1; k >= 0 && k > i - 30; k--) {
+      const t = toks[k]!;
+      if (t.k === 'id' && t.v === 'extends') return true;
+      if (t.k === 'p' && [';', '{', '}', '='].includes(t.v)) return false;
+    }
+    return false;
+  };
+  /** A parameter list split at its top-level commas, commas inside a type's `<…>` not counted (`m: Map<string, number>`). */
+  const splitParams = (s0: number, e: number): [number, number][] => {
+    const out: [number, number][] = [];
+    let a = s0;
+    let angle = 0;
+    for (let j = s0; j <= e; j++) {
+      if (isOpen(j)) { j = match[j]!; continue; }
+      if (isP(j, '<')) angle++;
+      else if (isP(j, '>') || isP(j, '>>') || isP(j, '>>>')) angle = Math.max(0, angle - toks[j]!.v.length);
+      else if (isP(j, ',') && angle === 0) { out.push([a, j - 1]); a = j + 1; }
+    }
+    if (a <= e || out.length > 0) out.push([a, e]);
+    return out;
+  };
+  const params = (open: number, close: number, scope: [number, number], kind: 'param' | 'catch'): void => {
+    for (const [a, b] of splitParams(open + 1, close - 1)) {
+      let x = a;
+      while (x <= b && T(x)?.k === 'id' && MODIFIERS.has(toks[x]!.v) && x < b) x++;
+      if (isP(x, '...')) x++;
+      if (x > b) continue;
+      let end = x;
+      if (isP(x, '{') || isP(x, '[')) { for (const p of patternNames(x)) bind(p.name, kind, p.at, scope); end = match[x]!; } else if (T(x)?.k === 'id') bind(toks[x]!.v, kind, x, scope);
+      let j = end + 1;
+      if (isP(j, '?')) j++;
+      if (isP(j, ':')) j = skipType(j + 1, false);
+      if (isP(j, '=')) skipEq.add(j);
+    }
+  };
+  for (let i = 0; i < n; i++) {
+    if (isP(i, '(') && match[i]! > i) {
+      const c = match[i]!;
+      let body = -1;
+      let arrow = -1;
+      if (isP(c + 1, '=>')) arrow = c + 1;
+      else if (isP(c + 1, ':')) { const e = skipType(c + 2, true); if (isP(e, '=>')) arrow = e; else if (isP(e, '{')) body = e; }
+      else if (isP(c + 1, '{')) body = c + 1;
+      if (arrow < 0 && body < 0) continue;
+      const prev = T(i - 1);
+      if (arrow < 0 && prev !== undefined && prev.k === 'id' && ['if', 'for', 'while', 'switch', 'with', 'await'].includes(prev.v)) continue;
+      if (arrow < 0 && heritageCall(i)) continue;
+      const fn: Fn = { open: i, close: c };
+      if (body >= 0) fn.body = [body, match[body]!];
+      else if (isP(arrow + 1, '{')) fn.body = [arrow + 1, match[arrow + 1]!];
+      else fn.expr = [arrow + 1, exprEnd(arrow + 1, true)];
+      const scope: [number, number] = [i, fn.body?.[1] ?? fn.expr![1]];
+      if (prev !== undefined && prev.k === 'id' && prev.v === 'catch') { params(i, c, scope, 'catch'); continue; }
+      params(i, c, scope, 'param');
+      fns.push(fn);
+      fnAt.set(i, fn);
+      // `function name(` / `function name<T>(` / `function* name(`: a function declaration (or a named function expression).
+      let k = i - 1;
+      if (isP(k, '>')) { let d = 0; for (; k >= 0; k--) { if (isP(k, '>')) d++; else if (isP(k, '>>')) d += 2; else if (isP(k, '<') && --d <= 0) break; } k--; }
+      if (T(k)?.k === 'id' && (isW(k - 1, 'function') || (isP(k - 1, '*') && isW(k - 2, 'function')))) {
+        const declStmt = !(isP(k - 2, '=') || isP(k - 2, '(') || isP(k - 2, ',') || isP(k - 2, ':') || isW(k - 2, 'return'));
+        bind(toks[k]!.v, 'function', k, declStmt ? scopeOf(k - 1) : scope, { fn });
+      }
+    }
+    // A single-identifier arrow parameter: `x => …`, `async x => …`.
+    if (T(i)?.k === 'id' && isP(i + 1, '=>') && !isP(i - 1, '.')) {
+      const fn: Fn = { open: i, close: i };
+      if (isP(i + 2, '{')) fn.body = [i + 2, match[i + 2]!]; else fn.expr = [i + 2, exprEnd(i + 2, true)];
+      bind(toks[i]!.v, 'param', i, [i, fn.body?.[1] ?? fn.expr![1]]);
+      fns.push(fn);
+      fnAt.set(i, fn);
+    }
+  }
+  /** The function an initializer is, when it is a function or arrow expression. */
+  const fnOfInit = (s0: number): Fn | undefined => {
+    let j = s0;
+    if (isW(j, 'async')) j++;
+    if (isW(j, 'function')) { j++; if (isP(j, '*')) j++; if (T(j)?.k === 'id' && !isP(j, '(')) j++; if (isP(j, '<')) { const g = angleClose(j); if (g > j) j = g + 1; } }
+    else if (isP(j, '<')) { const g = angleClose(j); if (g > j) j = g + 1; }
+    return fnAt.get(j);
+  };
+
+  // const / let / var.
+  const destructuredFrom: { open: number; from: readonly [number, number] }[] = [];
+  for (let i = 0; i < n; i++) {
+    if (!(isW(i, 'const') || isW(i, 'let') || isW(i, 'var')) || isP(i - 1, '.') || isP(i - 1, '?.')) continue;
+    if (!(T(i + 1)?.k === 'id' || isP(i + 1, '{') || isP(i + 1, '['))) continue;
+    if (isW(i + 1, 'enum')) continue;
+    const scope = scopeOf(i);
+    let j = i + 1;
+    for (;;) {
+      let names: { name: string; at: number }[];
+      let pattern = -1;
+      if (isP(j, '{') || isP(j, '[')) { pattern = j; names = patternNames(j); j = match[j]! + 1; } else if (T(j)?.k === 'id') { names = [{ name: toks[j]!.v, at: j }]; j++; } else break;
+      if (isP(j, '!')) j++;
+      if (isP(j, ':')) j = skipType(j + 1, false);
+      if (isP(j, '=')) {
+        skipEq.add(j);
+        const a = j + 1;
+        const e = exprEnd(a, true);
+        if (pattern >= 0) for (const x of names) bind(x.name, 'pattern', x.at, scope, { from: [a, e], key: (x as { key?: string }).key });
+        else bind(names[0]!.name, 'init', names[0]!.at, scope, { init: [a, e], from: [a, e], fn: fnOfInit(a) });
+        if (pattern >= 0) destructuredFrom.push({ open: pattern, from: [a, e] });
+        j = e + 1;
+      } else if (isW(j, 'of') || isW(j, 'in')) {
+        for (const x of names) bind(x.name, 'loop', x.at, scope);
+        break;
+      } else for (const x of names) bind(x.name, pattern >= 0 ? 'pattern' : 'noinit', x.at, scope);
+      if (isP(j, ',')) { j++; continue; }
+      break;
+    }
+  }
+
+  const byName = new Map<string, Binding[]>();
+  for (const b of bindings) { const l = byName.get(b.name) ?? []; l.push(b); byName.set(b.name, l); }
+  /** The binding an identifier at token `at` resolves to (the innermost scope that holds it), or undefined: a global. */
+  const resolve = (name: string, at: number): Binding | undefined => {
+    let best: Binding | undefined;
+    for (const b of byName.get(name) ?? []) if (at >= b.a && at <= b.b && (best === undefined || b.a >= best.a)) best = b;
+    return best;
+  };
+  /**
+   * isExprEnd, and also a contextual word this file declares as a binding (`const get = () => JSON; get().parse = f` and
+   * `const { freeze: set } = Object; set(JSON)`: `get`, `set`, `async`, `of`, `type`, … are names here, not keywords).
+   */
+  const isEnd = (i: number): boolean => isExprEnd(i) || (T(i)?.k === 'id' && byName.has(toks[i]!.v));
+
+  // ---- writes (collected before the classification, which needs the re-assignments)
+  const writes: Write[] = [];
+  const assignPatterns: { open: number; from: readonly [number, number] }[] = [];
+  // Destructuring assignments `[a, b] = …`, `({ a } = …)`: their defaults are not writes.
+  for (let i = 0; i < n; i++) {
+    if (!isP(i, '=') || skipEq.has(i)) continue;
+    const c = i - 1;
+    if (!(isP(c, '}') || isP(c, ']')) || match[c]! < 0) continue;
+    const o = match[c]!;
+    if (isExprEnd(o - 1) || isP(o - 1, '?.') || isP(o - 1, '!')) continue;
+    const rhs: [number, number] = [i + 1, exprEnd(i + 1, true)];
+    assignPatterns.push({ open: o, from: rhs });
+    for (const t of patternTargets(o)) if (t.s >= 0) writes.push({ s: t.s, e: t.e, op: 'destructuring assignment', rhs: null, at: t.s });
+    skipEq.add(i);
+  }
+  /** The first index of the postfix chain that ends at `e` (a member, index, call, non-null or tagged-template chain). */
+  const chainBack = (e: number): number => {
+    let j = e;
+    for (;;) {
+      const t = T(j);
+      if (t === undefined) return 0;
+      if (t.k === 'p' && t.v === '!' && isExprEnd(j - 1)) { j--; continue; }
+      if (isClose(j)) {
+        const o = match[j]!;
+        const p = o - 1;
+        if (!isP(o, '{') && p >= 0 && (isEnd(p) || isP(p, '?.') || (isP(p, '!') && isEnd(p - 1)))) { j = isP(p, '?.') ? p - 1 : p; continue; }
+        if (isP(o, '(') && isP(p, '>')) { let d = 0; let k = p; for (; k >= 0; k--) { if (isP(k, '>')) d++; else if (isP(k, '>>')) d += 2; else if (isP(k, '<') && --d <= 0) break; } if (k > 0 && isEnd(k - 1)) { j = k - 1; continue; } }
+        return o;
+      }
+      if (t.k === 'id' || t.k === 'num' || t.k === 'str') {
+        if (isP(j - 1, '.') || isP(j - 1, '?.')) { j -= 2; continue; }
+        if (isW(j - 1, 'new')) return j - 1;
+        return j;
+      }
+      return j + 1;
+    }
+  };
+  /** The last index of the postfix chain that starts at `s0`. */
+  const chainFwdEnd = (s0: number): number => {
+    let j = s0;
+    if (isW(j, 'new')) j++;
+    j = isOpen(j) ? match[j]! + 1 : j + 1;
+    for (;;) {
+      if ((isP(j, '.') || isP(j, '?.')) && T(j + 1)?.k === 'id') { j += 2; continue; }
+      if (isP(j, '?.') && (isP(j + 1, '(') || isP(j + 1, '['))) { j = match[j + 1]! + 1; continue; }
+      if ((isP(j, '(') || isP(j, '[')) && match[j]! > j) { j = match[j]! + 1; continue; }
+      if (T(j)?.k === 'tplo') { j = match[j]! + 1; continue; }
+      if (isP(j, '!') && (isP(j + 1, '.') || isP(j + 1, '?.') || isP(j + 1, '[') || isP(j + 1, '('))) { j++; continue; }
+      return j - 1;
+    }
+  };
+  const OP_NAMES: Record<string, string> = { '=': 'assignment', '&&=': 'logical assignment', '||=': 'logical assignment', '??=': 'logical assignment' };
+  for (let i = 0; i < n; i++) {
+    const t = toks[i]!;
+    if (t.k === 'p' && ASSIGN_OPS.has(t.v) && !skipEq.has(i)) {
+      const st = chainBack(i - 1);
+      if (st > i - 1) continue;
+      const rhs: Write['rhs'] = t.v === '=' || LOGICAL_ASSIGN.has(t.v) ? [i + 1, exprEnd(i + 1, true)] : 'primitive';
+      writes.push({ s: st, e: i - 1, op: OP_NAMES[t.v] ?? 'compound assignment', rhs, at: i });
+    } else if (t.k === 'p' && (t.v === '++' || t.v === '--')) {
+      const op = t.v === '++' ? 'increment' : 'decrement';
+      if (isExprEnd(i - 1) && !t.nl) writes.push({ s: chainBack(i - 1), e: i - 1, op, rhs: 'primitive', at: i });
+      else if (i + 1 < n) writes.push({ s: i + 1, e: chainFwdEnd(i + 1), op, rhs: 'primitive', at: i });
+    } else if (t.k === 'id' && t.v === 'delete' && !isP(i - 1, '.') && !isP(i - 1, '?.') && i + 1 < n
+      // not a method or property NAMED delete: `delete(k: string): …`, `delete(k) { … }`, `{ delete: 1 }`, `delete?(): …`
+      && !fnAt.has(i + 1) && !(isP(i + 1, '(') && (isP(match[i + 1]! + 1, ':') || match[i + 1] === i + 2 || (T(i + 2)?.k === 'id' && (isP(i + 3, ':') || isP(i + 3, '?')))))
+      && !(T(i + 1)?.k === 'p' && [':', ',', '}', '?', ';', ')', '='].includes(toks[i + 1]!.v))) {
+      writes.push({ s: i + 1, e: chainFwdEnd(i + 1), op: 'delete', rhs: 'primitive', at: i });
+    } else if (t.k === 'id' && t.v === 'for') {
+      let o = i + 1;
+      if (isW(o, 'await')) o++;
+      if (!isP(o, '(') || ['const', 'let', 'var'].includes(T(o + 1)?.v ?? '') || isP(o + 1, ';')) continue;
+      const head = top(o + 1, match[o]! - 1);
+      const semi = head.find((j) => isP(j, ';'));
+      const ofIdx = head.find((j) => (isW(j, 'of') || isW(j, 'in')) && (semi === undefined || j < semi));
+      if (ofIdx === undefined) continue;
+      if (isP(o + 1, '{') || isP(o + 1, '[')) { for (const x of patternTargets(o + 1)) if (x.s >= 0) writes.push({ s: x.s, e: x.e, op: 'for-in/of assignment', rhs: null, at: x.s }); } else writes.push({ s: o + 1, e: ofIdx - 1, op: 'for-in/of assignment', rhs: null, at: o + 1 });
+    }
+  }
+
+  // ---- chains and freshness
+  const literalKey = (open: number): string[] => {
+    const c = match[open]!;
+    if (c === open + 2 && (T(open + 1)?.k === 'str' || T(open + 1)?.k === 'num')) return T(open + 1)!.k === 'num' ? [toks[open + 1]!.v] : literalValues(toks[open + 1]!.v);
+    if (c === open + 3 && T(open + 1)?.k === 'tplo' && T(open + 2)?.k === 'tplc') return literalValues(s.noComments.slice(toks[open + 1]!.at + 1, toks[open + 2]!.at));
+    return [];
+  };
+  const parseChain = (s0: number, e: number): Chain => {
+    const t = T(s0);
+    const fail: Chain = { root: { kind: 'lit', at: s0 }, steps: [], ok: false };
+    if (t === undefined || s0 > e) return fail;
+    let root: Root;
+    let j: number;
+    if (t.k === 'id' && t.v === 'new') {
+      let k = s0 + 1;
+      const parts: string[] = [];
+      while (T(k)?.k === 'id') { parts.push(toks[k]!.v); if (isP(k + 1, '.')) k += 2; else { k++; break; } }
+      if (isP(k, '<')) { const g = angleClose(k); if (g > k) k = g + 1; }
+      if (isP(k, '(')) k = match[k]! + 1;
+      root = { kind: 'new', name: parts.join('.'), at: s0 };
+      j = k;
+    } else if (t.k === 'id') { root = { kind: 'id', name: t.v, at: s0 }; j = s0 + 1; }
+    else if (isP(s0, '(') && match[s0]! > s0) { root = { kind: 'group', open: s0, close: match[s0]! }; j = match[s0]! + 1; }
+    else if (isOpen(s0)) { root = { kind: 'lit', at: s0 }; j = match[s0]! + 1; }   // an array, object or template literal
+    else if (t.k === 'num' || t.k === 'str' || isP(s0, '/')) { root = { kind: 'lit', at: s0 }; j = s0 + 1; }
+    else return fail;
+    const steps: Step[] = [];
+    while (j <= e) {
+      const u = toks[j]!;
+      if ((u.v === '.' || u.v === '?.') && u.k === 'p' && T(j + 1)?.k === 'id' && j + 1 <= e) { steps.push({ kind: 'member', names: [toks[j + 1]!.v], at: j + 1 }); j += 2; continue; }
+      if (u.k === 'p' && u.v === '?.' && (isP(j + 1, '(') || isP(j + 1, '['))) { j++; continue; }
+      if (u.k === 'p' && u.v === '(' && match[j]! > j) { steps.push({ kind: 'call', names: [], at: j, open: j }); j = match[j]! + 1; continue; }
+      if (u.k === 'p' && u.v === '[' && match[j]! > j) { steps.push({ kind: 'index', names: literalKey(j), at: j, open: j }); j = match[j]! + 1; continue; }
+      if (u.k === 'tplo') { steps.push({ kind: 'call', names: [], at: j }); j = match[j]! + 1; continue; }
+      if (u.k === 'p' && u.v === '!') { j++; continue; }
+      if (u.k === 'p' && u.v === '<') { const g = angleClose(j); if (g > j && isP(g + 1, '(')) { j = g + 1; continue; } }
+      return { root, steps, ok: false };
+    }
+    return { root, steps, ok: j === e + 1 };
+  };
+
+  // ---- container tracking: the DEPTH of a value, and how values are related
+  //
+  // A value's depth d says how far it is fresh: d = 0, it may be shared (the core's, a library's, a built-in); d >= 1, the
+  // value itself was made by this file, so writing INTO it is allowed, and what is read off it has depth d - 1. A literal
+  // that holds a shared value has depth 1 (`{ c: crypto }`: writing `box.k = 1` is fine, `box.c.x = 1` writes into
+  // crypto); Infinity is fresh all the way down. Every binding of the file (and one pseudo binding per class body, for
+  // `this` and the class's statics) is a NODE whose depth is the minimum of its initializer, its re-assignments, and every
+  // value STORED into it at any level: `box.c = v` (level 1), `box.a.c = v` (level 2), `out.push(v)`, `m.set(k, v)`,
+  // `s.add(v)`, `xs.unshift(v)`, `xs.splice(i, n, v)`, `xs.fill(v)`, `Object.assign(box, src)`, a class field
+  // `x = v`. A store of a value of depth v at level L bounds the node by L + v (by key, for a known first property name:
+  // `{ items: [], total: found.total }` keeps `items` fresh). Stores travel along RELATIONS between nodes (an alias, a
+  // value read off another node, a node placed inside another, a function returning a node, a copy's elements), so a
+  // store through `alias`, `out.at(0)`, `m.get(k)` or `g()` reaches the node it lands in. When in doubt the analysis
+  // takes the smaller depth (a false finding is fixed by copying; a missed write is not fixed at all).
+  const INF = Number.POSITIVE_INFINITY;
+  /** Store levels and relation offsets are capped here; a capped level is SHALLOWER, which only adds findings. */
+  const MAXL = 12;
+  const cap = (x: number): number => Math.min(x, MAXL);
+  const dec = (x: number): number => Math.max(0, x - 1);
+  const SHARED_KINDS: ReadonlySet<BindingKind> = new Set(['import', 'param', 'catch', 'loop', 'pattern']);
+
+  // Pseudo nodes for classes (`this` inside the body; the class's own binding is the same object for statics).
+  const pseudoOfBody = new Map<number, Binding>();
+  for (const [a, b] of classBodies) pseudoOfBody.set(a, { name: 'this', kind: 'class', a, b, at: a });
+  const classAt = (i: number): Binding | undefined => {
+    let best: [number, number] | undefined;
+    for (const cb of classBodies) if (i > cb[0] && i < cb[1] && (best === undefined || cb[0] > best[0])) best = cb;
+    return best === undefined ? undefined : pseudoOfBody.get(best[0]);
+  };
+  const pseudoOfClassBinding = (b: Binding): Binding | undefined => {
+    for (const [body, nameTok] of classNameAt) if (nameTok === b.at) return pseudoOfBody.get(body);
+    return undefined;
+  };
+  const nodes: Binding[] = [...bindings, ...pseudoOfBody.values()];
+
+  // State (only ever lowered, so the fixpoint below ends).
+  // genD bounds every member; keyD is what the initializer literal puts under a name; restD bounds the members that
+  // literal does not name (what a spread may have copied in: `{ ...base, extra: [] }` keeps `extra` fresh whatever base
+  // holds); keyC bounds a named member by every store under that name (`box.c = v`, `box.c.x = v`, a class field).
+  const genD = new Map<Binding, number>();
+  const keyD = new Map<Binding, Map<string, number>>();
+  const keyC = new Map<Binding, Map<string, number>>();
+  const restD = new Map<Binding, number>();
+  const ownKeys = new Map<Binding, Set<string>>();
+  const fnRet = new Map<Fn, number>();
+  const generators = new Set<Fn>();
+  const genOf = (b: Binding): number => (SHARED_KINDS.has(b.kind) ? 0 : genD.get(b) ?? INF);
+  const totalOf = (b: Binding): number => {
+    let t = Math.min(genOf(b), restD.get(b) ?? INF);
+    if (t === 0) return 0;
+    for (const v of keyD.get(b)?.values() ?? []) t = Math.min(t, 1 + v);
+    for (const v of keyC.get(b)?.values() ?? []) t = Math.min(t, 1 + v);
+    return t;
+  };
+  /** The depth of `b.<key>` (`key` undefined: a computed index). An inherited built-in member is shared unless the key is own. */
+  const readOf = (b: Binding, key: string | undefined): number => {
+    if (key === undefined) return dec(totalOf(b));
+    let r = dec(genOf(b));
+    const kd = keyD.get(b)?.get(key);
+    r = Math.min(r, kd !== undefined ? kd : dec(restD.get(b) ?? INF), keyC.get(b)?.get(key) ?? INF);
+    if (INHERITED_NAMES.has(key) && !(ownKeys.get(b)?.has(key) ?? false)) r = 0;
+    return r;
+  };
+
+  /**
+   * A relation between the value of an expression and a node n: they share one object, found `vl` levels below the value
+   * and `nl` levels below n (0/0: the value IS n; 0/k: the value is read k levels off n; k/0: the value holds n k levels
+   * down). `kv` / `kn`: the first property name on each path, when known.
+   */
+  interface Rel { n: Binding; vl: number; nl: number; kv?: string; kn?: string }
+  interface Val { d: number; r: Rel[] }
+  const NONE: Val = { d: INF, r: [] };
+  const SHARED_VAL: Val = { d: 0, r: [] };
+  const relOf = (b: Binding): Rel => ({ n: b, vl: 0, nl: 0 });
+  /** The value one level below (a member read, a call's result, an element). */
+  const readRels = (r: readonly Rel[], name?: string): Rel[] => {
+    const out: Rel[] = [];
+    for (const x of r) {
+      if (x.vl >= 1) {
+        if (x.vl === 1 && x.kv !== undefined && name !== undefined && name !== x.kv) continue;
+        out.push({ n: x.n, vl: x.vl - 1, nl: x.nl, kn: x.kn });
+      } else out.push({ n: x.n, vl: 0, nl: cap(x.nl + 1), kn: x.nl === 0 ? name : x.kn });
+    }
+    return out;
+  };
+  /** The value placed `by` levels down inside a new container (under `key` when known). */
+  const wrapRels = (r: readonly Rel[], key?: string, by = 1): Rel[] => r.map((x) => ({ n: x.n, vl: cap(x.vl + by), nl: x.nl, kv: key, kn: x.kn }));
+  /** The members of the value copied into a new container (spread, `slice`, `Object.values`, a Set of it, …). */
+  const spreadRels = (r: readonly Rel[]): Rel[] => r.map((x) => (x.vl >= 1 ? { ...x } : { n: x.n, vl: 1, nl: cap(x.nl + 1), kn: x.nl === 0 ? undefined : x.kn }));
+  const union = (...vs: Val[]): Val => ({ d: Math.min(INF, ...vs.map((v) => v.d)), r: vs.flatMap((v) => v.r) });
+
+  /** `[s, e]` without `await`, `as` / `satisfies` casts, trailing `!` and wrapping parentheses. */
+  const stripExpr = (s0: number, e0: number): [number, number] => {
+    let s1 = s0;
+    let e = e0;
+    for (;;) {
+      while (s1 <= e && isW(s1, 'await')) s1++;
+      if (s1 > e) return [s1, e];
+      const asAt = top(s1, e).find((j) => j > s1 && (isW(j, 'as') || isW(j, 'satisfies')) && (isEnd(j - 1) || isP(j - 1, '}')));
+      if (asAt !== undefined) { e = asAt - 1; continue; }
+      if (e > s1 && isP(e, '!')) { e--; continue; }
+      if (isP(s1, '(') && match[s1] === e) { s1++; e--; continue; }
+      return [s1, e];
+    }
+  };
+
+  // Functions: their returns (generators and functions that yield are treated as returning a shared value).
+  const ownFnOf = (j: number): Fn | undefined => fns.filter((f) => f.body !== undefined && f.body[0] < j && f.body[1] > j).sort((x, y) => y.body![0] - x.body![0])[0];
+  const returnsOf = (fn: Fn): [number, number][] => {
+    if (fn.expr !== undefined) return [[fn.expr[0], fn.expr[1]]];
+    const out: [number, number][] = [];
+    const [a, b] = fn.body!;
+    for (let j = a + 1; j < b; j++) {
+      if (!isW(j, 'return') || isP(j - 1, '.')) continue;
+      if (ownFnOf(j) !== fn) continue;
+      const e = exprEnd(j + 1, false);
+      if (e >= j + 1) out.push([j + 1, e]);
+    }
+    return out;
+  };
+  for (const fn of fns) {
+    let k = fn.open - 1;
+    if (T(k)?.k === 'id' && !isW(k, 'function')) k--;
+    if (isP(k, '*') || isP(fn.open - 1, '*')) generators.add(fn);
+    if (fn.body !== undefined) for (let j = fn.body[0] + 1; j < fn.body[1]; j++) if (isW(j, 'yield') && !isP(j - 1, '.') && ownFnOf(j) === fn) { generators.add(fn); break; }
+  }
+  const fnVal = (fn: Fn): Val => {
+    if (generators.has(fn)) return { d: 1, r: [] };
+    const r: Rel[] = [];
+    for (const [a, e] of returnsOf(fn)) r.push(...wrapRels(ev(a, e).r));
+    return { d: 1 + (fnRet.get(fn) ?? INF), r };
+  };
+  const fnStartingAt = (s1: number, e: number): Fn | undefined => {
+    const fn = fnOfInit(s1);
+    if (fn === undefined) return undefined;
+    const end = fn.body?.[1] ?? fn.expr![1];
+    return end >= e ? fn : undefined;
+  };
+
+  /**
+   * The literal at `open` (`{…}` or `[…]`): `gen` bounds every member (array elements, computed keys), `keys` the named
+   * ones (a later entry of the same name replaces an earlier one), `rest` the members a spread may have copied in under
+   * names the literal does not list after it; its own keys and its relations.
+   */
+  const literalShape = (open: number): { gen: number; rest: number; keys: Map<string, number>; own: Set<string>; r: Rel[] } => {
+    const close = match[open]!;
+    let gen = INF;
+    let rest = INF;
+    const keys = new Map<string, number>();
+    const own = new Set<string>();
+    const r: Rel[] = [];
+    if (close < 0) return { gen: 0, rest: 0, keys, own, r };
+    const arr = isP(open, '[');
+    for (const [a, b] of splitTop(open + 1, close - 1)) {
+      if (a > b) continue;
+      if (isP(a, '...')) {
+        const v = ev(a + 1, b);
+        const sd = Math.max(1, v.d);
+        if (arr) gen = Math.min(gen, sd);
+        else { rest = Math.min(rest, sd); for (const [k, kd] of keys) keys.set(k, Math.min(kd, sd - 1)); }
+        r.push(...spreadRels(v.r));
+        continue;
+      }
+      if (arr) { const v = ev(a, b); gen = Math.min(gen, 1 + v.d); r.push(...wrapRels(v.r)); continue; }
+      const colon = findTop(a, b, ':');
+      let key: string | undefined;
+      let v: Val;
+      if (colon >= 0) {
+        const kt = T(a)!;
+        if (colon === a + 1) key = kt.k === 'id' ? kt.v : kt.k === 'str' ? literalValues(kt.v)[0] : kt.k === 'num' ? kt.v : undefined;
+        else if (isP(a, '[') && match[a] === colon - 1) key = literalKey(a)[0];
+        v = ev(colon + 1, b);
+      } else if (a === b && T(a)?.k === 'id') {
+        key = toks[a]!.v;
+        v = ev(a, a);
+      } else {
+        // A method (`m() {…}`, `async m() {…}`, `*m() {…}`; accessors are C11's): a function value.
+        let fn: Fn | undefined;
+        for (let j = a; j <= b && fn === undefined; j++) if (isP(j, '(')) fn = fnAt.get(j);
+        let kk = a;
+        while (kk < b && (isW(kk, 'async') || isP(kk, '*') || ((isW(kk, 'get') || isW(kk, 'set')) && !isP(kk + 1, '(')))) kk++;
+        const kt = T(kk)!;
+        key = kt.k === 'id' ? kt.v : kt.k === 'str' ? literalValues(kt.v)[0] : undefined;
+        v = fn === undefined ? SHARED_VAL : fnVal(fn);
+      }
+      r.push(...wrapRels(v.r, key));
+      if (key === undefined) gen = Math.min(gen, 1 + v.d);
+      else { keys.set(key, v.d); own.add(key); }
+    }
+    return { gen, rest, keys, own, r };
+  };
+  const shapeTotal = (sh: { gen: number; rest: number; keys: Map<string, number> }): number => {
+    let t = Math.min(sh.gen, sh.rest);
+    for (const v of sh.keys.values()) t = Math.min(t, 1 + v);
+    return t;
+  };
+
+  /** The value of the identifier `name` at token `at`. */
+  const idVal = (name: string, at: number): Val => {
+    if (name === 'this' || name === 'super') { const p = classAt(at); return p === undefined ? SHARED_VAL : { d: totalOf(p), r: [relOf(p)] }; }
+    const b = resolve(name, at);
+    if (b === undefined) return LITERAL_WORDS.has(name) ? NONE : SHARED_VAL;
+    return { d: totalOf(b), r: [relOf(b)] };
+  };
+  const argRanges = (open: number | undefined): [number, number][] => (open === undefined || match[open]! <= open ? [] : splitTop(open + 1, match[open]! - 1).filter(([a, b]) => a <= b));
+  /** An argument's value; a spread argument stands for the elements it spreads. */
+  const argVal = (a: number, b: number): Val => {
+    if (isP(a, '...')) { const v = ev(a + 1, b); return { d: dec(v.d), r: readRels(v.r) }; }
+    return ev(a, b);
+  };
+  const argsMin = (args: [number, number][]): Val => union(NONE, ...args.map(([a, b]) => argVal(a, b)));
+  const placed = (v: Val): Val => ({ d: v.d === INF ? INF : 1 + v.d, r: wrapRels(v.r) });
+
+  /** `new X(…)`. */
+  const newVal = (name: string, at: number): Val => {
+    let k = at + 1;
+    while (T(k)?.k === 'id') { if (isP(k + 1, '.')) k += 2; else { k++; break; } }
+    if (isP(k, '<')) { const g = angleClose(k); if (g > k) k = g + 1; }
+    const args = isP(k, '(') ? argRanges(k) : [];
+    const a0 = args[0] === undefined ? undefined : argVal(args[0][0], args[0][1]);
+    if (name.includes('.') || name === '') return SHARED_VAL;
+    const b = resolve(name, at);
+    if (b !== undefined) {
+      const p = b.kind === 'class' ? pseudoOfClassBinding(b) : undefined;
+      return p === undefined ? SHARED_VAL : { d: totalOf(p), r: [relOf(p)] };
+    }
+    if (!FRESH_CONSTRUCTORS.has(name)) return SHARED_VAL;
+    if (name === 'Map' || name === 'WeakMap') return a0 === undefined ? NONE : { d: Math.max(1, dec(a0.d)), r: spreadRels(readRels(a0.r)) };
+    if (name === 'Set' || name === 'WeakSet') return a0 === undefined ? NONE : { d: Math.max(1, a0.d), r: spreadRels(a0.r) };
+    if (name === 'Object') return a0 ?? NONE;   // `new Object(x)` IS x when x is an object
+    if (/Array$/.test(name) && name !== 'Array' && name !== 'ArrayBuffer') return a0 ?? NONE;   // a typed array over a buffer is a view of it
+    if (name === 'DataView') return a0 ?? NONE;
+    if (name === 'Array' || /Error$/.test(name)) return placed(argsMin(args));
+    return NONE;
+  };
+
+  /** A call of a global function (`String(x)`, `Array(x)`, …). */
+  const globalCallVal = (name: string, args: [number, number][]): Val => {
+    if (!FRESH_GLOBAL_FUNCTIONS.has(name)) return SHARED_VAL;
+    if (name === 'Array') return placed(argsMin(args));
+    return NONE;
+  };
+  /** A FRESH_STATIC_CALLS call (`Object.values(o)`, `Array.from(xs)`, `JSON.parse(s)`, …). */
+  const staticVal = (name: string, args: [number, number][]): Val => {
+    const a = args.map(([x, y]) => argVal(x, y));
+    const a0 = a[0];
+    if (a0 === undefined) return NONE;
+    switch (name) {
+      case 'Object.values': case 'Object.create': case 'Promise.all': case 'Promise.allSettled':
+        return { d: Math.max(1, a0.d), r: spreadRels(a0.r) };
+      case 'Object.entries': return { d: Math.max(1, a0.d), r: [...spreadRels(a0.r), ...wrapRels(spreadRels(a0.r))] };
+      case 'Object.fromEntries': return { d: Math.max(1, dec(a0.d)), r: spreadRels(readRels(a0.r)) };
+      case 'Array.from': return a[1] !== undefined ? { d: Math.max(1, a[1].d), r: a[1].r } : { d: Math.max(1, a0.d), r: spreadRels(a0.r) };
+      case 'Array.of': return placed(union(NONE, ...a));
+      default: return NONE;
+    }
+  };
+  /** A call of method `m` on a receiver `recv` (the built-in meaning of the name; see METHOD_RESULTS). */
+  const methodVal = (m: string | undefined, recv: Val, args: [number, number][]): Val => {
+    const kind = m === undefined ? undefined : METHOD_RESULTS.get(m);
+    const a = (): Val[] => args.map(([x, y]) => argVal(x, y));
+    switch (kind) {
+      case 'primitive': return NONE;
+      case 'copy': {
+        const extra = m === 'concat' || m === 'with' || m === 'toSpliced' ? a() : [];
+        return { d: Math.max(1, Math.min(recv.d, ...extra.map((v) => v.d))), r: [...spreadRels(recv.r), ...extra.flatMap((v) => [...wrapRels(v.r), ...spreadRels(v.r)])] };
+      }
+      case 'flat': return { d: recv.d === INF ? INF : 1, r: [...spreadRels(recv.r), ...spreadRels(readRels(recv.r))] };
+      case 'map': { const f = a()[0]; return f === undefined ? NONE : { d: Math.max(1, f.d), r: f.r }; }
+      case 'flatMap': { const f = a()[0]; return f === undefined ? NONE : { d: Math.max(1, dec(f.d)), r: [...f.r, ...spreadRels(readRels(f.r))] }; }
+      case 'parse': return union(NONE, ...a());
+      case 'receiver': case 'bind': return recv;
+      case 'element': case 'call': return { d: dec(recv.d), r: readRels(recv.r) };
+      default: return { d: recv.d === INF ? INF : 0, r: recv.r };
+    }
+  };
+
+  /** The value of chain `c` up to (not including) step `upto`. */
+  const evChain = (c: Chain, upto: number): Val => {
+    const r = c.root;
+    let v: Val;
+    let rootNode: Binding | undefined;
+    if (r.kind === 'lit') {
+      if (isP(r.at, '{') || isP(r.at, '[')) { const sh = literalShape(r.at); v = { d: shapeTotal(sh), r: sh.r }; } else v = NONE;
+    } else if (r.kind === 'group') v = ev(r.open + 1, r.close - 1);
+    else if (r.kind === 'new') v = newVal(r.name, r.at);
+    else {
+      v = idVal(r.name, r.at);
+      rootNode = v.r.length === 1 && v.r[0]!.vl === 0 && v.r[0]!.nl === 0 ? v.r[0]!.n : undefined;
+    }
+    const isGlobalRoot = r.kind === 'id' && r.name !== 'this' && r.name !== 'super' && resolve(r.name, r.at) === undefined;
+    for (let k = 0; k < upto; k++) {
+      const st = c.steps[k]!;
+      const next = c.steps[k + 1];
+      if (st.kind !== 'call' && next !== undefined && next.kind === 'call' && k + 1 < upto) {
+        const args = argRanges(next.open);
+        const stat = k === 0 && isGlobalRoot && r.kind === 'id' ? st.names.find((m) => FRESH_STATIC_CALLS.has(`${r.name}.${m}`)) : undefined;
+        if (stat !== undefined && r.kind === 'id') v = staticVal(`${r.name}.${stat}`, args);
+        else v = methodVal(st.names.find((m) => METHOD_RESULTS.has(m)) ?? st.names[0], v, args);
+        k++;
+        continue;
+      }
+      if (st.kind === 'call') {
+        if (k === 0 && isGlobalRoot && r.kind === 'id') v = globalCallVal(r.name, argRanges(st.open));
+        else v = { d: dec(v.d), r: readRels(v.r) };
+        continue;
+      }
+      const name = st.names[0];
+      let d = k === 0 && rootNode !== undefined ? readOf(rootNode, name) : dec(v.d);
+      if (!(k === 0 && rootNode !== undefined) && name !== undefined && INHERITED_NAMES.has(name)) d = 0;
+      v = { d, r: readRels(v.r, name) };
+    }
+    return v;
+  };
+
+  /** The value of the expression [s0, e0]: its depth and its relations to the file's nodes. */
+  function ev(s0: number, e0: number): Val {
+    const [s1, e] = stripExpr(s0, e0);
+    if (s1 > e) return NONE;
+    const t0 = toks[s1]!;
+    if (t0.k === 'id' && ['typeof', 'void', 'delete'].includes(t0.v)) return NONE;
+    if (t0.k === 'p' && ['!', '~', '+', '-', '++', '--'].includes(t0.v)) return NONE;
+    const fn = fnStartingAt(s1, e);
+    if (fn !== undefined) return fnVal(fn);
+    const tops = top(s1, e);
+    const commas = tops.filter((j) => isP(j, ','));
+    if (commas.length > 0) return ev(commas[commas.length - 1]! + 1, e);
+    const q = tops.find((j) => isP(j, '?'));
+    if (q !== undefined) {
+      let d = 0;
+      const colon = tops.find((j) => { if (j <= q) return false; if (isP(j, '?')) d++; else if (isP(j, ':')) { if (d === 0) return true; d--; } return false; });
+      return colon === undefined ? SHARED_VAL : union(ev(q + 1, colon - 1), ev(colon + 1, e));
+    }
+    if (tops.some((j) => isP(j, '=>'))) return { d: 1, r: [] };   // an arrow the parser did not register: a function of unknown result
+    const eq = tops.find((j) => isP(j, '='));
+    if (eq !== undefined) return ev(eq + 1, e);
+    if (tops.some((j) => toks[j]!.k === 'p' && ASSIGN_OPS.has(toks[j]!.v))) return SHARED_VAL;
+    const logical = tops.filter((j) => isP(j, '||') || isP(j, '&&') || isP(j, '??'));
+    if (logical.length > 0) {
+      const parts: Val[] = [];
+      let a = s1;
+      for (const j of [...logical, e + 1]) { parts.push(ev(a, j - 1)); a = j + 1; }
+      return union(...parts);
+    }
+    if (tops.some((j) => j > s1 && ((toks[j]!.k === 'p' && BINARY_OPS.has(toks[j]!.v)) || isW(j, 'instanceof') || isW(j, 'in')))) return NONE;
+    if (t0.k === 'id' && t0.v === 'class') {
+      const body = classBodyOfKeyword.get(s1);
+      const p = body === undefined ? undefined : pseudoOfBody.get(body);
+      return p === undefined ? SHARED_VAL : { d: totalOf(p), r: [relOf(p)] };
+    }
+    if (t0.k === 'id' && t0.v === 'function') return { d: 1, r: [] };
+    if (s1 === e && (t0.k === 'num' || t0.k === 'str')) return NONE;
+    if (t0.k === 'tplo' && match[s1] === e) return NONE;
+    if (isP(s1, '/')) return NONE;   // a regex literal (the lexer blanked its body): a new RegExp
+    const c = parseChain(s1, e);
+    return c.ok ? evChain(c, c.steps.length) : SHARED_VAL;
+  }
+  const isFresh = (s0: number, e0: number): boolean => ev(s0, e0).d >= 1;
+  const chainState = (c: Chain, upto: number): boolean => evChain(c, upto).d >= 1;
+
+  // ---- relations (structural) and stores
+  interface Edge { a: Binding; b: Binding; da: number; db: number; ka?: string; kb?: string }
+  interface Store { n: Binding; L: number; key?: string; val: () => number; vid: number }
+  const edges: Edge[] = [];
+  const seeds: Store[] = [];
+  const relate = (b: Binding, r: readonly Rel[]): void => {
+    for (const x of r) if (!(x.n === b && x.vl === 0 && x.nl === 0)) edges.push({ a: b, b: x.n, da: x.vl, db: x.nl, ka: x.kv, kb: x.kn });
+  };
+  const addOwn = (b: Binding, k: string): void => { const o = ownKeys.get(b) ?? new Set<string>(); o.add(k); ownKeys.set(b, o); };
+  /** A value (relations `value`, depth `val()`) stored `L` levels below the target value (first key `key`). */
+  let vids = 0;
+  const place = (target: readonly Rel[], L: number, key: string | undefined, value: readonly Rel[], val: () => number): void => {
+    const vid = vids++;
+    for (const t of target) {
+      let pos: number;
+      let ka: string | undefined;
+      if (t.vl === 0) {
+        pos = t.nl + L;
+        ka = t.nl === 0 ? key : t.kn;
+        if (t.nl === 0 && L === 1 && key !== undefined) addOwn(t.n, key);
+      } else if (L > t.vl && !(t.vl === 1 && t.kv !== undefined && key !== undefined && t.kv !== key)) {
+        pos = t.nl + L - t.vl;
+        ka = t.nl === 0 ? undefined : t.kn;
+      } else continue;
+      seeds.push({ n: t.n, L: cap(pos), key: ka, val, vid });
+      for (const v of value) edges.push({ a: t.n, b: v.n, da: cap(pos + v.vl), db: v.nl, ka, kb: v.kn });
+    }
+  };
+  // Initializers and re-assignments relate a binding to what its value comes from.
+  const reassignedRhs = new Map<Binding, (readonly [number, number] | null)[]>();
+  for (const b of bindings) {
+    if (b.init !== undefined) relate(b, ev(b.init[0], b.init[1]).r);
+    if (b.kind === 'function' && b.fn !== undefined) relate(b, fnVal(b.fn).r);
+    if (b.kind === 'class') { const p = pseudoOfClassBinding(b); if (p !== undefined) edges.push({ a: b, b: p, da: 0, db: 0 }); }
+  }
+  for (const w of writes) {
+    if (w.s === w.e && T(w.s)?.k === 'id') {
+      const b = resolve(toks[w.s]!.v, w.s);
+      if (b === undefined || w.rhs === 'primitive') continue;
+      const l = reassignedRhs.get(b) ?? [];
+      l.push(w.rhs);
+      reassignedRhs.set(b, l);
+      if (w.rhs !== null) relate(b, ev(w.rhs[0], w.rhs[1]).r);
+      continue;
+    }
+    const [s0, e] = stripExpr(w.s, w.e);
+    const c = parseChain(s0, e);
+    const last = c.steps[c.steps.length - 1];
+    if (!c.ok || last === undefined || last.kind === 'call') continue;
+    const obj = evChain(c, c.steps.length - 1);
+    const rhs = w.rhs;
+    if (rhs === 'primitive') { if (w.op !== 'delete') place(obj.r, 1, last.names[0], [], () => INF); continue; }
+    if (rhs === null) { place(obj.r, 1, last.names[0], [], () => 0); continue; }
+    place(obj.r, 1, last.names[0], ev(rhs[0], rhs[1]).r, () => ev(rhs[0], rhs[1]).d);
+  }
+  // Calls that store their arguments into the receiver, and Object.assign into its first argument.
+  for (let i = 0; i < n; i++) {
+    if (!isP(i, '(') || match[i]! <= i || fnAt.has(i)) continue;
+    let ce = i - 1;
+    if (isP(ce, '?.')) ce--;
+    else if (isP(ce, '>')) { let d = 0; let k = ce; for (; k >= 0; k--) { if (isP(k, '>')) d++; else if (isP(k, '>>')) d += 2; else if (isP(k, '<') && --d <= 0) break; } ce = k - 1; }
+    if (!isEnd(ce)) continue;
+    const c = parseChain(chainBack(ce), ce);
+    if (!c.ok) continue;
+    const last = c.steps[c.steps.length - 1];
+    const args = argRanges(i);
+    const bareKey = last === undefined && c.root.kind === 'id' ? resolve(c.root.name, c.root.at)?.key : undefined;
+    const names = last === undefined ? (c.root.kind === 'id' ? [c.root.name, ...(bareKey === undefined ? [] : [bareKey])] : []) : last.kind === 'call' ? [] : last.names;
+    if (names.includes('assign') && args.length >= 2) {
+      const b = last === undefined && c.root.kind === 'id' ? resolve(c.root.name, c.root.at) : undefined;
+      if (!(b !== undefined && (b.kind === 'function' || (b.kind === 'init' && b.fn !== undefined)))) {
+        const target = ev(args[0]![0], args[0]![1]).r;
+        for (const [x, y] of args.slice(1)) place(target, 1, undefined, readRels(argVal(x, y).r), () => dec(argVal(x, y).d));
+      }
+    }
+    const m = last !== undefined && last.kind !== 'call' ? last.names.find((x) => STORING_METHODS.has(x)) : undefined;
+    if (m === undefined) continue;
+    const recv = evChain(c, c.steps.length - 1).r;
+    // A Map is read as a collection of [key, value] pairs: `get` reads a value (level 1); iteration reads a pair (level
+    // 1) and its key (level 2). So `m.set(k, v)` stores v at level 1 and k at level 2: a map keyed by shared strings or
+    // objects still hands out its own fresh values (`m.get(k).push(x)`), and `[...m][0][0]` is a key, at level 2.
+    if (m === 'set' && args.length >= 2) {
+      const [ka, kb] = args[0]!;
+      place(recv, 2, undefined, argVal(ka, kb).r, () => argVal(ka, kb).d);
+      for (const [x, y] of args.slice(1)) place(recv, 1, undefined, argVal(x, y).r, () => argVal(x, y).d);
+      continue;
+    }
+    const stored = m === 'splice' ? args.slice(2) : m === 'fill' ? args.slice(0, 1) : args;
+    for (const [x, y] of stored) place(recv, 1, undefined, argVal(x, y).r, () => argVal(x, y).d);
+  }
+  // Class fields are stores into the class's `this`.
+  for (const f of classFields) {
+    const p = pseudoOfBody.get(f.body);
+    if (p === undefined) continue;
+    const e = exprEnd(f.eq + 1, false);
+    place([relOf(p)], 1, f.key, ev(f.eq + 1, e).r, () => ev(f.eq + 1, e).d);
+  }
+  // Every store, carried along the relations to every node it may land in.
+  const storesAt = new Map<Binding, Store[]>();
+  {
+    const adj = new Map<Binding, Edge[]>();
+    for (const ed of edges) for (const x of new Set([ed.a, ed.b])) { const l = adj.get(x) ?? []; l.push(ed); adj.set(x, l); }
+    const ids = new Map<Binding, number>(nodes.map((b, i) => [b, i]));
+    const seen = new Set<string>();
+    const queue: Store[] = [...seeds];
+    for (let qi = 0; qi < queue.length; qi++) {
+      const q = queue[qi]!;
+      const k = `${ids.get(q.n) ?? -1}|${q.L}|${q.key ?? ''}|${q.vid}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      const l = storesAt.get(q.n) ?? [];
+      l.push(q);
+      storesAt.set(q.n, l);
+      for (const ed of adj.get(q.n) ?? []) {
+        for (const fwd of [true, false]) {
+          if (fwd ? ed.a !== q.n : ed.b !== q.n) continue;
+          const [da, db, ka, kb, other] = fwd ? [ed.da, ed.db, ed.ka, ed.kb, ed.b] : [ed.db, ed.da, ed.kb, ed.ka, ed.a];
+          if (!(da === 0 || (q.L > da && (ka === undefined || q.key === undefined || ka === q.key)))) continue;
+          queue.push({ n: other, L: cap(db + (q.L - da)), key: db === 0 ? (da === 0 ? q.key : undefined) : kb, val: q.val, vid: q.vid });
+        }
+      }
+    }
+  }
+
+  // The fixpoint. Depths start at Infinity and only fall (each new value is met with the old one), over a finite set of
+  // integers and Infinity, so this ends; the guard is belt and braces (if it trips, nothing is fresh).
+  for (const b of bindings) {
+    if (b.init === undefined) continue;
+    const [a, e] = stripExpr(b.init[0], b.init[1]);
+    if (isP(a, '{') && match[a] === e) for (const k of literalShape(a).own) addOwn(b, k);
+  }
+  for (let iter = 0, changed = true; changed; iter++) {
+    changed = false;
+    if (iter > 500) { for (const b of nodes) genD.set(b, 0); break; }
+    for (const fn of fns) {
+      let r = generators.has(fn) ? 0 : INF;
+      for (const [a, e] of returnsOf(fn)) r = Math.min(r, ev(a, e).d);
+      if (r < (fnRet.get(fn) ?? INF)) { fnRet.set(fn, r); changed = true; }
+    }
+    for (const b of nodes) {
+      if (SHARED_KINDS.has(b.kind)) continue;
+      let g = INF;
+      let rest = INF;
+      const kd = new Map<string, number>();
+      if (b.init !== undefined) {
+        const [a, e] = stripExpr(b.init[0], b.init[1]);
+        if (isP(a, '{') && match[a] === e) { const sh = literalShape(a); g = sh.gen; rest = sh.rest; for (const [k, v] of sh.keys) kd.set(k, v); } else g = ev(b.init[0], b.init[1]).d;
+      }
+      if (rest < (restD.get(b) ?? INF)) { restD.set(b, rest); changed = true; }
+      if (b.kind === 'function' && b.fn !== undefined) g = Math.min(g, 1 + (fnRet.get(b.fn) ?? INF));
+      for (const rhs of reassignedRhs.get(b) ?? []) g = Math.min(g, rhs === null ? 0 : ev(rhs[0], rhs[1]).d);
+      const kc = new Map<string, number>();
+      for (const st of storesAt.get(b) ?? []) {
+        const v = st.val();
+        if (st.key !== undefined) kc.set(st.key, Math.min(kc.get(st.key) ?? INF, st.L - 1 + v));
+        else g = Math.min(g, st.L + v);
+      }
+      if (g < (genD.get(b) ?? INF)) { genD.set(b, g); changed = true; }
+      const okd = keyD.get(b) ?? new Map<string, number>();
+      // A name the literal lists is recorded even at Infinity (it is not one a spread copied in). The literal is the same
+      // every round, so the set of names is fixed after the first.
+      for (const [k, v] of kd) if (!okd.has(k) || v < okd.get(k)!) { okd.set(k, v); changed = true; }
+      keyD.set(b, okd);
+      const okc = keyC.get(b) ?? new Map<string, number>();
+      for (const [k, v] of kc) if (v < (okc.get(k) ?? INF)) { okc.set(k, v); changed = true; }
+      keyC.set(b, okc);
+    }
+  }
+
+  const describe = (c: Chain, upto: number): string => {
+    const r = c.root;
+    if (r.kind === 'id') {
+      const rv = idVal(r.name, r.at);
+      if (r.name === 'this' || r.name === 'super') return rv.d >= 1 ? `a member of ${r.name}, which holds or may hold a shared value` : `${r.name} outside a class`;
+      const b = resolve(r.name, r.at);
+      if (b === undefined) return LITERAL_WORDS.has(r.name) ? 'an expression that is not a fresh local' : `the global ${r.name}`;
+      if (rv.d >= 1 && c.steps[0]?.kind === 'call') return `a member of the value ${r.name}() returns, which holds or may hold a shared value`;
+      if (rv.d >= 1) return `a member of the container ${r.name}, which holds or may hold a shared value`;
+      const kinds: Record<BindingKind, string> = {
+        import: 'the import binding', param: 'the parameter', catch: 'the caught value', loop: 'the loop variable', pattern: 'the destructured alias',
+        init: 'the local alias', noinit: 'the local alias', function: 'the local alias', class: 'the local alias', enum: 'the local alias',
+      };
+      return `${kinds[b.kind]} ${r.name}${b.kind === 'import' || b.kind === 'param' || b.kind === 'catch' || b.kind === 'loop' ? '' : ' (of a shared value)'}`;
+    }
+    if (r.kind === 'new') return newVal(r.name, r.at).d >= 1 ? `a member of new ${r.name}(…), which holds or may hold a shared value` : `new ${r.name}(…) (not a plain container or a class of this file)`;
+    void upto;
+    if (r.kind === 'group') {
+      // `(T as X).y`, `(T!).y`, `((T)).y`: describe T.
+      const [a, e] = stripExpr(r.open + 1, r.close - 1);
+      const inner = parseChain(a, e);
+      if (inner.ok && inner.root.kind !== 'group') return describe(inner, inner.steps.length);
+    }
+    return 'an expression that is not a fresh local';
+  };
+
+  return { s, toks, n, T, isP, isW, match, parent, isOpen, isExprEnd: isEnd, chainBack, chainFwdEnd, parseChain, chainState, isFresh, resolve, describe, writes, inClass, splitTop, top, fnAt, bindings, assignPatterns, destructuredFrom, patternKeys };
+}
+
+/** One violation per (line, rule), sorted. */
+function dedupe(v: Violation[]): Violation[] {
+  const seen = new Set<string>();
+  return v.filter((x) => { const k = `${x.line}|${x.rule}`; if (seen.has(k)) return false; seen.add(k); return true; }).sort((a, b) => a.line - b.line || a.rule.localeCompare(b.rule));
+}
+
+type Realm = ReturnType<typeof analyzeRealm>;
+
+/**
+ * C10 WRITES. Flags every assignment (`=`, compound, logical), increment, decrement, `delete`, destructuring assignment
+ * and `for (x of …)` / `for (x in …)` target that is
+ *  (i) an identifier no binding of this file declares (a global: `TextDecoder = …`, `encodeURIComponent = …`) or an
+ *      import binding;
+ *  (ii) a member (`.x`, `?.x`, `['x']`, `[0]`, at any depth) whose object is not fresh: rooted at a global
+ *      (`JSON.parse = …`, `Error.prepareStackTrace = …`), an import binding (`z.string = …`), a parameter or `catch` value
+ *      (`h.log = …`), a loop variable or destructured name, a local alias of any of these (`const T = TextDecoder; T.x =
+ *      1`, chains of any length), `this` outside a class body, or an expression it cannot resolve to a fresh local;
+ *      or a member of a local container that holds or may hold a shared value (`const box = { c: crypto };
+ *      box.c.getRandomValues = …`, `out.push(s); out[0].x = 1`, a class field `box = { c: s }` and `this.box.c.x = 1`).
+ * Writing into what this file created (`out.items = …`, `counts.total += 1`, `let i = 0; i++`, `this.n++` in a class,
+ * `box.k = 1` even when box holds a shared value) is allowed. CANNOT SEE: what the header of this section lists (a value
+ * handed to another module's function; a METHOD_RESULTS name that is not the built-in; `this` rebound by a library; an
+ * inherited member read before an own one is stored; names built at run time).
+ */
+function realmWrites(file: string, A: Realm): Violation[] {
+  const v: Violation[] = [];
+  const line = (i: number): number => lineOf(A.s.code, A.toks[i]!.at);
+  for (const w of A.writes) {
+    let s0 = w.s;
+    let e = w.e;
+    for (;;) {
+      if (A.isP(s0, '(') && A.match[s0] === e) { s0++; e--; continue; }
+      const asAt = A.top(s0, e).find((j) => j > s0 && (A.isW(j, 'as') || A.isW(j, 'satisfies')) && A.isExprEnd(j - 1));
+      if (asAt !== undefined) { e = asAt - 1; continue; }
+      if (e > s0 && A.isP(e, '!')) { e--; continue; }
+      break;
+    }
+    if (s0 > e) continue;
+    const t = A.T(s0)!;
+    if (s0 === e && t.k === 'id') {
+      if (t.v === 'this') continue;
+      const b = A.resolve(t.v, s0);
+      if (b === undefined) v.push({ file, line: line(w.at), rule: `C10 ${w.op} of the undeclared identifier ${t.v} (a global, or a name this file does not declare)` });
+      else if (b.kind === 'import') v.push({ file, line: line(w.at), rule: `C10 ${w.op} of the import binding ${t.v}` });
+      continue;
+    }
+    const c = A.parseChain(s0, e);
+    const last = c.steps[c.steps.length - 1];
+    if (!c.ok || last === undefined || last.kind === 'call') { v.push({ file, line: line(w.at), rule: `C10 ${w.op} of an expression the scan cannot resolve to a fresh local` }); continue; }
+    if (!A.chainState(c, c.steps.length - 1)) v.push({ file, line: line(w.at), rule: `C10 ${w.op} through ${A.describe(c, c.steps.length - 1)}` });
+  }
+  return v;
+}
+
+/**
+ * C11 MUTATING CALLS AND ACCESSORS. Flags
+ *  - a call of FREEZE_LIKE (`freeze`, `seal`, `preventExtensions`, `assign`; as `Object.x(…)`, through an alias of
+ *    Object, or destructured) whose first argument is not fresh (`Object.freeze(TextDecoder)`, `Object.assign(JSON, …)`);
+ *  - a call of a MUTATING_METHODS name (`.push(` … `.compile(`, the date setters; `.x?.(`, `['push'](` and optional
+ *    chaining included) on an object that is not fresh (`importedList.push(x)`, `LOCAL_ID_RE.compile(…)`,
+ *    `view.entries.sort()` on a handle's result, `box.l.push(x)` on a member of a container holding a shared list),
+ *    except HANDLE_METHOD_EXEMPTIONS (`h.cache.delete(key)`) and zod's `z.set(schema)` schema factory;
+ *  - `.call(`, `.apply(`, `.bind(` whose first argument (the `this` they install) is not fresh;
+ *  - `get` / `set` accessor syntax anywhere (object literals, classes, interfaces, type literals), and `accessor` fields.
+ * CANNOT SEE: a mutator reached under another name at run time (C5 refuses the computed key that would need), a mutating
+ * method a library exposes under a name not on the list, and what the header of this section lists.
+ */
+function realmCalls(file: string, A: Realm): Violation[] {
+  const v: Violation[] = [];
+  const line = (i: number): number => lineOf(A.s.code, A.toks[i]!.at);
+  for (let i = 0; i < A.n; i++) {
+    if (!A.isP(i, '(') || A.match[i]! <= i || A.fnAt.has(i)) continue;
+    let ce = i - 1;
+    if (A.isP(ce, '?.')) ce--;
+    else if (A.isP(ce, '>')) { let d = 0; let k = ce; for (; k >= 0; k--) { if (A.isP(k, '>')) d++; else if (A.isP(k, '>>')) d += 2; else if (A.isP(k, '<') && --d <= 0) break; } ce = k - 1; }
+    if (!A.isExprEnd(ce)) continue;
+    if (A.T(i + 1)?.k === 'id' && (A.isP(i + 2, ':') || (A.isP(i + 2, '?') && A.isP(i + 3, ':')))) continue;   // a signature `name(x: T)`, not a call
+    const c = A.parseChain(A.chainBack(ce), ce);
+    if (!c.ok) continue;
+    const last = c.steps[c.steps.length - 1];
+    const args = A.splitTop(i + 1, A.match[i]! - 1);
+    const arg0 = args[0] !== undefined && args[0][0] <= args[0][1] ? args[0] : undefined;
+    // A bare call is checked under its own name and, for a destructured binding, under the key it was taken from.
+    const bareKey = last === undefined && c.root.kind === 'id' ? A.resolve(c.root.name, c.root.at)?.key : undefined;
+    const names = last === undefined ? (c.root.kind === 'id' ? [c.root.name, ...(bareKey === undefined ? [] : [bareKey])] : []) : last.kind === 'call' ? [] : last.names;
+    const fl = names.find((m) => FREEZE_LIKE.has(m));
+    if (fl !== undefined && arg0 !== undefined) {
+      const b = last === undefined && c.root.kind === 'id' ? A.resolve(c.root.name, c.root.at) : undefined;
+      const ownHelper = b !== undefined && (b.kind === 'function' || (b.kind === 'init' && b.fn !== undefined));
+      if (!ownHelper && !A.isFresh(arg0[0], arg0[1])) v.push({ file, line: line(i), rule: `C11 ${fl}() of a value that is not a fresh local` });
+    }
+    if (last === undefined || last.kind === 'call') continue;
+    const m = names.find((x) => MUTATING_METHODS.has(x));
+    if (m !== undefined) {
+      const via = c.steps[c.steps.length - 2];
+      const rootBinding = c.root.kind === 'id' ? A.resolve(c.root.name, c.root.at) : undefined;
+      const exempt = HANDLE_METHOD_EXEMPTIONS.some((x) => x.method === m && via !== undefined && via.kind === 'member' && via.names.includes(x.via))
+        || (m === 'set' && c.steps.length === 1 && rootBinding?.kind === 'import' && rootBinding.spec === 'zod');
+      if (!exempt && !A.chainState(c, c.steps.length - 1)) v.push({ file, line: line(i), rule: `C11 mutating call .${m}() on ${A.describe(c, c.steps.length - 1)}` });
+    }
+    const tb = names.find((x) => THIS_BINDERS.has(x));
+    if (tb !== undefined && arg0 !== undefined && !A.isFresh(arg0[0], arg0[1])) v.push({ file, line: line(i), rule: `C11 .${tb}() with a this-value that is not a fresh local` });
+  }
+  for (let i = 0; i < A.n; i++) {
+    if ((A.isW(i, 'get') || A.isW(i, 'set')) && !A.isP(i - 1, '.') && !A.isP(i - 1, '?.')) {
+      const nx = A.T(i + 1);
+      if (nx === undefined) continue;
+      let after = -1;
+      let name = '';
+      if (nx.k === 'id' || nx.k === 'num') { after = i + 2; name = nx.v; } else if (nx.k === 'str') { after = i + 2; name = `'${literalValues(nx.v)[0] ?? ''}'`; } else if (A.isP(i + 1, '[') && A.match[i + 1]! > i) { after = A.match[i + 1]! + 1; name = '[…]'; }
+      if (after > 0 && (A.isP(after, '(') || A.isP(after, '<'))) v.push({ file, line: line(i), rule: `C11 accessor syntax (${A.toks[i]!.v} ${name})` });
+    }
+    if (A.isW(i, 'accessor') && A.T(i + 1)?.k === 'id' && A.inClass(i) && !A.isP(i - 1, '.')) v.push({ file, line: line(i), rule: 'C11 accessor syntax (an accessor field)' });
+  }
+  return v;
+}
+
+/** The value of each string literal and no-substitution template of the file, with the token that holds it. */
+function literalStrings(A: Realm): { at: number; values: string[] }[] {
+  const out: { at: number; values: string[] }[] = [];
+  for (let i = 0; i < A.n; i++) {
+    const t = A.toks[i]!;
+    if (t.k === 'str') out.push({ at: i, values: literalValues(t.v) });
+    else if (t.k === 'tplo' && A.T(i + 1)?.k === 'tplc') out.push({ at: i, values: literalValues(A.s.noComments.slice(t.at + 1, A.toks[i + 1]!.at)) });
+  }
+  return out;
+}
+
+/**
+ * C12 UNTRUSTED TEXT (SEC-111). Categories build untrusted-text values; connectors return raw material. Flags the names
+ * `untrusted` and `UntrustedText` anywhere in code (a call, a value, a type, a member or a key; escaped spellings decode
+ * to the name), a string or quoted key whose value is one of them (`kind: 'untrusted'` builds the shape by hand), and any
+ * import (type-only included) of src/core/content or src/gateway/category-kit. CANNOT SEE: the shape assembled at run
+ * time (`{ kind: ['un', 'trusted'].join('') }`); the DTO schemas, which reject the shape at run time, are the backstop.
+ */
+function realmUntrusted(file: string, A: Realm): Violation[] {
+  const v: Violation[] = [];
+  const line = (i: number): number => lineOf(A.s.code, A.toks[i]!.at);
+  for (let i = 0; i < A.n; i++) {
+    const t = A.toks[i]!;
+    if (t.k === 'id' && UNTRUSTED_TEXT_NAMES.includes(t.v)) v.push({ file, line: line(i), rule: `C12 untrusted-text name ${t.v} (categories build untrusted text, never connectors: SEC-111)` });
+  }
+  for (const x of literalStrings(A)) {
+    const hit = x.values.find((s) => UNTRUSTED_TEXT_NAMES.includes(s));
+    if (hit !== undefined) v.push({ file, line: line(x.at), rule: `C12 the string '${hit}' (untrusted text built by hand; SEC-111)` });
+  }
+  for (const ref of moduleRefsOf(A.s)) {
+    if (ref.spec === null || !ref.spec.startsWith('.')) continue;
+    const r = resolveSpec(file, ref.spec).replace(/\/index$/, '');
+    if (UNTRUSTED_TEXT_MODULES.includes(r)) v.push({ file, line: ref.line, rule: `C12 import of ${r} (it builds untrusted text: categories only, SEC-111)` });
+  }
+  return v;
+}
+
+/**
+ * C13 GLOBAL CONFIGURATION. Flags the names on GLOBAL_CONFIG_NAMES anywhere in code or as a string or quoted key (zod's
+ * `globalConfig` / `globalRegistry` / `setErrorMap`; V8's `Error.prepareStackTrace` / `stackTraceLimit` /
+ * `captureStackTrace`), and `config` reached from the zod import: `z.config(…)`, `z.core.config(…)`, `z['config']`, an
+ * alias of `z` (any chain), `const { config } = z`, `import { config } from 'zod'`. CANNOT SEE: the zod object passed to a
+ * function as an argument and configured there (`configure(z)` with `function configure(m) { m.config(…) }` is flagged by
+ * C10/C11 only if it writes or mutates), and a library's own global configuration under other names.
+ */
+function realmGlobalConfig(file: string, A: Realm): Violation[] {
+  const v: Violation[] = [];
+  const line = (i: number): number => lineOf(A.s.code, A.toks[i]!.at);
+  for (let i = 0; i < A.n; i++) {
+    const t = A.toks[i]!;
+    if (t.k === 'id' && GLOBAL_CONFIG_NAMES.includes(t.v)) v.push({ file, line: line(i), rule: `C13 global configuration (${t.v})` });
+  }
+  for (const x of literalStrings(A)) {
+    const hit = x.values.find((s) => GLOBAL_CONFIG_NAMES.includes(s));
+    if (hit !== undefined) v.push({ file, line: line(x.at), rule: `C13 global configuration ('${hit}' as a string)` });
+  }
+  // The zod import and every local taken from it (transitively).
+  const zod = new Set(A.bindings.filter((b) => b.kind === 'import' && b.spec === 'zod'));
+  for (const b of zod) if (b.imported === 'config') v.push({ file, line: line(b.at), rule: 'C13 global configuration (config imported from zod)' });
+  const rootOf = (r: readonly [number, number]): ReturnType<Realm['resolve']> => {
+    let j = r[0];
+    while (A.isW(j, 'await') || A.isP(j, '(')) j++;
+    const t = A.T(j);
+    return t?.k === 'id' ? A.resolve(t.v, j) : undefined;
+  };
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const b of A.bindings) {
+      if (zod.has(b) || b.from === undefined) continue;
+      const r = rootOf(b.from);
+      if (r !== undefined && zod.has(r)) { zod.add(b); changed = true; }
+    }
+  }
+  for (let i = 0; i < A.n; i++) {
+    const t = A.toks[i]!;
+    if (t.k !== 'id' || A.isP(i - 1, '.') || A.isP(i - 1, '?.')) continue;
+    const b = A.resolve(t.v, i);
+    if (b === undefined || !zod.has(b)) continue;
+    const c = A.parseChain(i, A.chainFwdEnd(i));
+    if (c.steps.some((st) => st.kind !== 'call' && st.names.includes('config'))) v.push({ file, line: line(i), rule: `C13 global configuration (.config on the zod import ${t.v})` });
+  }
+  for (const p of [...A.destructuredFrom, ...A.assignPatterns]) {
+    const r = rootOf(p.from);
+    if (r !== undefined && zod.has(r) && A.patternKeys(p.open).includes('config')) v.push({ file, line: line(p.open), rule: 'C13 global configuration (config destructured from the zod import)' });
+  }
+  return v;
+}
+
+/**
+ * C10–C13 for one file (files outside src/connectors/ are not subject to them). Kept apart from connectorRules (C0–C9) so
+ * the older rules' self-checks, which use free identifiers in one-line fragments, keep their meaning; connectorRulesAll is
+ * both, and is what the real tree, the model connector and the realistic sample are held to.
+ */
+export function connectorRealmRules(file: string, src: string): Violation[] {
+  if (!file.startsWith(CONNECTOR_DIR)) return [];
+  const A = analyzeRealm(src);
+  return dedupe([...realmWrites(file, A), ...realmCalls(file, A), ...realmUntrusted(file, A), ...realmGlobalConfig(file, A)]);
+}
+
+/** C0–C13 for one file. */
+export function connectorRulesAll(file: string, src: string, safe: ReadonlySet<string> = SAFE_PROTOCOLS): Violation[] {
+  return dedupe([...connectorRules(file, src, safe), ...connectorRealmRules(file, src)]);
+}
+
+/**
+ * Everything rule C1 lets a connector VALUE-import from outside src/connectors/, derived from C1's own tables: the
+ * CONNECTOR_VALUE_MODULES and the connector-safe protocol modules of `files` (paths without `.ts`, sorted). The
+ * frozen-exports test walks exactly this set.
+ */
+export function connectorValueImportable(files: ReadonlyMap<string, string> = SRC_FILES): string[] {
+  return [...new Set([...CONNECTOR_VALUE_MODULES, ...(files === SRC_FILES ? SAFE_PROTOCOLS : connectorSafeProtocols(files))])].sort();
 }

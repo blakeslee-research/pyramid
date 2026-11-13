@@ -24,6 +24,12 @@ import {
   OWNER, PW, smtpAuth, smtpSend, store, UV, type Harness,
 } from '../mail/helpers';
 import { PLAIN_EHLO, STARTTLS, tlsEhlo } from '../../fixtures/mail/smtp/transcripts';
+// D4c-mail-1 (the deep-frozen folder view, appended at the end of this file).
+import type { FolderView } from '../../../src/gateway/sessions/imap';
+import {
+  encodeFolderCache, type FolderEntry, isSelectable, requireRole, resolveFolder, resolveRoles, roleOf,
+} from '../../../src/protocols/imap/folders';
+import { ICLOUD_FOLDERS, status } from '../mail/helpers';
 
 afterEach(() => { vi.restoreAllMocks(); });
 
@@ -537,5 +543,94 @@ describe('a missing password answers what the live code answered, ahead of the r
     expect(h.egressCalls).toEqual([]);
     expect(await withImapSession(h.deps, h.sctx, ro, 'read', okWork)).toBe('done');
     h.connector.assertDone();
+  });
+});
+
+// =====================================================================================================================
+// D4c-mail-1 (plan §2.2): the folder view is DEEP-FROZEN when built (the view, its entries array, every entry and its
+// flag list, the roles record), on both the cache path and the LIST path; every consumer still works on it (the mail
+// service's listing, the role and folder resolution, the cache encoding, the refresh-on-miss), and a mutation attempt
+// throws in the test that makes it (no production path mutates the view; the mail suites pin that unchanged).
+describe('D4c-mail-1: the deep-frozen folder view', () => {
+  const MUTATIONS: readonly [string, (v: FolderView) => unknown][] = [
+    ['push an entry', (v) => (v.entries as FolderEntry[]).push({ name: 'X', delimiter: '/', flags: [] })],
+    ['sort the entries', (v) => (v.entries as FolderEntry[]).sort()],
+    ['replace an entry', (v) => { (v.entries as FolderEntry[])[0] = { name: 'X', delimiter: '/', flags: [] }; }],
+    ['rename an entry', (v) => { (v.entries[0] as { name: string }).name = 'X'; }],
+    ['add a flag', (v) => (v.entries[0]!.flags as string[]).push('\\Drafts')],
+    ['reassign a role', (v) => { (v.roles as Record<string, string | null>).drafts = 'INBOX'; }],
+    ['flip fromCache', (v) => { (v as { fromCache: boolean }).fromCache = false; }],
+  ];
+
+  function expectDeepFrozen(v: FolderView): void {
+    expect(Object.isFrozen(v)).toBe(true);
+    expect(Object.isFrozen(v.entries)).toBe(true);
+    expect(Object.isFrozen(v.roles)).toBe(true);
+    for (const e of v.entries) expect(Object.isFrozen(e) && Object.isFrozen(e.flags)).toBe(true);
+    for (const [name, mutate] of MUTATIONS) expect(() => mutate(v), name).toThrow(TypeError);
+  }
+
+  it('from the cache and from a LIST: deep-frozen, and every mutation throws TypeError', async () => {
+    const cached = await harness([[...imapLogin(), ...logout('a2')]]);
+    const v1 = await withImapSession(cached.deps, cached.sctx, icloud(cached), 'read', (s) => s.folders());
+    expect(v1.fromCache).toBe(true);
+    expectDeepFrozen(v1);
+    const listed = await harness([[...imapLogin(), ...list('a2', ICLOUD_LIST), ...logout('a3')]], { cachedFolders: false });
+    const v2 = await withImapSession(listed.deps, listed.sctx, icloud(listed), 'read', (s) => s.folders());
+    expect(v2.fromCache).toBe(false);
+    expectDeepFrozen(v2);
+    expect(v2.entries.map((e) => e.name)).toEqual(v1.entries.map((e) => e.name));
+  });
+
+  it('every folder function a consumer uses answers on the frozen view exactly as on an unfrozen copy', async () => {
+    const h = await harness([[...imapLogin(), ...logout('a2')]]);
+    const v = await withImapSession(h.deps, h.sctx, icloud(h), 'read', (s) => s.folders());
+    const copy: FolderEntry[] = JSON.parse(JSON.stringify(v.entries)) as FolderEntry[];
+    const rolesCopy = resolveRoles(copy, {});
+    expect(resolveRoles(v.entries, {})).toEqual(rolesCopy);
+    expect(v.roles).toEqual(rolesCopy);
+    expect(resolveRoles(v.entries, { archive: 'Notes' })).toEqual(resolveRoles(copy, { archive: 'Notes' }));
+    for (const e of v.entries) {
+      expect(isSelectable(e)).toBe(isSelectable(copy.find((c) => c.name === e.name)!));
+      expect(roleOf(e.name, v.roles)).toBe(roleOf(e.name, rolesCopy));
+    }
+    for (const input of ['drafts', 'Archive', 'inbox', 'Projects/2026']) expect(resolveFolder(input, v.entries, v.roles)).toBe(resolveFolder(input, copy, rolesCopy));
+    expect(() => resolveFolder('Nope', v.entries, v.roles)).toThrow(BridgeError);
+    expect(requireRole(v.roles, 'trash')).toBe('Deleted Messages');
+    expect(encodeFolderCache(v.entries)).toBe(encodeFolderCache(copy));
+  });
+
+  it('the mail service lists folders from the frozen view (names, roles, STATUS counts) as before', async () => {
+    const h = await harness([[
+      ...imapLogin(),
+      ...ICLOUD_FOLDERS.flatMap((f, i) => status(`a${i + 2}`, f.name, i, 0)),
+      ...logout(`a${ICLOUD_FOLDERS.length + 2}`),
+    ]]);
+    const folders = await createMailService(h.deps, h.sctx).listFolders();
+    h.connector.assertDone();
+    expect(folders.map((f) => [f.name, f.role])).toEqual(ICLOUD_FOLDERS.map((f) => [f.name, roleOf(f.name, resolveRoles(ICLOUD_FOLDERS, {}))]));
+  });
+
+  it('a miss against the cached (frozen) view re-lists once and resolves against the new frozen view', async () => {
+    const h = await harness([[...imapLogin(), ...list('a2', [...ICLOUD_LIST, '* LIST (\\HasNoChildren) "/" Fresh']), ...logout('a3')]]);
+    const got = await withImapSession(h.deps, h.sctx, icloud(h), 'read', async (s) => {
+      const name = await s.resolveFolder('Fresh', 'moveTo');
+      const v = await s.folders();
+      return { name, v };
+    });
+    h.connector.assertDone();
+    expect(got.name).toBe('Fresh');
+    expect(got.v.fromCache).toBe(false);
+    expectDeepFrozen(got.v);
+  });
+
+  it('the typed handle\'s folder helpers answer what the session object\'s answer (the same closures)', async () => {
+    const h = await harness([[...imapLogin(), ...logout('a2')]]);
+    await withImapSession(h.deps, h.sctx, icloud(h), 'write', async (s) => {
+      expect(await s.imap.folders()).toBe(await s.folders());
+      for (const role of ['inbox', 'sent', 'drafts', 'trash', 'junk', 'archive'] as const) expect(await s.imap.roleFolder(role)).toBe(await s.roleFolder(role));
+      expect(await s.imap.resolveFolder('Notes', 'folder')).toBe('Notes');
+    });
+    expect(h.state.calls.filter((c) => c.method === 'cacheGet')).toHaveLength(1);
   });
 });

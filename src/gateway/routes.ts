@@ -14,6 +14,23 @@
 //     binding's validated settings. Any problem → no bound checker.
 //  3. checkRequest(bound, endpoint, req, forced): per request. A RouteMatch (with the exact URL to send) or a refusal
 //     with one closed InternalReason and one closed rule.
+//
+// CAPTURED BUILT-INS (D4c-mail-1 "realm", plan §2.9 item 3). Connector modules share this realm. Every security decision
+// below that relies on a built-in a connector could reach by name (a free global or one of its statics) or that the
+// intrinsics record holds (descriptor reads, percent and UTF-8 decoding, integer and array tests, freezing, the
+// well-formedness test, Map / Set / WeakMap lookups that decide whether a checker, route, endpoint or key is known, and
+// regular-expression execution) calls the function captured by src/core/intrinsics.ts when it loaded (first, before any
+// connector code), never the live global or a method looked up on a possibly-replaced prototype. Left live, deliberately:
+// String and Array prototype methods on the checker's own values (slice, indexOf, split, toLowerCase, replace, some,
+// every, includes, map, filter, join, push, iterators of the checker's own Maps and Sets): they are not in the record
+// (intrinsics.ts "NOT COVERED"), a connector cannot name a prototype (rule C4) and the connector write rules cover
+// mutating calls; and the Set and Map tables built at module load, when the realm is still the captured one.
+import {
+  copyGenuineBytes, freeze, genuineByteLength as genuineByteLengthOf, hasOwn, hasOwnProperty, isArray, isInteger, isWellFormed, keys,
+  mapGet, mapSet, newMap, newSet, newWeakMap, nullObject, objectPrototype, ownDescriptor, ownNames, ownSymbols, parseIntRadix,
+  percentDecode, percentDecodeOrNull, protoOf, regExpTest, setAdd, setHas, typedArrayByteLength, utf8Encode, weakMapGet,
+  weakMapSet,
+} from '../core/intrinsics';
 import type {
   ConnectorManifestDecl, EndpointAuth, ForcedQuery, HttpMethod, HttpRequest, InternalReason, RouteClass, RouteConditional,
   SnapshotSpec,
@@ -61,7 +78,9 @@ const JSON_POINTER_RE = /^(?:\/(?:[^~/\x00-\x1f\x7f-\uffff]|~[01])*)+$/;
 const METHODS: ReadonlySet<string> = new Set<HttpMethod>(['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'PROPFIND', 'REPORT']);
 /** Methods that never carry a body. */
 const BODYLESS: ReadonlySet<string> = new Set<HttpMethod>(['GET', 'DELETE']);
-/** Methods that are always `write` routes (POST included: a POST may change state, so it is never a read route). */
+/** Methods that are always `write` routes (POST included: a POST may change state, so it is never a read route). Since
+ *  D4c-mail-1 no POST route compiles at all (post_route_unreviewed); POST stays here so that a read POST still also
+ *  reports route_class_mismatch, and the rule holds unchanged when a reviewed POST rule lifts the ban. */
 const WRITE_METHODS: ReadonlySet<string> = new Set<HttpMethod>(['PUT', 'PATCH', 'DELETE', 'POST']);
 const ENDPOINT_AUTHS: ReadonlySet<string> = new Set<EndpointAuth>(['bearer', 'basic', 'none', 'custom']);
 const FORCED_KINDS: ReadonlySet<string> = new Set<ForcedQuery>(['calendar.sendUpdates']);
@@ -72,6 +91,29 @@ const FORCED_KINDS: ReadonlySet<string> = new Set<ForcedQuery>(['calendar.sendUp
 export const CORE_QUERY_KEYS: ReadonlySet<string> = new Set(['sendupdates', 'sendnotifications']);
 /** The alias form of a query key: lowercased, without `_` and `-` (providers may accept snake_case or kebab-case aliases). */
 const queryKeyForm = (k: string): string => k.toLowerCase().replace(/[_-]/g, '');
+/**
+ * Query keys that make many servers and frameworks treat a request as another HTTP method (`_method`, `X-HTTP-Method`,
+ * `x-http-method-override`, `X_Method_Override`, …), in their alias form (queryKeyForm). A route may neither allow nor
+ * force one (query_key_forbidden at compile time), and a request carrying one in any spelling or encoding is refused
+ * (query_method_override), so the method checked is the method the provider acts on (plan §2.12).
+ */
+export const METHOD_OVERRIDE_QUERY_KEYS: ReadonlySet<string> = new Set(['method', 'httpmethod', 'xhttpmethod', 'xhttpmethodoverride', 'xmethodoverride']);
+/**
+ * The caller headers the DAV adapter can carry, lowercase, in its order: restated from src/gateway/handles.ts
+ * DAV_HEADER_SPELLING (the checker imports no handle code, so the handles stay out of what it loads);
+ * test/unit/gateway/constants-tied.test.ts ties the two.
+ */
+export const DAV_CALLER_HEADERS: readonly string[] = freeze(['depth', 'content-type', 'if-match', 'if-none-match', 'prefer']);
+/**
+ * The header allowlist per endpoint auth kind (plan §2.12; B-N1): the only names a route of such an endpoint may list.
+ * `basic`: the five DAV names; `bearer`: none (the vault's raw request carries no caller header; a deliberate
+ * consequence is that no PUT, PATCH or DELETE compiles on a bearer endpoint, since its precondition header could not be
+ * listed, until a reviewed rule extends this list); `custom` and `none`: none until those transports are designed.
+ * FORBIDDEN_HEADERS still applies first, as a second line of defence.
+ */
+export const CALLER_HEADERS_BY_AUTH: ReadonlyMap<string, ReadonlySet<string>> = new Map<string, ReadonlySet<string>>([
+  ['basic', new Set(DAV_CALLER_HEADERS)], ['bearer', new Set<string>()], ['custom', new Set<string>()], ['none', new Set<string>()],
+]);
 /**
  * Connector ids a declaration may not use: the first segments of today's bare cache keys (`dav:caldav`, `dav:carddav`,
  * `mail:folders`; src/state/state-keys.ts LEGACY_CACHE_KEYS). The handles namespace a connector's cache key as
@@ -105,9 +147,9 @@ export const COMPILE_PROBLEM_CODES = [
   'endpoint_auth_mismatch', 'basic_without_http_basic', 'secret_headers_not_custom', 'secret_header_invalid',
   'secret_header_forbidden', 'entry_host_pattern', 'also_hosts_invalid', 'extra_hosts_setting_invalid', 'routes_invalid',
   'route_malformed', 'route_unknown_field', 'route_name_invalid', 'route_name_duplicate', 'route_method_invalid',
-  'route_class_invalid', 'route_class_mismatch', 'route_path_invalid', 'query_malformed', 'query_key_invalid',
+  'route_class_invalid', 'route_class_mismatch', 'post_route_unreviewed', 'route_path_invalid', 'query_malformed', 'query_key_invalid',
   'query_key_duplicate', 'query_key_forbidden', 'forced_kind_invalid', 'forced_key_allowed', 'headers_malformed',
-  'header_name_invalid', 'header_duplicate', 'header_forbidden', 'body_limit_invalid', 'body_not_allowed',
+  'header_name_invalid', 'header_duplicate', 'header_forbidden', 'header_auth_disallowed', 'body_limit_invalid', 'body_not_allowed',
   'response_limit_invalid', 'inspector_id_invalid', 'capture_unknown', 'snapshot_invalid', 'snapshot_shape',
   'requires_snapshot_captures', 'requires_snapshot_read_route', 'overwrites_without_snapshot', 'conditional_invalid',
   'conditional_binding', 'conditional_headers', 'overwrites_unconditional', 'conditional_missing', 'requires_snapshot_missing',
@@ -175,13 +217,15 @@ interface ManifestInternals {
   readonly imap: CompiledHost | null;
   readonly smtp: CompiledHost | null;
 }
-const MANIFESTS = new WeakMap<CompiledManifest, ManifestInternals>();
+const MANIFESTS = newWeakMap<CompiledManifest, ManifestInternals>();
 
-const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
-const own = (o: Record<string, unknown>, k: string): unknown => (Object.prototype.hasOwnProperty.call(o, k) ? o[k] : undefined);
-const isInt = (v: unknown, lo: number, hi: number): v is number => typeof v === 'number' && Number.isInteger(v) && v >= lo && v <= hi;
+const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !isArray(v);
+const own = (o: Record<string, unknown>, k: string): unknown => (hasOwnProperty(o, k) ? o[k] : undefined);
+const isInt = (v: unknown, lo: number, hi: number): v is number => typeof v === 'number' && isInteger(v) && v >= lo && v <= hi;
 /** Own enumerable keys whose value is not undefined. */
-const definedKeys = (o: Record<string, unknown>): string[] => Object.keys(o).filter((k) => o[k] !== undefined);
+const definedKeys = (o: Record<string, unknown>): string[] => keys(o).filter((k) => o[k] !== undefined);
+/** Captured Map.prototype.get on one of this module's own (genuine, read-only typed) Maps. */
+const lookup = <K, V>(m: ReadonlyMap<K, V>, k: K): V | undefined => mapGet(m as Map<K, V>, k);
 
 /**
  * Compiles a connector declaration into an immutable checker, or lists every problem (closed codes, declared names
@@ -198,15 +242,15 @@ export function compileManifest(decl: ConnectorManifestDecl | unknown, publicHos
   }
   if (problems.length > 0 || internals === null) {
     if (problems.length === 0) problems.push({ code: 'declaration_malformed' });
-    return Object.freeze({ ok: false, problems: Object.freeze(problems.map((p) => Object.freeze({ ...p }))) });
+    return freeze({ ok: false, problems: freeze(problems.map((p) => freeze({ ...p }))) });
   }
-  const manifest: CompiledManifest = Object.freeze({
+  const manifest: CompiledManifest = freeze({
     id: internals.id,
-    endpoints: Object.freeze([...internals.endpoints.keys()]),
-    routes: Object.freeze([...internals.routes.keys()]),
+    endpoints: freeze([...internals.endpoints.keys()]),
+    routes: freeze([...internals.routes.keys()]),
   });
-  MANIFESTS.set(manifest, internals);
-  return Object.freeze({ ok: true, manifest });
+  weakMapSet(MANIFESTS, manifest, internals);
+  return freeze({ ok: true, manifest });
 }
 
 function compileInto(decl: unknown, publicHostname: string, problems: CompileProblem[]): ManifestInternals | null {
@@ -215,8 +259,8 @@ function compileInto(decl: unknown, publicHostname: string, problems: CompilePro
     return null;
   }
   const id = own(decl, 'id');
-  if (typeof id !== 'string' || !CONNECTOR_ID_RE.test(id)) problems.push({ code: 'connector_id_invalid' });
-  else if (RESERVED_CONNECTOR_IDS.has(id)) problems.push({ code: 'connector_id_reserved' });
+  if (typeof id !== 'string' || !regExpTest(CONNECTOR_ID_RE, id)) problems.push({ code: 'connector_id_invalid' });
+  else if (setHas(RESERVED_CONNECTOR_IDS, id)) problems.push({ code: 'connector_id_reserved' });
 
   // Auth
   const auth = own(decl, 'auth');
@@ -226,7 +270,7 @@ function compileInto(decl: unknown, publicHostname: string, problems: CompilePro
     const kind = own(auth, 'kind');
     if (kind === 'password') {
       const protocols = own(auth, 'protocols');
-      if (Array.isArray(protocols) && protocols.every((p) => p === 'imap' || p === 'smtp' || p === 'http-basic')) {
+      if (isArray(protocols) && protocols.every((p) => p === 'imap' || p === 'smtp' || p === 'http-basic')) {
         authKind = 'password';
         httpBasic = protocols.includes('http-basic');
       }
@@ -235,7 +279,7 @@ function compileInto(decl: unknown, publicHostname: string, problems: CompilePro
       if ((provider === 'microsoft' || provider === 'google') && isObj(own(auth, 'scopes'))) authKind = 'oauth2';
     } else if (kind === 'custom') {
       const slots = own(auth, 'slots');
-      if (Array.isArray(slots) && slots.every((s) => typeof s === 'string' && SLOT_RE.test(s))) authKind = 'custom';
+      if (isArray(slots) && slots.every((s) => typeof s === 'string' && regExpTest(SLOT_RE, s))) authKind = 'custom';
     }
   }
   if (authKind === null) problems.push({ code: 'auth_invalid' });
@@ -280,34 +324,35 @@ function compileInto(decl: unknown, publicHostname: string, problems: CompilePro
     } else {
       smtp = mailHost(own(smtpDecl, 'host'), 'smtp');
       const ports = own(smtpDecl, 'ports');
-      if (!Array.isArray(ports) || ports.length === 0 || ports.length > 2 || new Set(ports).size !== ports.length
+      // The duplicate test stays on the live Set: at most two ports, each already required to be 465 or 587.
+      if (!isArray(ports) || ports.length === 0 || ports.length > 2 || new Set(ports).size !== ports.length
         || !ports.every((p) => p === 465 || p === 587)) problems.push({ code: 'smtp_ports_invalid' });
       const ps = own(smtpDecl, 'portSetting');
-      if (ps !== undefined && (typeof ps !== 'string' || !SETTING_NAME_RE.test(ps))) problems.push({ code: 'port_setting_invalid' });
+      if (ps !== undefined && (typeof ps !== 'string' || !regExpTest(SETTING_NAME_RE, ps))) problems.push({ code: 'port_setting_invalid' });
     }
   }
 
   const http = own(egress, 'http');
-  const endpoints = new Map<string, CEndpoint>();
-  const routes = new Map<string, CRoute>();
-  const seenRouteNames = new Set<string>();
-  const seenEndpointNames = new Set<string>();
-  if (http !== undefined && !Array.isArray(http)) {
+  const endpoints = newMap<string, CEndpoint>();
+  const routes = newMap<string, CRoute>();
+  const seenRouteNames = newSet<string>();
+  const seenEndpointNames = newSet<string>();
+  if (http !== undefined && !isArray(http)) {
     problems.push({ code: 'egress_invalid' });
-  } else if (Array.isArray(http)) {
+  } else if (isArray(http)) {
     if (http.length > MAX_ENDPOINTS) problems.push({ code: 'too_many_endpoints' });
     let total = 0;
     for (const ep of http as unknown[]) {
       const compiled = compileEndpoint(ep, { authKind, httpBasic, publicHostname, responseCeiling, problems, seenRouteNames, seenEndpointNames });
       if (compiled === null) continue;
       total += compiled.routes.length;
-      endpoints.set(compiled.endpoint.name, compiled.endpoint);
-      for (const r of compiled.routes) routes.set(r.name, r);
+      mapSet(endpoints, compiled.endpoint.name, compiled.endpoint);
+      for (const r of compiled.routes) mapSet(routes, r.name, r);
     }
     if (total > MAX_ROUTES) problems.push({ code: 'too_many_routes' });
   }
   if (problems.length > 0 || typeof id !== 'string') return null;
-  return Object.freeze({ id, publicHostname, endpoints, routes, imap, smtp });
+  return freeze({ id, publicHostname, endpoints, routes, imap, smtp });
 }
 
 interface EndpointCx {
@@ -327,16 +372,16 @@ function compileEndpoint(ep: unknown, cx: EndpointCx): { endpoint: CEndpoint; ro
     return null;
   }
   const rawName = own(ep, 'name');
-  const name = typeof rawName === 'string' && NAME_RE.test(rawName) ? rawName : null;
+  const name = typeof rawName === 'string' && regExpTest(NAME_RE, rawName) ? rawName : null;
   const at = name === null ? {} : { endpoint: name };
   const before = problems.length;
   if (name === null) problems.push({ code: 'endpoint_name_invalid' });
-  else if (cx.seenEndpointNames.has(name)) problems.push({ code: 'endpoint_name_duplicate', ...at });
-  else cx.seenEndpointNames.add(name);
-  if (definedKeys(ep).some((k) => !ENDPOINT_KEYS.has(k))) problems.push({ code: 'endpoint_unknown_field', ...at });
+  else if (setHas(cx.seenEndpointNames, name)) problems.push({ code: 'endpoint_name_duplicate', ...at });
+  else setAdd(cx.seenEndpointNames, name);
+  if (definedKeys(ep).some((k) => !setHas(ENDPOINT_KEYS, k))) problems.push({ code: 'endpoint_unknown_field', ...at });
 
   const auth = own(ep, 'auth');
-  if (typeof auth !== 'string' || !ENDPOINT_AUTHS.has(auth)) {
+  if (typeof auth !== 'string' || !setHas(ENDPOINT_AUTHS, auth)) {
     problems.push({ code: 'endpoint_auth_invalid', ...at });
   } else if ((auth === 'bearer' && cx.authKind !== 'oauth2') || (auth === 'basic' && cx.authKind !== 'password')
     || (auth === 'custom' && cx.authKind !== 'custom')) {
@@ -347,12 +392,12 @@ function compileEndpoint(ep: unknown, cx: EndpointCx): { endpoint: CEndpoint; ro
   const secretHeaders = own(ep, 'secretHeaders');
   if (secretHeaders !== undefined) {
     if (auth !== 'custom') problems.push({ code: 'secret_headers_not_custom', ...at });
-    if (!Array.isArray(secretHeaders) || secretHeaders.length > MAX_HEADERS) {
+    if (!isArray(secretHeaders) || secretHeaders.length > MAX_HEADERS) {
       problems.push({ code: 'secret_header_invalid', ...at });
     } else {
       for (const h of secretHeaders as unknown[]) {
-        if (typeof h !== 'string' || !HEADER_NAME_RE.test(h)) problems.push({ code: 'secret_header_invalid', ...at });
-        else if (FORBIDDEN_HEADERS.has(h)) problems.push({ code: 'secret_header_forbidden', ...at });
+        if (typeof h !== 'string' || !regExpTest(HEADER_NAME_RE, h)) problems.push({ code: 'secret_header_invalid', ...at });
+        else if (setHas(FORBIDDEN_HEADERS, h)) problems.push({ code: 'secret_header_forbidden', ...at });
       }
     }
   }
@@ -366,7 +411,7 @@ function compileEndpoint(ep: unknown, cx: EndpointCx): { endpoint: CEndpoint; ro
   const also: CompiledHost[] = [];
   const alsoDecl = own(ep, 'alsoHosts');
   if (alsoDecl !== undefined) {
-    if (!Array.isArray(alsoDecl) || alsoDecl.length > 16) {
+    if (!isArray(alsoDecl) || alsoDecl.length > 16) {
       problems.push({ code: 'also_hosts_invalid', ...at });
     } else {
       for (const h of alsoDecl as unknown[]) {
@@ -377,76 +422,81 @@ function compileEndpoint(ep: unknown, cx: EndpointCx): { endpoint: CEndpoint; ro
     }
   }
   const extras = own(ep, 'extraHostsSetting');
-  if (extras !== undefined && (typeof extras !== 'string' || !SETTING_NAME_RE.test(extras))) problems.push({ code: 'extra_hosts_setting_invalid', ...at });
+  if (extras !== undefined && (typeof extras !== 'string' || !regExpTest(SETTING_NAME_RE, extras))) problems.push({ code: 'extra_hosts_setting_invalid', ...at });
 
-  // Routes
+  // Routes. The header allowlist of the endpoint's auth kind; an unknown kind (already endpoint_auth_invalid) allows none.
+  const callerHeaders: ReadonlySet<string> = (typeof auth === 'string' ? lookup(CALLER_HEADERS_BY_AUTH, auth) : undefined) ?? newSet<string>();
   const rawRoutes = own(ep, 'routes');
   const compiled: CRoute[] = [];
-  if (!Array.isArray(rawRoutes) || rawRoutes.length > MAX_ROUTES_PER_ENDPOINT) {
+  if (!isArray(rawRoutes) || rawRoutes.length > MAX_ROUTES_PER_ENDPOINT) {
     problems.push({ code: 'routes_invalid', ...at });
   } else {
     for (const r of rawRoutes as unknown[]) {
-      const c = compileRoute(r, name ?? '', cx);
+      const c = compileRoute(r, name ?? '', callerHeaders, cx);
       if (c !== null) compiled.push(c);
     }
     overlapProblems(compiled, at, problems);
   }
   if (problems.length > before || name === null || entry === null || typeof auth !== 'string') return null;
-  const endpoint: CEndpoint = Object.freeze({
-    name, auth: auth as EndpointAuth, entry, also: Object.freeze(also), extras: typeof extras === 'string' ? extras : null,
+  const endpoint: CEndpoint = freeze({
+    name, auth: auth as EndpointAuth, entry, also: freeze(also), extras: typeof extras === 'string' ? extras : null,
   });
   return { endpoint, routes: compiled };
 }
 
-function compileRoute(r: unknown, endpoint: string, cx: EndpointCx): CRoute | null {
+function compileRoute(r: unknown, endpoint: string, callerHeaders: ReadonlySet<string>, cx: EndpointCx): CRoute | null {
   const { problems } = cx;
   if (!isObj(r)) {
     problems.push({ code: 'route_malformed', ...(endpoint !== '' ? { endpoint } : {}) });
     return null;
   }
   const rawName = own(r, 'name');
-  const name = typeof rawName === 'string' && NAME_RE.test(rawName) ? rawName : null;
+  const name = typeof rawName === 'string' && regExpTest(NAME_RE, rawName) ? rawName : null;
   const at = { ...(endpoint !== '' ? { endpoint } : {}), ...(name !== null ? { route: name } : {}) };
   const before = problems.length;
   const p = (code: CompileProblemCode, extra: Partial<CompileProblem> = {}): void => { problems.push({ code, ...at, ...extra }); };
 
   if (name === null) p('route_name_invalid');
-  else if (cx.seenRouteNames.has(name)) p('route_name_duplicate');
-  else cx.seenRouteNames.add(name);
-  if (definedKeys(r).some((k) => !ROUTE_KEYS.has(k))) p('route_unknown_field');
+  else if (setHas(cx.seenRouteNames, name)) p('route_name_duplicate');
+  else setAdd(cx.seenRouteNames, name);
+  if (definedKeys(r).some((k) => !setHas(ROUTE_KEYS, k))) p('route_unknown_field');
 
   const method = own(r, 'method');
-  const methodOk = typeof method === 'string' && METHODS.has(method);
+  const methodOk = typeof method === 'string' && setHas(METHODS, method);
   if (!methodOk) p('route_method_invalid');
+  // No POST route compiles, in any class (plan §2.12), until a reviewed rule for destructive POSTs and the narrower
+  // non-destructive mutation kind replaces this ban (P9).
+  if (methodOk && method === 'POST') p('post_route_unreviewed');
   const cls = own(r, 'class');
   if (cls !== 'read' && cls !== 'write') p('route_class_invalid');
-  else if (methodOk && WRITE_METHODS.has(method) && cls !== 'write') p('route_class_mismatch');
+  else if (methodOk && setHas(WRITE_METHODS, method) && cls !== 'write') p('route_class_mismatch');
 
   const pc = compilePattern(own(r, 'path'), 'path');
   if (!pc.ok) p('route_path_invalid', { pattern: pc.code });
   const captures = pc.ok ? pc.pattern.captures : [];
 
   // Query
-  const allowed = new Set<string>();
-  const allowedLower = new Set<string>();
+  const allowed = newSet<string>();
+  const allowedLower = newSet<string>();
   const forced: [string, ForcedQuery][] = [];
-  const forcedLower = new Set<string>();
+  const forcedLower = newSet<string>();
   const query = own(r, 'query');
   if (query !== undefined) {
     if (!isObj(query) || definedKeys(query).some((k) => k !== 'allowed' && k !== 'forced')) {
       p('query_malformed');
     } else {
       const a = own(query, 'allowed');
-      if (!Array.isArray(a) || a.length > MAX_QUERY_PAIRS) {
+      if (!isArray(a) || a.length > MAX_QUERY_PAIRS) {
         p('query_malformed');
       } else {
         for (const k of a as unknown[]) {
-          if (typeof k !== 'string' || !QUERY_KEY_RE.test(k)) { p('query_key_invalid'); continue; }
+          if (typeof k !== 'string' || !regExpTest(QUERY_KEY_RE, k)) { p('query_key_invalid'); continue; }
           const lower = k.toLowerCase();
-          if (CORE_QUERY_KEYS.has(queryKeyForm(k))) { p('query_key_forbidden'); continue; }
-          if (allowedLower.has(lower)) { p('query_key_duplicate'); continue; }
-          allowed.add(k);
-          allowedLower.add(lower);
+          const form = queryKeyForm(k);
+          if (setHas(CORE_QUERY_KEYS, form) || setHas(METHOD_OVERRIDE_QUERY_KEYS, form)) { p('query_key_forbidden'); continue; }
+          if (setHas(allowedLower, lower)) { p('query_key_duplicate'); continue; }
+          setAdd(allowed, k);
+          setAdd(allowedLower, lower);
         }
       }
       const f = own(query, 'forced');
@@ -454,33 +504,35 @@ function compileRoute(r: unknown, endpoint: string, cx: EndpointCx): CRoute | nu
         if (!isObj(f)) {
           p('query_malformed');
         } else {
-          for (const k of Object.keys(f)) {
+          for (const k of keys(f)) {
             const kind = f[k];
-            if (!QUERY_KEY_RE.test(k)) { p('query_key_invalid'); continue; }
-            if (typeof kind !== 'string' || !FORCED_KINDS.has(kind)) { p('forced_kind_invalid'); continue; }
+            if (!regExpTest(QUERY_KEY_RE, k)) { p('query_key_invalid'); continue; }
+            if (setHas(METHOD_OVERRIDE_QUERY_KEYS, queryKeyForm(k))) { p('query_key_forbidden'); continue; }
+            if (typeof kind !== 'string' || !setHas(FORCED_KINDS, kind)) { p('forced_kind_invalid'); continue; }
             const lower = k.toLowerCase();
-            if (allowedLower.has(lower)) { p('forced_key_allowed'); continue; }
-            if (forcedLower.has(lower)) { p('query_key_duplicate'); continue; }
+            if (setHas(allowedLower, lower)) { p('forced_key_allowed'); continue; }
+            if (setHas(forcedLower, lower)) { p('query_key_duplicate'); continue; }
             forced.push([k, kind as ForcedQuery]);
-            forcedLower.add(lower);
+            setAdd(forcedLower, lower);
           }
         }
       }
     }
   }
 
-  // Headers
-  const headers = new Set<string>();
+  // Headers: FORBIDDEN_HEADERS first (the second line of defence), then the allowlist of the endpoint's auth kind.
+  const headers = newSet<string>();
   const hdrs = own(r, 'headers');
   if (hdrs !== undefined) {
-    if (!Array.isArray(hdrs) || hdrs.length > MAX_HEADERS) {
+    if (!isArray(hdrs) || hdrs.length > MAX_HEADERS) {
       p('headers_malformed');
     } else {
       for (const h of hdrs as unknown[]) {
-        if (typeof h !== 'string' || !HEADER_NAME_RE.test(h)) p('header_name_invalid');
-        else if (FORBIDDEN_HEADERS.has(h)) p('header_forbidden');
-        else if (headers.has(h)) p('header_duplicate');
-        else headers.add(h);
+        if (typeof h !== 'string' || !regExpTest(HEADER_NAME_RE, h)) p('header_name_invalid');
+        else if (setHas(FORBIDDEN_HEADERS, h)) p('header_forbidden');
+        else if (!setHas(callerHeaders, h)) p('header_auth_disallowed');
+        else if (setHas(headers, h)) p('header_duplicate');
+        else setAdd(headers, h);
       }
     }
   }
@@ -490,13 +542,13 @@ function compileRoute(r: unknown, endpoint: string, cx: EndpointCx): CRoute | nu
   let maxBodyBytes: number | null = null;
   if (mb !== undefined) {
     if (!isInt(mb, 0, MAX_BODY_LIMIT)) p('body_limit_invalid');
-    else if (mb > 0 && methodOk && BODYLESS.has(method)) p('body_not_allowed');
+    else if (mb > 0 && methodOk && setHas(BODYLESS, method)) p('body_not_allowed');
     else if (mb > 0) maxBodyBytes = mb;
   }
   const mr = own(r, 'maxResponseBytes');
   if (mr !== undefined && !isInt(mr, 1, cx.responseCeiling)) p('response_limit_invalid');
   const inspect = own(r, 'inspect');
-  if (inspect !== undefined && (typeof inspect !== 'string' || !INSPECTOR_ID_RE.test(inspect))) p('inspector_id_invalid');
+  if (inspect !== undefined && (typeof inspect !== 'string' || !regExpTest(INSPECTOR_ID_RE, inspect))) p('inspector_id_invalid');
 
   // Captures, snapshot, conditional
   const item = own(r, 'item');
@@ -531,7 +583,7 @@ function compileRoute(r: unknown, endpoint: string, cx: EndpointCx): CRoute | nu
       if (cond === 'match' && (!(method === 'PUT' || method === 'PATCH' || method === 'DELETE') || !requiresSnapshot)) p('conditional_binding');
       const need = cond === 'create' ? 'if-none-match' : 'if-match';
       const opposite = cond === 'create' ? 'if-match' : 'if-none-match';
-      if (!headers.has(need) || headers.has(opposite)) p('conditional_headers');
+      if (!setHas(headers, need) || setHas(headers, opposite)) p('conditional_headers');
     }
   }
   if (overwrites && (method === 'PUT' || method === 'DELETE' || method === 'PATCH') && conditional !== 'match') p('overwrites_unconditional');
@@ -547,9 +599,9 @@ function compileRoute(r: unknown, endpoint: string, cx: EndpointCx): CRoute | nu
   }
 
   if (problems.length > before || name === null || !pc.ok || !methodOk || (cls !== 'read' && cls !== 'write')) return null;
-  return Object.freeze({
+  return freeze({
     name, endpoint, method: method as HttpMethod, cls, pattern: pc.pattern,
-    allowed, allowedLower, forced: Object.freeze(forced.map((x) => Object.freeze(x))), forcedLower, headers, maxBodyBytes,
+    allowed, allowedLower, forced: freeze(forced.map((x) => freeze(x))), forcedLower, headers, maxBodyBytes,
     maxResponseBytes: typeof mr === 'number' ? mr : cx.responseCeiling,
     inspect: typeof inspect === 'string' ? inspect : null,
     item: typeof item === 'string' ? item : null, owner: typeof owner === 'string' ? owner : null,
@@ -561,7 +613,7 @@ function pointerOrFixed(v: unknown, fixed: string): v is string | { json: string
   if (v === fixed) return true;
   if (!isObj(v) || definedKeys(v).join(',') !== 'json') return false;
   const j = own(v, 'json');
-  return typeof j === 'string' && j.length <= 256 && JSON_POINTER_RE.test(j);
+  return typeof j === 'string' && j.length <= 256 && regExpTest(JSON_POINTER_RE, j);
 }
 
 function snapshotSpec(v: unknown): SnapshotSpec | null {
@@ -570,10 +622,10 @@ function snapshotSpec(v: unknown): SnapshotSpec | null {
   const e = own(v, 'etag');
   const parse = own(v, 'parse');
   if (!pointerOrFixed(o, 'path') || !pointerOrFixed(e, 'header')) return null;
-  if (parse !== undefined && (typeof parse !== 'string' || !INSPECTOR_ID_RE.test(parse))) return null;
-  return Object.freeze({
-    owner: o === 'path' ? 'path' : Object.freeze({ json: (o as { json: string }).json }),
-    etag: e === 'header' ? 'header' : Object.freeze({ json: (e as { json: string }).json }),
+  if (parse !== undefined && (typeof parse !== 'string' || !regExpTest(INSPECTOR_ID_RE, parse))) return null;
+  return freeze({
+    owner: o === 'path' ? 'path' : freeze({ json: (o as { json: string }).json }),
+    etag: e === 'header' ? 'header' : freeze({ json: (e as { json: string }).json }),
     ...(typeof parse === 'string' ? { parse } : {}),
   });
 }
@@ -624,7 +676,7 @@ interface BoundInternals {
   readonly imap: string | null;
   readonly smtp: string | null;
 }
-const BOUND = new WeakMap<BoundChecker, BoundInternals>();
+const BOUND = newWeakMap<BoundChecker, BoundInternals>();
 
 /**
  * Binds a compiled declaration to one binding's VALIDATED settings (the manifest schema's output): resolves the hosts
@@ -632,14 +684,14 @@ const BOUND = new WeakMap<BoundChecker, BoundInternals>();
  * fixed one. Any problem → no checker. Never throws.
  */
 export function bindSettings(compiled: CompiledManifest, settings: unknown): BindResult {
-  const m = MANIFESTS.get(compiled);
-  if (m === undefined) return Object.freeze({ ok: false, problems: Object.freeze([Object.freeze({ code: 'checker_unknown' as const })]) });
+  const m = weakMapGet(MANIFESTS, compiled);
+  if (m === undefined) return freeze({ ok: false, problems: freeze([freeze({ code: 'checker_unknown' as const })]) });
   const problems: BindProblem[] = [];
-  const hosts = new Map<string, HostSet>();
+  const hosts = newMap<string, HostSet>();
   try {
     for (const ep of m.endpoints.values()) {
       const r = bindHostSet(ep.entry, ep.also, ep.extras, settings, m.publicHostname);
-      if (r.ok) hosts.set(ep.name, r.set);
+      if (r.ok) mapSet(hosts, ep.name, r.set);
       else problems.push({ code: r.code, endpoint: ep.name });
     }
     const mail = (h: CompiledHost | null, which: 'imap' | 'smtp'): string | null => {
@@ -651,12 +703,12 @@ export function bindSettings(compiled: CompiledManifest, settings: unknown): Bin
     };
     const imap = mail(m.imap, 'imap');
     const smtp = mail(m.smtp, 'smtp');
-    if (problems.length > 0) return Object.freeze({ ok: false, problems: Object.freeze(problems.map((p) => Object.freeze(p))) });
-    const checker: BoundChecker = Object.freeze({ id: m.id });
-    BOUND.set(checker, Object.freeze({ m, hosts, imap, smtp }));
-    return Object.freeze({ ok: true, checker });
+    if (problems.length > 0) return freeze({ ok: false, problems: freeze(problems.map((p) => freeze(p))) });
+    const checker: BoundChecker = freeze({ id: m.id });
+    weakMapSet(BOUND, checker, freeze({ m, hosts, imap, smtp }));
+    return freeze({ ok: true, checker });
   } catch {
-    return Object.freeze({ ok: false, problems: Object.freeze([Object.freeze({ code: 'host_decl_invalid' as const })]) });
+    return freeze({ ok: false, problems: freeze([freeze({ code: 'host_decl_invalid' as const })]) });
   }
 }
 
@@ -667,11 +719,11 @@ export interface BoundHosts {
   readonly smtp: string | null;
 }
 export function boundHosts(checker: BoundChecker): BoundHosts | null {
-  const b = BOUND.get(checker);
+  const b = weakMapGet(BOUND, checker);
   if (b === undefined) return null;
-  const endpoints: Record<string, { entry: string; exact: readonly string[]; patterns: number }> = Object.create(null) as Record<string, never>;
-  for (const [name, set] of b.hosts) endpoints[name] = Object.freeze({ entry: set.entry, exact: set.exact, patterns: set.patterns.length });
-  return Object.freeze({ endpoints: Object.freeze(endpoints), imap: b.imap, smtp: b.smtp });
+  const endpoints: Record<string, { entry: string; exact: readonly string[]; patterns: number }> = nullObject<Record<string, never>>();
+  for (const [name, set] of b.hosts) endpoints[name] = freeze({ entry: set.entry, exact: set.exact, patterns: set.patterns.length });
+  return freeze({ endpoints: freeze(endpoints), imap: b.imap, smtp: b.smtp });
 }
 
 /**
@@ -680,8 +732,8 @@ export function boundHosts(checker: BoundChecker): BoundHosts | null {
  * null when accepted, else the closed rule.
  */
 export function checkHost(checker: BoundChecker, endpoint: string, host: unknown): HostRefusalRule | 'checker_unknown' | null {
-  const b = BOUND.get(checker);
-  const set = b === undefined || typeof endpoint !== 'string' ? undefined : b.hosts.get(endpoint);
+  const b = weakMapGet(BOUND, checker);
+  const set = b === undefined || typeof endpoint !== 'string' ? undefined : lookup(b.hosts, endpoint);
   if (set === undefined) return 'checker_unknown';
   try {
     return matchHost(set, host);
@@ -724,8 +776,8 @@ const isUnreservedCode = (v: number): boolean => (v >= 0x30 && v <= 0x39) || (v 
 function escapeProblem(s: string, part: 'path' | 'query'): TargetRule | null {
   for (let i = s.indexOf('%'); i >= 0; i = s.indexOf('%', i + 1)) {
     const hex = s.slice(i + 1, i + 3);
-    if (!HEX.test(hex)) return part === 'path' ? 'path_percent_invalid' : 'query_percent_invalid';
-    const v = parseInt(hex, 16);
+    if (!regExpTest(HEX, hex)) return part === 'path' ? 'path_percent_invalid' : 'query_percent_invalid';
+    const v = parseIntRadix(hex, 16);
     if (v < 0x20 || v === 0x7f) return part === 'path' ? 'path_encoded_control' : 'query_encoded_control';
     if (part === 'path') {
       if (v === 0x2f || v === 0x5c) return 'path_encoded_separator';
@@ -738,12 +790,7 @@ function escapeProblem(s: string, part: 'path' | 'query'): TargetRule | null {
 }
 
 function decodes(s: string): boolean {
-  try {
-    decodeURIComponent(s);
-    return true;
-  } catch {
-    return false;
-  }
+  return percentDecodeOrNull(s) !== null;
 }
 
 /**
@@ -758,7 +805,7 @@ function decodes(s: string): boolean {
  * the core key `sendUpdates`); more than MAX_QUERY_PAIRS pairs. Never throws.
  */
 export function parseTarget(path: unknown): TargetResult {
-  const bad = (rule: TargetRule): TargetResult => Object.freeze({ ok: false, rule });
+  const bad = (rule: TargetRule): TargetResult => freeze({ ok: false, rule });
   if (typeof path !== 'string') return bad('path_not_string');
   if (path.length === 0 || path.length > MAX_TARGET) return bad(path.length === 0 ? 'path_not_rooted' : 'path_too_long');
   for (let i = 0; i < path.length; i++) {
@@ -774,7 +821,7 @@ export function parseTarget(path: unknown): TargetResult {
   const pathname = q < 0 ? path : path.slice(0, q);
   const query = q < 0 ? null : path.slice(q + 1);
   if (pathname.length > MAX_PATHNAME) return bad('path_too_long');
-  for (const ch of pathname) if (!PATH_CHARS.has(ch)) return bad('path_char');
+  for (const ch of pathname) if (!setHas(PATH_CHARS, ch)) return bad('path_char');
   const pe = escapeProblem(pathname, 'path');
   if (pe !== null) return bad(pe);
   const segs = pathname.split('/').slice(1);
@@ -788,7 +835,7 @@ export function parseTarget(path: unknown): TargetResult {
   if (query !== null) {
     if (query.length === 0) return bad('query_empty');
     if (query.includes('?')) return bad('query_second_question');
-    for (const ch of query) if (!QUERY_CHARS.has(ch)) return bad('query_char');
+    for (const ch of query) if (!setHas(QUERY_CHARS, ch)) return bad('query_char');
     const qe = escapeProblem(query, 'query');
     if (qe !== null) return bad(qe);
     const parts = query.split('&');
@@ -802,14 +849,14 @@ export function parseTarget(path: unknown): TargetResult {
       // Provider paging links encode keys (`%24select`): a key is compared in its decoded form, which must itself be a
       // plain key, so every spelling of a key (and of a core or forced key) is the same key.
       if (!decodes(rawKey) || !decodes(value)) return bad('query_percent_invalid');
-      const key = decodeURIComponent(rawKey);
-      if (!QUERY_KEY_RE.test(key)) return bad('query_key_invalid');
+      const key = percentDecode(rawKey);
+      if (!regExpTest(QUERY_KEY_RE, key)) return bad('query_key_invalid');
       pairs.push([key, value]);
     }
   }
-  return Object.freeze({
+  return freeze({
     ok: true,
-    target: Object.freeze({ pathname, query, pairs: Object.freeze(pairs.map((p) => Object.freeze(p))) }),
+    target: freeze({ pathname, query, pairs: freeze(pairs.map((p) => freeze(p))) }),
   });
 }
 
@@ -820,7 +867,7 @@ export function parseTarget(path: unknown): TargetResult {
 export const REFUSAL_RULES = [
   ...TARGET_RULES,
   'checker_unknown', 'request_malformed', 'route_unknown', 'route_endpoint_mismatch', 'method_mismatch', 'path_unmatched',
-  'capture_encoding', 'query_core_key', 'query_forced_key', 'query_key_case', 'query_key_unknown', 'headers_malformed',
+  'capture_encoding', 'query_core_key', 'query_method_override', 'query_forced_key', 'query_key_case', 'query_key_unknown', 'headers_malformed',
   'headers_too_many', 'headers_too_large', 'header_name_invalid', 'header_name_case', 'header_forbidden', 'header_not_listed',
   'header_value_invalid', 'header_value_crlf', 'header_value_control', 'header_value_non_ascii', 'header_value_empty',
   'header_value_whitespace', 'header_value_too_long', 'conditional_header', 'body_not_allowed', 'body_malformed',
@@ -881,7 +928,7 @@ export interface RouteMatch {
 export type CheckResult = RouteMatch | RouteRefusal;
 
 function refuse(rule: RefusalRule, route: string | null, reason: RouteRefusal['reason'] = 'route_refused'): RouteRefusal {
-  return Object.freeze({ ok: false, reason, rule, route });
+  return freeze({ ok: false, reason, rule, route });
 }
 
 /** UTF-8 length of a well-formed string. */
@@ -898,44 +945,25 @@ function utf8Length(s: string): number {
 }
 
 function headerValueRule(v: string): RefusalRule | null {
-  if (/[\r\n]/.test(v)) return 'header_value_crlf';
-  if (/[\x00-\x08\x0b-\x1f\x7f]/.test(v)) return 'header_value_control';
-  if (/[^\t\x20-\x7e]/.test(v)) return 'header_value_non_ascii';
+  if (regExpTest(/[\r\n]/, v)) return 'header_value_crlf';
+  if (regExpTest(/[\x00-\x08\x0b-\x1f\x7f]/, v)) return 'header_value_control';
+  if (regExpTest(/[^\t\x20-\x7e]/, v)) return 'header_value_non_ascii';
   if (v.length === 0) return 'header_value_empty';
-  if (/^[\t ]|[\t ]$/.test(v)) return 'header_value_whitespace';
+  if (regExpTest(/^[\t ]|[\t ]$/, v)) return 'header_value_whitespace';
   if (v.length > MAX_HEADER_VALUE) return 'header_value_too_long';
   return null;
 }
 
-// Byte bodies (review finding B-F2). A connector-supplied object is examined only with these intrinsics, captured when
-// the module loads: none of them runs code of the object (a getter, an overridden method, a Proxy trap, a species
-// constructor), and nothing is read through the object's own or inherited properties.
-const isView = ArrayBuffer.isView;
-const protoOf = Object.getPrototypeOf;
-const U8_PROTO: object = Uint8Array.prototype;
-const TYPED_ARRAY_PROTO = protoOf(Uint8Array.prototype) as object;
-const intrinsicGetter = (name: PropertyKey): ((this: unknown) => unknown) => {
-  const get = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, name)?.get;
-  if (typeof get !== 'function') throw new Error('routes: typed array intrinsics missing');
-  return get as (this: unknown) => unknown;
-};
-/** %TypedArray%.prototype[@@toStringTag] and .byteLength: read the internal slots only. */
-const TAG_OF = intrinsicGetter(Symbol.toStringTag);
-const BYTE_LENGTH_OF = intrinsicGetter('byteLength');
-const U8_FROM = Uint8Array;
-
-/** True only for a genuine Uint8Array: a real typed-array view (a Proxy is not one) tagged Uint8Array internally, whose
- *  prototype is exactly Uint8Array.prototype (a subclass, or another view re-prototyped, is not). */
-function isGenuineBytes(v: unknown): v is Uint8Array {
-  if (typeof v !== 'object' || v === null || !isView(v)) return false;
-  return Reflect.apply(TAG_OF, v, []) === 'Uint8Array' && protoOf(v) === U8_PROTO;
-}
+// Byte bodies (review finding B-F2). A connector-supplied object is examined only with intrinsics captured when
+// src/core/intrinsics.ts loaded (first, before any connector code): none of them runs code of the object (a getter, an
+// overridden method, a Proxy trap, a species constructor), and nothing is read through the object's own or inherited
+// properties. The two exports below keep their names and exact behaviour and delegate to that module's equivalents
+// (isGenuineUint8Array, genuineByteLength, copyGenuineBytes); test/unit/gateway/constants-tied.test.ts proves the
+// answers equal the checker's former implementation over subclasses, Proxies, other views, detached and resizable buffers.
 
 /** The internal byte length of a genuine Uint8Array (0 when its buffer is detached), else null. Runs no code of `v`. */
 export function genuineByteLength(v: unknown): number | null {
-  if (!isGenuineBytes(v)) return null;
-  const n = Reflect.apply(BYTE_LENGTH_OF, v, []);
-  return typeof n === 'number' ? n : null;
+  return genuineByteLengthOf(v);
 }
 
 /**
@@ -946,12 +974,7 @@ export function genuineByteLength(v: unknown): number | null {
  * or hands to core code is such a copy, made from the connector's object exactly once.
  */
 export function copyBytes(v: unknown): Uint8Array | null {
-  if (!isGenuineBytes(v)) return null;
-  try {
-    return new U8_FROM(v);
-  } catch {
-    return null;
-  }
+  return copyGenuineBytes(v);
 }
 
 const REQUEST_FIELDS = ['route', 'method', 'path', 'host', 'headers', 'body'] as const;
@@ -959,11 +982,12 @@ type RequestFields = Partial<Record<(typeof REQUEST_FIELDS)[number], unknown>>;
 /** The request's own DATA properties, each read once; an accessor property (whose getter would run connector code and
  *  could answer differently each time) makes the request malformed (null). Inherited properties are not read. */
 function requestFields(req: object): RequestFields | null {
-  const out: RequestFields = Object.create(null) as RequestFields;
+  const out: RequestFields = nullObject<RequestFields>();
   for (const k of REQUEST_FIELDS) {
-    const d = Object.getOwnPropertyDescriptor(req, k);
+    const d = ownDescriptor(req, k);
     if (d === undefined) continue;
-    if (!('value' in d)) return null;
+    // An OWN `value` (the `in` operator would also see a `value` inherited from Object.prototype).
+    if (!hasOwn(d, 'value')) return null;
     const v: unknown = d.value;
     if (v !== undefined) out[k] = v;
   }
@@ -981,17 +1005,17 @@ function requestFields(req: object): RequestFields | null {
 export function checkRequest(checker: BoundChecker, endpoint: string, req: HttpRequest | unknown, forced: ForcedValues = {}): CheckResult {
   let routeName: string | null = null;
   try {
-    const b = BOUND.get(checker);
+    const b = weakMapGet(BOUND, checker);
     if (b === undefined) return refuse('checker_unknown', null);
     if (!isObj(req)) return refuse('request_malformed', null);
     const f = requestFields(req);
     if (f === null) return refuse('request_malformed', null);
     const rn = f.route;
-    const route = typeof rn === 'string' ? b.m.routes.get(rn) : undefined;
+    const route = typeof rn === 'string' ? lookup(b.m.routes, rn) : undefined;
     if (route === undefined) return refuse('route_unknown', null);
     routeName = route.name;
     if (route.endpoint !== endpoint) return refuse('route_endpoint_mismatch', routeName);
-    const ep = b.m.endpoints.get(route.endpoint)!;
+    const ep = lookup(b.m.endpoints, route.endpoint)!;
     if (f.method !== route.method) return refuse('method_mismatch', routeName);
 
     // Target and path pattern
@@ -1000,48 +1024,50 @@ export function checkRequest(checker: BoundChecker, endpoint: string, req: HttpR
     const { pathname, query: rawQuery, pairs } = t.target;
     const run = execPattern(route.pattern, pathname);
     if (run.captures === null) return refuse('path_unmatched', routeName);
-    const captures: Record<string, Capture> = Object.create(null) as Record<string, Capture>;
+    const captures: Record<string, Capture> = nullObject<Record<string, Capture>>();
     for (const name of route.pattern.captures) {
       const raw = run.captures[name] ?? '';
       let decoded: string;
       try {
-        decoded = decodeURIComponent(raw);
+        decoded = percentDecode(raw);
       } catch {
         return refuse('capture_encoding', routeName);
       }
-      captures[name] = Object.freeze({ raw, decoded });
+      captures[name] = freeze({ raw, decoded });
     }
 
-    // Query keys
-    const queryView = new Map<string, string[]>();
+    // Query keys (each compared in alias form for the core keys and the method overrides)
+    const queryView = newMap<string, string[]>();
     for (const [key, value] of pairs) {
       const lower = key.toLowerCase();
-      if (CORE_QUERY_KEYS.has(queryKeyForm(key))) return refuse('query_core_key', routeName);
-      if (route.forcedLower.has(lower)) return refuse('query_forced_key', routeName);
-      if (!route.allowed.has(key)) return refuse(route.allowedLower.has(lower) ? 'query_key_case' : 'query_key_unknown', routeName);
-      const list = queryView.get(key) ?? [];
-      list.push(decodeURIComponent(value));
-      queryView.set(key, list);
+      const form = queryKeyForm(key);
+      if (setHas(CORE_QUERY_KEYS, form)) return refuse('query_core_key', routeName);
+      if (setHas(METHOD_OVERRIDE_QUERY_KEYS, form)) return refuse('query_method_override', routeName);
+      if (setHas(route.forcedLower, lower)) return refuse('query_forced_key', routeName);
+      if (!setHas(route.allowed, key)) return refuse(setHas(route.allowedLower, lower) ? 'query_key_case' : 'query_key_unknown', routeName);
+      const list = mapGet(queryView, key) ?? [];
+      list.push(percentDecode(value));
+      mapSet(queryView, key, list);
     }
 
     // Headers
     const rawHeaders = f.headers;
-    const headers: Record<string, string> = Object.create(null) as Record<string, string>;
+    const headers: Record<string, string> = nullObject<Record<string, string>>();
     if (rawHeaders !== undefined) {
       if (!isObj(rawHeaders)) return refuse('headers_malformed', routeName);
-      const proto = Object.getPrototypeOf(rawHeaders) as unknown;
-      if (proto !== Object.prototype && proto !== null) return refuse('headers_malformed', routeName);
-      if (Object.getOwnPropertySymbols(rawHeaders).length > 0) return refuse('headers_malformed', routeName);
-      const names = Object.getOwnPropertyNames(rawHeaders);
+      const proto = protoOf(rawHeaders) as unknown;
+      if (proto !== objectPrototype && proto !== null) return refuse('headers_malformed', routeName);
+      if (ownSymbols(rawHeaders).length > 0) return refuse('headers_malformed', routeName);
+      const names = ownNames(rawHeaders);
       if (names.length > MAX_HEADERS) return refuse('headers_too_many', routeName);
       let bytes = 0;
       for (const name of names) {
-        const desc = Object.getOwnPropertyDescriptor(rawHeaders, name);
-        if (desc === undefined || !('value' in desc) || desc.enumerable !== true) return refuse('headers_malformed', routeName);
+        const desc = ownDescriptor(rawHeaders, name);
+        if (desc === undefined || !hasOwn(desc, 'value') || desc.enumerable !== true) return refuse('headers_malformed', routeName);
         const value: unknown = desc.value;
-        if (FORBIDDEN_HEADERS.has(name.toLowerCase())) return refuse('header_forbidden', routeName);
-        if (!HEADER_NAME_RE.test(name)) return refuse(HEADER_NAME_RE.test(name.toLowerCase()) ? 'header_name_case' : 'header_name_invalid', routeName);
-        if (!route.headers.has(name)) return refuse('header_not_listed', routeName);
+        if (setHas(FORBIDDEN_HEADERS, name.toLowerCase())) return refuse('header_forbidden', routeName);
+        if (!regExpTest(HEADER_NAME_RE, name)) return refuse(regExpTest(HEADER_NAME_RE, name.toLowerCase()) ? 'header_name_case' : 'header_name_invalid', routeName);
+        if (!setHas(route.headers, name)) return refuse('header_not_listed', routeName);
         if (typeof value !== 'string') return refuse('header_value_invalid', routeName);
         const vr = headerValueRule(value);
         if (vr !== null) return refuse(vr, routeName);
@@ -1051,9 +1077,9 @@ export function checkRequest(checker: BoundChecker, endpoint: string, req: HttpR
       if (bytes > MAX_HEADER_BYTES) return refuse('headers_too_large', routeName);
     }
     if (route.conditional === 'create'
-      && (headers['if-none-match'] !== '*' || Object.prototype.hasOwnProperty.call(headers, 'if-match'))) return refuse('conditional_header', routeName);
+      && (headers['if-none-match'] !== '*' || hasOwnProperty(headers, 'if-match'))) return refuse('conditional_header', routeName);
     if (route.conditional === 'match'
-      && (headers['if-match'] === undefined || headers['if-match'] === '' || Object.prototype.hasOwnProperty.call(headers, 'if-none-match'))) {
+      && (headers['if-match'] === undefined || headers['if-match'] === '' || hasOwnProperty(headers, 'if-none-match'))) {
       return refuse('conditional_header', routeName);
     }
 
@@ -1062,11 +1088,11 @@ export function checkRequest(checker: BoundChecker, endpoint: string, req: HttpR
     const rawBody = f.body;
     let body: Uint8Array | null = null;
     if (rawBody !== undefined) {
-      if (route.maxBodyBytes === null || BODYLESS.has(route.method)) return refuse('body_not_allowed', routeName);
+      if (route.maxBodyBytes === null || setHas(BODYLESS, route.method)) return refuse('body_not_allowed', routeName);
       if (typeof rawBody === 'string') {
-        if (!rawBody.isWellFormed()) return refuse('body_malformed', routeName);
+        if (!isWellFormed(rawBody)) return refuse('body_malformed', routeName);
         if (rawBody.length > route.maxBodyBytes || utf8Length(rawBody) > route.maxBodyBytes) return refuse('body_too_large', routeName);
-        body = new TextEncoder().encode(rawBody);
+        body = utf8Encode(rawBody);
       } else {
         // Refused unread when its internal length is already over the limit (no copy of an oversized body is made).
         const len = genuineByteLength(rawBody);
@@ -1075,11 +1101,11 @@ export function checkRequest(checker: BoundChecker, endpoint: string, req: HttpR
         body = copyBytes(rawBody);
         if (body === null) return refuse('body_malformed', routeName);
       }
-      if (body.byteLength > route.maxBodyBytes) return refuse('body_too_large', routeName);
+      if (typedArrayByteLength(body) > route.maxBodyBytes) return refuse('body_too_large', routeName);
     }
 
     // Host
-    const set = b.hosts.get(ep.name);
+    const set = lookup(b.hosts, ep.name);
     if (set === undefined) return refuse('checker_unknown', routeName);
     const rawHost = f.host;
     let host: string;
@@ -1096,28 +1122,28 @@ export function checkRequest(checker: BoundChecker, endpoint: string, req: HttpR
     for (const [key, kind] of route.forced) {
       const v = isObj(forced) ? own(forced as Record<string, unknown>, kind) : undefined;
       if (v === undefined) return refuse('forced_value_missing', routeName, 'gate_missing');
-      if (typeof v !== 'string' || !FORCED_VALUE_RE.test(v)) return refuse('forced_value_invalid', routeName);
+      if (typeof v !== 'string' || !regExpTest(FORCED_VALUE_RE, v)) return refuse('forced_value_invalid', routeName);
       forcedPairs.push(`${key}=${v}`);
-      const list = queryView.get(key) ?? [];
+      const list = mapGet(queryView, key) ?? [];
       list.push(v);
-      queryView.set(key, list);
+      mapSet(queryView, key, list);
     }
     const base = rawQuery === null ? pathname : `${pathname}?${rawQuery}`;
     const target = forcedPairs.length === 0 ? base : `${base}${rawQuery === null ? '?' : '&'}${forcedPairs.join('&')}`;
     if (target.length > MAX_TARGET) return refuse('target_too_long', routeName);
 
-    const query: Record<string, readonly string[]> = Object.create(null) as Record<string, readonly string[]>;
-    for (const [k, v] of queryView) query[k] = Object.freeze(v);
+    const query: Record<string, readonly string[]> = nullObject<Record<string, readonly string[]>>();
+    for (const [k, v] of queryView) query[k] = freeze(v);
     const item = route.item === null ? null : captures[route.item]?.decoded ?? null;
     const owner = route.owner === null ? null : captures[route.owner]?.decoded ?? null;
     const match: RouteMatch = {
       ok: true, endpoint: ep.name, route: route.name, method: route.method, class: route.cls, auth: ep.auth, host, target,
-      url: `https://${host}${target}`, pathname, query: Object.freeze(query), captures: Object.freeze(captures), item, owner,
-      headers: Object.freeze(headers), body, maxBodyBytes: route.maxBodyBytes, maxResponseBytes: route.maxResponseBytes,
+      url: `https://${host}${target}`, pathname, query: freeze(query), captures: freeze(captures), item, owner,
+      headers: freeze(headers), body, maxBodyBytes: route.maxBodyBytes, maxResponseBytes: route.maxResponseBytes,
       inspect: route.inspect, snapshot: route.snapshot, requiresSnapshot: route.requiresSnapshot, overwrites: route.overwrites,
       conditional: route.conditional,
     };
-    return Object.freeze(match);
+    return freeze(match);
   } catch {
     return refuse('internal_error', routeName);
   }

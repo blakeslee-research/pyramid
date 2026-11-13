@@ -4,12 +4,24 @@
 // at module load beyond the constants below. No error raised here carries a value it was given (BridgeError messages are
 // the code only, and no detail here repeats the input).
 //
-// What ships in D4c-0 (no caller on the live path yet): defineConnectorDecl, statusToError, retryAfterSec, json,
-// jsonBody, isPlainJson, LOCAL_ID_RE, asLocal, packLocal, unpackLocal, basicRecurrenceId, recurrenceIdOf, BridgeError.
-// Deferred to the first category deploy (D4c-mail): `ConnectorOf` and the full `defineConnector` (they need the category
-// registry's CATEGORIES), and the frozen subset of core/limits the Graph and Gmail connectors read (plan §5(j)).
-import type { ConnectorDeclProblems, ConnectorManifestDecl, HttpResponse, Json, LocalId, RecurrenceId } from './contract';
+// What ships in D4c-0: defineConnectorDecl (on the live path: every manifest calls it at load), statusToError,
+// retryAfterSec, json, jsonBody, isPlainJson, asLocal, packLocal, unpackLocal, basicRecurrenceId, recurrenceIdOf,
+// BridgeError. D4c-mail-1 "realm" (plan §1.4, §2.9; no caller on the live path yet): defineConnector, ConnectorOf,
+// KIT_LIMITS, linkedStatusError, LINKED_HINTS, isLinkedHint, isLocalId. The LocalId expression is no longer exported:
+// an exported RegExp object can be altered in place by any importer (`.compile(…)`), so nothing validates with a shared
+// one. It also value-imports src/core/intrinsics (no imports of its own; connectors cannot import it, rule C1, and the kit
+// re-exports nothing from it): every security decision here (freezing, descriptor and prototype reads, UTF-8 and percent
+// decoding, JSON, regular-expression tests) calls the built-ins captured before any connector module was evaluated.
+import type {
+  CapabilityFor, CapabilityOfModule, CategoryName, ConnectorDeclProblems, ConnectorImpl, ConnectorManifest,
+  ConnectorManifestDecl, ConnectorOfModule, HttpResponse, Json, LocalId, RecurrenceId, SettingsSchema,
+} from './contract';
 import { BridgeError } from '../core/errors';
+import {
+  entries, freeze, hasOwn, isArray, isFiniteNumber, isFrozen, isInteger, isView, jsonParse, jsonStringify, max, min,
+  newWeakSet, objectPrototype, ownDescriptor, ownNames, ownSymbols, parseIntRadix, percentDecodeOrNull, percentEncode,
+  protoOf, regExpTest, utf8Decode, values, weakSetAdd, weakSetHas,
+} from '../core/intrinsics';
 
 export { BridgeError } from '../core/errors';
 export type { ErrorCode } from '../core/errors';
@@ -27,18 +39,146 @@ export type DeclCheck<D> = [ConnectorDeclProblems<D>] extends [never] ? unknown 
  * validates the declaration when it is compiled at registration, and the registry and manifest-scan tests check it.
  */
 export function defineConnectorDecl<const D extends ConnectorManifestDecl>(decl: D & DeclCheck<D>): D {
-  const seen = new WeakSet<object>();
-  for (const [k, v] of Object.entries(decl)) if (k !== 'settings') deepFreeze(v, seen);
-  Object.freeze(decl);
+  const seen = newWeakSet<object>();
+  for (const [k, v] of entries(decl)) if (k !== 'settings') deepFreeze(v, seen);
+  freeze(decl);
   return decl;
 }
 
 function deepFreeze(v: unknown, seen: WeakSet<object>): void {
   // A typed array cannot be frozen (TypeError); a declaration never holds one, but this must not throw.
-  if (v === null || typeof v !== 'object' || seen.has(v) || ArrayBuffer.isView(v)) return;
-  seen.add(v);
-  Object.freeze(v);
-  for (const x of Object.values(v)) deepFreeze(x, seen);
+  if (v === null || typeof v !== 'object' || weakSetHas(seen, v) || isView(v)) return;
+  weakSetAdd(seen, v);
+  freeze(v);
+  for (const x of values(v)) deepFreeze(x, seen);
+}
+
+/** The settings type a declaration's schema parses to. */
+export type SettingsOfDecl<D> = D extends { readonly settings: SettingsSchema<infer S> } ? S : never;
+/** The capability vocabulary of a declaration's category. */
+export type CapabilitiesOfDecl<D> = D extends { readonly category: infer C extends CategoryName } ? CapabilityFor<C> : never;
+/** The connector interface of a category module type (`ConnectorOf<typeof mailModule>`; the category registry of
+ *  D4c-mail-2 derives the per-id form from it). A connector names its interface directly from its category's dto. */
+export type ConnectorOf<M> = ConnectorOfModule<M>;
+/** The capability vocabulary of a category module type. */
+export type CapabilityOf<M> = CapabilityOfModule<M>;
+
+/**
+ * The full connector (C§3, contract amendment B1): the declaration written with defineConnectorDecl, kept BY IDENTITY,
+ * and the code half `{capabilities, create}`. Returns a frozen `{decl, capabilities, create}`; the registry test checks
+ * that `decl` is the very object CONNECTOR_DECLS holds for the id, so a connector cannot present another declaration.
+ * `impl` is read once, through its own data properties only (a getter or an inherited method is refused, and no code
+ * of `impl` runs here); the two functions are called later with the definition as `this`, so they must not use `this`.
+ * A declaration that is not frozen (not built by defineConnectorDecl) or a missing function → internal, at module load:
+ * the Worker then fails to load and the deploy is refused, never a half-defined connector.
+ */
+export function defineConnector<const D extends ConnectorManifestDecl, Conn>(
+  decl: D, impl: ConnectorImpl<Conn, CapabilitiesOfDecl<D>, SettingsOfDecl<D>>,
+): ConnectorManifest<D['category'], Conn, CapabilitiesOfDecl<D>, SettingsOfDecl<D>, D> {
+  if (typeof decl !== 'object' || decl === null || !isFrozen(decl)) throw new BridgeError('internal');
+  const capabilities = ownFunction(impl, 'capabilities') as ConnectorImpl<Conn, CapabilitiesOfDecl<D>, SettingsOfDecl<D>>['capabilities'];
+  const create = ownFunction(impl, 'create') as ConnectorImpl<Conn, CapabilitiesOfDecl<D>, SettingsOfDecl<D>>['create'];
+  return freeze({ decl, capabilities, create });
+}
+
+function ownFunction(o: unknown, key: string): unknown {
+  if (typeof o !== 'object' || o === null) throw new BridgeError('internal');
+  const d = ownDescriptor(o, key);
+  if (d === undefined || !hasOwn(d, 'value') || typeof d.value !== 'function') throw new BridgeError('internal');
+  return d.value;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The core limits connectors read (plan §1.4, §5(j)): a frozen copy, because core/limits' LIMITS object is not frozen
+// and a connector must not reach it. test/unit/gateway/constants-tied.test.ts ties every value to LIMITS.
+
+export const KIT_LIMITS = freeze({
+  /** Above this size a message is parsed partially (LIMITS.fullParseMaxBytes). */
+  fullParseMaxBytes: 4 * 1024 * 1024,
+  /** The partial fetch of a large message (LIMITS.partialFetchBytes). */
+  partialFetchBytes: 2 * 1024 * 1024,
+  /** The first bytes fetched for a snippet (LIMITS.snippetFetchBytes). */
+  snippetFetchBytes: 16_384,
+  /** One linked-mail JSON answer (LIMITS.linkedJsonMaxBytes). */
+  linkedJsonMaxBytes: 2 * 1024 * 1024,
+  /** One raw linked message, base64url inside JSON for Gmail (LIMITS.linkedRawMaxBytes). */
+  linkedRawMaxBytes: 6 * 1024 * 1024,
+  /** Folders whose counts are fetched one by one (LIMITS.linkedFolderCountsMax). */
+  linkedFolderCountsMax: 50,
+  /** The most messages one search returns (LIMITS.mailSearchMax). */
+  mailSearchMax: 50,
+} as const);
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Linked mail statuses (plan §2.8 "Status mapping parity"): an EXACT restatement of the token vault's statusError
+// (src/gateway/oauth/access.ts), which this deploy leaves unchanged; test/unit/gateway/constants-tied.test.ts proves the
+// two equal for every status and Retry-After value. The hints are a closed list (LINKED_HINTS): the error sanitizer of
+// the category deploys passes a connector's hint only if it is exactly one of them.
+
+/** The linked work-mail providers (src/core/config.ts LinkedProvider). */
+export type LinkedMailProvider = 'm365' | 'gmail';
+
+const LINKED_HINT_TABLE = freeze({
+  m365: freeze({
+    relink: "The owner must link the Microsoft 365 account again on the bridge's owner page (Linked work accounts).",
+    forbidden: "Microsoft 365 refused access. The work organization may have blocked this app or API access; the owner must check the app's permissions and link the account again.",
+    rejected: 'Microsoft 365 rejected the request (for example an id or search it cannot handle).',
+    unavailable: 'Microsoft 365 is temporarily unavailable; retry later.',
+  } as const),
+  gmail: freeze({
+    relink: "The owner must link the Gmail account again on the bridge's owner page (Linked work accounts).",
+    forbidden: "Gmail refused access. The work organization may have blocked this app or API access; the owner must check the app's permissions and link the account again.",
+    rejected: 'Gmail rejected the request (for example an id or search it cannot handle).',
+    unavailable: 'Gmail is temporarily unavailable; retry later.',
+  } as const),
+} as const);
+
+/** Every hint linkedStatusError can give, in a fixed order (m365 then gmail: relink, forbidden, rejected, unavailable). */
+export const LINKED_HINTS = freeze([
+  LINKED_HINT_TABLE.m365.relink, LINKED_HINT_TABLE.m365.forbidden, LINKED_HINT_TABLE.m365.rejected, LINKED_HINT_TABLE.m365.unavailable,
+  LINKED_HINT_TABLE.gmail.relink, LINKED_HINT_TABLE.gmail.forbidden, LINKED_HINT_TABLE.gmail.rejected, LINKED_HINT_TABLE.gmail.unavailable,
+] as const);
+export type LinkedHint = (typeof LINKED_HINTS)[number];
+
+/** True exactly when `s` is one of LINKED_HINTS (compared with ===; nothing of `s` runs). */
+export function isLinkedHint(s: unknown): s is LinkedHint {
+  if (typeof s !== 'string') return false;
+  for (let i = 0; i < LINKED_HINTS.length; i++) if (LINKED_HINTS[i] === s) return true;
+  return false;
+}
+
+const RETRY_AFTER_DELTA = /^\d{1,6}$/;
+
+/** The vault's Retry-After rule: 1..6 digits after trimming, clamped to 1..3600; anything else → no retryAfterSec. */
+function linkedRetryAfter(v: string | null | undefined): number | undefined {
+  if (typeof v !== 'string') return undefined;
+  const t = v.trim();
+  if (!regExpTest(RETRY_AFTER_DELTA, t)) return undefined;
+  return min(3600, max(1, parseIntRadix(t, 10)));
+}
+
+/**
+ * The non-2xx answer of a linked mail API as a BridgeError, exactly as the vault's statusError maps it: 401 →
+ * upstream_auth_failed{linked_auth, relink hint}; 403 → upstream_auth_failed{linked_forbidden}; 404/410 → not_found;
+ * 429 → rate_limited{<p>_throttled, retryAfterSec when the header is 1..6 digits}; 400 → unsupported{<p>_rejected};
+ * 413 → too_large; anything else (2xx included: call it for non-2xx only) → upstream_unavailable{<p>_status}.
+ * `retryAfter` is the response's retry-after header value (absent: undefined or null). Never echoes a value; an unknown
+ * provider (a connector bug) → internal.
+ */
+export function linkedStatusError(p: LinkedMailProvider, status: number, retryAfter?: string | null): BridgeError {
+  if (p !== 'm365' && p !== 'gmail') return new BridgeError('internal');
+  const hints = LINKED_HINT_TABLE[p];
+  const s = status;
+  if (s === 401) return new BridgeError('upstream_auth_failed', { reason: 'linked_auth', hint: hints.relink });
+  if (s === 403) return new BridgeError('upstream_auth_failed', { reason: 'linked_forbidden', hint: hints.forbidden });
+  if (s === 404 || s === 410) return new BridgeError('not_found');
+  if (s === 429) {
+    const r = linkedRetryAfter(retryAfter);
+    return new BridgeError('rate_limited', { reason: `${p}_throttled`, ...(r !== undefined ? { retryAfterSec: r } : {}) });
+  }
+  if (s === 400) return new BridgeError('unsupported', { reason: `${p}_rejected`, hint: hints.rejected });
+  if (s === 413) return new BridgeError('too_large');
+  return new BridgeError('upstream_unavailable', { reason: `${p}_status`, hint: hints.unavailable });
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -90,59 +230,79 @@ const malformed = (): BridgeError => new BridgeError('upstream_unavailable', { r
 export function json(res: HttpResponse): { readonly [k: string]: Json } {
   let v: unknown;
   try {
-    v = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(res.body));
+    v = jsonParse(utf8Decode(res.body, { fatal: true, ignoreBOM: false }));
   } catch {
     throw malformed();
   }
-  if (v === null || typeof v !== 'object' || Array.isArray(v)) throw malformed();
+  if (v === null || typeof v !== 'object' || isArray(v)) throw malformed();
   return v as { readonly [k: string]: Json };
 }
 
 const MAX_JSON_DEPTH = 64;
+/** The realm's own Array.prototype (an array literal's prototype is the intrinsic, whatever the global `Array` holds). */
+const ARRAY_PROTOTYPE: object = protoOf([]) as object;
 
 /**
- * True when `v` is plain JSON data: null, a boolean, a finite number, a string, an array without holes, or an object
- * whose prototype is Object.prototype or null, all the way down (at most 64 levels, no cycles, no toJSON-bearing
- * functions since functions are refused). undefined, functions, symbols, bigints, non-finite numbers, Map, Set, Date,
- * Uint8Array and class instances are not.
+ * True when `v` is plain JSON data: null, a boolean, a finite number, a string, an array (prototype exactly
+ * Array.prototype) whose own properties are exactly `length` and every index below it, or an object whose prototype is
+ * Object.prototype or null and which has no symbol key, all the way down (at most 64 levels, no cycles). Every own
+ * property (enumerable or not) must be a DATA property holding plain JSON, so no getter is ever run, and nothing
+ * JSON.stringify would call (a `toJSON` function, even non-enumerable) can be present. undefined, functions, symbols,
+ * bigints, non-finite numbers, Map, Set, Date, Uint8Array, boxed primitives and class instances are not plain.
+ * Decided with the captured built-ins only.
  */
 export function isPlainJson(v: unknown): v is Json {
-  return plain(v, 0, new Set<object>());
+  return plain(v, 0, []);
 }
 
-function plain(v: unknown, depth: number, ancestors: Set<object>): boolean {
+function plain(v: unknown, depth: number, ancestors: unknown[]): boolean {
   if (v === null || typeof v === 'boolean' || typeof v === 'string') return true;
-  if (typeof v === 'number') return Number.isFinite(v);
-  if (typeof v !== 'object' || depth >= MAX_JSON_DEPTH || ancestors.has(v)) return false;
-  ancestors.add(v);
-  let ok: boolean;
-  if (Array.isArray(v)) {
-    ok = true;
-    for (let i = 0; i < v.length && ok; i++) ok = Object.hasOwn(v, i) && plain(v.at(i), depth + 1, ancestors);
-  } else {
-    const proto: unknown = Object.getPrototypeOf(v);
-    ok = (proto === Object.prototype || proto === null) && Object.getOwnPropertySymbols(v).length === 0
-      && Object.values(v).every((x) => plain(x, depth + 1, ancestors));
+  if (typeof v === 'number') return isFiniteNumber(v);
+  if (typeof v !== 'object' || depth >= MAX_JSON_DEPTH) return false;
+  for (let i = 0; i < depth; i++) if (ancestors[i] === v) return false;
+  ancestors[depth] = v;
+  const names = ownNames(v);
+  if (ownSymbols(v).length !== 0) return false;
+  if (isArray(v)) {
+    if (protoOf(v) !== ARRAY_PROTOTYPE) return false;
+    const len = ownDescriptor(v, 'length')?.value;
+    if (typeof len !== 'number' || names.length !== len + 1) return false;
+    for (let i = 0; i < len; i++) if (!plainData(v, i, depth, ancestors)) return false;
+    return true;
   }
-  ancestors.delete(v);
-  return ok;
+  const proto = protoOf(v);
+  if (proto !== objectPrototype && proto !== null) return false;
+  for (let i = 0; i < names.length; i++) if (!plainData(v, names[i] as string, depth, ancestors)) return false;
+  return true;
+}
+
+/** Own data property `key` of `o` holding plain JSON (a missing index, an accessor or anything else → false). */
+function plainData(o: object, key: string | number, depth: number, ancestors: unknown[]): boolean {
+  const d = ownDescriptor(o, key);
+  return d !== undefined && hasOwn(d, 'value') && plain(d.value, depth + 1, ancestors);
 }
 
 /** JSON.stringify of plain data (isPlainJson); anything else is a connector bug → internal (the value is not echoed). */
 export function jsonBody(v: Json): string {
   if (!isPlainJson(v)) throw new BridgeError('internal');
-  return JSON.stringify(v);
+  return jsonStringify(v) as string;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
 // LocalIds (C§1 rules: printable ASCII without space, 1–1000 characters, deterministic, self-contained)
 
-export const LOCAL_ID_RE = /^[\x21-\x7e]{1,1000}$/;
+/** Private (plan §2.9): never exported, so no importer can alter it; tested through isLocalId with the captured exec. */
+const LOCAL_ID = /^[\x21-\x7e]{1,1000}$/;
 
-/** A provider value as a LocalId: LOCAL_ID_RE, else upstream_unavailable{malformed}. */
+/** True exactly for a valid LocalId: a string of 1 to 1000 printable ASCII characters without space. Never throws. */
+export function isLocalId(s: unknown): s is LocalId {
+  return typeof s === 'string' && regExpTest(LOCAL_ID, s);
+}
+
+/** A provider value as a LocalId: isLocalId, else upstream_unavailable{malformed}. */
 export function asLocal(s: string): LocalId {
-  if (typeof s !== 'string' || !LOCAL_ID_RE.test(s)) throw malformed();
-  return s as LocalId;
+  if (!isLocalId(s)) throw malformed();
+  return s;
 }
 
 /** encodeURIComponent of each part, joined by '/' (so a part may hold any text, '/' included). The result must be a
@@ -153,7 +313,7 @@ export function packLocal(...parts: readonly string[]): LocalId {
   for (const p of parts) {
     if (typeof p !== 'string') throw malformed();
     try {
-      enc.push(encodeURIComponent(p));
+      enc.push(percentEncode(p));
     } catch {
       throw malformed();
     }
@@ -164,18 +324,20 @@ export function packLocal(...parts: readonly string[]): LocalId {
 /** The inverse of packLocal: exactly `n` parts, each in the canonical encoding packLocal produces (so one item has one
  *  LocalId); null otherwise. Never throws. */
 export function unpackLocal(id: LocalId, n: number): string[] | null {
-  if (typeof id !== 'string' || !LOCAL_ID_RE.test(id) || !Number.isInteger(n) || n < 1) return null;
+  if (!isLocalId(id) || !isInteger(n) || n < 1) return null;
   const enc = id.split('/');
   if (enc.length !== n) return null;
   const out: string[] = [];
   for (const e of enc) {
-    let d: string;
+    const d = percentDecodeOrNull(e);
+    if (d === null) return null;
+    let again: string;
     try {
-      d = decodeURIComponent(e);
+      again = percentEncode(d);
     } catch {
       return null;
     }
-    if (encodeURIComponent(d) !== e) return null;
+    if (again !== e) return null;
     out.push(d);
   }
   return out;

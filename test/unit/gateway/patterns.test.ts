@@ -2,7 +2,8 @@
 // Every allowed construct (accepted, and matching exactly what `new RegExp('^(?:' + src + ')$')` matches), every
 // refused construct with its code, anchoring, a step-count bound for catastrophic shapes at the maximum path length,
 // and the host matcher against an adversarial corpus. Synthetic inputs only.
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
+import { realmIntact } from '../../../src/core/intrinsics';
 import {
   bindHostSet, compileHostDecl, compilePattern, type CompiledHost, type CompiledPattern, execPattern, HOST_PROBLEM_CODES,
   hostAcceptable, hostShapeOk, LABEL_ALPHABET, matchHost, MAX_EXTRA_HOSTS, MAX_PROGRAM, MAX_WEIGHT, PATH_ALPHABET, PATTERN_PROBLEM_CODES,
@@ -795,4 +796,113 @@ describe('IMAP and SMTP hosts bind as bare hostnames only (no URL form at bind t
       expect(JSON.stringify(bindMailHost(setting.host, { imapHost: v }, PUBLIC))).not.toContain('canary');
     }
   });
+});
+
+// =====================================================================================================================
+// D4c-mail-1 "realm" (plan §2.9 item 3): the dialect compiler, the VM and the intersection decide with the built-ins
+// captured at load (src/core/intrinsics.ts), never the live ones. Each case replaces a LIVE built-in synchronously, runs
+// the matcher where the replacement would change the answer had it been looked up, restores it in a `finally` before any
+// assertion, and checks a control showing the replacement was in effect. The file ends by asserting the realm is clean.
+
+const pristineDefine = Object.defineProperty;
+const pristineDescriptor = Object.getOwnPropertyDescriptor;
+const pristineDelete = Reflect.deleteProperty;
+function withLive<T>(holder: object, key: PropertyKey, value: unknown, during: () => T): T {
+  const saved = pristineDescriptor(holder, key);
+  if (saved !== undefined && saved.configurable !== true) throw new Error(`not replaceable: ${String(key)}`);
+  try {
+    pristineDefine(holder, key, saved !== undefined && 'value' in saved ? { ...saved, value }
+      : { value, writable: true, enumerable: saved?.enumerable ?? false, configurable: true });
+    return during();
+  } finally {
+    if (saved === undefined) pristineDelete(holder, key);
+    else pristineDefine(holder, key, saved);
+  }
+}
+const GLOBAL = globalThis as unknown as Record<string, unknown>;
+
+describe('the matcher uses the captured built-ins, not the live ones (realm hardening)', () => {
+  const SRC = '/a/(?<id>[a-z]{2,4})/(?:x|yy)+';
+  const p = compiled(SRC);
+
+  it('Set.prototype.has / add replaced: the VM and the intersection answer as before', () => {
+    const want = vm(p, '/a/abc/xyyx');
+    const r = withLive(Set.prototype, 'has', () => true, () => ({ control: new Set().has(1), run: vm(p, '/a/abc/xyyx'),
+      meet: patternsIntersect(p, compiled('/a/[a-z]+/x')), apart: patternsIntersect(p, compiled('/b/[a-z]+')) }));
+    expect(r.control).toBe(true);
+    expect(r.run).toEqual(want);
+    expect(want).toEqual({ id: 'abc' });
+    expect(r.meet).toBe(true);
+    expect(r.apart).toBe(false);
+    const a = withLive(Set.prototype, 'add', function (this: Set<unknown>) { return this; }, () => ({ run: vm(p, '/a/abc/xyyx'), meet: patternsIntersect(p, compiled('/a/[a-z]+/x')) }));
+    expect(a.run).toEqual(want);
+    expect(a.meet).toBe(true);
+  });
+
+  it('WeakMap.prototype.get replaced: a compiled pattern is still known to the VM', () => {
+    const r = withLive(WeakMap.prototype, 'get', () => undefined, () => ({ control: new WeakMap([[p, 1]]).get(p), run: vm(p, '/a/ab/x') }));
+    expect(r.control).toBeUndefined();
+    expect(r.run).toEqual({ id: 'ab' });
+  });
+
+  it('Map.prototype.get / set replaced: the intersection memo is unaffected', () => {
+    const r = withLive(Map.prototype, 'get', () => [], () => ({ control: new Map().get(1), meet: patternsIntersect(compiled('/a/(?:b|c)+'), compiled('/a/cb')) }));
+    expect(r.control).toEqual([]);
+    expect(r.meet).toBe(true);
+  });
+
+  it('Math.min / Math.floor replaced: counted repetitions and the intersection are unaffected', () => {
+    const q = compiled('/[a-z]{2,}/x');
+    const r = withLive(Math, 'min', () => 0, () => ({ control: Math.min(3, 4), one: vm(q, '/a/x'), many: vm(q, '/abcdef/x') }));
+    expect(r.control).toBe(0);
+    expect(r.one).toBeNull();
+    expect(r.many).toEqual({});
+    const f = withLive(Math, 'floor', () => 0, () => ({ control: Math.floor(7.5), meet: patternsIntersect(p, compiled('/a/zz/yy')) }));
+    expect(f.control).toBe(0);
+    expect(f.meet).toBe(true);
+  });
+
+  it('Int32Array, Array, Number, Boolean and String.fromCharCode replaced: compile and match are unaffected', () => {
+    const fake = function () { return { length: 0 }; };
+    const r = withLive(GLOBAL, 'Int32Array', fake, () => withLive(GLOBAL, 'Array', fake, () => withLive(GLOBAL, 'Number', () => 99,
+      () => withLive(GLOBAL, 'Boolean', () => true, () => withLive(String, 'fromCharCode', () => 'z', () => ({
+        control: [Number('2'), String.fromCharCode(0x61), Boolean(0)],
+        code: codeOf('/a{2,3}'), bounds: codeOf('/a{2049}'), counted: compiled('/[a-c]{2,3}'), unrooted: codeOf('/?a'),
+        cls: codeOf('/[\\d-]'), dot: compiled('/[\\.a]'), run: vm(p, '/a/abcd/yy'),
+      }))))));
+    expect(r.control).toEqual([99, 'z', true]);
+    expect(r.code).toBe('ok');
+    expect(r.bounds).toBe('quantifier_bounds');
+    expect(r.unrooted).toBe('path_not_rooted');
+    expect(r.cls).toBe('ok');
+    expect(vm(r.dot, '/.')).toEqual({});
+    expect(vm(r.dot, '/z')).toBeNull();
+    expect(r.run).toEqual({ id: 'abcd' });
+    expect(vm(r.counted, '/ab')).toEqual({});
+    expect(vm(r.counted, '/abcd')).toBeNull();
+  });
+
+  it('RegExp.prototype.exec replaced: capture names, quantifier bounds and host shapes are still parsed', () => {
+    const r = withLive(RegExp.prototype, 'exec', () => null, () => ({
+      control: /a/.test('a'), named: codeOf('/(?<id>a)'), badName: codeOf('/(?<1d>a)'), bounds: codeOf('/a{2,3}'),
+      shape: hostShapeOk('caldav.example.com'), badShape: hostShapeOk('CalDAV.example.com'),
+    }));
+    expect(r.control).toBe(false);
+    expect(r.named).toBe('ok');
+    expect(r.badName).toBe('capture_name_invalid');
+    expect(r.bounds).toBe('ok');
+    expect(r.shape).toBe(true);
+    expect(r.badShape).toBe(false);
+  });
+
+  it('Object.freeze replaced: compiled patterns and host results are still frozen', () => {
+    const r = withLive(Object, 'freeze', <T,>(x: T): T => x, () => ({ c: compilePattern('/a', 'path'), h: compileHostDecl({ fixed: 'caldav.example.com' }, PUBLIC) }));
+    expect(Object.isFrozen(r.c)).toBe(true);
+    expect(r.c.ok && Object.isFrozen(r.c.pattern)).toBe(true);
+    expect(Object.isFrozen(r.h)).toBe(true);
+  });
+});
+
+afterAll(() => {
+  expect(realmIntact()).toEqual({ intact: true });
 });

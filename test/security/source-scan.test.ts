@@ -2082,3 +2082,222 @@ describe('the gateway network rule itself (precision)', () => {
     expect(hits('await fetch(u);', 'src/gateway/oauth/vault.ts').length).toBeGreaterThan(0);
   });
 });
+
+// ---------------------------------------------------------------------------------------------
+// D4c-mail-1 "realm" (plan §2.9 item 3): LOAD ORDER and REACH. New rules; no rule above changed.
+//
+// LOAD ORDER. ES modules evaluate their imports in order, depth first. src/core/intrinsics.ts captures the built-ins the
+// gateway's security decisions use, so it must run before any other module, connector declarations included:
+//  - the entry module's FIRST statement is a value import of src/core/intrinsics (nothing, not even another import,
+//    comes before it; comments may);
+//  - src/core/intrinsics.ts has no import, re-export, dynamic import or require at all (type-only included), so nothing
+//    is evaluated before its body;
+//  - in the observe decorator (src/gateway/checked-egress.ts) the route checker and the host matcher are value-imported
+//    before the registry (which loads every connector declaration), and nothing imported ahead of them reaches the
+//    registry or a connector module through its own value imports.
+// REACH. Modules that must stay out of the live bundle in this deploy, or that only pinned files may use, are listed in
+// REACH_PINS with the files under src/ allowed to VALUE-import each (type-only imports are erased and allowed): the
+// connector handles and the inspectors (not live until the next deploy: nothing imports the handles, only the handles
+// import the inspectors), and the category kit (it re-exports the untrusted-text constructor: only the audit builder uses
+// it today). The next deploy adds its allowed importers to these lists, in its own reviewed commit. A test also checks the
+// live bundle directly: the value-import closure of the entry module holds neither the handles nor the inspectors.
+import { valueImportClosure } from './scan-lib';
+
+export const ENTRY_FILE = 'src/index.ts';
+export const INTRINSICS_FILE = 'src/core/intrinsics.ts';
+export const OBSERVE_DECORATOR_FILE = 'src/gateway/checked-egress.ts';
+/** What the observe decorator must value-import before REGISTRY_MODULE: the route checker and the host matcher. */
+export const CHECKER_MODULES: readonly string[] = ['src/gateway/routes.ts', 'src/gateway/hosts.ts'];
+export const REGISTRY_MODULE = 'src/gateway/registry.ts';
+/** Module (path without .ts) → the files under src/ that may value-import it. Why each: see the comment above. */
+export const REACH_PINS: Readonly<Record<string, readonly string[]>> = {
+  'src/gateway/handles': [],
+  'src/gateway/inspect': ['src/gateway/handles.ts'],
+  'src/gateway/category-kit': ['src/mcp/audit.ts'],
+};
+
+const valueTargets = (files: ReadonlyMap<string, string>, file: string, src: string): { target: string | null; spec: string | null; line: number; typeOnly: boolean }[] =>
+  moduleRefsOf(stripSource(src)).map((r) => ({ target: r.spec === null ? null : resolveModuleFile(files, file, r.spec), spec: r.spec, line: r.line, typeOnly: r.typeOnly }));
+
+/** Problems with the entry module: its first statement must be a value import of the intrinsics module. */
+export function entryOrderProblems(src: string, files: ReadonlyMap<string, string> = FILES, file = ENTRY_FILE): string[] {
+  const s = stripSource(src);
+  const first = /\S/.exec(s.code);
+  if (first === null || !/^import(?![\w$])/.test(s.code.slice(first.index))) return [`the first statement of ${file} is not an import`];
+  const refs = valueTargets(files, file, src);
+  const head = refs[0];
+  if (head === undefined || head.line !== lineOf(s.code, first.index)) return [`the first statement of ${file} is not an import`];
+  if (head.target !== INTRINSICS_FILE) return [`the first import of ${file} is ${head.spec ?? '<computed>'}, not the intrinsics module`];
+  if (head.typeOnly) return [`the first import of ${file} is type-only (the intrinsics module would not be evaluated)`];
+  return [];
+}
+
+/** Problems with the intrinsics module: any import or re-export, of any kind. */
+export function intrinsicsImportProblems(src: string): string[] {
+  return moduleRefsOf(stripSource(src)).map((r) => `${INTRINSICS_FILE}:${r.line} ${r.form}${r.typeOnly ? ' (type-only)' : ''} of ${r.spec ?? '<computed>'}: the intrinsics module imports nothing`);
+}
+
+/** Problems with the observe decorator's import order (see above). */
+export function checkerOrderProblems(files: ReadonlyMap<string, string> = FILES, file = OBSERVE_DECORATOR_FILE): string[] {
+  const src = files.get(file);
+  if (src === undefined) return [`${file} is missing`];
+  const refs = valueTargets(files, file, src).filter((r) => !r.typeOnly);
+  const at = (m: string): number => refs.findIndex((r) => r.target === m);
+  const out: string[] = [];
+  const reg = at(REGISTRY_MODULE);
+  if (reg < 0) out.push(`${file} no longer value-imports ${REGISTRY_MODULE} (update this rule)`);
+  for (const m of CHECKER_MODULES) {
+    const k = at(m);
+    if (k < 0) out.push(`${file} does not value-import ${m}`);
+    else if (reg >= 0 && k > reg) out.push(`${file} imports ${m} after ${REGISTRY_MODULE}`);
+  }
+  const lastChecker = Math.max(...CHECKER_MODULES.map(at));
+  for (const r of refs.slice(0, Math.max(0, lastChecker))) {
+    if (r.target === null || CHECKER_MODULES.includes(r.target)) continue;
+    const reach = [...valueImportClosure(files, r.target).modules.keys()].filter((m) => m === REGISTRY_MODULE || m.startsWith('src/connectors/'));
+    if (reach.length > 0) out.push(`${file}:${r.line} ${r.target} is imported before the checker and reaches ${reach.sort().join(', ')}`);
+  }
+  return out;
+}
+
+/** Value imports, from a file under src/, of a REACH_PINS module by a file that is not on its list. */
+export function scanReach(file: string, src: string, pins: Readonly<Record<string, readonly string[]>> = REACH_PINS, files: ReadonlyMap<string, string> = FILES): Violation[] {
+  if (!file.startsWith('src/')) return [];
+  const v: Violation[] = [];
+  for (const r of valueTargets(files, file, src)) {
+    if (r.typeOnly || r.spec === null) continue;
+    const mod = (r.target ?? `${resolveSpec(file, r.spec)}.ts`).replace(/\.ts$/, '').replace(/\/index$/, '');
+    const allowed = pins[mod];
+    if (allowed !== undefined && !allowed.includes(file)) v.push({ file, line: r.line, rule: `reach: value import of ${mod} outside its pinned importers` });
+  }
+  return v;
+}
+
+/** Problems with the pins themselves: every listed importer exists and really value-imports its module. */
+export function reachPinProblems(files: ReadonlyMap<string, string> = FILES, pins: Readonly<Record<string, readonly string[]>> = REACH_PINS): string[] {
+  const out: string[] = [];
+  for (const [mod, importers] of Object.entries(pins)) {
+    if (!files.has(`${mod}.ts`)) out.push(`${mod}: no such module`);
+    for (const f of importers) {
+      const src = files.get(f);
+      if (src === undefined) out.push(`${mod}: pinned importer ${f} does not exist`);
+      else if (!valueTargets(files, f, src).some((r) => !r.typeOnly && r.target === `${mod}.ts`)) out.push(`${mod}: pinned importer ${f} no longer imports it (remove it from the pin)`);
+    }
+  }
+  return out;
+}
+
+describe('load order: the intrinsics module is evaluated first, and the checker before the connector declarations', () => {
+  it('holds for the real tree', () => {
+    expect(entryOrderProblems(FILES.get(ENTRY_FILE)!)).toEqual([]);
+    expect(intrinsicsImportProblems(FILES.get(INTRINSICS_FILE)!)).toEqual([]);
+    expect(checkerOrderProblems()).toEqual([]);
+  });
+
+  it('is not vacuous: the modules exist, the registry really loads the connector declarations, and the checker imports come first', () => {
+    for (const f of [ENTRY_FILE, INTRINSICS_FILE, OBSERVE_DECORATOR_FILE, REGISTRY_MODULE, ...CHECKER_MODULES]) expect(FILES.has(f), f).toBe(true);
+    expect([...valueImportClosure(FILES, REGISTRY_MODULE).modules.keys()].filter((m) => m.startsWith('src/connectors/')).length).toBeGreaterThanOrEqual(8);
+    // The real entry module's first import is the side-effect import of the intrinsics module.
+    expect(moduleRefsOf(stripSource(FILES.get(ENTRY_FILE)!))[0]).toMatchObject({ spec: './core/intrinsics', form: 'side-effect', typeOnly: false });
+    // The intrinsics module is reached from the entry before anything else (the closure lists modules in import order).
+    expect([...valueImportClosure(FILES, ENTRY_FILE).modules.keys()].slice(0, 2)).toEqual([ENTRY_FILE, INTRINSICS_FILE]);
+  });
+
+  it('the entry rule flags the intrinsics import in second place (a scratch copy of the real entry module), another first statement, and a type-only import', () => {
+    const real = FILES.get(ENTRY_FILE)!;
+    const lines = real.split('\n');
+    const k = lines.findIndex((l) => l.startsWith("import './core/intrinsics';"));
+    const next = lines.findIndex((l, i) => i > k && l.startsWith('import '));
+    expect(k).toBeGreaterThanOrEqual(0);
+    expect(next).toBeGreaterThan(k);
+    const swapped = [...lines];
+    [swapped[k], swapped[next]] = [lines[next]!, lines[k]!];
+    expect(swapped.join('\n')).not.toBe(real);
+    expect(entryOrderProblems(swapped.join('\n'))).toEqual(['the first import of src/index.ts is ./app, not the intrinsics module']);
+    for (const [src, expected] of [
+      ["const early = 1;\nimport './core/intrinsics';", 'is not an import'], ["import { handleFetch } from './app';\nimport './core/intrinsics';", 'not the intrinsics module'],
+      ["import type { X } from './core/intrinsics';\nimport './app';", 'type-only'], ["export { x } from './app';\nimport './core/intrinsics';", 'is not an import'],
+      ["import './core/egress';\nimport './core/intrinsics';", 'not the intrinsics module'], ['', 'is not an import'],
+    ] as const) expect(entryOrderProblems(src).join(), src).toContain(expected);
+    for (const src of ["// a comment first\n/* and another */\nimport './core/intrinsics';\nimport './app';", "import { INTRINSICS } from './core/intrinsics';\nexport const x = INTRINSICS;", "import './core/intrinsics.ts';"]) {
+      expect(entryOrderProblems(src), src).toEqual([]);
+    }
+  });
+
+  it('the intrinsics rule flags every kind of import or re-export, and accepts comments and strings that look like one', () => {
+    for (const src of [
+      "import { x } from './a';", "import type { X } from './a';", "import './a';", "export * from './a';", "export { a } from './a';", "export type { A } from './a';",
+      "const m = await import('./a');", "const m = require('./a');", 'const m = await import(name);', "import{x}from'./a'",
+    ]) expect(intrinsicsImportProblems(src).length, src).toBe(1);
+    expect(intrinsicsImportProblems("// import { x } from './a';\nexport const s = \"import './a'\";\nexport const important = 1;")).toEqual([]);
+  });
+
+  it('the checker-order rule flags the registry first, a missing checker import, and an earlier import that reaches the registry', () => {
+    const real = FILES.get(OBSERVE_DECORATOR_FILE)!;
+    const regLine = "import { CONNECTOR_DECLS } from './registry';";
+    expect(real).toContain(regLine);
+    const firstImport = real.indexOf("import { HOST_PROBLEM_CODES");
+    expect(firstImport).toBeGreaterThan(0);
+    const registryFirst = real.slice(0, firstImport) + `${regLine}\n` + real.slice(firstImport).replace(`${regLine}\n`, '');
+    expect(checkerOrderProblems(new Map([...FILES, [OBSERVE_DECORATOR_FILE, registryFirst]]))).toEqual([
+      'src/gateway/checked-egress.ts imports src/gateway/routes.ts after src/gateway/registry.ts',
+      'src/gateway/checked-egress.ts imports src/gateway/hosts.ts after src/gateway/registry.ts',
+      expect.stringMatching(/^src\/gateway\/checked-egress\.ts:\d+ src\/gateway\/registry\.ts is imported before the checker and reaches src\/connectors\//),
+    ]);
+    const noHosts = real.replace(/import \{ HOST_PROBLEM_CODES, HOST_REFUSAL_RULES \} from '\.\/hosts';\n/, '');
+    expect(noHosts).not.toBe(real);
+    expect(checkerOrderProblems(new Map([...FILES, [OBSERVE_DECORATOR_FILE, noHosts]]))).toEqual(['src/gateway/checked-egress.ts does not value-import src/gateway/hosts.ts']);
+    const sneaky = real.slice(0, firstImport) + "import { x } from './sneaky';\n" + real.slice(firstImport);
+    expect(checkerOrderProblems(new Map([...FILES, [OBSERVE_DECORATOR_FILE, sneaky], ['src/gateway/sneaky.ts', "import { CONNECTOR_DECLS } from './registry';\nexport const x = CONNECTOR_DECLS;"]])))
+      .toEqual([expect.stringContaining('src/gateway/sneaky.ts is imported before the checker and reaches src/connectors/')]);
+    expect(checkerOrderProblems(new Map([...FILES, [OBSERVE_DECORATOR_FILE, real.replace(regLine, '')]]))).toEqual([expect.stringContaining('no longer value-imports src/gateway/registry.ts')]);
+    // A type-only import of the registry before the checker is erased and does not count.
+    expect(checkerOrderProblems(new Map([...FILES, [OBSERVE_DECORATOR_FILE, real.slice(0, firstImport) + "import type { X } from './registry';\n" + real.slice(firstImport)]]))).toEqual([]);
+  });
+});
+
+describe('reach: the handles and inspectors stay out of the live bundle, and the category kit has only its pinned importers', () => {
+  it('holds for every file in src/, and the pins are real', () => {
+    expect(runRule(FILES, (f, s) => scanReach(f, s))).toEqual([]);
+    expect(reachPinProblems()).toEqual([]);
+    expect(REACH_PINS).toEqual({ 'src/gateway/handles': [], 'src/gateway/inspect': ['src/gateway/handles.ts'], 'src/gateway/category-kit': ['src/mcp/audit.ts'] });
+  });
+
+  it('the live bundle (the value-import closure of the entry module) holds neither the handles nor the inspectors, and does hold the category kit through the audit builder', () => {
+    const live = valueImportClosure(FILES, ENTRY_FILE).modules;
+    expect(live.has('src/gateway/handles.ts')).toBe(false);
+    expect(live.has('src/gateway/inspect.ts')).toBe(false);
+    expect(live.get('src/gateway/category-kit.ts')).toBe('src/mcp/audit.ts');
+    expect(live.size).toBeGreaterThan(50);
+  });
+
+  it('flags a value import of a pinned module from any other file, in every form, and accepts type-only imports and listed importers', () => {
+    const files = new Map([...FILES]);
+    const hits = (file: string, src: string, pins?: Readonly<Record<string, readonly string[]>>): string[] => scanReach(file, src, pins, files).map((x) => x.rule);
+    for (const [file, src, mod] of [
+      ['src/mail/service.ts', "import { createConnectorHandles } from '../gateway/handles';", 'src/gateway/handles'],
+      ['src/services/registry.ts', "import { createConnectorHandles } from '../gateway/handles.ts';", 'src/gateway/handles'],
+      ['src/gateway/routes.ts', "import { INSPECTORS } from './inspect';", 'src/gateway/inspect'],
+      ['src/gateway/checked-egress.ts', "export { INSPECTORS } from './inspect';", 'src/gateway/inspect'],
+      ['src/gateway/inspect.ts', "import './handles';", 'src/gateway/handles'],
+      ['src/app.ts', "const h = await import('./gateway/handles');", 'src/gateway/handles'],
+      ['src/connectors/imap/index.ts', "import { untrusted } from '../../gateway/category-kit';", 'src/gateway/category-kit'],
+      ['src/mcp/server.ts', "import * as ck from '../gateway/category-kit';", 'src/gateway/category-kit'],
+      ['src/categories/mail/module.ts', "import { defineCategory } from '../../gateway/category-kit';", 'src/gateway/category-kit'],
+    ] as const) expect(hits(file, src), `${file}: ${src}`).toEqual([`reach: value import of ${mod} outside its pinned importers`]);
+    for (const [file, src] of [
+      ['src/mail/service.ts', "import type { ConnectorHandlesDeps } from '../gateway/handles';"], ['src/gateway/handles.ts', "import { INSPECTORS } from './inspect';"],
+      ['src/mcp/audit.ts', "import { accountArg } from '../gateway/category-kit';"], ['src/mail/x.ts', "// import { x } from '../gateway/handles';\nconst s = \"import '../gateway/handles'\";"],
+      ['src/gateway/x.ts', "import { handlesLike } from './handles-like';"], ['test/unit/x.test.ts', "import { createConnectorHandles } from '../../src/gateway/handles';"],
+    ] as const) expect(hits(file, src), `${file}: ${src}`).toEqual([]);
+    // The next deploy adds its importers through the pin: listed, the same import is accepted.
+    expect(hits('src/gateway/call-context.ts', "import { createConnectorHandles } from './handles';", { ...REACH_PINS, 'src/gateway/handles': ['src/gateway/call-context.ts'] })).toEqual([]);
+    expect(hits('src/gateway/call-context.ts', "import { createConnectorHandles } from './handles';")).toHaveLength(1);
+  });
+
+  it('the pin validator reports a missing module, a missing importer and an importer that no longer imports', () => {
+    expect(reachPinProblems(FILES, { 'src/gateway/nope': [] })).toEqual(['src/gateway/nope: no such module']);
+    expect(reachPinProblems(FILES, { 'src/gateway/inspect': ['src/gateway/gone.ts'] })).toEqual(['src/gateway/inspect: pinned importer src/gateway/gone.ts does not exist']);
+    expect(reachPinProblems(FILES, { 'src/gateway/category-kit': ['src/mcp/server.ts'] })).toEqual(['src/gateway/category-kit: pinned importer src/mcp/server.ts no longer imports it (remove it from the pin)']);
+  });
+});

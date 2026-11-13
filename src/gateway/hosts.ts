@@ -19,7 +19,20 @@
 // of at least two labels with no trailing dot, port, userinfo, brackets or IP literal in any spelling, and passes the
 // owner-host rule (`checkOwnerHost`, SEC-77). A label pattern matches exactly ONE label, never a dot, never the bare
 // suffix, and never a reserved-hyphen (`xn--`) label.
+//
+// CAPTURED BUILT-INS (D4c-mail-1 "realm", plan §2.9 item 3): as in routes.ts, every decision that relies on a built-in a
+// connector could reach by name, or that the intrinsics record holds, uses the function src/core/intrinsics.ts captured
+// at load: freezing, array and own-key tests, the pattern registry (WeakMap) and the VM's and intersection's own Sets and
+// Maps, regular-expression execution, number parsing, Math.floor / Math.min, String.fromCharCode. The VM's arrays are
+// array literals (never the `Array` or `Int32Array` globals). Left live, deliberately: String and Array prototype methods
+// on this module's own values (slice, split, includes, every, map, filter, sort, push, pop, iterators), which are not in
+// the record and which a connector cannot name (rule C4); the dialect tables built at module load; and checkOwnerHost /
+// checkOwnerUrl (src/config/load.ts, outside this module). Matching, the dialect and binding are unchanged.
 import { checkOwnerHost, checkOwnerUrl } from '../config/load';
+import {
+  floor, freeze, fromCharCode, hasOwnProperty, isArray, keys as objectKeys, mapGet, mapSet, min, newMap, newSet, newWeakMap, nullObject,
+  parseIntRadix, regExpExec, regExpTest, setAdd, setHas, weakMapGet, weakMapSet,
+} from '../core/intrinsics';
 import type { HostDecl } from './contract';
 
 // =====================================================================================================================
@@ -40,7 +53,7 @@ export const PATTERN_PROBLEM_CODES = [
 export type PatternProblemCode = (typeof PATTERN_PROBLEM_CODES)[number];
 
 /** Longest pattern source accepted, per dialect. */
-export const MAX_PATTERN_SOURCE: Readonly<Record<PatternDialect, number>> = Object.freeze({ path: 512, label: 128 });
+export const MAX_PATTERN_SOURCE: Readonly<Record<PatternDialect, number>> = freeze({ path: 512, label: 128 });
 /** Most VM instructions a compiled pattern may have. */
 export const MAX_PROGRAM = 1024;
 /**
@@ -87,7 +100,9 @@ class PatternError {
 }
 
 function emptySet(): boolean[] {
-  return new Array<boolean>(128).fill(false);
+  const s: boolean[] = [];
+  for (let i = 0; i < 128; i++) s[i] = false;
+  return s;
 }
 function singleton(c: string): CharSet {
   const s = emptySet();
@@ -151,7 +166,7 @@ class Parser {
     if (c === '{' || c === '}' || c === ']') throw new PatternError('syntax');
     if (c === '\\') return this.escape();
     this.pos++;
-    if (this.dialect === 'label' ? !LABEL_LITERALS.has(c) : !PATH_LITERALS.has(c)) throw new PatternError('char_not_allowed');
+    if (this.dialect === 'label' ? !setHas(LABEL_LITERALS, c) : !setHas(PATH_LITERALS, c)) throw new PatternError('char_not_allowed');
     return { t: 'set', set: singleton(c) };
   }
 
@@ -166,7 +181,7 @@ class Parser {
       if (e === '-') return { t: 'set', set: singleton('-') };
       throw new PatternError('escape_unsupported');
     }
-    if (PATH_ESCAPES.has(e)) return { t: 'set', set: singleton(e) };
+    if (setHas(PATH_ESCAPES, e)) return { t: 'set', set: singleton(e) };
     throw new PatternError('escape_unsupported');
   }
 
@@ -181,7 +196,7 @@ class Parser {
       const close = rest.indexOf('>');
       if (close < 0) throw new PatternError('group_syntax');
       name = rest.slice(3, close);
-      if (!CAPTURE_NAME_RE.test(name)) throw new PatternError('capture_name_invalid');
+      if (!regExpTest(CAPTURE_NAME_RE, name)) throw new PatternError('capture_name_invalid');
       this.pos += close + 1;
     } else if (rest.startsWith('(?')) {
       throw new PatternError('group_syntax');
@@ -205,7 +220,7 @@ class Parser {
     }
     if (this.peek() === ']') throw new PatternError('class_empty');
     const set = emptySet();
-    const literalOk = (c: string): boolean => (this.dialect === 'label' ? LABEL_LITERALS.has(c) : PATH_CLASS_LITERALS.has(c));
+    const literalOk = (c: string): boolean => (this.dialect === 'label' ? setHas(LABEL_LITERALS, c) : setHas(PATH_CLASS_LITERALS, c));
     for (;;) {
       const c = this.peek();
       if (c === undefined) throw new PatternError('syntax');
@@ -223,7 +238,7 @@ class Parser {
           if (this.peek() === '-' && this.src[this.pos + 1] !== ']') throw new PatternError('class_range');
           continue;
         }
-        lo = String.fromCharCode(members[0]!);
+        lo = fromCharCode(members[0]!);
       } else {
         if (!literalOk(c)) throw new PatternError('char_not_allowed');
         lo = c;
@@ -252,10 +267,11 @@ class Parser {
     else if (c === '*') { min = 0; max = Infinity; this.pos++; }
     else if (c === '+') { min = 1; max = Infinity; this.pos++; }
     else if (c === '{') {
-      const m = /^\{(\d{1,5})(?:(,)(\d{1,5})?)?\}/.exec(this.src.slice(this.pos));
+      const m = regExpExec(/^\{(\d{1,5})(?:(,)(\d{1,5})?)?\}/, this.src.slice(this.pos));
       if (m === null) throw new PatternError('syntax');
-      min = Number(m[1]);
-      max = m[2] === undefined ? min : m[3] === undefined ? Infinity : Number(m[3]);
+      // One to five ASCII digits each: parseInt in base 10 gives exactly what Number() gave.
+      min = parseIntRadix(m[1]!, 10);
+      max = m[2] === undefined ? min : m[3] === undefined ? Infinity : parseIntRadix(m[3], 10);
       const limit = atom.t === 'set' ? MAX_COUNT : MAX_QUANTIFIER;
       if (min > limit || (max !== Infinity && (max > limit || max < min)) || max === 0) throw new PatternError('quantifier_bounds');
       this.pos += m[0].length;
@@ -426,7 +442,7 @@ export interface CompiledPattern {
   readonly weight: number;
 }
 interface PatternInternals { readonly prog: readonly Inst[]; readonly names: readonly string[] }
-const PATTERNS = new WeakMap<CompiledPattern, PatternInternals>();
+const PATTERNS = newWeakMap<CompiledPattern, PatternInternals>();
 
 export type PatternCompileResult =
   | { readonly ok: true; readonly pattern: CompiledPattern }
@@ -443,7 +459,7 @@ export function compilePattern(src: unknown, dialect: PatternDialect): PatternCo
     // Rooted: the first atom is the literal '/' itself, never quantified ('/*a' or '/?a' would make it optional).
     const first = ast.t === 'seq' ? ast.items[0] : ast;
     const slash = '/'.charCodeAt(0);
-    if (dialect === 'path' && (first === undefined || first.t !== 'set' || first.set.filter(Boolean).length !== 1 || first.set[slash] !== true)) {
+    if (dialect === 'path' && (first === undefined || first.t !== 'set' || first.set.filter((b) => b).length !== 1 || first.set[slash] !== true)) {
       return fail('path_not_rooted');
     }
     const names = captureNames(ast, dialect);
@@ -451,16 +467,16 @@ export function compilePattern(src: unknown, dialect: PatternDialect): PatternCo
     const em = new Emitter(names);
     em.emit(ast);
     em.prog.push({ op: OP_MATCH, set: null, x: 0, y: 0, min: 0, max: 0 });
-    const prog = Object.freeze(em.prog.map((i) => Object.freeze({ ...i })));
-    const pattern: CompiledPattern = Object.freeze({ dialect, captures: Object.freeze([...names]), weight: em.weight + 1 });
-    PATTERNS.set(pattern, Object.freeze({ prog, names: pattern.captures }));
-    return Object.freeze({ ok: true, pattern });
+    const prog = freeze(em.prog.map((i) => freeze({ ...i })));
+    const pattern: CompiledPattern = freeze({ dialect, captures: freeze([...names]), weight: em.weight + 1 });
+    weakMapSet(PATTERNS, pattern, freeze({ prog, names: pattern.captures }));
+    return freeze({ ok: true, pattern });
   } catch (e) {
     return fail(e instanceof PatternError ? e.code : 'syntax');
   }
 }
 function fail(code: PatternProblemCode): PatternCompileResult {
-  return Object.freeze({ ok: false, code });
+  return freeze({ ok: false, code });
 }
 
 /** The outcome of one VM run: the raw (undecoded) captures on a match, else null; and the steps taken. */
@@ -475,12 +491,14 @@ export interface PatternRun {
  * + 1) × 4 × weight steps. An input with a character outside ASCII never matches a class or literal. Never throws.
  */
 export function execPattern(p: CompiledPattern, input: string): PatternRun {
-  const internals = PATTERNS.get(p);
+  const internals = weakMapGet(PATTERNS, p);
   if (internals === undefined || typeof input !== 'string') return { captures: null, steps: 0 };
   const { prog, names } = internals;
   const nslots = names.length * 2;
-  const mark = new Int32Array(prog.length);
-  let repSeen = new Set<number>();
+  // The generation mark per instruction (was an Int32Array: zero-filled, small integers, so a plain array is the same).
+  const mark: number[] = [];
+  for (let k = 0; k < prog.length; k++) mark[k] = 0;
+  let repSeen = newSet<number>();
   let steps = 0;
   let gen = 0;
   type Thread = { pc: number; cnt: number; caps: readonly number[] };
@@ -492,8 +510,8 @@ export function execPattern(p: CompiledPattern, input: string): PatternRun {
       const inst = prog[pc]!;
       if (inst.op === OP_REP) {
         const key = pc * COUNT_SPAN + cnt;
-        if (repSeen.has(key)) continue;
-        repSeen.add(key);
+        if (setHas(repSeen, key)) continue;
+        setAdd(repSeen, key);
         // Greedy: consuming another character has priority over leaving (pushed last, so popped after this subtree).
         if (cnt < inst.max) list.push({ pc, cnt, caps });
         if (cnt >= inst.min) stack.push({ pc: pc + 1, cnt: 0, caps });
@@ -517,18 +535,20 @@ export function execPattern(p: CompiledPattern, input: string): PatternRun {
   };
   gen = 1;
   let clist: Thread[] = [];
-  add(clist, 0, 0, new Array<number>(nslots).fill(-1), 0);
+  const caps0: number[] = [];
+  for (let k = 0; k < nslots; k++) caps0[k] = -1;
+  add(clist, 0, 0, caps0, 0);
   for (let i = 0; i < input.length && clist.length > 0; i++) {
     const ch = input.charCodeAt(i);
     gen++;
-    repSeen = new Set<number>();
+    repSeen = newSet<number>();
     const nlist: Thread[] = [];
     for (const t of clist) {
       steps++;
       const inst = prog[t.pc]!;
       if (ch >= 128 || inst.set === null || inst.set[ch] !== true) continue;
       if (inst.op === OP_CHAR) add(nlist, t.pc + 1, 0, t.caps, i + 1);
-      else if (inst.op === OP_REP) add(nlist, t.pc, inst.max === Infinity ? Math.min(t.cnt + 1, inst.min) : t.cnt + 1, t.caps, i + 1);
+      else if (inst.op === OP_REP) add(nlist, t.pc, inst.max === Infinity ? min(t.cnt + 1, inst.min) : t.cnt + 1, t.caps, i + 1);
     }
     clist = nlist;
     if (clist.length === 0) return { captures: null, steps };
@@ -536,13 +556,13 @@ export function execPattern(p: CompiledPattern, input: string): PatternRun {
   for (const t of clist) {
     steps++;
     if (prog[t.pc]!.op === OP_MATCH) {
-      const out: Record<string, string> = Object.create(null) as Record<string, string>;
+      const out: Record<string, string> = nullObject<Record<string, string>>();
       names.forEach((n, k) => {
         const a = t.caps[2 * k]!;
         const b = t.caps[2 * k + 1]!;
         out[n] = a >= 0 && b >= a ? input.slice(a, b) : '';
       });
-      return { captures: Object.freeze(out), steps };
+      return { captures: freeze(out), steps };
     }
   }
   return { captures: null, steps };
@@ -560,26 +580,31 @@ export function patternMatches(p: CompiledPattern, input: string): boolean {
  * would have to be visited (callers treat null as "they may overlap", failing closed).
  */
 export function patternsIntersect(a: CompiledPattern, b: CompiledPattern, alphabet: string = PATH_ALPHABET, budget = 200_000): boolean | null {
-  const ia = PATTERNS.get(a);
-  const ib = PATTERNS.get(b);
+  const ia = weakMapGet(PATTERNS, a);
+  const ib = weakMapGet(PATTERNS, b);
   if (ia === undefined || ib === undefined) return null;
-  const codes = [...new Set([...alphabet].map((c) => c.charCodeAt(0)).filter((c) => c < 128))];
+  // The distinct ASCII codes of the alphabet, in first-occurrence order.
+  const codes: number[] = [];
+  for (const c of alphabet) {
+    const k = c.charCodeAt(0);
+    if (k < 128 && !codes.includes(k)) codes.push(k);
+  }
   // A state is (instruction, count) encoded as pc * COUNT_SPAN + count. Over-approximation: a counted repetition's upper
   // bound is ignored and its count saturates at its lower bound, so the result may be "true" where the bounds would
   // keep the languages apart (failing closed), never "false" where they meet.
   const closureOf = (prog: readonly Inst[]): ((state: number) => readonly number[]) => {
-    const memo = new Map<number, readonly number[]>();
+    const memo = newMap<number, readonly number[]>();
     return (start: number) => {
-      const hit = memo.get(start);
+      const hit = mapGet(memo, start);
       if (hit !== undefined) return hit;
       const out: number[] = [];
-      const seen = new Set<number>();
+      const seen = newSet<number>();
       const stack = [start];
       while (stack.length > 0) {
         const s = stack.pop()!;
-        if (seen.has(s)) continue;
-        seen.add(s);
-        const pc = Math.floor(s / COUNT_SPAN);
+        if (setHas(seen, s)) continue;
+        setAdd(seen, s);
+        const pc = floor(s / COUNT_SPAN);
         const inst = prog[pc]!;
         if (inst.op === OP_JMP) stack.push(inst.x * COUNT_SPAN);
         else if (inst.op === OP_SPLIT) stack.push(inst.y * COUNT_SPAN, inst.x * COUNT_SPAN);
@@ -589,36 +614,37 @@ export function patternsIntersect(a: CompiledPattern, b: CompiledPattern, alphab
           if (s % COUNT_SPAN >= inst.min) stack.push((pc + 1) * COUNT_SPAN);
         } else out.push(s);
       }
-      memo.set(start, out);
+      mapSet(memo, start, out);
       return out;
     };
   };
   const after = (prog: readonly Inst[], s: number): number => {
-    const pc = Math.floor(s / COUNT_SPAN);
+    const pc = floor(s / COUNT_SPAN);
     const inst = prog[pc]!;
-    return inst.op === OP_REP ? pc * COUNT_SPAN + Math.min(s % COUNT_SPAN + 1, inst.min) : (pc + 1) * COUNT_SPAN;
+    return inst.op === OP_REP ? pc * COUNT_SPAN + min(s % COUNT_SPAN + 1, inst.min) : (pc + 1) * COUNT_SPAN;
   };
   const ca = closureOf(ia.prog);
   const cb = closureOf(ib.prog);
-  const seen = new Set<number>();
+  const seen = newSet<number>();
   const width = ib.prog.length * COUNT_SPAN;
   const queue: number[] = [];
   let head = 0;
   const enqueue = (sa: number, sb: number): void => {
     const key = sa * width + sb;
-    if (!seen.has(key)) {
-      seen.add(key);
+    if (!setHas(seen, key)) {
+      setAdd(seen, key);
       queue.push(key);
     }
   };
   for (const sa of ca(0)) for (const sb of cb(0)) enqueue(sa, sb);
   while (head < queue.length) {
-    if (seen.size > budget) return null;
+    // Every key seen is queued exactly once, so queue.length is the size of `seen` (no live Set size getter).
+    if (queue.length > budget) return null;
     const key = queue[head++]!;
-    const sa = Math.floor(key / width);
+    const sa = floor(key / width);
     const sb = key % width;
-    const xa = ia.prog[Math.floor(sa / COUNT_SPAN)]!;
-    const xb = ib.prog[Math.floor(sb / COUNT_SPAN)]!;
+    const xa = ia.prog[floor(sa / COUNT_SPAN)]!;
+    const xb = ib.prog[floor(sb / COUNT_SPAN)]!;
     if (xa.op === OP_MATCH && xb.op === OP_MATCH) return true;
     if (xa.set === null || xb.set === null) continue;
     let common = false;
@@ -663,9 +689,9 @@ const LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
  * labels, each 1 to 63 characters with no leading or trailing hyphen (so no empty label and no trailing dot).
  */
 export function hostShapeOk(host: unknown): host is string {
-  if (typeof host !== 'string' || !HOST_CHARS_RE.test(host)) return false;
+  if (typeof host !== 'string' || !regExpTest(HOST_CHARS_RE, host)) return false;
   const labels = host.split('.');
-  return labels.length >= 2 && labels.every((l) => LABEL_RE.test(l));
+  return labels.length >= 2 && labels.every((l) => regExpTest(LABEL_RE, l));
 }
 
 /** The shape above plus the owner-host rule (SEC-77): no IP literal in any spelling, not forbidden, URL-parser stable. */
@@ -691,13 +717,13 @@ export type HostDeclResult =
  * dialect (one label: no dot, escaped or not; no negated class; no top-level alternation; cannot match empty).
  */
 export function compileHostDecl(h: HostDecl | unknown, publicHostname: string): HostDeclResult {
-  if (h === null || typeof h !== 'object' || Array.isArray(h)) return hostFail('host_decl_invalid');
-  const keys = Object.keys(h).filter((k) => (h as Record<string, unknown>)[k] !== undefined).sort().join(',');
+  if (h === null || typeof h !== 'object' || isArray(h)) return hostFail('host_decl_invalid');
+  const keys = objectKeys(h).filter((k) => (h as Record<string, unknown>)[k] !== undefined).sort().join(',');
   const r = h as Record<string, unknown>;
   if (keys === 'fixed') {
     const c = hostAcceptable(r.fixed, publicHostname);
     if (c !== null) return hostFail(c === 'host_forbidden' ? 'host_fixed_forbidden' : 'host_fixed_invalid');
-    return Object.freeze({ ok: true, host: Object.freeze({ kind: 'fixed', host: r.fixed as string }) });
+    return freeze({ ok: true, host: freeze({ kind: 'fixed', host: r.fixed as string }) });
   }
   if (keys === 'labels,suffix') {
     if (typeof r.suffix !== 'string') return hostFail('host_suffix_invalid');
@@ -705,17 +731,17 @@ export function compileHostDecl(h: HostDecl | unknown, publicHostname: string): 
     const c = hostAcceptable(r.suffix, publicHostname);
     if (c !== null) return hostFail(c === 'host_forbidden' ? 'host_suffix_forbidden' : 'host_suffix_invalid');
     const p = compilePattern(r.labels, 'label');
-    if (!p.ok) return Object.freeze({ ok: false, code: 'host_label_pattern_invalid', pattern: p.code });
-    return Object.freeze({ ok: true, host: Object.freeze({ kind: 'pattern', label: p.pattern, suffix: r.suffix }) });
+    if (!p.ok) return freeze({ ok: false, code: 'host_label_pattern_invalid', pattern: p.code });
+    return freeze({ ok: true, host: freeze({ kind: 'pattern', label: p.pattern, suffix: r.suffix }) });
   }
   if (keys === 'setting') {
-    if (typeof r.setting !== 'string' || !SETTING_NAME_RE.test(r.setting)) return hostFail('host_setting_name_invalid');
-    return Object.freeze({ ok: true, host: Object.freeze({ kind: 'setting', setting: r.setting }) });
+    if (typeof r.setting !== 'string' || !regExpTest(SETTING_NAME_RE, r.setting)) return hostFail('host_setting_name_invalid');
+    return freeze({ ok: true, host: freeze({ kind: 'setting', setting: r.setting }) });
   }
   return hostFail('host_decl_invalid');
 }
 function hostFail(code: HostProblemCode): HostDeclResult {
-  return Object.freeze({ ok: false, code });
+  return freeze({ ok: false, code });
 }
 
 /** A per-binding host set: exact names (fixed, from settings, extras) and label patterns under literal suffixes. */
@@ -731,7 +757,7 @@ export interface HostSet {
 
 function ownSetting(settings: unknown, name: string): unknown {
   if (settings === null || typeof settings !== 'object') return undefined;
-  return Object.prototype.hasOwnProperty.call(settings, name) ? (settings as Record<string, unknown>)[name] : undefined;
+  return hasOwnProperty(settings, name) ? (settings as Record<string, unknown>)[name] : undefined;
 }
 
 /** Longest URL a host setting may hold (the config model's `root` limit). */
@@ -751,7 +777,7 @@ const PRINTABLE_ASCII_RE = /^[\x21-\x7e]+$/;
 function settingHost(v: unknown, publicHostname: string, form: 'bare' | 'bare_or_url'): { ok: true; host: string } | { ok: false; code: HostProblemCode } {
   let host: unknown = v;
   if (form === 'bare_or_url' && typeof v === 'string' && v.startsWith('https://')) {
-    if (v.length > MAX_SETTING_URL || !PRINTABLE_ASCII_RE.test(v)) return { ok: false, code: 'host_setting_invalid' };
+    if (v.length > MAX_SETTING_URL || !regExpTest(PRINTABLE_ASCII_RE, v)) return { ok: false, code: 'host_setting_invalid' };
     const u = checkOwnerUrl(v, publicHostname);
     if (u !== null) return { ok: false, code: u === 'host_forbidden' ? 'host_setting_forbidden' : 'host_setting_invalid' };
     host = v.slice('https://'.length).split('/', 1)[0];
@@ -781,7 +807,7 @@ export type MailHostResult = { readonly ok: true; readonly host: string } | { re
  */
 export function bindMailHost(h: CompiledHost, settings: unknown, publicHostname: string): MailHostResult {
   const r = resolveExact(h, settings, publicHostname, 'bare');
-  return r.ok ? Object.freeze({ ok: true, host: r.host }) : Object.freeze({ ok: false, code: r.code });
+  return r.ok ? freeze({ ok: true, host: r.host }) : freeze({ ok: false, code: r.code });
 }
 
 export type HostSetResult = { readonly ok: true; readonly set: HostSet } | { readonly ok: false; readonly code: HostProblemCode };
@@ -795,34 +821,34 @@ export type HostSetResult = { readonly ok: true; readonly set: HostSet } | { rea
 export function bindHostSet(entry: CompiledHost, also: readonly CompiledHost[], extrasSetting: string | null, settings: unknown,
   publicHostname: string): HostSetResult {
   const e = resolveExact(entry, settings, publicHostname);
-  if (!e.ok) return Object.freeze({ ok: false, code: e.code });
-  const exact = new Set<string>([e.host]);
+  if (!e.ok) return freeze({ ok: false, code: e.code });
+  const exact = setAdd(newSet<string>(), e.host);
   const patterns: { label: CompiledPattern; suffix: string }[] = [];
   for (const h of also) {
     if (h.kind === 'pattern') {
-      patterns.push(Object.freeze({ label: h.label, suffix: h.suffix }));
+      patterns.push(freeze({ label: h.label, suffix: h.suffix }));
       continue;
     }
     const r = resolveExact(h, settings, publicHostname);
-    if (!r.ok) return Object.freeze({ ok: false, code: r.code });
-    exact.add(r.host);
+    if (!r.ok) return freeze({ ok: false, code: r.code });
+    setAdd(exact, r.host);
   }
   if (extrasSetting !== null) {
     const v = ownSetting(settings, extrasSetting);
     if (v !== undefined) {
-      if (!Array.isArray(v)) return Object.freeze({ ok: false, code: 'host_extras_invalid' });
-      if (v.length > MAX_EXTRA_HOSTS) return Object.freeze({ ok: false, code: 'host_extras_too_many' });
+      if (!isArray(v)) return freeze({ ok: false, code: 'host_extras_invalid' });
+      if (v.length > MAX_EXTRA_HOSTS) return freeze({ ok: false, code: 'host_extras_too_many' });
       for (const x of v as unknown[]) {
         const c = hostAcceptable(x, publicHostname);
-        if (c !== null) return Object.freeze({ ok: false, code: c === 'host_forbidden' ? 'host_setting_forbidden' : 'host_extras_invalid' });
-        exact.add(x as string);
+        if (c !== null) return freeze({ ok: false, code: c === 'host_forbidden' ? 'host_setting_forbidden' : 'host_extras_invalid' });
+        setAdd(exact, x as string);
       }
     }
   }
-  const set: HostSet = Object.freeze({
-    entry: e.host, exact: Object.freeze([...exact].sort()), patterns: Object.freeze(patterns), publicHostname,
+  const set: HostSet = freeze({
+    entry: e.host, exact: freeze([...exact].sort()), patterns: freeze(patterns), publicHostname,
   });
-  return Object.freeze({ ok: true, set });
+  return freeze({ ok: true, set });
 }
 
 /**
@@ -839,7 +865,7 @@ export function matchHost(set: HostSet, host: unknown): HostRefusalRule | null {
   for (const p of set.patterns) {
     if (h.length <= p.suffix.length + 1 || !h.endsWith(`.${p.suffix}`)) continue;
     const label = h.slice(0, h.length - p.suffix.length - 1);
-    if (label.includes('.') || !LABEL_RE.test(label) || label.slice(2, 4) === '--') continue;
+    if (label.includes('.') || !regExpTest(LABEL_RE, label) || label.slice(2, 4) === '--') continue;
     if (patternMatches(p.label, label)) return null;
   }
   return 'host_not_declared';

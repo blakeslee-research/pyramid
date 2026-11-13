@@ -3,7 +3,7 @@ import PostalMime from 'postal-mime';
 import { describe, expect, it } from 'vitest';
 import { BridgeError } from '../../../src/core/errors';
 import {
-  bareAddresses, encodeWords, formatAddressHeader, formatDate, formatHeader, MESSAGE_ID_RE, needsEncoding, newMessageId,
+  bareAddresses, encodeWords, formatAddressHeader, formatDate, formatHeader, isMessageId, needsEncoding, newMessageId,
   safeDisplayName, sanitizeHeaderValue, validMessageId, validMessageIdList, type HeaderName,
 } from '../../../src/mail/mime/headers';
 
@@ -38,7 +38,7 @@ describe('Message-ID validation', () => {
     ]) {
       expect(validMessageId(bad)).toBeNull();
     }
-    expect(MESSAGE_ID_RE.test(`<${'a'.repeat(250)}@${'b'.repeat(250)}>`)).toBe(true);
+    expect(isMessageId(`<${'a'.repeat(250)}@${'b'.repeat(250)}>`)).toBe(true);
   });
 
   it('keeps only valid References tokens, de-duplicated, the last 20', () => {
@@ -56,7 +56,7 @@ describe('Message-ID validation', () => {
   it('generates <uuid@domain> ids and refuses a bad domain', () => {
     const id = newMessageId('icloud.com', '0E6C4B1A-0000-4000-8000-000000000001');
     expect(id).toBe('<0E6C4B1A-0000-4000-8000-000000000001@icloud.com>');
-    expect(MESSAGE_ID_RE.test(newMessageId('icloud.com'))).toBe(true);
+    expect(isMessageId(newMessageId('icloud.com'))).toBe(true);
     expect(() => newMessageId('icloud.com>\r\nBcc: x')).toThrow(BridgeError);
   });
 });

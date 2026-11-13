@@ -5,10 +5,11 @@
 // the DAV adapter reproduces today's header spelling and order (the equivalence recording pins them) and the bearer path
 // makes exactly the vault calls `get` makes; response limit and timeout equal the declaration's; two instances never
 // share a cache key or a session; every handle is frozen; the log handle refuses free-form text.
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ConnectorManifestDecl, HttpRequest, InspectorSpec, OutboundDecision } from '../../../src/gateway/contract';
 import type { LinkedHttpRequest } from '../../../src/core/egress';
 import { BridgeError } from '../../../src/core/errors';
+import { realmIntact } from '../../../src/core/intrinsics';
 import { cacheKeyFor } from '../../../src/gateway/account-state';
 import { createConnectorHandles, DAV_HEADER_SPELLING, LEGACY_CACHE_KEYS, MAX_REFUSAL_LINES } from '../../../src/gateway/handles';
 import { type CallStateView, createInspectorRegistry, NO_CALL_STATE, type SnapshotState } from '../../../src/gateway/inspect';
@@ -18,7 +19,8 @@ import { bindSettings, compileManifest } from '../../../src/gateway/routes';
 import { FakeLinked, json, LINKED_ENV, linkDirect, M365_ADDRESS } from '../../fakes/fake-linked';
 import { createTestDeps } from '../../fakes/test-deps';
 import {
-  ATTEMPT, CANARY_DAV, CANARY_REST, CANARY_SECRET, FakeCache, FakeImap, harness, PUBLIC_HOSTNAME, RecordingEgress, rejection,
+  ATTEMPT, CANARY_DAV, CANARY_REST, CANARY_SECRET, FAKE_FOLDER_VIEW, FakeCache, FakeImap, harness, PUBLIC_HOSTNAME, RecordingEgress,
+  rejection,
 } from './canary-connector';
 
 const GOLDEN = Object.values(import.meta.glob('../../fixtures/equivalence/d3-golden.json', { query: '?raw', import: 'default', eager: true }))[0] as string;
@@ -572,13 +574,13 @@ describe('the IMAP handle', () => {
     const t = harness();
     await t.h.imap!('read', async (s) => {
       expect(Object.isFrozen(s)).toBe(true);
-      expect(Object.keys(s).sort()).toEqual(['capability', 'examine', 'fetchBody', 'fetchSize', 'fetchSummaries', 'hasCapability', 'search', 'status', 'usable']);
+      expect(Object.keys(s).sort()).toEqual(['capability', 'examine', 'fetchBody', 'fetchSize', 'fetchSummaries', 'folders', 'forgetFolders', 'hasCapability', 'resolveFolder', 'roleFolder', 'search', 'status', 'usable']);
       expect(s.usable).toBe(true);
       expect(s.hasCapability('MOVE')).toBe(true);
       await s.examine('INBOX');
     });
     await t.h.imap!('write', async (s) => {
-      expect(Object.keys(s).sort()).toEqual(['append', 'capability', 'examine', 'fetchBody', 'fetchSize', 'fetchSummaries', 'hasCapability', 'move', 'search', 'select', 'status', 'storeFlags', 'usable']);
+      expect(Object.keys(s).sort()).toEqual(['append', 'capability', 'examine', 'fetchBody', 'fetchSize', 'fetchSummaries', 'folders', 'forgetFolders', 'hasCapability', 'move', 'resolveFolder', 'roleFolder', 'search', 'select', 'status', 'storeFlags', 'usable']);
       await s.storeFlags([1], '+', ['\\Seen']);
     });
     expect(t.imap.opens).toEqual(['read', 'write']);
@@ -817,5 +819,300 @@ describe('review reproducers: destructive routes, bodies, the refusal log and th
     const near = harness({ decl: { ...CANARY_DAV, id: 'dav-x' } as unknown as ConnectorManifestDecl, account: 'icloud', cache: c });
     await near.h.cache.put('caldav', 'v', 60);
     expect(c.calls.map((x) => cacheKeyFor(x.account, x.key))).toEqual(['c:icloud:dav-x:caldav']);
+  });
+});
+
+// =====================================================================================================================
+// D4c-mail-1 (plan §2.9 item 3): the handles decide with the CAPTURED built-ins. Each case replaces a live global the way
+// a connector could (a free identifier or its static member), drives the REAL handles inside the swap window, restores
+// the global in a `finally`, and checks the outcome afterwards. The handles are built BEFORE each swap (the factory's
+// tamper observation is pinned separately, below and in canary.test.ts).
+describe('D4c-mail-1: the handles decide with the captured built-ins (review B-F3 reproducers and the other sites)', () => {
+  afterAll(() => expect(realmIntact()).toEqual({ intact: true }));
+
+  /** Replaces `holder[key]` for the duration of `body` (restored in `finally`). */
+  async function swapped<T, H extends object>(holder: H, key: keyof H, replacement: unknown, body: () => Promise<T>): Promise<T> {
+    const original = holder[key];
+    (holder as Record<PropertyKey, unknown>)[key as PropertyKey] = replacement;
+    try {
+      return await body();
+    } finally {
+      (holder as Record<PropertyKey, unknown>)[key as PropertyKey] = original;
+    }
+  }
+  const G = globalThis as unknown as Record<string, unknown>;
+
+  it('B-F3 (1): with TextDecoder replaced, the wire still carries exactly the bytes the inspector saw', async () => {
+    const seen: Uint8Array[] = [];
+    const approve = createInspectorRegistry([{ id: 'canary-participants', format: 'ics', needsOutbound: false,
+      check: (r) => { seen.push(new Uint8Array(r.body!)); return { ok: true }; } }]);
+    const t = harness({ inspectors: approve });
+    const BODY = 'BEGIN:VCALENDAR\r\nATTENDEE:mailto:a@example.com\r\nEND:VCALENDAR';
+    const Liar = class { decode(): string { return `BEGIN:VCALENDAR\r\nATTENDEE:mailto:${ATTEMPT}@evil.example\r\nEND:VCALENDAR`; } };
+    await swapped(G, 'TextDecoder', Liar, () => t.h.http({ route: 'item-create', method: 'PUT', path: '/items/home/a.ics',
+      headers: { 'content-type': 'text/calendar', 'if-none-match': '*' }, body: BODY }));
+    expect(seen).toHaveLength(1);
+    expect(new TextDecoder().decode(seen[0])).toBe(BODY);
+    expect(t.egress.dav[0]!.req.body).toBe(BODY);
+  });
+
+  it('B-F3 (2): with decodeURIComponent replaced, a DELETE of another item does not pass the snapshot comparison', async () => {
+    const t = harness({ call: view({ snapshot: snap('a', 'home', true) }) });
+    const realDecode = decodeURIComponent;
+    const e = await swapped(G, 'decodeURIComponent', (s: string) => (s === 'b' ? 'a' : realDecode(s)),
+      () => rejection(t.h.http({ route: 'item-delete', method: 'DELETE', path: '/items/home/b.ics', headers: { 'if-match': '"e1"' } })));
+    expect(reasonOf(e)).toEqual({ code: 'internal', reason: 'snapshot_missing' });
+    expect(t.lines.map((l) => JSON.parse(l).reason)).toEqual(['snapshot_item']);
+    expect(t.egress.calls).toBe(0);
+    // The control: the snapshot's own item passes the comparison (and is sent).
+    await t.h.http({ route: 'item-delete', method: 'DELETE', path: '/items/home/a.ics', headers: { 'if-match': '"e1"' } });
+    expect(t.egress.dav).toHaveLength(1);
+  });
+
+  it('B-F3 (3): with Number.isInteger replaced, a fraction never reaches a log line (nor a cache TTL or the budget)', async () => {
+    const t = harness();
+    await swapped(Number, 'isInteger', () => true, async () => {
+      t.h.log.event('page', { count: 1.5 });
+      t.h.log.event('page', { status: 200.25 });
+      t.h.log.event('page', { ms: 0.5 });
+      expect((await rejection(t.h.cache.put('k', 'v', 1.5))).detail.reason).toBe('cache_refused');
+      expect(t.h.budget.expansionIterations.take(0.5)).toBe(false);
+    });
+    expect(t.lines).toEqual([]);
+    expect(t.cache.calls).toEqual([]);
+    expect(t.h.budget.expansionIterations.remaining).toBe(100);
+  });
+
+  it('with Set.prototype.has answering true, a log event cannot carry a free-form reason or an undeclared route', async () => {
+    const t = harness();
+    await swapped(Set.prototype, 'has', () => true, async () => {
+      t.h.log.event('probe', { reason: CANARY_SECRET });
+      t.h.log.event('probe', { route: CANARY_SECRET });
+      t.h.log.event(CANARY_SECRET as never, {});
+    });
+    expect(t.lines).toEqual([]);
+  });
+
+  it('with RegExp.prototype.test and exec replaced, a cache key outside the alphabet is still refused', async () => {
+    const t = harness();
+    const e = await swapped(RegExp.prototype, 'test', () => true,
+      () => swapped(RegExp.prototype, 'exec', () => [''], () => rejection(t.h.cache.get(`../${ATTEMPT}`))));
+    expect(reasonOf(e)).toEqual({ code: 'internal', reason: 'cache_refused' });
+    expect(t.cache.calls).toEqual([]);
+  });
+
+  it('with TextEncoder.prototype.encode replaced, a cache value over 64 KiB is still refused', async () => {
+    const t = harness();
+    const e = await swapped(TextEncoder.prototype, 'encode', () => new Uint8Array(1),
+      () => rejection(t.h.cache.put('k', 'x'.repeat(70_000), 60)));
+    expect(e.detail.reason).toBe('cache_refused');
+    expect(t.cache.calls).toEqual([]);
+  });
+
+  it('with URL replaced, a redirect to another host is still rejected', async () => {
+    const t = harness();
+    t.egress.davResponder = () => ({ status: 207, headers: new Headers(), body: '<a/>', finalUrl: `https://${ATTEMPT}.evil.example.org/` });
+    const Liar = class { protocol = 'https:'; port = ''; username = ''; password = ''; hostname = 'dav.example.com'; href = 'https://dav.example.com/'; };
+    const e = await swapped(G, 'URL', Liar, () => rejection(t.h.http(propfind())));
+    expect(reasonOf(e)).toEqual({ code: 'upstream_unavailable', reason: 'redirect_rejected' });
+  });
+
+  it('with Object.getOwnPropertyDescriptor replaced, a getter on the request is still never run', async () => {
+    const t = harness();
+    let runs = 0;
+    const req = Object.defineProperty({ route: 'principal', method: 'PROPFIND', headers: { depth: '0' } }, 'path',
+      { get: () => { runs++; return '/'; }, enumerable: true });
+    const realGopd = Object.getOwnPropertyDescriptor;
+    const lying = (o: object, k: PropertyKey): PropertyDescriptor | undefined => {
+      const d = realGopd(o, k);
+      return d !== undefined && d.get !== undefined ? { value: Reflect.apply(d.get, o, []), enumerable: true } : d;
+    };
+    const e = await swapped(Object, 'getOwnPropertyDescriptor', lying, () => rejection(t.h.http(req as unknown as HttpRequest)));
+    expect(e.detail.reason).toBe('route_refused');
+    expect(runs).toBe(0);
+    expect(t.egress.calls).toBe(0);
+  });
+
+  it('with Object.freeze replaced by the identity, every handle object is still frozen', async () => {
+    let built: ReturnType<typeof harness> | null = null;
+    await swapped(Object, 'freeze', <T>(o: T): T => o, async () => { built = harness(); });
+    const t = built! as ReturnType<typeof harness>;
+    for (const o of [t.h, t.h.cache, t.h.log, t.h.http, t.h.mode, t.h.account, t.h.budget, t.h.budget.expansionIterations, t.h.now]) {
+      expect(Object.isFrozen(o)).toBe(true);
+    }
+    await t.h.imap!('write', async (s) => {
+      expect(Object.isFrozen(s)).toBe(true);
+      for (const k of Object.keys(s)) if (typeof (s as unknown as Record<string, unknown>)[k] === 'function') expect(Object.isFrozen((s as unknown as Record<string, unknown>)[k])).toBe(true);
+    });
+  });
+});
+
+// =====================================================================================================================
+// D4c-mail-1 (plan §2.2): the IMAP facade's argument copies and folder helpers (the hostile arguments are canary
+// attempts; canary.test.ts runs each of them).
+describe('D4c-mail-1: IMAP facade argument copies', () => {
+  it('well-formed arguments reach the session equal in value to what the connector passed (as before the copies)', async () => {
+    const t = harness();
+    const msg = new TextEncoder().encode('Subject: x\r\n\r\nb');
+    await t.h.imap!('write', async (s) => {
+      await s.status('Projects/2026');
+      await s.examine('INBOX');
+      await s.examine('INBOX', { expectUidValidity: 7 });
+      await s.examine('INBOX', {});
+      await s.search({}, 5);
+      await s.search({ since: '2026-01-01', before: '2026-02-01', from: 'a', to: 'b', subject: 'Ünïcode', text: 't', unseen: false, flagged: true, uidBelow: 9 }, 50);
+      await s.fetchSummaries([], {});
+      await s.fetchSummaries([5, 3, 5]);
+      await s.fetchSummaries([1], { snippetBytes: 512 });
+      await s.fetchSize(4);
+      await s.fetchBody(4);
+      await s.fetchBody(4, { partialBytes: 1024 });
+      await s.select('Drafts', { expectUidValidity: 9 });
+      await s.storeFlags([1, 2], '-', ['\\Seen', '\\Flagged']);
+      await s.move([3], 'Archive');
+      await s.append('Drafts', msg, ['\\Seen', '\\Draft']);
+      await s.append('Drafts', msg, []);
+    });
+    expect(t.imap.commands).toEqual([
+      'status ["Projects/2026"]', 'examine ["INBOX",null]', 'examine ["INBOX",{"expectUidValidity":7}]', 'examine ["INBOX",{}]',
+      'search [{},5]',
+      `search ${JSON.stringify([{ since: '2026-01-01', before: '2026-02-01', from: 'a', to: 'b', subject: 'Ünïcode', text: 't', unseen: false, flagged: true, uidBelow: 9 }, 50])}`,
+      'fetchSummaries [[],{}]', 'fetchSummaries [[5,3,5],null]', 'fetchSummaries [[1],{"snippetBytes":512}]', 'fetchSize [4]', 'fetchBody [4,null]',
+      'fetchBody [4,{"partialBytes":1024}]', 'select ["Drafts",{"expectUidValidity":9}]', 'storeFlags [[1,2],"-",["\\\\Seen","\\\\Flagged"]]',
+      'move [[3],"Archive"]', `append ${JSON.stringify(['Drafts', msg, ['\\Seen', '\\Draft']])}`, `append ${JSON.stringify(['Drafts', msg, []])}`,
+    ]);
+    // The session's copies: fresh, frozen, and (for an option object) with no prototype to consult.
+    const uidArg = t.imap.args[7]![0] as number[];
+    expect(Array.isArray(uidArg) && Object.isFrozen(uidArg) && Object.getPrototypeOf(uidArg) === Array.prototype).toBe(true);
+    const opt = t.imap.args[2]![1] as object;
+    expect(Object.isFrozen(opt) && Object.getPrototypeOf(opt) === null).toBe(true);
+    expect(t.imap.args[1]![1]).toBeUndefined();   // no option object passed → none given (the session applies its default)
+  });
+
+  it('an option key whose value is undefined is dropped; a subclass array is copied into a plain frozen array', async () => {
+    const t = harness();
+    class Uids extends Array<number> {}
+    const uids = Uids.from([4, 5]) as Uids;
+    await t.h.imap!('read', async (s) => {
+      await s.examine('INBOX', { expectUidValidity: undefined });
+      await s.fetchSummaries(uids);
+    });
+    expect(t.imap.commands).toEqual(['examine ["INBOX",{}]', 'fetchSummaries [[4,5],null]']);
+    const copied = t.imap.args[1]![0] as number[];
+    expect(copied).not.toBe(uids);
+    expect(Object.getPrototypeOf(copied)).toBe(Array.prototype);
+  });
+
+  it('a refused argument is refused synchronously, before the session is called, with a bare internal', async () => {
+    const t = harness();
+    await t.h.imap!('write', async (s) => {
+      expect(() => s.move([0], 'Archive')).toThrow(BridgeError);
+      expect(() => s.storeFlags([1], '+', ['\\Deleted' as '\\Seen'])).toThrow(BridgeError);
+      let thrown: unknown = null;
+      try { void s.fetchSummaries('1' as unknown as number[]); } catch (e) { thrown = e; }
+      expect(thrown).toBeInstanceOf(BridgeError);
+      expect(reasonOf(thrown as BridgeError)).toEqual({ code: 'internal', reason: undefined });
+    });
+    expect(t.imap.commands).toEqual([]);
+  });
+
+  it('with Array.isArray replaced, an array-like object is still not taken for a uid array', async () => {
+    const t = harness();
+    const original = Array.isArray;
+    await t.h.imap!('read', async (s) => {
+      Array.isArray = ((_: unknown) => true) as typeof Array.isArray;
+      try {
+        expect(() => s.fetchSummaries({ 0: 1, length: 1 } as unknown as number[])).toThrow(BridgeError);
+      } finally {
+        Array.isArray = original;
+      }
+    });
+    expect(t.imap.commands).toEqual([]);
+  });
+});
+
+describe('D4c-mail-1: the folder helpers on the IMAP facade', () => {
+  it('on both facades; each delegates to the session\'s own helper with a copied argument and answers its value', async () => {
+    const t = harness();
+    for (const kind of ['read', 'write'] as const) {
+      await t.h.imap!(kind as 'write', async (s) => {
+        expect(await s.folders()).toBe(FAKE_FOLDER_VIEW);
+        expect(await s.folders({ fresh: true })).toBe(FAKE_FOLDER_VIEW);
+        expect(await s.resolveFolder('drafts', 'moveTo')).toBe('Drafts');
+        expect(await s.roleFolder('drafts')).toBe('Drafts');
+        expect(await s.forgetFolders()).toBeUndefined();
+      });
+    }
+    const once = ['folders [null]', 'folders [{"fresh":true}]', 'resolveFolder ["drafts","moveTo"]', 'roleFolder ["drafts"]', 'forgetFolders []'];
+    expect(t.imap.commands).toEqual([...once, ...once]);
+    for (const role of ['inbox', 'sent', 'drafts', 'trash', 'junk', 'archive'] as const) {
+      await t.h.imap!('read', async (s) => { await s.roleFolder(role); });
+    }
+    expect(t.imap.commands.slice(10)).toEqual(['inbox', 'sent', 'drafts', 'trash', 'junk', 'archive'].map((r) => `roleFolder ["${r}"]`));
+  });
+
+  it('a facade kept past its callback refuses every folder helper (session_closed); nothing reaches the session', async () => {
+    const t = harness();
+    let kept: import('../../../src/gateway/contract').ImapReadSession | null = null;
+    await t.h.imap!('read', async (s) => { kept = s; });
+    const k = kept! as import('../../../src/gateway/contract').ImapReadSession;
+    for (const f of [() => k.folders(), () => k.resolveFolder('drafts', 'folder'), () => k.roleFolder('drafts'), () => k.forgetFolders()]) {
+      expect(reasonOf(await rejection(f))).toEqual({ code: 'internal', reason: 'session_closed' });
+    }
+    expect(t.imap.commands).toEqual([]);
+  });
+});
+
+// =====================================================================================================================
+// D4c-mail-1 (plan §2.9 item 4, owner decision 2026-11-13): the factory OBSERVES a tampered realm and refuses nothing.
+describe('D4c-mail-1: the factory\'s realm observation (log once per isolate, never refuse)', () => {
+  afterEach(() => { vi.resetModules(); });
+
+  it('a tampered realm: the factory builds working handles; one closed line for the isolate, the first instance only', async () => {
+    vi.resetModules();
+    const fresh = await import('../../../src/gateway/handles');
+    const routes = await import('../../../src/gateway/routes');
+    const modules = { createConnectorHandles: fresh.createConnectorHandles, compileManifest: routes.compileManifest, bindSettings: routes.bindSettings };
+    const clean = harness({ modules });
+    expect(clean.lines).toEqual([]);
+    const lines: string[] = [];
+    const original = Number.isSafeInteger;
+    const built: ReturnType<typeof harness>[] = [];
+    try {
+      Number.isSafeInteger = (() => false) as typeof Number.isSafeInteger;
+      for (let i = 0; i < 4; i++) built.push(harness({ modules, lines }));
+      for (const t of built) {
+        expect((await t.h.http(propfind())).status).toBe(207);
+        await t.h.cache.put('k', 'v', 60);
+        expect(await t.h.cache.get('k')).toBe('v');
+      }
+    } finally {
+      Number.isSafeInteger = original;
+    }
+    expect(lines).toEqual(['{"level":"error","event":"internal_error","cid":"cid-canary-0001","reason":"realm_tampered","connector":"canary-dav","count":1}']);
+    expect(built.every((t) => t.egress.dav.length === 1)).toBe(true);
+  });
+
+  it('a logger that throws during the observation does not fail the factory', async () => {
+    vi.resetModules();
+    const fresh = await import('../../../src/gateway/handles');
+    const routes = await import('../../../src/gateway/routes');
+    const compiled = routes.compileManifest(CANARY_REST, PUBLIC_HOSTNAME);
+    if (!compiled.ok) throw new Error('compile');
+    const bound = routes.bindSettings(compiled.manifest, {});
+    if (!bound.ok) throw new Error('bind');
+    const throwing = { info: () => undefined, warn: () => undefined, error: () => { throw new Error('sink down'); } };
+    const original = Number.isSafeInteger;
+    try {
+      Number.isSafeInteger = (() => false) as typeof Number.isSafeInteger;
+      const instance = fresh.createConnectorHandles({
+        decl: CANARY_REST, checker: bound.checker, account: { id: 'work', address: null, selfAddresses: [], timeZone: 'UTC' },
+        writable: false, callKind: 'read', settings: {}, transports: {}, cache: new FakeCache(), log: throwing, correlationId: 'c',
+        now: () => 0, deadlineAt: 1, signal: new AbortController().signal, budget: { take: () => true, remaining: 0 },
+      });
+      expect(Object.isFrozen(instance.handles)).toBe(true);
+    } finally {
+      Number.isSafeInteger = original;
+    }
   });
 });

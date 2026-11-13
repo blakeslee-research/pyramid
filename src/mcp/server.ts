@@ -12,6 +12,7 @@ import type { Family } from '../core/config';
 import type { AppDeps, RequestScope } from '../core/context';
 import { BridgeError, toToolError } from '../core/errors';
 import { withIdempotency } from '../core/idempotency';
+import type { AccountId } from '../gateway/contract';
 import type { Services } from '../services/registry';
 import { auditRecord } from './audit';
 import { renderError, renderSuccess } from './render';
@@ -85,10 +86,16 @@ function errName(e: unknown): string {
   return e instanceof Error ? e.constructor.name : typeof e;
 }
 
-async function writeAudit(t: ToolDeps, tool: string, input: unknown, outcome: { result?: unknown; error?: unknown }): Promise<void> {
+/**
+ * Records one write-tool call. `account` (SEC-96) is passed through to auditRecord: omitted, null or `icloud` (every
+ * caller today) stores exactly the row stored before; another account id stores it with the row. An invalid id is
+ * refused there and lands in the catch below (logged, never stored).
+ */
+async function writeAudit(t: ToolDeps, tool: string, input: unknown, outcome: { result?: unknown; error?: unknown },
+  account?: AccountId | null): Promise<void> {
   const cid = t.scope.correlationId;
   try {
-    await t.deps.state.recordAudit(auditRecord(tool, input, outcome, cid));
+    await t.deps.state.recordAudit(auditRecord(tool, input, outcome, cid, account));
   } catch (e) {
     // A failure to record never changes the tool result (§6.13).
     t.deps.log.warn('audit', { cid, tool, errName: errName(e) });

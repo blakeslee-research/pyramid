@@ -9,10 +9,15 @@ import type { ImapReadSession, ImapWriteSession } from '../../../src/gateway/con
 import { imapHandle, withImapSession, type ImapSession } from '../../../src/gateway/sessions/imap';
 import { icloudSessionAccount } from '../../../src/gateway/accounts';
 import { IMAP_DEFAULTS, ImapClient } from '../../../src/protocols/imap/client';
+import type { ImapOpener } from '../../../src/gateway/handles';
 import { ScriptedTransport } from '../../fakes/scripted-transport';
-import { caught, harness, imapLogin, logout, move, MOVE_CAPS, open, PW, search } from '../mail/helpers';
+import { ICLOUD_LIST } from '../../fixtures/mail/imap/icloud';
+import { caught, harness, imapLogin, list, logout, move, MOVE_CAPS, open, PW, search, UV } from '../mail/helpers';
+import { harness as connectorHarness } from './canary-connector';
 
-const READ_METHODS = ['capability', 'examine', 'fetchBody', 'fetchSize', 'fetchSummaries', 'hasCapability', 'search', 'status', 'usable'];
+// D4c-mail-1 (plan §2.2): the four folder helpers are on the typed handle too (the session's own closures).
+const FOLDER_HELPERS = ['folders', 'forgetFolders', 'resolveFolder', 'roleFolder'];
+const READ_METHODS = ['capability', 'examine', 'fetchBody', 'fetchSize', 'fetchSummaries', ...FOLDER_HELPERS, 'hasCapability', 'search', 'status', 'usable'].sort();
 const WRITE_ONLY = ['append', 'move', 'select', 'storeFlags'];
 const NEVER = ['client', 'login', 'logout', 'close', 'list', 'exec', 'command', 'raw', 'greeting', 'authenticate', 'capabilities', 'selected', 'kind'];
 const SESSION_KEYS = ['folders', 'forgetFolders', 'imap', 'resolveFolder', 'roleFolder'];
@@ -79,7 +84,9 @@ describe('shape', () => {
 
   it('imapHandle refuses an unknown kind', () => {
     const c = new ImapClient(new ScriptedTransport([]), { ...IMAP_DEFAULTS, kind: 'read' });
-    expect(() => imapHandle(c, 'admin' as 'read', { closed: false })).toThrow(BridgeError);
+    const none = async (): Promise<never> => { throw new Error('unused'); };
+    const helpers = { folders: none, resolveFolder: none, roleFolder: none, forgetFolders: none };
+    expect(() => imapHandle(c, 'admin' as 'read', { closed: false }, helpers)).toThrow(BridgeError);
   });
 });
 
@@ -192,5 +199,81 @@ describe('the mailbox record a handle returns cannot be mutated to enable a writ
       expect(h.connector.transports[0]!.written()).not.toMatch(/STORE/);
     });
     h.connector.assertDone();
+  });
+});
+
+// =====================================================================================================================
+// D4c-mail-1 (plan §2.2): the folder helpers on the typed handle are the session's own closures (one view memo, one
+// folder-cache read per session, no extra LIST), and a connector facade over the REAL handle copies its arguments.
+describe('D4c-mail-1: the folder helpers on the typed handle', () => {
+  it('share the session\'s view memo: one cache read, the same frozen view, the same answers', async () => {
+    const h = await harness([[...imapLogin(), ...logout('a2')]]);
+    await withImapSession(h.deps, h.sctx, icloudSessionAccount(h.deps), 'read', async (s) => {
+      const fromHandle = await s.imap.folders();
+      expect(await s.folders()).toBe(fromHandle);
+      expect(await s.imap.roleFolder('drafts')).toBe(await s.roleFolder('drafts'));
+      expect(await s.imap.resolveFolder('Archive', 'folder')).toBe('Archive');
+      expect(await s.imap.resolveFolder('trash', 'folder')).toBe(await s.resolveFolder('trash', 'folder'));
+      expect(Object.isFrozen(fromHandle) && Object.isFrozen(fromHandle.entries) && Object.isFrozen(fromHandle.roles)).toBe(true);
+    });
+    h.connector.assertDone();   // no LIST was sent
+    expect(h.state.calls.filter((c) => c.method === 'cacheGet').map((c) => c.args)).toEqual([['mail:folders']]);
+  });
+
+  it('forgetFolders through the handle drops the shared memo and the cache: the next folders() reads it, then lists', async () => {
+    const h = await harness([[...imapLogin(), ...list('a2', ICLOUD_LIST), ...logout('a3')]]);
+    await withImapSession(h.deps, h.sctx, icloudSessionAccount(h.deps), 'write', async (s) => {
+      const first = await s.folders();
+      expect(first.fromCache).toBe(true);
+      await s.imap.forgetFolders();
+      const second = await s.imap.folders();
+      expect(second).not.toBe(first);
+      expect(second.fromCache).toBe(false);
+      expect(await s.folders()).toBe(second);
+    });
+    h.connector.assertDone();
+    expect(h.state.calls.map((c) => c.method).filter((m) => m.startsWith('cache'))).toEqual(['cacheGet', 'cacheDelete', 'cacheGet', 'cachePut']);
+  });
+
+  it('a fresh LIST through the handle is the session\'s (one LIST, one cache write), and the listed view is deep-frozen', async () => {
+    const h = await harness([[...imapLogin(), ...list('a2', ICLOUD_LIST), ...logout('a3')]], { cachedFolders: false });
+    await withImapSession(h.deps, h.sctx, icloudSessionAccount(h.deps), 'read', async (s) => {
+      const v = await s.imap.folders();
+      expect(v.fromCache).toBe(false);
+      expect(await s.folders()).toBe(v);
+      for (const e of v.entries) expect(Object.isFrozen(e) && Object.isFrozen(e.flags)).toBe(true);
+    });
+    h.connector.assertDone();
+    expect(h.state.calls.map((c) => c.method).filter((m) => m.startsWith('cache'))).toEqual(['cacheGet', 'cachePut']);
+  });
+
+  it('after the callback returned, every folder helper on the handle throws session_closed; no storage call is made', async () => {
+    const { h, s } = await capture('read');
+    const before = h.state.calls.length;
+    for (const p of [s.imap.folders(), s.imap.resolveFolder('inbox', 'folder'), s.imap.roleFolder('drafts'), s.imap.forgetFolders()]) {
+      expect(await caught(p)).toMatchObject({ code: 'internal', detail: { reason: 'session_closed' } });
+    }
+    expect(h.state.calls.length).toBe(before);
+  });
+});
+
+describe('D4c-mail-1: a connector facade over the REAL handle copies its arguments (what reaches the wire)', () => {
+  it('a uid array and an option object mutated after the call started: the wire carries the values at the call', async () => {
+    const h = await harness([[...imapLogin(MOVE_CAPS), ...open('a2', 'SELECT', 'INBOX', UV), ...move('a3', [5, 7], 'Archive', { uv: 99, dest: [100, 101] }), ...logout('a4')]]);
+    const opener: ImapOpener = (kind, work) => withImapSession(h.deps, h.sctx, icloudSessionAccount(h.deps), kind, (s) => work(s.imap));
+    const t = connectorHarness({ imapOpener: opener });
+    const r = await t.h.imap!('write', async (s) => {
+      const o = { expectUidValidity: UV };
+      const sel = s.select('INBOX', o);
+      o.expectUidValidity = 1;
+      await sel;
+      const uids = [5, 7];
+      const moving = s.move(uids, 'Archive');
+      uids[0] = 1;
+      uids.push(2, 3);
+      return moving;
+    });
+    h.connector.assertDone();   // the script pins `a2 SELECT INBOX` and `a3 UID MOVE 5,7 Archive` exactly
+    expect(r).toEqual({ method: 'move', uidValidity: 99, newUids: [[5, 100], [7, 101]] });
   });
 });

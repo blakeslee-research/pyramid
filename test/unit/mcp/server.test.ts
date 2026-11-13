@@ -251,3 +251,31 @@ describe('service groups are independent (one failing constructor hides only its
     __setServicesFactoryForTest(null);
   });
 });
+
+describe('the audit write without an account (SEC-96 plumbing: every write today is icloud\'s)', () => {
+  it('stores exactly what it stored before: the storage call gets the five pre-SEC-96 fields and no `account` key', async () => {
+    const h = harness();
+    errorOf(await callTool(h, 'mail_update', { ids: [] }));
+    const ok = await callTool(h, 'mail_send', { to: ['friend@example.org'], subject: 's', body: 'b' });
+    expect(ok.isError).not.toBe(true);
+    const cid = h.scope.correlationId;
+    const want = [
+      { cid, tool: 'mail_update', outcome: 'invalid_input', targets: [], decision: null },
+      { cid, tool: 'mail_send', outcome: 'ok', targets: ['<22222222-3333-4444-5555-666666666666@icloud.com>'], decision: 'send' },
+    ];
+    const passed = h.state.calls.filter((c) => c.method === 'recordAudit').map((c) => c.args);
+    expect(passed.map((a) => a.length)).toEqual([1, 1]);
+    const rows = passed.map((a) => a[0] as Record<string, unknown>);
+    expect(rows).toStrictEqual(want);
+    for (const r of rows) {
+      expect(Reflect.ownKeys(r)).toEqual(['cid', 'tool', 'outcome', 'targets', 'decision']);
+      expect(Object.hasOwn(r, 'account')).toBe(false);
+    }
+    expect(JSON.stringify(rows[1])).toBe(`{"cid":${JSON.stringify(cid)},"tool":"mail_send","outcome":"ok",`
+      + '"targets":["<22222222-3333-4444-5555-666666666666@icloud.com>"],"decision":"send"}');
+    // And the stored rows are today's: no account.
+    expect(h.state.audit.map((a) => Reflect.ownKeys(a))).toEqual([
+      ['at', 'cid', 'tool', 'outcome', 'targets', 'decision'], ['at', 'cid', 'tool', 'outcome', 'targets', 'decision'],
+    ]);
+  });
+});

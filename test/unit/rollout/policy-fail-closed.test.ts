@@ -1,7 +1,10 @@
 // Writes and sends fail CLOSED without a policy (GATEWAY-DESIGN §8, P2): when the gateway model throws or is invalid,
 // a send, a draft, a mail update and every calendar and contact write fail with internal{policy_unavailable} and make
 // no upstream call and no state call (nothing is sent, saved or written); with a read-only tag policy they fail with
-// disabled{read_only}. Reads never consult policy and still succeed. The gated test hook is reset after every test.
+// disabled{read_only}. Reads never consult policy. With no usable model (no icloud mail binding: the model throws, is
+// invalid, or lacks the live account) mail is unavailable since D4c-mail-1 (session logins come from the binding only):
+// mail reads answer a bare disabled, and writes are refused as above, before any connection or storage call. Calendar
+// and contacts reads are unaffected in this deploy and still succeed. The gated test hook is reset after every test.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { __setGatewayConfigForTest } from '../../../src/config/load';
 import { createContactsService } from '../../../src/contacts/service';
@@ -57,7 +60,18 @@ describe.each(MODES)('%s', (_label, arrange, code, reason) => {
     expect(h.state.calls).toEqual([]);
   });
 
-  it('mail: a read still succeeds', async () => {
+  it(code === 'disabled' ? 'mail: a read still succeeds' : 'mail: a read answers a bare disabled (no binding, no session account) with no connection and no state call', async () => {
+    if (code !== 'disabled') {
+      // No icloud mail binding in the model: no session account (D4c-mail-1), so the read is refused before anything.
+      const h = await harness([]);
+      arrange();
+      const e = await rejection(createMailService(h.deps, h.sctx).get(encodeMessageId('INBOX', UV, 5), { maxChars: 20_000 }));
+      expect([e.code, e.detail]).toEqual(['disabled', {}]);
+      expect(h.connector.calls).toEqual([]);
+      expect(h.egressCalls).toEqual([]);
+      expect(h.state.calls).toEqual([]);
+      return;
+    }
     const t = new Tags();
     const h = await harness([[
       ...imapLogin(), ...open(t.next(), 'EXAMINE', 'INBOX'), ...fetchSummaries(t.next(), [{ uid: 5, raw: THREAD_ORIGINAL }]),

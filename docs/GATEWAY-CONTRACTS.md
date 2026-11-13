@@ -25,13 +25,18 @@ Contents:
 - C§16 The typed config file
 - C§17 How the pieces fit: one fan-out read and one write
 - C§18 Amendments from the D4c-0 build (what exists after D4c-0, what arrives with each later deploy)
+- C§19 Amendments from the D4c-mail-1 build (contract types, kit, data-model primitives, checker rules, the IMAP handle; the planned mail-model amendments; what exists after D4c-mail-1)
 
 **Build status.** The sections below are the target. P4b built the IMAP handle of C§4 and the account-descriptor and
 cache types; D4c-0 (the first P4c deploy) built the connector declaration, route specs, the route-spec checker, the
 handles, the inspector framework, `gateway/kit.ts` and `gateway/dto-common.ts`, as C§18 lists. Each affected section
 carries a "What D4c-0 ships" paragraph, and the definitions below were corrected in place where the build tightened or
-changed them; C§18 gives the reason for each change. Where a section says something "arrives with D4c-mail",
-"D4c-calendar" or "D4c-contacts", that is the deploy that first ships it.
+changed them; C§18 gives the reason for each change. D4c-mail-1 (the first of the three D4c-mail steps, decision 47)
+then built the rest of the contract types, the kit and category kit, the checker's three new rules and the IMAP handle's
+folder helpers and argument copies, with no connector code, and C§19 records what changed and why; the definitions below
+were corrected in place again. Where a section says something "arrives with D4c-mail", "D4c-calendar" or
+"D4c-contacts", that is the deploy that first ships it; "D4c-mail" there means D4c-mail-2 for the mail category and the
+iCloud mail connectors and D4c-mail-3 for the linked-mail connectors, as C§19.7 says.
 
 Three rules run through every section:
 
@@ -67,10 +72,11 @@ import { z } from 'zod';
 import type { LocalId } from './contract';
 import { DateZ, DateTimeZ, RecurrenceIdZ, TimeZoneZ } from '../mcp/schemas';   // today's validators
 
-export const LOCAL_ID_RE = /^[\x21-\x7e]{1,1000}$/;                  // defined in gateway/kit.ts, re-exported here
-export const LocalIdZ = z.custom<LocalId>((v) => typeof v === 'string' && LOCAL_ID_RE.test(v));
+const LOCAL_ID = /^[\x21-\x7e]{1,1000}$/;                             // private, never exported; the kit's `isLocalId(s)` is the connector-facing test (C§19.2)
+export const LocalIdZ = z.custom<LocalId>((v) => typeof v === 'string' && regExpTest(LOCAL_ID, v));   // `regExpTest`: the captured exec (core/intrinsics)
 export const RawText = (max: number) => z.string().max(max);          // third-party text; category sanitizes
-export const Bytes = (max: number) => z.instanceof(Uint8Array).refine((b) => b.byteLength <= max);
+export const Bytes = (max: number) => z.custom<Uint8Array>(/* a genuine Uint8Array of at most max bytes */)
+  .transform(/* parsed to a private copy, never the connector's object (C§19.3) */);
 export const Instant = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?(Z|[+-]\d{2}:\d{2})$/)
   .refine(validInstant);                                              // a real calendar time with a valid offset (C§18)
 export const SourceLabelZ: z.ZodType<SourceLabel>;                    // {account, tags}, strict; tags distinct, at most 8 (C§18)
@@ -86,7 +92,7 @@ export function jsonBytes(v: unknown): number;
 
 **LocalId rules.** A LocalId is chosen by the connector and is opaque to everyone else.
 
-- Printable ASCII without space, 1–1000 characters (`LOCAL_ID_RE`). Encode anything else (IMAP mailbox names, paths
+- Printable ASCII without space, 1–1000 characters (`isLocalId` in the kit; C§19.2). Encode anything else (IMAP mailbox names, paths
   with spaces) with base64url, as today's ids do (`src/core/ids.ts:5-8`).
 - Deterministic: the same item yields the same LocalId for as long as the provider keeps it addressable. Where the
   provider's own id changes on a move (IMAP UIDs), the write result reports the new LocalId (`newLocal`) and the old
@@ -132,9 +138,9 @@ export interface CategoryModule<C extends string, Conn, Cap extends string> {
   readonly capabilities: readonly Cap[];                              // closed vocabulary (C§9)
   readonly idKinds: Readonly<Record<string, IdKindSpec>>;
   readonly quotaActions: readonly QuotaActionSpec[];
-  readonly dto: Readonly<Record<string, z.ZodType>>;                 // every connector-facing schema, by name
+  readonly dto: Readonly<Record<string, DtoSchema>>;                 // every connector-facing schema, by name (DtoSchema: structural, C§19.1 B10)
   readonly connectorMethods: ConnectorMethodTable<Conn, Cap>;
-  readonly tools: readonly AnyToolSpec<Conn, Cap>[];
+  readonly tools: readonly [];                                        // empty until P6 (C§19.1 B5); `readonly AnyToolSpec<Conn, Cap>[]` from P6
   readonly hooks: CategoryHooks<Cap>;
   readonly instructions: string;                                      // one sentence for SERVER_INSTRUCTIONS
   readonly conformance: ConformanceSuite<Conn>;                       // C§15
@@ -153,7 +159,7 @@ export interface ContainerSpec {
   readonly nameMatch: 'exact' | 'none';                               // 'exact': an exact name, single target only
 }
 
-export interface QuotaActionSpec { readonly name: string; readonly maxDaily: number }   // name /^[a-z][a-z-]{1,30}$/
+export interface QuotaActionSpec { readonly name: QuotaActionName; readonly maxDaily: number }   // one of the seven state-layer actions (C§19.1 B4)
 export type OutboundKind = 'email' | 'attendee';
 export type BackupStrategy = 'snapshot' | 'providerVersioning' | 'refuse' | 'none';
 
@@ -171,13 +177,14 @@ export interface CategoryHooks<Cap extends string> {
 
 /** Which connector methods exist, which op each needs, and the DTO its result must parse as. */
 export type ConnectorMethodTable<Conn, Cap extends string> = {
-  readonly [M in keyof Conn & string]-?: {
-    readonly op: OpClass;            // a method of a disabled op is never called (the core throws `disabled` first)
-    readonly output: z.ZodType;      // the result is parsed with this before category code sees it (SEC-79)
-    readonly optional: boolean;      // may be absent from create()'s result
-    readonly requires?: Cap;         // without this capability the core never calls the method
-  };
+  readonly [M in keyof Conn & string]-?: ConnectorMethodSpec<ConnectorMethodResult<Conn[M]>, Cap, {} extends Pick<Conn, M> ? true : false>;
 };
+export interface ConnectorMethodSpec<R, Cap extends string, Optional extends boolean = boolean> {
+  readonly op: OpClass;              // a method of a disabled op is never called (the core throws `disabled` first)
+  readonly output: DtoSchema<R>;     // the result is parsed with this before category code sees it (SEC-79); it must parse to the method's result type
+  readonly optional: Optional;       // true exactly when the method is optional in the connector interface (C§19.1 B4)
+  readonly requires?: Cap;           // without this capability the core never calls the method
+}
 ```
 
 **Quota actions.** Each category declares its actions with `maxDaily`; `QuotaAction` is derived (C§2.4). One action is
@@ -206,7 +213,7 @@ export interface CallContext<Cap extends string> {
   readonly tool: string;
   readonly account: AccountSummary;
   readonly caps: ReadonlySet<Cap>;                     // probed capabilities of this binding (D§14)
-  readonly policy: EffectivePolicy;                    // D§8.1, resolved for this binding
+  readonly policy: CallPolicy;                         // D§8.1, resolved for this binding (`EffectivePolicy` restated in the contract, C§19.1 B3)
   readonly ids: IdEncoder;
   readonly deadlineAt: number; readonly signal: AbortSignal;
   readonly budget: { readonly expansionIterations: Counter };
@@ -215,22 +222,34 @@ export interface CallContext<Cap extends string> {
   /** The client-chosen id in that format. The core computes both formats before `run` with the asynchronous
    *  `deriveClientId(tool, account, idempotencyKey, format)` (C§11), so this accessor is synchronous. */
   clientId(format: 'base32hex' | 'uuid'): string;
-  /** All scopes (global, each effective tag, account) in one DO transaction; nothing is consumed unless all allow. */
-  quota(charges: readonly QuotaCharge[]): Promise<QuotaOutcome>;
+  /** As built in D4c-mail-1 (C§19.1 B2): ONE single-key daily quota, today's semantics. No cap for `action`: counted, best
+   *  effort (a failure is logged and never blocks). A cap: consumed; a state failure is internal{state_unavailable}; a
+   *  refusal is daily_cap_reached{...detail, limit}. Several actions are separate calls in the category's order.
+   *  The target form, all scopes (global, each effective tag, account) in one DO transaction with nothing consumed
+   *  unless all allow, is `quota(charges: readonly QuotaCharge[]): Promise<QuotaOutcome>` and arrives in P6 or P8. */
+  quota(action: QuotaActionName, n: number, detail?: QuotaRefusalDetail): Promise<void>;
+  /** The send variant of `quota`: false where `quota` would refuse. */
+  quotaAllows(action: QuotaActionName, n: number): Promise<boolean>;
   /** Records the gate decision; inspectors, forced queries and send recipes read it. Without it they refuse. */
   outbound(d: OutboundDecision): void;
-  /** Composes MIME once (protocols/mime/compose.ts) and registers the bytes for `composed-mime` and `send`. */
-  compose(m: ComposeRequest): ComposedMessageDto;
+  /** Composes MIME (protocols/mime/compose.ts) with the account address, the call's one clock reading and one uuid, and
+   *  registers a private copy of the bytes for `send` (the compose registry). Built as `compose(mode, request)`, C§19.1 B3. */
+  compose(mode: 'send' | 'draft', request: ComposeRequest): ComposedMessage;
   /** The last snapshot the handle layer recorded in this call (C§3), or null if none. Every later write route must
    *  match its `item` and `owner` (C§4), so the snapshot the category gates on is the one the write targets. */
   snapshotOf(): RecordedSnapshot | null;
   /** Stores the body of the snapshot recorded in this call (the one snapshotOf() returns) as the backup and marks it
    *  backed up for `overwrites` routes (SEC-108); throws internal{backup_failed} if none was recorded. */
   backup(op: 'update' | 'delete'): Promise<number>;
-  /** Runs the binding's core send recipe with bytes from `compose` in this call, to exactly the recorded recipients. */
+  /** Runs the binding's core send recipe with bytes from `compose` in this call, to exactly the recorded recipients;
+   *  refuses with internal{gate_mismatch} before connecting otherwise (C§19.1 B9). */
   send(r: SendRequest): Promise<SendOutcome>;
   /** True the first time (purpose, key) is claimed in the DO; used for the Sent copy (D§10.1). */
   claimOnce(purpose: 'sent-append', key: string): Promise<boolean>;
+  /** Frees a claim after a definite failure (today's Sent copy keeps it on an unknown outcome). */
+  releaseOnce(purpose: 'sent-append', key: string): Promise<void>;
+  /** The manifest's capabilities evaluated inside this call (IMAP: from the call's session, no command). */
+  liveCapabilities(): Promise<ReadonlySet<Cap>>;
 }
 
 /** src/core/policy.ts (pure). Folds four levels only, in this order: global, the legacy safety layer, each effective tag
@@ -273,7 +292,7 @@ export interface RecordedSnapshot {
   readonly status: number; readonly etag: string | null;
   readonly parsed: Json;                               // the route's parser output (C§5), e.g. ParticipantSet
 }
-export interface SendRequest { readonly message: ComposedMessageDto; readonly threadRef: string | null }
+export interface SendRequest { readonly message: ComposedMessage; readonly threadRef?: string | null }   // as built; C§6's `ComposedMessageDto` is the connector-facing form
 export interface SendOutcome { readonly confirmed: boolean }   // false for graph-sendmail's 202 (D§6.6)
 export interface IdEncoder {
   encode(kind: string, local: LocalId): string;        // kind must be one of this category's idKinds
@@ -291,6 +310,13 @@ nothing records an outbound decision, snapshots a route or marks a backup yet: t
 `ctx.outbound`, `ctx.snapshotOf`, `ctx.backup`, `ctx.compose`, `ctx.send` and the category registry arrive with the
 category deploys (D4c-mail for compose, send and the email outbound decision; D4c-calendar for the attendee outbound
 decision, snapshot recording and the backup mark).
+
+**What D4c-mail-1 ships of this section.** The types of `CategoryModule`, `CallContext` and its neighbours, in
+`src/gateway/contract.ts`, as amended in C§19.1 (single-key `quota`, `quotaAllows`, `compose(mode, request)`,
+`releaseOnce`, `liveCapabilities`, `CallPolicy`, `gate_mismatch`), and `accountArg` for the audit. No object that
+implements `CallContext` exists yet: the call context, the compose registry and the category registry are built with the
+mail category in D4c-mail-2 (D4c-mail for the email outbound decision means D4c-mail-2; D4c-calendar still owns snapshot
+recording and the backup mark).
 
 ### C§2.3 Tool specs
 
@@ -430,6 +456,10 @@ export interface ConnectorManifest<C extends CategoryId, Conn, Cap extends strin
   capabilities(h: ConnectorHandles<S>): Promise<readonly Cap[]>;   // may probe; read handles only; cached 24 h
   create(h: ConnectorHandles<S>): Conn;                // no I/O; once per call per binding
 }
+// As built (C§19.1 B1): the manifest is NOT the declaration's fields spread beside the two functions. `defineConnector(decl, impl)`
+// (C§19.2) returns a frozen `{decl, capabilities, create}`: `decl` is the declaration written with `defineConnectorDecl`, kept
+// by identity (`ConnectorManifest<C, Conn, Cap, S, D>` extends `ConnectorImpl<Conn, Cap, S>` with `readonly decl: D`), and
+// `ConnectorImpl` is the code half `{capabilities, create}`. The declaration half is `ConnectorManifestDecl` (the fields above).
 
 export type AuthKind = 'password' | 'oauth2' | 'custom';          // the same names in config (C§16)
 export type AuthDecl =
@@ -470,11 +500,11 @@ export interface LimitsDecl {
 export type HttpMethod = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE' | 'PROPFIND' | 'REPORT';
 export interface RouteSpec {
   readonly name: string;                               // unique within the manifest
-  readonly method: HttpMethod;
+  readonly method: HttpMethod;                         // no `POST` route compiles (`post_route_unreviewed`, C§19.4)
   readonly path: string;                               // regex source in the checker's dialect, starting with '/'; compiled as ^(?:…)$ (SEC-98)
   readonly class: 'read' | 'write';                    // write routes exist only while the binding is writable; PUT, PATCH, DELETE and POST are always 'write' (A8)
   readonly query?: { readonly allowed: readonly string[]; readonly forced?: Readonly<Record<string, ForcedQuery>> };
-  readonly headers?: readonly string[];                // caller-settable request header names, lowercase
+  readonly headers?: readonly string[];                // caller-settable request header names, lowercase; only those the endpoint's auth kind allows (C§19.4: `basic` five DAV names, otherwise none)
   readonly maxBodyBytes?: number;                      // a body is accepted only on a route that declares a limit, never on GET or DELETE
   readonly maxResponseBytes?: number;
   readonly inspect?: string;                           // body inspector id from the category (C§5)
@@ -547,6 +577,15 @@ checks `ConnectorDeclProblems`); by `compileManifest` in `gateway/routes.ts`, wh
   their alias form, amendment A10: lowercased and without `_` and `-`, so `send_updates` and `SEND-NOTIFICATIONS` are the
   same core key; a key is a plain `[A-Za-z0-9$_.~-]` name, and a repeated key is a duplicate). A query spec can
   force only `calendar.sendUpdates`; a constant provider query value is an allowed key, not a pinned value.
+- **Method-override keys are forbidden** (D4c-mail-1, C§19.4). In the same alias form, `method`, `httpmethod`,
+  `xhttpmethod`, `xhttpmethodoverride` and `xmethodoverride` may be neither in `allowed` nor forced
+  (`query_key_forbidden`), and a request that carries one is refused (`query_method_override`).
+- **No `POST` route compiles** (D4c-mail-1, C§19.4: `post_route_unreviewed`) until a reviewed rule for destructive `POST`
+  routes, with a narrower non-destructive mutation kind, replaces the ban.
+- **Caller headers follow the endpoint's auth kind** (D4c-mail-1, C§19.4: `header_auth_disallowed`): `basic` may list
+  `depth`, `content-type`, `if-match`, `if-none-match` and `prefer`; `bearer`, `custom` and `none` list none. Since a
+  `PUT`, `PATCH` or `DELETE` must list a precondition header, none compiles on a bearer endpoint until a reviewed rule
+  extends the list.
 - `auth` on an endpoint agrees with `AuthDecl`: `bearer` needs `oauth2`, `basic` needs `password` with `http-basic`,
   `custom` needs `custom`. `secretHeaders` appear only on a `custom` endpoint, and never contain a forbidden header: at
   least `authorization`, `cookie` and `host`, and in the built checker also the framing, hop-by-hop, forwarding,
@@ -561,7 +600,7 @@ checks `ConnectorDeclProblems`); by `compileManifest` in `gateway/routes.ts`, wh
 - No route reaches sending, permanent deletion, settings, rules, filters, forwarding, delegation, sharing, ACLs or
   subscriptions (the D§6.2 list).
 - `send` is set only for mail connectors (a type-level check, `ConnectorDeclProblems`); `sentCopy: 'client'` requires a
-  `saveSentCopy` method (checked when the mail category exists, D4c-mail).
+  `saveSentCopy` method (checked when the mail category exists, D4c-mail-2).
 - A setting named by `HostDecl.setting`, `extraHostsSetting` or `portSetting` exists in the settings schema (checked by
   `manifest-hosts.test.ts`, because the compiler sees a schema only as an object with `safeParse`, C§18 A5); its value
   passes the owner-host rules (D§12.3: lowercase; no IP literal in any form the URL parser accepts, so a numeric or `0x` last
@@ -577,8 +616,9 @@ eight connectors of today's providers (`icloud-mail`, `imap`, `graph-mail`, `gma
 `icloud-contacts`, `carddav`) and held in `CONNECTOR_DECLS` and `CONNECTOR_BASES` in `src/gateway/registry.ts`. The
 route-spec checker (`compileManifest`, `bindSettings`, `checkRequest`, `checkHost` in `src/gateway/routes.ts`, with the
 pattern and host module `src/gateway/hosts.ts`) is built and tested, and runs on live traffic only in observe mode
-(D§6.11, C§18). `capabilities`, `create`, the category registry (`CONNECTORS`) and `defineConnector` arrive with
-D4c-mail. The CalDAV and CardDAV declarations already name the inspectors `ics-participants` and `vcard-contact` (as
+(D§6.11, C§18). D4c-mail-1 added `defineConnector` and the full manifest as types and kit (C§19.1, C§19.2); the
+connectors' `capabilities` and `create` and the category registry (`CONNECTORS`) arrive with D4c-mail-2 (`icloud-mail` and
+`imap`) and D4c-mail-3 (`graph-mail` and `gmail-mail`). The CalDAV and CardDAV declarations already name the inspectors `ics-participants` and `vcard-contact` (as
 route `inspect` and snapshot `parse` ids), but the production inspector registry is empty in D4c-0 (C§5), so the handle
 refuses any route that names one until it ships. The route lists as built are in D§6.11.
 
@@ -631,8 +671,10 @@ export interface ImapReadSession {
   capability(): Promise<readonly string[]>;                                     // uppercase atoms, as cached after login
   hasCapability(name: string): boolean;                // synchronous check against the same cached capabilities
   readonly usable: boolean;                            // whether the connection can still carry a command
-  folders(o?: { fresh?: boolean }): Promise<readonly ImapFolder[]>;             // LIST, DO-cached 10 min; fresh: re-LIST
-  resolveFolder(name: string): Promise<string>;        // an exact, listed, selectable name (re-lists once) or not_found
+  folders(o?: { fresh?: boolean }): Promise<ImapFolderView>;                    // the DO cache when present, else LIST; fresh: re-LIST (C§19.5)
+  resolveFolder(input: string, field: string): Promise<string>;   // a role keyword or an exact, selectable name; not_found{field}; a miss re-lists once
+  roleFolder(role: ImapFolderRole): Promise<string>;   // the mailbox holding the role, else unsupported{folder_role_missing} after one fresh LIST
+  forgetFolders(): Promise<void>;                      // drops the cached folder list; never throws
   status(mailbox: string): Promise<ImapMailboxStatus>;
   examine(mailbox: string, o?: { expectUidValidity?: number }): Promise<ImapSelected>;   // mismatch → stale_id
   search(c: ImapSearchCriteria, limit: number): Promise<ImapSearchResult>;      // in the examined mailbox
@@ -647,6 +689,12 @@ export interface ImapWriteSession extends ImapReadSession {
   append(mailbox: string, message: Uint8Array, flags: readonly ('\\Seen' | '\\Draft')[]): Promise<ImapAppended | null>;
 }
 export interface ImapFolder { readonly name: string; readonly delimiter: string | null; readonly flags: readonly string[] }
+export type ImapFolderRole = 'inbox' | 'sent' | 'drafts' | 'trash' | 'junk' | 'archive';
+export interface ImapFolderView {                      // deep-frozen when the session builds it (C§19.5)
+  readonly entries: readonly ImapFolder[];
+  readonly roles: Readonly<Record<ImapFolderRole, string | null>>;   // overrides, then SPECIAL-USE, then names; null = no folder holds the role
+  readonly fromCache: boolean;                         // the entries came from the DO cache rather than a LIST on this connection
+}
 export interface ImapSelected {
   readonly name: string; readonly mode: 'examine' | 'select'; readonly uidValidity: number; readonly exists: number | null;
 }
@@ -689,9 +737,10 @@ The `icloud` account's handles map to today's storage keys (`mail:folders`, `dav
 **The IMAP handle as built in P4b** (`src/gateway/contract.ts`, `gateway/sessions/imap.ts`) has these methods, and the
 types above are the target the mail category step (P4c) reaches. A read handle: `capability`, `hasCapability`, `usable`,
 `status`, `examine`, `search`, `fetchSummaries`, `fetchSize`, `fetchBody`. A write handle adds `select`, `storeFlags`,
-`move` (plain-data `[source, destination]` pairs) and `append`. `folders` and `resolveFolder` are not on the P4b handle:
-they stay on the session object that carries the handle (`session.imap`, with `resolveFolder`, `roleFolder` and
-`forgetFolders` beside `folders`) until P4c. There is no raw client and no `login`, `logout` or `list` on it, and every
+`move` (plain-data `[source, destination]` pairs) and `append`. `folders` and `resolveFolder` were not on the P4b handle:
+they stayed on the session object that carries the handle (`session.imap`, with `resolveFolder`, `roleFolder` and
+`forgetFolders` beside `folders`). **D4c-mail-1 put all four on the handle** (read and write facades alike), as the
+same closures, over a deep-frozen view (C§19.5). There is no raw client and no `login`, `logout` or `list` on it, and every
 method throws `internal{session_closed}` once the session callback returns.
 
 **What P4b ships of this section.** `src/gateway/contract.ts` carries the C§1 primitives and, from this section, only
@@ -733,13 +782,21 @@ in D4c-0. The live path gets only the checker, in observe mode (D§6.11).
   listing of custom connectors (D§6.6) are likewise not built; they are owed before the first custom connector.
   **Snapshot recording, the backed-up mark and the participants inspector** arrive
   with D4c-calendar; **the call-scoped IMAP session** (one session per tool call, opened lazily on the first `h.imap`),
-  with `folders` and `resolveFolder` on the handle and the folder helpers of D§6.4, arrives with D4c-mail; comparing the
+  arrives with D4c-mail-2 (the folder helpers of D§6.4 are on the handle since D4c-mail-1, C§19.5); comparing the
   `If-Match` value with the recorded snapshot's etag arrives with D4c-calendar.
 - *Refusal side, complete now.* While no snapshot can be recorded, every `requiresSnapshot` or `overwrites` route is
   refused (`snapshot_missing`), every forced-query route is refused (`gate_missing`), and a route that names an
   inspector is refused (`inspector_refused`), because the production inspector registry is empty. The comparison logic
   (decoded `item` and `owner` equal the recorded snapshot's, so `%40` in a path equals `@`; `overwrites` also needs the
   backed-up mark) is complete and tested through injected call-state views (SEC-108).
+
+**What D4c-mail-1 changes of this section** (C§19.4, C§19.5). The handles are still not on the live path. Every decision
+the handles and the inspector framework make uses a captured built-in; the request is read once through own data
+descriptors, so a getter is never run; the inspector's verdict is read as own data properties only; the IMAP facade
+copies every connector-supplied argument, and carries the four folder helpers; and the checker's three new rules mean
+that a bearer endpoint's route lists no header, so the handle's refusal of a connector-set secret header is now a second
+line of defence that no compiling declaration can reach. At each new instance the factory runs the observe-only
+built-ins check (C§19.5).
 
 **What each handle refuses.** A refusal that can only come from a connector bug is `internal` with a closed `reason`
 and is logged with the route name and the rule, never a value. Conformance tests hit every row (C§15).
@@ -1283,7 +1340,10 @@ Only capabilities that change behaviour are kept. Each has one of four effects: 
 serve the tool; the tool is listed only if some visible binding can), **param** (a parameter is emulated by the
 category, marking the source `approximate`, or refused with `unsupported{reason:'capability_missing'}`), **field** (a
 result field changes), or **gate** (a safety decision changes). `manifest.capabilities()` returns them; a failed probe
-falls back to `baseCapabilities` (D§14); `accounts_list` shows them per binding.
+falls back to `baseCapabilities` (D§14); `accounts_list` shows them per binding. Since D4c-mail-1 the vocabulary is a
+set of types in `src/gateway/contract.ts` (`MailCapability`, `CalendarCapability`, `ContactsCapability`, and
+`CapabilityFor<C>` for a category), and a declaration's literal `baseCapabilities` outside its category's vocabulary
+do not compile (C§19.1, B8).
 
 | Capability | Effect | Without it |
 |---|---|---|
@@ -1393,14 +1453,21 @@ ships of this section" below; the rest of the listing is specified ahead of time
 // src/gateway/kit.ts (connector-importable; pure)
 // D4c-0 builds `defineConnectorDecl(decl)` (below) in place of `defineConnector`: it types a ConnectorManifestDecl, applies
 // the literal-level checks (ConnectorDeclProblems) and returns the declaration deep-frozen except its `settings` schema.
-// `ConnectorOf` and `defineConnector` arrive with the category registry in D4c-mail.
+// D4c-mail-1 builds `defineConnector(decl, impl)` and `ConnectorOf` (C§19.2); the category registry arrives in D4c-mail-2.
 export function defineConnectorDecl<const D extends ConnectorManifestDecl>(decl: D & DeclCheck<D>): D;
-export type ConnectorOf<C extends CategoryId> =
-  (typeof CATEGORIES)[C] extends CategoryModule<C, infer Conn, string> ? Conn : never;
-export function defineConnector<C extends CategoryId, S>(
-  m: ConnectorManifest<C, ConnectorOf<C>, CapabilityOf<C>, S>): ConnectorManifest<C, ConnectorOf<C>, CapabilityOf<C>, S> {
-  return m;                                            // typing only; registry.test.ts validates the rest
-}
+export type ConnectorOf<M> = ConnectorOfModule<M>;     // M: a category module's type, e.g. `ConnectorOf<typeof mailModule>`
+export type CapabilityOf<M> = CapabilityOfModule<M>;
+/** The full connector: the declaration BY IDENTITY and the code half, frozen (C§19.1 B1). `decl` must be frozen (the
+ *  output of defineConnectorDecl); `impl` is read once through own data properties; a missing function is `internal`. */
+export function defineConnector<const D extends ConnectorManifestDecl, Conn>(
+  decl: D, impl: ConnectorImpl<Conn, CapabilitiesOfDecl<D>, SettingsOfDecl<D>>,
+): ConnectorManifest<D['category'], Conn, CapabilitiesOfDecl<D>, SettingsOfDecl<D>, D>;
+export const KIT_LIMITS: Readonly<{ fullParseMaxBytes: number; partialFetchBytes: number; snippetFetchBytes: number;
+  linkedJsonMaxBytes: number; linkedRawMaxBytes: number; linkedFolderCountsMax: number; mailSearchMax: number }>;   // frozen
+export function linkedStatusError(p: 'm365' | 'gmail', status: number, retryAfter?: string | null): BridgeError;
+export const LINKED_HINTS: readonly string[];          // the eight closed hint texts
+export function isLinkedHint(s: unknown): boolean;
+export function isLocalId(s: unknown): s is LocalId;   // replaces the exported LOCAL_ID_RE
 /** Maps a non-2xx response to the shared error; null for 2xx and 304. Connectors map provider-specific bodies first. */
 export function statusToError(res: HttpResponse, o: { notFound?: 'not_found' | 'stale_id'; nowMs?: number } = {}): BridgeError | null {
   const s = res.status;
@@ -1418,7 +1485,7 @@ export function statusToError(res: HttpResponse, o: { notFound?: 'not_found' | '
 export function retryAfterSec(header: string | undefined, nowMs?: number): number;
 export function json(res: HttpResponse): { readonly [k: string]: Json };   // non-object or bad UTF-8 → upstream_unavailable{malformed}
 export function jsonBody(v: Json): string;                                 // JSON.stringify of plain data
-export function asLocal(s: string): LocalId;                               // LOCAL_ID_RE or upstream_unavailable{malformed}
+export function asLocal(s: string): LocalId;                               // isLocalId or upstream_unavailable{malformed}
 export function packLocal(...parts: readonly string[]): LocalId;           // encodeURIComponent each part, joined by '/'
 export function unpackLocal(id: LocalId, n: number): string[] | null;      // the inverse; null if not exactly n parts
 export function basicRecurrenceId(r: RecurrenceId): string;                // '2026-11-14T18:00:00Z' → '20261114T180000Z'
@@ -1442,6 +1509,14 @@ subset of `core/limits` that the Graph and Gmail connectors will read (D4c-mail)
 helpers (D4c-calendar), the global-id codec and `GlobalIdZ` (P6), `defineCategory` and `gateway/category-kit.ts`
 (D4c-mail), `deriveClientId`, `mergePages` and `translateStoredV1` (their phases), and the `test/kit/` conformance
 helpers of C§15 (D4c-mail is the first deploy to need them).
+
+**What D4c-mail-1 ships of this section** (C§19.2). `defineConnector`, `ConnectorOf` and `CapabilityOf`; `KIT_LIMITS`;
+`linkedStatusError`, `LINKED_HINTS` and `isLinkedHint`; `isLocalId`, which replaces the exported `LOCAL_ID_RE` (no
+regular expression is exported); and a stricter `isPlainJson` (own data properties only). `gateway/category-kit.ts`
+holds `defineCategory`, `untrusted` and `UntrustedText` (re-exported from the core content module; category code only)
+and `accountArg`. **Still not built:** the `test/kit/` conformance helpers (D4c-mail-2), `splitRecurrence` and the other
+iCal helpers (D4c-calendar), the global-id codec and `GlobalIdZ` (P6), and `deriveClientId`, `mergePages` and
+`translateStoredV1` (their phases).
 
 ```ts
 // core helpers (not importable by connectors); src/gateway/category-kit.ts re-exports them for category code
@@ -2118,6 +2193,8 @@ export interface ConformanceTarget<Conn> {
   /** Fresh handles over the author's wire script and the real route checker; `calls` records every request. */
   handles(o?: { mode?: 'read' | 'write'; now?: number; deadlineMs?: number; outbound?: OutboundDecision }):
     ConnectorHandles<unknown> & { readonly calls: readonly RecordedCall[]; readonly world: FixtureWorld };
+  /** Amendment B6 (C§19.1): the connector under test, created over handles from `handles()`. */
+  connector(h: ConnectorHandles<unknown>): Conn;
 }
 // test/kit/conformance.ts (runner)
 export interface WireScript {                           // written by the connector author
@@ -2138,7 +2215,7 @@ responses), and only when the case's `needs` capability is absent from the manif
 request matches a declared route, including query keys and headers; a request to an undeclared host, an unknown route
 or query key, dot segments, or a connector-set `authorization` is refused; in read mode no write route is called and
 no IMAP write session opens; outputs pass the DTO schemas, and a deliberately malformed upstream response gives
-`connector_output_invalid` rather than a crash; LocalIds match `LOCAL_ID_RE` and round-trip through the core codec; a
+`connector_output_invalid` rather than a crash; LocalIds pass `isLocalId` and round-trip through the core codec; a
 3-page fixture yields every item exactly once across pages, and a position from page 2 resumes correctly; 404, 412,
 401 and 429 map to `not_found`, `conflict`, `upstream_auth_failed` and `rate_limited`; canary strings planted in
 upstream error bodies never appear in errors or logs; a passed deadline stops further requests.
@@ -2342,9 +2419,9 @@ binding's `username`, accepted only on a binding whose connector can send), and 
 `smtpUsername: string | null` (null means use `username`). Synthesis sets the live mail binding to today's two logins
 (`username` = `IMAP_USERNAME` else `MAIL_ADDRESS`, `smtpUsername` = `MAIL_ADDRESS`). The iCloud mail session now reads its
 logins, secret name, lease count and mailbox overrides from that binding (`icloudSessionAccount` in
-`src/gateway/accounts.ts`). An **interim** fallback to today's derivation from the parsed `Config` applies where the
-model has no icloud mail binding to read; it is removed in the mail deploy, where session instances are built from
-bindings only. A declared mail binding that the iCloud session cannot honour (another connector, another secret, no
+`src/gateway/accounts.ts`). D4c-0 kept an **interim** fallback to today's derivation from the parsed `Config` where the
+model has no icloud mail binding to read; **D4c-mail-1 removed it** (C§19.5): session instances are built from bindings
+only, and with no binding there is no session account. A declared mail binding that the iCloud session cannot honour (another connector, another secret, no
 username, or settings outside the schema) yields no account, so the session answers `disabled` before any network or
 storage call (fail closed).
 
@@ -2395,37 +2472,259 @@ those files and in `routes.test.ts`, `patterns.test.ts` and `manifest-compile.te
 | Element | After D4c-0 | Arrives with |
 |---|---|---|
 | Declaration types, `defineConnectorDecl`, `ConnectorDeclProblems` | built | |
-| Manifests and `CONNECTOR_DECLS` for the eight connectors of today's providers (declarations only; route lists in D§6.11) | built | `capabilities` and `create`, the category registry `CONNECTORS`: D4c-mail. Declarations for `google-calendar` and `graph-calendar`: P9 |
-| Route-spec checker (`compileManifest`, `bindSettings`, `checkRequest`, `checkHost`), pattern dialect | built; **observe mode** on every live DAV request (CalDAV, CardDAV) and linked-mail API request (Graph, Gmail): a mismatch is logged, the request is sent unchanged (D§6.11) | enforcing: D4c-mail (Graph and Gmail), D4c-calendar (CalDAV), D4c-contacts (CardDAV), each after clean logs |
-| Connector handles (`createConnectorHandles`) | built and tested; not on the live path | first use: D4c-mail |
+| Manifests and `CONNECTOR_DECLS` for the eight connectors of today's providers (declarations only; route lists in D§6.11) | built | (D4c-mail-1: `defineConnector` and the full manifest are built as types and kit.) `capabilities` and `create`, the category registry `CONNECTORS`: D4c-mail-2 (`icloud-mail`, `imap`), D4c-mail-3 (`graph-mail`, `gmail-mail`). Declarations for `google-calendar` and `graph-calendar`: P9 |
+| Route-spec checker (`compileManifest`, `bindSettings`, `checkRequest`, `checkHost`), pattern dialect | built; **observe mode** on every live DAV request (CalDAV, CardDAV) and linked-mail API request (Graph, Gmail): a mismatch is logged, the request is sent unchanged (D§6.11) | enforcing: D4c-mail-3 (Graph and Gmail), D4c-calendar (CalDAV), D4c-contacts (CardDAV), each after clean logs. (D4c-mail-1: three new rules, C§19.4) |
+| Connector handles (`createConnectorHandles`) | built and tested; not on the live path | first use: D4c-mail-2 (IMAP), D4c-mail-3 (HTTP) |
 | `secret` handle, a transport for `custom` and `none` endpoints | **not built** (the owner's manifest-declared exception of decision 6 is not implemented) | before the first custom connector |
-| Call-scoped IMAP session; `folders`, `resolveFolder`, container resolution on the handle | not built (each `h.imap` opens one session of the requested kind) | D4c-mail |
+| Call-scoped IMAP session; `folders`, `resolveFolder`, container resolution on the handle | the folder helpers (`folders`, `resolveFolder`, `roleFolder`, `forgetFolders`) are on the handle since **D4c-mail-1**; the call-scoped session is not built (each `h.imap` opens one session of the requested kind) | the call-scoped session and container resolution: D4c-mail-2 |
 | Inspector framework and `INSPECTORS` | built; the registry is **empty** | `ics-participants`: D4c-calendar; `vcard-contact`: D4c-contacts; JSON and MIME inspectors: P9 |
 | Snapshot recording, the `ctx.backup` mark, comparing `If-Match` with the recorded etag | refusal side only (every snapshot-bound route is refused) | D4c-calendar |
-| `ctx.outbound`, `ctx.compose`, `ctx.send`, category modules | not built | D4c-mail (mail), D4c-calendar, D4c-contacts |
-| `gateway/kit.ts` (subset), `gateway/dto-common.ts` | built | `defineConnector`, `ConnectorOf`, the `core/limits` subset: D4c-mail |
-| Per-protocol logins from the binding (`smtpUsername`) | built, live | the interim `Config` fallback is removed in D4c-mail |
+| `ctx.outbound`, `ctx.compose`, `ctx.send`, category modules | the types are built (D4c-mail-1, C§19.1); no implementation | D4c-mail-2 (mail), D4c-calendar, D4c-contacts |
+| `gateway/kit.ts` (subset), `gateway/dto-common.ts` | built; D4c-mail-1 added `defineConnector`, `ConnectorOf`, `KIT_LIMITS`, `linkedStatusError` and `gateway/category-kit.ts` | |
+| Per-protocol logins from the binding (`smtpUsername`) | built, live; the interim `Config` fallback was **removed in D4c-mail-1** | |
 | Cursor methods `cursorPut`, `cursorTake` | not built | D4c-contacts (semantics: decision 42) |
-| Conformance kit (C§15), `test/kit/` | not built | D4c-mail |
-| Connector concurrency ceiling (`limits.concurrency` 1 to 4) | the Graph and Gmail declarations say 4, below today's linked-mail concurrency (Gmail 5, Graph listings wider) | decided before the checker enforces for them: D4c-mail |
-| Live-shape findings R1 to R5 (D§6.11) | observed only; each can be logged if it occurs | decided before enforcing: R1 and R3 in D4c-mail, R2, R4 and R5 in D4c-calendar and D4c-contacts |
-| v2 id decoder (with an optional `listing` schema beside the validating one), audit and backup account plumbing (SEC-96), the compose registry | not built | D4c-mail |
-| Mail-model amendments: `resolveContainer`, `containerName`, `fullName`, fetch modes, `roleHints` (without which SEC-60 weakens for flagged or standard-named folders); the single-key quota calls stay for `icloud` | not built | D4c-mail (to be folded into C§6); quota scopes: P6 or P8 |
-| Shared built-ins of connector code (assignment to `TextDecoder`, `Object.freeze`, `Number.isInteger`, `decodeURIComponent`, `JSON.stringify`, `URL`, `WeakMap`, `Error.prepareStackTrace` and the like) | **no exposure in D4c-0**: no connector code exists and a manifest may hold only imports and one declaration. The connector rules do not flag assignments | **before the first connector code lands (D4c-mail)**: a connector rule against assignment, `delete` and property definition on anything not declared in the file, and core modules that capture their intrinsics at load (not yet true of the checker, see the next row) or a lock-down at the Worker entry; with it, getter syntax in declarations and the built-in `String.prototype.isWellFormed` |
-| Order of evaluation and intrinsics of the checker | the registry (so every manifest) is imported before the route checker, so manifests run before `src/gateway/routes.ts`; `Reflect.apply` (`routes.ts`) and `Object.getOwnPropertyDescriptor` (`routes.ts`, `handles.ts`) are looked up when called, not captured at load. No exposure: no connector code exists | with the shared built-ins item, before the first connector code lands (D4c-mail): import the checker before the registry (or capture at the entry point) and capture those two functions |
-| Destructive `POST` routes; method-override query keys | a `POST` route needs no snapshot or precondition, and a method-override query key is not forbidden (the three override headers are); no `POST` write route is declared | before any Graph or Gmail write route is declared (D4c-mail): a rule for destructive `POST` routes (with the reviewed non-destructive mutation kind) and forbidding method-override query keys |
+| Conformance kit (C§15), `test/kit/` | the types are built (D4c-mail-1); no runner | D4c-mail-2 (IMAP), D4c-mail-3 (HTTP worlds) |
+| Connector concurrency ceiling (`limits.concurrency` 1 to 4) | the Graph and Gmail declarations say 4, below today's linked-mail concurrency (Gmail 5, Graph listings wider); kept at 4 by default (D§13.7) | checked against the recorded linked scenarios: D4c-mail-3 |
+| Live-shape findings R1 to R5 (D§6.11) | observed only; each can be logged if it occurs | decided before enforcing: R1 and R3 in D4c-mail-3 (defaults in D§13.7), R2, R4 and R5 in D4c-calendar and D4c-contacts |
+| v2 id decoder (with an optional `listing` schema beside the validating one), the compose registry | not built | D4c-mail-2 |
+| Audit and backup account plumbing (SEC-96) | audit: built in D4c-mail-1 (`auditRecord` and `writeAudit` take an optional account; no caller passes one); backup: `accountArg` ready | the first caller that passes a non-`icloud` account: a later phase (every write today is the `icloud` account's); D4c-calendar needs `accountArg` for the backup |
+| Mail-model amendments: `resolveContainer`, `containerName`, `fullName`, fetch modes, `roleHints` (without which SEC-60 weakens for flagged or standard-named folders); the single-key quota calls stay for `icloud` | not built (listed as M1 to M8 in C§19.6); the single-key `ctx.quota` is a type (B2) | D4c-mail-2 (to be folded into C§6); quota scopes: P6 or P8 |
+| Shared built-ins of connector code (assignment to `TextDecoder`, `Object.freeze`, `Number.isInteger`, `decodeURIComponent`, `JSON.stringify`, `URL`, `WeakMap`, `Error.prepareStackTrace` and the like) | **D4c-mail-1:** the core captures what its security decisions use at load, loaded first (`src/core/intrinsics.ts`), every value a connector may import is frozen, and an observe-only check reports a replaced built-in (D§6.9, C§19.5); `String.prototype.isWellFormed` is captured; connector rules C10 to C13 refuse writes to globals and imports, mutating calls on shared objects, accessor syntax and global configuration (so a getter in a declaration is refused). No connector code exists yet | the question of a lock-down at the Worker entry: before third-party connectors; making the check refuse (decision 48): a later deploy, after clean logs |
+| Order of evaluation and intrinsics of the checker | **closed in D4c-mail-1:** `checked-egress.ts` imports the checker and the host matcher before the registry, so the checker is evaluated before any manifest, and `Reflect.apply`, `Object.getOwnPropertyDescriptor` and `isWellFormed` are captured | |
+| Destructive `POST` routes; method-override query keys | **D4c-mail-1:** no `POST` route compiles (`post_route_unreviewed`); method-override query keys are refused at compile time (`query_key_forbidden`) and at request time (`query_method_override`) | the reviewed rule for destructive `POST` routes, with the narrower non-destructive mutation kind: the provider phase (P9) |
 | Forced query keys in alias form | a forced key is not compared in alias form, so a manifest could force one spelling and allow another spelling of the same key and both values would be sent; no such declaration exists | the first Google or Graph calendar connector (P9): compare forced keys in the same alias form as allowed keys (lowercased, underscores and hyphens removed), or require a forced key's alias form to be a core key |
 | `If-Match: *` against a `'match'` route | `if-match: *` satisfies a `'match'` route on the replace and delete routes; nothing can send one yet (every snapshot-bound route is refused) | D4c-calendar, with the `If-Match` comparison against the recorded etag: that comparison must also refuse `*` |
-| Copies of the other IMAP facade arguments (uid arrays, option objects, search criteria) | by reference (`append`'s message is copied) | D4c-mail |
+| Copies of the other IMAP facade arguments (uid arrays, option objects, search criteria) | **copied in D4c-mail-1** (C§19.5), as `append`'s message already was | |
 | Snapshot bound to the principal segment and the host (`owner` captures the whole collection path; the recorded snapshot holds host and full pathname, both compared) | the comparison covers `item` and the last collection segment only; no snapshot is recorded yet | D4c-calendar, D4c-contacts, with snapshot recording |
 | Writes and redirects | the DAV egress replays a `PUT` or `DELETE` and its body to a redirect target whose path is not re-checked; only the final host is | D4c-calendar: writes do not follow redirects, or every hop is re-checked against the route |
-| Header allowlist per auth kind | `FORBIDDEN_HEADERS` is a denylist; bearer requests carry no caller header and DAV five names | before any transport carries other caller headers |
+| Header allowlist per auth kind | **built in D4c-mail-1** (`header_auth_disallowed`, C§19.4): `basic` five DAV names, `bearer`, `custom` and `none` none; `FORBIDDEN_HEADERS` stays as a second line of defence | extending the bearer list by a reviewed rule: the provider phase |
 | Weight cap per declaration or step budget per check | about 0.8 s per 2,048-character match for a hostile pattern within the caps; real manifests cost about 16,000 steps | before third-party manifests |
 | Inspector names tied to the registry by a test | an unknown name compiles and fails closed at run time | D4c-calendar |
 | `containerOf(id)` and `listCalendars({fresh, only})` for today's probe-before-GET order | not built | D4c-calendar |
 | A narrower non-destructive mutation kind | none: every `PUT`, `PATCH` and `DELETE` carries the protections of A8 | a reviewed amendment when a provider needs one |
 | A path prefix for generic DAV roots; the config loader refusing control characters in a URL setting | the checker ignores the path of a URL setting; bind refuses control characters, the loader does not | generic-connector phase (P8, P9) |
 | Removal of the egress host constants | they stay as the outer pin (an equality test ties them to the manifests) | P8 |
+
+**Updated by D4c-mail-1.** The rows of this table that the first D4c-mail step changed are corrected in place and marked
+"(D4c-mail-1: …)"; C§19.7 gives the table as it stands after D4c-mail-1, with what the second and third mail steps add.
+
+## C§19 Amendments from the D4c-mail-1 build
+
+Recorded 2026-11-13, when D4c-mail-1 ("realm", the first of the three D4c-mail steps, decision 47) was built. It
+hardens the isolate that connector code will share and completes the connector contract and the kit, with no connector
+code behind it; the mail category and the iCloud mail connectors are D4c-mail-2, the linked-mail connectors D4c-mail-3.
+As with C§18, the sections above were corrected in place so that the document does not contradict the code, and this
+section lists each change with its reason. Where the build and the earlier text differ, the code is the source of truth
+(`src/gateway/contract.ts` is types only and defines the amended types). Decision 48 (the runtime check of the
+built-ins observes first) is carried out in D§6.9 and in the last paragraph of C§19.5.
+
+### C§19.1 Contract types (`src/gateway/contract.ts`, types only)
+
+| # | Amendment | Reason |
+|---|---|---|
+| B1 | **The manifest nests the declaration by identity.** `ConnectorManifest<C, Conn, Cap, S, D>` is `{decl, capabilities, create}` (`ConnectorImpl` plus `readonly decl: D`), not the declaration's fields spread beside the two functions (C§3). | The registry can then check that a connector presents the very declaration object `CONNECTOR_DECLS` holds for its id (`defineConnector`, C§19.2), instead of comparing copies. |
+| B2 | **`ctx.quota` is single-key.** `quota(action, n, detail?)`: with no cap for `action` the charge is counted and a failure is logged and never blocks; with a cap it is consumed, a storage failure is `internal{state_unavailable}` and a refusal is `daily_cap_reached{…detail, limit}`. `quotaAllows(action, n)` is the send variant: it answers `false` where `quota` would refuse. Several actions are separate calls in the category's order, not atomic. The multi-scope form of C§2.2 (`QuotaCharge`, `QuotaOutcome`) stays as a type for P6 or P8. | The equivalence recording pins today's `consumeQuota` and `countQuota` calls for the `icloud` account, which are one key at a time; a mail send that hits its cap becomes a draft instead of an error. |
+| B3 | **New call-context members:** `compose(mode, request)` (composes with the account address and the call's one clock reading and one uuid, and registers a private copy of the bytes), `releaseOnce(purpose, key)` (frees a claim after a definite failure; today's Sent copy keeps it on an unknown outcome) and `liveCapabilities()` (the manifest's capabilities evaluated inside the call: for IMAP from the session's cached `CAPABILITY`, with no command). `CallContext.policy` is the restated type `CallPolicy`, and `send` refuses with `internal{gate_mismatch}` (B9). | C§2.2 had `compose(m)` taking no mode, no way to release a claim and no in-call capability read; today's mail code needs all three (`src/mail/service.ts`). The types are restated in the contract and tied to their core definitions by `contract.test.ts`, because the contract module imports nothing. |
+| B4 | **Method-table constraints.** A row's `optional` must be `true` exactly when the method is optional in the connector interface, its `output` is a `DtoSchema` that must parse to the method's result type, and `QuotaActionSpec.name` is one of the seven state-layer actions (`QuotaActionName`: `send`, `drafts`, `mail-updates`, `mail-trash`, `calendar-writes`, `contact-writes`, `deletes`). | C§2.1 left `optional` and `output` unchecked against the interface, and a quota name was any string; a mismatch is now a type error, and a new action ships in the Durable Object one deploy before its first caller (SEC-105). |
+| B5 | **`CategoryModule.tools` is `readonly []`** until P6. | The tool specs arrive with the new tool surface; typing the list as empty keeps a category from registering a tool early. |
+| B6 | **`ConformanceTarget.connector(h)`** creates the connector under test over handles from `handles()`; `ConformanceHandleOptions` and `RecordedCall` are named types. | The conformance cases need the connector, not only the handles (C§15). The runner and fakes under `test/kit/` are D4c-mail-2. |
+| B7 | **The IMAP session's folder helpers** (C§19.5): `folders(o?)` answers an `ImapFolderView` and not a bare list, `resolveFolder(input, field)` takes the field it reports on, and `roleFolder(role)` and `forgetFolders()` are added. `ImapFolderRole` and `ImapFolderView` are new types. | C§4 listed `folders` and `resolveFolder` with the signatures of a plan; the session module (`src/gateway/sessions/imap.ts`) has the real ones, and the protected-folder and Trash decisions need the role view. |
+| B8 | **Capability vocabularies** (C§9) as types: `MailCapability`, `CalendarCapability`, `ContactsCapability`, and `CapabilityFor<C>`. `ConnectorDeclProblems` also reports a literal base capability outside the declared category's vocabulary (a message beginning `category mail: unknown base capability`), as the other literal-level checks do; a wide category or a wide capability list reports nothing. | A declaration's `baseCapabilities` were checked by nothing until a registry test existed; typing them makes a misspelt capability fail to compile. |
+| B9 | **A new internal reason, `gate_mismatch`**, in `InternalReason`: `ctx.send` refuses before connecting unless the bytes equal a `send`-mode message composed in this call, an `email` outbound decision is recorded, and its recipients equal the composed envelope's recipients exactly. | SEC-85's "bytes composed in this call" clause needs a refusal code; today's mail service already raises `internal{reason:'gate_mismatch'}` for the same condition, so no new string reaches a client. |
+| B10 | **`DtoSchema`** is the structural type a category's schemas satisfy (`safeParse`, and on failure the issue paths only; every zod schema fits), and `CategoryModule.dto` is `Readonly<Record<string, DtoSchema>>`. | The contract imports nothing, not even zod's types (as for `SettingsSchema`, C§18 A5). SEC-79's log line carries the connector id and the path, never a value. |
+
+`CategoryModule`, `IdKindSpec`, `ContainerSpec`, `QuotaActionSpec`, `CategoryHooks`, `ConnectorMethodTable`,
+`AccountSummary`, `CallContext`, `ToolLog`, `IdEncoder`, `SendRequest`, `SendOutcome`, `ComposeRequest`,
+`ComposedMessage`, `ConformanceSuite`, `ConformanceCase` and `ConformanceTarget` now exist in `contract.ts` as types, in
+the shapes of C§2.1, C§2.2 and C§15 as corrected in place. **Nothing on the live path uses any of them in D4c-mail-1:**
+the mail category that builds on them is D4c-mail-2.
+
+### C§19.2 The kit and the category kit
+
+- **`defineConnector(decl, impl)`** (`src/gateway/kit.ts`) returns a frozen `{decl, capabilities, create}` and keeps `decl`
+  by identity (B1). `decl` must be the frozen object `defineConnectorDecl` returned, and `impl` is read once through its
+  own data properties: an accessor or an inherited method is refused and no code of `impl` runs. The two functions are
+  called later with the definition as `this`, so they must not use `this`. A declaration that is not frozen, or a
+  missing function, is `internal` at module load: the Worker then fails to start and the deploy is refused, and there is
+  no half-defined connector. `ConnectorOf<M>` and `CapabilityOf<M>` are type aliases over a category module's type (C§11
+  is corrected in place).
+- **`KIT_LIMITS`** is a frozen copy of the seven core limits connectors need (`fullParseMaxBytes`, `partialFetchBytes`,
+  `snippetFetchBytes`, `linkedJsonMaxBytes`, `linkedRawMaxBytes`, `linkedFolderCountsMax`, `mailSearchMax`), because the
+  core limits object is not frozen and a connector must not reach it; `constants-tied.test.ts` ties every value to it.
+- **`linkedStatusError(provider, status, retryAfter)`**, with `LINKED_HINTS`, `isLinkedHint` and the type
+  `LinkedMailProvider`: an exact restatement of the token vault's `statusError` (`src/gateway/oauth/access.ts`, which this
+  step does not edit), so that the Graph and Gmail connectors map a non-2xx answer exactly as today's linked-mail code
+  does (401 `upstream_auth_failed{linked_auth}`, 403 `upstream_auth_failed{linked_forbidden}`, 404 and 410 `not_found`,
+  429 `rate_limited{<provider>_throttled}` with `retryAfterSec` only for a header of one to six digits, 400
+  `unsupported{<provider>_rejected}`, 413 `too_large`, anything else `upstream_unavailable{<provider>_status}`).
+  `constants-tied.test.ts` proves the two equal for every status and Retry-After value. The hints are a closed list of
+  eight texts; the category's error sanitizer of D4c-mail-2 passes a connector's hint only if `isLinkedHint` accepts it.
+  This is the narrower mapping; `statusToError` (C§11) stays for the other connectors.
+- **`isLocalId(s)`** replaces the exported `LOCAL_ID_RE`, which is no longer exported (C§1, C§11 and C§15 are corrected).
+  An exported regular expression is shared mutable state: `compile` replaces its matcher even when the object is
+  frozen, and no assignment rule sees a method call.
+- **`isPlainJson`** is stricter for a connector-supplied value: own data properties only (no getter is run), nothing
+  `JSON.stringify` would call (a `toJSON`, even non-enumerable), at most 64 levels, no cycles; it decides with the captured
+  built-ins.
+- **The category kit** (`src/gateway/category-kit.ts`; category code only, a connector may not import it).
+  `defineCategory(m)` types a category module and returns it deep-frozen except the schemas it holds (any object with a
+  `safeParse`) and its `conformance` suite; it follows own data properties only and never throws.
+  `untrusted` and `UntrustedText` are re-exported unchanged from `src/core/content`: only categories construct untrusted
+  text (SEC-111), and the kit a connector imports does not carry them. `accountArg(id)` yields `{}` for no account and
+  for the legacy account `icloud`, and `{account: id}` for any other valid account id, to be spread into an audit or
+  backup entry; an invalid id is `internal` and the value is never echoed. Its only caller on the live path is the audit
+  (C§19.5).
+
+### C§19.3 Data-model primitives (`src/gateway/dto-common.ts`)
+
+- **`Bytes(max)`** accepts a genuine byte array only: a real `Uint8Array` view whose internal tag and prototype are
+  `Uint8Array`'s (no subclass, Proxy, look-alike or other view), measured from its internal length before any copy, and
+  its parse output is a fresh private copy, never the connector's object (a detached or out-of-bounds view fails). It
+  runs no code of the value: no `instanceof`, getter or method. This is the checker's byte rule (C§18.1, A9) over the
+  same captured primitives (`isGenuineUint8Array`, `genuineByteLength` and `copyGenuineBytes` in `src/core/intrinsics.ts`).
+  C§1's `z.instanceof(Uint8Array).refine(…)` is corrected in place.
+- **`LocalIdZ`, `AccountIdZ` and `TagZ`** decide with private copies of their patterns and the captured `exec`; no shared
+  regular-expression object decides. `ACCOUNT_ID_RE` and `TAG_RE` stay exported from this module, which a connector may
+  not import. `jsonBytes` measures with the captured built-ins.
+
+### C§19.4 The checker's new rules (`src/gateway/routes.ts`, `src/gateway/hosts.ts`)
+
+Every security decision in the checker and in the pattern matcher now uses a captured built-in (D§6.9); the byte
+primitives delegate to `src/core/intrinsics.ts`, and the verdict on every recorded request is unchanged. Three rules were
+added, each with a closed code (`COMPILE_PROBLEM_CODES` gains two, `REFUSAL_RULES` one):
+
+| Rule | When | Code | Text |
+|---|---|---|---|
+| **No `POST` route compiles.** | compile | `post_route_unreviewed` | A route whose method is `POST` is refused in any class, until a reviewed rule for destructive `POST` routes, and a narrower non-destructive mutation kind, replaces this ban (the provider phase, D§18). "A `POST` is class `write`" (C§3, A8) is kept, so a `POST` declared as a read route reports `route_class_mismatch` as well. |
+| **No method-override query key.** | compile, and each request | compile: `query_key_forbidden`; request: `query_method_override` | In alias form (lowercased, without `_` and `-`), `method`, `httpmethod`, `xhttpmethod`, `xhttpmethodoverride` and `xmethodoverride` (`METHOD_OVERRIDE_QUERY_KEYS`) are method overrides: a route may neither allow nor force one, and a request carrying one in any spelling or encoding is refused, after the check for the core keys of C§18.1, A10. |
+| **A route lists only the caller headers its endpoint's auth kind allows.** | compile | `header_auth_disallowed` | `basic`: `depth`, `content-type`, `if-match`, `if-none-match`, `prefer` (`DAV_CALLER_HEADERS`); `bearer`, `custom` and `none`: none (`CALLER_HEADERS_BY_AUTH`). The forbidden-header list (`FORBIDDEN_HEADERS`) is still checked first, as a second line of defence, and a duplicate is checked after the allowlist. |
+
+**Consequence for bearer endpoints, deliberate.** A `PUT`, `PATCH` or `DELETE` route must declare a precondition header
+(A6, A8), and a bearer endpoint may list no header, so **no `PUT`, `PATCH` or `DELETE` route compiles on a bearer
+endpoint** until a reviewed rule extends the bearer allowlist. Together with the `POST` ban, a bearer endpoint can
+declare read routes only; no declared route is affected (`graph-mail` and `gmail-mail` declare `GET` routes only, and all
+eight real declarations compile and bind unchanged: `manifest-compile.test.ts`, `canary.test.ts`). The handle's runtime
+refusal of a connector-set secret header is no longer reachable through any declaration that compiles; it is kept as a
+second line of defence. Tests: `routes.test.ts` (every rule, at compile time and at request time, and the verdicts under
+swapped built-ins), `patterns.test.ts`, `manifest-compile.test.ts`.
+
+### C§19.5 The IMAP handle, and what else the build changed
+
+- **Folder helpers on the handle (B7).** Both the read and the write facade carry `folders`, `resolveFolder`, `roleFolder`
+  and `forgetFolders`, the same closures the session object holds, so the handle and the session share one folder view
+  per session (one folder-cache read per session, no extra `LIST`), and each is refused with `internal{session_closed}`
+  after the callback returned. The view `folders` answers is deep-frozen when the session builds it
+  (`src/gateway/sessions/imap.ts`, on the live mail path): the view, its entries array, each entry and its flag list, and
+  the roles record. No consumer in `src/` mutates it. C§4's listing is corrected in place.
+- **Argument copies** (`src/gateway/handles.ts`). The facade copies every connector-supplied argument before the session
+  sees it. Each argument is read once through own data properties, so a getter is never run, and the session gets a fresh
+  frozen copy, so a change made after the call started alters nothing it sees:
+  - *uid arrays:* a genuine array of 0 to 1,000 integers, each from 1 to 4,294,967,295;
+  - *flag lists:* at most 16, each exactly one of the flags the method allows (`storeFlags`: `\Seen`, `\Flagged`;
+    `append`: `\Seen`, `\Draft`), and the operation of `storeFlags` is `+` or `-`;
+  - *option objects:* plain (the object prototype or none, no symbol key), only the method's own key
+    (`expectUidValidity`, `snippetBytes`, `partialBytes` or `fresh`, each of its own type); an `undefined` value is
+    dropped and an absent object stays absent, so the session applies its default;
+  - *search criteria:* a plain object with only the nine known keys (`since`, `before`, `from`, `to`, `subject`, `text`;
+    `unseen`, `flagged`; `uidBelow`, an integer);
+  - *names and roles:* strings, and a role is one of the six (`inbox`, `sent`, `drafts`, `trash`, `junk`, `archive`);
+    numbers are numbers;
+  - *`append`'s message* reaches the session as the checker's genuine copy, as before (A9).
+
+  A value of the wrong type throws a bare `internal` before the session is called. Range and syntax checks stay with the
+  session (term length, date format, the range of `uidBelow`, an empty flag list), so a well-formed argument reaches it
+  equal in value to what it was before (pinned per method in `imap-handle.test.ts`), with the same errors.
+- **Frozen exports.** Every value export of the kit and of the pinned connector-safe protocol modules is a primitive, a
+  function or deep-frozen plain data: the header-name table and the parse options of `protocols/mime`, the provenance
+  markers of `protocols/vcard`, the day-name array of `protocols/ical/rrule-safety`, and the vCard document class are
+  frozen, and the exported message-id regular expression became the predicate `isMessageId`. No regular expression, map,
+  set, weak collection, typed array, buffer, date or promise is exported at any depth, and no exported class has a writable
+  static (`test/security/connector-exports.test.ts`). The MIME parsing library only reads its options.
+- **The interim login fallback is removed.** `icloudSessionAccount` returns the descriptor read from the icloud mail
+  binding or `null` (C§18.1, "Typed config", is corrected in place). Where a binding exists the descriptor equals the
+  former derivation; where none exists mail reads answer a bare `disabled` with no storage or network call.
+- **The audit's account (SEC-96).** `auditRecord(tool, input, outcome, cid, account?)` and `writeAudit(…, account?)` take
+  an optional account through `accountArg`: for `icloud`, no account or `null` the stored row is byte-identical (no
+  `account` key), another valid id adds exactly that key, and an invalid id stores nothing and logs an audit warning. No
+  caller passes an account yet.
+- **The tamper check, observing (decision 48).** `realmIntact()` (`src/core/intrinsics.ts`) returns `{intact: true}` or
+  `{intact: false, changed: […]}` from a closed list of names, and never throws, logs or refuses.
+  `createServices` (`src/services/registry.ts`, on the live path) calls it once per isolate on its first call and, only
+  when a captured built-in was replaced, writes one `error` line, `{"level":"error","event":"internal_error","cid":…,"reason":"realm_tampered","count":N}`;
+  `createConnectorHandles` calls it at each new instance until its first finding, writes the same line with
+  `"connector":"<id>"` before `count`, and then stops for the isolate, and the handles are built as usual in either case.
+  `count` is how many captured entries changed; the line never names one or carries a value. In D4c-mail-1 only the first
+  can appear, because the factory is not on the live path. `realm-observe.test.ts`, `intrinsics.test.ts`, `handles.test.ts`
+  and `canary.test.ts` pin the line and that nothing is refused.
+- **Connector static rules** (`test/security/scan-lib.ts`, `connector-rules.test.ts`; GATEWAY-SECURITY.md, SEC-75). Rules
+  C10 to C13 refuse, in every file under `src/connectors/`, a write to a global or an import binding, a mutating call on a
+  shared object, a write through a member of a local container that holds or may hold a shared value (the rules track how
+  far down each local value is the file's own), `get` and `set` accessor syntax (so a declaration holds no getter), zod's
+  global configuration and the error-stack hooks, and the untrusted-text names. Rule C2 also bans the free identifier
+  `crypto` (a connector gets Message-IDs from `ctx.compose` and local ids from `packLocal`). A connector may no longer
+  value-import `src/core/errors`: it may import it with `import type` only, and takes `BridgeError` from the kit. Five
+  cases the rules cannot see are pinned in `connector-rules.test.ts` (a container handed to a function in another
+  module; a method with a built-in name on an object whose method is not the built-in; `this` inside a class; an
+  inherited built-in member read before the file stores an own member of the same name; names built at run time).
+  Source-scan rules pin the load order and that the handles and inspectors stay out of the live bundle
+  (`source-scan.test.ts`).
+- **No schema change, no new Durable Object method.** The schema is pinned as unchanged (version 5, five migrations) by
+  the existing migration-hash test, `test/unit/state/migration-compat.test.ts`, and this step adds a pin on the Durable
+  Object's method list, `test/unit/state/no-schema-change.test.ts`. The rollback rehearsal (`pnpm run test:rehearsal`,
+  `test/e2e/rollback-rehearsal.sh`) is relabelled for this step: it pairs D4c-0c, at commit `e5e1791`, with the tree being
+  deployed, both schema v5.
+
+### C§19.6 Mail-model amendments: planned for D4c-mail-2, not built
+
+These are the changes to the mail data model and connector interface (C§6) that today's recorded call sequences force on
+the mail category. **None is built in D4c-mail-1;** they are listed so that D4c-mail-2 folds them into C§6.
+
+| # | Planned amendment | Why |
+|---|---|---|
+| M1 | **Container listing options.** `listContainers(o?: {fresh?: boolean; counts?: boolean})`; `counts: false` gives names, roles and hints with no `STATUS` (for IMAP exactly the folder list). | Today's send and remove load the folder view without counts; the new tool surface needs a counts-free listing. |
+| M2 | **Container resolution.** `resolveContainer(ref, o)` with a role, a provider reference or a local id, run in the call's session with today's refresh on a miss. | Today's `resolveFolder` and `roleFolder` run inside the session; resolving from a fresh listing (SEC-97) would change pinned calls and belongs to P6. |
+| M3 | **Full names and role hints.** The container DTO gains `fullName` (the provider's name: the IMAP `LIST` name, the Graph path, the Gmail label name) and `roleHints`. | The `folder` and `name` result fields; protected-folder parity: without `roleHints` SEC-60 weakens for flagged or standard-named folders. |
+| M4 | **The envelope** gains `containerName` and exactly one of a raw header block (IMAP, Gmail) or decoded addresses and subject (Graph). | The presenters must run today's header parsing on identical input; a second RFC 2047 decode would alter a literal `=?…?=`. |
+| M5 | **Fetch modes.** `fetch(id, {mode: 'get' \| 'original' \| 'attachment', field?})`. | Today's original-message load and attachment read skip the summaries `FETCH` that `mail_get` issues; `field` carries `replyToId` and `forwardId` into `not_found` and `stale_id` exactly. |
+| M6 | **The update call with per-source destinations.** `update(ids, change, o?: {destinations?})` answers `{results, firstFatal}`. | `remove` (decisions 43–46) needs it: one `update` per source container would change the group order, the carry-over of a broken session and the all-failed aggregation that today's code performs in one pass. This corrects the earlier note (D§18) that `remove` changes no contract type. |
+| M7 | **Draft and sent-copy containers.** `saveDraft(m, {container})` and `saveSentCopy(m, {container})`: the category resolves the container, and charges the quota or claims, before the append. | Today's order is role folder, then quota or claim, then `APPEND`. |
+| M8 | **Cursor positions** are today's `p1` payload fields (IMAP `{f, uv, u}`; Graph `{f, t}`; Gmail `{f, t}`), and the category keeps the cursor encoder with today's `k` values. | Cursors must stay byte-identical. |
+
+The single-key quota (B2) already covers the quota note, and a narrower non-destructive mutation kind stays a later,
+reviewed amendment (the provider phase).
+
+### C§19.7 What exists after D4c-mail-1, and what the next two mail steps add
+
+This table replaces the rows of C§18.3 that D4c-mail-1 changed, and adds the rows it introduced.
+
+| Element | After D4c-mail-1 | D4c-mail-2 adds | D4c-mail-3 adds |
+|---|---|---|---|
+| Captured built-ins (`core/intrinsics.ts`), loaded first; the checker evaluated before the registry | **built** | | |
+| The built-ins check | **built, observing** (decision 48): one log line on a finding, nothing refused | the factory's check on the live path | |
+| Frozen exports of connector-importable modules | **built**, pinned by `connector-exports.test.ts` | | |
+| Connector static rules C10 to C13; the load-order and reach pins | **built** (C§19.5) | the mail connectors are the first real code they scan | |
+| Declaration types, `defineConnectorDecl`, `defineConnector`, `ConnectorOf`, `CapabilityOf`, the full manifest | **built** (types and kit) | the registry `CONNECTORS` with `icloud-mail` and `imap` | `graph-mail` and `gmail-mail` |
+| `KIT_LIMITS`, `linkedStatusError` and the closed hints | **built** | | the Graph and Gmail connectors use them |
+| `defineCategory`, `accountArg`, `untrusted` (category kit) | **built**; `accountArg` on the live audit path | the mail module | |
+| Category module, call-context and conformance types; capability vocabularies | **built, as types** | the mail category; the conformance kit (`test/kit/`) for the IMAP connectors | the HTTP worlds for Graph and Gmail |
+| Route-spec checker | built; compile rules `post_route_unreviewed`, `header_auth_disallowed`, request rule `query_method_override`; observe mode on every live DAV and linked-mail request | | enforcing for Graph and Gmail |
+| Header allowlist per auth kind | **built** (C§19.4) | | |
+| `POST` routes; method-override query keys | **`POST` banned; override keys banned** | | the reviewed `POST` rule and the narrower mutation kind: the provider phase |
+| Bearer header allowlist | empty: no `PUT`, `PATCH` or `DELETE` compiles on a bearer endpoint | | extended by a reviewed rule: the provider phase |
+| IMAP facade arguments | **copied** (C§19.5) | | |
+| Folder helpers on the IMAP handle; deep-frozen folder view | **built** | | |
+| Call-scoped IMAP session | not built (each `h.imap` opens one session of the requested kind) | **built** (opened eagerly) | |
+| Connector handles (`createConnectorHandles`) | built and tested; not on the live path | first use (IMAP) | first use (HTTP) |
+| Interim login fallback | **removed** | | |
+| Audit account plumbing | **built**; no caller passes an account | | |
+| `ctx.compose`, `ctx.send`, `ctx.quota`, `ctx.claimOnce`, the compose registry | types only | built, with the mail category | |
+| Mail-model amendments M1 to M8 (C§19.6) | not built | **built**, folded into C§6 | |
+| v2 id decoder (with an optional `listing` schema) | not built | built (decodes; nothing emits v2 ids) | |
+| `remove` (decisions 43–46) | in `src/mail/service.ts` (D4c-0c), untouched by this step | preserved through the category | |
+| Connector concurrency ceiling (`limits.concurrency` 1 to 4) | the Graph and Gmail declarations say 4 | | kept at 4 by default; checked against the recorded linked scenarios |
+| Live-shape findings R1 and R3 (D§6.11) | observed only | | decided by the defaults of D§13.7 |
+| Percent-encoded apostrophe note | a note only | | a corpus case |
+| Inspectors, snapshot recording, the `If-Match` comparison, findings R2, R4, R5 | unchanged from C§18.3 | | (D4c-calendar and D4c-contacts) |
 
 ## Appendix: the paper tests, and what is still open
 

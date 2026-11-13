@@ -271,7 +271,7 @@ const VALID_BYDAY = /^([+-])?(5[0-3]|[1-4][0-9]|[1-9])?(SU|MO|TU|WE|TH|FR|SA)$/;
 /** The (unanchored, one-digit) regex ical.js 2.2.1 RecurIterator#ruleDayOfWeek applies to a BYDAY entry. */
 const ICAL_RULE_DAY = /([+-]?[0-9])?(MO|TU|WE|TH|FR|SA|SU)/;
 const DOW: Readonly<Record<string, number>> = { SU: 1, MO: 2, TU: 3, WE: 4, TH: 5, FR: 6, SA: 7 };
-const DOW_NAMES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+const DOW_NAMES: readonly string[] = Object.freeze(['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA']);
 
 function parseByDay(raw: string): ByDayEntry | null {
   if (!VALID_BYDAY.test(raw)) return null;

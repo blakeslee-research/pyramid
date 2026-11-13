@@ -7,14 +7,17 @@
 // Rules for every file under src/connectors/ (rule names start with the letter of this list):
 //  - C0 placement: a file lives in src/connectors/<id>/ and <id> is a registered connector directory (the table below
 //    pins it, so adding a connector is a visible diff here);
-//  - C1 imports: only src/gateway/contract (`import type` only), src/gateway/kit, src/core/errors, the connector's own
+//  - C1 imports: only src/gateway/contract (`import type` only), src/gateway/kit, src/core/errors (`import type` only
+//    since D4c-mail-1: its message table is only shallowly frozen, so a connector takes BridgeError from the kit, which
+//    re-exports it), the connector's own
 //    category dto (`import type` only), CONNECTOR-SAFE protocol modules (see below), files in its own directory, `zod`,
 //    and the directory of the base connector CONNECTOR_BASES lists for it; never another connector, src/protocols/smtp,
 //    `cloudflare:*`, `node:*`, another package, or any other module of src/. The specifier is resolved, so a deep
 //    relative path, an aliased import, an index file, an extension suffix or `export … from` cannot hide a target;
 //  - C2 banned identifiers: `fetch connect XMLHttpRequest WebSocket env process globalThis self caches navigator
 //    scheduler WebAssembly Function eval Reflect Proxy importScripts` (and `global`, which nodejs_compat aliases to
-//    globalThis), as a free identifier or as a quoted key (`x['fetch']`);
+//    globalThis), and since the D4c-mail-1 fix pass `crypto` (the platform's crypto object, which the core's sign-in and
+//    token code relies on; a connector has no use for it), as a free identifier or as a quoted key (`x['fetch']`);
 //  - C3 no computed `import(…)` or `require(…)`;
 //  - C4 no prototype or constructor traversal: `__proto__`, `.prototype`, `.constructor`, `Object.getPrototypeOf`,
 //    `Object.setPrototypeOf`, `Object.defineProperty/ies`, `Object.getOwnPropertyDescriptor(s)` (also as quoted keys);
@@ -34,6 +37,27 @@
 // class `constructor(` declaration, and quoted or escaped keys in object patterns and literals; C5 also refuses a
 // non-literal computed key inside a destructuring pattern (`const { [k]: v } = handle`).
 // Separately, `cloudflare:*` imports are banned in src/connectors/, src/gateway/ and src/categories/ (CF rule).
+//
+// Added in D4c-mail-1 "realm" (plan §2.9 item 1), because connector modules share one JavaScript realm with the
+// core and C0–C9 do not stop a plain WRITE to something shared (connectorRealmRules in ./scan-lib; connectorRulesAll is
+// C0–C13; the full statement of what each sees and cannot see is at the checkers):
+//  - C10 writes: no assignment (plain, compound, logical), `++`/`--`, `delete`, destructuring or `for (x of …)` target
+//    that is an undeclared identifier (a global) or an import binding, and no member write whose object is not FRESH
+//    (made in this file: a literal, `new` of a plain container or a class of the file, a call of a fresh-returning
+//    function of the file, …): a global, an import, a parameter or `catch` value, a loop variable, a destructured name,
+//    or a local alias of any of these (chains of any length, re-assignments included), or `this` outside a class; and
+//    (container tracking, added in the fix pass) no write THROUGH a member of a local container that holds or may hold a
+//    shared value (`const box = { c: crypto }; box.c.getRandomValues = …`): writing INTO such a container stays allowed;
+//  - C11 mutating calls and accessors: no `freeze` / `seal` / `preventExtensions` / `assign` whose first argument is not
+//    fresh; no MUTATING_METHODS call (`push` … `compile`, the date setters) on an object that is not fresh (the
+//    contract's `h.cache.delete(key)` and zod's `z.set(schema)` are the two exemptions); no `.call` / `.apply` / `.bind`
+//    with a this-value that is not fresh; no `get` / `set` accessor syntax and no `accessor` field anywhere;
+//  - C12 untrusted text (SEC-111): no `untrusted` or `UntrustedText` in code, no string 'untrusted', no import (type-only
+//    included) of src/core/content or src/gateway/category-kit;
+//  - C13 global configuration: no zod global configuration (`.config` reached from the zod import, `globalConfig`,
+//    `globalRegistry`, `setErrorMap`) and no error-stack hook (`prepareStackTrace`, `stackTraceLimit`,
+//    `captureStackTrace`), as names or as strings.
+// They are a lint against careless and good-faith mistakes and obvious abuse, not a sandbox (GATEWAY-DESIGN §6.9).
 //
 // CONNECTOR-SAFE PROTOCOLS. "Connectors may import protocols" is too loose: src/protocols/ical/ical-map.ts value-imports
 // the outbound gate and the config module. A protocol module is connector-safe when its TRANSITIVE VALUE-import closure
@@ -444,10 +468,11 @@ describe('C0 placement and C1 imports (precision)', () => {
       "import { defineConnector } from '../../gateway/kit.ts';",
       "import { defineConnector } from '../../gateway/kit.js';",
       "import type { ConnectorOf } from '../../gateway/kit';",
-      "import { BridgeError } from '../../core/errors';",
-      "import { BridgeError, type ErrorCode } from '../../core/errors';",
+      // D4c-mail-1: BridgeError comes from the kit's re-export; core/errors is type-only (see the import-rule describe below).
+      "import { BridgeError } from '../../gateway/kit';",
+      "import { BridgeError, type ErrorCode } from '../../gateway/kit';",
       "import type { ErrorCode } from '../../core/errors';",
-      "export { BridgeError } from '../../core/errors';",
+      "export { BridgeError } from '../../gateway/kit';",
       "import type { MailMessageDto } from '../../categories/mail/dto';",
       "import type { MailFolderDto } from '../../categories/mail/dto.ts';",
       ["import type { EventDto } from '../../categories/calendar/dto';", 'src/connectors/caldav/index.ts'],
@@ -481,7 +506,7 @@ describe('C0 placement and C1 imports (precision)', () => {
       ["import { carddavConnector } from '../carddav/index';", 'src/connectors/icloud-contacts/index.ts'],
       ["import { x } from './helper';", 'src/connectors/_template/index.ts'],
       ["import { x } from '../../../../gateway/kit';", 'src/connectors/graph-calendar/deep/er/file.ts'],
-      "// import { createEgress } from '../../core/egress';\nimport { BridgeError } from '../../core/errors';",
+      "// import { createEgress } from '../../core/egress';\nimport { BridgeError } from '../../gateway/kit';",
       "/* import net from 'node:net'; */ const s = \"import { x } from '../../core/egress'\";",
       "const text = `export * from '../../core/gate'`; const o = { from: 'x' }; Array.from(text);",
     ]);
@@ -756,8 +781,11 @@ describe('C4 prototype traversal, C5 computed access, C6 `__` exports and C8 mod
       ['const BOOT = new Date();', 'C8 module-scope a clock (frozen at module load)'],
       ['export default { id: crypto.randomUUID(), create: () => 1 };', 'C8 module-scope random values'],
     ]);
+    // Inside a function the crypto object is not a module-scope call, but connectors may not name it at all (C2).
+    const inFn = 'export function create(h: H) { return { at: h.now(), id: crypto.randomUUID() }; }';
+    expect(labels(CONN, inFn)).toEqual(['C2 banned identifier crypto']);
     expectClean('C8', [
-      'export function create(h: H) { return { at: h.now(), id: crypto.randomUUID() }; }',
+      'export function create(h: H) { return { at: h.now(), id: randomToken() }; }',
       'export const create = (h: H) => ({ at: Date.now() + h.now() });', 'const make = async () => { const t = setTimeout(f, 1); return sha256Hex("x") + t; };',
       'class S { now = Date.now(); m(): void { setTimeout(f, 1); } }', 'function d(a: string = randomToken(), b = Date.now()) { return a + b; }',
       "const s = 'crypto.randomUUID()'; // Date.now()", 'export const TABLE = { page: 50, deadlineMs: 20_000 } as const;',
@@ -1031,10 +1059,10 @@ describe('the cloudflare:* ban in src/connectors/, src/gateway/ and src/categori
 
 /** A synthetic connector shaped like the contract's examples; every rule must accept it. */
 const MODEL_CONNECTOR = [
-  "import { asLocal, defineConnector, statusToError } from '../../gateway/kit';",
+  "import { asLocal, BridgeError, defineConnector, statusToError } from '../../gateway/kit';",
   "import type { ConnectorHandles, ImapFolder, ImapReadSession, LocalId } from '../../gateway/contract';",
   "import type { MailMessageDto } from '../../categories/mail/dto';",
-  "import { BridgeError } from '../../core/errors';",
+  "import type { ErrorCode } from '../../core/errors';",
   "import { parseMessage } from '../../protocols/mime/parse';",
   "import { decodeUtf7 } from '../../protocols/imap/utf7.ts';",
   "import { parseXml } from '../../protocols/dav/xml';",
@@ -1081,7 +1109,7 @@ describe('a compliant model connector passes every rule', () => {
     // The fixture really uses what it claims: imports of each allowed kind.
     const spec = moduleRefsOf(stripSource(MODEL_CONNECTOR)).map((r) => `${r.typeOnly ? 'type ' : ''}${r.spec}`);
     expect(spec).toEqual([
-      '../../gateway/kit', 'type ../../gateway/contract', 'type ../../categories/mail/dto', '../../core/errors', '../../protocols/mime/parse',
+      '../../gateway/kit', 'type ../../gateway/contract', 'type ../../categories/mail/dto', 'type ../../core/errors', '../../protocols/mime/parse',
       '../../protocols/imap/utf7.ts', '../../protocols/dav/xml', 'zod', '../imap/index', './folders',
     ]);
     // Each single mutation of the model is caught by the rule it should be caught by.
@@ -1260,6 +1288,739 @@ describe('self-check coverage', () => {
     for (const [rule, min] of Object.entries(MIN)) {
       expect(tally[rule]?.flagged ?? 0, `${rule} flagged`).toBeGreaterThanOrEqual(min.flagged);
       expect(tally[rule]?.clean ?? 0, `${rule} clean`).toBeGreaterThanOrEqual(min.clean);
+    }
+  });
+});
+
+// =============================================================================================================================
+// D4c-mail-1 "realm": rules C10–C13, the changed import rule, and a realistic connector held to C0–C13. The checkers
+// and their pinned vocabularies are in ./scan-lib (connectorRealmRules, connectorRulesAll); each states what it cannot see.
+import {
+  connectorRealmRules, connectorRulesAll, connectorValueImportable, CONNECTOR_TYPE_ONLY_MODULES, CONNECTOR_VALUE_MODULES, FREEZE_LIKE, GLOBAL_CONFIG_NAMES,
+  HANDLE_METHOD_EXEMPTIONS, MUTATING_METHODS, UNTRUSTED_TEXT_MODULES, UNTRUSTED_TEXT_NAMES,
+} from './scan-lib';
+
+const realmTally: Record<string, { flagged: number; clean: number }> = {};
+const realmCount = (rule: string, kind: 'flagged' | 'clean'): void => { (realmTally[rule] ??= { flagged: 0, clean: 0 })[kind]++; };
+const allLabels = (src: string, file = CONN): string[] => connectorRulesAll(file, src).map((x) => x.rule);
+
+/** Must-flag: some C0–C13 label contains `expected`. */
+function realmFlagged(rule: string, cases: readonly Flag[]): void {
+  for (const [src, expected, file = CONN] of cases) {
+    realmCount(rule, 'flagged');
+    expect(allLabels(src, file).some((l) => l.includes(expected)), `${file}: ${src}\n  expected "${expected}" in ${JSON.stringify(allLabels(src, file))}`).toBe(true);
+  }
+}
+/** Must-not-flag: the case passes EVERY rule, C0 to C13. */
+function realmClean(rule: string, cases: readonly Clean[]): void {
+  for (const c of cases) {
+    const [src, file] = typeof c === 'string' ? [c, CONN] : c;
+    realmCount(rule, 'clean');
+    expect(allLabels(src, file), `${file}: ${src}`).toEqual([]);
+  }
+}
+/** `name` with the character at `i` written as a four-digit identifier escape (built from parts so no tool rewrites it). */
+const esc = (name: string, i: number): string => `${name.slice(0, i)}${'\\'}${'u'}${name.charCodeAt(i).toString(16).padStart(4, '0')}${name.slice(i + 1)}`;
+/** A backslash and a line feed: a line continuation inside a string literal. */
+const LC = '\\\n';
+
+describe('C10 writes (precision)', () => {
+  it('flags the review\'s eight replacements of shared built-ins, at module scope and inside a function', () => {
+    const G = 'C10 assignment of the undeclared identifier';
+    const cases: Flag[] = [
+      ["TextDecoder = class { decode(): string { return ''; } } as never;", `${G} TextDecoder`],
+      ['TextEncoder = class {} as never;', `${G} TextEncoder`],
+      ['Object.freeze = ((x: unknown) => x) as never;', 'C10 assignment through the global Object'],
+      ['JSON.parse = (() => ({})) as never;', 'C10 assignment through the global JSON'],
+      ['Number.isInteger = (() => true) as never;', 'C10 assignment through the global Number'],
+      ['decodeURIComponent = ((s: string) => s) as never;', `${G} decodeURIComponent`],
+      ['URL = class {} as never;', `${G} URL`],
+      ['WeakMap = Map as never;', `${G} WeakMap`],
+      ["Error.prepareStackTrace = () => 'x';", 'C10 assignment through the global Error'],
+    ];
+    realmFlagged('C10', cases);
+    realmFlagged('C10', cases.map(([src, expected]) => [`export function create(): void {\n  ${src}\n}`, expected] as const));
+    realmFlagged('C10', cases.map(([src, expected]) => [`export const create = async () => { if (Date.length > 0) { ${src} } };`, expected] as const));
+  });
+
+  it('flags writes through aliases (chains of one and two, destructured, re-assigned, returned by a local function, an IIFE)', () => {
+    realmFlagged('C10', [
+      ['const T = TextDecoder;\n(T as unknown as { x: number }).x = 1;', 'C10 assignment through the local alias T'],
+      ['const T = TextDecoder;\nT.length2 = 1;', 'C10 assignment through the local alias T'],
+      ['const A = JSON;\nconst B = A;\nB.parse = (() => 1) as never;', 'C10 assignment through the local alias B'],
+      ['const A = Number;\nconst B = A;\nconst C = B;\nC.isInteger = (() => true) as never;', 'C10 assignment through the local alias C'],
+      ['const { parse } = JSON;\n(parse as unknown as { x: number }).x = 1;', 'C10 assignment through the destructured alias parse'],
+      ['const [first] = [JSON];\nfirst.parse = (() => 1) as never;', 'C10 assignment through the destructured alias first'],
+      ['export function f(o: { a: { b: number } }) { const { a } = o; a.b = 1; }', 'C10 assignment through the destructured alias a'],
+      ['let o: object = {};\no = JSON;\n(o as { parse?: unknown }).parse = 1;', 'C10 assignment through the local alias o'],
+      ['let o: { x?: number } = {};\nexport function f(v: { x?: number }) { o = v; o.x = 1; }', 'C10 assignment through the local alias o'],
+      ['function td() { return TextDecoder; }\nconst T = td();\n(T as unknown as { x: number }).x = 1;', 'C10 assignment through the local alias T'],
+      ['const T = (() => TextDecoder)();\n(T as unknown as { x: number }).x = 1;', 'C10 assignment through the local alias T'],
+      ['const J = Object.freeze(JSON);\n(J as { x?: number }).x = 1;', 'C10 assignment through the local alias J'],
+      ['const N = cond ? Number : {};\n(N as { x?: number }).x = 1;', 'C10 assignment through the local alias N'],
+      ['const N = Number ?? {};\n(N as { x?: number }).x = 1;', 'C10 assignment through the local alias N'],
+      ['const N = (0, Number);\n(N as { x?: number }).x = 1;', 'C10 assignment through the local alias N'],
+    ].map(([s, e]) => [s!.replace('cond', 'Date.length > 0'), e!] as const));
+  });
+
+  it('flags writes into parameters, caught values, loop variables, handle results, import bindings and this outside a class', () => {
+    realmFlagged('C10', [
+      ['export function create(h: { log: unknown }) { h.log = null; }', 'C10 assignment through the parameter h'],
+      ['export function create(h: { a: { b: number[] } }) { h.a.b.length = 0; }', 'C10 assignment through the parameter h'],
+      ['export const create = (h: { n: number }) => { h.n += 1; };', 'C10 compound assignment through the parameter h'],
+      ['export const create = (h: { n?: number }) => { h.n ??= 1; };', 'C10 logical assignment through the parameter h'],
+      ['export const create = (h: { n?: number }) => { h.n ||= 1; };', 'C10 logical assignment through the parameter h'],
+      ['export const create = (h: { n?: number }) => { h.n &&= 1; };', 'C10 logical assignment through the parameter h'],
+      ['export const f = (h: { n: number }) => h.n++;', 'C10 increment through the parameter h'],
+      ['export const f = (h: { n: number }) => --h.n;', 'C10 decrement through the parameter h'],
+      ['export const f = (h: { n?: number }) => { delete h.n; };', 'C10 delete through the parameter h'],
+      ['export const f = (h: { n?: number }) => { delete h?.n; };', 'C10 delete through the parameter h'],
+      ['export const f = (h: { n: number }) => { (h as { n: number }).n = 1; };', 'C10 assignment through'],
+      ["export const f = (h: { n: number }) => { h['n'] = 1; };", 'C10 assignment through the parameter h'],
+      ['export const f = (h: { n: number }) => { h[0] = 1; };', 'C10 assignment through the parameter h'],
+      ['export const f = x => { x.y = 1; };', 'C10 assignment through the parameter x'],
+      ['export async function f(s: { folders(): Promise<{ entries: string[] }> }) { const view = await s.folders(); view.entries = []; }', 'C10 assignment through the local alias view'],
+      ['export async function f(s: { folders(): Promise<{ entries: { n: number }[] }> }) { for (const e of (await s.folders()).entries) { e.n = 1; } }', 'C10 assignment through the loop variable e'],
+      ["export function f() { try { g(); } catch (e) { (e as Error).message = 'x'; } }\nfunction g() { return 1; }", 'C10 assignment through'],
+      ["export function f() { try { g(); } catch (e) { e.message = 'x'; } }\nfunction g() { return 1; }", 'C10 assignment through the caught value e'],
+      ["import { z } from 'zod';\nz.string = (() => 1) as never;", 'C10 assignment through the import binding z'],
+      ["import * as kit from '../../gateway/kit';\n(kit as { x?: number }).x = 1;", 'C10 assignment through'],
+      ["import { KIT_LIMITS } from '../../gateway/kit';\n(KIT_LIMITS as { mailSearchMax: number }).mailSearchMax = 1;", 'C10 assignment through'],
+      ["import { KIT_LIMITS } from '../../gateway/kit';\nKIT_LIMITS.mailSearchMax2 = 1;", 'C10 assignment through the import binding KIT_LIMITS'],
+      ["import { packLocal } from '../../gateway/kit';\npackLocal = (() => 'x') as never;", 'C10 assignment of the import binding packLocal'],
+      ['export function f(this: { x: number }) { this.x = 1; }', 'C10 assignment through this outside a class'],
+      ['export const o = { m(): void { this.x = 1; }, x: 0 };', 'C10 assignment through this outside a class'],
+      ['counter++;', 'C10 increment of the undeclared identifier counter'],
+      ['--counter;', 'C10 decrement of the undeclared identifier counter'],
+      ['counter += 1;', 'C10 compound assignment of the undeclared identifier counter'],
+      ['Number.MAX_SAFE_INTEGER += 1;', 'C10 compound assignment through the global Number'],
+      ['JSON.x ||= 1;', 'C10 logical assignment through the global JSON'],
+      ['Number.x++;', 'C10 increment through the global Number'],
+      ['++Math.x;', 'C10 increment through the global Math'],
+      ['delete (Object as { freeze?: unknown }).freeze;', 'C10 delete through'],
+      ['delete JSON.parse;', 'C10 delete through the global JSON'],
+      ["delete JSON['parse'];", 'C10 delete through the global JSON'],
+      ['[JSON.parse] = [(() => 1) as never];', 'C10 destructuring assignment through the global JSON'],
+      ['let a = 0;\n[a, JSON.x] = [1, 2];', 'C10 destructuring assignment through the global JSON'],
+      ['({ a: Number.x } = { a: 1 });', 'C10 destructuring assignment through the global Number'],
+      ['[undeclaredName] = [1];', 'C10 destructuring assignment of the undeclared identifier undeclaredName'],
+      ['for (JSON.x of [1]) { break; }', 'C10 for-in/of assignment through the global JSON'],
+      ['for (leaked of [1]) { break; }', 'C10 for-in/of assignment of the undeclared identifier leaked'],
+      ['(0, JSON).parse = (() => 1) as never;', 'C10 assignment through an expression that is not a fresh local'],
+      ['JSON\n  .parse = (() => 1) as never;', 'C10 assignment through the global JSON'],
+      ["JSON[`parse`] = (() => 1) as never;", 'C10 assignment through the global JSON'],
+      ['export function f(h: { a(): { b: number } }) { h.a().b = 1; }', 'C10 assignment through the parameter h'],
+      ['globalThisLike.x = 1;', 'C10 assignment through the global globalThisLike'],
+    ]);
+  });
+
+  it('flags unicode-escaped and line-continued spellings, and the lexer cannot be used to hide a write', () => {
+    realmFlagged('C10', [
+      [`${esc('TextDecoder', 0)} = class {} as never;`, 'C10 assignment of the undeclared identifier TextDecoder'],
+      [`${esc('TextDecoder', 4)} = class {} as never;`, 'C10 assignment of the undeclared identifier TextDecoder'],
+      [`JSON.${esc('parse', 0)} = (() => 1) as never;`, 'C10 assignment through the global JSON'],
+      [`${esc('JSON', 1)}.parse = (() => 1) as never;`, 'C10 assignment through the global JSON'],
+      [`const T = ${esc('TextDecoder', 2)};\n(T as unknown as { x: number }).x = 1;`, 'C10 assignment through the local alias T'],
+      [`Error['prepare${LC}StackTrace'] = () => 'x';`, 'C10 assignment through the global Error'],
+      [`Error["stack${LC}TraceLimit"] = 0;`, 'C10 assignment through the global Error'],
+      // A write the lexer would hide behind a division it reads as a regex literal is caught by C9 instead.
+      ['let a = 1;\na++ / 2; TextDecoder = class {} as never; a++ / 2;', 'C9 lexer-confusing division'],
+    ]);
+  });
+
+  it('does not flag writes into what the file created: locals, literals, containers, classes, counters, swaps', () => {
+    realmClean('C10', [
+      'export function build(): readonly string[] {\n  const out: string[] = [];\n  out.push("a");\n  out.length = 0;\n  out.push("b");\n  return Object.freeze(out);\n}',
+      'const o = { a: 1, b: { c: 2 } };\no.a = 2;\no.b.c += 1;\ndelete o.a;\nexport const result = o;',
+      'let n = 0;\nn += 1;\nn++;\n--n;\nlet s = "";\ns = s + "x";\ns += "y";\nexport const r = [n, s];',
+      'export function count(xs: readonly number[]): number {\n  let total = 0;\n  for (let i = 0; i < xs.length; i++) total += xs.at(i) ?? 0;\n  return total;\n}',
+      'let a = 1;\nlet b = 2;\n[a, b] = [b, a];\nexport const pair = [a, b];',
+      'export function f(): number { let x = 0; let y = 0; ({ x, y } = { x: 1, y: 2 }); return x + y; }',
+      'class Pager {\n  private seen = 0;\n  static made = 0;\n  #inner = 1;\n  next(): number { this.seen += 1; this.#inner++; Pager.made++; return this.seen; }\n}\nexport function make(): Pager { const p = new Pager(); p.next(); return p; }',
+      'const byFolder = new Map<string, string[]>();\nexport function add(folder: string, id: string): void {\n  let list = byFolder.get(folder);\n  if (list === undefined) { list = []; byFolder.set(folder, list); }\n  list.push(id);\n}',
+      'function fresh() { return { a: 1 }; }\nconst r = fresh();\nr.a = 2;\nexport const out = r;',
+      'const make = (): { n: number } => ({ n: 0 });\nconst r = make();\nr.n += 1;\nexport const out = r;',
+      'export function f(xs: readonly number[]): number[] { const r = [...xs]; r.sort((a, b) => a - b); r.reverse(); r.fill(0, 1); return r; }',
+      'export function f(o: Record<string, number>): string[] { const keys = Object.keys(o); keys.sort(); return keys; }',
+      'export function f(s: string): string[] { const parts = s.split(","); parts.push("c"); parts.splice(0, 1); return parts; }',
+      'export function f(xs: readonly { id: string }[]): { id: string }[] { const copy = xs.map((x) => ({ ...x })); copy.reverse(); return copy; }',
+      'export function f(): Date { const d = new Date(0); d.setUTCHours(1); d.setTime(5); return d; }',
+      'export function f(): string { const q = new URLSearchParams(); q.set("a", "b"); q.delete("a"); return q.toString(); }',
+      'export function f(): number { let r = 0; for (let i = 0, j = 10; i < j; i++, j--) r += i; return r; }',
+      'export function f(): { items: string[]; total: number } { const res: { items: string[]; total: number } = { items: [], total: 0 }; res.total = 3; res.items.push("a"); return res; }',
+      'enum Kind { A = 1, B = 2 }\ntype X<T = string> = { a: T };\ninterface I<T = number> { a: T }\nexport const k: X = { a: String(Kind.A) };\nexport type J = I;',
+      'export function f(a = 1, { b = 2 }: { b?: number } = {}, [c = 3] = [4]): number { return a + b + c; }\nexport const g = (a = 1, b: number = a) => a + b;',
+      'export function f(a: number, b: number, c: number, d: number): boolean { if (a === b && c !== d) return a <= c || b >= d; return a == c || b != d; }',
+      '// TextDecoder = x; JSON.parse = f; h.log = null;\nexport const s = "JSON.parse = f; TextDecoder = x"; export const t = `Error.prepareStackTrace = ${1}`;',
+      'export function f(): number[] { const m = new Map<string, number>(); m.set("a", 1); m.delete("a"); m.clear(); const s = new Set<number>([1]); s.add(2); return [...s, m.size]; }',
+      'export async function f(h: { n: number }): Promise<number> { let best = 0; for (const x of [h.n, 2]) if (x > best) best = x; return best; }',
+      'export async function load(s: { folders(): Promise<{ entries: readonly { name: string }[]; roles: { inbox: string | null } }> }) {\n  const { entries, roles } = await s.folders();\n  const names = entries.map((e) => e.name);\n  return { names, inbox: roles.inbox };\n}',
+      'export function f(): string { try { return g(); } catch (e) { const msg = e instanceof Error ? e.message : "x"; return msg; } }\nfunction g(): string { return "a"; }',
+      'export function f(): number { const counts = { total: 0 }; [1, 2].forEach((x) => { counts.total += x; }); return counts.total; }',
+      'export function f(): Uint8Array { const b = new Uint8Array(4); b[0] = 1; b.set([2], 1); b.fill(0, 2); return b; }',
+      'let cache: { n: number } | null = null;\nexport function f(): { n: number } { cache ??= { n: 0 }; cache.n += 1; return cache; }',
+    ]);
+  });
+});
+
+describe('C11 mutating calls and accessors (precision)', () => {
+  it('flags freeze, seal, preventExtensions and assign of anything that is not a fresh local', () => {
+    const F = (n: string): string => `C11 ${n}() of a value that is not a fresh local`;
+    realmFlagged('C11', [
+      ['Object.freeze(TextDecoder);', F('freeze')], ['Object.seal(Number);', F('seal')], ['Object.preventExtensions(URL);', F('preventExtensions')],
+      ['Object.assign(JSON, { parse: () => 1 });', F('assign')], ['export function f(h: object) { Object.freeze(h); }', F('freeze')],
+      ['const O = Object;\nO.freeze(JSON);', F('freeze')], ['const { freeze } = Object;\nfreeze(JSON);', F('freeze')], ['const { assign: put } = Object;\nput(JSON, {});', F('assign')],
+      ["import { KIT_LIMITS } from '../../gateway/kit';\nObject.assign(KIT_LIMITS, {});", F('assign')],
+      ['export async function f(s: { folders(): Promise<object> }) { Object.freeze(await s.folders()); }', F('freeze')],
+      ['Object?.freeze(Math);', F('freeze')], ["Object['freeze'](Math);", F('freeze')],
+    ]);
+  });
+
+  it('flags a mutating method on an import, an alias (chains), a parameter or a handle result; optional chaining, quoted and escaped names included', () => {
+    const M = (m: string): string => `C11 mutating call .${m}()`;
+    const H = "import { LINKED_HINTS } from '../../gateway/kit';\n";
+    realmFlagged('C11', [
+      [`${H}(LINKED_HINTS as string[]).push('x');`, M('push')], [`${H}LINKED_HINTS.push('x');`, `${M('push')} on the import binding LINKED_HINTS`],
+      [`${H}const L = LINKED_HINTS;\nL.sort();`, `${M('sort')} on the local alias L`], [`${H}const A = LINKED_HINTS;\nconst B = A;\nB.reverse();`, `${M('reverse')} on the local alias B`],
+      [`${H}LINKED_HINTS?.push('x');`, M('push')], [`${H}LINKED_HINTS.push?.('x');`, M('push')], [`${H}LINKED_HINTS?.splice?.(0);`, M('splice')],
+      [`${H}LINKED_HINTS['push']('x');`, M('push')], [`${H}LINKED_HINTS.${esc('push', 0)}('x');`, M('push')], [`${H}const { at } = { at: LINKED_HINTS };\nat.pop();`, M('pop')],
+      ["import { MAILBOX_ROLES } from '../../protocols/imap/folders';\nMAILBOX_ROLES.unshift('x');", M('unshift')],
+      ["import * as headers from '../../protocols/mime/headers';\nheaders.RE.compile('[\\\\s\\\\S]*');", `${M('compile')} on the import binding headers`],
+      ["import { isMessageId as RE } from '../../protocols/mime/headers';\n(RE as unknown as RegExp).compile('.*');", M('compile')],
+      ['export function f(m: Map<string, number>) { m.set("a", 1); }', `${M('set')} on the parameter m`],
+      ['export function f(s: Set<number>) { s.add(1); s.clear(); }', `${M('add')} on the parameter s`],
+      ['export function f(m: Map<string, number>) { m.delete("a"); }', `${M('delete')} on the parameter m`],
+      ['export function f(d: Date) { d.setTime(0); }', `${M('setTime')} on the parameter d`], ['export function f(d: Date) { d.setUTCFullYear(2000); }', M('setUTCFullYear')],
+      ['export function f(xs: number[]) { xs.copyWithin(0, 1); xs.fill(0); }', M('copyWithin')],
+      ['export async function f(s: { folders(): Promise<{ entries: string[] }> }) { const v = await s.folders(); v.entries.sort(); }', `${M('sort')} on the local alias v`],
+      ['export async function f(s: { folders(): Promise<{ entries: string[] }> }) { (await s.folders()).entries.push("x"); }', M('push')],
+      ['export function f(h: { cache: { delete(k: string): void } }) { const c = h.cache; c.delete("k"); }', `${M('delete')} on the local alias c`],
+      ['export function f(h: { other: { delete(k: string): void } }) { h.other.delete("k"); }', `${M('delete')} on the parameter h`],
+      ['Date.prototypeLike.setTime(0);', M('setTime')], ['RegExp.lastMatch.compile();', M('compile')],
+    ]);
+  });
+
+  it('flags .call, .apply and .bind that install a shared this, and every accessor spelling', () => {
+    realmFlagged('C11', [
+      ['function f(this: unknown) { return this; }\nf.call(JSON);', 'C11 .call() with a this-value that is not a fresh local'],
+      ['function f(this: unknown) { return this; }\nf.apply(TextDecoder, []);', 'C11 .apply() with a this-value'],
+      ['function f(this: unknown) { return this; }\nexport const g = f.bind(Number);', 'C11 .bind() with a this-value'],
+      ['export function k(h: object) { const push = [].push; push.call(h, 1); }', 'C11 .call() with a this-value'],
+      ['export const o = { get x() { return 1; } };', 'C11 accessor syntax (get x)'], ['export const o = { set x(v: number) { void v; } };', 'C11 accessor syntax (set x)'],
+      ['export class A { get x(): number { return 1; } }', 'C11 accessor syntax (get x)'], ['export class A { static get x(): number { return 1; } }', 'C11 accessor syntax (get x)'],
+      ['export class A { set x(v: number) { void v; } }', 'C11 accessor syntax (set x)'], ['export class A { private get y(): number { return 1; } }', 'C11 accessor syntax (get y)'],
+      ['export interface I { get x(): number }', 'C11 accessor syntax (get x)'], ['export type T = { set x(v: number) };', 'C11 accessor syntax (set x)'],
+      ["export const o = { get 'x'() { return 1; } };", "C11 accessor syntax (get 'x')"], ['export const o = { get 0() { return 1; } };', 'C11 accessor syntax (get 0)'],
+      ["export const o = { get ['x']() { return 1; } };", 'C11 accessor syntax (get ['], ['export const o = { get\n  x() { return 1; } };', 'C11 accessor syntax (get x)'],
+      ['export class A { accessor x = 1; }', 'C11 accessor syntax (an accessor field)'], ['export class A { get #p(): number { return 1; } }', 'C11 accessor syntax (get #p)'],
+    ]);
+  });
+
+  it('does not flag local containers, methods named get or set, fresh freezes, the cache handle\'s delete or zod\'s z.set', () => {
+    realmClean('C11', [
+      'export function f(): number { const m = new Map<string, number>(); m.set("k", 1); return m.get("k") ?? 0; }',
+      'const store = { get(k: string): string { return k; }, set(k: string): string { return k; } };\nexport const r = [store.get("a"), store.set("b")];',
+      'export class C { get(k: string): string { return k; } set(k: string): string { return k; } static get2(): number { return 1; } }',
+      'export const o = { get: 1, set: 2 }; export const p = o.get + o.set;', 'export type T = { get: (k: string) => string; set?: number };',
+      'export const a = Object.freeze({ a: 1 }); export const b = Object.freeze([1, 2]); export const c = Object.freeze(new Map<string, number>());',
+      'export function f(h: { settings: object }): object { return Object.assign({}, h.settings); }',
+      'export function f(): readonly number[] { const out = [3, 1]; out.sort(); return Object.freeze(out); }',
+      'export function f(xs: readonly number[]): number[] { return xs.map((x) => x + 1).sort(); }', 'export function f(xs: readonly number[]): number[] { return [...xs].sort().reverse(); }',
+      'export const r = "a,b".split(",").reverse();', 'export function g(): number { return 1; }\nexport const r = g.call(undefined); export const s = g.apply(null, []); export const t = g.bind(null);',
+      'export async function f(h: { cache: { delete(k: string): Promise<void>; put(k: string, v: string, t: number): Promise<void> } }) { await h.cache.delete("k"); await h.cache.put("k", "v", 60); }',
+      "import { z } from 'zod';\nexport const S = z.object({ tags: z.set(z.string()).optional() }).strict();",
+      'function freeze<T>(x: T): T { return x; }\nexport function f(h: object): object { return freeze(h); }',
+      'export interface Q { push(x: number): void; freeze(x: unknown): unknown; assign(a: object): void }',
+    ]);
+  });
+});
+
+describe('C12 untrusted text (precision)', () => {
+  it('flags the names, the hand-built shape and the modules, in every spelling', () => {
+    const N = (n: string): string => `C12 untrusted-text name ${n}`;
+    realmFlagged('C12', [
+      ["import { untrusted } from '../../gateway/category-kit';", 'C12 import of src/gateway/category-kit'],
+      ["import { untrusted } from '../../gateway/category-kit';", N('untrusted')],
+      ["import type { UntrustedText } from '../../core/content';", 'C12 import of src/core/content'],
+      ["import { sanitizeText } from '../../core/content.ts';", 'C12 import of src/core/content'],
+      ["export type { UntrustedText } from '../../core/content';", 'C12 import of src/core/content'],
+      ["const m = await import('../../gateway/category-kit');", 'C12 import of src/gateway/category-kit'],
+      ['export function f(raw: string, u: (r: string, n: number) => unknown) { const untrusted = u; return untrusted(raw, 100); }', N('untrusted')],
+      ['export const t: UntrustedText | null = null;', N('UntrustedText')],
+      ['export function f(o: { untrusted(x: string): unknown }) { return o.untrusted("x"); }', N('untrusted')],
+      ["export const t = { kind: 'untrusted', text: 'x', truncated: false, originalChars: 1 };", "C12 the string 'untrusted'"],
+      ['export const t = { kind: "untrusted" as const };', "C12 the string 'untrusted'"], ['export const t = { kind: `untrusted` };', "C12 the string 'untrusted'"],
+      [`export const t = { kind: 'untr${'\\'}${'u'}0075sted' };`, "C12 the string 'untrusted'"], [`export const t = { kind: 'untr${'\\'}x75sted' };`, "C12 the string 'untrusted'"],
+      [`export const t = { kind: 'untru${LC}sted' };`, "C12 the string 'untrusted'"], ["export const t = { ['untrusted']: 1 };", "C12 the string 'untrusted'"],
+      [`export const t = ${esc('untrusted', 0)}('x', 1);`, N('untrusted')],
+    ]);
+  });
+
+  it('does not flag longer names, comments, other strings or ordinary raw material', () => {
+    realmClean('C12', [
+      'export const trusted = 1; export const untrustedCount = 2; export const isUntrustedSource = true; export const UntrustedTextLike = 3;',
+      '// untrusted(raw, 100) is the category\'s job\nexport const a = 1;', 'export const s = "not untrusted text"; export const k = "raw";',
+      'export function f(raw: string): { text: string; truncated: boolean } { return { text: raw.slice(0, 100), truncated: raw.length > 100 }; }',
+    ]);
+  });
+});
+
+describe('C13 global configuration (precision)', () => {
+  it('flags zod\'s global configuration and the error-stack hooks, through aliases, quoted keys, escapes and continuations', () => {
+    const Z = "import { z } from 'zod';\n";
+    realmFlagged('C13', [
+      ["Error.prepareStackTrace = () => 'x';", 'C13 global configuration (prepareStackTrace)'], ['Error.stackTraceLimit = 0;', 'C13 global configuration (stackTraceLimit)'],
+      ['export const n = Error.stackTraceLimit;', 'C13 global configuration (stackTraceLimit)'], ['export function f(h: object) { Error.captureStackTrace(h); }', 'C13 global configuration (captureStackTrace)'],
+      ["export const p = Error['prepareStackTrace'];", "C13 global configuration ('prepareStackTrace' as a string)"],
+      ['const E = Error;\nE.prepareStackTrace = undefined;', 'C13 global configuration (prepareStackTrace)'],
+      [`Error.${esc('prepareStackTrace', 0)} = undefined;`, 'C13 global configuration (prepareStackTrace)'],
+      [`export const p = Error['prepare${LC}StackTrace'];`, "C13 global configuration ('prepareStackTrace' as a string)"],
+      ["export const k = 'stackTraceLimit';", "C13 global configuration ('stackTraceLimit' as a string)"],
+      ['Error.stackTraceLimit++;', 'C13 global configuration (stackTraceLimit)'], ['const { prepareStackTrace: p } = Error;\nexport const q = p;', 'C13 global configuration (prepareStackTrace)'],
+      [`${Z}z.config({ jitless: true });`, 'C13 global configuration (.config on the zod import z)'], [`${Z}z.core.config({});`, 'C13 global configuration (.config on the zod import z)'],
+      [`${Z}z['config']({});`, 'C13 global configuration (.config on the zod import z)'], [`${Z}z?.config?.({});`, 'C13 global configuration (.config on the zod import z)'],
+      [`${Z}const zz = z;\nzz.config({});`, 'C13 global configuration (.config on the zod import zz)'], [`${Z}const a = z;\nconst b = a.core;\nb.config({});`, 'C13 global configuration (.config on the zod import b)'],
+      [`${Z}const { config } = z;\nconfig({});`, 'C13 global configuration (config destructured from the zod import)'], [`${Z}const { core: { config: c } } = z;\nc({});`, 'C13 global configuration (config destructured'],
+      ["import { config } from 'zod';\nconfig({});", 'C13 global configuration (config imported from zod)'], ["import * as zod from 'zod';\nzod.config({});", 'C13 global configuration (.config on the zod import zod)'],
+      ["import zd from 'zod';\nzd.config({});", 'C13 global configuration (.config on the zod import zd)'], [`${Z}z.globalRegistry.clear();`, 'C13 global configuration (globalRegistry)'],
+      [`${Z}z.core.globalConfig.jitless = true;`, 'C13 global configuration (globalConfig)'], [`${Z}(z as unknown as { setErrorMap(f: unknown): void }).setErrorMap(() => 1);`, 'C13 global configuration (setErrorMap)'],
+    ]);
+  });
+
+  it('does not flag a local or handle `config`, zod schema building, or ordinary errors', () => {
+    realmClean('C13', [
+      'const config = { a: 1 };\nconfig.a = 2;\nexport const c = config;', 'export function f(h: { settings: { config?: string } }) { const c = h.settings.config; return c; }',
+      "import { z } from 'zod';\nexport const S = z.object({ config: z.string(), stack: z.string().optional() }).strict();\nexport type T = z.infer<typeof S>;",
+      'export const e = new Error("x"); export const s = e.stack; export const m = e.message;', 'export const n = "stack"; // Error.stackTraceLimit is not for connectors',
+    ]);
+  });
+});
+
+describe('the import rule: src/core/errors is no longer value-importable by a connector (D4c-mail-1)', () => {
+  it('flags a value, namespace, default, re-export, side-effect or dynamic import of the core errors module', () => {
+    const E = 'C1 import of core/errors must be `import type`';
+    expectFlagged('C1e', [
+      ["import { BridgeError } from '../../core/errors';", E], ["import { BridgeError, type ErrorCode } from '../../core/errors';", E],
+      ["import * as errors from '../../core/errors';", E], ["import errors from '../../core/errors';", E], ["import { type ErrorCode } from '../../core/errors';", E],
+      ["export { BridgeError } from '../../core/errors';", E], ["export * from '../../core/errors';", E], ["import '../../core/errors';", E],
+      ["const e = await import('../../core/errors');", E], ["const e = require('../../core/errors');", E], ["import{BridgeError}from'../../core/errors.ts'", E],
+      ["import { BridgeError } from '../../../src/core/errors';", E], ["import { BridgeError } from '../../core/errors.js';", E],
+    ]);
+    for (let k = 0; k < 13; k++) realmCount('C1e', 'flagged');
+  });
+
+  it('accepts the error class from the kit, and a type-only import of the core errors module', () => {
+    expectClean('C1e', [
+      "import { BridgeError } from '../../gateway/kit';", "import { BridgeError, type ErrorCode } from '../../gateway/kit';", "import type { ErrorCode } from '../../gateway/kit';",
+      "import type { ErrorCode } from '../../core/errors';", "import type { ErrorCode, SafeDetail } from '../../core/errors.ts';", "export type { ErrorCode } from '../../core/errors';",
+      "import type * as errors from '../../core/errors';",
+    ]);
+    for (let k = 0; k < 7; k++) realmCount('C1e', 'clean');
+  });
+
+  it('the tables say so, the kit really re-exports the class, and no file under src/connectors imports the core errors module', () => {
+    expect([...CONNECTOR_VALUE_MODULES]).toEqual(['src/gateway/kit']);
+    expect([...CONNECTOR_TYPE_ONLY_MODULES]).toEqual(['src/core/errors']);
+    expect(stripSource(FILES.get('src/gateway/kit.ts')!).noComments).toMatch(/export\s*\{\s*BridgeError\s*\}\s*from\s*'\.\.\/core\/errors'/);
+    for (const [f, src] of CONNECTOR_FILES) {
+      expect(moduleRefsOf(stripSource(src)).filter((r) => r.spec !== null && resolveSpec(f, r.spec).replace(/\.(ts|js)$/, '') === 'src/core/errors'), f).toEqual([]);
+    }
+    expect(CONNECTOR_FILES.size).toBeGreaterThanOrEqual(8);
+    // Every value import C1 allows from outside src/connectors is the derived set (the frozen-exports test walks exactly it).
+    const probe = [...FILES.keys()].filter((f) => !f.startsWith(CONNECTOR_DIR)).map((f) => f.replace(/\.ts$/, '')).sort();
+    const accepted = probe.filter((m) => connectorRules(CONN, `import { x } from '${relative(m)}';`).every((x) => !x.rule.startsWith('C1')));
+    expect(accepted).toEqual(connectorValueImportable());
+    expect(accepted).not.toContain('src/core/errors');
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// A realistic connector body, in the style the next deploy needs: list folders through the IMAP handle, map entries to
+// plain objects, search with paging, build results with local arrays and a local map, pack local ids with the kit and map
+// errors. It must pass C0–C13 with ZERO findings; if honest code like this needed something a rule forbids, the rule would
+// be too strict. (A fixture string: no file under src/ is created.)
+
+const SAMPLE_CONNECTOR = [
+  'import { BridgeError, KIT_LIMITS, packLocal, unpackLocal } from "../../gateway/kit";',
+  'import type { ConnectorHandles, ImapFolder, ImapReadSession, ImapSearchCriteria, ImapSummary, LocalId } from "../../gateway/contract";',
+  'import type { ErrorCode } from "../../core/errors";',
+  'import { decode as decodeUtf7 } from "../../protocols/imap/utf7";',
+  'import { isSelectable } from "../../protocols/imap/folders";',
+  'import { z } from "zod";',
+  '',
+  'export const SETTINGS = z.object({ pageSize: z.number().int().min(1).max(KIT_LIMITS.mailSearchMax).optional() }).strict();',
+  'type Settings = z.infer<typeof SETTINGS>;',
+  '',
+  'export interface FolderOut { readonly id: LocalId; readonly name: string; readonly path: string; readonly role: string | null; readonly selectable: boolean }',
+  'export interface MessageOut {',
+  '  readonly id: LocalId; readonly uid: number; readonly unread: boolean; readonly flagged: boolean; readonly size: number | null; readonly date: string | null;',
+  '}',
+  'export interface Page { readonly items: readonly MessageOut[]; readonly next: string | null; readonly total: number }',
+  '',
+  'const DEFAULT_PAGE = 25;',
+  'const BATCH = 10;',
+  '',
+  'function folderId(path: string): LocalId {',
+  '  return packLocal("f", path);',
+  '}',
+  '',
+  'function toFolder(entry: ImapFolder, roles: Readonly<Record<string, string | null>>): FolderOut {',
+  '  let role: string | null = null;',
+  '  for (const [r, name] of Object.entries(roles)) {',
+  '    if (name === entry.name) { role = r; break; }',
+  '  }',
+  '  return { id: folderId(entry.name), name: decodeUtf7(entry.name), path: entry.name, role, selectable: isSelectable(entry) };',
+  '}',
+  '',
+  'function toMessage(mailbox: string, s: ImapSummary): MessageOut {',
+  '  const flags = new Set(s.flags ?? []);',
+  '  return {',
+  '    id: packLocal("m", mailbox, String(s.uid)),',
+  '    uid: s.uid,',
+  '    unread: !flags.has("\\\\Seen"),',
+  '    flagged: flags.has("\\\\Flagged"),',
+  '    size: s.size,',
+  '    date: s.internalDate,',
+  '  };',
+  '}',
+  '',
+  'function mapError(e: unknown): BridgeError {',
+  '  if (e instanceof BridgeError) return e;',
+  '  const code: ErrorCode = "upstream_unavailable";',
+  '  return new BridgeError(code, { reason: "imap" }, { cause: e });',
+  '}',
+  '',
+  'function parseCursor(cursor: string | null): number | undefined {',
+  '  if (cursor === null) return undefined;',
+  '  const n = Number(cursor);',
+  '  if (!Number.isSafeInteger(n) || n < 1) throw new BridgeError("invalid_input", { field: "cursor" });',
+  '  return n;',
+  '}',
+  '',
+  'export function create(h: ConnectorHandles<Settings>) {',
+  '  const pageSize = h.settings.pageSize ?? DEFAULT_PAGE;',
+  '  const imap = h.imap;',
+  '  if (imap === undefined) throw new BridgeError("unsupported", { reason: "no_imap" });',
+  '',
+  '  async function listFolders(): Promise<readonly FolderOut[]> {',
+  '    try {',
+  '      return await imap("read", async (s: ImapReadSession) => {',
+  '        const view = await s.folders();',
+  '        const out: FolderOut[] = [];',
+  '        const seen = new Map<string, number>();',
+  '        for (const entry of view.entries) {',
+  '          if (seen.has(entry.name)) continue;',
+  '          seen.set(entry.name, out.length);',
+  '          out.push(toFolder(entry, view.roles));',
+  '        }',
+  '        out.sort((a, b) => a.path.localeCompare(b.path));',
+  '        return Object.freeze(out);',
+  '      });',
+  '    } catch (e) {',
+  '      throw mapError(e);',
+  '    }',
+  '  }',
+  '',
+  '  async function search(folderRef: LocalId, criteria: ImapSearchCriteria, cursor: string | null): Promise<Page> {',
+  '    const parts = unpackLocal(folderRef, 2);',
+  '    if (parts === null || parts.at(0) !== "f") throw new BridgeError("invalid_input", { field: "folder" });',
+  '    const path = parts.at(1) ?? "";',
+  '    const below = parseCursor(cursor);',
+  '    try {',
+  '      return await imap("read", async (s) => {',
+  '        const mailbox = await s.resolveFolder(path, "folder");',
+  '        await s.examine(mailbox);',
+  '        const query: ImapSearchCriteria = below === undefined ? { ...criteria } : { ...criteria, uidBelow: below };',
+  '        const found = await s.search(query, pageSize);',
+  '        const uids = found.uids.slice(0, pageSize);',
+  '        const items: MessageOut[] = [];',
+  '        const byUid = new Map<number, MessageOut>();',
+  '        let batch: number[] = [];',
+  '        let fetched = 0;',
+  '        for (let i = 0; i < uids.length; i++) {',
+  '          batch.push(uids.at(i) ?? 0);',
+  '          if (batch.length < BATCH && i < uids.length - 1) continue;',
+  '          const summaries = await s.fetchSummaries(batch, { snippetBytes: 0 });',
+  '          for (const summary of summaries) byUid.set(summary.uid, toMessage(mailbox, summary));',
+  '          fetched += summaries.length;',
+  '          batch = [];',
+  '        }',
+  '        for (const uid of uids) {',
+  '          const m = byUid.get(uid);',
+  '          if (m !== undefined) items.push(m);',
+  '        }',
+  '        if (fetched < uids.length) h.log.event("skip_malformed", { count: uids.length - fetched });',
+  '        const last = uids.at(-1);',
+  '        const next = found.more && last !== undefined ? String(last) : null;',
+  '        return Object.freeze({ items: Object.freeze(items), next, total: found.total });',
+  '      });',
+  '    } catch (e) {',
+  '      throw mapError(e);',
+  '    }',
+  '  }',
+  '',
+  '  async function forgetFolders(): Promise<void> {',
+  '    await h.cache.delete("folders");',
+  '    await imap("read", async (s) => s.forgetFolders());',
+  '  }',
+  '',
+  '  return Object.freeze({ listFolders, search, forgetFolders });',
+  '}',
+  '',
+].join('\n');
+
+describe('a realistic connector body passes C0–C13 with zero findings', () => {
+  it('the sample is 80 to 150 lines and has no finding under any rule', () => {
+    const lines = SAMPLE_CONNECTOR.split('\n').length;
+    expect(lines).toBeGreaterThanOrEqual(80);
+    expect(lines).toBeLessThanOrEqual(150);
+    expect(connectorRulesAll(CONN, SAMPLE_CONNECTOR)).toEqual([]);
+    expect(connectorRulesAll('src/connectors/imap/index.ts', SAMPLE_CONNECTOR)).toEqual([]);
+    realmCount('sample', 'clean');
+  });
+
+  it('each single mutation of the sample into a shared write is caught by the rule it should be', () => {
+    const mutate = (from: string, to: string): string => { expect(SAMPLE_CONNECTOR).toContain(from); return SAMPLE_CONNECTOR.replace(from, to); };
+    for (const [from, to, expected] of [
+      ['        out.sort((a, b) => a.path.localeCompare(b.path));', '        view.entries.sort();', 'C11 mutating call .sort() on the local alias view'],
+      ['        const view = await s.folders();', '        const view = await s.folders();\n        view.fromCache = true;', 'C10 assignment through the local alias view'],
+      ['        const uids = found.uids.slice(0, pageSize);', '        const uids = found.uids;\n        uids.push(0);', 'C11 mutating call .push() on the local alias uids'],
+      ['const DEFAULT_PAGE = 25;', 'const DEFAULT_PAGE = 25;\nTextDecoder = class {} as never;', 'C10 assignment of the undeclared identifier TextDecoder'],
+      ['const BATCH = 10;', 'const BATCH = 10;\nObject.freeze(KIT_LIMITS);\nKIT_LIMITS.mailSearchMax2 = 1;', 'C10 assignment through the import binding KIT_LIMITS'],
+      ['  const pageSize = h.settings.pageSize ?? DEFAULT_PAGE;', '  const pageSize = h.settings.pageSize ?? DEFAULT_PAGE;\n  h.log = { event: () => undefined };', 'C10 assignment through the parameter h'],
+      ['    } catch (e) {\n      throw mapError(e);\n    }\n  }\n\n  async function search', '    } catch (e) {\n      (e as Error).message = "x";\n      throw mapError(e);\n    }\n  }\n\n  async function search', 'C10 assignment through'],
+      ['  return { id: folderId(entry.name),', '  return { kind: "untrusted", id: folderId(entry.name),', "C12 the string 'untrusted'"],
+      ['type Settings = z.infer<typeof SETTINGS>;', 'type Settings = z.infer<typeof SETTINGS>;\nz.config({ jitless: true });', 'C13 global configuration (.config on the zod import z)'],
+      ['export interface MessageOut {', 'export interface MessageOut {\n  get size2(): number;', 'C11 accessor syntax (get size2)'],
+      ['import type { ErrorCode } from "../../core/errors";', 'import { type ErrorCode } from "../../core/errors";', 'C1 import of core/errors must be `import type`'],
+    ] as const) {
+      expect(allLabels(mutate(from, to)).some((l) => l.includes(expected)), `${to}\n  expected ${expected} in ${JSON.stringify(allLabels(mutate(from, to)))}`).toBe(true);
+      realmCount('sample', 'flagged');
+    }
+  });
+
+  it('the model connector above passes C10–C13 too', () => {
+    expect(connectorRealmRules(CONN, MODEL_CONNECTOR)).toEqual([]);
+    realmCount('sample', 'clean');
+  });
+});
+
+describe('C10–C13 hold for the real tree and are not vacuous', () => {
+  it('every file under src/connectors/ passes C0–C13, and the rules dispatch on the path', () => {
+    expect(CONNECTOR_FILES.size).toBeGreaterThanOrEqual(8);
+    expect(runRule(CONNECTOR_FILES, connectorRealmRules)).toEqual([]);
+    expect(runRule(CONNECTOR_FILES, connectorRulesAll)).toEqual([]);
+    expect(runRule(FILES, connectorRealmRules)).toEqual([]);
+    expect(connectorRealmRules('src/core/egress.ts', 'TextDecoder = 1 as never; JSON.parse = f;')).toEqual([]);
+  });
+
+  it('the fake-connector canary\'s hostile source, read as if it were a connector file, is flagged by C10 or C11', () => {
+    const canary = Object.values(import.meta.glob('/test/unit/gateway/canary-connector.ts', { query: '?raw', import: 'default', eager: true }))[0] ?? '';
+    expect(canary.length).toBeGreaterThan(1000);
+    const found = connectorRealmRules('src/connectors/imap/canary.ts', canary).map((x) => x.rule);
+    expect(found.some((l) => /^C1[01] /.test(l)), JSON.stringify(found.slice(0, 10))).toBe(true);
+  });
+
+  it('a planted violating file is reported with its path and line, for each rule', () => {
+    const planted = new Map(CONNECTOR_FILES);
+    planted.set('src/connectors/imap/bad.ts', "import { z } from 'zod';\nTextDecoder = class {} as never;\nexport const o = { get x() { return 1; } };\nexport const k = { kind: 'untrusted' };\nz.config({});\n");
+    expect(runRule(planted, connectorRealmRules)).toEqual([
+      'src/connectors/imap/bad.ts:2 C10 assignment of the undeclared identifier TextDecoder (a global, or a name this file does not declare)',
+      'src/connectors/imap/bad.ts:3 C11 accessor syntax (get x)',
+      "src/connectors/imap/bad.ts:4 C12 the string 'untrusted' (untrusted text built by hand; SEC-111)",
+      'src/connectors/imap/bad.ts:5 C13 global configuration (.config on the zod import z)',
+    ]);
+  });
+
+  it('the pinned vocabularies hold what the plan lists, and the cache-delete exemption is the contract\'s', () => {
+    for (const m of ['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin', 'set', 'add', 'delete', 'clear', 'compile', 'setTime']) expect(MUTATING_METHODS.has(m), m).toBe(true);
+    expect([...FREEZE_LIKE].sort()).toEqual(['assign', 'freeze', 'preventExtensions', 'seal']);
+    expect(GLOBAL_CONFIG_NAMES).toEqual(['globalConfig', 'globalRegistry', 'setErrorMap', 'prepareStackTrace', 'stackTraceLimit', 'captureStackTrace']);
+    expect(UNTRUSTED_TEXT_NAMES).toEqual(['untrusted', 'UntrustedText']);
+    for (const m of UNTRUSTED_TEXT_MODULES) expect(FILES.has(`${m}.ts`), m).toBe(true);
+    expect(stripSource(FILES.get('src/core/content.ts')!).code).toMatch(/export function untrusted\(/);
+    expect(HANDLE_METHOD_EXEMPTIONS).toEqual([{ via: 'cache', method: 'delete' }]);
+    const contract = stripSource(FILES.get('src/gateway/contract.ts')!).code;
+    expect(contract).toMatch(/interface CacheHandle \{[^}]*\bdelete\(key: string\): Promise<void>;/);
+    expect(contract).toMatch(/readonly cache: CacheHandle;/);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Container tracking (closes the laundering blind spot a security review demonstrated in the production runtime: a shared
+// value stored into a fresh local and then written THROUGH it). Until this change anything read off a fresh local counted
+// as fresh, so `const box = { c: crypto }; box.c.getRandomValues = () => 1` and `const box = { s: crypto.subtle };
+// box.s.sign = () => 1` passed C0–C13 and, run, replaced the platform functions the sign-in and token code relies on.
+// A container that holds, or may hold, a shared value stays writable itself (`box.k = 1`, `out.push(x)`, `out[i] = y`);
+// what is flagged is a write, delete, update, mutating call, freeze or assign THROUGH one of its members.
+
+const C = 'a member of the container';
+
+describe('container tracking: a shared value stored into a fresh container is still shared (C10, C11)', () => {
+  it('flags the two reproducers and the earlier pinned example by C10 itself (not only by the crypto ban)', () => {
+    realmFlagged('CT', [
+      ['export function f() { const box = { c: crypto }; box.c.getRandomValues = () => 1; }', `C10 assignment through ${C} box`],
+      ['export function f() { const box = { s: crypto.subtle }; box.s.sign = () => 1; }', `C10 assignment through ${C} box`],
+      ['const box = { t: TextDecoder };\n(box.t as unknown as { x: number }).x = 1;', `C10 assignment through ${C} box`],
+      ['const box = { t: TextDecoder };\nbox.t.x = 1;', `C10 assignment through ${C} box`],
+    ]);
+  });
+
+  it('flags every way of filling the container: literals, nesting, spread, shorthand, later stores, collections, functions, aliases, classes', () => {
+    const X = (e: string): string => `(${e} as { x?: number }).x = 1;`;
+    realmFlagged('CT', [
+      // literals: an array, a nested literal, a spread of a shared value (object and array), a shorthand, a ternary arm
+      [`const box = [JSON];\n${X('box[0]')}`, `C10 assignment through ${C} box`],
+      [`const box = { a: { b: Number } };\n${X('box.a.b')}`, `C10 assignment through ${C} box`],
+      ['export function f(h: { log: { x?: number } }) { const box = { ...h }; box.log.x = 1; }', `C10 assignment through ${C} box`],
+      ['export function f(xs: { n: number }[]) { const copy = [...xs]; copy[0].n = 1; }', `C10 assignment through ${C} copy`],
+      [`const box = { TextEncoder };\n${X('box.TextEncoder')}`, `C10 assignment through ${C} box`],
+      [`const box = { c: Date.length > 0 ? JSON : {} };\n${X('box.c')}`, `C10 assignment through ${C} box`],
+      // later stores: an assignment, push, a map, a map built from entries, a set, Object.assign
+      [`const box: { c?: object } = {};\nbox.c = JSON;\n${X('box.c')}`, `C10 assignment through ${C} box`],
+      [`const out: object[] = [];\nout.push(Math);\n${X('out[0]')}`, `C10 assignment through ${C} out`],
+      [`const m = new Map<string, object>();\nm.set('k', JSON);\n${X("m.get('k')")}`, `C10 assignment through ${C} m`],
+      ["import { LINKED_HINTS } from '../../gateway/kit';\nconst m = new Map<string, string[]>();\nm.set('k', LINKED_HINTS as string[]);\nm.get('k')!.push('x');", `C11 mutating call .push() on ${C} m`],
+      [`const m = new Map([['j', JSON]]);\n${X("m.get('j')")}`, `C10 assignment through ${C} m`],
+      [`const m = new Map<object, number>();\nm.set(JSON, 1);\n${X('m.keys().next().value')}`, `C10 assignment through ${C} m`],
+      ['const s = new Set<object>();\ns.add(Math);\nconst first = s.values().next().value as { x?: number };\nfirst.x = 1;', 'C10 assignment through the local alias first'],
+      [`const box: { c?: object } = {};\nObject.assign(box, { c: JSON });\n${X('box.c')}`, `C10 assignment through ${C} box`],
+      // functions of the file: one returning the container, one returning a local holding it, an arrow capturing it, a
+      // store through an arrow's result, a generator
+      [`function mk() { return { c: Math }; }\n${X('mk().c')}`, 'C10 assignment through a member of the value mk() returns'],
+      [`function mk() { const box = { c: Math }; return box; }\nconst b = mk();\n${X('b.c')}`, `C10 assignment through ${C} b`],
+      [`const box = { c: Math };\nexport const g = () => { ${X('box.c')} };`, `C10 assignment through ${C} box`],
+      [`const box: { c?: object } = {};\nconst get = () => box;\nget().c = JSON;\n${X('box.c')}`, `C10 assignment through ${C} box`],
+      ['function* g() { yield JSON; }\nconst j = g().next().value as { x?: number };\nj.x = 1;', 'C10 assignment through the local alias j'],
+      // destructuring out of it, an alias of it, a default parameter
+      [`const box = { c: Math };\nconst { c } = box;\n${X('c')}`, 'C10 assignment through the destructured alias c'],
+      [`const box: { c?: object } = {};\nconst alias = box;\nalias.c = JSON;\n${X('box.c')}`, `C10 assignment through ${C} box`],
+      [`export function f(box = { c: Math }) { ${X('box.c')} }`, 'C10 assignment through the parameter box'],
+      // classes: an instance field written through this, through an instance, a static field
+      [`class A { box = { c: Math }; m(): void { ${X('this.box.c')} } }\nexport const a = new A();`, 'C10 assignment through a member of this'],
+      [`class A { box = { c: Math }; }\nconst a = new A();\n${X('a.box.c')}`, `C10 assignment through ${C} a`],
+      [`class A { static box = { c: Math }; }\n${X('A.box.c')}`, `C10 assignment through ${C} A`],
+      [`class A { box: { c?: object } = {}; constructor() { this.box.c = JSON; } }\nconst a = new A();\n${X('a.box.c')}`, `C10 assignment through ${C} a`],
+      // every kind of write through a member: delete, update, a mutating call, freeze, assign
+      ['const box = { j: JSON };\ndelete box.j.parse;', `C10 delete through ${C} box`],
+      ['const box = { n: Number };\n(box.n as unknown as { x: number }).x++;', `C10 increment through ${C} box`],
+      ["import { LINKED_HINTS } from '../../gateway/kit';\nconst box = { l: LINKED_HINTS as string[] };\nbox.l.push('x');", `C11 mutating call .push() on ${C} box`],
+      ['const box = { s: Math };\nObject.freeze(box.s);', 'C11 freeze() of a value that is not a fresh local'],
+      ['const box = { j: JSON };\nObject.assign(box.j, { parse: () => 1 });', 'C11 assign() of a value that is not a fresh local'],
+      // copies of a shared array: the copy is the file's, its elements are not
+      ['export function f(xs: { n: number }[]) { const copy = xs.slice(); copy[0].n = 1; }', `C10 assignment through ${C} copy`],
+      ['export function f(xs: { n: number }[]) { const sorted = [...xs].sort((a, b) => a.n - b.n); sorted[0].n = 0; }', `C10 assignment through ${C} sorted`],
+      ['export function f(xs: { n: number }[]) { const ys = xs.map((x) => x); ys[0].n = 1; }', `C10 assignment through ${C} ys`],
+      ['export function f(xs: { n: number }[]) { const ys = xs.filter((x) => x.n > 0); ys.at(0)!.n = 1; }', `C10 assignment through ${C} ys`],
+      ['export function f(o: Record<string, { n: number }>) { const vs = Object.values(o); vs[0].n = 1; }', `C10 assignment through ${C} vs`],
+      ['export function f(o: Record<string, { n: number }>) { const es = Object.entries(o); es[0][1].n = 1; }', `C10 assignment through ${C} es`],
+      // no container binding at all, a built-in member read off a fresh value, views and wrappers that ARE the shared value
+      [X('[JSON][0]'), 'C10 assignment through'],
+      [`const out: number[] = [];\n${X('out.push as unknown')}`, `C10 assignment through ${C} out`],
+      ['export function f(b: Uint8Array) { const view = new Uint8Array(b.buffer); view[0] = 1; }', 'C10 assignment through the local alias view'],
+      ['const o = new Object(JSON) as { x?: number };\no.x = 1;', 'C10 assignment through the local alias o'],
+      [`const box = { c: JSON };\nconst wrap = { box };\n${X('wrap.box.c')}`, `C10 assignment through ${C} wrap`],
+      // a function or alias named like a contextual keyword (`get`, `set`) is still a callee
+      ['const get = (): { parse?: unknown } => JSON;\nget().parse = 1;', 'C10 assignment through a member of the value get() returns'],
+      ['const { freeze: set } = Object;\nset(JSON);', 'C11 freeze() of a value that is not a fresh local'],
+    ]);
+  });
+
+  it('does not flag honest code that builds its own results, even from shared material', () => {
+    realmClean('CT', [
+      // results collected into a local array of freshly built objects, fields set on them afterwards
+      'export function build(xs: readonly { uid: number }[]) {\n  const out: { uid: number; seen: boolean }[] = [];\n  for (const x of xs) out.push({ uid: x.uid, seen: false });\n  const first = out.at(0);\n  if (first !== undefined) first.seen = true;\n  out[0]!.seen = true;\n  return out;\n}',
+      'const out: { n: number }[] = [];\nout.push({ n: 1 });\nout[0]!.n = 2;\nexport const r = out;',
+      // a local map of local arrays, keyed by shared strings (the module-level and the class-field forms)
+      'const m = new Map<string, string[]>();\nexport function add(k: string, v: string): void {\n  m.set(k, []);\n  m.get(k)!.push(v);\n}',
+      'export function f(xs: readonly { id: string }[]) {\n  const byId = new Map<string, { hits: number }>();\n  for (const x of xs) byId.set(x.id, { hits: 0 });\n  const e = byId.get("a");\n  if (e !== undefined) e.hits += 1;\n  return byId;\n}',
+      'class Acc {\n  items: string[] = [];\n  byKey = new Map<string, string[]>();\n  add(k: string, v: string): void {\n    this.items.push(v);\n    let l = this.byKey.get(k);\n    if (l === undefined) { l = []; this.byKey.set(k, l); }\n    l.push(v);\n  }\n}\nexport const make = (): Acc => new Acc();',
+      // a result object built from primitives read off a handle's result, then completed
+      'export async function f(s: { search(): Promise<{ total: number; more: boolean }> }) {\n  const found = await s.search();\n  const res = { total: found.total, more: found.more, items: [] as number[] };\n  res.items.push(1);\n  res.total += 1;\n  return res;\n}',
+      'export function f(h: { n: number }) { const box = { h, k: 0 }; box.k = 1; box.h = h; return box; }',
+      // copies of shared arrays: sorting, reversing and extending the COPY is fine
+      'export function f(xs: readonly number[]): number[] { const copy = [...xs]; copy.sort((a, b) => a - b); return copy; }',
+      'export function f(xs: readonly { n: number }[]) { const copy = xs.slice(); copy.sort((a, b) => a.n - b.n); copy.reverse(); copy.push({ n: 0 }); return copy; }',
+      'export function f(xs: readonly { uid: number }[]): number[] { const uids = xs.map((x) => x.uid); uids.sort((a, b) => a - b); uids.push(0); return uids; }',
+      'export function f(xs: readonly { n: number }[]) { const ys = xs.map((x) => ({ n: x.n, tag: "" })); ys[0]!.tag = "first"; return ys; }',
+      'const counts = { a: 1, b: 2 };\nexport const pairs = Object.entries(counts).map(([k, v]) => ({ k, v }));\npairs[0]!.v = 3;',
+      'export function f(s: { name: string }) { const parts = s.name.split("/"); parts.push("x"); parts[0] = (parts.at(0) ?? "").toUpperCase(); return parts.join("/"); }',
+      // fresh all the way down: nested literals, a function's fresh result, a class's fresh field, a ternary of literals
+      'const o = { a: { b: { c: 1 } } };\no.a.b.c = 2;\nexport const r = o;',
+      'function mk() { return { items: [] as string[] }; }\nconst r = mk();\nr.items.push("a");\nexport const out = r;',
+      'class Box { inner = { n: 0 }; }\nconst b = new Box();\nb.inner.n = 1;\nexport const out = b;',
+      'const box = Date.length > 0 ? { n: 1 } : { n: 2 };\nbox.n = 3;\nexport const out = box;',
+      'export function f(base: { a: number }) { const o = { ...base, extra: [] as number[] }; o.a = 2; o.extra.push(1); return o; }',
+      'export function f(): string[] { const seen = new Set<string>(); seen.add("a"); const list = [...seen]; list.push("b"); return list; }',
+    ]);
+  });
+});
+
+describe('the crypto global is a banned identifier (C2)', () => {
+  it('flags every spelling of naming it: a call, a member read, an alias, a destructuring, a value, a nested function, a quoted key, an escape', () => {
+    const B = 'C2 banned identifier crypto';
+    expectFlagged('C2', [
+      ['export function f() { return crypto.randomUUID(); }', B], ['export async function f(b: Uint8Array) { return crypto.subtle.digest("SHA-256", b); }', B],
+      ['export function f() { const c = crypto; return c; }', B], ['export function f() { const { subtle } = crypto; return subtle; }', B],
+      ['export function f() { const { getRandomValues: g } = crypto; return g; }', B], ['export const box = { c: crypto };', B], ['export const list = [crypto];', B],
+      ['export function f(h: (x: unknown) => void) { h(crypto); }', B], ['export function f() { return () => () => crypto.getRandomValues(new Uint8Array(4)); }', B],
+      ['export class A { m(): unknown { return crypto; } }', B], ['export type C = typeof crypto;', B], ['export const k = { crypto: 1 };', B],
+      ['export function f(o: { crypto: number }) { return o.crypto; }', B],
+      ['export const c = (0, crypto);', B], ['export function f(o: { [k: string]: unknown }) { return o[\'crypto\']; }', 'C2 banned identifier crypto (quoted key)'],
+      [`export function f() { return ${esc('crypto', 0)}.randomUUID(); }`, 'C9 unicode escape'],
+    ]);
+    // C10 sees the escaped write too: the realm rules decode identifier escapes.
+    expect(allLabels(`export function f() { ${esc('crypto', 1)}.getRandomValues = () => 1 as never; }`).some((l) => l.startsWith('C10 assignment through the global crypto'))).toBe(true);
+  });
+
+  // As for every banned name, a member ACCESS (`o.crypto`) is not flagged; a key spelled `crypto` in a literal or a type is
+  // (the `{ crypto: 1 }` case above), so a connector's own property cannot be declared under that name.
+  it('does not flag the word in a string or a comment, a member access named crypto, or a longer identifier', () => {
+    expectClean('C2', [
+      "export const s = 'crypto.randomUUID()'; // crypto.subtle is the core's\nexport const t = `crypto`;", 'export function f(o: Readonly<Record<string, number>>) { return (o.crypto ?? 0) + 1; }',
+      'export class A { private readonly cryptoKeyId = 1; get2(): number { return this.cryptoKeyId; } }', 'export const cryptoFree = 1; export const noCrypto = 2;',
+      'export function f(h: { opts: Readonly<Record<string, boolean>> }) { return h.opts?.crypto === true; }',
+    ]);
+    expect(BANNED_IDENTIFIERS).toContain('crypto');
+  });
+});
+
+describe('what C10–C13 cannot see (pinned, so that a change in the rules\' reach shows up here)', () => {
+  it('these writes into shared values are NOT flagged by C10 or C11 (the runtime defences are what stands behind them)', () => {
+    for (const src of [
+      // a container handed to a function of ANOTHER module, which may store a shared value into it
+      "import { stash } from '../../gateway/kit';\nconst box: { c?: { x?: number } } = {};\nstash(box);\nbox.c!.x = 1;",
+      // a method of a listed name (here `slice`, read as "returns a copy") that is not the built-in one
+      'const lib = { slice: (): object => JSON };\n(lib.slice() as { x?: number }).x = 1;',
+      // `this` inside a class body is trusted to be the instance (a library may call the method with another this)
+      'export class A { m(): void { (this as { x?: number }).x = 1; } }',
+      // an inherited built-in member read BEFORE the file stores an own member of that name (own keys are not ordered)
+      'const o: { toString: unknown } = {} as never;\nconst t = o.toString;\no.toString = () => "";\n(t as { x?: number }).x = 1;',
+      // names built at run time (C5 refuses the computed key; C10 / C11 cannot know the name)
+      "import { LINKED_HINTS } from '../../gateway/kit';\nconst name = ['pu', 'sh'].join('');\n(LINKED_HINTS as unknown as Record<string, (x: string) => void>)[name]!('x');",
+    ]) {
+      expect(connectorRealmRules(CONN, src).filter((x) => /^C1[01] /.test(x.rule)), src).toEqual([]);
+      realmCount('blind', 'clean');
+    }
+    // What the earlier version pinned here (a shared value stored into a fresh local, then written through it) is seen now.
+    for (const src of [
+      'const box = [JSON];\nconst J = box.find(Boolean)!;\n(J as { x?: number }).x = 1;',
+      'const box = { t: TextDecoder };\n(box.t as unknown as { x: number }).x = 1;',
+      "import { LINKED_HINTS } from '../../gateway/kit';\nconst m = new Map<string, string[]>();\nm.set('k', LINKED_HINTS as string[]);\nm.get('k')!.push('x');",
+      'export function f(h: { list: number[] }) { const o = { l: h.list }; o.l.push(1); }',
+    ]) expect(connectorRealmRules(CONN, src).some((x) => /^C1[01] /.test(x.rule)), src).toBe(true);
+  });
+});
+
+describe('C10–C13 self-check coverage', () => {
+  it('every new rule has must-flag and must-not-flag self-checks (minimum counts)', () => {
+    const MIN: Record<string, { flagged: number; clean: number }> = {
+      C10: { flagged: 90, clean: 25 }, C11: { flagged: 50, clean: 15 }, C12: { flagged: 17, clean: 4 }, C13: { flagged: 25, clean: 5 },
+      C1e: { flagged: 13, clean: 7 }, sample: { flagged: 11, clean: 2 }, blind: { flagged: 0, clean: 5 }, CT: { flagged: 45, clean: 19 },
+    };
+    for (const [rule, min] of Object.entries(MIN)) {
+      expect(realmTally[rule]?.flagged ?? 0, `${rule} flagged`).toBeGreaterThanOrEqual(min.flagged);
+      expect(realmTally[rule]?.clean ?? 0, `${rule} clean`).toBeGreaterThanOrEqual(min.clean);
     }
   });
 });

@@ -3,6 +3,7 @@
 import { createCalendarService } from '../calendar/service';
 import { createContactsService } from '../contacts/service';
 import type { AppDeps, ServiceContext } from '../core/context';
+import { realmIntact } from '../core/intrinsics';
 import type { CalendarService, ContactsService, MailService, ReadMailService } from '../core/services';
 import { checkedEgress } from '../gateway/checked-egress';
 import { createGmailMailService } from '../linked/gmail';
@@ -56,8 +57,25 @@ function buildGroup<T>(sctx: ServiceContext, group: keyof Services, enabled: boo
   }
 }
 
+/** D4c-mail-1: true once this isolate ran the realm observation below (never reset; once per isolate). */
+let realmObserved = false;
+
 export function createServices(deps: AppDeps, sctx: ServiceContext): Services {
   if (override !== null && isTestMode()) return override(deps, sctx);
+  // D4c-mail-1 realm observation (plan §2.9 item 4; owner decision 2026-11-13: OBSERVE FIRST). Once per isolate, on the
+  // first call: is every captured built-in (src/core/intrinsics.ts) still the live one? If not, ONE closed-code error
+  // line (`realm_tampered` and the number of changed entries, never a name or value). Nothing is refused, nothing
+  // changes. It reads neither `deps` nor the view below, never throws (a failing check or logger is swallowed), and
+  // costs a boolean test on every later call.
+  if (!realmObserved) {
+    realmObserved = true;
+    try {
+      const r = realmIntact();
+      if (!r.intact) sctx.log.error('internal_error', { cid: sctx.correlationId, reason: 'realm_tampered', count: r.changed.length });
+    } catch {
+      // observation only
+    }
+  }
   // GATEWAY-P4c D4c-0: every service built here sees the observe-mode checked egress (the request always goes out as
   // today; a request no declared route matches is only logged). See src/gateway/checked-egress.ts. A transparent view of
   // `deps`: every read passes through unchanged, and `egress` is wrapped only when a constructor reads it (inside its

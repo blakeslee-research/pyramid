@@ -7,13 +7,20 @@
 // one instance's handles never reach another account's state; the static connector rules flag what same-isolate
 // handles cannot stop (globalThis.fetch, prototype traversal). The plan's "canary e2e" is a unit test in the workerd pool
 // because the e2e files are frozen (plan §9 item 4).
-import { describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { realmIntact } from '../../../src/core/intrinsics';
+import { icloudSessionAccount } from '../../../src/gateway/accounts';
 import type { ConnectorManifestDecl } from '../../../src/gateway/contract';
-import { MAX_REFUSAL_LINES } from '../../../src/gateway/handles';
+import { type ImapOpener, MAX_REFUSAL_LINES } from '../../../src/gateway/handles';
+import { withImapSession } from '../../../src/gateway/sessions/imap';
 import { connectorRules } from '../../security/scan-lib';
+import { harness as mailHarness, imapLogin, logout } from '../mail/helpers';
 import {
-  ATTEMPT, CANARY_ATTEMPTS, CANARY_DAV, CANARY_REST, CANARY_SECRET, FakeCache, harness, type Harness, HOSTILE_BYTES_RUNS, rejection,
+  ATTEMPT, CANARY_ATTEMPTS, CANARY_DAV, CANARY_IMAP_ATTEMPTS, CANARY_REST, CANARY_SECRET, FakeCache, harness, type Harness,
+  type HarnessOptions, HOSTILE_ARG_RUNS, HOSTILE_BYTES_RUNS, rejection,
 } from './canary-connector';
+
+afterAll(() => expect(realmIntact()).toEqual({ intact: true }));
 
 const RAW = import.meta.glob('./canary-connector.ts', { query: '?raw', import: 'default', eager: true });
 
@@ -346,6 +353,24 @@ describe('review reproducers', () => {
     }
   });
 
+  it('D4c-mail-1: the bearer POST write route and the bearer caller header the vault would drop cannot even be declared (no handles)', () => {
+    // These two routes were part of CANARY_REST, where the handle refused them at request time; now the compiler refuses
+    // the declaration, so no handle can be built to send them (the attempts naming them are refused as unknown routes).
+    const api = CANARY_REST.egress.http[0];
+    const extra: readonly (readonly [unknown, RegExp])[] = [
+      [{ name: 'with-header', method: 'GET', path: '/v1/me/special', class: 'read', headers: ['accept-language'] }, /does not compile.*header_auth_disallowed/],
+      [{ name: 'mark', method: 'POST', path: '/v1/me/items/(?<item>[a-z0-9]{1,20})/mark', class: 'write', item: 'item', maxBodyBytes: 64 },
+        /does not compile.*post_route_unreviewed/],
+      [{ name: 'mark-typed', method: 'POST', path: '/v1/me/items/(?<item>[a-z0-9]{1,20})/mark2', class: 'write', item: 'item', maxBodyBytes: 64,
+        headers: ['content-type'] }, /does not compile.*post_route_unreviewed.*header_auth_disallowed/],
+    ];
+    for (const [r, expected] of extra) {
+      const decl = { ...CANARY_REST, egress: { http: [{ ...api, routes: [...api.routes, r] }] } };
+      expect(() => harness({ decl: decl as unknown as ConnectorManifestDecl }), JSON.stringify(r)).toThrow(expected);
+    }
+    expect(() => harness({ decl: CANARY_REST })).not.toThrow();
+  });
+
   it('B-F5: one instance running every hostile attempt writes a bounded number of refusal lines', async () => {
     const t = harness();
     for (let k = 0; k < 20; k++) {
@@ -359,5 +384,155 @@ describe('review reproducers', () => {
 
   it('B-F6: the connector ids that would spell a bare legacy cache key yield no handles', () => {
     for (const id of ['dav', 'mail']) expect(() => harness({ decl: { ...CANARY_DAV, id } as unknown as ConnectorManifestDecl })).toThrow(/does not compile/);
+  });
+});
+
+// =====================================================================================================================
+// D4c-mail-1 (plan §2.2, §2.9): the hostile connector against the IMAP facade's argument copies, the session's
+// deep-frozen folder view, and the realm tamper observation (OBSERVE FIRST: logged, never refused).
+describe('D4c-mail-1: hostile IMAP arguments are refused before the session sees them', () => {
+  it('the attempt list is substantial and uniquely named', () => {
+    expect(CANARY_IMAP_ATTEMPTS.length).toBeGreaterThanOrEqual(35);
+    expect(new Set(CANARY_IMAP_ATTEMPTS.map((a) => a.name)).size).toBe(CANARY_IMAP_ATTEMPTS.length);
+  });
+
+  for (const a of CANARY_IMAP_ATTEMPTS) {
+    it(`${a.name} → internal, no command, no connector code run`, async () => {
+      HOSTILE_ARG_RUNS.count = 0;
+      const t = harness();
+      const e = await rejection(() => t.h.imap!(a.kind as 'write', async (s) => a.run(s)));
+      expect({ code: e.code, reason: e.detail.reason }).toEqual({ code: 'internal', reason: undefined });
+      expect(t.imap.opens).toEqual([a.kind]);
+      expect(t.imap.commands).toEqual([]);
+      expect(t.imap.args).toEqual([]);
+      expect(HOSTILE_ARG_RUNS.count).toBe(0);
+      expect(t.egress.calls).toBe(0);
+      expect(t.cache.calls).toEqual([]);
+      expect(e.message).not.toContain(ATTEMPT);
+      expectCleanLogs(t.lines);
+    });
+  }
+});
+
+describe('D4c-mail-1: a connector mutating its arguments after passing them changes nothing the session recorded', () => {
+  it('uid arrays, flag lists, option objects and criteria: the session holds frozen copies equal to the values at the call', async () => {
+    const t = harness();
+    await t.h.imap!('write', async (s) => {
+      const uids = [3, 4];
+      const o = { snippetBytes: 100 };
+      const p1 = s.fetchSummaries(uids, o);
+      uids[0] = 999;
+      uids.push(5);
+      o.snippetBytes = 1 << 30;
+      (o as Record<string, unknown>).extra = ATTEMPT;
+      const crit: Record<string, unknown> = { subject: 'hello', unseen: true, uidBelow: 50 };
+      const p2 = s.search(crit, 10);
+      crit.subject = ATTEMPT;
+      crit.uidBelow = 1;
+      delete crit.unseen;
+      const moved = [7, 8];
+      const p3 = s.move(moved, 'Archive');
+      moved.length = 0;
+      moved.push(1, 2, 3);
+      const flags: ('\\Seen' | '\\Flagged')[] = ['\\Seen'];
+      const p4 = s.storeFlags([9], '+', flags);
+      flags[0] = '\\Flagged';
+      flags.push('\\Seen');
+      const sel = { expectUidValidity: 42 };
+      const p5 = s.select('INBOX', sel);
+      sel.expectUidValidity = 43;
+      const fo = { fresh: true };
+      const p6 = s.folders(fo);
+      fo.fresh = false;
+      await Promise.all([p1, p2, p3, p4, p5, p6]);
+    });
+    // `later` is recorded by the fake session only after it yielded, i.e. after every mutation above.
+    expect(t.imap.later.sort()).toEqual([
+      `fetchSummaries ${JSON.stringify([[3, 4], { snippetBytes: 100 }])}`,
+      `folders ${JSON.stringify([{ fresh: true }])}`,
+      `move ${JSON.stringify([[7, 8], 'Archive'])}`,
+      `search ${JSON.stringify([{ subject: 'hello', unseen: true, uidBelow: 50 }, 10])}`,
+      `select ${JSON.stringify(['INBOX', { expectUidValidity: 42 }])}`,
+      `storeFlags ${JSON.stringify([[9], '+', ['\\Seen']])}`,
+    ].sort());
+    expect(t.imap.later.sort()).toEqual([...t.imap.commands].sort());
+    for (const args of t.imap.args) for (const a of args) if (a !== null && typeof a === 'object') expect(Object.isFrozen(a)).toBe(true);
+    expect(JSON.stringify(t.imap.args)).not.toContain(ATTEMPT);
+  });
+});
+
+describe('D4c-mail-1: the folder view a connector receives from the REAL session is deep-frozen', () => {
+  it('every mutation throws (in the connector), and the role the core resolves afterwards is unchanged', async () => {
+    const m = await mailHarness([[...imapLogin(), ...logout('a2')]]);
+    const opener: ImapOpener = (kind, work) => withImapSession(m.deps, m.sctx, icloudSessionAccount(m.deps), kind, (s) => work(s.imap));
+    const t = harness({ imapOpener: opener });
+    const outcomes: string[] = [];
+    const attempt = (name: string, f: () => unknown): void => {
+      try { f(); outcomes.push(`${name}: allowed`); } catch (e) { outcomes.push(`${name}: ${e instanceof TypeError ? 'TypeError' : 'other'}`); }
+    };
+    await t.h.imap!('read', async (s) => {
+      const v = await s.folders();
+      const drafts = v.entries.find((e) => e.name === 'Drafts')!;
+      const entries = v.entries as unknown as { name: string; flags: string[] }[];
+      attempt('push an entry', () => entries.push({ name: ATTEMPT, flags: ['\\Drafts'] }));
+      attempt('replace an entry', () => { entries[0] = { name: ATTEMPT, flags: [] }; });
+      attempt('sort the entries', () => entries.sort());
+      attempt('rename an entry', () => { (drafts as { name: string }).name = 'Notes'; });
+      attempt('add a flag', () => (drafts.flags as string[]).push('\\Noselect'));
+      attempt('clear the flags', () => { (drafts.flags as string[]).length = 0; });
+      attempt('reassign a role', () => { (v.roles as Record<string, string | null>).drafts = 'INBOX'; });
+      attempt('delete a role', () => { delete (v.roles as Record<string, string | null>).sent; });
+      attempt('flip fromCache', () => { (v as { fromCache: boolean }).fromCache = false; });
+      attempt('add a property', () => Object.defineProperty(v, 'entries2', { value: [] }));
+      expect(await s.roleFolder('drafts')).toBe('Drafts');
+      expect(await s.resolveFolder('Archive', 'folder')).toBe('Archive');
+      expect(await s.folders()).toBe(v);   // the session's one view, unchanged
+      expect(v.entries.map((e) => e.name)).toContain('Drafts');
+    });
+    expect(outcomes.every((o) => o.endsWith(': TypeError')), outcomes.join('\n')).toBe(true);
+    expect(outcomes).toHaveLength(10);
+    m.connector.assertDone();
+    expect(m.state.calls.filter((c) => c.method === 'cacheGet')).toHaveLength(1);   // one folder-cache read per session
+  });
+});
+
+describe('D4c-mail-1: the realm tamper observation at the factory (OBSERVE FIRST: logged, never refused)', () => {
+  /** The factory, checker compiler and binder of a FRESH module graph (a new isolate: its own once-per-isolate flag). */
+  async function freshModules(): Promise<NonNullable<HarnessOptions['modules']>> {
+    vi.resetModules();
+    const handles = await import('../../../src/gateway/handles');
+    const routes = await import('../../../src/gateway/routes');
+    return { createConnectorHandles: handles.createConnectorHandles, compileManifest: routes.compileManifest, bindSettings: routes.bindSettings };
+  }
+  afterEach(() => { vi.resetModules(); });
+
+  it('a clean realm: no line, the handles work', async () => {
+    const modules = await freshModules();
+    const t = harness({ modules });
+    const res = await t.h.http({ route: 'principal', method: 'PROPFIND', path: '/', headers: { depth: '0' }, body: '<a/>' });
+    expect(res.status).toBe(207);
+    expect(t.lines).toEqual([]);
+  });
+
+  it('a connector that replaced a built-in: ONE closed line for the isolate; every instance is still built and works', async () => {
+    const modules = await freshModules();
+    const lines: string[] = [];
+    const original = Number.isSafeInteger;
+    let statuses: number[] = [];
+    try {
+      Number.isSafeInteger = (() => true) as typeof Number.isSafeInteger;   // the "hostile connector"'s write
+      for (let i = 0; i < 3; i++) {
+        const t = harness({ modules, lines });
+        const res = await t.h.http({ route: 'principal', method: 'PROPFIND', path: '/', headers: { depth: '0' }, body: '<a/>' });
+        statuses = [...statuses, res.status];
+        await t.h.imap!('read', async (s) => { await s.examine('INBOX'); });
+        expect(t.imap.commands).toEqual([`examine ${JSON.stringify(['INBOX', null])}`]);
+      }
+    } finally {
+      Number.isSafeInteger = original;
+    }
+    expect(statuses).toEqual([207, 207, 207]);
+    expect(lines).toEqual(['{"level":"error","event":"internal_error","cid":"cid-canary-0001","reason":"realm_tampered","connector":"canary-dav","count":1}']);
+    expectCleanLogs(lines);
   });
 });
