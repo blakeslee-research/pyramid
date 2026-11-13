@@ -80,7 +80,8 @@ export interface Binding<C extends CategoryId> {
   connector: ConnectorIdOf<C>;
   ops?: { read?: boolean; write?: boolean; send?: boolean };   // default: read only
   tags?: readonly Tag[];                                    // 1..8; REPLACES the account's tags for this service
-  auth?: { username?: string; secret?: SecretName };        // password accounts only: per-service login
+  /** Password accounts only: per-service login. `smtpUsername` only on a mail connector that sends; default `username`. */
+  auth?: { username?: string; smtpUsername?: string; secret?: SecretName };
   settings?: SettingsOf<ConnectorIdOf<C>>;
 }
 
@@ -120,7 +121,10 @@ export const AuthZ = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('oauth2'), app: AccountIdZ }).strict(),
   z.object({ kind: z.literal('custom'), secrets: z.record(z.string().regex(/^[a-z][a-z0-9-]{1,30}$/), z.string().max(64)) }).strict(),
 ]);
-export const BindingAuthZ = z.object({ username: z.string().min(1).max(254), secret: z.string().max(64) }).partial().strict();
+/** `smtpUsername` has the `username` syntax; load.ts accepts it only on a binding whose connector can send (else config_invalid). */
+export const BindingAuthZ = z.object({
+  username: z.string().min(1).max(254), smtpUsername: z.string().min(1).max(254), secret: z.string().max(64),
+}).partial().strict();
 export const BindingZ = z.object({
   connector: z.string().regex(/^[a-z][a-z0-9-]{1,30}$/),
   ops: z.object({ read: z.boolean(), write: z.boolean(), send: z.boolean() }).partial().strict().optional(),
@@ -193,6 +197,11 @@ export interface GatewayBinding {
   readonly ops: Readonly<Record<OpClass, boolean>>;
   /** Password accounts: the effective login of this service (per-binding override, else the account's). */
   readonly username: string | null;
+  /**
+   * Password mail bindings whose connector sends: the SMTP AUTH name when it differs from the IMAP login; null = use
+   * `username`. Synthesis always sets it to today's SMTP user (cfg.mail.smtpUser); null on every other binding.
+   */
+  readonly smtpUsername: string | null;
   /** The secret this binding authenticates with: the password secret, or the OAuth app's client secret. */
   readonly secret: SecretName | null;
   /** Parsed with the connector's settings schema. */

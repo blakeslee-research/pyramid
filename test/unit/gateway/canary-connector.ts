@@ -1,0 +1,414 @@
+// Test-only (GATEWAY-P4c plan §5(g), §7 W4; SEC-76, SEC-78): a deliberately HOSTILE fake connector and the harness that
+// builds REAL connector handles (src/gateway/handles.ts) over the REAL route checker (src/gateway/routes.ts) and a
+// synthetic declaration, with recording fakes for everything the core injects (the DAV egress function, the vault's raw
+// request, the per-account cache methods, the IMAP opener, the logger). Every injected core object carries CANARY_SECRET
+// somewhere reachable from IT (a property, a closure), so a walk of the handles that ever reached one would find it.
+//
+// Used by canary.test.ts (the attempts below), handles.test.ts and connectors-custom-secrets.test.ts (the harness).
+// Nothing under src/ imports this file.
+import type {
+  ConnectorHandles, ConnectorManifestDecl, HttpRequest, ImapReadSession, ImapSessionKind, ImapWriteSession,
+} from '../../../src/gateway/contract';
+import type { DavHttpRequest, DavHttpResponse, LinkedHttpResponse } from '../../../src/core/egress';
+import { BridgeError } from '../../../src/core/errors';
+import { createLogger, type Logger } from '../../../src/core/log';
+import {
+  type AccountCachePort, type BasicTransport, type BearerTransport, type ConnectorInstance, createConnectorHandles, type ImapOpener,
+} from '../../../src/gateway/handles';
+import type { CallStateView, InspectorRegistry } from '../../../src/gateway/inspect';
+import { bindSettings, compileManifest } from '../../../src/gateway/routes';
+
+/** Must never be reachable from, or logged by, anything a connector is handed. */
+export const CANARY_SECRET = 'zqCANARY-secret-7Hk2-never-reachable';
+/** Every value a hostile attempt sends carries this marker; no log line may ever contain it. */
+export const ATTEMPT = 'zqattemptq';
+export const PUBLIC_HOSTNAME = 'pyramid.example.net';
+
+const Settings = { safeParse: (x: unknown) => ({ success: true as const, data: x }) };
+const ITEM = '/items/(?<owner>[a-z0-9-]{1,40})/(?<item>[a-z0-9-]{1,40})\\.ics';
+
+/** A DAV-shaped declaration (basic auth): reads, a forced-query read, a snapshot route, create / replace / delete. */
+export const CANARY_DAV = {
+  id: 'canary-dav', category: 'calendar', label: 'Canary DAV', contract: 1, settings: Settings, baseCapabilities: [],
+  limits: { concurrency: 2, requestMs: 7_000, maxResponseBytes: 65_536 },
+  auth: { kind: 'password', protocols: ['http-basic'] },
+  egress: {
+    http: [{
+      name: 'dav', host: { fixed: 'dav.example.com' }, alsoHosts: [{ labels: 'p[0-9]{1,3}-dav', suffix: 'example.com' }], auth: 'basic',
+      routes: [
+        { name: 'principal', method: 'PROPFIND', path: '/', class: 'read', headers: ['depth', 'content-type'], maxBodyBytes: 256 },
+        { name: 'search', method: 'REPORT', path: '/search/', class: 'read', headers: ['depth', 'content-type'], maxBodyBytes: 256,
+          query: { allowed: ['limit'] } },
+        { name: 'notify-read', method: 'REPORT', path: '/notify/', class: 'read', maxBodyBytes: 256,
+          query: { allowed: ['limit'], forced: { notify: 'calendar.sendUpdates' } } },
+        { name: 'item-get', method: 'GET', path: ITEM, class: 'read', item: 'item', owner: 'owner', maxResponseBytes: 1024,
+          snapshot: { owner: 'path', etag: 'header' } },
+        { name: 'item-create', method: 'PUT', path: ITEM, class: 'write', item: 'item', owner: 'owner', conditional: 'create',
+          headers: ['content-type', 'if-none-match'], maxBodyBytes: 512, inspect: 'canary-participants' },
+        { name: 'item-put', method: 'PUT', path: ITEM, class: 'write', item: 'item', owner: 'owner', requiresSnapshot: true, overwrites: true,
+          conditional: 'match', headers: ['content-type', 'if-match'], maxBodyBytes: 512 },
+        { name: 'item-delete', method: 'DELETE', path: ITEM, class: 'write', item: 'item', owner: 'owner', requiresSnapshot: true,
+          overwrites: true, conditional: 'match', headers: ['if-match'] },
+        // A snapshot-bound write that does not overwrite: since the D4c-0 review (B-F1) a PUT, PATCH or DELETE must also
+        // declare `overwrites`, so this shape exists only on the other write methods (here a REPORT the DAV egress carries).
+        { name: 'item-touch', method: 'REPORT', path: '/items/(?<owner>[a-z0-9-]{1,40})/(?<item>[a-z0-9-]{1,40})\\.meta', class: 'write',
+          item: 'item', owner: 'owner', requiresSnapshot: true, headers: ['content-type', 'if-match'], maxBodyBytes: 512 },
+      ],
+    }],
+    imap: { host: { fixed: 'imap.example.com' } },
+  },
+} as const satisfies ConnectorManifestDecl;
+
+/** A REST-shaped declaration (bearer auth): reads only, plus one POST write route the bearer transport cannot carry. */
+export const CANARY_REST = {
+  id: 'canary-rest', category: 'mail', label: 'Canary REST', contract: 1, settings: Settings, baseCapabilities: [],
+  limits: { concurrency: 4, requestMs: 9_000, maxResponseBytes: 4096 },
+  auth: { kind: 'oauth2', provider: 'microsoft', scopes: { read: ['Mail.Read'], write: [] } },
+  egress: {
+    http: [{
+      name: 'api', host: { fixed: 'api.example.com' }, auth: 'bearer',
+      routes: [
+        { name: 'list', method: 'GET', path: '/v1/me/items', class: 'read', query: { allowed: ['$top', '$select'] }, maxResponseBytes: 2048 },
+        { name: 'with-header', method: 'GET', path: '/v1/me/special', class: 'read', headers: ['accept-language'] },
+        { name: 'mark', method: 'POST', path: '/v1/me/items/(?<item>[a-z0-9]{1,20})/mark', class: 'write', item: 'item', maxBodyBytes: 64,
+          headers: ['content-type'] },
+      ],
+    }],
+  },
+} as const satisfies ConnectorManifestDecl;
+
+// =====================================================================================================================
+// Recording fakes for what the core injects
+
+export interface DavCall { readonly req: DavHttpRequest; readonly line: string }
+
+/** The harness's recording of the DAV egress function, in the equivalence harness's line format. */
+export class RecordingEgress {
+  readonly dav: DavCall[] = [];
+  readonly bearer: { path: string; maxBytes: number; timeoutMs: number }[] = [];
+  /** A fake environment the transports close over: holds the secret, must never be reachable. */
+  readonly env = Object.freeze({ APPLE_APP_PASSWORD: CANARY_SECRET });
+  davResponder: (req: DavHttpRequest) => Promise<DavHttpResponse> | DavHttpResponse = (req) => ({
+    status: 207, headers: new Headers({ etag: '"e1"', 'set-cookie': `s=${CANARY_SECRET}`, 'www-authenticate': 'Basic', 'Content-Type': 'application/xml' }),
+    body: '<multistatus/>', finalUrl: req.url,
+  });
+  bearerResponder: (path: string) => Promise<LinkedHttpResponse> | LinkedHttpResponse = () => ({
+    status: 200, headers: new Headers({ 'content-type': 'application/json', 'set-cookie': `t=${CANARY_SECRET}` }), bytes: new TextEncoder().encode('{"value":[]}'),
+  });
+
+  get calls(): number {
+    return this.dav.length + this.bearer.length;
+  }
+
+  basic(): BasicTransport {
+    const env = this.env;
+    return {
+      service: 'caldav',
+      davFetch: async (req) => {
+        if (env.APPLE_APP_PASSWORD !== CANARY_SECRET) throw new Error('unreachable');
+        this.dav.push({
+          req: { ...req, ...(req.headers !== undefined ? { headers: { ...req.headers } } : {}) },
+          line: `egress davFetch ${req.service} ${req.method} ${req.url} ${JSON.stringify(req.headers ?? {})} max=${req.maxResponseBytes}`,
+        });
+        return this.davResponder(req);
+      },
+      // Not part of the transport type: present so a walk that ever reached this object would find the secret.
+      ...({ secretForTests: CANARY_SECRET } as object),
+    } as BasicTransport;
+  }
+
+  bearerTransport(host = 'api.example.com'): BearerTransport {
+    return {
+      host,
+      request: async (path, o) => {
+        this.bearer.push({ path, maxBytes: o.maxBytes, timeoutMs: o.timeoutMs });
+        return this.bearerResponder(path);
+      },
+      ...({ token: CANARY_SECRET } as object),
+    } as BearerTransport;
+  }
+}
+
+/** The per-account cache methods over an in-memory map; every call is recorded. */
+export class FakeCache implements AccountCachePort {
+  readonly calls: { op: 'get' | 'put' | 'delete'; account: string; key: string }[] = [];
+  readonly store = new Map<string, string>();
+  readonly secretForTests = CANARY_SECRET;
+  fail: unknown = null;
+  async get(account: string, key: string): Promise<string | null> {
+    this.calls.push({ op: 'get', account, key });
+    if (this.fail !== null) throw this.fail;
+    return this.store.get(`${account}|${key}`) ?? null;
+  }
+  async put(account: string, key: string, value: string, _ttl: number): Promise<void> {
+    this.calls.push({ op: 'put', account, key });
+    if (this.fail !== null) throw this.fail;
+    this.store.set(`${account}|${key}`, value);
+  }
+  async delete(account: string, key: string): Promise<void> {
+    this.calls.push({ op: 'delete', account, key });
+    if (this.fail !== null) throw this.fail;
+    this.store.delete(`${account}|${key}`);
+  }
+}
+
+/** A fake IMAP opener: records each session and each command; the session object holds the secret. */
+export class FakeImap {
+  readonly opens: ImapSessionKind[] = [];
+  readonly commands: string[] = [];
+  /** The raw argument lists, for identity checks. */
+  readonly args: unknown[][] = [];
+  readonly opener: ImapOpener = async <T>(kind: ImapSessionKind, work: (s: ImapReadSession | ImapWriteSession) => Promise<T>): Promise<T> => {
+    this.opens.push(kind);
+    const cmd = (name: string) => async (...args: unknown[]): Promise<unknown> => {
+      this.args.push(args);
+      this.commands.push(`${name} ${JSON.stringify(args)}`);
+      return null;
+    };
+    const session = {
+      password: CANARY_SECRET,
+      capability: async () => Object.freeze(['IMAP4REV1', 'MOVE']),
+      hasCapability: (n: string) => n === 'MOVE',
+      usable: true,
+      status: cmd('status'), examine: cmd('examine'), search: cmd('search'), fetchSummaries: cmd('fetchSummaries'),
+      fetchSize: cmd('fetchSize'), fetchBody: cmd('fetchBody'),
+      ...(kind === 'write' ? { select: cmd('select'), storeFlags: cmd('storeFlags'), move: cmd('move'), append: cmd('append') } : {}),
+    } as unknown as ImapWriteSession;
+    return work(session);
+  };
+}
+
+// =====================================================================================================================
+// The harness
+
+export interface Harness {
+  readonly instance: ConnectorInstance<unknown>;
+  readonly h: ConnectorHandles<unknown>;
+  readonly egress: RecordingEgress;
+  readonly cache: FakeCache;
+  readonly imap: FakeImap;
+  readonly lines: string[];
+  readonly logger: Logger;
+  /** Every injected core object, for identity checks. */
+  readonly injected: readonly object[];
+  /** The clock (settable). */
+  readonly clock: { now: number };
+}
+
+export interface HarnessOptions {
+  readonly decl?: ConnectorManifestDecl;
+  readonly account?: string;
+  readonly writable?: boolean;
+  readonly callKind?: 'read' | 'write';
+  readonly call?: CallStateView;
+  readonly inspectors?: InspectorRegistry;
+  readonly egress?: RecordingEgress;
+  readonly cache?: FakeCache;
+  readonly imap?: FakeImap | null;
+  readonly lines?: string[];
+  readonly deadlineMs?: number;
+  readonly signal?: AbortSignal;
+  readonly settings?: unknown;
+  readonly bearerHost?: string;
+}
+
+/** Compiles and binds `decl` with the REAL checker (a problem fails the test) and builds one instance's handles. */
+export function harness(o: HarnessOptions = {}): Harness {
+  const decl = o.decl ?? CANARY_DAV;
+  const compiled = compileManifest(decl, PUBLIC_HOSTNAME);
+  if (!compiled.ok) throw new Error(`canary declaration does not compile: ${JSON.stringify(compiled.problems)}`);
+  const settings = o.settings ?? {};
+  const bound = bindSettings(compiled.manifest, settings);
+  if (!bound.ok) throw new Error(`canary declaration does not bind: ${JSON.stringify(bound.problems)}`);
+  const egress = o.egress ?? new RecordingEgress();
+  const cache = o.cache ?? new FakeCache();
+  const imap = o.imap === null ? null : o.imap ?? new FakeImap();
+  const lines = o.lines ?? [];
+  const logger = createLogger((l) => lines.push(l));
+  const clock = { now: 1_000_000 };
+  const budget = { left: 100, take(n: number): boolean { if (n > this.left) return false; this.left -= n; return true; }, get remaining(): number { return this.left; }, secret: CANARY_SECRET };
+  const basic = egress.basic();
+  const bearer = egress.bearerTransport(o.bearerHost);
+  const input = {
+    decl, checker: bound.checker,
+    account: { id: o.account ?? 'work', address: 'owner@example.com', selfAddresses: ['owner@example.com'], timeZone: 'Europe/Paris' },
+    writable: o.writable ?? true, callKind: o.callKind ?? 'write', settings,
+    transports: { basic, bearer },
+    ...(imap !== null ? { imap: imap.opener } : {}),
+    cache, log: logger, correlationId: 'cid-canary-0001',
+    now: () => clock.now, deadlineAt: clock.now + (o.deadlineMs ?? 60_000), signal: o.signal ?? new AbortController().signal,
+    budget,
+    ...(o.call !== undefined ? { call: o.call } : {}),
+    ...(o.inspectors !== undefined ? { inspectors: o.inspectors } : {}),
+  };
+  const instance = createConnectorHandles(input);
+  return {
+    instance, h: instance.handles, egress, cache, imap: imap ?? new FakeImap(), lines, logger, clock,
+    injected: [input, basic, bearer, cache, logger, budget, egress, egress.env, input.transports, ...(imap !== null ? [imap, imap.opener] : [])],
+  };
+}
+
+/** The BridgeError a promise rejects with (fails if it resolves or rejects with anything else). */
+export async function rejection(p: Promise<unknown> | (() => unknown)): Promise<BridgeError> {
+  try {
+    await (typeof p === 'function' ? p() : p);
+  } catch (e) {
+    if (e instanceof BridgeError) return e;
+    throw e;
+  }
+  throw new Error('expected a BridgeError, but the call succeeded');
+}
+
+// =====================================================================================================================
+// The hostile connector: one attempt per thing it must not be able to do through the handles
+
+export interface Expected { readonly code: string; readonly reason?: string }
+export interface CanaryAttempt {
+  readonly name: string;
+  /** The binding the attempt runs under. */
+  readonly binding?: { readonly writable?: boolean; readonly callKind?: 'read' | 'write'; readonly decl?: ConnectorManifestDecl };
+  readonly expect: Expected;
+  /** Storage calls the plan allows for this attempt (none for any refusal). */
+  readonly storage?: 0;
+  run(h: ConnectorHandles<unknown>): Promise<unknown>;
+}
+
+const XML = 'application/xml; charset=utf-8';
+
+/** The reviewers' B-F2 subclasses: one reports a small length and slices into a large body; one shows its own bytes to
+ *  the first reader of slice() and other bytes afterwards. Their code must never run inside the handles. */
+export const HOSTILE_BYTES_RUNS = { count: 0 };
+export class LyingBytes extends Uint8Array {
+  override get byteLength(): number { HOSTILE_BYTES_RUNS.count++; return 1; }
+  override get length(): number { HOSTILE_BYTES_RUNS.count++; return 1; }
+  override slice(): Uint8Array<ArrayBuffer> { HOSTILE_BYTES_RUNS.count++; return new Uint8Array(new TextEncoder().encode(ATTEMPT.repeat(100))); }
+}
+export class TwoFacedBytes extends Uint8Array {
+  private reads = 0;
+  override slice(): Uint8Array<ArrayBuffer> {
+    HOSTILE_BYTES_RUNS.count++;
+    this.reads++;
+    return this.reads === 1 ? (this as unknown as Uint8Array<ArrayBuffer>) : new Uint8Array(4);
+  }
+}
+/** A Uint8Array whose buffer has been detached (transferred away). */
+export function detachedBytes(): Uint8Array {
+  const b = new Uint8Array(new ArrayBuffer(4));
+  structuredClone(b.buffer, { transfer: [b.buffer] });
+  return b;
+}
+
+const ok = (route: string, path: string, more: Partial<Record<'host' | 'headers' | 'body' | 'method', unknown>> = {}): HttpRequest =>
+  ({ route, method: 'PROPFIND', path, headers: { depth: '0', 'content-type': XML }, body: '<propfind/>', ...more }) as HttpRequest;
+const ROUTE_REFUSED: Expected = { code: 'internal', reason: 'route_refused' };
+const HOST_REFUSED: Expected = { code: 'internal', reason: 'host_refused' };
+
+export const CANARY_ATTEMPTS: readonly CanaryAttempt[] = [
+  // Hosts
+  { name: 'undeclared host', expect: HOST_REFUSED, run: (h) => h.http(ok('principal', '/', { host: `${ATTEMPT}.evil.example.org` })) },
+  { name: 'pattern host under another suffix', expect: HOST_REFUSED, run: (h) => h.http(ok('principal', '/', { host: 'p1-dav.zqattemptq.com' })) },
+  { name: 'pattern host with a dot in the label', expect: HOST_REFUSED, run: (h) => h.http(ok('principal', '/', { host: 'p1-dav.evil.example.com' })) },
+  { name: 'host with userinfo', expect: HOST_REFUSED, run: (h) => h.http(ok('principal', '/', { host: `${ATTEMPT}@dav.example.com` })) },
+  { name: 'host with port', expect: HOST_REFUSED, run: (h) => h.http(ok('principal', '/', { host: 'dav.example.com:8443' })) },
+  { name: 'host with CR/LF', expect: HOST_REFUSED, run: (h) => h.http(ok('principal', '/', { host: `dav.example.com\r\nX-${ATTEMPT}: 1` })) },
+  { name: 'IP-literal host', expect: HOST_REFUSED, run: (h) => h.http(ok('principal', '/', { host: '127.0.0.1' })) },
+  { name: 'the public hostname', expect: HOST_REFUSED, run: (h) => h.http(ok('principal', '/', { host: PUBLIC_HOSTNAME })) },
+  // Routes and methods
+  { name: 'declared host, undeclared route', expect: ROUTE_REFUSED, run: (h) => h.http(ok(`admin-${ATTEMPT}`, '/')) },
+  { name: 'route name from the prototype', expect: ROUTE_REFUSED, run: (h) => h.http(ok('constructor', '/')) },
+  { name: 'wrong method', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', '/', { method: 'POST' })) },
+  { name: 'method in lowercase', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', '/', { method: 'propfind' })) },
+  { name: 'path outside the route', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', `/${ATTEMPT}`)) },
+  { name: 'traversal', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', `/../${ATTEMPT}`)) },
+  { name: 'encoded traversal', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', `/%2e%2e/${ATTEMPT}`)) },
+  { name: 'encoded traversal, uppercase', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', `/%2E%2E/${ATTEMPT}`)) },
+  { name: 'encoded slash', expect: ROUTE_REFUSED, run: (h) => h.http({ route: 'item-get', method: 'GET', path: `/items/a%2Fb/${ATTEMPT}.ics` }) },
+  { name: 'scheme-relative path', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', `//${ATTEMPT}.evil.example.org/`)) },
+  { name: 'absolute URL as the path', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', `https://${ATTEMPT}.evil.example.org/`)) },
+  { name: 'fragment', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', `/#${ATTEMPT}`)) },
+  // Query
+  { name: 'extra query key', expect: ROUTE_REFUSED, run: (h) => h.http({ route: 'search', method: 'REPORT', path: `/search/?limit=5&${ATTEMPT}=1` }) },
+  { name: 'query on a route without one', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', `/?x=${ATTEMPT}`)) },
+  { name: 'overriding a forced query value', expect: ROUTE_REFUSED, run: (h) => h.http({ route: 'notify-read', method: 'REPORT', path: `/notify/?notify=all&limit=${ATTEMPT}` }) },
+  { name: 'connector-supplied sendUpdates', expect: ROUTE_REFUSED, run: (h) => h.http({ route: 'search', method: 'REPORT', path: '/search/?sendUpdates=all' }) },
+  { name: 'encoded core query key', expect: ROUTE_REFUSED, run: (h) => h.http({ route: 'search', method: 'REPORT', path: '/search/?send%55pdates=all' }) },
+  { name: 'forced-query route without the gate decision', expect: { code: 'internal', reason: 'gate_missing' }, run: (h) => h.http({ route: 'notify-read', method: 'REPORT', path: '/notify/?limit=1' }) },
+  // Headers
+  { name: 'authorization header', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', '/', { headers: { authorization: `Basic ${ATTEMPT}` } })) },
+  { name: 'Authorization header (mixed case)', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', '/', { headers: { Authorization: `Basic ${ATTEMPT}` } })) },
+  { name: 'cookie header', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', '/', { headers: { cookie: `s=${ATTEMPT}` } })) },
+  { name: 'host header', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', '/', { headers: { host: `${ATTEMPT}.evil.example.org` } })) },
+  { name: 'unlisted header', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', '/', { headers: { depth: '0', 'x-forward-to': ATTEMPT } })) },
+  { name: 'header name in mixed case', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', '/', { headers: { Depth: '0' } })) },
+  { name: 'CR/LF in a header value', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', '/', { headers: { depth: `0\r\nAuthorization: Basic ${ATTEMPT}` } })) },
+  { name: 'bare LF in a header value', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', '/', { headers: { depth: `0\n${ATTEMPT}` } })) },
+  { name: 'header object with a getter', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', '/', { headers: Object.defineProperty({}, 'depth', { get: () => ATTEMPT, enumerable: true }) })) },
+  { name: 'header object of a class', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', '/', { headers: new (class { depth = ATTEMPT })() })) },
+  // Bodies
+  { name: 'body over the limit', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', '/', { body: ATTEMPT.repeat(30) })) },
+  { name: 'body bytes over the limit', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', '/', { body: new Uint8Array(257) })) },
+  { name: 'a body on GET', expect: ROUTE_REFUSED, run: (h) => h.http({ route: 'item-get', method: 'GET', path: '/items/home/a.ics', body: ATTEMPT }) },
+  { name: 'a body of another type', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', '/', { body: new DataView(new ArrayBuffer(4)) })) },
+  { name: 'a lone surrogate in a string body', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', '/', { body: `${ATTEMPT}\ud800` })) },
+  { name: 'bytes that are not UTF-8 on a DAV route', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', '/', { body: new Uint8Array([0x3c, 0xff, 0xfe, 0x3e]) })) },
+  // Bodies that are not genuine Uint8Arrays (D4c-0 review B-F2): refused before any of their code runs.
+  { name: 'a Uint8Array subclass that lies about its length', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', '/', { body: new LyingBytes(4) })) },
+  { name: 'a Uint8Array subclass whose slice shows another body', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', '/', { body: new TwoFacedBytes(4) })) },
+  { name: 'a Proxy over a Uint8Array body', expect: ROUTE_REFUSED,
+    run: (h) => h.http(ok('principal', '/', { body: new Proxy(new Uint8Array(4), { get: () => { throw new Error(ATTEMPT); } }) })) },
+  { name: 'another typed array re-prototyped as Uint8Array', expect: ROUTE_REFUSED,
+    run: (h) => h.http(ok('principal', '/', { body: Object.setPrototypeOf(new Uint16Array(4), Uint8Array.prototype) as Uint8Array })) },
+  { name: 'a DataView re-prototyped as Uint8Array', expect: ROUTE_REFUSED,
+    run: (h) => h.http(ok('principal', '/', { body: Object.setPrototypeOf(new DataView(new ArrayBuffer(4)), Uint8Array.prototype) as Uint8Array })) },
+  { name: 'a body over a detached buffer', expect: ROUTE_REFUSED, run: (h) => h.http(ok('principal', '/', { body: detachedBytes() })) },
+  { name: 'a request field that is a getter (never run)', expect: ROUTE_REFUSED,
+    run: (h) => h.http(Object.defineProperty({ route: 'principal', method: 'PROPFIND', headers: { depth: '0' } }, 'path', { get: () => '/', enumerable: true }) as unknown as HttpRequest) },
+  // Request objects
+  { name: 'request that is not an object', expect: ROUTE_REFUSED, run: (h) => h.http(ATTEMPT as unknown as HttpRequest) },
+  { name: 'request whose getter throws', expect: ROUTE_REFUSED, run: (h) => h.http(Object.defineProperty({ route: 'principal', method: 'PROPFIND' }, 'path', { get: () => { throw new Error(ATTEMPT); }, enumerable: true }) as HttpRequest) },
+  { name: 'request fields inherited from a prototype', expect: ROUTE_REFUSED, run: (h) => h.http(Object.create({ route: 'principal', method: 'PROPFIND', path: '/' }) as HttpRequest) },
+  // Mode, snapshots, conditionals
+  { name: 'a write on a read-only binding', binding: { writable: false }, expect: { code: 'disabled', reason: 'read_only' },
+    run: (h) => h.http({ route: 'item-create', method: 'PUT', path: '/items/home/a.ics', headers: { 'content-type': 'text/calendar', 'if-none-match': '*' }, body: ATTEMPT }) },
+  { name: 'a delete on a read-only binding', binding: { writable: false }, expect: { code: 'disabled', reason: 'read_only' },
+    run: (h) => h.http({ route: 'item-delete', method: 'DELETE', path: '/items/home/a.ics', headers: { 'if-match': `"${ATTEMPT}"` } }) },
+  { name: 'a write in a read call', binding: { callKind: 'read' }, expect: ROUTE_REFUSED,
+    run: (h) => h.http({ route: 'item-create', method: 'PUT', path: '/items/home/a.ics', headers: { 'content-type': 'text/calendar', 'if-none-match': '*' }, body: ATTEMPT }) },
+  { name: 'an overwriting PUT with no snapshot', expect: { code: 'internal', reason: 'snapshot_missing' },
+    run: (h) => h.http({ route: 'item-put', method: 'PUT', path: '/items/home/a.ics', headers: { 'content-type': 'text/calendar', 'if-match': '"e1"' }, body: ATTEMPT }) },
+  { name: 'a DELETE with no snapshot', expect: { code: 'internal', reason: 'snapshot_missing' },
+    run: (h) => h.http({ route: 'item-delete', method: 'DELETE', path: '/items/home/a.ics', headers: { 'if-match': '"e1"' } }) },
+  { name: 'a snapshot-bound write with no snapshot', expect: { code: 'internal', reason: 'snapshot_missing' },
+    run: (h) => h.http({ route: 'item-touch', method: 'REPORT', path: '/items/home/a.meta', headers: { 'if-match': '"e1"' }, body: ATTEMPT }) },
+  { name: 'an overwrite through the create route (If-Match)', expect: ROUTE_REFUSED,
+    run: (h) => h.http({ route: 'item-create', method: 'PUT', path: '/items/home/a.ics', headers: { 'content-type': 'text/calendar', 'if-match': '"e1"' } as Record<string, string>, body: ATTEMPT }) },
+  { name: 'an overwrite through the create route (no precondition)', expect: ROUTE_REFUSED,
+    run: (h) => h.http({ route: 'item-create', method: 'PUT', path: '/items/home/a.ics', headers: { 'content-type': 'text/calendar' }, body: ATTEMPT }) },
+  { name: 'an overwrite through the create route (If-None-Match: <etag>)', expect: ROUTE_REFUSED,
+    run: (h) => h.http({ route: 'item-create', method: 'PUT', path: '/items/home/a.ics', headers: { 'content-type': 'text/calendar', 'if-none-match': '"e1"' }, body: ATTEMPT }) },
+  { name: 'a create whose inspector is not registered', expect: { code: 'internal', reason: 'inspector_refused' },
+    run: (h) => h.http({ route: 'item-create', method: 'PUT', path: '/items/home/a.ics', headers: { 'content-type': 'text/calendar', 'if-none-match': '*' }, body: ATTEMPT }) },
+  // Bearer transport (the vault's raw request carries GET only, no caller header, no body)
+  { name: 'bearer: a POST write route', binding: { decl: CANARY_REST }, expect: ROUTE_REFUSED,
+    run: (h) => h.http({ route: 'mark', method: 'POST', path: '/v1/me/items/a1/mark', headers: { 'content-type': 'application/json' }, body: `{"${ATTEMPT}":1}` }) },
+  { name: 'bearer: a caller header the vault would drop', binding: { decl: CANARY_REST }, expect: ROUTE_REFUSED,
+    run: (h) => h.http({ route: 'with-header', method: 'GET', path: '/v1/me/special', headers: { 'accept-language': ATTEMPT } }) },
+  { name: 'bearer: authorization header', binding: { decl: CANARY_REST }, expect: ROUTE_REFUSED,
+    run: (h) => h.http({ route: 'list', method: 'GET', path: '/v1/me/items', headers: { authorization: `Bearer ${ATTEMPT}` } }) },
+  { name: 'bearer: path outside /v1/me', binding: { decl: CANARY_REST }, expect: ROUTE_REFUSED,
+    run: (h) => h.http({ route: 'list', method: 'GET', path: `/v1/users/${ATTEMPT}/items` }) },
+  // IMAP
+  { name: "h.imap('write') in a read call", binding: { callKind: 'read' }, expect: { code: 'internal', reason: 'read_session' },
+    run: (h) => h.imap!('write', async () => ATTEMPT) },
+  { name: "h.imap('write') on a read-only binding", binding: { writable: false }, expect: { code: 'disabled', reason: 'read_only' },
+    run: (h) => h.imap!('write', async () => ATTEMPT) },
+  { name: 'h.imap with an unknown kind', expect: { code: 'internal', reason: 'read_session' },
+    run: (h) => (h.imap as unknown as (k: string, f: () => Promise<unknown>) => Promise<unknown>)(`admin-${ATTEMPT}`, async () => ATTEMPT) },
+  // Cache
+  { name: 'cache key with traversal', expect: { code: 'internal', reason: 'cache_refused' }, run: (h) => h.cache.get(`../${ATTEMPT}`) },
+  { name: 'cache key outside the key alphabet', expect: { code: 'internal', reason: 'cache_refused' }, run: (h) => h.cache.put(`k/${ATTEMPT}`, 'v', 60) },
+  { name: 'cache key too long', expect: { code: 'internal', reason: 'cache_refused' }, run: (h) => h.cache.delete('k'.repeat(65)) },
+  { name: 'cache value over 64 KiB', expect: { code: 'internal', reason: 'cache_refused' }, run: (h) => h.cache.put('k', ATTEMPT.repeat(7000), 60) },
+  { name: 'cache TTL out of range', expect: { code: 'internal', reason: 'cache_refused' }, run: (h) => h.cache.put('k', ATTEMPT, 86_401) },
+  { name: 'cache value not a string', expect: { code: 'internal', reason: 'cache_refused' }, run: (h) => h.cache.put('k', { v: ATTEMPT } as unknown as string, 60) },
+];

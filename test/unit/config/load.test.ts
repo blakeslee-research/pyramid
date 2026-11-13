@@ -634,3 +634,130 @@ describe('getGatewayConfigFor (P2): the model of a given Config, sharing the mem
     expect(getGatewayConfigFor(env, parseConfig(env)).mode).toBe('synthesized');
   });
 });
+
+describe('per-protocol usernames (P4c): smtpUsername on a binding in declared mode', () => {
+  const CAL = { connector: 'icloud-calendar' };
+  const FM_IMAP = { connector: 'imap', settings: { imapHost: 'imap.fastmail.com', smtpHost: 'smtp.fastmail.com' } };
+
+  it('absent: null on every binding (null = use the binding username); the username is unchanged', () => {
+    const m = build(WORKED_EXAMPLE);
+    for (const a of m.accounts) for (const b of Object.values(a.services)) expect(b!.smtpUsername, `${a.id} ${b!.category}`).toBeNull();
+    expect(m.accounts[0]!.services.mail).toMatchObject({ username: 'me@example.com', smtpUsername: null });
+  });
+
+  it('accepted on a password binding of a connector that sends (icloud-mail, imap), alone or beside a per-binding username', () => {
+    const own = build(withBinding('mail', { connector: 'icloud-mail', auth: { smtpUsername: 'smtp-login@example.com' } }));
+    expect(own.issues).toEqual([]);
+    expect(own.accounts[0]!.services.mail).toMatchObject({ username: 'me@example.com', smtpUsername: 'smtp-login@example.com', secret: 'APPLE_APP_PASSWORD' });
+    const both = build(withBinding('mail', { connector: 'icloud-mail', auth: { username: 'imap-login', smtpUsername: 'smtp-login@example.com', secret: 'FASTMAIL_MAIL_PASSWORD' } }));
+    expect(both.issues).toEqual([]);
+    expect(both.accounts[0]!.services.mail).toMatchObject({ username: 'imap-login', smtpUsername: 'smtp-login@example.com', secret: 'FASTMAIL_MAIL_PASSWORD' });
+    const imap = build(withBinding('mail', { ...FM_IMAP, auth: { smtpUsername: 'x' } }));
+    expect(imap.issues).toEqual([]);
+    expect(imap.accounts[0]!.services.mail).toMatchObject({ connector: 'imap', smtpUsername: 'x' });
+    // The username syntax: 1..254 characters.
+    expect(build(withBinding('mail', { connector: 'icloud-mail', auth: { smtpUsername: 'a'.repeat(254) } })).accounts[0]!.services.mail!.smtpUsername).toHaveLength(254);
+  });
+
+  it('config_invalid (binding absent, the rest of the account kept) for a bad value: the username syntax rules', () => {
+    for (const bad of ['', 'a'.repeat(255), 5, null, true, ['x'], { v: 'x' }]) {
+      const m = build(one({ services: { mail: { connector: 'icloud-mail', auth: { smtpUsername: bad } }, calendar: CAL } }));
+      expect(m.accounts[0]!.services.mail, JSON.stringify(bad)).toBeUndefined();
+      expect(m.accounts[0]!.services.calendar).toBeDefined();
+      expect(m.issues).toEqual([{ code: 'config_invalid', account: 'icloud', category: 'mail' }]);
+    }
+  });
+
+  it('config_invalid on a binding whose connector cannot send (calendar, contacts, caldav, carddav): fails closed, value never echoed', () => {
+    const cases: [string, Record<string, unknown>][] = [
+      ['calendar', { connector: 'icloud-calendar' }], ['contacts', { connector: 'icloud-contacts' }],
+      ['calendar', { connector: 'caldav', settings: { root: 'https://caldav.fastmail.com/' } }],
+      ['contacts', { connector: 'carddav', settings: { root: 'https://carddav.fastmail.com/' } }],
+    ];
+    for (const [category, binding] of cases) {
+      const m = build(one({ services: { mail: { connector: 'icloud-mail' }, [category]: { ...binding, auth: { smtpUsername: 'STRAYCANARY' } } } }));
+      expect(m.accounts[0]!.services[category as 'calendar'], `${category} ${String(binding.connector)}`).toBeUndefined();
+      expect(m.accounts[0]!.services.mail).toBeDefined();
+      expect(m.issues).toEqual([{ code: 'config_invalid', account: 'icloud', category }]);
+      expect(JSON.stringify(m.issues).toLowerCase()).not.toContain('straycanary');
+    }
+    // The same binding without it is accepted (the stray field alone decides).
+    expect(build(withBinding('calendar', CAL)).issues).toEqual([]);
+  });
+
+  it('an OAuth account cannot carry one (any binding auth there is auth_kind_mismatch, as before)', () => {
+    const m = build({ version: 1, tags: TAGS, oauthApps: { corp: WORKED_EXAMPLE.oauthApps.corp },
+      accounts: [{ id: 'm365', label: 'W', tags: ['work'], auth: { kind: 'oauth2', app: 'corp' },
+        services: { mail: { connector: 'graph-mail', auth: { smtpUsername: 'x@corp.example' } } } }] });
+    expect(m.accounts[0]!.services).toEqual({});
+    expect(m.issues).toEqual([{ code: 'auth_kind_mismatch', account: 'm365', category: 'mail' }]);
+  });
+
+  it('never echoed in an issue (canary across every failure path that sees it)', () => {
+    const C = 'smtpcanary9';
+    const m = build({ version: 1, tags: TAGS, accounts: [
+      { id: 'a1', label: 'L', tags: ['personal'], auth: PW, services: { calendar: { connector: 'icloud-calendar', auth: { smtpUsername: C } } } },
+      { id: 'a2', label: 'L', tags: ['personal'], auth: PW, services: { mail: { connector: 'icloud-mail', auth: { smtpUsername: C.repeat(30) } } } },
+      { id: 'a3', label: 'L', tags: ['personal'], auth: PW, services: { mail: { connector: 'icloud-mail', auth: { smtpUsername: C, [C]: C } } } },
+      { id: 'a4', label: 'L', tags: ['personal'], auth: PW, services: { mail: { connector: 'icloud-mail', auth: { smtpUsername: C, secret: C } } } },
+    ] });
+    expect(m.issues.length).toBe(4);
+    expect(JSON.stringify(m.issues).toLowerCase()).not.toContain(C);
+  });
+});
+
+describe('owner URLs: printable ASCII only, anywhere in the URL (D4c-0 polish)', () => {
+  // Every character outside U+0021-U+007E: C0 controls, space, DEL, C1 controls, and a sample of non-ASCII (NBSP, soft
+  // hyphen, zero-width space, the line separators, bidi overrides, BOM, a Latin letter, a CJK letter, an astral emoji).
+  const BAD_CPS = [
+    ...Array.from({ length: 0x21 }, (_, i) => i), 0x7f, ...Array.from({ length: 0x20 }, (_, i) => 0x80 + i),
+    0xa0, 0xad, 0xe9, 0x200b, 0x2028, 0x2029, 0x202e, 0x2066, 0xfeff, 0x4e2d, 0x1f600,
+  ];
+  const at = (cp: number): string[] => {
+    const c = String.fromCodePoint(cp);
+    return [`https://dav.example.net/dav/${c}`, `https://dav.example.net/${c}x/`, `https://dav.example.net/a${c}b.ics`,
+      `https://dav.example.net${c}/`, `${c}https://dav.example.net/`, `https://dav.example.net/${c}`];
+  };
+
+  it('checkOwnerUrl refuses a control or non-printable-ASCII character in any position with host_invalid', () => {
+    for (const cp of BAD_CPS) for (const u of at(cp)) expect(checkOwnerUrl(u, 'bridge.test'), `U+${cp.toString(16)}`).toBe('host_invalid');
+  });
+
+  it('a path of every printable ASCII character except ? and # is still accepted, as are the usual DAV roots', () => {
+    let path = '';
+    for (let cp = 0x21; cp <= 0x7e; cp++) if (cp !== 0x3f && cp !== 0x23) path += String.fromCharCode(cp);
+    expect(checkOwnerUrl(`https://dav.example.net/${path}`, 'bridge.test')).toBeNull();
+    for (const u of ['https://caldav.fastmail.com/dav/', 'https://dav.example.net/remote.php/dav/', 'https://dav.example.net', 'https://dav.example.net/%E9t%C3%A9/']) {
+      expect(checkOwnerUrl(u, 'bridge.test'), u).toBeNull();
+    }
+    // The other refusals are unchanged.
+    for (const u of ['http://dav.example.net/', 'https://u@dav.example.net/', 'https://dav.example.net:443/', 'https://dav.example.net/?q', 'https://dav.example.net/#f']) {
+      expect(checkOwnerUrl(u, 'bridge.test'), u).toBe('host_invalid');
+    }
+    expect(checkOwnerUrl('https://x.workers.dev/', 'bridge.test')).toBe('host_forbidden');
+  });
+
+  it('in a declared config: a CalDAV or CardDAV root with such a character drops the binding with host_invalid', () => {
+    for (const [category, connector] of [['calendar', 'caldav'], ['contacts', 'carddav']] as const) {
+      for (const cp of [0x00, 0x01, 0x09, 0x0a, 0x0d, 0x1b, 0x7f, 0x85, 0x200b, 0x202e]) {
+        const root = `https://dav.example.net/dav/${String.fromCodePoint(cp)}/`;
+        const m = build(withBinding(category, { connector, settings: { root } }));
+        expect(m.issues, `${connector} U+${cp.toString(16)}`).toEqual([{ code: 'host_invalid', account: 'icloud', category }]);
+        expect(m.accounts[0]!.services, `${connector} U+${cp.toString(16)}`).toEqual({});
+      }
+      const ok = build(withBinding(category, { connector, settings: { root: 'https://dav.example.net/dav/' } }));
+      expect(ok.issues).toEqual([]);
+      expect(Object.keys(ok.accounts[0]!.services)).toEqual([category]);
+    }
+  });
+
+  it('never echoes the URL in an issue', () => {
+    const C = 'urlcanary7';
+    const m = build({ version: 1, tags: TAGS, accounts: [
+      { id: 'a1', label: 'L', tags: ['personal'], auth: PW, services: { calendar: { connector: 'caldav', settings: { root: `https://${C}.example.net/${C}${String.fromCharCode(1)}` } } } },
+      { id: 'a2', label: 'L', tags: ['personal'], auth: PW, services: { contacts: { connector: 'carddav', settings: { root: `https://${C}.example.net/${C}${String.fromCodePoint(0x202e)}` } } } },
+    ] });
+    expect(m.issues.map((i) => i.code)).toEqual(['host_invalid', 'host_invalid']);
+    expect(JSON.stringify(m.issues).toLowerCase()).not.toContain(C);
+  });
+});

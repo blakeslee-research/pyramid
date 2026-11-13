@@ -177,3 +177,55 @@ describe('agreement property over 2,000 seeded random environments', () => {
     for (const f of FAMILIES) expect(counts[f] ?? 0, f).toBeGreaterThan(5);
   });
 });
+
+describe('per-protocol usernames (P4c): the synthesized mail binding carries today\'s two logins', () => {
+  it('pinned literals: username = the IMAP login, smtpUsername = the SMTP login (MAIL_ADDRESS), always set', () => {
+    const differ = account(model(standardEnv({ IMAP_USERNAME: 'imap-login' })), 'icloud')!;
+    expect(differ.services.mail).toMatchObject({ username: 'imap-login', smtpUsername: 'owner@icloud.com' });
+    const same = account(model(standardEnv()), 'icloud')!;
+    expect(same.services.mail).toMatchObject({ username: 'owner@icloud.com', smtpUsername: 'owner@icloud.com' });
+    const addr = account(model(standardEnv({ IMAP_USERNAME: 'Other@Example.com' })), 'icloud')!;
+    expect(addr.services.mail).toMatchObject({ username: 'other@example.com', smtpUsername: 'owner@icloud.com' });
+    // Never DAV_USERNAME, and the DAV bindings carry no SMTP login.
+    expect(same.services.calendar).toMatchObject({ username: 'owner@example.com', smtpUsername: null });
+    expect(same.services.contacts).toMatchObject({ username: 'owner@example.com', smtpUsername: null });
+  });
+
+  it('the linked bindings carry no login at all', () => {
+    const m = model(standardEnv({ ...M365_VARS, ...GMAIL_VARS, M365_CLIENT_SECRET: 's', GMAIL_CLIENT_SECRET: 's', LINKED_TOKEN_KEY: STRONG_KEY }));
+    for (const id of ['m365', 'gmail']) expect(account(m, id)!.services.mail).toMatchObject({ username: null, smtpUsername: null });
+  });
+
+  it('over 2,000 seeded random environments: mail logins = cfg.mail.{imapUser,smtpUser}; DAV logins = cfg.dav.user (egress Basic auth still reads cfg.dav.user)', () => {
+    const n = { mail: 0, differ: 0, dav: 0 };
+    for (const env of [shippedEnv(), standardEnv(), standardEnv({ IMAP_USERNAME: 'imap-login' }), ...randomEnvs(2000)]) {
+      const cfg = parseConfig(env);
+      const m = buildGatewayConfig(shipped, env, cfg);
+      const icloud = account(m, 'icloud');
+      const mail = icloud?.services.mail;
+      expect(mail !== undefined).toBe(cfg.mail !== null && cfg.hasApplePassword);
+      if (mail !== undefined) {
+        n.mail++;
+        expect(mail.username).toBe(cfg.mail!.imapUser);
+        expect(mail.smtpUsername).toBe(cfg.mail!.smtpUser);
+        if (mail.username !== mail.smtpUsername) n.differ++;
+      }
+      for (const cat of ['calendar', 'contacts'] as const) {
+        const b = icloud?.services[cat];
+        expect(b !== undefined, cat).toBe(cfg.dav !== null && cfg.hasApplePassword);
+        if (b === undefined) continue;
+        // DAV Basic auth is built from cfg.dav.user in egress in this deploy; the binding must say the same login.
+        expect(b.username, cat).toBe(cfg.dav!.user);
+        expect(b.smtpUsername, cat).toBeNull();
+        n.dav++;
+      }
+      for (const id of ['m365', 'gmail'] as const) {
+        const b = account(m, id)?.services.mail;
+        if (b !== undefined) expect([b.username, b.smtpUsername]).toEqual([null, null]);
+      }
+    }
+    expect(n.mail).toBeGreaterThan(300);
+    expect(n.differ).toBeGreaterThan(100);
+    expect(n.dav).toBeGreaterThan(300);
+  });
+});

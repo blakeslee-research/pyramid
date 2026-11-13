@@ -39,7 +39,7 @@ function reachable(root: unknown): unknown[] {
 async function capture<K extends 'read' | 'write'>(kind: K, steps = [...imapLogin(MOVE_CAPS), ...logout('a2')]) {
   const h = await harness([steps]);
   let kept: ImapSession<ImapReadSession | ImapWriteSession> | null = null;
-  await withImapSession(h.deps, h.sctx, icloudSessionAccount(h.cfg), kind, async (s) => { kept = s; });
+  await withImapSession(h.deps, h.sctx, icloudSessionAccount(h.deps), kind, async (s) => { kept = s; });
   h.connector.assertDone();
   return { h, s: kept! as ImapSession<ImapReadSession | ImapWriteSession> };
 }
@@ -98,7 +98,7 @@ describe('every method the mail service uses is on the handle', () => {
 describe('behaviour', () => {
   it('move returns plain [source, destination] pairs (never a Map), frozen', async () => {
     const h = await harness([[...imapLogin(MOVE_CAPS), ...open('a2', 'SELECT', 'INBOX'), ...move('a3', [5, 7], 'Archive', { uv: 99, dest: [100, 101] }), ...logout('a4')]]);
-    const r = await withImapSession(h.deps, h.sctx, icloudSessionAccount(h.cfg), 'write', async (s) => {
+    const r = await withImapSession(h.deps, h.sctx, icloudSessionAccount(h.deps), 'write', async (s) => {
       await s.imap.select('INBOX');
       return s.imap.move([5, 7], 'Archive');
     });
@@ -112,7 +112,7 @@ describe('behaviour', () => {
 
   it('capability() and hasCapability() answer from the post-login set without a command', async () => {
     const h = await harness([[...imapLogin(MOVE_CAPS), ...logout('a2')]]);
-    const got = await withImapSession(h.deps, h.sctx, icloudSessionAccount(h.cfg), 'read', async (s) => ({
+    const got = await withImapSession(h.deps, h.sctx, icloudSessionAccount(h.deps), 'read', async (s) => ({
       caps: await s.imap.capability(), move: s.imap.hasCapability('move'), usable: s.imap.usable,
     }));
     h.connector.assertDone();   // no CAPABILITY command was sent
@@ -146,7 +146,7 @@ describe('behaviour', () => {
   it('a session that failed is closed too (the handle cannot outlive the connection)', async () => {
     const h = await harness([[...imapLogin(), ...open('a2', 'EXAMINE', 'INBOX'), ...search('a3', 'ALL', [3]), ...logout('a4')]]);
     let kept: ImapSession | null = null;
-    const e = await caught(withImapSession(h.deps, h.sctx, icloudSessionAccount(h.cfg), 'read', async (s) => {
+    const e = await caught(withImapSession(h.deps, h.sctx, icloudSessionAccount(h.deps), 'read', async (s) => {
       kept = s;
       await s.imap.examine('INBOX');
       await s.imap.search({}, 5);
@@ -165,7 +165,7 @@ describe('the mailbox record a handle returns cannot be mutated to enable a writ
 
   it('examine and select return frozen records', async () => {
     const h = await harness([[...imapLogin(MOVE_CAPS), ...open('a2', 'EXAMINE', 'INBOX'), ...open('a3', 'SELECT', 'INBOX'), ...logout('a4')]]);
-    await withImapSession(h.deps, h.sctx, icloudSessionAccount(h.cfg), 'write', async (s) => {
+    await withImapSession(h.deps, h.sctx, icloudSessionAccount(h.deps), 'write', async (s) => {
       const ex = await s.imap.examine('INBOX');
       const sel = await s.imap.select('INBOX');
       expect([Object.isFrozen(ex), Object.isFrozen(sel)]).toEqual([true, true]);
@@ -181,7 +181,7 @@ describe('the mailbox record a handle returns cannot be mutated to enable a writ
 
   it('write session: examine, set the returned mode to select, storeFlags: no STORE is sent, internal is raised', async () => {
     const h = await harness([[...imapLogin(MOVE_CAPS), ...open('a2', 'EXAMINE', 'INBOX'), ...logout('a3')]]);
-    await withImapSession(h.deps, h.sctx, icloudSessionAccount(h.cfg), 'write', async (s) => {
+    await withImapSession(h.deps, h.sctx, icloudSessionAccount(h.deps), 'write', async (s) => {
       const rec = await s.imap.examine('INBOX');
       expect(() => setField(rec, 'mode', 'select')).toThrow(TypeError);
       const before = h.connector.transports[0]!.written();
