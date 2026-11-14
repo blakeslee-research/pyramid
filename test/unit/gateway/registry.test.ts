@@ -593,3 +593,69 @@ describe('the equivalence recording replays against the declarations (plain-RegE
     ]));
   });
 });
+
+// =====================================================================================================================
+// The category registry and the full connector map (C§2.4 `CATEGORIES`, `CONNECTORS`). These hold for every entry the
+// map will ever have: it starts empty and the connector deploys add their entries.
+import { mailModule } from '../../../src/categories/mail/module';
+import type { MailConnector } from '../../../src/categories/mail/dto';
+import { CATEGORIES, connectorManifest, CONNECTORS, type ConnectorTable } from '../../../src/gateway/registry';
+import { defineConnector } from '../../../src/gateway/kit';
+import { icloudMail as icloudMailDecl } from '../../../src/connectors/icloud-mail/manifest';
+import { imap as imapDeclaration } from '../../../src/connectors/imap/manifest';
+
+describe('CATEGORIES and CONNECTORS', () => {
+  it('CATEGORIES holds the mail module, the very module object, and nothing else; it is frozen', () => {
+    expect(Object.keys(CATEGORIES)).toEqual(['mail']);
+    expect(CATEGORIES.mail).toBe(mailModule);
+    expect(Object.isFrozen(CATEGORIES)).toBe(true);
+    expect(Object.isFrozen(CATEGORIES.mail)).toBe(true);
+    expect(CATEGORIES.mail.id).toBe('mail');
+  });
+
+  it('CONNECTORS is frozen, keyed by connector id, and every entry is a frozen manifest over that id\'s very declaration', () => {
+    expect(Object.isFrozen(CONNECTORS)).toBe(true);
+    expect(Object.getOwnPropertySymbols(CONNECTORS)).toEqual([]);
+    for (const [id, entry] of Object.entries(CONNECTORS as Record<string, unknown>)) {
+      expect(Object.keys(CONNECTOR_DECLS), id).toContain(id);
+      const m = entry as { decl: ConnectorManifestDecl; capabilities: unknown; create: unknown };
+      expect(Object.isFrozen(m), id).toBe(true);
+      expect(Object.keys(m).sort(), id).toEqual(['capabilities', 'create', 'decl']);
+      expect(m.decl, id).toBe(decl(id));
+      expect(m.decl.id, id).toBe(id);
+      expect(typeof m.capabilities, id).toBe('function');
+      expect(typeof m.create, id).toBe('function');
+      // Its category has a module, and its base capabilities are in that category's vocabulary.
+      const category = (CATEGORIES as Record<string, { capabilities: readonly string[] } | undefined>)[m.decl.category];
+      expect(category, id).toBeDefined();
+      for (const c of m.decl.baseCapabilities) expect(category!.capabilities, `${id} ${c}`).toContain(c);
+    }
+  });
+
+  it('connectorManifest(id) answers own entries only: an unknown id, an id without code and every inherited key are undefined', () => {
+    for (const [id, entry] of Object.entries(CONNECTORS as Record<string, unknown>)) expect(connectorManifest(id)).toBe(entry);
+    for (const id of Object.keys(CONNECTOR_DECLS)) {
+      if (!Object.prototype.hasOwnProperty.call(CONNECTORS, id)) expect(connectorManifest(id), id).toBeUndefined();
+    }
+    for (const id of ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf', 'nope', '', 'icloud-mail ']) {
+      expect(connectorManifest(id), id).toBeUndefined();
+    }
+    expect(connectorManifest(42 as never)).toBeUndefined();
+  });
+
+  it('types: an entry is defineConnector over that id\'s own declaration implementing its category\'s interface (compile-time checks)', () => {
+    const conn: MailConnector = {
+      listContainers: async () => [], resolveContainer: async () => { throw new Error('unused'); },
+      search: async () => ({ items: [], next: null }), fetchMessage: async () => { throw new Error('unused'); },
+    };
+    const good = defineConnector(icloudMailDecl, { capabilities: async () => [], create: () => conn });
+    const table: ConnectorTable = { 'icloud-mail': good };
+    expect(table['icloud-mail']!.decl).toBe(icloudMailDecl);
+    const other = defineConnector(imapDeclaration, { capabilities: async () => [], create: () => conn });
+    // @ts-expect-error an entry over another connector's declaration
+    const wrongDecl: ConnectorTable = { 'icloud-mail': other };
+    // @ts-expect-error a calendar connector has no category interface until its module exists
+    const noModule: ConnectorTable = { caldav: { decl: CONNECTOR_DECLS.caldav, capabilities: async () => [], create: () => ({}) } };
+    expect([wrongDecl, noModule]).toHaveLength(2);
+  });
+});

@@ -1,0 +1,418 @@
+// Test kit (GATEWAY-CONTRACTS C§11 "Test helpers", C§15): REAL connector handles for one connector
+// instance (one binding, one tool call) over fakes that sit only UNDER the core. Test code.
+//
+//   const f = fakeHandles(icloudMailManifest, { mode: 'write', seed });
+//   const conn = icloudMailManifest.create(f.handles);
+//   await conn.listContainers();
+//   await f.end();                       // the call ends: handles refuse, the IMAP session logs out
+//   f.world.commands(); f.calls; f.logs;
+//
+// What is real: the handles factory (src/gateway/handles.ts createConnectorHandles), the route checker compiled from the
+// declaration and bound to the settings (src/gateway/routes.ts compileManifest + bindSettings, a problem fails loudly),
+// the IMAP session (src/gateway/sessions/imap.ts withImapSession: deadline, secret presence, circuit, login quota, lease,
+// login, folder memo and folder cache, logout, lease release), the egress pins (createTestDeps) and the IMAP client.
+// What is fake: the socket (the scripted IMAP world, test/kit/scripted-imap-server.ts), the Durable Object
+// (test/fakes/fake-state.ts, recording its folder-cache calls into the world's timeline), the connector cache port (an
+// in-memory map), the clock (test/kit/fake-clock.ts) and the logger's sink (an array).
+//
+// THE CALL-SCOPED SESSION (plan §2.2). One IMAP session per instance: it is opened at the first h.imap and stays open
+// until end(), and every h.imap of the instance runs on it (a write call's session serves read requests through a read
+// facade, which the handles build). That is the shape the call context gives connectors in production, so a connector's
+// several h.imap calls share one login and one folder memo here too. The session's own deadline is wall-clock (the
+// client checks Date.now()); the kit links it to the fake clock by aborting the session's signal once the fake clock
+// reaches the handles' deadline, so a "slow command" or `world.advance()` past the deadline makes the real client and
+// the real session refuse every further command.
+//
+// THE SESSION SCOPE. The session reaches the handles through the REAL session scope (src/gateway/session-scope.ts
+// imapSessionScope), as in production: the scope hands the call's session to every h.imap, records every error the core
+// session raises (by identity, for the sanitizer of the checked connector), refuses a write session while its write
+// gate is closed, and refuses everything once the call ended. The gate is `writes` (option): the conformance runner
+// passes the gate its checked connector enters while a write-declared method runs, so a read-declared method is refused a
+// write session exactly as in production. Without the option the gate is held open for the whole call (nothing else
+// would ever enter it), so a test that drives the handles or a raw connector directly may open write sessions as before.
+// One difference with production remains: the kit opens the session at the first h.imap (so a case can observe that
+// nothing connected), where runMailCall opens it before the connector exists; an error of that opening (or the kit's own
+// read-call refusal) reaches the connector through h.imap, and `coreError` reports it as the core's, by identity, as the
+// scope does for the errors it records.
+//
+// Recording: `calls` (the contract's RecordedCall) holds every IMAP session method the handles passed on (name, mailbox
+// argument), every connector-cache call and every h.http request, and every use of a handle after end() (refused
+// 'ended'). The handles object returned is the real one behind a thin recording layer: `imap` and `http` are recorded
+// and passed to the real handle unchanged, and `log.event` is recorded (as attempted, own data only) before the real
+// handle filters it. An IMAP method is recorded beneath the scope: a method the scope refuses never reaches the session
+// and is not recorded. `recordAnswer` keeps what the connector under test answered (the conformance runner calls it from
+// beneath the checked connector); the world returns them (MailConformanceWorld.connectorAnswers).
+import { BridgeError } from '../../src/core/errors';
+import type { Logger } from '../../src/core/log';
+import type {
+  MailConformanceWorld, MailConnectorAnswer, MailWorldBoxSeed, MailWorldCommand, MailWorldMessage, MailWorldMessageSeed, MailWorldSeed,
+} from '../../src/categories/mail/conformance';
+import type {
+  AnyConnectorManifest, ConnectorHandles, ConnectorManifestDecl, ImapReadSession, ImapWriteSession, OutboundDecision, RecordedCall,
+} from '../../src/gateway/contract';
+import { icloudSessionAccount } from '../../src/gateway/accounts';
+import { type AccountCachePort, createConnectorHandles, type ImapOpener } from '../../src/gateway/handles';
+import { NO_CALL_STATE, type CallStateView } from '../../src/gateway/inspect';
+import { bindSettings, compileManifest } from '../../src/gateway/routes';
+import { createWriteGate, imapSessionScope, type ImapSessionScope, type WriteGate } from '../../src/gateway/session-scope';
+import { withImapSession, type ImapSession } from '../../src/gateway/sessions/imap';
+import { encodeFolderCache } from '../../src/protocols/imap/folders';
+import { FakeState } from '../fakes/fake-state';
+import { createTestDeps } from '../fakes/test-deps';
+import { FakeClock } from './fake-clock';
+import { ScriptedImapServer } from './scripted-imap-server';
+
+/** The public hostname the checker is compiled with (test-deps' PUBLIC_HOSTNAME). */
+export const KIT_PUBLIC_HOSTNAME = 'bridge.test';
+/** The account the handles serve: `icloud`, whose session the test configuration defines (test/fakes/test-deps.ts). */
+export const KIT_ACCOUNT = Object.freeze({
+  id: 'icloud', address: 'owner@icloud.com', selfAddresses: Object.freeze(['owner@icloud.com']), timeZone: 'Europe/Paris',
+});
+/** The handles' deadline when the options name none: today's tool budget. */
+export const KIT_DEADLINE_MS = 120_000;
+/** The correlation id of every kit call (its log lines carry it). */
+export const KIT_CORRELATION_ID = 'cid-kit-0001';
+const FOLDER_CACHE_KEY = 'mail:folders';
+
+export interface FakeHandlesOptions {
+  /** The tool call's op class (default 'write'): a read call never opens a write session nor sends a write route. */
+  readonly mode?: 'read' | 'write';
+  /** The binding is writable under policy (default true). */
+  readonly writable?: boolean;
+  /** The binding's settings (validated by the declaration's schema first; default {}). */
+  readonly settings?: unknown;
+  /** The handles' deadline, ms after the clock's start (default 120 s). */
+  readonly deadlineMs?: number;
+  /** The clock's start (epoch ms); ignored when `clock` is given. */
+  readonly now?: number;
+  readonly clock?: FakeClock;
+  /** The world to serve; default a new one over `seed` (or empty). */
+  readonly server?: ScriptedImapServer;
+  readonly seed?: MailWorldSeed;
+  /** The gate's recorded decision, for routes and inspectors that need one (not used by IMAP). */
+  readonly outbound?: OutboundDecision;
+  /** Where console lines of this call are collected (the conformance runner captures the console per case). */
+  readonly consoleLines?: string[];
+  /** The write gate the session scope consults (the conformance runner passes the one its checked connector enters).
+   *  Default: a gate held open for the whole call. */
+  readonly writes?: WriteGate;
+}
+
+export interface FakeHandles {
+  /** The handles to give the connector (the real handles behind the recording layer). */
+  readonly handles: ConnectorHandles<unknown>;
+  /** The real handles object createConnectorHandles returned. */
+  readonly real: ConnectorHandles<unknown>;
+  /** Ends the call: the real instance's end(), then the IMAP session's logout and lease release. Idempotent. */
+  end(): Promise<void>;
+  readonly ended: boolean;
+  readonly calls: readonly RecordedCall[];
+  readonly world: MailCallWorld;
+  readonly server: ScriptedImapServer;
+  readonly clock: FakeClock;
+  /** Every log line (handles and session). */
+  readonly logs: readonly string[];
+  /** Handle uses after end(), by handle name. */
+  readonly usedAfterEnd: readonly string[];
+  /** The Durable Object fake the session used. */
+  readonly state: FakeState;
+  /** The call's op class (the handles' callKind and the session's kind). */
+  readonly mode: 'read' | 'write';
+  /** The write gate the session scope consults. */
+  readonly writes: WriteGate;
+  /** The session scope's coreError (see the header): what the sanitizer of a checked connector needs. */
+  coreError(e: unknown): unknown;
+  /** The call's logger (its lines are `logs`) and correlation id: the checked connector writes its lines there. */
+  readonly log: Logger;
+  readonly correlationId: string;
+  /** Keeps one answer of the connector under test (the conformance runner, beneath the checked connector). */
+  recordAnswer(a: MailConnectorAnswer): void;
+}
+
+/** A write gate held open for the whole call (entered once, never left). */
+function openGate(): WriteGate {
+  const g = createWriteGate();
+  g.enter();
+  return g;
+}
+
+/** FakeState whose folder-cache calls are also put in the world's timeline. */
+class TimelineState extends FakeState {
+  constructor(now: () => number, private readonly note: (verb: string, key: string) => void) {
+    super({ now });
+  }
+  override async cacheGet(key: Parameters<FakeState['cacheGet']>[0]): Promise<string | null> {
+    this.note('cache.get', key);
+    return super.cacheGet(key);
+  }
+  override async cachePut(key: Parameters<FakeState['cachePut']>[0], value: string, ttlSec: number): Promise<void> {
+    this.note('cache.put', key);
+    return super.cachePut(key, value, ttlSec);
+  }
+  override async cacheDelete(key: Parameters<FakeState['cacheDelete']>[0]): Promise<void> {
+    this.note('cache.delete', key);
+    return super.cacheDelete(key);
+  }
+}
+
+/** The connector cache port over a map; every call recorded. */
+class MapCache implements AccountCachePort {
+  readonly store = new Map<string, string>();
+  constructor(private readonly rec: (c: RecordedCall) => void) {}
+  async get(account: string, key: string): Promise<string | null> {
+    this.rec({ kind: 'cache', name: 'get', target: key, refused: null });
+    return this.store.get(`${account}|${key}`) ?? null;
+  }
+  async put(account: string, key: string, value: string): Promise<void> {
+    this.rec({ kind: 'cache', name: 'put', target: key, refused: null });
+    this.store.set(`${account}|${key}`, value);
+  }
+  async delete(account: string, key: string): Promise<void> {
+    this.rec({ kind: 'cache', name: 'delete', target: key, refused: null });
+    this.store.delete(`${account}|${key}`);
+  }
+}
+
+/** What the handles' log wrapper records of an event: the code and the own data fields, never running a getter. */
+function describeEvent(code: unknown, f: unknown): string {
+  const fields: Record<string, string> = {};
+  if (typeof f === 'object' && f !== null) {
+    for (const k of Object.getOwnPropertyNames(f)) {
+      const d = Object.getOwnPropertyDescriptor(f, k);
+      fields[k] = d !== undefined && 'value' in d ? String(d.value) : '<accessor>';
+    }
+  }
+  return JSON.stringify({ code: String(code), fields });
+}
+
+const MAILBOX_ARG: Readonly<Record<string, number>> = {
+  status: 0, examine: 0, select: 0, append: 0, resolveFolder: 0, roleFolder: 0, move: 1,
+};
+
+/** A recording session handle over the real one: the same methods (write methods only when present) and `usable`. */
+function recordingSession(s: ImapReadSession | ImapWriteSession, rec: (c: RecordedCall) => void): ImapReadSession | ImapWriteSession {
+  const out: Record<string, unknown> = {};
+  for (const name of Object.keys(s)) {
+    if (name === 'usable') continue;
+    const fn = (s as unknown as Record<string, unknown>)[name];
+    if (typeof fn !== 'function') continue;
+    out[name] = (...args: unknown[]): unknown => {
+      const i = MAILBOX_ARG[name];
+      const target = i === undefined ? null : typeof args[i] === 'string' ? (args[i] as string) : null;
+      rec({ kind: 'imap', name, target, refused: null });
+      return (fn as (...a: unknown[]) => unknown)(...args);
+    };
+  }
+  Object.defineProperty(out, 'usable', { enumerable: true, get: () => s.usable });
+  return Object.freeze(out) as unknown as ImapReadSession | ImapWriteSession;
+}
+
+/**
+ * Builds REAL handles for `m` (a full manifest or a declaration) over the scripted IMAP world. A declaration that does
+ * not compile or bind with the real checker throws (a broken manifest is a test failure, never a silent pass).
+ */
+export function fakeHandles(m: AnyConnectorManifest | ConnectorManifestDecl, o: FakeHandlesOptions = {}): FakeHandles {
+  const decl: ConnectorManifestDecl = 'decl' in m ? m.decl : m;
+  const compiled = compileManifest(decl, KIT_PUBLIC_HOSTNAME);
+  if (!compiled.ok) throw new Error(`fakeHandles: the declaration does not compile: ${JSON.stringify(compiled.problems)}`);
+  const parsedSettings = decl.settings.safeParse(o.settings ?? {});
+  if (!parsedSettings.success) throw new Error('fakeHandles: the settings do not parse with the declaration\'s schema');
+  const bound = bindSettings(compiled.manifest, parsedSettings.data);
+  if (!bound.ok) throw new Error(`fakeHandles: the settings do not bind: ${JSON.stringify(bound.problems)}`);
+
+  const mode = o.mode ?? 'write';
+  const clock = o.clock ?? new FakeClock(o.now);
+  const deadlineMs = o.deadlineMs ?? KIT_DEADLINE_MS;
+  const deadlineAt = clock.now() + deadlineMs;
+  const server = o.server ?? new ScriptedImapServer(o.seed);
+  const calls: RecordedCall[] = [];
+  const rec = (c: RecordedCall): void => { calls.push(Object.freeze(c)); };
+  const usedAfterEnd: string[] = [];
+  const attempts: string[] = [];
+  const consoleLines = o.consoleLines ?? [];
+
+  // The timeline: the world's commands and the session's folder-cache calls, in order.
+  const timeline: MailWorldCommand[] = [];
+  server.hooks = {
+    advance: (ms) => clock.advance(ms),
+    record: (c) => { timeline.push(c); },
+  };
+  const state = new TimelineState(clock.now, (verb, key) => { timeline.push({ verb, mailbox: null, args: key, session: 0 }); });
+
+  // The session's deadline and signal: wall-clock for the client, aborted when the fake clock reaches the deadline.
+  const t = createTestDeps({ connect: server.connect, state, now: clock.now, budgetMs: Math.max(deadlineMs, 1) });
+  const sessionAbort = new AbortController();
+  const stopWatch = clock.onChange((now) => { if (now >= deadlineAt) sessionAbort.abort(); });
+  if (clock.now() >= deadlineAt) sessionAbort.abort();
+  const sctx = { ...t.sctx, signal: sessionAbort.signal };
+  const sessionAccount = icloudSessionAccount(t.deps);
+  if (sessionAccount === null) throw new Error('fakeHandles: the test configuration defines no icloud mail account');
+
+  // One call-scoped session, opened at the first h.imap.
+  let release!: () => void;
+  const done = new Promise<void>((r) => { release = r; });
+  let opened: Promise<ImapSession<ImapReadSession | ImapWriteSession>> | null = null;
+  let finished: Promise<void> = Promise.resolve();
+  const session = (): Promise<ImapSession<ImapReadSession | ImapWriteSession>> => {
+    if (opened === null) {
+      opened = new Promise((resolve, reject) => {
+        finished = withImapSession(t.deps, sctx, sessionAccount, mode, async (s) => {
+          resolve(s as ImapSession<ImapReadSession | ImapWriteSession>);
+          await done;
+        }).then(() => undefined, (e: unknown) => { reject(e); });
+      });
+    }
+    return opened;
+  };
+  // The session scope over the opened session (built once, at the first h.imap), and the errors the kit itself raised
+  // on the way there (the opening of the session, the read-call refusal), which coreError reports as the core's.
+  const writes = o.writes ?? openGate();
+  let scope: ImapSessionScope | null = null;
+  const kitRaised = new WeakSet<object>();
+  const raise = (e: unknown): never => {
+    if ((typeof e === 'object' && e !== null) || typeof e === 'function') kitRaised.add(e as object);
+    throw e;
+  };
+  const opener: ImapOpener = async <T>(kind: Parameters<ImapOpener>[0], work: (s: ImapReadSession | ImapWriteSession) => Promise<T>): Promise<T> => {
+    if (kind === 'write' && mode === 'read') raise(new BridgeError('internal', { reason: 'read_session' }));
+    let s: ImapSession<ImapReadSession | ImapWriteSession>;
+    try {
+      s = await session();
+    } catch (e) {
+      return raise(e);
+    }
+    if (scope === null) scope = imapSessionScope(recordingSession(s.imap, rec), mode, writes);
+    return scope.opener(kind, work);
+  };
+  const coreError = (e: unknown): unknown => {
+    const r = scope === null ? undefined : scope.coreError(e);
+    if (r !== undefined) return r;
+    return ((typeof e === 'object' && e !== null) || typeof e === 'function') && kitRaised.has(e as object) ? e : undefined;
+  };
+  const answers: MailConnectorAnswer[] = [];
+
+  const callState: CallStateView = o.outbound === undefined ? NO_CALL_STATE : Object.freeze({
+    ...NO_CALL_STATE, outbound: () => o.outbound ?? null,
+  });
+  const budget = { left: 1_000, take(n: number): boolean { if (n > this.left) return false; this.left -= n; return true; }, get remaining(): number { return this.left; } };
+  const instance = createConnectorHandles({
+    decl, checker: bound.checker, account: KIT_ACCOUNT, writable: o.writable ?? true, callKind: mode,
+    settings: parsedSettings.data, transports: {}, imap: opener, cache: new MapCache(rec), log: t.log,
+    correlationId: KIT_CORRELATION_ID, now: clock.now, deadlineAt, signal: sessionAbort.signal, budget, call: callState,
+  });
+  const real = instance.handles;
+
+  let ended = false;
+  let ending: Promise<void> | null = null;
+  const after = (name: string): void => {
+    if (!ended) return;
+    usedAfterEnd.push(name);
+    rec({ kind: name === 'http' ? 'http' : name === 'cache' ? 'cache' : 'imap', name: `h.${name}`, target: null, refused: 'ended' });
+  };
+  const realImap = real.imap;
+  const imap = realImap === undefined ? undefined : Object.freeze(((kind: 'read' | 'write', fn: (s: never) => Promise<unknown>) => {
+    after('imap');
+    return (realImap as unknown as (k: string, f: unknown) => Promise<unknown>)(kind, fn);
+  }) as unknown as NonNullable<ConnectorHandles['imap']>);
+  const handles: ConnectorHandles<unknown> = Object.freeze({
+    account: real.account,
+    settings: real.settings,
+    mode: real.mode,
+    http: Object.freeze(async (req: Parameters<ConnectorHandles['http']>[0]) => {
+      after('http');
+      const d = typeof req === 'object' && req !== null ? Object.getOwnPropertyDescriptor(req, 'route') : undefined;
+      const route = d !== undefined && 'value' in d && typeof d.value === 'string' ? d.value : '';
+      try {
+        const r = await real.http(req);
+        rec({ kind: 'http', name: route, target: null, refused: null });
+        return r;
+      } catch (e) {
+        rec({ kind: 'http', name: route, target: null, refused: e instanceof BridgeError ? (e.detail.reason ?? e.code) : 'error' });
+        throw e;
+      }
+    }),
+    ...(imap !== undefined ? { imap } : {}),
+    cache: Object.freeze({
+      get: (k: string) => { after('cache'); return real.cache.get(k); },
+      put: (k: string, v: string, ttl: number) => { after('cache'); return real.cache.put(k, v, ttl); },
+      delete: (k: string) => { after('cache'); return real.cache.delete(k); },
+    }),
+    log: Object.freeze({
+      event: (code: Parameters<ConnectorHandles['log']['event']>[0], f?: Parameters<ConnectorHandles['log']['event']>[1]) => {
+        after('log');
+        attempts.push(describeEvent(code, f));
+        real.log.event(code, f);
+      },
+    }),
+    now: real.now,
+    deadlineAt: real.deadlineAt,
+    signal: real.signal,
+    budget: real.budget,
+  });
+
+  const world = new MailCallWorld(server, state, clock, deadlineAt, timeline, t.logs, attempts, consoleLines, answers);
+
+  return {
+    handles, real, calls, world, server, clock, logs: t.logs, usedAfterEnd, state,
+    mode, writes, coreError, log: t.log, correlationId: KIT_CORRELATION_ID,
+    recordAnswer: (a: MailConnectorAnswer): void => { answers.push(Object.freeze({ ...a })); },
+    get ended(): boolean { return ended; },
+    end(): Promise<void> {
+      if (ending !== null) return ending;
+      ended = true;
+      // As runMailCall ends a call: the handle instance, then the session scope; then the session itself.
+      instance.end();
+      scope?.end();
+      release();
+      stopWatch();
+      ending = finished;
+      return ending;
+    },
+  };
+}
+
+/** The mail world of one call: the scripted server, plus the call's folder cache, logs, console and clock. */
+export class MailCallWorld implements MailConformanceWorld {
+  constructor(
+    readonly server: ScriptedImapServer, private readonly state: FakeState, private readonly clock: FakeClock,
+    private readonly deadlineAt: number, private readonly events: readonly MailWorldCommand[], private readonly lines: readonly string[],
+    private readonly attempts: readonly string[], private readonly consoleOut: readonly string[],
+    private readonly answers: readonly MailConnectorAnswer[] = [],
+  ) {}
+
+  load(seed: MailWorldSeed): void { this.server.load(seed); }
+  setCapabilities(caps: readonly string[]): void { this.server.setCapabilities(caps); }
+  addMailbox(b: MailWorldBoxSeed): void { this.server.addMailbox(b); }
+  removeMailbox(name: string): void { this.server.removeMailbox(name); }
+  addMessage(mailbox: string, m: MailWorldMessageSeed): void { this.server.addMessage(mailbox, m); }
+  setUidValidity(mailbox: string, uv: number): void { this.server.setUidValidity(mailbox, uv); }
+  primeFolderCache(): void {
+    const value = encodeFolderCache(this.server.listed());
+    if (value === null) throw new Error('MailCallWorld: the folder list is too large to cache');
+    this.state.cache.set(FOLDER_CACHE_KEY, { value, expiresAt: this.clock.now() + 600_000 });
+  }
+  folderCacheHeld(): boolean {
+    const e = this.state.cache.get(FOLDER_CACHE_KEY);
+    return e !== undefined && e.expiresAt > this.clock.now();
+  }
+  vanishAfterList(name: string): void { this.server.vanishAfterList(name); }
+  failStatus(name: string, answer: 'no' | 'bad'): void { this.server.failStatus(name, answer); }
+  failCommand(verb: string, answer: 'no' | 'bad', mailbox?: string): void { this.server.failCommand(verb, answer, mailbox); }
+  dropAt(verb: string, occurrence: number): void { this.server.dropAt(verb, occurrence); }
+  copyUid(mode: 'full' | 'none', omit?: readonly number[]): void { this.server.copyUid(mode, omit); }
+  appendUid(on: boolean): void { this.server.appendUid(on); }
+  listingWithoutSize(): void { this.server.listingWithoutSize(); }
+  advanceOn(verb: string, ms: number): void { this.server.advanceOn(verb, ms); }
+  commands(): readonly MailWorldCommand[] { return this.server.commands(); }
+  timeline(): readonly MailWorldCommand[] { return [...this.events]; }
+  messages(mailbox: string): readonly MailWorldMessage[] | null { return this.server.messages(mailbox); }
+  uidValidityOf(mailbox: string): number | null { return this.server.uidValidityOf(mailbox); }
+  logLines(): readonly string[] { return [...this.lines]; }
+  connectorLogAttempts(): readonly string[] { return [...this.attempts]; }
+  consoleLines(): readonly string[] { return [...this.consoleOut]; }
+  connectorAnswers(): readonly MailConnectorAnswer[] { return [...this.answers]; }
+  now(): number { return this.clock.now(); }
+  advance(ms: number): void { this.clock.advance(ms); }
+  deadline(): number { return this.deadlineAt; }
+  canaries(): readonly string[] { return this.server.canaries(); }
+}

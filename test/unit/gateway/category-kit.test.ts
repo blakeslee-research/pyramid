@@ -73,14 +73,17 @@ describe('category-kit: module hygiene', () => {
     expect(exportShapeProblems(categoryKit)).toEqual([]);
   });
 
-  it('the audit builder is its only live importer (for the account argument, SEC-96)', () => {
+  it('its importers are exactly the audit builder (the account argument, SEC-96), the mail category module (defineCategory) and the iCloud mail presenter (untrusted), each by value and each on the live path; the audit builder brings it in first', () => {
     const importers: string[] = [];
     for (const [file, s] of SRC_FILES) {
       for (const r of importsOf(stripSource(s).noComments)) {
-        if (r.spec.startsWith('.') && resolveSpec(file, r.spec) === 'src/gateway/category-kit') importers.push(file);
+        if (r.spec.startsWith('.') && resolveSpec(file, r.spec) === 'src/gateway/category-kit') importers.push(`${file}${r.typeOnly ? ' (type)' : ''}`);
       }
     }
-    expect(importers).toEqual(['src/mcp/audit.ts']);
+    expect(importers.sort()).toEqual(['src/categories/mail/module.ts', 'src/categories/mail/present/icloud.ts', 'src/mcp/audit.ts']);
+    const live = valueImportClosure(SRC_FILES, 'src/index.ts').modules;
+    expect(importers.filter((f) => live.has(f))).toEqual(importers);
+    expect(live.get(FILE)).toBe('src/mcp/audit.ts');
   });
 });
 
@@ -129,7 +132,6 @@ describe('category-kit: defineCategory', () => {
   }
   const ItemZ = z.object({ local: z.custom<LocalId>((v) => typeof v === 'string'), name: z.string() }).strict();
   const ListZ = z.array(ItemZ);
-  const conformance: ConformanceSuite<Conn> = { category: 'mail', fixtures: { items: [] }, cases: () => [] };
   const make = (): CategoryModule<'mail', Conn, MailCapability> => ({
     id: 'mail', title: 'Mail', ops: { read: true, write: true, send: false },
     capabilities: ['mail.containers.folders', 'mail.update.move'],
@@ -143,10 +145,9 @@ describe('category-kit: defineCategory', () => {
     tools: [],
     hooks: { protectedRoles: { folder: ['drafts', 'sent'] }, outbound: { mail_send: 'email' }, backup: { mail_update: 'none' }, inspectors: {} },
     instructions: 'Mail.',
-    conformance,
   });
 
-  it('returns the module itself, frozen all the way down except its schemas and its conformance suite', () => {
+  it('returns the module itself, frozen all the way down except its schemas', () => {
     const m = make();
     expect(defineCategory(m)).toBe(m);
     for (const v of [m, m.ops, m.capabilities, m.idKinds, m.idKinds.message, m.idKinds.folder, m.idKinds.folder!.container, m.idKinds.folder!.container!.roleKeywords,
@@ -158,11 +159,18 @@ describe('category-kit: defineCategory', () => {
     for (const s of [m.dto.Item, m.dto.List, m.connectorMethods.list.output, m.connectorMethods.save.output]) expect(Object.isFrozen(s)).toBe(false);
     expect(ListZ.safeParse([{ local: 'a', name: 'n' }]).success).toBe(true);
     expect(ListZ.safeParse([{ local: 'a', name: 'n', x: 1 }]).success).toBe(false);
-    // The conformance suite is test material, left as it is.
-    expect(m.conformance).toBe(conformance);
-    expect(Object.isFrozen(conformance)).toBe(false);
+    // A module carries no conformance suite (contract amendment E11, C§20.6: the test kit joins category and suite).
+    expect(Object.prototype.hasOwnProperty.call(m, 'conformance')).toBe(false);
     expect(() => { (m.hooks.protectedRoles.folder as string[]).push('inbox'); }).toThrow(TypeError);
     expect(() => { (m as { title: string }).title = SECRET; }).toThrow(TypeError);
+  });
+
+  it('exempts no member from freezing: a stray `conformance` member (which the type no longer has) is frozen like the rest', () => {
+    const suite = { category: 'mail', fixtures: { items: [{ n: 1 }] }, cases: () => [] };
+    const m = { ...make(), conformance: suite } as CategoryModule<'mail', Conn, MailCapability>;
+    defineCategory(m);
+    expect(Object.isFrozen(suite)).toBe(true);
+    expect(Object.isFrozen(suite.fixtures.items[0])).toBe(true);
   });
 
   it('runs no getter of the module, follows no cycle forever, and never throws', () => {

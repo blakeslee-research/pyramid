@@ -117,7 +117,8 @@ function relative(module: string): string {
 const PINNED_SAFE_PROTOCOLS = [
   'src/protocols/dav/client', 'src/protocols/dav/discovery', 'src/protocols/dav/href', 'src/protocols/dav/multistatus', 'src/protocols/dav/xml',
   'src/protocols/ical/rrule-safety',
-  'src/protocols/imap/client', 'src/protocols/imap/commands', 'src/protocols/imap/folders', 'src/protocols/imap/parser', 'src/protocols/imap/utf7',
+  'src/protocols/imap/client', 'src/protocols/imap/commands', 'src/protocols/imap/folders', 'src/protocols/imap/local-id', 'src/protocols/imap/parser',
+  'src/protocols/imap/utf7',
   'src/protocols/mailrest/common',
   'src/protocols/mime/compose', 'src/protocols/mime/headers', 'src/protocols/mime/parse',
   'src/protocols/vcard/vcard', 'src/protocols/vcard/vcard-map',
@@ -876,12 +877,20 @@ describe('C1 import targets and file kinds (precision)', () => {
 
   it('flags every relative specifier that names no .ts file in the scanned set, in every spelling', () => {
     const bare = tree();
-    for (const src of [
+    const SPECS = [
       "import { go } from './helper.js';", "import { go } from './helper';", "import { go } from './helper.ts';", "import { go } from './sub/helper';", "import type { T } from './types';",
       "export { go } from './gone';", "export * from './gone';", "import './side-effect';", "const m = await import('./lazy');", "const m = require('./lazy');",
-      "import { x } from './data.json';", "import { x } from './helper.mjs';", "import { z } from '../imap/index';", "import { x } from '../../gateway/kit-does-not-exist';",
+      "import { x } from './data.json';", "import { x } from './helper.mjs';", "import { z } from '../imap/no-such-module';", "import { x } from '../../gateway/kit-does-not-exist';",
       "import { x } from '../../core/errors-missing';", "import{go}from'./helper.js';",
-    ]) {
+    ];
+    // The fixtures must name files that do not exist (the connector `../imap/index` that used to stand here now does):
+    // checked first, so a file appearing later fails here with its name rather than as a missing finding below.
+    for (const src of SPECS) {
+      const spec = /['"]([^'"]+)['"]/.exec(src)![1]!;
+      const r = resolveSpec(CONN, spec);
+      expect([`${r}.ts`, `${r}/index.ts`].filter((f) => bare.has(f)), `fixture ${spec} must name no file of the scanned set`).toEqual([]);
+    }
+    for (const src of SPECS) {
       expect(targets(src, bare), src).toHaveLength(1);
       expect(targets(src, bare)[0]).toContain('names no .ts file in the scanned set');
       count('C1t', 'flagged');
@@ -1311,12 +1320,15 @@ function realmFlagged(rule: string, cases: readonly Flag[]): void {
     expect(allLabels(src, file).some((l) => l.includes(expected)), `${file}: ${src}\n  expected "${expected}" in ${JSON.stringify(allLabels(src, file))}`).toBe(true);
   }
 }
-/** Must-not-flag: the case passes EVERY rule, C0 to C13. */
+/**
+ * Must-not-flag: the case passes EVERY rule, C0 to C13 (many of these fixtures stand at module scope on purpose, which
+ * C14 refuses; the C14–C17 must-not-flag cases are held to C0–C17 by stateClean below).
+ */
 function realmClean(rule: string, cases: readonly Clean[]): void {
   for (const c of cases) {
     const [src, file] = typeof c === 'string' ? [c, CONN] : c;
     realmCount(rule, 'clean');
-    expect(allLabels(src, file), `${file}: ${src}`).toEqual([]);
+    expect(allLabels(src, file).filter((l) => !/^C1[4-7] /.test(l)), `${file}: ${src}`).toEqual([]);
   }
 }
 /** `name` with the character at `i` written as a four-digit identifier escape (built from parts so no tool rewrites it). */
@@ -2024,3 +2036,638 @@ describe('C10–C13 self-check coverage', () => {
     }
   });
 });
+
+// =============================================================================================================================
+// Rules C14–C17 (added with the first real connector, after an independent security review fed the rules hostile snippets
+// that C0–C13 accepted although the design forbids them). The checkers and their statements of intent, reach and blind
+// spots are in ./scan-lib (connectorStateRules; connectorRulesAll is C0–C17):
+//  - C14 no module-scope state: at module scope only imports, types, function declarations and `const` bound to a
+//    primitive, a function, a zod schema or a kit definition (`let`, `var`, array / object literals, `new`, regex literals,
+//    other calls and module-level statements are refused); what runs at module load inside the zod and definer calls is
+//    checked too (a factory the definer calls must be one return of an object of functions); and nothing writes into a
+//    module-scope binding, also through aliases, containers or functions returning it;
+//  - C15 nothing scheduled beyond the call: no timers, queueMicrotask, WeakRef, FinalizationRegistry, message channels,
+//    event listeners, AbortSignal, Atomics or waitUntil;
+//  - C16 no accessor by any route: `create` (Object.create) only called directly with one argument, never destructured;
+//    the other routes are earlier rules' (pinned below);
+//  - C17 no class and no super.
+import { z as zodRuntime } from 'zod';
+import { connectorStateRules, KIT_DEFINERS, SCHEDULING_NAMES, ZOD_REGISTRY_NAMES, ZOD_SCHEMA_FACTORIES, ZOD_SCHEMA_METHODS, ZOD_SCHEMA_NAMESPACES } from './scan-lib';
+
+/** Must-not-flag for C14–C17: the case passes EVERY rule, C0 to C17. */
+function stateClean(rule: string, cases: readonly Clean[]): void {
+  for (const c of cases) {
+    const [src, file] = typeof c === 'string' ? [c, CONN] : c;
+    realmCount(rule, 'clean');
+    expect(allLabels(src, file), `${file}: ${src}`).toEqual([]);
+  }
+}
+/** A definer call at module scope, as the real connectors write it (from src/connectors/icloud-mail/index.ts). */
+const DEF = "import { defineConnector } from '../../gateway/kit';\nimport { icloudMail } from './manifest';\n";
+const KIT = "import { KIT_LIMITS } from '../../gateway/kit';\n";
+const Z = "import { z } from 'zod';\n";
+
+describe('C14 no module-scope state (precision)', () => {
+  const B = 'C14 module-scope const';
+  it("flags the review's snippets: a module-level let, Map, array, object or WeakMap filled inside create", () => {
+    realmFlagged('C14', [
+      ['let saved: unknown;\nexport function create(h: { log: unknown }) { saved = h; return saved; }', 'C14 module-scope let'],
+      ['let saved: unknown;\nexport function create(h: { log: unknown }) { saved = h; return saved; }', 'C14 assignment of the module-scope binding saved'],
+      ['const cache = new Map<string, unknown>();\nexport function create(h: object) { cache.set("h", h); }', `${B} cache bound to a new expression`],
+      ['const keep: unknown[] = [];\nexport function create(h: object) { keep.push(h); }', `${B} keep bound to an array literal`],
+      ['const box: { h?: object } = {};\nexport function create(h: object) { box.h = h; }', `${B} box bound to an object literal`],
+      ['const seen = new WeakMap<object, number>();\nexport function create(h: object) { seen.set(h, 1); }', `${B} seen bound to a new expression`],
+    ]);
+  });
+
+  it('flags let, var and every other initializer that is not immutable by construction, whatever the spelling', () => {
+    realmFlagged('C14', [
+      ['var count = 0;\nexport function f(): number { return count; }', 'C14 module-scope var'], ['export let n = 0;', 'C14 module-scope let'],
+      ['let\n  saved = 0;\nexport const f = (): number => saved;', 'C14 module-scope let'], ['let/* hidden */saved = 0;\nexport const f = (): number => saved;', 'C14 module-scope let'],
+      ['let a = 1, b = 2;\nexport const f = (): number => a + b;', 'C14 module-scope let'],
+      ['const cache = (0, new Map<string, object>());\nexport const f = () => cache;', `${B} cache bound to`],
+      ['const cache = Date.length > 0 ? new Map<string, object>() : null;\nexport const f = () => cache;', `${B} cache bound to`],
+      ['const get = (() => { const m = new Map<string, object>(); return () => m; })();\nexport const f = () => get;', `${B} get bound to a call`],
+      ['export const T = Object.freeze({ a: 1 });', `${B} T bound to a call of Object.freeze`], ['export const T = { a: 1 } as const;', `${B} T bound to an object literal`],
+      ['export const L = [1, 2] as const satisfies readonly number[];', `${B} L bound to an array literal`], ['export const RE = /x/g;', `${B} RE bound to a regular-expression literal`],
+      ['const A = 1;\nexport const S = `a${A}`;', `${B} S bound to a template with substitutions`], [`${KIT}export const L = KIT_LIMITS;`, `${B} L bound to an alias of another value`],
+      [`${KIT}export const { mailSearchMax } = KIT_LIMITS;`, 'C14 module-scope destructuring'], ['export const [a] = [1];', 'C14 module-scope destructuring'],
+      ['export default { create() { return 1; } };', `${B} default bound to an object literal`], ['export default [1];', `${B} default bound to an array literal`],
+      ['export const m = new (class {})();', `${B} m bound to a new expression`], ['export const x = await Promise.resolve(1);', `${B} x bound to an await`],
+      ['export const t = String.raw`x`;', `${B} t bound to`], ['export const n = Number("1");', `${B} n bound to a call of Number`],
+    ]);
+  });
+
+  it('flags every module-scope statement that is not a declaration (code that runs at module load)', () => {
+    const S = 'C14 module-scope statement';
+    realmFlagged('C14', [
+      ['export const A = 1;\nvoid A;', S], ['state: { const x = 1; void x; }', S], ['{ let x = 1; void x; }', S], ['if (Date.length > 0) { void 0; }', S],
+      ['for (let i = 0; i < 1; i++) { void i; }', S], ['export function f(): void {}\nf();', S], ['(() => { void 0; })();', S], ['try { void 0; } catch { void 1; }', S],
+      ['export const A = 1\n;[A].push(2)', S], ['export namespace N { export const x = 1; }', 'C14 module-scope namespace'],
+      ['declare const d: () => void;\nd()', S],
+    ]);
+  });
+
+  it('flags what runs at module load inside the zod and definer calls, and a factory that keeps locals', () => {
+    const E = 'evaluated at module load';
+    realmFlagged('C14', [
+      [`${Z}export const S = z.object({ a: z.string().default(String(new Date())) });`, `a call of String ${E} (in the zod schema S)`],
+      [`${Z}export const S = z.string().regex(/x/g);`, `a regular-expression literal ${E} (in the zod schema S)`],
+      [`${Z}const k = 'a';\nexport const S = z.literal(\`\${k}b\`);`, `a template with substitutions ${E}`],
+      [`${DEF}export const c = defineConnector(icloudMail, { capabilities: async () => [], create: (h: object) => h, cache: new Map() });`, `a new expression ${E} (in the arguments of defineConnector)`],
+      [`${DEF}export const c = defineConnector(icloudMail, Object.freeze({ capabilities: async () => [], create: (h: object) => h }));`, `a call of Object.freeze ${E}`],
+      [`${DEF}function mk() {\n  const m = new Map<string, object>();\n  return { capabilities: async () => [], create: (h: object) => { m.set('h', h); return {}; } };\n}\nexport const c = defineConnector(icloudMail, mk());`, 'C14 mk() is called at module load and does more than return an object'],
+      [`${DEF}function mk(m = new Map<string, object>()) {\n  return { capabilities: async () => [], create: (h: object) => { m.set('h', h); return {}; } };\n}\nexport const c = defineConnector(icloudMail, mk());`, 'C14 mk() is called at module load and has a parameter default'],
+      [`${DEF}function mk() { return { capabilities: async () => [], create: (h: object) => h, keep: [] as object[] }; }\nexport const c = defineConnector(icloudMail, mk());`, 'returns an object with a member that is not a function'],
+      [`${DEF}const mk = () => new Map<string, unknown>();\nexport const c = defineConnector(icloudMail, mk());`, 'C14 mk() is called at module load and does not return an object literal'],
+      [`${DEF}function mk(x: unknown) { return { capabilities: async () => [], create: (h: object) => h, x }; }\nexport const c = defineConnector(icloudMail, mk(new Map()));`, `a new expression ${E} (in the arguments of mk)`],
+      [`${DEF}let n = 0;\nexport const c = defineConnector(icloudMail, { capabilities: async () => [], create: (h: object) => { n += 1; return h; } });`, 'C14 compound assignment of the module-scope binding n'],
+    ]);
+  });
+
+  it('flags every write into a module-scope function or constant: direct, aliased, in a container, returned, re-assigned', () => {
+    const W = 'C14 write into module-scope state';
+    const STORE = 'function store(): void {}\n';
+    realmFlagged('C14', [
+      [`${STORE}export function create(h: object) { (store as unknown as { saved: object }).saved = h; }`, W],
+      [`${STORE}export function create(h: object) { const g = store as unknown as { saved?: object }; g.saved = h; }`, W],
+      [`${STORE}export function create(h: object) { const g = (0, store) as unknown as { saved?: object }; g.saved = h; }`, W],
+      [`${STORE}export function create(h: object) { ([store][0] as unknown as { saved?: object }).saved = h; }`, W],
+      [`${STORE}function get(): unknown { return store; }\nexport function create(h: object) { (get() as { saved?: object }).saved = h; }`, W],
+      [`${STORE}export function create(h: object) { const box = { s: store }; (box.s as unknown as { saved?: object }).saved = h; }`, W],
+      [`${STORE}export function create(h: object) { Object.assign(store, { h }); }`, `${W} (assign() of a value that is not a fresh local)`],
+      ['const helper = (): number => 1;\nexport function create(h: object) { Object.assign(helper, { h }); }', `${W} (assign() of a value`],
+      [`${STORE}export function create(h: object) { delete (store as unknown as { saved?: object }).saved; void h; }`, W],
+      [`${STORE}export function create(h: object) { (store as unknown as { m?: Map<string, object> }).m ??= new Map(); void h; }`, W],
+      // through a default parameter: a parameter is shared, so C10 itself refuses the write
+      [`${STORE}export function create(h: object) { const f = (s = store) => s; (f() as unknown as { saved?: object }).saved = h; }`, 'C10 assignment through a member of the value f() returns'],
+      [`${STORE}export function create(): void { const f = function (this: unknown) { void this; }; f.call(store); }`, `${W} (.call() with a this-value`],
+      ['function saved(): unknown { return null; }\nexport function create(h: object) { (saved as unknown) = () => h; }', 'C14 assignment of the module-scope binding saved'],
+      ['enum E { A = 1 }\nexport function create(): void { (E as unknown as { A: number }).A = 2; }', W],
+    ]);
+  });
+
+  it('does not flag what a connector needs: primitives, functions, schemas, definitions, factories, types, re-exports, locals', () => {
+    stateClean('C14', [
+      'export const MAX = 2 * 1024; export const NEG = -1; export const S = "x"; export const T = `plain`; export const B = true; export const N = null; export const BIG = 10n;',
+      'const A = 1;\nexport const B = A + 1; export const C = A > 0 ? "a" : "b"; export const D = !A; export const E = typeof A; export const F = (A * 3) as number;',
+      `${KIT}export const L = KIT_LIMITS.mailSearchMax * 2;`, 'export const u = undefined; export const nn = 5_000;',
+      'export const f = (x: number): number => x + 1;\nexport const g = async function (): Promise<number> { return 1; };',
+      'export function h(): Map<string, number> { let x = 1; x += 1; const m = new Map([["a", x]]); m.set("b", 2); return m; }',
+      `${Z}export const S = z.object({ a: z.string().refine((v) => !/x/.test(v)), b: z.enum(["x", "y"]) }).strict();\nexport type T = z.infer<typeof S>;`,
+      'export type T = { a: 1 }\nexport interface I { create(h: object): void }\ndeclare const D: number;\nexport declare function g(): void;\nenum E { A = 1, B = 2 }\nexport const e = (): number => E.A + D;',
+      "export { icloudMail } from './manifest';\nexport type { MailConnector } from '../../categories/mail/dto';",
+      `${DEF}function create(h: object): object { const m = new Map<string, object>(); m.set('h', h); return m; }\nfunction impl(base: readonly string[]) {\n  return { capabilities: async (): Promise<readonly string[]> => base.slice(), create };\n}\nexport const c = defineConnector(icloudMail, impl(icloudMail.baseCapabilities));`,
+      `${DEF}const impl = () => ({ capabilities: async () => [], create: (h: object) => h, async m(): Promise<number> { return 1; } });\nexport const c = defineConnector(icloudMail, impl());`,
+      `${DEF}import { imapMailImpl } from '../imap/index';\nexport const icloudMailConnector = defineConnector(icloudMail, imapMailImpl(icloudMail.baseCapabilities));`,
+      "export const DOC = 'let saved = new Map(); keep.push(h); export default { x: [] }';",
+      'export function f(xs: readonly object[]): boolean { const seen = new WeakSet<object>(); for (const x of xs) seen.add(x); return seen.has(xs); }',
+      'function helper(n: number): { n: number } { return { n }; }\nexport function f(): number { const o = helper(1); o.n = 2; return o.n; }',
+      'export const A = 1;;\n',
+    ]);
+  });
+});
+
+// C14 and zod. Module scope may hold only zod calls that BUILD A SCHEMA (ZOD_SCHEMA_FACTORIES, ZOD_SCHEMA_NAMESPACES and
+// ZOD_SCHEMA_METHODS in ./scan-lib say which, and why each doubtful member is out); a zod registry, zod's global
+// configuration and `.meta(data)` are refused anywhere in a connector file. Found by the final review of the mail
+// connectors: `const R = z.registry();` at module scope followed by `S.register(R, { h })` in a method kept `h` from one
+// call to the next, and no rule objected.
+describe('C14 zod at module scope: only calls that build a schema; no registry, no metadata store (precision)', () => {
+  const NB = 'bound to a zod call that does not build a schema';
+  const REG = 'C14 zod registry: a registry holds what is put into it for the life of the process';
+  const NS = 'C14 the zod namespace';
+  const BQ = '`';
+
+  it("flags the review's snippet in several spellings: a registry made at module scope, then filled inside a method", () => {
+    realmFlagged('C14', [
+      [`${Z}const R = z.registry<{ h: object }>();\nconst S = z.string();\nexport function create(h: object) { S.register(R, { h }); }`, `C14 module-scope const R ${NB}: the zod member registry`],
+      [`${Z}const R = z.registry<{ h: object }>();\nconst S = z.string();\nexport function create(h: object) { S.register(R, { h }); }`, 'C11 mutating call .register() on the local alias S'],
+      [`${Z}const R = z.registry<{ h: object }>();\nconst S = z.string();\nexport function create(h: object) { R.add(S, { h }); }`, 'C14 write into module-scope state (mutating call .add()'],
+      [`${Z}const R = z.registry();\nexport function create() { R.clear(); }`, 'C11 mutating call .clear()'],
+      [`${Z}const R = z.registry();\nexport function create(h: object) { R.remove(h as never); }`, `C14 module-scope const R ${NB}`],
+      // the registry reached some other way
+      [`${Z}const zz = z;\nexport function create() { return zz.registry(); }`, `${REG} (the name registry)`],
+      [`${Z}const zz = z;\nexport function create() { return zz.registry(); }`, 'C14 module-scope const zz bound to an alias of another value'],
+      [`${Z}const { registry: mk } = z;\nexport function create() { return mk(); }`, `${REG} (registry taken by destructuring)`],
+      [`${Z}export function create() { const { registry } = z; return registry(); }`, `${REG} (registry taken by destructuring)`],
+      [`${Z}export function create() { const mk = z.registry; return mk(); }`, `${REG} (the name registry)`],
+      [`${Z}export const R = (0, z.registry)();`, `${REG} (the name registry)`],
+      [`${Z}export const R = (0, z.registry)();`, 'C14 module-scope const R bound to a call'],
+      [`${Z}export const R = Date.length > 0 ? z.registry() : z.string();`, 'C14 module-scope const R bound to an expression that is not immutable by construction'],
+      [`${Z}export const R = Date.length > 0 ? z.registry() : z.string();`, `${REG} (the name registry)`],
+      [`${Z}export function create() { return z['registry'](); }`, `${REG} (the member 'registry')`],
+      [`${Z}export function create() { return z?.['registry']?.(); }`, `${REG} (the member 'registry')`],
+      [`${Z}export function create() { return z[${BQ}registry${BQ}](); }`, `${REG} (the member ${BQ}registry${BQ})`],
+      [`${Z}export const R = z['registry']();`, `C14 module-scope const R ${NB}: the zod member registry`],
+      [`${Z}export function create() { return z['regis${LC}try'](); }`, `${REG} (the member 'registry')`],
+      [`${Z}export function create() { return z.${esc('registry', 5)}(); }`, `${REG} (the name registry)`],
+      ["import zod from 'zod';\nexport const R = zod.registry();", `C14 module-scope const R ${NB}: the zod member registry`],
+      ["import * as zod from 'zod';\nexport const R = zod.registry();", `C14 module-scope const R ${NB}: the zod member registry`],
+      ["import { registry } from 'zod';\nexport const R = registry();", `${REG} (registry imported by name)`],
+      ["import { registry } from 'zod';\nexport const R = registry();", `C14 module-scope const R ${NB}: the zod member registry`],
+      ["import { registry as mk } from 'zod';\nexport const R = mk();", `${REG} (registry imported by name)`],
+      ["export { registry as mk } from 'zod';", `${REG} (the name registry)`],
+      [`${Z}export function create() { return z.registry(); }`, `${REG} (the name registry)`],
+      [`${Z}export function create(o: { registry?: object }) { return o; }`, `${REG} (the name registry)`],   // refused by name on purpose: no local is called registry
+      // the stores a registry offers, and the global registry
+      [`${Z}const S = z.string();\nexport function create(h: object) { S.register(z.globalRegistry, { h } as never); }`, 'C11 mutating call .register()'],
+      [`${Z}const S = z.string();\nexport function create(h: object) { S.register(z.globalRegistry, { h } as never); }`, 'C13 global configuration (globalRegistry)'],
+      [`${Z}export const R = z.globalRegistry;`, 'C13 global configuration (globalRegistry)'],
+      [`${Z}export const S = z.string().register(R, {});\ndeclare const R: never;`, `C14 module-scope const S ${NB}: the schema method register`],
+      [`${Z}export function create(h: object) { const box = { s: z.string() }; box.s.register(z.string() as never, h as never); }`, 'C11 mutating call .register()'],
+    ]);
+  });
+
+  it('flags metadata that zod keeps for the life of the process: .meta(data), a description that is not a primitive', () => {
+    realmFlagged('C14', [
+      [`${Z}export const S = z.string().meta({ n: 0 });`, `C14 module-scope const S ${NB}: the schema method meta`],
+      [`${Z}export const S = z.string().meta({ n: 0 });`, 'C14 zod metadata write'],
+      [`${Z}export function f(h: object) { return z.string().meta({ id: 'k', h }); }`, 'C14 zod metadata write'],
+      [`${Z}export function f(h: object) { return z.string()['meta']({ id: 'k', h }); }`, 'C14 zod metadata write'],
+      [`${Z}export function f() { const { meta } = z; return meta({ id: 'k' }); }`, 'C14 zod metadata write'],
+      ["import { meta } from 'zod';\nexport function f() { return meta({ id: 'k' }); }", 'C14 zod metadata write'],
+      [`${Z}export const S = z.string().check(z.meta({ id: 'x' }));`, `C14 module-scope const S ${NB}: the schema method check`],
+      [`${Z}export const S = z.string().meta();`, `C14 module-scope const S ${NB}: the schema method meta`],
+      [`${Z}const S = z.string();\nexport const M = S.meta();`, 'C14 module-scope const M bound to a call of S.meta'],
+      [`${Z}const S = z.string().describe('x');\nexport function f() { (S.meta() as { description: string }).description = 'y'; }`, 'C10 assignment through the local alias S'],
+      [`${Z}const S = z.string();\nexport function f() { (S.meta() as { n: number }).n++; }`, 'C10 increment through the local alias S'],
+      [`${Z}export const S = z.string().describe({ a: 1 } as never);`, 'a zod describe() with an argument that is not a primitive'],
+      [`${Z}export const S = z.array(z.string().describe({ a: 1 } as never));`, 'a zod describe() with an argument that is not a primitive'],
+      [`${Z}export const S = z.string()['describe']([] as never);`, 'a zod describe() with an argument that is not a primitive'],
+    ]);
+  });
+
+  it("flags zod's global configuration and the namespaces that reach it (C13 holds the config names; C14 the module-scope calls)", () => {
+    realmFlagged('C14', [
+      [`${Z}z.config({ jitless: true });`, 'C13 global configuration (.config on the zod import z)'],
+      [`${Z}export const T = z.config({ jitless: true });`, 'C13 global configuration (.config on the zod import z)'],
+      [`${Z}export const T = z.config({ jitless: true });`, `C14 module-scope const T ${NB}: the zod member config`],
+      [`${Z}z.config(z.locales.en());`, 'C14 module-scope statement'],
+      [`${Z}export const L = z.locales.en();`, `C14 module-scope const L ${NB}: the zod member locales`],
+      [`${Z}export const S = z.array(z.locales.en());`, 'a zod call that does not build a schema (the zod member locales'],
+      [`${Z}export function f() { return z.core; }`, `${NS} core reaches zod's registry and global configuration`],
+      [`${Z}export function f() { return z['locales']; }`, `${NS} locales reaches zod's registry and global configuration`],
+      [`${Z}export function f() { return z.util; }`, `${NS} util reaches`],
+      [`${Z}export function f() { return Object.values(z); }`, `${NS} z used as a value`],
+      [`${Z}export function f(g: (x: unknown) => void) { g(z); }`, `${NS} z used as a value`],
+      [`${Z}export const ZZ = z;`, `${NS} z used as a value`],
+      ["import zod from 'zod';\nexport function f() { return Object.entries(zod); }", `${NS} zod used as a value`],
+      ["import * as zod from 'zod';\nexport function f() { return [zod]; }", `${NS} zod used as a value`],
+      [`${Z}export { z };`, `${NS} z used as a value`],
+    ]);
+  });
+
+  it('flags every zod member that is not a schema builder, at module scope and as an argument of a schema', () => {
+    const W = (m: string): string => `${NB}: the zod member ${m}`;
+    realmFlagged('C14', [
+      [`${Z}export const S = z.lazy(() => z.string());`, `C14 module-scope const S ${W('lazy')}`],
+      [`${Z}export const S = z.lazy(() => { const m = new Map<string, object>(); return z.custom((v) => { m.set('a', v as object); return true; }); });`, `C14 module-scope const S ${W('lazy')}`],
+      [`${Z}export const S = z.object({ next: z.lazy(() => z.string()) });`, 'a zod call that does not build a schema (the zod member lazy'],
+      [`${Z}export const S = z.function();`, `C14 module-scope const S ${W('function')}`],
+      [`${Z}export const S = z.instanceof(Map);`, `C14 module-scope const S ${W('instanceof')}`],
+      [`${Z}export const S = z.codec(z.string(), z.number(), { decode: Number, encode: String });`, `C14 module-scope const S ${W('codec')}`],
+      [`${Z}export const S = z.check(() => {});`, `C14 module-scope const S ${W('check')}`],
+      [`${Z}export const S = z.describe('x');`, `C14 module-scope const S ${W('describe')}`],
+      [`${Z}export const S = z.parse(z.string(), 'x');`, `C14 module-scope const S ${W('parse')}`],
+      [`${Z}export const S = z.safeParse(z.string(), 'x');`, `C14 module-scope const S ${W('safeParse')}`],
+      [`${Z}export const S = z.toJSONSchema(z.string());`, `C14 module-scope const S ${W('toJSONSchema')}`],
+      [`${Z}export const S = z.clone(z.string());`, `C14 module-scope const S ${W('clone')}`],
+      [`${Z}export const S = z.treeifyError(new z.ZodError([]));`, `C14 module-scope const S ${W('treeifyError')}`],
+      [`${Z}export const S = z.iso.nothing();`, 'the zod member iso.nothing is not a schema builder'],
+      [`${Z}export const S = z.coerce.symbol();`, 'the zod member coerce.symbol is not a schema builder'],
+      [`${Z}export const S = z.string.call(null);`, 'read without being called'],
+      [`${Z}export const S = z.string;`, 'a chain that does not end in a call'],
+      [`${Z}export const S = z.string().max;`, 'a chain that does not end in a call'],
+      [`${Z}export const S = z.object({ a: z.string() }).shape;`, 'the schema method shape does not return a schema'],
+      [`${Z}export const S = z.object({ a: z.string() }).shape.a.max(3);`, 'the schema method shape does not return a schema'],
+      [`${Z}export const S = z.object({ a: z.string() }).def;`, 'the schema method def does not return a schema'],
+      [`${Z}export const S = z.object({ a: z.string() }).parse({ a: 'x' });`, 'the schema method parse does not return a schema'],
+      [`${Z}export const S = z.string().safeParse('x');`, 'the schema method safeParse does not return a schema'],
+      [`${Z}export const S = z.string().refine(() => true).toJSONSchema();`, 'the schema method toJSONSchema does not return a schema'],
+      [`${Z}export const S = z.string().clone();`, 'the schema method clone does not return a schema'],
+      [`${Z}export const S = z.string().apply((s) => s);`, 'the schema method apply does not return a schema'],
+      [`${Z}export const S = z.string().with(z.string() as never);`, 'the schema method with does not return a schema'],
+      [`${Z}export const S = z.array(z.string().parse('x') as never);`, 'a zod call that does not build a schema (the schema method parse'],
+      [`${Z}export const S = z.union([z.string(), z.registry() as never]);`, 'a zod call that does not build a schema (the zod member registry'],
+      [`${Z}export const S = z.string().default(z.string().parse('x'));`, 'a zod call that does not build a schema (the schema method parse'],
+      ["import { string, lazy } from 'zod';\nexport const S = lazy(() => string());", `C14 module-scope const S ${W('lazy')}`],
+      ["import { config } from 'zod';\nexport const S = config({});", `C14 module-scope const S ${W('config')}`],
+      ["import { core } from 'zod';\nexport const S = core.registry();", `C14 module-scope const S ${W('core')}`],
+      [`${Z}export const S = z['string']()['parse']('x');`, 'the schema method parse does not return a schema'],
+      [`${Z}const k = 'string';\nexport const S = z[k]();`, 'a zod member the scan cannot read'],
+      [`${Z}export const S = z();`, 'a call of the zod import itself'],
+      [`${Z}export const S = (z.string() as unknown as { parse(x: string): object }).parse('x');`, 'C14 module-scope const S bound to a call'],
+    ]);
+  });
+
+  it('flags a callback or a factory that carries state: a write into a module-scope binding, a wrapper that closes over a mutable local', () => {
+    const HELPER = 'function seen(): void {}\n';
+    const CAST = '(seen as unknown as { last?: string; n?: number })';
+    const W = 'C14 write into module-scope state';
+    realmFlagged('C14', [
+      [`${Z}${HELPER}export const S = z.string().refine((v) => { ${CAST}.last = v; return true; });`, W],
+      [`${Z}${HELPER}export const S = z.string().transform((v) => { ${CAST}.last = v; return v; });`, W],
+      [`${Z}${HELPER}export const S = z.string().default(() => { ${CAST}.last = 'x'; return 'x'; });`, W],
+      [`${Z}${HELPER}export const S = z.preprocess((v) => { ${CAST}.n = 1; return v; }, z.string());`, W],
+      [`${Z}${HELPER}export const S = z.custom<string>((v) => { ${CAST}.last = String(v); return true; });`, W],
+      [`${Z}${HELPER}export const S = z.string().superRefine((v, ctx) => { void ctx; ${CAST}.last = v; });`, W],
+      [`${Z}${HELPER}export const S = z.string().refine((v) => { const g = seen as unknown as { last?: string }; g.last = v; return true; });`, W],
+      [`${Z}${HELPER}export const S = z.object({ a: z.string().refine((v) => { Object.assign(seen, { v }); return true; }) });`, `${W} (assign() of a value`],
+      [`${Z}${HELPER}export const S = z.string().refine((v) => { delete ${CAST}.last; return v.length > 0; });`, W],
+      [`${Z}${HELPER}export const S = z.string().refine((v) => { ${CAST}.n ??= v.length; return true; });`, W],
+      [`${Z}let n = 0;\nexport const S = z.string().refine((v) => { n++; return v.length > n; });`, 'C14 increment of the module-scope binding n'],
+      [`${Z}let n = 0;\nexport const S = z.string().transform((v) => { n += v.length; return v; });`, 'C14 compound assignment of the module-scope binding n'],
+      [`${Z}function saved(): void {}\nexport const S = z.string().refine((v) => { (saved as unknown) = v; return true; });`, 'C14 assignment of the module-scope binding saved'],
+      // a wrapper called at module load, whose local the returned callback keeps
+      [`${Z}export const S = z.string().refine((() => { let n = 0; return (v: string) => { n++; return v.length > n; }; })());`, 'a call evaluated at module load (in the zod schema S)'],
+      [`${Z}export const S = z.string().refine((() => { const seen = new Set<string>(); return (v: string) => !seen.has(v) && !!seen.add(v); })());`, 'a call evaluated at module load (in the zod schema S)'],
+      [`${Z}function mk() { let n = 0; return (v: string) => { n++; return v.length > n; }; }\nexport const S = z.string().refine(mk());`, 'a call of mk evaluated at module load (in the zod schema S)'],
+      [`${Z}const mk = (): (() => string) => { let n = 0; return () => String(n++); };\nexport const S = z.string().default(mk());`, 'a call of mk evaluated at module load'],
+      [`${Z}export const S = z.string().refine(((): ((v: string) => boolean) => { let n = 0; return (v) => { n += v.length; return n > 0; }; })());`, 'a call evaluated at module load'],
+      [`${Z}export const S = z.string().default(new Map<string, string>() as never);`, 'a new expression evaluated at module load (in the zod schema S)'],
+      [`${Z}export const S = z.string().regex(/x/g);`, 'a regular-expression literal evaluated at module load (in the zod schema S)'],
+      [`${Z}export const S = z.string().regex(new RegExp('x', 'g'));`, 'a new expression evaluated at module load (in the zod schema S)'],
+      // a default VALUE is kept by zod and shared, below its top level, by every parse: `.default({ a: [] })` then `parse(undefined).a.push(h)`
+      [`${Z}export const S = z.object({ a: z.array(z.string()) }).default({ a: [] });`, 'a zod default() value that is not a primitive or a function'],
+      [`${Z}export const S = z.object({ a: z.array(z.string()).default([]) });`, 'a zod default() value that is not a primitive or a function'],
+      [`${Z}export const S = z.object({ a: z.array(z.string()).prefault([]) });`, 'a zod prefault() value that is not a primitive or a function'],
+      [`${Z}export const S = z.object({ a: z.array(z.string()).catch([]) });`, 'a zod catch() value that is not a primitive or a function'],
+      [`${Z}export const S = z.object({ a: z.array(z.string()).default([] as string[]) });`, 'a zod default() value that is not a primitive or a function'],
+      [`${Z}export const S = z.object({ a: z.array(z.string())['default']([]) });`, 'a zod default() value that is not a primitive or a function'],
+      [`${Z}const D: string[] = [];\nexport const S = z.array(z.string()).default(D);`, 'C14 module-scope const D bound to an array literal'],
+      [`${Z}export const S = z.object({ a: z.record(z.string(), z.string()).default({}) });`, 'a zod default() value that is not a primitive or a function'],
+      // inside a manifest's declaration, the same rules apply to the schema it carries
+      [`${Z}import { defineConnectorDecl } from '../../gateway/kit';\nexport const d = defineConnectorDecl({ id: 'imap', settings: z.lazy(() => z.object({})) });`, 'a zod call that does not build a schema (the zod member lazy', 'src/connectors/imap/manifest.ts'],
+      [`${Z}import { defineConnectorDecl } from '../../gateway/kit';\nexport const d = defineConnectorDecl({ id: 'imap', settings: z.object({ r: z.registry() }) });`, 'a zod call that does not build a schema (the zod member registry', 'src/connectors/imap/manifest.ts'],
+    ]);
+  });
+
+  it('does not flag the schemas a connector builds: the forms the manifests use and the ones a future connector will need', () => {
+    stateClean('C14', [
+      // the forms the real manifests and the sample use
+      `${Z}export const S = z.object({ root: z.string().max(2048), extraHosts: z.array(z.string().max(253)).max(8).optional(), writableShared: z.array(z.string().max(1500)).max(50).optional() });`,
+      `${Z}export const S = z.object({}).strict();`,
+      `${Z}export const S = z.object({ smtpPort: z.union([z.literal(465), z.literal(587)]).optional(), maxConnections: z.number().int().min(1).max(3).optional() });`,
+      `${Z}export const S = z.object({ mailboxOverrides: z.partialRecord(z.enum(['inbox', 'sent', 'drafts', 'trash', 'junk', 'archive']), z.string().min(1).max(200).refine((v) => !/[\\u0000-\\u001f\\u007f-\\u009f]/.test(v))).optional() }).strict();\nexport type T = z.infer<typeof S>;`,
+      // objects, arrays, unions, enums, literals, optional, nullable, strict objects
+      `${Z}export const S = z.object({ a: z.string(), b: z.number().nullable(), c: z.boolean().optional(), d: z.array(z.object({ x: z.string() }).strict()).max(10), e: z.enum(['a', 'b']), f: z.literal('k'), g: z.union([z.string(), z.number()]).nullish() }).strict();`,
+      `${Z}export const S = z.discriminatedUnion('kind', [z.object({ kind: z.literal('a'), n: z.number() }), z.object({ kind: z.literal('b'), s: z.string() })]);`,
+      `${Z}export const S = z.tuple([z.string(), z.number()]).or(z.record(z.string(), z.unknown()));`,
+      `${Z}export const S = z.record(z.string().max(64), z.string().max(256)).default(() => ({}));`,
+      `${Z}export const S = z.object({ a: z.string() }).extend({ b: z.number() }).pick({ a: true }).partial().catchall(z.string()).readonly();`,
+      `${Z}export const S = z.object({ a: z.string(), b: z.string() }).omit({ b: true }).required().passthrough().strip().loose().keyof();`,
+      // string forms, numbers, formats, coercion, iso
+      `${Z}export const S = z.string().trim().toLowerCase().min(1).max(10).nonempty().startsWith('a').endsWith('b').includes('c').length(3).lowercase().uppercase().normalize().toUpperCase();`,
+      `${Z}export const S = z.number().int().positive().negative().nonnegative().nonpositive().gt(1).gte(1).lt(9).lte(9).multipleOf(2).step(2).finite().safe();`,
+      `${Z}export const S = z.object({ a: z.email(), b: z.uuid(), c: z.url(), d: z.int(), e: z.ipv4(), f: z.base64(), g: z.hostname(), h: z.jwt(), i: z.httpUrl(), j: z.e164(), k: z.int32(), l: z.cuid2() });`,
+      `${Z}export const S = z.object({ a: z.coerce.number(), b: z.coerce.string(), c: z.iso.datetime(), d: z.iso.date(), e: z.coerce.boolean().or(z.coerce.date()) });`,
+      `${Z}export const S = z.set(z.string()).size(3).or(z.map(z.string(), z.number())).or(z.date()).or(z.bigint()).or(z.any()).or(z.never()).or(z.void()).or(z.nan());`,
+      `${Z}export const S = z.xor([z.string(), z.number()]).and(z.intersection(z.unknown(), z.unknown())).or(z.undefined()).or(z.null()).or(z.json()).or(z.stringbool());`,
+      `${Z}export const S = z.templateLiteral(['a', z.number()]).or(z.nativeEnum({ A: 1 } as const)).or(z.strictObject({ a: z.string() })).or(z.looseObject({})).or(z.looseRecord(z.string(), z.string()));`,
+      // wrappers, defaults, callbacks (refinements run per call), descriptions
+      `${Z}export const S = z.string().optional().nullable().exactOptional().nonoptional().default('x').prefault('y').catch('z').array().readonly();`,
+      `${Z}export const S = z.string().default(() => 'x').describe('a name').brand<'Name'>();`,
+      `${Z}const PORT = 465;\nconst LABEL = 'imap';\nconst mk = (): string[] => [];\nexport const S = z.object({ p: z.number().default(PORT), l: z.string().prefault(LABEL), a: z.array(z.string()).default(mk), b: z.array(z.string()).default(() => []), c: z.number().catch((ctx) => ctx.value as number) });`,
+      `${Z}export const S = z.object({ a: z.array(z.string()).default(() => []), r: z.record(z.string(), z.string()).default(() => ({})), n: z.number().default(-1), f: z.boolean().catch(false), s: z.string().default(${BQ}x${BQ}) });`,
+      `${Z}export const S = z.string().refine((v) => /^[a-z]+$/.test(v), { error: 'letters only' }).transform((v) => v.trim()).pipe(z.string().min(1)).overwrite((v) => v.slice(0, 5));`,
+      `${Z}export const S = z.string().superRefine((v, ctx) => { if (v.length > 3) ctx.addIssue({ code: 'custom', message: 'too long' }); });`,
+      `${Z}export const S = z.preprocess((v) => (typeof v === 'string' ? v.trim() : v), z.string()).or(z.custom<string>((v) => typeof v === 'string'));`,
+      `${Z}export const S = z.object({ a: z.string() }).strict().refine((o) => o.a.length > 0, { error: () => 'empty', path: ['a'] });`,
+      // every spelling of the import
+      "import { object, string, array } from 'zod';\nexport const S = object({ a: string(), b: array(string()).max(2) }).strict();",
+      "import { z as zod } from 'zod';\nexport const S = zod.object({ a: zod.string() });",
+      "import zod from 'zod';\nexport const S = zod.object({ a: zod.string() });",
+      "import * as zod from 'zod';\nexport const S = zod.object({ a: zod['string']() });",
+      `${Z}export const S = z['object']({ a: z[${BQ}string${BQ}]().max(3) });`,
+      `${Z}export const S = z.string<string>().max(3);\nexport const T = z.array<z.ZodString>(z.string());`,
+      `${Z}export const S = (z.string().max(3) as z.ZodString);\nexport const T = z.string().max(3)!;`,
+      [`${Z}import { defineConnectorDecl } from '../../gateway/kit';\nexport const d = defineConnectorDecl({ id: 'imap', settings: z.object({ h: z.string().max(253), p: z.number().int().default(465) }).strict() });`, 'src/connectors/imap/manifest.ts'],
+      // schemas used in a function, and the namespace in type positions
+      `${Z}export const S = z.object({ a: z.string() });\nexport type T = z.infer<typeof S>;\nexport type U = typeof z.string;\nexport function parse(x: unknown): T { return S.parse(x); }\nexport function again(x: unknown) { return S.safeParse(x).success; }`,
+      `${Z}export function check(x: unknown): boolean { return z.object({ a: z.string() }).safeParse(x).success; }`,
+      // trigger text in strings, templates, comments and regular expressions is not code
+      "// const R = z.registry(); S.register(R, { h }); z.config({}); Object.values(z); z.string().meta({ a: 1 })\nexport const DOC = 'z.registry() S.register(R, h) .meta({ a: 1 }) Object.values(z) z.lazy(f)';",
+      `export const DOC = ${BQ}const R = z.registry(); z.config({}); .meta({ a: 1 }) registry${BQ};\n/* z.registry() Object.values(z) */\nexport const T = 'registry';`,
+      `${Z}export const S = z.string().refine((v) => !/z\\.registry\\(\\)|\\.meta\\(\\{|Object\\.values\\(z\\)/.test(v));`,
+      `${Z}export function f(): { kind: string; registered: boolean } { return { kind: 'registry', registered: false }; }`,
+      // a description or metadata READ, a local function or property called meta or register, a registry-free use of zod in a method
+      "export function f(h: { meta(): unknown; info: { meta: string } }) { return [h.meta(), h.info.meta]; }",
+      "export function f() { function meta(x: string): string { return x; } return meta('a'); }",
+      `${Z}export function f(v: unknown) { const S = z.object({ a: z.string().max(3) }).strict(); const r = S.safeParse(v); return r.success ? r.data.a : null; }`,
+    ]);
+  });
+
+  it('is built on lists that match the installed zod: every allowed member exists and builds a schema; the refused ones exist and are out', () => {
+    const zr = zodRuntime as unknown as Record<string, unknown>;
+    for (const m of ZOD_SCHEMA_FACTORIES) expect(typeof zr[m], `z.${m}`).toBe('function');
+    for (const [ns, members] of Object.entries(ZOD_SCHEMA_NAMESPACES)) {
+      for (const m of members) expect(typeof (zr[ns] as Record<string, unknown>)[m], `z.${ns}.${m}`).toBe('function');
+    }
+    const str = zodRuntime.string();
+    const num = zodRuntime.number();
+    const obj = zodRuntime.object({ a: zodRuntime.string() });
+    const arr = zodRuntime.array(zodRuntime.string());
+    const set = zodRuntime.set(zodRuntime.string());
+    // a call of each factory with a representative argument returns a schema (ZodType) and nothing else
+    const made: unknown[] = [
+      zodRuntime.string(), zodRuntime.number(), zodRuntime.boolean(), zodRuntime.bigint(), zodRuntime.date(), zodRuntime.undefined(), zodRuntime.null(), zodRuntime.any(),
+      zodRuntime.unknown(), zodRuntime.never(), zodRuntime.void(), zodRuntime.nan(), zodRuntime.int(), zodRuntime.int32(), zodRuntime.uint32(), zodRuntime.float32(),
+      zodRuntime.float64(), zodRuntime.int64(), zodRuntime.uint64(), zodRuntime.literal('a'), zodRuntime.enum(['a']), zodRuntime.nativeEnum({ A: 1 }), obj,
+      zodRuntime.strictObject({}), zodRuntime.looseObject({}), arr, zodRuntime.tuple([str]), zodRuntime.union([str, num]), zodRuntime.xor([str, num]),
+      zodRuntime.discriminatedUnion('k', [zodRuntime.object({ k: zodRuntime.literal('a') })]), zodRuntime.intersection(str, str), zodRuntime.record(str, str),
+      zodRuntime.partialRecord(str, str), zodRuntime.looseRecord(str, str), zodRuntime.map(str, str), set, zodRuntime.optional(str), zodRuntime.exactOptional(str),
+      zodRuntime.nullable(str), zodRuntime.nullish(str), zodRuntime.nonoptional(str), zodRuntime.prefault(str, 'a'), zodRuntime.catch(str, 'a'), zodRuntime.readonly(str),
+      zodRuntime.pipe(str, str), zodRuntime.preprocess((v) => v, str), zodRuntime.custom(), zodRuntime.templateLiteral(['a']), zodRuntime.keyof(obj),
+      zodRuntime.stringbool(), zodRuntime.json(), zodRuntime.email(), zodRuntime.guid(), zodRuntime.uuid(), zodRuntime.uuidv4(), zodRuntime.uuidv6(), zodRuntime.uuidv7(),
+      zodRuntime.url(), zodRuntime.httpUrl(), zodRuntime.emoji(), zodRuntime.nanoid(), zodRuntime.cuid(), zodRuntime.cuid2(), zodRuntime.ulid(), zodRuntime.xid(),
+      zodRuntime.ksuid(), zodRuntime.ipv4(), zodRuntime.ipv6(), zodRuntime.mac(), zodRuntime.cidrv4(), zodRuntime.cidrv6(), zodRuntime.base64(), zodRuntime.base64url(),
+      zodRuntime.e164(), zodRuntime.jwt(), zodRuntime.hostname(), zodRuntime.hex(), zodRuntime.hash('sha256'), zodRuntime.creditCard(), zodRuntime.iban(), zodRuntime.currencyCode(),
+      zodRuntime.iso.date(), zodRuntime.iso.time(), zodRuntime.iso.datetime(), zodRuntime.iso.duration(), zodRuntime.coerce.string(), zodRuntime.coerce.number(),
+      zodRuntime.coerce.boolean(), zodRuntime.coerce.bigint(), zodRuntime.coerce.date(),
+    ];
+    expect(made.length, "one sample call per factory and namespace member").toBe(ZOD_SCHEMA_FACTORIES.length + Object.values(ZOD_SCHEMA_NAMESPACES).flat().length);
+    for (const m of made) expect(m instanceof zodRuntime.ZodType, String(m)).toBe(true);
+    // every allowed method exists on a schema it applies to, and returns a schema
+    const calls: Record<string, [object, unknown[]]> = {
+      optional: [str, []], exactOptional: [str, []], nonoptional: [str, []], nullable: [str, []], nullish: [str, []], default: [str, ['a']], prefault: [str, ['a']],
+      catch: [str, ['a']], array: [str, []], or: [str, [num]], and: [str, [str]], pipe: [str, [str]], transform: [str, [(v: string) => v]], refine: [str, [() => true]],
+      superRefine: [str, [() => undefined]], overwrite: [str, [(v: string) => v]], readonly: [str, []], brand: [str, []], describe: [str, ['x']],
+      regex: [str, [/x/]], includes: [str, ['x']], startsWith: [str, ['x']], endsWith: [str, ['x']], min: [str, [1]], max: [str, [1]], length: [str, [1]],
+      nonempty: [str, []], lowercase: [str, []], uppercase: [str, []], trim: [str, []], normalize: [str, []], toLowerCase: [str, []], toUpperCase: [str, []],
+      slugify: [str, []], int: [num, []], positive: [num, []], negative: [num, []], nonnegative: [num, []], nonpositive: [num, []], gt: [num, [1]], gte: [num, [1]],
+      lt: [num, [1]], lte: [num, [1]], multipleOf: [num, [2]], step: [num, [2]], finite: [num, []], safe: [num, []], size: [set, [1]], strict: [obj, []],
+      strip: [obj, []], passthrough: [obj, []], loose: [obj, []], catchall: [obj, [str]], extend: [obj, [{}]], safeExtend: [obj, [{}]], pick: [obj, [{ a: true }]],
+      omit: [obj, [{ a: true }]], partial: [obj, []], required: [obj, []], merge: [obj, [obj]], keyof: [obj, []],
+    };
+    expect(Object.keys(calls).sort()).toEqual([...ZOD_SCHEMA_METHODS].sort());
+    for (const [m, [recv, args]] of Object.entries(calls)) {
+      const fn = (recv as unknown as Record<string, unknown>)[m];
+      expect(typeof fn, `schema.${m}`).toBe('function');
+      expect((fn as (...a: unknown[]) => unknown).apply(recv, args) instanceof zodRuntime.ZodType, `schema.${m}() returns a schema`).toBe(true);
+    }
+    // the doubtful members exist (so the test cannot pass by naming something that is gone) and stay out of the lists
+    const out = ['registry', 'globalRegistry', 'config', 'locales', 'core', 'util', 'lazy', 'function', 'instanceof', 'codec', 'invertCodec', 'check', 'meta', 'describe', 'clone', 'parse', 'safeParse',
+      'parseAsync', 'encode', 'decode', 'toJSONSchema', 'fromJSONSchema', 'memoizer', 'compile', 'treeifyError', 'prettifyError', 'iso', 'coerce', 'ZodError', 'regexes', 'NEVER'];
+    for (const m of out) {
+      expect(m in zr, `z.${m} exists`).toBe(true);
+      expect(ZOD_SCHEMA_FACTORIES as readonly string[], `z.${m} is not a factory`).not.toContain(m);
+    }
+    for (const m of ['meta', 'register', 'parse', 'safeParse', 'decode', 'encode', 'toJSONSchema', 'clone', 'check', 'with', 'apply', 'shape', 'def', 'spa', 'validate', 'isOptional']) {
+      expect(ZOD_SCHEMA_METHODS as readonly string[], `schema.${m} is not an allowed method`).not.toContain(m);
+    }
+    for (const m of ['meta', 'register', 'clone', 'check', 'with']) expect(typeof (str as unknown as Record<string, unknown>)[m], `schema.${m} exists`).toBe('function');
+    expect(typeof (zr.lazy as (f: () => unknown) => unknown), 'lazy').toBe('function');
+    expect([...ZOD_REGISTRY_NAMES]).toEqual(['registry', 'meta']);
+    // zod's lazy keeps the getter's result for good: the reason it is out
+    let calls1 = 0;
+    const lz = zodRuntime.lazy(() => { calls1++; return zodRuntime.string(); });
+    lz.safeParse('a'); lz.safeParse('b');
+    expect(calls1).toBe(1);
+  });
+
+  it('what remains open, pinned: these pass C14 (the handles refusing use after the call ends stand behind them)', () => {
+    const NEW = /^C14 /;
+    for (const src of [
+      // `meta` aliased through a local and then called: only .meta(data) as a call is seen
+      `${Z}export function f(h: object) { const m = z.string().meta; return m.call(z.string(), { id: 'k', h } as never); }`,
+    ]) {
+      expect(connectorStateRules(CONN, src).filter((x) => NEW.test(x.rule)), src).toEqual([]);
+      realmCount('state-blind', 'clean');
+    }
+  });
+});
+
+describe('C15 nothing scheduled beyond the call (precision)', () => {
+  it("flags the review's timers and every way of naming a scheduling or weak-reference facility", () => {
+    const F = (n: string): string => `C15 ${n}`;
+    realmFlagged('C15', [
+      ["export function create(h: { log: { info(m: string): void } }) { setTimeout(() => h.log.info('late'), 0); }", F('setTimeout')],
+      ['export function create(h: object) { queueMicrotask(() => void h); }', F('queueMicrotask')],
+      ['export function f() { const later = setTimeout; return later; }', F('setTimeout')],
+      ['export function f(o: { setTimeout: (g: () => void) => void }) { const { setTimeout: st } = o; st(() => undefined); }', F('setTimeout')],
+      ['export function f(o: Record<string, unknown>) { return o[\'queueMicrotask\']; }', F('queueMicrotask (quoted key)')],
+      ['export function f(g: () => void) { setTimeout /* later */ (g, 0); }', F('setTimeout')], [`export function f(g: () => void) { ${esc('setTimeout', 0)}(g, 0); }`, F('setTimeout')],
+      ['export function f(g: () => void) { setTimeout\n    (g, 0); }', F('setTimeout')], ['export function f(t = setInterval) { return t; }', F('setInterval')],
+      ['export function f(h: object) { return new WeakRef(h); }', F('WeakRef')], ['export function f(g: () => void) { return new FinalizationRegistry(g); }', F('FinalizationRegistry')],
+      ['export function f(s: { addEventListener(t: string, g: () => void): void }, g: () => void) { s.addEventListener("abort", g); }', F('addEventListener')],
+      ['export function f() { return AbortSignal.timeout(5); }', F('AbortSignal')], ['export function f(ctx: { waitUntil(p: Promise<void>): void }, p: Promise<void>) { ctx.waitUntil(p); }', F('waitUntil')],
+      ['export function f(a: Int32Array) { return Atomics.waitAsync(a, 0, 0); }', F('Atomics')], ['export function f(g: () => void) { setImmediate(g); }', F('setImmediate')],
+      ['export function f() { return new MessageChannel(); }', F('MessageChannel')], ['export type T = typeof setTimeout;', F('setTimeout')],
+      ['export function f(h: { timers: { setTimeout(g: () => void): void } }) { h.timers.setTimeout(() => undefined); }', F('setTimeout')],
+      ['export function f(id: number) { clearTimeout(id); }', F('clearTimeout')],
+    ]);
+  });
+
+  it('does not flag look-alikes, literals, comments, or WeakMap / WeakSet / Promise.all inside a method', () => {
+    stateClean('C15', [
+      'export function f(h: { deadlineMs: number }): number { const timeoutMs = h.deadlineMs; const setTimeoutMs = 5; const weakRefCount = 0; return timeoutMs + setTimeoutMs + weakRefCount; }',
+      "export const DOC = 'never setTimeout(f) or queueMicrotask(g)'; export const NAME = 'setTimeout';", 'export function f(a: string): string { return `setTimeout(${a}) WeakRef`; }',
+      'export function f(s: string): boolean { return /setTimeout|WeakRef|queueMicrotask/.test(s); }', '// queueMicrotask(f); setTimeout(g)\nexport const A = 1;',
+      'export function f(xs: readonly object[]): boolean { const m = new WeakMap<object, number>(); for (const x of xs) m.set(x, 1); return m.has(xs); }',
+      'export async function f(h: { http(): Promise<number> }): Promise<number> { const [a, b] = await Promise.all([h.http(), h.http()]); return a + b; }',
+      'export function f(o: { timeout: number }): number { return o.timeout; }',
+    ]);
+  });
+});
+
+describe('C16 no accessor by any route (precision)', () => {
+  it("flags the review's descriptor map and every other way of reaching Object.create's second argument", () => {
+    const M = 'C16 create called with a property-descriptor map';
+    const R = 'C16 create read without a direct one-argument call';
+    const D = 'C16 create taken by destructuring';
+    realmFlagged('C16', [
+      ['export function f() { return Object.create(null, { x: { get() { return 1; } } }); }', M],
+      ['export function f(p: object, d: PropertyDescriptorMap) { return Object.create(p, d); }', M],
+      ['export function f(d: PropertyDescriptorMap) { const O = Object; return O.create(null, d); }', M],
+      ['export function f(d: PropertyDescriptorMap, O = Object) { return O.create(null, d); }', M],
+      ['export function f(a: [object, PropertyDescriptorMap]) { return Object.create(...a); }', M],
+      ["export function f(d: PropertyDescriptorMap) { return Object['create'](null, d); }", M], ['export function f(d: PropertyDescriptorMap) { return Object?.create?.(null, d); }', M],
+      ['export function f(d: PropertyDescriptorMap) { return Object . /* x */ create\n  (null, d); }', M],
+      ['export function f(d: PropertyDescriptorMap) { const { create } = Object; return create(null, d); }', D],
+      ['export function f(d: PropertyDescriptorMap, { create: c } = Object) { return c(null, d); }', D],
+      ['export function f(d: PropertyDescriptorMap) { let c: (p: null, d: PropertyDescriptorMap) => object; ({ create: c } = Object); return c(null, d); }', D],
+      ['export function f(d: PropertyDescriptorMap) { const c = Object.create; return c(null, d); }', R],
+      ['export function f(d: PropertyDescriptorMap) { return Object.create.call(null, null, d); }', R],
+      ['export function f(d: PropertyDescriptorMap) { return [Object.create][0]!(null, d); }', R],
+      ['export function f(g: (c: unknown) => void) { g(Object.create); }', R],
+    ]);
+  });
+
+  it('the other accessor routes are refused by the earlier rules (pinned)', () => {
+    realmFlagged('C16', [
+      ["export function f(o: object) { Reflect.defineProperty(o, 'x', { get: () => 1 }); }", 'C2 banned identifier Reflect'],
+      ["export function f(o: { __defineGetter__(k: string, g: () => number): void }) { o.__defineGetter__('x', () => 1); }", 'C4 prototype traversal (__defineGetter__)'],
+      ['export function f(o: object) { Object.defineProperties(o, { x: { get: () => 1 } }); }', 'C4 prototype traversal (defineProperties)'],
+      ["export function f(o: object) { Object.defineProperty(o, 'x', { get: () => 1 }); }", 'C4 prototype traversal (defineProperty)'],
+      ['export function f(o: object) { return new Proxy(o, { get: () => 1 }); }', 'C2 banned identifier Proxy'],
+      ['export function f() { return { get x() { return 1; } }; }', 'C11 accessor syntax (get x)'],
+      ['export function f(o: object) { Error.captureStackTrace(o); }', 'C13 global configuration (captureStackTrace)'],
+      ['export function f() { return class { get x() { return 1; } }; }', 'C17 class'],
+    ]);
+  });
+
+  it('does not flag Object.create(proto), a key or a method named create, or the text in a literal', () => {
+    stateClean('C16', [
+      'export function f(p: object): object { return Object.create(p); }', 'export function f(): object { return Object.create(null); }',
+      'export function f(p: object): object { return Object.create(p /* , descriptors */); }', 'export function f() { return { create: (h: object) => h }; }',
+      'export interface I { create(h: object): void }', 'export function f(h: { creator: { createdAt: number } }): number { return h.creator.createdAt; }',
+      "export const DOC = 'Object.create(null, { x: { get() {} } })';", 'export function g(): number { function create(a: number, b: number): number { return a + b; } return create(1, 2); }',
+    ]);
+  });
+});
+
+describe('C17 no class and no super (precision)', () => {
+  it("flags the review's super write and every class or super spelling", () => {
+    const S = 'C17 super';
+    const K = 'C17 class';
+    realmFlagged('C17', [
+      ['export class A extends Array { m(): void { Object.assign(super.push, { x: 1 }); } }', S],
+      ['export class A extends Array { m(): void { Object.assign(super.push, { x: 1 }); } }', K],
+      ['export function f() { const o = { m() { return Object.assign(super.toString, { x: 1 }); } }; return o; }', S],
+      ["export function f() { return { m() { return super ['toString']; } }; }", S], ['export function f() { return { m() { return super\n  .toString; } }; }', S],
+      ['export function f() { return { m() { return super/* c */.toString; } }; }', S],
+      ['export function f() { const A = class { static saved: unknown[] = []; }; return A; }', K], ['export default class {}', K], ['abstract class B {}\nexport const b = 1;', K],
+      ['export function f() { return class extends Array {}; }', K], ['class S { static n = 0; static bump(): number { return ++this.n; } }\nexport const s = 1;', K],
+    ]);
+  });
+
+  it('does not flag members, keys or type members named class or super, or the words in literals and comments', () => {
+    stateClean('C17', [
+      'export function f(o: { class: string; super?: number }): string { return o.class + String(o.super); }',
+      "export function f() { return { class: 'read', superset: 1, subclass: 2, classify: 3 }; }", 'export type T = { class: string; super?: number };',
+      "export const DOC = 'class A extends B { m() { super.m(); } }';", 'export function f(s: string): boolean { return /class|super/.test(s); }', '// class A {}; super.push\nexport const A = 1;',
+    ]);
+  });
+});
+
+describe('C14–C17 hold for the real tree and the samples, and are not vacuous', () => {
+  it('every file under src/connectors/ passes C14–C17 (the two connectors and the eight manifests)', () => {
+    expect(CONNECTOR_FILES.size).toBeGreaterThanOrEqual(10);
+    expect(CONNECTOR_FILES.has('src/connectors/imap/index.ts') && CONNECTOR_FILES.has('src/connectors/icloud-mail/index.ts')).toBe(true);
+    expect(runRule(CONNECTOR_FILES, connectorStateRules)).toEqual([]);
+    expect(runRule(FILES, connectorStateRules)).toEqual([]);
+    expect(connectorStateRules('src/core/egress.ts', 'let x = new Map(); setTimeout(f); class A {}')).toEqual([]);
+    realmCount('state-tree', 'clean');
+  });
+
+  it('the realistic sample passes C14–C17; each mutation into state, scheduling, a descriptor map or a class is caught', () => {
+    expect(connectorStateRules(CONN, SAMPLE_CONNECTOR)).toEqual([]);
+    realmCount('sample', 'clean');
+    const mutate = (from: string, to: string): string => { expect(SAMPLE_CONNECTOR).toContain(from); return SAMPLE_CONNECTOR.replace(from, to); };
+    for (const [from, to, expected] of [
+      ['const DEFAULT_PAGE = 25;', 'let DEFAULT_PAGE = 25;', 'C14 module-scope let'],
+      ['const BATCH = 10;', 'const BATCH = 10;\nconst SEEN = new Map<string, number>();', 'C14 module-scope const SEEN bound to a new expression'],
+      ['  const imap = h.imap;', '  const imap = h.imap;\n  (folderId as unknown as { h: unknown }).h = h;', 'C14 write into module-scope state'],
+      ['  const imap = h.imap;', '  const imap = h.imap;\n  setTimeout(() => h.log.event("late", {}), 0);', 'C15 setTimeout'],
+      ['        return Object.freeze(out);', '        return Object.freeze(Object.create(null, { out: { value: out } }));', 'C16 create called with a property-descriptor map'],
+      ['function mapError(e: unknown): BridgeError {', 'function mapError(e: unknown): BridgeError {\n  void class {};', 'C17 class'],
+    ] as const) {
+      expect(allLabels(mutate(from, to)).some((l) => l.includes(expected)), `${to}\n  expected ${expected} in ${JSON.stringify(allLabels(mutate(from, to)))}`).toBe(true);
+      realmCount('sample', 'flagged');
+    }
+  });
+
+  it('the model connector (held to C0–C13 above) meets C14 only at its module-level object literal', () => {
+    expect(connectorStateRules(CONN, MODEL_CONNECTOR).map((x) => x.rule)).toEqual([
+      'C14 module-scope const FLAGS bound to an object literal: module scope keeps no state between calls (allowed: a primitive, a function, a zod schema or a kit definition)',
+    ]);
+  });
+
+  it('a planted violating file is reported with its path and line, for each rule', () => {
+    const planted = new Map(CONNECTOR_FILES);
+    planted.set('src/connectors/imap/bad.ts', 'let saved: unknown;\nexport function f(g: () => void) { setTimeout(g, 0); }\nexport function o() { return Object.create(null, {}); }\nexport class A {}\n');
+    expect(runRule(planted, connectorStateRules)).toEqual([
+      'src/connectors/imap/bad.ts:1 C14 module-scope let: a binding that can change keeps state between calls (use const, bound to a primitive, a function, a zod schema or a kit definition)',
+      "src/connectors/imap/bad.ts:2 C15 setTimeout (nothing a connector starts may run after its method returns)",
+      'src/connectors/imap/bad.ts:3 C16 create called with a property-descriptor map or a spread argument (it can define accessors)',
+      'src/connectors/imap/bad.ts:4 C17 class (connectors are functions and object literals: a class keeps static state and reaches shared prototypes)',
+    ]);
+  });
+
+  it('the pinned vocabularies: the definers are the kit\'s, the scheduling names, and what C2 already bans', () => {
+    expect(KIT_DEFINERS).toEqual(['defineConnector', 'defineConnectorDecl']);
+    const kit = stripSource(FILES.get('src/gateway/kit.ts')!).code;
+    for (const d of KIT_DEFINERS) expect(kit, d).toMatch(new RegExp(`export function ${d}\\b`));
+    expect([...SCHEDULING_NAMES].sort()).toEqual([
+      'AbortSignal', 'Atomics', 'FinalizationRegistry', 'MessageChannel', 'MessagePort', 'WeakRef', 'addEventListener', 'clearImmediate', 'clearInterval', 'clearTimeout',
+      'queueMicrotask', 'removeEventListener', 'setImmediate', 'setInterval', 'setTimeout', 'waitUntil',
+    ]);
+    for (const name of ['scheduler', 'Reflect', 'Proxy']) expect(BANNED_IDENTIFIERS as readonly string[], name).toContain(name);
+    for (const name of SCHEDULING_NAMES) expect(BANNED_IDENTIFIERS as readonly string[], name).not.toContain(name);
+  });
+});
+
+describe('what C14–C17 cannot see (pinned, so that a change in the rules\' reach shows up here)', () => {
+  it('these pass C14–C17; the handles refusing use after the call ends are what stands behind them', () => {
+    const NEW = /^C1[4-7] /;
+    for (const src of [
+      // a floating promise: the method starts work it neither awaits nor returns
+      "export async function create(h: { http(): Promise<number>; log: { info(m: string): void } }) { void h.http().then(() => h.log.info('late')); }",
+      // a factory imported from another file (base or own directory): checked only where that file calls it at module load
+      `${DEF}import { mkState } from '../imap/index';\nexport const c = defineConnector(icloudMail, mkState());`,
+      `${DEF}import { mkState } from './helper';\nexport const c = defineConnector(icloudMail, mkState());`,
+      // a scheduling name assembled at run time (C5 refuses the computed key; C15 cannot know the name)
+      "export function f(o: Record<string, unknown>) { const k = ['set', 'Timeout'].join(''); return o[k]; }",
+      // state handed to another module's function, which may keep it
+      "import { stash } from '../../gateway/kit';\nexport function create(h: object) { stash(h); }",
+    ]) {
+      expect(connectorStateRules(CONN, src).filter((x) => NEW.test(x.rule)), src).toEqual([]);
+      realmCount('state-blind', 'clean');
+    }
+  });
+});
+
+describe('C14–C17 self-check coverage', () => {
+  it('every new rule has must-flag and must-not-flag self-checks (minimum counts)', () => {
+    const MIN: Record<string, { flagged: number; clean: number }> = {
+      C14: { flagged: 194, clean: 58 }, C15: { flagged: 20, clean: 8 }, C16: { flagged: 23, clean: 8 }, C17: { flagged: 11, clean: 6 },
+      'state-tree': { flagged: 0, clean: 1 }, 'state-blind': { flagged: 0, clean: 6 }, sample: { flagged: 17, clean: 3 },
+    };
+    for (const [rule, min] of Object.entries(MIN)) {
+      expect(realmTally[rule]?.flagged ?? 0, `${rule} flagged`).toBeGreaterThanOrEqual(min.flagged);
+      expect(realmTally[rule]?.clean ?? 0, `${rule} clean`).toBeGreaterThanOrEqual(min.clean);
+    }
+  });
+});
+

@@ -1,0 +1,290 @@
+// The permanent randomized differential of the mail service facade (src/mail/service.ts) against the frozen oracle
+// (test/oracle/mail-service-head.ts: src/mail/service.ts at 20dd784, the last version before it became a facade over the
+// call context, the mail category operations and the IMAP connector). test/unit/mail/differential-harness.ts says what
+// one comparison drives and compares: the oracle and the facade run over identical IMAP, SMTP and state worlds, with the
+// same clock, randomness, config and faults, and every state call, wire byte, result or error, log line, after-state and
+// random draw is compared exactly.
+//
+// Budgets. Fault variants are placed on the ORACLE's run, so a budget's size and coverage depend on the seeds, the
+// generator and the oracle (including the modules it shares with the facade, such as the IMAP client), not on the
+// facade's own code.
+//  - DEFAULT (part of the normal unit suite): the first DEFAULT_CASES random cases of chunk 0 of the first DEFAULT_SEEDS
+//    seeds with their fault variants, plus the coverage scenarios (harness coverageScenarios). Its size, per tool, and the
+//    coverage minimums it asserts are written below.
+//      node_modules/.bin/vitest run test/unit/mail/facade-differential.test.ts
+//  - FULL (opt-in, about a quarter of an hour): 6 seeds x 10 chunks x 160 random cases with their fault variants, 73,278
+//    comparisons, the run that validated the facade when it was written. Its totals are pinned (73,278 comparisons, 2,429
+//    of them under a corrupted cache; the per-tool counts; 253 corrupted-cache divergences, classified one by one as
+//    A 227, B 20, C 6, where that run's grouped tally reported A 192, B 57, C 4): a change to a module the oracle shares
+//    with the facade that changes the oracle's commands or state calls moves them, and they must then be re-derived and
+//    the change explained.
+//      VITE_MAIL_DIFF_BUDGET=full node_modules/.bin/vitest run --no-fsModuleCache test/unit/mail/facade-differential.test.ts
+//    The variable is read through import.meta.env, which vitest inlines when it transforms this file, and vitest caches
+//    transformed files (node_modules/.vitest-cache). --no-fsModuleCache is therefore REQUIRED with the variable: without
+//    it the variable is ignored when this file's transform is cached, and when it is not, 'full' is cached into the
+//    transform and later plain runs run the FULL budget until this file changes.
+//    Memory: the test isolate grows steadily during a run (measured: about 37 KB per comparison, 0.4 to 0.8 GB over one
+//    seed, 3.3 GB after five), so the six seeds in one process need about 3.5 GB to themselves; with less, the machine
+//    thrashes instead of failing. Each seed asserts its own pinned counts, so on a smaller machine run them one process
+//    at a time (the totals test, which needs all six in one process, is left out by the -t filter):
+//      for n in 1 2 3 4 5 6; do VITE_MAIL_DIFF_BUDGET=full node_modules/.bin/vitest run --no-fsModuleCache \
+//        -t "seed $n of 6" test/unit/mail/facade-differential.test.ts || break; done
+// After changing a mail operation (src/categories/mail/), the call context (src/gateway/call-context.ts), the connector
+// (src/connectors/imap/, src/connectors/icloud-mail/) or the facade: run DEFAULT while working and FULL before handing off.
+//
+// Expected divergences: none in any state deployed code can reach. The only divergences occur under a deliberately
+// corrupted folder cache (classes A, B and C, harness `classify`), and the last test of this file pins exactly those, with
+// their counts. No deployed code can write such a cache: the one writer of `mail:folders` (writeFolderCache in
+// src/gateway/sessions/imap.ts) stores what the IMAP client's list() returned, and list() decodes every name with
+// decodeMailboxName (src/protocols/imap/client.ts: INBOX in any spelling becomes INBOX; a name that does not survive the
+// modified UTF-7 round trip, such as one holding a lone surrogate, is dropped; names over 525 UTF-8 bytes are dropped) and
+// drops duplicates. A divergence anywhere else, or a fourth kind of divergence under a corrupted cache, fails this file.
+import { describe, expect, it } from 'vitest';
+import {
+  coverageScenarios, corruptedCacheScenarios, describeStats, FULL_CASES_PER_CHUNK, FULL_CHUNKS_PER_SEED, IMAP_FAULTS, runCorruptedRandom,
+  runRandomChunk, runScenario, SEEDS, SMTP_FAULTS, STATE_FAULTS, Stats, TOOLS,
+} from './differential-harness';
+
+const BUDGET: 'default' | 'full' = (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_MAIL_DIFF_BUDGET === 'full' ? 'full' : 'default';
+
+/**
+ * DEFAULT: the first DEFAULT_CASES random cases of chunk 0 of each of the first DEFAULT_SEEDS seeds, then the coverage
+ * scenarios. When pinned: 2,040 comparisons (list 665, update 728, send 428, draft 74, search 46, get 46, attachment 53),
+ * about 20 s; 1,996 of them before the success scenarios (harness successScenarios) were added, which add 44 fault-free
+ * comparisons and draw from no random stream.
+ */
+const DEFAULT_SEEDS = 3;
+const DEFAULT_CASES = 40;
+
+/** The FULL budget per seed (a seed can run in a process of its own): its comparisons, those under a corrupted cache, and
+ *  its corrupted-cache divergences by class. They add up to the totals the last FULL test pins. */
+const FULL_PER_SEED: readonly { readonly comparisons: number; readonly corrupted: number; readonly classes: Record<string, number> }[] = [
+  { comparisons: 12_104, corrupted: 374, classes: { A: 3, B: 7, C: 4 } },
+  { comparisons: 12_338, corrupted: 403, classes: { A: 57 } },
+  { comparisons: 12_791, corrupted: 347, classes: { A: 10, C: 2 } },
+  { comparisons: 11_866, corrupted: 434, classes: { A: 60 } },
+  { comparisons: 12_231, corrupted: 384, classes: { A: 25, B: 13 } },
+  { comparisons: 11_948, corrupted: 487, classes: { A: 72 } },
+];
+
+/** The corrupted-cache test: its scenarios, then CORRUPTED_CASES random corrupted-cache cases from CORRUPTED_SEED. */
+const CORRUPTED_SEED = 0xc0bb1ed5;
+const CORRUPTED_CASES = 40;
+
+const REMOVALS = ['archived', 'trashed', 'draft_trashed', 'already_in_trash', 'already_archived'] as const;
+const DRAFT_REASONS = ['not_allowlisted', 'allowlist_invalid', 'draft_only', 'daily_send_cap'] as const;
+
+/**
+ * SUCCESSES: comparisons in which the ORACLE's outcome was a success (harness successKeys): per tool `ok:<tool>`; an update
+ * only when every id succeeded, also per action (`ok:update:flags|move|trash|remove`); a send per answer (`ok:send:sent`,
+ * `ok:send:draft:<reason>`). The minimums on calls alone (`tool:*`) would hold while the generators thinned the success
+ * paths to nothing; these do not.
+ */
+const SUCCESS_KEYS = [
+  'ok:list', 'ok:search', 'ok:get', 'ok:attachment', 'ok:draft',
+  'ok:update', 'ok:update:flags', 'ok:update:move', 'ok:update:trash', 'ok:update:remove',
+  'ok:send', 'ok:send:sent', ...DRAFT_REASONS.map((r) => `ok:send:draft:${r}`),
+] as const;
+
+/** The FULL budget's success minimums PER SEED: about three quarters of the smallest seed's value (measured, seeds 1-6, in
+ *  the comment). allowlist_invalid (6, 0, 0, 5, 8, 6) and draft_only (3, 0, 3, 6, 0, 0) are absent from some seeds, so they
+ *  have no per-seed minimum: the totals below and the DEFAULT budget's scenarios pin them. */
+const FULL_MIN_SUCCESS_PER_SEED: Readonly<Record<string, number>> = {
+  'ok:list': 1246,           // 1705 1914 2205 1662 1911 1768
+  'ok:search': 208,          // 329 278 319 321 391 307
+  'ok:get': 229,             // 421 345 392 416 339 306
+  'ok:attachment': 22,       // 55 30 64 65 89 44
+  'ok:draft': 87,            // 166 116 146 165 139 123
+  'ok:update': 568,          // 853 1017 881 758 853 942
+  'ok:update:flags': 33,     // 44 68 46 53 68 80
+  'ok:update:move': 162,     // 237 295 284 232 216 254
+  'ok:update:trash': 79,     // 106 121 155 117 106 123
+  'ok:update:remove': 267,   // 466 533 396 356 463 485
+  'ok:send': 818,            // 1196 1178 1208 1091 1127 1190
+  'ok:send:sent': 480,       // 693 783 736 641 673 782
+  'ok:send:draft:not_allowlisted': 252,   // 425 337 415 362 368 354
+  'ok:send:draft:daily_send_cap': 36,     // 69 58 54 77 78 48
+};
+/** The FULL budget's success minimums over all six seeds (the totals test): about three quarters of the measured sum. */
+const FULL_MIN_SUCCESS_TOTAL: Readonly<Record<string, number>> = {
+  'ok:list': 8373,           // 11,165
+  'ok:search': 1458,         // 1,945
+  'ok:get': 1664,            // 2,219
+  'ok:attachment': 260,      // 347
+  'ok:draft': 641,           // 855
+  'ok:update': 3978,         // 5,304
+  'ok:update:flags': 269,    // 359
+  'ok:update:move': 1138,    // 1,518
+  'ok:update:trash': 546,    // 728
+  'ok:update:remove': 2024,  // 2,699
+  'ok:send': 5242,           // 6,990
+  'ok:send:sent': 3231,      // 4,308
+  'ok:send:draft:not_allowlisted': 1695,  // 2,261
+  'ok:send:draft:allowlist_invalid': 18,  // 25
+  'ok:send:draft:draft_only': 9,          // 12
+  'ok:send:draft:daily_send_cap': 288,    // 384
+};
+
+/** What the DEFAULT budget covered, by name: comparisons per tool, the oracle's outcomes and log events that mark each
+ *  path the minimums below require, and the faults that fired. */
+function coverage(s: Stats): Record<string, number> {
+  const out = (prefix: string): number => s.count(s.outcomes, prefix);
+  const exact = (key: string): number => s.outcomes.get(key) ?? 0;
+  const log = (key: string): number => s.logEvents.get(key) ?? 0;
+  /** Update outcomes whose `remove` labels include `label` (such a class ends ':label+label...'). */
+  const removal = (label: string): number => {
+    let n = 0;
+    for (const [k, v] of s.outcomes) if (k.startsWith('update:ok:') && k.slice(k.lastIndexOf(':') + 1).split('+').includes(label)) n += v;
+    return n;
+  };
+  const c: Record<string, number> = { comparisons: s.comparisons };
+  for (const t of TOOLS) c[`tool:${t}`] = s.perTool.get(t) ?? 0;
+  for (const l of REMOVALS) c[`remove:${l}`] = removal(l);
+  c['update:folder_role_missing'] = exact('update:unsupported{folder_role_missing}');
+  c.read_retry = log('warn:upstream:retry_session');
+  for (const r of DRAFT_REASONS) c[`send_to_draft:${r}`] = out(`send:ok:draft:${r}:`);
+  c['sent_copy:saved'] = exact('send:ok:sent:copy=true');
+  c['sent_copy:not_saved'] = exact('send:ok:sent:copy=false');
+  c['sent_copy:claimed'] = log('warn:upstream:sent_copy_claimed');
+  c['sent_copy:failed'] = log('warn:upstream:sent_copy_failed');
+  c['refused:protected_folder'] = exact('update:gate_refused{protected_folder}');
+  c['refused:trash_cap'] = exact('update:daily_cap_reached{daily_trash_cap}');
+  c['refused:updates_cap'] = exact('update:daily_cap_reached');
+  c['refused:drafts_cap'] = exact('draft:daily_cap_reached');
+  c['list:too_many_folders'] = exact('list:too_large{too_many_folders}');
+  c['list:status_capped'] = exact('list:ok:big(capped)');
+  for (const k of IMAP_FAULTS) c[`fault:imap:${k}`] = s.fired.get(`imap:${k}`) ?? 0;
+  for (const k of SMTP_FAULTS) c[`fault:smtp:${k}`] = s.fired.get(`smtp:${k}`) ?? 0;
+  for (const k of STATE_FAULTS) c[`fault:state:${k}`] = s.fired.get(`state:${k}`) ?? 0;
+  for (const k of SUCCESS_KEYS) c[k] = s.successes.get(k) ?? 0;
+  return c;
+}
+
+/**
+ * The DEFAULT budget's pinned coverage minimums: about three quarters of what it measured when they were pinned (the
+ * 'DIFF DEFAULT coverage' log line prints the current values), 1 where a single scenario provides the path. A change to
+ * the harness or the seeds that thins the budget fails here instead of passing vacuously.
+ */
+const MIN_COVERAGE: Record<string, number> = {
+  comparisons: 1500,
+  'tool:list': 498, 'tool:search': 27, 'tool:get': 27, 'tool:attachment': 28, 'tool:update': 540, 'tool:draft': 51, 'tool:send': 321,
+  'remove:archived': 13, 'remove:trashed': 180, 'remove:draft_trashed': 10, 'remove:already_in_trash': 134, 'remove:already_archived': 13,
+  'update:folder_role_missing': 10,
+  read_retry: 108,
+  'send_to_draft:not_allowlisted': 23, 'send_to_draft:allowlist_invalid': 1, 'send_to_draft:draft_only': 1, 'send_to_draft:daily_send_cap': 6,
+  'sent_copy:saved': 66, 'sent_copy:not_saved': 48, 'sent_copy:claimed': 29, 'sent_copy:failed': 18,
+  'refused:protected_folder': 12, 'refused:trash_cap': 8, 'refused:updates_cap': 4, 'refused:drafts_cap': 1,
+  'list:too_many_folders': 1, 'list:status_capped': 158,
+  ...Object.fromEntries(IMAP_FAULTS.map((k) => [`fault:imap:${k}`, 49])),
+  ...Object.fromEntries(SMTP_FAULTS.map((k) => [`fault:smtp:${k}`, 17])),
+  ...Object.fromEntries(STATE_FAULTS.map((k) => [`fault:state:${k}`, 102])),
+  // Successes (on the ORACLE's outcome; see SUCCESS_KEYS), measured value in the comment. The success scenarios supply 15
+  // of the 16 successful attachment reads, 9 of 26 reads, 8 of 22 searches, 6 of 19 drafts and 6 of 13 flag updates.
+  'ok:list': 434,            // 579
+  'ok:search': 16,           // 22
+  'ok:get': 19,              // 26
+  'ok:attachment': 12,       // 16
+  'ok:draft': 14,            // 19
+  'ok:update': 170,          // 227
+  'ok:update:flags': 9,      // 13
+  'ok:update:move': 52,      // 70
+  'ok:update:trash': 12,     // 17
+  'ok:update:remove': 95,    // 127
+  'ok:send': 146,            // 195
+  'ok:send:sent': 114,       // 153
+  'ok:send:draft:not_allowlisted': 23,    // 31
+  'ok:send:draft:allowlist_invalid': 1,   // 1 (scenario send-allowlist-invalid)
+  'ok:send:draft:draft_only': 1,          // 1 (scenario send-draft-only)
+  'ok:send:draft:daily_send_cap': 6,      // 9
+};
+
+describe('the mail service facade against the frozen oracle: randomized differential', () => {
+  it(`DEFAULT budget: ${DEFAULT_SEEDS} seeds x ${DEFAULT_CASES} random cases and the coverage scenarios, no divergence`, async () => {
+    const s = new Stats();
+    const t0 = Date.now();
+    for (const seed of SEEDS.slice(0, DEFAULT_SEEDS)) await runRandomChunk(seed, 0, DEFAULT_CASES, s);
+    for (const sc of coverageScenarios()) await runScenario(sc, s);
+    const cov = coverage(s);
+    console.log(`${describeStats('DEFAULT', s, Date.now() - t0)}\nDIFF DEFAULT coverage (measured/minimum): ${
+      Object.entries(cov).map(([k, v]) => `${k}=${v}/${MIN_COVERAGE[k] ?? '?'}`).join(' ')}`);
+
+    // No divergence in any reachable state; the corrupted-cache divergences of the random cases are of the known classes.
+    expect(s.reachable).toEqual([]);
+    expect(s.unclassified).toEqual([]);
+
+    // The pinned coverage minimums (on the oracle's outcomes, which the facade matched): every tool, every `remove`
+    // label, the read retry, every send-to-draft fallback, the Sent-copy outcomes, the protected-folder and cap
+    // refusals, the listing caps, every fault kind, and the successful outcomes per tool, per update action and per
+    // send answer.
+    expect(Object.keys(cov).sort()).toEqual(Object.keys(MIN_COVERAGE).sort());
+    for (const [k, min] of Object.entries(MIN_COVERAGE)) expect(cov[k], k).toBeGreaterThanOrEqual(min);
+  }, 300_000);
+
+  describe.runIf(BUDGET === 'full')(`FULL budget (VITE_MAIL_DIFF_BUDGET=full, --no-fsModuleCache)`, () => {
+    const full = new Stats();
+    let seedsRun = 0;
+    for (const [i, seed] of SEEDS.entries()) {
+      it(`seed ${i + 1} of ${SEEDS.length}: ${FULL_CHUNKS_PER_SEED} chunks x ${FULL_CASES_PER_CHUNK} random cases, no reachable divergence`, async () => {
+        const s = new Stats();
+        const t0 = Date.now();
+        for (let chunk = 0; chunk < FULL_CHUNKS_PER_SEED; chunk++) await runRandomChunk(seed, chunk, FULL_CASES_PER_CHUNK, s);
+        console.log(describeStats(`FULL seed ${i + 1} (0x${seed.toString(16)})`, s, Date.now() - t0));
+        for (const d of [...s.reachable, ...s.unclassified].slice(0, 10)) console.log(`DIFF FULL divergence: ${d}`);
+        full.mergeFrom(s);
+        seedsRun++;
+        expect(s.reachable).toEqual([]);
+        expect(s.unclassified).toEqual([]);
+        expect({ comparisons: s.comparisons, corrupted: s.corrupted, classes: Object.fromEntries(s.classes) }).toEqual(FULL_PER_SEED[i]);
+        // The seed's successes (on the oracle's outcomes; measured values beside FULL_MIN_SUCCESS_PER_SEED).
+        for (const [k, min] of Object.entries(FULL_MIN_SUCCESS_PER_SEED)) expect(s.successes.get(k) ?? 0, k).toBeGreaterThanOrEqual(min);
+      }, 3_600_000);
+    }
+    it('totals: the 73,278 comparisons of the run that validated the facade, and only the known corrupted-cache divergences', () => {
+      console.log(describeStats('FULL', full, 0));
+      // Needs every seed in this process (a seed run alone with -t "seed N of 6" leaves this test out by name).
+      expect(seedsRun).toBe(SEEDS.length);
+      expect(full.reachable).toEqual([]);
+      expect(full.unclassified).toEqual([]);
+      // The size of that run, exactly (70,849 comparisons from reachable states, 2,429 under a corrupted cache) ...
+      expect(full.comparisons).toBe(73_278);
+      expect(full.corrupted).toBe(2_429);
+      expect(Object.fromEntries(full.perTool)).toEqual({
+        list: 16_194, search: 5_212, get: 4_861, attachment: 3_497, update: 23_952, draft: 3_150, send: 16_412,
+      });
+      // ... and its 253 corrupted-cache divergences, each classified on its own (that run's report grouped them by tool,
+      // field and fault and labelled each group by its first example: A 192, B 57, C 4).
+      expect(Object.fromEntries(full.classes)).toEqual({ A: 227, B: 20, C: 6 });
+      // The successes over all six seeds (measured values beside FULL_MIN_SUCCESS_TOTAL).
+      expect(Object.keys(FULL_MIN_SUCCESS_TOTAL).sort()).toEqual([...SUCCESS_KEYS].sort());
+      for (const [k, min] of Object.entries(FULL_MIN_SUCCESS_TOTAL)) expect(full.successes.get(k) ?? 0, k).toBeGreaterThanOrEqual(min);
+    });
+  });
+
+  it('corrupted folder caches (unreachable): exactly the three known divergence classes, with pinned counts', async () => {
+    // A cache no deployed code can write (see the header): a lone surrogate or an over-long name (class A: the facade
+    // fails closed, internal, where the oracle went on), two INBOX spellings (class B: the facade names the second INBOX),
+    // a non-canonical INBOX spelling (class C: a message the call puts into INBOX, by a move or as a draft when the drafts
+    // role resolves to INBOX, gets an id spelled INBOX where the oracle used the cached spelling; same wire bytes), a
+    // duplicate (no divergence). Pinned exactly, by corruption and class, so that a fourth class, or a change in these, is
+    // noticed.
+    const t0 = Date.now();
+    const scenarios = new Stats();
+    for (const sc of corruptedCacheScenarios()) await runScenario(sc, scenarios);
+    const t1 = Date.now();
+    const random = new Stats();
+    await runCorruptedRandom(CORRUPTED_SEED, CORRUPTED_CASES, random);
+    console.log(`${describeStats('CORRUPTED scenarios', scenarios, t1 - t0)}\n${describeStats('CORRUPTED random', random, Date.now() - t1)}`);
+    for (const s of [scenarios, random]) {
+      expect(s.reachable).toEqual([]);
+      expect(s.unclassified).toEqual([]);
+    }
+    // One scenario per form of each class (and a duplicate entry, which does not diverge) ...
+    expect(scenarios.comparisons).toBe(6);
+    expect(Object.fromEntries(scenarios.classes)).toEqual({ A: 2, B: 1, C: 2 });
+    expect(Object.fromEntries(scenarios.byTamper)).toEqual({ 'surrogate->A': 1, 'long->A': 1, 'inbox-dup->B': 1, 'inbox-spelling->C': 2 });
+    // ... and the random corrupted-cache cases of the fixed seed, with their fault variants.
+    expect(random.comparisons).toBe(227);
+    expect(Object.fromEntries(random.classes)).toEqual({ A: 29, B: 6 });
+    expect(Object.fromEntries(random.byTamper)).toEqual({ 'surrogate->A': 4, 'long->A': 25, 'inbox-dup->B': 6 });
+  }, 300_000);
+});

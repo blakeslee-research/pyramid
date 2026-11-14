@@ -1,0 +1,338 @@
+// The v2 global-id decoder (src/gateway/ids.ts; GATEWAY-DESIGN §9.4, GATEWAY-CONTRACTS C§1, D4c-mail plan §2.5): the forms
+// it accepts are FIXED NOW (the next tool surface must emit exactly these), every other value is refused, and the legacy
+// form it maps to is exactly today's id for the same item.
+//
+// The forms, for reference:
+//   m2.icloud.<b64url(L)>  L = `<b64url(mailbox)>.<uv>.<uid>` (today's m1. payload)   -> m1.L
+//   m2.m365.<b64url(G)>    G = the Graph message id                                  -> mo1.<b64url(G)>
+//   m2.gmail.<b64url(H)>   H = the Gmail message id (lowercase hex)                  -> mg1.H
+//   f2.icloud.<b64url(C)>  C = b64url(utf8 canonical mailbox name)                   -> the canonical mailbox name
+import { describe, expect, it } from 'vitest';
+import { mailModule } from '../../../src/categories/mail/module';
+import { b64urlEncode } from '../../../src/core/crypto';
+import { encodeGmailMessageId, encodeM365MessageId, encodeMessageId, ID_PATTERNS } from '../../../src/core/ids';
+import {
+  decodeGlobalId, legacyFolderFromV2, legacyFromV2, legacyMessageIdFromV2, V2_FOLDER_ACCOUNTS, V2_ID_KINDS, V2_MESSAGE_ACCOUNTS,
+  type GlobalIdParts,
+} from '../../../src/gateway/ids';
+import { MailAccountZ } from '../../../src/mcp/schemas';
+import { canonicalMailbox, packMailboxLocal, packMessageLocal } from '../../../src/protocols/imap/local-id';
+
+const cp = (...cps: number[]): string => String.fromCodePoint(...cps);
+const enc = (s: string): string => b64urlEncode(s);
+const bytesEnc = (b: number[]): string => b64urlEncode(new Uint8Array(b));
+
+/** The v2 form of a legacy message id (what the next tool surface will emit for the same item). */
+function v2OfLegacy(legacy: string): string {
+  if (legacy.startsWith('m1.')) return `m2.icloud.${enc(legacy.slice(3))}`;
+  if (legacy.startsWith('mo1.')) return `m2.m365.${legacy.slice(4)}`;
+  if (legacy.startsWith('mg1.')) return `m2.gmail.${enc(legacy.slice(4))}`;
+  throw new Error('not a legacy message id');
+}
+/** The v2 form of an iCloud folder (null where the name has no container local id). */
+function v2OfFolder(name: string): string | null {
+  const local = packMailboxLocal(name);
+  return local === null ? null : `f2.icloud.${enc(local)}`;
+}
+
+/** mulberry32: a small seeded generator, so a failure reproduces from the printed seed. */
+function rng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Pieces of mailbox names: ASCII, separators, Latin-1, a combining mark, CJK, an astral emoji, modified UTF-7 spellings. */
+const PIECES: readonly string[] = [
+  'a', 'Z', '0', ' ', '/', '.', '-', '_', '&', '&-', '&AOk-', '&ZeVnLIqe-', 'Sent Messages', 'Archive', 'INBOX', 'inbox', 'InBoX',
+  cp(0xe9), cp(0xdf), cp(0x301), cp(0x4e2d), cp(0x6587), cp(0x1f600), cp(0x10348), cp(0x7e), cp(0x2f), cp(0x2e),
+];
+
+function randomMailbox(r: () => number): string {
+  const mode = r();
+  if (mode < 0.05) return ['INBOX', 'inbox', 'Inbox', 'iNbOx'][Math.floor(r() * 4)]!;
+  if (mode < 0.1) return 'a'.repeat(525); // the longest mailbox an m1. id carries (700 base64url characters)
+  if (mode < 0.13) return cp(0x4e2d).repeat(175); // 525 UTF-8 bytes of CJK
+  if (mode < 0.15) return `${'b'.repeat(523)}${cp(0xe9)}`; // 525 bytes ending in a two-byte character
+  const n = 1 + Math.floor(r() * 30);
+  let s = '';
+  for (let i = 0; i < n; i++) s += PIECES[Math.floor(r() * PIECES.length)]!;
+  return s;
+}
+const randomUint32 = (r: () => number): number => (r() < 0.1 ? [1, 4_294_967_295, 1_000_000_000][Math.floor(r() * 3)]! : 1 + Math.floor(r() * 4_294_967_295));
+
+describe('the kinds, accounts and their sources', () => {
+  it('the kind letters are the mail category module\'s id kinds', () => {
+    expect(V2_ID_KINDS).toEqual({ message: mailModule.idKinds.message!.letter, folder: mailModule.idKinds.folder!.letter });
+    expect(V2_ID_KINDS).toEqual({ message: 'm', folder: 'f' });
+    expect(Object.isFrozen(V2_ID_KINDS)).toBe(true);
+  });
+
+  it('messages may name every mail account the tools serve; folders only icloud in this step', () => {
+    expect([...V2_MESSAGE_ACCOUNTS].sort()).toEqual([...MailAccountZ.options].sort());
+    expect(V2_FOLDER_ACCOUNTS).toEqual(['icloud']);
+    expect(Object.isFrozen(V2_MESSAGE_ACCOUNTS) && Object.isFrozen(V2_FOLDER_ACCOUNTS)).toBe(true);
+  });
+});
+
+describe('accept table: every kind and account, and the legacy form it maps to', () => {
+  const icloudLegacy = encodeMessageId('INBOX', 1700000000, 42);
+  const nested = encodeMessageId('Projects/2026/Q4', 7, 4_294_967_295);
+  const utf8 = encodeMessageId(`Re${cp(0xe7)}us ${cp(0x1f600)}`, 3, 9);
+  const graph = encodeM365MessageId('AAMkAGI2THVSAAA=');
+  const graphSlash = encodeM365MessageId('AAMk/AGI2+THVS==');
+  const gmail = encodeGmailMessageId('18c2f0a1b2c3d4e5');
+  const cases: [string, string, GlobalIdParts['account'], string][] = [
+    ['icloud INBOX', icloudLegacy, 'icloud', icloudLegacy],
+    ['icloud nested, max uid', nested, 'icloud', nested],
+    ['icloud non-ASCII', utf8, 'icloud', utf8],
+    ['m365', graph, 'm365', graph],
+    ['m365 with / + =', graphSlash, 'm365', graphSlash],
+    ['gmail', gmail, 'gmail', gmail],
+  ];
+  for (const [label, legacy, account, expected] of cases) {
+    it(`message ${label}`, () => {
+      const v2 = v2OfLegacy(legacy);
+      const p = decodeGlobalId(v2);
+      expect(p).not.toBeNull();
+      expect(p!.kind).toBe('message');
+      expect(p!.account).toBe(account);
+      expect(Object.isFrozen(p)).toBe(true);
+      expect(legacyFromV2(p!)).toBe(expected);
+      expect(legacyMessageIdFromV2(v2, 'any')).toBe(expected);
+      expect(legacyMessageIdFromV2(v2, 'icloud')).toBe(account === 'icloud' ? expected : null);
+      expect(legacyFolderFromV2(v2)).toBeNull();
+    });
+  }
+
+  it('the icloud message local id is today\'s m1. payload and the gmail local id is the hex id', () => {
+    expect(decodeGlobalId(v2OfLegacy(icloudLegacy))!.local).toBe(packMessageLocal('INBOX', 1700000000, 42));
+    expect(decodeGlobalId(v2OfLegacy(graph))!.local).toBe('AAMkAGI2THVSAAA=');
+    expect(decodeGlobalId(v2OfLegacy(gmail))!.local).toBe('18c2f0a1b2c3d4e5');
+    expect(v2OfLegacy(icloudLegacy)).toBe(`m2.icloud.${enc('SU5CT1g.1700000000.42')}`);
+  });
+
+  const folders: [string, string][] = [
+    ['INBOX', 'INBOX'], ['inbox (canonical INBOX)', 'inbox'], ['Archive', 'Archive'], ['Sent Messages', 'Sent Messages'],
+    ['nested', 'Clients/Acme'], ['non-ASCII', `Entw${cp(0xfc)}rfe ${cp(0x4e2d)}`], ['astral', cp(0x1f4c1)], ['modified UTF-7 spelling', '&AOk-t&AOk-'],
+  ];
+  for (const [label, name] of folders) {
+    it(`folder ${label}`, () => {
+      const v2 = v2OfFolder(name)!;
+      const p = decodeGlobalId(v2);
+      expect(p).toEqual({ kind: 'folder', account: 'icloud', local: packMailboxLocal(name) });
+      expect(legacyFromV2(p!)).toBe(canonicalMailbox(name));
+      expect(legacyFolderFromV2(v2)).toBe(canonicalMailbox(name));
+      expect(legacyMessageIdFromV2(v2, 'any')).toBeNull();
+    });
+  }
+});
+
+describe('refuse table', () => {
+  const L = packMessageLocal('INBOX', 1700000000, 42)!;
+  const P = enc(L);
+  const FL = packMailboxLocal('Archive')!;
+  const ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  /** A valid payload of 15 characters: its last character carries 2 unused low bits. */
+  const P15 = enc(packMessageLocal('INBOX', 1, 2)!);
+  const STRAY = `${P15.slice(0, -1)}${ALPHA[ALPHA.indexOf(P15[P15.length - 1]!) | 1]}`;
+  /** A valid payload containing a url-safe character (an IMAP local id never yields one; a Graph id with `~` at offset 2
+   *  does), and the same bytes in the standard alphabet. */
+  const URLSAFE = enc('AA~AGI2THVSAAA');
+  const STANDARD = URLSAFE.replace(/-/g, '+').replace(/_/g, '/');
+  const refused: [string, unknown][] = [
+    ['stray trailing bits on a valid payload', `m2.icloud.${STRAY}`], ['standard alphabet for a valid payload', `m2.m365.${STANDARD}`],
+    ['not a string', 42], ['null', null], ['an object', { kind: 'message' }], ['empty', ''],
+    ['legacy m1', `m1.${L}`], ['legacy mo1', encodeM365MessageId('AAMkAGI2THVSAAA=')], ['legacy mg1', 'mg1.18c2f0a1b2c3d4e5'],
+    ['p2 cursor', 'p2.abcdefghijklmnopqrstuv'], ['p1 cursor', 'p1.abcdef'],
+    ['version 1 with an account', `m1.icloud.${P}`], ['version 3', `m3.icloud.${P}`],
+    ['upper-case letter', `M2.icloud.${P}`], ['calendar letter', `k2.icloud.${P}`], ['event letter', `e2.icloud.${P}`], ['contact letter', `c2.icloud.${P}`],
+    ['unknown account', `m2.work.${P}`], ['upper-case account', `m2.ICLOUD.${P}`], ['unknown account icloud2', `m2.icloud2.${P}`],
+    ['lookalike account', `m2.icl${cp(0x43e)}ud.${P}`], ['no account', `m2..${P}`], ['one-letter account', `m2.i.${P}`],
+    ['missing payload', 'm2.icloud.'], ['one-char payload', 'm2.icloud.A'], ['payload over 1336', `m2.icloud.${'A'.repeat(1337)}`],
+    ['trailing dot', `m2.icloud.${P}.`], ['extra segment', `m2.icloud.${P}.x`], ['leading space', ` m2.icloud.${P}`],
+    ['trailing LF', `m2.icloud.${P}${cp(10)}`], ['NUL inside', `m2.icloud.${P.slice(0, 4)}${cp(0)}${P.slice(4)}`],
+    ['padding', `m2.icloud.${P}=`], ['double padding', `m2.icloud.${P}==`], ['standard alphabet +', `m2.icloud.${P.slice(0, -1)}+`],
+    ['standard alphabet /', `m2.icloud.${P.slice(0, -1)}/`], ['length 1 mod 4', `m2.icloud.${P}A`],
+    ['invalid UTF-8', `m2.icloud.${bytesEnc([0xff, 0xfe, 0x2e, 0x31])}`], ['overlong UTF-8', `m2.icloud.${bytesEnc([0xc0, 0xae, 0x31, 0x2e, 0x31])}`],
+    ['UTF-8 BOM before the local', `m2.icloud.${bytesEnc([0xef, 0xbb, 0xbf, ...new TextEncoder().encode(L)])}`],
+    ['local: uid 0', `m2.icloud.${enc('SU5CT1g.1.0')}`], ['local: uid validity 0', `m2.icloud.${enc('SU5CT1g.0.1')}`],
+    ['local: uid over 2^32-1', `m2.icloud.${enc('SU5CT1g.1.4294967296')}`], ['local: leading zero', `m2.icloud.${enc('SU5CT1g.01.1')}`],
+    ['local: empty mailbox', `m2.icloud.${enc('.1.1')}`], ['local: mailbox not base64url', `m2.icloud.${enc('SU5C+1g.1.1')}`],
+    ['local: mailbox invalid UTF-8', `m2.icloud.${enc(`${bytesEnc([0xff])}.1.1`)}`], ['local: legacy id inside', `m2.icloud.${enc(`m1.${L}`)}`],
+    ['local: mailbox over 700', `m2.icloud.${enc(`${'A'.repeat(701)}.1.1`)}`],
+    ['gmail: upper-case hex', `m2.gmail.${enc('18C2F0A1B2C3D4E5')}`], ['gmail: 5 hex', `m2.gmail.${enc('18c2f')}`], ['gmail: 33 hex', `m2.gmail.${enc('a'.repeat(33))}`],
+    ['gmail: legacy inside', `m2.gmail.${enc('mg1.18c2f0a1b2c3d4e5')}`],
+    ['m365: space', `m2.m365.${enc('AAMk AGI2')}`], ['m365: control', `m2.m365.${enc(`AAMk${cp(9)}AGI2`)}`], ['m365: non-ASCII', `m2.m365.${enc(`AAMk${cp(0xe9)}AGI2`)}`],
+    ['m365: over 512', `m2.m365.${enc('A'.repeat(513))}`], ['m365: too short for mo1 (5 bytes)', `m2.m365.${enc('AAMkA')}`],
+    ['folder: linked m365', `f2.m365.${enc('wk:inbox')}`], ['folder: linked gmail', `f2.gmail.${enc('label:INBOX')}`], ['folder: linked gmail all', `f2.gmail.${enc('all')}`],
+    ['folder: name, not its local', `f2.icloud.${enc('Archive')}`], ['folder: INBOX spelled inbox', `f2.icloud.${enc(enc('inbox'))}`],
+    ['folder: empty payload', `f2.icloud.${enc('')}`], ['folder: surrogate bytes (CESU-8)', `f2.icloud.${enc(bytesEnc([0xed, 0xa0, 0x80]))}`],
+    ['folder: local over 1000', `f2.icloud.${enc(enc('x'.repeat(751)))}`],
+    ['folder kind with a message local', `f2.icloud.${P}`], ['message kind with a folder local', `m2.icloud.${enc(FL)}`],
+  ];
+  for (const [label, value] of refused) {
+    it(label, () => {
+      expect(decodeGlobalId(value)).toBeNull();
+      expect(legacyMessageIdFromV2(value, 'any')).toBeNull();
+      expect(legacyMessageIdFromV2(value, 'icloud')).toBeNull();
+      expect(legacyFolderFromV2(value)).toBeNull();
+    });
+  }
+
+  it('the table has teeth: each refusal is one change away from an accepted id', () => {
+    expect(decodeGlobalId(`m2.icloud.${P}`)).not.toBeNull();
+    expect(P15.length % 4).toBe(3);
+    expect(decodeGlobalId(`m2.icloud.${P15}`)).not.toBeNull();
+    expect(decodeGlobalId(`m2.m365.${URLSAFE}`)).not.toBeNull();
+    expect(STANDARD).not.toBe(URLSAFE);
+    expect(decodeGlobalId(`f2.icloud.${enc(FL)}`)).not.toBeNull();
+    expect(decodeGlobalId(`m2.gmail.${enc('18c2f0')}`)).not.toBeNull();
+    expect(decodeGlobalId(`m2.m365.${enc('AAMkAG')}`)).not.toBeNull();
+    expect(refused.length).toBeGreaterThanOrEqual(60);
+  });
+
+  it('every letter other than m and f, and every version other than 2, is refused', () => {
+    for (let c = 0x61; c <= 0x7a; c++) {
+      const l = cp(c);
+      const expectOk = l === 'm' || l === 'f';
+      const v = l === 'f' ? `f2.icloud.${enc(FL)}` : `${l}2.icloud.${P}`;
+      expect(decodeGlobalId(v) !== null, l).toBe(expectOk);
+    }
+    for (let d = 0; d <= 9; d++) expect(decodeGlobalId(`m${d}.icloud.${P}`) !== null).toBe(d === 2);
+  });
+
+  it('legacyFromV2 refuses parts it did not produce in a valid shape', () => {
+    const bad: unknown[] = [
+      null, 'm2', {}, { kind: 'message', account: 'icloud' }, { kind: 'message', account: 'icloud', local: 5 },
+      { kind: 'cursor', account: 'icloud', local: L }, { kind: 'message', account: 'work', local: L },
+      { kind: 'folder', account: 'm365', local: 'wk:inbox' }, { kind: 'message', account: 'icloud', local: 'SU5CT1g.0.1' },
+      { kind: 'message', account: 'gmail', local: 'XYZ' }, { kind: 'folder', account: 'icloud', local: enc('inbox') },
+    ];
+    for (const b of bad) expect(legacyFromV2(b as GlobalIdParts), JSON.stringify(b)).toBeNull();
+  });
+});
+
+describe('seeded properties', () => {
+  const SEED = 0x5eed2026;
+
+  it('icloud messages: the v2 id built from a legacy id\'s payload maps back to that exact legacy id (4,000 cases)', () => {
+    const r = rng(SEED);
+    let checked = 0;
+    let tooLong = 0;
+    for (let i = 0; i < 4000; i++) {
+      const mailbox = randomMailbox(r);
+      const uv = randomUint32(r);
+      const uid = randomUint32(r);
+      let legacy: string;
+      try {
+        legacy = encodeMessageId(mailbox, uv, uid);
+      } catch {
+        tooLong++;
+        expect(packMessageLocal(mailbox, uv, uid), `seed ${SEED} case ${i}`).toBeNull();
+        continue;
+      }
+      const v2 = v2OfLegacy(legacy);
+      const p = decodeGlobalId(v2);
+      expect(p, `seed ${SEED} case ${i}`).toEqual({ kind: 'message', account: 'icloud', local: legacy.slice(3) });
+      expect(legacyMessageIdFromV2(v2, 'icloud')).toBe(legacy);
+      expect(legacyMessageIdFromV2(v2, 'any')).toBe(legacy);
+      checked++;
+    }
+    expect(checked).toBeGreaterThan(3500);
+    expect(tooLong).toBeLessThan(500);
+  });
+
+  it('folders: the v2 id of a name maps to its canonical name, INBOX in any case to INBOX (4,000 cases, up to 750 bytes)', () => {
+    const r = rng(SEED + 1);
+    let checked = 0;
+    for (let i = 0; i < 4000; i++) {
+      const name = r() < 0.05 ? cp(0x1f600).repeat(187) + 'ab' : randomMailbox(r); // 750 bytes at the cap
+      const v2 = v2OfFolder(name);
+      if (v2 === null) continue;
+      expect(legacyFolderFromV2(v2), `seed ${SEED + 1} case ${i}`).toBe(canonicalMailbox(name));
+      if (name.toUpperCase() === 'INBOX') expect(legacyFolderFromV2(v2)).toBe('INBOX');
+      checked++;
+    }
+    expect(checked).toBeGreaterThan(3500);
+    expect(legacyFolderFromV2(v2OfFolder('x'.repeat(750))!)).toBe('x'.repeat(750));
+    expect(v2OfFolder('x'.repeat(751))).toBeNull();
+  });
+
+  it('linked messages: random Graph and Gmail ids map to today\'s mo1. and mg1. ids (2,000 cases each)', () => {
+    const r = rng(SEED + 2);
+    const printable = (): string => cp(0x21 + Math.floor(r() * 94));
+    for (let i = 0; i < 2000; i++) {
+      const n = 6 + Math.floor(r() * 507);
+      let g = '';
+      for (let j = 0; j < n; j++) g += printable();
+      const legacy = encodeM365MessageId(g);
+      expect(legacyMessageIdFromV2(v2OfLegacy(legacy), 'any'), `seed ${SEED + 2} case ${i}`).toBe(legacy);
+      expect(legacyMessageIdFromV2(v2OfLegacy(legacy), 'icloud')).toBeNull();
+      let h = '';
+      const hn = 6 + Math.floor(r() * 27);
+      for (let j = 0; j < hn; j++) h += '0123456789abcdef'[Math.floor(r() * 16)];
+      const gl = encodeGmailMessageId(h);
+      expect(legacyMessageIdFromV2(v2OfLegacy(gl), 'any')).toBe(gl);
+    }
+  });
+
+  it('non-canonical encodings of an accepted payload are refused (stray trailing bits, padding, other alphabet)', () => {
+    const r = rng(SEED + 3);
+    const ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    let strays = 0;
+    for (let i = 0; i < 1000; i++) {
+      const legacy = encodeMessageId(randomMailbox(r).slice(0, 60) || 'x', randomUint32(r), randomUint32(r));
+      const v2 = v2OfLegacy(legacy);
+      const payload = v2.slice('m2.icloud.'.length);
+      expect(decodeGlobalId(`m2.icloud.${payload}=`)).toBeNull();
+      if (/[-_]/.test(payload)) expect(decodeGlobalId(`m2.icloud.${payload.replace(/-/g, '+').replace(/_/g, '/')}`)).toBeNull();
+      const rem = payload.length % 4;
+      if (rem !== 0) {
+        // Same bytes, but one of the unused low bits of the last character set: a second spelling of the same id.
+        const last = ALPHA.indexOf(payload[payload.length - 1]!);
+        const spare = rem === 2 ? 0x0f : 0x03;
+        const alt = ALPHA[(last & ~spare) | ((last & spare) ^ 1)]!;
+        expect(decodeGlobalId(`m2.icloud.${payload.slice(0, -1)}${alt}`), `seed ${SEED + 3} case ${i}`).toBeNull();
+        strays++;
+      }
+    }
+    expect(strays).toBeGreaterThan(300);
+  });
+
+  it('no input throws, and anything accepted is exactly a legacy form (20,000 random strings)', () => {
+    const r = rng(SEED + 4);
+    const ALPH = 'mfkpce2.icloudm365gmailABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_=+/ ';
+    const L = enc(packMessageLocal('INBOX', 5, 6)!);
+    for (let i = 0; i < 20000; i++) {
+      let s: string;
+      const mode = r();
+      if (mode < 0.3) {
+        s = `${['m', 'f', 'k'][Math.floor(r() * 3)]}2.${['icloud', 'm365', 'gmail', 'x'][Math.floor(r() * 4)]}.`;
+        const n = Math.floor(r() * 40);
+        for (let j = 0; j < n; j++) s += ALPH[Math.floor(r() * ALPH.length)];
+      } else if (mode < 0.5) {
+        // Mutate one character of a valid id.
+        const v = `m2.icloud.${L}`;
+        const k = Math.floor(r() * v.length);
+        s = v.slice(0, k) + cp(Math.floor(r() * 0x2ff)) + v.slice(k + 1);
+      } else {
+        s = '';
+        const n = Math.floor(r() * 60);
+        for (let j = 0; j < n; j++) s += cp(Math.floor(r() * 0xd7ff));
+      }
+      let a: string | null = null;
+      let b: string | null = null;
+      let c: GlobalIdParts | null = null;
+      expect(() => { a = legacyMessageIdFromV2(s, 'any'); b = legacyFolderFromV2(s); c = decodeGlobalId(s); }).not.toThrow();
+      if (a !== null) expect(ID_PATTERNS.anyMessage.test(a)).toBe(true);
+      if (b !== null) expect(packMailboxLocal(b)).not.toBeNull();
+      if (c !== null) expect(legacyFromV2(c)).not.toBeNull();
+    }
+  });
+});

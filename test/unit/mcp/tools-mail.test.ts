@@ -402,3 +402,203 @@ describe('mail_send', () => {
     expectNoCanary(h);
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// New-form (v2) ids on input and the account of the call. An id that names one account is never applied to another: an
+// iCloud folder id (`f2.icloud.…`) is honoured only when the call's account is iCloud (picked from `account`, the cursor,
+// or the first readable account, after validation); on any other account the literal string reaches the service exactly
+// as it did before ids existed. Message ids keep their account (`m2.gmail.…` becomes `mg1.…` and routes to Gmail only).
+import { b64urlEncode as v2Enc } from '../../../src/core/crypto';
+import { encodeCursor, encodeGmailMessageId, encodeM365MessageId } from '../../../src/core/ids';
+import { packMailboxLocal as v2Pack } from '../../../src/protocols/imap/local-id';
+import { LINKED_ENV } from '../../fakes/fake-linked';
+
+const v2FolderId = (name: string): string => `f2.icloud.${v2Enc(v2Pack(name)!)}`;
+const v2MsgId = (legacy: string): string => (legacy.startsWith('m1.') ? `m2.icloud.${v2Enc(legacy.slice(3))}`
+  : legacy.startsWith('mo1.') ? `m2.m365.${legacy.slice(4)}` : `m2.gmail.${v2Enc(legacy.slice(4))}`);
+const LINKED_MO = encodeM365MessageId('AAMkAGI2THVSAAA=');
+const LINKED_MG = encodeGmailMessageId('18c2f0a1b2c3d4e5');
+const ICLOUD_OFF = { CAP_MAIL_READ: 'false', CAP_MAIL_WRITE: 'false', CAP_MAIL_SEND: 'false' };
+const searchArgs = (h: ReturnType<typeof harness>, group: 'mail' | 'm365' | 'gmail') => h.fake.callsTo(group, 'search').map((c) => c.args);
+const noSearch = (h: ReturnType<typeof harness>, ...groups: ('mail' | 'm365' | 'gmail')[]) => {
+  for (const g of groups) expect(h.fake.callsTo(g, 'search'), g).toHaveLength(0);
+};
+
+describe('mail_search: an iCloud folder id is applied to the iCloud account only', () => {
+  const ARCHIVE = v2FolderId('Archive');
+  const INBOX = v2FolderId('INBOX');
+
+  it('account iCloud (explicit, by cursor, or first readable): the id is translated to the mailbox name', async () => {
+    const h = harness({ env: { ...LINKED_ENV } });
+    enveloped(await callTool(h, 'mail_search', { account: 'icloud', folder: ARCHIVE }));
+    enveloped(await callTool(h, 'mail_search', { folder: INBOX }));
+    const cursor = encodeCursor({ k: 'mail', q: '0123456789abcdef', f: 'Notes', uv: 7, u: 100 });
+    enveloped(await callTool(h, 'mail_search', { folder: ARCHIVE, cursor }));
+    expect(searchArgs(h, 'mail').map((a) => (a[0] as { folder: string }).folder)).toEqual(['Archive', 'INBOX', 'Archive']);
+    noSearch(h, 'm365', 'gmail');
+  });
+
+  it('account gmail or m365 (explicit): the literal string reaches that service, nothing reaches iCloud', async () => {
+    const h = harness({ env: { ...LINKED_ENV } });
+    for (const account of ['gmail', 'm365'] as const) {
+      for (const folder of [ARCHIVE, INBOX, v2FolderId('Clients/Acme')]) {
+        enveloped(await callTool(h, 'mail_search', { account, folder }));
+        expect(searchArgs(h, account).at(-1)).toEqual([{ folder, limit: 20, includeSnippets: true }]);
+      }
+    }
+    noSearch(h, 'mail');
+  });
+
+  it('account omitted and the first readable account is linked: the literal string reaches it (iCloud is off, then also Microsoft)', async () => {
+    const h = harness({ env: { ...LINKED_ENV, ...ICLOUD_OFF } });
+    expect(enveloped(await callTool(h, 'mail_search', { folder: ARCHIVE })).result.account).toBe('m365');
+    expect(searchArgs(h, 'm365')).toEqual([[{ folder: ARCHIVE, limit: 20, includeSnippets: true }]]);
+    const g = harness({ env: { ...LINKED_ENV, ...ICLOUD_OFF, CAP_M365_MAIL_READ: 'false' } });
+    expect(enveloped(await callTool(g, 'mail_search', { folder: INBOX })).result.account).toBe('gmail');
+    expect(searchArgs(g, 'gmail')).toEqual([[{ folder: INBOX, limit: 20, includeSnippets: true }]]);
+    noSearch(h, 'mail', 'gmail');
+    noSearch(g, 'mail', 'm365');
+  });
+
+  it('a linked cursor decides the account: the literal string goes to that service', async () => {
+    const h = harness({ env: { ...LINKED_ENV } });
+    const gmail = encodeCursor({ k: 'gmail', q: '0123456789abcdef', f: 'INBOX', t: '12345' });
+    const graph = encodeCursor({ k: 'graph', q: '0123456789abcdef', f: 'wk:inbox', t: 'tok' });
+    enveloped(await callTool(h, 'mail_search', { folder: ARCHIVE, cursor: gmail }));
+    enveloped(await callTool(h, 'mail_search', { folder: ARCHIVE, cursor: graph }));
+    expect((searchArgs(h, 'gmail')[0]![0] as { folder: string }).folder).toBe(ARCHIVE);
+    expect((searchArgs(h, 'm365')[0]![0] as { folder: string }).folder).toBe(ARCHIVE);
+    noSearch(h, 'mail');
+  });
+
+  it('the 200-character cap: an iCloud folder id over it is valid on the iCloud account and refused on a linked one as before; at or under it the literal goes on', async () => {
+    // The longest name whose id is still within the cap, and the shortest whose id is over it.
+    let n = 1;
+    while (v2FolderId('o'.repeat(n + 1)).length <= 200) n++;
+    const under = v2FolderId('o'.repeat(n));
+    const over = v2FolderId('o'.repeat(n + 1));
+    expect(under.length).toBeLessThanOrEqual(200);
+    expect(over.length).toBeGreaterThan(200);
+    const gmailCursor = encodeCursor({ k: 'gmail', q: '0123456789abcdef', f: 'INBOX', t: '12345' });
+    const mailCursor = encodeCursor({ k: 'mail', q: '0123456789abcdef', f: 'Notes', uv: 7, u: 100 });
+    const first = (env: Record<string, string>) => harness({ env: { ...LINKED_ENV, ...env } });
+    const linkedCases: [Record<string, string>, Record<string, unknown>, 'm365' | 'gmail'][] = [
+      [{}, { account: 'gmail' }, 'gmail'], [{}, { account: 'm365' }, 'm365'], [{}, { cursor: gmailCursor }, 'gmail'],
+      [ICLOUD_OFF, {}, 'm365'], [{ ...ICLOUD_OFF, CAP_M365_MAIL_READ: 'false' }, {}, 'gmail'],
+    ];
+    for (const [env, extra, group] of linkedCases) {
+      const h = first(env);
+      const label = `${group} ${JSON.stringify(extra).slice(0, 30)}`;
+      enveloped(await callTool(h, 'mail_search', { ...extra, folder: under }));
+      expect(searchArgs(h, group), label).toHaveLength(1);
+      expect((searchArgs(h, group)[0]![0] as { folder: string }).folder, label).toBe(under);
+      // Over the cap: today's refusal, before any service is reached, with the field and nothing of the value.
+      const e = errorOf(await callTool(h, 'mail_search', { ...extra, folder: over }));
+      expect(e, label).toMatchObject({ code: 'invalid_input', field: 'folder' });
+      expect(JSON.stringify(e), label).not.toContain(over);
+      expect(searchArgs(h, group), label).toHaveLength(1);
+      noSearch(h, 'mail');
+    }
+    // The same id on the iCloud account (explicit, by cursor, or first readable) is translated and accepted.
+    const icloudCases: Record<string, unknown>[] = [
+      { account: 'icloud' }, {}, { cursor: mailCursor },
+    ];
+    for (const extra of icloudCases) {
+      const h = first({});
+      enveloped(await callTool(h, 'mail_search', { ...extra, folder: over }));
+      expect((searchArgs(h, 'mail')[0]![0] as { folder: string }).folder).toBe('o'.repeat(n + 1));
+      noSearch(h, 'm365', 'gmail');
+    }
+    // A cursor of another account than the explicit one is still the invalid cursor it always was.
+    expect(errorOf(await callTool(first({}), 'mail_search', { account: 'gmail', cursor: mailCursor, folder: under }))).toMatchObject({ field: 'cursor' });
+  });
+
+  it('a long iCloud folder id whose decoded name today\'s folder schema refuses is refused on every account, like the long literal', async () => {
+    const bad = v2FolderId(`${'o'.repeat(150)}${String.fromCharCode(9)}`);
+    expect(bad.length).toBeGreaterThan(200);
+    const h = harness({ env: { ...LINKED_ENV } });
+    for (const extra of [{}, { account: 'icloud' }, { account: 'gmail' }]) {
+      expect(errorOf(await callTool(h, 'mail_search', { ...extra, folder: bad }))).toMatchObject({ code: 'invalid_input', field: 'folder' });
+    }
+    expect(h.fake.calls).toHaveLength(0);
+  });
+
+  it('what is not an iCloud folder id stays what it is: names, linked folder ids, refused names, and today\'s errors', async () => {
+    const h = harness({ env: { ...LINKED_ENV } });
+    const m365Folder = `f2.m365.${v2Enc('wk:inbox')}`;
+    const tab = v2FolderId(`a${String.fromCharCode(9)}b`);
+    for (const folder of ['Archive', 'inbox', m365Folder, tab]) {
+      enveloped(await callTool(h, 'mail_search', { folder }));
+      expect((searchArgs(h, 'mail').at(-1)![0] as { folder: string }).folder).toBe(folder);
+    }
+    for (const [a, field] of [[{ folder: '' }, 'folder'], [{ folder: 'x'.repeat(201) }, 'folder'], [{ folder: 5 }, 'folder'],
+      [{ folder: `${ARCHIVE}${String.fromCharCode(10)}` }, 'folder']] as const) {
+      expect(errorOf(await callTool(h, 'mail_search', a)), JSON.stringify(a)).toMatchObject({ code: 'invalid_input', field });
+    }
+    expect(searchArgs(h, 'mail')).toHaveLength(4);
+  });
+});
+
+describe('mail_update moveTo and the idempotency fingerprint and audit record with new-form ids', () => {
+  const key = { idempotencyKey: 'move-key-00001' };
+
+  it('moveTo is iCloud-only (the tool reaches only the iCloud service): the id is translated before the fingerprint and the audit', async () => {
+    const h = harness({ env: { ...LINKED_ENV } });
+    enveloped(await callTool(h, 'mail_update', { ids: [FAKE_IDS.message], moveTo: v2FolderId('Archive'), ...key }));
+    expect(args0(h, 'update')).toEqual([{ ids: [FAKE_IDS.message], moveTo: 'Archive' }]);
+    // The same key and the same request in the legacy spelling is the same request: it replays, nothing is moved twice.
+    enveloped(await callTool(h, 'mail_update', { ids: [FAKE_IDS.message], moveTo: 'Archive', ...key }));
+    enveloped(await callTool(h, 'mail_update', { ids: [v2MsgId(FAKE_IDS.message)], moveTo: v2FolderId('Archive'), ...key }));
+    expect(h.fake.callsTo('mail', 'update')).toHaveLength(1);
+    // A different destination under the same key is a different request.
+    expect(errorOf(await callTool(h, 'mail_update', { ids: [FAKE_IDS.message], moveTo: v2FolderId('Notes'), ...key }))).toMatchObject({ field: 'idempotencyKey' });
+    // The audit rows record the message ids only (never a folder), in the legacy form.
+    expect(h.state.audit.every((a) => a.targets.every((t) => !/^[mf]2\./.test(t)))).toBe(true);
+    expect(h.state.audit[0]!.targets).toEqual([FAKE_IDS.message]);
+  });
+
+  it('a draft with a new-form replyToId or forwardId and the same key as its legacy form is the same request', async () => {
+    const h = harness();
+    const base = { to: ['friend@example.org'], subject: 's', body: 'b', idempotencyKey: 'draft-key-00001' };
+    enveloped(await callTool(h, 'mail_draft', { ...base, replyToId: FAKE_IDS.message }));
+    enveloped(await callTool(h, 'mail_draft', { ...base, replyToId: v2MsgId(FAKE_IDS.message) }));
+    expect(h.fake.callsTo('mail', 'saveDraft')).toHaveLength(1);
+    expect(args0(h, 'saveDraft')[0]).toMatchObject({ replyToId: FAKE_IDS.message });
+    const f = { ...base, idempotencyKey: 'draft-key-00002' };
+    enveloped(await callTool(h, 'mail_draft', { ...f, forwardId: v2MsgId(FAKE_IDS.message) }));
+    enveloped(await callTool(h, 'mail_draft', { ...f, forwardId: v2MsgId(FAKE_IDS.message) }));
+    expect(h.fake.callsTo('mail', 'saveDraft')).toHaveLength(2);
+    expect(args0(h, 'saveDraft', 1)[0]).toMatchObject({ forwardId: FAKE_IDS.message });
+  });
+});
+
+describe('a new-form message id keeps its account', () => {
+  it('mail_get and mail_get_attachment: m2.gmail reaches the Gmail service only, m2.m365 the Microsoft one only, m2.icloud iCloud only', async () => {
+    const h = harness({ env: { ...LINKED_ENV } });
+    for (const [group, legacy] of [['gmail', LINKED_MG], ['m365', LINKED_MO], ['mail', FAKE_IDS.message]] as const) {
+      expect(enveloped(await callTool(h, 'mail_get', { id: v2MsgId(legacy) })).result.account).toBe(group === 'mail' ? 'icloud' : group);
+      await callTool(h, 'mail_get_attachment', { id: v2MsgId(legacy), index: 1 });
+      for (const g of ['mail', 'm365', 'gmail'] as const) {
+        const want = g === group ? 1 : 0;
+        expect(h.fake.callsTo(g, 'get').filter((c) => c.args[0] === legacy), `${group} get on ${g}`).toHaveLength(want);
+        expect(h.fake.callsTo(g, 'getAttachment').filter((c) => c.args[0] === legacy), `${group} getAttachment on ${g}`).toHaveLength(want);
+      }
+    }
+    // Every call that reached a service reached the one the id names, with the legacy id.
+    expect(h.fake.calls.map((c) => [c.group, c.method])).toHaveLength(6);
+  });
+
+  it('the iCloud-only fields (mail_update ids, replyToId, forwardId of mail_draft and mail_send) refuse m2.gmail and m2.m365: no service is reached', async () => {
+    const h = harness({ env: { ...LINKED_ENV } });
+    const to = ['friend@example.org'];
+    for (const legacy of [LINKED_MG, LINKED_MO]) {
+      const id = v2MsgId(legacy);
+      expect(errorOf(await callTool(h, 'mail_update', { ids: [id], markRead: true }))).toMatchObject({ code: 'invalid_input', field: 'ids.0' });
+      for (const tool of ['mail_draft', 'mail_send']) {
+        expect(errorOf(await callTool(h, tool, { to, subject: 's', body: 'b', replyToId: id }))).toMatchObject({ code: 'invalid_input', field: 'replyToId' });
+        expect(errorOf(await callTool(h, tool, { to, subject: 's', body: 'b', forwardId: id }))).toMatchObject({ code: 'invalid_input', field: 'forwardId' });
+      }
+    }
+    expect(h.fake.calls).toHaveLength(0);
+  });
+});

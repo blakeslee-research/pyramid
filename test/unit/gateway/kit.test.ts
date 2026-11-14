@@ -124,19 +124,27 @@ describe('kit: module hygiene', () => {
     expect(exportShapeProblems({ f: () => 1, n: 1, s: 'x', o: Object.freeze({ a: Object.freeze([1, 'b', null]) }) })).toEqual([]);
   });
 
-  it('dto-common does no work at module load either, and no live-path module imports the new modules yet', () => {
+  it('dto-common does no work at module load either, and the kit and dto-common have exactly the pinned importers', () => {
     expect(moduleScopeViolations('src/gateway/dto-common.ts', SRC_FILES.get('src/gateway/dto-common.ts')!)).toEqual([]);
     const importers: string[] = [];
     for (const [file, s] of SRC_FILES) {
       for (const r of importsOf(stripSource(s).noComments)) {
         if (!r.spec.startsWith('.')) continue;
         const t = resolveSpec(file, r.spec);
-        if (t === 'src/gateway/kit' || t === 'src/gateway/dto-common') importers.push(`${file} -> ${t}`);
+        if (t === 'src/gateway/kit' || t === 'src/gateway/dto-common') importers.push(`${file} -> ${t}${r.typeOnly ? ' (type)' : ''}`);
       }
     }
-    // Only dto-common itself (for isPlainJson), and later workstreams' new gateway and connector files.
-    expect(importers.filter((x) => !/^src\/(?:gateway\/(?:routes|hosts|registry|handles|inspect|checked-egress)|connectors\/)/.test(x)))
-      .toEqual(['src/gateway/dto-common.ts -> src/gateway/kit']);
+    // dto-common itself (for isPlainJson), the mail data model (shared schemas, the linked-status errors), every connector
+    // manifest (defineConnectorDecl) and the two IMAP connectors' code (defineConnector and the kit's helpers). Nothing else.
+    expect(importers.sort()).toEqual([
+      'src/categories/mail/dto.ts -> src/gateway/dto-common', 'src/categories/mail/dto.ts -> src/gateway/kit',
+      'src/connectors/caldav/manifest.ts -> src/gateway/kit', 'src/connectors/carddav/manifest.ts -> src/gateway/kit',
+      'src/connectors/gmail-mail/manifest.ts -> src/gateway/kit', 'src/connectors/graph-mail/manifest.ts -> src/gateway/kit',
+      'src/connectors/icloud-calendar/manifest.ts -> src/gateway/kit', 'src/connectors/icloud-contacts/manifest.ts -> src/gateway/kit',
+      'src/connectors/icloud-mail/index.ts -> src/gateway/kit', 'src/connectors/icloud-mail/manifest.ts -> src/gateway/kit',
+      'src/connectors/imap/index.ts -> src/gateway/kit', 'src/connectors/imap/manifest.ts -> src/gateway/kit',
+      'src/gateway/dto-common.ts -> src/gateway/kit',
+    ]);
   });
 });
 

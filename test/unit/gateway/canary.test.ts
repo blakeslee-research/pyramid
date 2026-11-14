@@ -536,3 +536,227 @@ describe('D4c-mail-1: the realm tamper observation at the factory (OBSERVE FIRST
     expectCleanLogs(lines);
   });
 });
+
+// =====================================================================================================================
+// The REAL iCloud mail connector (D4c-mail plan §4.3). The walks above run over the hostile fake connector's handles; this
+// one runs the production icloud-mail manifest's own create() (src/connectors/icloud-mail/index.ts) inside the REAL
+// runMailCall (src/gateway/call-context.ts): real handles over the real session scope, the real IMAP session and client
+// over the kit's scripted iCloud world, the real checked connector (checkedMailConnector, as runMailCall builds it). One
+// representative call per connector method, in a read call and a write call, then four walks:
+//  (a) from what the connector is given: the handles of each call, the session facades h.imap hands out over them inside
+//      a method, and the folder view a facade answers;
+//  (b) from the connector instance and from every argument list each method received;
+//  (c) from every value and every error as the category receives them: fresh copies sharing no object and no byte buffer
+//      with anything the connector holds; an error the core session raised arrives as the same object, frozen with its
+//      detail; a connector's own error is a new object;
+//  (d) after the calls ended, every retained handle, facade, checked method, instance method and context member refuses.
+// In (a) and (b): no core object (the dependencies, the environment, the state, the egress, the logger, the service
+// context and its signal, the call context and its policy, account, log and capability set, the checked connector, the
+// manifest, the category tables, the other call's handles, instance and facades) is reachable; no object of a class
+// (a client, a session, a Map or Set: a mutable shared table) is; the password and the environment's names never appear;
+// everything reachable from (a) and the arguments is frozen.
+import { requireBindingPolicy } from '../../../src/config/binding-policy';
+import { __setMailConnectorsForTest, runMailCall } from '../../../src/gateway/call-context';
+import type { CallContext, Checked, LocalId, MailCapability } from '../../../src/gateway/contract';
+import type { MailConnector } from '../../../src/categories/mail/dto';
+import { icloudMailConnector } from '../../../src/connectors/icloud-mail/index';
+import { icloudMail } from '../../../src/connectors/icloud-mail/manifest';
+import { CATEGORIES } from '../../../src/gateway/registry';
+import { BridgeError as CoreBridgeError } from '../../../src/core/errors';
+import { packMailboxLocal, packMessageLocal } from '../../../src/protocols/imap/local-id';
+import { TEST_PASSWORD } from '../../fakes/test-deps';
+import { ERROR_STACK_FUNCTIONS, observedRealIcloudMail, reach, realMailBed, type Reach } from './canary-connector';
+
+describe('the REAL iCloud mail connector over real handles, through the checked connector as runMailCall builds it: the reachability walk', () => {
+  afterEach(() => { __setMailConnectorsForTest(null); });
+
+  const box = (name: string): LocalId => packMailboxLocal(name) as LocalId;
+  const msg = (name: string, uv: number, uid: number): LocalId => packMessageLocal(name, uv, uid) as LocalId;
+  /** The scripted world's UIDVALIDITY of INBOX, Archive (ICLOUD_MAIL_SEED). */
+  const UV_INBOX = 1001;
+  const UV_ARCHIVE = 1006;
+  const composed = () => ({
+    mode: 'draft' as const, bytes: new TextEncoder().encode('From: owner@icloud.com\r\nTo: friend@example.org\r\nSubject: Walk\r\n\r\nBody\r\n'),
+    messageIdHeader: '<walk-1@icloud.com>', from: 'owner@icloud.com', envelopeRecipients: ['friend@example.org'],
+  });
+  async function caught(p: Promise<unknown>): Promise<unknown> {
+    try {
+      await p;
+    } catch (e) {
+      return e;
+    }
+    throw new Error('expected a rejection');
+  }
+  /** No object of `forbidden` in the walk, by identity (reports the index of each one found). */
+  const found = (w: Reach, forbidden: readonly object[]): number[] => forbidden.map((o, i) => (w.objects.has(o) ? i : -1)).filter((i) => i >= 0);
+
+  it('reaches no core object, class instance or secret from what the connector is given or holds; the category gets fresh copies and frozen core errors; everything refuses afterwards', async () => {
+    const bed = realMailBed();
+    const { manifest, record } = observedRealIcloudMail();
+    __setMailConnectorsForTest({ 'icloud-mail': manifest });
+    const policy = requireBindingPolicy(bed.deps, 'mail');
+    const received: unknown[] = [];
+    const errors: unknown[] = [];
+    const ctxs: CallContext<MailCapability>[] = [];
+    const conns: Checked<MailConnector>[] = [];
+
+    // A read call: every read method once (listing with counts, the three container refs, a search with snippets, the
+    // three fetch modes), and four errors: two the session raises (a missing mailbox, a changed UIDVALIDITY), two the
+    // connector raises itself (its not_found{mailbox} for a fetch from a missing mailbox, its internal for a malformed local).
+    await runMailCall(bed.deps, bed.sctx, { tool: 'mail_search', kind: 'read' }, async (ctx, conn) => {
+      ctxs.push(ctx);
+      conns.push(conn);
+      received.push(await conn.listContainers({ counts: true }));
+      received.push(await conn.resolveContainer({ role: 'drafts' }));
+      received.push(await conn.resolveContainer({ ref: 'Archive', field: 'folder' }));
+      received.push(await conn.resolveContainer({ local: box('INBOX') }));
+      received.push(await conn.search({ container: box('INBOX'), includeSnippets: true }, { limit: 3, position: null }));
+      received.push(await conn.fetchMessage(msg('INBOX', UV_INBOX, 6), { mode: 'get' }));
+      received.push(await conn.fetchMessage(msg('INBOX', UV_INBOX, 3), { mode: 'attachment' }));
+      received.push(await conn.fetchMessage(msg('INBOX', UV_INBOX, 4), { mode: 'original', field: 'replyToId' }));
+      errors.push(await caught(conn.search({ container: box('Gone'), includeSnippets: false }, { limit: 3, position: null })));
+      errors.push(await caught(conn.fetchMessage(msg('INBOX', 999, 1), { mode: 'get' })));
+      errors.push(await caught(conn.fetchMessage(msg('Gone', 77, 1), { mode: 'get' })));
+      errors.push(await caught(conn.resolveContainer({ local: '%%%' as LocalId })));
+    });
+    // A write call: update (flags, with a per-source destination in a null-prototype record), saveDraft, saveSentCopy,
+    // and a draft into a missing mailbox (an error the session raises inside a write method).
+    await runMailCall(bed.deps, bed.sctx, { tool: 'mail_update', kind: 'write', policy }, async (ctx, conn) => {
+      ctxs.push(ctx);
+      conns.push(conn);
+      const destinations = Object.create(null) as Record<string, { local: LocalId } | null>;
+      destinations[box('Archive')] = null;
+      received.push(await conn.update!([msg('INBOX', UV_INBOX, 1), msg('INBOX', UV_INBOX, 2), msg('Archive', UV_ARCHIVE, 1)], { markRead: true, flagged: true }, { destinations }));
+      received.push(await conn.saveDraft!(composed(), { container: { local: box('Drafts') } }));
+      received.push(await conn.saveSentCopy!(composed(), { container: { local: box('Sent Messages') } }));
+      errors.push(await caught(conn.saveDraft!(composed(), { container: { local: box('Gone') } })));
+    });
+
+    // What ran: two calls, one instance each, every method of the instance driven, every result received.
+    expect(record.handles).toHaveLength(2);
+    expect(record.instances).toHaveLength(2);
+    expect([...new Set(record.args.map((a) => a.method))].sort()).toEqual(['fetchMessage', 'listContainers', 'resolveContainer', 'saveDraft', 'saveSentCopy', 'search', 'update']);
+    expect(Object.keys(record.instances[0]!).sort()).toEqual(['fetchMessage', 'listContainers', 'resolveContainer', 'saveDraft', 'saveSentCopy', 'search', 'update']);
+    expect(received).toHaveLength(11);
+    expect(record.facades.map((f) => f.kind)).toContain('write');
+
+    // The core objects of the calls, and the shared tables and manifests.
+    const d = bed.deps;
+    const core: object[] = [
+      d, d.env, d.cfg, d.state, d.egress, d.log, bed.sctx, bed.sctx.signal, bed.sctx.log, bed.world, bed.clock, policy,
+      ...ctxs, ...ctxs.flatMap((c) => [c.policy, c.account, c.log, c.caps, c.ids]), ...conns,
+      manifest, icloudMailConnector, CATEGORIES, CATEGORIES.mail, CATEGORIES.mail.connectorMethods, CATEGORIES.mail.hooks,
+    ];
+    const ofCall = (i: number): unknown[] => [
+      record.handles[i], record.instances[i], ...record.facades.filter((f) => f.call === i).map((f) => f.facade),
+    ];
+    const secretsAbsent = (w: Reach, what: string): void => {
+      expect(w.strings.filter((s) => s.includes(TEST_PASSWORD)), what).toEqual([]);
+      for (const name of ['APPLE_APP_PASSWORD', 'OAUTH_KV', 'STATE', 'RL_MCP', 'egress', 'deps', 'env']) expect(w.strings, `${what}: ${name}`).not.toContain(name);
+    };
+
+    // (a) From what the connector is given, per call: no core object, not the other call's handles, instance or facades,
+    // no class instance, no secret, every object frozen (the connector's derived signal aside).
+    const given: Reach[] = [];
+    for (const i of [0, 1]) {
+      const w = reach([record.handles[i], ...record.facades.filter((f) => f.call === i).map((f) => f.facade),
+        ...record.facadeResults.filter((f) => f.call === i).map((f) => f.value)]);
+      given.push(w);
+      expect(found(w, core), `call ${i}: core objects`).toEqual([]);
+      expect(ofCall(1 - i).filter((o) => w.objects.has(o as object)), `call ${i}: the other call's objects`).toEqual([]);
+      expect(w.foreign, `call ${i}: class instances`).toEqual([]);
+      expect(w.unfrozen, `call ${i}: unfrozen`).toEqual([]);
+      secretsAbsent(w, `call ${i} handles`);
+    }
+
+    // (b) From the instance and from every argument list each method received.
+    const held: Reach[] = [];
+    for (const i of [0, 1]) {
+      const w = reach([record.instances[i], ...record.args.filter((a) => a.call === i).flatMap((a) => a.args)]);
+      held.push(w);
+      expect(found(w, core), `call ${i}: core objects`).toEqual([]);
+      expect(ofCall(1 - i).filter((o) => w.objects.has(o as object)), `call ${i}: the other call's objects`).toEqual([]);
+      expect(w.foreign, `call ${i}: class instances`).toEqual([]);
+      secretsAbsent(w, `call ${i} instance and arguments`);
+      // The arguments are frozen copies all the way down (byte arrays are copies and cannot be frozen); the only
+      // unfrozen objects are the instance's own method functions (the instance itself is frozen).
+      const args = reach(record.args.filter((a) => a.call === i).flatMap((a) => a.args));
+      expect(args.unfrozen, `call ${i}: unfrozen argument objects`).toEqual([]);
+      expect(Object.isFrozen(record.instances[i])).toBe(true);
+      expect(w.unfrozen.every((o) => typeof o === 'function' && Object.values(record.instances[i]!).includes(o))).toBe(true);
+    }
+    // A destination record keeps its null prototype in the copy the connector receives.
+    const updateArgs = record.args.find((a) => a.method === 'update')!.args as [unknown, unknown, { destinations: object }];
+    expect(Object.getPrototypeOf(updateArgs[2].destinations)).toBe(null);
+
+    // (c) What the category receives. Core-raised errors: the session's own objects, passed by identity, frozen with
+    // their detail. Everything else shares no object and no byte buffer with anything the connector holds or was given.
+    const thrownRaw = record.answers.filter((a) => a.threw).map((a) => a.value);
+    expect(errors.every((e) => e instanceof CoreBridgeError)).toBe(true);
+    const errs = errors as CoreBridgeError[];
+    expect(errs.map((e) => [e.code, e.detail.reason ?? null])).toEqual([
+      ['not_found', 'mailbox'], ['stale_id', null], ['not_found', 'mailbox'], ['internal', null], ['not_found', 'mailbox'],
+    ]);
+    const coreRaised = errs.filter((e) => thrownRaw.includes(e));
+    expect(coreRaised.map((e) => errs.indexOf(e))).toEqual([0, 1, 4]);
+    for (const e of coreRaised) {
+      expect(Object.isFrozen(e)).toBe(true);
+      expect(Object.isFrozen(e.detail)).toBe(true);
+      expect(() => { (e as { code: string }).code = 'internal'; }).toThrow(TypeError);
+    }
+    // The connector's own errors reach the category as new objects the core built.
+    for (const i of [2, 3]) {
+      expect(thrownRaw.includes(errs[i])).toBe(false);
+      expect(thrownRaw.some((r) => r instanceof CoreBridgeError && r.code === errs[i]!.code)).toBe(true);
+    }
+    const connectorSide = reach([...record.handles, ...record.instances, ...record.facades.map((f) => f.facade),
+      ...record.facadeResults.map((f) => f.value), ...record.args.flatMap((a) => a.args), ...record.answers.map((a) => a.value)]);
+    // The only functions two errors share are the realm's own `stack` accessor (both runtimes): the walk treats that
+    // getter and setter as intrinsic leaves, like the prototypes.
+    expect(ERROR_STACK_FUNCTIONS).toHaveLength(2);
+    const category = reach([...received, ...errs.filter((e) => !coreRaised.includes(e))]);
+    expect([...category.objects].filter((o) => connectorSide.objects.has(o))).toEqual([]);
+    expect([...category.buffers].filter((b) => connectorSide.buffers.has(b))).toEqual([]);
+    expect(category.buffers.size).toBeGreaterThan(0);   // the walk did reach the byte arrays (snippets, header blocks, bodies)
+    expect(category.foreign).toEqual([]);
+
+    // (d) After both calls ended, every retained reference refuses, and nothing reaches the server.
+    const commandsBefore = bed.world.commands().length;
+    const closed = async (what: string, p: () => unknown): Promise<void> => {
+      const e = await caught((async () => p())());
+      expect(e instanceof CoreBridgeError ? [e.code, e.detail.reason] : e, what).toEqual(['internal', 'session_closed']);
+    };
+    for (const [i, h] of record.handles.entries()) {
+      await closed(`call ${i} h.imap`, () => h.imap!('read', async () => 1));
+      await closed(`call ${i} h.cache.get`, () => h.cache.get('k'));
+      await closed(`call ${i} h.now`, () => h.now());
+      expect(h.signal.aborted, `call ${i} signal`).toBe(true);
+    }
+    for (const { call, facade } of record.facades) {
+      await closed(`call ${call} facade.folders`, () => (facade as { folders: () => Promise<unknown> }).folders());
+      await closed(`call ${call} facade.status`, () => (facade as { status: (m: string) => Promise<unknown> }).status('INBOX'));
+    }
+    for (const [i, c] of conns.entries()) await closed(`call ${i} checked listContainers`, () => c.listContainers());
+    for (const [i, inst] of record.instances.entries()) {
+      await closed(`call ${i} instance listContainers`, () => (inst as unknown as MailConnector).listContainers());
+      await closed(`call ${i} instance update`, () => (inst as unknown as MailConnector).update!([msg('INBOX', UV_INBOX, 1)], { flagged: true }));
+    }
+    for (const [i, ctx] of ctxs.entries()) await closed(`call ${i} ctx.quota`, () => ctx.quota('mail-updates', 1));
+    expect(bed.world.commands().length).toBe(commandsBefore);
+
+    // The walk has teeth: the same walk from a frozen object holding the dependencies finds them, the state (a class
+    // instance) and the password.
+    const planted = reach([Object.freeze({ leak: d })]);
+    expect(found(planted, core)).toEqual(expect.arrayContaining([0, 1, 3]));
+    expect(planted.foreign).toContain(d.state);
+    expect(planted.strings.some((s) => s.includes(TEST_PASSWORD))).toBe(true);
+
+    const visited = [...given, ...held].reduce((n, w) => n + w.objects.size, 0) + category.objects.size;
+    console.log(`REAL CONNECTOR WALK: visited ${visited} objects (handles and facades ${given.map((w) => w.objects.size).join('+')}, instance and arguments `
+      + `${held.map((w) => w.objects.size).join('+')}, category side ${category.objects.size}, connector side in all ${connectorSide.objects.size}); `
+      + `byte buffers ${category.buffers.size}; leaves ${[...new Set([...given, ...held, category].flatMap((w) => [...w.leaves]))].sort().join(',')}; `
+      + `declaration reachable from the handles: ${given.some((w) => w.objects.has(icloudMail))}; the call's budget counter reachable: `
+      + `${given.some((w, i) => w.objects.has(ctxs[i]!.budget.expansionIterations as unknown as object))}`);
+    expect(visited).toBeGreaterThan(100);
+  }, 60_000);
+});

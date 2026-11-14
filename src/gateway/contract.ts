@@ -121,7 +121,7 @@ export interface ImapSearchCriteria {
 export interface ImapSearchResult { readonly uids: readonly number[]; readonly more: boolean; readonly total: number }
 export interface ImapSummary {
   readonly uid: number; readonly flags: readonly string[] | null; readonly size: number | null;
-  /** ISO instant. */
+  /** The raw INTERNALDATE string as received (the connector converts it with internalDateToIso), or null. */
   readonly internalDate: string | null;
   /** FROM TO CC SUBJECT DATE MESSAGE-ID CONTENT-TYPE fields. */
   readonly header: Uint8Array | null;
@@ -602,8 +602,8 @@ export interface ParticipantSet {
 
 // =====================================================================================================================
 // D4c-mail-1 "realm" (plan §1.4, §2.4; GATEWAY-CONTRACTS C§2.1, C§2.2, C§3, C§9, C§15): the category module, the call
-// context, the full connector manifest, the conformance kit and the capability vocabulary, as TYPES. Nothing on the live
-// path uses them in this deploy; the mail category and its connectors build on them in D4c-mail-2. As above, this module
+// context, the full connector manifest, the conformance kit and the capability vocabulary, as TYPES. From D4c-mail-2 on,
+// the mail category, the call context and the IMAP connectors build on them, on the live path. As above, this module
 // imports nothing, so zod schemas are typed structurally (DtoSchema, like SettingsSchema) and the policy and compose
 // types are restated here and tied to their core definitions by test/unit/gateway/contract.test.ts. Amendments to C§2
 // and C§3 made here (to be folded into the contracts document as C§19):
@@ -618,6 +618,8 @@ export interface ParticipantSet {
 //      `output` must parse to the method's result type; `QuotaActionSpec.name` is one of the seven state-layer actions.
 //  B5. The category's tool list is empty until P6 (`tools: readonly []`).
 //  B6. `ConformanceTarget.connector(h)` creates the connector under test over handles from `handles()`.
+//  E1 to E11. The D4c-mail-2 build amended these types further: see C§20 of the contracts document (E1 to E10, the mail
+//      data model and method table, C§20.2; E11, the conformance suite, C§20.6).
 
 // ---------------------------------------------------------------------------------------------------------------------
 // C§9 The capability vocabulary (closed per category)
@@ -676,7 +678,8 @@ export type ConnectorMethodTable<Conn, Cap extends string> = {
 export type Checked<Conn> = Readonly<Conn>;
 
 export interface ContainerSpec {
-  /** The connector method that lists them (it takes `{fresh?: boolean}`; the core passes `fresh: true` for a write). */
+  /** The connector method that lists them (it takes `{fresh?: boolean}`; today's tools never pass `fresh: true`, as a
+   *  fresh listing would add a LIST the recorded behaviour does not have). */
   readonly list: string;
   /** Accepted in place of an id ('inbox', …). */
   readonly roleKeywords: readonly string[];
@@ -728,7 +731,10 @@ export interface CategoryModule<C extends string, Conn, Cap extends string> {
   readonly hooks: CategoryHooks<Cap>;
   /** One sentence for SERVER_INSTRUCTIONS. */
   readonly instructions: string;
-  readonly conformance: ConformanceSuite<Conn>;
+  // Amendment E11 (C§20.6): no `conformance` member. A category's conformance suite (C§15, ConformanceSuite<Conn>) is
+  // test material: the category owns its cases (src/categories/<id>/conformance.ts), but nothing reachable from the
+  // Worker's entry module imports them, and the test kit joins each category of CATEGORIES to its suite
+  // (test/kit/suites.ts).
 }
 /** The connector interface of a category module type. */
 export type ConnectorOfModule<M> = M extends CategoryModule<string, infer Conn, string> ? Conn : never;

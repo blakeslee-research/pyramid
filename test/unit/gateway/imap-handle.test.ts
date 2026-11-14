@@ -1,8 +1,8 @@
 // The typed IMAP session handle (GATEWAY-P4b plan §4(c); SEC-84, SEC-100). What a callback of withImapSession receives:
 // a frozen session object whose `imap` is a frozen handle of closures over the client. The handle never exposes the
-// client, login, logout, close, LIST or a raw command; a read handle has no write method at all; every method the mail
-// service uses is on it; move returns plain [source, destination] pairs; and once the callback has returned every
-// method throws internal{session_closed}.
+// client, login, logout, close, LIST or a raw command; a read handle has no write method at all; every method the IMAP
+// connector uses is on it (and the mail service uses none); move returns plain [source, destination] pairs; and once the
+// callback has returned every method throws internal{session_closed}.
 import { describe, expect, it } from 'vitest';
 import { BridgeError } from '../../../src/core/errors';
 import type { ImapReadSession, ImapWriteSession } from '../../../src/gateway/contract';
@@ -14,6 +14,7 @@ import { ScriptedTransport } from '../../fakes/scripted-transport';
 import { ICLOUD_LIST } from '../../fixtures/mail/imap/icloud';
 import { caught, harness, imapLogin, list, logout, move, MOVE_CAPS, open, PW, search, UV } from '../mail/helpers';
 import { harness as connectorHarness } from './canary-connector';
+import { importsOf, matchingBracket, resolveSpec, stripSource } from '../../security/scan-lib';
 
 // D4c-mail-1 (plan §2.2): the four folder helpers are on the typed handle too (the session's own closures).
 const FOLDER_HELPERS = ['folders', 'forgetFolders', 'resolveFolder', 'roleFolder'];
@@ -90,15 +91,38 @@ describe('shape', () => {
   });
 });
 
-describe('every method the mail service uses is on the handle', () => {
-  it('src/mail/service.ts reaches IMAP only through `s.imap.<method>`, and each method exists', async () => {
-    const src = Object.values(import.meta.glob('/src/mail/service.ts', { query: '?raw', import: 'default', eager: true }))[0]! as string;
-    const used = [...new Set([...src.matchAll(/\bs\.imap\.(\w+)/g)].map((m) => m[1]!))].sort();
-    expect(used).toEqual(['append', 'examine', 'fetchBody', 'fetchSize', 'fetchSummaries', 'hasCapability', 'move', 'search', 'select', 'status', 'storeFlags', 'usable']);
-    expect(src).not.toMatch(/\.client\b/);
-    expect(src).not.toMatch(/\bImapClient\b/);
+/** What the IMAP connector uses of the facade; `satisfies` makes `tsc --noEmit` refuse a name the facade's type lacks. */
+const CONNECTOR_USES = [
+  'append', 'examine', 'fetchBody', 'fetchSize', 'fetchSummaries', 'folders', 'forgetFolders', 'hasCapability', 'move', 'resolveFolder', 'roleFolder',
+  'search', 'select', 'status', 'storeFlags', 'usable',
+] as const satisfies readonly (keyof ImapWriteSession)[];
+
+describe('every method the IMAP connector uses is on the handle', () => {
+  it('src/connectors/imap/index.ts reaches IMAP only through `s.<member>` inside its `imap(kind, async (s) => …)` callbacks, each member exists; src/mail/service.ts has no IMAP or SMTP use at all', async () => {
+    const connectorSrc = Object.values(import.meta.glob('/src/connectors/imap/index.ts', { query: '?raw', import: 'default', eager: true }))[0]! as string;
+    const serviceSrc = Object.values(import.meta.glob('/src/mail/service.ts', { query: '?raw', import: 'default', eager: true }))[0]! as string;
+    const { code, noComments } = stripSource(connectorSrc);
+    // Each callback: `imap('read' | 'write', async (s) => { … })`, its body found by bracket matching on the lexed code.
+    const opens = [...noComments.matchAll(/\bimap\('(?:read|write)', async \(s\) => \{/g)].map((m) => (m.index ?? 0) + m[0].length - 1);
+    expect(opens.length).toBeGreaterThanOrEqual(7);
+    expect(opens.some((at) => /'write'/.test(noComments.slice(at - 30, at)))).toBe(true);
+    const used = new Set<string>();
+    for (const open of opens) {
+      const close = matchingBracket(code, open);
+      expect(close, `callback at ${open}`).toBeGreaterThan(open);
+      for (const m of code.slice(open, close).matchAll(/(?<![\w$.])s\s*\.\s*(\w+)/g)) used.add(m[1]!);
+    }
+    expect([...used].sort()).toEqual([...CONNECTOR_USES]);
+    expect(code).not.toMatch(/\.\s*client\b/);
+    expect(code).not.toMatch(/(?<![\w$])(?:ImapClient|SmtpClient)(?![\w$])/);
     const { s } = await capture('write');
-    for (const m of used) expect(m in s.imap, m).toBe(true);
+    for (const m of CONNECTOR_USES) expect(m in s.imap, m).toBe(true);
+    // The service: no handle member, session opener, SMTP submission, client, or import of a session, send or client module.
+    const service = stripSource(serviceSrc);
+    expect(service.code).not.toMatch(/(?<![\w$.])s\s*\.\s*imap\b|\.\s*imap\s*\./);
+    expect(service.code).not.toMatch(/(?<![\w$])(?:withImapSession|withSmtpSession|imapSessionScope|createConnectorHandles|submitSmtp)(?![\w$])/);
+    expect(service.code).not.toMatch(/\.\s*client\b|(?<![\w$])(?:ImapClient|SmtpClient)(?![\w$])/);
+    expect(importsOf(service.noComments).map((r) => resolveSpec('src/mail/service.ts', r.spec)).filter((t) => /^src\/(?:mail\/session|gateway\/sessions\/|gateway\/send$|gateway\/handles$|gateway\/session-scope$|protocols\/(?:imap|smtp)\/client$)/.test(t))).toEqual([]);
   });
 });
 

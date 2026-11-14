@@ -17,17 +17,17 @@ export type { UntrustedText } from '../core/content';
 /**
  * Types a category module (C§2.1) and returns it frozen: the module and every plain object, array and function in it,
  * all the way down, EXCEPT the schemas it holds (any object with a `safeParse` function is left as it is: a schema caches
- * state on itself) and the `conformance` suite (test material, built into a mutable world by the test kit). Own data
+ * state on itself). A module carries no conformance suite (amendment E11, C§20.6), so no member is exempt. Own data
  * properties only are followed, so no getter of the module runs. Never throws (the registry test validates the rest).
  */
 export function defineCategory<C extends string, Conn, Cap extends string>(m: CategoryModule<C, Conn, Cap>): CategoryModule<C, Conn, Cap> {
-  freezeTree(m, 0, true);
+  freezeTree(m, 0);
   return m;
 }
 
 const MAX_FREEZE_DEPTH = 32;
 
-function freezeTree(v: unknown, depth: number, isModule: boolean): void {
+function freezeTree(v: unknown, depth: number): void {
   if ((typeof v !== 'object' && typeof v !== 'function') || v === null || depth > MAX_FREEZE_DEPTH) return;
   // A typed array cannot be frozen (TypeError); a module never holds one, but this must not throw.
   if (isView(v) || isSchema(v)) return;
@@ -36,10 +36,9 @@ function freezeTree(v: unknown, depth: number, isModule: boolean): void {
   const names = ownNames(v);
   for (let i = 0; i < names.length; i++) {
     const k = names[i] as string;
-    if (isModule && k === 'conformance') continue;
     if (isArray(v) && k === 'length') continue;
     const d = ownDescriptor(v, k);
-    if (d !== undefined && hasOwn(d, 'value')) freezeTree(d.value, depth + 1, false);
+    if (d !== undefined && hasOwn(d, 'value')) freezeTree(d.value, depth + 1);
   }
 }
 

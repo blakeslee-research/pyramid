@@ -1,7 +1,8 @@
-// The static connector registry (GATEWAY-CONTRACTS C§2.4; GATEWAY-P4c plan §7 W3). In D4c-0 it holds DECLARATIONS only
-// (C§3 minus `capabilities`/`create`): the categories, the full `CONNECTORS` map and its types arrive with the first
-// category deploy (D4c-mail). On the live path only the observe-mode decorator (`gateway/checked-egress.ts`) reads it;
-// the handles read it from the category deploys on.
+// The static connector registry (GATEWAY-CONTRACTS C§2.4; GATEWAY-P4c plan §7 W3): every connector's DECLARATION (C§3
+// minus `capabilities`/`create`), and, below, the categories and the full `CONNECTORS` map (from D4c-mail-2: the mail
+// module, and the `icloud-mail` and `imap` connectors). On the live path the observe-mode decorator
+// (`gateway/checked-egress.ts`) reads the declarations, and the call context (`gateway/call-context.ts`) reads the
+// categories and the full manifests.
 //
 // Every manifest is imported statically: no dynamic import, and no work at module load beyond building the two frozen
 // maps below. The order is fixed (the C§2.4 order, without the two calendar REST connectors, which have no manifest
@@ -37,3 +38,51 @@ export const CONNECTOR_BASES: Readonly<Partial<Record<ConnectorDeclId, Connector
   'icloud-calendar': 'caldav',
   'icloud-contacts': 'carddav',
 });
+
+// =====================================================================================================================
+// The category registry and the full connector map (C§2.4 `CATEGORIES`, `CONNECTORS`; D4c-mail plan §1.4).
+//
+// CATEGORIES holds the category modules: the mail module only (calendar and contacts arrive with their own deploys).
+// CONNECTORS holds each connector's FULL manifest (contract amendment B1: what the kit's defineConnector returns, the
+// declaration kept by identity beside `capabilities` and `create`), keyed by connector id and typed per id: an entry must
+// be built over that id's own declaration (its type is the declaration's literal type) and implement its category's
+// connector interface. It holds the `icloud-mail` and `imap` entries (their code: src/connectors/{icloud-mail,imap}/index.ts);
+// the linked connectors' entries arrive with their code. Until an id has an entry the call context refuses a call for it
+// (internal, fail closed). test/unit/gateway/registry.test.ts checks that every entry's declaration
+// is CONNECTOR_DECLS[id] and that the module in CATEGORIES is the very mail module object.
+//
+// Loading the mail module here puts the mail data model's schemas (src/categories/mail/dto.ts) on the live load path
+// (this module is imported by the observe decorator): building them is CPU only: no I/O, no clock, no random value.
+import type { AnyConnectorManifest, CapabilityFor, CategoryName, ConnectorManifest } from './contract';
+import type { MailConnector } from '../categories/mail/dto';
+import { mailModule } from '../categories/mail/module';
+import { hasOwnProperty } from '../core/intrinsics';
+import { icloudMailConnector } from '../connectors/icloud-mail/index';
+import { imapConnector } from '../connectors/imap/index';
+
+/** Category id → its module (deep-frozen by defineCategory, except its schemas; a module carries no conformance suite,
+ *  amendment E11, C§20.6). */
+export const CATEGORIES = Object.freeze({ mail: mailModule } as const);
+
+/** The connector interface of a category: mail's in this deploy. Calendar and contacts have none until their modules
+ *  exist, so no entry of theirs can be typed (and so added) before then. */
+export type ConnectorInterfaceOf<C extends CategoryName> = C extends 'mail' ? MailConnector : never;
+/** What CONNECTORS[K] holds: defineConnector's result over K's own declaration, implementing its category's interface. */
+export type ConnectorEntry<K extends ConnectorDeclId> = ConnectorManifest<
+  (typeof CONNECTOR_DECLS)[K]['category'], ConnectorInterfaceOf<(typeof CONNECTOR_DECLS)[K]['category']>,
+  CapabilityFor<(typeof CONNECTOR_DECLS)[K]['category']>, unknown, (typeof CONNECTOR_DECLS)[K]
+>;
+export type ConnectorTable = { readonly [K in ConnectorDeclId]?: ConnectorEntry<K> };
+
+/** Connector id → its full manifest, frozen. */
+export const CONNECTORS: ConnectorTable = Object.freeze({
+  'icloud-mail': icloudMailConnector,
+  imap: imapConnector,
+} satisfies ConnectorTable);
+
+/** The full manifest of connector `id`, or undefined: an id with no code yet, an unknown id, or a key that is not an own
+ *  entry (`constructor`, `__proto__`, `toString`, … never resolve to an inherited value). */
+export function connectorManifest(id: string): AnyConnectorManifest | undefined {
+  if (typeof id !== 'string' || !hasOwnProperty(CONNECTORS, id)) return undefined;
+  return (CONNECTORS as Readonly<Record<string, AnyConnectorManifest>>)[id];
+}

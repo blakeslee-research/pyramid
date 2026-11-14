@@ -21,9 +21,12 @@ const ALL_CONNECTOR_FILES: ReadonlyMap<string, string> = new Map(
   Object.entries(import.meta.glob('/src/connectors/**/*', { query: '?raw', import: 'default', eager: true, exhaustive: true } as never) as Record<string, string>)
     .map(([k, v]) => [k.replace(/^\//, ''), v]),
 );
-const MANIFEST_FILES: ReadonlyMap<string, string> = new Map([...SRC_FILES].filter(([f]) => f.startsWith('src/connectors/')));
 const DECLS: readonly (readonly [string, ConnectorManifestDecl])[] = Object.entries(CONNECTOR_DECLS);
 const IDS = DECLS.map(([id]) => id);
+/** The connector code beside the manifests: exactly the two IMAP connectors' `index.ts` (each held to C0 to C13 elsewhere). */
+const CONNECTOR_CODE_FILES: readonly string[] = ['src/connectors/icloud-mail/index.ts', 'src/connectors/imap/index.ts'];
+/** The manifests: exactly one `manifest.ts` per registered connector. */
+const MANIFEST_FILES: ReadonlyMap<string, string> = new Map([...SRC_FILES].filter(([f]) => IDS.some((id) => f === `src/connectors/${id}/manifest.ts`)));
 const EXPORT_NAMES: Readonly<Record<string, string>> = {
   'icloud-mail': 'icloudMail', imap: 'imap', 'graph-mail': 'graphMail', 'gmail-mail': 'gmailMail',
   'icloud-calendar': 'icloudCalendar', caldav: 'caldav', 'icloud-contacts': 'icloudContacts', carddav: 'carddav',
@@ -32,9 +35,12 @@ const EXPORT_NAMES: Readonly<Record<string, string>> = {
 const routesOf = (d: ConnectorManifestDecl): readonly RouteSpec[] => (d.egress.http ?? []).flatMap((e) => e.routes);
 
 describe('the manifest files pass the connector rules as they stand', () => {
-  it('src/connectors/ holds exactly one manifest.ts per registered connector, and nothing else', () => {
-    expect([...ALL_CONNECTOR_FILES.keys()].sort()).toEqual(IDS.map((id) => `src/connectors/${id}/manifest.ts`).sort());
-    expect([...MANIFEST_FILES.keys()].sort()).toEqual([...ALL_CONNECTOR_FILES.keys()].sort());
+  it('src/connectors/ holds exactly one manifest.ts per registered connector, the two IMAP connectors\' index.ts, and nothing else', () => {
+    expect(IDS).toHaveLength(8);
+    expect([...ALL_CONNECTOR_FILES.keys()].sort()).toEqual([...IDS.map((id) => `src/connectors/${id}/manifest.ts`), ...CONNECTOR_CODE_FILES].sort());
+    expect([...MANIFEST_FILES.keys()].sort()).toEqual(IDS.map((id) => `src/connectors/${id}/manifest.ts`).sort());
+    // Every file there is a .ts file the source scan reads (so every source rule covers it).
+    expect([...SRC_FILES.keys()].filter((f) => f.startsWith('src/connectors/')).sort()).toEqual([...ALL_CONNECTOR_FILES.keys()].sort());
     expect(connectorFilePathProblems(ALL_CONNECTOR_FILES.keys())).toEqual([]);
   });
 

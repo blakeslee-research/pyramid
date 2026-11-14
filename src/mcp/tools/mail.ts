@@ -7,7 +7,9 @@ import { BridgeError } from '../../core/errors';
 import { cursorKindOf, messageAccount, type MailAccount } from '../../core/ids';
 import type { ComposeRequest, MailRemoval, MailUpdateResult, ReadMailService, SendResult } from '../../core/services';
 import {
-  Compose, ComposeSend, MailGetAttachmentInput, MailGetInput, MailListFoldersInput, MailSearchInput, MailUpdateInput, normEmail,
+  Compose, ComposeListing, ComposeSend, ComposeSendListing, MailGetAttachmentInput, MailGetAttachmentInputListing, MailGetInput,
+  MailGetInputListing, MailListFoldersInput, MailSearchInput, MailSearchInputListing, MailUpdateInput, MailUpdateInputListing, normEmail,
+  searchFolderOn,
 } from '../schemas';
 import { familyAvailable, READ_ONLY, registerBridgeTool, requireService, writeHints, type ToolDeps } from '../server';
 
@@ -139,17 +141,20 @@ export function registerMailTools(server: McpServer, t: ToolDeps): void {
       name: 'mail_search', title: 'Search mail',
       description: 'Search one folder of one account, newest first. Returns sender, recipients, subject, date, flags and a short snippet; use mail_get for the full text. Page with nextCursor (the cursor keeps its account). '
         + `${accounts} Gmail folders are labels plus "All Mail".`,
-      family: families, annotations: READ_ONLY, input: MailSearchInput, write: false,
+      family: families, annotations: READ_ONLY, input: MailSearchInput, listing: MailSearchInputListing, write: false,
       run: async (i) => {
         const { account: explicit, ...query } = i;
         const account = pickAccount(t, explicit, i.cursor);
-        return { account, ...(await readService(t, account).search(defined({ ...query }))) };
+        // An iCloud folder id (`f2.icloud.…`, kept as given by the schema) names a mailbox of the iCloud account only: it is
+        // translated here, once the account is known; on any other account the literal string goes on as it always did.
+        const folder = searchFolderOn(query.folder, account);
+        return { account, ...(await readService(t, account).search(defined({ ...query, folder }))) };
       },
     });
     registerBridgeTool(server, t, {
       name: 'mail_get', title: 'Read an email',
       description: 'Read one email (of any account: the id decides) as plain text (HTML converted) without marking it read. Lists attachments. Very large emails are returned truncated.',
-      family: families, annotations: READ_ONLY, input: MailGetInput, write: false,
+      family: families, annotations: READ_ONLY, input: MailGetInput, listing: MailGetInputListing, write: false,
       run: async (i) => {
         const account = accountOfId(i.id);
         return { account, ...(await readService(t, account).get(i.id, { maxChars: i.maxChars })) };
@@ -158,7 +163,7 @@ export function registerMailTools(server: McpServer, t: ToolDeps): void {
     registerBridgeTool(server, t, {
       name: 'mail_get_attachment', title: 'Read an email attachment',
       description: 'Read a text-like attachment (plain text, HTML, calendar, CSV, JSON, attached email) of an email of any account as text. Binary attachments and attachments of emails over 4 MB are not supported.',
-      family: families, annotations: READ_ONLY, input: MailGetAttachmentInput, write: false,
+      family: families, annotations: READ_ONLY, input: MailGetAttachmentInput, listing: MailGetAttachmentInputListing, write: false,
       run: async (i) => {
         const account = accountOfId(i.id);
         return { account, ...(await readService(t, account).getAttachment(i.id, i.index, { maxChars: i.maxChars })) };
@@ -181,7 +186,7 @@ export function registerMailTools(server: McpServer, t: ToolDeps): void {
         + 'moveTo naming Trash) or on updates applies only if the owner has set one: past it the whole call is refused '
         + '(daily_cap_reached; reason daily_trash_cap for the Trash limit) and nothing is moved. account_info shows today\'s usage '
         + '(mailTrash, mailUpdates) and any limits (mailTrashPerDay, mailUpdatesPerDay; null = no limit).',
-      family: 'mail.write', annotations: writeHints({ destructive: false, idempotent: true }), input: MailUpdateInput, write: true,
+      family: 'mail.write', annotations: writeHints({ destructive: false, idempotent: true }), input: MailUpdateInput, listing: MailUpdateInputListing, write: true,
       run: async (i) => {
         const r = await requireService(t, 'mail').update(defined({
           ids: i.ids, markRead: i.markRead, flagged: i.flagged, moveTo: i.moveTo, trash: i.trash, remove: i.remove,
@@ -192,7 +197,7 @@ export function registerMailTools(server: McpServer, t: ToolDeps): void {
     registerBridgeTool(server, t, {
       name: 'mail_draft', title: 'Save an email draft',
       description: 'Save a draft in the iCloud Drafts folder for the owner to review and send from Apple Mail. Can reply to or forward an existing iCloud email (work accounts are read-only).',
-      family: 'mail.write', annotations: writeHints({ destructive: false }), input: Compose, write: true,
+      family: 'mail.write', annotations: writeHints({ destructive: false }), input: Compose, listing: ComposeListing, write: true,
       run: (i) => requireService(t, 'mail').saveDraft(composeRequest(i)),
     });
   }
@@ -201,7 +206,7 @@ export function registerMailTools(server: McpServer, t: ToolDeps): void {
     registerBridgeTool(server, t, {
       name: 'mail_send', title: 'Send an email (or draft if not allowlisted)',
       description: 'Send an email from the owner\'s iCloud address (work accounts are read-only). If any recipient is not on the owner\'s allowlist, or the owner has set a daily send limit and today\'s is reached, the email is saved as a draft instead and the result says so.',
-      family: 'mail.send', annotations: writeHints({ destructive: true, openWorld: true }), input: ComposeSend, write: true,
+      family: 'mail.send', annotations: writeHints({ destructive: true, openWorld: true }), input: ComposeSend, listing: ComposeSendListing, write: true,
       run: async (i) => {
         const r = explainSend(await requireService(t, 'mail').send(composeRequest(i)));
         t.deps.log.info('gate', { cid: t.scope.correlationId, tool: 'mail_send', decision: r.gate.decision, ...(r.gate.decision === 'draft' ? { reason: r.gate.reason } : {}) });

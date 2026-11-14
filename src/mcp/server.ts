@@ -51,7 +51,11 @@ export interface BridgeToolSpec<S extends z.ZodType> {
    *  every mail account; each call re-checks the family of the account it reaches). */
   family: Family | readonly Family[] | 'always';
   annotations: BridgeAnnotations;
+  /** The VALIDATING schema: every call's arguments are parsed with it (parseToolInput), and `run` gets its output. */
   input: S;
+  /** The schema tools/list PUBLISHES, when it differs from `input` (the v1-only twin of a schema that also accepts v2 ids,
+   *  src/mcp/schemas.ts); absent: `input` is published. It only describes the input to clients: it validates nothing. */
+  listing?: z.ZodType;
   /** Write tools run inside withIdempotency (when a key is given) and are audited. */
   write: boolean;
   run: (input: z.output<S>, t: ToolDeps) => Promise<unknown>;
@@ -149,7 +153,7 @@ export function registerBridgeTool<S extends z.ZodType>(server: McpServer, t: To
   server.registerTool(spec.name, {
     title: spec.title,
     description: spec.description,
-    inputSchema: forListing(spec.input),
+    inputSchema: forListing(spec.listing ?? spec.input),
     annotations: { ...spec.annotations },
   }, handler);
 }

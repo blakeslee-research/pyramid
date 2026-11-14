@@ -17,6 +17,15 @@ import {
 } from '../../../src/gateway/handles';
 import type { CallStateView, InspectorRegistry } from '../../../src/gateway/inspect';
 import { bindSettings, compileManifest } from '../../../src/gateway/routes';
+// For the real iCloud mail connector's walk (the section at the end of this file).
+import type { AnyConnectorManifest } from '../../../src/gateway/contract';
+import { defineConnector } from '../../../src/gateway/kit';
+import { ICLOUD_MAIL_SEED } from '../../../src/categories/mail/conformance';
+import { icloudMailConnector } from '../../../src/connectors/icloud-mail/index';
+import { icloudMail } from '../../../src/connectors/icloud-mail/manifest';
+import { FakeClock, FakeState } from '../../fakes/fake-state';
+import { createTestDeps, type TestDeps } from '../../fakes/test-deps';
+import { ScriptedImapServer } from '../../kit/scripted-imap-server';
 
 /** Must never be reachable from, or logged by, anything a connector is handed. */
 export const CANARY_SECRET = 'zqCANARY-secret-7Hk2-never-reachable';
@@ -513,3 +522,149 @@ export const CANARY_IMAP_ATTEMPTS: readonly CanaryImapAttempt[] = [
   { name: 'resolveFolder input as an object', kind: 'read', run: (s) => call(s, 'resolveFolder', convertible(), 'folder') },
   { name: 'resolveFolder field as an object', kind: 'read', run: (s) => call(s, 'resolveFolder', 'Drafts', convertible()) },
 ];
+
+// =====================================================================================================================
+// The REAL iCloud mail connector (D4c-mail plan §4.3), for the reachability walk in canary.test.ts: the production
+// manifest's own `create` and `capabilities` (src/connectors/icloud-mail/index.ts over the real icloud-mail declaration),
+// run by the REAL runMailCall (real handles, real session scope, real IMAP session and client over the kit's scripted
+// iCloud world, the real checked connector). Between the checked connector and the real instance sits only an observer,
+// as in the conformance kit: it records the handles create() received, the instance it returned, every argument list a
+// method received and every answer it gave (as the connector gave it), and, inside each method (so a write-declared
+// method holds the write gate as production does), the session facade h.imap hands out over those handles and the
+// folder view that facade answers. It passes every call and outcome through unchanged.
+
+/** What the observer recorded over one or more calls. */
+export interface RealMailRecord {
+  /** Every handles object create() received, in order (one per call: the walk has no read retry). */
+  readonly handles: ConnectorHandles<unknown>[];
+  /** Every instance the real create() returned, in order. */
+  readonly instances: object[];
+  /** Per method call: the call index (into `handles`), the method and the arguments exactly as the instance received them. */
+  readonly args: { readonly call: number; readonly method: string; readonly args: readonly unknown[] }[];
+  /** Per method call: what the instance answered, before the checked connector parsed or sanitized it. */
+  readonly answers: { readonly call: number; readonly method: string; readonly threw: boolean; readonly value: unknown }[];
+  /** Session facades h.imap handed out over the recorded handles (inside a method), with the call index. */
+  readonly facades: { readonly call: number; readonly kind: ImapSessionKind; readonly facade: object }[];
+  /** What those facades answered to folders() (the folder view the connector reads), with the call index. */
+  readonly facadeResults: { readonly call: number; readonly value: unknown }[];
+}
+
+const REAL_WRITE_METHODS: ReadonlySet<string> = new Set(['update', 'saveDraft', 'saveSentCopy']);
+
+/** The real icloud-mail manifest's code behind the observer, as a manifest over the very icloud-mail declaration. */
+export function observedRealIcloudMail(): { readonly manifest: AnyConnectorManifest; readonly record: RealMailRecord } {
+  const record: RealMailRecord = { handles: [], instances: [], args: [], answers: [], facades: [], facadeResults: [] };
+  const manifest = defineConnector(icloudMail, {
+    capabilities: (h) => icloudMailConnector.capabilities(h),
+    create: (h) => {
+      const call = record.handles.length;
+      record.handles.push(h);
+      const instance = icloudMailConnector.create(h) as unknown as Record<string, unknown>;
+      record.instances.push(instance);
+      const out: Record<string, unknown> = {};
+      for (const name of Object.keys(instance)) {
+        const fn = instance[name];
+        if (typeof fn !== 'function') continue;
+        out[name] = async (...args: unknown[]): Promise<unknown> => {
+          record.args.push({ call, method: name, args });
+          const kind: ImapSessionKind = REAL_WRITE_METHODS.has(name) ? 'write' : 'read';
+          await (h.imap as (k: ImapSessionKind, f: (s: ImapReadSession) => Promise<void>) => Promise<void>)(kind, async (s) => {
+            record.facades.push({ call, kind, facade: s });
+            record.facadeResults.push({ call, value: await s.folders() });
+          });
+          let value: unknown;
+          try {
+            value = await (fn as (...a: unknown[]) => Promise<unknown>).apply(instance, args);
+          } catch (e) {
+            record.answers.push({ call, method: name, threw: true, value: e });
+            throw e;
+          }
+          record.answers.push({ call, method: name, threw: false, value });
+          return value;
+        };
+      }
+      return Object.freeze(out) as never;
+    },
+  }) as unknown as AnyConnectorManifest;
+  return { manifest, record };
+}
+
+/** A test bed for runMailCall over the kit's scripted iCloud world (createTestDeps: the real egress pins, a FakeState). */
+export function realMailBed(): TestDeps & { readonly world: ScriptedImapServer; readonly clock: FakeClock } {
+  const world = new ScriptedImapServer(ICLOUD_MAIL_SEED);
+  const clock = new FakeClock();
+  const t = createTestDeps({ connect: world.connect, state: new FakeState({ now: clock.now }), now: clock.now });
+  return { ...t, world, clock };
+}
+
+/** What a reachability walk found. */
+export interface Reach {
+  /** Every object and function reached (intrinsic leaves excluded). */
+  readonly objects: Set<object>;
+  /** Every string reached (property keys and values). */
+  readonly strings: string[];
+  /** Reached objects that are not frozen (byte arrays and AbortSignals excluded: they cannot be, or are not, frozen). */
+  readonly unfrozen: object[];
+  /** Reached objects whose prototype is not one of plain data, a function, a byte array, an AbortSignal or an error. */
+  readonly foreign: object[];
+  /** The buffer of every byte array reached (bytes are leaves: their indices are not walked). */
+  readonly buffers: Set<ArrayBufferLike>;
+  /** Intrinsic and shared prototypes the walk reached and treated as leaves (by name). */
+  readonly leaves: Set<string>;
+}
+
+const ASYNC_FN_PROTO: object = Object.getPrototypeOf(async () => undefined) as object;
+const TYPED_ARRAY_PROTO: object = Object.getPrototypeOf(Uint8Array.prototype) as object;
+/** The realm's `stack` accessor functions: every error instance carries `stack` as an OWN accessor whose getter and setter
+ *  are the same two intrinsic functions for all errors (Node and workerd), so any two errors share them. */
+const STACK_ACCESSOR = Object.getOwnPropertyDescriptor(new Error('probe'), 'stack');
+export const ERROR_STACK_FUNCTIONS: readonly unknown[] = [STACK_ACCESSOR?.get, STACK_ACCESSOR?.set].filter((f) => f !== undefined);
+/** Leaves: intrinsics (never walked into; their own members are the realm's, not the core's) and the error classes. */
+const REACH_LEAVES: ReadonlyMap<unknown, string> = new Map<unknown, string>([
+  [Object.prototype, 'Object.prototype'], [Function.prototype, 'Function.prototype'], [Array.prototype, 'Array.prototype'],
+  [AbortSignal.prototype, 'AbortSignal.prototype'], [EventTarget.prototype, 'EventTarget.prototype'], [Promise.prototype, 'Promise.prototype'],
+  [ASYNC_FN_PROTO, 'AsyncFunction.prototype'], [Uint8Array.prototype, 'Uint8Array.prototype'], [TYPED_ARRAY_PROTO, 'TypedArray.prototype'],
+  [ArrayBuffer.prototype, 'ArrayBuffer.prototype'], [Error.prototype, 'Error.prototype'], [BridgeError.prototype, 'BridgeError.prototype'],
+  ...ERROR_STACK_FUNCTIONS.map((f, i) => [f, i === 0 ? 'the error stack getter' : 'the error stack setter'] as [unknown, string]),
+]);
+const PLAIN_PROTOS: ReadonlySet<unknown> = new Set<unknown>([
+  null, Object.prototype, Array.prototype, Function.prototype, ASYNC_FN_PROTO, Uint8Array.prototype, AbortSignal.prototype, BridgeError.prototype, Error.prototype,
+]);
+
+/** Every object, function and string reachable from `roots` by own properties (values, and accessor functions with what
+ *  their getter answers), symbols included, and prototypes; intrinsic prototypes and the error prototypes are leaves; a
+ *  byte array is a leaf whose buffer is kept. */
+export function reach(roots: readonly unknown[]): Reach {
+  const objects = new Set<object>();
+  const strings: string[] = [];
+  const unfrozen: object[] = [];
+  const foreign: object[] = [];
+  const buffers = new Set<ArrayBufferLike>();
+  const leaves = new Set<string>();
+  const queue: unknown[] = [...roots];
+  while (queue.length > 0) {
+    const v = queue.shift();
+    if (typeof v === 'string') { strings.push(v); continue; }
+    if (v === null || (typeof v !== 'object' && typeof v !== 'function')) continue;
+    const leaf = REACH_LEAVES.get(v);
+    if (leaf !== undefined) { leaves.add(leaf); continue; }
+    if (objects.has(v)) continue;
+    objects.add(v);
+    if (v instanceof Uint8Array) { buffers.add(v.buffer); continue; }
+    if (!Object.isFrozen(v) && !(v instanceof AbortSignal)) unfrozen.push(v);
+    const proto: unknown = Object.getPrototypeOf(v);
+    if (!PLAIN_PROTOS.has(proto)) foreign.push(v);
+    for (const key of Reflect.ownKeys(v)) {
+      if (typeof key === 'string') strings.push(key);
+      const d = Object.getOwnPropertyDescriptor(v, key)!;
+      if ('value' in d) queue.push(d.value);
+      if (d.get !== undefined) {
+        queue.push(d.get);
+        try { queue.push(Reflect.apply(d.get, v, [])); } catch { /* a getter may refuse */ }
+      }
+      if (d.set !== undefined) queue.push(d.set);
+    }
+    queue.push(proto);
+  }
+  return { objects, strings, unfrozen, foreign, buffers, leaves };
+}

@@ -197,26 +197,55 @@ describe('the scanned file set', () => {
 
   it('P4b sessions (WC): the gateway session and send modules exist, only they build IMAP/SMTP clients, and the mail session module is a wrapper over them', () => {
     const SESSION_FILES = ['src/gateway/sessions/imap.ts', 'src/gateway/sessions/smtp.ts', 'src/gateway/send.ts'];
-    for (const f of [...SESSION_FILES, 'src/mail/session.ts', 'src/mail/service.ts', 'src/protocols/imap/client.ts']) expect(FILES.has(f), f).toBe(true);
+    const CONNECTOR = 'src/connectors/imap/index.ts';
+    const CALL_CONTEXT = 'src/gateway/call-context.ts';
+    for (const f of [...SESSION_FILES, 'src/mail/session.ts', 'src/mail/service.ts', 'src/protocols/imap/client.ts', CONNECTOR, CALL_CONTEXT]) expect(FILES.has(f), f).toBe(true);
     const builders = (re: RegExp): string[] => [...FILES].filter(([, s]) => re.test(stripSource(s).code)).map(([f]) => f).sort();
     // Every IMAP client is created by the session, for the kind the session was asked for; no one else holds one.
     expect(builders(/(?<![\w$])new\s+ImapClient\b/)).toEqual(['src/gateway/sessions/imap.ts']);
     expect(builders(/(?<![\w$])new\s+SmtpClient\b/)).toEqual(['src/gateway/sessions/smtp.ts']);
     expect(stripSource(FILES.get('src/gateway/sessions/imap.ts')!).noComments).toMatch(/new ImapClient\(transport, \{ \.\.\.IMAP_DEFAULTS, kind, /);
-    // The mail service reaches IMAP only through the typed handle (`s.imap.<method>`), never a raw client.
-    const service = stripSource(FILES.get('src/mail/service.ts')!).code;
-    expect(service).not.toMatch(/\.\s*client\b/);
-    expect(service).not.toMatch(/(?<![\w$])ImapClient(?![\w$])/);
-    expect(service).toMatch(/\bs\.imap\.select\(/);
-    // The wrapper and the session modules make no Durable Object call of their own (only through account-state) and
-    // never import the removed credentials module (the password and its fingerprint come from the secrets broker).
-    for (const f of [...SESSION_FILES, 'src/mail/session.ts', 'src/mail/service.ts']) {
+    // The IMAP connector reaches IMAP only through the handle facade (`s.<method>` inside its `imap('read' | 'write',
+    // async (s) => …)` callbacks), never a raw client; it selects a mailbox through a write facade.
+    const connector = stripSource(FILES.get(CONNECTOR)!);
+    expect(connector.code).not.toMatch(/\.\s*client\b/);
+    expect(connector.code).not.toMatch(/(?<![\w$])(?:ImapClient|SmtpClient)(?![\w$])/);
+    expect(connector.noComments).toMatch(/\bimap\('write', async \(s\) => \{/);
+    expect(connector.code).toMatch(/\bs\.select\(/);
+    // The mail service (a facade over the call context) has no IMAP session, client or SMTP use at all: no handle or
+    // session member, no session opener, no SMTP submission, no client, and no import of a session, send or client module.
+    const service = stripSource(FILES.get('src/mail/service.ts')!);
+    expect(service.code).not.toMatch(/\.\s*client\b/);
+    expect(service.code).not.toMatch(/(?<![\w$])(?:ImapClient|SmtpClient)(?![\w$])/);
+    expect(service.code).not.toMatch(/(?<![\w$.])s\s*\.\s*[A-Za-z_$]/);
+    expect(service.code).not.toMatch(/\.\s*(?:imap|select|examine|storeFlags|fetchSummaries|fetchBody|append)\s*[.(]/);
+    expect(service.code).not.toMatch(/(?<![\w$])(?:withImapSession|withSmtpSession|imapSessionScope|createConnectorHandles|submitSmtp|sendViaSmtp)(?![\w$])/);
+    expect(importsOf(service.noComments).map((r) => resolveSpec('src/mail/service.ts', r.spec)).filter((t) => [
+      'src/mail/session', 'src/gateway/sessions/imap', 'src/gateway/sessions/smtp', 'src/gateway/send', 'src/gateway/handles', 'src/gateway/session-scope',
+      'src/protocols/imap/client', 'src/protocols/smtp/client',
+    ].includes(t))).toEqual([]);
+    // The wrapper, the session modules, the facade and the call context make no Durable Object call of their own (only
+    // through account-state) and never import the removed credentials module (the password and its fingerprint come from
+    // the secrets broker). One exemption: the call context's daily caps and sent-copy claims call the DO directly, as the
+    // service did before, for exactly countQuota, consumeQuota, claimOnce and releaseOnce; nothing else calls those.
+    const DIRECT_DO = /\.\s*(checkCircuit|noteAppleAuth|checkCircuitFor|noteAuthFor|consumeQuota|acquireLease|releaseLease|cacheGet|cachePut|cacheDelete)\s*\(/;
+    const QUOTA_AND_CLAIMS = /\.\s*(countQuota|consumeQuota|claimOnce|releaseOnce)\s*\(/;
+    for (const f of [...SESSION_FILES, 'src/mail/session.ts', 'src/mail/service.ts', CALL_CONTEXT]) {
       const s = stripSource(FILES.get(f)!);
       const targets = importsOf(s.noComments).map((r) => resolveSpec(f, r.spec));
       expect(targets, f).not.toContain('src/core/credentials');
-      if (f === 'src/mail/service.ts') continue;   // the service's own daily caps and claims call the DO directly, as today
-      expect(s.code, f).not.toMatch(/\.\s*(checkCircuit|noteAppleAuth|checkCircuitFor|noteAuthFor|consumeQuota|acquireLease|releaseLease|cacheGet|cachePut|cacheDelete)\s*\(/);
+      if (f === CALL_CONTEXT) {
+        expect(s.code.replace(new RegExp(QUOTA_AND_CLAIMS.source, 'g'), '.x('), f).not.toMatch(DIRECT_DO);
+        expect([...s.code.matchAll(/(?<![\w$.])state\s*\.\s*(\w+)\s*\(/g)].map((m) => m[1]).sort(), f).toEqual(['claimOnce', 'consumeQuota', 'countQuota', 'releaseOnce']);
+        continue;
+      }
+      expect(s.code, f).not.toMatch(DIRECT_DO);
+      expect(s.code, f).not.toMatch(QUOTA_AND_CLAIMS);
     }
+    // The facade's only state call is the removed-mail preference read (through stateCall, as before).
+    expect([...service.code.matchAll(/(?<![\w$.])stateCall\s*\(/g)]).toHaveLength(1);
+    expect(service.noComments).toMatch(/stateCall\(state, 'getMailRemoveDefault'\)/);
+    expect(service.code).not.toMatch(/(?<![\w$.])state\s*\.\s*\w+\s*\(/);
     for (const f of ['src/gateway/sessions/imap.ts', 'src/gateway/send.ts']) {
       expect(importsOf(stripSource(FILES.get(f)!).noComments).map((r) => resolveSpec(f, r.spec)), f).toContain('src/gateway/account-state');
     }
@@ -1642,6 +1671,7 @@ describe('test seams stay inert in a deployed Worker (test-seam rule)', () => {
       'src/app.ts __setFrontFactoryForTest', 'src/app.ts __setServicesFactoryForTest',
       'src/calendar/service.ts __setIcsMutatorForTest',
       'src/config/load.ts __setGatewayConfigForTest',
+      'src/gateway/call-context.ts __setMailConnectorsForTest',
       'src/protocols/ical/rrule-safety.ts __clearRuleCacheForTest',
       'src/services/registry.ts __setServicesOverride',
     ]);
@@ -2095,12 +2125,13 @@ describe('the gateway network rule itself (precision)', () => {
 //  - in the observe decorator (src/gateway/checked-egress.ts) the route checker and the host matcher are value-imported
 //    before the registry (which loads every connector declaration), and nothing imported ahead of them reaches the
 //    registry or a connector module through its own value imports.
-// REACH. Modules that must stay out of the live bundle in this deploy, or that only pinned files may use, are listed in
-// REACH_PINS with the files under src/ allowed to VALUE-import each (type-only imports are erased and allowed): the
-// connector handles and the inspectors (not live until the next deploy: nothing imports the handles, only the handles
-// import the inspectors), and the category kit (it re-exports the untrusted-text constructor: only the audit builder uses
-// it today). The next deploy adds its allowed importers to these lists, in its own reviewed commit. A test also checks the
-// live bundle directly: the value-import closure of the entry module holds neither the handles nor the inspectors.
+// REACH. Modules that only pinned files may use are listed in REACH_PINS with the files under src/ allowed to VALUE-import
+// each (type-only imports are erased and allowed): the connector handles (only the call context builds them), the
+// inspectors (only the handles run them), and the category kit (it re-exports the untrusted-text constructor: the audit
+// builder, the mail category module and the iCloud mail presenter use it; a connector never does). A later step adds an
+// importer to these lists only in its own reviewed commit. A test also pins the live bundle directly: the exact
+// value-import closure of the entry module, which reaches the handles only through the call context and never holds the
+// mail conformance cases.
 import { valueImportClosure } from './scan-lib';
 
 export const ENTRY_FILE = 'src/index.ts';
@@ -2111,9 +2142,9 @@ export const CHECKER_MODULES: readonly string[] = ['src/gateway/routes.ts', 'src
 export const REGISTRY_MODULE = 'src/gateway/registry.ts';
 /** Module (path without .ts) → the files under src/ that may value-import it. Why each: see the comment above. */
 export const REACH_PINS: Readonly<Record<string, readonly string[]>> = {
-  'src/gateway/handles': [],
+  'src/gateway/handles': ['src/gateway/call-context.ts'],
   'src/gateway/inspect': ['src/gateway/handles.ts'],
-  'src/gateway/category-kit': ['src/mcp/audit.ts'],
+  'src/gateway/category-kit': ['src/mcp/audit.ts', 'src/categories/mail/module.ts', 'src/categories/mail/present/icloud.ts'],
 };
 
 const valueTargets = (files: ReadonlyMap<string, string>, file: string, src: string): { target: string | null; spec: string | null; line: number; typeOnly: boolean }[] =>
@@ -2256,19 +2287,53 @@ describe('load order: the intrinsics module is evaluated first, and the checker 
   });
 });
 
-describe('reach: the handles and inspectors stay out of the live bundle, and the category kit has only its pinned importers', () => {
+describe('reach: the handles, the inspectors and the category kit have only their pinned importers, and the live bundle is pinned', () => {
   it('holds for every file in src/, and the pins are real', () => {
     expect(runRule(FILES, (f, s) => scanReach(f, s))).toEqual([]);
     expect(reachPinProblems()).toEqual([]);
-    expect(REACH_PINS).toEqual({ 'src/gateway/handles': [], 'src/gateway/inspect': ['src/gateway/handles.ts'], 'src/gateway/category-kit': ['src/mcp/audit.ts'] });
+    expect(REACH_PINS).toEqual({
+      'src/gateway/handles': ['src/gateway/call-context.ts'], 'src/gateway/inspect': ['src/gateway/handles.ts'],
+      'src/gateway/category-kit': ['src/mcp/audit.ts', 'src/categories/mail/module.ts', 'src/categories/mail/present/icloud.ts'],
+    });
   });
 
-  it('the live bundle (the value-import closure of the entry module) holds neither the handles nor the inspectors, and does hold the category kit through the audit builder', () => {
+  it('the live bundle (the value-import closure of the entry module) is exactly the pinned files: the handles only through the call context, the inspectors only through the handles, the category kit first through the audit builder, never the mail conformance cases', () => {
     const live = valueImportClosure(FILES, ENTRY_FILE).modules;
-    expect(live.has('src/gateway/handles.ts')).toBe(false);
-    expect(live.has('src/gateway/inspect.ts')).toBe(false);
+    expect(live.get('src/gateway/call-context.ts')).toBe('src/mail/service.ts');
+    expect(live.get('src/gateway/handles.ts')).toBe('src/gateway/call-context.ts');
+    expect(live.get('src/gateway/inspect.ts')).toBe('src/gateway/handles.ts');
     expect(live.get('src/gateway/category-kit.ts')).toBe('src/mcp/audit.ts');
-    expect(live.size).toBeGreaterThan(50);
+    expect(live.has('src/categories/mail/conformance.ts')).toBe(false);
+    expect([...live.keys()].sort()).toEqual([
+      'src/app.ts', 'src/auth/authorize.ts', 'src/auth/browser-js.ts', 'src/auth/edge.ts', 'src/auth/front.ts', 'src/auth/ip.ts',
+      'src/auth/link-account.ts', 'src/auth/maintenance.ts', 'src/auth/owner.ts', 'src/auth/pages.ts', 'src/auth/passkey.ts', 'src/auth/provider.ts',
+      'src/auth/session.ts', 'src/auth/setup.ts', 'src/auth/token-guard.ts', 'src/calendar/caldav.ts', 'src/calendar/service.ts',
+      'src/categories/mail/dto.ts', 'src/categories/mail/hooks.ts', 'src/categories/mail/module.ts', 'src/categories/mail/ops/compose.ts',
+      'src/categories/mail/ops/folders.ts', 'src/categories/mail/ops/read.ts', 'src/categories/mail/ops/remove.ts', 'src/categories/mail/ops/search.ts',
+      'src/categories/mail/ops/update.ts', 'src/categories/mail/present/icloud.ts', 'src/config/binding-policy.ts', 'src/config/connectors.ts',
+      'src/config/load.ts', 'src/config/pyramid.config.ts', 'src/config/schema.ts', 'src/connectors/caldav/manifest.ts',
+      'src/connectors/carddav/manifest.ts', 'src/connectors/gmail-mail/manifest.ts', 'src/connectors/graph-mail/manifest.ts',
+      'src/connectors/icloud-calendar/manifest.ts', 'src/connectors/icloud-contacts/manifest.ts', 'src/connectors/icloud-mail/index.ts',
+      'src/connectors/icloud-mail/manifest.ts', 'src/connectors/imap/index.ts', 'src/connectors/imap/manifest.ts', 'src/contacts/card-index.ts',
+      'src/contacts/carddav.ts', 'src/contacts/service.ts', 'src/core/address.ts', 'src/core/config.ts', 'src/core/content.ts', 'src/core/context.ts',
+      'src/core/crypto.ts', 'src/core/egress.ts', 'src/core/errors.ts', 'src/core/etag.ts', 'src/core/gate.ts', 'src/core/http.ts',
+      'src/core/idempotency.ts', 'src/core/ids.ts', 'src/core/intrinsics.ts', 'src/core/limits.ts', 'src/core/log.ts', 'src/core/policy.ts',
+      'src/core/retry.ts', 'src/core/secrets.ts', 'src/core/state.ts', 'src/core/transport.ts', 'src/gateway/account-state.ts',
+      'src/gateway/accounts.ts', 'src/gateway/call-context.ts', 'src/gateway/category-kit.ts', 'src/gateway/checked-egress.ts',
+      'src/gateway/dto-common.ts', 'src/gateway/handles.ts', 'src/gateway/hosts.ts', 'src/gateway/ids.ts', 'src/gateway/inspect.ts',
+      'src/gateway/kit.ts', 'src/gateway/oauth/access.ts', 'src/gateway/oauth/providers.ts', 'src/gateway/oauth/seal.ts', 'src/gateway/registry.ts',
+      'src/gateway/routes.ts', 'src/gateway/send.ts', 'src/gateway/session-scope.ts', 'src/gateway/sessions/imap.ts', 'src/gateway/sessions/smtp.ts',
+      'src/index.ts', 'src/linked/gmail.ts', 'src/linked/graph.ts', 'src/mail/service.ts', 'src/mcp/audit.ts', 'src/mcp/compat.ts',
+      'src/mcp/handler.ts', 'src/mcp/render.ts', 'src/mcp/schemas.ts', 'src/mcp/server.ts', 'src/mcp/tools/account.ts', 'src/mcp/tools/calendar.ts',
+      'src/mcp/tools/contacts.ts', 'src/mcp/tools/mail.ts', 'src/protocols/dav/client.ts', 'src/protocols/dav/discovery.ts',
+      'src/protocols/dav/href.ts', 'src/protocols/dav/multistatus.ts', 'src/protocols/dav/xml.ts', 'src/protocols/ical/ical-map.ts',
+      'src/protocols/ical/recurrence.ts', 'src/protocols/ical/rrule-safety.ts', 'src/protocols/ical/vtimezone.ts', 'src/protocols/imap/client.ts',
+      'src/protocols/imap/commands.ts', 'src/protocols/imap/folders.ts', 'src/protocols/imap/local-id.ts', 'src/protocols/imap/parser.ts',
+      'src/protocols/imap/utf7.ts', 'src/protocols/mailrest/common.ts', 'src/protocols/mime/compose.ts', 'src/protocols/mime/headers.ts',
+      'src/protocols/mime/parse.ts', 'src/protocols/smtp/client.ts', 'src/protocols/vcard/vcard-map.ts', 'src/protocols/vcard/vcard.ts',
+      'src/services/registry.ts', 'src/state/bridge-state.ts', 'src/state/state-keys.ts',
+    ]);
+    expect(live.size).toBe(124);
   });
 
   it('flags a value import of a pinned module from any other file, in every form, and accepts type-only imports and listed importers', () => {
@@ -2283,16 +2348,20 @@ describe('reach: the handles and inspectors stay out of the live bundle, and the
       ['src/app.ts', "const h = await import('./gateway/handles');", 'src/gateway/handles'],
       ['src/connectors/imap/index.ts', "import { untrusted } from '../../gateway/category-kit';", 'src/gateway/category-kit'],
       ['src/mcp/server.ts', "import * as ck from '../gateway/category-kit';", 'src/gateway/category-kit'],
-      ['src/categories/mail/module.ts', "import { defineCategory } from '../../gateway/category-kit';", 'src/gateway/category-kit'],
+      ['src/categories/mail/dto.ts', "import { defineCategory } from '../../gateway/category-kit';", 'src/gateway/category-kit'],
     ] as const) expect(hits(file, src), `${file}: ${src}`).toEqual([`reach: value import of ${mod} outside its pinned importers`]);
     for (const [file, src] of [
       ['src/mail/service.ts', "import type { ConnectorHandlesDeps } from '../gateway/handles';"], ['src/gateway/handles.ts', "import { INSPECTORS } from './inspect';"],
       ['src/mcp/audit.ts', "import { accountArg } from '../gateway/category-kit';"], ['src/mail/x.ts', "// import { x } from '../gateway/handles';\nconst s = \"import '../gateway/handles'\";"],
       ['src/gateway/x.ts', "import { handlesLike } from './handles-like';"], ['test/unit/x.test.ts', "import { createConnectorHandles } from '../../src/gateway/handles';"],
+      ['src/categories/mail/module.ts', "import { defineCategory } from '../../gateway/category-kit';"],
+      ['src/categories/mail/present/icloud.ts', "import { untrusted } from '../../../gateway/category-kit';"],
+      ['src/gateway/call-context.ts', "import { createConnectorHandles } from './handles';"], ['src/gateway/session-scope.ts', "import type { ImapOpener } from './handles';"],
     ] as const) expect(hits(file, src), `${file}: ${src}`).toEqual([]);
-    // The next deploy adds its importers through the pin: listed, the same import is accepted.
-    expect(hits('src/gateway/call-context.ts', "import { createConnectorHandles } from './handles';", { ...REACH_PINS, 'src/gateway/handles': ['src/gateway/call-context.ts'] })).toEqual([]);
-    expect(hits('src/gateway/call-context.ts', "import { createConnectorHandles } from './handles';")).toHaveLength(1);
+    // An importer is added only through the pin: listed, the same import is accepted; unlisted, it is flagged.
+    expect(hits('src/gateway/session-scope.ts', "import { createConnectorHandles } from './handles';", { ...REACH_PINS, 'src/gateway/handles': ['src/gateway/session-scope.ts'] })).toEqual([]);
+    expect(hits('src/gateway/session-scope.ts', "import { createConnectorHandles } from './handles';")).toHaveLength(1);
+    expect(hits('src/gateway/call-context.ts', "import { createConnectorHandles } from './handles';", { ...REACH_PINS, 'src/gateway/handles': [] })).toHaveLength(1);
   });
 
   it('the pin validator reports a missing module, a missing importer and an importer that no longer imports', () => {

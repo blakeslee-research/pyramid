@@ -1014,6 +1014,8 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   'push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin', 'set', 'add', 'delete', 'clear', 'compile',
   'setTime', 'setFullYear', 'setMonth', 'setDate', 'setHours', 'setMinutes', 'setSeconds', 'setMilliseconds', 'setYear',
   'setUTCFullYear', 'setUTCMonth', 'setUTCDate', 'setUTCHours', 'setUTCMinutes', 'setUTCSeconds', 'setUTCMilliseconds',
+  // zod: `schema.register(registry, meta)` stores into the registry (`registry.add` and `.clear`, above, change it directly)
+  'register',
 ]);
 /** C11: these functions change (or, for assign, write into) their FIRST argument. */
 export const FREEZE_LIKE: ReadonlySet<string> = new Set(['freeze', 'seal', 'preventExtensions', 'assign']);
@@ -1074,7 +1076,7 @@ export const METHOD_RESULTS: ReadonlyMap<string, 'primitive' | 'copy' | 'flat' |
 /** Method names whose call returns a new array or a primitive (the copy-making and primitive entries of METHOD_RESULTS). */
 export const FRESH_RESULT_METHODS: ReadonlySet<string> = new Set([...METHOD_RESULTS].filter(([, k]) => k !== 'receiver' && k !== 'element' && k !== 'call' && k !== 'bind').map(([m]) => m));
 /** Container tracking: a call of one of these stores its arguments into the receiver (`splice` from its third, `fill` its first). */
-export const STORING_METHODS: ReadonlySet<string> = new Set(['push', 'unshift', 'splice', 'set', 'add', 'fill']);
+export const STORING_METHODS: ReadonlySet<string> = new Set(['push', 'unshift', 'splice', 'set', 'add', 'fill', 'register']);
 /**
  * Container tracking: member names that the built-in prototypes hold as an object, a function or an accessor (read from
  * the runtime's own prototypes, `constructor` excluded: C4 refuses it). Reading one off a fresh value that does not hold
@@ -1138,8 +1140,13 @@ type Root = { kind: 'id'; name: string; at: number } | { kind: 'new'; name: stri
 interface Step { kind: 'member' | 'index' | 'call'; names: string[]; at: number; open?: number }
 interface Chain { root: Root; steps: Step[]; ok: boolean }
 
-/** The analysis C10–C13 share: tokens, bracket structure, bindings with scopes, and the fresh / shared classification. */
-function analyzeRealm(src: string) {
+/**
+ * The analysis C10–C17 share: tokens, bracket structure, bindings with scopes, and the fresh / shared classification.
+ * `moduleShared` (C14 only; off for C10–C13, whose results it leaves unchanged): every module-scope binding that is not an
+ * import (a function declaration, a const, an enum) is read as SHARED, while a direct call of such a function still has
+ * its function's result, so the C10/C11 checkers then report every write through module-scope state.
+ */
+function analyzeRealm(src: string, moduleShared = false) {
   const s = stripSource(src);
   const toks = tokenize(s);
   const n = toks.length;
@@ -1424,6 +1431,8 @@ function analyzeRealm(src: string) {
     if (a <= e || out.length > 0) out.push([a, e]);
     return out;
   };
+  /** The `{` / `[` of every destructuring pattern in a parameter list or a `catch` clause (C16 reads their keys). */
+  const paramPatterns: number[] = [];
   const params = (open: number, close: number, scope: [number, number], kind: 'param' | 'catch'): void => {
     for (const [a, b] of splitParams(open + 1, close - 1)) {
       let x = a;
@@ -1431,7 +1440,7 @@ function analyzeRealm(src: string) {
       if (isP(x, '...')) x++;
       if (x > b) continue;
       let end = x;
-      if (isP(x, '{') || isP(x, '[')) { for (const p of patternNames(x)) bind(p.name, kind, p.at, scope); end = match[x]!; } else if (T(x)?.k === 'id') bind(toks[x]!.v, kind, x, scope);
+      if (isP(x, '{') || isP(x, '[')) { paramPatterns.push(x); for (const p of patternNames(x)) bind(p.name, kind, p.at, scope); end = match[x]!; } else if (T(x)?.k === 'id') bind(toks[x]!.v, kind, x, scope);
       let j = end + 1;
       if (isP(j, '?')) j++;
       if (isP(j, ':')) j = skipType(j + 1, false);
@@ -1697,7 +1706,8 @@ function analyzeRealm(src: string) {
   const ownKeys = new Map<Binding, Set<string>>();
   const fnRet = new Map<Fn, number>();
   const generators = new Set<Fn>();
-  const genOf = (b: Binding): number => (SHARED_KINDS.has(b.kind) ? 0 : genD.get(b) ?? INF);
+  const moduleScoped = (b: Binding): boolean => moduleShared && b.a === 0 && b.b === n - 1 && b.kind !== 'import';
+  const genOf = (b: Binding): number => (SHARED_KINDS.has(b.kind) || moduleScoped(b) ? 0 : genD.get(b) ?? INF);
   const totalOf = (b: Binding): number => {
     let t = Math.min(genOf(b), restD.get(b) ?? INF);
     if (t === 0) return 0;
@@ -1955,6 +1965,7 @@ function analyzeRealm(src: string) {
       }
       if (st.kind === 'call') {
         if (k === 0 && isGlobalRoot && r.kind === 'id') v = globalCallVal(r.name, argRanges(st.open));
+        else if (k === 0 && rootNode !== undefined && rootNode.fn !== undefined && moduleScoped(rootNode)) v = { d: fnRet.get(rootNode.fn) ?? INF, r: readRels(v.r) };
         else v = { d: dec(v.d), r: readRels(v.r) };
         continue;
       }
@@ -2206,7 +2217,11 @@ function analyzeRealm(src: string) {
     return 'an expression that is not a fresh local';
   };
 
-  return { s, toks, n, T, isP, isW, match, parent, isOpen, isExprEnd: isEnd, chainBack, chainFwdEnd, parseChain, chainState, isFresh, resolve, describe, writes, inClass, splitTop, top, fnAt, bindings, assignPatterns, destructuredFrom, patternKeys };
+  return {
+    s, toks, n, T, isP, isW, match, parent, isOpen, isExprEnd: isEnd, chainBack, chainFwdEnd, parseChain, chainState, isFresh, resolve, describe, writes, inClass, splitTop, top, fnAt, bindings, assignPatterns, destructuredFrom, patternKeys,
+    // For C14–C17.
+    exprEnd, skipType, skipEq, fnStartingAt, paramPatterns,
+  };
 }
 
 /** One violation per (line, rule), sorted. */
@@ -2425,9 +2440,9 @@ export function connectorRealmRules(file: string, src: string): Violation[] {
   return dedupe([...realmWrites(file, A), ...realmCalls(file, A), ...realmUntrusted(file, A), ...realmGlobalConfig(file, A)]);
 }
 
-/** C0–C13 for one file. */
+/** C0–C17 for one file (C14–C17: connectorStateRules, at the end of this file). */
 export function connectorRulesAll(file: string, src: string, safe: ReadonlySet<string> = SAFE_PROTOCOLS): Violation[] {
-  return dedupe([...connectorRules(file, src, safe), ...connectorRealmRules(file, src)]);
+  return dedupe([...connectorRules(file, src, safe), ...connectorRealmRules(file, src), ...connectorStateRules(file, src)]);
 }
 
 /**
@@ -2437,4 +2452,624 @@ export function connectorRulesAll(file: string, src: string, safe: ReadonlySet<s
  */
 export function connectorValueImportable(files: ReadonlyMap<string, string> = SRC_FILES): string[] {
   return [...new Set([...CONNECTOR_VALUE_MODULES, ...(files === SRC_FILES ? SAFE_PROTOCOLS : connectorSafeProtocols(files))])].sort();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Connector rules C14–C17, added with the first real connector (src/connectors/imap, src/connectors/icloud-mail) after an
+// independent review showed that C0–C13 accept a connector that keeps state between calls (a module-level `let`, a
+// module-level Map or WeakMap filled inside `create`), schedules work after its method returned (`setTimeout`,
+// `queueMicrotask`), creates an accessor through a descriptor map (`Object.create(null, { x: { get() {…} } })`) or writes
+// into a shared built-in through `super` (`Object.assign(super.push, …)`). The DESIGN is that a connector keeps no state
+// between calls, schedules nothing beyond the call and creates no accessors; the handles refusing use after the call ends
+// are the first line of defence, these rules the second. Additive: analyzeRealm gained an optional `moduleShared` flag (off
+// for C10–C13), records parameter patterns and returns more of its helpers; connectorRulesAll is now C0–C17.
+
+/** C14: the kit functions whose call may stand at module scope (they build the connector's frozen definition). */
+export const KIT_DEFINERS: readonly string[] = ['defineConnector', 'defineConnectorDecl'];
+/**
+ * C14: the members of the zod namespace (`z.x(…)`, or `x(…)` imported by name) that a module-scope schema may start from:
+ * each returns a NEW schema and nothing else (pinned against the installed zod in connector-rules.test.ts). Left out on
+ * purpose, with the reason: `registry` and `globalRegistry` (a registry is storage), `config` and `locales` (global
+ * configuration), `core` and `util` (they reach both), `lazy` (zod caches the thunk's result for the life of the process, so
+ * what the thunk creates, and the closures it returns, are shared by every call: the one callback zod runs once), `function`
+ * and `instanceof` (they wrap a function or a class, and nothing a connector's data needs), `check` / `meta` / `describe` as
+ * factories (they register), `codec` and `invertCodec` (nothing needs them), the parse, encode and JSON-schema functions
+ * (their results are values, not schemas), `clone`, `memoizer`, `compile` and the rest of zod's helper exports.
+ */
+export const ZOD_SCHEMA_FACTORIES: readonly string[] = [
+  'string', 'number', 'boolean', 'bigint', 'date', 'undefined', 'null', 'any', 'unknown', 'never', 'void', 'nan',
+  'int', 'int32', 'uint32', 'float32', 'float64', 'int64', 'uint64',
+  'literal', 'enum', 'nativeEnum', 'object', 'strictObject', 'looseObject', 'array', 'tuple', 'union', 'xor', 'discriminatedUnion',
+  'intersection', 'record', 'partialRecord', 'looseRecord', 'map', 'set',
+  'optional', 'exactOptional', 'nullable', 'nullish', 'nonoptional', 'prefault', 'catch', 'readonly', 'pipe', 'preprocess', 'custom',
+  'templateLiteral', 'keyof', 'stringbool', 'json',
+  'email', 'guid', 'uuid', 'uuidv4', 'uuidv6', 'uuidv7', 'url', 'httpUrl', 'emoji', 'nanoid', 'cuid', 'cuid2', 'ulid', 'xid', 'ksuid',
+  'ipv4', 'ipv6', 'mac', 'cidrv4', 'cidrv6', 'base64', 'base64url', 'e164', 'jwt', 'hostname', 'hex', 'hash', 'creditCard', 'iban', 'currencyCode',
+];
+/** C14: the namespaces of the zod namespace that hold only schema builders (`z.iso.date()`, `z.coerce.number()`), with their members. */
+export const ZOD_SCHEMA_NAMESPACES: Readonly<Record<string, readonly string[]>> = {
+  iso: ['date', 'time', 'datetime', 'duration'],
+  coerce: ['string', 'number', 'boolean', 'bigint', 'date'],
+};
+/**
+ * C14: the methods a module-scope schema may be chained with: each returns a NEW schema (or the same one). Left out, with the
+ * reason: `parse`, `safeParse`, `decode`, `encode` and their async forms, `toJSONSchema`, `validate` and `spa` (they return a
+ * VALUE: `z.object({…}).parse(x)` at module scope would hold an object), `meta` and `register` (they write into a zod registry
+ * that outlives the call; `meta(data)` keeps the object for good, and is refused anywhere), `clone`, `check` and `with` (they
+ * take check objects, whose factories are not on the list), `apply` (it calls a function at module load), the properties
+ * (`shape`, `def`, `element`, …: not calls). `describe` is on the list for a primitive argument only (a string is immutable).
+ */
+export const ZOD_SCHEMA_METHODS: readonly string[] = [
+  'optional', 'exactOptional', 'nonoptional', 'nullable', 'nullish', 'default', 'prefault', 'catch', 'array', 'or', 'and', 'pipe', 'transform', 'refine',
+  'superRefine', 'overwrite', 'readonly', 'brand', 'describe',
+  'regex', 'includes', 'startsWith', 'endsWith', 'min', 'max', 'length', 'nonempty', 'lowercase', 'uppercase', 'trim', 'normalize', 'toLowerCase',
+  'toUpperCase', 'slugify',
+  'int', 'positive', 'negative', 'nonnegative', 'nonpositive', 'gt', 'gte', 'lt', 'lte', 'multipleOf', 'step', 'finite', 'safe', 'size',
+  'strict', 'strip', 'passthrough', 'loose', 'catchall', 'extend', 'safeExtend', 'pick', 'omit', 'partial', 'required', 'merge', 'keyof',
+];
+/** C14: names of zod's registries and registry-writing metadata, refused anywhere in a connector (`registry`; `meta` called with an argument). */
+export const ZOD_REGISTRY_NAMES: readonly string[] = ['registry', 'meta'];
+/** C15: what schedules work for later, delivers it later, or observes collection (`scheduler` is C2's). */
+export const SCHEDULING_NAMES: readonly string[] = [
+  'setTimeout', 'setInterval', 'setImmediate', 'clearTimeout', 'clearInterval', 'clearImmediate', 'queueMicrotask', 'WeakRef', 'FinalizationRegistry',
+  'MessageChannel', 'MessagePort', 'addEventListener', 'removeEventListener', 'AbortSignal', 'Atomics', 'waitUntil',
+];
+const C14_ALLOWED = 'a primitive, a function, a zod schema or a kit definition';
+
+/**
+ * C14 NO MODULE-SCOPE STATE. Intent: a connector keeps nothing from one call to the next, so its module scope holds only
+ * immutable things and nothing writes into them. Flags
+ *  - `let` / `var` at module scope, and every module-scope statement that is not a declaration (an expression statement, a
+ *    block, a loop, an `if`, a label, a `namespace`, a decorator, …: code that runs once at module load). Allowed at module
+ *    scope: imports, re-exports, type-level declarations (`type`, `interface`, `declare`, `enum`), function declarations,
+ *    `const`, and `export default` of what a `const` may hold;
+ *  - a module-scope `const` (or `export default`) whose initializer is not immutable by construction. Allowed: a primitive
+ *    (a number, a string, a template without substitutions, true / false / null / undefined, or an operator expression
+ *    with a primitive result and no call in it), a function or arrow expression, a call chain on the zod import that BUILDS
+ *    A SCHEMA (below), and a call of a KIT_DEFINERS function. Refused: array and object literals (`as const` is a type,
+ *    not a freeze), `new`, regular-expression literals (`lastIndex` is state), templates with substitutions, aliases,
+ *    destructuring, and every other call (`Object.freeze({…})` included);
+ *  - a zod call that is not a schema build, at module scope and in the arguments of a module-scope zod or definer call: the
+ *    path from the import must be a factory of ZOD_SCHEMA_FACTORIES (or `iso.x` / `coerce.x` of ZOD_SCHEMA_NAMESPACES), a
+ *    call, and then methods of ZOD_SCHEMA_METHODS each followed by a call, however the import is spelled (`z`, a default or
+ *    namespace import, a member imported by name, `z['string']`). So `z.registry()`, `z.config`, `z.lazy`, `z.locales.en()`,
+ *    `.parse(…)`, `.meta(…)`, `.register(…)`, `.shape` and the like are refused at module scope (the lists say why each is
+ *    left out); `describe` takes primitive arguments only;
+ *  - `registry` in any spelling (the name, `z['registry']`, a destructured or imported `registry`) and `meta(…)` called
+ *    with an argument, anywhere in the file: zod's registries keep what is put into them for the life of the process
+ *    (C13 refuses globalRegistry and config, C11 `register`, `add` and `clear` on a value that is not fresh);
+ *  - in the arguments of those zod and definer calls (evaluated at module load): `new`, a regular-expression literal, a
+ *    template with substitutions, a tagged template, `await` / `yield`, an assignment, update or delete, and every call
+ *    except zod's schema builders and, as a direct argument of a definer, a FACTORY: a function of this file, or of the connector's own or
+ *    base directory, whose result the kit reads once (`defineConnector(decl, imapMailImpl(decl.baseCapabilities))`). A
+ *    factory of this file must be one `return` of an object literal whose members are functions, methods or names, and
+ *    must have no parameter default: anything else it declares or creates would be captured by the closures it returns
+ *    and shared by every call;
+ *  - an assignment to a module-scope binding (`function saved() {}` and later `saved = () => h`), and every write,
+ *    update, delete, mutating call, freeze, assign or this-binding THROUGH a module-scope binding, also through aliases,
+ *    containers and functions that return it: C10 and C11 run again with every module-scope binding read as shared
+ *    (`store.saved = h`, `const g = store; g.x = h`, `[store][0].x = h`, `get().x = h` with `get` returning `store`).
+ * CANNOT SEE: a factory imported from another file (of the connector's own or base directory) is checked only where that
+ * file itself calls it at module load (src/connectors/imap/index.ts does, for the factory icloud-mail imports); state kept
+ * in another module's objects (the kit's and the protocol modules' exports are frozen: connector-exports.test.ts); and
+ * what the C10–C13 header lists for writes. Of zod: `meta` reached without being called (`const m = z.string().meta;
+ * m.call(…)`: the object it stores can only be read back through the schema it came with, so this leaks, it does not
+ * persist data); a zod member used inside a method (only module scope is held to the allowlists: a per-call
+ * `z.string().parse(x)` is ordinary use); the zod namespace enumerated through `z.core` or picked apart by a name assembled
+ * at run time (C5 refuses the computed key); and a callback that creates its own mutable state per call (it is per call:
+ * that is the design). The name `registry` is refused for ANY identifier, a local or a property included.
+ */
+function realmModuleState(file: string, A: Realm, S: Realm): Violation[] {
+  const v: Violation[] = [];
+  const { toks, n, T, isP, isW, match } = A;
+  const line = (i: number): number => lineOf(A.s.code, toks[Math.min(i, n - 1)]!.at);
+  const flag = (i: number, what: string): void => { v.push({ file, line: line(i), rule: `C14 ${what}` }); };
+  const dir = /^src\/connectors\/([^/]+)\//.exec(file)?.[1];
+  const base = dir === undefined ? undefined : CONNECTOR_BASES.get(dir);
+  const atModuleScope = (b: Binding): boolean => b.a === 0 && b.b === n - 1;
+  const rootOf = (c: Chain): Binding | undefined => (c.root.kind === 'id' ? A.resolve(c.root.name, c.root.at) : undefined);
+  const isZod = (b: Binding | undefined): boolean => b !== undefined && b.kind === 'import' && b.spec === 'zod';
+  const isDefiner = (b: Binding | undefined): boolean => b !== undefined && b.kind === 'import' && (b.spec ?? '').startsWith('.')
+    && resolveSpec(file, b.spec ?? '') === 'src/gateway/kit' && KIT_DEFINERS.includes(b.imported ?? '');
+  const isFactory = (b: Binding | undefined): boolean => {
+    if (b === undefined || !atModuleScope(b)) return false;
+    if (b.kind === 'function' || (b.kind === 'init' && b.fn !== undefined)) return true;
+    if (b.kind !== 'import' || !(b.spec ?? '').startsWith('.') || dir === undefined) return false;
+    const r = resolveSpec(file, b.spec ?? '');
+    return [dir, base].some((d) => d !== undefined && r.startsWith(`src/connectors/${d}/`));
+  };
+
+  /** [a, e] without wrapping parentheses, `as` / `satisfies` casts and a trailing `!`. */
+  const strip = (a0: number, e0: number): [number, number] => {
+    let a = a0;
+    let e = e0;
+    for (;;) {
+      if (a > e) return [a, e];
+      if (isP(a, '(') && match[a] === e) { a++; e--; continue; }
+      const asAt = A.top(a, e).find((j) => j > a && (isW(j, 'as') || isW(j, 'satisfies')) && (A.isExprEnd(j - 1) || isP(j - 1, '}')));
+      if (asAt !== undefined) { e = asAt - 1; continue; }
+      if (e > a && isP(e, '!')) { e--; continue; }
+      return [a, e];
+    }
+  };
+  const isRegexStart = (j: number, a: number): boolean => isP(j, '/') && (j === a || !A.isExprEnd(j - 1));
+  /** No call, `new`, literal of an object, array or regex, template substitution, function, assignment or update in [a, e]. */
+  const callFree = (a: number, e: number): boolean => {
+    for (let j = a; j <= e; j++) {
+      const t = toks[j]!;
+      const member = isP(j - 1, '.') || isP(j - 1, '?.');
+      if (t.k === 'id') { if (!member && ['new', 'function', 'class', 'await', 'yield', 'import', 'delete', 'async', 'super'].includes(t.v)) return false; continue; }
+      if (t.k === 'num' || t.k === 'str') continue;
+      if (t.k === 'tplo') { if (match[j] !== j + 1 || (j > a && A.isExprEnd(j - 1))) return false; j++; continue; }
+      if (t.k !== 'p') return false;
+      if (t.v === '(') { if (j > a && (A.isExprEnd(j - 1) || isP(j - 1, '?.'))) return false; continue; }
+      if (t.v === ')' || t.v === '.' || t.v === '!') continue;
+      if (t.v === '?.') { if (isP(j + 1, '(') || isP(j + 1, '[')) return false; continue; }
+      if (isRegexStart(j, a)) return false;
+      if (BINARY_OPS.has(t.v) || ['~', '&&', '||', '??', '?', ':'].includes(t.v)) continue;
+      return false;
+    }
+    return true;
+  };
+  /** An expression whose value is a primitive by construction. */
+  const isPrim = (a0: number, e0: number): boolean => {
+    const [a, e] = strip(a0, e0);
+    if (a > e) return false;
+    const t = toks[a]!;
+    if (a === e) return t.k === 'num' || t.k === 'str' || (t.k === 'id' && LITERAL_WORDS.has(t.v));
+    if (t.k === 'tplo' && match[a] === e) return e === a + 1;
+    if (!callFree(a, e)) return false;
+    const tops = A.top(a, e);
+    const q = tops.find((j) => isP(j, '?'));
+    if (q !== undefined) {
+      let d = 0;
+      const colon = tops.find((j) => { if (j <= q) return false; if (isP(j, '?')) d++; else if (isP(j, ':')) { if (d === 0) return true; d--; } return false; });
+      return colon !== undefined && isPrim(q + 1, colon - 1) && isPrim(colon + 1, e);
+    }
+    const logical = tops.filter((j) => isP(j, '||') || isP(j, '&&') || isP(j, '??'));
+    if (logical.length > 0) {
+      let s0 = a;
+      for (const j of [...logical, e + 1]) { if (!isPrim(s0, j - 1)) return false; s0 = j + 1; }
+      return true;
+    }
+    if (tops.some((j) => j > a && ((toks[j]!.k === 'p' && BINARY_OPS.has(toks[j]!.v)) || isW(j, 'instanceof') || isW(j, 'in')))) return true;
+    return (t.k === 'p' && ['!', '~', '+', '-'].includes(t.v)) || (t.k === 'id' && (t.v === 'typeof' || t.v === 'void'));
+  };
+  /** The callee of the call whose `(` is at `open`, or null when the `(` does not make a call. */
+  const callAt = (open: number): Chain | 'unknown' | null => {
+    let ce = open - 1;
+    if (isP(ce, '?.')) ce--;
+    else if (isP(ce, '>')) { let d = 0; let k = ce; for (; k >= 0; k--) { if (isP(k, '>')) d++; else if (isP(k, '>>')) d += 2; else if (isP(k, '<') && --d <= 0) break; } ce = k - 1; }
+    if (ce < 0 || !A.isExprEnd(ce)) return null;
+    const c = A.parseChain(A.chainBack(ce), ce);
+    return c.ok ? c : 'unknown';
+  };
+  const chainText = (c: Chain | 'unknown'): string => {
+    if (c === 'unknown' || c.root.kind !== 'id') return '';
+    return ` of ${[c.root.name, ...c.steps.filter((s) => s.kind === 'member').map((s) => s.names[0] ?? '')].join('.')}`;
+  };
+  /**
+   * Why the chain `c`, rooted at the zod import, is not a call that builds a schema, or null. Read as a path: the root (a
+   * namespace import, or the zod member an import by name brought in) and the member names and calls after it must run
+   * factory [call] (method call)*, where the factory is on ZOD_SCHEMA_FACTORIES (or `iso.x` / `coerce.x` of
+   * ZOD_SCHEMA_NAMESPACES) and every method is on ZOD_SCHEMA_METHODS. `complete`: the chain ends in a call (a whole
+   * initializer); otherwise it is the callee of a call (a member is the last step) and may stop after a name.
+   */
+  const zodChainProblem = (c: Chain, complete: boolean): string | null => {
+    const b = rootOf(c);
+    if (b === undefined) return 'not rooted at the zod import';
+    const path: (string | null)[] = [];   // a name, null for a call, '' for a name the scan cannot read
+    if (!['z', 'default', '*'].includes(b.imported ?? '')) path.push(b.imported ?? '');
+    for (const s of c.steps) path.push(s.kind === 'call' ? null : s.names.length === 1 && s.names[0] !== '' ? s.names[0]! : '');
+    let i = 0;
+    const name = (k: number): string | null | undefined => path[k];
+    const first = name(i++);
+    if (first === undefined || first === null) return 'a call of the zod import itself';
+    if (first === '') return 'a zod member the scan cannot read';
+    if (Object.hasOwn(ZOD_SCHEMA_NAMESPACES, first)) {
+      const second = name(i++);
+      if (second === undefined || second === null || second === '' || !ZOD_SCHEMA_NAMESPACES[first]!.includes(second)) return `the zod member ${first}.${second ?? ''} is not a schema builder`;
+    } else if (!ZOD_SCHEMA_FACTORIES.includes(first)) return `the zod member ${first} does not build a schema (registries, configuration, lazy schemas, parsing and helper functions are not allowed at module scope)`;
+    let last = first;
+    for (;;) {
+      // A call comes after each name (or the chain ends: allowed for a callee only).
+      if (i >= path.length) return complete ? 'a chain that does not end in a call' : null;
+      if (name(i) !== null) return `a zod member (${last}) read without being called`;
+      i++;
+      if (i >= path.length) return null;
+      const m = name(i++);
+      if (m === undefined || m === null || m === '' || !ZOD_SCHEMA_METHODS.includes(m)) return `the schema method ${m ?? ''} does not return a schema (parse, meta, register, clone and the properties are not allowed at module scope)`;
+      last = m;
+    }
+  };
+  /** The first thing in [a, e] that runs code or creates a mutable object at module load (function bodies are skipped). */
+  const loadProblem = (a: number, e: number): { at: number; what: string } | null => {
+    for (let j = a; j <= e; j++) {
+      const fn = A.fnAt.get(j);
+      if (fn !== undefined) { j = fn.body?.[1] ?? fn.expr![1]; continue; }
+      const t = toks[j]!;
+      const member = isP(j - 1, '.') || isP(j - 1, '?.');
+      if (t.k === 'id') {
+        if (member) continue;
+        if (t.v === 'new') return { at: j, what: 'a new expression' };
+        if (t.v === 'await' || t.v === 'yield') return { at: j, what: `${t.v}` };
+        if (t.v === 'delete') return { at: j, what: 'a delete' };
+        continue;
+      }
+      if (t.k === 'tplo') { if (j > a && A.isExprEnd(j - 1)) return { at: j, what: 'a tagged template (a call)' }; continue; }
+      if (t.k !== 'p') continue;
+      if (t.v === '${') return { at: j, what: 'a template with substitutions' };
+      if (t.v === '++' || t.v === '--') return { at: j, what: 'an update (++ / --)' };
+      if (ASSIGN_OPS.has(t.v) && !A.skipEq.has(j)) return { at: j, what: 'an assignment' };
+      if (isRegexStart(j, a)) return { at: j, what: 'a regular-expression literal' };
+      if (t.v === '(' && j > a) {
+        const c = callAt(j);
+        if (c !== null && (c === 'unknown' || !isZod(rootOf(c)))) return { at: j, what: `a call${chainText(c)}` };
+        if (c !== null) {
+          // A zod call must build a schema: the path from the import to this call is on the allowlists.
+          const zp = zodChainProblem(c, false);
+          if (zp !== null) return { at: j, what: `a zod call that does not build a schema (${zp})` };
+          const lastStep = c.steps[c.steps.length - 1];
+          const lastName = lastStep !== undefined && lastStep.kind !== 'call' ? lastStep.names[0] : undefined;
+          if (lastName === 'describe') {
+            const bad = A.splitTop(j + 1, match[j]! - 1).find(([p, q]) => p <= q && !isPrim(p, q));
+            if (bad !== undefined) return { at: bad[0], what: 'a zod describe() with an argument that is not a primitive (the description is kept in zod\'s registry)' };
+          }
+          if (lastName === 'default' || lastName === 'prefault' || lastName === 'catch') {
+            // zod keeps a default VALUE and hands out copies that share what is nested in it (`.default({ a: [] })`: every parse's `a` is one array)
+            // (a primitive literal or expression, a function, or the name of a module-scope const that is one)
+            const named = (x: number, y: number): boolean => {
+              const b = x === y && T(x)?.k === 'id' ? A.resolve(toks[x]!.v, x) : undefined;
+              return b !== undefined && b.kind !== 'import' && atModuleScope(b) && (b.fn !== undefined || (b.init !== undefined && (A.fnStartingAt(b.init[0], b.init[1]) !== undefined || isPrim(b.init[0], b.init[1]))));
+            };
+            const bad = A.splitTop(j + 1, match[j]! - 1).find(([p, q]) => { const [x, y] = strip(p, q); return x <= y && A.fnStartingAt(x, y) === undefined && !isPrim(x, y) && !named(x, y) && loadProblem(x, y) === null; });   // (a call or `new` inside it is reported as itself)
+            if (bad !== undefined) return { at: bad[0], what: `a zod ${lastName}() value that is not a primitive or a function (zod keeps it and every parse shares what is nested in it: pass a function that builds it)` };
+          }
+        }
+      }
+    }
+    return null;
+  };
+  /** Why a factory of this file (called at module load) is not one return of an object of functions and names, or null. */
+  const factoryProblem = (fn: Fn): string | null => {
+    if (fn.close > fn.open && A.top(fn.open + 1, fn.close - 1).some((j) => isP(j, '='))) return 'has a parameter default';
+    let r: readonly [number, number];
+    if (fn.expr !== undefined) r = fn.expr;
+    else {
+      const [b0, b1] = fn.body!;
+      if (!isW(b0 + 1, 'return')) return 'does more than return an object';
+      const e = A.exprEnd(b0 + 2, false);
+      const k = isP(e + 1, ';') ? e + 2 : e + 1;
+      if (k !== b1) return 'does more than return an object';
+      r = [b0 + 2, e];
+    }
+    const [a, e] = strip(r[0], r[1]);
+    if (!(isP(a, '{') && match[a] === e)) return 'does not return an object literal';
+    for (const [x, y] of A.splitTop(a + 1, e - 1)) {
+      if (x > y) continue;
+      if (x === y && T(x)?.k === 'id') continue;
+      const colon = A.top(x, y).find((j) => isP(j, ':'));
+      if (colon === x + 1 && (T(x)?.k === 'id' || T(x)?.k === 'str')) {
+        const [va, ve] = strip(colon + 1, y);
+        if (A.fnStartingAt(va, ve) !== undefined || (va <= ve && callFree(va, ve))) continue;
+      }
+      let k = x;
+      while (k < y && (isW(k, 'async') || isP(k, '*'))) k++;
+      const m = A.fnAt.get(k + 1);
+      if ((T(k)?.k === 'id' || T(k)?.k === 'str') && m !== undefined && (m.body?.[1] ?? m.expr?.[1]) === y) continue;
+      return 'returns an object with a member that is not a function, a method or a name';
+    }
+    return null;
+  };
+  const describeInit = (a: number, e: number): string => {
+    const t = toks[a]!;
+    if (isP(a, '[')) return 'an array literal';
+    if (isP(a, '{')) return 'an object literal';
+    if (isW(a, 'new')) return 'a new expression';
+    if (isW(a, 'class')) return 'a class expression';
+    if (isW(a, 'await')) return 'an await';
+    if (isRegexStart(a, a)) return 'a regular-expression literal';
+    if (t.k === 'tplo' && match[a] === e) return 'a template with substitutions';
+    const c = A.parseChain(a, e);
+    if (c.ok && c.steps.some((s) => s.kind === 'call')) return `a call${chainText(c)}`;
+    if (c.ok) return 'an alias of another value';
+    return 'an expression that is not immutable by construction';
+  };
+  /** A module-scope `const` initializer (or `export default` expression) [a0, e0], declared at token `at`. */
+  const checkInit = (name: string, at: number, a0: number, e0: number): void => {
+    const [a, e] = strip(a0, e0);
+    if (a > e || A.fnStartingAt(a, e) !== undefined || isPrim(a, e)) return;
+    const c = A.parseChain(a, e);
+    const b = c.ok ? rootOf(c) : undefined;
+    if (c.ok && c.steps.length > 0 && isZod(b)) {
+      const zp = zodChainProblem(c, true);
+      if (zp !== null) { flag(at, `module-scope const ${name} bound to a zod call that does not build a schema: ${zp} (allowed: the schema builders of ZOD_SCHEMA_FACTORIES and the methods of ZOD_SCHEMA_METHODS)`); return; }
+      const p = loadProblem(a, e);
+      if (p !== null) flag(p.at, `${p.what} evaluated at module load (in the zod schema ${name})`);
+      return;
+    }
+    const call = c.steps[0];
+    if (c.ok && c.steps.length === 1 && call !== undefined && call.kind === 'call' && call.open !== undefined && isDefiner(b)) {
+      for (const [x0, y0] of A.splitTop(call.open + 1, match[call.open]! - 1)) {
+        const [x, y] = strip(x0, y0);
+        if (x > y) continue;
+        const fc = A.parseChain(x, y);
+        const fcall = fc.steps[0];
+        const fb = fc.ok && fc.steps.length === 1 && fcall?.kind === 'call' ? rootOf(fc) : undefined;
+        if (fb !== undefined && fcall?.open !== undefined && isFactory(fb)) {
+          const fp = fb.kind === 'import' ? null : factoryProblem(fb.fn!);
+          if (fp !== null) flag(x, `${fb.name}() is called at module load and ${fp} (a factory's own locals and statements run once and would be shared by every call: it may only return an object of functions)`);
+          const p = loadProblem(fcall.open + 1, match[fcall.open]! - 1);
+          if (p !== null) flag(p.at, `${p.what} evaluated at module load (in the arguments of ${fb.name})`);
+          continue;
+        }
+        const p = loadProblem(x, y);
+        if (p !== null) flag(p.at, `${p.what} evaluated at module load (in the arguments of ${c.root.kind === 'id' ? c.root.name : 'a kit definer'})`);
+      }
+      return;
+    }
+    flag(at, `module-scope const ${name} bound to ${describeInit(a, e)}: module scope keeps no state between calls (allowed: ${C14_ALLOWED})`);
+  };
+
+  // The module-scope statements.
+  const TYPE_CONTINUES = new Set(['|', '&', '=', ':', '?', '<', ',', '=>', '.', 'extends', 'keyof', 'typeof', 'readonly', 'infer', 'is', 'in', 'as', 'unique']);
+  /** The last token of a type-level statement that starts at `s0`: a top-level `;`, or before a line that starts a new statement. */
+  const typeEnd = (s0: number): number => {
+    let last = s0;
+    for (let j = s0 + 1; j < n; j++) {
+      if (isP(j, ';')) return j;
+      const t = toks[j]!;
+      const prev = toks[j - 1]!;
+      if (t.nl && !TYPE_CONTINUES.has(prev.v) && !(t.k === 'id' && TYPE_CONTINUES.has(t.v)) && (t.k !== 'p' || ['(', '[', '{', '@', '!', '~', '++', '--', '+', '-', '/', '...'].includes(t.v))) return last;
+      last = A.isOpen(j) ? match[j]! : j;
+      j = last;
+    }
+    return n - 1;
+  };
+  /** The body's `}` of an interface, enum, class or namespace whose header starts at `s0` (a `{` inside `<…>` is a type). */
+  const braceEnd = (s0: number): number => {
+    let angle = 0;
+    for (let j = s0; j < n; j++) {
+      if (isP(j, '<')) angle++;
+      else if (isP(j, '>') || isP(j, '>>') || isP(j, '>>>')) angle = Math.max(0, angle - toks[j]!.v.length);
+      else if (isP(j, '{') && angle === 0) return match[j]! >= j ? match[j]! : n - 1;
+      else if (isP(j, ';') && angle === 0) return j;
+      if (A.isOpen(j)) j = match[j]!;
+    }
+    return n - 1;
+  };
+  const functionEnd = (s0: number): number => {
+    for (let j = s0; j < n; j++) {
+      const fn = A.fnAt.get(j);
+      if (fn !== undefined && isP(j, '(')) return fn.body?.[1] ?? fn.expr![1];
+      if (isP(j, ';') || isP(j, '{')) break;
+      if (A.isOpen(j)) j = match[j]!;
+    }
+    return typeEnd(s0);   // an overload signature
+  };
+  const importEnd = (s0: number): number => {
+    let e = n - 1;
+    for (let k = s0 + 1; k < n; k++) {
+      if (T(k)?.k === 'str' && (isW(k - 1, 'from') || isW(k - 1, 'import'))) { e = k; break; }
+      if (isP(k, ';')) return k;
+      if (isW(k, 'require') && isP(k + 1, '(')) { e = match[k + 1]!; break; }
+      if (A.isOpen(k)) k = match[k]!;
+    }
+    if ((isW(e + 1, 'with') || isW(e + 1, 'assert')) && isP(e + 2, '{')) e = match[e + 2]!;
+    return isP(e + 1, ';') ? e + 1 : e;
+  };
+  /** `const` / `let` / `var` at `kw`: checks each declarator; returns the statement's last token. */
+  const declarationEnd = (kw: number): number => {
+    const kind = toks[kw]!.v;
+    if (kind !== 'const') flag(kw, `module-scope ${kind}: a binding that can change keeps state between calls (use const, bound to ${C14_ALLOWED})`);
+    let j = kw + 1;
+    for (;;) {
+      let name = '';
+      if (isP(j, '{') || isP(j, '[')) {
+        if (kind === 'const') flag(j, `module-scope destructuring: bind each name to ${C14_ALLOWED}`);
+        j = match[j]! + 1;
+      } else if (T(j)?.k === 'id') { name = toks[j]!.v; j++; } else return j - 1;
+      if (isP(j, '!')) j++;
+      if (isP(j, ':')) j = A.skipType(j + 1, false);
+      if (isP(j, '=')) {
+        const a = j + 1;
+        const e = A.exprEnd(a, true);
+        if (kind === 'const' && name !== '') checkInit(name, a, a, e);
+        j = e + 1;
+      }
+      if (isP(j, ',')) { j++; continue; }
+      return isP(j, ';') ? j : j - 1;
+    }
+  };
+  const STATEMENT = 'module-scope statement: code that runs once at module load (only imports, types, functions and constants may stand at module scope)';
+  /** The statement that starts at `i` (after any `export`): checked; returns its last token. */
+  const statement = (i: number): number => {
+    const t = toks[i]!;
+    const w = t.k === 'id' ? t.v : '';
+    if (isP(i, ';')) return i;
+    if (w === 'import' && !isP(i + 1, '(') && !isP(i + 1, '.')) return importEnd(i);
+    if (w === 'export') {
+      const j = i + 1;
+      if (isP(j, '{') || (isW(j, 'type') && isP(j + 1, '{'))) {
+        let e = isP(j, '{') ? match[j]! : match[j + 1]!;
+        if (isW(e + 1, 'from') && T(e + 2)?.k === 'str') e += 2;
+        return isP(e + 1, ';') ? e + 1 : e;
+      }
+      if (isP(j, '*') || (isW(j, 'type') && isP(j + 1, '*'))) return importEnd(j);
+      if (isW(j, 'as') || isW(j, 'import')) return isW(j, 'import') ? importEnd(j) : typeEnd(j);
+      if (isP(j, '=') || isW(j, 'default')) {
+        const a = j + 1;
+        if (isW(a, 'function') || (isW(a, 'async') && isW(a + 1, 'function')) || isW(a, 'class') || isW(a, 'abstract') || isW(a, 'interface')) return statement(a);
+        const e = A.exprEnd(a, false);
+        checkInit(isP(j, '=') ? 'export =' : 'default', a, a, e);
+        return isP(e + 1, ';') ? e + 1 : e;
+      }
+      return statement(j);
+    }
+    if (w === 'type' && T(i + 1)?.k === 'id' && (isP(i + 2, '=') || isP(i + 2, '<'))) return typeEnd(i);
+    if (w === 'declare' && !isP(i + 1, '=') && !isP(i + 1, '(') && !isP(i + 1, '.')) return typeEnd(i);
+    if (w === 'interface' && T(i + 1)?.k === 'id') return braceEnd(i);
+    if (w === 'enum' && T(i + 1)?.k === 'id') return braceEnd(i);
+    if (w === 'const' && isW(i + 1, 'enum')) return braceEnd(i);
+    if (w === 'abstract' && isW(i + 1, 'class')) return braceEnd(i);
+    if (w === 'class' && !isP(i + 1, '.')) return braceEnd(i);   // C17 refuses it
+    if (w === 'function' || (w === 'async' && isW(i + 1, 'function'))) return functionEnd(i);
+    if ((w === 'const' || w === 'let' || w === 'var') && (T(i + 1)?.k === 'id' || isP(i + 1, '{') || isP(i + 1, '[')) && !isP(i + 2, '.')) {
+      if (isW(i + 1, 'enum')) return braceEnd(i);
+      return declarationEnd(i);
+    }
+    if ((w === 'namespace' || w === 'module') && (T(i + 1)?.k === 'id' || T(i + 1)?.k === 'str') && !isP(i + 1, '.')) {
+      flag(i, `module-scope ${w}: a namespace is an object that can hold state`);
+      return braceEnd(i);
+    }
+    flag(i, STATEMENT);
+    if (A.isOpen(i) && isP(i, '{')) return match[i]!;
+    return Math.max(i, A.exprEnd(i, false));
+  };
+  for (let i = 0; i < n;) {
+    if (A.parent[i] !== -1) { i++; continue; }
+    i = Math.max(i, statement(i)) + 1;
+  }
+
+  // Writes into module-scope state: a module-scope binding re-assigned, and C10 / C11 with module-scope bindings shared.
+  for (const w of A.writes) {
+    const [s0, e] = strip(w.s, w.e);
+    if (s0 !== e || T(s0)?.k !== 'id') continue;
+    const b = A.resolve(toks[s0]!.v, s0);
+    if (b !== undefined && b.kind !== 'import' && atModuleScope(b)) flag(w.at, `${w.op} of the module-scope binding ${toks[s0]!.v} (module scope keeps no state between calls)`);
+  }
+  const key = (x: Violation): string => `${x.line}|${x.rule}`;
+  const before = new Set([...realmWrites(file, A), ...realmCalls(file, A)].map(key));
+  for (const x of [...realmWrites(file, S), ...realmCalls(file, S)]) {
+    if (!before.has(key(x))) v.push({ ...x, rule: `C14 write into module-scope state (${x.rule.replace(/^C1[01] /, '')})` });
+  }
+
+  // zod's registries, anywhere in the file (a registry, and the metadata zod keeps in one, outlive the call: C13 already
+  // refuses globalRegistry and config): the name `registry` in any spelling, and `meta` called with an argument.
+  const REG = 'zod registry: a registry holds what is put into it for the life of the process';
+  for (let i = 0; i < n; i++) {
+    const t = toks[i]!;
+    if (t.k === 'id' && t.v === 'registry') flag(i, `${REG} (the name registry)`);
+    else if (t.k === 'str' && isP(i - 1, '[') && match[i - 1] === i + 1 && (A.isExprEnd(i - 2) || isP(i - 2, '?.')) && literalValues(t.v).includes('registry')) flag(i, `${REG} (the member 'registry')`);
+  }
+  for (let i = 0; i < n; i++) {
+    const t = toks[i]!;
+    if (t.k === 'tplo' && isP(i - 1, '[') && match[i - 1] === i + 2 && T(i + 1)?.k === 'tplc' && (A.isExprEnd(i - 2) || isP(i - 2, '?.'))
+      && literalValues(A.s.noComments.slice(t.at + 1, toks[i + 1]!.at)).includes('registry')) flag(i, `${REG} (the member \`registry\`)`);
+  }
+  for (const b of A.bindings) if (b.kind === 'import' && b.imported === 'registry') flag(b.at, `${REG} (registry imported by name)`);
+  // The zod namespace is used only as the base of a member access (`z.string()`, `z['string']`), never as a value that
+  // can be enumerated, passed on or stored (`Object.values(z)`, `configure(z)`, `const zz = z`), and its core, locales and
+  // util namespaces (which hold the registry and the configuration) are not reached.
+  for (let i = 0; i < n; i++) {
+    const t = toks[i]!;
+    if (t.k !== 'id' || isP(i - 1, '.') || isP(i - 1, '?.')) continue;
+    const b = A.resolve(t.v, i);
+    if (b === undefined || b.at === i || !isZod(b) || !['z', 'default', '*'].includes(b.imported ?? '')) continue;
+    if (isW(i - 1, 'typeof') || isW(i - 1, 'as')) continue;   // a type position, or the local name in `import { z as zod }`
+    const nx = toks[i + 1];
+    if (nx === undefined || nx.k !== 'p' || !['.', '?.', '['].includes(nx.v)) { flag(i, `the zod namespace ${t.v} used as a value (use it only as z.member: a value can be enumerated, passed on or stored)`); continue; }
+    const member = isP(i + 1, '[') ? (T(i + 2)?.k === 'str' && match[i + 1] === i + 3 ? literalValues(toks[i + 2]!.v)[0] : undefined) : T(i + 2)?.v;
+    if (member !== undefined && ['core', 'locales', 'util'].includes(member)) flag(i, `the zod namespace ${member} reaches zod's registry and global configuration`);
+  }
+  for (const open of [...A.destructuredFrom.map((p) => p.open), ...A.assignPatterns.map((p) => p.open), ...A.paramPatterns]) {
+    if (A.patternKeys(open).includes('registry')) flag(open, `${REG} (registry taken by destructuring)`);
+  }
+  for (let i = 0; i < n; i++) {
+    if (!isP(i, '(') || match[i]! <= i || A.fnAt.has(i)) continue;
+    const c = callAt(i);
+    if (c === null || c === 'unknown') continue;
+    const last = c.steps[c.steps.length - 1];
+    const bare = last === undefined && c.root.kind === 'id' ? A.resolve(c.root.name, c.root.at) : undefined;
+    const isMeta = (last !== undefined && last.kind !== 'call' && last.names.includes('meta'))
+      || (bare !== undefined && (bare.kind === 'import' ? bare.imported === 'meta' : bare.key === 'meta'));
+    if (isMeta && A.splitTop(i + 1, match[i]! - 1).some(([x, y]) => x <= y)) flag(i, 'zod metadata write: .meta(data) keeps the object in a zod registry for the life of the process (a description is .describe(string))');
+  }
+  return v;
+}
+
+/**
+ * C15 NOTHING SCHEDULED BEYOND THE CALL. Intent: a connector's work ends when its method's promise settles: nothing it
+ * starts runs later, and it holds no weak or finalization reference. Flags the names on SCHEDULING_NAMES anywhere in code
+ * (a call, a value, a member, a key, a type; escaped spellings decode to the name) and as a quoted bracket key
+ * (`o['setTimeout']`): the timers (setTimeout, setInterval, setImmediate and their clear functions), queueMicrotask,
+ * WeakRef, FinalizationRegistry, MessageChannel / MessagePort (a message is delivered in a later task), addEventListener
+ * / removeEventListener (a listener runs when its event fires: an AbortSignal's 'abort', the global
+ * 'unhandledrejection'), AbortSignal (`AbortSignal.timeout` arms a timer), Atomics (`waitAsync`) and waitUntil (how a
+ * Workers context outlives its response). `scheduler` is C2's. WeakMap and WeakSet are NOT on the list: inside a method
+ * they are per-call containers like Map, and at module scope C14 already refuses them (a `new` expression).
+ * CANNOT SEE: a promise the method starts and neither awaits nor returns (`void h.http(…).then(use)`): whether a promise
+ * outlives the method is not decidable from tokens without flagging honest code; the handles refusing use after the call
+ * ends are what stands behind it.
+ */
+function realmScheduling(file: string, A: Realm): Violation[] {
+  const v: Violation[] = [];
+  const line = (i: number): number => lineOf(A.s.code, A.toks[i]!.at);
+  const what = '(nothing a connector starts may run after its method returns)';
+  for (let i = 0; i < A.n; i++) {
+    const t = A.toks[i]!;
+    if (t.k === 'id' && SCHEDULING_NAMES.includes(t.v)) v.push({ file, line: line(i), rule: `C15 ${t.v} ${what}` });
+  }
+  for (const m of A.s.noComments.matchAll(QUOTED_KEY(SCHEDULING_NAMES))) v.push({ file, line: lineOf(A.s.noComments, m.index ?? 0), rule: `C15 ${m[2]} (quoted key) ${what}` });
+  return v;
+}
+
+/**
+ * C16 NO ACCESSOR BY ANY ROUTE. Intent: a connector creates no accessor property, by syntax or through any API that takes
+ * a property descriptor. Flags `create` read off any object (`.create`, `?.create`, `['create']`) unless it is called at
+ * once with exactly one argument and no spread: `Object.create(proto)` stays allowed, while `Object.create(p, descriptors)`,
+ * `Object.create(...args)`, `Object.create.call(…)`, `const c = Object.create` and `[Object.create]` are refused (the
+ * receiver is not resolved, so an alias of Object or a default parameter cannot hide it); and `create` taken by
+ * destructuring (a declaration, an assignment, a parameter). The other routes are refused by earlier rules (pinned in
+ * connector-rules.test.ts): `get` / `set` / `accessor` syntax (C11), Object.defineProperty / defineProperties and
+ * `__defineGetter__` / `__defineSetter__` (C4), Reflect and Proxy (C2), Error.captureStackTrace, which installs a `stack`
+ * accessor (C13), and classes (C17). CANNOT SEE: a descriptor-taking function of another module (the kit and the
+ * protocol modules export none).
+ */
+function realmAccessorRoutes(file: string, A: Realm): Violation[] {
+  const v: Violation[] = [];
+  const { isP } = A;
+  const line = (i: number): number => lineOf(A.s.code, A.toks[i]!.at);
+  for (let i = 0; i < A.n; i++) {
+    const t = A.toks[i]!;
+    let after = -1;
+    if (t.k === 'id' && t.v === 'create' && (isP(i - 1, '.') || isP(i - 1, '?.'))) after = i + 1;
+    else if (t.k === 'str' && isP(i - 1, '[') && A.match[i - 1] === i + 1 && (A.isExprEnd(i - 2) || isP(i - 2, '?.')) && literalValues(t.v).includes('create')) after = i + 2;
+    if (after < 0) continue;
+    const open = isP(after, '(') ? after : isP(after, '?.') && isP(after + 1, '(') ? after + 1 : -1;
+    if (open < 0) { v.push({ file, line: line(i), rule: 'C16 create read without a direct one-argument call (Object.create\'s second argument is a property-descriptor map, which can define accessors)' }); continue; }
+    const args = A.splitTop(open + 1, A.match[open]! - 1).filter(([a, b]) => a <= b);
+    if (args.length !== 1 || isP(args[0]![0], '...')) v.push({ file, line: line(i), rule: 'C16 create called with a property-descriptor map or a spread argument (it can define accessors)' });
+  }
+  for (const open of [...A.destructuredFrom.map((p) => p.open), ...A.assignPatterns.map((p) => p.open), ...A.paramPatterns]) {
+    if (A.patternKeys(open).includes('create')) v.push({ file, line: line(open), rule: 'C16 create taken by destructuring (Object.create must be called directly, with one argument)' });
+  }
+  return v;
+}
+
+/**
+ * C17 NO CLASS, NO SUPER. Intent: a connector is plain functions and object literals. `super` reaches a shared object
+ * (`super.push` in a class extending Array IS Array.prototype.push; in an object literal's method it is Object.prototype),
+ * and C10 / C11 read `super` as the class's own fresh object; a class body also keeps static state across calls and is
+ * the one place C10 trusts `this`. Flags the keywords `class` and `super` anywhere in code (declarations, expressions,
+ * `super(…)`, `super.x`, `super['x']`), not a member or a key named so (`o.class`, `{ class: 'read' }`).
+ */
+function realmClasses(file: string, A: Realm): Violation[] {
+  const v: Violation[] = [];
+  const { isP } = A;
+  const line = (i: number): number => lineOf(A.s.code, A.toks[i]!.at);
+  for (let i = 0; i < A.n; i++) {
+    const t = A.toks[i]!;
+    if (t.k !== 'id' || (t.v !== 'class' && t.v !== 'super') || isP(i - 1, '.') || isP(i - 1, '?.')) continue;
+    if (isP(i + 1, ':') || (isP(i + 1, '?') && isP(i + 2, ':'))) continue;   // a key or a type member named so
+    v.push({ file, line: line(i), rule: t.v === 'class' ? 'C17 class (connectors are functions and object literals: a class keeps static state and reaches shared prototypes)' : 'C17 super (it reaches a shared prototype object: super.push is Array.prototype.push)' });
+  }
+  return v;
+}
+
+/** C14–C17 for one file (files outside src/connectors/ are not subject to them); part of connectorRulesAll. */
+export function connectorStateRules(file: string, src: string): Violation[] {
+  if (!file.startsWith(CONNECTOR_DIR)) return [];
+  const A = analyzeRealm(src);
+  return dedupe([...realmModuleState(file, A, analyzeRealm(src, true)), ...realmScheduling(file, A), ...realmAccessorRoutes(file, A), ...realmClasses(file, A)]);
 }
