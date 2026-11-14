@@ -23,8 +23,14 @@ const ALL_CONNECTOR_FILES: ReadonlyMap<string, string> = new Map(
 );
 const DECLS: readonly (readonly [string, ConnectorManifestDecl])[] = Object.entries(CONNECTOR_DECLS);
 const IDS = DECLS.map(([id]) => id);
-/** The connector code beside the manifests: exactly the two IMAP connectors' `index.ts` (each held to C0 to C13 elsewhere). */
-const CONNECTOR_CODE_FILES: readonly string[] = ['src/connectors/icloud-mail/index.ts', 'src/connectors/imap/index.ts'];
+/**
+ * The connector code beside the manifests: exactly the two IMAP connectors' and the two linked HTTP connectors' `index.ts`
+ * (each held to the connector rules in connector-rules.test.ts). One exact file per directory: anything else under
+ * src/connectors/ fails the first test below.
+ */
+const CONNECTOR_CODE_FILES: readonly string[] = [
+  'src/connectors/gmail-mail/index.ts', 'src/connectors/graph-mail/index.ts', 'src/connectors/icloud-mail/index.ts', 'src/connectors/imap/index.ts',
+];
 /** The manifests: exactly one `manifest.ts` per registered connector. */
 const MANIFEST_FILES: ReadonlyMap<string, string> = new Map([...SRC_FILES].filter(([f]) => IDS.some((id) => f === `src/connectors/${id}/manifest.ts`)));
 const EXPORT_NAMES: Readonly<Record<string, string>> = {
@@ -35,7 +41,7 @@ const EXPORT_NAMES: Readonly<Record<string, string>> = {
 const routesOf = (d: ConnectorManifestDecl): readonly RouteSpec[] => (d.egress.http ?? []).flatMap((e) => e.routes);
 
 describe('the manifest files pass the connector rules as they stand', () => {
-  it('src/connectors/ holds exactly one manifest.ts per registered connector, the two IMAP connectors\' index.ts, and nothing else', () => {
+  it('src/connectors/ holds exactly one manifest.ts per registered connector, the index.ts of the two IMAP and the two linked HTTP connectors, and nothing else', () => {
     expect(IDS).toHaveLength(8);
     expect([...ALL_CONNECTOR_FILES.keys()].sort()).toEqual([...IDS.map((id) => `src/connectors/${id}/manifest.ts`), ...CONNECTOR_CODE_FILES].sort());
     expect([...MANIFEST_FILES.keys()].sort()).toEqual(IDS.map((id) => `src/connectors/${id}/manifest.ts`).sort());

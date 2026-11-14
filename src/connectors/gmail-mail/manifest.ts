@@ -1,8 +1,10 @@
-// The Gmail connector's DECLARATION (GATEWAY-CONTRACTS C§3; GATEWAY-P4c plan §4, §7 W3). Declaration only: no capability
-// probe, no factory and no connector code yet. On the live path only
-// the observe-mode decorator (`gateway/checked-egress.ts`) reads it.
+// The Gmail connector's DECLARATION (GATEWAY-CONTRACTS C§3; GATEWAY-P4c plan §4, §7 W3), ENFORCED: the connector reaches
+// the Gmail API only through its per-call handles, and a handle sends a request only if the route checker compiled from
+// this declaration (src/gateway/routes.ts) accepts it; anything else is refused before any token is read
+// (internal{route_refused|host_refused}). The observe-mode decorator (`gateway/checked-egress.ts`) still checks the same
+// traffic as a third, silent layer.
 //
-// Read-only in P4c: the routes are an exact inventory of the Gmail API GETs today's code sends (src/linked/gmail.ts
+// Read-only: the routes are an exact inventory of the Gmail API GETs today's code sends (src/linked/gmail.ts
 // through src/gateway/oauth/access.ts api.get / api.getJson): the label list, one label (its counts), one page of message
 // ids, and one message in the metadata / minimal form or in the raw / full form. Every path is under
 // /gmail/v1/users/me/ (as egress already requires). Paths carry an already-encoded query (contract amendment A2). The
@@ -12,7 +14,8 @@
 // draft, settings or delete route exists (SEC-109; writes are P9).
 //
 // Response limits equal today's per-call values: LIMITS.linkedJsonMaxBytes, and LIMITS.linkedRawMaxBytes for the raw and
-// full forms. A label id is today's LABEL_ID_RE, a message id GMAIL_ID_RE (lowercase hex), both unchanged by encoding.
+// full forms. A label id is today's LABEL_ID_RE, a message id GMAIL_ID_RE (lowercase hex), both unchanged by encoding:
+// no Gmail id can contain '/', so no route declares `encodedSlash` (amendment A-M15) and every `%2F` is refused here.
 import { z } from 'zod';
 import { defineConnectorDecl } from '../../gateway/kit';
 
@@ -58,6 +61,24 @@ export const gmailMail = defineConnectorDecl({
       ],
     }],
   },
-  limits: { concurrency: 4, requestMs: 20_000, maxResponseBytes: 6_291_456 },
+  // Requests in flight per call: 5, exactly the fan-out width of the code this connector replaces (src/linked/gmail.ts
+  // before it became a facade: mapLimit with LIMITS.linkedConcurrency, five label counts or five metadata reads at once;
+  // the connector uses KIT_LIMITS.linkedConcurrency, tied to it), so nothing waits behind the handle. Not 4 (an amendment
+  // of the contract's LimitsDecl.concurrency): under 4 the fifth worker's request reached the token vault later than
+  // today's did, which could start a second token refresh, rotate and write a refresh token, and send a request after the
+  // call had already failed. It stays a real bound: a sixth request would wait. Five is within the platform's six
+  // connections waiting for response headers per invocation (Workers limits, "Simultaneous open connections").
+  //
+  // Requests per call (requestsPerCall): 52, exactly the most the replaced code could send in one tool call, so no
+  // legitimate call is refused and a connector that loops is cut there (each request can cost a token refresh and a
+  // refresh-token write below the handle). Per tool, from that code's caps:
+  //  - mail_list_folders: the label listing and at most LIMITS.linkedFolderCountsMax = 50 label-count reads: 51;
+  //  - mail_search: the label listing (only for a folder named by a label's name or id), one message-id page, and one
+  //    metadata read per listed id, at most the search limit LIMITS.mailSearchMax = 50: 1 + 1 + 50 = 52;
+  //  - mail_get: the minimal read, the raw read (tried when the size is unknown or at most 4 MiB; too large → the full
+  //    form) and the full form: 3;
+  //  - mail_get_attachment: the minimal read and the raw read: 2.
+  // The maximum is 52. The vault's own refresh and single retry happen below the handle and are not counted.
+  limits: { concurrency: 5, requestMs: 20_000, maxResponseBytes: 6_291_456, requestsPerCall: 52 },
   baseCapabilities: ['mail.containers.labels', 'mail.ids.stable', 'mail.search.unread', 'mail.search.flagged', 'mail.search.ordered'],
 });

@@ -346,6 +346,9 @@ src/mail/service.ts           M  createMailService: since D4c-mail-2 a facade (c
 src/gateway/call-context.ts   M  runMailCall: the call's IMAP session, handles, checked connector and call context (D4c-mail-2)
 src/categories/mail/**        M  the mail category: data model, module, hooks, operations, the iCloud presenter (D4c-mail-2)
 src/connectors/{imap,icloud-mail}/index.ts  M  the IMAP connector and its iCloud preset: every IMAP command of the mail tools (D4c-mail-2)
+src/linked/{graph,gmail}.ts   M  the work-mail services: since D4c-mail-3 facades (checks, then one runLinkedMailCall in gateway/call-context.ts)
+src/connectors/{graph-mail,gmail-mail}/index.ts  M  the work-mail connectors: every Graph and Gmail request, checked by the request checker before any token (D4c-mail-3)
+src/protocols/mailrest/{graph,gmail}.ts  M  the work-mail connectors' pure provider helpers (D4c-mail-3)
 src/calendar/caldav.ts        C  CalDAV requests, collection sharing/privilege probe
 src/protocols/ical/ical-map.ts      C  VEVENT ↔ DTO, read-modify-write, param sanitizing, assertParticipants
 src/protocols/ical/recurrence.ts    C  instance expansion (RecurIterator under the guard's budgets; zone caps)
@@ -1768,6 +1771,13 @@ and never upstream text.
 
 ### 14.5 Services (`linked/graph.ts`, `linked/gmail.ts`)
 Both implement `ReadMailService` (`listFolders`, `search`, `get`, `getAttachment`) with the iCloud DTOs.
+*(2026-11-14, D4c-mail-3: both files are now facades. They keep the family check, the link read and the input checks,
+then hand each call to the mail category's linked call path (`runLinkedMailCall` in `src/gateway/call-context.ts`), where
+the `graph-mail` or `gmail-mail` connector (`src/connectors/`) builds every request, the gateway's request checker refuses
+any request its declaration does not list before a token is fetched, and per-provider presenters
+(`src/categories/mail/present/`) build the results. The behaviour below is unchanged apart from the declared differences
+in GATEWAY-CONTRACTS.md C§21.9; in particular a Graph folder listing's next page is now also rebuilt from the paging
+link's token rather than followed as given.)*
 - **Ids.** `mo1.` + base64url(Graph immutable id); `mg1.` + Gmail hex id. Cursors of kind `graph` / `gmail` carry the
   folder reference and the provider's page token only (the bridge rebuilds every request; a `nextLink` is never
   followed as given).

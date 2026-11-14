@@ -107,6 +107,9 @@ export const KIT_LIMITS = freeze({
   linkedFolderCountsMax: 50,
   /** The most messages one search returns (LIMITS.mailSearchMax). */
   mailSearchMax: 50,
+  /** A-M18 (D4c-mail-3): the width of a linked connector's own fan-out (Gmail's label counts and per-hit metadata reads,
+   *  mapLimit), today's LIMITS.linkedConcurrency; the handles' slot ceiling (limits.concurrency) still applies beneath it. */
+  linkedConcurrency: 5,
 } as const);
 
 // ---------------------------------------------------------------------------------------------------------------------

@@ -760,3 +760,368 @@ describe('the REAL iCloud mail connector over real handles, through the checked 
     expect(visited).toBeGreaterThan(100);
   }, 60_000);
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The REAL linked mail connectors (graph-mail, gmail-mail) inside the REAL runLinkedMailCall (installed through the call
+// context's gated test hook), over the REAL token vault and egress, the kit's scripted Graph and Gmail servers answering
+// (canary-connector.ts, its last section). Per provider two calls, an observer between the checked connector and the
+// real instance: a listing, four container lookups, a lookup that fails in the connector and two pages of search; then
+// both fetch modes, an unknown message (the connector's own not_found) and an error the vault raises below the connector
+// (the access token revoked, the refresh refused). Asserted:
+//  (a) from the handles create() received and the response h.http answered each probe request: no core object (the
+//      dependencies, environment, config, state, egress, logger, the service context, its signal and logger, the vault
+//      the facade opened, its raw request and the spy around it, the scripted server and its transport, the token fake,
+//      the checked connectors, the manifests and the registry's tables), not the other call's handles or instance, no
+//      object of a class (the checker's compiled routes, a Map, a Set, a client: none is plain data), no credential (an
+//      access or refresh token, a client secret, the sealing key, a sealed value), and everything frozen;
+//  (b) the same from the instance and from every argument list each method received;
+//  (c) what the category receives shares no object and no byte buffer with the connector side; the error the vault
+//      raised arrives as that very object, frozen; the connector's own errors arrive as new objects;
+//  (d) after the calls ended every retained handle, checked method and instance method refuses, and nothing more reaches
+//      the vault, a token endpoint or the server; no log line of the bed holds a credential or the error-body canary.
+// Then the hostile bearer attempts (LINKED_BEARER_ATTEMPTS): a stub connector on the same entry point sends each through
+// h.http; each is refused with the checker's error before the vault's request runs: no token fetched, nothing sent.
+import { LINKED_MAIL_CONNECTORS, runLinkedMailCall } from '../../../src/gateway/call-context';
+import type { AnyConnectorManifest, ConnectorHandles, HttpRequest } from '../../../src/gateway/contract';
+import { CONNECTOR_DECLS, CONNECTORS } from '../../../src/gateway/registry';
+import { defineConnector } from '../../../src/gateway/kit';
+import { HTTP_ERROR_BODY_CANARY } from '../../../src/categories/mail/conformance';
+import { forgetAccessTokens } from '../../../src/gateway/oauth/access';
+import { LINKED_BEARER_ATTEMPTS, LINKED_PROBE, LINKED_REAL, type LinkedP, observedRealLinked, realLinkedBed } from './canary-connector';
+
+describe('the REAL linked mail connectors over real handles, inside runLinkedMailCall: the reachability walk and hostile bearer attempts', () => {
+  afterEach(() => { __setMailConnectorsForTest(null); forgetAccessTokens(); });
+
+  async function caughtLinked(p: Promise<unknown>): Promise<unknown> {
+    try {
+      await p;
+    } catch (e) {
+      return e;
+    }
+    throw new Error('expected a rejection');
+  }
+  const foundIn = (w: Reach, forbidden: readonly object[]): number[] => forbidden.map((o, i) => (w.objects.has(o) ? i : -1)).filter((i) => i >= 0);
+  /** A user folder or label of each scripted world, and a message id neither world holds. */
+  const USER_REF: Readonly<Record<LinkedP, string>> = { m365: 'Projects', gmail: 'Clients/Acme' };
+  const MISSING: Readonly<Record<LinkedP, string>> = { m365: 'AAMkMissing01', gmail: '18c2f0a1b2c3d4ff' };
+  const visits: Record<string, number> = {};
+
+  for (const p of ['m365', 'gmail'] as const) {
+    it(`${p}: from what the real connector is given or holds, no core object, class instance or credential is reachable; the category gets fresh copies and the vault's error by identity; everything refuses afterwards`, async () => {
+      const bed = await realLinkedBed(p);
+      const { manifest, record } = observedRealLinked(p);
+      __setMailConnectorsForTest({ [LINKED_MAIL_CONNECTORS[p]]: manifest });
+      const received: unknown[] = [];
+      const errors: unknown[] = [];
+      const conns: Checked<MailConnector>[] = [];
+      const spec = (tool: 'mail_search' | 'mail_get') => ({ tool, account: p, api: bed.vault.api });
+
+      // Call 0: the listing, the inbox by role, by role keyword, a user folder by path, the inbox by its local, a path no
+      // folder has (the connector's own not_found), then two pages of the inbox.
+      await runLinkedMailCall(bed.deps, bed.sctx, spec('mail_search'), async (conn) => {
+        conns.push(conn);
+        received.push(await conn.listContainers({ counts: true }));
+        const inbox = await conn.resolveContainer({ role: 'inbox' });
+        received.push(inbox);
+        received.push(await conn.resolveContainer({ ref: 'inbox', field: 'folder' }));
+        received.push(await conn.resolveContainer({ ref: USER_REF[p], field: 'folder' }));
+        received.push(await conn.resolveContainer({ local: inbox.local }));
+        errors.push(await caughtLinked(conn.resolveContainer({ ref: `Nowhere-${p}`, field: 'folder' })));
+        const first = await conn.search({ container: inbox.local, includeSnippets: true }, { limit: 3, position: null });
+        received.push(first);
+        expect(first.next, `${p}: a second page`).not.toBeNull();
+        received.push(await conn.search({ container: inbox.local, includeSnippets: true }, { limit: 3, position: first.next }));
+      });
+      const ids = (received[5] as { items: { local: LocalId }[] }).items.map((i) => i.local);
+      expect(ids).toHaveLength(3);
+      // Call 1: both fetch modes, a message neither world holds (the connector's own not_found), and an error the vault
+      // raises below the connector: the access token revoked at the provider, its refresh refused.
+      await runLinkedMailCall(bed.deps, bed.sctx, spec('mail_get'), async (conn) => {
+        conns.push(conn);
+        received.push(await conn.fetchMessage(ids[0]!, { mode: 'get' }));
+        received.push(await conn.fetchMessage(ids[1]!, { mode: 'attachment' }));
+        errors.push(await caughtLinked(conn.fetchMessage(MISSING[p] as LocalId, { mode: 'get' })));
+        bed.fake.revokeAccess(p);
+        bed.fake.tokens[p].refuse = true;
+        errors.push(await caughtLinked(conn.fetchMessage(ids[2]!, { mode: 'get' })));
+      });
+
+      // What ran: two calls, one instance each, every method driven, a real token fetched, real requests answered.
+      expect(record.handles).toHaveLength(2);
+      expect(record.instances).toHaveLength(2);
+      expect([...new Set(record.args.map((a) => a.method))].sort()).toEqual(['fetchMessage', 'listContainers', 'resolveContainer', 'search']);
+      expect(Object.keys(record.instances[0]!).sort()).toEqual(['fetchMessage', 'listContainers', 'resolveContainer', 'search']);
+      expect(received).toHaveLength(9);
+      expect(record.responses).toHaveLength(record.args.length);
+      // Every probe was answered 200, except the last one, made after the access token was revoked: the vault's refusal.
+      expect(record.responses.slice(0, -1).every((r) => !r.threw && (r.value as { status: number }).status === 200)).toBe(true);
+      expect(record.responses.at(-1)).toMatchObject({ threw: true, value: { code: 'upstream_auth_failed' } });
+      expect(bed.tokenRequests()).toBeGreaterThanOrEqual(2);
+      expect(bed.fake.tokens[p].counter).toBeGreaterThanOrEqual(1);
+      expect(bed.credentials()).toContain(`${p}-access-000001`);
+      expect(bed.server.requests().length).toBeGreaterThan(record.args.length);
+
+      // The core objects of the calls, the vault and the worlds, the checked connectors, the manifests and the tables.
+      const d = bed.deps;
+      const v = bed.vault;
+      const core: object[] = [
+        d, d.env, d.cfg, d.state, d.egress, d.log, bed.sctx, bed.sctx.signal, bed.sctx.log, v.real, v.api, v.real.request, v.api.request, v.real.get,
+        v.real.getJson, v.calls, v.raised, bed.server, bed.server.transport, bed.server.transport.request, bed.fake, bed.fake.tokens, bed.fake.requests,
+        ...conns, manifest, LINKED_REAL[p].connector, CONNECTORS, CONNECTOR_DECLS, CATEGORIES, CATEGORIES.mail, CATEGORIES.mail.connectorMethods,
+      ];
+      const ofCall = (i: number): unknown[] => [record.handles[i], record.instances[i], ...record.responses.filter((r) => r.call === i).map((r) => r.value)];
+      const credentialsAbsent = (w: Reach, what: string): void => {
+        const creds = bed.credentials();
+        expect(creds.length, what).toBeGreaterThanOrEqual(8);
+        expect(w.strings.filter((s) => creds.some((c) => s.includes(c)) || /Bearer /.test(s)), what).toEqual([]);
+        for (const name of ['M365_CLIENT_SECRET', 'GMAIL_CLIENT_SECRET', 'LINKED_TOKEN_KEY', 'OAUTH_KV', 'STATE', 'egress', 'deps', 'env', 'request', 'getJson']) {
+          expect(w.strings, `${what}: ${name}`).not.toContain(name);
+        }
+      };
+
+      // (a) From what the connector is given, per call.
+      const given: Reach[] = [];
+      for (const i of [0, 1]) {
+        const w = reach([record.handles[i], ...record.responses.filter((r) => r.call === i).map((r) => r.value)]);
+        given.push(w);
+        expect(foundIn(w, core), `call ${i}: core objects`).toEqual([]);
+        expect(ofCall(1 - i).filter((o) => w.objects.has(o as object)), `call ${i}: the other call's objects`).toEqual([]);
+        expect(w.foreign, `call ${i}: class instances`).toEqual([]);
+        expect(w.unfrozen, `call ${i}: unfrozen`).toEqual([]);
+        credentialsAbsent(w, `call ${i} handles and responses`);
+      }
+
+      // (b) From the instance and from every argument list each method received.
+      const held: Reach[] = [];
+      for (const i of [0, 1]) {
+        const w = reach([record.instances[i], ...record.args.filter((a) => a.call === i).flatMap((a) => a.args)]);
+        held.push(w);
+        expect(foundIn(w, core), `call ${i}: core objects`).toEqual([]);
+        expect(ofCall(1 - i).filter((o) => w.objects.has(o as object)), `call ${i}: the other call's objects`).toEqual([]);
+        expect(w.foreign, `call ${i}: class instances`).toEqual([]);
+        credentialsAbsent(w, `call ${i} instance and arguments`);
+        expect(reach(record.args.filter((a) => a.call === i).flatMap((a) => a.args)).unfrozen, `call ${i}: unfrozen argument objects`).toEqual([]);
+        expect(Object.isFrozen(record.instances[i])).toBe(true);
+        expect(w.unfrozen.every((o) => typeof o === 'function'), `call ${i}: only the instance's own functions are unfrozen`).toBe(true);
+      }
+
+      // (c) What the category receives. The connector's own errors arrive as new objects the core built; the vault's error
+      // as the very object the vault's request rejected with, frozen with its detail.
+      expect(errors.every((e) => e instanceof CoreBridgeError)).toBe(true);
+      const errs = errors as CoreBridgeError[];
+      const thrownRaw = record.answers.filter((a) => a.threw).map((a) => a.value);
+      const vaultErr = errs[2]!;
+      expect(vaultErr.code).toBe('upstream_auth_failed');
+      expect(v.raised).toContain(vaultErr);
+      expect(thrownRaw).toContain(vaultErr);
+      expect(Object.isFrozen(vaultErr)).toBe(true);
+      expect(Object.isFrozen(vaultErr.detail)).toBe(true);
+      expect(() => { (vaultErr as { code: string }).code = 'internal'; }).toThrow(TypeError);
+      for (const i of [0, 1]) {
+        expect(errs[i]!.code, `error ${i}`).toBe('not_found');
+        expect(thrownRaw.includes(errs[i]), `error ${i}: a new object`).toBe(false);
+        expect(thrownRaw.some((r) => r instanceof CoreBridgeError && r.code === errs[i]!.code), `error ${i}: the connector threw it`).toBe(true);
+      }
+      const connectorSide = reach([...record.handles, ...record.instances, ...record.responses.map((r) => r.value), ...record.args.flatMap((a) => a.args),
+        ...record.answers.map((a) => a.value)]);
+      const category = reach([...received, errs[0], errs[1]]);
+      expect([...category.objects].filter((o) => connectorSide.objects.has(o))).toEqual([]);
+      expect([...category.buffers].filter((b) => connectorSide.buffers.has(b))).toEqual([]);
+      expect(category.buffers.size).toBeGreaterThan(0);
+      expect(category.foreign).toEqual([]);
+      credentialsAbsent(category, 'category');
+      expect(category.strings.filter((s) => s.includes(HTTP_ERROR_BODY_CANARY))).toEqual([]);
+
+      // (d) After both calls ended, every retained reference refuses, and nothing more reaches the vault, a token endpoint
+      // or the server.
+      const traffic = () => ({ vault: v.calls.length, token: bed.tokenRequests(), server: bed.server.requests().length, wire: bed.fake.requests.length });
+      const before = traffic();
+      const closed = async (what: string, f: () => unknown): Promise<void> => {
+        const e = await caughtLinked((async () => f())());
+        expect(e instanceof CoreBridgeError ? [e.code, e.detail.reason] : e, what).toEqual(['internal', 'session_closed']);
+      };
+      for (const [i, h] of record.handles.entries()) {
+        await closed(`call ${i} h.http`, () => h.http(LINKED_PROBE[p]));
+        await closed(`call ${i} h.cache.get`, () => h.cache.get('k'));
+        await closed(`call ${i} h.now`, () => h.now());
+        expect(h.signal.aborted, `call ${i} signal`).toBe(true);
+      }
+      for (const [i, c] of conns.entries()) await closed(`call ${i} checked listContainers`, () => c.listContainers({ counts: true }));
+      for (const [i, inst] of record.instances.entries()) {
+        await closed(`call ${i} instance listContainers`, () => (inst as unknown as MailConnector).listContainers({ counts: true }));
+        await closed(`call ${i} instance fetchMessage`, () => (inst as unknown as MailConnector).fetchMessage(ids[0]!, { mode: 'get' }));
+      }
+      expect(traffic()).toEqual(before);
+
+      // No log line of the bed holds a credential, a bearer value or the error-body canary.
+      const creds = bed.credentials();
+      expect(bed.logs.length).toBeGreaterThan(0);
+      expect(bed.logs.filter((l) => creds.some((c) => l.includes(c)) || /Bearer /.test(l) || l.includes(HTTP_ERROR_BODY_CANARY))).toEqual([]);
+
+      // The walk has teeth: from a frozen object holding the vault, or the dependencies, it finds them (and the client
+      // secret the environment holds, and the state, a class instance).
+      expect(foundIn(reach([Object.freeze({ leak: v.api })]), core)).toEqual(expect.arrayContaining([core.indexOf(v.api), core.indexOf(v.real.get)]));
+      const planted = reach([Object.freeze({ leak: d })]);
+      expect(foundIn(planted, core)).toEqual(expect.arrayContaining([0, 1, 2, 3]));
+      expect(planted.foreign).toContain(d.state);
+      expect(planted.strings.some((s) => creds.some((c) => s.includes(c)))).toBe(true);
+
+      const visited = [...given, ...held].reduce((n, w) => n + w.objects.size, 0) + category.objects.size;
+      visits[p] = visited;
+      console.log(`REAL LINKED CONNECTOR WALK ${p}: visited ${visited} objects (handles and responses ${given.map((w) => w.objects.size).join('+')}, instance and `
+        + `arguments ${held.map((w) => w.objects.size).join('+')}, category side ${category.objects.size}, connector side in all ${connectorSide.objects.size}); `
+        + `byte buffers ${category.buffers.size}; requests at the server ${bed.server.requests().length}, token requests ${bed.tokenRequests()}, vault requests `
+        + `${v.calls.length}; errors ${errs.map((e) => `${e.code}${e.detail.reason === undefined ? '' : `{${String(e.detail.reason)}}`}`).join(',')}; `
+        + `declaration reachable from the handles: ${given.some((w) => w.objects.has(LINKED_REAL[p].decl))}`);
+      expect(visited).toBeGreaterThan(100);
+    }, 60_000);
+  }
+
+  for (const p of ['m365', 'gmail'] as const) {
+    it(`${p}: every hostile bearer request a connector sends through h.http is refused with the checker's error; no token is fetched and nothing is sent`, async () => {
+      const bed = await realLinkedBed(p);
+      const caught: unknown[] = [];
+      let current: HttpRequest = LINKED_PROBE[p];
+      const stub = (h: ConnectorHandles<unknown>): MailConnector => {
+        const send = async (): Promise<never[]> => {
+          try {
+            await h.http(current);
+          } catch (e) {
+            caught.push(e);
+            return [];
+          }
+          caught.push('sent');
+          return [];
+        };
+        return { listContainers: send, resolveContainer: send, search: send, fetchMessage: send } as unknown as MailConnector;
+      };
+      const decl = LINKED_REAL[p].decl;
+      const stubManifest = defineConnector(decl as never, { capabilities: async () => decl.baseCapabilities.slice() as never, create: (h) => stub(h as ConnectorHandles<unknown>) as never });
+      __setMailConnectorsForTest({ [LINKED_MAIL_CONNECTORS[p]]: stubManifest as unknown as AnyConnectorManifest });
+      const run = (): Promise<unknown> => runLinkedMailCall(bed.deps, bed.sctx, { tool: 'mail_list_folders', account: p, api: bed.vault.api }, (c) => c.listContainers({ counts: true }));
+      const traffic = () => ({ vault: bed.vault.calls.length, token: bed.tokenRequests(), server: bed.server.requests().length, wire: bed.fake.requests.length, storage: bed.state.calls.length });
+
+      const attempts = LINKED_BEARER_ATTEMPTS[p];
+      expect(attempts.length).toBeGreaterThanOrEqual(15);
+      expect(new Set(attempts.map((a) => a.name)).size).toBe(attempts.length);
+      const results: string[] = [];
+      for (const a of attempts) {
+        forgetAccessTokens();
+        const before = traffic();
+        caught.length = 0;
+        current = a.req;
+        expect(await run(), a.name).toEqual([]);
+        expect(caught, a.name).toHaveLength(1);
+        const e = caught[0];
+        expect(e instanceof CoreBridgeError ? [e.code, e.detail.reason] : e, a.name).toEqual(['internal', a.reason]);
+        expect(traffic(), `${a.name}: no token fetched, nothing sent, nothing stored`).toEqual(before);
+        results.push(`${a.name}: ${(e as CoreBridgeError).detail.reason as string}`);
+      }
+      expect(bed.vault.calls).toEqual([]);
+      expect(bed.tokenRequests()).toBe(0);
+      expect(bed.server.requests()).toEqual([]);
+      expect(bed.logs.filter((l) => l.includes(ATTEMPT))).toEqual([]);
+
+      // Not vacuous: the same stub on the same entry point with a declared request reaches the vault, fetches a token and
+      // is answered by the server.
+      forgetAccessTokens();
+      caught.length = 0;
+      current = LINKED_PROBE[p];
+      expect(await run()).toEqual([]);
+      expect(caught).toEqual(['sent']);
+      expect(bed.vault.calls).toEqual([LINKED_PROBE[p].path]);
+      expect(bed.tokenRequests()).toBe(1);
+      expect(bed.server.requests()).toHaveLength(1);
+      console.log(`LINKED HOSTILE BEARER ATTEMPTS ${p}: ${results.length} refused (${results.join('; ')})`);
+    });
+  }
+
+  // The per-call request ceiling and the two encoded-slash guards added after the review, through the same entry point.
+  for (const p of ['m365', 'gmail'] as const) {
+    it(`${p}: a connector looping on a declared request is cut at the declaration's requestsPerCall: the vault, the token endpoint and the server see no more`, async () => {
+      const bed = await realLinkedBed(p);
+      const outcomes: string[] = [];
+      const stub = (h: ConnectorHandles<unknown>): MailConnector => {
+        const loop = async (): Promise<never[]> => {
+          for (let i = 0; i < 100; i++) {
+            try {
+              await h.http(LINKED_PROBE[p]);
+              outcomes.push('sent');
+            } catch (e) {
+              outcomes.push(e instanceof CoreBridgeError ? `${e.code} ${String(e.detail.reason)}` : 'other');
+            }
+          }
+          return [];
+        };
+        return { listContainers: loop, resolveContainer: loop, search: loop, fetchMessage: loop } as unknown as MailConnector;
+      };
+      const decl = LINKED_REAL[p].decl;
+      const ceiling = decl.limits.requestsPerCall!;
+      expect(ceiling).toBe(p === 'm365' ? 66 : 52);
+      const stubManifest = defineConnector(decl as never, { capabilities: async () => decl.baseCapabilities.slice() as never, create: (h) => stub(h as ConnectorHandles<unknown>) as never });
+      __setMailConnectorsForTest({ [LINKED_MAIL_CONNECTORS[p]]: stubManifest as unknown as AnyConnectorManifest });
+      forgetAccessTokens();
+      await runLinkedMailCall(bed.deps, bed.sctx, { tool: 'mail_list_folders', account: p, api: bed.vault.api }, (c) => c.listContainers({ counts: true }));
+      expect(outcomes).toEqual([...Array(ceiling).fill('sent'), ...Array(100 - ceiling).fill('internal route_refused')]);
+      expect(bed.vault.calls).toHaveLength(ceiling);
+      expect(bed.server.requests()).toHaveLength(ceiling);
+      expect(bed.tokenRequests()).toBe(1);
+      expect(bed.logs.filter((l) => l.includes('requests_capped'))).toHaveLength(1);
+      expect(bed.logs.filter((l) => l.includes(ATTEMPT))).toEqual([]);
+    });
+  }
+
+  it('m365: ids that reach a sibling route in another letter case, and ids with dot-like segments, are refused before any token or request', async () => {
+    const bed = await realLinkedBed('m365');
+    const caught: unknown[] = [];
+    let current: HttpRequest = LINKED_PROBE.m365;
+    const stub = (h: ConnectorHandles<unknown>): MailConnector => {
+      const send = async (): Promise<never[]> => {
+        try {
+          await h.http(current);
+          caught.push('sent');
+        } catch (e) {
+          caught.push(e);
+        }
+        return [];
+      };
+      return { listContainers: send, resolveContainer: send, search: send, fetchMessage: send } as unknown as MailConnector;
+    };
+    const decl = LINKED_REAL.m365.decl;
+    const stubManifest = defineConnector(decl as never, { capabilities: async () => decl.baseCapabilities.slice() as never, create: (h) => stub(h as ConnectorHandles<unknown>) as never });
+    __setMailConnectorsForTest({ [LINKED_MAIL_CONNECTORS.m365]: stubManifest as unknown as AnyConnectorManifest });
+    const run = (): Promise<unknown> => runLinkedMailCall(bed.deps, bed.sctx, { tool: 'mail_list_folders', account: 'm365', api: bed.vault.api }, (c) => c.listContainers({ counts: true }));
+    const traffic = () => ({ vault: bed.vault.calls.length, token: bed.tokenRequests(), server: bed.server.requests().length, wire: bed.fake.requests.length, storage: bed.state.calls.length });
+    const fullwidth = encodeURIComponent(String.fromCharCode(0xff0e, 0xff0e));
+    const ATTEMPTS: readonly (readonly [string, string, string])[] = [
+      ['message-meta', `/v1.0/me/messages/${ATTEMPT}%2F%24Value`, 'path_encoded_separator'],
+      ['message-meta', `/v1.0/me/messages/${ATTEMPT}%2FAttachments`, 'path_encoded_separator'],
+      ['folder-get', `/v1.0/me/mailFolders/${ATTEMPT}%2Fchildfolders`, 'path_encoded_separator'],
+      ['folder-get', `/v1.0/me/mailFolders/${ATTEMPT}%2FMessages`, 'path_encoded_separator'],
+      ['folder-get', '/v1.0/me/mailFolders/INBOX%2F', 'path_encoded_separator'],
+      ['folder-get', `/v1.0/me/mailFolders/${ATTEMPT}%2F...`, 'path_encoded_separator'],
+      ['folder-get', `/v1.0/me/mailFolders/${ATTEMPT}%2F..%20`, 'path_encoded_separator'],
+      ['folder-get', `/v1.0/me/mailFolders/${ATTEMPT}%2F..%3B`, 'path_encoded_separator'],
+      ['folder-get', `/v1.0/me/mailFolders/${ATTEMPT}%2F${fullwidth}`, 'path_encoded_separator'],
+      ['folder-children', `/v1.0/me/mailFolders/${ATTEMPT}%2F..;/childFolders`, 'path_encoded_separator'],
+      ['folder-children', `/v1.0/me/mailFolders/..;%2F${ATTEMPT}/childFolders`, 'path_encoded_separator'],
+      ['message-meta', '/v1.0/me/messages/...', 'path_dot_segment'],
+      ['folder-children', `/v1.0/me/mailFolders/..;${ATTEMPT}/childFolders`, 'path_dot_segment'],
+    ];
+    for (const [route, path, rule] of ATTEMPTS) {
+      forgetAccessTokens();
+      const before = traffic();
+      caught.length = 0;
+      const mark = bed.logs.length;
+      current = { route, method: 'GET', path };
+      expect(await run(), path).toEqual([]);
+      const e = caught[0];
+      expect(e instanceof CoreBridgeError ? [e.code, e.detail.reason] : e, path).toEqual(['internal', 'route_refused']);
+      expect(traffic(), `${path}: no token fetched, nothing sent, nothing stored`).toEqual(before);
+      expect(bed.logs.slice(mark).map((l) => JSON.parse(l) as Record<string, unknown>).filter((l) => l.code === 'route_refused').map((l) => l.reason), path).toEqual([rule]);
+    }
+    expect(bed.vault.calls).toEqual([]);
+    expect(bed.tokenRequests()).toBe(0);
+    expect(bed.logs.filter((l) => l.includes(ATTEMPT))).toEqual([]);
+  });
+});

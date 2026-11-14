@@ -500,6 +500,13 @@ Run these for each provider you set up in [DEPLOY.md §14](DEPLOY.md#14-optional
   - **If it fails:** rotate the exposed secret, unlink, report.
   - Observed: ______________________________
 
+- [ ] **10.8 Log searches on the first linked session after work mail is switched on**
+  - **Why:** since the update that moved work mail onto the connector layer (D4c-mail-3, [DEPLOY.md section 21](DEPLOY.md#21-updating-a-live-deployment-d4c-mail-3-linked-mail-enforcing)), every work-mail request is checked against a declared list before it is sent, and that code has never run on a real account: real Microsoft 365 ids and paging links have never been observed. By the time work mail is switched on, a rollback no longer returns to the old work-mail code, so a problem found here is answered by a fix deploy.
+  - **Do:** after 10.4 (a folder listing, a search with a second page, opening a message and reading an attachment, per provider), search the captured output and the dashboard logs for the session for: `"code":"route_refused"` and `"code":"host_refused"` (including `"reason":"requests_capped"`); `"reason":"connector_output_invalid"`, `"reason":"connector_error"`, `"reason":"core_error_altered"` and `"reason":"core_error_detail_dropped"`, each with `"connector":"graph-mail"` or `"connector":"gmail-mail"`; and `"code":"skip_malformed"` and `"code":"page"` with `"connector":"graph-mail"`.
+  - **Expected:** none of them. (A `"reason":"status"` line from `graph` or `gmail` is a provider error answer and is explained by the tool's result.)
+  - **If it fails:** copy each line with its time and the call that produced it, and report it. If work-mail reads that should work fail, switch the account off (`CAP_*_MAIL_READ = "false"`, deploy) until a fix deploy, usually to the connector's declaration or the connector, is ready. A `skip_malformed` or `page` line with folders missing from the listing is reported the same way.
+  - Observed: ______________________________
+
 ---
 
 ## Index of unverified items

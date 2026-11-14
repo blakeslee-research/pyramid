@@ -573,6 +573,7 @@ describe('differential: fetchMessage against the old service\'s mail_get, mail_g
         continue;
       }
       const f = conn.value!;
+      if (f.mode !== 'attachment') throw new Error('expected the attachment form');
       const mine = await settle(() => extractAttachment(f.bytes, index, { sizeBytes: f.sizeBytes, maxChars: MAX_CHARS }));
       if (svc.error !== undefined) expect(errorOf(mine.error)).toEqual(errorOf(svc.error));
       else expect(mine.value).toEqual(svc.value);
@@ -747,7 +748,8 @@ describe('the imap manifest and its instances', () => {
     expect(imapConnector.decl).toBe(CONNECTOR_DECLS.imap);
     expect(CONNECTORS.imap).toBe(imapConnector);
     expect(Object.isFrozen(imapConnector)).toBe(true);
-    expect(Object.keys(CONNECTORS).sort()).toEqual(['icloud-mail', 'imap']);
+    // The two IMAP connectors and the two linked HTTP connectors; the DAV connectors have no code yet.
+    expect(Object.keys(CONNECTORS).sort()).toEqual(['gmail-mail', 'graph-mail', 'icloud-mail', 'imap']);
   });
 
   it('create() makes no request and two instances share no state (each its own methods, each on its own call)', async () => {

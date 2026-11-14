@@ -2128,10 +2128,10 @@ describe('the gateway network rule itself (precision)', () => {
 // REACH. Modules that only pinned files may use are listed in REACH_PINS with the files under src/ allowed to VALUE-import
 // each (type-only imports are erased and allowed): the connector handles (only the call context builds them), the
 // inspectors (only the handles run them), and the category kit (it re-exports the untrusted-text constructor: the audit
-// builder, the mail category module and the iCloud mail presenter use it; a connector never does). A later step adds an
-// importer to these lists only in its own reviewed commit. A test also pins the live bundle directly: the exact
-// value-import closure of the entry module, which reaches the handles only through the call context and never holds the
-// mail conformance cases.
+// builder, the mail category module and the iCloud and Graph mail presenters use it; a connector never does; the Gmail
+// presenter builds untrusted text only through the shared protocol helpers). A later step adds an importer to these
+// lists only in its own reviewed commit. A test also pins the live bundle directly: the exact value-import closure of the
+// entry module, which reaches the handles only through the call context and never holds the mail conformance cases.
 import { valueImportClosure } from './scan-lib';
 
 export const ENTRY_FILE = 'src/index.ts';
@@ -2144,7 +2144,7 @@ export const REGISTRY_MODULE = 'src/gateway/registry.ts';
 export const REACH_PINS: Readonly<Record<string, readonly string[]>> = {
   'src/gateway/handles': ['src/gateway/call-context.ts'],
   'src/gateway/inspect': ['src/gateway/handles.ts'],
-  'src/gateway/category-kit': ['src/mcp/audit.ts', 'src/categories/mail/module.ts', 'src/categories/mail/present/icloud.ts'],
+  'src/gateway/category-kit': ['src/mcp/audit.ts', 'src/categories/mail/module.ts', 'src/categories/mail/present/icloud.ts', 'src/categories/mail/present/graph.ts'],
 };
 
 const valueTargets = (files: ReadonlyMap<string, string>, file: string, src: string): { target: string | null; spec: string | null; line: number; typeOnly: boolean }[] =>
@@ -2293,27 +2293,36 @@ describe('reach: the handles, the inspectors and the category kit have only thei
     expect(reachPinProblems()).toEqual([]);
     expect(REACH_PINS).toEqual({
       'src/gateway/handles': ['src/gateway/call-context.ts'], 'src/gateway/inspect': ['src/gateway/handles.ts'],
-      'src/gateway/category-kit': ['src/mcp/audit.ts', 'src/categories/mail/module.ts', 'src/categories/mail/present/icloud.ts'],
+      'src/gateway/category-kit': ['src/mcp/audit.ts', 'src/categories/mail/module.ts', 'src/categories/mail/present/icloud.ts', 'src/categories/mail/present/graph.ts'],
     });
   });
 
   it('the live bundle (the value-import closure of the entry module) is exactly the pinned files: the handles only through the call context, the inspectors only through the handles, the category kit first through the audit builder, never the mail conformance cases', () => {
     const live = valueImportClosure(FILES, ENTRY_FILE).modules;
-    expect(live.get('src/gateway/call-context.ts')).toBe('src/mail/service.ts');
+    // The call context is value-imported by exactly the three trusted mail facades (the iCloud mail service and the two
+    // linked work-mail facades), never by connector, category or protocol code; the walk (breadth first, in import
+    // order) happens to reach it first through the Gmail facade. Which facade comes first does not matter: all three are
+    // trusted service code, and what matters is that nothing else imports it.
+    expect(live.get('src/gateway/call-context.ts')).toBe('src/linked/gmail.ts');
+    expect([...FILES].filter(([f, s]) => valueTargets(FILES, f, s).some((r) => !r.typeOnly && r.target === 'src/gateway/call-context.ts')).map(([f]) => f).sort())
+      .toEqual(['src/linked/gmail.ts', 'src/linked/graph.ts', 'src/mail/service.ts']);
     expect(live.get('src/gateway/handles.ts')).toBe('src/gateway/call-context.ts');
     expect(live.get('src/gateway/inspect.ts')).toBe('src/gateway/handles.ts');
     expect(live.get('src/gateway/category-kit.ts')).toBe('src/mcp/audit.ts');
     expect(live.has('src/categories/mail/conformance.ts')).toBe(false);
+    expect([...live.keys()].filter((f) => !f.startsWith('src/'))).toEqual([]);
     expect([...live.keys()].sort()).toEqual([
       'src/app.ts', 'src/auth/authorize.ts', 'src/auth/browser-js.ts', 'src/auth/edge.ts', 'src/auth/front.ts', 'src/auth/ip.ts',
       'src/auth/link-account.ts', 'src/auth/maintenance.ts', 'src/auth/owner.ts', 'src/auth/pages.ts', 'src/auth/passkey.ts', 'src/auth/provider.ts',
       'src/auth/session.ts', 'src/auth/setup.ts', 'src/auth/token-guard.ts', 'src/calendar/caldav.ts', 'src/calendar/service.ts',
       'src/categories/mail/dto.ts', 'src/categories/mail/hooks.ts', 'src/categories/mail/module.ts', 'src/categories/mail/ops/compose.ts',
-      'src/categories/mail/ops/folders.ts', 'src/categories/mail/ops/read.ts', 'src/categories/mail/ops/remove.ts', 'src/categories/mail/ops/search.ts',
-      'src/categories/mail/ops/update.ts', 'src/categories/mail/present/icloud.ts', 'src/config/binding-policy.ts', 'src/config/connectors.ts',
+      'src/categories/mail/ops/folders.ts', 'src/categories/mail/ops/linked-gmail.ts', 'src/categories/mail/ops/linked-graph.ts',
+      'src/categories/mail/ops/read.ts', 'src/categories/mail/ops/remove.ts', 'src/categories/mail/ops/search.ts',
+      'src/categories/mail/ops/update.ts', 'src/categories/mail/present/gmail.ts', 'src/categories/mail/present/graph.ts',
+      'src/categories/mail/present/icloud.ts', 'src/config/binding-policy.ts', 'src/config/connectors.ts',
       'src/config/load.ts', 'src/config/pyramid.config.ts', 'src/config/schema.ts', 'src/connectors/caldav/manifest.ts',
-      'src/connectors/carddav/manifest.ts', 'src/connectors/gmail-mail/manifest.ts', 'src/connectors/graph-mail/manifest.ts',
-      'src/connectors/icloud-calendar/manifest.ts', 'src/connectors/icloud-contacts/manifest.ts', 'src/connectors/icloud-mail/index.ts',
+      'src/connectors/carddav/manifest.ts', 'src/connectors/gmail-mail/index.ts', 'src/connectors/gmail-mail/manifest.ts',
+      'src/connectors/graph-mail/index.ts', 'src/connectors/graph-mail/manifest.ts', 'src/connectors/icloud-calendar/manifest.ts', 'src/connectors/icloud-contacts/manifest.ts', 'src/connectors/icloud-mail/index.ts',
       'src/connectors/icloud-mail/manifest.ts', 'src/connectors/imap/index.ts', 'src/connectors/imap/manifest.ts', 'src/contacts/card-index.ts',
       'src/contacts/carddav.ts', 'src/contacts/service.ts', 'src/core/address.ts', 'src/core/config.ts', 'src/core/content.ts', 'src/core/context.ts',
       'src/core/crypto.ts', 'src/core/egress.ts', 'src/core/errors.ts', 'src/core/etag.ts', 'src/core/gate.ts', 'src/core/http.ts',
@@ -2329,11 +2338,12 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       'src/protocols/dav/href.ts', 'src/protocols/dav/multistatus.ts', 'src/protocols/dav/xml.ts', 'src/protocols/ical/ical-map.ts',
       'src/protocols/ical/recurrence.ts', 'src/protocols/ical/rrule-safety.ts', 'src/protocols/ical/vtimezone.ts', 'src/protocols/imap/client.ts',
       'src/protocols/imap/commands.ts', 'src/protocols/imap/folders.ts', 'src/protocols/imap/local-id.ts', 'src/protocols/imap/parser.ts',
-      'src/protocols/imap/utf7.ts', 'src/protocols/mailrest/common.ts', 'src/protocols/mime/compose.ts', 'src/protocols/mime/headers.ts',
+      'src/protocols/imap/utf7.ts', 'src/protocols/mailrest/common.ts', 'src/protocols/mailrest/gmail.ts', 'src/protocols/mailrest/graph.ts',
+      'src/protocols/mime/compose.ts', 'src/protocols/mime/headers.ts',
       'src/protocols/mime/parse.ts', 'src/protocols/smtp/client.ts', 'src/protocols/vcard/vcard-map.ts', 'src/protocols/vcard/vcard.ts',
       'src/services/registry.ts', 'src/state/bridge-state.ts', 'src/state/state-keys.ts',
     ]);
-    expect(live.size).toBe(124);
+    expect(live.size).toBe(132);
   });
 
   it('flags a value import of a pinned module from any other file, in every form, and accepts type-only imports and listed importers', () => {
@@ -2349,6 +2359,9 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       ['src/connectors/imap/index.ts', "import { untrusted } from '../../gateway/category-kit';", 'src/gateway/category-kit'],
       ['src/mcp/server.ts', "import * as ck from '../gateway/category-kit';", 'src/gateway/category-kit'],
       ['src/categories/mail/dto.ts', "import { defineCategory } from '../../gateway/category-kit';", 'src/gateway/category-kit'],
+      ['src/categories/mail/present/gmail.ts', "import { untrusted } from '../../../gateway/category-kit';", 'src/gateway/category-kit'],
+      ['src/connectors/graph-mail/index.ts', "import { untrusted } from '../../gateway/category-kit';", 'src/gateway/category-kit'],
+      ['src/linked/graph.ts', "import { createConnectorHandles } from '../gateway/handles';", 'src/gateway/handles'],
     ] as const) expect(hits(file, src), `${file}: ${src}`).toEqual([`reach: value import of ${mod} outside its pinned importers`]);
     for (const [file, src] of [
       ['src/mail/service.ts', "import type { ConnectorHandlesDeps } from '../gateway/handles';"], ['src/gateway/handles.ts', "import { INSPECTORS } from './inspect';"],
@@ -2356,6 +2369,7 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       ['src/gateway/x.ts', "import { handlesLike } from './handles-like';"], ['test/unit/x.test.ts', "import { createConnectorHandles } from '../../src/gateway/handles';"],
       ['src/categories/mail/module.ts', "import { defineCategory } from '../../gateway/category-kit';"],
       ['src/categories/mail/present/icloud.ts', "import { untrusted } from '../../../gateway/category-kit';"],
+      ['src/categories/mail/present/graph.ts', "import { untrusted } from '../../../gateway/category-kit';"],
       ['src/gateway/call-context.ts', "import { createConnectorHandles } from './handles';"], ['src/gateway/session-scope.ts', "import type { ImapOpener } from './handles';"],
     ] as const) expect(hits(file, src), `${file}: ${src}`).toEqual([]);
     // An importer is added only through the pin: listed, the same import is accepted; unlisted, it is flagged.

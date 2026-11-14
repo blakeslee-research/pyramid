@@ -46,8 +46,8 @@ export const CONNECTOR_BASES: Readonly<Partial<Record<ConnectorDeclId, Connector
 // CONNECTORS holds each connector's FULL manifest (contract amendment B1: what the kit's defineConnector returns, the
 // declaration kept by identity beside `capabilities` and `create`), keyed by connector id and typed per id: an entry must
 // be built over that id's own declaration (its type is the declaration's literal type) and implement its category's
-// connector interface. It holds the `icloud-mail` and `imap` entries (their code: src/connectors/{icloud-mail,imap}/index.ts);
-// the linked connectors' entries arrive with their code. Until an id has an entry the call context refuses a call for it
+// connector interface. It holds the `icloud-mail`, `imap`, `graph-mail` and `gmail-mail` entries (their code:
+// src/connectors/{icloud-mail,imap,graph-mail,gmail-mail}/index.ts). Until an id has an entry the call context refuses a call for it
 // (internal, fail closed). test/unit/gateway/registry.test.ts checks that every entry's declaration
 // is CONNECTOR_DECLS[id] and that the module in CATEGORIES is the very mail module object.
 //
@@ -57,6 +57,8 @@ import type { AnyConnectorManifest, CapabilityFor, CategoryName, ConnectorManife
 import type { MailConnector } from '../categories/mail/dto';
 import { mailModule } from '../categories/mail/module';
 import { hasOwnProperty } from '../core/intrinsics';
+import { gmailMailConnector } from '../connectors/gmail-mail/index';
+import { graphMailConnector } from '../connectors/graph-mail/index';
 import { icloudMailConnector } from '../connectors/icloud-mail/index';
 import { imapConnector } from '../connectors/imap/index';
 
@@ -78,6 +80,8 @@ export type ConnectorTable = { readonly [K in ConnectorDeclId]?: ConnectorEntry<
 export const CONNECTORS: ConnectorTable = Object.freeze({
   'icloud-mail': icloudMailConnector,
   imap: imapConnector,
+  'graph-mail': graphMailConnector,
+  'gmail-mail': gmailMailConnector,
 } satisfies ConnectorTable);
 
 /** The full manifest of connector `id`, or undefined: an id with no code yet, an unknown id, or a key that is not an own

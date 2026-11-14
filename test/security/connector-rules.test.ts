@@ -119,7 +119,10 @@ const PINNED_SAFE_PROTOCOLS = [
   'src/protocols/ical/rrule-safety',
   'src/protocols/imap/client', 'src/protocols/imap/commands', 'src/protocols/imap/folders', 'src/protocols/imap/local-id', 'src/protocols/imap/parser',
   'src/protocols/imap/utf7',
-  'src/protocols/mailrest/common',
+  // The linked connectors' helper modules: gmail value-imports ./common and core/crypto (b64urlDecode), graph value-imports
+  // core/crypto (b64urlEncode); core/crypto is BASE_CORE (pure codecs here; the platform crypto object stays banned in
+  // connector files by C2). Module scope: frozen constants, private regular expressions and a private Set, no state.
+  'src/protocols/mailrest/common', 'src/protocols/mailrest/gmail', 'src/protocols/mailrest/graph',
   'src/protocols/mime/compose', 'src/protocols/mime/headers', 'src/protocols/mime/parse',
   'src/protocols/vcard/vcard', 'src/protocols/vcard/vcard-map',
 ];
@@ -2582,7 +2585,7 @@ describe('C17 no class and no super (precision)', () => {
 });
 
 describe('C14–C17 hold for the real tree and the samples, and are not vacuous', () => {
-  it('every file under src/connectors/ passes C14–C17 (the two connectors and the eight manifests)', () => {
+  it('every file under src/connectors/ passes C14–C17 (the four connectors and the eight manifests)', () => {
     expect(CONNECTOR_FILES.size).toBeGreaterThanOrEqual(10);
     expect(CONNECTOR_FILES.has('src/connectors/imap/index.ts') && CONNECTOR_FILES.has('src/connectors/icloud-mail/index.ts')).toBe(true);
     expect(runRule(CONNECTOR_FILES, connectorStateRules)).toEqual([]);
@@ -2671,3 +2674,159 @@ describe('C14–C17 self-check coverage', () => {
   });
 });
 
+
+// ---------------------------------------------------------------------------------------------
+// The exact import pins of the connector code files. C1 lets a connector value-import the kit and the pinned connector-safe
+// protocol modules, but not WHICH of their names: a connector could still take a presentation helper of a shared protocol
+// module (structuredAddress, plainSnippet, messageFromParsed of src/protocols/mailrest/common.ts build results for the
+// client, which is the category's work). So each connector code file's imports are pinned exactly, name by name, value and
+// type apart: any new import, or any new name from a module already imported, is a deliberate change of this pin.
+// The statements are found by the scan library's lexer (tokenize) and must agree with its import readers (importsOf and
+// moduleRefsOf: the same modules, in order, the same type-only flags); only the imported names are read here, from the
+// tokens between each statement's keyword and its `from`.
+import { tokenize } from './scan-lib';
+
+/** `<value|type> <module from the repository root>` → the imported names, sorted (`a as b` for a renamed import). A name
+ *  of an `import type` statement, or written `type X` inside a value import, is a type name; every other name a value. */
+function importPinOf(file: string, src: string): Record<string, string[]> {
+  const s = stripSource(src);
+  const toks = tokenize(s);
+  const found: { spec: string; typeOnly: boolean; names: { name: string; type: boolean }[] }[] = [];
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i]!;
+    const prev = toks[i - 1];
+    const atStatement = prev === undefined || (prev.k === 'p' && (prev.v === ';' || prev.v === '}')) || t.nl;
+    if (t.k !== 'id' || (t.v !== 'import' && t.v !== 'export') || !atStatement) continue;
+    let j = i + 1;
+    while (j < toks.length && !(toks[j]!.k === 'id' && toks[j]!.v === 'from' && toks[j + 1]?.k === 'str') && !(toks[j]!.k === 'p' && toks[j]!.v === ';')) j++;
+    if (j >= toks.length || toks[j]!.v !== 'from') continue;
+    const clause = toks.slice(i + 1, j);
+    const typeOnly = clause[0]?.v === 'type' && clause[1] !== undefined && clause[1].v !== ',';
+    const names: { name: string; type: boolean }[] = [];
+    let k = typeOnly ? 1 : 0;
+    while (k < clause.length) {
+      const c = clause[k]!;
+      if (c.k === 'p') { k++; continue; }
+      if (c.v === '*') { k++; continue; }
+      const inlineType = c.v === 'type' && clause[k + 1]?.k === 'id' && clause[k + 1]!.v !== 'as';
+      const first = inlineType ? k + 1 : k;
+      const hasAlias = clause[first + 1]?.v === 'as' && clause[first + 2]?.k === 'id';
+      names.push({ name: hasAlias ? `${clause[first]!.v} as ${clause[first + 2]!.v}` : clause[first]!.v, type: typeOnly || inlineType });
+      k = hasAlias ? first + 3 : first + 1;
+    }
+    found.push({ spec: toks[j + 1]!.v, typeOnly, names });
+  }
+  // The statements are the scan library's own: same modules, same order, same type-only flags, only static imports.
+  const lib = importsOf(s.noComments).map((r) => `${r.spec}|${r.typeOnly}`);
+  expect(found.map((f) => `${f.spec}|${f.typeOnly}`), `${file}: the lexer's statements are importsOf's`).toEqual(lib);
+  expect(moduleRefsOf(s).map((r) => `${r.form}|${r.spec}|${r.typeOnly}`), `${file}: only static imports`).toEqual(lib.map((x) => `import|${x}`));
+  const out: Record<string, string[]> = {};
+  for (const f of found) {
+    for (const n of f.names) (out[`${n.type ? 'type' : 'value'} ${resolveSpec(file, f.spec)}`] ??= []).push(n.name);
+  }
+  for (const v of Object.values(out)) v.sort();
+  return Object.fromEntries(Object.entries(out).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+}
+
+// Reviewed when pinned: every value name the two linked connectors take from src/protocols/mailrest/{graph,gmail,common}.ts
+// and src/protocols/mime/parse.ts is a request-path builder, a provider-JSON reader, a validity predicate, a byte decoder,
+// a header filter feeding the raw or rebuilt form, or mapLimit (today's fan-out); none builds a client result.
+const IMPORT_PINS: Readonly<Record<string, Record<string, string[]>>> = {
+  'src/connectors/gmail-mail/index.ts': {
+    'type src/categories/mail/dto': [
+      'MailConnector', 'MailContainerDto', 'MailContainerListDto', 'MailContainerRef', 'MailEnvelopeDto', 'MailFetchOptions', 'MailFetchedDto',
+      'MailListOptions', 'MailPageRequest', 'MailQuery', 'MailSearchPageDto',
+    ],
+    'type src/gateway/contract': ['ConnectorHandles', 'ConnectorImpl', 'HttpResponse', 'LocalId', 'MailCapability'],
+    'type src/protocols/mailrest/gmail': ['GmailLabel'],
+    'value src/connectors/gmail-mail/manifest': ['gmailMail'],
+    'value src/gateway/kit': ['BridgeError', 'KIT_LIMITS', 'asLocal', 'defineConnector', 'linkedStatusError'],
+    'value src/protocols/mailrest/common': ['mapLimit'],
+    'value src/protocols/mailrest/gmail': [
+      'ALL_MAIL', 'GMAIL_LABELS_PATH', 'decodeGmailB64', 'flagsOf', 'gmailSearchTerms', 'headerBlock', 'headerList', 'internalIso',
+      'internalIsoOrNull', 'isGmailId', 'isJsonObject', 'isListedSystem', 'isPageToken', 'keptRebuiltHeaders', 'labelCountsOf', 'labelIdsOf',
+      'labelPath', 'labelsOf', 'locationOf', 'messageIdsOf', 'messagePath', 'messagesListPath', 'metadataPath', 'nextPageTokenOf',
+      'parseGmailJson', 'roleLabelOf', 'roleOfLabel', 'sizeEstimate', 'stringOrNull', 'walkParts',
+    ],
+    'value src/protocols/mime/parse': ['decodeCharset', 'isFullParse'],
+  },
+  'src/connectors/graph-mail/index.ts': {
+    'type src/categories/mail/dto': [
+      'MailConnector', 'MailContainerDto', 'MailContainerListDto', 'MailContainerRef', 'MailEnvelopeDto', 'MailFetchOptions', 'MailFetchedDto',
+      'MailPageRequest', 'MailQuery', 'MailRole', 'MailSearchPageDto',
+    ],
+    'type src/gateway/contract': ['ConnectorHandles', 'HttpResponse', 'LocalId'],
+    'type src/protocols/mailrest/graph': ['GraphFolder'],
+    'value src/connectors/graph-mail/manifest': ['graphMail'],
+    'value src/gateway/kit': ['BridgeError', 'KIT_LIMITS', 'asLocal', 'defineConnector', 'linkedStatusError'],
+    'value src/protocols/mailrest/graph': [
+      'FOLDERS_BASE', 'FOLDER_DEPTH_MAX', 'GRAPH_FOLDERS_MAX', 'GRAPH_FOLDER_REQUESTS_MAX', 'GRAPH_ROLES', 'attachmentsPath', 'childFoldersBase',
+      'flagsOf', 'folderGetPath', 'folderOf', 'folderPagePath', 'folderUrlPart', 'headerListOf', 'isGraphId', 'isJsonObject', 'isSkip',
+      'isSkipToken', 'isoOrNull', 'keptHeaders', 'listedLocal', 'messageFullPath', 'messageMetaPath', 'messageRawPath', 'pageTokenOf',
+      'parseJsonObject', 'rawAddressOf', 'rawAddressesOf', 'rebuiltPagePath', 'roleKeyword', 'searchPath', 'sizeOf', 'strOrNull', 'wellKnownName',
+      'wellKnownPath',
+    ],
+    'value src/protocols/mime/parse': ['isFullParse'],
+  },
+  'src/connectors/icloud-mail/index.ts': {
+    'value src/connectors/icloud-mail/manifest': ['icloudMail'],
+    'value src/connectors/imap/index': ['imapMailImpl'],
+    'value src/gateway/kit': ['defineConnector'],
+  },
+  'src/connectors/imap/index.ts': {
+    'type src/categories/mail/dto': [
+      'MailAppendOptions', 'MailAppendedDto', 'MailChange', 'MailConnector', 'MailContainerDto', 'MailContainerListDto', 'MailContainerRef',
+      'MailEnvelopeDto', 'MailErrorDto', 'MailFetchOptions', 'MailFetchedDto', 'MailListOptions', 'MailPageRequest', 'MailQuery', 'MailRole',
+      'MailSearchPageDto', 'MailUpdateOptions', 'MailUpdateOutcomeDto', 'MailUpdateResultDto',
+    ],
+    'type src/gateway/contract': [
+      'ComposedMessage', 'ConnectorHandles', 'ConnectorImpl', 'ImapAppendFlag', 'ImapAppended', 'ImapFolder', 'ImapFolderRole', 'ImapFolderView',
+      'ImapHandle', 'ImapSelected', 'ImapStoreFlag', 'ImapSummary', 'LocalId', 'MailCapability',
+    ],
+    'type src/gateway/kit': ['ErrorCode'],
+    'value src/connectors/imap/manifest': ['imap as imapDecl'],
+    'value src/gateway/kit': ['BridgeError', 'KIT_LIMITS', 'asLocal', 'defineConnector'],
+    'value src/protocols/imap/client': ['internalDateToIso', 'toMailFlags'],
+    'value src/protocols/imap/folders': ['isInbox', 'isSelectable', 'roleOf', 'sameFolder'],
+    'value src/protocols/imap/local-id': [
+      'packImapPosition', 'packMailboxLocal', 'packMessageLocal', 'unpackImapPosition', 'unpackMailboxLocal', 'unpackMessageLocal',
+    ],
+    'value src/protocols/mime/parse': ['isFullParse'],
+  },
+};
+
+describe('the exact import pins of the connector code files', () => {
+  it('each connector code file imports exactly its pinned names, value and type apart', () => {
+    const code = [...CONNECTOR_FILES.keys()].filter((f) => !f.endsWith('/manifest.ts')).sort();
+    expect(code).toEqual(Object.keys(IMPORT_PINS).sort());
+    for (const f of code) expect(importPinOf(f, FILES.get(f)!), f).toEqual(IMPORT_PINS[f]);
+  });
+
+  it('the pin has teeth: a doctored import list of each connector is rejected', () => {
+    const differs = (f: string, src: string): boolean => JSON.stringify(importPinOf(f, src)) !== JSON.stringify(IMPORT_PINS[f]);
+    const doctor = (f: string, from: string, to: string): string => { const src = FILES.get(f)!; expect(src, f).toContain(from); return src.replace(from, to); };
+    const kitLine = (f: string): string => /^import \{[^}]*\} from '\.\.\/\.\.\/gateway\/kit';\n/m.exec(FILES.get(f)!)![0];
+    for (const f of Object.keys(IMPORT_PINS)) {
+      expect(differs(f, FILES.get(f)!), f).toBe(false);
+      // One extra value import from the shared mail-REST module: a presentation helper, as its own statement.
+      expect(differs(f, doctor(f, kitLine(f), `${kitLine(f)}import { plainSnippet } from '../../protocols/mailrest/common';\n`)), `${f} + plainSnippet`).toBe(true);
+      // One more name in a statement already there.
+      expect(differs(f, doctor(f, 'defineConnector', 'defineConnector, untrusted')), `${f} + a name`).toBe(true);
+    }
+    // One type import turned into a value import (each connector that has one).
+    for (const f of ['src/connectors/graph-mail/index.ts', 'src/connectors/gmail-mail/index.ts', 'src/connectors/imap/index.ts']) {
+      for (const mod of ['categories/mail/dto', 'gateway/contract']) {
+        const stmt = new RegExp(`^import type (\\{[^}]*\\} from '\\.\\./\\.\\./${mod}';)$`, 'm');
+        const src = FILES.get(f)!;
+        expect(stmt.test(src), `${f} ${mod}`).toBe(true);
+        expect(differs(f, src.replace(stmt, 'import $1')), `${f} type → value (${mod})`).toBe(true);
+      }
+    }
+    // An inline `type` name dropped (GraphFolder, GmailLabel, ErrorCode become value names).
+    expect(differs('src/connectors/graph-mail/index.ts', doctor('src/connectors/graph-mail/index.ts', 'type GraphFolder', 'GraphFolder'))).toBe(true);
+    expect(differs('src/connectors/gmail-mail/index.ts', doctor('src/connectors/gmail-mail/index.ts', 'type GmailLabel', 'GmailLabel'))).toBe(true);
+    expect(differs('src/connectors/imap/index.ts', doctor('src/connectors/imap/index.ts', 'type ErrorCode', 'ErrorCode'))).toBe(true);
+    // A statement the lexer reads differently from importsOf fails the cross-check rather than slipping past it.
+    expect(() => importPinOf('src/connectors/x/index.ts', "import { a } from './a';\nconst m = await import('./b');\n")).toThrow();
+  });
+});

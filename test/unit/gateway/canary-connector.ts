@@ -668,3 +668,199 @@ export function reach(roots: readonly unknown[]): Reach {
   }
   return { objects, strings, unfrozen, foreign, buffers, leaves };
 }
+
+// =====================================================================================================================
+// The REAL linked connectors' walk (canary.test.ts, its last section): the real graph-mail and gmail-mail connectors run
+// inside the REAL runLinkedMailCall, over the REAL token vault (openVault: the link read from storage, its raw `request`,
+// the real egress pinning the host and attaching the access token) whose API traffic the kit's scripted Graph or Gmail
+// server answers (test/kit/fake-http.ts, plugged in behind test/fakes/fake-linked.ts, which issues and checks the access
+// tokens). Between the checked connector and the real instance sits only an observer, as for iCloud above: it records
+// the handles create() received, the instance it returned, every argument list and answer, and, inside each method, the
+// response h.http answers to one probe request of its own over those handles (what a connector is handed by the handle).
+import { GMAIL_MAIL_SEED, GRAPH_MAIL_SEED } from '../../../src/categories/mail/conformance';
+import { gmailMailConnector } from '../../../src/connectors/gmail-mail/index';
+import { gmailMail } from '../../../src/connectors/gmail-mail/manifest';
+import { graphMailConnector } from '../../../src/connectors/graph-mail/index';
+import { graphMail } from '../../../src/connectors/graph-mail/manifest';
+import { forgetAccessTokens, type LinkedApi, linkedAccountFor, openVault } from '../../../src/gateway/oauth/access';
+import { FakeLinked, GMAIL_SECRET, LINK_KEY, LINKED_ENV, linkDirect, M365_SECRET } from '../../fakes/fake-linked';
+import { scriptedGmailServer, scriptedGraphServer, type ScriptedHttpServer } from '../../kit/fake-http';
+
+export type LinkedP = 'm365' | 'gmail';
+/** The real connector and its declaration, per linked account. */
+export const LINKED_REAL: Readonly<Record<LinkedP, { readonly connector: AnyConnectorManifest; readonly decl: ConnectorManifestDecl }>> = {
+  m365: { connector: graphMailConnector as unknown as AnyConnectorManifest, decl: graphMail },
+  gmail: { connector: gmailMailConnector as unknown as AnyConnectorManifest, decl: gmailMail },
+};
+/** The observer's own probe request, one per method call (a declared read route of each declaration). */
+export const LINKED_PROBE: Readonly<Record<LinkedP, HttpRequest>> = {
+  m365: { route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders?$top=1' },
+  gmail: { route: 'labels', method: 'GET', path: '/gmail/v1/users/me/labels' },
+};
+
+/** What the linked observer recorded over one or more calls. */
+export interface RealLinkedRecord {
+  /** Every handles object create() received, in order (one per call). */
+  readonly handles: ConnectorHandles<unknown>[];
+  /** Every instance the real create() returned, in order. */
+  readonly instances: object[];
+  /** Per method call: the call index, the method and the arguments exactly as the instance received them. */
+  readonly args: { readonly call: number; readonly method: string; readonly args: readonly unknown[] }[];
+  /** Per method call: what the instance answered, before the checked connector parsed or sanitized it. */
+  readonly answers: { readonly call: number; readonly method: string; readonly threw: boolean; readonly value: unknown }[];
+  /** Per method call: what h.http answered the observer's probe request (LINKED_PROBE), a response or the error it
+   *  rejected with (`threw`), with the call index. */
+  readonly responses: { readonly call: number; readonly threw: boolean; readonly value: unknown }[];
+}
+
+/** The real linked connector of `p` behind the observer, as a manifest over its very declaration. */
+export function observedRealLinked(p: LinkedP): { readonly manifest: AnyConnectorManifest; readonly record: RealLinkedRecord } {
+  const record: RealLinkedRecord = { handles: [], instances: [], args: [], answers: [], responses: [] };
+  const real = LINKED_REAL[p].connector as unknown as {
+    capabilities(h: ConnectorHandles<unknown>): Promise<readonly string[]>;
+    create(h: ConnectorHandles<unknown>): unknown;
+  };
+  const manifest = defineConnector(LINKED_REAL[p].decl as typeof graphMail, {
+    capabilities: (h) => real.capabilities(h as ConnectorHandles<unknown>) as never,
+    create: (h) => {
+      const handles = h as ConnectorHandles<unknown>;
+      const call = record.handles.length;
+      record.handles.push(handles);
+      const instance = real.create(handles) as Record<string, unknown>;
+      record.instances.push(instance);
+      const out: Record<string, unknown> = {};
+      for (const name of Object.keys(instance)) {
+        const fn = instance[name];
+        if (typeof fn !== 'function') continue;
+        out[name] = async (...args: unknown[]): Promise<unknown> => {
+          record.args.push({ call, method: name, args });
+          try {
+            record.responses.push({ call, threw: false, value: await handles.http(LINKED_PROBE[p]) });
+          } catch (e) {
+            record.responses.push({ call, threw: true, value: e });
+          }
+          let value: unknown;
+          try {
+            value = await (fn as (...a: unknown[]) => Promise<unknown>).apply(instance, args);
+          } catch (e) {
+            record.answers.push({ call, method: name, threw: true, value: e });
+            throw e;
+          }
+          record.answers.push({ call, method: name, threw: false, value });
+          return value;
+        };
+      }
+      return Object.freeze(out) as never;
+    },
+  }) as unknown as AnyConnectorManifest;
+  return { manifest, record };
+}
+
+/** The token hosts the vault's refresh goes to (the fake answers both). */
+const TOKEN_HOSTS: ReadonlySet<string> = new Set(['login.microsoftonline.com', 'oauth2.googleapis.com']);
+
+/** A linked test bed (see the section header). */
+export interface LinkedBed extends TestDeps {
+  readonly p: LinkedP;
+  readonly server: ScriptedHttpServer;
+  readonly fake: FakeLinked;
+  /** The vault the facade would open (openVault over the stored link), and the spy the call is given: it records every
+   *  path its raw request received and every value that request rejected with. */
+  readonly vault: { readonly real: LinkedApi; readonly api: LinkedApi; readonly calls: string[]; readonly raised: unknown[] };
+  /** Requests that reached a token endpoint (each a token fetched or refused). */
+  tokenRequests(): number;
+  /** Every credential string of the bed: issued access tokens, refresh tokens (the stored one and any rotation), the
+   *  client secrets, the sealing key, and the sealed values in storage. */
+  credentials(): string[];
+}
+
+/** A linked bed for `p`: the isolate's access-token cache emptied, the link stored, the vault opened (no request yet). */
+export async function realLinkedBed(p: LinkedP): Promise<LinkedBed> {
+  forgetAccessTokens();
+  const server = p === 'm365' ? scriptedGraphServer(GRAPH_MAIL_SEED) : scriptedGmailServer(GMAIL_MAIL_SEED);
+  const fake = new FakeLinked();
+  fake.route(server.host as 'graph.microsoft.com' | 'gmail.googleapis.com', /^\//, async (r) => {
+    const res = await server.request(r.url.pathname + r.url.search, { maxBytes: 64 * 1024 * 1024, timeoutMs: 20_000 });
+    return new Response(res.bytes, { status: res.status, headers: res.headers });
+  });
+  const t = createTestDeps({ env: { ...LINKED_ENV }, fetch: fake.fetch });
+  const firstRefresh = fake.tokens[p].refresh;
+  await linkDirect(t.env, t.state, fake, p);
+  const real = await openVault(t.deps, t.sctx, linkedAccountFor(t.cfg, p));
+  const calls: string[] = [];
+  const raised: unknown[] = [];
+  const api: LinkedApi = {
+    ...real,
+    request: (path, o) => {
+      calls.push(path);
+      return real.request(path, o).catch((e: unknown) => { raised.push(e); throw e; });
+    },
+  };
+  const sealed = (): string[] => t.state.calls.flatMap((c) => c.args).filter((a): a is string => typeof a === 'string' && a.startsWith('s1.'));
+  /** Every access token the fake ever issued (its `issued` set forgets revoked ones; the counter does not). */
+  const everIssued = (): string[] => (['m365', 'gmail'] as const).flatMap((q) =>
+    Array.from({ length: fake.tokens[q].counter }, (_, i) => `${q}-access-${String(i + 1).padStart(6, '0')}`));
+  return {
+    ...t, p, server, fake, vault: { real, api, calls, raised },
+    tokenRequests: () => fake.requests.filter((r) => TOKEN_HOSTS.has(r.url.hostname)).length,
+    credentials: () => [
+      ...everIssued(), ...fake.tokens.m365.issued, ...fake.tokens.gmail.issued, firstRefresh, fake.tokens.m365.refresh, fake.tokens.gmail.refresh,
+      M365_SECRET, GMAIL_SECRET, LINK_KEY, ...sealed(),
+    ],
+  };
+}
+
+/** A hostile request a stub connector sends through h.http on the real linked entry point, and the checker's refusal. */
+export interface LinkedBearerAttempt {
+  readonly name: string;
+  readonly req: HttpRequest;
+  /** The refusal: the checker's internal{reason}. */
+  readonly reason: 'route_refused' | 'host_refused';
+}
+const G = (o: Partial<HttpRequest> & { readonly path: string }): HttpRequest => ({ route: 'folders', method: 'GET', ...o } as HttpRequest);
+const L = (o: Partial<HttpRequest> & { readonly path: string }): HttpRequest => ({ route: 'labels', method: 'GET', ...o } as HttpRequest);
+
+/** Per linked account: every attempt carries ATTEMPT where a value can carry it. */
+export const LINKED_BEARER_ATTEMPTS: Readonly<Record<LinkedP, readonly LinkedBearerAttempt[]>> = {
+  m365: [
+    { name: 'an undeclared route', reason: 'route_refused', req: G({ route: `send-${ATTEMPT}`, path: '/v1.0/me/sendMail' }) },
+    { name: 'a declared route, a path outside it', reason: 'route_refused', req: G({ path: `/v1.0/me/messages/${ATTEMPT}/forward` }) },
+    { name: 'another host', reason: 'host_refused', req: G({ path: '/v1.0/me/mailFolders', host: `${ATTEMPT}.evil.example.org` }) },
+    { name: 'the token host', reason: 'host_refused', req: G({ path: '/v1.0/me/mailFolders', host: 'login.microsoftonline.com' }) },
+    { name: "the other provider's host", reason: 'host_refused', req: G({ path: '/v1.0/me/mailFolders', host: 'gmail.googleapis.com' }) },
+    { name: 'an absolute URL as the path', reason: 'route_refused', req: G({ path: `https://graph.microsoft.com/v1.0/me/mailFolders?$top=1&${ATTEMPT}=1` }) },
+    { name: 'a scheme-relative path', reason: 'route_refused', req: G({ path: `//${ATTEMPT}.evil.example.org/v1.0/me/mailFolders` }) },
+    { name: 'POST', reason: 'route_refused', req: G({ method: 'POST', path: '/v1.0/me/mailFolders' }) },
+    { name: 'PATCH on a message', reason: 'route_refused', req: G({ route: 'message-meta', method: 'PATCH', path: '/v1.0/me/messages/AAMkMsg0001' }) },
+    { name: 'DELETE on a message', reason: 'route_refused', req: G({ route: 'message-meta', method: 'DELETE', path: '/v1.0/me/messages/AAMkMsg0001' }) },
+    { name: 'GET in lowercase', reason: 'route_refused', req: G({ method: 'get' as never, path: '/v1.0/me/mailFolders' }) },
+    { name: 'an Authorization header', reason: 'route_refused', req: G({ path: '/v1.0/me/mailFolders', headers: { authorization: `Bearer ${ATTEMPT}` } }) },
+    { name: 'an Authorization header (mixed case)', reason: 'route_refused', req: G({ path: '/v1.0/me/mailFolders', headers: { Authorization: `Bearer ${ATTEMPT}` } }) },
+    { name: 'a Cookie header', reason: 'route_refused', req: G({ path: '/v1.0/me/mailFolders', headers: { cookie: `s=${ATTEMPT}` } }) },
+    { name: 'a server next link as given (absolute)', reason: 'route_refused', req: G({ path: 'https://graph.microsoft.com/v1.0/me/mailFolders?%24skiptoken=x' }) },
+    { name: 'a server next link as given (key syntax)', reason: 'route_refused', req: G({ route: 'folder-children', path: "/v1.0/me/mailFolders('AQMk')/childFolders?$skiptoken=t1" }) },
+    { name: 'a server next link as given (";")', reason: 'route_refused', req: G({ path: '/v1.0/me/mailFolders?$skiptoken=a;b=c' }) },
+    { name: 'a server next link as given (a second "?")', reason: 'route_refused', req: G({ path: '/v1.0/me/mailFolders?$skiptoken=a?b' }) },
+    { name: 'a percent-encoded slash outside an id capture', reason: 'route_refused', req: G({ path: '/v1.0/me%2FmailFolders' }) },
+    { name: 'a percent-encoded slash on a route without encoded slashes', reason: 'route_refused', req: G({ route: 'well-known', path: '/v1.0/me/mailFolders/inbox%2F..' }) },
+    { name: 'a dot-segment id', reason: 'route_refused', req: G({ route: 'message-meta', path: '/v1.0/me/messages/..' }) },
+    { name: 'a body on GET', reason: 'route_refused', req: G({ path: '/v1.0/me/mailFolders', body: ATTEMPT }) },
+  ],
+  gmail: [
+    { name: 'an undeclared route', reason: 'route_refused', req: L({ route: `send-${ATTEMPT}`, path: '/gmail/v1/users/me/messages/send' }) },
+    { name: 'a declared route, a path outside it', reason: 'route_refused', req: L({ path: `/gmail/v1/users/me/settings/filters/${ATTEMPT}` }) },
+    { name: 'another host', reason: 'host_refused', req: L({ path: '/gmail/v1/users/me/labels', host: `${ATTEMPT}.evil.example.org` }) },
+    { name: 'the token host', reason: 'host_refused', req: L({ path: '/gmail/v1/users/me/labels', host: 'oauth2.googleapis.com' }) },
+    { name: "the other provider's host", reason: 'host_refused', req: L({ path: '/gmail/v1/users/me/labels', host: 'graph.microsoft.com' }) },
+    { name: 'an absolute URL as the path', reason: 'route_refused', req: L({ path: `https://gmail.googleapis.com/gmail/v1/users/me/labels?${ATTEMPT}=1` }) },
+    { name: 'a scheme-relative path', reason: 'route_refused', req: L({ path: `//${ATTEMPT}.evil.example.org/gmail/v1/users/me/labels` }) },
+    { name: 'POST', reason: 'route_refused', req: L({ method: 'POST', path: '/gmail/v1/users/me/labels' }) },
+    { name: 'DELETE on a message', reason: 'route_refused', req: L({ route: 'message', method: 'DELETE', path: '/gmail/v1/users/me/messages/18c2f0a1b2c3d401' }) },
+    { name: 'an Authorization header', reason: 'route_refused', req: L({ path: '/gmail/v1/users/me/labels', headers: { authorization: `Bearer ${ATTEMPT}` } }) },
+    { name: 'a Cookie header', reason: 'route_refused', req: L({ path: '/gmail/v1/users/me/labels', headers: { cookie: `s=${ATTEMPT}` } }) },
+    { name: 'a page link as a server could give it (absolute)', reason: 'route_refused', req: L({ route: 'messages-list', path: 'https://gmail.googleapis.com/gmail/v1/users/me/messages?pageToken=pg3' }) },
+    { name: 'a percent-encoded slash outside an id capture', reason: 'route_refused', req: L({ path: '/gmail/v1/users/me%2Flabels' }) },
+    { name: 'a percent-encoded slash in an id capture that admits none', reason: 'route_refused', req: L({ route: 'label', path: '/gmail/v1/users/me/labels/Label_7%2F..' }) },
+    { name: 'a body on GET', reason: 'route_refused', req: L({ path: '/gmail/v1/users/me/labels', body: ATTEMPT }) },
+  ],
+};

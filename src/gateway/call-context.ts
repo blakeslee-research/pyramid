@@ -1,10 +1,16 @@
 // The call context of a mail call (GATEWAY-CONTRACTS C§2.2 `CallContext`, C§2.3 `Checked`; D4c-mail plan §1.3, §2.1
-// rules 3 and 4, §2.2, §2.4). Core. `runMailCall` is what the mail service facade (src/mail/service.ts) calls once per tool
-// call, after it validated the input, checked the family and resolved the write policy: it opens the call's ONE IMAP
-// session where the old service opened it, builds the connector handles, the connector, the checked connector and the
+// rules 3 and 4, §2.2, §2.4). Core. `runMailCall` is what the iCloud mail service facade (src/mail/service.ts) calls once
+// per tool call, after it validated the input, checked the family and resolved the write policy: it opens the call's ONE
+// IMAP session where the old service opened it, builds the connector handles, the connector, the checked connector and the
 // call context inside that session, runs the category operation, and ends everything in `finally`. "The old service" in
 // this file is src/mail/service.ts as it was at commit 20dd784, before it became the facade; that version is kept as the
 // test oracle test/oracle/mail-service-head.ts.
+//
+// The second entry point, `runLinkedMailCall` (the last section, "Linked mail calls", which has its own header), is what
+// the two linked work-mail facades (src/linked/graph.ts, src/linked/gmail.ts) call once per read tool call: no session and
+// no context; handles that ENFORCE the linked connector's declaration over the token vault's raw request, and a recorder
+// of the errors raised below the connector. Both entry points share the checked-connector factory, the error sanitizer
+// and the compile cache.
 //
 //   runMailCall(deps, sctx, { tool, kind, policy? }, (ctx, conn) => operation(ctx, conn, …))
 //
@@ -58,7 +64,9 @@
 //    the connector chose (the session's resolveFolder echoes the `field` it is given) and keeps only the well-formed
 //    fields, in a new error (+ one log line). The rules for a core error's detail (keptErrorDetail): `field` in
 //    MAIL_ERROR_FIELDS, `reason` /^[a-z][a-z0-9_]{0,40}$/, `limit` an integer 0..LIMITS.backupMaxTotalBytes,
-//    `retryAfterSec` an integer 1..3600; no hint (the session never attaches one) and nothing else;
+//    `retryAfterSec` an integer 1..3600; no hint (the session never attaches one) and nothing else (a linked call's
+//    checked connector also keeps the token vault's closed hints and two token-answer reasons: coreDetailRules, see
+//    "Linked mail calls");
 //  - a genuine BridgeError of the connector (its prototype exactly BridgeError.prototype; `code` and `detail` own data
 //    properties) must lie within the CLOSED CONNECTOR ERROR VOCABULARY (dto.ts MAIL_CONNECTOR_ERRORS, the same shape as
 //    update's firstFatal, so the two paths cannot disagree): a connector code, only the detail keys of that code, a
@@ -125,8 +133,8 @@
 //  - Every member that writes or sends refuses in a read call (internal{read_session}); every member refuses once the
 //    call ended (internal{session_closed}).
 //
-// TEST SEAM: __setMailConnectorsForTest(table) overlays connector manifests by id; inert outside test mode (the guarded
-// pattern of src/app.ts and src/services/registry.ts, pinned by test/security/source-scan.test.ts).
+// TEST SEAM: __setMailConnectorsForTest(table) overlays connector manifests by id, for both entry points; inert outside
+// test mode (the guarded pattern of src/app.ts and src/services/registry.ts, pinned by test/security/source-scan.test.ts).
 import type { AppDeps, ServiceContext } from '../core/context';
 import type { Logger, LogFields } from '../core/log';
 import type { QuotaResult } from '../core/state';
@@ -308,9 +316,10 @@ function isTestMode(): boolean {
 let connectorsForTest: Readonly<Record<string, AnyConnectorManifest>> | null = null;
 
 /**
- * Test hook: runMailCall takes connector `id`'s manifest from `table` when it has that own key (any other id still comes
- * from CONNECTORS); null restores the registry. Inert outside test mode (it neither sets nor is read), so a deployed
- * Worker always uses the CONNECTORS table. Never call this from src/.
+ * Test hook: both entry points, runMailCall (iCloud mail) and runLinkedMailCall (the linked work-mail accounts), take
+ * connector `id`'s manifest from `table` when it has that own key (any other id still comes from CONNECTORS); null
+ * restores the registry. Inert outside test mode (it neither sets nor is read), so a deployed Worker always uses the
+ * CONNECTORS table. Never call this from src/.
  */
 export function __setMailConnectorsForTest(table: Readonly<Record<string, AnyConnectorManifest>> | null): void {
   if (!isTestMode()) return;
@@ -607,9 +616,11 @@ function rebuiltConnectorError(code: string, d: Readonly<Record<string, unknown>
 /**
  * The sanitizer and the invalid-output outcome of one connector in one call. `decl`: the connector's declaration (its
  * `id` names it in log lines; its `auth` decides what it is entitled to); `coreError`: the session scope's hook telling
- * an error the core raised in this call (by identity) from a connector's value.
+ * an error the core raised in this call (by identity) from a connector's value; `coreDetailRules`: the detail rules such
+ * an error must meet to pass as the same object (default withinDetailRules; a linked call: linkedCoreDetailRules).
  */
-function connectorErrors(sink: ConnectorLogSink, decl: ConnectorManifestDecl, coreError: (e: unknown) => unknown): ConnectorErrors {
+function connectorErrors(sink: ConnectorLogSink, decl: ConnectorManifestDecl, coreError: (e: unknown) => unknown,
+  coreDetailRules: (e: unknown) => boolean = withinDetailRules): ConnectorErrors {
   const cid = sink.correlationId;
   const log: Logger = sink.log;
   const tool = sink.tool;
@@ -627,7 +638,7 @@ function connectorErrors(sink: ConnectorLogSink, decl: ConnectorManifestDecl, co
         const core = coreError(e);
         if (core !== undefined) {
           if (core !== e) log.error('internal_error', { cid, connector, tool, method, reason: 'core_error_altered' });
-          if (withinDetailRules(core)) return core;
+          if (coreDetailRules(core)) return core;
           // A core error whose detail the closed rules would change can only carry a value the connector chose (the
           // session's resolveFolder echoes the `field` it is given): only the well-formed fields are kept.
           log.error('internal_error', { cid, connector, tool, method, reason: 'core_error_detail_dropped' });
@@ -710,6 +721,10 @@ export interface CheckedMailConnectorInput extends ConnectorLogSink {
   /** The write gate the session scope consults (the gate given to imapSessionScope, or scope.writes): entered while a
    *  write-op method runs, left once its promise settled. */
   readonly writes: WriteGate;
+  /** The detail rules an error coreError vouched for must meet to pass as the same object. Absent: withinDetailRules (no
+   *  hint; the iCloud path and the test kit's IMAP mode). A linked call passes linkedCoreDetailRules (a vouched hint of
+   *  the token vault may stay; see "Linked mail calls"). */
+  readonly coreDetailRules?: (e: unknown) => boolean;
 }
 
 interface MethodRow {
@@ -843,7 +858,7 @@ export function checkedMailConnector(input: CheckedMailConnectorInput): CheckedM
     if (typeof c !== 'string' || !setHas(MAIL_CAPABILITY_SET, c)) throw new BridgeError('internal');
     setAdd(caps, c);
   }
-  const errors = connectorErrors({ log: input.log, correlationId: input.correlationId, tool: input.tool }, input.decl, input.coreError);
+  const errors = connectorErrors({ log: input.log, correlationId: input.correlationId, tool: input.tool }, input.decl, input.coreError, input.coreDetailRules);
   if ((typeof made !== 'object' && typeof made !== 'function') || made === null) throw errors.invalidOutput('create', { path: [], code: 'invalid_type' });
   const target = made as object;
   let ended = false;
@@ -1242,4 +1257,462 @@ function callContext<T>(deps: AppDeps, sctx: ServiceContext, a: AttemptInput<T>,
   });
 
   return freeze({ ctx, end: freeze((): void => { ended = true; }) });
+}
+
+// =====================================================================================================================
+// Linked mail calls (D4c-mail-3 "linked mail, enforcing"; C§21)
+//
+// runLinkedMailCall is the second entry point: what the two linked work-mail facades (src/linked/graph.ts for the account
+// `m365`, src/linked/gmail.ts for `gmail`) call once per read tool call (mail_list_folders, mail_search, mail_get,
+// mail_get_attachment), AFTER they did, in today's order, everything that comes before a call's first provider request:
+// the family check, openVault (the account's link read from storage) and the validation of every input. It does no
+// storage and no network I/O of its own:
+//
+//   runLinkedMailCall(deps, sctx, { tool, account, api }, (conn) => operation(conn, …))
+//
+//  1. The spec: a linked read tool, the account `m365` or `gmail`, and the vault the facade opened for THAT account (its
+//     provider is the account, its raw `request` a function), and an operation. Anything else → bare internal, with no
+//     log line and no I/O.
+//  2. The wiring: the account's connector from the fixed table LINKED_MAIL_CONNECTORS (the account id IS the provider,
+//     oauth/access.ts linkedAccountFor; today's linked services never consult the gateway model, and reading it would add
+//     a failure mode before a call that today cannot fail there; test/unit/gateway/linked-call.test.ts ties the table to
+//     the synthesized model); its manifest through manifestFor (the test seam applies); a declaration of that id, of the
+//     mail category, authenticating with OAuth at the account's own provider (LINK_PROVIDER_OF), with exactly one bearer
+//     endpoint; the route checker compiled once per isolate and public hostname (compiledFor, the iCloud path's cache)
+//     and bound with `{}` (both linked declarations' settings are the empty strict object); the base capabilities, all
+//     in the mail vocabulary. A failure is the iCloud wiring's one `internal_error` line {cid, tool, reason, connector,
+//     code?} (reason connector_unavailable, connector_malformed, connector_mismatch, checker_unavailable or
+//     capabilities_invalid) and a bare internal.
+//  3. The bearer transport the handles send through. Its host is the bound checker's entry host of that endpoint, what
+//     the handle compares a match's host with (never read from src/core/egress.ts: that module value-imports the Workers
+//     socket module and stays out of this file's import closure, which the Node integration tests load through
+//     src/mail/service.ts; the linked-call test ties the two host tables together). Its `request` is the vault's raw
+//     request (LinkedApi.request) wrapped by the call's recorder. The handle runs the checker BEFORE the slot, the
+//     deadline and the transport, so a request no declared route accepts is refused (internal{route_refused |
+//     host_refused} and the handle's refusal line) before the vault is asked for a token and before any byte leaves:
+//     ENFORCING. The connector never sees a token: the vault attaches it, refreshes it on a 401 and retries one transient
+//     failure (its own single retry, as today; nothing here retries), and the handle hands back the final response with
+//     its headers lowercased, without www-authenticate or set-cookie.
+//  4. The handles (createConnectorHandles): a READ call of a binding that is NOT writable, settings `{}`, no IMAP opener,
+//     transports {bearer} only, the account (id, the vault's address, no self addresses, the configured time zone), the
+//     service context's log, correlation id, deadline and signal, the wall clock, a fresh expansion budget, the
+//     per-account cache port (the linked connectors never call it), and the recorder's `record` as the error hook.
+//  5. The connector from the manifest's create(handles) (a throw sanitized as 'create'), behind the SAME checked-connector
+//     factory as iCloud: a read call (a write method is refused with internal{read_session}; the write gate is never
+//     entered), with the recorder's coreError and the linked detail rules below.
+//  6. fn(checked connector); in `finally` the checked connector, the handle instance (its queued requests refused, the
+//     connector's signal aborted, every handle refusing from then on) and the recorder are ended, in that order.
+// No IMAP session and no call context (no linked operation uses a context member: no quota, compose, send or capability
+// check), so no circuit, no quota and no retry beyond the vault's own, exactly as today.
+//
+// THE RECORDER (httpCoreErrors, exported for the test kit's bearer mode): the HTTP counterpart of the session scope's
+// record (session-scope.ts). An error raised BELOW the connector reaches the sanitizer through connector code, which must
+// rethrow it as it is; that "the core raised this very object in this call" is a fact the core records at the moment of
+// the raise, under the object's identity (a key a connector cannot forge), never a property a connector could set.
+// `wrap(f)` gives the transport function whose rejection with a BridgeError (from the vault, its refresh and the egress:
+// re-link, refused or unavailable sign-in, deadline, redirect, network, timeout, too_large) is recorded before it is
+// passed on unchanged; `record` is the handles' error hook (every refusal, and the upstream_unavailable{network} the
+// bearer sender makes of anything else a transport throws). The recorder vouches ONLY for a BridgeError (prototype
+// exactly BridgeError.prototype) with an own data `code` of the ErrorCode vocabulary and an own data plain `detail` whose
+// own properties are data properties holding a string or a finite number; anything else is passed on unrecorded (the
+// sanitizer then holds it to the closed connector vocabulary). FROZEN WHEN RECORDED: at that moment, before any connector
+// code can see it, the error object and its detail (primitives only, so that is all the way down) are frozen; what a
+// `cause` holds is never touched. No core code writes to an error after raising it, so the freeze changes nothing for
+// the core; a connector's write fails however long after the raise it is attempted. `coreError(e)` answers the
+// sanitizer's question by identity (the recorded object while it is exactly as recorded, else the error as recorded,
+// rebuilt; undefined for anything not recorded), never throws and runs no code of `e`. After `end()` nothing more is
+// recorded. One recorder per call: what one call recorded is unknown to every other.
+//
+// HINTS ON VOUCHED ERRORS. The iCloud rules (keptErrorDetail, withinDetailRules) admit no hint: the IMAP session never
+// attaches one. The vault does: relinkHint(p) for a re-link or a refused grant, and "<provider> sign-in is temporarily
+// unavailable; retry later." when the token endpoint fails. So the checked connectors built here take
+// linkedCoreDetailRules as their `coreDetailRules`: the withinDetailRules rule, plus a hint EQUAL to one of VAULT_HINTS
+// (the closed list, built from the providers module's own function and provider-name table), plus, for too_large only,
+// the two token-answer reasons the egress spells with a hyphen (`m365-token_response`, `google-token_response`), which
+// DETAIL_REASON refuses. They apply only to errors the recorder vouched for (identity): a connector's own error, whatever
+// its shape, hint or reason, is held to the closed connector vocabulary as before. test/unit/gateway/
+// linked-errors-scan.test.ts proves that every error the vault, the providers module, the egress's linked fetch and the
+// handle's HTTP path construct passes unchanged.
+//
+// (Import declarations are hoisted: these load with the ones at the top of the file and sit here with the section that
+// uses them.)
+import type { LinkedApi } from './oauth/access';
+import { LINK_PROVIDER_OF, PROVIDER_NAMES, relinkHint } from './oauth/providers';
+import type { BearerTransport } from './handles';
+import { boundHosts } from './routes';
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The recorder of errors raised below the connector
+
+/** What the recorder keeps about an error it vouches for (read through descriptors only; `stack` is never read). */
+interface HttpRaised {
+  /** The own property names of the error object (never their values). */
+  readonly names: readonly string[];
+  /** The own `message` data property's value, or ABSENT. */
+  readonly message: unknown;
+  readonly code: ErrorCode;
+  readonly detail: object;
+  readonly detailProto: object | null;
+  /** The detail's own data properties, in order. */
+  readonly entries: readonly (readonly [string, string | number])[];
+}
+
+/**
+ * The code and detail of `e` when the recorder may vouch for it: a BridgeError (prototype exactly BridgeError.prototype)
+ * with an own data `code` of the ErrorCode vocabulary and an own data `detail` that is a plain object (Object.prototype or
+ * null prototype, no symbol key) whose own properties are data properties holding a string or a finite number. Null
+ * otherwise. Descriptors only: no getter runs.
+ */
+function vouchable(e: object): { readonly code: ErrorCode; readonly detail: object } | null {
+  if (protoOf(e) !== BridgeError.prototype) return null;
+  const code = ownData(e, 'code');
+  if (typeof code !== 'string' || !setHas(ERROR_CODE_SET, code)) return null;
+  const detail = ownData(e, 'detail');
+  if (typeof detail !== 'object' || detail === null || isArray(detail)) return null;
+  const proto = protoOf(detail) as object | null;
+  if ((proto !== objectPrototype && proto !== null) || ownSymbols(detail).length > 0) return null;
+  const names = ownNames(detail);
+  for (let i = 0; i < names.length; i++) {
+    const v = ownData(detail, names[i] as string);
+    if (typeof v !== 'string' && !(typeof v === 'number' && isFiniteNumber(v))) return null;
+  }
+  return { code: code as ErrorCode, detail };
+}
+
+/** The record of a vouched (and by now frozen) error. */
+function httpRecordOf(e: object, code: ErrorCode, detail: object): HttpRaised {
+  const entries: (readonly [string, string | number])[] = [];
+  const names = ownNames(detail);
+  for (let i = 0; i < names.length; i++) {
+    const k = names[i] as string;
+    entries.push(freeze([k, ownData(detail, k) as string | number] as const));
+  }
+  return freeze({
+    names: freeze(ownNames(e)), message: ownData(e, 'message'), code, detail, detailProto: protoOf(detail) as object | null,
+    entries: freeze(entries),
+  });
+}
+
+/** True while `e` is exactly what `r` recorded (prototype, own names, message, code, the detail object and its contents). */
+function httpIntact(e: object, r: HttpRaised): boolean {
+  if (protoOf(e) !== BridgeError.prototype) return false;
+  const names = ownNames(e);
+  if (names.length !== r.names.length) return false;
+  for (let i = 0; i < names.length; i++) if (names[i] !== r.names[i]) return false;
+  if (ownData(e, 'message') !== r.message || ownData(e, 'code') !== r.code || ownData(e, 'detail') !== r.detail) return false;
+  if (protoOf(r.detail) !== r.detailProto) return false;
+  const detailNames = ownNames(r.detail);
+  if (detailNames.length !== r.entries.length) return false;
+  for (let i = 0; i < r.entries.length; i++) {
+    const [k, v] = r.entries[i] as readonly [string, string | number];
+    if (detailNames[i] !== k || ownData(r.detail, k) !== v) return false;
+  }
+  return true;
+}
+
+/** The error as the core raised it, rebuilt from its record (own data properties defined, never assigned). */
+function httpRebuilt(r: HttpRaised): BridgeError {
+  const detail: Record<string, unknown> = {};
+  for (let i = 0; i < r.entries.length; i++) {
+    const [k, v] = r.entries[i] as readonly [string, string | number];
+    defineProperty(detail, k, { value: v, writable: true, enumerable: true, configurable: true });
+  }
+  return new BridgeError(r.code, detail as SafeDetail);
+}
+
+/** The recorder of one linked call (see the section's header). Core only: a connector never holds it. */
+export interface HttpCoreErrors {
+  /** f's result; or, when f throws or rejects with a BridgeError the recorder may vouch for: that error frozen (and its
+   *  detail all the way down), recorded by identity and rethrown as the SAME object. Anything else is rethrown
+   *  unrecorded (the handle turns a non-BridgeError into upstream_unavailable{network} and records that). */
+  wrap<A extends unknown[], R>(f: (...args: A) => Promise<R>): (...args: A) => Promise<R>;
+  /** ConnectorInstanceInput.recordError: records (and freezes) a BridgeError the handle raises. A plain function (no
+   *  `this`); never throws. */
+  record(e: BridgeError): void;
+  /** As ImapSessionScope.coreError: the recorded object while it is exactly as recorded, else the error as recorded
+   *  (rebuilt); undefined for anything not recorded. Never throws; runs no code of `e`. */
+  coreError(e: unknown): unknown;
+  /** Later records are no-ops. Idempotent. */
+  end(): void;
+}
+
+/** A new recorder: one per linked call (runLinkedMailCall), or per connector instance in the test kit's bearer mode. */
+export function httpCoreErrors(): HttpCoreErrors {
+  let ended = false;
+  const raised = newWeakMap<object, HttpRaised>();
+  /** Freezes, then records, an error the core raised in this call; anything the recorder may not vouch for, anything
+   *  already recorded and everything after end() is left as it is. Never throws. */
+  const note = (e: unknown): void => {
+    try {
+      if (ended || typeof e !== 'object' || e === null || weakMapGet(raised, e) !== undefined) return;
+      const v = vouchable(e);
+      if (v === null) return;
+      freeze(e);
+      freeze(v.detail);
+      weakMapSet(raised, e, httpRecordOf(e, v.code, v.detail));
+    } catch {
+      // Not recorded: the sanitizer then holds the value to the closed connector vocabulary.
+    }
+  };
+  return freeze({
+    wrap: freeze(<A extends unknown[], R>(f: (...args: A) => Promise<R>): ((...args: A) => Promise<R>) => {
+      if (typeof f !== 'function') throw new BridgeError('internal');
+      return freeze(async (...args: A): Promise<R> => {
+        try {
+          return (await apply(f, undefined, args)) as R;
+        } catch (e) {
+          note(e);
+          throw e;
+        }
+      });
+    }),
+    record: freeze((e: BridgeError): void => { note(e); }),
+    coreError: freeze((e: unknown): unknown => {
+      if (typeof e !== 'object' || e === null) return undefined;
+      const r = weakMapGet(raised, e);
+      if (r === undefined) return undefined;
+      let same: boolean;
+      try {
+        same = httpIntact(e, r);
+      } catch {
+        same = false;
+      }
+      return same ? e : httpRebuilt(r);
+    }),
+    end: freeze((): void => { ended = true; }),
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The detail rules of vouched errors
+
+/**
+ * The hints the token vault attaches to errors it raises below the connector, closed, per provider: relinkHint (a
+ * re-link, a refused grant: providers.ts grantFailure, access.ts refresh) and the "sign-in is temporarily unavailable"
+ * hint, which grantFailure builds inline from the provider name (it has no function of its own; the linked-call test
+ * drives the real refresh against an unavailable token endpoint and finds that very text here).
+ */
+export const VAULT_HINTS: readonly string[] = freeze([
+  relinkHint('m365'), relinkHint('gmail'),
+  `${PROVIDER_NAMES.m365} sign-in is temporarily unavailable; retry later.`,
+  `${PROVIDER_NAMES.gmail} sign-in is temporarily unavailable; retry later.`,
+]);
+
+/** The reasons the egress gives a token answer over its cap (core/egress.ts, `${target}_response` for the two token
+ *  targets): today's client sees them, and their hyphen fails DETAIL_REASON. Admitted for too_large only. */
+const TOKEN_ANSWER_REASONS: readonly string[] = freeze(['m365-token_response', 'google-token_response']);
+
+/** True when `v` is a string equal (===) to an element of `list`. */
+function listedString(list: readonly string[], v: unknown): boolean {
+  if (typeof v !== 'string' || !isArray(list)) return false;
+  for (let i = 0; i < list.length; i++) if (list[i] === v) return true;
+  return false;
+}
+
+/**
+ * The detail rules for an error the HTTP recorder vouched for (see the section's header): true unless `e` is a BridgeError
+ * whose detail they would change. Those of withinDetailRules, plus an own `hint` holding a string EQUAL to one of `hints`,
+ * plus, for too_large only, a `reason` that is one of the two token-answer reasons. Own data properties only (an accessor
+ * is never run and passes nothing). Never throws (false).
+ */
+export function withinLinkedDetailRules(e: unknown, hints: readonly string[]): boolean {
+  try {
+    if (typeof e !== 'object' || e === null || protoOf(e) !== BridgeError.prototype) return true;
+    const d = ownData(e, 'detail');
+    if (typeof d !== 'object' || d === null) return false;
+    const proto = protoOf(d) as object | null;
+    if (proto !== objectPrototype && proto !== null) return withinDetailRules(e);
+    const tokenAnswer = ownData(e, 'code') === 'too_large';
+    const kept = keptErrorDetail(d) as Record<string, unknown>;
+    const names = ownNames(d);
+    for (let i = 0; i < names.length; i++) {
+      const k = names[i] as string;
+      const v = ownData(d, k);
+      if (k === 'hint') {
+        if (!listedString(hints, v)) return false;
+      } else if (!(k === 'reason' && tokenAnswer && listedString(TOKEN_ANSWER_REASONS, v))) {
+        if (!hasOwn(kept, k) || kept[k] !== v) return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The detail rules of every checked connector a linked call builds (CheckedMailConnectorInput.coreDetailRules); exported
+ *  so the test kit's bearer mode builds its checked connector exactly as runLinkedMailCall does. */
+export const linkedCoreDetailRules: (e: unknown) => boolean = freeze((e: unknown): boolean => withinLinkedDetailRules(e, VAULT_HINTS));
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The call
+
+/** Linked account → its connector (the account id is the provider: oauth/access.ts linkedAccountFor). Fixed (2 above). */
+export const LINKED_MAIL_CONNECTORS: Readonly<{ m365: 'graph-mail'; gmail: 'gmail-mail' }> = freeze({ m365: 'graph-mail', gmail: 'gmail-mail' } as const);
+
+export interface LinkedMailCallSpec {
+  /** The tool (log lines). */
+  readonly tool: 'mail_list_folders' | 'mail_search' | 'mail_get' | 'mail_get_attachment';
+  /** The linked account, whose id is its provider. */
+  readonly account: 'm365' | 'gmail';
+  /** The vault the facade opened for this call (openVault ran first, exactly as today). */
+  readonly api: LinkedApi;
+}
+
+/** A category operation: it receives the checked connector of the linked call and returns the tool's result. */
+export type LinkedMailOperation<T> = (conn: Checked<MailConnector>) => Promise<T>;
+
+const LINKED_TOOLS: ReadonlySet<string> = (() => {
+  const s = newSet<string>();
+  for (const t of ['mail_list_folders', 'mail_search', 'mail_get', 'mail_get_attachment']) setAdd(s, t);
+  return s;
+})();
+
+type BearerRequest = BearerTransport['request'];
+
+/** The spec's parts, each read once as an own data property (step 1). */
+interface LinkedCall {
+  readonly tool: LinkedMailCallSpec['tool'];
+  readonly account: LinkedMailCallSpec['account'];
+  readonly api: object;
+  /** The vault's raw request (LinkedApi.request), read once. */
+  readonly request: BearerRequest;
+  readonly address: string | null;
+}
+
+/**
+ * Runs one linked read call: `fn` with the checked connector of the account's connector, behind handles that enforce its
+ * declaration over the vault's raw request (see the section's header). Errors of the wiring and of `fn` propagate
+ * unchanged; what the connector throws is sanitized first (an error the core raised below it passes by identity).
+ */
+export async function runLinkedMailCall<T>(deps: AppDeps, sctx: ServiceContext, spec: LinkedMailCallSpec, fn: LinkedMailOperation<T>): Promise<T> {
+  const call = linkedCallOf(spec, fn);
+  const w = linkedWiring(deps, sctx, call.tool, call.account);
+  const recorder = httpCoreErrors();
+  const api = call.api;
+  const request = call.request;
+  const send: BearerRequest = (path, o) => apply(request, api, [path, o]) as ReturnType<BearerRequest>;
+  const bearer: BearerTransport = freeze({ host: w.host, request: recorder.wrap(send) });
+  const sink: ConnectorLogSink = { log: sctx.log, correlationId: sctx.correlationId, tool: call.tool };
+  const errors = connectorErrors(sink, w.decl, recorder.coreError, linkedCoreDetailRules);
+  let instance: ConnectorInstance<unknown> | null = null;
+  let checked: CheckedMailConnector | null = null;
+  try {
+    instance = createConnectorHandles<unknown>({
+      decl: w.decl,
+      checker: w.checker,
+      account: { id: call.account, address: call.address, selfAddresses: [], timeZone: deps.cfg.timeZone },
+      writable: false,
+      callKind: 'read',
+      settings: {},
+      transports: { bearer },
+      cache: cachePort(deps),
+      log: sctx.log,
+      correlationId: sctx.correlationId,
+      now: () => Date.now(),
+      deadlineAt: sctx.deadlineAt,
+      signal: sctx.signal,
+      budget: expansionBudget(),
+      recordError: recorder.record,
+    });
+    let made: unknown;
+    try {
+      made = apply(w.create, w.manifest, [instance.handles]);
+    } catch (e) {
+      throw errors.sanitize(e, 'create');
+    }
+    checked = checkedMailConnector({
+      connector: made, methods: CATEGORIES.mail.connectorMethods, decl: w.decl, kind: 'read', baseCapabilities: w.baseCaps,
+      ...sink, coreError: recorder.coreError, writes: createWriteGate(), coreDetailRules: linkedCoreDetailRules,
+    });
+    return await fn(checked.conn);
+  } finally {
+    checked?.end();
+    instance?.end();
+    recorder.end();
+  }
+}
+
+/** Step 1: the spec's parts, read once through own data properties; anything else → bare internal (no line, no I/O). */
+function linkedCallOf(spec: unknown, fn: unknown): LinkedCall {
+  const refused = (): never => { throw new BridgeError('internal'); };
+  if (typeof spec !== 'object' || spec === null || typeof fn !== 'function') return refused();
+  const tool = ownData(spec, 'tool');
+  const account = ownData(spec, 'account');
+  const api = ownData(spec, 'api');
+  if (typeof tool !== 'string' || !setHas(LINKED_TOOLS, tool)) return refused();
+  if (account !== 'm365' && account !== 'gmail') return refused();
+  if (typeof api !== 'object' || api === null || ownData(api, 'provider') !== account) return refused();
+  const request = ownData(api, 'request');
+  if (typeof request !== 'function') return refused();
+  const address = ownData(api, 'address');
+  return freeze({
+    tool: tool as LinkedMailCallSpec['tool'], account, api, request: request as BearerRequest,
+    address: typeof address === 'string' ? address : null,
+  });
+}
+
+interface LinkedWiring {
+  readonly manifest: AnyConnectorManifest;
+  readonly decl: ConnectorManifestDecl;
+  readonly checker: BoundChecker;
+  /** The bound checker's entry host of the declaration's one bearer endpoint. */
+  readonly host: string;
+  readonly baseCaps: readonly MailCapability[];
+  readonly create: (h: ConnectorHandles<unknown>) => unknown;
+}
+
+/** The bound checker's entry host of the declaration's one bearer endpoint, or null (no such endpoint, or several). */
+function linkedBearerHost(decl: ConnectorManifestDecl, checker: BoundChecker): string | null {
+  try {
+    let endpoint: string | null = null;
+    for (const ep of decl.egress.http ?? []) {
+      if (ep.auth !== 'bearer') continue;
+      if (endpoint !== null) return null;
+      endpoint = ep.name;
+    }
+    if (endpoint === null) return null;
+    const hosts = boundHosts(checker);
+    const entry = hosts === null ? undefined : hosts.endpoints[endpoint]?.entry;
+    return typeof entry === 'string' && entry !== '' ? entry : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Step 2: the wiring (no storage call, no egress); a failure is the iCloud wiring's line and a bare internal. */
+function linkedWiring(deps: AppDeps, sctx: ServiceContext, tool: string, account: 'm365' | 'gmail'): LinkedWiring {
+  const fail = (reason: string, f: LogFields = {}): never => {
+    sctx.log.error('internal_error', { cid: sctx.correlationId, tool, reason, ...f });
+    throw new BridgeError('internal');
+  };
+  const id = LINKED_MAIL_CONNECTORS[account];
+  const manifest = manifestFor(id);
+  if (manifest === undefined || typeof manifest !== 'object' || manifest === null) return fail('connector_unavailable', { connector: id });
+  const decl = ownData(manifest, 'decl');
+  const create = ownData(manifest, 'create');
+  const capabilities = ownData(manifest, 'capabilities');
+  if (typeof decl !== 'object' || decl === null || typeof create !== 'function' || typeof capabilities !== 'function') {
+    return fail('connector_malformed', { connector: id });
+  }
+  const d = decl as ConnectorManifestDecl;
+  if (d.id !== id || d.category !== 'mail' || oauthProviderOf(d) !== LINK_PROVIDER_OF[account]) return fail('connector_mismatch', { connector: id });
+  let hostname = '';
+  try {
+    hostname = typeof deps.cfg.hostname === 'string' ? deps.cfg.hostname : '';
+  } catch {
+    hostname = '';
+  }
+  const compiled = compiledFor(d, hostname);
+  if (!compiled.ok) return fail('checker_unavailable', { connector: id, code: compiled.problems[0]?.code ?? 'declaration_malformed' });
+  const bound = bindSettings(compiled.manifest, {});
+  if (!bound.ok) return fail('checker_unavailable', { connector: id, code: bound.problems[0]?.code ?? 'checker_unknown' });
+  const host = linkedBearerHost(d, bound.checker);
+  if (host === null) return fail('connector_mismatch', { connector: id });
+  const baseCaps: MailCapability[] = [];
+  for (const c of d.baseCapabilities) {
+    if (typeof c !== 'string' || !setHas(MAIL_CAPABILITY_SET, c)) return fail('capabilities_invalid', { connector: id });
+    baseCaps.push(c as MailCapability);
+  }
+  return freeze({ manifest, decl: d, checker: bound.checker, host, baseCaps: freeze(baseCaps), create: create as LinkedWiring['create'] });
 }

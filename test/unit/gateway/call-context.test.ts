@@ -13,7 +13,7 @@ import { BridgeError, toToolError } from '../../../src/core/errors';
 import { encodeMessageId } from '../../../src/core/ids';
 import { createLogger, type LogFields } from '../../../src/core/log';
 import { secretFingerprint } from '../../../src/core/secrets';
-import { MailUpdateOutcomeDto, type MailContainerDto, type MailConnector } from '../../../src/categories/mail/dto';
+import { MAIL_DTO_CAPS, MailUpdateOutcomeDto, type MailContainerDto, type MailConnector } from '../../../src/categories/mail/dto';
 import { MAIL_CONNECTOR_METHODS, mailModule } from '../../../src/categories/mail/module';
 import { icloudSessionAccount } from '../../../src/gateway/accounts';
 import {
@@ -253,6 +253,7 @@ describe('the checked connector: the method table\'s methods only, frozen argume
     const theirs = new Set(reachable(raws).filter((v) => typeof v === 'object' && v !== null));
     for (const v of reachable([list1, list2, fetched])) if (typeof v === 'object' && v !== null) expect(theirs.has(v)).toBe(false);
     const rawFetched = raws[2] as { bytes: Uint8Array };
+    if (fetched.mode !== 'original') throw new Error('expected the original form');
     expect(fetched.bytes).toEqual(new Uint8Array([1, 2, 3]));
     rawFetched.bytes[0] = 9;
     expect(fetched.bytes[0]).toBe(1);
@@ -272,7 +273,7 @@ describe('the checked connector: the method table\'s methods only, frozen argume
       ['a byte array subclass', 'fetchMessage', () => ({ mode: 'original', bytes: new Sub(3), sizeBytes: 3 }), '$'],
       ['a thenable field', 'listContainers', () => [{ ...container(), then: () => { ran.then = true; } }], '$'],
       ['an iterator hook instead of an array', 'listContainers', () => ({ *[Symbol.iterator]() { ran.iterator = true; yield container(); } }), '$'],
-      ['an over-cap value', 'listContainers', () => [{ ...container(), name: 'z'.repeat(6006) }], '$.0.name'],
+      ['an over-cap value', 'listContainers', () => [{ ...container(), name: 'z'.repeat(MAIL_DTO_CAPS.containerName + 1) }], '$.0.name'],
       ['a conversion hook', 'resolveContainer', () => ({ ...container(), messages: { valueOf: () => { ran.valueOf = true; return 1; } } }), '$'],
       ['a Map', 'listContainers', () => new Map([['zqmarker-value', 1]]), '$'],
       ['a Date', 'resolveContainer', () => new Date(), '$'],

@@ -73,14 +73,16 @@ describe('category-kit: module hygiene', () => {
     expect(exportShapeProblems(categoryKit)).toEqual([]);
   });
 
-  it('its importers are exactly the audit builder (the account argument, SEC-96), the mail category module (defineCategory) and the iCloud mail presenter (untrusted), each by value and each on the live path; the audit builder brings it in first', () => {
+  it('its importers are exactly the audit builder (the account argument, SEC-96), the mail category module (defineCategory) and the iCloud and Graph mail presenters (untrusted), each by value and each on the live path; the audit builder brings it in first', () => {
     const importers: string[] = [];
     for (const [file, s] of SRC_FILES) {
       for (const r of importsOf(stripSource(s).noComments)) {
         if (r.spec.startsWith('.') && resolveSpec(file, r.spec) === 'src/gateway/category-kit') importers.push(`${file}${r.typeOnly ? ' (type)' : ''}`);
       }
     }
-    expect(importers.sort()).toEqual(['src/categories/mail/module.ts', 'src/categories/mail/present/icloud.ts', 'src/mcp/audit.ts']);
+    // The Gmail presenter builds untrusted text only through the shared protocol helpers (parseHeaderFields, plainSnippet,
+    // parseMessage, synthesizeAndParse, extractAttachment, which take the constructor from src/core/content), so it is not here.
+    expect(importers.sort()).toEqual(['src/categories/mail/module.ts', 'src/categories/mail/present/graph.ts', 'src/categories/mail/present/icloud.ts', 'src/mcp/audit.ts']);
     const live = valueImportClosure(SRC_FILES, 'src/index.ts').modules;
     expect(importers.filter((f) => live.has(f))).toEqual(importers);
     expect(live.get(FILE)).toBe('src/mcp/audit.ts');

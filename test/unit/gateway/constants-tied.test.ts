@@ -121,10 +121,15 @@ describe('A-note: the checker\'s pathname cap is at least today\'s DAV cap', () 
 //  - the kit's KIT_LIMITS = the core LIMITS values it copies;
 //  - the kit's linkedStatusError = the vault's statusError, for every status, both providers and every Retry-After form.
 describe('D4c-mail-1: the kit\'s restated constants agree with core', () => {
-  it('KIT_LIMITS holds exactly the seven limits connectors read, each equal to LIMITS', async () => {
+  it('KIT_LIMITS holds exactly the eight limits connectors read, each equal to LIMITS (D4c-mail-3 A-M18: linkedConcurrency)', async () => {
     const { KIT_LIMITS } = await import('../../../src/gateway/kit');
     const { LIMITS } = await import('../../../src/core/limits');
-    const keys = ['fullParseMaxBytes', 'partialFetchBytes', 'snippetFetchBytes', 'linkedJsonMaxBytes', 'linkedRawMaxBytes', 'linkedFolderCountsMax', 'mailSearchMax'];
+    const keys = [
+      'fullParseMaxBytes', 'partialFetchBytes', 'snippetFetchBytes', 'linkedJsonMaxBytes', 'linkedRawMaxBytes', 'linkedFolderCountsMax', 'mailSearchMax',
+      'linkedConcurrency',
+    ];
+    expect(keys).toHaveLength(8);
+    expect(KIT_LIMITS.linkedConcurrency).toBe(LIMITS.linkedConcurrency);
     expect(Object.keys(KIT_LIMITS).sort()).toEqual([...keys].sort());
     for (const k of keys) expect((KIT_LIMITS as Record<string, unknown>)[k], k).toBe((LIMITS as Record<string, unknown>)[k]);
     expect(Object.isFrozen(KIT_LIMITS)).toBe(true);

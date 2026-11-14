@@ -307,7 +307,7 @@ function m365Fake(): FakeLinked {
       ? json(200, { value: [{ id: 'AQMkLater', displayName: 'Later', totalItemCount: 1, unreadItemCount: 0, childFolderCount: 0 }] })
       : json(200, {
         value: [{ id: INBOX_ID, displayName: 'Inbox', totalItemCount: 12, unreadItemCount: 3, childFolderCount: 1 }],
-        // A paging link in the shape Graph returns (encoded `$` keys): sent back verbatim by today's code.
+        // A paging link in the shape Graph returns (encoded `$` keys): the connector rebuilds the next page from it.
         '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/mailFolders?%24select=id%2CdisplayName%2CtotalItemCount%2CunreadItemCount%2CchildFolderCount&%24top=100&%24skip=100',
       })))
     .route('graph.microsoft.com', new RegExp(`^/v1\\.0/me/mailFolders/${INBOX_ID}/childFolders$`), () => json(200, { value: [] }))
@@ -397,9 +397,14 @@ describe('D. the live path through createServices: zero observations on today\'s
       counts[s.name] = sent.length;
       expect(sent.length, s.name).toBeGreaterThan(0);
       expect(rec.results.every((r) => !r.isError), `${s.name}: ${JSON.stringify(rec.results).slice(0, 400)}`).toBe(true);
-      // The odd cases really happened: the partition redirect was followed, the Graph paging link was sent back verbatim.
+      // The odd cases really happened: the partition redirect was followed; the Graph paging link was followed, the next
+      // page REBUILT by the connector on its own declared folders route from the link's $skip (never the link as given:
+      // nothing with the link's encoded `%24` keys goes out).
       if (s.name === 'calendar.redirected_partition') expect(rec.events.some((e) => e.startsWith('wire fetch PROPFIND https://p43-caldav.icloud.com/123/calendars/'))).toBe(true);
-      if (s.name === 'm365.list_folders') expect(rec.events.some((e) => e.startsWith('egress linkedFetch graph /v1.0/me/mailFolders?%24select=') && e.includes('%24skip=100'))).toBe(true);
+      if (s.name === 'm365.list_folders') {
+        expect(rec.events).toContain('egress linkedFetch graph /v1.0/me/mailFolders?$select=id,displayName,totalItemCount,unreadItemCount,childFolderCount&$top=100&$skip=100 bearer=<m365 access token 1> max=2097152');
+        expect(rec.events.filter((e) => e.startsWith('egress linkedFetch graph /v1.0/me/mailFolders?') && e.includes('%24'))).toEqual([]);
+      }
     }
     expect(sink.records().filter((l) => OBSERVATION_CODES.includes(l.reason as never))).toEqual([]);
   });
@@ -439,13 +444,33 @@ describe('E. live-shape risks (findings: what observe mode would log; nothing is
   const graph = (path: string, max = 2_097_152): LinkedHttpRequest => ({ target: 'graph', path, bearer: 'access-token-0123456789', timeoutMs: 20_000, maxResponseBytes: max });
   const w = (f: Record<string, string>): Record<string, string | number> => ({ level: 'warn', event: 'upstream', ...f });
 
-  it('R1 an encoded slash in a provider id: a Graph id with "/" (encodeURIComponent → %2F) is sent today and would be logged', async () => {
+  it('R1 an encoded slash in a provider id: accepted inside a declared Graph id capture (no line), refused everywhere else', async () => {
+    // D4c-mail-3 (amendment A-M15): the Graph id captures declare `encodedSlash`, so this request, which today's code
+    // sends, is no longer an observation; every other position, route and declaration still refuses `%2F`.
     const id = 'AAMkAGI2/THVSAAA+bc=';
     const path = `/v1.0/me/messages/${encodeURIComponent(id)}?$select=id,parentFolderId`;
     expect(cleanLinkedPath(path)).toBe(true);   // today's egress sends it
-    expect(await observe(graph(path))).toEqual([w({ connector: 'graph-mail', upstream: 'graph', reason: 'route_unmatched', method: 'GET', code: 'path_encoded_separator' })]);
-    // DAV never sends one: the href rules refuse %2F before egress.
+    expect(await observe(graph(path))).toEqual([]);
+    // The same escape outside an id capture, on the well-known route, lowercase, or on Gmail: logged as before.
+    for (const [p, code] of [
+      ['/v1.0/me/mail%2FFolders?$select=id', 'path_encoded_separator'],
+      ['/v1.0/me/mailFolders/inbox%2F?$select=id,displayName', 'path_encoded_separator'],
+      [`/v1.0/me/messages/${encodeURIComponent(id).replace('%2F', '%2f')}?$select=id`, 'path_encoded_separator'],
+    ] as const) {
+      expect(await observe(graph(p)), p).toEqual([w({ connector: 'graph-mail', upstream: 'graph', reason: 'route_unmatched', method: 'GET', code })]);
+    }
+    expect(await observe({ target: 'gmail', path: '/gmail/v1/users/me/labels/a%2Fb', bearer: 'access-token-0123456789', timeoutMs: 20_000, maxResponseBytes: 2_097_152 }))
+      .toEqual([w({ connector: 'gmail-mail', upstream: 'gmail', reason: 'route_unmatched', method: 'GET', code: 'path_encoded_separator' })]);
+    // DAV never sends one: the href rules refuse %2F before egress, and every DAV route of the checker refuses it.
     expect(isValidPath('/123/calendars/home/a%2Fb.ics')).toBe(false);
+    for (const decl of ['icloud-calendar', 'icloud-contacts', 'caldav', 'carddav']) {
+      const c = observedChecker(decl, PUBLIC);
+      if (c === null) continue;   // the generic DAV declarations need settings to bind; the presets carry the same routes
+      for (const r of (declOf(decl).egress.http ?? []).flatMap((e) => e.routes)) {
+        const res = checkRequest(c.checker, ENDPOINT[decl]!, { route: r.name, method: r.method, path: '/123/calendars/home/a%2Fb.ics' });
+        expect(res.ok ? 'accepted' : res.rule, `${decl} ${r.name}`).toBe('path_encoded_separator');
+      }
+    }
   });
 
   it('R2a lowercase escapes in a server href are accepted (no line)', async () => {
@@ -469,12 +494,13 @@ describe('E. live-shape risks (findings: what observe mode would log; nothing is
     expect(await observe(dav(path))).toEqual([w({ connector: 'icloud-calendar', upstream: 'caldav', reason: 'route_unmatched', method: 'GET', route: 'event-get', code: 'path_percent_invalid' })]);
   });
 
-  it('R3 a raw ";" or a second "?" in a Graph paging link (sent back verbatim by graph.ts nextPath) would be logged', async () => {
+  it('R3 a raw ";" or a second "?" in a Graph paging link (the replaced code sent the link back verbatim; the connector rebuilds the page) would be logged', async () => {
     const semi = '/v1.0/me/mailFolders?%24select=id&%24top=100&%24skiptoken=abc;def';
     const second = '/v1.0/me/mailFolders?%24top=100&%24skiptoken=abc?def';
     for (const p of [semi, second]) {
       expect(cleanLinkedPath(p), p).toBe(true);
-      // graph.ts nextPath keeps both through `new URL(link).pathname + search`.
+      // nextPath keeps both through `new URL(link).pathname + search` (the replaced code sent that back as the next request;
+      // the connector now only reads the page token through it and rebuilds the next page on its own base, rebuiltPagePath).
       const u = new URL(`https://graph.microsoft.com${p}`);
       expect(u.pathname + u.search).toBe(p);
     }
@@ -503,5 +529,515 @@ describe('E. live-shape risks (findings: what observe mode would log; nothing is
       w({ connector: 'icloud-calendar', upstream: 'caldav', reason: 'route_unmatched', method: 'PUT', route: 'event-put', code: 'header_value_non_ascii' }),
     ]);
     expect(await observe(dav('/123/calendars/home/PLAIN-2.ics', { method: 'DELETE', headers: { 'If-Match': 'W/"abc"' } }))).toEqual([]);
+  });
+
+  it('R1b a %2F in any segment of any recorded request is refused, except inside a declared Graph id capture of the route that accepted it', () => {
+    let refusedN = 0;
+    let acceptedN = 0;
+    for (const q of recordedRequests()) {
+      const qi = q.target.indexOf('?');
+      const pathname = qi < 0 ? q.target : q.target.slice(0, qi);
+      const query = qi < 0 ? '' : q.target.slice(qi);
+      const segs = pathname.split('/');
+      for (const m of checkAll(q).accepted) {
+        const spec = (declOf(q.decl).egress.http ?? []).flatMap((e) => e.routes).find((r) => r.name === m.route)!;
+        for (let i = 1; i < segs.length; i++) {
+          const variant = [...segs.slice(0, i), `${segs[i]}%2Fz`, ...segs.slice(i + 1)].join('/') + query;
+          const r = checkAll(q, { path: variant });
+          const mine = [...r.accepted, ...r.refused].find((x) => x.route === m.route)!;
+          const inCapture = segs[i] !== '' && (spec.encodedSlash ?? []).some((n) => m.captures[n]?.raw === segs[i]);
+          if (inCapture) {
+            expect(mine.ok ? (mine as RouteMatch).target : (mine as RouteRefusal).rule, `${at(q)} segment ${i}`).toBe(variant);
+            acceptedN++;
+          } else {
+            expect(mine.ok ? 'accepted' : (mine as RouteRefusal).rule, `${at(q)} segment ${i}`).toBe('path_encoded_separator');
+            refusedN++;
+          }
+        }
+      }
+    }
+    // Every DAV position and every fixed Graph and Gmail segment refused; only the recorded Graph ids accepted.
+    // (The accepted ones include the recorded well-known reads as folder-get also accepts them: `inbox%2Fz` is a valid
+    // folder id there, and decoded it addresses no other route.)
+    expect({ refusedN, acceptedN }).toEqual({ refusedN: 315, acceptedN: 17 });
+  });
+
+  it('R1c a leading "." is allowed in Graph ids, so "." and ".." ids rest on the checker\'s target rule: refused on each of the six id routes', () => {
+    const c = observedChecker('graph-mail', PUBLIC)!;
+    const paths = (id: string): [string, string][] => [
+      ['folder-children', `/v1.0/me/mailFolders/${id}/childFolders?$top=100`], ['folder-get', `/v1.0/me/mailFolders/${id}?$select=displayName`],
+      ['messages-list', `/v1.0/me/mailFolders/${id}/messages?$top=20`], ['message-meta', `/v1.0/me/messages/${id}?$select=id`],
+      ['message-raw', `/v1.0/me/messages/${id}/$value`], ['attachments', `/v1.0/me/messages/${id}/attachments?$top=100`],
+    ];
+    for (const id of ['.', '..']) {
+      for (const [route, path] of paths(id)) {
+        expect(checkRequest(c.checker, 'graph', { route, method: 'GET', path }), path).toEqual({ ok: false, reason: 'route_refused', rule: 'path_dot_segment', route });
+      }
+    }
+    // A bare id that only LOOKS like a dot-segment to a normalizing server (dots, then spaces or a ';' parameter) is refused
+    // on these six routes too (moved: '...' was accepted before the dot-like rule); ids that merely contain dots are not.
+    for (const id of ['...', '..%3Bx', '..%20', '.%20']) {
+      for (const [route, path] of paths(id)) {
+        expect(checkRequest(c.checker, 'graph', { route, method: 'GET', path }), path).toEqual({ ok: false, reason: 'route_refused', rule: 'path_dot_segment', route });
+      }
+    }
+    for (const id of ['.x', '..x', 'x.', '.AAMkAGI2', '...a', 'a...', '.hidden', 'a.b', '..a']) {
+      for (const [route, path] of paths(id)) expect(checkRequest(c.checker, 'graph', { route, method: 'GET', path }).ok, path).toBe(true);
+    }
+  });
+
+  it('O11 an apostrophe in a Graph $expand: the checker passes the raw "\'" through; the URL parser sends %27, old and new alike', () => {
+    const withQuote = recordedRequests().filter((q) => q.kind === 'linked' && q.target.includes("'"));
+    expect(withQuote.length).toBeGreaterThan(0);
+    for (const q of withQuote) {
+      const last = q.fetched[q.fetched.length - 1]!;
+      expect(last, at(q)).toContain('%27');
+      const accepted = checkAll(q).accepted;
+      expect(accepted.length, at(q)).toBeGreaterThan(0);
+      for (const m of accepted) {
+        expect(m.target, at(q)).toBe(q.target);
+        expect(new URL(m.url).href, at(q)).toBe(last);
+      }
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// F. Linked requests through the REAL handle (D4c-mail-3: the checker ENFORCES for the linked connectors)
+//  Every linked request of the recording, and every request today's code sends over the linked unit tests' fixture
+//  worlds (driven through the frozen oracle copies of src/linked, with ids containing '/', '+', '=' and a leading '.'),
+//  goes through the real handles of test/kit/fake-bearer.ts (real createConnectorHandles, the real checker compiled
+//  from the real declaration) under the route whose response limit equals the limit today's call passes: each reaches
+//  the scripted transport byte-identical with that limit and today's timeout. Then the exhaustive id-alphabet table (what
+//  an id may contain once encodeURIComponent has written it), the multi-character hazards, and the negatives of plan
+//  §2.E.5 (nothing reaches the transport; the client sees internal{route_refused|host_refused}).
+
+type Sent = { readonly decl: 'graph-mail' | 'gmail-mail'; readonly path: string; readonly max: number; readonly from: string };
+type Bearer = import('../../kit/fake-bearer').FakeBearer;
+/** Loaded on first use, so this section adds no import to the file's header. */
+const bearerKit = async (): Promise<typeof import('../../kit/fake-bearer')> => import('../../kit/fake-bearer');
+
+/** The declared route of `decl` that accepts `path` with response limit `max`: the route the connector must name. */
+function routeFor(decl: string, path: string, max: number): string | null {
+  const c = observedChecker(decl, PUBLIC)!;
+  for (const r of routesOf(decl, 'GET')) {
+    const res = checkRequest(c.checker, ENDPOINT[decl]!, { route: r.name, method: 'GET', path });
+    if (res.ok && res.maxResponseBytes === max) return r.name;
+  }
+  return null;
+}
+
+/** Real handles over a transport that answers 200 to everything (one instance serves many requests). */
+async function bearerFor(decl: string): Promise<Bearer> {
+  const { bearerResponse, fakeBearer } = await bearerKit();
+  return fakeBearer(declOf(decl), () => bearerResponse(200, { ok: true }));
+}
+
+/** One request through the handle: what reached the transport, and the error the connector saw (null when sent). */
+async function viaHandle(f: Bearer, req: Record<string, unknown>): Promise<{ sent: readonly unknown[]; error: { code?: string; detail?: Record<string, unknown> } | null }> {
+  const before = f.calls.length;
+  let error: { code?: string; detail?: Record<string, unknown> } | null = null;
+  try {
+    const res = await f.handles.http(req as never);
+    expect(res.status).toBe(200);
+  } catch (e) {
+    error = e as { code?: string; detail?: Record<string, unknown> };
+  }
+  return { sent: f.calls.slice(before), error };
+}
+
+/** Every Graph and Gmail API request today's code sends over the linked unit tests' fixture worlds. */
+async function todaysLinkedTraffic(): Promise<Sent[]> {
+  const { createTestDeps } = await import('../../fakes/test-deps');
+  const { createGraphMailService } = await import('../../oracle/linked-graph-head');
+  const { createGmailMailService } = await import('../../oracle/linked-gmail-head');
+  const { forgetLinkedAccessTokens } = await import('../../../src/linked/access');
+  const sent: Sent[] = [];
+  let from = '';
+  const open = async (fake: FakeLinked, p: 'm365' | 'gmail'): Promise<ReturnType<typeof createTestDeps>> => {
+    forgetLinkedAccessTokens();
+    const t = createTestDeps({ env: { ...LINKED_ENV }, fetch: fake.fetch });
+    const e = t.deps.egress as { linkedFetch: Egress['linkedFetch'] };
+    const real = e.linkedFetch;
+    e.linkedFetch = (req) => {
+      if (req.target === 'graph' || req.target === 'gmail') sent.push({ decl: req.target === 'graph' ? 'graph-mail' : 'gmail-mail', path: req.path, max: req.maxResponseBytes, from });
+      return real(req);
+    };
+    await linkDirect(t.env, t.state, fake, p);
+    return t;
+  };
+  const seg = (u: URL, i: number): string => decodeURIComponent(u.pathname.split('/')[i]!);
+  const raw = rawMessage({ attachment: { name: 'notes.csv', type: 'text/csv', text: 'a,b\n1,2' } });
+
+  // Microsoft 365: graph.test.ts's mailbox, plus folder and message ids with '/', '+', '=' and a leading '.'.
+  const SLASH_FOLDER = 'AQMk/Odd+Id=';
+  const DOT_FOLDER = '.AQMkDotted';
+  const SLASH_MSG = 'AAMk/Slash+Id=';
+  const DOT_MSG = '.AAMkDotted';
+  const BIG_MSG = 'AAMk/Big+Msg==';
+  const folder = (id: string, displayName: string, children: number) => ({ id, displayName, totalItemCount: 2, unreadItemCount: 1, childFolderCount: children });
+  const msg = (id: string) => ({
+    id, receivedDateTime: '2026-11-10T09:30:00Z', subject: 'Quarterly numbers', from: { emailAddress: { name: 'Boss', address: 'boss@work.example' } },
+    toRecipients: [], ccRecipients: [], bodyPreview: 'Please review.', isRead: false, isDraft: false, flag: { flagStatus: 'flagged' },
+    hasAttachments: false, singleValueExtendedProperties: [{ id: 'Integer 0xe08', value: '2048' }],
+  });
+  const wk: Record<string, [string, string]> = {
+    inbox: [INBOX_ID, 'Inbox'], sentitems: ['AQMkSent', 'Sent Items'], drafts: ['AQMkDrafts', 'Drafts'],
+    deleteditems: ['AQMkDeleted', 'Deleted Items'], junkemail: ['AQMkJunk', 'Junk Email'], archive: ['AQMkArchive', 'Archive'],
+  };
+  const g = new FakeLinked()
+    .route('graph.microsoft.com', /^\/v1\.0\/me\/mailFolders\/[^/]+$/, (r) => json(200, { id: seg(r.url, 4), displayName: `Folder ${seg(r.url, 4)}` }))
+    .route('graph.microsoft.com', /^\/v1\.0\/me\/mailFolders\/(inbox|sentitems|drafts|deleteditems|junkemail|archive)$/, (r) => {
+      const [id, displayName] = wk[seg(r.url, 4)]!;
+      return json(200, { id, displayName });
+    })
+    .route('graph.microsoft.com', /^\/v1\.0\/me\/mailFolders$/, (r) => (r.url.searchParams.has('$skip')
+      ? json(200, { value: [folder('AQMkLater', 'Later', 0)] })
+      : json(200, {
+        value: [folder(INBOX_ID, 'Inbox', 1), folder('AQMkSent', 'Sent Items', 0), folder(DOT_FOLDER, 'Dotted', 0)],
+        '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/mailFolders?%24select=id%2CdisplayName%2CtotalItemCount%2CunreadItemCount%2CchildFolderCount&%24top=100&%24skip=100',
+      })))
+    .route('graph.microsoft.com', /^\/v1\.0\/me\/mailFolders\/[^/]+\/childFolders$/, (r) => {
+      const id = seg(r.url, 4);
+      return json(200, { value: id === INBOX_ID ? [folder('AQMkClients', 'Clients', 0), folder(SLASH_FOLDER, 'Odd', 1)] : id === SLASH_FOLDER ? [folder('AQMkDeep', 'Deep', 0)] : [] });
+    })
+    .route('graph.microsoft.com', /^\/v1\.0\/me\/mailFolders\/[^/]+\/messages$/, (r) => {
+      const q = r.url.searchParams;
+      const next = q.has('$skiptoken') || q.has('$skip') ? {}
+        : { '@odata.nextLink': q.has('$search') ? 'https://graph.microsoft.com/v1.0/me/x?$skip=20' : 'https://graph.microsoft.com/v1.0/me/x?$skiptoken=Zm9v%2FYmFy%3D%3D' };
+      return json(200, { value: [msg(SLASH_MSG), msg(DOT_MSG)], ...next });
+    })
+    .route('graph.microsoft.com', /^\/v1\.0\/me\/messages\/[^/]+$/, (r) => {
+      const id = seg(r.url, 4);
+      if (r.url.searchParams.get('$select')?.includes('body')) {
+        return json(200, { subject: 'Big deck', internetMessageHeaders: [{ name: 'Subject', value: 'Big deck' }], body: { contentType: 'text', content: 'Deck attached' } });
+      }
+      return json(200, {
+        id, parentFolderId: SLASH_FOLDER, receivedDateTime: '2026-11-10T09:30:00Z', isRead: true, isDraft: false, flag: { flagStatus: 'notFlagged' },
+        singleValueExtendedProperties: [{ id: 'Integer 0xe08', value: String(id === BIG_MSG ? 4_194_305 : raw.length) }],
+      });
+    })
+    .route('graph.microsoft.com', /^\/v1\.0\/me\/messages\/[^/]+\/\$value$/, () => new Response(raw))
+    .route('graph.microsoft.com', /^\/v1\.0\/me\/messages\/[^/]+\/attachments$/, () => json(200, { value: [{ name: 'deck.pptx', contentType: 'application/vnd.ms-powerpoint', size: 4_194_305, isInline: false }] }));
+  const tg = await open(g, 'm365');
+  const graphSvc = createGraphMailService(tg.deps, tg.sctx);
+  from = 'graph listFolders (paging link, children, a child id with "/")';
+  await graphSvc.listFolders();
+  const filter = { folder: 'inbox', since: '2026-11-01', unreadOnly: true, limit: 1, includeSnippets: true };
+  from = 'graph search ($filter)';
+  const p1 = await graphSvc.search(filter);
+  from = 'graph search ($filter, page 2: a $skiptoken with "/")';
+  await graphSvc.search({ ...filter, cursor: p1.nextCursor! });
+  const kql = { folder: 'inbox', from: 'boss@work.example', subject: 'Q4 "numbers"', text: 'budget', before: '2026-12-01', unreadOnly: true, limit: 10, includeSnippets: false };
+  from = 'graph search ($search)';
+  const k1 = await graphSvc.search(kql);
+  from = 'graph search ($search, page 2: $skip)';
+  await graphSvc.search({ ...kql, cursor: k1.nextCursor! });
+  from = 'graph search by path (a folder id with "/")';
+  await graphSvc.search({ folder: 'Inbox/Odd', limit: 5, includeSnippets: false });
+  from = 'graph search by path (a folder id with a leading ".")';
+  await graphSvc.search({ folder: 'Dotted', limit: 5, includeSnippets: false });
+  from = 'graph get (a message id with "/"; its parent folder id with "/")';
+  await graphSvc.get(encodeM365MessageId(SLASH_MSG), { maxChars: 5000 });
+  from = 'graph attachment';
+  await graphSvc.getAttachment(encodeM365MessageId(SLASH_MSG), 0, { maxChars: 5000 });
+  from = 'graph get (a message id with a leading ".")';
+  await graphSvc.get(encodeM365MessageId(DOT_MSG), { maxChars: 5000 });
+  from = 'graph get (a large message: structured form and attachment list)';
+  await graphSvc.get(encodeM365MessageId(BIG_MSG), { maxChars: 5000 });
+
+  // Gmail: gmail.test.ts's labels, hits and messages (hex ids and label ids never need an escape).
+  const ID1 = '18c2f0a1b2c3d4e5';
+  const ID2 = '18c2f0a1b2c3d4e6';
+  const ID3 = '18c2f0a1b2c3d4e7';
+  const metadata = (id: string) => ({
+    id, labelIds: ['INBOX', 'UNREAD', 'STARRED'], snippet: 'Lunch &amp; numbers', sizeEstimate: 3000, internalDate: '1794400000000',
+    payload: { mimeType: 'multipart/mixed', headers: [{ name: 'From', value: 'boss@corp.example' }, { name: 'Subject', value: 'Plan' }] },
+  });
+  const gm = new FakeLinked()
+    .route('gmail.googleapis.com', /^\/gmail\/v1\/users\/me\/labels$/, () => json(200, { labels: [
+      { id: 'INBOX', name: 'INBOX', type: 'system' }, { id: 'SENT', name: 'SENT', type: 'system' }, { id: 'UNREAD', name: 'UNREAD', type: 'system' },
+      { id: 'SPAM', name: 'SPAM', type: 'system' }, { id: 'Label_7', name: 'Clients/Acme', type: 'user' }, { id: '../evil', name: 'bad id', type: 'user' },
+    ] }))
+    .route('gmail.googleapis.com', /^\/gmail\/v1\/users\/me\/labels\/[^/]+$/, (r) => json(200, { id: seg(r.url, 6), messagesTotal: 3, messagesUnread: 0 }))
+    .route('gmail.googleapis.com', /^\/gmail\/v1\/users\/me\/messages$/, (r) => json(200, r.url.searchParams.has('pageToken') ? {}
+      : { messages: [{ id: ID1 }, { id: ID2 }, { id: 'NOT-HEX' }], nextPageToken: '0987654321' }))
+    .route('gmail.googleapis.com', /^\/gmail\/v1\/users\/me\/messages\/[0-9a-f]+$/, (r) => {
+      const id = seg(r.url, 6);
+      const f = r.url.searchParams.get('format');
+      if (f === 'metadata') return id === ID2 ? json(404, {}) : json(200, metadata(id));
+      if (f === 'minimal') return json(200, { id, labelIds: ['INBOX'], sizeEstimate: id === ID3 ? 4_194_314 : raw.length, internalDate: '1794400000000' });
+      if (f === 'raw') return json(200, { id, raw: gmailB64(raw) });
+      return json(200, { payload: { mimeType: 'multipart/mixed', headers: [{ name: 'Subject', value: 'Big' }], parts: [
+        { mimeType: 'text/plain', headers: [], body: { data: 'SGVsbG8' } },
+        { mimeType: 'application/pdf', filename: 'report.pdf', headers: [], body: { attachmentId: 'ANGjdJ', size: 4_194_314 } },
+      ] } });
+    });
+  const tm = await open(gm, 'gmail');
+  const gmailSvc = createGmailMailService(tm.deps, tm.sctx);
+  from = 'gmail listFolders (labels and counts)';
+  await gmailSvc.listFolders();
+  const terms = { folder: 'Clients/Acme', from: 'boss "x" (y)', subject: 'plan', text: 'q4 budget', since: '2026-11-01', before: '2026-11-15', unreadOnly: true, flaggedOnly: true, limit: 3, includeSnippets: true };
+  from = 'gmail search (every term, metadata per hit)';
+  const s1 = await gmailSvc.search(terms);
+  from = 'gmail search (page 2: pageToken)';
+  await gmailSvc.search({ ...terms, cursor: s1.nextCursor! });
+  from = 'gmail search (a role label; All Mail)';
+  await gmailSvc.search({ folder: 'junk', limit: 5, includeSnippets: false });
+  await gmailSvc.search({ folder: 'All Mail', limit: 5, includeSnippets: false });
+  from = 'gmail get (minimal, raw)';
+  await gmailSvc.get(encodeGmailMessageId(ID1), { maxChars: 5000 });
+  from = 'gmail attachment';
+  await gmailSvc.getAttachment(encodeGmailMessageId(ID1), 0, { maxChars: 5000 });
+  from = 'gmail get (a large message: full)';
+  await gmailSvc.get(encodeGmailMessageId(ID3), { maxChars: 5000 });
+  return sent;
+}
+
+const GRAPH_ID_ROUTES: readonly (readonly [string, (e: string) => string, number])[] = [
+  ['folder-children', (e) => `/v1.0/me/mailFolders/${e}/childFolders?$select=id,displayName,totalItemCount,unreadItemCount,childFolderCount&$top=100`, 2_097_152],
+  ['folder-get', (e) => `/v1.0/me/mailFolders/${e}?$select=displayName`, 2_097_152],
+  ['messages-list', (e) => `/v1.0/me/mailFolders/${e}/messages?$select=id,receivedDateTime&$top=20&$filter=receivedDateTime%20ge%201900-01-01T00%3A00%3A00Z&$orderby=receivedDateTime%20desc`, 2_097_152],
+  ['message-meta', (e) => `/v1.0/me/messages/${e}?$select=id,parentFolderId,receivedDateTime,isRead,isDraft,flag&$expand=singleValueExtendedProperties(%24filter%3Did%20eq%20'Integer%200x0E08')`, 2_097_152],
+  ['message-raw', (e) => `/v1.0/me/messages/${e}/$value`, 4_194_304],
+  ['attachments', (e) => `/v1.0/me/messages/${e}/attachments?$select=name,contentType,size,isInline&$top=100`, 2_097_152],
+];
+
+/** The verdict of the real handle on a Graph id, per id route: 'accepted' (sent byte-identical, the route's limit), or the
+ *  checker rule that refused it (nothing sent; the connector saw internal{route_refused}). */
+async function idVerdicts(f: Bearer, id: string): Promise<string[]> {
+  const c = observedChecker('graph-mail', PUBLIC)!;
+  const out: string[] = [];
+  for (const [route, build, max] of GRAPH_ID_ROUTES) {
+    const path = build(encodeURIComponent(id));
+    const r = await viaHandle(f, { route, method: 'GET', path });
+    if (r.error === null) {
+      expect(r.sent, `${route} ${path}`).toEqual([{ path, maxBytes: max, timeoutMs: 20_000 }]);
+      out.push('accepted');
+      continue;
+    }
+    expect(r.sent, `${route} ${path}`).toEqual([]);
+    expect([r.error.code, r.error.detail?.reason], `${route} ${path}`).toEqual(['internal', 'route_refused']);
+    const res = checkRequest(c.checker, 'graph', { route, method: 'GET', path });
+    out.push(res.ok ? 'accepted by the checker, refused by the handle' : res.rule);
+  }
+  return out;
+}
+
+describe('F. linked requests through the real handle: byte-identical, with the declaration\'s limit for the route', () => {
+  it('every linked request of the recording (27) reaches the transport exactly as recorded, with the recorded limit and today\'s timeout', async () => {
+    const rec = recordedRequests().filter((q) => q.kind === 'linked');
+    expect(rec.length).toBe(27);
+    for (const q of rec) {
+      const route = routeFor(q.decl, q.target, q.max);
+      expect(route, at(q)).not.toBeNull();
+      const f = await bearerFor(q.decl);
+      const r = await viaHandle(f, { route, method: 'GET', path: q.target });
+      expect(r.error, at(q)).toBeNull();
+      expect(r.sent, at(q)).toEqual([{ path: q.target, maxBytes: q.max, timeoutMs: 20_000 }]);
+      expect(f.lines, at(q)).toEqual([]);
+      f.end();
+    }
+  });
+
+  it('every request today\'s code sends over the linked unit tests\' fixture worlds (ids with "/", "+", "=", a leading ".") passes the same way', async () => {
+    const sent = await todaysLinkedTraffic();
+    const covered = new Set<string>();
+    const slashRoutes = new Set<string>();
+    const f = { 'graph-mail': await bearerFor('graph-mail'), 'gmail-mail': await bearerFor('gmail-mail') };
+    for (const s of sent) {
+      const label = `${s.from}: ${s.path} max=${s.max}`;
+      const route = routeFor(s.decl, s.path, s.max);
+      expect(route, label).not.toBeNull();
+      const r = await viaHandle(f[s.decl], { route, method: 'GET', path: s.path });
+      expect(r.error, label).toBeNull();
+      expect(r.sent, label).toEqual([{ path: s.path, maxBytes: s.max, timeoutMs: 20_000 }]);
+      covered.add(`${s.decl} ${route}`);
+      if (s.path.split('?')[0]!.includes('%2F')) slashRoutes.add(route!);
+    }
+    expect(f['graph-mail'].lines).toEqual([]);
+    expect(f['gmail-mail'].lines).toEqual([]);
+    expect(sent.length).toBeGreaterThan(40);
+    expect([...covered].sort()).toEqual([
+      'gmail-mail label', 'gmail-mail labels', 'gmail-mail message', 'gmail-mail message-raw', 'gmail-mail messages-list',
+      'graph-mail attachments', 'graph-mail folder-children', 'graph-mail folder-get', 'graph-mail folders', 'graph-mail message-meta',
+      'graph-mail message-raw', 'graph-mail messages-list', 'graph-mail well-known',
+    ]);
+    // Every one of the six id routes carried an id containing '/' (as %2F), and only those routes did.
+    expect([...slashRoutes].sort()).toEqual(['attachments', 'folder-children', 'folder-get', 'message-meta', 'message-raw', 'messages-list']);
+    // Gmail ids are lowercase hex and label ids [A-Za-z0-9_-]: no Gmail request carries an escape in its path.
+    expect(sent.filter((s) => s.decl === 'gmail-mail' && s.path.split('?')[0]!.includes('%'))).toEqual([]);
+  });
+
+  it('the id alphabet, exhaustively: every character an id may hold, as x<c>y and <c>xy, through encodeURIComponent into each id route', async () => {
+    // Each id gets its OWN handle instance, as each tool call does: one instance accepts at most the declaration's
+    // requestsPerCall (66), and this table sends far more than that in all, so a shared handle would refuse the rest.
+    const verdicts = async (id: string): Promise<string[]> => {
+      const one = await bearerFor('graph-mail');
+      try {
+        return await idVerdicts(one, id);
+      } finally {
+        one.end();
+      }
+    };
+    const verdictOf: Record<string, string[]> = {};
+    for (let cp = 0; cp < 128; cp++) {
+      const ch = String.fromCharCode(cp);
+      const v = new Set<string>();
+      for (const id of [`x${ch}y`, `${ch}xy`]) for (const x of await verdicts(id)) v.add(x);
+      expect(v.size, `U+${cp.toString(16).padStart(4, '0')}`).toBe(1);
+      const verdict = [...v][0]!;
+      (verdictOf[verdict] ??= []).push(cp >= 0x21 && cp <= 0x7e ? ch : `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`);
+    }
+    // THE TABLE (ASCII): accepted exactly when the character is neither '%' (sent as %25: double encoding) nor '\'
+    // (sent as %5C: an encoded separator) nor a control character (sent as %00-%1F, %7F). '/' is accepted (as %2F, inside
+    // the id capture), '.' too (a leading dot included), and a space (as %20).
+    const controls = [...Array.from({ length: 32 }, (_, i) => i), 0x7f].map((cp) => `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`);
+    expect(verdictOf).toEqual({
+      path_encoded_control: controls,
+      accepted: ['U+0020', ...'!"#$&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}~'],
+      path_double_encoding: ['%'],
+      path_encoded_separator: ['\\'],
+    });
+    // Beyond ASCII: UTF-8 escapes of valid characters are accepted (C1 controls included: the checker refuses only escapes
+    // of ASCII controls); a lone surrogate cannot be encoded at all (encodeURIComponent throws before any request).
+    for (const cp of [0x80, 0x9f, 0xa0, 0xe9, 0x20ac, 0xfffd, 0x1f600]) {
+      const ch = String.fromCodePoint(cp);
+      for (const id of [`x${ch}y`, `${ch}xy`]) expect(await verdicts(id), `U+${cp.toString(16)}`).toEqual(Array(6).fill('accepted'));
+    }
+    expect(() => encodeURIComponent(`x${String.fromCharCode(0xd800)}y`)).toThrow(URIError);
+  });
+
+  it('the multi-character hazards: slashes only, dot segments, empty ids, ids that decode into a sibling route, and the length bound', async () => {
+    // Each id gets its OWN handle instance, as each tool call does: one instance accepts at most the declaration's
+    // requestsPerCall (66), and this table sends more than that in all, so a shared handle would refuse the rest.
+    const verdicts = async (id: string): Promise<string[]> => {
+      const one = await bearerFor('graph-mail');
+      try {
+        return await idVerdicts(one, id);
+      } finally {
+        one.end();
+      }
+    };
+    const S = 'path_encoded_separator';
+    const D = 'path_dot_segment';
+    const FW = String.fromCharCode(0xff0e);   // FULLWIDTH FULL STOP
+    const IDEO = String.fromCharCode(0x3002);   // IDEOGRAPHIC FULL STOP
+    const ELLIPSIS = String.fromCharCode(0x2026);   // HORIZONTAL ELLIPSIS
+    const all = (v: string): string[] => Array(6).fill(v);
+    // Columns: folder-children, folder-get, messages-list, message-meta, message-raw, attachments.
+    const TABLE: readonly (readonly [string, string, readonly string[]])[] = [
+      ['only "/"', '/', all(S)],
+      ['only slashes', '//', all(S)],
+      ['512 slashes (1,536 encoded characters)', '/'.repeat(512), all(S)],
+      ['a decoded traversal', '/../', all(S)],
+      ['a decoded dot-dot first', '../x', all(S)],
+      ['a decoded dot-dot last', 'x/..', all(S)],
+      ['a decoded dot first', './x', all(S)],
+      ['a decoded dot last', 'x/.', all(S)],
+      ['a decoded dot-dot inside', 'x/../y', all(S)],
+      ['"."', '.', all('path_dot_segment')],
+      ['".."', '..', all('path_dot_segment')],
+      ['empty', '', ['path_empty_segment', 'path_unmatched', 'path_empty_segment', 'path_unmatched', 'path_empty_segment', 'path_empty_segment']],
+      ['a leading slash', '/x', all('accepted')],
+      ['a trailing slash', 'x/', all('accepted')],
+      ['a double slash inside', 'x//y', all('accepted')],
+      ['two slashes', 'a/b/c', all('accepted')],
+      // Moved by the dot-like rule: this row was '.x/..y/...' (all accepted); its last segment '...' is now refused.
+      ['dots that are not a segment', '.x/..y/a.b', all('accepted')],
+      ['a decoded segment of three dots', 'x/...', all(S)],
+      // Dot-like decoded segments (the dot-like rule): dots, then spaces or a ';' parameter; fullwidth and ideographic dots.
+      ['a decoded dot with a space', 'x/. ', all(S)],
+      ['a decoded dot-dot with a space', 'x/.. ', all(S)],
+      ['a decoded dot-dot with a parameter', 'x/..;', all(S)],
+      ['a decoded dot-dot parameter first', '..;/x', all(S)],
+      ['a decoded fullwidth dot-dot', `x/${FW}${FW}`, all(S)],
+      ['a decoded ideographic dot', `x/${IDEO}`, all(S)],
+      ['a decoded ellipsis', `x/${ELLIPSIS}`, all(S)],
+      ['a decoded segment that merely contains dots', 'x/.config', all('accepted')],
+      ['a decoded segment with dots and a letter', 'x/...a', all('accepted')],
+      // Bare dot-like ids (no slash) on these routes: the same rule, with the target rule for dot-segments.
+      ['a bare id of three dots', '...', all(D)],
+      ['a bare dot-dot with a parameter', '..;x', all(D)],
+      ['a bare dot-dot with a space', '.. ', all(D)],
+      ['a bare fullwidth dot-dot', `${FW}${FW}`, all(D)],
+      ['bare ids that merely contain dots', '.hidden', all('accepted')],
+      ['bare ids with dots around a letter', '...a', all('accepted')],
+      ['a base64 id', 'AAMkAGI2/THVSAAA+bc=', all('accepted')],
+      ['reaching child folders', 'x/childFolders', ['accepted', S, 'accepted', 'accepted', 'accepted', 'accepted']],
+      ['reaching the message list', 'x/messages', ['accepted', S, 'accepted', 'accepted', 'accepted', 'accepted']],
+      ['reaching the attachment list', 'x/attachments', ['accepted', 'accepted', 'accepted', S, 'accepted', 'accepted']],
+      ['reaching the raw message ($ escaped as %24)', 'x/$value', ['accepted', 'accepted', 'accepted', S, 'accepted', 'accepted']],
+      ['reaching a well-known folder (trailing slash)', 'inbox/', ['accepted', S, 'accepted', 'accepted', 'accepted', 'accepted']],
+      ['reaching a well-known folder (leading slash)', '/inbox', ['accepted', S, 'accepted', 'accepted', 'accepted', 'accepted']],
+      // The sibling-route comparison up to letter case (Graph reads segment names case-insensitively): the same columns.
+      ['reaching child folders (other case)', 'x/childfolders', ['accepted', S, 'accepted', 'accepted', 'accepted', 'accepted']],
+      ['reaching the message list (other case)', 'x/Messages', ['accepted', S, 'accepted', 'accepted', 'accepted', 'accepted']],
+      ['reaching the attachment list (other case)', 'x/Attachments', ['accepted', 'accepted', 'accepted', S, 'accepted', 'accepted']],
+      ['reaching the raw message (other case)', 'x/$Value', ['accepted', 'accepted', 'accepted', S, 'accepted', 'accepted']],
+      ['reaching a well-known folder (other case)', 'INBOX/', ['accepted', S, 'accepted', 'accepted', 'accepted', 'accepted']],
+      ['near a sibling name, but not one', 'x/childFolderz', all('accepted')],
+      ['512 characters', 'a'.repeat(512), all('accepted')],
+      ['1,537 characters (a folder id over the bound)', 'a'.repeat(1537), all('path_unmatched')],
+      ['512 non-ASCII characters (3,072 encoded)', String.fromCharCode(0xe9).repeat(512), all('path_too_long')],
+    ];
+    for (const [label, id, expected] of TABLE) expect(await verdicts(id), label).toEqual(expected);
+  });
+
+  it('a hostile id at the checker\'s limits stays cheap: the decoded-path checks are linear in the routes and the target', () => {
+    const c = observedChecker('graph-mail', PUBLIC)!;
+    // 384 × "a/" = 1,536 encoded characters (the class bound), and a query filling the target to MAX_TARGET (8,191).
+    const base = `/v1.0/me/mailFolders/${'a%2F'.repeat(384)}/childFolders?$top=100&$skiptoken=`;
+    const path = base + 'Q'.repeat(8191 - base.length);
+    expect(path.length).toBe(8191);
+    expect(checkRequest(c.checker, 'graph', { route: 'folder-children', method: 'GET', path }).ok).toBe(true);
+    const t0 = performance.now();
+    for (let i = 0; i < 50; i++) checkRequest(c.checker, 'graph', { route: 'folder-children', method: 'GET', path });
+    expect((performance.now() - t0) / 50).toBeLessThan(100);
+  });
+
+  it('negatives (plan §2.E.5): undeclared paths and keys, other methods, absolute URLs and hosts, server links as given, headers, bodies', async () => {
+    const graph = await bearerFor('graph-mail');
+    const gmail = await bearerFor('gmail-mail');
+    const N: readonly (readonly [Bearer, string, Record<string, unknown>, 'route_refused' | 'host_refused'])[] = [
+      [graph, 'an undeclared path', { route: 'folders', method: 'GET', path: '/v1.0/me/contacts' }, 'route_refused'],
+      [graph, 'another user\'s mailbox', { route: 'folders', method: 'GET', path: '/v1.0/users/victim/mailFolders' }, 'route_refused'],
+      [graph, 'an undeclared query key', { route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders?$expand=x' }, 'route_refused'],
+      [graph, 'a core query key', { route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders?sendUpdates=all' }, 'route_refused'],
+      [graph, 'a method-override key', { route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders?_method=DELETE' }, 'route_refused'],
+      [graph, 'POST', { route: 'folders', method: 'POST', path: '/v1.0/me/mailFolders' }, 'route_refused'],
+      [graph, 'DELETE', { route: 'message-meta', method: 'DELETE', path: '/v1.0/me/messages/AAMk' }, 'route_refused'],
+      [graph, 'PATCH', { route: 'message-meta', method: 'PATCH', path: '/v1.0/me/messages/AAMk', body: '{}' }, 'route_refused'],
+      [graph, 'an absolute URL as the path', { route: 'folders', method: 'GET', path: 'https://evil.example/v1.0/me/mailFolders' }, 'route_refused'],
+      [graph, 'a scheme-relative path', { route: 'folders', method: 'GET', path: '//evil.example/v1.0/me/mailFolders' }, 'route_refused'],
+      [graph, 'another host', { route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders', host: 'evil.example' }, 'host_refused'],
+      [graph, 'a look-alike host', { route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders', host: 'graph.microsoft.com.evil.example' }, 'host_refused'],
+      [graph, 'a userinfo in an id', { route: 'folder-get', method: 'GET', path: '/v1.0/me/mailFolders/a@evil.example' }, 'route_refused'],
+      [graph, 'a server next link as given (absolute)', { route: 'folders', method: 'GET', path: 'https://graph.microsoft.com/v1.0/me/mailFolders?%24skiptoken=x' }, 'route_refused'],
+      [graph, 'a server next link as given (key syntax)', { route: 'folder-children', method: 'GET', path: "/v1.0/me/mailFolders('AQMk')/childFolders?$skiptoken=t1" }, 'route_refused'],
+      [graph, 'a server next link as given (";")', { route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders?$skiptoken=a;b=c' }, 'route_refused'],
+      [graph, 'a server next link as given (a second "?")', { route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders?$skiptoken=a?b' }, 'route_refused'],
+      [graph, 'an authorization header', { route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders', headers: { authorization: 'Bearer stolen' } }, 'route_refused'],
+      [graph, 'any caller header (none is listed on a bearer endpoint)', { route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders', headers: { accept: 'text/html' } }, 'route_refused'],
+      [graph, 'a header line smuggled in the path', { route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders\r\nX-Evil: 1' }, 'route_refused'],
+      [graph, 'a header line smuggled in a value', { route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders?$skiptoken=a%0D%0AX-Evil:%201' }, 'route_refused'],
+      [graph, 'a body on GET', { route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders', body: 'x' }, 'route_refused'],
+      [graph, 'a route of another connector', { route: 'labels', method: 'GET', path: '/gmail/v1/users/me/labels' }, 'route_refused'],
+      [graph, '%2F in a fixed segment', { route: 'folders', method: 'GET', path: '/v1.0/me%2FmailFolders' }, 'route_refused'],
+      [graph, '%2F in the well-known capture', { route: 'well-known', method: 'GET', path: '/v1.0/me/mailFolders/inbox%2F?$select=id' }, 'route_refused'],
+      [graph, 'lowercase %2f in an id', { route: 'message-meta', method: 'GET', path: '/v1.0/me/messages/a%2fb' }, 'route_refused'],
+      [gmail, '%2F in a Gmail label', { route: 'label', method: 'GET', path: '/gmail/v1/users/me/labels/a%2Fb' }, 'route_refused'],
+      [gmail, '%2F in a Gmail message id', { route: 'message', method: 'GET', path: '/gmail/v1/users/me/messages/18c2f0a1%2Fb2c3?format=minimal' }, 'route_refused'],
+      [gmail, 'another user (Gmail)', { route: 'labels', method: 'GET', path: '/gmail/v1/users/victim/labels' }, 'route_refused'],
+    ];
+    for (const [f, label, req, reason] of N) {
+      const r = await viaHandle(f, req);
+      expect(r.sent, label).toEqual([]);
+      expect([r.error?.code, r.error?.detail?.reason], label).toEqual(['internal', reason]);
+    }
+    expect(graph.calls).toEqual([]);
+    expect(gmail.calls).toEqual([]);
+    graph.end();
+    gmail.end();
   });
 });

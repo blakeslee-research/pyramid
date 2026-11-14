@@ -40,7 +40,10 @@ were corrected in place again. Where a section says something "arrives with D4c-
 iCloud mail connectors and D4c-mail-3 for the linked-mail connectors, as C§19.7 says. D4c-mail-2 then built the mail
 category, the `icloud-mail` and `imap` connectors, the call context, the checked connector and the conformance kit for
 IMAP, and put every iCloud mail tool call through them with no behaviour change; C§20 records what it built and where
-it differs from the plan, and the sections it touched carry a "What D4c-mail-2 ships" paragraph.
+it differs from the plan, and the sections it touched carry a "What D4c-mail-2 ships" paragraph. D4c-mail-3 then built
+the `graph-mail` and `gmail-mail` connectors behind the HTTP handle, with the checker enforcing for Graph and Gmail;
+C§21 records it, and the sections it touched carry a dated "What D4c-mail-3 ships" or "What D4c-mail-3 changes"
+paragraph.
 
 Three rules run through every section:
 
@@ -517,11 +520,12 @@ export interface HttpEndpoint {
   readonly routes: readonly RouteSpec[];
 }
 export interface LimitsDecl {
-  readonly concurrency: 1 | 2 | 3 | 4;                 // requests in flight per binding
+  readonly concurrency: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8; // requests in flight per binding (the handles' slot ceiling); 1 to 4 until D4c-mail-3 (C§21.5)
   readonly imapLeases?: 1 | 2 | 3;                     // ceiling (3 for iCloud and generic IMAP); settings.maxConnections may lower it
   readonly loginsPerMinute?: number;                   // ≤ 20 (LIMITS.imapLoginsPerMinute)
   readonly requestMs: number;                          // per request, ≤ 30 000
   readonly maxResponseBytes: number;                   // default for routes, ≤ 8 MiB
+  readonly requestsPerCall?: number;                   // 1 to 1 000: requests one instance (one tool call) may have accepted for sending (D4c-mail-3, C§21.5)
 }
 
 export type HttpMethod = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE' | 'PROPFIND' | 'REPORT';
@@ -544,6 +548,9 @@ export interface RouteSpec {
    *  'create' = `if-none-match: *` and no `if-match`; 'match' = a non-empty `if-match` and no `if-none-match`.
    *  REQUIRED on PUT, PATCH and DELETE (A8): PATCH and DELETE are always 'match'. */
   readonly conditional?: 'create' | 'match';
+  /** Amendment A-M15 (D4c-mail-3, C§21.4): captures of `path` inside which an uppercase `%2F` is accepted. Bearer
+   *  endpoints only; each a whole path segment at a fixed index whose classes admit '%'. */
+  readonly encodedSlash?: readonly string[];
 }
 export interface SnapshotSpec {
   /** Where the owner key comes from: 'path' = the route's `owner` capture (decoded); {json} = a JSON pointer into the
@@ -649,6 +656,15 @@ connectors' `capabilities` and `create` and the category registry (`CONNECTORS`)
 route `inspect` and snapshot `parse` ids), but the production inspector registry is empty in D4c-0 (C§5), so the handle
 refuses any route that names one until it ships. The route lists as built are in D§6.11.
 
+**What D4c-mail-3 ships of this section** (2026-11-14, C§21). The `graph-mail` and `gmail-mail` entries of `CONNECTORS`,
+with the checker **enforcing** for both. `LimitsDecl.concurrency` is 1 to 8, bounded by the compiler under
+`limits_invalid`, and the two linked declarations state today's fan-out, 7 and 5 (C§21.5). `LimitsDecl` gains the
+optional `requestsPerCall`, an integer 1 to 1,000 bounded by the compiler under the same `limits_invalid`: the most
+requests one connector instance (one tool call) may have accepted for sending; `graph-mail` sets 66 and `gmail-mail` 52,
+and no other declaration sets it yet (C§21.5). A route may declare
+`encodedSlash` (C§21.4: three new compile problem codes, `encoded_slash_not_bearer`, `encoded_slash_capture_unknown` and
+`encoded_slash_class`); the six Graph id routes do, and their id captures admit a leading `.`.
+
 ## C§4 Handles a connector receives, and what each refuses
 
 ```ts
@@ -749,7 +765,8 @@ export interface CacheHandle {                         // DO cache, namespaced c
   put(key: string, value: string, ttlSec: number): Promise<void>;   // ≤ 64 KiB (UTF-8 bytes), ttl 1..86 400
   delete(key: string): Promise<void>;
 }
-export type ConnectorLogCode = 'page' | 'retry' | 'fallback' | 'skip_malformed' | 'probe' | 'mapping_gap';
+export type ConnectorLogCode = 'page' | 'retry' | 'fallback' | 'skip_malformed' | 'probe' | 'mapping_gap'
+  | 'status';                                          // A-M14 (D4c-mail-3, C§21.6): {route, status} only, rendered as the token vault's status line
 export interface SafeLogFields {                       // nothing else is accepted; strings are closed sets or names
   readonly route?: string; readonly status?: number; readonly count?: number; readonly ms?: number;
   readonly reason?: string;                            // /^[a-z][a-z0-9_]{0,40}$/ in this contract; the built handle accepts only
@@ -836,6 +853,16 @@ above used to describe `ImapSummary.internalDate` as an ISO instant; it is, and 
 string as the server sent it, and the connector converts it (`internalDateToIso`, `src/protocols/imap/client.ts`, as
 `src/connectors/imap/index.ts` does for `receivedAt`). A connector that put the raw string into the received time would
 fail the output check.
+
+**What D4c-mail-3 changes of this section** (2026-11-14; C§21.1, C§21.6). The **HTTP handle is on the live path** for
+every call of the four mail read tools on a linked account: `runLinkedMailCall` builds one handle instance per call with
+a bearer transport over the vault's raw `request` (the connector never sees a token) and no IMAP opener, as a read call
+of a binding that is not writable. The handle runs the checker before the slot, the deadline and the transport, so a
+refused request fetches no token. The slot ceiling is the declaration's `limits.concurrency` (7 for `graph-mail`, 5 for
+`gmail-mail`, C§21.5). When the declaration sets `limits.requestsPerCall` (66 for `graph-mail`, 52 for `gmail-mail`), the
+handle counts each request that passed every check, before the slot, and refuses the first one past that number with
+`internal{route_refused}`, handle rule `requests_capped`, before the transport, so before any token is read (C§21.5). The factory gains the core-only error hook `recordError` (A-M16), and the log handle the code
+`status` (A-M14), whose line is the token vault's own; both are in C§21.6.
 
 **What each handle refuses.** A refusal that can only come from a connector bug is `internal` with a closed `reason`
 and is logged with the route name and the rule, never a value. Conformance tests hit every row (C§15).
@@ -1435,7 +1462,12 @@ a connector's own text: only a linked provider's hint from `linkedStatusError`, 
 for an OAuth declaration of that provider (`MAIL_LINKED_ERRORS`); an IMAP connector attaches none. An error the core
 IMAP session raises inside a connector call (for example `invalid_input{field}` from a folder resolution) is recognized
 by identity and passes unchanged, so it is not limited by this column; the login, lease, circuit and login-quota
-refusals happen before any connector exists. Codes without an entry are never a connector's.
+refusals happen before any connector exists. Codes without an entry are never a connector's. *Since D4c-mail-3
+(2026-11-14, C§21.6):* an error the token vault and its refresh, the egress or the HTTP handle raises below a linked
+connector (re-link, refused or unavailable sign-in, deadline, redirect, network, timeout, `too_large`, the handle's
+refusals) is likewise recognized by identity through the HTTP recorder and passes unchanged, with the vault's hint when
+it is one of `VAULT_HINTS`; the two linked connectors raise their own errors within this column, including the new
+`graph_malformed` and `gmail_malformed`, each only from its own provider's declaration.
 
 | Code | Reasons | Raised by | A mail connector may raise (keys; reasons) | Agent should |
 |---|---|---|---|---|
@@ -1450,7 +1482,7 @@ refusals happen before any connector exists. Codes without an entry are never a 
 | `rate_limited` | `retryAfterSec` | core (login quota, `RL_MCP`), conn (429) | `reason`, `retryAfterSec`; `m365_throttled`, `gmail_throttled` | retry after the delay |
 | `too_large` | `backup_too_large`; none | core (render, response caps), cat, conn (413; the IMAP attachment refusal) | `reason`, `limit`; `backup_too_large` and the IMAP session's `line_too_long`, `literal_too_large`, `response_too_large`, `search_result`, `message_too_large`, `too_many_folders` | lower `limit` or `maxChars` |
 | `unsupported` | `capability_missing`, `rrule_not_representable`, `folder_role_missing` | cat, conn (400; the IMAP session's refusals) | `reason`, `hint`; C§10's three, `move_unavailable`, `search_criteria`, and the providers' `m365_rejected`, `gmail_rejected` | drop that parameter for that account |
-| `upstream_unavailable` | `deadline`, `connector_output_invalid`, `redirect_rejected`, `forbidden`, `malformed`, `upstream_status`, `unexpected_status`, `connect_failed` | core, conn | `reason`, `hint`; C§10's eight, the HTTP handle's and egress's (`network`, `connect_timeout`, `too_many_redirects`, `timeout`), the providers' `m365_status`, `gmail_status`, and the IMAP session's and client's (per command `<command>_unavailable` and `<command>_rejected`, and the connection and parser failures) | retry later; other sources are unaffected |
+| `upstream_unavailable` | `deadline`, `connector_output_invalid`, `redirect_rejected`, `forbidden`, `malformed`, `upstream_status`, `unexpected_status`, `connect_failed` | core, conn | `reason`, `hint`; C§10's eight, the HTTP handle's and egress's (`network`, `connect_timeout`, `too_many_redirects`, `timeout`), the providers' `m365_status`, `gmail_status`, the linked connectors' malformed answers `graph_malformed` (`graph-mail` only) and `gmail_malformed` (`gmail-mail` only; D4c-mail-3, A-M11), and the IMAP session's and client's (per command `<command>_unavailable` and `<command>_rejected`, and the connection and parser failures) | retry later; other sources are unaffected |
 | `upstream_auth_failed` | `linked_auth` (OAuth); none (password) | core, conn (401) | OAuth declarations only: `reason`, `hint`; `linked_auth`, `linked_forbidden` | tell the owner to re-link or renew the password |
 | `circuit_open` | — | core | — | tell the owner (reset on the owner page) |
 | `disabled` | `read_only` (also raised at the P2 binding-policy accessor on write and send paths), `op_disabled`, `insufficient_scope`, `account_not_linked` | core | — | not possible for this account; tell the owner |
@@ -1580,7 +1612,7 @@ iCal helpers (D4c-calendar), the global-id codec and `GlobalIdZ` (P6), and `deri
 `fakeHandles(manifest, o)` (`test/kit/fake-handles.ts`, over the real handles factory, checker, session scope, session
 and client), `scriptedImapServer(seed)` (`test/kit/scripted-imap-server.ts`), `FakeClock` (`test/kit/fake-clock.ts`), the
 runner `runConformance` (`test/kit/conformance.ts`) and the suite table (`test/kit/suites.ts`); `FakeHttp` arrives with
-the HTTP worlds (D4c-mail-3). Of the global-id helpers, only a **decoder** is built (`decodeGlobalId`, `legacyFromV2`
+the HTTP worlds (D4c-mail-3; built, as `test/kit/fake-http.ts` and `fake-bearer.ts`, C§21.7). Of the global-id helpers, only a **decoder** is built (`decodeGlobalId`, `legacyFromV2`
 and two field helpers in `src/gateway/ids.ts`), restricted to the forms of C§20.7 and with its own pattern for the
 letters `m` and `f`; `encodeGlobalId` and `GlobalIdZ` stay P6. `defineCategory` no longer exempts a `conformance`
 member from freezing (E11).
@@ -2261,10 +2293,13 @@ export interface ConformanceSuite<Conn> {
   readonly fixtures: FixtureWorldSeed;                  // canonical containers and items, ≥ 3 pages of each list
   cases(t: ConformanceTarget<Conn>): readonly ConformanceCase[];
 }
-export interface ConformanceCase { readonly name: string; readonly sec?: string; readonly needs?: string; run(): Promise<void> }
+export interface ConformanceCase { readonly name: string; readonly sec?: string; readonly needs?: string;
+  readonly world?: 'imap' | 'http';                    // A-M17 (D4c-mail-3, C§21.7): absent = every world
+  run(): Promise<void> }
 export interface ConformanceTarget<Conn> {
   readonly manifest: AnyConnectorManifest;
   readonly settings: Json;
+  readonly world?: 'imap' | 'http';                    // A-M17: the world the handles serve; absent = 'imap'
   /** Fresh handles over the author's wire script and the real route checker; `calls` records every request. */
   handles(o?: { mode?: 'read' | 'write'; now?: number; deadlineMs?: number; outbound?: OutboundDecision }):
     ConnectorHandles<unknown> & { readonly calls: readonly RecordedCall[]; readonly world: FixtureWorld };
@@ -2328,6 +2363,13 @@ module; the kit's table (`test/kit/suites.ts`) joins each category to its suite,
 the Worker. The helper names above (`expectRefused`, `pages`, `withCanary`, `withMalformed`, `fake-connectors.ts`) are
 the plan's; the cases are written against `ConformanceTarget` directly, and the categories' unit tests use their own
 fakes under `test/unit/categories/mail/`.
+
+**What D4c-mail-3 ships of this section** (2026-11-14, C§21.7). The HTTP world: the runner picks a target's world from its
+declaration and registers only that world's cases (amendment A-M17); `test/kit/fake-http.ts` serves scripted Graph and
+Gmail APIs as the vault's raw `request`, under the real handles, the real checker, production's recorder and the checked
+connector built as the linked call path builds it (what this section calls `FakeHttp`). The mail suite holds **89
+cases**: the 61 IMAP cases, unchanged; 11 cases of every world, run for all four connectors; and 17 HTTP cases. Both real
+linked connectors pass every case registered for them.
 
 ## C§16 The typed config file
 
@@ -2602,6 +2644,12 @@ session, container resolution, the call context and compose registry, category m
 decoder, the mail-model amendments and the handles' first use describe the state after D4c-0; D4c-mail-2 built them,
 and C§20.10 gives the table as it stands now.
 
+**Updated by D4c-mail-3 (2026-11-14).** The rows above that say "D4c-mail-3" for the linked connectors, the HTTP handle's
+first use, the HTTP conformance worlds, enforcing for Graph and Gmail, findings R1 and R3 and the connector concurrency
+ceiling describe the state after D4c-0. D4c-mail-3 built them (C§21); the ceiling was not "kept at 4" but raised to
+today's fan-out, 7 for Graph and 5 for Gmail, with the contract's type widened to 1 to 8 (C§21.5). C§21.11 gives the
+table as it stands now.
+
 ## C§19 Amendments from the D4c-mail-1 build
 
 Recorded 2026-11-13, when D4c-mail-1 ("realm", the first of the three D4c-mail steps, decision 47) was built. It
@@ -2830,6 +2878,10 @@ This table replaces the rows of C§18.3 that D4c-mail-1 changed, and adds the ro
 **Updated by D4c-mail-2 (2026-11-13).** The "D4c-mail-2 adds" column above was the plan. What the step built, and
 where it differs from the plan, is C§20; C§20.10 gives the table as it stands after D4c-mail-2.
 
+**Updated by D4c-mail-3 (2026-11-14).** The "D4c-mail-3 adds" column above was the plan. What the step built is C§21;
+it differs from the plan in the ceiling row: the ceiling was raised to today's fan-out (7 and 5) instead of being kept
+at 4 (C§21.5). C§21.11 gives the table as it stands after D4c-mail-3.
+
 ## C§20 Amendments from the D4c-mail-2 build
 
 Recorded 2026-11-13, when D4c-mail-2 ("iCloud mail category", the second of the three D4c-mail steps, decision 47) was
@@ -2911,7 +2963,7 @@ every schema parses) and E10 (the method table) have no planned counterpart.
 | E10 | Method table | `MAIL_CONNECTOR_METHODS` (`module.ts`): `listContainers`, `resolveContainer`, `search`, `fetchMessage` (read, required); `update` (write, optional, no `requires`: a flag change needs no capability, and the category checks `mail.update.move` from the call's live capabilities only when something moves, as today); `saveDraft` (write, optional, `mail.draft`); `saveSentCopy` (write, optional, `mail.sentCopy.client`); `threadRef` (read, optional; no connector of this step implements it). A compile-time check (`MailMethodRowsAreExact`) keeps one row per interface method | C§2.1's table, with the as-built names |
 
 Not built in this step: `threadRef` in any connector; the large-message `rebuilt` fetch result of the linked providers
-(D4c-mail-3); container resolution against a fresh listing (SEC-97, P6); the narrower non-destructive mutation kind
+(D4c-mail-3; built there as amendment A-M9, C§21.3); container resolution against a fresh listing (SEC-97, P6); the narrower non-destructive mutation kind
 (the provider phase). The value lists of `dto.ts` (`MAIL_ROLES`, `MAIL_FOLDER_ROLES`, `MAIL_CAPABILITIES`,
 `MAIL_ERROR_CODES`, `MAIL_ERROR_FIELDS`, `MAIL_DTO_CAPS`) are deep-frozen; a connector may import `dto.ts` with
 `import type` only (rule C1). The local-id forms are in `src/protocols/imap/local-id.ts`, a pinned connector-safe module:
@@ -3060,7 +3112,8 @@ After each case the runner checks that every instance was ended, that every raw 
 schema for its method, and that no log line, console line or thrown error carries a canary string the world planted.
 `test/unit/connectors/imap.test.ts` and `icloud-mail.test.ts` run the suite against both connectors; **both** mark
 `mail.update.stable-ids` not applicable (IMAP UIDs change on a move, so neither claims `mail.ids.stable`). `FakeHttp`
-and the HTTP worlds are not built (D4c-mail-3).
+and the HTTP worlds are not built (D4c-mail-3). *(2026-11-14: built in D4c-mail-3, C§21.7; the suite now holds 89 cases,
+of which these 61 are the IMAP world's.)*
 
 **What is proven about the cases** (`test/unit/kit/conformance.test.ts`, which pins the number of cases, 61, and their
 ids). A reference connector passes every case for both IMAP declarations. That the cases can fail is shown in two
@@ -3156,7 +3209,8 @@ local variable or a property included.
   accepted with `not_found` or `stale_id`.
 - Errors raised by the connector **handles** (as opposed to the session) are not recognized as core-raised and reach the
   client as the bare `internal` error; closing it needs the handles to record what they throw as the session scope does.
-  It is unreachable with the real connector.
+  It is unreachable with the real connector. *(2026-11-14: closed for the HTTP path by D4c-mail-3, C§21.6; still open for
+  the IMAP handles.)*
 - A read-declared method running while a write-declared one is in flight cannot be told apart (the category never
   overlaps them).
 - In a read call, the single read retry also fires when a connector's output is invalid (it is an
@@ -3171,6 +3225,7 @@ local variable or a property included.
 - One contract clause, "a next position only when the last UID is above 1", has no conformance case: a well-behaved
   server cannot produce the condition.
 - The conformance cases are written against the IMAP world; the HTTP providers need a world-agnostic subset (D4c-mail-3).
+  *(2026-11-14: built in D4c-mail-3, 11 cases of every world and 17 HTTP cases, C§21.7.)*
 
 ### C§20.9 Proof of no behaviour change, and the review
 
@@ -3286,6 +3341,536 @@ This table replaces the rows of C§19.7 that D4c-mail-2 changed.
 | v2 id decoder | **built**: decodes `m2` (three accounts) and `f2.icloud`; emits nothing | emitting (P6), after folder ids resolve by local id |
 | `remove` (decisions 43–46) | preserved through the category: one `update` with per-source destinations (E6) | |
 | `src/mail/service.ts`; `src/mail/session.ts` | a facade; no longer imported under `src/`, kept with its tests | both deleted in P6 |
+
+*2026-11-14:* the rows above that name D4c-mail-3 (the linked connectors, the HTTP handle, the HTTP worlds, the linked
+providers' shapes) were built by it; C§21.11 replaces them.
+
+## C§21 Amendments from the D4c-mail-3 build
+
+Recorded 2026-11-14, when D4c-mail-3 ("linked mail, enforcing", the third of the three D4c-mail steps, decision 47) was
+built. The two read-only linked work-mail accounts, Microsoft 365 through Microsoft Graph (`m365`) and Gmail through the
+Gmail API (`gmail`), now run through the mail category: every call of the four mail read tools on a linked account goes
+through the `graph-mail` or `gmail-mail` connector and the connector handles, and **every Graph and Gmail request is
+checked by the route checker compiled from the real declaration before it is sent: the checker enforces** for these two
+connectors. No tool, input schema, id, cursor, stored value or Durable Object method changes, no write route exists, and
+the iCloud mail path behaves as before (it shares files this step changed; the evidence is in C§21.8). The differences the new path makes are declared and bounded (C§21.9). As in C§18 to
+C§20 the code is the source of truth: `src/gateway/call-context.ts` (its last section, "Linked mail calls") holds the
+linked call path and the recorder, `src/connectors/{graph-mail,gmail-mail}/` the connectors and their declarations,
+`src/categories/mail/ops/linked-{graph,gmail}.ts` and `present/{graph,gmail}.ts` the operations and the presenters.
+The sections above carry a dated pointer here where this step changed them. No owner decision was made in this step: the
+choices below are the builders', within decisions 41, 47 and 48, and one of them (the in-flight request ceiling, C§21.5)
+reverses a technical default of D§13.7 on evidence found while the step was integrated.
+
+**Nothing of this step can be checked on the live system.** Both work-mail switches are off in the shipped
+configuration, linking is paused until D8, and no work account may be linked for testing. The proof rests on the
+recorded scenarios, frozen copies of the old services with a randomized comparison, the route corpus and the conformance
+kit (C§21.8), and C§21.8 says plainly what those cannot see.
+
+### C§21.1 How a linked mail call runs
+
+`createGraphMailService` (`src/linked/graph.ts`) and `createGmailMailService` (`src/linked/gmail.ts`) keep their exports,
+signatures and results, and are now **facades**. Each method does, inside today's `guarded` and in today's order, what
+comes before the call's first provider request: the family switch (`m365.mail.read`, `gmail.mail.read`), `openVault` (the
+account's link, read from storage) and the re-validation of every input (for Graph search also the cursor; Gmail's
+search keeps today's order, folder first, cursor after, so its cursor is checked by the operation). It then makes **one**
+`runLinkedMailCall(deps, sctx, {tool, account, api}, operation)` (`src/gateway/call-context.ts`), which does no storage or
+network I/O of its own:
+
+1. reads the spec through own data properties: a linked read tool, the account `m365` or `gmail`, and the vault the
+   facade opened for that account (its `provider` the account, its raw `request` a function); anything else is a bare
+   `internal` with no line;
+2. wires the call: the connector from the fixed table `LINKED_MAIL_CONNECTORS` (`m365` uses `graph-mail`, `gmail` uses
+   `gmail-mail`; the account id is the provider, and today's linked services never consult the gateway model, so reading
+   it would add a failure mode before a call that today cannot fail there); its manifest through `manifestFor` (the test
+   seam applies); a declaration of that id and of the mail category that authenticates with OAuth at the account's own
+   provider and has exactly one bearer endpoint; the route checker compiled once per isolate and public hostname (the
+   iCloud path's cache) and bound with `{}`; the base capabilities, all in the mail vocabulary. A failure writes the
+   iCloud wiring's one `internal_error` line (C§20.5) and answers a bare `internal`;
+3. builds the **bearer transport**: its host is the bound checker's entry host of the declaration's one bearer endpoint
+   (not read from `src/core/egress.ts`, which stays out of this file's import closure; `test/unit/gateway/linked-call.test.ts`
+   ties the two host tables), and its `request` is the vault's raw `request` wrapped by the call's recorder (C§21.6). The
+   connector never sees a token: the vault attaches it, refreshes it on a 401 and retries one transient failure, as
+   today, and the handle hands back the final response with its headers lowercased and without `www-authenticate` or
+   `set-cookie`;
+4. builds the handles (`createConnectorHandles`): a **read** call of a binding that is **not writable**, settings `{}`, no
+   IMAP opener, `transports: {bearer}` only, the account (id, the vault's address, no self addresses, the configured time
+   zone), the service context's log, correlation id, deadline and signal, the wall clock, a fresh expansion budget, the
+   cache port (which the linked connectors never call) and the recorder's `record` as the error hook;
+5. creates the connector with the manifest's `create` and wraps it with the **same** `checkedMailConnector` the iCloud
+   path uses, as a read call (a write method is refused with `internal{read_session}`; the write gate is never entered),
+   with the recorder's `coreError` and the linked detail rules (C§21.6);
+6. runs the operation and ends the checked connector, the handle instance (its queued requests refused, the connector's
+   signal aborted, every handle refusing from then on) and the recorder in a `finally`, in that order.
+
+There is no IMAP session, no call context (no linked operation uses a context member), no quota, no circuit and no retry
+beyond the vault's own, exactly as today.
+
+| Tool | Graph operation (`ops/linked-graph.ts`) | Gmail operation (`ops/linked-gmail.ts`) |
+|---|---|---|
+| `mail_list_folders` | `listGraphFolders` | `listGmailFolders` |
+| `mail_search` | `searchGraph` | `searchGmail` |
+| `mail_get` | `getGraphMessage` | `getGmailMessage` |
+| `mail_get_attachment` | `getGraphAttachment` | `getGmailAttachment` |
+
+The operations hold the orchestration that was in the services; the presenters (`present/graph.ts`, `present/gmail.ts`)
+rebuild today's results with today's functions on the same values and are the only place a linked read builds untrusted
+text (SEC-111); the connectors issue every provider request, each on a **declared route**. The pure provider helpers moved
+into two new connector-safe modules, `src/protocols/mailrest/graph.ts` and `src/protocols/mailrest/gmail.ts`, because the
+connector source rules forbid module-scope tables and regular-expression literals in connector files (C14) and the
+import of `src/core/crypto` (Gmail's base64url decode); the facades re-export their constants (`GRAPH_ROLE_FOLDERS`,
+`GRAPH_FOLDERS_MAX`, `GMAIL_ROLE_LABELS`, `ALL_MAIL`) from those modules. Unchanged: `src/linked/{access,common}.ts`,
+`src/gateway/oauth/*`, `src/core/egress.ts`, `src/protocols/mailrest/common.ts`, `src/services/registry.ts` and `src/mcp/**`.
+
+### C§21.2 Enforcing, and what a refusal looks like
+
+Every Graph and Gmail API request of the four read tools exists only as a connector's `h.http({route, method: 'GET',
+path})`. The handle runs `checkRequest` against the declaration compiled from `CONNECTOR_DECLS['graph-mail']` or
+`CONNECTOR_DECLS['gmail-mail']` **before** the concurrency slot, the deadline check and the transport, so a request no
+declared route accepts (an unknown route, another method, a non-canonical or unmatched target, an undeclared or
+method-override query key, any caller header, any body, another host) is refused **before the vault is asked for a token
+and before any byte leaves**. The client receives the internal error with reason `route_refused` or `host_refused` (a
+recorded core error, so the sanitizer passes it unchanged, C§21.6), and the handle writes one warn line:
+
+```json
+{"level":"warn","event":"upstream","cid":"<cid>","route":"<declared route>","code":"route_refused","reason":"<rule>"}
+```
+
+`code` is `route_refused` or `host_refused` and `reason` is the checker's rule (`path_encoded_separator`,
+`path_unmatched`, `query_key_unknown` and the like); `route` is present only when it names a declared route. One line per
+connector instance, route and rule, at most `MAX_REFUSAL_LINES` (16) per instance, then one line with `code` `log_capped`
+and `reason` `refusals_capped` and silence. The same function writes the handle's other refusals: a deadline reached
+before a request (`code` `upstream_unavailable`, `reason` `deadline`) and a use after the call ended (`code`
+`session_closed`, `reason` `ended`). A request past the per-call request ceiling (C§21.5) is refused the same way, with
+`code` `route_refused` and `reason` `requests_capped`, after the checks and before the slot and the transport.
+
+The token endpoints and the linking flow's identity read are core OAuth traffic and never pass through the handle. The
+egress pin (`LINKED_HOSTS`, the linked path rule) stays as the outer layer, unchanged. The observe-mode decorator of
+C§18 still wraps the egress of every service group, so it sees each linked request one layer below the handle, already
+checked: it must log nothing for them, and `test/unit/gateway/linked-decorator.test.ts` asserts that (a request the
+handle refuses never reaches the decorator at all). The built-ins check (decision 48) still only observes.
+
+### C§21.3 The data model and kit amendments (A-M9 to A-M18)
+
+These amendments are numbered `A-M9` to `A-M18`, continuing C§20.2's `A-M1` to `A-M8`; source comments cite the numbers
+where the code implements one (A-M10 changes no code, so no source file names it). The code is the authority
+for each shape; this table says what was built and where the build left the plan.
+
+| # | Amendment | What was built | Reason |
+|---|---|---|---|
+| A-M9 | The linked `get` result | `MailFetchedDto` (`src/categories/mail/dto.ts`) gains two members with `mode: 'linked'`: `form: 'raw'` (the whole MIME message, the provider's own size or null, and a summary of container name, received time and flags) and `form: 'rebuilt'` (a large message rebuilt from the provider's structured JSON: at most 200 headers from the keep-set of `synthesizeAndParse`, whether the provider sent transport headers, Graph's structured address fallback or null, one body part of up to `LIMITS.linkedRawMaxBytes` characters, at most 500 attachment entries). A linked connector's `fetchMessage(id, {mode:'get'})` returns one of them, never `get`; `attachment` returns `{mode:'attachment', bytes, sizeBytes}` with the size today's code passes to `extractAttachment`; `original` is the bare `internal` error (linked accounts cannot compose) | Graph and Gmail parse raw MIME up to 4 MiB and rebuild larger messages from JSON; the presenter needs exactly today's inputs to call today's functions |
+| A-M10 | Decoded envelopes | No schema change. Graph fills the decoded address and subject form; Gmail the raw header-block form (possibly empty, never null) | C§20.2 E4 already admits both forms |
+| A-M11 | Connector error vocabulary | `upstream_unavailable` gains the reasons `graph_malformed` and `gmail_malformed`; `MAIL_LINKED_ERRORS` binds each to its own provider (no hint), so the existing entitlement code refuses `gmail_malformed` from `graph-mail` and the reverse | Today's vault and Gmail's base64 decode report a malformed answer; it had no connector spelling |
+| A-M12 | Local-id forms | `graph-mail`: a message's local id is the Graph id as Graph returned it; a container's is today's cursor folder reference (`wk:<well-known name>` or `id:<folder id>`), and a folder id outside `[!-~]{1,512}` (Graph produces none) is `ix:` followed by the base64url of its UTF-8 when that fits a local id, else the folder is left out of listings with a `skip_malformed` line. `gmail-mail`: the hex message id; the label id, or `*` for All Mail. So a search position's `f` is the container's local id byte for byte. Pinned by `test/unit/connectors/linked-ids.test.ts`, with round trips through the v2 decoder of C§20.7 | The next tool surface emits these inside v2 ids; fixing them now keeps cursors byte-identical |
+| A-M13 | Container-name cap | `MAIL_DTO_CAPS.containerName` raised from 6,005 to `LIMITS.linkedJsonMaxBytes` | Today's Graph code accepts a display name of any length and joins up to six levels into a path; the earlier "6 × 1,000 + 5" assumed a bound nothing enforces. IMAP is unaffected (its names are bounded far lower by the IMAP client) |
+| A-M14 | Connector log code `status` | C§21.6 | Today's per-request status line had to stay byte-identical |
+| A-M15 | `RouteSpec.encodedSlash` | C§21.4 | A Graph id may contain `/` |
+| A-M16 | The handle's error hook | C§21.6; core-only (`ConnectorInstanceInput.recordError`), not part of the contract | Errors raised below the connector must reach the client unchanged |
+| A-M17 | Conformance worlds | `ConformanceCase.world?` and `ConformanceTarget.world?` (`'imap'` or `'http'`; a target without one is `'imap'`); C§21.7 | The 61 IMAP cases cannot run against an HTTP provider |
+| A-M18 | `KIT_LIMITS.linkedConcurrency` | 5, tied to `LIMITS.linkedConcurrency` by `test/unit/gateway/constants-tied.test.ts` | Gmail's own fan-out width (`mapLimit`), which a connector may not read from `LIMITS` |
+
+**Where the build left the plan.** The plan had the facades keep their own frozen copies of the exported constants; they
+re-export the protocol modules' constants instead. The plan took the transport's host from the egress host table; it is
+the bound checker's entry host (C§21.1, step 3). The plan kept the request ceiling at 4; it was raised to today's
+fan-out (C§21.5). And the plan had no per-call request ceiling; one was added after the final review (C§21.5). Not amended: the `MailConnector` method set and signatures, `MAIL_CONNECTOR_METHODS`, the query, page
+and position types, the quota table and the capability vocabulary.
+
+### C§21.4 The checker rule for Graph ids (amendment A-M15, as built)
+
+This decides the live-shape finding R1 (D§6.11): a Graph id may contain `/`, which `encodeURIComponent` writes as `%2F`,
+and the checker, which normalizes nothing, refused every encoded separator.
+
+- **The declaration.** A route may list `encodedSlash: [capture names]`. `src/gateway/routes.ts` accepts it at compile
+  time only on a route of a `bearer` endpoint (otherwise `encoded_slash_not_bearer`), for names that are captures of that
+  route's path (otherwise `encoded_slash_capture_unknown`), each capture a **whole path segment at a fixed index**, after
+  a literal `/` and followed by `/` or the end of the pattern, with no group, alternative or `/` in its body, and every
+  character class in it admitting `%` (otherwise `encoded_slash_class`). A list that is not 1 to 8 distinct strings is
+  `route_malformed`.
+- **At request time.** On a route that declares one, an **uppercase** `%2F` is tolerated in the pathname only when every
+  occurrence lies inside the segment of a declared capture. Four further guards then refuse, with the existing reason
+  `path_encoded_separator`: a declared capture made only of slashes once decoded (it would address the parent); a path
+  that, with those capture segments decoded, has a `.` or `..` segment; a declared capture whose decoded form has a
+  **dot-like segment** (below); and a path whose decoded form, or that form with runs of `/` collapsed and a trailing `/`
+  dropped, matches **another route of the same endpoint**, of any method, exactly **or up to ASCII letter case** (an id
+  such as `x/childFolders`, `x/ChildFolders`, `x/$value`, `x/$Value`, `x/Attachments`, `inbox/` or `INBOX/` would address
+  a sibling route on a server that decodes and reads segment names without regard to case; the comparison up to case
+  runs in addition to the exact one, against each route's pattern with its ASCII letters folded, and refuses when that
+  folded pattern cannot be built). The decoded forms are only compared, never sent: the target goes out exactly as
+  given. *(2026-11-14, after the final review: the comparison up to letter case and the dot-like rule were added.)*
+- **Dot-like segments.** A segment is dot-like when its part before the first `;` (the whole segment when there is
+  none) is made only of dot forms and spaces (U+0020) and holds at least one dot form. The dot forms are a closed list of
+  eight code points: U+002E itself, U+FF0E, U+FE52, U+2024, U+2025, U+2026, U+3002 and U+FF61 (those a normalizing
+  server could read as one or more full stops). So `...`, `.. `, `..;`, `..;x`, ` ..`, `. .` and two fullwidth dots are
+  dot-like; `a.b`, `.hidden`, `..a`, a lone space and `;..` are not: an id that merely contains dots is accepted. Only
+  the six declared Graph id captures are judged by it. An id that holds an encoded slash and decodes to a dot-like
+  segment is refused with `path_encoded_separator`; a bare id that is dot-like (for example `...` or `..;x`) is refused
+  with the dot-segment reason `path_dot_segment`.
+- **Everything else as before.** Every other escape keeps its strict outcome: lowercase `%2f`, `%2E`, `%5C`, `%25` and everything else the target rules refuse are refused as before, and a tolerated
+  `%2F` in a path the route does not match keeps the reason `path_encoded_separator`.
+- **Where it is declared.** On the six Graph id routes: capture `folder` of `folder-children`, `folder-get` and
+  `messages-list`, and capture `message` of `message-meta`, `message-raw` and `attachments`. Not on `well-known` (a fixed
+  name), on any Gmail route (a Gmail id never contains `/`) or on any DAV route, so the live calendar and contacts checking
+  is unchanged. Those six captures now admit a leading `.`, which Graph ids may have; a `.` or `..` segment is still
+  refused by the checker's own dot-segment rule, which runs first, on the target as given. Query rules are unchanged for
+  every route: an encoded slash in a query value is accepted as before, and in a query key refused as before.
+- **Proof.** `test/unit/gateway/routes.test.ts` and `manifest-compile.test.ts` (each compile problem and each request
+  guard); section F of `test/unit/gateway/route-corpus.test.ts`: every linked request of the recording (27) and every
+  request today's code sends over the linked unit tests' fixture worlds, with ids containing `/`, `+`, `=` and a leading
+  `.`, reach the transport through the **real** handle byte-identical, with the route's response limit and today's
+  timeout; the id alphabet exhaustively (every character as `x<c>y` and `<c>xy` through `encodeURIComponent` into each id
+  route: accepted exactly when it is neither `%` nor `\`); the multi-character hazards (slashes only, dot segments, empty
+  ids, ids that decode into a sibling route, the length bound); since the final review also each of the reviewer's ids
+  that address a sibling route in another letter case, and each of the eight dot forms alone, repeated, with spaces or a
+  parameter, on each of the six id routes, while ids that merely contain dots stay accepted and the DAV checker judges
+  dot-like values exactly as before (`routes.test.ts`, route corpus section F); a hostile id at the checker's limits stays linear; and the
+  negatives (undeclared paths and keys, other methods, absolute URLs and hosts, server links as given, headers, bodies),
+  where nothing reaches the transport.
+
+### C§21.5 The request ceiling, amended during integration
+
+**What the contract said.** `LimitsDecl.concurrency` was `1 | 2 | 3 | 4`, both linked declarations said 4, and D§13.7
+recorded as a technical default that linked mail would keep 4, the Graph listing's seven and Gmail's five simultaneous
+requests queueing behind four "a difference in latency only".
+
+**What was built.** `LimitsDecl.concurrency` is the closed union `1` to `8` (`src/gateway/contract.ts`), and the manifest
+compiler bounds it at run time to an integer 1 to 8 under its existing problem code `limits_invalid`. The two linked
+declarations state today's actual fan-out: **`graph-mail` 7** (the folder listing's first request and its six
+well-known folder reads, all started at once; everything else it sends is sequential) and **`gmail-mail` 5** (Gmail's
+fan-out width for label counts and per-hit metadata reads, `KIT_LIMITS.linkedConcurrency`). Every other declaration keeps
+its value. The ceiling stays a real bound: an eighth Graph request or a sixth Gmail request would wait.
+
+**Why: the evidence.** With a ceiling of 4 the linked comparison (C§21.8) found 171 unclassified differences in its default
+budget. Traced example: a Graph folder listing with a cold token whose first refresh fails. The old code makes one failed
+token request, and all seven requests fail together. Under a ceiling of 4 the three queued requests reached the vault
+later, started a **second** refresh, which could succeed, rotate and write a refresh token, and then sent three requests
+after the call had already failed. That is more token work and more traffic than today, not a latency difference, so the
+D§13.7 default was wrong and is corrected there with a dated note. At today's fan-out nothing queues behind the handle,
+and the handles issue in today's order (the comparison has no fan-out class: at these ceilings no such difference occurs,
+and the class was removed).
+
+**The platform below.** The runtime itself limits how many of one invocation's connections may wait for response headers
+at once (Cloudflare's Workers limits, "Simultaneous open connections": six) and holds a further one until one is answered.
+Today's code starts the same seven Graph requests at once, so that queueing is as today; the declarations say so in
+their comments.
+
+**A second amendment: the per-call request ceiling** (2026-11-14, added after the final review). The in-flight ceiling
+bounds how many requests wait at once, not how many one call sends. A reviewer's probe showed that a connector that
+loops could drive one tool call into 200 token requests, 200 refresh-token rotation writes and 200 API requests, each
+request accepted by the checker and each able to cost a token refresh and a storage write below the handle.
+`LimitsDecl` therefore gains the optional `requestsPerCall` (`src/gateway/contract.ts`): the most HTTP requests one
+connector instance, that is one tool call, may have accepted for sending, an integer 1 to 1,000, bounded by the manifest
+compiler under its problem code `limits_invalid`. The handle (`src/gateway/handles.ts`, step 7b of its order) counts a
+request once it has passed every check (route, secret header, mode, inspector, snapshot binding, transport
+preparation), before the in-flight slot and the transport, so requests waiting for a slot count too; every route of the
+instance shares the one count. The first request past the ceiling is refused with the internal error and reason
+`route_refused`, handle rule `requests_capped`, **before any token is read**, with the handle's refusal line (`code`
+`route_refused`, `reason` `requests_capped`), and the refusal is passed to the error recorder like every error the
+handle raises, so the client sees it unchanged. The two linked declarations set exactly the most the replaced code could
+send in one tool call, so no legitimate call is refused (the derivations are in the declarations' comments):
+
+- **`graph-mail` 66:** `mail_list_folders` is the folder walk, at most 60 listing requests (`GRAPH_FOLDER_REQUESTS_MAX`),
+  plus the six well-known folder reads started with it; `mail_search` at most 61 (a folder by path: the walk and one
+  message-list page); `mail_get` at most 5; `mail_get_attachment` at most 3.
+- **`gmail-mail` 52:** `mail_search` is the label listing, one message-id page and one metadata read per listed id, at
+  most 50 (`LIMITS.mailSearchMax`); `mail_list_folders` at most 51 (the label listing and at most 50 label-count reads);
+  `mail_get` at most 3; `mail_get_attachment` at most 2.
+
+The vault's own refresh and single retry happen below the handle and are not counted. A request the checker refuses is
+not counted either: it costs only CPU (about 7 microseconds, measured), sends nothing, reads no token and stores
+nothing, and the handle writes at most 16 refusal lines plus one cap line per call; the call's deadline and the
+platform's CPU limit bound such a loop. No declaration other than the two linked ones sets the field yet; **the
+calendar and contacts steps must set it for their connectors** (C§21.10). *Tests:* `test/unit/gateway/handles.test.ts`
+(the count, the refusal and what is not counted), `routes.test.ts` (the compile bound), `manifest-compile.test.ts` (the
+two values, tied to the per-tool maxima), `linked-call.test.ts` and the last `describe` of `canary.test.ts` (a connector
+looping on a declared request is cut at the ceiling: the vault, the token endpoint and the server see no more); the
+linked comparison (C§21.8) shows that no legitimate call reaches it.
+
+### C§21.6 The handle's error hook, the `status` log code and the recorder (A-M14, A-M16)
+
+- **The `status` connector log code (A-M14).** `ConnectorLogCode` and `CONNECTOR_LOG_CODES` gain `status`. A connector
+  calls `h.log.event('status', {route, status})` for a non-2xx answer it maps to an error; the fields must be exactly
+  those two own data properties, `route` a route of the connector's own declaration and `status` an integer 100 to 599,
+  or the event is dropped. The core renders it as the token vault's own line, byte-identical to what the old code wrote
+  for each failed provider request (`src/gateway/oauth/access.ts`):
+  `{"level":"warn","event":"upstream","cid":"<cid>","upstream":"graph","reason":"status","status":404}` (`upstream` is
+  the name of the declared endpoint the route belongs to, `graph` or `gmail`, never a value the connector supplied; no
+  `connector`, `route` or `code` field). It counts against `MAX_LOG_EVENTS`. Every other connector event is rendered as
+  before: an `info` `upstream` line with `cid`, `connector`, `code` and the closed fields (the Graph connector's `page`
+  line has `reason` `truncated`; its `skip_malformed` line has `route` and `reason` `malformed`).
+- **The handle's error hook (A-M16).** `ConnectorInstanceInput.recordError?` (core only, not part of the contract) is
+  called, synchronously and with anything it throws swallowed, with every error the handle itself raises on the HTTP path
+  (every refusal, and the `upstream_unavailable{network}` it makes of a non-`BridgeError` the transport throws) just
+  before it is thrown. A `BridgeError` the transport throws passes through unchanged without a call: whoever built the
+  transport records its own. The iCloud path passes no hook, so it is byte-identical.
+- **The recorder** (`httpCoreErrors` in `src/gateway/call-context.ts`, one per linked call, exported for the test kit's
+  bearer mode): the HTTP counterpart of the session scope's record (C§20.5). `wrap(f)` gives the transport function whose
+  rejection with a `BridgeError` (from the vault and its refresh, or from the egress: re-link, refused or unavailable
+  sign-in, deadline, redirect, network, timeout, `too_large`) is recorded and passed on as the same object; `record` is the
+  handle's hook. It vouches **only** for a `BridgeError` whose prototype is exactly `BridgeError.prototype`, with an own data
+  `code` of the error vocabulary and an own plain `detail` holding strings and finite numbers; at that moment, before any
+  connector code can see it, it **freezes** the error and its detail and records it by identity (never what a `cause`
+  holds). `coreError(e)` answers the sanitizer by identity: the recorded object while it is exactly as recorded, else the
+  error as recorded, rebuilt; nothing for anything not recorded. After `end()` nothing more is recorded.
+- **Hints on vouched errors.** The iCloud rules admit no hint (the IMAP session never attaches one); the vault does. So the
+  checked connector of a linked call takes `linkedCoreDetailRules`: the iCloud rules, plus a `hint` **equal** to one of
+  `VAULT_HINTS` (built from the providers module's own `relinkHint` and provider names: the re-link hint and the "sign-in
+  is temporarily unavailable" hint, per provider), plus, for `too_large` only, the two token-answer reasons the egress
+  spells with a hyphen (`m365-token_response`, `google-token_response`). They apply only to errors the recorder vouched
+  for; a connector's own error, whatever its shape, is held to the closed connector vocabulary as before (C§20.5).
+- **What it closes.** The D4c-mail-2 open note "errors raised by the connector handles are not recognized as core-raised"
+  (C§20.8) is closed **for the HTTP path**: an error raised below a linked connector (by the vault and its refresh, the
+  egress layer or the handle) reaches the client exactly as today, with its hint, and log lines and storage calls are
+  today's. For the IMAP path it stays open on purpose (no hook is passed there). *Tests:*
+  `test/unit/gateway/linked-call.test.ts` (each such error driven through the real vault, egress, handles and checked
+  connector over the fake providers, compared with the frozen copies of the old services), `handles.test.ts`, and
+  `test/unit/gateway/linked-errors-scan.test.ts`, a source scan that finds every `BridgeError` constructed in the vault, the
+  providers and sealing modules, the egress's linked fetch and the handle's HTTP path, evaluates every reason and hint
+  each can take, and runs each through the real recorder and sanitizer: each must come out as the very object with no
+  log line, and the hints found must be exactly `VAULT_HINTS`.
+
+### C§21.7 The conformance kit's worlds (A-M17)
+
+The kit of C§20.6 now has two worlds. The runner picks a target's world from its declaration (an IMAP egress is `imap`,
+a bearer HTTP endpoint `http`; anything else has no world) and registers only the cases of that world: a case of another
+world gets no test and no verdict, and is never reported as not applicable. The HTTP world is built in `test/kit/`:
+`fake-http.ts` (scripted Graph and Gmail servers exposed as the vault's raw `request` contract, with fault switches and
+canaries) and `fake-bearer.ts`, under the **real** handles, the real checker compiled from the declaration, production's
+recorder (`httpCoreErrors`; the kit's `KIT_HTTP_RECORDER` is that very function) and the checked connector built exactly
+as `runLinkedMailCall` builds it.
+
+The mail suite has **89 cases** (`test/unit/kit/conformance.test.ts` pins the number, the ids and the split by world): the
+**61 IMAP cases**, unchanged and in their order; **11 world-agnostic cases** that run for all four connectors (named
+`mail.core.*`: results parse, no untrusted text, canaries never surface, arguments are read only, a passed deadline sends
+nothing, read methods never write, roles, an unknown reference, a role keyword, paging, `get` and the 4 MiB attachment
+refusal); and **17 HTTP cases** (named `mail.http.*`: listing, resolving, searching, `get` in raw and rebuilt form, and
+the attachment; paging links rebuilt from checked parts; no token visible to the connector; a canary in a response header
+never surfacing; a redirect not followed; an oversized answer; nothing sent after a failure; the status mapping and the
+absent sites; each provider's own malformed reason; a slow answer past the deadline; `original` refused). An IMAP declaration runs the kit's
+two cases, the 61 and the 11; a bearer declaration the kit's two, the 11 and the 17. `test/unit/connectors/graph-mail.test.ts`
+and `gmail-mail.test.ts` run the suite against the **real** linked connectors, which pass every case registered for them;
+the IMAP connectors' results are unchanged.
+
+**What is proven about the HTTP cases.** Two reference HTTP connectors (test code) pass every HTTP and world-agnostic case.
+A connector whose every method refuses fails 27 of the 28 cases that run, per provider (all but
+`mail.http.original-refused`, which a refusal satisfies), and passes the kit's two: no case passes vacuously. **20
+deliberately broken variants** (ten flaws, each for both providers) each fail the case written for their flaw, for a
+pinned reason, with the exact set of failed cases pinned; they target 10 distinct cases, and each states whether the
+case's own check or the checked connector caught it. Without the recorder, the reference connectors fail exactly the three
+cases that need an error raised below the connector to arrive by identity (`mail.http.oversized`, `mail.http.redirect`,
+`mail.http.slow-deadline`). The list of mail cases with no targeted variant (`UNTARGETED`) now holds 62, each shown able
+to fail at least by the refusing connectors.
+
+### C§21.8 Proof, and its limits
+
+Nothing of this step can be exercised on the live deployment (the work-mail switches are off and nothing may be linked),
+so everything below runs in tests:
+
+- **The recorded scenarios.** The seven linked scenarios of the equivalence recording (`m365.list_folders`,
+  `m365.search`, `m365.get`, `m365.warm_token`, `gmail.list_folders`, `gmail.search`, `gmail.get`) pass unchanged through
+  the facades (no file under `test/fixtures/` changes), including the Graph folder listing with its seven requests in
+  flight at once.
+- **The existing linked unit tests** (`test/unit/linked/graph.test.ts`, `gmail.test.ts`, `egress.test.ts`,
+  `seal-config.test.ts`) pass with their files byte-unchanged. `test/unit/linked/linked-facade.test.ts` pins the facades'
+  own wiring: no request built and no token read in their source, one `openVault` and four `runLinkedMailCall` calls, the
+  order of the checks before the call.
+- **Frozen copies and a randomized comparison.** `test/oracle/linked-graph-head.ts` and `linked-gmail-head.ts` are byte
+  copies of `src/linked/graph.ts` and `gmail.ts` as they were at commit 20dd784 (only relative import specifiers differ),
+  pinned by checksum against `git show 20dd784:<file>` in `test/unit/oracle/linked-heads.test.ts`. They are never to be
+  edited, and are deleted together with the comparison when the tool-surface phase (P6) replaces the legacy tool
+  behaviour. The comparison (`test/unit/linked/linked-differential.test.ts`, with `differential-harness.ts`) drives a frozen
+  copy and the facade through identical worlds: a scripted Graph or Gmail API and token endpoint plugged in as the egress
+  `fetch` (so the real egress, the real token vault and the real observe decorator run on both sides), a recording fake
+  store holding a sealed link, one fake clock, seeded randomness, and at most one injected request fault and one storage
+  fault per case. It compares exactly the storage calls, every egress call and wire request (the token replaced by its
+  ordinal), the result or error with its rendered client JSON, every log line, the link rows and token state afterwards,
+  the clock and the number of random draws. **Result: 2,900 comparisons in the default budget (part of `pnpm test`) and
+  93,111 over the six seeds of the full budget, with zero unclassified differences; refusals are judged by the real
+  request checker compiled from the declarations, and in the default budget every API request the old code sends
+  (16,293) is put to that checker: the 261 it refuses all lie in comparisons whose class accounts for the new code not
+  sending them; no legitimate call reaches the per-call request ceiling.** Every difference is attributed to a
+  declared class (C§21.9) by an exact rule, each rule has teeth (a synthetic difference just outside it is unclassified),
+  the class counts are pinned per budget and per seed, coverage minimums keep the generators from drifting toward error
+  paths, a self-check runs the frozen copies against themselves with zero differences, and the facade side writes zero
+  observe-decorator lines and zero request-ceiling refusals in every budget. Of the 261 refused requests, 124 lie in
+  `D-REFUSED` comparisons, 113 are server links the old code followed as given in `D-R3` comparisons and 24 are
+  message-list requests the new code never reached in `D-INDEX-FORM` comparisons; each of the new code's 107 refusal
+  lines there is reproduced by the real checker (route, code and rule), and the new code never sent a request the
+  checker refuses. The largest folder walk (66 requests), the largest Graph search (61), the largest Gmail search (52)
+  and the largest Gmail listing (51) run on the new side exactly as on the old. *(2026-11-14, after the final review:
+  several classifier rules that would have accepted real regressions were tightened, each of the reviewer's probes is
+  kept as a test, the fan-out class was removed, the index-form class and the stale-token corner were declared, and the
+  comparison was re-run; the numbers above are the re-run's. Before the tightening the default budget held 2,556
+  comparisons and the full budget 87,873.)* OPERATIONS.md says how to run it.
+- **The route corpus** (C§21.4): the 27 recorded linked requests and the fixture-world requests pass the real handle
+  byte-identical; the negatives reach nothing.
+- **Conformance** (C§21.7): both real linked connectors pass every case registered for them.
+- **A reachability walk over the real linked connectors** (the last `describe` of `test/unit/gateway/canary.test.ts`),
+  inside the real `runLinkedMailCall` over the real vault and egress: no core object, class instance or credential is
+  reachable from what a connector is given or holds, an error the vault raises arrives by identity and frozen, everything
+  refuses after the call, and hostile bearer requests through the same entry point are refused before any token is
+  fetched, and a connector looping on a declared request is cut at the per-call request ceiling. The live bundle's exact
+  module list (`test/security/source-scan.test.ts`) grows from 124 to 132 modules: the two connectors, the two
+  operations, the two presenters and the two helper modules.
+- **Exact import pins of the connector code files** (`test/security/connector-rules.test.ts`, added after the final
+  review): each of the four connector code files (`src/connectors/{imap,icloud-mail,graph-mail,gmail-mail}/index.ts`)
+  imports exactly its pinned names, value and type imports apart, read by the scan library's lexer and cross-checked
+  against its import readers; a doctored import list of each is shown to be rejected. Every value name the two linked
+  connectors take from the shared helper modules is a request-path builder, a provider-JSON reader, a validity
+  predicate, a byte decoder, a header filter feeding the raw or rebuilt form, or the fan-out helper `mapLimit`; none
+  builds a client result, so no connector imports a presentation helper.
+- **Cost.** The dry-run bundle (`wrangler deploy --dry-run`, `index.js`) measures 4,187,407 bytes, against 4,126,514
+  bytes after D4c-mail-2 (measured 2026-11-14 on the tree of this step, after the fixes of the final review).
+- **The iCloud path unchanged.** The iCloud comparison of C§20.9 holds its pinned numbers (2,040 comparisons in its normal
+  budget, 73,278 in its full budget) over the shared files this step changed (`dto.ts`, `handles.ts`, `call-context.ts`,
+  `contract.ts`, `routes.ts`). *(2026-11-14:)* the full budget, all six seeds and 73,278 comparisons, was re-run after the
+  last code change of this step, and the recorded iCloud scenarios pass unchanged. This step does change files the
+  iCloud path shares (the handle factory, the call context's file, the mail data model, whose container-name cap is
+  larger now, the contract types and the checker), so "unchanged" rests on that evidence, not on the files being
+  untouched.
+
+**What the proof cannot see, stated plainly.** The comparison cannot see changes inside the modules the frozen copies
+share with the facades: the 14 modules listed in the harness header (`src/core/{address,config,content,crypto,errors,ids,
+limits,secrets}.ts`, `src/gateway/oauth/{access,providers,seal}.ts`, `src/protocols/mailrest/common.ts`,
+`src/protocols/mime/{headers,parse}.ts`) and the egress, reached through the dependencies; a change there changes both
+sides alike. Its worlds are **constructed**, not real provider behaviour: they do not generate a real oversized Graph
+body, header values near 2 MiB, concurrent tool calls on one isolate, or the tool layer's choice of account. Whether real
+Graph ids ever contain a slash, a percent sign or a backslash, and what real Graph paging links look like, is unknown,
+because no live account may be used. The first real test of work mail will be the owner's first linked session after the
+step that turns work mail back on (D8).
+
+### C§21.9 The declared differences
+
+The new path is not byte-identical to the old in every state. Each difference below is a **declared class** of the
+comparison, matched by an exact rule (`matchingClasses` in `test/unit/linked/differential-harness.ts`; the test file's
+header gives every rule as implemented and the pinned counts, default budget and each full-budget seed). The rule behind
+most of them is that the new code sends no request the old code did not send and does no token work the old code did
+not do; the exceptions, each bounded by its class's rule, are `D-PROTO-NAME` (the new code reads the label list where
+the old code listed messages under the inherited value), `D-R3` (where the old code failed on, or looped on, a link it
+followed as given, the new code reads the link as it should and goes on with the walk, sending further requests, with
+their token work, that the old code never reached), and the dangling vault work of `D-REFUSED` (after the table). None
+of them can occur on the live deployment while work mail is off. *(2026-11-14, after the final review: the table below
+is the re-run's; the fan-out class was removed and `D-INDEX-FORM` added.)*
+
+| Class | What the client and the log see | When it can happen |
+|---|---|---|
+| `D-DANGLE` | The same error as before. Requests the old code still sent **after** the call had already failed (the rest of a Graph listing's seven, Gmail's remaining label-count or metadata reads) are no longer sent, because the handles end with the call; so there are fewer late status lines and, in their place, end-of-call refusal lines (`code` `session_closed`, `reason` `ended`). With them go the **token refreshes** those late requests would have triggered: after a linked call that failed part-way, the old code may already have refreshed (and for Microsoft rotated and stored) a token; the new code has not, so the next call does it. Never more token work than before, only less, only after a failure, and no client-visible change | A fan-out that fails part-way |
+| `D-R3` | A Graph folder listing's next page is requested on the declared route, rebuilt on the level's own base path from the link's `$skiptoken` or `$skip`, instead of following the server's link as given; a link with no usable token ends that level with one `info` line (`code` `page`, `reason` `truncated`). For an ordinary link the result is the same. For a link with no usable token or a hostile link it can differ: where the old code followed such a link as given and failed (it looped back to the same page until its 60 folder-listing requests were spent, `too_large{too_many_folders}`, or its egress refused a link off the user's own mailbox path) the new code succeeds, having ended the level or rebuilt the link, and may then send the rest of the walk's requests, which the old code never reached; where the old code followed a malformed `$skip` and listed the next page's folders, the new code lists fewer folders. The comparison checks the new side against the frozen old code run over the same world with every link served as the new code reads it. | A Graph folder listing, or a search by folder path, whose level has a second page. |
+| `D-REFUSED` | The internal error with reason `route_refused` (or `host_refused`) and the refusal line, where the old code sent the request (and answered with the provider's result or error) or failed differently: an id containing a percent sign, a backslash or a control character; the ids `.` and `..`; an empty folder id; an over-long id or target; an id made only of slashes; an id decoding to a dot segment, to a segment that only looks like one (dot forms, dot leaders, fullwidth or ideographic dots, with spaces or a `;` parameter), or into a sibling route in any letter case; a bare Graph id that only looks like a dot segment, such as `...` or `..;x` (C§21.4); a forged cursor whose page token the checker refuses. The client gets the route-refused error **always**, also where the old code would have failed earlier on the token (a token-endpoint error or the deadline) and reported that instead, and **no token request is made** for such a call. Also in this class: a Graph folder whose id cannot form a container id (C§21.3, A-M12) is skipped from a listing with a `skip_malformed` line | Hostile or unusual ids, forged cursors, odd folder ids |
+| `D-LOG` | The same outcome; log-only differences: the sanitizer's `connector_error` line instead of the facade's `internal_error` line whose `reason` is the tool, for a non-`BridgeError` thrown in connector code; the handle's deadline and end-of-call lines | Bug and deadline paths |
+| `D-GMAIL-DATE` | Gmail search returns a null received time where the old code threw (a bare `internal` and an error line) on an out-of-range internal date with no parseable `Date` header | A message with an absurd internal date |
+| `D-PROTO-NAME` | A Gmail folder argument that is an inherited object-property name (such as `constructor`) is treated as an ordinary label name (the label list is read), where the old code took the inherited value | Such a folder argument |
+| `D-OUTPUT-INVALID` | `upstream_unavailable{connector_output_invalid}` with its line, where the old code passed the value through: values the mail data model refuses, such as a label count above the largest safe integer, a header value above 2 MiB in the structured form, or a folder path made of several names near 2 MiB | Provider data beyond the model's caps (the comparison's scenarios cover the label count; more than 500 attachments is no case of it: the Graph connector lists at most 500 and the old code's rebuild kept only the first 100, so the results are equal) |
+| `D-INDEX-FORM` | A Graph search in a folder whose id is outside 1 to 512 printable ASCII characters: the first page's next cursor carries the folder reference `ix:` + the base64url of the id (A-M12) where the old code's carried `id:<id>`; both versions refuse that cursor on the next page, as before. For such an id of 748 UTF-8 bytes or more, whose `ix:` form would exceed the 1,000 characters of a container id, the search answers the bare `internal` error before its message-list request, where the old code returned results | A Graph folder with such an id (Graph is not known to produce one) |
+
+Combinations are allowed only when they decompose exactly (a `D-R3` or `D-LOG` part undone by its own rule, the rest
+meeting one class as written); they are pinned as `D-R3+D-DANGLE`, `D-R3+D-LOG`, `D-R3+D-REFUSED` and `D-LOG+D-DANGLE`.
+
+**The dangling vault work of `D-REFUSED`.** When a request is refused
+while the vault is still resending an earlier request that failed with a server error (a 5xx or a 429), both sides have
+started that resend, and which side completes it depends only on where an injected token fault falls: a fault keyed on
+"the k-th token request" lands on a different logical request once the new code asks no token for the refused request. So
+the new side may complete a resend the old side could not, matched one for one by a failed token request of the old
+side's. The rule is the "dangling vault work" form of `D-REFUSED` (`isRefusedDanglingVault`); the builders observed it in
+two of the 93,111 full-budget comparisons (the pinned counts include it in `D-REFUSED` without a separate count).
+
+**The stale-token corner** (a named form, counted on its own: 2 comparisons in the default budget, 72 in the full
+budget). A storage failure on a token rotation write, in a call that also contains a request the new code refuses or
+cannot address: the old code could repair the stored refresh token through a later refresh in the same call, for the
+request the new code does not send; the new code may leave it stale, and the owner would then have to re-link that
+account. Accepted only when the same storage fault refused the new side's last rotation write and the old side's
+identical write at the same position (the same `rotate_store_failed` or `rotate_superseded` line on both), and the new
+side's token state is exactly the old side's after the same number of refreshes. **Owed** before the step that switches
+work mail on: the vault retrying a refused rotation write, or carrying the newest refresh token to the next call.
+
+### C§21.10 Open contract notes, and what this step does not close
+
+Each is also in GATEWAY-SECURITY.md under "Not closed by D4c-mail-3" and in D§18 under "Left by D4c-mail-3", with what
+would close it:
+
+- **Real provider data is unknown.** Whether real Graph ids contain a slash, a percent sign or a backslash, and what real
+  Graph paging links look like. A real id with `%` or `\` would be refused (`D-REFUSED`); a link with no token ends a
+  level. To close: the owner's first linked session after D8, with the log searches of DEPLOY.md section 21.
+- **The step that switches work mail on (D8) must plan to fix forward.** None of this step's work-mail code runs until
+  then, and by then a one-step rollback no longer returns to the old work-mail code (several deploys will lie between;
+  a later phase deletes the frozen copies). So a problem found on the first linked session is answered by a fix deploy,
+  usually a change to the connector's declaration or the connector, with work mail switched off again in the meantime if
+  reads fail. That step's checklist must name the searches to run on the first linked session: the refusal lines
+  (`code` `route_refused` or `host_refused`, and `reason` `requests_capped`), invalid connector output, connector
+  errors, the two core-error lines (`core_error_altered`, `core_error_detail_dropped`) and the Graph connector's
+  `skip_malformed` and `page` lines, each with a linked connector; and it must say that real Graph ids and paging links
+  have never been observed.
+- **A stale refresh token after a refused rotation write** (C§21.9, the stale-token corner). To close, before D8: the
+  vault retries a refused rotation write, or carries the newest refresh token to the next call.
+- **The calendar and contacts steps must set `limits.requestsPerCall`** for their connectors (C§21.5): the field is
+  optional, and today only the two linked declarations set it.
+- **The calendar and contacts steps must pass the error-recording hook and a recorder on their handle path.** Today only
+  the linked entry point passes `recordError` (and its recorder's `coreError` to the checked connector); without them an
+  error raised by the handle on those paths reaches the client as the bare internal error.
+- **The folder-listing routes' character classes were deliberately not narrowed.** The `folders` and `folder-children`
+  routes keep their wider class and query keys (Graph's own path characters). To close: narrow them once real Graph
+  traffic has been observed.
+- **Only the Graph presenter imports the category kit.** The Gmail presenter builds its untrusted text through shared
+  helpers rather than the kit's `untrusted`. To close: make both presenters build untrusted text the same way.
+- **Two unused modules or exports.** `isLabelId` in `src/protocols/mailrest/gmail.ts` has no user under `src/` (only
+  tests), and `src/linked/common.ts` has no importer. To close: remove them, or give them their user, at the next change
+  of those files.
+- **The owner's "clean logs before enforcing" condition (decision 41) is vacuous for Graph and Gmail**: those logs have
+  never carried such traffic, because nothing has been linked since the request checker was deployed. Decision 47 chose
+  enforcing in this step knowing that.
+- **`capabilities()` of a linked connector is never called** (no linked operation reads live capabilities); the kit does
+  not validate it either (C§20.6).
+- **Linked containers carry no role hints**, and Graph keeps the old rule that the last role found for a folder wins.
+  Protection hints matter only for writes: to revisit when moves for work mail are designed (P9).
+- **The comparison's worlds** do not generate a real oversized Graph body, header values near 2 MiB, concurrent tool
+  calls or the tool layer's choice of account (C§21.8).
+- **The import placement**: the four imports of the call context's linked section sit at the start of that section, not
+  in the file's top import block (they are hoisted, so behaviour is the same).
+- **Errors raised by the IMAP handles** stay unrecognized as core-raised (the hook is passed on the HTTP path only).
+- The open notes of C§20.8 not named here are unchanged.
+
+**Review (2026-11-14).** Three independent final reviewers checked the integrated step: one the security of the
+enforcing path; one that no behaviour changes, together with the comparison's classifier, the rollback and the deploy
+tooling; one completeness, the documents and the quality of the tests. All three recommended committing after fixes, and
+none found anything reachable in the live system, or anything weaker than the old code with the two real connectors.
+What they found, and what was done before commit:
+
+- A hostile connector could loop requests and force repeated token refreshes and rotation writes in one call: the
+  per-call request ceiling was added (C§21.5).
+- The guard against ids that address a sibling route compared letter case exactly, and segments that only look like dot
+  segments were accepted: both rules were tightened (C§21.4).
+- Several classifier rules of the linked comparison would have accepted real regressions, and one difference was
+  undeclared: the rules were tightened, each probe is kept as a test, the index-form class and the stale-token corner
+  were declared, and the comparison was re-run (C§21.8, C§21.9). Before the tightening, the second reviewer had
+  reproduced every pinned number and run 2,211 further comparisons under four seeds the builders never used, with zero
+  unclassified.
+- Exact import pins of the connector code files and the check of all old-code traffic against the real checker had been
+  promised and were missing: both were built (C§21.8).
+- The deploy checklist's log table lacked the core-error lines of the linked path, and its advice to roll back would not
+  help when those lines can first appear: both were corrected (DEPLOY.md section 21), and stale statements in the
+  documents were corrected.
+
+What the security reviewer established, kept here: every target the checker accepts also passes the egress layer's own
+check, so the egress never refuses after a token was fetched; the widest reach of an accepted request is a `GET` under
+the user's own mail folders and messages (Graph) or labels and messages (Gmail); three layers block writes (no write
+route compiles, the handle refuses other methods, the egress sends only `GET`); and with work mail switched off no
+linked request, token fetch or storage write can happen at all.
+
+### C§21.11 What exists after D4c-mail-3
+
+This table replaces the rows of C§20.10 that D4c-mail-3 changed.
+
+| Element | After D4c-mail-3 | Still owed |
+|---|---|---|
+| The request checker | **enforcing** for `graph-mail` and `gmail-mail` (in the handle, before the token); observing for calendar and contacts | enforcing for CalDAV (D4c-calendar) and CardDAV (D4c-contacts) |
+| The built-ins check | observing; also at each linked connector instance | making it refuse: a later deploy (decision 48) |
+| `CATEGORIES`, `CONNECTORS` | `mail`; `icloud-mail`, `imap`, `graph-mail`, `gmail-mail` | calendar and contacts (their steps) |
+| Connector handles | on the live path for every mail call: IMAP for iCloud, the HTTP handle with a bearer transport for the linked accounts | |
+| Linked call path | `runLinkedMailCall`, the recorder `httpCoreErrors`, the linked detail rules | a call context for linked calls when fan-out needs one (P6) |
+| `LimitsDecl.requestsPerCall` | set for `graph-mail` (66) and `gmail-mail` (52); enforced by the handle (C§21.5) | set for the calendar and contacts connectors (their steps) |
+| Mail-model amendments | A-M9 to A-M18 built (C§21.3) | |
+| Errors raised below the connector | recognized by identity on the HTTP path | the IMAP handles (C§21.10) |
+| Conformance kit | two worlds; 89 mail cases (61 IMAP, 11 of every world, 17 HTTP) over four connectors | |
+| `src/linked/{graph,gmail}.ts` | facades; the frozen copies and the linked comparison kept | all deleted in P6 |
+| v2 id decoder | unchanged (C§20.7) | emitting (P6), after folder ids resolve by local id |
 
 ## Appendix: the paper tests, and what is still open
 
