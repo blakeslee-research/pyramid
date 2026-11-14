@@ -12,7 +12,7 @@ import type { AttachmentContent, AttachmentMeta, EmailAddress } from '../../core
 import { HEADER_VALUE_MAX, safeDisplayName, sanitizeHeaderValue, validMessageId, validMessageIdList } from './headers';
 
 /** postal-mime options of s.9.1. */
-export const PARSE_OPTIONS = { attachmentEncoding: 'arraybuffer', maxNestingDepth: 20, maxPartCount: 500 } as const;
+export const PARSE_OPTIONS = Object.freeze({ attachmentEncoding: 'arraybuffer', maxNestingDepth: 20, maxPartCount: 500 } as const);
 
 /** At most this many addresses are returned per address field. */
 export const MAX_ADDRESSES_PER_FIELD = 200;

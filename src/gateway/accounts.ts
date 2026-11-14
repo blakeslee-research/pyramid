@@ -44,25 +44,6 @@ type MailConfig = NonNullable<Config['mail']>;
 const DEFAULT_MAX_LEASES = 2;
 
 /**
- * INTERIM (removed in the mail-category deploy, where session instances are built from bindings only): the descriptor
- * derived from the parsed Config, byte for byte the pre-P4c function. Used only when the model has no icloud mail
- * binding to read (see icloudSessionAccount).
- */
-function configSessionAccount(cfg: Config, mail: MailConfig): SessionAccount {
-  const e = cfg.effective;
-  return Object.freeze({
-    id: 'icloud',
-    address: mail.address,
-    imapUser: mail.imapUser,
-    smtpUser: mail.smtpUser,
-    secret: 'APPLE_APP_PASSWORD',
-    maxLeases: cfg.imapMaxConnections,
-    overrides: cfg.mailboxOverrides,
-    writable: e['mail.write'] === true || e['mail.send'] === true,
-  });
-}
-
-/**
  * The descriptor read from the icloud mail binding, or null (fail closed: the session answers a bare `disabled` before
  * any network or storage call) when the iCloud session cannot honour that binding: a connector other than
  * `icloud-mail` (the session is pinned to iCloud's hosts), a secret other than the Apple app password (the only one the
@@ -88,13 +69,13 @@ function bindingSessionAccount(cfg: Config, mail: MailConfig, b: GatewayBinding)
 }
 
 /**
- * The `icloud` session account, or null when mail is not configured (the session then answers `disabled`, as today)
- * or when a declared icloud mail binding cannot be served by the iCloud session (fail closed, see above).
+ * The `icloud` session account read from its mail binding, or null: mail not configured; no icloud mail binding in the
+ * model (it threw, it is invalid, it has no icloud account, the account has no mail binding: in synthesis exactly when
+ * the Apple password is missing); or a binding the iCloud session cannot serve (see above). Null fails closed: the
+ * session answers a bare `disabled` before any network or storage call, as for mail-not-configured. There is no other
+ * source of logins (the interim Config-derived fallback was removed in D4c-mail-1).
  *
- * The model is the one getGatewayConfigFor gives for `deps.cfg` (memoized per Config object, so no per-call
- * validation). When it has no icloud mail binding to read (it threw, it is invalid, it has no icloud account, the
- * account has no mail binding: in synthesis exactly when the Apple password is missing), the Config-derived
- * descriptor is returned, as before P4c (INTERIM, see configSessionAccount): reads stay exactly as available as today.
+ * The model is the one getGatewayConfigFor gives for `deps.cfg` (memoized per Config object, so no per-call validation).
  */
 export function icloudSessionAccount(deps: { readonly env: Env; readonly cfg: Config }): SessionAccount | null {
   const cfg = deps.cfg;
@@ -106,5 +87,5 @@ export function icloudSessionAccount(deps: { readonly env: Env; readonly cfg: Co
     // Only the test seam throws here; nothing from the error is kept or logged.
     binding = undefined;
   }
-  return binding === undefined ? configSessionAccount(cfg, cfg.mail) : bindingSessionAccount(cfg, cfg.mail, binding);
+  return binding === undefined ? null : bindingSessionAccount(cfg, cfg.mail, binding);
 }

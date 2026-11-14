@@ -197,26 +197,55 @@ describe('the scanned file set', () => {
 
   it('P4b sessions (WC): the gateway session and send modules exist, only they build IMAP/SMTP clients, and the mail session module is a wrapper over them', () => {
     const SESSION_FILES = ['src/gateway/sessions/imap.ts', 'src/gateway/sessions/smtp.ts', 'src/gateway/send.ts'];
-    for (const f of [...SESSION_FILES, 'src/mail/session.ts', 'src/mail/service.ts', 'src/protocols/imap/client.ts']) expect(FILES.has(f), f).toBe(true);
+    const CONNECTOR = 'src/connectors/imap/index.ts';
+    const CALL_CONTEXT = 'src/gateway/call-context.ts';
+    for (const f of [...SESSION_FILES, 'src/mail/session.ts', 'src/mail/service.ts', 'src/protocols/imap/client.ts', CONNECTOR, CALL_CONTEXT]) expect(FILES.has(f), f).toBe(true);
     const builders = (re: RegExp): string[] => [...FILES].filter(([, s]) => re.test(stripSource(s).code)).map(([f]) => f).sort();
     // Every IMAP client is created by the session, for the kind the session was asked for; no one else holds one.
     expect(builders(/(?<![\w$])new\s+ImapClient\b/)).toEqual(['src/gateway/sessions/imap.ts']);
     expect(builders(/(?<![\w$])new\s+SmtpClient\b/)).toEqual(['src/gateway/sessions/smtp.ts']);
     expect(stripSource(FILES.get('src/gateway/sessions/imap.ts')!).noComments).toMatch(/new ImapClient\(transport, \{ \.\.\.IMAP_DEFAULTS, kind, /);
-    // The mail service reaches IMAP only through the typed handle (`s.imap.<method>`), never a raw client.
-    const service = stripSource(FILES.get('src/mail/service.ts')!).code;
-    expect(service).not.toMatch(/\.\s*client\b/);
-    expect(service).not.toMatch(/(?<![\w$])ImapClient(?![\w$])/);
-    expect(service).toMatch(/\bs\.imap\.select\(/);
-    // The wrapper and the session modules make no Durable Object call of their own (only through account-state) and
-    // never import the removed credentials module (the password and its fingerprint come from the secrets broker).
-    for (const f of [...SESSION_FILES, 'src/mail/session.ts', 'src/mail/service.ts']) {
+    // The IMAP connector reaches IMAP only through the handle facade (`s.<method>` inside its `imap('read' | 'write',
+    // async (s) => …)` callbacks), never a raw client; it selects a mailbox through a write facade.
+    const connector = stripSource(FILES.get(CONNECTOR)!);
+    expect(connector.code).not.toMatch(/\.\s*client\b/);
+    expect(connector.code).not.toMatch(/(?<![\w$])(?:ImapClient|SmtpClient)(?![\w$])/);
+    expect(connector.noComments).toMatch(/\bimap\('write', async \(s\) => \{/);
+    expect(connector.code).toMatch(/\bs\.select\(/);
+    // The mail service (a facade over the call context) has no IMAP session, client or SMTP use at all: no handle or
+    // session member, no session opener, no SMTP submission, no client, and no import of a session, send or client module.
+    const service = stripSource(FILES.get('src/mail/service.ts')!);
+    expect(service.code).not.toMatch(/\.\s*client\b/);
+    expect(service.code).not.toMatch(/(?<![\w$])(?:ImapClient|SmtpClient)(?![\w$])/);
+    expect(service.code).not.toMatch(/(?<![\w$.])s\s*\.\s*[A-Za-z_$]/);
+    expect(service.code).not.toMatch(/\.\s*(?:imap|select|examine|storeFlags|fetchSummaries|fetchBody|append)\s*[.(]/);
+    expect(service.code).not.toMatch(/(?<![\w$])(?:withImapSession|withSmtpSession|imapSessionScope|createConnectorHandles|submitSmtp|sendViaSmtp)(?![\w$])/);
+    expect(importsOf(service.noComments).map((r) => resolveSpec('src/mail/service.ts', r.spec)).filter((t) => [
+      'src/mail/session', 'src/gateway/sessions/imap', 'src/gateway/sessions/smtp', 'src/gateway/send', 'src/gateway/handles', 'src/gateway/session-scope',
+      'src/protocols/imap/client', 'src/protocols/smtp/client',
+    ].includes(t))).toEqual([]);
+    // The wrapper, the session modules, the facade and the call context make no Durable Object call of their own (only
+    // through account-state) and never import the removed credentials module (the password and its fingerprint come from
+    // the secrets broker). One exemption: the call context's daily caps and sent-copy claims call the DO directly, as the
+    // service did before, for exactly countQuota, consumeQuota, claimOnce and releaseOnce; nothing else calls those.
+    const DIRECT_DO = /\.\s*(checkCircuit|noteAppleAuth|checkCircuitFor|noteAuthFor|consumeQuota|acquireLease|releaseLease|cacheGet|cachePut|cacheDelete)\s*\(/;
+    const QUOTA_AND_CLAIMS = /\.\s*(countQuota|consumeQuota|claimOnce|releaseOnce)\s*\(/;
+    for (const f of [...SESSION_FILES, 'src/mail/session.ts', 'src/mail/service.ts', CALL_CONTEXT]) {
       const s = stripSource(FILES.get(f)!);
       const targets = importsOf(s.noComments).map((r) => resolveSpec(f, r.spec));
       expect(targets, f).not.toContain('src/core/credentials');
-      if (f === 'src/mail/service.ts') continue;   // the service's own daily caps and claims call the DO directly, as today
-      expect(s.code, f).not.toMatch(/\.\s*(checkCircuit|noteAppleAuth|checkCircuitFor|noteAuthFor|consumeQuota|acquireLease|releaseLease|cacheGet|cachePut|cacheDelete)\s*\(/);
+      if (f === CALL_CONTEXT) {
+        expect(s.code.replace(new RegExp(QUOTA_AND_CLAIMS.source, 'g'), '.x('), f).not.toMatch(DIRECT_DO);
+        expect([...s.code.matchAll(/(?<![\w$.])state\s*\.\s*(\w+)\s*\(/g)].map((m) => m[1]).sort(), f).toEqual(['claimOnce', 'consumeQuota', 'countQuota', 'releaseOnce']);
+        continue;
+      }
+      expect(s.code, f).not.toMatch(DIRECT_DO);
+      expect(s.code, f).not.toMatch(QUOTA_AND_CLAIMS);
     }
+    // The facade's only state call is the removed-mail preference read (through stateCall, as before).
+    expect([...service.code.matchAll(/(?<![\w$.])stateCall\s*\(/g)]).toHaveLength(1);
+    expect(service.noComments).toMatch(/stateCall\(state, 'getMailRemoveDefault'\)/);
+    expect(service.code).not.toMatch(/(?<![\w$.])state\s*\.\s*\w+\s*\(/);
     for (const f of ['src/gateway/sessions/imap.ts', 'src/gateway/send.ts']) {
       expect(importsOf(stripSource(FILES.get(f)!).noComments).map((r) => resolveSpec(f, r.spec)), f).toContain('src/gateway/account-state');
     }
@@ -796,6 +825,22 @@ const STATE_METHOD_FILES: ReadonlySet<string> = new Set(['src/state/bridge-state
 export const LINK_CREATE_ALLOWED_FILES: readonly string[] = [];
 
 /**
+ * Whole-word hits of each name in BOTH decodings of `noComments`: with line continuations stripped (a name split across
+ * lines in an ordinary string) and with them kept (a raw template, where a backslash and line break survive, so stripping
+ * them could join the name to its neighbour and hide it). A hit in either is flagged; per name, the decoding with more hits
+ * is reported (so a name is not counted twice), in line order.
+ */
+function namesInEitherDecoding(file: string, noComments: string, names: readonly string[], rule: string): Violation[] {
+  const decodings = [decodeEscapes(noComments), decodeEscapes(noComments, { keepContinuations: true })];
+  const out: Violation[] = [];
+  for (const n of names) {
+    const [stripped, kept] = decodings.map((t) => matchAll(file, t, new RegExp(`(?<![\\w$])${n}(?![\\w$])`, 'g'), rule));
+    out.push(...(kept!.length > stripped!.length ? kept! : stripped!));
+  }
+  return out.sort((a, b) => a.line - b.line);
+}
+
+/**
  * Any reference to a link-creating or retired linked-account storage method outside the allowed files: a call
  * (`state.linkPut(…)`, `state?.linkPut?.(…)`, `.call`/`.bind`), a bracket or quoted-name use (`state['linkPut']`,
  * `stateCall(stub, 'linkPut', …)`), a destructuring or alias (`const { linkPut } = state`), a type reference. The text
@@ -804,10 +849,9 @@ export const LINK_CREATE_ALLOWED_FILES: readonly string[] = [];
  */
 export function scanLinkMethods(file: string, src: string, createAllowed: readonly string[] = LINK_CREATE_ALLOWED_FILES): Violation[] {
   if (STATE_METHOD_FILES.has(file)) return [];
-  const text = decodeEscapes(stripSource(src).noComments);
   const names = [...LINK_CREATE_METHODS, ...RETIRED_LINKED_METHODS].filter((n) => !((LINK_CREATE_METHODS as readonly string[]).includes(n) && createAllowed.includes(file)));
   if (names.length === 0) return [];
-  return matchAll(file, text, new RegExp(`(?<![\\w$])(?:${names.join('|')})(?![\\w$])`, 'g'), 'link-creating or retired linked-account storage method outside the Durable Object module');
+  return namesInEitherDecoding(file, stripSource(src).noComments, names, 'link-creating or retired linked-account storage method outside the Durable Object module');
 }
 
 describe('no link creation and no retired linked-account methods outside the Durable Object module', () => {
@@ -886,20 +930,230 @@ describe('the link-method rule itself (precision)', () => {
 });
 
 // ---------------------------------------------------------------------------------------------
-// The removed-mail preference (schema v5, deploy D4c-0b; owner decisions 43-44): where its two storage methods may be used.
+// The two definition files (the Durable Object module and the state interface) are exempt from the link-method rule and the
+// removed-mail rule WHOLE, so a forwarding helper placed in one of them (`export const f = (s) => s.getMailRemoveDefault();`)
+// and called from anywhere would not be flagged by either rule. This closes that gap: in each exempt file's code, comments
+// stripped, each pinned method name appears EXACTLY as often as the file needs to define or declare it, and a new
+// occurrence (a forwarder, an alias, a quoted name) is a red test. Adding a method to either file changes none of these pins
+// (they name only the methods the two rules guard); a deliberate second occurrence must be pinned here, with a reason.
+
+/** Occurrences of `name` as a whole word in a file's code with comments stripped, string contents (escapes decoded) included. */
+export function nameCount(src: string, name: string): number {
+  // Both decodings (continuations stripped, and kept as in a raw template), the larger count: see namesInEitherDecoding.
+  const noComments = stripSource(src).noComments;
+  return Math.max(...[decodeEscapes(noComments), decodeEscapes(noComments, { keepContinuations: true })]
+    .map((text) => [...text.matchAll(new RegExp(`(?<![\\w$])${name}(?![\\w$])`, 'g'))].length));
+}
+
+type DefinitionCounts = Readonly<Record<string, Readonly<Record<string, number>>>>;
+
+/**
+ * What each pinned name is, today, in each exempt file (verified against the tree at D4c-0c; nothing is a forwarder):
+ *  - src/state/bridge-state.ts: ONE occurrence per name, the `async name(...)` method definition of the Durable Object class;
+ *  - src/core/state.ts: ONE occurrence per name, the member declaration in `BridgeStateApi`.
+ * (The doc comments and header comments that also mention the removed-mail method names are comments, so they are not counted.)
+ */
+export const LINK_METHOD_DEFINITION_COUNTS: DefinitionCounts = {
+  'src/state/bridge-state.ts': { linkPut: 1, linkedGet: 1, linkedPut: 1, linkedRotate: 1, linkedDelete: 1, linkedList: 1 },
+  'src/core/state.ts': { linkPut: 1, linkedGet: 1, linkedPut: 1, linkedRotate: 1, linkedDelete: 1, linkedList: 1 },
+};
+/** Same for the removed-mail rule's two methods (D4c-0b: the definition and the declaration, no caller). */
+export const MAIL_REMOVE_DEFINITION_COUNTS: DefinitionCounts = {
+  'src/state/bridge-state.ts': { getMailRemoveDefault: 1, setMailRemoveDefault: 1 },
+  'src/core/state.ts': { getMailRemoveDefault: 1, setMailRemoveDefault: 1 },
+};
+
+/** Every (file, name) whose count in `files` differs from the pin, as `file: name appears N times, pinned M` (also when the file is missing). */
+export function definitionCountProblems(files: ReadonlyMap<string, string>, pins: DefinitionCounts): string[] {
+  const out: string[] = [];
+  for (const [file, names] of Object.entries(pins)) {
+    const src = files.get(file);
+    if (src === undefined) { out.push(`${file}: no such file`); continue; }
+    for (const [name, pinned] of Object.entries(names)) {
+      const n = nameCount(src, name);
+      if (n !== pinned) out.push(`${file}: ${name} appears ${n} times in its code, pinned ${pinned}`);
+    }
+  }
+  return out;
+}
+
+describe('the exempt definition files hold only the definitions: pinned occurrence counts', () => {
+  it('the pins cover exactly the exempt files and exactly the names of each rule', () => {
+    for (const pins of [LINK_METHOD_DEFINITION_COUNTS, MAIL_REMOVE_DEFINITION_COUNTS]) expect(Object.keys(pins).sort()).toEqual([...STATE_METHOD_FILES].sort());
+    for (const f of STATE_METHOD_FILES) {
+      expect(Object.keys(LINK_METHOD_DEFINITION_COUNTS[f]!).sort(), f).toEqual([...LINK_CREATE_METHODS, ...RETIRED_LINKED_METHODS].sort());
+      expect(Object.keys(MAIL_REMOVE_DEFINITION_COUNTS[f]!).sort(), f).toEqual([MAIL_REMOVE_GET_METHOD, MAIL_REMOVE_SET_METHOD].sort());
+    }
+  });
+
+  it('link rule: each of its six method names appears exactly once in the code of each exempt file (the definition, the declaration)', () => {
+    expect(definitionCountProblems(FILES, LINK_METHOD_DEFINITION_COUNTS)).toEqual([]);
+  });
+
+  it('removed-mail rule: each of its two method names appears exactly once in the code of each exempt file (the definition, the declaration)', () => {
+    expect(definitionCountProblems(FILES, MAIL_REMOVE_DEFINITION_COUNTS)).toEqual([]);
+  });
+});
+
+describe('the definition-count assertion itself (a forwarder in an exempt file turns the rule red)', () => {
+  const withAppended = (file: string, extra: string): Map<string, string> => new Map([...FILES].map(([f, s]) => [f, f === file ? `${s}\n${extra}\n` : s] as const));
+  const forwarders: readonly (readonly [string, string, string])[] = [
+    ['src/core/state.ts', 'getMailRemoveDefault', 'export const fwd = (s: BridgeStateApi) => s.getMailRemoveDefault();'],
+    ['src/core/state.ts', 'setMailRemoveDefault', "export const fwd = (s: BridgeStateApi, to: MailRemoveTarget) => stateCall(s, 'setMailRemoveDefault', to);"],
+    ['src/state/bridge-state.ts', 'getMailRemoveDefault', 'export async function fwd(s: BridgeState) { return s.getMailRemoveDefault(); }'],
+    ['src/state/bridge-state.ts', 'setMailRemoveDefault', 'export const fwd = (s: BridgeState) => s["setMailRemoveDefault"].bind(s);'],
+    ['src/state/bridge-state.ts', 'linkPut', 'export const fwd = (s: BridgeState) => s.linkPut;'],
+    ['src/core/state.ts', 'linkPut', "export const fwd = (s: BridgeStateApi) => stateCall(s, 'link\\x50ut');"],
+    ['src/core/state.ts', 'linkedPut', 'export const fwd = (s: BridgeStateApi) => s.linkedPut;'],
+    ['src/state/bridge-state.ts', 'linkedList', 'export const fwd = async (s: BridgeState) => s.linkedList();'],
+    ['src/state/bridge-state.ts', 'linkedGet', "export const fwd = (s: BridgeState) => s['linked\\\nGet'];"],
+  ];
+
+  it('is green on the unmodified tree and when only comments or look-alikes are added', () => {
+    expect(definitionCountProblems(FILES, LINK_METHOD_DEFINITION_COUNTS)).toEqual([]);
+    expect(definitionCountProblems(FILES, MAIL_REMOVE_DEFINITION_COUNTS)).toEqual([]);
+    const harmless = '// getMailRemoveDefault setMailRemoveDefault linkPut linkedGet\n/* linkedPut linkedList */\nexport const a = getMailRemoveDefaults; export const b = relinkPut; export const c = linkPutter;';
+    for (const f of STATE_METHOD_FILES) {
+      expect(definitionCountProblems(withAppended(f, harmless), LINK_METHOD_DEFINITION_COUNTS), f).toEqual([]);
+      expect(definitionCountProblems(withAppended(f, harmless), MAIL_REMOVE_DEFINITION_COUNTS), f).toEqual([]);
+    }
+  });
+
+  it('a forwarding helper, alias or quoted name added to an exempt file is reported by file and name, for both rules', () => {
+    for (const [file, name, extra] of forwarders) {
+      const files = withAppended(file, extra);
+      const pins = name.includes('MailRemove') ? MAIL_REMOVE_DEFINITION_COUNTS : LINK_METHOD_DEFINITION_COUNTS;
+      expect(definitionCountProblems(files, pins), `${file}: ${extra}`).toEqual([`${file}: ${name} appears 2 times in its code, pinned 1`]);
+      // The call-site rules alone stay quiet about the exempt file (that is the gap), and the caller elsewhere is not flagged by them either when allowed.
+      expect(scanMailRemoveMethods(file, files.get(file)!)).toEqual([]);
+      expect(scanLinkMethods(file, files.get(file)!)).toEqual([]);
+    }
+  });
+
+  it('a definition that goes missing from an exempt file, or a missing file, is reported too', () => {
+    const files = new Map(FILES);
+    files.set('src/core/state.ts', FILES.get('src/core/state.ts')!.replace(/^\s*getMailRemoveDefault\(\).*$/m, ''));
+    expect(definitionCountProblems(files, MAIL_REMOVE_DEFINITION_COUNTS)).toEqual(['src/core/state.ts: getMailRemoveDefault appears 0 times in its code, pinned 1']);
+    files.delete('src/state/bridge-state.ts');
+    expect(definitionCountProblems(files, LINK_METHOD_DEFINITION_COUNTS)).toEqual(['src/state/bridge-state.ts: no such file']);
+  });
+});
+
+describe('a method name split across a line continuation inside a string literal is seen (decodeEscapes strips backslash + line terminator)', () => {
+  const lf = '\\\n';
+  const crlf = '\\\r\n';
+  const cr = '\\\r';
+  const ls = '\\\u2028';
+
+  it('removed-mail rule: flagged in every spelling that can carry a continuation, for both methods and every terminator', () => {
+    let n = 0;
+    for (const t of [lf, crlf, cr, ls, `${lf}${lf}`]) {
+      for (const src of [
+        `await state['setMailRemove${t}Default']('trash');`, `await stateCall(state, 'get${t}MailRemoveDefault');`, `await stateCall(stub, "getMailRemoveDe${t}fault");`,
+        `await state[\`setMail${t}RemoveDefault\`]('archive');`, `type G = BridgeStateApi['get${t}MailRemoveDefault'];`,
+        `await state['set${t}MailRemove\\u0044efault']('x');`,
+      ]) {
+        expect(scanMailRemoveMethods('src/mcp/tools/mail.ts', src, [], []).length, JSON.stringify(src)).toBe(1);
+        n++;
+      }
+    }
+    expect(n).toBe(30);
+    // Allowed where allowed (the continuation does not change which file may use the name), and a lone escaped backslash is not a continuation.
+    expect(scanMailRemoveMethods('src/mail/service.ts', `await stateCall(state, 'get${lf}MailRemoveDefault');`, [], ['src/mail/service.ts'])).toEqual([]);
+    expect(scanMailRemoveMethods('src/mail/service.ts', `await stateCall(state, 'set${lf}MailRemoveDefault', 'x');`, [], ['src/mail/service.ts']).length).toBe(1);
+    expect(scanMailRemoveMethods('src/mcp/tools/mail.ts', "const s = 'get\\\\\nMailRemoveDefault';", [], [])).toEqual([]);
+  });
+
+  it('link rule (an older rule using the same decoder): flagged the same way', () => {
+    let n = 0;
+    for (const t of [lf, crlf, cr, ls]) {
+      for (const src of [
+        `await state['link${t}Put'](a);`, `await stateCall(state, 'linked${t}Get', a);`, `await state["linkedRot${t}ate"](p);`, `type P = BridgeStateApi['linked${t}List'];`,
+      ]) {
+        expect(scanLinkMethods('src/auth/link-account.ts', src).length, JSON.stringify(src)).toBe(1);
+        n++;
+      }
+    }
+    expect(n).toBe(16);
+  });
+
+  it('the other decoder user checked here, the server-message rule, sees a continuation too', () => {
+    expect(scanServerMessages('src/mcp/handler.ts', `await server['sendLogging${lf}Message']({});`).length).toBeGreaterThan(0);
+    expect(scanServerMessages('src/mcp/handler.ts', `const m = 'notifications/${lf}progress';`).length).toBeGreaterThan(0);
+  });
+});
+
+describe('a method name beside a line continuation inside a RAW template is seen (both decodings are scanned)', () => {
+  // In String.raw (or any tagged template's raw strings) a backslash and line break survive at run time, so stripping them
+  // would join the name to its neighbour (`xgetMailRemoveDefault`) and hide it; the storage-method rules also scan the
+  // decoding that keeps them.
+  const lf = '\\\n';
+  const crlf = '\\\r\n';
+  const ls = '\\\u2028';
+  const raw = (body: string): string => 'const n = String.raw`' + body + '`.split(/\\\\\\s/)[1]; await stateCall(state, n as never);';
+  const strippedOnly = (src: string, name: string): boolean => new RegExp(`(?<![\\w$])${name}(?![\\w$])`).test(decodeEscapes(stripSource(src).noComments));
+
+  it('removed-mail rule: flagged once, for both methods, with the name after or before the continuation, for every terminator', () => {
+    let n = 0;
+    for (const t of [lf, crlf, ls]) {
+      for (const [src, name] of [
+        [raw(`x${t}getMailRemoveDefault`), 'getMailRemoveDefault'], [raw(`setMailRemoveDefault${t}x`), 'setMailRemoveDefault'],
+        [raw(`a${t}getMailRemoveDefault${t}b`), 'getMailRemoveDefault'], ['const k = tag`x' + t + 'setMailRemove\\u0044efault`;', 'setMailRemoveDefault'],
+      ] as const) {
+        expect(scanMailRemoveMethods('src/mcp/tools/mail.ts', src, [], []).length, JSON.stringify(src)).toBe(1);
+        // The gap this closes: the continuation-stripped decoding alone does not see the name.
+        expect(strippedOnly(src, name), JSON.stringify(src)).toBe(false);
+        n++;
+      }
+    }
+    expect(n).toBe(12);
+    // Allowed where allowed; a plain use is still counted once, not once per decoding.
+    expect(scanMailRemoveMethods('src/mail/service.ts', raw(`x${lf}getMailRemoveDefault`), [], ['src/mail/service.ts'])).toEqual([]);
+    expect(scanMailRemoveMethods('src/mcp/tools/mail.ts', `await stateCall(state, 'getMailRemoveDefault');\n${raw(`x${lf}setMailRemoveDefault`)}`, [], [])
+      .map((v) => v.line)).toEqual([1, 3]);   // the raw name is on line 3, after the kept line break
+    expect(scanMailRemoveMethods('src/mcp/tools/mail.ts', "await stateCall(state, 'getMailRemoveDefault');", [], []).length).toBe(1);
+  });
+
+  it('link rule: flagged once the same way', () => {
+    let n = 0;
+    for (const t of [lf, crlf, ls]) {
+      for (const [src, name] of [[raw(`x${t}linkPut`), 'linkPut'], [raw(`linkedGet${t}x`), 'linkedGet'], [raw(`a${t}linkedList${t}b`), 'linkedList']] as const) {
+        expect(scanLinkMethods('src/auth/link-account.ts', src).length, JSON.stringify(src)).toBe(1);
+        expect(strippedOnly(src, name), JSON.stringify(src)).toBe(false);
+        n++;
+      }
+    }
+    expect(n).toBe(9);
+  });
+
+  it('a raw-template forwarder added to an exempt definition file breaks its occurrence pin', () => {
+    const files = new Map(FILES);
+    files.set('src/core/state.ts', `${FILES.get('src/core/state.ts')!}\n${raw(`x${lf}getMailRemoveDefault`)}\n`);
+    expect(definitionCountProblems(files, MAIL_REMOVE_DEFINITION_COUNTS)).toEqual(['src/core/state.ts: getMailRemoveDefault appears 2 times in its code, pinned 1']);
+    files.set('src/state/bridge-state.ts', `${FILES.get('src/state/bridge-state.ts')!}\n${raw(`linkPut${lf}x`)}\n`);
+    expect(definitionCountProblems(files, LINK_METHOD_DEFINITION_COUNTS)).toEqual(['src/state/bridge-state.ts: linkPut appears 2 times in its code, pinned 1']);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// The removed-mail preference (schema v5, deploy D4c-0b; first callers in D4c-0c; owner decisions 43-44): where its two
+// storage methods may be used.
 
 /** Sets where mail_update's `remove` sends mail (src/state/bridge-state.ts; BridgeStateApi.setMailRemoveDefault). */
 const MAIL_REMOVE_SET_METHOD = 'setMailRemoveDefault';
 /** Reads it (src/state/bridge-state.ts; BridgeStateApi.getMailRemoveDefault). */
 const MAIL_REMOVE_GET_METHOD = 'getMailRemoveDefault';
 /**
- * THE one place to allow the setter. D4c-0b ships the method with no caller, so this is empty. D4c-0c adds the owner page
- * (`src/auth/owner.ts`), whose actions need an owner session, the same Origin, the CSRF token and a single-use action
+ * THE one place to allow the setter. D4c-0b shipped the method with no caller (this list was empty); D4c-0c adds the owner
+ * page (`src/auth/owner.ts`), whose actions need an owner session, the same Origin, the CSRF token and a single-use action
  * token; no MCP or gateway path may ever change the setting, so every entry must stay under src/auth/ (checked below).
  */
-export const MAIL_REMOVE_SET_ALLOWED_FILES: readonly string[] = [];
-/** THE one place to allow the getter. Empty in D4c-0b; D4c-0c adds `src/auth/owner.ts` and `src/mail/service.ts`. */
-export const MAIL_REMOVE_GET_ALLOWED_FILES: readonly string[] = [];
+export const MAIL_REMOVE_SET_ALLOWED_FILES: readonly string[] = ['src/auth/owner.ts'];
+/**
+ * THE one place to allow the getter: the owner page (`src/auth/owner.ts`, which displays the setting) and the mail service
+ * (`src/mail/service.ts`, whose `remove` action reads it, and only when `remove` is given).
+ */
+export const MAIL_REMOVE_GET_ALLOWED_FILES: readonly string[] = ['src/auth/owner.ts', 'src/mail/service.ts'];
 
 /**
  * Any reference to the removed-mail preference's storage methods outside their allowed files and the two definition
@@ -915,13 +1169,17 @@ export function scanMailRemoveMethods(file: string, src: string, setAllowed: rea
     ...(setAllowed.includes(file) ? [] : [MAIL_REMOVE_SET_METHOD]), ...(getAllowed.includes(file) ? [] : [MAIL_REMOVE_GET_METHOD]),
   ];
   if (names.length === 0) return [];
-  const text = decodeEscapes(stripSource(src).noComments);
-  return matchAll(file, text, new RegExp(`(?<![\\w$])(?:${names.join('|')})(?![\\w$])`, 'g'), 'removed-mail preference storage method outside its allowed files');
+  return namesInEitherDecoding(file, stripSource(src).noComments, names, 'removed-mail preference storage method outside its allowed files');
 }
 
-describe('the removed-mail preference methods are used only where allowed (none in D4c-0b)', () => {
+describe('the removed-mail preference methods are used only where allowed (D4c-0c: the owner page and the mail service)', () => {
   it('holds for every file in src/', () => {
     expect(runRule(FILES, scanMailRemoveMethods)).toEqual([]);
+  });
+
+  it('the allow-lists are exactly the D4c-0c callers', () => {
+    expect([...MAIL_REMOVE_SET_ALLOWED_FILES]).toEqual(['src/auth/owner.ts']);
+    expect([...MAIL_REMOVE_GET_ALLOWED_FILES]).toEqual(['src/auth/owner.ts', 'src/mail/service.ts']);
   });
 
   it('is not vacuous: both definition files define both methods, every allowed file exists and uses its method, and the setter stays on the owner page', () => {
@@ -944,7 +1202,8 @@ describe('the removed-mail preference methods are used only where allowed (none 
 });
 
 describe('the removed-mail preference rule itself (precision)', () => {
-  const hits = (src: string, file: string, setAllowed?: readonly string[], getAllowed?: readonly string[]): number =>
+  // The precision cases run with EMPTY allow-lists unless a case passes its own: they test the rule, not today's callers.
+  const hits = (src: string, file: string, setAllowed: readonly string[] = [], getAllowed: readonly string[] = []): number =>
     scanMailRemoveMethods(file, src, setAllowed, getAllowed).length;
 
   it('flags a call of either method in an auth, mail, MCP, gateway, connector or other file', () => {
@@ -1002,7 +1261,15 @@ describe('the removed-mail preference rule itself (precision)', () => {
     expect(hits(`${get}\n${set}`, 'src/auth/owner.ts', ['src/auth/owner.ts'], ['src/auth/owner.ts'])).toBe(0);
     expect(hits(`${get}\n${set}`, 'src/auth/owner.ts', ['src/auth/owner.ts'], [])).toBe(1);
     expect(hits(`${get}\n${set}`, 'src/auth/owner.ts')).toBe(2);
-    expect(scanMailRemoveMethods('src/auth/owner.ts', `const a = 1;\n${get}\n${set}`).map((v) => v.line)).toEqual([2, 3]);
+    expect(scanMailRemoveMethods('src/auth/owner.ts', `const a = 1;\n${get}\n${set}`, [], []).map((v) => v.line)).toEqual([2, 3]);
+    // The real allow-lists, applied to the real call sites' spelling: the setter only in the owner page, the getter in the owner page and the mail service.
+    expect(scanMailRemoveMethods('src/auth/owner.ts', `${get}\n${set}`)).toEqual([]);
+    expect(scanMailRemoveMethods('src/mail/service.ts', get)).toEqual([]);
+    expect(scanMailRemoveMethods('src/mail/service.ts', set).length).toBe(1);
+    for (const f of ['src/mcp/tools/mail.ts', 'src/auth/pages.ts', 'src/gateway/accounts.ts', 'src/app.ts']) {
+      expect(scanMailRemoveMethods(f, get).length, f).toBe(1);
+      expect(scanMailRemoveMethods(f, set).length, f).toBe(1);
+    }
   });
 });
 
@@ -1404,6 +1671,7 @@ describe('test seams stay inert in a deployed Worker (test-seam rule)', () => {
       'src/app.ts __setFrontFactoryForTest', 'src/app.ts __setServicesFactoryForTest',
       'src/calendar/service.ts __setIcsMutatorForTest',
       'src/config/load.ts __setGatewayConfigForTest',
+      'src/gateway/call-context.ts __setMailConnectorsForTest',
       'src/protocols/ical/rrule-safety.ts __clearRuleCacheForTest',
       'src/services/registry.ts __setServicesOverride',
     ]);
@@ -1842,5 +2110,263 @@ describe('the gateway network rule itself (precision)', () => {
     expect(hits('await fetch(u);', 'src/gateway/oauth/other.ts', pinned).length).toBeGreaterThan(0);
     expect(hits('await fetch(u);', 'src/gateway/handles.ts', pinned).length).toBeGreaterThan(0);
     expect(hits('await fetch(u);', 'src/gateway/oauth/vault.ts').length).toBeGreaterThan(0);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// D4c-mail-1 "realm" (plan §2.9 item 3): LOAD ORDER and REACH. New rules; no rule above changed.
+//
+// LOAD ORDER. ES modules evaluate their imports in order, depth first. src/core/intrinsics.ts captures the built-ins the
+// gateway's security decisions use, so it must run before any other module, connector declarations included:
+//  - the entry module's FIRST statement is a value import of src/core/intrinsics (nothing, not even another import,
+//    comes before it; comments may);
+//  - src/core/intrinsics.ts has no import, re-export, dynamic import or require at all (type-only included), so nothing
+//    is evaluated before its body;
+//  - in the observe decorator (src/gateway/checked-egress.ts) the route checker and the host matcher are value-imported
+//    before the registry (which loads every connector declaration), and nothing imported ahead of them reaches the
+//    registry or a connector module through its own value imports.
+// REACH. Modules that only pinned files may use are listed in REACH_PINS with the files under src/ allowed to VALUE-import
+// each (type-only imports are erased and allowed): the connector handles (only the call context builds them), the
+// inspectors (only the handles run them), and the category kit (it re-exports the untrusted-text constructor: the audit
+// builder, the mail category module and the iCloud mail presenter use it; a connector never does). A later step adds an
+// importer to these lists only in its own reviewed commit. A test also pins the live bundle directly: the exact
+// value-import closure of the entry module, which reaches the handles only through the call context and never holds the
+// mail conformance cases.
+import { valueImportClosure } from './scan-lib';
+
+export const ENTRY_FILE = 'src/index.ts';
+export const INTRINSICS_FILE = 'src/core/intrinsics.ts';
+export const OBSERVE_DECORATOR_FILE = 'src/gateway/checked-egress.ts';
+/** What the observe decorator must value-import before REGISTRY_MODULE: the route checker and the host matcher. */
+export const CHECKER_MODULES: readonly string[] = ['src/gateway/routes.ts', 'src/gateway/hosts.ts'];
+export const REGISTRY_MODULE = 'src/gateway/registry.ts';
+/** Module (path without .ts) → the files under src/ that may value-import it. Why each: see the comment above. */
+export const REACH_PINS: Readonly<Record<string, readonly string[]>> = {
+  'src/gateway/handles': ['src/gateway/call-context.ts'],
+  'src/gateway/inspect': ['src/gateway/handles.ts'],
+  'src/gateway/category-kit': ['src/mcp/audit.ts', 'src/categories/mail/module.ts', 'src/categories/mail/present/icloud.ts'],
+};
+
+const valueTargets = (files: ReadonlyMap<string, string>, file: string, src: string): { target: string | null; spec: string | null; line: number; typeOnly: boolean }[] =>
+  moduleRefsOf(stripSource(src)).map((r) => ({ target: r.spec === null ? null : resolveModuleFile(files, file, r.spec), spec: r.spec, line: r.line, typeOnly: r.typeOnly }));
+
+/** Problems with the entry module: its first statement must be a value import of the intrinsics module. */
+export function entryOrderProblems(src: string, files: ReadonlyMap<string, string> = FILES, file = ENTRY_FILE): string[] {
+  const s = stripSource(src);
+  const first = /\S/.exec(s.code);
+  if (first === null || !/^import(?![\w$])/.test(s.code.slice(first.index))) return [`the first statement of ${file} is not an import`];
+  const refs = valueTargets(files, file, src);
+  const head = refs[0];
+  if (head === undefined || head.line !== lineOf(s.code, first.index)) return [`the first statement of ${file} is not an import`];
+  if (head.target !== INTRINSICS_FILE) return [`the first import of ${file} is ${head.spec ?? '<computed>'}, not the intrinsics module`];
+  if (head.typeOnly) return [`the first import of ${file} is type-only (the intrinsics module would not be evaluated)`];
+  return [];
+}
+
+/** Problems with the intrinsics module: any import or re-export, of any kind. */
+export function intrinsicsImportProblems(src: string): string[] {
+  return moduleRefsOf(stripSource(src)).map((r) => `${INTRINSICS_FILE}:${r.line} ${r.form}${r.typeOnly ? ' (type-only)' : ''} of ${r.spec ?? '<computed>'}: the intrinsics module imports nothing`);
+}
+
+/** Problems with the observe decorator's import order (see above). */
+export function checkerOrderProblems(files: ReadonlyMap<string, string> = FILES, file = OBSERVE_DECORATOR_FILE): string[] {
+  const src = files.get(file);
+  if (src === undefined) return [`${file} is missing`];
+  const refs = valueTargets(files, file, src).filter((r) => !r.typeOnly);
+  const at = (m: string): number => refs.findIndex((r) => r.target === m);
+  const out: string[] = [];
+  const reg = at(REGISTRY_MODULE);
+  if (reg < 0) out.push(`${file} no longer value-imports ${REGISTRY_MODULE} (update this rule)`);
+  for (const m of CHECKER_MODULES) {
+    const k = at(m);
+    if (k < 0) out.push(`${file} does not value-import ${m}`);
+    else if (reg >= 0 && k > reg) out.push(`${file} imports ${m} after ${REGISTRY_MODULE}`);
+  }
+  const lastChecker = Math.max(...CHECKER_MODULES.map(at));
+  for (const r of refs.slice(0, Math.max(0, lastChecker))) {
+    if (r.target === null || CHECKER_MODULES.includes(r.target)) continue;
+    const reach = [...valueImportClosure(files, r.target).modules.keys()].filter((m) => m === REGISTRY_MODULE || m.startsWith('src/connectors/'));
+    if (reach.length > 0) out.push(`${file}:${r.line} ${r.target} is imported before the checker and reaches ${reach.sort().join(', ')}`);
+  }
+  return out;
+}
+
+/** Value imports, from a file under src/, of a REACH_PINS module by a file that is not on its list. */
+export function scanReach(file: string, src: string, pins: Readonly<Record<string, readonly string[]>> = REACH_PINS, files: ReadonlyMap<string, string> = FILES): Violation[] {
+  if (!file.startsWith('src/')) return [];
+  const v: Violation[] = [];
+  for (const r of valueTargets(files, file, src)) {
+    if (r.typeOnly || r.spec === null) continue;
+    const mod = (r.target ?? `${resolveSpec(file, r.spec)}.ts`).replace(/\.ts$/, '').replace(/\/index$/, '');
+    const allowed = pins[mod];
+    if (allowed !== undefined && !allowed.includes(file)) v.push({ file, line: r.line, rule: `reach: value import of ${mod} outside its pinned importers` });
+  }
+  return v;
+}
+
+/** Problems with the pins themselves: every listed importer exists and really value-imports its module. */
+export function reachPinProblems(files: ReadonlyMap<string, string> = FILES, pins: Readonly<Record<string, readonly string[]>> = REACH_PINS): string[] {
+  const out: string[] = [];
+  for (const [mod, importers] of Object.entries(pins)) {
+    if (!files.has(`${mod}.ts`)) out.push(`${mod}: no such module`);
+    for (const f of importers) {
+      const src = files.get(f);
+      if (src === undefined) out.push(`${mod}: pinned importer ${f} does not exist`);
+      else if (!valueTargets(files, f, src).some((r) => !r.typeOnly && r.target === `${mod}.ts`)) out.push(`${mod}: pinned importer ${f} no longer imports it (remove it from the pin)`);
+    }
+  }
+  return out;
+}
+
+describe('load order: the intrinsics module is evaluated first, and the checker before the connector declarations', () => {
+  it('holds for the real tree', () => {
+    expect(entryOrderProblems(FILES.get(ENTRY_FILE)!)).toEqual([]);
+    expect(intrinsicsImportProblems(FILES.get(INTRINSICS_FILE)!)).toEqual([]);
+    expect(checkerOrderProblems()).toEqual([]);
+  });
+
+  it('is not vacuous: the modules exist, the registry really loads the connector declarations, and the checker imports come first', () => {
+    for (const f of [ENTRY_FILE, INTRINSICS_FILE, OBSERVE_DECORATOR_FILE, REGISTRY_MODULE, ...CHECKER_MODULES]) expect(FILES.has(f), f).toBe(true);
+    expect([...valueImportClosure(FILES, REGISTRY_MODULE).modules.keys()].filter((m) => m.startsWith('src/connectors/')).length).toBeGreaterThanOrEqual(8);
+    // The real entry module's first import is the side-effect import of the intrinsics module.
+    expect(moduleRefsOf(stripSource(FILES.get(ENTRY_FILE)!))[0]).toMatchObject({ spec: './core/intrinsics', form: 'side-effect', typeOnly: false });
+    // The intrinsics module is reached from the entry before anything else (the closure lists modules in import order).
+    expect([...valueImportClosure(FILES, ENTRY_FILE).modules.keys()].slice(0, 2)).toEqual([ENTRY_FILE, INTRINSICS_FILE]);
+  });
+
+  it('the entry rule flags the intrinsics import in second place (a scratch copy of the real entry module), another first statement, and a type-only import', () => {
+    const real = FILES.get(ENTRY_FILE)!;
+    const lines = real.split('\n');
+    const k = lines.findIndex((l) => l.startsWith("import './core/intrinsics';"));
+    const next = lines.findIndex((l, i) => i > k && l.startsWith('import '));
+    expect(k).toBeGreaterThanOrEqual(0);
+    expect(next).toBeGreaterThan(k);
+    const swapped = [...lines];
+    [swapped[k], swapped[next]] = [lines[next]!, lines[k]!];
+    expect(swapped.join('\n')).not.toBe(real);
+    expect(entryOrderProblems(swapped.join('\n'))).toEqual(['the first import of src/index.ts is ./app, not the intrinsics module']);
+    for (const [src, expected] of [
+      ["const early = 1;\nimport './core/intrinsics';", 'is not an import'], ["import { handleFetch } from './app';\nimport './core/intrinsics';", 'not the intrinsics module'],
+      ["import type { X } from './core/intrinsics';\nimport './app';", 'type-only'], ["export { x } from './app';\nimport './core/intrinsics';", 'is not an import'],
+      ["import './core/egress';\nimport './core/intrinsics';", 'not the intrinsics module'], ['', 'is not an import'],
+    ] as const) expect(entryOrderProblems(src).join(), src).toContain(expected);
+    for (const src of ["// a comment first\n/* and another */\nimport './core/intrinsics';\nimport './app';", "import { INTRINSICS } from './core/intrinsics';\nexport const x = INTRINSICS;", "import './core/intrinsics.ts';"]) {
+      expect(entryOrderProblems(src), src).toEqual([]);
+    }
+  });
+
+  it('the intrinsics rule flags every kind of import or re-export, and accepts comments and strings that look like one', () => {
+    for (const src of [
+      "import { x } from './a';", "import type { X } from './a';", "import './a';", "export * from './a';", "export { a } from './a';", "export type { A } from './a';",
+      "const m = await import('./a');", "const m = require('./a');", 'const m = await import(name);', "import{x}from'./a'",
+    ]) expect(intrinsicsImportProblems(src).length, src).toBe(1);
+    expect(intrinsicsImportProblems("// import { x } from './a';\nexport const s = \"import './a'\";\nexport const important = 1;")).toEqual([]);
+  });
+
+  it('the checker-order rule flags the registry first, a missing checker import, and an earlier import that reaches the registry', () => {
+    const real = FILES.get(OBSERVE_DECORATOR_FILE)!;
+    const regLine = "import { CONNECTOR_DECLS } from './registry';";
+    expect(real).toContain(regLine);
+    const firstImport = real.indexOf("import { HOST_PROBLEM_CODES");
+    expect(firstImport).toBeGreaterThan(0);
+    const registryFirst = real.slice(0, firstImport) + `${regLine}\n` + real.slice(firstImport).replace(`${regLine}\n`, '');
+    expect(checkerOrderProblems(new Map([...FILES, [OBSERVE_DECORATOR_FILE, registryFirst]]))).toEqual([
+      'src/gateway/checked-egress.ts imports src/gateway/routes.ts after src/gateway/registry.ts',
+      'src/gateway/checked-egress.ts imports src/gateway/hosts.ts after src/gateway/registry.ts',
+      expect.stringMatching(/^src\/gateway\/checked-egress\.ts:\d+ src\/gateway\/registry\.ts is imported before the checker and reaches src\/connectors\//),
+    ]);
+    const noHosts = real.replace(/import \{ HOST_PROBLEM_CODES, HOST_REFUSAL_RULES \} from '\.\/hosts';\n/, '');
+    expect(noHosts).not.toBe(real);
+    expect(checkerOrderProblems(new Map([...FILES, [OBSERVE_DECORATOR_FILE, noHosts]]))).toEqual(['src/gateway/checked-egress.ts does not value-import src/gateway/hosts.ts']);
+    const sneaky = real.slice(0, firstImport) + "import { x } from './sneaky';\n" + real.slice(firstImport);
+    expect(checkerOrderProblems(new Map([...FILES, [OBSERVE_DECORATOR_FILE, sneaky], ['src/gateway/sneaky.ts', "import { CONNECTOR_DECLS } from './registry';\nexport const x = CONNECTOR_DECLS;"]])))
+      .toEqual([expect.stringContaining('src/gateway/sneaky.ts is imported before the checker and reaches src/connectors/')]);
+    expect(checkerOrderProblems(new Map([...FILES, [OBSERVE_DECORATOR_FILE, real.replace(regLine, '')]]))).toEqual([expect.stringContaining('no longer value-imports src/gateway/registry.ts')]);
+    // A type-only import of the registry before the checker is erased and does not count.
+    expect(checkerOrderProblems(new Map([...FILES, [OBSERVE_DECORATOR_FILE, real.slice(0, firstImport) + "import type { X } from './registry';\n" + real.slice(firstImport)]]))).toEqual([]);
+  });
+});
+
+describe('reach: the handles, the inspectors and the category kit have only their pinned importers, and the live bundle is pinned', () => {
+  it('holds for every file in src/, and the pins are real', () => {
+    expect(runRule(FILES, (f, s) => scanReach(f, s))).toEqual([]);
+    expect(reachPinProblems()).toEqual([]);
+    expect(REACH_PINS).toEqual({
+      'src/gateway/handles': ['src/gateway/call-context.ts'], 'src/gateway/inspect': ['src/gateway/handles.ts'],
+      'src/gateway/category-kit': ['src/mcp/audit.ts', 'src/categories/mail/module.ts', 'src/categories/mail/present/icloud.ts'],
+    });
+  });
+
+  it('the live bundle (the value-import closure of the entry module) is exactly the pinned files: the handles only through the call context, the inspectors only through the handles, the category kit first through the audit builder, never the mail conformance cases', () => {
+    const live = valueImportClosure(FILES, ENTRY_FILE).modules;
+    expect(live.get('src/gateway/call-context.ts')).toBe('src/mail/service.ts');
+    expect(live.get('src/gateway/handles.ts')).toBe('src/gateway/call-context.ts');
+    expect(live.get('src/gateway/inspect.ts')).toBe('src/gateway/handles.ts');
+    expect(live.get('src/gateway/category-kit.ts')).toBe('src/mcp/audit.ts');
+    expect(live.has('src/categories/mail/conformance.ts')).toBe(false);
+    expect([...live.keys()].sort()).toEqual([
+      'src/app.ts', 'src/auth/authorize.ts', 'src/auth/browser-js.ts', 'src/auth/edge.ts', 'src/auth/front.ts', 'src/auth/ip.ts',
+      'src/auth/link-account.ts', 'src/auth/maintenance.ts', 'src/auth/owner.ts', 'src/auth/pages.ts', 'src/auth/passkey.ts', 'src/auth/provider.ts',
+      'src/auth/session.ts', 'src/auth/setup.ts', 'src/auth/token-guard.ts', 'src/calendar/caldav.ts', 'src/calendar/service.ts',
+      'src/categories/mail/dto.ts', 'src/categories/mail/hooks.ts', 'src/categories/mail/module.ts', 'src/categories/mail/ops/compose.ts',
+      'src/categories/mail/ops/folders.ts', 'src/categories/mail/ops/read.ts', 'src/categories/mail/ops/remove.ts', 'src/categories/mail/ops/search.ts',
+      'src/categories/mail/ops/update.ts', 'src/categories/mail/present/icloud.ts', 'src/config/binding-policy.ts', 'src/config/connectors.ts',
+      'src/config/load.ts', 'src/config/pyramid.config.ts', 'src/config/schema.ts', 'src/connectors/caldav/manifest.ts',
+      'src/connectors/carddav/manifest.ts', 'src/connectors/gmail-mail/manifest.ts', 'src/connectors/graph-mail/manifest.ts',
+      'src/connectors/icloud-calendar/manifest.ts', 'src/connectors/icloud-contacts/manifest.ts', 'src/connectors/icloud-mail/index.ts',
+      'src/connectors/icloud-mail/manifest.ts', 'src/connectors/imap/index.ts', 'src/connectors/imap/manifest.ts', 'src/contacts/card-index.ts',
+      'src/contacts/carddav.ts', 'src/contacts/service.ts', 'src/core/address.ts', 'src/core/config.ts', 'src/core/content.ts', 'src/core/context.ts',
+      'src/core/crypto.ts', 'src/core/egress.ts', 'src/core/errors.ts', 'src/core/etag.ts', 'src/core/gate.ts', 'src/core/http.ts',
+      'src/core/idempotency.ts', 'src/core/ids.ts', 'src/core/intrinsics.ts', 'src/core/limits.ts', 'src/core/log.ts', 'src/core/policy.ts',
+      'src/core/retry.ts', 'src/core/secrets.ts', 'src/core/state.ts', 'src/core/transport.ts', 'src/gateway/account-state.ts',
+      'src/gateway/accounts.ts', 'src/gateway/call-context.ts', 'src/gateway/category-kit.ts', 'src/gateway/checked-egress.ts',
+      'src/gateway/dto-common.ts', 'src/gateway/handles.ts', 'src/gateway/hosts.ts', 'src/gateway/ids.ts', 'src/gateway/inspect.ts',
+      'src/gateway/kit.ts', 'src/gateway/oauth/access.ts', 'src/gateway/oauth/providers.ts', 'src/gateway/oauth/seal.ts', 'src/gateway/registry.ts',
+      'src/gateway/routes.ts', 'src/gateway/send.ts', 'src/gateway/session-scope.ts', 'src/gateway/sessions/imap.ts', 'src/gateway/sessions/smtp.ts',
+      'src/index.ts', 'src/linked/gmail.ts', 'src/linked/graph.ts', 'src/mail/service.ts', 'src/mcp/audit.ts', 'src/mcp/compat.ts',
+      'src/mcp/handler.ts', 'src/mcp/render.ts', 'src/mcp/schemas.ts', 'src/mcp/server.ts', 'src/mcp/tools/account.ts', 'src/mcp/tools/calendar.ts',
+      'src/mcp/tools/contacts.ts', 'src/mcp/tools/mail.ts', 'src/protocols/dav/client.ts', 'src/protocols/dav/discovery.ts',
+      'src/protocols/dav/href.ts', 'src/protocols/dav/multistatus.ts', 'src/protocols/dav/xml.ts', 'src/protocols/ical/ical-map.ts',
+      'src/protocols/ical/recurrence.ts', 'src/protocols/ical/rrule-safety.ts', 'src/protocols/ical/vtimezone.ts', 'src/protocols/imap/client.ts',
+      'src/protocols/imap/commands.ts', 'src/protocols/imap/folders.ts', 'src/protocols/imap/local-id.ts', 'src/protocols/imap/parser.ts',
+      'src/protocols/imap/utf7.ts', 'src/protocols/mailrest/common.ts', 'src/protocols/mime/compose.ts', 'src/protocols/mime/headers.ts',
+      'src/protocols/mime/parse.ts', 'src/protocols/smtp/client.ts', 'src/protocols/vcard/vcard-map.ts', 'src/protocols/vcard/vcard.ts',
+      'src/services/registry.ts', 'src/state/bridge-state.ts', 'src/state/state-keys.ts',
+    ]);
+    expect(live.size).toBe(124);
+  });
+
+  it('flags a value import of a pinned module from any other file, in every form, and accepts type-only imports and listed importers', () => {
+    const files = new Map([...FILES]);
+    const hits = (file: string, src: string, pins?: Readonly<Record<string, readonly string[]>>): string[] => scanReach(file, src, pins, files).map((x) => x.rule);
+    for (const [file, src, mod] of [
+      ['src/mail/service.ts', "import { createConnectorHandles } from '../gateway/handles';", 'src/gateway/handles'],
+      ['src/services/registry.ts', "import { createConnectorHandles } from '../gateway/handles.ts';", 'src/gateway/handles'],
+      ['src/gateway/routes.ts', "import { INSPECTORS } from './inspect';", 'src/gateway/inspect'],
+      ['src/gateway/checked-egress.ts', "export { INSPECTORS } from './inspect';", 'src/gateway/inspect'],
+      ['src/gateway/inspect.ts', "import './handles';", 'src/gateway/handles'],
+      ['src/app.ts', "const h = await import('./gateway/handles');", 'src/gateway/handles'],
+      ['src/connectors/imap/index.ts', "import { untrusted } from '../../gateway/category-kit';", 'src/gateway/category-kit'],
+      ['src/mcp/server.ts', "import * as ck from '../gateway/category-kit';", 'src/gateway/category-kit'],
+      ['src/categories/mail/dto.ts', "import { defineCategory } from '../../gateway/category-kit';", 'src/gateway/category-kit'],
+    ] as const) expect(hits(file, src), `${file}: ${src}`).toEqual([`reach: value import of ${mod} outside its pinned importers`]);
+    for (const [file, src] of [
+      ['src/mail/service.ts', "import type { ConnectorHandlesDeps } from '../gateway/handles';"], ['src/gateway/handles.ts', "import { INSPECTORS } from './inspect';"],
+      ['src/mcp/audit.ts', "import { accountArg } from '../gateway/category-kit';"], ['src/mail/x.ts', "// import { x } from '../gateway/handles';\nconst s = \"import '../gateway/handles'\";"],
+      ['src/gateway/x.ts', "import { handlesLike } from './handles-like';"], ['test/unit/x.test.ts', "import { createConnectorHandles } from '../../src/gateway/handles';"],
+      ['src/categories/mail/module.ts', "import { defineCategory } from '../../gateway/category-kit';"],
+      ['src/categories/mail/present/icloud.ts', "import { untrusted } from '../../../gateway/category-kit';"],
+      ['src/gateway/call-context.ts', "import { createConnectorHandles } from './handles';"], ['src/gateway/session-scope.ts', "import type { ImapOpener } from './handles';"],
+    ] as const) expect(hits(file, src), `${file}: ${src}`).toEqual([]);
+    // An importer is added only through the pin: listed, the same import is accepted; unlisted, it is flagged.
+    expect(hits('src/gateway/session-scope.ts', "import { createConnectorHandles } from './handles';", { ...REACH_PINS, 'src/gateway/handles': ['src/gateway/session-scope.ts'] })).toEqual([]);
+    expect(hits('src/gateway/session-scope.ts', "import { createConnectorHandles } from './handles';")).toHaveLength(1);
+    expect(hits('src/gateway/call-context.ts', "import { createConnectorHandles } from './handles';", { ...REACH_PINS, 'src/gateway/handles': [] })).toHaveLength(1);
+  });
+
+  it('the pin validator reports a missing module, a missing importer and an importer that no longer imports', () => {
+    expect(reachPinProblems(FILES, { 'src/gateway/nope': [] })).toEqual(['src/gateway/nope: no such module']);
+    expect(reachPinProblems(FILES, { 'src/gateway/inspect': ['src/gateway/gone.ts'] })).toEqual(['src/gateway/inspect: pinned importer src/gateway/gone.ts does not exist']);
+    expect(reachPinProblems(FILES, { 'src/gateway/category-kit': ['src/mcp/server.ts'] })).toEqual(['src/gateway/category-kit: pinned importer src/mcp/server.ts no longer imports it (remove it from the pin)']);
   });
 });

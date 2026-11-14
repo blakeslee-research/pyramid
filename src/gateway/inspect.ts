@@ -24,6 +24,14 @@ import type {
 } from './contract';
 import { copyBytes, type ForcedValues, genuineByteLength } from './routes';
 import { BridgeError } from '../core/errors';
+// D4c-mail-1 (plan §2.9 item 3): the framework's decisions (the registry lookup, the spec checks, the body size, the
+// verdict shape) use the CAPTURED built-ins, so a connector that replaced a live global cannot change them. Left live,
+// deliberately: Array/String prototype methods on the core's own values (`map`, `trim`, `toLowerCase`, `includes`) and
+// iteration (intrinsics.ts "NOT COVERED"; a connector cannot name a prototype, rule C4).
+import {
+  freeze, hasOwn, isArray, keys, mapGet, mapHas, mapSet, newMap, newSet, newWeakMap, nullObject, ownDescriptor,
+  regExpTest, setAdd, setHas, weakMapGet, weakMapSet,
+} from '../core/intrinsics';
 
 /** Inspector ids: the route checker's dialect for `inspect` and `snapshot.parse`. */
 export const INSPECTOR_ID_RE = /^[a-z][a-z0-9-]{1,40}$/;
@@ -46,7 +54,7 @@ const FORMATS: ReadonlySet<string> = new Set(['ics', 'vcard', 'json', 'mime']);
 export interface InspectorRegistry {
   readonly ids: readonly string[];
 }
-const REGISTRIES = new WeakMap<InspectorRegistry, ReadonlyMap<string, InspectorSpec>>();
+const REGISTRIES = newWeakMap<InspectorRegistry, Map<string, InspectorSpec>>();
 
 /**
  * Builds a frozen registry from inspector specs. A malformed spec (bad id, unknown format, `needsOutbound` not a
@@ -55,23 +63,25 @@ const REGISTRIES = new WeakMap<InspectorRegistry, ReadonlyMap<string, InspectorS
  * `check` and `parse` are read once here, so a later change to a spec object changes nothing.
  */
 export function createInspectorRegistry(specs: readonly InspectorSpec[]): InspectorRegistry {
-  if (!Array.isArray(specs) || specs.length > MAX_INSPECTORS) throw new BridgeError('internal');
-  const map = new Map<string, InspectorSpec>();
+  if (!isArray(specs) || specs.length > MAX_INSPECTORS) throw new BridgeError('internal');
+  const map = newMap<string, InspectorSpec>();
+  const ids: string[] = [];
   for (const s of specs as readonly unknown[]) {
     if (s === null || typeof s !== 'object') throw new BridgeError('internal');
     const { id, format, needsOutbound, check, parse } = s as Record<string, unknown>;
-    if (typeof id !== 'string' || !INSPECTOR_ID_RE.test(id) || map.has(id)) throw new BridgeError('internal');
-    if (typeof format !== 'string' || !FORMATS.has(format) || typeof needsOutbound !== 'boolean') throw new BridgeError('internal');
+    if (typeof id !== 'string' || !regExpTest(INSPECTOR_ID_RE, id) || mapHas(map, id)) throw new BridgeError('internal');
+    if (typeof format !== 'string' || !setHas(FORMATS, format) || typeof needsOutbound !== 'boolean') throw new BridgeError('internal');
     if (typeof check !== 'function' || (parse !== undefined && typeof parse !== 'function')) throw new BridgeError('internal');
-    const spec: InspectorSpec = Object.freeze({
+    const spec: InspectorSpec = freeze({
       id, format: format as InspectorSpec['format'], needsOutbound,
       check: check as InspectorSpec['check'],
       ...(parse !== undefined ? { parse: parse as NonNullable<InspectorSpec['parse']> } : {}),
     });
-    map.set(id, spec);
+    mapSet(map, id, spec);
+    ids.push(id);
   }
-  const registry: InspectorRegistry = Object.freeze({ ids: Object.freeze([...map.keys()]) });
-  REGISTRIES.set(registry, map);
+  const registry: InspectorRegistry = freeze({ ids: freeze(ids) });
+  weakMapSet(REGISTRIES, registry, map);
   return registry;
 }
 
@@ -105,8 +115,8 @@ export interface CallStateView {
 export const NO_CALL_STATE: CallStateView = Object.freeze({
   outbound: (): OutboundDecision | null => null,
   snapshot: (): SnapshotState | null => null,
-  resolved: (): readonly string[] => Object.freeze([]),
-  composed: (): readonly string[] => Object.freeze([]),
+  resolved: (): readonly string[] => freeze([]),
+  composed: (): readonly string[] => freeze([]),
 });
 
 /**
@@ -115,8 +125,8 @@ export const NO_CALL_STATE: CallStateView = Object.freeze({
  * nothing, so the checker refuses a forced-query route with gate_missing.
  */
 export function forcedValuesFor(outbound: OutboundDecision | null): ForcedValues {
-  if (outbound === null || typeof outbound !== 'object' || outbound.kind !== 'attendee') return Object.freeze({});
-  return Object.freeze({ 'calendar.sendUpdates': outbound.mode === 'write' && outbound.notify === true ? 'all' : 'none' });
+  if (outbound === null || typeof outbound !== 'object' || outbound.kind !== 'attendee') return freeze({});
+  return freeze({ 'calendar.sendUpdates': outbound.mode === 'write' && outbound.notify === true ? 'all' : 'none' });
 }
 
 // =====================================================================================================================
@@ -155,26 +165,33 @@ export type InspectOutcome =
   | { readonly ok: true }
   | { readonly ok: false; readonly error: BridgeError; readonly rule: InspectRule };
 
-const refusedWith = (rule: InspectRule, error: BridgeError): InspectOutcome => Object.freeze({ ok: false, error, rule });
+const refusedWith = (rule: InspectRule, error: BridgeError): InspectOutcome => freeze({ ok: false, error, rule });
 const inspectorRefused = (rule: InspectRule): InspectOutcome =>
   refusedWith(rule, new BridgeError('internal', { reason: 'inspector_refused' }));
 
 /** A deep-frozen copy of a decoded query view. */
 function frozenQuery(q: Readonly<Record<string, readonly string[]>>): Readonly<Record<string, readonly string[]>> {
-  const out: Record<string, readonly string[]> = Object.create(null) as Record<string, readonly string[]>;
-  for (const k of Object.keys(q)) out[k] = Object.freeze([...(q[k] ?? [])]);
-  return Object.freeze(out);
+  const out = nullObject<Record<string, readonly string[]>>();
+  for (const k of keys(q)) out[k] = freeze([...(q[k] ?? [])]);
+  return freeze(out);
 }
 
-/** The verdict, if it is exactly one of the two contract shapes; else null. */
+/** An own DATA property's value; an accessor (never run) or an absent key → `absent`. */
+function ownValue(v: object, key: string, absent: unknown): unknown {
+  const d = ownDescriptor(v, key);
+  return d !== undefined && hasOwn(d, 'value') ? d.value as unknown : absent;
+}
+
+/** The verdict, if it is exactly one of the two contract shapes (own data properties only); else null. */
 function verdictOf(v: unknown): { ok: true } | { ok: false; reason: InspectorRefusal } | null {
-  if (v === null || typeof v !== 'object' || Array.isArray(v)) return null;
-  const keys = Object.keys(v);
-  const ok: unknown = (v as { ok?: unknown }).ok;
-  if (ok === true) return keys.length === 1 && keys[0] === 'ok' ? { ok: true } : null;
-  if (ok !== false || keys.length !== 2 || !keys.includes('reason')) return null;
-  const reason: unknown = (v as { reason?: unknown }).reason;
-  return typeof reason === 'string' && REFUSALS.has(reason) ? { ok: false, reason: reason as InspectorRefusal } : null;
+  if (v === null || typeof v !== 'object' || isArray(v)) return null;
+  const names = keys(v);
+  const NONE = verdictOf;   // a sentinel no verdict property can hold
+  const ok: unknown = ownValue(v, 'ok', NONE);
+  if (ok === true) return names.length === 1 && names[0] === 'ok' ? { ok: true } : null;
+  if (ok !== false || names.length !== 2 || !names.includes('reason')) return null;
+  const reason: unknown = ownValue(v, 'reason', NONE);
+  return typeof reason === 'string' && setHas(REFUSALS, reason) ? { ok: false, reason: reason as InspectorRefusal } : null;
 }
 
 /**
@@ -186,8 +203,8 @@ function verdictOf(v: unknown): { ok: true } | { ok: false; reason: InspectorRef
 export function runInspector(registry: InspectorRegistry, id: string, req: CheckedForInspection, inputs: InspectionInputs,
   now: () => number): InspectOutcome {
   try {
-    const map = REGISTRIES.get(registry);
-    const spec = map === undefined || typeof id !== 'string' ? undefined : map.get(id);
+    const map = registry !== null && typeof registry === 'object' ? weakMapGet(REGISTRIES, registry) : undefined;
+    const spec = map === undefined || typeof id !== 'string' ? undefined : mapGet(map, id);
     if (spec === undefined) return inspectorRefused('inspector_unknown');
     if (spec.needsOutbound && inputs.outbound === null) {
       return refusedWith('inspector_gate_missing', new BridgeError('internal', { reason: 'gate_missing' }));
@@ -202,16 +219,21 @@ export function runInspector(registry: InspectorRegistry, id: string, req: Check
       body = copyBytes(req.body);
       if (body === null) return inspectorRefused('inspector_body_malformed');
     }
-    const inspected: InspectedRequest = Object.freeze({
+    const inspected: InspectedRequest = freeze({
       route: req.route, method: req.method, path: req.pathname, query: frozenQuery(req.query), body,
     });
     // Fresh sets per run: a Set cannot be frozen, so nothing an inspector does to one outlives this run.
-    const cx: InspectionContext = Object.freeze({
+    const setOf = (xs: readonly string[]): Set<string> => {
+      const out = newSet<string>();
+      for (const x of xs) setAdd(out, x);
+      return out;
+    };
+    const cx: InspectionContext = freeze({
       outbound: inputs.outbound,
-      self: new Set(inputs.self.map((a) => a.trim().toLowerCase())),
+      self: setOf(inputs.self.map((a) => a.trim().toLowerCase())),
       snapshot: inputs.snapshot,
-      resolved: new Set(inputs.resolved),
-      composed: new Set(inputs.composed),
+      resolved: setOf(inputs.resolved),
+      composed: setOf(inputs.composed),
     });
     const started = now();
     let raw: unknown;
@@ -224,7 +246,7 @@ export function runInspector(registry: InspectorRegistry, id: string, req: Check
     if (!(elapsed >= 0 && elapsed <= INSPECTOR_BUDGET_MS)) return inspectorRefused('inspector_slow');
     const v = verdictOf(raw);
     if (v === null) return inspectorRefused('inspector_verdict');
-    if (v.ok) return Object.freeze({ ok: true });
+    if (v.ok) return freeze({ ok: true as const });
     if (v.reason === 'participant_mismatch') {
       return refusedWith('participant_mismatch', new BridgeError('gate_refused', { reason: 'participant_mismatch' }));
     }

@@ -321,3 +321,132 @@ describe('amendment A6: the route conditional field', () => {
     expect(CONTRACT_SRC).toMatch(/export type RouteConditional = 'create' \| 'match';/);
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// D4c-mail-1 "realm" (plan §1.4, §2.2, §2.4): the category module, the call context, the full manifest, conformance and
+// the capability vocabulary, as types. Restated shapes are tied here to their core definitions (the contract imports
+// nothing, so the tie is a test).
+
+type MutualExtends<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+
+export type RealmTies = [
+  // The folder helpers on the read session are exactly the session module's (same parameters, same results).
+  Expect<Equal<contract.ImapFolderRole, import('../../../src/core/config').MailboxRole>>,
+  Expect<MutualExtends<contract.ImapFolderView, import('../../../src/gateway/sessions/imap').FolderView>>,
+  Expect<MutualExtends<ImapReadSession['folders'], import('../../../src/gateway/sessions/imap').ImapSession['folders']>>,
+  Expect<MutualExtends<ImapReadSession['resolveFolder'], import('../../../src/gateway/sessions/imap').ImapSession['resolveFolder']>>,
+  Expect<MutualExtends<ImapReadSession['roleFolder'], import('../../../src/gateway/sessions/imap').ImapSession['roleFolder']>>,
+  Expect<MutualExtends<ImapReadSession['forgetFolders'], import('../../../src/gateway/sessions/imap').ImapSession['forgetFolders']>>,
+  // ...and they are read-session members, so a write session has them too and still adds exactly the four writes.
+  Expect<Extends<'folders' | 'resolveFolder' | 'roleFolder' | 'forgetFolders', keyof ImapReadSession>>,
+  // The policy, quota actions and compose shapes restated from core.
+  Expect<MutualExtends<contract.CallPolicy, import('../../../src/core/policy').EffectivePolicy>>,
+  Expect<Equal<contract.QuotaActionName, import('../../../src/config/schema').QuotaAction>>,
+  Expect<Equal<contract.QuotaActionName, import('../../../src/state/state-keys').StateQuotaAction>>,
+  Expect<MutualExtends<contract.ComposeOriginal, import('../../../src/protocols/mime/compose').OriginalMessage>>,
+  Expect<MutualExtends<contract.ComposeRequest, Omit<import('../../../src/protocols/mime/compose').ComposeInput, 'mode' | 'from' | 'now' | 'uuid'>>>,
+  Expect<Extends<import('../../../src/protocols/mime/compose').ComposeResult, Pick<contract.ComposedMessage, 'bytes' | 'messageIdHeader' | 'envelopeRecipients'>>>,
+  // Every zod schema is a DTO schema of its output type.
+  Expect<Extends<z.ZodObject<{ a: z.ZodString }>, contract.DtoSchema<{ a: string }>>>,
+  Expect<Extends<z.ZodArray<z.ZodNumber>, contract.DtoSchema<readonly number[]>>>,
+  // The capability vocabulary per category; the decls' base capabilities are in it.
+  Expect<Equal<contract.CapabilityFor<'mail'>, contract.MailCapability>>,
+  Expect<Equal<contract.CapabilityFor<'contacts'>, contract.ContactsCapability>>,
+  Expect<Extends<'cal.recurrence.subset:rfc5545-basic', contract.CapabilityFor<'calendar'>>>,
+  Expect<Extends<(typeof import('../../../src/gateway/registry').CONNECTOR_DECLS)['gmail-mail']['baseCapabilities'][number], contract.MailCapability>>,
+  Expect<Extends<(typeof import('../../../src/gateway/registry').CONNECTOR_DECLS)['caldav']['baseCapabilities'][number], contract.CalendarCapability>>,
+  Expect<Extends<(typeof import('../../../src/gateway/registry').CONNECTOR_DECLS)['carddav']['baseCapabilities'][number], contract.ContactsCapability>>,
+  // A wide declaration still reports no problem; a literal one with a foreign capability does.
+  Expect<Equal<ConnectorDeclProblems<ConnectorManifestDecl>, never>>,
+  Expect<Equal<ConnectorDeclProblems<{ category: 'contacts'; baseCapabilities: readonly ['contacts.labels.free', 'mail.draft'] }>, 'category contacts: unknown base capability mail.draft'>>,
+  Expect<Equal<ConnectorDeclProblems<{ category: 'mail'; baseCapabilities: readonly string[] }>, never>>,
+  Expect<Equal<ConnectorDeclProblems<{ category: CategoryName; baseCapabilities: readonly ['x'] }>, never>>,
+  // gate_mismatch is a closed internal reason (plan §2.4).
+  Expect<Extends<'gate_mismatch', contract.InternalReason>>,
+  // The method table: one row per method, optional rows flagged true exactly for optional methods.
+  Expect<Equal<keyof contract.ConnectorMethodTable<{ a(): Promise<number>; b?(): Promise<string> }, 'x'>, 'a' | 'b'>>,
+  Expect<Equal<contract.ConnectorMethodTable<{ a(): Promise<number>; b?(): Promise<string> }, 'x'>['b']['optional'], true>>,
+  Expect<Equal<contract.ConnectorMethodTable<{ a(): Promise<number>; b?(): Promise<string> }, 'x'>['a']['optional'], false>>,
+  Expect<Equal<contract.ConnectorMethodResult<(() => Promise<number>) | undefined>, number>>,
+  // The module helpers.
+  Expect<Equal<contract.ConnectorOfModule<contract.CategoryModule<'mail', { x(): Promise<1> }, contract.MailCapability>>, { x(): Promise<1> }>>,
+  Expect<Equal<contract.CapabilityOfModule<contract.CategoryModule<'mail', { x(): Promise<1> }, contract.MailCapability>>, contract.MailCapability>>,
+  // A manifest built with the kit is a ConnectorManifest and an AnyConnectorManifest.
+  Expect<Extends<contract.ConnectorManifest<'mail', { x(): Promise<1> }>, contract.AnyConnectorManifest>>,
+  Expect<Equal<contract.ConnectorManifest<'mail'>['decl']['category'], 'mail'>>,
+  Expect<Equal<Awaited<ReturnType<contract.ConnectorManifest<'contacts'>['capabilities']>>, readonly contract.ContactsCapability[]>>,
+  // The call context: single-key quota, the send variant, compose, release, live capabilities.
+  Expect<Equal<Parameters<contract.CallContext<'c'>['quota']>, [action: contract.QuotaActionName, n: number, detail?: contract.QuotaRefusalDetail]>>,
+  Expect<Equal<ReturnType<contract.CallContext<'c'>['quotaAllows']>, Promise<boolean>>>,
+  Expect<Equal<ReturnType<contract.CallContext<'c'>['compose']>, contract.ComposedMessage>>,
+  Expect<Equal<ReturnType<contract.CallContext<'c'>['liveCapabilities']>, Promise<ReadonlySet<'c'>>>>,
+  Expect<Equal<Parameters<contract.CallContext<'c'>['releaseOnce']>, [purpose: 'sent-append', key: string]>>,
+  Expect<Equal<contract.OutboundKind, 'email' | 'attendee'>>,
+];
+
+/** A call context and a conformance target are constructible as frozen closures over plain data. Never called. */
+export function realmShapes(policy: contract.CallPolicy, log: contract.ToolLog): [contract.CallContext<contract.MailCapability>, contract.ConformanceSuite<{ x(): Promise<1> }>] {
+  const ctx: contract.CallContext<contract.MailCapability> = Object.freeze({
+    tool: 'mail_update',
+    account: Object.freeze({ id: 'icloud', label: 'iCloud', tags: Object.freeze([]), address: null, selfAddresses: Object.freeze([]), timeZone: 'UTC' }),
+    caps: new Set<contract.MailCapability>(['mail.update.move']),
+    policy,
+    ids: Object.freeze({ encode: (kind: string, local: LocalId): string => `${kind}.${local}` }),
+    deadlineAt: 0,
+    signal: new AbortController().signal,
+    budget: Object.freeze({ expansionIterations: { take: (): boolean => false, remaining: 0 } }),
+    log,
+    idempotencyKey: null,
+    clientId: (): string => 'x',
+    quota: async (): Promise<void> => undefined,
+    quotaAllows: async (): Promise<boolean> => true,
+    outbound: (): void => undefined,
+    compose: (mode: 'send' | 'draft', r: contract.ComposeRequest): contract.ComposedMessage =>
+      ({ mode, bytes: new Uint8Array(0), messageIdHeader: '<a@b>', from: 'a@b', envelopeRecipients: r.to }),
+    snapshotOf: (): null => null,
+    backup: async (): Promise<number> => 0,
+    send: async (): Promise<contract.SendOutcome> => ({ confirmed: true }),
+    claimOnce: async (): Promise<boolean> => true,
+    releaseOnce: async (): Promise<void> => undefined,
+    liveCapabilities: async (): Promise<ReadonlySet<contract.MailCapability>> => new Set(),
+  });
+  const suite: contract.ConformanceSuite<{ x(): Promise<1> }> = {
+    category: 'mail',
+    fixtures: { containers: [] },
+    cases: (t) => [{ name: 'create makes no request', run: async () => { const h = t.handles(); t.connector(h); if (h.calls.length !== 0) throw new Error('request'); } }],
+  };
+  return [ctx, suite];
+}
+
+/** Every line under an `@ts-expect-error` must fail to typecheck; this function is never called. */
+export function refusedRealmTypes(ctx: contract.CallContext<contract.MailCapability>): void {
+  // @ts-expect-error a quota action the state layer does not know
+  void ctx.quota('mail-moves', 1);
+  // @ts-expect-error claims exist only for the Sent copy
+  void ctx.claimOnce('anything', 'k');
+  // @ts-expect-error a capability outside the mail vocabulary in a mail declaration
+  defineConnectorDecl({ ...CAL, category: 'mail', baseCapabilities: ['cal.respond'], auth: BASIC, egress: {} });
+  // @ts-expect-error a mail capability in a calendar declaration
+  defineConnectorDecl({ ...CAL, baseCapabilities: ['mail.draft'], auth: BASIC, egress: {} });
+  // @ts-expect-error the read session's role helper takes only the six roles
+  const role: Parameters<ImapReadSession['roleFolder']>[0] = 'outbox';
+  void role;
+}
+
+describe('D4c-mail-1: the realm types', () => {
+  it('the contract still exports no runtime value and imports nothing, and names every new type', () => {
+    expect(Object.keys(contract)).toEqual([]);
+    expect(importsOf(stripSource(CONTRACT_SRC).noComments)).toEqual([]);
+    const exported = new Set([...stripSource(CONTRACT_SRC).code.matchAll(/\bexport\s+(?:type|interface)\s+([A-Za-z]+)/g)].map((m) => m[1]));
+    for (const name of ['ImapFolderRole', 'ImapFolderView', 'MailCapability', 'CalendarCapability', 'ContactsCapability', 'CapabilityFor', 'DtoSchema',
+      'QuotaActionName', 'ConnectorMethodResult', 'ConnectorMethodSpec', 'ConnectorMethodTable', 'Checked', 'ContainerSpec', 'IdKindSpec',
+      'QuotaActionSpec', 'OutboundKind', 'BackupStrategy', 'CategoryHooks', 'CategoryModule', 'ConnectorOfModule', 'CapabilityOfModule',
+      'AccountSummary', 'CallPolicyCap', 'CallPolicy', 'QuotaCharge', 'QuotaOutcome', 'QuotaRefusalDetail', 'ComposeOriginal', 'ComposeRequest',
+      'ComposedMessage', 'SendRequest', 'SendOutcome', 'IdEncoder', 'ToolLog', 'CallContext', 'ConnectorImpl', 'ConnectorManifest',
+      'AnyConnectorManifest', 'ConformanceCase', 'RecordedCall', 'ConformanceHandleOptions', 'ConformanceTarget', 'ConformanceSuite']) {
+      expect(exported.has(name), name).toBe(true);
+    }
+    expect(typeof realmShapes).toBe('function');
+    expect(typeof refusedRealmTypes).toBe('function');
+  });
+});

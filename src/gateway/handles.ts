@@ -39,12 +39,20 @@
 // string and a lossy decode would send other bytes than were checked and inspected).
 import type {
   AccountDescriptor, AccountId, CacheHandle, ConnectorHandles, ConnectorLog, ConnectorLogCode, ConnectorManifestDecl,
-  Counter, EndpointAuth, HttpMethod, HttpRequest, HttpResponse, ImapHandle, ImapReadSession, ImapSessionKind,
-  ImapWriteSession, InternalReason, Json,
+  Counter, EndpointAuth, HttpMethod, HttpRequest, HttpResponse, ImapAppendFlag, ImapFolderRole, ImapHandle, ImapReadSession,
+  ImapSearchCriteria, ImapSessionKind, ImapStoreFlag, ImapWriteSession, InternalReason, Json,
 } from './contract';
 import type { DavHttpRequest, DavHttpResponse, DavService, LinkedHttpResponse } from '../core/egress';
 import type { Logger } from '../core/log';
 import { BridgeError } from '../core/errors';
+import {
+  defineProperties, defineProperty, freeze, genuineByteLength as byteLengthOf, hasOwn, hasOwnProperty, isArray,
+  isFiniteNumber, isInteger, keys, mapGet, mapHas, mapSet, max, min, newBytes, newMap, newSet,
+  nullObject, objectPrototype, ownDescriptor, ownDescriptors, ownNames, ownSymbols, parseUrl, protoOf, realmIntact,
+  regExpTest, setAdd, setHas, utf8ByteLength, utf8Decode, utf8Encode,
+} from '../core/intrinsics';
+import { MAX_SET_UIDS, UID_MAX } from '../protocols/imap/commands';
+import { MAILBOX_ROLES } from '../protocols/imap/folders';
 import { isStateMethodMissing } from './account-state';
 import { type CallStateView, forcedValuesFor, INSPECTORS, type InspectorRegistry, NO_CALL_STATE, runInspector } from './inspect';
 import { type BoundChecker, checkHost, checkRequest, copyBytes, type RouteMatch } from './routes';
@@ -58,7 +66,7 @@ export const DAV_HEADER_SPELLING: readonly (readonly [string, string])[] = Objec
   Object.freeze(['if-match', 'If-Match'] as const), Object.freeze(['if-none-match', 'If-None-Match'] as const),
   Object.freeze(['prefer', 'Prefer'] as const),
 ]);
-const DAV_SPELLING: ReadonlyMap<string, string> = new Map(DAV_HEADER_SPELLING.map(([l, s]) => [l, s]));
+const DAV_SPELLING: Map<string, string> = new Map(DAV_HEADER_SPELLING.map(([l, s]) => [l, s]));
 /** The methods the DAV egress carries. */
 const DAV_METHODS: ReadonlySet<string> = new Set<HttpMethod>(['PROPFIND', 'REPORT', 'GET', 'PUT', 'DELETE']);
 /** Response headers a connector never sees. */
@@ -82,7 +90,7 @@ const LEGACY_ACCOUNT = 'icloud';
 /** Every bare legacy key (the values above). */
 const LEGACY_KEY_SET: ReadonlySet<string> = new Set(Object.values(LEGACY_CACHE_KEYS).flat());
 /** An own key of LEGACY_CACHE_KEYS (`constructor` or `__proto__` as a connector id is not one). */
-const hasLegacyKeys = (id: string): boolean => Object.prototype.hasOwnProperty.call(LEGACY_CACHE_KEYS, id);
+const hasLegacyKeys = (id: string): boolean => hasOwnProperty(LEGACY_CACHE_KEYS, id);
 
 /** C§4 log codes; anything else is dropped. */
 export const CONNECTOR_LOG_CODES: readonly ConnectorLogCode[] = Object.freeze(['page', 'retry', 'fallback', 'skip_malformed', 'probe', 'mapping_gap']);
@@ -188,40 +196,124 @@ const closedError = (): BridgeError => internal('session_closed');
 const refuseBytes = (): never => { throw new BridgeError('internal'); };
 const deadlineError = (): BridgeError => new BridgeError('upstream_unavailable', { reason: 'deadline' });
 
-const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
+// D4c-mail-1 (plan §2.9 item 3): every security decision below that uses a built-in uses the CAPTURED one from
+// src/core/intrinsics.ts (descriptor reads, prototype checks, integer and finiteness tests, UTF-8 encoding and decoding,
+// set and map lookups, freezing), so a connector that replaced the live global could not change the answer. Left on live
+// built-ins, deliberately: String/Array prototype methods on the core's own values (`some`, `includes`, `toLowerCase`,
+// iteration) and the URL accessors of a URL the captured constructor built (a connector cannot name a prototype, rule
+// C4; intrinsics.ts "NOT COVERED"); `new AbortController`, `setTimeout` and `Promise` (lifetime plumbing, no decision).
+const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !isArray(v);
 
 /** A deep-frozen copy of plain data (settings): null, booleans, finite numbers, strings, arrays, plain objects. */
 function frozenCopy(v: unknown, depth = 0): unknown {
   if (depth > 32) throw new BridgeError('internal');
   if (v === null || typeof v === 'boolean' || typeof v === 'string') return v;
   if (typeof v === 'number') {
-    if (!Number.isFinite(v)) throw new BridgeError('internal');
+    if (!isFiniteNumber(v)) throw new BridgeError('internal');
     return v;
   }
   if (v === undefined) return undefined;
-  if (Array.isArray(v)) return Object.freeze(v.map((x) => frozenCopy(x, depth + 1)));
+  if (isArray(v)) return freeze(v.map((x) => frozenCopy(x, depth + 1)));
   if (typeof v === 'object') {
-    const proto = Object.getPrototypeOf(v) as unknown;
-    if (proto !== Object.prototype && proto !== null) throw new BridgeError('internal');
+    const proto = protoOf(v) as unknown;
+    if (proto !== objectPrototype && proto !== null) throw new BridgeError('internal');
     const out: Record<string, unknown> = {};
-    for (const k of Object.keys(v)) {
+    for (const k of keys(v)) {
       const x = frozenCopy((v as Record<string, unknown>)[k], depth + 1);
-      if (x !== undefined) Object.defineProperty(out, k, { value: x, enumerable: true });
+      if (x !== undefined) defineProperty(out, k, { value: x, enumerable: true });
     }
-    return Object.freeze(out);
+    return freeze(out);
   }
   throw new BridgeError('internal');
 }
 
 /** Defines an enumerable getter whose function is itself frozen (Object.freeze does not freeze accessor functions). */
 function withGetter<T extends object, K extends string, V>(o: T, name: K, get: () => V): T & { readonly [k in K]: V } {
-  Object.defineProperty(o, name, { get: Object.freeze(get), enumerable: true, configurable: false });
+  defineProperty(o, name, { get: freeze(get), enumerable: true, configurable: false });
   return o as T & { readonly [k in K]: V };
 }
 
 function utf8Bytes(s: string): number {
-  return new TextEncoder().encode(s).byteLength;
+  return utf8ByteLength(s);
 }
+
+/** A connector-supplied value read ONCE as an own DATA property (an accessor is refused unrun; absent → undefined). */
+function ownData(o: object, key: string): unknown {
+  const d = ownDescriptor(o, key);
+  if (d === undefined) return undefined;
+  if (!hasOwn(d, 'value')) throw new BridgeError('internal');
+  return d.value as unknown;
+}
+
+// ---- IMAP argument copies (D4c-mail-1, plan §2.2 "Argument copies", O9) ----
+// Every argument a connector passes to an IMAP facade method is read once, through own data properties with the captured
+// descriptor read, validated to the TYPE the session expects, and handed to the session as a fresh frozen copy, so a
+// getter is never run and a mutation after the call started changes nothing the session sees. Range and syntax checks
+// that the session itself makes (term length, date format, uid range of `uidBelow`, an empty flag list) stay with the
+// session, so a well-typed argument meets exactly today's checks and errors. A refusal here is internal (no reason),
+// thrown before the session is called.
+
+const refuseArg = (): never => { throw new BridgeError('internal'); };
+/** Most flags one call may list (each must be one of the closed set; the session de-duplicates). */
+const MAX_FLAG_ARGS = 16;
+const STORE_FLAG_SET: Set<string> = new Set(['\\Seen', '\\Flagged']);
+const APPEND_FLAG_SET: Set<string> = new Set(['\\Seen', '\\Draft']);
+const ROLE_SET: Set<string> = new Set(MAILBOX_ROLES);
+/** Search criteria keys and the type of each (today's SearchCriteria). */
+type ArgKind = 'string' | 'boolean' | 'integer';
+type ArgKinds = Map<string, ArgKind>;
+const SEARCH_KEYS: ArgKinds = new Map<string, ArgKind>([
+  ['since', 'string'], ['before', 'string'], ['from', 'string'], ['to', 'string'], ['subject', 'string'], ['text', 'string'],
+  ['unseen', 'boolean'], ['flagged', 'boolean'], ['uidBelow', 'integer'],
+]);
+
+const argString = (v: unknown): string => (typeof v === 'string' ? v : refuseArg());
+const argNumber = (v: unknown): number => (typeof v === 'number' ? v : refuseArg());
+
+/** A dense array of at most `maxLen` own data elements, each accepted by `ok`, as a fresh frozen array. */
+function argArray<T>(v: unknown, maxLen: number, ok: (x: unknown) => x is T): readonly T[] {
+  if (typeof v !== 'object' || v === null || !isArray(v)) return refuseArg();
+  const n = ownData(v, 'length');
+  if (typeof n !== 'number' || !isInteger(n) || n < 0 || n > maxLen) return refuseArg();
+  const out: T[] = [];
+  for (let i = 0; i < n; i++) {
+    const x = ownData(v, `${i}`);
+    if (!ok(x)) return refuseArg();
+    defineProperty(out, i, { value: x, enumerable: true, writable: true, configurable: true });
+  }
+  return freeze(out);
+}
+const isUidArg = (x: unknown): x is number => typeof x === 'number' && isInteger(x) && x >= 1 && x <= UID_MAX;
+const argUids = (v: unknown): readonly number[] => argArray(v, MAX_SET_UIDS, isUidArg);
+const argFlags = <F extends string>(v: unknown, set: Set<string>): readonly F[] =>
+  argArray(v, MAX_FLAG_ARGS, (x): x is F => typeof x === 'string' && setHas(set, x));
+
+/**
+ * A plain options object (Object.prototype or null prototype, no symbol keys), its keys among `allowed`, each read once;
+ * `undefined` stays `undefined` (as today, the session then applies its default). A key whose value is undefined is
+ * dropped. The copy is a frozen null-prototype object.
+ */
+function argRecord<T extends object>(v: unknown, allowed: ArgKinds): T | undefined {
+  if (v === undefined) return undefined;
+  if (typeof v !== 'object' || v === null || isArray(v)) return refuseArg();
+  const proto = protoOf(v) as unknown;
+  if ((proto !== objectPrototype && proto !== null) || ownSymbols(v).length > 0) return refuseArg();
+  const out = nullObject();
+  for (const name of ownNames(v)) {
+    const x = ownData(v, name);
+    if (x === undefined) continue;
+    const kind = mapGet(allowed, name);
+    if (kind === undefined) return refuseArg();
+    if (kind === 'integer' ? typeof x !== 'number' || !isInteger(x) : typeof x !== kind) return refuseArg();
+    out[name] = x;
+  }
+  return freeze(out) as T;
+}
+const EXPECT_UID_VALIDITY: ArgKinds = new Map<string, ArgKind>([['expectUidValidity', 'integer']]);
+const SNIPPET_BYTES: ArgKinds = new Map<string, ArgKind>([['snippetBytes', 'integer']]);
+const PARTIAL_BYTES: ArgKinds = new Map<string, ArgKind>([['partialBytes', 'integer']]);
+const FRESH: ArgKinds = new Map<string, ArgKind>([['fresh', 'boolean']]);
+const argCriteria = (v: unknown): ImapSearchCriteria => (v === undefined ? refuseArg() : argRecord<ImapSearchCriteria>(v, SEARCH_KEYS) ?? refuseArg());
 
 /**
  * The request's own DATA properties read ONCE each into a private record. An accessor property is never run: it makes
@@ -232,12 +324,9 @@ function utf8Bytes(s: string): number {
  */
 function readOnce(req: unknown): Record<string, unknown> | null {
   if (!isObj(req)) return null;
-  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  const out = nullObject();
   for (const k of ['route', 'method', 'path', 'host', 'headers', 'body']) {
-    const d = Object.getOwnPropertyDescriptor(req, k);
-    if (d === undefined) continue;
-    if (!('value' in d)) throw new BridgeError('internal');
-    const v: unknown = d.value;
+    const v = ownData(req, k);
     if (v !== undefined) out[k] = v;
   }
   return out;
@@ -245,12 +334,45 @@ function readOnce(req: unknown): Record<string, unknown> | null {
 
 /** Response headers: lowercase, credentials and cookies removed, a null-prototype frozen record. */
 function responseHeaders(h: Headers): Readonly<Record<string, string>> {
-  const out: Record<string, string> = Object.create(null) as Record<string, string>;
+  const out = nullObject<Record<string, string>>();
   h.forEach((value, name) => {
     const lower = name.toLowerCase();
-    if (!HIDDEN_RESPONSE_HEADERS.has(lower)) out[lower] = value;
+    if (!setHas(HIDDEN_RESPONSE_HEADERS, lower)) out[lower] = value;
   });
-  return Object.freeze(out);
+  return freeze(out);
+}
+
+// =====================================================================================================================
+// The realm tamper observation (D4c-mail-1, plan §2.9 item 4, as amended by the owner's decision of 2026-11-13: OBSERVE
+// FIRST). The factory checks the realm at entry; a replaced captured built-in is LOGGED as one closed-code line and the
+// handles are then built exactly as on a clean realm: nothing is refused, nothing thrown, no request changes. A later
+// deploy makes it refuse, after clean logs.
+//
+// Volume: once per isolate. The check runs at every factory entry until it first finds the realm not intact, logs that
+// one line, and is never run again in this isolate (a tampered realm stays tampered, so repeating the line per connector
+// instance would only add volume). So the first occurrence is always logged, and the factory writes at most ONE
+// `realm_tampered` line per isolate. While the realm is intact the cost is one realmIntact() per instance (a few dozen
+// descriptor reads with captured functions, no allocation).
+
+/** True once this isolate's factory logged a tampered realm (never reset: once per isolate). */
+let realmTamperLogged = false;
+
+/** Never throws (a throwing logger or check is swallowed). The line carries closed fields only: the correlation id, the
+ *  connector id, `reason: 'realm_tampered'` and the NUMBER of changed entries (never their names or any value). */
+function observeRealm(log: Logger, cid: unknown, decl: unknown): void {
+  if (realmTamperLogged) return;
+  try {
+    const r = realmIntact();
+    if (r.intact) return;
+    realmTamperLogged = true;
+    const id = isObj(decl) && typeof decl.id === 'string' ? decl.id : undefined;
+    log.error('internal_error', {
+      ...(typeof cid === 'string' ? { cid } : {}), ...(id !== undefined ? { connector: id } : {}),
+      reason: 'realm_tampered', count: r.changed.length,
+    });
+  } catch {
+    // Observation only: never fails the factory.
+  }
 }
 
 // =====================================================================================================================
@@ -263,30 +385,36 @@ function responseHeaders(h: Headers): Readonly<Record<string, string>> {
  */
 export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): ConnectorInstance<S> {
   const { decl, checker, transports, cache, log, correlationId: cid } = input;
+  observeRealm(log, cid, decl);
   const nowFn = input.now;
   const call = input.call ?? NO_CALL_STATE;
   const inspectors = input.inspectors ?? INSPECTORS;
   if (!isObj(decl) || typeof decl.id !== 'string' || !isObj(checker) || checker.id !== decl.id) throw new BridgeError('internal');
-  if (typeof nowFn !== 'function' || typeof input.deadlineAt !== 'number' || !Number.isFinite(input.deadlineAt)) throw new BridgeError('internal');
+  if (typeof nowFn !== 'function' || typeof input.deadlineAt !== 'number' || !isFiniteNumber(input.deadlineAt)) throw new BridgeError('internal');
   if (input.callKind !== 'read' && input.callKind !== 'write') throw new BridgeError('internal');
   const connectorId = decl.id;
   const a = input.account;
-  if (!isObj(a) || typeof a.id !== 'string' || !ACCOUNT_RE.test(a.id)) throw new BridgeError('internal');
+  if (!isObj(a) || typeof a.id !== 'string' || !regExpTest(ACCOUNT_RE, a.id)) throw new BridgeError('internal');
   const accountId = a.id;
   const writable = input.writable === true;
   const writeCall = input.callKind === 'write';
   const requestMs = decl.limits.requestMs;
   const concurrency = decl.limits.concurrency;
-  if (!Number.isInteger(requestMs) || requestMs <= 0 || !Number.isInteger(concurrency) || concurrency < 1) throw new BridgeError('internal');
+  if (!isInteger(requestMs) || requestMs <= 0 || !isInteger(concurrency) || concurrency < 1) throw new BridgeError('internal');
 
   // Route → endpoint, and each endpoint's secret headers, from the declaration.
-  const routeEndpoint = new Map<string, string>();
-  const secretHeaders = new Map<string, ReadonlySet<string>>();
+  const routeEndpoint = newMap<string, string>();
+  const secretHeaders = newMap<string, Set<string>>();
+  const declaredRoutes = newSet<string>();
   for (const ep of decl.egress.http ?? []) {
-    secretHeaders.set(ep.name, new Set(ep.secretHeaders ?? []));
-    for (const r of ep.routes) routeEndpoint.set(r.name, ep.name);
+    const secrets = newSet<string>();
+    for (const name of ep.secretHeaders ?? []) setAdd(secrets, name);
+    mapSet(secretHeaders, ep.name, secrets);
+    for (const r of ep.routes) {
+      mapSet(routeEndpoint, r.name, ep.name);
+      setAdd(declaredRoutes, r.name);
+    }
   }
-  const declaredRoutes: ReadonlySet<string> = new Set(routeEndpoint.keys());
 
   // The instance's lifetime and the connector's own signal (derived, so a connector cannot alter the call's signal).
   let ended = false;
@@ -299,19 +427,21 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
   // Refusal lines are bounded per instance (review finding B-F5), alongside the connector's own MAX_LOG_EVENTS: at most
   // one line per (declared route or none, rule), at most MAX_REFUSAL_LINES in all, then one closed `refusals_capped`
   // line and silence. The refusal itself (the thrown error) is never affected.
-  const refusalSeen = new Set<string>();
+  const refusalSeen = newSet<string>();
+  let refusalLines = 0;
   let refusalCapped = false;
   function logRefusal(route: string | null, code: string, rule: string): void {
     if (refusalCapped) return;
-    const named = route !== null && declaredRoutes.has(route) ? route : null;
+    const named = route !== null && setHas(declaredRoutes, route) ? route : null;
     const key = `${named ?? ''}|${rule}`;
-    if (refusalSeen.has(key)) return;
-    if (refusalSeen.size >= MAX_REFUSAL_LINES) {
+    if (setHas(refusalSeen, key)) return;
+    if (refusalLines >= MAX_REFUSAL_LINES) {
       refusalCapped = true;
       log.warn('upstream', { cid, code: 'log_capped', reason: 'refusals_capped' });
       return;
     }
-    refusalSeen.add(key);
+    setAdd(refusalSeen, key);
+    refusalLines++;
     log.warn('upstream', { cid, ...(named !== null ? { route: named } : {}), code, reason: rule });
   }
   function refuse(route: string | null, error: BridgeError, rule: string): never {
@@ -336,7 +466,7 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
         const i = waiters.indexOf(w);
         if (i >= 0) waiters.splice(i, 1);
         reject(deadlineError());
-      }, Math.max(0, input.deadlineAt - nowFn()));
+      }, max(0, input.deadlineAt - nowFn()));
       waiters.push(w);
     });
   }
@@ -356,15 +486,15 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
       refuse(null, internal('route_refused'), 'request_unreadable');
     }
     const routeName = record !== null && typeof record.route === 'string' ? record.route : null;
-    const endpoint = routeName === null ? '' : routeEndpoint.get(routeName) ?? '';
+    const endpoint = routeName === null ? '' : mapGet(routeEndpoint, routeName) ?? '';
     const outbound = call.outbound();
     const r = checkRequest(checker, endpoint, record ?? req, forcedValuesFor(outbound));
     if (!r.ok) refuse(r.route, internal(r.reason), r.rule);
     const m: RouteMatch = r;
 
     // 2. Secret headers are the core's alone.
-    const secrets = secretHeaders.get(m.endpoint);
-    if (secrets !== undefined && Object.keys(m.headers).some((h) => secrets.has(h))) refuse(m.route, internal('route_refused'), 'header_secret');
+    const secrets = mapGet(secretHeaders, m.endpoint);
+    if (secrets !== undefined && keys(m.headers).some((h) => setHas(secrets, h))) refuse(m.route, internal('route_refused'), 'header_secret');
 
     // 3. Mode.
     if (m.class === 'write') {
@@ -412,7 +542,7 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
       const left = input.deadlineAt - nowFn();
       if (input.signal.aborted || !(left > 0)) refuse(m.route, deadlineError(), 'deadline');
       // 9-10. Send and read.
-      return await send(Math.min(requestMs, left));
+      return await send(min(requestMs, left));
     } finally {
       release();
     }
@@ -425,10 +555,10 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
     if (auth === 'basic') {
       const t = transports.basic;
       if (t === undefined) refuse(m.route, internal('route_refused'), 'transport_unavailable');
-      if (!DAV_METHODS.has(m.method)) refuse(m.route, internal('route_refused'), 'transport_method');
+      if (!setHas(DAV_METHODS, m.method)) refuse(m.route, internal('route_refused'), 'transport_method');
       const headers: Record<string, string> = {};
-      const names = Object.keys(m.headers);
-      if (names.some((n) => !DAV_SPELLING.has(n))) refuse(m.route, internal('route_refused'), 'transport_header');
+      const names = keys(m.headers);
+      if (names.some((n) => !mapHas(DAV_SPELLING, n))) refuse(m.route, internal('route_refused'), 'transport_header');
       for (const [lower, spelled] of DAV_HEADER_SPELLING) {
         const v = m.headers[lower];
         if (v !== undefined) headers[spelled] = v;
@@ -436,7 +566,9 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
       let body: string | undefined;
       if (m.body !== null) {
         try {
-          body = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(m.body);
+          // The captured decoder (review B-F3): a replaced TextDecoder must not make the wire carry another string than
+          // the bytes the checker and the inspector saw.
+          body = utf8Decode(m.body, { fatal: true, ignoreBOM: true });
         } catch {
           refuse(m.route, internal('route_refused'), 'transport_body');
         }
@@ -454,16 +586,16 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
           throw e instanceof BridgeError ? e : new BridgeError('upstream_unavailable', { reason: 'network' });
         }
         const finalUrl = acceptedFinalUrl(m, res.finalUrl);
-        const bytes = new TextEncoder().encode(typeof res.body === 'string' ? res.body : '');
-        if (bytes.byteLength > m.maxResponseBytes) refuse(m.route, new BridgeError('too_large'), 'response_too_large');
-        return Object.freeze({ status: res.status, headers: responseHeaders(res.headers), body: bytes, finalUrl });
+        const bytes = utf8Encode(typeof res.body === 'string' ? res.body : '');
+        if ((byteLengthOf(bytes) ?? 0) > m.maxResponseBytes) refuse(m.route, new BridgeError('too_large'), 'response_too_large');
+        return freeze({ status: res.status, headers: responseHeaders(res.headers), body: bytes, finalUrl });
       };
     }
     if (auth === 'bearer') {
       const t = transports.bearer;
       if (t === undefined) refuse(m.route, internal('route_refused'), 'transport_unavailable');
       if (m.method !== 'GET') refuse(m.route, internal('route_refused'), 'transport_method');
-      if (Object.keys(m.headers).length > 0) refuse(m.route, internal('route_refused'), 'transport_header');
+      if (keys(m.headers).length > 0) refuse(m.route, internal('route_refused'), 'transport_header');
       if (m.body !== null) refuse(m.route, internal('route_refused'), 'transport_body');
       if (m.host !== t.host) refuse(m.route, internal('host_refused'), 'transport_host');
       const request = t.request;
@@ -474,10 +606,12 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
         } catch (e) {
           throw e instanceof BridgeError ? e : new BridgeError('upstream_unavailable', { reason: 'network' });
         }
-        const body = res.bytes instanceof Uint8Array ? res.bytes : new Uint8Array(0);
-        if (body.byteLength > m.maxResponseBytes) refuse(m.route, new BridgeError('too_large'), 'response_too_large');
+        // Examined through internal slots only (a genuine Uint8Array, or an empty body as before for anything else).
+        const n = byteLengthOf(res.bytes);
+        const body = n === null ? newBytes(0) : res.bytes;
+        if ((n ?? 0) > m.maxResponseBytes) refuse(m.route, new BridgeError('too_large'), 'response_too_large');
         // The vault's egress never follows a redirect, so the URL answered is the one sent.
-        return Object.freeze({ status: res.status, headers: responseHeaders(res.headers), body, finalUrl: m.url });
+        return freeze({ status: res.status, headers: responseHeaders(res.headers), body, finalUrl: m.url });
       };
     }
     // 'none' and 'custom' endpoints have no transport in this deploy (and a custom connector's secrets are attached by
@@ -487,12 +621,7 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
 
   /** The final URL of a DAV exchange, if it is https on port 443 without userinfo and on a host of the endpoint. */
   function acceptedFinalUrl(m: RouteMatch, raw: unknown): string {
-    let u: URL | null = null;
-    try {
-      u = typeof raw === 'string' ? new URL(raw) : null;
-    } catch {
-      u = null;
-    }
+    const u: URL | null = typeof raw === 'string' ? parseUrl(raw) : null;
     if (u === null || u.protocol !== 'https:' || (u.port !== '' && u.port !== '443') || u.username !== '' || u.password !== ''
       || checkHost(checker, m.endpoint, u.hostname) !== null) {
       refuse(m.route, new BridgeError('upstream_unavailable', { reason: 'redirect_rejected' }), 'final_url');
@@ -502,16 +631,16 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
 
   // ---- cache ----
   function storeKey(key: unknown): string {
-    if (typeof key !== 'string' || !CACHE_KEY_RE.test(key)) throw internal('cache_refused');
+    if (typeof key !== 'string' || !regExpTest(CACHE_KEY_RE, key)) throw internal('cache_refused');
     if (accountId === LEGACY_ACCOUNT && hasLegacyKeys(connectorId) && LEGACY_CACHE_KEYS[connectorId]!.includes(key)) return key;
     const namespaced = `${connectorId}:${key}`;
     // Review finding B-F6: a namespaced key must never spell a bare legacy key (the compiler already refuses the
     // connector ids `dav` and `mail`, routes.ts RESERVED_CONNECTOR_IDS; this is the second, independent guard).
-    if (LEGACY_KEY_SET.has(namespaced)) throw internal('cache_refused');
+    if (setHas(LEGACY_KEY_SET, namespaced)) throw internal('cache_refused');
     return namespaced;
   }
-  const cacheHandle: CacheHandle = Object.freeze({
-    get: Object.freeze(async (key: string): Promise<string | null> => {
+  const cacheHandle: CacheHandle = freeze({
+    get: freeze(async (key: string): Promise<string | null> => {
       if (ended) throw closedError();
       const k = storeKey(key);
       try {
@@ -522,18 +651,18 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
         return null;
       }
     }),
-    put: Object.freeze(async (key: string, value: string, ttlSec: number): Promise<void> => {
+    put: freeze(async (key: string, value: string, ttlSec: number): Promise<void> => {
       if (ended) throw closedError();
       const k = storeKey(key);
       if (typeof value !== 'string' || utf8Bytes(value) > MAX_CACHE_VALUE_BYTES) throw internal('cache_refused');
-      if (typeof ttlSec !== 'number' || !Number.isInteger(ttlSec) || ttlSec < 1 || ttlSec > MAX_CACHE_TTL_SEC) throw internal('cache_refused');
+      if (typeof ttlSec !== 'number' || !isInteger(ttlSec) || ttlSec < 1 || ttlSec > MAX_CACHE_TTL_SEC) throw internal('cache_refused');
       try {
         await cache.put(accountId, k, value, ttlSec);
       } catch (e) {
         if (isStateMethodMissing(e)) throw e;
       }
     }),
-    delete: Object.freeze(async (key: string): Promise<void> => {
+    delete: freeze(async (key: string): Promise<void> => {
       if (ended) throw closedError();
       const k = storeKey(key);
       try {
@@ -549,23 +678,24 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
   function safeFields(f: unknown): { route?: string; status?: number; count?: number; durMs?: number; reason?: string } | null {
     if (f === undefined) return {};
     if (!isObj(f)) return null;
-    const proto = Object.getPrototypeOf(f) as unknown;
-    if ((proto !== Object.prototype && proto !== null) || Object.getOwnPropertySymbols(f).length > 0) return null;
+    const proto = protoOf(f) as unknown;
+    if ((proto !== objectPrototype && proto !== null) || ownSymbols(f).length > 0) return null;
     const out: { route?: string; status?: number; count?: number; durMs?: number; reason?: string } = {};
-    for (const name of Object.getOwnPropertyNames(f)) {
-      const d = Object.getOwnPropertyDescriptor(f, name);
-      if (d === undefined || !('value' in d)) return null;   // a getter is never run
+    for (const name of ownNames(f)) {
+      const d = ownDescriptor(f, name);
+      if (d === undefined || !hasOwn(d, 'value')) return null;   // a getter is never run
       const v: unknown = d.value;
       if (v === undefined) continue;
       if (name === 'route') {
-        if (typeof v !== 'string' || !declaredRoutes.has(v)) return null;
+        if (typeof v !== 'string' || !setHas(declaredRoutes, v)) return null;
         out.route = v;
       } else if (name === 'reason') {
-        if (typeof v !== 'string' || !LOG_REASONS.has(v)) return null;
+        if (typeof v !== 'string' || !setHas(LOG_REASONS, v)) return null;
         out.reason = v;
       } else if (name === 'status' || name === 'count' || name === 'ms') {
         const [lo, hi] = LOG_NUMBER_BOUNDS[name];
-        if (typeof v !== 'number' || !Number.isInteger(v) || v < lo || v > hi) return null;
+        // The captured integer test (review B-F3): a replaced Number.isInteger must not let a fraction reach a log line.
+        if (typeof v !== 'number' || !isInteger(v) || v < lo || v > hi) return null;
         if (name === 'ms') out.durMs = v;
         else out[name] = v;
       } else {
@@ -574,10 +704,10 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
     }
     return out;
   }
-  const logHandle: ConnectorLog = Object.freeze({
-    event: Object.freeze((code: ConnectorLogCode, f?: unknown): void => {
+  const logHandle: ConnectorLog = freeze({
+    event: freeze((code: ConnectorLogCode, f?: unknown): void => {
       try {
-        if (ended || logged >= MAX_LOG_EVENTS || typeof code !== 'string' || !LOG_CODES.has(code)) return;
+        if (ended || logged >= MAX_LOG_EVENTS || typeof code !== 'string' || !setHas(LOG_CODES, code)) return;
         const fields = safeFields(f);
         if (fields === null) return;
         logged++;
@@ -610,65 +740,77 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
         life.open = false;
       }
     };
-    imapHandle = Object.freeze(impl) as unknown as ImapHandle;
+    imapHandle = freeze(impl) as unknown as ImapHandle;
   }
 
-  /** A fresh frozen facade over the session handle: typed methods only, refused once `fn` returned or the instance ended. */
+  /**
+   * A fresh frozen facade over the session handle: typed methods only, refused once `fn` returned or the instance ended.
+   * Every argument is COPIED before the session sees it (see "IMAP argument copies" above): a getter is never run, a
+   * wrong type is refused with internal before the session is called, and a mutation after the call started changes
+   * nothing. The folder helpers are read members (on both facades), delegating to the session's own closures; the view
+   * they answer is the session's deep-frozen one.
+   */
   function imapFacade(s: ImapReadSession | ImapWriteSession, kind: ImapSessionKind, life: { open: boolean }): ImapReadSession | ImapWriteSession {
     const live = (): void => {
       if (!life.open || ended) throw closedError();
     };
-    const wrap = <A extends unknown[], R>(f: (...args: A) => R) => Object.freeze((...args: A): R => {
+    const wrap = <A extends unknown[], R>(f: (...args: A) => R) => freeze((...args: A): R => {
       live();
       return f(...args);
     });
     const read = {
       capability: wrap(() => s.capability()),
-      hasCapability: wrap((name: string) => s.hasCapability(name)),
-      status: wrap((mailbox: string) => s.status(mailbox)),
-      examine: wrap((mailbox: string, o?: { expectUidValidity?: number }) => s.examine(mailbox, o)),
-      search: wrap((c: Parameters<ImapReadSession['search']>[0], limit: number) => s.search(c, limit)),
-      fetchSummaries: wrap((uids: readonly number[], o?: { snippetBytes?: number }) => s.fetchSummaries(uids, o)),
-      fetchSize: wrap((uid: number) => s.fetchSize(uid)),
-      fetchBody: wrap((uid: number, o?: { partialBytes?: number }) => s.fetchBody(uid, o)),
+      hasCapability: wrap((name: string) => s.hasCapability(argString(name))),
+      status: wrap((mailbox: string) => s.status(argString(mailbox))),
+      examine: wrap((mailbox: string, o?: { expectUidValidity?: number }) => s.examine(argString(mailbox), argRecord(o, EXPECT_UID_VALIDITY))),
+      search: wrap((c: ImapSearchCriteria, limit: number) => s.search(argCriteria(c), argNumber(limit))),
+      fetchSummaries: wrap((uids: readonly number[], o?: { snippetBytes?: number }) => s.fetchSummaries(argUids(uids), argRecord(o, SNIPPET_BYTES))),
+      fetchSize: wrap((uid: number) => s.fetchSize(argNumber(uid))),
+      fetchBody: wrap((uid: number, o?: { partialBytes?: number }) => s.fetchBody(argNumber(uid), argRecord(o, PARTIAL_BYTES))),
+      folders: wrap((o?: { fresh?: boolean }) => s.folders(argRecord(o, FRESH))),
+      resolveFolder: wrap((input: string, field: string) => s.resolveFolder(argString(input), argString(field))),
+      roleFolder: wrap((role: ImapFolderRole) => s.roleFolder(typeof role === 'string' && setHas(ROLE_SET, role) ? role : refuseArg())),
+      forgetFolders: wrap(() => s.forgetFolders()),
     };
     withGetter(read, 'usable', () => life.open && !ended && s.usable);
-    if (kind === 'read') return Object.freeze(read) as unknown as ImapReadSession;
+    if (kind === 'read') return freeze(read) as unknown as ImapReadSession;
     const w = s as ImapWriteSession;
-    return Object.freeze(Object.defineProperties({}, {
-      ...Object.getOwnPropertyDescriptors(read),
-      select: { value: wrap((mailbox: string, o?: { expectUidValidity?: number }) => w.select(mailbox, o)), enumerable: true },
-      storeFlags: { value: wrap((uids: readonly number[], op: '+' | '-', flags: Parameters<ImapWriteSession['storeFlags']>[2]) => w.storeFlags(uids, op, flags)), enumerable: true },
-      move: { value: wrap((uids: readonly number[], dest: string) => w.move(uids, dest)), enumerable: true },
+    return freeze(defineProperties({}, {
+      ...ownDescriptors(read),
+      select: { value: wrap((mailbox: string, o?: { expectUidValidity?: number }) => w.select(argString(mailbox), argRecord(o, EXPECT_UID_VALIDITY))), enumerable: true },
+      storeFlags: { value: wrap((uids: readonly number[], op: '+' | '-', flags: readonly ImapStoreFlag[]) =>
+        w.storeFlags(argUids(uids), op === '+' || op === '-' ? op : refuseArg(), argFlags<ImapStoreFlag>(flags, STORE_FLAG_SET))), enumerable: true },
+      move: { value: wrap((uids: readonly number[], dest: string) => w.move(argUids(uids), argString(dest))), enumerable: true },
       // The message bytes reach core code only as a genuine copy (routes.ts copyBytes, as request bodies do).
-      append: { value: wrap((mailbox: string, message: Uint8Array, flags: Parameters<ImapWriteSession['append']>[2]) => w.append(mailbox, copyBytes(message) ?? refuseBytes(), flags)), enumerable: true },
+      append: { value: wrap((mailbox: string, message: Uint8Array, flags: readonly ImapAppendFlag[]) =>
+        w.append(argString(mailbox), copyBytes(message) ?? refuseBytes(), argFlags<ImapAppendFlag>(flags, APPEND_FLAG_SET))), enumerable: true },
     })) as ImapWriteSession;
   }
 
   // ---- the rest ----
   const counter = input.budget;
-  const budget = Object.freeze({
-    expansionIterations: Object.freeze(withGetter({
-      take: Object.freeze((n: number): boolean => !ended && typeof n === 'number' && Number.isInteger(n) && n >= 0 && counter.take(n)),
+  const budget = freeze({
+    expansionIterations: freeze(withGetter({
+      take: freeze((n: number): boolean => !ended && typeof n === 'number' && isInteger(n) && n >= 0 && counter.take(n)),
     }, 'remaining', () => (ended ? 0 : counter.remaining))),
   });
-  const account: AccountDescriptor = Object.freeze({
+  const account: AccountDescriptor = freeze({
     id: accountId,
     address: typeof a.address === 'string' ? a.address : null,
-    selfAddresses: Object.freeze(Array.isArray(a.selfAddresses) ? a.selfAddresses.filter((x): x is string => typeof x === 'string') : []),
+    selfAddresses: freeze(isArray(a.selfAddresses) ? a.selfAddresses.filter((x): x is string => typeof x === 'string') : []),
     timeZone: typeof a.timeZone === 'string' ? a.timeZone : 'UTC',
   });
   const settings = frozenCopy(input.settings) as Readonly<S>;
-  const now = Object.freeze((): number => {
+  const now = freeze((): number => {
     if (ended) throw closedError();
     return nowFn();
   });
 
-  const handles: ConnectorHandles<S> = Object.freeze({
+  const handles: ConnectorHandles<S> = freeze({
     account,
     settings,
-    mode: Object.freeze({ read: true, write: writable && writeCall }),
-    http: Object.freeze(http),
+    mode: freeze({ read: true, write: writable && writeCall }),
+    http: freeze(http),
     ...(imapHandle !== undefined ? { imap: imapHandle } : {}),
     cache: cacheHandle,
     log: logHandle,
@@ -686,5 +828,5 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
     ac.abort();
   }
 
-  return Object.freeze({ handles, end: Object.freeze(() => end()) });
+  return freeze({ handles, end: freeze(() => end()) });
 }

@@ -341,8 +341,11 @@ src/protocols/mime/parse.ts     M  postal-mime → DTOs (full and partial)
 src/gateway/sessions/imap.ts  M  per-account IMAP session: circuit + login quota + lease + connect + login; the typed handle
 src/gateway/sessions/smtp.ts  M  per-account SMTP connect and AUTH
 src/gateway/send.ts           M  the SMTP send recipe (lease, circuit, submission)
-src/mail/session.ts           M  thin wrapper: binds the `icloud` session account to the gateway sessions
-src/mail/service.ts           M  createMailService
+src/mail/session.ts           M  thin wrapper: binds the `icloud` session account to the gateway sessions (unused under src/ since D4c-mail-2; kept with its tests until P6)
+src/mail/service.ts           M  createMailService: since D4c-mail-2 a facade (checks, then one call through gateway/call-context.ts)
+src/gateway/call-context.ts   M  runMailCall: the call's IMAP session, handles, checked connector and call context (D4c-mail-2)
+src/categories/mail/**        M  the mail category: data model, module, hooks, operations, the iCloud presenter (D4c-mail-2)
+src/connectors/{imap,icloud-mail}/index.ts  M  the IMAP connector and its iCloud preset: every IMAP command of the mail tools (D4c-mail-2)
 src/calendar/caldav.ts        C  CalDAV requests, collection sharing/privilege probe
 src/protocols/ical/ical-map.ts      C  VEVENT ↔ DTO, read-modify-write, param sanitizing, assertParticipants
 src/protocols/ical/recurrence.ts    C  instance expansion (RecurIterator under the guard's budgets; zone caps)
@@ -430,7 +433,7 @@ ESM TypeScript, `strict`, `noUncheckedIndexedAccess`. Files under `src/core`, `s
 - `src/auth/maintenance.ts`: `runMaintenance(deps): Promise<void>` — `purgeExpiredData` in batches via `getOAuthApi(providerOptions(...), env)`.
 - `src/state/bridge-state.ts`: `export class BridgeState extends DurableObject<Env> implements BridgeStateApi` (§6.6).
 
-**M**: `src/mail/service.ts`: `createMailService(deps, sctx): MailService`. `new ImapClient(t: ByteTransport, o: { commandTimeoutMs; maxLiteralBytes; searchMaxLineBytes })`; `new SmtpClient(t, o: { stepTimeoutMs; ehloName })` (constructible from a transport alone). The gateway sessions (`src/gateway/sessions/`, reached through `src/mail/session.ts`) are the only code calling `egress.openTcp`, and the only code that constructs an `ImapClient` or `SmtpClient`; the mail service receives a frozen typed session handle (`s.imap`, §9.1) and never the raw client. The IMAP client is constructed with a required `kind` (`'read'` or `'write'`). `src/protocols/mime/compose.ts`: `composeMessage(i: ComposeInput): { bytes: Uint8Array; messageIdHeader: string; envelopeRecipients: string[] }` (`ComposeInput` M-local).
+**M**: `src/mail/service.ts`: `createMailService(deps, sctx): MailService`. `new ImapClient(t: ByteTransport, o: { commandTimeoutMs; maxLiteralBytes; searchMaxLineBytes })`; `new SmtpClient(t, o: { stepTimeoutMs; ehloName })` (constructible from a transport alone). The gateway sessions (`src/gateway/sessions/`) are the only code calling `egress.openTcp`, and the only code that constructs an `ImapClient` or `SmtpClient`. Since D4c-mail-2 the mail service is a facade: after its checks it makes one `runMailCall` (`src/gateway/call-context.ts`), which opens the call's session; the IMAP connector (`src/connectors/imap/index.ts`) issues the commands through frozen connector handles over that session, and nothing outside the session module holds the raw client (GATEWAY-CONTRACTS.md C§20). The IMAP client is constructed with a required `kind` (`'read'` or `'write'`). `src/protocols/mime/compose.ts`: `composeMessage(i: ComposeInput): { bytes: Uint8Array; messageIdHeader: string; envelopeRecipients: string[] }` (`ComposeInput` M-local).
 
 **C**: `src/calendar/service.ts`: `createCalendarService(deps, sctx): CalendarService`. `src/calendar/caldav.ts`: `class CalDav { constructor(dav: DavClient, home: () => Promise<DavHome>) }`. `src/protocols/ical/ical-map.ts` exports `assertParticipants(ics: string, expected: ReadonlySet<string>): void`.
 
@@ -1011,7 +1014,7 @@ const Compose = z.object({ to: z.array(Email).max(50).default([]), cc: z.array(E
 | 3 | mail_search | Search mail | mail.read | readOnly, idempotent |
 | 4 | mail_get | Read an email | mail.read | readOnly, idempotent |
 | 5 | mail_get_attachment | Read an email attachment | mail.read | readOnly, idempotent |
-| 6 | mail_update | Flag, move or trash emails | mail.write | destructive: false, idempotent |
+| 6 | mail_update | Flag, move or remove emails | mail.write | destructive: false, idempotent |
 | 7 | mail_draft | Save an email draft | mail.write | destructive: false |
 | 8 | mail_send | Send an email (or draft if not allowlisted) | mail.send | destructive: true, openWorld: true |
 | 9 | calendar_list_calendars | List calendars | calendar.read | readOnly, idempotent |
@@ -1160,7 +1163,7 @@ Test paths are relative to `test/`.
 ## 9. Protocol notes
 
 ### 9.1 IMAP (M)
-**Session (`gateway/sessions/imap.ts`, reached through `mail/session.ts`).** The session layer lives in the gateway and is keyed by account (today one: `icloud`, from `icloudSessionAccount(cfg)`). `withImapSession(deps, sctx, kind, fn)` runs the steps below and hands `fn` a session whose `imap` member is a frozen typed handle, never the client. A read handle has `capability`, `hasCapability`, `usable`, `status`, `examine`, `search`, `fetchSummaries`, `fetchSize`, `fetchBody`; a write handle adds `select`, `storeFlags`, `move` (plain-data `[old, new]` UID pairs, not a Map) and `append`. It has no `login`, `logout`, `list` or raw client, and every method throws `internal{session_closed}` once `fn` returns. The client is constructed for the same kind: a read session refuses every write command and `SELECT` with `internal{read_session}` before anything is written. A write session for an account that is not writable is refused (`disabled{read_only}`) before any network or storage call. The password and its fingerprint come from the secrets broker (§6.5); the per-account storage calls are `checkCircuitFor`, `consumeLoginFor`, `acquireLeaseFor`, `noteAuthFor`, `cacheGetFor` and friends (`gateway/account-state.ts`), which for `icloud` delegate to today's storage.
+**Session (`gateway/sessions/imap.ts`; since D4c-mail-2 opened by the call context, `gateway/call-context.ts`, once per mail call, and used by the IMAP connector through the connector handles).** The session layer lives in the gateway and is keyed by account (today one: `icloud`, from `icloudSessionAccount(cfg)`). `withImapSession(deps, sctx, kind, fn)` runs the steps below and hands `fn` a session whose `imap` member is a frozen typed handle, never the client. A read handle has `capability`, `hasCapability`, `usable`, `status`, `examine`, `search`, `fetchSummaries`, `fetchSize`, `fetchBody`; a write handle adds `select`, `storeFlags`, `move` (plain-data `[old, new]` UID pairs, not a Map) and `append`. It has no `login`, `logout`, `list` or raw client, and every method throws `internal{session_closed}` once `fn` returns. The client is constructed for the same kind: a read session refuses every write command and `SELECT` with `internal{read_session}` before anything is written. A write session for an account that is not writable is refused (`disabled{read_only}`) before any network or storage call. The password and its fingerprint come from the secrets broker (§6.5); the per-account storage calls are `checkCircuitFor`, `consumeLoginFor`, `acquireLeaseFor`, `noteAuthFor`, `cacheGetFor` and friends (`gateway/account-state.ts`), which for `icloud` delegate to today's storage.
 1. `checkCircuit(fp)` (`checkCircuitFor('icloud', fp)`); if `consumeQuota('imap-logins', 1, 20, 'minute')` is refused → `rate_limited`.
 2. `acquireLease('imap', cid + random, 150000, cfg.imapMaxConnections)`; retry every 250–500 ms (jitter) until `leaseWaitMs`, then `busy`.
 3. `egress.openTcp('imap')` (TLS, 993): `* OK` continues; `* BYE` → `upstream_unavailable`.

@@ -2,11 +2,14 @@
 // Sign-in is a passkey assertion that mints a fresh session; every state-changing endpoint requires the session,
 // Origin = cfg.origin and the session's CSRF token (forms: x-www-form-urlencoded; WebAuthn: application/json).
 // Owner forms also carry a single-use action token, claimed in the DO on use, so a reloaded result page or a stale
-// form cannot repeat an action. Nothing here can change the allowlist, capability flags or limits.
+// form cannot repeat an action. Nothing here can change the allowlist, capability flags, policies or limits. The one
+// stored preference it sets, where mail_update's `remove` sends mail (Archive or Trash, owner decision 44), widens
+// nothing: agents can already reach both folders with `trash` and `moveTo`, and neither deletes anything.
 import type { AppDeps, RequestScope } from '../core/context';
 import type { Env } from '../core/env';
 import { FAMILIES, isLinkable, LINKED_FAMILY, LINKED_PROVIDERS } from '../core/config';
-import type { LinkInfo } from '../core/state';
+import { stateCall, type LinkInfo, type MailRemoveTarget } from '../core/state';
+import { isStateMethodMissing } from '../gateway/account-state';
 import { forgetAccessTokens } from '../gateway/oauth/access';
 import { PROVIDER_NAMES } from '../gateway/oauth/providers';
 import { linkCallback, linkFinish, linkStart } from './link-account';
@@ -41,7 +44,7 @@ const CREDENTIAL_ID_RE = /^[A-Za-z0-9_-]{1,512}$/;
 const BACKUP_PATH_RE = /^\/owner\/backup\/([1-9][0-9]{0,15})$/;
 export const OWNER_ACTIONS = [
   'logout', 'client-rotate', 'grant-revoke', 'grants-revoke-all', 'kill-on', 'kill-off', 'circuit-reset',
-  'passkey-delete', 'connect-arm', 'connect-disarm', 'linked-unlink',
+  'passkey-delete', 'connect-arm', 'connect-disarm', 'linked-unlink', 'mail-remove-archive', 'mail-remove-trash',
 ] as const;
 export type OwnerAction = (typeof OWNER_ACTIONS)[number];
 
@@ -165,6 +168,18 @@ async function dashboard(req: Request, url: URL, env: Env, deps: AppDeps, scope:
   } catch (e) {
     deps.log.warn('owner_action', { cid: scope.correlationId, reason: 'health_failed', errName: errName(e) });
   }
+  // Where mail_update's `remove` sends mail (owner decision 44). Display only: when it cannot be read (or is neither
+  // value), the page says "unavailable" and offers no switch.
+  let mailRemove: MailRemoveTarget | null = null;
+  try {
+    const to: unknown = await stateCall(state, 'getMailRemoveDefault');
+    if (to === 'archive' || to === 'trash') mailRemove = to;
+    else deps.log.warn('owner_action', { cid: scope.correlationId, reason: 'mail_remove_read_failed' });
+  } catch (e) {
+    deps.log.warn('owner_action', {
+      cid: scope.correlationId, reason: isStateMethodMissing(e) ? 'state_method_missing' : 'mail_remove_read_failed', errName: errName(e),
+    });
+  }
   const linked: LinkedAccountView[] = LINKED_PROVIDERS.map((p) => {
     const l = links?.find((x) => x.account === p);
     return {
@@ -213,6 +228,7 @@ async function dashboard(req: Request, url: URL, env: Env, deps: AppDeps, scope:
     storage,
     linked,
     health,
+    mailRemove,
   }, nonce);
   return htmlResponse(html, nonce);
 }
@@ -300,6 +316,13 @@ async function ownerAction(req: Request, env: Env, deps: AppDeps, scope: Request
     case 'kill-off':
       await state.setKillSwitch(false);
       return seeOther(deps, '/owner?notice=kill-off');
+    // Where mail_update's `remove` sends mail (owner decision 44): one action per value, nothing read from the form.
+    case 'mail-remove-archive':
+      await stateCall(state, 'setMailRemoveDefault', 'archive');
+      return seeOther(deps, '/owner?notice=mail-remove-archive');
+    case 'mail-remove-trash':
+      await stateCall(state, 'setMailRemoveDefault', 'trash');
+      return seeOther(deps, '/owner?notice=mail-remove-trash');
     case 'circuit-reset':
       await state.resetCircuitFor('icloud');
       return seeOther(deps, '/owner?notice=circuit-reset');

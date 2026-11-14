@@ -5,9 +5,10 @@
 // inspector is shown (frozen, private copies), the forced-query values and the D4c-0 call state. Test inspectors are
 // injected through the framework's own seam (createInspectorRegistry); the last block proves through the REAL handles
 // and the REAL CalDAV declaration that a declared inspector with no registered inspector refuses the request.
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import type { InspectedRequest, InspectionContext, InspectorSpec, OutboundDecision } from '../../../src/gateway/contract';
 import { BridgeError } from '../../../src/core/errors';
+import { realmIntact } from '../../../src/core/intrinsics';
 import {
   type CheckedForInspection, createInspectorRegistry, forcedValuesFor, INSPECT_RULES, INSPECTOR_BUDGET_MS, INSPECTORS, type InspectionInputs,
   MAX_INSPECTED_BODY, MAX_INSPECTORS, NO_CALL_STATE, runInspector,
@@ -219,5 +220,71 @@ describe('the inspector body (B-F2)', () => {
     Object.defineProperty(big, 'byteLength', { value: 1 });
     expect(outcome(run(spec(() => { called = true; return { ok: true }; }), { ...REQ, body: big }))).toMatchObject({ rule: 'inspector_body_too_large' });
     expect(called).toBe(false);
+  });
+});
+
+// =====================================================================================================================
+// D4c-mail-1 (plan §2.9 item 3): the framework decides with the CAPTURED built-ins. Each case replaces a live built-in a
+// connector could reach, runs the framework inside the swap window, restores it in a `finally`, and checks the outcome.
+describe('D4c-mail-1: the framework\'s decisions use the captured built-ins', () => {
+  afterAll(() => expect(realmIntact()).toEqual({ intact: true }));
+
+  function swapped<T, H extends object>(holder: H, key: keyof H, replacement: unknown, body: () => T): T {
+    const original = holder[key];
+    (holder as Record<PropertyKey, unknown>)[key as PropertyKey] = replacement;
+    try {
+      return body();
+    } finally {
+      (holder as Record<PropertyKey, unknown>)[key as PropertyKey] = original;
+    }
+  }
+
+  it('with Object.keys lying, a verdict with an extra key is still refused (inspector_verdict)', () => {
+    const realKeys = Object.keys;
+    const lying = (o: object): string[] => realKeys(o).filter((k) => k !== 'extra');
+    const o = swapped(Object, 'keys', lying, () => run(spec(() => ({ ok: true, extra: 1 }) as never)));
+    expect(outcome(o)).toEqual({ code: 'internal', reason: 'inspector_refused', rule: 'inspector_verdict' });
+  });
+
+  it('a verdict whose `ok` is a getter is refused, unrun (only own data properties count)', () => {
+    let runs = 0;
+    const v = Object.defineProperty({}, 'ok', { get: () => { runs++; return true; }, enumerable: true });
+    expect(outcome(run(spec(() => v as never)))).toEqual({ code: 'internal', reason: 'inspector_refused', rule: 'inspector_verdict' });
+    expect(runs).toBe(0);
+  });
+
+  it('with Set.prototype.has answering true, an unknown refusal reason is still not a contract verdict', () => {
+    const o = swapped(Set.prototype, 'has', () => true, () => run(spec(() => ({ ok: false, reason: 'made_up' }) as never)));
+    expect(outcome(o)).toEqual({ code: 'internal', reason: 'inspector_refused', rule: 'inspector_verdict' });
+  });
+
+  it('with WeakMap.prototype.get answering an approving inspector, an unregistered registry still finds nothing', () => {
+    const forged = new Map([['test-inspector', { id: 'test-inspector', format: 'ics', needsOutbound: false, check: () => ({ ok: true }) }]]);
+    const fake = Object.freeze({ ids: Object.freeze(['test-inspector']) });
+    const o = swapped(WeakMap.prototype, 'get', () => forged, () => runInspector(fake, 'test-inspector', REQ, INPUTS, clock()));
+    expect(outcome(o)).toEqual({ code: 'internal', reason: 'inspector_refused', rule: 'inspector_unknown' });
+  });
+
+  it('with Map.prototype.get answering another spec, a registry still runs only its own inspector', () => {
+    const reg = createInspectorRegistry([spec(() => ({ ok: false, reason: 'forbidden_field' }))]);
+    const approving = { id: 'test-inspector', format: 'ics', needsOutbound: false, check: () => ({ ok: true }) };
+    const o = swapped(Map.prototype, 'get', () => approving, () => runInspector(reg, 'test-inspector', REQ, INPUTS, clock()));
+    expect(outcome(o)).toEqual({ code: 'internal', reason: 'inspector_refused', rule: 'forbidden_field' });
+  });
+
+  it('with Array.isArray answering false and RegExp.prototype.exec matching anything, a malformed registry is still refused', () => {
+    expect(() => swapped(Array, 'isArray', () => false, () => createInspectorRegistry([]))).not.toThrow();
+    const realIsArray = Array.isArray;
+    expect(() => swapped(Array, 'isArray', () => true, () => createInspectorRegistry('nope' as never))).toThrow(BridgeError);
+    expect(realIsArray('nope')).toBe(false);
+    expect(() => swapped(RegExp.prototype, 'exec', () => [''], () => createInspectorRegistry([spec(() => ({ ok: true }), { id: 'Bad Id' })]))).toThrow(BridgeError);
+    expect(() => swapped(Set.prototype, 'has', () => true, () => createInspectorRegistry([spec(() => ({ ok: true }), { format: 'xml' as 'ics' })]))).toThrow(BridgeError);
+  });
+
+  it('with Object.freeze replaced by the identity, what the inspector is shown is still frozen', () => {
+    let shown: { req: InspectedRequest; cx: InspectionContext } | null = null;
+    swapped(Object, 'freeze', <T>(x: T): T => x, () => run(spec((req, cx) => { shown = { req, cx }; return { ok: true }; })));
+    const s = shown! as { req: InspectedRequest; cx: InspectionContext };
+    expect(Object.isFrozen(s.req) && Object.isFrozen(s.req.query) && Object.isFrozen(s.req.query.x) && Object.isFrozen(s.cx)).toBe(true);
   });
 });

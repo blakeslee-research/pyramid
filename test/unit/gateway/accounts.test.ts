@@ -3,7 +3,8 @@
 // the live worker is synthesized from that Config: so it is exactly the descriptor today's code derived from the Config
 // (cfg.mail.imapUser and cfg.mail.smtpUser), proven here against a verbatim copy of the pre-P4c function over fixed and
 // 2,000 seeded random environments. It names its secret without holding it, and carries no secret value anywhere.
-// contract.ts is types only.
+// Since D4c-mail-1 there is no other source: with no icloud mail binding the account is null (the interim Config-derived
+// fallback is removed), and every mail call answers before any storage or network call. contract.ts is types only.
 import { afterEach, describe, expect, it } from 'vitest';
 import { __setGatewayConfigForTest, getGatewayConfigFor } from '../../../src/config/load';
 import type { GatewayBinding } from '../../../src/config/schema';
@@ -14,6 +15,7 @@ import * as contract from '../../../src/gateway/contract';
 import { icloudSessionAccount, type SessionAccount } from '../../../src/gateway/accounts';
 import { withImapSession } from '../../../src/gateway/sessions/imap';
 import { createMailService } from '../../../src/mail/service';
+import { submitSmtp as submitMailSmtp, withImapSession as withMailSession } from '../../../src/mail/session';
 import { encodeMessageId } from '../../../src/core/ids';
 import { TEST_PASSWORD, testConfig, testEnv } from '../../fakes/test-deps';
 import { importsOf, stripSource } from '../../security/scan-lib';
@@ -169,31 +171,37 @@ function fixedEnvs(): Env[] {
     standardEnv({ IMAP_USERNAME: 'imap-login' }), shippedEnv({ APPLE_APP_PASSWORD: undefined })];
 }
 
-describe('equality matrix: the binding-derived descriptor IS the Config-derived one (pre-P4c oracle)', () => {
-  it('over the fixed environments and 2,000 seeded random environments: deep-equal, null in exactly the same cases', () => {
-    const n = { envs: 0, nulls: 0, fromBinding: 0, fallbackNoPassword: 0, differ: 0, overrides: 0, leases: new Set<number>(), notWritable: 0 };
+describe('equality matrix: wherever a binding exists the descriptor IS the Config-derived one (pre-P4c oracle); no binding → null', () => {
+  it('over the fixed environments and 2,000 seeded random environments: deep-equal with a binding, null without one', () => {
+    const n = { envs: 0, nulls: 0, fromBinding: 0, formerFallbackNoPassword: 0, differ: 0, overrides: 0, leases: new Set<number>(), notWritable: 0 };
     for (const env of [...fixedEnvs(), ...randomEnvs(2000)]) {
       n.envs++;
       const cfg = parseConfig(env);
       const got = icloudSessionAccount({ env, cfg });
       const want = oracle(cfg);
-      expect(got).toStrictEqual(want);
-      expect(got === null).toBe(want === null);
       const model = getGatewayConfigFor(env, cfg);
       expect(model.mode).toBe('synthesized');
       const b = icloudMailBinding(env, cfg);
       // The synthesis rule: the icloud mail binding exists exactly when mail is configured and the Apple password is set.
       expect(b !== undefined).toBe(cfg.mail !== null && cfg.hasApplePassword);
-      if (got === null) { n.nulls++; continue; }
-      expect(Object.isFrozen(got)).toBe(true);
       if (b === undefined) {
-        // Today's descriptor with no binding: only when the password is missing, so the session answers a bare
-        // `disabled` before anything (requireAccountSecret) whichever descriptor it gets; the fallback is today's anyway.
-        expect(secretPresent(env, 'APPLE_APP_PASSWORD')).toBe(false);
-        n.fallbackNoPassword++;
+        expect(got).toBeNull();
+        n.nulls++;
+        if (want !== null) {
+          // Formerly the interim fallback (the oracle's descriptor): only when the password is missing. Then no mail family
+          // is effective (every mail tool answers a bare `disabled` at its family check), and a session given the old
+          // descriptor answered the same bare `disabled` at requireAccountSecret as it now does for null.
+          expect(secretPresent(env, 'APPLE_APP_PASSWORD')).toBe(false);
+          expect([cfg.effective['mail.read'], cfg.effective['mail.write'], cfg.effective['mail.send']]).toEqual([false, false, false]);
+          n.formerFallbackNoPassword++;
+        }
         continue;
       }
-      // Read from the binding (not from a fallback): every field the binding carries is the one in the descriptor.
+      expect(got).toStrictEqual(want);
+      expect(got).not.toBeNull();
+      if (got === null) continue;
+      expect(Object.isFrozen(got)).toBe(true);
+      // Read from the binding: every field the binding carries is the one in the descriptor.
       n.fromBinding++;
       expect(b.connector).toBe('icloud-mail');
       expect(got.imapUser).toBe(b.username);
@@ -210,11 +218,28 @@ describe('equality matrix: the binding-derived descriptor IS the Config-derived 
     expect(n.envs).toBeGreaterThanOrEqual(2000 + FIXED_OVERRIDES.length);
     expect(n.nulls).toBeGreaterThan(100);
     expect(n.fromBinding).toBeGreaterThan(300);
-    expect(n.fallbackNoPassword).toBeGreaterThan(50);
+    expect(n.formerFallbackNoPassword).toBeGreaterThan(50);
     expect(n.differ).toBeGreaterThan(100);
     expect(n.overrides).toBeGreaterThan(50);
     expect([...n.leases].sort()).toEqual([1, 2, 3]);
     expect(n.notWritable).toBeGreaterThan(10);
+  });
+
+  it('the live shape (the shipped config, synthesized from the deployed vars) has a binding, so its descriptor is the oracle\'s', () => {
+    for (const env of [shippedEnv(), shippedEnv({ IMAP_USERNAME: 'owner' })]) {
+      const cfg = parseConfig(env);
+      expect(getGatewayConfigFor(env, cfg).mode).toBe('synthesized');
+      expect(icloudMailBinding(env, cfg)).toBeDefined();
+      const got = icloudSessionAccount({ env, cfg });
+      expect(got).not.toBeNull();
+      expect(got).toStrictEqual(oracle(cfg));
+    }
+    // The one live-shaped case without a binding (the password secret missing): null now, and no mail family is effective.
+    const env = shippedEnv({ APPLE_APP_PASSWORD: undefined });
+    const cfg = parseConfig(env);
+    expect(icloudMailBinding(env, cfg)).toBeUndefined();
+    expect(icloudSessionAccount({ env, cfg })).toBeNull();
+    expect([cfg.effective['mail.read'], cfg.effective['mail.write'], cfg.effective['mail.send']]).toEqual([false, false, false]);
   });
 });
 
@@ -247,8 +272,41 @@ const NO_BINDING: readonly (readonly [string, unknown | null, Error | null, (m: 
     null, (m) => { expect(m.accounts[0]!.services).toEqual({}); expect(m.issues.map((i) => i.code).filter((c) => c !== 'legacy_env_restricting')).toEqual(['config_invalid']); }],
 ];
 
-describe('INTERIM fallback: no icloud mail binding in the model → today\'s Config-derived descriptor, so reads stay available', () => {
-  it.each(NO_BINDING)('%s', (_label, literal, failWith, check) => {
+/** The read and write calls a no-binding case is driven through (the real mail service and the session wrappers). */
+async function mailCalls(h: Awaited<ReturnType<typeof harness>>): Promise<{ reads: [string, unknown][]; writes: [string, unknown][]; session: [string, unknown][] }> {
+  const svc = createMailService(h.deps, h.sctx);
+  const id = encodeMessageId('INBOX', UV, 5);
+  const outcome = async (p: Promise<unknown>): Promise<[string, unknown]> => {
+    const e = await caught(p);
+    return [e.code, e.detail];
+  };
+  return {
+    reads: [
+      await outcome(svc.search({ folder: 'inbox', limit: 20, includeSnippets: false })),
+      await outcome(svc.get(id, { maxChars: 20_000 })),
+      await outcome(svc.listFolders()),
+    ],
+    writes: [
+      await outcome(svc.update({ ids: [id], markRead: true })),
+      await outcome(svc.update({ ids: [id], remove: true })),
+      await outcome(svc.saveDraft({ to: ['friend@example.org'], subject: 's', body: 'b' })),
+      await outcome(svc.send({ to: ['friend@example.org'], subject: 's', body: 'b' })),
+    ],
+    // The session wrappers themselves (what a read reaches; what a write reaches once past its policy).
+    session: [
+      await outcome(withMailSession(h.deps, h.sctx, 'read', async () => 'ok')),
+      await outcome(withMailSession(h.deps, h.sctx, 'write', async () => 'ok')),
+      await outcome(submitMailSmtp(h.deps, h.sctx, { from: 'owner@icloud.com', recipients: ['friend@example.org'],
+        message: new TextEncoder().encode('Subject: s\r\n\r\nb\r\n'), messageIdHeader: '<a1b2c3@icloud.com>' })),
+    ],
+  };
+}
+
+const BARE_DISABLED: [string, unknown] = ['disabled', {}];
+const POLICY_UNAVAILABLE: [string, unknown] = ['internal', { reason: 'policy_unavailable' }];
+
+describe('no icloud mail binding in the model → no session account (the interim fallback is removed, D4c-mail-1)', () => {
+  it.each(NO_BINDING)('%s: null, where the removed fallback gave the Config-derived descriptor', (_label, literal, failWith, check) => {
     for (const over of [{}, { IMAP_USERNAME: 'owner' }, { IMAP_MAX_CONNECTIONS: '3', MAILBOX_OVERRIDES: '{"sent":"Outbox Archive"}' }] as Partial<Env>[]) {
       const { env, cfg } = depsOf(over);
       __setGatewayConfigForTest(literal, ...(failWith === null ? [] : [failWith]));
@@ -259,30 +317,52 @@ describe('INTERIM fallback: no icloud mail binding in the model → today\'s Con
       } else {
         expect(() => getGatewayConfigFor(env, cfg)).toThrow(TypeError);
       }
-      const got = icloudSessionAccount({ env, cfg });
-      expect(got).toStrictEqual(oracle(cfg));
-      expect(got).not.toBeNull();
-      expect(Object.isFrozen(got)).toBe(true);
+      expect(oracle(cfg)).not.toBeNull();   // the old derivation had an answer here: this IS the change
+      expect(icloudSessionAccount({ env, cfg })).toBeNull();
     }
   });
 
-  it('synthesized with the password missing (no binding): today\'s descriptor, which the session answers with a bare disabled', () => {
+  it('synthesized with the password missing (no binding): null, and no mail family is effective', () => {
     for (const pw of [undefined, '', 12345]) {
       const { env, cfg } = depsOf({ APPLE_APP_PASSWORD: pw as unknown as string });
       expect(getGatewayConfigFor(env, cfg).accounts.find((a) => a.id === 'icloud')!.services).toEqual({});
-      expect(icloudSessionAccount({ env, cfg })).toStrictEqual(oracle(cfg));
+      expect(oracle(cfg)).not.toBeNull();
+      expect(icloudSessionAccount({ env, cfg })).toBeNull();
+      expect([cfg.effective['mail.read'], cfg.effective['mail.write'], cfg.effective['mail.send']]).toEqual([false, false, false]);
     }
   });
 
-  it.each([
-    ['the model is invalid', { version: 99 }, null],
-    ['getGatewayConfigFor throws', null, new TypeError('forced')],
-    ['declared icloud account without a mail binding', { version: 1, tags: TAGS, accounts: [icloudAccount({ calendar: { connector: 'icloud-calendar' } })] }, null],
-  ] as const)('a read session still logs in as today\'s IMAP user: %s', async (_label, literal, failWith) => {
-    const h = await harness([[...imapLogin(MOVE_CAPS, 'owner'), ...logout('a2')]], { env: { IMAP_USERNAME: 'owner' } });
+  it.each(NO_BINDING)('through the real mail service, %s: reads answer a bare disabled, writes internal{policy_unavailable} (as before); zero storage and network calls', async (_label, literal, failWith) => {
+    const h = await harness([], { env: { IMAP_USERNAME: 'owner' } });
     __setGatewayConfigForTest(literal, ...(failWith === null ? [] : [failWith]));
-    expect(await withImapSession(h.deps, h.sctx, icloudSessionAccount(h.deps), 'read', async () => 'ok')).toBe('ok');
-    h.connector.assertDone();
+    expect(icloudSessionAccount(h.deps)).toBeNull();
+    const got = await mailCalls(h);
+    expect(got.reads).toEqual([BARE_DISABLED, BARE_DISABLED, BARE_DISABLED]);
+    // Writes and sends resolve the binding policy first, which has no binding either: unchanged by the fallback removal.
+    expect(got.writes).toEqual([POLICY_UNAVAILABLE, POLICY_UNAVAILABLE, POLICY_UNAVAILABLE, POLICY_UNAVAILABLE]);
+    expect(got.session).toEqual([BARE_DISABLED, BARE_DISABLED, BARE_DISABLED]);
+    expect(h.state.calls).toEqual([]);
+    expectNoEgress(h);
+  });
+
+  it('through the real mail service, synthesized with the password missing: reads and writes answer a bare disabled; zero storage and network calls', async () => {
+    for (const pw of [undefined, '', 12345]) {
+      const h = await harness([], { env: { APPLE_APP_PASSWORD: pw as unknown as string } });
+      expect(icloudSessionAccount(h.deps)).toBeNull();
+      const got = await mailCalls(h);
+      expect(got.reads).toEqual([BARE_DISABLED, BARE_DISABLED, BARE_DISABLED]);
+      expect(got.writes).toEqual([BARE_DISABLED, BARE_DISABLED, BARE_DISABLED, BARE_DISABLED]);
+      expect(got.session).toEqual([BARE_DISABLED, BARE_DISABLED, BARE_DISABLED]);
+      // The removed fallback's descriptor reached the same bare disabled at the same point (requireAccountSecret).
+      const old = oracle(h.cfg);
+      expect(old).not.toBeNull();
+      for (const kind of ['read', 'write'] as const) {
+        const e = await caught(withImapSession(h.deps, h.sctx, old, kind, async () => 'ok'));
+        expect([e.code, e.detail]).toEqual(BARE_DISABLED);
+      }
+      expect(h.state.calls).toEqual([]);
+      expectNoEgress(h);
+    }
   });
 });
 

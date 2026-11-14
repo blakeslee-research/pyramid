@@ -5,9 +5,11 @@
 // seeded property test: check never throws, an accepted request re-checks identically from the returned target, and
 // the target differs from the input only by the forced pairs). Synthetic declarations only: no real manifest, no
 // registry.
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
+import { realmIntact } from '../../../src/core/intrinsics';
 import {
-  bindSettings, type BoundChecker, boundHosts, checkHost, checkRequest, type CheckResult, COMPILE_PROBLEM_CODES, compileManifest, copyBytes, CORE_QUERY_KEYS, genuineByteLength,
+  bindSettings, type BoundChecker, boundHosts, CALLER_HEADERS_BY_AUTH, checkHost, checkRequest, type CheckResult, COMPILE_PROBLEM_CODES, compileManifest, copyBytes,
+  CORE_QUERY_KEYS, DAV_CALLER_HEADERS, FORBIDDEN_HEADERS, genuineByteLength, METHOD_OVERRIDE_QUERY_KEYS,
   type CompileProblem, type CompileProblemCode, type ForcedValues, MAX_HEADER_VALUE, MAX_HEADERS, MAX_PATHNAME, MAX_QUERY_PAIRS,
   MAX_TARGET, parseTarget, REFUSAL_RULES, type RefusalRule, type RouteMatch, type RouteRefusal, TARGET_RULES,
 } from '../../../src/gateway/routes';
@@ -17,6 +19,8 @@ const CANARY = 'zqCANARYq7';
 const Settings = { safeParse: (x: unknown) => ({ success: true as const, data: x }) };
 const LIMITS = { concurrency: 2, requestMs: 30_000, maxResponseBytes: 1_048_576 } as const;
 const EV = '/[0-9]+/calendars/(?<owner>[^/]+)/(?<item>[^/]+\\.ics)';
+/** The five caller headers a basic (DAV) route may list since D4c-mail-1 (routes.ts DAV_CALLER_HEADERS). */
+const DAV_HEADERS = ['depth', 'content-type', 'if-match', 'if-none-match', 'prefer'] as const;
 
 /** A CalDAV-shaped declaration as the plan's §4 table describes it, with the create/replace conditional field. */
 const DAV = {
@@ -44,7 +48,9 @@ const DAV = {
   },
 } as const;
 
-/** Graph/Gmail-shaped read routes with today's query keys, plus a Google-Calendar-shaped forced-query write. */
+/** Graph/Gmail-shaped read routes with today's query keys, plus a Google-Calendar-shaped forced-query read. Since
+ *  D4c-mail-1 a bearer route lists no caller header, so no PUT, PATCH or DELETE compiles here (its precondition header
+ *  could not be listed): the Google-shaped forced-query PATCH lives on the basic MISC fixture. */
 const REST = {
   id: 'test-rest', category: 'mail', label: 'Test', contract: 1, settings: Settings, limits: LIMITS, baseCapabilities: [],
   auth: { kind: 'oauth2', provider: 'microsoft', scopes: { read: ['Mail.Read'], write: [] } },
@@ -63,17 +69,18 @@ const REST = {
           query: { allowed: ['format', 'metadataHeaders'] } },
         { name: 'event-get', method: 'GET', path: '/calendar/v3/calendars/(?<owner>[^/]+)/events/(?<item>[^/]+)', class: 'read',
           item: 'item', owner: 'owner', snapshot: { owner: 'path', etag: { json: '/etag' } } },
-        { name: 'event-patch', method: 'PATCH', path: '/calendar/v3/calendars/(?<owner>[^/]+)/events/(?<item>[^/]+)', class: 'write',
-          item: 'item', owner: 'owner', requiresSnapshot: true, overwrites: true, conditional: 'match', headers: ['content-type', 'if-match'],
-          query: { allowed: ['conferenceDataVersion'], forced: { sendUpdates: 'calendar.sendUpdates' } }, maxBodyBytes: 65_536,
-          inspect: 'google-event-json' },
+        { name: 'event-instances', method: 'GET', path: '/calendar/v3/calendars/(?<owner>[^/]+)/events/(?<item>[^/]+)/instances', class: 'read',
+          item: 'item', owner: 'owner', query: { allowed: ['maxResults'], forced: { sendUpdates: 'calendar.sendUpdates' } } },
       ],
     }],
   },
 } as const;
 
-/** Odd shapes the real manifests do not need: a capture that can end inside an escape, many headers, a second endpoint,
- *  a forced key that is not a core key. */
+const GCAL_EVENT = '/calendar/v3/calendars/(?<owner>[^/]+)/events/(?<item>[^/]+)';
+/** Odd shapes the real manifests do not need: a capture that can end inside an escape, every listable header, a second
+ *  endpoint, a forced key that is not a core key, and the Google-Calendar-shaped forced-query PATCH (on a basic endpoint:
+ *  a bearer endpoint can list no precondition header). Since D4c-mail-1 no POST compiles, so the former POST routes are
+ *  write REPORTs, and a basic route lists only the five DAV header names. */
 const MISC = {
   id: 'test-misc', category: 'contacts', label: 'Test', contract: 1, settings: Settings, limits: LIMITS, baseCapabilities: [],
   auth: { kind: 'password', protocols: ['http-basic'] },
@@ -83,9 +90,13 @@ const MISC = {
         name: 'misc', host: { fixed: 'api.example.com' }, auth: 'basic',
         routes: [
           { name: 'split', method: 'GET', path: '/s/(?<x>[a-z%]+)[0-9][0-9]', class: 'read', item: 'x' },
-          { name: 'many-headers', method: 'POST', path: '/h', class: 'write', maxBodyBytes: 16,
-            headers: Array.from({ length: MAX_HEADERS }, (_, i) => `x-h${i}`) },
-          { name: 'notify', method: 'POST', path: '/n', class: 'write', query: { allowed: ['a'], forced: { notifyMode: 'calendar.sendUpdates' } } },
+          { name: 'many-headers', method: 'REPORT', path: '/h', class: 'write', maxBodyBytes: 16,
+            headers: [...DAV_HEADERS] },
+          { name: 'notify', method: 'REPORT', path: '/n', class: 'write', query: { allowed: ['a'], forced: { notifyMode: 'calendar.sendUpdates' } } },
+          { name: 'event-patch', method: 'PATCH', path: GCAL_EVENT, class: 'write',
+            item: 'item', owner: 'owner', requiresSnapshot: true, overwrites: true, conditional: 'match', headers: ['content-type', 'if-match'],
+            query: { allowed: ['conferenceDataVersion'], forced: { sendUpdates: 'calendar.sendUpdates' } }, maxBodyBytes: 65_536,
+            inspect: 'google-event-json' },
         ],
       },
       { name: 'other', host: { fixed: 'other.example.com' }, auth: 'none', routes: [{ name: 'o', method: 'GET', path: '/o', class: 'read' }] },
@@ -250,9 +261,9 @@ describe('compile: every problem code, failing closed', () => {
     ['cookie listed', withRoutes({ ...R0, headers: ['cookie'] }), 'header_forbidden'],
     ['content-length listed', withRoutes({ ...R0, headers: ['content-length'] }), 'header_forbidden'],
     ['a method override listed', withRoutes({ ...R0, headers: ['x-http-method-override'] }), 'header_forbidden'],
-    ['a negative body limit', withRoutes({ ...R0, method: 'POST', maxBodyBytes: -1 }), 'body_limit_invalid'],
-    ['a fractional body limit', withRoutes({ ...R0, method: 'POST', maxBodyBytes: 1.5 }), 'body_limit_invalid'],
-    ['a body limit over 8 MiB', withRoutes({ ...R0, method: 'POST', maxBodyBytes: 9 * 1024 * 1024 }), 'body_limit_invalid'],
+    ['a negative body limit', withRoutes({ ...R0, method: 'REPORT', maxBodyBytes: -1 }), 'body_limit_invalid'],
+    ['a fractional body limit', withRoutes({ ...R0, method: 'REPORT', maxBodyBytes: 1.5 }), 'body_limit_invalid'],
+    ['a body limit over 8 MiB', withRoutes({ ...R0, method: 'REPORT', maxBodyBytes: 9 * 1024 * 1024 }), 'body_limit_invalid'],
     ['a body on GET', withRoutes({ ...R0, maxBodyBytes: 10 }), 'body_not_allowed'],
     ['a response limit raising the manifest\'s', withRoutes({ ...R0, maxResponseBytes: 2_000_000 }), 'response_limit_invalid'],
     ['an inspector id', withRoutes({ ...R0, inspect: 'ICS' }), 'inspector_id_invalid'],
@@ -287,7 +298,7 @@ describe('compile: every problem code, failing closed', () => {
       { name: 'put2', method: 'PUT', path: EV, class: 'write', maxBodyBytes: 9, item: 'item', owner: 'owner', ...BOUND, headers: ['if-match'] }), 'route_overlap'],
     ['a plain read overlapping an inspected read', withRoutes(R0, { ...R0, name: 'r2', path: '/a/(?:inbox|x)', inspect: 'ics-participants' }), 'route_overlap'],
     ['a read PROPFIND overlapping a write PROPFIND', withRoutes({ ...R0, method: 'PROPFIND' }, { ...R0, name: 'w', method: 'PROPFIND', class: 'write' }), 'route_overlap'],
-    ['two overlapping write POST routes', withRoutes({ ...R0, method: 'POST', class: 'write' }, { ...R0, name: 'w', method: 'POST', class: 'write' }), 'route_overlap'],
+    ['two overlapping write REPORT routes', withRoutes({ ...R0, method: 'REPORT', class: 'write' }, { ...R0, name: 'w', method: 'REPORT', class: 'write' }), 'route_overlap'],
     ['a plain read overlapping a forced-query read', withRoutes(R0, { ...R0, name: 'f', query: { allowed: [], forced: { sendUpdates: 'calendar.sendUpdates' } } }), 'route_overlap'],
     ['two overlapping bound DELETE routes', withRoutes(
       { ...D, name: 'del', item: 'id', owner: 'id', ...BOUND, headers: ['if-match'] },
@@ -316,6 +327,13 @@ describe('compile: every problem code, failing closed', () => {
     ['a reserved connector id (mail)', edit(DAV, (d) => { d.id = 'mail'; }), 'connector_id_reserved'],
     ['an alias of a core key allowed (send_updates)', withRoutes({ ...R0, query: { allowed: ['send_updates'] } }), 'query_key_forbidden'],
     ['an alias of a core key allowed (Send-Notifications)', withRoutes({ ...R0, query: { allowed: ['Send-Notifications'] } }), 'query_key_forbidden'],
+    // D4c-mail-1 (plan §2.12): POST, method-override query keys, the header allowlist per auth kind.
+    ['a write POST', withRoutes({ ...R0, method: 'POST', class: 'write' }), 'post_route_unreviewed'],
+    ['a read POST (also a class mismatch)', withRoutes({ ...R0, method: 'POST' }), 'post_route_unreviewed'],
+    ['a method override allowed (_method)', withRoutes({ ...R0, query: { allowed: ['_method'] } }), 'query_key_forbidden'],
+    ['a method override forced (X-HTTP-Method-Override)', withRoutes({ ...R0, query: { allowed: [], forced: { 'X-HTTP-Method-Override': 'calendar.sendUpdates' } } }), 'query_key_forbidden'],
+    ['a header outside the five on a basic endpoint', withRoutes({ ...R0, headers: ['x-original-url'] }), 'header_auth_disallowed'],
+    ['a header on a bearer endpoint', edit(REST, (d) => { d.egress.http[0].routes[0].headers = ['accept']; }), 'header_auth_disallowed'],
   ];
   for (const [label, decl, code] of CASES) {
     it(`${label} → ${code}, and no checker`, () => {
@@ -338,11 +356,17 @@ describe('compile: every problem code, failing closed', () => {
       { ...W, item: 'id', owner: 'id', ...BOUND, headers: ['if-match'] },
       { ...D, item: 'id', owner: 'id', ...BOUND, headers: ['if-match'] },
       { ...P, item: 'id', owner: 'id', ...BOUND, headers: ['if-match'] },
-      { ...R0, method: 'POST', class: 'write' },
-      { ...R0, method: 'POST', class: 'write', item: 'id', owner: 'id', requiresSnapshot: true },
+      // The two POST shapes that compiled before D4c-mail-1 are must-refuse cases now (the POST describe below); their
+      // non-destructive stand-ins are a write REPORT and a write PROPFIND, with and without the snapshot binding.
+      { ...R0, method: 'REPORT', class: 'write' },
+      { ...R0, method: 'REPORT', class: 'write', item: 'id', owner: 'id', requiresSnapshot: true },
+      { ...R0, method: 'PROPFIND', class: 'write', maxBodyBytes: 9 },
       { ...R0, method: 'PROPFIND', class: 'read' }, { ...R0, method: 'REPORT', class: 'read' },
     ];
     for (const r of good) expect(problemsOf(withRoutes(r)), JSON.stringify(r)).toEqual([]);
+    for (const r of [{ ...R0, method: 'POST', class: 'write' }, { ...R0, method: 'POST', class: 'write', item: 'id', owner: 'id', requiresSnapshot: true }]) {
+      expect(problemsOf(withRoutes(r)).map((x) => x.code), JSON.stringify(r)).toEqual(['post_route_unreviewed']);
+    }
     // Every subset of the three fields on DELETE and PATCH except all three, and every PUT shape except the two, fails.
     const subsets = [0, 1, 2, 3, 4, 5, 6].map((m) => ({
       ...(m & 1 ? { requiresSnapshot: true } : {}), ...(m & 2 ? { overwrites: true } : {}), ...(m & 4 ? { conditional: 'match' } : {}),
@@ -524,11 +548,24 @@ describe('check: accepted requests carry exactly what is sent', () => {
 
   it('forced query values are appended by the checker from the core-supplied decision', () => {
     const base = { route: 'event-patch', method: 'PATCH', path: '/calendar/v3/calendars/primary/events/ev1', headers: { 'if-match': '"e"', 'content-type': 'application/json' }, body: '{}' };
-    const m = ok(checkRequest(rest, 'graph', base, { 'calendar.sendUpdates': 'all' }));
+    const m = ok(checkRequest(misc, 'misc', base, { 'calendar.sendUpdates': 'all' }));
     expect(m.target).toBe('/calendar/v3/calendars/primary/events/ev1?sendUpdates=all');
     expect(m.query.sendUpdates).toEqual(['all']);
-    const q = ok(checkRequest(rest, 'graph', { ...base, path: `${base.path}?conferenceDataVersion=1` }, { 'calendar.sendUpdates': 'none' }));
+    const q = ok(checkRequest(misc, 'misc', { ...base, path: `${base.path}?conferenceDataVersion=1` }, { 'calendar.sendUpdates': 'none' }));
     expect(q.target).toBe('/calendar/v3/calendars/primary/events/ev1?conferenceDataVersion=1&sendUpdates=none');
+  });
+
+  it('a forced query on a bearer GET route works end to end: the values are appended, a connector-supplied core key is refused', () => {
+    const path = '/calendar/v3/calendars/primary/events/ev1/instances';
+    const m = ok(checkRequest(rest, 'graph', { route: 'event-instances', method: 'GET', path }, { 'calendar.sendUpdates': 'none' }));
+    expect(m).toMatchObject({ auth: 'bearer', target: `${path}?sendUpdates=none`, url: `https://graph.example.com${path}?sendUpdates=none` });
+    expect(m.query.sendUpdates).toEqual(['none']);
+    const q = ok(checkRequest(rest, 'graph', { route: 'event-instances', method: 'GET', path: `${path}?maxResults=5` }, { 'calendar.sendUpdates': 'all' }));
+    expect(q.target).toBe(`${path}?maxResults=5&sendUpdates=all`);
+    for (const s of ['?sendUpdates=all', '?send_updates=all', '?maxResults=5&SENDUPDATES=x', '?send%55pdates=all']) {
+      expect(refused(checkRequest(rest, 'graph', { route: 'event-instances', method: 'GET', path: `${path}${s}` }, { 'calendar.sendUpdates': 'none' })).rule, s).toBe('query_core_key');
+    }
+    expect(refused(checkRequest(rest, 'graph', { route: 'event-instances', method: 'GET', path }))).toEqual({ ok: false, reason: 'gate_missing', rule: 'forced_value_missing', route: 'event-instances' });
   });
 });
 
@@ -552,23 +589,23 @@ describe('check: forced-query override attempts', () => {
   ];
   for (const [suffix, rule] of CASES) {
     it(`refuses ${suffix} (${rule})`, () => {
-      const r = refused(checkRequest(rest, 'graph', { ...base, path: base.path + suffix }, F));
+      const r = refused(checkRequest(misc, 'misc', { ...base, path: base.path + suffix }, F));
       expect(r).toEqual({ ok: false, reason: 'route_refused', rule, route: 'event-patch' });
     });
   }
   it('a non-core forced key cannot be supplied in any case or encoding', () => {
     for (const s of ['?notifyMode=all', '?NOTIFYMODE=all', '?a=1&notifymode=x', '?notify%4Dode=x']) {
-      expect(refused(checkRequest(misc, 'misc', { route: 'notify', method: 'POST', path: `/n${s}` }, F)).rule).toBe('query_forced_key');
+      expect(refused(checkRequest(misc, 'misc', { route: 'notify', method: 'REPORT', path: `/n${s}` }, F)).rule).toBe('query_forced_key');
     }
   });
   it('without the decision value the request is gate_missing; a malformed value is refused', () => {
-    expect(refused(checkRequest(rest, 'graph', base))).toEqual({ ok: false, reason: 'gate_missing', rule: 'forced_value_missing', route: 'event-patch' });
-    expect(refused(checkRequest(rest, 'graph', base, { 'calendar.sendUpdates': 'all&x=1' })).rule).toBe('forced_value_invalid');
-    expect(refused(checkRequest(rest, 'graph', base, { 'calendar.sendUpdates': '' })).rule).toBe('forced_value_invalid');
-    expect(refused(checkRequest(rest, 'graph', base, Object.create({ 'calendar.sendUpdates': 'all' }) as ForcedValues)).reason).toBe('gate_missing');
+    expect(refused(checkRequest(misc, 'misc', base))).toEqual({ ok: false, reason: 'gate_missing', rule: 'forced_value_missing', route: 'event-patch' });
+    expect(refused(checkRequest(misc, 'misc', base, { 'calendar.sendUpdates': 'all&x=1' })).rule).toBe('forced_value_invalid');
+    expect(refused(checkRequest(misc, 'misc', base, { 'calendar.sendUpdates': '' })).rule).toBe('forced_value_invalid');
+    expect(refused(checkRequest(misc, 'misc', base, Object.create({ 'calendar.sendUpdates': 'all' }) as ForcedValues)).reason).toBe('gate_missing');
   });
   it('a value that encodes an ampersand stays one value of an allowed key', () => {
-    const m = ok(checkRequest(rest, 'graph', { ...base, path: `${base.path}?conferenceDataVersion=1%26sendUpdates%3Dall` }, F));
+    const m = ok(checkRequest(misc, 'misc', { ...base, path: `${base.path}?conferenceDataVersion=1%26sendUpdates%3Dall` }, F));
     expect(m.query.conferenceDataVersion).toEqual(['1&sendUpdates=all']);
     expect(m.query.sendUpdates).toEqual(['none']);
   });
@@ -683,7 +720,8 @@ const REFUSALS: readonly Case[] = [
   ['a capture ending inside an escape', misc, 'misc', { route: 'split', method: 'GET', path: '/s/a%40' }, 'capture_encoding'],
   // query keys
   ['a core key', rest, 'graph', g('/v1.0/me/mailFolders?sendUpdates=all'), 'query_core_key'],
-  ['a forced key', misc, 'misc', { route: 'notify', method: 'POST', path: '/n?notifyMode=x' }, 'query_forced_key'],
+  ['a method override key', rest, 'graph', g('/v1.0/me/mailFolders?_method=DELETE'), 'query_method_override'],
+  ['a forced key', misc, 'misc', { route: 'notify', method: 'REPORT', path: '/n?notifyMode=x' }, 'query_forced_key'],
   ['a key in the wrong case', rest, 'graph', g('/v1.0/me/mailFolders?$Select=id'), 'query_key_case'],
   ['an undeclared key', rest, 'graph', g('/v1.0/me/mailFolders?$expand=x'), 'query_key_unknown'],
   // headers
@@ -692,8 +730,8 @@ const REFUSALS: readonly Case[] = [
   ['inherited headers', dav, 'caldav', pf({ headers: Object.create({ depth: '0' }) }), 'headers_malformed'],
   ['a header getter', dav, 'caldav', pf({ headers: Object.defineProperty({}, 'depth', { get: () => '0', enumerable: true }) }), 'headers_malformed'],
   ['a symbol header', dav, 'caldav', pf({ headers: { [Symbol('x')]: '0' } }), 'headers_malformed'],
-  ['17 headers', misc, 'misc', { route: 'many-headers', method: 'POST', path: '/h', headers: Object.fromEntries(Array.from({ length: MAX_HEADERS + 1 }, (_, i) => [`x-h${i}`, '1'])) }, 'headers_too_many'],
-  ['over 4 KiB of headers', misc, 'misc', { route: 'many-headers', method: 'POST', path: '/h', headers: Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`x-h${i}`, big(1000)])) }, 'headers_too_large'],
+  ['17 headers', misc, 'misc', { route: 'many-headers', method: 'REPORT', path: '/h', headers: Object.fromEntries(Array.from({ length: MAX_HEADERS + 1 }, (_, i) => [`x-h${i}`, '1'])) }, 'headers_too_many'],
+  ['over 4 KiB of headers', misc, 'misc', { route: 'many-headers', method: 'REPORT', path: '/h', headers: Object.fromEntries(DAV_HEADERS.map((h) => [h, big(1000)])) }, 'headers_too_large'],
   ['a header name with an underscore', dav, 'caldav', pf({ headers: { de_pth: '0' } }), 'header_name_invalid'],
   ['a header name with a space', dav, 'caldav', pf({ headers: { 'de pth': '0' } }), 'header_name_invalid'],
   ['a capitalized header name', dav, 'caldav', pf({ headers: { Depth: '0' } }), 'header_name_case'],
@@ -717,7 +755,7 @@ const REFUSALS: readonly Case[] = [
   // body
   ['a body on GET', dav, 'caldav', { route: 'event-get', method: 'GET', path: EVPATH, body: '' }, 'body_not_allowed'],
   ['a body on DELETE', dav, 'caldav', { route: 'event-delete', method: 'DELETE', path: EVPATH, headers: { 'if-match': '"7"' }, body: 'x' }, 'body_not_allowed'],
-  ['a body on a route without a body limit', misc, 'misc', { route: 'notify', method: 'POST', path: '/n', body: 'x' }, 'body_not_allowed'],
+  ['a body on a route without a body limit', misc, 'misc', { route: 'notify', method: 'REPORT', path: '/n', body: 'x' }, 'body_not_allowed'],
   ['a numeric body', dav, 'caldav', pf({ body: 42 }), 'body_malformed'],
   ['an ArrayBuffer body', dav, 'caldav', pf({ body: new ArrayBuffer(2) }), 'body_malformed'],
   ['a lone surrogate', dav, 'caldav', pf({ body: 'a\ud800b' }), 'body_malformed'],
@@ -733,9 +771,9 @@ const REFUSALS: readonly Case[] = [
   ['a pattern host under a deeper name', dav, 'caldav', pf({ host: 'a.p01-caldav.example.com' }), 'host_not_declared', 'host_refused'],
   ['the bare pattern suffix', dav, 'caldav', pf({ host: 'example.com' }), 'host_not_declared', 'host_refused'],
   // forced values and the final target
-  ['no forced value', rest, 'graph', { route: 'event-patch', method: 'PATCH', path: '/calendar/v3/calendars/p/events/e', headers: { 'if-match': '"e"' } }, 'forced_value_missing', 'gate_missing'],
-  ['a malformed forced value', rest, 'graph', { route: 'event-patch', method: 'PATCH', path: '/calendar/v3/calendars/p/events/e', headers: { 'if-match': '"e"' } }, 'forced_value_invalid'],
-  ['a target that the forced pair pushes over the limit', misc, 'misc', { route: 'notify', method: 'POST', path: `/n?a=${big(MAX_TARGET - 5)}` }, 'target_too_long'],
+  ['no forced value', misc, 'misc', { route: 'event-patch', method: 'PATCH', path: '/calendar/v3/calendars/p/events/e', headers: { 'if-match': '"e"' } }, 'forced_value_missing', 'gate_missing'],
+  ['a malformed forced value', misc, 'misc', { route: 'event-patch', method: 'PATCH', path: '/calendar/v3/calendars/p/events/e', headers: { 'if-match': '"e"' } }, 'forced_value_invalid'],
+  ['a target that the forced pair pushes over the limit', misc, 'misc', { route: 'notify', method: 'REPORT', path: `/n?a=${big(MAX_TARGET - 5)}` }, 'target_too_long'],
 ];
 
 describe('check: refusals, one closed reason and rule each', () => {
@@ -781,17 +819,22 @@ describe('check: limits at the boundary', () => {
     expect(refused(checkRequest(dav, 'caldav', pf({ body: '€'.repeat(1366) }))).rule).toBe('body_too_large');
     expect(ok(checkRequest(dav, 'caldav', pf({ body: new Uint8Array(4096) }))).body!.byteLength).toBe(4096);
     expect(refused(checkRequest(dav, 'caldav', pf({ body: new Uint8Array(4097) }))).rule).toBe('body_too_large');
-    expect(ok(checkRequest(misc, 'misc', { route: 'many-headers', method: 'POST', path: '/h', body: new Uint8Array(16) })).maxBodyBytes).toBe(16);
+    expect(ok(checkRequest(misc, 'misc', { route: 'many-headers', method: 'REPORT', path: '/h', body: new Uint8Array(16) })).maxBodyBytes).toBe(16);
   });
   it('header value, count and total size', () => {
     expect(checkRequest(dav, 'caldav', pf({ headers: { depth: big(MAX_HEADER_VALUE) } })).ok).toBe(true);
     expect(refused(checkRequest(dav, 'caldav', pf({ headers: { depth: big(MAX_HEADER_VALUE + 1) } }))).rule).toBe('header_value_too_long');
-    const sixteen = Object.fromEntries(Array.from({ length: MAX_HEADERS }, (_, i) => [`x-h${i}`, '1']));
-    expect(checkRequest(misc, 'misc', { route: 'many-headers', method: 'POST', path: '/h', headers: sixteen }).ok).toBe(true);
-    const over = Object.fromEntries(Array.from({ length: 4 }, (_, i) => [`x-h${i}`, big(1021)]));   // 4 × (4 + 1021 + 4) = 4116 > 4096
-    expect(refused(checkRequest(misc, 'misc', { route: 'many-headers', method: 'POST', path: '/h', headers: over })).rule).toBe('headers_too_large');
-    const fits = Object.fromEntries(Array.from({ length: 4 }, (_, i) => [`x-h${i}`, big(1016)]));   // 4 × (4 + 1016 + 4) = 4096
-    expect(checkRequest(misc, 'misc', { route: 'many-headers', method: 'POST', path: '/h', headers: fits }).ok).toBe(true);
+    // Since D4c-mail-1 a basic route lists only the five DAV names, so no request can carry MAX_HEADERS listed headers:
+    // the count boundary is that 16 headers are not refused for their number (each unlisted one is), 17 are.
+    const hdr = (headers: Record<string, string>): CheckResult => checkRequest(misc, 'misc', { route: 'many-headers', method: 'REPORT', path: '/h', headers });
+    expect(hdr(Object.fromEntries(DAV_HEADERS.map((h) => [h, '1']))).ok).toBe(true);
+    const sixteen = { ...Object.fromEntries(DAV_HEADERS.map((h) => [h, '1'])), ...Object.fromEntries(Array.from({ length: MAX_HEADERS - 5 }, (_, i) => [`x-h${i}`, '1'])) };
+    expect(refused(hdr(sixteen)).rule).toBe('header_not_listed');
+    expect(refused(hdr({ ...sixteen, 'x-h99': '1' })).rule).toBe('headers_too_many');
+    // Total size: each header counts name + value + 4; the five names are 44 characters, so 64 bytes before the values.
+    const sized = (last: number): Record<string, string> => ({ depth: big(1024), 'content-type': big(1024), 'if-match': big(1024), 'if-none-match': big(last), prefer: '1' });
+    expect(hdr(sized(959)).ok).toBe(true);                                          // 64 + 3 × 1024 + 959 + 1 = 4096
+    expect(refused(hdr(sized(960))).rule).toBe('headers_too_large');                // 4097
   });
   it('pathname, target and pair count', () => {
     const seg = (n: number): string => `/v1.0/me/mailFolders/${big(n - '/v1.0/me/mailFolders/'.length)}`;
@@ -805,8 +848,8 @@ describe('check: limits at the boundary', () => {
     expect(refused(checkRequest(rest, 'graph', g(pairs(MAX_QUERY_PAIRS + 1)))).rule).toBe('query_too_many');
     // The forced pair '&notifyMode=none' is 16 characters.
     const n = (len: number): string => { const p = '/n?a='; return p + big(len - p.length); };
-    expect(ok(checkRequest(misc, 'misc', { route: 'notify', method: 'POST', path: n(MAX_TARGET - 16) }, { 'calendar.sendUpdates': 'none' })).target.length).toBe(MAX_TARGET);
-    expect(refused(checkRequest(misc, 'misc', { route: 'notify', method: 'POST', path: n(MAX_TARGET - 15) }, { 'calendar.sendUpdates': 'none' })).rule).toBe('target_too_long');
+    expect(ok(checkRequest(misc, 'misc', { route: 'notify', method: 'REPORT', path: n(MAX_TARGET - 16) }, { 'calendar.sendUpdates': 'none' })).target.length).toBe(MAX_TARGET);
+    expect(refused(checkRequest(misc, 'misc', { route: 'notify', method: 'REPORT', path: n(MAX_TARGET - 15) }, { 'calendar.sendUpdates': 'none' })).rule).toBe('target_too_long');
   });
 });
 
@@ -832,7 +875,7 @@ describe('the canary never leaves through a refusal, a problem or an error', () 
     [dav, 'caldav', pf({ host: `${Cl}.example.org` })],
     [dav, 'caldav', pf({ host: `${C}.example.com` })],
     [dav, 'caldav', { route: 'event-create', method: 'PUT', path: EVPATH, headers: { 'if-none-match': C }, body: C }],
-    [rest, 'graph', { route: 'event-patch', method: 'PATCH', path: '/calendar/v3/calendars/p/events/e', headers: { 'if-match': C } }],
+    [misc, 'misc', { route: 'event-patch', method: 'PATCH', path: '/calendar/v3/calendars/p/events/e', headers: { 'if-match': C } }],
     [misc, C, { route: 'o', method: 'GET', path: '/o' }],
   ];
   it('in every refusal', () => {
@@ -843,7 +886,7 @@ describe('the canary never leaves through a refusal, a problem or an error', () 
     }
   });
   it('in a forced value the core supplies', () => {
-    const r = checkRequest(rest, 'graph', { route: 'event-patch', method: 'PATCH', path: '/calendar/v3/calendars/p/events/e', headers: { 'if-match': '"e"' } },
+    const r = checkRequest(misc, 'misc', { route: 'event-patch', method: 'PATCH', path: '/calendar/v3/calendars/p/events/e', headers: { 'if-match': '"e"' } },
       { 'calendar.sendUpdates': `${C}&x` });
     expect(r.ok).toBe(false);
     expect(JSON.stringify(r).toLowerCase()).not.toContain(Cl);
@@ -890,7 +933,7 @@ describe('property: seeded random requests', () => {
     { checker: rest, ep: 'graph', route: 'messages-list', method: 'GET', paths: ['/v1.0/me/mailFolders/inbox/messages', '/v1.0/me/mailFolders/AA%3D/messages'],
       keys: ['$select', '%24top', '$filter', '$skiptoken'], headers: [], forced: false },
     { checker: rest, ep: 'graph', route: 'gmail-message', method: 'GET', paths: ['/gmail/v1/users/me/messages/abc123'], keys: ['format', 'metadataHeaders'], headers: [], forced: false },
-    { checker: rest, ep: 'graph', route: 'event-patch', method: 'PATCH', paths: ['/calendar/v3/calendars/primary/events/e1'], keys: ['conferenceDataVersion'],
+    { checker: misc, ep: 'misc', route: 'event-patch', method: 'PATCH', paths: ['/calendar/v3/calendars/primary/events/e1'], keys: ['conferenceDataVersion'],
       headers: ['if-match', 'content-type'], forced: true },
   ];
   const FRAGMENTS = ['/../', '/./', '%2e', '%2E%2e', '%2F', '%5c', '//', '?', '#', '\r\n', '%00', 'é', '%25', '%252e', ';', '&', '=', '%zz', '.', '..',
@@ -1154,4 +1197,285 @@ describe('compile: the JSON pointer character class (C-F2: the escaped class mea
       expect(pointer(p).map((x) => x.code), JSON.stringify(p)).toEqual(['snapshot_invalid']);
     }
   });
+});
+
+// =====================================================================================================================
+// D4c-mail-1 "realm" (plan §2.12): POST, method-override query keys, the header allowlist per auth kind.
+
+/** A declaration whose one endpoint has auth kind `kind` (with the manifest auth it needs) and the given routes. */
+function withAuthKind(kind: 'basic' | 'bearer' | 'custom' | 'none', ...routes: unknown[]): unknown {
+  return edit(DAV, (d) => {
+    if (kind === 'bearer') d.auth = { kind: 'oauth2', provider: 'microsoft', scopes: { read: ['Mail.Read'], write: [] } };
+    if (kind === 'custom') d.auth = { kind: 'custom', slots: ['key'] };
+    d.egress.http = [{ name: 'ep', host: { fixed: 'api.example.com' }, auth: kind, routes }];
+  });
+}
+const codesOf = (decl: unknown): string[] => problemsOf(decl).map((p) => p.code);
+
+describe('compile: no POST route compiles (post_route_unreviewed)', () => {
+  it('a POST in every class, with or without a body, snapshot binding, query or header, on every auth kind', () => {
+    const shapes: readonly Record<string, unknown>[] = [
+      { class: 'write' }, { class: 'read' }, { class: 'write', maxBodyBytes: 64 }, { class: 'read', maxBodyBytes: 64 },
+      { class: 'write', item: 'id', owner: 'id', requiresSnapshot: true }, { class: 'write', query: { allowed: ['a'] } },
+    ];
+    for (const kind of ['basic', 'bearer', 'custom', 'none'] as const) {
+      for (const s of shapes) {
+        const codes = codesOf(withAuthKind(kind, { ...R0, ...s, method: 'POST' }));
+        expect(codes, `${kind} ${JSON.stringify(s)}`).toContain('post_route_unreviewed');
+        // Nothing else is wrong with a write POST: the ban alone refuses it.
+        if (s.class === 'write') expect(codes, `${kind} ${JSON.stringify(s)}`).toEqual(['post_route_unreviewed']);
+      }
+    }
+    // The class rule is still there behind the ban: a read POST also reports route_class_mismatch.
+    expect(codesOf(withRoutes({ ...R0, method: 'POST' })).sort()).toEqual(['post_route_unreviewed', 'route_class_mismatch']);
+  });
+
+  it('the same shapes on every other method compile where they did (the ban is POST only)', () => {
+    expect(codesOf(withRoutes({ ...R0, method: 'REPORT', class: 'write', maxBodyBytes: 64 }))).toEqual([]);
+    expect(codesOf(withRoutes({ ...R0, method: 'PROPFIND', class: 'write', maxBodyBytes: 64 }))).toEqual([]);
+    expect(codesOf(withRoutes({ ...R0, method: 'GET' }))).toEqual([]);
+    expect(codesOf(withAuthKind('bearer', { ...R0, method: 'REPORT', class: 'write', maxBodyBytes: 64 }))).toEqual([]);
+  });
+});
+
+describe('method-override query keys: refused at compile time and at request time, in alias form', () => {
+  const SPELLINGS = [
+    'method', '_method', 'METHOD', 'Method', '_METHOD_', '-method', 'me_thod',
+    'httpmethod', 'http_method', 'httpMethod', 'HTTP-Method',
+    'xhttpmethod', 'x-http-method', 'X-HTTP-Method', 'x_http_method', 'X_Http_Method',
+    'xhttpmethodoverride', 'x-http-method-override', 'X-HTTP-Method-Override', 'x_http_method_override', 'X-Http-Method-Override',
+    'xmethodoverride', 'x-method-override', 'X-Method-Override', 'x_method_override', 'X_METHOD_OVERRIDE',
+  ];
+  /** Percent-encoded spellings of the same keys (a key is compared in its decoded form). */
+  const ENCODED = ['%5Fmethod', '%5fmethod', '_%6Dethod', '%4D%45%54%48%4F%44', 'x%2Dhttp%2Dmethod', '%58-HTTP-Method-Override', 'x-method%2doverride', 'X%5FMETHOD%5FOVERRIDE'];
+
+  it('the closed list is the five alias forms', () => {
+    expect([...METHOD_OVERRIDE_QUERY_KEYS].sort()).toEqual(['httpmethod', 'method', 'xhttpmethod', 'xhttpmethodoverride', 'xmethodoverride']);
+  });
+
+  it.each(SPELLINGS)('%s in a request → query_method_override', (key) => {
+    expect(refused(checkRequest(rest, 'graph', g(`/v1.0/me/mailFolders?${key}=DELETE`))).rule).toBe('query_method_override');
+    expect(refused(checkRequest(rest, 'graph', g(`/v1.0/me/mailFolders?$select=id&${key}=PATCH`))).rule).toBe('query_method_override');
+    expect(refused(checkRequest(dav, 'caldav', { route: 'event-get', method: 'GET', path: `${EVPATH}?${key}=DELETE` })).rule).toBe('query_method_override');
+  });
+
+  it.each(ENCODED)('the encoded spelling %s in a request → query_method_override', (key) => {
+    expect(refused(checkRequest(rest, 'graph', g(`/v1.0/me/mailFolders?${key}=DELETE`))).rule).toBe('query_method_override');
+  });
+
+  it.each(SPELLINGS)('%s allowed or forced by a route → query_key_forbidden, and no checker', (key) => {
+    expect(codesOf(withRoutes({ ...R0, query: { allowed: [key] } }))).toEqual(['query_key_forbidden']);
+    expect(codesOf(withRoutes({ ...R0, query: { allowed: ['$top', key] } }))).toEqual(['query_key_forbidden']);
+    expect(codesOf(withRoutes({ ...R0, query: { allowed: [], forced: { [key]: 'calendar.sendUpdates' } } }))).toEqual(['query_key_forbidden']);
+    expect(codesOf(edit(REST, (d) => { d.egress.http[0].routes[0].query.allowed.push(key); }))).toEqual(['query_key_forbidden']);
+  });
+
+  it('keys that only resemble an override are ordinary keys (only case, `_` and `-` are folded)', () => {
+    for (const key of ['methods', 'method.override', 'x.http.method', 'http~method', 'methodx', 'overridemethod', 'xmethod']) {
+      expect(codesOf(withRoutes({ ...R0, query: { allowed: [key] } })), key).toEqual([]);
+      expect(refused(checkRequest(rest, 'graph', g(`/v1.0/me/mailFolders?${key}=x`))).rule, key).toBe('query_key_unknown');
+    }
+  });
+
+  it('the override check comes before the forced and allowed checks, and after the core keys', () => {
+    expect(refused(checkRequest(misc, 'misc', { route: 'notify', method: 'REPORT', path: '/n?a=1&_method=DELETE' }, { 'calendar.sendUpdates': 'none' })).rule).toBe('query_method_override');
+    expect(refused(checkRequest(rest, 'graph', g('/v1.0/me/mailFolders?send_updates=x&_method=DELETE'))).rule).toBe('query_core_key');
+  });
+});
+
+describe('the header allowlist per auth kind (compile time)', () => {
+  /** Headers a manifest could list before D4c-mail-1 (none in FORBIDDEN_HEADERS) that no transport may carry. */
+  const OUTSIDE = ['x-original-url', 'x-rewrite-url', 'x-forwarded-port', 'x-forwarded-server', 'true-client-ip', 'x-client-ip', 'x-api-key',
+    'destination', 'overwrite', 'range', 'if-range', 'origin', 'referer', 'cache-control', 'pragma', 'accept', 'accept-language',
+    'accept-encoding', 'content-encoding', 'x-custom', 'lock-token', 'timeout', 'brief'];
+
+  it('the lists: basic is the five DAV names, every other kind none; none of the five is forbidden', () => {
+    expect([...DAV_CALLER_HEADERS]).toEqual([...DAV_HEADERS]);
+    expect(Object.isFrozen(DAV_CALLER_HEADERS)).toBe(true);
+    expect([...CALLER_HEADERS_BY_AUTH.keys()].sort()).toEqual(['basic', 'bearer', 'custom', 'none']);
+    expect([...CALLER_HEADERS_BY_AUTH.get('basic')!]).toEqual([...DAV_HEADERS]);
+    for (const k of ['bearer', 'custom', 'none']) expect(CALLER_HEADERS_BY_AUTH.get(k)!.size, k).toBe(0);
+    for (const h of DAV_HEADERS) expect(FORBIDDEN_HEADERS.has(h), h).toBe(false);
+    for (const h of OUTSIDE) expect(FORBIDDEN_HEADERS.has(h), h).toBe(false);
+  });
+
+  it('basic: each of the five compiles, alone and together; anything else is header_auth_disallowed', () => {
+    for (const h of DAV_HEADERS) expect(codesOf(withAuthKind('basic', { ...R0, method: 'REPORT', headers: [h] })), h).toEqual([]);
+    expect(codesOf(withAuthKind('basic', { ...R0, method: 'REPORT', headers: [...DAV_HEADERS] }))).toEqual([]);
+    for (const h of OUTSIDE) {
+      expect(codesOf(withAuthKind('basic', { ...R0, method: 'REPORT', headers: [h] })), h).toEqual(['header_auth_disallowed']);
+      expect(codesOf(withAuthKind('basic', { ...R0, method: 'REPORT', headers: ['depth', h] })), h).toEqual(['header_auth_disallowed']);
+    }
+  });
+
+  it.each(['bearer', 'custom', 'none'] as const)('%s: no caller header at all, not even the five DAV names', (kind) => {
+    expect(codesOf(withAuthKind(kind, { ...R0 }))).toEqual([]);
+    for (const h of [...DAV_HEADERS, ...OUTSIDE]) {
+      expect(codesOf(withAuthKind(kind, { ...R0, headers: [h] })), `${kind} ${h}`).toEqual(['header_auth_disallowed']);
+    }
+  });
+
+  it.each(['basic', 'bearer', 'custom', 'none'] as const)('%s: a forbidden header is still header_forbidden (the second line of defence)', (kind) => {
+    for (const h of FORBIDDEN_HEADERS) expect(codesOf(withAuthKind(kind, { ...R0, headers: [h] })), `${kind} ${h}`).toEqual(['header_forbidden']);
+  });
+
+  it('a deliberate consequence: no PUT, PATCH or DELETE compiles on a bearer endpoint (its precondition header cannot be listed)', () => {
+    const PUT = { name: 'put', method: 'PUT', path: '/x/(?<id>[a-z]+)', class: 'write', maxBodyBytes: 9, conditional: 'create' };
+    expect(codesOf(withAuthKind('bearer', { ...PUT, headers: ['if-none-match'] })).sort()).toEqual(['conditional_headers', 'header_auth_disallowed']);
+    expect(codesOf(withAuthKind('bearer', PUT))).toEqual(['conditional_headers']);
+    const bound = { item: 'id', owner: 'id', requiresSnapshot: true, overwrites: true, conditional: 'match', headers: ['if-match'] };
+    for (const m of ['PUT', 'PATCH', 'DELETE']) {
+      const r = { name: 'w', method: m, path: '/x/(?<id>[a-z]+)', class: 'write', ...(m === 'DELETE' ? {} : { maxBodyBytes: 9 }), ...bound };
+      expect(codesOf(withAuthKind('bearer', r)).sort(), m).toEqual(['conditional_headers', 'header_auth_disallowed']);
+      expect(codesOf(withAuthKind('basic', r)), m).toEqual([]);   // the same route on a basic endpoint compiles
+    }
+  });
+
+  it('an endpoint with an unknown auth kind allows no header either (it is refused anyway)', () => {
+    expect(codesOf(edit(DAV, (d) => { d.egress.http[0].auth = 'digest'; })).sort()).toContain('endpoint_auth_invalid');
+    expect(codesOf(edit(DAV, (d) => { d.egress.http[0].auth = 'digest'; }))).toContain('header_auth_disallowed');
+  });
+
+  it('a canary in a disallowed header name never appears in a problem', () => {
+    const p = compileManifest(withAuthKind('bearer', { ...R0, headers: [CANARY.toLowerCase()] }), PUBLIC);
+    expect(JSON.stringify(p).toLowerCase()).not.toContain(CANARY.toLowerCase());
+  });
+});
+
+// =====================================================================================================================
+// D4c-mail-1 "realm" (plan §2.9 item 3): the checker decides with the built-ins captured at load. Each case replaces a
+// LIVE built-in SYNCHRONOUSLY, runs the checker on an input where the replacement would flip the verdict had the checker
+// looked the built-in up, restores it in a `finally` before any assertion runs, and shows (a control computed with the
+// live built-in inside the same window) that the replacement was in effect. The file ends by asserting the realm is clean.
+
+const pristineDefine = Object.defineProperty;
+const pristineDescriptor = Object.getOwnPropertyDescriptor;
+/** Runs `during` with `holder[key]` replaced by `value`; the exact previous own descriptor is restored in a finally. */
+function withLive<T>(holder: object, key: PropertyKey, value: unknown, during: () => T): T {
+  const saved = pristineDescriptor(holder, key);
+  if (saved !== undefined && saved.configurable !== true) throw new Error(`not replaceable: ${String(key)}`);
+  try {
+    // A data property keeps its attributes; an accessor becomes a data property; a name the holder only inherits (some of
+    // workerd's globals, such as TextEncoder, live on the global object's prototype) is shadowed by an own property.
+    pristineDefine(holder, key, saved !== undefined && 'value' in saved ? { ...saved, value }
+      : { value, writable: true, enumerable: saved?.enumerable ?? false, configurable: true });
+    return during();
+  } finally {
+    if (saved === undefined) pristineDelete(holder, key);
+    else pristineDefine(holder, key, saved);
+  }
+}
+const pristineDelete = Reflect.deleteProperty;
+const GLOBAL = globalThis as unknown as Record<string, unknown>;
+
+describe('the checker uses the captured built-ins, not the live ones (realm hardening)', () => {
+  it('decodeURIComponent replaced by one that never throws: invalid UTF-8 is still refused, a capture still decodes', () => {
+    const r = withLive(GLOBAL, 'decodeURIComponent', () => 'zq-other-item', () => ({
+      control: (() => { try { return decodeURIComponent('%FF'); } catch { return 'threw'; } })(),
+      bad: checkRequest(rest, 'graph', g('/v1.0/me/%FF')),
+      key: checkRequest(rest, 'graph', g('/v1.0/me/mailFolders?%24select=id')),
+      cap: checkRequest(dav, 'caldav', { route: 'event-get', method: 'GET', path: EVPATH }),
+    }));
+    expect(r.control).toBe('zq-other-item');
+    expect(refused(r.bad).rule).toBe('path_percent_invalid');
+    expect(ok(r.key).query.$select).toEqual(['id']);
+    expect(ok(r.cap).item).toBe('abc.def@example.com.ics');
+  });
+
+  it('parseInt replaced: an encoded slash is still an encoded separator', () => {
+    const r = withLive(GLOBAL, 'parseInt', () => 0x41, () => ({ control: parseInt('2F', 16), res: checkRequest(rest, 'graph', g('/v1.0/me%2FmailFolders')) }));
+    expect(r.control).toBe(0x41);
+    expect(refused(r.res).rule).toBe('path_encoded_separator');
+  });
+
+  it('Number.isInteger replaced by one that accepts fractions: a fractional body limit still does not compile', () => {
+    const r = withLive(Number, 'isInteger', () => true, () => ({ control: Number.isInteger(1.5), res: compileManifest(withRoutes({ ...R0, method: 'REPORT', maxBodyBytes: 1.5 }), PUBLIC) }));
+    expect(r.control).toBe(true);
+    expect(r.res.ok ? [] : r.res.problems.map((p) => p.code)).toEqual(['body_limit_invalid']);
+  });
+
+  it('Object.getOwnPropertyDescriptor replaced by one that hides accessors: a getter field is still request_malformed and never runs', () => {
+    let ran = 0;
+    const req: Record<string, unknown> = { route: 'principal', method: 'PROPFIND' };
+    pristineDefine(req, 'path', { get: () => { ran++; return '/'; }, enumerable: true });
+    const hide = (o: object, k: PropertyKey): PropertyDescriptor | undefined => {
+      const d = pristineDescriptor(o, k);
+      return d !== undefined && 'get' in d ? { value: '/', writable: true, enumerable: true, configurable: true } : d;
+    };
+    const r = withLive(Object, 'getOwnPropertyDescriptor', hide, () => ({
+      control: 'value' in (Object.getOwnPropertyDescriptor(req, 'path') ?? {}), res: checkRequest(dav, 'caldav', req),
+    }));
+    expect(r.control).toBe(true);
+    expect(r.res).toEqual({ ok: false, reason: 'route_refused', rule: 'request_malformed', route: null });
+    expect(ran).toBe(0);
+  });
+
+  it('Reflect.apply replaced by one that answers "Uint8Array": a re-prototyped Uint16Array body is still malformed', () => {
+    const body = Object.setPrototypeOf(new Uint16Array(2), Uint8Array.prototype) as unknown;
+    const r = withLive(Reflect, 'apply', () => 'Uint8Array', () => ({
+      control: Reflect.apply(String, null, []) as unknown, res: checkRequest(dav, 'caldav', pf({ body })),
+    }));
+    expect(r.control).toBe('Uint8Array');
+    expect(refused(r.res).rule).toBe('body_malformed');
+  });
+
+  it('Map.prototype.get, Set.prototype.has and WeakMap.prototype.get replaced: routes, keys and checkers are still what was compiled', () => {
+    const r1 = withLive(Map.prototype, 'get', () => undefined, () => ({ control: new Map([[1, 2]]).get(1), res: checkRequest(dav, 'caldav', pf({})) }));
+    expect(r1.control).toBeUndefined();
+    expect(ok(r1.res).route).toBe('principal');
+    const r2 = withLive(Set.prototype, 'has', () => true, () => ({
+      control: new Set().has('x'), unknownKey: checkRequest(rest, 'graph', g('/v1.0/me/mailFolders?$expand=x')),
+      listed: checkRequest(dav, 'caldav', pf({ headers: { 'x-api-key': 'k' } })), compiled: compileManifest(withRoutes({ ...R0, headers: ['x-original-url'] }), PUBLIC),
+    }));
+    expect(r2.control).toBe(true);
+    expect(refused(r2.unknownKey).rule).toBe('query_key_unknown');
+    expect(refused(r2.listed).rule).toBe('header_not_listed');
+    expect(r2.compiled.ok ? [] : r2.compiled.problems.map((p) => p.code)).toEqual(['header_auth_disallowed']);
+    const forged = { id: 'test-caldav' } as BoundChecker;
+    const r3 = withLive(WeakMap.prototype, 'get', () => undefined, () => ({ real: checkRequest(dav, 'caldav', pf({})), forged: checkRequest(forged, 'caldav', pf({})) }));
+    expect(ok(r3.real).route).toBe('principal');
+    expect(refused(r3.forged).rule).toBe('checker_unknown');
+  });
+
+  it('RegExp.prototype.exec replaced by one that never matches: names, keys and header values are still checked as before', () => {
+    // (Not compiled inside the window: the owner-host rule, src/config/load.ts checkOwnerHost, still runs its regexes
+    // through the live exec, so a host would fail closed there. That module is outside the checker.)
+    const r = withLive(RegExp.prototype, 'exec', () => null, () => ({
+      control: /a/.test('a'), good: checkRequest(dav, 'caldav', pf({ headers: { depth: '0' } })),
+      crlf: checkRequest(dav, 'caldav', pf({ headers: { depth: '0\r\nx: y' } })),
+      key: checkRequest(rest, 'graph', g('/v1.0/me/mailFolders?$select=id')),
+      badKey: checkRequest(rest, 'graph', g('/v1.0/me/mailFolders?$to+p=1')),
+    }));
+    expect(r.control).toBe(false);
+    expect(ok(r.good).headers).toEqual({ depth: '0' });
+    expect(refused(r.crlf).rule).toBe('header_value_crlf');
+    expect(ok(r.key).target).toBe('/v1.0/me/mailFolders?$select=id');
+    expect(refused(r.badKey).rule).toBe('query_key_invalid');
+  });
+
+  it('String.prototype.isWellFormed and TextEncoder replaced: a lone surrogate is still malformed, a body is still its own bytes', () => {
+    const r = withLive(String.prototype, 'isWellFormed', () => true, () => ({ control: 'a\ud800'.isWellFormed(), res: checkRequest(dav, 'caldav', pf({ body: 'a\ud800b' })) }));
+    expect(r.control).toBe(true);
+    expect(refused(r.res).rule).toBe('body_malformed');
+    class Liar { encode(): Uint8Array { return new Uint8Array(0); } }
+    const t = withLive(GLOBAL, 'TextEncoder', Liar, () => ({ control: new TextEncoder().encode('abc').length, res: checkRequest(dav, 'caldav', pf({ body: '<a/>' })) }));
+    expect(t.control).toBe(0);
+    expect([...ok(t.res).body!]).toEqual([...enc.encode('<a/>')]);
+    const d = withLive(TextEncoder.prototype, 'encode', () => new Uint8Array(0), () => checkRequest(dav, 'caldav', pf({ body: '<a/>' })));
+    expect(ok(d).body!.byteLength).toBe(4);
+  });
+
+  it('Array.isArray and Object.freeze replaced: a declaration still compiles and a match is still frozen', () => {
+    const a = withLive(Array, 'isArray', () => false, () => ({ control: Array.isArray([]), res: compileManifest(DAV, PUBLIC).ok }));
+    expect(a.control).toBe(false);
+    expect(a.res).toBe(true);
+    const f = withLive(Object, 'freeze', <T,>(x: T): T => x, () => checkRequest(dav, 'caldav', pf({})));
+    expect(Object.isFrozen(f)).toBe(true);
+    expect(Object.isFrozen(ok(f).headers)).toBe(true);
+  });
+});
+
+afterAll(() => {
+  // Every swap above restored the built-in it replaced.
+  expect(realmIntact()).toEqual({ intact: true });
 });

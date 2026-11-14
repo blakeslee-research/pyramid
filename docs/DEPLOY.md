@@ -15,7 +15,7 @@ Commands use `pnpm exec wrangler …` because Wrangler is a project dependency. 
 
 > ⚠️ **Before you start: the agent-exfiltration warning.** Any other internet-capable tool or connector that is active in the same agent session as this bridge can carry data read through the bridge out of your control. The bridge cannot prevent that. Read [SECURITY.md](SECURITY.md) and decide in step 4 which read capabilities you actually want.
 
-Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · Security checklist
+Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · 18 Updating a live deployment: D4c-0c (remove) · 19 Updating a live deployment: D4c-mail-1 (realm) · 20 Updating a live deployment: D4c-mail-2 (iCloud mail category) · Security checklist
 
 ---
 
@@ -369,7 +369,7 @@ pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode imme
 
   Keep it with the version id you noted. If the store itself ever had to be restored, Durable Object point-in-time recovery can only be started from code, and it needs that time.
 - After deploying, sign in with a passkey **first**, then check that the owner page reads `Storage schema v4 (oldest compatible code: v3; this code: v4)`.
-- Roll back **at most one step**, to D2. D2 opens the v4 store because v4 records oldest compatible code v3. After a rollback to D2 the owner page reads `Storage schema v4 (oldest compatible code: v3; this code: v3)`; that is expected and not a fault. The rollback rehearsal compares the previous deploy step with the current tree (for D3 that was D2; since D4c-0b it is D4c-0a); its expected values are constants at the top of `test/e2e/rollback-rehearsal.sh`, which each schema step updates. Never roll back from D3 to anything older than D2: code from before D0 refuses a store newer than itself, and every sign-in would then fail.
+- Roll back **at most one step**, to D2. D2 opens the v4 store because v4 records oldest compatible code v3. After a rollback to D2 the owner page reads `Storage schema v4 (oldest compatible code: v3; this code: v3)`; that is expected and not a fault. The rollback rehearsal compares the previous deploy step with the current tree (for D3 that was D2; for D4c-0b it was D4c-0a; since D4c-0c it is D4c-0b); its expected values are constants at the top of `test/e2e/rollback-rehearsal.sh`, which each schema step updates. Never roll back from D3 to anything older than D2: code from before D0 refuses a store newer than itself, and every sign-in would then fail.
 - Never edit the store by hand (no SQL against the Durable Object, no deleting rows or tables). A rollback needs no data change.
 
 ## 8. Check the domain
@@ -586,7 +586,9 @@ To stop agents from reading a work account, set its switch back to `"false"` and
 
 ## 15. Updating a live deployment: D4c-0 (the request checker, observing)
 
-Sections 1–14 take you from nothing to a working connector. This section is for a deployment that is already live. It is the checklist for **D4c-0 ("machinery")**, the first of four deploys that move mail, calendar and contacts onto the gateway's connector layer ([GATEWAY-DESIGN.md §6.11](GATEWAY-DESIGN.md#611-what-ships-in-d4c-0-the-checker-in-observe-mode-and-the-routes-as-declared) and §13.7). Deploy it from a committed checkout, the way you deployed the response-mode update before it.
+Sections 1–14 take you from nothing to a working connector. This section is for a deployment that is already live. It is the checklist for **D4c-0 ("machinery")**, the first of six deploys that move mail, calendar and contacts onto the gateway's connector layer (this one, three mail steps, and one each for calendar and contacts, with the small steps of sections 16 to 18 between this one and the first mail step; [GATEWAY-DESIGN.md §6.11](GATEWAY-DESIGN.md#611-what-ships-in-d4c-0-the-checker-in-observe-mode-and-the-routes-as-declared) and §13.7). Deploy it from a committed checkout, the way you deployed the response-mode update before it.
+
+> **Committed deploy steps still to do, in order.** The deploys that follow D4c-0 are each built and committed on their own, and each is deployed and confirmed on its own, in this order: first D4c-0a (commit `daa6545`, [section 16](#16-updating-a-live-deployment-d4c-0a-the-etag-fix)), then D4c-0b (commit `8208478`, [section 17](#17-updating-a-live-deployment-d4c-0b-remove-storage)), then D4c-0c (commit `e5e1791`, [section 18](#18-updating-a-live-deployment-d4c-0c-remove)), then D4c-mail-1 (commit `20dd784`, [section 19](#19-updating-a-live-deployment-d4c-mail-1-realm)), then D4c-mail-2 (the commit that adds [section 20](#20-updating-a-live-deployment-d4c-mail-2-icloud-mail-category)). Skip a step you have already deployed and confirmed. Never deploy two of them in one step, and never deploy a later one before the one before it is confirmed; in particular, D4c-0c must never go out together with D4c-0b, D4c-mail-1 must never go out together with D4c-0c, and D4c-mail-2 must never go out together with D4c-mail-1.
 
 ### What this deploy changes
 
@@ -670,7 +672,7 @@ Also check that **none** of these appear, because they are failures of the bridg
 
 ### Repeat the log check after about a day
 
-Do the same searches again after about a day of normal use. **Clean logs are what allow the next deploy**, which is the first one that enforces the checker (D4c-mail). Lines may appear then that did not appear during your checks, because they come from addresses and servers you did not touch. Mail through Microsoft and Google cannot appear in the logs (nothing is linked), so those routes are covered by the automated replay of recorded traffic only.
+Do the same searches again after about a day of normal use. **Clean logs are what allow the first deploy that enforces the checker**, which is D4c-mail-3, and it enforces for Graph and Gmail only (calendar and contacts enforce in their own later deploys). The deploys before it, starting with D4c-0a, do not enforce anything. Lines may appear then that did not appear during your checks, because they come from addresses and servers you did not touch. Mail through Microsoft and Google cannot appear in the logs (nothing is linked), so those routes are covered by the automated replay of recorded traffic only.
 
 ### Rolling back D4c-0
 
@@ -684,7 +686,7 @@ Then sign in with a passkey. There is **nothing to undo in storage**: this deplo
 
 ## 16. Updating a live deployment: D4c-0a (the etag fix)
 
-This section is for a deployment that already runs D4c-0 (section 15). D4c-0a is a small fix, deployed on its own between D4c-0 and D4c-mail ([GATEWAY-DESIGN.md §13.7](GATEWAY-DESIGN.md#137-expand-then-contract-sequence-decision-13)). It exists because one step of the D4c-0 checklist failed: changing the title of the just-created test calendar event, and then deleting it, were both refused with a conflict. Nothing was overwritten or lost.
+This section is for a deployment that already runs D4c-0 (section 15). D4c-0a is a small fix, deployed on its own between D4c-0 and D4c-mail-1 ([GATEWAY-DESIGN.md §13.7](GATEWAY-DESIGN.md#137-expand-then-contract-sequence-decision-13)). It exists because one step of the D4c-0 checklist failed: changing the title of the just-created test calendar event, and then deleting it, were both refused with a conflict. Nothing was overwritten or lost.
 
 The cause is older than D4c-0. iCloud can report an event's ETag in weak form (a `W/` prefix, as in `W/"x"`) when the event is read directly, and in strong form (`"x"`) in listings and on create. The bridge compared the two as plain strings and sent the value you gave it as the write's precondition, so no etag could work: the strong one failed the comparison, and the weak one passed it but can never satisfy a precondition. The test event ("Pyramid test event 2") is still on your calendar with its original title. Each of the two attempts that got as far as iCloud stored a backup of the unchanged event; that is harmless and the backup expires on its own.
 
@@ -755,11 +757,11 @@ Then sign in with a passkey. There is **nothing to undo in storage**: this deplo
 
 ## 17. Updating a live deployment: D4c-0b (remove storage)
 
-This section is for a deployment that already runs D4c-0a (section 16). D4c-0b is the first of two small deploys, made on their own between D4c-0a and D4c-mail ([GATEWAY-DESIGN.md §13.7](GATEWAY-DESIGN.md#137-expand-then-contract-sequence-decision-13), decisions 43 to 46), that let your AI client remove mail by moving it to Archive instead of Trash, with a switch on the owner page for choosing Trash instead. D4c-0b only prepares storage for that.
+This section is for a deployment that already runs D4c-0a (section 16). D4c-0b is the first of two small deploys, made on their own between D4c-0a and D4c-mail-1 ([GATEWAY-DESIGN.md §13.7](GATEWAY-DESIGN.md#137-expand-then-contract-sequence-decision-13), decisions 43 to 46), that let your AI client remove mail by moving it to Archive instead of Trash, with a switch on the owner page for choosing Trash instead. D4c-0b only prepares storage for that.
 
 > **D4c-0a must be live, and its checks passed, before you deploy D4c-0b.** D4c-0b contains D4c-0a, so deploying it first would deploy both at once, and a failed check could not be traced to one of them. Deploy D4c-0a on its own and confirm it first.
 >
-> **The next deploy, D4c-0c (the `remove` action and the owner-page switch), must never be combined with this one.** It must not go out in the same step as D4c-0b, or before you have confirmed D4c-0b: callers must never ship alongside the storage methods they use. D4c-0c is not built yet; it is built only after D4c-0b is live.
+> **The next deploy, D4c-0c (the `remove` action and the owner-page switch), must never be combined with this one.** It must not go out in the same step as D4c-0b, or before you have confirmed D4c-0b: callers must never ship alongside the storage methods they use. D4c-0c is built and committed after D4c-0b: it is the next deploy step ([section 18](#18-updating-a-live-deployment-d4c-0c-remove)), and you deploy it only after D4c-0b is live and confirmed.
 
 ### What this deploy changes
 
@@ -827,6 +829,286 @@ pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode imme
 ```
 
 Then sign in with a passkey. There is **nothing to undo in storage**. The D4c-0a code opens the version 5 store: the stored version, 5, is above its own code version, 4, but the stored oldest compatible code, 3, is not, so it opens the store, writes nothing, and never writes the version downward. Reading the control record only carries the extra column along, every update names its own columns, and nothing in D4c-0a calls the new methods. Rolling forward again finds version 5 and runs nothing, so a stored value survives. After a rollback the owner page reads `Storage schema v5 (oldest compatible code: v3; this code: v4)`; that is expected and not a fault. **Never roll back further than one step** (see [Rolling back](#rolling-back)). Roll back for a failed sign-in, a failed check above, or one of the log failures listed under "Check the logs". Do not edit the Durable Object's storage by hand: a rollback needs no data change.
+
+## 18. Updating a live deployment: D4c-0c (remove)
+
+This section is for a deployment that already runs D4c-0b (section 17). D4c-0c is the second of the two small deploys, made on their own between D4c-0a and D4c-mail-1 ([GATEWAY-DESIGN.md §13.7](GATEWAY-DESIGN.md#137-expand-then-contract-sequence-decision-13), decisions 43 to 46), that let your AI client remove mail by moving it to Archive instead of Trash, with a switch on the owner page for choosing Trash instead. D4c-0b prepared the storage; D4c-0c adds the `remove` action and the switch, and is the first deploy that uses it.
+
+> **D4c-0b must be live, and its checks passed, before you deploy D4c-0c.** Confirm it first: sign in with a passkey and check that the owner page's storage-schema line reads `Storage schema v5 (oldest compatible code: v3; this code: v5)`.
+>
+> **Never combine D4c-0c with D4c-0b.** Do not deploy them in the same step, and do not deploy D4c-0c before you have confirmed D4c-0b. D4c-0c calls the two storage methods that D4c-0b added, and callers must never ship in the same step as the methods they call: for a short time after a deploy, a new Worker can reach a storage object that still runs the older code, and a call to a method that is not there yet would fail. Deploy D4c-0b on its own, confirm it, and only then deploy this.
+
+### What this deploy changes
+
+- **`mail_update` gains a `remove` action.** It is the action to use when the AI client is asked to remove or delete an email. The owner's setting decides where the mail goes: **Archive** by default, or **Trash** if you choose it on the owner page. The setting is read only when a call uses `remove`. Per message: a draft goes to Trash (drafts are not archived); a message already in Trash stays there; a message already in Archive stays there when Archive is chosen, and goes to Trash when Trash is chosen; any other message goes to Archive or to Trash. Nothing is deleted permanently.
+- **The result says where each message went.** A `remove` call's result has a `removal` label for each message (`archived`, `trashed`, `draft_trashed`, `already_archived` or `already_in_trash`), `removeTo` (`archive` or `trash`) and a plain `outcome` sentence. No other call's result changes.
+- **A missing Archive folder is refused.** If Archive is chosen and the iCloud account has no usable Archive folder, `remove` is refused with `unsupported` (reason `folder_role_missing`) and nothing is moved or changed, before any quota is counted. The client is told not to use Trash instead. Check for the folder in step 3 of the verification below.
+- **The audit shows the destination.** A successful `remove` is audited with the decision `remove:archive` or `remove:trash`; every other `mail_update` is audited as before.
+- **New tool texts.** The tool is titled "Flag, move or remove emails". Its description and the descriptions of `remove` and `trash` tell the client to use `remove` when asked to remove or delete mail, and `trash` only when you explicitly ask for Trash.
+- **The owner page has a "Removed mail" section**, between "Connect Claude" and "OAuth client". It says where removed mail goes, and has one button to switch to the other place (switching to Trash asks for a confirmation; switching back does not), and a note. If the setting cannot be read, it says so and offers no button. The page's two new actions are protected like its other buttons (session, CSRF token, `Origin` check and a single-use token).
+
+### What it does not change
+
+No storage-schema change (still v5), no new Durable Object method (it uses the two that D4c-0b added), no new error code, no new quota kind, no change to `wrangler.jsonc`, to your variables or to your secrets, and no change to the number of tools (19) or to the account information. `trash`, `moveTo`, `markRead` and `flagged` work exactly as before, and none of them reads the setting. A removal counts as a mail update toward `LIMIT_MAIL_UPDATES_PER_DAY`, and a message that lands in Trash counts toward `LIMIT_MAIL_TRASH_PER_DAY` (a message that goes to Archive does not); the limits are optional and none is set by default. The owner page still cannot change the allowlist, the capability switches, the policies or the limits: the one preference it now stores widens nothing, because an AI client can already put mail in Trash with `trash` and `moveTo`. The request checker of section 15 still only observes.
+
+### Deploy
+
+1. Before deploying: confirm that D4c-0b is live and that its checks passed. Then run your AI client's account information tool and **save its output**, and note the owner page's storage-schema line (it reads v5, and stays v5) and the audit and backup counts, as in section 15. Have a few test emails ready in your inbox, and one test draft (or ask the client to save one).
+2. Run the checked deploy and note the **rollback target** (the D4c-0b version) and the UTC time it prints:
+
+   ```bash
+   pnpm deploy:checked
+   ```
+
+   The rehearsal inside it pairs D4c-0b with this tree. Both are schema v5, so it checks that a one-step rollback opens the store and changes nothing in it: after its second step it writes the non-default choice (Trash) into the stored control record, and compares the whole record, not only the new column, across the rollback and the roll-forward. It prints four step lines (`rehearsal: step 1/4 (D4c-0b on an empty store): OK …` through `rehearsal: step 4/4 (D4c-0c reopens the store: roll forward again): OK …`) and ends with `rehearsal: OK — D4c-0b -> D4c-0c -> D4c-0b -> D4c-0c on one persisted store (…)`. If it fails, its last line says `rehearsal: it is NOT safe to deploy D4c-0c (schema v5) until this rehearsal passes: a one-step rollback to D4c-0b might not open its store.` Do not deploy, and do not skip the rehearsal.
+
+Do not:
+
+- deploy D4c-0c in the same step as D4c-0b, or before D4c-0b is live and confirmed;
+- roll back more than one step;
+- use split or gradual deployments (`wrangler versions deploy` with percentages);
+- edit the Durable Object's storage by hand.
+
+### Verify, in this order
+
+Stop and roll back at the first real failure (see "Rolling back D4c-0c" below). Use test emails and a test draft; remove nothing you want to keep.
+
+1. **Sign in on the owner page with a passkey. This first.** The storage-schema line is unchanged (v5).
+2. **The owner page shows a "Removed mail" section** between "Connect Claude" and "OAuth client". It says that removed mail goes to **Archive**, and has a "Send to Trash instead" button. Do not click it yet.
+3. **Ask your AI client for your mail folders** (`mail_list_folders`) and confirm that one of them has the role `archive`. If none does, create a folder named Archive in iCloud Mail, or choose Trash on the owner page, before going on. Without an Archive folder, every removal is refused while Archive is chosen (nothing is lost or moved).
+4. **Ask the client to remove a test email** ("delete this email"). The result says it was archived (`removal` is `archived`, and the `outcome` reads "Removed: 1 moved to Archive. The owner has chosen Archive for removed mail. Nothing was deleted permanently."), and Apple Mail shows the email in Archive and no longer in the Inbox.
+5. **Ask again for the same email** (the client uses the new id from the first result). The result says it is already in Archive ("1 already in Archive, left there"), and nothing moves.
+6. **Ask the client to delete a test draft.** The draft goes to Trash, and the result says that drafts are not archived ("1 draft(s) moved to Trash (drafts are not archived)").
+7. **Ask explicitly for Trash for another test email** ("move it to the Trash"). It goes to Trash.
+8. **On the owner page, click "Send to Trash instead"** and confirm the prompt: the page says "Removed mail now goes to Trash." and now offers "Send to Archive instead". Ask the client to remove a test email: it goes to Trash, and the result says so. Then click "Send to Archive instead" (no prompt): the page says "Removed mail now goes to Archive." and the section says Archive again.
+9. **The owner page's audit table** lists the removals with the decisions `remove:archive` (steps 4, 5 and 6) and `remove:trash` (step 8), and the plain `trash` call of step 7 with no decision.
+10. The AI client's account information is **identical** to the copy you saved.
+11. **Check the logs** (next subsection).
+
+### Check the logs
+
+Watch live with `pnpm exec wrangler tail` while you do the checks above, as in section 15, and afterwards search the Cloudflare dashboard (Workers & Pages → Observability). Every line of one tool call carries the same `cid`.
+
+**It is working** when you see, for the switch clicks of step 8, one `"event":"owner_action"` line with `"decision":"mail-remove-trash"` and one with `"decision":"mail-remove-archive"`, and for each removal and the `trash` call, one `"event":"tool_call"` line with `"tool":"mail_update"` and `"code":"ok"`.
+
+**Report these** (copy the line and the step that produced it):
+
+| Search | Meaning and action |
+|---|---|
+| `"event":"tool_call"` with `"tool":"mail_update"` and `"code":"unsupported"` on a removal | The account has no usable Archive folder (or no Trash folder, or the server cannot move mail). This is not a fault of the deploy. Create a folder named Archive in iCloud Mail, or choose Trash on the owner page, and repeat the step |
+| `"reason":"state_method_missing"` (on an `internal_error` line, or an `owner_action` warning) | The storage object does not have the methods D4c-0b should have added, so D4c-0b is not live. Roll back and report |
+| `"reason":"remove_setting_unavailable"` (event `internal_error`) | A removal could not read the owner's setting and moved nothing. Roll back and report |
+| `"reason":"remove_setting_invalid"` (event `internal_error`) | The stored setting is neither `archive` nor `trash`; a removal moved nothing. Roll back and report |
+| `"reason":"mail_remove_read_failed"` (event `owner_action`, level `warn`) | The owner page could not read the setting and said "unavailable". Roll back and report |
+
+Section 15's checks still apply: none of its four failure searches should appear (`"code":"upstream_auth_failed"`, `"event":"circuit"`, `"reason":"state_method_missing"`, `"reason":"policy_unavailable"`), and a checker line is a finding, not a reason to roll back. The log check after about a day, owed from D4c-0, is still owed.
+
+### Rolling back D4c-0c
+
+Roll back **one step**, to the version `deploy:checked` printed as the rollback target (the D4c-0b version), with the same command as in section 15:
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+Then sign in with a passkey. There is **nothing to undo in storage**: this deploy changes no schema and adds no storage method. D4c-0b still has the two methods and nothing calls them, and the choice you stored stays where it is (it is used again when you roll forward). After a rollback, the owner page has no "Removed mail" section and no switch; the AI client's `remove` is refused as an unknown field (`invalid_input`, field `remove`, reason `unknown_field`) and nothing moves, while `trash`, `moveTo` and flag changes work as before; the tool is titled "Flag, move or trash emails" again; and a click on a "Removed mail" button of an owner page that was opened before the rollback is refused as an unknown action (nothing changes: open the page again), while that page's other buttons still work. The storage-schema line still reads `Storage schema v5 (oldest compatible code: v3; this code: v5)`. Mail that was archived or trashed stays where it is. **Never roll back further than one step** (see [Rolling back](#rolling-back)): a rollback to D4c-0a is a second step and is not supported. Roll back for a failed sign-in, a failed check above that is not a missing Archive folder, or one of the log failures listed under "Check the logs". Do not edit the Durable Object's storage by hand: a rollback needs no data change.
+
+## 19. Updating a live deployment: D4c-mail-1 (realm)
+
+This section is for a deployment that already runs D4c-0c (section 18). D4c-mail-1 ("realm") is the first of three steps that move mail onto the gateway's connector layer ([GATEWAY-DESIGN.md §13.7](GATEWAY-DESIGN.md#137-expand-then-contract-sequence-decision-13), decisions 47 and 48). It hardens the code that connector modules will share, finishes the connector contract, and adds a runtime check that only logs. There is no connector code behind it, and it changes nothing you can see. The next two steps (the mail category with the iCloud mail connectors, then the linked-mail connectors) are planned, and each will be deployed on its own after this one is confirmed. *(2026-11-14: the first of them, D4c-mail-2, is built; section 20 is its checklist.)*
+
+> **D4c-0c must be live, and its checks passed, before you deploy D4c-mail-1.** Confirm it first: sign in with a passkey, and check that the owner page shows the "Removed mail" section and the storage-schema line `Storage schema v5 (oldest compatible code: v3; this code: v5)`. D4c-mail-1 contains D4c-0c, so deploying it before D4c-0c is confirmed would deploy both at once. Section 15 lists the pending steps in order; never deploy two of them in one step.
+
+### What this deploy changes
+
+- **Nothing you can see.** Tools, results, the owner page and the number of tools (19) behave as before, and the requests the bridge sends to iCloud are the same.
+- **A new check that logs and refuses nothing (decision 48).** The code now records, when the Worker starts, the JavaScript built-ins that the gateway's security checks rely on, and on the first authenticated request each Worker instance serves to the MCP endpoint, of any kind (not only a tool call: the MCP library builds the server for each request, and building it asks which services are available, which builds them), it checks that none has been replaced. If one has, it writes **one** error line and carries on exactly as before: no request is refused and no result changes. A later deploy will make it refuse, once the logs have been clean.
+- **Rules for the connector layer that no request meets yet.** The request checker will refuse a `POST` route, a method-override query key and a route header its endpoint's kind does not allow. All eight declared connectors already comply and compile unchanged, and the checker still only watches the live calendar and contacts traffic, as in section 15.
+- **Hardening of the code connector modules will share.** The built-ins are captured first, the values connector modules may import are frozen, and the IMAP arguments a connector passes are copied. No request changes, because no connector code runs yet.
+- **The fallback for mail logins is removed.** Mail logins come from the account's mail binding only. If the binding cannot be read, mail now answers `disabled` before any connection, where it used to log in with the old derivation. This cannot happen with your configuration: the configuration check inside `pnpm run deploy:checked` (`pnpm check:config`) reports such a configuration before a deploy, and it must pass.
+- **The audit can carry an account.** Nothing passes one yet, so every audit row is stored exactly as before.
+
+### What it does not change
+
+No storage-schema change (still v5), no new Durable Object method, nothing newly stored, no change to `wrangler.jsonc`, to your variables or to your secrets, no change to what the agent may do, to the account information, to the owner page or to the `remove` action and the "Removed mail" switch of section 18. The hosts the bridge may contact are the same, and the request checker of section 15 keeps watching.
+
+**Do not link a work account yet.** Linking is paused (section 14), nothing is linked, and no connector code is live.
+
+### Deploy
+
+1. Before deploying: confirm that D4c-0c is live and that its checks passed. Then run your AI client's account information tool and **save its output**, and note the owner page's storage-schema line (it reads v5, and stays v5) and the audit and backup counts, as in section 15. Have a few test emails ready in your inbox and one test draft (or ask the client to save one), and make sure your account has an Archive folder (step 3 of section 18).
+2. Run the checked deploy and note the **rollback target** (the D4c-0c version) and the UTC time it prints:
+
+   ```bash
+   pnpm run deploy:checked
+   ```
+
+   The boot check inside it now also proves that the Worker still starts with the new first module: a built-in missing from the runtime would stop the Worker from loading, with an exception whose message starts `intrinsics:`, and the deploy would be refused. The rollback rehearsal is relabelled for this step: it pairs the D4c-0c version (commit `e5e1791`) with the tree being deployed, both schema v5 because this deploy adds no schema change, so its step lines carry the labels D4c-0c and D4c-mail-1. It must end with a line that starts `rehearsal: OK` and reads `rehearsal: OK — D4c-0c -> D4c-mail-1 -> D4c-0c -> D4c-mail-1 on one persisted store`, followed by the commit and the checkout it used in parentheses. If it fails, its last line says it is not safe to deploy: do not deploy, and do not skip the rehearsal.
+
+Do not:
+
+- deploy D4c-mail-1 in the same step as D4c-0c, or before D4c-0c is live and confirmed;
+- roll back more than one step;
+- use split or gradual deployments (`wrangler versions deploy` with percentages);
+- edit the Durable Object's storage by hand.
+
+### Verify, in this order
+
+Stop and roll back at the first real failure (see "Rolling back D4c-mail-1" below). Use test emails and a test draft; remove nothing you want to keep.
+
+1. **Sign in on the owner page with a passkey. This first.** The storage-schema line is unchanged (v5), and the "Removed mail" section is still there.
+2. The AI client's account information is **identical** to the copy you saved.
+3. **Mail:** list your mail folders (this reads the folder view that this deploy froze: the entries and the roles of the folders), then search, then open a message. This is also the check of the login change: the IMAP login now comes from the binding only.
+4. **Mail:** mark a message read, then unread.
+5. **Mail:** save a draft, then delete it.
+6. **Mail:** ask the client to remove a test message ("delete this email"). It goes to Archive, and the result says it was archived. Then ask the client to move it back to the Inbox (it uses the new id from the result of the removal).
+7. **Calendar:** list your calendars and events, then open an event.
+8. **Contacts:** search for a contact, then open it. Opening a contact reads and parses its vCard, which is the code this deploy froze; a search alone only reads the contact index.
+9. **Check the logs** (next subsection).
+
+This deploy changes no write behaviour; the write steps use test mail only, to show that nothing a write does has changed.
+
+### Check the logs
+
+Watch live with `pnpm exec wrangler tail` while you do the checks above, as in section 15, and afterwards search the Cloudflare dashboard (Workers & Pages → Observability). In normal use this deploy writes **no** new line.
+
+**The one new line: the built-ins check.** If the check finds a replaced built-in, it writes one line like this (`<cid>` stands for the correlation id of the first authenticated request to the MCP endpoint that the Worker instance served, which is the request that ran the check):
+
+```json
+{"level":"error","event":"internal_error","cid":"<cid>","reason":"realm_tampered","count":1}
+```
+
+Search for `"reason":"realm_tampered"`. `count` is the number of the captured built-ins that are no longer the originals; the line never names one or carries a value. Because it is an `error` line with the event `internal_error`, a search for `"event":"internal_error"` finds it as well: read the `reason`.
+
+**This line is evidence, not a failure of this deploy.** Nothing was refused and every request went on exactly as before, so **do not roll back for it alone**. Copy the line (with the time and the step that produced it) and report it before the next step, which waits for the line to be understood: it means that something in the running Worker (a library, the platform's runtime or the code itself) had replaced one of the built-ins by the first authenticated request that Worker instance served to the MCP endpoint. At most one such line comes from this path per Worker instance (isolate): it is written on that instance's first authenticated request to the MCP endpoint, of any kind and not only a tool call, and not again, so a few lines over a day can mean that a few instances started, and each says the same thing. **What a clean log means, and what it does not.** It shows only that nothing had replaced a built-in by the time each instance served its first request. It says nothing about a built-in replaced later, during the work of a tool call, and a later step that makes the check refuse must not rest on it alone: the check that runs on every mail call from the second mail step on is the evidence that step needs.
+
+**Roll back and report** if any of these appear:
+
+| Search | Meaning and action |
+|---|---|
+| `"event":"internal_error"` with a `route` under `/owner` (for example `/owner/login/options` or `/owner/login/verify`) | An internal error during passkey sign-in. Roll back and report |
+| `"event":"tool_call"` with `"code":"internal"` for a mail call that worked before this deploy (search, open, mark, draft, remove, move) | A mail call that worked now fails inside the bridge. Roll back and report |
+| `"event":"tool_call"` with `"code":"disabled"` for a mail read that worked before this deploy | Mail now sees no usable login binding (the removed fallback). It cannot happen with a configuration that passed `pnpm check:config`; if it does, roll back and report |
+| an exception whose message starts `intrinsics:` | The Worker could not start because a built-in the new code captures is missing from the runtime, so every request fails. The boot check inside `deploy:checked` would have refused this before the deploy, so seeing it means the live platform differs from the boot check. Roll back and report |
+
+Section 15's checks still apply: none of its four failure searches should appear (`"code":"upstream_auth_failed"`, `"event":"circuit"`, `"reason":"state_method_missing"`, `"reason":"policy_unavailable"`), and a checker line is a finding, not a reason to roll back. So do section 18's failure searches (`"reason":"remove_setting_unavailable"`, `"reason":"remove_setting_invalid"`, `"reason":"mail_remove_read_failed"`). The log check after about a day, owed from D4c-0, is still owed.
+
+### Rolling back D4c-mail-1
+
+Roll back **one step**, to the version `deploy:checked` printed as the rollback target (the D4c-0c version), with the same command as in section 15:
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+Then sign in with a passkey. There is **nothing to undo**: this deploy changes no schema, adds no storage method and stores nothing new, and the audit rows it writes are the same bytes the D4c-0c code writes. After a rollback nothing visible changes: the owner page, the "Removed mail" switch, `remove` and every other tool behave as they did, and the built-ins check line can no longer appear. **Never roll back further than one step** (see [Rolling back](#rolling-back)). Roll back for a failed sign-in, a failed check above, or one of the failures listed under "Check the logs"; do not roll back for a `realm_tampered` line alone, or for a checker line. Do not edit the Durable Object's storage by hand.
+
+## 20. Updating a live deployment: D4c-mail-2 (iCloud mail category)
+
+This section is for a deployment that already runs D4c-mail-1 (section 19). D4c-mail-2 ("iCloud mail category") is the second of the three steps that move mail onto the gateway's connector layer ([GATEWAY-DESIGN.md §13.7](GATEWAY-DESIGN.md#137-expand-then-contract-sequence-decision-13), decision 47). It is the **first deploy in which every iCloud mail tool call runs through the new code**: the mail category and the iCloud mail connector now do the work the mail service did. It is built to change nothing you can see, and the checklist below is how you confirm that on your own mailbox. The third step (the work-mail connectors) is planned and will be deployed on its own after this one is confirmed.
+
+> **Deploy the pending steps in order, each on its own, and do the checks of each before the next.** If they are not all live yet, the order is: D4c-0a (commit `daa6545`, [section 16](#16-updating-a-live-deployment-d4c-0a-the-etag-fix)), then D4c-0b (commit `8208478`, [section 17](#17-updating-a-live-deployment-d4c-0b-remove-storage)), then D4c-0c (commit `e5e1791`, [section 18](#18-updating-a-live-deployment-d4c-0c-remove)), then D4c-mail-1 (commit `20dd784`, [section 19](#19-updating-a-live-deployment-d4c-mail-1-realm)), and only then this one (the commit that adds this section). Never deploy D4c-0c in the same step as D4c-0b, and never deploy two of these steps at once.
+>
+> **D4c-mail-1 must be live, and its checks passed, before you deploy D4c-mail-2.** D4c-mail-2 contains D4c-mail-1, so deploying it first would deploy both at once, and a failed check could not be traced to one of them.
+
+### What this deploy changes
+
+- **Nothing you can see.** The tools, their descriptions and inputs, their results and errors, the ids and cursors they return, the owner page and the number of tools (19) are the same, and the requests the bridge sends to iCloud, and the storage calls it makes, are the same in the same order.
+- **Every iCloud mail call runs through the new code.** The mail service now checks the call as before (the capability switches, the input, the write policy and, for `remove`, your removed-mail setting), then opens the call's one IMAP session exactly where it did, and hands the work to the mail category (the rules: protected folders, limits, the outbound gate, drafts and the Sent copy) and to the iCloud mail connector (the IMAP commands). The connector reaches iCloud only through the handles the gateway gives it, and everything it returns is checked before it is used.
+- **The built-ins check of section 19 now also runs on every iCloud mail call**, when the call's connector is created. It still only logs, and nothing is refused. There are now two independent checks, each writing at most one line per Worker instance: the one of section 19, on the instance's first authenticated request to the MCP endpoint, and this one, when a mail call's connector is created, until it first finds something. So one instance can write two lines, one from each.
+- **New log lines, written only when something is wrong** (see "Check the logs"): when the connector's output fails its check, when the connector raises an error outside its closed list, or when the mail call cannot be set up.
+- **New-form ids are accepted as input.** A message id of the form `m2.…` and an iCloud folder id of the form `f2.icloud.…` are now accepted where today's ids and folder names are, and translated to them at once. Nothing returns such ids yet, so your AI client keeps seeing today's ids; the tool list it receives is byte-identical to before.
+
+### What it does not change
+
+No storage-schema change (still v5), no new Durable Object method, nothing newly stored, no change to `wrangler.jsonc`, to your variables or to your secrets, no change to what the agent may do, to the account information or to the "Removed mail" switch. Calendar, contacts and work mail (`src/linked/`) are untouched, and the request checker of section 15 keeps watching their traffic and refuses nothing.
+
+**Do not link a work account yet.** Linking is paused (section 14), and the work-mail connectors are the next step.
+
+### Deploy
+
+1. Before deploying: confirm that D4c-mail-1 is live and that its checks passed. Then run your AI client's account information tool and **save its output**, and note the owner page's storage-schema line (it reads v5, and stays v5) and the audit and backup counts, as in section 15. Have ready: a few test emails in your inbox (one of them with a small text-like attachment, such as a `.txt`, `.csv` or `.ics` file, and one from another sender that you can reply to as a test), a folder to move a test email into and back from (any folder of your own), your Archive folder (step 3 of section 18), and enough mail in the inbox that a search with `limit` 5 has a second page. Note, if you have them, a folder whose name has non-ASCII characters (an accent, another script, an emoji) or a folder nested inside another, and a message larger than 4 MB.
+2. Optionally run the checks first without deploying (nothing is deployed and Cloudflare is not contacted):
+
+   ```bash
+   pnpm run deploy:checked --checks-only
+   ```
+
+3. Run the checked deploy and note the **rollback target** (the D4c-mail-1 version) and the UTC time it prints:
+
+   ```bash
+   pnpm run deploy:checked
+   ```
+
+   It runs, stopping at the first failure, `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm test` (accepted with exactly the two placeholder failures of `test/security/config.test.ts`), `pnpm test:e2e`, `pnpm check:config`, `pnpm run test:boot`, `pnpm test:rehearsal` and the dry-run build, then asks you to type `deploy`. The unit tests include the mail differential test in its normal budget (2,040 comparisons of the new mail code against a frozen copy of the old). The rollback rehearsal is relabelled for this step: it pairs the D4c-mail-1 version (commit `20dd784`) with the tree being deployed, both schema v5 because this deploy adds no schema change, so its step lines carry the labels D4c-mail-1 and D4c-mail-2. It must end with a line that reads `rehearsal: OK — D4c-mail-1 -> D4c-mail-2 -> D4c-mail-1 -> D4c-mail-2 on one persisted store`, followed by the commit and the checkout it used in parentheses. If its lines name D4c-0c or `e5e1791` instead, you are not deploying the commit that adds this section: stop. If it fails, its last line says it is not safe to deploy: do not deploy, and do not skip the rehearsal. Deploy as one full deployment; there is no gradual rollout.
+
+Do not:
+
+- deploy D4c-mail-2 in the same step as D4c-mail-1, or before D4c-mail-1 is live and confirmed;
+- roll back more than one step;
+- use split or gradual deployments (`wrangler versions deploy` with percentages);
+- edit the Durable Object's storage by hand.
+
+### Verify, in this order
+
+Stop and roll back at the first real failure (see "Rolling back D4c-mail-2" below). Use test emails and test drafts; remove nothing you want to keep. Every mail step uses a harmless action; in each, **a correct result looks exactly like the same request did before this deploy**.
+
+Steps 5, 7, 8, 10, 13 and 14 go beyond using each tool once. They are there because they are the paths whose behaviour on a real mailbox no fake can prove: many real messages, your real folder names and real drafts and replies going through the new code and its new output checks. It is the same kind of gap the first deploy of this series had: D4c-0's checklist found that iCloud reports a calendar event's etag in a form none of the test fakes produced (section 16).
+
+1. **Sign in on the owner page with a passkey. This first.** The storage-schema line is unchanged (v5), and the "Removed mail" section is still there.
+2. The AI client's account information is **identical** to the copy you saved.
+3. **List your mail folders** (`mail_list_folders`). The same folders as before, with their roles (`inbox`, `sent`, `drafts`, `trash`, `junk`, `archive`) and message and unread counts. One of them has the role `archive`.
+4. **Search your inbox with a small limit, then fetch the next page** (`mail_search` with `"limit":5`, then again with the `nextCursor` it returned and the same filters). Each page lists messages newest first, with sender, subject, date, flags and a snippet; the ids start with `m1.` and the cursor with `p1.`; the second page continues where the first ended, with no message twice.
+5. **Search with the largest limit in several folders** (`mail_search` with `"limit":50`, once each in the inbox, in Sent Messages and in Junk, and, if you have one, in a folder whose name has non-ASCII characters or that is nested inside another, using the folder name `mail_list_folders` showed). This sends many real messages, with whatever unusual senders, subjects, dates and encodings they hold, through the new output checks. Correct: each search answers a list like before this deploy (up to 50 messages, newest first, the folder shown as `mail_list_folders` named it), or an empty list for an empty folder. A refusal or an `upstream_unavailable` error here is a failure: look for the log line `connector_output_invalid` (next subsection). Nothing to undo: searches change nothing.
+6. **Open a message** (`mail_get`): its text, its attachments listed with their `index`, and it is **not** marked read. **Then read its text-like attachment** (`mail_get_attachment` with that `index`): its text. If none of your messages has a text-like attachment, skip the second half and note it.
+7. **Optional: open a message larger than 4 MB** (`mail_get`), if you have one. Above 4 MB the bridge reads only the first part of a message, a separate path. Correct: the text of its beginning, with the body marked truncated (`truncated` is `true`), and `attachmentsComplete` is `false` (the attachments found in that first part are listed, none of them readable), as before this deploy; it is not marked read. Nothing to undo. Skip it if no message is that large.
+8. **Mark a test message read, then unread, then flag it, then unflag it** (`mail_update` with `markRead: true`, `markRead: false`, `flagged: true`, `flagged: false`). Apple Mail shows each change. Each result has one entry with `ok: true`. The message ends as it started.
+9. **Move a test message to your folder, then back to the Inbox** (`mail_update` with `moveTo`, then `moveTo: "inbox"` with the `newId` the first result gave). Apple Mail shows it in the folder, then back in the Inbox.
+10. **Put a test message in Trash, then move it back** (`mail_update` with `trash: true`; then `mail_update` with `moveTo: "inbox"` and the `newId` the first result gave). The new code now finds the Trash folder through the connector's description of your folders. Correct: the first result has one entry with `ok: true` and a `newId`, and Apple Mail shows the message in Trash (Deleted Messages); after the second call it is back in the Inbox. If the second call fails, move the message back in Apple Mail.
+11. **Remove a test message under the current setting** ("delete this email", which the client sends as `remove`). With Archive chosen, the result says it was archived (`removal` is `archived`, `removeTo` is `archive`), and Apple Mail shows it in Archive. With Trash chosen, it goes to Trash and the result says so. Then ask the client to move it back to the Inbox (with the new id).
+12. **Save a draft** (`mail_draft`, to your own address, with a subject such as "Pyramid test draft"). The result has a `draftId` (or `null` if the server did not report one) and a `messageIdHeader`; Apple Mail shows the draft in Drafts. Delete it in Apple Mail.
+13. **Remove a test draft.** Save another draft to your own address first (as in step 12), then ask the client to delete it (`remove` with the draft's id). Correct: the draft goes to Trash, never to Archive, under either setting. With Archive chosen, its `removal` is `draft_trashed` and the `outcome` says "1 draft(s) moved to Trash (drafts are not archived)"; with Trash chosen, its `removal` is `trashed` ("1 moved to Trash"). Apple Mail shows it in Trash and no longer in Drafts. Nothing to undo: delete it from Trash in Apple Mail if you like.
+14. **Save a reply as a draft** (`mail_draft` with `replyToId` naming a test message from another sender, no `to`, an empty subject and a short body). Reading the original of a reply is a new command sequence on real data. Correct: the draft is in Drafts, addressed to the original's sender (to its Reply-To address, if it has one), with the subject `Re: ` followed by the original's subject, and the original's text quoted below your body. Then delete the draft in Apple Mail.
+15. **A send, only if you choose to** (`mail_send` to your own address). If your address is on `OUTBOUND_ALLOWLIST`, the result says `disposition: "sent"` and the message arrives, with a copy in Sent. Otherwise (with the shipped empty allowlist, every send) the result says `disposition: "draft"` with the reason `not_allowlisted` or `allowlist_invalid`, nothing is sent, and the draft is in Drafts: that is the correct result; delete the draft. Skipping this step is fine.
+16. **Calendar and contacts, one read each** (list your calendars and events; search for a contact). They are untouched by this deploy and behave as before.
+17. **Check the logs** (next subsection).
+
+### Check the logs
+
+Watch live with `pnpm exec wrangler tail` while you do the checks above, as in section 15, and afterwards search the Cloudflare dashboard (Workers & Pages → Observability). Every line of one tool call carries the same `cid`. In normal use this deploy writes **no** new line: each mail check above shows its `"event":"tool_call"` line with its `"tool"` and `"code":"ok"`, and no line beyond those the same action wrote before this deploy (the send of step 15 also shows its usual `gate` line, and a message that is actually sent its usual `"event":"upstream"` line with `"reason":"sent"`).
+
+**Roll back and report** if any of these appear for a mail call that worked before this deploy (copy the line, its time and the step that produced it):
+
+| Search | What it means | What to do |
+|---|---|---|
+| `"reason":"connector_output_invalid"` (event `upstream`, level `error`) | The iCloud mail connector returned data that failed its check, so the call answered `upstream_unavailable` (a read is retried once first, and the retry meets the same answer). The line has the fields `connector` (`icloud-mail`), `tool`, `method` (the connector method, such as `search` or `listContainers`), `route` (where in the data the check failed, such as `$.items.0.local`, never a value) and `code` (the kind of failure). It means the new code does not accept something your mailbox holds, such as an unusual folder name or date | Roll back and report the line: it is the failure the new output checks can newly cause on real data |
+| `"event":"internal_error"` with `"reason":"connector_error"` | The connector raised an error outside its closed list, so the call answered a bare `internal` error. The line has `connector`, `tool`, `method`, `errName` (`bridge_error`, `error` or `other`, never a name the connector chose) and, when it was one, the error `code` | Roll back and report |
+| `"event":"internal_error"` with `"reason":"core_error_altered"` or `"core_error_detail_dropped"` | An error the gateway's own IMAP session raised no longer matched what was recorded when it was raised (this cannot happen: such an error is frozen at that moment, and the check stays as a second line), or carried a detail outside the closed rules; the client got the error as the session raised it, or with only its well-formed fields | Report it. Roll back if mail calls now fail that did not before |
+| `"event":"internal_error"` with `"reason"` `binding_unavailable`, `connector_unavailable`, `connector_malformed`, `connector_mismatch`, `checker_unavailable` or `capabilities_invalid` | The mail call could not be set up (the account's mail binding, its connector, or the connector's declaration could not be used), so every mail call answers a bare `internal` error before any connection. The line has `tool`, and `connector` (and for `checker_unavailable` a `code`) where known | Roll back and report: mail does not work at all |
+| `"event":"internal_error"` with `"reason"` naming a mail tool: `"reason":"mail_list_folders"`, `"reason":"mail_search"`, `"reason":"mail_get"`, `"reason":"mail_get_attachment"`, `"reason":"mail_update"`, `"reason":"mail_draft"` or `"reason":"mail_send"` | Something in the mail code threw an error that is not one of the bridge's own, and the mail service's last guard turned it into a bare `internal` error. This is the line a bug in the new code would most likely write. It looks like `{"level":"error","event":"internal_error","cid":"<cid>","reason":"mail_search","errName":"TypeError"}`: `reason` is the tool, and `errName` is the name of the kind of error (such as `TypeError`), never a message or a value | Roll back and report the line |
+| `"event":"tool_call"` with `"code":"internal"` for a mail tool (`mail_list_folders`, `mail_search`, `mail_get`, `mail_get_attachment`, `mail_update`, `mail_draft`, `mail_send`) | A mail call failed inside the bridge. Look for one of the lines above with the same `cid`, in particular the line whose `reason` is the mail tool's name (the row just above); the client itself is shown only a bare internal error | Roll back and report |
+| `"event":"tool_call"` with `"code":"upstream_unavailable"` for a mail call that worked before | Possibly the connector check above; otherwise iCloud was briefly unavailable | Retry once. If it repeats, look for a `connector_output_invalid` line with the same `cid`; if there is one, roll back and report |
+
+**The built-ins check (section 19).** A line `{"level":"error","event":"internal_error","cid":"<cid>","reason":"realm_tampered","count":N}` may now also come from a mail call, with `"connector":"icloud-mail"` before `count`; one Worker instance can write one line of each form. As in section 19, it is evidence, not a failure of this deploy: nothing was refused, so **do not roll back for it alone**; copy it and report it before the next step.
+
+**Section 15's request-checker lines** (`"event":"upstream"` with `reason` `route_unmatched`, `host_unmatched`, `final_host_unmatched`, `url_differs`, `limit_differs`, `write_ambiguous`, `connector_unknown`, `checker_unavailable`, `checker_error` or `observe_capped`) still concern calendar and contacts traffic only (iCloud mail uses IMAP, which that checker does not watch). They are findings, not reasons to roll back, as in section 15.
+
+Section 15's failure searches still apply (`"code":"upstream_auth_failed"`, `"event":"circuit"`, `"reason":"state_method_missing"`, `"reason":"policy_unavailable"`), and so do section 18's (`"reason":"remove_setting_unavailable"`, `"reason":"remove_setting_invalid"`, `"reason":"mail_remove_read_failed"`) and section 19's (`"event":"internal_error"` with a `route` under `/owner`; an exception whose message starts `intrinsics:`). None should appear.
+
+### Rolling back D4c-mail-2
+
+Roll back **one step**, to the version `deploy:checked` printed as the rollback target (the D4c-mail-1 version), with the same command as in section 15:
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+Then sign in with a passkey. There is **nothing to undo in storage**: this deploy changes no schema, adds no storage method and stores nothing new, and it makes the same storage calls with the same keys as D4c-mail-1. The one piece of state the new code may have left is the cached list of your mail folders, which lives for up to ten minutes; it was written by the same session code in the same form as before, so the D4c-mail-1 version reads it as its own. The records that keep a sent message's Sent copy to one are keyed by its Message-ID exactly as before, so the D4c-mail-1 version honours them. No new-form id was ever returned, so nothing your AI client holds depends on this deploy; after a rollback, an `m2.…` id given as input is refused as invalid input, and an `f2.icloud.…` folder id is handled as before this deploy: up to the old 200-character cap on a folder name it is taken as a literal folder name (and so not found), and a longer one is refused as invalid input for its field (`folder` or `moveTo`). Everything else behaves as it did. **Never roll back further than one step** (see [Rolling back](#rolling-back)). Roll back for a failed sign-in, a failed check above, or one of the failures listed under "Check the logs"; do not roll back for a `realm_tampered` line alone, or for a request-checker line. Do not edit the Durable Object's storage by hand.
+
+### Still owed from earlier deploys
+
+- **The log check after about a day of normal use, owed from D4c-0** (section 15): it is the gate for the first deploy that enforces the request checker (D4c-mail-3, for work mail only). Do it once more after this deploy has run for a day, with the searches of this section added; mail calls you did not make during the checks (other folders, older messages) are what it adds.
+- **A `realm_tampered` line reported after section 19, if any**, must be understood before the next step, as section 19 says.
 
 ---
 

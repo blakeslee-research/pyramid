@@ -69,6 +69,8 @@ export interface OwnerView {
   linked?: readonly LinkedAccountView[];
   /** Per-account health (GATEWAY-DESIGN §14; today only `icloud`): null when it could not be read; undefined: not shown. */
   health?: readonly AccountHealthView[] | null;
+  /** Where mail_update's `remove` sends mail (owner decision 44): null when it could not be read; undefined: not shown. */
+  mailRemove?: 'archive' | 'trash' | null;
 }
 
 /** One account's health line: its last successful sign-in and its last error (a code, never upstream text). */
@@ -118,6 +120,8 @@ export const NOTICES: Readonly<Record<string, string>> = Object.freeze({
   'unlinked-gmail': 'Gmail account unlinked: the bridge deleted its stored token. To revoke the app\'s access entirely, also remove it under Google Account → Security → Third-party connections.',
   'unlink-none': 'That account was not linked.',
   'link-invalid': 'Unknown account type.',
+  'mail-remove-archive': 'Removed mail now goes to Archive.',
+  'mail-remove-trash': 'Removed mail now goes to Trash. iCloud deletes messages in Trash after about 30 days.',
 });
 
 /** Owner page: the configured redirect URIs differ from those registered on the active client (own mode). */
@@ -135,6 +139,28 @@ export const GRANTS_LAG_TEXT = 'This list is read from Workers KV, which is even
   + 'last minute or so may be missing from it, or still be shown. “Revoke all grants” takes effect immediately either way.';
 /** Owner page: shown when the state object's storage figures could not be read. */
 export const STORAGE_UNAVAILABLE_TEXT = 'Storage figures are unavailable right now.';
+/** Owner page, "Removed mail": under the current setting, whatever it is. */
+export const REMOVED_MAIL_NOTE = 'Drafts always go to Trash. Mail you explicitly ask to put in Trash still goes there, and the bridge never '
+  + 'deletes anything permanently. If Archive is chosen and your iCloud account has no Archive folder, removing is refused and nothing moves.';
+/** Owner page, "Removed mail": the setting could not be read (no switch is offered). */
+export const REMOVED_MAIL_UNAVAILABLE_TEXT = 'Where removed mail goes is unavailable right now.';
+/** Owner page, "Removed mail": the confirmation before switching to Trash (switching back to Archive asks nothing). */
+export const REMOVED_MAIL_TRASH_CONFIRM = 'Send removed mail to Trash from now on? iCloud deletes messages in Trash after about 30 days.';
+
+/** The "Removed mail" section (owner decision 44): the current setting and one button to switch to the other value. */
+function removedMailSection(v: OwnerView): string {
+  if (v.mailRemove === undefined) return '';
+  const lead = 'When you ask your AI client to remove or delete an email, it goes to';
+  const current = v.mailRemove === null
+    ? `<p id="mail-remove">${esc(REMOVED_MAIL_UNAVAILABLE_TEXT)}</p>`
+    : `<p id="mail-remove" data-mail-remove="${esc(v.mailRemove)}">${v.mailRemove === 'trash'
+      ? `${esc(lead)} <strong>Trash</strong> (iCloud deletes messages in Trash after about 30 days). ${actionForm(v, 'mail-remove-archive', 'Send to Archive instead')}`
+      : `${esc(lead)} <strong>Archive</strong>. ${actionForm(v, 'mail-remove-trash', 'Send to Trash instead', { confirm: REMOVED_MAIL_TRASH_CONFIRM })}`}</p>`;
+  return `<h2>Removed mail</h2>
+${current}
+<p id="mail-remove-note">${esc(REMOVED_MAIL_NOTE)}</p>
+`;
+}
 
 /** 1234567 → '1,234,567' (fixed format, independent of any locale). */
 function fmtInt(n: number): string {
@@ -454,7 +480,7 @@ ${v.health !== undefined ? `${healthRows(v.health)}\n` : ''}<dt>Configuration pr
 <p>${armed ? `Armed until <strong>${esc(fmtTime(c.connectArmedUntil))}</strong>. ${actionForm(v, 'connect-disarm', 'Disarm')}` : `Not armed. ${actionForm(v, 'connect-arm', 'Connect Claude now')}`}</p>
 <p>A connection (or reconnection) is accepted only within 10 minutes of clicking <strong>Connect Claude now</strong>, and only with your passkey. Start it from your own Claude; never approve a consent page that someone else sent you.</p>
 
-<h2>OAuth client</h2>
+${removedMailSection(v)}<h2>OAuth client</h2>
 <dl>
 <dt>Mode</dt><dd><code>${esc(v.mode)}</code></dd>
 <dt>Active client ID</dt><dd>${v.mode === 'own' ? (c.oauthClientId !== null ? `<code>${esc(c.oauthClientId)}</code>` : 'none') : v.cimdClientIds.map((id) => `<code>${esc(id)}</code>`).join(' ')}</dd>

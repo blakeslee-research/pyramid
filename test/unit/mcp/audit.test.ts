@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { BridgeError } from '../../../src/core/errors';
 import { encodeMessageId } from '../../../src/core/ids';
+import { accountArg } from '../../../src/gateway/category-kit';
 import { auditRecord, MAX_TARGET_CHARS, MAX_TARGETS } from '../../../src/mcp/audit';
 import { FAKE_IDS } from '../../fakes/fake-services';
 import { callTool, enveloped, errorOf, harness, resetSeam } from './helpers';
@@ -35,6 +36,24 @@ describe('auditRecord', () => {
     expect(rec.targets).toEqual([FAKE_IDS.message, FAKE_IDS.draft, moved]);
     expect(rec.decision).toBeNull();
     expect(JSON.stringify(rec)).not.toContain('Private');
+  });
+
+  it('mail_update remove: decision remove:<where removed mail went>, ids and newIds as usual; nothing else changes', () => {
+    const moved = encodeMessageId('Archive', 5, 9);
+    const item = { id: FAKE_IDS.message, ok: true, newId: moved, error: null, removal: 'archived' };
+    for (const to of ['archive', 'trash'] as const) {
+      const rec = auditRecord('mail_update', { ids: [FAKE_IDS.message], remove: true }, { result: { results: [item], removeTo: to } }, CID);
+      expect(rec).toEqual({ cid: CID, tool: 'mail_update', outcome: 'ok', targets: [FAKE_IDS.message, moved], decision: `remove:${to}` });
+    }
+    // Any other value, no value, another tool, or an error: no decision (every non-remove mail_update records null).
+    for (const removeTo of ['Archive', 'junk', '', null, 1, ['archive'], { to: 'trash' }, undefined]) {
+      expect(auditRecord('mail_update', { ids: [FAKE_IDS.message] }, { result: { results: [item], removeTo } }, CID).decision, JSON.stringify(removeTo)).toBeNull();
+    }
+    expect(auditRecord('mail_update', { ids: [FAKE_IDS.message], trash: true }, { result: { results: [item] } }, CID).decision).toBeNull();
+    expect(auditRecord('mail_update', { ids: [FAKE_IDS.message] }, { result: { results: [item], gate: { decision: 'send' } } }, CID).decision).toBeNull();
+    expect(auditRecord('mail_send', { to: [] }, { result: { removeTo: 'trash' } }, CID).decision).toBeNull();
+    expect(auditRecord('mail_update', { ids: [FAKE_IDS.message], remove: true }, { error: new BridgeError('unsupported', { reason: 'folder_role_missing' }) }, CID))
+      .toEqual({ cid: CID, tool: 'mail_update', outcome: 'unsupported', targets: [FAKE_IDS.message], decision: null });
   });
 
   it('calendar writes: eventId, calendarId, backup b<id>, attendee decision', () => {
@@ -171,5 +190,73 @@ describe('audit rows stay small whatever the caller sends (review D-6)', () => {
       ['mail_update', 'invalid_input', [], null], ['contacts_delete', 'invalid_input', [], null],
     ]);
     expect(h.fake.calls).toHaveLength(0);
+  });
+});
+
+describe('auditRecord: the optional account argument (SEC-96)', () => {
+  const ROW_KEYS = ['cid', 'tool', 'outcome', 'targets', 'decision'];
+  const moved = encodeMessageId('Archive', 9, 77);
+  /** One call of each shape: success with a decision, success with result ids, a gate refusal, an error, failed validation. */
+  const CALLS: readonly (readonly [string, unknown, { result?: unknown; error?: unknown }])[] = [
+    ['mail_send', { to: ['friend@example.org'], replyToId: FAKE_IDS.message },
+      { result: { disposition: 'sent', gate: { decision: 'send' }, messageIdHeader: '<AAA@icloud.com>', draftId: null } }],
+    ['mail_update', { ids: [FAKE_IDS.message], remove: true }, { result: { results: [{ id: FAKE_IDS.message, ok: true, newId: moved }], removeTo: 'archive' } }],
+    ['calendar_create_event', { calendarId: FAKE_IDS.calendar }, { error: new BridgeError('gate_refused', { reason: 'shared_calendar' }) }],
+    ['contacts_delete', { id: FAKE_IDS.contact }, { error: new BridgeError('daily_cap_reached') }],
+    ['mail_update', undefined, { error: new BridgeError('invalid_input', { field: 'ids' }) }],
+  ];
+
+  it('no account, undefined, null or icloud: exactly today\'s row, with no `account` key at all (own keys, JSON bytes)', () => {
+    for (const [tool, input, outcome] of CALLS) {
+      const today = auditRecord(tool, input, outcome, CID);
+      expect(Reflect.ownKeys(today)).toEqual(ROW_KEYS);
+      for (const rec of [auditRecord(tool, input, outcome, CID, undefined), auditRecord(tool, input, outcome, CID, null),
+        auditRecord(tool, input, outcome, CID, 'icloud')]) {
+        expect(rec).toStrictEqual(today);
+        expect(Reflect.ownKeys(rec)).toEqual(ROW_KEYS);
+        expect(Object.hasOwn(rec, 'account')).toBe(false);
+        expect(JSON.stringify(rec)).toBe(JSON.stringify(today));
+      }
+    }
+    // Pinned literal for one row: the bytes stored before SEC-96.
+    expect(JSON.stringify(auditRecord(...CALLS[1]!, CID, 'icloud'))).toBe(
+      `{"cid":"${CID}","tool":"mail_update","outcome":"ok","targets":["${FAKE_IDS.message}","${moved}"],"decision":"remove:archive"}`);
+  });
+
+  it('another account id: exactly one extra key, `account`, last; every other field (decision included) unchanged', () => {
+    for (const id of ['fastmail', 'm365', 'gmail', 'work-2', 'ab', `a${'b'.repeat(30)}`]) {
+      for (const [tool, input, outcome] of CALLS) {
+        const today = auditRecord(tool, input, outcome, CID);
+        const rec = auditRecord(tool, input, outcome, CID, id);
+        expect(Reflect.ownKeys(rec)).toEqual([...ROW_KEYS, 'account']);
+        expect(rec.account).toBe(id);
+        const { account: _a, ...rest } = rec;
+        expect(rest).toStrictEqual(today);
+      }
+    }
+  });
+
+  it('an invalid account id is refused as accountArg refuses it: internal, no detail, the value never echoed; no row', () => {
+    const BAD: unknown[] = ['ICloud', 'Fastmail', '', 'a', '1abc', '-abc', 'a b', 'a_b', `a${'b'.repeat(31)}`, 'icloud ', ' icloud', 'evil@example.org',
+      123, {}, [], true, Symbol('s')];
+    for (const bad of BAD) {
+      const viaHelper = (() => { try { accountArg(bad as string); return null; } catch (e) { return e; } })();
+      expect(viaHelper, String(typeof bad)).toBeInstanceOf(BridgeError);
+      let got: unknown = null;
+      try { auditRecord('mail_send', { to: [] }, { result: {} }, CID, bad as string); } catch (e) { got = e; }
+      expect(got).toBeInstanceOf(BridgeError);
+      const e = got as BridgeError;
+      expect([e.code, e.detail]).toEqual([(viaHelper as BridgeError).code, (viaHelper as BridgeError).detail]);
+      expect([e.code, e.detail]).toEqual(['internal', {}]);
+      if (typeof bad === 'string' && bad.length > 1) expect(`${e.message} ${JSON.stringify(e.detail)}`).not.toContain(bad);
+    }
+  });
+
+  it('through the tool layer (every write today is icloud\'s): the stored rows carry no account', async () => {
+    const h = harness();
+    enveloped(await callTool(h, 'mail_send', { to: ['friend@example.org'], subject: 's', body: 'b' }));
+    errorOf(await callTool(h, 'contacts_delete', { id: FAKE_IDS.contact }));
+    expect(h.state.audit).toHaveLength(2);
+    for (const a of h.state.audit) expect(Reflect.ownKeys(a)).toEqual(['at', ...ROW_KEYS]);
   });
 });

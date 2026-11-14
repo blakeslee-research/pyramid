@@ -5,9 +5,11 @@ import type { z } from 'zod';
 import type { Family } from '../../core/config';
 import { BridgeError } from '../../core/errors';
 import { cursorKindOf, messageAccount, type MailAccount } from '../../core/ids';
-import type { ComposeRequest, ReadMailService, SendResult } from '../../core/services';
+import type { ComposeRequest, MailRemoval, MailUpdateResult, ReadMailService, SendResult } from '../../core/services';
 import {
-  Compose, ComposeSend, MailGetAttachmentInput, MailGetInput, MailListFoldersInput, MailSearchInput, MailUpdateInput, normEmail,
+  Compose, ComposeListing, ComposeSend, ComposeSendListing, MailGetAttachmentInput, MailGetAttachmentInputListing, MailGetInput,
+  MailGetInputListing, MailListFoldersInput, MailSearchInput, MailSearchInputListing, MailUpdateInput, MailUpdateInputListing, normEmail,
+  searchFolderOn,
 } from '../schemas';
 import { familyAvailable, READ_ONLY, registerBridgeTool, requireService, writeHints, type ToolDeps } from '../server';
 
@@ -47,6 +49,41 @@ export function explainSend(r: SendResult): SendResult & { outcome: string } {
     ...r,
     outcome: `Not sent: saved as a draft for the owner to review in Apple Mail, because ${reason}. Nothing was delivered to anyone.`,
   };
+}
+
+/**
+ * The `remove` outcome parts, in this fixed order. A failed item (removal null) is 'failed', or 'unknown' when its error
+ * is outcome_unknown: that message may already be in the destination (and possibly still in its source), so it is
+ * never reported as not removed (SEC-38: a retry could make a second copy).
+ */
+type RemovalPart = MailRemoval | 'failed' | 'unknown';
+const REMOVAL_TEXT: readonly (readonly [RemovalPart, (n: number) => string])[] = [
+  ['archived', (n) => `${n} moved to Archive`],
+  ['trashed', (n) => `${n} moved to Trash`],
+  ['draft_trashed', (n) => `${n} draft(s) moved to Trash (drafts are not archived)`],
+  ['already_archived', (n) => `${n} already in Archive, left there`],
+  ['already_in_trash', (n) => `${n} already in Trash, left there`],
+  ['failed', (n) => `${n} not removed (see each result's error)`],
+  ['unknown', (n) => `${n} may or may not have been moved (outcome unknown: check the folders before retrying)`],
+];
+
+/** The `remove` result plus a plain statement of where the emails went (owner decision 43: the result says so). */
+export function explainRemove(r: MailUpdateResult): MailUpdateResult & { outcome: string } {
+  const partOf = (x: MailUpdateResult['results'][number]): RemovalPart | null =>
+    (x.ok ? x.removal ?? null : x.error === 'outcome_unknown' ? 'unknown' : 'failed');
+  const parts: string[] = [];
+  for (const [label, text] of REMOVAL_TEXT) {
+    const n = r.results.filter((x) => partOf(x) === label).length;
+    if (n > 0) parts.push(text(n));
+  }
+  const counts = parts.join('; ');
+  const chosen = `The owner has chosen ${r.removeTo === 'trash' ? 'Trash' : 'Archive'} for removed mail.`;
+  const outcome = r.results.some((x) => x.ok)
+    ? `Removed: ${counts}. ${chosen} Nothing was deleted permanently.`
+    : r.results.some((x) => partOf(x) === 'unknown')
+      ? `No removal was confirmed: ${counts}. ${chosen} Nothing was deleted permanently.`
+      : `Nothing was removed: ${counts}. Nothing was deleted permanently.`;
+  return { ...r, outcome };
 }
 
 // ----- mail accounts (DESIGN §14): the read tools serve every enabled account; ids and cursors carry their account -----
@@ -104,17 +141,20 @@ export function registerMailTools(server: McpServer, t: ToolDeps): void {
       name: 'mail_search', title: 'Search mail',
       description: 'Search one folder of one account, newest first. Returns sender, recipients, subject, date, flags and a short snippet; use mail_get for the full text. Page with nextCursor (the cursor keeps its account). '
         + `${accounts} Gmail folders are labels plus "All Mail".`,
-      family: families, annotations: READ_ONLY, input: MailSearchInput, write: false,
+      family: families, annotations: READ_ONLY, input: MailSearchInput, listing: MailSearchInputListing, write: false,
       run: async (i) => {
         const { account: explicit, ...query } = i;
         const account = pickAccount(t, explicit, i.cursor);
-        return { account, ...(await readService(t, account).search(defined({ ...query }))) };
+        // An iCloud folder id (`f2.icloud.…`, kept as given by the schema) names a mailbox of the iCloud account only: it is
+        // translated here, once the account is known; on any other account the literal string goes on as it always did.
+        const folder = searchFolderOn(query.folder, account);
+        return { account, ...(await readService(t, account).search(defined({ ...query, folder }))) };
       },
     });
     registerBridgeTool(server, t, {
       name: 'mail_get', title: 'Read an email',
       description: 'Read one email (of any account: the id decides) as plain text (HTML converted) without marking it read. Lists attachments. Very large emails are returned truncated.',
-      family: families, annotations: READ_ONLY, input: MailGetInput, write: false,
+      family: families, annotations: READ_ONLY, input: MailGetInput, listing: MailGetInputListing, write: false,
       run: async (i) => {
         const account = accountOfId(i.id);
         return { account, ...(await readService(t, account).get(i.id, { maxChars: i.maxChars })) };
@@ -123,7 +163,7 @@ export function registerMailTools(server: McpServer, t: ToolDeps): void {
     registerBridgeTool(server, t, {
       name: 'mail_get_attachment', title: 'Read an email attachment',
       description: 'Read a text-like attachment (plain text, HTML, calendar, CSV, JSON, attached email) of an email of any account as text. Binary attachments and attachments of emails over 4 MB are not supported.',
-      family: families, annotations: READ_ONLY, input: MailGetAttachmentInput, write: false,
+      family: families, annotations: READ_ONLY, input: MailGetAttachmentInput, listing: MailGetAttachmentInputListing, write: false,
       run: async (i) => {
         const account = accountOfId(i.id);
         return { account, ...(await readService(t, account).getAttachment(i.id, i.index, { maxChars: i.maxChars })) };
@@ -133,20 +173,31 @@ export function registerMailTools(server: McpServer, t: ToolDeps): void {
 
   if (familyAvailable(t, 'mail.write', 'mail')) {
     registerBridgeTool(server, t, {
-      name: 'mail_update', title: 'Flag, move or trash emails',
-      description: 'Mark iCloud emails read or unread, flag or unflag them, move them to a folder, or move them to Trash (work accounts are read-only). Never deletes permanently. '
+      name: 'mail_update', title: 'Flag, move or remove emails',
+      description: 'Mark iCloud emails read or unread, flag or unflag them, move them to a folder, or remove them (work accounts are read-only). '
+        + 'When asked to remove or delete emails, use remove: the owner chooses where removed mail goes (Archive unless the owner '
+        + 'has chosen Trash), and the result says where each email went. Use trash only when the owner explicitly asks for Trash. '
+        + 'Never deletes permanently. Drafts are removed to Trash, never archived; an email already in Trash is left there, and so is '
+        + 'one already in Archive when removed mail goes to Archive. '
+        + 'If removed mail goes to Archive and the account has no Archive folder, the call is refused (unsupported, reason '
+        + 'folder_role_missing) and nothing is moved. '
         + 'Moving messages into Drafts or Sent is refused by policy (gate_refused); moving them out works. '
-        + 'iCloud empties Trash after about 30 days. A daily limit on moves to Trash (trash, or moveTo naming Trash) or on '
-        + 'updates applies only if the owner has set one: past it the whole call is refused (daily_cap_reached; reason '
-        + 'daily_trash_cap for the Trash limit) and nothing is moved. account_info shows today\'s usage (mailTrash, mailUpdates) '
-        + 'and any limits (mailTrashPerDay, mailUpdatesPerDay; null = no limit).',
-      family: 'mail.write', annotations: writeHints({ destructive: false, idempotent: true }), input: MailUpdateInput, write: true,
-      run: (i) => requireService(t, 'mail').update(defined({ ids: i.ids, markRead: i.markRead, flagged: i.flagged, moveTo: i.moveTo, trash: i.trash })),
+        + 'iCloud empties Trash after about 30 days. A daily limit on moves to Trash (trash, remove when it sends to Trash, or '
+        + 'moveTo naming Trash) or on updates applies only if the owner has set one: past it the whole call is refused '
+        + '(daily_cap_reached; reason daily_trash_cap for the Trash limit) and nothing is moved. account_info shows today\'s usage '
+        + '(mailTrash, mailUpdates) and any limits (mailTrashPerDay, mailUpdatesPerDay; null = no limit).',
+      family: 'mail.write', annotations: writeHints({ destructive: false, idempotent: true }), input: MailUpdateInput, listing: MailUpdateInputListing, write: true,
+      run: async (i) => {
+        const r = await requireService(t, 'mail').update(defined({
+          ids: i.ids, markRead: i.markRead, flagged: i.flagged, moveTo: i.moveTo, trash: i.trash, remove: i.remove,
+        }));
+        return i.remove === true ? explainRemove(r) : r;
+      },
     });
     registerBridgeTool(server, t, {
       name: 'mail_draft', title: 'Save an email draft',
       description: 'Save a draft in the iCloud Drafts folder for the owner to review and send from Apple Mail. Can reply to or forward an existing iCloud email (work accounts are read-only).',
-      family: 'mail.write', annotations: writeHints({ destructive: false }), input: Compose, write: true,
+      family: 'mail.write', annotations: writeHints({ destructive: false }), input: Compose, listing: ComposeListing, write: true,
       run: (i) => requireService(t, 'mail').saveDraft(composeRequest(i)),
     });
   }
@@ -155,7 +206,7 @@ export function registerMailTools(server: McpServer, t: ToolDeps): void {
     registerBridgeTool(server, t, {
       name: 'mail_send', title: 'Send an email (or draft if not allowlisted)',
       description: 'Send an email from the owner\'s iCloud address (work accounts are read-only). If any recipient is not on the owner\'s allowlist, or the owner has set a daily send limit and today\'s is reached, the email is saved as a draft instead and the result says so.',
-      family: 'mail.send', annotations: writeHints({ destructive: true, openWorld: true }), input: ComposeSend, write: true,
+      family: 'mail.send', annotations: writeHints({ destructive: true, openWorld: true }), input: ComposeSend, listing: ComposeSendListing, write: true,
       run: async (i) => {
         const r = explainSend(await requireService(t, 'mail').send(composeRequest(i)));
         t.deps.log.info('gate', { cid: t.scope.correlationId, tool: 'mail_send', decision: r.gate.decision, ...(r.gate.decision === 'draft' ? { reason: r.gate.reason } : {}) });

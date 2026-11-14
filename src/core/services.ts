@@ -30,8 +30,14 @@ export interface MailMessage extends MailEnvelope {
   attachmentsComplete: boolean;              // false when the message exceeded LIMITS.fullParseMaxBytes (§9.1)
 }
 export interface AttachmentContent { index: number; mimeType: string; text: UntrustedText }
-export interface MailUpdateRequest { ids: MessageId[]; markRead?: boolean; flagged?: boolean; moveTo?: string; trash?: boolean }
-export interface MailUpdateResult { results: { id: MessageId; ok: boolean; newId: MessageId | null; error: ErrorCode | null }[] }
+export interface MailUpdateRequest { ids: MessageId[]; markRead?: boolean; flagged?: boolean; moveTo?: string; trash?: boolean; remove?: boolean }
+/** What `remove` did with one message (owner decisions 43-45). */
+export type MailRemoval = 'archived' | 'trashed' | 'draft_trashed' | 'already_archived' | 'already_in_trash';
+/** `removal` (null for a failed item) and `removeTo` are present only on the result of a `remove` call. */
+export interface MailUpdateResult {
+  results: { id: MessageId; ok: boolean; newId: MessageId | null; error: ErrorCode | null; removal?: MailRemoval | null }[];
+  removeTo?: 'archive' | 'trash';
+}
 export interface ComposeRequest {
   to: string[]; cc?: string[]; bcc?: string[]; subject: string; body: string;
   replyToId?: MessageId; forwardId?: MessageId; quoteOriginal?: boolean;

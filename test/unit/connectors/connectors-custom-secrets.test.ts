@@ -28,10 +28,11 @@ const CUSTOM = {
   egress: {
     http: [{
       name: 'api', host: { fixed: 'contacts-api.example.com' }, auth: 'custom', secretHeaders: ['x-api-key'],
+      // Since D4c-mail-1 a custom endpoint may list no caller header (the allowlist per auth kind), so neither route lists
+      // one; a route listing the secret header as caller-settable no longer compiles (section 3 pins both layers).
       routes: [
-        { name: 'list', method: 'GET', path: '/v1/contacts', class: 'read', headers: ['accept'] },
-        // A route that (wrongly) also lists the secret header as caller-settable: the handle still refuses it.
-        { name: 'list-keyed', method: 'GET', path: '/v1/keyed', class: 'read', headers: ['x-api-key'] },
+        { name: 'list', method: 'GET', path: '/v1/contacts', class: 'read' },
+        { name: 'list-keyed', method: 'GET', path: '/v1/keyed', class: 'read' },
       ],
     }],
   },
@@ -67,7 +68,7 @@ describe('2. no handle has a secret member', () => {
 describe('3. a custom endpoint reaches nothing in D4c-0', () => {
   it('a request on it is refused before any egress (no transport), with only the route and rule logged', async () => {
     const t = harness({ decl: CUSTOM, imap: null });
-    const e = await rejection(t.h.http({ route: 'list', method: 'GET', path: '/v1/contacts', headers: { accept: 'text/vcard' } }));
+    const e = await rejection(t.h.http({ route: 'list', method: 'GET', path: '/v1/contacts' }));
     expect({ code: e.code, reason: e.detail.reason }).toEqual({ code: 'internal', reason: 'route_refused' });
     expect(t.egress.dav).toEqual([]);
     expect(t.egress.bearer).toEqual([]);
@@ -75,11 +76,19 @@ describe('3. a custom endpoint reaches nothing in D4c-0', () => {
   });
 
   it('a connector setting a declared secret header itself is refused (the header is the core\'s alone)', async () => {
+    // Since D4c-mail-1 (allowlist per auth kind: custom lists none) a route listing the secret header as caller-settable
+    // does not compile, so no handle can be built over it ...
+    const keyed = { ...CUSTOM, egress: { http: [{ ...CUSTOM.egress.http[0], routes: [{ name: 'list-keyed', method: 'GET', path: '/v1/keyed', class: 'read', headers: ['x-api-key'] }] }] } };
+    const c = compileManifest(keyed, PUBLIC_HOSTNAME);
+    expect(c.ok ? [] : c.problems.map((p) => p.code)).toEqual(['header_auth_disallowed']);
+    expect(() => harness({ decl: keyed as unknown as ConnectorManifestDecl, imap: null })).toThrow(/does not compile/);
+    // ... and on the declaration that compiles, a request carrying it is refused by the checker (not listed) before any
+    // transport, with the value in no log line.
     const t = harness({ decl: CUSTOM, imap: null });
     const e = await rejection(t.h.http({ route: 'list-keyed', method: 'GET', path: '/v1/keyed', headers: { 'x-api-key': CANARY_SECRET } }));
     expect(e.detail.reason).toBe('route_refused');
     expect(t.lines.join('\n')).not.toContain(CANARY_SECRET);
-    expect(JSON.parse(t.lines[0]!)).toMatchObject({ route: 'list-keyed', reason: 'header_secret' });
+    expect(JSON.parse(t.lines[0]!)).toMatchObject({ route: 'list-keyed', reason: 'header_not_listed' });
     expect(t.egress.calls).toBe(0);
   });
 });
@@ -92,6 +101,10 @@ describe('4. the compiler keeps secret headers where they belong', () => {
   };
   it('the custom declaration compiles', () => {
     expect(codes(CUSTOM)).toEqual([]);
+  });
+  it.each(['accept', 'x-api-key', 'depth', 'content-type'])('a custom route may list no caller header, %s included (D4c-mail-1)', (h) => {
+    const listing = { ...CUSTOM, egress: { http: [{ ...CUSTOM.egress.http[0], routes: [{ name: 'list', method: 'GET', path: '/v1/contacts', class: 'read', headers: [h] }] }] } };
+    expect(codes(listing)).toEqual(['header_auth_disallowed']);
   });
   it.each(['authorization', 'cookie', 'host'])('secretHeaders never contains %s', (h) => {
     expect(codes(withEndpoint({ secretHeaders: [h] }))).toContain('secret_header_forbidden');

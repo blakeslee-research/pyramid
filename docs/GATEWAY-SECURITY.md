@@ -137,6 +137,147 @@ the machinery deploy:
   line counts are keyed per checker source, which production holds exactly once, so the state is per isolate and tests
   get fresh state by passing a fresh source (the test-seam rule would otherwise flag the hook).
 
+**Status notes after D4c-mail-1 (the first of the three D4c-mail steps; decisions 47 and 48).** No requirement above is
+weakened or renumbered. Two are touched outside the SEC-75..113 list below:
+
+- **SEC-31 (allowlisted logging; canary).** The built-ins check writes one new line, through the allowlisted logger and
+  with closed fields only: `{"level":"error","event":"internal_error","cid":…,"reason":"realm_tampered","count":N}`
+  (the handle factory's variant adds `"connector":"<id>"` before `count`). `count` is the number of captured built-ins
+  that changed; the line never names one or carries a value. The line is observation only: nothing is refused (decision
+  48). `src/services/registry.ts` and `src/gateway/handles.ts` write it; `test/unit/gateway/realm-observe.test.ts` pins
+  its exact shape through the real logger.
+- **SEC-66 (inert seams; no work at module load).** `src/core/intrinsics.ts` reads and records built-ins when it loads;
+  that capture is deliberate (it must run before any other module), calls no random, crypto, timer or clock function,
+  logs nothing, and `realmIntact()` never throws or logs (`test/unit/core/intrinsics.test.ts`).
+
+**Status notes after D4c-mail-2 (the second of the three D4c-mail steps; decision 47).** No requirement above is weakened
+or renumbered. This is the first step in which the live iCloud mail tools run through the mail category, the
+`icloud-mail` connector and the connector handles (C§20.1), with no change to any tool result, error, storage call,
+wire byte or log line of today's paths. Five requirements outside the SEC-75..113 list are touched:
+
+- **SEC-18 (send only to allowlisted recipients, otherwise draft).** The gate decision is made by the send operation
+  (`src/categories/mail/ops/compose.ts`) over the call's policy, as before, and **again by the call context
+  immediately before submission**: `ctx.send` (`src/gateway/call-context.ts`) re-runs `decideRecipientsFor` over the
+  recorded recipients against the call's policy object as it is at that moment and submits only if it answers `send` for
+  exactly those recipients. What is submitted is the core's private copy of a send-mode message composed in this call,
+  once, to exactly the recorded recipients (SEC-85 below), and only in a call of the send tool (`mail_send`, the tool
+  whose category hook declares its outbound kind as email) after the daily send cap was asked in that same call and
+  allowed the submission. *Tests:* `test/unit/gateway/call-context.test.ts`, the
+  unchanged `test/unit/mail/service.test.ts` and `send-recheck.test.ts`, the equivalence golden.
+- **SEC-31 (allowlisted logging; canary).** New lines, all through the allowlisted logger with closed fields:
+  connector output that fails its schema writes one `error` line `upstream` with `connector`, `tool`, `method`, `route`
+  (the issue path, built from declared keys and indices only), `code` (the schema's issue code) and `reason`
+  `connector_output_invalid`; a connector error outside the closed vocabulary writes one `internal_error` line with
+  `reason` `connector_error` and `errName` one of the closed tokens `bridge_error`, `error`, `other`; a core session error
+  that no longer matches what was recorded when it was raised (which the freeze of SEC-79's note makes impossible; the
+  line stays as a second line), or whose detail the closed rules would change, writes `core_error_altered` or
+  `core_error_detail_dropped`; a wiring failure writes `internal_error` with one of six closed reasons (C§20.5). No line
+  carries a value, an id, a name or a message. The built-ins check of the handle factory (`realm_tampered` with a
+  `connector` field) now runs at each new connector instance, on every iCloud mail call. The conformance kit checks after
+  every case that no log line, console line or thrown error carries a canary string planted in the world.
+- **SEC-60 (no moves into Drafts or Sent).** Kept through **role hints**. A container now carries `role` and
+  `roleHints` (every other role the folder holds, the roles its `\Sent`, `\Drafts`, `\Trash`, `\Junk`, `\Archive` flags
+  imply, and the roles its lower-cased name implies), and the category's tests read `{role} ∪ roleHints`
+  (`isProtectedFolder`, `isTrashFolder`, `isDraftsFolder` in `src/categories/mail/hooks.ts`). *Test:*
+  `test/unit/categories/mail/role-predicates.test.ts` compares them, and the update operation's own protection check,
+  with a verbatim copy of today's functions over 24,000 seeded folder sets (names in mixed case and several scripts,
+  `INBOX` spellings, nested names, special-use flags in any case, `\Noselect` folders, overrides that move roles onto
+  other folders, onto each other and onto unlisted names) and every candidate destination; plus the unchanged
+  `legacy-overrides.test.ts` (SEC-102).
+- **SEC-63 (audit targets only from validated input).** New-form ids (`m2.…`, `f2.icloud.…`) are accepted on input and
+  translated to the legacy form by the tool input schemas before the service, the idempotency fingerprint or the audit
+  sees them, so audit targets are the legacy values they always were (C§20.7). *Tests:*
+  `test/unit/gateway/ids.test.ts`, `test/unit/mcp/schemas.test.ts`, `test/unit/gateway/v2-replay.test.ts`.
+- **SEC-66 (inert seams; no work at module load).** Loading the registry now builds the mail data model's schemas, CPU
+  only (no I/O, clock or random value). The call context's test seam `__setMailConnectorsForTest` is inert outside test
+  mode, in the guarded pattern of `src/app.ts`. Connector rule C14 (SEC-75) refuses module-scope state in connector code.
+
+*Review of the D4c-mail-2 build.* Two independent reviews ran while the step was built: one of the connector trust
+boundary, one of the equivalence of the moved logic and of the id decoder. Neither found a critical or high defect.
+Their medium and low findings were fixed in the step: the closed connector error vocabulary bound to the declaration,
+the write gate for write-declared methods, the re-run of the gate decision in `ctx.send`, the closed tokens in
+connector-error log lines, the iCloud-only honouring of folder ids, connector rules C14 to C17, the conformance kit
+building the connector through the production factory with the suite moved out of the category module (C§20.6, E11), and
+a folder-listing cost in the connector that grew with the square of the number of folders and is now linear.
+
+*Final review of D4c-mail-2 (2026-11-14).* Three independent reviewers checked the integrated step: the security of the
+step as a whole; no behaviour change, with the rollback and the deploy tooling; and completeness, the documents and the
+quality of the tests. All three recommended committing after a short list of fixes, and none found anything reachable in
+the live deployment that weakens a protection or changes behaviour. The second reproduced every number of the
+differential, confirmed that the 33 modules the frozen copy of the old service and the facade share are byte-identical
+to commit 20dd784, ran 9,230 further comparisons under eight seeds the builders never used with no reachable divergence,
+and probed 22 cases the generators do not produce. Fixed before commit (C§20.9 has the full record): errors the core
+session raises are frozen when the session scope records them, so a connector cannot alter one after the sanitizer's
+check (SEC-79 note); a connector's own error is never handed up, only a new error the core builds from the parsed
+fields; submission is tied to the send tool and to an allowing send-cap answer in the same call (SEC-18 and SEC-85
+notes); the differential pins minimums for successful outcomes (the normal budget grew from 1,996 to 2,040
+comparisons); a reachability walk now covers the real iCloud connector inside the real `runMailCall`
+(`test/unit/gateway/canary.test.ts`); the conformance tests state what each broken variant proves; rule C14 allows at
+module scope only zod calls that build a schema (SEC-75 note); and the owner's checklist (DEPLOY.md section 20) now
+covers many real messages and folder names, flags, Trash, removing a draft, a reply and a large message, and searches
+for the mail service guard's `internal_error` line, whose `reason` is the mail tool's name.
+
+*Not closed by D4c-mail-2* (each also in D§18, with the step that owes it):
+
+- Errors raised by the connector **handles** (as opposed to the session) are not recognized as core-raised and reach
+  the client as the bare `internal` error. Closing it needs the handles to record what they throw, as the session scope
+  does. Unreachable with the real connector.
+- A read-declared connector method running while a write-declared one is in flight cannot be told apart by the write
+  gate (no async context in a Worker); the category never overlaps them.
+- The limits of the static rules (SEC-75): a floating promise that uses a handle; a factory imported from another file of
+  the connector's own or base directory, checked only where that file calls it at load; a scheduling name assembled at
+  run time; state handed to another module's function. Of rule C14: `meta` reached through a local alias without a
+  direct call; zod used inside a method, which is not held to the module-scope allowlists; the state a callback creates
+  for itself on each call; and the over-reach of refusing the name `registry` for any identifier (accepted). The
+  handles refusing use after the call ended, and the checked connector's copies, stand behind these; closing them for
+  third-party code is the lock-down question (before third-party connectors).
+- The id decoder's callees in `src/protocols/imap/local-id.ts` and `src/core/ids.ts` use the live built-ins, not the
+  captured ones.
+- The per-method restriction of which `field` a connector may name is not enforced (any field of the closed list is
+  accepted with `not_found` or `stale_id`).
+- The contract's category log interface cannot express three send-path log lines (a level, an `upstream` field, a `code`
+  field), so the compose operations take the service's logger and correlation id (`MailOpsTrace`): an open contract note
+  for the authoring-kit phase.
+- In a read call, the single read retry also fires when a connector's output is invalid; the retry meets the same answer.
+- The `icloud-mail` connector may still write the legacy folder cache (`mail:folders`) of the `icloud` account through
+  the cache handle (the handle factory's table `LEGACY_CACHE_KEYS` in `src/gateway/handles.ts` allows that key for that
+  connector), and an entry written that way would persist across a rollback for the lifetime the connector gave it (the
+  handle accepts up to 86,400 seconds, a day; the core session writes it for 600). The real connector never uses the
+  cache handle: the folder cache is written by the core session only, as before. To close: remove that key from the
+  connector's legacy-key allowance, or cap the lifetime of a legacy key written through the handle at the session's 600
+  seconds.
+- On a generic IMAP server that lists `INBOX` in another spelling, the generic connector's container ids spell it `INBOX`
+  (iCloud is unaffected; no binding uses the generic connector before P8).
+- `src/mail/session.ts` is no longer reachable from the entry module; it is kept, with its tests, until the tool-surface
+  phase.
+- One contract clause ("a next position only when the last UID is above 1") cannot be tested against a well-behaved
+  server; the conformance cases are written against the IMAP world, and the HTTP providers need a world-agnostic subset
+  (D4c-mail-3).
+- The full differential needs about 3.5 GB in one process (the cause of the growth was not found), so it is run one seed
+  per process; its totals test, which needs all six seeds in one process, was not executed on the 4 GB build machine.
+- An update's first fatal error (returned as data) now passes the closed connector error vocabulary, so a fatal error
+  raised by the core session inside an update whose code or reason lay outside that vocabulary would reach the client as
+  the invalid-connector-output outcome (`upstream_unavailable{reason:'connector_output_invalid'}`) instead of its own
+  code. That fails closed, and no such error is reachable inside an update: every code and reason the session raises
+  there is in the vocabulary, and a test keeps the table complete by scanning the sources of the IMAP session, client
+  and transport (`test/unit/categories/mail/dto.test.ts`, "every reason the IMAP session, client, transport and the HTTP
+  handle raise inside a connector call is in the vocabulary (source scan)"). To close: let the category recognize a
+  core-raised fatal error by identity, as the sanitizer does for thrown errors.
+- A mailbox-role override (`MAILBOX_OVERRIDES`) whose folder name contains a lone surrogate was refused by the old code
+  as invalid input for the folder; the new code ends such a call in the bare internal error. Unreachable while the
+  overrides setting is empty, as shipped. To close: refuse such a name when the overrides are parsed.
+- A declared configuration that bound the iCloud account to the generic IMAP connector (`imap`) instead of
+  `icloud-mail` could fail closed at wiring, where the old code connected to the pinned iCloud hosts. Unreachable while
+  the shipped configuration declares no accounts (`src/config/pyramid.config.ts`). To close: refuse such a binding in the
+  configuration check, or make the generic connector accept the legacy account's hosts.
+- Two calls running concurrently on one isolate are outside the differential, which runs one call at a time. A reviewer
+  probed concurrent reads and writes: only the interleaving of storage calls differed. To close: a concurrent mode in the
+  differential harness.
+- The constant that bounds `STATUS` commands per folder listing (200) exists twice: `STATUS_MAX` exported by the facade
+  (`src/mail/service.ts`) and a private constant of the IMAP connector (`src/connectors/imap/index.ts`, which may not
+  import the service). Only a behavioural test ties them (`test/unit/mail/service.test.ts` at that bound). To close: one
+  constant in a connector-safe module that both import.
+
 ---
 
 ## 3. SEC-75..113: new requirements
@@ -145,13 +286,15 @@ Each requirement lists the phase whose exit criteria include it.
 
 **SEC-75. Connector static rules (P4b).** Every file under `src/connectors/**`:
 
-- imports only `src/gateway/contract`, `src/gateway/kit` (C§11), `src/categories/<own category>/dto`, `src/core/errors`,
+- imports only `src/gateway/contract`, `src/gateway/kit` (C§11), `src/categories/<own category>/dto`, `src/core/errors`
+  (with `import type` only since D4c-mail-1: a connector takes `BridgeError` from the kit, which re-exports it),
   `src/protocols/{imap,mime,dav,ical,vcard,mailrest}/**` excluding `*session*` files, files in its own directory,
   `zod`, and a base connector listed for it in `CONNECTOR_BASES`; never `protocols/smtp`, `cloudflare:*`, `node:*`, any
   other npm package, or another connector;
 - contains none of these free identifiers after literals are stripped: `fetch`, `connect`, `XMLHttpRequest`,
   `WebSocket`, `env`, `process`, `globalThis`, `self`, `caches`, `navigator`, `scheduler`, `WebAssembly`, `Function`,
-  `eval`, `Reflect`, `Proxy`, `importScripts`, and no computed `import(`;
+  `eval`, `Reflect`, `Proxy`, `importScripts`, `crypto` (added in D4c-mail-1; see the note below), and no computed
+  `import(`;
 - contains no prototype or constructor traversal: `__proto__`, `.prototype`, `.constructor`, `Object.getPrototypeOf`,
   `Object.setPrototypeOf`, `Object.defineProperty`, `Object.defineProperties`, `Object.getOwnPropertyDescriptor(s)`,
   and no bracket access with a non-literal key on a handle or on a value a handle returned;
@@ -191,6 +334,105 @@ spelling (aliases, destructuring, brackets, a global object, escapes), `eval`, `
 `GATEWAY_FETCH_ALLOWED_FILES` is **empty**, because the token vault and the providers go through
 `deps.egress.linkedFetch`; a pin validator (`gatewayFetchPinProblems`) keeps it from rotting.
 
+*Status after D4c-mail-1 (what a connector may reach: the shared realm).* **Enforced now:** the values a connector may
+import are frozen. `test/security/connector-exports.test.ts` walks, by own descriptors and without running a getter,
+every export of the kit and of each pinned connector-safe protocol module and fails on any value that is not a
+primitive, a function or deep-frozen plain data: no regular expression, map, set, weak collection, typed array, buffer,
+date or promise at any depth, and no exported class with a writable static. Seven exports were changed to pass it:
+`HEADER_NAMES` and `PARSE_OPTIONS` (`src/protocols/mime/headers.ts`, `parse.ts`), `PROVENANCE_MARKERS`
+(`src/protocols/vcard/vcard-map.ts`), the day-name array of `src/protocols/ical/rrule-safety.ts` and the vCard document
+class (`src/protocols/vcard/vcard.ts`) are frozen, and the exported regular expressions `MESSAGE_ID_RE` and `LOCAL_ID_RE`
+are gone (`isMessageId` and `isLocalId` replace them), because `compile` on a shared regular expression replaces its
+matcher even when the object is frozen and no assignment rule sees a method call. The core's own decisions then use the
+captured built-ins of `src/core/intrinsics.ts`, loaded first (SEC-78 below). The pinned list of connector-safe protocol
+modules is unchanged. **Remains:** a lock-down of the built-ins (not done; D§6.9 says what defends them instead and what
+is left).
+
+*Added to the connector rules in D4c-mail-1 (static rules for the shared realm; `test/security/scan-lib.ts`,
+`connector-rules.test.ts`).* C0–C9 keep a connector from naming the global object, reflection, prototypes or computed
+keys, but not from writing to what it can name. Four rules were added, run on lexed code over every file under
+`src/connectors/` (the set of rules is `connectorRulesAll`, C0–C13; C0–C17 since D4c-mail-2, see the status note after
+this list). One existing rule was widened: **C2 now bans the
+free identifier `crypto`** (`BANNED_IDENTIFIERS`). A member access such as `o.crypto` is still allowed, but a key spelled
+`crypto` in an object literal or a type is flagged, as `fetch` already is. The platform's crypto object is what the
+core's sign-in and token code relies on (its random source, its signing function under the constant-time comparison, its
+digest), and a connector has no use for it: Message-IDs come from `ctx.compose` in the core, and local ids from
+`packLocal`.
+- **C10, writes.** No assignment (plain, compound or logical), `++`, `--`, `delete`, destructuring or `for … of` target
+  that is an undeclared identifier (a global) or an import binding, and no member write whose object is not **fresh**
+  (made in the file: a literal, `new` of a plain container or of a class of the file, a call of a function of the file
+  that returns only fresh values). A global, an import, a parameter, a `catch` value, a loop variable, a destructured name
+  or a local alias of any of these (chains of any length, re-assignments included) is shared. **Containers are tracked**:
+  every local binding has a depth that says how far down it is the file's own, and a container into which a shared value
+  is stored, by a literal (`{ c: crypto }`), by a later store (`box.c = s`, `push`, `Map#set`, `Object.assign`, a class
+  field) or by being built from shared material (a copy of a shared array: its elements are still shared), is not trusted
+  below that point. A write, `delete`, `++`, mutating call or `freeze` *through a member of* such a container
+  (`box.c.getRandomValues = …`, `out[0].flag = true`, `m.get(k).push(x)`) is flagged; writing into the container itself
+  (`box.k = 1`, `out.push(x)`) is not. Stores follow aliases, so `alias.c = s` and `get().c = s` reach the right container.
+- **C11, mutating calls and accessors.** No `freeze`, `seal`, `preventExtensions` or `assign` whose first argument is not
+  fresh; no call of a mutating method (the array, map, set, regular-expression and date mutators, `compile` included) on an
+  object that is not fresh, with the contract's `h.cache.delete(key)` and zod's `z.set(schema)` the two exemptions; no
+  `.call`, `.apply` or `.bind` with a this-value that is not fresh; and no `get` or `set` accessor syntax and no `accessor`
+  field anywhere, which is what settles "getter syntax in declarations".
+- **C12, untrusted text (SEC-111).** No `untrusted` or `UntrustedText` in code, no string `untrusted`, and no import,
+  type-only included, of `src/core/content` or `src/gateway/category-kit`.
+- **C13, global configuration.** No zod global configuration (`.config` reached from the zod import, `globalConfig`,
+  `globalRegistry`, `setErrorMap`) and no error-stack hook (`prepareStackTrace`, `stackTraceLimit`,
+  `captureStackTrace`), as a name or as a string.
+
+The import rule C1 changed too: a connector may no longer value-import `src/core/errors` (it may import it with `import type` only),
+because that module's message table is only shallowly frozen and the tool-error mapper, the audit builder and the storage
+object read it; a connector takes `BridgeError` from the kit, which re-exports it. The rules are a lint against careless
+and good-faith mistakes and obvious abuse, not a sandbox: the file states what they cannot see, and
+`connector-rules.test.ts` pins five cases so that a change in their reach shows up: a container handed to a function in
+another module, which may store a shared value into it; a method with a built-in name (such as `slice`) on an object
+whose method is not the built-in; `this` inside a class, which is trusted to be the instance; an inherited built-in
+member read before the file stores an own member of the same name; and names built at run time (C5 refuses the computed
+key; C10 and C11 cannot know the name). C13 also cannot see the schema library's object passed into a function and
+configured there. A shared value stored into a local container and then written through it is flagged (container
+tracking, under C10). Two further rules in
+`test/security/source-scan.test.ts` pin the load order (the entry module's first statement is a value import of
+`src/core/intrinsics`; that module has no import of any kind; `src/gateway/checked-egress.ts` value-imports the route
+checker and the host matcher before the registry) and the reach of the new modules (`REACH_PINS`: nothing imports the
+connector handles; only the handles import the inspectors; only the audit builder imports the category kit; and the
+value-import closure of the entry module holds neither the handles nor the inspectors).
+
+*Status after D4c-mail-2 (the first real connector code; `test/security/scan-lib.ts` `connectorStateRules`,
+`connector-rules.test.ts`).* The two IMAP connectors (`src/connectors/imap/index.ts`, `src/connectors/icloud-mail/index.ts`)
+are the first connector code the rules scan, and they pass every rule. An independent review fed the rules hostile
+snippets that C0 to C13 accepted although the design forbids them (a module-level `let`, or a module-level map filled
+inside `create`; work scheduled after the method returned; an accessor made through a property-descriptor map; a write
+into a shared built-in through `super`), and four rules were added; `connectorRulesAll` is now **C0 to C17**:
+
+- **C14, no module-scope state.** At module scope only imports, types, function declarations and `const` bound to a
+  primitive, a function, a zod schema or a kit definition (`defineConnector`, `defineConnectorDecl`); no `let` or `var`,
+  array or object literal, `new`, regular-expression literal or other call, and no other module-level statement. Inside
+  the schema and definer arguments nothing runs at module load except zod, and a factory whose body is one return of an
+  object of functions. Nothing writes into a module-scope binding, also through aliases, containers or returned
+  functions. A zod call at module scope is allowed only if it **builds a schema**: from the zod import, a factory on the
+  pinned list `ZOD_SCHEMA_FACTORIES` (or a member of its `iso` and `coerce` namespaces, `ZOD_SCHEMA_NAMESPACES`), a
+  call, then only methods on the pinned list `ZOD_SCHEMA_METHODS`, each followed by a call. Registries, `config`,
+  `locales`, `lazy`, `function`, `instanceof`, `parse`, `meta` and `register` are on neither list (the lists in
+  `test/security/scan-lib.ts` say why each name is left out). A `default`, `prefault` or `catch` value must be a
+  primitive or a function, and `describe` takes primitives only. Separately, anywhere in a connector file, the name
+  `registry` (in any spelling), `meta` called with data, and the zod namespace used as a value or reached through its
+  `core`, `locales` or `util` namespaces are refused; `register` counts as a mutating, storing call in rule C11.
+- **C15, nothing scheduled beyond the call.** No timers, `queueMicrotask`, `WeakRef`, `FinalizationRegistry`, message
+  channels, event listeners, `AbortSignal`, `Atomics` or `waitUntil`.
+- **C16, no accessor by any route.** `Object.create` only with one argument, never aliased or destructured; the other
+  routes are closed by C2, C4, C11, C13 and C17.
+- **C17, no `class` and no `super`.**
+
+Each rule has precision tests (must-flag and must-not-flag fixtures, the must-not-flag ones held to all of C0 to C17).
+**What static rules cannot see:** a floating promise that uses a handle after its method returned (the handles refusing
+use after the call ended stand behind it); a factory imported from another file of the connector's own or base
+directory, checked only where that file calls it at module load; a scheduling name assembled at run time; and state
+handed to another module's function. Of C14 in particular: `meta` reached through a local alias without a direct call;
+zod used inside a method, which is not held to the module-scope allowlists; the state a callback creates for itself on
+each call; and the name `registry` is refused for any identifier, a local variable or a property included (an
+over-reach, accepted). The pinned list of connector-safe protocol modules gains
+`src/protocols/imap/local-id.ts` (pure, value-imports only base64url and the INBOX rule).
+
 **SEC-76. Connector HTTP requests match the manifest (P4c; inspectors with their connectors).** A request through
 `h.http` reaches the network only if: the endpoint and route exist; the route's class is allowed by the binding's
 effective mode; the method matches; the path matches the route regex compiled as `^(?:…)$` and has no dot or empty
@@ -221,11 +463,12 @@ list; a body only on a route that declares a limit, never on `GET` or `DELETE`; 
 compile problems), and a `conditional` precondition keeps a create route from overwriting (SEC-108). Redirects, as
 built: the DAV egress follows them against its coarse host pin, so a hop cannot be checked against the binding's host
 set one by one; the pin bounds every hop and the handle checks the final URL (https, port 443, no userinfo, a host of the
-endpoint). **What remains:** enforcement per category (Graph and Gmail in D4c-mail, CalDAV in D4c-calendar, CardDAV in
+endpoint). **What remains:** enforcement per category (Graph and Gmail in D4c-mail-3, CalDAV in D4c-calendar, CardDAV in
 D4c-contacts, each after clean logs of the deploy before it); the snapshot binding, the inspectors and the forced
 `sendUpdates` value become reachable only with D4c-calendar; five live-shape findings (D§6.11, R1 to R5) are open and
 must be decided before the connector they concern is enforced. Linked mail is paused, so the logs say nothing about
-Graph and Gmail; the replay corpus covers them. Two compile rules are owed before the routes they concern are declared
+Graph and Gmail; the replay corpus covers them. Two compile rules were owed before the routes they concern are declared
+(the first, on `POST` routes and method-override keys, was closed by D4c-mail-1: see the status note below)
 (D§18, "Owed after D4c-0"): a rule for destructive `POST` routes and a ban on method-override query keys (before any
 Graph or Gmail write route), and forced query keys compared in the alias form of allowed keys (before a Google or
 Graph calendar connector).
@@ -245,11 +488,31 @@ size after re-encoding, concurrency or deadlines; DAV discovery is cached for 24
 day; the etag-after-write routes run only when the server omits an ETag; and the production-flags boot check never builds
 services, so the wrap and the lazy compile first run under production flags in the deployed Worker. **Owed, with the
 deploy that owes it (details in D§18, "Owed after D4c-0"):** a per-auth-kind header allowlist before any transport
-carries caller headers beyond today's five DAV names (the forbidden-header list is a denylist); a per-declaration weight
+carries caller headers beyond today's five DAV names (the forbidden-header list is a denylist; **built in D4c-mail-1**,
+see the status note below); a per-declaration weight
 cap or per-check step budget before third-party manifests (a hostile pattern costs about 0.8 s per 2,048-character match
 within the caps); writes must not follow redirects, or every hop must be re-checked against the route, before CalDAV
 is enforced (the egress layer replays a `PUT` or `DELETE` to a path that is never re-checked, so the risk is the path,
 not only the host).
+
+*Status after D4c-mail-1 (routes: `POST`, method overrides, caller headers).* **Enforced now, at compile time and at
+request time, by `src/gateway/routes.ts`:** (1) no route whose method is `POST` compiles, in any class
+(`post_route_unreviewed`), until a reviewed rule for destructive `POST` routes and a narrower non-destructive mutation
+kind replaces the ban; (2) a method-override query key (`method`, `httpmethod`, `xhttpmethod`, `xhttpmethodoverride`,
+`xmethodoverride`, compared in the alias form of A10) can be neither allowed nor forced by a route (`query_key_forbidden`),
+and a request carrying one in any spelling or encoding is refused (`query_method_override`); (3) **a per-auth-kind header
+allowlist replaces reliance on the forbidden-header denylist for these kinds**: a route of a `basic` endpoint may list
+only `depth`, `content-type`, `if-match`, `if-none-match` and `prefer`, and a route of a `bearer`, `custom` or `none`
+endpoint may list none (`header_auth_disallowed`); the denylist is still checked first, as a second line of defence.
+The consequence for bearer endpoints is deliberate: a `PUT`, `PATCH` or `DELETE` must list a precondition header (SEC-108),
+so none compiles on a bearer endpoint until a reviewed rule extends the bearer list, and a bearer endpoint can declare read
+routes only. All eight real declarations compile and bind unchanged. The checker's own decisions use the captured
+built-ins of `src/core/intrinsics.ts` and the verdict on every recorded request is unchanged. *Tests:*
+`test/unit/gateway/routes.test.ts` (each rule at compile time and request time; the verdicts with built-ins swapped while
+the real checker runs), `manifest-compile.test.ts`, `patterns.test.ts`, `canary.test.ts`. **Remains:** the reviewed rule
+for destructive `POST` routes and the narrower mutation kind, and the extension of the bearer allowlist (the provider
+phase); forced query keys in alias form (before a Google or Graph calendar connector); enforcement per category (Graph
+and Gmail in D4c-mail-3); a per-declaration weight cap before third-party manifests.
 
 **SEC-77. Owner-configured hosts (P4c for manifest hosts and host patterns, which SEC-98 builds on; P8 for hosts
 from config).** Every host from config, from a manifest, or matched by a manifest pattern
@@ -303,7 +566,8 @@ declaration uses auth kind `custom`, a `custom` endpoint or `secretHeaders`, and
 exception (a connector reads its own instance's secret through a handle its manifest declares) is **not implemented
 yet**: nothing is relaxed by that, since no registered connector uses auth kind `custom`. **Remains:** the `secret` handle
 and the `accounts_list` and owner-page listing of custom connectors before the first custom connector; the handles' use
-on the live path (D4c-mail onward). **Owed before the first connector code lands (D4c-mail): shared built-ins.** A
+on the live path (D4c-mail-2 onward). **Owed before the first connector code lands (D4c-mail-2): shared built-ins** (built in
+D4c-mail-1; see the status note after this paragraph). A
 connector module can reassign a built-in that core code shares (`TextDecoder`, `Object.freeze`, `Number.isInteger`,
 `decodeURIComponent`, `JSON.stringify`, `URL`, `WeakMap`, `Error.prepareStackTrace` and the like) and so subvert the
 handles, and the connector rules do not flag plain assignments (rule C8 bans module-scope calls). Through the real
@@ -314,6 +578,66 @@ different one, and a swapped `decodeURIComponent` letting a delete of a differen
 definition on anything not declared in the file, and make core modules capture the intrinsics they rely on at load time
 (or lock them down at the Worker entry), before the first connector code lands. Capturing is not yet done even for the checker: connector modules are evaluated before `src/gateway/routes.ts` (the registry is imported ahead of the checker), and `Reflect.apply` and `Object.getOwnPropertyDescriptor` are looked up when called, not captured at load; the checker must be imported first and these two captured. The no-`fetch`-under-`src/gateway/` rule (R-NET, SEC-75) backs the structural claim.
 
+*Status after D4c-mail-1 (the shared realm; connector-supplied objects are never trusted).* **Enforced now, with no
+connector code behind it yet:**
+- **The core decides with captured built-ins, loaded first.** `src/core/intrinsics.ts` has no imports and is the first
+  import of `src/index.ts`, so it runs before the application and before any connector declaration; the checker, the
+  host matcher, the handles, the inspector framework, the kit and the DTO primitives decide with its captures (descriptor
+  reads, UTF-8 decoding, percent decoding, integer tests, freezing, set and map lookups, `isWellFormed`), and
+  `src/gateway/checked-egress.ts` imports the checker and the host matcher before the registry. A captured entry missing
+  at load stops the Worker from starting, so the deploy is refused instead of running on a live global. The three
+  attacks the D4c-0 review demonstrated (a replaced text decoder, a replaced percent-decoder, a replaced integer test)
+  fail with the built-ins swapped while the real handles run: `test/unit/gateway/handles.test.ts`, `inspect.test.ts`,
+  `routes.test.ts`, `patterns.test.ts`.
+- **A connector-supplied object is read once and the core's copy is used.** The request is read once through own data
+  descriptors, so a getter is never run (`handles.test.ts`); the IMAP facade copies every argument it passes to the
+  session (uid arrays, flag lists, option objects, search criteria, names and roles; C§19.5; `imap-handle.test.ts`);
+  the inspector's verdict is read as own data properties only (`inspect.test.ts`); and the output check for byte fields
+  (`Bytes` in `src/gateway/dto-common.ts`) accepts a genuine byte array only, measures it before copying and parses to a
+  private copy, with no `instanceof` and no method of the value run (`kit.test.ts`), the checker's byte rule A9 over the
+  same primitives (`isGenuineUint8Array`, `genuineByteLength`, `copyGenuineBytes`).
+- **Static rules stop a connector from writing to what it can name.** Connector rules C10 to C13 (SEC-75 above) refuse
+  an assignment, `delete` or member write on a global or an import, a mutating call on a shared object (`compile` on an
+  imported regular expression included), a write through a member of a local container that holds or may hold a shared
+  value, accessor syntax in a declaration, and zod's global configuration and the error-stack hooks, in every file under
+  `src/connectors/`; and no connector may name the `crypto` global at all (C2). They are a lint, not a sandbox: a
+  malicious author with commit access can still evade a source scan, and five cases the rules cannot see are pinned in
+  `connector-rules.test.ts` (listed under SEC-75 above).
+- **A built-in replaced after load is reported, not refused (decision 48).** `realmIntact()` names how many captured
+  built-ins changed; `createServices` logs one `realm_tampered` line per isolate, on the isolate's first authenticated
+  request to the MCP endpoint of any kind (the MCP library builds the server for each request, tool registration asks
+  which service families are available, and that builds the services), and the handle factory logs one per isolate at
+  the first finding (SEC-31 above). Nothing is refused and no request changes.
+  `test/unit/gateway/realm-observe.test.ts` pins the line and that the services are built as before;
+  `test/unit/core/intrinsics.test.ts` includes the false-positive guard (importing the entry module and every module under
+  `src/`, and serving requests, leaves the realm intact, and every captured function is native), and
+  `test/unit/mcp/realm-after-call.test.ts` extends it to real authenticated tool calls (mail search, open, update and
+  draft; calendar listing, creating a recurring event and updating an event; contact reading and upserting): after each
+  call the built-ins are intact and no `realm_tampered` line was written, so no library on those paths replaces a
+  captured built-in.
+
+**Remains:** no lock-down of the built-ins; the string and array prototype methods the core calls on its own values,
+iterators and `Date.now` are not captured, and `fetch` and `crypto` are not checked (tests spy on both; connectors may
+name neither, C2); a global turned into an accessor that returns the original value is not reported; a built-in replaced
+after an isolate's first request is reported only by the handle factory (live from D4c-mail-2); and the check will
+refuse only in a later deploy. **What clean logs must mean before it may refuse:** a clean log from D4c-mail-1 shows only
+that nothing had replaced a captured built-in by the time each isolate served its first request; it says nothing about a
+built-in replaced during the work of a tool call. The handle factory's check, which runs on every mail call from
+D4c-mail-2 on, is the evidence a refusing deploy needs. **Owed (D§18):** capturing the platform's cryptographic functions
+that the sign-in and token code relies on (random values, the signing function under the constant-time comparison, the
+digest). The module that wraps them is byte-pinned, so this is its own careful step, before third-party connectors at the
+latest; until then a connector is kept from naming `crypto` by rule C2 only. D§6.9 gives the full statement.
+
+*Status after D4c-mail-2 (the handles on the live path).* **Enforced now on every iCloud mail call:** the connector
+receives only the frozen handles (`createConnectorHandles`, one instance per attempt), the IMAP login is still the core
+session's (`withImapSession`, before any connector exists), and no secret, token, storage stub or dependency record is
+reachable from what the connector holds. The handle factory's built-ins check runs at each new instance, so from this
+step a built-in replaced during the work of an isolate is reported on the next mail call (SEC-31 note above). Handles,
+the session scope, the checked connector and the call context all end with the attempt, in a `finally`: every later use
+is `internal{session_closed}` (`test/unit/gateway/session-scope.test.ts`, `call-context.test.ts`; the conformance kit
+checks after every case that every instance it built was ended and no handle was used afterwards). The `secret` handle
+and the HTTP handle's live use are unchanged (D4c-mail-3 for HTTP).
+
 **SEC-79. Output re-validation (P4c).** Every connector result is parsed by the category's strict DTO schema before
 use. Unknown keys, oversize strings or malformed LocalIds give `upstream_unavailable{reason:'connector_output_invalid'}`
 for that source only. Only the core emits global ids. *Test:* `unit/gateway/boundary.test.ts`; the conformance kit.
@@ -322,7 +646,40 @@ for that source only. Only the core emits global ids. *Test:* `unit/gateway/boun
 `Instant`, `SourceLabelZ`, `ConnectorPageZ`, `PositionZ`), tested in `test/unit/gateway/kit.test.ts`; an instant must be a
 real calendar time with a valid offset, a connector page has at most 500 items and one position per item, and a source
 label refuses duplicate tags and more than eight. **Remains:** the per-category DTO schemas and the re-validation of
-connector output (`connector_output_invalid`) need a connector that returns data: D4c-mail first.
+connector output (`connector_output_invalid`) need a connector that returns data: D4c-mail-2 first.
+
+*Status after D4c-mail-1.* **Tightened:** `Bytes` no longer uses an instance test: it accepts a genuine byte array only,
+measured from its internal length before any copy, and its parse output is a fresh private copy rather than the
+connector's object (`src/gateway/dto-common.ts`; `kit.test.ts`); `LocalIdZ`, `AccountIdZ` and `TagZ` decide with private
+patterns and the captured `exec`. The contract now has the type that re-validation targets (`DtoSchema`, and
+`CategoryModule.dto`; C§19.1). **Remains:** the per-category schemas and the re-validation of connector output
+(`connector_output_invalid`): D4c-mail-2 first.
+
+*Status after D4c-mail-2.* **Enforced on every iCloud mail call.** Every connector result is parsed by its schema in the
+mail module's method table (`MAIL_CONNECTOR_METHODS`) inside the checked connector (`checkedMailConnector`,
+`src/gateway/call-context.ts`), and **only the parse output** reaches category code. Each schema first copies its input
+through own property descriptors with the captured built-ins (plain objects and genuine arrays only; an accessor,
+function, symbol, bigint, non-finite number, class instance, map, date, look-alike byte array, `__proto__` key, cycle or
+nesting deeper than 16 is refused), so no getter, `then`, iterator, conversion or serialization hook of a connector's
+value runs; unknown keys are refused with a fixed message and the path only; the output is a fresh copy all the way down.
+Every cap is today's bound on the value (C§20.2). A result that does not parse is
+`upstream_unavailable{reason:'connector_output_invalid'}` with one log line naming the connector, the method, the issue
+path and the issue code, never a value. **Connector errors and hints** are held to a closed vocabulary
+(`MAIL_CONNECTOR_ERROR_CODES`, `MAIL_CONNECTOR_ERRORS`, `MAIL_CONNECTOR_OAUTH_CODES`, `MAIL_LINKED_ERRORS` in
+`src/categories/mail/dto.ts`), for a thrown error and for the first fatal error an `update` returns as data alike: a
+closed code, only that code's detail keys and reasons, and a hint only from a linked provider, with its own code and
+reason, for an OAuth declaration of that provider (none for the IMAP connectors; the mail service's own hints are never
+a connector's). A connector's own error within that vocabulary is **never handed up itself**: the operation receives a
+new error the core builds from the parsed code and detail fields, so nothing the connector later does to the error it
+threw changes anything. Anything else is the bare `internal` error. Errors the core session raised inside the call are
+recognized by identity, and **frozen when the session scope records them**, before any connector code receives them:
+the error object and its detail all the way down (never what a `cause` holds). Such an error then passes up as the same
+object, and no later write by a connector can change what the operation, the service, the log lines or the client see;
+the comparison with the record and the rebuild from it stay as a second line (C§20.5). Only the core emits ids: a message id is `m1.` followed by the
+connector's local id, built by the presenter. *Tests:* `test/unit/categories/mail/dto.test.ts`,
+`test/unit/gateway/call-context.test.ts`, the connector tests and the conformance kit (every raw result parsed with the
+category's schema after every case). **Remains:** the per-method restriction of which `field` a connector may name; the
+HTTP connectors (D4c-mail-3).
 
 **SEC-80. Cross-account writes (P6).** Writes obey W1–W5 (D§9.8). A referenced id from another account gives
 `invalid_input{reason:'cross_account_reference'}` before idempotency, quota, connector or egress. *Test:*
@@ -361,7 +718,32 @@ is not writable (`disabled{read_only}`) and in a call that is not a write call (
 `h.imap('write')` on a read-only binding or in a read call (`disabled{read_only}`, `internal{read_session}`), before any
 egress, state or session (`test/unit/gateway/handles.test.ts`, `canary.test.ts`). The declared `graph-mail` and
 `gmail-mail` manifests contain read routes only and request no write scope. **Remains:** the live use of the handles
-(D4c-mail onward), and the link-scope parts (P8).
+(D4c-mail-2 onward), and the link-scope parts (P8).
+
+*Status after D4c-mail-1 (fail-closed logins: no binding, no session account).* **Enforced now:** the interim derivation
+of a login from the parsed `Config` is gone. `icloudSessionAccount` (`src/gateway/accounts.ts`) returns the descriptor
+read from the `icloud` mail binding, or `null`, and with `null` the mail session answers a bare `disabled` before any
+storage or network call. Four situations that used to fall back now answer that way for mail reads: the typed model
+invalid, the model's getter throwing (a test seam only), declared mode with no `icloud` account, and a declared `icloud`
+account with no mail binding (or one dropped by validation). Mail writes in those situations answer the internal
+policy-unavailable error before and after, because the binding's policy is checked before the session. **None of these can
+occur on the live deployment:** in the synthesized shape the binding is absent exactly when the Apple password is missing,
+and then every mail tool is already refused; `pnpm check:config` reports each case before a deploy. Where a binding exists
+(the live case) the descriptor equals the former derivation over 2,000 seeded environments and the shipped one, and the
+equivalence golden is unchanged. *Tests:* `test/unit/gateway/accounts.test.ts`, `sessions.test.ts`, and
+`test/unit/rollout/policy-fail-closed.test.ts` (its rule now reads: with no usable model mail is unavailable, and
+calendar and contacts reads are unaffected in this step).
+
+*Status after D4c-mail-2 (write access inside a call).* **Enforced on every iCloud mail call:** a read call opens a read
+session and no write session can be had in it (`internal{read_session}`, from the handles and again from the session
+scope); in a write call, **a write session, and every write command of one already handed out, is available only while a
+connector method declared with a write op is in flight**: the checked connector holds the session scope's write gate
+open from that method's start until its promise has settled, and the scope refuses otherwise. So a read-declared method
+cannot write, even in a write call, before the category's protection, capability and quota checks. A method whose op the
+call does not allow is refused before the connector runs, and every call-context member that writes, sends or charges
+refuses in a read call. *Tests:* `test/unit/gateway/session-scope.test.ts`, `call-context.test.ts`, the conformance case
+`mail.read-methods-read-sessions`. **Remains:** a read-declared method running while a write-declared one is in flight
+cannot be told apart (the category never overlaps them).
 
 **SEC-85. Sends are core-only (P4b).** Mail leaves only through `gateway/send.ts` recipes, carrying bytes the core
 composed in this call, to exactly the gate's recipients. *Test:* `unit/gateway/send.test.ts` (in P4b, the `smtp` recipe's
@@ -370,11 +752,39 @@ composed in this call" clause needs a per-call compose registry, which arrives w
 manifest scan (P4c).
 
 *Status after D4c-0.* SEC-109's manifest scan now exists and proves that no declared route reaches sending. The compose
-registry is not built (D4c-mail). The SMTP login now reads its username from the mail binding's `smtpUsername`; the
+registry is not built (D4c-mail-2). The SMTP login now reads its username from the mail binding's `smtpUsername`; the
 equivalence recording pins the PLAIN login (`test/unit/gateway/equivalence.test.ts`, golden unchanged), and
 `test/unit/gateway/accounts.test.ts` pins the binding-derived descriptor equal to the `Config`-derived one over the same
 matrix of environments. With the shipped `OUTBOUND_ALLOWLIST=""` every send becomes a draft, so a live send, and with it
 the live SMTP login, cannot be exercised by the owner's checklist; only the recording covers it.
+
+*Status after D4c-mail-1.* The contract now states the rule the compose registry will enforce: `CallContext.send` refuses
+with `internal{gate_mismatch}` before connecting unless the bytes equal a `send`-mode message composed in this call, an
+`email` outbound decision is recorded, and its recipients equal the composed envelope's recipients exactly (C§19.1, B3 and
+B9; types only, `contract.test.ts`). Nothing implements it yet: the registry arrives with the mail category (D4c-mail-2).
+
+*Status after D4c-mail-2 (what is sent is what was gated).* **Enforced on every iCloud mail send.** `ctx.compose` keeps a
+private copy of every message composed in the call (one uuid and one clock reading per call). Submission belongs to
+**the send tool** alone, the tool whose category hook declares its outbound kind as email (`mailHooks.outbound` in
+`src/categories/mail/hooks.ts`: for mail exactly `mail_send`): in any other call, `ctx.outbound`, a send-mode
+`ctx.compose` and `ctx.send` refuse with `internal{gate_mismatch}` before anything is drawn, stored or sent. `ctx.send`
+refuses with `internal{gate_mismatch}`, before any connection and with no storage call, unless the call is the send
+tool's, the daily send cap was asked through `quotaAllows('send', …)` in that same call and allowed a submission not
+yet used (each allowed unit permits one submission; with no cap configured the send is counted and allowed, as
+before), the bytes equal a **send-mode** message
+composed in this call and not submitted before (so each message is submitted at most once), an `email` decision is
+recorded, and its recipients equal that message's envelope recipients exactly (length, order and spelling); then,
+immediately before submission, it re-runs the gate decision over those recipients against the call's policy object and
+submits only if the answer is `send` for exactly them (SEC-18 note above). The submitted bytes are the core's private
+copy, to exactly the recorded recipients, through the binding's recipe (`smtp`). `ctx.claimOnce` claims only the
+Message-ID of a message submitted in the call, and `ctx.releaseOnce` frees a claim at most once per successful claim.
+*Tests:* `test/unit/gateway/call-context.test.ts` (bytes not composed in the call, draft-mode bytes, bytes changed after
+compose, no decision recorded, a decision for other recipients, a subset, a superset, another order or another case:
+each refused before any SMTP connect; a decided send is submitted at most once; a message composed to a recipient the
+allowlist does not hold, decided and sent, is refused by the re-check; `outbound`, send-mode `compose` and `send` in a
+`mail_update` or `mail_draft` call, a send-tool call that never asked the send cap, one whose cap answered no, and one
+relying on an earlier call's answer: each refused with no SMTP connection), the unchanged `test/unit/mail/send-recheck.test.ts` and `service.test.ts`, the
+golden `mail.send` scenario.
 
 **SEC-86. Calendar participants (P4c for CalDAV, P9 for Google and Graph).**
 
@@ -513,7 +923,18 @@ idempotency keys are `tool:account:key`, except the `icloud` legacy alias `tool:
 `unit/core/idempotency.test.ts`.
 
 *Status after D4c-0.* Not started: passing the account into audit and backup is plumbing for the mail category deploy
-(D4c-mail), and the per-account storage methods that carry it shipped in D3. D4c-0 stores nothing new.
+(D4c-mail-2), and the per-account storage methods that carry it shipped in D3. D4c-0 stores nothing new.
+
+*Status after D4c-mail-1 (the audit row's account).* **Built, with no caller:** `auditRecord(tool, input, outcome, cid,
+account?)` (`src/mcp/audit.ts`) and `writeAudit(…, account?)` (`src/mcp/server.ts`) take an optional account through
+`accountArg` (`src/gateway/category-kit.ts`). For the legacy account `icloud`, for `null` and for no account the stored
+row is byte-identical to the row stored before (its own keys are `cid`, `tool`, `outcome`, `targets` and `decision`, with
+no `account` key at all); any other valid account id adds exactly the `account` key; an invalid id stores nothing and
+logs an `audit` warning, and never changes the tool's result. **No caller passes an account yet,** because every write
+today is the `icloud` account's, so nothing stored changes. *Tests:* `test/unit/mcp/audit.test.ts` (a synthetic account,
+the byte-identical rows, an invalid id), `test/unit/mcp/server.test.ts`, and `test/unit/gateway/category-kit.test.ts`.
+**Remains:** the backup's account (`accountArg` is ready; D4c-calendar), and the first caller that passes a non-`icloud`
+account (a later phase).
 
 **SEC-97. Container resolution (P6).** Every container reference (mail folder and `moveTo`, `calendarId`, address
 book) is resolved against a listing of that account's containers (for writes, taken in this call with
@@ -578,7 +999,32 @@ that is not a write call, or an unknown session kind, is `internal{read_session}
 `disabled{read_only}`; each call hands the connector a fresh frozen facade whose read variant has no write method and
 which refuses use after the callback returned (`test/unit/gateway/handles.test.ts`, `canary.test.ts`; the P4b tests above
 are unchanged). **Remains:** the conformance cases (select→store and append in a read session) arrive with the mail
-conformance kit in D4c-mail; the call-scoped session (one session per tool call) is also D4c-mail.
+conformance kit in D4c-mail-2; the call-scoped session (one session per tool call) is also D4c-mail-2.
+
+*Status after D4c-mail-1.* **Tightened on the live mail path:** the folder view the session returns is deep-frozen when
+it is built (`src/gateway/sessions/imap.ts`: the view, its entries, each entry and its flags, and the roles record), so
+connector code that receives it through the handle cannot change the folders core's protected-folder and Trash
+decisions rely on; no consumer in `src/` mutates it, and neither the number of `LIST` commands nor the moments the
+folder cache is read or written changed (`test/unit/gateway/sessions.test.ts`, `imap-handle.test.ts`). The handle
+carries the session's four folder helpers (`folders`, `resolveFolder`, `roleFolder`, `forgetFolders`) on the read and the
+write facade alike, and each is refused with `internal{session_closed}` after the callback returned. The facade copies
+every connector-supplied argument before the session sees it, reading each once through own data properties: a uid
+array is a genuine array of 0 to 1,000 integers, a flag list has at most 16 entries each from the method's closed set,
+an option object is plain with only the method's own key, search criteria are plain with only the nine known keys, and
+names and roles are strings (a role one of the six); a value of the wrong type is a bare `internal` thrown before the
+session is called, and a well-formed argument reaches the session equal in value to before (C§19.5). **Remains:** the
+conformance cases and the call-scoped session, both D4c-mail-2.
+
+*Status after D4c-mail-2.* **Built.** The call-scoped session: every mail call opens one IMAP session of its kind where
+the service opened it before, and the connector's every `h.imap(kind, fn)` reaches that session through a fresh frozen
+facade; the session scope refuses a write session in a read call and, in a write call, outside a write-declared
+connector method (SEC-84 note above), and refuses every method of a handed-out session once the call has ended. The mail
+conformance suite (C§20.6) runs against both IMAP connectors over the real client, session and handles; its case
+`mail.update.read-call` calls the connector the manifest creates in a read call and finds `update` and `saveDraft`
+refused with `internal{read_session}` before any `SELECT`, `STORE` or `APPEND` reaches the wire. The IMAP commands of
+the mail tools are now issued by the connector (`src/connectors/imap/index.ts`) through the handles, and the connector
+never holds the client. *Tests:* `test/unit/gateway/session-scope.test.ts`, `test/unit/connectors/imap.test.ts`,
+`icloud-mail.test.ts`.
 
 **SEC-101. Link scopes (P8).** A link is per account. Requested scopes are the union over the account's OAuth bindings
 of read, write-if-writable and send-if-sendable scopes. Every refresh passes the explicit scope list. A binding whose
@@ -676,7 +1122,7 @@ every DAV write route that lists `if-match` or `if-none-match` declares the matc
 mark and its inheritance on a re-read, and the `If-Match` comparison with the recorded snapshot's etag: D4c-calendar
 (CalDAV) and D4c-contacts (CardDAV). That comparison must also refuse `if-match: *`, which satisfies a `'match'` route today.
 
-*Status after D4c-0a (the etag fix, a standalone deploy between D4c-0 and D4c-mail).* Not overwriting a concurrent change
+*Status after D4c-0a (the etag fix, a standalone deploy between D4c-0 and D4c-mail-1).* Not overwriting a concurrent change
 rests on an etag precondition, and on iCloud it was not satisfiable: a direct read could answer a weak tag (`W/"x"`)
 while listings and creates showed the strong one, so the bridge's own comparison or the server's `If-Match` refused every
 value a client could hold. D4c-0a changes three things, and weakens no requirement. (1) Tags are compared as versions:
@@ -725,6 +1171,11 @@ adds structural limits: `PUT`, `PATCH` and `DELETE` are class `write` and so exi
 unknown field on a route is a compile problem. **Remains:** the scan is re-run over every declaration added later (the
 calendar REST connectors in P9, the write routes in P9).
 
+*Status after D4c-mail-1.* The compiler now also refuses every `POST` route (`post_route_unreviewed`) and every
+method-override query key (`query_key_forbidden`), so a route cannot reach a provider's delete or move operation by
+`POST` or by an override while the scan above stays path-based; the scan is unchanged and still passes over all eight
+declarations (SEC-76 status note; `manifest-compile.test.ts`).
+
 **SEC-110. Mail write bodies (P9).** Graph `PATCH /me/messages/{id}` may carry only `isRead`, `flag` and `categories`;
 Graph `move` only `destinationId` equal to `inbox`, `archive`, `deleteditems` or the id the core resolved in this call;
 Gmail `modify` never adds `SENT` or `DRAFT` or an unresolved label; Graph and Gmail draft creation carry exactly the
@@ -736,7 +1187,24 @@ through `untrusted(raw, maxChars)` from raw connector material; no connector DTO
 
 *Status after D4c-0.* **Not yet enforced.** `src/gateway/dto-common.ts` offers the raw-material primitives (`RawText`,
 `Bytes`), and no connector or DTO exists to hold an untrusted-text object, but the DTO-shape test and the scan rule in
-`src/connectors/**` are not built; both arrive with the first DTOs in D4c-mail.
+`src/connectors/**` are not built; both arrive with the first DTOs in D4c-mail-2.
+
+*Status after D4c-mail-1.* **The scan rule is built; the DTO-shape test is not.** Rule C12 (described under SEC-75; run
+over every file under `src/connectors/` by `test/security/connector-rules.test.ts`) refuses `untrusted` and
+`UntrustedText` in connector code, the string `untrusted`, and any import, type-only included, of `src/core/content` or
+`src/gateway/category-kit`; the kit a connector may import carries neither. Only category code can build untrusted text:
+`src/gateway/category-kit.ts` re-exports `untrusted` and `UntrustedText` unchanged from `src/core/content`
+(`test/unit/gateway/category-kit.test.ts`), and the reach pin in `test/security/source-scan.test.ts` lets only the audit
+builder (`src/mcp/audit.ts`, for `accountArg`) import the category kit today. **Remains:** the DTO-shape test (the DTO
+schemas reject the object), which needs the first DTOs: D4c-mail-2.
+
+*Status after D4c-mail-2.* **Enforced.** Every text field of the mail data model is a string (`RawText`), and a
+connector's output is copied as plain data before it is parsed (SEC-79 note above), so an `UntrustedText`-shaped object
+in a connector result is refused (`connector_output_invalid`). Untrusted text for the mail reads is built only by the
+iCloud presenter (`src/categories/mail/present/icloud.ts`), with today's functions; rule C12 still keeps the names and
+the content module out of connector code, and the two real connectors pass it. *Tests:*
+`test/unit/categories/mail/dto.test.ts`, `present-icloud.test.ts`, `test/security/connector-rules.test.ts`; the
+conformance case `mail.no-untrusted-text` reads the connector's raw results.
 
 **SEC-112. Legacy link rows are never used (P4b for the behaviour and its test; P8 for the owner-page text).** The new
 code never reads `linked_accounts`: from the token vault of D4b-1 an account with only a legacy row reads as not linked

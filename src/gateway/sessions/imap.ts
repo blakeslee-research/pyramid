@@ -20,7 +20,8 @@
 // The handle (`ImapSession.imap`) is a frozen object of closures over the client: a read session's handle has no write
 // method at all, the client itself is created for the same kind and refuses a write or SELECT (SEC-100), and once `work`
 // has returned every handle method throws internal{session_closed}. It never exposes the client, login, logout, close,
-// LIST or a raw command; the folder list stays with the session helpers (folders/resolveFolder/roleFolder).
+// LIST or a raw command; the folder list stays with the session helpers (folders/resolveFolder/roleFolder), which the
+// handle also exposes as the same closures (D4c-mail-1), over a view that is deep-frozen when built.
 //
 // internal{state_method_missing} (deploy skew) is rethrown unchanged by every gating call and by the folder-cache read
 // and write. Two advisory calls only log it (at error level, reason `state_method_missing`): the lease release in
@@ -32,6 +33,7 @@ import type { MailboxRole } from '../../core/config';
 import type { AppDeps, ServiceContext } from '../../core/context';
 import { randomToken } from '../../core/crypto';
 import { BridgeError } from '../../core/errors';
+import { freeze } from '../../core/intrinsics';
 import { LIMITS } from '../../core/limits';
 import { loginPassword, secretFingerprint, secretPresent } from '../../core/secrets';
 import type { LeaseResult, QuotaResult } from '../../core/state';
@@ -256,17 +258,49 @@ function plainMove(r: { method: 'move' | 'copy'; uidValidity: number | null; new
 }
 
 /**
- * The frozen handle over `client`: exactly the methods the mail service uses, each a closure (no client, no login,
- * logout, close, LIST or raw command is reachable from it). A read handle has no write method at all. After the work
- * has returned every method throws internal{session_closed} and `usable` is false.
+ * The session's folder helpers (D4c-mail-1, plan §2.2): the SAME closures the session object exposes, so the handle and
+ * the session share one view memo (one folder-cache read per session, exactly as before).
  */
-export function imapHandle(client: ImapClient, kind: 'read', life: Lifetime): ImapReadSession;
-export function imapHandle(client: ImapClient, kind: 'write', life: Lifetime): ImapWriteSession;
-export function imapHandle(client: ImapClient, kind: ImapSessionKind, life: Lifetime): ImapReadSession | ImapWriteSession;
-export function imapHandle(client: ImapClient, kind: ImapSessionKind, life: Lifetime): ImapReadSession | ImapWriteSession {
+export interface FolderHelpers {
+  readonly folders: ImapSession['folders'];
+  readonly resolveFolder: ImapSession['resolveFolder'];
+  readonly roleFolder: ImapSession['roleFolder'];
+  readonly forgetFolders: ImapSession['forgetFolders'];
+}
+
+/**
+ * The folder view, DEEP-FROZEN (D4c-mail-1, plan §2.2): the view object, its entries array, every entry and every
+ * entry's flag list, and the roles record (resolveRoles already freezes it). The view is shared between calls of one
+ * session and, through the typed handle, with connector code; no core consumer mutates it (every reader in
+ * src/mail/service.ts and src/protocols/imap/folders.ts only reads, filters into new arrays or iterates). The entries are
+ * this session's own fresh objects (decodeFolderCache or client.list() build them per call), so they are frozen in place.
+ */
+function frozenView(entries: FolderEntry[], roles: FolderRoles, fromCache: boolean): FolderView {
+  for (const e of entries) {
+    freeze(e.flags);
+    freeze(e);
+  }
+  return freeze({ entries: freeze(entries), roles: freeze(roles), fromCache });
+}
+
+/**
+ * The frozen handle over `client`: exactly the methods the mail service uses, each a closure (no client, no login,
+ * logout, close, LIST or raw command is reachable from it), plus the session's folder helpers (`f`, the same closures
+ * the session object holds). A read handle has no write method at all. After the work has returned every method throws
+ * internal{session_closed} and `usable` is false.
+ */
+export function imapHandle(client: ImapClient, kind: 'read', life: Lifetime, f: FolderHelpers): ImapReadSession;
+export function imapHandle(client: ImapClient, kind: 'write', life: Lifetime, f: FolderHelpers): ImapWriteSession;
+export function imapHandle(client: ImapClient, kind: ImapSessionKind, life: Lifetime, f: FolderHelpers): ImapReadSession | ImapWriteSession;
+export function imapHandle(client: ImapClient, kind: ImapSessionKind, life: Lifetime, f: FolderHelpers): ImapReadSession | ImapWriteSession {
   if (kind !== 'read' && kind !== 'write') throw new BridgeError('internal');
   const live = (): void => { if (life.closed) throw sessionClosed(); };
   const h: Record<string, unknown> = {
+    // The folder helpers: the session's own closures (no extra LIST, no other cache access), refused once closed.
+    folders: async (o?: { fresh?: boolean }) => { live(); return f.folders(o); },
+    resolveFolder: async (input: string, field: string) => { live(); return f.resolveFolder(input, field); },
+    roleFolder: async (role: MailboxRole) => { live(); return f.roleFolder(role); },
+    forgetFolders: async (): Promise<void> => { live(); return f.forgetFolders(); },
     capability: async (): Promise<readonly string[]> => { live(); return Object.freeze([...client.capabilities]); },
     hasCapability: (name: string): boolean => { live(); return client.hasCapability(name); },
     status: async (mailbox: string) => { live(); return client.status(mailbox); },
@@ -305,13 +339,13 @@ function makeSession(client: ImapClient, kind: ImapSessionKind, deps: AppDeps, s
     if (o.fresh !== true) {
       const cached = await readFolderCache(deps, sctx, account);
       if (cached !== null) {
-        view = { entries: cached, roles: resolveRoles(cached, overrides), fromCache: true };
+        view = frozenView(cached, resolveRoles(cached, overrides), true);
         return view;
       }
     }
     const entries = await client.list();
     await writeFolderCache(deps, sctx, account, entries);
-    view = { entries, roles: resolveRoles(entries, overrides), fromCache: false };
+    view = frozenView(entries, resolveRoles(entries, overrides), false);
     return view;
   };
 
@@ -326,8 +360,7 @@ function makeSession(client: ImapClient, kind: ImapSessionKind, deps: AppDeps, s
     }
   };
 
-  return Object.freeze({
-    imap: imapHandle(client, kind, life),
+  const helpers: FolderHelpers = {
     folders,
     resolveFolder: (input: string, field: string) => withRefresh((v) => resolveFolder(input, v.entries, v.roles, field)),
     roleFolder: (role: MailboxRole) => withRefresh((v) => requireRole(v.roles, role)),
@@ -345,6 +378,14 @@ function makeSession(client: ImapClient, kind: ImapSessionKind, deps: AppDeps, s
         sctx.log.warn('upstream', { cid: sctx.correlationId, upstream: 'imap', reason: 'folder_cache_delete_failed', errName: errName(e) });
       }
     },
+  };
+
+  return Object.freeze({
+    imap: imapHandle(client, kind, life, helpers),
+    folders: helpers.folders,
+    resolveFolder: helpers.resolveFolder,
+    roleFolder: helpers.roleFolder,
+    forgetFolders: helpers.forgetFolders,
   });
 }
 

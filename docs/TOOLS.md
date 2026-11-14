@@ -23,7 +23,7 @@ If one service group (mail, calendar or contacts) fails to start for a request, 
 | 3 | `mail_search` | Search mail | any mail read family¹ | read-only, idempotent |
 | 4 | `mail_get` | Read an email | any mail read family¹ | read-only, idempotent |
 | 5 | `mail_get_attachment` | Read an email attachment | any mail read family¹ | read-only, idempotent |
-| 6 | `mail_update` | Flag, move or trash emails | `mail.write` (`CAP_MAIL_WRITE`) | not destructive, idempotent |
+| 6 | `mail_update` | Flag, move or remove emails | `mail.write` (`CAP_MAIL_WRITE`) | not destructive, idempotent |
 | 7 | `mail_draft` | Save an email draft | `mail.write` | not destructive |
 | 8 | `mail_send` | Send an email (or draft if not allowlisted) | `mail.send` (`CAP_MAIL_SEND`) | destructive, open-world |
 | 9 | `calendar_list_calendars` | List calendars | `calendar.read` (`CAP_CALENDAR_READ`) | read-only, idempotent |
@@ -140,7 +140,7 @@ Every tool except `account_info` returns its **whole result** inside this envelo
 
 ### Plain-English outcomes
 
-`mail_send`, every calendar write tool and both contacts write tools add an `outcome` sentence to their result. It states what happened in words, for example *"Not sent: saved as a draft for the owner to review in Apple Mail, because some recipients are not on the owner's outbound allowlist. Nothing was delivered to anyone."* or *"Created. WITHOUT attendees: 1 attendee(s) not on the owner's allowlist were removed and no invitation was sent. The owner can invite them from Apple Calendar."* `mail_update` and `mail_draft` have no `outcome` field.
+`mail_send`, every calendar write tool and both contacts write tools add an `outcome` sentence to their result. It states what happened in words, for example *"Not sent: saved as a draft for the owner to review in Apple Mail, because some recipients are not on the owner's outbound allowlist. Nothing was delivered to anyone."* or *"Created. WITHOUT attendees: 1 attendee(s) not on the owner's allowlist were removed and no invitation was sent. The owner can invite them from Apple Calendar."* `mail_update` adds an `outcome` sentence only to a `remove` call (see [mail_update](#mail_update)); every other `mail_update` result, and `mail_draft`, has no `outcome` field.
 
 ### Error results
 
@@ -232,6 +232,7 @@ The read tools (`mail_list_folders`, `mail_search`, `mail_get`, `mail_get_attach
 
 - `mail_list_folders` and `mail_search` take an optional `account`. Without it, the first enabled account in the order above is used (or the account of the `cursor`). A cursor always continues in its own account; an `account` that disagrees with it is `invalid_input` (`cursor`).
 - `mail_get` and `mail_get_attachment` take the account from the id (`m1.` iCloud, `mo1.` Microsoft 365, `mg1.` Gmail).
+- **New-form ids, accepted on input only.** Wherever a mail tool takes a message id (`id`, `ids`, `replyToId`, `forwardId`), it also accepts the id's new form, `m2.<account>.…` (`m2.icloud.…`, and for `mail_get` and `mail_get_attachment` also `m2.m365.…` and `m2.gmail.…`), and `mail_search`'s `folder` and `mail_update`'s `moveTo` also accept an iCloud folder id, `f2.icloud.…`. Each is translated at once to the id or folder name it stands for, so the call behaves exactly as with that value. **Nothing returns these forms yet**: results, `newId`, `draftId` and cursors are today's forms, and the published tool schemas show only today's forms. An `f2.icloud.…` folder id is honoured on the iCloud account only; on a work account it is an ordinary folder name, as it always was. There is no new-form cursor.
 - Every result carries `account`.
 - `mail_update`, `mail_draft` and `mail_send` work on **iCloud only**; a work-account id there is `invalid_input`.
 - A work account that is switched off is `disabled` (reason `m365_disabled` or `gmail_disabled`). One that is switched on but not linked yet is `disabled` with reason `account_not_linked`; one whose link no longer works is `disabled` or `upstream_auth_failed` with reason `relink_required`. These carry a `hint` for the owner, who links accounts on the owner page.
@@ -296,28 +297,70 @@ The read tools (`mail_list_folders`, `mail_search`, `mail_get`, `mail_get_attach
 
 ### mail_update
 
-**Purpose.** Mark emails read or unread, flag or unflag them, move them to a folder, or move them to Trash. Never deletes permanently. **Family:** `mail.write`.
+**Purpose.** Mark emails read or unread, flag or unflag them, move them to a folder, **remove** them (they go to Archive, or to Trash if the owner chose Trash), or move them to Trash. Never deletes permanently. **Family:** `mail.write`.
 
 | Parameter | Type | Notes |
 |---|---|---|
 | `ids` | 1–50 message ids | |
 | `markRead` | boolean | `true` = read, `false` = unread. |
 | `flagged` | boolean | |
-| `trash` | boolean | Move to Trash. |
-| `moveTo` | folder (role or exact name) | Cannot be combined with `trash`. |
+| `remove` | boolean | Remove the emails. **Use this when asked to remove or delete emails.** They go to Archive, or to Trash if the owner has chosen Trash for removed mail; drafts go to Trash. Cannot be combined with `trash` or `moveTo`. |
+| `trash` | boolean | Move to Trash specifically: use only when the owner explicitly asks for Trash; otherwise use `remove`. |
+| `moveTo` | folder (role or exact name) | Cannot be combined with `trash` or `remove`. |
 | `idempotencyKey` | string | Optional. |
 
-At least one action is required.
+At least one action is required: `markRead`, `flagged`, `trash: true`, `moveTo` or `remove: true`. `remove: false` or `trash: false` on its own is no action and gives `invalid_input` with `field: "arguments"`. `trash` with `moveTo` gives `invalid_input` with `field: "moveTo"`; `remove` with `trash`, or `remove` with `moveTo`, gives `invalid_input` with `field: "remove"` (the `trash`-with-`moveTo` case is reported first). `remove` may be combined with `markRead` and `flagged`: the flags are set on the message where it is, before it moves.
 
-**Returns.** `{ results: [{ id, ok, newId, error }] }`, one entry per id. `newId` is the id after a move, when the server reports it. A failure for one id (`stale_id`, `not_found`) does not stop the others.
+**Returns.** `{ results: [{ id, ok, newId, error }] }`, one entry per id. `newId` is the id after a move, when the server reports it. A failure for one id (`stale_id`, `not_found`) does not stop the others. A `remove` call adds `removal` to each entry and `removeTo` and `outcome` to the result (see [Removing mail](#removing-mail-remove) below); no other call has these fields.
 
 **Gates and limits.**
-- **No moves into Drafts or Sent.** Moving messages into the Drafts or Sent folder is refused with `gate_refused`, reason `protected_folder`, and `field` `moveTo`. This covers the role folders under any spelling, any folder flagged as Drafts or Sent, and any folder named `Drafts`, `Sent` or `Sent Messages`. The reason: you send what is in Drafts, so only drafts the bridge wrote itself may appear there. Moving messages *out* of Drafts or Sent works.
-- **Daily limits (only if the owner has set them; none is set by default).** Every message id counts toward `LIMIT_MAIL_UPDATES_PER_DAY`. Every message that would land in Trash (by `trash`, or by `moveTo` naming a Trash folder) and is not already there **also** counts toward `LIMIT_MAIL_TRASH_PER_DAY`. Both are counted before anything is changed, with or without a limit. If a limit is set and used up, the whole call fails with `daily_cap_reached` and nothing is changed. The Trash refusal carries `reason: "daily_trash_cap"` and this hint: *"The owner has set a daily limit on moving messages to Trash and today's limit is reached, so nothing was moved. Marking or flagging messages and moving them to other folders still work. Tell the owner if more messages need to go to Trash today."* With no limit set, neither refusal occurs.
+- **No moves into Drafts or Sent.** Moving messages into the Drafts or Sent folder is refused with `gate_refused`, reason `protected_folder`, and `field` `moveTo` (`trash` when `trash` was used, `remove` when a removal would have used that folder). This covers the role folders under any spelling, any folder flagged as Drafts or Sent, and any folder named `Drafts`, `Sent` or `Sent Messages`. The reason: you send what is in Drafts, so only drafts the bridge wrote itself may appear there. Moving messages *out* of Drafts or Sent works.
+- **Daily limits (only if the owner has set them; none is set by default).** Every message id counts toward `LIMIT_MAIL_UPDATES_PER_DAY`. Every message that would land in Trash (by `trash`, by `moveTo` naming a Trash folder, or by `remove` when it sends the message to Trash) and is not already there **also** counts toward `LIMIT_MAIL_TRASH_PER_DAY`. Both are counted before anything is changed, with or without a limit. If a limit is set and used up, the whole call fails with `daily_cap_reached` and nothing is changed. The Trash refusal carries `reason: "daily_trash_cap"` and this hint: *"The owner has set a daily limit on moving messages to Trash and today's limit is reached, so nothing was moved. Marking or flagging messages and moving them to other folders still work. Tell the owner if more messages need to go to Trash today."* With no limit set, neither refusal occurs.
 - `unsupported` with reason `move_unavailable` when the server supports neither MOVE nor UIDPLUS (unverified, U-3).
 - The change is audited. Mail changes are not backed up.
 
-**Examples.** "Mark these three messages as read." · "Move the newsletter from my inbox to Archive." · "Put that email in the Trash."
+#### Removing mail (`remove`)
+
+**Which to use.** When the owner asks to remove or delete an email, use `remove`: the owner decides where removed mail goes, and the result says where each message went. Use `trash` only when the owner explicitly asks for Trash. `remove` never deletes anything permanently.
+
+**Where it goes.** The owner chooses Archive (the default) or Trash with one switch on the owner page, in the "Removed mail" section ([OPERATIONS.md](OPERATIONS.md#what-the-page-shows)). The setting is read only when a call has `remove: true`, after the write-policy check and before any connection to iCloud. What happens to each message depends on the folder it is in:
+
+| Message is in | Owner chose Archive | Owner chose Trash |
+|---|---|---|
+| A Trash folder | stays there; `already_in_trash` | stays there; `already_in_trash` |
+| Drafts | moved to Trash; `draft_trashed` | moved to Trash; `trashed` |
+| The Archive folder | stays there; `already_archived` | moved to Trash; `trashed` |
+| Any other folder (Inbox, Sent, Junk, your own folders) | moved to Archive; `archived` | moved to Trash; `trashed` |
+
+A message that stays is still checked for existence, gets any `markRead` or `flagged` change, and is not moved (`newId` is `null`). Drafts are never archived, because an archived draft makes no sense.
+
+**Result.** Each entry in `results` has `removal`: one of `archived`, `trashed`, `draft_trashed`, `already_archived` or `already_in_trash`, or `null` when that message failed. The result has `removeTo` (`archive` or `trash`: the owner's setting that applied) and `outcome`, a plain sentence: the non-zero counts joined by "; ", in the order *n* moved to Archive; *n* moved to Trash; *n* draft(s) moved to Trash (drafts are not archived); *n* already in Archive, left there; *n* already in Trash, left there; *n* not removed (see each result's error); *n* may or may not have been moved (outcome unknown: check the folders before retrying). The last part counts the messages whose error is `outcome_unknown`: the connection was lost during the move, so such a message may already be in the destination (and possibly still in its source folder), and a blind retry could leave a second copy. It reads "Removed: …. The owner has chosen Archive for removed mail. Nothing was deleted permanently." (or "Trash") when at least one message succeeded; "No removal was confirmed: …. The owner has chosen Archive for removed mail. Nothing was deleted permanently." (or "Trash") when none succeeded and at least one outcome is unknown (a safeguard: today a `remove` in which nothing succeeded and some outcome is unknown fails as a whole with `outcome_unknown` instead); and "Nothing was removed: …. Nothing was deleted permanently." when every message failed with another error. For example, two messages in the Inbox with the setting on Archive:
+
+```json
+{ "result": { "results": [ { "id": "m1.…", "ok": true, "newId": "m1.…", "error": null, "removal": "archived" },
+                           { "id": "m1.…", "ok": true, "newId": "m1.…", "error": null, "removal": "archived" } ],
+              "removeTo": "archive",
+              "outcome": "Removed: 2 moved to Archive. The owner has chosen Archive for removed mail. Nothing was deleted permanently." } }
+```
+
+**Refusals.** All of these happen before any quota is counted and before anything is changed or flagged:
+
+| Error | When | What to do |
+|---|---|---|
+| `invalid_input`, `field: "remove"` | `remove` with `trash`, or with `moveTo`; or `remove` that is not a boolean | Send one action: `remove`, or `trash`, or `moveTo`. |
+| `unsupported`, reason `folder_role_missing`, `field: "remove"` | The owner chose Archive and the account has no usable Archive folder (a folder flagged as Archive, or named Archive in any capitalization). This is so even when every message is a draft, and also when the folder found as Archive is a Trash folder. Hint: *"The owner has chosen Archive for removed mail, but this iCloud account has no usable Archive folder, so nothing was moved or changed. Do not use trash instead unless the owner explicitly asks for Trash. Tell the owner: they can create a folder named Archive in iCloud Mail, or choose Trash for removed mail on the bridge's owner page."* | Do **not** fall back to `trash`. Tell the owner. |
+| `unsupported`, reason `folder_role_missing`, `field: "remove"` | The messages must go to Trash (the owner chose Trash, or a draft is among them) and the account has no Trash folder. Hint: *"This iCloud account has no Trash folder, so nothing was moved or changed. Tell the owner."* | Tell the owner. |
+| `gate_refused`, reason `protected_folder`, `field: "remove"` | The folder a removal would use (Archive or Trash) turns out to be Drafts or Sent, for example through a folder override | By design; tell the owner. |
+| `unsupported`, reason `move_unavailable` | Some message must move and the server supports neither MOVE nor UIDPLUS. A batch in which nothing has to move still works | Nothing was changed. |
+| `daily_cap_reached` | A daily limit is used up; the Trash limit applies only to messages that would land in Trash (`reason: "daily_trash_cap"`) | As above. |
+| `internal`, reason `state_unavailable` | The owner's setting could not be read, or held a value that is neither `archive` nor `trash`. Nothing connects and nothing moves | Tell the owner. |
+| `internal`, reason `state_method_missing` | The storage object is too old to hold the setting (the deploy that added it is not live). Nothing connects and nothing moves | Tell the owner. |
+
+A read-only mail policy refuses `remove` as it refuses every write (`disabled`, reason `read_only`), without reading the setting. A stale or missing id fails alone, with `removal: null`, and the rest are removed. As with every update, if no message could be changed, a lost write (`outcome_unknown`) or a failure of the connection is the error of the whole call, and then there is no `outcome`.
+
+**Replays.** A retry with the same `idempotencyKey` returns what the first call did, without reading the setting again, even if the owner has switched it since. A message that was archived stays archived; it is not moved a second time.
+
+**Examples.** "Delete this email." (`remove`) · "Put that newsletter in the trash." (`trash`, because Trash was asked for) · "Mark these three messages as read." · "Move the newsletter from my inbox to Archive." (`moveTo`, an explicit folder)
 
 ### mail_draft
 

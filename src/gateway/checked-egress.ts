@@ -58,11 +58,11 @@
 import type { DavHttpRequest, DavHttpResponse, Egress, LinkedHttpRequest, LinkedHttpResponse } from '../core/egress';
 import type { LogFields, Logger } from '../core/log';
 import { HOST_PROBLEM_CODES, HOST_REFUSAL_RULES } from './hosts';
-import { CONNECTOR_DECLS } from './registry';
 import {
   bindSettings, type BoundChecker, checkHost, checkRequest, type CheckResult, COMPILE_PROBLEM_CODES, compileManifest,
   REFUSAL_RULES, type RouteMatch, type RouteRefusal, TARGET_RULES,
 } from './routes';
+import { CONNECTOR_DECLS } from './registry';
 
 // =====================================================================================================================
 // Vocabularies

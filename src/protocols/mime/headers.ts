@@ -14,15 +14,24 @@ const FOLD_AT = 78;
 const ENCODED_WORD_MAX_BYTES = 45;
 
 /** The only header names the bridge ever writes (s.9.3); callers can never add another. */
-export const HEADER_NAMES = [
+export const HEADER_NAMES = Object.freeze([
   'From', 'To', 'Cc', 'Bcc', 'Subject', 'Date', 'Message-ID', 'In-Reply-To', 'References', 'MIME-Version',
   'Content-Type', 'Content-Transfer-Encoding', 'X-Generated-By',
-] as const;
+] as const);
 export type HeaderName = (typeof HEADER_NAMES)[number];
 const HEADER_NAME_SET: ReadonlySet<string> = new Set(HEADER_NAMES);
 
-/** Message-ID syntax (s.9.3): no `<`, `>`, whitespace or controls inside the brackets. */
-export const MESSAGE_ID_RE = /^<[!-;=?-~]{1,250}@[!-;=?-~]{1,250}>$/;
+/**
+ * Message-ID syntax (s.9.3): no `<`, `>`, whitespace or controls inside the brackets. Private on purpose: an exported
+ * regular expression object is mutable shared state (`compile` replaces its matcher even when frozen), so the module
+ * exports only the predicate below.
+ */
+const MESSAGE_ID_RE = /^<[!-;=?-~]{1,250}@[!-;=?-~]{1,250}>$/;
+
+/** True when `v` has the Message-ID syntax of s.9.3 (no trimming): the verdict of the pattern, for every input. */
+export function isMessageId(v: string): boolean {
+  return MESSAGE_ID_RE.test(v);
+}
 
 /** At most this many References are kept (s.9.3). */
 export const MAX_REFERENCES = 20;

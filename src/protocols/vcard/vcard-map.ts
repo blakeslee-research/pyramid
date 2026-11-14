@@ -13,7 +13,7 @@ export const BRIDGE_MARKER = 'X-ICLOUD-MCP-BRIDGE';
 /** The gateway's provenance marker (GATEWAY-DESIGN §10.3). Recognized from D0 on; nothing writes it before D4c-contacts. */
 export const PYRAMID_MARKER = 'X-PYRAMID-CREATED';
 /** Every property name that marks a card as created by the gateway. Reading only: create writes BRIDGE_MARKER. */
-export const PROVENANCE_MARKERS: readonly string[] = [BRIDGE_MARKER, PYRAMID_MARKER];
+export const PROVENANCE_MARKERS: readonly string[] = Object.freeze([BRIDGE_MARKER, PYRAMID_MARKER]);
 export const PRODID = '-//icloud-mcp-bridge//EN';
 
 /** Caps on what a read returns (a hostile card cannot blow up a result with one field). */

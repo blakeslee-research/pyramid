@@ -1408,3 +1408,473 @@ describe('result hygiene (SEC-30, SEC-36)', () => {
     h.connector.assertDone();
   });
 });
+
+// =============================================================================================
+// Owner decisions 43-46: `remove` sends mail where the owner chose (Archive by default, Trash if chosen on the owner
+// page). iCloud-shaped folders and capabilities (UIDPLUS, no MOVE): a move is UID COPY, \Deleted, UID EXPUNGE.
+describe('update: remove (Archive by default, Trash if the owner chose it; never permanent deletion)', () => {
+  const ARCHIVE_UV = 7_000;
+  const ARCHIVE_HINT = 'The owner has chosen Archive for removed mail, but this iCloud account has no usable Archive folder, so nothing '
+    + 'was moved or changed. Do not use trash instead unless the owner explicitly asks for Trash. Tell the owner: they can create a '
+    + 'folder named Archive in iCloud Mail, or choose Trash for removed mail on the bridge\'s owner page.';
+  const TRASH_HINT = 'This iCloud account has no Trash folder, so nothing was moved or changed. Tell the owner.';
+  const NO_ARCHIVE_LIST = ICLOUD_LIST.filter((l) => !l.endsWith('"/" Archive'));
+  const NO_TRASH_LIST = ICLOUD_LIST.filter((l) => !l.includes('Deleted Messages'));
+  /** The per-day quota keys the service counted or consumed, in order (the per-minute login quota left out). */
+  const quotaKeys = (h: Harness): unknown[] => h.state.calls
+    .filter((c) => (c.method === 'countQuota' || c.method === 'consumeQuota') && c.args[0] !== 'imap-logins').map((c) => c.args[0]);
+  /** IMAP commands other than login, LIST and LOGOUT on connection `i` (nothing selected, flagged or moved). */
+  const touched = (h: Harness, i: number): string[] => imapCommands(h, i).filter((l) => !/^a\d+ (LIST|LOGOUT|AUTHENTICATE)\b/.test(l));
+  const ok = (mid: string, newId: string | null, removal: string) => ({ id: mid, ok: true, newId, error: null, removal });
+
+  it('default Archive: INBOX messages are copied to Archive and labelled archived; the setting is read first, once; no trash quota', async () => {
+    const t = new Tags();
+    const h = await harness([[
+      ...imapLogin(), ...open(t.next(), 'SELECT', 'INBOX'),
+      ...fetchSummaries(t.next(), [{ uid: 5, raw: smallMessage(5) }, { uid: 7, raw: smallMessage(7) }]),
+      ...copyMove(t, [5, 7], 'Archive', { uv: 300, dest: [21, 22] }), ...logout(t.next()),
+    ]]);
+    const r = await svcOf(h).update({ ids: [id(5), id(7)], remove: true });
+    expect(r).toEqual({ results: [ok(id(5), id(21, 'Archive', 300), 'archived'), ok(id(7), id(22, 'Archive', 300), 'archived')], removeTo: 'archive' });
+    expect(h.state.calls[0]).toEqual({ method: 'getMailRemoveDefault', args: [] });
+    expect(h.state.callCount('getMailRemoveDefault')).toBe(1);
+    expect(quotaKeys(h)).toEqual(['mail-updates']);
+    expect(h.state.quotaUsed('mail-updates', 'utc-day')).toBe(2);
+    expect(h.state.quotaUsed('mail-trash', 'utc-day')).toBe(0);
+    h.connector.assertDone();
+    expect(written(h, 0)).not.toContain('Deleted Messages');
+    expect(imapCommands(h, 0).filter((l) => l.includes('EXPUNGE'))).toEqual(['a6 UID EXPUNGE 5,7']);
+    expectLeasesReleased(h);
+  });
+
+  it('Trash chosen: INBOX and Archive messages go to Deleted Messages, labelled trashed, and count against the trash quota', async () => {
+    const t = new Tags();
+    const h = await harness([[
+      ...imapLogin(), ...open(t.next(), 'SELECT', 'INBOX'), ...fetchSummaries(t.next(), [{ uid: 5, raw: smallMessage(5) }]),
+      ...copyMove(t, [5], 'Deleted Messages', { uv: TRASH_UV, dest: [40] }),
+      ...open(t.next(), 'SELECT', 'Archive', ARCHIVE_UV), ...fetchSummaries(t.next(), [{ uid: 3, raw: smallMessage(3) }]),
+      ...copyMove(t, [3], 'Deleted Messages', { uv: TRASH_UV, dest: [41] }), ...logout(t.next()),
+    ]], { env: { LIMIT_MAIL_TRASH_PER_DAY: '50' } });
+    h.state.mailRemoveTo = 'trash';
+    const r = await svcOf(h).update({ ids: [id(5), id(3, 'Archive', ARCHIVE_UV)], remove: true });
+    expect(r).toEqual({
+      results: [ok(id(5), id(40, 'Deleted Messages', TRASH_UV), 'trashed'), ok(id(3, 'Archive', ARCHIVE_UV), id(41, 'Deleted Messages', TRASH_UV), 'trashed')],
+      removeTo: 'trash',
+    });
+    expect(h.state.calls.filter((c) => c.method === 'consumeQuota' && c.args[0] === 'mail-trash').map((c) => c.args)).toEqual([['mail-trash', 2, 50, 'utc-day']]);
+    expect(h.state.quotaUsed('mail-updates', 'utc-day')).toBe(2);
+    h.connector.assertDone();
+  });
+
+  it('Trash chosen at the trash cap: daily_cap_reached (daily_trash_cap, the usual hint), nothing selected or moved', async () => {
+    const h = await harness([[...imapLogin(), ...logout('a2')]], { env: { LIMIT_MAIL_TRASH_PER_DAY: '2' } });
+    h.state.mailRemoveTo = 'trash';
+    await h.state.consumeQuota('mail-trash', 2, 2, 'utc-day');
+    const e = await caught(svcOf(h).update({ ids: [id(5)], remove: true, markRead: true }));
+    expect(e).toMatchObject({ code: 'daily_cap_reached', detail: { limit: 2, reason: TRASH_CAP_REASON, hint: TRASH_CAP_HINT } });
+    expect(h.state.quotaUsed('mail-trash', 'utc-day')).toBe(2);
+    h.connector.assertDone();
+    expect(touched(h, 0)).toEqual([]);
+  });
+
+  it('no Archive folder: one fresh LIST, then refused with the exact hint before any quota, select or flag (even for drafts only)', async () => {
+    const h = await harness([
+      [...imapLogin(), ...list('a2', NO_ARCHIVE_LIST), ...logout('a3')],
+      [...imapLogin(), ...list('a2', NO_ARCHIVE_LIST), ...logout('a3')],
+    ]);
+    await h.state.cachePut('mail:folders', folderCache(without('Archive')), 600);
+    const svc = svcOf(h);
+    for (const ids of [[id(5), id(7)], [id(4, 'Drafts', DRAFTS_UV)]]) {
+      const e = await caught(svc.update({ ids, remove: true, markRead: true }));
+      expect(e).toMatchObject({ code: 'unsupported', detail: { reason: 'folder_role_missing', field: 'remove' } });
+      expect(e.detail.hint).toBe(ARCHIVE_HINT);
+    }
+    h.connector.assertDone();
+    for (const i of [0, 1]) {
+      expect(touched(h, i)).toEqual([]);
+      expect(imapCommands(h, i).filter((l) => / LIST /.test(l))).toHaveLength(1);
+    }
+    expect(quotaKeys(h)).toEqual([]);
+    expect(h.state.quotaUsed('mail-updates', 'utc-day')).toBe(0);
+    expectLeasesReleased(h);
+  });
+
+  it.each([
+    ['an Archive role overridden to Deleted Messages is refused as missing (Archive never quietly means Trash)', '{"archive":"Deleted Messages"}',
+      { code: 'unsupported', detail: { reason: 'folder_role_missing', field: 'remove', hint: ARCHIVE_HINT } }],
+    ['an Archive role overridden to Drafts is refused as a protected folder', '{"archive":"Drafts"}',
+      { code: 'gate_refused', detail: { reason: 'protected_folder', field: 'remove', hint: PROTECTED_FOLDER_HINT } }],
+    ['an Archive role overridden to Sent Messages is refused as a protected folder', '{"archive":"Sent Messages"}',
+      { code: 'gate_refused', detail: { reason: 'protected_folder', field: 'remove', hint: PROTECTED_FOLDER_HINT } }],
+  ] as const)('%s, before any quota or write', async (_label, overrides, expected) => {
+    const h = await harness([[...imapLogin(), ...logout('a2')]], { env: { MAILBOX_OVERRIDES: overrides } });
+    expect(await caught(svcOf(h).update({ ids: [id(5)], remove: true, flagged: true }))).toMatchObject(expected);
+    h.connector.assertDone();
+    expect(touched(h, 0)).toEqual([]);
+    expect(quotaKeys(h)).toEqual([]);
+  });
+
+  it('a Trash role resolving to Drafts (misconfigured override) is refused with field remove when Trash is chosen', async () => {
+    const h = await harness([[...imapLogin(), ...logout('a2')]], { env: { MAILBOX_OVERRIDES: '{"trash":"Drafts"}' } });
+    h.state.mailRemoveTo = 'trash';
+    expect(await caught(svcOf(h).update({ ids: [id(5)], remove: true })))
+      .toMatchObject({ code: 'gate_refused', detail: { reason: 'protected_folder', field: 'remove', hint: PROTECTED_FOLDER_HINT } });
+    h.connector.assertDone();
+    expect(quotaKeys(h)).toEqual([]);
+  });
+
+  it('drafts go to Trash, never Archive: draft_trashed with Archive chosen, trashed with Trash chosen; each counts the trash quota', async () => {
+    const t = new Tags();
+    const u = new Tags();
+    const h = await harness([[
+      ...imapLogin(), ...open(t.next(), 'SELECT', 'Drafts', DRAFTS_UV), ...fetchSummaries(t.next(), [{ uid: 4, raw: smallMessage(4) }]),
+      ...copyMove(t, [4], 'Deleted Messages', { uv: TRASH_UV, dest: [40] }), ...logout(t.next()),
+    ], [
+      ...imapLogin(), ...open(u.next(), 'SELECT', 'Drafts', DRAFTS_UV), ...fetchSummaries(u.next(), [{ uid: 6, raw: smallMessage(6) }]),
+      ...copyMove(u, [6], 'Deleted Messages', { uv: TRASH_UV, dest: [41] }), ...logout(u.next()),
+    ]], { env: { LIMIT_MAIL_TRASH_PER_DAY: '5' } });
+    const svc = svcOf(h);
+    expect(await svc.update({ ids: [id(4, 'Drafts', DRAFTS_UV)], remove: true }))
+      .toEqual({ results: [ok(id(4, 'Drafts', DRAFTS_UV), id(40, 'Deleted Messages', TRASH_UV), 'draft_trashed')], removeTo: 'archive' });
+    h.state.mailRemoveTo = 'trash';
+    expect(await svc.update({ ids: [id(6, 'Drafts', DRAFTS_UV)], remove: true }))
+      .toEqual({ results: [ok(id(6, 'Drafts', DRAFTS_UV), id(41, 'Deleted Messages', TRASH_UV), 'trashed')], removeTo: 'trash' });
+    expect(h.state.calls.filter((c) => c.method === 'consumeQuota' && c.args[0] === 'mail-trash').map((c) => c.args))
+      .toEqual([['mail-trash', 1, 5, 'utc-day'], ['mail-trash', 1, 5, 'utc-day']]);
+    h.connector.assertDone();
+    for (const i of [0, 1]) expect(written(h, i)).not.toMatch(/ Archive/);
+  });
+
+  it('with Archive chosen, a draft is refused at the trash cap while other mail is still archived', async () => {
+    const t = new Tags();
+    const h = await harness([[...imapLogin(), ...logout('a2')], [
+      ...imapLogin(), ...open(t.next(), 'SELECT', 'INBOX'), ...fetchSummaries(t.next(), [{ uid: 5, raw: smallMessage(5) }]),
+      ...copyMove(t, [5], 'Archive', { uv: 300, dest: [21] }), ...logout(t.next()),
+    ]], { env: { LIMIT_MAIL_TRASH_PER_DAY: '0' } });
+    const svc = svcOf(h);
+    expect(await caught(svc.update({ ids: [id(4, 'Drafts', DRAFTS_UV)], remove: true })))
+      .toMatchObject({ code: 'daily_cap_reached', detail: { limit: 0, reason: TRASH_CAP_REASON, hint: TRASH_CAP_HINT } });
+    expect(touched(h, 0)).toEqual([]);
+    expect((await svc.update({ ids: [id(5)], remove: true })).results).toEqual([ok(id(5), id(21, 'Archive', 300), 'archived')]);
+    h.connector.assertDone();
+  });
+
+  it('a message already in Archive (Archive chosen) stays there: already_archived, no move, newId null, one update counted', async () => {
+    const t = new Tags();
+    const h = await harness([[
+      ...imapLogin(), ...open(t.next(), 'SELECT', 'Archive', ARCHIVE_UV), ...fetchSummaries(t.next(), [{ uid: 3, raw: smallMessage(3) }]), ...logout(t.next()),
+    ]]);
+    const r = await svcOf(h).update({ ids: [id(3, 'Archive', ARCHIVE_UV)], remove: true });
+    expect(r).toEqual({ results: [ok(id(3, 'Archive', ARCHIVE_UV), null, 'already_archived')], removeTo: 'archive' });
+    expect(quotaKeys(h)).toEqual(['mail-updates']);
+    expect(h.state.quotaUsed('mail-updates', 'utc-day')).toBe(1);
+    h.connector.assertDone();
+    expect(imapCommands(h, 0).join('\n')).not.toMatch(/COPY|MOVE|STORE|EXPUNGE/);
+  });
+
+  it('a message already in Trash stays there whichever destination is chosen: already_in_trash, never counted as a move to Trash', async () => {
+    const t = new Tags();
+    const u = new Tags();
+    const h = await harness([[
+      ...imapLogin(), ...open(t.next(), 'SELECT', 'Deleted Messages', TRASH_UV), ...fetchSummaries(t.next(), [{ uid: 4, raw: smallMessage(4) }]), ...logout(t.next()),
+    ], [
+      ...imapLogin(), ...open(u.next(), 'SELECT', 'Deleted Messages', TRASH_UV), ...fetchSummaries(u.next(), [{ uid: 4, raw: smallMessage(4) }]), ...logout(u.next()),
+    ]], { env: { LIMIT_MAIL_TRASH_PER_DAY: '0' } });
+    const svc = svcOf(h);
+    const mid = id(4, 'Deleted Messages', TRASH_UV);
+    expect(await svc.update({ ids: [mid], remove: true })).toEqual({ results: [ok(mid, null, 'already_in_trash')], removeTo: 'archive' });
+    h.state.mailRemoveTo = 'trash';
+    expect(await svc.update({ ids: [mid], remove: true })).toEqual({ results: [ok(mid, null, 'already_in_trash')], removeTo: 'trash' });
+    expect(quotaKeys(h)).toEqual(['mail-updates', 'mail-updates']);
+    h.connector.assertDone();
+    for (const i of [0, 1]) expect(imapCommands(h, i).join('\n')).not.toMatch(/COPY|MOVE|STORE|EXPUNGE/);
+  });
+
+  it('a mixed batch is handled per source folder, results in input order; only the draft counts against the trash quota', async () => {
+    const t = new Tags();
+    const h = await harness([[
+      ...imapLogin(),
+      ...open(t.next(), 'SELECT', 'Archive', ARCHIVE_UV), ...fetchSummaries(t.next(), [{ uid: 3, raw: smallMessage(3) }]),
+      ...open(t.next(), 'SELECT', 'INBOX'), ...fetchSummaries(t.next(), [{ uid: 5, raw: smallMessage(5) }, { uid: 7, raw: smallMessage(7) }]),
+      ...copyMove(t, [5, 7], 'Archive', { uv: 300, dest: [21, 22] }),
+      ...open(t.next(), 'SELECT', 'Deleted Messages', TRASH_UV), ...fetchSummaries(t.next(), [{ uid: 4, raw: smallMessage(4) }]),
+      ...open(t.next(), 'SELECT', 'Drafts', DRAFTS_UV), ...fetchSummaries(t.next(), [{ uid: 6, raw: smallMessage(6) }]),
+      ...copyMove(t, [6], 'Deleted Messages', { uv: TRASH_UV, dest: [41] }),
+      ...logout(t.next()),
+    ]], { env: { LIMIT_MAIL_TRASH_PER_DAY: '10' } });
+    const ids = [id(3, 'Archive', ARCHIVE_UV), id(5), id(4, 'Deleted Messages', TRASH_UV), id(6, 'Drafts', DRAFTS_UV), id(7)];
+    const r = await svcOf(h).update({ ids, remove: true });
+    expect(r).toEqual({
+      results: [
+        ok(ids[0]!, null, 'already_archived'), ok(ids[1]!, id(21, 'Archive', 300), 'archived'), ok(ids[2]!, null, 'already_in_trash'),
+        ok(ids[3]!, id(41, 'Deleted Messages', TRASH_UV), 'draft_trashed'), ok(ids[4]!, id(22, 'Archive', 300), 'archived'),
+      ],
+      removeTo: 'archive',
+    });
+    expect(h.state.calls.filter((c) => c.method === 'consumeQuota' && c.args[0] === 'mail-trash').map((c) => c.args)).toEqual([['mail-trash', 1, 10, 'utc-day']]);
+    expect(h.state.quotaUsed('mail-updates', 'utc-day')).toBe(5);
+    h.connector.assertDone();
+  });
+
+  it('no Trash folder: refused with the Trash hint when Trash is chosen or a draft is removed; Archive-only removals still work', async () => {
+    const t = new Tags();
+    const h = await harness([
+      [...imapLogin(), ...list('a2', NO_TRASH_LIST), ...logout('a3')],
+      [...imapLogin(), ...list('a2', NO_TRASH_LIST), ...logout('a3')],
+      [...imapLogin(), ...open(t.next(), 'SELECT', 'INBOX'), ...fetchSummaries(t.next(), [{ uid: 5, raw: smallMessage(5) }]),
+        ...copyMove(t, [5], 'Archive', { uv: 300, dest: [21] }), ...logout(t.next())],
+    ]);
+    await h.state.cachePut('mail:folders', folderCache(without('Deleted Messages')), 600);
+    const svc = svcOf(h);
+    h.state.mailRemoveTo = 'trash';
+    const e = await caught(svc.update({ ids: [id(5)], remove: true }));
+    expect(e).toMatchObject({ code: 'unsupported', detail: { reason: 'folder_role_missing', field: 'remove' } });
+    expect(e.detail.hint).toBe(TRASH_HINT);
+    h.state.mailRemoveTo = 'archive';
+    expect(await caught(svc.update({ ids: [id(5), id(4, 'Drafts', DRAFTS_UV)], remove: true })))
+      .toMatchObject({ code: 'unsupported', detail: { reason: 'folder_role_missing', field: 'remove', hint: TRASH_HINT } });
+    expect(touched(h, 0)).toEqual([]);
+    expect(touched(h, 1)).toEqual([]);
+    expect(quotaKeys(h)).toEqual([]);
+    expect((await svc.update({ ids: [id(5)], remove: true })).results).toEqual([ok(id(5), id(21, 'Archive', 300), 'archived')]);
+    h.connector.assertDone();
+  });
+
+  it('a read-only policy refuses remove before the setting is read or anything connects', async () => {
+    const { __setGatewayConfigForTest } = await import('../../../src/config/load');
+    __setGatewayConfigForTest({ version: 1, tags: { personal: { policy: { readOnly: true } }, work: {} }, accounts: [] });
+    try {
+      const h = await harness([]);
+      expect(await caught(svcOf(h).update({ ids: [id(5)], remove: true }))).toMatchObject({ code: 'disabled', detail: { reason: 'read_only' } });
+      expect(h.state.callCount('getMailRemoveDefault')).toBe(0);
+      expect(h.state.calls).toEqual([]);
+      expectNoEgress(h);
+    } finally {
+      __setGatewayConfigForTest(null);
+    }
+  });
+
+  it('the setting fails closed: a storage failure or an unexpected value is state_unavailable, a missing method state_method_missing; nothing connects', async () => {
+    const down = await harness([]);
+    down.state.failNext('getMailRemoveDefault');
+    expect(await caught(svcOf(down).update({ ids: [id(5)], remove: true }))).toMatchObject({ code: 'internal', detail: { reason: 'state_unavailable' } });
+    expect(down.state.calls.map((c) => c.method)).toEqual(['getMailRemoveDefault']);
+    expect(down.records().filter((r) => r.event === 'internal_error').map((r) => [r.reason, r.errName])).toEqual([['remove_setting_unavailable', 'Error']]);
+    expect(down.logs.join('\n')).not.toContain('injected');
+    expectNoEgress(down);
+
+    const old = new FakeState();
+    (old as unknown as Record<string, unknown>).getMailRemoveDefault = undefined;   // a Durable Object still on older code
+    const missing = await harness([], { state: old });
+    expect(await caught(svcOf(missing).update({ ids: [id(5)], remove: true }))).toMatchObject({ code: 'internal', detail: { reason: 'state_method_missing' } });
+    expect(missing.records().filter((r) => r.event === 'internal_error').map((r) => [r.reason, r.errName])).toEqual([['state_method_missing', 'BridgeError']]);
+    expect(old.calls).toEqual([]);
+    expectNoEgress(missing);
+
+    class OddValue extends FakeState {
+      override async getMailRemoveDefault() { return 'Trash' as never; }
+    }
+    const odd = await harness([], { state: new OddValue() });
+    expect(await caught(svcOf(odd).update({ ids: [id(5)], remove: true }))).toMatchObject({ code: 'internal', detail: { reason: 'state_unavailable' } });
+    expect(odd.records().filter((r) => r.event === 'internal_error').map((r) => r.reason)).toEqual(['remove_setting_invalid']);
+    expect(odd.state.calls).toEqual([]);
+    expectNoEgress(odd);
+  });
+
+  it('remove is re-validated before any I/O and before the setting is read: never with trash or moveTo; the existing order of checks is kept', async () => {
+    const h = await harness([]);
+    const svc = svcOf(h);
+    for (const [req, field] of [
+      [{ ids: [id(5)], remove: true, trash: true }, 'remove'],
+      [{ ids: [id(5)], remove: true, moveTo: 'Archive' }, 'remove'],
+      [{ ids: [id(5)], remove: true, trash: false, moveTo: 'Archive' }, 'remove'],
+      [{ ids: [id(5)], remove: 'yes' }, 'remove'],
+      [{ ids: [id(5)], remove: null }, 'remove'],
+      [{ ids: [id(5)], remove: false }, 'action'],
+      [{ ids: [id(5)], remove: false, trash: false }, 'action'],
+      [{ ids: [id(5)], remove: true, trash: true, moveTo: 'Archive' }, 'moveTo'],
+      [{ ids: [id(5), id(5)], remove: true }, 'ids'],
+      [{ ids: [id(5)], remove: true, markRead: 'yes' }, 'markRead'],
+      [{ ids: [id(5)], remove: true, purge: true }, 'purge'],
+    ] as const) {
+      expect(await caught(svc.update(req as never)), JSON.stringify(req)).toMatchObject({ code: 'invalid_input', detail: { field } });
+    }
+    expect(h.state.calls).toEqual([]);
+    expectNoEgress(h);
+  });
+
+  it('trash, moveTo and flag-only calls are unchanged: same Durable Object calls and wire, the setting never read, no new result keys', async () => {
+    const [t1, t2, t3, t4] = [new Tags(), new Tags(), new Tags(), new Tags()];
+    const h = await harness([
+      [...imapLogin(), ...open(t1.next(), 'SELECT', 'INBOX'), ...fetchSummaries(t1.next(), [{ uid: 5, raw: smallMessage(5) }]),
+        ...store(t1.next(), [5], '+', '\\Flagged'), ...logout(t1.next())],
+      [...imapLogin(), ...open(t2.next(), 'SELECT', 'INBOX'), ...fetchSummaries(t2.next(), [{ uid: 5, raw: smallMessage(5) }]),
+        ...copyMove(t2, [5], 'Archive', { uv: 300, dest: [21] }), ...logout(t2.next())],
+      [...imapLogin(), ...open(t3.next(), 'SELECT', 'INBOX'), ...fetchSummaries(t3.next(), [{ uid: 7, raw: smallMessage(7) }]),
+        ...copyMove(t3, [7], 'Deleted Messages', { uv: TRASH_UV, dest: [40] }), ...logout(t3.next())],
+      [...imapLogin(), ...open(t4.next(), 'SELECT', 'INBOX'), ...fetchSummaries(t4.next(), [{ uid: 8, raw: smallMessage(8) }]),
+        ...store(t4.next(), [8], '-', '\\Seen'), ...logout(t4.next())],
+    ]);
+    h.state.mailRemoveTo = 'trash';   // a stored choice changes nothing for these calls
+    const svc = svcOf(h);
+    const results = [
+      await svc.update({ ids: [id(5)], flagged: true }),
+      await svc.update({ ids: [id(5)], moveTo: 'Archive' }),
+      await svc.update({ ids: [id(7)], trash: true }),
+      await svc.update({ ids: [id(8)], markRead: false, remove: false }),
+    ];
+    expect(results).toEqual([
+      { results: [{ id: id(5), ok: true, newId: null, error: null }] },
+      { results: [{ id: id(5), ok: true, newId: id(21, 'Archive', 300), error: null }] },
+      { results: [{ id: id(7), ok: true, newId: id(40, 'Deleted Messages', TRASH_UV), error: null }] },
+      { results: [{ id: id(8), ok: true, newId: null, error: null }] },
+    ]);
+    for (const r of results) {
+      expect(Object.keys(r)).toEqual(['results']);
+      expect(Object.keys(r.results[0]!)).toEqual(['id', 'ok', 'newId', 'error']);
+    }
+    expect(h.state.callCount('getMailRemoveDefault')).toBe(0);
+    // The scenarios the equivalence golden records for these three calls (mail.update_flags, _move, _trash), in this harness's names.
+    const session = ['checkCircuitFor', 'consumeQuota', 'acquireLease', 'noteAuthFor'];
+    expect(h.state.calls.map((c) => c.method)).toEqual([
+      ...session, 'countQuota', 'releaseLease',
+      ...session, 'cacheGet', 'countQuota', 'releaseLease',
+      ...session, 'cacheGet', 'countQuota', 'countQuota', 'releaseLease',
+      ...session, 'countQuota', 'releaseLease',
+    ]);
+    expect(quotaKeys(h)).toEqual(['mail-updates', 'mail-updates', 'mail-updates', 'mail-trash', 'mail-updates']);
+    h.connector.assertDone();
+  });
+
+  it('no MOVE or UIDPLUS: move_unavailable before any quota; a batch that moves nothing still works', async () => {
+    const t = new Tags();
+    const h = await harness([[...imapLogin(BARE_CAPS), ...logout('a2')], [
+      ...imapLogin(BARE_CAPS), ...open(t.next(), 'SELECT', 'Archive', ARCHIVE_UV), ...fetchSummaries(t.next(), [{ uid: 3, raw: smallMessage(3) }]), ...logout(t.next()),
+    ]]);
+    const svc = svcOf(h);
+    expect(await caught(svc.update({ ids: [id(5)], remove: true }))).toMatchObject({ code: 'unsupported', detail: { reason: 'move_unavailable' } });
+    expect(touched(h, 0)).toEqual([]);
+    expect(quotaKeys(h)).toEqual([]);
+    expect((await svc.update({ ids: [id(3, 'Archive', ARCHIVE_UV)], remove: true })).results).toEqual([ok(id(3, 'Archive', ARCHIVE_UV), null, 'already_archived')]);
+    h.connector.assertDone();
+  });
+
+  it('remove with markRead: the flag is set on the source message, then it moves', async () => {
+    const t = new Tags();
+    const h = await harness([[
+      ...imapLogin(), ...open(t.next(), 'SELECT', 'INBOX'), ...fetchSummaries(t.next(), [{ uid: 5, raw: smallMessage(5) }]),
+      ...store(t.next(), [5], '+', '\\Seen'), ...copyMove(t, [5], 'Archive', { uv: 300, dest: [21] }), ...logout(t.next()),
+    ]]);
+    const r = await svcOf(h).update({ ids: [id(5)], remove: true, markRead: true });
+    expect(r).toEqual({ results: [ok(id(5), id(21, 'Archive', 300), 'archived')], removeTo: 'archive' });
+    const commands = imapCommands(h, 0);
+    expect(commands.findIndex((l) => l.includes('\\Seen'))).toBeLessThan(commands.findIndex((l) => l.includes('UID COPY')));
+    h.connector.assertDone();
+  });
+
+  it('a stale or missing id in a remove batch fails alone (removal null); the others are removed; every id counts as an update', async () => {
+    const t = new Tags();
+    const h = await harness([[
+      ...imapLogin(), ...open(t.next(), 'SELECT', 'INBOX'), ...fetchSummaries(t.next(), [{ uid: 5, raw: smallMessage(5) }], { requested: [5, 8] }),
+      ...copyMove(t, [5], 'Archive', { uv: 300, dest: [21] }), ...logout(t.next()),
+    ]]);
+    const ids = [id(6, 'INBOX', 999), id(5), id(8)];
+    const r = await svcOf(h).update({ ids, remove: true });
+    expect(r).toEqual({
+      results: [
+        { id: ids[0], ok: false, newId: null, error: 'stale_id', removal: null }, ok(ids[1]!, id(21, 'Archive', 300), 'archived'),
+        { id: ids[2], ok: false, newId: null, error: 'not_found', removal: null },
+      ],
+      removeTo: 'archive',
+    });
+    expect(h.state.quotaUsed('mail-updates', 'utc-day')).toBe(3);
+    h.connector.assertDone();
+  });
+
+  it('a remove where nothing succeeds: per-item errors with removal null, or the whole call fails on a lost write, as for every update', async () => {
+    const h = await harness([
+      [...imapLogin(), { c: 'a2 SELECT Gone' }, { s: 'a2 NO [NONEXISTENT] Unknown Mailbox' }, ...logout('a3')],
+      // The vanished mailbox cleared the folder cache, so the next call lists the folders afresh.
+      [...imapLogin(MOVE_CAPS), ...list('a2', ICLOUD_LIST), ...open('a3', 'SELECT', 'INBOX'), ...fetchSummaries('a4', [{ uid: 5, raw: smallMessage(5) }]),
+        { c: 'a5 UID MOVE 5 Archive' }, { close: true }],
+    ]);
+    const svc = svcOf(h);
+    expect(await svc.update({ ids: [id(2, 'Gone')], remove: true }))
+      .toEqual({ results: [{ id: id(2, 'Gone'), ok: false, newId: null, error: 'not_found', removal: null }], removeTo: 'archive' });
+    expect(await caught(svc.update({ ids: [id(5)], remove: true }))).toMatchObject({ code: 'outcome_unknown', detail: { ids: [id(5)] } });
+    h.connector.assertDone();
+    expectLeasesReleased(h);
+  });
+
+  // Review fix (2026-11-13): resolving Trash can re-list the folders; the Archive role and its guard are re-read from that
+  // listing before any quota or write. Not reachable on iCloud (no SPECIAL-USE flags), real on a server that sends them.
+  it('the fresh listing made to find Trash flags the Archive folder as Trash: refused as missing (Archive never means Trash), nothing counted or written', async () => {
+    const archiveIsTrash = NO_TRASH_LIST.map((l) => (l.endsWith('"/" Archive') ? '* LIST (\\HasNoChildren \\Trash) "/" Archive' : l));
+    const h = await harness([[...imapLogin(), ...list('a2', archiveIsTrash), ...logout('a3')]], { env: { LIMIT_MAIL_TRASH_PER_DAY: '10' } });
+    await h.state.cachePut('mail:folders', folderCache(without('Deleted Messages')), 600);
+    const e = await caught(svcOf(h).update({ ids: [id(5), id(4, 'Drafts', DRAFTS_UV)], remove: true }));
+    expect(e).toMatchObject({ code: 'unsupported', detail: { reason: 'folder_role_missing', field: 'remove', hint: ARCHIVE_HINT } });
+    h.connector.assertDone();
+    expect(touched(h, 0)).toEqual([]);
+    expect(quotaKeys(h)).toEqual([]);
+    expect(h.state.quotaUsed('mail-trash', 'utc-day')).toBe(0);
+    expectLeasesReleased(h);
+  });
+
+  it('the fresh listing made to find Trash no longer has an Archive folder: refused with the Archive hint before any quota or write', async () => {
+    const h = await harness([[...imapLogin(), ...list('a2', NO_ARCHIVE_LIST), ...logout('a3')]], { env: { LIMIT_MAIL_TRASH_PER_DAY: '10' } });
+    await h.state.cachePut('mail:folders', folderCache(without('Deleted Messages')), 600);
+    const e = await caught(svcOf(h).update({ ids: [id(5), id(4, 'Drafts', DRAFTS_UV)], remove: true }));
+    expect(e).toMatchObject({ code: 'unsupported', detail: { reason: 'folder_role_missing', field: 'remove', hint: ARCHIVE_HINT } });
+    h.connector.assertDone();
+    expect(touched(h, 0)).toEqual([]);
+    expect(quotaKeys(h)).toEqual([]);
+    expectLeasesReleased(h);
+  });
+
+  it('the routing is recomputed from the fresh listing made to find Trash: a folder it newly flags Drafts or Trash is treated as such', async () => {
+    const BR_UV = 61;
+    const BIN_UV = 62;
+    const t = new Tags();
+    const u = new Tags();
+    const h = await harness([[
+      // Archive chosen; the cache has no Trash folder and an unflagged Brouillons; the fresh listing flags Brouillons \Drafts.
+      ...imapLogin(), ...list(t.next(), [...ICLOUD_LIST, '* LIST (\\HasNoChildren \\Drafts) "/" Brouillons']),
+      ...open(t.next(), 'SELECT', 'Drafts', DRAFTS_UV), ...fetchSummaries(t.next(), [{ uid: 4, raw: smallMessage(4) }]),
+      ...copyMove(t, [4], 'Deleted Messages', { uv: TRASH_UV, dest: [40] }),
+      ...open(t.next(), 'SELECT', 'Brouillons', BR_UV), ...fetchSummaries(t.next(), [{ uid: 9, raw: smallMessage(9) }]),
+      ...copyMove(t, [9], 'Deleted Messages', { uv: TRASH_UV, dest: [41] }), ...logout(t.next()),
+    ], [
+      // Trash chosen; the cache has no Trash folder and an unflagged Bin; the fresh listing flags Bin \Trash.
+      ...imapLogin(), ...list(u.next(), [...NO_TRASH_LIST, '* LIST (\\HasNoChildren \\Trash) "/" Bin']),
+      ...open(u.next(), 'SELECT', 'Bin', BIN_UV), ...fetchSummaries(u.next(), [{ uid: 8, raw: smallMessage(8) }]), ...logout(u.next()),
+    ]], { env: { LIMIT_MAIL_TRASH_PER_DAY: '10' } });
+    const svc = svcOf(h);
+    await h.state.cachePut('mail:folders', folderCache([...without('Deleted Messages'), { name: 'Brouillons', delimiter: '/', flags: ['\\HasNoChildren'] }]), 600);
+    const drafts = [id(4, 'Drafts', DRAFTS_UV), id(9, 'Brouillons', BR_UV)];
+    expect(await svc.update({ ids: drafts, remove: true })).toEqual({
+      results: [ok(drafts[0]!, id(40, 'Deleted Messages', TRASH_UV), 'draft_trashed'), ok(drafts[1]!, id(41, 'Deleted Messages', TRASH_UV), 'draft_trashed')],
+      removeTo: 'archive',
+    });
+    expect(written(h, 0)).not.toMatch(/ Archive/);
+    h.state.mailRemoveTo = 'trash';
+    await h.state.cachePut('mail:folders', folderCache([...without('Deleted Messages'), { name: 'Bin', delimiter: '/', flags: ['\\HasNoChildren'] }]), 600);
+    const binned = id(8, 'Bin', BIN_UV);
+    expect(await svc.update({ ids: [binned], remove: true })).toEqual({ results: [ok(binned, null, 'already_in_trash')], removeTo: 'trash' });
+    expect(imapCommands(h, 1).join('\n')).not.toMatch(/COPY|MOVE|STORE|EXPUNGE/);
+    expect(h.state.calls.filter((c) => c.method === 'consumeQuota' && c.args[0] === 'mail-trash').map((c) => c.args)).toEqual([['mail-trash', 2, 10, 'utc-day']]);
+    h.connector.assertDone();
+  });
+
+  it('a storage error of the bridge\'s own class that is not a missing method is logged as unavailable and reaches the client unchanged', async () => {
+    const { BridgeError } = await import('../../../src/core/errors');
+    const thrown = new BridgeError('internal', { reason: 'state_unavailable' });
+    class Down extends FakeState {
+      override async getMailRemoveDefault(): Promise<never> { throw thrown; }
+    }
+    const h = await harness([], { state: new Down() });
+    expect(await caught(svcOf(h).update({ ids: [id(5)], remove: true }))).toBe(thrown);
+    expect(h.records().filter((r) => r.event === 'internal_error').map((r) => [r.reason, r.errName])).toEqual([['remove_setting_unavailable', 'BridgeError']]);
+    expectNoEgress(h);
+  });
+});

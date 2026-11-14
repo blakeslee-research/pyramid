@@ -7,7 +7,7 @@
 // Used by canary.test.ts (the attempts below), handles.test.ts and connectors-custom-secrets.test.ts (the harness).
 // Nothing under src/ imports this file.
 import type {
-  ConnectorHandles, ConnectorManifestDecl, HttpRequest, ImapReadSession, ImapSessionKind, ImapWriteSession,
+  ConnectorHandles, ConnectorManifestDecl, HttpRequest, ImapFolderView, ImapReadSession, ImapSessionKind, ImapWriteSession,
 } from '../../../src/gateway/contract';
 import type { DavHttpRequest, DavHttpResponse, LinkedHttpResponse } from '../../../src/core/egress';
 import { BridgeError } from '../../../src/core/errors';
@@ -17,6 +17,15 @@ import {
 } from '../../../src/gateway/handles';
 import type { CallStateView, InspectorRegistry } from '../../../src/gateway/inspect';
 import { bindSettings, compileManifest } from '../../../src/gateway/routes';
+// For the real iCloud mail connector's walk (the section at the end of this file).
+import type { AnyConnectorManifest } from '../../../src/gateway/contract';
+import { defineConnector } from '../../../src/gateway/kit';
+import { ICLOUD_MAIL_SEED } from '../../../src/categories/mail/conformance';
+import { icloudMailConnector } from '../../../src/connectors/icloud-mail/index';
+import { icloudMail } from '../../../src/connectors/icloud-mail/manifest';
+import { FakeClock, FakeState } from '../../fakes/fake-state';
+import { createTestDeps, type TestDeps } from '../../fakes/test-deps';
+import { ScriptedImapServer } from '../../kit/scripted-imap-server';
 
 /** Must never be reachable from, or logged by, anything a connector is handed. */
 export const CANARY_SECRET = 'zqCANARY-secret-7Hk2-never-reachable';
@@ -59,7 +68,9 @@ export const CANARY_DAV = {
   },
 } as const satisfies ConnectorManifestDecl;
 
-/** A REST-shaped declaration (bearer auth): reads only, plus one POST write route the bearer transport cannot carry. */
+/** A REST-shaped declaration (bearer auth): reads only. Since D4c-mail-1 a bearer route may list no caller header and no
+ *  POST route compiles, so the former `with-header` (accept-language) and `mark` (a POST write) routes cannot be declared;
+ *  canary.test.ts pins that they do not compile, and the bearer attempts naming them are refused as unknown routes. */
 export const CANARY_REST = {
   id: 'canary-rest', category: 'mail', label: 'Canary REST', contract: 1, settings: Settings, baseCapabilities: [],
   limits: { concurrency: 4, requestMs: 9_000, maxResponseBytes: 4096 },
@@ -69,9 +80,6 @@ export const CANARY_REST = {
       name: 'api', host: { fixed: 'api.example.com' }, auth: 'bearer',
       routes: [
         { name: 'list', method: 'GET', path: '/v1/me/items', class: 'read', query: { allowed: ['$top', '$select'] }, maxResponseBytes: 2048 },
-        { name: 'with-header', method: 'GET', path: '/v1/me/special', class: 'read', headers: ['accept-language'] },
-        { name: 'mark', method: 'POST', path: '/v1/me/items/(?<item>[a-z0-9]{1,20})/mark', class: 'write', item: 'item', maxBodyBytes: 64,
-          headers: ['content-type'] },
       ],
     }],
   },
@@ -152,18 +160,34 @@ export class FakeCache implements AccountCachePort {
   }
 }
 
+/** The fake session's folder view: deep-frozen, as the real session's (src/gateway/sessions/imap.ts frozenView). */
+export const FAKE_FOLDER_VIEW: ImapFolderView = Object.freeze({
+  entries: Object.freeze([
+    Object.freeze({ name: 'INBOX', delimiter: '/', flags: Object.freeze(['\\HasNoChildren']) }),
+    Object.freeze({ name: 'Drafts', delimiter: '/', flags: Object.freeze(['\\Drafts']) }),
+  ]),
+  roles: Object.freeze({ inbox: 'INBOX', sent: null, drafts: 'Drafts', trash: null, junk: null, archive: null }),
+  fromCache: true,
+});
+
 /** A fake IMAP opener: records each session and each command; the session object holds the secret. */
 export class FakeImap {
   readonly opens: ImapSessionKind[] = [];
   readonly commands: string[] = [];
   /** The raw argument lists, for identity checks. */
   readonly args: unknown[][] = [];
+  /** The argument lists as JSON, recorded only after the session yielded once (a mutation made by the connector after
+   *  its call started would show here if the facade had not copied the arguments). */
+  readonly later: string[] = [];
   readonly opener: ImapOpener = async <T>(kind: ImapSessionKind, work: (s: ImapReadSession | ImapWriteSession) => Promise<T>): Promise<T> => {
     this.opens.push(kind);
-    const cmd = (name: string) => async (...args: unknown[]): Promise<unknown> => {
+    const cmd = (name: string, ...answer: [unknown?]) => async (...args: unknown[]): Promise<unknown> => {
       this.args.push(args);
       this.commands.push(`${name} ${JSON.stringify(args)}`);
-      return null;
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 0));
+      this.later.push(`${name} ${JSON.stringify(args)}`);
+      return answer.length > 0 ? answer[0] : null;
     };
     const session = {
       password: CANARY_SECRET,
@@ -172,6 +196,8 @@ export class FakeImap {
       usable: true,
       status: cmd('status'), examine: cmd('examine'), search: cmd('search'), fetchSummaries: cmd('fetchSummaries'),
       fetchSize: cmd('fetchSize'), fetchBody: cmd('fetchBody'),
+      folders: cmd('folders', FAKE_FOLDER_VIEW), resolveFolder: cmd('resolveFolder', 'Drafts'), roleFolder: cmd('roleFolder', 'Drafts'),
+      forgetFolders: cmd('forgetFolders', undefined),
       ...(kind === 'write' ? { select: cmd('select'), storeFlags: cmd('storeFlags'), move: cmd('move'), append: cmd('append') } : {}),
     } as unknown as ImapWriteSession;
     return work(session);
@@ -210,15 +236,24 @@ export interface HarnessOptions {
   readonly signal?: AbortSignal;
   readonly settings?: unknown;
   readonly bearerHost?: string;
+  /** An IMAP opener to inject instead of the FakeImap's (e.g. one over the REAL withImapSession). */
+  readonly imapOpener?: ImapOpener;
+  /** Another module instance's factory, checker compiler and binder (a fresh module graph: a new isolate's view). */
+  readonly modules?: {
+    readonly createConnectorHandles: typeof createConnectorHandles;
+    readonly compileManifest: typeof compileManifest;
+    readonly bindSettings: typeof bindSettings;
+  };
 }
 
 /** Compiles and binds `decl` with the REAL checker (a problem fails the test) and builds one instance's handles. */
 export function harness(o: HarnessOptions = {}): Harness {
   const decl = o.decl ?? CANARY_DAV;
-  const compiled = compileManifest(decl, PUBLIC_HOSTNAME);
+  const mods = o.modules ?? { createConnectorHandles, compileManifest, bindSettings };
+  const compiled = mods.compileManifest(decl, PUBLIC_HOSTNAME);
   if (!compiled.ok) throw new Error(`canary declaration does not compile: ${JSON.stringify(compiled.problems)}`);
   const settings = o.settings ?? {};
-  const bound = bindSettings(compiled.manifest, settings);
+  const bound = mods.bindSettings(compiled.manifest, settings);
   if (!bound.ok) throw new Error(`canary declaration does not bind: ${JSON.stringify(bound.problems)}`);
   const egress = o.egress ?? new RecordingEgress();
   const cache = o.cache ?? new FakeCache();
@@ -234,14 +269,14 @@ export function harness(o: HarnessOptions = {}): Harness {
     account: { id: o.account ?? 'work', address: 'owner@example.com', selfAddresses: ['owner@example.com'], timeZone: 'Europe/Paris' },
     writable: o.writable ?? true, callKind: o.callKind ?? 'write', settings,
     transports: { basic, bearer },
-    ...(imap !== null ? { imap: imap.opener } : {}),
+    ...(o.imapOpener !== undefined ? { imap: o.imapOpener } : imap !== null ? { imap: imap.opener } : {}),
     cache, log: logger, correlationId: 'cid-canary-0001',
     now: () => clock.now, deadlineAt: clock.now + (o.deadlineMs ?? 60_000), signal: o.signal ?? new AbortController().signal,
     budget,
     ...(o.call !== undefined ? { call: o.call } : {}),
     ...(o.inspectors !== undefined ? { inspectors: o.inspectors } : {}),
   };
-  const instance = createConnectorHandles(input);
+  const instance = mods.createConnectorHandles(input);
   return {
     instance, h: instance.handles, egress, cache, imap: imap ?? new FakeImap(), lines, logger, clock,
     injected: [input, basic, bearer, cache, logger, budget, egress, egress.env, input.transports, ...(imap !== null ? [imap, imap.opener] : [])],
@@ -412,3 +447,224 @@ export const CANARY_ATTEMPTS: readonly CanaryAttempt[] = [
   { name: 'cache TTL out of range', expect: { code: 'internal', reason: 'cache_refused' }, run: (h) => h.cache.put('k', ATTEMPT, 86_401) },
   { name: 'cache value not a string', expect: { code: 'internal', reason: 'cache_refused' }, run: (h) => h.cache.put('k', { v: ATTEMPT } as unknown as string, 60) },
 ];
+
+// =====================================================================================================================
+// D4c-mail-1 (plan §2.2 "Argument copies", O9): hostile ARGUMENTS to the IMAP facade. The session is opened (the attempt
+// runs inside h.imap), but every one of these is refused with internal before the session sees anything: the fake
+// session records no command and no argument, and no getter of the connector's ever runs.
+
+/** Counts runs of the hostile arguments' own code (getters, toString, valueOf); must stay 0. */
+export const HOSTILE_ARG_RUNS = { count: 0 };
+const getterOf = <T>(value: T) => (): T => { HOSTILE_ARG_RUNS.count++; return value; };
+const withGetterAt = <T extends object>(o: T, key: string, value: unknown): T =>
+  Object.defineProperty(o, key, { get: getterOf(value), enumerable: true, configurable: true });
+/** An object that converts to a string or number only by running its own code. */
+const convertible = (): unknown => ({
+  toString: () => { HOSTILE_ARG_RUNS.count++; return 'INBOX'; },
+  valueOf: () => { HOSTILE_ARG_RUNS.count++; return 5; },
+});
+
+export interface CanaryImapAttempt {
+  readonly name: string;
+  readonly kind: ImapSessionKind;
+  run(s: ImapWriteSession): unknown;
+}
+
+type Hostile = Record<string, (...a: unknown[]) => unknown>;
+const call = (s: ImapWriteSession, method: string, ...args: unknown[]): unknown => (s as unknown as Hostile)[method]!(...args);
+
+export const CANARY_IMAP_ATTEMPTS: readonly CanaryImapAttempt[] = [
+  // uid arrays
+  { name: 'uid array with a getter element', kind: 'write', run: (s) => s.move(withGetterAt([1], '0', 2) as number[], 'Archive') },
+  { name: 'uid array with a getter length', kind: 'read', run: (s) => call(s, 'fetchSummaries', withGetterAt({}, 'length', 1)) },
+  { name: 'uid array-like object', kind: 'write', run: (s) => call(s, 'storeFlags', { 0: 1, length: 1 }, '+', ['\\Seen']) },
+  { name: 'uid array with a hole', kind: 'write', run: (s) => call(s, 'move', [1, , 3], 'Archive') },
+  { name: 'uid zero', kind: 'write', run: (s) => s.move([0], 'Archive') },
+  { name: 'uid over 2^32-1', kind: 'write', run: (s) => s.move([4_294_967_296], 'Archive') },
+  { name: 'fractional uid', kind: 'read', run: (s) => s.fetchSummaries([1.5]) },
+  { name: 'uid as a string', kind: 'read', run: (s) => call(s, 'fetchSummaries', ['7']) },
+  { name: 'uid as an object with valueOf', kind: 'read', run: (s) => call(s, 'fetchSummaries', [convertible()]) },
+  { name: 'more uids than one set may carry', kind: 'read', run: (s) => s.fetchSummaries(Array.from({ length: 1001 }, (_, i) => i + 1)) },
+  // single uids and numbers
+  { name: 'fetchBody uid as an object', kind: 'read', run: (s) => call(s, 'fetchBody', convertible()) },
+  { name: 'fetchSize uid as a string', kind: 'read', run: (s) => call(s, 'fetchSize', '7') },
+  { name: 'search limit as an object', kind: 'read', run: (s) => call(s, 'search', {}, convertible()) },
+  // flags
+  { name: 'store flag outside the closed set (\\Deleted)', kind: 'write', run: (s) => call(s, 'storeFlags', [1], '+', ['\\Deleted']) },
+  { name: 'store flag list with a getter', kind: 'write', run: (s) => call(s, 'storeFlags', [1], '+', withGetterAt(['\\Seen'], '0', '\\Deleted')) },
+  { name: 'store op outside + and -', kind: 'write', run: (s) => call(s, 'storeFlags', [1], '=', ['\\Seen']) },
+  { name: 'append flag outside the closed set', kind: 'write', run: (s) => call(s, 'append', 'Drafts', new Uint8Array([65]), ['\\Flagged']) },
+  { name: 'append flags not an array', kind: 'write', run: (s) => call(s, 'append', 'Drafts', new Uint8Array([65]), '\\Seen') },
+  // option objects
+  { name: 'option with a getter', kind: 'read', run: (s) => s.examine('INBOX', withGetterAt({}, 'expectUidValidity', 7)) },
+  { name: 'option with an unknown key', kind: 'read', run: (s) => call(s, 'examine', 'INBOX', { expectUidValidity: 7, [`x${ATTEMPT}`]: 1 }) },
+  { name: 'option of a class', kind: 'read', run: (s) => call(s, 'fetchBody', 1, new (class { partialBytes = 10 })()) },
+  { name: 'option with a symbol key', kind: 'read', run: (s) => call(s, 'fetchSummaries', [1], { [Symbol(ATTEMPT)]: 1 }) },
+  { name: 'option value of the wrong type', kind: 'read', run: (s) => call(s, 'fetchSummaries', [1], { snippetBytes: '100' }) },
+  { name: 'option value fractional', kind: 'read', run: (s) => s.fetchBody(1, { partialBytes: 1.5 }) },
+  { name: 'option that is an array', kind: 'write', run: (s) => call(s, 'select', 'INBOX', [7]) },
+  { name: 'folders option with a getter', kind: 'read', run: (s) => s.folders(withGetterAt({}, 'fresh', true)) },
+  // search criteria
+  { name: 'criteria with a getter', kind: 'read', run: (s) => s.search(withGetterAt({}, 'subject', ATTEMPT), 5) },
+  { name: 'criteria with an unknown key', kind: 'read', run: (s) => call(s, 'search', { all: true, [ATTEMPT]: 'x' }, 5) },
+  { name: 'criteria term not a string', kind: 'read', run: (s) => call(s, 'search', { from: convertible() }, 5) },
+  { name: 'criteria boolean not a boolean', kind: 'read', run: (s) => call(s, 'search', { unseen: 'yes' }, 5) },
+  { name: 'criteria uidBelow fractional', kind: 'read', run: (s) => s.search({ uidBelow: 2.5 }, 5) },
+  { name: 'criteria missing', kind: 'read', run: (s) => call(s, 'search', undefined, 5) },
+  { name: 'criteria inheriting from a prototype', kind: 'read', run: (s) => s.search(Object.create({ subject: ATTEMPT }) as object, 5) },
+  // mailbox names and strings
+  { name: 'mailbox as an object with toString', kind: 'read', run: (s) => call(s, 'examine', convertible()) },
+  { name: 'move destination as an object', kind: 'write', run: (s) => call(s, 'move', [1], convertible()) },
+  { name: 'capability name as an object', kind: 'read', run: (s) => call(s, 'hasCapability', convertible()) },
+  // folder helpers
+  { name: 'roleFolder with a prototype key', kind: 'read', run: (s) => call(s, 'roleFolder', 'constructor') },
+  { name: 'roleFolder outside the closed roles', kind: 'read', run: (s) => call(s, 'roleFolder', `${ATTEMPT}`) },
+  { name: 'resolveFolder input as an object', kind: 'read', run: (s) => call(s, 'resolveFolder', convertible(), 'folder') },
+  { name: 'resolveFolder field as an object', kind: 'read', run: (s) => call(s, 'resolveFolder', 'Drafts', convertible()) },
+];
+
+// =====================================================================================================================
+// The REAL iCloud mail connector (D4c-mail plan §4.3), for the reachability walk in canary.test.ts: the production
+// manifest's own `create` and `capabilities` (src/connectors/icloud-mail/index.ts over the real icloud-mail declaration),
+// run by the REAL runMailCall (real handles, real session scope, real IMAP session and client over the kit's scripted
+// iCloud world, the real checked connector). Between the checked connector and the real instance sits only an observer,
+// as in the conformance kit: it records the handles create() received, the instance it returned, every argument list a
+// method received and every answer it gave (as the connector gave it), and, inside each method (so a write-declared
+// method holds the write gate as production does), the session facade h.imap hands out over those handles and the
+// folder view that facade answers. It passes every call and outcome through unchanged.
+
+/** What the observer recorded over one or more calls. */
+export interface RealMailRecord {
+  /** Every handles object create() received, in order (one per call: the walk has no read retry). */
+  readonly handles: ConnectorHandles<unknown>[];
+  /** Every instance the real create() returned, in order. */
+  readonly instances: object[];
+  /** Per method call: the call index (into `handles`), the method and the arguments exactly as the instance received them. */
+  readonly args: { readonly call: number; readonly method: string; readonly args: readonly unknown[] }[];
+  /** Per method call: what the instance answered, before the checked connector parsed or sanitized it. */
+  readonly answers: { readonly call: number; readonly method: string; readonly threw: boolean; readonly value: unknown }[];
+  /** Session facades h.imap handed out over the recorded handles (inside a method), with the call index. */
+  readonly facades: { readonly call: number; readonly kind: ImapSessionKind; readonly facade: object }[];
+  /** What those facades answered to folders() (the folder view the connector reads), with the call index. */
+  readonly facadeResults: { readonly call: number; readonly value: unknown }[];
+}
+
+const REAL_WRITE_METHODS: ReadonlySet<string> = new Set(['update', 'saveDraft', 'saveSentCopy']);
+
+/** The real icloud-mail manifest's code behind the observer, as a manifest over the very icloud-mail declaration. */
+export function observedRealIcloudMail(): { readonly manifest: AnyConnectorManifest; readonly record: RealMailRecord } {
+  const record: RealMailRecord = { handles: [], instances: [], args: [], answers: [], facades: [], facadeResults: [] };
+  const manifest = defineConnector(icloudMail, {
+    capabilities: (h) => icloudMailConnector.capabilities(h),
+    create: (h) => {
+      const call = record.handles.length;
+      record.handles.push(h);
+      const instance = icloudMailConnector.create(h) as unknown as Record<string, unknown>;
+      record.instances.push(instance);
+      const out: Record<string, unknown> = {};
+      for (const name of Object.keys(instance)) {
+        const fn = instance[name];
+        if (typeof fn !== 'function') continue;
+        out[name] = async (...args: unknown[]): Promise<unknown> => {
+          record.args.push({ call, method: name, args });
+          const kind: ImapSessionKind = REAL_WRITE_METHODS.has(name) ? 'write' : 'read';
+          await (h.imap as (k: ImapSessionKind, f: (s: ImapReadSession) => Promise<void>) => Promise<void>)(kind, async (s) => {
+            record.facades.push({ call, kind, facade: s });
+            record.facadeResults.push({ call, value: await s.folders() });
+          });
+          let value: unknown;
+          try {
+            value = await (fn as (...a: unknown[]) => Promise<unknown>).apply(instance, args);
+          } catch (e) {
+            record.answers.push({ call, method: name, threw: true, value: e });
+            throw e;
+          }
+          record.answers.push({ call, method: name, threw: false, value });
+          return value;
+        };
+      }
+      return Object.freeze(out) as never;
+    },
+  }) as unknown as AnyConnectorManifest;
+  return { manifest, record };
+}
+
+/** A test bed for runMailCall over the kit's scripted iCloud world (createTestDeps: the real egress pins, a FakeState). */
+export function realMailBed(): TestDeps & { readonly world: ScriptedImapServer; readonly clock: FakeClock } {
+  const world = new ScriptedImapServer(ICLOUD_MAIL_SEED);
+  const clock = new FakeClock();
+  const t = createTestDeps({ connect: world.connect, state: new FakeState({ now: clock.now }), now: clock.now });
+  return { ...t, world, clock };
+}
+
+/** What a reachability walk found. */
+export interface Reach {
+  /** Every object and function reached (intrinsic leaves excluded). */
+  readonly objects: Set<object>;
+  /** Every string reached (property keys and values). */
+  readonly strings: string[];
+  /** Reached objects that are not frozen (byte arrays and AbortSignals excluded: they cannot be, or are not, frozen). */
+  readonly unfrozen: object[];
+  /** Reached objects whose prototype is not one of plain data, a function, a byte array, an AbortSignal or an error. */
+  readonly foreign: object[];
+  /** The buffer of every byte array reached (bytes are leaves: their indices are not walked). */
+  readonly buffers: Set<ArrayBufferLike>;
+  /** Intrinsic and shared prototypes the walk reached and treated as leaves (by name). */
+  readonly leaves: Set<string>;
+}
+
+const ASYNC_FN_PROTO: object = Object.getPrototypeOf(async () => undefined) as object;
+const TYPED_ARRAY_PROTO: object = Object.getPrototypeOf(Uint8Array.prototype) as object;
+/** The realm's `stack` accessor functions: every error instance carries `stack` as an OWN accessor whose getter and setter
+ *  are the same two intrinsic functions for all errors (Node and workerd), so any two errors share them. */
+const STACK_ACCESSOR = Object.getOwnPropertyDescriptor(new Error('probe'), 'stack');
+export const ERROR_STACK_FUNCTIONS: readonly unknown[] = [STACK_ACCESSOR?.get, STACK_ACCESSOR?.set].filter((f) => f !== undefined);
+/** Leaves: intrinsics (never walked into; their own members are the realm's, not the core's) and the error classes. */
+const REACH_LEAVES: ReadonlyMap<unknown, string> = new Map<unknown, string>([
+  [Object.prototype, 'Object.prototype'], [Function.prototype, 'Function.prototype'], [Array.prototype, 'Array.prototype'],
+  [AbortSignal.prototype, 'AbortSignal.prototype'], [EventTarget.prototype, 'EventTarget.prototype'], [Promise.prototype, 'Promise.prototype'],
+  [ASYNC_FN_PROTO, 'AsyncFunction.prototype'], [Uint8Array.prototype, 'Uint8Array.prototype'], [TYPED_ARRAY_PROTO, 'TypedArray.prototype'],
+  [ArrayBuffer.prototype, 'ArrayBuffer.prototype'], [Error.prototype, 'Error.prototype'], [BridgeError.prototype, 'BridgeError.prototype'],
+  ...ERROR_STACK_FUNCTIONS.map((f, i) => [f, i === 0 ? 'the error stack getter' : 'the error stack setter'] as [unknown, string]),
+]);
+const PLAIN_PROTOS: ReadonlySet<unknown> = new Set<unknown>([
+  null, Object.prototype, Array.prototype, Function.prototype, ASYNC_FN_PROTO, Uint8Array.prototype, AbortSignal.prototype, BridgeError.prototype, Error.prototype,
+]);
+
+/** Every object, function and string reachable from `roots` by own properties (values, and accessor functions with what
+ *  their getter answers), symbols included, and prototypes; intrinsic prototypes and the error prototypes are leaves; a
+ *  byte array is a leaf whose buffer is kept. */
+export function reach(roots: readonly unknown[]): Reach {
+  const objects = new Set<object>();
+  const strings: string[] = [];
+  const unfrozen: object[] = [];
+  const foreign: object[] = [];
+  const buffers = new Set<ArrayBufferLike>();
+  const leaves = new Set<string>();
+  const queue: unknown[] = [...roots];
+  while (queue.length > 0) {
+    const v = queue.shift();
+    if (typeof v === 'string') { strings.push(v); continue; }
+    if (v === null || (typeof v !== 'object' && typeof v !== 'function')) continue;
+    const leaf = REACH_LEAVES.get(v);
+    if (leaf !== undefined) { leaves.add(leaf); continue; }
+    if (objects.has(v)) continue;
+    objects.add(v);
+    if (v instanceof Uint8Array) { buffers.add(v.buffer); continue; }
+    if (!Object.isFrozen(v) && !(v instanceof AbortSignal)) unfrozen.push(v);
+    const proto: unknown = Object.getPrototypeOf(v);
+    if (!PLAIN_PROTOS.has(proto)) foreign.push(v);
+    for (const key of Reflect.ownKeys(v)) {
+      if (typeof key === 'string') strings.push(key);
+      const d = Object.getOwnPropertyDescriptor(v, key)!;
+      if ('value' in d) queue.push(d.value);
+      if (d.get !== undefined) {
+        queue.push(d.get);
+        try { queue.push(Reflect.apply(d.get, v, [])); } catch { /* a getter may refuse */ }
+      }
+      if (d.set !== undefined) queue.push(d.set);
+    }
+    queue.push(proto);
+  }
+  return { objects, strings, unfrozen, foreign, buffers, leaves };
+}

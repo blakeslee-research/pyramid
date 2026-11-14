@@ -1,19 +1,29 @@
 #!/usr/bin/env bash
 # Rollback rehearsal for a schema deploy step, with REAL Worker builds (`pnpm run test:rehearsal`; GATEWAY-DESIGN §13.3,
-# SEC-91). One persisted local store is opened in turn by the previous deploy step (D4c-0a, commit daa6545, schema v4) and
-# by this tree (D4c-0b, schema v5), each under `wrangler dev --local`:
+# SEC-91). One persisted local store is opened in turn by the previous deploy step (D4c-mail-1, commit 20dd784, schema v5)
+# and by this tree (D4c-mail-2, schema v5: this deploy has no schema change), each under `wrangler dev --local`:
 #
-#   1/4  D4c-0a on an empty store         builds schema v4 (min_reader 3, no `control.mail_remove_to`); a passkey
-#                                         challenge key, the WebAuthn user id and a setup lockout are stored
-#   2/4  D4c-0b opens the D4c-0a store    v5 runs once: version 5, min_reader still 3, `mail_remove_to` = 'archive';
-#                                         the control row's identity fields and the lockout read back unchanged
-#   3/4  D4c-0a reopens the v5 store      the one-step rollback: it opens (min_reader 3 <= 4), reads the same rows,
-#                                         and changes neither schema_meta, the table definitions nor the new column
-#   4/4  D4c-0b reopens the store         the roll-forward again: nothing re-runs, nothing is lost
+#   1/4  D4c-mail-1 on an empty store         builds schema v5 (min_reader 3, `control.mail_remove_to` = 'archive');
+#                                             a passkey challenge key, the WebAuthn user id and a setup lockout are stored
+#   2/4  D4c-mail-2 opens the D4c-mail-1 store nothing to migrate: version 5, min_reader 3, the same column; the
+#                                             control row's identity fields and the lockout read back unchanged. THEN the
+#                                             script writes the non-default value 'trash' into `control.mail_remove_to`
+#                                             (the owner's choice on the owner page), and snapshots the WHOLE control row
+#   3/4  D4c-mail-1 reopens the store         the one-step rollback: it opens, reads the same rows, and changes neither
+#                                             schema_meta, the table definitions nor ANY column of the control row (a
+#                                             previous build that leaves any column of that row different from the
+#                                             snapshot fails here; one that rewrites a column to the value the snapshot
+#                                             already holds, such as a counter still at its starting value, is not seen)
+#   4/4  D4c-mail-2 reopens the store         the roll-forward again: nothing re-runs, the whole control row, 'trash'
+#                                             included, is still the snapshot
 #
 # What each schema step expects lives in the constants at the top of the script (the labels, the previous commit, the
-# expected schema_meta of each side, and the query and answers that tell the two schemas apart), so the next schema step
-# changes only those constants.
+# expected schema_meta of each side, and the query and answers that tell the two schemas apart, the column's default and
+# the non-default value written in step 2), so the next schema step changes only those constants.
+#
+# The value is written with node:sqlite, the same read-write-capable module the script already uses (read-only) to read
+# the persisted store, while no Worker runs: no sqlite3 binary or other new tool is needed on the owner's machine. The
+# statement is the one the Worker's own setMailRemoveDefault runs, `UPDATE control SET mail_remove_to = ? WHERE id = 1`.
 #
 # After each start it calls two unauthenticated routes that construct the Durable Object and read its state:
 # POST /setup/options (lockout rows; the setup lockout written in step 1 must answer 429 'locked' in every later step) and
@@ -27,7 +37,7 @@
 #
 #   pnpm run test:rehearsal                                # or: bash test/e2e/rollback-rehearsal.sh
 #   REHEARSAL_KEEP=1 pnpm run test:rehearsal               # keep the throwaway directory (logs, store) for inspection
-#   REHEARSAL_PREVIOUS_REF=<commit> pnpm run test:rehearsal   # rehearse against another previous commit (default daa6545)
+#   REHEARSAL_PREVIOUS_REF=<commit> pnpm run test:rehearsal   # rehearse against another previous commit (default 20dd784)
 #   REHEARSAL_CURRENT_TREE=<abs dir> pnpm run test:rehearsal  # rehearse another "current" tree (default: this checkout)
 #
 # Portable: bash 3.2 (macOS /bin/bash) and bash 5.x, BSD or GNU userlands. Unlike boot-smoke.sh it does not depend on a
@@ -41,21 +51,28 @@ set -eu
 set -o pipefail
 
 # --- what this schema step expects (change only these at the next schema step) -----------------------------------------
-PREVIOUS_LABEL="D4c-0a"                 # the deploy step a one-step rollback returns to
-CURRENT_LABEL="D4c-0b"                  # this tree
-PREVIOUS_DEFAULT_REF="daa6545"          # the previous deploy step's commit
-PREVIOUS_SCHEMA="v4"
+PREVIOUS_LABEL="D4c-mail-1"             # the deploy step a one-step rollback returns to
+CURRENT_LABEL="D4c-mail-2"              # this tree
+PREVIOUS_DEFAULT_REF="20dd784"          # the previous deploy step's commit
+PREVIOUS_SCHEMA="v5"
 CURRENT_SCHEMA="v5"
 # schema_meta as the previous code leaves an empty store, and as the current code leaves any store (min_reader stays 3).
-PREVIOUS_META='[{"k":"min_reader","v":3},{"k":"version","v":4}]'
+PREVIOUS_META='[{"k":"min_reader","v":3},{"k":"version","v":5}]'
 CURRENT_META='[{"k":"min_reader","v":3},{"k":"version","v":5}]'
-# What the current schema adds: the exact shape of the new column (absent under the previous schema), and its value.
+# The column the latest schema step added (v5): its exact shape on each side (D4c-mail-2 changes no schema, so it is present on
+# both; a step that adds a column sets ADDED_PREVIOUS to '[]'), its default, and the NON-default value step 2 writes.
 ADDED_Q="SELECT name, type, \"notnull\" AS nn, dflt_value AS d FROM pragma_table_info('control') WHERE name = 'mail_remove_to'"
-ADDED_PREVIOUS='[]'
+ADDED_PREVIOUS='[{"name":"mail_remove_to","type":"TEXT","nn":1,"d":"'"'archive'"'"}]'
 ADDED_CURRENT='[{"name":"mail_remove_to","type":"TEXT","nn":1,"d":"'"'archive'"'"}]'
 ADDED_VALUE_Q="SELECT mail_remove_to FROM control"
 ADDED_VALUE='[{"mail_remove_to":"archive"}]'
 ADDED_TEXT="mail_remove_to = 'archive'"
+ADDED_PREVIOUS_TEXT="mail_remove_to = 'archive' (the column already exists)"   # for the step 1 message
+WRITE_STATEMENT="UPDATE control SET mail_remove_to = ? WHERE id = 1"   # what the Worker's own setter runs
+WRITE_VALUE="trash"                                                   # a value the default never is
+WRITTEN_VALUE='[{"mail_remove_to":"trash"}]'
+WRITTEN_TEXT="mail_remove_to = 'trash' (written after step 2)"
+CONTROL_ROW_Q="SELECT * FROM control"                                  # the WHOLE control row, every column
 # -------------------------------------------------------------------------------------------------------------------------
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -299,6 +316,17 @@ expect_sql() {
   got="$(sql "$1")"
   [ "$got" = "$2" ] || fail "persisted store: $1 → $got, expected $2"
 }
+# write_sql STATEMENT VALUE: runs one parameterised write against the persisted store (no Worker is running) and checks
+# that exactly one row changed. The same module as `sql`, opened read-write.
+write_sql() {
+  # shellcheck disable=SC2086
+  node --no-warnings $SQLITE_FLAG -e '
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(process.argv[1]);
+    const r = db.prepare(process.argv[2]).run(process.argv[3]);
+    db.close();
+    if (Number(r.changes) !== 1) { console.error("changed " + r.changes + " rows, expected 1"); process.exit(1); }' "$(db_file)" "$1" "$2" || fail "could not write to the persisted store ($1)"
+}
 
 V4_TABLES='[{"name":"card_index2"},{"name":"circuits"},{"name":"cursors"},{"name":"grant_views"},{"name":"links"}]'
 NEW_TABLES_Q="SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('circuits','links','card_index2','cursors','grant_views') ORDER BY name"
@@ -316,14 +344,21 @@ check_reads() {
   expect_post /owner/login/options '{}' 200 '"challenge"'
 }
 # The store as the current code leaves it, after any step from 2 on: the current schema_meta, the per-account tables and
-# account columns (from v4), the added column with its exact shape and default, the control row's identity fields and the
-# lockout exactly as step 1 stored them, and (once recorded after step 2) every table definition unchanged.
+# account columns (from v4), the added column with its exact shape, the control row's identity fields and the lockout
+# exactly as step 1 stored them, and (once recorded after step 2) every table definition unchanged. Once step 2 has written
+# the non-default value (ROW_2 is the snapshot of the WHOLE control row taken right after that write), the added column must
+# still hold it and EVERY column of the control row must equal the snapshot; before the write it holds the default.
 check_current_store() {
   expect_sql "$META_Q" "$CURRENT_META"
   expect_sql "$NEW_TABLES_Q" "$V4_TABLES"
   expect_sql "$ACCOUNT_COLS_Q" '[{"n":1},{"n":1}]'
   expect_sql "$ADDED_Q" "$ADDED_CURRENT"
-  expect_sql "$ADDED_VALUE_Q" "$ADDED_VALUE"
+  if [ -n "${ROW_2:-}" ]; then
+    expect_sql "$ADDED_VALUE_Q" "$WRITTEN_VALUE"
+    expect_sql "$CONTROL_ROW_Q" "$ROW_2"
+  else
+    expect_sql "$ADDED_VALUE_Q" "$ADDED_VALUE"
+  fi
   expect_sql "$CONTROL_Q" "$CONTROL_1"
   expect_sql "$LOCK_Q" "$LOCKS_1"
   expect_sql "SELECT count(*) AS n FROM linked_accounts" '[{"n":0}]'
@@ -342,11 +377,12 @@ expect_sql "$META_Q" "$PREVIOUS_META"
 expect_sql "$NEW_TABLES_Q" "$V4_TABLES"
 expect_sql "$ACCOUNT_COLS_Q" '[{"n":1},{"n":1}]'
 expect_sql "$ADDED_Q" "$ADDED_PREVIOUS"
+if [ "$ADDED_PREVIOUS" != '[]' ]; then expect_sql "$ADDED_VALUE_Q" "$ADDED_VALUE"; fi
 CONTROL_1="$(sql "$CONTROL_Q")"
 case "$CONTROL_1" in '[{"u":1,"k":1,'*) ;; *) fail "the control row lacks the WebAuthn user id or the challenge key: $CONTROL_1" ;; esac
 LOCKS_1="$(sql "$LOCK_Q")"
 case "$LOCKS_1" in *'"scope":"setup","locked":1'*) ;; *) fail "no setup lockout was stored: $LOCKS_1" ;; esac
-say "step $STEP: OK (schema $PREVIOUS_SCHEMA, min_reader 3, without the $CURRENT_SCHEMA column; challenge key, WebAuthn user id and a setup lockout stored)"
+say "step $STEP: OK (schema $PREVIOUS_SCHEMA, min_reader 3, $ADDED_PREVIOUS_TEXT; challenge key, WebAuthn user id and a setup lockout stored)"
 
 # --- 2/4: this code opens the previous code's store --------------------------------------------------------------------
 STEP="2/4 ($CURRENT_LABEL opens the $PREVIOUS_LABEL store)"
@@ -355,7 +391,14 @@ check_reads
 stop_worker
 check_current_store
 SCHEMA_2="$(sql "$SCHEMA_Q")"
-say "step $STEP: OK (schema $CURRENT_SCHEMA, min_reader 3, $ADDED_TEXT; the $PREVIOUS_LABEL rows read back unchanged)"
+# The owner's choice, as the owner page stores it: a non-default value, written while no Worker runs; then the whole row.
+ROW_BEFORE_WRITE="$(sql "$CONTROL_ROW_Q")"
+write_sql "$WRITE_STATEMENT" "$WRITE_VALUE"
+expect_sql "$ADDED_VALUE_Q" "$WRITTEN_VALUE"
+ROW_2="$(sql "$CONTROL_ROW_Q")"
+[ "$ROW_2" != "$ROW_BEFORE_WRITE" ] || fail "writing $WRITE_VALUE left the control row unchanged: $ROW_2"
+check_current_store
+say "step $STEP: OK (schema $CURRENT_SCHEMA, min_reader 3, $ADDED_TEXT then $WRITTEN_TEXT; the $PREVIOUS_LABEL rows read back unchanged; the whole control row is the snapshot taken after the write)"
 
 # --- 3/4: the one-step rollback ----------------------------------------------------------------------------------------
 STEP="3/4 ($PREVIOUS_LABEL reopens the $CURRENT_SCHEMA store: the one-step rollback)"
@@ -364,7 +407,7 @@ check_reads
 expect_post /setup/options '{"setupToken":"wrong-token"}' 429 '"error":"locked"'
 stop_worker
 check_current_store
-say "step $STEP: OK (opened, read the same rows, wrote no schema change; $ADDED_TEXT kept)"
+say "step $STEP: OK (opened, read the same rows, wrote no schema change; every column of the control row unchanged, $WRITTEN_TEXT kept)"
 
 # --- 4/4: roll forward again -------------------------------------------------------------------------------------------
 STEP="4/4 ($CURRENT_LABEL reopens the store: roll forward again)"
@@ -372,7 +415,7 @@ start_worker current-again "$CURRENT_TREE"
 check_reads
 stop_worker
 check_current_store
-say "step $STEP: OK (nothing re-ran, nothing lost)"
+say "step $STEP: OK (nothing re-ran, nothing lost: the whole control row is still the snapshot)"
 
 STEP="end"
 if [ "$HAD_DOT_WRANGLER" = 0 ] && [ -e "$ROOT/.wrangler" ]; then fail "wrangler created $ROOT/.wrangler"; fi

@@ -7,13 +7,20 @@
 // one instance's handles never reach another account's state; the static connector rules flag what same-isolate
 // handles cannot stop (globalThis.fetch, prototype traversal). The plan's "canary e2e" is a unit test in the workerd pool
 // because the e2e files are frozen (plan §9 item 4).
-import { describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { realmIntact } from '../../../src/core/intrinsics';
+import { icloudSessionAccount } from '../../../src/gateway/accounts';
 import type { ConnectorManifestDecl } from '../../../src/gateway/contract';
-import { MAX_REFUSAL_LINES } from '../../../src/gateway/handles';
+import { type ImapOpener, MAX_REFUSAL_LINES } from '../../../src/gateway/handles';
+import { withImapSession } from '../../../src/gateway/sessions/imap';
 import { connectorRules } from '../../security/scan-lib';
+import { harness as mailHarness, imapLogin, logout } from '../mail/helpers';
 import {
-  ATTEMPT, CANARY_ATTEMPTS, CANARY_DAV, CANARY_REST, CANARY_SECRET, FakeCache, harness, type Harness, HOSTILE_BYTES_RUNS, rejection,
+  ATTEMPT, CANARY_ATTEMPTS, CANARY_DAV, CANARY_IMAP_ATTEMPTS, CANARY_REST, CANARY_SECRET, FakeCache, harness, type Harness,
+  type HarnessOptions, HOSTILE_ARG_RUNS, HOSTILE_BYTES_RUNS, rejection,
 } from './canary-connector';
+
+afterAll(() => expect(realmIntact()).toEqual({ intact: true }));
 
 const RAW = import.meta.glob('./canary-connector.ts', { query: '?raw', import: 'default', eager: true });
 
@@ -346,6 +353,24 @@ describe('review reproducers', () => {
     }
   });
 
+  it('D4c-mail-1: the bearer POST write route and the bearer caller header the vault would drop cannot even be declared (no handles)', () => {
+    // These two routes were part of CANARY_REST, where the handle refused them at request time; now the compiler refuses
+    // the declaration, so no handle can be built to send them (the attempts naming them are refused as unknown routes).
+    const api = CANARY_REST.egress.http[0];
+    const extra: readonly (readonly [unknown, RegExp])[] = [
+      [{ name: 'with-header', method: 'GET', path: '/v1/me/special', class: 'read', headers: ['accept-language'] }, /does not compile.*header_auth_disallowed/],
+      [{ name: 'mark', method: 'POST', path: '/v1/me/items/(?<item>[a-z0-9]{1,20})/mark', class: 'write', item: 'item', maxBodyBytes: 64 },
+        /does not compile.*post_route_unreviewed/],
+      [{ name: 'mark-typed', method: 'POST', path: '/v1/me/items/(?<item>[a-z0-9]{1,20})/mark2', class: 'write', item: 'item', maxBodyBytes: 64,
+        headers: ['content-type'] }, /does not compile.*post_route_unreviewed.*header_auth_disallowed/],
+    ];
+    for (const [r, expected] of extra) {
+      const decl = { ...CANARY_REST, egress: { http: [{ ...api, routes: [...api.routes, r] }] } };
+      expect(() => harness({ decl: decl as unknown as ConnectorManifestDecl }), JSON.stringify(r)).toThrow(expected);
+    }
+    expect(() => harness({ decl: CANARY_REST })).not.toThrow();
+  });
+
   it('B-F5: one instance running every hostile attempt writes a bounded number of refusal lines', async () => {
     const t = harness();
     for (let k = 0; k < 20; k++) {
@@ -360,4 +385,378 @@ describe('review reproducers', () => {
   it('B-F6: the connector ids that would spell a bare legacy cache key yield no handles', () => {
     for (const id of ['dav', 'mail']) expect(() => harness({ decl: { ...CANARY_DAV, id } as unknown as ConnectorManifestDecl })).toThrow(/does not compile/);
   });
+});
+
+// =====================================================================================================================
+// D4c-mail-1 (plan §2.2, §2.9): the hostile connector against the IMAP facade's argument copies, the session's
+// deep-frozen folder view, and the realm tamper observation (OBSERVE FIRST: logged, never refused).
+describe('D4c-mail-1: hostile IMAP arguments are refused before the session sees them', () => {
+  it('the attempt list is substantial and uniquely named', () => {
+    expect(CANARY_IMAP_ATTEMPTS.length).toBeGreaterThanOrEqual(35);
+    expect(new Set(CANARY_IMAP_ATTEMPTS.map((a) => a.name)).size).toBe(CANARY_IMAP_ATTEMPTS.length);
+  });
+
+  for (const a of CANARY_IMAP_ATTEMPTS) {
+    it(`${a.name} → internal, no command, no connector code run`, async () => {
+      HOSTILE_ARG_RUNS.count = 0;
+      const t = harness();
+      const e = await rejection(() => t.h.imap!(a.kind as 'write', async (s) => a.run(s)));
+      expect({ code: e.code, reason: e.detail.reason }).toEqual({ code: 'internal', reason: undefined });
+      expect(t.imap.opens).toEqual([a.kind]);
+      expect(t.imap.commands).toEqual([]);
+      expect(t.imap.args).toEqual([]);
+      expect(HOSTILE_ARG_RUNS.count).toBe(0);
+      expect(t.egress.calls).toBe(0);
+      expect(t.cache.calls).toEqual([]);
+      expect(e.message).not.toContain(ATTEMPT);
+      expectCleanLogs(t.lines);
+    });
+  }
+});
+
+describe('D4c-mail-1: a connector mutating its arguments after passing them changes nothing the session recorded', () => {
+  it('uid arrays, flag lists, option objects and criteria: the session holds frozen copies equal to the values at the call', async () => {
+    const t = harness();
+    await t.h.imap!('write', async (s) => {
+      const uids = [3, 4];
+      const o = { snippetBytes: 100 };
+      const p1 = s.fetchSummaries(uids, o);
+      uids[0] = 999;
+      uids.push(5);
+      o.snippetBytes = 1 << 30;
+      (o as Record<string, unknown>).extra = ATTEMPT;
+      const crit: Record<string, unknown> = { subject: 'hello', unseen: true, uidBelow: 50 };
+      const p2 = s.search(crit, 10);
+      crit.subject = ATTEMPT;
+      crit.uidBelow = 1;
+      delete crit.unseen;
+      const moved = [7, 8];
+      const p3 = s.move(moved, 'Archive');
+      moved.length = 0;
+      moved.push(1, 2, 3);
+      const flags: ('\\Seen' | '\\Flagged')[] = ['\\Seen'];
+      const p4 = s.storeFlags([9], '+', flags);
+      flags[0] = '\\Flagged';
+      flags.push('\\Seen');
+      const sel = { expectUidValidity: 42 };
+      const p5 = s.select('INBOX', sel);
+      sel.expectUidValidity = 43;
+      const fo = { fresh: true };
+      const p6 = s.folders(fo);
+      fo.fresh = false;
+      await Promise.all([p1, p2, p3, p4, p5, p6]);
+    });
+    // `later` is recorded by the fake session only after it yielded, i.e. after every mutation above.
+    expect(t.imap.later.sort()).toEqual([
+      `fetchSummaries ${JSON.stringify([[3, 4], { snippetBytes: 100 }])}`,
+      `folders ${JSON.stringify([{ fresh: true }])}`,
+      `move ${JSON.stringify([[7, 8], 'Archive'])}`,
+      `search ${JSON.stringify([{ subject: 'hello', unseen: true, uidBelow: 50 }, 10])}`,
+      `select ${JSON.stringify(['INBOX', { expectUidValidity: 42 }])}`,
+      `storeFlags ${JSON.stringify([[9], '+', ['\\Seen']])}`,
+    ].sort());
+    expect(t.imap.later.sort()).toEqual([...t.imap.commands].sort());
+    for (const args of t.imap.args) for (const a of args) if (a !== null && typeof a === 'object') expect(Object.isFrozen(a)).toBe(true);
+    expect(JSON.stringify(t.imap.args)).not.toContain(ATTEMPT);
+  });
+});
+
+describe('D4c-mail-1: the folder view a connector receives from the REAL session is deep-frozen', () => {
+  it('every mutation throws (in the connector), and the role the core resolves afterwards is unchanged', async () => {
+    const m = await mailHarness([[...imapLogin(), ...logout('a2')]]);
+    const opener: ImapOpener = (kind, work) => withImapSession(m.deps, m.sctx, icloudSessionAccount(m.deps), kind, (s) => work(s.imap));
+    const t = harness({ imapOpener: opener });
+    const outcomes: string[] = [];
+    const attempt = (name: string, f: () => unknown): void => {
+      try { f(); outcomes.push(`${name}: allowed`); } catch (e) { outcomes.push(`${name}: ${e instanceof TypeError ? 'TypeError' : 'other'}`); }
+    };
+    await t.h.imap!('read', async (s) => {
+      const v = await s.folders();
+      const drafts = v.entries.find((e) => e.name === 'Drafts')!;
+      const entries = v.entries as unknown as { name: string; flags: string[] }[];
+      attempt('push an entry', () => entries.push({ name: ATTEMPT, flags: ['\\Drafts'] }));
+      attempt('replace an entry', () => { entries[0] = { name: ATTEMPT, flags: [] }; });
+      attempt('sort the entries', () => entries.sort());
+      attempt('rename an entry', () => { (drafts as { name: string }).name = 'Notes'; });
+      attempt('add a flag', () => (drafts.flags as string[]).push('\\Noselect'));
+      attempt('clear the flags', () => { (drafts.flags as string[]).length = 0; });
+      attempt('reassign a role', () => { (v.roles as Record<string, string | null>).drafts = 'INBOX'; });
+      attempt('delete a role', () => { delete (v.roles as Record<string, string | null>).sent; });
+      attempt('flip fromCache', () => { (v as { fromCache: boolean }).fromCache = false; });
+      attempt('add a property', () => Object.defineProperty(v, 'entries2', { value: [] }));
+      expect(await s.roleFolder('drafts')).toBe('Drafts');
+      expect(await s.resolveFolder('Archive', 'folder')).toBe('Archive');
+      expect(await s.folders()).toBe(v);   // the session's one view, unchanged
+      expect(v.entries.map((e) => e.name)).toContain('Drafts');
+    });
+    expect(outcomes.every((o) => o.endsWith(': TypeError')), outcomes.join('\n')).toBe(true);
+    expect(outcomes).toHaveLength(10);
+    m.connector.assertDone();
+    expect(m.state.calls.filter((c) => c.method === 'cacheGet')).toHaveLength(1);   // one folder-cache read per session
+  });
+});
+
+describe('D4c-mail-1: the realm tamper observation at the factory (OBSERVE FIRST: logged, never refused)', () => {
+  /** The factory, checker compiler and binder of a FRESH module graph (a new isolate: its own once-per-isolate flag). */
+  async function freshModules(): Promise<NonNullable<HarnessOptions['modules']>> {
+    vi.resetModules();
+    const handles = await import('../../../src/gateway/handles');
+    const routes = await import('../../../src/gateway/routes');
+    return { createConnectorHandles: handles.createConnectorHandles, compileManifest: routes.compileManifest, bindSettings: routes.bindSettings };
+  }
+  afterEach(() => { vi.resetModules(); });
+
+  it('a clean realm: no line, the handles work', async () => {
+    const modules = await freshModules();
+    const t = harness({ modules });
+    const res = await t.h.http({ route: 'principal', method: 'PROPFIND', path: '/', headers: { depth: '0' }, body: '<a/>' });
+    expect(res.status).toBe(207);
+    expect(t.lines).toEqual([]);
+  });
+
+  it('a connector that replaced a built-in: ONE closed line for the isolate; every instance is still built and works', async () => {
+    const modules = await freshModules();
+    const lines: string[] = [];
+    const original = Number.isSafeInteger;
+    let statuses: number[] = [];
+    try {
+      Number.isSafeInteger = (() => true) as typeof Number.isSafeInteger;   // the "hostile connector"'s write
+      for (let i = 0; i < 3; i++) {
+        const t = harness({ modules, lines });
+        const res = await t.h.http({ route: 'principal', method: 'PROPFIND', path: '/', headers: { depth: '0' }, body: '<a/>' });
+        statuses = [...statuses, res.status];
+        await t.h.imap!('read', async (s) => { await s.examine('INBOX'); });
+        expect(t.imap.commands).toEqual([`examine ${JSON.stringify(['INBOX', null])}`]);
+      }
+    } finally {
+      Number.isSafeInteger = original;
+    }
+    expect(statuses).toEqual([207, 207, 207]);
+    expect(lines).toEqual(['{"level":"error","event":"internal_error","cid":"cid-canary-0001","reason":"realm_tampered","connector":"canary-dav","count":1}']);
+    expectCleanLogs(lines);
+  });
+});
+
+// =====================================================================================================================
+// The REAL iCloud mail connector (D4c-mail plan §4.3). The walks above run over the hostile fake connector's handles; this
+// one runs the production icloud-mail manifest's own create() (src/connectors/icloud-mail/index.ts) inside the REAL
+// runMailCall (src/gateway/call-context.ts): real handles over the real session scope, the real IMAP session and client
+// over the kit's scripted iCloud world, the real checked connector (checkedMailConnector, as runMailCall builds it). One
+// representative call per connector method, in a read call and a write call, then four walks:
+//  (a) from what the connector is given: the handles of each call, the session facades h.imap hands out over them inside
+//      a method, and the folder view a facade answers;
+//  (b) from the connector instance and from every argument list each method received;
+//  (c) from every value and every error as the category receives them: fresh copies sharing no object and no byte buffer
+//      with anything the connector holds; an error the core session raised arrives as the same object, frozen with its
+//      detail; a connector's own error is a new object;
+//  (d) after the calls ended, every retained handle, facade, checked method, instance method and context member refuses.
+// In (a) and (b): no core object (the dependencies, the environment, the state, the egress, the logger, the service
+// context and its signal, the call context and its policy, account, log and capability set, the checked connector, the
+// manifest, the category tables, the other call's handles, instance and facades) is reachable; no object of a class
+// (a client, a session, a Map or Set: a mutable shared table) is; the password and the environment's names never appear;
+// everything reachable from (a) and the arguments is frozen.
+import { requireBindingPolicy } from '../../../src/config/binding-policy';
+import { __setMailConnectorsForTest, runMailCall } from '../../../src/gateway/call-context';
+import type { CallContext, Checked, LocalId, MailCapability } from '../../../src/gateway/contract';
+import type { MailConnector } from '../../../src/categories/mail/dto';
+import { icloudMailConnector } from '../../../src/connectors/icloud-mail/index';
+import { icloudMail } from '../../../src/connectors/icloud-mail/manifest';
+import { CATEGORIES } from '../../../src/gateway/registry';
+import { BridgeError as CoreBridgeError } from '../../../src/core/errors';
+import { packMailboxLocal, packMessageLocal } from '../../../src/protocols/imap/local-id';
+import { TEST_PASSWORD } from '../../fakes/test-deps';
+import { ERROR_STACK_FUNCTIONS, observedRealIcloudMail, reach, realMailBed, type Reach } from './canary-connector';
+
+describe('the REAL iCloud mail connector over real handles, through the checked connector as runMailCall builds it: the reachability walk', () => {
+  afterEach(() => { __setMailConnectorsForTest(null); });
+
+  const box = (name: string): LocalId => packMailboxLocal(name) as LocalId;
+  const msg = (name: string, uv: number, uid: number): LocalId => packMessageLocal(name, uv, uid) as LocalId;
+  /** The scripted world's UIDVALIDITY of INBOX, Archive (ICLOUD_MAIL_SEED). */
+  const UV_INBOX = 1001;
+  const UV_ARCHIVE = 1006;
+  const composed = () => ({
+    mode: 'draft' as const, bytes: new TextEncoder().encode('From: owner@icloud.com\r\nTo: friend@example.org\r\nSubject: Walk\r\n\r\nBody\r\n'),
+    messageIdHeader: '<walk-1@icloud.com>', from: 'owner@icloud.com', envelopeRecipients: ['friend@example.org'],
+  });
+  async function caught(p: Promise<unknown>): Promise<unknown> {
+    try {
+      await p;
+    } catch (e) {
+      return e;
+    }
+    throw new Error('expected a rejection');
+  }
+  /** No object of `forbidden` in the walk, by identity (reports the index of each one found). */
+  const found = (w: Reach, forbidden: readonly object[]): number[] => forbidden.map((o, i) => (w.objects.has(o) ? i : -1)).filter((i) => i >= 0);
+
+  it('reaches no core object, class instance or secret from what the connector is given or holds; the category gets fresh copies and frozen core errors; everything refuses afterwards', async () => {
+    const bed = realMailBed();
+    const { manifest, record } = observedRealIcloudMail();
+    __setMailConnectorsForTest({ 'icloud-mail': manifest });
+    const policy = requireBindingPolicy(bed.deps, 'mail');
+    const received: unknown[] = [];
+    const errors: unknown[] = [];
+    const ctxs: CallContext<MailCapability>[] = [];
+    const conns: Checked<MailConnector>[] = [];
+
+    // A read call: every read method once (listing with counts, the three container refs, a search with snippets, the
+    // three fetch modes), and four errors: two the session raises (a missing mailbox, a changed UIDVALIDITY), two the
+    // connector raises itself (its not_found{mailbox} for a fetch from a missing mailbox, its internal for a malformed local).
+    await runMailCall(bed.deps, bed.sctx, { tool: 'mail_search', kind: 'read' }, async (ctx, conn) => {
+      ctxs.push(ctx);
+      conns.push(conn);
+      received.push(await conn.listContainers({ counts: true }));
+      received.push(await conn.resolveContainer({ role: 'drafts' }));
+      received.push(await conn.resolveContainer({ ref: 'Archive', field: 'folder' }));
+      received.push(await conn.resolveContainer({ local: box('INBOX') }));
+      received.push(await conn.search({ container: box('INBOX'), includeSnippets: true }, { limit: 3, position: null }));
+      received.push(await conn.fetchMessage(msg('INBOX', UV_INBOX, 6), { mode: 'get' }));
+      received.push(await conn.fetchMessage(msg('INBOX', UV_INBOX, 3), { mode: 'attachment' }));
+      received.push(await conn.fetchMessage(msg('INBOX', UV_INBOX, 4), { mode: 'original', field: 'replyToId' }));
+      errors.push(await caught(conn.search({ container: box('Gone'), includeSnippets: false }, { limit: 3, position: null })));
+      errors.push(await caught(conn.fetchMessage(msg('INBOX', 999, 1), { mode: 'get' })));
+      errors.push(await caught(conn.fetchMessage(msg('Gone', 77, 1), { mode: 'get' })));
+      errors.push(await caught(conn.resolveContainer({ local: '%%%' as LocalId })));
+    });
+    // A write call: update (flags, with a per-source destination in a null-prototype record), saveDraft, saveSentCopy,
+    // and a draft into a missing mailbox (an error the session raises inside a write method).
+    await runMailCall(bed.deps, bed.sctx, { tool: 'mail_update', kind: 'write', policy }, async (ctx, conn) => {
+      ctxs.push(ctx);
+      conns.push(conn);
+      const destinations = Object.create(null) as Record<string, { local: LocalId } | null>;
+      destinations[box('Archive')] = null;
+      received.push(await conn.update!([msg('INBOX', UV_INBOX, 1), msg('INBOX', UV_INBOX, 2), msg('Archive', UV_ARCHIVE, 1)], { markRead: true, flagged: true }, { destinations }));
+      received.push(await conn.saveDraft!(composed(), { container: { local: box('Drafts') } }));
+      received.push(await conn.saveSentCopy!(composed(), { container: { local: box('Sent Messages') } }));
+      errors.push(await caught(conn.saveDraft!(composed(), { container: { local: box('Gone') } })));
+    });
+
+    // What ran: two calls, one instance each, every method of the instance driven, every result received.
+    expect(record.handles).toHaveLength(2);
+    expect(record.instances).toHaveLength(2);
+    expect([...new Set(record.args.map((a) => a.method))].sort()).toEqual(['fetchMessage', 'listContainers', 'resolveContainer', 'saveDraft', 'saveSentCopy', 'search', 'update']);
+    expect(Object.keys(record.instances[0]!).sort()).toEqual(['fetchMessage', 'listContainers', 'resolveContainer', 'saveDraft', 'saveSentCopy', 'search', 'update']);
+    expect(received).toHaveLength(11);
+    expect(record.facades.map((f) => f.kind)).toContain('write');
+
+    // The core objects of the calls, and the shared tables and manifests.
+    const d = bed.deps;
+    const core: object[] = [
+      d, d.env, d.cfg, d.state, d.egress, d.log, bed.sctx, bed.sctx.signal, bed.sctx.log, bed.world, bed.clock, policy,
+      ...ctxs, ...ctxs.flatMap((c) => [c.policy, c.account, c.log, c.caps, c.ids]), ...conns,
+      manifest, icloudMailConnector, CATEGORIES, CATEGORIES.mail, CATEGORIES.mail.connectorMethods, CATEGORIES.mail.hooks,
+    ];
+    const ofCall = (i: number): unknown[] => [
+      record.handles[i], record.instances[i], ...record.facades.filter((f) => f.call === i).map((f) => f.facade),
+    ];
+    const secretsAbsent = (w: Reach, what: string): void => {
+      expect(w.strings.filter((s) => s.includes(TEST_PASSWORD)), what).toEqual([]);
+      for (const name of ['APPLE_APP_PASSWORD', 'OAUTH_KV', 'STATE', 'RL_MCP', 'egress', 'deps', 'env']) expect(w.strings, `${what}: ${name}`).not.toContain(name);
+    };
+
+    // (a) From what the connector is given, per call: no core object, not the other call's handles, instance or facades,
+    // no class instance, no secret, every object frozen (the connector's derived signal aside).
+    const given: Reach[] = [];
+    for (const i of [0, 1]) {
+      const w = reach([record.handles[i], ...record.facades.filter((f) => f.call === i).map((f) => f.facade),
+        ...record.facadeResults.filter((f) => f.call === i).map((f) => f.value)]);
+      given.push(w);
+      expect(found(w, core), `call ${i}: core objects`).toEqual([]);
+      expect(ofCall(1 - i).filter((o) => w.objects.has(o as object)), `call ${i}: the other call's objects`).toEqual([]);
+      expect(w.foreign, `call ${i}: class instances`).toEqual([]);
+      expect(w.unfrozen, `call ${i}: unfrozen`).toEqual([]);
+      secretsAbsent(w, `call ${i} handles`);
+    }
+
+    // (b) From the instance and from every argument list each method received.
+    const held: Reach[] = [];
+    for (const i of [0, 1]) {
+      const w = reach([record.instances[i], ...record.args.filter((a) => a.call === i).flatMap((a) => a.args)]);
+      held.push(w);
+      expect(found(w, core), `call ${i}: core objects`).toEqual([]);
+      expect(ofCall(1 - i).filter((o) => w.objects.has(o as object)), `call ${i}: the other call's objects`).toEqual([]);
+      expect(w.foreign, `call ${i}: class instances`).toEqual([]);
+      secretsAbsent(w, `call ${i} instance and arguments`);
+      // The arguments are frozen copies all the way down (byte arrays are copies and cannot be frozen); the only
+      // unfrozen objects are the instance's own method functions (the instance itself is frozen).
+      const args = reach(record.args.filter((a) => a.call === i).flatMap((a) => a.args));
+      expect(args.unfrozen, `call ${i}: unfrozen argument objects`).toEqual([]);
+      expect(Object.isFrozen(record.instances[i])).toBe(true);
+      expect(w.unfrozen.every((o) => typeof o === 'function' && Object.values(record.instances[i]!).includes(o))).toBe(true);
+    }
+    // A destination record keeps its null prototype in the copy the connector receives.
+    const updateArgs = record.args.find((a) => a.method === 'update')!.args as [unknown, unknown, { destinations: object }];
+    expect(Object.getPrototypeOf(updateArgs[2].destinations)).toBe(null);
+
+    // (c) What the category receives. Core-raised errors: the session's own objects, passed by identity, frozen with
+    // their detail. Everything else shares no object and no byte buffer with anything the connector holds or was given.
+    const thrownRaw = record.answers.filter((a) => a.threw).map((a) => a.value);
+    expect(errors.every((e) => e instanceof CoreBridgeError)).toBe(true);
+    const errs = errors as CoreBridgeError[];
+    expect(errs.map((e) => [e.code, e.detail.reason ?? null])).toEqual([
+      ['not_found', 'mailbox'], ['stale_id', null], ['not_found', 'mailbox'], ['internal', null], ['not_found', 'mailbox'],
+    ]);
+    const coreRaised = errs.filter((e) => thrownRaw.includes(e));
+    expect(coreRaised.map((e) => errs.indexOf(e))).toEqual([0, 1, 4]);
+    for (const e of coreRaised) {
+      expect(Object.isFrozen(e)).toBe(true);
+      expect(Object.isFrozen(e.detail)).toBe(true);
+      expect(() => { (e as { code: string }).code = 'internal'; }).toThrow(TypeError);
+    }
+    // The connector's own errors reach the category as new objects the core built.
+    for (const i of [2, 3]) {
+      expect(thrownRaw.includes(errs[i])).toBe(false);
+      expect(thrownRaw.some((r) => r instanceof CoreBridgeError && r.code === errs[i]!.code)).toBe(true);
+    }
+    const connectorSide = reach([...record.handles, ...record.instances, ...record.facades.map((f) => f.facade),
+      ...record.facadeResults.map((f) => f.value), ...record.args.flatMap((a) => a.args), ...record.answers.map((a) => a.value)]);
+    // The only functions two errors share are the realm's own `stack` accessor (both runtimes): the walk treats that
+    // getter and setter as intrinsic leaves, like the prototypes.
+    expect(ERROR_STACK_FUNCTIONS).toHaveLength(2);
+    const category = reach([...received, ...errs.filter((e) => !coreRaised.includes(e))]);
+    expect([...category.objects].filter((o) => connectorSide.objects.has(o))).toEqual([]);
+    expect([...category.buffers].filter((b) => connectorSide.buffers.has(b))).toEqual([]);
+    expect(category.buffers.size).toBeGreaterThan(0);   // the walk did reach the byte arrays (snippets, header blocks, bodies)
+    expect(category.foreign).toEqual([]);
+
+    // (d) After both calls ended, every retained reference refuses, and nothing reaches the server.
+    const commandsBefore = bed.world.commands().length;
+    const closed = async (what: string, p: () => unknown): Promise<void> => {
+      const e = await caught((async () => p())());
+      expect(e instanceof CoreBridgeError ? [e.code, e.detail.reason] : e, what).toEqual(['internal', 'session_closed']);
+    };
+    for (const [i, h] of record.handles.entries()) {
+      await closed(`call ${i} h.imap`, () => h.imap!('read', async () => 1));
+      await closed(`call ${i} h.cache.get`, () => h.cache.get('k'));
+      await closed(`call ${i} h.now`, () => h.now());
+      expect(h.signal.aborted, `call ${i} signal`).toBe(true);
+    }
+    for (const { call, facade } of record.facades) {
+      await closed(`call ${call} facade.folders`, () => (facade as { folders: () => Promise<unknown> }).folders());
+      await closed(`call ${call} facade.status`, () => (facade as { status: (m: string) => Promise<unknown> }).status('INBOX'));
+    }
+    for (const [i, c] of conns.entries()) await closed(`call ${i} checked listContainers`, () => c.listContainers());
+    for (const [i, inst] of record.instances.entries()) {
+      await closed(`call ${i} instance listContainers`, () => (inst as unknown as MailConnector).listContainers());
+      await closed(`call ${i} instance update`, () => (inst as unknown as MailConnector).update!([msg('INBOX', UV_INBOX, 1)], { flagged: true }));
+    }
+    for (const [i, ctx] of ctxs.entries()) await closed(`call ${i} ctx.quota`, () => ctx.quota('mail-updates', 1));
+    expect(bed.world.commands().length).toBe(commandsBefore);
+
+    // The walk has teeth: the same walk from a frozen object holding the dependencies finds them, the state (a class
+    // instance) and the password.
+    const planted = reach([Object.freeze({ leak: d })]);
+    expect(found(planted, core)).toEqual(expect.arrayContaining([0, 1, 3]));
+    expect(planted.foreign).toContain(d.state);
+    expect(planted.strings.some((s) => s.includes(TEST_PASSWORD))).toBe(true);
+
+    const visited = [...given, ...held].reduce((n, w) => n + w.objects.size, 0) + category.objects.size;
+    console.log(`REAL CONNECTOR WALK: visited ${visited} objects (handles and facades ${given.map((w) => w.objects.size).join('+')}, instance and arguments `
+      + `${held.map((w) => w.objects.size).join('+')}, category side ${category.objects.size}, connector side in all ${connectorSide.objects.size}); `
+      + `byte buffers ${category.buffers.size}; leaves ${[...new Set([...given, ...held, category].flatMap((w) => [...w.leaves]))].sort().join(',')}; `
+      + `declaration reachable from the handles: ${given.some((w) => w.objects.has(icloudMail))}; the call's budget counter reachable: `
+      + `${given.some((w, i) => w.objects.has(ctxs[i]!.budget.expansionIterations as unknown as object))}`);
+    expect(visited).toBeGreaterThan(100);
+  }, 60_000);
 });

@@ -369,6 +369,44 @@ describe('write routes declare their precondition', () => {
     }
   });
 
+  // The D4c-mail-1 compile rules (plan §2.12), stated structurally over every real declaration, written out here
+  // independently of routes.ts: no POST route; no allowed or forced query key that is a method override in alias form;
+  // the caller headers of each route within its endpoint's auth kind's allowlist (basic: the five DAV names; bearer,
+  // custom, none: none).
+  it('D4c-mail-1: no real route is a POST, allows or forces a method-override key, or lists a header outside its auth kind\'s allowlist', () => {
+    const OVERRIDES = ['method', 'httpmethod', 'xhttpmethod', 'xhttpmethodoverride', 'xmethodoverride'];
+    const ALLOW: Readonly<Record<string, readonly string[]>> = { basic: ['depth', 'content-type', 'if-match', 'if-none-match', 'prefer'], bearer: [], custom: [], none: [] };
+    let listed = 0;
+    for (const [id, d] of DECLS) {
+      for (const e of endpointsOf(d)) {
+        expect(Object.keys(ALLOW), `${id} ${e.name}`).toContain(e.auth);
+        for (const r of e.routes) {
+          const at = `${id} ${e.name} ${r.name}`;
+          expect(r.method, at).not.toBe('POST');
+          for (const k of [...(r.query?.allowed ?? []), ...Object.keys(r.query?.forced ?? {})]) {
+            expect(OVERRIDES, `${at} ${k}`).not.toContain(k.toLowerCase().replace(/[_-]/g, ''));
+          }
+          for (const h of r.headers ?? []) {
+            expect(ALLOW[e.auth], `${at} ${h}`).toContain(h);
+            listed++;
+          }
+          if (e.auth !== 'basic') expect(r.headers ?? [], at).toEqual([]);
+        }
+      }
+    }
+    expect(listed).toBeGreaterThanOrEqual(30);   // the DAV routes list depth, content-type and the preconditions
+    // And they compile, so the compiler agrees (every declaration compiling is pinned above, route by route).
+    for (const [id, d] of DECLS) expect(compileManifest(d, PUBLIC).ok, id).toBe(true);
+  });
+
+  it('D4c-mail-1: the bearer endpoints (Graph, Gmail) are read-only GET routes with no caller header', () => {
+    const bearer = DECLS.flatMap(([id, d]) => endpointsOf(d).filter((e) => e.auth === 'bearer').map((e) => ({ id, e })));
+    expect(bearer.map((x) => x.id).sort()).toEqual(['gmail-mail', 'graph-mail']);
+    for (const { id, e } of bearer) {
+      for (const r of e.routes) expect([r.method, r.class, r.headers ?? []], `${id} ${r.name}`).toEqual(['GET', 'read', []]);
+    }
+  });
+
   it('no connector id is a reserved id (the first segment of a legacy cache key)', () => {
     for (const [id] of DECLS) expect(['dav', 'mail'], id).not.toContain(id);
   });

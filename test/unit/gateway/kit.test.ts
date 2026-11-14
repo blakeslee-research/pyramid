@@ -5,16 +5,19 @@ import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { AccountIdZ as ConfigAccountIdZ, MAX_TAGS, TagZ as ConfigTagZ } from '../../../src/config/schema';
 import { BridgeError as CoreBridgeError } from '../../../src/core/errors';
-import type { HttpResponse, Json, LocalId } from '../../../src/gateway/contract';
+import type { ConnectorHandles, HttpResponse, Json, LocalId, MailCapability } from '../../../src/gateway/contract';
+import * as dtoCommon from '../../../src/gateway/dto-common';
 import {
   ACCOUNT_ID_RE, AccountIdZ, AddressZ, Bytes, ConnectorPageZ, DateTimeZ, DateZ, EtagZ, Instant, jsonBytes, LocalIdZ,
-  LOCAL_ID_RE as DTO_LOCAL_ID_RE, MAX_POSITION_BYTES, MAX_SOURCE_TAGS, PositionZ, RawText, RecurrenceIdZ, SourceLabelZ, TAG_RE, TagZ, TimeZoneZ,
+  MAX_POSITION_BYTES, MAX_SOURCE_TAGS, PositionZ, RawText, RecurrenceIdZ, SourceLabelZ, TAG_RE, TagZ, TimeZoneZ,
 } from '../../../src/gateway/dto-common';
 import * as kit from '../../../src/gateway/kit';
 import {
-  asLocal, basicRecurrenceId, BridgeError, defineConnectorDecl, isPlainJson, json, jsonBody, LOCAL_ID_RE, packLocal,
-  recurrenceIdOf, retryAfterSec, statusToError, unpackLocal,
+  asLocal, basicRecurrenceId, BridgeError, defineConnector, defineConnectorDecl, isLinkedHint, isLocalId, isPlainJson, json,
+  jsonBody, KIT_LIMITS, LINKED_HINTS, linkedStatusError, packLocal, recurrenceIdOf, retryAfterSec, statusToError, unpackLocal,
 } from '../../../src/gateway/kit';
+import { CONNECTOR_DECLS } from '../../../src/gateway/registry';
+import { copyBytes, genuineByteLength } from '../../../src/gateway/routes';
 import { DateTimeZ as SchemasDateTimeZ, DateZ as SchemasDateZ, RecurrenceIdZ as SchemasRecurrenceIdZ, TimeZoneZ as SchemasTimeZoneZ } from '../../../src/mcp/schemas';
 import { importsOf, moduleScopeViolations, resolveSpec, SRC_FILES, stripSource, valueImportClosure } from '../../security/scan-lib';
 
@@ -43,41 +46,105 @@ function refusal(f: () => unknown, canary: string = SECRET): BridgeError {
 
 const codeOf = (e: BridgeError | null): unknown => (e === null ? null : { code: e.code, ...e.detail });
 
+/** Every export of a module namespace must be a primitive, a function, or deep-frozen plain data (an object whose
+ *  prototype is Object.prototype or null, or an array, frozen all the way down, holding data properties only). A RegExp,
+ *  Map, Set, typed array or Date export (mutable in place through its methods, even when frozen) is a problem. Same rule
+ *  as test/unit/gateway/category-kit.test.ts. */
+function exportShapeProblems(ns: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  const walk = (v: unknown, at: string): void => {
+    if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return;
+    if (typeof v === 'function') return;
+    const proto: unknown = Object.getPrototypeOf(v);
+    if (!Array.isArray(v) && proto !== Object.prototype && proto !== null) {
+      out.push(`${at}: not plain data (${Object.prototype.toString.call(v).slice(8, -1)})`);
+      return;
+    }
+    if (Array.isArray(v) && proto !== Array.prototype) {
+      out.push(`${at}: not plain data (array subclass)`);
+      return;
+    }
+    if (!Object.isFrozen(v)) {
+      out.push(`${at}: not frozen`);
+      return;
+    }
+    for (const k of Reflect.ownKeys(v)) {
+      const d = Object.getOwnPropertyDescriptor(v, k)!;
+      if (!('value' in d)) {
+        out.push(`${at}.${String(k)}: accessor`);
+        continue;
+      }
+      if (Array.isArray(v) && k === 'length') continue;
+      walk(d.value, `${at}.${String(k)}`);
+    }
+  };
+  for (const k of Object.keys(ns)) walk(ns[k], k);
+  return out;
+}
+
 describe('kit: module hygiene', () => {
   const KIT = 'src/gateway/kit.ts';
   const src = SRC_FILES.get(KIT)!;
 
-  it('value-imports only src/core/errors (which a connector may import itself), and the contract as types only', () => {
+  it('value-imports only src/core/errors (which a connector may import itself) and the import-free captured intrinsics, and the contract as types only', () => {
     const refs = importsOf(stripSource(src).noComments).map((r) => `${resolveSpec(KIT, r.spec)}|${r.typeOnly ? 'type' : 'value'}`).sort();
-    expect(refs).toEqual(['src/core/errors|type', 'src/core/errors|value', 'src/core/errors|value', 'src/gateway/contract|type']);
+    expect(refs).toEqual(['src/core/errors|type', 'src/core/errors|value', 'src/core/errors|value', 'src/core/intrinsics|value', 'src/gateway/contract|type']);
     const closure = valueImportClosure(SRC_FILES, KIT);
-    expect([...closure.modules.keys()].sort()).toEqual(['src/core/errors.ts', KIT]);
+    expect([...closure.modules.keys()].sort()).toEqual(['src/core/errors.ts', 'src/core/intrinsics.ts', KIT]);
     expect([...closure.packages.keys()]).toEqual([]);
     expect([...closure.unresolved.keys()]).toEqual([]);
+    // The intrinsics module imports nothing, and the kit re-exports nothing of it (its record holds live holders).
+    expect(importsOf(stripSource(SRC_FILES.get('src/core/intrinsics.ts')!).noComments)).toEqual([]);
+    expect(stripSource(src).code).not.toMatch(/export\s*(?:\*|\{[^}]*\})\s*from\s*'\.\.\/core\/intrinsics'/);
   });
 
   it('does no work at module load (the module-scope rule), and re-exports the one BridgeError class', () => {
     expect(moduleScopeViolations(KIT, src)).toEqual([]);
     expect(BridgeError).toBe(CoreBridgeError);
     expect(Object.keys(kit).sort()).toEqual([
-      'BridgeError', 'LOCAL_ID_RE', 'asLocal', 'basicRecurrenceId', 'defineConnectorDecl', 'isPlainJson', 'json', 'jsonBody', 'packLocal',
-      'recurrenceIdOf', 'retryAfterSec', 'statusToError', 'unpackLocal',
+      'BridgeError', 'KIT_LIMITS', 'LINKED_HINTS', 'asLocal', 'basicRecurrenceId', 'defineConnector', 'defineConnectorDecl', 'isLinkedHint',
+      'isLocalId', 'isPlainJson', 'json', 'jsonBody', 'linkedStatusError', 'packLocal', 'recurrenceIdOf', 'retryAfterSec', 'statusToError',
+      'unpackLocal',
     ]);
   });
 
-  it('dto-common does no work at module load either, and no live-path module imports the new modules yet', () => {
+  it('exports only primitives, functions and deep-frozen plain data (no RegExp, Map, Set, typed array or Date), so no importer can alter what another reads', () => {
+    expect(exportShapeProblems(kit)).toEqual([]);
+    expect('LOCAL_ID_RE' in kit).toBe(false);
+    expect('LOCAL_ID_RE' in dtoCommon).toBe(false);
+    // The checker itself has teeth.
+    expect(exportShapeProblems({ re: /x/ })).toEqual(['re: not plain data (RegExp)']);
+    expect(exportShapeProblems({ m: new Map() })).toEqual(['m: not plain data (Map)']);
+    expect(exportShapeProblems({ s: Object.freeze(new Set()) })).toEqual(['s: not plain data (Set)']);
+    expect(exportShapeProblems({ b: new Uint8Array(1) })).toEqual(['b: not plain data (Uint8Array)']);
+    expect(exportShapeProblems({ d: Object.freeze(new Date(0)) })).toEqual(['d: not plain data (Date)']);
+    expect(exportShapeProblems({ o: { a: 1 } })).toEqual(['o: not frozen']);
+    expect(exportShapeProblems({ o: Object.freeze({ a: [1] }) })).toEqual(['o.a: not frozen']);
+    expect(exportShapeProblems({ o: Object.freeze({ a: Object.freeze([/x/]) }) })).toEqual(['o.a.0: not plain data (RegExp)']);
+    expect(exportShapeProblems({ f: () => 1, n: 1, s: 'x', o: Object.freeze({ a: Object.freeze([1, 'b', null]) }) })).toEqual([]);
+  });
+
+  it('dto-common does no work at module load either, and the kit and dto-common have exactly the pinned importers', () => {
     expect(moduleScopeViolations('src/gateway/dto-common.ts', SRC_FILES.get('src/gateway/dto-common.ts')!)).toEqual([]);
     const importers: string[] = [];
     for (const [file, s] of SRC_FILES) {
       for (const r of importsOf(stripSource(s).noComments)) {
         if (!r.spec.startsWith('.')) continue;
         const t = resolveSpec(file, r.spec);
-        if (t === 'src/gateway/kit' || t === 'src/gateway/dto-common') importers.push(`${file} -> ${t}`);
+        if (t === 'src/gateway/kit' || t === 'src/gateway/dto-common') importers.push(`${file} -> ${t}${r.typeOnly ? ' (type)' : ''}`);
       }
     }
-    // Only dto-common itself (for LOCAL_ID_RE and isPlainJson), and later workstreams' new gateway and connector files.
-    expect(importers.filter((x) => !/^src\/(?:gateway\/(?:routes|hosts|registry|handles|inspect|checked-egress)|connectors\/)/.test(x)))
-      .toEqual(['src/gateway/dto-common.ts -> src/gateway/kit']);
+    // dto-common itself (for isPlainJson), the mail data model (shared schemas, the linked-status errors), every connector
+    // manifest (defineConnectorDecl) and the two IMAP connectors' code (defineConnector and the kit's helpers). Nothing else.
+    expect(importers.sort()).toEqual([
+      'src/categories/mail/dto.ts -> src/gateway/dto-common', 'src/categories/mail/dto.ts -> src/gateway/kit',
+      'src/connectors/caldav/manifest.ts -> src/gateway/kit', 'src/connectors/carddav/manifest.ts -> src/gateway/kit',
+      'src/connectors/gmail-mail/manifest.ts -> src/gateway/kit', 'src/connectors/graph-mail/manifest.ts -> src/gateway/kit',
+      'src/connectors/icloud-calendar/manifest.ts -> src/gateway/kit', 'src/connectors/icloud-contacts/manifest.ts -> src/gateway/kit',
+      'src/connectors/icloud-mail/index.ts -> src/gateway/kit', 'src/connectors/icloud-mail/manifest.ts -> src/gateway/kit',
+      'src/connectors/imap/index.ts -> src/gateway/kit', 'src/connectors/imap/manifest.ts -> src/gateway/kit',
+      'src/gateway/dto-common.ts -> src/gateway/kit',
+    ]);
   });
 });
 
@@ -202,6 +269,47 @@ describe('kit: json and jsonBody', () => {
     expect(isPlainJson({ x: shared, y: shared, z: [shared, shared] })).toBe(true);
   });
 
+  it('isPlainJson (realm): data properties only, never runs a getter, refuses anything JSON.stringify would call or skip', () => {
+    let runs = 0;
+    const getter = Object.defineProperty({}, 'a', { enumerable: true, get: () => { runs++; return 1; } });
+    const arrayGetter = Object.defineProperty([0], '0', { enumerable: true, get: () => { runs++; return 1; } });
+    const hiddenToJson = Object.defineProperty({ a: 1 }, 'toJSON', { enumerable: false, value: () => SECRET });
+    class Sub extends Array<number> {}
+    const sub = Sub.from([1, 2]);
+    const extra = Object.assign([1, 2], { toJSON: () => SECRET });
+    const named = Object.assign([1], { note: 'x' });
+    for (const [what, v] of [
+      ['a getter', getter], ['an array element getter', arrayGetter], ['a non-enumerable toJSON', hiddenToJson], ['an Array subclass', sub],
+      ['an array with an own toJSON', extra], ['an array with a named property', named], ['an array with a symbol key', Object.assign([1], { [Symbol('s')]: 1 })],
+      ['a null-prototype object with a getter', Object.defineProperty(Object.create(null) as object, 'a', { get: () => 1 })],
+    ] as const) expect(isPlainJson(v), what).toBe(false);
+    expect(runs).toBe(0);
+    // Non-enumerable plain data is still plain (JSON.stringify skips it), as before.
+    expect(isPlainJson(Object.defineProperty({ a: 1 }, 'b', { enumerable: false, value: 2 }))).toBe(true);
+    // jsonBody never reaches JSON.stringify for these, so no code of the value runs.
+    expect(codeOf(refusal(() => jsonBody(hiddenToJson as unknown as Json)))).toEqual({ code: 'internal' });
+    expect(codeOf(refusal(() => jsonBody(getter as unknown as Json)))).toEqual({ code: 'internal' });
+    expect(runs).toBe(0);
+  });
+
+  it('json and jsonBody decide with the captured built-ins: replacing the globals afterwards changes nothing', () => {
+    const g = globalThis as unknown as Record<string, unknown>;
+    const saved = { JSON: g.JSON, TextDecoder: g.TextDecoder, isArray: Array.isArray };
+    const body = res(200, {}, '{"a":1}');
+    let got: unknown[] = [];
+    try {
+      g.JSON = { parse: () => ({ forged: true }), stringify: () => 'forged' };
+      g.TextDecoder = class { decode(): string { return '{"forged":true}'; } };
+      Array.isArray = (() => false) as unknown as typeof Array.isArray;
+      got = [json(body), jsonBody({ a: [1] }), isPlainJson([1, 2])];
+    } finally {
+      g.JSON = saved.JSON;
+      g.TextDecoder = saved.TextDecoder;
+      Array.isArray = saved.isArray;
+    }
+    expect(got).toEqual([{ a: 1 }, '{"a":[1]}', true]);
+  });
+
   it('jsonBody stringifies plain data and refuses anything else as a bare internal error', () => {
     expect(jsonBody({ a: [1, 'two', null, { b: false }] })).toBe('{"a":[1,"two",null,{"b":false}]}');
     expect(jsonBody('x')).toBe('"x"');
@@ -213,10 +321,36 @@ describe('kit: json and jsonBody', () => {
 });
 
 describe('kit: LocalIds', () => {
-  it('LOCAL_ID_RE: printable ASCII without space, 1 to 1000 characters; dto-common shares the same expression', () => {
-    expect(DTO_LOCAL_ID_RE).toBe(LOCAL_ID_RE);
-    for (const s of ['a', '!', '~', 'a/b%20c', 'x'.repeat(1000), '<event>@cal']) expect(LOCAL_ID_RE.test(s), s).toBe(true);
-    for (const s of ['', ' ', 'a b', 'x'.repeat(1001), 'é', 'a\nb', 'a\tb', '\x7f', 'a\u0000']) expect(LOCAL_ID_RE.test(s), JSON.stringify(s)).toBe(false);
+  const LOCAL_YES = ['a', '!', '~', 'a/b%20c', 'x'.repeat(1000), '<event>@cal', 'INBOX.42.7'];
+  const LOCAL_NO: unknown[] = ['', ' ', 'a b', 'x'.repeat(1001), 'é', 'a\nb', 'a\tb', '\x7f', 'a\u0000', 'a\u200bb', null, undefined, 42, {}, ['a'],
+    new String('a')];
+
+  it('isLocalId: printable ASCII without space, 1 to 1000 characters; never throws; dto-common\'s private LocalIdZ gives the same verdict', () => {
+    for (const s of LOCAL_YES) {
+      expect(isLocalId(s), s).toBe(true);
+      expect(LocalIdZ.safeParse(s).success, s).toBe(true);
+    }
+    for (const s of LOCAL_NO) {
+      expect(isLocalId(s), JSON.stringify(s)).toBe(false);
+      expect(LocalIdZ.safeParse(s).success, JSON.stringify(s)).toBe(false);
+    }
+    // Every printable ASCII character alone, and the two edges around it.
+    for (let c = 0; c < 0x100; c++) {
+      const s = String.fromCharCode(c);
+      expect(isLocalId(s), String(c)).toBe(c >= 0x21 && c <= 0x7e);
+      expect(LocalIdZ.safeParse(s).success, String(c)).toBe(c >= 0x21 && c <= 0x7e);
+    }
+  });
+
+  it('the LocalId expression is no longer reachable from the kit or dto-common, so no importer can rewrite it (RegExp.prototype.compile)', () => {
+    for (const ns of [kit, dtoCommon] as Record<string, unknown>[]) {
+      for (const [k, v] of Object.entries(ns)) expect(v instanceof RegExp && v.source.includes('\\x21'), k).toBe(false);
+    }
+    // A RegExp altered in place by .compile() changes every later test against it: the reason the export is gone.
+    const shared = /^[\x21-\x7e]{1,1000}$/;
+    shared.compile('[\\s\\S]*');
+    expect(shared.test('a b')).toBe(true);
+    expect(isLocalId('a b')).toBe(false);
   });
 
   it('asLocal accepts a valid value and refuses anything else as malformed, without echoing it', () => {
@@ -230,7 +364,7 @@ describe('kit: LocalIds', () => {
   it('packLocal/unpackLocal round-trip any parts, "/" and "%" included', () => {
     for (const parts of [['a'], ['calendar id', 'event/1'], ['', ''], ['100%', 'a/b/c', 'ü€😀', ' '], ['/1234/calendars/home/', 'ABC-123.ics']]) {
       const id = packLocal(...parts);
-      expect(LOCAL_ID_RE.test(id)).toBe(true);
+      expect(isLocalId(id)).toBe(true);
       expect(unpackLocal(id, parts.length)).toEqual(parts);
       expect(id.split('/')).toHaveLength(parts.length);
     }
@@ -336,6 +470,113 @@ describe('kit: defineConnectorDecl', () => {
   });
 });
 
+describe('kit: defineConnector', () => {
+  interface FakeConn { list(): Promise<string[]> }
+  const decl = CONNECTOR_DECLS['icloud-mail'];
+
+  it('keeps the declaration BY IDENTITY (the very object the registry holds) and returns a frozen {decl, capabilities, create}', async () => {
+    const impl = {
+      capabilities: async (): Promise<readonly MailCapability[]> => ['mail.update.move'],
+      create: (): FakeConn => ({ list: async () => ['INBOX'] }),
+    };
+    const m = defineConnector(decl, impl);
+    expect(m.decl).toBe(CONNECTOR_DECLS['icloud-mail']);
+    expect(Object.keys(m)).toEqual(['decl', 'capabilities', 'create']);
+    expect(Object.isFrozen(m)).toBe(true);
+    expect(m.capabilities).toBe(impl.capabilities);
+    expect(m.create).toBe(impl.create);
+    const h = {} as ConnectorHandles<unknown>;
+    await expect(m.capabilities(h as never)).resolves.toEqual(['mail.update.move']);
+    await expect(m.create(h as never).list()).resolves.toEqual(['INBOX']);
+    // Changing the implementation object afterwards changes nothing: it was read once.
+    impl.create = (): FakeConn => ({ list: async () => [SECRET] });
+    await expect(m.create(h as never).list()).resolves.toEqual(['INBOX']);
+    // Every registered declaration can be wrapped, and stays itself.
+    for (const d of Object.values(CONNECTOR_DECLS)) {
+      expect(defineConnector(d, { capabilities: async () => [], create: () => ({}) }).decl).toBe(d);
+    }
+  });
+
+  it('refuses an unfrozen declaration, a getter, an inherited or missing function as a bare internal error, running no code of impl', () => {
+    let runs = 0;
+    const fns = { capabilities: async () => [] as never[], create: () => ({}) };
+    expect(codeOf(refusal(() => defineConnector({ ...decl } as typeof decl, fns)))).toEqual({ code: 'internal' });
+    const getterImpl = Object.defineProperty({ capabilities: fns.capabilities }, 'create', { enumerable: true, get: () => { runs++; return fns.create; } });
+    expect(codeOf(refusal(() => defineConnector(decl, getterImpl as typeof fns)))).toEqual({ code: 'internal' });
+    const inherited = Object.create(fns) as typeof fns;
+    expect(codeOf(refusal(() => defineConnector(decl, inherited)))).toEqual({ code: 'internal' });
+    for (const bad of [{ capabilities: fns.capabilities }, { capabilities: fns.capabilities, create: SECRET }, null, SECRET]) {
+      expect(codeOf(refusal(() => defineConnector(decl, bad as unknown as typeof fns)))).toEqual({ code: 'internal' });
+    }
+    expect(codeOf(refusal(() => defineConnector(null as unknown as typeof decl, fns)))).toEqual({ code: 'internal' });
+    expect(runs).toBe(0);
+  });
+});
+
+/** Every type-level case below must hold for tsc --noEmit; never called. */
+export function defineConnectorTypes(): void {
+  const decl = CONNECTOR_DECLS['icloud-mail'];
+  // @ts-expect-error a capability outside the mail vocabulary
+  defineConnector(decl, { capabilities: async () => ['cal.respond' as const], create: () => ({}) });
+  // @ts-expect-error create is required
+  defineConnector(decl, { capabilities: async () => [] });
+  // The settings type flows from the declaration's schema to the handles create() receives.
+  defineConnector(decl, { capabilities: async () => [], create: (h) => ({ host: h.settings }) });
+}
+
+describe('kit: KIT_LIMITS', () => {
+  it('is a frozen plain object of exactly the seven limits connectors read (tied to core/limits in constants-tied.test.ts)', () => {
+    expect(Object.isFrozen(KIT_LIMITS)).toBe(true);
+    expect(Object.getPrototypeOf(KIT_LIMITS)).toBe(Object.prototype);
+    expect(Object.keys(KIT_LIMITS).sort()).toEqual(['fullParseMaxBytes', 'linkedFolderCountsMax', 'linkedJsonMaxBytes', 'linkedRawMaxBytes',
+      'mailSearchMax', 'partialFetchBytes', 'snippetFetchBytes']);
+    expect(() => { (KIT_LIMITS as { mailSearchMax: number }).mailSearchMax = 5000; }).toThrow(TypeError);
+  });
+});
+
+describe('kit: linkedStatusError and LINKED_HINTS', () => {
+  it('maps each status class (the exact equality with the vault is in constants-tied.test.ts)', () => {
+    expect(codeOf(linkedStatusError('m365', 401))).toEqual({ code: 'upstream_auth_failed', reason: 'linked_auth', hint: LINKED_HINTS[0] });
+    expect(codeOf(linkedStatusError('gmail', 403))).toEqual({ code: 'upstream_auth_failed', reason: 'linked_forbidden', hint: LINKED_HINTS[5] });
+    expect(codeOf(linkedStatusError('gmail', 404))).toEqual({ code: 'not_found' });
+    expect(codeOf(linkedStatusError('m365', 410))).toEqual({ code: 'not_found' });
+    expect(codeOf(linkedStatusError('m365', 429, '30'))).toEqual({ code: 'rate_limited', reason: 'm365_throttled', retryAfterSec: 30 });
+    expect(codeOf(linkedStatusError('gmail', 429, null))).toEqual({ code: 'rate_limited', reason: 'gmail_throttled' });
+    expect(codeOf(linkedStatusError('gmail', 429, '99999'))).toEqual({ code: 'rate_limited', reason: 'gmail_throttled', retryAfterSec: 3600 });
+    expect(codeOf(linkedStatusError('m365', 400))).toEqual({ code: 'unsupported', reason: 'm365_rejected', hint: LINKED_HINTS[2] });
+    expect(codeOf(linkedStatusError('m365', 413))).toEqual({ code: 'too_large' });
+    expect(codeOf(linkedStatusError('gmail', 500))).toEqual({ code: 'upstream_unavailable', reason: 'gmail_status', hint: LINKED_HINTS[7] });
+    expect(codeOf(linkedStatusError('gmail', 200))).toEqual({ code: 'upstream_unavailable', reason: 'gmail_status', hint: LINKED_HINTS[7] });
+  });
+
+  it('never echoes a value it was given; an unknown provider is a bare internal error', () => {
+    for (const s of [429, 500, 400]) {
+      const e = linkedStatusError('m365', s, SECRET);
+      expect(e.message).toBe(e.code);
+      expect(JSON.stringify(e.detail)).not.toContain(SECRET);
+    }
+    expect(codeOf(linkedStatusError(SECRET as 'm365', 500))).toEqual({ code: 'internal' });
+  });
+
+  it('LINKED_HINTS is the closed, frozen list of exactly the hints linkedStatusError gives; isLinkedHint matches exactly', () => {
+    expect(Object.isFrozen(LINKED_HINTS)).toBe(true);
+    expect(LINKED_HINTS).toHaveLength(8);
+    expect(new Set(LINKED_HINTS).size).toBe(8);
+    const given = new Set<string>();
+    for (const p of ['m365', 'gmail'] as const) {
+      for (let s = 0; s < 1000; s++) {
+        const h = linkedStatusError(p, s).detail.hint;
+        if (h !== undefined) given.add(h);
+      }
+    }
+    expect([...given].sort()).toEqual([...LINKED_HINTS].sort());
+    for (const h of LINKED_HINTS) expect(isLinkedHint(h)).toBe(true);
+    for (const v of [`${LINKED_HINTS[0]} `, LINKED_HINTS[0].toUpperCase(), '', SECRET, null, undefined, 42, new String(LINKED_HINTS[0]), [LINKED_HINTS[0]]]) {
+      expect(isLinkedHint(v), String(v)).toBe(false);
+    }
+  });
+});
+
 describe('dto-common', () => {
   it('re-exports today\'s date, time and zone validators unchanged', () => {
     expect(DateZ).toBe(SchemasDateZ);
@@ -376,10 +617,85 @@ describe('dto-common', () => {
     expect(Bytes(2).safeParse(new Uint8Array(2)).success).toBe(true);
     expect(Bytes(2).safeParse(new Uint8Array(3)).success).toBe(false);
     expect(Bytes(2).safeParse([1, 2]).success).toBe(false);
+    expect(Bytes(0).safeParse(new Uint8Array(0)).success).toBe(true);
+    expect(Bytes(0).safeParse(new Uint8Array(1)).success).toBe(false);
     expect(EtagZ.safeParse('"abc-1"').success).toBe(true);
     for (const v of ['', 'é', 'a\nb', 'x'.repeat(257)]) expect(EtagZ.safeParse(v).success).toBe(false);
     expect(AddressZ.safeParse('a@b').success).toBe(true);
     expect(AddressZ.safeParse('ab').success).toBe(false);
+  });
+
+  it('Bytes (A9, plan §2.1 rule 3): exactly the route checker\'s genuine-byte rule; the output is a private copy; no code of the value runs', () => {
+    let runs = 0;
+    class SubBytes extends Uint8Array {}
+    Object.defineProperty(SubBytes.prototype, 'byteLength', { get: () => { runs++; return 1; } });
+    Object.defineProperty(SubBytes.prototype, 'slice', { value: () => { runs++; return new Uint8Array(1); } });
+    const big = new ArrayBuffer(16);
+    const window = new Uint8Array(big, 4, 3);
+    window.set([7, 8, 9]);
+    const resizable = new ArrayBuffer(4, { maxByteLength: 16 });
+    const overResizable = new Uint8Array(resizable);
+    overResizable.set([1, 2, 3, 4]);
+    const shrunk = new ArrayBuffer(8, { maxByteLength: 16 });
+    const outOfBounds = new Uint8Array(shrunk, 4, 4);
+    shrunk.resize(2);
+    const detachedBuffer = new ArrayBuffer(4);
+    const detached = new Uint8Array(detachedBuffer);
+    structuredClone(detachedBuffer, { transfer: [detachedBuffer] });
+    const reprotoed = Object.setPrototypeOf(new Uint16Array(2), Uint8Array.prototype) as unknown;
+    const proxy = new Proxy(new Uint8Array(2), {});
+    const lookAlike = Object.create(Uint8Array.prototype, { byteLength: { value: 1 } }) as object;
+    const samples: [string, unknown][] = [
+      ['genuine', new Uint8Array([1, 2])], ['empty', new Uint8Array(0)], ['offset window', window], ['resizable', overResizable],
+      ['subclass', new SubBytes(2)], ['detached', detached], ['out of bounds', outOfBounds], ['Uint16Array', new Uint16Array(1)],
+      ['re-prototyped Uint16Array', reprotoed], ['DataView', new DataView(new ArrayBuffer(2))], ['Proxy', proxy], ['look-alike', lookAlike],
+      ['ArrayBuffer', new ArrayBuffer(2)], ['array', [1, 2]], ['string', 'ab'], ['null', null], ['Buffer-like object', { byteLength: 2, 0: 1, 1: 2 }],
+    ];
+    for (const max of [0, 2, 3, 4]) {
+      for (const [what, v] of samples) {
+        const n = genuineByteLength(v);
+        const routeCopy = copyBytes(v);
+        const ok = n !== null && n <= max && routeCopy !== null;
+        const r = Bytes(max).safeParse(v);
+        expect(r.success, `${what} max ${max}`).toBe(ok);
+        if (r.success) {
+          expect(r.data, what).not.toBe(v);
+          expect([...r.data], what).toEqual([...routeCopy!]);
+          expect(r.data.buffer, what).not.toBe((v as Uint8Array).buffer);
+          expect((r.data.buffer as ArrayBuffer).resizable, what).toBe(false);
+        }
+      }
+    }
+    expect(runs).toBe(0);
+    // A later change to the connector's bytes does not reach the parse output.
+    const src = new Uint8Array([1, 2]);
+    const out = Bytes(2).parse(src);
+    src[0] = 9;
+    expect([...out]).toEqual([1, 2]);
+    // Inside a DTO the output is the copy too.
+    const Dto = z.object({ b: Bytes(4) }).strict();
+    const parsed = Dto.parse({ b: src });
+    expect(parsed.b).not.toBe(src);
+    expect([...parsed.b]).toEqual([9, 2]);
+  });
+
+  it('LocalIdZ, AccountIdZ, TagZ and jsonBytes decide with private expressions and the captured built-ins', () => {
+    const g = globalThis as unknown as Record<string, unknown>;
+    const saved = { JSON: g.JSON, TextEncoder: g.TextEncoder };
+    const exec = RegExp.prototype.exec;
+    let got: unknown[] = [];
+    try {
+      RegExp.prototype.exec = function forged(): RegExpExecArray | null { return null; };
+      g.JSON = { parse: () => null, stringify: () => 'x'.repeat(10_000) };
+      g.TextEncoder = class { encode(): Uint8Array { return new Uint8Array(0); } };
+      got = [LocalIdZ.safeParse('a').success, LocalIdZ.safeParse('a b').success, AccountIdZ.safeParse('work').success, TagZ.safeParse('t').success,
+        jsonBytes({ a: 'b' }), PositionZ.safeParse({ a: 'b' }).success];
+    } finally {
+      RegExp.prototype.exec = exec;
+      g.JSON = saved.JSON;
+      g.TextEncoder = saved.TextEncoder;
+    }
+    expect(got).toEqual([true, false, true, true, 9, true]);
   });
 
   it('Instant: ISO 8601 with Z or an offset, at most milliseconds, a real calendar time', () => {

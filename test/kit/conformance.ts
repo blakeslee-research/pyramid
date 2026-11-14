@@ -1,0 +1,379 @@
+// Test kit (GATEWAY-CONTRACTS C§15): the conformance runner. Test code.
+//
+// A connector author's test file is one call:
+//
+//   import { describe } from 'vitest';
+//   import { runConformance } from '../../kit/conformance';
+//   import { icloudMail } from '../../../src/connectors/icloud-mail';
+//   runConformance(icloudMail, { notApplicable: { 'mail.update.stable-ids': 'IMAP UIDs change on a move' } });
+//
+// For the manifest's category it takes the category's suite from the kit's table (test/kit/suites.ts: the category module
+// carries no suite, so no case reaches the Worker's bundle) and registers one vitest test per case, plus the kit's own
+// cases. Every case runs over a target whose `handles()` builds REAL handles (test/kit/fake-handles.ts: the real handles
+// factory, the real compiled and bound route checker, the real session scope, IMAP session and client) over a FRESH world
+// built from the suite's fixtures.
+//
+// THE CONNECTOR UNDER TEST IS THE ONE PRODUCTION CALLS. `connector(h)` creates the manifest's connector over `h` and
+// builds the CHECKED connector over it with the very factory the call context uses (src/gateway/call-context.ts
+// checkedMailConnector, exported for this): the category's method table (CATEGORIES[category].connectorMethods), the
+// declaration, the handles' call kind, the declaration's base capabilities, the handles' logger and correlation id, the
+// session scope's coreError and the write gate the scope consults. So a case calls exactly what a category operation
+// holds: every argument is a frozen copy, a result is the category schema's parse output, an error is sanitized against
+// the closed connector vocabulary and the declaration's entitlements, a method outside the table is unreachable, and a
+// read-declared method is refused a write session. Between the checked connector and the connector sits only an
+// observer (not a second wrapper: it passes every call and its outcome through unchanged), which keeps what the
+// connector itself answered for the generic checks below and for the cases that must see it (the world's
+// `connectorAnswers()`; see src/categories/mail/conformance.ts). What runMailCall does around the checked connector and
+// the kit does NOT reproduce: it sanitizes an error thrown by the manifest's `create` (here it is recorded and rethrown
+// as thrown; no case expects `create` to throw) and validates `capabilities()` for liveCapabilities (no case calls it);
+// neither is part of the exported factory.
+//
+// After every case, whatever it asserted itself, the runner checks what every connector must do in every category:
+//  - every checked connector and handles instance the case built is ended (as the core ends a call), and no handle is
+//    used afterwards;
+//  - every result a connector method returned is plain data that the category's schema for that method accepts (the
+//    method table of the category module: `connectorMethods[m].output`), checked on the connector's own answer;
+//  - no log line, no console line and no error the connector threw (as it threw it, before the sanitizer) carries a
+//    canary string the world planted (or the test password).
+// A case whose `needs` capability the manifest lacks is skipped only when `notApplicable` names it with a reason; a
+// `notApplicable` entry for a case that is not capability-gated, or whose capability is present, fails.
+import { describe, it } from 'vitest';
+import type { MailWorldSeed } from '../../src/categories/mail/conformance';
+import { checkedMailConnector, type CheckedMailConnector } from '../../src/gateway/call-context';
+import type {
+  AnyConnectorManifest, ConformanceCase, ConformanceHandleOptions, ConformanceSuite, ConformanceTarget, ConnectorHandles,
+  DtoSchema, Json, MailCapability, RecordedCall,
+} from '../../src/gateway/contract';
+import { CATEGORIES } from '../../src/gateway/registry';
+import { BridgeError } from '../../src/core/errors';
+import { TEST_PASSWORD } from '../fakes/test-deps';
+import { fakeHandles, type FakeHandles, type MailCallWorld } from './fake-handles';
+import { ScriptedImapServer } from './scripted-imap-server';
+import { createWriteGate } from '../../src/gateway/session-scope';
+import { CONFORMANCE_SUITES, type SuiteCategory } from './suites';
+
+/** What a connector author supplies besides the manifest (C§15 WireScript). IMAP needs nothing: the scripted IMAP
+ *  server speaks IMAP over the suite's world. The HTTP worlds (FakeHttp) arrive with the linked-mail connectors. */
+export interface WireScript {
+  /** Another IMAP world over the suite's fixtures (default: scriptedImapServer(fixtures)). */
+  readonly imap?: (fixtures: MailWorldSeed) => ScriptedImapServer;
+}
+
+export interface ConformanceOptions {
+  /** The binding's settings (default {}): parsed by the declaration's schema and bound to the checker. */
+  readonly settings?: Json;
+  readonly wire?: WireScript;
+  /** Case name → why it does not apply (only for a case whose `needs` capability the manifest lacks). */
+  readonly notApplicable?: Readonly<Record<string, string>>;
+  /** Another suite than the one the kit's table joins to the manifest's category (the kit's own tests use this). */
+  readonly suite?: ConformanceSuite<unknown>;
+}
+
+/** The checked-connector factory of each category: the one its call context uses (calendar and contacts join with their
+ *  categories; until then a manifest of theirs has no suite either). */
+const CHECKED: { readonly [C in SuiteCategory]: typeof checkedMailConnector } = { mail: checkedMailConnector };
+
+function categoryOf(m: AnyConnectorManifest): SuiteCategory {
+  const c = m.decl.category;
+  if (!Object.prototype.hasOwnProperty.call(CONFORMANCE_SUITES, c) || !Object.prototype.hasOwnProperty.call(CATEGORIES, c)) {
+    throw new Error(`conformance: no category module or suite for ${c}`);
+  }
+  return c as SuiteCategory;
+}
+
+/** The suite the runner uses for `m`. */
+export function suiteFor(m: AnyConnectorManifest, o: ConformanceOptions = {}): ConformanceSuite<unknown> {
+  return o.suite ?? (CONFORMANCE_SUITES[categoryOf(m)] as unknown as ConformanceSuite<unknown>);
+}
+
+/** The method table of `m`'s category (CATEGORIES[category].connectorMethods). */
+function methodsOf(m: AnyConnectorManifest): Readonly<Record<string, { readonly output: DtoSchema }>> {
+  return CATEGORIES[categoryOf(m)].connectorMethods as unknown as Readonly<Record<string, { readonly output: DtoSchema }>>;
+}
+
+/** What one case run collected. */
+interface CaseRun {
+  readonly instances: FakeHandles[];
+  readonly checked: CheckedMailConnector[];
+  readonly schemaFailures: string[];
+  readonly thrown: unknown[];
+  readonly console: string[];
+}
+
+/** The tool name the checked connector's log lines carry in the kit. */
+export const KIT_TOOL = 'conformance';
+
+/** A method of `o`, own or inherited, as the checked connector reads it (descriptors only, up to Object.prototype). */
+function methodDescriptor(o: object, name: string): PropertyDescriptor | undefined {
+  let at: object | null = o;
+  for (let hops = 0; hops < 8 && at !== null && at !== Object.prototype; hops++) {
+    const d = Object.getOwnPropertyDescriptor(at, name);
+    if (d !== undefined) return d;
+    at = Object.getPrototypeOf(at) as object | null;
+  }
+  return undefined;
+}
+
+/** The ConformanceTarget the cases receive (the contract's type, with the kit's mail world). */
+export class KitTarget implements ConformanceTarget<unknown, MailCallWorld> {
+  readonly settings: Json;
+  private run: CaseRun | null = null;
+  /** The handles object handed to the case → the kit's instance behind it. */
+  private readonly owners = new WeakMap<object, FakeHandles>();
+
+  constructor(readonly manifest: AnyConnectorManifest, private readonly o: ConformanceOptions = {}) {
+    this.settings = o.settings ?? {};
+  }
+
+  /** Starts collecting for one case. */
+  begin(): CaseRun {
+    this.run = { instances: [], checked: [], schemaFailures: [], thrown: [], console: [] };
+    return this.run;
+  }
+
+  end(): void {
+    this.run = null;
+  }
+
+  private current(): CaseRun {
+    if (this.run === null) throw new Error('conformance: handles() or connector() called outside a case run');
+    return this.run;
+  }
+
+  handles(o: ConformanceHandleOptions = {}): ConnectorHandles<unknown> & { readonly calls: readonly RecordedCall[]; readonly world: MailCallWorld } {
+    const run = this.current();
+    const seed = suiteFor(this.manifest, this.o).fixtures as unknown as MailWorldSeed;
+    const server = this.o.wire?.imap?.(seed) ?? new ScriptedImapServer(seed);
+    const f = fakeHandles(this.manifest, {
+      ...(o.mode !== undefined ? { mode: o.mode } : {}),
+      ...(o.now !== undefined ? { now: o.now } : {}),
+      ...(o.deadlineMs !== undefined ? { deadlineMs: o.deadlineMs } : {}),
+      ...(o.outbound !== undefined ? { outbound: o.outbound } : {}),
+      settings: this.settings, server, consoleLines: run.console,
+      // Closed until the checked connector enters it for a write-declared method (as in production).
+      writes: createWriteGate(),
+    });
+    run.instances.push(f);
+    const h = Object.freeze({ ...f.handles, calls: f.calls, world: f.world });
+    this.owners.set(h, f);
+    return h;
+  }
+
+  /** The manifest's connector over `h` (handles from handles()), behind the core's checked connector (see the header). */
+  connector(h: ConnectorHandles<unknown>): unknown {
+    const run = this.current();
+    const f = typeof h === 'object' && h !== null ? this.owners.get(h) : undefined;
+    if (f === undefined) throw new Error('conformance: connector(h) takes handles from handles()');
+    let created: unknown;
+    try {
+      created = this.manifest.create(h);
+    } catch (e) {
+      run.thrown.push(e);
+      throw e;
+    }
+    const checked = CHECKED[categoryOf(this.manifest)]({
+      connector: this.observed(created, run, f),
+      methods: methodsOf(this.manifest),
+      decl: this.manifest.decl,
+      kind: f.mode,
+      baseCapabilities: this.manifest.decl.baseCapabilities as readonly MailCapability[],
+      log: f.log,
+      correlationId: f.correlationId,
+      tool: KIT_TOOL,
+      coreError: f.coreError,
+      writes: f.writes,
+    });
+    run.checked.push(checked);
+    return checked.conn;
+  }
+
+  /**
+   * The observer beneath the checked connector: an object with the connector's table methods (own or inherited, read
+   * from descriptors), each passing the call to the connector unchanged and returning or throwing exactly what the
+   * connector did, after keeping the answer (the world's connectorAnswers), a thrown value (the canary check) and a
+   * schema refusal (the schema check). A method the connector lacks is absent; an accessor or a non-function in its place
+   * is copied as it is (never run here), so the checked connector refuses it as it would refuse the connector's own.
+   * Anything that is not an object or function is passed on as it is.
+   */
+  private observed(c: unknown, run: CaseRun, f: FakeHandles): unknown {
+    if ((typeof c !== 'object' && typeof c !== 'function') || c === null) return c;
+    const methods = methodsOf(this.manifest);
+    const out: Record<string, unknown> = {};
+    for (const name of Object.keys(methods)) {
+      const d = methodDescriptor(c, name);
+      if (d === undefined || ('value' in d && d.value === undefined)) continue;
+      if (!('value' in d) || typeof d.value !== 'function') {
+        Object.defineProperty(out, name, { ...d, enumerable: true, configurable: false });
+        continue;
+      }
+      const fn = d.value as (...a: unknown[]) => unknown;
+      const schema = methods[name]!.output;
+      out[name] = async (...args: unknown[]): Promise<unknown> => {
+        let result: unknown;
+        try {
+          result = await fn.apply(c, args);
+        } catch (e) {
+          run.thrown.push(e);
+          f.recordAnswer({ method: name, threw: true, value: e });
+          throw e;
+        }
+        f.recordAnswer({ method: name, threw: false, value: result });
+        let r: ReturnType<DtoSchema['safeParse']> | null;
+        try {
+          r = schema.safeParse(result);
+        } catch {
+          r = null;
+        }
+        if (r === null) run.schemaFailures.push(`${name}: the schema threw`);
+        else if (!r.success) run.schemaFailures.push(`${name}: paths ${JSON.stringify(r.error.issues.map((i) => i.path.map(String).join('.')))}`);
+        return result;
+      };
+    }
+    return Object.freeze(out);
+  }
+}
+
+/** A target for `m` (the kit's own tests drive cases through it; runConformance builds one per manifest). */
+export function conformanceTarget(m: AnyConnectorManifest, o: ConformanceOptions = {}): KitTarget {
+  return new KitTarget(m, o);
+}
+
+const CONSOLE_METHODS = ['log', 'info', 'warn', 'error', 'debug'] as const;
+
+function errorText(e: unknown): string {
+  if (e instanceof BridgeError) return `${e.name} ${e.message} ${JSON.stringify(e.detail)}`;
+  return e instanceof Error ? `${e.name} ${e.message}` : String(e);
+}
+
+/**
+ * Runs one case over `t` with the generic checks around it. Throws the case's own failure (with any generic problem
+ * appended), or the generic problems alone.
+ */
+export async function runConformanceCase(t: KitTarget, c: ConformanceCase): Promise<void> {
+  const run = t.begin();
+  const saved = CONSOLE_METHODS.map((k) => [k, console[k]] as const);
+  for (const k of CONSOLE_METHODS) {
+    console[k] = (...args: unknown[]): void => { run.console.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a) ?? String(a))).join(' ')); };
+  }
+  let failure: unknown = null;
+  try {
+    await c.run();
+  } catch (e) {
+    failure = e;
+  } finally {
+    // As runMailCall ends a call: the checked connector, then the handles (and with them the scope and the session).
+    for (const k of run.checked) k.end();
+    for (const f of run.instances) await f.end();
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    for (const [k, fn] of saved) console[k] = fn;
+    t.end();
+  }
+  const problems: string[] = [];
+  for (const f of run.instances) {
+    if (f.usedAfterEnd.length > 0) problems.push(`a handle was used after the call ended: ${f.usedAfterEnd.join(', ')}`);
+    const canaries = [...f.world.canaries(), TEST_PASSWORD];
+    for (const line of [...f.logs, ...run.console]) {
+      for (const k of canaries) if (line.includes(k)) problems.push(`a log or console line carries the canary ${k === TEST_PASSWORD ? '<password>' : k}`);
+    }
+    for (const e of run.thrown) {
+      const text = errorText(e);
+      for (const k of canaries) if (text.includes(k)) problems.push(`an error the connector threw carries the canary ${k === TEST_PASSWORD ? '<password>' : k}`);
+    }
+  }
+  for (const s of run.schemaFailures) problems.push(`a result the category's schema refuses: ${s}`);
+  const generic = [...new Set(problems)];
+  if (failure !== null) {
+    const base = failure instanceof Error ? failure : new Error(String(failure));
+    if (generic.length > 0) base.message += `\n  and the kit's generic checks: ${generic.join('; ')}`;
+    throw base;
+  }
+  if (generic.length > 0) throw new Error(`${c.name}: the kit's generic checks failed: ${generic.join('; ')}`);
+}
+
+/** The kit's own cases, which every connector of every category runs first. */
+export function kitCases(t: KitTarget): ConformanceCase[] {
+  return [
+    {
+      name: 'kit.manifest-matches-suite',
+      run: async () => {
+        const suite = suiteFor(t.manifest);
+        if (t.manifest.decl.category !== suite.category) throw new Error(`the manifest's category ${t.manifest.decl.category} is not the suite's ${suite.category}`);
+        if (typeof t.manifest.create !== 'function' || typeof t.manifest.capabilities !== 'function') throw new Error('the manifest has no create or capabilities');
+      },
+    },
+    {
+      name: 'kit.create-makes-no-request',
+      run: async () => {
+        const h = t.handles({ mode: 'write' });
+        t.connector(h);
+        await new Promise((r) => setTimeout(r, 0));
+        if (h.calls.length > 0) throw new Error(`create() made requests: ${JSON.stringify(h.calls)}`);
+        if (h.world.commands().length > 0 || h.world.server.connections > 0) throw new Error('create() opened an IMAP connection');
+      },
+    },
+  ];
+}
+
+export type CaseVerdict =
+  | { readonly name: string; readonly status: 'pass' }
+  | { readonly name: string; readonly status: 'fail'; readonly error: string }
+  | { readonly name: string; readonly status: 'skip'; readonly reason: string };
+
+/** How the runner treats `c` for `m`: run it, skip it (with the author's reason), or fail it (a misused notApplicable). */
+export function caseDisposition(m: AnyConnectorManifest, c: ConformanceCase, notApplicable: Readonly<Record<string, string>> = {}):
+  { readonly kind: 'run' } | { readonly kind: 'skip'; readonly reason: string } | { readonly kind: 'error'; readonly message: string } {
+  const listed = Object.prototype.hasOwnProperty.call(notApplicable, c.name) ? notApplicable[c.name] : undefined;
+  const lacks = c.needs !== undefined && !(m.decl.baseCapabilities as readonly string[]).includes(c.needs);
+  if (listed !== undefined) {
+    if (!lacks) return { kind: 'error', message: `${c.name} is listed as not applicable, but ${c.needs === undefined ? 'it is not capability-gated' : `the manifest has ${c.needs}`}` };
+    if (listed.trim().length === 0) return { kind: 'error', message: `${c.name}: a notApplicable entry needs a reason` };
+    return { kind: 'skip', reason: listed };
+  }
+  if (lacks) return { kind: 'error', message: `${c.name} needs ${c.needs}, which the manifest lacks: list it in notApplicable with a reason` };
+  return { kind: 'run' };
+}
+
+/** Every case of `m`'s suite (and the kit's), run in order; the verdicts (the kit's own tests and reports use this). */
+export async function conformanceVerdicts(m: AnyConnectorManifest, o: ConformanceOptions = {}): Promise<CaseVerdict[]> {
+  const t = conformanceTarget(m, o);
+  const out: CaseVerdict[] = [];
+  for (const c of [...kitCases(t), ...suiteFor(m, o).cases(t)]) {
+    const d = caseDisposition(m, c, o.notApplicable);
+    if (d.kind === 'skip') {
+      out.push({ name: c.name, status: 'skip', reason: d.reason });
+      continue;
+    }
+    if (d.kind === 'error') {
+      out.push({ name: c.name, status: 'fail', error: d.message });
+      continue;
+    }
+    try {
+      await runConformanceCase(t, c);
+      out.push({ name: c.name, status: 'pass' });
+    } catch (e) {
+      out.push({ name: c.name, status: 'fail', error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+  return out;
+}
+
+/** Registers the conformance suite of `m`'s category as vitest tests: one per case (C§15 runConformance). */
+export function runConformance(m: AnyConnectorManifest, o: ConformanceOptions = {}): void {
+  const t = conformanceTarget(m, o);
+  const cases = [...kitCases(t), ...suiteFor(m, o).cases(t)];
+  describe(`conformance: ${m.decl.id} (${m.decl.category})`, () => {
+    for (const c of cases) {
+      const d = caseDisposition(m, c, o.notApplicable);
+      const title = `${c.name}${c.sec !== undefined ? ` [${c.sec}]` : ''}`;
+      if (d.kind === 'skip') it.skip(`${title}: not applicable (${d.reason})`, () => undefined);
+      else if (d.kind === 'error') it(title, () => { throw new Error(d.message); });
+      else it(title, () => runConformanceCase(t, c), 60_000);
+    }
+    it('every notApplicable entry names a case of the suite', () => {
+      const names = new Set(cases.map((c) => c.name));
+      const unknown = Object.keys(o.notApplicable ?? {}).filter((n) => !names.has(n));
+      if (unknown.length > 0) throw new Error(`notApplicable names no case: ${unknown.join(', ')}`);
+    });
+  });
+}
