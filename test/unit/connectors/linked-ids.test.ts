@@ -143,7 +143,7 @@ describe('A-M12: graph-mail message LocalIds are the Graph ids, and today\'s `mo
     // A quarter of the generated lengths are 1 to 8 characters, so about one id in six is too short for today's encoder.
     expect(encodable).toBeGreaterThan(N * 0.75);
     expect(short).toBeGreaterThan(100);
-  });
+  }, 60_000); // CPU-bound (~2 s alone): its own budget so the full parallel suite cannot push it past vitest's 5 s default
 
   it('a value outside the Graph id domain has no message LocalId, no `mo1.` id and no v2 mapping', () => {
     for (const bad of ['', 'a b c d e f', `AAMk${String.fromCharCode(0xe9)}GI2xx`, 'x'.repeat(513), `AAMkAGI2${String.fromCharCode(0x7f)}`]) {

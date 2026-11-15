@@ -111,7 +111,8 @@ describe('the policy-based gate equals the D1 gate for the synthesized icloud ac
     check(standardEnv({ MAIL_ADDRESS: undefined }));
   });
 
+  // CPU-bound (~2 s alone); under the full parallel suite it exceeded vitest's 5 s default, so it gets its own budget.
   it('2,000 seeded random environments', () => {
     for (const env of randomEnvs(2000, 0x9a7e_d2d2)) check(env);
-  });
+  }, 60_000);
 });
