@@ -543,7 +543,7 @@ const linkedSummaryShape = strict({
 /** A large linked message rebuilt from the provider's structured JSON: the inputs of today's synthesizeAndParse. */
 const rebuiltShape = strict({
   /** Only names in synthesizeAndParse's keep-set (from, to, cc, bcc, reply-to, subject, date, message-id, in-reply-to,
-   *  references), the first 200 of those, each value `str ?? ''` as today. */
+   *  references, list-unsubscribe, list-unsubscribe-post), the first 200 of those, each value `str ?? ''` as today. */
   headers: z.array(strict({ name: LinkedTextZ, value: LinkedTextZ })).max(LINKED_REBUILT_HEADERS_MAX),
   /** Graph: the provider's header list (internetMessageHeaders) was non-empty; Gmail: true. */
   transportHeaders: z.boolean(),

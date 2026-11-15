@@ -2324,9 +2324,10 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       'src/connectors/carddav/manifest.ts', 'src/connectors/gmail-mail/index.ts', 'src/connectors/gmail-mail/manifest.ts',
       'src/connectors/graph-mail/index.ts', 'src/connectors/graph-mail/manifest.ts', 'src/connectors/icloud-calendar/manifest.ts', 'src/connectors/icloud-contacts/manifest.ts', 'src/connectors/icloud-mail/index.ts',
       'src/connectors/icloud-mail/manifest.ts', 'src/connectors/imap/index.ts', 'src/connectors/imap/manifest.ts', 'src/contacts/card-index.ts',
-      'src/contacts/carddav.ts', 'src/contacts/service.ts', 'src/core/address.ts', 'src/core/config.ts', 'src/core/content.ts', 'src/core/context.ts',
+      'src/contacts/carddav.ts', 'src/contacts/service.ts', 'src/core/address.ts', 'src/core/body-text.ts', 'src/core/config.ts', 'src/core/content.ts', 'src/core/context.ts',
       'src/core/crypto.ts', 'src/core/egress.ts', 'src/core/errors.ts', 'src/core/etag.ts', 'src/core/gate.ts', 'src/core/http.ts',
-      'src/core/idempotency.ts', 'src/core/ids.ts', 'src/core/intrinsics.ts', 'src/core/limits.ts', 'src/core/log.ts', 'src/core/policy.ts',
+      'src/core/idempotency.ts', 'src/core/ids.ts', 'src/core/intrinsics.ts', 'src/core/limits.ts', 'src/core/link-render.ts', 'src/core/list-unsubscribe.ts',
+      'src/core/log.ts', 'src/core/policy.ts',
       'src/core/retry.ts', 'src/core/secrets.ts', 'src/core/state.ts', 'src/core/transport.ts', 'src/gateway/account-state.ts',
       'src/gateway/accounts.ts', 'src/gateway/call-context.ts', 'src/gateway/category-kit.ts', 'src/gateway/checked-egress.ts',
       'src/gateway/dto-common.ts', 'src/gateway/handles.ts', 'src/gateway/hosts.ts', 'src/gateway/ids.ts', 'src/gateway/inspect.ts',
@@ -2343,7 +2344,7 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       'src/protocols/mime/parse.ts', 'src/protocols/smtp/client.ts', 'src/protocols/vcard/vcard-map.ts', 'src/protocols/vcard/vcard.ts',
       'src/services/registry.ts', 'src/state/bridge-state.ts', 'src/state/state-keys.ts',
     ]);
-    expect(live.size).toBe(132);
+    expect(live.size).toBe(135);
   });
 
   it('flags a value import of a pinned module from any other file, in every form, and accepts type-only imports and listed importers', () => {

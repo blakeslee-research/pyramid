@@ -1595,8 +1595,13 @@ function gmailListing(seed: MailWorldSeedCore): unknown[] {
   }), GMAIL_ALL_MAIL];
 }
 const flagsOfCore = (m: MailCoreMessageSeed): unknown => ({ seen: m.seen, flagged: m.flagged, answered: false, draft: m.draft });
-/** The names synthesizeAndParse keeps when it rebuilds a message (lowercase). */
-const REBUILD_KEEP: readonly string[] = ['from', 'to', 'cc', 'bcc', 'reply-to', 'subject', 'date', 'message-id', 'in-reply-to', 'references'];
+/** The names synthesizeAndParse keeps when it rebuilds a message (lowercase), the two List-Unsubscribe names included
+ *  (they carry the unsubscribe field of a rebuilt message). A restatement of SYNTH_HEADERS in
+ *  src/protocols/mailrest/common.ts, tied to it and its other copies by test/unit/protocols/mailrest-common.test.ts. */
+export const REBUILD_KEEP: readonly string[] = [
+  'from', 'to', 'cc', 'bcc', 'reply-to', 'subject', 'date', 'message-id', 'in-reply-to', 'references',
+  'list-unsubscribe', 'list-unsubscribe-post',
+];
 
 function coreCases(t: Target): ConformanceCase[] {
   return [

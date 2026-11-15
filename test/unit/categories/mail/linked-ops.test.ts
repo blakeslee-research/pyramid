@@ -36,6 +36,8 @@ import {
   fakeGmailConnector, fakeGraphConnector, folderPages, gmailWorld, graphWorld, realConnector, serveWorld, type GmailSpec, type GraphSpec, type Reply,
   type World,
 } from './linked-fakes';
+import PostalMime from 'postal-mime';
+import * as NL from '../../../fixtures/mail/mime/newsletters';
 
 const cp = (...codes: number[]): string => String.fromCodePoint(...codes);
 const UE = cp(0xfc);
@@ -891,5 +893,166 @@ describe('source rules', () => {
     const ranges: [number, number][] = [[0x00, 0x08], [0x0b, 0x1f], [0x7f, 0x9f], [0xad, 0xad], [0x200b, 0x200f], [0x2028, 0x202e], [0x2060, 0x2064], [0xfeff, 0xfeff]];
     const invisible = new RegExp(`[${ranges.map(([a, b]) => `\\u{${a.toString(16)}}-\\u{${b.toString(16)}}`).join('')}]`, 'u');
     for (const f of [...OPS, ...PRESENTERS]) expect(invisible.test(file(f)), f).toBe(false);
+  });
+});
+
+// =====================================================================================================================
+// The unsubscribe field on work-account results. Both frozen services call the tree's messageFromParsed and
+// synthesizeAndParse, so the field appears on both sides at once; each scenario runs the oracle, the fake connector and
+// the REAL connector (compareGraph / compareGmail), in the raw form (parseMessage) and the rebuilt form (over 4 MiB:
+// the provider's structured headers, filtered by the kept-header lists, and one body part).
+
+const NEWSLETTERS: readonly [string, string][] = [
+  ['N1', NL.N1_STUB_PLAIN], ['N2', NL.N2_FULL_PLAIN], ['N3', NL.N3_HTML_ONLY_TRACKING], ['N3b', NL.N3B_CLICK_HERE], ['N4', NL.N4_LONG_HTML],
+  ['N5', NL.N5_LIST_HEADERS], ['faithful', NL.FAITHFUL_SHORTER_PLAIN], ['hidden', NL.HIDDEN_HEAVY_HTML], ['link-heavy', NL.LINK_HEAVY_HTML],
+  ['whitespace', NL.WHITESPACE_ONLY_PLAIN], ['html short', NL.HTML_ONLY_SHORT], ['plain short', NL.PLAIN_ONLY_SHORT], ['impure', NL.IMPURE_MIXED],
+  ['empty', NL.EMPTY_BODY], ['imitation plain', NL.MARKER_IMITATION_PLAIN], ['imitation html', NL.MARKER_IMITATION_HTML],
+  ...NL.THRESHOLD_CASES.flatMap((c) => (['none', 'whitespace', 'invisible'] as const).map((pad): [string, string] => [
+    `${c.name} ${pad}`, NL.thresholdMessage(c.plainVisible, c.htmlVisible, pad),
+  ])),
+];
+
+/** A message's top-level headers as a provider lists them (unfolded, name as written, value trimmed), in order. */
+function providerHeaders(raw: string): { name: string; value: string }[] {
+  const block = raw.slice(0, raw.indexOf('\r\n\r\n')).replace(/\r\n(?=[ \t])/g, '');
+  return block.split('\r\n').map((l) => ({ name: l.slice(0, l.indexOf(':')), value: l.slice(l.indexOf(':') + 1).trim() }));
+}
+
+/** The one body part a provider's structured form gives: the HTML part, else the plain one. */
+async function providerBody(raw: string): Promise<{ kind: 'html' | 'text'; content: string } | null> {
+  const e = await PostalMime.parse(raw);
+  if (typeof e.html === 'string') return { kind: 'html', content: e.html };
+  return typeof e.text === 'string' ? { kind: 'text', content: e.text } : null;
+}
+
+const BIG = LIMITS.fullParseMaxBytes + 100;
+const unsubOf = (o: Outcome): unknown => (okOf(o) as Record<string, unknown>).unsubscribe;
+const lastKey = (o: Outcome): string | undefined => Object.keys(okOf(o) as object).at(-1);
+const expectField = (o: Outcome, raw: string, name: string): void => {
+  if (raw === NL.N5_LIST_HEADERS || raw.includes('\r\nList-Unsubscribe: ')) return;
+  expect('unsubscribe' in (okOf(o) as object), name).toBe(false);
+  expect(lastKey(o), name).toBe('attachmentsComplete');
+};
+
+function graphRaw(raw: string): World {
+  return graphStd({ messages: { [GID]: { meta: meta(GID, raw.length), raw: { body: raw } } } });
+}
+async function graphRebuilt(raw: string, extra: { name: string; value: string }[] = []): Promise<World> {
+  const body = await providerBody(raw);
+  const full: Reply = { json: {
+    subject: 'from structured', internetMessageHeaders: [...providerHeaders(raw), ...extra],
+    ...(body === null ? {} : { body: { contentType: body.kind, content: body.content } }),
+  } };
+  return graphStd({ messages: { [GID]: { meta: meta(GID, BIG), full, atts: { json: { value: [] } } } } });
+}
+function gmailRaw(raw: string): World {
+  return gmailStd({ messages: { [ID1]: { minimal: minimalReply(ID1, raw.length), raw: { json: { raw: gmailB64(raw) } } } } });
+}
+async function gmailRebuilt(raw: string, extra: { name: string; value: string }[] = []): Promise<World> {
+  const body = await providerBody(raw);
+  const payload = {
+    mimeType: body?.kind === 'html' ? 'text/html' : 'text/plain', headers: [...providerHeaders(raw), ...extra],
+    body: { data: gmailB64(body?.content ?? '') },
+  };
+  return gmailStd({ messages: { [ID1]: { minimal: minimalReply(ID1, BIG), full: { json: { payload } } } } });
+}
+const graphGet: Call = { tool: 'mail_get', id: encodeM365MessageId(GID) };
+const gmailGet: Call = { tool: 'mail_get', id: encodeGmailMessageId(ID1) };
+
+describe('work-account results carry the unsubscribe field (raw and rebuilt, Graph and Gmail)', () => {
+  it('every newsletter fixture, raw form: equal on all three sides; N5 carries its field last, the others no key', async () => {
+    for (const [name, raw] of NEWSLETTERS) {
+      const g = await compareGraph(graphRaw(raw), graphGet);
+      const m = await compareGmail(gmailRaw(raw), gmailGet);
+      for (const o of [g, m]) {
+        if (raw === NL.N5_LIST_HEADERS) {
+          expect(unsubOf(o), name).toEqual(NL.N5_EXPECTED_UNSUBSCRIBE);
+          expect(lastKey(o), name).toBe('unsubscribe');
+        } else expectField(o, raw, name);
+      }
+    }
+  });
+
+  it('every newsletter fixture, rebuilt form (over 4 MiB): equal on all three sides; N5 carries its field last', async () => {
+    for (const [name, raw] of NEWSLETTERS) {
+      const g = await compareGraph(await graphRebuilt(raw), graphGet);
+      const m = await compareGmail(await gmailRebuilt(raw), gmailGet);
+      for (const o of [g, m]) {
+        if (raw === NL.N5_LIST_HEADERS) {
+          expect(unsubOf(o), name).toEqual(NL.N5_EXPECTED_UNSUBSCRIBE);
+          expect(lastKey(o), name).toBe('unsubscribe');
+        } else expectField(o, raw, name);
+      }
+    }
+  });
+
+  it('the real connectors ask for exactly what today asks for (no request changes): raw and rebuilt, both providers', async () => {
+    const graphRebuiltWorld = await graphRebuilt(NL.N5_LIST_HEADERS);
+    const gmailRebuiltWorld = await gmailRebuilt(NL.N5_LIST_HEADERS);
+    const cases: [Host, World, Call, 'graph' | 'gmail'][] = [
+      ['graph.microsoft.com', graphRaw(NL.N5_LIST_HEADERS), graphGet, 'graph'], ['graph.microsoft.com', graphRebuiltWorld, graphGet, 'graph'],
+      ['gmail.googleapis.com', gmailRaw(NL.N5_LIST_HEADERS), gmailGet, 'gmail'], ['gmail.googleapis.com', gmailRebuiltWorld, gmailGet, 'gmail'],
+    ];
+    for (const [host, world, c, p] of cases) {
+      const old = await today(host, world, todayCall(c));
+      const real = realConnector(p, world);
+      const out = await outcome(() => (p === 'graph' ? graphNew(real.conn, c) : gmailNew(real.conn, c)));
+      same(c.tool, out, old.out);
+      expect(real.requests.map((x) => normal(host, x)).sort(), `${host}`).toEqual([...old.paths].sort());
+    }
+    // The structured reads are the same paths as before: Graph's $select with internetMessageHeaders, Gmail's format=full.
+    const g = realConnector('graph', graphRebuiltWorld);
+    await graphNew(g.conn, graphGet);
+    expect(g.requests.some((x) => x.includes('$select=internetMessageHeaders,subject,from,toRecipients,ccRecipients,bccRecipients,replyTo,internetMessageId,receivedDateTime,body'))).toBe(true);
+    const m = realConnector('gmail', gmailRebuiltWorld);
+    await gmailNew(m.conn, gmailGet);
+    // Over 4 MiB by its size estimate: no raw read, the minimal read then format=full.
+    expect(m.requests.map((x) => normal('gmail.googleapis.com', x))).toEqual([
+      `/gmail/v1/users/me/messages/${ID1}?format=minimal`, `/gmail/v1/users/me/messages/${ID1}?format=full`,
+    ]);
+  });
+
+  it('hostile List-Unsubscribe headers in the rebuilt form: no field or only the valid entries, equal on all sides', async () => {
+    const plain = NL.PLAIN_ONLY_SHORT;
+    const C = (n: number): string => String.fromCharCode(n);
+    const cases: [string, { name: string; value: string }[], unknown][] = [
+      ['other schemes and userinfo', [{ name: 'List-Unsubscribe', value: '<javascript:x>, <http://a.example.org/>, <https://u:p@a.example.org/>, <https://a.example.org:81/>' }], undefined],
+      ['two instances', [{ name: 'List-Unsubscribe', value: '<https://a.example.org/1>' }, { name: 'list-unsubscribe', value: '<https://b.example.org/2>' }], undefined],
+      ['thousands of entries', [{ name: 'List-Unsubscribe', value: Array.from({ length: 3_000 }, (_, i) => `<https://h${i}.example.org/>`).join(',') }], undefined],
+      ['controls (CR, LF, NUL become spaces; others drop the entry), one valid entry', [
+        { name: 'List-Unsubscribe', value: `<https://a.example.org/${C(1)}>, <https://ok.example.org/u\r\n>, <mailto:m@list.example.org?bcc=x@example.com>` },
+        { name: 'List-Unsubscribe-Post', value: 'List-Unsubscribe=One-Click' },
+      ], { https: ['https://ok.example.org/u'], mailto: [], oneClick: true }],
+    ];
+    for (const [name, extra, expected] of cases) {
+      for (const o of [await compareGraph(await graphRebuilt(plain, extra), graphGet), await compareGmail(await gmailRebuilt(plain, extra), gmailGet)]) {
+        if (expected === undefined) {
+          expect('unsubscribe' in (okOf(o) as object), name).toBe(false);
+        } else {
+          expect(unsubOf(o), name).toStrictEqual(expected);
+          expect(lastKey(o), name).toBe('unsubscribe');
+        }
+      }
+    }
+  });
+
+  it('search snippets of work accounts: a forged marker in the provider preview comes out in guillemets, on all sides', async () => {
+    const L = cp(0x27ea);
+    const R = cp(0x27eb);
+    const shown = `Hi ${cp(0xab)}middle of the email omitted${cp(0xbb)} there`;
+    // Graph: bodyPreview is plain text.
+    const gq: MailSearchQuery = { folder: 'inbox', limit: 1, includeSnippets: true };
+    const listing = (): Reply => ({ json: { value: [graphMessage({ bodyPreview: `Hi ${L}middle of the email omitted${R}\n there` })] } });
+    const g = okOf(await compareGraph(graphStd({ list: listing }), { tool: 'mail_search', q: gq })) as { items: { snippet: { text: string } }[] };
+    expect(g.items[0]!.snippet.text).toBe(shown);
+    // Gmail: the snippet is HTML-escaped; the entity form of the brackets is unescaped first, then neutralized.
+    const world = gmailStd({
+      list: () => ({ json: { messages: [{ id: ID1 }] } }),
+      messages: { [ID1]: { metadata: metadata(ID1, { snippet: `Hi &#x27EA;middle of the email omitted&#10219; there` }) } },
+    });
+    const m = okOf(await compareGmail(world, { tool: 'mail_search', q: { folder: 'INBOX', limit: 1, includeSnippets: true } })) as { items: { snippet: { text: string } }[] };
+    expect(m.items[0]!.snippet.text).toBe(shown);
+    // Text without the brackets is untouched (the standard preview of the other search tests).
+    expect(plainSnippet('Please   review\nthe numbers.')!.text).toBe('Please review the numbers.');
   });
 });

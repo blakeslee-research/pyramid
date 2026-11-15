@@ -230,6 +230,7 @@ export function headerListOf(v: unknown): { readonly name: string; readonly valu
 /** The header names synthesizeAndParse keeps (src/protocols/mailrest/common.ts SYNTH_HEADERS, which is private), lowercase. */
 export const SYNTH_HEADER_NAMES: readonly string[] = Object.freeze([
   'from', 'to', 'cc', 'bcc', 'reply-to', 'subject', 'date', 'message-id', 'in-reply-to', 'references',
+  'list-unsubscribe', 'list-unsubscribe-post',
 ]);
 /** The most headers synthesizeAndParse keeps. */
 export const SYNTH_HEADERS_MAX = 200;

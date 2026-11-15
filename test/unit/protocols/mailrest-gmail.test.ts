@@ -204,7 +204,9 @@ describe('the verbatim copy and the constants', () => {
     expect(G.ALL_MAIL).toBe(oracle.ALL_MAIL);
     expect(G.META_HEADERS).toEqual(META_HEADERS);
     expect(G.LOCATION_ORDER).toEqual(LOCATION_ORDER);
-    expect(G.REBUILT_HEADER_NAMES).toEqual(['from', 'to', 'cc', 'bcc', 'reply-to', 'subject', 'date', 'message-id', 'in-reply-to', 'references']);
+    expect(G.REBUILT_HEADER_NAMES).toEqual([
+      'from', 'to', 'cc', 'bcc', 'reply-to', 'subject', 'date', 'message-id', 'in-reply-to', 'references', 'list-unsubscribe', 'list-unsubscribe-post',
+    ]);
     for (const v of [G.GMAIL_ROLE_LABELS, G.META_HEADERS, G.LOCATION_ORDER, G.REBUILT_HEADER_NAMES]) expect(Object.isFrozen(v)).toBe(true);
     for (const [k, v] of Object.entries(G)) {
       const ok = typeof v === 'function' || typeof v === 'string' || typeof v === 'number' || (typeof v === 'object' && v !== null && Object.isFrozen(v) && !(v instanceof RegExp));
@@ -338,6 +340,16 @@ describe('the moved helpers equal today\'s on seeded inputs', () => {
     expect(G.keptRebuiltHeaders(many).length).toBe(115);
     const lots = Array.from({ length: 230 }, (_, i) => ({ name: 'To', value: `a${i}@x.example` }));
     expect(G.keptRebuiltHeaders(lots)).toEqual(lots.slice(0, 200));
+    // The List-Unsubscribe pair (in the provider's spelling) is kept, so the rebuilt message carries the unsubscribe field
+    // exactly as synthesizeAndParse over the full list gives it.
+    const listHeaders = [
+      { name: 'From', value: 'news@list.example.org' }, { name: 'LIST-UNSUBSCRIBE', value: '<mailto:u@list.example.org>, <https://list.example.org/u?t=1>' },
+      { name: 'List-Unsubscribe-Post', value: 'List-Unsubscribe=One-Click' }, { name: 'List-Id', value: '<l.list.example.org>' },
+    ];
+    expect(G.keptRebuiltHeaders(listHeaders).map((h) => h.name)).toEqual(['From', 'LIST-UNSUBSCRIBE', 'List-Unsubscribe-Post']);
+    const fullList = await synthesizeAndParse({ headers: listHeaders, body: null, attachments: [], maxChars: 5000 });
+    expect(fullList.unsubscribe).toEqual({ https: ['https://list.example.org/u?t=1'], mailto: [{ address: 'u@list.example.org', subject: null, body: null }], oneClick: true });
+    expect(await synthesizeAndParse({ headers: G.keptRebuiltHeaders(listHeaders), body: null, attachments: [], maxChars: 5000 })).toEqual(fullList);
   });
 
   it('the request paths: labels, one label, metadata with today\'s header order, minimal, raw, full', () => {

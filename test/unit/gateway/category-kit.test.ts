@@ -61,8 +61,9 @@ describe('category-kit: module hygiene', () => {
     const refs = importsOf(stripSource(src).noComments).map((r) => `${resolveSpec(FILE, r.spec)}|${r.typeOnly ? 'type' : 'value'}`).sort();
     expect(refs).toEqual(['src/core/content|type', 'src/core/content|value', 'src/core/errors|value', 'src/core/intrinsics|value', 'src/gateway/contract|type']);
     const closure = valueImportClosure(SRC_FILES, FILE);
+    // core/content registers the anchor formatter and runs the link run, so it value-imports core/link-render (which itself imports only types).
     expect([...closure.modules.keys()].filter((m) => m.startsWith('src/')).sort())
-      .toEqual(['src/core/content.ts', 'src/core/errors.ts', 'src/core/intrinsics.ts', FILE]);
+      .toEqual(['src/core/content.ts', 'src/core/errors.ts', 'src/core/intrinsics.ts', 'src/core/link-render.ts', FILE]);
     expect([...closure.unresolved.keys()]).toEqual([]);
   });
 

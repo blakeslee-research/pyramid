@@ -9,7 +9,7 @@ Contents:
 
 1. How the requirements are organised
 2. SEC-1..74: who owns each existing requirement
-3. SEC-75..113: the new requirements, each with its test
+3. SEC-75..115: the new requirements, each with its test
 4. New risks and their mitigations
 5. Residual risks
 6. Naming: what is renamed, and what must never be renamed
@@ -137,7 +137,7 @@ the machinery deploy:
   line counts are keyed per checker source, which production holds exactly once, so the state is per isolate and tests
   get fresh state by passing a fresh source (the test-seam rule would otherwise flag the hook).
 
-**Status notes after D4c-mail-1 (the first of the three D4c-mail steps; decisions 47 and 48).** No requirement above is
+**Status notes after D4c-mail-1 (the first of the four D4c-mail steps; decisions 47, 48 and 50).** No requirement above is
 weakened or renumbered. Two are touched outside the SEC-75..113 list below:
 
 - **SEC-31 (allowlisted logging; canary).** The built-ins check writes one new line, through the allowlisted logger and
@@ -150,7 +150,7 @@ weakened or renumbered. Two are touched outside the SEC-75..113 list below:
   that capture is deliberate (it must run before any other module), calls no random, crypto, timer or clock function,
   logs nothing, and `realmIntact()` never throws or logs (`test/unit/core/intrinsics.test.ts`).
 
-**Status notes after D4c-mail-2 (the second of the three D4c-mail steps; decision 47).** No requirement above is weakened
+**Status notes after D4c-mail-2 (the second of the four D4c-mail steps; decisions 47 and 50).** No requirement above is weakened
 or renumbered. This is the first step in which the live iCloud mail tools run through the mail category, the
 `icloud-mail` connector and the connector handles (C§20.1), with no change to any tool result, error, storage call,
 wire byte or log line of today's paths. Five requirements outside the SEC-75..113 list are touched:
@@ -281,7 +281,7 @@ for the mail service guard's `internal_error` line, whose `reason` is the mail t
 *2026-11-14:* the first item above (errors raised by the connector handles) is closed for the HTTP path by D4c-mail-3
 (SEC-79 note below, C§21.6), and the HTTP providers' world-agnostic conformance subset is built (C§21.7).
 
-**Status notes after D4c-mail-3 ("linked mail, enforcing", the third of the three D4c-mail steps; decision 47).** No
+**Status notes after D4c-mail-3 ("linked mail, enforcing", the third of the four D4c-mail steps; decisions 47 and 50).** No
 requirement above is weakened or renumbered. The two read-only linked work-mail accounts now run through the mail
 category and the `graph-mail` and `gmail-mail` connectors, and **the request checker enforces** for Graph and Gmail: every
 provider request is checked against the real declaration in the connector handle before the token vault is asked for a
@@ -405,16 +405,74 @@ stay open unless marked):
 - **The linked comparison's limits.** Its worlds are constructed, not real provider behaviour: they do not generate a
   real oversized Graph body, header values near 2 MiB, concurrent tool calls on one isolate or the tool layer's choice of
   account; and it cannot see changes inside the 14 modules the frozen copies share with the facades (listed in
-  `test/unit/linked/differential-harness.ts`).
+  `test/unit/linked/differential-harness.ts`), or what `content.ts` and `parse.ts` bring in (since D4c-mail-4 the
+  three rendering modules; C§22.9).
 - **Errors raised by the IMAP handles** stay unrecognized as core-raised (the error hook is passed on the HTTP path only).
 - **Import placement.** The four imports of the call context's linked section sit at the start of that section rather
   than in the file's top import block (hoisted; no behaviour difference).
 
+**Status notes after D4c-mail-4 ("unsubscribe and message bodies", the fourth D4c-mail step; decisions 49, 50 and 51).**
+No requirement above is weakened or renumbered; two are added (SEC-114, SEC-115). Unlike the three earlier D4c-mail
+steps, this one deliberately changes what a live tool returns: `mail_get` gains the `unsubscribe` field and renders
+bodies under the new link, head-and-tail and body-choice rules, and reply and forward quoting follows them (C§22). **The
+server never performs an unsubscribe and never fetches a link** (decision 49); nothing in this step makes a request of
+any kind, and no request to iCloud, Graph or Gmail changed. Outside the SEC-75..115 list:
+
+- **SEC-24 (never fetch content URLs).** Unchanged and now also stated for unsubscribe addresses: the new modules do no
+  I/O, and the description tells the client that the server never opens or acts on them (SEC-114).
+- **SEC-31 (allowlisted logging).** Unchanged: the new code logs nothing, the fallback of the link run to the mode with
+  no notes included, so no new log line exists. A conversion that throws still yields empty text without a log line,
+  as before this step.
+- **SEC-36 (the result-size cap).** Strengthened for two cases: a head-and-tail body is re-cut around its note, so a cap
+  can no longer silently drop the end of such a body and leave the note followed by a partial tail that looks like the
+  end; and a body of at least 1,000 characters that fitted `maxChars` keeps its start, a middle note and its end when
+  the cap must shorten it (C§22.4). The `unsubscribe` strings are never shortened; a result that still does not fit
+  fails with `too_large`.
+- **The outbound gate (SEC-85 and the recipient allowlist).** Unchanged. The `mail_get` description tells the client to
+  unsubscribe by mail only with `mail_draft`, because a sender can name an allowlisted address as its unsubscribe
+  address and `mail_send` to an allowlisted recipient goes out without a draft; the server does not enforce this, and a
+  `mail_send` to an unsubscribe address passes the gate like any other send. The only change in outgoing mail is the
+  quoted or forwarded original's text (C§22.7), and with it, possibly, the body's `Content-Transfer-Encoding`, still
+  chosen from the text by the old rule.
+- **SEC-73 (linked content gets the same hygiene).** Unchanged in effect: work-account messages go through the same
+  `parseMessage` and the same rendering, and work-account provider snippets are neutralized like iCloud snippets.
+
+*Not closed by D4c-mail-4* (each also in C§22.10 and in D§18 under "Left by D4c-mail-4"; the items of "Not closed by
+D4c-mail-3" and "Not closed by D4c-mail-2" above stay open):
+
+- **The client is told, not prevented.** The addresses are sender-supplied, and the client is told so. It is told to
+  show an https address to the owner and never request it, and to unsubscribe by mail only from a mailto entry of the
+  field with `mail_draft`, never `mail_send`; nothing stops a client from opening an https address with its own tools,
+  from sending with `mail_send` (to an allowlisted address, that goes out without a draft), or from acting without the
+  owner having asked. Inherent to decision 49, under which the server itself never acts on an address.
+- **The note brackets outside body text.** Subjects, display names, filenames, and calendar and contact fields can still
+  contain U+27EA and U+27EB, and look-alike brackets pass through everywhere, so a sender can write text that looks like
+  a server note there. The description therefore lists the six notes as a closed set and says that everything else
+  comes from the email; the structured signals (`truncated`, `originalChars`, `bodySource`) stay authoritative. No value
+  of the `unsubscribe` field can carry the brackets: its addresses are printable ASCII and its mailto subject and body
+  are neutralized like body text. To close, if needed: neutralize header values too.
+- **Deceptive but valid https hosts** are kept in the field: syntax cannot decide trust.
+- **A sender can label any link with an unsubscribe word** to have up to three addresses of up to 2,048 characters
+  shown, and addresses that the plain part writes out are shown without that limit (up to 64 lookups); every address in
+  mail is the sender's anyway, and the server opens none.
+- **Notes can be suppressed.** An email whose visible HTML carries one of the link formatter's sentinel characters gets
+  no link notes at all (fail-safe: no note is forged, but an omitted address then disappears without a note).
+- **A failed conversion is silent:** an HTML email whose body comes back empty is the only sign.
+- **The letter case of a mailto unsubscribe address is preserved nowhere**: the field lowercases it whole, as
+  `mail_draft` and `mail_send` write every recipient, so a case-sensitive unsubscribe token may not work by mail.
+  Owed: preserving it end to end, with the allowlist comparison staying case-insensitive (C§22.10).
+- **A hostile email can force the mode without notes**, where an omitted address vanishes without a note.
+- **Never checked against the owner's real newsletters,** and for work-account mail not before the first linked session
+  after D8 (LIVE-TEST.md item 4.16 for iCloud).
+- **The comparisons cannot see the new rendering rules**: the frozen copies import the tree's parser and HTML
+  conversion, so both comparisons now test the old orchestration over the current rendering (C§22.9).
+
 ---
 
-## 3. SEC-75..113: new requirements
+## 3. SEC-75..115: new requirements
 
-Each requirement lists the phase whose exit criteria include it.
+Each requirement lists the phase whose exit criteria include it. SEC-114 and SEC-115 were added with D4c-mail-4
+(decision 49).
 
 **SEC-75. Connector static rules (P4b).** Every file under `src/connectors/**`:
 
@@ -1465,6 +1523,76 @@ running the D4c-calendar build's reader over a card written by the D4c-contacts 
 conformance case for create and update; an inspector fixture whose update body adds a marker to a foreign card
 (refused).
 
+**SEC-114. The unsubscribe field is sender data, validated, and never acted on (D4c-mail-4; decision 49).**
+`mail_get`'s `unsubscribe` field is built only from the message's own root `List-Unsubscribe` and
+`List-Unsubscribe-Post` headers, which any sender writes, so every byte of it is attacker-controlled. The server never
+opens, fetches or posts to an address from it, never sends mail because of it, and does not build RFC 8058 one-click
+unsubscribe (decision 49): `src/core/list-unsubscribe.ts` does no I/O, and the source scan still allows the `fetch` call only in
+the egress module (`test/security/source-scan.test.ts`; SEC-23, SEC-24). The validator keeps only `https:` and `mailto:` entries and refuses, entry by entry or
+for the whole field: any header count other than exactly one; a value over 8,192 characters, more than 16 entries or
+comments nested deeper than 8; any character outside printable ASCII (Unicode hosts, controls, invisible and
+bidirectional characters); for https, userinfo, any port but 443, every IP literal in any spelling, single-label hosts,
+special-use and private-network top-level names, malformed or control-encoding percent escapes, and the characters a URL
+parser rewrites or a reader confuses; for mailto, more than one address, an address holding `,` `?` `&` `#` or `%` once
+decoded, `to`, `cc` or `bcc` fields (they add recipients), a fragment, a repeated subject or body, and any malformed
+percent escape. At most two entries of each kind are kept, each at most 2,048 characters; the mailto subject and body
+are decoded, cleaned of controls and invisible characters, their note brackets U+27EA/U+27EB turned into `«` and `»`,
+and cut to 200 characters, so no value of the field can carry a server note. `oneClick` is true only for exactly one
+`List-Unsubscribe-Post: List-Unsubscribe=One-Click` and at least one kept https entry. The values are plain strings
+inside the untrusted envelope, covered by its notice and by `sanitizeTree`, and never shortened by the result-size cap
+(a cut address could point elsewhere). The `mail_get` description says that the field comes from the email and that
+the server never opens or acts on it, and tells the client to show an https address to the owner to open and never to
+request it, whatever `oneClick` says; to unsubscribe by mail only from a mailto entry of the field, never from a link in
+the body, and only with `mail_draft`, never `mail_send`, telling the owner the address, subject and body and leaving
+the draft for the owner to send (a sender can name an allowlisted address as its unsubscribe address, and `mail_send` to
+an allowlisted recipient goes out without a draft); and never to unsubscribe from a work-account email by mail, because
+the draft would be from the owner's iCloud address (C§22.1). **What the server cannot enforce:** these are instructions
+to the client; a client can still open an address with its own tools, send with `mail_send`, or fail to show the owner
+what it did. This is outside the server, which under decision 49 never acts on an address. **Known gap:** the mailto
+address is lowercased whole, the form in which the mail tools write every recipient, so the field shows what a draft
+holds; the local part's letter case is preserved nowhere, and an unsubscribe address whose local part is a
+case-sensitive token may not work by mail (owed, C§22.10).
+*Test:* `test/unit/core/list-unsubscribe.test.ts` (the hostile
+header cases, raw messages through real postal-mime, seeded property tests), `test/unit/protocols/mime-parse.test.ts`,
+`present-icloud.test.ts`, `mailrest-common.test.ts`, the tie tests of the kept-header lists, `tools-mail.test.ts` (the
+description), the iCloud comparison's declared projection (C§22.9) and the end-to-end test (C§22.8).
+
+**SEC-115. Message body rendering: reserved notes, neutralization, links, head and tail (D4c-mail-4; decision 49).** The
+server's notes in message bodies (`⟪link address omitted⟫`, `⟪image link⟫`, `⟪link⟫`, `⟪image link, address omitted⟫`,
+`⟪link, address omitted⟫`, `⟪middle of the email omitted⟫`) use the reserved brackets U+27EA and U+27EB, and mail cannot
+forge one in body text: the same brackets in plain and HTML bodies, plain and HTML attachment text, iCloud search
+snippets, work-account provider snippets and the mailto subject and body of the `unsubscribe` field become `«` and `»`;
+the link formatter writes counted private-use sentinels instead of the notes, and when the sentinels found in the
+converter's output are malformed or their number differs from the number emitted (the visible HTML carried a sentinel
+character), the HTML is converted again with no notes at all and the sentinel characters removed, so a hostile email can
+at most suppress notes. **Not neutralized, by design:** subjects, display names and filenames (pinned by a test), and
+calendar and contact fields; look-alike brackets pass through everywhere. The tool description therefore lists the six
+notes as a closed set and says that everything else comes from the email. **Links:** `https:`, `http:` and `mailto:`
+addresses are shown with their scheme, and a `tel:` address made only of digits, `+ - . ( )` and spaces; every other
+scheme (`javascript:`, `data:`, `file:` and the rest) and relative links show as text only, a hardening (before, such
+addresses up to 200 characters were shown). An address over 200 characters is replaced by a note unless it is at most
+2,048 characters and either the plain part of the same message writes it out as a whole token (the HTML version of a
+`mail_get` body or compose original only; at most 64 lookups) or it is one of at most three links of the conversion
+whose text, or the text just before it in its block since the previous link, holds an unsubscribe word (own-text
+matches rank first, then the last ones); a sender can label any link that way, but every address in mail is the
+sender's anyway. Hidden-content removal (`hiddenAware`, the skipped tags,
+`STYLE_MAX_CHARS`) is unchanged and runs first, now over the whole document: a `body` element nested in a hidden element
+no longer surfaces its hidden text (C§22.3). **Head and tail:** a `mail_get` body or compose original longer than
+`maxChars` keeps its beginning and its end inside the same budget, so no result grows; the result-size cap re-cuts such a
+body around its note and keeps its end, and its output never shrinks as the cap grows; a body of at least 1,000
+characters that fitted `maxChars` keeps its start, a middle note and its end under the cap (C§22.4). **Body choice:**
+with a pure plain part beside an HTML part, the HTML version is shown when the plain one is much thinner. The HTML
+version goes through the same conversion and hidden-content removal as the HTML of an HTML-only email, and
+postal-mime's own HTML rendering, which keeps hidden text, is still never used; but hidden-content removal reads only
+attributes and inline styles, not style sheets, so a chosen HTML version can show text a mail client would hide (a
+hidden duplicate copy, for example), and the client cannot ask for the other version. All new processing is bounded
+(every character the link tests examine is charged to one work budget per conversion, words are bounded by length
+before anything reads them, and `mail_get` converts a message's HTML at most twice), and the new modules log nothing; a conversion that throws still yields empty text without a log line. *Test:*
+`test/unit/core/link-render.test.ts`, `body-text.test.ts`, `body-wiring.test.ts`, `content.test.ts`,
+`test/unit/mcp/render.test.ts` (the middle-aware and whole-body cap), `test/unit/protocols/mime-parse.test.ts` (the
+designed limit: header values keep the brackets), `list-unsubscribe.test.ts` (the field's mailto text), and the
+end-to-end test (C§22.8).
+
 ---
 
 ## 4. New risks and their mitigations
@@ -1498,6 +1626,8 @@ conformance case for create and update; an inspector fixture whose update body a
 | A config typo widens access | typecheck; strict zod; undeclared tags fail; duplicate ids drop both (SEC-94) |
 | Misleading labels or text injected through labels | owner config, sanitized, rendered inside the envelope |
 | A stale tool list after re-consent | call-time re-resolution |
+| A hostile `List-Unsubscribe` header smuggles a dangerous address to the client (an IP or internal host, userinfo, an odd port, a `javascript:` or `data:` URI, extra mail recipients) or names an allowlisted address as its unsubscribe address | strict validation, https and mailto only, at most two of each, the field absent when nothing passes; the server never opens or acts on an address (SEC-114, decision 49); the description tells the client to unsubscribe by mail with `mail_draft` only, never `mail_send` (an instruction, not enforced) |
+| Mail text imitates the server's notes in a body, or a body's link addresses are passed on with a dangerous scheme | note brackets neutralized in body, attachment and snippet text and in the field's mailto subject and body; counted sentinels with a no-notes fallback; addresses shown for `https:`, `http:`, `mailto:` and digit-only `tel:` only (SEC-115) |
 
 ---
 
@@ -1524,6 +1654,11 @@ These remain after the design and are accepted explicitly:
 10. **Fabricated ids inside a visible account.** Ids carry no MAC (decision 26), so an agent can try message or event ids
     it was never shown, within accounts it may already search.
 11. Every residual risk in `docs/SECURITY.md` §7 still applies.
+12. **A client acting on unsubscribe addresses.** The server shows sender-supplied unsubscribe addresses and tells the
+    client to show an https address to the owner and to unsubscribe by mail only with `mail_draft`; a client with its
+    own web tools can still open one, or use `mail_send` on a mailto address the owner did not ask for (a send to a
+    recipient not on the allowlist still becomes a draft; one to an allowlisted recipient goes out). Accepted by
+    decision 49; SEC-114.
 
 ---
 

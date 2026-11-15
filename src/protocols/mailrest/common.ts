@@ -2,7 +2,7 @@
 // hygiene, and the conversion of a message into the same DTOs the iCloud service returns. Every content field goes
 // through the same functions as iCloud mail (parseMessage, parseHeaderFields, untrusted, sanitizeHeaderValue).
 import { normalizeAddress } from '../../core/address';
-import { sanitizeText, untrusted, type UntrustedText } from '../../core/content';
+import { sanitizeBodyText, sanitizeText, untrusted, type UntrustedText } from '../../core/content';
 import { b64urlEncode } from '../../core/crypto';
 import { BridgeError } from '../../core/errors';
 import { LIMITS } from '../../core/limits';
@@ -104,10 +104,12 @@ export function structuredAddress(name: unknown, address: unknown): EmailAddress
   return { name: safeDisplayName(name), address: a };
 }
 
-/** A provider-made plain-text preview: sanitized, whitespace collapsed, ≤ snippetChars. Empty → null. */
+/** A provider-made plain-text preview: sanitized and its ⟪ ⟫ turned into « » (sanitizeBodyText, as every other snippet
+ *  and body; one character for one, so lengths and the cut do not move), whitespace collapsed, ≤ snippetChars.
+ *  Empty → null. */
 export function plainSnippet(s: unknown): UntrustedText | null {
   if (typeof s !== 'string') return null;
-  const flat = sanitizeText(s).replace(/\s+/g, ' ').trim();
+  const flat = sanitizeBodyText(s).replace(/\s+/g, ' ').trim();
   return flat.length === 0 ? null : untrusted(flat, LIMITS.snippetChars);
 }
 
@@ -138,7 +140,9 @@ export async function mapLimit<T, R>(items: readonly T[], n: number, fn: (item: 
   return out;
 }
 
-/** The MailMessage of a parsed message (same mapping as mail/service.ts `get`). */
+/** The MailMessage of a parsed message (same mapping as mail/service.ts `get`), plus `unsubscribe` as the LAST key, only
+ *  when the parse found usable List-Unsubscribe addresses (absent otherwise, never null). `body` is the parse's own
+ *  object, so a head-and-tail body keeps its `middleCut` flag for the result cap. */
 export function messageFromParsed(p: ParsedMessage, m: {
   id: string; folder: string; dateFallback: string | null; flags: MailFlags; sizeBytes: number;
 }): MailMessage {
@@ -151,11 +155,17 @@ export function messageFromParsed(p: ParsedMessage, m: {
     replyTo: capAddresses(p.replyTo, GET_ADDRESSES_MAX), bcc: capAddresses(p.bcc, GET_ADDRESSES_MAX),
     messageIdHeader: p.messageIdHeader, inReplyTo: p.inReplyTo, body: p.body, bodySource: p.bodySource,
     attachments, attachmentsComplete: p.attachmentsComplete && p.attachments.length <= ATTACHMENTS_LISTED_MAX,
+    ...(p.unsubscribe !== undefined ? { unsubscribe: p.unsubscribe } : {}),
   };
 }
 
-/** Headers kept when a large message is rebuilt from the provider's structured form (see synthesizeAndParse). */
-const SYNTH_HEADERS: ReadonlySet<string> = new Set(['from', 'to', 'cc', 'bcc', 'reply-to', 'subject', 'date', 'message-id', 'in-reply-to', 'references']);
+/** Headers kept when a large message is rebuilt from the provider's structured form (see synthesizeAndParse). Restated,
+ *  and tied to this set by tests, as SYNTH_HEADER_NAMES (./graph) and REBUILT_HEADER_NAMES (./gmail): change all together.
+ *  The two List-Unsubscribe names carry the unsubscribe field of a rebuilt message. */
+const SYNTH_HEADERS: ReadonlySet<string> = new Set([
+  'from', 'to', 'cc', 'bcc', 'reply-to', 'subject', 'date', 'message-id', 'in-reply-to', 'references',
+  'list-unsubscribe', 'list-unsubscribe-post',
+]);
 /** Largest body (UTF-16 units) taken from a large message's structured form. */
 const SYNTH_BODY_MAX = LIMITS.partialFetchBytes;
 
@@ -188,7 +198,10 @@ export async function synthesizeAndParse(input: {
   const content = (input.body?.content ?? '').slice(0, SYNTH_BODY_MAX);
   const raw = `${head}MIME-Version: 1.0\r\nContent-Type: ${kind}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${base64Lines(content)}`;
   const bytes = new TextEncoder().encode(raw);
-  const p = await parseMessage(bytes, { sizeBytes: bytes.byteLength, maxChars: input.maxChars });
+  // A body sliced at SYNTH_BODY_MAX has no known end: start-only cut (slice gives exactly min(length, max) units, so
+  // equal lengths mean nothing was sliced off).
+  const endKnown = content.length === (input.body?.content.length ?? 0);
+  const p = await parseMessage(bytes, { sizeBytes: bytes.byteLength, maxChars: input.maxChars, endKnown });
   const attachments: AttachmentMeta[] = input.attachments.slice(0, ATTACHMENTS_LISTED_MAX).map((a, index) => ({
     index,
     filename: a.filename === null ? null : untrusted(sanitizeText(a.filename).replace(/[\r\n]+/g, ' '), 255),

@@ -24,10 +24,29 @@ import { ALL_TOOLS, harness, LEGACY, listTools, post, readRpc, resetSeam } from 
 
 afterEach(() => resetSeam());
 
+// 2026-11-15, deliberate change (deploy step "unsubscribe and message bodies"): the mail_get DESCRIPTION was rewritten
+// to say what mail_get now returns (the unsubscribe field, the omitted-link marker, the start and end of a long body
+// joined by the middle marker, bodySource choosing the HTML version) and that the server never opens or acts on the
+// unsubscribe addresses. Only A, B, C and the mail_get digest moved (6298e19fd0da2cff → 86602747e624b4b6); every
+// other tool's digest and every input schema (mail_get's included) are unchanged.
+// 2026-11-15, second deliberate change, same step: the mail_get description now (1) lists the six notes the server
+// writes into a body as the only ones, and says that everything else in a body and every other text of the email,
+// unsubscribe included, comes from the email; (2) says an omitted address does not come back with a larger maxChars;
+// (3) says an https unsubscribe address is shown to the owner and never requested by the client, whatever oneClick says;
+// (4) says an unsubscribe by mail uses only a mailto entry of unsubscribe, never a link from the body, and only
+// mail_draft, never mail_send, with the address, subject and body told to the owner, who sends the draft. Why: a sender
+// can name an address on the owner's allowlist as its unsubscribe address, and mail_send would then send the sender's
+// subject and body from the owner's address with no draft. Only A, B, C and the mail_get digest moved
+// (86602747e624b4b6 → 4ecd897174fca83c); every other tool's digest and every input schema are unchanged.
+// 2026-11-15, third deliberate change, same step: one sentence of the mail_get description made exact. Some long link
+// addresses are now shown (one the email's plain part writes out; one of the last unsubscribe links), so "A long address
+// is left out ... does not bring it back." became "Most long addresses are left out ... does not bring them back." (the
+// note texts unchanged). Only A, B, C and the mail_get digest moved (4ecd897174fca83c → 7d432908269080e0); every other
+// tool's digest and every input schema are unchanged.
 const PINNED = {
-  A: 'eb31a95e9dba92d9d352021a0d861fb9d2affbcbcfd75a4e4e34f2a6fc6520a6',
-  B: 'cfcb551af804a482e9a5fe0bf69d73ff77d4a271b62dda5ac10f4ff1a20b3c09',
-  C: 'e4c3ab0cef2b89082a4cdcab113acdce904256f0b9ac4c92c58e05113b33de4f',
+  A: 'a7da1945787fc2c421ee0f5658b68b78ffa29927d27d06b59394f310576b2819',
+  B: 'c436877e09f938faca6239c0593f21bede2e44a7913a65f294ecdbe6d7125afd',
+  C: '4fc1036b046a38bda6f8e6beb6015c8d73e94f119447d8805740b43038c9713f',
 } as const;
 
 /** Answer A, per tool: name, title, hints (R readOnly, D destructive, I idempotent, O openWorld), input properties, digest. */
@@ -35,7 +54,7 @@ const DIGEST_A: readonly (readonly [string, string, string, string, string])[] =
   ['account_info', 'Account and bridge status', 'R-I-', '', '53e7a5260a994f21'],
   ['mail_list_folders', 'List mail folders', 'R-I-', 'account', 'a9d71a6915473b5e'],
   ['mail_search', 'Search mail', 'R-I-', 'account,folder,from,to,subject,text,since,before,unreadOnly,flaggedOnly,limit,cursor,includeSnippets', '2f8e0ed38cbd4365'],
-  ['mail_get', 'Read an email', 'R-I-', 'id,maxChars', '6298e19fd0da2cff'],
+  ['mail_get', 'Read an email', 'R-I-', 'id,maxChars', '7d432908269080e0'],
   ['mail_get_attachment', 'Read an email attachment', 'R-I-', 'id,index,maxChars', '4c3709c33057a99a'],
   ['mail_update', 'Flag, move or remove emails', '--I-', 'ids,markRead,flagged,trash,remove,moveTo,idempotencyKey', '7b003236062525ff'],
   ['mail_draft', 'Save an email draft', '----', 'to,cc,bcc,subject,body,replyToId,forwardId,quoteOriginal,idempotencyKey', '01f3ce5f59a745b7'],

@@ -1,6 +1,7 @@
 // Rendering, the untrusted envelope, the size cap and error mapping (DESIGN §6.3, §6.8; SEC-30, SEC-33, SEC-36).
 import { describe, expect, it } from 'vitest';
-import { untrusted } from '../../../src/core/content';
+import { cutHeadTail, MIDDLE_MARKER } from '../../../src/core/body-text';
+import { untrusted, type UntrustedText } from '../../../src/core/content';
 import { BridgeError, ERROR_MESSAGES, type ErrorCode } from '../../../src/core/errors';
 import { LIMITS } from '../../../src/core/limits';
 import { ENVELOPE_KEY, envelopeNotice, renderError, renderSuccess } from '../../../src/mcp/render';
@@ -158,5 +159,205 @@ describe('renderError (SEC-33)', () => {
   it('sanitizes detail strings', () => {
     const doc = JSON.parse(text(renderError(new BridgeError('outcome_unknown', { hint: `check Sent ⟦x⟧${ch(0x202e)}` }), CID)));
     expect(doc.error.hint).toBe('check Sent [x]');
+  });
+});
+
+describe('size cap with a head-and-tail body (UntrustedText.middleCut)', () => {
+  /** A body as the message parser makes it: cutHeadTail of `full` at `maxChars`, flag included. */
+  const headTail = (full: string, maxChars: number): UntrustedText => {
+    const c = cutHeadTail(full, maxChars);
+    expect(c.middleCut).toBe(true);
+    return { kind: 'untrusted', ...c };
+  };
+  /** Line-heavy text (JSON doubles every line feed) whose end is recognizable. */
+  const lineHeavy = (n: number): string => `${Array.from({ length: n }, (_, i) => `l${i}`).join('\n')}\nTHE END OF THE EMAIL`;
+  const bigShell = (body: UntrustedText): Record<string, unknown> => {
+    const addr = (i: number) => ({ name: `Display Name ${'n'.repeat(180)} ${i}`, address: `person${i}@example.org` });
+    const people = Array.from({ length: 50 }, (_, i) => addr(i));
+    return {
+      ...fakeMessage({ body, subject: untrusted('S'.repeat(998), 998) }),
+      from: people, to: people, cc: people, bcc: people, replyTo: people,
+      attachments: Array.from({ length: 100 }, (_, i) => ({
+        index: i, filename: untrusted(`${'f'.repeat(250)}.${i}`, 255), mimeType: 'text/plain', sizeBytes: 1, inline: false, readable: true,
+      })),
+    };
+  };
+
+  it('a body at the maximum maxChars beside many large fields keeps its start, the marker and its end, and fits', () => {
+    const full = lineHeavy(60_000);
+    const body = headTail(full, 100_000);
+    const out = text(renderSuccess('mail_get', { account: 'icloud', ...bigShell(body) }, NONCE));
+    expect(out.length).toBeLessThanOrEqual(LIMITS.maxResultChars);
+    const doc = JSON.parse(out);
+    expect(doc.resultTruncated).toBe(true);
+    const b = doc.result.body;
+    expect(Object.keys(b)).toEqual(['text', 'truncated', 'originalChars']);   // the flag is never rendered
+    expect(b.truncated).toBe(true);
+    expect(b.originalChars).toBe(full.length);
+    expect(b.text.length).toBeLessThan(body.text.length);
+    expect(count(b.text, MIDDLE_MARKER)).toBe(1);
+    expect(b.text.endsWith('\nTHE END OF THE EMAIL')).toBe(true);
+    expect(full.startsWith(b.text.slice(0, b.text.indexOf(MIDDLE_MARKER)))).toBe(true);
+    expect(full.endsWith(b.text.slice(b.text.indexOf(MIDDLE_MARKER) + MIDDLE_MARKER.length))).toBe(true);
+    // The same text without the flag is cut from the end, as every other text: its end is gone.
+    const plain = JSON.parse(text(renderSuccess('mail_get', { account: 'icloud', ...bigShell({ ...body, middleCut: undefined }) }, NONCE))).result.body.text;
+    expect(plain.endsWith('THE END OF THE EMAIL')).toBe(false);
+    expect(body.text.startsWith(plain)).toBe(true);
+  });
+
+  it('escaping that expands (quotes, backslashes, line feeds, lone surrogates) and several flagged texts among unflagged ones: always fits', () => {
+    const units = ['"', '\\', '\n', '\t', String.fromCharCode(0xd800), 'a', ch(0x1f600), '<'];
+    const gen = (seed: number, n: number): string => {
+      let s = seed;
+      let o = '';
+      for (let i = 0; i < n; i++) {
+        s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+        o += units[s % units.length];
+      }
+      return `${o}END${seed}`;
+    };
+    const bodies = [1, 2, 3].map((k) => gen(k, 90_000));
+    const flagged = bodies.map((f) => headTail(f, 60_000));
+    const data = {
+      a: flagged[0], b: { nested: [flagged[1], untrusted(gen(7, 50_000), 50_000)] }, c: flagged[2],
+      d: Array.from({ length: 30 }, (_, i) => untrusted(gen(10 + i, 4_000), 4_000)),
+    };
+    for (const max of [8_000, 30_000, 120_000]) {
+      const out = text(renderSuccess('mail_get', data, NONCE, max));
+      expect(out.length).toBeLessThanOrEqual(max);
+      const doc = JSON.parse(out);
+      expect(doc.resultTruncated).toBe(true);
+      for (const [i, node] of [doc.result.a, doc.result.b.nested[0], doc.result.c].entries()) {
+        if (node.text.length < MIDDLE_MARKER.length + 2) continue;
+        expect(count(node.text, MIDDLE_MARKER)).toBe(1);
+        expect(node.text.endsWith(`END${i + 1}`)).toBe(true);
+      }
+    }
+  });
+
+  it('the shortening never grows as the limit shrinks: each text\'s rendered length is non-decreasing in the limit', () => {
+    const full = lineHeavy(40_000);
+    const data = { account: 'icloud', ...fakeMessage({ body: headTail(full, 100_000), snippet: untrusted('s'.repeat(30_000), 30_000) }) };
+    let prevBody = -1;
+    let prevSnippet = -1;
+    for (let max = 2_000; max <= 260_000; max += 4_987) {
+      const out = text(renderSuccess('mail_get', data, NONCE, max));
+      expect(out.length).toBeLessThanOrEqual(max);
+      const doc = JSON.parse(out);
+      const b = JSON.stringify(doc.result.body.text).length;
+      const s = JSON.stringify(doc.result.snippet.text).length;
+      expect(b).toBeGreaterThanOrEqual(prevBody);
+      expect(s).toBeGreaterThanOrEqual(prevSnippet);
+      prevBody = b;
+      prevSnippet = s;
+      if (doc.result.body.text.length >= MIDDLE_MARKER.length + 2 && doc.resultTruncated === true) {
+        expect(doc.result.body.text.endsWith('THE END OF THE EMAIL')).toBe(true);
+      }
+    }
+  });
+
+  it('a flag on a text without exactly one marker shortens it from the end, as before', () => {
+    const out = text(renderSuccess('mail_get', { body: { kind: 'untrusted', text: 'x'.repeat(200_000), truncated: true, originalChars: 200_000, middleCut: true } }, NONCE));
+    const doc = JSON.parse(out);
+    expect(doc.result.body.text).toBe('x'.repeat(doc.result.body.text.length));
+    expect(out.length).toBeLessThanOrEqual(LIMITS.maxResultChars);
+  });
+});
+
+describe('size cap with a whole body (UntrustedText.wholeText: an uncut body whose end is known)', () => {
+  /** A body as the message parser flags it: it fitted its budget, so it has no marker. */
+  const whole = (full: string): UntrustedText => ({ kind: 'untrusted', text: full, truncated: false, originalChars: full.length, wholeText: true });
+  /** Line-heavy text (every other character a line feed, which JSON doubles) whose end is recognizable. */
+  const lineHeavy = (n: number): string => `${'x\n'.repeat(n)}THE END OF THE EMAIL`;
+
+  it('a whole body over the cap keeps its start, one marker and its end; the flag is never rendered; without it the end is lost', () => {
+    const full = lineHeavy(45_000);
+    expect(full.length).toBeLessThanOrEqual(LIMITS.bodyCharsMax);
+    expect(JSON.stringify(full).length).toBeGreaterThan(LIMITS.maxResultChars);
+    const out = text(renderSuccess('mail_get', { account: 'icloud', ...fakeMessage({ body: whole(full) }) }, NONCE));
+    expect(out.length).toBeLessThanOrEqual(LIMITS.maxResultChars);
+    expect(out).not.toContain('wholeText');
+    const doc = JSON.parse(out);
+    expect(doc.resultTruncated).toBe(true);
+    const b = doc.result.body;
+    expect(Object.keys(b)).toEqual(['text', 'truncated', 'originalChars']);
+    expect(b).toMatchObject({ truncated: true, originalChars: full.length });
+    expect(count(b.text, MIDDLE_MARKER)).toBe(1);
+    expect(b.text.endsWith('\nTHE END OF THE EMAIL')).toBe(true);
+    expect(full.startsWith(b.text.slice(0, b.text.indexOf(MIDDLE_MARKER)))).toBe(true);
+    expect(full.endsWith(b.text.slice(b.text.indexOf(MIDDLE_MARKER) + MIDDLE_MARKER.length))).toBe(true);
+    const plain = JSON.parse(text(renderSuccess('mail_get', { account: 'icloud', ...fakeMessage({ body: untrusted(full, 200_000) }) }, NONCE))).result.body;
+    expect(plain.text.endsWith('THE END OF THE EMAIL')).toBe(false);
+    expect(full.startsWith(plain.text)).toBe(true);
+  });
+
+  it('a flagged body that fits is rendered exactly as an unflagged one', () => {
+    const full = lineHeavy(500);
+    const a = text(renderSuccess('mail_get', { body: whole(full) }, NONCE));
+    expect(a).toBe(text(renderSuccess('mail_get', { body: { kind: 'untrusted', text: full, truncated: false, originalChars: full.length } }, NONCE)));
+    expect(JSON.parse(a).result.body).toEqual({ text: full, truncated: false });
+  });
+
+  it('under heavy pressure: below a per-text cap of 1,000 only the start (at most 717 characters), from 1,000 the end too', () => {
+    const full = `${'s'.repeat(30_000)}${'e'.repeat(30_000)}`;
+    const shell = text(renderSuccess('mail_get', { body: untrusted('', 10) }, NONCE)).length;
+    for (const [max, form] of [[shell + 600, 'start'], [shell + 990, 'start'], [shell + 1_100, 'both'], [shell + 5_000, 'both']] as const) {
+      const out = text(renderSuccess('mail_get', { body: whole(full) }, NONCE, max));
+      expect(out.length).toBeLessThanOrEqual(max);
+      const b = JSON.parse(out).result.body;
+      expect(b).toMatchObject({ truncated: true, originalChars: 60_000 });
+      if (form === 'start') {
+        expect(b.text).toBe('s'.repeat(b.text.length));
+        expect(b.text.length).toBeLessThanOrEqual(717);
+      } else {
+        expect(count(b.text, MIDDLE_MARKER)).toBe(1);
+        expect(b.text.endsWith('e')).toBe(true);
+      }
+    }
+  });
+
+  it('the shortening never grows as the limit shrinks: each text\'s rendered length is non-decreasing in the limit', () => {
+    const full = lineHeavy(45_000);
+    const data = { account: 'icloud', ...fakeMessage({ body: whole(full), snippet: untrusted('s'.repeat(30_000), 30_000) }) };
+    let prevBody = -1;
+    let prevSnippet = -1;
+    for (let max = 2_000; max <= 260_000; max += 4_987) {
+      const out = text(renderSuccess('mail_get', data, NONCE, max));
+      expect(out.length).toBeLessThanOrEqual(max);
+      const doc = JSON.parse(out);
+      const b = JSON.stringify(doc.result.body.text).length;
+      const s = JSON.stringify(doc.result.snippet.text).length;
+      expect(b).toBeGreaterThanOrEqual(prevBody);
+      expect(s).toBeGreaterThanOrEqual(prevSnippet);
+      prevBody = b;
+      prevSnippet = s;
+      if (doc.result.body.text.length >= 1_000 && doc.result.body.text !== full) expect(doc.result.body.text.endsWith('THE END OF THE EMAIL')).toBe(true);
+    }
+  });
+
+  it('beside a head-and-tail body and many plain texts, with escaping that expands: always fits, each body keeps its end', () => {
+    const units = ['"', '\\', '\n', '\t', String.fromCharCode(0xd800), 'a', ch(0x1f600), '<'];
+    const gen = (seed: number, n: number): string => {
+      let s = seed;
+      let o = '';
+      for (let i = 0; i < n; i++) {
+        s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+        o += units[s % units.length];
+      }
+      return `${o}END${seed}`;
+    };
+    const middle = { kind: 'untrusted' as const, ...cutHeadTail(gen(1, 90_000), 60_000) };
+    const data = { a: whole(gen(2, 60_000)), b: middle, c: Array.from({ length: 20 }, (_, i) => untrusted(gen(10 + i, 4_000), 4_000)) };
+    for (const max of [8_000, 30_000, 120_000]) {
+      const out = text(renderSuccess('mail_get', data, NONCE, max));
+      expect(out.length).toBeLessThanOrEqual(max);
+      const doc = JSON.parse(out);
+      expect(doc.resultTruncated).toBe(true);
+      for (const [node, end] of [[doc.result.a, 'END2'], [doc.result.b, 'END1']] as const) {
+        if (node.text.length < 1_000) continue;
+        expect(count(node.text, MIDDLE_MARKER)).toBe(1);
+        expect(node.text.endsWith(end)).toBe(true);
+      }
+    }
   });
 });

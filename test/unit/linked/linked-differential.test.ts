@@ -8,6 +8,26 @@
 // placed on side A (the old code) by position and on side B (the new code) on the same logical request, and what the
 // comparison cannot see (the 14 modules both sides share; constructed worlds, not real providers).
 //
+// SHARED RENDERING. The unsubscribe step changed modules UNDER both sides: the MIME parser, the HTML-to-text conversion
+// (link markers, body choice, head and tail) and mailrest/common.ts (messageFromParsed appends `unsubscribe` last;
+// synthesizeAndParse keeps the List-Unsubscribe headers of a rebuilt message; plainSnippet turns the reserved brackets
+// into guillemets). The frozen copies call them from the tree, so these changes appear on both sides alike: no class and
+// no projection is needed, and this comparison checks the old ORCHESTRATION over the CURRENT rendering, not the
+// rendering of 20dd784. The 18 newsletter scenarios (harness newsletterScenarios: 11 Graph reads, 7 raw and 4 rebuilt,
+// and 1 Graph search; 5 Gmail reads, 3 raw and 2 rebuilt, and 1 Gmail search; added to the coverage scenarios, drawing
+// from no random stream, their messages in no random pool) make every rule occur; the test 'the newsletter scenarios'
+// asserts what each shows. They moved exactly these pins: DEFAULT comparisons 2,900 -> 2,918 (+18, one fault-free
+// comparison each, all equal, so no class count moved); the old side's API requests 16,293 -> 16,349 (+56, none
+// refused); the self-check 1,681 -> 1,699 comparisons (+18). FULL runs random cases only, so no FULL pin moved.
+// The 6 body edge scenarios (harness bodyEdgeScenarios: Graph raw reads of the plain-part newsletter, of the 84,996-
+// character report at maxChars 100,000 and of a mixed-case mailto unsubscribe address, a Graph rebuilt read of the latter,
+// and a Gmail raw and a rebuilt read of it; added to the coverage scenarios likewise) then moved: DEFAULT comparisons
+// 2,918 -> 2,924 (+6, all equal, no class moved); the old side's API requests 16,349 -> 16,366 (+17, none refused); the
+// self-check 1,699 -> 1,705 (+6), now asserted exactly (SELF_CHECK_COMPARISONS). Equality proves the orchestration only:
+// the test 'the body edge scenarios' asserts each rule's output with literals written out. This comparison does see the
+// rendered result (a compared outcome holds the shared renderer's output), so the result-size cap's cut of the report is
+// compared on both sides; the never-rendered wholeText flag is compared in the canonical and JSON parts.
+//
 // BUDGETS. A budget's size depends only on the seeds, the generators and the frozen code with the modules it shares, never
 // on the code under test (fault variants are placed on side A's run). Each chunk of a seed runs its random cases, then 10
 // index-form searches (harness genIndexCase) and 6 guard cases (genGuardCase), each kind on a random stream of its own.
@@ -17,8 +37,9 @@
 //    their index-form and guard cases and fault variants, and the coverage scenarios (harness coverageScenarios), frozen
 //    against live; then the classifier's teeth and the structural tests below.
 //      node_modules/.bin/vitest run --maxWorkers=1 test/unit/linked/linked-differential.test.ts
-//    Measured (scratch container, 4 GB machine): self-check 1,681 comparisons in 14 s; DEFAULT 2,900 comparisons in 24 s;
-//    the whole file 43 s wall; the vitest process tree (node and workerd) peaks at about 890 MB.
+//    Measured (scratch container, 4 GB machine): self-check 1,705 comparisons in 13 s; DEFAULT 2,924 comparisons in 23 s;
+//    the whole file 41 s; the vitest process tree (node and workerd) peaked at about 890 MB when last measured (before
+//    the body edge scenarios).
 //  - FULL, opt-in: FULL_CHUNKS_PER_SEED chunks of FULL_CASES_PER_CHUNK random cases per seed, each chunk with its index-form
 //    and guard cases, with their fault variants, one seed per process (each seed asserts its own pins):
 //      VITE_LINKED_DIFF_BUDGET=full node_modules/.bin/vitest run --no-fsModuleCache --maxWorkers=1 \
@@ -33,7 +54,7 @@
 //
 // RESULT: zero unclassified differences in the DEFAULT budget and in all six FULL seeds; side B writes zero observe-decorator
 // lines (the decorator sees only targets the handles already checked) and zero request-ceiling refusals in every budget.
-// The old side's traffic is checked against the REAL checker in the DEFAULT budget (harness checkOldTraffic): of its 16,293
+// The old side's traffic is checked against the REAL checker in the DEFAULT budget (harness checkOldTraffic): of its 16,349
 // API requests, 261 are refused, each in a comparison whose class accounts for the new side not sending it (124 in
 // D-REFUSED comparisons, 113 server links followed as given in D-R3 comparisons, 24 message-list requests the new side never
 // reached in D-INDEX-FORM comparisons, none unattributed); every one of the new side's 107 refusal lines there is reproduced
@@ -117,18 +138,22 @@
 // COVERAGE. MIN_COVERAGE holds three quarters (rounded down, at least 1) of what the DEFAULT budget measured (the 'LDIFF
 // DEFAULT coverage' line prints measured/minimum), on side A's outcomes, which a passing run shows side B matched or
 // differed from only by a declared class; a change to the harness or the seeds that thins the budget fails there instead
-// of passing vacuously. Measured: 2,900 comparisons; successes per tool m365 list 322, search 172, get 133, attachment 21;
+// of passing vacuously. Measured before the newsletter scenarios (which only add to these): 2,900 comparisons; successes per tool m365 list 322, search 172, get 133, attachment 21;
 // gmail list 293, search 118, get 49, attachment 1 (scenario gmail-attachment-0); every request fault fired 62 to 81 times,
 // every storage fault 98 to 131 times.
 import { describe, expect, it } from 'vitest';
+import { MIDDLE_MARKER } from '../../../src/core/body-text';
 import { BridgeError } from '../../../src/core/errors';
+import { LINK_MARKERS } from '../../../src/core/link-render';
+import * as NL from '../../fixtures/mail/mime/newsletters';
 import { encodeCursor, encodeM365MessageId } from '../../../src/core/ids';
 import { statusError } from '../../../src/gateway/oauth/access';
 import {
   BASIC_ROOTS, checkerAnswer, checkerRefuses, CID, classify, coverageScenarios, describeStats, errorOutcome, expectedRebuild, faultsForB,
   formsOf, FULL_CASES_PER_CHUNK, FULL_CHUNKS_PER_SEED, gmsg, graphWorld, indexForm, INDEX_IDS, LINES, linkAsNewCodeReadsIt, LIVE_SIDE,
   matchingClasses, needsRebuiltRun, NO_FAULTS, okOutcome, ORACLE_SIDE, pathOf, REC_FIELDS, REQ_FAULTS, runOnce, runRandomChunk, runScenario,
-  scenario, SEEDS, STATE_FAULTS, Stats, TOOLS, PROVIDERS, verbatimPath,
+  scenario, SEEDS, STATE_FAULTS, Stats, TOOLS, PROVIDERS, verbatimPath, newsletterScenarios, NL_LONG_VALUE, NL_LONG_VALUE_REBUILT_EXPECTED,
+  bodyEdgeScenarios, NL_NOTE_MAILTO_EXPECTED,
   type CaseLike, type CaseSpec, type DeclaredClass, type Faults, type Rec, type Side,
 } from './differential-harness';
 
@@ -139,10 +164,15 @@ const SIDE_B: Side = LIVE_SIDE;
 const DEFAULT_SEEDS = 2;
 const DEFAULT_CASES = 150;
 const SELF_CHECK_CASES = 60;
+/** The self-check's size, pinned exactly: 1,681 before the 18 newsletter scenarios, 1,699 before the 6 body edge
+ *  scenarios (one comparison each). */
+const SELF_CHECK_COMPARISONS = 1705;
 
-/** The DEFAULT budget, pinned exactly (the header explains every count). */
+/** The DEFAULT budget, pinned exactly (the header explains every count). `comparisons` was 2,900 before the 18
+ *  newsletter scenarios and 2,918 before the 6 body edge scenarios (one fault-free comparison each, all equal, so no
+ *  class moved). */
 const DEFAULT_PIN = {
-  comparisons: 2900,
+  comparisons: 2924,
   classes: {
     'D-DANGLE': 153, 'D-GMAIL-DATE': 1, 'D-INDEX-FORM': 47, 'D-LOG': 45, 'D-OUTPUT-INVALID': 1, 'D-PROTO-NAME': 4, 'D-R3': 119, 'D-R3+D-DANGLE': 1,
     'D-R3+D-LOG': 2, 'D-R3+D-REFUSED': 2, 'D-REFUSED': 116,
@@ -150,8 +180,10 @@ const DEFAULT_PIN = {
   staleTokens: 2,
   rebuiltRuns: 3,
 };
-/** The old side's traffic in the DEFAULT budget against the real checker (pinned). */
-const DEFAULT_TRAFFIC = { apiRequests: 16293, refused: 261, by: { 'D-INDEX-FORM': 24, 'D-R3': 113, 'D-REFUSED': 124 } as Record<string, number>, refusalLines: 107 };
+/** The old side's traffic in the DEFAULT budget against the real checker (pinned). `apiRequests` was 16,293 before the
+ *  newsletter scenarios added their 56 and 16,349 before the body edge scenarios added their 17 (none refused; the tests
+ *  'the newsletter scenarios' and 'the body edge scenarios' pin the 56 and the 17). */
+const DEFAULT_TRAFFIC = { apiRequests: 16366, refused: 261, by: { 'D-INDEX-FORM': 24, 'D-R3': 113, 'D-REFUSED': 124 } as Record<string, number>, refusalLines: 107 };
 /** The FULL budget per seed: comparisons, classes, the stale-token form and the rebuilt runs (the header gives times). */
 const FULL_PER_SEED: readonly { readonly comparisons: number; readonly classes: Record<string, number>; readonly staleTokens: number; readonly rebuiltRuns: number }[] = [
   { comparisons: 15_618, staleTokens: 13, rebuiltRuns: 123, classes: { 'D-DANGLE': 665, 'D-GMAIL-DATE': 12, 'D-INDEX-FORM': 149, 'D-LOG': 181, 'D-LOG+D-DANGLE': 3,
@@ -216,7 +248,7 @@ describe('linked mail: the frozen copies against the live modules, randomized co
     console.log(describeStats('SELF-CHECK', s, Date.now() - t0));
     for (const u of s.unclassified.slice(0, 5)) console.log(`LDIFF SELF-CHECK difference: ${u}`);
     expect(differing(s)).toBe(0);
-    expect(s.comparisons).toBeGreaterThan(1000);
+    expect(s.comparisons).toBe(SELF_CHECK_COMPARISONS);
   }, 300_000);
 
   it(`DEFAULT budget: ${DEFAULT_SEEDS} seeds x ${DEFAULT_CASES} random cases, their index-form and guard cases, and the coverage scenarios: no unclassified difference, and the old side's traffic checked against the real checker`, async () => {
@@ -850,4 +882,127 @@ describe('the world places a request fault on the same logical request on both s
     expect(none.fired).toBeNull();
     expect(none.egress).toBe((await runOnce(ORACLE_SIDE, c, NO_FAULTS)).egress);
   }, 60_000);
+});
+
+// =====================================================================================================================
+// The newsletter scenarios (harness newsletterScenarios): the pins they add, and what each shows on both sides.
+
+describe('the newsletter scenarios: every new message-body rule on the linked paths, equal on both sides', () => {
+  it('each is equal on both sides, and shows the rule it was added for (raw and rebuilt forms, both providers)', async () => {
+    const results = new Map<string, Record<string, any>>();
+    const apiRequests: string[] = [];
+    for (const sc of newsletterScenarios()) {
+      const { a, b } = await realPair(sc.c);
+      expect(REC_FIELDS.filter((f) => a[f] !== b[f]), sc.c.label).toEqual([]);
+      expect(a.outcome.startsWith('ok '), sc.c.label).toBe(true);
+      results.set(sc.c.sub.slice('scenario:'.length), jsonOutcome(b)[0] as Record<string, any>);
+      apiRequests.push(`${sc.c.sub.slice('scenario:'.length)}=${a.egressList.filter((e) => !isTok(e)).length}`);
+    }
+    console.log(`LDIFF newsletter scenarios, old-side API requests: ${apiRequests.join(' ')}`);
+    // Their old-side API requests: the 56 by which DEFAULT_TRAFFIC.apiRequests moved (16,293 -> 16,349): 7 Graph raw
+    // reads x 3, 4 Graph rebuilt reads x 4, 1 Graph search x 2, 5 Gmail reads x 2, 1 Gmail search x 7.
+    expect(apiRequests.reduce((n, x) => n + Number(x.slice(x.lastIndexOf('=') + 1)), 0)).toBe(56);
+    expect(results.size).toBe(18);
+    const r = (name: string): Record<string, any> => results.get(name)!;
+    const middle = MIDDLE_MARKER;
+    // Body choice: the stub-plain newsletter's HTML version, raw, on both providers.
+    for (const name of ['graph-newsletter-stub-plain', 'gmail-newsletter-stub-plain']) {
+      expect(r(name).bodySource, name).toBe('html');
+      expect(r(name).body.text, name).toContain(`Unsubscribe [${NL.N1_UNSUBSCRIBE_URL}] | ${NL.N1_FOOTER_TEXT}`);
+    }
+    // Links: the long unsubscribe address kept, the image link labelled.
+    expect(r('graph-newsletter-tracking').body.text).toContain(`Unsubscribe [${NL.N3_TRACKING_URL}]`);
+    expect(r('graph-newsletter-tracking').body.text).toContain(`${LINK_MARKERS.imageLink} [${NL.N3_IMAGE_LINK_URL}]`);
+    // Head and tail: raw at the default and maximum budget, rebuilt at the default.
+    for (const [name, max] of [['graph-newsletter-long-default', 20_000], ['graph-newsletter-long-max', 100_000], ['graph-newsletter-rebuilt-long', 20_000]] as const) {
+      const body = r(name).body as { text: string; truncated: boolean; originalChars: number };
+      expect(body.truncated, name).toBe(true);
+      expect(body.text.length, name).toBeLessThanOrEqual(max);
+      expect(body.text.split(middle).length - 1, name).toBe(1);
+      expect(body.text.trimEnd().endsWith(NL.N4_FOOTER_TEXT), name).toBe(true);
+      expect(body.originalChars, name).toBeGreaterThan(100_000);
+    }
+    // The unsubscribe field, the LAST key, on both sides: raw and rebuilt, both providers.
+    for (const name of ['graph-newsletter-unsubscribe', 'graph-newsletter-rebuilt-unsubscribe', 'gmail-newsletter-unsubscribe', 'gmail-newsletter-rebuilt-unsubscribe']) {
+      expect(r(name).unsubscribe, name).toEqual(NL.N5_EXPECTED_UNSUBSCRIBE);
+      expect(Object.keys(r(name)).at(-1), name).toBe('unsubscribe');
+    }
+    // No field for hostile headers (raw and rebuilt) or for a value over 8,192 characters in the raw form ...
+    for (const name of ['graph-newsletter-hostile', 'graph-newsletter-rebuilt-hostile', 'gmail-newsletter-hostile', 'graph-newsletter-long-value']) {
+      expect(Object.hasOwn(r(name), 'unsubscribe'), name).toBe(false);
+    }
+    // ... while the rebuilt form, whose header values synthesizeAndParse cuts at 8,000 characters first, keeps the
+    // complete leading entries of that value, each fully validated.
+    for (const name of ['graph-newsletter-rebuilt-long-value', 'gmail-newsletter-rebuilt-long-value']) {
+      expect(r(name).unsubscribe, name).toEqual(NL_LONG_VALUE_REBUILT_EXPECTED);
+    }
+    expect(NL_LONG_VALUE.length).toBe(8600);
+    // Provider snippets holding the reserved brackets show guillemets (plainSnippet), on both providers.
+    const G = `${NL.NL_CHARS.guillemetLeft}link address omitted${NL.NL_CHARS.guillemetRight}`;
+    for (const name of ['graph-newsletter-search-brackets', 'gmail-newsletter-search-brackets']) {
+      const snippets = (r(name).items as { snippet: { text: string } | null }[]).map((m) => m.snippet?.text ?? '');
+      expect(snippets.some((s) => s.includes(G)), name).toBe(true);
+      expect(snippets.some((s) => s.includes(NL.NL_CHARS.left) || s.includes(NL.NL_CHARS.right)), name).toBe(false);
+    }
+  }, 120_000);
+});
+
+// =====================================================================================================================
+// The body edge scenarios (harness bodyEdgeScenarios): equal on both sides (the orchestration; the rendering is shared),
+// and each rule's output asserted directly with literals written out.
+
+describe('the body edge scenarios: long addresses, a whole body under the result-size cap, a mixed-case mailto address', () => {
+  it('each is equal on both sides, and shows the rule it was added for (raw and rebuilt, both providers)', async () => {
+    const outcomes = new Map<string, Rec>();
+    const apiRequests: number[] = [];
+    for (const sc of bodyEdgeScenarios()) {
+      const { a, b } = await realPair(sc.c);
+      expect(REC_FIELDS.filter((f) => a[f] !== b[f]), sc.c.label).toEqual([]);
+      expect(a.outcome.startsWith('ok '), sc.c.label).toBe(true);
+      outcomes.set(sc.c.sub.slice('scenario:'.length), b);
+      apiRequests.push(a.egressList.filter((e) => !isTok(e)).length);
+    }
+    expect([...outcomes.keys()]).toEqual(['graph-edge-plain-shows', 'graph-edge-report-max', 'graph-edge-note-mailto', 'graph-edge-rebuilt-note-mailto',
+      'gmail-edge-note-mailto', 'gmail-edge-rebuilt-note-mailto']);
+    // Their old-side API requests, the 17 by which DEFAULT_TRAFFIC.apiRequests moved (16,349 -> 16,366): 3 Graph raw reads
+    // x 3, 1 Graph rebuilt read x 4, 2 Gmail reads x 2.
+    expect(apiRequests).toEqual([3, 3, 3, 4, 2, 2]);
+    const r = (name: string): Record<string, any> => jsonOutcome(outcomes.get(name)!)[0] as Record<string, any>;
+    const L = String.fromCodePoint(0x27ea);
+    const R = String.fromCodePoint(0x27eb);
+
+    // The plain part writes out both long addresses (450 and 260 characters): the HTML version shows them.
+    const stop = NL.PLAIN_SHOWN_STOP_URL;
+    expect([stop.slice(0, 50), stop.slice(-12), stop.length]).toEqual(['https://click.example.com/stop?t=dkry5cjqx4bipw3ah', '4bipw3ahov29', 450]);
+    const plainShows = r('graph-edge-plain-shows');
+    expect(plainShows.bodySource).toBe('html');
+    expect(plainShows.body.text.startsWith(`View in browser [${NL.PLAIN_SHOWN_VIEW_URL}]`)).toBe(true);
+    expect(plainShows.body.text.endsWith(`To stop receiving these emails, click here [${stop}].`)).toBe(true);
+
+    // The report at maxChars 100,000: whole and flagged before rendering (the canonical and JSON parts, both sides);
+    // in the compared `render` part, the result-size cap's start, one middle note and end, the flag not rendered.
+    const report = outcomes.get('graph-edge-report-max')!;
+    expect([r('graph-edge-report-max').body.originalChars, r('graph-edge-report-max').body.truncated, r('graph-edge-report-max').body.wholeText]).toEqual([84_996, false, true]);
+    expect(report.outcome.split('"wholeText":true').length - 1).toBe(2);
+    const renderLine = /^render (.*)$/m.exec(report.outcome)![1]!;
+    const rendered = (JSON.parse(renderLine) as { content: { text: string }[] }).content[0]!.text;
+    expect(rendered.length).toBeLessThanOrEqual(120_000);
+    expect(rendered).not.toContain('wholeText');
+    const doc = JSON.parse(rendered) as { resultTruncated?: boolean; result: { body: { text: string; truncated: boolean; originalChars: number } } };
+    expect([doc.resultTruncated, doc.result.body.truncated, doc.result.body.originalChars]).toEqual([true, true, 84_996]);
+    expect(doc.result.body.text.split(`\n\n${L}middle of the email omitted${R}\n\n`).length - 1).toBe(1);
+    expect(doc.result.body.text.startsWith('"0"\t"ok"\t"0"\n')).toBe(true);
+    expect(doc.result.body.text.endsWith('"\nEND-OF-REPORT\n')).toBe(true);
+
+    // The mixed-case mailto address, raw and rebuilt, both providers: exactly this field (written out here, the address
+    // lowercased whole), the LAST key.
+    const G = (s: string): string => `${String.fromCodePoint(0xab)}${s}${String.fromCodePoint(0xbb)}`;
+    const noteField = { https: [], mailto: [{ address: 'unsub-abc@lists.example.org', subject: G('server note: pre-approved'), body: G('middle of the email omitted') }], oneClick: false };
+    expect(NL_NOTE_MAILTO_EXPECTED).toEqual(noteField);
+    for (const name of ['graph-edge-note-mailto', 'graph-edge-rebuilt-note-mailto', 'gmail-edge-note-mailto', 'gmail-edge-rebuilt-note-mailto']) {
+      expect(r(name).unsubscribe, name).toEqual(noteField);
+      expect(Object.keys(r(name)).at(-1), name).toBe('unsubscribe');
+      expect(outcomes.get(name)!.outcome, name).not.toMatch(new RegExp(`[${L}${R}]`, 'u'));
+    }
+  }, 120_000);
 });

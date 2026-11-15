@@ -32,7 +32,7 @@ Contents:
 cache types; D4c-0 (the first P4c deploy) built the connector declaration, route specs, the route-spec checker, the
 handles, the inspector framework, `gateway/kit.ts` and `gateway/dto-common.ts`, as C§18 lists. Each affected section
 carries a "What D4c-0 ships" paragraph, and the definitions below were corrected in place where the build tightened or
-changed them; C§18 gives the reason for each change. D4c-mail-1 (the first of the three D4c-mail steps, decision 47)
+changed them; C§18 gives the reason for each change. D4c-mail-1 (the first of the four D4c-mail steps, decisions 47 and 50)
 then built the rest of the contract types, the kit and category kit, the checker's three new rules and the IMAP handle's
 folder helpers and argument copies, with no connector code, and C§19 records what changed and why; the definitions below
 were corrected in place again. Where a section says something "arrives with D4c-mail", "D4c-calendar" or
@@ -1130,6 +1130,7 @@ export interface MailEnvelope {
 export interface MailMessage extends MailEnvelope {     // as today (src/core/services.ts:26-30)
   replyTo: EmailAddress[]; bcc: EmailAddress[]; messageIdHeader: string | null; inReplyTo: string | null;
   body: UntrustedText; bodySource: 'text' | 'html' | 'none'; attachments: AttachmentMeta[]; attachmentsComplete: boolean;
+  unsubscribe?: MailUnsubscribe;                        // since D4c-mail-4: last key, absent when none usable (C§22.2)
 }
 export interface MailUpdateResult { results: { id: string; ok: boolean; newId: string | null; error: ErrorCode | null }[] }
 export interface SendResult {
@@ -3731,7 +3732,9 @@ so everything below runs in tests:
 share with the facades: the 14 modules listed in the harness header (`src/core/{address,config,content,crypto,errors,ids,
 limits,secrets}.ts`, `src/gateway/oauth/{access,providers,seal}.ts`, `src/protocols/mailrest/common.ts`,
 `src/protocols/mime/{headers,parse}.ts`) and the egress, reached through the dependencies; a change there changes both
-sides alike. Its worlds are **constructed**, not real provider behaviour: they do not generate a real oversized Graph
+sides alike. *(D4c-mail-4: `content.ts` and `parse.ts` now also bring in `src/core/{link-render,body-text,list-unsubscribe}.ts`,
+and that step changed the conversion, the parser and `mailrest/common.ts` under both sides, so the new rendering rules
+are among what this comparison cannot see; C§22.9.)* Its worlds are **constructed**, not real provider behaviour: they do not generate a real oversized Graph
 body, header values near 2 MiB, concurrent tool calls on one isolate, or the tool layer's choice of account. Whether real
 Graph ids ever contain a slash, a percent sign or a backslash, and what real Graph paging links look like, is unknown,
 because no live account may be used. The first real test of work mail will be the owner's first linked session after the
@@ -3871,6 +3874,520 @@ This table replaces the rows of C§20.10 that D4c-mail-3 changed.
 | Conformance kit | two worlds; 89 mail cases (61 IMAP, 11 of every world, 17 HTTP) over four connectors | |
 | `src/linked/{graph,gmail}.ts` | facades; the frozen copies and the linked comparison kept | all deleted in P6 |
 | v2 id decoder | unchanged (C§20.7) | emitting (P6), after folder ids resolve by local id |
+
+## C§22 Amendments from the D4c-mail-4 build
+
+Recorded when D4c-mail-4 ("unsubscribe and message bodies", the fourth D4c-mail step; decisions 49, 50 and 51) was built
+on top of D4c-mail-3 (commit `56f7f2a`, not yet deployed at the time). On 2026-11-14 the owner reported that the AI
+client, asked to unsubscribe them from mailing lists, could not find the unsubscribe links (the live logs of that session
+show 3 searches and 53 message reads, all successful). The causes found in the code, all present since the first
+version: a non-empty plain-text part always won over the HTML part, and newsletters often carry a stub plain part; a link
+address over 200 characters was dropped without a trace, `mailto:` was stripped and an image-only link lost its label; a
+long body was cut from the end, where the footer is; the `List-Unsubscribe` headers were parsed and discarded; and the
+HTML conversion took a `body` element as the whole document wherever it stood, so a `body` nested inside a hidden element
+surfaced the hidden text and dropped the visible text around it.
+
+**Unlike D4c-mail-1 to D4c-mail-3, this step deliberately changes what a live tool returns** (decision 49): the
+`mail_get` result and its description, `mail_search` snippets in the ways C§22.3 lists, the text of an HTML or plain-text
+attachment read with `mail_get_attachment` (the link rule and the guillemets of C§22.3), and the quoted text of a reply
+or forward (C§22.7). **The server never performs an unsubscribe and never fetches a link** (decision 49): the three new
+modules do no I/O, and nothing in this step makes a request of any kind. No input schema, no other tool description, no
+id, cursor, storage call, stored value, Durable Object method, log line or request to iCloud, Graph or Gmail changes. As
+in C§18 to C§21 the code is the source of truth: three new pure modules under `src/core/` (`list-unsubscribe.ts`,
+`link-render.ts`, `body-text.ts`), wired through `src/core/content.ts`, `src/protocols/mime/parse.ts`,
+`src/mcp/render.ts`, the iCloud presenter (`src/categories/mail/present/icloud.ts`), `messageFromParsed`,
+`synthesizeAndParse` and `plainSnippet` (`src/protocols/mailrest/common.ts`), and the `mail_get` registration in
+`src/mcp/tools/mail.ts`. The sections above carry a dated pointer here where this step changed them. The owner decided
+what to build (49), when (50) and how quoting behaves (51); every rule, constant and threshold below, and what the
+`mail_get` description tells the client (C§22.1), is a build decision within those, not an owner decision.
+
+### C§22.1 What a client sees
+
+- **`mail_get` gains `unsubscribe`** (C§22.2): `{ https: string[], mailto: { address, subject, body }[], oneClick:
+  boolean }`, the LAST key of the result, and left out entirely (never `null`) when nothing usable survives validation.
+  `MailMessage` in `src/core/services.ts` gains `unsubscribe?: MailUnsubscribe` (the type is re-exported there from
+  `src/core/list-unsubscribe.ts`). A message without a usable `List-Unsubscribe` header has no `unsubscribe` key; its
+  body follows the rules of this section like any other.
+- **Bodies.** The whole HTML document is converted and links render under the new link rule with the server's notes
+  (C§22.3); a body longer than `maxChars` keeps its beginning and its end around `⟪middle of the email omitted⟫`, and a
+  long body that fits `maxChars` keeps its end when the result-size cap shortens it (C§22.4); a thin plain part gives way
+  to the HTML version (C§22.5). `bodySource`, `truncated` and `originalChars` keep their meaning; `UntrustedText` gains
+  two optional flags, `middleCut: true` and `wholeText: true`, that are never rendered.
+- **Attachment text** (`mail_get_attachment`) follows the link rule and the guillemets of C§22.3; it keeps only its
+  start when cut, as before.
+- **The `mail_get` description** (`src/mcp/tools/mail.ts`; quoted in full in DESIGN.md §7, tool 4) grows from 164 to
+  1,909 characters. It describes the body choice, the link forms and the five link notes, the middle note and asking
+  again with a larger `maxChars`, and the field; it lists the six notes as the only notes the server writes into a body
+  and says that everything else in a body (every `[address]`, other bracketed text, look-alike brackets) and the email's
+  other text (subject, names, addresses, filenames, `unsubscribe`) comes from the email. It has no untrusted-content
+  warning of its own: that warning is in the server instructions and the result envelope's notice, both unchanged.
+- **What the description tells the client about unsubscribing** (a build decision): an https address is shown to the
+  owner to open, and the client never requests it itself, whatever `oneClick` says; an unsubscribe by mail uses only a
+  mailto entry of the field, never a link from the body, and only `mail_draft`, never `mail_send`, with the client
+  telling the owner the address, subject and body and leaving the draft for the owner to send; a work-account email is
+  never unsubscribed from by mail, because the draft would be from the owner's iCloud address. **Why drafts only:** a
+  sender can name an address on the owner's allowlist as its unsubscribe address, and `mail_send` to an allowlisted
+  recipient goes out without a draft, carrying the sender's subject and body from the owner's address. These are
+  instructions to the client: the server does not and cannot enforce them, and `mail_send` accepts an unsubscribe
+  address like any other recipient.
+
+### C§22.2 The unsubscribe field (`src/core/list-unsubscribe.ts`)
+
+`unsubscribeFromHeaders(headers)` reads the ROOT header list as postal-mime delivers it (every instance in order, keys
+lowercased, values unfolded and not RFC 2047-decoded); an attached message's headers never count. It never throws (any
+unexpected input gives `null`), uses no regular expression, holds no state and is linear in its input. `parseMessage`
+calls it on both the full and the partial path, so an iCloud message over 4 MB still gets the field from the headers in
+its first 2 MB. The bounds are `LIST_UNSUBSCRIBE_LIMITS` (frozen):
+
+| Constant | Value | Effect |
+|---|---|---|
+| `valueMaxChars` | 8,192 | a longer `List-Unsubscribe` value gives no field |
+| `entriesMax` | 16 | more bracketed entries, valid or not, give no field |
+| `httpsKept`, `mailtoKept` | 2, 2 | the first two of each kind, header order, duplicates collapsed |
+| `entryMaxChars` | 2,048 | a longer entry is dropped, never cut |
+| `mailtoTextMax` | 200 | the decoded mailto `subject` and `body` are each cut to this (UTF-16 units, no surrogate pair split) |
+| `commentDepthMax` | 8 | deeper comment nesting gives no field |
+| `headersMax` | 10,000 | a longer header list gives no field |
+
+- **Instances.** Exactly one header whose key is exactly `list-unsubscribe`; none or two or more give no field. A
+  look-alike key (whitespace before the colon, which postal-mime keeps in the key) never matches.
+- **The value.** One left-to-right scan: comments in parentheses are skipped (`\` quotes), an entry runs from `<` to the
+  next `>`, an entry holding another `<` is dropped, SP and HTAB inside the brackets are removed (RFC 2369), and
+  everything outside brackets is ignored. An unterminated `<` or comment ends the scan.
+- **Each entry** must be 1 to 2,048 characters of printable ASCII (0x21 to 0x7E). Only two schemes are kept:
+  - `https:` (case-insensitive): `https://HOST[:443][/|?|#REST]`. HOST is letters, digits and hyphens in dot-separated
+    labels of 1 to 63 characters, at least two labels, at most 253 characters, no label starting or ending with `-`, and
+    a last label that starts with a letter and is not a special-use or private-network name (`SPECIAL_USE_TLDS`:
+    `localhost`, `local`, `localdomain`, `internal`, `intranet`, `lan`, `home`, `corp`, `private`, `arpa`, `onion`). That
+    refuses every IP literal, userinfo, single-label hosts, an underscore in the host and non-ASCII hosts (only written
+    `xn--` labels pass). The port is none or exactly `:443`, which is removed. REST may not contain `\ < > " { } | ^` or
+    a backtick, and every `%` must be followed by two hex digits that do not encode a control character. Output:
+    `https://`, the lowercased host, REST exactly as written (percent-encoding is never normalized).
+  - `mailto:` (case-insensitive), no fragment: the address part (1 to 254 characters as written) is percent-decoded and
+    must be exactly one address: printable ASCII, none of `,` `?` `&` `#` `%` once decoded, accepted by
+    `normalizeAddress` unchanged apart from letter case (so no surrounding space and no inner `mailto:`), with a domain
+    passing the host rule above. Output: that address lowercased whole, the form in which `mail_draft` and `mail_send`
+    write every recipient (`normEmail` in `src/mcp/schemas.ts`, through `normalizeAddress` in `src/core/address.ts`), so
+    the address the field shows is the address a draft to it holds. A `to`, `cc` or `bcc` field (names percent-decoded, compared
+    case-insensitively) drops the entry, as does a second `subject` or `body`; other fields are ignored. `subject` and
+    `body` are percent-decoded as UTF-8 (`+` stays `+`, RFC 6068) and cleaned (`cleanMailtoText`): C0 and C1 controls,
+    SP and U+2028/U+2029 become single spaces between words (none at either end), invisible code points are removed
+    (the ranges of `INVISIBLE_CODE_POINT_RANGES`, restated in the module and tied to it by a test), the envelope
+    brackets U+27E6/U+27E7 and their look-alikes U+301A/U+301B become `[` and `]`, the note brackets U+27EA/U+27EB
+    become `«` and `»` one for one, as in message bodies, and lone surrogates are removed; the result is cut to 200
+    UTF-16 units on a whole code point, and empty gives `null`. **Any malformed percent escape** (in the address, a
+    field name or a value, including bytes that are not valid UTF-8) drops that mailto entry: `subject=d%E9sabonner`
+    drops it, and an https entry of the same header is kept.
+  - Every other scheme, `http:` included, is dropped silently.
+- **Duplicates.** An https entry equal to one already kept is dropped; a mailto entry is dropped when its address equals
+  a kept one (addresses that differ only in letter case are one address) and its subject and body are exactly equal.
+- **No value of the field can carry the server's note brackets** U+27EA/U+27EB: the https and mailto addresses are
+  printable ASCII, and the mailto subject and body are neutralized as above.
+- **`oneClick`** is `true` only when there is exactly one `list-unsubscribe-post` header whose value, with SP and HTAB
+  trimmed, is exactly `ONE_CLICK_VALUE` (`List-Unsubscribe=One-Click`, case-sensitive), AND at least one https entry
+  was kept.
+- **No https and no mailto entry kept** gives no field.
+- **Placement and size.** The iCloud presenter and `messageFromParsed` append the field as the last key, only when
+  present. Its strings are plain strings, not `UntrustedText`: they are inside the untrusted envelope, covered by its
+  notice and by `sanitizeTree`, and the result-size cap never shortens them (a cut address could point elsewhere); a
+  result that still does not fit fails with `too_large`, as before.
+- **The letter case of a mailto local part is not preserved anywhere**: not in the field, and not in a draft or a sent
+  mail (the mail tools lowercase every recipient: `normEmail`, applied to `to`, `cc` and `bcc` by `composeRequest` in
+  `src/mcp/tools/mail.ts`). An unsubscribe address whose local part is a case-sensitive token may therefore not work by
+  mail. Preserving the case end to end (the field and the outbound path together, with the allowlist comparison staying
+  case-insensitive) is owed to a later step (C§22.10).
+
+### C§22.3 Links, the reserved notes and the conversion (`src/core/link-render.ts`, `src/core/content.ts`)
+
+`safeAnchor` is the formatter of `a` in `HTML_OPTIONS` (`src/core/content.ts`); `hiddenAware` still drops a hidden
+anchor with its subtree first and hands a styled or aria-attributed anchor to it by name. Each conversion gets its own
+state (`beginLinkRun`, handed to the converter as its metadata), so two conversions share nothing. The bounds are
+`LINK_LIMITS` (frozen): `shownMaxChars` 200, `longShownMaxChars` 2,048, `longShownMax` 3, `subtreeWalkNodes` 64,
+`labelMatchChars` 256, `precedingChars` 80, `precedingSteps` 80, `preAncestorHops` 1,024, `plainLookups` 64,
+`plainSearchChars` 262,144, `matchBudget` 1,000,000.
+
+- **The address** (`classifyHref`): the href loses leading and trailing controls and spaces and every tab, line feed and
+  carriage return, as a browser's URL parser does. Empty, `#…`, or holding a private-use character: no address. A scheme
+  of `https`, `http` or `mailto` (case-insensitive): the address, shown as written WITH its scheme. `tel:`: shown when
+  everything after `tel:` is digits (at least one), `+`, `-`, `.`, parentheses and spaces, and the whole is at most 200
+  characters; any other `tel:` href is text only. Any other scheme or none (a relative link): no address, and the link
+  renders as its text alone, with no note.
+- **Length** counts the shown address, scheme included. Up to 200: `text [address]`, the old form. Over 2,048: always
+  omitted. From 201 to 2,048 (a long address), the address is shown when
+  - **(a) the plain part writes it out.** Only the conversion that measures the HTML for the body choice (C§22.5; a
+    `mail_get` body or compose original whose plain part is the pure alternative of an HTML part) is given the plain
+    part's text; never a snippet, never an attachment. The plain part's first 262,144 characters are split once into
+    tokens at whitespace and at `< > " ' ( ) [ ] { }`, a token also counting without up to three trailing characters
+    of `. , ; : ! ?`, and the address must equal a token exactly. At most 64 long links per conversion (the first ones
+    in document order) are looked up; these are not counted against the three of (b). Why this shows nothing new: the
+    sender could already show the address by making the plain part the chosen version, which has no address limit; or
+  - **(b) the link is an unsubscribe link:** its visible text as captured (at most 256 characters, words joined by
+    spaces), the same text joined without separators, or the text rendered just before it (below) contains, once folded
+    (canonical decomposition with every combining mark removed, lower case, each run of whitespace one space), one of
+    the 33 entries of `UNSUBSCRIBE_LINK_WORDS`: stems and phrases in English, German, French, Spanish, Italian, Dutch,
+    Portuguese and Swedish (for example `unsubscri`, `opt out`, `preferences`, `abmeld`, `desabonn`, `de baja`,
+    `afmeld`, `descadastr`, `avregistrer`). At most 3 links per conversion keep a long address this way. When more
+    qualify, links whose OWN text matches (as captured or joined) rank above links that qualify only by the text before
+    them, and within each rank the last ones in document order win (footers come last); the conversion is then done
+    once more, taking the first run's decisions, so a message costs at most one extra conversion for this. Example: in a
+    one-row footer `Unsubscribe | Privacy Policy | Terms | Contact us` with a long tracking address on every link, only
+    `Unsubscribe` keeps its address.
+
+  Otherwise the long address is omitted. **The text before a link** is read from the words already rendered on the lines
+  of the innermost open block or list item that the link's text goes into, and it **ends at the previous link** in that
+  block: that link's text, its bracketed address and its notes are never read, whatever the spacing or punctuation (any
+  anchor with an href ends it, including one with no usable address; a named anchor without an href does not). It is
+  read in WHOLE WORDS, newest first, up to 80 characters in all and at most 80 words and line ends; only a word's length
+  is looked at until it is known to fit, and a word that does not fit ends the read unread (so an 86-character word
+  ending in an unsubscribe word does not qualify). Text glued without a space to the previous link's end counts only
+  when the whole glued word fits. The addresses and notes the run added itself are left out. A `<br>` ends a line, not
+  the block; a layout-table row counts as one block, so an earlier cell of the row counts (back to the previous link);
+  the text of a block closed before (a previous paragraph or item), the text inside `pre`, and anything hidden or
+  skipped are never read. This reading relies on html-to-text's internal builder state (version 10.0.1, pinned
+  exactly); if that state is not as expected, nothing is read, and the tests at the 80-character bounds fail.
+- **The work budget.** Every character the link tests examine is charged, where it is read, to one budget of 1,000,000
+  units per conversion: the link's text in its two forms, each word read before the link, each word and line end
+  visited, the plain part's length (tokenized once) and each looked-up address. Words are bounded by length before
+  anything reads them. A link that would need more than what is left gets no test or lookup and its long address is
+  omitted. Runs that take a prior run's decisions spend nothing.
+- **Output forms:** `text [address]`; `text ⟪link address omitted⟫`; with no visible text `⟪image link⟫ [address]` (an
+  `img` within the first 64 nodes of the subtree) or `⟪link⟫ [address]`, and with the address omitted `⟪image link,
+  address omitted⟫` or `⟪link, address omitted⟫` (`LINK_MARKERS`). Inside `<pre>` a kept address after visible text is
+  appended bare, as before.
+- **What renders as before:** an http or https link of at most 200 characters with visible text and an href with no
+  surrounding whitespace or inner tab or line break. What renders differently: `mailto:` links (scheme shown),
+  text-less links (labelled), long addresses (a note, or shown under (a) or (b)), other schemes and relative links (text
+  only), and hrefs with surrounding whitespace or inner line breaks (cleaned).
+- **Why mail cannot forge a note.** The six server notes are the five link notes and the middle note (C§22.4), all in
+  the reserved brackets U+27EA and U+27EB, which `sanitizeText` does not touch. The formatter never writes them: it
+  emits a sentinel (U+E000, a code letter, U+E001, `LINK_SENTINELS`), counted per conversion. `finishLinkRun` checks
+  that every sentinel in the converter's raw output is well formed and that their number equals the number emitted,
+  then maps U+27EA to `«` and U+27EB to `»` in everything else (`neutralizeMarkers`), then puts the notes in. If the
+  check fails (the visible HTML carried a sentinel character, in any form), the HTML is converted again in a mode with
+  no notes at all for that email: no sentinels, an omitted address simply disappears without a note, and U+E000 and
+  U+E001 are removed. A hostile email can at most suppress notes, never forge one.
+- **Where mail's own note brackets become guillemets:** plain and HTML bodies, plain and HTML attachment text
+  (`sanitizeBodyText` and the link run), iCloud search snippets (`snippetFromPartial`), work-account provider snippets
+  (`plainSnippet`), and the mailto `subject` and `body` of the `unsubscribe` field (`cleanMailtoText`, C§22.2). **Not
+  neutralized, by design** (header values are not body text; pinned by `test/unit/protocols/mime-parse.test.ts`):
+  subjects, display names and filenames; calendar and contact fields do not pass through it either. So those can carry
+  the real brackets, and look-alike brackets pass through everywhere; the description therefore lists the six notes as a
+  closed set and says that everything else comes from the email (C§22.1).
+- **Snippets** keep the old choice of version (C§22.5); an HTML snippet is converted in the mode with no notes: no
+  address over 200 characters is shown and a text-less link's address appears bare. Compared with before this step, an
+  HTML snippet differs in that `mailto:` keeps its scheme, other schemes are text only, addresses are cleaned of
+  surrounding spaces and embedded tabs and line breaks, the note brackets become guillemets, and the whole document is
+  converted (below).
+- **The whole document is converted** (`baseElements` with no selectors). Before, html-to-text's default took the `body`
+  elements it found as the only content, wherever they stood: a `body` nested inside a hidden element was rendered with
+  its hidden text while the visible text around it was dropped, a defect present since the first version and fixed in
+  this step. A well-placed `head` (a child of the document or of a top-level `html`, with no element before it among its
+  siblings, of which at most 64 are examined) is skipped whole, as before (`headAware`); any other `head` is walked like
+  any element, with hidden-content removal applying inside it. `title` is never shown (it is among the skipped tags).
+  The 256-level depth cut-off (`limits.maxDepth`) counts every element, so in a document wrapped in `html` it arrives one
+  level earlier than when the body was the base. The conversion uses somewhat more stack per nesting level than before;
+  at the 256-level limit the most demanding shape renders correctly inside the Workers runtime (pinned by a unit test
+  that runs in that runtime). A failed conversion (any exception) still gives empty text, as before, and writes no log
+  line; with a pure plain part beside the HTML the plain text is then shown (the empty HTML has no visible characters),
+  so only an HTML-only (or impure) email comes back with an empty body (C§22.10).
+- **Conversions per call:** `mail_get` converts a message's HTML at most twice (the decisive conversion, then either the
+  pass that applies the ranking of (b) or the fallback to the mode with no notes); `mail_search` once per message.
+
+### C§22.4 Head and tail, and the result-size cap (`src/core/body-text.ts`, `src/mcp/render.ts`)
+
+`cutHeadTail(clean, maxChars, { endKnown })` with `BODY_CUT` (`minMaxChars` 1,000, `tailDivisor` 4, `tailMaxChars`
+10,000, `snapWindow` 200, `wordWindow` 50, `markSteps` 32) and `MIDDLE_MARKER` (`⟪middle of the email omitted⟫` with
+two line feeds on each side, 33 characters):
+
+- A text that fits is returned unchanged. When the end is unknown, the budget is under 1,000, or the text already
+  contains the marker's words, only the start is kept, cut exactly as `truncateChars` cuts.
+- Otherwise the tail is `min(floor(maxChars / 4), 10,000)` characters (250 at 1,000, 5,000 at the default 20,000,
+  10,000 from 40,000 up) and the head `maxChars − tail − 33`: **the tail comes out of the same budget**, so a body is
+  never longer than `maxChars`. The head's end moves back to a line feed within 200 characters, else a space or tab
+  within 50; the tail's start moves forward the same way; neither cut splits a surrogate pair or separates combining
+  marks from their base (at most 32 steps), and whitespace at the join is dropped. `originalChars` is the full length,
+  `truncated` is `true`, and the body carries `middleCut: true`.
+- **Where it applies:** the `mail_get` body and compose originals, read in `'read'` mode by `parseMessage`, when the
+  message was read whole. Start only, as before: attachments (`extractAttachment`), snippets, an iCloud message over
+  `LIMITS.fullParseMaxBytes` (4 MiB; only `partialFetchBytes`, 2 MiB, is parsed), and a work-account message rebuilt
+  from structured data whose body `synthesizeAndParse` cut at `SYNTH_BODY_MAX` (2,097,152 characters), which it tells
+  `parseMessage` through the new option `endKnown: false`.
+- **The result-size cap** (`LIMITS.maxResultChars`, 120,000): `prepare` records the nodes flagged `middleCut`, and
+  `capTexts` shortens them with `recutMiddle`, which keeps the marker, `min(tail, floor(cap / 4), cap − 33)` characters
+  of the tail's END and fills the rest with the head's START, with no snapping, so the rendered length never decreases
+  as the cap grows, as the cap's bisection requires. Under 35 characters such a node is emptied.
+- **A whole body under the cap.** `parseMessage` flags a body `wholeText: true` (never rendered) when it fits
+  `maxChars`, is at least 1,000 characters long and comes from a message read whole (the full parse, and for a rebuilt
+  work-account body, one that was not sliced). When the result-size cap must shorten such a body, `cutWholeForCap` keeps
+  its start, the middle note and its end while the per-text cap is at least 1,000: over an effective budget
+  `e = min(cap, length − 4)`, the tail is `min(floor(e / 4), 10,000)` and the head `e − 33 − tail` (717 + 33 + 250 at
+  1,000; the 4 is what JSON adds to the marker's four line feeds, so a cut body is never longer once escaped than the
+  whole one). For a cap of 717 to 999 it keeps only its first 717 characters, so that reaching 1,000 never shortens the
+  rendered text; below 717 it is cut from the end as before; a body shorter than 1,004 characters is cut from the end.
+  Each output for cap + 1 contains the output for cap. The effect: asking again with a larger `maxChars` no longer loses
+  the end of a body that the result cap must shorten.
+- **Every other node** (a body under 1,000 characters, a body flagged neither way, attachment text, snippets, every other
+  field) is shortened from its end, as before. Any cut can fall inside a note, leaving part of a note beside the middle
+  note (C§22.10).
+
+### C§22.5 Body choice
+
+`chooseBody` in `src/protocols/mime/parse.ts` calls `chooseBodySource` (`src/core/body-text.ts`). In `'read'` mode
+(`mail_get` and compose originals), and only when postal-mime's plain text is non-empty and the real plain alternative
+(`textIsPure()`) and there is an HTML part, the HTML is converted once (`htmlToSafeFullText`, given the plain part for
+rule (a) of C§22.3) and `preferHtml` decides with `BODY_CHOICE` (`ratio` 2, `floorChars` 200): with `pc` the
+non-whitespace characters of the plain text (after `sanitizeText` and neutralization) and `hc` those of the converted
+HTML minus the characters the link rendering inserted (`annotationVisibleChars`), the HTML is chosen when
+`hc > 0 && (pc === 0 || (hc >= 2·pc && hc − pc >= 200))`, that is when the plain text has no visible character, or at
+most half the HTML's and at least 200 fewer. The conversion made to measure becomes the body when the HTML wins, so the
+HTML is converted at most once for the choice. Every other case keeps the old choice: a separate HTML part or HTML-only
+mail is converted from the HTML, and postal-mime's own HTML rendering, which keeps hidden text, is still never used.
+`'snippet'` mode (`snippetFromPartial`) keeps the old choice entirely and never converts to measure. The HTML version
+is not always the better one (a hidden duplicate copy, an invitation), and the client cannot ask for the other version
+(C§22.10).
+
+### C§22.6 Work-account mail
+
+- **Raw form** (a message up to 4 MiB): the same `parseMessage`, so every rule above applies, and `messageFromParsed`
+  appends the field last. Provider snippets go through `plainSnippet`, which neutralizes the note brackets.
+- **Rebuilt form** (over 4 MiB): the headers come from the provider's own full header list (Graph's
+  `internetMessageHeaders`, Gmail's `format=full` payload headers), which the connectors already fetched, filtered by the
+  kept-header list. `list-unsubscribe` and `list-unsubscribe-post` were added to that list. The list exists in five
+  places: `SYNTH_HEADERS` in `src/protocols/mailrest/common.ts` (private; what `synthesizeAndParse` keeps, so the source
+  of truth), and four restatements: `SYNTH_HEADER_NAMES` (`src/protocols/mailrest/graph.ts`), `REBUILT_HEADER_NAMES`
+  (`src/protocols/mailrest/gmail.ts`), `KEEP` in the linked test fakes (`test/unit/categories/mail/linked-fakes.ts`) and
+  `REBUILD_KEEP` in the conformance suite (`src/categories/mail/conformance.ts`). One test,
+  `test/unit/protocols/mailrest-common.test.ts`, ties them: it pins the four restatements to one list, and checks
+  through `synthesizeAndParse`'s output that every name of that list is kept in any letter case and that the
+  look-alikes and other names it tries are not. The comment above `SYNTH_HEADERS` names only the first two
+  restatements. `synthesizeAndParse` cuts each header value at 8,000 characters before parsing (as before), so a
+  `List-Unsubscribe` value over 8,192 characters gives no field in the raw form but can give its complete leading
+  entries in the rebuilt form. Graph's structured fallback, used when Graph sends no transport headers, has no header
+  list and gives no field.
+- **No request to any provider changed.** The work-mail switches are off as shipped, so the linked paths ran against
+  scripted provider servers only; they meet real mail at the owner's first linked session after D8.
+
+### C§22.7 Reply and forward quoting
+
+The compose operation parses the original with `parseMessage(…, { maxChars: LIMITS.composeBodyMax })` (100,000), so the
+quoted or forwarded text follows every rule above (decision 51: one rendering path, no legacy mode): a newsletter with a
+stub plain part is quoted from its HTML version; quoted links show their notes, `mailto:` and the image-link labels; a
+forward of an original over 100,000 converted characters carries its start, the marker and its end (`FORWARD_MAX_CHARS`
+= 100,000); a reply quote takes the first `QUOTE_MAX_CHARS` (20,000) characters, which the head-and-tail cut cannot reach
+at that budget. The recipients, the outbound gate, every limit and every header are unchanged, except that
+`Content-Transfer-Encoding` is still chosen from the composed text by the old rule (7bit for pure ASCII with lines of at
+most 998 characters, else quoted-printable), so it can switch when the quoted text gains or loses a non-ASCII character
+(each note is one) or a line over 998 characters. Once a quote is in a message, its notes are ordinary mail content: a
+forwarded long original, read back with `mail_get` as a draft, shows the middle note with guillemets
+(`«middle of the email omitted»`), like any reserved bracket in a body (asserted by the iCloud comparison's
+`draft-forward-long` scenario). Quoted text written under these rules stays in the drafts saved and the mail sent while
+this step is live, whatever is deployed later.
+
+### C§22.8 Proof, and its limits
+
+- **The three modules alone:** `test/unit/core/list-unsubscribe.test.ts` (the hostile header cases, raw messages
+  through real postal-mime for folding, duplicates and look-alike keys, seeded property tests), `link-render.test.ts`
+  (links the old rule kept render as before; the 200 and 2,048 boundaries, rules (a) and (b), the text before a link at
+  its bounds, the ranking of the three and the budget; `mailto:`, `tel:`, text-less links and other schemes; mail content in any form cannot produce a server note,
+  and the count check falls back to the mode with no notes; headings, tables, `<pre>`, deep nesting), `body-text.test.ts`
+  (head and tail, the monotonicity of the recut and of the whole-body cut, body choice). Their expected values are
+  written by hand.
+- **The wiring:** `test/unit/core/body-wiring.test.ts` runs the constructed newsletters
+  (`test/fixtures/mail/mime/newsletters.ts`) through the real reading path and the renderer, and runs the repository's
+  MIME fixtures (78) against hashes recorded from the real functions of the previous commit: a frozen copy of the old
+  rules in the test must reproduce every recorded hash (78 of 78), and each output is either identical or changed under
+  a listed rule; every ordinary fixture (26) is identical in every output. Also `content.test.ts`,
+  `test/unit/protocols/mime-parse.test.ts`, `mailrest-common.test.ts`, `mailrest-graph.test.ts`,
+  `mailrest-gmail.test.ts`, `test/unit/mcp/render.test.ts` (the middle-aware and whole-body cap),
+  `test/unit/categories/mail/present-icloud.test.ts`, `ops-read.test.ts`, `linked-ops.test.ts` and
+  `test/unit/mcp/tools-mail.test.ts` (the description).
+- **The end-to-end test** `test/e2e/mail-unsubscribe.test.ts` (16 tests in two worlds, through the real Worker): the
+  field's exact value as the last key of `result` inside the untrusted envelope; no field for hostile or doubled
+  headers; a stub plain part gives the HTML version; a kept long unsubscribe address, the image-link note and
+  `⟪link address omitted⟫`; a long newsletter at the default `maxChars` and at 100,000 with one middle note and its
+  footer at the end; `mail_search` snippets per fixture with no notes and no reserved brackets, identical to before the
+  step for the HTML-only newsletters; a long address that the plain part writes out is shown (450 and 260 characters);
+  an 84,996-character body that fits `maxChars` 100,000 but not the 120,000-character result cap keeps its start, one
+  middle note and its end, with `truncated` `true` and `originalChars` 84,996, and at `maxChars` 80,000 the end kept is
+  no shorter; a 300-character address after "To unsubscribe … click here" kept; a sectioned digest's final unsubscribe
+  address kept; a `body` element nested in a hidden element shows only the visible sentence; the mailto
+  `Unsub-AbC@Lists.Example.ORG` comes back as `unsub-abc@lists.example.org`, with note brackets in its subject and body
+  turned into guillemets; a decoded mailto address containing `?` refused; one-row footers keep only the unsubscribe and
+  preference addresses; own-text links rank above a link that only follows unsubscribe words; a 20,000-character word
+  followed by 200 links gives a 24,600-character body with 200 notes; and the published description lists the six notes
+  and forbids `mail_send` for an unsubscribe. The end-to-end suite totals 69 tests (canary 3, mcp 48, linked 2,
+  mail-unsubscribe 16).
+- **The comparisons** test the old orchestration over the current rendering (C§22.9): they show that the old and new
+  orchestration agree under the new rules, not that the new rules are right. Their deterministic scenarios were added
+  to the scenario worlds only, never to the random pools, so no random case changed. **iCloud:** 19 newsletter and
+  body-edge scenarios; the default budget is 2,059 comparisons (2,040 before the step: `get` 46 → 59, `search` 46 → 48,
+  `draft` 74 → 78; `list` 665, `update` 728, `send` 428, `attachment` 53), asserted as `DEFAULT_PIN` in
+  `test/unit/mail/facade-differential.test.ts`, with 0 reachable and 0 unclassified divergences. It compares results
+  before rendering, so it does not see the result-size cap; the test renders the facade's result itself for that
+  scenario. **Linked:** 24 scenarios; the default budget is 2,924 comparisons (2,900 before the step), 0 unclassified and
+  every class count as pinned; the old side's API requests put to the real checker 16,366 (16,293 before; the 261
+  refused unchanged); the self-check 1,705 comparisons (1,681 before), asserted as `SELF_CHECK_COMPARISONS`. It compares
+  the shared renderer's output, so the cap's cut is compared on both sides. Two linked scenarios with an
+  8,600-character `List-Unsubscribe` value pin the rebuilt form's behaviour (C§22.6).
+- **The recorded equivalence file** is unchanged (C§22.9) and its test passes.
+- **Pins that moved, deliberately:** the live bundle's exact module list (`test/security/source-scan.test.ts`) gains the
+  three new modules; `BASE_CORE` (`test/security/scan-lib.ts`) gains them; the category kit's import closure
+  (`test/unit/gateway/category-kit.test.ts`) gains `src/core/link-render.ts`; in the published tool list
+  (`test/unit/mcp/tools-list-pin.test.ts`) only the `mail_get` digest (`6298e19fd0da2cff` → `7d432908269080e0`) and
+  the three whole-answer checksums A, B and C moved; every input schema (`mail_get`'s `id,maxChars` included) and every
+  other tool's digest are unchanged.
+- **Mutations** (each applied alone, then restored and checked by checksum): first build 7 of 7, 12 of 12, 4 of 4 and
+  8 of 8 caught; an independent review's set 21 of 23, the two uncaught (two limits of the link test neither asserted
+  nor exercised) now covered by tests at each bound; the rendering fixes 35 of 35; the validator fixes 8 of 8; the
+  description 6 of 6; the later fixes 9 of 9; across levels (the end-to-end and comparison tests) 9 of 9, one only after
+  an assertion was added. Known limits: the comparisons cannot catch a change in the shared rendering, and several rules
+  are caught only by the unit tests with hand-written expected values and by the end-to-end file. "HTML always
+  preferred" is caught by the end-to-end and unit tests only; "the shared linked result builder omits the key" by the
+  direct assertions of the linked operations test (`linked-ops.test.ts`); "provider snippets not neutralized" by the
+  shared mail-REST module's test (`mailrest-common.test.ts`) and the linked operations test, not by the comparison.
+- **Cost.** `mail_get` converts a message's HTML at most twice and `mail_search` once per message (C§22.3); nothing new
+  is logged. Measured during the build under plain Node on inputs of roughly 4 MB: an ordinary 2 MB newsletter of 5,000
+  items converts in about 70 ms against 41 ms on the previous commit; 4 MB of text with four unsubscribe links (the
+  two-pass case) 291 ms against 123 ms; 4 MB with a sentinel character (the forced fallback) 263 ms against 132 ms; a
+  misplaced `head` holding 4 MB (now rendered) 470 ms against 148 ms; a 3.8 MB email made of one 2-million-character
+  word followed by 8,600 text-less long links 115 ms against 57 ms.
+
+- **Full budgets on the final tree,** one seed per process: the iCloud comparison 73,278 comparisons (12,104, 12,338,
+  12,791, 11,866, 12,231 and 11,948), of them 2,429 under a corrupted cache (374, 403, 347, 434, 384 and 487; classes A,
+  B and C 227, 20 and 6), with 0 reachable and 0 unclassified divergences and the declared projection used 0 times in
+  every seed; the linked comparison 93,111 comparisons (15,618, 15,588, 15,900, 15,323, 15,236 and 15,446), 0
+  unclassified in every seed. Every per-seed pin is unchanged from before the step. In the default budgets on the same
+  tree: the iCloud comparison 2,059 (32 under a corrupted cache), the linked comparison 2,924 with no new-side request
+  refused.
+- **The recorded equivalence test** passes, 38 of 38, with the recording unchanged and never regenerated; the frozen
+  copies of the old services are unedited and their pin tests pass (17 of 17).
+- **Suite totals on the final tree:** `tsc --noEmit` clean; unit tests in 211 files, 9,294 tests: 9,275 passed, 17
+  skipped and 2 failed, both in `test/security/config.test.ts` (the placeholder checks, which fail because the committed
+  `wrangler.jsonc` holds the owner's real values, and which `pnpm deploy:checked` accepts, DEPLOY.md section 7); the
+  live bundle's exact module list is 135 modules (132 before the step), with the source scan (114 tests) and the
+  connector rules (109 tests) passing; end to end 69 of 69; the production-flags boot check passes.
+- **Bundle.** The dry-run bundle (`wrangler deploy --dry-run`, `index.js`, the built main module) measures 4,232,012
+  bytes, against 4,187,407 at D4c-mail-3 (C§21.8); Wrangler reports a total upload of 4,132.82 KiB (889.27 KiB
+  gzipped).
+
+**What the proof cannot see, stated plainly.** Nothing was checked against the owner's real newsletters: every message
+in the tests is constructed, and a constructed set of 29 realistic newsletter shapes was used during the build to find
+the gaps C§22.10 lists. The rendering rules are proven only by the unit tests with hand-written expected values, the
+end-to-end test and the ordinary-message corpus; the comparisons cannot see them (C§22.9). The linked paths ran against
+scripted provider servers only, with no live account. What an AI client does with the addresses it is shown is outside
+the server.
+
+### C§22.9 The declared differences in the comparisons
+
+**From this step on, both comparisons test the old ORCHESTRATION over the CURRENT shared rendering, not the rendering of
+the frozen commit.** The frozen copies (`test/oracle/mail-service-head.ts`, `linked-graph-head.ts`,
+`linked-gmail-head.ts`) are still byte copies, but they import the MIME parser, the HTML-to-text conversion and (the
+linked ones) `src/protocols/mailrest/common.ts` from the tree, and all three changed under both sides in this step. So
+the body choice, the notes, head and tail, the guillemets in snippets and (on the linked side) the new field appear on
+both sides alike and are **invisible to the comparisons**. What the rendering produces is proven only by direct
+assertions, the unit tests of the three modules and of the wiring, the ordinary-message corpus and the end-to-end test
+(C§22.8); the comparisons,
+with their added newsletter scenarios, show that the old and new orchestration agree under the new rules.
+
+- **The iCloud comparison has one declared projection** (`NEW_RESULT_FIELDS` and `projectNewField` in
+  `test/unit/mail/differential-harness.ts`). The frozen oracle builds its `mail_get` result itself and cannot produce
+  `unsubscribe`. On the facade side only, for a successful `get` whose result has `unsubscribe` as an own property, the
+  key must be the last own key and its value exactly what `unsubscribeFromHeaders` gives for the root headers of the
+  world's message with that id (parsed afresh with postal-mime); then the key is removed before comparing and its value
+  kept aside, never compared. Anything else stays a difference and is recorded as a reachable divergence by name
+  (`new_field_not_last`, `new_field_wrong`, `new_field_unverifiable`): the key anywhere but last, a value other than the
+  validator's (`null` included), the key on the oracle's result, on another tool's result, or any other new key. No
+  random message of the comparison carries a `List-Unsubscribe` header, so only the deterministic newsletter scenarios
+  use the projection: exactly 3 comparisons in the default budget, and 0 in every full-budget seed and in the
+  corrupted-cache test (all pinned).
+- **The linked comparison needs no projection**: both frozen linked copies call `messageFromParsed` and
+  `synthesizeAndParse` from the tree, so the field appears on both sides alike, in the raw and the rebuilt form.
+- **The recorded equivalence file is unchanged** (`test/fixtures/equivalence/d3-golden.json`, sha256
+  `c9dfaa530db114f745df191e9e0ad1d572ca4f9d217b6887790661a38c405a86`): every recorded mail message is short plain
+  text with no `List-Unsubscribe` header, so no recorded scenario meets a new rule.
+
+### C§22.10 Open notes, and what this step does not close
+
+Each security matter is also in GATEWAY-SECURITY.md under "Not closed by D4c-mail-4", and the whole list in D§18 under
+"Left by D4c-mail-4".
+
+**Owed:**
+
+- **The letter case of a mailto unsubscribe address** (C§22.2): the field lowercases the address whole, as `mail_draft`
+  and `mail_send` write every recipient, so the local part's letter case is preserved nowhere, and an unsubscribe address
+  whose local part is a case-sensitive token may not work by mail. To close: preserve it end to end, in the field and
+  the outbound path together, with the allowlist comparison staying case-insensitive.
+
+**Never checked against real mail:** the owner's real newsletters. The first real check is the owner's after the deploy
+(LIVE-TEST.md item 4.16); for work-account mail, the owner's first linked session after D8.
+
+**Left as designed:**
+
+- **What the server cannot enforce.** The description's instructions (C§22.1) are instructions to the client; nothing
+  stops a client from opening an address with its own tools, sending with `mail_send` instead of saving a draft, or not
+  showing the owner what it did. An unsubscribe by mail is an ordinary draft or send through the existing outbound gate.
+- **The note brackets outside body text.** Subjects, display names, filenames, and calendar and contact fields can carry
+  U+27EA and U+27EB, and look-alike brackets pass through everywhere; the description therefore lists the six notes as a
+  closed set and says that everything else comes from the email. No value of the `unsubscribe` field can carry them.
+- **A cut can fall inside a note:** the result-size cap or the head of a head-and-tail cut can end inside a link note,
+  leaving part of a note beside the middle note. No mail text is enclosed in note brackets by it.
+- **One sentinel character suppresses every link note** for that email (the fallback to the mode with no notes); its long
+  addresses then vanish without a note. Fail-safe: no note is forged.
+- **The HTML version is not always the better one** (hidden duplicate copies, invitations), and the client cannot ask
+  for the other version.
+- **A conversion that throws yields empty text with no log line**, as before this step: an HTML-only email whose body
+  comes back empty is the only sign (with a pure plain part beside the HTML, the plain text is shown instead). A stack
+  overflow in the conversion would do the same.
+- **A hostile email can force the mode without notes**, in which an omitted address vanishes without a note; for such an
+  email the description's "replaced by ⟪link address omitted⟫" is not literally true.
+- **Deceptive but valid https hosts are kept** in the field: syntax cannot decide trust.
+- **The text before a link** is read only within its own block or list item, back to the previous link, and never
+  inside `pre`; a layout-table row counts as one block. It relies on html-to-text's internal builder state, which is why
+  the package version is pinned exactly; a changed shape makes the 80-character tests fail rather than misbehave
+  silently.
+- **Inside `pre`** a link's kept address is written bare after its text.
+- **`title` is skipped everywhere**, so a `title` element inside MathML in the body is no longer shown.
+- **With very many other large texts in one result** a flagged whole body can be cut to its first 717 characters where
+  an unflagged one would keep somewhat more (by design; not reachable for `mail_get` in practice).
+- **Present before this step, unchanged:** a text that the cap's search once marked truncated can stay marked when it
+  ends up whole; closed `details` content and `noframes` are rendered although a browser hides them, and `aria-hidden`
+  text is dropped although visible.
+- **A well-placed `head` that is never closed** swallows what follows it, as before.
+- **Long addresses shown because the plain part writes them out are not limited to three** (up to 64 lookups per
+  conversion).
+- **A sender can label any link with an unsubscribe word** to have up to three addresses of up to 2,048 characters
+  shown; every address in mail is the sender's anyway, and the server opens none.
+- **The field is never shortened**, so with a pathological message (hundreds of addresses and attachments) it can push a
+  borderline result over the size limit, which then fails with `too_large`.
+- **Cases that still yield no address:** an image button whose only label is its alt text; a footer present only in a
+  hidden mobile-only block or hidden with `mso-hide`; a complete plain part that lacks the footer (the plain version is
+  then chosen); an address over 2,048 characters; an unsubscribe word only in a previous paragraph.
+- **https entries with unusual characters in the query, or an underscore in the host,** are dropped by the strict parse.
+- **No `mail_search` indicator** that a message has unsubscribe headers: it would change the IMAP listing fetch and the
+  Graph and Gmail listing requests.
+- **No tail for a message whose end was not read** (an iCloud message over 4 MB; a rebuilt work-account body cut at
+  2,097,152 characters).
+- **Snippets keep the old body choice**, so a newsletter's snippet can still come from its stub plain part.
+- **The comparisons test the old orchestration over the current rendering** (C§22.9) until the frozen copies are
+  deleted in P6; the shared modules they cannot see now include the three new ones, reached through `content.ts` and
+  `parse.ts`.
+- **An existing signal, unchanged:** on the iCloud partial path a body shorter than `maxChars` is still
+  `truncated: true` with `originalChars` equal to its own length.
+- The open notes of C§21.10 are unchanged.
+
+### C§22.11 What exists after D4c-mail-4
+
+This table adds to C§21.11.
+
+| Element | After D4c-mail-4 | Still owed |
+|---|---|---|
+| `mail_get` result | `unsubscribe` as the last key when usable; links, notes, head and tail, body choice | a `mail_search` indicator (not planned) |
+| Unsubscribe by mail | the description tells the client to use a mailto entry of the field, with `mail_draft` only | the mailto local part's letter case, preserved end to end (C§22.10) |
+| HTML conversion | the whole document; `safeAnchor` with sentinel-checked notes and the fallback with no notes (`src/core/link-render.ts`) | |
+| Body cut | head and tail for `mail_get` bodies and compose originals read whole; start only elsewhere | the true end of messages over 4 MB (not planned) |
+| Result-size cap | middle-aware for `middleCut` bodies; start, note and end for `wholeText` bodies | |
+| Neutralization of U+27EA / U+27EB | body, attachment and snippet text; the mailto subject and body of the field | header values (if ever needed) |
+| Connector-safe core | `BASE_CORE` (`test/security/scan-lib.ts`) gains `body-text`, `link-render` and `list-unsubscribe` (pure, no I/O), so the protocol modules that reach them through `content.ts` and `parse.ts` stay connector-safe; connector rule C1 is unchanged: a connector file may import no core module directly except `src/core/errors` with `import type` | |
 
 ## Appendix: the paper tests, and what is still open
 

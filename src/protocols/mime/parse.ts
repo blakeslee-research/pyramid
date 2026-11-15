@@ -5,9 +5,13 @@
 // Message-IDs through the s.9.3 syntax check.
 import PostalMime, { type Address, type Email } from 'postal-mime';
 import { normalizeAddress } from '../../core/address';
-import { htmlToSafeText, sanitizeText, untrusted, type UntrustedText } from '../../core/content';
+import { BODY_CUT, chooseBodySource, cutHeadTail } from '../../core/body-text';
+import {
+  htmlToSafeFullText, htmlToSafeText, sanitizeBodyText, sanitizeText, truncateChars, untrusted, type UntrustedText,
+} from '../../core/content';
 import { BridgeError } from '../../core/errors';
 import { LIMITS } from '../../core/limits';
+import { type MailUnsubscribe, unsubscribeFromHeaders } from '../../core/list-unsubscribe';
 import type { AttachmentContent, AttachmentMeta, EmailAddress } from '../../core/services';
 import { HEADER_VALUE_MAX, safeDisplayName, sanitizeHeaderValue, validMessageId, validMessageIdList } from './headers';
 
@@ -35,6 +39,8 @@ export interface ParsedMessage {
   attachments: AttachmentMeta[];
   attachmentsComplete: boolean;             // false on the partial path (message > fullParseMaxBytes)
   hasAttachments: boolean;
+  /** The validated List-Unsubscribe addresses of the root headers; the key is absent when none is usable. */
+  unsubscribe?: MailUnsubscribe;
 }
 
 export interface HeaderSummary {
@@ -156,15 +162,37 @@ export function decodeCharset(bytes: Uint8Array, charset: string | undefined): s
   return new TextDecoder('utf-8').decode(bytes);
 }
 
-function chooseBody(email: Email, pure: boolean, maxChars: number): { body: UntrustedText; bodySource: ParsedMessage['bodySource'] } {
+/**
+ * Which version of the body is shown, and its WHOLE text (sanitized, ⟪ ⟫ from the mail neutralized, not yet cut).
+ * 'snippet' keeps the choice made before the body-choice rule: the plain text when it is non-empty and pure (or there is
+ * no HTML), else the HTML, else none; it never converts the HTML to measure, and it converts HTML in plain mode (no
+ * ⟪…⟫ notes, no address over 200 characters: src/core/content.ts HtmlTextOptions.snippet). 'read' (mail_get, compose
+ * originals) applies the rule of src/core/body-text.ts: with a pure plain part AND an HTML part, the HTML version is
+ * shown when the plain one has at most half its visible characters and at least 200 fewer. The HTML is converted at
+ * most once for the choice: the conversion made to measure is the body when the HTML is chosen, and it is given the
+ * plain part's text so that a long link address the plain part shows is shown in the HTML version too
+ * (src/core/link-render.ts, THE PLAIN PART).
+ */
+function chooseBody(email: Email, pure: boolean, mode: 'read' | 'snippet'): { clean: string; bodySource: ParsedMessage['bodySource'] } {
   const text = typeof email.text === 'string' ? email.text : '';
   const html = typeof email.html === 'string' ? email.html : '';
-  if (text.length > 0 && (pure || html.length === 0)) return { body: untrusted(text, maxChars), bodySource: 'text' };
-  if (html.length > 0) {
-    const h = htmlToSafeText(html, maxChars);
-    return { body: { kind: 'untrusted', ...h }, bodySource: 'html' };
-  }
-  return { body: untrusted('', maxChars), bodySource: 'none' };
+  const measured: { plain?: string; html?: string } = {};
+  const source = chooseBodySource({ text, html, pure, mode }, () => {
+    measured.plain = sanitizeBodyText(text);
+    const h = htmlToSafeFullText(html, { plainPart: measured.plain });
+    measured.html = h.clean;
+    return { plain: measured.plain, html: h.clean, annotationVisibleChars: h.annotationVisibleChars };
+  });
+  if (source === 'text') return { clean: measured.plain ?? sanitizeBodyText(text), bodySource: 'text' };
+  if (source === 'html') return { clean: measured.html ?? htmlToSafeFullText(html, mode === 'snippet' ? { snippet: true } : {}).clean, bodySource: 'html' };
+  return { clean: '', bodySource: 'none' };
+}
+
+/** untrusted() for body text that does not pass the link run: sanitized, ⟪ ⟫ neutralized, then cut at the start. */
+function untrustedBodyText(raw: string, maxChars: number): UntrustedText {
+  const clean = sanitizeBodyText(raw);
+  const t = truncateChars(clean, maxChars);
+  return { kind: 'untrusted', text: t.text, truncated: t.truncated, originalChars: clean.length };
 }
 
 function attachmentMeta(email: Email, complete: boolean): AttachmentMeta[] {
@@ -193,16 +221,30 @@ export function isFullParse(sizeBytes: number): boolean {
  * - `sizeBytes` (RFC822.SIZE) <= fullParseMaxBytes and `raw` <= fullParseMaxBytes: full parse, `attachmentsComplete: true`.
  * - Otherwise the partial path: only the first `partialFetchBytes` of `raw` are parsed (truncation tolerated), the body
  *   is marked truncated, attachments are listed as parsed with `readable: false`, `attachmentsComplete: false`.
+ * The body is the version chooseBody picks in 'read' mode. A body longer than `maxChars` keeps its start AND its end
+ * around the middle marker (cutHeadTail, src/core/body-text.ts; `body.middleCut: true`), but only when the true end of the
+ * message is here: on the partial path, or when the caller says the body it rebuilt was sliced (`endKnown: false`), it
+ * keeps its start only, exactly as before. Under that same condition a body that fits `maxChars` and is at least
+ * BODY_CUT.minMaxChars (1,000) characters long is the whole email through its end: it is flagged (`body.wholeText: true`,
+ * never rendered) so that the result-size cap, if it must shorten it, keeps its start and its end too. `unsubscribe`:
+ * the root List-Unsubscribe headers (src/core/list-unsubscribe.ts), absent when nothing usable survives.
  * Attachment contents are not retained. Errors: too_large{reason:'mime_limits'}, unsupported{reason:'mime_parse'}.
  */
-export async function parseMessage(raw: Uint8Array, o: { sizeBytes: number; maxChars: number }): Promise<ParsedMessage> {
+export async function parseMessage(raw: Uint8Array, o: { sizeBytes: number; maxChars: number; endKnown?: boolean }): Promise<ParsedMessage> {
   if (!(raw instanceof Uint8Array)) throw new BridgeError('internal');
   const complete = isFullParse(o.sizeBytes) && raw.byteLength <= LIMITS.fullParseMaxBytes;
   const input = complete ? raw : raw.subarray(0, Math.min(raw.byteLength, LIMITS.partialFetchBytes));
   const { email, parser } = await runParser(input);
-  const { body, bodySource } = chooseBody(email, parser.textIsPure(), o.maxChars);
+  const { clean, bodySource } = chooseBody(email, parser.textIsPure(), 'read');
+  const endKnown = complete && o.endKnown !== false;
+  const cut = cutHeadTail(clean, o.maxChars, { endKnown });
+  const fields = { kind: 'untrusted', text: cut.text, truncated: cut.truncated, originalChars: cut.originalChars } as const;
+  const body: UntrustedText = cut.middleCut === true
+    ? { ...fields, middleCut: true }
+    : endKnown && !cut.truncated && cut.originalChars >= BODY_CUT.minMaxChars ? { ...fields, wholeText: true } : { ...fields };
   if (!complete) body.truncated = true;
   const attachments = attachmentMeta(email, complete);
+  const unsubscribe = unsubscribeFromHeaders(email.headers);
   return {
     date: isoDate(email.date),
     from: toEmailAddresses(email.from), to: toEmailAddresses(email.to), cc: toEmailAddresses(email.cc),
@@ -214,6 +256,7 @@ export async function parseMessage(raw: Uint8Array, o: { sizeBytes: number; maxC
     body, bodySource, attachments,
     attachmentsComplete: complete,
     hasAttachments: attachments.length > 0,
+    ...(unsubscribe !== null ? { unsubscribe } : {}),
   };
 }
 
@@ -239,9 +282,11 @@ export async function extractAttachment(
   if (bytes.byteLength > LIMITS.readableAttachmentMaxBytes) throw new BridgeError('too_large', { limit: LIMITS.readableAttachmentMaxBytes });
   const charset = UTF8_REENCODED.has(mimeType) ? undefined : parser.charsets.get(a);
   const decoded = decodeCharset(bytes, charset);
+  // HTML through the link run, plain text through sanitizeBodyText: either way ⟪ ⟫ from the mail come out as « ». The
+  // start only is kept (no head and tail for attachments).
   const text: UntrustedText = mimeType === 'text/html'
     ? { kind: 'untrusted', ...htmlToSafeText(decoded, o.maxChars) }
-    : untrusted(decoded, o.maxChars);
+    : untrustedBodyText(decoded, o.maxChars);
   return { index, mimeType, text };
 }
 
@@ -275,15 +320,18 @@ export async function parseHeaderFields(headerBytes: Uint8Array): Promise<Header
 }
 
 /**
- * Snippet from the first `snippetFetchBytes` of a message (s.9.1): truncation tolerated; text, else safe HTML text;
- * whitespace collapsed; first `maxChars` (default 240) chars. Any failure -> null.
+ * Snippet from the first `snippetFetchBytes` of a message (s.9.1): truncation tolerated; text, else safe HTML text
+ * (chooseBody in 'snippet' mode: the choice made before the body-choice rule, never measured; the HTML is converted in
+ * plain mode: links as `text [address]` up to 200 characters, no ⟪…⟫ note, a longer address simply left out, as before
+ * the link rule; ⟪ ⟫ from the mail are neutralized in both); whitespace collapsed; first `maxChars` (default 240) chars.
+ * Any failure -> null.
  */
 export async function snippetFromPartial(bytes: Uint8Array, maxChars: number = LIMITS.snippetChars): Promise<UntrustedText | null> {
   try {
     const { email, parser } = await runParser(bytes.subarray(0, Math.min(bytes.byteLength, LIMITS.snippetFetchBytes)));
-    const { body, bodySource } = chooseBody(email, parser.textIsPure(), LIMITS.snippetFetchBytes);
+    const { clean, bodySource } = chooseBody(email, parser.textIsPure(), 'snippet');
     if (bodySource === 'none') return null;
-    const flat = sanitizeText(body.text).replace(/\s+/g, ' ').trim();
+    const flat = sanitizeText(truncateChars(clean, LIMITS.snippetFetchBytes).text).replace(/\s+/g, ' ').trim();
     return untrusted(flat, maxChars);
   } catch {
     return null;

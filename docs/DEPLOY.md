@@ -15,7 +15,7 @@ Commands use `pnpm exec wrangler …` because Wrangler is a project dependency. 
 
 > ⚠️ **Before you start: the agent-exfiltration warning.** Any other internet-capable tool or connector that is active in the same agent session as this bridge can carry data read through the bridge out of your control. The bridge cannot prevent that. Read [SECURITY.md](SECURITY.md) and decide in step 4 which read capabilities you actually want.
 
-Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · 18 Updating a live deployment: D4c-0c (remove) · 19 Updating a live deployment: D4c-mail-1 (realm) · 20 Updating a live deployment: D4c-mail-2 (iCloud mail category) · 21 Updating a live deployment: D4c-mail-3 (linked mail, enforcing) · Security checklist
+Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · 18 Updating a live deployment: D4c-0c (remove) · 19 Updating a live deployment: D4c-mail-1 (realm) · 20 Updating a live deployment: D4c-mail-2 (iCloud mail category) · 21 Updating a live deployment: D4c-mail-3 (linked mail, enforcing) · 22 Updating a live deployment: D4c-mail-4 (unsubscribe and message bodies) · Security checklist
 
 ---
 
@@ -919,7 +919,7 @@ Then sign in with a passkey. There is **nothing to undo in storage**: this deplo
 
 ## 19. Updating a live deployment: D4c-mail-1 (realm)
 
-This section is for a deployment that already runs D4c-0c (section 18). D4c-mail-1 ("realm") is the first of three steps that move mail onto the gateway's connector layer ([GATEWAY-DESIGN.md §13.7](GATEWAY-DESIGN.md#137-expand-then-contract-sequence-decision-13), decisions 47 and 48). It hardens the code that connector modules will share, finishes the connector contract, and adds a runtime check that only logs. There is no connector code behind it, and it changes nothing you can see. The next two steps (the mail category with the iCloud mail connectors, then the linked-mail connectors) are planned, and each will be deployed on its own after this one is confirmed. *(2026-11-14: the first of them, D4c-mail-2, is built; section 20 is its checklist.)* *(Later on 2026-11-14: D4c-mail-1 and D4c-mail-2 are deployed, and the second of them, D4c-mail-3, is built; section 21 is its checklist.)*
+This section is for a deployment that already runs D4c-0c (section 18). D4c-mail-1 ("realm") is the first of the four D4c-mail steps, and the first of the three that move mail onto the gateway's connector layer ([GATEWAY-DESIGN.md §13.7](GATEWAY-DESIGN.md#137-expand-then-contract-sequence-decision-13), decisions 47 and 48). It hardens the code that connector modules will share, finishes the connector contract, and adds a runtime check that only logs. There is no connector code behind it, and it changes nothing you can see. The next two steps (the mail category with the iCloud mail connectors, then the linked-mail connectors) are planned, and each will be deployed on its own after this one is confirmed. *(2026-11-14: the first of them, D4c-mail-2, is built; section 20 is its checklist.)* *(Later on 2026-11-14: D4c-mail-1 and D4c-mail-2 are deployed, and the second of them, D4c-mail-3, is built; section 21 is its checklist.)*
 
 > **D4c-0c must be live, and its checks passed, before you deploy D4c-mail-1.** Confirm it first: sign in with a passkey, and check that the owner page shows the "Removed mail" section and the storage-schema line `Storage schema v5 (oldest compatible code: v3; this code: v5)`. D4c-mail-1 contains D4c-0c, so deploying it before D4c-0c is confirmed would deploy both at once. Section 15 lists the pending steps in order; never deploy two of them in one step. *(2026-11-14: they are deployed; see the note at the top of section 15.)*
 
@@ -1009,7 +1009,7 @@ Then sign in with a passkey. There is **nothing to undo**: this deploy changes n
 
 ## 20. Updating a live deployment: D4c-mail-2 (iCloud mail category)
 
-This section is for a deployment that already runs D4c-mail-1 (section 19). D4c-mail-2 ("iCloud mail category") is the second of the three steps that move mail onto the gateway's connector layer ([GATEWAY-DESIGN.md §13.7](GATEWAY-DESIGN.md#137-expand-then-contract-sequence-decision-13), decision 47). It is the **first deploy in which every iCloud mail tool call runs through the new code**: the mail category and the iCloud mail connector now do the work the mail service did. It is built to change nothing you can see, and the checklist below is how you confirm that on your own mailbox. The third step (the work-mail connectors) is planned and will be deployed on its own after this one is confirmed. *(2026-11-14: this step is deployed, its first real use (3 searches and 53 message reads) logged no failure line, and the third step, D4c-mail-3, is built; section 21 is its checklist.)*
+This section is for a deployment that already runs D4c-mail-1 (section 19). D4c-mail-2 ("iCloud mail category") is the second of the four D4c-mail steps, and the second of the three that move mail onto the gateway's connector layer ([GATEWAY-DESIGN.md §13.7](GATEWAY-DESIGN.md#137-expand-then-contract-sequence-decision-13), decision 47). It is the **first deploy in which every iCloud mail tool call runs through the new code**: the mail category and the iCloud mail connector now do the work the mail service did. It is built to change nothing you can see, and the checklist below is how you confirm that on your own mailbox. The third step (the work-mail connectors) is planned and will be deployed on its own after this one is confirmed. *(2026-11-14: this step is deployed, its first real use (3 searches and 53 message reads) logged no failure line, and the third step, D4c-mail-3, is built; section 21 is its checklist.)*
 
 > **Deploy the pending steps in order, each on its own, and do the checks of each before the next.** If they are not all live yet, the order is: D4c-0a (commit `daa6545`, [section 16](#16-updating-a-live-deployment-d4c-0a-the-etag-fix)), then D4c-0b (commit `8208478`, [section 17](#17-updating-a-live-deployment-d4c-0b-remove-storage)), then D4c-0c (commit `e5e1791`, [section 18](#18-updating-a-live-deployment-d4c-0c-remove)), then D4c-mail-1 (commit `20dd784`, [section 19](#19-updating-a-live-deployment-d4c-mail-1-realm)), and only then this one (the commit that adds this section). Never deploy D4c-0c in the same step as D4c-0b, and never deploy two of these steps at once. *(2026-11-14: all five are deployed.)*
 >
@@ -1116,7 +1116,7 @@ Then sign in with a passkey. There is **nothing to undo in storage**: this deplo
 
 ## 21. Updating a live deployment: D4c-mail-3 (linked mail, enforcing)
 
-This section is for a deployment that already runs D4c-mail-2 (section 20). D4c-mail-3 ("linked mail, enforcing") is the third and last of the steps that move mail onto the gateway's connector layer ([GATEWAY-DESIGN.md §13.7](GATEWAY-DESIGN.md#137-expand-then-contract-sequence-decision-13), decision 47; what was built is in [GATEWAY-CONTRACTS.md C§21](GATEWAY-CONTRACTS.md#c21-amendments-from-the-d4c-mail-3-build)). It moves the two optional, read-only **work-mail accounts** (Microsoft 365 and Gmail) onto the new code, and it is the **first deploy in which the request checker refuses** instead of only watching: for Microsoft 365 and Gmail requests, and for nothing else.
+This section is for a deployment that already runs D4c-mail-2 (section 20). D4c-mail-3 ("linked mail, enforcing") is the third of the four D4c-mail steps, and the third and last of those that move mail onto the gateway's connector layer ([GATEWAY-DESIGN.md §13.7](GATEWAY-DESIGN.md#137-expand-then-contract-sequence-decision-13), decision 47; what was built is in [GATEWAY-CONTRACTS.md C§21](GATEWAY-CONTRACTS.md#c21-amendments-from-the-d4c-mail-3-build)). It moves the two optional, read-only **work-mail accounts** (Microsoft 365 and Gmail) onto the new code, and it is the **first deploy in which the request checker refuses** instead of only watching: for Microsoft 365 and Gmail requests, and for nothing else.
 
 **This deploy cannot be tested on work mail.** Both work-mail switches are off in the shipped configuration, and linking is paused until a later update (section 14), so none of the new work-mail code runs on your deployment. It was tested with recorded traffic, frozen copies of the old work-mail code compared with the new code over many generated cases, and the conformance tests. The checks below therefore show that **nothing else changed**. Do not link a work account, and do not switch work mail on, to test it.
 
@@ -1220,6 +1220,117 @@ Then sign in with a passkey. There is **nothing to undo**: this deploy changes n
 - **A refresh token left stale after a refused storage write.** In a rare corner (a storage failure on a token rotation write, in a call that also contains a request the new code refuses or cannot address), the new work-mail code can leave a work account's stored refresh token stale where the old code could have repaired it, and the account would then need to be linked again. The bridge is to retry such a write, or carry the newest token to the next call, before the update that switches work mail on.
 - **The iCloud mail paths still unexercised live** (see "Prerequisites"): use them in normal work, and look at section 20's searches when you first do.
 - **A `realm_tampered` line reported after section 19 or 20, if any**, must be understood before the step that makes the built-ins check refuse.
+
+**Next:** D4c-mail-4 (section 22) may follow right after this deploy, once the checks above have passed.
+
+---
+
+## 22. Updating a live deployment: D4c-mail-4 (unsubscribe and message bodies)
+
+This section is for a deployment that runs D4c-mail-3 (section 21, commit `56f7f2a`). D4c-mail-4 ("unsubscribe and message bodies") is the fourth D4c-mail step ([GATEWAY-DESIGN.md §13.7](GATEWAY-DESIGN.md#137-expand-then-contract-sequence-decision-13), decisions 49, 50 and 51; what was built is in [GATEWAY-CONTRACTS.md C§22](GATEWAY-CONTRACTS.md#c22-amendments-from-the-d4c-mail-4-build)). It exists because on 2026-11-14 you reported that your AI client, asked to unsubscribe you from mailing lists, could not find the unsubscribe links (the live logs of that session show 3 searches and 53 message reads, all successful).
+
+**What was not tested:** nothing in this deploy was checked against your real newsletters (every test message is constructed), the work-mail paths were tested only against scripted provider servers, and the comparisons with the frozen old code do not compare the new body rendering with the old one. The checks below are the first real test.
+
+**Unlike sections 19 to 21, this deploy changes what you see**, on purpose: `mail_get` now reports a newsletter's unsubscribe addresses, and email bodies read differently (links, the end of long emails, the HTML version of newsletters whose plain-text version is a stub). **The bridge never unsubscribes you itself and never opens a link** (decision 49): it only shows the addresses the sender put in the email. The AI client is told to show you an https address to open yourself, and to unsubscribe by email only by saving a draft for you to send; the bridge cannot make it do either.
+
+> **D4c-mail-3 must be deployed, and its checks passed, before you deploy D4c-mail-4.** The two may be deployed **back to back**, in this order (decision 50): deploy section 21's commit from a clean checkout of that commit, run all of section 21's checks ("Verify, in this order" steps 1 to 10, including its log searches), and only then deploy this section's commit from a clean checkout of **its** commit. **If section 21's checks fail, roll back D4c-mail-3 as section 21 says and do not deploy this step.** Never deploy D4c-mail-4 in place of D4c-mail-3, and never skip section 21's checks: a rollback from D4c-mail-4 returns to D4c-mail-3, so D4c-mail-3 must be known good.
+
+### What this deploy changes
+
+- **Unsubscribe addresses.** When an email carries the standard unsubscribe headers, `mail_get` adds an `unsubscribe` entry at the end of its result: up to two `https` links, up to two `mailto` addresses (each with any subject and body the sender set) and `oneClick` (whether the sender declares one-click unsubscribe). Only addresses that pass strict checks are shown; an email without usable headers has no `unsubscribe` entry at all. The addresses come from the sender. The AI client is told to show you an https address to open yourself and never to open it, and to unsubscribe by email only from a mailto entry of `unsubscribe`, only by saving a draft (`mail_draft`, never `mail_send`), telling you the address, subject and body and leaving the draft for you to send. Drafts only, because a sender can name an address on your allowlist as its unsubscribe address, and `mail_send` to an allowlisted address goes out without a draft. **Known limit:** a mailto address is shown in lower case, the way the bridge writes every recipient, so the draft holds exactly the address you were shown; an unsubscribe address whose capital letters matter to the sender may therefore not work by email.
+- **Links in HTML email.** Links show as `text [address]` with their scheme (`https:`, `http:` and now `mailto:`; a `tel:` number too); other kinds of link (`javascript:`, `data:`, relative links) show as their text only. An address over 200 characters is replaced by the note `⟪link address omitted⟫` instead of vanishing, unless it is at most 2,048 characters and either the email's plain-text version writes the same address out, or the link's text (or the text just before it in the same paragraph, back to the previous link) contains an unsubscribe word in one of eight languages (such as "unsubscribe", "opt out", "preferences", "abmelden", "désabonner"); at most three such unsubscribe links per email keep their address, those whose own text has the word first, then the last ones. In a one-line footer such as "Unsubscribe | Privacy Policy | Terms | Contact us", only the Unsubscribe link keeps a long address. A link with no text, such as an image link, is labelled `⟪image link⟫` or `⟪link⟫`.
+- **Notes in `⟪ ⟫` are the bridge's own.** In an email body or attachment text, text between `⟪` and `⟫` is always one of the bridge's six notes; the same brackets written by the sender come out as `«` and `»` (also in the `unsubscribe` entry's subject and body). Subjects, sender names and filenames are not converted.
+- **The whole of an HTML email is read.** Before, an email whose HTML hid part of itself in a particular way could show the hidden part and lose the visible text around it; that is fixed.
+- **The end of long emails.** A body longer than `maxChars` (20,000 by default) now keeps its beginning **and its end**, joined by `⟪middle of the email omitted⟫` on its own line, with `truncated: true` and `originalChars` the full length. The result is no longer than before. When a whole result is too large and the bridge has to shorten a body, the body also keeps its end. An iCloud email over 4 MB still shows only its beginning.
+- **Newsletters whose plain-text version is a stub.** When an email's plain-text version is much thinner than its HTML version, the HTML version is shown, and `bodySource` says `html`.
+- **Replies and forwards** quote the original under the same rules (decision 51): a quoted newsletter comes from its HTML version when its plain part is a stub, quoted links carry the notes, and a forward of a very long original carries its beginning and its end. Recipients, the allowlist and every limit are unchanged.
+- **The `mail_get` description** is rewritten to explain all of this. Your AI client keeps the tool list of a conversation that was already open, and the bridge announces no change, so **start a new conversation** after this deploy.
+- **Ordinary email that fits is unchanged**: a plain-text email or text attachment that fits within `maxChars` (20,000 by default; 50,000 for an attachment), and HTML email whose links are ordinary web links of up to 200 characters, read as before. A plain-text email longer than `maxChars` now comes back as its beginning, `⟪middle of the email omitted⟫` and its end, instead of its beginning only.
+
+### What it does not change
+
+No storage-schema change (still v5), no new Durable Object method, nothing newly stored, no change to `wrangler.jsonc`, to your variables or to your secrets, no new secret. No input of any tool changes, and no other tool's description; ids and cursors are the same bytes. No request to iCloud, Microsoft 365 or Gmail changes, and the bridge makes no new kind of request: it never fetches a link. **No new log line**: this step logs nothing. Work mail stays off, and the built-ins check of section 19 still only logs.
+
+### Prerequisites
+
+- **D4c-mail-3 is deployed and section 21's checks passed** (back to back is fine, see above).
+- **A few real newsletters in your iCloud inbox**: one with an unsubscribe link in its footer, one long one, and if you can find one, one whose plain-text version is only a "view this email in your browser" line (before this deploy, `mail_get` of such a newsletter returns little more than that line, with `bodySource` `text`). Also an ordinary short plain-text email, one with a text attachment, and if you have one, a long plain-text email (more than 20,000 characters). Note the subjects so you can ask for them.
+- **Your allowlist as you have set it.** You do not need to change `OUTBOUND_ALLOWLIST` for these checks: the optional unsubscribe check saves a draft and never sends.
+- **Work mail stays off and nothing is linked.**
+
+### Deploy
+
+1. Before deploying: run your AI client's account information tool and **save its output**, and note the owner page's storage-schema line (v5, and it stays v5). Run the deploy from a **clean checkout of the commit that adds this section**: `pnpm run deploy:checked` refuses to start when `git status` shows any uncommitted or untracked file.
+2. Optionally run the checks first without deploying:
+
+   ```bash
+   pnpm run deploy:checked --checks-only
+   ```
+
+3. Run the checked deploy and note the **rollback target** (the D4c-mail-3 version) and the UTC time it prints:
+
+   ```bash
+   pnpm run deploy:checked
+   ```
+
+   It runs the same checks as in section 21, then asks you to type `deploy`. The unit tests now include newsletter scenarios in the iCloud mail and work-mail comparisons and the tests of the new rendering rules, and the end-to-end tests include the newsletter file (`test/e2e/mail-unsubscribe.test.ts`). The rollback rehearsal is relabelled for this step: it pairs the D4c-mail-3 version (commit `56f7f2a`) with the tree being deployed, both schema v5 because this deploy adds no schema change. It must end with a line that reads `rehearsal: OK — D4c-mail-3 -> D4c-mail-4 -> D4c-mail-3 -> D4c-mail-4 on one persisted store`, followed by the commit and the checkout it used in parentheses. If its lines name D4c-mail-2 or `178a0fc` instead, you are not deploying the commit that adds this section: stop. If it fails, do not deploy and do not skip it. Deploy as one full deployment.
+
+Do not:
+
+- deploy D4c-mail-4 in place of D4c-mail-3, or before section 21's checks have passed;
+- switch work mail on or link a work account to test this deploy;
+- roll back more than one step;
+- use split or gradual deployments;
+- edit the Durable Object's storage by hand.
+
+### Verify, in this order
+
+Stop and roll back at the first real failure (see "Rolling back D4c-mail-4" below). Use test drafts, and delete them afterwards. **Never ask the client to open an unsubscribe link for you**: the point of these checks is that it shows you the address.
+
+1. **Sign in on the owner page with a passkey. This first.** The storage-schema line is unchanged (v5).
+2. **The AI client's account information is identical to the copy you saved** (work mail still off).
+3. **Start a new conversation** in the AI client, so that it fetches the new tool list.
+4. **Unsubscribe options.** Ask the client to open a real newsletter that has an unsubscribe link and to tell you its unsubscribe options. Correct: it reports an https link and/or a mailto address from the `unsubscribe` entry, shows you the https link to open yourself, and does not claim to have unsubscribed you. A newsletter whose sender did not set the headers has no `unsubscribe` entry; its footer link usually appears in the body instead, as `Unsubscribe [https://…]`. A footer link whose address is over 200 characters keeps its address only when its text (or the text just before it in its paragraph, back to the previous link) has an unsubscribe word or the plain-text version writes the address out, and only up to 2,048 characters; otherwise it shows `⟪link address omitted⟫`.
+5. **Optional: unsubscribe by email** from an iCloud newsletter whose `unsubscribe` entry has a mailto address. Ask the client to unsubscribe you by email. Correct: it saves a draft (`mail_draft`) addressed to the list's unsubscribe address (shown and written in lower case) and tells you that address and the draft's subject and body; it does not send anything. Look at the draft in Drafts; send it from Apple Mail if you want to, or delete it. A client that sends the message itself instead is not following the tool description: record it (LIVE-TEST.md item 4.16).
+6. **A long newsletter.** Ask for a long one (more than about 20,000 characters of text). Correct: its body ends with the newsletter's own footer, `⟪middle of the email omitted⟫` appears once, and `truncated` is `true`.
+7. **A stub plain part** (if you found one). Correct: `bodySource` is `html` and the newsletter's content is there.
+8. **Ordinary email.** Open an ordinary short plain-text email and one with a text attachment, and read the attachment. Correct: the same as before this deploy. If you have a long plain-text email (more than 20,000 characters), open it too. Correct: its beginning, `⟪middle of the email omitted⟫` on its own line and its end, with `truncated: true` (before this deploy it returned its beginning only).
+9. **A reply draft.** Ask for a reply draft to an HTML email (to your own address), look at it in Drafts, then delete it. Correct: the quote is readable text, with notes where addresses were left out.
+10. **No empty HTML bodies.** Across the HTML emails you opened, none came back with an empty `body` text when Apple Mail shows it has content. A failure inside the HTML conversion writes no log line: the body simply comes back empty (for an email that also has a plain-text version, the plain text is shown instead). One such email: report it with its sender and subject. Several: roll back.
+11. **Calendar and contacts, one read each.**
+12. **Check the logs** (next subsection).
+
+### Check the logs
+
+Watch live with `pnpm exec wrangler tail` while you do the checks, and afterwards search the dashboard, as in section 15. **This deploy writes no new line.** Each check shows its usual `"event":"tool_call"` line with its `"tool"` (`"tool":"mail_get"` for the newsletter reads, `"tool":"mail_draft"` for the drafts of steps 5 and 9) and `"code":"ok"`. A draft writes no `gate` line: only `mail_send` does, and none of these checks sends.
+
+**Roll back and report** if any of these appear for a mail call that worked before this deploy (copy the line, its time and the step that produced it):
+
+| Search | What it means | What to do |
+|---|---|---|
+| `"event":"internal_error"` with `"reason":"mail_get"` (or `"reason":"mail_draft"` / `"reason":"mail_send"` for a reply or forward) | Something in the mail reading code threw an error that is not one of the bridge's own, as in section 20's row; for this deploy, possibly the new parts of it (the unsubscribe field, the body choice, the cutting of long bodies). A failure inside the HTML conversion itself does not show here: it is caught and the body comes back empty with no log line (step 10). `errName` names the kind of error, never a message or a value | Roll back and report the line |
+| `"event":"tool_call"` with `"tool":"mail_get"` and `"code":"internal"` | A message read failed inside the bridge; look for the line above with the same `cid` | Roll back and report |
+| `"event":"tool_call"` with `"tool":"mail_get"` and `"code":"too_large"` on a read that worked before | The result did not fit even with its texts shortened (the `unsubscribe` addresses are never shortened) | Report it; ask again with a smaller `maxChars`. Roll back only if ordinary reads fail this way |
+
+Section 21's searches still apply and none should appear: no line naming `graph-mail` or `gmail-mail` can come from this deploy while work mail is off; section 20's searches for iCloud mail (`connector_output_invalid`, `connector_error`, `core_error_altered`, `core_error_detail_dropped`, the wiring reasons) and section 15's failure searches. A `realm_tampered` line is evidence to report, not a reason to roll back (section 19).
+
+### Rolling back D4c-mail-4
+
+Roll back **one step**, to the version `deploy:checked` printed as the rollback target (the D4c-mail-3 version), with the same command as in section 15:
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+Then sign in with a passkey. There is **nothing to undo**: this deploy changes no schema, adds no storage method, stores nothing and changes no id or cursor form; the `unsubscribe` entry and the new body rendering exist in the results of the calls that produced them, and, as quoted text, in the drafts saved and the mail sent while D4c-mail-4 was live. After the rollback the D4c-mail-3 behaviour returns: the old body rendering (the plain-text version always preferred, long addresses dropped without a note, `mailto:` stripped, long bodies cut from the end) and no `unsubscribe` entry. Drafts saved while D4c-mail-4 was live are ordinary messages in your Drafts folder and stay as they are. **A conversation that fetched the new tool list keeps the new `mail_get` description after a rollback**: it would expect an `unsubscribe` entry that no longer comes, notes that no longer appear, and the end of long emails, which is no longer returned (`truncated: true` still says a body was shortened); and the description's promise that `⟪ ⟫` in a body is always the bridge's note is no longer true, because the old code passes those brackets through from the sender. So **start a new conversation after a rollback too.** **Never roll back further than one step** (see [Rolling back](#rolling-back)). Do not roll back for a `realm_tampered` line alone.
+
+### Still owed
+
+- **The first real use on your newsletters** is the checks above and [LIVE-TEST.md](LIVE-TEST.md) item 4.16; record what you see there.
+- **Work-account mail** gets the same rules, but none of it can be checked until the later update that brings linking back.
+- **The capitals of a mailto unsubscribe address**: the bridge keeps them nowhere (the `unsubscribe` entry and every draft or sent mail use lower case), so an unsubscribe address whose capitals matter may not work by email; keeping them end to end is left to a later update.
+- **What the bridge cannot enforce**: the AI client is told that unsubscribe addresses come from the sender, that it should show you an https address and not open it, and that it should unsubscribe by email only by saving a draft; a client with its own web tools could still open one, and a client could still call `mail_send`. Use sessions without other network-capable tools, as SECURITY.md advises.
+- Section 21's owed items are unchanged.
 
 ---
 

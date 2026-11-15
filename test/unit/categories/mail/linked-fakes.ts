@@ -210,8 +210,12 @@ function requester(host: string, world: World, requests: string[], p: 'm365' | '
   return { get, getJson };
 }
 
-/** synthesizeAndParse's keep-set (src/protocols/mailrest/common.ts SYNTH_HEADERS). */
-const KEEP = new Set(['from', 'to', 'cc', 'bcc', 'reply-to', 'subject', 'date', 'message-id', 'in-reply-to', 'references']);
+/** synthesizeAndParse's keep-set (src/protocols/mailrest/common.ts SYNTH_HEADERS); tied to the others by
+ *  test/unit/protocols/mailrest-common.test.ts. */
+export const KEEP = new Set([
+  'from', 'to', 'cc', 'bcc', 'reply-to', 'subject', 'date', 'message-id', 'in-reply-to', 'references',
+  'list-unsubscribe', 'list-unsubscribe-post',
+]);
 function keepSet(headers: readonly { name: string; value: string }[]): { name: string; value: string }[] {
   return headers.filter((h) => KEEP.has(h.name.toLowerCase())).slice(0, 200);
 }

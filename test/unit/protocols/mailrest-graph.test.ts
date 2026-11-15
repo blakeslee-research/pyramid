@@ -310,6 +310,19 @@ describe('JSON readers equal today\'s over seeded random values', () => {
       const pre = await synthesizeAndParse({ headers: kept, body: { kind: 'text', content: 'b' }, attachments: [], maxChars: 5000 });
       expect(pre).toEqual(full);
     }
+    // The List-Unsubscribe pair is in the list (pinned), and kept in any spelling: the rebuilt message carries the field
+    // exactly as synthesizeAndParse over the full list gives it.
+    expect(G.SYNTH_HEADER_NAMES).toEqual([
+      'from', 'to', 'cc', 'bcc', 'reply-to', 'subject', 'date', 'message-id', 'in-reply-to', 'references', 'list-unsubscribe', 'list-unsubscribe-post',
+    ]);
+    const listHeaders = [
+      { name: 'From', value: 'news@list.example.org' }, { name: 'list-unsubscribe', value: '<mailto:u@list.example.org>, <https://list.example.org/u?t=1>' },
+      { name: 'LIST-UNSUBSCRIBE-POST', value: 'List-Unsubscribe=One-Click' }, { name: 'X-Evil', value: 'dropped' },
+    ];
+    expect(G.keptHeaders(listHeaders).map((h) => h.name)).toEqual(['From', 'list-unsubscribe', 'LIST-UNSUBSCRIBE-POST']);
+    const fullList = await synthesizeAndParse({ headers: listHeaders, body: null, attachments: [], maxChars: 5000 });
+    expect(fullList.unsubscribe).toEqual({ https: ['https://list.example.org/u?t=1'], mailto: [{ address: 'u@list.example.org', subject: null, body: null }], oneClick: true });
+    expect(await synthesizeAndParse({ headers: G.keptHeaders(listHeaders), body: null, attachments: [], maxChars: 5000 })).toEqual(fullList);
   });
 });
 

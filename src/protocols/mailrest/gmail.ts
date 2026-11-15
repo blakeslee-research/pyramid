@@ -48,11 +48,12 @@ export const META_HEADERS: readonly string[] = Object.freeze(['From', 'To', 'Cc'
 /** Folder name in mail_get: the first of these labels the message has, else All Mail. */
 export const LOCATION_ORDER: readonly string[] = Object.freeze(['INBOX', 'SENT', 'DRAFT', 'SPAM', 'TRASH']);
 /**
- * The headers synthesizeAndParse (./common) keeps when it rebuilds a large message (its private SYNTH_HEADERS, restated:
- * that module does not change in this step; test/unit/protocols/mailrest-gmail.test.ts ties the two on generated lists).
+ * The headers synthesizeAndParse (./common) keeps when it rebuilds a large message (its private SYNTH_HEADERS, restated;
+ * test/unit/protocols/mailrest-gmail.test.ts and mailrest-common.test.ts tie the copies together: change all at once).
  */
 export const REBUILT_HEADER_NAMES: readonly string[] = Object.freeze([
   'from', 'to', 'cc', 'bcc', 'reply-to', 'subject', 'date', 'message-id', 'in-reply-to', 'references',
+  'list-unsubscribe', 'list-unsubscribe-post',
 ]);
 /** synthesizeAndParse keeps at most this many of those headers. */
 export const REBUILT_HEADERS_MAX = 200;
