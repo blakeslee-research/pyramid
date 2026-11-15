@@ -224,15 +224,20 @@ describe('mail category: its importers outside the category, and what of it the 
     }
     for (const list of Object.values(importers)) list.sort();
     expect(importers).toEqual({
-      // The data model: the call context validates connector errors with it; the registry and the IMAP connector use its types.
-      'src/categories/mail/dto': ['src/connectors/imap/index.ts (type)', 'src/gateway/call-context.ts', 'src/gateway/call-context.ts (type)', 'src/gateway/registry.ts (type)'],
+      // The data model: the call context validates connector errors with it; the registry and the three mail connectors'
+      // code (IMAP, Graph, Gmail) use its types only.
+      'src/categories/mail/dto': ['src/connectors/gmail-mail/index.ts (type)', 'src/connectors/graph-mail/index.ts (type)', 'src/connectors/imap/index.ts (type)',
+        'src/gateway/call-context.ts', 'src/gateway/call-context.ts (type)', 'src/gateway/registry.ts (type)'],
       // The module: only the registry's CATEGORIES table.
       'src/categories/mail/module': ['src/gateway/registry.ts'],
-      // The operations and the presenter: only the mail service (the facade), which also re-exports their constants.
+      // The iCloud operations and presenter: only the mail service (the facade), which also re-exports their constants.
       'src/categories/mail/ops/compose': ['src/mail/service.ts'], 'src/categories/mail/ops/folders': ['src/mail/service.ts'],
       'src/categories/mail/ops/read': ['src/mail/service.ts'], 'src/categories/mail/ops/remove': ['src/mail/service.ts'],
       'src/categories/mail/ops/search': ['src/mail/service.ts'], 'src/categories/mail/ops/update': ['src/mail/service.ts'],
       'src/categories/mail/present/icloud': ['src/mail/service.ts'],
+      // The linked operations: each only by its own linked facade. Their presenters (present/graph, present/gmail) are
+      // imported only from inside the category (by these operations), so no file outside it imports them.
+      'src/categories/mail/ops/linked-gmail': ['src/linked/gmail.ts'], 'src/categories/mail/ops/linked-graph': ['src/linked/graph.ts'],
       // The IMAP local-id codec: the gateway's id decoder and the IMAP connector.
       [LOCAL_ID]: ['src/connectors/imap/index.ts', 'src/gateway/ids.ts'],
     });
@@ -240,8 +245,10 @@ describe('mail category: its importers outside the category, and what of it the 
     expect(live.size).toBeGreaterThan(50);
     expect([...SRC_FILES.keys()].filter((f) => isTarget(f.replace(/\.ts$/, '')) && live.has(f)).sort()).toEqual([
       'src/categories/mail/dto.ts', 'src/categories/mail/hooks.ts', 'src/categories/mail/module.ts', 'src/categories/mail/ops/compose.ts',
-      'src/categories/mail/ops/folders.ts', 'src/categories/mail/ops/read.ts', 'src/categories/mail/ops/remove.ts', 'src/categories/mail/ops/search.ts',
-      'src/categories/mail/ops/update.ts', 'src/categories/mail/present/icloud.ts', 'src/protocols/imap/local-id.ts',
+      'src/categories/mail/ops/folders.ts', 'src/categories/mail/ops/linked-gmail.ts', 'src/categories/mail/ops/linked-graph.ts',
+      'src/categories/mail/ops/read.ts', 'src/categories/mail/ops/remove.ts', 'src/categories/mail/ops/search.ts',
+      'src/categories/mail/ops/update.ts', 'src/categories/mail/present/gmail.ts', 'src/categories/mail/present/graph.ts',
+      'src/categories/mail/present/icloud.ts', 'src/protocols/imap/local-id.ts',
     ]);
     expect(live.has('src/categories/mail/conformance.ts')).toBe(false);
     for (const f of NEW_FILES) expect(SRC_FILES.has(f), f).toBe(true);

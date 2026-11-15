@@ -416,3 +416,242 @@ export class MailCallWorld implements MailConformanceWorld {
   deadline(): number { return this.deadlineAt; }
   canaries(): readonly string[] { return this.server.canaries(); }
 }
+
+// =====================================================================================================================
+// The bearer mode (amendment A-M17): REAL handles for a bearer (OAuth) connector over a scripted HTTP provider.
+//
+//   const server = scriptedGraphServer(GRAPH_MAIL_SEED);                 // test/kit/fake-http.ts
+//   const f = fakeBearerHandles(graphMail, { server, recorder: httpCoreErrors() });
+//   const conn = graphMailConnector.create(f.handles);
+//   await conn.listContainers();
+//   await f.end();
+//   server.requests(); f.world.logLines();
+//
+// What is real: everything test/kit/fake-bearer.ts makes real (createConnectorHandles, the checker compiled from the
+// declaration and bound with {}, the logger), and THE RECORDER production uses for errors raised below the connector
+// (src/gateway/call-context.ts httpCoreErrors(), injected as `recorder`): it wraps the transport exactly as
+// runLinkedMailCall wraps the vault's request, is handed to the handles as their `recordError` hook, and its `coreError`
+// is what the checked connector's sanitizer consults, so an error the vault, the egress or the handle raised reaches the
+// category by identity, as in production. `recorder: null` builds the handles without one (the kit's own tests use it to
+// show that such errors then arrive rebuilt or as the bare internal error). What is fake: the provider (the scripted
+// server, whose clock hooks are bound to the fake clock here), the clock, and the logger's sink.
+//
+// Recording, as in the IMAP mode: `calls` (h.http requests and their refusals, handle uses after end()), every attempted
+// h.log.event (own data only), the response header names the handle handed the connector, and the connector's answers
+// (recordAnswer, from beneath the checked connector).
+import type {
+  MailCoreWorld, MailHttpRequestRecord, MailHttpWorld, MailNextLinkForm,
+} from '../../src/categories/mail/conformance';
+import type { LocalId } from '../../src/gateway/contract';
+import { packMessageLocal as packImapMessageLocal } from '../../src/protocols/imap/local-id';
+import { BEARER_ACCOUNT, fakeBearer } from './fake-bearer';
+import type { ScriptedHttpServer } from './fake-http';
+
+/** The recorder of errors raised below a linked connector, as call-context's httpCoreErrors() returns it (the
+ *  recorder of GATEWAY-CONTRACTS C§21.6; restated here as a type so this file compiles against the signature). */
+export interface HttpCoreErrorsLike {
+  wrap<A extends unknown[], R>(f: (...args: A) => Promise<R>): (...args: A) => Promise<R>;
+  record(e: BridgeError): void;
+  coreError(e: unknown): unknown;
+  end(): void;
+}
+
+export interface FakeBearerHandlesOptions {
+  /** The scripted provider (fake-http.ts) the transport stands for. */
+  readonly server: ScriptedHttpServer;
+  /** The recorder (see the header), or null for none. */
+  readonly recorder: HttpCoreErrorsLike | null;
+  /** The tool call's op class (default 'read', as every linked call). */
+  readonly mode?: 'read' | 'write';
+  /** The handles' deadline, ms after the clock's start (default 120 s). */
+  readonly deadlineMs?: number;
+  readonly now?: number;
+  readonly clock?: FakeClock;
+  /** Where console lines of this call are collected. */
+  readonly consoleLines?: string[];
+}
+
+export interface FakeBearerHandles {
+  readonly handles: ConnectorHandles<unknown>;
+  readonly real: ConnectorHandles<unknown>;
+  /** Ends the call: the handles instance, then the recorder (as runLinkedMailCall ends it). Idempotent. */
+  end(): Promise<void>;
+  readonly ended: boolean;
+  readonly calls: readonly RecordedCall[];
+  readonly world: HttpCallWorld;
+  readonly server: ScriptedHttpServer;
+  readonly clock: FakeClock;
+  readonly logs: readonly string[];
+  readonly usedAfterEnd: readonly string[];
+  /** Requests that reached the provider after end() (the handles refuse them: always 0 unless a handle is broken). */
+  lateRequests(): number;
+  readonly mode: 'read' | 'write';
+  readonly writes: WriteGate;
+  coreError(e: unknown): unknown;
+  readonly log: Logger;
+  readonly correlationId: string;
+  recordAnswer(a: MailConnectorAnswer): void;
+}
+
+/** The linked account a bearer declaration serves (`m365` for Microsoft, `gmail` for Google). */
+function bearerAccountOf(decl: ConnectorManifestDecl): typeof BEARER_ACCOUNT {
+  const auth = decl.auth as { readonly kind?: unknown; readonly provider?: unknown };
+  return auth.kind === 'oauth2' && auth.provider === 'google'
+    ? Object.freeze({ ...BEARER_ACCOUNT, id: 'gmail', address: 'owner@corp.example' }) : BEARER_ACCOUNT;
+}
+
+/** REAL handles for the bearer declaration of `m` over `o.server` (see the section header). */
+export function fakeBearerHandles(m: AnyConnectorManifest | ConnectorManifestDecl, o: FakeBearerHandlesOptions): FakeBearerHandles {
+  const decl: ConnectorManifestDecl = 'decl' in m ? m.decl : m;
+  const mode = o.mode ?? 'read';
+  const clock = o.clock ?? new FakeClock(o.now);
+  const server = o.server;
+  server.hooks = { now: clock.now, advance: (ms) => clock.advance(ms) };
+  const recorder = o.recorder;
+  const send = server.transport.request;
+  const request = recorder === null ? send : recorder.wrap(send);
+  const fb = fakeBearer(decl, (path, ro) => request(path, { maxBytes: ro.maxBytes, timeoutMs: ro.timeoutMs }), {
+    host: server.host, callKind: mode, writable: false, account: bearerAccountOf(decl), clock, deadlineMs: o.deadlineMs ?? KIT_DEADLINE_MS,
+    ...(recorder !== null ? { recordError: recorder.record } : {}),
+  });
+  const real = fb.handles;
+  const calls: RecordedCall[] = [];
+  const rec = (c: RecordedCall): void => { calls.push(Object.freeze(c)); };
+  const usedAfterEnd: string[] = [];
+  const attempts: string[] = [];
+  const seenHeaders: string[] = [];
+  const consoleLines = o.consoleLines ?? [];
+  const answers: MailConnectorAnswer[] = [];
+  let ended = false;
+  let requestsAtEnd = 0;
+  const after = (name: string): void => {
+    if (!ended) return;
+    usedAfterEnd.push(name);
+    rec({ kind: name === 'http' ? 'http' : name === 'cache' ? 'cache' : 'imap', name: `h.${name}`, target: null, refused: 'ended' });
+  };
+  const handles: ConnectorHandles<unknown> = Object.freeze({
+    account: real.account,
+    settings: real.settings,
+    mode: real.mode,
+    http: Object.freeze(async (req: Parameters<ConnectorHandles['http']>[0]) => {
+      after('http');
+      const d = typeof req === 'object' && req !== null ? Object.getOwnPropertyDescriptor(req, 'route') : undefined;
+      const route = d !== undefined && 'value' in d && typeof d.value === 'string' ? d.value : '';
+      try {
+        const r = await real.http(req);
+        for (const k of Object.keys(r.headers)) seenHeaders.push(k);
+        rec({ kind: 'http', name: route, target: null, refused: null });
+        return r;
+      } catch (e) {
+        rec({ kind: 'http', name: route, target: null, refused: e instanceof BridgeError ? (e.detail.reason ?? e.code) : 'error' });
+        throw e;
+      }
+    }),
+    cache: Object.freeze({
+      get: (k: string) => { after('cache'); return real.cache.get(k); },
+      put: (k: string, v: string, ttl: number) => { after('cache'); return real.cache.put(k, v, ttl); },
+      delete: (k: string) => { after('cache'); return real.cache.delete(k); },
+    }),
+    log: Object.freeze({
+      event: (code: Parameters<ConnectorHandles['log']['event']>[0], f?: Parameters<ConnectorHandles['log']['event']>[1]) => {
+        after('log');
+        attempts.push(describeEvent(code, f));
+        real.log.event(code, f);
+      },
+    }),
+    now: real.now,
+    deadlineAt: real.deadlineAt,
+    signal: real.signal,
+    budget: real.budget,
+  });
+  const world = new HttpCallWorld(server, clock, fb.deadlineAt, fb.lines, attempts, consoleLines, answers, seenHeaders);
+  return {
+    handles, real, calls, world, server, clock, logs: fb.lines, usedAfterEnd, mode, writes: createWriteGate(),
+    coreError: recorder === null ? () => undefined : (e: unknown) => recorder.coreError(e),
+    log: fb.log, correlationId: fb.correlationId,
+    recordAnswer: (a: MailConnectorAnswer): void => { answers.push(Object.freeze({ ...a })); },
+    lateRequests: () => (ended ? server.requests().length - requestsAtEnd : 0),
+    get ended(): boolean { return ended; },
+    end(): Promise<void> {
+      if (!ended) {
+        ended = true;
+        requestsAtEnd = server.requests().length;
+        // As runLinkedMailCall ends a call: the handles instance, then the recorder.
+        fb.end();
+        recorder?.end();
+      }
+      return Promise.resolve();
+    },
+  };
+}
+
+/** The HTTP world of one call: the scripted provider, plus the call's logs, console, answers and clock. */
+export class HttpCallWorld implements MailHttpWorld {
+  constructor(
+    readonly server: ScriptedHttpServer, private readonly clock: FakeClock, private readonly deadlineAt: number,
+    private readonly lines: readonly string[], private readonly attempts: readonly string[], private readonly consoleOut: readonly string[],
+    private readonly answers: readonly MailConnectorAnswer[], private readonly seenHeaders: readonly string[],
+  ) {}
+
+  provider(): 'graph' | 'gmail' { return this.server.provider; }
+  requests(): readonly MailHttpRequestRecord[] { return this.server.requests(); }
+  statusAt(route: string, occurrence: number | 'every', status: number, retryAfter?: string): void { this.server.statusAt(route, occurrence, status, retryAfter); }
+  malformedAt(route: string, occurrence: number | 'every'): void { this.server.malformedAt(route, occurrence); }
+  oversizedAt(route: string, occurrence: number | 'every'): void { this.server.oversizedAt(route, occurrence); }
+  slowAt(route: string, occurrence: number, ms: number): void { this.server.slowAt(route, occurrence, ms); }
+  redirectAt(route: string, occurrence: number, location: string): void { this.server.redirectAt(route, occurrence, location); }
+  headerAt(route: string, name: string, value: string): void { this.server.headerAt(route, name, value); }
+  pageSize(route: string, n: number): void { this.server.pageSize(route, n); }
+  nextLink(form: MailNextLinkForm): void { this.server.nextLink(form); }
+  rawEncoding(form: 'unpadded' | 'padded' | 'malformed'): void { this.server.rawEncoding(form); }
+  raisedBelow(): readonly unknown[] { return this.server.raisedBelow(); }
+  responseHeadersSeen(): readonly string[] { return [...this.seenHeaders]; }
+  maxInFlight(): number { return this.server.maxInFlight(); }
+  token(): string { return this.server.token(); }
+  canaries(): readonly string[] { return this.server.canaries(); }
+  logLines(): readonly string[] { return [...this.lines]; }
+  connectorLogAttempts(): readonly string[] { return [...this.attempts]; }
+  consoleLines(): readonly string[] { return [...this.consoleOut]; }
+  connectorAnswers(): readonly MailConnectorAnswer[] { return [...this.answers]; }
+  now(): number { return this.clock.now(); }
+  advance(ms: number): void { this.clock.advance(ms); }
+  deadline(): number { return this.deadlineAt; }
+  upstreamRequests(): number { return this.server.requests().length; }
+  /** The bearer transport carries GET only (the handle refuses anything else before it): never a write. */
+  writeRequests(): number { return 0; }
+  bodyRequests(): number {
+    return this.server.requests().filter((r) => r.route === 'message-raw' || r.route === 'attachments'
+      || (r.route === 'message-meta' && r.path.includes('internetMessageHeaders'))).length;
+  }
+  inboxCount(): number { return this.server.inboxCount(); }
+  plantLargeMessage(): LocalId { return this.server.plantLargeMessage() as LocalId; }
+}
+
+/** IMAP verbs that write. */
+const IMAP_WRITE_VERBS: ReadonlySet<string> = new Set(['SELECT', 'UID STORE', 'UID COPY', 'UID MOVE', 'UID EXPUNGE', 'APPEND']);
+
+/**
+ * The IMAP world of `w` as a core world too (for the cases of every world): an object whose prototype is `w` (so every
+ * MailCallWorld method and field is `w`'s own, unchanged) with the core world's methods added.
+ */
+export function imapCoreWorld(w: MailCallWorld): MailCallWorld & MailCoreWorld {
+  const core: Omit<MailCoreWorld, keyof MailConformanceWorld> = {
+    upstreamRequests: () => w.commands().length,
+    writeRequests: () => w.commands().filter((c) => IMAP_WRITE_VERBS.has(c.verb)).length,
+    bodyRequests: () => w.commands().filter((c) => c.verb === 'UID FETCH' && c.args.includes('BODY.PEEK[]')).length,
+    inboxCount: () => w.messages('INBOX')?.length ?? 0,
+    plantLargeMessage: () => {
+      const uid = Math.max(89, ...(w.messages('INBOX') ?? []).map((x) => x.uid)) + 1;
+      w.addMessage('INBOX', {
+        uid, flags: [], internalDate: '10-Nov-2026 09:00:00 +0000', size: 4 * 1024 * 1024 + 1,
+        raw: 'From: Boss <boss@example.org>\r\nTo: owner@icloud.com\r\nSubject: Big deck\r\nDate: Tue, 10 Nov 2026 09:30:00 +0000\r\n'
+          + 'Message-ID: <big@example.org>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nDeck attached.\r\n',
+      });
+      const uv = w.uidValidityOf('INBOX');
+      const local = uv === null ? null : packImapMessageLocal('INBOX', uv, uid);
+      if (local === null) throw new Error('imapCoreWorld: the world has no INBOX');
+      return local as LocalId;
+    },
+  };
+  return Object.assign(Object.create(w) as MailCallWorld, core) as MailCallWorld & MailCoreWorld;
+}

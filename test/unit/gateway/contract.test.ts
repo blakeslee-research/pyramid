@@ -197,8 +197,13 @@ export function refusedDeclarations(): void {
   defineConnectorDecl({ ...CAL, category: 'tasks', auth: BASIC, egress: {} });
   // @ts-expect-error a contract version other than 1
   defineConnectorDecl({ ...CAL, contract: 2, auth: BASIC, egress: {} });
-  // @ts-expect-error concurrency above 4
-  defineConnectorDecl({ ...CAL, limits: { ...LIMITS, concurrency: 8 }, auth: BASIC, egress: {} });
+  // @ts-expect-error concurrency above 8
+  defineConnectorDecl({ ...CAL, limits: { ...LIMITS, concurrency: 9 }, auth: BASIC, egress: {} });
+  // The per-call request ceiling is optional and a number (its 1 to 1 000 bound is the compiler's, limits_invalid).
+  defineConnectorDecl({ ...CAL, limits: { ...LIMITS, requestsPerCall: 66 }, auth: BASIC, egress: {} });
+  defineConnectorDecl({ ...CAL, limits: { ...LIMITS }, auth: BASIC, egress: {} });
+  // @ts-expect-error a request ceiling that is not a number
+  defineConnectorDecl({ ...CAL, limits: { ...LIMITS, requestsPerCall: '66' }, auth: BASIC, egress: {} });
   // @ts-expect-error a settings value that is not a schema
   defineConnectorDecl({ ...CAL, settings: {}, auth: BASIC, egress: {} });
 }

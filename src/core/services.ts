@@ -5,6 +5,9 @@ import type { UntrustedText } from './content';
 import type { ErrorCode } from './errors';
 import type { AttendeeGate, RecipientGate } from './gate';
 import type { CalendarId, ContactId, EventId, MessageId, RecurrenceId } from './ids';
+import type { MailUnsubscribe } from './list-unsubscribe';
+
+export type { MailUnsubscribe } from './list-unsubscribe';
 
 export interface Page<T> {
   items: T[]; nextCursor: string | null;
@@ -28,6 +31,8 @@ export interface MailMessage extends MailEnvelope {
   replyTo: EmailAddress[]; bcc: EmailAddress[]; messageIdHeader: string | null; inReplyTo: string | null;
   body: UntrustedText; bodySource: 'text' | 'html' | 'none'; attachments: AttachmentMeta[];
   attachmentsComplete: boolean;              // false when the message exceeded LIMITS.fullParseMaxBytes (§9.1)
+  /** The sender's List-Unsubscribe addresses, validated (src/core/list-unsubscribe.ts). Left out when none is usable; the last key when present. */
+  unsubscribe?: MailUnsubscribe;
 }
 export interface AttachmentContent { index: number; mimeType: string; text: UntrustedText }
 export interface MailUpdateRequest { ids: MessageId[]; markRead?: boolean; flagged?: boolean; moveTo?: string; trash?: boolean; remove?: boolean }

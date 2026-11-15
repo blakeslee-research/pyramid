@@ -334,6 +334,12 @@ describe('compile: every problem code, failing closed', () => {
     ['a method override forced (X-HTTP-Method-Override)', withRoutes({ ...R0, query: { allowed: [], forced: { 'X-HTTP-Method-Override': 'calendar.sendUpdates' } } }), 'query_key_forbidden'],
     ['a header outside the five on a basic endpoint', withRoutes({ ...R0, headers: ['x-original-url'] }), 'header_auth_disallowed'],
     ['a header on a bearer endpoint', edit(REST, (d) => { d.egress.http[0].routes[0].headers = ['accept']; }), 'header_auth_disallowed'],
+    // D4c-mail-3 (amendment A-M15): the encodedSlash declaration.
+    ['encodedSlash naming no capture', edit(REST, (d) => { d.egress.http[0].routes[2].encodedSlash = ['id']; }), 'encoded_slash_capture_unknown'],
+    ['encodedSlash on a basic endpoint', withRoutes({ ...R0, path: '/a/(?<id>[a-z%]+)', encodedSlash: ['id'] }), 'encoded_slash_not_bearer'],
+    ['encodedSlash on a capture that is part of a segment', edit(REST, (d) => {
+      d.egress.http[0].routes[2].path = '/v1\\.0/me/mailFolders/f-(?<folder>[A-Za-z0-9_%-]+)'; d.egress.http[0].routes[2].encodedSlash = ['folder'];
+    }), 'encoded_slash_class'],
   ];
   for (const [label, decl, code] of CASES) {
     it(`${label} → ${code}, and no checker`, () => {
@@ -1478,4 +1484,419 @@ describe('the checker uses the captured built-ins, not the live ones (realm hard
 afterAll(() => {
   // Every swap above restored the built-in it replaced.
   expect(realmIntact()).toEqual({ intact: true });
+});
+
+// =====================================================================================================================
+// D4c-mail-3 (amendment A-M15): an uppercase `%2F` accepted only inside a declared capture of a bearer route. A Graph id
+// may contain '/', which encodeURIComponent writes as `%2F`; everywhere else (DAV, other routes, other positions) the
+// strict target rule refuses it with path_encoded_separator, as before. Synthetic Graph-shaped fixture.
+
+const ID = "[A-Za-z0-9._~%!*'()-]{1,64}";
+const SLASH = {
+  id: 'test-slash', category: 'mail', label: 'Test', contract: 1, settings: Settings, limits: LIMITS, baseCapabilities: [],
+  auth: { kind: 'oauth2', provider: 'microsoft', scopes: { read: ['Mail.Read'], write: [] } },
+  egress: {
+    http: [{
+      name: 'graph', host: { fixed: 'graph.example.com' }, auth: 'bearer',
+      routes: [
+        { name: 'folders', method: 'GET', path: '/v1\\.0/me/mailFolders', class: 'read', query: { allowed: ['$select', '$skiptoken'] } },
+        { name: 'well-known', method: 'GET', path: '/v1\\.0/me/mailFolders/(?<folder>inbox|drafts)', class: 'read', query: { allowed: ['$select'] } },
+        { name: 'folder-get', method: 'GET', path: `/v1\\.0/me/mailFolders/(?<folder>${ID})`, class: 'read', encodedSlash: ['folder'], query: { allowed: ['$select', '$skiptoken'] } },
+        { name: 'folder-children', method: 'GET', path: `/v1\\.0/me/mailFolders/(?<folder>${ID})/childFolders`, class: 'read', encodedSlash: ['folder'] },
+        { name: 'messages-list', method: 'GET', path: `/v1\\.0/me/mailFolders/(?<folder>${ID})/messages`, class: 'read', encodedSlash: ['folder'] },
+        { name: 'message-raw', method: 'GET', path: `/v1\\.0/me/messages/(?<message>${ID})/\\$value`, class: 'read', encodedSlash: ['message'] },
+        // Not declared: a capture that may hold '%', and a second capture next to a declared one.
+        { name: 'plain', method: 'GET', path: `/v1\\.0/me/plain/(?<p>${ID})`, class: 'read' },
+        { name: 'pairs', method: 'GET', path: `/v1\\.0/me/pairs/(?<a>${ID})/(?<b>${ID})`, class: 'read', encodedSlash: ['a'] },
+      ],
+    }],
+  },
+} as const;
+const slash = bind(SLASH);
+const sg = (route: string, path: string): CheckResult => checkRequest(slash, 'graph', { route, method: 'GET', path });
+const slashRoute = (path: string, encodedSlash: unknown, extra: Record<string, unknown> = {}): unknown =>
+  edit(SLASH, (d) => { d.egress.http[0].routes = [{ name: 'r', method: 'GET', path, class: 'read', encodedSlash, ...extra }]; });
+
+describe('A-M15 encodedSlash: compile', () => {
+  it('the Graph-shaped fixture compiles: whole-segment captures, at the end, before a literal segment, after another capture', () => {
+    expect(compileManifest(SLASH, PUBLIC).ok).toBe(true);
+    for (const [path, names] of [
+      [`/a/(?<x>${ID})`, ['x']],
+      [`/a/(?<x>${ID})/b`, ['x']],
+      [`/a/(?<x>${ID})\\/b`, ['x']],
+      [`/a/(?<x>[a-z%]+)/(?<y>[A-F0-9%]{2,9})`, ['x', 'y']],
+      [`/a/(?<x>[a-z]+)/(?<y>[a-z%]+)`, ['y']],
+      ['/v\\d/(?<x>[a-z0-9%]{1,8}[.%]?)/z', ['x']],
+      ['/a(?:bc)?/(?<x>[%a]+)', ['x']],
+    ] as const) {
+      expect(codesOf(slashRoute(path, names)), path).toEqual([]);
+    }
+  });
+
+  it('encoded_slash_capture_unknown: a name that is not a capture of the route (a capture of another route, text of the path)', () => {
+    expect(codesOf(slashRoute(`/a/(?<x>${ID})`, ['y']))).toEqual(['encoded_slash_capture_unknown']);
+    expect(codesOf(slashRoute(`/a/(?<x>${ID})/id`, ['x', 'id']))).toEqual(['encoded_slash_capture_unknown']);
+    expect(codesOf(edit(SLASH, (d) => { d.egress.http[0].routes[3].encodedSlash = ['message']; }))).toEqual(['encoded_slash_capture_unknown']);
+    // A path that does not compile is judged by route_path_invalid alone (its names cannot be checked).
+    expect(codesOf(slashRoute('/a/(?<x>[a-z%]+', ['x']))).toEqual(['route_path_invalid']);
+  });
+
+  it('encoded_slash_not_bearer: basic (DAV), none and custom endpoints never accept one', () => {
+    expect(codesOf(withRoutes({ ...R0, path: `/a/(?<id>${ID})`, encodedSlash: ['id'] }))).toEqual(['encoded_slash_not_bearer']);
+    expect(codesOf(withRoutes({ ...R0, path: `/a/(?<id>${ID})`, encodedSlash: ['nope'] }))).toEqual(['encoded_slash_not_bearer', 'encoded_slash_capture_unknown']);
+    expect(codesOf(edit(SLASH, (d) => {
+      d.egress.http.push({ name: 'open', host: { fixed: 'open.example.com' }, auth: 'none', routes: [{ name: 'o', method: 'GET', path: `/o/(?<id>${ID})`, class: 'read', encodedSlash: ['id'] }] });
+    }))).toEqual(['encoded_slash_not_bearer']);
+    expect(codesOf(edit(MISC, (d) => {
+      d.egress.http.push({ name: 'open', host: { fixed: 'open.example.com' }, auth: 'none', routes: [{ name: 'o2', method: 'GET', path: `/o/(?<id>${ID})`, class: 'read', encodedSlash: ['id'] }] });
+    }))).toEqual(['encoded_slash_not_bearer']);
+    // The real DAV declarations' item captures, declared: refused.
+    const davItem = edit(DAV, (d) => { d.egress.http[0].routes[3].encodedSlash = ['item']; });
+    expect(codesOf(davItem)).toContain('encoded_slash_not_bearer');
+  });
+
+  it('encoded_slash_class: every capture that is not a whole segment at a fixed index with classes admitting "%"', () => {
+    const CLASS: readonly (readonly [string, string, string])[] = [
+      ['part of a segment (literal before)', '/a/f-(?<x>[a-z%]+)', 'x'],
+      ['part of a segment (literal after)', '/a/(?<x>[a-z%]+)\\.json', 'x'],
+      ['two captures in one segment (first)', '/a/(?<x>[a-z%]+)-(?<y>[a-z%]+)', 'x'],
+      ['two captures in one segment (second)', '/a/(?<x>[a-z%]+)-(?<y>[a-z%]+)', 'y'],
+      ['two adjacent captures', '/a/(?<x>[a-z%]+)(?<y>[0-9%]+)', 'x'],
+      ['preceded by an optional slash', '/a/?(?<x>[a-z%]+)', 'x'],
+      ['a quantified slash before it', '/a/+b/(?<x>[a-z%]+)', 'x'],
+      ['a slash inside a group before it', '/(?:a/b)?/(?<x>[a-z%]+)', 'x'],
+      ['inside a non-capturing group', '/a/(?:b/(?<x>[a-z%]+))', 'x'],
+      ['an inner group', '/a/(?<x>(?:ab)?[a-z%]+)', 'x'],
+      ['an alternative', '/a/(?<x>ab|[a-z%]+)', 'x'],
+      ['a slash inside (literal)', '/a/(?<x>[a-z%]+/[a-z%]+)', 'x'],
+      ['a slash inside (escaped)', '/a/(?<x>[a-z%]+\\/[a-z%]+)', 'x'],
+      ['a class without "%"', '/a/(?<x>[A-Za-z0-9._-]+)', 'x'],
+      ['one of two classes without "%"', '/a/(?<x>[a-z][a-z%]*)', 'x'],
+      ['a digit escape (no "%")', '/a/(?<x>[a-z%]+\\d)', 'x'],
+      ['literals only', '/a/(?<x>abc)', 'x'],
+    ];
+    for (const [label, path, name] of CLASS) expect(codesOf(slashRoute(path, [name])), label).toEqual(['encoded_slash_class']);
+  });
+
+  it('a malformed list is route_malformed (not an array, empty, a non-string, a duplicate, more than eight)', () => {
+    for (const v of ['x', [], [1], ['x', 'x'], Array.from({ length: 9 }, (_, i) => `n${i}`), { x: true }]) {
+      expect(codesOf(slashRoute(`/a/(?<x>${ID})`, v)), JSON.stringify(v)).toEqual(['route_malformed']);
+    }
+  });
+});
+
+describe('A-M15 encodedSlash: parseTarget option', () => {
+  it('without the option nothing changes: %2F is path_encoded_separator and the result has no encodedSlashes', () => {
+    expect(parseTarget('/a/x%2Fy')).toEqual({ ok: false, rule: 'path_encoded_separator' });
+    expect(parseTarget('/a/xy')).toEqual({ ok: true, target: { pathname: '/a/xy', query: null, pairs: [] } });
+  });
+
+  it('with the option: only uppercase %2F is tolerated, its offsets reported, the strings kept as given', () => {
+    const o = { encodedSlash: true };
+    expect(parseTarget('/a/x%2Fy%2F?k=v', o)).toEqual({ ok: true, target: { pathname: '/a/x%2Fy%2F', query: 'k=v', pairs: [['k', 'v']], encodedSlashes: [4, 8] } });
+    expect(parseTarget('/a/xy', o)).toEqual({ ok: true, target: { pathname: '/a/xy', query: null, pairs: [], encodedSlashes: [] } });
+    // Every other problem keeps the strict outcome, with the strict (today's) rule.
+    const TABLE: readonly (readonly [string, string])[] = [
+      ['/a/x%2fy', 'path_encoded_separator'], ['/a/x%2F%2fy', 'path_encoded_separator'], ['/a/x%5Cy', 'path_encoded_separator'],
+      ['/a/x%2F%5Cy', 'path_encoded_separator'], ['/a/x%252Fy', 'path_double_encoding'], ['/a/x%2F%25y', 'path_encoded_separator'],
+      ['/a/%2E%2F', 'path_encoded_dot'], ['/a/%2F%2E', 'path_encoded_separator'], ['/a/x%2F/../b', 'path_encoded_separator'],
+      ['/a/x%2F//b', 'path_encoded_separator'], ['/a/x%2F%41', 'path_encoded_separator'], ['/a/x%2F%0A', 'path_encoded_separator'],
+      ['/a/x%2F%C3', 'path_encoded_separator'], ['/a/x%2F#', 'path_fragment'], ['/a/x%2F?a=b?c', 'path_encoded_separator'],
+      ['//x%2F', 'path_scheme_relative'], ['x%2F', 'path_not_rooted'], [`/${'a'.repeat(MAX_PATHNAME)}%2F`, 'path_too_long'],
+    ];
+    for (const [t, rule] of TABLE) expect(parseTarget(t, o), t).toEqual({ ok: false, rule });
+  });
+
+  it('the query is out of reach: a %2F in a query VALUE is accepted with and without the option, as before; in a KEY it is refused', () => {
+    // A query value never changes which route a request addresses, so the rule does not apply there (Graph skiptokens
+    // carry escapes); a key must decode to a plain key, so '/' in one is query_key_invalid.
+    for (const o of [undefined, { encodedSlash: true }]) {
+      expect(parseTarget('/a/x?k=a%2Fb', o).ok).toBe(true);
+      expect(parseTarget('/a/x?k=a%2fb', o).ok).toBe(true);
+      expect(parseTarget('/a/x?a%2Fb=1', o)).toEqual({ ok: false, rule: 'query_key_invalid' });
+    }
+    expect(ok(sg('folder-get', '/v1.0/me/mailFolders/abc?$skiptoken=a%2Fb')).target).toBe('/v1.0/me/mailFolders/abc?$skiptoken=a%2Fb');
+    expect(ok(sg('folders', '/v1.0/me/mailFolders?$skiptoken=a%2Fb')).target).toBe('/v1.0/me/mailFolders?$skiptoken=a%2Fb');
+    expect(refused(sg('folders', '/v1.0/me/mailFolders?%2F=1')).rule).toBe('query_key_invalid');
+  });
+});
+
+describe('A-M15 encodedSlash: the request rule', () => {
+  const ACCEPT: readonly (readonly [string, string, Record<string, string>])[] = [
+    ['folder-get', '/v1.0/me/mailFolders/x%2Fy', { folder: 'x/y' }],
+    ['folder-get', '/v1.0/me/mailFolders/%2Fxy', { folder: '/xy' }],
+    ['folder-get', '/v1.0/me/mailFolders/xy%2F', { folder: 'xy/' }],
+    ['folder-get', '/v1.0/me/mailFolders/x%2F%2Fy', { folder: 'x//y' }],
+    ['folder-get', '/v1.0/me/mailFolders/.x%2Fy', { folder: '.x/y' }],
+    // Moved by the dot-like rule: this row was `x%2F...` (accepted); it is refused now (see the dot-like tests below).
+    ['folder-get', '/v1.0/me/mailFolders/x%2F.config', { folder: 'x/.config' }],
+    ['folder-get', '/v1.0/me/mailFolders/a%2Fb%2Bc%3D', { folder: 'a/b+c=' }],
+    ['folder-children', '/v1.0/me/mailFolders/x%2Fy/childFolders', { folder: 'x/y' }],
+    ['messages-list', '/v1.0/me/mailFolders/%2Fx/messages', { folder: '/x' }],
+    ['message-raw', '/v1.0/me/messages/abc%2F/$value', { message: 'abc/' }],
+    ['pairs', '/v1.0/me/pairs/q%2F/q', { a: 'q/', b: 'q' }],
+  ];
+  it('accepted inside a declared capture: the target is sent byte-identical, the capture decodes to the id', () => {
+    for (const [route, path, decoded] of ACCEPT) {
+      const m = ok(sg(route, path));
+      expect(m.target, path).toBe(path);
+      for (const [k, v] of Object.entries(decoded)) expect(m.captures[k]!.decoded, path).toBe(v);
+    }
+  });
+
+  const REFUSE: readonly (readonly [string, string, string])[] = [
+    // Not uppercase, double-encoded, or with another forbidden escape (strict parse).
+    ['lowercase', 'folder-get', '/v1.0/me/mailFolders/x%2fy'],
+    ['an encoded backslash next to it', 'folder-get', '/v1.0/me/mailFolders/x%2F%5C'],
+    // On a route or in a position not declared.
+    ['the well-known route (fixed names)', 'well-known', '/v1.0/me/mailFolders/inbox%2F'],
+    ['a route without the declaration', 'plain', '/v1.0/me/plain/x%2Fy'],
+    ['the undeclared capture next to a declared one', 'pairs', '/v1.0/me/pairs/q/q%2F'],
+    ['the undeclared capture equal to the declared one', 'pairs', '/v1.0/me/pairs/q%2F/q%2F'],
+    ['a fixed segment of a declared route', 'folder-children', '/v1.0/me/mail%2FFolders/x/childFolders'],
+    ['a path the route does not match (today\'s reason, not path_unmatched)', 'folder-get', '/v1.0/me/mailFolders/x%2Fy/extra'],
+    // The decoded capture: only slashes, a dot segment, another route.
+    ['an id that is only %2F', 'message-raw', '/v1.0/me/messages/%2F/$value'],
+    ['an id of slashes only', 'folder-get', '/v1.0/me/mailFolders/%2F%2F%2F'],
+    ['a decoded traversal', 'folder-get', '/v1.0/me/mailFolders/%2F..%2F'],
+    ['a decoded traversal at the start', 'folder-children', '/v1.0/me/mailFolders/..%2Fx/childFolders'],
+    ['a decoded dot at the end', 'messages-list', '/v1.0/me/mailFolders/x%2F./messages'],
+    ['a decoded dot-dot in the middle', 'message-raw', '/v1.0/me/messages/a%2F..%2Fb/$value'],
+    ['an id reaching a sibling route (childFolders)', 'folder-get', '/v1.0/me/mailFolders/x%2FchildFolders'],
+    ['an id reaching a sibling route (messages)', 'folder-get', '/v1.0/me/mailFolders/x%2Fmessages'],
+    ['an id reaching the well-known route once collapsed (trailing)', 'folder-get', '/v1.0/me/mailFolders/inbox%2F'],
+    ['an id reaching the well-known route once collapsed (leading)', 'folder-get', '/v1.0/me/mailFolders/%2Finbox'],
+    ['an id reaching the folder listing once collapsed', 'folder-get', '/v1.0/me/mailFolders/%2F'],
+  ];
+  it('refused everywhere else, always with today\'s rule path_encoded_separator', () => {
+    for (const [label, route, path] of REFUSE) {
+      expect(sg(route, path), label).toEqual({ ok: false, reason: 'route_refused', rule: 'path_encoded_separator', route });
+      // Without the declaration the same requests were refused by the same rule.
+      expect(parseTarget(path), label).toEqual({ ok: false, rule: 'path_encoded_separator' });
+    }
+  });
+
+  it('the strict rules that apply before it are unchanged on declared routes (dot segments, other escapes)', () => {
+    expect(refused(sg('folder-get', '/v1.0/me/mailFolders/x%252Fy')).rule).toBe('path_double_encoding');
+    expect(refused(sg('folder-get', '/v1.0/me/mailFolders/..')).rule).toBe('path_dot_segment');
+    expect(refused(sg('folder-get', '/v1.0/me/mailFolders/.')).rule).toBe('path_dot_segment');
+    expect(refused(sg('folder-children', '/v1.0/me/mailFolders//childFolders')).rule).toBe('path_empty_segment');
+    expect(refused(sg('folder-get', '/v1.0/me/mailFolders/%2E%2E')).rule).toBe('path_encoded_dot');
+    expect(refused(sg('folder-get', '/v1.0/me/mailFolders/a%25b')).rule).toBe('path_double_encoding');
+    expect(ok(sg('folder-get', '/v1.0/me/mailFolders/.x')).captures.folder!.decoded).toBe('.x');
+  });
+
+  it('DAV routes refuse every %2F as before (no route of a basic endpoint can declare one)', () => {
+    for (const path of ['/123456/calendars/home/a%2Fb.ics', '/123456/calendars/a%2Fb/x.ics']) {
+      expect(refused(checkRequest(dav, 'caldav', { route: 'event-get', method: 'GET', path })).rule).toBe('path_encoded_separator');
+    }
+  });
+
+  it('the cost stays small: a long hostile id is judged in well under a second (the real declaration\'s limit: route-corpus F)', () => {
+    const id = 'a%2F'.repeat(16);   // 64 characters, the fixture's class bound
+    expect(ok(sg('folder-children', `/v1.0/me/mailFolders/${id}/childFolders`)).target).toContain(id);
+    const long = `/v1.0/me/mailFolders/${'a%2F'.repeat(500)}/childFolders`;
+    const t0 = performance.now();
+    for (let i = 0; i < 20; i++) expect(refused(sg('folder-children', long)).rule).toBe('path_encoded_separator');
+    expect(performance.now() - t0).toBeLessThan(1000);
+  });
+});
+
+describe('compile: the request ceiling (limits.concurrency) is an integer from 1 to 8, like the other limits', () => {
+  const ceiling = (v: unknown): unknown => edit(DAV, (d) => { d.limits.concurrency = v; });
+  const codes = (decl: unknown): string[] => {
+    const r = compileManifest(decl, PUBLIC);
+    return r.ok ? [] : r.problems.map((p) => p.code);
+  };
+  it('1 to 8 compile (8 is the contract\'s maximum since the linked work-mail declarations state their own fan-out)', () => {
+    for (const v of [1, 2, 3, 4, 5, 6, 7, 8]) expect(codes(ceiling(v)), String(v)).toEqual([]);
+  });
+  it('0, 9, a fraction, a numeric string, a negative, NaN and a missing ceiling are limits_invalid', () => {
+    for (const v of [0, 9, 64, 2.5, '4', -1, Number.NaN, null]) expect(codes(ceiling(v)), String(v)).toEqual(['limits_invalid']);
+    expect(codes(edit(DAV, (d) => { delete d.limits.concurrency; }))).toEqual(['limits_invalid']);
+  });
+});
+
+// =====================================================================================================================
+// The per-call request ceiling (limits.requestsPerCall) at compile time, and the two guards of the encoded-slash rule
+// added after the D4c-mail-3 review: the sibling-route comparison up to letter case, and dot-like decoded segments.
+import { gmailMail as GMAIL_DECL_FOR_ROUTES } from '../../../src/connectors/gmail-mail/manifest';
+import { graphMail as GRAPH_DECL_FOR_ROUTES } from '../../../src/connectors/graph-mail/manifest';
+
+describe('compile: the per-call request ceiling (limits.requestsPerCall) is optional, else an integer from 1 to 1 000', () => {
+  const perCall = (base: unknown, v: unknown): unknown => edit(base, (d) => { d.limits.requestsPerCall = v; });
+  const codes = (decl: unknown): string[] => {
+    const r = compileManifest(decl, PUBLIC);
+    return r.ok ? [] : r.problems.map((p) => p.code);
+  };
+  it('absent compiles (the six declarations without it), and 1, 52, 66 and 1 000 compile, on a basic and a bearer declaration', () => {
+    for (const base of [DAV, SLASH]) {
+      expect(codes(base)).toEqual([]);
+      for (const v of [1, 52, 66, 1_000]) expect(codes(perCall(base, v)), String(v)).toEqual([]);
+    }
+  });
+  it('0, 1 001, a fraction, a numeric string, a negative, NaN, Infinity and null are limits_invalid (one problem, nothing else)', () => {
+    for (const base of [DAV, SLASH]) {
+      for (const v of [0, 1_001, 66.5, '66', -1, Number.NaN, Number.POSITIVE_INFINITY, null, true]) {
+        expect(codes(perCall(base, v)), String(v)).toEqual(['limits_invalid']);
+      }
+    }
+  });
+});
+
+const realGraph = bind(GRAPH_DECL_FOR_ROUTES);
+const realGmail = bind(GMAIL_DECL_FOR_ROUTES);
+const rg = (route: string, path: string): CheckResult => checkRequest(realGraph, 'graph', { route, method: 'GET', path });
+const SEP = { ok: false, reason: 'route_refused', rule: 'path_encoded_separator' } as const;
+
+describe('the encoded-slash rule: the sibling-route comparison is made up to ASCII letter case', () => {
+  it('the reviewer\'s ids (each a sibling route in another letter case) are refused on the real Graph declaration', () => {
+    const PROBES: readonly (readonly [string, string])[] = [
+      ['message-meta', '/v1.0/me/messages/x%2F%24Value'],
+      ['message-meta', '/v1.0/me/messages/x%2FAttachments'],
+      ['folder-get', '/v1.0/me/mailFolders/x%2Fchildfolders'],
+      ['folder-get', '/v1.0/me/mailFolders/x%2FMessages'],
+      ['folder-get', '/v1.0/me/mailFolders/INBOX%2F'],
+      // More of the same: every letter's case, and the collapsed forms.
+      ['message-meta', '/v1.0/me/messages/x%2F%24VALUE'],
+      ['message-meta', '/v1.0/me/messages/x%2FATTACHMENTS'],
+      ['folder-get', '/v1.0/me/mailFolders/x%2FCHILDFOLDERS'],
+      ['folder-get', '/v1.0/me/mailFolders/%2FSentItems'],
+      ['folder-get', '/v1.0/me/mailFolders/%2F%2FJunkEmail%2F'],
+    ];
+    for (const [route, path] of PROBES) expect(rg(route, path), path).toEqual({ ...SEP, route });
+  });
+
+  it('everything the exact comparison refused is still refused (it still runs, first), and the lowercase forms keep their rule', () => {
+    const EXACT: readonly (readonly [string, string])[] = [
+      ['message-meta', '/v1.0/me/messages/x%2F%24value'], ['message-meta', '/v1.0/me/messages/x%2Fattachments'],
+      ['folder-get', '/v1.0/me/mailFolders/x%2FchildFolders'], ['folder-get', '/v1.0/me/mailFolders/x%2Fmessages'],
+      ['folder-get', '/v1.0/me/mailFolders/inbox%2F'], ['folder-get', '/v1.0/me/mailFolders/%2Finbox'], ['folder-get', '/v1.0/me/mailFolders/%2F'],
+    ];
+    for (const [route, path] of EXACT) expect(rg(route, path), path).toEqual({ ...SEP, route });
+  });
+
+  it('random letter-case variants of every sibling name are refused (seeded), and names that only resemble one are accepted', () => {
+    let seed = 0x5eed;
+    const rnd = (): number => { seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648; return seed / 2_147_483_648; };
+    const vary = (s: string): string => [...s].map((c) => (rnd() < 0.5 ? c.toLowerCase() : c.toUpperCase())).join('');
+    const SIB: readonly (readonly [string, string, string])[] = [
+      ['folder-get', '/v1.0/me/mailFolders/x%2F', 'childFolders'], ['folder-get', '/v1.0/me/mailFolders/x%2F', 'messages'],
+      ['message-meta', '/v1.0/me/messages/x%2F', 'attachments'], ['message-meta', '/v1.0/me/messages/x%2F%24', 'value'],
+      ['folder-get', '/v1.0/me/mailFolders/%2F%2F', 'deleteditems'], ['folder-get', '/v1.0/me/mailFolders/%2F', 'archive'],
+    ];
+    for (const [route, prefix, name] of SIB) {
+      for (let i = 0; i < 64; i++) {
+        const path = `${prefix}${vary(name)}`;
+        expect(rg(route, path), path).toEqual({ ...SEP, route });
+      }
+    }
+    const NEAR: readonly (readonly [string, string])[] = [
+      ['folder-get', '/v1.0/me/mailFolders/x%2FchildFolder'], ['folder-get', '/v1.0/me/mailFolders/x%2FMessagesX'],
+      ['message-meta', '/v1.0/me/messages/x%2FAttachment'], ['message-meta', '/v1.0/me/messages/x%2FValue'],
+      ['folder-get', '/v1.0/me/mailFolders/INBOXES%2F'], ['folder-get', '/v1.0/me/mailFolders/AAMk%2FQUJD%2B%3D'],
+    ];
+    for (const [route, path] of NEAR) expect(ok(rg(route, path)).target, path).toBe(path);
+  });
+
+  it('the folded comparison follows each kind of class: a negated class, a class ending in "-", a digit range, a quantified literal', () => {
+    // Siblings under one bearer endpoint: an id route, and siblings whose patterns use each kind of class. A request with
+    // a legitimate encoded slash is accepted (so every folded pattern compiled: a failed one would refuse every %2F).
+    const S = "[A-Za-z0-9._~%!*'()-]{1,64}";
+    const FOLD = edit(SLASH, (d) => {
+      d.egress.http[0].routes = [
+        { name: 'id', method: 'GET', path: `/s/(?<id>${S})`, class: 'read', encodedSlash: ['id'] },
+        { name: 'neg', method: 'GET', path: `/s/(?<p>${S})/n/[^/aB]{2}`, class: 'read' },
+        { name: 'neg-both', method: 'GET', path: `/s/(?<p>${S})/m/[^/cC]{2}`, class: 'read' },
+        { name: 'dash', method: 'GET', path: `/s/(?<p>${S})/d/[q-]{2}`, class: 'read' },
+        { name: 'digits', method: 'GET', path: `/s/(?<p>${S})/g/[0-9]x`, class: 'read' },
+        { name: 'rep', method: 'GET', path: `/s/(?<p>${S})/r/z{3}`, class: 'read' },
+      ];
+    });
+    const c = bind(FOLD);
+    const at = (id: string): CheckResult => checkRequest(c, 'graph', { route: 'id', method: 'GET', path: `/s/${id}` });
+    expect(ok(at('x%2Fy')).target).toBe('/s/x%2Fy');
+    // [^/aB]: refuses 'a' and 'B' exactly; up to case, a pair whose other case it accepts ('aB' → 'Ab') reaches it.
+    for (const id of ['x%2Fn%2Fqq', 'x%2Fn%2FAb', 'x%2Fn%2FaB', 'x%2Fn%2FBa']) expect(refused(at(id)).rule, id).toBe('path_encoded_separator');
+    // [^/cC]: refuses both cases, so no case variant reaches it.
+    for (const id of ['x%2Fm%2Fcc', 'x%2Fm%2FCc', 'x%2Fm%2FcC']) expect(ok(at(id)).target, id).toBe(`/s/${id}`);
+    expect(refused(at('x%2Fm%2Fdd')).rule).toBe('path_encoded_separator');
+    // [q-]: 'q', 'Q' and '-'.
+    for (const id of ['x%2Fd%2Fq-', 'x%2Fd%2FQq', 'x%2Fd%2F--']) expect(refused(at(id)).rule, id).toBe('path_encoded_separator');
+    expect(ok(at('x%2Fd%2Fr-')).target).toBe('/s/x%2Fd%2Fr-');
+    // [0-9]x: digits stay digits; the literal folds.
+    for (const id of ['x%2Fg%2F7x', 'x%2Fg%2F7X']) expect(refused(at(id)).rule, id).toBe('path_encoded_separator');
+    expect(ok(at('x%2Fg%2FaX')).target).toBe('/s/x%2Fg%2FaX');
+    // z{3}: a quantified literal folds as a class.
+    for (const id of ['x%2Fr%2Fzzz', 'x%2Fr%2FZzZ']) expect(refused(at(id)).rule, id).toBe('path_encoded_separator');
+    expect(ok(at('x%2Fr%2Fzz')).target).toBe('/s/x%2Fr%2Fzz');
+  });
+});
+
+describe('the encoded-slash rule: decoded segments that only look like dot-segments are refused', () => {
+  const cp = (n: number): string => String.fromCharCode(n);
+  it('the reviewer\'s ids are refused on the real Graph declaration (path_encoded_separator, as every refusal of the rule)', () => {
+    const PROBES: readonly (readonly [string, string])[] = [
+      ['folder-get', '/v1.0/me/mailFolders/x%2F...'],
+      ['folder-get', '/v1.0/me/mailFolders/x%2F.%20'],
+      ['folder-get', '/v1.0/me/mailFolders/x%2F..%20'],
+      ['folder-get', '/v1.0/me/mailFolders/x%2F..%3B'],
+      ['folder-get', '/v1.0/me/mailFolders/x%2F%EF%BC%8E%EF%BC%8E'],
+      // The route with the wider class (';' allowed raw).
+      ['folder-children', '/v1.0/me/mailFolders/x%2F..;/childFolders'],
+      ['folder-children', '/v1.0/me/mailFolders/..;%2Fx/childFolders'],
+    ];
+    for (const [route, path] of PROBES) expect(rg(route, path), path).toEqual({ ...SEP, route });
+  });
+
+  it('each of the eight dot-like code points, alone, repeated, with spaces or a parameter, on each of the six id routes', () => {
+    const DOTS = [0x2e, 0xff0e, 0xfe52, 0x2024, 0x2025, 0x2026, 0x3002, 0xff61];
+    const ROUTES: readonly (readonly [string, (id: string) => string])[] = [
+      ['folder-children', (id) => `/v1.0/me/mailFolders/${id}/childFolders`], ['folder-get', (id) => `/v1.0/me/mailFolders/${id}`],
+      ['messages-list', (id) => `/v1.0/me/mailFolders/${id}/messages`], ['message-meta', (id) => `/v1.0/me/messages/${id}`],
+      ['message-raw', (id) => `/v1.0/me/messages/${id}/$value`], ['attachments', (id) => `/v1.0/me/messages/${id}/attachments`],
+    ];
+    for (const d of DOTS) {
+      for (const seg of [cp(d), cp(d) + cp(d), `${cp(d)} `, `${cp(d)}${cp(d)}  `, `${cp(d)};`, `${cp(d)};jsessionid=1`, ` ${cp(d)}`]) {
+        for (const [route, build] of ROUTES) {
+          // After a slash inside the id: path_encoded_separator. As the whole id (no slash): path_dot_segment, except
+          // a bare ASCII "." or ".." the strict target rule refuses first (also path_dot_segment).
+          const inside = build(`x%2F${encodeURIComponent(seg)}`);
+          expect(rg(route, inside), inside).toEqual({ ...SEP, route });
+          const bare = build(encodeURIComponent(seg));
+          expect(rg(route, bare), bare).toEqual({ ok: false, reason: 'route_refused', rule: 'path_dot_segment', route });
+        }
+      }
+    }
+  });
+
+  it('ids that merely CONTAIN dots stay accepted, with and without a slash (real ids may)', () => {
+    const KEEP = [
+      'a.b', '.hidden', 'x%2F.config', 'x%2Fa.b', '.hidden%2Fx', 'x%2F...a', 'x%2Fa...', '...a', 'a...', '..a', 'a..', 'x%2F..a',
+      'x%2F%20', 'x%2F%3B..', '%3B..', 'x%2F.%20a', 'x%2F%C2%B7%C2%B7', '%C2%B7', 'x%2F%E3%83%BB', 'AAMk.AGI2%2F..x%2B%3D',
+    ];
+    for (const id of KEEP) {
+      expect(ok(rg('folder-get', `/v1.0/me/mailFolders/${id}`)).target, id).toBe(`/v1.0/me/mailFolders/${id}`);
+      expect(ok(rg('message-raw', `/v1.0/me/messages/${id}/$value`)).target, id).toBe(`/v1.0/me/messages/${id}/$value`);
+    }
+  });
+
+  it('nothing changes off the six declared captures: the well-known route, the folder listing, Gmail, and the DAV checker', () => {
+    // Gmail declares no encodedSlash and its classes hold no dot: unchanged refusals.
+    expect(refused(checkRequest(realGmail, 'gmail', { route: 'label', method: 'GET', path: '/gmail/v1/users/me/labels/...' })).rule).toBe('path_unmatched');
+    expect(refused(checkRequest(realGmail, 'gmail', { route: 'message', method: 'GET', path: '/gmail/v1/users/me/messages/..%3B' })).rule).toBe('path_unmatched');
+    // The DAV checker (basic, no encodedSlash): dot-like owners and items are judged exactly as before (accepted by the
+    // pattern `[^/]+`; only a true "." or ".." segment is refused by the target rule).
+    for (const path of ['/123456/calendars/.../x.ics', '/123456/calendars/..;/x.ics', '/123456/calendars/..%20/x.ics', '/123456/calendars/home/....ics']) {
+      expect(ok(checkRequest(dav, 'caldav', { route: 'event-get', method: 'GET', path })).target, path).toBe(path);
+    }
+    expect(refused(checkRequest(dav, 'caldav', { route: 'event-get', method: 'GET', path: '/123456/calendars/../x.ics' })).rule).toBe('path_dot_segment');
+    // A route of the declaring endpoint that declares no encodedSlash keeps today's verdicts.
+    expect(refused(rg('well-known', '/v1.0/me/mailFolders/...')).rule).toBe('path_unmatched');
+    expect(refused(rg('folders', '/v1.0/me/mailFolders/...')).rule).toBe('path_unmatched');
+    // The synthetic fixture's undeclared capture: a dot-like value there is not judged by the rule.
+    expect(ok(sg('plain', '/v1.0/me/plain/...')).target).toBe('/v1.0/me/plain/...');
+    expect(ok(sg('pairs', '/v1.0/me/pairs/q/...')).target).toBe('/v1.0/me/pairs/q/...');
+    expect(refused(sg('pairs', '/v1.0/me/pairs/.../q')).rule).toBe('path_dot_segment');
+  });
 });

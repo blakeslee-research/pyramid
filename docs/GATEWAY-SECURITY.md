@@ -9,7 +9,7 @@ Contents:
 
 1. How the requirements are organised
 2. SEC-1..74: who owns each existing requirement
-3. SEC-75..113: the new requirements, each with its test
+3. SEC-75..115: the new requirements, each with its test
 4. New risks and their mitigations
 5. Residual risks
 6. Naming: what is renamed, and what must never be renamed
@@ -137,7 +137,7 @@ the machinery deploy:
   line counts are keyed per checker source, which production holds exactly once, so the state is per isolate and tests
   get fresh state by passing a fresh source (the test-seam rule would otherwise flag the hook).
 
-**Status notes after D4c-mail-1 (the first of the three D4c-mail steps; decisions 47 and 48).** No requirement above is
+**Status notes after D4c-mail-1 (the first of the four D4c-mail steps; decisions 47, 48 and 50).** No requirement above is
 weakened or renumbered. Two are touched outside the SEC-75..113 list below:
 
 - **SEC-31 (allowlisted logging; canary).** The built-ins check writes one new line, through the allowlisted logger and
@@ -150,7 +150,7 @@ weakened or renumbered. Two are touched outside the SEC-75..113 list below:
   that capture is deliberate (it must run before any other module), calls no random, crypto, timer or clock function,
   logs nothing, and `realmIntact()` never throws or logs (`test/unit/core/intrinsics.test.ts`).
 
-**Status notes after D4c-mail-2 (the second of the three D4c-mail steps; decision 47).** No requirement above is weakened
+**Status notes after D4c-mail-2 (the second of the four D4c-mail steps; decisions 47 and 50).** No requirement above is weakened
 or renumbered. This is the first step in which the live iCloud mail tools run through the mail category, the
 `icloud-mail` connector and the connector handles (C§20.1), with no change to any tool result, error, storage call,
 wire byte or log line of today's paths. Five requirements outside the SEC-75..113 list are touched:
@@ -278,11 +278,201 @@ for the mail service guard's `internal_error` line, whose `reason` is the mail t
   import the service). Only a behavioural test ties them (`test/unit/mail/service.test.ts` at that bound). To close: one
   constant in a connector-safe module that both import.
 
+*2026-11-14:* the first item above (errors raised by the connector handles) is closed for the HTTP path by D4c-mail-3
+(SEC-79 note below, C§21.6), and the HTTP providers' world-agnostic conformance subset is built (C§21.7).
+
+**Status notes after D4c-mail-3 ("linked mail, enforcing", the third of the four D4c-mail steps; decisions 47 and 50).** No
+requirement above is weakened or renumbered. The two read-only linked work-mail accounts now run through the mail
+category and the `graph-mail` and `gmail-mail` connectors, and **the request checker enforces** for Graph and Gmail: every
+provider request is checked against the real declaration in the connector handle before the token vault is asked for a
+token (C§21.1, C§21.2), and **each call may have at most a fixed number of requests accepted for sending** (the per-call
+request ceiling, `limits.requestsPerCall`: 66 for `graph-mail`, 52 for `gmail-mail`, exactly the most the replaced code
+could send in one tool call). The first request past it is refused with `internal{route_refused}`, handle rule
+`requests_capped`, before any token is read, with one refusal line, and the refusal is passed to the error recorder like
+every error the handle raises. It was added after the final review, whose probe showed a looping connector driving one
+call into hundreds of token requests, refresh-token rotation writes and API requests; a request the checker refuses is
+not counted, but it sends nothing, reads no token and stores nothing, and its log lines are capped (C§21.5). The field is
+optional: the calendar and contacts steps must set it for their connectors. **None of it can be exercised on the live
+deployment:** both work-mail switches are off in the shipped configuration and no work account may be linked, so every
+statement below rests on tests. Outside the SEC-75..113 list:
+
+- **SEC-23 (one egress module, pinned targets).** Unchanged and still the outer layer: every Graph and Gmail request
+  still leaves through `src/core/egress.ts`'s linked fetch with its host table and path rule; the handle's check is an
+  inner layer in front of it, and the observe decorator a third, silent one (it must log nothing for linked requests:
+  `test/unit/gateway/linked-decorator.test.ts`).
+- **SEC-31 (allowlisted logging; canary).** New and changed lines, all through the allowlisted logger with closed
+  fields: the handle's refusal line for linked requests (`upstream`, level `warn`, `code` `route_refused` or
+  `host_refused`, `reason` the checker's rule or, past the per-call request ceiling, `requests_capped`, `route` when
+  declared); the per-request status line, now written by the
+  core for the connector's `status` event and byte-identical to the token vault's old line; the Graph connector's `page`
+  and `skip_malformed` lines (level `info`, closed reasons); and the existing connector-error, invalid-output and wiring
+  lines, now also with `"connector":"graph-mail"` or `"gmail-mail"`. No line carries a value, an id, a path, a token or a
+  message. The conformance kit's HTTP world plants canaries in provider answers and response headers, and a token in
+  credential response headers, and checks after every case that none surfaces in a result, error, log line or console line (`mail.core.canary`,
+  `mail.http.header-canary`, `mail.http.no-token`).
+- **SEC-67 (work accounts read-only by construction).** Strengthened: besides the egress rule, the linked declarations
+  hold read routes only, no `POST` compiles, the call is a read call of a binding that is not writable, and the checked
+  connector exposes no write method (SEC-84 and SEC-109 notes below).
+- **SEC-73 (linked content gets the same hygiene).** Unchanged in effect: the presenters (`src/categories/mail/present/
+  graph.ts`, `gmail.ts`) build the results with today's functions on the same values (`parseMessage`,
+  `extractAttachment`, `synthesizeAndParse`, `parseHeaderFields`), and are the only place a linked read builds untrusted
+  text (SEC-111 note).
+
+**Declared differences with a security aspect** (the full table is C§21.9; each is a class of the linked comparison,
+matched by an exact rule):
+
+- **Refused before the token.** A request the checker refuses (an id containing `%`, `\` or a control character, the ids
+  `.` and `..`, an empty folder id, an over-long id or target, an id made only of slashes, an id decoding to a dot
+  segment, to a segment that only looks like one (dot forms, dot leaders, fullwidth or ideographic dots, with spaces or
+  a `;` parameter) or into a sibling route in any letter case, a bare Graph id that only looks like a dot segment such
+  as `...` or `..;x`, a forged cursor whose page token the checker refuses; C§21.4) is answered with the internal error, reason
+  `route_refused`, **always**, also where the old code would first have failed on the token (a token-endpoint error or
+  the deadline) and reported that, and **no token request is made** for such a call. The old code sent these requests.
+- **Stored token state after a failed call.** After a linked call that failed part-way, the old code may already have
+  refreshed (and for Microsoft rotated and stored) a token for requests it sent after the failure; the new code sends
+  none of those, so it has not, and the next call makes that refresh instead. Never more token work than before, only
+  less, only after a failure; no client-visible change in the call itself. The refresh token stored after the new call
+  is the newest one it was issued unless the store refused that rotation write; then it is stale, the old code could
+  have repaired it through a later refresh in the same call for a request the new code does not send, and the next call
+  can need the account to be linked again (C§21.9, the stale-token corner; owed before work mail is switched on).
+- **Further walk requests after a bad paging link** (`D-R3`). Where the old code followed a Graph folder link as given
+  and failed on it (it looped back to the same page until its 60 listing requests were spent, or its egress refused a
+  link off the user's own mailbox path), the new code rebuilds the link or ends that level and may go on with the walk,
+  sending requests, with their token work, that the old code never reached. Each is on a declared route, checked before
+  any token, and within the per-call request ceiling.
+- **The dangling vault work of `D-REFUSED`**, an exception to "the new code never sends a request the old code did not": when a request is
+  refused while the vault is still resending an earlier request that failed with a 5xx or a 429, which side completes
+  that resend depends on where an injected token fault falls, so the new side may complete a resend the old side could
+  not, matched by a failed token request of the old side's (C§21.9). It adds no new kind of request: the resend is the
+  vault's own single retry of a request the old code had already sent.
+
+*Review of the D4c-mail-3 build* (2026-11-14). Three independent final reviewers checked the integrated step: one the
+security of the enforcing path; one that no behaviour changes, together with the linked comparison's classifier, the
+rollback and the deploy tooling; one completeness, the documents and the quality of the tests. All three recommended
+committing after fixes, and none found anything reachable in the live system, or anything weaker than the old code with
+the two real connectors. What they found, and what was done before commit: a hostile connector could loop requests and
+force repeated token refreshes and rotation writes in one call (the per-call request ceiling was added, C§21.5); the
+guard against ids that address a sibling route compared letter case exactly, and segments that only look like dot
+segments were accepted (both tightened, C§21.4); several classifier rules of the comparison would have accepted real
+regressions, and one difference was undeclared (the rules were tightened, each probe is kept as a test, the index-form
+class and the stale-token corner were declared and the comparison re-run, C§21.8 and C§21.9; before the tightening the
+second reviewer had reproduced every pinned number and run 2,211 further comparisons under four seeds the builders never
+used, with zero unclassified); the promised exact import pins of the connector code files and the check of all old-code
+traffic against the real checker were missing (both built); the deploy checklist's log table lacked the linked path's
+core-error lines and its advice to roll back would not help when those lines can first appear (both corrected in
+DEPLOY.md section 21); and several statements in the documents were stale (corrected). What the security reviewer
+established, recorded here: every target the checker accepts also passes the egress layer's own check, so the egress
+never refuses after a token was fetched; the widest reach of an accepted request is a `GET` under the user's own mail
+folders and messages (Graph) or labels and messages (Gmail); three layers block writes (no write route compiles, the
+handle refuses other methods, the egress sends only `GET`); and with work mail switched off no linked request, token
+fetch or storage write can happen at all.
+
+*Not closed by D4c-mail-3* (each also in D§18 under "Left by D4c-mail-3"; the items of "Not closed by D4c-mail-2" above
+stay open unless marked):
+
+- **Real provider data is unknown.** Whether real Graph ids ever contain a slash, a percent sign or a backslash, and what
+  real Graph paging links look like, cannot be known without a live account, and none may be used. A real id with `%`
+  or `\` would be refused with `route_refused`; a link with no usable token ends that folder level. To close: the owner's
+  first linked session after the step that turns work mail back on (D8), with the log searches of DEPLOY.md section 21;
+  that step's checklist should include it.
+- **That step must plan to fix forward.** By the time work mail is switched on, a one-step rollback no longer returns to
+  the old work-mail code (several deploys will lie between, and a later phase deletes the frozen copies), so a problem
+  found then is answered by a fix deploy, usually to the connector's declaration or the connector, with work mail
+  switched off again in the meantime if reads fail. Its checklist must name the searches for the first linked session
+  (the refusal lines `route_refused`, `host_refused` and `requests_capped`; invalid connector output; connector errors;
+  `core_error_altered` and `core_error_detail_dropped`; the `skip_malformed` and `page` lines) and state that real Graph
+  ids and paging links have never been observed.
+- **A refresh token left stale after a refused rotation write** (C§21.9, the stale-token corner): the next call can need
+  the account to be linked again. To close, before work mail is switched on: the vault retries a refused rotation write,
+  or carries the newest refresh token to the next call.
+- **The per-call request ceiling is optional.** Only the two linked declarations set `limits.requestsPerCall`; the
+  calendar and contacts steps must set it for their connectors.
+- **The error-recording hook is passed on the linked path only.** The calendar and contacts steps must pass the hook and
+  a recorder on their handle path, or errors raised by the handle there reach the client as the bare internal error.
+- **The folder-listing routes' character classes were deliberately not narrowed** (the `folders` and `folder-children`
+  routes keep Graph's own path characters). To close: narrow them once real Graph traffic has been observed.
+- **Only the Graph presenter imports the category kit**; the Gmail presenter builds its untrusted text through shared
+  helpers. To close: both presenters build untrusted text the same way.
+- **Unused code.** `isLabelId` in `src/protocols/mailrest/gmail.ts` has no user under `src/`, and `src/linked/common.ts`
+  has no importer. To close: remove them or give them their user.
+- **"Clean logs before enforcing" (decision 41) is vacuous for Graph and Gmail.** Those logs have never carried
+  work-mail traffic, because nothing has been linked since the request checker was deployed; decision 47 chose enforcing
+  in this step knowing that. The day-later log check (done 2026-11-14, clean) covered calendar and contacts only.
+- **`capabilities()` of a linked connector is never called** (no linked operation reads live capabilities, and the kit
+  does not validate it).
+- **Linked containers carry no role hints**, and Graph keeps the old rule that the last role found for a folder wins.
+  Protection hints matter only for writes; to revisit when moves for work mail are designed (P9).
+- **The linked comparison's limits.** Its worlds are constructed, not real provider behaviour: they do not generate a
+  real oversized Graph body, header values near 2 MiB, concurrent tool calls on one isolate or the tool layer's choice of
+  account; and it cannot see changes inside the 14 modules the frozen copies share with the facades (listed in
+  `test/unit/linked/differential-harness.ts`), or what `content.ts` and `parse.ts` bring in (since D4c-mail-4 the
+  three rendering modules; C§22.9).
+- **Errors raised by the IMAP handles** stay unrecognized as core-raised (the error hook is passed on the HTTP path only).
+- **Import placement.** The four imports of the call context's linked section sit at the start of that section rather
+  than in the file's top import block (hoisted; no behaviour difference).
+
+**Status notes after D4c-mail-4 ("unsubscribe and message bodies", the fourth D4c-mail step; decisions 49, 50 and 51).**
+No requirement above is weakened or renumbered; two are added (SEC-114, SEC-115). Unlike the three earlier D4c-mail
+steps, this one deliberately changes what a live tool returns: `mail_get` gains the `unsubscribe` field and renders
+bodies under the new link, head-and-tail and body-choice rules, and reply and forward quoting follows them (C§22). **The
+server never performs an unsubscribe and never fetches a link** (decision 49); nothing in this step makes a request of
+any kind, and no request to iCloud, Graph or Gmail changed. Outside the SEC-75..115 list:
+
+- **SEC-24 (never fetch content URLs).** Unchanged and now also stated for unsubscribe addresses: the new modules do no
+  I/O, and the description tells the client that the server never opens or acts on them (SEC-114).
+- **SEC-31 (allowlisted logging).** Unchanged: the new code logs nothing, the fallback of the link run to the mode with
+  no notes included, so no new log line exists. A conversion that throws still yields empty text without a log line,
+  as before this step.
+- **SEC-36 (the result-size cap).** Strengthened for two cases: a head-and-tail body is re-cut around its note, so a cap
+  can no longer silently drop the end of such a body and leave the note followed by a partial tail that looks like the
+  end; and a body of at least 1,000 characters that fitted `maxChars` keeps its start, a middle note and its end when
+  the cap must shorten it (C§22.4). The `unsubscribe` strings are never shortened; a result that still does not fit
+  fails with `too_large`.
+- **The outbound gate (SEC-85 and the recipient allowlist).** Unchanged. The `mail_get` description tells the client to
+  unsubscribe by mail only with `mail_draft`, because a sender can name an allowlisted address as its unsubscribe
+  address and `mail_send` to an allowlisted recipient goes out without a draft; the server does not enforce this, and a
+  `mail_send` to an unsubscribe address passes the gate like any other send. The only change in outgoing mail is the
+  quoted or forwarded original's text (C§22.7), and with it, possibly, the body's `Content-Transfer-Encoding`, still
+  chosen from the text by the old rule.
+- **SEC-73 (linked content gets the same hygiene).** Unchanged in effect: work-account messages go through the same
+  `parseMessage` and the same rendering, and work-account provider snippets are neutralized like iCloud snippets.
+
+*Not closed by D4c-mail-4* (each also in C§22.10 and in D§18 under "Left by D4c-mail-4"; the items of "Not closed by
+D4c-mail-3" and "Not closed by D4c-mail-2" above stay open):
+
+- **The client is told, not prevented.** The addresses are sender-supplied, and the client is told so. It is told to
+  show an https address to the owner and never request it, and to unsubscribe by mail only from a mailto entry of the
+  field with `mail_draft`, never `mail_send`; nothing stops a client from opening an https address with its own tools,
+  from sending with `mail_send` (to an allowlisted address, that goes out without a draft), or from acting without the
+  owner having asked. Inherent to decision 49, under which the server itself never acts on an address.
+- **The note brackets outside body text.** Subjects, display names, filenames, and calendar and contact fields can still
+  contain U+27EA and U+27EB, and look-alike brackets pass through everywhere, so a sender can write text that looks like
+  a server note there. The description therefore lists the six notes as a closed set and says that everything else
+  comes from the email; the structured signals (`truncated`, `originalChars`, `bodySource`) stay authoritative. No value
+  of the `unsubscribe` field can carry the brackets: its addresses are printable ASCII and its mailto subject and body
+  are neutralized like body text. To close, if needed: neutralize header values too.
+- **Deceptive but valid https hosts** are kept in the field: syntax cannot decide trust.
+- **A sender can label any link with an unsubscribe word** to have up to three addresses of up to 2,048 characters
+  shown, and addresses that the plain part writes out are shown without that limit (up to 64 lookups); every address in
+  mail is the sender's anyway, and the server opens none.
+- **Notes can be suppressed.** An email whose visible HTML carries one of the link formatter's sentinel characters gets
+  no link notes at all (fail-safe: no note is forged, but an omitted address then disappears without a note).
+- **A failed conversion is silent:** an HTML email whose body comes back empty is the only sign.
+- **The letter case of a mailto unsubscribe address is preserved nowhere**: the field lowercases it whole, as
+  `mail_draft` and `mail_send` write every recipient, so a case-sensitive unsubscribe token may not work by mail.
+  Owed: preserving it end to end, with the allowlist comparison staying case-insensitive (C§22.10).
+- **A hostile email can force the mode without notes**, where an omitted address vanishes without a note.
+- **Never checked against the owner's real newsletters,** and for work-account mail not before the first linked session
+  after D8 (LIVE-TEST.md item 4.16 for iCloud).
+- **The comparisons cannot see the new rendering rules**: the frozen copies import the tree's parser and HTML
+  conversion, so both comparisons now test the old orchestration over the current rendering (C§22.9).
+
 ---
 
-## 3. SEC-75..113: new requirements
+## 3. SEC-75..115: new requirements
 
-Each requirement lists the phase whose exit criteria include it.
+Each requirement lists the phase whose exit criteria include it. SEC-114 and SEC-115 were added with D4c-mail-4
+(decision 49).
 
 **SEC-75. Connector static rules (P4b).** Every file under `src/connectors/**`:
 
@@ -433,6 +623,22 @@ each call; and the name `registry` is refused for any identifier, a local variab
 over-reach, accepted). The pinned list of connector-safe protocol modules gains
 `src/protocols/imap/local-id.ts` (pure, value-imports only base64url and the INBOX rule).
 
+*Status after D4c-mail-3 (2026-11-14).* The two linked connectors (`src/connectors/graph-mail/index.ts`,
+`src/connectors/gmail-mail/index.ts`) are scanned by the same rules, C0 to C17, unchanged (no rule was relaxed for them),
+and pass. Because C14 forbids module-scope tables and regular-expression literals, and C1 lets a connector
+value-import only the kit, the pinned connector-safe protocol modules and zod (so not `src/core/crypto`, whose base64url
+decode Gmail needs), the pure provider helpers moved into two new connector-safe modules,
+`src/protocols/mailrest/graph.ts` and `src/protocols/mailrest/gmail.ts`, which value-import only `src/core/crypto` (its
+base64url codecs; the platform `crypto` object stays banned in connector files by C2) and, for Gmail, `./common`; their
+module scope holds frozen constants and private patterns only, and every export is a function, a primitive or
+deep-frozen data (`test/security/connector-exports.test.ts`). The pinned list of connector-safe protocol modules gains
+both (`test/security/connector-rules.test.ts`), and `test/unit/connectors/manifest-scan.test.ts` pins the connector code
+files at exactly the four `index.ts` files. Since the final review, `test/security/connector-rules.test.ts` also pins the
+**exact import list** of each of those four files, name by name, value and type imports apart, and shows a doctored list
+of each rejected; every value name the linked connectors take from the shared helper modules builds requests, reads
+provider JSON, checks validity, decodes bytes or filters headers for the raw or rebuilt form (or is `mapLimit`), and none
+builds a client result, so no connector imports a presentation helper.
+
 **SEC-76. Connector HTTP requests match the manifest (P4c; inspectors with their connectors).** A request through
 `h.http` reaches the network only if: the endpoint and route exist; the route's class is allowed by the binding's
 effective mode; the method matches; the path matches the route regex compiled as `^(?:…)$` and has no dot or empty
@@ -513,6 +719,34 @@ the real checker runs), `manifest-compile.test.ts`, `patterns.test.ts`, `canary.
 for destructive `POST` routes and the narrower mutation kind, and the extension of the bearer allowlist (the provider
 phase); forced query keys in alias form (before a Google or Graph calendar connector); enforcement per category (Graph
 and Gmail in D4c-mail-3); a per-declaration weight cap before third-party manifests.
+
+*Status after D4c-mail-3 (2026-11-14; enforcing for Graph and Gmail).* **Enforced now for every Graph and Gmail request
+of the four mail read tools** (C§21.2): each exists only as a connector's `h.http` call, and the handle sends only the
+outputs of the checker compiled from the real `graph-mail` or `gmail-mail` declaration, checking **before** the
+concurrency slot, the deadline, the token vault and the egress. A refused request fetches no token and sends nothing;
+the client gets `internal` with reason `route_refused` or `host_refused`, and one closed warn line is logged. Both
+bearer endpoints list no caller header, so none can be sent; no body is accepted on their `GET` routes. **Findings R1
+and R3 are decided:** an uppercase `%2F` is accepted only inside the six declared Graph id captures, with four guards
+(an id of slashes only, a decoded dot segment, a decoded segment that only looks like a dot segment, a decoded path that
+addresses another route of the endpoint in any ASCII letter case; the last two tightened after the final review), and on
+those six captures a bare id that only looks like a dot segment (such as `...` or `..;x`) is refused too; never
+lowercase `%2f`, `%2E`, `%5C` or `%25`, never on Gmail or DAV routes (C§21.4); a Graph folder listing's next page is
+rebuilt from the link's token on our own base path and the server's link is never sent as given (C§21.9, `D-R3`).
+**Redirects** are unchanged for linked requests: never followed (a 3xx is the egress's `redirect_rejected`, which reaches
+the client by identity; conformance case `mail.http.redirect`). **Response size and time:** each route's response limit
+equals today's per-call value (2 MiB for JSON, 4 MiB for Graph's raw message, 6 MiB for Gmail's raw and full forms),
+the per-request timeout is the declaration's, bounded by the time left, a passed deadline or an aborted call signal
+refuses before sending, and an oversized answer is `too_large` (conformance cases `mail.http.oversized`,
+`mail.http.slow-deadline`). At most 7 Graph and 5 Gmail requests are in flight per call, today's fan-out, and at most
+66 Graph and 52 Gmail requests are accepted for sending per call, the most the replaced code could send; the next is
+refused before any token (`requests_capped`, C§21.5).
+*Tests:* `test/unit/gateway/route-corpus.test.ts` section F (the 27 recorded linked requests and the fixture-world
+traffic through the real handle, byte-identical; the exhaustive id alphabet; the multi-character hazards; the
+negatives, where nothing reaches the transport), `routes.test.ts`, `manifest-compile.test.ts`,
+`test/unit/gateway/linked-call.test.ts`, `linked-decorator.test.ts` (the observe decorator writes nothing for linked
+requests, and a refused request never reaches it), the HTTP conformance cases (C§21.7) and the linked comparison
+(C§21.8). **Remains:** enforcement for CalDAV (D4c-calendar) and CardDAV (D4c-contacts); findings R2, R4 and R5; and
+nothing about real provider data can be confirmed before a work account is linked again (D8).
 
 **SEC-77. Owner-configured hosts (P4c for manifest hosts and host patterns, which SEC-98 builds on; P8 for hosts
 from config).** Every host from config, from a manifest, or matched by a manifest pattern
@@ -638,6 +872,30 @@ is `internal{session_closed}` (`test/unit/gateway/session-scope.test.ts`, `call-
 checks after every case that every instance it built was ended and no handle was used afterwards). The `secret` handle
 and the HTTP handle's live use are unchanged (D4c-mail-3 for HTTP).
 
+*Status after D4c-mail-3 (2026-11-14; tokens on the linked path).* **Enforced for every linked mail call:** the
+`graph-mail` and `gmail-mail` connectors receive only the frozen handles, whose bearer transport is the token vault's raw
+`request`, and **never see a token**: the vault attaches it, refreshes it on a 401 and retries one transient failure,
+and the handle hands back the response headers lowercased with `www-authenticate` and `set-cookie` removed. The host
+comes from the declaration (the bound checker's entry host), never from the connector. **A refused request fetches no
+token:** the checker runs before the vault is called, so a request no declared route accepts causes no token read, no
+refresh and no rotation; neither does a request past the per-call request ceiling (`requests_capped`, C§21.5), so a
+connector that loops cannot drive one call into repeated refreshes and rotation writes. Everything ends with the call:
+the handles refuse afterwards, queued requests are refused and the connector's signal is aborted, so no new request goes
+out after a call has failed (C§21.9, `D-DANGLE`); the token vault's own work already in flight (its resend after a
+server error, a refresh with its rotation write) still finishes. *Tests:*
+`test/unit/gateway/linked-call.test.ts`, the conformance cases `mail.http.no-token` (no credential header reaches the
+connector, and a token planted in one is in no result, log line or error), `mail.http.nothing-after-failure` and
+`mail.core.canary`, `linked-decorator.test.ts` (a refused request reaches neither the token endpoint nor the egress), and
+the last `describe` of `test/unit/gateway/canary.test.ts`, a reachability walk over the two **real** linked connectors
+inside the real `runLinkedMailCall`, over the real token vault and egress: from what each connector is given, holds and
+receives, no core object (the dependencies, environment, state, egress, logger, the vault the facade opened and its raw
+request, the checked connectors, the registry's tables), no class instance and no credential (access or refresh token,
+client secret, sealing key, sealed value) is reachable, and everything is frozen; the category's values share nothing
+with the connector side; an error the vault raised arrives as that very object, frozen; afterwards every retained
+handle and method refuses and nothing more reaches the vault, a token endpoint or the server. Then hostile bearer
+requests sent by a stub connector through the same entry point are each refused with the checker's error before the
+vault's request runs: no token fetched, nothing sent.
+
 **SEC-79. Output re-validation (P4c).** Every connector result is parsed by the category's strict DTO schema before
 use. Unknown keys, oversize strings or malformed LocalIds give `upstream_unavailable{reason:'connector_output_invalid'}`
 for that source only. Only the core emits global ids. *Test:* `unit/gateway/boundary.test.ts`; the conformance kit.
@@ -680,6 +938,24 @@ connector's local id, built by the presenter. *Tests:* `test/unit/categories/mai
 `test/unit/gateway/call-context.test.ts`, the connector tests and the conformance kit (every raw result parsed with the
 category's schema after every case). **Remains:** the per-method restriction of which `field` a connector may name; the
 HTTP connectors (D4c-mail-3).
+
+*Status after D4c-mail-3 (2026-11-14; the linked connectors, and errors from below them).* **Enforced on every linked
+mail call:** the linked connectors' results pass the same checked connector and the same schemas, with the linked
+amendments (A-M9 to A-M13, C§21.3): the two `linked` forms of a `get` result, the raised container-name cap. A value the
+model refuses is `connector_output_invalid` (C§21.9, `D-OUTPUT-INVALID`: for example a label count above the largest safe
+integer, which the old code passed through). The two connectors' own errors lie in the
+closed vocabulary bound to their declaration, which gained `graph_malformed` and `gmail_malformed`, each only for its own
+provider. **Errors raised below the connector** (by the token vault and its refresh, the egress and the handle itself)
+are recorded and **frozen at the moment they are raised** by the call's recorder (`httpCoreErrors`, C§21.6) and pass
+the sanitizer by identity, so the client sees exactly today's error with its hint; a hint is kept only when the recorder
+vouches for the object **and** the hint is one of the vault's closed texts (`VAULT_HINTS`), and two hyphenated
+token-answer reasons are admitted for `too_large` only. A connector cannot forge that record (it is keyed by the object's
+identity, never a property). This closes, for the HTTP path, the item left open by D4c-mail-2. *Tests:*
+`test/unit/gateway/linked-call.test.ts` (each error driven through the real path and compared with the frozen copies of
+the old services), `linked-errors-scan.test.ts` (every `BridgeError` the vault, the providers and sealing modules, the
+egress's linked fetch and the handle's HTTP path construct comes out as the very object with no log line; the hints found
+are exactly `VAULT_HINTS`), `test/unit/categories/mail/dto.test.ts`, the HTTP conformance cases (without the recorder the
+three by-identity cases fail, C§21.7). **Remains:** the IMAP handles' own errors are still not recorded.
 
 **SEC-80. Cross-account writes (P6).** Writes obey W1–W5 (D§9.8). A referenced id from another account gives
 `invalid_input{reason:'cross_account_reference'}` before idempotency, quota, connector or egress. *Test:*
@@ -744,6 +1020,15 @@ call does not allow is refused before the connector runs, and every call-context
 refuses in a read call. *Tests:* `test/unit/gateway/session-scope.test.ts`, `call-context.test.ts`, the conformance case
 `mail.read-methods-read-sessions`. **Remains:** a read-declared method running while a write-declared one is in flight
 cannot be told apart (the category never overlaps them).
+
+*Status after D4c-mail-3 (2026-11-14; read-only for linked accounts).* **Structural for every linked mail call:** the
+linked call is a **read** call of a binding that is **not writable** (`runLinkedMailCall`); the linked declarations hold
+`GET` read routes only, no `POST` compiles and a bearer endpoint can list no precondition header, so no write route can
+exist; the connectors implement only the four read methods, and the checked connector refuses a write method in a read
+call (`internal{read_session}`) before the connector runs. The write tools still accept iCloud ids only. *Tests:*
+`test/unit/gateway/registry.test.ts` (the two linked declarations declare no write or send op), `manifest-scan.test.ts`
+(SEC-109), `call-context.test.ts` (the checked connector's refusal of a write method in a read call), the conformance case
+`mail.core.read-methods-no-writes`.
 
 **SEC-85. Sends are core-only (P4b).** Mail leaves only through `gateway/send.ts` recipes, carrying bytes the core
 composed in this call, to exactly the gate's recipients. *Test:* `unit/gateway/send.test.ts` (in P4b, the `smtp` recipe's
@@ -1176,6 +1461,11 @@ method-override query key (`query_key_forbidden`), so a route cannot reach a pro
 `POST` or by an override while the scan above stays path-based; the scan is unchanged and still passes over all eight
 declarations (SEC-76 status note; `manifest-compile.test.ts`).
 
+*Status after D4c-mail-3 (2026-11-14).* The scan still passes over all eight declarations. The Graph and Gmail
+declarations, now enforced, are unchanged in kind: read routes only, no write, send, move, draft, delete or settings
+route. What changed in them is the six Graph id routes' `encodedSlash` captures and wider first character (C§21.4) and the
+request ceilings (C§21.5): the in-flight ceilings 7 and 5 and the per-call ceilings `requestsPerCall` 66 and 52.
+
 **SEC-110. Mail write bodies (P9).** Graph `PATCH /me/messages/{id}` may carry only `isRead`, `flag` and `categories`;
 Graph `move` only `destinationId` equal to `inbox`, `archive`, `deleteditems` or the id the core resolved in this call;
 Gmail `modify` never adds `SENT` or `DRAFT` or an unresolved label; Graph and Gmail draft creation carry exactly the
@@ -1206,6 +1496,13 @@ the content module out of connector code, and the two real connectors pass it. *
 `test/unit/categories/mail/dto.test.ts`, `present-icloud.test.ts`, `test/security/connector-rules.test.ts`; the
 conformance case `mail.no-untrusted-text` reads the connector's raw results.
 
+*Status after D4c-mail-3 (2026-11-14).* **Enforced for linked mail too.** The linked connectors return raw strings and
+bytes; untrusted text for linked reads is built only by the presenters `src/categories/mail/present/graph.ts` and
+`gmail.ts`, with today's functions, and Gmail's archive hint is made by the category operation. The two connectors pass
+rule C12. *Tests:* the conformance case `mail.core.plain-results` (for all four connectors),
+`test/unit/categories/mail/linked-ops.test.ts` (the operations and presenters against the frozen copies of the old
+services), `test/security/connector-rules.test.ts`.
+
 **SEC-112. Legacy link rows are never used (P4b for the behaviour and its test; P8 for the owner-page text).** The new
 code never reads `linked_accounts`: from the token vault of D4b-1 an account with only a legacy row reads as not linked
 (fail closed). If a row exists, it is left untouched, and from P8 the owner page shows "re-link required" for the
@@ -1225,6 +1522,76 @@ then `unit/contacts/vcard-map.test.ts` and `unit/contacts/protection.test.ts` fo
 running the D4c-calendar build's reader over a card written by the D4c-contacts writer (gateway-created); the contacts
 conformance case for create and update; an inspector fixture whose update body adds a marker to a foreign card
 (refused).
+
+**SEC-114. The unsubscribe field is sender data, validated, and never acted on (D4c-mail-4; decision 49).**
+`mail_get`'s `unsubscribe` field is built only from the message's own root `List-Unsubscribe` and
+`List-Unsubscribe-Post` headers, which any sender writes, so every byte of it is attacker-controlled. The server never
+opens, fetches or posts to an address from it, never sends mail because of it, and does not build RFC 8058 one-click
+unsubscribe (decision 49): `src/core/list-unsubscribe.ts` does no I/O, and the source scan still allows the `fetch` call only in
+the egress module (`test/security/source-scan.test.ts`; SEC-23, SEC-24). The validator keeps only `https:` and `mailto:` entries and refuses, entry by entry or
+for the whole field: any header count other than exactly one; a value over 8,192 characters, more than 16 entries or
+comments nested deeper than 8; any character outside printable ASCII (Unicode hosts, controls, invisible and
+bidirectional characters); for https, userinfo, any port but 443, every IP literal in any spelling, single-label hosts,
+special-use and private-network top-level names, malformed or control-encoding percent escapes, and the characters a URL
+parser rewrites or a reader confuses; for mailto, more than one address, an address holding `,` `?` `&` `#` or `%` once
+decoded, `to`, `cc` or `bcc` fields (they add recipients), a fragment, a repeated subject or body, and any malformed
+percent escape. At most two entries of each kind are kept, each at most 2,048 characters; the mailto subject and body
+are decoded, cleaned of controls and invisible characters, their note brackets U+27EA/U+27EB turned into `«` and `»`,
+and cut to 200 characters, so no value of the field can carry a server note. `oneClick` is true only for exactly one
+`List-Unsubscribe-Post: List-Unsubscribe=One-Click` and at least one kept https entry. The values are plain strings
+inside the untrusted envelope, covered by its notice and by `sanitizeTree`, and never shortened by the result-size cap
+(a cut address could point elsewhere). The `mail_get` description says that the field comes from the email and that
+the server never opens or acts on it, and tells the client to show an https address to the owner to open and never to
+request it, whatever `oneClick` says; to unsubscribe by mail only from a mailto entry of the field, never from a link in
+the body, and only with `mail_draft`, never `mail_send`, telling the owner the address, subject and body and leaving
+the draft for the owner to send (a sender can name an allowlisted address as its unsubscribe address, and `mail_send` to
+an allowlisted recipient goes out without a draft); and never to unsubscribe from a work-account email by mail, because
+the draft would be from the owner's iCloud address (C§22.1). **What the server cannot enforce:** these are instructions
+to the client; a client can still open an address with its own tools, send with `mail_send`, or fail to show the owner
+what it did. This is outside the server, which under decision 49 never acts on an address. **Known gap:** the mailto
+address is lowercased whole, the form in which the mail tools write every recipient, so the field shows what a draft
+holds; the local part's letter case is preserved nowhere, and an unsubscribe address whose local part is a
+case-sensitive token may not work by mail (owed, C§22.10).
+*Test:* `test/unit/core/list-unsubscribe.test.ts` (the hostile
+header cases, raw messages through real postal-mime, seeded property tests), `test/unit/protocols/mime-parse.test.ts`,
+`present-icloud.test.ts`, `mailrest-common.test.ts`, the tie tests of the kept-header lists, `tools-mail.test.ts` (the
+description), the iCloud comparison's declared projection (C§22.9) and the end-to-end test (C§22.8).
+
+**SEC-115. Message body rendering: reserved notes, neutralization, links, head and tail (D4c-mail-4; decision 49).** The
+server's notes in message bodies (`⟪link address omitted⟫`, `⟪image link⟫`, `⟪link⟫`, `⟪image link, address omitted⟫`,
+`⟪link, address omitted⟫`, `⟪middle of the email omitted⟫`) use the reserved brackets U+27EA and U+27EB, and mail cannot
+forge one in body text: the same brackets in plain and HTML bodies, plain and HTML attachment text, iCloud search
+snippets, work-account provider snippets and the mailto subject and body of the `unsubscribe` field become `«` and `»`;
+the link formatter writes counted private-use sentinels instead of the notes, and when the sentinels found in the
+converter's output are malformed or their number differs from the number emitted (the visible HTML carried a sentinel
+character), the HTML is converted again with no notes at all and the sentinel characters removed, so a hostile email can
+at most suppress notes. **Not neutralized, by design:** subjects, display names and filenames (pinned by a test), and
+calendar and contact fields; look-alike brackets pass through everywhere. The tool description therefore lists the six
+notes as a closed set and says that everything else comes from the email. **Links:** `https:`, `http:` and `mailto:`
+addresses are shown with their scheme, and a `tel:` address made only of digits, `+ - . ( )` and spaces; every other
+scheme (`javascript:`, `data:`, `file:` and the rest) and relative links show as text only, a hardening (before, such
+addresses up to 200 characters were shown). An address over 200 characters is replaced by a note unless it is at most
+2,048 characters and either the plain part of the same message writes it out as a whole token (the HTML version of a
+`mail_get` body or compose original only; at most 64 lookups) or it is one of at most three links of the conversion
+whose text, or the text just before it in its block since the previous link, holds an unsubscribe word (own-text
+matches rank first, then the last ones); a sender can label any link that way, but every address in mail is the
+sender's anyway. Hidden-content removal (`hiddenAware`, the skipped tags,
+`STYLE_MAX_CHARS`) is unchanged and runs first, now over the whole document: a `body` element nested in a hidden element
+no longer surfaces its hidden text (C§22.3). **Head and tail:** a `mail_get` body or compose original longer than
+`maxChars` keeps its beginning and its end inside the same budget, so no result grows; the result-size cap re-cuts such a
+body around its note and keeps its end, and its output never shrinks as the cap grows; a body of at least 1,000
+characters that fitted `maxChars` keeps its start, a middle note and its end under the cap (C§22.4). **Body choice:**
+with a pure plain part beside an HTML part, the HTML version is shown when the plain one is much thinner. The HTML
+version goes through the same conversion and hidden-content removal as the HTML of an HTML-only email, and
+postal-mime's own HTML rendering, which keeps hidden text, is still never used; but hidden-content removal reads only
+attributes and inline styles, not style sheets, so a chosen HTML version can show text a mail client would hide (a
+hidden duplicate copy, for example), and the client cannot ask for the other version. All new processing is bounded
+(every character the link tests examine is charged to one work budget per conversion, words are bounded by length
+before anything reads them, and `mail_get` converts a message's HTML at most twice), and the new modules log nothing; a conversion that throws still yields empty text without a log line. *Test:*
+`test/unit/core/link-render.test.ts`, `body-text.test.ts`, `body-wiring.test.ts`, `content.test.ts`,
+`test/unit/mcp/render.test.ts` (the middle-aware and whole-body cap), `test/unit/protocols/mime-parse.test.ts` (the
+designed limit: header values keep the brackets), `list-unsubscribe.test.ts` (the field's mailto text), and the
+end-to-end test (C§22.8).
 
 ---
 
@@ -1259,6 +1626,8 @@ conformance case for create and update; an inspector fixture whose update body a
 | A config typo widens access | typecheck; strict zod; undeclared tags fail; duplicate ids drop both (SEC-94) |
 | Misleading labels or text injected through labels | owner config, sanitized, rendered inside the envelope |
 | A stale tool list after re-consent | call-time re-resolution |
+| A hostile `List-Unsubscribe` header smuggles a dangerous address to the client (an IP or internal host, userinfo, an odd port, a `javascript:` or `data:` URI, extra mail recipients) or names an allowlisted address as its unsubscribe address | strict validation, https and mailto only, at most two of each, the field absent when nothing passes; the server never opens or acts on an address (SEC-114, decision 49); the description tells the client to unsubscribe by mail with `mail_draft` only, never `mail_send` (an instruction, not enforced) |
+| Mail text imitates the server's notes in a body, or a body's link addresses are passed on with a dangerous scheme | note brackets neutralized in body, attachment and snippet text and in the field's mailto subject and body; counted sentinels with a no-notes fallback; addresses shown for `https:`, `http:`, `mailto:` and digit-only `tel:` only (SEC-115) |
 
 ---
 
@@ -1285,6 +1654,11 @@ These remain after the design and are accepted explicitly:
 10. **Fabricated ids inside a visible account.** Ids carry no MAC (decision 26), so an agent can try message or event ids
     it was never shown, within accounts it may already search.
 11. Every residual risk in `docs/SECURITY.md` §7 still applies.
+12. **A client acting on unsubscribe addresses.** The server shows sender-supplied unsubscribe addresses and tells the
+    client to show an https address to the owner and to unsubscribe by mail only with `mail_draft`; a client with its
+    own web tools can still open one, or use `mail_send` on a mailto address the owner did not ask for (a send to a
+    recipient not on the allowlist still becomes a draft; one to an allowlisted recipient goes out). Accepted by
+    decision 49; SEC-114.
 
 ---
 

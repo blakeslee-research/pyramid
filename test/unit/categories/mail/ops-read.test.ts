@@ -21,6 +21,8 @@ import { bytes, caught, UV } from '../../mail/helpers';
 import {
   container, envelopeOf, fakeConnector, fetchedAttachment, fetchedGet, recordingContext, type Reply,
 } from './read-fakes';
+import * as NL from '../../../fixtures/mail/mime/newsletters';
+import { MIDDLE_MARKER } from '../../../../src/core/body-text';
 
 const ok = (value: unknown): Reply => ({ value });
 const fails = (e: unknown): Reply => ({ throws: e });
@@ -329,5 +331,65 @@ describe('getMailAttachment', () => {
   it('a fetch answered in another mode is internal', async () => {
     const f = fakeConnector({ fetchMessage: [ok(fetchedGet({ uid: 9, raw: HTML_ONLY_HIDDEN }))] });
     expect((await caught(getMailAttachment(recordingContext().ctx, f.connector, refOf(9), 0, 50_000))).code).toBe('internal');
+  });
+});
+
+// =====================================================================================================================
+describe('getMailMessage: the unsubscribe field and the body rules through the operation', () => {
+  const NEWSLETTERS: readonly [string, string][] = [
+    ['N1', NL.N1_STUB_PLAIN], ['N2', NL.N2_FULL_PLAIN], ['N3', NL.N3_HTML_ONLY_TRACKING], ['N3b', NL.N3B_CLICK_HERE], ['N4', NL.N4_LONG_HTML],
+    ['N5', NL.N5_LIST_HEADERS], ['faithful', NL.FAITHFUL_SHORTER_PLAIN], ['hidden', NL.HIDDEN_HEAVY_HTML], ['link-heavy', NL.LINK_HEAVY_HTML],
+    ['whitespace', NL.WHITESPACE_ONLY_PLAIN], ['html short', NL.HTML_ONLY_SHORT], ['plain short', NL.PLAIN_ONLY_SHORT], ['impure', NL.IMPURE_MIXED],
+    ['empty', NL.EMPTY_BODY], ['imitation plain', NL.MARKER_IMITATION_PLAIN], ['imitation html', NL.MARKER_IMITATION_HTML],
+    ...NL.THRESHOLD_CASES.flatMap((c) => (['none', 'whitespace', 'invisible'] as const).map((pad): [string, string] => [
+      `${c.name} ${pad}`, NL.thresholdMessage(c.plainVisible, c.htmlVisible, pad),
+    ])),
+  ];
+
+  it('every newsletter fixture: N5 carries its field as the last key; every other result has no such key', async () => {
+    let uid = 500;
+    for (const [name, raw] of NEWSLETTERS) {
+      const f = fakeConnector({ fetchMessage: [ok(fetchedGet({ uid, raw }))] });
+      const m = await getMailMessage(recordingContext().ctx, f.connector, refOf(uid), 20_000);
+      uid += 1;
+      const keys = Object.keys(m);
+      if (raw === NL.N5_LIST_HEADERS) {
+        expect(m.unsubscribe, name).toEqual(NL.N5_EXPECTED_UNSUBSCRIBE);
+        expect(keys.at(-1), name).toBe('unsubscribe');
+        expect(keys.at(-2), name).toBe('attachmentsComplete');
+        expect(m.body.text, name).toContain(`[${NL.N5_MAILTO_LINK}]`);
+      } else {
+        expect(keys, name).not.toContain('unsubscribe');
+        expect(keys.at(-1), name).toBe('attachmentsComplete');
+      }
+    }
+  });
+
+  it('N4 at 20,000: start, one middle marker, the footer at the end, within the budget', async () => {
+    const f = fakeConnector({ fetchMessage: [ok(fetchedGet({ uid: 7, raw: NL.N4_LONG_HTML }))] });
+    const m = await getMailMessage(recordingContext().ctx, f.connector, refOf(7), 20_000);
+    expect(m.body.truncated).toBe(true);
+    expect(m.body.text.length).toBeLessThanOrEqual(20_000);
+    expect(m.body.text.split(MIDDLE_MARKER)).toHaveLength(2);
+    expect(m.body.text.trimEnd().endsWith(NL.N4_FOOTER_TEXT)).toBe(true);
+    expect(m.body.middleCut).toBe(true);
+  });
+
+  it('over 4 MiB with List-Unsubscribe: the field from the headers of the 2 MiB prefix; the body keeps its start only', async () => {
+    const raw = [
+      'From: news@list.example.org', 'To: owner@icloud.com', 'Subject: huge', `List-Unsubscribe: ${NL.N5_LIST_UNSUBSCRIBE}`,
+      'List-Unsubscribe-Post: List-Unsubscribe=One-Click', 'Content-Type: text/plain; charset=utf-8', '',
+      `${'line of the huge body\r\n'.repeat(200_000)}THE END THAT WAS NEVER FETCHED`, '',
+    ].join('\r\n');
+    expect(raw.length).toBeGreaterThan(LIMITS.fullParseMaxBytes);
+    const f = fakeConnector({ fetchMessage: [ok(fetchedGet({ uid: 8, raw }))] });
+    const m = await getMailMessage(recordingContext().ctx, f.connector, refOf(8), 20_000);
+    expect(m.unsubscribe).toEqual(NL.N5_EXPECTED_UNSUBSCRIBE);
+    expect(Object.keys(m).at(-1)).toBe('unsubscribe');
+    expect(m.body.truncated).toBe(true);
+    expect(m.body.middleCut).toBeUndefined();
+    expect(m.body.text).not.toContain(MIDDLE_MARKER.trim());
+    expect(m.body.text.startsWith('line of the huge body')).toBe(true);
+    expect(m.body.text).not.toContain('THE END');
   });
 });

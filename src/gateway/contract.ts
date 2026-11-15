@@ -258,8 +258,15 @@ export interface EgressDecl<A extends EndpointAuth = EndpointAuth> {
 
 /** Ceilings; settings may only lower them. */
 export interface LimitsDecl {
-  /** Requests in flight per binding. */
-  readonly concurrency: 1 | 2 | 3 | 4;
+  /**
+   * Requests in flight per binding: the handles' slot ceiling (a request past it waits, first in first out). Amended
+   * from 1 to 4 to 1 to 8, so that the two linked work-mail declarations can state exactly the fan-out of the
+   * code they replace (graph-mail 7: the folder listing's first request and its six well-known folder reads, all started
+   * at once; gmail-mail 5: Gmail's fan-out width). Under a ceiling of 4 their queued requests reached the token vault
+   * later than today's did, which could start a second token refresh, rotate and write a refresh token and send requests
+   * after a call had already failed; at today's fan-out nothing queues. Every other declaration keeps its value.
+   */
+  readonly concurrency: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
   /** IMAP lease ceiling (3 for iCloud and generic IMAP); settings.maxConnections may lower it. */
   readonly imapLeases?: 1 | 2 | 3;
   /** ≤ 20 (LIMITS.imapLoginsPerMinute). */
@@ -268,6 +275,19 @@ export interface LimitsDecl {
   readonly requestMs: number;
   /** Default response cap for routes, ≤ 8 MiB. */
   readonly maxResponseBytes: number;
+  /**
+   * Most HTTP requests one connector instance (one tool call) may have ACCEPTED for sending, an integer 1 to 1 000
+   * (compile problem limits_invalid otherwise). The handle counts a request when it has passed every check (route,
+   * secret header, mode, inspector, snapshot binding, transport preparation), before it waits for a slot and before the
+   * transport is called; a request the checker or another check refuses is not counted. The first request past the
+   * ceiling is refused before the transport (so before any token is read) with internal{route_refused}, handle rule
+   * `requests_capped`. Absent: no ceiling (only `concurrency` and the call's deadline bound the requests). Amendment of the
+   * D4c-mail-3 build: the two linked work-mail declarations set it to the exact maximum the code they replace could send
+   * in one tool call (graph-mail 66, gmail-mail 52), so a connector that loops can no longer drive one call into hundreds
+   * of token refreshes and requests. Optional for now; the calendar and contacts steps must set it when their connectors
+   * arrive.
+   */
+  readonly requestsPerCall?: number;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -322,6 +342,12 @@ interface RouteSpecBase {
   readonly maxResponseBytes?: number;
   /** Body inspector id from the category (C§5). */
   readonly inspect?: string;
+  /** Amendment A-M15 (D4c-mail-3, C§21): names of capture groups of `path` inside which an uppercase `%2F` is accepted
+   *  (an id that contains '/', through encodeURIComponent). Only on routes of `bearer` endpoints; each name a capture of
+   *  the pattern whose class admits `%` (compile problems encoded_slash_not_bearer, encoded_slash_capture_unknown,
+   *  encoded_slash_class). At request time every `%2F` must lie inside the raw text of a listed capture of the matched
+   *  route, else path_encoded_separator as without it; never `%2f`, `%2E`, `%5C` or `%25`. */
+  readonly encodedSlash?: readonly string[];
 }
 /**
  * P4c amendment A6 (route `conditional`, SEC-76/SEC-108): the precondition header a write route must carry, stated in
@@ -484,7 +510,10 @@ export interface HttpResponse {
 // ---------------------------------------------------------------------------------------------------------------------
 // C§4 The connector log
 
-export type ConnectorLogCode = 'page' | 'retry' | 'fallback' | 'skip_malformed' | 'probe' | 'mapping_gap';
+/** Amendment A-M14 (D4c-mail-3, C§21): `status`, a provider answered a declared route with a non-2xx status the connector
+ *  maps to an error (`{route, status}`, status 100..599); the core renders it as the token vault's own line,
+ *  `upstream {cid, upstream: <endpoint of the route>, reason: 'status', status}`. */
+export type ConnectorLogCode = 'page' | 'retry' | 'fallback' | 'skip_malformed' | 'probe' | 'mapping_gap' | 'status';
 /** Nothing else is accepted; strings are closed sets or names. */
 export interface SafeLogFields {
   readonly route?: string; readonly status?: number; readonly count?: number; readonly ms?: number;
@@ -620,6 +649,9 @@ export interface ParticipantSet {
 //  B6. `ConformanceTarget.connector(h)` creates the connector under test over handles from `handles()`.
 //  E1 to E11. The D4c-mail-2 build amended these types further: see C§20 of the contracts document (E1 to E10, the mail
 //      data model and method table, C§20.2; E11, the conformance suite, C§20.6).
+//  A-M14, A-M15, A-M17. The D4c-mail-3 build ("linked mail, enforcing") amended these types further: see C§21 of the
+//      contracts document (A-M14 the `status` connector log code, A-M15 `RouteSpec.encodedSlash`, A-M17 the conformance
+//      world tags `ConformanceCase.world` and `ConformanceTarget.world`).
 
 // ---------------------------------------------------------------------------------------------------------------------
 // C§9 The capability vocabulary (closed per category)
@@ -896,6 +928,9 @@ export interface ConformanceCase {
   readonly sec?: string;
   /** A capability the case needs; it may be skipped (with a reason) only when the manifest lacks it. */
   readonly needs?: string;
+  /** Amendment A-M17 (D4c-mail-3, C§21): the world the case is written for; absent = every world. The runner skips a
+   *  case whose world differs from the target's, without reporting it as not applicable. */
+  readonly world?: 'imap' | 'http';
   run(): Promise<void>;
 }
 /** One call the fake handles recorded. */
@@ -917,6 +952,9 @@ export interface ConformanceHandleOptions {
 export interface ConformanceTarget<Conn, World = unknown> {
   readonly manifest: AnyConnectorManifest;
   readonly settings: Json;
+  /** Amendment A-M17 (D4c-mail-3, C§21): the world the handles serve, 'imap' (a scripted IMAP server) or 'http' (scripted
+   *  provider APIs behind a bearer transport). Optional: absent means 'imap'. */
+  readonly world?: 'imap' | 'http';
   /** Fresh handles over the author's wire script and the real route checker; `calls` records every request. */
   handles(o?: ConformanceHandleOptions): ConnectorHandles<unknown> & { readonly calls: readonly RecordedCall[]; readonly world: World };
   /** Amendment B6: the connector under test, created over handles from `handles()`. */

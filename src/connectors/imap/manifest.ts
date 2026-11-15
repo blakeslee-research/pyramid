@@ -1,6 +1,6 @@
-// The generic IMAP/SMTP connector's DECLARATION (GATEWAY-CONTRACTS C§3, C§13; GATEWAY-P4c plan §4, §7 W3). Declaration
-// only: no capability probe, no factory and no connector code yet. On the live path it is
-// loaded only through the registry the observe-mode decorator (`gateway/checked-egress.ts`) imports, which never reads it.
+// The generic IMAP/SMTP connector's DECLARATION (GATEWAY-CONTRACTS C§3, C§13; GATEWAY-P4c plan §4, §7 W3). This file
+// holds the declaration alone; the connector's code (its capability probe and factory) is beside it in ./index.ts, which
+// reads it, as do the registry's tables (src/gateway/registry.ts).
 //
 // No HTTP endpoint: the connector reaches its server only through the core-run IMAP session handle (port 993, implicit
 // TLS) and the core-executed SMTP recipe (465 implicit TLS or 587 with STARTTLS, chosen by `smtpPort`). Both hosts come

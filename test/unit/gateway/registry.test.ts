@@ -531,15 +531,42 @@ describe('representative requests (plain anchored RegExp stand-in for the route 
     }
   });
 
-  it('at least three near misses per route (extra segment, traversal segment, different collection) do not match', () => {
+  it('at least three near misses per route (extra segment, traversal segment, different collection) do not match', async () => {
+    // D4c-mail-3: the Graph id classes admit a leading '.' (Graph ids may begin with one; C§21.4), and the pattern dialect has no
+    // lookaround, so the declared PATTERN alone now admits a '..' id on the six id routes. For exactly those rows the
+    // truth is asserted in two parts: the plain stand-in matches, and the REAL compiled checker refuses the request with
+    // the dot-segment rule (its target rule runs before the route's pattern). Every other near miss still fails the
+    // stand-in.
+    const { bindSettings, checkRequest, compileManifest } = await import('../../../src/gateway/routes');
+    const compiled = compileManifest(CONNECTOR_DECLS['graph-mail'], 'pyramid.example.net');
+    if (!compiled.ok) throw new Error('graph-mail does not compile');
+    const bound = bindSettings(compiled.manifest, {});
+    if (!bound.ok) throw new Error('graph-mail does not bind');
+    const DOT_ID_ROWS = [
+      'graph-mail folder-children /v1.0/me/mailFolders/../childFolders', 'graph-mail folder-get /v1.0/me/mailFolders/..',
+      'graph-mail messages-list /v1.0/me/mailFolders/../messages', 'graph-mail message-meta /v1.0/me/messages/..',
+      'graph-mail message-raw /v1.0/me/messages/../$value', 'graph-mail attachments /v1.0/me/messages/../attachments',
+    ];
+    const dotRows: string[] = [];
     for (const c of CASES) {
       expect(c.miss.length, c.route).toBeGreaterThanOrEqual(3);
       expect(c.miss.some((m) => m.includes('/..') || m.includes('/./')), `${c.route}: a traversal near miss`).toBe(true);
       for (const id of c.ids) {
         const r = route(id, c.route);
-        for (const m of c.miss) expect(plainMatch(r, m), `${id} ${c.route} ${m}`).toBe(false);
+        for (const m of c.miss) {
+          const row = `${id} ${c.route} ${m}`;
+          if (!DOT_ID_ROWS.includes(row)) {
+            expect(plainMatch(r, m), row).toBe(false);
+            continue;
+          }
+          dotRows.push(row);
+          expect(plainMatch(r, m), row).toBe(true);
+          expect(checkRequest(bound.checker, 'graph', { route: c.route, method: 'GET', path: m }), row)
+            .toEqual({ ok: false, reason: 'route_refused', rule: 'path_dot_segment', route: c.route });
+        }
       }
     }
+    expect(dotRows).toEqual(DOT_ID_ROWS);
   });
 
   it('query keys outside a route\'s list fail the stand-in (a smuggled key, or any key on a query-less route)', () => {

@@ -143,12 +143,14 @@ export const MAIL_CONNECTOR_ERRORS = freeze({
    *  connect_failed. handles: network, connect_timeout, too_many_redirects, timeout. kit: m365_status, gmail_status (with
    *  their hints). IMAP: the per-command refusals, connection_broken, unexpected_continuation, unexpected_tag, bye,
    *  io_error, eof, read_error, write_error, bad_chunk, unexpected_buffered_data, malformed_fetch, malformed_search,
-   *  malformed_response, uidvalidity_missing, mailbox_name_invalid. */
+   *  malformed_response, uidvalidity_missing, mailbox_name_invalid. A-M11 (D4c-mail-3): graph_malformed, gmail_malformed,
+   *  the linked connectors' malformed answer (today's vault getJson and Gmail's base64 decode), each bound to its own
+   *  provider by MAIL_LINKED_ERRORS (no hint). */
   upstream_unavailable: errorRow(['reason', 'hint'], [
     'deadline', 'connector_output_invalid', 'redirect_rejected', 'forbidden', 'malformed', 'upstream_status', 'unexpected_status', 'connect_failed',
     'network', 'connect_timeout', 'too_many_redirects', 'timeout', 'm365_status', 'gmail_status', ...IMAP_COMMAND_REASONS, 'connection_broken',
     'unexpected_continuation', 'unexpected_tag', 'bye', 'io_error', 'eof', 'read_error', 'write_error', 'bad_chunk', 'unexpected_buffered_data',
-    'malformed_fetch', 'malformed_search', 'malformed_response', 'uidvalidity_missing', 'mailbox_name_invalid',
+    'malformed_fetch', 'malformed_search', 'malformed_response', 'uidvalidity_missing', 'mailbox_name_invalid', 'graph_malformed', 'gmail_malformed',
   ]),
   /** C§10: linked_auth (OAuth); none. kit: linked_forbidden (with their hints). OAuth declarations only
    *  (MAIL_CONNECTOR_OAUTH_CODES). */
@@ -167,11 +169,12 @@ export const MAIL_CONNECTOR_OAUTH_CODES = freeze(['upstream_auth_failed'] as con
 export interface MailLinkedError { readonly code: ErrorCode; readonly reason: string; readonly hint: string | null }
 
 /** Per OAuth provider of a declaration (auth.provider): every (code, reason, hint) linkedStatusError gives it, derived
- *  from the kit itself (one status per branch; the dto test proves the list complete over every status). A reason or a
- *  hint listed here is that provider's: another declaration may not raise it, and a hint comes only with its own code
- *  and reason. */
+ *  from the kit itself (one status per branch; the dto test proves those entries complete over every status), then
+ *  (A-M11) the provider's malformed-answer reason, which does not come from the kit: upstream_unavailable with
+ *  graph_malformed (microsoft) or gmail_malformed (google), no hint. A reason or a hint listed here is that provider's:
+ *  another declaration may not raise it, and a hint comes only with its own code and reason. */
 export const MAIL_LINKED_ERRORS = ((): Readonly<Record<'microsoft' | 'google', readonly MailLinkedError[]>> => {
-  const of = (p: 'm365' | 'gmail'): readonly MailLinkedError[] => {
+  const of = (p: 'm365' | 'gmail', malformed: 'graph_malformed' | 'gmail_malformed'): readonly MailLinkedError[] => {
     const out: MailLinkedError[] = [];
     for (const status of [400, 401, 403, 404, 413, 429, 500]) {
       const e = linkedStatusError(p, status, '60');
@@ -179,9 +182,10 @@ export const MAIL_LINKED_ERRORS = ((): Readonly<Record<'microsoft' | 'google', r
       if (typeof reason !== 'string') continue;
       out.push(freeze({ code: e.code, reason, hint: typeof e.detail.hint === 'string' ? e.detail.hint : null }));
     }
+    out.push(freeze({ code: 'upstream_unavailable', reason: malformed, hint: null }));
     return freeze(out);
   };
-  return freeze({ microsoft: of('m365'), google: of('gmail') });
+  return freeze({ microsoft: of('m365', 'graph_malformed'), google: of('gmail', 'gmail_malformed') });
 })();
 
 /** The vocabulary's rules that do not depend on the declaration (the union over every declaration): each present key
@@ -216,10 +220,13 @@ export const MAIL_DTO_CAPS = freeze({
   /** Containers in one listing: MAX_FOLDERS (src/protocols/imap/folders.ts; the IMAP client's LIST refuses more,
    *  decodeFolderCache refuses a longer cached list). Graph lists at most 1,000, Gmail at most 1,001. */
   containers: MAX_FOLDERS,
-  /** A container's names (leaf, full name, and an envelope's container name), UTF-16 units: IMAP names are at most 1,000
-   *  (cached names, folders.ts validName; names from LIST at most 525 UTF-8 bytes, client.ts decodeMailboxName); Graph
-   *  paths are at most 6 levels of display names joined by '/' (6 × 1,000 + 5, plan §2.1 rule 2). */
-  containerName: 6_005,
+  /** A container's names (leaf, full name, path segments, and an envelope's container name), UTF-16 units. A-M13
+   *  (D4c-mail-3): the linked JSON answer they are read from (LIMITS.linkedJsonMaxBytes), because today's Graph code
+   *  accepts a display name of any length (src/linked/graph.ts folderOf) and joins up to 6 levels of them with '/' into
+   *  a path, so no smaller bound is the code's (the earlier 6,005, "6 × 1,000 + 5", assumed a 1,000-unit display name
+   *  that nothing enforces). IMAP is unaffected: its names are bounded far below by the IMAP client (at most 1,000
+   *  units: cached names, folders.ts validName; names from LIST at most 525 UTF-8 bytes, client.ts decodeMailboxName). */
+  containerName: LIMITS.linkedJsonMaxBytes,
   /** Path segments: a 1,000-unit IMAP name split at a one-character delimiter (Graph: at most 6 levels). */
   pathSegments: 1_001,
   /** Containers an envelope lists (C§6.1; IMAP: exactly one). */
@@ -516,6 +523,42 @@ export type MailSearchPageDto = z.output<typeof MailSearchPageDto>;
 /** The message bytes: the whole message, or its first LIMITS.partialFetchBytes when larger than
  *  LIMITS.fullParseMaxBytes (the presenter's parseMessage tells the two apart by `sizeBytes`). */
 const messageBytes = Bytes(MAIL_DTO_CAPS.messageBytes);
+/** A-M9 (D4c-mail-3): a linked body's text (Graph's body.content, Gmail's decoded text/html or text/plain part), UTF-16
+ *  units: the raw answer it comes from (LIMITS.linkedRawMaxBytes; Gmail's full form is read with that cap). It may exceed
+ *  the 2 MiB JSON bound, and synthesizeAndParse needs its full length to set `truncated`. */
+const LinkedLongTextZ = RawText(LIMITS.linkedRawMaxBytes);
+/** Headers of a rebuilt message: synthesizeAndParse (src/protocols/mailrest/common.ts) keeps at most 200. */
+const LINKED_REBUILT_HEADERS_MAX = 200;
+/** Attachments of a rebuilt message: Gmail's walkParts visits at most 500 parts (src/linked/gmail.ts). */
+const LINKED_REBUILT_ATTACHMENTS_MAX = 500;
+/** What both linked forms carry besides the message itself (A-M9). */
+const linkedSummaryShape = strict({
+  /** Graph: the parent folder's raw displayName, or null (no parent id, or its folder read answered not_found); Gmail:
+   *  the location label (the first of INBOX SENT DRAFT SPAM TRASH among its labels) or 'All Mail'. */
+  containerName: LinkedTextZ.nullable(),
+  /** Today's dateFallback: Graph's receivedDateTime, Gmail's internalDate, in Date.prototype.toISOString form, or null. */
+  receivedAt: IsoTimestampZ.nullable(),
+  flags: flagsShape,
+});
+/** A large linked message rebuilt from the provider's structured JSON: the inputs of today's synthesizeAndParse. */
+const rebuiltShape = strict({
+  /** Only names in synthesizeAndParse's keep-set (from, to, cc, bcc, reply-to, subject, date, message-id, in-reply-to,
+   *  references, list-unsubscribe, list-unsubscribe-post), the first 200 of those, each value `str ?? ''` as today. */
+  headers: z.array(strict({ name: LinkedTextZ, value: LinkedTextZ })).max(LINKED_REBUILT_HEADERS_MAX),
+  /** Graph: the provider's header list (internetMessageHeaders) was non-empty; Gmail: true. */
+  transportHeaders: z.boolean(),
+  /** Graph only (null for Gmail): the inputs of today's "no transport headers" fallback, which the presenter runs. */
+  structured: strict({
+    from: addressListShape, to: addressListShape, cc: addressListShape, bcc: addressListShape, replyTo: addressListShape,
+    subject: LinkedTextZ.nullable(), messageId: LinkedTextZ.nullable(), receivedAt: IsoTimestampZ.nullable(),
+  }).nullable(),
+  /** The one body part (HTML preferred, else plain text), or null when the provider gave none. */
+  body: strict({ kind: z.enum(['html', 'text']), content: LinkedLongTextZ }).nullable(),
+  /** The provider's attachment metadata, as today's code passes it to synthesizeAndParse. */
+  attachments: z.array(strict({
+    filename: LinkedTextZ.nullable(), mimeType: LinkedTextZ, sizeBytes: z.number().finite(), inline: z.boolean(),
+  })).max(LINKED_REBUILT_ATTACHMENTS_MAX),
+});
 const fetchedShape = z.union([
   /** mail_get: the bytes, the size used to choose them, and the envelope of the message (from the listing FETCH). */
   strict({ mode: z.literal('get'), bytes: messageBytes, sizeBytes: CountZ, envelope: envelopeShape }),
@@ -523,9 +566,23 @@ const fetchedShape = z.union([
   strict({ mode: z.literal('original'), bytes: messageBytes, sizeBytes: CountZ }),
   /** mail_get_attachment: only a message of at most LIMITS.fullParseMaxBytes is read (no listing FETCH). */
   strict({ mode: z.literal('attachment'), bytes: messageBytes, sizeBytes: CountZ }),
+  /** A-M9, a linked connector's mail_get (Graph, Gmail), raw form: the whole MIME message (Graph's /$value, read with a
+   *  LIMITS.fullParseMaxBytes cap; Gmail's decoded raw form when it is at most that), the provider's own size (Graph's
+   *  size property, Gmail's sizeEstimate; null when absent or malformed) and the summary. The presenter parses with
+   *  `providerSize ?? bytes.length` (Graph) or `bytes.length` (Gmail) and shows `providerSize ?? bytes.length`. */
+  strict({ mode: z.literal('linked'), form: z.literal('raw'), bytes: messageBytes, providerSize: CountZ.nullable(), summary: linkedSummaryShape }),
+  /** A-M9, rebuilt form: a large message (or one whose raw read gave nothing) from the provider's structured JSON; the
+   *  presenter shows `providerSize ?? 0`. */
+  strict({ mode: z.literal('linked'), form: z.literal('rebuilt'), rebuilt: rebuiltShape, providerSize: CountZ.nullable(), summary: linkedSummaryShape }),
 ]);
 export const MailFetchedDto = plain(fetchedShape);
 export type MailFetchedDto = z.output<typeof MailFetchedDto>;
+/** A-M9: the two linked members of MailFetchedDto (what a linked connector's fetchMessage(id, {mode:'get'}) returns). */
+export type MailLinkedFetchedDto = Extract<MailFetchedDto, { readonly mode: 'linked' }>;
+/** A-M9: the structured inputs of a rebuilt linked message. */
+export type MailLinkedRebuiltDto = z.output<typeof rebuiltShape>;
+/** A-M9: the summary both linked forms carry. */
+export type MailLinkedSummaryDto = z.output<typeof linkedSummaryShape>;
 
 // =====================================================================================================================
 // Update (C§6.1 MailUpdateResultDto; A-M6 per-source destinations and the first fatal error as data)
@@ -689,6 +746,20 @@ export interface MailAppendOptions { readonly container: MailContainerTarget }
 // pass the call context's sanitizer. "IMAP" below is what the `imap` and `icloud-mail` connectors do, moved from the old
 // service (src/mail/service.ts; line numbers at commit 20dd784); its forms are in src/protocols/imap/local-id.ts.
 
+/**
+ * LocalId forms (A-M12, D4c-mail-3; pinned by test/unit/connectors/linked-ids.test.ts, because the next tool surface emits
+ * them inside v2 ids):
+ *  - IMAP (`imap`, `icloud-mail`): src/protocols/imap/local-id.ts (packMessageLocal, packMailboxLocal).
+ *  - `graph-mail` message: the Graph message id exactly as Graph returned it (/^[!-~]{1,512}$/, src/core/ids.ts
+ *    GRAPH_ID_RE), so today's `mo1.` id is `mo1.` + b64url(local) and the v2 id `m2.m365.<b64url(local)>` decodes to it.
+ *    `graph-mail` container: exactly today's cursor folder reference, `wk:<well-known name>` for a role folder or
+ *    `id:<Graph folder id>` (src/linked/graph.ts resolveFolder, FOLDER_REF_RE); a folder id outside /^[!-~]{1,512}$/
+ *    (Graph produces none) is `ix:` + b64url(UTF-8 id) when that is a LocalId, else the folder is left out of listings.
+ *  - `gmail-mail` message: the Gmail message id (lowercase hex, /^[0-9a-f]{6,32}$/): today's `mg1.` id is `mg1.` + local
+ *    and `m2.gmail.<b64url(local)>` decodes to it. `gmail-mail` container: exactly today's cursor `f`, the label id
+ *    (/^[A-Za-z0-9_-]{1,128}$/) or `*` for All Mail.
+ * So for both linked connectors a search position's `f` is the container's local byte for byte.
+ */
 export interface MailConnector {
   /**
    * A-M1. Every container, in the provider's order (IMAP: the session's folder view, `fresh` → folders({fresh: true});
@@ -735,6 +806,11 @@ export interface MailConnector {
    * fetched; the whole body (null → not_found). No MIME parsing.
    * Replaces old service.ts:342-353 (examineRef), :366-374 (loadOriginal before the parse), :823-830 (get), :863-869
    * (getAttachment).
+   * Linked connectors (A-M9, D4c-mail-3; `graph-mail`, `gmail-mail`): `get` returns the `linked` result, raw form or
+   * rebuilt form (never `get`); `attachment` returns `{mode:'attachment', bytes, sizeBytes}` with the size today's code
+   * passes to extractAttachment (Graph: the provider size, else the byte length; Gmail: the byte length), after the same
+   * LIMITS.fullParseMaxBytes refusal; `original` is never asked (linked accounts cannot compose) and is the bare internal
+   * error.
    */
   fetchMessage(id: LocalId, o: MailFetchOptions): Promise<MailFetchedDto>;
   /**

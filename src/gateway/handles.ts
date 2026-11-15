@@ -1,6 +1,6 @@
 // The connector handles (GATEWAY-CONTRACTS C§4; GATEWAY-P4c plan §4, §5(e), §5(g), §7 W4; SEC-76, SEC-78, SEC-84,
 // SEC-90, SEC-100, SEC-108). Everything ONE connector instance (one binding of one account, for one tool call) receives:
-// frozen closures over INJECTED parts. Core only; in D4c-0 nothing on the live path imports this module (only tests).
+// frozen closures over INJECTED parts. Core only; on the live path, call-context.ts builds every mail call's handles here.
 //
 // The factory never reaches the network, a secret, the environment or storage itself: it is handed the bound route
 // checker, the account and its writability, the egress functions (the DAV function for basic endpoints, the token
@@ -23,6 +23,8 @@
 //  7. the transport for the endpoint's auth: basic → the DAV egress function; bearer → the vault's raw request; any
 //     other auth ('none', 'custom') has NO transport in this deploy → internal{route_refused}; a request the transport
 //     cannot carry exactly as checked (method, header, body, host) → internal{route_refused};
+//  7b. when the declaration sets limits.requestsPerCall: the request is counted (it passed every check above), and one
+//     past the ceiling is refused → internal{route_refused}, rule requests_capped; a refused request is never counted;
 //  8. a concurrency slot (limits.concurrency per instance), then the deadline (upstream_unavailable{deadline});
 //  9. send ONLY the match's outputs: its url (DAV) or target (bearer), its headers, its body, its response limit, and a
 //     timeout of min(limits.requestMs, time left). The connector's original path, headers and body are never used;
@@ -93,7 +95,7 @@ const LEGACY_KEY_SET: ReadonlySet<string> = new Set(Object.values(LEGACY_CACHE_K
 const hasLegacyKeys = (id: string): boolean => hasOwnProperty(LEGACY_CACHE_KEYS, id);
 
 /** C§4 log codes; anything else is dropped. */
-export const CONNECTOR_LOG_CODES: readonly ConnectorLogCode[] = Object.freeze(['page', 'retry', 'fallback', 'skip_malformed', 'probe', 'mapping_gap']);
+export const CONNECTOR_LOG_CODES: readonly ConnectorLogCode[] = Object.freeze(['page', 'retry', 'fallback', 'skip_malformed', 'probe', 'mapping_gap', 'status']);
 /**
  * The closed reason vocabulary of connector log events (stricter than C§4's regex, which would let a connector spell a
  * value in a "reason"): anything else drops the event.
@@ -116,7 +118,7 @@ const LOG_NUMBER_BOUNDS: Readonly<Record<'status' | 'count' | 'ms', readonly [nu
 export const HANDLE_RULES = [
   'request_unreadable', 'header_secret', 'write_in_read_call', 'read_only', 'snapshot_missing', 'snapshot_item',
   'snapshot_owner', 'backup_missing', 'transport_unavailable', 'transport_method', 'transport_header', 'transport_body',
-  'transport_host', 'deadline', 'final_url', 'response_too_large', 'ended', 'refusals_capped',
+  'transport_host', 'deadline', 'final_url', 'response_too_large', 'ended', 'refusals_capped', 'requests_capped',
 ] as const;
 export type HandleRule = (typeof HANDLE_RULES)[number];
 
@@ -178,6 +180,15 @@ export interface ConnectorInstanceInput<S> {
   readonly call?: CallStateView;
   /** Default INSPECTORS (empty in D4c-0). */
   readonly inspectors?: InspectorRegistry;
+  /**
+   * Core only, never part of the contract (C§21 A-M16): called with every error the handle ITSELF raises on the http
+   * path, the very object it then throws: every refusal (`refuse`, any auth) and the upstream_unavailable{network} the
+   * bearer sender creates for a non-BridgeError thrown by the transport. A BridgeError the transport throws passes
+   * through unchanged WITHOUT a call (whoever built the transport records its own errors). Read once when the instance
+   * is built; called synchronously, as a plain function (no `this`), its result ignored and anything it throws
+   * swallowed, so it changes neither the error nor the refusal. Absent: no call (the iCloud mail path passes none).
+   */
+  readonly recordError?: (e: BridgeError) => void;
 }
 
 export interface ConnectorInstance<S> {
@@ -401,6 +412,9 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
   const requestMs = decl.limits.requestMs;
   const concurrency = decl.limits.concurrency;
   if (!isInteger(requestMs) || requestMs <= 0 || !isInteger(concurrency) || concurrency < 1) throw new BridgeError('internal');
+  // The per-call request ceiling (LimitsDecl.requestsPerCall), when declared: a positive integer, else a wiring mistake.
+  const requestCeiling: unknown = decl.limits.requestsPerCall;
+  if (requestCeiling !== undefined && (!isInteger(requestCeiling) || (requestCeiling as number) < 1)) throw new BridgeError('internal');
 
   // Route → endpoint, and each endpoint's secret headers, from the declaration.
   const routeEndpoint = newMap<string, string>();
@@ -444,8 +458,20 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
     refusalLines++;
     log.warn('upstream', { cid, ...(named !== null ? { route: named } : {}), code, reason: rule });
   }
+  // The error-recording hook (ConnectorInstanceInput.recordError), read once. Handed the object about to be thrown;
+  // whatever it throws is swallowed. The connector never reaches the hook or learns whether it ran.
+  const recordHook: unknown = input.recordError;
+  function recordRaised(error: BridgeError): void {
+    if (typeof recordHook !== 'function') return;
+    try {
+      (recordHook as (e: BridgeError) => void)(error);
+    } catch {
+      // swallowed: recording never changes the error or the refusal
+    }
+  }
   function refuse(route: string | null, error: BridgeError, rule: string): never {
     logRefusal(route, error.code === 'internal' ? (error.detail.reason ?? 'internal') : error.code, rule);
+    recordRaised(error);
     throw error;
   }
 
@@ -477,6 +503,8 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
   }
 
   // ---- http ----
+  /** Requests this instance accepted for sending (counted only when the declaration sets limits.requestsPerCall). */
+  let accepted = 0;
   async function http(req: HttpRequest): Promise<HttpResponse> {
     if (ended) refuse(null, closedError(), 'ended');
     let record: Record<string, unknown> | null;
@@ -530,6 +558,14 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
 
     // 7. Transport preparation: exactly the match's outputs, or nothing.
     const send = prepare(m);
+
+    // 7b. The per-call request ceiling: counted here, once every check passed, synchronously and before the slot, so
+    // requests queued behind the slot are counted too and the transport (and the vault's token work) is never reached
+    // past it. Per instance: every route shares the one count.
+    if (requestCeiling !== undefined) {
+      if (accepted >= (requestCeiling as number)) refuse(m.route, internal('route_refused'), 'requests_capped');
+      accepted++;
+    }
 
     // 8. Slot and deadline.
     try {
@@ -604,7 +640,12 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
         try {
           res = await request(m.target, { maxBytes: m.maxResponseBytes, timeoutMs });
         } catch (e) {
-          throw e instanceof BridgeError ? e : new BridgeError('upstream_unavailable', { reason: 'network' });
+          // The transport's own BridgeError passes unchanged and unrecorded here; anything else becomes a network error
+          // the handle raises (and records). The thrown value itself is never handed on.
+          if (e instanceof BridgeError) throw e;
+          const wrapped = new BridgeError('upstream_unavailable', { reason: 'network' });
+          recordRaised(wrapped);
+          throw wrapped;
         }
         // Examined through internal slots only (a genuine Uint8Array, or an empty body as before for anything else).
         const n = byteLengthOf(res.bytes);
@@ -704,10 +745,43 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
     }
     return out;
   }
+  /**
+   * The fields of a `status` event (C§21 A-M14): EXACTLY two own data properties, `route` (a route of THIS declaration)
+   * and `status` (an integer 100..599), on a plain object without symbols; anything else (a missing or extra key, even
+   * one whose value is undefined, an accessor, another declaration's route) answers null and the event is dropped. The
+   * line's `upstream` is the NAME of the declared endpoint the route belongs to, never a value the connector supplied.
+   */
+  function statusFields(f: unknown): { upstream: string; status: number } | null {
+    if (!isObj(f)) return null;
+    const proto = protoOf(f) as unknown;
+    if ((proto !== objectPrototype && proto !== null) || ownSymbols(f).length > 0) return null;
+    const names = ownNames(f);
+    if (names.length !== 2 || !((names[0] === 'route' && names[1] === 'status') || (names[0] === 'status' && names[1] === 'route'))) return null;
+    const r = ownDescriptor(f, 'route');
+    const s = ownDescriptor(f, 'status');
+    if (r === undefined || s === undefined || !hasOwn(r, 'value') || !hasOwn(s, 'value')) return null;   // a getter is never run
+    const route: unknown = r.value;
+    const status: unknown = s.value;
+    if (typeof route !== 'string' || !setHas(declaredRoutes, route)) return null;
+    const upstream = mapGet(routeEndpoint, route);
+    if (upstream === undefined) return null;
+    const [lo, hi] = LOG_NUMBER_BOUNDS.status;
+    if (typeof status !== 'number' || !isInteger(status) || status < lo || status > hi) return null;
+    return { upstream, status };
+  }
   const logHandle: ConnectorLog = freeze({
     event: freeze((code: ConnectorLogCode, f?: unknown): void => {
       try {
         if (ended || logged >= MAX_LOG_EVENTS || typeof code !== 'string' || !setHas(LOG_CODES, code)) return;
+        if (code === 'status') {
+          // Rendered as the token vault's own line after a non-2xx final status (oauth/access.ts `get`): warn, `upstream`,
+          // then cid, upstream, reason 'status', status, and nothing else (no connector, route or code field).
+          const sf = statusFields(f);
+          if (sf === null) return;
+          logged++;
+          log.warn('upstream', { cid, upstream: sf.upstream as NonNullable<Parameters<Logger['warn']>[1]>['upstream'], reason: 'status', status: sf.status });
+          return;
+        }
         const fields = safeFields(f);
         if (fields === null) return;
         logged++;

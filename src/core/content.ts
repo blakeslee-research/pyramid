@@ -1,7 +1,18 @@
 // Untrusted content hygiene (DESIGN §6.8). Nothing here fetches anything.
 import { compile, type DomNode, type FormatCallback, type HtmlToTextOptions } from 'html-to-text';
+import { beginLinkRun, finishLinkRun, neutralizeMarkers, safeAnchor } from './link-render';
 
-export interface UntrustedText { kind: 'untrusted'; text: string; truncated: boolean; originalChars: number }
+/**
+ * `middleCut` is present (true) only on a message body that kept its start AND its end around the middle marker
+ * (cutHeadTail, src/core/body-text.ts). It is never rendered: the result-size cap (src/mcp/render.ts) re-cuts such a text
+ * around its marker so that it keeps its end.
+ * `wholeText` is present (true) only on a message body that is the email's whole text through its true end: not cut,
+ * at least BODY_CUT.minMaxChars (1,000) characters long, from a message read whole (and, for a body a work account
+ * rebuilt, not sliced); the message parser sets it (src/protocols/mime/parse.ts). It is never rendered either: when the
+ * result-size cap must shorten such a text it keeps the start, the middle marker and the end (cutWholeForCap,
+ * src/core/body-text.ts). Without either flag a text the cap shortens is cut from the end, as before.
+ */
+export interface UntrustedText { kind: 'untrusted'; text: string; truncated: boolean; originalChars: number; middleCut?: true; wholeText?: true }
 
 // C0/C1 controls except \n and \t (CR is handled first by the CRLF → LF step, then a lone CR is removed here).
 const CONTROLS_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
@@ -106,12 +117,12 @@ export function sanitizeTree(v: unknown): unknown {
 // ---------------------------------------------------------------------------------------------
 // HTML → text
 
+// Elements dropped with their subtree wherever they are. `title` is never shown by a browser; `head` is not listed: a
+// well-placed head is skipped by headAware, a misplaced one is walked (see headAware).
 const SKIP_TAGS = [
-  'head', 'style', 'script', 'noscript', 'template', 'svg', 'img', 'iframe', 'object', 'picture', 'video', 'audio',
+  'title', 'style', 'script', 'noscript', 'template', 'svg', 'img', 'iframe', 'object', 'picture', 'video', 'audio',
   'form', 'button', 'input', 'select', 'map',
 ] as const;
-
-const MAX_LINK_CHARS = 200;
 
 /**
  * Longest inline style examined. Longer styles are treated as hidden (the element is dropped): real mail never needs
@@ -184,44 +195,145 @@ const hiddenAware: FormatCallback = (elem, walk, builder) => {
   else walk(elem.children, builder);
 };
 
+/** Siblings examined before a `head` when deciding whether it is well placed; beyond this it is treated as well placed. */
+const HEAD_PLACEMENT_MAX_SIBLINGS = 64;
+
+/**
+ * A well-placed `head`: a child of the document or of a top-level `html` element, with no element before it among its
+ * siblings (text, comments and the doctype may precede it). That is the head of every well-formed document, with or
+ * without an `html` element, with or without a body after it.
+ */
+function isWellPlacedHead(elem: DomNode): boolean {
+  const parent = elem.parent;
+  const atTop = parent === null || parent === undefined || parent.type === 'root'
+    || (parent.type === 'tag' && parent.name === 'html' && (parent.parent === null || parent.parent === undefined || parent.parent.type === 'root'));
+  if (!atTop) return false;
+  let sibling = elem.prev as DomNode | null | undefined;
+  for (let seen = 0; sibling !== null && sibling !== undefined; seen += 1) {
+    if (seen >= HEAD_PLACEMENT_MAX_SIBLINGS) return true;
+    if (sibling.type === 'tag' || sibling.type === 'script' || sibling.type === 'style') return false;
+    sibling = sibling.prev as DomNode | null | undefined;
+  }
+  return true;
+}
+
+/**
+ * The formatter of `head` (hiddenAware hands a styled or hidden-attribute head to it by name, after dropping a hidden
+ * one). A well-placed head is skipped with everything in it, exactly as before: nothing from the head of a well-formed
+ * document is ever rendered. Any other head (inside or after the body, inside another element) is walked like any
+ * element, as a browser shows what such a head holds; hidden-content removal applies inside it as anywhere.
+ */
+const headAware: FormatCallback = (elem, walk, builder) => {
+  if (isWellPlacedHead(elem)) return;
+  walk(elem.children, builder);
+};
+
 const HTML_OPTIONS: HtmlToTextOptions = {
+  // The whole document is converted: no base element is chosen. (html-to-text's default takes the `body` elements it
+  // finds first as the only content: a body nested in a hidden element, a skipped element or an anchor would then be
+  // rendered alone, hidden ancestor and all other content ignored.) `html` and `body` are ordinary inline elements here,
+  // wherever and however often they appear; the head is handled by headAware.
+  baseElements: { selectors: [], returnDomByDefault: true },
   wordwrap: false,
   // The DOM walk is recursive: ~1–2k nested elements overflow the stack, which would lose the whole body.
-  // Deeper subtrees are replaced by an ellipsis instead (content outside them survives).
+  // Deeper subtrees are replaced by an ellipsis instead (content outside them survives). Every element counts, `html`
+  // included: in a document wrapped in `html` the cut-off arrives one level earlier than when the body was the base.
   limits: { maxDepth: 256 },
-  formatters: { hiddenAware },
+  // Anchors: the link rule of src/core/link-render.ts (registered by this name, which hiddenAware looks up for a styled
+  // or aria-attributed anchor). It enforces the address rules itself (schemes, the 200-character cap, the unsubscribe
+  // allowance), so the built-in anchor options are gone.
+  formatters: { hiddenAware, safeAnchor, headAware },
   selectors: [
     ...SKIP_TAGS.map((t) => ({ selector: t, format: 'skip' })),
-    {
-      selector: 'a',
-      format: 'anchor',
-      options: {
-        linkBrackets: ['[', ']'],
-        pathRewrite: (path: string): string => (typeof path === 'string' && path.length <= MAX_LINK_CHARS ? path : ''),
-      },
-    },
+    { selector: 'a', format: 'safeAnchor' },
+    { selector: 'head', format: 'headAware' },
     { selector: '[style]', format: 'hiddenAware' },
     { selector: '[aria-hidden]', format: 'hiddenAware' },
     { selector: '[hidden]', format: 'hiddenAware' },
   ],
 };
 
-let converter: ((html: string) => string) | null = null;
+let converter: ((html: string, metadata?: unknown) => string) | null = null;
 
-function getConverter(): (html: string) => string {
+function getConverter(): (html: string, metadata?: unknown) => string {
   if (converter === null) converter = compile(HTML_OPTIONS);
   return converter;
 }
 
-/** html-to-text (no fetching, hidden content dropped, links as `text [url]`), then sanitizeText and truncation. */
-export function htmlToSafeText(html: string, maxChars: number): { text: string; truncated: boolean; originalChars: number } {
-  let raw: string;
+/** How htmlToSafeFullText renders links. */
+export interface HtmlTextOptions {
+  /**
+   * A search snippet: plain mode (no ⟪…⟫ notes, no sentinels) and no address over 200 characters; the mail's own
+   * reserved brackets are still neutralized.
+   */
+  snippet?: boolean;
+  /**
+   * Only for the conversion that measures a multipart/alternative's HTML for reading: the plain part's text as it would
+   * be shown (sanitizeBodyText). A long link address that is one of its tokens is shown (src/core/link-render.ts, THE
+   * PLAIN PART).
+   */
+  plainPart?: string;
+}
+
+/**
+ * One conversion under the link rule: a fresh link run is handed to the converter as its metadata and finished on the
+ * converter's RAW output, before sanitizeText, so the sentinel count check sees exactly what the formatter and the mail
+ * produced. When more unsubscribe links qualified than the allowance keeps (the run kept the first ones), the
+ * conversion is done once more taking that run's decisions, so that the last ones keep their address. When the check
+ * fails (mail carried a sentinel character), the conversion is redone in plain mode with the same decisions: no markers
+ * and no sentinel characters. A snippet is converted in plain mode only. Either way the mail's ⟪ ⟫ come out as « ».
+ * A converter failure gives '' (as before).
+ */
+function convertLinks(html: string, o: HtmlTextOptions): { text: string; annotationVisibleChars: number } {
+  const src = typeof html === 'string' ? html : '';
   try {
-    raw = getConverter()(typeof html === 'string' ? html : '');
+    const convert = getConverter();
+    if (o.snippet === true) {
+      const run = beginLinkRun(true, { snippet: true });
+      const r = finishLinkRun(run, convert(src, run));
+      if (r !== null) return { text: r.text, annotationVisibleChars: r.annotationVisibleChars };
+    } else {
+      const first = beginLinkRun(false, typeof o.plainPart === 'string' ? { plainPart: o.plainPart } : {});
+      let done = finishLinkRun(first, convert(src, first));
+      if (done !== null && done.secondPass) {
+        const second = beginLinkRun(false, { prior: first });
+        done = finishLinkRun(second, convert(src, second));
+      }
+      if (done !== null) return { text: done.text, annotationVisibleChars: done.annotationVisibleChars };
+      const plain = beginLinkRun(true, { prior: first });
+      const fallback = finishLinkRun(plain, convert(src, plain));
+      if (fallback !== null) return { text: fallback.text, annotationVisibleChars: fallback.annotationVisibleChars };
+    }
   } catch {
-    raw = '';
+    // as before: a failed conversion yields no text
   }
-  const clean = sanitizeText(raw);
+  return { text: '', annotationVisibleChars: 0 };
+}
+
+/**
+ * The whole HTML as text, not cut: html-to-text (no fetching, hidden content dropped, links as `text [address]` with a
+ * ⟪…⟫ note where an address is left out or an anchor has no text; see src/core/link-render.ts), ⟪ ⟫ from the mail
+ * neutralized, then sanitizeText. `annotationVisibleChars` counts the non-whitespace characters the link rendering
+ * inserted (the body choice leaves them out of the HTML's count). See HtmlTextOptions for `o`.
+ */
+export function htmlToSafeFullText(html: string, o: HtmlTextOptions = {}): { clean: string; annotationVisibleChars: number } {
+  const r = convertLinks(html, o !== null && typeof o === 'object' ? o : {});
+  return { clean: sanitizeText(r.text), annotationVisibleChars: r.annotationVisibleChars };
+}
+
+/** htmlToSafeFullText, then truncation (the start only). `originalChars` is the sanitized length before truncation. */
+export function htmlToSafeText(html: string, maxChars: number): { text: string; truncated: boolean; originalChars: number } {
+  const { clean } = htmlToSafeFullText(html);
   const t = truncateChars(clean, maxChars);
   return { text: t.text, truncated: t.truncated, originalChars: clean.length };
+}
+
+/**
+ * Mail body text that does not pass the link run (a plain-text body, the plain text a snippet is made from, a plain-text
+ * attachment): sanitizeText, then ⟪ → « and ⟫ → » (neutralizeMarkers), so that in body text every ⟪…⟫ is the server's
+ * own note. One unit for one unit: the length is sanitizeText's. Header values (subject, names, filenames) do not go
+ * through it.
+ */
+export function sanitizeBodyText(raw: string): string {
+  return neutralizeMarkers(sanitizeText(typeof raw === 'string' ? raw : ''));
 }

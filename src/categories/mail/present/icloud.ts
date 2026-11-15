@@ -130,7 +130,10 @@ export async function presentSearchPage(page: MailSearchPageDto, queryHash: stri
 }
 
 /** mail_get's result (the old service's `get` after the body fetch): parseMessage over the bytes with the size they were
- *  chosen by. */
+ *  chosen by. parseMessage itself knows a partially fetched message (over 4 MiB: only its start is cut, no tail) from
+ *  that size, so nothing more is passed. `unsubscribe` is appended as the LAST key, and only when the
+ *  parse found usable List-Unsubscribe addresses: a message without them has no `unsubscribe` key; its body follows
+ *  the body rules, like every other message's. */
 export async function presentMessage(f: GetFetched, maxChars: number): Promise<MailMessage> {
   const m = f.envelope;
   const p = await parseMessage(f.bytes, { sizeBytes: f.sizeBytes, maxChars });
@@ -155,6 +158,7 @@ export async function presentMessage(f: GetFetched, maxChars: number): Promise<M
     bodySource: p.bodySource,
     attachments,
     attachmentsComplete: p.attachmentsComplete && p.attachments.length <= ATTACHMENTS_LISTED_MAX,
+    ...(p.unsubscribe !== undefined ? { unsubscribe: p.unsubscribe } : {}),
   };
 }
 

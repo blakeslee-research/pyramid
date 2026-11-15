@@ -602,3 +602,138 @@ describe('a new-form message id keeps its account', () => {
     expect(h.fake.calls).toHaveLength(0);
   });
 });
+
+// ----- the mail_get description: what it promises about the body, links and the unsubscribe field -----
+// The description is an instruction every client session reads. Its marker texts and numbers are tied here to the
+// constants the code uses, so the text cannot drift from what mail_get returns; and it must never read as an
+// instruction to open or follow anything found in mail (the server never acts on those addresses itself). An unsubscribe
+// by mail goes only to a draft the owner sends: a sender can name an allowlisted address as its unsubscribe address.
+import { BODY_CUT, MIDDLE_MARKER } from '../../../src/core/body-text';
+import { sha256Hex } from '../../../src/core/crypto';
+import { LIMITS } from '../../../src/core/limits';
+import { LINK_MARKERS } from '../../../src/core/link-render';
+import type { MailUnsubscribe } from '../../../src/core/list-unsubscribe';
+
+const mailGetTool = async (linked = false) => (await listTools(linked ? harness({ env: { ...LINKED_ENV } }) : harness())).find((t) => t.name === 'mail_get')!;
+/** 20000 → "20,000", as the description writes numbers. */
+const grouped = (n: number): string => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+
+/** The reserved brackets, from their code points (the description itself carries them as characters on purpose). */
+const LEFT = String.fromCodePoint(0x27ea);
+const RIGHT = String.fromCodePoint(0x27eb);
+/** Every note the server writes into a body: the five link notes and the middle note, as the code writes them. */
+const SERVER_NOTES: readonly string[] = [...Object.values(LINK_MARKERS), MIDDLE_MARKER.trim()];
+const occurrences = (s: string, part: string): number => s.split(part).length - 1;
+/** The description's sentences (each ends with a full stop followed by a space or the end). */
+const sentencesOf = (d: string): string[] => d.split(/(?<=\.)\s+/);
+
+describe('mail_get description', () => {
+  it('states how truncation is signalled, the maxChars range and the middle marker, tied to the code', async () => {
+    const tool = await mailGetTool();
+    const d = tool.description ?? '';
+    expect(d).toContain('truncated true');
+    expect(d).toContain('originalChars the full length');
+    expect(d).toContain(`maxChars (default ${grouped(LIMITS.bodyCharsDefault)}; ${grouped(BODY_CUT.minMaxChars)} to ${grouped(LIMITS.bodyCharsMax)})`);
+    // The numbers it states are the ones the published schema enforces.
+    expect(tool.inputSchema.properties.maxChars).toMatchObject({ default: LIMITS.bodyCharsDefault, minimum: BODY_CUT.minMaxChars, maximum: LIMITS.bodyCharsMax });
+    expect(d).toContain('keeps its beginning and its end');
+    expect(d).toContain(`with ${MIDDLE_MARKER.trim()} between them`);
+    expect(MIDDLE_MARKER.trim()).not.toBe(MIDDLE_MARKER); // the marker stands on its own line in the body; the words are what the description quotes
+    expect(d).toContain('ask again with a larger maxChars to see more of the body.');
+    expect(LIMITS.fullParseMaxBytes).toBe(4 * 1024 * 1024);
+    expect(d).toContain('Of a very large email only the beginning is read (on iCloud, any email over 4 MB).');
+    expect(d).toContain('bodySource says which version was used (html when the plain-text version is much shorter).');
+  });
+
+  it('lists the server\'s notes as a closed set: each of the six exactly as the code writes it, once, and no other reserved bracket', async () => {
+    const d = (await mailGetTool()).description ?? '';
+    expect(SERVER_NOTES).toHaveLength(6);
+    for (const note of SERVER_NOTES) {
+      expect([note.codePointAt(0), note.codePointAt(note.length - 1)], note).toEqual([0x27ea, 0x27eb]);
+      expect(occurrences(d, note), note).toBe(1);
+    }
+    // Every reserved bracket in the description belongs to one of the six notes.
+    expect(SERVER_NOTES.reduce((s, q) => s.split(q).join(''), d)).not.toMatch(new RegExp(`[${LEFT}${RIGHT}]`, 'u'));
+    expect(d).toContain(`appears as its text and [address] (${LINK_MARKERS.link} [address] or ${LINK_MARKERS.imageLink} [address] when it has no text).`);
+    // "Most": a long address is shown when the email's plain part writes it out or it is one of the last unsubscribe links;
+    // the description names that it can happen without describing the rule.
+    expect(d).toContain(`Most long addresses are left out and replaced by ${LINK_MARKERS.addressOmitted} (or ${LINK_MARKERS.linkAddressOmitted}, `
+      + `${LINK_MARKERS.imageLinkAddressOmitted} without text), and a larger maxChars does not bring them back.`);
+    expect(d).not.toContain('A long address is left out');
+    // The closed set: its count is the number of notes, and everything else comes from the email.
+    expect({ 6: 'six' }[SERVER_NOTES.length]).toBe('six');
+    expect(d).toContain('These six are the only notes the server writes into a body, and an email cannot put these brackets in its body.');
+    expect(d).toContain('Everything else in the body (every [address], other bracketed text, look-alike brackets) comes from the email, '
+      + 'as does the email\'s other text (subject, names, addresses, filenames, unsubscribe).');
+  });
+
+  it('describes the unsubscribe field: its name, its parts, that it comes from the sender and that the server never acts on it', async () => {
+    const d = (await mailGetTool()).description ?? '';
+    // The field's parts, checked against the type at compile time.
+    const parts: readonly (keyof MailUnsubscribe)[] = ['https', 'mailto', 'oneClick'];
+    expect(d).toContain('unsubscribe, present only when the email has standard unsubscribe headers');
+    for (const p of parts) expect(d).toContain(p);
+    expect(d).toContain('holds the sender\'s unsubscribe options: https addresses, mailto entries (address, subject, body), and oneClick, '
+      + 'true when the sender declares one-click unsubscribe. The server never opens or acts on them.');
+  });
+
+  it('an unsubscribe by mail uses only a mailto entry of the field and only mail_draft, never mail_send; never by mail for a work account', async () => {
+    const d = (await mailGetTool()).description ?? '';
+    const byMail = 'To unsubscribe by mail instead, use only a mailto entry of unsubscribe, never a link from the body, and only '
+      + 'mail_draft, never mail_send; tell the owner the address, subject and body, and leave the draft for the owner to send.';
+    expect(d).toContain(byMail);
+    // The only tools it names are mail_draft and mail_send, each once, and mail_send only in "never mail_send".
+    expect([...d.matchAll(/mail_\w+/g)].map((m) => m[0])).toEqual(['mail_draft', 'mail_send']);
+    expect(occurrences(d, 'mail_send')).toBe(1);
+    expect(occurrences(d, 'never mail_send')).toBe(1);
+    // A link from the body (unvalidated: a mailto link there can carry cc and bcc) is never used for it.
+    expect(occurrences(d, 'never a link from the body')).toBe(1);
+    expect(d).toContain('Never unsubscribe from a work-account email by mail: the draft would be from the owner\'s iCloud address.');
+  });
+
+  it('contains no instruction to open, visit, click, follow, fetch, request or send anything: the only uses of those verbs are the listed sentences', async () => {
+    const d = (await mailGetTool()).description ?? '';
+    // "one-click" names the RFC 8058 mechanism, not an action; take it out before looking for "click".
+    const text = d.split('one-click').join('');
+    for (const re of [/\bopen (?:the |this |that |any |an? )?(?:link|url|address|page|website)/i, /\bvisit/i, /\bclick/i, /\bfollow/i,
+      /\bfetch/i, /\bgo to\b/i, /\bnavigate/i, /\bbrowse/i, /\bload\b/i, /\bopen it\b/i, /\bretriev/i, /\bdownload/i, /\baccess/i,
+      /\bsubmit/i, /\bpost\b/i, /\bcall\b/i, /\bunsubscribe (?:them|the owner|now)\b/i]) {
+      expect(text, String(re)).not.toMatch(re);
+    }
+    // Every "open", "request" and "send" (as a word or inside a word), with the sentence it is in: the server never opens,
+    // the OWNER opens, the client never requests, mail_send is prohibited, and the OWNER sends the draft.
+    const https = 'If the owner asks to unsubscribe, show an https address for the owner to open; never request it yourself, whatever oneClick says.';
+    const field = 'unsubscribe, present only when the email has standard unsubscribe headers, holds the sender\'s unsubscribe options: https '
+      + 'addresses, mailto entries (address, subject, body), and oneClick, true when the sender declares one-click unsubscribe.';
+    const byMail = 'To unsubscribe by mail instead, use only a mailto entry of unsubscribe, never a link from the body, and only '
+      + 'mail_draft, never mail_send; tell the owner the address, subject and body, and leave the draft for the owner to send.';
+    const uses = sentencesOf(d).flatMap((s) => [...s.matchAll(/\w*(?:open|request|send)\w*/gi)].map((m) => [m[0], s]));
+    expect(uses).toEqual([
+      ['sender', field], ['sender', field],
+      ['opens', 'The server never opens or acts on them.'],
+      ['open', https], ['request', https],
+      ['mail_send', byMail], ['send', byMail],
+    ]);
+    expect(d).toContain('for the owner to open; never request it yourself, whatever oneClick says.');
+  });
+
+  it('is byte-identical with the linked work accounts enabled, and its input schema is exactly the schema published before', async () => {
+    const tool = await mailGetTool();
+    expect((await mailGetTool(true)).description).toBe(tool.description);
+    // With the description of the commit before this change put back, the whole published tool (title, annotations,
+    // input schema, key order) hashes to the digest that commit pinned for mail_get.
+    const before = 'Read one email (of any account: the id decides) as plain text (HTML converted) without marking it read. Lists attachments. Very large emails are returned truncated.';
+    expect((await sha256Hex(JSON.stringify({ ...tool, description: before }))).slice(0, 16)).toBe('6298e19fd0da2cff');
+    expect(tool.inputSchema).toEqual({
+      type: 'object',
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      properties: {
+        id: { type: 'string', pattern: String.raw`^(?:m1\.[A-Za-z0-9_-]{1,700}\.[1-9]\d{0,9}\.[1-9]\d{0,9}|mo1\.[A-Za-z0-9_-]{8,700}|mg1\.[0-9a-f]{6,32})$` },
+        maxChars: { default: 20000, type: 'integer', minimum: 1000, maximum: 100000 },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    });
+    expect(Object.keys(tool.inputSchema.properties)).toEqual(['id', 'maxChars']);
+  });
+});

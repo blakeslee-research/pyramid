@@ -160,3 +160,124 @@ describe('fakeHandles', () => {
     expect(() => fakeHandles(broken)).toThrow(/does not compile/);
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The bearer mode (fakeBearerHandles) and the IMAP world's core adapter (imapCoreWorld)
+import { GMAIL_MAIL_SEED, GRAPH_MAIL_SEED, ICLOUD_MAIL_SEED } from '../../../src/categories/mail/conformance';
+import { gmailMail } from '../../../src/connectors/gmail-mail/manifest';
+import { graphMail } from '../../../src/connectors/graph-mail/manifest';
+import { fakeBearerHandles, type HttpCoreErrorsLike, imapCoreWorld } from '../../kit/fake-handles';
+import { scriptedGmailServer, scriptedGraphServer } from '../../kit/fake-http';
+
+/** A spy with the recorder's members, to see how the bearer mode wires them (the kit's runs use production's). */
+function recorderSpy(): HttpCoreErrorsLike & { readonly wrapped: number; readonly recorded: unknown[]; ended: boolean } {
+  const recorded: unknown[] = [];
+  const spy = {
+    wrapped: 0, recorded, ended: false,
+    wrap<A extends unknown[], R>(f: (...args: A) => Promise<R>): (...args: A) => Promise<R> {
+      spy.wrapped++;
+      return async (...args: A) => {
+        try {
+          return await f(...args);
+        } catch (e) {
+          if (e instanceof BridgeError) recorded.push(e);
+          throw e;
+        }
+      };
+    },
+    record(e: BridgeError): void { recorded.push(e); },
+    coreError(e: unknown): unknown { return recorded.includes(e) ? e : undefined; },
+    end(): void { spy.ended = true; },
+  };
+  return spy;
+}
+
+describe('fakeBearerHandles: real handles and the real checker over a scripted provider', () => {
+  it('sends only checked targets, on the declaration\'s host, with the route\'s limit and the handle\'s timeout; a target no route accepts never reaches the provider', async () => {
+    const server = scriptedGraphServer(GRAPH_MAIL_SEED);
+    const f = fakeBearerHandles(graphMail, { server, recorder: null });
+    const res = await f.handles.http({ route: 'well-known', method: 'GET', path: '/v1.0/me/mailFolders/inbox?$select=id,displayName' });
+    expect(res.status).toBe(200);
+    expect(server.requests()).toEqual([{ route: 'well-known', path: '/v1.0/me/mailFolders/inbox?$select=id,displayName', maxBytes: 2_097_152, timeoutMs: 20_000 }]);
+    const e = await caught(f.handles.http({ route: 'folders', method: 'GET', path: '/v1.0/users/victim/mailFolders' }));
+    expect([e.code, e.detail.reason]).toEqual(['internal', 'route_refused']);
+    expect(server.requests()).toHaveLength(1);
+    expect(f.calls.map((c) => [c.name, c.refused])).toEqual([['well-known', null], ['folders', 'route_refused']]);
+    await f.end();
+  });
+
+  it('the handle strips credential headers before the connector sees them; the world records the names it handed over', async () => {
+    const server = scriptedGmailServer(GMAIL_MAIL_SEED);
+    server.headerAt('*', 'set-cookie', `s=${server.token()}`);
+    server.headerAt('*', 'www-authenticate', `Bearer token="${server.token()}"`);
+    server.headerAt('*', 'x-ms-diagnostics', 'diag');
+    const f = fakeBearerHandles(gmailMail, { server, recorder: null });
+    expect(f.handles.account.id).toBe('gmail');
+    const res = await f.handles.http({ route: 'labels', method: 'GET', path: '/gmail/v1/users/me/labels' });
+    expect(Object.keys(res.headers).sort()).toEqual(['content-type', 'request-id', 'x-ms-diagnostics']);
+    expect(f.world.responseHeadersSeen()).toEqual(Object.keys(res.headers));
+    await f.end();
+  });
+
+  it('with a recorder: the transport goes through its wrap, an error raised below reaches it by identity, the handle\'s own refusals are handed to it, and end() ends it', async () => {
+    const server = scriptedGraphServer(GRAPH_MAIL_SEED);
+    server.redirectAt('folders', 1, 'https://evil.example/');
+    const spy = recorderSpy();
+    const f = fakeBearerHandles(graphMail, { server, recorder: spy });
+    expect(spy.wrapped).toBe(1);
+    const below = await caught(f.handles.http({ route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders?$top=100' }));
+    expect(below).toBe(server.raisedBelow()[0]);
+    expect(f.coreError(below)).toBe(below);
+    const refused = await caught(f.handles.http({ route: 'folders', method: 'GET', path: '/v1.0/me/contacts' }));
+    expect(spy.recorded).toEqual([below, refused]);
+    expect(spy.recorded[1]).toBe(refused);
+    await f.end();
+    expect(spy.ended).toBe(true);
+    expect(f.coreError(new BridgeError('internal'))).toBe(undefined);
+  });
+
+  it('end(): every handle refuses, a use is recorded, nothing more reaches the provider; the clock drives the server and the deadline', async () => {
+    const server = scriptedGraphServer(GRAPH_MAIL_SEED);
+    server.slowAt('well-known', 1, 1_000);
+    const f = fakeBearerHandles(graphMail, { server, recorder: null, deadlineMs: 5_000 });
+    const t0 = f.world.now();
+    await f.handles.http({ route: 'well-known', method: 'GET', path: '/v1.0/me/mailFolders/inbox' });
+    expect(f.world.now() - t0).toBe(1_000);
+    expect(f.world.deadline()).toBe(t0 + 5_000);
+    await f.end();
+    const e = await caught(f.handles.http({ route: 'well-known', method: 'GET', path: '/v1.0/me/mailFolders/drafts' }));
+    expect(e.detail.reason).toBe('session_closed');
+    expect(f.usedAfterEnd).toEqual(['http']);
+    expect(f.lateRequests()).toBe(0);
+    expect(server.requests()).toHaveLength(1);
+  });
+
+  it('the HTTP world\'s core counts: upstream, write and body requests, the inbox, a planted large message', async () => {
+    const server = scriptedGraphServer(GRAPH_MAIL_SEED);
+    const f = fakeBearerHandles(graphMail, { server, recorder: null });
+    expect([f.world.provider(), f.world.inboxCount()]).toEqual(['graph', 7]);
+    const id = f.world.plantLargeMessage();
+    expect(f.world.inboxCount()).toBe(8);
+    await f.handles.http({ route: 'message-raw', method: 'GET', path: `/v1.0/me/messages/${id}/$value` });
+    await f.handles.http({ route: 'message-meta', method: 'GET', path: `/v1.0/me/messages/${id}?$select=id` });
+    expect([f.world.upstreamRequests(), f.world.writeRequests(), f.world.bodyRequests()]).toEqual([2, 0, 1]);
+    await f.end();
+  });
+});
+
+describe('imapCoreWorld: the IMAP world as a core world', () => {
+  it('keeps every IMAP world method and adds the core counts and a planted large message', async () => {
+    const f = fakeHandles(icloudMail, { seed: ICLOUD_MAIL_SEED });
+    const w = imapCoreWorld(f.world);
+    expect(w.commands()).toEqual([]);
+    expect(w.server).toBe(f.world.server);
+    expect(w.inboxCount()).toBe(7);
+    const local = w.plantLargeMessage();
+    expect(w.inboxCount()).toBe(8);
+    expect(w.messages('INBOX')?.at(-1)?.size).toBe(4 * 1024 * 1024 + 1);
+    expect(typeof local).toBe('string');
+    await f.handles.imap!('write', async (s) => { await (s as ImapWriteSession).select('INBOX'); });
+    expect([w.upstreamRequests() > 0, w.writeRequests(), w.bodyRequests()]).toEqual([true, 1, 0]);
+    await f.end();
+  });
+});

@@ -37,9 +37,19 @@
 //    canary string the world planted (or the test password).
 // A case whose `needs` capability the manifest lacks is skipped only when `notApplicable` names it with a reason; a
 // `notApplicable` entry for a case that is not capability-gated, or whose capability is present, fails.
+//
+// WORLDS (amendment A-M17). The target's world comes from the declaration: an `egress.imap` declaration runs in the IMAP
+// world (the scripted IMAP server, fake-handles.ts); a declaration whose HTTP egress is a bearer endpoint runs in the HTTP
+// world (the scripted Graph or Gmail API by its OAuth provider, test/kit/fake-http.ts, under the bearer mode of
+// fake-handles.ts, with production's recorder of errors raised below the connector). A case tagged for another world is
+// not registered at all (no test, no verdict): it is not a capability gap, so it is never "not applicable"; the kit's
+// own tests pin which cases each world registers. In the HTTP world the generic "no handle used after the call ended"
+// check reads: nothing reached the provider after the call ended; a handle use after the end (refused by the handles)
+// fails the case unless a connector method of the case failed (the declared dangling continuations of a failed fan-out,
+// which the ended handles refuse and never send).
 import { describe, it } from 'vitest';
-import type { MailWorldSeed } from '../../src/categories/mail/conformance';
-import { checkedMailConnector, type CheckedMailConnector } from '../../src/gateway/call-context';
+import { MAIL_HTTP_FIXTURES, type MailWorldSeed, type MailWorldSeedCore } from '../../src/categories/mail/conformance';
+import { checkedMailConnector, type CheckedMailConnector, httpCoreErrors, linkedCoreDetailRules } from '../../src/gateway/call-context';
 import type {
   AnyConnectorManifest, ConformanceCase, ConformanceHandleOptions, ConformanceSuite, ConformanceTarget, ConnectorHandles,
   DtoSchema, Json, MailCapability, RecordedCall,
@@ -47,16 +57,22 @@ import type {
 import { CATEGORIES } from '../../src/gateway/registry';
 import { BridgeError } from '../../src/core/errors';
 import { TEST_PASSWORD } from '../fakes/test-deps';
-import { fakeHandles, type FakeHandles, type MailCallWorld } from './fake-handles';
+import {
+  fakeBearerHandles, fakeHandles, type FakeBearerHandles, type FakeHandles, HttpCallWorld, type HttpCoreErrorsLike, imapCoreWorld, type MailCallWorld,
+} from './fake-handles';
+import { type HttpProviderKind, ScriptedHttpServer, scriptedGmailServer, scriptedGraphServer } from './fake-http';
 import { ScriptedImapServer } from './scripted-imap-server';
 import { createWriteGate } from '../../src/gateway/session-scope';
 import { CONFORMANCE_SUITES, type SuiteCategory } from './suites';
 
-/** What a connector author supplies besides the manifest (C§15 WireScript). IMAP needs nothing: the scripted IMAP
- *  server speaks IMAP over the suite's world. The HTTP worlds (FakeHttp) arrive with the linked-mail connectors. */
+/** What a connector author supplies besides the manifest (C§15 WireScript). Neither world needs anything: the scripted
+ *  IMAP server speaks IMAP over the suite's world, the scripted HTTP providers serve the HTTP fixtures. */
 export interface WireScript {
   /** Another IMAP world over the suite's fixtures (default: scriptedImapServer(fixtures)). */
   readonly imap?: (fixtures: MailWorldSeed) => ScriptedImapServer;
+  /** Another HTTP world for the declaration's provider (default: scriptedGraphServer / scriptedGmailServer over
+   *  MAIL_HTTP_FIXTURES[provider]). */
+  readonly http?: (provider: HttpProviderKind, fixtures: MailWorldSeedCore) => ScriptedHttpServer;
 }
 
 export interface ConformanceOptions {
@@ -67,6 +83,38 @@ export interface ConformanceOptions {
   readonly notApplicable?: Readonly<Record<string, string>>;
   /** Another suite than the one the kit's table joins to the manifest's category (the kit's own tests use this). */
   readonly suite?: ConformanceSuite<unknown>;
+  /** HTTP world: a fresh recorder of errors raised below the connector, per handles (default: production's,
+   *  KIT_HTTP_RECORDER); null builds the handles without one (the kit's own tests use it). */
+  readonly httpRecorder?: (() => HttpCoreErrorsLike) | null;
+}
+
+/** The world a declaration's handles serve: 'imap' for an `egress.imap` declaration, 'http' for one whose HTTP egress is
+ *  a bearer endpoint; anything else has no conformance world (yet). */
+export function worldOf(m: AnyConnectorManifest): 'imap' | 'http' {
+  const egress = m.decl.egress;
+  if (egress.imap !== undefined) return 'imap';
+  if ((egress.http ?? []).some((ep) => ep.auth === 'bearer')) return 'http';
+  throw new Error(`conformance: ${m.decl.id} has neither an IMAP nor a bearer HTTP egress: no conformance world serves it`);
+}
+
+/** The scripted provider of a bearer declaration: Graph for Microsoft, Gmail for Google. */
+function httpProviderOf(m: AnyConnectorManifest): HttpProviderKind {
+  const auth = m.decl.auth as { readonly kind?: unknown; readonly provider?: unknown };
+  if (auth.kind === 'oauth2' && auth.provider === 'microsoft') return 'graph';
+  if (auth.kind === 'oauth2' && auth.provider === 'google') return 'gmail';
+  throw new Error(`conformance: ${m.decl.id} is a bearer declaration of no provider the HTTP world scripts`);
+}
+
+/**
+ * The recorder the HTTP world wraps the transport with by default: production's (src/gateway/call-context.ts
+ * httpCoreErrors), the very factory runLinkedMailCall uses. Its checked connectors take production's detail rules for
+ * errors the recorder vouched for (linkedCoreDetailRules, as runLinkedMailCall passes them).
+ */
+export const KIT_HTTP_RECORDER: (() => HttpCoreErrorsLike) | null = httpCoreErrors;
+
+/** Whether `c` is registered for a target of world `world` (its own world, or none). */
+export function inWorld(c: ConformanceCase, world: 'imap' | 'http'): boolean {
+  return c.world === undefined || c.world === world;
 }
 
 /** The checked-connector factory of each category: the one its call context uses (calendar and contacts join with their
@@ -91,9 +139,14 @@ function methodsOf(m: AnyConnectorManifest): Readonly<Record<string, { readonly 
   return CATEGORIES[categoryOf(m)].connectorMethods as unknown as Readonly<Record<string, { readonly output: DtoSchema }>>;
 }
 
+/** One handles instance of a case: the IMAP mode's or the bearer mode's. */
+type KitInstance = FakeHandles | FakeBearerHandles;
+/** The world of a case's handles. */
+export type KitWorld = MailCallWorld | HttpCallWorld;
+
 /** What one case run collected. */
 interface CaseRun {
-  readonly instances: FakeHandles[];
+  readonly instances: KitInstance[];
   readonly checked: CheckedMailConnector[];
   readonly schemaFailures: string[];
   readonly thrown: unknown[];
@@ -115,14 +168,17 @@ function methodDescriptor(o: object, name: string): PropertyDescriptor | undefin
 }
 
 /** The ConformanceTarget the cases receive (the contract's type, with the kit's mail world). */
-export class KitTarget implements ConformanceTarget<unknown, MailCallWorld> {
+export class KitTarget implements ConformanceTarget<unknown, KitWorld> {
   readonly settings: Json;
+  /** The world the declaration's handles serve (worldOf). */
+  readonly world: 'imap' | 'http';
   private run: CaseRun | null = null;
   /** The handles object handed to the case → the kit's instance behind it. */
-  private readonly owners = new WeakMap<object, FakeHandles>();
+  private readonly owners = new WeakMap<object, KitInstance>();
 
   constructor(readonly manifest: AnyConnectorManifest, private readonly o: ConformanceOptions = {}) {
     this.settings = o.settings ?? {};
+    this.world = worldOf(manifest);
   }
 
   /** Starts collecting for one case. */
@@ -140,8 +196,25 @@ export class KitTarget implements ConformanceTarget<unknown, MailCallWorld> {
     return this.run;
   }
 
-  handles(o: ConformanceHandleOptions = {}): ConnectorHandles<unknown> & { readonly calls: readonly RecordedCall[]; readonly world: MailCallWorld } {
+  handles(o: ConformanceHandleOptions = {}): ConnectorHandles<unknown> & { readonly calls: readonly RecordedCall[]; readonly world: KitWorld } {
     const run = this.current();
+    if (this.world === 'http') {
+      const provider = httpProviderOf(this.manifest);
+      const fixtures = MAIL_HTTP_FIXTURES[provider];
+      const server = this.o.wire?.http?.(provider, fixtures) ?? (provider === 'graph' ? scriptedGraphServer(fixtures) : scriptedGmailServer(fixtures));
+      const factory = this.o.httpRecorder === undefined ? KIT_HTTP_RECORDER : this.o.httpRecorder;
+      const b = fakeBearerHandles(this.manifest, {
+        server, recorder: factory === null ? null : factory(),
+        ...(o.mode !== undefined ? { mode: o.mode } : {}),
+        ...(o.now !== undefined ? { now: o.now } : {}),
+        ...(o.deadlineMs !== undefined ? { deadlineMs: o.deadlineMs } : {}),
+        consoleLines: run.console,
+      });
+      run.instances.push(b);
+      const hb = Object.freeze({ ...b.handles, calls: b.calls, world: b.world });
+      this.owners.set(hb, b);
+      return hb;
+    }
     const seed = suiteFor(this.manifest, this.o).fixtures as unknown as MailWorldSeed;
     const server = this.o.wire?.imap?.(seed) ?? new ScriptedImapServer(seed);
     const f = fakeHandles(this.manifest, {
@@ -154,7 +227,7 @@ export class KitTarget implements ConformanceTarget<unknown, MailCallWorld> {
       writes: createWriteGate(),
     });
     run.instances.push(f);
-    const h = Object.freeze({ ...f.handles, calls: f.calls, world: f.world });
+    const h = Object.freeze({ ...f.handles, calls: f.calls, world: imapCoreWorld(f.world) });
     this.owners.set(h, f);
     return h;
   }
@@ -182,6 +255,9 @@ export class KitTarget implements ConformanceTarget<unknown, MailCallWorld> {
       tool: KIT_TOOL,
       coreError: f.coreError,
       writes: f.writes,
+      // The HTTP world: production's detail rules for an error the recorder vouched for (runLinkedMailCall's); the IMAP
+      // world passes nothing, as runMailCall does.
+      ...('lateRequests' in f ? { coreDetailRules: linkedCoreDetailRules } : {}),
     });
     run.checked.push(checked);
     return checked.conn;
@@ -195,7 +271,7 @@ export class KitTarget implements ConformanceTarget<unknown, MailCallWorld> {
    * is copied as it is (never run here), so the checked connector refuses it as it would refuse the connector's own.
    * Anything that is not an object or function is passed on as it is.
    */
-  private observed(c: unknown, run: CaseRun, f: FakeHandles): unknown {
+  private observed(c: unknown, run: CaseRun, f: KitInstance): unknown {
     if ((typeof c !== 'object' && typeof c !== 'function') || c === null) return c;
     const methods = methodsOf(this.manifest);
     const out: Record<string, unknown> = {};
@@ -271,7 +347,12 @@ export async function runConformanceCase(t: KitTarget, c: ConformanceCase): Prom
   }
   const problems: string[] = [];
   for (const f of run.instances) {
-    if (f.usedAfterEnd.length > 0) problems.push(`a handle was used after the call ended: ${f.usedAfterEnd.join(', ')}`);
+    if ('lateRequests' in f) {
+      // The HTTP world (see the header): nothing may reach the provider after the end; a refused late use only after a
+      // connector method of the case failed.
+      if (f.lateRequests() > 0) problems.push(`a request reached the provider after the call ended (${f.lateRequests()})`);
+      if (f.usedAfterEnd.length > 0 && run.thrown.length === 0) problems.push(`a handle was used after the call ended: ${f.usedAfterEnd.join(', ')}`);
+    } else if (f.usedAfterEnd.length > 0) problems.push(`a handle was used after the call ended: ${f.usedAfterEnd.join(', ')}`);
     const canaries = [...f.world.canaries(), TEST_PASSWORD];
     for (const line of [...f.logs, ...run.console]) {
       for (const k of canaries) if (line.includes(k)) problems.push(`a log or console line carries the canary ${k === TEST_PASSWORD ? '<password>' : k}`);
@@ -309,7 +390,9 @@ export function kitCases(t: KitTarget): ConformanceCase[] {
         t.connector(h);
         await new Promise((r) => setTimeout(r, 0));
         if (h.calls.length > 0) throw new Error(`create() made requests: ${JSON.stringify(h.calls)}`);
-        if (h.world.commands().length > 0 || h.world.server.connections > 0) throw new Error('create() opened an IMAP connection');
+        if (h.world instanceof HttpCallWorld) {
+          if (h.world.requests().length > 0) throw new Error('create() sent a request to the provider');
+        } else if (h.world.commands().length > 0 || h.world.server.connections > 0) throw new Error('create() opened an IMAP connection');
       },
     },
   ];
@@ -334,11 +417,16 @@ export function caseDisposition(m: AnyConnectorManifest, c: ConformanceCase, not
   return { kind: 'run' };
 }
 
+/** The cases registered for `t`: the kit's own, then the suite's cases of t's world (or of every world), in order. */
+export function registeredCases(t: KitTarget, o: ConformanceOptions = {}): ConformanceCase[] {
+  return [...kitCases(t), ...suiteFor(t.manifest, o).cases(t).filter((c) => inWorld(c, t.world))];
+}
+
 /** Every case of `m`'s suite (and the kit's), run in order; the verdicts (the kit's own tests and reports use this). */
 export async function conformanceVerdicts(m: AnyConnectorManifest, o: ConformanceOptions = {}): Promise<CaseVerdict[]> {
   const t = conformanceTarget(m, o);
   const out: CaseVerdict[] = [];
-  for (const c of [...kitCases(t), ...suiteFor(m, o).cases(t)]) {
+  for (const c of registeredCases(t, o)) {
     const d = caseDisposition(m, c, o.notApplicable);
     if (d.kind === 'skip') {
       out.push({ name: c.name, status: 'skip', reason: d.reason });
@@ -361,7 +449,7 @@ export async function conformanceVerdicts(m: AnyConnectorManifest, o: Conformanc
 /** Registers the conformance suite of `m`'s category as vitest tests: one per case (C§15 runConformance). */
 export function runConformance(m: AnyConnectorManifest, o: ConformanceOptions = {}): void {
   const t = conformanceTarget(m, o);
-  const cases = [...kitCases(t), ...suiteFor(m, o).cases(t)];
+  const cases = registeredCases(t, o);
   describe(`conformance: ${m.decl.id} (${m.decl.category})`, () => {
     for (const c of cases) {
       const d = caseDisposition(m, c, o.notApplicable);

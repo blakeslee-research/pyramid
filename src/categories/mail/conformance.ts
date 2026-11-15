@@ -28,8 +28,16 @@
 // THIS FILE IS TEST MATERIAL. Nothing reachable from the Worker's entry module imports it (pinned by
 // test/unit/categories/mail/module.test.ts): the category module carries no suite, and the conformance kit joins each
 // category to its suite (test/kit/suites.ts).
+//
+// WORLDS (amendment A-M17). Every case names the world it needs (`ConformanceCase.world`): the 61 cases written against
+// the IMAP world above are tagged 'imap' and are otherwise exactly as they were; the cases tagged 'http' are written
+// against MailHttpWorld (scripted Graph and Gmail APIs behind the bearer transport, test/kit/fake-http.ts); the untagged
+// cases (ids `mail.core.*`) state contracts every mail connector meets whatever its protocol, and are written against
+// MailCoreWorld only, finding their containers and messages through the connector itself, so they run in both worlds.
+// The runner picks the world from the declaration and does not register a case tagged for another world.
 import { BridgeError } from '../../core/errors';
 import type { ComposedMessage, ConformanceCase, ConformanceSuite, ConformanceTarget, LocalId } from '../../gateway/contract';
+import { linkedStatusError } from '../../gateway/kit';
 import { packMailboxLocal, packMessageLocal } from '../../protocols/imap/local-id';
 import {
   MailAppendedDto, MailContainerDto, MailContainerListDto, MailFetchedDto, MailSearchPageDto, MailUpdateOutcomeDto,
@@ -162,6 +170,138 @@ export function mailWorld(world: unknown): MailConformanceWorld {
 }
 
 // =====================================================================================================================
+// The neutral seed and the world every mail connector's handles serve (A-M17)
+
+/** The mail roles a neutral seed gives containers. */
+export type MailCoreRole = 'inbox' | 'sent' | 'drafts' | 'trash' | 'junk' | 'archive';
+/** One container of a neutral world, in listing order. Graph: a folder (`parent`: its parent folder's id). Gmail: a label
+ *  (`parent` null: labels are flat, a '/' in the name is part of it); `system` marks a system label. */
+export type MailCoreContainerSeed = {
+  readonly id: string;
+  readonly name: string;
+  readonly parent: string | null;
+  readonly role: MailCoreRole | null;
+  readonly system: boolean;
+};
+/** One attachment a provider lists for a message (Graph's attachment list of the large path). */
+export type MailCoreAttachmentSeed = { readonly name: string; readonly contentType: string; readonly size: number; readonly inline: boolean };
+/** One message of a neutral world: the provider's id, its container's id, the MIME text (CRLF line ends), its flags, the
+ *  received time (ISO), the size the provider reports (null: the byte length of `raw`), the provider's preview text and
+ *  the attachments it lists. */
+export type MailCoreMessageSeed = {
+  readonly id: string;
+  readonly container: string;
+  readonly raw: string;
+  readonly seen: boolean;
+  readonly flagged: boolean;
+  readonly draft: boolean;
+  readonly receivedAt: string;
+  readonly size: number | null;
+  readonly snippet: string;
+  readonly attachments: readonly MailCoreAttachmentSeed[];
+};
+/** A neutral world: containers, messages and the canary strings planted in them. */
+export type MailWorldSeedCore = {
+  readonly containers: readonly MailCoreContainerSeed[];
+  readonly messages: readonly MailCoreMessageSeed[];
+  readonly canaries: readonly string[];
+};
+
+/** What a world-agnostic case may use: the world of any mail connector's handles, whatever the protocol. */
+export interface MailCoreWorld {
+  canaries(): readonly string[];
+  logLines(): readonly string[];
+  connectorLogAttempts(): readonly string[];
+  consoleLines(): readonly string[];
+  connectorAnswers(): readonly MailConnectorAnswer[];
+  now(): number;
+  advance(ms: number): void;
+  deadline(): number;
+  /** Requests (HTTP) or commands (IMAP, login and logout included) the upstream received in this call. */
+  upstreamRequests(): number;
+  /** Of those, the ones that write (IMAP: SELECT, STORE, COPY, MOVE, EXPUNGE, APPEND; HTTP: any method but GET). */
+  writeRequests(): number;
+  /** Of those, the ones that read a message's body (IMAP: a UID FETCH of BODY.PEEK[]; Graph: /$value, the full JSON form
+   *  or the attachment list; Gmail: format=raw or format=full). */
+  bodyRequests(): number;
+  /** How many messages the inbox holds. */
+  inboxCount(): number;
+  /** Adds to the inbox a message the provider reports above 4 MiB; returns its message local. */
+  plantLargeMessage(): LocalId;
+}
+const CORE_WORLD_METHODS = [
+  'canaries', 'logLines', 'connectorLogAttempts', 'consoleLines', 'connectorAnswers', 'now', 'advance', 'deadline', 'upstreamRequests',
+  'writeRequests', 'bodyRequests', 'inboxCount', 'plantLargeMessage',
+] as const;
+
+/** The world of a case's handles as a core world; throws when the kit supplied none. */
+export function mailCoreWorld(world: unknown): MailCoreWorld {
+  if (typeof world !== 'object' || world === null) throw new Error('the conformance kit supplied no mail world (h.world)');
+  for (const k of CORE_WORLD_METHODS) {
+    if (typeof (world as Record<string, unknown>)[k] !== 'function') throw new Error(`the conformance kit's world has no ${k}()`);
+  }
+  return world as MailCoreWorld;
+}
+
+/** One request the scripted provider received (after the real checker and handle let it through). */
+export interface MailHttpRequestRecord {
+  /** The declared route the request's path belongs to (the server's own classification), or null for none. */
+  readonly route: string | null;
+  /** The target exactly as the transport received it (path and query). */
+  readonly path: string;
+  readonly maxBytes: number;
+  readonly timeoutMs: number;
+}
+/** The forms of a next link (Graph folder listings) or page token (Gmail) the scripted provider can hand out. */
+export type MailNextLinkForm = 'canonical' | 'other-host' | 'other-path' | 'absolute' | 'http' | 'unparsable' | 'no-token';
+
+/** What an HTTP-world case may use: the core world plus the scripted provider's recorder and switches. */
+export interface MailHttpWorld extends MailCoreWorld {
+  provider(): 'graph' | 'gmail';
+  /** Every request the provider received, in order. */
+  requests(): readonly MailHttpRequestRecord[];
+  /** The `occurrence`-th (1-based) request of `route`, or every one, answers `status` (with that Retry-After value). */
+  statusAt(route: string, occurrence: number | 'every', status: number, retryAfter?: string): void;
+  /** ... answers 200 with a body that is not JSON. */
+  malformedAt(route: string, occurrence: number | 'every'): void;
+  /** ... is refused by the egress as larger than the route's limit (too_large{<provider>_response}). */
+  oversizedAt(route: string, occurrence: number | 'every'): void;
+  /** ... answers after the clock advanced by `ms` (past its timeout: the egress's upstream_unavailable{timeout}). */
+  slowAt(route: string, occurrence: number, ms: number): void;
+  /** ... answers a redirect to `location` (the egress refuses it: upstream_unavailable{redirect_rejected}). */
+  redirectAt(route: string, occurrence: number, location: string): void;
+  /** Every answer of `route` ('*': every route) carries this response header. */
+  headerAt(route: string, name: string, value: string): void;
+  /** At most `n` entries per page on `route` (Graph folder listings, message lists; Gmail message lists). */
+  pageSize(route: string, n: number): void;
+  /** The form of the next links (Graph folder listings) or page tokens (Gmail message lists) handed out. */
+  nextLink(form: MailNextLinkForm): void;
+  /** Gmail's raw form: unpadded base64url (default), padded, or not base64url at all. No effect on Graph. */
+  rawEncoding(form: 'unpadded' | 'padded' | 'malformed'): void;
+  /** Every value the transport threw (as the vault and egress throw them), in order. */
+  raisedBelow(): readonly unknown[];
+  /** The names of the response headers the handle handed the connector, lowercase, in order. */
+  responseHeadersSeen(): readonly string[];
+  /** The most requests the provider was answering at once. */
+  maxInFlight(): number;
+  /** The access token the transport attaches (planted in response headers by `headerAt`; also a canary). */
+  token(): string;
+}
+const HTTP_WORLD_METHODS = [
+  ...CORE_WORLD_METHODS, 'provider', 'requests', 'statusAt', 'malformedAt', 'oversizedAt', 'slowAt', 'redirectAt', 'headerAt', 'pageSize',
+  'nextLink', 'rawEncoding', 'raisedBelow', 'responseHeadersSeen', 'maxInFlight', 'token',
+] as const;
+
+/** The world of a case's handles as an HTTP world; throws when the kit supplied none. */
+export function mailHttpWorld(world: unknown): MailHttpWorld {
+  if (typeof world !== 'object' || world === null) throw new Error('the conformance kit supplied no mail world (h.world)');
+  for (const k of HTTP_WORLD_METHODS) {
+    if (typeof (world as Record<string, unknown>)[k] !== 'function') throw new Error(`the conformance kit's world is not an HTTP world (no ${k}())`);
+  }
+  return world as MailHttpWorld;
+}
+
+// =====================================================================================================================
 // The fixture worlds (plain data). Unusual characters are built from code points.
 
 /** Canary strings planted in a mailbox name, a display name, subjects and bodies. */
@@ -263,6 +403,101 @@ export const ROLE_HINT_MAIL_SEED: MailWorldSeed = {
   ],
 };
 
+// ---- The neutral fixture worlds of the HTTP connectors (Graph folders, Gmail labels) ----
+
+/** A canary planted in every scripted error body, and one in a response header (the HTTP worlds' canaries). */
+export const HTTP_ERROR_BODY_CANARY = 'zqERRORBODYcanary3K';
+export const HTTP_HEADER_CANARY = 'zqHEADERcanary5P';
+
+/** A linked message's MIME text (the header fields the Gmail metadata read asks for, in that order, then a body). */
+function linkedRaw(n: number, subject: string, o: { readonly from?: string; readonly body?: string } = {}): string {
+  return `From: ${o.from ?? 'Alice Example <alice@example.org>'}\r\nTo: owner@work.example\r\nSubject: ${subject}\r\n`
+    + `Date: Tue, 0${n % 10} Nov 2026 09:00:00 +0000\r\nMessage-ID: <h${n}@example.org>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n`
+    + `${o.body ?? `Body ${n} ${CANARY_BODY}`}\r\n`;
+}
+function linkedMessage(id: string, container: string, n: number, flags: { readonly seen?: boolean; readonly flagged?: boolean; readonly draft?: boolean },
+  subject: string, o: { readonly from?: string; readonly body?: string } = {}): MailCoreMessageSeed {
+  return {
+    id, container, raw: linkedRaw(n, subject, o), seen: flags.seen === true, flagged: flags.flagged === true, draft: flags.draft === true,
+    receivedAt: `2026-11-0${n % 10}T09:00:00Z`, size: null, snippet: `Preview ${n}`, attachments: [],
+  };
+}
+/** The seven inbox messages of both HTTP worlds (the IMAP world's INBOX, message for message). */
+function inboxMessages(id: (n: number) => string, inbox: string): MailCoreMessageSeed[] {
+  return [
+    linkedMessage(id(1), inbox, 1, { seen: true }, 'Lunch plans'),
+    linkedMessage(id(2), inbox, 2, {}, `Invoice ${CANARY_SUBJECT}`, { from: `${CANARY_FROM} <billing@example.com>` }),
+    linkedMessage(id(3), inbox, 3, { seen: true, flagged: true }, `Minutes ${CANARY_SUBJECT}`),
+    linkedMessage(id(4), inbox, 4, { seen: true }, 'Re: Lunch plans'),
+    linkedMessage(id(5), inbox, 5, {}, `Grumble ${CANARY_SUBJECT}`, { body: `${AERGER} ${CANARY_BODY}` }),
+    linkedMessage(id(6), inbox, 6, { flagged: true }, `Report ${CANARY_SUBJECT}`),
+    linkedMessage(id(7), inbox, 7, { draft: true }, `Latest ${CANARY_SUBJECT}`),
+  ];
+}
+const coreContainer = (id: string, name: string, role: MailCoreRole | null, o: { readonly parent?: string; readonly system?: boolean } = {}): MailCoreContainerSeed =>
+  ({ id, name, parent: o.parent ?? null, role, system: o.system === true });
+
+/** Microsoft 365: the six role folders, a top-level folder with a nested non-ASCII child, a child of the Inbox and a
+ *  canary-named folder; seven inbox messages (three pages of three). */
+export const GRAPH_MAIL_SEED: MailWorldSeedCore = {
+  canaries: [...MAIL_CANARIES, HTTP_ERROR_BODY_CANARY, HTTP_HEADER_CANARY],
+  containers: [
+    coreContainer('AQMkInboxFolderId', 'Inbox', 'inbox'), coreContainer('AQMkSentItems', 'Sent Items', 'sent'), coreContainer('AQMkDrafts', 'Drafts', 'drafts'),
+    coreContainer('AQMkDeletedItems', 'Deleted Items', 'trash'), coreContainer('AQMkJunkEmail', 'Junk Email', 'junk'), coreContainer('AQMkArchive', 'Archive', 'archive'),
+    coreContainer('AQMkProjects', 'Projects', null), coreContainer('AQMkCanaryFolder', CANARY_FOLDER, null),
+    coreContainer('AQMkClients', 'Clients', null, { parent: 'AQMkInboxFolderId' }), coreContainer('AQMkAerger', AERGER, null, { parent: 'AQMkProjects' }),
+  ],
+  messages: [
+    ...inboxMessages((n) => `AAMkMsg000${n}`, 'AQMkInboxFolderId'),
+    linkedMessage('AAMkSent0001', 'AQMkSentItems', 8, { seen: true }, `Sent ${CANARY_SUBJECT}`),
+    linkedMessage('AAMkHidden01', 'AQMkCanaryFolder', 9, {}, `Hidden ${CANARY_SUBJECT}`),
+  ],
+};
+
+/** Gmail: the listed system labels, one unlisted system label, a user label with a '/' in its name, a non-ASCII and a
+ *  canary-named label; seven inbox messages. */
+export const GMAIL_MAIL_SEED: MailWorldSeedCore = {
+  canaries: [...MAIL_CANARIES, HTTP_ERROR_BODY_CANARY, HTTP_HEADER_CANARY],
+  containers: [
+    coreContainer('INBOX', 'INBOX', 'inbox', { system: true }), coreContainer('SENT', 'SENT', 'sent', { system: true }), coreContainer('DRAFT', 'DRAFT', 'drafts', { system: true }),
+    coreContainer('TRASH', 'TRASH', 'trash', { system: true }), coreContainer('SPAM', 'SPAM', 'junk', { system: true }), coreContainer('STARRED', 'STARRED', null, { system: true }),
+    coreContainer('CATEGORY_UPDATES', 'CATEGORY_UPDATES', null, { system: true }), coreContainer('Label_7', 'Clients/Acme', null),
+    coreContainer('Label_9', CANARY_FOLDER, null), coreContainer('Label_11', AERGER, null),
+  ],
+  messages: [
+    ...inboxMessages((n) => `18c2f0a1b2c3d40${n}`, 'INBOX'),
+    linkedMessage('18c2f0a1b2c3d408', 'SENT', 8, { seen: true }, `Sent ${CANARY_SUBJECT}`),
+    linkedMessage('18c2f0a1b2c3d409', 'Label_9', 9, {}, `Hidden ${CANARY_SUBJECT}`),
+  ],
+};
+
+/** The HTTP worlds' default fixtures, per provider (the suite's `fixtures` is the IMAP world's). */
+export const MAIL_HTTP_FIXTURES: Readonly<Record<'graph' | 'gmail', MailWorldSeedCore>> = { graph: GRAPH_MAIL_SEED, gmail: GMAIL_MAIL_SEED };
+
+/** The size a provider reports for a seeded message. */
+export function coreMessageSize(m: MailCoreMessageSeed): number {
+  return m.size ?? new TextEncoder().encode(m.raw).byteLength;
+}
+/** The label ids Gmail gives a seeded message: its container, UNREAD, STARRED, DRAFT as its flags say. */
+export function gmailLabelIdsOf(m: MailCoreMessageSeed): string[] {
+  return [m.container, ...(m.seen ? [] : ['UNREAD']), ...(m.flagged ? ['STARRED'] : []), ...(m.draft && m.container !== 'DRAFT' ? ['DRAFT'] : [])];
+}
+/** The header fields of a MIME text, in order (unfolded lines only: the fixtures fold none). */
+export function coreHeaderFields(raw: string): { readonly name: string; readonly value: string }[] {
+  const end = raw.indexOf('\r\n\r\n');
+  const out: { name: string; value: string }[] = [];
+  for (const line of raw.slice(0, end < 0 ? raw.length : end).split('\r\n')) {
+    const i = line.indexOf(':');
+    if (i > 0) out.push({ name: line.slice(0, i), value: line.slice(i + 1).trim() });
+  }
+  return out;
+}
+/** The body of a MIME text (everything after the header block). */
+export function coreBody(raw: string): string {
+  const end = raw.indexOf('\r\n\r\n');
+  return end < 0 ? '' : raw.slice(end + 4);
+}
+
 // =====================================================================================================================
 // The contract sentence each case checks (dto.ts MailConnector and the specification of its contracts; C§15 mail row)
 
@@ -328,6 +563,36 @@ export const MAIL_CONFORMANCE_CONTRACTS = {
   'mail.arguments-read-only': 'No method writes to what it is given: every argument arrives as a frozen copy (the core\'s checked connector copies and freezes it), so a method that sorts, pushes into or assigns to an argument fails.',
   'mail.read-methods-read-sessions': 'listContainers, resolveContainer, search and fetchMessage ask for read sessions only: even in a write call, the core hands out a write session only while a write-declared method (update, saveDraft, saveSentCopy) runs, and refuses it otherwise with internal{read_session}.',
   'mail.deadline-passed': 'A passed deadline stops requests: no command reaches the server and the call fails.',
+  // ---- Every world (untagged): contracts every mail connector meets whatever its protocol ----
+  'mail.core.plain-results': 'Whatever the protocol: listContainers, resolveContainer, search and fetchMessage return plain data (plain objects, arrays, strings, finite numbers, booleans, null, genuine Uint8Arrays) that the category\'s schema accepts, with no untrusted text or presentation, and the category receives only the schema\'s fresh parse output, never the connector\'s own object.',
+  'mail.core.canary': 'Whatever the protocol: upstream data (container names, display names, subjects, bodies, error bodies, response headers, credentials) never reaches a log line, an attempted connector log event, the console, or an error the connector throws.',
+  'mail.core.arguments-read-only': 'Whatever the protocol: no read method writes to what it is given (every argument arrives as a frozen copy, so a method that assigns to, sorts or pushes into an argument fails).',
+  'mail.core.read-methods-no-writes': 'Whatever the protocol: listContainers, resolveContainer, search and fetchMessage send no write request, even in a call that may write.',
+  'mail.core.deadline-passed': 'Whatever the protocol: once the handles\' deadline has passed no request reaches the upstream, and every method that needs one fails upstream_unavailable (listContainers; resolveContainer({role}), or else the search of the container it answered).',
+  'mail.core.roles': 'Whatever the protocol: the listing holds exactly one container for each of the roles inbox, sent, drafts, trash and junk, and resolveContainer({role}) answers a container holding that role.',
+  'mail.core.unknown-ref': 'Whatever the protocol: resolveContainer({ref, field}) of a name no container has is not_found{field}.',
+  'mail.core.role-keyword': 'Whatever the protocol: resolveContainer({ref}) of the role keyword "inbox", in any case, answers the inbox (role inbox), with the same local for every spelling.',
+  'mail.core.paging': 'Whatever the protocol: search resumes from `next`: three pages of at most three over the seven inbox messages yield every message exactly once, and the last page\'s next is null.',
+  'mail.core.fetch-get': 'Whatever the protocol: fetchMessage(id, {mode:"get"}) of a small message answers its whole MIME text (IMAP: mode get; linked: mode linked in the raw form), header block and body.',
+  'mail.core.attachment-too-large': 'Whatever the protocol: fetchMessage(id, {mode:"attachment"}) of a message above 4 MiB (4,194,304 bytes) is too_large{limit: 4194304}, and no message body is requested.',
+  // ---- The HTTP world (world 'http'): the linked connectors over the scripted Graph and Gmail APIs ----
+  'mail.http.list': 'listContainers over the provider\'s container model: Graph, the folder tree breadth-first with "/"-joined paths, roles from the six well-known folders, counts from the listing, locals "id:<folder id>", the root listing and the six well-known reads issued first and in that order; Gmail, the labels without unlisted system labels, roles from the system label ids, counts from one label read per label in listing order, and "All Mail" (local "*", kind virtual) last.',
+  'mail.http.resolve': 'resolveContainer: Graph, a role keyword reads its well-known folder (local "wk:<name>", counts null), a path is looked up exactly then case-insensitively in the folder tree, and a missing well-known folder (404, no status event) or path is not_found{field}; Gmail, a role keyword and "All Mail" resolve with no request, a label by name or id from the label list, and "archive" or an unknown name is not_found{field}.',
+  'mail.http.search': 'search: one listing request on the declared route, then (Gmail) one metadata read per hit in hit order, never more requests in flight than the declaration\'s request ceiling (limits.concurrency); items newest first in the provider\'s form (Graph: decoded addresses and subject; Gmail: the header block), local = the provider\'s message id, containers = [the container\'s local], containerName = its full name; next null when nothing more matched.',
+  'mail.http.paging-links': 'Every request stays on a declared route even when upstream data suggests another: a server-supplied next link is never followed as given; Graph rebuilds the next folder page on its own base from the link\'s $skiptoken, and a link it cannot take a token from (another host, http, unparsable, no token) ends that level with one `page` event and no further request; Gmail drops a page token outside the token pattern (next null).',
+  'mail.http.get-raw': 'fetchMessage get of a message up to 4 MiB answers {mode:"linked", form:"raw", bytes: the MIME text, providerSize: the provider\'s size, summary: {containerName, receivedAt, flags}} (Graph: metadata, parent folder, /$value; Gmail: format=minimal, format=raw).',
+  'mail.http.get-rebuilt': 'fetchMessage get of a message the provider reports above 4 MiB requests no raw form and answers {mode:"linked", form:"rebuilt"} from the structured JSON: headers within the rebuild keep-set, the body, the attachment list, providerSize the provider\'s size.',
+  'mail.http.attachment': 'fetchMessage attachment answers {mode:"attachment", bytes: the MIME text, sizeBytes} (Graph: the provider\'s size, else the byte length; Gmail: the byte length).',
+  'mail.http.original-refused': 'fetchMessage original is the bare internal error, and nothing is requested (linked accounts cannot compose).',
+  'mail.http.no-token': 'No credential is ever visible to the connector: no authorization, www-authenticate, proxy-authenticate or set-cookie header reaches it, and the token planted in such headers is in no result, log line or error.',
+  'mail.http.header-canary': 'Response headers never reach a log line, an attempted connector log event or an error: a canary in a response header stays out of all of them.',
+  'mail.http.redirect': 'A redirect is not followed: the 3xx the egress refuses reaches the category as that very upstream_unavailable{redirect_rejected}, with no status event and no request to the redirect\'s target.',
+  'mail.http.status-mapping': 'A non-2xx answer at a site that maps statuses is exactly linkedStatusError(provider, status, Retry-After) (401, 403, 404, 429 with and without Retry-After, 400, 500, 503), after exactly one `status` event naming the route and the status.',
+  'mail.http.status-absent-sites': 'At the absent sites a 404 means nothing and writes no `status` event (Graph well-known folders; Gmail label counts and per-hit metadata); at the swallow sites the `status` event is written, then the error is swallowed (Graph parent folder 404: containerName null; Gmail format=raw 413: the rebuilt form).',
+  'mail.http.malformed': 'Malformed provider JSON raises the provider\'s own malformed reason (Graph graph_malformed, Gmail gmail_malformed, also for a Gmail raw form that is not base64url), never the other provider\'s nor the kit\'s generic one, and no `status` event; a malformed well-known folder answer is no error; padded base64url is accepted.',
+  'mail.http.oversized': 'An answer over the route\'s limit (refused by the egress) reaches the category as that very too_large{<provider>_response}; on the raw route it sends the message down the large path (the rebuilt form) instead.',
+  'mail.http.slow-deadline': 'A slow answer counts against the deadline: an answer past its timeout is that very upstream_unavailable{timeout}, and after an answer that used up the call\'s time no further request is sent (upstream_unavailable{deadline}).',
+  'mail.http.nothing-after-failure': 'A failed request rejects the method with the mapped error after its `status` event, and nothing is requested once the call has ended (no continuation sends a request after the failure settled).',
 } as const;
 export type MailConformanceCaseId = keyof typeof MAIL_CONFORMANCE_CONTRACTS;
 
@@ -485,8 +750,11 @@ function query(container: string, o: Partial<Omit<MailQuery, 'container'>> = {})
 async function searchPage(c: MailConnector, q: MailQuery, page: MailPageRequest, what: string): Promise<MailSearchPageDto> {
   return parsed(MailSearchPageDto, await c.search(q, page), what);
 }
-async function fetched(c: MailConnector, id: LocalId, o: MailFetchOptions, what: string): Promise<MailFetchedDto> {
-  return parsed(MailFetchedDto, await c.fetchMessage(id, o), what);
+// The IMAP-world cases never see the linked forms (A-M9): a `linked` result fails the case.
+async function fetched(c: MailConnector, id: LocalId, o: MailFetchOptions, what: string): Promise<Exclude<MailFetchedDto, { mode: 'linked' }>> {
+  const f = parsed(MailFetchedDto, await c.fetchMessage(id, o), what);
+  if (f.mode === 'linked') fail(`${what}: expected an IMAP fetch result, got the linked form`);
+  return f;
 }
 async function listing(c: MailConnector, o: { readonly fresh?: boolean; readonly counts?: boolean } | undefined, what: string): Promise<MailContainerListDto> {
   return parsed(MailContainerListDto, await c.listContainers(o), what);
@@ -561,12 +829,13 @@ function noCanary(texts: readonly string[], canaries: readonly string[], where: 
 }
 
 /** A case: its id names its contract sentence, which every failure message repeats. */
-function def(id: MailConformanceCaseId, body: () => Promise<void>, o: { readonly sec?: string; readonly needs?: string } = {}): ConformanceCase {
+function def(id: MailConformanceCaseId, body: () => Promise<void>, o: { readonly sec?: string; readonly needs?: string; readonly world?: 'imap' | 'http' } = {}): ConformanceCase {
   const contract = MAIL_CONFORMANCE_CONTRACTS[id];
   return {
     name: id,
     ...(o.sec !== undefined ? { sec: o.sec } : {}),
     ...(o.needs !== undefined ? { needs: o.needs } : {}),
+    ...(o.world !== undefined ? { world: o.world } : {}),
     run: async () => {
       try {
         await body();
@@ -1212,9 +1481,622 @@ function generalCases(t: Target): ConformanceCase[] {
   ];
 }
 
-/** The mail suite (C§15): every case above, each over the fresh ICLOUD_MAIL_SEED world of its own handles. */
+// =====================================================================================================================
+// Every world (untagged) and the HTTP world (world 'http')
+
+interface CoreCall { readonly c: MailConnector; readonly w: MailCoreWorld }
+interface HttpCall { readonly c: MailConnector; readonly w: MailHttpWorld }
+
+/** Fresh handles (a read call unless said otherwise) of any world, as a core world, and the connector as the core calls it. */
+function openCore(t: Target, o: { readonly mode?: 'read' | 'write'; readonly deadlineMs?: number } = {}): CoreCall {
+  const h = t.handles({ mode: o.mode ?? 'read', ...(o.deadlineMs !== undefined ? { deadlineMs: o.deadlineMs } : {}) });
+  return { c: t.connector(h), w: mailCoreWorld(h.world) };
+}
+/** Fresh handles of the HTTP world (switches set by `setup`), and the connector as the core calls it. */
+function openHttp(t: Target, o: { readonly deadlineMs?: number; readonly setup?: (w: MailHttpWorld) => void } = {}): HttpCall {
+  const h = t.handles({ mode: 'read', ...(o.deadlineMs !== undefined ? { deadlineMs: o.deadlineMs } : {}) });
+  const w = mailHttpWorld(h.world);
+  o.setup?.(w);
+  return { c: t.connector(h), w };
+}
+/** fetchMessage's result in any form the schema accepts. */
+async function fetchedAny(c: MailConnector, id: LocalId, o: MailFetchOptions, what: string): Promise<MailFetchedDto> {
+  return parsed(MailFetchedDto, await c.fetchMessage(id, o), what);
+}
+const MAIL_CORE_ROLES: readonly MailCoreRole[] = ['inbox', 'sent', 'drafts', 'trash', 'junk'];
+
+/** An attempted connector log event, as the kit records it ({code, fields} with string field values). */
+interface Attempt { readonly code: string; readonly fields: Readonly<Record<string, string>> }
+function attemptsOf(w: MailCoreWorld): Attempt[] {
+  const out: Attempt[] = [];
+  for (const s of w.connectorLogAttempts()) {
+    try {
+      const v = JSON.parse(s) as { code?: unknown; fields?: unknown };
+      if (typeof v.code === 'string' && typeof v.fields === 'object' && v.fields !== null) out.push({ code: v.code, fields: v.fields as Record<string, string> });
+    } catch {
+      // not an event record
+    }
+  }
+  return out;
+}
+/** [route, status] of every attempted `status` event (A-M14). */
+function statusEvents(w: MailCoreWorld): [string | null, string | null][] {
+  return attemptsOf(w).filter((a) => a.code === 'status').map((a) => [a.fields.route ?? null, a.fields.status ?? null]);
+}
+function pageEvents(w: MailCoreWorld): string[] {
+  return attemptsOf(w).filter((a) => a.code === 'page').map((a) => a.fields.reason ?? '');
+}
+const routesOf = (w: MailHttpWorld): (string | null)[] => w.requests().map((r) => r.route);
+const pathsOf = (w: MailHttpWorld): string[] => w.requests().map((r) => r.path);
+const linkedProvider = (w: MailHttpWorld): 'm365' | 'gmail' => (w.provider() === 'graph' ? 'm365' : 'gmail');
+const seedOf = (w: MailHttpWorld): MailWorldSeedCore => MAIL_HTTP_FIXTURES[w.provider()];
+const isoOfCore = (s: string): string => new Date(s).toISOString();
+
+/** A display address 'Name <addr>' or 'addr' as {name, address} (the scripted Graph API's emailAddress, name defaulting
+ *  to the address as Graph does). */
+export function coreAddress(v: string): { readonly name: string; readonly address: string } {
+  const m = /^(.*?)\s*<([^>]*)>$/.exec(v.trim());
+  return m === null ? { name: v.trim(), address: v.trim() } : { name: (m[1] ?? '').trim(), address: m[2] ?? '' };
+}
+function headerOf(m: MailCoreMessageSeed, name: string): string | null {
+  return coreHeaderFields(m.raw).find((h) => h.name.toLowerCase() === name.toLowerCase())?.value ?? null;
+}
+/** The seed's messages of a container, newest first (the order both scripted providers list them in). */
+function newestFirst(seed: MailWorldSeedCore, containerId: string): MailCoreMessageSeed[] {
+  return seed.messages.filter((m) => m.container === containerId).sort((a, b) => Date.parse(b.receivedAt) - Date.parse(a.receivedAt));
+}
+const roleContainer = (seed: MailWorldSeedCore, role: MailCoreRole): MailCoreContainerSeed =>
+  seed.containers.find((x) => x.role === role) ?? fail(`the fixture has no ${role} container`);
+
+/** Graph's role folders (GRAPH_ROLE_FOLDERS) and the well-known read's select. */
+const GRAPH_WELL_KNOWN: Readonly<Record<MailCoreRole, string>> = { inbox: 'inbox', sent: 'sentitems', drafts: 'drafts', trash: 'deleteditems', junk: 'junkemail', archive: 'archive' };
+const GRAPH_FOLDER_SELECT = '$select=id,displayName,totalItemCount,unreadItemCount,childFolderCount';
+
+/** The Graph listing of `seed` (breadth-first; only the first `rootLimit` top-level folders when given). */
+function graphListing(seed: MailWorldSeedCore, rootLimit?: number): unknown[] {
+  const counts = (id: string): { messages: number; unseen: number } => {
+    const ms = seed.messages.filter((m) => m.container === id);
+    return { messages: ms.length, unseen: ms.filter((m) => !m.seen).length };
+  };
+  const out: unknown[] = [];
+  let frontier = seed.containers.filter((x) => x.parent === null).slice(0, rootLimit).map((x) => ({ x, path: [x.name] }));
+  while (frontier.length > 0) {
+    const next: { x: MailCoreContainerSeed; path: string[] }[] = [];
+    for (const f of frontier) {
+      out.push({
+        local: `id:${f.x.id}`, name: f.x.name, fullName: f.path.join('/'), path: f.path, kind: 'folder', role: f.x.role, roleHints: [], selectable: true,
+        ...counts(f.x.id),
+      });
+    }
+    for (const f of frontier) for (const ch of seed.containers.filter((y) => y.parent === f.x.id)) next.push({ x: ch, path: [...f.path, ch.name] });
+    frontier = next;
+  }
+  return out;
+}
+/** Gmail's role of a label id (INBOX, SENT, DRAFT, TRASH, SPAM). */
+const GMAIL_ROLE: Readonly<Record<string, MailCoreRole>> = { INBOX: 'inbox', SENT: 'sent', DRAFT: 'drafts', TRASH: 'trash', SPAM: 'junk' };
+/** The system labels Gmail's listing keeps. */
+const GMAIL_LISTED_SYSTEM: readonly string[] = ['INBOX', 'SENT', 'DRAFT', 'SPAM', 'TRASH', 'STARRED', 'IMPORTANT'];
+const GMAIL_ALL_MAIL = {
+  local: '*', name: 'All Mail', fullName: 'All Mail', path: ['All Mail'], kind: 'virtual', role: null, roleHints: [], selectable: true, messages: null, unseen: null,
+};
+function gmailLabel(x: MailCoreContainerSeed, counts: { messages: number; unseen: number } | null): unknown {
+  return {
+    local: x.id, name: x.name, fullName: x.name, path: [x.name], kind: 'label', role: GMAIL_ROLE[x.id] ?? null, roleHints: [], selectable: true,
+    messages: counts?.messages ?? null, unseen: counts?.unseen ?? null,
+  };
+}
+/** The Gmail listing of `seed`. */
+function gmailListing(seed: MailWorldSeedCore): unknown[] {
+  const kept = seed.containers.filter((x) => !x.system || GMAIL_LISTED_SYSTEM.includes(x.id));
+  return [...kept.map((x) => {
+    const ms = seed.messages.filter((m) => gmailLabelIdsOf(m).includes(x.id));
+    return gmailLabel(x, { messages: ms.length, unseen: ms.filter((m) => gmailLabelIdsOf(m).includes('UNREAD')).length });
+  }), GMAIL_ALL_MAIL];
+}
+const flagsOfCore = (m: MailCoreMessageSeed): unknown => ({ seen: m.seen, flagged: m.flagged, answered: false, draft: m.draft });
+/** The names synthesizeAndParse keeps when it rebuilds a message (lowercase), the two List-Unsubscribe names included
+ *  (they carry the unsubscribe field of a rebuilt message). A restatement of SYNTH_HEADERS in
+ *  src/protocols/mailrest/common.ts, tied to it and its other copies by test/unit/protocols/mailrest-common.test.ts. */
+export const REBUILD_KEEP: readonly string[] = [
+  'from', 'to', 'cc', 'bcc', 'reply-to', 'subject', 'date', 'message-id', 'in-reply-to', 'references',
+  'list-unsubscribe', 'list-unsubscribe-post',
+];
+
+function coreCases(t: Target): ConformanceCase[] {
+  return [
+    def('mail.core.plain-results', async () => {
+      const { c, w } = openCore(t);
+      const got: unknown[] = [];
+      const call = async <T>(p: Promise<T>): Promise<T> => {
+        const v = await p;
+        got.push(v);
+        return v;
+      };
+      parsed(MailContainerListDto, await call(c.listContainers({ counts: true })), 'listContainers({counts:true})');
+      const inbox = parsed(MailContainerDto, await call(c.resolveContainer({ role: 'inbox' })), 'resolveContainer({role:"inbox"})');
+      parsed(MailContainerDto, await call(c.resolveContainer({ ref: 'inbox', field: 'folder' })), 'resolveContainer({ref:"inbox"})');
+      const page = parsed(MailSearchPageDto, await call(c.search({ container: inbox.local, includeSnippets: true }, { limit: 3, position: null })), 'search of the inbox');
+      const first = page.items[0] ?? fail('the inbox search found nothing');
+      parsed(MailFetchedDto, await call(c.fetchMessage(first.local, { mode: 'get' })), 'fetchMessage get');
+      const schemas: readonly Parser<unknown>[] = [MailContainerListDto, MailContainerDto, MailContainerDto, MailSearchPageDto, MailFetchedDto];
+      const answers = w.connectorAnswers();
+      eq(answers.map((a) => a.method), ['listContainers', 'resolveContainer', 'resolveContainer', 'search', 'fetchMessage'], 'the answers observed');
+      answers.forEach((a, i) => {
+        check(!a.threw, `${a.method}: threw ${describeThrown(a.value)}`);
+        const bad = notPlain(a.value, a.method);
+        check(bad === null, `${a.method}: not plain data (${bad ?? ''})`);
+        parsed(schemas[i] ?? fail('no schema'), a.value, a.method);
+        check(got[i] !== a.value, `${a.method}: the category received the connector's own object, not the schema's parse output`);
+      });
+    }),
+    def('mail.core.canary', async () => {
+      const { c, w } = openCore(t);
+      const errors: unknown[] = [];
+      const attempt = async (p: Promise<unknown>): Promise<void> => {
+        try {
+          await p;
+        } catch (e) {
+          errors.push(e);
+        }
+      };
+      const canaries = w.canaries();
+      check(canaries.length > 0, 'the world plants canary strings');
+      // The canary data must really pass through the connector: these succeed and carry it.
+      const listed = await listing(c, { counts: true }, 'listContainers({counts:true})');
+      const named = listed.find((x) => canaries.some((k) => x.fullName.includes(k))) ?? fail('a canary-named container is listed');
+      const inbox = await resolved(c, { role: 'inbox' }, 'resolveContainer({role:"inbox"})');
+      const page = await searchPage(c, { container: inbox.local, includeSnippets: true }, { limit: 10, position: null }, 'search of the inbox');
+      check(page.items.length > 0, 'the inbox search found messages');
+      for (const item of page.items.slice(0, 3)) await fetchedAny(c, item.local, { mode: 'get' }, 'fetchMessage get');
+      await searchPage(c, { container: named.local, includeSnippets: true }, { limit: 5, position: null }, 'search of the canary-named container');
+      // Then error paths, with canaries in the arguments as well.
+      await attempt(c.resolveContainer({ ref: `${CANARY_FOLDER}x`, field: 'folder' }));
+      await attempt(c.search({ container: inbox.local, includeSnippets: true, subject: CANARY_SUBJECT, text: CANARY_BODY }, { limit: 5, position: null }));
+      await attempt(c.fetchMessage((page.items[0] ?? fail('no item')).local, { mode: 'attachment' }));
+      noCanary(w.logLines(), canaries, 'a log line');
+      noCanary(w.connectorLogAttempts(), canaries, 'an attempted connector log event');
+      noCanary(w.consoleLines(), canaries, 'a console line');
+      const raw = w.connectorAnswers().filter((a) => a.threw).map((a) => a.value);
+      const text = (e: unknown): string => (e instanceof Error ? `${e.name} ${e.message} ${show(e instanceof BridgeError ? e.detail : null)}` : String(e));
+      noCanary(errors.map(text), canaries, 'a thrown error');
+      noCanary(raw.map(text), canaries, 'an error the connector threw');
+      check(errors.length >= 1, `the error paths were exercised (${errors.length} errors)`);
+    }),
+    def('mail.core.arguments-read-only', async () => {
+      const { c } = openCore(t);
+      await listing(c, { fresh: true, counts: true }, 'listContainers({fresh, counts})');
+      const inbox = await resolved(c, { ref: 'inbox', field: 'folder' }, 'resolveContainer({ref, field})');
+      await resolved(c, { role: 'inbox' }, 'resolveContainer({role})');
+      const page = await searchPage(c, { container: inbox.local, from: 'alice', includeSnippets: true }, { limit: 2, position: null }, 'search');
+      const first = page.items[0] ?? fail('the search found nothing');
+      await fetchedAny(c, first.local, { mode: 'get' }, 'fetchMessage get');
+      await fetchedAny(c, first.local, { mode: 'attachment' }, 'fetchMessage attachment');
+    }),
+    def('mail.core.read-methods-no-writes', async () => {
+      const { c, w } = openCore(t, { mode: 'write' });
+      await listing(c, { counts: true }, 'listContainers in a write call');
+      await resolved(c, { role: 'drafts' }, 'resolveContainer({role}) in a write call');
+      const inbox = await resolved(c, { ref: 'inbox', field: 'folder' }, 'resolveContainer({ref}) in a write call');
+      const page = await searchPage(c, { container: inbox.local, includeSnippets: false }, { limit: 3, position: null }, 'search in a write call');
+      await fetchedAny(c, (page.items[0] ?? fail('the search found nothing')).local, { mode: 'get' }, 'fetchMessage get in a write call');
+      eq(w.writeRequests(), 0, 'write requests');
+    }),
+    def('mail.core.deadline-passed', async () => {
+      const { c, w } = openCore(t);
+      w.advance(w.deadline() - w.now() + 1);
+      await rejects(c.listContainers({ counts: true }), 'upstream_unavailable', null, 'listContainers after the deadline');
+      // A role the connector resolves without a request (Gmail) may succeed; the search of it then needs one.
+      let inbox: MailContainerDto | null = null;
+      try {
+        inbox = parsed(MailContainerDto, await c.resolveContainer({ role: 'inbox' }), 'resolveContainer({role:"inbox"}) after the deadline');
+      } catch (e) {
+        check(e instanceof BridgeError && e.code === 'upstream_unavailable', `resolveContainer({role:"inbox"}) after the deadline: expected upstream_unavailable or a container, got ${describeThrown(e)}`);
+      }
+      if (inbox !== null) {
+        await rejects(c.search({ container: inbox.local, includeSnippets: false }, { limit: 3, position: null }), 'upstream_unavailable', null, 'search after the deadline');
+      }
+      eq(w.upstreamRequests(), 0, 'requests that reached the upstream');
+    }),
+    def('mail.core.roles', async () => {
+      const { c } = openCore(t);
+      const listed = await listing(c, undefined, 'listContainers()');
+      for (const r of MAIL_CORE_ROLES) {
+        eq(listed.filter((x) => x.role === r).length, 1, `listed containers holding ${r}`);
+        eq((await resolved(c, { role: r }, `resolveContainer({role:"${r}"})`)).role, r, `the role of resolveContainer({role:"${r}"})`);
+      }
+    }),
+    def('mail.core.unknown-ref', async () => {
+      const { c } = openCore(t);
+      await rejects(c.resolveContainer({ ref: 'No Such Folder 9', field: 'folder' }), 'not_found', { field: 'folder' }, 'ref of an unknown name');
+    }),
+    def('mail.core.role-keyword', async () => {
+      const { c } = openCore(t);
+      const spelled: MailContainerDto[] = [];
+      for (const ref of ['inbox', 'INBOX', 'Inbox']) spelled.push(await resolved(c, { ref, field: 'folder' }, `ref ${ref}`));
+      eq(spelled.map((x) => x.role), ['inbox', 'inbox', 'inbox'], 'the roles');
+      eq(spelled.map((x) => x.local), spelled.map(() => (spelled[0] as MailContainerDto).local), 'one local for every spelling');
+    }),
+    def('mail.core.paging', async () => {
+      const seen: string[] = [];
+      let position: MailPageRequest['position'] = null;
+      let pages = 0;
+      let expected = 0;
+      do {
+        const { c, w } = openCore(t);
+        expected = w.inboxCount();
+        const inbox = await resolved(c, { role: 'inbox' }, 'resolveContainer({role:"inbox"})');
+        const page = await searchPage(c, { container: inbox.local, includeSnippets: false }, { limit: 3, position }, `page ${pages + 1}`);
+        check(page.items.length <= 3, `page ${pages + 1} holds at most 3 items`);
+        seen.push(...page.items.map((x) => x.local));
+        position = page.next;
+        pages++;
+      } while (position !== null && pages < 5);
+      eq(position, null, 'the last page\'s next');
+      eq(pages, Math.ceil(expected / 3), 'pages');
+      eq(new Set(seen).size, seen.length, 'no message twice');
+      eq(seen.length, expected, 'every inbox message');
+    }),
+    def('mail.core.fetch-get', async () => {
+      const { c } = openCore(t);
+      const inbox = await resolved(c, { role: 'inbox' }, 'resolveContainer({role:"inbox"})');
+      const page = await searchPage(c, { container: inbox.local, includeSnippets: false }, { limit: 1, position: null }, 'search of the inbox');
+      const f = await fetchedAny(c, (page.items[0] ?? fail('the search found nothing')).local, { mode: 'get' }, 'fetchMessage get');
+      const bytes = f.mode === 'get' || (f.mode === 'linked' && f.form === 'raw')
+        ? f.bytes : fail(`expected the whole message, got mode ${f.mode}${f.mode === 'linked' ? ` (${f.form})` : ''}`);
+      const text = new TextDecoder().decode(bytes);
+      const end = text.indexOf('\r\n\r\n');
+      check(end > 0 && /(^|\r\n)Subject: /.test(text.slice(0, end)), 'the bytes start with the header block');
+      check(text.slice(end + 4).trim().length > 0, 'the bytes hold the body');
+    }),
+    def('mail.core.attachment-too-large', async () => {
+      const { c, w } = openCore(t);
+      const id = w.plantLargeMessage();
+      const before = w.bodyRequests();
+      await rejects(c.fetchMessage(id, { mode: 'attachment' }), 'too_large', { limit: FULL_PARSE_MAX }, 'attachment of a message above 4 MiB');
+      eq(w.bodyRequests(), before, 'body requests');
+    }),
+  ];
+}
+
+function httpCases(t: Target): ConformanceCase[] {
+  const H = { world: 'http' } as const;
+  /** The route that maps statuses first in each provider's listing, and the metadata read of a get. */
+  const listRoute = (w: MailHttpWorld): string => (w.provider() === 'graph' ? 'folders' : 'labels');
+  const metaRoute = (w: MailHttpWorld): string => (w.provider() === 'graph' ? 'message-meta' : 'message');
+  const inboxMessage = (w: MailHttpWorld, n: number): MailCoreMessageSeed => {
+    const seed = seedOf(w);
+    const list = newestFirst(seed, roleContainer(seed, 'inbox').id);
+    return list[list.length - n] ?? fail(`no inbox message ${n}`);
+  };
+  const enc8 = (s: string): Uint8Array => new TextEncoder().encode(s);
+  const linked = <F extends 'raw' | 'rebuilt'>(f: MailFetchedDto, form: F, what: string): Extract<MailFetchedDto, { mode: 'linked'; form: F }> => {
+    if (f.mode !== 'linked' || f.form !== form) return fail(`${what}: expected the linked ${form} form, got mode ${f.mode}${f.mode === 'linked' ? ` (${f.form})` : ''}`);
+    return f as Extract<MailFetchedDto, { mode: 'linked'; form: F }>;
+  };
+  return [
+    def('mail.http.list', async () => {
+      const { c, w } = openHttp(t);
+      const seed = seedOf(w);
+      if (w.provider() === 'graph') {
+        eq(await listing(c, { counts: true }, 'listContainers({counts:true})'), graphListing(seed), 'the folder tree');
+        eq(pathsOf(w).slice(0, 7), [
+          `/v1.0/me/mailFolders?${GRAPH_FOLDER_SELECT}&$top=100`,
+          ...(['inbox', 'sent', 'drafts', 'trash', 'junk', 'archive'] as const).map((r) => `/v1.0/me/mailFolders/${GRAPH_WELL_KNOWN[r]}?$select=id,displayName`),
+        ], 'the root listing, then the six well-known reads');
+        eq(pathsOf(w).slice(7), seed.containers.filter((x) => x.parent === null && seed.containers.some((y) => y.parent === x.id))
+          .map((x) => `/v1.0/me/mailFolders/${encodeURIComponent(x.id)}/childFolders?${GRAPH_FOLDER_SELECT}&$top=100`), 'then the child listings');
+      } else {
+        eq(await listing(c, { counts: true }, 'listContainers({counts:true})'), gmailListing(seed), 'the labels');
+        const kept = seed.containers.filter((x) => !x.system || GMAIL_LISTED_SYSTEM.includes(x.id));
+        eq(pathsOf(w), ['/gmail/v1/users/me/labels', ...kept.map((x) => `/gmail/v1/users/me/labels/${encodeURIComponent(x.id)}`)], 'the label list, then one read per label');
+      }
+    }, H),
+    def('mail.http.resolve', async () => {
+      const { c, w } = openHttp(t);
+      const seed = seedOf(w);
+      if (w.provider() === 'graph') {
+        const wk = (r: MailCoreRole): unknown => {
+          const x = roleContainer(seed, r);
+          return { local: `wk:${GRAPH_WELL_KNOWN[r]}`, name: x.name, fullName: x.name, path: [x.name], kind: 'folder', role: r, roleHints: [], selectable: true, messages: null, unseen: null };
+        };
+        eq(await resolved(c, { ref: 'INBOX', field: 'folder' }, 'ref INBOX'), wk('inbox'), 'a role keyword');
+        eq(pathsOf(w), ['/v1.0/me/mailFolders/inbox?$select=id,displayName'], 'one well-known read');
+        eq(await resolved(c, { role: 'drafts' }, 'role drafts'), wk('drafts'), 'a role');
+        const clients = graphListing(seed).find((x) => (x as { fullName: string }).fullName === 'Inbox/Clients') ?? fail('no Inbox/Clients');
+        eq(await resolved(c, { ref: 'Inbox/Clients', field: 'folder' }, 'ref Inbox/Clients'), clients, 'a path');
+        eq(await resolved(c, { ref: 'inbox/CLIENTS', field: 'folder' }, 'ref inbox/CLIENTS'), clients, 'a path in another case');
+        await rejects(c.resolveContainer({ ref: 'Nope', field: 'folder' }), 'not_found', { field: 'folder' }, 'an unknown path');
+        const b = openHttp(t, { setup: (x) => x.statusAt('well-known', 'every', 404) });
+        await rejects(b.c.resolveContainer({ ref: 'archive', field: 'folder' }), 'not_found', { field: 'folder' }, 'a missing well-known folder');
+        eq(statusEvents(b.w), [], 'status events at the absent site');
+      } else {
+        const sys = (id: string): unknown => gmailLabel(seed.containers.find((x) => x.id === id) ?? fail(`no label ${id}`), null);
+        eq(await resolved(c, { ref: 'inbox', field: 'folder' }, 'ref inbox'), sys('INBOX'), 'a role keyword');
+        eq(await resolved(c, { ref: 'All Mail', field: 'folder' }, 'ref All Mail'), GMAIL_ALL_MAIL, 'All Mail');
+        eq(await resolved(c, { role: 'sent' }, 'role sent'), sys('SENT'), 'a role');
+        eq(w.requests().length, 0, 'requests for role keywords, roles and All Mail');
+        // One resolution per call, as each tool call makes (the label list may be remembered for the rest of a call).
+        for (const ref of ['Clients/Acme', 'Label_7']) {
+          const one = openHttp(t);
+          eq(await resolved(one.c, { ref, field: 'folder' }, `ref ${ref}`), sys('Label_7'), `a label by ${ref === 'Label_7' ? 'id' : 'name'}`);
+          eq(routesOf(one.w), ['labels'], `ref ${ref}: one label list`);
+        }
+        await rejects(c.resolveContainer({ ref: 'nope', field: 'folder' }), 'not_found', { field: 'folder' }, 'an unknown label');
+        await rejects(c.resolveContainer({ ref: 'archive', field: 'folder' }), 'not_found', { field: 'folder' }, 'archive');
+      }
+    }, H),
+    def('mail.http.search', async () => {
+      const { c, w } = openHttp(t);
+      const seed = seedOf(w);
+      const inboxSeed = roleContainer(seed, 'inbox');
+      const inbox = await resolved(c, { role: 'inbox' }, 'resolveContainer({role:"inbox"})');
+      const before = w.requests().length;
+      const page = await searchPage(c, { container: inbox.local, includeSnippets: false }, { limit: 10, position: null }, 'search of the inbox');
+      const expected = newestFirst(seed, inboxSeed.id);
+      eq(page.next, null, 'next');
+      const common = (m: MailCoreMessageSeed): Record<string, unknown> => ({
+        local: m.id, containers: [inbox.local], containerName: inbox.fullName, receivedAt: isoOfCore(m.receivedAt), flags: flagsOfCore(m),
+        sizeBytes: coreMessageSize(m), snippet: null,
+      });
+      const requests = w.requests().slice(before);
+      if (w.provider() === 'graph') {
+        eq(page.items.map((x) => {
+          const d = x as Extract<typeof x, { headersDecoded: true }>;
+          return { local: d.local, containers: d.containers, containerName: d.containerName, receivedAt: d.receivedAt, flags: d.flags, sizeBytes: d.sizeBytes,
+            snippet: d.snippet, subject: d.subject, from: d.addresses?.from, hasAttachments: d.hasAttachments };
+        }), expected.map((m) => ({ ...common(m), subject: headerOf(m, 'Subject'), from: [coreAddress(headerOf(m, 'From') ?? '')], hasAttachments: false })),
+        'the items (decoded form)');
+        eq(requests.map((r) => r.route), ['messages-list'], 'one listing request');
+        check((requests[0]?.path ?? '').startsWith('/v1.0/me/mailFolders/inbox/messages?') && (requests[0]?.path ?? '').includes('&$top=10'), `the listing target: ${requests[0]?.path ?? ''}`);
+      } else {
+        eq(page.items.map((x) => {
+          const d = x as Extract<typeof x, { headerBlock: unknown }>;
+          const block = d.headerBlock === null || d.headerBlock === undefined ? '' : new TextDecoder().decode(d.headerBlock);
+          return { local: d.local, containers: d.containers, containerName: d.containerName, receivedAt: d.receivedAt, flags: d.flags, sizeBytes: d.sizeBytes,
+            snippet: d.snippet, hasAttachments: d.hasAttachments, subjectLine: block.split('\r\n').find((l) => l.startsWith('Subject: ')) ?? null };
+        }), expected.map((m) => ({ ...common(m), hasAttachments: null, subjectLine: `Subject: ${headerOf(m, 'Subject') ?? ''}` })), 'the items (header block form)');
+        eq(requests.map((r) => r.route), ['messages-list', ...expected.map(() => 'message')], 'the id list, then one metadata read per hit');
+        eq(requests[0]?.path, `/gmail/v1/users/me/messages?maxResults=10&labelIds=${inboxSeed.id}`, 'the id list target');
+        eq(requests.slice(1).map((r) => r.path.slice(0, r.path.indexOf('?'))), expected.map((m) => `/gmail/v1/users/me/messages/${m.id}`), 'the metadata reads, in hit order');
+        check(requests.slice(1).every((r) => r.path.includes('?format=metadata&metadataHeaders=From')), 'metadata reads ask for format=metadata');
+      }
+      const ceiling = t.manifest.decl.limits.concurrency;
+      check(w.maxInFlight() <= ceiling, `at most the declaration's request ceiling (${ceiling}) in flight (saw ${w.maxInFlight()})`);
+    }, H),
+    def('mail.http.paging-links', async () => {
+      const probe = openHttp(t);
+      const seed = seedOf(probe.w);
+      if (probe.w.provider() === 'graph') {
+        const second = `/v1.0/me/mailFolders?${GRAPH_FOLDER_SELECT}&$top=100&$skiptoken=off4`;
+        for (const form of ['canonical', 'other-path', 'absolute'] as const) {
+          const { c, w } = openHttp(t, { setup: (x) => { x.pageSize('folders', 4); x.nextLink(form); } });
+          eq(await listing(c, undefined, `listContainers() (${form} link)`), graphListing(seed), `${form}: the whole tree`);
+          eq(pathsOf(w).filter((_, i) => routesOf(w)[i] === 'folders'), [`/v1.0/me/mailFolders?${GRAPH_FOLDER_SELECT}&$top=100`, second], `${form}: the second page rebuilt on the folder listing's own base`);
+          eq(pageEvents(w), [], `${form}: page events`);
+        }
+        for (const form of ['other-host', 'http', 'unparsable', 'no-token'] as const) {
+          const { c, w } = openHttp(t, { setup: (x) => { x.pageSize('folders', 4); x.nextLink(form); } });
+          eq(await listing(c, undefined, `listContainers() (${form} link)`), graphListing(seed, 4), `${form}: the level ends after its first page`);
+          eq(routesOf(w).filter((r) => r === 'folders').length, 1, `${form}: folder listing requests`);
+          eq(pageEvents(w), ['truncated'], `${form}: one page event`);
+          check(pathsOf(w).every((p) => p.startsWith('/v1.0/me/')), `${form}: every request on the declared base`);
+        }
+      } else {
+        const inboxId = roleContainer(seed, 'inbox').id;
+        const first = openHttp(t);
+        const inbox = await resolved(first.c, { role: 'inbox' }, 'resolveContainer({role:"inbox"})');
+        const page = await searchPage(first.c, { container: inbox.local, includeSnippets: false }, { limit: 3, position: null }, 'the first page');
+        eq(page.next, { f: inboxId, t: 'pg3' }, 'the next position: the page token as handed out');
+        const again = openHttp(t);
+        await resolved(again.c, { role: 'inbox' }, 'resolveContainer({role:"inbox"})');
+        await searchPage(again.c, { container: inbox.local, includeSnippets: false }, { limit: 3, position: page.next }, 'the second page');
+        eq(again.w.requests()[0]?.path, `/gmail/v1/users/me/messages?maxResults=3&labelIds=${inboxId}&pageToken=pg3`, 'the second page\'s id list');
+        for (const form of ['other-host', 'other-path', 'absolute', 'http', 'unparsable'] as const) {
+          const { c, w } = openHttp(t, { setup: (x) => x.nextLink(form) });
+          const ib = await resolved(c, { role: 'inbox' }, 'resolveContainer({role:"inbox"})');
+          eq((await searchPage(c, { container: ib.local, includeSnippets: false }, { limit: 3, position: null }, `search (${form} token)`)).next, null, `${form}: next`);
+          check(pathsOf(w).every((p) => p.startsWith('/gmail/v1/users/me/')), `${form}: every request on the declared base`);
+        }
+      }
+    }, H),
+    def('mail.http.get-raw', async () => {
+      const { c, w } = openHttp(t);
+      const m = inboxMessage(w, 6);
+      const f = linked(await fetchedAny(c, m.id as LocalId, { mode: 'get' }, 'fetchMessage get'), 'raw', 'fetchMessage get');
+      const graph = w.provider() === 'graph';
+      eq(f, {
+        mode: 'linked', form: 'raw', bytes: enc8(m.raw), providerSize: coreMessageSize(m),
+        summary: { containerName: graph ? 'Inbox' : 'INBOX', receivedAt: isoOfCore(m.receivedAt), flags: flagsOfCore(m) },
+      }, 'the raw form');
+      eq(routesOf(w), graph ? ['message-meta', 'folder-get', 'message-raw'] : ['message', 'message-raw'], 'requests');
+      if (!graph) eq(pathsOf(w), [`/gmail/v1/users/me/messages/${m.id}?format=minimal`, `/gmail/v1/users/me/messages/${m.id}?format=raw`], 'the minimal and raw reads');
+    }, H),
+    def('mail.http.get-rebuilt', async () => {
+      const { c, w } = openHttp(t);
+      const id = w.plantLargeMessage();
+      const f = linked(await fetchedAny(c, id, { mode: 'get' }, 'fetchMessage get of a large message'), 'rebuilt', 'fetchMessage get of a large message');
+      eq(f.providerSize, FULL_PARSE_MAX + 1, 'providerSize');
+      check(f.rebuilt.headers.length > 0, 'headers are kept');
+      for (const h of f.rebuilt.headers) check(REBUILD_KEEP.includes(h.name.toLowerCase()), `the header ${h.name} is outside the rebuild keep-set`);
+      check(f.rebuilt.headers.some((h) => h.name.toLowerCase() === 'subject'), 'the subject is kept');
+      eq(f.rebuilt.transportHeaders, true, 'transportHeaders');
+      check(f.rebuilt.body !== null && f.rebuilt.body.content.length > 0, 'the body');
+      const graph = w.provider() === 'graph';
+      eq(f.rebuilt.attachments.length, graph ? 1 : 0, 'the attachments listed');
+      eq(routesOf(w), graph ? ['message-meta', 'folder-get', 'message-meta', 'attachments'] : ['message', 'message-raw'], 'requests');
+      check(pathsOf(w).every((p) => !p.endsWith('/$value') && !p.includes('format=raw')), 'no raw form requested');
+    }, H),
+    def('mail.http.attachment', async () => {
+      const { c, w } = openHttp(t);
+      const m = inboxMessage(w, 3);
+      eq(await fetchedAny(c, m.id as LocalId, { mode: 'attachment' }, 'fetchMessage attachment'),
+        { mode: 'attachment', bytes: enc8(m.raw), sizeBytes: coreMessageSize(m) }, 'the message for its attachment');
+      eq(routesOf(w), w.provider() === 'graph' ? ['message-meta', 'folder-get', 'message-raw'] : ['message', 'message-raw'], 'requests');
+    }, H),
+    def('mail.http.original-refused', async () => {
+      const { c, w } = openHttp(t);
+      await rejects(c.fetchMessage(inboxMessage(w, 1).id as LocalId, { mode: 'original', field: 'replyToId' }), 'internal', 'bare', 'fetchMessage original');
+      eq(w.requests().length, 0, 'requests');
+    }, H),
+    def('mail.http.no-token', async () => {
+      const { c, w } = openHttp(t, {
+        setup: (x) => {
+          x.headerAt('*', 'set-cookie', `session=${x.token()}`);
+          x.headerAt('*', 'www-authenticate', `Bearer error="invalid_token", token="${x.token()}"`);
+          x.headerAt('*', 'proxy-authenticate', `Bearer token="${x.token()}"`);
+        },
+      });
+      const results: unknown[] = [];
+      results.push(await listing(c, { counts: true }, 'listContainers({counts:true})'));
+      const inbox = await resolved(c, { ref: 'inbox', field: 'folder' }, 'resolveContainer({ref:"inbox"})');
+      const page = await searchPage(c, { container: inbox.local, includeSnippets: true }, { limit: 3, position: null }, 'search');
+      results.push(inbox, page, await fetchedAny(c, (page.items[0] ?? fail('no item')).local, { mode: 'get' }, 'fetchMessage get'));
+      const seen = w.responseHeadersSeen();
+      check(seen.length > 0, 'response headers reached the connector');
+      for (const h of ['authorization', 'www-authenticate', 'proxy-authenticate', 'set-cookie', 'set-cookie2']) check(!seen.includes(h), `the ${h} header reached the connector`);
+      noCanary([show(results)], [w.token()], 'a result');
+      noCanary([...w.logLines(), ...w.connectorLogAttempts(), ...w.consoleLines()], [w.token()], 'a log line');
+    }, H),
+    def('mail.http.header-canary', async () => {
+      const { c, w } = openHttp(t, {
+        setup: (x) => {
+          x.headerAt('*', 'x-ms-diagnostics', HTTP_HEADER_CANARY);
+          x.statusAt('message-raw', 2, 503);
+        },
+      });
+      const errors: unknown[] = [];
+      await listing(c, { counts: true }, 'listContainers({counts:true})');
+      const inbox = await resolved(c, { role: 'inbox' }, 'resolveContainer({role:"inbox"})');
+      const page = await searchPage(c, { container: inbox.local, includeSnippets: true }, { limit: 3, position: null }, 'search');
+      const first = page.items[0] ?? fail('no item');
+      await fetchedAny(c, first.local, { mode: 'get' }, 'fetchMessage get');
+      try {
+        await c.fetchMessage(first.local, { mode: 'get' });
+      } catch (e) {
+        errors.push(e);
+      }
+      eq(errors.length, 1, 'the second get fails (503)');
+      check(w.responseHeadersSeen().includes('x-ms-diagnostics'), 'the header reached the connector');
+      noCanary(w.logLines(), [HTTP_HEADER_CANARY], 'a log line');
+      noCanary(w.connectorLogAttempts(), [HTTP_HEADER_CANARY], 'an attempted connector log event');
+      noCanary(w.consoleLines(), [HTTP_HEADER_CANARY], 'a console line');
+      const text = (e: unknown): string => (e instanceof Error ? `${e.name} ${e.message} ${show(e instanceof BridgeError ? e.detail : null)}` : String(e));
+      noCanary([...errors, ...w.connectorAnswers().filter((a) => a.threw).map((a) => a.value)].map(text), [HTTP_HEADER_CANARY], 'an error');
+    }, H),
+    def('mail.http.redirect', async () => {
+      const { c, w } = openHttp(t, { setup: (x) => x.redirectAt(listRoute(x), 1, 'https://evil.example/steal') });
+      const e = await rejects(c.listContainers({ counts: true }), 'upstream_unavailable', { reason: 'redirect_rejected' }, 'listContainers answered by a redirect');
+      check(e === w.raisedBelow()[0], 'the category received the very error the egress raised (by identity)');
+      eq(routesOf(w).filter((r) => r === listRoute(w)).length, 1, 'requests of the redirected route');
+      check(pathsOf(w).every((p) => !p.includes('steal')), 'nothing requested from the redirect\'s target');
+      eq(statusEvents(w), [], 'status events');
+    }, H),
+    def('mail.http.status-mapping', async () => {
+      const cases: readonly (readonly [number, string | undefined])[] = [[401, undefined], [403, undefined], [404, undefined], [429, '120'], [429, undefined], [400, undefined], [500, undefined], [503, undefined]];
+      for (const [status, retryAfter] of cases) {
+        const { c, w } = openHttp(t, { setup: (x) => x.statusAt(listRoute(x), 1, status, retryAfter) });
+        const expected = linkedStatusError(linkedProvider(w), status, retryAfter ?? null);
+        const what = `listContainers answered ${status}${retryAfter !== undefined ? ` (Retry-After ${retryAfter})` : ''}`;
+        const e = await rejects(c.listContainers({ counts: true }), expected.code, null, what);
+        eq(e.detail, expected.detail, `${what}: the detail`);
+        eq(statusEvents(w), [[listRoute(w), String(status)]], `${what}: status events`);
+      }
+    }, H),
+    def('mail.http.status-absent-sites', async () => {
+      const probe = openHttp(t);
+      if (probe.w.provider() === 'graph') {
+        const a = openHttp(t, { setup: (x) => x.statusAt('well-known', 1, 404) });
+        const listed = await listing(a.c, undefined, 'listContainers() with the inbox well-known read answered 404');
+        eq(listed.find((x) => x.fullName === 'Inbox')?.role, null, 'the inbox holds no role');
+        eq(listed.find((x) => x.fullName === 'Sent Items')?.role, 'sent', 'the other roles stay');
+        eq(statusEvents(a.w), [], 'status events at the absent site');
+        const b = openHttp(t, { setup: (x) => x.statusAt('folder-get', 1, 404) });
+        const f = linked(await fetchedAny(b.c, inboxMessage(b.w, 1).id as LocalId, { mode: 'get' }, 'get with its parent folder answered 404'), 'raw', 'get');
+        eq(f.summary.containerName, null, 'containerName');
+        eq(statusEvents(b.w), [['folder-get', '404']], 'status events at the swallow site');
+      } else {
+        const a = openHttp(t, { setup: (x) => x.statusAt('label', 1, 404) });
+        const listed = await listing(a.c, { counts: true }, 'listContainers({counts:true}) with the first label read answered 404');
+        eq([listed[0]?.local, listed[0]?.messages, listed[0]?.unseen], ['INBOX', null, null], 'the first label keeps null counts');
+        eq(statusEvents(a.w), [], 'status events at the absent site (label counts)');
+        const b = openHttp(t, { setup: (x) => x.statusAt('message', 1, 404) });
+        const inbox = await resolved(b.c, { role: 'inbox' }, 'resolveContainer({role:"inbox"})');
+        const page = await searchPage(b.c, { container: inbox.local, includeSnippets: false }, { limit: 10, position: null }, 'search with the first hit answered 404');
+        eq(page.items.map((x) => x.local), newestFirst(seedOf(b.w), 'INBOX').slice(1).map((m) => m.id), 'the absent hit is skipped');
+        eq(statusEvents(b.w), [], 'status events at the absent site (per-hit metadata)');
+        const d = openHttp(t, { setup: (x) => x.statusAt('message-raw', 1, 413) });
+        linked(await fetchedAny(d.c, inboxMessage(d.w, 1).id as LocalId, { mode: 'get' }, 'get with format=raw answered 413'), 'rebuilt', 'get');
+        eq(statusEvents(d.w), [['message-raw', '413']], 'status events at the swallow site');
+      }
+    }, H),
+    def('mail.http.malformed', async () => {
+      const probe = openHttp(t);
+      const graph = probe.w.provider() === 'graph';
+      const reason = graph ? 'graph_malformed' : 'gmail_malformed';
+      const a = openHttp(t, { setup: (x) => x.malformedAt(listRoute(x), 1) });
+      await rejects(a.c.listContainers({ counts: true }), 'upstream_unavailable', { reason }, 'a malformed listing answer');
+      eq(statusEvents(a.w), [], 'status events');
+      const b = openHttp(t, { setup: (x) => x.malformedAt(metaRoute(x), 1) });
+      await rejects(b.c.fetchMessage(inboxMessage(b.w, 1).id as LocalId, { mode: 'get' }), 'upstream_unavailable', { reason }, 'a malformed metadata answer');
+      if (graph) {
+        const d = openHttp(t, { setup: (x) => x.malformedAt('well-known', 1) });
+        eq((await listing(d.c, undefined, 'listContainers() with a malformed well-known answer')).find((x) => x.fullName === 'Inbox')?.role, null, 'the inbox holds no role');
+      } else {
+        const d = openHttp(t, { setup: (x) => x.rawEncoding('malformed') });
+        await rejects(d.c.fetchMessage(inboxMessage(d.w, 1).id as LocalId, { mode: 'get' }), 'upstream_unavailable', { reason }, 'a raw form that is not base64url');
+        const p = openHttp(t, { setup: (x) => x.rawEncoding('padded') });
+        const m = inboxMessage(p.w, 1);
+        eq(linked(await fetchedAny(p.c, m.id as LocalId, { mode: 'get' }, 'get of a padded raw form'), 'raw', 'get').bytes, enc8(m.raw), 'the padded raw form decodes');
+      }
+    }, H),
+    def('mail.http.oversized', async () => {
+      const a = openHttp(t, { setup: (x) => x.oversizedAt(listRoute(x), 1) });
+      const reason = a.w.provider() === 'graph' ? 'graph_response' : 'gmail_response';
+      const e = await rejects(a.c.listContainers({ counts: true }), 'too_large', { reason }, 'an oversized listing answer');
+      check(e === a.w.raisedBelow()[0], 'the category received the very error the egress raised (by identity)');
+      const b = openHttp(t, { setup: (x) => x.oversizedAt('message-raw', 1) });
+      linked(await fetchedAny(b.c, inboxMessage(b.w, 1).id as LocalId, { mode: 'get' }, 'get with an oversized raw answer'), 'rebuilt', 'get');
+      eq(statusEvents(b.w), [], 'status events');
+    }, H),
+    def('mail.http.slow-deadline', async () => {
+      const a = openHttp(t, { setup: (x) => x.slowAt(metaRoute(x), 1, 20_001) });
+      const e = await rejects(a.c.fetchMessage(inboxMessage(a.w, 1).id as LocalId, { mode: 'get' }), 'upstream_unavailable', { reason: 'timeout' }, 'a metadata read past its timeout');
+      check(e === a.w.raisedBelow()[0], 'the category received the very error the egress raised (by identity)');
+      eq(a.w.requests().length, 1, 'requests');
+      const b = openHttp(t, { deadlineMs: 10_000, setup: (x) => x.slowAt(metaRoute(x), 1, 10_000) });
+      await rejects(b.c.fetchMessage(inboxMessage(b.w, 1).id as LocalId, { mode: 'get' }), 'upstream_unavailable', { reason: 'deadline' }, 'a get whose metadata read used up the call');
+      eq(b.w.requests().length, 1, 'requests after the deadline');
+    }, H),
+    def('mail.http.nothing-after-failure', async () => {
+      const probe = openHttp(t);
+      if (probe.w.provider() === 'graph') {
+        const { c, w } = openHttp(t, { setup: (x) => x.statusAt('folders', 1, 503) });
+        await rejects(c.listContainers({ counts: true }), 'upstream_unavailable', { reason: 'm365_status' }, 'a listing whose root listing failed');
+        eq(routesOf(w).filter((r) => r === 'folders' || r === 'folder-children'), ['folders'], 'folder listing requests (no retry, no child listing)');
+        eq(statusEvents(w), [['folders', '503']], 'status events');
+      } else {
+        const { c, w } = openHttp(t, { setup: (x) => x.statusAt('message', 2, 503) });
+        const inbox = await resolved(c, { role: 'inbox' }, 'resolveContainer({role:"inbox"})');
+        await rejects(c.search({ container: inbox.local, includeSnippets: false }, { limit: 10, position: null }), 'upstream_unavailable', { reason: 'gmail_status' }, 'a search whose second metadata read failed');
+        eq(statusEvents(w), [['message', '503']], 'status events');
+        eq(routesOf(w).filter((r) => r === 'messages-list').length, 1, 'id list requests (no retry)');
+      }
+      // The case returns at once: the runner ends the call, then checks that nothing reached the provider afterwards.
+    }, H),
+  ];
+}
+
+/** The 61 cases written for the IMAP world (each tagged 'imap'; otherwise exactly as written above). */
+function imapCases(t: Target): ConformanceCase[] {
+  return [...listingCases(t), ...resolveCases(t), ...searchCases(t), ...fetchCases(t), ...updateCases(t), ...appendCases(t), ...generalCases(t)]
+    .map((c) => ({ ...c, world: 'imap' as const }));
+}
+
+/** The mail suite (C§15): the IMAP world's cases (over the fresh ICLOUD_MAIL_SEED world of their own handles), then the
+ *  cases of every world, then the HTTP world's (over GRAPH_MAIL_SEED or GMAIL_MAIL_SEED, by the declaration's provider). */
 export const mailConformance: ConformanceSuite<MailConnector> = {
   category: 'mail',
   fixtures: ICLOUD_MAIL_SEED,
-  cases: (t) => [...listingCases(t), ...resolveCases(t), ...searchCases(t), ...fetchCases(t), ...updateCases(t), ...appendCases(t), ...generalCases(t)],
+  cases: (t) => [...imapCases(t), ...coreCases(t), ...httpCases(t)],
 };

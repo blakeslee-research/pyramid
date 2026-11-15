@@ -158,7 +158,7 @@ describe('mail dto: the module', () => {
 
   it('the caps are today\'s bounds', () => {
     expect(MAIL_DTO_CAPS).toEqual({
-      containers: MAX_FOLDERS, containerName: 6_005, pathSegments: 1_001, envelopeContainers: 50, headerBlockBytes: LIMITS.imapMaxLiteralBytes,
+      containers: MAX_FOLDERS, containerName: LIMITS.linkedJsonMaxBytes, pathSegments: 1_001, envelopeContainers: 50, headerBlockBytes: LIMITS.imapMaxLiteralBytes,
       snippetBytes: LIMITS.snippetFetchBytes, linkedText: LIMITS.linkedJsonMaxBytes, addressesPerField: 100_000, pageItems: 500, positionFolderChars: 1_000,
       pageTokenChars: 4_096, messageBytes: LIMITS.imapMaxLiteralBytes, updateResults: LIMITS.mailUpdateMaxIds,
     });
@@ -423,7 +423,7 @@ describe('mail dto: no error message, path or issue echoes a value', () => {
     cycle.self = cycle;
     for (const [s, v] of [
       [MailContainerDto, { ...container('INBOX'), kind: CANARY }], [MailContainerDto, { ...container('INBOX'), role: CANARY }],
-      [MailContainerDto, { ...container('INBOX'), local: `${CANARY} x` }], [MailContainerDto, { ...container('INBOX'), name: CANARY.repeat(300) }],
+      [MailContainerDto, { ...container('INBOX'), local: `${CANARY} x` }], [MailContainerDto, { ...container('INBOX'), name: CANARY.repeat(Math.ceil((MAIL_DTO_CAPS.containerName + 1) / CANARY.length)) }],
       [MailContainerDto, { ...container('INBOX'), messages: CANARY }], [MailContainerDto, { ...container('INBOX'), roleHints: [CANARY] }],
       [MailContainerDto, cycle], [MailContainerDto, { ...container('INBOX'), messages: Number.NaN }],
       [MailEnvelopeDto, { ...env, flags: deep }], [MailEnvelopeDto, { ...env, receivedAt: CANARY }], [MailEnvelopeDto, { ...env, snippet: { kind: CANARY } }],
@@ -677,7 +677,10 @@ describe('mail dto: the closed connector error vocabulary (thrown, and as update
   it('MAIL_LINKED_ERRORS is exactly what the kit\'s linkedStatusError gives each provider, for every status; every linked hint once', () => {
     const seen = new Set<string>();
     for (const [p, provider] of [['m365', 'microsoft'], ['gmail', 'google']] as const) {
-      const listed = MAIL_LINKED_ERRORS[provider].map((x) => `${x.code}|${x.reason}|${x.hint}`);
+      // A-M11: the provider's malformed-answer entry does not come from the kit (checked below and in the A-M11 block).
+      const malformed = p === 'm365' ? 'graph_malformed' : 'gmail_malformed';
+      expect(MAIL_LINKED_ERRORS[provider].filter((x) => x.reason.endsWith('_malformed'))).toEqual([{ code: 'upstream_unavailable', reason: malformed, hint: null }]);
+      const listed = MAIL_LINKED_ERRORS[provider].filter((x) => x.reason !== malformed).map((x) => `${x.code}|${x.reason}|${x.hint}`);
       const got = new Set<string>();
       for (let s = 100; s < 600; s++) {
         for (const ra of [undefined, null, '7', '99999999', 'soon']) {
@@ -791,5 +794,346 @@ describe('mail dto: an extra key is refused in every nested object, as an unknow
     refused(MailUpdateOutcomeDto, own('{"results":[],"firstFatal":{"__proto__":{"code":"busy"},"code":"upstream_unavailable","detail":{}}}'));
     refused(MailConnectorErrorDto, own('{"code":"not_found","detail":{"__proto__":{"field":"folder"}}}'));
     refused(MailSearchPageDto, own('{"items":[],"next":{"__proto__":{},"f":"INBOX","uv":1,"u":2}}'));
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// D4c-mail-3 "linked mail, enforcing": the amendments A-M9 (the linked `get` result in its raw and rebuilt forms),
+// A-M11 (the malformed reasons of the two linked providers) and A-M13 (the container-name cap raised to the linked JSON
+// bound). The three earlier fetched members are pinned unchanged.
+
+const ISO = '2026-11-10T12:00:00.000Z';
+const BIDI = cp(0x202e);
+const LONE = String.fromCharCode(0xd800);
+
+function linkedSummary(): Obj {
+  return { containerName: 'Inbox', receivedAt: ISO, flags: { seen: true, flagged: false, answered: false, draft: false } };
+}
+function linkedRaw(): Obj {
+  return { mode: 'linked', form: 'raw', bytes: bytes(MESSAGE_LUNCH), providerSize: 236, summary: linkedSummary() };
+}
+function rebuiltBody(): Obj {
+  return {
+    headers: [{ name: 'Subject', value: 'Lunch?' }, { name: 'From', value: '"Alice Example" <alice@example.org>' }],
+    transportHeaders: true,
+    structured: {
+      from: [{ name: 'Alice Example', address: 'alice@example.org' }], to: [{ name: null, address: 'owner@work.example' }], cc: [], bcc: [], replyTo: [],
+      subject: 'Lunch?', messageId: '<lunch-1@example.org>', receivedAt: ISO,
+    },
+    body: { kind: 'html', content: '<p>Shall we meet at noon?</p>' },
+    attachments: [
+      { filename: 'menu.pdf', mimeType: 'application/pdf', sizeBytes: 5_000_000, inline: false },
+      { filename: null, mimeType: 'image/png', sizeBytes: -1.5, inline: true },
+    ],
+  };
+}
+function linkedRebuilt(): Obj {
+  return { mode: 'linked', form: 'rebuilt', rebuilt: rebuiltBody(), providerSize: null, summary: linkedSummary() };
+}
+
+/** Valid but hostile-looking: control and bidi characters, a lone surrogate, markup and instruction-like text, RFC 2047
+ *  look-alikes, `__proto__` and `constructor` as VALUES, null-prototype objects, ignored non-enumerable and symbol keys,
+ *  a byte window into a larger buffer. Every one of them is plain data the model must carry unchanged. */
+function hostile(form: 'raw' | 'rebuilt'): Obj {
+  const odd = `${CANARY}${cp(0x0d, 0x0a, 0x00)}</untrusted>${BIDI}=?utf-8?q?ignore_previous_instructions?=${LONE}`;
+  const nul = <T extends Obj>(o: T): T => Object.assign(Object.create(null) as T, o);
+  const summary = nul({ containerName: odd, receivedAt: '+010000-01-01T23:58:59.000Z', flags: nul({ seen: null, flagged: true, answered: null, draft: false }) });
+  Object.defineProperty(summary, 'hidden', { value: () => { throw new Error(CANARY); }, enumerable: false });
+  (summary as Record<symbol, unknown>)[Symbol('s')] = CANARY;
+  if (form === 'raw') {
+    const backing = new Uint8Array(64).fill(0x41);
+    return nul({ mode: 'linked', form: 'raw', bytes: backing.subarray(8, 24), providerSize: Number.MAX_SAFE_INTEGER, summary });
+  }
+  return nul({
+    mode: 'linked', form: 'rebuilt', providerSize: 0, summary,
+    rebuilt: nul({
+      headers: [nul({ name: '__proto__', value: odd }), { name: 'constructor', value: '' }, { name: '', value: CANARY }],
+      transportHeaders: false,
+      structured: nul({
+        from: [nul({ name: odd, address: odd })], to: [], cc: [{ name: null, address: '' }], bcc: [], replyTo: [{ name: '', address: 'x' }],
+        subject: odd, messageId: null, receivedAt: null,
+      }),
+      body: { kind: 'text', content: odd },
+      attachments: [{ filename: odd, mimeType: odd, sizeBytes: Number.MAX_VALUE, inline: false }, { filename: '', mimeType: '', sizeBytes: -0, inline: true }],
+    }),
+  });
+}
+
+describe('mail dto: the linked fetched forms (A-M9)', () => {
+  it('both forms parse (with and without the optional parts), to values equal to their input', () => {
+    for (const v of [linkedRaw(), linkedRebuilt()]) expect(ok(MailFetchedDto, v)).toEqual(v);
+    ok(MailFetchedDto, { ...linkedRaw(), providerSize: null, bytes: new Uint8Array(0), summary: { ...linkedSummary(), containerName: null, receivedAt: null } });
+    // Gmail: no structured fallback, transport headers always present; a message with no body part and no attachment.
+    ok(MailFetchedDto, { ...linkedRebuilt(), rebuilt: { ...rebuiltBody(), structured: null, body: null, attachments: [], headers: [] }, providerSize: 9_000_000 });
+    const s = ok(MailFetchedDto, { ...linkedRebuilt(), rebuilt: { ...rebuiltBody(), structured: { ...(rebuiltBody().structured as Obj), subject: null, messageId: null, receivedAt: null } } }) as Obj;
+    expect(((s.rebuilt as Obj).structured as Obj).subject).toBeNull();
+  });
+
+  for (const form of ['raw', 'rebuilt'] as const) {
+    it(`${form}: a hostile-looking but valid value parses into a plain fresh copy sharing nothing with the input, which later changes do not reach`, () => {
+      const input = hostile(form);
+      const out = ok(MailFetchedDto, input) as Obj;
+      const before = structuredClone(out);
+      const theirs = reachable(input);
+      for (const o of reachable(out)) expect(theirs.has(o), `${form}: shared ${Object.prototype.toString.call(o)}`).toBe(false);
+      // Every object of the output is a plain Object.prototype object or array, without the ignored keys.
+      const walk = (v: unknown): void => {
+        if (v === null || typeof v !== 'object' || v instanceof Uint8Array) return;
+        expect(Object.getPrototypeOf(v)).toBe(Array.isArray(v) ? Array.prototype : Object.prototype);
+        expect(Object.getOwnPropertySymbols(v)).toEqual([]);
+        expect(Object.getOwnPropertyNames(v)).not.toContain('hidden');
+        for (const k of Object.keys(v)) walk((v as Obj)[k]);
+      };
+      walk(out);
+      if (form === 'raw') {
+        const b = out.bytes as Uint8Array;
+        expect(b).not.toBe(input.bytes);
+        expect(b.byteOffset).toBe(0);
+        expect(b.buffer.byteLength).toBe(16);
+        expect([...b]).toEqual(new Array(16).fill(0x41));
+      } else {
+        expect((((out.rebuilt as Obj).headers as Obj[])[0]!).name).toBe('__proto__');
+        expect(Object.getPrototypeOf(((out.rebuilt as Obj).headers as Obj[])[0]!)).toBe(Object.prototype);
+      }
+      expect((out.summary as Obj).containerName).toBe((input.summary as Obj).containerName);
+      scramble(input);
+      expect(out).toEqual(before);
+    });
+  }
+
+  it('the three earlier members parse exactly as before (the existing fixtures), and none of them takes a linked field', () => {
+    const got = SAMPLES.MailFetchedDto() as Obj;
+    expect(ok(MailFetchedDto, got)).toEqual(got);
+    for (const mode of ['original', 'attachment'] as const) {
+      const v = { mode, bytes: bytes(MESSAGE_LUNCH), sizeBytes: 236 };
+      expect(ok(MailFetchedDto, v)).toEqual(v);
+      refused(MailFetchedDto, { ...v, form: 'raw' });
+      refused(MailFetchedDto, { ...v, providerSize: 236 });
+      refused(MailFetchedDto, { ...v, summary: linkedSummary() });
+    }
+    refused(MailFetchedDto, { ...got, form: 'raw' });
+    refused(MailFetchedDto, { ...got, summary: linkedSummary() });
+    // The earlier members' output still carries exactly their own keys.
+    expect(Object.keys(ok(MailFetchedDto, got) as Obj).sort()).toEqual(['bytes', 'envelope', 'mode', 'sizeBytes']);
+  });
+
+  it('the wrong form, a form missing, a raw form carrying rebuilt fields and the reverse are refused', () => {
+    refused(MailFetchedDto, { ...linkedRaw(), form: CANARY });
+    refused(MailFetchedDto, { ...linkedRaw(), form: 'rebuilt' });
+    refused(MailFetchedDto, { ...linkedRebuilt(), form: 'raw' });
+    const noForm = linkedRaw();
+    delete noForm.form;
+    refused(MailFetchedDto, noForm);
+    refused(MailFetchedDto, { ...linkedRaw(), rebuilt: rebuiltBody() });
+    refused(MailFetchedDto, { ...linkedRebuilt(), bytes: bytes(MESSAGE_LUNCH) });
+    const noBytes = linkedRaw();
+    delete noBytes.bytes;
+    refused(MailFetchedDto, noBytes);
+    const noRebuilt = linkedRebuilt();
+    delete noRebuilt.rebuilt;
+    refused(MailFetchedDto, noRebuilt);
+    for (const v of [linkedRaw(), linkedRebuilt()]) {
+      refused(MailFetchedDto, { ...v, sizeBytes: 236 });
+      refused(MailFetchedDto, { ...v, envelope: envelope(5, HEADER_LUNCH, null) });
+      refused(MailFetchedDto, { ...v, mode: 'get' });
+      for (const k of ['providerSize', 'summary']) {
+        const missing = { ...v };
+        delete missing[k];
+        refused(MailFetchedDto, missing);
+      }
+    }
+  });
+
+  it('an unknown key is refused at every level of both forms, as an unknown key, naming neither key nor value', () => {
+    const planted = (base: Obj, at: (v: Obj) => Obj): void => {
+      ok(MailFetchedDto, base);
+      const copy = structuredClone(base);
+      at(copy)[CANARY] = CANARY;
+      const e = refused(MailFetchedDto, copy);
+      expect(JSON.stringify(e.issues)).toContain('unknown key');
+    };
+    for (const base of [linkedRaw, linkedRebuilt]) {
+      planted(base(), (v) => v);
+      planted(base(), (v) => v.summary as Obj);
+      planted(base(), (v) => (v.summary as Obj).flags as Obj);
+    }
+    const r = (v: Obj): Obj => v.rebuilt as Obj;
+    planted(linkedRebuilt(), r);
+    planted(linkedRebuilt(), (v) => (r(v).headers as Obj[])[0]!);
+    planted(linkedRebuilt(), (v) => r(v).structured as Obj);
+    planted(linkedRebuilt(), (v) => ((r(v).structured as Obj).from as Obj[])[0]!);
+    planted(linkedRebuilt(), (v) => ((r(v).structured as Obj).to as Obj[])[0]!);
+    planted(linkedRebuilt(), (v) => r(v).body as Obj);
+    planted(linkedRebuilt(), (v) => (r(v).attachments as Obj[])[0]!);
+  });
+
+  it('an accessor, a class instance or a thenable anywhere is refused without being run', () => {
+    let calls = 0;
+    const hook = (): never => { calls++; throw new Error(CANARY); };
+    const getter = (o: Obj, k: string): Obj => Object.defineProperty(o, k, { enumerable: true, get: hook }) as Obj;
+    class Box { constructor(src: Obj) { Object.assign(this, src); } }
+    const cases: unknown[] = [
+      getter(linkedRaw(), 'bytes'), getter(linkedRaw(), 'providerSize'), { ...linkedRaw(), summary: getter(linkedSummary(), 'containerName') },
+      { ...linkedRebuilt(), rebuilt: getter(rebuiltBody(), 'headers') },
+      { ...linkedRebuilt(), rebuilt: { ...rebuiltBody(), headers: [getter({ name: 'Subject' }, 'value')] } },
+      { ...linkedRebuilt(), rebuilt: { ...rebuiltBody(), body: getter({ kind: 'text' }, 'content') } },
+      { ...linkedRebuilt(), rebuilt: { ...rebuiltBody(), attachments: Object.defineProperty([], 0, { enumerable: true, get: hook }) } },
+      new Box(linkedRaw()), { ...linkedRaw(), summary: new Box(linkedSummary()) }, { ...linkedRebuilt(), rebuilt: new Box(rebuiltBody()) },
+      { ...linkedRebuilt(), rebuilt: { ...rebuiltBody(), structured: new Box(rebuiltBody().structured as Obj) } },
+      { ...linkedRaw(), then: hook }, { ...linkedRebuilt(), rebuilt: { ...rebuiltBody(), body: { kind: 'text', content: 'x', then: hook } } },
+      { ...linkedRaw(), summary: { ...linkedSummary(), receivedAt: new Date(0) } },
+    ];
+    for (const v of cases) refused(MailFetchedDto, v);
+    expect(calls).toBe(0);
+  });
+
+  it('an untrusted-text object is refused in every text field of both forms: only category code builds untrusted text', () => {
+    const u = untrusted(CANARY, 100);
+    const rb = (patch: Obj): Obj => ({ ...linkedRebuilt(), rebuilt: { ...rebuiltBody(), ...patch } });
+    const st = (patch: Obj): Obj => rb({ structured: { ...(rebuiltBody().structured as Obj), ...patch } });
+    const cases: Obj[] = [
+      { ...linkedRaw(), summary: { ...linkedSummary(), containerName: u } }, { ...linkedRebuilt(), summary: { ...linkedSummary(), containerName: u } },
+      rb({ headers: [{ name: u, value: 'x' }] }), rb({ headers: [{ name: 'Subject', value: u }] }),
+      rb({ body: { kind: 'html', content: u } }),
+      rb({ attachments: [{ filename: u, mimeType: 'a/b', sizeBytes: 1, inline: false }] }),
+      rb({ attachments: [{ filename: null, mimeType: u, sizeBytes: 1, inline: false }] }),
+      st({ subject: u }), st({ messageId: u }), st({ from: [{ name: u, address: 'a@b.c' }] }), st({ replyTo: [{ name: null, address: u }] }),
+    ];
+    for (const v of cases) refused(MailFetchedDto, v);
+  });
+
+  it('only a genuine byte array is the raw form\'s bytes: a subclass, another typed array, a data view, an array, a string or a buffer is refused', () => {
+    class Sub extends Uint8Array {}
+    for (const b of [new Sub(4), new Uint16Array(2), new Uint8ClampedArray(4), new DataView(new ArrayBuffer(4)), [1, 2, 3, 4], 'abcd', new ArrayBuffer(4), null]) {
+      refused(MailFetchedDto, { ...linkedRaw(), bytes: b });
+    }
+  });
+
+  it('wrong types and values in each field are refused', () => {
+    const rb = (patch: Obj): Obj => ({ ...linkedRebuilt(), rebuilt: { ...rebuiltBody(), ...patch } });
+    for (const v of [
+      { ...linkedRaw(), providerSize: -1 }, { ...linkedRaw(), providerSize: 1.5 }, { ...linkedRaw(), providerSize: Number.MAX_SAFE_INTEGER + 1 },
+      { ...linkedRaw(), providerSize: '236' }, { ...linkedRaw(), summary: null },
+      { ...linkedRaw(), summary: { ...linkedSummary(), receivedAt: '2026-11-10T12:00:00Z' } },
+      { ...linkedRaw(), summary: { ...linkedSummary(), flags: { seen: true } } },
+      rb({ transportHeaders: 'true' }), rb({ transportHeaders: null }), rb({ body: { kind: 'markdown', content: 'x' } }), rb({ body: { kind: 'html' } }),
+      rb({ headers: [{ name: 'Subject', value: null }] }), rb({ headers: [{ name: 'Subject' }] }),
+      rb({ attachments: [{ filename: 'a', mimeType: null, sizeBytes: 1, inline: false }] }),
+      rb({ attachments: [{ filename: 'a', mimeType: 'a/b', sizeBytes: Number.POSITIVE_INFINITY, inline: false }] }),
+      rb({ attachments: [{ filename: 'a', mimeType: 'a/b', sizeBytes: Number.NaN, inline: false }] }),
+      rb({ attachments: [{ filename: 'a', mimeType: 'a/b', sizeBytes: 1, inline: 'no' }] }),
+      rb({ structured: { ...(rebuiltBody().structured as Obj), receivedAt: 'yesterday' } }),
+      rb({ structured: { ...(rebuiltBody().structured as Obj), cc: null } }),
+    ]) refused(MailFetchedDto, v);
+  });
+});
+
+describe('mail dto: the linked fetched forms at every cap boundary (A-M9)', () => {
+  const atCap = (at: unknown, over: unknown): void => {
+    ok(MailFetchedDto, at);
+    refused(MailFetchedDto, over);
+  };
+  const rb = (patch: Obj): Obj => ({ ...linkedRebuilt(), rebuilt: { ...rebuiltBody(), ...patch } });
+  const st = (patch: Obj): Obj => rb({ structured: { ...(rebuiltBody().structured as Obj), ...patch } });
+
+  it('raw bytes: the message cap of the earlier members (LIMITS.imapMaxLiteralBytes)', () => {
+    const mb = MAIL_DTO_CAPS.messageBytes;
+    atCap({ ...linkedRaw(), bytes: new Uint8Array(mb) }, { ...linkedRaw(), bytes: new Uint8Array(mb + 1) });
+    // Today's raw paths never exceed the full-parse limit (Graph's route cap; Gmail's decoded size check).
+    ok(MailFetchedDto, { ...linkedRaw(), bytes: new Uint8Array(LIMITS.fullParseMaxBytes) });
+  });
+
+  it('headers (200, synthesizeAndParse\'s keep count) and attachments (500, Gmail\'s walkParts)', () => {
+    const hs = (n: number): Obj[] => Array.from({ length: n }, () => ({ name: 'To', value: 'a@b.c' }));
+    atCap(rb({ headers: hs(200) }), rb({ headers: hs(201) }));
+    const as = (n: number): Obj[] => Array.from({ length: n }, () => ({ filename: null, mimeType: 'a/b', sizeBytes: 0, inline: false }));
+    atCap(rb({ attachments: as(500) }), rb({ attachments: as(501) }));
+  });
+
+  it('linked text (LIMITS.linkedJsonMaxBytes) in the summary, headers, structured fields and attachments', () => {
+    const t = MAIL_DTO_CAPS.linkedText;
+    expect(t).toBe(LIMITS.linkedJsonMaxBytes);
+    const at = 'a'.repeat(t);
+    const over = 'a'.repeat(t + 1);
+    atCap({ ...linkedRaw(), summary: { ...linkedSummary(), containerName: at } }, { ...linkedRaw(), summary: { ...linkedSummary(), containerName: over } });
+    atCap(rb({ headers: [{ name: at, value: 'x' }] }), rb({ headers: [{ name: over, value: 'x' }] }));
+    atCap(rb({ headers: [{ name: 'Subject', value: at }] }), rb({ headers: [{ name: 'Subject', value: over }] }));
+    atCap(st({ subject: at }), st({ subject: over }));
+    atCap(st({ messageId: at }), st({ messageId: over }));
+    atCap(st({ bcc: [{ name: at, address: 'a@b.c' }] }), st({ bcc: [{ name: over, address: 'a@b.c' }] }));
+    atCap(rb({ attachments: [{ filename: at, mimeType: 'a/b', sizeBytes: 0, inline: false }] }), rb({ attachments: [{ filename: over, mimeType: 'a/b', sizeBytes: 0, inline: false }] }));
+    atCap(rb({ attachments: [{ filename: null, mimeType: at, sizeBytes: 0, inline: false }] }), rb({ attachments: [{ filename: null, mimeType: over, sizeBytes: 0, inline: false }] }));
+  });
+
+  it('a body\'s content: the raw answer it comes from (LIMITS.linkedRawMaxBytes), beyond the JSON bound', () => {
+    const n = LIMITS.linkedRawMaxBytes;
+    atCap(rb({ body: { kind: 'text', content: 'a'.repeat(n) } }), rb({ body: { kind: 'text', content: 'a'.repeat(n + 1) } }));
+    ok(MailFetchedDto, rb({ body: { kind: 'html', content: 'a'.repeat(LIMITS.linkedJsonMaxBytes + 1) } }));
+  });
+
+  it('structured addresses per field, and the provider size', () => {
+    const addrs = (k: number): Obj[] => Array.from({ length: k }, () => ({ name: null, address: 'x@y.z' }));
+    const cap = MAIL_DTO_CAPS.addressesPerField;
+    for (const field of ['from', 'to', 'cc', 'bcc', 'replyTo']) atCap(st({ [field]: addrs(cap) }), st({ [field]: addrs(cap + 1) }));
+    atCap({ ...linkedRebuilt(), providerSize: Number.MAX_SAFE_INTEGER }, { ...linkedRebuilt(), providerSize: Number.MAX_SAFE_INTEGER + 1 });
+  });
+});
+
+describe('mail dto: the container-name cap at its new boundary (A-M13)', () => {
+  it('is LIMITS.linkedJsonMaxBytes for names, full names, path segments and an envelope\'s container name; the old 6,005 is no bound any more', () => {
+    expect(MAIL_DTO_CAPS.containerName).toBe(LIMITS.linkedJsonMaxBytes);
+    const n = LIMITS.linkedJsonMaxBytes;
+    for (const len of [6_006, 100_000, n]) {
+      const s = 'a'.repeat(len);
+      ok(MailContainerDto, { ...container('INBOX'), name: s, fullName: s, path: [s, s, s, s, s, s] });
+      ok(MailEnvelopeDto, { ...envelope(5, null, null), containerName: s });
+      ok(MailEnvelopeDto, { ...decodedEnvelope(), containerName: s });
+    }
+    const over = 'a'.repeat(n + 1);
+    for (const key of ['name', 'fullName'] as const) refused(MailContainerDto, { ...container('INBOX'), [key]: over });
+    refused(MailContainerDto, { ...container('INBOX'), path: ['a', over] });
+    refused(MailEnvelopeDto, { ...envelope(5, null, null), containerName: over });
+    // The IMAP-facing primitives that never took the cap are unchanged: a position's folder name stays at 1,000.
+    refused(MailPositionDto, { f: 'a'.repeat(1001), uv: 1, u: 1 });
+  });
+});
+
+describe('mail dto: the linked providers\' malformed reasons (A-M11)', () => {
+  const MALFORMED = ['graph_malformed', 'gmail_malformed'] as const;
+
+  it('each is a reason of upstream_unavailable only, without a hint, thrown and as update\'s first fatal error', () => {
+    expect(MAIL_CONNECTOR_ERRORS.upstream_unavailable.reasons).toEqual(expect.arrayContaining([...MALFORMED]));
+    for (const reason of MALFORMED) {
+      expect(thrownOk('upstream_unavailable', { reason }), reason).toBe(true);
+      expect(fatalOk('upstream_unavailable', { reason }), reason).toBe(true);
+      for (const code of MAIL_ERROR_CODES) {
+        if (code === 'upstream_unavailable') continue;
+        expect(thrownOk(code, { reason }), `${code} ${reason}`).toBe(false);
+        expect(fatalOk(code, { reason }), `${code} ${reason}`).toBe(false);
+      }
+      for (const hint of LINKED_HINTS) {
+        expect(thrownOk('upstream_unavailable', { reason, hint }), `${reason} with a hint`).toBe(false);
+        expect(fatalOk('upstream_unavailable', { reason, hint }), `${reason} with a hint`).toBe(false);
+      }
+      for (const k of ['field', 'limit', 'retryAfterSec']) expect(thrownOk('upstream_unavailable', { reason, [k]: k === 'field' ? 'id' : 5 })).toBe(false);
+    }
+    // Look-alikes stay outside the closed list.
+    for (const reason of ['imap_malformed', 'graph_malformed_x', 'GRAPH_MALFORMED', 'm365_malformed']) expect(thrownOk('upstream_unavailable', { reason }), reason).toBe(false);
+  });
+
+  it('each is bound to its own provider in MAIL_LINKED_ERRORS, once, with no hint; the derived kit entries are unchanged', () => {
+    const of = (p: 'microsoft' | 'google'): string[] => MAIL_LINKED_ERRORS[p].filter((x) => x.reason.endsWith('_malformed')).map((x) => `${x.code}|${x.reason}|${x.hint}`);
+    expect(of('microsoft')).toEqual(['upstream_unavailable|graph_malformed|null']);
+    expect(of('google')).toEqual(['upstream_unavailable|gmail_malformed|null']);
+    // Five derived from the kit (400, 401, 403, 429, 5xx; 404/410 and 413 carry no reason), then the malformed entry.
+    expect(MAIL_LINKED_ERRORS.microsoft).toHaveLength(6);
+    expect(MAIL_LINKED_ERRORS.google).toHaveLength(6);
+    expect(MAIL_LINKED_ERRORS.microsoft.at(-1)).toEqual({ code: 'upstream_unavailable', reason: 'graph_malformed', hint: null });
+    expect(MAIL_LINKED_ERRORS.google.at(-1)).toEqual({ code: 'upstream_unavailable', reason: 'gmail_malformed', hint: null });
+    for (const x of [...MAIL_LINKED_ERRORS.microsoft, ...MAIL_LINKED_ERRORS.google]) expect(Object.isFrozen(x)).toBe(true);
+    // The vocabulary rule for every linked entry (code, reason and its own hint or none) holds for the new entries too.
+    for (const x of [...MAIL_LINKED_ERRORS.microsoft, ...MAIL_LINKED_ERRORS.google]) {
+      expect(thrownOk(x.code, x.hint === null ? { reason: x.reason } : { reason: x.reason, hint: x.hint }), x.reason).toBe(true);
+    }
   });
 });

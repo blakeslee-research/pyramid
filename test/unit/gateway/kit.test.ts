@@ -134,12 +134,16 @@ describe('kit: module hygiene', () => {
         if (t === 'src/gateway/kit' || t === 'src/gateway/dto-common') importers.push(`${file} -> ${t}${r.typeOnly ? ' (type)' : ''}`);
       }
     }
-    // dto-common itself (for isPlainJson), the mail data model (shared schemas, the linked-status errors), every connector
-    // manifest (defineConnectorDecl) and the two IMAP connectors' code (defineConnector and the kit's helpers). Nothing else.
+    // dto-common itself (for isPlainJson), the mail data model (shared schemas, the linked-status errors), the mail
+    // conformance cases (linkedStatusError, to build the expected errors; test material, never in the bundle: pinned in
+    // module.test.ts and source-scan.test.ts), every connector manifest (defineConnectorDecl) and the code of the two
+    // IMAP connectors and the two linked HTTP connectors (defineConnector and the kit's helpers). Nothing else.
     expect(importers.sort()).toEqual([
+      'src/categories/mail/conformance.ts -> src/gateway/kit',
       'src/categories/mail/dto.ts -> src/gateway/dto-common', 'src/categories/mail/dto.ts -> src/gateway/kit',
       'src/connectors/caldav/manifest.ts -> src/gateway/kit', 'src/connectors/carddav/manifest.ts -> src/gateway/kit',
-      'src/connectors/gmail-mail/manifest.ts -> src/gateway/kit', 'src/connectors/graph-mail/manifest.ts -> src/gateway/kit',
+      'src/connectors/gmail-mail/index.ts -> src/gateway/kit', 'src/connectors/gmail-mail/manifest.ts -> src/gateway/kit',
+      'src/connectors/graph-mail/index.ts -> src/gateway/kit', 'src/connectors/graph-mail/manifest.ts -> src/gateway/kit',
       'src/connectors/icloud-calendar/manifest.ts -> src/gateway/kit', 'src/connectors/icloud-contacts/manifest.ts -> src/gateway/kit',
       'src/connectors/icloud-mail/index.ts -> src/gateway/kit', 'src/connectors/icloud-mail/manifest.ts -> src/gateway/kit',
       'src/connectors/imap/index.ts -> src/gateway/kit', 'src/connectors/imap/manifest.ts -> src/gateway/kit',
@@ -525,10 +529,10 @@ export function defineConnectorTypes(): void {
 }
 
 describe('kit: KIT_LIMITS', () => {
-  it('is a frozen plain object of exactly the seven limits connectors read (tied to core/limits in constants-tied.test.ts)', () => {
+  it('is a frozen plain object of exactly the eight limits connectors read (tied to core/limits in constants-tied.test.ts)', () => {
     expect(Object.isFrozen(KIT_LIMITS)).toBe(true);
     expect(Object.getPrototypeOf(KIT_LIMITS)).toBe(Object.prototype);
-    expect(Object.keys(KIT_LIMITS).sort()).toEqual(['fullParseMaxBytes', 'linkedFolderCountsMax', 'linkedJsonMaxBytes', 'linkedRawMaxBytes',
+    expect(Object.keys(KIT_LIMITS).sort()).toEqual(['fullParseMaxBytes', 'linkedConcurrency', 'linkedFolderCountsMax', 'linkedJsonMaxBytes', 'linkedRawMaxBytes',
       'mailSearchMax', 'partialFetchBytes', 'snippetFetchBytes']);
     expect(() => { (KIT_LIMITS as { mailSearchMax: number }).mailSearchMax = 5000; }).toThrow(TypeError);
   });

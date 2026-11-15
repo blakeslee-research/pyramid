@@ -26,7 +26,7 @@
 // (intrinsics.ts "NOT COVERED"), a connector cannot name a prototype (rule C4) and the connector write rules cover
 // mutating calls; and the Set and Map tables built at module load, when the realm is still the captured one.
 import {
-  copyGenuineBytes, freeze, genuineByteLength as genuineByteLengthOf, hasOwn, hasOwnProperty, isArray, isInteger, isWellFormed, keys,
+  copyGenuineBytes, freeze, fromCharCode, genuineByteLength as genuineByteLengthOf, hasOwn, hasOwnProperty, isArray, isInteger, isWellFormed, keys,
   mapGet, mapSet, newMap, newSet, newWeakMap, nullObject, objectPrototype, ownDescriptor, ownNames, ownSymbols, parseIntRadix,
   percentDecode, percentDecodeOrNull, protoOf, regExpTest, setAdd, setHas, typedArrayByteLength, utf8Encode, weakMapGet,
   weakMapSet,
@@ -134,7 +134,7 @@ export const FORBIDDEN_HEADERS: ReadonlySet<string> = new Set([
 ]);
 
 const ROUTE_KEYS: ReadonlySet<string> = new Set(['name', 'method', 'path', 'class', 'query', 'headers', 'maxBodyBytes', 'maxResponseBytes',
-  'inspect', 'item', 'owner', 'snapshot', 'requiresSnapshot', 'overwrites', 'conditional']);
+  'inspect', 'item', 'owner', 'snapshot', 'requiresSnapshot', 'overwrites', 'conditional', 'encodedSlash']);
 const ENDPOINT_KEYS: ReadonlySet<string> = new Set(['name', 'host', 'alsoHosts', 'extraHostsSetting', 'auth', 'secretHeaders', 'routes']);
 
 // =====================================================================================================================
@@ -154,6 +154,7 @@ export const COMPILE_PROBLEM_CODES = [
   'requires_snapshot_captures', 'requires_snapshot_read_route', 'overwrites_without_snapshot', 'conditional_invalid',
   'conditional_binding', 'conditional_headers', 'overwrites_unconditional', 'conditional_missing', 'requires_snapshot_missing',
   'overwrites_missing', 'route_overlap', 'route_overlap_undecided',
+  'encoded_slash_capture_unknown', 'encoded_slash_not_bearer', 'encoded_slash_class',
 ] as const;
 export type CompileProblemCode = (typeof COMPILE_PROBLEM_CODES)[number] | HostProblemCode;
 
@@ -201,6 +202,12 @@ interface CRoute {
   readonly requiresSnapshot: boolean;
   readonly overwrites: boolean;
   readonly conditional: RouteConditional | null;
+  /** Amendment A-M15: each `encodedSlash` capture with the index of the pathname segment it occupies (in
+   *  `pathname.split('/')`); empty when the route declares none (then no `%2F` is ever accepted on it). */
+  readonly slashSegments: readonly (readonly [string, number])[];
+  /** The route's path pattern with ASCII letters folded (foldedPattern), for the encoded-slash rule's sibling-route
+   *  comparison; only on routes of `bearer` endpoints (the only ones that may declare `encodedSlash`), else null. */
+  readonly folded: CompiledPattern | null;
 }
 interface CEndpoint {
   readonly name: string;
@@ -287,7 +294,13 @@ function compileInto(decl: unknown, publicHostname: string, problems: CompilePro
   // Limits
   const limits = own(decl, 'limits');
   const defaultResponse = isObj(limits) ? own(limits, 'maxResponseBytes') : undefined;
-  if (!isObj(limits) || !isInt(defaultResponse, 1, MAX_RESPONSE_LIMIT) || !isInt(own(limits, 'requestMs'), 1, 30_000)) {
+  // The request ceiling (requests in flight per binding) is an integer 1 to 8, as the contract's LimitsDecl.concurrency
+  // types it (amended from 1 to 4).
+  // The per-call request ceiling (requests one connector instance may have accepted for sending), when declared, is an
+  // integer 1 to 1 000 (the contract's LimitsDecl.requestsPerCall; optional until the calendar and contacts steps).
+  const perCall = isObj(limits) ? own(limits, 'requestsPerCall') : undefined;
+  if (!isObj(limits) || !isInt(defaultResponse, 1, MAX_RESPONSE_LIMIT) || !isInt(own(limits, 'requestMs'), 1, 30_000)
+    || !isInt(own(limits, 'concurrency'), 1, 8) || (perCall !== undefined && !isInt(perCall, 1, 1_000))) {
     problems.push({ code: 'limits_invalid' });
   }
   const responseCeiling = isInt(defaultResponse, 1, MAX_RESPONSE_LIMIT) ? defaultResponse : 1;
@@ -432,7 +445,7 @@ function compileEndpoint(ep: unknown, cx: EndpointCx): { endpoint: CEndpoint; ro
     problems.push({ code: 'routes_invalid', ...at });
   } else {
     for (const r of rawRoutes as unknown[]) {
-      const c = compileRoute(r, name ?? '', callerHeaders, cx);
+      const c = compileRoute(r, name ?? '', callerHeaders, cx, auth);
       if (c !== null) compiled.push(c);
     }
     overlapProblems(compiled, at, problems);
@@ -444,7 +457,7 @@ function compileEndpoint(ep: unknown, cx: EndpointCx): { endpoint: CEndpoint; ro
   return { endpoint, routes: compiled };
 }
 
-function compileRoute(r: unknown, endpoint: string, callerHeaders: ReadonlySet<string>, cx: EndpointCx): CRoute | null {
+function compileRoute(r: unknown, endpoint: string, callerHeaders: ReadonlySet<string>, cx: EndpointCx, auth: unknown): CRoute | null {
   const { problems } = cx;
   if (!isObj(r)) {
     problems.push({ code: 'route_malformed', ...(endpoint !== '' ? { endpoint } : {}) });
@@ -474,6 +487,33 @@ function compileRoute(r: unknown, endpoint: string, callerHeaders: ReadonlySet<s
   const pc = compilePattern(own(r, 'path'), 'path');
   if (!pc.ok) p('route_path_invalid', { pattern: pc.code });
   const captures = pc.ok ? pc.pattern.captures : [];
+
+  // Encoded slash (amendment A-M15): the captures inside which an uppercase `%2F` is accepted (a provider id that
+  // contains '/', through encodeURIComponent). A list of 1 to 8 distinct names (MAX_CAPTURES, hosts.ts), else
+  // route_malformed; only on a `bearer` endpoint (encoded_slash_not_bearer: DAV and every other kind never accept one);
+  // each name a capture of this route's path (encoded_slash_capture_unknown); each capture a WHOLE path segment at a
+  // fixed index whose classes all admit '%' (encoded_slash_class, wholeSegmentOf below).
+  const es = own(r, 'encodedSlash');
+  const slashSegments: (readonly [string, number])[] = [];
+  if (es !== undefined) {
+    if (!isArray(es) || es.length === 0 || es.length > 8 || !es.every((n) => typeof n === 'string')
+      || es.some((n, i) => es.indexOf(n) !== i)) {
+      p('route_malformed');
+    } else {
+      if (auth !== 'bearer') p('encoded_slash_not_bearer');
+      const src = own(r, 'path');
+      for (const n of es as string[]) {
+        if (!captures.includes(n)) {
+          // A path that did not compile is already route_path_invalid; its names cannot be judged.
+          if (pc.ok) p('encoded_slash_capture_unknown');
+          continue;
+        }
+        const seg = typeof src === 'string' ? wholeSegmentOf(src, n) : null;
+        if (seg === null) p('encoded_slash_class');
+        else slashSegments.push(freeze([n, seg] as const));
+      }
+    }
+  }
 
   // Query
   const allowed = newSet<string>();
@@ -605,8 +645,162 @@ function compileRoute(r: unknown, endpoint: string, callerHeaders: ReadonlySet<s
     maxResponseBytes: typeof mr === 'number' ? mr : cx.responseCeiling,
     inspect: typeof inspect === 'string' ? inspect : null,
     item: typeof item === 'string' ? item : null, owner: typeof owner === 'string' ? owner : null,
-    snapshot, requiresSnapshot, overwrites, conditional,
+    snapshot, requiresSnapshot, overwrites, conditional, slashSegments: freeze(slashSegments),
+    folded: auth === 'bearer' ? foldedPattern(own(r, 'path') as string) : null,
   });
+}
+
+/** The index of the `]` closing the class that opens at `src[i]` (escapes skipped), or -1. */
+function classEnd(src: string, i: number): number {
+  for (let k = i + 1; k < src.length; k++) {
+    if (src[k] === '\\') { k++; continue; }
+    if (src[k] === ']') return k;
+  }
+  return -1;
+}
+
+const isAsciiLetter = (c: string | undefined): c is string => c !== undefined && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
+const otherCase = (c: string): string => (c >= 'a' && c <= 'z' ? c.toUpperCase() : c.toLowerCase());
+
+/**
+ * The body of the class `[body]` (a class of a path pattern that COMPILED) with ASCII letters folded. A plain class
+ * gains the other case of every letter it lists (a letter range gains the other-case range), so it accepts
+ * X ∪ other-case(X). A negated class `[^X]` is rebuilt as `[^Y]`, Y being X without each letter whose other case X does
+ * not also list, so it accepts the complement of (X ∩ other-case(X)), which is again X's complement ∪ its other-case
+ * image. Escapes (`\d` and identity escapes of non-letters) and digit ranges are kept as written. The class syntax is the
+ * dialect's (hosts.ts Parser.charClass): an item is an escape, a range `a-z` / `A-Z` / `0-9` between two plain
+ * characters of the same kind, or one character.
+ */
+function foldedClassBody(body: string): string {
+  const negated = body[0] === '^';
+  const items: { readonly text: string; readonly letters: readonly string[] }[] = [];
+  for (let j = negated ? 1 : 0; j < body.length;) {
+    if (body[j] === '\\') {
+      items.push({ text: body.slice(j, j + 2), letters: [] });
+      j += 2;
+    } else if (body[j + 1] === '-' && j + 2 < body.length) {
+      const lo = body.charCodeAt(j);
+      const hi = body.charCodeAt(j + 2);
+      const letters: string[] = [];
+      if (isAsciiLetter(body[j])) for (let k = lo; k <= hi; k++) letters.push(fromCharCode(k));
+      items.push({ text: body.slice(j, j + 3), letters });
+      j += 3;
+    } else {
+      // A lone '-' is written `\-`, so that no item placed next to it can form a range the original did not have.
+      items.push({ text: body[j] === '-' ? '\\-' : body[j]!, letters: isAsciiLetter(body[j]) ? [body[j]!] : [] });
+      j += 1;
+    }
+  }
+  const listed = items.flatMap((x) => x.letters);
+  if (!negated) return items.map((x) => x.text).join('') + listed.map(otherCase).join('');
+  return `^${items.filter((x) => x.letters.length === 0).map((x) => x.text).join('')}${listed.filter((l) => listed.includes(otherCase(l))).join('')}`;
+}
+
+/**
+ * The route's path pattern with ASCII letters folded, compiled; null when it does not compile (then the encoded-slash
+ * rule refuses, fail closed). A literal letter `x` becomes the class `[xX]`; every class is folded by foldedClassBody;
+ * escapes, group openers with their capture names, quantifiers and every other character are copied as written. A
+ * literal and a one-letter class are one VM instruction each and a class stays one class, so the program has the same
+ * shape and weight as the original and compiles whenever it does. Matches exactly the inputs that equal, up to ASCII
+ * letter case, an input the original matches; in particular every input the original matches.
+ */
+function foldedPattern(src: string): CompiledPattern | null {
+  let out = '';
+  for (let i = 0; i < src.length;) {
+    const c = src[i]!;
+    if (c === '\\') {
+      out += src.slice(i, i + 2);
+      i += 2;
+    } else if (c === '[') {
+      const end = classEnd(src, i);
+      if (end < 0) return null;
+      out += `[${foldedClassBody(src.slice(i + 1, end))}]`;
+      i = end + 1;
+    } else if (src.startsWith('(?<', i)) {
+      const close = src.indexOf('>', i);
+      if (close < 0) return null;
+      out += src.slice(i, close + 1);
+      i = close + 1;
+    } else {
+      out += isAsciiLetter(c) ? `[${c}${otherCase(c)}]` : c;
+      i += 1;
+    }
+  }
+  const r = compilePattern(out, 'path');
+  return r.ok ? r.pattern : null;
+}
+
+/**
+ * The encoded_slash_class rule (amendment A-M15, as built). `src` is a path pattern that COMPILED and `name` one of its
+ * captures. Returns the index (in `pathname.split('/')`) of the segment the capture occupies in every match, or null
+ * when the capture is not eligible. Eligible exactly when:
+ *  - it is a whole path segment: written right after a literal '/' and followed by a literal '/' or the end of the
+ *    pattern (so it is never part of a segment, never next to another capture, and never inside a group);
+ *  - its body has no group, no alternative and no '/' (so it never matches a raw '/'; the dialect already keeps '/' out
+ *    of every class), and at least one class, every class admitting '%' (`\d` does not);
+ *  - every '/' before it is a plain top-level literal with no quantifier (so its segment index is fixed).
+ * Then the capture's span in a matched pathname is exactly that segment, which is what checkRequest relies on (the VM
+ * reports capture strings, not offsets). In the dialect `<` appears only in a named group's opener, so the opener found
+ * is the capture's.
+ */
+function wholeSegmentOf(src: string, name: string): number | null {
+  const open = `(?<${name}>`;
+  const at = src.indexOf(open);
+  if (at <= 0 || src[at - 1] !== '/') return null;
+  let depth = 0;
+  let slashes = 0;
+  for (let i = 0; i < at; i++) {
+    const c = src[i]!;
+    if (c === '[') {
+      const end = classEnd(src, i);
+      if (end < 0) return null;
+      i = end;
+      continue;
+    }
+    let slash: boolean;
+    if (c === '\\') {
+      slash = src[i + 1] === '/';
+      i++;
+    } else if (c === '(') {
+      depth++;
+      continue;
+    } else if (c === ')') {
+      depth--;
+      continue;
+    } else {
+      slash = c === '/';
+    }
+    if (!slash) continue;
+    const next = src[i + 1];
+    if (depth !== 0 || next === '?' || next === '*' || next === '+' || next === '{') return null;
+    slashes++;
+  }
+  if (depth !== 0) return null;
+  let i = at + open.length;
+  let classes = 0;
+  for (;; i++) {
+    const c = src[i];
+    if (c === undefined) return null;
+    if (c === ')') break;
+    if (c === '(' || c === '|' || c === '/') return null;
+    if (c === '\\') {
+      if (src[i + 1] === '/' || src[i + 1] === 'd') return null;
+      i++;
+      continue;
+    }
+    if (c === '[') {
+      const end = classEnd(src, i);
+      if (end < 0) return null;
+      const probe = compilePattern(`/${src.slice(i, end + 1)}`, 'path');
+      if (!probe.ok || execPattern(probe.pattern, '/%').captures === null) return null;
+      classes++;
+      i = end;
+    }
+  }
+  if (classes === 0) return null;
+  const rest = src.slice(i + 1);
+  if (rest !== '' && rest[0] !== '/' && !rest.startsWith('\\/')) return null;
+  return slashes;
 }
 
 function pointerOrFixed(v: unknown, fixed: string): v is string | { json: string } {
@@ -761,7 +955,13 @@ export interface ParsedTarget {
   readonly query: string | null;
   /** Each `key=value` pair in order: the key DECODED (it must decode to a QUERY_KEY_RE key), the value raw. */
   readonly pairs: readonly (readonly [string, string])[];
+  /** Only with the `encodedSlash` option (amendment A-M15): the offset in `pathname` of every uppercase `%2F` it
+   *  tolerated, in order (empty when there is none). Absent without the option. */
+  readonly encodedSlashes?: readonly number[];
 }
+/** parseTarget options. `encodedSlash`: tolerate an uppercase `%2F` in the pathname (and report where), for a route
+ *  that declares `encodedSlash` captures; checkRequest then requires each one inside such a capture. */
+export interface TargetOptions { readonly encodedSlash?: boolean }
 export type TargetResult = { readonly ok: true; readonly target: ParsedTarget } | { readonly ok: false; readonly rule: TargetRule };
 
 const PATH_CHARS: ReadonlySet<string> = new Set(PATH_ALPHABET);
@@ -803,8 +1003,31 @@ function decodes(s: string): boolean {
  * a '.' or '..' segment; an empty segment other than a trailing one; a second '?'; an empty query; an empty pair; a pair
  * without '='; a key that does not DECODE to a QUERY_KEY_RE key (so `%24top` is the key `$top`, and `send%55pdates` is
  * the core key `sendUpdates`); more than MAX_QUERY_PAIRS pairs. Never throws.
+ *
+ * With `o.encodedSlash` (amendment A-M15) exactly one thing differs: a target refused ONLY because of uppercase `%2F`
+ * escapes in its pathname is accepted, with their offsets in `encodedSlashes`. Precisely: when the strict parse refuses
+ * with path_encoded_separator, the pathname is parsed again with every uppercase `%2F` read as the ordinary escape
+ * `%2B` (same length, no '/', so every other rule sees the same segments and positions); if that passes, the ORIGINAL
+ * strings are returned with the offsets, else the strict refusal (today's rule) is returned. So lowercase `%2f`, `%5C`,
+ * `%2E`, `%25`, and every other problem keep their strict outcome, and the query is never affected (a query value
+ * already admits `%2F`; a key that decodes to '/' is query_key_invalid as before).
  */
-export function parseTarget(path: unknown): TargetResult {
+export function parseTarget(path: unknown, o?: TargetOptions): TargetResult {
+  const strict = parseStrict(path);
+  if (o === undefined || o.encodedSlash !== true) return strict;
+  if (strict.ok) return freeze({ ok: true, target: freeze({ ...strict.target, encodedSlashes: freeze([] as number[]) }) });
+  if (strict.rule !== 'path_encoded_separator' || typeof path !== 'string') return strict;
+  const q = path.indexOf('?');
+  const pathname = q < 0 ? path : path.slice(0, q);
+  const offsets: number[] = [];
+  for (let i = pathname.indexOf('%2F'); i >= 0; i = pathname.indexOf('%2F', i + 3)) offsets.push(i);
+  if (offsets.length === 0) return strict;
+  const relaxed = parseStrict(pathname.split('%2F').join('%2B') + (q < 0 ? '' : path.slice(q)));
+  if (!relaxed.ok) return strict;
+  return freeze({ ok: true, target: freeze({ ...relaxed.target, pathname, encodedSlashes: freeze(offsets) }) });
+}
+
+function parseStrict(path: unknown): TargetResult {
   const bad = (rule: TargetRule): TargetResult => freeze({ ok: false, rule });
   if (typeof path !== 'string') return bad('path_not_string');
   if (path.length === 0 || path.length > MAX_TARGET) return bad(path.length === 0 ? 'path_not_rooted' : 'path_too_long');
@@ -994,6 +1217,126 @@ function requestFields(req: object): RequestFields | null {
   return out;
 }
 
+const ENCODED_SLASH_OPTION: TargetOptions = freeze({ encodedSlash: true });
+
+/** `s` with every run of '/' collapsed to one and a trailing '/' dropped (what a normalizing server would address). */
+function collapsedPath(s: string): string {
+  let out = '';
+  for (let i = 0; i < s.length; i++) if (s[i] !== '/' || out[out.length - 1] !== '/') out += s[i];
+  return out.length > 1 && out[out.length - 1] === '/' ? out.slice(0, -1) : out;
+}
+
+/**
+ * The request rule of amendment A-M15, run right after the route's pattern matched a pathname in which parseTarget
+ * tolerated uppercase `%2F` escapes at `offsets`. Returns null when every one is acceptable, else
+ * path_encoded_separator (today's reason for every such request). Acceptable exactly when:
+ *  1. each `%2F` lies inside the segment of a capture the route declared (compile-time: a whole segment at a fixed
+ *     index, so the segment IS the capture's matched span; checked against the VM's capture string too);
+ *  2. no declared capture holding one decodes to nothing but '/' (an id that is only `%2F` would address the parent);
+ *  3. with those capture segments percent-decoded (every escape in them, so `%2F` becomes '/' and `%24` '$'), the
+ *     pathname has no '.' or '..' segment, and no declared capture, decoded, has a dot-like segment (dotLikeCapture:
+ *     `...`, `..%20`, `..;x`, fullwidth dots; a segment that merely contains a dot is fine);
+ *  4. neither that decoded pathname nor its collapsed form (runs of '/' as one, no trailing '/') matches ANOTHER route
+ *     of the same endpoint, of any method, exactly OR up to ASCII letter case (the route's `folded` pattern): an id such
+ *     as `x/childFolders`, `x/ChildFolders`, `x/$Value` or `INBOX/` would address a sibling route on a server that
+ *     decodes and reads segment names case-insensitively. Cost: two linear VM runs per route and form, at most
+ *     4 × MAX_ROUTES_PER_ENDPOINT.
+ * The decoded forms are only compared, never sent: the target is sent exactly as given.
+ */
+function encodedSlashRule(m: ManifestInternals, route: CRoute, pathname: string, offsets: readonly number[],
+  captures: Readonly<Record<string, string>>): RefusalRule | null {
+  const segs = pathname.split('/');
+  const starts: number[] = [];
+  let at = 0;
+  for (const s of segs) { starts.push(at); at += s.length + 1; }
+  const declared: number[] = [];
+  for (const [name, k] of route.slashSegments) {
+    if (k >= segs.length || segs[k] !== captures[name]) return 'path_encoded_separator';
+    declared.push(k);
+  }
+  for (const o of offsets) {
+    let k = 0;
+    while (k + 1 < starts.length && starts[k + 1]! <= o) k++;
+    if (!declared.includes(k) || o + 3 > starts[k]! + segs[k]!.length) return 'path_encoded_separator';
+  }
+  const decodedSegs = segs.map((s, k) => {
+    if (!declared.includes(k) || !s.includes('%2F')) return s;
+    let d: string;
+    try {
+      d = percentDecode(s);
+    } catch {
+      return null;
+    }
+    return d.split('/').join('') === '' ? null : d;
+  });
+  if (decodedSegs.includes(null)) return 'path_encoded_separator';
+  const decoded = decodedSegs.join('/');
+  if (decoded.split('/').some((s) => s === '.' || s === '..')) return 'path_encoded_separator';
+  if (dotLikeCapture(route, captures)) return 'path_encoded_separator';
+  const collapsed = collapsedPath(decoded);
+  for (const other of m.routes.values()) {
+    if (other.endpoint !== route.endpoint || other.name === route.name) continue;
+    if (execPattern(other.pattern, decoded).captures !== null || execPattern(other.pattern, collapsed).captures !== null) {
+      return 'path_encoded_separator';
+    }
+    // The same comparison up to ASCII letter case (Graph reads path segment names case-insensitively, so `x/Messages`
+    // addresses what `x/messages` does). Run IN ADDITION to the exact one above, so it can only refuse more.
+    const folded = other.folded;
+    if (folded === null || execPattern(folded, decoded).captures !== null || execPattern(folded, collapsed).captures !== null) {
+      return 'path_encoded_separator';
+    }
+  }
+  return null;
+}
+
+/**
+ * Code points a normalizing server could read as '.', for the dot-like segment rule: U+002E FULL STOP itself; those whose
+ * NFKC form is one or more full stops (U+FF0E FULLWIDTH FULL STOP, U+FE52 SMALL FULL STOP, U+2024 ONE DOT LEADER → '.';
+ * U+2025 TWO DOT LEADER → '..'; U+2026 HORIZONTAL ELLIPSIS → '...'); and the ideographic full stops that UTS #46 (IDNA
+ * mapping) maps to '.' (U+3002 IDEOGRAPHIC FULL STOP; U+FF61 HALFWIDTH IDEOGRAPHIC FULL STOP, also NFKC → U+3002). A
+ * closed list: nothing is normalized here, each code point is only compared.
+ */
+const DOT_LIKE: ReadonlySet<number> = new Set([0x2e, 0xff0e, 0xfe52, 0x2024, 0x2025, 0x2026, 0x3002, 0xff61]);
+const SPACE = 0x20;
+const SEMICOLON = 0x3b;
+
+/**
+ * True when one decoded path segment could be read as a dot-segment by a server that normalizes: its part before the
+ * first ';' (a path parameter, `..;x`, which some servers strip; the whole segment when there is none) consists only of
+ * DOT_LIKE code points and U+0020 spaces (which some servers trim) and has at least one DOT_LIKE code point. So `...`,
+ * `.. `, `..;`, `..;x`, ` ..`, `. .` and fullwidth `．．` are dot-like; `a.b`, `.hidden`, `..a`, ` ` and `;..` are not.
+ */
+function dotLikeSegment(s: string): boolean {
+  let dots = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === SEMICOLON) break;
+    if (setHas(DOT_LIKE, c)) dots++;
+    else if (c !== SPACE) return false;
+  }
+  return dots > 0;
+}
+
+/**
+ * The dot-like segment rule of routes that declare `encodedSlash` (bearer endpoints only; no other route runs it): true
+ * when a declared capture, percent-decoded and split at '/', has a dot-like segment (dotLikeSegment). encodedSlashRule
+ * runs it for a request with a tolerated `%2F` (refusal path_encoded_separator); checkRequest runs it for one without
+ * (the id is then one segment; refusal path_dot_segment). An undecodable capture counts as dot-like (refused;
+ * parseTarget already refuses one).
+ */
+function dotLikeCapture(route: CRoute, captures: Readonly<Record<string, string>>): boolean {
+  for (const [name] of route.slashSegments) {
+    let d: string;
+    try {
+      d = percentDecode(captures[name] ?? '');
+    } catch {
+      return true;
+    }
+    if (d.split('/').some(dotLikeSegment)) return true;
+  }
+  return false;
+}
+
 /**
  * Checks one request of a connector against the bound checker, in the order of D§6.2: route (and that it belongs to
  * `endpoint`), method (exact, case-sensitive), target (parseTarget), path pattern (anchored, linear-time VM), captures
@@ -1019,11 +1362,22 @@ export function checkRequest(checker: BoundChecker, endpoint: string, req: HttpR
     if (f.method !== route.method) return refuse('method_mismatch', routeName);
 
     // Target and path pattern
-    const t = parseTarget(f.path);
+    const t = parseTarget(f.path, route.slashSegments.length > 0 ? ENCODED_SLASH_OPTION : undefined);
     if (!t.ok) return refuse(t.rule, routeName);
     const { pathname, query: rawQuery, pairs } = t.target;
+    const slashes = t.target.encodedSlashes ?? [];
     const run = execPattern(route.pattern, pathname);
-    if (run.captures === null) return refuse('path_unmatched', routeName);
+    // A tolerated `%2F` in a path the route does not match keeps today's reason (the strict parse refused it first).
+    if (run.captures === null) return refuse(slashes.length > 0 ? 'path_encoded_separator' : 'path_unmatched', routeName);
+    if (slashes.length > 0) {
+      const slashRule = encodedSlashRule(b.m, route, pathname, slashes, run.captures);
+      if (slashRule !== null) return refuse(slashRule, routeName);
+    } else if (route.slashSegments.length > 0 && dotLikeCapture(route, run.captures)) {
+      // The same dot-like rule for an id WITHOUT `%2F` on a route that declares `encodedSlash` (only such routes run it):
+      // a whole id a normalizing server could read as a dot-segment (`...`, `..;x`, `..%20`, fullwidth dots) is refused
+      // with the target rule for dot-segments.
+      return refuse('path_dot_segment', routeName);
+    }
     const captures: Record<string, Capture> = nullObject<Record<string, Capture>>();
     for (const name of route.pattern.captures) {
       const raw = run.captures[name] ?? '';

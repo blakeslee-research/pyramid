@@ -8,7 +8,12 @@
 // descriptions, notes, attachment text — the only unbounded strings) are shortened evenly, each marked
 // `truncated: true` with `originalChars`, and the envelope gains `"resultTruncated": true`. The output stays valid
 // JSON. If even empty text fields do not fit, the call fails with `too_large` and a hint to lower `limit`/`maxChars`.
+// A text cut from the end keeps its start; a body that already keeps its start and its end around the middle marker
+// (UntrustedText.middleCut) is re-cut around that marker instead (recutMiddle), so it still ends with the email's end;
+// a body that is the email's whole text through its end (UntrustedText.wholeText) is cut as start + middle marker + end
+// (cutWholeForCap). Neither flag is ever rendered.
 import type { CallToolResult } from '@modelcontextprotocol/server';
+import { cutWholeForCap, recutMiddle } from '../core/body-text';
 import { sanitizeText, sanitizeTree, truncateChars } from '../core/content';
 import { BridgeError, toToolError } from '../core/errors';
 import { LIMITS } from '../core/limits';
@@ -31,11 +36,15 @@ function isUntrustedText(v: unknown): v is { kind: 'untrusted'; text: string; tr
   return o.kind === 'untrusted' && typeof o.text === 'string';
 }
 
+/** How the size cap shortens a text that keeps its end: a head-and-tail body (`middleCut`), a whole body (`wholeText`). */
+type EndCut = 'middle' | 'whole';
+
 /**
  * Deep copy that renders UntrustedText values and sanitizes keys; collects the rendered text nodes so the size
- * guard can shorten them. Cycles or excessive depth fail closed (internal).
+ * guard can shorten them, and in `ends` the nodes of head-and-tail bodies (`middleCut: true`) and of whole bodies
+ * (`wholeText: true`); neither flag is rendered. Cycles or excessive depth fail closed (internal).
  */
-function prepare(v: unknown, texts: RenderedText[]): unknown {
+function prepare(v: unknown, texts: RenderedText[], ends: Map<RenderedText, EndCut>): unknown {
   const seen = new WeakSet<object>();
   const walk = (x: unknown, depth: number): unknown => {
     if (x === null || typeof x !== 'object') return x;
@@ -45,6 +54,9 @@ function prepare(v: unknown, texts: RenderedText[]): unknown {
       const original = typeof x.originalChars === 'number' && Number.isFinite(x.originalChars) ? x.originalChars : text.length;
       const node: RenderedText = x.truncated === true ? { text, truncated: true, originalChars: original } : { text, truncated: false };
       texts.push(node);
+      const flags = x as { middleCut?: unknown; wholeText?: unknown };
+      if (flags.middleCut === true) ends.set(node, 'middle');
+      else if (flags.wholeText === true) ends.set(node, 'whole');
       return node;
     }
     seen.add(x);
@@ -62,15 +74,22 @@ function prepare(v: unknown, texts: RenderedText[]): unknown {
   return walk(v, 0);
 }
 
-/** Applies the per-text character cap `cap` to every node (marking the shortened ones). */
-function capTexts(nodes: RenderedText[], originals: string[], cap: number): void {
+/**
+ * Applies the per-text character cap `cap` to every node (marking the shortened ones). A head-and-tail body keeps its
+ * start, the marker and its end (recutMiddle); a whole body keeps its start, a new marker and its end once the cap is at
+ * least 1,000 (cutWholeForCap); every other text keeps its start. Every shortening is non-decreasing in `cap` (each
+ * output for cap + 1 contains the output for cap, or is the whole text, and is never shorter once escaped), which the
+ * search for the largest cap that fits relies on.
+ */
+function capTexts(nodes: RenderedText[], originals: string[], cap: number, ends: ReadonlyMap<RenderedText, EndCut>): void {
   nodes.forEach((n, i) => {
     const full = originals[i]!;
     if (full.length <= cap) {
       n.text = full;
       return;
     }
-    n.text = truncateChars(full, cap).text;
+    const end = ends.get(n);
+    n.text = end === 'middle' ? recutMiddle(full, cap).text : end === 'whole' ? cutWholeForCap(full, cap).text : truncateChars(full, cap).text;
     if (!n.truncated) {
       n.truncated = true;
       n.originalChars = full.length;
@@ -96,7 +115,8 @@ export function renderSuccess(tool: string, data: unknown, nonce: string, maxCha
     throw new BridgeError('internal');
   }
   const copyNodes: RenderedText[] = [];
-  const tree = prepare(sanitized, copyNodes);
+  const endNodes = new Map<RenderedText, EndCut>();
+  const tree = prepare(sanitized, copyNodes, endNodes);
   const plain = PLAIN_TOOLS.has(tool);
 
   const build = (truncated: boolean): string => plain
@@ -117,7 +137,7 @@ export function renderSuccess(tool: string, data: unknown, nonce: string, maxCha
     let best = -1;
     while (lo <= hi) {
       const mid = Math.floor((lo + hi) / 2);
-      capTexts(copyNodes, originals, mid);
+      capTexts(copyNodes, originals, mid, endNodes);
       if (build(true).length <= maxChars) {
         best = mid;
         lo = mid + 1;
@@ -126,7 +146,7 @@ export function renderSuccess(tool: string, data: unknown, nonce: string, maxCha
       }
     }
     if (best >= 0) {
-      capTexts(copyNodes, originals, best);
+      capTexts(copyNodes, originals, best, endNodes);
       out = build(true);
       if (out.length <= maxChars) return textResult(out);
     }

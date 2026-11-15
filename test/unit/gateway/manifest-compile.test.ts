@@ -483,3 +483,115 @@ describe('the iCloud presets reuse the generic route lists unchanged', () => {
     });
   }
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// D4c-mail-3 (amendment A-M15): the `encodedSlash` declaration over the real declarations.
+
+describe('encodedSlash in the registry declarations', () => {
+  const declared = (d: ConnectorManifestDecl): string[] =>
+    endpointsOf(d).flatMap((e) => e.routes.filter((r) => r.encodedSlash !== undefined).map((r) => `${e.name} ${r.name} ${r.encodedSlash!.join(',')}`));
+
+  it('only graph-mail declares it, on exactly its six provider-id routes (never the well-known or folders route)', () => {
+    expect(DECLS.filter(([, d]) => declared(d).length > 0).map(([id]) => id)).toEqual(['graph-mail']);
+    expect(declared(decl('graph-mail'))).toEqual([
+      'graph folder-children folder', 'graph folder-get folder', 'graph messages-list folder',
+      'graph message-meta message', 'graph message-raw message', 'graph attachments message',
+    ]);
+  });
+
+  it('all eight declarations still compile and bind (the fixed-host ones with empty settings)', () => {
+    for (const [id, d] of DECLS) {
+      const r = compileManifest(d, PUBLIC);
+      expect(r.ok ? [] : r.problems, id).toEqual([]);
+    }
+    for (const id of ['icloud-mail', 'graph-mail', 'gmail-mail', 'icloud-calendar', 'icloud-contacts'] as const) {
+      expect(bindSettings(compiled(id), {}).ok, id).toBe(true);
+    }
+  });
+
+  it('declared on any capture of a DAV declaration (basic auth), it does not compile: encoded_slash_not_bearer', () => {
+    for (const id of ['caldav', 'carddav', 'icloud-calendar', 'icloud-contacts']) {
+      const d = decl(id);
+      for (const r of endpointsOf(d)[0]!.routes) {
+        const pc = compilePattern(r.path, 'path');
+        if (!pc.ok || pc.pattern.captures.length === 0) continue;
+        const forged = { ...d, egress: { ...d.egress, http: [{ ...endpointsOf(d)[0]!, routes: [{ ...r, encodedSlash: [pc.pattern.captures[0]!] }] }] } };
+        const res = compileManifest(forged, PUBLIC);
+        expect(res.ok, `${id} ${r.name}`).toBe(false);
+        if (!res.ok) expect(res.problems.map((p) => p.code), `${id} ${r.name}`).toContain('encoded_slash_not_bearer');
+      }
+    }
+  });
+
+  it('the Graph id captures meet the whole-segment rule; the well-known capture (an alternative) does not', () => {
+    const g = decl('graph-mail');
+    const ep = endpointsOf(g)[0]!;
+    const withOnly = (name: string, cap: string): unknown => ({ ...g, egress: { ...g.egress, http: [{ ...ep, routes: ep.routes.filter((r) => r.name === name).map((r) => ({ ...r, encodedSlash: [cap] })) }] } });
+    for (const [name, cap] of [['folder-children', 'folder'], ['folder-get', 'folder'], ['messages-list', 'folder'], ['message-meta', 'message'], ['message-raw', 'message'], ['attachments', 'message']]) {
+      expect(compileManifest(withOnly(name!, cap!), PUBLIC).ok, name).toBe(true);
+    }
+    const wk = compileManifest(withOnly('well-known', 'folder'), PUBLIC);
+    expect(wk.ok ? [] : wk.problems.map((p) => p.code)).toEqual(['encoded_slash_class']);
+    // Gmail's ids are hex and its label ids `[A-Za-z0-9_-]`: no class admits '%', so neither could declare it.
+    const gm = decl('gmail-mail');
+    const gep = endpointsOf(gm)[0]!;
+    const forged = { ...gm, egress: { ...gm.egress, http: [{ ...gep, routes: gep.routes.map((r) => (r.name === 'message' ? { ...r, encodedSlash: ['message'] } : r)) }] } };
+    const res = compileManifest(forged, PUBLIC);
+    expect(res.ok ? [] : res.problems.map((p) => p.code)).toEqual(['encoded_slash_class']);
+  });
+});
+
+// =====================================================================================================================
+// The per-call request ceiling (limits.requestsPerCall) in the registry declarations: set by the two linked work-mail
+// declarations only, each to the exact maximum the replaced code could send in one tool call (its derivation pinned from
+// that code's own caps, read from the frozen oracle copies and the live limits), absent from the other six.
+import { LIMITS as CORE_LIMITS } from '../../../src/core/limits';
+import { GRAPH_FOLDER_REQUESTS_MAX as GRAPH_WALK_CAP, GRAPH_ROLES as GRAPH_ROLE_LIST } from '../../../src/protocols/mailrest/graph';
+
+const ORACLES = import.meta.glob('../../oracle/linked-*-head.ts', { query: '?raw', import: 'default', eager: true }) as Record<string, string>;
+const oracleSource = (name: string): string => Object.entries(ORACLES).find(([k]) => k.endsWith(name))![1];
+
+describe('limits.requestsPerCall in the registry declarations', () => {
+  it('the two linked declarations\' limits, exactly (the ceiling beside the fan-out, timeout and response cap)', () => {
+    expect(decl('graph-mail').limits).toEqual({ concurrency: 7, requestMs: 20_000, maxResponseBytes: 4_194_304, requestsPerCall: 66 });
+    expect(decl('gmail-mail').limits).toEqual({ concurrency: 5, requestMs: 20_000, maxResponseBytes: 6_291_456, requestsPerCall: 52 });
+  });
+
+  it('no other declaration sets it (the iCloud mail, IMAP, calendar and contacts handles are unbounded by it, as before)', () => {
+    expect(DECLS.filter(([, d]) => d.limits.requestsPerCall !== undefined).map(([id]) => id).sort()).toEqual(['gmail-mail', 'graph-mail']);
+    for (const id of ['icloud-mail', 'imap', 'caldav', 'carddav', 'icloud-calendar', 'icloud-contacts']) expect('requestsPerCall' in decl(id).limits, id).toBe(false);
+  });
+
+  it('graph-mail: 66 = the folder walk\'s request cap (60) + the six well-known reads, the largest tool (mail_list_folders)', () => {
+    // The replaced code's caps, as it stated them (the frozen oracle copy of src/linked/graph.ts) and as the connector keeps them.
+    const src = oracleSource('linked-graph-head.ts');
+    expect(src).toContain('const GRAPH_FOLDER_REQUESTS_MAX = 60;');
+    expect(src).toContain('if (++requests > GRAPH_FOLDER_REQUESTS_MAX) throw');   // the 61st is refused before it is sent
+    expect(GRAPH_WALK_CAP).toBe(60);
+    expect(GRAPH_ROLE_LIST).toHaveLength(6);
+    const perTool = {
+      mail_list_folders: GRAPH_WALK_CAP + GRAPH_ROLE_LIST.length,
+      mail_search: Math.max(GRAPH_WALK_CAP, 1) + 1,     // the folder by path (the walk) or by role (one read), then one page
+      mail_get: 5,                                       // metadata, parent folder, raw (tried), structured form, attachment list
+      mail_get_attachment: 3,                            // metadata, parent folder, raw
+    };
+    expect(perTool).toEqual({ mail_list_folders: 66, mail_search: 61, mail_get: 5, mail_get_attachment: 3 });
+    expect(decl('graph-mail').limits.requestsPerCall).toBe(Math.max(...Object.values(perTool)));
+  });
+
+  it('gmail-mail: 52 = the label listing + one message-id page + one metadata read per hit (the search limit, 50), the largest tool (mail_search)', () => {
+    const src = oracleSource('linked-gmail-head.ts');
+    expect(src).toContain('LIMITS.linkedFolderCountsMax');
+    expect(src).toContain('.slice(0, a.limit)');
+    expect(CORE_LIMITS.linkedFolderCountsMax).toBe(50);
+    expect(CORE_LIMITS.mailSearchMax).toBe(50);
+    const perTool = {
+      mail_list_folders: 1 + CORE_LIMITS.linkedFolderCountsMax,     // the label listing and the capped label-count reads
+      mail_search: 1 + 1 + CORE_LIMITS.mailSearchMax,                // the label listing, one page, one read per listed id
+      mail_get: 3,                                                    // minimal, raw (tried), full
+      mail_get_attachment: 2,                                         // minimal, raw
+    };
+    expect(perTool).toEqual({ mail_list_folders: 51, mail_search: 52, mail_get: 3, mail_get_attachment: 2 });
+    expect(decl('gmail-mail').limits.requestsPerCall).toBe(Math.max(...Object.values(perTool)));
+  });
+});
