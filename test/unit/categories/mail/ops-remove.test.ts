@@ -848,5 +848,5 @@ describe('the routing decisions equal the old service\'s over generated folder s
     expect(refused).toBeGreaterThan(900);
     expect(compared - refused).toBeGreaterThan(900);
     expect(moved).toBeGreaterThan(900);
-  });
+  }, 60_000); // CPU-bound (~2 s alone): its own budget so the full parallel suite cannot push it past vitest's 5 s default
 });

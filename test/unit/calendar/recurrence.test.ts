@@ -116,7 +116,7 @@ describe('long-lived ordinary rules are expanded in full', () => {
     expect(run(ics, inside, inside + 5 * 86_400_000).occ).toHaveLength(5);
     const beyond = start + (LIMITS.expansionMaxIterations + 10) * 86_400_000;
     expect(run(ics, beyond, beyond + 5 * 86_400_000)).toMatchObject({ occ: [], hits: 1 });
-  });
+  }, 60_000); // CPU-bound (~2.5 s alone): its own budget so the full parallel suite cannot push it past vitest's 5 s default
 
   it.each([['30', 1996], ['60', 1966]])('a daily rule that started %s years ago yields exactly 90 instances', (_y, year) => {
     const ics = calendar(vevent([

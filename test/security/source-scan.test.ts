@@ -311,7 +311,7 @@ describe('the scanned file set', () => {
 describe('source rules hold for every file in src/', () => {
   it('has no violations', () => {
     expect(runRule(FILES, scanFile)).toEqual([]);
-  });
+  }, 60_000); // CPU-bound (~2 s alone): its own budget so the full parallel suite cannot push it past vitest's 5 s default
 
   it('egress.ts really is the one module with cloudflare:sockets and the fetch call', () => {
     const egress = stripSource(FILES.get('src/core/egress.ts')!);
