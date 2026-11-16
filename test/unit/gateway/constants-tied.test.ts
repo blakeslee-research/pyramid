@@ -368,3 +368,32 @@ describe('the restated account-id and tag rules agree with the config model', ()
     }
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// D4c-calendar (C§23.5, C§23.7): the transport below the calendar handles is today's DavClient (DavClient.send), which
+// ignores the handle's timeout and response limit and passes its own constants on every attempt (LIMITS.davRequestMs,
+// capped by the time left, and LIMITS.davMaxResponseBytes). So each calendar declaration's request time must be
+// LIMITS.davRequestMs and every one of its routes' response limits LIMITS.davMaxResponseBytes: otherwise the handle would
+// state a bound the transport does not keep (and, since the handle no longer measures a decoded DAV body again, the
+// transport's cap IS the route limit). Imported dynamically, so this file's import block stays as it was.
+describe('the calendar declarations\' request time and response limits are the DAV client\'s', () => {
+  it('requestMs = LIMITS.davRequestMs; the declared response limit and every route\'s = LIMITS.davMaxResponseBytes; the client passes exactly those', async () => {
+    const { LIMITS } = await import('../../../src/core/limits');
+    for (const id of ['caldav', 'icloud-calendar'] as const) {
+      const d = CONNECTOR_DECLS[id] as ConnectorManifestDecl;
+      expect(d.limits.requestMs, id).toBe(LIMITS.davRequestMs);
+      expect(d.limits.maxResponseBytes, id).toBe(LIMITS.davMaxResponseBytes);
+      const routes = (d.egress.http ?? []).flatMap((e) => e.routes);
+      expect(routes.map((r) => r.name).sort(), id).toEqual([
+        'calendar-probe', 'event-create', 'event-delete', 'event-etag', 'event-get', 'event-put', 'events-query', 'home-list', 'home-set', 'principal',
+      ]);
+      for (const r of routes) expect(r.maxResponseBytes ?? d.limits.maxResponseBytes, `${id} ${r.name}`).toBe(LIMITS.davMaxResponseBytes);
+    }
+    expect(LIMITS.davRequestMs).toBe(20_000);
+    expect(LIMITS.davMaxResponseBytes).toBe(8 * 1024 * 1024);
+    // The one egress call the client makes (exchange, which send uses) passes those two constants.
+    const client = (import.meta.glob('/src/protocols/dav/client.ts', { query: '?raw', import: 'default', eager: true }) as Record<string, string>)['/src/protocols/dav/client.ts']!;
+    expect(client.match(/this\.o\.egress\.davFetch\(/g)).toHaveLength(1);
+    expect(client).toContain('timeoutMs: Math.min(LIMITS.davRequestMs, remaining), maxResponseBytes: LIMITS.davMaxResponseBytes,');
+  });
+});

@@ -13,7 +13,8 @@
 //                          -> the canonical mailbox name (today's `folder` / `moveTo` string)
 // Nothing else decodes: a folder of a linked account (`f2.m365.…`, `f2.gmail.…`) is not mapped in this step (container
 // resolution against a listing arrives with the new tool surface), another kind letter or version is not a v2 id here, and
-// `p2.` cursors are not ids at all (the cursor schema refuses them as invalid_input{cursor}).
+// `p2.` cursors are not ids at all (the cursor schema refuses them as invalid_input{cursor}). The calendar kinds `k2.` and
+// `e2.` are decoded by their own functions, at the end of this file, never by decodeGlobalId.
 //
 // ACCOUNTS. The account segment names the account exactly as the gateway names it: `icloud` (the session account of
 // src/gateway/accounts.ts) and the linked accounts, whose account id is their provider kind (`m365`, `gmail`). They are
@@ -31,8 +32,9 @@
 // restated here, not imported, so the MCP layer's import closure does not load the category module (its DTO schemas, the
 // category kit and the gateway kit) on every request. test/unit/gateway/ids.test.ts ties the two.
 import { b64urlDecode, b64urlEncode } from '../core/crypto';
-import { decodeGmailMessageId, decodeM365MessageId, ID_PATTERNS, type MailAccount } from '../core/ids';
+import { decodeGmailMessageId, decodeM365MessageId, decodePathId, ID_PATTERNS, type MailAccount } from '../core/ids';
 import { freeze, regExpExec, regExpTest, utf8Decode } from '../core/intrinsics';
+import { isValidPath } from '../protocols/dav/href';
 import { unpackMailboxLocal, unpackMessageLocal } from '../protocols/imap/local-id';
 
 /** The id kinds this decoder knows, with their letters (the mail category module's idKinds, tied by a test). */
@@ -153,4 +155,67 @@ export function legacyFolderFromV2(value: unknown): string | null {
   const p = decodeGlobalId(value);
   if (p === null || p.kind !== 'folder' || p.account !== 'icloud') return null;
   return legacyFromV2(p);
+}
+
+// =====================================================================================================================
+// Calendar and event ids: decoded on input only, exactly like the mail ids above
+//
+// THE FORMS ACCEPTED NOW (pinned by test/unit/gateway/ids.test.ts, because the next tool surface must emit exactly these):
+//   k2.icloud.<P>  P = b64url(utf8 calendar collection path): today's `k1.` payload byte for byte  -> `k1.` + P
+//   e2.icloud.<P>  P = b64url(utf8 event resource path): today's `e1.` payload byte for byte       -> `e1.` + P
+// A second-format id names exactly the resource of the first-format id of the same path. The calendar tools' input schemas
+// (src/mcp/schemas.ts CalendarIdZ, EventIdZ) translate it before today's schema validates it, so the calendar service, the
+// idempotency fingerprint and the audit row see only the first-format id. Nothing emits this form.
+//
+// ACCOUNTS. `icloud` only: today's calendar tools serve the legacy iCloud account alone (the calendar call entry maps that
+// account, and no other, to its connector). An id naming any other account is not translated.
+//
+// STRICTNESS. Exact prefix and separators (one regular expression, executed with the captured RegExp exec); the payload in
+// today's `k1.`/`e1.` payload grammar (`[A-Za-z0-9_-]{4,1400}`, so every length cap is today's); canonical base64url and
+// valid UTF-8 (canonicalText above); the decoded path well-formed for the calendar connector, whose locals are DAV paths:
+// it passes the DAV path rules (isValidPath, src/protocols/dav/href.ts: the first rule the calendar service applies to a
+// decoded id) and ends as its kind must (a calendar collection with '/', an event resource with '.ics' in any letter case;
+// every id the calendar tools return has such a path); and the first-format id matching today's pattern and decoding back
+// to the same path with today's decoder. A value that is not accepted is null (nothing throws, nothing is echoed), and the
+// schema then refuses the string as given, exactly as it refuses any other malformed id of that field today.
+//
+// KIND LETTERS. `k` and `e` are the calendar category module's id kinds (src/categories/calendar/module.ts idKinds),
+// restated here, not imported, for the reason given for `m` and `f` in the header; test/unit/gateway/ids.test.ts ties
+// the two. decodeGlobalId above decodes the mail kinds only and refuses these letters.
+
+/** The calendar id kinds decoded here, with their letters (the calendar category module's idKinds, tied by a test). */
+export const V2_CALENDAR_ID_KINDS: { readonly calendar: 'k'; readonly event: 'e' } = freeze({ calendar: 'k', event: 'e' } as const);
+
+/** `<k|e>2.icloud.<payload>`, the payload in today's `k1.`/`e1.` grammar. Module-private (see GLOBAL_ID). */
+const CALENDAR_GLOBAL_ID = /^([ke])2\.icloud\.([A-Za-z0-9_-]{4,1400})$/;
+/** The longest input examined at all (letter, version, dot, `icloud`, dot, payload). */
+const MAX_CALENDAR_GLOBAL_ID_CHARS = 1 + 1 + 1 + 6 + 1 + 1400;
+const CALENDAR_PATH_END = /\/$/;
+const EVENT_PATH_END = /\.ics$/i;
+
+/** The first-format id a second-format id of `kind` stands for, or null (see the section header). */
+function legacyPathIdFromV2(value: unknown, kind: 'calendar' | 'event'): string | null {
+  if (typeof value !== 'string' || value.length > MAX_CALENDAR_GLOBAL_ID_CHARS) return null;
+  const m = regExpExec(CALENDAR_GLOBAL_ID, value);
+  if (m === null || m[1] !== V2_CALENDAR_ID_KINDS[kind]) return null;
+  const payload = m[2] ?? '';
+  const path = canonicalText(payload);
+  if (path === null || !isValidPath(path) || !regExpTest(kind === 'calendar' ? CALENDAR_PATH_END : EVENT_PATH_END, path)) return null;
+  const legacyKind = kind === 'calendar' ? 'k1' : 'e1';
+  const id = `${legacyKind}.${payload}`;
+  try {
+    return regExpTest(kind === 'calendar' ? ID_PATTERNS.calendar : ID_PATTERNS.event, id) && decodePathId(legacyKind, id) === path ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The first-format calendar id (`k1.`) that `k2.icloud.<b64url(path)>` stands for, or null. */
+export function legacyCalendarIdFromV2(value: unknown): string | null {
+  return legacyPathIdFromV2(value, 'calendar');
+}
+
+/** The first-format event id (`e1.`) that `e2.icloud.<b64url(path)>` stands for, or null. */
+export function legacyEventIdFromV2(value: unknown): string | null {
+  return legacyPathIdFromV2(value, 'event');
 }

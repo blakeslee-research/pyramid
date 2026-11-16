@@ -1,36 +1,43 @@
-// The body-inspector framework and the per-call state the connector handles read (GATEWAY-CONTRACTS C§2.2, C§4, C§5;
-// GATEWAY-P4c plan §5(d), §5(e) steps 7-8, §7 W4; SEC-76, SEC-86, SEC-108). Core only: nothing under src/connectors may
-// import this module, and in D4c-0 nothing on the live path does (only src/gateway/handles.ts and tests).
+// The body-inspector framework and the per-call state the connector handles read and record (GATEWAY-CONTRACTS C§2.2,
+// C§4, C§5; GATEWAY-P4c plan §5(d), §5(e) steps 7-8, §7 W4; C§23.5 (D4c-calendar); SEC-76, SEC-86,
+// SEC-108). Core only: nothing under src/connectors may import this module. On the live path src/gateway/handles.ts
+// imports it (every mail call's handles), and from D4c-calendar the calendar call entry builds its call state here.
 //
-// What ships in D4c-0:
-//  - the registry of inspectors by id, built once from InspectorSpec values (createInspectorRegistry); the production
-//    registry INSPECTORS is EMPTY: `ics-participants` arrives with D4c-calendar, `vcard-contact` with D4c-contacts, the
-//    JSON and MIME inspectors with P9 (plan §5(d), §6, §8). A route that names an inspector the registry does not hold is
-//    therefore refused (fail closed), which is what every declared `inspect` route gets until its inspector ships.
+// What it holds:
+//  - the registry of inspectors by id, built once from InspectorSpec values (createInspectorRegistry). The production
+//    registry INSPECTORS holds the calendar category's `ics-participants` (src/categories/calendar/inspect.ts, from
+//    D4c-calendar); `vcard-contact` arrives with D4c-contacts, the JSON and MIME inspectors with P9. A route that names an
+//    inspector the registry does not hold is refused (fail closed), which is what every other declared `inspect` route
+//    gets until its inspector ships.
 //  - runInspector: runs one inspector over the CHECKED request (the route match's pathname, decoded query and private
 //    body copy, never the connector's own values), under a body-size bound and a time bound, and maps the outcome to the
 //    closed C§10 refusals. Fail closed on: an unknown id, `needsOutbound` without a recorded decision, a body over the
 //    bound, a throwing inspector, a verdict that is not exactly one of the two contract shapes (a Promise included), and
 //    an inspector that ran past its time budget (its verdict is discarded, even an approval).
+//  - runParser: an inspector's snapshot parser over a recorded body, for the handle's snapshot recording (fail soft:
+//    null).
 //  - CallStateView: the READ side of the call state the handles consult (outbound decision, recorded snapshot and its
-//    backed-up mark, resolved containers, composed-message hashes). D4c-0 has no writer: no category records an outbound
-//    decision, and snapshot RECORDING (the handle storing a snapshot route's response) and ctx.backup's mark arrive with
-//    D4c-calendar (plan §6 "snapshot recording live"). NO_CALL_STATE, the view D4c-0 wires, therefore has no decision and
-//    no snapshot, so every forced-query route is refused with gate_missing and every snapshot-bound route with
-//    snapshot_missing; the comparison code in handles.ts is complete and tested through injected views.
+//    backed-up mark, resolved containers, composed-message hashes). NO_CALL_STATE (no decision, no snapshot, nothing
+//    resolved or composed) stays the view of every mail call, so there every forced-query route is refused with
+//    gate_missing and every snapshot-bound route with snapshot_missing.
+//  - CallStateWriter and createCallState (D4c-calendar): the generic writer one calendar call (later a contacts call)
+//    builds: the outbound decision its category records, the snapshot the HANDLE records from a snapshot route's
+//    response (with the exact body text the transport returned), and the backed-up mark ONLY the call context's backup
+//    sets, after the backup write resolved (see createCallState for the exact rules).
 //  - forcedValuesFor: the values the core supplies for forced query keys, from the recorded decision (SEC-86).
 import type {
   HttpMethod, InspectedRequest, InspectionContext, InspectorRefusal, InspectorSpec, Json, OutboundDecision, RecordedSnapshot,
 } from './contract';
 import { copyBytes, type ForcedValues, genuineByteLength } from './routes';
 import { BridgeError } from '../core/errors';
+import { icsParticipantsInspector } from '../categories/calendar/inspect';
 // D4c-mail-1 (plan §2.9 item 3): the framework's decisions (the registry lookup, the spec checks, the body size, the
 // verdict shape) use the CAPTURED built-ins, so a connector that replaced a live global cannot change them. Left live,
 // deliberately: Array/String prototype methods on the core's own values (`map`, `trim`, `toLowerCase`, `includes`) and
 // iteration (intrinsics.ts "NOT COVERED"; a connector cannot name a prototype, rule C4).
 import {
-  freeze, hasOwn, isArray, keys, mapGet, mapHas, mapSet, newMap, newSet, newWeakMap, nullObject, ownDescriptor,
-  regExpTest, setAdd, setHas, weakMapGet, weakMapSet,
+  freeze, hasOwn, isArray, isFiniteNumber, isInteger, keys, mapGet, mapHas, mapSet, newMap, newSet, newWeakMap, nullObject,
+  objectPrototype, ownDescriptor, ownNames, ownSymbols, protoOf, regExpTest, setAdd, setHas, weakMapGet, weakMapSet,
 } from '../core/intrinsics';
 
 /** Inspector ids: the route checker's dialect for `inspect` and `snapshot.parse`. */
@@ -85,8 +92,9 @@ export function createInspectorRegistry(specs: readonly InspectorSpec[]): Inspec
   return registry;
 }
 
-/** The production registry. EMPTY in D4c-0 (see the header); a route naming any inspector is refused until it ships. */
-export const INSPECTORS: InspectorRegistry = createInspectorRegistry([]);
+/** The production registry: the calendar category's `ics-participants` (D4c-calendar). A route naming any other
+ *  inspector is refused until it ships (see the header). */
+export const INSPECTORS: InspectorRegistry = createInspectorRegistry([icsParticipantsInspector]);
 
 // =====================================================================================================================
 // The call state the handles read
@@ -99,8 +107,8 @@ export interface SnapshotState {
 
 /**
  * The read side of one call's state for one binding, as the handle layer consults it. Supplied by the core, never by
- * a connector. In D4c-0 only NO_CALL_STATE exists; the writers (ctx.outbound, snapshot recording, ctx.backup,
- * ctx.compose, container resolution) arrive with the category deploys.
+ * a connector: NO_CALL_STATE for mail; a CallStateWriter (createCallState) for a calendar call, whose snapshot the
+ * handle records itself. Container resolution and ctx.compose do not record here (no category uses them through it yet).
  */
 export interface CallStateView {
   outbound(): OutboundDecision | null;
@@ -111,13 +119,168 @@ export interface CallStateView {
   composed(): readonly string[];
 }
 
-/** D4c-0's call state: no decision, no snapshot, nothing resolved or composed. */
+/** D4c-0's call state: no decision, no snapshot, nothing resolved or composed. Still the view of every mail call. */
 export const NO_CALL_STATE: CallStateView = Object.freeze({
   outbound: (): OutboundDecision | null => null,
   snapshot: (): SnapshotState | null => null,
   resolved: (): readonly string[] => freeze([]),
   composed: (): readonly string[] => freeze([]),
 });
+
+/**
+ * The writer of one call's state (D4c-calendar, C§23.5): the read side plus the three recordings. Core only:
+ * a connector never holds it (the handle and the call context close over it).
+ */
+export interface CallStateWriter extends CallStateView {
+  /** The category's gate decision (a frozen copy; the last one counts). A malformed decision → internal{gate_mismatch}. */
+  recordOutbound(d: OutboundDecision): void;
+  /** THE HANDLE ONLY: the snapshot a snapshot route's 2xx response gave, with the EXACT body text the transport returned
+   *  ('' for an empty body). A malformed snapshot → internal. */
+  recordSnapshot(s: RecordedSnapshot, bodyText: string): void;
+  /** That body text, or null without a snapshot. Reading it also names the snapshot markBackedUp will mark. */
+  snapshotText(): string | null;
+  /** THE CALL CONTEXT'S BACKUP ONLY, after its backup write resolved: marks the snapshot whose text was last read through
+   *  snapshotText(), if it is still the recorded one; otherwise (none recorded, or another recorded since) nothing. */
+  markBackedUp(): void;
+}
+
+/** Most entries one recorded decision list may hold (recipients, allowed participants). */
+const MAX_DECISION_LIST = 10_000;
+const gateMismatch = (): BridgeError => new BridgeError('internal', { reason: 'gate_mismatch' });
+
+/** A dense array of at most MAX_DECISION_LIST own data strings, as a fresh frozen array; else null. */
+function stringListCopy(v: unknown): readonly string[] | null {
+  if (!isArray(v)) return null;
+  const n = ownValue(v, 'length', null);
+  if (typeof n !== 'number' || n > MAX_DECISION_LIST) return null;
+  const out: string[] = [];
+  for (let i = 0; i < n; i++) {
+    const x = ownValue(v, `${i}`, null);
+    if (typeof x !== 'string') return null;
+    out.push(x);
+  }
+  return freeze(out);
+}
+
+/** A frozen copy of a well-formed OutboundDecision (own data properties only), else null. */
+function decisionCopy(d: unknown): OutboundDecision | null {
+  if (d === null || typeof d !== 'object' || isArray(d)) return null;
+  const kind = ownValue(d, 'kind', null);
+  if (kind === 'email') {
+    const recipients = stringListCopy(ownValue(d, 'recipients', null));
+    return recipients === null ? null : freeze({ kind: 'email' as const, recipients });
+  }
+  if (kind !== 'attendee') return null;
+  const mode = ownValue(d, 'mode', null);
+  const notify = ownValue(d, 'notify', null);
+  const allowed = stringListCopy(ownValue(d, 'allowed', null));
+  if ((mode !== 'write' && mode !== 'respond') || typeof notify !== 'boolean' || allowed === null) return null;
+  return freeze({ kind: 'attendee' as const, mode, allowed, notify });
+}
+
+/** A deep-frozen copy of plain JSON (null, booleans, finite numbers, strings, arrays, plain objects), else undefined. */
+function jsonCopy(v: unknown, depth = 0): Json | undefined {
+  if (depth > 32) return undefined;
+  if (v === null || typeof v === 'boolean' || typeof v === 'string') return v;
+  if (typeof v === 'number') return isFiniteNumber(v) ? v : undefined;
+  if (typeof v !== 'object') return undefined;
+  if (isArray(v)) {
+    const n = ownValue(v, 'length', null);
+    if (typeof n !== 'number') return undefined;
+    const out: Json[] = [];
+    for (let i = 0; i < n; i++) {
+      const x = jsonCopy(ownValue(v, `${i}`, undefined), depth + 1);
+      if (x === undefined) return undefined;
+      out.push(x);
+    }
+    return freeze(out);
+  }
+  const proto = protoOf(v) as unknown;
+  if ((proto !== objectPrototype && proto !== null) || ownSymbols(v).length > 0) return undefined;
+  const out = nullObject<Record<string, Json>>();
+  for (const k of ownNames(v)) {
+    const x = jsonCopy(ownValue(v, k, undefined), depth + 1);
+    if (x === undefined) return undefined;
+    out[k] = x;
+  }
+  return freeze(out);
+}
+
+/** A frozen copy of a well-formed RecordedSnapshot (own data properties only, the contract's key order), else null. */
+function snapshotCopy(s: unknown): RecordedSnapshot | null {
+  if (s === null || typeof s !== 'object' || isArray(s)) return null;
+  const str = (k: string): string | null => {
+    const v = ownValue(s, k, null);
+    return typeof v === 'string' ? v : null;
+  };
+  const route = str('route');
+  const item = str('item');
+  const owner = str('owner');
+  const host = str('host');
+  const collection = str('collection');
+  const path = str('path');
+  const status = ownValue(s, 'status', null);
+  const etag = ownValue(s, 'etag', undefined);
+  const container = ownValue(s, 'container', undefined);
+  const parsed = jsonCopy(ownValue(s, 'parsed', undefined));
+  if (route === null || item === null || owner === null || host === null || collection === null || path === null) return null;
+  if (typeof status !== 'number' || !isInteger(status) || status < 100 || status > 599) return null;
+  if (etag !== null && typeof etag !== 'string') return null;
+  if (container !== null || parsed === undefined) return null;
+  return freeze({ route, item, owner, host, collection, path, container: null, status, etag, parsed });
+}
+
+/** True when `b` is a fresh reading of the very version `a` recorded: the same item, owner, host and collection, and the
+ *  same entity tag, which must be present (two readings without a tag are never taken for the same version). */
+function sameReading(a: RecordedSnapshot, b: RecordedSnapshot): boolean {
+  return a.item === b.item && a.owner === b.owner && a.host === b.host && a.collection === b.collection && a.etag !== null && a.etag === b.etag;
+}
+
+/**
+ * A fresh call state: no decision, no snapshot, nothing resolved or composed (the calendar call resolves no container and
+ * composes nothing). Rules (SEC-86, SEC-108):
+ *  - recordOutbound keeps a frozen copy of the last well-formed decision; outbound() answers it.
+ *  - recordSnapshot keeps a frozen copy of the snapshot and its body text. The new snapshot INHERITS the backed-up mark
+ *    only when the snapshot it replaces was backed up and the new one is the same reading (same item, owner, host,
+ *    collection and present entity tag); any other recording CLEARS the mark. Recording never sets the mark.
+ *  - markBackedUp marks the current snapshot only when it is the one whose text snapshotText() answered last, so a
+ *    snapshot recorded while the backup write was pending (a request that was still in flight) is never marked by that
+ *    backup: the call context must read snapshotText(), await its backup write, then call markBackedUp().
+ * Every member is a frozen function without `this`; snapshot() answers a fresh frozen SnapshotState.
+ */
+export function createCallState(): CallStateWriter {
+  let decision: OutboundDecision | null = null;
+  let current: { readonly recorded: RecordedSnapshot; readonly text: string; readonly backedUp: boolean; readonly generation: number } | null = null;
+  let generation = 0;
+  let textRead = -1;
+  return freeze({
+    outbound: freeze((): OutboundDecision | null => decision),
+    snapshot: freeze((): SnapshotState | null => (current === null ? null : freeze({ recorded: current.recorded, backedUp: current.backedUp }))),
+    resolved: freeze((): readonly string[] => freeze([])),
+    composed: freeze((): readonly string[] => freeze([])),
+    recordOutbound: freeze((d: OutboundDecision): void => {
+      const copy = decisionCopy(d);
+      if (copy === null) throw gateMismatch();
+      decision = copy;
+    }),
+    recordSnapshot: freeze((s: RecordedSnapshot, bodyText: string): void => {
+      const recorded = snapshotCopy(s);
+      if (recorded === null || typeof bodyText !== 'string') throw new BridgeError('internal');
+      const inherits = current !== null && current.backedUp && sameReading(current.recorded, recorded);
+      generation++;
+      current = freeze({ recorded, text: bodyText, backedUp: inherits, generation });
+    }),
+    snapshotText: freeze((): string | null => {
+      if (current === null) return null;
+      textRead = current.generation;
+      return current.text;
+    }),
+    markBackedUp: freeze((): void => {
+      if (current === null || textRead !== current.generation) return;
+      current = freeze({ ...current, backedUp: true });
+    }),
+  });
+}
 
 /**
  * The values of forced query keys, from the recorded decision (SEC-86): `calendar.sendUpdates` is `all` for a write
@@ -253,5 +416,35 @@ export function runInspector(registry: InspectorRegistry, id: string, req: Check
     return inspectorRefused(v.reason);
   } catch {
     return inspectorRefused('inspector_threw');
+  }
+}
+
+/**
+ * The parsed value of a recorded snapshot body (C§5 InspectorSpec.parse), for the handle's snapshot recording: the parser
+ * of inspector `id` of `registry`, shown a private copy of `body`. Fail soft, never throws: an unknown id, an inspector
+ * without a parser, a body that is not a genuine Uint8Array, a parser that throws, answers anything but plain JSON, or
+ * runs past INSPECTOR_BUDGET_MS (measured on `now`) gives null, the value a snapshot without a parser records (an
+ * inspector that needs the participants then refuses). The value is a deep-frozen copy.
+ */
+export function runParser(registry: InspectorRegistry, id: string, body: Uint8Array, now: () => number): Json {
+  try {
+    const map = registry !== null && typeof registry === 'object' ? weakMapGet(REGISTRIES, registry) : undefined;
+    const spec = map === undefined || typeof id !== 'string' ? undefined : mapGet(map, id);
+    if (spec === undefined || spec.parse === undefined) return null;
+    const copy = copyBytes(body);
+    if (copy === null) return null;
+    const started = now();
+    let raw: unknown;
+    try {
+      raw = spec.parse(copy);
+    } catch {
+      return null;
+    }
+    const elapsed = now() - started;
+    if (!(elapsed >= 0 && elapsed <= INSPECTOR_BUDGET_MS)) return null;
+    const v = jsonCopy(raw);
+    return v === undefined ? null : v;
+  } catch {
+    return null;
   }
 }

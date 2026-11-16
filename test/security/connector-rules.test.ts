@@ -115,7 +115,11 @@ function relative(module: string): string {
 
 /** Pinned: the connector-safe protocol modules, sorted. A change here is a change to what connectors may build on. */
 const PINNED_SAFE_PROTOCOLS = [
-  'src/protocols/dav/client', 'src/protocols/dav/discovery', 'src/protocols/dav/href', 'src/protocols/dav/multistatus', 'src/protocols/dav/xml',
+  // D4c-calendar: + dav/caldav and dav/connector-io, the CalDAV connectors' helper modules (value imports: core/errors,
+  // core/etag and the other dav modules only; module scope: string constants, private helpers, one private regular
+  // expression and one private namespace-prefix table, nothing written after load).
+  'src/protocols/dav/caldav', 'src/protocols/dav/client', 'src/protocols/dav/connector-io',
+  'src/protocols/dav/discovery', 'src/protocols/dav/href', 'src/protocols/dav/multistatus', 'src/protocols/dav/xml',
   'src/protocols/ical/rrule-safety',
   'src/protocols/imap/client', 'src/protocols/imap/commands', 'src/protocols/imap/folders', 'src/protocols/imap/local-id', 'src/protocols/imap/parser',
   'src/protocols/imap/utf7',
@@ -2732,6 +2736,31 @@ function importPinOf(file: string, src: string): Record<string, string[]> {
 // and src/protocols/mime/parse.ts is a request-path builder, a provider-JSON reader, a validity predicate, a byte decoder,
 // a header filter feeding the raw or rebuilt form, or mapLimit (today's fan-out); none builds a client result.
 const IMPORT_PINS: Readonly<Record<string, Record<string, string[]>>> = {
+  // D4c-calendar: the CalDAV connector's value names are request body and header builders, response and text readers, href
+  // and path checks, and the home discovery with its cache key; none builds a client result (the calendar category does).
+  'src/connectors/caldav/index.ts': {
+    'type src/categories/calendar/dto': ['CalCreatedDto', 'CalPutDto', 'CalendarConnector', 'CalendarEntryDto', 'EventResourceDto'],
+    'type src/gateway/contract': ['CalendarCapability', 'ConnectorHandles', 'ConnectorImpl', 'HttpResponse'],
+    'type src/protocols/dav/caldav': ['CalendarEntry'],
+    'type src/protocols/dav/connector-io': ['DavHome', 'DavPort', 'DavPreset'],
+    'type src/protocols/dav/multistatus': ['DavResponse'],
+    'value src/connectors/caldav/manifest': ['caldav'],
+    'value src/gateway/kit': ['BridgeError', 'defineConnector'],
+    'value src/protocols/dav/caldav': [
+      'CALENDAR_CONTENT_TYPE', 'CALENDAR_PROPFIND_BODY', 'GETETAG_BODY', 'calendarQueryBody', 'davText', 'etagFromHeader', 'ifMatchValue',
+      'parentCollection', 'toCalendarEntry',
+    ],
+    'value src/protocols/dav/connector-io': ['DAV_HOME_TTL_SEC', 'davHomeCacheKey', 'discoverHomeVia', 'multistatusCounted', 'withHomeVia'],
+    'value src/protocols/dav/href': ['isValidPath', 'pathFromHref', 'resolveResourcePath', 'splitAbsoluteHref'],
+    'value src/protocols/dav/multistatus': ['getetagOf', 'propOk'],
+  },
+  'src/connectors/icloud-calendar/index.ts': { // D4c-calendar: the iCloud preset over the CalDAV implementation
+    'type src/protocols/dav/connector-io': ['DavPreset'],
+    'value src/connectors/caldav/index': ['caldavImpl'],
+    'value src/connectors/icloud-calendar/manifest': ['icloudCalendar'],
+    'value src/gateway/kit': ['defineConnector'],
+    'value src/protocols/dav/connector-io': ['isIcloudDavOrigin'],
+  },
   'src/connectors/gmail-mail/index.ts': {
     'type src/categories/mail/dto': [
       'MailConnector', 'MailContainerDto', 'MailContainerListDto', 'MailContainerRef', 'MailEnvelopeDto', 'MailFetchOptions', 'MailFetchedDto',

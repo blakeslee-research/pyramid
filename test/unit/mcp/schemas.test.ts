@@ -479,3 +479,128 @@ describe('mail_search folder: iCloud ids are applied to the iCloud account only 
     expect(SearchListing.safeParse({ folder: v2Folder('o'.repeat(150)) }).success).toBe(false);
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Calendar ids on input. The calendar tools accept `k2.icloud.<b64url(path)>` and `e2.icloud.<b64url(path)>` and translate
+// them to the `k1.`/`e1.` id of the same path before today's id schema validates them (src/gateway/ids.ts): the parsed
+// value never holds a second-format id. Every other input, the first-format ids included, parses exactly as with today's
+// id schemas (the listing twins CalendarIdListingZ and EventIdListingZ), and a refused second-format id keeps today's first
+// issue. The calendar tools name no listing twin, so tools/list publishes the validating schemas: their JSON Schemas are
+// pinned below by the checksums they had BEFORE the translation existed (the base the calendar tools were published from).
+import { sha256Hex as calSha256 } from '../../../src/core/crypto';
+import { encodePathId as calPathId } from '../../../src/core/ids';
+import { CalendarIdListingZ, CalendarIdZ, EventIdListingZ, EventIdZ, GetEventInput, RespondInput } from '../../../src/mcp/schemas';
+
+describe('calendar ids on input: k2.icloud. and e2.icloud. are accepted and translated to the first-format id', () => {
+  const HOME = '/123/calendars/home/';
+  const WORK = '/123/calendars/work/';
+  const EV = `${HOME}E2.ics`;
+  const k2 = (path: string): string => `k2.icloud.${v2Enc(path)}`;
+  const e2 = (path: string): string => `e2.icloud.${v2Enc(path)}`;
+  const K1 = calPathId('k1', HOME);
+  const E1 = calPathId('e1', EV);
+  const WHEN = { start: { dateTime: '2026-11-20T12:00Z' }, end: { dateTime: '2026-11-20T13:00Z' } };
+  const DAYS = { start: { date: '2026-11-16' }, end: { date: '2026-11-23' } };
+
+  it('every calendar tool input that takes an id translates the second-format id, alone or mixed with first-format ids', () => {
+    expect(parseToolInput(GetEventInput, { eventId: e2(EV) })).toEqual(parseToolInput(GetEventInput, { eventId: E1 }));
+    expect(parseToolInput(GetEventInput, { eventId: e2(EV), recurrenceId: '2026-11-20' })).toEqual({ eventId: E1, recurrenceId: '2026-11-20' });
+    expect(parseToolInput(UpdateEventInput, { eventId: e2(EV), etag: '"e1"', scope: 'all', changes: { summary: 'x' } }).eventId).toBe(E1);
+    expect(parseToolInput(DeleteEventInput, { eventId: e2(EV), etag: '"e1"', scope: 'all' }).eventId).toBe(E1);
+    expect(parseToolInput(RespondInput, { eventId: e2(EV), etag: '"e1"', response: 'accepted' }).eventId).toBe(E1);
+    expect(parseToolInput(CreateEventInput, { calendarId: k2(HOME), summary: 's', ...WHEN })).toEqual(parseToolInput(CreateEventInput, { calendarId: K1, summary: 's', ...WHEN }));
+    expect(parseToolInput(ListEventsInput, { ...DAYS, calendarIds: [k2(HOME), K1, k2(WORK)] }).calendarIds).toEqual([K1, K1, calPathId('k1', WORK)]);
+    // The refinements see the translated value: scope 'this' still needs a recurrence id.
+    expect(fieldOf(DeleteEventInput, { eventId: e2(EV), etag: '"e1"', scope: 'this' })).toEqual({ field: 'scope' });
+  });
+
+  it('a refused second-format id keeps today\'s first issue (that of any malformed id of the field), and is never echoed', () => {
+    const refusedEvents = [`e2.m365.${v2Enc(EV)}`, `e2.icloud.${v2Enc(`${HOME}x.txt`)}`, `e2.icloud.${v2Enc(EV.slice(1))}`, `e2.icloud.${v2Enc(EV)}=`,
+      k2(HOME), 'e2.icloud.!!!!', `E2.icloud.${v2Enc(EV)}`, `e2.icloud.${v2Enc(`${HOME}../x.ics`)}`, `e2.icloud.${'A'.repeat(1401)}`];
+    const first = (r: { success: boolean; error?: { issues: unknown[] } }): Record<string, unknown> => {
+      const { input: _i, ...rest } = r.error!.issues[0] as Record<string, unknown>;
+      return rest;
+    };
+    for (const v of refusedEvents) {
+      const now = GetEventInput.safeParse({ eventId: v });
+      const twin = EventIdListingZ.safeParse(v);
+      expect(now.success, v).toBe(false);
+      expect(twin.success).toBe(false);
+      expect(first(now)).toEqual({ ...first(twin), path: ['eventId'] });
+      const detail = fieldOf(GetEventInput, { eventId: v });
+      expect(detail).toEqual({ field: 'eventId' });
+      expect(JSON.stringify(detail)).not.toContain(v);
+    }
+    for (const v of [`k2.gmail.${v2Enc(HOME)}`, `k2.icloud.${v2Enc('/123/calendars/home')}`, e2(EV), `k2.icloud.${v2Enc(HOME)}.`]) {
+      expect(fieldOf(CreateEventInput, { calendarId: v, summary: 's', ...WHEN })).toEqual({ field: 'calendarId' });
+      expect(fieldOf(ListEventsInput, { ...DAYS, calendarIds: [K1, v] })).toEqual({ field: 'calendarIds.1' });
+      const now = CalendarIdZ.safeParse(v);
+      const twin = CalendarIdListingZ.safeParse(v);
+      expect(first(now)).toEqual(first(twin));
+    }
+  });
+
+  it('first-format ids and every other value parse exactly as with today\'s id schemas (the listing twins)', () => {
+    const values: unknown[] = [K1, E1, calPathId('k1', '/123/calendars/a@b/'), calPathId('e1', '/123/calendars/a%40b/x.ics'), 'k1.!!!!', 'e1.abc', '', 5, null, undefined,
+      [E1], { id: E1 }, `${E1} `, `k2.icloud.${v2Enc(HOME)}`, `e2.icloud.${v2Enc(EV)}`];
+    for (const [now, today, translatedFrom] of [[CalendarIdZ, CalendarIdListingZ, 'k2.icloud.'], [EventIdZ, EventIdListingZ, 'e2.icloud.']] as const) {
+      for (const v of values) {
+        const a = now.safeParse(v);
+        const b = today.safeParse(v);
+        if (typeof v === 'string' && v.startsWith(translatedFrom)) {
+          // Only an accepted second-format id differs: it is valid now and was a malformed id before.
+          expect(a.success && !b.success, v).toBe(true);
+          continue;
+        }
+        expect(a.success, String(v)).toBe(b.success);
+        if (a.success && b.success) expect(a.data).toBe(b.data);
+        if (!a.success && !b.success) expect(a.error.issues).toEqual(b.error.issues);
+      }
+    }
+  });
+
+  it('the published JSON Schemas of the calendar tools are byte for byte those before the translation existed', async () => {
+    const PINNED: Readonly<Record<string, string>> = {
+      'ListEventsInput draft-2020-12 input': '2d1a1ccbd37e2377a77050a5a3b549b203aca87292b7757b094608f397627952',
+      'ListEventsInput draft-2020-12 output': '641981dc1113a1c3ca97c92ae3cd961e9bd67f21c99a1110117ce4de2cbeba5a',
+      'ListEventsInput draft-07 input': 'b633941d3c9698fa20048f7fae0efe26d2a2eed9f16f0e02be8cff82ea6be057',
+      'ListEventsInput draft-07 output': 'b2c34fe82df373e8734df7d408e536b0000b341d4d6d7e88b59d93f74d34f3b9',
+      'GetEventInput draft-2020-12 input': '7821159290c942ed9c0e592a278fdd2b130a4bc10a849da4075cffbc3bbcaa97',
+      'GetEventInput draft-2020-12 output': '7821159290c942ed9c0e592a278fdd2b130a4bc10a849da4075cffbc3bbcaa97',
+      'GetEventInput draft-07 input': '5c1f59f03e9033e0f4cfd3c741d8e2fa70dba81a461bf67db488ed0de772c38e',
+      'GetEventInput draft-07 output': '5c1f59f03e9033e0f4cfd3c741d8e2fa70dba81a461bf67db488ed0de772c38e',
+      'CreateEventInput draft-2020-12 input': '5bfb9bd072bc025ee7379ae9c09ae010462904c050b2bd0158c4eef07b3fac34',
+      'CreateEventInput draft-2020-12 output': '5bfb9bd072bc025ee7379ae9c09ae010462904c050b2bd0158c4eef07b3fac34',
+      'CreateEventInput draft-07 input': '1a0606ed3deafc1cd3d845c13c9f447ec5eca7360ee9b83a5db7c6e61c0b1151',
+      'CreateEventInput draft-07 output': '1a0606ed3deafc1cd3d845c13c9f447ec5eca7360ee9b83a5db7c6e61c0b1151',
+      'UpdateEventInput draft-2020-12 input': '86e6535797b7db6d5ddd86591adba253358d6826fb61a4e7a6afe70a6587dcb7',
+      'UpdateEventInput draft-2020-12 output': '86e6535797b7db6d5ddd86591adba253358d6826fb61a4e7a6afe70a6587dcb7',
+      'UpdateEventInput draft-07 input': '7bc923f4db7153c4225c9417ebfe921d75821675ae723c26b92cd410365869ae',
+      'UpdateEventInput draft-07 output': '7bc923f4db7153c4225c9417ebfe921d75821675ae723c26b92cd410365869ae',
+      'DeleteEventInput draft-2020-12 input': 'bddf9e6e038fc2fd2203eb3493b6dcb72d40f2e562da22c9674d450afb768958',
+      'DeleteEventInput draft-2020-12 output': 'bddf9e6e038fc2fd2203eb3493b6dcb72d40f2e562da22c9674d450afb768958',
+      'DeleteEventInput draft-07 input': '1224291b013b80d090fb540c5a8f3719d666493a6e42f89a96a4efa4213f1fb8',
+      'DeleteEventInput draft-07 output': '1224291b013b80d090fb540c5a8f3719d666493a6e42f89a96a4efa4213f1fb8',
+      'RespondInput draft-2020-12 input': 'd52c8c6e78ac5a9169812acada85e9cc6bdf39a185f7486c5b703981f86f86ce',
+      'RespondInput draft-2020-12 output': 'd52c8c6e78ac5a9169812acada85e9cc6bdf39a185f7486c5b703981f86f86ce',
+      'RespondInput draft-07 input': 'be381624c50084f4b8991d3de5105005b4de46ad0ff3287b39c6ab0bd4ebef7e',
+      'RespondInput draft-07 output': 'be381624c50084f4b8991d3de5105005b4de46ad0ff3287b39c6ab0bd4ebef7e',
+    };
+    const schemas = { ListEventsInput, GetEventInput, CreateEventInput, UpdateEventInput, DeleteEventInput, RespondInput } as const;
+    const now: Record<string, string> = {};
+    for (const [name, schema] of Object.entries(schemas)) {
+      const js = forListing(schema)['~standard'].jsonSchema;
+      for (const target of ['draft-2020-12', 'draft-07']) {
+        now[`${name} ${target} input`] = await calSha256(JSON.stringify(js.input({ target })));
+        now[`${name} ${target} output`] = await calSha256(JSON.stringify(js.output({ target })));
+      }
+    }
+    expect(now).toEqual(PINNED);
+    // Each id schema is described exactly as its twin.
+    for (const [a, b] of [[EventIdZ, EventIdListingZ], [CalendarIdZ, CalendarIdListingZ]] as const) {
+      for (const target of ['draft-2020-12', 'draft-07']) {
+        expect(JSON.stringify(forListing(a)['~standard'].jsonSchema.input({ target }))).toBe(JSON.stringify(forListing(b)['~standard'].jsonSchema.input({ target })));
+      }
+    }
+  });
+});

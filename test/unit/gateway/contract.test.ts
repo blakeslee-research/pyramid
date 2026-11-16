@@ -268,7 +268,7 @@ describe('src/gateway/contract.ts', () => {
     const decision: OutboundDecision = { kind: 'attendee', mode: 'write', allowed: ['a@example.com'], notify: true };
     const participants: ParticipantSet = { organizer: 'a@example.com', attendees: ['b@example.com'], statuses: [{ 'b@example.com': 'NEEDS-ACTION', 'a@example.com': null }] };
     const snap: RecordedSnapshot = {
-      route: 'event-get', item: 'e.ics', owner: '/1/calendars/home/', container: { local: '/1/calendars/home/' as LocalId, role: null, entry: { name: 'Home' } },
+      route: 'event-get', item: 'e.ics', owner: '/1/calendars/home/', host: 'p01-caldav.example.com', collection: '/1/calendars/home', path: '/1/calendars/home/e.ics', container: { local: '/1/calendars/home/' as LocalId, role: null, entry: { name: 'Home' } },
       status: 200, etag: '"7"', parsed: participants as unknown as Json,
     };
     const res: HttpResponse = { status: 207, headers: { etag: '"7"' }, body: new Uint8Array([60, 63]), finalUrl: 'https://p01-caldav.example.com/1/' };

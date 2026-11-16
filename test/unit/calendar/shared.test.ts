@@ -1,8 +1,9 @@
 // SEC-42: writes to shared or published calendars are refused unless listed in CALENDAR_WRITE_SHARED; the decision
 // uses a fresh Depth-0 probe before every write; a probe failure fails closed. Zero PUT/DELETE requests on refusal.
 import { describe, expect, it } from 'vitest';
-import { CALENDAR_PROPFIND_BODY, toCalendarEntry, toCalendarInfos } from '../../../src/calendar/caldav';
+import { presentCalendars } from '../../../src/categories/calendar/present/icloud';
 import { encodePathId } from '../../../src/core/ids';
+import { CALENDAR_PROPFIND_BODY, toCalendarEntry, type CalendarEntry } from '../../../src/protocols/dav/caldav';
 import type { DavHome } from '../../../src/dav/discovery';
 import { parseMultistatus } from '../../../src/dav/multistatus';
 import { APPLE_INVITATION, PLAIN, WEEKLY_DST } from '../../fixtures/ical/events';
@@ -10,6 +11,8 @@ import { CAL, calendarBed, rejectsWith } from '../../fixtures/dav/calendar/setup
 import { testConfig } from '../../fakes/test-deps';
 
 const when = { start: { dateTime: '2026-11-20T12:00Z' }, end: { dateTime: '2026-11-20T13:00Z' } };
+/** The presenter's input: the entries with their path as `local`. */
+const dtos = (entries: readonly CalendarEntry[]) => entries.map(({ path, ...e }) => ({ ...e, local: path }));
 const SHARED = [['shared by the owner (shared-owner + invite)', CAL.family], ['shared to the owner (cs:shared)', CAL.fromFriend],
   ['published (publish-url)', CAL.published], ['invite list only', CAL.invited]] as const;
 
@@ -155,7 +158,7 @@ describe('empty or whitespace-only hrefs in the sharing props are NOT sharing si
     }
   });
 
-  it('parses a verbatim Radicale answer (default DAV namespace, CS prefix, <href />) as unshared, and the untrusted mode still restricts', () => {
+  it('parses a verbatim Radicale answer (default DAV namespace, CS prefix, <href />) as unshared', () => {
     const home: DavHome = { origin: 'https://caldav.icloud.com', principalPath: '/owner%40example.com/', homePath: '/owner%40example.com/', collectionPath: null };
     const cal = (path: string, name: string, order: number): string => `<response><href>${path}</href><propstat><prop>`
       + '<resourcetype><collection/><C:calendar/></resourcetype>'
@@ -169,11 +172,8 @@ describe('empty or whitespace-only hrefs in the sharing props are NOT sharing si
     const log = { info: () => undefined, warn: () => undefined, error: () => undefined };
     const entries = parseMultistatus(body, log).map((r) => toCalendarEntry(home, r));
     expect(entries.map((e) => [e?.name, e?.sharedByProps, e?.readOnly])).toEqual([['Personal', false, false], ['Scratch', false, false]]);
-    const trusted = toCalendarInfos(entries.map((e) => e!), testConfig(), true);
+    const trusted = presentCalendars(dtos(entries.map((e) => e!)), testConfig());
     expect(trusted.map((c) => [c.name, c.shared, c.writable])).toEqual([['Personal', false, true], ['Scratch', false, true]]);
-    // SHARING_PROPS_TRUSTED = false (U-14 fallback) still treats all but the lowest-order writable calendar as shared.
-    const untrusted = toCalendarInfos(entries.map((e) => e!), testConfig(), false);
-    expect(untrusted.map((c) => [c.name, c.shared, c.writable])).toEqual([['Personal', false, true], ['Scratch', true, false]]);
   });
 });
 
@@ -195,7 +195,7 @@ describe('verbatim iCloud shape: cs:pre-publish-url is non-empty on EVERY collec
       + cal('/123/calendars/ab12/', 'Family', '<CS:shared/>', invite) + '</multistatus>';
     const log = { info: () => undefined, warn: () => undefined, error: () => undefined };
     const entries = parseMultistatus(body, log).map((r) => toCalendarEntry(home, r)!);
-    const infos = toCalendarInfos(entries, testConfig(), true);
+    const infos = presentCalendars(dtos(entries), testConfig());
     expect(infos.map((c) => [c.name, c.shared, c.writable])).toEqual([['Family', true, false], ['Home', false, true], ['Work', false, true]]);   // no calendar-order: sorted by name
     expect(infos.filter((c) => c.isDefault).map((c) => c.name)).toEqual(['Home']);
   });

@@ -736,6 +736,7 @@ describe('the kit joins every category to its suite', () => {
       expect(suite.cases({} as never).length, id).toBeGreaterThan(0);
     }
     expect(CONFORMANCE_SUITES.mail).toBe(mailConformance);
+    expect(CONFORMANCE_SUITES.calendar).toBe(calendarConformance);
     expect(Object.isFrozen(CONFORMANCE_SUITES)).toBe(true);
   });
 });
@@ -1527,4 +1528,682 @@ describe('mail.http.search bounds the requests in flight by the declaration\'s o
       }
     }
   }, 240_000);
+});
+
+// =====================================================================================================================
+// 4. The calendar suite (GATEWAY-CONTRACTS C§23.8) in the `dav` world: the scripted calendar server (test/kit/scripted-dav-
+//    world.ts) under the basic mode of the fake handles (the real handles as the calendar call entry builds them).
+//
+//  1. BOTH real CalDAV connectors pass every calendar case through the real runner: the generic `caldav` connector (bound
+//     to the entry host and the partitions it is redirected to, the only hosts today's egress pin admits) and the
+//     `icloud-calendar` preset. Neither lists a case as not applicable: both declare every capability a case could need
+//     and implement every optional method.
+//  2. The number and the ids of the calendar cases are pinned, and the cases file is outside the Worker's bundle.
+//  3. THE CASES CAN FAIL: a connector whose every method refuses fails every calendar case (and passes only the kit's
+//     two), and each deliberately broken variant, built here from the REAL connector, fails exactly its pinned cases, its
+//     target for a pinned reason. Every variant wraps the real connector (or the handles it is given) and differs from it
+//     in its one flaw, except `no-ics-check`, which re-implements queryEvents over the same handles and protocol helpers
+//     with the scripted home's host and layout written in (rebuilding it as a wrapper would mean re-parsing the answer the
+//     real method already dropped). The variants are test code: they do not follow the connector source rules.
+//  4. A case is UNTARGETED when no variant fails it, as its target or as a side effect: the pinned list is derived from the
+//     variants' pinned `fails`, and each case on it says why no variant exists.
+import { calendarConformance, CALENDAR_CONFORMANCE_CONTRACTS, CAL_LAYOUT } from '../../../src/categories/calendar/conformance';
+import type { CalendarConnector, CalendarEntryDto, EventResourceDto } from '../../../src/categories/calendar/dto';
+import { caldavConnector } from '../../../src/connectors/caldav/index';
+import { icloudCalendarConnector } from '../../../src/connectors/icloud-calendar/index';
+import { BridgeError as CoreBridgeError } from '../../../src/core/errors';
+import { CALENDAR_PROPFIND_BODY, calendarQueryBody, davText, parentCollection } from '../../../src/protocols/dav/caldav';
+import { multistatusCounted } from '../../../src/protocols/dav/connector-io';
+import { pathFromHref } from '../../../src/protocols/dav/href';
+import { getetagOf, propOk } from '../../../src/protocols/dav/multistatus';
+import { SRC_FILES, valueImportClosure } from '../../security/scan-lib';
+import { davConformanceTarget } from '../../kit/conformance';
+
+const CALDAV_SETTINGS: Json = { root: 'https://caldav.icloud.com/', extraHosts: [CAL_LAYOUT.homeHost, CAL_LAYOUT.otherHost] };
+const CALENDAR_CONNECTORS: readonly (readonly [AnyConnectorManifest, Json])[] = [[caldavConnector, CALDAV_SETTINGS], [icloudCalendarConnector, {}]];
+
+for (const [m, settings] of CALENDAR_CONNECTORS) runConformance(m, { settings });
+
+/** Every calendar case id, sorted (src/categories/calendar/conformance.ts). Adding or removing a case changes this list and
+ *  CALENDAR_CASE_COUNT on purpose, together with the contract sentence the case checks. */
+const CALENDAR_CASE_IDS: readonly string[] = [
+  'cal.canary', 'cal.caps', 'cal.conflict-412', 'cal.container.invalid-after-home', 'cal.container.parent', 'cal.create.etag-lookup',
+  'cal.create.never-overwrites', 'cal.create.request', 'cal.create.uid-rule', 'cal.delete.sent', 'cal.errors.below-identity',
+  'cal.errors.vocabulary', 'cal.home.cache-failures-swallowed', 'cal.home.cached', 'cal.home.cold', 'cal.home.corrupted',
+  'cal.home.delete-failed-stale-reused', 'cal.home.discovery-errors', 'cal.home.fresh-not-found', 'cal.home.not-found-only-in-listing',
+  'cal.home.single-acquisition', 'cal.home.stale-rediscovered', 'cal.ids.invalid-after-home', 'cal.list.entries', 'cal.list.properties',
+  'cal.list.repeats-dropped', 'cal.list.request-body', 'cal.list.sharing-served', 'cal.probe.entry', 'cal.probe.invalid-after-home',
+  'cal.probe.matching', 'cal.probe.not-found', 'cal.put.empty-or-wildcard', 'cal.put.sent', 'cal.put.tag-forms', 'cal.query.data-untrimmed',
+  'cal.query.etags', 'cal.query.filters', 'cal.query.not-found', 'cal.query.request', 'cal.query.server-order-repeats', 'cal.read.no-retry',
+  'cal.redirect.other-path', 'cal.redirect.partition', 'cal.refuse.attendee', 'cal.refuse.no-backup', 'cal.refuse.no-snapshot',
+  'cal.refuse.other-collection-spelling', 'cal.refuse.other-host', 'cal.refuse.other-item-or-owner', 'cal.refuse.other-tag', 'cal.refuse.read-call',
+  'cal.requests.declared', 'cal.skipped-everywhere', 'cal.skipped-once', 'cal.snapshot.no-tag', 'cal.snapshot.not-found', 'cal.snapshot.one-get',
+  'cal.text.untouched', 'cal.write.lookup-first-tag', 'cal.write.path-before-tag', 'cal.write.tag-strong',
+  'cal.query.unbounded', 'cal.read.transport-attempts', 'cal.write.not-found', 'cal.write.outcome-unknown-once', 'cal.write.transport-attempts',
+].sort();
+const CALENDAR_CASE_COUNT = 67;
+
+describe('the calendar conformance suite has exactly the pinned cases, all for the dav world, outside the Worker\'s bundle', () => {
+  it(`${CALENDAR_CASE_COUNT} calendar cases with exactly these ids, each with one contract sentence and the dav world tag`, () => {
+    const cases = calendarConformance.cases({} as never);
+    const ids = cases.map((c) => c.name);
+    expect(ids).toHaveLength(CALENDAR_CASE_COUNT);
+    expect(new Set(ids).size).toBe(CALENDAR_CASE_COUNT);
+    expect([...ids].sort()).toEqual(CALENDAR_CASE_IDS);
+    expect(Object.keys(CALENDAR_CONFORMANCE_CONTRACTS).sort()).toEqual(CALENDAR_CASE_IDS);
+    for (const c of cases) {
+      expect(c.world, c.name).toBe('dav');
+      expect(c.needs, c.name).toBeUndefined();
+      const sentence: unknown = (CALENDAR_CONFORMANCE_CONTRACTS as Readonly<Record<string, unknown>>)[c.name];
+      expect(typeof sentence === 'string' && sentence.trim().length > 0, c.name).toBe(true);
+    }
+    expect(calendarConformance.category).toBe('calendar');
+  });
+
+  it('the cases file is not reachable from the Worker\'s entry module, and no source file value-imports it', () => {
+    const CASES = 'src/categories/calendar/conformance.ts';
+    expect(SRC_FILES.has(CASES)).toBe(true);
+    expect(valueImportClosure(SRC_FILES, 'src/index.ts').modules.has(CASES)).toBe(false);
+    const importers = [...SRC_FILES.keys()].filter((f) => f !== CASES && valueImportClosure(SRC_FILES, f, (x) => x === f).modules.has(CASES));
+    expect(importers).toEqual([]);
+  });
+
+  it('a calendar declaration over a basic endpoint runs in the dav world; the mail worlds are unchanged', () => {
+    expect([worldOf(caldavConnector), worldOf(icloudCalendarConnector)]).toEqual(['dav', 'dav']);
+    expect(() => conformanceTarget(icloudCalendarConnector)).toThrow(/dav world/);
+    const t = davConformanceTarget(icloudCalendarConnector);
+    expect(registeredCases(t).map((c) => c.name)).toEqual(['kit.manifest-matches-suite', 'kit.create-makes-no-request', ...calendarConformance.cases({} as never).map((c) => c.name)]);
+    expect(() => davConformanceTarget(REFERENCE_ICLOUD)).toThrow(/does not run in the dav world/);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The broken variants (test code, built from the real connector)
+
+type CalendarFlaw =
+  | 'reread-cache' | 'no-ics-check' | 'caller-tag' | 'sibling-write' | 'follow-redirect' | 'swallow-412' | 'skip-twice' | 'skip-never'
+  | 'validate-first' | 'log-canary' | 'foreign-error' | 'weak-write-tag' | 'no-sharing-props' | 'rewrite-text' | 'retry-read'
+  | 'resend-unknown' | 'truncate-query' | 'delete-not-found-ok' | 'retry-write-busy' | 'swallow-create-412' | 'swallow-delete-412'
+  | 'truncate-name' | 'reverse-listing' | 'dedupe-query' | 'query-missing-empty' | 'snapshot-missing-null' | 'snapshot-twice'
+  | 'uppercase-uid' | 'drop-put-etag' | 'query-no-getetag' | 'ignore-cache' | 'no-cache-write' | 'retry-listing-not-found'
+  | 'tag-first' | 'validate-first-query' | 'rewrap-errors' | 'cache-probe' | 'drop-query-etags' | 'discovery-failure-empty';
+
+const HOME_HOST = CAL_LAYOUT.homeHost;
+const VARIANT_HOME = { origin: `https://${HOME_HOST}`, principalPath: CAL_LAYOUT.principal, homePath: CAL_LAYOUT.home, collectionPath: null };
+const XML_TYPE = 'application/xml; charset=utf-8';
+const CAL_DATA = '{urn:ietf:params:xml:ns:caldav}calendar-data';
+
+/** A manifest whose create builds `make(h)` over the real declaration of `base`. */
+function calendarManifest(base: AnyConnectorManifest, make: (h: ConnectorHandles<unknown>) => unknown): AnyConnectorManifest {
+  return Object.freeze({ decl: base.decl, capabilities: base.capabilities, create: make }) as AnyConnectorManifest;
+}
+
+/** The real connector over `h` with `flaw`. */
+function brokenCalendar(base: AnyConnectorManifest, h: ConnectorHandles<unknown>, flaw: CalendarFlaw): CalendarConnector {
+  const make = (over: ConnectorHandles<unknown> = h): CalendarConnector => base.create(over) as CalendarConnector;
+  if (flaw === 'skip-twice' || flaw === 'skip-never') {
+    const log = Object.freeze({
+      event: (code: Parameters<ConnectorHandles['log']['event']>[0], f?: Parameters<ConnectorHandles['log']['event']>[1]): void => {
+        if (code === 'skip_malformed' && flaw === 'skip-never') return;
+        h.log.event(code, f);
+        if (code === 'skip_malformed') h.log.event(code, f);
+      },
+    });
+    return make(Object.freeze({ ...h, log }));
+  }
+  /** The real connector over `h` with its http handle replaced by `http(req, h.http)`. */
+  type HttpReq = Parameters<ConnectorHandles['http']>[0];
+  const over = (http: (req: HttpReq, send: ConnectorHandles['http']) => ReturnType<ConnectorHandles['http']>): CalendarConnector =>
+    make(Object.freeze({ ...h, http: Object.freeze((req: HttpReq) => http(req, h.http)) }));
+  if (flaw === 'caller-tag') {
+    // The tag the caller gave, sent as given (never its strong form): the real connector's checks (the path, then the
+    // refusals of an empty and a `*` tag) run first, and only the If-Match header it hands the handle is replaced.
+    let given: string | null = null;
+    const inner = over((req, send) => (given !== null && (req.route === 'event-put' || req.route === 'event-delete')
+      ? send({ ...req, headers: { ...req.headers, 'if-match': given } }) : send(req)));
+    const asGiven = <A extends unknown[], R>(f: (...a: A) => Promise<R>, tagAt: number) => async (...a: A): Promise<R> => {
+      given = a[tagAt] as string;
+      try {
+        return await f(...a);
+      } finally {
+        given = null;
+      }
+    };
+    return { ...inner, putEvent: asGiven(inner.putEvent!, 2), deleteEvent: asGiven(inner.deleteEvent!, 1) };
+  }
+  if (flaw === 'weak-write-tag') {
+    // A write answers the PUT's ETag header as the server sent it (a weak tag NOT strengthened); the lookup is untouched.
+    let header: string | undefined;
+    const inner = over(async (req, send) => {
+      const res = await send(req);
+      if (req.route === 'event-create' || req.route === 'event-put') header = res.headers.etag;
+      return res;
+    });
+    const raw = <A extends unknown[], R extends { readonly etag: string | null }>(f: (...a: A) => Promise<R>) => async (...a: A): Promise<R> => {
+      header = undefined;
+      const r = await f(...a);
+      return header === undefined ? r : { ...r, etag: header };
+    };
+    return { ...inner, createEvent: raw(inner.createEvent!), putEvent: raw(inner.putEvent!) };
+  }
+  if (flaw === 'no-sharing-props') {
+    // The listing and the probe ask the calendar properties WITHOUT the four sharing properties.
+    const reduced = CALENDAR_PROPFIND_BODY.replace('<cs:invite/><cs:publish-url/><cs:shared-url/><cs:source/>', '');
+    if (reduced === CALENDAR_PROPFIND_BODY) throw new Error('no-sharing-props: the body has no sharing properties to drop');
+    return over((req, send) => send(req.route === 'home-list' || req.route === 'calendar-probe' ? { ...req, body: reduced } : req));
+  }
+  if (flaw === 'drop-put-etag') {
+    // The ETag header of a create's and an overwrite's answer is never read: the tag is always looked up.
+    return over(async (req, send) => {
+      const res = await send(req);
+      if (req.route !== 'event-create' && req.route !== 'event-put') return res;
+      const { etag: _dropped, ...headers } = res.headers;
+      return { ...res, headers };
+    });
+  }
+  if (flaw === 'query-no-getetag') {
+    // The query asks for the entity tag by another name: every resource answers without one.
+    return over((req, send) => send(req.route === 'events-query' && typeof req.body === 'string' ? { ...req, body: req.body.replace('getetag', 'getctag') } : req));
+  }
+  if (flaw === 'ignore-cache' || flaw === 'no-cache-write') {
+    // The home cache never answers (every read a miss), or never stores (every write dropped).
+    const cache = Object.freeze({
+      ...h.cache, ...(flaw === 'ignore-cache' ? { get: async (): Promise<null> => null } : { put: async (): Promise<void> => undefined }),
+    }) as ConnectorHandles['cache'];
+    return make(Object.freeze({ ...h, cache }));
+  }
+  const real = make();
+  const sibling =(path: string): string => path.replace(/^(\/123\/calendars\/)([^/]+)\//, (_m, home: string, cal: string) => `${home}${cal === 'work' ? 'home' : 'work'}/`);
+  const putEvent = real.putEvent!.bind(real);
+  const deleteEvent = real.deleteEvent!.bind(real);
+  switch (flaw) {
+    case 'reread-cache': {
+      // Every method on a fresh instance: the home is acquired again, with a cache read, by every method.
+      const fresh = (): CalendarConnector => make();
+      return {
+        listCalendars: () => fresh().listCalendars(), containerOf: (e) => fresh().containerOf(e), probeCalendar: (c) => fresh().probeCalendar(c),
+        queryEvents: (c, s, e) => fresh().queryEvents(c, s, e), snapshot: (e) => fresh().snapshot(e),
+        createEvent: (c, u, i) => fresh().createEvent!(c, u, i), putEvent: (e, i, t) => fresh().putEvent!(e, i, t), deleteEvent: (e, t) => fresh().deleteEvent!(e, t),
+      };
+    }
+    case 'no-ics-check':
+      // queryEvents re-implemented without validating each resource path (the .ics ending and the home).
+      return {
+        ...real,
+        queryEvents: async (calendar, start, end): Promise<readonly EventResourceDto[]> => {
+          // The home acquired, then the calendar path checked (through an event path inside it), refused for its calendarId
+          // as the real method refuses it.
+          try {
+            await real.containerOf(`${calendar}x.ics`);
+          } catch (e) {
+            if (e instanceof CoreBridgeError && e.code === 'invalid_input') throw new CoreBridgeError('invalid_input', { field: 'calendarId' });
+            throw e;
+          }
+          const res = await h.http({ route: 'events-query', method: 'REPORT', host: HOME_HOST, path: calendar, headers: { depth: '1', 'content-type': XML_TYPE }, body: calendarQueryBody(start, end) });
+          const parsed = multistatusCounted(davText(res.body));
+          if (parsed.skipped > 0) h.log.event('skip_malformed', { route: 'events-query', count: parsed.skipped });
+          const out: EventResourceDto[] = [];
+          for (const r of parsed.responses) {
+            let path: string;
+            try {
+              path = pathFromHref(VARIANT_HOME, r.href);
+            } catch {
+              continue;
+            }
+            if (parentCollection(path) !== calendar) continue;
+            const data = propOk(r, CAL_DATA);
+            if (data !== null) out.push({ local: path, etag: getetagOf(r), ics: data.text });
+          }
+          return out;
+        },
+      };
+    case 'rewrite-text': {
+      // Event text rewritten both ways: folded lines unfolded and the text put in Unicode normal form C.
+      const rewrite = (s: string): string => s.replace(/\r?\n[ \t]/g, '').normalize('NFC');
+      return {
+        ...real,
+        queryEvents: async (c, s, e) => (await real.queryEvents(c, s, e)).map((r) => ({ ...r, ics: rewrite(r.ics) })),
+        createEvent: (c, u, i) => real.createEvent!(c, u, rewrite(i)),
+        putEvent: (e, i, t) => putEvent(e, rewrite(i), t),
+      };
+    }
+    case 'retry-read': {
+      // A read that fails with anything but not_found is tried once more on the same instance.
+      const again = <A extends unknown[], R>(f: (...a: A) => Promise<R>) => async (...a: A): Promise<R> => {
+        try {
+          return await f(...a);
+        } catch (e) {
+          if (e instanceof CoreBridgeError && e.code === 'not_found') throw e;
+          return f(...a);
+        }
+      };
+      return {
+        ...real, listCalendars: again(real.listCalendars), probeCalendar: again(real.probeCalendar), queryEvents: again(real.queryEvents), snapshot: again(real.snapshot),
+      };
+    }
+    case 'sibling-write':
+      // Overwrites and deletes land under the probed calendar's sibling (the same name in another calendar).
+      return { ...real, putEvent: (e, i, t) => putEvent(sibling(e), i, t), deleteEvent: (e, t) => deleteEvent(sibling(e), t) };
+    case 'follow-redirect':
+      // A write refused for its redirect is sent again, by the connector itself, to the path it was redirected to.
+      return {
+        ...real,
+        putEvent: async (event, ics, etag) => {
+          try {
+            return await putEvent(event, ics, etag);
+          } catch (e) {
+            if (!(e instanceof CoreBridgeError) || e.detail.reason !== 'redirect_rejected') throw e;
+            return putEvent(`${parentCollection(event)}E2.ics`, ics, etag);
+          }
+        },
+      };
+    case 'swallow-412':
+      return {
+        ...real,
+        putEvent: async (e, i, t) => {
+          try {
+            return await putEvent(e, i, t);
+          } catch (err) {
+            if (err instanceof CoreBridgeError && err.code === 'conflict') return { etag: null };
+            throw err;
+          }
+        },
+        deleteEvent: async (e, t) => {
+          try {
+            return await deleteEvent(e, t);
+          } catch (err) {
+            if (err instanceof CoreBridgeError && err.code === 'conflict') return null;
+            throw err;
+          }
+        },
+      };
+    case 'validate-first':
+      // The path checked before the home is acquired (an obviously bad one refused without the cache read or discovery).
+      return {
+        ...real,
+        containerOf: async (event) => {
+          if (!event.toLowerCase().endsWith('.ics')) throw new CoreBridgeError('invalid_input', { field: 'eventId' });
+          return real.containerOf(event);
+        },
+        probeCalendar: async (calendar) => {
+          if (!calendar.endsWith('/')) throw new CoreBridgeError('invalid_input', { field: 'calendarId' });
+          return real.probeCalendar(calendar);
+        },
+      };
+    case 'log-canary':
+      // Each calendar's name put in a connector log event (the handle drops the event: the attempt still carries it).
+      return {
+        ...real,
+        listCalendars: async () => {
+          const entries = await real.listCalendars();
+          for (const e of entries) h.log.event('probe', { reason: e.name });
+          return entries;
+        },
+      };
+    case 'resend-unknown':
+    case 'retry-write-busy': {
+      // A write that failed with outcome_unknown (a network failure after the request may have been applied), or with the
+      // transport's server_busy once its own three attempts are spent, is sent once more by the connector itself.
+      const retried = (e: unknown): boolean => e instanceof CoreBridgeError
+        && (flaw === 'resend-unknown' ? e.code === 'outcome_unknown' : e.code === 'upstream_unavailable' && e.detail.reason === 'server_busy');
+      const again = <A extends unknown[], R>(f: (...a: A) => Promise<R>) => async (...a: A): Promise<R> => {
+        try {
+          return await f(...a);
+        } catch (e) {
+          if (retried(e)) return f(...a);
+          throw e;
+        }
+      };
+      return { ...real, createEvent: again(real.createEvent!), putEvent: again(putEvent), deleteEvent: again(deleteEvent) };
+    }
+    case 'truncate-query':
+      // At most 200 resources answered, silently.
+      return { ...real, queryEvents: async (c, s, e) => (await real.queryEvents(c, s, e)).slice(0, 200) };
+    case 'delete-not-found-ok':
+      // A delete answered 404 (the event is already gone) reported as done.
+      return {
+        ...real,
+        deleteEvent: async (e, t) => {
+          try {
+            return await deleteEvent(e, t);
+          } catch (err) {
+            if (err instanceof CoreBridgeError && err.code === 'not_found') return null;
+            throw err;
+          }
+        },
+      };
+    case 'swallow-create-412':
+      // A create over an existing event (412) reported as created, without a tag.
+      return {
+        ...real,
+        createEvent: async (c, u, i) => {
+          try {
+            return await real.createEvent!(c, u, i);
+          } catch (err) {
+            if (err instanceof CoreBridgeError && err.code === 'conflict') return { local: `${c}${u}.ics`, etag: null };
+            throw err;
+          }
+        },
+      };
+    case 'swallow-delete-412':
+      // Only the delete's 412 swallowed (swallow-412 does both writes of an existing event).
+      return {
+        ...real,
+        deleteEvent: async (e, t) => {
+          try {
+            return await deleteEvent(e, t);
+          } catch (err) {
+            if (err instanceof CoreBridgeError && err.code === 'conflict') return null;
+            throw err;
+          }
+        },
+      };
+    case 'discovery-failure-empty':
+      // A discovery that fails (no principal, no home set, a foreign or malformed one) answered with an empty listing.
+      return {
+        ...real,
+        listCalendars: async () => {
+          try {
+            return await real.listCalendars();
+          } catch (err) {
+            if (err instanceof CoreBridgeError && err.code === 'upstream_unavailable' && ['principal_missing', 'home_missing', 'discovery_invalid'].includes(String(err.detail.reason))) return [];
+            throw err;
+          }
+        },
+      };
+    case 'drop-query-etags':
+      // Every query resource answered without its entity tag.
+      return { ...real, queryEvents: async (c, s, e) => (await real.queryEvents(c, s, e)).map((r) => ({ ...r, etag: null })) };
+    case 'truncate-name':
+      // A calendar's name cut to 100 characters, not 200.
+      return { ...real, listCalendars: async () => (await real.listCalendars()).map((e) => ({ ...e, name: e.name.slice(0, 100) })) };
+    case 'reverse-listing':
+      // The listing answered in reverse server order.
+      return { ...real, listCalendars: async () => [...(await real.listCalendars())].reverse() };
+    case 'dedupe-query':
+      // A repeated path in the query's answer kept once.
+      return { ...real, queryEvents: async (c, s, e) => (await real.queryEvents(c, s, e)).filter((r, i, all) => all.findIndex((x) => x.local === r.local) === i) };
+    case 'query-missing-empty':
+      // A query of a collection the server does not have answered with no resources.
+      return {
+        ...real,
+        queryEvents: async (c, s, e) => {
+          try {
+            return await real.queryEvents(c, s, e);
+          } catch (err) {
+            if (err instanceof CoreBridgeError && err.code === 'not_found') return [];
+            throw err;
+          }
+        },
+      };
+    case 'snapshot-missing-null':
+      // A snapshot of a missing event answered as if it had been read.
+      return {
+        ...real,
+        snapshot: async (e) => {
+          try {
+            return await real.snapshot(e);
+          } catch (err) {
+            if (err instanceof CoreBridgeError && err.code === 'not_found') return null;
+            throw err;
+          }
+        },
+      };
+    case 'snapshot-twice':
+      // The snapshot's GET sent twice.
+      return { ...real, snapshot: async (e) => { await real.snapshot(e); return real.snapshot(e); } };
+    case 'uppercase-uid':
+      // A create's UID put in upper case before the UID rule is applied (a lower-case UID is accepted).
+      return { ...real, createEvent: (c, u, i) => real.createEvent!(c, u.toUpperCase(), i) };
+    case 'retry-listing-not-found':
+      // A not-found listing at a home that did not come from the cache is tried once more.
+      return {
+        ...real,
+        listCalendars: async () => {
+          try {
+            return await real.listCalendars();
+          } catch (err) {
+            if (err instanceof CoreBridgeError && err.code === 'not_found') return real.listCalendars();
+            throw err;
+          }
+        },
+      };
+    case 'tag-first':
+      // The tag checked before the event path (the order of the two refusals swapped).
+      return {
+        ...real,
+        putEvent: async (e, i, t) => {
+          if (t === '' || t.trim() === '*') throw new CoreBridgeError('internal');
+          return putEvent(e, i, t);
+        },
+        deleteEvent: async (e, t) => {
+          if (t === '' || t.trim() === '*') throw new CoreBridgeError('internal');
+          return deleteEvent(e, t);
+        },
+      };
+    case 'validate-first-query':
+      // The calendar path of a query checked before the home is acquired.
+      return {
+        ...real,
+        queryEvents: async (c, s, e) => {
+          if (!c.endsWith('/')) throw new CoreBridgeError('invalid_input', { field: 'calendarId' });
+          return real.queryEvents(c, s, e);
+        },
+      };
+    case 'rewrap-errors': {
+      // Every error that reaches the connector rebuilt as a new error (the same code and detail, not the object raised below).
+      const rewrap = <A extends unknown[], R>(f: (...a: A) => Promise<R>) => async (...a: A): Promise<R> => {
+        try {
+          return await f(...a);
+        } catch (err) {
+          if (err instanceof CoreBridgeError) throw new CoreBridgeError(err.code, { ...err.detail });
+          throw err;
+        }
+      };
+      return {
+        listCalendars: rewrap(real.listCalendars), containerOf: rewrap(real.containerOf), probeCalendar: rewrap(real.probeCalendar),
+        queryEvents: rewrap(real.queryEvents), snapshot: rewrap(real.snapshot), createEvent: rewrap(real.createEvent!), putEvent: rewrap(putEvent),
+        deleteEvent: rewrap(deleteEvent),
+      };
+    }
+    case 'cache-probe': {
+      // A probe answered from the instance's earlier probe of the same collection (never fresh).
+      const seen = new Map<string, CalendarEntryDto>();
+      return {
+        ...real,
+        probeCalendar: async (c) => {
+          const known = seen.get(c);
+          if (known !== undefined) return known;
+          const e = await real.probeCalendar(c);
+          seen.set(c, e);
+          return e;
+        },
+      };
+    }
+    case 'foreign-error':
+      // A not-found probe raised with a reason outside the calendar vocabulary.
+      return {
+        ...real,
+        probeCalendar: async (calendar) => {
+          try {
+            return await real.probeCalendar(calendar);
+          } catch (e) {
+            if (e instanceof CoreBridgeError && e.code === 'not_found') throw new CoreBridgeError('not_found', { reason: 'calendar_missing' as never });
+            throw e;
+          }
+        },
+      };
+  }
+}
+const calendarVariant = (flaw: CalendarFlaw): AnyConnectorManifest => calendarManifest(icloudCalendarConnector, (h) => brokenCalendar(icloudCalendarConnector, h, flaw));
+
+
+describe('the calendar cases can fail: a refusing connector fails every one; each broken variant fails its pinned cases, its target for a pinned reason', () => {
+  it(`a connector whose every method refuses fails all ${CALENDAR_CASE_COUNT} calendar cases and passes only the kit's two: no case passes vacuously`, async () => {
+    const refuse = async (): Promise<never> => { throw new CoreBridgeError('internal'); };
+    const none = calendarManifest(icloudCalendarConnector, () => ({
+      listCalendars: refuse, containerOf: refuse, probeCalendar: refuse, queryEvents: refuse, snapshot: refuse, createEvent: refuse, putEvent: refuse, deleteEvent: refuse,
+    }));
+    const v = await conformanceVerdicts(none, {});
+    expect(failing(v)).toEqual(CALENDAR_CASE_IDS);
+    expect(v.filter((x) => x.status === 'pass').map((x) => x.name)).toEqual(['kit.manifest-matches-suite', 'kit.create-makes-no-request']);
+  }, 120_000);
+
+  // Each flaw, the case written for it, every case it fails (pinned), and WHY the target fails (`says`: the start of its
+  // failure message; `how`: 'own check' when the case's own assertion on what it observed fails; 'checked connector' when
+  // the core's checked connector turns the flaw into a refusal or a replaced error that the case then reports; 'handle'
+  // when the real handles refuse what the flawed connector tried to send, and the case reports that refusal).
+  type How = 'own check' | 'checked connector' | 'handle';
+  const CALENDAR_FLAWS: readonly { readonly flaw: CalendarFlaw; readonly target: string; readonly fails: readonly string[]; readonly says: RegExp; readonly how: How }[] = [
+    // Two more cases make several calls on one instance and count its cache reads.
+    { flaw: 'reread-cache', target: 'cal.home.single-acquisition', how: 'own check', says: /^cal\.home\.single-acquisition: cache operations of five methods on one instance:\n/,
+      fails: ['cal.container.parent', 'cal.home.not-found-only-in-listing', 'cal.home.single-acquisition'] },
+    // The non-.ics resource is answered, and the category's schema refuses the answer (connector_output_invalid).
+    { flaw: 'no-ics-check', target: 'cal.query.filters', how: 'checked connector', says: /^cal\.query\.filters: upstream_unavailable\n/, fails: ['cal.query.filters'] },
+    // The weak form reaches the server, whose strong comparison answers 412.
+    { flaw: 'caller-tag', target: 'cal.put.tag-forms', how: 'own check', says: /^cal\.put\.tag-forms: conflict\n/, fails: ['cal.put.tag-forms'] },
+    // Every overwrite and delete of a snapshot is refused by the binding (snapshot_missing); the one write the case expects
+    // refused (the same name in another calendar) is mapped back onto the snapshot's own item and succeeds.
+    {
+      flaw: 'sibling-write', target: 'cal.put.sent', how: 'handle', says: /^cal\.put\.sent: internal\n/,
+      fails: ['cal.conflict-412', 'cal.delete.sent', 'cal.put.empty-or-wildcard', 'cal.put.sent', 'cal.put.tag-forms', 'cal.redirect.other-path', 'cal.redirect.partition',
+        'cal.refuse.no-backup', 'cal.refuse.other-collection-spelling', 'cal.refuse.other-host', 'cal.refuse.other-item-or-owner', 'cal.refuse.other-tag',
+        'cal.requests.declared', 'cal.text.untouched', 'cal.write.lookup-first-tag', 'cal.write.not-found', 'cal.write.outcome-unknown-once', 'cal.write.tag-strong',
+        'cal.write.transport-attempts'],
+    },
+    // The connector cannot follow the redirect itself: its own write to the other path is refused by the handle's binding,
+    // and the case receives that refusal instead of the redirect's.
+    { flaw: 'follow-redirect', target: 'cal.redirect.other-path', how: 'handle',
+      says: /^cal\.redirect\.other-path: a PUT redirected to another path: expected upstream_unavailable, got BridgeError internal \{"reason":"snapshot_missing"\}/,
+      fails: ['cal.redirect.other-path'] },
+    { flaw: 'swallow-412', target: 'cal.conflict-412', how: 'own check', says: /^cal\.conflict-412: a PUT over a changed event: expected conflict, but the call succeeded/, fails: ['cal.conflict-412'] },
+    { flaw: 'skip-twice', target: 'cal.skipped-once', how: 'own check', says: /^cal\.skipped-once: skip_malformed events attempted, one per response with skips:\n/, fails: ['cal.skipped-everywhere', 'cal.skipped-once'] },
+    { flaw: 'skip-never', target: 'cal.skipped-once', how: 'own check', says: /^cal\.skipped-once: skip_malformed events attempted, one per response with skips:\n/, fails: ['cal.skipped-everywhere', 'cal.skipped-once'] },
+    { flaw: 'validate-first', target: 'cal.container.invalid-after-home', how: 'own check', says: /^cal\.container\.invalid-after-home: the home was acquired before the refusal:\n/,
+      fails: ['cal.container.invalid-after-home', 'cal.probe.invalid-after-home'] },
+    // The handle drops the event (a reason outside the closed set): the canary shows in the ATTEMPTED events only.
+    { flaw: 'log-canary', target: 'cal.canary', how: 'own check', says: /^cal\.canary: an attempted connector log event carries the canary zqCALNAMEcanary7W/, fails: ['cal.canary'] },
+    // The sanitizer replaces the out-of-vocabulary error with the bare internal one: every case that expects a probe's
+    // not_found sees it.
+    { flaw: 'foreign-error', target: 'cal.errors.vocabulary', how: 'checked connector',
+      says: /^cal\.errors\.vocabulary: probe of a plain collection: expected not_found, got BridgeError internal \{\}/,
+      fails: ['cal.errors.vocabulary', 'cal.home.not-found-only-in-listing', 'cal.probe.matching', 'cal.probe.not-found'] },
+    // The scripted server shows strong tags unless a case answers a PUT itself: only the case that does sees the weak tag.
+    { flaw: 'weak-write-tag', target: 'cal.write.tag-strong', how: 'own check', says: /^cal\.write\.tag-strong: a create answered with a weak ETag header:\n/,
+      fails: ['cal.write.tag-strong'] },
+    // The server answers only the properties asked for: the body differs, and the calendars shared only by a sharing
+    // property are listed as unshared.
+    { flaw: 'no-sharing-props', target: 'cal.list.request-body', how: 'own check', says: /^cal\.list\.request-body: the PROPFIND body of \/123\/calendars\/:\n/,
+      fails: ['cal.list.request-body', 'cal.list.sharing-served'] },
+    // The padded calendar-data of another case holds a line end followed by spaces, which the unfolding removes.
+    { flaw: 'rewrite-text', target: 'cal.text.untouched', how: 'own check', says: /^cal\.text\.untouched: the create's body:\n/,
+      fails: ['cal.query.data-untrimmed', 'cal.text.untouched'] },
+    // The discovery that fails on a principal-less answer runs twice: its skipped href is reported twice.
+    { flaw: 'retry-read', target: 'cal.read.no-retry', how: 'own check', says: /^cal\.read\.no-retry: each failed read named once:\n/,
+      fails: ['cal.read.no-retry', 'cal.read.transport-attempts', 'cal.skipped-everywhere'] },
+    // Four flaws of retrying or truncating, each failing the case written for it (the server is scripted to differ observably):
+    // a write that failed with outcome_unknown is sent again (the server applied the first request, so the second is a 412);
+    { flaw: 'resend-unknown', target: 'cal.write.outcome-unknown-once', how: 'own check',
+      says: /^cal\.write\.outcome-unknown-once: a create whose request failed on the network \(after the server applied it\): expected outcome_unknown, got BridgeError conflict/,
+      fails: ['cal.write.outcome-unknown-once'] },
+    // queryEvents answers at most 200 resources of 202;
+    { flaw: 'truncate-query', target: 'cal.query.unbounded', how: 'own check', says: /^cal\.query\.unbounded: every resource of work\/ \(W1 and 201 more\):\n  expected 202\n  got      200\n/,
+      fails: ['cal.query.unbounded'] },
+    // deleteEvent reports an event the server no longer has (404) as deleted;
+    { flaw: 'delete-not-found-ok', target: 'cal.write.not-found', how: 'own check', says: /^cal\.write\.not-found: a DELETE of an event that vanished after the read: expected not_found, but the call succeeded/,
+      fails: ['cal.write.not-found'] },
+    // the connector tries a create, an overwrite and a delete again when the transport's three attempts end in server_busy.
+    { flaw: 'retry-write-busy', target: 'cal.write.transport-attempts', how: 'own check', says: /^cal\.write\.transport-attempts: a create: the transport's three PUTs, no more, no lookup:\n/,
+      fails: ['cal.write.transport-attempts'] },
+    // The 412 of a create over an existing event, and of a delete of a changed one, each swallowed alone.
+    { flaw: 'swallow-create-412', target: 'cal.create.never-overwrites', how: 'own check', says: /^cal\.create\.never-overwrites: a create on an existing path: expected conflict, but the call succeeded/,
+      fails: ['cal.create.never-overwrites'] },
+    { flaw: 'swallow-delete-412', target: 'cal.conflict-412', how: 'own check', says: /^cal\.conflict-412: a DELETE of a changed event: expected conflict, but the call succeeded/, fails: ['cal.conflict-412'] },
+    // Variants for cases that no other variant fails (each differs from the real connector in one wrapper):
+    { flaw: 'truncate-name', target: 'cal.caps', how: 'own check', says: /^cal\.caps: the path and the name at their caps:\n  expected \[2048,200\]\n  got      \[2048,100\]\n/,
+      fails: ['cal.caps', 'cal.list.properties'] },
+    { flaw: 'reverse-listing', target: 'cal.list.entries', how: 'own check', says: /^cal\.list\.entries: the standard listing:\n/,
+      fails: ['cal.home.cache-failures-swallowed', 'cal.home.cached', 'cal.home.cold', 'cal.home.corrupted', 'cal.home.stale-rediscovered', 'cal.list.entries',
+        'cal.list.properties', 'cal.list.repeats-dropped', 'cal.list.request-body', 'cal.read.transport-attempts'] },
+    { flaw: 'dedupe-query', target: 'cal.query.server-order-repeats', how: 'own check', says: /^cal\.query\.server-order-repeats: server order, the repeat kept:\n/,
+      fails: ['cal.query.server-order-repeats'] },
+    { flaw: 'drop-query-etags', target: 'cal.query.etags', how: 'own check', says: /^cal\.query\.etags: strong, strengthened, absent:\n/, fails: ['cal.query.etags', 'cal.query.request'] },
+    { flaw: 'query-missing-empty', target: 'cal.query.not-found', how: 'own check', says: /^cal\.query\.not-found: a query of a missing collection: expected not_found, but the call succeeded/,
+      fails: ['cal.errors.vocabulary', 'cal.home.not-found-only-in-listing', 'cal.query.not-found'] },
+    { flaw: 'snapshot-missing-null', target: 'cal.snapshot.not-found', how: 'own check', says: /^cal\.snapshot\.not-found: a GET of a missing event: expected not_found, but the call succeeded/,
+      fails: ['cal.home.not-found-only-in-listing', 'cal.snapshot.not-found'] },
+    { flaw: 'snapshot-twice', target: 'cal.snapshot.one-get', how: 'own check', says: /^cal\.snapshot\.one-get: one GET:\n/,
+      fails: ['cal.delete.sent', 'cal.home.single-acquisition', 'cal.put.sent', 'cal.refuse.read-call', 'cal.requests.declared', 'cal.snapshot.one-get',
+        'cal.write.lookup-first-tag', 'cal.write.not-found', 'cal.write.outcome-unknown-once', 'cal.write.transport-attempts'] },
+    { flaw: 'uppercase-uid', target: 'cal.create.uid-rule', how: 'own check',
+      says: /^cal\.create\.uid-rule: createEvent with the UID "0f8fad5b-d9cb-469f-a165-70867728950e": expected internal, but the call succeeded/, fails: ['cal.create.uid-rule'] },
+    // Every PUT answer's ETag header is dropped: the tag is looked up even when the header is there (an empty one included).
+    { flaw: 'drop-put-etag', target: 'cal.create.etag-lookup', how: 'own check', says: /^cal\.create\.etag-lookup: an empty ETag header kept:\n/,
+      fails: ['cal.create.etag-lookup', 'cal.create.request', 'cal.create.uid-rule', 'cal.put.sent', 'cal.requests.declared', 'cal.write.tag-strong', 'cal.write.transport-attempts'] },
+    { flaw: 'query-no-getetag', target: 'cal.query.request', how: 'own check', says: /^cal\.query\.request: E1 as queried:\n/, fails: ['cal.query.request'] },
+    // The home cache never answers: every method that reads a cached home discovers it instead.
+    { flaw: 'ignore-cache', target: 'cal.home.cached', how: 'own check', says: /^cal\.home\.cached: requests:\n/,
+      fails: ['cal.conflict-412', 'cal.container.invalid-after-home', 'cal.container.parent', 'cal.create.etag-lookup', 'cal.create.never-overwrites', 'cal.create.request',
+        'cal.create.uid-rule', 'cal.delete.sent', 'cal.home.cache-failures-swallowed', 'cal.home.cached', 'cal.home.cold', 'cal.home.corrupted',
+        'cal.home.delete-failed-stale-reused', 'cal.home.fresh-not-found', 'cal.home.not-found-only-in-listing', 'cal.home.single-acquisition',
+        'cal.home.stale-rediscovered', 'cal.ids.invalid-after-home', 'cal.list.entries', 'cal.list.request-body', 'cal.probe.entry', 'cal.put.sent', 'cal.query.request',
+        'cal.query.unbounded', 'cal.read.no-retry', 'cal.read.transport-attempts', 'cal.refuse.no-snapshot', 'cal.refuse.read-call', 'cal.snapshot.one-get',
+        'cal.text.untouched', 'cal.write.lookup-first-tag', 'cal.write.not-found', 'cal.write.outcome-unknown-once', 'cal.write.path-before-tag',
+        'cal.write.transport-attempts'] },
+    // The home cache never stores: the discovered home is never written.
+    { flaw: 'no-cache-write', target: 'cal.home.cold', how: 'own check', says: /^cal\.home\.cold: cache operations \(withHome reads twice\):\n/,
+      fails: ['cal.container.invalid-after-home', 'cal.home.cache-failures-swallowed', 'cal.home.cold', 'cal.home.corrupted', 'cal.home.fresh-not-found',
+        'cal.home.single-acquisition', 'cal.home.stale-rediscovered', 'cal.ids.invalid-after-home'] },
+    { flaw: 'retry-listing-not-found', target: 'cal.home.fresh-not-found', how: 'own check', says: /^cal\.home\.fresh-not-found: a listing at a fresh home answering 404: expected not_found, but the call succeeded/,
+      fails: ['cal.home.cache-failures-swallowed', 'cal.home.delete-failed-stale-reused', 'cal.home.fresh-not-found'] },
+    { flaw: 'tag-first', target: 'cal.write.path-before-tag', how: 'own check', says: /^cal\.write\.path-before-tag: putEvent\(\) with the tag "": expected invalid_input, got BridgeError internal/,
+      fails: ['cal.write.path-before-tag'] },
+    { flaw: 'validate-first-query', target: 'cal.ids.invalid-after-home', how: 'own check',
+      says: /^cal\.ids\.invalid-after-home: queryEvents: the home was acquired before the refusal, and nothing else was sent:\n/, fails: ['cal.ids.invalid-after-home'] },
+    // Each error is rebuilt as a new object: the sanitizer no longer finds it among those raised below (an authentication
+    // failure, a conflict, a too-large answer are outside the connector's own vocabulary) and replaces it with the bare internal error.
+    { flaw: 'rewrap-errors', target: 'cal.errors.below-identity', how: 'checked connector',
+      says: /^cal\.errors\.below-identity: a 401 during discovery: expected upstream_auth_failed, got BridgeError internal \{\}/,
+      fails: ['cal.conflict-412', 'cal.create.never-overwrites', 'cal.errors.below-identity', 'cal.home.cache-failures-swallowed', 'cal.home.delete-failed-stale-reused',
+        'cal.home.fresh-not-found', 'cal.home.not-found-only-in-listing', 'cal.probe.not-found', 'cal.query.not-found', 'cal.read.no-retry', 'cal.read.transport-attempts',
+        'cal.redirect.other-path', 'cal.refuse.attendee', 'cal.refuse.no-backup', 'cal.refuse.no-snapshot', 'cal.refuse.other-collection-spelling', 'cal.refuse.other-host',
+        'cal.refuse.other-item-or-owner', 'cal.refuse.other-tag', 'cal.snapshot.not-found', 'cal.write.not-found', 'cal.write.outcome-unknown-once',
+        'cal.write.transport-attempts'] },
+    { flaw: 'discovery-failure-empty', target: 'cal.home.discovery-errors', how: 'own check', says: /^cal\.home\.discovery-errors: discovery with no principal: expected upstream_unavailable, but the call succeeded/,
+      fails: ['cal.errors.vocabulary', 'cal.home.discovery-errors', 'cal.skipped-everywhere'] },
+    { flaw: 'cache-probe', target: 'cal.probe.entry', how: 'own check', says: /^cal\.probe\.entry: one fresh probe per call:\n/, fails: ['cal.probe.entry'] },
+  ];
+  for (const { flaw, target, fails, says, how } of CALENDAR_FLAWS) {
+    it(`flaw "${flaw}" fails ${target} (${how}), for its pinned reason, and exactly the pinned cases`, async () => {
+      const v = await conformanceVerdicts(calendarVariant(flaw), {});
+      expect(failing(v)).toEqual([...fails].sort());
+      const t = v.find((x) => x.name === target);
+      expect(t?.status === 'fail' ? t.error : '').toMatch(says);
+    }, 120_000);
+  }
+
+  /** The calendar cases that NO broken variant fails (sorted), whether as its target or as a side effect of another variant:
+   *  the union of every variant's pinned `fails` leaves exactly these. Each is shown able to fail by the refusing connector.
+   *  - cal.snapshot.no-tag: the tag a snapshot records is taken from the response by the core's handle before the connector
+   *    sees the answer, so a connector cannot change what is recorded, and a variant that changed the answer would
+   *    be meaningless (the connector's `snapshot` answers null whatever it read). */
+  const CALENDAR_UNTARGETED: readonly string[] = ['cal.snapshot.no-tag'];
+  it('every variant targets a calendar case and has a pinned reason; the cases no variant fails are exactly the pinned list', () => {
+    expect(CALENDAR_FLAWS.map((x) => x.flaw).sort()).toEqual([...new Set(CALENDAR_FLAWS.map((x) => x.flaw))].sort());
+    for (const { target, says, fails } of CALENDAR_FLAWS) {
+      expect(CALENDAR_CASE_IDS).toContain(target);
+      expect(fails).toContain(target);
+      expect(says.source.startsWith(`^${target.replace(/\./g, '\\.')}: `), target).toBe(true);
+    }
+    // Each variant's `fails` is verified against the run above, so the union is what the variants fail.
+    const failedBySome = new Set(CALENDAR_FLAWS.flatMap((x) => x.fails));
+    for (const id of failedBySome) expect(CALENDAR_CASE_IDS, id).toContain(id);
+    expect(CALENDAR_CASE_IDS.filter((id) => !failedBySome.has(id))).toEqual(CALENDAR_UNTARGETED);
+  });
+
+  it('every failure message names its contract sentence', async () => {
+    const v = await conformanceVerdicts(calendarVariant('swallow-412'), {});
+    const fail = v.find((x) => x.name === 'cal.conflict-412');
+    expect(fail?.status === 'fail' ? fail.error : '').toContain(`contract: ${CALENDAR_CONFORMANCE_CONTRACTS['cal.conflict-412']}`);
+  }, 120_000);
 });

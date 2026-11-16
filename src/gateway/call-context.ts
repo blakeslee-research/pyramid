@@ -613,14 +613,22 @@ function rebuiltConnectorError(code: string, d: Readonly<Record<string, unknown>
   return new BridgeError(code as ErrorCode, detail);
 }
 
+/** What a connector error vocabulary's safeParse answers (MailConnectorErrorDto, CalendarConnectorErrorDto): on success
+ *  a fresh {code, detail}. */
+type ParsedConnectorError =
+  | { readonly success: true; readonly data: { readonly code: string; readonly detail: Readonly<Record<string, unknown>> } }
+  | { readonly success: false };
+
 /**
  * The sanitizer and the invalid-output outcome of one connector in one call. `decl`: the connector's declaration (its
  * `id` names it in log lines; its `auth` decides what it is entitled to); `coreError`: the session scope's hook telling
  * an error the core raised in this call (by identity) from a connector's value; `coreDetailRules`: the detail rules such
- * an error must meet to pass as the same object (default withinDetailRules; a linked call: linkedCoreDetailRules).
+ * an error must meet to pass as the same object (default withinDetailRules; a linked call: linkedCoreDetailRules);
+ * `errorDto`: the closed connector error vocabulary a connector's own error is parsed with (default MailConnectorErrorDto;
+ * a calendar call: CalendarConnectorErrorDto).
  */
 function connectorErrors(sink: ConnectorLogSink, decl: ConnectorManifestDecl, coreError: (e: unknown) => unknown,
-  coreDetailRules: (e: unknown) => boolean = withinDetailRules): ConnectorErrors {
+  coreDetailRules: (e: unknown) => boolean = withinDetailRules, errorDto: DtoSchema = MailConnectorErrorDto): ConnectorErrors {
   const cid = sink.correlationId;
   const log: Logger = sink.log;
   const tool = sink.tool;
@@ -649,7 +657,7 @@ function connectorErrors(sink: ConnectorLogSink, decl: ConnectorManifestDecl, co
         const detail = ownData(e, 'detail');
         if (detail === ABSENT || typeof code !== 'string') return foreign(e, method);
         // The closed connector vocabulary (the very shape of update's firstFatal), then the declaration's entitlement.
-        const r = MailConnectorErrorDto.safeParse({ code, detail });
+        const r = errorDto.safeParse({ code, detail }) as ParsedConnectorError;
         if (r.success !== true || !entitled(provider, r.data.code, r.data.detail)) return foreign(e, method, code);
         return rebuiltConnectorError(r.data.code, r.data.detail as Readonly<Record<string, unknown>>);
       } catch {
@@ -713,8 +721,16 @@ export interface CheckedMailConnectorInput extends ConnectorLogSink {
   /** The call's kind: a write-op method in a 'read' call is refused (internal{read_session}). */
   readonly kind: 'read' | 'write';
   /** The binding's base capabilities (the declaration's, validated): a method whose `requires` is not among them →
-   *  unsupported{capability_missing}. */
-  readonly baseCapabilities: readonly MailCapability[];
+   *  unsupported{capability_missing}. Each must be in the capability vocabulary below, else internal. */
+  readonly baseCapabilities: readonly string[];
+  /** The closed capability vocabulary of the category being checked (its module's `capabilities`: for the calendar
+   *  CATEGORIES.calendar.capabilities). Absent: the mail vocabulary (MAIL_CAPABILITIES), what every mail call uses. A
+   *  value that is not a genuine array of strings → internal. */
+  readonly capabilityVocabulary?: readonly string[];
+  /** The closed connector error vocabulary of the category being checked: the schema the sanitizer parses an error the
+   *  connector threw with ({code, detail}; for the calendar src/categories/calendar/dto.ts CalendarConnectorErrorDto).
+   *  Absent: MailConnectorErrorDto, what every mail call uses. */
+  readonly errorDto?: DtoSchema;
   /** The session scope's coreError (scope.coreError): an error the core raised in this call passes by identity. Without
    *  a session, `() => undefined`. */
   readonly coreError: (e: unknown) => unknown;
@@ -828,6 +844,18 @@ export function frozenArgument(v: unknown, depth = 0): unknown {
   return freeze(out);
 }
 
+const MAX_VOCABULARY = 64;
+
+/** A category's capability vocabulary (CheckedMailConnectorInput.capabilityVocabulary) as a fresh set: a genuine array of
+ *  at most 64 strings, read through own data elements; anything else → internal. */
+function capabilitySetOf(list: unknown): ReadonlySet<string> {
+  const names = stringList(list, MAX_VOCABULARY);
+  if (names === null) throw new BridgeError('internal');
+  const s = newSet<string>();
+  for (const c of names) setAdd(s, c);
+  return s;
+}
+
 /** update's first fatal error in a parsed result (an own `firstFatal` that is an object), or null. */
 function firstFatalOf(parsed: unknown): object | null {
   if (typeof parsed !== 'object' || parsed === null || isArray(parsed)) return null;
@@ -853,12 +881,14 @@ export function checkedMailConnector(input: CheckedMailConnectorInput): CheckedM
   const rows = methodRows(input.methods);
   const caps = newSet<string>();
   const baseCaps = input.baseCapabilities;
+  const vocabulary = input.capabilityVocabulary === undefined ? MAIL_CAPABILITY_SET : capabilitySetOf(input.capabilityVocabulary);
   if (!isArray(baseCaps)) throw new BridgeError('internal');
   for (const c of baseCaps) {
-    if (typeof c !== 'string' || !setHas(MAIL_CAPABILITY_SET, c)) throw new BridgeError('internal');
+    if (typeof c !== 'string' || !setHas(vocabulary, c)) throw new BridgeError('internal');
     setAdd(caps, c);
   }
-  const errors = connectorErrors({ log: input.log, correlationId: input.correlationId, tool: input.tool }, input.decl, input.coreError, input.coreDetailRules);
+  const errors = connectorErrors({ log: input.log, correlationId: input.correlationId, tool: input.tool }, input.decl, input.coreError, input.coreDetailRules,
+    input.errorDto);
   if ((typeof made !== 'object' && typeof made !== 'function') || made === null) throw errors.invalidOutput('create', { path: [], code: 'invalid_type' });
   const target = made as object;
   let ended = false;

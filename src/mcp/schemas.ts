@@ -10,7 +10,7 @@ import { isValidTimeZone } from '../core/config';
 import { BridgeError } from '../core/errors';
 import { ID_PATTERNS } from '../core/ids';
 import { LIMITS } from '../core/limits';
-import { legacyFolderFromV2, legacyMessageIdFromV2 } from '../gateway/ids';
+import { legacyCalendarIdFromV2, legacyEventIdFromV2, legacyFolderFromV2, legacyMessageIdFromV2 } from '../gateway/ids';
 
 // ---------------------------------------------------------------------------------------------
 // Primitive pieces
@@ -42,8 +42,19 @@ function acceptingV2<S extends z.ZodType<string>>(toLegacy: (v: string) => strin
 
 /** An iCloud message id: `m1.…`, or `m2.icloud.…` translated to it. */
 export const MessageIdZ = acceptingV2((v) => legacyMessageIdFromV2(v, 'icloud'), MessageIdListingZ);
-export const EventIdZ = z.string().regex(ID_PATTERNS.event);
-export const CalendarIdZ = z.string().regex(ID_PATTERNS.calendar);
+/** Today's event id (`e1.`): the listing twin of EventIdZ. */
+export const EventIdListingZ = z.string().regex(ID_PATTERNS.event);
+/** Today's calendar id (`k1.`): the listing twin of CalendarIdZ. */
+export const CalendarIdListingZ = z.string().regex(ID_PATTERNS.calendar);
+/**
+ * An event id: `e1.…`, or `e2.icloud.…` translated to it; and a calendar id: `k1.…`, or `k2.icloud.…` translated to it
+ * (src/gateway/ids.ts). The calendar tools name no listing schema, so tools/list publishes their validating schemas; the
+ * JSON Schema zod gives a translating schema is exactly its twin's (a preprocessed value is described by the schema that
+ * validates it), so every published calendar schema stays byte-identical (test/unit/mcp/tools-list-pin.test.ts, and
+ * test/unit/mcp/schemas.test.ts against the schemas as they were before the translation).
+ */
+export const EventIdZ = acceptingV2(legacyEventIdFromV2, EventIdListingZ);
+export const CalendarIdZ = acceptingV2(legacyCalendarIdFromV2, CalendarIdListingZ);
 export const ContactIdZ = z.string().regex(ID_PATTERNS.contact);
 export const CursorZ = z.string().regex(ID_PATTERNS.cursor);
 export const Etag = Line(256).min(1);

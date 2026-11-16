@@ -14,13 +14,13 @@
 //    the recorded response cap equal to the route's maxResponseBytes and the recorded header names in the route's list.
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { CALENDAR_PROPFIND_BODY, calendarQueryBody } from '../../../src/calendar/caldav';
 import { CONNECTOR_SPECS } from '../../../src/config/connectors';
 import { LISTING_BODY, multigetBody } from '../../../src/contacts/carddav';
 import { LIMITS } from '../../../src/core/limits';
 import type { ConnectorManifestDecl, HttpEndpoint, RouteSpec } from '../../../src/gateway/contract';
 import { CONNECTOR_BASES, CONNECTOR_DECLS } from '../../../src/gateway/registry';
 import { LINKED_SCOPES } from '../../../src/gateway/oauth/providers';
+import { CALENDAR_PROPFIND_BODY, calendarQueryBody } from '../../../src/protocols/dav/caldav';
 import { DISCOVERY_BODIES } from '../../../src/protocols/dav/discovery';
 
 const DECLS: readonly (readonly [string, ConnectorManifestDecl])[] = Object.entries(CONNECTOR_DECLS);
@@ -391,7 +391,7 @@ const LIST_SELECT = '$select=id,receivedDateTime,from,toRecipients,ccRecipients,
 const GMAIL_META = 'format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=Content-Type';
 
 const CASES: readonly Case[] = [
-  // CalDAV (src/protocols/dav/discovery.ts, src/calendar/caldav.ts; shapes from the equivalence recording and DESIGN §9.4)
+  // CalDAV (src/protocols/dav/discovery.ts, src/protocols/dav/caldav.ts; shapes from the equivalence recording and DESIGN §9.4)
   { ids: CAL, route: 'principal', ok: ['/'], miss: ['/x/', '/../', '/123/calendars/', '//'] },
   { ids: CAL, route: 'home-set', ok: ['/123/principal/', '/123456789/principal/'], miss: ['/123/principal/x/', '/123/../principal/', '/123/calendars/', '/abc/principal/', '/123/principal'] },
   { ids: CAL, route: 'home-list', ok: ['/123/calendars/', '/123456789/calendars/'], miss: ['/123/calendars/home/x/', '/123/calendars/../', '/123/carddavhome/', '/123/calendars'] },
@@ -625,6 +625,7 @@ describe('the equivalence recording replays against the declarations (plain-RegE
 // The category registry and the full connector map (C§2.4 `CATEGORIES`, `CONNECTORS`). These hold for every entry the
 // map will ever have: it starts empty and the connector deploys add their entries.
 import { mailModule } from '../../../src/categories/mail/module';
+import { calendarModule } from '../../../src/categories/calendar/module';
 import type { MailConnector } from '../../../src/categories/mail/dto';
 import { CATEGORIES, connectorManifest, CONNECTORS, type ConnectorTable } from '../../../src/gateway/registry';
 import { defineConnector } from '../../../src/gateway/kit';
@@ -632,12 +633,15 @@ import { icloudMail as icloudMailDecl } from '../../../src/connectors/icloud-mai
 import { imap as imapDeclaration } from '../../../src/connectors/imap/manifest';
 
 describe('CATEGORIES and CONNECTORS', () => {
-  it('CATEGORIES holds the mail module, the very module object, and nothing else; it is frozen', () => {
-    expect(Object.keys(CATEGORIES)).toEqual(['mail']);
+  it('CATEGORIES holds the mail and calendar modules, the very module objects, and nothing else; it is frozen', () => {
+    expect(Object.keys(CATEGORIES)).toEqual(['mail', 'calendar']); // D4c-calendar: the calendar category module joined
     expect(CATEGORIES.mail).toBe(mailModule);
+    expect(CATEGORIES.calendar).toBe(calendarModule);
     expect(Object.isFrozen(CATEGORIES)).toBe(true);
     expect(Object.isFrozen(CATEGORIES.mail)).toBe(true);
+    expect(Object.isFrozen(CATEGORIES.calendar)).toBe(true);
     expect(CATEGORIES.mail.id).toBe('mail');
+    expect(CATEGORIES.calendar.id).toBe('calendar');
   });
 
   it('CONNECTORS is frozen, keyed by connector id, and every entry is a frozen manifest over that id\'s very declaration', () => {
@@ -681,8 +685,8 @@ describe('CATEGORIES and CONNECTORS', () => {
     const other = defineConnector(imapDeclaration, { capabilities: async () => [], create: () => conn });
     // @ts-expect-error an entry over another connector's declaration
     const wrongDecl: ConnectorTable = { 'icloud-mail': other };
-    // @ts-expect-error a calendar connector has no category interface until its module exists
-    const noModule: ConnectorTable = { caldav: { decl: CONNECTOR_DECLS.caldav, capabilities: async () => [], create: () => ({}) } };
+    // @ts-expect-error a contacts connector has no category interface until its module exists (D4c-calendar: calendar now has one)
+    const noModule: ConnectorTable = { carddav: { decl: CONNECTOR_DECLS.carddav, capabilities: async () => [], create: () => ({}) } };
     expect([wrongDecl, noModule]).toHaveLength(2);
   });
 });

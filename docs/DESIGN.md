@@ -349,12 +349,12 @@ src/connectors/{imap,icloud-mail}/index.ts  M  the IMAP connector and its iCloud
 src/linked/{graph,gmail}.ts   M  the work-mail services: since D4c-mail-3 facades (checks, then one runLinkedMailCall in gateway/call-context.ts)
 src/connectors/{graph-mail,gmail-mail}/index.ts  M  the work-mail connectors: every Graph and Gmail request, checked by the request checker before any token (D4c-mail-3)
 src/protocols/mailrest/{graph,gmail}.ts  M  the work-mail connectors' pure provider helpers (D4c-mail-3)
-src/calendar/caldav.ts        C  CalDAV requests, collection sharing/privilege probe
+src/calendar/caldav.ts        C  CalDAV requests, collection sharing/privilege probe (deleted in D4c-calendar: the CalDAV connectors in src/connectors/{caldav,icloud-calendar}/ and src/protocols/dav/{caldav,connector-io}.ts do this work)
 src/protocols/ical/ical-map.ts      C  VEVENT ↔ DTO, read-modify-write, param sanitizing, assertParticipants
 src/protocols/ical/recurrence.ts    C  instance expansion (RecurIterator under the guard's budgets; zone caps)
 src/protocols/ical/rrule-safety.ts  C  recurrence-rule termination guard (DP-1): normalise, plan, bound, everSatisfiable
 src/protocols/ical/vtimezone.ts     C  VTIMEZONE generation and Intl offsets
-src/calendar/service.ts       C  createCalendarService
+src/calendar/service.ts       C  createCalendarService (since D4c-calendar a facade: one runCalendarCall per tool call into the calendar category, src/gateway/calendar-call.ts and src/categories/calendar/)
 src/contacts/carddav.ts       K  CardDAV requests (PROPFIND, adaptive multiget)
 src/contacts/card-index.ts    K  DO-backed summary index sync
 src/protocols/vcard/vcard.ts      K  line-preserving vCard 3.0 parser/editor
@@ -438,7 +438,7 @@ ESM TypeScript, `strict`, `noUncheckedIndexedAccess`. Files under `src/core`, `s
 
 **M**: `src/mail/service.ts`: `createMailService(deps, sctx): MailService`. `new ImapClient(t: ByteTransport, o: { commandTimeoutMs; maxLiteralBytes; searchMaxLineBytes })`; `new SmtpClient(t, o: { stepTimeoutMs; ehloName })` (constructible from a transport alone). The gateway sessions (`src/gateway/sessions/`) are the only code calling `egress.openTcp`, and the only code that constructs an `ImapClient` or `SmtpClient`. Since D4c-mail-2 the mail service is a facade: after its checks it makes one `runMailCall` (`src/gateway/call-context.ts`), which opens the call's session; the IMAP connector (`src/connectors/imap/index.ts`) issues the commands through frozen connector handles over that session, and nothing outside the session module holds the raw client (GATEWAY-CONTRACTS.md C§20). The IMAP client is constructed with a required `kind` (`'read'` or `'write'`). `src/protocols/mime/compose.ts`: `composeMessage(i: ComposeInput): { bytes: Uint8Array; messageIdHeader: string; envelopeRecipients: string[] }` (`ComposeInput` M-local).
 
-**C**: `src/calendar/service.ts`: `createCalendarService(deps, sctx): CalendarService`. `src/calendar/caldav.ts`: `class CalDav { constructor(dav: DavClient, home: () => Promise<DavHome>) }`. `src/protocols/ical/ical-map.ts` exports `assertParticipants(ics: string, expected: ReadonlySet<string>): void`.
+**C**: `src/calendar/service.ts`: `createCalendarService(deps, sctx): CalendarService`. `src/calendar/caldav.ts`: `class CalDav { constructor(dav: DavClient, home: () => Promise<DavHome>) }` *(deleted in D4c-calendar; the CalDAV connectors replace it, GATEWAY-CONTRACTS.md C§23.1)*. `src/protocols/ical/ical-map.ts` exports `assertParticipants(ics: string, expected: ReadonlySet<string>): void`.
 
 **K**: `src/contacts/service.ts`: `createContactsService(deps, sctx): ContactsService`. `src/contacts/carddav.ts`: `class CardDav { constructor(dav: DavClient, home: () => Promise<DavHome>) }`.
 
@@ -1622,7 +1622,7 @@ None of the automated layers covers the real Claude client (Duet included), real
 - **U-13 SDK result shapes** (`resultType`, cache fields, `server/discover`). The e2e test asserts them; escalate, never hand-patch.
 - **U-14 iCloud reports the CalendarServer sharing properties requested in §9.4.**
   - If it reports none even for a calendar known to be shared, the shared-calendar gate cannot detect sharing. The live check (§10.5 step 5) decides.
-  - Fallback: C sets constant `SHARING_PROPS_TRUSTED = false`, which treats every calendar except the lowest-`calendar-order` writable one as shared unless it is listed in `CALENDAR_WRITE_SHARED`. The default is `true`.
+  - *Since D4c-calendar there is no fallback switch.* Shared calendars are recognised from the sharing properties the server reports (the presenter `src/categories/calendar/present/icloud.ts` and the write check in the calendar operations); on 2026-11-15 a live listing showed a shared calendar reported as shared and not writable. If a shared calendar were ever not recognised, the remedy is a code change; the earlier fallback logic (every calendar except the lowest-`calendar-order` writable one treated as shared unless listed in `CALENDAR_WRITE_SHARED`) is preserved in the frozen copy `test/oracle/calendar-caldav-head.ts`.
 - **U-15 Whether Claude's backend sends an `Origin` header on `/mcp` or `/token`, and which callback host it uses.** Allowed: absent, `cfg.origin`, `https://claude.ai`, `https://claude.com`; both callbacks are registered.
 - **U-16 iCloud CardDAV listing/multiget speed on a large address book.** Index sync makes repeat searches cheap; the first sync may approach the 120 s budget for > 10k cards.
 - **U-17 The app-specific password's format.** Apple shows it as `xxxx-xxxx-xxxx-xxxx`; whether iCloud's IMAP, SMTP and DAV logins need the hyphens is unconfirmed. Default: store it as shown. Fallback: store it without hyphens.

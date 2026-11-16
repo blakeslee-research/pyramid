@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 # Rollback rehearsal for a schema deploy step, with REAL Worker builds (`pnpm run test:rehearsal`; GATEWAY-DESIGN §13.3,
-# SEC-91). One persisted local store is opened in turn by the previous deploy step (D4c-mail-3, commit 56f7f2a, schema v5)
-# and by this tree (D4c-mail-4, schema v5: this deploy has no schema change), each under `wrangler dev --local`:
+# SEC-91). One persisted local store is opened in turn by the previous deploy step (D4c-mail-4, commit e06082c, schema v5)
+# and by this tree (D4c-calendar, schema v5: this deploy has no schema change), each under `wrangler dev --local`:
 #
-#   1/4  D4c-mail-3 on an empty store         builds schema v5 (min_reader 3, `control.mail_remove_to` = 'archive');
+#   1/4  D4c-mail-4 on an empty store         builds schema v5 (min_reader 3, `control.mail_remove_to` = 'archive');
 #                                             a passkey challenge key, the WebAuthn user id and a setup lockout are stored
-#   2/4  D4c-mail-4 opens the D4c-mail-3 store nothing to migrate: version 5, min_reader 3, the same column; the
+#   2/4  D4c-calendar opens the D4c-mail-4 store nothing to migrate: version 5, min_reader 3, the same column; the
 #                                             control row's identity fields and the lockout read back unchanged. THEN the
 #                                             script writes the non-default value 'trash' into `control.mail_remove_to`
 #                                             (the owner's choice on the owner page), and snapshots the WHOLE control row
-#   3/4  D4c-mail-3 reopens the store         the one-step rollback: it opens, reads the same rows, and changes neither
+#   3/4  D4c-mail-4 reopens the store         the one-step rollback: it opens, reads the same rows, and changes neither
 #                                             schema_meta, the table definitions nor ANY column of the control row (a
 #                                             previous build that leaves any column of that row different from the
 #                                             snapshot fails here; one that rewrites a column to the value the snapshot
 #                                             already holds, such as a counter still at its starting value, is not seen)
-#   4/4  D4c-mail-4 reopens the store         the roll-forward again: nothing re-runs, the whole control row, 'trash'
+#   4/4  D4c-calendar reopens the store       the roll-forward again: nothing re-runs, the whole control row, 'trash'
 #                                             included, is still the snapshot
 #
 # What each schema step expects lives in the constants at the top of the script (the labels, the previous commit, the
@@ -37,7 +37,7 @@
 #
 #   pnpm run test:rehearsal                                # or: bash test/e2e/rollback-rehearsal.sh
 #   REHEARSAL_KEEP=1 pnpm run test:rehearsal               # keep the throwaway directory (logs, store) for inspection
-#   REHEARSAL_PREVIOUS_REF=<commit> pnpm run test:rehearsal   # rehearse against another previous commit (default 56f7f2a)
+#   REHEARSAL_PREVIOUS_REF=<commit> pnpm run test:rehearsal   # rehearse against another previous commit (default e06082c)
 #   REHEARSAL_CURRENT_TREE=<abs dir> pnpm run test:rehearsal  # rehearse another "current" tree (default: this checkout)
 #
 # Portable: bash 3.2 (macOS /bin/bash) and bash 5.x, BSD or GNU userlands. Unlike boot-smoke.sh it does not depend on a
@@ -51,15 +51,15 @@ set -eu
 set -o pipefail
 
 # --- what this schema step expects (change only these at the next schema step) -----------------------------------------
-PREVIOUS_LABEL="D4c-mail-3"             # the deploy step a one-step rollback returns to
-CURRENT_LABEL="D4c-mail-4"              # this tree
-PREVIOUS_DEFAULT_REF="56f7f2a"          # the previous deploy step's commit
+PREVIOUS_LABEL="D4c-mail-4"             # the deploy step a one-step rollback returns to
+CURRENT_LABEL="D4c-calendar"            # this tree
+PREVIOUS_DEFAULT_REF="e06082c"          # the previous deploy step's commit
 PREVIOUS_SCHEMA="v5"
 CURRENT_SCHEMA="v5"
 # schema_meta as the previous code leaves an empty store, and as the current code leaves any store (min_reader stays 3).
 PREVIOUS_META='[{"k":"min_reader","v":3},{"k":"version","v":5}]'
 CURRENT_META='[{"k":"min_reader","v":3},{"k":"version","v":5}]'
-# The column the latest schema step added (v5): its exact shape on each side (D4c-mail-4 changes no schema, so it is present on
+# The column the latest schema step added (v5): its exact shape on each side (D4c-calendar changes no schema, so it is present on
 # both; a step that adds a column sets ADDED_PREVIOUS to '[]'), its default, and the NON-default value step 2 writes.
 ADDED_Q="SELECT name, type, \"notnull\" AS nn, dflt_value AS d FROM pragma_table_info('control') WHERE name = 'mail_remove_to'"
 ADDED_PREVIOUS='[{"name":"mail_remove_to","type":"TEXT","nn":1,"d":"'"'archive'"'"}]'

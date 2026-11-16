@@ -23,6 +23,9 @@ export interface InjectRule {
   status?: number; headers?: Record<string, string>; body?: string;
   /** 'before': throw a network error without applying the request; 'after': apply it, then throw (response lost). */
   network?: 'before' | 'after';
+  /** Only the request at this position (1-based, counting every request this fake received, redirect hops and retries
+   *  included) can match; absent (default): any position, as before. */
+  at?: number;
 }
 
 export interface CollectionOptions {
@@ -265,6 +268,7 @@ export class FakeDav {
   private takeInject(r: FakeDavRequest): InjectRule | null {
     for (const rule of this.injects) {
       if ((rule.times ?? 0) <= 0) continue;
+      if (rule.at !== undefined && rule.at !== this.requests.length) continue;
       if (rule.method !== undefined && rule.method.toUpperCase() !== r.method) continue;
       if (rule.host !== undefined && rule.host !== r.host) continue;
       if (rule.path !== undefined && !(typeof rule.path === 'string' ? rule.path === r.path : rule.path.test(r.path))) continue;

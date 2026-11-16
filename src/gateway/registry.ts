@@ -42,33 +42,41 @@ export const CONNECTOR_BASES: Readonly<Partial<Record<ConnectorDeclId, Connector
 // =====================================================================================================================
 // The category registry and the full connector map (C§2.4 `CATEGORIES`, `CONNECTORS`; D4c-mail plan §1.4).
 //
-// CATEGORIES holds the category modules: the mail module only (calendar and contacts arrive with their own deploys).
+// CATEGORIES holds the category modules: the mail and the calendar modules (contacts arrives with its own deploy).
 // CONNECTORS holds each connector's FULL manifest (contract amendment B1: what the kit's defineConnector returns, the
 // declaration kept by identity beside `capabilities` and `create`), keyed by connector id and typed per id: an entry must
 // be built over that id's own declaration (its type is the declaration's literal type) and implement its category's
-// connector interface. It holds the `icloud-mail`, `imap`, `graph-mail` and `gmail-mail` entries (their code:
-// src/connectors/{icloud-mail,imap,graph-mail,gmail-mail}/index.ts). Until an id has an entry the call context refuses a call for it
-// (internal, fail closed). test/unit/gateway/registry.test.ts checks that every entry's declaration
-// is CONNECTOR_DECLS[id] and that the module in CATEGORIES is the very mail module object.
+// connector interface. It holds the `icloud-mail`, `imap`, `graph-mail`, `gmail-mail`, `icloud-calendar` and `caldav`
+// entries (their code: src/connectors/{icloud-mail,imap,graph-mail,gmail-mail,icloud-calendar,caldav}/index.ts). The
+// generic `caldav` connector is bound to no account (no call entry wires it, as with the generic `imap` connector): the
+// calendar call entry maps the legacy account to `icloud-calendar` from a fixed table. Until an id has an entry the call
+// context refuses a call for it (internal, fail closed). test/unit/gateway/registry.test.ts checks that every entry's
+// declaration is CONNECTOR_DECLS[id] and that each module in CATEGORIES is the very module object.
 //
-// Loading the mail module here puts the mail data model's schemas (src/categories/mail/dto.ts) on the live load path
-// (this module is imported by the observe decorator): building them is CPU only: no I/O, no clock, no random value.
+// Loading the two modules here puts the mail and calendar data models' schemas (src/categories/{mail,calendar}/dto.ts),
+// the calendar hooks and the two CalDAV connectors' code (with the connector-safe DAV protocol modules they import) on the
+// live load path (this module is imported by the observe decorator): building them is CPU only: no I/O, no clock, no
+// random value.
 import type { AnyConnectorManifest, CapabilityFor, CategoryName, ConnectorManifest } from './contract';
+import type { CalendarConnector } from '../categories/calendar/dto';
+import { calendarModule } from '../categories/calendar/module';
 import type { MailConnector } from '../categories/mail/dto';
 import { mailModule } from '../categories/mail/module';
 import { hasOwnProperty } from '../core/intrinsics';
+import { caldavConnector } from '../connectors/caldav/index';
 import { gmailMailConnector } from '../connectors/gmail-mail/index';
 import { graphMailConnector } from '../connectors/graph-mail/index';
+import { icloudCalendarConnector } from '../connectors/icloud-calendar/index';
 import { icloudMailConnector } from '../connectors/icloud-mail/index';
 import { imapConnector } from '../connectors/imap/index';
 
 /** Category id → its module (deep-frozen by defineCategory, except its schemas; a module carries no conformance suite,
  *  amendment E11, C§20.6). */
-export const CATEGORIES = Object.freeze({ mail: mailModule } as const);
+export const CATEGORIES = Object.freeze({ mail: mailModule, calendar: calendarModule } as const);
 
-/** The connector interface of a category: mail's in this deploy. Calendar and contacts have none until their modules
- *  exist, so no entry of theirs can be typed (and so added) before then. */
-export type ConnectorInterfaceOf<C extends CategoryName> = C extends 'mail' ? MailConnector : never;
+/** The connector interface of a category: mail's and the calendar's in this deploy. Contacts has none until its module
+ *  exists, so no entry of its connectors can be typed (and so added) before then. */
+export type ConnectorInterfaceOf<C extends CategoryName> = C extends 'mail' ? MailConnector : C extends 'calendar' ? CalendarConnector : never;
 /** What CONNECTORS[K] holds: defineConnector's result over K's own declaration, implementing its category's interface. */
 export type ConnectorEntry<K extends ConnectorDeclId> = ConnectorManifest<
   (typeof CONNECTOR_DECLS)[K]['category'], ConnectorInterfaceOf<(typeof CONNECTOR_DECLS)[K]['category']>,
@@ -82,6 +90,8 @@ export const CONNECTORS: ConnectorTable = Object.freeze({
   imap: imapConnector,
   'graph-mail': graphMailConnector,
   'gmail-mail': gmailMailConnector,
+  'icloud-calendar': icloudCalendarConnector,
+  caldav: caldavConnector,
 } satisfies ConnectorTable);
 
 /** The full manifest of connector `id`, or undefined: an id with no code yet, an unknown id, or a key that is not an own

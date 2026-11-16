@@ -27,6 +27,6 @@ export const icloudCalendar = defineConnectorDecl({
       routes: caldav.egress.http[0].routes,
     }],
   },
-  limits: { concurrency: 1, requestMs: 20_000, maxResponseBytes: 8_388_608 },
+  limits: { concurrency: 1, requestMs: 20_000, maxResponseBytes: 8_388_608, requestsPerCall: 1000 },
   baseCapabilities: ['cal.list.clientExpand', 'cal.scope.instance', 'cal.concurrency.strong', 'cal.respond'],
 });

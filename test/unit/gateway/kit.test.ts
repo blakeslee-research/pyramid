@@ -137,13 +137,16 @@ describe('kit: module hygiene', () => {
     // dto-common itself (for isPlainJson), the mail data model (shared schemas, the linked-status errors), the mail
     // conformance cases (linkedStatusError, to build the expected errors; test material, never in the bundle: pinned in
     // module.test.ts and source-scan.test.ts), every connector manifest (defineConnectorDecl) and the code of the two
-    // IMAP connectors and the two linked HTTP connectors (defineConnector and the kit's helpers). Nothing else.
+    // IMAP connectors, the two linked HTTP connectors and the two CalDAV connectors (defineConnector and the kit's
+    // helpers). Nothing else.
     expect(importers.sort()).toEqual([
       'src/categories/mail/conformance.ts -> src/gateway/kit',
       'src/categories/mail/dto.ts -> src/gateway/dto-common', 'src/categories/mail/dto.ts -> src/gateway/kit',
+      'src/connectors/caldav/index.ts -> src/gateway/kit', // D4c-calendar: the CalDAV connector's code (defineConnector, BridgeError)
       'src/connectors/caldav/manifest.ts -> src/gateway/kit', 'src/connectors/carddav/manifest.ts -> src/gateway/kit',
       'src/connectors/gmail-mail/index.ts -> src/gateway/kit', 'src/connectors/gmail-mail/manifest.ts -> src/gateway/kit',
       'src/connectors/graph-mail/index.ts -> src/gateway/kit', 'src/connectors/graph-mail/manifest.ts -> src/gateway/kit',
+      'src/connectors/icloud-calendar/index.ts -> src/gateway/kit', // D4c-calendar: the iCloud calendar preset (defineConnector)
       'src/connectors/icloud-calendar/manifest.ts -> src/gateway/kit', 'src/connectors/icloud-contacts/manifest.ts -> src/gateway/kit',
       'src/connectors/icloud-mail/index.ts -> src/gateway/kit', 'src/connectors/icloud-mail/manifest.ts -> src/gateway/kit',
       'src/connectors/imap/index.ts -> src/gateway/kit', 'src/connectors/imap/manifest.ts -> src/gateway/kit',

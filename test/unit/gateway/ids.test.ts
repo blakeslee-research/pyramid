@@ -336,3 +336,177 @@ describe('seeded properties', () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Second-format calendar and event ids, decoded on input only (src/gateway/ids.ts, the calendar section):
+//   k2.icloud.<b64url(P)>  P = a calendar collection path   -> k1.<b64url(P)>  (today's calendar id of P, the same payload)
+//   e2.icloud.<b64url(P)>  P = an event resource path        -> e1.<b64url(P)>  (today's event id of P, the same payload)
+// The payload grammar is today's k1./e1. one (so every length cap is today's); the path must pass the DAV path rules and
+// end as its kind must ('/' for a calendar, '.ics' in any letter case for an event); only the icloud account; nothing else
+// decodes, nothing throws. decodeGlobalId stays the mail decoder.
+import { calendarModule } from '../../../src/categories/calendar/module';
+import { k1ToK2Icloud } from '../../../src/config/load';
+import { decodePathId as calDecodePath, encodePathId as calEncodePath } from '../../../src/core/ids';
+import { legacyCalendarIdFromV2, legacyEventIdFromV2, V2_CALENDAR_ID_KINDS } from '../../../src/gateway/ids';
+import { isValidPath as calValidPath } from '../../../src/protocols/dav/href';
+
+describe('second-format calendar and event ids (input only)', () => {
+  const HOME = '/123/calendars/home/';
+  const EV = `${HOME}E2.ics`;
+  const k2 = (path: string): string => `k2.icloud.${enc(path)}`;
+  const e2 = (path: string): string => `e2.icloud.${enc(path)}`;
+  /** The longest path a first-format id holds: 1,050 bytes (a payload of 1,400 base64url characters). */
+  const LONGEST_CAL = `/${'c'.repeat(1048)}/`;
+  const LONGEST_EV = `/${'e'.repeat(1045)}.ics`;
+
+  it('the kind letters are the calendar category module\'s id kinds', () => {
+    expect(V2_CALENDAR_ID_KINDS).toEqual({ calendar: calendarModule.idKinds.calendar!.letter, event: calendarModule.idKinds.event!.letter });
+    expect(V2_CALENDAR_ID_KINDS).toEqual({ calendar: 'k', event: 'e' });
+    expect(Object.isFrozen(V2_CALENDAR_ID_KINDS)).toBe(true);
+  });
+
+  const calendars: readonly [string, string][] = [
+    ['the home calendar', HOME], ['a calendar whose name holds @', '/123/calendars/a@b/'], ['the same name escaped', '/123/calendars/a%40b/'],
+    ['the characters a path may hold', '/1/calendars/A-z_0.9~x+y=z,w:v/'], ['an escaped non-ASCII byte', '/123/calendars/caf%E9/'],
+    ['the longest a first-format id holds', LONGEST_CAL],
+  ];
+  it.each(calendars)('calendar: %s maps to today\'s k1. id of the same path', (_l, path) => {
+    const legacy = legacyCalendarIdFromV2(k2(path));
+    expect(legacy).toBe(calEncodePath('k1', path));
+    expect(legacy).toBe(`k1.${enc(path)}`);
+    expect(ID_PATTERNS.calendar.test(legacy!)).toBe(true);
+    expect(calDecodePath('k1', legacy!)).toBe(path);
+    expect(legacyEventIdFromV2(k2(path))).toBeNull();
+  });
+
+  const events: readonly [string, string][] = [
+    ['a plain event', EV], ['an upper-case extension', `${HOME}X.ICS`], ['an escaped space', `${HOME}a%20b.ics`], ['in the @ calendar', '/123/calendars/a@b/E3.ics'],
+    ['a bridge-created name', `${HOME}ABCDEF01-2345-4678-9ABC-000000000001.ics`], ['the longest a first-format id holds', LONGEST_EV],
+  ];
+  it.each(events)('event: %s maps to today\'s e1. id of the same path', (_l, path) => {
+    const legacy = legacyEventIdFromV2(e2(path));
+    expect(legacy).toBe(calEncodePath('e1', path));
+    expect(legacy).toBe(`e1.${enc(path)}`);
+    expect(ID_PATTERNS.event.test(legacy!)).toBe(true);
+    expect(calDecodePath('e1', legacy!)).toBe(path);
+    expect(legacyCalendarIdFromV2(e2(path))).toBeNull();
+  });
+
+  it('the payload is today\'s: one byte past the longest path is refused, as today\'s id cannot hold it', () => {
+    expect(enc(LONGEST_CAL)).toHaveLength(1400);
+    expect(enc(LONGEST_EV)).toHaveLength(1400);
+    expect(legacyCalendarIdFromV2(k2(`/${'c'.repeat(1049)}/`))).toBeNull();
+    expect(legacyEventIdFromV2(e2(`/${'e'.repeat(1046)}.ics`))).toBeNull();
+    expect(() => calEncodePath('k1', `/${'c'.repeat(1049)}/`)).toThrow();
+  });
+
+  it('the configuration model\'s own second-format spelling (k1ToK2Icloud) decodes back to the first-format id', () => {
+    for (const [, path] of calendars) expect(legacyCalendarIdFromV2(k1ToK2Icloud(calEncodePath('k1', path)))).toBe(calEncodePath('k1', path));
+  });
+
+  const P = enc(HOME);
+  const PE = enc(EV);
+  const refused: readonly [string, unknown][] = [
+    ['another account (m365)', `k2.m365.${P}`], ['another account (gmail)', `e2.gmail.${PE}`], ['an unknown account', `k2.work.${P}`],
+    ['the account in upper case', `k2.ICLOUD.${P}`], ['a longer account name', `e2.icloud2.${PE}`], ['no account', `k2..${P}`],
+    ['version 1 with an account', `k1.icloud.${P}`], ['version 3', `e3.icloud.${PE}`], ['the kind in upper case', `K2.icloud.${P}`],
+    ['the first-format id itself', `k1.${P}`], ['a first-format event id itself', `e1.${PE}`], ['the contact letter', `c2.icloud.${enc('/123/contacts/x.vcf')}`],
+    ['the message letter', `m2.icloud.${PE}`], ['the folder letter', `f2.icloud.${P}`],
+    ['an empty payload', 'k2.icloud.'], ['a two-character payload (the path "/")', `k2.icloud.${enc('/')}`], ['a payload over 1,400', `k2.icloud.${'A'.repeat(1401)}`],
+    ['padding', `k2.icloud.${P}=`], ['the standard alphabet', `e2.icloud.${PE.slice(0, -1)}+`], ['a slash in the payload', `e2.icloud.${PE.slice(0, -1)}/`],
+    ['stray trailing bits (the same bytes otherwise)', `k2.icloud.${enc('/1/calendars/ab/').slice(0, -1)}x`], ['invalid UTF-8', `e2.icloud.${bytesEnc([0x2f, 0xff, 0x2e, 0x69, 0x63, 0x73])}`],
+    ['a byte-order mark before the path', `k2.icloud.${bytesEnc([0xef, 0xbb, 0xbf, ...new TextEncoder().encode(HOME)])}`],
+    ['a NUL inside the path', `e2.icloud.${enc(`${HOME}a${cp(0)}.ics`)}`], ['a leading space', ` k2.icloud.${P}`], ['a trailing LF', `k2.icloud.${P}${cp(10)}`],
+    ['a trailing dot', `k2.icloud.${P}.`], ['an extra segment', `e2.icloud.${PE}.x`],
+    ['a path without its leading slash', `k2.icloud.${enc(HOME.slice(1))}`], ['a doubled slash', `k2.icloud.${enc('/123//calendars/home/')}`],
+    ['a dot-dot segment', `e2.icloud.${enc('/123/calendars/../home/x.ics')}`], ['a dot segment', `e2.icloud.${enc('/123/calendars/./x.ics')}`],
+    ['a trailing dot-dot', `k2.icloud.${enc('/123/calendars/..')}`], ['an escaped slash', `e2.icloud.${enc('/123/calendars/a%2Fb.ics')}`],
+    ['an escaped dot', `k2.icloud.${enc('/123/%2e%2e/home/')}`], ['an escaped backslash', `e2.icloud.${enc('/123/calendars/a%5cb.ics')}`],
+    ['a backslash', `e2.icloud.${enc('/123/calendars/a\\b.ics')}`], ['a query', `e2.icloud.${enc('/123/calendars/home/x.ics?a=1')}`],
+    ['a fragment', `e2.icloud.${enc('/123/calendars/home/x.ics#a')}`], ['a space', `e2.icloud.${enc('/123/calendars/home/a b.ics')}`],
+    ['a non-ASCII character', `k2.icloud.${enc(`/123/calendars/caf${cp(0xe9)}/`)}`], ['a percent without two hex digits', `k2.icloud.${enc('/123/calendars/a%zz/')}`],
+    ['a calendar path without its trailing slash', `k2.icloud.${enc('/123/calendars/home')}`], ['a calendar path ending .ics', `k2.icloud.${enc(EV)}`],
+    ['an event path ending with a slash', `e2.icloud.${enc(HOME)}`], ['an event path not ending .ics', `e2.icloud.${enc(`${HOME}x.txt`)}`],
+    ['an event path ending .ics/', `e2.icloud.${enc(`${HOME}x.ics/`)}`], ['an event path ending .icsx', `e2.icloud.${enc(`${HOME}x.icsx`)}`],
+    ['not a string', 42], ['null', null], ['undefined', undefined], ['an object', { kind: 'calendar' }], ['an array holding an id', [k2(HOME)]],
+  ];
+  it.each(refused)('refused: %s', (_l, value) => {
+    expect(legacyCalendarIdFromV2(value)).toBeNull();
+    expect(legacyEventIdFromV2(value)).toBeNull();
+  });
+
+  it('the refuse table has teeth: its near misses are accepted', () => {
+    expect(legacyCalendarIdFromV2(`k2.icloud.${P}`)).not.toBeNull();
+    expect(legacyEventIdFromV2(`e2.icloud.${PE}`)).not.toBeNull();
+    expect(legacyCalendarIdFromV2(`k2.icloud.${enc('/1/calendars/ab/')}`)).not.toBeNull();
+    expect(enc('/1/calendars/ab/').endsWith('w')).toBe(true); // 'w' and 'x' differ in an unused low bit only
+    expect(legacyCalendarIdFromV2(`k2.icloud.${enc('/123/calendars/caf%E9/')}`)).not.toBeNull();
+    expect(legacyEventIdFromV2(`e2.icloud.${enc(`${HOME}x.ICS`)}`)).not.toBeNull();
+    expect(calValidPath('/123/calendars/a%2Fb.ics')).toBe(false);
+    expect(refused.length).toBeGreaterThanOrEqual(50);
+  });
+
+  it('decodeGlobalId still decodes the mail kinds only: an accepted calendar or event id is not a mail id', () => {
+    for (const v of [k2(HOME), e2(EV)]) {
+      expect(decodeGlobalId(v)).toBeNull();
+      expect(legacyMessageIdFromV2(v, 'any')).toBeNull();
+      expect(legacyFolderFromV2(v)).toBeNull();
+    }
+  });
+
+  it('seeded: the second-format id of any valid path maps back to that path\'s first-format id, and only for its own kind (4,000 cases)', () => {
+    const r = rng(SEED_CAL);
+    const SEG = 'abcXYZ019._~@+=,:-';
+    const ESC = ['%40', '%20', '%E9', '%7e', '%41', '%25'];
+    let long = 0;
+    let accepted = 0;
+    for (let i = 0; i < 4000; i++) {
+      const parts: string[] = [];
+      const n = 1 + Math.floor(r() * 5);
+      for (let j = 0; j < n; j++) {
+        let s = '';
+        const m = 1 + Math.floor(r() * (r() < 0.05 ? 400 : 12));
+        for (let k = 0; k < m; k++) s += r() < 0.1 ? ESC[Math.floor(r() * ESC.length)]! : SEG[Math.floor(r() * SEG.length)]!;
+        parts.push(s);
+      }
+      // One case in ten lands near the cap: a path of 1,040 to 1,060 bytes (a payload on either side of 1,400).
+      if (r() < 0.1) parts.push('f'.repeat(Math.max(1, 1040 + Math.floor(r() * 21) - parts.join('/').length - 3)));
+      const calPath = `/${parts.join('/')}/`;
+      const evPath = `/${parts.join('/')}.${r() < 0.5 ? 'ics' : 'ICS'}`;
+      for (const [path, fn, other, kind] of [[calPath, legacyCalendarIdFromV2, legacyEventIdFromV2, 'k1'], [evPath, legacyEventIdFromV2, legacyCalendarIdFromV2, 'e1']] as const) {
+        const v2 = `${kind === 'k1' ? 'k' : 'e'}2.icloud.${enc(path)}`;
+        if (!calValidPath(path)) {
+          expect(fn(v2), path).toBeNull();
+          continue;
+        }
+        if (enc(path).length > 1400) {
+          long++;
+          expect(fn(v2)).toBeNull();
+          continue;
+        }
+        expect(fn(v2), path).toBe(calEncodePath(kind, path));
+        expect(other(v2)).toBeNull();
+        accepted++;
+      }
+    }
+    expect(long).toBeGreaterThan(50);
+    expect(accepted).toBeGreaterThan(4000);
+  });
+
+  it('no input throws, and anything accepted is today\'s first-format id of a valid path (10,000 random strings)', () => {
+    const r = rng(SEED_CAL + 1);
+    const ALPH = 'ke2.icloudm365ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_=+/ ';
+    for (let i = 0; i < 10000; i++) {
+      let s = r() < 0.5 ? `${['k', 'e'][Math.floor(r() * 2)]}2.icloud.` : '';
+      if (r() < 0.3) s += enc(`/${['123/calendars/home/', 'a/', ''][Math.floor(r() * 3)]}${['x.ics', '', 'y/'][Math.floor(r() * 3)]}`);
+      const n = Math.floor(r() * 30);
+      for (let j = 0; j < n; j++) s += ALPH[Math.floor(r() * ALPH.length)];
+      let a: string | null = null;
+      let b: string | null = null;
+      expect(() => { a = legacyCalendarIdFromV2(s); b = legacyEventIdFromV2(s); }).not.toThrow();
+      if (a !== null) expect(calValidPath(calDecodePath('k1', a))).toBe(true);
+      if (b !== null) expect(calValidPath(calDecodePath('e1', b))).toBe(true);
+    }
+  });
+});
+const SEED_CAL = 0x5eedca1e;

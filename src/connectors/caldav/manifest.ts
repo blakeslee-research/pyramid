@@ -1,15 +1,16 @@
-// The generic CalDAV connector's DECLARATION (GATEWAY-CONTRACTS C§3; GATEWAY-P4c plan §4, §7 W3). Declaration only: no
-// capability probe, no factory and no connector code yet. On the live path only
-// the observe-mode decorator (`gateway/checked-egress.ts`) reads it.
+// The generic CalDAV connector's DECLARATION (GATEWAY-CONTRACTS C§3). The connector code is src/connectors/caldav/index.ts,
+// which the `icloud-calendar` preset (src/connectors/icloud-calendar/index.ts) runs over its own declaration. On the live
+// path the calendar call entry (`gateway/calendar-call.ts`) compiles this declaration into the request checker its handles
+// apply to every connector request, and the observe-mode decorator (`gateway/checked-egress.ts`) reads it too.
 //
-// The routes are an exact inventory of the CalDAV requests today's code sends (src/protocols/dav/discovery.ts,
-// src/calendar/caldav.ts, through src/protocols/dav/client.ts): discovery PROPFINDs on the service root and the
+// The routes are an exact inventory of the CalDAV requests the connector sends (the same requests the old calendar code
+// sent through src/protocols/dav/client.ts, discovery included): discovery PROPFINDs on the service root and the
 // principal, the Depth-1 home listing, the Depth-0 calendar probe, the calendar-query REPORT, and GET / PROPFIND getetag /
 // PUT / DELETE of one event. Today every one of them goes to iCloud (the egress pin admits nothing else), so the paths
 // have iCloud's shape: /<dsid>/principal/, /<dsid>/calendars/, /<dsid>/calendars/<calendar>/<name>.ics. A non-iCloud
 // server needs wider routes (P8, with configured hosts). `icloud-calendar` reuses this list (its CONNECTOR_BASES entry).
-// The sync-collection REPORT and the sync-token PROPFIND of src/calendar/caldav.ts `syncCollection` are NOT declared:
-// nothing calls that method today.
+// The sync-collection REPORT and the sync-token PROPFIND are NOT declared: the connector sends neither (the old CalDAV
+// module's `syncCollection`, which nothing called, was not carried over).
 //
 // Path segment class: the characters src/protocols/dav/href.ts isValidPath admits, without '/', and never starting with
 // '.' (no dot segment can match). Response limits equal LIMITS.davMaxResponseBytes, which the DAV client passes on every
@@ -88,6 +89,6 @@ export const caldav = defineConnectorDecl({
       ],
     }],
   },
-  limits: { concurrency: 1, requestMs: 20_000, maxResponseBytes: 8_388_608 },
+  limits: { concurrency: 1, requestMs: 20_000, maxResponseBytes: 8_388_608, requestsPerCall: 1000 },
   baseCapabilities: ['cal.list.clientExpand', 'cal.scope.instance', 'cal.concurrency.strong', 'cal.respond'],
 });

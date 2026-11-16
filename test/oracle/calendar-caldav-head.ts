@@ -1,15 +1,30 @@
+// FROZEN ORACLE - NEVER EDIT THIS FILE.
+//
+// What it is: a byte copy of src/calendar/caldav.ts as it was at commit e06082c (D4c-mail-4; blob
+// 1aad0688b290cb76e6ddeea07f002699e933d25b), the CalDAV module of the old calendar service, before its pure parts moved to
+// src/protocols/dav/caldav.ts for the CalDAV connectors. Only the relative import specifiers differ from that file: they
+// resolve from test/oracle/, and the DAV client and discovery modules are imported as their frozen copies beside it instead
+// of the tree's; every other byte below the end marker is the original. test/unit/oracle/calendar-heads.test.ts pins it: it
+// strips this header, undoes the specifier change, and compares the result with the sha256 of
+// `git show e06082c:src/calendar/caldav.ts`; any edit to the body fails it.
+//
+// What it is for: the CalDAV layer of the frozen calendar service (test/oracle/calendar-service-head.ts), the 'today' side
+// of the calendar comparison tests. It is test code: nothing under src/ may import it.
+//
+// When it goes: together with test/oracle/calendar-service-head.ts.
+// ===== end of the oracle header; below: src/calendar/caldav.ts at e06082c, byte for byte except relative import specifiers =====
 // CalDAV requests over the shared DAV plumbing (DESIGN §9.4, §9.7, U-14). No Workers-runtime imports; DavClient
 // is the only network path (it goes through egress). Hrefs are kept exactly as received and validated with
 // dav/href.ts; nothing is percent-decoded.
-import type { Config } from '../core/config';
-import { BridgeError } from '../core/errors';
-import { encodePathId, type CalendarId } from '../core/ids';
-import type { CalendarInfo } from '../core/services';
-import type { DavClient } from '../protocols/dav/client';
-import type { DavHome } from '../protocols/dav/discovery';
-import { pathFromHref, resolveResourcePath } from '../protocols/dav/href';
-import { getetagOf, hasResourceType, propOk, type DavResponse } from '../protocols/dav/multistatus';
-import { childrenNamed, el, NS, renderXml, type XmlNode } from '../protocols/dav/xml';
+import type { Config } from '../../src/core/config';
+import { BridgeError } from '../../src/core/errors';
+import { encodePathId, type CalendarId } from '../../src/core/ids';
+import type { CalendarInfo } from '../../src/core/services';
+import type { DavClient } from './dav-client-head';
+import type { DavHome } from './dav-discovery-head';
+import { pathFromHref, resolveResourcePath } from '../../src/protocols/dav/href';
+import { getetagOf, hasResourceType, propOk, type DavResponse } from '../../src/protocols/dav/multistatus';
+import { childrenNamed, el, NS, renderXml, type XmlNode } from '../../src/protocols/dav/xml';
 
 /**
  * U-14 fallback switch. When false, the CalendarServer sharing properties are treated as untrusted: every calendar

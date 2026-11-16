@@ -1,9 +1,10 @@
 // D4c-0a: getetagOf, the one place a {DAV:}getetag value is read from a multistatus response (strong form, trimmed,
-// empty → null, only from a 2xx propstat), plus a structural check that caldav.ts and carddav.ts no longer extract
-// getetag themselves (a future extraction must not bypass the normalization).
+// empty → null, only from a 2xx propstat), plus a structural check that the CalDAV connector (with its protocol module)
+// and carddav.ts do not extract getetag themselves (a future extraction must not bypass the normalization).
 import { describe, expect, it } from 'vitest';
 import { getetagOf, parseMultistatus, type DavResponse } from '../../../src/dav/multistatus';
 import { captureLogger } from '../../fakes/test-deps';
+import { stripSource } from '../../security/scan-lib';
 
 const ms = (inner: string): string => `<d:multistatus xmlns:d="DAV:">${inner}</d:multistatus>`;
 const ps = (status: string, props: string): string => `<d:propstat><d:prop>${props}</d:prop><d:status>${status}</d:status></d:propstat>`;
@@ -58,7 +59,8 @@ describe('getetagOf', () => {
 // ------------------------------------------------------------------------------------------------------------------
 
 const RAW: Record<string, string> = {
-  ...import.meta.glob('/src/calendar/caldav.ts', { query: '?raw', import: 'default', eager: true }),
+  ...import.meta.glob('/src/connectors/caldav/index.ts', { query: '?raw', import: 'default', eager: true }),
+  ...import.meta.glob('/src/protocols/dav/caldav.ts', { query: '?raw', import: 'default', eager: true }),
   ...import.meta.glob('/src/contacts/carddav.ts', { query: '?raw', import: 'default', eager: true }),
   ...import.meta.glob('/src/protocols/dav/multistatus.ts', { query: '?raw', import: 'default', eager: true }),
 };
@@ -69,8 +71,13 @@ const src = (p: string): string => {
 };
 
 describe('structure: no getetag extraction outside getetagOf', () => {
-  it.each(['/src/calendar/caldav.ts', '/src/contacts/carddav.ts'])('%s mentions getetag only in request bodies', (p) => {
-    const s = src(p);
+  // The CalDAV connector reads the responses and its protocol module builds the request bodies: they are checked as one
+  // text, comments blanked (both explain the getetag lookup in prose).
+  const CALDAV_PAIR = 'the CalDAV connector with its protocol module';
+  it.each([CALDAV_PAIR, '/src/contacts/carddav.ts'])('%s mentions getetag only in request bodies', (p) => {
+    const s = p === CALDAV_PAIR
+      ? ['/src/connectors/caldav/index.ts', '/src/protocols/dav/caldav.ts'].map((f) => stripSource(src(f)).noComments).join('\n')
+      : src(p);
     const all = s.match(/getetag(?!Of\b)/g) ?? [];              // getetagOf calls are the sanctioned path
     const inRequestBodies = s.match(/el\(NS\.DAV, 'getetag'\)/g) ?? [];
     expect(all.length).toBeGreaterThan(0);

@@ -16,22 +16,52 @@
 //     internal{route_refused | host_refused | gate_missing};
 //  2. a header the endpoint declares as a secret header → internal{route_refused} (the core alone may set it);
 //  3. a write route: the binding not writable → disabled{read_only}; writable but a read call → internal{route_refused};
-//  4. the snapshot binding (requiresSnapshot / overwrites) is computed against the call state (C§3, SEC-108);
+//  4. the snapshot binding (requiresSnapshot / overwrites) is computed against the call state (C§3, SEC-108): the
+//     recorded snapshot's decoded item and owner, its host (the request's own, never compared on a redirect hop) and its
+//     collection (the raw pathname up to the end of the owner capture) must all equal the request's, and on an
+//     overwriting route so must its raw pathname (`path`), byte for byte;
 //  5. the route's inspector, over the MATCH's pathname, query and body (inspect.ts), with the snapshot's parsed value
 //     only when the request matched it → its refusal;
-//  6. the snapshot binding's refusal: internal{snapshot_missing} / internal{backup_missing};
+//  6. the snapshot binding's refusal: internal{snapshot_missing} (rules snapshot_missing, snapshot_item, snapshot_owner,
+//     snapshot_host, snapshot_collection, snapshot_path); on a `conditional: 'match'` route the If-Match rule (D4c-calendar,
+//     C§23.5): a trimmed `*` → internal{route_refused} (if_match_wildcard), a value that does not name the snapshot's
+//     entity-tag version (sameEtagVersion), or a snapshot recorded without a tag → internal{snapshot_missing}
+//     (snapshot_etag); then an overwrite without the backed-up mark → internal{backup_missing};
 //  7. the transport for the endpoint's auth: basic → the DAV egress function; bearer → the vault's raw request; any
 //     other auth ('none', 'custom') has NO transport in this deploy → internal{route_refused}; a request the transport
 //     cannot carry exactly as checked (method, header, body, host) → internal{route_refused};
 //  7b. when the declaration sets limits.requestsPerCall: the request is counted (it passed every check above), and one
 //     past the ceiling is refused → internal{route_refused}, rule requests_capped; a refused request is never counted;
-//  8. a concurrency slot (limits.concurrency per instance), then the deadline (upstream_unavailable{deadline});
+//  8. a concurrency slot (limits.concurrency per instance), then the deadline (upstream_unavailable{deadline}); on a
+//     `basic` endpoint the deadline refusal writes NO line (today's DAV client checked the deadline silently), the error
+//     is still recorded;
 //  9. send ONLY the match's outputs: its url (DAV) or target (bearer), its headers, its body, its response limit, and a
-//     timeout of min(limits.requestMs, time left). The connector's original path, headers and body are never used;
+//     timeout of min(limits.requestMs, time left). The connector's original path, headers and body are never used. A
+//     WRITE on a basic endpoint also passes the egress a redirect hook: each hop is re-checked as the same route's
+//     request (the route's host rules, path rules, headers and body) and must name the same item, owner and
+//     collection (a snapshot-bound route: the snapshot's; an unbound write: the request's own), each compared decoded
+//     (the item and owner as the checker decoded the hop's captures, the collection's fixed segments percent-decoded),
+//     never by host and never by raw spelling, so a redirect to another partition of the service, or to another spelling
+//     of the same path, is followed and one to another resource is not (upstream_unavailable{redirect_rejected}, one
+//     refusal line with rule redirect_refused). Reads follow redirects as before;
 // 10. the response: the final URL re-validated (https, no port or userinfo, a host of the endpoint per checkHost) else
-//     upstream_unavailable{redirect_rejected}; headers lowercased without set-cookie and www-authenticate; the body as
-//     bytes, at most the route's limit (else too_large). An HTTP status never throws (the connector maps it with the
-//     kit). The handle's own 429 retry is OFF in P4c (plan §4: the DAV client and the vault already retry).
+//     upstream_unavailable{redirect_rejected} (a write's final URL also passes the hop re-check); headers lowercased
+//     without set-cookie and www-authenticate; the body as bytes. A bearer body is at most the route's limit (else
+//     too_large); a DAV body is NOT measured again after the transport decoded it (an invalid byte decodes to U+FFFD,
+//     which re-encodes larger; the DAV transport's own cap is the route limit, constants-tied.test.ts). An HTTP status
+//     never throws (the connector maps it with the kit). The handle's own 429 retry is OFF in P4c (plan §4: the DAV client
+//     and the vault already retry). A 2xx response on a `snapshot` route (owner from the path, entity tag from the
+//     header) is RECORDED in the call state when the call state is a CallStateWriter (inspect.ts): route, decoded item
+//     and owner, the request's own host in lower case, its raw pathname (`path`), its collection, the status, the ETag
+//     header in strong form or null (strongEtagOrNull), the route's parser output, and the exact body text the
+//     transport returned.
+//
+// The legacy DAV client (ConnectorInstanceInput.davLegacy, core only, set by the calendar call entry alone): on `basic`
+// endpoints the route checker accepts the three spellings today's CalDAV code sends (routes.ts
+// CheckOptions.davLegacySpellings), on every request and every redirect hop of a write, and a connector's
+// `skip_malformed` event `{route, count}` naming a route of a basic endpoint is rendered as today's DAV client line
+// (`warn upstream {reason: 'href_skipped', count}`, nothing else), outside MAX_LOG_EVENTS, at most once per response the
+// handle returned on that route. Without it (every mail call) neither applies and every event keeps its rendering.
 //
 // DAV header spelling (the equivalence recording pins `JSON.stringify(req.headers)`, so name case AND order reach the
 // recording): the checker accepts lowercase names only; the DAV adapter re-spells them as today's client does (Depth,
@@ -42,22 +72,26 @@
 import type {
   AccountDescriptor, AccountId, CacheHandle, ConnectorHandles, ConnectorLog, ConnectorLogCode, ConnectorManifestDecl,
   Counter, EndpointAuth, HttpMethod, HttpRequest, HttpResponse, ImapAppendFlag, ImapFolderRole, ImapHandle, ImapReadSession,
-  ImapSearchCriteria, ImapSessionKind, ImapStoreFlag, ImapWriteSession, InternalReason, Json,
+  ImapSearchCriteria, ImapSessionKind, ImapStoreFlag, ImapWriteSession, InternalReason, Json, RecordedSnapshot,
 } from './contract';
 import type { DavHttpRequest, DavHttpResponse, DavService, LinkedHttpResponse } from '../core/egress';
 import type { Logger } from '../core/log';
 import { BridgeError } from '../core/errors';
+import { sameEtagVersion, strongEtagOrNull } from '../core/etag';
 import {
-  defineProperties, defineProperty, freeze, genuineByteLength as byteLengthOf, hasOwn, hasOwnProperty, isArray,
+  apply, defineProperties, defineProperty, freeze, genuineByteLength as byteLengthOf, hasOwn, hasOwnProperty, isArray,
   isFiniteNumber, isInteger, keys, mapGet, mapHas, mapSet, max, min, newBytes, newMap, newSet,
-  nullObject, objectPrototype, ownDescriptor, ownDescriptors, ownNames, ownSymbols, parseUrl, protoOf, realmIntact,
+  nullObject, objectPrototype, ownDescriptor, ownDescriptors, ownNames, ownSymbols, parseUrl, percentDecodeOrNull, protoOf, realmIntact,
   regExpTest, setAdd, setHas, utf8ByteLength, utf8Decode, utf8Encode,
 } from '../core/intrinsics';
 import { MAX_SET_UIDS, UID_MAX } from '../protocols/imap/commands';
 import { MAILBOX_ROLES } from '../protocols/imap/folders';
 import { isStateMethodMissing } from './account-state';
-import { type CallStateView, forcedValuesFor, INSPECTORS, type InspectorRegistry, NO_CALL_STATE, runInspector } from './inspect';
-import { type BoundChecker, checkHost, checkRequest, copyBytes, type RouteMatch } from './routes';
+import {
+  type CallStateView, type CallStateWriter, forcedValuesFor, INSPECTORS, type InspectorRegistry, NO_CALL_STATE, runInspector, runParser,
+  type SnapshotState,
+} from './inspect';
+import { type BoundChecker, type CheckOptions, checkHost, checkRequest, copyBytes, type ForcedValues, type RouteMatch } from './routes';
 
 // =====================================================================================================================
 // Vocabularies and limits
@@ -114,11 +148,13 @@ const LOG_NUMBER_BOUNDS: Readonly<Record<'status' | 'count' | 'ms', readonly [nu
   status: Object.freeze([100, 599] as const), count: Object.freeze([0, 1_000_000] as const), ms: Object.freeze([0, 600_000] as const),
 });
 
-/** Closed rules the handle itself refuses with (the checker's own rules are routes.ts REFUSAL_RULES). */
+/** Closed rules the handle itself refuses with (the checker's own rules are routes.ts REFUSAL_RULES). D4c-calendar added
+ *  snapshot_host, snapshot_collection, snapshot_etag, if_match_wildcard, redirect_refused and snapshot_path. */
 export const HANDLE_RULES = [
   'request_unreadable', 'header_secret', 'write_in_read_call', 'read_only', 'snapshot_missing', 'snapshot_item',
-  'snapshot_owner', 'backup_missing', 'transport_unavailable', 'transport_method', 'transport_header', 'transport_body',
-  'transport_host', 'deadline', 'final_url', 'response_too_large', 'ended', 'refusals_capped', 'requests_capped',
+  'snapshot_owner', 'snapshot_host', 'snapshot_collection', 'snapshot_etag', 'if_match_wildcard', 'backup_missing',
+  'transport_unavailable', 'transport_method', 'transport_header', 'transport_body', 'transport_host', 'deadline', 'final_url',
+  'redirect_refused', 'response_too_large', 'ended', 'refusals_capped', 'requests_capped', 'snapshot_path',
 ] as const;
 export type HandleRule = (typeof HANDLE_RULES)[number];
 
@@ -176,14 +212,32 @@ export interface ConnectorInstanceInput<S> {
   readonly signal: AbortSignal;
   /** The call's shared expansion budget. */
   readonly budget: Counter;
-  /** Default NO_CALL_STATE (D4c-0). */
-  readonly call?: CallStateView;
-  /** Default INSPECTORS (empty in D4c-0). */
+  /**
+   * The call state (inspect.ts). Default NO_CALL_STATE (every mail call). A CallStateWriter (createCallState, the
+   * calendar call) also receives the snapshots this instance records: its recordSnapshot is read once, here.
+   */
+  readonly call?: CallStateView | CallStateWriter;
+  /** Default INSPECTORS (the production registry). */
   readonly inspectors?: InspectorRegistry;
   /**
+   * Core only, never part of the contract and never reachable from ConnectorHandles: reproduce today's DAV client on the
+   * declaration's `basic` endpoints (C§23.7 R2/R4/R5 and C§23.2 amendment A-C3). WHO SETS IT: the calendar call
+   * entry (src/gateway/calendar-call.ts) alone, with `true`; contacts does not in this step, mail never. When true:
+   *  - the route checker accepts the three legacy spellings behind their guards (routes.ts CheckOptions
+   *    .davLegacySpellings) on every request of a basic endpoint and on every redirect hop of a write;
+   *  - a `skip_malformed` event naming a declared route of a basic endpoint is rendered as today's DAV client line
+   *    instead of the connector-event line: exactly two own data properties, `route` and `count` (an integer 1 to
+   *    1,000,000), else the event is dropped; written as `warn upstream {reason: 'href_skipped', count}` (no call id,
+   *    connector or route), outside MAX_LOG_EVENTS, at most once per response this instance returned on that route.
+   *    Every other event keeps its rendering.
+   * Read once, when the instance is built; absent or anything but `true`: neither.
+   */
+  readonly davLegacy?: boolean;
+  /**
    * Core only, never part of the contract (C§21 A-M16): called with every error the handle ITSELF raises on the http
-   * path, the very object it then throws: every refusal (`refuse`, any auth) and the upstream_unavailable{network} the
-   * bearer sender creates for a non-BridgeError thrown by the transport. A BridgeError the transport throws passes
+   * path, the very object it then throws: every refusal (`refuse`, any auth), the silent deadline refusal of a basic
+   * endpoint, and the upstream_unavailable{network} the bearer or the DAV sender creates for a non-BridgeError thrown by
+   * the transport (the DAV path since D4c-calendar, as the bearer path did). A BridgeError the transport throws passes
    * through unchanged WITHOUT a call (whoever built the transport records its own errors). Read once when the instance
    * is built; called synchronously, as a plain function (no `this`), its result ignored and anything it throws
    * swallowed, so it changes neither the error nor the refusal. Absent: no call (the iCloud mail path passes none).
@@ -206,6 +260,80 @@ const closedError = (): BridgeError => internal('session_closed');
 /** A byte argument that is not a genuine Uint8Array (routes.ts copyBytes) is never handed to core code. */
 const refuseBytes = (): never => { throw new BridgeError('internal'); };
 const deadlineError = (): BridgeError => new BridgeError('upstream_unavailable', { reason: 'deadline' });
+/** The checker options of an instance built with davLegacy (routes.ts CheckOptions; the only place the handle sets them). */
+const DAV_LEGACY_CHECK: CheckOptions = Object.freeze({ davLegacySpellings: true });
+
+/** The index of the `]` closing the class that opens at `src[i]` (escapes skipped), or -1 (routes.ts classEnd). */
+function classEnd(src: string, i: number): number {
+  for (let k = i + 1; k < src.length; k++) {
+    if (src[k] === '\\') { k++; continue; }
+    if (src[k] === ']') return k;
+  }
+  return -1;
+}
+
+/**
+ * The index, in `pathname.split('/')`, of the path segment the capture `name` of the path pattern `src` occupies in
+ * every match, or null. As routes.ts wholeSegmentOf (the encoded-slash rule, which the checker itself relies on for the
+ * same reason: the pattern VM reports capture strings, not offsets), without its rule on '%': the capture is written right
+ * after a literal '/' and is followed by a literal '/' or the end of the pattern; its body has no group, no alternative
+ * and no '/' (and the dialect keeps '/' out of every class); every '/' before it is a plain top-level literal with no
+ * quantifier. Then the capture's text is exactly that segment. The handle checks that again on every match.
+ */
+function ownerSegmentOf(src: string, name: string): number | null {
+  const open = `(?<${name}>`;
+  const at = src.indexOf(open);
+  if (at <= 0 || src[at - 1] !== '/') return null;
+  let depth = 0;
+  let slashes = 0;
+  for (let i = 0; i < at; i++) {
+    const c = src[i]!;
+    if (c === '[') {
+      const end = classEnd(src, i);
+      if (end < 0) return null;
+      i = end;
+      continue;
+    }
+    let slash: boolean;
+    if (c === '\\') {
+      slash = src[i + 1] === '/';
+      i++;
+    } else if (c === '(') {
+      depth++;
+      continue;
+    } else if (c === ')') {
+      depth--;
+      continue;
+    } else {
+      slash = c === '/';
+    }
+    if (!slash) continue;
+    const next = src[i + 1];
+    if (depth !== 0 || next === '?' || next === '*' || next === '+' || next === '{') return null;
+    slashes++;
+  }
+  if (depth !== 0) return null;
+  let i = at + open.length;
+  for (;; i++) {
+    const c = src[i];
+    if (c === undefined) return null;
+    if (c === ')') break;
+    if (c === '(' || c === '|' || c === '/') return null;
+    if (c === '\\') {
+      if (src[i + 1] === '/') return null;
+      i++;
+      continue;
+    }
+    if (c === '[') {
+      const end = classEnd(src, i);
+      if (end < 0) return null;
+      i = end;
+    }
+  }
+  const rest = src.slice(i + 1);
+  if (rest !== '' && rest[0] !== '/' && !rest.startsWith('\\/')) return null;
+  return slashes;
+}
 
 // D4c-mail-1 (plan §2.9 item 3): every security decision below that uses a built-in uses the CAPTURED one from
 // src/core/intrinsics.ts (descriptor reads, prototype checks, integer and finiteness tests, UTF-8 encoding and decoding,
@@ -420,6 +548,11 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
   const routeEndpoint = newMap<string, string>();
   const secretHeaders = newMap<string, Set<string>>();
   const declaredRoutes = newSet<string>();
+  // D4c-calendar: the routes of `basic` endpoints (the DAV rendering of skipped entries applies only to them), and, per
+  // route that declares an owner capture, that capture's name and the fixed index of the path segment it occupies (null
+  // when it is not one whole segment at a fixed index: such a route can neither record nor bind a snapshot).
+  const basicRoutes = newSet<string>();
+  const ownerSegments = newMap<string, { readonly name: string; readonly segment: number | null }>();
   for (const ep of decl.egress.http ?? []) {
     const secrets = newSet<string>();
     for (const name of ep.secretHeaders ?? []) setAdd(secrets, name);
@@ -427,8 +560,24 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
     for (const r of ep.routes) {
       mapSet(routeEndpoint, r.name, ep.name);
       setAdd(declaredRoutes, r.name);
+      if (ep.auth === 'basic') setAdd(basicRoutes, r.name);
+      const owner: unknown = r.owner;
+      const path: unknown = r.path;
+      if (typeof owner === 'string') {
+        mapSet(ownerSegments, r.name, freeze({ name: owner, segment: typeof path === 'string' ? ownerSegmentOf(path, owner) : null }));
+      }
     }
   }
+  // The legacy DAV client (ConnectorInstanceInput.davLegacy), read once.
+  const davLegacy = input.davLegacy === true;
+  const checkOptions: CheckOptions | undefined = davLegacy ? DAV_LEGACY_CHECK : undefined;
+  // The call state's snapshot recorder (a CallStateWriter's recordSnapshot), read once; absent for NO_CALL_STATE.
+  const recorder: unknown = isObj(call) ? (call as Partial<CallStateWriter>).recordSnapshot : undefined;
+  const recordSnapshot = typeof recorder === 'function'
+    ? (s: RecordedSnapshot, text: string): void => { apply(recorder, call, [s, text]); }
+    : null;
+  // Responses this instance returned per route: each lets the connector report ONE skipped-entries event (davLegacy).
+  const skipAllowance = newMap<string, number>();
 
   // The instance's lifetime and the connector's own signal (derived, so a connector cannot alter the call's signal).
   let ended = false;
@@ -516,7 +665,8 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
     const routeName = record !== null && typeof record.route === 'string' ? record.route : null;
     const endpoint = routeName === null ? '' : mapGet(routeEndpoint, routeName) ?? '';
     const outbound = call.outbound();
-    const r = checkRequest(checker, endpoint, record ?? req, forcedValuesFor(outbound));
+    const forced = forcedValuesFor(outbound);
+    const r = checkRequest(checker, endpoint, record ?? req, forced, checkOptions);
     if (!r.ok) refuse(r.route, internal(r.reason), r.rule);
     const m: RouteMatch = r;
 
@@ -530,16 +680,24 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
       if (!writeCall) refuse(m.route, internal('route_refused'), 'write_in_read_call');
     }
 
-    // 4. Snapshot binding (computed now, refused after the inspector, D§6.2 order).
-    let binding: { error: BridgeError; rule: 'snapshot_missing' | 'snapshot_item' | 'snapshot_owner' | 'backup_missing' } | null = null;
+    // 4. Snapshot binding (computed now, refused after the inspector, D§6.2 order): the four keys decide whether the
+    // request is bound to the recorded snapshot (only then does the inspector see its parsed value); then the If-Match
+    // rule of a conditional-match route, then the backed-up mark of an overwrite.
+    let binding: { error: BridgeError; rule: HandleRule } | null = null;
     let parsedSnapshot: Json | null = null;
     if (m.requiresSnapshot || m.overwrites) {
       const s = call.snapshot();
-      if (s === null || !isObj(s) || !isObj(s.recorded)) binding = { error: internal('snapshot_missing'), rule: 'snapshot_missing' };
-      else if (m.item === null || s.recorded.item !== m.item) binding = { error: internal('snapshot_missing'), rule: 'snapshot_item' };
-      else if (m.owner === null || s.recorded.owner !== m.owner) binding = { error: internal('snapshot_missing'), rule: 'snapshot_owner' };
-      else if (m.overwrites && s.backedUp !== true) binding = { error: internal('backup_missing'), rule: 'backup_missing' };
-      else parsedSnapshot = s.recorded.parsed;
+      const keyRule = bindingKeyRefusal(m, s, true);
+      if (keyRule !== null) {
+        binding = { error: internal('snapshot_missing'), rule: keyRule };
+      } else {
+        const bound = s as SnapshotState;
+        parsedSnapshot = bound.recorded.parsed;
+        const tagRule = m.conditional === 'match' ? entityTagRefusal(m, bound.recorded) : null;
+        if (tagRule === 'if_match_wildcard') binding = { error: internal('route_refused'), rule: tagRule };
+        else if (tagRule !== null) binding = { error: internal('snapshot_missing'), rule: tagRule };
+        else if (m.overwrites && bound.backedUp !== true) binding = { error: internal('backup_missing'), rule: 'backup_missing' };
+      }
     }
 
     // 5. Inspector over the checked request.
@@ -547,7 +705,7 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
       const o = runInspector(inspectors, m.inspect, {
         route: m.route, method: m.method, pathname: m.pathname, query: m.query, body: m.body,
       }, {
-        outbound, self: a.selfAddresses, snapshot: binding === null ? parsedSnapshot : null,
+        outbound, self: a.selfAddresses, snapshot: parsedSnapshot,
         resolved: call.resolved(), composed: call.composed(),
       }, nowFn);
       if (!o.ok) refuse(m.route, o.error, o.rule);
@@ -557,7 +715,7 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
     if (binding !== null) refuse(m.route, binding.error, binding.rule);
 
     // 7. Transport preparation: exactly the match's outputs, or nothing.
-    const send = prepare(m);
+    const send = prepare(m, forced);
 
     // 7b. The per-call request ceiling: counted here, once every check passed, synchronously and before the slot, so
     // requests queued behind the slot are counted too and the transport (and the vault's token work) is never reached
@@ -567,16 +725,21 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
       accepted++;
     }
 
-    // 8. Slot and deadline.
+    // 8. Slot and deadline. On a basic (DAV) endpoint a deadline refusal writes no line (today's DAV client checked the
+    // deadline silently); it is still recorded through the hook.
     try {
       await acquire();
     } catch (e) {
+      if (!ended && m.auth === 'basic') raiseSilently(e instanceof BridgeError ? e : closedError());
       refuse(m.route, e instanceof BridgeError ? e : closedError(), ended ? 'ended' : 'deadline');
     }
     try {
       if (ended) refuse(m.route, closedError(), 'ended');
       const left = input.deadlineAt - nowFn();
-      if (input.signal.aborted || !(left > 0)) refuse(m.route, deadlineError(), 'deadline');
+      if (input.signal.aborted || !(left > 0)) {
+        if (m.auth === 'basic') raiseSilently(deadlineError());
+        refuse(m.route, deadlineError(), 'deadline');
+      }
       // 9-10. Send and read.
       return await send(min(requestMs, left));
     } finally {
@@ -584,9 +747,149 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
     }
   }
 
+  /** Throws `error` after recording it through the hook, with no refusal line (the silent deadline of a basic endpoint). */
+  function raiseSilently(error: BridgeError): never {
+    recordRaised(error);
+    throw error;
+  }
+
+  /**
+   * The first binding key a request fails against the recorded snapshot `s`, or null when it is bound, in this order:
+   * snapshot_missing (no snapshot), snapshot_item, snapshot_owner (the decoded captures), snapshot_host (the request's own
+   * host, in lower case), snapshot_collection (the raw pathname up to the end of the owner capture, collectionOf), then,
+   * on an OVERWRITING route only, snapshot_path: the raw pathname must equal the reading's (`path`) byte for byte. An
+   * escaped reserved character is not the character itself (`a%2Bb.ics` is not `a+b.ics`), so a respelled path can name,
+   * on a server that keys resources by their raw path, a resource that was never read or backed up; an overwrite is what
+   * could destroy one. A route that requires a reading without overwriting stays bound by the other keys alone (it may
+   * address a sibling of the item read).
+   * `own` is false on a redirect hop: the host is then judged by the route's host rules, the raw spelling is free, and
+   * the hop must name the same resource: the item and owner as the checker decoded the hop's captures, and the
+   * collection's fixed segments decoded (sameFixedSegments), else snapshot_collection.
+   */
+  function bindingKeyRefusal(m: RouteMatch, s: SnapshotState | null, own: boolean): 'snapshot_missing' | 'snapshot_item'
+    | 'snapshot_owner' | 'snapshot_host' | 'snapshot_collection' | 'snapshot_path' | null {
+    if (s === null || !isObj(s) || !isObj(s.recorded)) return 'snapshot_missing';
+    const rec = s.recorded;
+    if (m.item === null || rec.item !== m.item) return 'snapshot_item';
+    if (m.owner === null || rec.owner !== m.owner) return 'snapshot_owner';
+    if (!own) return sameFixedSegments(collectionOf(m), rec.collection) ? null : 'snapshot_collection';
+    if (rec.host !== m.host.toLowerCase()) return 'snapshot_host';
+    const collection = collectionOf(m);
+    if (collection === null || rec.collection !== collection) return 'snapshot_collection';
+    if (m.overwrites && rec.path !== m.pathname) return 'snapshot_path';
+    return null;
+  }
+
+  /**
+   * The If-Match rule of a conditional-match route (D4c-calendar, C§23.5), over the checked header value (the
+   * checker already refused an absent, empty, untrimmed or, without the legacy option, non-ASCII one): a value that is `*`
+   * once trimmed → if_match_wildcard; a snapshot recorded without an entity tag, or a value that does not name the
+   * snapshot's version (sameEtagVersion, the old service's comparison: weak and strong forms of one opaque tag are the
+   * same version, anything that is not a well-formed tag compares as an exact string) → snapshot_etag.
+   */
+  function entityTagRefusal(m: RouteMatch, rec: RecordedSnapshot): 'if_match_wildcard' | 'snapshot_etag' | null {
+    const value: unknown = m.headers['if-match'];
+    if (typeof value !== 'string') return 'snapshot_etag';
+    if (value.trim() === '*') return 'if_match_wildcard';
+    if (rec.etag === null || typeof rec.etag !== 'string' || !sameEtagVersion(value, rec.etag)) return 'snapshot_etag';
+    return null;
+  }
+
+  /**
+   * The collection of a match: its raw pathname up to the end of the route's owner capture, without a trailing slash
+   * (`/123/calendars/a%40b/x.ics` → `/123/calendars/a%40b`), from the owner capture's fixed segment index (ownerSegmentOf);
+   * null when the route has no owner capture that is one whole segment at a fixed index, or when that segment is not the
+   * capture's text (the check is repeated on every match).
+   */
+  function collectionOf(m: RouteMatch): string | null {
+    const o = mapGet(ownerSegments, m.route);
+    if (o === undefined || o.segment === null) return null;
+    const segs = m.pathname.split('/');
+    const capture = m.captures[o.name];
+    if (o.segment >= segs.length || capture === undefined || segs[o.segment] !== capture.raw) return null;
+    return segs.slice(0, o.segment + 1).join('/');
+  }
+
+  /**
+   * Whether the collection `hop` (collectionOf of a redirect hop's match) has the fixed path segments of the collection
+   * `bound` (the snapshot's recorded collection, or the request's own): as many segments, and each one before the last
+   * (the owner capture's, which the caller compares as the checker decoded it) equal raw or, percent-decoded, equal
+   * decoded. A segment that differs raw and does not decode fails, closed (on the calendar routes these segments,
+   * `/<digits>/calendars`, can hold no escape at all).
+   */
+  function sameFixedSegments(hop: string | null, bound: unknown): boolean {
+    if (hop === null || typeof bound !== 'string') return false;
+    const a = hop.split('/');
+    const b = bound.split('/');
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length - 1; i++) {
+      if (a[i] === b[i]) continue;
+      const decoded = percentDecodeOrNull(a[i]!);
+      if (decoded === null || decoded !== percentDecodeOrNull(b[i]!)) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Whether a redirect hop of a WRITE may be followed (the hook the DAV sender hands the egress). `next` (the target the
+   * egress validated) is re-checked as the same route's request: its host against the route's host rules, its path and
+   * query against the route's pattern and rules, with the same headers, body and forced values, and the legacy option of
+   * this instance. Then it must name the same item, owner and collection: those of the recorded snapshot for a
+   * snapshot-bound route (the backed-up mark included), the request's own for an unbound write (for one without an owner
+   * capture: the same pathname). Item and owner are compared as the checker decoded the hop's captures (the legacy
+   * option's injective decoding included), the collection by its fixed segments decoded (sameFixedSegments), never by
+   * raw spelling, so `@` spelled `%40` is the same calendar. Hosts are never compared for equality, so another partition
+   * of the service passes.
+   */
+  function hopAllowed(m: RouteMatch, forced: ForcedValues, next: unknown): boolean {
+    const u: URL | null = typeof next === 'string' ? parseUrl(next) : null;
+    if (u === null || u.protocol !== 'https:' || (u.port !== '' && u.port !== '443') || u.username !== '' || u.password !== '') return false;
+    const prefix = `https://${u.hostname}`;
+    const href = u.href;
+    if (!href.startsWith(`${prefix}/`)) return false;
+    const hop = checkRequest(checker, m.endpoint, {
+      route: m.route, method: m.method, path: href.slice(prefix.length), host: u.hostname, headers: m.headers,
+      ...(m.body !== null ? { body: m.body } : {}),
+    }, forced, checkOptions);
+    if (!hop.ok || hop.route !== m.route) return false;
+    if (m.requiresSnapshot || m.overwrites) {
+      const s = call.snapshot();
+      if (bindingKeyRefusal(hop, s, false) !== null) return false;
+      return !m.overwrites || (s as SnapshotState).backedUp === true;
+    }
+    const collection = collectionOf(m);
+    if (collection === null) return hop.pathname === m.pathname && hop.item === m.item && hop.owner === m.owner;
+    return hop.item === m.item && hop.owner === m.owner && sameFixedSegments(collectionOf(hop), collection);
+  }
+
+  /**
+   * Records the snapshot a 2xx response on a `snapshot` route gave (D4c-calendar, C§23.5; SEC-108), when the
+   * call state is a writer. Only the form every declaration uses records: the owner from the path, the entity tag from
+   * the header (a JSON owner or tag records nothing, so a route bound to it is refused, fail closed), and a collection
+   * collectionOf can name. The record: the route; the decoded item and owner; the request's OWN host in lower case and its
+   * raw pathname (never a redirect's); the collection; the status; the ETag header in strong form, or null when the
+   * response had none (a snapshot without a tag is still recorded); the route's parser output over the response bytes
+   * (runParser; null without a parser); and, beside it, the body text exactly as the transport returned it. The writer
+   * decides the backed-up mark (inherited only by the same reading; never set by recording).
+   */
+  function recordFrom(m: RouteMatch, status: number, headers: Readonly<Record<string, string>>, bytes: Uint8Array, text: string): void {
+    if (recordSnapshot === null) return;
+    const spec = m.snapshot;
+    if (spec === null || spec.owner !== 'path' || spec.etag !== 'header' || m.item === null || m.owner === null) return;
+    const collection = collectionOf(m);
+    if (collection === null) return;
+    const etagHeader: unknown = headers.etag;
+    const parse: unknown = spec.parse;
+    const parsed = typeof parse === 'string' ? runParser(inspectors, parse, bytes, nowFn) : null;
+    recordSnapshot(freeze({
+      route: m.route, item: m.item, owner: m.owner, host: m.host.toLowerCase(), collection, path: m.pathname, container: null,
+      status, etag: strongEtagOrNull(typeof etagHeader === 'string' ? etagHeader : null), parsed,
+    }), text);
+  }
+
   type Sender = (timeoutMs: number) => Promise<HttpResponse>;
 
-  function prepare(m: RouteMatch): Sender {
+  function prepare(m: RouteMatch, forced: ForcedValues): Sender {
     const auth: EndpointAuth = m.auth;
     if (auth === 'basic') {
       const t = transports.basic;
@@ -611,20 +914,52 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
       }
       const service = t.service;
       const davFetch = t.davFetch;
+      const write = m.class === 'write';
       return async (timeoutMs) => {
+        // A write's redirect hops are re-checked one by one (hopAllowed); a read's are followed as before (no hook).
+        let hopRefused = false;
+        const onRedirect = write
+          ? freeze((next: string): boolean => {
+            let allowed = false;
+            try {
+              allowed = hopAllowed(m, forced, next);
+            } catch {
+              allowed = false;
+            }
+            if (!allowed) hopRefused = true;
+            return allowed;
+          })
+          : undefined;
         let res: DavHttpResponse;
         try {
           res = await davFetch({
             service, method: m.method as DavHttpRequest['method'], url: m.url, headers,
             ...(body !== undefined ? { body } : {}), timeoutMs, maxResponseBytes: m.maxResponseBytes,
+            ...(onRedirect !== undefined ? { onRedirect } : {}),
           });
         } catch (e) {
-          throw e instanceof BridgeError ? e : new BridgeError('upstream_unavailable', { reason: 'network' });
+          if (hopRefused) refuse(m.route, new BridgeError('upstream_unavailable', { reason: 'redirect_rejected' }), 'redirect_refused');
+          // The transport's own BridgeError passes unchanged and unrecorded here; anything else becomes a network error
+          // the handle raises and records, as on the bearer path. The thrown value itself is never handed on.
+          if (e instanceof BridgeError) throw e;
+          const wrapped = new BridgeError('upstream_unavailable', { reason: 'network' });
+          recordRaised(wrapped);
+          throw wrapped;
         }
+        if (hopRefused) refuse(m.route, new BridgeError('upstream_unavailable', { reason: 'redirect_rejected' }), 'redirect_refused');
         const finalUrl = acceptedFinalUrl(m, res.finalUrl);
-        const bytes = utf8Encode(typeof res.body === 'string' ? res.body : '');
-        if ((byteLengthOf(bytes) ?? 0) > m.maxResponseBytes) refuse(m.route, new BridgeError('too_large'), 'response_too_large');
-        return freeze({ status: res.status, headers: responseHeaders(res.headers), body: bytes, finalUrl });
+        // A write that the transport answered from another URL than the one checked: that URL must pass the hop check too
+        // (the hook already ran on every hop when the transport honours it; this is the second line).
+        if (write && finalUrl !== parseUrl(m.url)?.href && !hopAllowed(m, forced, finalUrl)) {
+          refuse(m.route, new BridgeError('upstream_unavailable', { reason: 'redirect_rejected' }), 'redirect_refused');
+        }
+        // The text exactly as the transport returned it; NOT measured again (see the header, step 10).
+        const text = typeof res.body === 'string' ? res.body : '';
+        const bytes = utf8Encode(text);
+        const resHeaders = responseHeaders(res.headers);
+        if (m.snapshot !== null && res.status >= 200 && res.status <= 299) recordFrom(m, res.status, resHeaders, bytes, text);
+        if (davLegacy) mapSet(skipAllowance, m.route, (mapGet(skipAllowance, m.route) ?? 0) + 1);
+        return freeze({ status: res.status, headers: resHeaders, body: bytes, finalUrl });
       };
     }
     if (auth === 'bearer') {
@@ -769,9 +1104,50 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
     if (typeof status !== 'number' || !isInteger(status) || status < lo || status > hi) return null;
     return { upstream, status };
   }
+  /**
+   * The fields of a `skip_malformed` event under davLegacy (amendment A-C3, C§23.2): EXACTLY two own data properties, `route` (a
+   * declared route of a basic endpoint) and `count` (an integer 1 to 1,000,000), on a plain object without symbols; else
+   * null and the event is dropped (never rendered the generic way).
+   */
+  function skipFields(f: unknown): { route: string; count: number } | null {
+    if (!isObj(f)) return null;
+    const proto = protoOf(f) as unknown;
+    if ((proto !== objectPrototype && proto !== null) || ownSymbols(f).length > 0) return null;
+    const names = ownNames(f);
+    if (names.length !== 2 || !((names[0] === 'route' && names[1] === 'count') || (names[0] === 'count' && names[1] === 'route'))) return null;
+    const r = ownDescriptor(f, 'route');
+    const c = ownDescriptor(f, 'count');
+    if (r === undefined || c === undefined || !hasOwn(r, 'value') || !hasOwn(c, 'value')) return null;   // a getter is never run
+    const route: unknown = r.value;
+    const count: unknown = c.value;
+    if (typeof route !== 'string' || !setHas(basicRoutes, route)) return null;
+    if (typeof count !== 'number' || !isInteger(count) || count < 1 || count > LOG_NUMBER_BOUNDS.count[1]) return null;
+    return { route, count };
+  }
+  /** True when `f` names, as an own data property `route`, a declared route of a basic endpoint: the events the DAV
+   *  rendering applies to under davLegacy (every other event keeps its rendering). A getter is never run. */
+  function namesBasicRoute(f: unknown): boolean {
+    if (!isObj(f)) return false;
+    const d = ownDescriptor(f, 'route');
+    return d !== undefined && hasOwn(d, 'value') && typeof d.value === 'string' && setHas(basicRoutes, d.value);
+  }
+  /** Today's DAV client line for skipped multistatus entries (multistatus.ts), at most once per response this instance
+   *  returned on the event's route, outside MAX_LOG_EVENTS: warn, `upstream`, then reason and count, nothing else. */
+  function davSkipLine(f: unknown): void {
+    const sf = skipFields(f);
+    if (sf === null) return;
+    const left = mapGet(skipAllowance, sf.route) ?? 0;
+    if (left < 1) return;
+    mapSet(skipAllowance, sf.route, left - 1);
+    log.warn('upstream', { reason: 'href_skipped', count: sf.count });
+  }
   const logHandle: ConnectorLog = freeze({
     event: freeze((code: ConnectorLogCode, f?: unknown): void => {
       try {
+        if (davLegacy && code === 'skip_malformed' && namesBasicRoute(f)) {
+          if (!ended) davSkipLine(f);
+          return;
+        }
         if (ended || logged >= MAX_LOG_EVENTS || typeof code !== 'string' || !setHas(LOG_CODES, code)) return;
         if (code === 'status') {
           // Rendered as the token vault's own line after a non-2xx final status (oauth/access.ts `get`): warn, `upstream`,

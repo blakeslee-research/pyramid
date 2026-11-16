@@ -15,7 +15,7 @@ Commands use `pnpm exec wrangler …` because Wrangler is a project dependency. 
 
 > ⚠️ **Before you start: the agent-exfiltration warning.** Any other internet-capable tool or connector that is active in the same agent session as this bridge can carry data read through the bridge out of your control. The bridge cannot prevent that. Read [SECURITY.md](SECURITY.md) and decide in step 4 which read capabilities you actually want.
 
-Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · 18 Updating a live deployment: D4c-0c (remove) · 19 Updating a live deployment: D4c-mail-1 (realm) · 20 Updating a live deployment: D4c-mail-2 (iCloud mail category) · 21 Updating a live deployment: D4c-mail-3 (linked mail, enforcing) · 22 Updating a live deployment: D4c-mail-4 (unsubscribe and message bodies) · Security checklist
+Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · 18 Updating a live deployment: D4c-0c (remove) · 19 Updating a live deployment: D4c-mail-1 (realm) · 20 Updating a live deployment: D4c-mail-2 (iCloud mail category) · 21 Updating a live deployment: D4c-mail-3 (linked mail, enforcing) · 22 Updating a live deployment: D4c-mail-4 (unsubscribe and message bodies) · 23 Updating a live deployment: D4c-calendar (calendar category, enforcing) · Security checklist
 
 ---
 
@@ -1331,6 +1331,82 @@ Then sign in with a passkey. There is **nothing to undo**: this deploy changes n
 - **The capitals of a mailto unsubscribe address**: the bridge keeps them nowhere (the `unsubscribe` entry and every draft or sent mail use lower case), so an unsubscribe address whose capitals matter may not work by email; keeping them end to end is left to a later update.
 - **What the bridge cannot enforce**: the AI client is told that unsubscribe addresses come from the sender, that it should show you an https address and not open it, and that it should unsubscribe by email only by saving a draft; a client with its own web tools could still open one, and a client could still call `mail_send`. Use sessions without other network-capable tools, as SECURITY.md advises.
 - Section 21's owed items are unchanged.
+
+## 23. Updating a live deployment: D4c-calendar (calendar category, enforcing)
+
+This section is for a deployment that runs D4c-mail-4 (section 22, commit `e06082c`). D4c-calendar moves the seven calendar tools onto the same connector layer mail already uses ([GATEWAY-DESIGN.md §13.7](GATEWAY-DESIGN.md#137-expand-then-contract-sequence-decision-13); what was built is in [GATEWAY-CONTRACTS.md C§23](GATEWAY-CONTRACTS.md#c23-amendments-from-the-d4c-calendar-build)). **What you and the AI client see stays the same**: the same tools, descriptions, results, errors and ids. The new behaviour is protective: the request checker that has only been logging calendar requests since D4c-0 now **refuses** a calendar request outside its declared list before it leaves (decision 41), every change or delete of an event must match the reading and the backup taken in the same call, and every outgoing event body is checked for who it could reach. Nothing stored changes: no schema, id, cursor or setting.
+
+### What changes for the caller
+
+Six things the old code allowed are refused now (each needs something unusual; the retained logs show none of the first two):
+
+- **A cached calendar home of another shape**: calendar calls fail until the cache entry expires (24 hours); it is not re-discovered.
+- **An id whose path is of another shape or whose name the guards refuse** (a nested calendar, a name starting with a dot, an encoded control character, a stray byte or a double-encoded dot or slash): the call fails with the route-refusal error. An event named so is still listed, but reading, updating or deleting it fails, before any quota charge or backup.
+- **A calendar that iCloud lists under such a name**: the whole event listing fails.
+- **A write that iCloud redirects to another path, owner or service**: the redirect is refused and nothing is sent there. A redirect to the same path on another iCloud server is still followed.
+- **An entity tag with a C1 control character**: the update is refused after its backup is taken.
+- **An event body that the participants check refuses**, for example text with a hidden line break before an attendee line that holds an address, a line with more than 100 parameters, or an email alarm the old code left in: the change is refused before it is sent.
+
+Stored and returned ids keep their form; the calendar tools now also **accept** second-format ids (`k2.icloud.…`, `e2.icloud.…`) on input, and nothing emits them. The oddities of the live service stay as they were: an event's `status` is empty where it carries none, `url` is `""` on some events, an invitation that exists only as an email is not listed, and an over-long event address fails a listing.
+
+### Prerequisites
+
+- **D4c-mail-4 is deployed and section 22's checks passed.** Nothing else: no new variable, secret or setting.
+- A calendar you can put test events in.
+
+### Deploy
+
+1. Run your AI client's account information tool and **save its output**, and ask the client to list your calendars and **save that listing** too, so the checks below have a "before" to compare with. Deploy from a **clean checkout of the commit that adds this section**.
+2. Run the checked deploy and note the **rollback target** (the D4c-mail-4 version) and the UTC time it prints:
+
+   ```bash
+   pnpm run deploy:checked
+   ```
+
+   The rehearsal pairs D4c-mail-4 (commit `e06082c`) with this tree, both schema v5, and must end with a line that reads `rehearsal: OK — D4c-mail-4 -> D4c-calendar -> D4c-mail-4 -> D4c-calendar on one persisted store`. If it names D4c-mail-3 or `56f7f2a` instead, you are not deploying the commit that adds this section: stop. Deploy as one full deployment.
+
+### Verify, in this order
+
+Stop and roll back at the first real failure. **Correct, for every step, means exactly what it looked like before this deploy.** No new conversation is needed (no tool description changed).
+
+1. **Sign in on the owner page with a passkey.** The storage-schema line still reads v5.
+2. **The AI client's account information is identical** to the copy you saved.
+3. **List your calendars.** The same calendars, names and `shared` and `writable` values as in the listing you saved.
+4. **List one month of events.** The events your Calendar app shows for that month.
+5. **Open a recurring event**, then one of its occurrences. Its title, times, rule and occurrence as in Calendar.
+6. **Create a test event, move it to another time, then delete it.** Each step succeeds; your devices show the event appear, move and disappear; the owner page shows a new backup for the move and for the delete.
+7. **Create a weekly test series of three, change the title of one occurrence, delete another occurrence, then delete the series.** Only the chosen occurrence changes or disappears, then the series is gone; one backup per change and delete.
+
+### Check the logs
+
+Watch with `pnpm exec wrangler tail` while you do the checks, as in section 15. **Healthy:** each step shows its `"event":"tool_call"` line with the calendar tool's name and `"code":"ok"`.
+
+**The one new kind of line** is the handle's refusal line on the calendar path: `"level":"warn"`, `"event":"upstream"`, a `"route"` naming a calendar route (`home-list`, `calendar-probe`, `events-query`, `event-get`, `event-create`, `event-put`, `event-delete`, and others), a `"code"` and a `"reason"` (the rule). For example:
+
+```json
+{"level":"warn","event":"upstream","cid":"<cid>","route":"event-put","code":"route_refused","reason":"path_unmatched"}
+```
+
+The `code` is usually `route_refused` or `host_refused`; the handle's other checks write the same kind of line with `snapshot_missing`, `backup_missing`, `gate_missing`, `inspector_refused` or `gate_refused`, and after 16 lines in one call one line with `"code":"log_capped"`. **Such a line means a calendar request or body was stopped before it left**, and the AI client received an error. One line is different: `"code":"upstream_unavailable"` with `"reason":"redirect_refused"` means a write **did leave**, iCloud answered with a redirect to another address, and only that redirect was refused. **Roll back and report any such line that a check above produced, or that follows a call that worked before** (with its time and the step); the line carries no address, path, tag or content, so it is safe to paste. In particular, **if every calendar call fails with a route refusal, roll back**: that is a cached home of another shape, which is not dropped for up to 24 hours. A refusal for one oddly named event, or for one event body with odd text, is the deliberate change listed above: report it, no rollback needed unless a check failed.
+
+Also report, without rolling back: a request-checker observation line (section 15) with `"connector":"icloud-calendar"` and `code` `path_noncanonical_escape`, `path_percent_invalid`, `path_double_encoding` or `header_value_non_ascii`. That is one of three rare address or tag spellings the old code sends: the request was accepted and sent, and the line is logged as before. Any other observation line naming `icloud-calendar`: report it. And roll back and report an `"event":"internal_error"` line naming `icloud-calendar`, or a `connector_output_invalid`, `connector_error`, `core_error_altered` or `core_error_detail_dropped` line naming it.
+
+### Rolling back D4c-calendar
+
+Roll back **one step**, to the version `deploy:checked` printed (the D4c-mail-4 version):
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+Then sign in with a passkey. The old calendar service returns, with the checker logging calendar requests again instead of refusing them. **There is nothing to undo**: no schema change (still v5), no new Durable Object method, no change to ids, cursors or entity tags, the discovery cache keeps its key (`dav:caldav`) and its exact value, and backups and daily counters are the same rows and keys as before. The calendar tools now also accept second-format calendar and event ids (`k2.icloud.…`, `e2.icloud.…`) on input; nothing emits them, so no conversation holds one, and after a rollback they are refused as before. A running conversation sees nothing: no tool description or schema changed in either direction. **Never roll back further than one step** (see [Rolling back](#rolling-back)).
+
+### Still owed
+
+- **`calendar_respond`** is the one calendar tool your scripted calendar test of 2026-11-15 did not cover; [LIVE-TEST.md](LIVE-TEST.md) item 5.9 has an optional check. A real send, a message over 4 MiB and linked work accounts have also never been exercised live.
+- **Contacts** still run on the old path, with the checker only logging; they move in the contacts update.
+- The cached home that is never re-discovered for 24 hours, and the email-alarm helper that skips the alarm after each one it removes, are owed fixes ([GATEWAY-CONTRACTS.md C§23.13](GATEWAY-CONTRACTS.md#c2313-open-notes-and-what-this-step-does-not-close)).
+- Section 22's owed items are unchanged.
 
 ---
 
