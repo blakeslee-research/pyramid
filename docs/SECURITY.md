@@ -129,6 +129,8 @@ Three scan rules in `test/security/env-rules.test.ts` keep it this way:
 - **R2:** only the broker indexes, casts or reflectively reads the environment object. The exception is a count-pinned list: the configuration parser, the memo key and the legacy layer, which index non-secret variable names from constant lists, and the passkey module's check that the `STATE` binding exists. Any new site fails the pin.
 - **R3:** the identifier `process` appears nowhere in `src/`.
 
+The rules a connector's source must obey (no network or environment access, imports only from an allowlist, no shared state, errors from a closed vocabulary) are described in plain terms in [CONNECTORS.md](CONNECTORS.md), sections 11 and 14.
+
 ---
 
 ## 5. Prompt injection and the server-side gates

@@ -45,7 +45,9 @@ const routesOf = (d: ConnectorManifestDecl): readonly RouteSpec[] => (d.egress.h
 describe('the manifest files pass the connector rules as they stand', () => {
   it('src/connectors/ holds exactly one manifest.ts per registered connector, the index.ts of the two IMAP, the two linked HTTP, the two CalDAV and the two CardDAV connectors, and nothing else', () => {
     expect(IDS).toHaveLength(8);
-    expect([...ALL_CONNECTOR_FILES.keys()].sort()).toEqual([...IDS.map((id) => `src/connectors/${id}/manifest.ts`), ...CONNECTOR_CODE_FILES].sort());
+    // The two files of src/connectors/_template/ (P5a) are on disk and deliberately unregistered: no declaration, no rules-table registry entry.
+    const TEMPLATE_FILES = ['src/connectors/_template/index.ts', 'src/connectors/_template/manifest.ts'];
+    expect([...ALL_CONNECTOR_FILES.keys()].sort()).toEqual([...IDS.map((id) => `src/connectors/${id}/manifest.ts`), ...CONNECTOR_CODE_FILES, ...TEMPLATE_FILES].sort());
     expect([...MANIFEST_FILES.keys()].sort()).toEqual(IDS.map((id) => `src/connectors/${id}/manifest.ts`).sort());
     // Every file there is a .ts file the source scan reads (so every source rule covers it).
     expect([...SRC_FILES.keys()].filter((f) => f.startsWith('src/connectors/')).sort()).toEqual([...ALL_CONNECTOR_FILES.keys()].sort());
@@ -170,8 +172,8 @@ describe('the connector rules\' pinned tables agree with the registry (GATEWAY-P
 
   it('every registered connector has a CONNECTOR_CATEGORY entry with its category; the only other entries are pinned', () => {
     for (const [id, d] of DECLS) expect(RULES_CATEGORY.get(id), id).toBe(d.category);
-    // Directories the rules allow that have no declaration in D4c-0: the P5 template and the two calendar REST
-    // connectors (P9).
+    // Directories the rules allow that have no registered declaration: the P5 template (since P5a a real directory,
+    // src/connectors/_template/, deliberately left unregistered) and the two calendar REST connectors (P9, no directory yet).
     expect([...RULES_CATEGORY.keys()].filter((k) => !IDS.includes(k)).sort()).toEqual(['_template', 'google-calendar', 'graph-calendar']);
   });
 });

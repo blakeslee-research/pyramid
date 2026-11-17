@@ -349,6 +349,7 @@ src/connectors/{imap,icloud-mail}/index.ts  M  the IMAP connector and its iCloud
 src/linked/{graph,gmail}.ts   M  the work-mail services: since D4c-mail-3 facades (checks, then one runLinkedMailCall in gateway/call-context.ts)
 src/connectors/{graph-mail,gmail-mail}/index.ts  M  the work-mail connectors: every Graph and Gmail request, checked by the request checker before any token (D4c-mail-3)
 src/protocols/mailrest/{graph,gmail}.ts  M  the work-mail connectors' pure provider helpers (D4c-mail-3)
+docs/CONNECTORS.md            -  the connector authoring guide (2026-11-17): trust tiers, manifest and handles reference, errors, the conformance kit, the source rules, registering a connector
 src/calendar/caldav.ts        C  CalDAV requests, collection sharing/privilege probe (deleted in D4c-calendar: the CalDAV connectors in src/connectors/{caldav,icloud-calendar}/ and src/protocols/dav/{caldav,connector-io}.ts do this work)
 src/protocols/ical/ical-map.ts      C  VEVENT ↔ DTO, read-modify-write, param sanitizing, assertParticipants
 src/protocols/ical/recurrence.ts    C  instance expansion (RecurIterator under the guard's budgets; zone caps)
