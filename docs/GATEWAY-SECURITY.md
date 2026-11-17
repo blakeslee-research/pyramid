@@ -583,7 +583,8 @@ except the one marked closed):
   nothing to anyone and every later reader parses the card with the same parser. On a card the gateway created only the
   provenance rule applies.
 - **The provenance marker is still the old one**: a create writes `X-ICLOUD-MCP-BRIDGE:1`, not `X-PYRAMID-CREATED:1`,
-  which moves to the tool-surface step (SEC-113). Both are recognized forever, so nothing weakens.
+  which moves to the tool-surface step (SEC-113). Both are recognized forever, so nothing weakens. *(2026-11-17: closed by D6b:
+  a create writes `X-PYRAMID-CREATED:1`.)* Likewise the quota-order and cached-home items below are closed by D6b (C§26.7).
 - **The refused request shapes** (C§24.4): a card the server lists under a refused name appears in `contacts_search`
   (the checker inspects the multiget's target, not the hrefs in its body) but cannot be read, updated or deleted; a
   cached home of another path shape fails every call that reads it for up to 24 hours (shared with calendar, owed).
@@ -604,6 +605,49 @@ except the one marked closed):
   with one `connector_error` line; a malformed `errorFields` declaration fails the Worker's load.
 - **The category log interface** (C§25.3): category operations log through `ToolLog.line` with closed sets of upstreams,
   decisions and reasons; the three `*OpsTrace` types are gone and the log lines are byte-identical.
+
+*Closed by D6b* (built 2026-11-17, not yet deployed; C§26; the visible tool-surface step, proven by the comparisons on two sides,
+the 35 recorded calls and the tests named at each requirement):
+
+- **SEC-65 (bounds).** `grant_views` is bounded and swept: 16 KiB per view, 8 rows per grant and 1,024 in all (oldest evicted),
+  rows unused for 400 days deleted in `alarm()` (at most 1,000 per run). The methods have no caller until D7a (a scan rule). `cursors`
+  now has its first writer, bounded as in D6a.
+- **SEC-80, 81, 82** (`unit/gateway/resolve.test.ts`, `unit/mcp/scope-matrix.test.ts`, `unit/mcp/server.test.ts`): cross-account
+  references, unknown-equals-invisible accounts and the static, grant-independent `tools/list` are built; every refusal happens before
+  idempotency, quota, lease or egress. **Live, every grant is a v1 grant that sees everything**, so the filtering is exercised by
+  synthetic grants only until D7a (SEC-81 completes there).
+- **SEC-87** (`unit/gateway/fanout.test.ts`): cap (8), 4 at a time, deadlines (one target: the call's own; several:
+  `min(deadline − 5 s, admitted + 45 s)`), a 100,000-character item budget shared between several sources (a hostile source is
+  cut and marked `truncated`), the all-failed rule, merge on server-received time. **One target has no item budget** (its own
+  caps apply), and the per-source deadline does not yet reach sources served through the legacy seam (several accounts only).
+- **SEC-88** (`unit/gateway/labels.test.ts`): `account`, `tags` and `sources` are set by the core from the binding; a connector
+  DTO carrying `account` is refused.
+- **SEC-89** (`unit/gateway/cursors.test.ts`): `p2.` cursors bound to grant, tool, query and account set, one hour, refused with
+  `invalid_input{field:'cursor'}` in one answer for absent, expired, foreign, changed or altered; reading does not consume.
+- **SEC-96** (`unit/mcp/audit.test.ts`): idempotency keys `tool:key` for `icloud`, `tool:<account>:key` otherwise; the audit row
+  passes the account; a refused write, `stale_id` included, leaves its row.
+- **SEC-97** (`unit/gateway/resolve.test.ts`, `tool-contract-mail.test.ts`): an `f2.` id is matched exactly against the listing
+  and never read as a role; a move resolves against a fresh listing; protected-folder rules apply to the resolved container.
+- **SEC-107** (`unit/gateway/ids.test.ts`): old ids and `p1.` cursors answer `stale_id{legacy_format}` before the schema;
+  `translateStoredV1` maps only to `icloud`.
+- **SEC-113** (`unit/categories/contacts/*`, `tool-contract-contacts.test.ts`): a created contact carries `X-PYRAMID-CREATED:1`;
+  both markers are recognised forever.
+
+*Not closed by D6b* (each also in C§26.9 and in D§18 under "Left by D6b"):
+
+- **A cap at a single scope that is not the account** (for example one global cap shared by several accounts) is still
+  enforced per account. Not reachable with the shipped configuration (no caps); to be fixed before declared multi-account
+  configurations are used (P8).
+- **Mail entries are not parameterised by account**: a second iCloud mail account is not supported. A write to a work account
+  is `disabled` (no write operation).
+- **`account_info` does not filter configuration problems by grant** and neither tool reports `relink_required` or
+  `insufficient_scope`; both matter only once grants narrow (D7a).
+- **The per-source deadline and abort do not reach sources served through the legacy seam** (several accounts only; one
+  account behaves as before). The seam goes in D6c.
+- **No expansion budget is shared across several calendar accounts.**
+- **`grantViewGet` refreshes the row's time**, so a read keeps a row alive; the retention numbers are a guess until the P7 design.
+- **The server instructions no longer say that a `mail_send` draft is expected behaviour** (the tool description says the email
+  is saved as a draft and the result says so).
 
 ---
 
@@ -1341,7 +1385,7 @@ after validation, never copied from connector data; labels are sanitized. *Test:
 field is rejected by its DTO schema.
 
 **SEC-89. Cursors (P6).** Cursors are random DO handles bound to grant id, tool and query hash, with a 1 h TTL, 64 KiB
-state and 5,000 rows. A cursor of another grant or query gives `invalid_input{field:'cursor'}`. *(2026-11-17: the storage half, `cursorPut` and `cursorTake` with the bounds and the sweep, is built in D6a with no caller; the `invalid_input{cursor}` mapping comes with the first callers in D6b.)* *Test:*
+state and 5,000 rows. A cursor of another grant or query gives `invalid_input{field:'cursor'}`. *(2026-11-17: the storage half, `cursorPut` and `cursorTake` with the bounds and the sweep, is built in D6a with no caller; the `invalid_input{cursor}` mapping comes with the first callers in D6b.)* *(2026-11-17: built in D6b, see "Closed by D6b".)* *Test:*
 `unit/state/cursors.test.ts`, `unit/gateway/cursors.test.ts`.
 
 **SEC-90. Per-account isolation (P4b).** Circuit, leases, login quota, caches, contacts index and health are per
@@ -1752,7 +1796,7 @@ multi-account phase; the v4 migration test with an unexpected legacy linked-acco
 gateway iff it has an ungrouped line named `X-ICLOUD-MCP-BRIDGE` or `X-PYRAMID-CREATED` (case-insensitive) whose value
 is `1` after unescaping and trimming; every build from D0 on recognizes both, forever (decision 28). From D4c-contacts,
 create writes `X-PYRAMID-CREATED:1` and never the old marker *(2026-11-17: not yet; D4c-contacts left the writer
-unchanged, so a create still writes `X-ICLOUD-MCP-BRIDGE:1`, and the rename moves to the tool-surface step, C§24.6)*. No
+unchanged, so a create still writes `X-ICLOUD-MCP-BRIDGE:1`, and the rename moves to the tool-surface step, C§24.6; built in D6b: a create writes `X-PYRAMID-CREATED:1`, C§26.7)*. No
 update adds, removes or changes a provenance line on
 any card, so a card the gateway did not create can never gain a marker and an old-marker card keeps its marker; the
 `vcard-contact` inspector (built in D4c-contacts, C§24.3) refuses an update body whose provenance lines differ from the recorded snapshot's. *Test:*

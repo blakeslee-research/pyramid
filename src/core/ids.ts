@@ -1,7 +1,7 @@
 // Opaque ids and cursors (DESIGN §6.2). Every decode re-validates every field.
 import { b64urlDecode, b64urlEncode, sha256Hex } from './crypto';
 import { BridgeError } from './errors';
-import { isArray, hasOwnProperty, isInteger, jsonParse, keys as objectKeys, regExpTest, utf8Decode } from './intrinsics';
+import { isArray, hasOwnProperty, isInteger, jsonParse, jsonStringify, keys as objectKeys, regExpTest, utf8Decode } from './intrinsics';
 
 export type MessageId = string;    // 'm1.' + b64url(utf8 mailbox) + '.' + uidValidity + '.' + uid
 export type CalendarId = string;   // 'k1.' + b64url(collection path exactly as in the server's href)
@@ -205,14 +205,19 @@ export function decodeCursor(c: string, kind: CursorKind, queryHash: string): Cu
   return s as CursorState;
 }
 
-/** Canonical JSON: object keys sorted recursively, `undefined` dropped (as JSON.stringify), top-level `omit` keys removed. */
+/**
+ * Canonical JSON: object keys sorted recursively, `undefined` dropped (as JSON.stringify), top-level `omit` keys removed.
+ * D6b: the array test, the key list and the serializer are the captured built-ins (src/core/intrinsics.ts), so a later
+ * reassignment of `Array.isArray`, `Object.keys` or `JSON.stringify` cannot change a query hash; the output is unchanged
+ * for every input.
+ */
 export function canonicalJson(value: unknown, omit: readonly string[] = []): string {
   const norm = (v: unknown, top: boolean): unknown => {
-    if (Array.isArray(v)) return v.map((x) => (x === undefined ? null : norm(x, false)));
+    if (isArray(v)) return v.map((x) => (x === undefined ? null : norm(x, false)));
     if (v !== null && typeof v === 'object') {
       const o = v as Record<string, unknown>;
       const out: Record<string, unknown> = {};
-      for (const k of Object.keys(o).sort()) {
+      for (const k of objectKeys(o).sort()) {
         if (top && omit.includes(k)) continue;
         const x = o[k];
         if (x === undefined || typeof x === 'function' || typeof x === 'symbol') continue;
@@ -222,7 +227,7 @@ export function canonicalJson(value: unknown, omit: readonly string[] = []): str
     }
     return v;
   };
-  return JSON.stringify(norm(value, true)) ?? 'null';
+  return jsonStringify(norm(value, true)) ?? 'null';
 }
 
 /** 16 hex of sha256(canonical JSON: sorted keys, no cursor/limit). */

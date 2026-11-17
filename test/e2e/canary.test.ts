@@ -10,14 +10,15 @@
 //  - in log lines only: the email addresses and the subject the run used.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { b64urlEncode } from '../../src/core/crypto';
-import { ICLOUD_GREETING, plainIr } from '../fixtures/mail/imap/icloud';
+import { ICLOUD_GREETING, ICLOUD_LIST, plainIr } from '../fixtures/mail/imap/icloud';
+import { smallMessage } from '../fixtures/mail/service/originals';
 import {
   approveFlow, createOAuthClient, exchangeCode, login, ownerAction, refreshTokens, tokenRequest, Browser,
   type Approved, type ClientCreds, type Owner, type Tokens,
 } from '../unit/auth/helpers';
-import { append, expected, imapLogin, logout, smtpSend } from '../unit/mail/helpers';
+import { append, expected, fetchSummaries, imapLogin, list, logout, open, search, smtpSend } from '../unit/mail/helpers';
 import {
-  CAL, calId, captureConsole, connect, FRIEND, installSeam, McpClient, ORIGIN, OWNER, pinUuid, removeSeam,
+  captureConsole, connect, discoverSeeds, FRIEND, installSeam, legacyMsgId, McpClient, ORIGIN, OWNER, pinUuid, removeSeam,
   SENT_UV, SETUP_TOKEN, STRANGER, TEST_PASSWORD, World, type ConsoleCapture,
 } from './helpers';
 
@@ -93,19 +94,31 @@ describe('the leak canary (SEC-31, SEC-33)', () => {
     const mcp = new McpClient(w, tokens.access_token);
 
     // ----- successes -----
+    // The client lists first and passes back the ids it was given (calendars, events, contacts, then one mail search).
+    const seeds = await discoverSeeds(w, mcp);
+    let mailId: string;
+    {
+      const msgs = [{ uid: 5, raw: smallMessage(5) }];
+      w.script([...imapLogin(), ...open('a2', 'EXAMINE', 'INBOX'), ...search('a3', 'ALL', [5]), ...fetchSummaries('a4', msgs), ...logout('a5')]);
+      const found = resultOf(await tool(mcp, 'mail_search', { folder: 'inbox', includeSnippets: false })).items as { id: string }[];
+      w.connector.assertDone();
+      expect(found).toHaveLength(1);
+      mailId = found[0]!.id;
+    }
     await tool(mcp, 'account_info', {});
+    await tool(mcp, 'accounts_list', {});
     await tool(mcp, 'calendar_list_events', { start: { date: '2026-11-01' }, end: { date: '2026-12-01' } });
-    await tool(mcp, 'calendar_update_event', { eventId: w.seeds.gym.id, etag: w.seeds.gym.etag, scope: 'all', changes: { summary: 'Gym 2' } });
+    await tool(mcp, 'calendar_update_event', { account: 'icloud', eventId: seeds.gym.id, etag: seeds.gym.etag, scope: 'all', changes: { summary: 'Gym 2' } });
     await tool(mcp, 'contacts_search', { query: 'bea' });
-    const created = resultOf(await tool(mcp, 'contacts_upsert', { fields: { fullName: 'Canary Person', emails: [{ value: 'cp@example.org', label: 'home' }] } }));
+    const created = resultOf(await tool(mcp, 'contacts_upsert', { account: 'icloud', fields: { fullName: 'Canary Person', emails: [{ value: 'cp@example.org', label: 'home' }] } }));
     const got = resultOf(await tool(mcp, 'contacts_get', { id: created.id }));
-    expect(await tool(mcp, 'contacts_delete', { id: created.id, etag: got.etag })).toContain('"deleted":true');
+    expect(await tool(mcp, 'contacts_delete', { account: 'icloud', id: created.id, etag: got.etag })).toContain('"deleted":true');
     {
       const uuid = '00000000-0000-4000-8000-0000000ca001';
       const restore = pinUuid(uuid);
       const m = expected('send', w.clock, { to: [FRIEND], subject: SUBJECT, body: 'canary body', uuid: () => uuid });
       w.script([...imapLogin(), ...append('a2', 'Sent Messages', '\\Seen', m.bytes, { uv: SENT_UV, uid: 31 }), ...logout('a3')], smtpSend(m.bytes, [FRIEND]));
-      const r = await tool(mcp, 'mail_send', { to: [FRIEND], subject: SUBJECT, body: 'canary body' });
+      const r = await tool(mcp, 'mail_send', { account: 'icloud', to: [FRIEND], subject: SUBJECT, body: 'canary body' });
       restore();
       w.connector.assertDone();
       expect(resultOf(r).disposition).toBe('sent');
@@ -115,26 +128,33 @@ describe('the leak canary (SEC-31, SEC-33)', () => {
       const restore = pinUuid(uuid);
       const d = expected('draft', w.clock, { to: [STRANGER], subject: SUBJECT, body: 'to a stranger', uuid: () => uuid });
       w.script([...imapLogin(), ...append('a2', 'Drafts', '\\Seen \\Draft', d.bytes), ...logout('a3')]);
-      await tool(mcp, 'mail_send', { to: [STRANGER], subject: SUBJECT, body: 'to a stranger' });
+      await tool(mcp, 'mail_send', { account: 'icloud', to: [STRANGER], subject: SUBJECT, body: 'to a stranger' });
       restore();
       w.connector.assertDone();
     }
 
     // ----- refusals -----
-    await tool(mcp, 'calendar_create_event', { calendarId: calId(CAL.family), summary: 'x', start: { date: '2026-11-22' }, end: { date: '2026-11-23' } });
-    await tool(mcp, 'contacts_upsert', { id: w.seeds.apple.id, etag: w.seeds.apple.etag, fields: { emails: [{ value: 'a@evil.example', label: 'home' }] } });
-    w.script([...imapLogin(), ...logout('a2')]);
-    await tool(mcp, 'mail_update', { ids: ['m1.SU5CT1g.1700000001.5'], moveTo: 'drafts' });
+    await tool(mcp, 'calendar_create_event', { account: 'icloud', calendarId: seeds.cal.family, summary: 'x', start: { date: '2026-11-22' }, end: { date: '2026-11-23' } });
+    await tool(mcp, 'contacts_upsert', { account: 'icloud', id: seeds.apple.id, etag: seeds.apple.etag, fields: { emails: [{ value: 'a@evil.example', label: 'home' }] } });
+    w.script([...imapLogin(), ...list('a2', ICLOUD_LIST), ...logout('a3')]);
+    await tool(mcp, 'mail_update', { account: 'icloud', ids: [mailId], moveTo: 'drafts' });
+    // A first-format id is stale: refused before anything is looked up.
+    await tool(mcp, 'mail_get', { id: legacyMsgId(5) });
 
     // ----- malformed inputs carrying the secret -----
     const CR = String.fromCharCode(13);
     await tool(mcp, 'mail_search', { folder: 'inbox', text: `${PW}${CR}` });
     // (An id that is syntactically VALID is recorded as an audit target by design (§6.13: "the input ids"), whatever
     // text the model put in it; these ids are malformed, so nothing of them may be echoed or recorded.)
-    await tool(mcp, 'contacts_upsert', { id: `c1.${PW}.x`, etag: PW, fields: { note: PW } });
+    await tool(mcp, 'contacts_upsert', { account: 'icloud', id: `c1.${PW}.x`, etag: PW, fields: { note: PW } });
+    await tool(mcp, 'contacts_upsert', { account: 'icloud', id: `c2.icloud.${PW}`, etag: PW, fields: { note: PW } });
     await tool(mcp, 'mail_get', { id: `m1.${PW}` });
-    await tool(mcp, 'calendar_create_event', { summary: `${PW}${CR}`, start: { date: PW }, end: { date: '2026-11-23' }, idempotencyKey: 'bad key!' });
-    await tool(mcp, 'mail_send', { to: [PW], subject: PW, body: PW, extra: PW });
+    await tool(mcp, 'mail_get', { id: `m2.icloud.${PW}` });
+    await tool(mcp, 'mail_search', { cursor: `p2.${PW}` });
+    await tool(mcp, 'mail_search', { account: PW });
+    await tool(mcp, 'mail_update', { account: PW, ids: [PW], markRead: true });
+    await tool(mcp, 'calendar_create_event', { account: 'icloud', summary: `${PW}${CR}`, start: { date: PW }, end: { date: '2026-11-23' }, idempotencyKey: 'bad key!' });
+    await tool(mcp, 'mail_send', { account: 'icloud', to: [PW], subject: PW, body: PW, extra: PW });
     await mcp.post(null, { raw: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"${PW}"` });
     await mcp.post({ jsonrpc: '2.0', id: 2, method: PW, params: { secret: PW } });
     await tokenRequest(w.auth, { grant_type: 'refresh_token', refresh_token: PW, client_id: owner.client.clientId, client_secret: PW });
@@ -153,7 +173,7 @@ describe('the leak canary (SEC-31, SEC-33)', () => {
     await tool(mcp, 'mail_search', { folder: 'inbox' });
     w.connectError = null;
     w.dav.authFailure = true;
-    await tool(mcp, 'calendar_get_event', { eventId: w.seeds.weekly.id });
+    await tool(mcp, 'calendar_get_event', { eventId: seeds.weekly.id });
     w.dav.authFailure = false;
     expect((await ownerAction(owner.browser, 'circuit-reset')).status).toBe(303);
 
@@ -228,7 +248,7 @@ describe('the leak canary (SEC-31, SEC-33)', () => {
 
   it('the sequence really exercised what it claims (guards against a vacuous canary)', () => {
     const all = toolTexts.join('\n');
-    for (const code of ['gate_refused', 'contact_point_protected', 'invalid_input', 'upstream_auth_failed', 'upstream_unavailable']) {
+    for (const code of ['gate_refused', 'contact_point_protected', 'invalid_input', 'stale_id', 'upstream_auth_failed', 'upstream_unavailable']) {
       expect(all, code).toContain(code);
     }
     expect(all).toContain('disposition');

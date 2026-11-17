@@ -34,10 +34,11 @@ import { LIMITS } from '../core/limits';
 import type { EffectivePolicy } from '../core/policy';
 import type { CardIndexEntry } from '../core/state';
 import type { DavClient } from '../protocols/dav/client';
-import { cardIndexApplyFor, cardIndexGetFor, LEGACY_ACCOUNT } from './account-state';
-import type { AnyConnectorManifest, Checked, InternalReason, RecordedSnapshot, ToolLog } from './contract';
+import { cardIndexApplyFor, cardIndexGetFor } from './account-state';
+import type { AccountId, AnyConnectorManifest, Checked, InternalReason, RecordedSnapshot, ToolLog } from './contract';
 import { createToolLog, type DavCall, type DavCallCategory, type DavContextHandle, runDavCall } from './dav-call';
 import type { CallStateWriter } from './inspect';
+import { chargeQuota } from './quotas';
 import { connectorManifest } from './registry';
 
 /** The four contacts tools, by their published names. */
@@ -46,6 +47,8 @@ export type ContactsTool = 'contacts_search' | 'contacts_get' | 'contacts_upsert
 export interface ContactsCallSpec {
   /** The tool (log lines). */
   readonly tool: ContactsTool;
+  /** D6b: the account the call acts for (the call's target binding). Absent: today's `icloud`. */
+  readonly account?: AccountId;
   /** 'read' for contacts_search and contacts_get; 'write' for contacts_upsert and contacts_delete (any other pairing is
    *  refused; a write-op connector method in a read call is refused, internal{read_session}). */
   readonly kind: 'read' | 'write';
@@ -171,20 +174,15 @@ function contactsCallContext(deps: AppDeps, sctx: ServiceContext, call: DavCall<
     quota: freeze(async (key: 'contact-writes' | 'deletes', limit: DailyCap): Promise<void> => {
       writing();
       if (key !== 'contact-writes' && key !== 'deletes') throw new BridgeError('internal');
-      // The old service's consume(key, limit), statement by statement.
-      if (limit === null) {
-        try {
-          await store.countQuota(key, 1);
-        } catch (e) {
-          log.warn('quota', { cid, reason: key, decision: 'count_failed', errName: e instanceof Error ? e.constructor.name : typeof e });
-        }
-        return;
-      }
-      const r = await store.consumeQuota(key, 1, limit, 'utc-day');
-      if (!r.allowed) {
-        log.warn('quota', { cid, reason: key, count: r.used });
-        throw new BridgeError('daily_cap_reached', { limit: r.limit });
-      }
+      // D6b: through the shared charge (src/gateway/quotas.ts chargeQuota); the call's account decides the storage key (the
+      // bare key for `icloud`, today's). Caps at one scope are today's single-key call, with `limit` (the tightest cap the
+      // caller read) as that cap; a policy with caps on two or more scopes for this action is charged over all of them in one
+      // consumeQuotas call. Surface 'contacts' keeps today's failure surfacing for one scope: whatever consumeQuota threw
+      // propagates unchanged, with no log line.
+      const policy = call.policy;
+      const scopes = policy === null ? 0 : policy.caps.filter((c) => c.action === key).length;
+      const charged = policy !== null && scopes >= 2 ? policy : { caps: limit === null ? [] : [{ scope: `account:${call.account}` as const, action: key, limit }] };
+      await chargeQuota(store, charged, call.account, key, 1, {}, { log, cid, surface: 'contacts' });
     }),
 
     snapshotOf: freeze((): RecordedSnapshot | null => {
@@ -225,12 +223,12 @@ function contactsCallContext(deps: AppDeps, sctx: ServiceContext, call: DavCall<
 
     indexGet: freeze(async (collection: string): Promise<CardIndexEntry[]> => {
       live();
-      return cardIndexGetFor(store, LEGACY_ACCOUNT, collection);
+      return cardIndexGetFor(store, call.account, collection);
     }),
 
     indexApply: freeze(async (collection: string, upserts: CardIndexEntry[], deletes: string[]): Promise<void> => {
       live();
-      await cardIndexApplyFor(store, LEGACY_ACCOUNT, collection, upserts, deletes);
+      await cardIndexApplyFor(store, call.account, collection, upserts, deletes);
     }),
 
     now: freeze((): number => {

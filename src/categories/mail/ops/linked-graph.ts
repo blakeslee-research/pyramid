@@ -21,6 +21,9 @@ import type { Checked, LocalId } from '../../../gateway/contract';
 import type { SearchArgs } from '../../../protocols/mailrest/common';
 import type { MailConnector, MailPageRequest, MailQuery } from '../dto';
 import { presentGraphAttachment, presentGraphFolders, presentGraphMessage, presentGraphPage } from '../present/graph';
+import { presentContainerList, withLinkedFacts, type MailFolderOut } from '../present/icloud';
+import { resolveMailFolderRef, type MailFolderRef } from './folders';
+import { withBinaryHint } from './read';
 
 /** The connector query of a linked search: each criterion only when given, the two filters only when asked for. */
 export function linkedSearchQuery(container: LocalId, a: SearchArgs): MailQuery {
@@ -38,9 +41,14 @@ export function linkedSearchQuery(container: LocalId, a: SearchArgs): MailQuery 
   };
 }
 
-/** mail_list_folders (today's listFolders, after the family check and openVault). */
-export async function listGraphFolders(conn: Checked<MailConnector>): Promise<MailFolder[]> {
-  return presentGraphFolders(await conn.listContainers({ counts: true }));
+/**
+ * mail_list_folders (today's listFolders, after the family check and openVault). D6b stage 2: the container DTO's facts, with
+ * the container's local id (today's folder reference, `wk:…` or `id:…`) as the legacy id of the folder, which the tool layer
+ * encodes as `f2.m365.<b64url(local)>`.
+ */
+export async function listGraphFolders(conn: Checked<MailConnector>, containers = false): Promise<MailFolder[] | MailFolderOut[]> {
+  const list = await conn.listContainers({ counts: true });
+  return containers ? presentContainerList(list, (c) => c.local) : presentGraphFolders(list);
 }
 
 /**
@@ -49,13 +57,19 @@ export async function listGraphFolders(conn: Checked<MailConnector>): Promise<Ma
  */
 export async function searchGraph(
   conn: Checked<MailConnector>, a: SearchArgs, qh: string, cursor: { readonly f: string; readonly t: string } | null,
+  /** D6b stage 2: the folder as the tool layer classified it (a role, an exact name or a container local id); absent: `a.folder` as today. */
+  folderRef?: MailFolderRef,
 ): Promise<Page<MailEnvelope>> {
-  const container = await conn.resolveContainer({ ref: a.folder, field: 'folder' });
+  const container = folderRef !== undefined
+    ? await resolveMailFolderRef(conn, folderRef, 'folder', { fresh: false })
+    : await conn.resolveContainer({ ref: a.folder, field: 'folder' });
   // Today: `cursor.f !== folder.ref`; the container's local is today's folder reference byte for byte.
   if (cursor !== null && cursor.f !== container.local) throw new BridgeError('invalid_input', { field: 'cursor' });
   const page: MailPageRequest = { limit: a.limit, position: cursor === null ? null : { f: cursor.f, t: cursor.t } };
   const found = await conn.search(linkedSearchQuery(container.local, a), page);
-  return presentGraphPage(found, container, qh, a);
+  const out = presentGraphPage(found, container, qh, a);
+  // D6b stage 2, tool layer only: received time; answered and sizeBytes null where the provider cannot tell.
+  return folderRef === undefined ? out : withLinkedFacts(out, found.items);
 }
 
 /** mail_get (today's get, after decodeM365MessageId and maxCharsArg). `gid` is the Graph message id. */
@@ -69,5 +83,5 @@ export async function getGraphMessage(conn: Checked<MailConnector>, gid: string,
 export async function getGraphAttachment(conn: Checked<MailConnector>, gid: string, idx: number, maxChars: number): Promise<AttachmentContent> {
   const fetched = await conn.fetchMessage(gid as LocalId, { mode: 'attachment' });
   if (fetched.mode !== 'attachment') throw new BridgeError('internal');
-  return presentGraphAttachment(fetched, idx, maxChars);
+  return withBinaryHint(() => presentGraphAttachment(fetched, idx, maxChars));
 }

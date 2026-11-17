@@ -38,12 +38,25 @@ export const SHIMS: ReadonlyMap<string, string> = new Map([
   ['src/linked/common.ts', 'src/protocols/mailrest/common'],
 ]);
 const SHIM_MODULES: ReadonlySet<string> = new Set([...SHIMS.keys()].map((f) => f.replace(/\.ts$/, '')));
+/**
+ * D6b stage 1 (TEMPORARY, emptied in stage 3 when the files are deleted): the facade modules whose bodies moved, statement for
+ * statement, to the category entries and tool specs. Each is now ONLY `export { … } from '<its target>';` (the names it always
+ * exported, so the ~75 tests that import these paths run unchanged against the moved code). Unlike SHIMS, src/ code still
+ * imports some of them (the service registry's constructors) until stage 3, so they are not in SHIM_MODULES.
+ */
+export const FACADE_SHIMS: ReadonlyMap<string, string> = new Map([
+  ['src/mail/service.ts', 'src/categories/mail/entry'], ['src/linked/graph.ts', 'src/categories/mail/entry'], ['src/linked/gmail.ts', 'src/categories/mail/entry'],
+  ['src/calendar/service.ts', 'src/categories/calendar/entry'], ['src/contacts/service.ts', 'src/categories/contacts/entry'],
+  ['src/mcp/tools/mail.ts', 'src/categories/mail/tools'], ['src/mcp/tools/calendar.ts', 'src/categories/calendar/tools'], // src/mcp/tools/contacts.ts is `export {};` (no helper was imported elsewhere): not a re-export
+]);
 /** The third-party packages protocol code uses (P4a: exactly what the moved files imported). */
 const PROTOCOL_PACKAGES: ReadonlySet<string> = new Set(['ical.js', 'fast-xml-parser', 'postal-mime']);
 /** Sources of the SEC-17 "mail code never reaches contacts code" rule (plus src/core/gate.ts). */
 const MAIL_DIRS = ['src/mail/', 'src/protocols/imap/', 'src/protocols/smtp/', 'src/protocols/mime/', 'src/protocols/mailrest/',
   // P4b (WC): the mail sessions and the smtp send recipe moved out of src/mail/; the rule follows them.
-  'src/gateway/sessions/', 'src/gateway/send.ts'];
+  'src/gateway/sessions/', 'src/gateway/send.ts',
+  // D6b stage 1: the mail service body (and the two linked facades') moved to the category entry; the rule follows it.
+  'src/categories/mail/entry.ts'];
 const NETWORK_MODULES = /^(node:)?(net|tls|http|https|http2|dgram|dns|child_process|undici)$/;
 const GATE_IMPORTS = new Set(['src/core/config', 'src/core/address', 'src/core/errors', 'src/core/ids']);
 /** What src/core/policy.ts may import with a value import (src/config/schema: `import type` only). */
@@ -164,7 +177,18 @@ export function shimProblems(files: ReadonlyMap<string, string>): string[] {
     if (stripSource(src).noComments.trim() !== `export * from '${relativeSpec(shim, target)}';`) out.push(`${shim}: not exactly a re-export of ${target}`);
     if (!files.has(`${target}.ts`)) out.push(`${shim}: target ${target}.ts missing`);
   }
-  for (const [file, src] of files) if (!SHIMS.has(file) && isReexportOnly(stripSource(src).noComments)) out.push(`${file}: an unregistered re-export-only module`);
+  // D6b stage 1: each facade shim is nothing but `export { … } from` its one target (any names), and its target exists.
+  for (const [shim, target] of FACADE_SHIMS) {
+    const src = files.get(shim);
+    if (src === undefined) { out.push(`${shim}: missing`); continue; }
+    const noComments = stripSource(src).noComments;
+    const from = [...noComments.matchAll(/\bfrom\s*(['"])([^'"\n]+)\1/g)].map((m) => resolveSpec(shim, m[2]!));
+    if (!isReexportOnly(noComments) || from.length === 0 || from.some((t) => t !== target)) out.push(`${shim}: not only a re-export from ${target}`);
+    if (!files.has(`${target}.ts`)) out.push(`${shim}: target ${target}.ts missing`);
+  }
+  for (const [file, src] of files) {
+    if (!SHIMS.has(file) && !FACADE_SHIMS.has(file) && isReexportOnly(stripSource(src).noComments)) out.push(`${file}: an unregistered re-export-only module`);
+  }
   return out;
 }
 
@@ -199,7 +223,7 @@ describe('the scanned file set', () => {
     const SESSION_FILES = ['src/gateway/sessions/imap.ts', 'src/gateway/sessions/smtp.ts', 'src/gateway/send.ts'];
     const CONNECTOR = 'src/connectors/imap/index.ts';
     const CALL_CONTEXT = 'src/gateway/call-context.ts';
-    for (const f of [...SESSION_FILES, 'src/mail/session.ts', 'src/mail/service.ts', 'src/protocols/imap/client.ts', CONNECTOR, CALL_CONTEXT]) expect(FILES.has(f), f).toBe(true);
+    for (const f of [...SESSION_FILES, 'src/mail/session.ts', 'src/categories/mail/entry.ts', 'src/protocols/imap/client.ts', CONNECTOR, CALL_CONTEXT]) expect(FILES.has(f), f).toBe(true);
     const builders = (re: RegExp): string[] => [...FILES].filter(([, s]) => re.test(stripSource(s).code)).map(([f]) => f).sort();
     // Every IMAP client is created by the session, for the kind the session was asked for; no one else holds one.
     expect(builders(/(?<![\w$])new\s+ImapClient\b/)).toEqual(['src/gateway/sessions/imap.ts']);
@@ -214,13 +238,13 @@ describe('the scanned file set', () => {
     expect(connector.code).toMatch(/\bs\.select\(/);
     // The mail service (a facade over the call context) has no IMAP session, client or SMTP use at all: no handle or
     // session member, no session opener, no SMTP submission, no client, and no import of a session, send or client module.
-    const service = stripSource(FILES.get('src/mail/service.ts')!);
+    const service = stripSource(FILES.get('src/categories/mail/entry.ts')!);
     expect(service.code).not.toMatch(/\.\s*client\b/);
     expect(service.code).not.toMatch(/(?<![\w$])(?:ImapClient|SmtpClient)(?![\w$])/);
     expect(service.code).not.toMatch(/(?<![\w$.])s\s*\.\s*[A-Za-z_$]/);
     expect(service.code).not.toMatch(/\.\s*(?:imap|select|examine|storeFlags|fetchSummaries|fetchBody|append)\s*[.(]/);
     expect(service.code).not.toMatch(/(?<![\w$])(?:withImapSession|withSmtpSession|imapSessionScope|createConnectorHandles|submitSmtp|sendViaSmtp)(?![\w$])/);
-    expect(importsOf(service.noComments).map((r) => resolveSpec('src/mail/service.ts', r.spec)).filter((t) => [
+    expect(importsOf(service.noComments).map((r) => resolveSpec('src/categories/mail/entry.ts', r.spec)).filter((t) => [
       'src/mail/session', 'src/gateway/sessions/imap', 'src/gateway/sessions/smtp', 'src/gateway/send', 'src/gateway/handles', 'src/gateway/session-scope',
       'src/protocols/imap/client', 'src/protocols/smtp/client',
     ].includes(t))).toEqual([]);
@@ -230,18 +254,23 @@ describe('the scanned file set', () => {
     // service did before, for exactly countQuota, consumeQuota, claimOnce and releaseOnce; nothing else calls those.
     const DIRECT_DO = /\.\s*(checkCircuit|noteAppleAuth|checkCircuitFor|noteAuthFor|consumeQuota|acquireLease|releaseLease|cacheGet|cachePut|cacheDelete)\s*\(/;
     const QUOTA_AND_CLAIMS = /\.\s*(countQuota|consumeQuota|claimOnce|releaseOnce)\s*\(/;
-    for (const f of [...SESSION_FILES, 'src/mail/session.ts', 'src/mail/service.ts', CALL_CONTEXT]) {
+    for (const f of [...SESSION_FILES, 'src/mail/session.ts', 'src/categories/mail/entry.ts', CALL_CONTEXT]) {
       const s = stripSource(FILES.get(f)!);
       const targets = importsOf(s.noComments).map((r) => resolveSpec(f, r.spec));
       expect(targets, f).not.toContain('src/core/credentials');
       if (f === CALL_CONTEXT) {
         expect(s.code.replace(new RegExp(QUOTA_AND_CLAIMS.source, 'g'), '.x('), f).not.toMatch(DIRECT_DO);
-        expect([...s.code.matchAll(/(?<![\w$.])state\s*\.\s*(\w+)\s*\(/g)].map((m) => m[1]).sort(), f).toEqual(['claimOnce', 'consumeQuota', 'countQuota', 'releaseOnce']);
+        // D6b: the daily caps moved to src/gateway/quotas.ts (chargeQuota, checked below); the claims stay here.
+        expect([...s.code.matchAll(/(?<![\w$.])state\s*\.\s*(\w+)\s*\(/g)].map((m) => m[1]).sort(), f).toEqual(['claimOnce', 'releaseOnce']);
         continue;
       }
       expect(s.code, f).not.toMatch(DIRECT_DO);
       expect(s.code, f).not.toMatch(QUOTA_AND_CLAIMS);
     }
+    // D6b: the daily caps' direct storage calls are in src/gateway/quotas.ts only (countQuota and consumeQuota, called
+    // directly on the state as the services did; consumeQuotas through stateCall).
+    const quotas = stripSource(FILES.get('src/gateway/quotas.ts')!);
+    expect([...quotas.code.matchAll(/(?<![\w$.])state\s*\.\s*(\w+)\s*\(/g)].map((m) => m[1]).sort()).toEqual(['consumeQuota', 'countQuota']);
     // The facade's only state call is the removed-mail preference read (through stateCall, as before).
     expect([...service.code.matchAll(/(?<![\w$.])stateCall\s*\(/g)]).toHaveLength(1);
     expect(service.noComments).toMatch(/stateCall\(state, 'getMailRemoveDefault'\)/);
@@ -339,13 +368,16 @@ describe('source rules hold for every file in src/', () => {
 
   it('P4b (WD): only the calendar and contacts services build a DAV client, each for the legacy account through davCircuitPort; DAV, calendar and contacts code neither imports core/credentials nor calls the pre-P4b circuit or contact-index methods', () => {
     const builders = [...FILES].filter(([, src]) => /(?<![\w$])new\s+DavClient\s*\(/.test(stripSource(src).code)).map(([f]) => f).sort();
-    expect(builders).toEqual(['src/calendar/service.ts', 'src/contacts/service.ts']);
+    expect(builders).toEqual(['src/categories/calendar/entry.ts', 'src/categories/contacts/entry.ts']); // D6b stage 1: the facade bodies moved to the category entries
     for (const f of builders) {
-      expect(stripSource(FILES.get(f)!).noComments, f)
-        .toMatch(/new DavClient\(\{[^}]*\bcircuit: davCircuitPort\(state, LEGACY_ACCOUNT, \(\) => secretFingerprint\(deps\.env, 'APPLE_APP_PASSWORD'\)\)/);
+      // D6b stage 2: the circuit is the entry's account (the call's target binding), whose default is the legacy account.
+      const src = stripSource(FILES.get(f)!).noComments;
+      expect(src, f).toMatch(/new DavClient\(\{[^}]*\bcircuit: davCircuitPort\(state, account, \(\) => secretFingerprint\(deps\.env, 'APPLE_APP_PASSWORD'\)\)/);
+      expect(src, f).toMatch(/export function create(?:Calendar|Contacts)Entry\(deps: AppDeps, sctx: ServiceContext, account: AccountId = 'icloud'\)/);
     }
     const dirs = ['src/protocols/dav/', 'src/dav/', 'src/calendar/', 'src/contacts/'];
-    const scoped = [...FILES].filter(([f]) => dirs.some((d) => f.startsWith(d)));
+    // D6b stage 1: the two entries (the moved facade bodies) are scoped like the services they were.
+    const scoped = [...FILES].filter(([f]) => dirs.some((d) => f.startsWith(d)) || f === 'src/categories/calendar/entry.ts' || f === 'src/categories/contacts/entry.ts');
     expect(scoped.length).toBeGreaterThan(10);
     for (const [f, src] of scoped) {
       const s = stripSource(src);
@@ -356,6 +388,7 @@ describe('source rules hold for every file in src/', () => {
 
   it('every pinned P4a shim is exactly `export * from` its module, and no other file is re-export-only', () => {
     expect(SHIMS.size).toBe(21);
+    expect(FACADE_SHIMS.size).toBe(7); // D6b stage 1 (temporary): the five facades and the two tool modules that still re-export helpers
     expect(shimProblems(FILES)).toEqual([]);
   });
 
@@ -1153,7 +1186,7 @@ export const MAIL_REMOVE_SET_ALLOWED_FILES: readonly string[] = ['src/auth/owner
  * THE one place to allow the getter: the owner page (`src/auth/owner.ts`, which displays the setting) and the mail service
  * (`src/mail/service.ts`, whose `remove` action reads it, and only when `remove` is given).
  */
-export const MAIL_REMOVE_GET_ALLOWED_FILES: readonly string[] = ['src/auth/owner.ts', 'src/mail/service.ts'];
+export const MAIL_REMOVE_GET_ALLOWED_FILES: readonly string[] = ['src/auth/owner.ts', 'src/categories/mail/entry.ts']; // D6b stage 1: the mail service body moved from src/mail/service.ts
 
 /**
  * Any reference to the removed-mail preference's storage methods outside their allowed files and the two definition
@@ -1179,7 +1212,7 @@ describe('the removed-mail preference methods are used only where allowed (D4c-0
 
   it('the allow-lists are exactly the D4c-0c callers', () => {
     expect([...MAIL_REMOVE_SET_ALLOWED_FILES]).toEqual(['src/auth/owner.ts']);
-    expect([...MAIL_REMOVE_GET_ALLOWED_FILES]).toEqual(['src/auth/owner.ts', 'src/mail/service.ts']);
+    expect([...MAIL_REMOVE_GET_ALLOWED_FILES]).toEqual(['src/auth/owner.ts', 'src/categories/mail/entry.ts']);
   });
 
   it('is not vacuous: both definition files define both methods, every allowed file exists and uses its method, and the setter stays on the owner page', () => {
@@ -1197,7 +1230,7 @@ describe('the removed-mail preference methods are used only where allowed (D4c-0
     }
     for (const f of MAIL_REMOVE_SET_ALLOWED_FILES) expect(f, `${MAIL_REMOVE_SET_METHOD} allowed outside src/auth/`).toMatch(/^src\/auth\//);
     // The rule really runs over the files that will call these methods in D4c-0c.
-    for (const f of ['src/auth/owner.ts', 'src/mail/service.ts']) expect(FILES.has(f), f).toBe(true);
+    for (const f of ['src/auth/owner.ts', 'src/categories/mail/entry.ts']) expect(FILES.has(f), f).toBe(true);
   });
 });
 
@@ -1264,8 +1297,10 @@ describe('the removed-mail preference rule itself (precision)', () => {
     expect(scanMailRemoveMethods('src/auth/owner.ts', `const a = 1;\n${get}\n${set}`, [], []).map((v) => v.line)).toEqual([2, 3]);
     // The real allow-lists, applied to the real call sites' spelling: the setter only in the owner page, the getter in the owner page and the mail service.
     expect(scanMailRemoveMethods('src/auth/owner.ts', `${get}\n${set}`)).toEqual([]);
-    expect(scanMailRemoveMethods('src/mail/service.ts', get)).toEqual([]);
-    expect(scanMailRemoveMethods('src/mail/service.ts', set).length).toBe(1);
+    // D6b stage 1: the mail service body (the getter's caller) moved to src/categories/mail/entry.ts; its old path is a shim, no longer allowed.
+    expect(scanMailRemoveMethods('src/categories/mail/entry.ts', get)).toEqual([]);
+    expect(scanMailRemoveMethods('src/categories/mail/entry.ts', set).length).toBe(1);
+    expect(scanMailRemoveMethods('src/mail/service.ts', get).length).toBe(1);
     for (const f of ['src/mcp/tools/mail.ts', 'src/auth/pages.ts', 'src/gateway/accounts.ts', 'src/app.ts']) {
       expect(scanMailRemoveMethods(f, get).length, f).toBe(1);
       expect(scanMailRemoveMethods(f, set).length, f).toBe(1);
@@ -1282,8 +1317,9 @@ describe('the removed-mail preference rule itself (precision)', () => {
 const CURSOR_PUT_METHOD = 'cursorPut';
 /** Reads a cursor row back by handle (src/state/bridge-state.ts; BridgeStateApi.cursorTake). */
 const CURSOR_TAKE_METHOD = 'cursorTake';
-/** THE one place to allow callers. D6a ships the methods with no caller, so this list is empty. */
-export const CURSOR_METHOD_ALLOWED_FILES: readonly string[] = [];
+/** THE one place to allow callers. D6a shipped the methods with no caller; D6b's p2 cursors (src/gateway/cursors.ts) are
+ *  the first and only caller. */
+export const CURSOR_METHOD_ALLOWED_FILES: readonly string[] = ['src/gateway/cursors.ts'];
 
 /** What each exempt file holds, as for the other two rules: ONE occurrence per name, the definition or the declaration. */
 export const CURSOR_METHOD_DEFINITION_COUNTS: DefinitionCounts = {
@@ -1298,13 +1334,17 @@ export const CURSOR_METHOD_DEFINITION_COUNTS: DefinitionCounts = {
  */
 export function scanCursorMethods(file: string, src: string, allowed: readonly string[] = CURSOR_METHOD_ALLOWED_FILES): Violation[] {
   if (STATE_METHOD_FILES.has(file) || allowed.includes(file)) return [];
-  return namesInEitherDecoding(file, stripSource(src).noComments, [CURSOR_PUT_METHOD, CURSOR_TAKE_METHOD], 'cursor storage method outside its allowed files (no caller until D6b)');
+  return namesInEitherDecoding(file, stripSource(src).noComments, [CURSOR_PUT_METHOD, CURSOR_TAKE_METHOD], 'cursor storage method outside its allowed files (only src/gateway/cursors.ts, D6b)');
 }
 
-describe('the cursor storage methods have no caller (D6a)', () => {
+describe('the cursor storage methods are called only by src/gateway/cursors.ts (D6a shipped them; D6b is the caller)', () => {
   it('holds for every file in src/', () => {
     expect(runRule(FILES, scanCursorMethods)).toEqual([]);
-    expect([...CURSOR_METHOD_ALLOWED_FILES]).toEqual([]);
+    expect([...CURSOR_METHOD_ALLOWED_FILES]).toEqual(['src/gateway/cursors.ts']);
+    // The allowed file really is the caller (through stateCall, both methods).
+    const code = stripSource(FILES.get('src/gateway/cursors.ts')!).noComments;
+    expect(code).toMatch(/stateCall\(state, 'cursorPut'/);
+    expect(code).toMatch(/stateCall\(state, 'cursorTake'/);
   });
 
   it('the pins cover exactly the two exempt files and the two names, and each name appears exactly once in each (the definition, the declaration)', () => {
@@ -1352,6 +1392,59 @@ describe('the cursor storage methods have no caller (D6a)', () => {
     const files = new Map(FILES);
     files.set('src/core/state.ts', FILES.get('src/core/state.ts')!.replace(/(?<![\w$])cursorTake(?![\w$])/g, 'renamed'));
     expect(definitionCountProblems(files, CURSOR_METHOD_DEFINITION_COUNTS)).toEqual(['src/core/state.ts: cursorTake appears 0 times in its code, pinned 1']);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// The grant-view storage methods (deploy D6b): shipped with NO caller, as the cursor methods were in D6a. The Durable
+// Object class defines them and the state API interface declares them; nothing else in src/ may name them until D7a adds
+// the first caller and moves it into the allow-list here.
+
+const GRANT_VIEW_PUT_METHOD = 'grantViewPut';
+const GRANT_VIEW_GET_METHOD = 'grantViewGet';
+/** THE one place to allow callers. D6b ships the methods with no caller, so this list is empty. */
+export const GRANT_VIEW_METHOD_ALLOWED_FILES: readonly string[] = [];
+
+/** ONE occurrence per name in each exempt file: the definition, the declaration. */
+export const GRANT_VIEW_METHOD_DEFINITION_COUNTS: DefinitionCounts = {
+  'src/state/bridge-state.ts': { grantViewGet: 1, grantViewPut: 1 },
+  'src/core/state.ts': { grantViewGet: 1, grantViewPut: 1 },
+};
+
+/** Any reference to a grant-view method outside the two definition files and the allowed files (as scanCursorMethods). */
+export function scanGrantViewMethods(file: string, src: string, allowed: readonly string[] = GRANT_VIEW_METHOD_ALLOWED_FILES): Violation[] {
+  if (STATE_METHOD_FILES.has(file) || allowed.includes(file)) return [];
+  return namesInEitherDecoding(file, stripSource(src).noComments, [GRANT_VIEW_GET_METHOD, GRANT_VIEW_PUT_METHOD], 'grant-view storage method outside its allowed files (no caller until D7a)');
+}
+
+describe('the grant-view storage methods have no caller (D6b)', () => {
+  it('holds for every file in src/', () => {
+    expect(runRule(FILES, scanGrantViewMethods)).toEqual([]);
+    expect([...GRANT_VIEW_METHOD_ALLOWED_FILES]).toEqual([]);
+  });
+
+  it('the pins cover exactly the two exempt files and the two names, and each name appears exactly once in each', () => {
+    expect(Object.keys(GRANT_VIEW_METHOD_DEFINITION_COUNTS).sort()).toEqual([...STATE_METHOD_FILES].sort());
+    for (const f of STATE_METHOD_FILES) expect(Object.keys(GRANT_VIEW_METHOD_DEFINITION_COUNTS[f]!).sort(), f).toEqual([GRANT_VIEW_GET_METHOD, GRANT_VIEW_PUT_METHOD].sort());
+    expect(definitionCountProblems(FILES, GRANT_VIEW_METHOD_DEFINITION_COUNTS)).toEqual([]);
+    for (const f of STATE_METHOD_FILES) {
+      const code = stripSource(FILES.get(f)!).code;
+      for (const n of [GRANT_VIEW_GET_METHOD, GRANT_VIEW_PUT_METHOD]) expect(code, `${f} ${n}`).toMatch(new RegExp(`(?<![\\w$])${n}\\(`));
+    }
+  });
+
+  it('flags every spelling of a use outside the exempt files, and nothing that only looks alike; a forwarder in an exempt file breaks its pin', () => {
+    for (const src of ["await state.grantViewGet(g, null);", "await stateCall(stub, 'grantViewPut', g, h, v);", "await state['grant\\x56iewGet'](g, h);",
+      'const { grantViewPut } = state;']) {
+      for (const file of ['src/gateway/tools.ts', 'src/auth/front.ts', 'src/mcp/tools/accounts.ts']) expect(scanGrantViewMethods(file, src).length, `${file}: ${src}`).toBeGreaterThan(0);
+    }
+    expect(scanGrantViewMethods('src/gateway/tools.ts', '// grantViewGet\nconst grantViews = 1; const x = grantViewGetter;')).toEqual([]);
+    expect(scanGrantViewMethods('src/auth/front.ts', 'await state.grantViewGet(g, null);', ['src/auth/front.ts'])).toEqual([]);
+    const withAppended = (file: string, extra: string): Map<string, string> => new Map([...FILES].map(([f, s]) => [f, f === file ? `${s}\n${extra}\n` : s] as const));
+    for (const f of STATE_METHOD_FILES) {
+      expect(definitionCountProblems(withAppended(f, 'export const fwd = (s: BridgeStateApi) => s.grantViewPut;'), GRANT_VIEW_METHOD_DEFINITION_COUNTS))
+        .toEqual([`${f}: grantViewPut appears 2 times in its code, pinned 1`]);
+    }
   });
 });
 
@@ -1564,7 +1657,9 @@ describe('the server-message rule itself (precision)', () => {
     it('the scoping assumption holds in the real tree: only files under src/mcp/ name the MCP library', () => {
       const naming = [...FILES].filter(([, src]) => MCP_LIBRARY_REF_RE.test(decodeEscapes(stripSource(src).noComments))).map(([f]) => f);
       expect(naming.length).toBeGreaterThan(0);
-      expect(naming.filter((f) => !f.startsWith('src/mcp/'))).toEqual([]);
+      // D6b stage 1: src/gateway/tools.ts names the library for ONE type, `McpServer` (the parameter of registerCategoryTools);
+      // it is a file the member bans of this rule apply to (a file naming the library), and it holds under them.
+      expect(naming.filter((f) => !f.startsWith('src/mcp/'))).toEqual(['src/gateway/tools.ts']);
     });
   });
 
@@ -1750,12 +1845,14 @@ describe('test seams stay inert in a deployed Worker (test-seam rule)', () => {
     const found: string[] = [];
     for (const [file, src] of FILES) for (const h of testHooksOf(stripSource(src).code)) found.push(`${file} ${h.name}`);
     expect(found.sort()).toEqual([
-      'src/app.ts __setFrontFactoryForTest', 'src/app.ts __setServicesFactoryForTest',
-      'src/calendar/service.ts __setIcsMutatorForTest',
+      'src/app.ts __setCallDepsForTest', // D6b stage 1: the tool layer's deps seam (the e2e helpers' seam), forwarded to src/gateway/tools.ts
+      'src/app.ts __setFrontFactoryForTest', 'src/app.ts __setServicesFactoryForTest', // D6b stage 1: kept for the fakes of the existing tool tests (gone in stage 3)
+      'src/categories/calendar/entry.ts __setIcsMutatorForTest', // D6b stage 1: moved with the facade body (src/calendar/service.ts re-exports it)
       'src/config/load.ts __setGatewayConfigForTest',
       'src/gateway/calendar-call.ts __setCalendarConnectorsForTest', // D4c-calendar: the calendar call entry's manifest overlay
       'src/gateway/call-context.ts __setMailConnectorsForTest',
       'src/gateway/contacts-call.ts __setContactsConnectorsForTest', // D4c-contacts: the contacts call entry's manifest overlay
+      'src/gateway/tools.ts __setCallDepsForTest', 'src/gateway/tools.ts __setServicesSeamForTest', // D6b stage 1: the tool layer's seams (the second only for the fakes, gone in stage 3)
       'src/protocols/ical/rrule-safety.ts __clearRuleCacheForTest',
       'src/services/registry.ts __setServicesOverride',
     ]);
@@ -1841,14 +1938,14 @@ import { moduleRefsOf, resolveModuleFile } from './scan-lib';
 // default import of the server module there is no object to index. RESIDUAL: a tool file that is itself allowed may pass
 // the function on only under the shapes above, nothing else.
 //
-// THE PIN: today's call sites are the four tool files. The design's `gateway/tools.ts` does not exist yet; the phase that
-// creates it (P6) adds its path to REGISTER_CALL_FILES (and SERVER_MODULE_IMPORTERS) in the same commit.
+// THE PIN: D6b stage 1 — the category tools (mail, calendar, contacts) are registered by src/gateway/tools.ts (registerCategoryTools),
+// the account tool by src/mcp/tools/account.ts: the two call files. src/mcp/tools/{mail,calendar,contacts}.ts register nothing any more.
 
 /** The one file that defines `registerBridgeTool` and calls the library's `server.registerTool`. */
 export const REGISTER_DEFINITION_FILE = 'src/mcp/server.ts';
 /** The files that call `registerBridgeTool` today (one per tool category). Why each: it registers that category's tools. */
 export const REGISTER_CALL_FILES: readonly string[] = [
-  'src/mcp/tools/account.ts', 'src/mcp/tools/calendar.ts', 'src/mcp/tools/contacts.ts', 'src/mcp/tools/mail.ts',
+  'src/gateway/tools.ts', 'src/mcp/tools/account.ts',
 ];
 /** Files that may import src/mcp/server with a value import: the call files, plus the handler that builds the server (`buildServer`). */
 export const SERVER_MODULE_IMPORTERS: readonly string[] = [...REGISTER_CALL_FILES, 'src/mcp/handler.ts'];
@@ -1918,7 +2015,7 @@ describe('tool registration happens only in the pinned places (R-REG)', () => {
   });
 
   it('is not vacuous: the pinned files exist and each call file really calls registerBridgeTool, the definition file defines it, and nothing else does', () => {
-    expect(REGISTER_CALL_FILES).toEqual(['src/mcp/tools/account.ts', 'src/mcp/tools/calendar.ts', 'src/mcp/tools/contacts.ts', 'src/mcp/tools/mail.ts']);
+    expect(REGISTER_CALL_FILES).toEqual(['src/gateway/tools.ts', 'src/mcp/tools/account.ts']);
     for (const f of [...REGISTER_CALL_FILES, REGISTER_DEFINITION_FILE, 'src/mcp/handler.ts']) expect(FILES.has(f), f).toBe(true);
     for (const f of REGISTER_CALL_FILES) {
       const code = stripSource(FILES.get(f)!).code;
@@ -1937,7 +2034,7 @@ describe('tool registration happens only in the pinned places (R-REG)', () => {
 
 describe('the tool-registration rule itself (precision)', () => {
   const hits = (src: string, file: string): string[] => scanToolRegistration(file, src).map((x) => x.rule);
-  const TOOL = 'src/mcp/tools/mail.ts';
+  const TOOL = 'src/mcp/tools/account.ts';
   const IMPORT = "import { familyAvailable, READ_ONLY, registerBridgeTool, requireService, type ToolDeps } from '../server';\n";
   let flagged = 0;
   let clean = 0;
@@ -1959,7 +2056,7 @@ describe('the tool-registration rule itself (precision)', () => {
       "srv['\\u0072egisterBridgeTool'](server, t, spec);", "srv['register\\x42ridgeTool'](server, t, spec);",
     ];
     for (const file of ['src/connectors/icloud-mail/index.ts', 'src/connectors/imap/manifest.ts', 'src/categories/mail/tools.ts', 'src/categories/mail/module.ts', 'src/services/registry.ts',
-      'src/gateway/kit.ts', 'src/gateway/tools.ts', 'src/mcp/render.ts', 'src/mcp/tools/index.ts', 'src/mcp/tools/new-category.ts', 'src/app.ts']) {
+      'src/gateway/kit.ts', 'src/mcp/tools/mail.ts', 'src/mcp/render.ts', 'src/mcp/tools/index.ts', 'src/mcp/tools/new-category.ts', 'src/app.ts']) {
       mustFlag(SPELLINGS.map((s) => [s, file] as const), 'registerBridgeTool');
     }
   });
@@ -1993,7 +2090,7 @@ describe('the tool-registration rule itself (precision)', () => {
   });
 
   it('flags a value import of the server module from any file outside the pinned importers, and a direct library registration anywhere but server.ts', () => {
-    for (const file of ['src/gateway/kit.ts', 'src/gateway/tools.ts', 'src/connectors/imap/index.ts', 'src/categories/mail/tools.ts', 'src/services/registry.ts', 'src/mcp/render.ts', 'src/app.ts']) {
+    for (const file of ['src/gateway/kit.ts', 'src/mcp/tools/mail.ts', 'src/connectors/imap/index.ts', 'src/categories/mail/tools.ts', 'src/services/registry.ts', 'src/mcp/render.ts', 'src/app.ts']) {
       const to = relativeSpec(file, SERVER_MODULE);
       mustFlag([[`import { buildServer } from '${to}';`, file], [`import { READ_ONLY } from '${to}.ts';`, file], [`const m = await import('${to}');`, file]],
         'value import of src/mcp/server outside the pinned importers');
@@ -2391,15 +2488,17 @@ describe('reach: the handles, the inspectors and the category kit have only thei
     // linked work-mail facades), never by connector, category or protocol code; the walk (breadth first, in import
     // order) happens to reach it first through the Gmail facade. Which facade comes first does not matter: all three are
     // trusted service code, and what matters is that nothing else imports it.
-    expect(live.get('src/gateway/call-context.ts')).toBe('src/linked/gmail.ts');
+    // D6b stage 1: the three facades' bodies are ONE module now (src/categories/mail/entry.ts), which is the only file that imports it
+    // besides the shared DAV wiring; the facades are re-export shims.
+    expect(live.get('src/gateway/call-context.ts')).toBe('src/categories/mail/entry.ts');
     expect([...FILES].filter(([f, s]) => valueTargets(FILES, f, s).some((r) => !r.typeOnly && r.target === 'src/gateway/call-context.ts')).map(([f]) => f).sort())
-      .toEqual(['src/gateway/dav-call.ts', 'src/linked/gmail.ts', 'src/linked/graph.ts', 'src/mail/service.ts']); // D4c-calendar: + the calendar call entry (its recorder and checked connector); D4c-contacts: the shared DAV wiring took that over
+      .toEqual(['src/categories/mail/entry.ts', 'src/gateway/dav-call.ts']); // D4c-calendar: + the calendar call entry (its recorder and checked connector); D4c-contacts: the shared DAV wiring took that over
     // D4c-calendar: the calendar call entry is value-imported by the calendar facade alone; D4c-contacts: the contacts call
     // entry by the contacts facade alone, and the shared wiring (dav-call) by the two call entries alone.
     expect([...FILES].filter(([f, s]) => valueTargets(FILES, f, s).some((r) => !r.typeOnly && r.target === 'src/gateway/calendar-call.ts')).map(([f]) => f).sort())
-      .toEqual(['src/calendar/service.ts']);
+      .toEqual(['src/categories/calendar/entry.ts']); // D6b stage 1: the moved facade body (src/calendar/service.ts is a shim)
     expect([...FILES].filter(([f, s]) => valueTargets(FILES, f, s).some((r) => !r.typeOnly && r.target === 'src/gateway/contacts-call.ts')).map(([f]) => f).sort())
-      .toEqual(['src/contacts/service.ts']);
+      .toEqual(['src/categories/contacts/entry.ts']); // D6b stage 1: the moved facade body (src/contacts/service.ts is a shim)
     expect([...FILES].filter(([f, s]) => valueTargets(FILES, f, s).some((r) => !r.typeOnly && r.target === 'src/gateway/dav-call.ts')).map(([f]) => f).sort())
       .toEqual(['src/gateway/calendar-call.ts', 'src/gateway/contacts-call.ts']);
     // D4c-contacts: the shared DAV wiring (dav-call) is a pinned importer of both (REACH_PINS), but the breadth-first walk reaches
@@ -2407,8 +2506,10 @@ describe('reach: the handles, the inspectors and the category kit have only thei
     expect(live.get('src/gateway/handles.ts')).toBe('src/gateway/call-context.ts');
     expect(live.get('src/gateway/inspect.ts')).toBe('src/gateway/dav-call.ts');
     expect(live.get('src/gateway/dav-call.ts')).toBe('src/gateway/calendar-call.ts'); // reached through the call entries only (the calendar's first)
-    expect(live.get('src/gateway/calendar-call.ts')).toBe('src/calendar/service.ts'); // D4c-calendar: reached through the facade only
-    expect(live.get('src/gateway/contacts-call.ts')).toBe('src/contacts/service.ts'); // D4c-contacts: reached through the facade only
+    expect(live.get('src/gateway/calendar-call.ts')).toBe('src/categories/calendar/entry.ts'); // D4c-calendar: reached through the facade only (D6b stage 1: its moved body)
+    expect(live.get('src/gateway/contacts-call.ts')).toBe('src/categories/contacts/entry.ts'); // D4c-contacts: reached through the facade only (D6b stage 1: its moved body)
+    // D6b stage 1: the walk reached src/gateway/tools.ts (and through it the mail entry) before src/mcp/audit.ts, which stays a pinned importer.
+    // D6b stage 2: src/gateway/tools.ts value-imports src/mcp/audit.ts (auditRecord, the wrapper's step 10), so the audit builder is first again.
     expect(live.get('src/gateway/category-kit.ts')).toBe('src/mcp/audit.ts');
     expect(live.has('src/categories/mail/conformance.ts')).toBe(false);
     expect(live.has('src/categories/calendar/conformance.ts')).toBe(false); // D4c-calendar: the calendar cases stay test material, as mail's
@@ -2422,16 +2523,16 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       'src/app.ts', 'src/auth/authorize.ts', 'src/auth/browser-js.ts', 'src/auth/edge.ts', 'src/auth/front.ts', 'src/auth/ip.ts',
       'src/auth/link-account.ts', 'src/auth/maintenance.ts', 'src/auth/owner.ts', 'src/auth/pages.ts', 'src/auth/passkey.ts', 'src/auth/provider.ts',
       'src/auth/session.ts', 'src/auth/setup.ts', 'src/auth/token-guard.ts', 'src/calendar/service.ts',
-      'src/categories/calendar/dto.ts', 'src/categories/calendar/hooks.ts', 'src/categories/calendar/inspect.ts', 'src/categories/calendar/module.ts',
+      'src/categories/calendar/dto.ts', 'src/categories/calendar/entry.ts', 'src/categories/calendar/hooks.ts', 'src/categories/calendar/inspect.ts', 'src/categories/calendar/module.ts',
       'src/categories/calendar/ops/get.ts', 'src/categories/calendar/ops/list.ts', 'src/categories/calendar/ops/write.ts',
-      'src/categories/calendar/present/icloud.ts',
-      'src/categories/contacts/dto.ts', 'src/categories/contacts/hooks.ts', 'src/categories/contacts/index.ts', 'src/categories/contacts/inspect.ts',
-      'src/categories/contacts/module.ts', 'src/categories/contacts/ops/get.ts', 'src/categories/contacts/ops/search.ts', 'src/categories/contacts/ops/write.ts',
-      'src/categories/mail/dto.ts', 'src/categories/mail/hooks.ts', 'src/categories/mail/module.ts', 'src/categories/mail/ops/compose.ts',
+      'src/categories/calendar/present/icloud.ts', 'src/categories/calendar/tools.ts',
+      'src/categories/contacts/dto.ts', 'src/categories/contacts/entry.ts', 'src/categories/contacts/hooks.ts', 'src/categories/contacts/index.ts', 'src/categories/contacts/inspect.ts',
+      'src/categories/contacts/module.ts', 'src/categories/contacts/ops/get.ts', 'src/categories/contacts/ops/search.ts', 'src/categories/contacts/ops/write.ts', 'src/categories/contacts/tools.ts',
+      'src/categories/mail/dto.ts', 'src/categories/mail/entry.ts', 'src/categories/mail/hooks.ts', 'src/categories/mail/module.ts', 'src/categories/mail/ops/compose.ts',
       'src/categories/mail/ops/folders.ts', 'src/categories/mail/ops/linked-gmail.ts', 'src/categories/mail/ops/linked-graph.ts',
       'src/categories/mail/ops/read.ts', 'src/categories/mail/ops/remove.ts', 'src/categories/mail/ops/search.ts',
       'src/categories/mail/ops/update.ts', 'src/categories/mail/present/gmail.ts', 'src/categories/mail/present/graph.ts',
-      'src/categories/mail/present/icloud.ts', 'src/config/binding-policy.ts', 'src/config/connectors.ts',
+      'src/categories/mail/present/icloud.ts', 'src/categories/mail/tools.ts', 'src/config/binding-policy.ts', 'src/config/connectors.ts',
       'src/config/load.ts', 'src/config/pyramid.config.ts', 'src/config/schema.ts', 'src/connectors/caldav/index.ts', 'src/connectors/caldav/manifest.ts',
       'src/connectors/carddav/index.ts', 'src/connectors/carddav/manifest.ts', 'src/connectors/gmail-mail/index.ts', 'src/connectors/gmail-mail/manifest.ts',
       'src/connectors/graph-mail/index.ts', 'src/connectors/graph-mail/manifest.ts', 'src/connectors/icloud-calendar/index.ts', 'src/connectors/icloud-calendar/manifest.ts', 'src/connectors/icloud-contacts/index.ts', 'src/connectors/icloud-contacts/manifest.ts', 'src/connectors/icloud-mail/index.ts',
@@ -2441,13 +2542,16 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       'src/core/idempotency.ts', 'src/core/ids.ts', 'src/core/intrinsics.ts', 'src/core/limits.ts', 'src/core/link-render.ts', 'src/core/list-unsubscribe.ts',
       'src/core/log.ts', 'src/core/policy.ts',
       'src/core/retry.ts', 'src/core/secrets.ts', 'src/core/state.ts', 'src/core/transport.ts', 'src/gateway/account-state.ts',
-      'src/gateway/accounts.ts', 'src/gateway/calendar-call.ts', 'src/gateway/call-context.ts', 'src/gateway/category-kit.ts', 'src/gateway/checked-egress.ts', 'src/gateway/contacts-call.ts', 'src/gateway/dav-call.ts',
-      'src/gateway/dto-common.ts', 'src/gateway/handles.ts', 'src/gateway/hosts.ts', 'src/gateway/ids.ts', 'src/gateway/inspect.ts',
-      'src/gateway/kit.ts', 'src/gateway/oauth/access.ts', 'src/gateway/oauth/providers.ts', 'src/gateway/oauth/seal.ts', 'src/gateway/registry.ts',
-      'src/gateway/routes.ts', 'src/gateway/send.ts', 'src/gateway/session-scope.ts', 'src/gateway/sessions/imap.ts', 'src/gateway/sessions/smtp.ts',
+      // D6b stage 2: +5 (src/gateway/{cursors,fanout,quotas,resolve}.ts, the tool core's cursor, fan-out, quota and selector
+      // modules, and src/mcp/tools/accounts.ts, the accounts_list tool).
+      'src/gateway/accounts.ts', 'src/gateway/calendar-call.ts', 'src/gateway/call-context.ts', 'src/gateway/category-kit.ts', 'src/gateway/checked-egress.ts', 'src/gateway/contacts-call.ts',
+      'src/gateway/cursors.ts', 'src/gateway/dav-call.ts',
+      'src/gateway/dto-common.ts', 'src/gateway/fanout.ts', 'src/gateway/handles.ts', 'src/gateway/hosts.ts', 'src/gateway/ids.ts', 'src/gateway/inspect.ts',
+      'src/gateway/kit.ts', 'src/gateway/oauth/access.ts', 'src/gateway/oauth/providers.ts', 'src/gateway/oauth/seal.ts', 'src/gateway/quotas.ts', 'src/gateway/registry.ts',
+      'src/gateway/resolve.ts', 'src/gateway/routes.ts', 'src/gateway/send.ts', 'src/gateway/session-scope.ts', 'src/gateway/sessions/imap.ts', 'src/gateway/sessions/smtp.ts', 'src/gateway/tools.ts',
       'src/index.ts', 'src/linked/gmail.ts', 'src/linked/graph.ts', 'src/mail/service.ts', 'src/mcp/audit.ts', 'src/mcp/compat.ts',
-      'src/mcp/handler.ts', 'src/mcp/render.ts', 'src/mcp/schemas.ts', 'src/mcp/server.ts', 'src/mcp/tools/account.ts', 'src/mcp/tools/calendar.ts',
-      'src/mcp/tools/contacts.ts', 'src/mcp/tools/mail.ts', 'src/protocols/dav/caldav.ts', 'src/protocols/dav/carddav.ts', 'src/protocols/dav/client.ts',
+      'src/mcp/handler.ts', 'src/mcp/render.ts', 'src/mcp/schemas.ts', 'src/mcp/server.ts', 'src/mcp/tools/account.ts', 'src/mcp/tools/accounts.ts',
+      'src/protocols/dav/caldav.ts', 'src/protocols/dav/carddav.ts', 'src/protocols/dav/client.ts',
       'src/protocols/dav/connector-io.ts',
       'src/protocols/dav/href.ts', 'src/protocols/dav/multistatus.ts', 'src/protocols/dav/xml.ts', 'src/protocols/ical/ical-map.ts',
       'src/protocols/ical/recurrence.ts', 'src/protocols/ical/rrule-safety.ts', 'src/protocols/ical/vtimezone.ts', 'src/protocols/imap/client.ts',
@@ -2457,7 +2561,7 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       'src/protocols/mime/parse.ts', 'src/protocols/smtp/client.ts', 'src/protocols/vcard/vcard-map.ts', 'src/protocols/vcard/vcard.ts',
       'src/services/registry.ts', 'src/state/bridge-state.ts', 'src/state/state-keys.ts',
     ]);
-    expect(live.size).toBe(157); // D4c-contacts: 147 + 13 - 3 (see the list)
+    expect(live.size).toBe(166); // D6b stage 2: + 5 (gateway/{cursors,fanout,quotas,resolve}.ts, mcp/tools/accounts.ts). D6b stage 1: 157 + 7 (gateway/tools and the entry and tools of the three categories) - 3 (src/mcp/tools/{mail,calendar,contacts}.ts: no longer imported by live code); the facade shims and the service registry are still in the bundle until stage 3
   });
 
   it('flags a value import of a pinned module from any other file, in every form, and accepts type-only imports and listed importers', () => {

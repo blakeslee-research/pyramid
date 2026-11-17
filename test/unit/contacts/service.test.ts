@@ -173,7 +173,8 @@ describe('upsert: create', () => {
     expect(r.etag).toBe(stored.etag);
     const doc = VCardDoc.parse(stored.body);
     expect(doc.first('UID')!.value).toBe(m![1]);
-    expect(doc.first('X-ICLOUD-MCP-BRIDGE')!.value).toBe('1');
+    expect(doc.first('X-PYRAMID-CREATED')!.value).toBe('1');   // D6b D-FIX-MARKER (was X-ICLOUD-MCP-BRIDGE)
+    expect(doc.first('X-ICLOUD-MCP-BRIDGE')).toBeNull();
     expect(w.dav.requestsFor('PUT', path)[0]!.headers.get('if-none-match')).toBe('*');
     expect(w.t.state.quotaUsed('contact-writes', 'utc-day')).toBe(1);
     // The index is updated right away, and get reports a bridge-created card.
@@ -389,8 +390,13 @@ describe('quotas, flags and leakage', () => {
     await w.svc.upsert({ fields: { fullName: 'One' } });
     const before = w.dav.requests.length;
     await rejectsWith(w.svc.upsert({ fields: { fullName: 'Two' } }), 'daily_cap_reached', { limit: 1 });
-    await rejectsWith(w.svc.delete({ id: idOf(`${BOOK}P1.vcf`), etag: w.etags.P1! }), 'daily_cap_reached');
+    // A create has no tag: its quota is still charged before any request.
     expect(w.dav.requests.length).toBe(before);
+    // D6b D-FIX-QUOTA: a delete is charged AFTER the tag comparison, so it reads the card first (GET) and is then refused;
+    // before D6b it was refused before any request. Nothing is deleted and nothing is backed up.
+    await rejectsWith(w.svc.delete({ id: idOf(`${BOOK}P1.vcf`), etag: w.etags.P1! }), 'daily_cap_reached');
+    expect(w.dav.requestsFor('DELETE')).toHaveLength(0);
+    expect(w.t.state.backups).toHaveLength(0);
     expect(w.t.records().some((r) => r.event === 'quota')).toBe(true);
   });
 

@@ -337,6 +337,41 @@ function gmailFake(): FakeLinked {
     });
 }
 
+// D6b: the section-D calls are written in today's form and lifted to the new contract before they are sent (second-format
+// ids per plan §1, written here independently of the product encoder; `account: 'icloud'` on writes; a read tool's
+// `account` becomes `accounts: [..]`). Nothing else changes.
+function b64u(s: string): string {
+  let bin = '';
+  for (const x of new TextEncoder().encode(s)) bin += String.fromCharCode(x);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function v2(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(v2);
+  if (typeof v !== 'string') return v;
+  let m: RegExpExecArray | null;
+  if ((m = /^m1\.(.*)$/s.exec(v)) !== null) return `m2.icloud.${b64u(m[1]!)}`;
+  if ((m = /^mo1\.(.*)$/s.exec(v)) !== null) return `m2.m365.${m[1]!}`;
+  if ((m = /^mg1\.(.*)$/s.exec(v)) !== null) return `m2.gmail.${b64u(m[1]!)}`;
+  if ((m = /^([kec])1\.(.*)$/s.exec(v)) !== null) return `${m[1]!}2.icloud.${m[2]!}`;
+  return v;
+}
+const LIFT_WRITES = new Set(['calendar_create_event', 'calendar_update_event', 'calendar_delete_event', 'calendar_respond', 'contacts_upsert', 'contacts_delete']);
+function lifted(w: World): World {
+  return new Proxy(w, {
+    get(t, p) {
+      if (p !== 'call') return Reflect.get(t, p);
+      return (tool: string, args: Record<string, unknown> = {}) => {
+        const out: Record<string, unknown> = LIFT_WRITES.has(tool) ? { account: 'icloud' } : {};
+        for (const [k, x] of Object.entries(args)) {
+          if (k === 'account' && !LIFT_WRITES.has(tool)) out.accounts = [x];
+          else out[k] = ['id', 'eventId', 'calendarId', 'calendarIds'].includes(k) ? v2(x) : x;
+        }
+        return t.call(tool, out);
+      };
+    },
+  });
+}
+
 interface Live { name: string; scenario: Scenario; expected: readonly Record<string, string | number>[] }
 
 /** Builds a live scenario whose decorator lines land in `sink` (the World's logger is swapped before the first call). */
@@ -349,7 +384,7 @@ function live(name: string, world: () => { o: Awaited<ReturnType<Scenario['world
       name, covers: name,
       world: () => { const r = world(); seeds = r.seeds; return r.o; },
       setup: async (w) => { await setup?.(w); (w.deps as { log: Logger }).log = sink.log; },
-      run: (w) => run(w, seeds),
+      run: (w) => run(lifted(w), seeds),
     },
   };
 }

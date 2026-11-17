@@ -65,10 +65,10 @@ describe('provenance markers (SEC-113, D0 reader)', () => {
     expect(() => applyFields(foreign, validateFields({ emails: [{ value: 'only@example.com', label: null }] }), NOW)).toThrow(BridgeError);
   });
 
-  it('newly created cards still carry the old marker only (D0 changes no writer)', () => {
+  it('newly created cards carry the gateway marker only (D6b D-FIX-MARKER; before D6b the old marker, and D0 changed no writer)', () => {
     const text = newCardText(validateFields({ fullName: 'New Person', emails: [{ value: 'n@example.com', label: null }] }), UID, NOW);
-    expect(text).toContain('\r\nX-ICLOUD-MCP-BRIDGE:1\r\n');
-    expect(text).not.toMatch(/X-PYRAMID-CREATED/i);
+    expect(text).toContain('\r\nX-PYRAMID-CREATED:1\r\n');
+    expect(text).not.toMatch(/X-ICLOUD-MCP-BRIDGE/i);
     expect(isBridgeCreated(VCardDoc.parse(text))).toBe(true);
   });
 });

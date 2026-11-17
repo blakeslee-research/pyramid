@@ -166,7 +166,7 @@ What you see:
 
 - Tools return `upstream_auth_failed` ("iCloud rejected the app-specific password…").
 - After **three consecutive** Apple authentication failures, the circuit breaker opens and tools return `circuit_open`. No further traffic is sent to Apple, so the bridge does not keep hammering a revoked login.
-- `account_info` shows `health.circuitOpen: true`. The owner page shows the breaker as **OPEN** with the time it opened.
+- `account_info` shows `circuitOpen: true` in the account's `health` (and `status: "circuit_open"`). The owner page shows the breaker as **OPEN** with the time it opened.
 - The Worker log has `circuit` events with reason `auth_failed`, then `opened`.
 
 What to do:
@@ -278,7 +278,7 @@ A restored contact card is an ordinary card again. A card that carries the line 
 - **A whole number in the range shown** (digits only; no sign, fraction or exponent; `0` allowed): that many per UTC day, applied as described in the table. `0` allows none.
 - **Anything else** (`"unlimited"`, `"-1"`, `"2.5"`, a number above the range): the cap fails closed. It counts as `0` (the action is refused or, for sends, becomes a draft) and a configuration problem `limit_<name>_per_day_invalid` is reported ([codes below](#configuration-problem-codes-account_info-and-owner)).
 
-All counters reset at **00:00 UTC**. Every action is counted whether or not a cap is set. Today's usage is returned by `account_info` (`usageToday`: `send`, `drafts`, `mailUpdates`, `mailTrash`, `calendarWrites`, `contactWrites`, `deletes`), next to each cap (`limits`; `null` means no cap is set). The owner page shows the caps (or **no daily cap**) but not today's usage.
+All counters reset at **00:00 UTC**. Every action is counted whether or not a cap is set. Today's usage is returned by `account_info` (`usageToday`, per scope, for example `usageToday["account:icloud"]`: `send`, `drafts`, `mailUpdates`, `mailTrash`, `calendarWrites`, `contactWrites`, `deletes`), next to each cap (`limits`, the same scopes; `null` means no cap is set). The owner page shows the caps (or **no daily cap**) but not today's usage.
 
 | Variable | Range | When reached (only if set) |
 |---|---|---|
@@ -416,6 +416,25 @@ Every dependency is pinned to an exact version, and `pnpm-lock.yaml` pins the re
    - **`@modelcontextprotocol/server`.** Header handling and result shapes; `pnpm run test:e2e` covers them.
 6. Deploy, then re-run [LIVE-TEST.md](LIVE-TEST.md). At minimum: the endpoints (section 1), the consent flow (sections 2–3), one read and one write per family, and the log check (item 9.1).
 7. If the deploy misbehaves, roll back one step to the version id you noted before deploying: `pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate` ([DEPLOY.md, "Rolling back"](DEPLOY.md#rolling-back)).
+
+### Since D6b: the four comparisons run on two sides, and the recorded calls replay
+
+Since D6b ([GATEWAY-CONTRACTS.md C§26.8](GATEWAY-CONTRACTS.md#c268-proof)) each of the four comparisons below (mail, work mail, calendar, contacts) can run on **two sides**. The default is the **facade side**: the old facades against the frozen copies, as described in the sections below. With **`VITE_DIFF_SIDE=tool`** the new side is the **new tool core** (the same code Claude reaches), driven through an independent projection back to the old shapes (`test/unit/gateway/projection-sides.ts`, `tool-sides.ts`): ids and cursors are lifted to the new forms and results projected back, and every difference must fall into a declared class (D-ETAG512, D-FIX-HOME, D-FIX-QUOTA, D-FIX-ATT, D-SCOPES, D-SCHEMA with its forms, D-UNLISTED, D-FRESH, D-ROLE, D-CURSOR-LONG; each recognised from the input or the world by its own trigger and pinned by count). Run the tool side after **any** change to the tool layer, the categories' entries or operations, the id codec or the cursors. The variable is inlined when the test file is transformed, so `--no-fsModuleCache` is **required** with it, and a plain run afterwards must not reuse a cached transform. Default budget (part of `pnpm test` only on the facade side; the tool side is selected by the variable):
+
+```bash
+VITE_DIFF_SIDE=tool node_modules/.bin/vitest run --no-fsModuleCache --maxWorkers=1 test/unit/mail/facade-differential.test.ts
+VITE_DIFF_SIDE=tool node_modules/.bin/vitest run --no-fsModuleCache --maxWorkers=1 test/unit/linked/linked-differential.test.ts
+VITE_DIFF_SIDE=tool node_modules/.bin/vitest run --no-fsModuleCache --maxWorkers=1 test/unit/calendar/facade-differential.test.ts
+VITE_DIFF_SIDE=tool node_modules/.bin/vitest run --no-fsModuleCache --maxWorkers=1 test/unit/contacts/facade-differential.test.ts
+```
+
+Pinned sizes at the default budget: mail 2,059, work mail 2,924, calendar 3,085, contacts 2,230 comparisons, zero unclassified. At the **full budget** the facade side runs all seeds (mail 73,278; work mail 93,111; calendar 13,738; contacts 40,092 comparisons), **one seed per process** as the sections below say; the tool side is pinned for **seed 1 of each** (add `VITE_DIFF_SIDE=tool` to the seed command of the section, for seed 1 only). Memory is as before (about 3.5 GB for six mail seeds in one process): never run these while another test run is going on a small machine.
+
+**The recorded real calls.** `test/unit/gateway/equivalence.test.ts` replays the 35 calls recorded from the real iCloud, Microsoft and Google code paths (`test/fixtures/equivalence/d3-golden.json`) through the **tool path**, with the recorded inputs lifted to the new forms and the results projected back, and must equal the recording apart from four declared entries: the fresh folder listing before a move, the outcome sentences naming the label, the new contact marker, and the contacts quota order. It is part of `pnpm test` and **stays after the comparisons are deleted** (D6c): it is the permanent regression net, with the contract tests (`test/unit/gateway/tool-contract-*.test.ts`) and the scope matrix. **Never regenerate the golden** to make a difference go away: fix the code.
+
+### Deploying D6b: what it needs from you
+
+Only the deploy ([DEPLOY.md section 26](DEPLOY.md#26-updating-a-live-deployment-d6b-the-tool-surface)): no variable, secret, configuration or schema change. Two things are yours to do. Save the AI client's `account_info` output first (its shape changes: `accounts`, per-scope `limits` and `usageToday`, `configProblems`), and **start a new conversation in Claude after the deploy and after any rollback**, because a conversation keeps the tool list it started with. Paging cursors are now kept by the server for one hour; a cursor older than that is refused and the search starts again.
 
 ### Changing the mail code: the mail differential test
 
@@ -572,7 +591,7 @@ If you cannot sign in because every enrolled passkey is lost, the break-glass pa
 
 ## Troubleshooting
 
-First check `account_info` (from Claude) and the owner page: they show the capability state, configuration problem codes and whether the circuit is open. Then the logs (`pnpm exec wrangler tail`).
+First check `account_info` and `accounts_list` (from Claude) and the owner page: they show the accounts and their status, configuration problem codes and whether the circuit is open (which tools are listed shows the capability state). Then the logs (`pnpm exec wrangler tail`).
 
 ### Connection, routes and the owner pages
 
@@ -613,13 +632,14 @@ First check `account_info` (from Claude) and the owner page: they show the capab
 
 | Symptom (error code) | Likely cause | Fix |
 |---|---|---|
-| A tool is missing from the tool list | Its family is off (switch not `"true"`), a prerequisite is missing, or that service group failed to start (`internal_error` with reason `service_unavailable_<group>` in the logs) | Check `account_info` `capabilities` and `health.configProblems`; fix `vars` or secrets, deploy. |
+| A tool is missing from the tool list | Its family is off (switch not `"true"`), a prerequisite is missing, or that service group failed to start (`internal_error` with reason `service_unavailable_<group>` in the logs) | Check `account_info` `configProblems` and `accounts_list` `access`; fix `vars` or secrets, deploy. A tool is also absent when no account the caller can use has that operation on. After a deploy of the tool surface (D6b), a conversation started before it keeps the old list: start a new one. |
 | `upstream_auth_failed` | App-specific password wrong or revoked; wrong username variable (mail and calendar/contacts use different logins); the Apple Account password was changed | Check the usernames; create a new app-specific password and update the secret. |
 | `circuit_open` | Three consecutive Apple authentication failures | Fix the password, then see [The circuit breaker](#the-circuit-breaker). |
 | `busy` | All IMAP sessions are in use | Retry in a few seconds. Do not raise `IMAP_MAX_CONNECTIONS` above 3 (Apple allows about 5 per account). |
 | `rate_limited` | More than 20 IMAP logins per minute | Retry later. |
 | `upstream_unavailable` | iCloud was briefly unavailable (intermittent 503s on DAV are common and retried automatically); reasons such as `starttls_missing`, `recipient_rejected`, `xml_rejected` | Retry. If it persists, check Apple's system status. |
-| `stale_id` | The mailbox was reorganised since the id was issued | Search again for fresh ids. |
+| `stale_id` | The mailbox was reorganised since the id was issued, or (`reason: legacy_format`) the id or cursor is in the format used before D6b, typically from a conversation started before that deploy | Search again for fresh ids; start a new conversation if it keeps happening. |
+| `invalid_input`, `reason: unknown_account`, `no_matching_accounts`, `too_many_targets`, `cross_account_reference`; `field: cursor`; `disabled`, `op_disabled` | The caller named an account that does not exist or cannot be used, selectors left nothing, a write mixed accounts, a paging cursor expired (one hour) or was altered, or the account has that operation off | Call `accounts_list`; use ids of the account named in `account`; page again from the start. |
 | `conflict` | The item changed since it was read | Read it again, retry with the new etag. |
 | `gate_refused`, `participants_not_allowlisted` or `organizer_not_allowlisted` | An event involves people outside the allowlist | By design. Edit it in Apple Calendar, or allowlist the addresses (configuration change). |
 | `gate_refused`, `shared_calendar` | The target is a shared, published or subscribed calendar | By design. To allow one calendar, add its id to `CALENDAR_WRITE_SHARED` and deploy. |

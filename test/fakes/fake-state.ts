@@ -1121,4 +1121,56 @@ export class FakeState implements BridgeStateApi {
     const r = this.cursors.get(h);
     return r !== undefined && r.grant === g && r.tool === tl && r.qhash === q && r.expiresAt > this.now() ? r.state : null;
   }
+
+  // ----- schema v4 `grant_views` (D6b; mirror BridgeState exactly; no caller until D7a) -----
+
+  /** `${grant}\u0000${configHash}` → row; `seq` stands in for the real table's rowid (insertion order of a NEW row). */
+  readonly grantViews = new Map<string, { grant: string; configHash: string; view: string; at: number; seq: number }>();
+  private grantViewSeq = 0;
+
+  /** The oldest rows of `rows` (by `at`, then `seq`), `n` of them. */
+  private static oldestGrantViews<R extends { at: number; seq: number }>(rows: R[], n: number): R[] {
+    return rows.sort((x, y) => (x.at - y.at) || (x.seq - y.seq)).slice(0, Math.max(0, n));
+  }
+
+  async grantViewPut(grant: string, configHash: string, view: string): Promise<void> {
+    this.enter('grantViewPut', [grant, configHash, view]);
+    const g = keyArg<string>(grant, (x) => typeof x === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(x), 'grant');
+    const h = keyArg<string>(configHash, (x) => typeof x === 'string' && /^[0-9a-f]{64}$/.test(x), 'configHash');
+    const v = str(view, 'view', 16_384);
+    try {
+      JSON.parse(v);
+    } catch {
+      throw invalidArg('view');
+    }
+    const k = `${g}\u0000${h}`;
+    const t = this.now();
+    const old = this.grantViews.get(k);
+    this.grantViews.set(k, { grant: g, configHash: h, view: v, at: t, seq: old === undefined ? ++this.grantViewSeq : old.seq });
+    const others = (r: { grant: string; configHash: string }): boolean => !(r.grant === g && r.configHash === h);
+    const mine = [...this.grantViews.values()].filter((r) => r.grant === g);
+    for (const r of FakeState.oldestGrantViews(mine.filter(others), mine.length - 8)) this.grantViews.delete(`${r.grant}\u0000${r.configHash}`);
+    const all = [...this.grantViews.values()];
+    for (const r of FakeState.oldestGrantViews(all.filter(others), all.length - 1_024)) this.grantViews.delete(`${r.grant}\u0000${r.configHash}`);
+  }
+
+  async grantViewGet(grant: string, configHash: string | null): Promise<{ configHash: string; view: string; at: number } | null> {
+    this.enter('grantViewGet', [grant, configHash]);
+    const g = keyArg<string>(grant, (x) => typeof x === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(x), 'grant');
+    const h = configHash === null ? null : keyArg<string>(configHash, (x) => typeof x === 'string' && /^[0-9a-f]{64}$/.test(x), 'configHash');
+    const r = h === null
+      ? [...this.grantViews.values()].filter((x) => x.grant === g).sort((x, y) => (y.at - x.at) || (y.seq - x.seq))[0]
+      : this.grantViews.get(`${g}\u0000${h}`);
+    if (r === undefined) return null;
+    r.at = this.now();
+    return { configHash: r.configHash, view: r.view, at: r.at };
+  }
+
+  /** The real object's alarm sweep of grant views (rows unused for 400 days, at most 1,000 per run): a test helper. */
+  sweepGrantViews(): number {
+    const cutoff = this.now() - 400 * 86_400_000;
+    const stale = [...this.grantViews.values()].filter((r) => r.at <= cutoff).slice(0, 1_000);
+    for (const r of stale) this.grantViews.delete(`${r.grant}\u0000${r.configHash}`);
+    return stale.length;
+  }
 }

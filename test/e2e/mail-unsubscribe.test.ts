@@ -24,7 +24,7 @@ import { ENVELOPE_KEY } from '../../src/mcp/render';
 import { snippetFromPartial } from '../../src/protocols/mime/parse';
 import * as NL from '../fixtures/mail/mime/newsletters';
 import { bytes, fetchBody, fetchSummaries, imapLogin, logout, open, search } from '../unit/mail/helpers';
-import { captureConsole, connect, enveloped, McpClient, msgId, removeSeam, installSeam, textOf, World, type ConsoleCapture, type ToolResult } from './helpers';
+import { captureConsole, connect, enveloped, fanout, McpClient, msgId, removeSeam, installSeam, textOf, World, type ConsoleCapture, type ToolResult } from './helpers';
 
 /** Every List-Unsubscribe entry is one the validator drops (a script, http, userinfo, a port, an IP host, a mailto that
  *  adds a recipient). */
@@ -40,6 +40,12 @@ const TWO_LISTS = NL.htmlOnlyMessage({
   subject: 'Two headers', id: 'e2e-two',
   extra: ['List-Unsubscribe: <https://list.example.org/u?t=1>', 'List-Unsubscribe: <https://list.example.org/u?t=2>'],
   html: '<p>Two unsubscribe headers.</p>',
+});
+/** Two List-Unsubscribe headers that are identical (D6b: they collapse to one, so the field is present, unlike TWO_LISTS). */
+const SAME_TWICE = NL.htmlOnlyMessage({
+  subject: 'Same twice', id: 'e2e-same-twice',
+  extra: ['List-Unsubscribe: <https://list.example.org/u?t=9>', 'List-Unsubscribe: <https://list.example.org/u?t=9>'],
+  html: '<p>The same unsubscribe header twice.</p>',
 });
 
 /** A mailto entry whose mixed-case address, subject and body imitate the server's notes (percent-encoded reserved brackets). */
@@ -86,7 +92,7 @@ const MSGS: readonly { uid: number; raw: string }[] = [
   { uid: 28, raw: NL.PLAIN_SHOWS_LONG_ADDRESS }, { uid: 29, raw: NL.PLAIN_SHOWS_LONG_ADDRESS_UNLABELLED }, { uid: 30, raw: NL.LONG_REPORT },
   { uid: 31, raw: FOOTER_300 }, { uid: 32, raw: NL.SECTIONED_DIGEST }, { uid: 33, raw: NL.NESTED_BODY_IN_HIDDEN }, { uid: 34, raw: NOTE_MAILTO },
   { uid: 35, raw: ENCODED_FIELD_MAILTO }, { uid: 36, raw: RETAIL_ROW }, { uid: 37, raw: SOCIAL_ROW }, { uid: 38, raw: RANKED },
-  { uid: 39, raw: LONG_WORD }, { uid: 40, raw: SHORT_UNSUBSCRIBE_ROW },
+  { uid: 39, raw: LONG_WORD }, { uid: 40, raw: SHORT_UNSUBSCRIBE_ROW }, { uid: 41, raw: SAME_TWICE },
 ];
 /** The server's note brackets and the guillemets mail's own brackets become, from their code points. */
 const NOTE_L = String.fromCodePoint(0x27ea);
@@ -106,6 +112,22 @@ const countOf = (s: string, sub: string): number => s.split(sub).length - 1;
 /** The body of a single-part fixture (after its header block). */
 const bodyOf = (raw: string): string => raw.slice(raw.indexOf('\r\n\r\n') + 4);
 
+/** The ids the server gave each stored message, from one search (a client passes these back to mail_get; set in each world's beforeAll). */
+let ids: Record<number, string> = {};
+async function listIds(w: World, mcp: McpClient): Promise<Record<number, string>> {
+  w.activate();
+  w.script([...imapLogin(), ...open('a2', 'EXAMINE', 'INBOX'), ...search('a3', 'ALL', MSGS.map((m) => m.uid)), ...fetchSummaries('a4', MSGS), ...logout('a5')]);
+  const items = fanout(await mcp.call('mail_search', { folder: 'inbox', limit: 50, includeSnippets: false })).items as { id: string }[];
+  w.connector.assertDone();
+  expect(items).toHaveLength(MSGS.length);
+  const out: Record<number, string> = {};
+  for (const m of MSGS) {
+    out[m.uid] = items.find((i) => i.id === msgId(m.uid))!.id;
+    expect(out[m.uid], String(m.uid)).toMatch(/^m2\.icloud\./);
+  }
+  return out;
+}
+
 let quiet: ConsoleCapture;
 beforeAll(() => { installSeam(); });
 afterAll(() => { removeSeam(); });
@@ -117,6 +139,7 @@ describe('newsletters through the whole Worker: mail_get and mail_search', () =>
     quiet = captureConsole();
     w = await World.create();
     mcp = new McpClient(w, (await connect(w)).tokens.access_token);
+    ids = await listIds(w, mcp);
   });
   afterEach(() => { w.connector.assertDone(); });
   afterAll(() => { quiet.restore(); });
@@ -126,7 +149,7 @@ describe('newsletters through the whole Worker: mail_get and mail_search', () =>
     w.activate();
     const raw = rawOf(uid);
     w.script([...imapLogin(), ...open('a2', 'EXAMINE', 'INBOX'), ...fetchSummaries('a3', [{ uid, raw }]), ...fetchBody('a4', uid, raw), ...logout('a5')]);
-    const r = await mcp.call('mail_get', { id: msgId(uid), ...args });
+    const r = await mcp.call('mail_get', { id: ids[uid]!, ...args });
     return { r, result: enveloped(r).result };
   }
 
@@ -140,6 +163,9 @@ describe('newsletters through the whole Worker: mail_get and mail_search', () =>
     expect(result.unsubscribe).toEqual(NL.N5_EXPECTED_UNSUBSCRIBE);
     expect(Object.keys(result).at(-1)).toBe('unsubscribe');
     expect(Object.keys(result).at(-2)).toBe('attachmentsComplete');
+    // D6b: the account and tags follow the id; unsubscribe is still the last key.
+    expect(Object.keys(result).slice(0, 3)).toEqual(['id', 'account', 'tags']);
+    expect(result).toMatchObject({ id: msgId(25), account: 'icloud', tags: ['personal'] });
     // The footer's mailto link shows its scheme.
     expect(result.body.text).toContain(`unsubscribe by email [${NL.N5_MAILTO_LINK}]`);
     // The whole result, the field included, is inside the untrusted-content envelope.
@@ -156,6 +182,14 @@ describe('newsletters through the whole Worker: mail_get and mail_search', () =>
       expect(textOf(r), String(uid)).not.toContain('"unsubscribe"');
       expect(Object.keys(result).at(-1), String(uid)).toBe('attachmentsComplete');
     }
+  });
+
+  it('identical duplicate List-Unsubscribe headers collapse to one: the field is present (D6b), unlike two different ones', async () => {
+    const { r, result } = await get(41);
+    expect(result.unsubscribe).toEqual({ https: ['https://list.example.org/u?t=9'], mailto: [], oneClick: false });
+    expect(Object.keys(result).at(-1)).toBe('unsubscribe');
+    expect(textOf(r).split('"unsubscribe":').length - 1).toBe(1);
+    expect(Object.hasOwn((await get(27)).result, 'unsubscribe')).toBe(false);
   });
 
   it('a stub plain part: the HTML version is returned, with its footer and footer link; no field without the header', async () => {
@@ -205,6 +239,7 @@ describe('newsletters through the whole Worker: mail_get and mail_search', () =>
     const uids = MSGS.map((m) => m.uid);
     w.script([...imapLogin(), ...open('a2', 'EXAMINE', 'INBOX'), ...search('a3', 'ALL', uids), ...fetchSummaries('a4', MSGS, { snippet: true }), ...logout('a5')]);
     const { result } = enveloped(await mcp.call('mail_search', { folder: 'inbox', limit: 50 }));
+    expect(Object.keys(result).slice(0, 4)).toEqual(['items', 'sources', 'partial', 'nextCursor']);
     expect((result.items as unknown[]).length).toBe(MSGS.length);
     const snippet = (uid: number): { text: string; truncated: boolean; originalChars?: number } =>
       (result.items as { id: string; snippet: never }[]).find((m) => m.id === msgId(uid))!.snippet;
@@ -258,6 +293,7 @@ describe('newsletters through the whole Worker: long addresses, whole bodies, th
     quiet = captureConsole();
     w = await World.create();
     mcp = new McpClient(w, (await connect(w)).tokens.access_token);
+    ids = await listIds(w, mcp);
   });
   afterEach(() => { w.connector.assertDone(); });
   afterAll(() => { quiet.restore(); });
@@ -267,7 +303,7 @@ describe('newsletters through the whole Worker: long addresses, whole bodies, th
     w.activate();
     const raw = rawOf(uid);
     w.script([...imapLogin(), ...open('a2', 'EXAMINE', 'INBOX'), ...fetchSummaries('a3', [{ uid, raw }]), ...fetchBody('a4', uid, raw), ...logout('a5')]);
-    const r = await mcp.call('mail_get', { id: msgId(uid), ...args });
+    const r = await mcp.call('mail_get', { id: ids[uid]!, ...args });
     return { r, result: enveloped(r).result };
   }
 

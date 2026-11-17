@@ -155,8 +155,16 @@ const inbox = (b: Bed, uid: number): string => encodeMessageId('INBOX', b.world.
 // =====================================================================================================================
 
 describe('the facade holds no session work', () => {
-  const raw = SRC_FILES.get('src/mail/service.ts')!;
+  // D6b stage 1: the facade's code moved to src/categories/mail/entry.ts (src/mail/service.ts is a shim); its iCloud part is
+  // the file up to the Microsoft 365 section's header (the linked facades follow it).
+  const whole = SRC_FILES.get('src/categories/mail/entry.ts')!;
+  const cut = whole.indexOf('// =============================================================================================\n// Microsoft 365 (was src/linked/graph.ts).');
+  const raw = cut < 0 ? '' : whole.slice(0, cut);
   const code = stripSource(raw).noComments;
+
+  it('the iCloud part is not vacuous: it holds createIcloudMailEntry and no other entry factory', () => {
+    expect(code.match(/\bexport function create\w+Entry\(/g)).toEqual(['export function createIcloudMailEntry(']);
+  });
 
   it('no IMAP or SMTP use, no client, no session module, no orchestration helper', () => {
     for (const re of [/\bs\.imap\b/, /\bwithImapSession\b/, /\bsubmitSmtp\b/, /\bImapClient\b/, /\.client\b/, /\bImapSession\b/,
@@ -180,7 +188,7 @@ describe('the facade holds no session work', () => {
   });
 
   it('loads no Workers-runtime module and not the egress (the Node integration tests import it)', () => {
-    const closure = valueImportClosure(SRC_FILES, 'src/mail/service.ts').modules;
+    const closure = valueImportClosure(SRC_FILES, 'src/categories/mail/entry.ts').modules;
     for (const f of ['src/core/egress.ts', 'src/state/bridge-state.ts', 'src/mail/session.ts']) expect(closure.has(f), f).toBe(false);
     expect(closure.has('src/gateway/call-context.ts')).toBe(true);
   });

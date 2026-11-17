@@ -8,12 +8,15 @@
 // only; never src/core/ids, and nothing outside that base.
 import { BridgeError } from '../../core/errors';
 import type { Logger } from '../../core/log';
-import type { DavHome } from './discovery';
 import { isValidPath, splitAbsoluteHref } from './href';
 import { hasResourceType, parseMultistatusDetailed, propHref, propOk, type DavResponse } from './multistatus';
 import { el, NS, renderXml } from './xml';
 
-export type { DavHome } from './discovery';
+/**
+ * A discovered DAV home (D6b: the type lives here now; src/protocols/dav/discovery.ts, deleted in stage 3, declares the same
+ * shape until then, so the two are interchangeable).
+ */
+export interface DavHome { origin: string; principalPath: string; homePath: string; collectionPath: string | null }
 
 const D = (local: string): string => `{${NS.DAV}}${local}`;
 const bad = (reason: string): BridgeError => new BridgeError('upstream_unavailable', { reason });
@@ -243,7 +246,12 @@ export async function withHomeVia<T>(port: DavPort, preset: DavPreset, fn: (h: D
   try {
     return { home, value: await fn(home) };
   } catch (e) {
-    if (!fromCache || !(e instanceof BridgeError) || e.code !== 'not_found') throw e;
+    // D6b D-FIX-HOME: a cached home the SERVER refused (not_found, as before) or the CORE's route checker refused
+    // (internal{route_refused}: a cached home of another shape, which the old code reached as a server 404) is dropped and
+    // the home discovered once more. Before D6b only not_found did, so a cached home of another shape failed every call that
+    // read it until the 24 h entry expired. A fresh home that is refused again is not retried (one rediscovery per call).
+    const refused = e instanceof BridgeError && (e.code === 'not_found' || (e.code === 'internal' && e.detail.reason === 'route_refused'));
+    if (!fromCache || !refused) throw e;
     try {
       await port.cacheDelete();
     } catch {

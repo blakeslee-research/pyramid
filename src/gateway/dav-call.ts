@@ -36,6 +36,8 @@
 //     call's kind, the recorder's coreError; then the entry's call context (contextOf).
 //  5. fn(ctx, conn). Its errors propagate UNCHANGED. In `finally`, on success and on every failure, the context, the
 //     checked connector, the handle instance and the recorder are ended, in that order.
+import { getGatewayConfigFor } from '../config/load';
+import type { GatewayBinding } from '../config/schema';
 import type { AppDeps, ServiceContext } from '../core/context';
 import type { DavHttpRequest, DavHttpResponse, DavService } from '../core/egress';
 import { BridgeError } from '../core/errors';
@@ -83,6 +85,8 @@ export interface DavCallCategory<Tool extends string> {
 /** The spec's parts, each read once (step 1 of the header). */
 export interface DavCall<Tool extends string> {
   readonly tool: Tool;
+  /** D6b: the account the call acts for (the call's target binding); `icloud` when the spec names none (today's calls). */
+  readonly account: string;
   readonly kind: 'read' | 'write';
   /** The facade's very policy object (a write call); null for a read call. */
   readonly policy: EffectivePolicy | null;
@@ -99,6 +103,9 @@ export interface DavContextHandle<X> {
 }
 
 const internal = (reason: InternalReason): BridgeError => new BridgeError('internal', { reason });
+
+/** An account id (src/gateway/contract.ts AccountId grammar). */
+const ACCOUNT_RE = /^[a-z][a-z0-9-]{1,30}$/;
 
 /** An own data property's value, or ABSENT (no such property, or an accessor, which is never run). */
 const ABSENT: unique symbol = Symbol('absent');
@@ -119,7 +126,7 @@ export async function runDavCall<Tool extends string, X, C, T>(
   contextOf: (call: DavCall<Tool>, state: CallStateWriter) => DavContextHandle<X>,
 ): Promise<T> {
   const call = davCallOf(category, spec, fn);
-  const w = davWiring(deps, sctx, category, call.tool);
+  const w = davWiring(deps, sctx, category, call.tool, call.account);
   const recorder = httpCoreErrors();
   const state = createCallState();
   const client = call.dav;
@@ -136,10 +143,10 @@ export async function runDavCall<Tool extends string, X, C, T>(
     instance = createConnectorHandles<unknown>({
       decl: w.decl,
       checker: w.checker,
-      account: { id: LEGACY_ACCOUNT, address: null, selfAddresses: [...deps.cfg.selfAddresses], timeZone: category.category === 'calendar' ? deps.cfg.timeZone : 'UTC' },
+      account: { id: call.account, address: null, selfAddresses: [...deps.cfg.selfAddresses], timeZone: category.category === 'calendar' ? deps.cfg.timeZone : 'UTC' },
       writable: call.kind === 'write',
       callKind: call.kind,
-      settings: {},
+      settings: w.settings,
       transports: { basic },
       cache: cachePort(deps),
       log: sctx.log,
@@ -182,6 +189,7 @@ function davCallOf<Tool extends string>(category: DavCallCategory<Tool>, spec: u
   const refused = (): never => { throw new BridgeError('internal'); };
   if (typeof spec !== 'object' || spec === null || typeof fn !== 'function') return refused();
   const tool = ownData(spec, 'tool');
+  const accountIn = ownData(spec, 'account');
   const kind = ownData(spec, 'kind');
   const policy = ownData(spec, 'policy');
   const dav = ownData(spec, 'dav');
@@ -189,12 +197,15 @@ function davCallOf<Tool extends string>(category: DavCallCategory<Tool>, spec: u
   const tools = category.tools;
   if (typeof tool !== 'string' || !hasOwnProperty(tools, tool) || tools[tool as Tool] !== kind) return refused();
   if (typeof dav !== 'object' || dav === null) return refused();
+  // D6b: the account of the call (absent: today's `icloud`); anything but a well-formed account id is refused like any other bad spec.
+  if (accountIn !== ABSENT && accountIn !== undefined && (typeof accountIn !== 'string' || !ACCOUNT_RE.test(accountIn))) return refused();
+  const account = typeof accountIn === 'string' ? accountIn : LEGACY_ACCOUNT;
   const send: unknown = (dav as { readonly send?: unknown }).send;
   if (typeof send !== 'function') return refused();
   if (backupTarget !== ABSENT && backupTarget !== undefined && typeof backupTarget !== 'string') return refused();
   if (kind === 'write' && (typeof policy !== 'object' || policy === null)) throw internal('policy_unavailable');
   return freeze({
-    tool: tool as Tool, kind: kind as 'read' | 'write',
+    tool: tool as Tool, account, kind: kind as 'read' | 'write',
     policy: kind === 'write' ? policy as EffectivePolicy : null,
     dav, send: send as DavCall<Tool>['send'],
     backupTarget: typeof backupTarget === 'string' ? backupTarget : null,
@@ -210,6 +221,22 @@ interface DavWiring {
   readonly checker: BoundChecker;
   readonly baseCaps: readonly string[];
   readonly create: (h: ConnectorHandles<unknown>) => unknown;
+  /** The binding's settings (`{}` for the legacy `icloud` account: its presets' hosts are fixed). */
+  readonly settings: Readonly<Record<string, unknown>>;
+}
+
+/** D6b: the binding of `account` for the category in the typed config model, or null (fail closed: the caller answers the
+ *  bare internal error with one `connector_unavailable` line). Never throws. */
+function bindingOf(deps: AppDeps, category: 'calendar' | 'contacts', account: string): GatewayBinding | null {
+  try {
+    const model = getGatewayConfigFor(deps.env, deps.cfg);
+    if (model.mode !== 'synthesized' && model.mode !== 'declared') return null;
+    const a = model.accounts.find((x) => x.id === account);
+    const b = a === undefined || !hasOwnProperty(a.services, category) ? undefined : a.services[category];
+    return b ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /** Declarations compiled once per isolate, per declaration object and public hostname (a failure is kept too). */
@@ -243,12 +270,21 @@ function vocabularyOf(list: readonly string[]): ReadonlySet<string> {
 }
 
 /** Step 2 of the header: the account's connector, its declaration, the bound checker and the base capabilities. */
-function davWiring<Tool extends string>(deps: AppDeps, sctx: ServiceContext, category: DavCallCategory<Tool>, tool: string): DavWiring {
+function davWiring<Tool extends string>(deps: AppDeps, sctx: ServiceContext, category: DavCallCategory<Tool>, tool: string, account: string): DavWiring {
   const fail = (reason: string, f: LogFields = {}): never => {
     sctx.log.error('internal_error', { cid: sctx.correlationId, tool, reason, ...f });
     throw new BridgeError('internal');
   };
-  const id = category.connectors.icloud;
+  // The legacy account reads its connector from the category's fixed table (today's wiring, never the typed model); any other
+  // account takes the connector and the settings of its own binding (D6b: the account of the call).
+  let id = category.connectors.icloud;
+  let settings: Readonly<Record<string, unknown>> = {};
+  if (account !== LEGACY_ACCOUNT) {
+    const binding = bindingOf(deps, category.category, account);
+    if (binding === null) return fail('connector_unavailable');
+    id = binding.connector;
+    settings = binding.settings;
+  }
   const manifest = category.manifestFor(id);
   if (manifest === undefined || typeof manifest !== 'object' || manifest === null) return fail('connector_unavailable', { connector: id });
   const decl = ownData(manifest, 'decl');
@@ -267,7 +303,7 @@ function davWiring<Tool extends string>(deps: AppDeps, sctx: ServiceContext, cat
   }
   const compiled = compiledFor(d, hostname);
   if (!compiled.ok) return fail('checker_unavailable', { connector: id, code: compiled.problems[0]?.code ?? 'declaration_malformed' });
-  const bound = bindSettings(compiled.manifest, {});
+  const bound = bindSettings(compiled.manifest, settings);
   if (!bound.ok) return fail('checker_unavailable', { connector: id, code: bound.problems[0]?.code ?? 'checker_unknown' });
   const declared = ownData(decl, 'baseCapabilities');
   if (!isArray(declared)) return fail('capabilities_invalid', { connector: id });
@@ -277,7 +313,7 @@ function davWiring<Tool extends string>(deps: AppDeps, sctx: ServiceContext, cat
     if (typeof c !== 'string' || !setHas(vocabulary, c)) return fail('capabilities_invalid', { connector: id });
     baseCaps.push(c);
   }
-  return freeze({ manifest, decl: d, checker: bound.checker, baseCaps: freeze(baseCaps), create: create as DavWiring['create'] });
+  return freeze({ manifest, decl: d, checker: bound.checker, baseCaps: freeze(baseCaps), create: create as DavWiring['create'], settings });
 }
 
 /** The per-account cache methods the handles take (the account-state helpers over the state stub). */

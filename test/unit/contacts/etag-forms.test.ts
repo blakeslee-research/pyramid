@@ -124,9 +124,14 @@ describe('client-held tags', () => {
       await rejectsWith(w.svc.upsert({ id: idOf(BRIDGE), etag, fields: { note: 'mine' } }), 'conflict');
       await rejectsWith(w.svc.delete({ id: idOf(BRIDGE), etag }), 'conflict');
     }
-    for (const etag of ['"other"', 'W/"other"', w.etags.bridge!.slice(1, -1), '*']) {
+    for (const etag of ['"other"', 'W/"other"', w.etags.bridge!.slice(1, -1)]) {
       await rejectsWith(w.svc.upsert({ id: idOf(BRIDGE), etag, fields: { note: 'mine' } }), 'conflict');
     }
+    // D6b D-FIX-QUOTA: the wildcard is refused as invalid_input{etag} before any request or quota (it was a conflict).
+    const quotaCalls = (): number => w.t.state.calls.filter((c) => c.method === 'countQuota' || c.method === 'consumeQuota').length;
+    const before = quotaCalls();
+    await rejectsWith(w.svc.upsert({ id: idOf(BRIDGE), etag: '*', fields: { note: 'mine' } }), 'invalid_input');
+    expect(quotaCalls()).toBe(before);
     expect(w.dav.requestsFor('PUT')).toHaveLength(0);
     expect(w.dav.requestsFor('DELETE')).toHaveLength(0);
     expect(w.t.state.backups).toHaveLength(0);
@@ -150,8 +155,12 @@ describe('client-held tags', () => {
   it('a GET with no ETag and a client * → upstream_unavailable{etag_missing} before the backup, and no PUT or DELETE reaches the server', async () => {
     const w = world();
     w.dav.route('GET', BRIDGE, (_r, d) => new Response(d.getResource(BRIDGE)!.body, { status: 200, headers: { 'Content-Type': 'text/vcard' } }));
-    await rejectsWith(w.svc.upsert({ id: idOf(BRIDGE), etag: '*', fields: { note: 'overwrite' } }), 'upstream_unavailable');
-    await rejectsWith(w.svc.delete({ id: idOf(BRIDGE), etag: ' * ' }), 'upstream_unavailable');
+    // D6b D-FIX-QUOTA: a wildcard client tag is refused as invalid_input{etag} before any request (it reached this read before);
+    // the read without an ETag is still etag_missing for any other client tag.
+    await rejectsWith(w.svc.upsert({ id: idOf(BRIDGE), etag: '*', fields: { note: 'overwrite' } }), 'invalid_input');
+    await rejectsWith(w.svc.delete({ id: idOf(BRIDGE), etag: ' * ' }), 'invalid_input');
+    await rejectsWith(w.svc.upsert({ id: idOf(BRIDGE), etag: '"c-old"', fields: { note: 'overwrite' } }), 'upstream_unavailable');
+    await rejectsWith(w.svc.delete({ id: idOf(BRIDGE), etag: '"c-old"' }), 'upstream_unavailable');
     expect(w.dav.requestsFor('PUT')).toHaveLength(0);
     expect(w.dav.requestsFor('DELETE')).toHaveLength(0);
     expect(w.t.state.backups).toHaveLength(0);

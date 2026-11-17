@@ -61,12 +61,12 @@ import { BridgeError } from '../core/errors';
 import { decodePathId } from '../core/ids';
 import { freeze, hasOwnProperty } from '../core/intrinsics';
 import { LIMITS } from '../core/limits';
-import { capFor, type EffectivePolicy } from '../core/policy';
-import type { DailyQuotaKey, QuotaResult } from '../core/state';
+import type { EffectivePolicy } from '../core/policy';
 import type { DavClient } from '../protocols/dav/client';
-import type { AnyConnectorManifest, Checked, InternalReason, OutboundDecision, RecordedSnapshot, ToolLog } from './contract';
+import type { AccountId, AnyConnectorManifest, Checked, InternalReason, OutboundDecision, RecordedSnapshot, ToolLog } from './contract';
 import { createToolLog, type DavCall, type DavCallCategory, type DavContextHandle, runDavCall } from './dav-call';
 import type { CallStateWriter } from './inspect';
+import { chargeQuota } from './quotas';
 import { CATEGORIES, connectorManifest } from './registry';
 
 /** The seven calendar tools, by their published names. */
@@ -76,6 +76,8 @@ export type CalendarTool = 'calendar_list_calendars' | 'calendar_list_events' | 
 export interface CalendarCallSpec {
   /** The tool (log lines). */
   readonly tool: CalendarTool;
+  /** D6b: the account the call acts for (the call's target binding). Absent: today's `icloud`. */
+  readonly account?: AccountId;
   /** 'read' for the three read tools; 'write' for the four write tools (any other pairing is refused; a write-op connector
    *  method in a read call is refused, internal{read_session}). */
   readonly kind: 'read' | 'write';
@@ -99,14 +101,12 @@ export interface CalendarCallContext {
    *  before D6a (CalendarOpsTrace), byte for byte; nothing once the call has ended. Allowed in a read call. */
   readonly log: ToolLog;
   /**
-   * One unit of the action's daily cap, the old service's consume(key, capFor(policy, key)) verbatim: no cap → counted
-   * with the state's countQuota, a failure only logged (`quota` warn line, decision count_failed, with the error-name
-   * field `errName` of the old line: the thrown error's constructor name when it is an Error, else typeof) and never
-   * blocking; a cap → the state's consumeQuota(key, 1, limit, 'utc-day'): a typed error (BridgeError) it throws passes
-   * UNCHANGED, anything else becomes the bare internal error with no log line, and a refusal writes one `quota` warn line
-   * and raises daily_cap_reached{limit}. The state's count and consume methods are called DIRECTLY, never through a wrapper
-   * (such as the shared quota helper of the mail call context) that would change the error raised for a state without that
-   * method or the `errName` of the log line. The cap is capFor(spec.policy, action), read at the charge.
+   * One unit of the action's daily cap, charged through the shared charge (src/gateway/quotas.ts chargeQuota, D6b) over the
+   * spec's policy and account: no cap → counted, a failure only logged (`quota` warn line, decision count_failed) and never
+   * blocking; a cap → consumed against it, a refusal writes one `quota` warn line and raises daily_cap_reached{limit}; the
+   * storage key is today's bare key for the `icloud` account. With caps at one scope the failure surfacing is today's
+   * (surface 'calendar'): a typed error (BridgeError) from consumeQuota passes UNCHANGED, anything else becomes the bare
+   * internal error with no log line; caps at two or more scopes fail closed with internal{state_unavailable}.
    */
   quota(action: 'calendar-writes' | 'deletes'): Promise<void>;
   /** Records the gate's decision for this call (`attendee`) in the call state; the `ics-participants` inspector refuses a
@@ -229,28 +229,10 @@ function calendarCallContext(deps: AppDeps, sctx: ServiceContext, call: Calendar
       if (action !== 'calendar-writes' && action !== 'deletes') throw new BridgeError('internal');
       const policy = call.policy;
       if (policy === null) throw internal('policy_unavailable');
-      const key: DailyQuotaKey = action;
-      const limit = capFor(policy, key);
-      // The old service's consume(key, limit), statement by statement.
-      if (limit === null) {
-        try {
-          await store.countQuota(key, 1);
-        } catch (e) {
-          log.warn('quota', { cid, reason: key, decision: 'count_failed', errName: e instanceof Error ? e.constructor.name : typeof e });
-        }
-        return;
-      }
-      let r: QuotaResult;
-      try {
-        r = await store.consumeQuota(key, 1, limit, 'utc-day');
-      } catch (e) {
-        if (e instanceof BridgeError) throw e;
-        throw new BridgeError('internal');
-      }
-      if (!r.allowed) {
-        log.warn('quota', { cid, reason: key, count: r.used });
-        throw new BridgeError('daily_cap_reached', { limit: r.limit });
-      }
+      // D6b: through the shared charge (src/gateway/quotas.ts chargeQuota): the call's account decides the storage key (the
+      // bare key `calendar-writes` / `deletes` for `icloud`, today's), one scope is today's single-key call, and a policy with
+      // caps at two or more scopes is one consumeQuotas call. Surface 'calendar' keeps today's failure surfacing for one scope.
+      await chargeQuota(store, policy, call.account, action, 1, {}, { log, cid, surface: 'calendar' });
     }),
 
     outbound: freeze((d: OutboundDecision): void => {

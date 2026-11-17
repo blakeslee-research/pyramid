@@ -52,6 +52,7 @@ import { unsubscribeFromHeaders } from '../../../src/core/list-unsubscribe';
 import type { MailService } from '../../../src/core/services';
 import type { ByteTransport } from '../../../src/core/transport';
 import { createMailService as facadeService } from '../../../src/mail/service';
+import { resetToolSideCalls, schemaRefusal, schemaRootRefusal, toolMailService, toolSideCalls, TOOL_SIDE, type ToolSideCall } from '../gateway/tool-sides';
 import { expandUidSet } from '../../../src/protocols/imap/client';
 import { mailbox as wireMailbox, uidSet } from '../../../src/protocols/imap/commands';
 import { encodeFolderCache, isInbox, sameFolder, type FolderEntry } from '../../../src/protocols/imap/folders';
@@ -64,6 +65,15 @@ import { HOSTILE_ORIGINAL, LATIN1, MULTIPART_ALTERNATIVE, NESTED_MIXED, THREAD_O
 import * as NL from '../../fixtures/mail/mime/newsletters';
 import { FRIEND_ORIGINAL, GROUP_REPLY_TO, manyAttachments, REPLY_TO_ATTACKER, smallMessage } from '../../fixtures/mail/service/originals';
 import { createMailService as oracleService } from '../../oracle/mail-service-head';
+
+/**
+ * THE NEW SIDE: the facade (the default), or, with VITE_DIFF_SIDE=tool, the same service driven through the tool core
+ * (test/unit/gateway/tool-sides.ts: each method calls its mail_* tool through runToolCore over THIS run's deps and context
+ * and returns the service's result). Same world, same recording, same pinned numbers.
+ */
+function newSideService(deps: AppDeps, sctx: ServiceContext): MailService {
+  return TOOL_SIDE ? toolMailService(deps, sctx, () => facadeService(deps, sctx)) : facadeService(deps, sctx);
+}
 
 // =====================================================================================================================
 // Constants
@@ -115,7 +125,7 @@ function hashBytes(b: Uint8Array | readonly number[]): string {
   return `${b.length}:${h1.toString(16)}:${h2.toString(16)}`;
 }
 
-function canon(v: unknown, seen: Set<unknown> = new Set()): string {
+export function canon(v: unknown, seen: Set<unknown> = new Set()): string {
   if (v === null) return 'null';
   if (v === undefined) return 'undefined';
   const t = typeof v;
@@ -1362,7 +1372,7 @@ export async function runOnce(impl: 'head' | 'facade', c: CaseSpec, faults: Faul
     const deps: AppDeps = { env, cfg, log, state, egress, now: () => clock.t };
     const sctx: ServiceContext = { correlationId: 'cid-test-0001', deadlineAt: clock.t + c.budgetMs, signal: new AbortController().signal, log };
     world.deadlineAt = sctx.deadlineAt;
-    const svc = impl === 'head' ? oracleService(deps, sctx) : facadeService(deps, sctx);
+    const svc = impl === 'head' ? oracleService(deps, sctx) : newSideService(deps, sctx);
     let outcome: string;
     let newField: string | null = null;
     try {
@@ -1452,6 +1462,10 @@ export class Stats {
   readonly unclassified: string[] = [];
   /** Comparisons whose facade result passed the declared projection (Rec.newField 'projected ...'). */
   newFields = 0;
+  /** D6b stage 2, tool side only: divergences of the declared stage-2 classes (stage2Class), by 'class:tool/sub'. */
+  readonly stage2 = new Map<string, number>();
+  /** D6b stage 2, BOTH sides: divergences of the declared fixes (fixAttClass, scopesClass), by 'D-class/shape:tool/sub'. */
+  readonly declared = new Map<string, number>();
 
   add(m: Map<string, number>, k: string, n = 1): void { m.set(k, (m.get(k) ?? 0) + n); }
   /** Adds `o`'s counts and divergences to these (the FULL budget's totals over its per-seed runs). */
@@ -1464,6 +1478,8 @@ export class Stats {
     for (const [mine, theirs] of pairs) for (const [k, v] of theirs) this.add(mine, k, v);
     for (const [k, v] of o.classes) this.classes.set(k, (this.classes.get(k) ?? 0) + v);
     this.newFields += o.newFields;
+    for (const [k, v] of o.stage2) this.add(this.stage2, k, v);
+    for (const [k, v] of o.declared) this.add(this.declared, k, v);
     this.reachable.push(...o.reachable);
     this.unclassified.push(...o.unclassified);
   }
@@ -1551,7 +1567,9 @@ export function successKeys(c: CaseSpec, cls: string): string[] {
  *  oracle and the generator only, never on the code under test). */
 export async function compareCase(c: CaseSpec, faults: Faults, stats: Stats): Promise<Rec> {
   const a = await runOnce('head', c, faults);
+  if (TOOL_SIDE) resetToolSideCalls();
   const b = await runOnce('facade', c, faults);
+  const toolCalls = TOOL_SIDE ? toolSideCalls() : [];
   stats.comparisons++;
   if (c.tamper !== null) stats.corrupted++;
   stats.add(stats.perTool, c.tool);
@@ -1574,16 +1592,321 @@ export async function compareCase(c: CaseSpec, faults: Faults, stats: Stats): Pr
   const diff = REC_FIELDS.filter((f) => a[f] !== b[f]);
   if (diff.length > 0) {
     const where = `${c.label} faults=${faultLabel(faults)} field=${diff[0]!} ${firstDiff(a[diff[0]!], b[diff[0]!]).slice(0, 1500)}`;
+    const sub = `${c.tool}${c.sub === '' ? '' : `/${c.sub}`}`;
     if (c.tamper === null) {
-      stats.reachable.push(where);
+      // D6b stage 2: the declared classes, tried last (the order is stage2Verdict's).
+      const s2 = await stage2Verdict(c, faults, a, b, toolCalls);
+      if (s2 === null) stats.reachable.push(where);
+      else stats.add(s2.fix ? stats.declared : stats.stage2, `${s2.label}:${sub}`);
     } else {
       const cls = classify(c, a, b, diff);
-      stats.add(stats.byTamper, `${c.tamper}->${cls ?? '?'}`);
-      if (cls === null) stats.unclassified.push(`tamper=${c.tamper} ${where}`);
+      const s2 = cls === null ? await stage2Verdict(c, faults, a, b, toolCalls) : null;
+      stats.add(stats.byTamper, `${c.tamper}->${cls ?? s2?.label ?? '?'}`);
+      if (s2 !== null) stats.add(s2.fix ? stats.declared : stats.stage2, `${s2.label}:${sub}`);
+      else if (cls === null) stats.unclassified.push(`tamper=${c.tamper} ${where}`);
       else stats.classes.set(cls, (stats.classes.get(cls) ?? 0) + 1);
     }
   }
   return a;
+}
+
+// =====================================================================================================================
+// D6b stage 2, the tool side (VITE_DIFF_SIDE=tool): the declared classes of the projection run, tried after every class
+// above, each recognised from the INPUT (the lifted call the tool side recorded) and checked strictly:
+//  - D-SCHEMA: the case's one call has a lifted input the tool's schema refuses (an input no client can send that the
+//    service took as it is); the new side refuses invalid_input naming a field of that input and has no storage or network
+//    effect (no state call, no IMAP or SMTP command, no wire byte); the old side served or refused in its own way.
+//  - D-FRESH: the case's one call is a mail_update with moveTo through the core: the destination is resolved against a fresh
+//    listing (a LIST that rewrites the folder cache, never the cache's word). Checked against a CONTROL run of the old side
+//    in the same world with the folder cache emptied (so it lists too), its state fault (if any) placed on the same
+//    operation as the new side's (one later where the control reads the empty cache): every field equal, except that the
+//    new side's state calls are the control's without that one cacheGet(["mail:folders"]), and in `after` the folder-cache
+//    line is the control's when the control wrote the cache, else the case's initial cache. Fault-free in a reachable
+//    state, the old side's own outcome must also equal the control's (the fresh listing changes nothing a caller sees).
+//  - D-SCHEMA(unlisted): a schema-refused input in a configuration where the tool is not listed (a broken declared config:
+//    no binding visible): the core's step 1 answers bare `disabled` before its schema runs; no effect.
+
+const FOLDER_CACHE_GET = 'cacheGet(["mail:folders"])';
+const UNLISTED = 'err BridgeError:{"code":"disabled","detail":{},"name":"BridgeError"}';
+
+/** The declared stage-2 class of a divergence, or null. */
+export async function stage2Class(c: CaseSpec, faults: Faults, a: Rec, b: Rec, calls: readonly ToolSideCall[]): Promise<string | null> {
+  const noEffect = b.stateCalls === 0 && b.imapCommands === 0 && b.smtpCommands === 0 && b.wire === '';
+  const first = b.outcome.split('\n')[0]!;
+  if (noEffect && first.startsWith('err ') && schemaRefusal(calls, first) !== null) return 'D-SCHEMA';
+  // D-SCHEMA, unlisted: the same input in a configuration where the tool is not listed (a broken declared config: no
+  // binding is visible); the wrapper's step 1 answers bare `disabled` before its schema runs.
+  if (noEffect && first === UNLISTED && calls.length === 1 && calls[0]!.route === 'schema') return 'D-SCHEMA(unlisted)';
+  if (calls.length === 1 && calls[0]!.tool === 'mail_update' && calls[0]!.route === 'core' && Object.hasOwn(calls[0]!.lifted, 'moveTo')
+    && await freshControl(c, faults, a, b)) return 'D-FRESH';
+  return null;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// D6b stage 2's declared classes, on BOTH sides (facade and tool): the fixes. Each is recognised from the world or the
+// outcome by its own trigger and checked strictly, and each is tried only after every class above it (the corrupted-cache
+// classes; on the tool side D-SCHEMA, D-SCHEMA(unlisted) and D-FRESH with its control run), in this order:
+//  - D-FIX-ATT: mail_get_attachment's binary-attachment refusal gained a fixed hint. The old outcome is EXACTLY the rendering of
+//    unsupported{reason: binary_attachment}, the new one EXACTLY that error plus `hint` = the fixed text (written out here, not
+//    read from the product), and every other recorded field is equal (the refusal comes after the same fetch on both sides).
+//  - D-SCOPES: per-scope daily caps (scopesClass; the calendar and contacts harnesses' class, ported).
+// Then, on the tool side only, the classes of the core's own order of checks (toolLateClass).
+
+/** D-FIX-ATT's fixed hint, as written in the plan (section 2, row 6); a copy on purpose. */
+const ATT_HINT = 'This attachment is not text, so it cannot be read here. Other attachments of the same email may be text: '
+  + 'mail_get lists each attachment with its type and whether it is readable.';
+/** The recorded outcome of an error, as runOnce writes it. */
+const errorOutcomeOf = (e: BridgeError): string => `err ${canon(e)}\nmsg ${e.name}:${e.message}\nbridge true\ntool ${JSON.stringify(toToolError(e, 'cid'))}`;
+
+/** D-FIX-ATT (strict, see above): the shape, or null. */
+export function fixAttClass(c: CaseSpec, old: Rec, neu: Rec): string | null {
+  if (c.tool !== 'attachment') return null;
+  if (old.outcome !== errorOutcomeOf(new BridgeError('unsupported', { reason: 'binary_attachment' }))) return null;
+  if (neu.outcome !== errorOutcomeOf(new BridgeError('unsupported', { reason: 'binary_attachment', hint: ATT_HINT }))) return null;
+  for (const f of REC_FIELDS) if (f !== 'outcome' && old[f] !== neu[f]) return null;
+  return 'attachment:hint';
+}
+
+// ----- D-SCOPES: per-scope daily caps (an independent reading of the case's configuration; the calendar and contacts class) -----
+
+/** The env variable of each action's account-scope cap (src/core/config.ts names and maxima, read here independently). */
+const SCOPE_ENV: Readonly<Record<string, { readonly variable: string; readonly max: number }>> = Object.freeze({
+  send: { variable: 'LIMIT_SEND_PER_DAY', max: 500 }, drafts: { variable: 'LIMIT_DRAFTS_PER_DAY', max: 1000 },
+  'mail-updates': { variable: 'LIMIT_MAIL_UPDATES_PER_DAY', max: 5000 }, 'mail-trash': { variable: 'LIMIT_MAIL_TRASH_PER_DAY', max: 500 },
+});
+/** The account-scope cap: absent or blank → none; a whole number up to the variable's maximum → that; anything else → 0. */
+function envCapOf(c: CaseSpec, action: string): number | null {
+  const e = SCOPE_ENV[action];
+  const v = e === undefined ? undefined : c.env[e.variable];
+  if (e === undefined || v === undefined || v.trim() === '') return null;
+  return /^\d+$/.test(v.trim()) && Number(v.trim()) <= e.max ? Number(v.trim()) : 0;
+}
+/** A tag cap of the declared configuration on the tag the synthesized iCloud account carries (`personal`); null when the world
+ *  runs in synthesized mode (no declared configuration) or the tag caps nothing. */
+function tagCapOf(c: CaseSpec, action: string): number | null {
+  const d = c.declared as { version?: unknown; tags?: Record<string, { policy?: { dailyCaps?: Record<string, unknown> } }> } | null;
+  if (d === null || typeof d !== 'object' || d.version !== 1) return null;
+  const v = d.tags?.personal?.policy?.dailyCaps?.[action];
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null;
+}
+/** D-SCOPES's trigger, from the WORLD: the items the charge of `action` must name when two scopes cap it (the tag's key with its
+ *  cap, then the account's own key with its cap), or null (one scope or none: today's single call). */
+export function scopeItems(c: CaseSpec, action: string): { readonly key: string; readonly limit: number }[] | null {
+  if (c.declared === null) return null;
+  const t = tagCapOf(c, action);
+  const a = envCapOf(c, action);
+  return t === null || a === null ? null : [{ key: `${action}@t:personal`, limit: t }, { key: action, limit: a }];
+}
+const linesOf = (s: string): string[] => (s === '' ? [] : s.split('\n'));
+const LIMIT_RE = /("limit":)\d+/g;
+const OLD_CHARGE = /^consumeQuota\(\["(send|drafts|mail-updates|mail-trash)",(\d+),(\d+),"utc-day"\]\)$/;
+/** The `quota` warn lines of the charges D-SCOPES judges, as [reason, count] in log order, and the log with each replaced by a mark. */
+function quotaRefusals(logs: string, keys: ReadonlySet<string>): { readonly marked: string[]; readonly seen: [string, number][]; readonly errNames: string[] } {
+  const seen: [string, number][] = [];
+  const errNames: string[] = [];
+  const marked = linesOf(logs).map((l) => {
+    let o: Record<string, unknown> | null = null;
+    try { o = JSON.parse(l) as Record<string, unknown>; } catch { return l; }
+    if (o !== null && o.level === 'error' && o.event === 'quota' && typeof o.reason === 'string' && keys.has(o.reason)) {
+      // a state failure on one of the judged charges: the line, with its errName set aside (see scopesClass)
+      const { errName, ...rest } = o;
+      errNames.push(String(errName));
+      return `<quota-state-error ${JSON.stringify(rest)}>`;
+    }
+    if (o === null || o.level !== 'warn' || o.event !== 'quota' || typeof o.reason !== 'string' || !keys.has(o.reason)) return l;
+    seen.push([o.reason, Number(o.count)]);
+    return '<quota-refusal>';
+  });
+  return { marked, seen, errNames };
+}
+/**
+ * D-SCOPES (strict): every recorded field equal except (a) each multi-scope charge, where the old consumeQuota(bare key, n, min
+ * cap) is exactly one consumeQuotas over scopeItems in that order with amount n; (b) the after-state rows of exactly those quota
+ * keys, which must be the replay's counts when the flows are equal; (c) the `quota` refusal warn lines of those charges, which
+ * must be exactly the replay's (old: the bare key and its count; new: the first refused item's key and count); (d) the outcome
+ * in one of two forms decided by a replay of the per-key counts from the world's starting rows (a tag key starts at zero): both
+ * refuse (or both allow) with the outcome equal or differing only in `limit`, the cap of the first item the replay refuses; or
+ * the old side refuses and the new side proceeds where the replay refuses no item (sub-shape old-refused-new-allowed: the new
+ * side's records then extend the old side's up to the refusal). A state fault placed on a charge leaves that charge uncounted.
+ * Null: not this class.
+ */
+export function scopesClass(c: CaseSpec, faults: Faults, old: Rec, neu: Rec): string | null {
+  if (c.declared === null) return null;
+  const ol = linesOf(old.state);
+  const nl = linesOf(neu.state);
+  const bare = (a: string): number => c.quotas.filter(([k]) => k === a).reduce((s, [, u]) => s + (u > 0 ? u : 0), 0);
+  const oldUsed = new Map<string, number>();
+  const newUsed = new Map<string, number>();
+  const replacedActions: string[] = [];
+  const expectOld: [string, number][] = [];
+  const expectNew: [string, number][] = [];
+  let firstNewRefusal: number | null = null;
+  let oldRefused = false;
+  let newRefused = false;
+  let faulted = false;
+  let divergedAt: number | null = null;
+  for (let i = 0; i < ol.length; i++) {
+    const o = ol[i]!;
+    const n = nl[i];
+    const m = OLD_CHARGE.exec(o);
+    const items = m === null ? null : scopeItems(c, m[1]!);
+    if (m === null || items === null) {
+      if (o !== n) return null;
+      continue;
+    }
+    const action = m[1]!;
+    const amount = Number(m[2]);
+    const want = `consumeQuotas(${canon([items.map((x) => ({ key: x.key, amount, limit: x.limit }))])})`;
+    if (n !== want || Number(m[3]) !== Math.min(...items.map((x) => x.limit))) return null;
+    if (!replacedActions.includes(action)) replacedActions.push(action);
+    if (faults.state !== null && faults.state.at === i) { faulted = true; continue; }
+    const oldHave = oldUsed.get(action) ?? bare(action);
+    const have = (k: string): number => newUsed.get(k) ?? (k === action ? bare(action) : 0);
+    const refusing = items.find((x) => have(x.key) + amount > x.limit);
+    const minCap = Math.min(...items.map((x) => x.limit));
+    const oldNow = oldHave + amount > minCap;
+    if (oldNow) { oldRefused = true; expectOld.push([action, oldHave]); } else oldUsed.set(action, oldHave + amount);
+    if (refusing !== undefined) { newRefused = true; firstNewRefusal ??= refusing.limit; expectNew.push([refusing.key, have(refusing.key)]); }
+    else for (const x of items) newUsed.set(x.key, have(x.key) + amount);
+    // The flows part here: the old side refuses (it cleans up and ends), the new side goes on; judged below.
+    if (oldNow && refusing === undefined) { divergedAt = i; break; }
+  }
+  if (replacedActions.length === 0) return null;
+  const sameBut = (f: RecField): boolean => old[f] === neu[f];
+  const keys = new Set(replacedActions.flatMap((a) => scopeItems(c, a)!.map((x) => x.key)));
+  const logsOld = quotaRefusals(old.logs, keys);
+  const logsNew = quotaRefusals(neu.logs, keys);
+  const quotaRows = (after: string): { rows: Map<string, string>; rest: string } => {
+    const ls = after.split('\n');
+    const at = ls.length - 5;
+    const rows = new Map<string, string>();
+    const kept: string[] = [];
+    for (const r of (ls[at] ?? '').split(';')) {
+      const k = r.slice(0, r.lastIndexOf('='));
+      if ([...keys].some((x) => k.startsWith(`${x}\u0000`))) rows.set(k.slice(0, k.indexOf('\u0000')), r.slice(r.lastIndexOf('=') + 1)); else if (r !== '') kept.push(r);
+    }
+    const rest = ls.map((l, j) => (j === at ? kept.join(';') : l)).join('\n');
+    return { rows, rest };
+  };
+  const oa = quotaRows(old.after);
+  const na = quotaRows(neu.after);
+  if (divergedAt === null && oa.rest !== na.rest) return null;
+  if (oldRefused === newRefused) {
+    if (!oldRefused && old.outcome !== neu.outcome) return null;
+    if (nl.length !== ol.length || !(['wire', 'draws'] as const).every(sameBut)) return null;
+    if (JSON.stringify(logsOld.seen) !== JSON.stringify(expectOld) || JSON.stringify(logsNew.seen) !== JSON.stringify(expectNew)
+      || logsOld.marked.join('\n') !== logsNew.marked.join('\n')) return null;
+    // A state failure on a judged charge: the same error line (reason, cid) on both sides, errName aside; the failure is the same
+    // call's, but a TypeError (the receiver lacks the method) reaches the new side's stateCall, which names it BridgeError.
+    const typed = faulted && faults.state?.kind === 'type';
+    if (JSON.stringify(logsOld.errNames) !== JSON.stringify(typed ? ['TypeError'] : logsNew.errNames)
+      || (typed && JSON.stringify(logsNew.errNames) !== JSON.stringify(['BridgeError']))) return null;
+    if (!faulted) {
+      // the stored counts (a zero is no row): the old side's bare key; the new side's every key of the charges, the replay's
+      const row = (v: number): string | undefined => (v === 0 ? undefined : String(v));
+      for (const a of replacedActions) {
+        if (oa.rows.get(a) !== row(oldUsed.get(a) ?? bare(a))) return null;
+        for (const x of scopeItems(c, a)!) if (na.rows.get(x.key) !== row(newUsed.get(x.key) ?? (x.key === a ? bare(a) : 0))) return null;
+      }
+    }
+    if (old.outcome === neu.outcome) return `${replacedActions.join('+')}:per-scope`;
+    if (!old.outcome.includes('"code":"daily_cap_reached"') || firstNewRefusal === null
+      || old.outcome.replace(LIMIT_RE, `$1${firstNewRefusal}`) !== neu.outcome) return null;
+    return `${replacedActions.join('+')}:refusal-limit`;
+  }
+  // The old side refused, the new side proceeds: the replay must refuse no item at that charge. Up to it every record is equal; the
+  // old side's lines after it (its clean-up: the lease release) are the LAST lines of the new side's, which went on in between.
+  if (divergedAt === null || !oldRefused || newRefused || !old.outcome.includes('"code":"daily_cap_reached"')) return null;
+  const tailOld = ol.slice(divergedAt + 1);
+  const tailNew = nl.slice(divergedAt + 1);
+  if (tailOld.length > tailNew.length || tailOld.some((l, j) => l !== tailNew[tailNew.length - tailOld.length + j])) return null;
+  if (logsOld.seen.length === 0 || JSON.stringify(logsOld.seen) !== JSON.stringify(expectOld) || logsNew.seen.length !== 0) return null;
+  const cut = logsOld.marked.indexOf('<quota-refusal>');
+  if (logsNew.marked.slice(0, cut).join('\n') !== logsOld.marked.slice(0, cut).join('\n')) return null;
+  if (!neu.wire.startsWith(old.wire)) return null;
+  const dr = (r: Rec): number[] => r.draws.split('/').map(Number);
+  if (dr(neu).some((v, j) => v < dr(old)[j]!)) return null;
+  return `${replacedActions.join('+')}:old-refused-new-allowed`;
+}
+
+/**
+ * The tool side's classes of the core's own order of checks (step 1 decides the binding's access before anything is read, step
+ * 3 the schema before the old service's own order of checks), each recognised from the input or the world and tried LAST:
+ *  - D-UNLISTED: the world's declared configuration is the generator's invalid model (version 2: no binding is visible), the call
+ *    made exactly one tool-side call and the new side answered bare `disabled` with no effect and no log line (the tool is not
+ *    listed); the old side did whatever it did (refused its input, failed on the policy, served a read).
+ *  - D-SCHEMA(order): the call made exactly one tool-side call and the new side answered disabled{read_only|op_disabled} (W3, the
+ *    binding's access, step 1) with no effect and no log line, where the old side refused the input invalid_input; every other
+ *    recorded field is equal (the old refusal also had no effect).
+ *  - D-SCHEMA(root): the lifted input is refused by the tool's schema at the ROOT (the product schema's first issue has an empty
+ *    path: the new side names field `arguments`, `schemaRootRefusal`), no effect and no log line; the old side refused the input
+ *    invalid_input naming a field of its own; every other recorded field is equal.
+ */
+const BARE_DISABLED = `err ${canon(new BridgeError('disabled'))}`;
+export function toolLateClass(c: CaseSpec, old: Rec, neu: Rec, calls: readonly ToolSideCall[]): string | null {
+  const noEffect = neu.stateCalls === 0 && neu.imapCommands === 0 && neu.smtpCommands === 0 && neu.wire === '' && neu.logs === '';
+  if (!noEffect || calls.length !== 1) return null;
+  const first = neu.outcome.split('\n')[0]!;
+  if (first === BARE_DISABLED && JSON.stringify(c.declared) === JSON.stringify(DECLARED_VARIANTS.find(([l]) => l === 'broken')![1])) return 'D-UNLISTED';
+  const oldRefusedInput = old.outcome.startsWith('err BridgeError:{"code":"invalid_input"');
+  const onlyOutcome = REC_FIELDS.every((f) => f === 'outcome' || old[f] === neu[f]);
+  if (/^err BridgeError:\{"code":"disabled","detail":\{"reason":"(?:read_only|op_disabled)"\}/.test(first) && oldRefusedInput && onlyOutcome) return 'D-SCHEMA(order)';
+  if (oldRefusedInput && onlyOutcome && schemaRootRefusal(calls, first) !== null) return 'D-SCHEMA(root)';
+  return null;
+}
+
+/**
+ * The stage-2 verdict of a divergence, in the order of this section's headers: on the tool side stage2Class (D-SCHEMA,
+ * D-SCHEMA(unlisted), D-FRESH with its control run); on both sides the fixes (D-FIX-ATT, D-SCOPES: `fix`); on the tool side last
+ * toolLateClass. Null: none of them.
+ */
+async function stage2Verdict(c: CaseSpec, faults: Faults, a: Rec, b: Rec, calls: readonly ToolSideCall[]): Promise<{ label: string; fix: boolean } | null> {
+  const first = TOOL_SIDE ? await stage2Class(c, faults, a, b, calls) : null;
+  if (first !== null) return { label: first, fix: false };
+  const att = fixAttClass(c, a, b);
+  if (att !== null) return { label: `D-FIX-ATT/${att}`, fix: true };
+  const sc = scopesClass(c, faults, a, b);
+  if (sc !== null) return { label: `D-SCOPES/${sc}`, fix: true };
+  const late = TOOL_SIDE ? toolLateClass(c, a, b, calls) : null;
+  return late === null ? null : { label: late, fix: false };
+}
+
+/** The `after` cache line of the case's initial state (the folder cache runOnce seeds, at T0, as runOnce records it). */
+async function initialCacheLine(c: CaseSpec): Promise<string> {
+  const f = new FakeState({ now: () => T0 });
+  if (c.cache !== null) {
+    const v = encodeFolderCache(c.cache);
+    if (v !== null) await f.cachePut('mail:folders', v, 600);
+  }
+  return [...f.cache].map(([k, v]) => `${k}=${v.value}@${v.expiresAt}`).join(';');
+}
+
+/** D-FRESH's control run (see above): true when the new side is the emptied-cache old side minus its folder-cache read. */
+async function freshControl(c: CaseSpec, faults: Faults, a: Rec, b: Rec): Promise<boolean> {
+  const cc: CaseSpec = { ...c, cache: null };
+  const base = await runOnce('head', cc, NO_FAULTS);
+  const p = base.state.split('\n').indexOf(FOLDER_CACHE_GET);
+  if (p < 0) return false;
+  const f: Faults = faults.state === null ? faults : { ...faults, state: { ...faults.state, at: faults.state.at < p ? faults.state.at : faults.state.at + 1 } };
+  const ctl = f === NO_FAULTS ? base : await runOnce('head', cc, f);
+  if (faults === NO_FAULTS && c.tamper === null && a.outcome !== ctl.outcome) return false;
+  for (const k of REC_FIELDS) if (k !== 'state' && k !== 'after' && ctl[k] !== b[k]) return false;
+  // `after`: equal except the folder-cache line (its third line from the end), which on the new side must be the control's
+  // when the control wrote the cache (a cachePut or cacheDelete of mail:folders that was not the faulted call: the last
+  // write decides, whatever the start), else the case's own initial cache (the control started from an emptied one).
+  const wrote = ctl.state.split('\n').some((l, j) => (l.startsWith('cachePut(["mail:folders"') || l.startsWith('cacheDelete(["mail:folders"'))
+    && !(f.state !== null && f.state.at === j));
+  const ca = ctl.after.split('\n');
+  const na = b.after.split('\n');
+  if (ca.length !== na.length || ca.length < 5) return false;
+  const at = ca.length - 3;
+  for (let j = 0; j < ca.length; j++) if (j !== at && ca[j] !== na[j]) return false;
+  if (na[at] !== (wrote ? ca[at] : await initialCacheLine(c))) return false;
+  const lines = ctl.state.split('\n');
+  const i = lines.indexOf(FOLDER_CACHE_GET);
+  if (i < 0) return false;
+  lines.splice(i, 1);
+  return lines.join('\n') === b.state;
 }
 
 /** A base case and its fault variants: faults at random positions of the fault-free run's commands and state calls (at

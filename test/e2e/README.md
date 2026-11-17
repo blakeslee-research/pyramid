@@ -6,8 +6,9 @@ refused, and a startup crash caused by generating random numbers at module load)
 
 | Command | What runs | Time |
 |---|---|---|
-| `pnpm run test:e2e` | `test/e2e/mcp.test.ts` and `test/e2e/canary.test.ts` in workerd (vitest workers pool, `vitest.e2e.config.ts`) | ~10 s |
+| `pnpm run test:e2e` | `test/e2e/{mcp,linked,mail-unsubscribe,canary}.test.ts` in workerd (vitest workers pool, `vitest.e2e.config.ts`) | ~30 s |
 | `pnpm run test:boot` | `test/e2e/boot-smoke.sh`: a real `wrangler dev --local` boot, checked with `curl` | ~10 s |
+| `pnpm run test:rehearsal` | `test/e2e/rollback-rehearsal.sh`: the previous deploy step and this tree on one persisted store, old, new, old, new (see its header for what it covers) | ~2 min |
 
 Invoke scripts with `pnpm run …`; `pnpm deploy` is a built-in pnpm command, not the `deploy` script.
 
@@ -20,7 +21,7 @@ Everything behind it is real code:
 - `@cloudflare/workers-oauth-provider` on the test KV binding;
 - the `BridgeState` Durable Object;
 - the MCP handler and the SDK;
-- the real mail, calendar and contacts services;
+- the real tool layer (`src/gateway/tools.ts`) and the real mail, calendar and contacts categories and connectors behind it;
 - the real egress (`createEgress`), so the host pin, header allowlist, redirect checks and credential placement all
   run.
 
@@ -33,9 +34,11 @@ Only the outermost I/O is replaced:
   writes is checked. Composed messages are predictable because the Message-ID UUID is pinned per call and the
   services get a fixed clock.
 
-The I/O fakes enter through the documented test seam, `app.ts` `__setServicesFactoryForTest` (test mode only). The
-installed factory calls the **real** registry, `createServices`, with the app's own dependencies, and changes only
-`deps.egress` (the real egress over the fakes) and `deps.now`. No production code path is bypassed.
+The I/O fakes enter through the documented test seam, `app.ts` `__setCallDepsForTest` (test mode only). The tool layer
+still builds its own per-call dependencies and service state (the observe-mode checked egress, the realm check); the
+installed function receives the app's dependencies and changes only `deps.egress` (the real egress over the fakes) and
+`deps.now`. No production code path is bypassed. No end-to-end test uses the fake-services seam
+(`__setServicesFactoryForTest`, which a later clean-up step removes).
 
 Each scenario (`World.create()`) also gets the following:
 
@@ -55,7 +58,7 @@ actions) reuse `test/unit/auth/helpers.ts`, with `SoftAuthenticator` as the pass
 | **First-time story.** Unauthenticated `/mcp` gets 401 with `resource_metadata`, no service is built and nothing leaves the Worker. Both metadata documents (no `registration_endpoint`, no CIMD field). Setup token and passkey enrollment, then OAuth client creation and arming. Authorization code flow with PKCE S256 and `resource`, consent with a UV passkey, and the `iss` parameter. Code exchange (900 s, scope `mcp`), then `tools/list`. A replayed code is refused and revokes the grant. | 1, 3, 4, 5, 6, 8, 11, 12, 45, 52, 57 |
 | An approval without arming is refused (`not_armed`), and only after the passkey. | 45, 53 |
 | **Protocol forms.** 2026-07-28 `server/discover` (cache hints), `tools/list` and `tools/call` with `_meta` and the headers. A 2025-era client (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`, with and without the version header, and with a client-sent session id). The mismatched-header client and missing headers. GET/DELETE give 405, a batch gives -32600, a foreign `Origin` gives 403, OPTIONS gives 405, and `/mcp/x` gives 404. | 16, 32, 35, 41 |
-| **All 19 tools**, each checked for result shape: one JSON text block, the per-response `⟦untrusted⟧` nonce, no forged marker in the data, and every string sanitized. Hostile mail (zero-width, bidi, forged marker) comes back sanitized. `mail_get` and attachments are read without marking anything read (EXAMINE, BODY.PEEK). | 30, 36 |
+| **All 20 tools**, each checked for result shape (D6b contract: second-format ids, `account` on every write, `{items, sources, partial, nextCursor}` from the read tools, `account` and `tags` after `id`): one JSON text block, the per-response `⟦untrusted⟧` nonce, no forged marker in the data, and every string sanitized. Hostile mail (zero-width, bidi, forged marker) comes back sanitized. `mail_get` and attachments are read without marking anything read (EXAMINE, BODY.PEEK). | 30, 36 |
 | **Outbound gates.** A send to an allowlisted recipient produces exactly one `RCPT TO` and one Sent copy. A send to a non-allowlisted recipient opens no SMTP connection and APPENDs a draft, with the gate in the result. A reply to an original with an attacker Reply-To becomes a draft. `mail_update` into Drafts or Sent is refused before any mailbox is touched (review D-2). | 18, 21, 44 |
 | **Calendar.** A create with allowlisted attendees writes ORGANIZER and ATTENDEE. A create with a non-allowlisted attendee is written without attendees, and the result says who was removed. A write to a shared calendar is refused with zero PUTs. Update and delete take a backup before writing, and the backup exists at the moment the DELETE arrives. A delete consumes the `deletes` quota. A respond to an `@me.com` invitation sets PARTSTAT. | 20, 42, 47 |
 | **Contacts.** Replacing an email on a card the bridge did not create, renaming it, and creating a duplicate name are each refused with zero PUTs. A delete takes a backup first and consumes both quotas. PHOTO URLs are never fetched. | 24, 46, 47 |
@@ -67,6 +70,21 @@ actions) reuse `test/unit/auth/helpers.ts`, with `SoftAuthenticator` as the pass
 | **Revoke-all and client rotation.** Revoke-all rejects the old access and refresh tokens at once, and a fresh authorization works. After client rotation the old client is refused at `/token` and on `/mcp` and cannot start an authorization; the new client can. | 12, 57 |
 | **Fail closed.** No token, garbage tokens and forged tokens of the issued shape produce zero egress (no `fetch`, no socket, no DAV request) and never build a service. Three upstream authentication failures open the circuit, after which there is no Apple contact for mail, calendar or contacts until the owner resets it. | 1, 15, 51 |
 | **Review D-1.** An event whose RRULE can never occur must not crash or hang `calendar_list_events`. The other events are listed, and the hostile series is reported as skipped and contributes only its stored component (flagged `recurrenceUnexpanded`). A sentinel in ical.js turns an unbounded loop into a quick failure, so the suite cannot hang. This is a normal passing test; the fix is `src/protocols/ical/rrule-safety.ts`. | — |
+| **Tool contract (D6b).** `tools/list` is exactly the 20 tools in order, with no account, label or tag in any description or schema, and the same text whatever the capability switches. `accounts_list` and the reshaped `account_info` (accounts with status and health, limits and usage per scope). A read tool given `account` and a write without `account` are `invalid_input`; an unknown account or tag is refused. First-format ids and a `p1.` cursor answer `stale_id{legacy_format}` with nothing sent upstream. An idempotent write replayed returns the stored result with second-format ids and writes once. | 80, 81, 82, 96 |
+| **`p2.` paging.** `mail_search` over three IMAP pages and `contacts_search` over three pages with a server-held cursor: every item once, in order. The cursor is refused (`invalid_input{cursor}`) for another query, another tool, a tampered handle and an absent one, without any upstream contact, and still works afterwards. | 89 |
+
+## `linked.test.ts` and `mail-unsubscribe.test.ts`
+
+`linked.test.ts` runs the Microsoft 365 and Gmail accounts end to end against `FakeLinked` (the providers' HTTP endpoints
+are the only fakes): one `mail_search` over both work accounts (`accounts: ['m365', 'gmail']`) with `received` order,
+account and tags after the id and null `answered`/`sizeBytes`, reads by id, a partial fan-out with one account unlinked,
+`accounts_list` and `account_info` with link status, work accounts read-only (a write is `disabled`, another account's id
+in a write is `cross_account_reference`), no secret in any response or log, and a `tools/list` identical with and without
+linked accounts.
+
+`mail-unsubscribe.test.ts` drives `mail_get` and `mail_search` over constructed newsletters: the `unsubscribe` field and
+its validator (identical duplicate headers collapse; different ones give no field), link markers, body cuts and the
+published `mail_get` description. Every message id it passes is read from one `mail_search` first.
 
 ## `canary.test.ts`: the whole-run leak canary (SEC-31, SEC-33)
 
@@ -132,6 +150,16 @@ challenge may name `http://127.0.0.1:<port>`. The exact `https://<host>` value i
 wrongly, while a module is being evaluated: `crypto.getRandomValues`, `crypto.randomUUID`, `crypto.subtle.*`, the
 project's random and crypto helpers, timers, and clocks. When the rule is unsure it does not report, so the boot smoke
 remains the backstop for blocks it cannot classify, IIFEs and class static initialisers.
+
+## `rollback-rehearsal.sh`: the one-step rollback
+
+Runs the previous deploy step (default `24c834c`, D6a) and this tree (D6b) on ONE persisted store: old, new, old, new. It
+checks the schema, the control row and the lockout at every step, and carries two D6b rows across the rollback: a `p2.`
+cursor row and an idempotency row whose stored result is in the first id format. Under D6a it shows the key replays
+without running the write, the second-format ids are accepted as input, the cursor row reads and a `p2.` cursor is
+refused with `invalid_input{cursor}`. It cannot drive `/mcp` (the owner's passkey is needed), so those rows are made by
+each tree's own functions through a Worker entry generated in the throwaway directory; its header lists what is not
+covered. It leaves no worktree, branch or directory behind.
 
 ## What these tests do not cover
 

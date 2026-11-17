@@ -1,20 +1,34 @@
-// account_info (DESIGN §7 tool 1). Always listed; makes no iCloud calls (Durable Object reads only).
+// account_info (DESIGN §7 tool 1; D6b plan §2 row 1, owner decision 1) and the registration of accounts_list
+// (src/mcp/tools/accounts.ts). Always listed; account_info calls no provider (configuration and Durable Object reads
+// only) and is not enveloped. Everything per account is limited to the accounts the grant sees (SEC-103); global-scope
+// limits and usage appear only for a grant that sees everything (tags '*', every grant in D6b).
 import type { McpServer } from '@modelcontextprotocol/server';
-import { FAMILIES, LINKED_FAMILY, LINKED_PROVIDERS, type Config, type Family } from '../../core/config';
-import type { DailyQuotaKey } from '../../core/state';
-import { EmptyInput } from '../schemas';
+import { LEGACY_ACCOUNT } from '../../config/binding-policy';
+import { getGatewayConfigFor } from '../../config/load';
+import type { GatewayConfig } from '../../config/schema';
+import { policyForBinding, type CapScope } from '../../core/policy';
+import type { DailyQuotaKey, ScopedDailyQuotaKey } from '../../core/state';
+import { bindingStatuses, visibleBindings, type GrantView, type VisibleBinding } from '../../gateway/accounts';
+import type { AccountId } from '../../gateway/contract';
+import { encodeGlobalId } from '../../gateway/ids';
+import { quotaKeyFor, type StateQuotaAction } from '../../state/state-keys';
+import { AccountsListInput, EmptyInput } from '../schemas';
 import { READ_ONLY, registerBridgeTool, type ToolDeps } from '../server';
+import { ACCOUNTS_LIST_DESCRIPTION, ACCOUNTS_LIST_TITLE, accountsList } from './accounts';
 
-/** Each per-day action: its counter, its usageToday field, and the `limits` field holding its optional cap. */
-const USAGE: readonly { key: DailyQuotaKey; field: string; limit: keyof Config['limits'] }[] = [
-  { key: 'send', field: 'send', limit: 'sendPerDay' },
-  { key: 'drafts', field: 'drafts', limit: 'draftsPerDay' },
-  { key: 'mail-updates', field: 'mailUpdates', limit: 'mailUpdatesPerDay' },
-  { key: 'mail-trash', field: 'mailTrash', limit: 'mailTrashPerDay' },
-  { key: 'calendar-writes', field: 'calendarWrites', limit: 'calendarWritesPerDay' },
-  { key: 'contact-writes', field: 'contactWrites', limit: 'contactWritesPerDay' },
-  { key: 'deletes', field: 'deletes', limit: 'deletesPerDay' },
+/** Each per-day action: its quota action, its usageToday field, and its limits field. */
+const USAGE: readonly { action: StateQuotaAction; field: string; limit: string }[] = [
+  { action: 'send', field: 'send', limit: 'sendPerDay' },
+  { action: 'drafts', field: 'drafts', limit: 'draftsPerDay' },
+  { action: 'mail-updates', field: 'mailUpdates', limit: 'mailUpdatesPerDay' },
+  { action: 'mail-trash', field: 'mailTrash', limit: 'mailTrashPerDay' },
+  { action: 'calendar-writes', field: 'calendarWrites', limit: 'calendarWritesPerDay' },
+  { action: 'contact-writes', field: 'contactWrites', limit: 'contactWritesPerDay' },
+  { action: 'deletes', field: 'deletes', limit: 'deletesPerDay' },
 ];
+
+/** The grant view of a request without ToolDeps.grant (tests only): every v1 grant sees everything in D6b (D7a narrows). */
+const ALL: GrantView = { tags: '*' };
 
 const pad = (n: number, w = 2): string => String(n).padStart(w, '0');
 
@@ -37,86 +51,187 @@ export function localIso(ms: number, timeZone: string): string {
   }
 }
 
-async function accountInfo(t: ToolDeps): Promise<unknown> {
+function errName(e: unknown): string {
+  return e instanceof Error ? e.constructor.name : typeof e;
+}
+
+/** A fresh limits row of one scope: every field null (no limit set). */
+function emptyLimits(): Record<string, number | null> {
+  const row: Record<string, number | null> = {};
+  for (const u of USAGE) row[u.limit] = null;
+  return row;
+}
+
+/**
+ * The daily limits per scope ("account:<id>", and "global" / "tag:<t>" only where a policy caps an action on two or
+ * more scopes for an account). An action capped on at most one scope is charged on the account's own counter
+ * (src/gateway/quotas.ts chargeQuota), so its limit is shown on the account's scope: in synthesized mode that is
+ * today's LIMIT_*_PER_DAY values under "account:icloud". Global scopes are dropped for a grant that does not see
+ * everything (SEC-103).
+ */
+function limitsByScope(model: GatewayConfig | null, accounts: readonly AccountId[], bindings: readonly VisibleBinding[],
+  grant: GrantView): Record<string, Record<string, number | null>> {
+  const out: Record<string, Record<string, number | null>> = {};
+  for (const a of accounts) out[`account:${a}`] = emptyLimits();
+  if (model === null) return out;
+  const setMin = (scope: string, field: string, limit: number): void => {
+    if (scope === 'global' && grant.tags !== '*') return;
+    const row = out[scope] ?? (out[scope] = emptyLimits());
+    const prev = row[field];
+    row[field] = prev === null || prev === undefined ? limit : Math.min(prev, limit);
+  };
+  for (const a of accounts) {
+    const caps = bindings.filter((b) => b.account === a).flatMap((b) => {
+      try {
+        return [...(policyForBinding(model, a, b.category)?.caps ?? [])];
+      } catch {
+        return [];
+      }
+    });
+    for (const u of USAGE) {
+      const mine = caps.filter((c) => c.action === u.action);
+      const scopes = new Set<CapScope>(mine.map((c) => c.scope));
+      for (const c of mine) setMin(scopes.size <= 1 ? `account:${a}` : c.scope, u.limit, c.limit);
+    }
+  }
+  return out;
+}
+
+/** The counter key of `action` on `scope` (bare for account:icloud, exactly today's keys). */
+function usageKey(scope: string, action: StateQuotaAction): DailyQuotaKey | ScopedDailyQuotaKey {
+  return quotaKeyFor(scope as CapScope, action) as DailyQuotaKey | ScopedDailyQuotaKey;
+}
+
+async function accountInfo(t: ToolDeps, grant: GrantView): Promise<unknown> {
   const { cfg, state, log } = t.deps;
   const cid = t.scope.correlationId;
   const now = t.deps.now();
 
-  // Today's usage of every per-day action, capped or not (a read of the counter; null = the read failed).
-  const usageToday: Record<string, number | null> = {};
-  await Promise.all(USAGE.map(async (u) => {
-    try {
-      usageToday[u.field] = (await state.countQuota(u.key, 0)).used;
-    } catch (e) {
-      usageToday[u.field] = null;
-      log.warn('quota', { cid, tool: 'account_info', errName: e instanceof Error ? e.constructor.name : typeof e });
+  const bindings = visibleBindings(t.deps, grant);
+  const accounts: AccountId[] = [];
+  for (const b of bindings) if (!accounts.includes(b.account)) accounts.push(b.account);
+
+  let model: GatewayConfig | null = null;
+  try {
+    model = getGatewayConfigFor(t.deps.env, cfg);
+  } catch {
+    model = null;
+  }
+  const limits = limitsByScope(model, accounts, bindings, grant);
+
+  // Today's usage of every per-day action on every scope shown, capped or not (a read of the counter; null = it failed).
+  const usageToday: Record<string, Record<string, number | null>> = {};
+  const reads: Promise<void>[] = [];
+  for (const scope of Object.keys(limits)) {
+    const row: Record<string, number | null> = {};
+    for (const u of USAGE) row[u.field] = null;
+    usageToday[scope] = row;
+    for (const u of USAGE) {
+      reads.push((async () => {
+        try {
+          row[u.field] = (await state.countQuota(usageKey(scope, u.action), 0)).used;
+        } catch (e) {
+          row[u.field] = null;
+          log.warn('quota', { cid, tool: 'account_info', errName: errName(e) });
+        }
+      })());
     }
+  }
+
+  // Per-account health (one Durable Object read for every account shown; null fields when it failed).
+  type Health = { circuitOpen: boolean | null; lastOkAt: string | null; lastErrorCode: string | null };
+  const health = new Map<AccountId, Health>();
+  const healthRead = (async () => {
+    if (accounts.length === 0) return;
+    try {
+      const rows = await state.healthFor(accounts.slice(0, 32));
+      for (const h of rows) {
+        health.set(h.account, {
+          circuitOpen: h.circuit.open,
+          lastOkAt: h.lastOkAt === null ? null : new Date(h.lastOkAt).toISOString(),
+          lastErrorCode: h.lastErrorCode,
+        });
+      }
+    } catch (e) {
+      log.warn('audit', { cid, tool: 'account_info', reason: 'health', errName: errName(e) });
+    }
+  })();
+
+  // Per-account status: the first binding status that is not ok, in category order (null when it could not be read).
+  // The Durable Object is read once per kind for every binding (one linkList per call, as before D6b).
+  const statusRead = bindingStatuses(t.deps, bindings).then((all) => accounts.map((a) => {
+    const statuses = all.filter((_, i) => bindings[i]!.account === a);
+    if (statuses.some((s) => s === null)) return null;
+    return statuses.find((s) => s !== 'ok') ?? 'ok';
   }));
 
-  let circuitOpen: boolean | null = t.scope.control?.circuit.open ?? null;
-  if (circuitOpen === null) {
-    try {
-      circuitOpen = (await state.getControl()).circuit.open;
-    } catch {
-      circuitOpen = null;
-    }
-  }
+  await Promise.all([...reads, healthRead]);
+  const statuses = await statusRead;
 
-  const capabilities = {} as Record<Family, boolean>;
-  for (const f of FAMILIES) capabilities[f] = cfg.effective[f] === true;
+  const accountRows = accounts.map((a, i) => {
+    const mine = bindings.filter((b) => b.account === a);
+    return {
+      account: a,
+      label: mine[0]?.label ?? a,
+      address: mine.find((b) => b.address !== null)?.address ?? null,
+      status: statuses[i] ?? null,
+      health: health.get(a) ?? { circuitOpen: null, lastOkAt: null, lastErrorCode: null },
+    };
+  });
 
-  // The mail accounts the mail read tools can reach (§14). Linked accounts: whether the owner has linked them (a DO
-  // read of the per-account `links` table, where the account id of kind p is p; null when it failed). Nothing here
-  // contacts a provider.
-  let links: { account: string; linkedAt: number }[] | null = null;
-  if (LINKED_PROVIDERS.some((p) => cfg.effective[LINKED_FAMILY[p]])) {
-    try {
-      links = await state.linkList();
-    } catch (e) {
-      log.warn('audit', { cid, tool: 'account_info', reason: 'linked_list', errName: e instanceof Error ? e.constructor.name : typeof e });
+  // The shared iCloud calendars writes may change (owner config), as second-format calendar ids; only when the grant
+  // sees the iCloud calendar.
+  const sharedVisible = bindings.some((b) => b.account === LEGACY_ACCOUNT && b.category === 'calendar');
+  const writableSharedCalendars: string[] = [];
+  if (sharedVisible) {
+    for (const id of cfg.calendarWriteShared) {
+      try {
+        writableSharedCalendars.push(encodeGlobalId('calendar', LEGACY_ACCOUNT, id));
+      } catch {
+        // an id the encoder cannot map is left out (config validated it as a calendar id)
+      }
     }
-  }
-  const mailAccounts: Record<string, unknown>[] = [];
-  if (cfg.effective['mail.read'] || cfg.effective['mail.write'] || cfg.effective['mail.send']) {
-    mailAccounts.push({ account: 'icloud', address: cfg.mail?.address ?? null, access: cfg.effective['mail.read'] ? 'read-write' : 'write-only' });
-  }
-  for (const p of LINKED_PROVIDERS) {
-    if (!cfg.effective[LINKED_FAMILY[p]]) continue;
-    const link = links?.find((l) => l.account === p);
-    mailAccounts.push({
-      account: p, address: cfg.linked[p]?.address ?? null, access: 'read-only',
-      linked: links === null ? null : link !== undefined,
-      linkedAt: link === undefined ? null : new Date(link.linkedAt).toISOString(),
-    });
+    writableSharedCalendars.sort();
   }
 
   return {
     now: new Date(now).toISOString(),
     ownerTimeZone: cfg.timeZone,
     nowLocal: localIso(now, cfg.timeZone),
-    mailAddress: cfg.mail?.address ?? null,
-    mailAccounts,
-    capabilities,
+    accounts: accountRows,
     outboundAllowlist: [...cfg.allowlist].sort(),
-    writableSharedCalendars: [...cfg.calendarWriteShared].sort(),
-    // Each optional daily cap as its number (0 = none allowed) or null: no limit configured for that action.
-    limits: { ...cfg.limits },
+    writableSharedCalendars,
+    // Per scope, each optional daily cap as its number (0 = none allowed) or null: no limit configured for that action.
+    limits,
     usageToday,
-    health: { circuitOpen, configProblems: [...cfg.problems] },
+    configProblems: [...cfg.problems],
   };
 }
 
+export const ACCOUNT_INFO_DESCRIPTION = 'Current date and time and the owner\'s time zone; the accounts you can use (accounts: account, '
+  + 'label, address, status and health); the outbound allowlist (read-only); the shared calendars writes may change '
+  + '(writableSharedCalendars); and, per scope (for example "account:" followed by an account id), today\'s usage of each write '
+  + 'action (usageToday) and its daily limit (limits; null means the owner has set no limit). Calls no mail, calendar or '
+  + 'contacts provider. Call accounts_list for each account\'s categories, tags and access.';
+
+/** account_info, then accounts_list: the two tools listed for every configuration and grant, before the category tools. */
 export function registerAccountTools(server: McpServer, t: ToolDeps): void {
   registerBridgeTool(server, t, {
     name: 'account_info',
     title: 'Account and bridge status',
-    description: 'Current date and time, the owner\'s time zone, the mail accounts (mailAccounts: iCloud and any linked, read-only work accounts), enabled capabilities, the outbound allowlist (read-only), '
-      + 'today\'s usage of each write action (usageToday) and its daily limit (limits; null means the owner has set no limit). '
-      + 'Makes no iCloud calls.',
+    description: ACCOUNT_INFO_DESCRIPTION,
     family: 'always',
     annotations: READ_ONLY,
     input: EmptyInput,
-    write: false,
-    run: () => accountInfo(t),
+    run: () => accountInfo(t, t.grant ?? ALL),
+  });
+  registerBridgeTool(server, t, {
+    name: 'accounts_list',
+    title: ACCOUNTS_LIST_TITLE,
+    description: ACCOUNTS_LIST_DESCRIPTION,
+    family: 'always',
+    annotations: READ_ONLY,
+    input: AccountsListInput,
+    run: (i) => accountsList(t, t.grant ?? ALL, i.category),
   });
 }

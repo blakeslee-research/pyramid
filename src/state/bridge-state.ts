@@ -21,7 +21,7 @@
 // Schema v4 (GATEWAY-DESIGN §13.1, deploy D3) adds per-account rows with methods that have no caller yet (their first
 // callers ship in D4b, SEC-105): `circuits` (breaker and health per account; at most 256 rows), `links` (per-account
 // OAuth links, sealed tokens only; at most 64 rows), `card_index2` (per-account contact index), an optional `account`
-// on audit and backup rows, and the `cursors` and `grant_views` tables (created; D6a adds cursorPut and cursorTake over `cursors`, with no caller yet; `grant_views` is not yet used). The live `icloud`
+// on audit and backup rows, and the `cursors` and `grant_views` tables (created; D6a adds cursorPut and cursorTake over `cursors`, whose first caller is D6b's `p2.` cursors in src/gateway/cursors.ts; D6b adds grantViewPut and grantViewGet over `grant_views`, with no caller yet, first caller D7a). The live `icloud`
 // account (the legacy alias, §13.5) keeps today's rows: its breaker in `control`, its index in `card_index`, NULL
 // account columns.
 //
@@ -89,6 +89,23 @@ const MAX_CURSOR_STATE = 65_536;
 const MAX_CURSOR_ROWS = 5_000;
 /** The alarm deletes at most this many expired `cursors` rows per run (the rest go on the next run; `cursorTake` ignores expired rows). */
 const CURSOR_SWEEP_LIMIT = 1_000;
+// Schema v4 `grant_views` (GATEWAY-DESIGN §13.1, §13.7; deploy D6b ships the two methods with no caller, first caller
+// D7a): one row per (grant, config hash) in the v4 columns (grant_id, config_hash, view_json, computed_at = the last
+// put or get; `widened` keeps its default 0, unused).
+/** A grant id the grant-view rows accept: the owner page's grant-id rule (the provider's 16-character ids fit it). */
+const GRANT_VIEW_GRANT_RE = /^[A-Za-z0-9_-]{1,64}$/;
+/** A config hash: 64 lowercase hex characters (a SHA-256). */
+const GRANT_VIEW_HASH_RE = /^[0-9a-f]{64}$/;
+/** `view` is JSON text of at most this many characters (16 KiB, UTF-16 code units as MAX_CURSOR_STATE). */
+const MAX_GRANT_VIEW = 16_384;
+/** At most this many rows per grant (the oldest `computed_at` beyond it is evicted, never the row just written). */
+const MAX_GRANT_VIEWS_PER_GRANT = 8;
+/** At most this many rows in total (the oldest beyond it are evicted, never the row just written). */
+const MAX_GRANT_VIEW_ROWS = 1_024;
+/** Rows neither put nor read for this long are swept by the alarm. */
+const GRANT_VIEW_UNUSED_MS = 400 * 86_400_000;
+/** The alarm deletes at most this many unused grant-view rows per run. */
+const GRANT_VIEW_SWEEP_LIMIT = 1_000;
 /** The error code a failed authentication records as an account's last error. */
 const AUTH_FAILED_CODE = 'upstream_auth_failed';
 
@@ -321,8 +338,9 @@ function chunks(s: string, size: number): string[] {
 // its contact index in `card_index`, NULL account columns; old and new code never disagree about where a row lives.
 // v4's last statement records min_reader 3, so the D2 code (three migrations) still opens the store after a one-step
 // rollback; without it the absent row would read as 4 and that rollback would lock the owner out. `cursors` and
-// `grant_views` are created by v4 (one schema step) but have no methods yet; their methods, and their alarm-sweep
-// bounds, ship one deploy before their first callers.
+// `grant_views` are created by v4 (one schema step); their methods and alarm-sweep bounds shipped one deploy before their
+// first callers: cursorPut/cursorTake in D6a (first caller D6b, src/gateway/cursors.ts), grantViewPut/grantViewGet in D6b
+// (no caller yet; first caller D7a).
 // Schema v5 (owner decisions 43-44, deploy D4c-0b) is purely additive too: one guarded add-column step gives `control` the
 // column `mail_remove_to TEXT NOT NULL DEFAULT 'archive'` (the only insert into `control` is v1's `(id)`, so older code
 // that writes the row gets the default), and the insert that does nothing on conflict keeps min_reader at 3 (on a v4
@@ -640,6 +658,8 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
     this.#sql.exec('DELETE FROM idem WHERE expires_at <= ?', t);
     this.#sql.exec('DELETE FROM cache WHERE expires_at <= ?', t);
     this.#sql.exec('DELETE FROM cursors WHERE rowid IN (SELECT rowid FROM cursors WHERE expires_at <= ? LIMIT ?)', t, CURSOR_SWEEP_LIMIT);
+    this.#sql.exec('DELETE FROM grant_views WHERE rowid IN (SELECT rowid FROM grant_views WHERE computed_at <= ? LIMIT ?)',
+      t - GRANT_VIEW_UNUSED_MS, GRANT_VIEW_SWEEP_LIMIT);
     this.#sql.exec('UPDATE control SET connect_armed_until = NULL WHERE id = 1 AND connect_armed_until <= ?', t);
     this.#pruneRetention(t);
   }
@@ -1604,6 +1624,52 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
       const r = this.#first<{ state: string }>(
         'SELECT state FROM cursors WHERE handle = ? AND grant_id = ? AND tool = ? AND qhash = ? AND expires_at > ?', h, g, tl, q, this.#now());
       return r === undefined ? null : r.state;
+    });
+  }
+
+  // ----- schema v4 `grant_views`: a grant's computed view per config hash; no caller yet (first caller D7a) -----
+
+  /** Upserts the view of (grant, configHash); bounds: 8 rows per grant, 1,024 in total (oldest evicted, never this row). */
+  async grantViewPut(grant: string, configHash: string, view: string): Promise<void> {
+    const g = keyArg<string>(grant, (x) => typeof x === 'string' && GRANT_VIEW_GRANT_RE.test(x), 'grant');
+    const h = keyArg<string>(configHash, (x) => typeof x === 'string' && GRANT_VIEW_HASH_RE.test(x), 'configHash');
+    const v = str(view, 'view', MAX_GRANT_VIEW);
+    try {
+      JSON.parse(v);
+    } catch {
+      throw invalidArg('view');
+    }
+    this.#tx(() => {
+      const t = this.#now();
+      this.#sql.exec(`INSERT INTO grant_views (grant_id, config_hash, view_json, computed_at) VALUES (?, ?, ?, ?)
+        ON CONFLICT (grant_id, config_hash) DO UPDATE SET view_json = excluded.view_json, computed_at = excluded.computed_at`, g, h, v, t);
+      const mine = this.#first<{ n: number }>('SELECT count(*) AS n FROM grant_views WHERE grant_id = ?', g)!.n;
+      if (mine > MAX_GRANT_VIEWS_PER_GRANT) {
+        this.#sql.exec(`DELETE FROM grant_views WHERE rowid IN (SELECT rowid FROM grant_views WHERE grant_id = ? AND config_hash != ?
+          ORDER BY computed_at, rowid LIMIT ?)`, g, h, mine - MAX_GRANT_VIEWS_PER_GRANT);
+      }
+      const all = this.#first<{ n: number }>('SELECT count(*) AS n FROM grant_views')!.n;
+      if (all > MAX_GRANT_VIEW_ROWS) {
+        this.#sql.exec(`DELETE FROM grant_views WHERE rowid IN (SELECT rowid FROM grant_views WHERE NOT (grant_id = ? AND config_hash = ?)
+          ORDER BY computed_at, rowid LIMIT ?)`, g, h, all - MAX_GRANT_VIEW_ROWS);
+      }
+    });
+  }
+
+  /** The view of (grant, configHash), or with a null hash the grant's most recent one; null when none. Refreshes `at`. */
+  async grantViewGet(grant: string, configHash: string | null): Promise<{ configHash: string; view: string; at: number } | null> {
+    const g = keyArg<string>(grant, (x) => typeof x === 'string' && GRANT_VIEW_GRANT_RE.test(x), 'grant');
+    const h = configHash === null ? null : keyArg<string>(configHash, (x) => typeof x === 'string' && GRANT_VIEW_HASH_RE.test(x), 'configHash');
+    return this.#tx(() => {
+      const r = h === null
+        ? this.#first<{ config_hash: string; view_json: string }>(
+          'SELECT config_hash, view_json FROM grant_views WHERE grant_id = ? ORDER BY computed_at DESC, rowid DESC LIMIT 1', g)
+        : this.#first<{ config_hash: string; view_json: string }>(
+          'SELECT config_hash, view_json FROM grant_views WHERE grant_id = ? AND config_hash = ?', g, h);
+      if (r === undefined) return null;
+      const t = this.#now();
+      this.#sql.exec('UPDATE grant_views SET computed_at = ? WHERE grant_id = ? AND config_hash = ?', t, g, r.config_hash);
+      return { configHash: r.config_hash, view: r.view_json, at: t };
     });
   }
 }

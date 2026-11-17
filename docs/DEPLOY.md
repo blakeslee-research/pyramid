@@ -15,7 +15,7 @@ Commands use `pnpm exec wrangler …` because Wrangler is a project dependency. 
 
 > ⚠️ **Before you start: the agent-exfiltration warning.** Any other internet-capable tool or connector that is active in the same agent session as this bridge can carry data read through the bridge out of your control. The bridge cannot prevent that. Read [SECURITY.md](SECURITY.md) and decide in step 4 which read capabilities you actually want.
 
-Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · 18 Updating a live deployment: D4c-0c (remove) · 19 Updating a live deployment: D4c-mail-1 (realm) · 20 Updating a live deployment: D4c-mail-2 (iCloud mail category) · 21 Updating a live deployment: D4c-mail-3 (linked mail, enforcing) · 22 Updating a live deployment: D4c-mail-4 (unsubscribe and message bodies) · 23 Updating a live deployment: D4c-calendar (calendar category, enforcing) · Security checklist
+Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · 18 Updating a live deployment: D4c-0c (remove) · 19 Updating a live deployment: D4c-mail-1 (realm) · 20 Updating a live deployment: D4c-mail-2 (iCloud mail category) · 21 Updating a live deployment: D4c-mail-3 (linked mail, enforcing) · 22 Updating a live deployment: D4c-mail-4 (unsubscribe and message bodies) · 23 Updating a live deployment: D4c-calendar (calendar category, enforcing) · 24 Updating a live deployment: D4c-contacts (contacts category, enforcing) · 25 Updating a live deployment: D6a (storage and kit) · 26 Updating a live deployment: D6b (the tool surface) · Security checklist
 
 ---
 
@@ -1483,6 +1483,44 @@ pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode imme
 ```
 
 Then sign in with a passkey. **There is nothing to undo**: no schema change, nothing the old code reads is written differently, and no cursor row is written (nothing calls `cursorPut`); the old code never reads the `cursors` table, so a row left by later code would stay unread (the rehearsal runs with one present).
+
+## 26. Updating a live deployment: D6b (the tool surface)
+
+D6b is the visible half of the new tool surface ([GATEWAY-CONTRACTS.md C§26](GATEWAY-CONTRACTS.md#c26-amendments-from-the-d6b-build); the reference is [TOOLS.md](TOOLS.md)). The tools now take and return accounts, ids and cursors in a new form, `accounts_list` is new, and `account_info` is reshaped. Inside the Worker nothing stored changes form: no schema change (still v5), no new variable, secret or setting; the new things stored are paging-cursor rows (kept one hour) and, on a contact Claude creates, the line `X-PYRAMID-CREATED:1`. It also ships two storage methods that nothing calls yet.
+
+**Prerequisite: section 25 (D6a) is live and its checks passed.** D6b is the first caller of the cursor methods D6a shipped; deployed before D6a it would fail every paging call.
+
+### What changes for the caller
+
+- **20 tools** (new: `accounts_list`). Read tools search every account you can use and answer `{items, sources, partial, nextCursor}`; **every write needs `account`** (for you today: `icloud`).
+- Every item and result names its `account`; outcome sentences name it ("Sent from iCloud."); ids and cursors are in a new form.
+- An **old id or `p1.` cursor is refused** with `stale_id` ("Search again for current ids."); a read tool given the old `account` argument is refused with a hint to use `accounts`.
+- `account_info` moves the mail address under its account and drops `capabilities`, `mailAccounts` and the top-level `health`.
+- Small fixes: a contact's birthday without a year reads `--MM-DD`; an event with two email alarms can be updated; a contact update or delete that loses to a `conflict` costs no daily write; etags may be 512 characters; a refused cached calendar or contacts home is dropped and found again.
+
+### Deploy, then start a new conversation
+
+Deploy from a **clean checkout of the commit that adds this section**, run `pnpm run deploy:checked` and note the **rollback target** (the D6a version) and the UTC time it prints. The rehearsal pairs D6a (commit `24c834c`) with this tree, both schema v5, and must end with a line that reads `rehearsal: OK — D6a -> D6b -> D6a -> D6b on one persisted store`. If it names D4c-contacts or `807b30d` instead, you are not deploying the commit that adds this section: stop. To run it alone: `REHEARSAL_PREVIOUS_REF=24c834c pnpm run test:rehearsal`.
+
+**After the deploy, and after any rollback, start a new conversation in Claude.** A conversation started before keeps the old tool list: its writes lack `account` and its ids are in the old format, so they are refused (`stale_id` with a hint, or `invalid_input` naming `account`) and nothing is changed. Sign in on the owner page with a passkey first.
+
+### Verify (the steps are [LIVE-TEST.md](LIVE-TEST.md) section 11)
+
+Stop and roll back at the first real failure. **Correct** means: `accounts_list` lists `icloud` (and `m365`, `gmail` if configured); one search, one read by id and one write **with `account`** in each of mail, calendar and contacts work and carry `account` and `tags`; an old id answers `stale_id`; a second page with `nextCursor` works; the storage-schema line still reads v5.
+
+### Check the logs
+
+With `pnpm exec wrangler tail`: each call shows its `"event":"tool_call"` line with `"code":"ok"` (or the expected refusal, such as `stale_id` for the old-id check). **No new error line**: in particular no `"event":"internal_error"` and no `state_method_missing`. Roll back on one that a check above produced.
+
+### Rolling back D6b
+
+Roll back **one step**, to the version `deploy:checked` printed (D6a, commit `24c834c`), then start a new conversation:
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+**Keeps working:** every id Claude holds in the new form that names iCloud still decodes in D6a, and stored rows (idempotency, audit, backups) are in the old form already. **Stops working:** `p2.` cursors (refused; page again), the new arguments (`accounts`, `tags`, `account` on writes: `unknown_field`) and `accounts_list` (unknown tool). Cursor rows left behind are swept by D6a; contacts created in between keep their marker and stay protected. Never roll back further than one step.
 
 ---
 

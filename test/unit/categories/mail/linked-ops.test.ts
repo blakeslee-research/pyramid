@@ -12,6 +12,7 @@ import { MAIL_CONNECTOR_METHODS } from '../../../../src/categories/mail/module';
 import type { MailConnector, MailContainerDto, MailContainerListDto, MailLinkedFetchedDto, MailSearchPageDto } from '../../../../src/categories/mail/dto';
 import { GMAIL_ARCHIVE_HINT, getGmailAttachment, getGmailMessage, listGmailFolders, searchGmail } from '../../../../src/categories/mail/ops/linked-gmail';
 import { getGraphAttachment, getGraphMessage, listGraphFolders, searchGraph } from '../../../../src/categories/mail/ops/linked-graph';
+import { BINARY_ATTACHMENT_HINT } from '../../../../src/categories/mail/ops/read';
 import { presentGmailFolders, presentGmailMessage, presentGmailPage } from '../../../../src/categories/mail/present/gmail';
 import { presentGraphFolders, presentGraphMessage, presentGraphPage } from '../../../../src/categories/mail/present/graph';
 import { BridgeError, toToolError } from '../../../../src/core/errors';
@@ -147,15 +148,25 @@ async function gmailNew(conn: Checked<MailConnector>, c: Call): Promise<unknown>
 }
 
 /** Runs one scenario on both sides and compares; returns the oracle's outcome for further assertions. */
+/** D6b D-FIX-ATT: the binary-attachment refusal now carries BINARY_ATTACHMENT_HINT; today's (the frozen copy's) does not.
+ *  Exactly that refusal is expected with the hint added; every other outcome is compared as it was. */
+function withAttHint(o: Outcome): Outcome {
+  if ('ok' in o || o.code !== 'unsupported') return o;
+  const detail = JSON.parse(o.detail) as Record<string, unknown>;
+  if (detail.reason !== 'binary_attachment' || 'hint' in detail) return o;
+  const e = new BridgeError('unsupported', { ...detail, hint: BINARY_ATTACHMENT_HINT });
+  return { code: e.code, detail: JSON.stringify(e.detail), wire: JSON.stringify(toToolError(e, 'cid-1')) };
+}
+
 async function compareGraph(world: World, c: Call): Promise<Outcome> {
   const old = await today('graph.microsoft.com', world, todayCall(c));
   const f = fakeGraphConnector(world);
   const now = await outcome(() => graphNew(f.conn, c));
-  same(c.tool, now, old.out);
+  same(c.tool, now, withAttHint(old.out));
   // The fake issued exactly today's requests (a check of the fake, so that the comparison means something).
   if ('ok' in old.out) expect(f.requests.map((p) => normal('graph.microsoft.com', p)).sort()).toEqual([...old.paths].sort());
   // And the same operation over the REAL graph-mail connector for the same answers: the same result or refusal.
-  same(c.tool, await outcome(() => graphNew(realConnector('graph', world).conn, c)), old.out);
+  same(c.tool, await outcome(() => graphNew(realConnector('graph', world).conn, c)), withAttHint(old.out));
   return old.out;
 }
 
@@ -163,9 +174,9 @@ async function compareGmail(world: World, c: Call): Promise<Outcome> {
   const old = await today('gmail.googleapis.com', world, todayCall(c));
   const f = fakeGmailConnector(world);
   const now = await outcome(() => gmailNew(f.conn, c));
-  same(c.tool, now, old.out);
+  same(c.tool, now, withAttHint(old.out));
   if ('ok' in old.out) expect(f.requests.map((p) => normal('gmail.googleapis.com', p)).sort()).toEqual([...old.paths].sort());
-  same(c.tool, await outcome(() => gmailNew(realConnector('gmail', world).conn, c)), old.out);
+  same(c.tool, await outcome(() => gmailNew(realConnector('gmail', world).conn, c)), withAttHint(old.out));
   return old.out;
 }
 
@@ -854,8 +865,10 @@ describe('operations: order, inputs and no call context', () => {
   });
 
   it('the operations take the connector and the validated values only (no call context)', () => {
-    expect([listGraphFolders.length, searchGraph.length, getGraphMessage.length, getGraphAttachment.length]).toEqual([1, 4, 3, 4]);
-    expect([listGmailFolders.length, searchGmail.length, getGmailMessage.length, getGmailAttachment.length]).toEqual([1, 4, 3, 4]);
+    // D6b stage 2: the searches take an optional fifth argument, the folder reference of the tool layer (the entry passes it
+    // only when present, so a call without it is today's four-argument call).
+    expect([listGraphFolders.length, searchGraph.length, getGraphMessage.length, getGraphAttachment.length]).toEqual([1, 5, 3, 4]);
+    expect([listGmailFolders.length, searchGmail.length, getGmailMessage.length, getGmailAttachment.length]).toEqual([1, 5, 3, 4]);
   });
 });
 
@@ -873,9 +886,11 @@ describe('source rules', () => {
       const st = stripSource(file(f));
       expect(st.code, f).not.toMatch(/\buntrusted\b|\bUntrustedText\b|\bplainSnippet\b|\bsynthesizeAndParse\b|\bmessageFromParsed\b|\bparseMessage\b/);
       const values = importsOf(st.noComments).filter((i) => !i.typeOnly).map((i) => i.spec).sort();
+      // D6b stage 2: + ../present/icloud (presentContainerList and withLinkedFacts: the container shape and the received /
+      // null facts, no untrusted text), ./folders (resolveMailFolderRef) and ./read (withBinaryHint, D-FIX-ATT).
       expect(values, f).toEqual(f.endsWith('graph.ts')
-        ? ['../../../core/errors', '../present/graph']
-        : ['../../../core/errors', '../../../core/ids', '../present/gmail', './linked-graph']);
+        ? ['../../../core/errors', '../present/graph', '../present/icloud', './folders', './read']
+        : ['../../../core/errors', '../../../core/ids', '../present/gmail', '../present/icloud', './folders', './linked-graph', './read']);
     }
   });
 

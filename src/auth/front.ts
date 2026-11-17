@@ -85,6 +85,8 @@ function authenticatedMcpApi(deps: AppDeps, scope: RequestScope, mcpApi: Exporte
       }
       const limited = await chargeRateLimit(deps.env.RL_MCP, `grant:${grantId}`, deps, { cid, route: '/mcp', method: req.method, reason: 'grant' });
       if (limited !== null) return limited;
+      // D6b: the grant the tool layer binds fan-out cursors to (SEC-89); set only once the grant passed its checks.
+      scope.grantId = grantId;
       return mcpApi.fetch(req, env, ctx);
     },
   };

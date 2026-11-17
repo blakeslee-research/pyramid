@@ -5,11 +5,14 @@ import { encodeMessageId } from '../../../src/core/ids';
 import { accountArg } from '../../../src/gateway/category-kit';
 import { auditRecord, MAX_TARGET_CHARS, MAX_TARGETS } from '../../../src/mcp/audit';
 import { FAKE_IDS } from '../../fakes/fake-services';
-import { callTool, enveloped, errorOf, harness, resetSeam } from './helpers';
+import { callTool, enveloped, errorOf, harness, ICLOUD, resetSeam, v2Of } from './helpers';
 
 afterEach(resetSeam);
 
 const CID = 'cid-audit-01';
+/** D6b: through the tool layer, writes name their account (Δ5) and ids are second-format (Δ1); the audit rows keep
+ *  today's first-format ids (the audit is written over today's input form). */
+const CONTACT = v2Of(FAKE_IDS.contact);
 
 describe('auditRecord', () => {
   it('mail_send sent: input ids plus messageIdHeader, decision send', () => {
@@ -99,7 +102,7 @@ describe('auditRecord', () => {
 });
 
 describe('audit through the tool layer', () => {
-  const send = { to: ['friend@example.org'], subject: 'Quarterly numbers', body: 'see attached' };
+  const send = { ...ICLOUD, to: ['friend@example.org'], subject: 'Quarterly numbers', body: 'see attached' };
 
   it('success is audited once with ids and decision only', async () => {
     const h = harness();
@@ -113,13 +116,13 @@ describe('audit through the tool layer', () => {
   it('failure is audited with the error code', async () => {
     const h = harness();
     h.fake.contacts.impl.delete = async () => { throw new BridgeError('daily_cap_reached'); };
-    errorOf(await callTool(h, 'contacts_delete', { id: FAKE_IDS.contact, etag: '"c1"' }));
+    errorOf(await callTool(h, 'contacts_delete', { ...ICLOUD, id: CONTACT, etag: '"c1"' }));
     expect(h.state.audit.map((a) => [a.tool, a.outcome, a.targets])).toEqual([['contacts_delete', 'daily_cap_reached', [FAKE_IDS.contact]]]);
   });
 
   it('invalid input on a write tool is audited as invalid_input', async () => {
     const h = harness();
-    errorOf(await callTool(h, 'contacts_delete', { id: FAKE_IDS.contact }));
+    errorOf(await callTool(h, 'contacts_delete', { ...ICLOUD, id: CONTACT }));
     expect(h.state.audit.map((a) => a.outcome)).toEqual(['invalid_input']);
     expect(h.fake.calls).toHaveLength(0);
   });
@@ -137,14 +140,14 @@ describe('audit through the tool layer', () => {
   it('read tools are not audited', async () => {
     const h = harness();
     enveloped(await callTool(h, 'mail_search', {}));
-    enveloped(await callTool(h, 'contacts_get', { id: FAKE_IDS.contact }));
+    enveloped(await callTool(h, 'contacts_get', { id: CONTACT }));
     expect(h.state.audit).toHaveLength(0);
   });
 
   it('a failure to record the audit is logged and does not change the result', async () => {
     const h = harness();
     h.state.failNext('recordAudit');
-    const r = enveloped(await callTool(h, 'contacts_delete', { id: FAKE_IDS.contact, etag: '"c1"' }));
+    const r = enveloped(await callTool(h, 'contacts_delete', { ...ICLOUD, id: CONTACT, etag: '"c1"' }));
     expect(r.result.deleted).toBe(true);
     expect(h.records().some((x) => x.event === 'audit' && x.level === 'warn')).toBe(true);
   });
@@ -183,9 +186,10 @@ describe('audit rows stay small whatever the caller sends (review D-6)', () => {
 
   it('through the tool layer, a call that fails validation leaves a fixed row with no targets', async () => {
     const h = harness();
-    const bulky = Array.from({ length: 50 }, (_, i) => long('e1', 1396, i));
-    errorOf(await callTool(h, 'mail_update', { ids: bulky, trash: true }));
-    errorOf(await callTool(h, 'contacts_delete', { id: FAKE_IDS.contact, etag: 'x'.repeat(10_000) }));
+    // Second-format event ids in a message field: refused by the schema (a first-format one would be stale_id since D6b).
+    const bulky = Array.from({ length: 50 }, (_, i) => long('e2.icloud', 1396, i));
+    errorOf(await callTool(h, 'mail_update', { ...ICLOUD, ids: bulky, trash: true }));
+    errorOf(await callTool(h, 'contacts_delete', { ...ICLOUD, id: CONTACT, etag: 'x'.repeat(10_000) }));
     expect(h.state.audit.map((a) => [a.tool, a.outcome, a.targets, a.decision])).toEqual([
       ['mail_update', 'invalid_input', [], null], ['contacts_delete', 'invalid_input', [], null],
     ]);
@@ -254,8 +258,8 @@ describe('auditRecord: the optional account argument (SEC-96)', () => {
 
   it('through the tool layer (every write today is icloud\'s): the stored rows carry no account', async () => {
     const h = harness();
-    enveloped(await callTool(h, 'mail_send', { to: ['friend@example.org'], subject: 's', body: 'b' }));
-    errorOf(await callTool(h, 'contacts_delete', { id: FAKE_IDS.contact }));
+    enveloped(await callTool(h, 'mail_send', { ...ICLOUD, to: ['friend@example.org'], subject: 's', body: 'b' }));
+    errorOf(await callTool(h, 'contacts_delete', { ...ICLOUD, id: CONTACT }));
     expect(h.state.audit).toHaveLength(2);
     for (const a of h.state.audit) expect(Reflect.ownKeys(a)).toEqual(['at', ...ROW_KEYS]);
   });

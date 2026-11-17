@@ -40,11 +40,28 @@
 //  - D-CON-NOETAG: the snapshot GET answered without an ETag: the new side refuses upstream_unavailable{etag_missing}
 //    right after that read.
 //  - D-CON-CEILING: more than 1,000 requests in one call (a first sync of about 20,000 cards).
+//  D6b stage 2 (stage2Class, compareCase's final pass after the control run; each recognised from the INPUT or the world, and
+//  where a trigger holds only its own class may admit the comparison):
+//  - D-ETAG512: an update or delete whose etag is 257 to 512 characters without a control character (the bound moved from
+//    256 to 512): the old side exactly invalid_input{etag} with nothing before it; the new side sends no PUT or DELETE,
+//    takes no backup, and equals, field for field, its own run with a short etag no server hands out.
+//  - D-FIX-HOME: the cached home has another path shape ('stale-shape'): the new side drops it and discovers once (it was
+//    D-CON-REFUSED-1); it never sends a request under that home. Sound by revert-and-count.
+//  - D-SCOPES: a declared configuration caps a charged action at two or more scopes (scopeItems, an independent reading;
+//    never in synthesized mode): one consumeQuotas over the scope keys instead of one consumeQuota on the bare key with
+//    the smallest cap; strict (scopesClass). Tried before D-FIX-QUOTA.
+//  - D-FIX-QUOTA: an update or delete (contacts_upsert with an id, contacts_delete): the quota is charged after the tag
+//    comparison and a wildcard tag is refused before any quota (new side only), which moves every storage call of these
+//    operations and which call an injected fault hits. Sound by revert-and-count: with the fix's hunks reverted nothing is
+//    unclassified, and with them every difference lies in such a case.
 //
 // WHAT IT CANNOT SEE: shared code moves both sides alike (vCard mapping and parser, href/multistatus/xml, the core
 // modules, account-state; pinned by checksum in test/unit/oracle/contacts-heads.test.ts); one call at a time; the result
 // before the tool layer renders it.
 import { createContactsService } from '../../../src/contacts/service';
+import {
+  etagWidened, idRefusal, resetToolSideCalls, SHORT_NONMATCHING_ETAG, schemaRefusal, toolContactsService, toolSideCalls, TOOL_SIDE, type ToolSideCall,
+} from '../gateway/tool-sides';
 import { __setGatewayConfigForTest } from '../../../src/config/load';
 import { parseConfig } from '../../../src/core/config';
 import type { AppDeps, ServiceContext } from '../../../src/core/context';
@@ -787,7 +804,8 @@ export async function invoke(svc: ContactsService, tool: Tool, input: string): P
 }
 /** THE NEW SIDE: the live facade, constructed as the tool layer constructs it (one instance per call). */
 export function newSideService(deps: AppDeps, sctx: ServiceContext): ContactsService {
-  return createContactsService(deps, sctx);
+  // VITE_DIFF_SIDE=tool: the same service driven through the tool core (test/unit/gateway/tool-sides.ts), over this run's deps and context.
+  return TOOL_SIDE ? toolContactsService(deps, sctx, () => createContactsService(deps, sctx)) : createContactsService(deps, sctx);
 }
 export interface RunParts { readonly deps: AppDeps; readonly sctx: ServiceContext; readonly dav: FakeDav; readonly fake: FakeState }
 export interface Adapter {
@@ -1208,11 +1226,18 @@ export const REQUEST_JUDGE: RequestJudge = (req) => req.verdict ?? NOT_REFUSED;
 // The classifier: none, a declared class with its shape, or unclassified
 
 export type DeclaredId = 'D-CON-REFUSED-1' | 'D-CON-REFUSED-2' | 'D-CON-REFUSED-3' | 'D-CON-REDIRECT' | 'D-CON-C1ETAG' | 'D-CON-INSPECTED'
-  | 'D-CON-NOETAG' | 'D-CON-CEILING';
+  | 'D-CON-NOETAG' | 'D-CON-CEILING' | 'D-ETAG512' | 'D-FIX-HOME' | 'D-SCOPES' | 'D-FIX-QUOTA';
 export interface DeclaredClass { readonly id: DeclaredId; readonly reason: string }
 export type Verdict = { readonly kind: 'equal' } | { readonly kind: 'declared'; readonly id: DeclaredId; readonly shape: string }
+  /** D6b stage 2, the TOOL side only (VITE_DIFF_SIDE=tool): a class of the tool layer's own (toolStage2Class), counted apart. */
+  | { readonly kind: 'tool'; readonly id: ToolClassId; readonly shape: string }
   | { readonly kind: 'unclassified'; readonly fields: readonly RecField[] };
-export type Classifier = (c: CaseSpec, old: Rec, neu: Rec, control?: Rec | null) => Verdict;
+/** The tool side's declared classes (toolStage2Class). */
+export type ToolClassId = 'D-SCHEMA' | 'D-SCHEMA(id)' | 'D-SCHEMA(order)' | 'D-UNLISTED';
+export type Classifier = (c: CaseSpec, old: Rec, neu: Rec, control?: Rec | null, evidence?: FixEvidence | null) => Verdict;
+/** D6b stage 2: what compareCase ran for a stage-2 class whose trigger the input shows: the new side once more with a short,
+ *  mismatching etag (D-ETAG512). */
+export interface FixEvidence { readonly shortEtag: Rec | null; readonly toolCalls: readonly ToolSideCall[] }
 
 const lines = (s: string): string[] => (s === '' ? [] : s.split('\n'));
 const sameRequest = (a: RecordedRequest, b: RecordedRequest): boolean => a.method === b.method && a.url === b.url && a.body === b.body
@@ -1676,7 +1701,180 @@ export function classify(old: Rec, neu: Rec, judge: RequestJudge | null = REQUES
   if (t !== null) return { kind: 'declared', ...t };
   return { kind: 'unclassified', fields };
 }
-export const realClassifier: Classifier = (_c, old, neu, control) => classify(old, neu, REQUEST_JUDGE, control ?? null);
+/** The real classifier. The stage-2 classes are tried only in compareCase's final pass (`evidence` given), after the
+ *  control run. */
+export const realClassifier: Classifier = (c, old, neu, control, evidence) => {
+  const v = classify(old, neu, REQUEST_JUDGE, control ?? null);
+  return v.kind === 'unclassified' && evidence !== undefined && evidence !== null ? stage2Class(c, old, neu, evidence) ?? v : v;
+};
+
+/** D-ETAG512's trigger, from the input alone. */
+export const etagTrigger = (c: CaseSpec): boolean => (c.tool === 'contacts_upsert' || c.tool === 'contacts_delete') && etagWidened(inputOf(c).etag);
+/** D-FIX-QUOTA's trigger, from the input alone: an update or a delete. */
+export const quotaTrigger = (c: CaseSpec): boolean => opOf(c) === 'contacts_upsert:update' || opOf(c) === 'contacts_delete';
+/** The input of the D-ETAG512 control run: the case with a short etag no server hands out. */
+export const shortEtagCase = (c: CaseSpec): CaseSpec => ({ ...c, input: JSON.stringify({ ...inputOf(c), etag: SHORT_NONMATCHING_ETAG }) });
+const INVALID_ETAG = `err ${canon(new BridgeError('invalid_input', { field: 'etag' }))}`;
+
+/** D6b stage 2's classes (header). Where a trigger holds, only its own class may admit the comparison. Null: none. */
+export function stage2Class(c: CaseSpec, old: Rec, neu: Rec, evidence: FixEvidence): Verdict | null {
+  if (etagTrigger(c)) {
+    if (!old.outcome.startsWith(`${INVALID_ETAG}\n`) || old.state !== '' || old.egress !== '' || old.wire !== '') return null;
+    if (neu.requests.some((q) => q.method === 'PUT' || q.method === 'DELETE')) return null;
+    if (lines(neu.state).some((l) => /^S#\d+ putBackup\(/.test(l))) return null;
+    const ctl = evidence.shortEtag;
+    if (ctl === null || REC_FIELDS.some((f) => neu[f] !== ctl[f])) return null;
+    return { kind: 'declared', id: 'D-ETAG512', shape: `${c.tool}:etag_widened` };
+  }
+  if (c.state.cache === 'stale-shape' && old.origin.cachedBookUrl !== null) {
+    const book = old.origin.cachedBookUrl;
+    if (neu.requests.some((q) => q.url.startsWith(book) || q.hops.some((h) => h.startsWith(book)))) return null;
+    return { kind: 'declared', id: 'D-FIX-HOME', shape: `${c.tool}:cached-home-rediscovered` };
+  }
+  const scopes = scopesClass(c, old, neu);
+  if (scopes !== null) return scopes;
+  // The tool side's own classes (recognised from the input or the world, strictly) before D-FIX-QUOTA's catch-all for updates and
+  // deletes, so that a refusal the tool layer makes earlier is never counted as the quota fix.
+  if (TOOL_SIDE) {
+    const t = toolStage2Class(c, old, neu, evidence.toolCalls);
+    if (t !== null) return t;
+  }
+  if (quotaTrigger(c)) return { kind: 'declared', id: 'D-FIX-QUOTA', shape: `${opOf(c)}:quota-after-compare` };
+  return null;
+}
+
+/** A record with no storage call, request, wire byte or log line. */
+const noEffectRec = (r: Rec): boolean => r.state === '' && r.egress === '' && r.wire === '' && r.logs === '' && r.requests.length === 0;
+/** The old side did nothing but find the home (and read the card index): read-only requests, and of storage only the discovery
+ *  cache, the circuit breaker's check and note, and the index read (no quota, backup, audit or idempotency row). */
+const READ_METHODS: ReadonlySet<string> = new Set(['PROPFIND', 'REPORT', 'GET', 'HEAD', 'OPTIONS']);
+// (a storage fault the old side met shows as its own line, `s#N <- kind`)
+const DISCOVERY_STATE = /^S#\d+ (?:cacheGet|checkCircuitFor|noteAuthFor|cardIndex2Get)\(|^S#\d+ (?:cachePut|cacheDelete)\(\["dav:carddav"|^s#\d+ <- [a-z-]+$/;
+const discoveryOnly = (r: Rec): boolean => r.requests.every((q) => READ_METHODS.has(q.method)) && lines(r.state).every((l) => DISCOVERY_STATE.test(l));
+/** The after-state without what finding the home changes: the discovery cache, the breaker and account-health rows
+ *  (checkCircuitFor, noteAuthFor) and the clock (the retries' waits). The card rows and everything else stay. */
+const sansDiscovery = (after: string): string => lines(after)
+  .filter((l) => !l.startsWith('C dav:carddav=') && !l.startsWith('K ') && !l.startsWith('KA ') && !l.startsWith('clock=')).join('\n');
+/** The declared config of the world is the generator's invalid model (version 2: no binding is visible). */
+const brokenDeclared = (c: CaseSpec): boolean => JSON.stringify(c.declared) === JSON.stringify(DECLARED_VARIANTS.find(([l]) => l === 'broken')![1]);
+const BARE_DISABLED = `err ${canon(new BridgeError('disabled'))}`;
+/**
+ * D6b stage 2, the tool side's classes, each recognised from the INPUT (the lifted call the tool side recorded) or the world and
+ * checked strictly; the new side must have no effect at all (no storage call, request, wire byte or log line) and read no clock
+ * (its timeline is END alone):
+ *  - D-UNLISTED: a broken declared config shows no binding, so no tool is listed and the core's step 1 answers bare disabled
+ *    (the old services read, or refused a write at their policy).
+ *  - D-SCHEMA: ONE tool-side call whose lifted input the tool's schema refused (route 'schema'); the new error is invalid_input
+ *    naming a field of that input (the old service took the input as it was, or refused it by the field's root).
+ *  - D-SCHEMA(order): a write in a read-only binding with a schema-refused input answers disabled{reason} (step 1 before the
+ *    schema) where the old service validated the input first.
+ *  - D-SCHEMA(id): ONE call through the core ('core') whose declared id field the id decoding refused, malformed (the error names
+ *    the field alone); the old side did nothing but find the home and its after-state is the new side's but for that.
+ */
+export function toolStage2Class(c: CaseSpec, old: Rec, neu: Rec, calls: readonly ToolSideCall[]): Verdict | null {
+  const first = neu.outcome.split('\n')[0]!;
+  if (!first.startsWith('err ') || !noEffectRec(neu) || neu.timeline !== 'END') return null;
+  if (first === BARE_DISABLED && calls.length === 1 && brokenDeclared(c)) return { kind: 'tool', id: 'D-UNLISTED', shape: opOf(c) };
+  if (schemaRefusal(calls, first) !== null) return { kind: 'tool', id: 'D-SCHEMA', shape: opOf(c) };
+  if (/^err BridgeError:\{"code":"disabled","detail":\{"reason":"(?:read_only|op_disabled)"\}/.test(first) && calls.length === 1 && calls[0]!.route === 'schema'
+    && old.outcome.startsWith('err BridgeError:{"code":"invalid_input"')) return { kind: 'tool', id: 'D-SCHEMA(order)', shape: opOf(c) };
+  if (idRefusal(calls, first) !== null && /"detail":\{"field":"[^"]+"\}/.test(first) && discoveryOnly(old) && sansDiscovery(old.after) === sansDiscovery(neu.after)) {
+    return { kind: 'tool', id: 'D-SCHEMA(id)', shape: opOf(c) };
+  }
+  return null;
+}
+
+// ----- D-SCOPES: per-scope daily caps (an independent reading of the case's configuration) -----
+
+/** The env variable of each action's account-scope cap (src/core/config.ts names, read here independently). */
+const SCOPE_ENV: Readonly<Record<string, { readonly variable: string; readonly max: number }>> = Object.freeze({
+  'contact-writes': { variable: 'LIMIT_CONTACT_WRITES_PER_DAY', max: 1000 }, deletes: { variable: 'LIMIT_DELETES_PER_DAY', max: 100 },
+});
+/** The account-scope cap: absent or blank → none; a whole number up to the variable's maximum → that; anything else → 0. */
+function envCapOf(c: CaseSpec, action: string): number | null {
+  const e = SCOPE_ENV[action];
+  const v = e === undefined ? undefined : c.env[e.variable];
+  if (e === undefined || v === undefined || v.trim() === '') return null;
+  return /^\d+$/.test(v.trim()) && Number(v.trim()) <= e.max ? Number(v.trim()) : 0;
+}
+/** A tag cap of the declared configuration on the tag the synthesized iCloud account carries (`personal`); null when the
+ *  world runs in synthesized mode (no declared configuration) or the tag caps nothing. */
+function tagCapOf(c: CaseSpec, action: string): number | null {
+  const d = c.declared as { version?: unknown; tags?: Record<string, { policy?: { dailyCaps?: Record<string, unknown> } }> } | null;
+  if (d === null || typeof d !== 'object' || d.version !== 1) return null;
+  const v = d.tags?.personal?.policy?.dailyCaps?.[action];
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null;
+}
+/**
+ * D-SCOPES's trigger, from the WORLD: the items the charge of `action` must name when two or more scopes cap it (the tag's
+ * key with its cap, then the account's own key with its cap), or null (one scope or none: today's single call). Never
+ * anything but null in synthesized mode (c.declared === null; asserted by the test file).
+ */
+export function scopeItems(c: CaseSpec, action: string): { readonly key: string; readonly limit: number }[] | null {
+  if (c.declared === null) return null;
+  const t = tagCapOf(c, action);
+  const a = envCapOf(c, action);
+  return t === null || a === null ? null : [{ key: `${action}@t:personal`, limit: t }, { key: action, limit: a }];
+}
+/** The actions an operation charges, in order. */
+const chargedActions = (c: CaseSpec): readonly string[] => (c.tool === 'contacts_delete' ? ['contact-writes', 'deletes']
+  : c.tool === 'contacts_upsert' ? ['contact-writes'] : []);
+/** `"limit":<n>` in the outcome text, also JSON-escaped once (the rendered error holds the tool payload as a string). */
+const LIMIT_RE = /("limit":|\\"limit\\":)\d+/g;
+
+/**
+ * D-SCOPES (strict): every recorded field equal except (a) each multi-scope charge, where the old consumeQuota(bare key, n,
+ * min cap) is exactly one consumeQuotas over scopeItems in that order with amount n; (b) the after-state rows of exactly
+ * those quota keys; (c) the outcome in one of two forms decided by a replay of the per-key counts from the world's starting
+ * rows (a tag key starts at zero): both refuse with daily_cap_reached and differ only in `limit`, the cap of the first item
+ * the replay refuses; or the old side refuses and the new side proceeds where the replay refuses no item (sub-shape
+ * old-refused-new-allowed: the new side's records then extend the old side's, listed apart). Null: not this class.
+ */
+export function scopesClass(c: CaseSpec, old: Rec, neu: Rec): Verdict | null {
+  const multi = chargedActions(c).filter((a) => scopeItems(c, a) !== null);
+  if (multi.length === 0) return null;
+  const startUsed = (key: string): number => c.state.quotas.find(([k]) => k === key)?.[1] ?? 0;
+  const ol = lines(old.state);
+  const nl = lines(neu.state);
+  let replaced = 0;
+  let firstNewRefusal: number | null = null;
+  let oldRefused = false;
+  for (let i = 0; i < ol.length; i++) {
+    const o = ol[i]!;
+    const n = nl[i];
+    const m = /^S#(\d+) consumeQuota\(\["([a-z-]+)",(\d+),(\d+),"utc-day"\]\)$/.exec(o);
+    if (m !== null && multi.includes(m[2]!)) {
+      const items = scopeItems(c, m[2]!)!;
+      const amount = Number(m[3]);
+      const want = `S#${m[1]} consumeQuotas(${JSON.stringify([items.map((x) => ({ key: x.key, amount, limit: x.limit }))])})`;
+      if (n !== want || Number(m[4]) !== Math.min(...items.map((x) => x.limit))) return null;
+      replaced++;
+      const used = (k: string): number => (k === m[2] ? startUsed(k) : 0);
+      const refusing = items.find((x) => used(x.key) + amount > x.limit);
+      if (refusing !== undefined && firstNewRefusal === null) firstNewRefusal = refusing.limit;
+      if (startUsed(m[2]!) + amount > Number(m[4])) oldRefused = true;
+      continue;
+    }
+    if (o !== n) return null;
+  }
+  if (replaced === 0) return null;
+  const sameBut = (f: RecField): boolean => old[f] === neu[f];
+  if (old.outcome === neu.outcome || (oldRefused && firstNewRefusal !== null)) {
+    if (nl.length !== ol.length || !(['egress', 'wire', 'logs', 'draws', 'timeline'] as const).every(sameBut)) return null;
+    const keys = new Set(multi.flatMap((a) => scopeItems(c, a)!.map((x) => x.key)));
+    const quotaRow = (l: string): boolean => { const k = /^Q "([^"]*)"/.exec(l)?.[1]; return k !== undefined && [...keys].some((x) => k === x || k.startsWith(`${x}\\u0000`)); };
+    const oa = lines(old.after).filter((l) => !quotaRow(l));
+    const na = lines(neu.after).filter((l) => !quotaRow(l));
+    if (oa.join('\n') !== na.join('\n')) return null;
+    if (old.outcome === neu.outcome) return { kind: 'declared', id: 'D-SCOPES', shape: `${multi.join('+')}:per-scope` };
+    if (!old.outcome.includes('"code":"daily_cap_reached"') || old.outcome.replace(LIMIT_RE, `$1${firstNewRefusal}`) !== neu.outcome) return null;
+    return { kind: 'declared', id: 'D-SCOPES', shape: `${multi.join('+')}:refusal-limit` };
+  }
+  // The old side refused, the new side proceeds: the replay must refuse no item, and the new records extend the old ones.
+  if (!oldRefused || firstNewRefusal !== null || !old.outcome.includes('"code":"daily_cap_reached"')) return null;
+  if (!neu.egress.startsWith(old.egress) || !neu.wire.startsWith(old.wire)) return null;
+  return { kind: 'declared', id: 'D-SCOPES', shape: `${multi.join('+')}:old-refused-new-allowed` };
+}
 
 /** Every shape each class admits. */
 export const DECLARED_SHAPES: Readonly<Record<DeclaredId, readonly string[]>> = Object.freeze({
@@ -1688,6 +1886,10 @@ export const DECLARED_SHAPES: Readonly<Record<DeclaredId, readonly string[]>> = 
   'D-CON-INSPECTED': ['unparseable', 'forbidden_field', 'body_mismatch'],
   'D-CON-NOETAG': ['contacts_upsert:etag_missing', 'contacts_delete:etag_missing'],
   'D-CON-CEILING': ['multiget:requests_capped'],
+  'D-ETAG512': ['contacts_upsert:etag_widened', 'contacts_delete:etag_widened'],
+  'D-FIX-HOME': TOOLS.map((t) => `${t}:cached-home-rediscovered`),
+  'D-SCOPES': ['contact-writes', 'deletes', 'contact-writes+deletes'].flatMap((a) => ['per-scope', 'refusal-limit', 'old-refused-new-allowed'].map((f) => `${a}:${f}`)),
+  'D-FIX-QUOTA': ['contacts_upsert:update:quota-after-compare', 'contacts_delete:quota-after-compare'],
 });
 const BREAKER_TEXT = 'Each also in the breaker and deadline sub-shapes (the calendar harness\'s): the breaker open (old circuit_open), its '
   + 'check failing (old: that storage error), opened under an older credential (old: reset by its check; new: left for the next call that '
@@ -1714,6 +1916,28 @@ export const DECLARED_CLASSES: readonly DeclaredClass[] = Object.freeze([
     + 'the new path refuses right after that read, before any backup or quota that follows it, upstream_unavailable{etag_missing}.' },
   { id: 'D-CON-CEILING' as const, reason: 'More than 1,000 requests in one call (a first sync of about 20,000 changed cards): the old code went on; '
     + 'the new path refuses the first request over the ceiling (requests_capped), internal{route_refused}; batches already applied stay indexed.' },
+  { id: 'D-ETAG512' as const, reason: 'D6b widened the etag argument from 256 to 512 characters (plan section 2, contacts_upsert and '
+    + 'contacts_delete). Recognised from the INPUT alone: an etag of 257 to 512 characters without a control character. The old side '
+    + 'answers exactly invalid_input{etag} with no storage call, egress or wire request; the new side proceeds as for any etag that '
+    + 'names no version: no PUT or DELETE, no backup, and records equal, field for field, to the new side\'s in the same world with a '
+    + 'short etag no server hands out. A write in such a case is a defect, not a member of the class.' },
+  { id: 'D-FIX-HOME' as const, reason: 'D6b D-FIX-HOME (src/protocols/dav/connector-io.ts withHomeVia): a cached home the route '
+    + 'checker refuses (another path shape, \'stale-shape\') is dropped and discovered once, as the old code did after its 404 (it '
+    + 'was D-CON-REFUSED-1). Recognised from the world; the new side never sends a request under that home. Sound by the '
+    + 'revert-and-count method: with the hunk reverted these comparisons are D-CON-REFUSED-1 and nothing is unclassified.' },
+  { id: 'D-SCOPES' as const, reason: 'D6b multi-scope daily caps (plan section 1 stage 2, section 8 item 7; src/gateway/quotas.ts): where '
+    + 'a declared configuration caps a charged action at two or more scopes (the tag `personal` and the account\'s env cap), one '
+    + 'counter per scope, each with its own cap, in ONE consumeQuotas, where the old code charged the bare key once with the '
+    + 'smallest cap. Recognised from the WORLD by an independent reading of the configuration (scopeItems; never in synthesized '
+    + 'mode). Strict: every field equal but that one storage call (exactly the expected items, in order), the rows of those quota '
+    + 'keys, and the outcome only as a replay of the per-key counts allows: both refuse with daily_cap_reached and only `limit` '
+    + 'differs (the cap of the first refusing item), or (old-refused-new-allowed, listed apart) the old side refused and no '
+    + 'scope\'s own counter is at its cap, the new side\'s records extending the old side\'s. A new scope counter starts at zero.' },
+  { id: 'D-FIX-QUOTA' as const, reason: 'D6b D-FIX-QUOTA (src/categories/contacts/ops/write.ts, entry.ts etagArg): an update or delete '
+    + 'charges contact-writes after the tag comparison (was before the book and the snapshot), and a wildcard tag is refused before '
+    + 'any quota; this moves every storage call of these operations and which call an injected fault hits. Recognised from the '
+    + 'INPUT (contacts_upsert with an id, contacts_delete). Sound by the revert-and-count method: with the fix\'s hunks reverted no '
+    + 'comparison is unclassified; with them every new difference lies in such a case (counts in the test file).' },
 ]);
 // =====================================================================================================================
 // Statistics and the comparison
@@ -1729,6 +1953,8 @@ export class Stats {
   readonly fired = new Map<string, number>();
   readonly declared = new Map<string, number>();
   readonly declaredShapes = new Map<string, number>();
+  /** The tool side's classes (toolStage2Class) by `class:op`; empty on the facade side. */
+  readonly toolClasses = new Map<string, number>();
   readonly declaredCases: string[] = [];
   readonly unclassified: string[] = [];
   controlRuns = 0;
@@ -1749,7 +1975,7 @@ export class Stats {
     this.comparisons += o.comparisons;
     for (const [mine, theirs] of [[this.perTool, o.perTool], [this.perSub, o.perSub], [this.outcomes, o.outcomes], [this.successes, o.successes],
       [this.errors, o.errors], [this.logEvents, o.logEvents], [this.fired, o.fired], [this.declared, o.declared], [this.declaredShapes, o.declaredShapes],
-      [this.judgedRefusals, o.judgedRefusals]] as const) {
+      [this.toolClasses, o.toolClasses], [this.judgedRefusals, o.judgedRefusals]] as const) {
       for (const [k, v] of theirs) this.add(mine, k, v);
     }
     this.unclassified.push(...o.unclassified);
@@ -1824,7 +2050,9 @@ async function controlRun(c: CaseSpec, faults: Faults, old: Rec, neu: Rec): Prom
 /** One comparison: both runs, the judge, the verdict, the statistics. */
 export async function compareCase(c: CaseSpec, faults: Faults, stats: Stats, o: CompareOptions = {}): Promise<{ old: Rec; neu: Rec; verdict: Verdict }> {
   const old = await runOnce('old', c, faults);
+  if (TOOL_SIDE) resetToolSideCalls();
   const neu = await runOnce('new', c, faults, o.adapter ?? null);
+  const toolCalls = TOOL_SIDE ? toolSideCalls() : [];
   const judged = await judgeOldSide(old, o.detector);
   const tag = `${c.label} faults=${faultLabel(faults)}`;
   stats.judged += judged.judged;
@@ -1839,12 +2067,18 @@ export async function compareCase(c: CaseSpec, faults: Faults, stats: Stats, o: 
   }
   const classifier = o.classifier ?? realClassifier;
   let verdict = classifier(c, old, neu, null);
+  let control: Rec | null = null;
   if (verdict.kind === 'unclassified') {
-    const control = await controlRun(c, faults, old, neu);
+    control = await controlRun(c, faults, old, neu);
     if (control !== null) {
       stats.controlRuns++;
       verdict = classifier(c, old, neu, control);
     }
+  }
+  // D6b stage 2, the final pass: the stage-2 classes, with D-ETAG512's evidence (made only where the input shows the trigger).
+  if (verdict.kind === 'unclassified') {
+    const shortEtag = etagTrigger(c) ? await runOnce('new', shortEtagCase(c), faults, o.adapter ?? null) : null;
+    verdict = classifier(c, old, neu, control, { shortEtag, toolCalls });
   }
   stats.comparisons++;
   stats.add(stats.perTool, opOf(c));
@@ -1866,6 +2100,9 @@ export async function compareCase(c: CaseSpec, faults: Faults, stats: Stats, o: 
   if (verdict.kind === 'declared') {
     stats.add(stats.declared, verdict.id);
     stats.add(stats.declaredShapes, `${verdict.id}/${verdict.shape}`);
+    stats.declaredCases.push(`${tag} -> ${verdict.id}/${verdict.shape}`);
+  } else if (verdict.kind === 'tool') {
+    stats.add(stats.toolClasses, `${verdict.id}:${verdict.shape}`);
     stats.declaredCases.push(`${tag} -> ${verdict.id}/${verdict.shape}`);
   } else if (verdict.kind === 'unclassified') {
     stats.unclassified.push(describeDiff(c, faults, old, neu, verdict.fields));
@@ -2275,6 +2512,12 @@ export async function coverageScenarios(): Promise<Scenario[]> {
     scenario('delete-sweep', 'contacts_delete', del('omar.vcf'), { state: HOT, faults: sweep }),
     scenario('delete-redirects', 'contacts_delete', del('omar.vcf'), { state: HOT, faults: atRoute('card-delete', ...REDIRECTS) }));
   out.push(...refusalScenarios(), ...guardScenarios());
+  // D6b: the etag bound at its edges, update and delete: 256 (both read the card, then conflict; D-FIX-QUOTA: the old side
+  // charged the quota first), 257 and 512 (D-ETAG512: the old code refuses the argument), 513 (equal: both refuse it).
+  for (const n of [256, 257, 512, 513]) {
+    out.push(scenario(`etag-len-${n}-update`, 'contacts_upsert', { id: sid(J), etag: 'x'.repeat(n), fields: { note: 'x' } }, { state: HOT }),
+      scenario(`etag-len-${n}-delete`, 'contacts_delete', { id: sid(J), etag: 'x'.repeat(n) }, { state: HOT }));
+  }
   return out;
 }
 /** A small foreign card to give a refused or realistic name. */
@@ -2371,7 +2614,7 @@ export function realisticFormScenarios(): Scenario[] {
 export async function runScenario(s: Scenario, stats: Stats, o: CompareOptions = {}): Promise<void> {
   const { old, verdict } = await compareCase(s.c, NO_FAULTS, stats, o);
   stats.scenarioVerdicts.set(s.c.sub.slice('scenario:'.length), {
-    verdict: verdict.kind === 'declared' ? `${verdict.id}/${verdict.shape}` : verdict.kind, oldOk: old.outcome.startsWith('ok '),
+    verdict: verdict.kind === 'declared' || verdict.kind === 'tool' ? `${verdict.id}/${verdict.shape}` : verdict.kind, oldOk: old.outcome.startsWith('ok '),
     oldError: /^tool (.*)$/m.exec(old.outcome)?.[1] ?? null,
   });
   for (const f of s.faults(old)) await compareCase(s.c, f, stats, o);

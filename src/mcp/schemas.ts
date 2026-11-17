@@ -1,16 +1,22 @@
-// Shared zod pieces and input validation for every tool (DESIGN §7). Every object schema is `.strict()`.
+// Shared zod pieces and input validation for every tool (DESIGN §7; D6b: GATEWAY-DESIGN §9.2). Every object schema is
+// `.strict()`.
 //
 // Validation runs inside the tool handler (`parseToolInput`), not in the SDK: the SDK would echo zod's issue
 // text into the result, while §6.3 requires `invalid_input` with only the path of the first issue. The SDK
 // receives `forListing(schema)`, which advertises the zod-generated JSON Schema in `tools/list` but accepts any
 // value, so the handler always gets the raw arguments and applies the real schema itself.
+//
+// D6b (the tool surface). The tool inputs below hold the CATEGORY fields only; the tool layer (src/gateway/tools.ts)
+// appends the selectors (FANOUT_SELECTORS on fan-out tools, WRITE_SELECTOR on write tools). Ids are the second format
+// only (`<m|f|k|e|c>2.<account>.<payload>`, GlobalIdZ: one static pattern per kind) and paging cursors are `p2.` handles
+// (CursorRefP2). No schema here is an enum of accounts or tags, and no text names an account, label or tag, so every
+// published schema is the same for every configuration and grant (SEC-82). A first-format id or a `p1.` cursor never
+// reaches these schemas: the tool layer answers it with stale_id before validation (Δ1).
 import { z } from 'zod';
 import { normalizeAddress } from '../core/address';
 import { isValidTimeZone } from '../core/config';
 import { BridgeError } from '../core/errors';
-import { ID_PATTERNS } from '../core/ids';
 import { LIMITS } from '../core/limits';
-import { legacyCalendarIdFromV2, legacyContactIdFromV2, legacyEventIdFromV2, legacyFolderFromV2, legacyMessageIdFromV2 } from '../gateway/ids';
 
 // ---------------------------------------------------------------------------------------------
 // Primitive pieces
@@ -23,46 +29,74 @@ export const Text = (max: number) => z.string().max(max).regex(/^[^\u0000-\u0008
 /** An email address; must pass normalizeAddress (tools pass the normalized form on). */
 export const Email = z.string().min(3).max(254).refine((s) => normalizeAddress(s) !== null);
 
-// ----- Message ids and folders: a VALIDATING schema (the legacy form, or a v2 form translated to it) and its LISTING twin --
-// The v2 id decoder (src/gateway/ids.ts) runs here, at the tool boundary. A validating schema first replaces a string that
-// is an accepted v2 id by today's legacy form, then applies today's schema unchanged: a legacy input therefore parses
-// exactly as before (same value, same first issue), a v2 input parses exactly as its legacy form, and every other input
-// reaches today's schema untouched and fails with today's issue. The output is always the legacy form, so the services,
-// the idempotency fingerprint and the audit see only what they saw before. The LISTING twin is today's v1-only schema:
-// it is what tools/list publishes (BridgeToolSpec.listing), so the published schemas stay byte-identical
-// (test/unit/mcp/tools-list-pin.test.ts). Nothing here emits a v2 id.
+// ----- Selectors (GATEWAY-DESIGN §9.2): validated strings, never enums -----
 
-/** Today's iCloud message id (`m1.`): the listing twin of MessageIdZ. */
-export const MessageIdListingZ = z.string().regex(ID_PATTERNS.message);
+/** An account id (the grammar of config account ids). Whether it is visible is checked at call time. */
+export const AccountRef = z.string().regex(/^[a-z][a-z0-9-]{1,30}$/);
+/** A tag (the grammar of config tags). */
+export const TagRef = z.string().regex(/^[a-z][a-z0-9-]{0,23}$/);
+/** A fan-out cursor: a short handle to the state the server keeps (GATEWAY-DESIGN §9.5). */
+export const CursorRefP2 = z.string().regex(/^p2\.[A-Za-z0-9_-]{22}$/)
+  .describe('Opaque; pass nextCursor from the previous page with the same arguments.');
 
-/** Translates an accepted v2 string (null from `toLegacy`: left as it is) before `legacy` validates it. */
-function acceptingV2<S extends z.ZodType<string>>(toLegacy: (v: string) => string | null, legacy: S) {
-  return z.preprocess((v: unknown) => (typeof v === 'string' ? toLegacy(v) ?? v : v), legacy);
+/** What the tool layer appends to a fan-out tool's input (`accounts?`, `tags?`). */
+export const FANOUT_SELECTORS = {
+  accounts: z.array(AccountRef).min(1).max(12).optional()
+    .describe('Only these accounts (ids from accounts_list). Default: every account you can use for this.'),
+  tags: z.array(TagRef).min(1).max(8).optional()
+    .describe('Only accounts with any of these tags (from accounts_list).'),
+} as const;
+
+/** What the tool layer appends to a write tool's input (`account`, required: there is no default). */
+export const WRITE_SELECTOR = {
+  account: AccountRef.describe('The account to act in (an id from accounts_list). Every id in the call must belong to it.'),
+} as const;
+
+// ----- Second-format ids (GATEWAY-DESIGN §9.4; the grammar of src/gateway/ids.ts) -----
+
+/** The id kinds and their letters (`idKinds` of the category modules). */
+export type GlobalIdKind = 'message' | 'folder' | 'calendar' | 'event' | 'contact';
+
+/** One static pattern per kind: `<letter>2.<AccountRef>.<b64url payload of 2..1400>`. */
+const GLOBAL_ID_RE: Readonly<Record<GlobalIdKind, RegExp>> = {
+  message: /^m2\.[a-z][a-z0-9-]{1,30}\.[A-Za-z0-9_-]{2,1400}$/,
+  folder: /^f2\.[a-z][a-z0-9-]{1,30}\.[A-Za-z0-9_-]{2,1400}$/,
+  calendar: /^k2\.[a-z][a-z0-9-]{1,30}\.[A-Za-z0-9_-]{2,1400}$/,
+  event: /^e2\.[a-z][a-z0-9-]{1,30}\.[A-Za-z0-9_-]{2,1400}$/,
+  contact: /^c2\.[a-z][a-z0-9-]{1,30}\.[A-Za-z0-9_-]{2,1400}$/,
+};
+
+/** A second-format id of `kind` (shape only: the tool layer decodes it and checks its account). */
+export function GlobalIdZ(kind: GlobalIdKind): z.ZodString {
+  return z.string().regex(GLOBAL_ID_RE[kind]);
 }
 
-/** An iCloud message id: `m1.…`, or `m2.icloud.…` translated to it. */
-export const MessageIdZ = acceptingV2((v) => legacyMessageIdFromV2(v, 'icloud'), MessageIdListingZ);
-/** Today's event id (`e1.`): the listing twin of EventIdZ. */
-export const EventIdListingZ = z.string().regex(ID_PATTERNS.event);
-/** Today's calendar id (`k1.`): the listing twin of CalendarIdZ. */
-export const CalendarIdListingZ = z.string().regex(ID_PATTERNS.calendar);
+/** True when `v` has the shape of a second-format id of `kind`. */
+export function isGlobalIdShape(kind: GlobalIdKind, v: unknown): v is string {
+  return typeof v === 'string' && GLOBAL_ID_RE[kind].test(v);
+}
+
+/** Today's folder-name limit: a role keyword or an exact name is a single line of 1..200 characters. */
+const FOLDER_NAME_MAX = 200;
+
 /**
- * An event id: `e1.…`, or `e2.icloud.…` translated to it; and a calendar id: `k1.…`, or `k2.icloud.…` translated to it
- * (src/gateway/ids.ts). The calendar tools name no listing schema, so tools/list publishes their validating schemas; the
- * JSON Schema zod gives a translating schema is exactly its twin's (a preprocessed value is described by the schema that
- * validates it), so every published calendar schema stays byte-identical (test/unit/mcp/tools-list-pin.test.ts, and
- * test/unit/mcp/schemas.test.ts against the schemas as they were before the translation).
+ * A mail container reference: a role keyword, a folder id (`f2.…`, from mail_list_folders) or an exact folder name.
+ * Which one it is, and whether it exists, is decided against the account's listing (resolveContainerRef, SEC-97); an
+ * exact name is accepted for a single target only.
  */
-export const EventIdZ = acceptingV2(legacyEventIdFromV2, EventIdListingZ);
-export const CalendarIdZ = acceptingV2(legacyCalendarIdFromV2, CalendarIdListingZ);
-/** Today's contact id (`c1.`): the listing twin of ContactIdZ. */
-export const ContactIdListingZ = z.string().regex(ID_PATTERNS.contact);
-/** A contact id: `c1.…`, or `c2.icloud.…` translated to it (src/gateway/ids.ts); the published schema is its twin's. */
-export const ContactIdZ = acceptingV2(legacyContactIdFromV2, ContactIdListingZ);
-export const CursorZ = z.string().regex(ID_PATTERNS.cursor);
-export const Etag = Line(256).min(1);
+export const ContainerRef = Line(1500).min(1).refine((s) => s.length <= FOLDER_NAME_MAX || GLOBAL_ID_RE.folder.test(s))
+  .describe('Folder role (inbox, sent, drafts, trash, junk, archive), a folder id from mail_list_folders, or an exact folder name.');
+
+/** An entity tag as the server gave it (up to 512 characters). */
+export const Etag = Line(512).min(1);
 export const IdemKey = z.string().regex(/^[A-Za-z0-9_-]{8,64}$/).optional()
   .describe('Optional. Reuse the same key when retrying the same write so it is applied at most once.');
+
+/**
+ * The mail accounts of the first id format. NOT used by any tool schema (an account enum would make tools/list depend
+ * on the configuration, SEC-82); kept for the id-grammar test (test/unit/gateway/ids.test.ts).
+ */
+export const MailAccountZ = z.enum(['icloud', 'm365', 'gmail']);
 
 const DAYS_IN_MONTH = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
 
@@ -99,72 +133,23 @@ export const TimeIn = z.union([
 ]).describe('Either {date: "YYYY-MM-DD"} for all-day, or {dateTime: "YYYY-MM-DDTHH:MM[:SS][Z|±HH:MM]", timeZone?: IANA zone}. A dateTime without offset uses timeZone, else the owner\'s time zone.');
 export const RecurrenceIdZ = z.string().regex(/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}Z)?$/)
   .refine((s) => validDatePrefix(s) && (s.length === 10 || validDateTime(s)));
-/** Today's folder string (a role keyword or an exact name): the listing twin of Folder. */
-export const FolderListing = Line(200).min(1).describe('Folder role (inbox, sent, drafts, trash, junk, archive) or exact folder name.');
-/**
- * The mailbox name an `f2.icloud.…` folder id stands for, when today's folder schema accepts that name; otherwise null (a
- * string that is not an iCloud folder id, or one whose name that schema refuses, is a literal name exactly as today). The
- * one rule for what is translated: the schemas below and the mail tools share it.
- */
-export function icloudFolderName(v: string): string | null {
-  const name = legacyFolderFromV2(v);
-  return name !== null && FolderListing.safeParse(name).success ? name : null;
-}
-/**
- * A folder string as today, or `f2.icloud.…` translated to its mailbox name. A string is translated only when it is an
- * iCloud folder id whose name today's folder schema accepts; any other string (also one shaped like a v2 id) stays a
- * literal name exactly as today. So a real folder whose NAME is itself a valid iCloud folder id would be shadowed: no
- * folder name the bridge has seen has that form, and the new tool surface replaces these strings with resolved ids.
- * Only for a field that can reach the iCloud account alone (mail_update's moveTo: the linked accounts are read-only).
- */
-export const Folder = acceptingV2(icloudFolderName, FolderListing);
-/**
- * mail_search's folder. It can reach a linked account, which an iCloud folder id must never be applied to, and the account
- * is picked after validation (explicit `account`, else the cursor's, else the first readable). So an accepted iCloud
- * folder id is kept AS GIVEN here (it is valid when the name it stands for is: its length is not today's 200 cap) and the
- * tool translates it with icloudFolderName only once the account is iCloud; on a linked account the literal string reaches
- * the service exactly as it did before ids existed. Every other value gets exactly today's folder schema issues.
- */
-export const FolderSearch = z.unknown().superRefine((v, ctx) => {
-  if (typeof v === 'string' && icloudFolderName(v) !== null) return;
-  const r = FolderListing.safeParse(v);
-  if (!r.success) for (const issue of r.error.issues) ctx.addIssue({ ...issue } as unknown as Parameters<typeof ctx.addIssue>[0]);
-}) as unknown as z.ZodType<string>;
-/**
- * The folder string mail_search sends to the service of its picked account (the second half of FolderSearch). On the iCloud
- * account an accepted iCloud folder id becomes its mailbox name and any other value stays as validated. On every other
- * account the string is the literal one, exactly as before ids existed, including today's cap: a string that today's folder
- * schema refuses (only an iCloud folder id longer than 200 characters can get here) is refused the way it was, with
- * invalid_input{field:'folder'}, before any service is reached. Nothing is echoed.
- */
-export function searchFolderOn(folder: string, account: 'icloud' | 'm365' | 'gmail'): string {
-  if (account === 'icloud') return icloudFolderName(folder) ?? folder;
-  if (!FolderListing.safeParse(folder).success) throw new BridgeError('invalid_input', { field: 'folder' });
-  return folder;
-}
 
 // ---------------------------------------------------------------------------------------------
 // Mail
 
 const Recipients = z.array(Email).max(LIMITS.maxRecipients);
 
-/** The compose object over a message-id piece: MessageIdZ (validating) or MessageIdListingZ (the listing twin). */
-function composeBase<M extends z.ZodType<string>>(messageId: M) {
-  return z.object({
-    to: Recipients.default([]).describe('Recipient addresses (bare addresses, no display names).'),
-    cc: Recipients.optional(),
-    bcc: Recipients.optional(),
-    subject: Line(LIMITS.subjectMax),
-    body: Text(LIMITS.composeBodyMax).describe('Plain-text body.'),
-    replyToId: messageId.optional().describe('Reply to this message (sets In-Reply-To/References; default recipients come from it).'),
-    forwardId: messageId.optional().describe('Forward this message\'s text (attachments are not forwarded).'),
-    quoteOriginal: z.boolean().default(true),
-    idempotencyKey: IdemKey,
-  }).strict();
-}
-
-const ComposeBase = composeBase(MessageIdZ);
-const ComposeBaseListing = composeBase(MessageIdListingZ);
+const ComposeBase = z.object({
+  to: Recipients.default([]).describe('Recipient addresses (bare addresses, no display names).'),
+  cc: Recipients.optional(),
+  bcc: Recipients.optional(),
+  subject: Line(LIMITS.subjectMax),
+  body: Text(LIMITS.composeBodyMax).describe('Plain-text body.'),
+  replyToId: GlobalIdZ('message').optional().describe('Reply to this message (sets In-Reply-To/References; default recipients come from it).'),
+  forwardId: GlobalIdZ('message').optional().describe('Forward this message\'s text (attachments are not forwarded).'),
+  quoteOriginal: z.boolean().default(true),
+  idempotencyKey: IdemKey,
+}).strict();
 
 type ComposeShape = z.output<typeof ComposeBase>;
 
@@ -178,8 +163,6 @@ function composeChecks(v: ComposeShape, ctx: z.RefinementCtx): void {
 }
 
 export const Compose = ComposeBase.superRefine(composeChecks);
-/** The listing twin of Compose (v1 ids only; published by mail_draft). */
-export const ComposeListing = ComposeBaseListing.superRefine(composeChecks);
 
 function composeSendChecks(v: ComposeShape, ctx: z.RefinementCtx): void {
   composeChecks(v, ctx);
@@ -189,60 +172,30 @@ function composeSendChecks(v: ComposeShape, ctx: z.RefinementCtx): void {
 
 /** mail_send: Compose plus at least one recipient (a reply may take its default recipients from the original). */
 export const ComposeSend = ComposeBase.superRefine(composeSendChecks);
-/** The listing twin of ComposeSend (v1 ids only; published by mail_send). */
-export const ComposeSendListing = ComposeBaseListing.superRefine(composeSendChecks);
 
-/** Which mail account a read tool works on (DESIGN §14). Work accounts (m365, gmail) are read-only. */
-export const MailAccountZ = z.enum(['icloud', 'm365', 'gmail'])
-  .describe('Mail account: icloud (personal), m365 (work, Microsoft 365) or gmail (work, Gmail). Default: the first enabled of these. account_info lists the enabled accounts.');
-/** Today's message id of any account (iCloud 'm1.', Microsoft 365 'mo1.', Gmail 'mg1.'): the listing twin of AnyMessageIdZ. */
-export const AnyMessageIdListingZ = z.string().regex(ID_PATTERNS.anyMessage);
-/** A message id of any account (iCloud 'm1.', Microsoft 365 'mo1.', Gmail 'mg1.', or `m2.<account>.…` translated to one of
- *  them): the id decides the account. */
-export const AnyMessageIdZ = acceptingV2((v) => legacyMessageIdFromV2(v, 'any'), AnyMessageIdListingZ);
+export const MailListFoldersInput = z.object({}).strict();
 
-export const MailListFoldersInput = z.object({ account: MailAccountZ.optional() }).strict();
+export const MailSearchInput = z.object({
+  folder: ContainerRef.default('inbox'),
+  from: Line(200).optional(), to: Line(200).optional(), subject: Line(200).optional(), text: Line(200).optional(),
+  since: DateZ.optional().describe('On or after this date (YYYY-MM-DD).'),
+  before: DateZ.optional().describe('Before this date (YYYY-MM-DD).'),
+  unreadOnly: z.boolean().optional(), flaggedOnly: z.boolean().optional(),
+  limit: z.number().int().min(1).max(LIMITS.mailSearchMax).default(LIMITS.mailSearchDefault),
+  cursor: CursorRefP2.optional(),
+  includeSnippets: z.boolean().default(true),
+}).strict();
 
-function mailSearchInput(folder: z.ZodType<string>) {
-  return z.object({
-    account: MailAccountZ.optional(),
-    folder: folder.default('inbox'),
-    from: Line(200).optional(), to: Line(200).optional(), subject: Line(200).optional(), text: Line(200).optional(),
-    since: DateZ.optional().describe('On or after this date (YYYY-MM-DD).'),
-    before: DateZ.optional().describe('Before this date (YYYY-MM-DD).'),
-    unreadOnly: z.boolean().optional(), flaggedOnly: z.boolean().optional(),
-    limit: z.number().int().min(1).max(LIMITS.mailSearchMax).default(LIMITS.mailSearchDefault),
-    cursor: CursorZ.optional(),
-    includeSnippets: z.boolean().default(true),
-  }).strict();
-}
+export const MailGetInput = z.object({
+  id: GlobalIdZ('message'),
+  maxChars: z.number().int().min(1000).max(LIMITS.bodyCharsMax).default(LIMITS.bodyCharsDefault),
+}).strict();
 
-export const MailSearchInput = mailSearchInput(FolderSearch);
-/** The listing twin of MailSearchInput. */
-export const MailSearchInputListing = mailSearchInput(FolderListing);
-
-function mailGetInput<M extends z.ZodType<string>>(id: M) {
-  return z.object({
-    id,
-    maxChars: z.number().int().min(1000).max(LIMITS.bodyCharsMax).default(LIMITS.bodyCharsDefault),
-  }).strict();
-}
-
-export const MailGetInput = mailGetInput(AnyMessageIdZ);
-/** The listing twin of MailGetInput. */
-export const MailGetInputListing = mailGetInput(AnyMessageIdListingZ);
-
-function mailGetAttachmentInput<M extends z.ZodType<string>>(id: M) {
-  return z.object({
-    id,
-    index: z.number().int().min(0).max(99),
-    maxChars: z.number().int().min(1000).max(LIMITS.bodyCharsMax).default(LIMITS.attachmentCharsDefault),
-  }).strict();
-}
-
-export const MailGetAttachmentInput = mailGetAttachmentInput(AnyMessageIdZ);
-/** The listing twin of MailGetAttachmentInput. */
-export const MailGetAttachmentInputListing = mailGetAttachmentInput(AnyMessageIdListingZ);
+export const MailGetAttachmentInput = z.object({
+  id: GlobalIdZ('message'),
+  index: z.number().int().min(0).max(99),
+  maxChars: z.number().int().min(1000).max(LIMITS.bodyCharsMax).default(LIMITS.attachmentCharsDefault),
+}).strict();
 
 /** mail_update parameter texts (owner decision 43: clients use `remove` to remove or delete, `trash` only when asked for Trash). */
 export const MAIL_REMOVE_PARAM_TEXT = 'Remove the emails. Use this when asked to remove or delete emails. They go to Archive, or to Trash if the '
@@ -250,29 +203,23 @@ export const MAIL_REMOVE_PARAM_TEXT = 'Remove the emails. Use this when asked to
 export const MAIL_TRASH_PARAM_TEXT = 'Move to Trash specifically: use only when the owner explicitly asks for Trash; otherwise use remove. '
   + 'Never deletes permanently; limited per day only if the owner has set a limit.';
 
-function mailUpdateInput<M extends z.ZodType<string>, F extends z.ZodType<string>>(messageId: M, folder: F) {
-  return z.object({
-    ids: z.array(messageId).min(1).max(LIMITS.mailUpdateMaxIds),
-    markRead: z.boolean().optional(),
-    flagged: z.boolean().optional(),
-    trash: z.boolean().optional().describe(MAIL_TRASH_PARAM_TEXT),
-    remove: z.boolean().optional().describe(MAIL_REMOVE_PARAM_TEXT),
-    moveTo: folder.optional(),
-    idempotencyKey: IdemKey,
-  }).strict().superRefine((v, ctx) => {
-    if (v.markRead === undefined && v.flagged === undefined && v.moveTo === undefined && v.trash !== true && v.remove !== true) {
-      ctx.addIssue({ code: 'custom', path: [], message: 'no_action' });
-    }
-    if (v.moveTo !== undefined && v.trash === true) ctx.addIssue({ code: 'custom', path: ['moveTo'], message: 'move_and_trash' });
-    if (v.remove === true && v.trash === true) ctx.addIssue({ code: 'custom', path: ['remove'], message: 'remove_and_trash' });
-    if (v.remove === true && v.moveTo !== undefined) ctx.addIssue({ code: 'custom', path: ['remove'], message: 'remove_and_move' });
-    if (new Set(v.ids).size !== v.ids.length) ctx.addIssue({ code: 'custom', path: ['ids'], message: 'duplicate_ids' });
-  });
-}
-
-export const MailUpdateInput = mailUpdateInput(MessageIdZ, Folder);
-/** The listing twin of MailUpdateInput. */
-export const MailUpdateInputListing = mailUpdateInput(MessageIdListingZ, FolderListing);
+export const MailUpdateInput = z.object({
+  ids: z.array(GlobalIdZ('message')).min(1).max(LIMITS.mailUpdateMaxIds),
+  markRead: z.boolean().optional(),
+  flagged: z.boolean().optional(),
+  trash: z.boolean().optional().describe(MAIL_TRASH_PARAM_TEXT),
+  remove: z.boolean().optional().describe(MAIL_REMOVE_PARAM_TEXT),
+  moveTo: ContainerRef.optional(),
+  idempotencyKey: IdemKey,
+}).strict().superRefine((v, ctx) => {
+  if (v.markRead === undefined && v.flagged === undefined && v.moveTo === undefined && v.trash !== true && v.remove !== true) {
+    ctx.addIssue({ code: 'custom', path: [], message: 'no_action' });
+  }
+  if (v.moveTo !== undefined && v.trash === true) ctx.addIssue({ code: 'custom', path: ['moveTo'], message: 'move_and_trash' });
+  if (v.remove === true && v.trash === true) ctx.addIssue({ code: 'custom', path: ['remove'], message: 'remove_and_trash' });
+  if (v.remove === true && v.moveTo !== undefined) ctx.addIssue({ code: 'custom', path: ['remove'], message: 'remove_and_move' });
+  if (new Set(v.ids).size !== v.ids.length) ctx.addIssue({ code: 'custom', path: ['ids'], message: 'duplicate_ids' });
+});
 
 // ---------------------------------------------------------------------------------------------
 // Calendar
@@ -284,16 +231,16 @@ const Scope = z.enum(['this', 'all']);
 
 export const ListEventsInput = z.object({
   start: TimeIn, end: TimeIn,
-  calendarIds: z.array(CalendarIdZ).max(20).optional(),
+  calendarIds: z.array(GlobalIdZ('calendar')).max(20).optional(),
   text: Line(200).optional(),
   limit: z.number().int().min(1).max(LIMITS.eventsMax).default(LIMITS.eventsDefault),
-  cursor: CursorZ.optional(),
+  cursor: CursorRefP2.optional(),
 }).strict();
 
-export const GetEventInput = z.object({ eventId: EventIdZ, recurrenceId: RecurrenceIdZ.optional() }).strict();
+export const GetEventInput = z.object({ eventId: GlobalIdZ('event'), recurrenceId: RecurrenceIdZ.optional() }).strict();
 
 export const CreateEventInput = z.object({
-  calendarId: CalendarIdZ.optional().describe('Omit for the default calendar.'),
+  calendarId: GlobalIdZ('calendar').optional().describe('Omit for the default calendar.'),
   summary: Line(500).min(1),
   start: TimeIn, end: TimeIn,
   location: Line(500).optional(),
@@ -321,16 +268,16 @@ function scopeChecks(v: { scope: 'this' | 'all'; recurrenceId?: string | undefin
 }
 
 export const UpdateEventInput = z.object({
-  eventId: EventIdZ, etag: Etag, recurrenceId: RecurrenceIdZ.optional(), scope: Scope,
+  eventId: GlobalIdZ('event'), etag: Etag, recurrenceId: RecurrenceIdZ.optional(), scope: Scope,
   changes: EventChanges, idempotencyKey: IdemKey,
 }).strict().superRefine(scopeChecks);
 
 export const DeleteEventInput = z.object({
-  eventId: EventIdZ, etag: Etag, recurrenceId: RecurrenceIdZ.optional(), scope: Scope, idempotencyKey: IdemKey,
+  eventId: GlobalIdZ('event'), etag: Etag, recurrenceId: RecurrenceIdZ.optional(), scope: Scope, idempotencyKey: IdemKey,
 }).strict().superRefine(scopeChecks);
 
 export const RespondInput = z.object({
-  eventId: EventIdZ, etag: Etag, recurrenceId: RecurrenceIdZ.optional(),
+  eventId: GlobalIdZ('event'), etag: Etag, recurrenceId: RecurrenceIdZ.optional(),
   response: z.enum(['accepted', 'declined', 'tentative']), idempotencyKey: IdemKey,
 }).strict();
 
@@ -365,13 +312,13 @@ export const ContactFieldsZ = z.object({
 export const ContactsSearchInput = z.object({
   query: Line(200).optional(),
   limit: z.number().int().min(1).max(LIMITS.contactsMax).default(LIMITS.contactsDefault),
-  cursor: CursorZ.optional(),
+  cursor: CursorRefP2.optional(),
 }).strict();
 
-export const ContactsGetInput = z.object({ id: ContactIdZ }).strict();
+export const ContactsGetInput = z.object({ id: GlobalIdZ('contact') }).strict();
 
 export const ContactsUpsertInput = z.object({
-  id: ContactIdZ.optional(), etag: Etag.optional(), fields: ContactFieldsZ, idempotencyKey: IdemKey,
+  id: GlobalIdZ('contact').optional(), etag: Etag.optional(), fields: ContactFieldsZ, idempotencyKey: IdemKey,
 }).strict().superRefine((v, ctx) => {
   if ((v.id === undefined) !== (v.etag === undefined)) ctx.addIssue({ code: 'custom', path: [v.id === undefined ? 'id' : 'etag'], message: 'id_and_etag' });
   if (Object.keys(v.fields).length === 0) ctx.addIssue({ code: 'custom', path: ['fields'], message: 'no_fields' });
@@ -381,9 +328,14 @@ export const ContactsUpsertInput = z.object({
   }
 });
 
-export const ContactsDeleteInput = z.object({ id: ContactIdZ, etag: Etag, idempotencyKey: IdemKey }).strict();
+export const ContactsDeleteInput = z.object({ id: GlobalIdZ('contact'), etag: Etag, idempotencyKey: IdemKey }).strict();
 
 export const EmptyInput = z.object({}).strict();
+
+/** accounts_list: optionally one category (a fixed vocabulary, the same for every configuration). */
+export const AccountsListInput = z.object({
+  category: z.enum(['mail', 'calendar', 'contacts']).optional().describe('Only accounts with this category.'),
+}).strict();
 
 // ---------------------------------------------------------------------------------------------
 // Validation plumbing

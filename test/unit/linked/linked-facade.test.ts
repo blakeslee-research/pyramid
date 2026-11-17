@@ -72,7 +72,11 @@ const GMAIL_ID = '18c2f0a1b2c3d4e5';
 interface Prov {
   readonly p: 'm365' | 'gmail';
   readonly cap: 'CAP_M365_MAIL_READ' | 'CAP_GMAIL_MAIL_READ';
+  /** D6b stage 1: the facade's code is the provider's section of src/categories/mail/entry.ts (its old file is a shim). */
   readonly file: string;
+  /** The section's header line in that file, and the entry factory the section must hold (the slice is not vacuous). */
+  readonly section: string;
+  readonly factory: string;
   readonly create: (deps: AppDeps, sctx: ServiceContext) => ReadMailService;
   readonly ops: Readonly<Record<Method, Mock>>;
   /** A message id of this account (`mo1.` / `mg1.`) and the provider id it decodes to. */
@@ -84,7 +88,8 @@ interface Prov {
 
 const PROVS: readonly Prov[] = [
   {
-    p: 'm365', cap: 'CAP_M365_MAIL_READ', file: 'src/linked/graph.ts', create: graphFacade.createGraphMailService,
+    p: 'm365', cap: 'CAP_M365_MAIL_READ', file: 'src/categories/mail/entry.ts', section: '// Microsoft 365 (was src/linked/graph.ts).',
+    factory: 'export function createGraphMailEntry(', create: graphFacade.createGraphMailService,
     ops: {
       list: vi.mocked(graphOps.listGraphFolders), search: vi.mocked(graphOps.searchGraph), get: vi.mocked(graphOps.getGraphMessage),
       attachment: vi.mocked(graphOps.getGraphAttachment),
@@ -92,7 +97,8 @@ const PROVS: readonly Prov[] = [
     id: encodeM365MessageId(GRAPH_ID), providerId: GRAPH_ID, foreignId: encodeGmailMessageId(GMAIL_ID),
   },
   {
-    p: 'gmail', cap: 'CAP_GMAIL_MAIL_READ', file: 'src/linked/gmail.ts', create: gmailFacade.createGmailMailService,
+    p: 'gmail', cap: 'CAP_GMAIL_MAIL_READ', file: 'src/categories/mail/entry.ts', section: '// Gmail (was src/linked/gmail.ts).',
+    factory: 'export function createGmailMailEntry(', create: gmailFacade.createGmailMailService,
     ops: {
       list: vi.mocked(gmailOps.listGmailFolders), search: vi.mocked(gmailOps.searchGmail), get: vi.mocked(gmailOps.getGmailMessage),
       attachment: vi.mocked(gmailOps.getGmailAttachment),
@@ -177,8 +183,18 @@ async function oneCall(v: Prov, b: Bed, m: Method): Promise<unknown[]> {
 // =====================================================================================================================
 
 describe.each(PROVS)('the $p facade builds no request and reads no token', (v) => {
-  const raw = SRC_FILES.get(v.file)!;
+  // D6b stage 1: the provider's section of the moved code (from its header to the next section header, or the end).
+  const whole = SRC_FILES.get(v.file)!;
+  const from = whole.indexOf(v.section);
+  const next = whole.indexOf('\n// ====', from);
+  const raw = from < 0 ? '' : whole.slice(from, next < 0 ? undefined : next);
   const code = stripSource(raw).noComments;
+
+  it('the section is not vacuous: found once, and it holds its own entry factory and not the other one', () => {
+    expect(whole.split(v.section).length).toBe(2);
+    expect(code.split(v.factory).length).toBe(2);
+    expect(code.match(/\bexport function create\w+Entry\(/g)).toHaveLength(1);
+  });
 
   it('no provider host or path, no member access on the vault object, no fetch, egress or token code', () => {
     for (const re of [/\/v1\.0\b/, /\/gmail\/v1\b/, /graph\.microsoft\.com/, /googleapis/, /https?:/, /\bapi\s*(?:\.|\[|\(|\?\.)/,
@@ -197,12 +213,16 @@ describe.each(PROVS)('the $p facade builds no request and reads no token', (v) =
   });
 
   it('imports exactly the category operations, the call context, the vault, the shared checks and its protocol module', () => {
-    const name = v.p === 'm365' ? 'graph' : 'gmail';
-    const value = importsOf(code).filter((r) => !r.typeOnly).map((r) => r.spec);
-    const expected = ['../core/errors', '../core/ids', `../categories/mail/ops/linked-${name}`, '../gateway/call-context', '../gateway/oauth/access',
-      '../protocols/mailrest/common', `../protocols/mailrest/${name}`];
+    // D6b stage 1: the three mail facades share one module (src/categories/mail/entry.ts), so this is that module's exact
+    // import list: the iCloud, Graph and Gmail facades' imports together, re-rooted from src/mail/ and src/linked/.
+    const file = stripSource(whole).noComments;
+    const value = importsOf(file).filter((r) => !r.typeOnly).map((r) => r.spec);
+    const expected = ['../../config/binding-policy', '../../core/address', '../../core/errors', '../../core/ids', '../../core/limits', '../../core/state',
+      '../../gateway/call-context', '../../gateway/oauth/access', '../../protocols/mailrest/common', '../../protocols/mailrest/gmail',
+      '../../protocols/mailrest/graph', './ops/compose', './ops/folders', './ops/linked-gmail', './ops/linked-graph', './ops/read', './ops/remove',
+      './ops/search', './ops/update', './present/icloud'];
     expect([...new Set(value)].sort()).toEqual(expected.sort());
-    expect(importsOf(code).filter((r) => r.typeOnly).map((r) => r.spec).sort()).toEqual(['../core/context', '../core/services']);
+    expect(importsOf(file).filter((r) => r.typeOnly).map((r) => r.spec).sort()).toEqual(['../../core/config', '../../core/context', '../../core/policy', '../../core/services']);
   });
 });
 

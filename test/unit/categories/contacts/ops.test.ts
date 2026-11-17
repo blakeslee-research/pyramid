@@ -325,21 +325,21 @@ describe('updateOp', () => {
   });
   const i = (extra: object = {}, etag = '"b1"') => ({ id: idOf(BRIDGE), path: BRIDGE, etag, fields: validateFields({ nickname: 'Bee' } as never), ...extra });
 
-  it('quota, book, snapshot, backup, put with the SNAPSHOT tag, index: the edited body is the recorded body edited', async () => {
+  it('book, snapshot, quota (D-FIX-QUOTA: after the tag comparison), backup, put with the SNAPSHOT tag, index: the edited body is the recorded body edited', async () => {
     const r = run({ cards: cards() });
     const out = await updateOp(r.env, POLICY, i())(r.ctx, r.conn);
     expect(r.T).toEqual([
-      'quota contact-writes 50', 'book', `snapshot ${BRIDGE}`, 'now', 'backup update', `put ${BRIDGE} "b1"`, `index.apply ${BOOK} up=${BRIDGE} del=`,
+      'book', `snapshot ${BRIDGE}`, 'quota contact-writes 50', 'now', 'backup update', `put ${BRIDGE} "b1"`, `index.apply ${BOOK} up=${BRIDGE} del=`,
     ]);
     expect(out).toMatchObject({ id: idOf(BRIDGE), created: false, backupId: 7, etag: expect.stringMatching(/^"e\d+"$/) });
     expect(readCard(VCardDoc.parse(r.cards.get(BRIDGE)!.body)).nickname).toBe('Bee');
   });
 
-  it('the quota is charged BEFORE the tag comparison: a conflict costs one contact write and sends nothing', async () => {
+  it('D-FIX-QUOTA: the quota is charged AFTER the tag comparison: a conflict costs nothing and sends nothing (was: one contact write)', async () => {
     const r = run({ cards: cards() });
     const e = await code(updateOp(r.env, POLICY, i({}, '"stale"'))(r.ctx, r.conn));
     expect(e.code).toBe('conflict');
-    expect(r.T).toEqual(['quota contact-writes 50', 'book', `snapshot ${BRIDGE}`]);
+    expect(r.T).toEqual(['book', `snapshot ${BRIDGE}`]);   // D-FIX-QUOTA: no quota line (was first)
   });
 
   it('a weak form of the same version is the same version (D4c-0a); the put sends the snapshot tag', async () => {
@@ -355,7 +355,7 @@ describe('updateOp', () => {
     const e = await code(updateOp(r.env, POLICY, i())(r.ctx, r.conn));
     expect(e.code).toBe('upstream_unavailable');
     expect(e.detail).toEqual({ reason: 'etag_missing' });
-    expect(r.T).toEqual(['quota contact-writes 50', 'book', `snapshot ${BRIDGE}`]);
+    expect(r.T).toEqual(['book', `snapshot ${BRIDGE}`]);   // D-FIX-QUOTA: no quota line (was first)
   });
 
   it('a group card is unsupported{contact_group}; a missing card is the connector\'s not_found', async () => {
@@ -381,7 +381,7 @@ describe('updateOp', () => {
     const r = run({ cards: c });
     const e = await code(updateOp(r.env, POLICY, i({ fields: validateFields({ fullName: 'other person' } as never) }))(r.ctx, r.conn));
     expect(e).toMatchObject({ code: 'gate_refused', detail: { reason: 'duplicate_contact_name' } });
-    expect(r.T.slice(0, 5)).toEqual(['quota contact-writes 50', 'book', `snapshot ${BRIDGE}`, 'now', 'list']);
+    expect(r.T.slice(0, 5)).toEqual(['book', `snapshot ${BRIDGE}`, 'quota contact-writes 50', 'now', 'list']);   // D-FIX-QUOTA order
     expect(r.T.some((l) => l.startsWith('backup') || l.startsWith('put'))).toBe(false);
     // Renaming a card onto its own name (a case change) is not a duplicate of itself: no listing.
     const r2 = run({ cards: cards() });
@@ -392,13 +392,13 @@ describe('updateOp', () => {
   it('with no cap the write is only counted: quota gets the null limit', async () => {
     const r = run({ cards: cards() });
     await updateOp(r.env, NO_CAPS, i())(r.ctx, r.conn);
-    expect(r.T[0]).toBe('quota contact-writes null');
+    expect(r.T).toContain('quota contact-writes null');   // D-FIX-QUOTA: after book and snapshot
   });
 
-  it('a quota refusal stops everything: no connector call at all', async () => {
+  it('a quota refusal stops everything after the read: no backup, no write (D-FIX-QUOTA: the read comes first)', async () => {
     const r = run({ cards: cards(), quota: () => { throw new BridgeError('daily_cap_reached', { limit: 50 }); } });
     expect((await code(updateOp(r.env, POLICY, i())(r.ctx, r.conn))).code).toBe('daily_cap_reached');
-    expect(r.T).toEqual(['quota contact-writes 50']);
+    expect(r.T).toEqual(['book', `snapshot ${BRIDGE}`, 'quota contact-writes 50']);
   });
 
   it('the index update after the put is best effort', async () => {
@@ -416,20 +416,20 @@ describe('updateOp', () => {
 });
 
 describe('deleteOp', () => {
-  it('quota(contact-writes), book, snapshot, quota(deletes), backup, delete with the snapshot tag, index delete', async () => {
+  it('book, snapshot, quota(contact-writes) [D-FIX-QUOTA], quota(deletes), backup, delete with the snapshot tag, index delete', async () => {
     const r = run({ cards: { [BRIDGE]: { body: BRIDGE_CARD, etag: '"b1"' } }, index: [entryFor(BRIDGE, '"b1"', BRIDGE_CARD)!] });
     const out = await deleteOp(r.env, POLICY, { id: idOf(BRIDGE), path: BRIDGE, etag: '"b1"' })(r.ctx, r.conn);
     expect(r.T).toEqual([
-      'quota contact-writes 50', 'book', `snapshot ${BRIDGE}`, 'quota deletes 5', 'backup delete', `delete ${BRIDGE} "b1"`, `index.apply ${BOOK} up= del=${BRIDGE}`,
+      'book', `snapshot ${BRIDGE}`, 'quota contact-writes 50', 'quota deletes 5', 'backup delete', `delete ${BRIDGE} "b1"`, `index.apply ${BOOK} up= del=${BRIDGE}`,
     ]);
     expect(out).toEqual({ deleted: true, backupId: 7 });
     expect(r.index.size).toBe(0);
   });
 
-  it('a conflict costs the contact write only; a deletes refusal comes after the read and before the backup', async () => {
+  it('D-FIX-QUOTA: a conflict costs nothing (was: the contact write); a deletes refusal comes after the read and before the backup', async () => {
     const r = run({ cards: { [BRIDGE]: { body: BRIDGE_CARD, etag: '"b1"' } } });
     expect((await code(deleteOp(r.env, POLICY, { id: idOf(BRIDGE), path: BRIDGE, etag: '"x"' })(r.ctx, r.conn))).code).toBe('conflict');
-    expect(r.T).toEqual(['quota contact-writes 50', 'book', `snapshot ${BRIDGE}`]);
+    expect(r.T).toEqual(['book', `snapshot ${BRIDGE}`]);   // D-FIX-QUOTA: no quota line (was first)
     const d = run({ cards: { [BRIDGE]: { body: BRIDGE_CARD, etag: '"b1"' } }, quota: (k) => { if (k === 'deletes') throw new BridgeError('daily_cap_reached', { limit: 5 }); } });
     expect((await code(deleteOp(d.env, POLICY, { id: idOf(BRIDGE), path: BRIDGE, etag: '"b1"' })(d.ctx, d.conn))).code).toBe('daily_cap_reached');
     expect(d.T.some((l) => l.startsWith('backup') || l.startsWith('delete'))).toBe(false);

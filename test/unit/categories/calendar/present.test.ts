@@ -194,7 +194,7 @@ describe('presentInstance and presentDetail: the mapping the old service called,
     expect(compared).toBeGreaterThan(0);
   });
 
-  it('the oddities are kept: status null without STATUS or with another value, url \'\' for an empty URL and null for none, truncation', () => {
+  it('the oddities are kept: status null without STATUS or with another value, url null for an empty URL (D-FIX-URL, was \'\') and for none, truncation', () => {
     const occ = occurrencesOf(ODDITIES, 'UTC');
     const m = metaFor('UTC', true, '"o"');
     const by = (summary: string) => {
@@ -202,7 +202,8 @@ describe('presentInstance and presentDetail: the mapping the old service called,
       expect(o, summary).toBeDefined();
       return presentDetail(o!, m);
     };
-    expect(by('No status, empty URL')).toMatchObject({ status: null, url: '' });
+    // D6b D-FIX-URL: an empty URL property is now null (was the empty string).
+    expect(by('No status, empty URL')).toMatchObject({ status: null, url: null });
     expect(by('Confirmed, no URL')).toMatchObject({ status: 'confirmed', url: null });
     const odd = by('Odd status, long URL');
     expect(odd.status).toBeNull();

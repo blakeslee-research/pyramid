@@ -29,9 +29,23 @@ import { untrusted } from '../../../gateway/category-kit';
 import { unpackMessageLocal } from '../../../protocols/imap/local-id';
 import { extractAttachment, parseHeaderFields, parseMessage, snippetFromPartial } from '../../../protocols/mime/parse';
 import {
-  MAIL_FOLDER_ROLES, type MailContainerListDto, type MailEnvelopeDto, type MailFetchedDto, type MailFlagsDto, type MailPositionDto,
-  type MailSearchPageDto,
+  MAIL_FOLDER_ROLES, type MailContainerDto, type MailContainerListDto, type MailEnvelopeDto, type MailFetchedDto, type MailFlagsDto,
+  type MailPositionDto, type MailSearchPageDto,
 } from '../dto';
+
+/**
+ * D6b (stage 2): a mail_list_folders item as the tool layer asks the entries for it (`listFolders({ containers: true })`): the
+ * container DTO's own facts. `id` is the container's id in its LEGACY form (iCloud: the mailbox name, Graph/Gmail: the
+ * container's local id), which the tool layer encodes as `f2.<account>.…` (src/gateway/ids.ts). A subtype of today's MailFolder
+ * (extra keys only), so the entries keep their types. Without that option every entry answers today's `{ name, role, messages,
+ * unseen }`, byte for byte.
+ */
+export interface MailFolderOut extends MailFolder { id: string; path: string[]; kind: 'folder' | 'label' | 'virtual' }
+/**
+ * D6b (stage 2): a search envelope with the server's received time (the DTO's `receivedAt`; null when the server gave none). Only a
+ * search the tool layer asked for (it passes its classified folder reference) carries it; every other call answers today's envelope.
+ */
+export type MailEnvelopeOut = MailEnvelope & { received?: string | null };
 
 /** Addresses returned per field: search listings and mail_get (the old service's LIST_ADDRESSES_MAX, GET_ADDRESSES_MAX;
  *  a unit test ties the two places together through the test oracle). */
@@ -74,9 +88,25 @@ function folderRoleOf(role: string | null): MailboxRole | null {
   throw new BridgeError('internal');
 }
 
-/** mail_list_folders' output (the old service's loop body `out.push({ name: e.name, role: roleOf(…), messages, unseen })`): one
- *  folder per container, in the listing's order. */
-export function presentFolders(list: MailContainerListDto): MailFolder[] {
+/**
+ * mail_list_folders' output, D6b stage 2 (was the old service's `{ name, role, messages, unseen }`): one item per container, in the
+ * listing's order, from the container DTO: `{ id, name, path, kind, role, messages, unseen }`. `name` is the provider's full name
+ * exactly as before (the exact name `mail_search.folder` accepts), `path` its segments, `kind` the DTO's, `id` what `idOf` says (legacy
+ * form, see MailFolderOut). Shared by the three mail accounts' listings.
+ */
+export function presentContainerList(list: MailContainerListDto, idOf: (c: MailContainerDto) => string): MailFolderOut[] {
+  return list.map((c): MailFolderOut => ({
+    id: idOf(c), name: c.fullName, path: [...c.path], kind: c.kind, role: folderRoleOf(c.role), messages: c.messages, unseen: c.unseen,
+  }));
+}
+
+/**
+ * mail_list_folders' output. `containers` false (every caller but the tool layer): today's `{ name, role, messages, unseen }`, built
+ * as the old service built it. True (D6b stage 2): the container facts, where a container's legacy id is its mailbox name
+ * (`f2.icloud.<b64url(packMailboxLocal(name))>` at the boundary).
+ */
+export function presentFolders(list: MailContainerListDto, containers = false): MailFolderOut[] | MailFolder[] {
+  if (containers) return presentContainerList(list, (c) => c.fullName);
   return list.map((c): MailFolder => ({ name: c.fullName, role: folderRoleOf(c.role), messages: c.messages, unseen: c.unseen }));
 }
 
@@ -88,13 +118,15 @@ function blockEnvelope(e: MailEnvelopeDto): BlockEnvelope {
 
 /** The old service's envelopeOf, over the model's envelope: the header block parsed once, the snippet only when it was
  *  asked for. */
-export async function presentEnvelope(env: MailEnvelopeDto, withSnippet: boolean): Promise<MailEnvelope> {
+export async function presentEnvelope(env: MailEnvelopeDto, withSnippet: boolean, withReceived = false): Promise<MailEnvelopeOut> {
   const e = blockEnvelope(env);
   const h = e.headerBlock !== null ? await parseHeaderFields(e.headerBlock) : null;
   return {
     id: legacyMessageId(e.local),
     folder: e.containerName,
     date: h?.date ?? e.receivedAt,
+    // D6b stage 2, only for the tool layer's search: the server's received time (INTERNALDATE), the merge key of a multi-account search.
+    ...(withReceived ? { received: e.receivedAt } : {}),
     from: capAddresses(h?.from ?? [], LIST_ADDRESSES_MAX),
     to: capAddresses(h?.to ?? [], LIST_ADDRESSES_MAX),
     cc: capAddresses(h?.cc ?? [], LIST_ADDRESSES_MAX),
@@ -122,9 +154,9 @@ export function presentNextCursor(next: MailPositionDto | null, queryHash: strin
 }
 
 /** mail_search's page: the envelopes in the connector's order (one at a time, as in the old service), then the cursor. */
-export async function presentSearchPage(page: MailSearchPageDto, queryHash: string, includeSnippets: boolean): Promise<Page<MailEnvelope>> {
-  const items: MailEnvelope[] = [];
-  for (const m of page.items) items.push(await presentEnvelope(m, includeSnippets));
+export async function presentSearchPage(page: MailSearchPageDto, queryHash: string, includeSnippets: boolean, withReceived = false): Promise<Page<MailEnvelopeOut>> {
+  const items: MailEnvelopeOut[] = [];
+  for (const m of page.items) items.push(await presentEnvelope(m, includeSnippets, withReceived));
   const nextCursor = presentNextCursor(page.next, queryHash);
   return { items, nextCursor };
 }
@@ -165,4 +197,25 @@ export async function presentMessage(f: GetFetched, maxChars: number): Promise<M
 /** mail_get_attachment's result: the old service's extractAttachment over the fetched bytes. */
 export async function presentAttachment(f: AttachmentFetched, index: number, maxChars: number): Promise<AttachmentContent> {
   return extractAttachment(f.bytes, index, { sizeBytes: f.sizeBytes, maxChars });
+}
+
+/**
+ * D6b stage 2, the linked accounts' search envelopes (Graph, Gmail): today's envelope with the server's received time added and
+ * what the provider cannot tell said as null instead of invented (D§9.9): `answered` is null (neither provider's mapping knows
+ * it; the connector's `false` was a placeholder) and `sizeBytes` is the provider's size or null (it was 0). `dtos` are the
+ * connector's items that `page` was built from, in the same order (both linked presenters build one envelope per item).
+ * Keys in the iCloud envelope's order. The result is typed as today's page: the entries keep today's types until stage 3 moves
+ * them (the tool layer reads these two fields through its own wider type).
+ */
+export function withLinkedFacts(page: Page<MailEnvelope>, dtos: readonly Pick<MailEnvelopeDto, 'receivedAt' | 'sizeBytes'>[]): Page<MailEnvelope> {
+  if (page.items.length !== dtos.length) throw new BridgeError('internal');
+  const items = page.items.map((e, i) => {
+    const d = dtos[i]!;
+    return {
+      id: e.id, folder: e.folder, date: e.date, received: d.receivedAt, from: e.from, to: e.to, cc: e.cc, subject: e.subject, snippet: e.snippet,
+      flags: { seen: e.flags.seen, flagged: e.flags.flagged, answered: null, draft: e.flags.draft },
+      sizeBytes: d.sizeBytes, hasAttachments: e.hasAttachments,
+    };
+  });
+  return { items: items as unknown as MailEnvelope[], nextCursor: page.nextCursor };
 }

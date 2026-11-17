@@ -6,8 +6,8 @@
 //  - DAV traffic is served by FakeDav and IMAP/SMTP by ScriptedConnector transcripts, both behind the REAL egress
 //    (`createEgress(env, cfg, { fetch, connect })`, DESIGN §6.5 "Test injection"), so the host pin, header allowlist,
 //    redirect re-validation and Basic-credential placement all run. They are injected through app.ts's documented
-//    services seam (`__setServicesFactoryForTest`, test mode only): the installed factory calls the REAL registry
-//    (`createServices`) with the app's own deps, changing only `deps.egress` (and `deps.now`, a fixed clock so composed
+//    call-deps seam (`__setCallDepsForTest`, test mode only): the tool layer's REAL per-call deps view and service
+//    groups run over the app's own deps, changing only `deps.egress` (and `deps.now`, a fixed clock so composed
 //    messages are byte-for-byte predictable). No production code path is bypassed or added.
 //  - Every World addresses its own BridgeState instance (a namespace wrapper maps the production object name to
 //    `<name>#<world>`), so scenarios never share DO state. KV is shared by the tests of one file (vitest-plugin 1.7.0),
@@ -20,8 +20,8 @@ import { env as workerEnv } from 'cloudflare:workers';
 import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
 import { expect, vi } from 'vitest';
 import worker from '../../src/index';
-import { __setServicesFactoryForTest } from '../../src/app';
-import type { AppDeps, ServiceContext } from '../../src/core/context';
+import { __setCallDepsForTest } from '../../src/app';
+import type { AppDeps } from '../../src/core/context';
 import { createEgress, LINKED_HOSTS, type ConnectFn, type Egress } from '../../src/core/egress';
 import type { FakeLinked } from '../fakes/fake-linked';
 import type { Env } from '../../src/core/env';
@@ -29,7 +29,6 @@ import { encodeMessageId, encodePathId } from '../../src/core/ids';
 import { STATE_OBJECT_NAME, type BridgeStateApi } from '../../src/core/state';
 import { encodeFolderCache, type FolderEntry } from '../../src/mail/imap/folders';
 import { ENVELOPE_KEY } from '../../src/mcp/render';
-import { __setServicesOverride, createServices, type Services } from '../../src/services/registry';
 import { FakeDav } from '../fakes/fake-dav';
 import { FakeClock } from '../fakes/fake-state';
 import { ScriptedConnector, type ScriptStep } from '../fakes/scripted-transport';
@@ -75,11 +74,28 @@ export const FOLDERS: readonly FolderEntry[] = [
   { name: 'Archive', delimiter: '/', flags: ['\\HasNoChildren'] },
 ];
 
-export const calId = (path: string): string => encodePathId('k1', path);
-export const eventId = (path: string): string => encodePathId('e1', path);
-export const contactId = (path: string): string => encodePathId('c1', path);
-export const msgId = (uid: number, mailbox = 'INBOX', uv = UV): string => encodeMessageId(mailbox, uv, uid);
+/** base64url of a string's UTF-8 bytes (written out here: the expected ids below do not use the product's encoders). */
+export const b64u = (s: string): string => {
+  let bin = '';
+  for (const b of new TextEncoder().encode(s)) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+};
 
+// The SECOND-format ids the tools emit for the iCloud account, as the tests EXPECT them (written from the grammar
+// `<m|f|k|e|c>2.<account>.<payload>`, not by the product's encoder). A test uses an id as INPUT only after the server gave it
+// (a listing or a search, see discoverSeeds); these are what it compares that id with.
+export const calId = (path: string): string => `k2.icloud.${b64u(path)}`;
+export const eventId = (path: string): string => `e2.icloud.${b64u(path)}`;
+export const contactId = (path: string): string => `c2.icloud.${b64u(path)}`;
+export const msgId = (uid: number, mailbox = 'INBOX', uv = UV): string => `m2.icloud.${b64u(`${b64u(mailbox)}.${uv}.${uid}`)}`;
+
+// The FIRST-format ids (what the tools emitted before D6b), for the tests that prove they are refused.
+export const legacyCalId = (path: string): string => encodePathId('k1', path);
+export const legacyEventId = (path: string): string => encodePathId('e1', path);
+export const legacyContactId = (path: string): string => encodePathId('c1', path);
+export const legacyMsgId = (uid: number, mailbox = 'INBOX', uv = UV): string => encodeMessageId(mailbox, uv, uid);
+
+/** A seeded resource: its DAV path and etag, and its id as the tools emit it (expected form; discoverSeeds proves it). */
 export interface SeededEvent { path: string; id: string; etag: string }
 
 export interface Seeds {
@@ -119,33 +135,28 @@ let current: World | null = null;
 let worldSeq = 0;
 
 /**
- * The services seam: the REAL registry with the app's deps, only the egress (and the clock) replaced. The registry's
- * own override slot is cleared for the duration of the synchronous call so `createServices` runs its real body.
+ * The call-deps seam: the tool layer's REAL view and service groups over the app's deps, only the egress (and the
+ * clock) replaced. Called once per MCP request, when the tool layer builds the request's call state.
  */
-const factory = (deps: AppDeps, sctx: ServiceContext): Services => {
+const factory = (deps: AppDeps): AppDeps => {
   const w = current;
   if (w === null) throw new Error('e2e: no current World');
   w.servicesBuilt++;
   const cfg = w.breakCalendarConstruction
     ? new Proxy(deps.cfg, {
-        // Only the calendar constructor reads cfg.timeZone while the registry builds the groups.
+        // Only the calendar constructor reads cfg.timeZone while the tool layer builds the groups.
         get: (t, p, r) => { if (p === 'timeZone') throw new TypeError('e2e: calendar group construction failure'); return Reflect.get(t, p, r); },
       })
     : deps.cfg;
-  __setServicesOverride(null);
-  try {
-    return createServices({ ...deps, cfg, egress: w.egressFor(deps), now: w.clock.now }, sctx);
-  } finally {
-    __setServicesOverride(factory);
-  }
+  return { ...deps, cfg, egress: w.egressFor(deps), now: w.clock.now };
 };
 
 /** Installs the seam (call in beforeAll) / removes it (afterAll). */
 export function installSeam(): void {
-  __setServicesFactoryForTest(factory);
+  __setCallDepsForTest(factory);
 }
 export function removeSeam(): void {
-  __setServicesFactoryForTest(null);
+  __setCallDepsForTest(null);
   current = null;
 }
 
@@ -380,6 +391,18 @@ export class McpClient {
     expect(r.status, r.raw).toBe(200);
     return ((r.msg?.result as { tools: { name: string }[] }).tools).map((t) => t.name);
   }
+
+  /** The whole tools/list answer: every tool with its title, description, annotations and input schema. */
+  async toolDefs(o: PostOptions = {}): Promise<ListedTool[]> {
+    const r = await this.modern('tools/list', {}, o);
+    expect(r.status, r.raw).toBe(200);
+    return (r.msg?.result as { tools: ListedTool[] }).tools;
+  }
+}
+
+export interface ListedTool {
+  name: string; title?: string; description: string; annotations?: Record<string, boolean>;
+  inputSchema: { properties: Record<string, { description?: string; pattern?: string; [k: string]: unknown }>; required?: string[]; [k: string]: unknown };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -414,6 +437,43 @@ export function enveloped(r: ToolResult): { nonce: string; result: any } {
   expect(text.split(RBRACK).length - 1).toBe(2);
   expectSanitized(doc.result);
   return { nonce, result: doc.result };
+}
+
+/** A fan-out read tool's enveloped result: `{items, sources, partial, nextCursor}` in this order (calendar_list_events adds keys after). */
+export interface Fanout { items: any[]; sources: any[]; partial: boolean; nextCursor: string | null; [k: string]: unknown }
+export function fanout(r: ToolResult): Fanout {
+  const { result } = enveloped(r);
+  expect(Object.keys(result).slice(0, 4), JSON.stringify(result).slice(0, 300)).toEqual(['items', 'sources', 'partial', 'nextCursor']);
+  return result as Fanout;
+}
+
+/** The ids of the seeded fake iCloud as the SERVER emits them (a calendar listing, an event listing and a contacts search). */
+export interface Discovered extends Seeds { cal: { home: string; family: string; holidays: string } }
+
+/**
+ * What a real client does first: lists the calendars, the events of November 2026 and the contacts through the tools, and
+ * reads every id from those answers. Each is compared with the second-format id the grammar gives for the seeded path, so
+ * the tests below can pass these ids back as input knowing exactly what they are.
+ */
+export async function discoverSeeds(w: World, mcp: McpClient): Promise<Discovered> {
+  w.activate();
+  const cals = fanout(await mcp.call('calendar_list_calendars', {})).items as { id: string; name: string }[];
+  const calOf = (name: string): string => cals.find((c) => c.name === name)!.id;
+  const events = fanout(await mcp.call('calendar_list_events', { start: { date: '2026-11-01' }, end: { date: '2026-12-01' } })).items as { eventId: string; summary: { text: string } }[];
+  const eventOf = (summary: string): string => events.find((e) => e.summary.text === summary)!.eventId;
+  const contacts = fanout(await mcp.call('contacts_search', {})).items as { id: string; fullName: string }[];
+  const contactOf = (pred: (n: string) => boolean): string => contacts.find((c) => pred(c.fullName))!.id;
+  const found = (seed: SeededEvent, id: string): SeededEvent => {
+    expect(id, seed.path).toBe(seed.id);
+    return { ...seed, id };
+  };
+  const s = w.seeds;
+  return {
+    weekly: found(s.weekly, eventOf('Team sync')), invite: found(s.invite, eventOf('Dinner')), gym: found(s.gym, eventOf('Gym')),
+    dentist: found(s.dentist, eventOf('Dentist')), apple: found(s.apple, contactOf((n) => n.startsWith('Dr. Zo'))),
+    bridge: found(s.bridge, contactOf((n) => n === 'Bea Bridge')),
+    cal: { home: calOf('Home'), family: calOf('Family'), holidays: calOf('Holidays') },
+  };
 }
 
 /** account_info: `{ result }` without the envelope. */

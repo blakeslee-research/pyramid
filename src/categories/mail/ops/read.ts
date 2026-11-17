@@ -39,11 +39,30 @@ export async function getMailMessage(_ctx: CallContext<MailCapability>, conn: Ch
   return presentMessage(fetched, maxChars);
 }
 
+/**
+ * D6b FIX D-FIX-ATT: the hint of the binary-attachment refusal (unsupported{reason:'binary_attachment'}), which used to carry
+ * none. Fixed text: no value of the message (no file name, no type) goes into it. Shared by the three mail accounts.
+ */
+export const BINARY_ATTACHMENT_HINT = 'This attachment is not text, so it cannot be read here. Other attachments of the same email may be text: '
+  + 'mail_get lists each attachment with its type and whether it is readable.';
+
+/** Runs an attachment extraction and adds BINARY_ATTACHMENT_HINT to the binary-attachment refusal (D-FIX-ATT); every other outcome is unchanged. */
+export async function withBinaryHint<T>(extract: () => Promise<T>): Promise<T> {
+  try {
+    return await extract();
+  } catch (e) {
+    if (e instanceof BridgeError && e.code === 'unsupported' && e.detail.reason === 'binary_attachment' && e.detail.hint === undefined) {
+      throw new BridgeError('unsupported', { ...e.detail, hint: BINARY_ATTACHMENT_HINT });
+    }
+    throw e;
+  }
+}
+
 /** One text-like attachment as untrusted text (the old service's MailService.getAttachment, inside the session). */
 export async function getMailAttachment(
   _ctx: CallContext<MailCapability>, conn: Checked<MailConnector>, ref: MailMessageRef, index: number, maxChars: number,
 ): Promise<AttachmentContent> {
   const fetched = await conn.fetchMessage(messageLocalOf(ref), { mode: 'attachment' });
   if (fetched.mode !== 'attachment') throw new BridgeError('internal');
-  return presentAttachment(fetched, index, maxChars);
+  return withBinaryHint(() => presentAttachment(fetched, index, maxChars));
 }

@@ -124,7 +124,10 @@ category `t` task and `l` task list. The regex is derived from the registry
 translates them to the legacy forms and emits nothing; old ids keep working until P6. C§20.7.) *(2026-11-16, D4c-calendar:
 the payload bound above does not fit today's calendar ids, which hold up to 1,400 base64url characters for paths of up to
 1,050 bytes, and a calendar local is a DAV path, not a LocalId; this is open until v2 calendar ids are emitted,
-C§23.12.)*
+C§23.12.)* *(2026-11-17, D6b, amendment: the regex is `/^[mfkec]2\.[a-z][a-z0-9-]{1,30}\.[A-Za-z0-9_-]{2,1400}$/`. A payload is at most
+1,400 characters; calendar, event and contact payloads are `b64url(DAV path)` (the forms of C§23.1 and C§24, no second
+encoding), and the second-format forms that D4c-mail-2, D4c-calendar and D4c-contacts introduced as input-only are now the
+canonical forms the tools **emit**. Old forms and `p1.` cursors answer `stale_id`. C§26.1.)*
 
 **Paging positions.** A connector pages with an opaque `position: Json` it invents (an IMAP UID, a Graph skiptoken, a
 DAV offset). The core stores it server-side in the cursor row and hands it back unchanged; it never shows it to the
@@ -395,6 +398,9 @@ export interface SingleToolSpec<Conn, Cap extends string, I extends z.ZodObject,
 }
 export type AnyToolSpec<Conn, Cap extends string> =
   | FanoutToolSpec<Conn, Cap, z.ZodObject, unknown, unknown> | SingleToolSpec<Conn, Cap, z.ZodObject, unknown>;
+// (2026-11-17, D6b, as built, C§26.2: the specs are not shaped like this. A spec of `src/gateway/tools.ts` has `run(input, call)`
+// or, for a fan-out, `page(input, call, {limit, position})` over the category entry, which presents and pages itself with its
+// own per-account cursor; ids are encoded at the boundary by `outputIds`; there is no connector-level `run`/`present` pair.)
 
 /** Sorted merges only. Nulls sort last; ties by account id, then LocalId. A `rank` mode is deferred (D§15). */
 export interface MergeSpec<Item> {
@@ -1191,6 +1197,10 @@ export interface SendResult {
   outcome: string;                                      // names the account label (W5)
 }
 ```
+
+*(2026-11-17, D6b, C§26.6: the tools emit `received` and, for work accounts, `answered` and `sizeBytes` as `null`, and `f2` ids with `kind` and
+`path`; they do **not** emit `containerIds`, `sentCopy` or `confirmed`, and `sentCopySaved` and the other C§6.3 renames below stay as they
+were until work-mail sends exist (P9).)*
 
 `mail_list_folders` and `mail_search` return `FanoutResult<MailContainer>` / `FanoutResult<MailEnvelope>` (C§10);
 `mail_get` returns `Sourced<MailMessage>`; writes return their result plus `account`.
@@ -5346,7 +5356,7 @@ amendment A-C10: today's respond refusal and today's create are the contract for
 - **The v2 id grammar of C§1** allows a payload of at most 1,336 base64url characters for a LocalId of at most 1,000
   characters, while today's calendar ids hold up to 1,400 (paths of up to 1,050 bytes). The input-only decoder of C§23.1
   accepts today's payload grammar, not C§1's; which grammar the emitted ids follow is open until v2 calendar ids are
-  emitted (C§23.13).
+  emitted (C§23.13). *(2026-11-17: settled in D6b: C§1 now allows 1,400 and the D4c forms are canonical, C§26.1.)*
 - **`LimitsDecl.requestsPerCall`** is now set by both CalDAV declarations (C§3); the snapshot binding of C§3 and C§4 now
   also covers host and collection, and on overwriting routes the raw path (C§23.5); the production registry of C§5 now
   holds `ics-participants`, which refuses some bodies the old code wrote (C§23.6), so a statement that the inspector
@@ -5637,6 +5647,7 @@ cursorTake(handle: string, grant: string, tool: string, qhash: string): Promise<
   whether or not it was swept.
 - **No caller exists.** The scan rule in `test/security/source-scan.test.ts` fails if anything in `src/` other than the two
   declaring files names either method, so the first caller (D6b) is one deploy after the methods are live (§13.4).
+  *(2026-11-17: D6b adds the callers, `src/gateway/cursors.ts` (C§26.4); the rule's allow-list now names that file.)*
   `grantViewGet` and `grantViewPut` are **not** in D6a; they ship with D6b, still one deploy before their first caller in D7a.
 
 ### C§25.2 The id decoders use the captured built-ins
@@ -5688,13 +5699,154 @@ lines did not change; the recorded equivalence file is unchanged. The rollback r
    5,000-row cap is shared across grants, so very heavy paging by one client can evict another's cursors early; absent,
    expired and mismatched are one indistinguishable answer.
 3. Still to do in the next step: `canonicalJson` and `queryHash` in `src/core/ids.ts` use live built-ins and become the
-   cursor's query-hash binding there; move them to the captured ones when the first caller is added.
+   cursor's query-hash binding there; move them to the captured ones when the first caller is added. *(2026-11-17: done in
+   D6b; the output is unchanged.)*
 
 ### C§25.6 Corrections to the sections above
 
 Dated pointers sit where a statement became untrue: C§2.2 (the compose, calendar and contacts operations no longer take a
 trace); C§11 and C§18.3 (the cursor methods are built, no caller); C§20.8, C§20.10 and C§23.13 (the log interface and the
 per-method field restriction are built); C§24.6 to C§24.8 (the cursor methods).
+
+## C§26 Amendments from the D6b build
+
+D6b ("tool surface") is the visible half of the tool-surface phase (GATEWAY-DESIGN §9, §13.7; the reference for callers is
+`docs/TOOLS.md`; the deploy is DEPLOY.md section 26). It is built on D6a (`24c834c`), which must be live first. Schema v5 is
+unchanged and no variable, secret or setting changes. It was built in **three internal stages inside one deploy**, each proven before the
+next (C§26.8). Clean-up is not in this step: C§26.9.
+
+### C§26.1 The id grammar (amends C§1)
+
+`<letter>2.<account>.<payload>`: letters `m f k e c`, account `[a-z][a-z0-9-]{1,30}`, payload **2 to 1,400** `[A-Za-z0-9_-]`
+(`src/gateway/ids.ts`, `GlobalIdZ` in `src/mcp/schemas.ts`). The forms are the pinned two-way mapping the earlier steps built, now emitted:
+`m1.<L>` ↔ `m2.icloud.<b64url(L)>`; `mo1.<b64url(G)>` ↔ `m2.m365.<b64url(G)>`; `mg1.<H>` ↔ `m2.gmail.<b64url(H)>`; an iCloud mailbox name ↔
+`f2.icloud.<b64url(packed local)>`; a linked container's local ↔ `f2.m365.…` / `f2.gmail.…`; `k1/e1/c1.<P>` ↔ `k2/e2/c2.<account>.<P>` (same payload,
+`P` = `b64url(DAV path)`). `encodeGlobalId` is the exact inverse of `decodeGlobalIdOf` (checked on every call); `translateStoredV1` is the same
+encoder over stored `icloud` ids. `isLegacyFormat` recognises `m1. mo1. mg1. k1. e1. c1.` and `p1.`. **Inside the gateway the first-format ids
+and per-account `p1` cursors are kept** (operations, call entries, idempotency rows, audit rows, backups); the new forms exist only at the tool
+boundary (`src/gateway/tools.ts`), so rows written by D6a and D6b are in the same form.
+
+### C§26.2 The tool layer (amends C§2.3)
+
+The tools are `ToolSpec`s of their categories (`src/categories/{mail,calendar,contacts}/tools.ts`: `MAIL_TOOLS`, `CALENDAR_TOOLS`, `CONTACTS_TOOLS`);
+`src/gateway/tools.ts` registers them and runs every call through one wrapper. A spec: a strict zod `input` of the category fields only (the core
+appends `accounts?`/`tags?` for `targeting:'fanout'`, a required `account` for `'account'`, nothing for `'byId'`; `write` is true exactly for
+`'account'`); `idFields`/`outputIds`; `legacyFamilies`; and `run(input, call)` or, for a fan-out, `page(input, call, {limit, position})` and a `merge`
+(`key`, `dir`, `compare`: `instant`, `collated`, `number`, `none`), with an optional `summarize` for extra top-level fields. `specProblem` names a
+broken spec (an error in test mode; the tool is left out and logged in a deployed Worker). The wrapper's order:
+1. the tool is available (legacy family on **and** a visible binding with the op enabled), else `disabled` (bare, or `reason`, C§26.3);
+2. the legacy pre-scan: a first-format id in a declared id field or a `p1.` cursor → `stale_id{field, reason:'legacy_format', hint}`; then a read tool's
+   `account` → `invalid_input{field:'account', reason:'unknown_field', hint}`; both **before** the schema;
+3. zod over the spec input plus the selectors; 4. `resolveCall` (C§26.3), before any idempotency, quota, lease or network; 5. the category's `validate` hook;
+6. writes: idempotency, key `tool:key` for `icloud` and `tool:<account>:key` otherwise, fingerprint over today's input form (ids legacy, `account` removed),
+   so an `icloud` row equals the rows written before D6b; 7. one run, or the fan-out; idempotency stores the inner (legacy) result;
+8. `encodeOutputIds` (the same for a fresh result and a replay); 9. labels: `account` (and `tags` on items and by-id results) from the binding,
+   right after `id` (first when there is none); a connector-supplied `account` is refused by the strict DTOs; 10. audit (writes), over today's input
+   form and the inner result, **also for a refused write** (`stale_id` included; a fixed row when nothing was resolved); 11. render.
+The wrapper also owns what `createServices` did: the observe-mode checked-egress view of the deps (built once per request) and the once-per-isolate
+realm observation. The category entries (`entry.ts`) are the former facade bodies, taking an account. **Until D6c** the facades, the service registry
+and `ToolCall.legacyService` still exist as the seam the unit tests drive; an entry's constructor that throws no longer hides its tools (the call
+answers `disabled`, with the `service_unavailable_<group>` line). `account_info` (`src/mcp/tools/account.ts`) and `accounts_list`
+(`src/mcp/tools/accounts.ts`) are core tools registered first.
+
+### C§26.3 Selectors, targets, errors (`src/gateway/resolve.ts`, pure)
+
+Targets of a fan-out: the visible bindings of the category with the op enabled, ∩ `accounts`, ∩ any of `tags`, ∩ the accounts the ids in the input name.
+Unknown and invisible accounts answer the same `invalid_input{field:'accounts'|'account'|<id field>, reason:'unknown_account'}` (built from constants only).
+Nothing left: `no_matching_accounts`; more than `fanoutMaxAccounts` (8 by default): `too_many_targets` (hint "narrow with accounts or tags"); an exact
+folder name with several targets: `too_many_targets` with that `field`. When every **named** account is visible but has the op off:
+`disabled{reason:'op_disabled'|'read_only'}` (`read_only` only for a non-read op when every named binding's policy is read-only). A tool whose category has
+visible bindings but none with the op: the same `disabled{reason}`; none visible, or a broken declared configuration (`visibleBindings` is empty): bare
+`disabled`. Writes: `account` required; every id must name it, else `invalid_input{field, reason:'cross_account_reference', hint}` (W2); a binding without the
+op: `disabled` (W3). Folder references (`mail_search.folder`, `mail_update.moveTo`) arrive from the core as `{local}` (an `f2` id), `{role}` (a role word in any
+case) or `{name}`; the entry resolves them in its own session with `resolveContainerRef` (exact match, `not_found{field}` if absent) against a listing taken in
+the call: **fresh for a move** (one extra listing), the session's view for a read; a reference from an id is never read as a role, and the protected-folder rules
+(SEC-60, SEC-97) apply to the resolved container. A role an account lacks: `unsupported{folder_role_missing}` (Microsoft 365 and Gmail except `archive`; Gmail's
+`archive` stays `not_found` with its hint). Inputs the schema refuses are refused before any effect (the old code sometimes did discovery first).
+
+### C§26.4 Fan-out and cursors (`src/gateway/fanout.ts`, `cursors.ts`)
+
+One `page` call per target ("source"), at most 4 in flight. **One target** runs with the call's own context (its deadline, no item budget, its error returned
+unchanged). **Several**: each source gets its own context and abort signal and the deadline `min(deadlineAt − 5 s, admittedAt + 45 s)` (a late answer is
+ignored; `timeout` = `upstream_unavailable{reason:'source_timeout'}`), and each may return at most `floor(100,000 / n)` characters of item JSON; the longest prefix
+that fits is kept and the source is `truncated` (`code:'too_large'`, `reason:'source_budget'`), a first item that alone exceeds it is dropped and counted. A k-way
+merge (ties by account, then `id`/`eventId`; a missing key sorts last) keeps the top `limit`. `isError` only when every asked source failed: one target its
+error, several the first failed source's in target order. Result `{items, sources[{account,label,tags,status,code?,reason?,hint?,returned,more}], partial, nextCursor
+[, skipped][, note]}`; `approximate` is declared and never set. A paging tool's cursor is `p2.<22>` over `cursorPut`/`cursorTake`: the row is bound to the grant
+(`RequestScope.grantId`, new in this step, `g:none` without one), the tool and `queryHash({tool, input minus cursor/limit/includeSnippets/maxChars, sorted
+targets})`; the state is `{v:2, tool, parts:{<account>:{pos, skip, done, lastError?}}}`, `pos` the category's own legacy cursor at the page start (at most 4,096
+characters: a longer one ends that source `truncated`, `reason:'position_too_long'`, `more:true`) and `skip` the items of that page already returned; a failed source
+keeps its part. A cursor that is absent, expired (1 hour), of another grant, tool or query, whose account set changed, or malformed → `invalid_input{field:'cursor'}`.
+Taking does not consume. Listings (`mail_list_folders`, `calendar_list_calendars`) have no cursor; `calendar_list_events` sums `skipped` and adds the D-1 `note`.
+
+### C§26.5 Quotas, grant views
+
+`src/gateway/quotas.ts` `chargeQuota` / `quotaAllows`. With caps at **one scope** (or none) for an action: exactly the earlier single-key calls on the account's key
+(bare for `icloud`). With caps at **two or more** scopes (a declared configuration only; the shipped one never): one `consumeQuotas` call (its first caller), each
+scope on its own key plus the account's own key counted, a refusal reports the cap of the first scope that refuses; a newly counted scope starts at zero on the day it
+is first used. **Known limit:** a cap at a single scope that is not the account (for example one global cap shared by several accounts) is still enforced per account;
+to be fixed before declared multi-account configurations are used. `grantViewPut(grant, configHash, view)` and `grantViewGet(grant, configHash|null)` ship on the
+Durable Object **with no caller** (first caller D7a; the scan rule names it): `grant` `[A-Za-z0-9_-]{1,64}`, `configHash` 64 lowercase hex, `view` JSON text of at most 16 KiB
+(else an invalid argument, nothing written); at most 8 rows per grant and 1,024 in all (oldest evicted); rows unused for 400 days are swept in `alarm()`, at most 1,000 per
+run; `grantViewGet` returns `{configHash, view, at}` and refreshes the row's time. No `grant_views` row is written in this step.
+
+### C§26.6 What each tool returns
+
+The shapes are in `docs/TOOLS.md`. Summary: `account_info` `{now, ownerTimeZone, nowLocal, accounts[{account,label,address,status,health}], outboundAllowlist,
+writableSharedCalendars (k2), limits, usageToday (keyed account:<id>; global and tag:<t> only where a policy caps them), configProblems}` (not enveloped; it
+does not yet report `relink_required`/`insufficient_scope` or filter `configProblems` by grant). `accounts_list` is `{category?}` → the D§9.3 shape (enveloped).
+Mail search items add `received` (the merge key); work accounts report `answered` and `sizeBytes` as `null` in a search. Outcome sentences name the account's label
+(synthesized: "iCloud"). Descriptions and the server instructions name no account, label or tag (the instructions say that a `mail_send` saved as a draft is expected behaviour, not an error, and that shared calendars and a contact's existing details are protected, as D§9.10 has them); `tools/list` is the same for every configuration and grant apart from
+which tools are listed (SEC-82). Etags are 1 to 512 characters; a contacts `*` etag is `invalid_input{etag}` before any quota or request.
+
+A write that ran but whose result cannot be presented (ids encoded, labels attached) is answered `outcome_unknown{reason:'result_unavailable'}`, never a bare `internal`: the idempotency row is done and the audit row is written, so a replay with the same key gives the same answer and does not run the write again.
+
+### C§26.7 The small fixes (each with its trigger)
+
+| Fix | Trigger |
+|---|---|
+| D-FIX-URL | calendar `url` `""` → `null` (`status` stays `null` when absent) |
+| D-FIX-BDAY | a birthday with year 1604 and no year-omitted marker (Apple's year-less placeholder) reads `--MM-DD` |
+| D-FIX-MARKER | a created contact carries `X-PYRAMID-CREATED:1` (both markers recognised, SEC-113) |
+| D-FIX-QUOTA | contacts update and delete charge their quota after the etag comparison; a `*` etag is refused first |
+| D-FIX-HOME | a cached DAV home the request checker refuses (`internal{route_refused}`; one of another path shape) is dropped and discovered once, as one the server refused (`not_found`) already was (a fresh home refused again is not retried) |
+| D-FIX-ALARM | `stripEmailAlarms` iterates over a copy, so two adjacent EMAIL alarms are both removed (the second used to stay) |
+| D-FIX-UNSUB | byte-identical duplicate `List-Unsubscribe` headers collapse to one (a differing second one still gives no field) |
+| D-FIX-ATT | the `binary_attachment` refusal carries a fixed hint |
+| D-FIX-NORETRY | a read is not retried on `connector_output_invalid` |
+
+### C§26.8 Proof
+
+**Stage 1** (invisible: the tools moved onto the tool layer): `tools/list` byte-identical to D6a and the four comparisons unchanged. **Stage 2** (visible): the four
+old-versus-new comparisons run on **two sides**: the facades, and the new tool core under an independent projection back to the old shapes
+(`test/unit/gateway/projection-sides.ts`, which reimplements the id grammar and serves its own cursor rows; selected with `VITE_DIFF_SIDE=tool`;
+`test/unit/gateway/tool-sides.ts`). Zero unclassified differences at the default budget (mail 2,059; linked 2,924; calendar 3,085; contacts 2,230 comparisons) and at the
+full budget (mail 73,278; linked 93,111; calendar 13,738; contacts 40,092 on the facade side, all seeds; seed 1 of each on the tool side). The intended differences are a closed set,
+each recognised from the input or world by its trigger and pinned by count: **D-ETAG512** (an etag of 257 to 512 characters accepted); **D-FIX-HOME**, **D-FIX-QUOTA**, **D-FIX-ATT** (C§26.7);
+**D-SCOPES** (two scopes cap an action: one `consumeQuotas` instead of the smallest cap on one key); **D-SCHEMA** (an input the schema refuses is refused before any effect, with forms `(id)`: a
+declared id field the id decoding refuses, `(order)`: `disabled{read_only|op_disabled}` answered before the old input error, `(root)`: refused at the root, `(unlisted)`); **D-UNLISTED** (a broken declared configuration answers
+bare `disabled`); **D-FRESH** (a move resolves its destination against a fresh listing, checked against a control run with the folder cache emptied); **D-ROLE** (a Microsoft 365 role search that used to be
+`not_found{folder}` is `folder_role_missing`); **D-CURSOR-LONG** (a `p1` cursor over 4,096 characters, which a row cannot hold, is `invalid_input{cursor}`). (The plan's D-TRUNC, an over-budget single source, does not exist: one target has no budget.)
+The **35 recorded real calls** (`test/fixtures/equivalence/d3-golden.json`, never regenerated), replayed through the tool path with lifted inputs and projected results, equal the recording apart from four
+declared entries (`STAGE2_DECLARED` in `test/unit/gateway/equivalence.test.ts`, which stays as the permanent regression net): D-FRESH (the fresh listing before a move), D-LABEL-OUTCOME (the sentences name the label),
+D-FIX-MARKER and D-FIX-QUOTA (the contacts quota order). Also: the security tests for SEC-80, 81, 82, 87, 88, 89, 96, 97, 107 and 113, per-tool contract tests
+(`tool-contract-{mail,calendar,contacts}.test.ts`), the scope matrix (`test/unit/mcp/scope-matrix.test.ts`) and the grant-view tests. A security review of the diff found nothing that had to be fixed before shipping.
+
+### C§26.9 Limits, decisions, what exists after
+
+**Limits:** no expansion budget shared across several calendar accounts; the merge across sources is best effort when a source is truncated, a page can be short when a resumed source's window runs out, and all-day
+events merge by UTC midnight; the per-source deadline and abort do not yet reach sources served through the legacy seam (several accounts only); mail entries are not parameterised by account (a second iCloud mail account is not
+supported: a call whose target account is not its entry's own account is a bare `disabled`, before anything else); `grantViewGet` refreshes the row's time; `account_info` does not yet report `relink_required`/`insufficient_scope` or filter configuration problems by grant; the `stale_id` message still speaks of the mailbox for
+calendar and contact ids (the hint is right); the single-scope cap limit (C§26.5). **Taken at the plan's defaults (told to the owner):** a read tool given `account` is refused with a hint (not silently accepted);
+`account_info` keeps `outboundAllowlist` and `writableSharedCalendars` at the top and moves the address under its account; outcome sentences use the label "iCloud". The C§6.3 renames beyond D§9 (`containerIds`,
+`sentCopy`, `confirmed`) are **not** in this step. **D6c** (a later step, nothing a caller sees changes, shippable with any later deploy) deletes the facade shims (`src/{mail,calendar,contacts}/service.ts`,
+`src/linked/{graph,gmail}.ts`), the service registry and the `legacyService` seam, the fake services, the frozen copies of the old code and the four comparisons, and `src/protocols/dav/discovery.ts`. D6b ships with the proofs
+still reproducible in the tree. **Rollback** is one step to D6a: second-format ids still decode there, stored rows are in the old form, cursor rows are swept; `p2.` cursors, the new arguments and `accounts_list` do not work there.
+
+### C§26.10 Corrections to the sections above
+
+Dated pointers sit where a statement became untrue: C§1 (the id grammar), C§2.3 (the spec shape), C§6.3 (which renames were built), C§23.12 (the calendar payload), C§25.1 and C§25.5 (the cursor callers, the
+query-hash built-ins).
 
 ## Appendix: the paper tests, and what is still open
 

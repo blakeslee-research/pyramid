@@ -85,7 +85,9 @@ import { createLogger } from '../../../src/core/log';
 import type { CalendarService } from '../../../src/core/services';
 import { runCalendarCall, type CalendarCallSpec } from '../../../src/gateway/calendar-call';
 import type { ToolDeps } from '../../../src/mcp/server';
-import { registerCalendarTools } from '../../../src/mcp/tools/calendar';
+// D6b stage 1: the calendar tools are the calendar specs, registered by the tool layer (src/mcp/tools/calendar.ts only re-exports helpers).
+import { registerCategoryTools } from '../../../src/gateway/tools';
+const registerCalendarTools = (server: McpServer, t: ToolDeps): void => registerCategoryTools(server, t, 'calendar');
 import { DavClient as TreeDavClient } from '../../../src/protocols/dav/client';
 import { parseTimeIn } from '../../../src/protocols/ical/ical-map';
 import type { Services } from '../../../src/services/registry';
@@ -440,7 +442,8 @@ const POLICY_UNAVAILABLE: Violation = { name: 'policy unavailable', at: 20, expe
 const ETAG_VIOLATIONS: readonly Violation[] = [
   { name: 'etag absent', at: 10, expect: invalid('etag'), input: { etag: undefined } },
   { name: 'etag empty', at: 10, expect: invalid('etag'), input: { etag: '' } },
-  { name: 'etag over 256', at: 10, expect: invalid('etag'), input: { etag: `"${'x'.repeat(255)}"` } },
+  // D6b: the etag limit is 512 (plan §2 rows 14-16; was 256): one over it is refused before any I/O.
+  { name: 'etag over 512', at: 10, expect: invalid('etag'), input: { etag: `"${'x'.repeat(511)}"` } },
   { name: 'etag with a control character', at: 10, expect: invalid('etag'), input: { etag: `"a${String.fromCharCode(1)}"` } },
   { name: 'etag with DEL', at: 10, expect: invalid('etag'), input: { etag: `"a${String.fromCharCode(0x7f)}"` } },
   { name: 'etag a number', at: 10, expect: invalid('etag'), input: { etag: 5 } },
@@ -996,7 +999,7 @@ describe('the facade\'s wiring: one runCalendarCall per method, its spec, and th
   });
 
   it('the facade source keeps none of the old orchestration and reaches CalDAV only through the call entry', () => {
-    const src = stripSource(SRC_FILES.get('src/calendar/service.ts')!).noComments;
+    const src = stripSource(SRC_FILES.get('src/categories/calendar/entry.ts')!).noComments;
     for (const gone of ['withHome', 'discoverHome', 'CalDav', 'toCalendarInfos', 'resolveResourcePath', 'parentCollection', 'assertParticipants', 'editEvent',
       'existingParticipantsGate', 'expandInWindow', 'withZones', 'parseIcs', 'putBackup', 'consumeQuota', 'countQuota', 'sameEtagVersion', 'checkCalendarWrite',
       'toInstance', 'toDetail', 'capFor', 'OUTCOME_HINT', 'MAX_INSTANCES']) {
@@ -1007,106 +1010,6 @@ describe('the facade\'s wiring: one runCalendarCall per method, its spec, and th
   });
 });
 
-// =====================================================================================================================
-// 8. Second-format ids, through the real tool handlers
-
-/** The calendar tools' handlers over `svc`, exactly as the MCP server registers them (src/mcp/tools/calendar.ts). */
-function toolHandlers(svc: CalendarService, b: Built): Map<string, (args: unknown) => Promise<CallToolResult>> {
-  const handlers = new Map<string, (args: unknown) => Promise<CallToolResult>>();
-  const server = {
-    registerTool: (name: string, _meta: unknown, handler: (args: unknown) => Promise<CallToolResult>) => { handlers.set(name, handler); },
-  } as unknown as McpServer;
-  const t: ToolDeps = { deps: b.deps, scope: testScope({ correlationId: CID }), services: () => ({ calendar: svc }) as unknown as Services, nonce: 'nonce-facade-0001' };
-  registerCalendarTools(server, t);
-  return handlers;
-}
-const viaTool = (o: WorldOpts, tool: string, args: (b: Built) => unknown): Promise<Run> =>
-  runSide('new', o, (svc, b) => toolHandlers(svc, b).get(tool)!(args(b)));
-/** The tool layer's duration field is the only value that may differ between two runs. */
-const steady = (tl: readonly string[]): string[] => tl.map((l) => l.replace(/"durMs":\d+/g, '"durMs":0'));
-const SECOND_FORMAT = /\b[ke]2\.(?:icloud|m365|gmail)\./;
-
-describe('second-format ids: a read and a write addressed by k2./e2. ids behave exactly as with the first-format id', () => {
-  /** Runs a tool with the second-format and with the first-format arguments; everything observable must be equal. */
-  async function sameAsFirstFormat(o: WorldOpts, tool: string, second: (b: Built) => unknown, first: (b: Built) => unknown): Promise<Run> {
-    const v2 = await viaTool(o, tool, second);
-    const v1 = await viaTool(o, tool, first);
-    expect(v2.ok && v1.ok).toBe(true);
-    expect(steady(v2.tl)).toEqual(steady(v1.tl));
-    expect(JSON.stringify(v2.value)).toBe(JSON.stringify(v1.value));
-    expect(v2.after).toBe(v1.after);
-    for (const text of [...v2.tl, v2.after, JSON.stringify(v2.value)]) expect(text).not.toMatch(SECOND_FORMAT);
-    return v2;
-  }
-
-  it('calendar_get_event by e2.icloud: the same requests and result, the event and calendar ids in the first format', async () => {
-    const r = await sameAsFirstFormat({ warm: true }, 'calendar_get_event', () => ({ eventId: e2(E2) }), () => ({ eventId: eid(E2) }));
-    expect(JSON.stringify(r.value)).toContain(eid(E2));
-    expect(JSON.stringify(r.value)).toContain(kid(HOME_CAL));
-    expect((r.value as CallToolResult).isError).not.toBe(true);
-  });
-
-  it('calendar_get_event of an occurrence in the @ calendar, by e2.icloud', async () => {
-    await sameAsFirstFormat({ warm: true }, 'calendar_get_event', () => ({ eventId: e2(E3) }), () => ({ eventId: eid(E3) }));
-  });
-
-  it('calendar_list_events filtered by k2.icloud calendar ids: the same listing and the same next cursor', async () => {
-    const args = (ids: string[]) => () => ({ ...RANGE, calendarIds: ids, limit: 1 });
-    const r = await sameAsFirstFormat({ warm: true }, 'calendar_list_events', args([k2(HOME_CAL), kid(WORK_CAL)]), args([kid(HOME_CAL), kid(WORK_CAL)]));
-    expect(JSON.stringify(r.value)).toContain('nextCursor');
-  });
-
-  it('calendar_update_event by e2.icloud: the backup target, the audit row and the log lines carry the first-format id', async () => {
-    const tag = etagOf(E2);
-    const args = (id: string) => () => ({ eventId: id, etag: tag, scope: 'all', changes: { summary: 'Renamed' }, idempotencyKey: 'facade-idem-0001' });
-    const r = await sameAsFirstFormat({ warm: true }, 'calendar_update_event', args(e2(E2)), args(eid(E2)));
-    expect(r.tl.find((l) => l.startsWith('S putBackup '))).toContain(`"target":"${eid(E2)}"`);
-    expect(r.tl.some((l) => l.startsWith('S recordAudit ') && l.includes(eid(E2)))).toBe(true);
-    expect(r.after).toMatch(/SUMMARY:Renamed/);
-  });
-
-  it('calendar_create_event into a k2.icloud calendar, calendar_delete_event and calendar_respond by e2.icloud', async () => {
-    await sameAsFirstFormat({ warm: true }, 'calendar_create_event', () => ({ ...CREATE, calendarId: k2(HOME_CAL) }), () => CREATE);
-    const del = (id: string) => () => ({ eventId: id, etag: etagOf(WEEKLY), scope: 'this', recurrenceId: WEEKLY_RID });
-    await sameAsFirstFormat({ warm: true }, 'calendar_delete_event', del(e2(WEEKLY)), del(eid(WEEKLY)));
-    const resp = (id: string) => () => ({ eventId: id, etag: etagOf(INVITE), response: 'accepted' });
-    await sameAsFirstFormat({ warm: true }, 'calendar_respond', resp(e2(INVITE)), resp(eid(INVITE)));
-  });
-
-  it('a second-format id of another account, a malformed one, or one whose path is not a valid path is refused exactly like a malformed id', async () => {
-    const malformed = await viaTool({ warm: true }, 'calendar_get_event', () => ({ eventId: 'e1.!!!!' }));
-    const written = await viaTool({ warm: true }, 'calendar_update_event', () => ({ eventId: 'e1.!!!!', etag: '"e1"', scope: 'all', changes: { summary: 'x' } }));
-    for (const bad of [`e2.m365.${b64urlEncode(E2)}`, `e2.gmail.${b64urlEncode(E2)}`, `e2.icloud.${b64urlEncode(E2)}=`, `e2.icloud.${b64urlEncode(`${HOME_CAL}x.txt`)}`,
-      `e2.icloud.${b64urlEncode(`${HOME_CAL}../x.ics`)}`, `k2.icloud.${b64urlEncode(E2)}`, `e2.icloud.${b64urlEncode(E2.slice(1))}`]) {
-      const read = await viaTool({ warm: true }, 'calendar_get_event', () => ({ eventId: bad }));
-      expect(steady(read.tl), bad).toEqual(steady(malformed.tl));
-      expect(JSON.stringify(read.value), bad).toBe(JSON.stringify(malformed.value));
-      expect(quiet(read.tl)).toBe(true);
-      const write = await viaTool({ warm: true }, 'calendar_update_event', () => ({ eventId: bad, etag: '"e1"', scope: 'all', changes: { summary: 'x' } }));
-      expect(steady(write.tl), bad).toEqual(steady(written.tl));
-      expect(JSON.stringify(write.value)).not.toContain(bad);
-    }
-    expect(JSON.stringify(malformed.value)).toContain('invalid_input');
-    expect(JSON.stringify(malformed.value)).toContain('eventId');
-  });
-
-  it('nothing under src/ spells a second-format calendar or event id for a client: the one string that begins with k2. is the configuration model\'s', () => {
-    const found: string[] = [];
-    for (const [file, src] of SRC_FILES) {
-      for (const line of stripSource(src).noComments.split('\n')) if (/['"`][ke]2\./.test(line)) found.push(`${file}: ${line.trim()}`);
-    }
-    // src/config/load.ts k1ToK2Icloud: the synthesized gateway configuration keeps the writable shared calendars in this form
-    // (binding settings, never returned by a tool; the calendar call entry binds empty settings). Any other spelling is new.
-    expect(found).toEqual(['src/config/load.ts: return id.startsWith(\'k1.\') ? `k2.icloud.${id.slice(3)}` : id;']);
-    expect(/['"`][ke]2\./.test("const x = 'e2.icloud.abc';")).toBe(true);
-  });
-
-  it('the service itself accepts first-format ids only: a second-format id reaching it is an invalid id, refused where the old service refused it', async () => {
-    await compare({ warm: true }, (svc) => svc.getEvent(e2(E2)));
-    const { neu } = await compare({ warm: true }, (svc) => svc.updateEvent({ eventId: e2(E2), etag: etagOf(E2), scope: 'all', changes: { summary: 'x' } }));
-    expect(errorOf(neu.error)).toMatchObject({ code: 'invalid_input', detail: JSON.stringify({ field: 'eventId' }) });
-    expect(decodePathId('e1', eid(E2))).toBe(E2);
-  });
-});
-
-
+// Section 8 (second-format ids through the real tool handlers) was removed in D6b stage 2: since D6b the tools emit
+// second-format ids and refuse first-format ones (stale_id), so its premise no longer holds; test/unit/gateway/v2-replay.test.ts
+// and the tool-contract tests cover second-format ids now. (This file is deleted with the facades in stage 3.)

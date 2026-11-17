@@ -102,7 +102,17 @@ class Recorder<S> {
 }
 
 export class FakeMailService extends Recorder<MailService> implements MailService {
-  listFolders(): Promise<MailFolder[]> {
+  listFolders(o?: { containers?: boolean }): Promise<MailFolder[]> {
+    // D6b: the mail_list_folders spec asks for the container shape ({containers: true}); without it, the stage-1 shape.
+    if (o !== undefined) {
+      const local = (name: string, gmail: string, i: number): string => (this.group === 'm365' ? `AAMkAGF${i}AAA=` : this.group === 'gmail' ? gmail : name);
+      const c = (name: string, gmail: string, i: number, role: string, messages: number, unseen: number) =>
+        ({ id: local(name, gmail, i), name, path: [name], kind: this.group === 'gmail' ? 'label' : 'folder', role, messages, unseen });
+      return this.run('listFolders', [o], () => [
+        c('INBOX', 'INBOX', 1, 'inbox', 3, 1), c('Sent Messages', 'SENT', 2, 'sent', 10, 0),
+        c('Drafts', 'DRAFT', 3, 'drafts', 1, 0), c('Deleted Messages', 'TRASH', 4, 'trash', 0, 0),
+      ] as unknown as MailFolder[]);
+    }
     return this.run('listFolders', [], () => [
       { name: 'INBOX', role: 'inbox', messages: 3, unseen: 1 },
       { name: 'Sent Messages', role: 'sent', messages: 10, unseen: 0 },

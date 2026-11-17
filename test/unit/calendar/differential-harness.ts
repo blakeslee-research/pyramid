@@ -126,6 +126,16 @@
 //    side ends exactly before the write.
 //  - D-CAL-CEILING: a listing of events over a home of more than 996 event calendars makes more logical requests than the
 //    per-call ceiling; the new side refuses the first one over it (overCeiling).
+//  D6b stage 2 (stage2Class, tried only after the classes above):
+//  - D-ETAG512: the etag bound moved from 256 to 512 (plan section 2). Recognised from the INPUT (an update, delete or
+//    response whose etag is 257 to 512 characters without a control character): the old side is exactly
+//    invalid_input{etag} with no storage call, egress or wire request; the new side sends no PUT or DELETE, takes no
+//    backup, and its records equal, field for field, those of a control run of the new side in the same world with a short
+//    etag no server hands out (the outcome a mismatching tag gets).
+//  - D-FIX-HOME: a cached home the route checker refuses (the world's cache holds a home of another shape, 'stale-shape')
+//    is dropped and discovered once (new side only); the new side never sends a request under that home. Its soundness is
+//    shown by the revert-and-count method (the plan's step 2): with the fix's hunk reverted these cases are D-CAL-REFUSED (i)
+//    and nothing is unclassified.
 // Every shape compares the new side's outcome with an exact LITERAL (EXPECTED_OUTCOMES: code, detail, message, the tool
 // payload and the rendered error), its events, storage calls, egress, wire and log lines with the old side's before the
 // cut plus exactly the one refusal line, its draws with the old side's before the cut, and its after-state by the
@@ -150,6 +160,9 @@
 // literal-percent names the guards accept), and calendar only (contacts share the DAV client and discovery but are not
 // driven here).
 import { __setIcsMutatorForTest as setTreeIcsMutator, createCalendarService } from '../../../src/calendar/service';
+import {
+  etagWidened, idRefusal, resetToolSideCalls, SHORT_NONMATCHING_ETAG, schemaRefusal, toolCalendarService, toolSideCalls, TOOL_SIDE, type ToolSideCall,
+} from '../gateway/tool-sides';
 import { __setGatewayConfigForTest } from '../../../src/config/load';
 import { parseConfig } from '../../../src/core/config';
 import type { AppDeps, ServiceContext } from '../../../src/core/context';
@@ -1312,7 +1325,8 @@ export async function invoke(svc: CalendarService, tool: Tool, input: string): P
  * tool layer constructs it (src/services/registry.ts createServices: one instance per call; its construction does no I/O).
  */
 export function newSideService(deps: AppDeps, sctx: ServiceContext): CalendarService {
-  return createCalendarService(deps, sctx);
+  // VITE_DIFF_SIDE=tool: the same service driven through the tool core (test/unit/gateway/tool-sides.ts), over this run's deps and context.
+  return TOOL_SIDE ? toolCalendarService(deps, sctx, () => createCalendarService(deps, sctx)) : createCalendarService(deps, sctx);
 }
 
 /** The pieces of one run an adapter may wrap. */
@@ -1497,7 +1511,7 @@ export async function runOnce(side: 'old' | 'new', c: CaseSpec, faults: Faults, 
 
 /** The declared classes (DECLARED_CLASSES, after the classifier): refused requests and hops, inspector refusals, the
  *  per-call request ceiling. */
-export type DeclaredId = 'D-CAL-REFUSED' | 'D-CAL-INSPECTED' | 'D-CAL-CEILING';
+export type DeclaredId = 'D-CAL-REFUSED' | 'D-CAL-INSPECTED' | 'D-CAL-CEILING' | 'D-ETAG512' | 'D-FIX-HOME' | 'D-SCOPES';
 /** A declared class: its written reason (every shape in one sentence) and its count in the DEFAULT budget (each shape's
  *  count is pinned in test/unit/calendar/facade-differential.test.ts, in both budgets and per FULL seed). */
 export interface DeclaredClass { readonly id: DeclaredId; readonly pinned: number; readonly reason: string }
@@ -2133,10 +2147,17 @@ export const REQUEST_JUDGE: RequestJudge = (req) => req.verdict ?? NOT_REFUSED;
 
 /** A comparison's verdict: no difference, a declared class with the shape it was admitted under, or unclassified. */
 export type Verdict = { readonly kind: 'equal' } | { readonly kind: 'declared'; readonly id: DeclaredId; readonly shape: string }
+  /** D6b stage 2, the TOOL side only (VITE_DIFF_SIDE=tool): a class of the tool layer's own (toolStage2Class), counted apart. */
+  | { readonly kind: 'tool'; readonly id: ToolClassId; readonly shape: string }
   | { readonly kind: 'unclassified'; readonly fields: readonly RecField[] };
+/** The tool side's declared classes (toolStage2Class). */
+export type ToolClassId = 'D-SCHEMA' | 'D-SCHEMA(id)' | 'D-SCHEMA(order)' | 'D-UNLISTED';
 /** A classifier of one comparison: the case, both runs and, where compareCase made one, the control run of the old side
  *  (the same world with the breaker closed or the failing storage call gone; refusedBeforeBreaker). */
-export type Classifier = (c: CaseSpec, old: Rec, neu: Rec, control?: Rec | null) => Verdict;
+export type Classifier = (c: CaseSpec, old: Rec, neu: Rec, control?: Rec | null, evidence?: FixEvidence | null) => Verdict;
+/** D6b stage 2: what compareCase ran for a stage-2 class whose trigger the INPUT shows (stage2Class): the new side once more
+ *  in the same world with a short, mismatching etag (D-ETAG512). */
+export interface FixEvidence { readonly shortEtag: Rec | null; readonly toolCalls: readonly ToolSideCall[] }
 
 const lines = (s: string): string[] => (s === '' ? [] : s.split('\n'));
 const sameRequest = (a: RecordedRequest, b: RecordedRequest): boolean => a.method === b.method && a.url === b.url && a.body === b.body
@@ -2843,19 +2864,196 @@ export function classify(old: Rec, neu: Rec, judge: RequestJudge | null = REQUES
   if (t !== null) return { kind: 'declared', id: 'D-CAL-CEILING', shape: t };
   return { kind: 'unclassified', fields };
 }
-export const realClassifier: Classifier = (_c, old, neu, control) => classify(old, neu, REQUEST_JUDGE, control ?? null);
+/** The real classifier. The stage-2 classes are tried only in compareCase's final pass (`evidence` given), after the
+ *  control run, so a comparison the classes above explain with a control run is never taken by them. */
+export const realClassifier: Classifier = (c, old, neu, control, evidence) => {
+  const v = classify(old, neu, REQUEST_JUDGE, control ?? null);
+  return v.kind === 'unclassified' && evidence !== undefined && evidence !== null ? stage2Class(c, old, neu, evidence) ?? v : v;
+};
 
-/** Every shape each class admits: D-CAL-REFUSED's closed combinations, D-CAL-INSPECTED's eight shapes, the ceiling's one. */
+/** The write tools that take an etag (D-ETAG512). */
+export const ETAG_TOOLS: ReadonlySet<Tool> = new Set<Tool>(['update_event', 'delete_event', 'respond']);
+/** D-ETAG512's trigger, from the input alone. */
+export const etagTrigger = (c: CaseSpec): boolean => ETAG_TOOLS.has(c.tool) && etagWidened(inputOf(c).etag);
+/** The input of the D-ETAG512 control run: the case with a short etag no server hands out. */
+export const shortEtagCase = (c: CaseSpec): CaseSpec => ({ ...c, input: JSON.stringify({ ...inputOf(c), etag: SHORT_NONMATCHING_ETAG }) });
+const INVALID_ETAG = `err ${canon(new BridgeError('invalid_input', { field: 'etag' }))}`;
+
+/**
+ * D6b stage 2's classes (header): D-ETAG512 and D-FIX-HOME, each recognised from the input or the world by its trigger,
+ * tried only where every class above left the comparison unclassified. Null: not one of them.
+ */
+export function stage2Class(c: CaseSpec, old: Rec, neu: Rec, evidence: FixEvidence | null): Verdict | null {
+  const v = fixClass(c, old, neu, evidence);
+  // The tool side's own classes come last, so the two fixes' counts are the same on both sides.
+  if (v !== null || !TOOL_SIDE || evidence === null || evidence === undefined) return v;
+  return toolStage2Class(c, old, neu, evidence.toolCalls);
+}
+function fixClass(c: CaseSpec, old: Rec, neu: Rec, evidence: FixEvidence | null): Verdict | null {
+  if (etagTrigger(c)) {
+    if (!old.outcome.startsWith(`${INVALID_ETAG}\n`) || old.state !== '' || old.egress !== '' || old.wire !== '') return null;
+    if (neu.requests.some((q) => q.method === 'PUT' || q.method === 'DELETE')) return null;
+    if (lines(neu.state).some((l) => /^S#\d+ putBackup\(/.test(l))) return null;
+    const ctl = evidence?.shortEtag ?? null;
+    if (ctl === null || REC_FIELDS.some((f) => neu[f] !== ctl[f])) return null;
+    return { kind: 'declared', id: 'D-ETAG512', shape: `${c.tool}:etag_widened` };
+  }
+  if (c.state.cache === 'stale-shape' && old.origin.cachedHomeUrl !== null) {
+    const home = old.origin.cachedHomeUrl;
+    if (neu.requests.some((q) => q.url.startsWith(home) || q.hops.some((h) => h.startsWith(home)))) return null;
+    return { kind: 'declared', id: 'D-FIX-HOME', shape: `${c.tool}:cached-home-rediscovered` };
+  }
+  return scopesClass(c, old, neu);
+}
+
+// ----- D-SCOPES: per-scope daily caps (an independent reading of the case's configuration; the contacts harness's class) -----
+
+/** The env variable of each action's account-scope cap (src/core/config.ts names, read here independently). */
+const SCOPE_ENV: Readonly<Record<string, { readonly variable: string; readonly max: number }>> = Object.freeze({
+  'calendar-writes': { variable: 'LIMIT_CALENDAR_WRITES_PER_DAY', max: 1000 }, deletes: { variable: 'LIMIT_DELETES_PER_DAY', max: 100 },
+});
+/** The account-scope cap: absent or blank → none; a whole number up to the variable's maximum → that; anything else → 0. */
+function envCapOf(c: CaseSpec, action: string): number | null {
+  const e = SCOPE_ENV[action];
+  const v = e === undefined ? undefined : c.env[e.variable];
+  if (e === undefined || v === undefined || v.trim() === '') return null;
+  return /^\d+$/.test(v.trim()) && Number(v.trim()) <= e.max ? Number(v.trim()) : 0;
+}
+/** A tag cap of the declared configuration on the tag the synthesized iCloud account carries (`personal`); null when the
+ *  world runs in synthesized mode (no declared configuration) or the tag caps nothing. */
+function tagCapOf(c: CaseSpec, action: string): number | null {
+  const d = c.declared as { version?: unknown; tags?: Record<string, { policy?: { dailyCaps?: Record<string, unknown> } }> } | null;
+  if (d === null || typeof d !== 'object' || d.version !== 1) return null;
+  const v = d.tags?.personal?.policy?.dailyCaps?.[action];
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null;
+}
+/** D-SCOPES's trigger, from the WORLD: the items the charge of `action` must name when two scopes cap it (the tag's key with
+ *  its cap, then the account's own key with its cap), or null (one scope or none: today's single call). */
+export function scopeItems(c: CaseSpec, action: string): { readonly key: string; readonly limit: number }[] | null {
+  if (c.declared === null) return null;
+  const t = tagCapOf(c, action);
+  const a = envCapOf(c, action);
+  return t === null || a === null ? null : [{ key: `${action}@t:personal`, limit: t }, { key: action, limit: a }];
+}
+/** The actions an operation charges (a deletion: its own cap first, then the write cap). */
+const chargedActions = (c: CaseSpec): readonly string[] => (c.tool === 'delete_event' ? ['deletes', 'calendar-writes']
+  : c.tool === 'create_event' || c.tool === 'update_event' || c.tool === 'respond' ? ['calendar-writes'] : []);
+/** `"limit":<n>` in the outcome text, also JSON-escaped once (the rendered error holds the tool payload as a string). */
+const LIMIT_RE = /("limit":|\\"limit\\":)\d+/g;
+/**
+ * D-SCOPES (strict): every recorded field equal except (a) each multi-scope charge, where the old consumeQuota(bare key, n,
+ * min cap) is exactly one consumeQuotas over scopeItems in that order with amount n; (b) the after-state rows of exactly
+ * those quota keys; (c) the outcome in one of two forms decided by a replay of the per-key counts from the world's starting
+ * rows (a tag key starts at zero): both refuse with daily_cap_reached and differ only in `limit`, the cap of the first item
+ * the replay refuses; or the old side refuses and the new side proceeds where the replay refuses no item (sub-shape
+ * old-refused-new-allowed: the new side's records then extend the old side's). Null: not this class.
+ */
+export function scopesClass(c: CaseSpec, old: Rec, neu: Rec): Verdict | null {
+  const multi = chargedActions(c).filter((a) => scopeItems(c, a) !== null);
+  if (multi.length === 0) return null;
+  const startUsed = (key: string): number => c.state.quotas.find(([k]) => k === key)?.[1] ?? 0;
+  const ol = lines(old.state);
+  const nl = lines(neu.state);
+  let replaced = 0;
+  let firstNewRefusal: number | null = null;
+  let oldRefused = false;
+  for (let i = 0; i < ol.length; i++) {
+    const o = ol[i]!;
+    const n = nl[i];
+    const m = /^S#(\d+) consumeQuota\(\["([a-z-]+)",(\d+),(\d+),"utc-day"\]\)$/.exec(o);
+    if (m !== null && multi.includes(m[2]!)) {
+      const items = scopeItems(c, m[2]!)!;
+      const amount = Number(m[3]);
+      const want = `S#${m[1]} consumeQuotas(${JSON.stringify([items.map((x) => ({ key: x.key, amount, limit: x.limit }))])})`;
+      if (n !== want || Number(m[4]) !== Math.min(...items.map((x) => x.limit))) return null;
+      replaced++;
+      const used = (k: string): number => (k === m[2] ? startUsed(k) : 0);
+      const refusing = items.find((x) => used(x.key) + amount > x.limit);
+      if (refusing !== undefined && firstNewRefusal === null) firstNewRefusal = refusing.limit;
+      if (startUsed(m[2]!) + amount > Number(m[4])) oldRefused = true;
+      continue;
+    }
+    if (o !== n) return null;
+  }
+  if (replaced === 0) return null;
+  const sameBut = (f: RecField): boolean => old[f] === neu[f];
+  if (old.outcome === neu.outcome || (oldRefused && firstNewRefusal !== null)) {
+    if (nl.length !== ol.length || !(['egress', 'wire', 'logs', 'draws', 'timeline'] as const).every(sameBut)) return null;
+    const keys = new Set(multi.flatMap((a) => scopeItems(c, a)!.map((x) => x.key)));
+    const quotaRow = (l: string): boolean => { const k = /^Q "([^"]*)"/.exec(l)?.[1]; return k !== undefined && [...keys].some((x) => k === x || k.startsWith(`${x}\\u0000`)); };
+    const oa = lines(old.after).filter((l) => !quotaRow(l));
+    const na = lines(neu.after).filter((l) => !quotaRow(l));
+    if (oa.join('\n') !== na.join('\n')) return null;
+    if (old.outcome === neu.outcome) return { kind: 'declared', id: 'D-SCOPES', shape: `${multi.join('+')}:per-scope` };
+    if (!old.outcome.includes('"code":"daily_cap_reached"') || old.outcome.replace(LIMIT_RE, `$1${firstNewRefusal}`) !== neu.outcome) return null;
+    return { kind: 'declared', id: 'D-SCOPES', shape: `${multi.join('+')}:refusal-limit` };
+  }
+  // The old side refused, the new side proceeds: the replay must refuse no item, and the new records extend the old ones.
+  if (!oldRefused || firstNewRefusal !== null || !old.outcome.includes('"code":"daily_cap_reached"')) return null;
+  if (!neu.egress.startsWith(old.egress) || !neu.wire.startsWith(old.wire)) return null;
+  return { kind: 'declared', id: 'D-SCOPES', shape: `${multi.join('+')}:old-refused-new-allowed` };
+}
+
+/** A record with no storage call, request, wire byte or log line. */
+const noEffectRec = (r: Rec): boolean => r.state === '' && r.egress === '' && r.wire === '' && r.logs === '' && r.requests.length === 0;
+/**
+ * D6b stage 2, the tool side's classes, each recognised from the INPUT (the lifted call the tool side recorded) and checked
+ * strictly:
+ *  - D-SCHEMA: the case made exactly ONE tool-side call and the tool's schema refused its lifted input (route 'schema'; an
+ *    input no client can send that the service took as it is); the new side's error is invalid_input naming a field of that
+ *    input; it has no effect at all (no storage call, request, wire byte or log line) and reads no clock (its timeline is
+ *    END alone). The old side did whatever it did (served, refused later, or read the clock before refusing).
+ *  - D-SCHEMA(id): the case made exactly ONE call, through the core ('core'), and the tool layer's id decoding (before any
+ *    effect) refused a DECLARED ID FIELD of the lifted input; the new side has no effect and the old side refused with the
+ *    SAME error after only reading (no request, no storage write, the same after-state): the refusal moved earlier.
+ */
+export function toolStage2Class(c: CaseSpec, old: Rec, neu: Rec, calls: readonly ToolSideCall[]): Verdict | null {
+  const first = neu.outcome.split('\n')[0]!;
+  if (!first.startsWith('err ') || !noEffectRec(neu) || neu.timeline !== 'END') return null;
+  // A broken declared config: no binding is visible, so the tool is not listed and the core's step 1 answers bare disabled
+  // before anything else (the old services read, or refused a write at its policy).
+  if (first === BARE_DISABLED && calls.length === 1 && brokenDeclared(c)) return { kind: 'tool', id: 'D-UNLISTED', shape: c.tool };
+  if (schemaRefusal(calls, first) !== null) return { kind: 'tool', id: 'D-SCHEMA', shape: c.tool };
+  // The write's binding is read-only (or its op off): the core's step 1 answers disabled{reason} before its schema runs, where
+  // the old service validated the input first (invalid_input) and consulted the policy after.
+  if (/^err BridgeError:\{"code":"disabled","detail":\{"reason":"(?:read_only|op_disabled)"\}/.test(first) && calls.length === 1 && calls[0]!.route === 'schema'
+    && old.outcome.startsWith('err BridgeError:{"code":"invalid_input"')) return { kind: 'tool', id: 'D-SCHEMA(order)', shape: c.tool };
+  // (a malformed id: the error names the field alone, no reason such as a cross-account reference)
+  if (idRefusal(calls, first) !== null && /"detail":\{"field":"[^"]+"\}/.test(first) && discoveryOnly(old) && sansDiscoveryCache(old.after) === sansDiscoveryCache(neu.after)) {
+    return { kind: 'tool', id: 'D-SCHEMA(id)', shape: c.tool };
+  }
+  return null;
+}
+/** The old side did nothing but find the home: read-only requests, and of storage only the discovery cache, the circuit
+ *  breaker's check and note (no quota, backup, audit or idempotency row). */
+const READ_METHODS: ReadonlySet<string> = new Set(['PROPFIND', 'REPORT', 'GET', 'HEAD', 'OPTIONS']);
+// (a storage fault the old side met shows as its own line, `s#N <- kind`)
+const DISCOVERY_STATE = /^S#\d+ (?:cacheGet|checkCircuitFor|noteAuthFor)\(|^S#\d+ (?:cachePut|cacheDelete)\(\["dav:caldav"|^s#\d+ <- [a-z-]+$/;
+const discoveryOnly = (r: Rec): boolean => r.requests.every((q) => READ_METHODS.has(q.method)) && lines(r.state).every((l) => DISCOVERY_STATE.test(l));
+/** The after-state without what finding the home changes: the discovery cache, the breaker and account-health rows
+ *  (checkCircuitFor, noteAuthFor) and the clock (the retries' waits). The event rows and everything else stay. */
+const sansDiscoveryCache = (after: string): string => lines(after)
+  .filter((l) => !l.startsWith('C dav:caldav=') && !l.startsWith('K ') && !l.startsWith('KA ') && !l.startsWith('clock=')).join('\n');
+/** The declared config of the world is the generator's invalid model (version 2: no binding is visible). */
+const brokenDeclared = (c: CaseSpec): boolean => JSON.stringify(c.declared) === JSON.stringify(DECLARED_VARIANTS.find(([l]) => l === 'broken')![1]);
+const BARE_DISABLED = `err ${canon(new BridgeError('disabled'))}`;
+
+/** Every shape each class admits: D-CAL-REFUSED's closed combinations, D-CAL-INSPECTED's eight shapes, the ceiling's one;
+ *  D6b stage 2: D-ETAG512 per write tool, D-FIX-HOME per tool. */
 export const DECLARED_SHAPES: Readonly<Record<DeclaredId, readonly string[]>> = Object.freeze({
   'D-CAL-REFUSED': REFUSED_COMBINATIONS.map((x) => x.id),
   'D-CAL-INSPECTED': [...STRICT_SHAPES, ...STRICT_SHAPES.flatMap((s) => OLD_WRITE_REFUSED_CODES.map((c) => `${s}:old-write-refused:${c}`))],
   'D-CAL-CEILING': ['events-query:requests_capped'],
+  'D-ETAG512': [...ETAG_TOOLS].map((t) => `${t}:etag_widened`),
+  'D-FIX-HOME': TOOLS.map((t) => `${t}:cached-home-rediscovered`),
+  'D-SCOPES': ['calendar-writes', 'deletes', 'deletes+calendar-writes'].flatMap((a) => ['per-scope', 'refusal-limit', 'old-refused-new-allowed'].map((f) => `${a}:${f}`)),
 });
 
 /** The declared classes, each with its reason (every shape in one sentence) and its DEFAULT count. */
 export const DECLARED_CLASSES: readonly DeclaredClass[] = Object.freeze([
   Object.freeze({
-    id: 'D-CAL-REFUSED' as const, pinned: 83,
+    // D6b: 83 -> 70, the 13 of (i) moved to D-FIX-HOME.
+    id: 'D-CAL-REFUSED' as const, pinned: 70,
     reason: 'The old code sent a request, or followed a write\'s redirect to a hop, that the new path refuses with the request checker '
       + 'enforcing. Judged ONLY by the product\'s own code on the old side\'s recorded request (REQUEST_JUDGE: the calendar call\'s '
       + 'compiled checker with its option, and its connector handles with the hop re-check), never by a model of it; a refusal under the '
@@ -2874,7 +3072,8 @@ export const DECLARED_CLASSES: readonly DeclaredClass[] = Object.freeze([
       + `of the old side without the breaker or the passed deadline). ${REFUSED_COMBINATIONS.map((x) => `[${x.id}] ${x.sentence}`).join(' ')}`,
   }),
   Object.freeze({
-    id: 'D-CAL-INSPECTED' as const, pinned: 162,
+    // D6b D-FIX-ALARM: 162 -> 150 (D8 13 -> 4, D8:old-write-refused:conflict 3 -> 0).
+    id: 'D-CAL-INSPECTED' as const, pinned: 150,
     reason: 'The participants inspector refuses an event body the old code wrote (it wrote it and the server stored it), in one of the '
       + 'shapes it keeps stricter than the old code (a deliberate security difference): D1 a hidden line break (U+000D, U+000B, U+000C, '
       + 'U+001C-U+001E, U+0085, U+2028, U+2029) followed by an ORGANIZER or ATTENDEE line that carries an address (an \'@\', or '
@@ -2917,6 +3116,33 @@ export const DECLARED_CLASSES: readonly DeclaredClass[] = Object.freeze([
       + 'refusal line {route events-query, code route_refused, reason requests_capped} and exactly internal{route_refused}, with the '
       + 'after-state rule. Any other appearance of the rule requests_capped is unclassified.',
   }),
+  Object.freeze({
+    id: 'D-ETAG512' as const, pinned: 13,
+    reason: 'D6b widened the etag argument from 256 to 512 characters (plan section 2, calendar_update_event, calendar_delete_event, '
+      + 'calendar_respond). Recognised from the INPUT alone: an etag of 257 to 512 characters without a control character. The old '
+      + 'side answers exactly invalid_input{etag} with no storage call, egress or wire request; the new side proceeds as for any '
+      + 'other etag that names no version: it sends no PUT or DELETE and takes no backup, and its records equal, field for field, '
+      + 'those of the new side in the same world with a short etag no server hands out (stage2Class). A write in such a case is a '
+      + 'defect, not a member of the class.',
+  }),
+  Object.freeze({
+    id: 'D-FIX-HOME' as const, pinned: 13,
+    reason: 'D6b D-FIX-HOME (src/protocols/dav/connector-io.ts withHomeVia): a cached home the route checker refuses (the world\'s '
+      + 'cache holds a home of another path shape, \'stale-shape\') is dropped and the home discovered once, as the old code did '
+      + 'after the server\'s 404; before the fix the new path answered internal{route_refused} (D-CAL-REFUSED (i)). Recognised from '
+      + 'the world; the new side never sends a request under that home. Sound by the revert-and-count method: with the fix\'s '
+      + 'hunk reverted every such comparison is D-CAL-REFUSED (i) and none is unclassified; with it, every difference of these '
+      + 'comparisons is here and no other comparison changes.',
+  }),
+  Object.freeze({
+    id: 'D-SCOPES' as const, pinned: 0,
+    reason: 'D6b multi-scope quotas (the same class as the contacts comparison\'s): in a world whose declared configuration caps an '
+      + 'action on the tag AND whose environment caps it on the account, the new side charges one consumeQuotas over both scopes '
+      + '(tag key, then account key) where the old side called consumeQuota with the collapsed minimum. Recognised from the WORLD '
+      + '(an independent reading of the configuration); strict: every other record equal, the outcome equal or differing only in the '
+      + '`limit` of the first scope a replay of the counts refuses, or old-refused-new-allowed where the replay refuses no item. '
+      + 'None occurs in the DEFAULT budget (the random seeds of the FULL budget reach it).',
+  }),
 ]);
 // =====================================================================================================================
 // Statistics and the comparison
@@ -2941,6 +3167,8 @@ export class Stats {
   readonly declared = new Map<string, number>();
   /** Every declared difference by `class/shape` (the verdict's shape: a closed combination, a strict shape, the ceiling). */
   readonly declaredShapes = new Map<string, number>();
+  /** The tool side's classes (toolStage2Class) by `class:tool`; empty on the facade side. */
+  readonly toolClasses = new Map<string, number>();
   /** Every declared comparison: its case, faults and `class/shape` (where each pin comes from). */
   readonly declaredCases: string[] = [];
   readonly unclassified: string[] = [];
@@ -2975,7 +3203,7 @@ export class Stats {
   mergeFrom(o: Stats): void {
     this.comparisons += o.comparisons;
     for (const [mine, theirs] of [[this.perTool, o.perTool], [this.perSub, o.perSub], [this.outcomes, o.outcomes], [this.successes, o.successes],
-      [this.errors, o.errors], [this.logEvents, o.logEvents], [this.fired, o.fired], [this.declared, o.declared], [this.declaredShapes, o.declaredShapes],
+      [this.errors, o.errors], [this.logEvents, o.logEvents], [this.fired, o.fired], [this.declared, o.declared], [this.declaredShapes, o.declaredShapes], [this.toolClasses, o.toolClasses],
       [this.judgedRefusals, o.judgedRefusals], [this.explainedShapes, o.explainedShapes]] as const) {
       for (const [k, v] of theirs) this.add(mine, k, v);
     }
@@ -3091,7 +3319,9 @@ async function controlRun(c: CaseSpec, faults: Faults, old: Rec, neu: Rec): Prom
 /** One comparison: the old side's run, the new side's run, the judge, the classifier's verdict; the statistics recorded. */
 export async function compareCase(c: CaseSpec, faults: Faults, stats: Stats, o: CompareOptions = {}): Promise<{ old: Rec; neu: Rec; verdict: Verdict }> {
   const old = await runOnce('old', c, faults);
+  if (TOOL_SIDE) resetToolSideCalls();
   const neu = await runOnce('new', c, faults, o.adapter ?? null);
+  const toolCalls = TOOL_SIDE ? toolSideCalls() : [];
   // The judge, after both runs: every old request through the enforcing path's own code, every old event body through the
   // real inspector and the independent detector; a request the new side sent unchanged is one the enforcing path
   // accepted, so the judge must accept it.
@@ -3108,12 +3338,19 @@ export async function compareCase(c: CaseSpec, faults: Faults, stats: Stats, o: 
   }
   const classifier = o.classifier ?? realClassifier;
   let verdict = classifier(c, old, neu, null);
+  let control: Rec | null = null;
   if (verdict.kind === 'unclassified') {
-    const control = await controlRun(c, faults, old, neu);
+    control = await controlRun(c, faults, old, neu);
     if (control !== null) {
       stats.controlRuns++;
       verdict = classifier(c, old, neu, control);
     }
+  }
+  // D6b stage 2, the final pass: the stage-2 classes, with D-ETAG512's evidence (the new side once more with a short
+  // mismatching etag, made only where the input shows the trigger).
+  if (verdict.kind === 'unclassified') {
+    const shortEtag = etagTrigger(c) ? await runOnce('new', shortEtagCase(c), faults, o.adapter ?? null) : null;
+    verdict = classifier(c, old, neu, control, { shortEtag, toolCalls });
   }
   stats.comparisons++;
   stats.add(stats.perTool, c.tool);
@@ -3151,6 +3388,9 @@ export async function compareCase(c: CaseSpec, faults: Faults, stats: Stats, o: 
   if (verdict.kind === 'declared') {
     stats.add(stats.declared, verdict.id);
     stats.add(stats.declaredShapes, `${verdict.id}/${verdict.shape}`);
+    stats.declaredCases.push(`${c.label} faults=${faultLabel(faults)} -> ${verdict.id}/${verdict.shape}`);
+  } else if (verdict.kind === 'tool') {
+    stats.add(stats.toolClasses, `${verdict.id}:${verdict.shape}`);
     stats.declaredCases.push(`${c.label} faults=${faultLabel(faults)} -> ${verdict.id}/${verdict.shape}`);
   } else if (verdict.kind === 'unclassified') {
     stats.unclassified.push(describeDiff(c, faults, old, neu, verdict.fields));
@@ -4050,6 +4290,13 @@ export async function coverageScenarios(): Promise<Scenario[]> {
     ...realismScenarios(),
     ...strictShapeScenarios(),
     ...refusalScenarios(),
+    // D6b: the etag bound at its edges, per write tool: 256 (equal: both read the event, then conflict), 257 and 512
+    // (D-ETAG512: the old code refuses the argument), 513 (equal: both refuse it).
+    ...[256, 257, 512, 513].flatMap((n) => [
+      scenario(`etag-len-${n}-update`, 'update_event', upd('plain.ics', { summary: 'x' }, { etag: 'x'.repeat(n) }), { state: HOT }),
+      scenario(`etag-len-${n}-delete`, 'delete_event', del('plain.ics', { etag: 'x'.repeat(n) }), { state: HOT }),
+      scenario(`etag-len-${n}-respond`, 'respond', resp('invite.ics', 'accepted', { etag: 'x'.repeat(n) }), { state: HOT }),
+    ]),
   ];
 }
 
@@ -4564,7 +4811,7 @@ const WHOLE_PATH_WORLD: ScWorld = { add: WHOLE_PATH_E.filter(([l]) => l !== 'nes
 export async function runScenario(s: Scenario, stats: Stats, o: CompareOptions = {}): Promise<void> {
   const { old, verdict } = await compareCase(s.c, NO_FAULTS, stats, o);
   stats.scenarioVerdicts.set(s.c.sub.slice('scenario:'.length), {
-    verdict: verdict.kind === 'declared' ? `${verdict.id}/${verdict.shape}` : verdict.kind, oldOk: old.outcome.startsWith('ok '),
+    verdict: verdict.kind === 'declared' || verdict.kind === 'tool' ? `${verdict.id}/${verdict.shape}` : verdict.kind, oldOk: old.outcome.startsWith('ok '),
     oldError: /^tool (.*)$/m.exec(old.outcome)?.[1] ?? null,
   });
   for (const f of s.faults(old)) await compareCase(s.c, f, stats, o);

@@ -342,7 +342,12 @@ route capture, check it against the capture's class *before* the request (`isLoc
 a malformed id is the bare `internal`, never a request and never a refused one.
 
 Pin the id forms in a test (`test/unit/connectors/linked-ids.test.ts` does it for the linked connectors) because the tool
-surface will embed them in v2 ids.
+surface embeds them in v2 ids. *(Since D6b it does: the core builds `<letter>2.<account>.<b64url(local)>` at the tool boundary,
+`m2.` for a message, `f2.` for a container (the listed container's `local`), `k2.`, `e2.` and `c2.` for calendar, event and contact
+(there `local` is the DAV path, which is not a `LocalId`; the payload may be up to 1,400 characters). A connector still sees and
+returns only its own local ids, never the global form; a global id naming a container is resolved against a listing taken in the
+call, so a forged one never reaches the connector unlisted. The core, not the connector, adds `account` and `tags` to every item
+and result, right after `id`: a DTO that carries an `account` or `tags` key is refused by its strict schema.)*
 
 ### 6.4 Pagination
 

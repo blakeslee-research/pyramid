@@ -142,7 +142,9 @@ export function existingParticipantsGate(root: ICAL.Component, view: GateView): 
 /** Removes every VALARM with ACTION:EMAIL from every component (they would email their ATTENDEEs). */
 export function stripEmailAlarms(c: ICAL.Component): number {
   let removed = 0;
-  for (const sub of c.getAllSubcomponents()) {
+  // D6b D-FIX-ALARM: getAllSubcomponents() returns ical.js's LIVE child array, so removing a child while iterating it skipped
+  // the child right after each removed one (a second adjacent EMAIL alarm stayed in the body). Iterate over a copy.
+  for (const sub of [...c.getAllSubcomponents()]) {
     if (sub.name === 'valarm') {
       const action = sub.getFirstPropertyValue('action');
       if (typeof action === 'string' && action.trim().toUpperCase() === 'EMAIL') {
@@ -897,7 +899,8 @@ export function toDetail(occ: Occurrence, m: InstanceMeta): EventDetail {
     description: description === null ? null : untrusted(description, DESCRIPTION_MAX),
     rrule, exdates, alarmsMinutesBefore: alarmMinutes(ev),
     transparency: transp !== null && transp.toUpperCase() === 'TRANSPARENT' ? 'transparent' : 'opaque',
-    url: typeof url === 'string' ? truncateChars(url, 2048).text : null,
+    // D6b D-FIX-URL: an empty URL property is no URL (null), not "".
+    url: typeof url === 'string' && url.length > 0 ? truncateChars(url, 2048).text : null,
   };
 }
 

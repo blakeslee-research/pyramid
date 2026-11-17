@@ -99,11 +99,11 @@ const CELLS: readonly Cell[] = [
   { name: 'read tool: account_info', rpc: true, build: (e, p) => rpcSpec(e, 'tools/call', call('account_info', {}), { progress: p }) },
   {
     name: 'write tool: contacts_upsert', rpc: true,
-    build: (e, p) => rpcSpec(e, 'tools/call', call('contacts_upsert', { fields: { fullName: 'Grace Hopper', emails: [{ value: 'grace@example.org', label: 'work' }] }, idempotencyKey: 'upsert-key-01' }), { progress: p }),
+    build: (e, p) => rpcSpec(e, 'tools/call', call('contacts_upsert', { account: 'icloud', fields: { fullName: 'Grace Hopper', emails: [{ value: 'grace@example.org', label: 'work' }] }, idempotencyKey: 'upsert-key-01' }), { progress: p }),
   },
   {
     name: 'write tool: mail_draft', rpc: true,
-    build: (e, p) => rpcSpec(e, 'tools/call', call('mail_draft', { to: ['friend@example.org'], subject: 'Hi', body: 'Hello', idempotencyKey: 'draft-key-0001' }), { progress: p }),
+    build: (e, p) => rpcSpec(e, 'tools/call', call('mail_draft', { account: 'icloud', to: ['friend@example.org'], subject: 'Hi', body: 'Hello', idempotencyKey: 'draft-key-0001' }), { progress: p }),
   },
   { name: 'validation failure: mail_get without id', rpc: true, build: (e, p) => rpcSpec(e, 'tools/call', call('mail_get', {}), { progress: p }) },
   { name: 'validation failure: arguments not an object', rpc: true, build: (e, p) => rpcSpec(e, 'tools/call', call('mail_search', 'nope'), { progress: p }) },

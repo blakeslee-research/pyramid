@@ -14,12 +14,13 @@
 import { describe, expect, it } from 'vitest';
 import { BridgeState, SCHEMA_VERSION } from '../../../src/state/bridge-state';
 
-/** BridgeState's own prototype methods at D4c-0c (e5e1791) plus D6a's two (cursorPut, cursorTake: no caller yet), sorted. */
+/** BridgeState's own prototype methods at D4c-0c (e5e1791) plus D6a's two (cursorPut, cursorTake: first caller D6b) and
+ *  D6b's two (grantViewGet, grantViewPut: no caller yet, first caller D7a; schema unchanged at v5), sorted. */
 const METHODS_AT_D4C_0C: readonly string[] = [
   'acquireLease', 'advanceGrantsNotBefore', 'alarm', 'armConnect', 'cacheDelete', 'cacheGet', 'cachePut', 'cardIndex2Apply', 'cardIndex2Get', 'cardIndexApply',
   'cardIndexGet', 'checkCircuit', 'checkCircuitFor', 'claimOnce', 'claimUse', 'clearFailures', 'consumeQuota', 'consumeQuotas', 'countQuota',
   'createSession', 'cursorPut', 'cursorTake', 'deleteCredential', 'deleteSession', 'disarmConnect', 'enrollCredential', 'getBackup', 'getChallengeKey', 'getControl',
-  'getEnrollment', 'getMailRemoveDefault', 'getSession', 'healthFor', 'idemBegin', 'idemFinish', 'linkDelete', 'linkGet', 'linkList', 'linkPut',
+  'getEnrollment', 'getMailRemoveDefault', 'getSession', 'grantViewGet', 'grantViewPut', 'healthFor', 'idemBegin', 'idemFinish', 'linkDelete', 'linkGet', 'linkList', 'linkPut',
   'linkRotate', 'linkedDelete', 'linkedGet', 'linkedList', 'linkedPut', 'linkedRotate', 'listAudit', 'listBackups', 'listCredentials',
   'lockoutStatus', 'noteAppleAuth', 'noteAuthFor', 'putBackup', 'putChallenge', 'recordAudit', 'recordFailure', 'releaseLease', 'releaseOnce',
   'resetCircuit', 'resetCircuitFor', 'setKillSwitch', 'setMailRemoveDefault', 'setOAuthClientId', 'storageStats', 'takeChallenge',

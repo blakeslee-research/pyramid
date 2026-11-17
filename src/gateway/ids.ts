@@ -1,20 +1,22 @@
-// The v2 global-id DECODER (GATEWAY-DESIGN §9.4, GATEWAY-CONTRACTS C§1 "Global ids"; D4c-mail plan §2.5). It decodes and
-// never encodes: nothing emits a v2 id until the new tool surface, so every id and cursor a tool returns is still today's
-// legacy form. The tool input schemas (src/mcp/schemas.ts) run it at the tool boundary and translate an accepted v2 id to
-// the legacy form BEFORE the legacy schema validates it, so the services, the idempotency fingerprint and the audit row see
-// exactly what they see for the legacy input.
+// The v2 global-id CODEC (GATEWAY-DESIGN §9.4, GATEWAY-CONTRACTS C§1 "Global ids"; D4c-mail plan §2.5; D6b plan §1, §3).
+// Since D6b the tool layer (src/gateway/tools.ts) emits second-format ids and accepts only them: it decodes every declared
+// input id to today's legacy form at the tool boundary (src/gateway/resolve.ts) and encodes every declared output id with
+// encodeGlobalId (below) after the call; inside the gateway (operations, call entries, idempotency rows, audit rows,
+// backups, per-account cursors) the legacy forms are kept, so the services, the idempotency fingerprint and the audit row
+// see exactly what they saw before D6b. The encoder is the exact inverse of the decoder on the legacy corpora; a first-
+// format id at a tool is stale_id (isLegacyFormat). translateStoredV1 is the same encoder over stored `icloud` rows.
 //
-// THE FORMS ACCEPTED NOW (pinned by test/unit/gateway/ids.test.ts, because the next tool surface must emit exactly these):
+// THE FORMS (pinned by test/unit/gateway/ids.test.ts; the tool surface emits exactly these):
 //   m2.icloud.<b64url(L)>  L = an IMAP message local id (src/protocols/imap/local-id.ts): `<b64url(mailbox)>.<uv>.<uid>`,
 //                          today's `m1.` payload byte for byte           -> `m1.` + L
 //   m2.m365.<b64url(G)>    G = the Microsoft Graph message id             -> `mo1.` + b64url(G) (today's payload, unchanged)
 //   m2.gmail.<b64url(H)>   H = the Gmail message id (lowercase hex)       -> `mg1.` + H
 //   f2.icloud.<b64url(C)>  C = an IMAP container local id: b64url(utf8 canonical mailbox name), INBOX spelled `INBOX`
 //                          -> the canonical mailbox name (today's `folder` / `moveTo` string)
-// Nothing else decodes: a folder of a linked account (`f2.m365.…`, `f2.gmail.…`) is not mapped in this step (container
-// resolution against a listing arrives with the new tool surface), another kind letter or version is not a v2 id here, and
-// `p2.` cursors are not ids at all (the cursor schema refuses them as invalid_input{cursor}). The calendar kinds `k2.` and
-// `e2.` are decoded by their own functions, at the end of this file, never by decodeGlobalId.
+// D6b adds: a folder of a linked account (`f2.m365.…`, `f2.gmail.…`), whose local is the listed container's `local`
+// (resolved against a listing inside the call, src/gateway/resolve.ts resolveContainerRef), and the generic
+// decodeGlobalIdOf / encodeGlobalId over every kind (`k2.`/`e2.`/`c2.` with payload up to 1,400). `p2.` cursors are not ids
+// (src/gateway/cursors.ts). The calendar kinds `k2.` and `e2.` also keep their own decoders at the end of this file.
 //
 // ACCOUNTS. The account segment names the account exactly as the gateway names it: `icloud` (the session account of
 // src/gateway/accounts.ts) and the linked accounts, whose account id is their provider kind (`m365`, `gmail`). They are
@@ -32,10 +34,11 @@
 // restated here, not imported, so the MCP layer's import closure does not load the category module (its DTO schemas, the
 // category kit and the gateway kit) on every request. test/unit/gateway/ids.test.ts ties the two.
 import { b64urlDecode, b64urlEncode } from '../core/crypto';
+import { BridgeError } from '../core/errors';
 import { decodeGmailMessageId, decodeM365MessageId, decodePathId, ID_PATTERNS, type MailAccount } from '../core/ids';
 import { freeze, regExpExec, regExpTest, utf8Decode } from '../core/intrinsics';
 import { isValidPath } from '../protocols/dav/href';
-import { unpackMailboxLocal, unpackMessageLocal } from '../protocols/imap/local-id';
+import { canonicalMailbox, packMailboxLocal, unpackMailboxLocal, unpackMessageLocal } from '../protocols/imap/local-id';
 
 /** The id kinds this decoder knows, with their letters (the mail category module's idKinds, tied by a test). */
 export const V2_ID_KINDS: { readonly message: 'm'; readonly folder: 'f' } = freeze({ message: 'm', folder: 'f' } as const);
@@ -250,5 +253,176 @@ export function legacyContactIdFromV2(value: unknown): string | null {
     return regExpTest(ID_PATTERNS.contact, id) && decodePathId('c1', id) === path ? id : null;
   } catch {
     return null;
+  }
+}
+
+// =====================================================================================================================
+// D6b: the second format at the tool boundary, both directions (plan §1, §3; GATEWAY-DESIGN §9.4; C§1 as amended by plan
+// §8 item 2: payload 2..1400 characters, the D4c calendar/contact forms canonical)
+//
+// The gateway keeps today's (first-format) ids inside: operations, call entries, idempotency rows, audit rows, backups
+// and per-account cursors. The tool boundary translates with the pinned two-way mapping below, which EXTENDS the
+// input-only decoders above without changing them:
+//   message   m1.<L>          <-> m2.icloud.<b64url(L)>      (L = today's m1 payload, an IMAP message local id)
+//             mo1.<b64url(G)> <-> m2.m365.<b64url(G)>        (G = the Graph message id; the payload is the same text)
+//             mg1.<H>         <-> m2.gmail.<b64url(H)>       (H = the Gmail message id)
+//   folder    <mailbox name>  <-> f2.icloud.<b64url(C)>      (C = packMailboxLocal(name), the listing's `local`)
+//             <local>         <-> f2.m365.<b64url(local)>, f2.gmail.<b64url(local)>   (the listed container's `local`,
+//                                                            a LocalId: printable ASCII without space, 1..1000)
+//   calendar  k1.<P>          <-> k2.<account>.<P>           (P = b64url(collection path), today's payload byte for byte)
+//   event     e1.<P>          <-> e2.<account>.<P>
+//   contact   c1.<P>          <-> c2.<account>.<P>
+// Message and folder ids exist for the three mail accounts only (a message id's first format names the provider);
+// calendar, event and contact ids for any account id (their first format is account-free; the account travels beside
+// it). Whether an account is visible is decided by the caller (src/gateway/resolve.ts), never here.
+// encodeGlobalId(kind, account, x) is defined exactly where decodeGlobalIdOf maps some id back to x for that kind and
+// account, and then decodeGlobalIdOf(kind, encodeGlobalId(kind, account, x)) = {account, legacy: x} (an iCloud mailbox
+// name is first made canonical: any spelling of INBOX is `INBOX`). test/unit/gateway/ids.test.ts pins it.
+
+/** The id kinds of the tool layer (src/gateway/tools.ts IdKind, restated so this module imports nothing of the tool layer). */
+export type GlobalIdKind = 'message' | 'folder' | 'calendar' | 'event' | 'contact';
+
+/** Every kind's letter: the category modules' idKinds (mail m/f, calendar k/e, contacts c), tied by a test. */
+export const GLOBAL_ID_LETTERS: { readonly [K in GlobalIdKind]: string } = freeze({
+  message: 'm', folder: 'f', calendar: 'k', event: 'e', contact: 'c',
+} as const);
+
+/**
+ * The generic second-format grammar over every letter: `<letter>2.<account>.<payload>`, account `[a-z][a-z0-9-]{1,30}`,
+ * payload 2..1400 base64url characters. Module-private (see GLOBAL_ID).
+ */
+const ANY_GLOBAL_ID = /^([mfkec])2\.([a-z][a-z0-9-]{1,30})\.([A-Za-z0-9_-]{2,1400})$/;
+/** The longest input examined at all. */
+const MAX_ANY_GLOBAL_ID_CHARS = 1 + 1 + 1 + 31 + 1 + 1400;
+/** A linked container's local id (the DTO's LocalId rule, src/gateway/dto-common.ts). */
+const LINKED_LOCAL = /^[\x21-\x7e]{1,1000}$/;
+
+type PathKind = 'calendar' | 'event' | 'contact';
+const PATH_PREFIX: { readonly [K in PathKind]: 'k1' | 'e1' | 'c1' } = freeze({ calendar: 'k1', event: 'e1', contact: 'c1' } as const);
+
+function isGlobalIdKind(k: unknown): k is GlobalIdKind {
+  return k === 'message' || k === 'folder' || k === 'calendar' || k === 'event' || k === 'contact';
+}
+
+/** The first-format id and path of a calendar/event/contact payload (today's grammar and decoder, the DAV path rules). */
+function legacyPathId(kind: PathKind, payload: string): { readonly id: string; readonly path: string } | null {
+  const prefix = PATH_PREFIX[kind];
+  const path = canonicalText(payload);
+  const end = kind === 'calendar' ? CALENDAR_PATH_END : kind === 'event' ? EVENT_PATH_END : CONTACT_PATH_END;
+  if (path === null || !isValidPath(path) || !regExpTest(end, path)) return null;
+  const id = `${prefix}.${payload}`;
+  const pattern = kind === 'calendar' ? ID_PATTERNS.calendar : kind === 'event' ? ID_PATTERNS.event : ID_PATTERNS.contact;
+  try {
+    return regExpTest(pattern, id) && decodePathId(prefix, id) === path ? { id, path } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The account, connector local and first-format value of a second-format id of `kind`, or null. Never throws, never
+ * echoes. `local` is what the payload carries: the message local id; a container's listing `local` (iCloud: the packed
+ * mailbox local; linked: the provider's container local); the DAV path.
+ */
+export function decodeGlobalIdParts(kind: GlobalIdKind, value: unknown):
+  { readonly account: string; readonly local: string; readonly legacy: string } | null {
+  if (!isGlobalIdKind(kind) || typeof value !== 'string' || value.length > MAX_ANY_GLOBAL_ID_CHARS) return null;
+  const m = regExpExec(ANY_GLOBAL_ID, value);
+  if (m === null || m[1] !== GLOBAL_ID_LETTERS[kind]) return null;
+  const account = m[2] ?? '';
+  const payload = m[3] ?? '';
+  if (kind === 'calendar' || kind === 'event' || kind === 'contact') {
+    const p = legacyPathId(kind, payload);
+    return p === null ? null : freeze({ account, local: p.path, legacy: p.id });
+  }
+  const mailAccount = accountOf(account);
+  if (mailAccount === null) return null;
+  const local = canonicalText(payload);
+  if (local === null) return null;
+  if (kind === 'message') {
+    const legacy = wellFormedLocal('message', mailAccount, local) ? legacyMessage(mailAccount, local) : null;
+    return legacy === null ? null : freeze({ account, local, legacy });
+  }
+  if (mailAccount === 'icloud') {
+    const name = unpackMailboxLocal(local);
+    return name === null ? null : freeze({ account, local, legacy: name });
+  }
+  return regExpTest(LINKED_LOCAL, local) ? freeze({ account, local, legacy: local }) : null;
+}
+
+/** The account and first-format value of a second-format id of `kind`, or null. Never throws. */
+export function decodeGlobalIdOf(kind: GlobalIdKind, value: unknown): { readonly account: string; readonly legacy: string } | null {
+  const p = decodeGlobalIdParts(kind, value);
+  return p === null ? null : freeze({ account: p.account, legacy: p.legacy });
+}
+
+/** The account segment of a value in the generic second-format grammar (any kind letter), or null. Never throws. */
+export function globalIdAccount(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > MAX_ANY_GLOBAL_ID_CHARS) return null;
+  const m = regExpExec(ANY_GLOBAL_ID, value);
+  return m === null ? null : (m[2] ?? null);
+}
+
+/**
+ * The second-format id of a first-format value of `account` (see the section header): the exact inverse of
+ * decodeGlobalIdOf (checked on every call by decoding the result). Throws BridgeError('internal') on a value or account
+ * it cannot map; never echoes it.
+ */
+export function encodeGlobalId(kind: GlobalIdKind, account: string, legacy: string): string {
+  const fail = (): never => { throw new BridgeError('internal'); };
+  if (!isGlobalIdKind(kind) || typeof account !== 'string' || typeof legacy !== 'string') return fail();
+  let payload: string | null = null;
+  let expect = legacy;
+  if (kind === 'calendar' || kind === 'event' || kind === 'contact') {
+    const prefix = `${PATH_PREFIX[kind]}.`;
+    if (legacy.startsWith(prefix)) payload = legacy.slice(prefix.length);
+  } else {
+    const a = accountOf(account);
+    if (a === null) return fail();
+    if (kind === 'message') {
+      if (a === 'icloud' && legacy.startsWith('m1.')) payload = b64urlEncode(legacy.slice(3));
+      else if (a === 'm365' && legacy.startsWith('mo1.')) payload = legacy.slice(4);
+      else if (a === 'gmail' && legacy.startsWith('mg1.')) payload = b64urlEncode(legacy.slice(4));
+    } else if (a === 'icloud') {
+      const local = packMailboxLocal(legacy);
+      if (local !== null) {
+        payload = b64urlEncode(local);
+        expect = canonicalMailbox(legacy);
+      }
+    } else if (regExpTest(LINKED_LOCAL, legacy)) {
+      payload = b64urlEncode(legacy);
+    }
+  }
+  if (payload === null) return fail();
+  const id = `${GLOBAL_ID_LETTERS[kind]}2.${account}.${payload}`;
+  const back = decodeGlobalIdOf(kind, id);
+  if (back === null || back.account !== account || back.legacy !== expect) return fail();
+  return id;
+}
+
+/**
+ * True for a first-format id or cursor: a value matching today's full pattern of `m1.`, `mo1.`, `mg1.`, `k1.`, `e1.`,
+ * `c1.` or `p1.` (the caller answers stale_id{reason:'legacy_format'}). Never throws.
+ */
+export function isLegacyFormat(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  return regExpTest(ID_PATTERNS.anyMessage, value) || regExpTest(ID_PATTERNS.calendar, value) || regExpTest(ID_PATTERNS.event, value)
+    || regExpTest(ID_PATTERNS.contact, value) || regExpTest(ID_PATTERNS.cursor, value);
+}
+
+/**
+ * A stored first-format iCloud id in the second format (GATEWAY-DESIGN §13.6): `m1.` → `m2.icloud.`, `k1.`/`e1.`/`c1.`
+ * → `k2.`/`e2.`/`c2.icloud.`. Anything else (a linked `mo1.`/`mg1.` id, a mailbox name, a malformed or second-format
+ * value, any other text) is returned unchanged. Never throws.
+ */
+export function translateStoredV1(value: string): string {
+  if (typeof value !== 'string') return value;
+  const kind: GlobalIdKind | null = value.startsWith('m1.') ? 'message' : value.startsWith('k1.') ? 'calendar'
+    : value.startsWith('e1.') ? 'event' : value.startsWith('c1.') ? 'contact' : null;
+  if (kind === null) return value;
+  try {
+    return encodeGlobalId(kind, 'icloud', value);
+  } catch {
+    return value;
   }
 }

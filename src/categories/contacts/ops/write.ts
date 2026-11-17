@@ -10,12 +10,15 @@
 //            book (a second cache read, as the old cardDav.home()) · UID drawn · clock read · createCard · the address
 //            check (the `local` the connector returned must be exactly book + UID + '.vcf', else the bare internal error;
 //            it adds no request and no line) · indexAfterWrite
-//   update:  quota(contact-writes) · book · readForWrite (snapshot · no tag → upstream_unavailable{etag_missing} · another
-//            version → conflict · parse · groups refused) · applyFields (a gate refusal logged) · refuseDuplicateName on a
-//            rename · backup('update') · putCard with the snapshot's tag · indexAfterWrite
-//   delete:  quota(contact-writes) · book · readForWrite · quota(deletes) · backup('delete') · deleteCard with the
+//   update:  book · readForWrite (snapshot · no tag → upstream_unavailable{etag_missing} · another
+//            version → conflict · parse · groups refused) · quota(contact-writes) [D6b D-FIX-QUOTA: after the tag comparison] ·
+//            applyFields (a gate refusal logged) · refuseDuplicateName on a rename · backup('update') · putCard with the
 //            snapshot's tag · indexAfterWrite
-// The quota is charged BEFORE the tag comparison (a conflict costs one contact write), as before. A missing optional write
+//   delete:  book · readForWrite · quota(contact-writes) [D-FIX-QUOTA] · quota(deletes) · backup('delete') · deleteCard with the
+//            snapshot's tag · indexAfterWrite
+// D6b D-FIX-QUOTA: the update and delete quotas are charged AFTER the tag comparison, so a conflict, a missing tag or a card that
+// is not there costs nothing (before D6b a conflict cost one contact write). A wildcard tag (`*`) never gets this far: the entry
+// refuses it before any quota. A create has no tag; its quota stays first. A missing optional write
 // method of the connector is unsupported{capability_missing}, before anything else (both CardDAV connectors have all three).
 import { BridgeError } from '../../../core/errors';
 import { sameEtagVersion } from '../../../core/etag';
@@ -45,7 +48,7 @@ export interface CheckedUpdate {
   /** The client's `c1.` id as given (and the call's backup target) and the path it decodes to. */
   readonly id: ContactId;
   readonly path: string;
-  /** etagArg(i.etag): 1 to 256 characters, no control character; compared with the snapshot's tag (sameEtagVersion). */
+  /** etagArg(i.etag): 1 to 512 characters, no control character, not `*`; compared with the snapshot's tag (sameEtagVersion). */
   readonly etag: string;
   /** validateFields(i.fields). */
   readonly fields: ValidFields;
@@ -155,9 +158,10 @@ export function updateOp(env: ContactsOpsEnv, policy: EffectivePolicy, i: Checke
   return async (ctx, checked) => {
     const conn = requireMethod(checked, 'putCard');
     const { id, path, etag, fields } = i;
-    await ctx.quota('contact-writes', capFor(policy, 'contact-writes'));
     const book = await conn.book();
     const cur = await readForWrite(ctx, conn, path, etag);
+    // D-FIX-QUOTA: charged once the tag has matched (was: before the book and the snapshot).
+    await ctx.quota('contact-writes', capFor(policy, 'contact-writes'));
     const nameBefore = nameKey(readCard(cur.doc).fn);
     try {
       applyFields(cur.doc, fields, env.now());
@@ -182,9 +186,10 @@ export function deleteOp(env: ContactsOpsEnv, policy: EffectivePolicy, i: Checke
   return async (ctx, checked) => {
     const conn = requireMethod(checked, 'deleteCard');
     const { path, etag } = i;
-    await ctx.quota('contact-writes', capFor(policy, 'contact-writes'));
     const book = await conn.book();
     const cur = await readForWrite(ctx, conn, path, etag);
+    // D-FIX-QUOTA: charged once the tag has matched (was: before the book and the snapshot).
+    await ctx.quota('contact-writes', capFor(policy, 'contact-writes'));
     await ctx.quota('deletes', capFor(policy, 'deletes'));
     const backupId = await ctx.backup('delete');
     await conn.deleteCard(path, cur.etag);

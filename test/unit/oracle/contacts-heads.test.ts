@@ -247,7 +247,8 @@ describe('the copies are test code', () => {
  * code (nothing of them runs); see SHARED_EXCEPTIONS.
  */
 const CONTACTS_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze({
-  'src/config/binding-policy.ts': '54b59701edd74b7ff368db3c3d03b978263f27dac40e5c4ee1d91e57d7f425ad',
+  // D6b: requireBindingPolicy gains an optional `account` (default `icloud`); the copies call it without one, same answers.
+  'src/config/binding-policy.ts': 'facb7527597023196999fa1e925436d132fdda19e168903255ae1375f63587cb',
   'src/config/connectors.ts': '48c709cd2c75896f2c6bdc65b281aa802817f3c32de6904892c2e465d2d6883c',
   'src/config/load.ts': '3f8631e4382927837ef6c05eec9e692dfb57cde92fc46566ffa04178280c0e4b',
   'src/config/pyramid.config.ts': '34e9eeb3b98f8ffbf4d047e6c3cd362c1a815878152400be61e31c93ce24882b',
@@ -259,7 +260,8 @@ const CONTACTS_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   'src/core/errors.ts': '2f0f5a04c72e78cb5e5ccd08af27d1594b1dceebb42e60bbf580271484cc3388',
   'src/core/etag.ts': 'a4bc56e3fb5132be2f7004493dc08475d6d27b54e4a812a82065159e03ef3a00',
   // D6a: the id decoders use the captured built-ins (src/core/intrinsics.ts, which joins the closure), same answers.
-  'src/core/ids.ts': '619b0c3b501f08d7de74a22dbbbdd797efa4664fb12ef0660a7545d1dd5f8505',
+  // D6b: canonicalJson (queryHash) reads the captured built-ins (isArray, keys, jsonStringify); the same output for every input.
+  'src/core/ids.ts': 'b873c98a71c1451d1cdc0e288448176abbc01ba38927a3b92ee09a895490e8e4',
   'src/core/intrinsics.ts': 'eeeae89224b3f81eeed8a0a41e3f3390606d15450e17d5ac9188f1b0e5d255b7',
   'src/core/limits.ts': 'd952165218db3b536fa348b480ecc38a3ad517c3f3e2d3e1872253f1b1854d6b',
   'src/core/link-render.ts': '1f98b6a83e824cdd914e92bfae6a79480c897fe1702965c69aaf021cfc0da716',
@@ -267,12 +269,15 @@ const CONTACTS_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   'src/core/retry.ts': '99da63362201bbab36fdc2e0685d6cbd3bc8e39e369bdcba21b349b7965c9c73',
   'src/core/secrets.ts': '65958841bbd45e452ed61df0a08c1576f69cb4907afef73358fb27ef0b2d1a1c',
   // D6a: the two new cursor method types on the state interface (cursorPut, cursorTake); nothing the copies call changed.
-  'src/core/state.ts': '7f57aec0e8a3f06b21d03c04258a8e87dc0619913ec0c30181287524cac5302a',
+  // D6b: the two grant-view method types on the state interface (grantViewGet, grantViewPut; no caller); nothing the copies call changed.
+  'src/core/state.ts': '2f6c6b14555f9244ecd56a9b374448470e21bd223de3172ba21dfc6f8b9aade8',
   'src/gateway/account-state.ts': '1f037d14a25aa37e8585c2d61c648f8f81aacdf2f4ccac7acd6493fa3fd61774',
   'src/protocols/dav/href.ts': 'df4cee03f4d9fd98d6c6e755aed5323c9b850f52402c2b3728913476b1746d2f',
   'src/protocols/dav/multistatus.ts': '8c40bfaa7d23f36361685b42719bbbacb538dbf992e35bb05ae7a8df497d1a2b',
   'src/protocols/dav/xml.ts': 'd61ac0af1a311cf13a9d1b05e4e9a64f36a1b9f21125d4c100422a1309bf4e4b',
-  'src/protocols/vcard/vcard-map.ts': '1ca205e415fdeb4843a21f56862251573cc4a50bd41801f6d21207b39565eb24',
+  // D6b: two declared fixes that move BOTH sides of the comparison: D-FIX-BDAY (a birthday without a year reads --MM-DD)
+  // and D-FIX-MARKER (a created card carries X-PYRAMID-CREATED:1).
+  'src/protocols/vcard/vcard-map.ts': 'dfeddfb2bbf40ac6b6d94a76bfb2a587a01bfed96cea1f21a19898a5a1538346',
   'src/protocols/vcard/vcard.ts': 'b7bbebbf27a6110a07354dc627b62e2f30b4b0a9be13d93f0088815beb058dd2',
   'src/state/state-keys.ts': '667110d1a66522b01fc5b1d0544b86ecb5633ec7c038c6bb2c3733a61bb55a49',
 });

@@ -60,7 +60,7 @@ export interface CheckedUpdate {
    *  so the connector raises invalid_input{eventId} after the home acquisition, as readForWrite did), and the backup
    *  target (the spec's `backupTarget`; ctx.backup refuses a target that does not decode to the snapshot's path). */
   readonly eventId: EventId;
-  /** checkEtag(i.etag): 1 to 256 characters, no control character; compared with the snapshot's tag (sameEtagVersion). */
+  /** checkEtag(i.etag): 1 to 512 characters (D6b: was 256), no control character; compared with the snapshot's tag (sameEtagVersion). */
   readonly etag: string;
   /** As given (editEvent validates it). */
   readonly recurrenceId?: RecurrenceId;

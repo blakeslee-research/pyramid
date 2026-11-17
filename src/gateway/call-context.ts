@@ -86,7 +86,7 @@
 //
 // THE CONTEXT (CallContext<MailCapability>), per attempt. Storage calls are made exactly as the old service made them
 // (directly on deps.state, not through stateCall, so a missing method fails as it did there):
-//  - quota(action, n, detail?): no cap (capFor(policy, action) null) → state.countQuota(action, n), best effort (a failure
+//  - quota(action, n, detail?) (D6b: through chargeQuota, src/gateway/quotas.ts; one scope = the following, exactly): no cap → state.countQuota(action, n), best effort (a failure
 //    is the warn line `quota` {cid, reason: action, decision: 'count_failed', errName}); a cap →
 //    state.consumeQuota(action, n, cap, 'utc-day') (a failure: the error line `quota` {cid, reason, errName} and
 //    internal{state_unavailable}); refused → the warn line `quota` {cid, reason, count: used} and
@@ -137,7 +137,6 @@
 // test mode (the guarded pattern of src/app.ts and src/services/registry.ts, pinned by test/security/source-scan.test.ts).
 import type { AppDeps, ServiceContext } from '../core/context';
 import type { Logger, LogFields } from '../core/log';
-import type { QuotaResult } from '../core/state';
 import type { GatewayAccount, GatewayBinding } from '../config/schema';
 import type { MailConnector } from '../categories/mail/dto';
 import type {
@@ -154,7 +153,6 @@ import {
   ownSymbols, protoOf, regExpTest, setAdd, setHas, weakMapGet, weakMapSet,
 } from '../core/intrinsics';
 import { LIMITS } from '../core/limits';
-import { capFor } from '../core/policy';
 import { decideRecipientsFor } from '../core/gate';
 import { getGatewayConfigFor } from '../config/load';
 import {
@@ -163,6 +161,7 @@ import {
 import { composeMessage } from '../protocols/mime/compose';
 import { cacheDeleteFor, cacheGetFor, cachePutFor, LEGACY_ACCOUNT } from './account-state';
 import { icloudSessionAccount, type SessionAccount } from './accounts';
+import { chargeQuota, quotaAllows as quotaAllowsFor } from './quotas';
 import { type AccountCachePort, createConnectorHandles, type ConnectorInstance } from './handles';
 import { CATEGORIES, connectorManifest } from './registry';
 import { bindSettings, type BoundChecker, compileManifest, type CompileResult } from './routes';
@@ -1249,22 +1248,11 @@ function callContext<T>(deps: AppDeps, sctx: ServiceContext, a: AttemptInput<T>,
     return action as QuotaActionName;
   };
 
-  // ----- daily caps: the old service's countOnly / quota / consumeDaily / sendAllowedToday, verbatim over the call's policy -----
-  async function countOnly(key: QuotaActionName, amount: number): Promise<void> {
-    try {
-      await state.countQuota(key, amount);
-    } catch (e) {
-      log.warn('quota', { cid, reason: key, decision: 'count_failed', errName: errName(e) });
-    }
-  }
-  async function consume(key: QuotaActionName, amount: number, limit: number): Promise<QuotaResult> {
-    try {
-      return await state.consumeQuota(key, amount, limit, 'utc-day');
-    } catch (e) {
-      log.error('quota', { cid, reason: key, errName: errName(e) });
-      throw internal('state_unavailable');
-    }
-  }
+  // ----- daily caps: D6b stage 2 charges through src/gateway/quotas.ts (chargeQuota, quotaAllows) over the call's policy and the
+  // call's account. One scope (every policy the gateway synthesizes today) is exactly the old single-key call on the account's
+  // key (bare keys for `icloud`), with the same `quota` log lines and the same errors, in the order the category asks; caps on
+  // two or more scopes (declared configs, P8) become one consumeQuotas call. -----
+  const quotaLog = { log, cid };
 
   const account: AccountSummary = freeze({
     id: a.account.id,
@@ -1299,34 +1287,15 @@ function callContext<T>(deps: AppDeps, sctx: ServiceContext, a: AttemptInput<T>,
     quota: freeze(async (action: QuotaActionName, n: number, detail: QuotaRefusalDetail = {}): Promise<void> => {
       writing();
       const key = quotaKey(action, n);
-      const limit = capFor(policy(), key);
-      if (limit === null) {
-        await countOnly(key, n);
-        return;
-      }
-      const r = await consume(key, n, limit);
-      if (r?.allowed !== true) {
-        log.warn('quota', { cid, reason: key, count: Number(r?.used) });
-        throw new BridgeError('daily_cap_reached', { ...detail, limit: typeof r?.limit === 'number' ? r.limit : limit });
-      }
+      await chargeQuota(state, policy(), a.account.id, key, n, detail, quotaLog);
     }),
 
     quotaAllows: freeze(async (action: QuotaActionName, n: number): Promise<boolean> => {
       writing();
       const key = quotaKey(action, n);
-      const limit = capFor(policy(), key);
-      if (limit === null) {
-        await countOnly(key, n);
-        if (key === 'send') sendsAllowed += n;
-        return true;
-      }
-      const r = await consume(key, n, limit);
-      if (r?.allowed === true) {
-        if (key === 'send') sendsAllowed += n;
-        return true;
-      }
-      log.warn('quota', { cid, reason: key, count: Number(r?.used) });
-      return false;
+      const allowed = await quotaAllowsFor(state, policy(), a.account.id, key, n, quotaLog);
+      if (allowed && key === 'send') sendsAllowed += n;
+      return allowed;
     }),
 
     outbound: freeze((d: OutboundDecision): void => {

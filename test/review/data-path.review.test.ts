@@ -283,11 +283,12 @@ describe('D-6 a rejected write call can store tens of KB of caller-chosen string
     const fake = createFakeServices();
     const toolDeps: ToolDeps = { deps: t.deps, scope: t.scope, nonce: 'abcdEFGH', services: () => fake.services() };
     const handler = createMcpHandler(() => buildServer(toolDeps), { legacy: 'stateless', responseMode: 'json' });
-    // Event-shaped ids are not valid mail_update ids, so validation fails before any service or quota is touched.
-    const bulky = Array.from({ length: 50 }, (_, i) => `e1.${'A'.repeat(1396)}${String(i).padStart(4, '0')}`);
+    // Event-shaped ids are not valid mail_update ids, so validation fails before any service or quota is touched. (D6b: in
+    // the second format, with the write's `account`; a first-format id would be answered stale_id before the schema.)
+    const bulky = Array.from({ length: 50 }, (_, i) => `e2.icloud.${'A'.repeat(1396)}${String(i).padStart(4, '0')}`);
     const res = await handler.fetch(new Request('https://bridge.test/mcp', {
       method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'mail_update', arguments: { ids: bulky, trash: true } } }),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'mail_update', arguments: { account: 'icloud', ids: bulky, trash: true } } }),
     }));
     const raw = await res.text();
     const json = res.headers.get('content-type')?.includes('text/event-stream')

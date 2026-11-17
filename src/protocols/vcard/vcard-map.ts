@@ -8,11 +8,11 @@ import type { ContactId } from '../../core/ids';
 import type { Contact, ContactFields, Labeled, PostalAddress } from '../../core/services';
 import { components, escapeText, newLine, splitEscaped, typeValues, paramValue, unescapeText, VCardDoc, type VLine, type VParam } from './vcard';
 
-/** The provenance marker new cards carry today (written on create only). Recognized forever (decision 28, SEC-113). */
+/** The provenance marker cards created before D6b carry. Recognized forever (decision 28, SEC-113); no longer written. */
 export const BRIDGE_MARKER = 'X-ICLOUD-MCP-BRIDGE';
-/** The gateway's provenance marker (GATEWAY-DESIGN §10.3). Recognized from D0 on; nothing writes it before D4c-contacts. */
+/** The gateway's provenance marker (GATEWAY-DESIGN §10.3). Recognized from D0 on; written on create from D6b (D-FIX-MARKER). */
 export const PYRAMID_MARKER = 'X-PYRAMID-CREATED';
-/** Every property name that marks a card as created by the gateway. Reading only: create writes BRIDGE_MARKER. */
+/** Every property name that marks a card as created by the gateway. Reading only; create writes PYRAMID_MARKER (D-FIX-MARKER). */
 export const PROVENANCE_MARKERS: readonly string[] = Object.freeze([BRIDGE_MARKER, PYRAMID_MARKER]);
 export const PRODID = '-//icloud-mcp-bridge//EN';
 
@@ -99,6 +99,9 @@ function readBirthday(l: VLine): string | null {
   let m = /^(\d{4})-?(\d{2})-?(\d{2})(?:T.*)?$/.exec(v);
   if (m !== null) {
     if (omit !== null && omit.trim() === m[1]) return `--${m[2]!}-${m[3]!}`;
+    // D6b D-FIX-BDAY: 1604 is Apple's year-less sentinel year. A BDAY of that year without a matching X-APPLE-OMIT-YEAR
+    // parameter is still a birthday without a year: `--MM-DD`, never `1604-MM-DD`.
+    if (m[1] === '1604') return `--${m[2]!}-${m[3]!}`;
     return `${m[1]!}-${m[2]!}-${m[3]!}`;
   }
   m = /^--(\d{2})-?(\d{2})$/.exec(v);
@@ -594,7 +597,11 @@ export function applyFields(doc: VCardDoc, fields: ValidFields, now: number): vo
   setRev(doc, now);
 }
 
-/** A new bridge-created card (§9.8 Create). `uid` is server-side generated (uppercase UUID). */
+/**
+ * A new bridge-created card (§9.8 Create). `uid` is server-side generated (uppercase UUID).
+ * D6b D-FIX-MARKER: a new card carries `X-PYRAMID-CREATED:1` (the gateway's marker) instead of `X-ICLOUD-MCP-BRIDGE:1`.
+ * Both are recognized when reading (isBridgeCreated, SEC-113), so a card created before D6b stays bridge-created.
+ */
 export function newCardText(f: ValidFields, uid: string, now: number): string {
   if (!/^[0-9A-F-]{36}$/.test(uid)) throw new BridgeError('internal');
   const n = {
@@ -606,7 +613,7 @@ export function newCardText(f: ValidFields, uid: string, now: number): string {
   const doc = VCardDoc.parse([
     'BEGIN:VCARD', 'VERSION:3.0', `PRODID:${PRODID}`,
     `N:${[n.family, n.given, n.middle, n.prefix, n.suffix].map(escapeText).join(';')}`,
-    `FN:${escapeText(fn)}`, `UID:${uid}`, `${BRIDGE_MARKER}:1`, 'END:VCARD', '',
+    `FN:${escapeText(fn)}`, `UID:${uid}`, `${PYRAMID_MARKER}:1`, 'END:VCARD', '',
   ].join('\r\n'));
   // Fields other than the name are applied with the normal editor (the card is bridge-created, so plain replace).
   const rest: ValidFields = { ...f };

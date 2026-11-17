@@ -26,7 +26,19 @@ import { THREAD_ORIGINAL } from '../../fixtures/mail/mime/messages';
 import { smallMessage } from '../../fixtures/mail/service/originals';
 import { APPLE_CARD, BRIDGE_CARD } from '../../fixtures/vcard/cards';
 import { append, expected, fetchBody, fetchSummaries, FRIEND, imapLogin, logout, open, pinUuid, primeFolders, search, store, UV } from '../mail/helpers';
-import { CLIENT_ID, goodCtx, modernRequest, readRpc } from './helpers';
+import { CLIENT_ID, goodCtx, modernRequest, readRpc, v2Of } from './helpers';
+
+/** D6b: the calls below are written in today's form; they are lifted to the new contract (second-format ids, `account` on
+ *  writes) before they are sent. Nothing else changes. */
+const WRITES = new Set(['mail_update', 'mail_draft', 'mail_send', 'calendar_create_event', 'calendar_update_event', 'calendar_delete_event',
+  'calendar_respond', 'contacts_upsert', 'contacts_delete']);
+const ID_KEYS = new Set(['id', 'ids', 'replyToId', 'forwardId', 'eventId', 'calendarId', 'calendarIds']);
+function lift(tool: string, args: Record<string, unknown>): Record<string, unknown> {
+  const up = (v: unknown): unknown => (typeof v === 'string' && /^[mkec]1\./.test(v) ? v2Of(v) : Array.isArray(v) ? v.map(up) : v);
+  const out: Record<string, unknown> = WRITES.has(tool) ? { account: 'icloud' } : {};
+  for (const [k, v] of Object.entries(args)) out[k] = ID_KEYS.has(k) ? up(v) : v;
+  return out;
+}
 
 interface Outcome { isError: boolean; text: string }
 interface World { call(tool: string, args?: Record<string, unknown>): Promise<Outcome>; logs: string[]; connector: ScriptedConnector; clock: FakeClock }
@@ -44,7 +56,7 @@ async function world(o: { scripts?: (ScriptStep[] | { openError: true })[]; dav?
   return {
     logs: t.logs, connector, clock,
     async call(tool, args = {}) {
-      const { body, headers } = modernRequest('tools/call', { name: tool, arguments: args });
+      const { body, headers } = modernRequest('tools/call', { name: tool, arguments: lift(tool, args) });
       const req = new Request('https://bridge.test/mcp', {
         method: 'POST', body: JSON.stringify(body),
         headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...headers },

@@ -416,15 +416,17 @@ describe('the checked connector: the method table\'s methods only, frozen argume
     }
   });
 
-  it('in a READ call, connector_output_invalid (an upstream_unavailable after login) gets withImapSession\'s one read retry, which meets the same answer', async () => {
-    const h = await harness([loginOnly(), loginOnly()]);
+  // D6b FIX D-FIX-NORETRY (was: gets withImapSession's one read retry, which meets the same answer): a connector answer that
+  // failed its schema check is deterministic, so a READ call is not run a second time on it.
+  it('in a READ call, connector_output_invalid is NOT retried: one session, one invalid line, no retry_session line (D-FIX-NORETRY)', async () => {
+    const h = await harness([loginOnly()]);
     const record = install({ listContainers: async () => 'zqmarker-value' });
     const e = await caught(readCall(h, async (_ctx, conn) => conn.listContainers()));
     expect(e).toMatchObject({ code: 'upstream_unavailable', detail: { reason: 'connector_output_invalid' } });
     h.connector.assertDone();
-    expect(record.handles).toHaveLength(2);
-    expect(lines(h, 'connector_output_invalid')).toHaveLength(2);
-    expect(lines(h, 'retry_session')).toHaveLength(1);
+    expect(record.handles).toHaveLength(1);
+    expect(lines(h, 'connector_output_invalid')).toHaveLength(1);
+    expect(lines(h, 'retry_session')).toHaveLength(0);
   });
 
   it('a class-based connector works: inherited methods are found from descriptors and called with the instance as `this`', async () => {

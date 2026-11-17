@@ -30,6 +30,7 @@ import type { CallContext, Checked, LocalId, MailCapability } from '../../../gat
 import { mailboxLocalOfMessage, unpackMessageLocal } from '../../../protocols/imap/local-id';
 import type { MailChange, MailConnector, MailContainerDto, MailErrorDto, MailUpdateOutcomeDto } from '../dto';
 import { isProtectedFolder, isTrashFolder } from '../hooks';
+import { resolveMailFolderRef, type MailFolderRef } from './folders';
 
 // =====================================================================================================================
 // The old service's texts (the same strings src/mail/service.ts exported at 20dd784; the facade now re-exports these;
@@ -63,6 +64,12 @@ export interface MailUpdateArgs {
   readonly markRead?: boolean;
   readonly flagged?: boolean;
   readonly moveTo?: string;
+  /**
+   * D6b stage 2: `moveTo` as the tool layer classified it (a role, an exact mailbox name or a container local id). When present it
+   * is resolved against a FRESH listing taken in this call, with no role interpretation of an exact name (D-FRESH, SEC-97), and
+   * the protection of Drafts and Sent applies to the container it resolves to. Absent: `moveTo` is resolved as it always was.
+   */
+  readonly moveToRef?: MailFolderRef;
   readonly trash: boolean;
   readonly remove: boolean;
 }
@@ -234,6 +241,7 @@ export function throwIfNothingSucceeded(items: readonly Pick<MailUpdateItem, 'id
 async function resolveUpdateDestination(conn: CheckedMailConnector, req: MailUpdateArgs):
 Promise<{ readonly container: MailContainerDto; readonly field: 'trash' | 'moveTo' } | null> {
   if (req.trash) return { container: await conn.resolveContainer({ role: 'trash' }), field: 'trash' };
+  if (req.moveToRef !== undefined) return { container: await resolveMailFolderRef(conn, req.moveToRef, 'moveTo', { fresh: true }), field: 'moveTo' };
   if (req.moveTo !== undefined) return { container: await conn.resolveContainer({ ref: req.moveTo, field: 'moveTo' }), field: 'moveTo' };
   return null;
 }

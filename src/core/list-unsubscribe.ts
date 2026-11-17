@@ -14,8 +14,10 @@
 //
 // WHAT IS DELIBERATELY REFUSED (each refusal drops the entry silently, or the whole field where stated):
 //  - Any header instance count other than exactly one List-Unsubscribe: the field is absent (two are ambiguous; neither
-//    is more trustworthy than the other). Look-alike keys (whitespace before the colon, which postal-mime keeps in the
-//    key) never match.
+//    is more trustworthy than the other). D6b FIX D-FIX-UNSUB: instances whose values are IDENTICAL (byte for byte)
+//    collapse to one, because a sender that repeats the very same header says nothing ambiguous; two instances that
+//    differ in any byte still give no field. Look-alike keys (whitespace before the colon, which postal-mime keeps in
+//    the key) never match.
 //  - Every scheme but `https:` and `mailto:` (`http:` included: RFC 8058 requires https, and plain http is
 //    rewritable in transit).
 //  - RFC 2047 encoded words are not decoded: URIs are ASCII, and `=?` text fails validation wherever it is not valid
@@ -456,7 +458,7 @@ function trimWsp(s: string): string {
  * The unsubscribe field of one message from its ROOT header list as postal-mime delivers it (`email.headers`: every
  * instance in document order, `key` lowercased with any whitespace before the colon kept, `value` unfolded,
  * WSP-trimmed, not RFC 2047-decoded). Returns a frozen MailUnsubscribe, or null when the field must be absent:
- * not exactly one `list-unsubscribe` header, a value that fails listUnsubscribeEntries, or no https and no mailto
+ * not exactly one `list-unsubscribe` header (instances with identical values count as one, D-FIX-UNSUB), a value that fails listUnsubscribeEntries, or no https and no mailto
  * entry surviving validation. Identical outputs collapse (a mailto address compared case-insensitively); the first httpsKept https and mailtoKept mailto entries are
  * kept in header order. `oneClick` per ONE_CLICK_VALUE (exactly one `list-unsubscribe-post` header whose WSP-trimmed
  * value equals it, case-sensitive) and at least one kept https entry. Never throws.
@@ -482,9 +484,11 @@ function fromHeaders(headers: unknown): MailUnsubscribe | null {
     if (h === null || typeof h !== 'object') continue;
     const key: unknown = (h as { key?: unknown }).key;
     if (key === 'list-unsubscribe') {
-      listCount += 1;
-      if (listCount > 1) return null;
-      listValue = (h as { value?: unknown }).value;
+      const value: unknown = (h as { value?: unknown }).value;
+      // D-FIX-UNSUB: a repeat of the identical string is the same header once; any other second instance is ambiguous.
+      if (listCount >= 1 && !(typeof value === 'string' && value === listValue)) return null;
+      listCount = 1;
+      listValue = value;
     } else if (key === 'list-unsubscribe-post') {
       postCount += 1;
       postValue = (h as { value?: unknown }).value;

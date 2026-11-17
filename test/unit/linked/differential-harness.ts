@@ -78,6 +78,7 @@ import { forgetLinkedAccessTokens } from '../../../src/linked/access';
 import * as liveGmail from '../../../src/linked/gmail';
 import * as liveGraph from '../../../src/linked/graph';
 import { renderError, renderSuccess } from '../../../src/mcp/render';
+import { idRefusal, longCursorRefusal, resetToolSideCalls, schemaRefusal, toolLinkedService, toolSideCalls, TOOL_SIDE, type ToolSideCall } from '../gateway/tool-sides';
 import { searchArgs, searchHashInput } from '../../../src/protocols/mailrest/common';
 import {
   attachmentsPath, childFoldersBase, folderGetPath, folderPagePath, folderUrlPart, messageFullPath, messageMetaPath, messageRawPath, searchPath,
@@ -162,6 +163,15 @@ export type ServiceFactory = (deps: AppDeps, sctx: ServiceContext) => ReadMailSe
 export interface Side { readonly name: string; readonly m365: ServiceFactory; readonly gmail: ServiceFactory }
 export const ORACLE_SIDE: Side = { name: 'oracle', m365: oracleGraph.createGraphMailService, gmail: oracleGmail.createGmailMailService };
 export const LIVE_SIDE: Side = { name: 'live', m365: liveGraph.createGraphMailService, gmail: liveGmail.createGmailMailService };
+/** The same new code driven through the tool core (test/unit/gateway/tool-sides.ts: mail_list_folders, mail_search, mail_get and
+ *  mail_get_attachment with `account` set, over each run's own deps and context). */
+export const TOOL_LIVE_SIDE: Side = {
+  name: 'live-tool',
+  m365: (deps, sctx) => toolLinkedService('m365', deps, sctx, () => liveGraph.createGraphMailService(deps, sctx)),
+  gmail: (deps, sctx) => toolLinkedService('gmail', deps, sctx, () => liveGmail.createGmailMailService(deps, sctx)),
+};
+/** The new side a comparison runs: LIVE_SIDE (the default), or TOOL_LIVE_SIDE with VITE_DIFF_SIDE=tool. */
+export const NEW_SIDE: Side = TOOL_SIDE ? TOOL_LIVE_SIDE : LIVE_SIDE;
 const TOOL_NAME: Readonly<Record<Tool, string>> = { list: 'mail_list_folders', search: 'mail_search', get: 'mail_get', attachment: 'mail_get_attachment' };
 
 // =====================================================================================================================
@@ -2551,7 +2561,10 @@ export function faultsForB(faults: Faults, a: Rec): Faults {
 
 export async function compareCase(sa: Side, sb: Side, c: CaseSpec, faults: Faults, stats: Stats): Promise<Rec> {
   const a = await runOnce(sa, c, faults);
+  const onTool = TOOL_SIDE && sb === TOOL_LIVE_SIDE;
+  if (onTool) resetToolSideCalls();
   const b = await runOnce(sb, c, faultsForB(faults, a));
+  const toolCalls = onTool ? toolSideCalls() : [];
   stats.comparisons++;
   stats.add(stats.perTool, `${c.provider}:${c.tool}`);
   const cls = outcomeClass(c, a);
@@ -2575,6 +2588,12 @@ export async function compareCase(sa: Side, sb: Side, c: CaseSpec, faults: Fault
     cf = await runOnce(sa, c, faultsForB(faults, a), { normalizedLinks: true });
     k = classify(c, a, b, cf);
   }
+  // D6b stage 2, both sides: the declared fix D-FIX-ATT (fixAttClass), tried after every class above and D-R3's rebuilt run.
+  const att = diff.length > 0 && k === null && fixAttClass(c, a, b);
+  if (att) k = 'D-FIX-ATT';
+  // D6b stage 2 (tool side only): the declared classes of the projection run, tried last.
+  const s2 = diff.length > 0 && k === null && onTool ? stage2Class(c, a, b, toolCalls) : null;
+  if (s2 !== null) k = s2;
   if (stats.checkTraffic) checkOldTraffic(c, a, b, k, diff.length > 0, stats, cf);
   if (diff.length > 0) {
     if (k === null) {
@@ -2589,7 +2608,7 @@ export async function compareCase(sa: Side, sb: Side, c: CaseSpec, faults: Fault
       }
     } else {
       stats.add(stats.classes, k);
-      const form = formsOf(c, a, b, k, cf);
+      const form = s2 !== null ? `${s2}:${c.provider}:${c.tool}${c.sub === '' ? '' : `/${c.sub}`}` : att ? `D-FIX-ATT:${c.provider}:${c.tool}` : formsOf(c, a, b, k, cf);
       stats.add(stats.forms, form);
       if (!stats.examples.has(form)) stats.examples.set(form, `${c.label} faults=${faultLabel(faults)}`);
       if (form.endsWith('/stale-token')) stats.staleTokens++;
@@ -2615,7 +2634,8 @@ function checkOldTraffic(c: CaseSpec, a: Rec, b: Rec, label: string | null, diff
     stats.oldApiRequests++;
     if (!checkerRefuses(c.provider, pathOf(e))) return;
     stats.oldRefused++;
-    const why = parts.includes('D-REFUSED') ? 'D-REFUSED'
+    // D6b stage 2: a D-SCHEMA comparison's new side sent nothing at all (its input never reached a connector).
+    const why = parts.includes('D-REFUSED') ? 'D-REFUSED' : parts.some((x) => x.startsWith('D-SCHEMA')) && b.egressList.length === 0 ? 'D-SCHEMA'
       : parts.includes('D-R3') && a.links.some((l) => typeof l.link === 'string' && verbatimPath(l.link) === pathOf(e)) ? 'D-R3'
         : parts.includes('D-DANGLE') && i >= a.issued ? 'D-DANGLE'
           : parts.includes('D-INDEX-FORM') && i >= b.egressList.length ? 'D-INDEX-FORM' : null;
@@ -2635,6 +2655,71 @@ function checkOldTraffic(c: CaseSpec, a: Rec, b: Rec, label: string | null, diff
     const r: Refusal = { route: typeof o.route === 'string' ? o.route : null, code: String(o.code), rule: String(o.reason) };
     if (!targets.some((t) => reproduces(c.provider, r, t))) stats.refusalLinesUnreproduced.push(`${c.label} ${l}`);
   }
+}
+
+// =====================================================================================================================
+// D6b stage 2, the tool side (VITE_DIFF_SIDE=tool): the declared classes of the projection run, tried after every class
+// above (and D-R3's rebuilt run), each recognised from the INPUT (the lifted call the tool side recorded):
+//  - D-SCHEMA: the case's one call has a lifted input the tool's schema refuses (an input no client can send that the
+//    service took as it is); the new side refuses invalid_input naming a field of that input and has no storage or network
+//    effect (no storage call, no request, no wire byte); the old side served or refused in its own way.
+//  - D-ROLE: see roleMissing.
+//  - D-SCHEMA(id): the same for an id the schema's shape admits and the tool layer's id decoding refuses (step 4, before
+//    any effect): invalid_input naming a declared id field of the input, no effect, and the old side refused too.
+
+/** D-FIX-ATT's fixed hint, as written in the plan (section 2, row 6); a copy on purpose (the product's text is not read here). */
+const ATT_HINT = 'This attachment is not text, so it cannot be read here. Other attachments of the same email may be text: '
+  + 'mail_get lists each attachment with its type and whether it is readable.';
+/**
+ * D-FIX-ATT (both sides; strict): mail_get_attachment's binary-attachment refusal gained a fixed hint. Recognised from the
+ * outcome: the old side's outcome is EXACTLY the rendering of unsupported{reason: binary_attachment}, the new side's EXACTLY
+ * that error plus `hint` = the fixed text, and every other recorded field is equal.
+ */
+export function fixAttClass(c: CaseSpec, a: Rec, b: Rec): boolean {
+  if (c.tool !== 'attachment') return false;
+  if (a.outcome !== errorOutcome(new BridgeError('unsupported', { reason: 'binary_attachment' }))) return false;
+  if (b.outcome !== errorOutcome(new BridgeError('unsupported', { reason: 'binary_attachment', hint: ATT_HINT }))) return false;
+  return REC_FIELDS.every((f) => f === 'outcome' || a[f] === b[f]);
+}
+
+/** The declared stage-2 class of a difference, or null. */
+export function stage2Class(c: CaseSpec, a: Rec, b: Rec, calls: readonly ToolSideCall[]): string | null {
+  void c;
+  const noEffect = b.stateCalls === 0 && b.requests === 0 && b.egressList.length === 0 && b.wire === '';
+  const first = b.outcome.split('\n')[0]!;
+  if (noEffect && first.startsWith('err ') && schemaRefusal(calls, first) !== null) return 'D-SCHEMA';
+  if (noEffect && first.startsWith('err ') && a.outcome.startsWith('err ') && idRefusal(calls, first) !== null) return 'D-SCHEMA(id)';
+  if (roleMissing(c, a, b, calls)) return 'D-ROLE';
+  // D-CURSOR-LONG (see longCursorRefusal): a p1 cursor over the 4,096-character position cap, refused before any source is asked.
+  if (noEffect && b.logList.length === 0 && longCursorRefusal(calls, first) !== null) return 'D-CURSOR-LONG';
+  return null;
+}
+
+/** Graph's well-known folder name of each mail role (the role lookup today's code and the new code make). */
+const GRAPH_WELL_KNOWN: Readonly<Record<string, string>> = {
+  inbox: 'inbox', sent: 'sentitems', drafts: 'drafts', trash: 'deleteditems', junk: 'junkemail', archive: 'archive',
+};
+const ROLE_NOT_FOUND = 'err BridgeError:{"code":"not_found","detail":{"field":"folder"},"name":"BridgeError"}';
+const ROLE_MISSING = 'err BridgeError:{"code":"unsupported","detail":{"reason":"folder_role_missing"},"name":"BridgeError"}';
+
+/**
+ * D-ROLE (plan section 2 row 4: a role a source lacks is unsupported{folder_role_missing} for every provider): a Microsoft
+ * 365 mail_search through the core whose folder is a role word (any case); the account lacks the role (side A read its
+ * well-known folder and found none: a 404, or an answer both sides read as none); side A answered not_found{folder}, side B unsupported{folder_role_missing}; B's requests
+ * are a prefix of A's (or equal), and every other recorded field is equal (storage, tokens, links, logs, clock, draws).
+ */
+function roleMissing(c: CaseSpec, a: Rec, b: Rec, calls: readonly ToolSideCall[]): boolean {
+  // The case's calls (a scenario may page: its last call is the one refused) all went through the core; the last is the search.
+  const last = calls[calls.length - 1];
+  if (c.provider !== 'm365' || last === undefined || last.tool !== 'mail_search' || calls.some((x) => x.route !== 'core')) return false;
+  const folder = last.lifted.folder;
+  const wk = typeof folder === 'string' ? GRAPH_WELL_KNOWN[folder.toLowerCase()] : undefined;
+  if (wk === undefined) return false;
+  if (a.outcome.split('\n')[0] !== ROLE_NOT_FOUND || b.outcome.split('\n')[0] !== ROLE_MISSING) return false;
+  if (!a.egressList.some((e) => e.includes(`/me/mailFolders/${wk}?`))) return false;
+  if (b.egressList.length > a.egressList.length || b.egressList.some((e, i) => e !== a.egressList[i])) return false;
+  for (const f of REC_FIELDS) if (f !== 'outcome' && f !== 'egress' && f !== 'wire' && a[f] !== b[f]) return false;
+  return true;
 }
 
 /** A base case and its fault variants: request faults at up to four random positions of side A's fault-free run (at

@@ -558,3 +558,267 @@ describe('second-format contact ids (input only)', () => {
     }
   });
 });
+
+// =====================================================================================================================
+// D6b: the second format at the tool boundary, BOTH directions (encodeGlobalId / decodeGlobalIdOf, plan §1), the generic
+// grammar (payload 2..1400, folders of the linked accounts), isLegacyFormat (SEC-107: old ids are refused in tool input)
+// and translateStoredV1 (SEC-107: stored rows only, `icloud` only). The expected second-format text is built by this
+// file's own helpers (v2OfLegacy, v2OfFolder, the `<letter>2.<account>.<payload>` spelling), never by the encoder.
+import { BridgeError } from '../../../src/core/errors';
+import {
+  decodeGlobalIdOf, decodeGlobalIdParts, encodeGlobalId, GLOBAL_ID_LETTERS, globalIdAccount, isLegacyFormat, translateStoredV1,
+  type GlobalIdKind,
+} from '../../../src/gateway/ids';
+
+const SEED_D6B = 0x5eedd6b0;
+
+function expectInternal(f: () => unknown): void {
+  let e: unknown = null;
+  try {
+    f();
+  } catch (err) {
+    e = err;
+  }
+  expect(e).toBeInstanceOf(BridgeError);
+  expect((e as BridgeError).code).toBe('internal');
+  expect((e as BridgeError).detail).toEqual({});
+}
+
+describe('D6b: the kind letters of the two-way mapping', () => {
+  it('are the category modules\' id kinds, frozen', () => {
+    expect(GLOBAL_ID_LETTERS).toEqual({
+      message: mailModule.idKinds.message!.letter, folder: mailModule.idKinds.folder!.letter,
+      calendar: calendarModule.idKinds.calendar!.letter, event: calendarModule.idKinds.event!.letter, contact: contactsModule.idKinds.contact!.letter,
+    });
+    expect(GLOBAL_ID_LETTERS).toEqual({ message: 'm', folder: 'f', calendar: 'k', event: 'e', contact: 'c' });
+    expect(Object.isFrozen(GLOBAL_ID_LETTERS)).toBe(true);
+  });
+});
+
+describe('D6b: encoder/decoder bijection over the legacy corpora', () => {
+  const roundTrip = (kind: GlobalIdKind, account: string, legacy: string, expected: string, back: string = legacy): void => {
+    const v2 = encodeGlobalId(kind, account, legacy);
+    expect(v2, `${kind} ${account}`).toBe(expected);
+    expect(decodeGlobalIdOf(kind, v2)).toEqual({ account, legacy: back });
+  };
+
+  it('icloud messages: every m1. id of the seeded corpus (4,000 cases) ↔ m2.icloud, the same as the input-only decoder', () => {
+    const r = rng(SEED_D6B);
+    let checked = 0;
+    for (let i = 0; i < 4000; i++) {
+      let legacy: string;
+      try {
+        legacy = encodeMessageId(randomMailbox(r), randomUint32(r), randomUint32(r));
+      } catch {
+        continue;
+      }
+      roundTrip('message', 'icloud', legacy, v2OfLegacy(legacy));
+      expect(legacyMessageIdFromV2(v2OfLegacy(legacy), 'icloud')).toBe(legacy);
+      expect(decodeGlobalIdParts('message', v2OfLegacy(legacy))).toEqual({ account: 'icloud', local: legacy.slice(3), legacy });
+      checked++;
+    }
+    expect(checked).toBeGreaterThan(3500);
+  });
+
+  it('linked messages: Graph and Gmail ids (2,000 each) ↔ m2.m365 / m2.gmail; never under another account', () => {
+    const r = rng(SEED_D6B + 1);
+    for (let i = 0; i < 2000; i++) {
+      let g = '';
+      const n = 6 + Math.floor(r() * 507);
+      for (let j = 0; j < n; j++) g += cp(0x21 + Math.floor(r() * 94));
+      const mo = encodeM365MessageId(g);
+      roundTrip('message', 'm365', mo, v2OfLegacy(mo));
+      let h = '';
+      const hn = 6 + Math.floor(r() * 27);
+      for (let j = 0; j < hn; j++) h += '0123456789abcdef'[Math.floor(r() * 16)];
+      const mg = encodeGmailMessageId(h);
+      roundTrip('message', 'gmail', mg, v2OfLegacy(mg));
+      expectInternal(() => encodeGlobalId('message', 'icloud', mo));
+      expectInternal(() => encodeGlobalId('message', 'm365', mg));
+    }
+  });
+
+  it('icloud folders: every name of the corpus (4,000) ↔ f2.icloud of its packed local; INBOX in any case encodes as INBOX', () => {
+    const r = rng(SEED_D6B + 2);
+    let checked = 0;
+    for (let i = 0; i < 4000; i++) {
+      const name = randomMailbox(r);
+      const v2 = v2OfFolder(name);
+      if (v2 === null) {
+        expectInternal(() => encodeGlobalId('folder', 'icloud', name));
+        continue;
+      }
+      roundTrip('folder', 'icloud', name, v2, canonicalMailbox(name));
+      expect(legacyFolderFromV2(v2)).toBe(canonicalMailbox(name));
+      expect(decodeGlobalIdParts('folder', v2)?.local).toBe(packMailboxLocal(name));
+      checked++;
+    }
+    expect(checked).toBeGreaterThan(3500);
+    expect(encodeGlobalId('folder', 'icloud', 'inbox')).toBe(encodeGlobalId('folder', 'icloud', 'INBOX'));
+  });
+
+  it('linked folders (new in D6b): a container local (printable ASCII, 1..1000) ↔ f2.m365 / f2.gmail; the local is the legacy form', () => {
+    const r = rng(SEED_D6B + 3);
+    for (let i = 0; i < 1000; i++) {
+      const n = 1 + Math.floor(r() * (r() < 0.05 ? 1000 : 60));
+      let local = '';
+      for (let j = 0; j < n; j++) local += cp(0x21 + Math.floor(r() * 94));
+      for (const account of ['m365', 'gmail']) {
+        roundTrip('folder', account, local, `f2.${account}.${enc(local)}`);
+        expect(decodeGlobalIdParts('folder', `f2.${account}.${enc(local)}`)).toEqual({ account, local, legacy: local });
+      }
+    }
+    for (const local of ['SENT', 'DRAFT', 'wk:sentitems', 'wk:recoverableitemsdeletions', '*', 'x'.repeat(1000)]) {
+      roundTrip('folder', 'gmail', local, `f2.gmail.${enc(local)}`);
+    }
+    for (const bad of ['', 'a b', 'x'.repeat(1001), cp(0xe9), 'tab\there']) {
+      expectInternal(() => encodeGlobalId('folder', 'm365', bad));
+      expect(decodeGlobalIdOf('folder', `f2.m365.${enc(bad)}`)).toBeNull();
+    }
+  });
+
+  it('calendar, event and contact ids ↔ <k|e|c>2.<account>.<the same payload>, for icloud and for any other account id', () => {
+    const r = rng(SEED_D6B + 4);
+    const SEG = 'abcXYZ019._~@+=,:-';
+    let checked = 0;
+    for (let i = 0; i < 2000; i++) {
+      const parts: string[] = [];
+      const n = 1 + Math.floor(r() * 4);
+      for (let j = 0; j < n; j++) {
+        let s = '';
+        const m = 1 + Math.floor(r() * 12);
+        for (let k = 0; k < m; k++) s += SEG[Math.floor(r() * SEG.length)]!;
+        parts.push(s);
+      }
+      const base = `/${parts.join('/')}`;
+      const cases: readonly [GlobalIdKind, 'k1' | 'e1' | 'c1', string][] = [['calendar', 'k1', `${base}/`], ['event', 'e1', `${base}.ics`], ['contact', 'c1', `${base}.vcf`]];
+      for (const [kind, prefix, path] of cases) {
+        if (!calValidPath(path)) continue;
+        const legacy = calEncodePath(prefix, path);
+        for (const account of ['icloud', 'work-cal']) {
+          roundTrip(kind, account, legacy, `${GLOBAL_ID_LETTERS[kind]}2.${account}.${legacy.slice(3)}`);
+          expect(decodeGlobalIdParts(kind, `${GLOBAL_ID_LETTERS[kind]}2.${account}.${legacy.slice(3)}`)?.local).toBe(path);
+        }
+        checked++;
+      }
+    }
+    expect(checked).toBeGreaterThan(5000);
+    // The icloud forms are exactly what the input-only decoders accept.
+    const k1 = calEncodePath('k1', '/123/calendars/home/');
+    expect(legacyCalendarIdFromV2(encodeGlobalId('calendar', 'icloud', k1))).toBe(k1);
+    const e1 = calEncodePath('e1', '/123/calendars/home/E.ics');
+    expect(legacyEventIdFromV2(encodeGlobalId('event', 'icloud', e1))).toBe(e1);
+    const c1 = calEncodePath('c1', '/123/carddavhome/card/C.vcf');
+    expect(legacyContactIdFromV2(encodeGlobalId('contact', 'icloud', c1))).toBe(c1);
+  });
+
+  it('the encoder refuses what it cannot map with a bare internal error (never echoing the value)', () => {
+    expectInternal(() => encodeGlobalId('message', 'icloud', 'not-an-id'));
+    expectInternal(() => encodeGlobalId('message', 'zork', encodeMessageId('INBOX', 1, 1)));
+    expectInternal(() => encodeGlobalId('message', 'icloud', 'm1.!!.1.1'));
+    expectInternal(() => encodeGlobalId('calendar', 'icloud', calEncodePath('e1', '/a/b.ics')));
+    expectInternal(() => encodeGlobalId('event', 'icloud', calEncodePath('e1', '/a/b/')));          // an event path must end in .ics
+    expectInternal(() => encodeGlobalId('calendar', 'Bad Account', calEncodePath('k1', '/a/')));
+    expectInternal(() => encodeGlobalId('folder', 'zork', 'INBOX'));
+    expectInternal(() => encodeGlobalId('nope' as GlobalIdKind, 'icloud', 'x'));
+    expectInternal(() => encodeGlobalId('message', 'icloud', 5 as unknown as string));
+  });
+
+  it('decodeGlobalIdOf agrees with the input-only decoders on random strings and never throws (20,000)', () => {
+    const r = rng(SEED_D6B + 5);
+    const ALPH = 'mfkec2.icloudm365gmailABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_=+/ ';
+    for (let i = 0; i < 20000; i++) {
+      let s = r() < 0.5 ? `${'mfkec'[Math.floor(r() * 5)]}2.${['icloud', 'm365', 'gmail', 'work'][Math.floor(r() * 4)]}.` : '';
+      if (r() < 0.3) s += enc(['SU5CT1g.1.2', 'INBOX', 'SU5CT1g', '/a/b.ics', '/a/', '/c/d.vcf', 'abcdef12'][Math.floor(r() * 7)]!);
+      const n = Math.floor(r() * 20);
+      for (let j = 0; j < n; j++) s += ALPH[Math.floor(r() * ALPH.length)];
+      for (const kind of ['message', 'folder', 'calendar', 'event', 'contact'] as const) {
+        let d: { account: string; legacy: string } | null = null;
+        expect(() => { d = decodeGlobalIdOf(kind, s); }).not.toThrow();
+        if (d === null) continue;
+        const got = d as { account: string; legacy: string };
+        expect(encodeGlobalId(kind, got.account, got.legacy)).toBe(s);
+        if (got.account === 'icloud') {
+          const old = kind === 'message' ? legacyMessageIdFromV2(s, 'any') : kind === 'folder' ? legacyFolderFromV2(s)
+            : kind === 'calendar' ? legacyCalendarIdFromV2(s) : kind === 'event' ? legacyEventIdFromV2(s) : legacyContactIdFromV2(s);
+          expect(old).toBe(got.legacy);
+        }
+      }
+    }
+  });
+});
+
+describe('D6b: the generic grammar pin', () => {
+  it('payload 2..1400 base64url characters; account [a-z][a-z0-9-]{1,30}; letters m f k e c; version 2', () => {
+    expect(globalIdAccount(`k2.icloud.${'A'.repeat(1400)}`)).toBe('icloud');
+    expect(globalIdAccount(`k2.icloud.${'A'.repeat(1401)}`)).toBeNull();
+    expect(globalIdAccount('m2.icloud.AB')).toBe('icloud');
+    expect(globalIdAccount('m2.icloud.A')).toBeNull();
+    expect(globalIdAccount(`f2.${'a'.repeat(31)}.AAAA`)).toBe('a'.repeat(31));
+    expect(globalIdAccount(`f2.${'a'.repeat(32)}.AAAA`)).toBeNull();
+    for (const bad of ['x2.icloud.AAAA', 'm3.icloud.AAAA', 'M2.icloud.AAAA', 'm2.Icloud.AAAA', 'm2.1cloud.AAAA', 'm2.i.AAAA', 'm2.icloud.AA=A',
+      'm2.icloud', 'p2.AAAAAAAAAAAAAAAAAAAAAA', '', ' m2.icloud.AAAA', 'm2.icloud.AAAA\n']) {
+      expect(globalIdAccount(bad), bad).toBeNull();
+    }
+    expect(globalIdAccount(5)).toBeNull();
+    expect(globalIdAccount(`m2.icloud.${'A'.repeat(5000)}`)).toBeNull();
+    // The calendar and contact forms reach the full 1,400 (the C§1 amendment); a mail payload stays within its local cap.
+    const longest = `/${'c'.repeat(1048)}/`;
+    expect(decodeGlobalIdOf('calendar', `k2.work.${enc(longest)}`)).toEqual({ account: 'work', legacy: `k1.${enc(longest)}` });
+  });
+});
+
+describe('D6b: isLegacyFormat (SEC-107)', () => {
+  it('is true for every first-format id and the p1. cursor, and for nothing else', () => {
+    const legacy = [
+      encodeMessageId('INBOX', 1712, 4411), encodeM365MessageId('AAMkAGI2'), encodeGmailMessageId('18c2f0a1b2'),
+      calEncodePath('k1', '/123/calendars/home/'), calEncodePath('e1', '/123/calendars/home/E.ics'), calEncodePath('c1', '/1/card/C.vcf'),
+      `p1.${enc('{"k":"mail","q":"0123456789abcdef","f":"INBOX","uv":1,"u":2}')}`,
+    ];
+    for (const v of legacy) expect(isLegacyFormat(v), v).toBe(true);
+    const other: unknown[] = [
+      v2OfLegacy(encodeMessageId('INBOX', 1712, 4411)), v2OfFolder('INBOX'), 'p2.AAAAAAAAAAAAAAAAAAAAAA', 'INBOX', 'Sent Messages', 'm1.', 'k1.abc',
+      'm1 .x', 'M1.SU5CT1g.1.2', '', null, undefined, 5, {}, ['m1.SU5CT1g.1.2'],
+    ];
+    for (const v of other) expect(isLegacyFormat(v), String(v)).toBe(false);
+  });
+});
+
+describe('D6b: translateStoredV1 (SEC-107: stored data, icloud only)', () => {
+  it('maps first-format iCloud ids to their second format', () => {
+    const m1 = encodeMessageId('INBOX', 1712, 4411);
+    expect(translateStoredV1(m1)).toBe('m2.icloud.U1U1Q1QxZy4xNzEyLjQ0MTE');   // the D§9.4 worked example
+    expect(translateStoredV1(m1)).toBe(v2OfLegacy(m1));
+    const k1 = calEncodePath('k1', '/123/calendars/home/');
+    expect(translateStoredV1(k1)).toBe(`k2.icloud.${k1.slice(3)}`);
+    const e1 = calEncodePath('e1', '/123/calendars/home/E.ics');
+    expect(translateStoredV1(e1)).toBe(`e2.icloud.${e1.slice(3)}`);
+    const c1 = calEncodePath('c1', '/1/card/C.vcf');
+    expect(translateStoredV1(c1)).toBe(`c2.icloud.${c1.slice(3)}`);
+  });
+
+  it('leaves everything else unchanged: linked ids, names, second-format and malformed values; it is idempotent', () => {
+    const unchanged = [
+      encodeM365MessageId('AAMkAGI2'), encodeGmailMessageId('18c2f0a1b2'), 'INBOX', 'Sent Messages', '', 'm1.', 'm1.!!.1.1',
+      `k1.${enc('/no/trailing/slash')}`, `e1.${enc('/a/b/')}`, v2OfLegacy(encodeMessageId('INBOX', 1, 2)), 'k2.icloud.AAAA', 'p1.AAAA',
+      `c1.${enc('/a/b.ics')}`, 'some text m1.SU5CT1g.1.2',
+    ];
+    for (const v of unchanged) expect(translateStoredV1(v), v).toBe(v);
+    const r = rng(SEED_D6B + 6);
+    for (let i = 0; i < 500; i++) {
+      let legacy: string;
+      try {
+        legacy = encodeMessageId(randomMailbox(r), randomUint32(r), randomUint32(r));
+      } catch {
+        continue;
+      }
+      const once = translateStoredV1(legacy);
+      expect(decodeGlobalIdOf('message', once)).toEqual({ account: 'icloud', legacy });
+      expect(translateStoredV1(once)).toBe(once);
+    }
+  });
+
+  it('never throws, whatever it is given', () => {
+    for (const v of [null, undefined, 5, {}, 'm1.' + 'A'.repeat(10_000)]) expect(() => translateStoredV1(v as string)).not.toThrow();
+  });
+});
