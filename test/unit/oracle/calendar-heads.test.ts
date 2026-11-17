@@ -242,7 +242,8 @@ describe('the copies are test code', () => {
  * see SHARED_EXCEPTIONS for the two the comparison's world supplies.
  */
 const CALENDAR_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze({
-  'src/config/binding-policy.ts': '54b59701edd74b7ff368db3c3d03b978263f27dac40e5c4ee1d91e57d7f425ad',
+  // D6b: requireBindingPolicy gains an optional `account` (default `icloud`); the copies call it without one, same answers.
+  'src/config/binding-policy.ts': 'facb7527597023196999fa1e925436d132fdda19e168903255ae1375f63587cb',
   'src/config/connectors.ts': '48c709cd2c75896f2c6bdc65b281aa802817f3c32de6904892c2e465d2d6883c',
   'src/config/load.ts': '3f8631e4382927837ef6c05eec9e692dfb57cde92fc46566ffa04178280c0e4b',
   'src/config/pyramid.config.ts': '34e9eeb3b98f8ffbf4d047e6c3cd362c1a815878152400be61e31c93ce24882b',
@@ -254,18 +255,25 @@ const CALENDAR_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   'src/core/errors.ts': '2f0f5a04c72e78cb5e5ccd08af27d1594b1dceebb42e60bbf580271484cc3388',
   'src/core/etag.ts': 'a4bc56e3fb5132be2f7004493dc08475d6d27b54e4a812a82065159e03ef3a00',
   'src/core/gate.ts': 'b66598c72b10a69348fa4fe991ad38f5ef32356a3d5075e014e29e5ac3465857',
-  'src/core/ids.ts': 'defe25dd2bdc771733fe24ee6b2136e863b119fac043bf638d861227f8585041',
+  // D6a: the id decoders use the captured built-ins (src/core/intrinsics.ts, which joins the closure), same answers.
+  // D6b: canonicalJson (queryHash) reads the captured built-ins (isArray, keys, jsonStringify); the same output for every input.
+  'src/core/ids.ts': 'b873c98a71c1451d1cdc0e288448176abbc01ba38927a3b92ee09a895490e8e4',
+  'src/core/intrinsics.ts': 'eeeae89224b3f81eeed8a0a41e3f3390606d15450e17d5ac9188f1b0e5d255b7',
   'src/core/limits.ts': 'd952165218db3b536fa348b480ecc38a3ad517c3f3e2d3e1872253f1b1854d6b',
   'src/core/link-render.ts': '1f98b6a83e824cdd914e92bfae6a79480c897fe1702965c69aaf021cfc0da716',
   'src/core/policy.ts': '36b96758868593cc2579bf98cea60de15fa3e5acc61961a0c5a539cb3c16c972',
   'src/core/retry.ts': '99da63362201bbab36fdc2e0685d6cbd3bc8e39e369bdcba21b349b7965c9c73',
   'src/core/secrets.ts': '65958841bbd45e452ed61df0a08c1576f69cb4907afef73358fb27ef0b2d1a1c',
-  'src/core/state.ts': 'a7bd365ba18ce54eef7a32ecabd15d30f36e59d39b00c9ab7545b550fe0e6d57',
+  // D6a: the two new cursor method types on the state interface (cursorPut, cursorTake); nothing the copies call changed.
+  // D6b: the two grant-view method types on the state interface (grantViewGet, grantViewPut; no caller); nothing the copies call changed.
+  'src/core/state.ts': '2f6c6b14555f9244ecd56a9b374448470e21bd223de3172ba21dfc6f8b9aade8',
   'src/gateway/account-state.ts': '1f037d14a25aa37e8585c2d61c648f8f81aacdf2f4ccac7acd6493fa3fd61774',
   'src/protocols/dav/href.ts': 'df4cee03f4d9fd98d6c6e755aed5323c9b850f52402c2b3728913476b1746d2f',
   'src/protocols/dav/multistatus.ts': '8c40bfaa7d23f36361685b42719bbbacb538dbf992e35bb05ae7a8df497d1a2b',
   'src/protocols/dav/xml.ts': 'd61ac0af1a311cf13a9d1b05e4e9a64f36a1b9f21125d4c100422a1309bf4e4b',
-  'src/protocols/ical/ical-map.ts': 'a032b275627f9bec011583528436da4bea43d5c517c33ee073a524f6ce263e38',
+  // D6b: two declared fixes that move BOTH sides of the comparison (re-pinned counts in facade-differential.test.ts):
+  // D-FIX-ALARM (stripEmailAlarms no longer skips the alarm after one it removes) and D-FIX-URL (an empty URL reads null).
+  'src/protocols/ical/ical-map.ts': '807765b1bc18c8f8b51d1c760345114d8b83bf761ee4037f2f1005a2dbd73955',
   'src/protocols/ical/recurrence.ts': 'b18fa5035993eafc95daa01357e14b71c6f6268eb793c2c39f1d0a351ea9c0db',
   'src/protocols/ical/rrule-safety.ts': 'ae96e5572909b4c68e66edd4204dabcad9c172a8df7a64a1947d7d38e27911b6',
   'src/protocols/ical/vtimezone.ts': 'c8f288017ecb766d96cf94b36501c6a986a253d69e053343f3f208cfa55b3b38',

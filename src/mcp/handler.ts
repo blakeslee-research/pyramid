@@ -6,12 +6,10 @@
 // whose factory builds a fresh McpServer with only the effective families' tools.
 import { createMcpHandler, type AuthInfo } from '@modelcontextprotocol/server';
 import type { AppDeps, RequestScope } from '../core/context';
-import { makeServiceContext } from '../core/context';
 import { randomToken } from '../core/crypto';
 import type { Env, ExportedHandlerWithFetch } from '../core/env';
 import { jsonResponse } from '../core/http';
 import type { ControlState } from '../core/state';
-import { createServices, type Services } from '../services/registry';
 import { checkHostAndOrigin, MCP_MAX_BODY_BYTES, normalizeMcpRequest } from './compat';
 import { buildServer, type ToolDeps } from './server';
 
@@ -97,11 +95,11 @@ export function createMcpApiHandler(deps: AppDeps, scope: RequestScope): Exporte
     }
     for (const adjust of normalized.adjustments) log.info('compat', { cid, adjust });
 
-    let services: Services | undefined;
+    // One ToolDeps per request: the tool layer (src/gateway/tools.ts) keys the request's call state on it (its service
+    // context and per-call deps view, built once at the first effective tool family, as the services memo was).
     const toolDeps: ToolDeps = {
       deps,
       scope,
-      services: () => (services ??= createServices(deps, makeServiceContext(scope, log))),
       nonce: randomToken(6),
     };
     const authInfo: AuthInfo = {

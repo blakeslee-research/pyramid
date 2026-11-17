@@ -155,8 +155,16 @@ const inbox = (b: Bed, uid: number): string => encodeMessageId('INBOX', b.world.
 // =====================================================================================================================
 
 describe('the facade holds no session work', () => {
-  const raw = SRC_FILES.get('src/mail/service.ts')!;
+  // D6b stage 1: the facade's code moved to src/categories/mail/entry.ts (src/mail/service.ts is a shim); its iCloud part is
+  // the file up to the Microsoft 365 section's header (the linked facades follow it).
+  const whole = SRC_FILES.get('src/categories/mail/entry.ts')!;
+  const cut = whole.indexOf('// =============================================================================================\n// Microsoft 365 (was src/linked/graph.ts).');
+  const raw = cut < 0 ? '' : whole.slice(0, cut);
   const code = stripSource(raw).noComments;
+
+  it('the iCloud part is not vacuous: it holds createIcloudMailEntry and no other entry factory', () => {
+    expect(code.match(/\bexport function create\w+Entry\(/g)).toEqual(['export function createIcloudMailEntry(']);
+  });
 
   it('no IMAP or SMTP use, no client, no session module, no orchestration helper', () => {
     for (const re of [/\bs\.imap\b/, /\bwithImapSession\b/, /\bsubmitSmtp\b/, /\bImapClient\b/, /\.client\b/, /\bImapSession\b/,
@@ -180,7 +188,7 @@ describe('the facade holds no session work', () => {
   });
 
   it('loads no Workers-runtime module and not the egress (the Node integration tests import it)', () => {
-    const closure = valueImportClosure(SRC_FILES, 'src/mail/service.ts').modules;
+    const closure = valueImportClosure(SRC_FILES, 'src/categories/mail/entry.ts').modules;
     for (const f of ['src/core/egress.ts', 'src/state/bridge-state.ts', 'src/mail/session.ts']) expect(closure.has(f), f).toBe(false);
     expect(closure.has('src/gateway/call-context.ts')).toBe(true);
   });
@@ -323,7 +331,7 @@ describe('each method: one call, its session kind, its operation and arguments',
     expect(policySpy.mock.invocationCallOrder[0]!).toBeLessThan(runSpy.mock.invocationCallOrder[0]!);
   });
 
-  it('saveDraft: mail_draft, write, the very policy, mailDraft(ctx, conn, today\'s request, today\'s logger and correlation id)', async () => {
+  it('saveDraft: mail_draft, write, the very policy, mailDraft(ctx, conn, today\'s request)', async () => {
     pinUuid();
     const b = bed();
     await b.svc.saveDraft({ to: [FRIEND], subject: 'Hi', body: 'Text' });
@@ -332,12 +340,10 @@ describe('each method: one call, its session kind, its operation and arguments',
     expect(spec.policy).toBe(policy);
     expect((args[0] as { policy: unknown }).policy).toBe(policy);
     expect(args[2]).toEqual({ to: [FRIEND], subject: 'Hi', body: 'Text' });
-    const trace = args[3] as { log: unknown; cid: unknown };
-    expect(trace.log).toBe(b.sctx.log);
-    expect(trace.cid).toBe(b.sctx.correlationId);
+    expect(args).toHaveLength(3);   // no fourth argument: the lines go through the context's log
   });
 
-  it('send: mail_send, write, the very policy, mailSend(ctx, conn, request, trace); From and MAIL FROM are the address the family check accepted', async () => {
+  it('send: mail_send, write, the very policy, mailSend(ctx, conn, request); From and MAIL FROM are the address the family check accepted', async () => {
     pinUuid();
     // A mixed-case MAIL_ADDRESS: the family check normalizes it, and the call context composes and submits from that form.
     const probe = bed({ env: { MAIL_ADDRESS: 'Owner@iCloud.COM' } });
@@ -353,9 +359,7 @@ describe('each method: one call, its session kind, its operation and arguments',
     expect(ctx.policy).toBe(policy);
     expect(ctx.account.address).toBe(OWNER);
     expect(args[2]).toEqual({ to: [FRIEND], subject: 'Hi', body: 'Text' });
-    const trace = args[3] as { log: unknown; cid: unknown };
-    expect(trace.log).toBe(b.sctx.log);
-    expect(trace.cid).toBe(b.sctx.correlationId);
+    expect(args).toHaveLength(3);   // no fourth argument: the lines go through the context's log
   });
 });
 

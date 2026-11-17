@@ -74,7 +74,7 @@ describe('category-kit: module hygiene', () => {
     expect(exportShapeProblems(categoryKit)).toEqual([]);
   });
 
-  it('its importers are exactly the audit builder (the account argument, SEC-96), the mail and calendar category modules (defineCategory) and the iCloud and Graph mail presenters (untrusted), each by value and each on the live path; the audit builder brings it in first', () => {
+  it('its importers are exactly the audit builder (the account argument, SEC-96), the mail, calendar and contacts category modules (defineCategory) and the iCloud and Graph mail presenters (untrusted), each by value and each on the live path; the iCloud mail presenter brings it in first (D6b stage 1: through the tool layer)', () => {
     const importers: string[] = [];
     for (const [file, s] of SRC_FILES) {
       for (const r of importsOf(stripSource(s).noComments)) {
@@ -83,10 +83,13 @@ describe('category-kit: module hygiene', () => {
     }
     // The Gmail presenter builds untrusted text only through the shared protocol helpers (parseHeaderFields, plainSnippet,
     // parseMessage, synthesizeAndParse, extractAttachment, which take the constructor from src/core/content), so it is not here.
-    // D4c-calendar: + the calendar category module (defineCategory).
-    expect(importers.sort()).toEqual(['src/categories/calendar/module.ts', 'src/categories/mail/module.ts', 'src/categories/mail/present/graph.ts', 'src/categories/mail/present/icloud.ts', 'src/mcp/audit.ts']);
+    // D4c-calendar: + the calendar category module (defineCategory). D4c-contacts: + the contacts category module.
+    expect(importers.sort()).toEqual(['src/categories/calendar/module.ts', 'src/categories/contacts/module.ts', 'src/categories/mail/module.ts', 'src/categories/mail/present/graph.ts', 'src/categories/mail/present/icloud.ts', 'src/mcp/audit.ts']);
     const live = valueImportClosure(SRC_FILES, 'src/index.ts').modules;
     expect(importers.filter((f) => live.has(f))).toEqual(importers);
+    // D6b stage 1: app.ts value-imports src/gateway/tools.ts, which the breadth-first walk reaches before src/mcp/audit.ts
+    // (still an importer above); through it the mail entry and its presenter came first. D6b stage 2: src/gateway/tools.ts
+    // value-imports src/mcp/audit.ts (auditRecord, its step 10), so the audit builder is first again.
     expect(live.get(FILE)).toBe('src/mcp/audit.ts');
   });
 });

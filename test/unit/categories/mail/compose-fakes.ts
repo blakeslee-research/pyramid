@@ -17,12 +17,12 @@ import { normalizeAddress } from '../../../../src/core/address';
 import type { AppDeps, ServiceContext } from '../../../../src/core/context';
 import { BridgeError } from '../../../../src/core/errors';
 import { LIMITS } from '../../../../src/core/limits';
-import type { LogEvent, LogFields, Logger } from '../../../../src/core/log';
+import type { LogEvent, LogFields } from '../../../../src/core/log';
 import { capFor, type EffectivePolicy } from '../../../../src/core/policy';
 import type { MailboxRole } from '../../../../src/core/config';
 import type {
   CallContext, CallPolicy, Checked, ComposedMessage, ComposeRequest, LocalId, MailCapability, OutboundDecision, QuotaActionName,
-  QuotaRefusalDetail, SendOutcome, SendRequest,
+  QuotaRefusalDetail, SendOutcome, SendRequest, ToolLogLine,
 } from '../../../../src/gateway/contract';
 import { mailboxLocalOfMessage, packMailboxLocal, packMessageLocal, unpackMailboxLocal, unpackMessageLocal } from '../../../../src/protocols/imap/local-id';
 import { composeMessage } from '../../../../src/protocols/mime/compose';
@@ -31,7 +31,6 @@ import type {
   MailAppendedDto, MailAppendOptions, MailConnector, MailContainerDto, MailContainerListDto, MailContainerRef, MailFetchedDto,
   MailFetchOptions, MailRole,
 } from '../../../../src/categories/mail/dto';
-import type { MailOpsTrace } from '../../../../src/categories/mail/ops/compose';
 import { submitSmtp, type WriteImapSession } from '../../../../src/mail/session';
 
 /** One recorded call: its name (`conn.x`, `ctx.x`, `log.level`) and its arguments as passed. */
@@ -185,7 +184,11 @@ export function fakeContext(log: CallLog, script: FakeContextScript = {}): FakeC
     deadlineAt: FAKE_NOW + 60_000,
     signal: new AbortController().signal,
     budget: { expansionIterations: { take: () => true, remaining: 1000 } },
-    log: { event: (code, f) => { log.push('ctx.log.event', code, f); } },
+    log: {
+      event: (code, f) => { log.push('ctx.log.event', code, f); },
+      // The recorded form is the old trace logger's: `log.<level>`, the event, the fields with the correlation id.
+      line: (l) => { const r = toolLogRecord(l, FAKE_CID); log.push(`log.${r.level}`, r.event, r.fields); },
+    },
     idempotencyKey: null,
     clientId: unexpected('clientId'),
     quota: async (action, n, detail) => {
@@ -236,11 +239,22 @@ export function fakeContext(log: CallLog, script: FakeContextScript = {}): FakeC
   return ctx;
 }
 
-/** The service context's logger, recording `log.<level>` with the event and fields into the call log. */
-export function fakeTrace(log: CallLog, cid = 'cid-fake-0001'): MailOpsTrace {
-  const at = (level: 'info' | 'warn' | 'error') => (e: LogEvent, f?: LogFields): void => { log.push(`log.${level}`, e, f); };
-  const logger: Logger = { info: at('info'), warn: at('warn'), error: at('error') };
-  return { log: logger, cid };
+/** The correlation id the fake context's log lines carry. */
+export const FAKE_CID = 'cid-fake-0001';
+
+/**
+ * The line a ToolLog `line` call writes, as the logger receives it (the old service's level, event and fields): the
+ * correlation id unless `cid: false`, the `code` of a thrown value as a BridgeError's code, else its constructor name.
+ */
+export function toolLogRecord(l: ToolLogLine, cid: string): { readonly level: 'info' | 'warn' | 'error'; readonly event: LogEvent; readonly fields: LogFields } {
+  const fields: LogFields = {};
+  if (l.cid !== false) fields.cid = cid;
+  if (l.upstream !== undefined) fields.upstream = l.upstream;
+  if (l.decision !== undefined) fields.decision = l.decision;
+  if (l.reason !== undefined) fields.reason = l.reason;
+  if ('codeOf' in l) fields.code = l.codeOf instanceof BridgeError ? l.codeOf.code : errName(l.codeOf);
+  if (l.count !== undefined) fields.count = l.count;
+  return { level: l.level, event: l.event, fields };
 }
 
 // =====================================================================================================================
@@ -362,7 +376,8 @@ export function referenceContext(deps: AppDeps, sctx: ServiceContext, address: s
   return {
     tool: 'mail', account: { id: 'icloud', label: 'iCloud', tags: [], address, selfAddresses: [], timeZone: 'UTC' },
     caps: new Set<MailCapability>(), policy, ids: { encode: no }, deadlineAt: sctx.deadlineAt, signal: sctx.signal,
-    budget: { expansionIterations: { take: () => true, remaining: 0 } }, log: { event: no }, idempotencyKey: null, clientId: no,
+    budget: { expansionIterations: { take: () => true, remaining: 0 } }, idempotencyKey: null, clientId: no,
+    log: { event: no, line: (l) => { const r = toolLogRecord(l, cid); log[r.level](r.event, r.fields); } },
     quota: async (action, n, detail = {}) => {
       const key = action as Key;
       const limit = capFor(policy, key);

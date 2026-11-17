@@ -112,4 +112,12 @@ export const graphMail = defineConnectorDecl({
   // The maximum is 66. The vault's own refresh and single retry happen below the handle and are not counted.
   limits: { concurrency: 7, requestMs: 20_000, maxResponseBytes: 4_194_304, requestsPerCall: 66 },
   baseCapabilities: ['mail.containers.folders', 'mail.ids.stable', 'mail.search.unread', 'mail.search.flagged'],
+  // D6a: the input fields an error of each method may name. Only resolveContainer names one: a folder the owner typed that
+  // the provider does not have is not_found{folder} or {moveTo}, for the argument it was typed in (index.ts).
+  errorFields: {
+    listContainers: [],
+    resolveContainer: ['folder', 'moveTo'],
+    search: [],
+    fetchMessage: [],
+  },
 });

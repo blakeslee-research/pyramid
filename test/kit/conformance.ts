@@ -73,6 +73,8 @@ import { CONFORMANCE_SUITES, type SuiteCategory } from './suites';
 import type { CalendarWorldSeed } from '../../src/categories/calendar/conformance';
 import { CalendarConnectorErrorDto } from '../../src/categories/calendar/dto';
 import { CALENDAR_CONNECTOR_METHODS, calendarModule } from '../../src/categories/calendar/module';
+import { ContactsConnectorErrorDto } from '../../src/categories/contacts/dto';
+import { CONTACTS_CONNECTOR_METHODS, contactsModule } from '../../src/categories/contacts/module';
 import { DavCallWorld, fakeDavHandles, type FakeDavHandles } from './fake-handles';
 import { ScriptedDavWorld } from './scripted-dav-world';
 
@@ -108,7 +110,7 @@ export function worldOf(m: AnyConnectorManifest): 'imap' | 'http' | 'dav' {
   const egress = m.decl.egress;
   if (egress.imap !== undefined) return 'imap';
   if ((egress.http ?? []).some((ep) => ep.auth === 'bearer')) return 'http';
-  if (m.decl.category === 'calendar' && (egress.http ?? []).some((ep) => ep.auth === 'basic')) return 'dav';
+  if ((m.decl.category === 'calendar' || m.decl.category === 'contacts') && (egress.http ?? []).some((ep) => ep.auth === 'basic')) return 'dav';
   throw new Error(`conformance: ${m.decl.id} has neither an IMAP nor a bearer HTTP egress: no conformance world serves it`);
 }
 
@@ -135,7 +137,7 @@ export function inWorld(c: ConformanceCase, world: 'imap' | 'http' | 'dav'): boo
 /** The checked-connector factory of each category: the one its call context uses (calendar and contacts join with their
  *  categories; until then a manifest of theirs has no suite either). A calendar connector runs in the dav world, whose
  *  target builds it with the calendar inputs (checkedCalendarConnector below); KitTarget never sees one. */
-const CHECKED: { readonly [C in SuiteCategory]: typeof checkedMailConnector } = { mail: checkedMailConnector, calendar: checkedMailConnector };
+const CHECKED: { readonly [C in SuiteCategory]: typeof checkedMailConnector } = { mail: checkedMailConnector, calendar: checkedMailConnector, contacts: checkedMailConnector };
 
 function categoryOf(m: AnyConnectorManifest): SuiteCategory {
   const c = m.decl.category;
@@ -340,6 +342,15 @@ export function conformanceTarget(m: AnyConnectorManifest, o: ConformanceOptions
  * the kit builds it.
  */
 function checkedCalendarConnector(connector: unknown, m: AnyConnectorManifest, f: FakeDavHandles): CheckedMailConnector {
+  if (m.decl.category === 'contacts') {
+    // D4c-contacts: the same factory over the contacts method table, vocabulary and error vocabulary (contacts-call.ts).
+    return checkedMailConnector({
+      connector, methods: CONTACTS_CONNECTOR_METHODS as unknown as typeof CALENDAR_CONNECTOR_METHODS, decl: m.decl, kind: f.mode,
+      baseCapabilities: m.decl.baseCapabilities, capabilityVocabulary: contactsModule.capabilities,
+      errorDto: ContactsConnectorErrorDto as unknown as typeof CalendarConnectorErrorDto,
+      log: f.log, correlationId: f.correlationId, tool: KIT_TOOL, coreError: f.coreError, writes: f.writes,
+    });
+  }
   return checkedMailConnector({
     connector, methods: CALENDAR_CONNECTOR_METHODS, decl: m.decl, kind: f.mode, baseCapabilities: m.decl.baseCapabilities,
     capabilityVocabulary: calendarModule.capabilities, errorDto: CalendarConnectorErrorDto,
@@ -410,7 +421,7 @@ export class DavKitTarget implements ConformanceTarget<unknown, DavCallWorld> {
   /** KitTarget's observer, over the calendar method table. */
   private observed(c: unknown, run: CaseRun, f: FakeDavHandles): unknown {
     if ((typeof c !== 'object' && typeof c !== 'function') || c === null) return c;
-    const methods = CALENDAR_CONNECTOR_METHODS as unknown as Readonly<Record<string, { readonly output: DtoSchema }>>;
+    const methods = (this.manifest.decl.category === 'contacts' ? CONTACTS_CONNECTOR_METHODS : CALENDAR_CONNECTOR_METHODS) as unknown as Readonly<Record<string, { readonly output: DtoSchema }>>;
     const out: Record<string, unknown> = {};
     for (const name of Object.keys(methods)) {
       const d = methodDescriptor(c, name);

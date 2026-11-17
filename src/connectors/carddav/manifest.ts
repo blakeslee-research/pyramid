@@ -1,14 +1,18 @@
-// The generic CardDAV connector's DECLARATION (GATEWAY-CONTRACTS C§3; GATEWAY-P4c plan §4, §7 W3). Declaration only: no
-// capability probe, no factory and no connector code yet. On the live path only
-// the observe-mode decorator (`gateway/checked-egress.ts`) reads it.
+// The generic CardDAV connector's DECLARATION (GATEWAY-CONTRACTS C§3, C§24). The connector code is
+// src/connectors/carddav/index.ts, which the `icloud-contacts` preset (src/connectors/icloud-contacts/index.ts) runs over
+// its own declaration. On the live path the contacts call entry (`gateway/contacts-call.ts`, over `gateway/dav-call.ts`)
+// compiles this declaration into the request checker its handles apply to every connector request (enforcing since
+// D4c-contacts), and the observe-mode decorator (`gateway/checked-egress.ts`) reads it too.
 //
-// The routes are an exact inventory of the CardDAV requests today's code sends (src/protocols/dav/discovery.ts,
-// src/contacts/carddav.ts and card-index.ts, through src/protocols/dav/client.ts): discovery PROPFINDs on the service
-// root, the principal and (Depth 1) the address-book home; the Depth-1 ETag listing and the addressbook-multiget REPORT on
-// the address book; GET / PROPFIND getetag / PUT / DELETE of one card. Today every one of them goes to iCloud, so the
-// paths have iCloud's shape: /<dsid>/principal/, /<dsid>/carddavhome/, /<dsid>/carddavhome/<book>/<name>.vcf (the book
-// is `card` on iCloud, but discovery takes any child collection of the home typed addressbook, so it is a segment
-// here). A non-iCloud server needs wider routes (P8). `icloud-contacts` reuses this list (its CONNECTOR_BASES entry).
+// The routes are an exact inventory of the CardDAV requests the connector sends (the same requests the old contacts code
+// sent through src/protocols/dav/client.ts, discovery included; that code was src/contacts/carddav.ts and card-index.ts,
+// deleted in D4c-contacts and kept as the frozen copies test/oracle/contacts-{carddav,card-index}-head.ts): discovery
+// PROPFINDs on the service root, the principal and (Depth 1) the address-book home; the Depth-1 ETag listing and the
+// addressbook-multiget REPORT on the address book; GET / PROPFIND getetag / PUT / DELETE of one card. Today every one of
+// them goes to iCloud (the egress pin admits nothing else), so the paths have iCloud's shape: /<dsid>/principal/,
+// /<dsid>/carddavhome/, /<dsid>/carddavhome/<book>/<name>.vcf (the book is `card` on iCloud, but discovery takes any
+// child collection of the home typed addressbook, so it is a segment here). A non-iCloud server needs wider routes (P8).
+// `icloud-contacts` reuses this list (its CONNECTOR_BASES entry).
 //
 // Path segment class: the characters src/protocols/dav/href.ts isValidPath admits, without '/', never starting with '.'.
 // Response limits equal LIMITS.davMaxResponseBytes (dav/client.ts); body limits cover today's request bodies, the largest
@@ -86,6 +90,18 @@ export const carddav = defineConnectorDecl({
       ],
     }],
   },
-  limits: { concurrency: 2, requestMs: 20_000, maxResponseBytes: 8_388_608 },
+  limits: { concurrency: 2, requestMs: 20_000, maxResponseBytes: 8_388_608, requestsPerCall: 1000 },
   baseCapabilities: ['contacts.provenance.marker'],
+  // D6a: the input fields an error of each method may name: resolveResourcePath's for a contact (src/protocols/dav/href.ts),
+  // and multiget's own check that the address book it is given is the connector's (index.ts), all `id`. The two listings
+  // take no input.
+  errorFields: {
+    book: [],
+    listCards: [],
+    multiget: ['id'],
+    snapshot: ['id'],
+    createCard: ['id'],
+    putCard: ['id'],
+    deleteCard: ['id'],
+  },
 });

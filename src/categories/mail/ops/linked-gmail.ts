@@ -23,7 +23,10 @@ import type { Checked, LocalId } from '../../../gateway/contract';
 import type { SearchArgs } from '../../../protocols/mailrest/common';
 import type { MailConnector, MailPageRequest } from '../dto';
 import { presentGmailAttachment, presentGmailFolders, presentGmailMessage, presentGmailPage } from '../present/gmail';
+import { presentContainerList, withLinkedFacts, type MailFolderOut } from '../present/icloud';
+import { resolveMailFolderRef, type MailFolderRef } from './folders';
 import { linkedSearchQuery } from './linked-graph';
+import { withBinaryHint } from './read';
 
 /** Today's refusal of the `archive` role keyword (src/linked/gmail.ts resolveFolder), byte for byte: Gmail has no
  *  archive label. Category text: the connector error vocabulary admits no such hint. */
@@ -33,19 +36,32 @@ const PAGE_TOKEN_RE = /^[A-Za-z0-9_-]{1,512}$/;
 
 const badCursor = (): never => { throw new BridgeError('invalid_input', { field: 'cursor' }); };
 
-/** mail_list_folders (today's listFolders, after the family check and openVault). */
-export async function listGmailFolders(conn: Checked<MailConnector>): Promise<MailFolder[]> {
-  return presentGmailFolders(await conn.listContainers({ counts: true }));
+/**
+ * mail_list_folders (today's listFolders, after the family check and openVault). D6b stage 2: the container DTO's facts, with the
+ * label id (`*` for All Mail) as the legacy id of the folder, which the tool layer encodes as `f2.gmail.<b64url(local)>`.
+ */
+export async function listGmailFolders(conn: Checked<MailConnector>, containers = false): Promise<MailFolder[] | MailFolderOut[]> {
+  const list = await conn.listContainers({ counts: true });
+  const today = presentGmailFolders(list);   // today's shape check (All Mail last, a role from the six): internal when it does not hold
+  return containers ? presentContainerList(list, (c) => c.local) : today;
 }
 
 /**
  * mail_search (today's search, after searchArgs and the query hash). `rawCursor` is `a.cursor` as searchArgs returned
  * it, not yet decoded: today decodes and checks it after resolving the folder.
  */
-export async function searchGmail(conn: Checked<MailConnector>, a: SearchArgs, qh: string, rawCursor: string | undefined): Promise<Page<MailEnvelope>> {
-  // Today's resolveFolder: `folder.trim().toLowerCase() === 'archive'` → not_found{field, hint}, before any request.
-  if (a.folder.trim().toLowerCase() === 'archive') throw new BridgeError('not_found', { field: 'folder', hint: GMAIL_ARCHIVE_HINT });
-  const container = await conn.resolveContainer({ ref: a.folder, field: 'folder' });
+export async function searchGmail(
+  conn: Checked<MailConnector>, a: SearchArgs, qh: string, rawCursor: string | undefined,
+  /** D6b stage 2: the folder as the tool layer classified it (a role, an exact name or a label id); absent: `a.folder` as today. */
+  folderRef?: MailFolderRef,
+): Promise<Page<MailEnvelope>> {
+  // Today's resolveFolder: `folder.trim().toLowerCase() === 'archive'` → not_found{field, hint}, before any request. A role
+  // reference to archive is the same refusal; an exact name "archive" (no role interpretation) is looked up as a label.
+  const wantsArchive = folderRef === undefined ? a.folder.trim().toLowerCase() === 'archive' : 'role' in folderRef && folderRef.role === 'archive';
+  if (wantsArchive) throw new BridgeError('not_found', { field: 'folder', hint: GMAIL_ARCHIVE_HINT });
+  const container = folderRef !== undefined
+    ? await resolveMailFolderRef(conn, folderRef, 'folder', { fresh: false })
+    : await conn.resolveContainer({ ref: a.folder, field: 'folder' });
   let position: { f: string; t: string } | null = null;
   if (rawCursor !== undefined) {
     if (!ID_PATTERNS.cursor.test(rawCursor)) return badCursor();
@@ -56,7 +72,9 @@ export async function searchGmail(conn: Checked<MailConnector>, a: SearchArgs, q
   }
   const page: MailPageRequest = { limit: a.limit, position };
   const found = await conn.search(linkedSearchQuery(container.local, a), page);
-  return presentGmailPage(found, container, qh, a);
+  const out = await presentGmailPage(found, container, qh, a);
+  // D6b stage 2, tool layer only: received time; answered and sizeBytes null where the provider cannot tell.
+  return folderRef === undefined ? out : withLinkedFacts(out, found.items);
 }
 
 /** mail_get (today's get, after decodeGmailMessageId and maxCharsArg). `gid` is the Gmail message id. */
@@ -70,5 +88,5 @@ export async function getGmailMessage(conn: Checked<MailConnector>, gid: string,
 export async function getGmailAttachment(conn: Checked<MailConnector>, gid: string, idx: number, maxChars: number): Promise<AttachmentContent> {
   const fetched = await conn.fetchMessage(gid as LocalId, { mode: 'attachment' });
   if (fetched.mode !== 'attachment') throw new BridgeError('internal');
-  return presentGmailAttachment(fetched, idx, maxChars);
+  return withBinaryHint(() => presentGmailAttachment(fetched, idx, maxChars));
 }

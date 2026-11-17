@@ -15,7 +15,7 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { CONNECTOR_SPECS } from '../../../src/config/connectors';
-import { LISTING_BODY, multigetBody } from '../../../src/contacts/carddav';
+import { LISTING_BODY, multigetBody } from '../../../src/protocols/dav/carddav';
 import { LIMITS } from '../../../src/core/limits';
 import type { ConnectorManifestDecl, HttpEndpoint, RouteSpec } from '../../../src/gateway/contract';
 import { CONNECTOR_BASES, CONNECTOR_DECLS } from '../../../src/gateway/registry';
@@ -407,7 +407,7 @@ const CASES: readonly Case[] = [
       '/123/calendars/x.ics', '/123/calendars/home/.ics', '/123/calendars/home/x.ics/'],
     captures: { owner: 'home', item: 'PLAIN-1.ics' },
   })),
-  // CardDAV (discovery.ts, src/contacts/carddav.ts, card-index.ts)
+  // CardDAV (discovery.ts, protocols/dav/carddav.ts, connectors/carddav, categories/contacts/index.ts)
   { ids: CARD, route: 'principal', ok: ['/'], miss: ['/x/', '/../', '/123/carddavhome/'] },
   { ids: CARD, route: 'home-set', ok: ['/123/principal/', '/123456789/principal/'], miss: ['/123/principal/card/', '/123/../principal/', '/123/carddavhome/'] },
   { ids: CARD, route: 'home-list', ok: ['/123/carddavhome/', '/123456789/carddavhome/'], miss: ['/123/carddavhome/card/x/', '/123/carddavhome/../', '/123/calendars/', '/123/carddavhome'] },
@@ -626,6 +626,7 @@ describe('the equivalence recording replays against the declarations (plain-RegE
 // map will ever have: it starts empty and the connector deploys add their entries.
 import { mailModule } from '../../../src/categories/mail/module';
 import { calendarModule } from '../../../src/categories/calendar/module';
+import { contactsModule } from '../../../src/categories/contacts/module';
 import type { MailConnector } from '../../../src/categories/mail/dto';
 import { CATEGORIES, connectorManifest, CONNECTORS, type ConnectorTable } from '../../../src/gateway/registry';
 import { defineConnector } from '../../../src/gateway/kit';
@@ -633,15 +634,18 @@ import { icloudMail as icloudMailDecl } from '../../../src/connectors/icloud-mai
 import { imap as imapDeclaration } from '../../../src/connectors/imap/manifest';
 
 describe('CATEGORIES and CONNECTORS', () => {
-  it('CATEGORIES holds the mail and calendar modules, the very module objects, and nothing else; it is frozen', () => {
-    expect(Object.keys(CATEGORIES)).toEqual(['mail', 'calendar']); // D4c-calendar: the calendar category module joined
+  it('CATEGORIES holds the mail, calendar and contacts modules, the very module objects, and nothing else; it is frozen', () => {
+    expect(Object.keys(CATEGORIES)).toEqual(['mail', 'calendar', 'contacts']); // D4c-calendar: the calendar category module joined; D4c-contacts: the contacts module
     expect(CATEGORIES.mail).toBe(mailModule);
     expect(CATEGORIES.calendar).toBe(calendarModule);
+    expect(CATEGORIES.contacts).toBe(contactsModule);
     expect(Object.isFrozen(CATEGORIES)).toBe(true);
     expect(Object.isFrozen(CATEGORIES.mail)).toBe(true);
     expect(Object.isFrozen(CATEGORIES.calendar)).toBe(true);
+    expect(Object.isFrozen(CATEGORIES.contacts)).toBe(true);
     expect(CATEGORIES.mail.id).toBe('mail');
     expect(CATEGORIES.calendar.id).toBe('calendar');
+    expect(CATEGORIES.contacts.id).toBe('contacts');
   });
 
   it('CONNECTORS is frozen, keyed by connector id, and every entry is a frozen manifest over that id\'s very declaration', () => {

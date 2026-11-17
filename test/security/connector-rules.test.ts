@@ -118,7 +118,9 @@ const PINNED_SAFE_PROTOCOLS = [
   // D4c-calendar: + dav/caldav and dav/connector-io, the CalDAV connectors' helper modules (value imports: core/errors,
   // core/etag and the other dav modules only; module scope: string constants, private helpers, one private regular
   // expression and one private namespace-prefix table, nothing written after load).
-  'src/protocols/dav/caldav', 'src/protocols/dav/client', 'src/protocols/dav/connector-io',
+  // D4c-contacts: + dav/carddav, the CardDAV connectors' pure request-body and listing-filter helpers (value imports: the
+  // other dav modules only; module scope: constants).
+  'src/protocols/dav/caldav', 'src/protocols/dav/carddav', 'src/protocols/dav/client', 'src/protocols/dav/connector-io',
   'src/protocols/dav/discovery', 'src/protocols/dav/href', 'src/protocols/dav/multistatus', 'src/protocols/dav/xml',
   'src/protocols/ical/rrule-safety',
   'src/protocols/imap/client', 'src/protocols/imap/commands', 'src/protocols/imap/folders', 'src/protocols/imap/local-id', 'src/protocols/imap/parser',
@@ -1235,19 +1237,21 @@ const REGISTERED_IDS = Object.keys(CONNECTOR_DECLS).sort();
 describe('the real manifests under src/connectors/', () => {
   it('the connector directories on disk are exactly the registry\'s, and each is in the rules\' provisional table with the registry\'s category', () => {
     const dirs = [...new Set([...ALL_CONNECTOR_FILES.keys()].map((f) => f.split('/')[2]!))].sort();
-    expect(dirs).toEqual(REGISTERED_IDS);
+    // The directories on disk are the registry's, plus `_template` (P5a): a real directory that is deliberately left unregistered.
+    expect(dirs).toEqual(['_template', ...REGISTERED_IDS].sort());
+    expect(CONNECTOR_CATEGORY.get('_template')).toBe('mail');
     expect(REGISTERED_IDS.length).toBeGreaterThanOrEqual(8);
     for (const id of REGISTERED_IDS) {
       expect(MANIFESTS.has(`src/connectors/${id}/manifest.ts`), id).toBe(true);
       expect(CONNECTOR_CATEGORY.get(id), id).toBe(CONNECTOR_DECLS[id as keyof typeof CONNECTOR_DECLS].category);
     }
-    // The table entries without a directory are exactly the pinned future ones (the P5 template and the two calendar REST connectors).
-    expect([...CONNECTOR_CATEGORY.keys()].filter((k) => !REGISTERED_IDS.includes(k)).sort()).toEqual(['_template', 'google-calendar', 'graph-calendar']);
+    // The table entries without a registered connector are the template (a real directory since P5a, deliberately left unregistered) and the two pinned future calendar REST connectors (no directory yet).
+    expect([...CONNECTOR_CATEGORY.keys()].filter((k) => !REGISTERED_IDS.includes(k) && k !== '_template').sort()).toEqual(['google-calendar', 'graph-calendar']);
     count('M', 'clean');
   });
 
   it('every manifest passes every connector rule, the import-target check and the cloudflare:* ban (zero findings)', () => {
-    expect(MANIFESTS.size).toBe(REGISTERED_IDS.length);
+    expect(MANIFESTS.size).toBe(REGISTERED_IDS.length + 1); // + the unregistered template's manifest
     expect(runRule(MANIFESTS, connectorRules)).toEqual([]);
     expect(runRule(MANIFESTS, (f, s) => connectorImportTargets(f, s, FILES))).toEqual([]);
     expect(runRule(MANIFESTS, cloudflareBan)).toEqual([]);
@@ -2736,6 +2740,17 @@ function importPinOf(file: string, src: string): Record<string, string[]> {
 // and src/protocols/mime/parse.ts is a request-path builder, a provider-JSON reader, a validity predicate, a byte decoder,
 // a header filter feeding the raw or rebuilt form, or mapLimit (today's fan-out); none builds a client result.
 const IMPORT_PINS: Readonly<Record<string, Record<string, string[]>>> = {
+  // P5a: the template's imports are the minimum a read-only REST mail connector needs: the kit's four values (BridgeError,
+  // defineConnector, isLocalId, statusToError), its own manifest, and the contract and mail dto types. It is not registered.
+  'src/connectors/_template/index.ts': {
+    'type src/categories/mail/dto': [
+      'MailConnector', 'MailContainerListDto', 'MailContainerRef', 'MailFetchOptions', 'MailFetchedDto', 'MailListOptions', 'MailPageRequest',
+      'MailQuery', 'MailSearchPageDto',
+    ],
+    'type src/gateway/contract': ['ConnectorHandles', 'ConnectorImpl', 'HttpResponse', 'LocalId', 'MailCapability'],
+    'value src/connectors/_template/manifest': ['templateManifest'],
+    'value src/gateway/kit': ['BridgeError', 'defineConnector', 'isLocalId', 'statusToError'],
+  },
   // D4c-calendar: the CalDAV connector's value names are request body and header builders, response and text readers, href
   // and path checks, and the home discovery with its cache key; none builds a client result (the calendar category does).
   'src/connectors/caldav/index.ts': {
@@ -2753,6 +2768,29 @@ const IMPORT_PINS: Readonly<Record<string, Record<string, string[]>>> = {
     'value src/protocols/dav/connector-io': ['DAV_HOME_TTL_SEC', 'davHomeCacheKey', 'discoverHomeVia', 'multistatusCounted', 'withHomeVia'],
     'value src/protocols/dav/href': ['isValidPath', 'pathFromHref', 'resolveResourcePath', 'splitAbsoluteHref'],
     'value src/protocols/dav/multistatus': ['getetagOf', 'propOk'],
+  },
+  // D4c-contacts: the CardDAV connector's value names are request body and header builders, response and text readers, href
+  // and path checks, and the home discovery with its cache key (davText, etagFromHeader and ifMatchValue are the CalDAV
+  // module's pure text helpers); none builds a client result (the contacts category does).
+  'src/connectors/carddav/index.ts': {
+    'type src/categories/contacts/dto': ['CardBatchDto', 'CardCreatedDto', 'CardEtagDto', 'CardListingDto', 'ContactsConnector'],
+    'type src/gateway/contract': ['ConnectorHandles', 'ConnectorImpl', 'ContactsCapability', 'HttpResponse'],
+    'type src/protocols/dav/connector-io': ['DavHome', 'DavPort', 'DavPreset'],
+    'type src/protocols/dav/multistatus': ['DavResponse'],
+    'value src/connectors/carddav/manifest': ['carddav'],
+    'value src/gateway/kit': ['BridgeError', 'defineConnector'],
+    'value src/protocols/dav/caldav': ['davText', 'etagFromHeader', 'ifMatchValue'],
+    'value src/protocols/dav/carddav': ['ETAG_BODY', 'LISTING_BODY', 'VCARD_CONTENT_TYPE', 'isCardListed', 'multigetBody'],
+    'value src/protocols/dav/connector-io': ['DAV_HOME_TTL_SEC', 'davHomeCacheKey', 'discoverHomeVia', 'multistatusCounted', 'withHomeVia'],
+    'value src/protocols/dav/href': ['isValidPath', 'pathFromHref', 'resolveResourcePath', 'splitAbsoluteHref'],
+    'value src/protocols/dav/multistatus': ['getetagOf', 'propOk'],
+  },
+  'src/connectors/icloud-contacts/index.ts': { // D4c-contacts: the iCloud preset over the CardDAV implementation
+    'type src/protocols/dav/connector-io': ['DavPreset'],
+    'value src/connectors/carddav/index': ['carddavImpl'],
+    'value src/connectors/icloud-contacts/manifest': ['icloudContacts'],
+    'value src/gateway/kit': ['defineConnector'],
+    'value src/protocols/dav/connector-io': ['isIcloudDavOrigin'],
   },
   'src/connectors/icloud-calendar/index.ts': { // D4c-calendar: the iCloud preset over the CalDAV implementation
     'type src/protocols/dav/connector-io': ['DavPreset'],

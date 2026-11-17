@@ -1387,6 +1387,21 @@ calendar together.
 
 ## 9. The unified tool surface
 
+*(2026-11-17, D6b built; C§26 and `docs/TOOLS.md` are the reference. Where the build resolved a statement below differently:
+(1) §9.1: `account_info` keeps `outboundAllowlist` and `writableSharedCalendars` at the top level and moves the address under
+`accounts[].address`; `calendar_respond` is a `write` op (the `calendar.write` family), not `send`; the `mail_send` outcome names the
+account label but not a provider confirmation level (the C§6.3 renames wait for work-mail sends). (2) §9.3: `account_info` does not yet
+report `relink_required`/`insufficient_scope` or filter configuration problems by grant. (3) §9.4: a typed folder name on a read
+resolves as it always did, a reference from an `f2.` id by exact match, a move against a fresh listing; Gmail's `archive` role stays
+`not_found`. (4) §9.5: the stored state is `{v:2, tool, parts}` with grant, tool and query hash as row columns; a part holds the
+category's own cursor at the page start plus `skip`, not "the position after the last item"; a position over 4,096 characters ends
+that source `truncated`. (5) §9.6: **one target** runs with the call's own deadline (no 5 s reserve) and no item budget; several get
+`min(deadlineAt − 5 s, admittedAt + 45 s)` each and share 100,000 characters of items (`floor(100,000 / n)` each); `approximate` is
+never set; the expansion budget is not shared across several calendar accounts; merge ties break by account, then item id. (6) §9.9: no
+source is filtered client-side; a parameter a source lacks is that source's problem. (7) §9.10: the instructions are the core
+sentence plus each category's sentence plus the closing sentence; the sentence that a `mail_send` draft is "expected, not an error" is in
+neither (the `mail_send` description says only that the email is saved as a draft and the result says so).)*
+
 ### 9.1 Tool list (20 tools)
 
 | Tool | Class | Targeting | Changes |
@@ -1832,7 +1847,7 @@ vCard lines byte-identical. Existing card contents for protection checks and bac
 | Marker | Written by | Recognized by |
 |---|---|---|
 | `X-ICLOUD-MCP-BRIDGE:1` (today's `BRIDGE_MARKER`, `src/protocols/vcard/vcard-map.ts:12`) | today's code and every build up to D4c-calendar | every build, forever (GATEWAY-SECURITY.md §6.2) |
-| `X-PYRAMID-CREATED:1` | every build from D4c-contacts on, on create only | every build from D0 on |
+| `X-PYRAMID-CREATED:1` | every build from D4c-contacts on, on create only *(2026-11-17: not in D4c-contacts; the writer moves to the tool-surface step, C§24.6)* | every build from D0 on |
 
 Recognition applies today's rule (`isBridgeCreated`, `src/protocols/vcard/vcard-map.ts:124-126`) to each name: a line with
 that property name (case-insensitive, `VCardDoc.find`, `src/protocols/vcard/vcard.ts:266-269`), no group, and the value `1`
@@ -1857,7 +1872,9 @@ new one yet. D4c-contacts ships the writer: the contacts category's create write
 old marker. A one-step rollback from D4c-contacts lands on D4c-calendar, which has recognized both markers since D0, so
 contacts created after the writer shipped never look foreign to the running code. Only a rollback to before D0, which
 §13.7 does not support, would treat new-marker cards as foreign; that fails safe, since foreign cards are add-only. The
-contacts index stores no provenance (`ContactSummaryRawDto`, C§8), so nothing is migrated.
+contacts index stores no provenance (`ContactSummaryRawDto`, C§8), so nothing is migrated. *(2026-11-17: D4c-contacts
+did not ship the writer: a create still writes `X-ICLOUD-MCP-BRIDGE:1`, and the writer moves to the tool-surface step
+(Appendix A, build decision 1 of D4c-contacts; C§24.6). The reader-before-writer reasoning stands for that step.)*
 
 **Other providers.** Future Google and Graph contacts connectors would use a provider field named `pyramid-created`.
 The capability `contacts.provenance.marker` says whether a connector reports provenance; without it every card is
@@ -2113,7 +2130,7 @@ its first caller (SEC-105):
 
 | Methods | Ships with | First caller |
 |---|---|---|
-| `cursorPut`, `cursorTake` (store and take a fan-out cursor) | D4c-contacts, the last category deploy step before the new tool surface | D6 |
+| `cursorPut`, `cursorTake` (store and take a fan-out cursor) | D4c-contacts, the last category deploy step before the new tool surface *(2026-11-17: deferred; D4c-contacts changed nothing in storage. The methods ship in D6a, their first callers in D6b, per the rule above, C§25.1)* | D6 |
 | `grantViewGet`, `grantViewPut` (read and record what an authorization could see under a given config) | D6 | D7a |
 | a purge method for the data of a removed account (§14) | one deploy before the phase that first lets an account be removed | that phase |
 
@@ -2251,8 +2268,10 @@ or fixed key and are unaffected.
 | D4c-mail-3 "linked mail, enforcing" (the third of the four D4c-mail steps, between D4c-mail-2 and D4c-mail-4; decision 47) | P4c | **BUILT** (2026-11-14, on top of D4c-mail-2, which is live; C§21). The two read-only linked work-mail accounts run through the mail category: `src/linked/{graph,gmail}.ts` are facades that do today's family switch, `openVault` and input checks, then one `runLinkedMailCall` (`src/gateway/call-context.ts`), which wires the `graph-mail` or `gmail-mail` connector (`src/connectors/{graph-mail,gmail-mail}/index.ts`, now in `CONNECTORS`) from a fixed account table, builds handles whose bearer transport is the token vault's raw `request` (the connector never sees a token), wraps the connector with the same checked connector as iCloud mail (a read call, not writable) and ends everything in a `finally`; per-provider operations and presenters (`src/categories/mail/ops/linked-*.ts`, `present/{graph,gmail}.ts`) and two connector-safe helper modules (`src/protocols/mailrest/{graph,gmail}.ts`). **The request checker enforces for Graph and Gmail:** a request no declared route accepts is refused before any token is fetched or any byte sent (`internal{route_refused}` or `{host_refused}` and one warn line whose `code` carries those words). **Findings R1 and R3 decided:** an uppercase `%2F` only inside the six declared Graph id captures, with guards against slash-only ids, decoded dot segments, decoded segments that only look like dot segments and decoded paths that address another route in any letter case (the last two tightened after the final review; a bare Graph id that only looks like a dot segment is refused too); Graph folder paging by rebuilt links. **The request ceiling is today's fan-out**, `graph-mail` 7 and `gmail-mail` 5, the contract's type widened to 1 to 8: the default of 4 below was wrong (C§21.5). **A per-call request ceiling** (`limits.requestsPerCall`, added after the final review): at most 66 Graph and 52 Gmail requests accepted for sending per tool call, the most the replaced code could send; the next is refused before any token (`requests_capped`, C§21.5). Errors raised below the connector (vault, egress, handle) are recorded, frozen and passed by identity, so the client sees today's error and hint; the per-request status line is today's, now written by the core. The mail-model and kit amendments A-M9 to A-M18; the conformance kit's HTTP world (89 mail cases). No tool, input schema, id, cursor, storage or Durable Object change; no write route. Proof: the seven recorded linked scenarios unchanged, the existing linked tests byte-unchanged, frozen copies of the linked services at commit 20dd784 with a randomized comparison (2,900 comparisons by default, 93,111 in the full budget, zero unclassified differences, every difference in a declared class, refusals judged by the real checker; re-run after the final review tightened it), the route corpus through the real handle, conformance, the exact import pins of the connector code files, and the iCloud comparison's pinned numbers, re-run in full after the last code change (C§21.8, C§21.9). **Nothing of it can be exercised on the live deployment while work mail is switched off**, as shipped | nothing is linked and nothing stored changes (no schema change, no new Durable Object method; linked cursors and ids are byte-identical but for the index-form cursor of `D-INDEX-FORM`, which both versions refuse on the next page); **one-step rollback to D4c-mail-2**, where linked mail runs on the old code, with no storage change | D4c-mail-2 live and its day-later log check done (both true on 2026-11-14); `pnpm deploy:checked` passes from a clean checkout of the commit (its rehearsal pairs D4c-mail-2, at commit `178a0fc`, with the tree being deployed, both schema v5); one full deployment; **passkey sign-in first**; `account_info` identical, still showing work mail off; the owner page's "Linked work accounts" unchanged; one call of each iCloud mail tool kind; a calendar and a contacts read; then the log searches of DEPLOY.md section 21: no line with `"code":"route_refused"` or `"code":"host_refused"`, no connector-error, invalid-output or core-error line naming a linked connector, no wiring line, and the earlier sections' searches clean. Live linked mail cannot be checked: its first real test is the owner's first linked session after D8, which D8's checklist should include, planning to fix forward (by then a one-step rollback no longer returns to the old linked code) |
 | D4c-mail-4 "unsubscribe and message bodies" (the fourth D4c-mail step, after D4c-mail-3; decisions 49–51) | P4c | **BUILT** (on top of D4c-mail-3, commit `56f7f2a`, which was not yet deployed when this step was built; C§22). The first D4c-mail step that **deliberately changes what a live tool returns** (decision 49), because the AI client could not find the unsubscribe links of the owner's newsletters. **The unsubscribe field:** `mail_get` gains `unsubscribe` (`https`, `mailto`, `oneClick`) as the last key of its result, built from the root `List-Unsubscribe` and `List-Unsubscribe-Post` headers by a strict validator (`src/core/list-unsubscribe.ts`) and left out (never `null`) when nothing usable survives; the values are plain strings inside the untrusted envelope and are never shortened by the result-size cap. **The server never opens, fetches or acts on them** (decision 49). **Links** (`src/core/link-render.ts`, the anchor formatter of `src/core/content.ts`): `https:`, `http:` and `mailto:` addresses are shown with their scheme, digit-only `tel:` numbers too, other schemes and relative links as text only; an address over 200 characters is replaced by the server's note `⟪link address omitted⟫`, unless it is at most 2,048 characters and the message's plain part writes it out, or it belongs to one of at most 3 links of the conversion labelled with an unsubscribe word (own-text matches first, then the last ones); a link without text is labelled. The whole HTML document is now converted (a `body` nested in a hidden element no longer surfaces hidden text). **Reserved notes:** the server's notes use the brackets U+27EA and U+27EB, and the same brackets in mail body and attachment text, in snippets and in the field's mailto subject and body become guillemets; a conversion whose HTML carries the formatter's private-use sentinel characters is redone with no notes at all. **Head and tail** (`src/core/body-text.ts`): a `mail_get` body or compose original longer than `maxChars` keeps its beginning and its end (a quarter of the budget, at most 10,000 characters, inside the same budget) around `⟪middle of the email omitted⟫`, when the message was read whole; the result-size cap (`src/mcp/render.ts`) re-cuts such a body around its note, and keeps the start and the end of a body of at least 1,000 characters that fitted `maxChars`. **Body choice:** with a pure plain part beside an HTML part, the HTML version is shown when the plain one is much thinner (`bodySource` `html`). Reply and forward quoting follows all of it (decision 51). The `mail_get` description is rewritten; among other things it tells the client to show an https unsubscribe address to the owner and to unsubscribe by mail only with `mail_draft` (a build decision, not enforced). No input schema, other description, id, cursor, request to any provider, storage call, log line or Durable Object method changes. Proof: unit tests of the three new modules and of the wiring, an ordinary-message corpus checked against the previous commit's real outputs, the recorded equivalence file unchanged, the iCloud comparison with one declared projection for the new key, the linked comparison with no projection (both now compare the old orchestration over the current rendering), and a new end-to-end test (C§22.8); nothing was checked against the owner's real newsletters | nothing stored changes and nothing new is stored: no schema change (v5), no new Durable Object method, no id or cursor form changes, and the new code writes nothing to storage; the field and the new renderings exist in the results of the calls that produce them and, as quoted text, in the drafts saved and the mail sent meanwhile. **One-step rollback to D4c-mail-3** returns the old body rendering and no `unsubscribe` field, with nothing to undo | D4c-mail-3 deployed and its checks passed first (the two may be deployed back to back, in order, each from a clean checkout of its own commit; if D4c-mail-3's checks fail, roll it back and do not deploy D4c-mail-4; DEPLOY.md section 22); `pnpm deploy:checked` passes (its rehearsal pairs D4c-mail-3, at commit `56f7f2a`, with the tree being deployed, both schema v5, and must end with a line that starts `rehearsal: OK — D4c-mail-3 -> D4c-mail-4 -> D4c-mail-3 -> D4c-mail-4 on one persisted store`); **passkey sign-in first**; `account_info` identical; a **new conversation** in the AI client (it caches the tool list, and the server announces no change); a real newsletter read for its `unsubscribe` field, shown and not acted on; optionally an unsubscribe by mail saved as a draft, never sent by the client; the end of a long newsletter; a newsletter with a stub plain part; an ordinary short email and a text attachment as before, and a long plain-text email with its start and end; a reply draft to an HTML email; the logs of DEPLOY.md section 22 (no new line exists; the mail failure lines of section 20 for `mail_get`), and no HTML email whose body comes back empty. Roll back for a mail read that worked before and now fails, or for HTML emails whose bodies come back empty |
 | D4c-calendar (after D4c-mail-4; decision 41) | P4c | **BUILT** (on top of D4c-mail-4, commit `e06082c`, live; C§23). **Every calendar tool call runs through the calendar category and the `icloud-calendar` connector, with no change a client can see apart from the refusals below**: tools, schemas, descriptions, ids, cursors, results, errors, storage calls, wire bytes and log lines are as before, except that these are refused where the old code sent them: a request built from a cached home of another path shape (which then fails every call that reads it until the cache entry expires), a client id decoding to a path outside the declared shapes or to a name the guards refuse (an event so named is still listed but cannot be read, updated or deleted), a calendar the server lists under a refused name (which fails the whole event listing), a write the server redirects to another path, owner or service, a C1 control character in the server's entity tag, and an event body the stricter inspector refuses (C§23.6, C§23.7). `src/calendar/service.ts` is a facade (family check, validation, write policy, the pure event build) that makes one `runCalendarCall` (`src/gateway/calendar-call.ts`) per tool call; the category operations (`src/categories/calendar/ops/`) hold the old orchestration moved statement by statement (expansion and the recurrence guard, gates, edits, the participant assertion, quotas, backups, log lines), calling the unchanged iCalendar modules; the connectors (`src/connectors/caldav/index.ts`, with the preset `src/connectors/icloud-calendar/index.ts`) do only DAV protocol work, through the connector-safe `src/protocols/dav/{caldav,connector-io}.ts`, over an eight-method CalDAV resource interface (C§23.2). **The checker enforces for CalDAV**: a calendar request no declared route accepts is refused before it leaves, with one warn line. The handles **record the snapshot** of an event's GET (host, collection and raw path included), bind every overwrite and delete to it on item, owner, host and collection, and the raw path, compare `If-Match` with its tag and refuse `*`, require the backup mark set only after the backup write resolved, and re-check every redirect hop of a write; the `ics-participants` inspector checks every outgoing event body and is stricter than the old code (a hidden BEGIN or hidden participant line, a line over 100 parameters, an email alarm the old stripping left in, and others; a hidden END is allowed; C§23.6). The old DAV client stays below the handle through one additive method (`DavClient.send`); the egress gains an optional per-hop redirect callback. **Findings R2, R4 and R5**: the three legacy spellings keep working for calendar only, behind guards (C§23.7). Per-call request ceiling 1,000, one request in flight. Second-format calendar and event ids (`k2.icloud.…`, `e2.icloud.…`) are accepted on input and translated to today's ids; nothing emits them (C§23.1). Proof: frozen copies of the four old modules with the 28 modules they share with the tree pinned by checksum (the egress and the logger, which the comparison's world supplies, are the two exceptions), a randomized comparison judged by the product's own checker, hop re-check and inspector with three declared classes (refused requests in five shapes, refused event bodies, the request ceiling) and none unclassified over 3,073 comparisons by default and 13,738 over six seeds, the recorded equivalence file unchanged, 67 conformance cases that 39 broken connector variants fail (C§23.8, C§23.9) | nothing stored changes: no schema change (v5), no new Durable Object method, no id, cursor or cache format change (the discovery cache key and value are byte-identical), and backups are today's rows. **One-step rollback to D4c-mail-4** returns the old calendar service with nothing to undo | D4c-mail-4 live; `pnpm deploy:checked` passes (its rehearsal pairs D4c-mail-4, commit `e06082c`, with the tree being deployed, both schema v5, and ends with a line starting `rehearsal: OK — D4c-mail-4 -> D4c-calendar -> D4c-mail-4 -> D4c-calendar on one persisted store`); passkey sign-in; list calendars; list a month; open a recurring event; create, move and delete a test event; change and delete one occurrence of a test series; each as before; no `route_refused` or `host_refused` line on the calendar path (DEPLOY.md section 23). Roll back for a calendar call that worked before and now fails, for such a refusal line, and in particular if every calendar call fails with a route refusal (a cached home of another shape, which is not dropped for up to 24 hours) |
-| D4c-contacts | P4c | contacts becomes category + connectors behind today's tools; the checker **enforcing** for CardDAV with the `vcard-contact` inspector (findings R2, R4 and R5 decided for CardDAV as for CalDAV); contacts provenance **writer**: create writes `X-PYRAMID-CREATED:1` (§10.3); the cursor methods `cursorPut`, `cursorTake` (no callers; semantics: fan-out cursors are reusable until they expire, decision 42) | rows shared through the alias; D4c-calendar recognizes both markers (since D0); nothing calls the cursor methods yet | L12 |
-| D6 | P6 | new tool surface: v2 ids and `p2` cursors emitted (first callers of the cursor methods shipped in D4c-contacts); `accounts_list`; fan-out; old ids answer `stale_id`; the grant-view methods `grantViewGet`, `grantViewPut` (no callers) | D4c-contacts reads v2 ids; it ignores the cursors table | L1–L3 |
+| D4c-contacts (after D4c-calendar; decision 41) | P4c | **BUILT** (on top of D4c-calendar, commit `60195b3`, live; C§24). **Every contacts tool call runs through the contacts category and the `icloud-contacts` connector, with no change a client can see apart from the refusals below**: a request built from a cached home of another path shape (every call that reads it then fails until the cache entry expires), a client id decoding to a path outside the declared shapes or to a name the guards refuse (a card the server lists under such a name still appears in `contacts_search`, but reading, updating or deleting it fails), a write the server redirects to another path, owner or service, a write read without an entity tag (`etag_missing`), a first sync over 1,000 requests in one call (about 19,000 or more changed cards; what was indexed stays), and a card body the `vcard-contact` inspector refuses (none expected). `src/contacts/service.ts` is a facade that makes one `runContactsCall` (`src/gateway/contacts-call.ts`, over the wiring `src/gateway/dav-call.ts` shared with calendar) per tool call; the category operations (`src/categories/contacts/ops/`) hold the old orchestration moved statement by statement; the connector (`src/connectors/carddav/index.ts`, preset `src/connectors/icloud-contacts/index.ts`) does only DAV protocol work, over a seven-method interface (C§24.2). **The checker enforces for CardDAV** (findings R2, R4 and R5 behind the same guards as calendar); the handles bind `card-put` and `card-delete` to the snapshot as for calendar; the **`vcard-contact` inspector is deliberately minimal** (provenance lines byte-equal; on a card not made by the gateway, every email, phone, URL, address, IMPP and UID line kept; FN, N, NICKNAME and ORG not inspected, C§24.3). **Not in this step**: the provenance writer (a create still writes `X-ICLOUD-MCP-BRIDGE:1`; `X-PYRAMID-CREATED:1` moves to the tool-surface step) and the cursor methods `cursorPut`, `cursorTake` (deferred to D6; nothing in storage changes). Proof: frozen copies of the old service, CardDAV module and card index, a randomized comparison judged by the product's own checker, hop re-check and inspector with declared classes and none unclassified (numbers in C§24.5), 40 conformance cases that 27 broken connector variants fail | nothing stored changes: no schema change (v5), no new Durable Object method, no id, cursor or cache format change (the discovery cache key and value are byte-identical), and backups are today's rows. **One-step rollback to D4c-calendar** returns the old contacts service with nothing to undo | D4c-calendar live; `pnpm deploy:checked` passes (its rehearsal pairs D4c-calendar, commit `60195b3`, with the tree being deployed, both schema v5, and ends with a line starting `rehearsal: OK — D4c-calendar -> D4c-contacts -> D4c-calendar -> D4c-contacts on one persisted store`); passkey sign-in; search contacts; open a contact; create, change and delete a test contact (one with a non-ASCII name); no `route_refused` or `inspector_refused` line on a contacts route (DEPLOY.md section 24); L12. Roll back for a contacts call that worked before and now fails, for such a refusal line, and at once if every contacts call fails (a refused cached home or path shape) |
+| D6a "storage and kit" (the invisible first of the two P6 deploys; decision 52) | P6 | **BUILT** (2026-11-17, on top of D4c-contacts, commit `807b30d`, not yet deployed; C§25). **Nothing a caller sees changes**: tools, results, errors, ids and log lines are as before; schema v5, configuration and emitted id formats unchanged. Ships: the cursor methods `cursorPut`, `cursorTake` with no caller (a scan rule fails if `src/` calls them; 1 hour fixed in the object, 64 KiB, 5,000 rows, expired rows swept in the alarm, 1,000 per run); the id decoders on the captured built-ins; the category log interface `ToolLog.line` (the three `*OpsTrace` types deleted, log lines byte-identical); per-method connector error fields (`errorFields`, one new conformance case per category); two importer pins left failing by the authoring-kit commit repaired. The grant-view methods are **not** here (D6b) | D4c-contacts never calls the new methods and never reads the `cursors` table; rollback rehearsal D4c-contacts → D6a → D4c-contacts → D6a with a cursor row present | the owner checks of DEPLOY.md section 25 |
+| D6b (the visible P6 deploy; after D6a) | P6 | **BUILT** (2026-11-17, on top of D6a, commit `24c834c`, which must be live; C§26; DEPLOY.md section 26; not yet deployed). New tool surface: 20 tools (`accounts_list` new, `account_info` reshaped); read tools take `accounts?`/`tags?` and answer `{items, sources, partial, nextCursor}`; every write requires `account`; every item and result carries `account` (`tags` on items and by-id results); second-format ids emitted (`m2.`, `f2.`, `k2.`, `e2.`, `c2.`; payload up to 1,400, decision 58) and `p2` cursors, the first callers of `cursorPut` and `cursorTake` (live since D6a, so §13.4's skew rule holds); old ids and `p1.` cursors answer `stale_id{legacy_format}`; outcome sentences name the account's label; the grant-view methods `grantViewGet`, `grantViewPut` ship **with no callers** (still one deploy before their first caller in D7a, decision 57). Inside the gateway the first-format ids and per-account cursors are kept, so stored rows are in D6a's form and rollback is one step. Built in three internal stages (decision 55): the invisible move onto the tool layer, the visible change, and the proofs (the four old-versus-new comparisons on two sides, zero unclassified, and the 35 recorded calls). The clean-up the design put here moved to D6c (decision 56). Schema v5, configuration and secrets unchanged | D6a has the cursor methods; D4c-contacts reads v2 ids and ignores the cursors table; the rolled-back code decodes the new ids for `icloud` and finds rows in its own form | L1–L3; **then start a new conversation in Claude** |
+| D6c "clean-up" (after D6b; decision 56) | P6 | **PLANNED.** Nothing a caller sees changes; ships with any later deploy. Deletes the facade shims (`src/{mail,calendar,contacts}/service.ts`, `src/linked/{graph,gmail}.ts`), the service registry (`src/services/registry.ts`, `src/core/services.ts` types move to the categories) and `ToolCall.legacyService`, the fake services of the unit tests, the frozen copies of the old code (`test/oracle/*-head.ts`) with the four old-versus-new comparisons, and `src/protocols/dav/discovery.ts`; rewrites the end-to-end suite on the new seam and repoints the service-level tests to the entries. The recorded-scenario replay and the contract tests stay | no stored or caller-visible change | the usual checks of the step |
 | D7a | P7 | `/mcp` accepts v2 **with** full visibility enforcement, and still honours v1 as today; tag-bound challenge endpoint; first callers of the grant-view methods shipped in D6 (`grant_views` used); owner page shows grant versions | no v2 grant exists yet | Claude still works (v1); owner page labels the v1 grant |
 | D7b | P7 | consent issues v2 with the tag choice; v1 still honoured | D7a enforces v2 and honours v1 | **then reconnect Claude at once (§11.6)**; L4 |
 | D7c | P7 | `/mcp` refuses v1 (401); owner page lists any v1 grant as refused | D7b enforces v2; it would honour v1 again, but none remains after the reconnect | precondition: owner page listed no v1 grant; L11 |
@@ -2523,7 +2542,8 @@ forward at every schema step (§13.3); a stub DO lacking a new method, and a rea
 against the build one deploy earlier gets full enforcement or 401 (§11.4); a v1 grant is honoured by the D7a and D7b
 handlers and refused by D7c's, and a v2 grant keeps full enforcement in all three (§11.6, SEC-92); a card created by
 the D4c-contacts writer reads as gateway-created to the D4c-calendar reader, an update never changes a provenance line,
-and a foreign card never gains one (§10.3, SEC-113). The **scope matrix** runs every tool,
+and a foreign card never gains one (§10.3, SEC-113; *2026-11-17: the writer test belongs to the step that ships the new
+marker's writer, the tool-surface step; D4c-contacts still writes the old marker, C§24.6*). The **scope matrix** runs every tool,
 including `account_info` and `accounts_list`, against grants `'*'`, single tags and tag pairs over the §7.2 fixture
 config, and asserts that nothing outside the visible bindings appears in any output, error or hint. Property tests
 (seeded PRNG, no new dependency) cover policy monotonicity, fan-out merge and cursors under random failures, timeouts
@@ -2576,8 +2596,8 @@ each requirement with; a requirement counts as met only when its test passes in 
 | P4a | move protocol code; re-export shims | `protocols/*`, shims, scan paths | 21 moved (plus 21 shims), small diff | e2e files unchanged; committed on its own, **not deployed separately** (decision 39): it ships with D4b-1 | D3 (functionally identical to P4a) | low |
 | P4b | two deploys. **D4b-1 "edges"**: the P4a move, `disallow_importable_env` with the derived test configuration, the secrets broker and its scan rules, the token vault on `links` with the interim link flow, the owner-page health line, the connector-tree scan rules. **D4b-2 "data path"**: IMAP and SMTP sessions per account with the typed session handle and read-session enforcement (at the client's write chokepoint and on `select`), the DAV circuit port, the contact index on the per-account methods, the missing-storage-method rule (§6.4), removal of the old credentials module (decision 40); the owner's checks are in §13.7. Services facade and today's Egress shape kept; no schema change and no new DO method. Deferred to the mail category step (P4c) because nothing would use them before the first manifests and REST connectors exist: the route-spec checker, the HTTP handle with its inspector and snapshot hooks, host patterns and the manifest scan, `gateway/kit.ts`, moving the egress host constants into manifests, the fake-connector canary test, the send recipes other than SMTP, and passing the account into audit and backup | `gateway/{contract,account-state,accounts,send}.ts`, `gateway/sessions/*`, `gateway/oauth/*`, `core/egress.ts`, `core/secrets.ts`, `protocols/imap/client.ts`, scan rules, `test/tools/wrangler-test-config.ts` | ~30 / ~8k | SEC-75, 84 (IMAP and link-flow parts), 85 (the SMTP recipe's recipient test), 90, 93, 99 (P4b part: `disallow_importable_env` pinned in the real file, the derived test configuration, R1–R3, the boot check), 100, and the legacy-links test of SEC-112; the 35-scenario equivalence golden matches (§17.1); e2e files unchanged except helpers; the owner's `pnpm test:boot` on the Mac passes under the production flags before each deploy | D3 for D4b-1; D4b-1 for D4b-2 | medium |
 | P4c | seven deploys (decisions 41, 47 and 50: D4c-0, the four D4c-mail steps, D4c-calendar and D4c-contacts), with the standalone steps D4c-0a, D4c-0b and D4c-0c deployed between D4c-0 and D4c-mail-1. **D4c-0 "machinery"**: what P4b deferred that needs no category: the connector contract, `gateway/kit.ts`, `gateway/dto-common.ts`, the route-spec checker and host patterns, the manifests of the eight connectors of today's providers and the registry, the handles, the inspector framework and the fake-connector canary (built, not on the live path), per-protocol usernames with the iCloud logins read from the binding, the scan rules, and **the checker in observe mode** on the live traffic (§6.11); then **D4c-mail** (D4c-mail-1 "realm", D4c-mail-2 "iCloud mail category", D4c-mail-3 "linked mail, enforcing", D4c-mail-4 "unsubscribe and message bodies"; decisions 47 and 50; the first two mail steps do not enforce, and D4c-mail-3 is the first deploy that does, for Graph and Gmail only; D4c-mail-4 changes no request), **D4c-calendar and D4c-contacts**: each category + connectors behind today's tools, the checker switched to enforcing for that category (CalDAV, CardDAV) in its own deploy once the logs are clean; their conformance kits; v2 id decoder; the contacts step writes `X-PYRAMID-CREATED:1` on create and ships the cursor methods (no callers). The `graph-sendmail` and `gmail-send` recipes wait for P9 | D4c-0: `gateway/{contract,kit,dto-common,hosts,routes,registry,handles,inspect,checked-egress}.ts`, `connectors/*/manifest.ts`; then `categories/*`, `connectors/{icloud-*,imap,caldav,carddav,graph-mail,gmail-mail}` | D4c-0 as built: about 50 files / about 13k added lines, roughly two thirds of them tests (the plan said ~30 / ~4.5k); then ~20 each / ~5k each, mostly moves | D4c-0: SEC-75 (real manifests scanned), 76 and 77 (checker, manifest hosts and host patterns; the handle tested, the checker observing), 78 (the canary), 98, 109, 102 (end-to-end clause), and the tool-registration and network rules (GATEWAY-SECURITY.md); the logs clean after a day. Then SEC-79, 86 (CalDAV), 96 (the account passed into audit and backup: the audit's in D4c-mail-1, the backup's in D4c-calendar), 108, 111, 113 (writer); conformance passes; e2e files unchanged except helpers; L12. D4c-mail-2 also brings a per-call compose registry for the "bytes composed in this call" rule; D4c-calendar leaves the iCal mapping unchanged in `protocols/ical`, called by the calendar category (the move of its gate-dependent parts into the category, planned here, was not needed; C§23.11) | D4c-0: the response-mode deploy (DR); then the previous P4 step | medium: **volume** |
-| P5 | authoring kit: guide, template, kit docs | `docs/CONNECTORS.md`, `connectors/_template` | 5 / ~0.8k | the template passes the kit | none (no deploy) | low |
-| P6 | **first visible value**: selectors, `accounts_list`, fan-out, v2 ids and cursors (first callers of the cursor methods that shipped in D4c-contacts), cross-account checks, container resolution, labels; ships the grant-view methods (no callers); old ids `stale_id`; registry and services deleted; e2e seam replaced | `gateway/{tools,resolve,fanout,ids,cursors}.ts`, `categories/*/tools.ts`, `mcp/*`, `test/e2e/*` | 30 / ~7k | SEC-80–82, 87–89, 96, 97, 107; L1–L3 | D4c-contacts (reads v2 ids) | medium |
+| P5 | authoring kit: guide, template, kit docs. **Status (2026-11-17): P5a (the guide `docs/CONNECTORS.md` and the template) delivered, no deploy; the category log interface and the per-method error-field restriction are built in D6a (2026-11-17, C§25.3 and C§25.4)** | `docs/CONNECTORS.md`, `connectors/_template` | 5 / ~0.8k | the template passes the kit | none (no deploy) | low |
+| P6 | **first visible value**: selectors, `accounts_list`, fan-out, v2 ids and cursors (first callers of the cursor methods, which ship in D6a), cross-account checks, container resolution, labels; ships the grant-view methods (no callers); old ids `stale_id`; registry and services deleted; e2e seam replaced. **Status (2026-11-17): P6 is split in three. D6a (invisible) is built and committed (`24c834c`, C§25). D6b, the visible deploy, is built, uncommitted at the time of writing, with its proofs (C§26, decision 55); it ships the tool layer, `accounts_list`, fan-out, v2 ids, `p2` cursors, multi-scope quotas, the grant-view methods and the small fixes. The deletions of this row (the registry and services, the facades, the frozen copies and comparisons, `dav/discovery.ts`, the e2e seam rewrite) are split off as D6c (decision 56), which changes nothing a caller sees.** | `gateway/{tools,resolve,fanout,ids,cursors}.ts`, `categories/*/tools.ts`, `mcp/*`, `test/e2e/*` | 30 / ~7k | SEC-80–82, 87–89, 96, 97, 107; L1–L3 | D4c-contacts (reads v2 ids) | medium |
 | P7 | grant scope (first callers of the grant-view methods): D7a accept-and-enforce v2 (v1 still honoured), D7b issue v2, then the owner's reconnect, D7c refuse v1; tag-bound challenge; grants view with versions; widening report | `auth/authorize.ts`, `auth/pages.ts`, `auth/owner.ts`, `mcp/handler.ts`, `gateway/accounts.ts` | 11 / ~1.3k | SEC-81 (completed), 92 (including the v1 cut-off), 103, 104, 106; L4 after D7b's reconnect; L11 after D7c; D7c deployed only once the owner page lists no v1 grant | D6, then D7a, then D7b | **high: auth boundary** |
 | P8 | several accounts per provider; per-account links with scope union; generic hosts; declared config | `auth/link-account.ts`, `auth/owner.ts`, `gateway/oauth/*`, `config/load.ts`, `connectors/imap` settings | 15 / ~2.5k | a second Gmail account linked in e2e; SEC-77 (configured hosts), 84 (link scopes), 93 (link AAD), 94 (secret names), 101, 112; L7 | D7c | medium |
 | P9 | `google-calendar`, `graph-calendar`, calendar inspectors and snapshot recording; work-mail writes with mail inspectors | `connectors/*`, `gateway/{send,inspect}.ts`, `categories/*/inspectors.ts` | 25 / ~6k | SEC-86 (Google and Graph), 95, 110; L5–L6 | D8 | medium |
@@ -2616,7 +2636,9 @@ the table after it, and what it left is filed under "Left by D4c-mail-3". D4c-ma
 of these lists; what it left is filed under "Left by D4c-mail-4", and C§22.11 gives the table after it. *(2026-11-14: D4c-0a to D4c-mail-2 were
 deployed by the owner that day, and the day-later log check owed from D4c-0 was done and clean.)* D4c-calendar closed
 the items "Closed in D4c-calendar" lists, from the D4c-calendar list below and the lists D4c-mail-3 and D4c-0a left for
-it; C§23.14 gives the table after it, and what it left is filed under "Left by D4c-calendar".
+it; C§23.14 gives the table after it, and what it left is filed under "Left by D4c-calendar". D4c-contacts closed the
+items "Closed in D4c-contacts" lists; C§24.6 gives the state after it, and what it left is filed under "Left by
+D4c-contacts".
 
 - *Closed in D4c-mail-1 (built; C§19).*
   - **The interim login fallback is removed.** `icloudSessionAccount` returns the descriptor read from the icloud mail
@@ -2766,19 +2788,20 @@ it; C§23.14 gives the table after it, and what it left is filed under "Left by 
     direct call; zod used inside a method, which is not held to the module-scope allowlists; the state a callback
     creates for itself on each call; and the accepted over-reach of refusing the name `registry` for any identifier.
     Before third-party connectors, with the lock-down question.
-  - **The id decoder's callees** (`src/protocols/imap/local-id.ts`, `src/core/ids.ts`) use the live built-ins rather
-    than the captured ones. Before v2 ids are emitted (P6).
+  - ~~**The id decoder's callees** (`src/protocols/imap/local-id.ts`, `src/core/ids.ts`) use the live built-ins rather
+    than the captured ones. Before v2 ids are emitted (P6).~~ *Closed in D6a (C§25.2).*
   - **Folder ids must resolve by their local id before v2 ids are emitted (P6).** Today an `f2.icloud.…` id is translated
     to its mailbox name and resolved through the name path, so an id whose decoded name is a role word (`Drafts`)
     resolves to the role folder. The new tool surface must resolve the container local id against the listing (SEC-97).
-  - **The per-method `field` restriction** of connector errors is not enforced (any field of the closed list with
-    `not_found` or `stale_id`): the authoring-kit phase.
-  - **The category log interface** cannot express three send-path log lines (a level, an `upstream` field, a `code`
+    *(2026-11-17: closed in D6b: an `f2.` id is resolved by exact match against the listing and never read as a role, C§26.3.)*
+  - ~~**The per-method `field` restriction** of connector errors is not enforced (any field of the closed list with
+    `not_found` or `stale_id`): the authoring-kit phase.~~ *Closed in D6a (C§25.4).*
+  - ~~**The category log interface** cannot express three send-path log lines (a level, an `upstream` field, a `code`
     field), so the compose operations take the service's logger and correlation id (`MailOpsTrace`): an open contract
-    note for the authoring-kit phase.
+    note for the authoring-kit phase.~~ *Closed in D6a (C§25.3).*
   - **The read retry after invalid connector output.** In a read call, `withImapSession`'s single read retry also fires
     when a connector's output is invalid; the retry meets the same answer. Decide in P6 whether that error should skip
-    the retry.
+    the retry. *(2026-11-17: decided in D6b: a read is not retried on `connector_output_invalid`, D-FIX-NORETRY, C§26.7.)*
   - **The legacy folder cache through the cache handle.** The handle factory's legacy-key table (`LEGACY_CACHE_KEYS`
     in `src/gateway/handles.ts`) lets the `icloud-mail` connector write `mail:folders` of the `icloud` account through
     the cache handle, and such an entry would outlive a rollback for the lifetime given to it (up to 86,400 seconds
@@ -2985,7 +3008,9 @@ it; C§23.14 gives the table after it, and what it left is filed under "Left by 
     frozen discovery but wired to nothing; the snapshot recording, binding, backup mark, If-Match comparison and write
     redirect re-check of the handles; `DavClient.send`; `createCallState`; the generalized checked connector; and the
     scripted DAV kit world. Its own: the `vcard-contact` inspector, the CardDAV binding applied to its routes, R2, R4 and R5
-    for CardDAV, the provenance writer and the cursor methods.
+    for CardDAV, the provenance writer and the cursor methods. *(2026-11-17: built in D4c-contacts, except the provenance
+    writer and the cursor methods, which were left for the tool-surface step and D6; see "Closed in D4c-contacts" and
+    "Left by D4c-contacts" below.)*
   - **The generic `caldav` connector** is built and conformance-tested but bound to nothing (P8).
   - **The inspector's stated limits** (C§23.6): a hidden `ACTION:EMAIL` in a foreign stored event; a hidden END that
     leaves a splitting reader an event without organizer, or without organizer and attendees, so a scheduling server could
@@ -3003,11 +3028,15 @@ it; C§23.14 gives the table after it, and what it left is filed under "Left by 
   - **The mailto address-case limit from the mail step** (C§22.10): the owner chose later, with other mail work.
   - **For the authoring kit (P5):** a category log interface that can express the calendar's levels and reasons (then
     `CalendarOpsTrace` goes); the per-method `field` restriction of connector errors; the DAV preset pattern in the guide
-    and the template.
+    and the template. *Status (2026-11-17): the guide and the template (P5a) are delivered without a deploy, the DAV preset
+    pattern is in `docs/CONNECTORS.md` section 12; the log interface and the `field` restriction are built in D6a
+    (decision 52, C§25.3 and C§25.4; `*OpsTrace` deleted), which is not yet deployed.*
   - **For the tool surface (P6):** the calendar id grammar of C§1 cannot hold today's calendar ids (payloads of up to 1,400
     characters); widen it or decide before v2 calendar ids are emitted. Delete the facade, the four frozen copies and the
     comparison together; the tool descriptions' etag hints; multi-scope quotas with `consumeQuotas`; fan-out across
-    calendar accounts.
+    calendar accounts. *(2026-11-17: D6b built the grammar (1,400), the etag hints, multi-scope quotas and fan-out; the
+    deletions are D6c (decision 56); a shared expansion budget across calendar accounts and a single non-account cap scope are
+    open, see "Left by D6b" below.)*
   - **Before P9:** the caps of C§7.1 are not enforced and differ from what the code keeps (colour digits, alarm count, rule
     length; C§23.12); settle them with the normalized form.
   - **Capability checks** for an edit of one occurrence (`cal.scope.instance`) and a response (`cal.respond`) do not run;
@@ -3018,6 +3047,7 @@ it; C§23.14 gives the table after it, and what it left is filed under "Left by 
     probe, in the core and not in the category.
   - **A cached home of another path shape is never re-discovered for 24 hours** (C§23.7): it is not dropped, and every
     call that reads it fails until the entry expires. Owed; a reason to roll back if every calendar call fails this way.
+    *(2026-11-17: fixed in D6b, D-FIX-HOME: a cached home the checker refuses is dropped and discovered once.)*
   - **The refused request shapes** (C§23.7): a client id outside the declared shapes or with a name a guard refuses, a
     calendar the server lists under a refused name (which fails the whole event listing), a write redirected to another
     path, owner or service, and a C1 control character in the server's entity tag. An event whose file name the guards
@@ -3062,6 +3092,51 @@ it; C§23.14 gives the table after it, and what it left is filed under "Left by 
     `RESERVED_CONNECTOR_IDS` and `FORBIDDEN_HEADERS`. A connector cannot import the checker (it is not on the connector
     import list), so none is reachable by connector code; freezing them, or exporting predicates instead, is owed before
     third-party manifests.
+- *Closed in D4c-contacts (built; C§24).*
+  - **The CardDAV halves of the D4c-calendar list** (snapshot recording and binding, the `If-Match` comparison, write
+    redirects, the inspector registry, findings R2, R4 and R5, the call-order question): the contacts path uses the same
+    handles and guards as calendar, the `vcard-contact` inspector is registered (SEC-46, SEC-113, C§24.3), and a test ties
+    its name to the registry.
+  - **The enforcing handle for CardDAV** and `limits.requestsPerCall` 1,000 on both CardDAV declarations (left by
+    D4c-mail-3); the log gate was clean (23 contacts calls from 2026-11-11 to 2026-11-17, no would-refuse line).
+  - **"Contacts accept a read that has no ETag"** (left by D4c-0a): decided. A write whose read has no entity tag is
+    refused with `upstream_unavailable{etag_missing}` after the quota and before the backup, as the calendar does, and with
+    it the item "refuse a client value that is not one well-formed tag" closes, because the client's value is no longer
+    sent as the precondition (C§24.2).
+  - **"Contacts take their quota before the comparison"** (left by D4c-0a): decided to keep the order for now (build
+    decision 3 in Appendix A); the item stays open below.
+- *Left by D4c-contacts, for the steps named* (C§24.8; GATEWAY-SECURITY.md, "Not closed by D4c-contacts").
+  - **Owed:** retire `src/protocols/dav/discovery.ts` (move its `DavHome` type into `connector-io.ts`; tests and types still
+    use it); the provenance marker rename (a create still writes `X-ICLOUD-MCP-BRIDGE:1`; `X-PYRAMID-CREATED:1` moves to
+    the tool-surface step); the cursor methods `cursorPut` and `cursorTake` (deferred to D6; §13.4 requires a new DO method
+    one deploy before its first caller, so D6 must either follow a deploy that ships them or ship them one deploy before
+    its callers) *(2026-11-17: built in D6a, first callers in D6b, decision 53)*; the quota order (charge after the etag comparison, with the other quota work); re-discovery of a refused
+    cached home (shared with calendar); the shared test fake returns card data only for lower-case `.vcf` paths, so no
+    test reads an upper-case `.VCF` card through multiget (the product handles one); the identity lines FN, N, NICKNAME and
+    ORG are not covered by the inspector.
+  - **Recorded, not owed:** the inspector's stated limit and its absence of hidden-line rules (C§24.3); the refused request
+    shapes (a card listed under a refused name appears in search but cannot be read, updated or deleted; a first sync over
+    1,000 requests fails once); the preserved oddities (a birthday without a year shown as 1604, an imported card's
+    unlabelled email and phone, the index-update failure swallowed with a log line, best-effort group names); the generic
+    `carddav` connector is bound to nothing (P8).
+  - **For the tool surface (P6):** the facade, the three frozen copies and the comparison are deleted together; the tool
+    descriptions' etag hints; the 512-versus-256 etag length mismatch. *(2026-11-17: D6b made the argument 512 and wrote the
+    hints; the deletions are D6c. Also closed in D6b: the contacts marker rename (a create writes `X-PYRAMID-CREATED:1`),
+    the contacts quota order (after the etag comparison) and the re-discovery of a refused cached home; `dav/discovery.ts`
+    is retired in D6c.)*
+- *Left by D6b, for the steps named* (C§26.9; GATEWAY-SECURITY.md, "Not closed by D6b").
+  - **Owed in D6c:** the deletions of decision 56; the e2e suite on the new seam; `src/protocols/dav/discovery.ts`.
+  - **Owed before declared multi-account configurations (P8):** a cap at a single scope that is not the account (for
+    example one global cap shared by several accounts) is still enforced per account; mail entries parameterised by
+    account (a second iCloud mail account is not supported); the per-source deadline and abort reaching the sources served
+    through the legacy seam; a shared expansion budget across several calendar accounts; `account_info` and
+    `accounts_list` reporting `relink_required` and `insufficient_scope`, and `account_info` filtering configuration
+    problems by grant (with D7a).
+  - **Recorded, not owed:** the merge across truncated sources is best effort, a resumed page can be short, and all-day
+    events merge by UTC midnight; `grantViewGet` refreshes the row's time (the retention numbers of the grant-view
+    methods stay a guess until the P7 design); the `stale_id` message text says "mailbox" for calendar and contact ids;
+    the C§6.3 renames beyond D§9 wait for work-mail sends (P9); the server instructions no longer say that a `mail_send`
+    draft is expected behaviour.
 - *D4c-calendar.* Snapshot recording on a snapshot route's response, the `ctx.backup` mark (including its inheritance on
   a re-read), the participants inspector (`ics-participants`, SEC-86), and comparing the `If-Match` value with the
   recorded snapshot's etag; the live-shape findings R2, R4 and R5. *(2026-11-16: every item of this list is closed by
@@ -3082,18 +3157,21 @@ it; C§23.14 gives the table after it, and what it left is filed under "Left by 
   - The call-order change the recording pins: an optional pure connector method `containerOf(id)` and
     `listCalendars({fresh: true, only})`, which issues exactly today's Depth-0 probe before the GET.
 - *D4c-contacts.* The `vcard-contact` inspector; the cursor methods; the live-shape findings for CardDAV; the snapshot
-  binding above for CardDAV.
+  binding above for CardDAV. *(2026-11-17: all but the cursor methods are closed by D4c-contacts, see "Closed in
+  D4c-contacts" above; the cursor methods moved to D6, and are built in D6a.)*
 - *Left by D4c-0a (the etag fix), for the later deploys named.*
   - **The handles' snapshot comparison (D4c-calendar and D4c-contacts).** The comparison of the request's `if-match`
     with the recorded snapshot's etag must use `sameEtagVersion` from `src/core/etag.ts`, not a string comparison, and
     must refuse `if-match: *` (as the DAV client now does before any request). See SEC-108. *(2026-11-16: built for the
-    calendar in D4c-calendar, C§23.5; open for contacts.)*
+    calendar in D4c-calendar, C§23.5, and for contacts in D4c-contacts, C§24.2.)*
   - **Contacts accept a read that has no ETag; the calendar refuses it.** `contacts_upsert` and `contacts_delete` go on
     with the client's etag when the GET answered without one (and send it in strong form), while the calendar gives
-    `upstream_unavailable{etag_missing}`. Decide whether contacts should refuse as well (D4c-contacts).
+    `upstream_unavailable{etag_missing}`. Decide whether contacts should refuse as well (D4c-contacts). *(2026-11-17:
+    decided in D4c-contacts: contacts refuse too, after the quota and before the backup, C§24.2.)*
   - **Etag length.** The contact index stores etags up to 512 characters (`ETAG_MAX` in `src/contacts/card-index.ts`)
     while the tool input accepts 256 (`Etag` in `src/mcp/schemas.ts`). Make the two agree when the tool surface is next
-    touched.
+    touched. *(2026-11-17: `src/contacts/card-index.ts` is deleted; the constant is in `src/categories/contacts/index.ts`,
+    and the mismatch is kept, C§24.4.)*
   - **Tool descriptions.** `calendar_delete_event` and `contacts_delete` say only "Requires the etag", while
     `calendar_update_event` says it must come from the latest read; `calendar_respond` has no etag hint. The
     descriptions are accurate after the fix, and changing them changes `tools/list`, which clients cache, so they wait
@@ -3103,12 +3181,14 @@ it; C§23.14 gives the table after it, and what it left is filed under "Left by 
     and backup by then. It is reachable only when the read answers with a literal `*` tag and the caller sends `*`
     (calendar and contacts), or on contacts when the read has no ETag and the caller sends `*`. Neither is expected on
     the live server, and the outcome is safe: an internal error, with nothing sent. Owed: refuse a trimmed `*`, from the
-    caller or from the read, in the two `readForWrite` checks, before any quota is spent.
+    caller or from the read, in the two `readForWrite` checks, before any quota is spent. *(2026-11-17: for contacts the
+    no-ETag case is now refused earlier, `etag_missing`; the quota still comes first, so the rest stays open.)*
   - **Contacts with no ETag on the read: refuse a client value that is not one well-formed tag.** When the read has no
     ETag, `contacts_upsert` and `contacts_delete` send the client's value as the precondition, and `strongEtag` returns a
     value that is not a well-formed entity tag unchanged. A list (a tag, a comma and another item) therefore goes out
     verbatim, as it did before the fix. Not reachable on the live server, whose reads carry an ETag. Owed: when the read
-    has no ETag, refuse a client value that `parseEntityTag` does not accept as one tag, before the write.
+    has no ETag, refuse a client value that `parseEntityTag` does not accept as one tag, before the write. *(2026-11-17:
+    closed in D4c-contacts: a write whose read has no ETag is refused, `etag_missing`, C§24.2.)*
   - **One behaviour change: a weak tag with no strong counterpart.** On a server that shows only `W/"x"` for an item, a
     client holding the strong form `"x"` used to be refused before any write, because the read's weak tag was compared as
     a plain string. It now passes the bridge's comparison (both are the version `"x"`), and iCloud refuses the strong
@@ -3117,7 +3197,8 @@ it; C§23.14 gives the table after it, and what it left is filed under "Left by 
     `contacts_delete`, `contact-writes` is charged before `readForWrite`, an order this fix did not change, so a change the
     bridge then refuses with `conflict` still costs one. In the calendar, `readForWrite` comes before any quota, backup or
     write, so a `conflict` there costs nothing. Owed: move the contacts quota after the comparison, if the order is not
-    deliberate.
+    deliberate. *(2026-11-17: D4c-contacts kept the order, build decision 3 in Appendix A; still owed, with the other
+    quota work.)*
 - *Before third-party manifests.* **The per-auth-kind header allowlist was built in D4c-mail-1** (`header_auth_disallowed`),
   so the forbidden-header list, a denylist that did not name headers such as `x-original-url`, `x-rewrite-url`,
   `x-forwarded-port`, `true-client-ip`, `cf-access-client-secret`, `x-api-key`, `x-anchormailbox`, `schedule-reply`,
@@ -3287,7 +3368,7 @@ Answered during the build of P4c, 2026-11-12:
     steps.*
 42. Fan-out cursors are reusable until they expire: taking a cursor does not consume it, so a retried call works. A
     cursor lives at most one hour and is bound to the authorization (grant), the tool and the query; a mismatch is
-    refused. (The cursor methods ship in D4c-contacts with no callers.)
+    refused. (The cursor methods ship in D4c-contacts with no callers.) *(2026-11-17: they ship in D6a instead, decision 53.)*
 
 Answered after D4c-0a, 2026-11-13 (the owner's request: "Pyramid should provide the ability to archive mail; there should be a toggle for default behavior between trash/archive, archive by default."):
 
@@ -3381,10 +3462,67 @@ owner; C§23.11 records them). They are not owner decisions and do not amend any
 - **The old fallback constant `SHARING_PROPS_TRUSTED` and `src/calendar/caldav.ts` are removed.** With them goes the
   documented switch for shared-calendar detection; the earlier logic is preserved in `test/oracle/calendar-caldav-head.ts`.
 
+Taken by the build of D4c-contacts on 2026-11-17, under earlier decisions, **with no new owner answer** (to be told to the
+owner; C§24.6 records them). They are not owner decisions and do not amend any:
+
+- **The provenance marker written on created cards does not change in this step.** A created card still carries
+  `X-ICLOUD-MCP-BRIDGE:1` (decision 28; §10.3 had planned the writer for this step). Writing `X-PYRAMID-CREATED:1` moves
+  to the tool-surface step; both markers stay recognized forever.
+- **The storage methods `cursorPut` and `cursorTake` are deferred to D6** (decision 42 keeps its semantics): nothing in
+  storage changes in this step. §13.4 requires a new Durable Object method to ship one deploy before its first caller,
+  which D6 must account for. *(Settled 2026-11-17: they ship in D6a, decision 53.)*
+- **The quota is still charged before the etag comparison**, so a `conflict` costs one contact write; to be revisited
+  with the other quota work.
+- **The request checker enforces for contacts from this step** (decision 41). The live logs from 2026-11-11 to
+  2026-11-17 show 23 contacts calls, all ok, and no would-refuse line from observe mode.
+- **The `vcard-contact` inspector is deliberately minimal**: provenance lines byte-equal, and on a card not made by the
+  gateway every email, phone, URL, address, IMPP and UID line kept; FN, N, NICKNAME and ORG are not inspected (the
+  category's add-only code and its tests protect them), and there are no hidden-line rules, because a contact write sends
+  nothing to anyone (C§24.3).
+- **Inspector refusals reuse the existing closed reasons** (`unparseable`, `forbidden_field`, `body_mismatch`); the client
+  sees `internal{inspector_refused}`.
+
+Decided on 2026-11-17 for the tool-surface phase (P6), 52 and 53 by the owner and 54 a build decision; C§25 records what D6a built:
+
+52. The tool-surface phase ships as **two deploys**: D6a, invisible (nothing a caller sees changes), and D6b, the visible
+    cut-over. The owner chose to build P6 on top of the not-yet-deployed contacts step (D4c-contacts, commit `807b30d`), and
+    to fold the two P5 clean-ups, the category log interface and the per-method error-field restriction, into the first P6
+    deploy (D6a), instead of a deploy of their own.
+53. **Only the cursor storage methods ship in D6a** (`cursorPut`, `cursorTake`, no callers; first callers in D6b, one
+    deploy later, as §13.4 requires). The grant-view methods `grantViewGet` and `grantViewPut` are **not** in D6a: they
+    ship with D6b, still one deploy before their first caller in D7a, because their shape depends on design that is not
+    yet settled. This replaces the earlier assignment of the cursor methods to D4c-contacts and then to D6 as a whole.
+54. The id decoders move onto the captured built-ins in D6a (owed since D4c-mail-1, before second-format ids are emitted).
+    This is a build decision under decision 48, not an owner choice, and changes no behaviour.
+
+Taken on 2026-11-17 by the build of D6b (C§26 records what it built), **with no new owner answer** (to be told to the owner); they
+settle build questions under decisions 11, 13, 15, 25 and 52, and decisions 60 to 62 take the defaults the plan recommended:
+
+55. **D6b was built in three internal stages inside one deploy step**, each proven before the next: the invisible move of the tools
+    onto the tool layer (`tools/list` byte-identical, the four old-versus-new comparisons unchanged), the visible change, and the
+    proofs of it (the comparisons on two sides with zero unclassified differences, the 35 recorded calls, the contract tests).
+56. **The clean-up that the design put into D6b moves to a later step, D6c**, which changes nothing a caller sees and can ship with any
+    later deploy: deleting the facade shims (`src/{mail,calendar,contacts}/service.ts`, `src/linked/{graph,gmail}.ts`), the service
+    registry and the `legacyService` seam, the fake services of the unit tests, the frozen copies of the old code and the four
+    comparisons, and `src/protocols/dav/discovery.ts`. Reason: the visible step is committed with its proofs still reproducible in
+    the tree.
+57. **The grant-view methods `grantViewGet` and `grantViewPut` ship in D6b without callers** (decision 53 stands: first caller D7a).
+58. **The id grammar of C§1 is amended**: payloads up to 1,400 characters, and the second-format forms that the mail, calendar and
+    contacts steps introduced as input-only are the canonical forms the tools emit (C§26.1). Inside the gateway the first-format ids
+    and per-account cursors are kept, which is what makes a one-step rollback safe.
+59. **The C§6.3 result renames beyond design §9 are not in D6b** (`containerIds`, `sentCopy` and `confirmed` in place of
+    `sentCopySaved`, a `calendarId` in the create result); D6b ships §9 plus `received` and the §9.9 nulls only. They wait for
+    work-mail sends (P9), so the one break stays minimal.
+60. **A read tool given the old `account` argument is refused with a hint** pointing to `accounts`, not silently accepted.
+61. **`account_info` keeps `outboundAllowlist` and `writableSharedCalendars` at the top level** (global policy) and moves the mail
+    address under its account.
+62. **Outcome sentences use the synthesized account label**, "iCloud" ("Sent from iCloud."); a custom label comes with the declared
+    configuration (P8).
+
 Where each is carried out: 1 (§6, §6.10); 2 (§9.1, §9.6, §9.8); 3 (§9.2, §9.4, §8, §11); 4 (§5, §16.2); 5 (§6.2–§6.9);
 6 (§6.6); 7 (§6.7, §9.9, C§6–C§9); 8 (§7); 9 (§8); 10 (§11); 11 (§9.1); 12 (§11.1, §11.6, §13.5, §13.8); 13 (§13.7);
 14 (§8.5, §12.4); 15 (§9.8); 16 (§7.2, §10, §12.4); 17 (§15, C§14); 18 (GATEWAY-SECURITY.md §6); 19 (§16); 20 (§17.1,
-§18); 21 (§11.2, §11.3); 22 (§8.2); 23 (§7.1); 24 (§8.6, §13.5); 25 (§9.4); 26–38 (§19); 39–40 (§1.3, §13.7, §18); 41 (§1.3, §6.11, §13.7, §18; amended by 47); 42 (§13.1, §13.7); 43–46 (§1.3, §13.7, §18); 47 (§1.3, §13.7, §18, C§19; amended by 50); 48 (§6.9, §13.7, §18, C§19); 49 (§13.7, §18, C§22; GATEWAY-SECURITY.md SEC-114 and SEC-115); 50 (§1.3, §13.7, §18, C§22; DEPLOY.md section 22); 51 (§13.7, C§22.7).
+§18); 21 (§11.2, §11.3); 22 (§8.2); 23 (§7.1); 24 (§8.6, §13.5); 25 (§9.4); 26–38 (§19); 39–40 (§1.3, §13.7, §18); 41 (§1.3, §6.11, §13.7, §18; amended by 47); 42 (§13.1, §13.7); 43–46 (§1.3, §13.7, §18); 47 (§1.3, §13.7, §18, C§19; amended by 50); 48 (§6.9, §13.7, §18, C§19); 49 (§13.7, §18, C§22; GATEWAY-SECURITY.md SEC-114 and SEC-115); 50 (§1.3, §13.7, §18, C§22; DEPLOY.md section 22); 51 (§13.7, C§22.7); 52–54 (§13.7, §18, C§25; DEPLOY.md section 25); 55–62 (§9, §13.7, §18, C§1, C§26; DEPLOY.md section 26).
 
 ## Appendix B. Unverified claims
 

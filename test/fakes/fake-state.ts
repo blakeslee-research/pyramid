@@ -53,6 +53,10 @@ const MAX_HEALTH_ACCOUNTS = 32;
 const MAX_CIRCUIT_ROWS = 256;   // one kept for icloud's health row
 const MAX_LINK_ROWS = 64;
 const MAX_INDEX_ACCOUNTS = 64;   // distinct accounts (other than icloud) holding card_index2 rows; rows per account are unbounded
+// Schema v4 `cursors` (mirror of BridgeState): fixed lifetime, state limit and row bound.
+const CURSOR_TTL_MS = 3600_000;
+const MAX_CURSOR_STATE = 65_536;
+const MAX_CURSOR_ROWS = 5_000;
 
 const LOCKOUT = {
   passkey: { max: 5, windowMs: 15 * 60_000, lockMs: 15 * 60_000 },
@@ -235,6 +239,8 @@ export class FakeState implements BridgeStateApi {
   readonly links = new Map<string, LinkRecord>();
   /** Schema v4 `card_index2`: per account (never icloud, whose index is `cardIndex` above), one collection at a time. */
   readonly cardIndex2 = new Map<string, { collection: string; entries: Map<string, CardIndexEntry> }>();
+  /** Schema v4 `cursors` rows by handle, oldest first (insertion order; the real object evicts by expiry, then insertion order). */
+  readonly cursors = new Map<string, { grant: string; tool: string; qhash: string; state: string; expiresAt: number }>();
   private nextBackupId = 1;
   private challengeSeq = 0;
 
@@ -1084,5 +1090,87 @@ export class FakeState implements BridgeStateApi {
     }
     for (const h of dels) entries.delete(h);
     for (const u of ups) entries.set(u.href, u);
+  }
+
+  // ----- schema v4 `cursors` (mirror BridgeState exactly) -----
+
+  async cursorPut(grant: string, tool: string, qhash: string, state: string): Promise<string> {
+    this.enter('cursorPut', [grant, tool, qhash, state]);
+    const g = S512(grant, 'grant');
+    const tl = S512(tool, 'tool');
+    const q = S512(qhash, 'qhash');
+    const s = str(state, 'state', MAX_CURSOR_STATE);
+    const b = new Uint8Array(16);
+    crypto.getRandomValues(b);
+    const handle = b64urlEncode(b);
+    this.cursors.set(handle, { grant: g, tool: tl, qhash: q, state: s, expiresAt: expiry(this.now(), CURSOR_TTL_MS, 'expiry') });
+    // Storage bound: the oldest rows beyond MAX_CURSOR_ROWS go, never the row just written. Expired rows are only removed by
+    // eviction here (the real object also sweeps them in its alarm; cursorTake ignores them either way).
+    const excess = [...this.cursors.entries()].filter(([h]) => h !== handle)
+      .sort((x, y) => x[1].expiresAt - y[1].expiresAt).slice(0, Math.max(0, this.cursors.size - MAX_CURSOR_ROWS));
+    for (const [h] of excess) this.cursors.delete(h);
+    return handle;
+  }
+
+  async cursorTake(handle: string, grant: string, tool: string, qhash: string): Promise<string | null> {
+    this.enter('cursorTake', [handle, grant, tool, qhash]);
+    const h = S512(handle, 'handle');
+    const g = S512(grant, 'grant');
+    const tl = S512(tool, 'tool');
+    const q = S512(qhash, 'qhash');
+    const r = this.cursors.get(h);
+    return r !== undefined && r.grant === g && r.tool === tl && r.qhash === q && r.expiresAt > this.now() ? r.state : null;
+  }
+
+  // ----- schema v4 `grant_views` (D6b; mirror BridgeState exactly; no caller until D7a) -----
+
+  /** `${grant}\u0000${configHash}` → row; `seq` stands in for the real table's rowid (insertion order of a NEW row). */
+  readonly grantViews = new Map<string, { grant: string; configHash: string; view: string; at: number; seq: number }>();
+  private grantViewSeq = 0;
+
+  /** The oldest rows of `rows` (by `at`, then `seq`), `n` of them. */
+  private static oldestGrantViews<R extends { at: number; seq: number }>(rows: R[], n: number): R[] {
+    return rows.sort((x, y) => (x.at - y.at) || (x.seq - y.seq)).slice(0, Math.max(0, n));
+  }
+
+  async grantViewPut(grant: string, configHash: string, view: string): Promise<void> {
+    this.enter('grantViewPut', [grant, configHash, view]);
+    const g = keyArg<string>(grant, (x) => typeof x === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(x), 'grant');
+    const h = keyArg<string>(configHash, (x) => typeof x === 'string' && /^[0-9a-f]{64}$/.test(x), 'configHash');
+    const v = str(view, 'view', 16_384);
+    try {
+      JSON.parse(v);
+    } catch {
+      throw invalidArg('view');
+    }
+    const k = `${g}\u0000${h}`;
+    const t = this.now();
+    const old = this.grantViews.get(k);
+    this.grantViews.set(k, { grant: g, configHash: h, view: v, at: t, seq: old === undefined ? ++this.grantViewSeq : old.seq });
+    const others = (r: { grant: string; configHash: string }): boolean => !(r.grant === g && r.configHash === h);
+    const mine = [...this.grantViews.values()].filter((r) => r.grant === g);
+    for (const r of FakeState.oldestGrantViews(mine.filter(others), mine.length - 8)) this.grantViews.delete(`${r.grant}\u0000${r.configHash}`);
+    const all = [...this.grantViews.values()];
+    for (const r of FakeState.oldestGrantViews(all.filter(others), all.length - 1_024)) this.grantViews.delete(`${r.grant}\u0000${r.configHash}`);
+  }
+
+  async grantViewGet(grant: string, configHash: string | null): Promise<{ configHash: string; view: string; at: number } | null> {
+    this.enter('grantViewGet', [grant, configHash]);
+    const g = keyArg<string>(grant, (x) => typeof x === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(x), 'grant');
+    const h = configHash === null ? null : keyArg<string>(configHash, (x) => typeof x === 'string' && /^[0-9a-f]{64}$/.test(x), 'configHash');
+    const r = h === null
+      ? [...this.grantViews.values()].filter((x) => x.grant === g).sort((x, y) => (y.at - x.at) || (y.seq - x.seq))[0]
+      : this.grantViews.get(`${g}\u0000${h}`);
+    if (r === undefined) return null;
+    r.at = this.now();
+    return { configHash: r.configHash, view: r.view, at: r.at };
+  }
+
+  /** The real object's alarm sweep of grant views (rows unused for 400 days, at most 1,000 per run): a test helper. */
+  sweepGrantViews(): number {
+    const cutoff = this.now() - 400 * 86_400_000;
+    const stale = [...this.grantViews.values()].filter((r) => r.at <= cutoff).slice(0, 1_000);
+    for (const r of stale) this.grantViews.delete(`${r.grant}\u0000${r.configHash}`);
+    return stale.length;
   }
 }

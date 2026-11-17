@@ -230,22 +230,32 @@ describe('mail category: its importers outside the category, and what of it the 
       'src/categories/calendar/dto': ['src/connectors/caldav/index.ts (type)', 'src/gateway/calendar-call.ts', 'src/gateway/registry.ts (type)'],
       'src/categories/calendar/inspect': ['src/gateway/inspect.ts'],
       'src/categories/calendar/module': ['src/gateway/registry.ts'],
-      'src/categories/calendar/ops/get': ['src/calendar/service.ts'], 'src/categories/calendar/ops/list': ['src/calendar/service.ts'],
-      'src/categories/calendar/ops/write': ['src/calendar/service.ts'],
+      // D6b stage 1: the facade body moved into the category (entry.ts, which now imports the operations from inside it);
+      // the entry is imported by the tool layer and by the facade's re-export shim, the tool specs by the tool layer and
+      // by the old tool module's helper re-export.
+      'src/categories/calendar/entry': ['src/calendar/service.ts', 'src/gateway/tools.ts'],
+      'src/categories/calendar/tools': ['src/gateway/tools.ts', 'src/mcp/server.ts', 'src/mcp/tools/calendar.ts'], // D6b stage 2: + server.ts (the composed instructions)
+      // D4c-contacts: the same for the contacts category (the contacts call entry validates connector errors with the data
+      // model; the registry and the CardDAV connector's code use its types only), the module (the contacts call entry, which
+      // takes its error vocabulary and method table, and the registry), the inspector (INSPECTORS) and the operations (the
+      // contacts facade only). Its card index (index.ts) and hooks are imported from inside the category alone.
+      'src/categories/contacts/dto': ['src/connectors/carddav/index.ts (type)', 'src/gateway/contacts-call.ts', 'src/gateway/registry.ts (type)'],
+      'src/categories/contacts/inspect': ['src/gateway/inspect.ts'],
+      'src/categories/contacts/module': ['src/gateway/contacts-call.ts', 'src/gateway/registry.ts'],
+      // D6b stage 1: as for calendar (the old contacts tool module re-exports nothing of the specs).
+      'src/categories/contacts/entry': ['src/contacts/service.ts', 'src/gateway/tools.ts'],
+      'src/categories/contacts/tools': ['src/gateway/tools.ts', 'src/mcp/server.ts'], // D6b stage 2: + server.ts (the composed instructions)
       // The data model: the call context validates connector errors with it; the registry and the three mail connectors'
       // code (IMAP, Graph, Gmail) use its types only.
-      'src/categories/mail/dto': ['src/connectors/gmail-mail/index.ts (type)', 'src/connectors/graph-mail/index.ts (type)', 'src/connectors/imap/index.ts (type)',
+      'src/categories/mail/dto': ['src/connectors/_template/index.ts (type)', 'src/connectors/gmail-mail/index.ts (type)', 'src/connectors/graph-mail/index.ts (type)', 'src/connectors/imap/index.ts (type)',
         'src/gateway/call-context.ts', 'src/gateway/call-context.ts (type)', 'src/gateway/registry.ts (type)'],
       // The module: only the registry's CATEGORIES table.
       'src/categories/mail/module': ['src/gateway/registry.ts'],
-      // The iCloud operations and presenter: only the mail service (the facade), which also re-exports their constants.
-      'src/categories/mail/ops/compose': ['src/mail/service.ts'], 'src/categories/mail/ops/folders': ['src/mail/service.ts'],
-      'src/categories/mail/ops/read': ['src/mail/service.ts'], 'src/categories/mail/ops/remove': ['src/mail/service.ts'],
-      'src/categories/mail/ops/search': ['src/mail/service.ts'], 'src/categories/mail/ops/update': ['src/mail/service.ts'],
-      'src/categories/mail/present/icloud': ['src/mail/service.ts'],
-      // The linked operations: each only by its own linked facade. Their presenters (present/graph, present/gmail) are
-      // imported only from inside the category (by these operations), so no file outside it imports them.
-      'src/categories/mail/ops/linked-gmail': ['src/linked/gmail.ts'], 'src/categories/mail/ops/linked-graph': ['src/linked/graph.ts'],
+      // D6b stage 1: the iCloud operations and presenter and the linked operations are imported only from inside the
+      // category now (by the mail entry, the three facades' moved bodies). The entry is imported by the tool layer and by
+      // the three facades' re-export shims; the tool specs by the tool layer and by the old tool module's helper re-export.
+      'src/categories/mail/entry': ['src/gateway/tools.ts', 'src/linked/gmail.ts', 'src/linked/graph.ts', 'src/mail/service.ts'],
+      'src/categories/mail/tools': ['src/gateway/tools.ts', 'src/mcp/server.ts', 'src/mcp/tools/mail.ts'], // D6b stage 2: + server.ts (the composed instructions)
       // The IMAP local-id codec: the gateway's id decoder and the IMAP connector.
       [LOCAL_ID]: ['src/connectors/imap/index.ts', 'src/gateway/ids.ts'],
     });
@@ -253,14 +263,17 @@ describe('mail category: its importers outside the category, and what of it the 
     expect(live.size).toBeGreaterThan(50);
     expect([...SRC_FILES.keys()].filter((f) => isTarget(f.replace(/\.ts$/, '')) && live.has(f)).sort()).toEqual([
       // D4c-calendar: the eight live calendar category files (never its conformance cases, pinned in source-scan.test.ts).
-      'src/categories/calendar/dto.ts', 'src/categories/calendar/hooks.ts', 'src/categories/calendar/inspect.ts', 'src/categories/calendar/module.ts',
+      'src/categories/calendar/dto.ts', 'src/categories/calendar/entry.ts', 'src/categories/calendar/hooks.ts', 'src/categories/calendar/inspect.ts', 'src/categories/calendar/module.ts',
       'src/categories/calendar/ops/get.ts', 'src/categories/calendar/ops/list.ts', 'src/categories/calendar/ops/write.ts',
-      'src/categories/calendar/present/icloud.ts',
-      'src/categories/mail/dto.ts', 'src/categories/mail/hooks.ts', 'src/categories/mail/module.ts', 'src/categories/mail/ops/compose.ts',
+      'src/categories/calendar/present/icloud.ts', 'src/categories/calendar/tools.ts', // D6b stage 1: + the entry and the tool specs
+      // D4c-contacts: the eight live contacts category files (never its conformance cases). D6b stage 1: + the entry and the tool specs.
+      'src/categories/contacts/dto.ts', 'src/categories/contacts/entry.ts', 'src/categories/contacts/hooks.ts', 'src/categories/contacts/index.ts', 'src/categories/contacts/inspect.ts',
+      'src/categories/contacts/module.ts', 'src/categories/contacts/ops/get.ts', 'src/categories/contacts/ops/search.ts', 'src/categories/contacts/ops/write.ts', 'src/categories/contacts/tools.ts',
+      'src/categories/mail/dto.ts', 'src/categories/mail/entry.ts', 'src/categories/mail/hooks.ts', 'src/categories/mail/module.ts', 'src/categories/mail/ops/compose.ts',
       'src/categories/mail/ops/folders.ts', 'src/categories/mail/ops/linked-gmail.ts', 'src/categories/mail/ops/linked-graph.ts',
       'src/categories/mail/ops/read.ts', 'src/categories/mail/ops/remove.ts', 'src/categories/mail/ops/search.ts',
       'src/categories/mail/ops/update.ts', 'src/categories/mail/present/gmail.ts', 'src/categories/mail/present/graph.ts',
-      'src/categories/mail/present/icloud.ts', 'src/protocols/imap/local-id.ts',
+      'src/categories/mail/present/icloud.ts', 'src/categories/mail/tools.ts', 'src/protocols/imap/local-id.ts', // D6b stage 1: + the entry and the tool specs
     ]);
     expect(live.has('src/categories/mail/conformance.ts')).toBe(false);
     for (const f of NEW_FILES) expect(SRC_FILES.has(f), f).toBe(true);

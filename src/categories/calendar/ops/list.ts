@@ -7,14 +7,14 @@
 // What changed in the move, and nothing else: `withHome(dav, 'caldav', state, (h) => caldav.listCalendarsAt(h))` is
 // conn.listCalendars() (the connector holds the home), `caldav.queryEvents(home, path, …)` is conn.queryEvents(path, …),
 // `toCalendarInfos` and `toInstance` are the presenter's (the one place untrusted text is built), and the service's
-// `log`/`cid` are env.trace's. The listing reads no clock, charges no quota and records nothing in the call context.
+// `log`/`cid` are the call context's log (ctx.log.line). The listing reads no clock, charges no quota and records nothing in the call context.
 import { BridgeError } from '../../../core/errors';
 import type { Config } from '../../../core/config';
 import type { GateView } from '../../../core/gate';
 import { decodePathId, encodeCursor, encodePathId } from '../../../core/ids';
-import type { Logger } from '../../../core/log';
 import type { CalendarInfo, EventInstance, Page } from '../../../core/services';
 import type { CalendarOperation } from '../../../gateway/calendar-call';
+import type { ToolLogReason } from '../../../gateway/contract';
 import { matchesText, type NormTime } from '../../../protocols/ical/ical-map';
 import { expandInWindow, newExpansionBudget, newZoneBudget, parseIcs, withZones } from '../../../protocols/ical/recurrence';
 import type { EventResourceDto } from '../dto';
@@ -22,13 +22,6 @@ import { presentCalendars, presentInstance } from '../present/icloud';
 
 /** The old service's MAX_INSTANCES: instances kept per listing before the sort and the page. */
 const MAX_INSTANCES = 10_000;
-
-/** The service context's logger and correlation id (ServiceContext.log and .correlationId), for the log lines the
- *  contract's ToolLog cannot express (the listing's `series_skipped:<reason>`, the gate lines' level and decision). */
-export interface CalendarOpsTrace {
-  readonly log: Logger;
-  readonly cid: string;
-}
 
 /** What every calendar operation receives from the facade, besides its checked input. */
 export interface CalendarOpsEnv {
@@ -43,7 +36,6 @@ export interface CalendarOpsEnv {
   /** The facade's finalBody (the guarded test seam __setIcsMutatorForTest): applied to a built or edited body just before
    *  assertParticipants, as today. */
   readonly finalBody: (ics: string) => string;
-  readonly trace: CalendarOpsTrace;
 }
 
 /** calendar_list_events' input as the facade checked it (the old listEvents before its first CalDAV call). */
@@ -100,9 +92,9 @@ export function listCalendarsOp(env: CalendarOpsEnv): CalendarOperation<Calendar
  * invalid_input, which, like any untyped error, only count the resource as skipped.
  */
 export function listEventsOp(env: CalendarOpsEnv, q: CheckedListQuery): CalendarOperation<Page<EventInstance>> {
-  return async (_ctx, conn) => {
+  return async (ctx, conn) => {
     const { cfg } = env;
-    const { log, cid } = env.trace;
+    const { log } = ctx;
     const ownerTz = cfg.timeZone;
     const { start, end, limit, text, wanted, offset, qh } = q;
 
@@ -148,10 +140,11 @@ export function listEventsOp(env: CalendarOpsEnv, q: CheckedListQuery): Calendar
         }
       }
     }
-    if (skipped > 0) log.warn('upstream', { cid, upstream: 'caldav', reason: 'ical_skipped', count: skipped });
-    if (limitHits > 0) log.warn('upstream', { cid, upstream: 'caldav', reason: 'expansion_limit', count: limitHits });
-    for (const [reason, count] of seriesSkips) log.warn('upstream', { cid, upstream: 'caldav', reason: `series_skipped:${reason}`, count });
-    for (const [reason, count] of zoneSkips) log.warn('upstream', { cid, upstream: 'caldav', reason, count });
+    if (skipped > 0) log.line({ level: 'warn', event: 'upstream', upstream: 'caldav', reason: 'ical_skipped', count: skipped });
+    if (limitHits > 0) log.line({ level: 'warn', event: 'upstream', upstream: 'caldav', reason: 'expansion_limit', count: limitHits });
+    // The reasons the expansion reports are the closed lists of ToolLogReason (recurrence.ts onSkip / onZoneSkip).
+    for (const [reason, count] of seriesSkips) log.line({ level: 'warn', event: 'upstream', upstream: 'caldav', reason: `series_skipped:${reason}` as ToolLogReason, count });
+    for (const [reason, count] of zoneSkips) log.line({ level: 'warn', event: 'upstream', upstream: 'caldav', reason: reason as ToolLogReason, count });
     let seriesSkipped = limitHits;
     for (const count of seriesSkips.values()) seriesSkipped += count;
     all.sort((a, b) => a.startMs - b.startMs

@@ -607,7 +607,9 @@ describe('instances, vocabulary, capabilities', () => {
         methods: MAIL_CONNECTOR_METHODS, decl: gmailMail, kind: 'read', baseCapabilities: gmailMail.baseCapabilities,
         log: createLogger((l) => lines.push(l)), correlationId: 'cid', tool: 'mail_search', coreError: () => undefined, writes: createWriteGate(),
       });
-      const got = await failure(checked.conn.listContainers());
+      // D6a: a field only resolveContainer may name (Gmail's errorFields lists it there and nowhere else) is thrown from it.
+      const field = (e.detail as { readonly field?: unknown }).field;
+      const got = await failure(field === undefined ? checked.conn.listContainers() : checked.conn.resolveContainer({ ref: 'x', field: 'folder' }));
       expect(shape(got)).toEqual(shape(e));
       expect(lines).toEqual([]);
     }

@@ -176,9 +176,27 @@ export function expectNoCanary(h: Harness): void {
 }
 
 export const ALL_TOOLS = [
-  'account_info',
+  'account_info', 'accounts_list',
   'mail_list_folders', 'mail_search', 'mail_get', 'mail_get_attachment', 'mail_update', 'mail_draft', 'mail_send',
   'calendar_list_calendars', 'calendar_list_events', 'calendar_get_event', 'calendar_create_event', 'calendar_update_event',
   'calendar_delete_event', 'calendar_respond',
   'contacts_search', 'contacts_get', 'contacts_upsert', 'contacts_delete',
 ] as const;
+
+/**
+ * D6b: the second-format id a client holds for a first-format iCloud id (m1./k1./e1./c1.), written from the grammar of
+ * plan §1 (not the product encoder): `m1.<P>` → `m2.icloud.<b64url(P)>`; `k1./e1./c1.<P>` → `k2./e2./c2.icloud.<P>`.
+ */
+export function v2Of(v1: string): string {
+  const m = /^(m|k|e|c)1\.(.*)$/s.exec(v1);
+  if (m === null) throw new Error(`v2Of: not a first-format iCloud id: ${v1.slice(0, 20)}`);
+  const [, kind, payload] = m as unknown as [string, string, string];
+  if (kind !== 'm') return `${kind}2.icloud.${payload}`;
+  const b = new TextEncoder().encode(payload);
+  let bin = '';
+  for (const x of b) bin += String.fromCharCode(x);
+  return `m2.icloud.${btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}`;
+}
+
+/** Writes name their account (Δ5): today's write arguments with `account: 'icloud'`. */
+export const ICLOUD = { account: 'icloud' } as const;

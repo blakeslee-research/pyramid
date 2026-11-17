@@ -9,6 +9,7 @@
 // connector interface, so a category added to the registry without a suite fails to compile; test/unit/kit/
 // conformance.test.ts checks the same at run time, and that each suite's `category` is its key.
 import { calendarConformance } from '../../src/categories/calendar/conformance';
+import { contactsConformance } from '../../src/categories/contacts/conformance';
 import { mailConformance } from '../../src/categories/mail/conformance';
 import type { ConformanceSuite, ConnectorOfModule } from '../../src/gateway/contract';
 import type { CATEGORIES } from '../../src/gateway/registry';
@@ -20,4 +21,5 @@ export type SuiteCategory = keyof typeof CATEGORIES;
 export const CONFORMANCE_SUITES: { readonly [C in SuiteCategory]: ConformanceSuite<ConnectorOfModule<(typeof CATEGORIES)[C]>> } = Object.freeze({
   mail: mailConformance,
   calendar: calendarConformance,
+  contacts: contactsConformance,
 });

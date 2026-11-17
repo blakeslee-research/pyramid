@@ -82,7 +82,7 @@ function isTrashIn(view: FolderView, name: string): boolean {
 }
 
 /** The update operation's protection check (src/categories/mail/ops/update.ts): true where it refuses. */
-const quietCtx = { log: { event: (): void => undefined } };
+const quietCtx = { log: { event: (): void => undefined, line: (): void => undefined } };
 function opRefuses(c: MailContainerDto): boolean {
   try {
     opRefuseProtectedDestination(quietCtx, c, 'moveTo');

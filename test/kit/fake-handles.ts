@@ -758,12 +758,14 @@ export function fakeDavHandles(m: AnyConnectorManifest | ConnectorManifestDecl, 
 
   const mode = o.mode ?? 'write';
   const server = o.server;
+  // D4c-contacts: a contacts declaration is CardDAV (its own home key); every other basic declaration is CalDAV, as before.
+  const davService: 'caldav' | 'carddav' = decl.category === 'contacts' ? 'carddav' : 'caldav';
   const deadlineMs = o.deadlineMs ?? KIT_DEADLINE_MS;
   const t = createTestDeps({ dav: server.dav, state: server.state, budgetMs: Math.max(deadlineMs, 1) });
   const deadlineAt = Date.now() + deadlineMs;
   const sctx = { ...t.sctx, deadlineAt };
   const client = new DavClient({
-    egress: t.egress, service: 'caldav', circuit: davCircuitPort(t.deps.state, LEGACY_ACCOUNT, () => secretFingerprint(t.env, 'APPLE_APP_PASSWORD')),
+    egress: t.egress, service: davService, circuit: davCircuitPort(t.deps.state, LEGACY_ACCOUNT, () => secretFingerprint(t.env, 'APPLE_APP_PASSWORD')),
     log: t.log, sctx,
   });
   const recorder = o.recorder;
@@ -782,7 +784,7 @@ export function fakeDavHandles(m: AnyConnectorManifest | ConnectorManifestDecl, 
   const budget = { left: 1_000, take(n: number): boolean { if (n > this.left) return false; this.left -= n; return true; }, get remaining(): number { return this.left; } };
   const instance = createConnectorHandles({
     decl, checker: bound.checker, account: { ...KIT_ACCOUNT, address: null }, writable: mode === 'write', callKind: mode, settings: parsedSettings.data,
-    transports: { basic: { service: 'caldav', davFetch } },
+    transports: { basic: { service: davService, davFetch } },
     cache: {
       get: (account: string, key: string) => cacheGetFor(state, account, key),
       put: (account: string, key: string, value: string, ttlSec: number) => cachePutFor(state, account, key, value, ttlSec),
@@ -845,7 +847,7 @@ export function fakeDavHandles(m: AnyConnectorManifest | ConnectorManifestDecl, 
     signal: real.signal,
     budget: real.budget,
   });
-  const world = new DavCallWorld(server, real, callState, t.logs, attempts, consoleLines, answers, named, raised);
+  const world = new DavCallWorld(server, real, callState, t.logs, attempts, consoleLines, answers, named, raised, davService === 'carddav' ? 'dav:carddav' : DAV_HOME_KEY);
   return {
     handles, real, calls, world, server, logs: t.logs, usedAfterEnd, mode, writes: createWriteGate(),
     coreError: recorder === null ? () => undefined : (e: unknown) => recorder.coreError(e),
@@ -872,8 +874,15 @@ export class DavCallWorld implements CalendarConformanceWorld {
     readonly server: ScriptedDavWorld, private readonly real: ConnectorHandles<unknown>, private readonly callState: CallStateWriter,
     private readonly lines: readonly string[], private readonly attempts: readonly string[], private readonly consoleOut: readonly string[],
     private readonly answers: readonly CalendarConnectorAnswer[], private readonly named: readonly CalendarConnectorRequest[],
-    private readonly raised: readonly unknown[],
+    private readonly raised: readonly unknown[], private readonly homeKey: string = DAV_HOME_KEY,
   ) {}
+
+  // ---- contacts (D4c-contacts): the address book's cards over the same server ----
+  /** Creates or replaces a card; answers its new entity tag. */
+  putCard(path: string, vcf: string): string { return this.server.putEvent(path, vcf); }
+  removeCard(path: string): void { this.server.removeEvent(path); }
+  /** A card as the server holds it now (raw path), or null. */
+  storedCard(path: string): { readonly body: string; readonly etag: string } | null { return this.server.storedEvent(path); }
 
   addCalendar(s: CalendarWorldCalendarSeed): void { this.server.addCalendar(s); }
   putEvent(path: string, ics: string): string { return this.server.putEvent(path, ics); }
@@ -886,7 +895,7 @@ export class DavCallWorld implements CalendarConformanceWorld {
   omitPutEtag(on: boolean): void { this.server.omitPutEtag(on); }
   failCache(op: 'get' | 'put' | 'delete', times: number, kind: 'error' | 'missing-method'): void { this.server.failCache(op, times, kind); }
   async seedHomeCache(raw: string): Promise<void> {
-    await this.real.cache.put(DAV_HOME_KEY, raw, 86_400);
+    await this.real.cache.put(this.homeKey, raw, 86_400);
     this.server.markCache();
   }
   decide(d: { readonly allowed: readonly string[]; readonly mode: 'write' | 'respond'; readonly notify: boolean }): void {

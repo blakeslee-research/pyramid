@@ -877,10 +877,12 @@ describe('errors: raised below the connector they pass by identity; raised by th
   });
 
   /** Throws `thrown` from the connector's listCalendars, through the checked connector; answers what the operation got. */
-  async function raisedByTheConnector(thrown: unknown): Promise<{ w: World; got: unknown }> {
+  async function raisedByTheConnector(thrown: unknown, method: 'listCalendars' | 'containerOf' | 'probeCalendar' = 'listCalendars'): Promise<{ w: World; got: unknown }> {
     const w = world();
-    useManifest(stubManifest(() => ({ listCalendars: async () => { throw thrown; } })));
-    const got = await runCalendarCall(w.deps, w.sctx, readSpec(w, 'calendar_list_calendars'), async (_ctx, conn) => failure(conn.listCalendars()));
+    const boom = async (): Promise<never> => { throw thrown; };
+    useManifest(stubManifest(() => ({ listCalendars: boom, containerOf: boom, probeCalendar: boom })));
+    const got = await runCalendarCall(w.deps, w.sctx, readSpec(w, 'calendar_list_calendars'), async (_ctx, conn) => failure(
+      method === 'containerOf' ? conn.containerOf(EVENT) : method === 'probeCalendar' ? conn.probeCalendar(CAL) : conn.listCalendars()));
     return { w, got };
   }
 
@@ -909,21 +911,36 @@ describe('errors: raised below the connector they pass by identity; raised by th
 
   it('a connector error inside the vocabulary passes, rebuilt as a NEW error with exactly its allowed detail keys, and no line (every row, reason and field of the table)', async () => {
     const table = CALENDAR_CONNECTOR_ERRORS as Readonly<Record<string, { keys: readonly string[]; reasons: readonly string[]; fields: readonly string[] }>>;
-    const variants: BridgeError[] = [];
+    // D6a: each field is thrown from the method whose errorFields entry lists it (icloud-calendar: containerOf names eventId,
+    // probeCalendar names calendarId); every other error from listCalendars, which lists none.
+    const methodOfField: Readonly<Record<string, 'containerOf' | 'probeCalendar'>> = { eventId: 'containerOf', calendarId: 'probeCalendar' };
+    const variants: [BridgeError, 'listCalendars' | 'containerOf' | 'probeCalendar'][] = [];
     for (const [code, row] of Object.entries(table)) {
-      variants.push(new BridgeError(code as 'internal'));
-      for (const reason of row.reasons) variants.push(new BridgeError(code as 'internal', { reason }));
-      for (const field of row.fields) variants.push(new BridgeError(code as 'internal', { field: field as 'id' }));
+      variants.push([new BridgeError(code as 'internal'), 'listCalendars']);
+      for (const reason of row.reasons) variants.push([new BridgeError(code as 'internal', { reason }), 'listCalendars']);
+      for (const field of row.fields) variants.push([new BridgeError(code as 'internal', { field: field as 'id' }), methodOfField[field]!]);
     }
     expect(variants.length).toBeGreaterThan(10);
-    for (const thrown of variants) {
+    expect(variants.filter(([, m]) => m !== 'listCalendars')).toHaveLength(2);
+    for (const [thrown, method] of variants) {
       const label = `${thrown.code} ${JSON.stringify(thrown.detail)}`;
-      const { w, got } = await raisedByTheConnector(thrown);
+      const { w, got } = await raisedByTheConnector(thrown, method);
       expect(got, label).toBeInstanceOf(BridgeError);
       expect(got, label).not.toBe(thrown);
       expect(shapeOf(got), label).toEqual(shapeOf(thrown));
       expect(lines(w), label).toEqual([]);
     }
+  });
+
+  it('D6a: a field thrown from a method whose errorFields entry does not list it is the bare internal error and the one connector_error line', async () => {
+    const thrown = new BridgeError('invalid_input', { field: 'calendarId' });   // icloud-calendar: containerOf lists only eventId
+    const { w, got } = await raisedByTheConnector(thrown, 'containerOf');
+    expect(shapeOf(got)).toEqual(shapeOf(new BridgeError('internal')));
+    expect(got).not.toBe(thrown);
+    expect(lines(w)).toEqual([{
+      level: 'error', event: 'internal_error', cid: CID, method: 'containerOf', tool: 'calendar_list_calendars', code: 'invalid_input',
+      reason: 'connector_error', errName: 'bridge_error', connector: 'icloud-calendar',
+    }]);
   });
 });
 

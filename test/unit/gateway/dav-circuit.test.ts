@@ -8,8 +8,6 @@
 // client's own error mapping.
 import { describe, expect, it } from 'vitest';
 import { createCalendarService } from '../../../src/calendar/service';
-import { CardDav } from '../../../src/contacts/carddav';
-import { syncIndex } from '../../../src/contacts/card-index';
 import { createContactsService } from '../../../src/contacts/service';
 import { sha256Hex } from '../../../src/core/crypto';
 import { BridgeError } from '../../../src/core/errors';
@@ -17,7 +15,6 @@ import { secretFingerprint } from '../../../src/core/secrets';
 import type { BridgeStateApi } from '../../../src/core/state';
 import { davCircuitPort, LEGACY_ACCOUNT } from '../../../src/gateway/account-state';
 import { DavClient, type DavCircuit } from '../../../src/protocols/dav/client';
-import { discoverHome } from '../../../src/protocols/dav/discovery';
 import { FakeDav } from '../../fakes/fake-dav';
 import { FakeState } from '../../fakes/fake-state';
 import { createTestDeps, TEST_PASSWORD, type TestDeps } from '../../fakes/test-deps';
@@ -179,16 +176,16 @@ describe('icloud: the DAV client makes today\'s Durable Object calls, under the 
   it('the contact index reads rows that today\'s method wrote, and today\'s method reads the rows it writes', async () => {
     const { dav, t } = world();
     dav.putResource(`${BOOK}P1.vcf`, simpleCard({ uid: 'P1', fn: 'Person One', emails: ['p1@example.org'] }));
-    const c = client(t, 'carddav');
-    const cardDav = new CardDav(c, () => discoverHome(c, 'carddav', t.deps.state), t.log);
-    const r1 = await syncIndex({ cardDav, state: t.deps.state, log: t.log });
-    expect(r1.fetched).toBe(1);
+    // The index sync now runs inside the search (the category's syncIndex over the connector).
+    const search = () => createContactsService(t.deps, t.sctx).search({ limit: 10 });
+    expect((await search()).items).toHaveLength(1);
+    expect(dav.requestsFor('REPORT')).toHaveLength(1);
     const legacy = await t.state.cardIndexGet(BOOK);
     expect(legacy.map((e) => e.href)).toEqual([`${BOOK}P1.vcf`]);
     // A second sync sees the row through cardIndex2Get('icloud', …) and fetches nothing.
-    const r2 = await syncIndex({ cardDav, state: t.deps.state, log: t.log });
-    expect(r2.fetched).toBe(0);
-    expect(r2.entries).toEqual(legacy);
+    expect((await search()).items).toHaveLength(1);
+    expect(dav.requestsFor('REPORT')).toHaveLength(1);
+    expect(await t.state.cardIndexGet(BOOK)).toEqual(legacy);
   });
 });
 
@@ -256,9 +253,8 @@ describe('a missing Durable Object method is internal{state_method_missing}; the
       const { dav, t } = world(base);
       dav.putResource(`${BOOK}P1.vcf`, simpleCard({ uid: 'P1', fn: 'Person One', emails: ['p1@example.org'] }));
       const state = without(m, base);
-      const c = client(t, 'carddav', LEGACY_ACCOUNT, state);
-      const cardDav = new CardDav(c, () => discoverHome(c, 'carddav', state), t.log);
-      expect(await failure(syncIndex({ cardDav, state, log: t.log })), m).toBe('internal:state_method_missing');
+      const svc = createContactsService({ ...t.deps, state }, t.sctx);
+      expect(await failure(svc.search({ limit: 10 })), m).toBe('internal:state_method_missing');
     }
   });
 

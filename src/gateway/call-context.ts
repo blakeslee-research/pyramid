@@ -86,7 +86,7 @@
 //
 // THE CONTEXT (CallContext<MailCapability>), per attempt. Storage calls are made exactly as the old service made them
 // (directly on deps.state, not through stateCall, so a missing method fails as it did there):
-//  - quota(action, n, detail?): no cap (capFor(policy, action) null) → state.countQuota(action, n), best effort (a failure
+//  - quota(action, n, detail?) (D6b: through chargeQuota, src/gateway/quotas.ts; one scope = the following, exactly): no cap → state.countQuota(action, n), best effort (a failure
 //    is the warn line `quota` {cid, reason: action, decision: 'count_failed', errName}); a cap →
 //    state.consumeQuota(action, n, cap, 'utc-day') (a failure: the error line `quota` {cid, reason, errName} and
 //    internal{state_unavailable}); refused → the warn line `quota` {cid, reason, count: used} and
@@ -137,13 +137,13 @@
 // test mode (the guarded pattern of src/app.ts and src/services/registry.ts, pinned by test/security/source-scan.test.ts).
 import type { AppDeps, ServiceContext } from '../core/context';
 import type { Logger, LogFields } from '../core/log';
-import type { QuotaResult } from '../core/state';
 import type { GatewayAccount, GatewayBinding } from '../config/schema';
 import type { MailConnector } from '../categories/mail/dto';
 import type {
   AccountSummary, AnyConnectorManifest, CallContext, CallPolicy, Checked, ComposedMessage, ComposeRequest, ConnectorHandles,
   ConnectorManifestDecl, Counter, DtoSchema, InternalReason, MailCapability, OutboundDecision, QuotaActionName,
-  QuotaRefusalDetail, SafeLogFields, SendRequest, SendOutcome, ToolLog,
+  QuotaRefusalDetail, SafeLogFields, SendRequest, SendOutcome, ToolLog, ToolLogDecision, ToolLogLine, ToolLogReason,
+  ToolLogUpstream,
 } from './contract';
 import { normalizeAddress } from '../core/address';
 import { BridgeError, type ErrorCode, type SafeDetail } from '../core/errors';
@@ -153,7 +153,6 @@ import {
   ownSymbols, protoOf, regExpTest, setAdd, setHas, weakMapGet, weakMapSet,
 } from '../core/intrinsics';
 import { LIMITS } from '../core/limits';
-import { capFor } from '../core/policy';
 import { decideRecipientsFor } from '../core/gate';
 import { getGatewayConfigFor } from '../config/load';
 import {
@@ -162,6 +161,7 @@ import {
 import { composeMessage } from '../protocols/mime/compose';
 import { cacheDeleteFor, cacheGetFor, cachePutFor, LEGACY_ACCOUNT } from './account-state';
 import { icloudSessionAccount, type SessionAccount } from './accounts';
+import { chargeQuota, quotaAllows as quotaAllowsFor } from './quotas';
 import { type AccountCachePort, createConnectorHandles, type ConnectorInstance } from './handles';
 import { CATEGORIES, connectorManifest } from './registry';
 import { bindSettings, type BoundChecker, compileManifest, type CompileResult } from './routes';
@@ -575,8 +575,69 @@ interface ConnectorErrors {
   sanitize(e: unknown, method: string): unknown;
   /** The connector_output_invalid outcome, after its one log line. */
   invalidOutput(method: string, issue: unknown): BridgeError;
-  /** True when the connector's declaration entitles it to this (code, detail) (see `entitled`). */
-  entitled(code: unknown, detail: unknown): boolean;
+  /** True when the connector's declaration entitles it to this (code, detail) (see `entitled`) and, D6a, the detail's
+   *  `field` (if any) is one `method` may name (see errorFieldRules). */
+  entitled(code: unknown, detail: unknown, method: string): boolean;
+}
+
+/** D6a: the declaration's per-method error fields (ConnectorManifestDecl.errorFields), as the checked connector applies
+ *  them: null (none declared: every method is held to the category's vocabulary only, as before D6a), a map from method
+ *  to its fields (a method without an entry: as before D6a), or REFUSE_FIELDS (a malformed declaration: no error of any
+ *  method may name a field; unreachable for a declaration defineConnector accepted). */
+const REFUSE_FIELDS: unique symbol = Symbol('refuse_fields');
+type ErrorFieldRules = Map<string, ReadonlySet<string>> | null | typeof REFUSE_FIELDS;
+const MAX_ERROR_FIELD_METHODS = 64;
+const MAX_ERROR_FIELDS = 64;
+/** Read once per declaration object (a declaration is frozen data). */
+const FIELD_RULES_OF = newWeakMap<object, ErrorFieldRules>();
+
+/** The per-method error fields of a declaration, read through own data properties only (no accessor is run). Never throws. */
+function errorFieldRules(decl: unknown): ErrorFieldRules {
+  try {
+    if (typeof decl !== 'object' || decl === null) return null;
+    const hit = weakMapGet(FIELD_RULES_OF, decl);
+    if (hit !== undefined) return hit;
+    const rules = readErrorFieldRules(decl);
+    weakMapSet(FIELD_RULES_OF, decl, rules);
+    return rules;
+  } catch {
+    return REFUSE_FIELDS;
+  }
+}
+
+function readErrorFieldRules(decl: object): ErrorFieldRules {
+  const spec = ownData(decl, 'errorFields');
+  if (spec === ABSENT || spec === undefined) return null;
+  if (typeof spec !== 'object' || spec === null || isArray(spec) || ownSymbols(spec).length > 0) return REFUSE_FIELDS;
+  const proto = protoOf(spec) as object | null;
+  if (proto !== objectPrototype && proto !== null) return REFUSE_FIELDS;
+  const methods = ownNames(spec);
+  if (methods.length > MAX_ERROR_FIELD_METHODS) return REFUSE_FIELDS;
+  const out = newMap<string, ReadonlySet<string>>();
+  for (let i = 0; i < methods.length; i++) {
+    const m = methods[i] as string;
+    const list = stringList(ownData(spec, m), MAX_ERROR_FIELDS);
+    if (list === null) return REFUSE_FIELDS;
+    const s = newSet<string>();
+    for (let j = 0; j < list.length; j++) setAdd(s, list[j] as string);
+    mapSet(out, m, freeze(s));
+  }
+  return out;
+}
+
+/** True when an error of `method` may name `field` under `rules`. Never throws. */
+function fieldAllowed(rules: ErrorFieldRules, method: string, field: string): boolean {
+  if (rules === null) return true;
+  if (rules === REFUSE_FIELDS) return false;
+  const allowed = mapGet(rules, method);
+  return allowed === undefined || setHas(allowed, field);
+}
+
+/** The `field` of an error detail, read as an own data property (undefined when absent or not a string). */
+function detailField(detail: unknown): string | undefined {
+  if (typeof detail !== 'object' || detail === null) return undefined;
+  const f = ownData(detail, 'field');
+  return typeof f === 'string' ? f : undefined;
 }
 
 const PATH_KEY = /^[A-Za-z][A-Za-z0-9]{0,39}$/;
@@ -634,6 +695,7 @@ function connectorErrors(sink: ConnectorLogSink, decl: ConnectorManifestDecl, co
   const tool = sink.tool;
   const connector = decl.id;
   const provider = oauthProviderOf(decl);
+  const fieldRules = errorFieldRules(decl);
   const foreign = (e: unknown, method: string, code?: unknown): BridgeError => {
     const f: LogFields = { cid, connector, tool, method, reason: 'connector_error', errName: thrownKind(e) };
     if (typeof code === 'string' && setHas(ERROR_CODE_SET, code)) f.code = code;
@@ -659,6 +721,9 @@ function connectorErrors(sink: ConnectorLogSink, decl: ConnectorManifestDecl, co
         // The closed connector vocabulary (the very shape of update's firstFatal), then the declaration's entitlement.
         const r = errorDto.safeParse({ code, detail }) as ParsedConnectorError;
         if (r.success !== true || !entitled(provider, r.data.code, r.data.detail)) return foreign(e, method, code);
+        // D6a: a field the method may not name (ConnectorManifestDecl.errorFields) is outside the vocabulary too.
+        const field = detailField(r.data.detail);
+        if (field !== undefined && !fieldAllowed(fieldRules, method, field)) return foreign(e, method, code);
         return rebuiltConnectorError(r.data.code, r.data.detail as Readonly<Record<string, unknown>>);
       } catch {
         return foreign(e, method);
@@ -679,7 +744,15 @@ function connectorErrors(sink: ConnectorLogSink, decl: ConnectorManifestDecl, co
       log.error('upstream', { cid, connector, tool, method, route, ...(code !== undefined ? { code } : {}), reason: 'connector_output_invalid' });
       return new BridgeError('upstream_unavailable', { reason: 'connector_output_invalid' });
     },
-    entitled: (code: unknown, detail: unknown): boolean => entitled(provider, code, detail),
+    entitled: (code: unknown, detail: unknown, method: string): boolean => {
+      if (!entitled(provider, code, detail)) return false;
+      try {
+        const field = detailField(detail);
+        return field === undefined || fieldAllowed(fieldRules, method, field);
+      } catch {
+        return false;
+      }
+    },
   });
 }
 
@@ -930,7 +1003,7 @@ export function checkedMailConnector(input: CheckedMailConnectorInput): CheckedM
         const parsed = parseOutput(row.output, raw, name, errors);
         // update's first fatal error: the vocabulary held by the schema, then what the declaration entitles it to.
         const fatal = firstFatalOf(parsed);
-        if (fatal !== null && !errors.entitled(ownData(fatal, 'code'), ownData(fatal, 'detail'))) {
+        if (fatal !== null && !errors.entitled(ownData(fatal, 'code'), ownData(fatal, 'detail'), name)) {
           throw errors.invalidOutput(name, { path: ['firstFatal'], code: 'custom' });
         }
         return parsed;
@@ -977,6 +1050,112 @@ const TOOL_LOG_CODES: ReadonlySet<string> = (() => {
   for (const c of ['gate', 'quota', 'upstream', 'source']) setAdd(s, c);
   return s;
 })();
+
+// ----- D6a: the category log interface (contract ToolLog), shared by the mail, calendar and contacts call contexts -----
+
+/** The closed `upstream` values of a ToolLog line (contract ToolLogUpstream). */
+export const TOOL_LOG_UPSTREAMS = freeze(['imap', 'smtp', 'caldav', 'carddav'] as const satisfies readonly ToolLogUpstream[]);
+/** The closed `decision` values of a ToolLog line (contract ToolLogDecision): every value the removed trace code could
+ *  write. test/unit/gateway/category-log.test.ts ties this list to the type and the type to its sources. */
+export const TOOL_LOG_DECISIONS = freeze([
+  'refused', 'readonly', 'none', 'allow', 'stripped',
+  'refused:participants_not_allowlisted', 'refused:organizer_not_allowlisted', 'refused:draft_only', 'refused:shared_calendar',
+  'refused:participant_mismatch', 'refused:',
+] as const satisfies readonly ToolLogDecision[]);
+/** The closed `reason` values of a ToolLog line (contract ToolLogReason), tied as TOOL_LOG_DECISIONS is. */
+export const TOOL_LOG_REASONS = freeze([
+  'sent', 'sent_copy_claimed', 'sent_copy_failed', 'protected_folder',
+  'ical_skipped', 'expansion_limit',
+  'series_skipped:rrule_malformed', 'series_skipped:rrule_unsupported', 'series_skipped:rrule_too_large',
+  'series_skipped:rrule_unsatisfiable', 'series_skipped:rrule_sparse', 'series_skipped:rrule_start',
+  'series_skipped:rrule_multiple', 'series_skipped:series_too_large', 'series_skipped:library_error',
+  'series_skipped:listing_budget',
+  'vtimezone_unsafe', 'zone_cap',
+  'create', 'update', 'delete', 'respond', 'calendar_write', 'assert_participants',
+  'index_update_failed', 'card_too_large', 'card_etag_missing', 'duplicate_contact_name', 'contact_point_protected', 'gate',
+] as const satisfies readonly ToolLogReason[]);
+
+const TOOL_LOG_UPSTREAM_SET: ReadonlySet<string> = (() => {
+  const s = newSet<string>();
+  for (const v of TOOL_LOG_UPSTREAMS) setAdd(s, v);
+  return s;
+})();
+const TOOL_LOG_DECISION_SET: ReadonlySet<string> = (() => {
+  const s = newSet<string>();
+  for (const v of TOOL_LOG_DECISIONS) setAdd(s, v);
+  return s;
+})();
+const TOOL_LOG_REASON_SET: ReadonlySet<string> = (() => {
+  const s = newSet<string>();
+  for (const v of TOOL_LOG_REASONS) setAdd(s, v);
+  return s;
+})();
+
+/**
+ * D6a: a call's ToolLog over the call's logger and correlation id (ServiceContext.log and .correlationId); `ended` tells
+ * whether the call has ended (then nothing is written). Never throws.
+ *  - event(code, f): the narrow form, unchanged from the mail call context's: one `warn` line {cid, route?, status?,
+ *    count?, durMs (from `ms`)?, reason? (/^[a-z][a-z0-9_]{0,40}$/)}; `gate` adds decision 'refused'; `source` writes
+ *    event `upstream`; an unknown code writes nothing.
+ *  - line(l): one line at `l.level` with event `l.event` (anything else: nothing), the fields {cid (unless `cid: false`),
+ *    upstream, decision, reason, code, count}, each only when present and within its closed set (count: a non-negative
+ *    safe integer); `code` is derived from `codeOf` exactly as the old send path wrote it: a BridgeError's code
+ *    (instanceof), else errName (the constructor name, or the typeof). The logger orders the fields, so the line is the
+ *    one the service logger wrote for the same fields before D6a.
+ */
+export function createToolLog(log: Logger, cid: string, ended: () => boolean): ToolLog {
+  return freeze({
+    event: freeze((code: 'gate' | 'quota' | 'upstream' | 'source', f: SafeLogFields): void => {
+      try {
+        if (ended() || typeof code !== 'string' || !setHas(TOOL_LOG_CODES, code)) return;
+        const fields: LogFields = { cid };
+        // In this deploy every gate line a mail operation writes is a refusal (the old service's protected-folder line).
+        if (code === 'gate') fields.decision = 'refused';
+        if (typeof f === 'object' && f !== null) {
+          const route = ownData(f, 'route');
+          if (typeof route === 'string') fields.route = route;
+          const status = ownData(f, 'status');
+          if (typeof status === 'number' && isSafeInteger(status)) fields.status = status;
+          const count = ownData(f, 'count');
+          if (typeof count === 'number' && isSafeInteger(count)) fields.count = count;
+          const ms = ownData(f, 'ms');
+          if (typeof ms === 'number' && isSafeInteger(ms)) fields.durMs = ms;
+          const reason = ownData(f, 'reason');
+          if (typeof reason === 'string' && regExpTest(DETAIL_REASON, reason)) fields.reason = reason;
+        }
+        log.warn(code === 'source' ? 'upstream' : code, fields);
+      } catch {
+        // A log line never fails the call.
+      }
+    }),
+    line: freeze((l: ToolLogLine): void => {
+      try {
+        if (ended() || typeof l !== 'object' || l === null) return;
+        const level = ownData(l, 'level');
+        const event = ownData(l, 'event');
+        if (level !== 'info' && level !== 'warn' && level !== 'error') return;
+        if (event !== 'gate' && event !== 'upstream') return;
+        const fields: LogFields = {};
+        if (ownData(l, 'cid') !== false) fields.cid = cid;
+        const upstream = ownData(l, 'upstream');
+        if (typeof upstream === 'string' && setHas(TOOL_LOG_UPSTREAM_SET, upstream)) fields.upstream = upstream as ToolLogUpstream;
+        const decision = ownData(l, 'decision');
+        if (typeof decision === 'string' && setHas(TOOL_LOG_DECISION_SET, decision)) fields.decision = decision;
+        const reason = ownData(l, 'reason');
+        if (typeof reason === 'string' && setHas(TOOL_LOG_REASON_SET, reason)) fields.reason = reason;
+        const codeOf = ownData(l, 'codeOf');
+        if (codeOf !== ABSENT) fields.code = codeOf instanceof BridgeError ? codeOf.code : errName(codeOf);
+        const count = ownData(l, 'count');
+        if (typeof count === 'number' && isSafeInteger(count) && count >= 0) fields.count = count;
+        if (level === 'info') log.info(event, fields);
+        else if (level === 'warn') log.warn(event, fields);
+        else log.error(event, fields);
+      } catch {
+        // A log line never fails the call.
+      }
+    }),
+  });
+}
 
 /** The policy of a read call: it permits nothing (read-only, draft-only, an invalid empty allowlist, every mail cap 0). */
 function nothingPermitted(): CallPolicy {
@@ -1069,22 +1248,11 @@ function callContext<T>(deps: AppDeps, sctx: ServiceContext, a: AttemptInput<T>,
     return action as QuotaActionName;
   };
 
-  // ----- daily caps: the old service's countOnly / quota / consumeDaily / sendAllowedToday, verbatim over the call's policy -----
-  async function countOnly(key: QuotaActionName, amount: number): Promise<void> {
-    try {
-      await state.countQuota(key, amount);
-    } catch (e) {
-      log.warn('quota', { cid, reason: key, decision: 'count_failed', errName: errName(e) });
-    }
-  }
-  async function consume(key: QuotaActionName, amount: number, limit: number): Promise<QuotaResult> {
-    try {
-      return await state.consumeQuota(key, amount, limit, 'utc-day');
-    } catch (e) {
-      log.error('quota', { cid, reason: key, errName: errName(e) });
-      throw internal('state_unavailable');
-    }
-  }
+  // ----- daily caps: D6b stage 2 charges through src/gateway/quotas.ts (chargeQuota, quotaAllows) over the call's policy and the
+  // call's account. One scope (every policy the gateway synthesizes today) is exactly the old single-key call on the account's
+  // key (bare keys for `icloud`), with the same `quota` log lines and the same errors, in the order the category asks; caps on
+  // two or more scopes (declared configs, P8) become one consumeQuotas call. -----
+  const quotaLog = { log, cid };
 
   const account: AccountSummary = freeze({
     id: a.account.id,
@@ -1095,31 +1263,7 @@ function callContext<T>(deps: AppDeps, sctx: ServiceContext, a: AttemptInput<T>,
     timeZone: deps.cfg.timeZone,
   });
 
-  const toolLog: ToolLog = freeze({
-    event: freeze((code: 'gate' | 'quota' | 'upstream' | 'source', f: SafeLogFields): void => {
-      try {
-        if (ended || typeof code !== 'string' || !setHas(TOOL_LOG_CODES, code)) return;
-        const fields: LogFields = { cid };
-        // In this deploy every gate line a mail operation writes is a refusal (the old service's protected-folder line).
-        if (code === 'gate') fields.decision = 'refused';
-        if (typeof f === 'object' && f !== null) {
-          const route = ownData(f, 'route');
-          if (typeof route === 'string') fields.route = route;
-          const status = ownData(f, 'status');
-          if (typeof status === 'number' && isSafeInteger(status)) fields.status = status;
-          const count = ownData(f, 'count');
-          if (typeof count === 'number' && isSafeInteger(count)) fields.count = count;
-          const ms = ownData(f, 'ms');
-          if (typeof ms === 'number' && isSafeInteger(ms)) fields.durMs = ms;
-          const reason = ownData(f, 'reason');
-          if (typeof reason === 'string' && regExpTest(DETAIL_REASON, reason)) fields.reason = reason;
-        }
-        log.warn(code === 'source' ? 'upstream' : code, fields);
-      } catch {
-        // A log line never fails the call.
-      }
-    }),
-  });
+  const toolLog: ToolLog = createToolLog(log, cid, () => ended);
 
   const unavailable = (): never => { throw new BridgeError('internal'); };
 
@@ -1143,34 +1287,15 @@ function callContext<T>(deps: AppDeps, sctx: ServiceContext, a: AttemptInput<T>,
     quota: freeze(async (action: QuotaActionName, n: number, detail: QuotaRefusalDetail = {}): Promise<void> => {
       writing();
       const key = quotaKey(action, n);
-      const limit = capFor(policy(), key);
-      if (limit === null) {
-        await countOnly(key, n);
-        return;
-      }
-      const r = await consume(key, n, limit);
-      if (r?.allowed !== true) {
-        log.warn('quota', { cid, reason: key, count: Number(r?.used) });
-        throw new BridgeError('daily_cap_reached', { ...detail, limit: typeof r?.limit === 'number' ? r.limit : limit });
-      }
+      await chargeQuota(state, policy(), a.account.id, key, n, detail, quotaLog);
     }),
 
     quotaAllows: freeze(async (action: QuotaActionName, n: number): Promise<boolean> => {
       writing();
       const key = quotaKey(action, n);
-      const limit = capFor(policy(), key);
-      if (limit === null) {
-        await countOnly(key, n);
-        if (key === 'send') sendsAllowed += n;
-        return true;
-      }
-      const r = await consume(key, n, limit);
-      if (r?.allowed === true) {
-        if (key === 'send') sendsAllowed += n;
-        return true;
-      }
-      log.warn('quota', { cid, reason: key, count: Number(r?.used) });
-      return false;
+      const allowed = await quotaAllowsFor(state, policy(), a.account.id, key, n, quotaLog);
+      if (allowed && key === 'send') sendsAllowed += n;
+      return allowed;
     }),
 
     outbound: freeze((d: OutboundDecision): void => {

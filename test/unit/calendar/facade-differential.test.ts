@@ -45,7 +45,8 @@
 //    and the first 80 cases of chunk 2 of each seed's FULL run) with their fault variants (1,660 comparisons), then the
 //    coverage scenarios (1,413: every path of the old service, every fan-out maximum, a fault sweep of every tool, the
 //    realistic shapes with every tool over every path form, every strict shape and the hidden folds, every refusal
-//    combination, the legacy guards and the literal-percent names, the redirects and the ceiling): 3,073 in all.
+//    combination, the legacy guards and the literal-percent names, the redirects and the ceiling; D6b: the etag bound's
+//    edges, 12): 3,085 in all.
 //      node_modules/.bin/vitest run --maxWorkers=1 test/unit/calendar/facade-differential.test.ts
 //  - FULL (opt-in): 6 seeds x 10 chunks x 160 random cases with their fault variants (random cases only; 13,738 in all),
 //    ONE SEED PER PROCESS, each seed asserting its own pinned counts:
@@ -66,6 +67,7 @@ import { BridgeError } from '../../../src/core/errors';
 import { secretFingerprint } from '../../../src/core/secrets';
 import type { CalendarService } from '../../../src/core/services';
 import { INSPECTORS, runInspector, runParser } from '../../../src/gateway/inspect';
+import { describeToolSide, resetToolSideStats, TOOL_SIDE, toolSideStats } from '../gateway/tool-sides';
 import {
   C1_ETAG, capLine, classify, compareCase, CORE_FORMS, coverageScenarios, DAV_FAULTS, DECLARED_CLASSES, DECLARED_SHAPES, DEFAULT_CASES_PER_SEED,
   describeStats, detectStrictShape, errorOutcome, EXPECTED_ERRORS, EXPECTED_OUTCOMES, FULL_CASES_PER_CHUNK, FULL_CHUNKS_PER_SEED, genCase, GUARD_CALENDARS,
@@ -149,8 +151,10 @@ function coverage(s: Stats): Record<string, number> {
  *    and literal-percent scenarios (guardScenarios: 49 cases, 50 comparisons with the C1 entity-tag fault).
  */
 const DEFAULT_PIN = {
-  comparisons: 3_073, random: 1_660,
-  perTool: { list_calendars: 249, list_events: 547, get_event: 379, create_event: 578, update_event: 573, delete_event: 413, respond: 334 },
+  // D6b: 3,073 -> 3,085, +12 scenario comparisons: the etag bound's edges (256, 257, 512, 513 characters) for update_event,
+  // delete_event and respond (+4 each).
+  comparisons: 3_085, random: 1_660,
+  perTool: { list_calendars: 249, list_events: 547, get_event: 379, create_event: 578, update_event: 577, delete_event: 417, respond: 338 },
 };
 /** Every declared shape as a pin key, `class/shape` (DECLARED_SHAPES), in order. */
 const SHAPE_KEYS: readonly string[] = (Object.keys(DECLARED_SHAPES) as DeclaredId[]).flatMap((id) => DECLARED_SHAPES[id].map((x) => `${id}/${x}`));
@@ -192,9 +196,15 @@ const pinOf = (nonzero: Readonly<Record<string, number>>): Record<string, number
  * events-request-ceiling.
  */
 const DEFAULT_DECLARED: Readonly<Record<string, number>> = pinOf({
-  'D-CAL-REFUSED/i:home-list:path_unmatched': 7, 'D-CAL-REFUSED/i:home-list:path_unmatched:breaker-open': 1,
-  'D-CAL-REFUSED/i:home-list:path_unmatched:breaker-check-failed': 3, 'D-CAL-REFUSED/i:home-list:path_unmatched:breaker-reset-deferred': 1,
-  'D-CAL-REFUSED/i:home-list:path_unmatched:deadline-passed': 1,
+  // D6b D-FIX-HOME moved all 13 of (i) (7 plain, breaker open 1, check failed 3, reset deferred 1, deadline passed 1) to
+  // D-FIX-HOME (list_calendars 11, list_events 1, create_event 1): the new side now drops the refused cached home and
+  // discovers once, as the old code did after its 404. Measured by revert-and-count: with the fix's hunk reverted these
+  // are exactly the 13 of (i) and nothing is unclassified.
+  'D-FIX-HOME/list_calendars:cached-home-rediscovered': 11, 'D-FIX-HOME/list_events:cached-home-rediscovered': 1,
+  'D-FIX-HOME/create_event:cached-home-rediscovered': 1,
+  // D6b D-ETAG512: random #74, #159, #192, #201 (and its body-error variant), #213 (and its state-error variant): 7
+  // deletions with a 300-character etag; the edge scenarios at 257 and 512: 2 per tool.
+  'D-ETAG512/delete_event:etag_widened': 9, 'D-ETAG512/update_event:etag_widened': 2, 'D-ETAG512/respond:etag_widened': 2,
   'D-CAL-REFUSED/ii:calendar-probe:path_unmatched': 9, 'D-CAL-REFUSED/ii:calendar-probe:path_unmatched:breaker-open': 1,
   'D-CAL-REFUSED/ii:calendar-probe:path_unmatched:breaker-check-failed': 3, 'D-CAL-REFUSED/ii:calendar-probe:path_unmatched:breaker-reset-deferred': 1,
   'D-CAL-REFUSED/ii:calendar-probe:path_unmatched:deadline-passed': 3, 'D-CAL-REFUSED/ii:calendar-probe:path_unmatched:dot-calendar': 4,
@@ -210,13 +220,48 @@ const DEFAULT_DECLARED: Readonly<Record<string, number>> = pinOf({
   'D-CAL-REFUSED/iv:events-query:path_percent_invalid:R2e': 1, 'D-CAL-REFUSED/iv:events-query:path_double_encoding:R4e': 1,
   'D-CAL-REFUSED/v:event-put:header_value_control:c1-etag': 1,
   'D-CAL-INSPECTED/D1': 81, 'D-CAL-INSPECTED/D2': 5, 'D-CAL-INSPECTED/D3': 3, 'D-CAL-INSPECTED/D4': 5, 'D-CAL-INSPECTED/D5': 3, 'D-CAL-INSPECTED/D6': 3,
-  'D-CAL-INSPECTED/D7': 3, 'D-CAL-INSPECTED/D8': 13, 'D-CAL-INSPECTED/D9': 3, 'D-CAL-INSPECTED/D9S': 1, 'D-CAL-INSPECTED/D10': 33,
-  'D-CAL-INSPECTED/D1:old-write-refused:conflict': 3, 'D-CAL-INSPECTED/D8:old-write-refused:conflict': 3,
+  // D6b D-FIX-ALARM (shared stripEmailAlarms, both sides): D8 13 -> 4 and D8:old-write-refused:conflict 3 -> 0. The old
+  // stripping now removes adjacent EMAIL alarms too, so the two- and three-adjacent stores (3 + 1), the two adjacent without
+  // participants (2), the three random updates (#111, #120, #161) and the three strict-refused-write-d8 scenarios are
+  // equal; left: later action 3, grouped 1. Measured by revert-and-count (the hunk reverted: 13 and 3 again, 1,084 bodies).
+  'D-CAL-INSPECTED/D7': 3, 'D-CAL-INSPECTED/D8': 4, 'D-CAL-INSPECTED/D9': 3, 'D-CAL-INSPECTED/D9S': 1, 'D-CAL-INSPECTED/D10': 33,
+  'D-CAL-INSPECTED/D1:old-write-refused:conflict': 3,
   'D-CAL-INSPECTED/D9:old-write-refused:conflict': 3,
   'D-CAL-CEILING/events-query:requests_capped': 1,
 });
-const DEFAULT_JUDGED = { inspected: 1_084,
-  explained: { D1: 84, D2: 5, D3: 3, D4: 5, D5: 3, D6: 3, D7: 3, D8: 16, D9: 6, D9S: 1, D10: 33 } as Readonly<Record<string, number>> };
+/**
+ * D6b stage 2, the TOOL side (VITE_DIFF_SIDE=tool; none of this applies to the facade side).
+ *  - The two comparisons D-CAL-REFUSED held that the tool's schema now refuses before any request: one create with a
+ *    redirect fault (iii:event-create 6 -> 5) and update-c1-etag (v: 1 -> 0, the etag argument carries a C1 control
+ *    character, which the tool schema refuses with invalid_input{etag}; D-SCHEMA). D-CAL-REFUSED 70 -> 68.
+ *  - TOOL_STAGE2_PIN: the classes of the tool layer's own, by `class:tool` (harness toolStage2Class), 265 comparisons
+ *    in all, all recognised from the input or the world. D-SCHEMA 219: an input the tool's schema refuses (a value outside
+ *    a bound, an unknown key, a malformed zone or an over-long string) the services took as it was. D-SCHEMA(id) 27: an id of a
+ *    shape the id grammar refuses (a path that is not .ics or ends without a slash, a '!' in a name, ...), refused before
+ *    any effect where the old service refused it only after finding the home (or served it: a calendarIds entry of the
+ *    wrong shape was not_found). D-SCHEMA(order) 2: a respond with a schema-refused etag in a read-only binding is
+ *    answered disabled{read_only} (step 1 before the schema) where the old service validated first. D-UNLISTED 17: a broken
+ *    declared config shows no binding, so no tool is listed and the core answers bare disabled where the old services read
+ *    (reads) or refused at their policy (writes).
+ */
+const TOOL_DECLARED_DELTA: Readonly<Record<string, number>> = {
+  'D-CAL-REFUSED/iii:event-create:redirect_refused': -1, 'D-CAL-REFUSED/v:event-put:header_value_control:c1-etag': -1,
+};
+const TOOL_DECLARED: Readonly<Record<string, number>> = Object.fromEntries(
+  SHAPE_KEYS.map((k) => [k, (DEFAULT_DECLARED[k] ?? 0) + (TOOL_DECLARED_DELTA[k] ?? 0)]));
+const TOOL_STAGE2_PIN: Readonly<Record<string, number>> = {
+  'D-SCHEMA:create_event': 89, 'D-SCHEMA:delete_event': 16, 'D-SCHEMA:get_event': 12, 'D-SCHEMA:list_events': 27,
+  'D-SCHEMA:respond': 3, 'D-SCHEMA:update_event': 72,
+  'D-SCHEMA(id):create_event': 3, 'D-SCHEMA(id):delete_event': 3, 'D-SCHEMA(id):get_event': 3, 'D-SCHEMA(id):list_events': 13,
+  'D-SCHEMA(id):respond': 2, 'D-SCHEMA(id):update_event': 3,
+  'D-SCHEMA(order):respond': 2,
+  'D-UNLISTED:create_event': 4, 'D-UNLISTED:delete_event': 4, 'D-UNLISTED:get_event': 3, 'D-UNLISTED:list_calendars': 1,
+  'D-UNLISTED:list_events': 3, 'D-UNLISTED:respond': 1, 'D-UNLISTED:update_event': 1,
+};
+/** D6b D-FIX-ALARM: inspected 1,084 -> 1,087 and D8 explained 16 -> 4 (the same revert-and-count run: with the hunk reverted,
+ *  1,084 and 16). */
+const DEFAULT_JUDGED = { inspected: 1_087,
+  explained: { D1: 84, D2: 5, D3: 3, D4: 5, D5: 3, D6: 3, D7: 3, D8: 4, D9: 6, D9S: 1, D10: 33 } as Readonly<Record<string, number>> };
 /** FULL per seed (random cases only; generator-only, so pinned in every DEFAULT run by 'the budgets' sizes'): 13,738 in all. */
 const FULL_PER_SEED: readonly { readonly comparisons: number; readonly perTool: Record<string, number> }[] = [
   { comparisons: 2_293, perTool: { list_calendars: 181, list_events: 500, get_event: 337, create_event: 453, update_event: 385, delete_event: 231, respond: 206 } },
@@ -229,28 +274,55 @@ const FULL_PER_SEED: readonly { readonly comparisons: number; readonly perTool: 
 /** FULL per seed: the declared differences by class and shape (every other shape zero) and the old event bodies the judge
  *  read (measured, one seed per process). The random generator reaches two combinations of D-CAL-REFUSED: a forged
  *  nested event id (ii, the probe) and a write redirected to another path, owner, account or service (iii); and, through
- *  its forks, four shapes of D-CAL-INSPECTED: D1 and D10 (hidden folds in stored and typed notes, and the display name
- *  with a hidden `Organizer: Jane` on a line whose value is an allowed mailto: address), D8 (two adjacent EMAIL alarms)
- *  and D1:old-write-refused:conflict (seed 4's #267: a typed fold written over a server with weak tags only, which answers
- *  the old write 412). Every other shape, every breaker and deadline sub-shape and D-CAL-CEILING are scenario-only and
- *  zero here. Moved from 49 declared (all D-CAL-REFUSED, unchanged) to 107: +58 D-CAL-INSPECTED from the alarm and fold
- *  forks; the bodies inspected moved from 2,769 to 2,753 (measured: the forks change some events' alarms and text, so
- *  the set of old writes that reach a PUT differs; the comparisons per seed are generator-only and unchanged). */
+ *  its forks, three shapes of D-CAL-INSPECTED: D1 and D10 (hidden folds in stored and typed notes, and the display name
+ *  with a hidden `Organizer: Jane` on a line whose value is an allowed mailto: address) and D1:old-write-refused:conflict
+ *  (seed 4's #267: a typed fold written over a server with weak tags only, which answers the old write 412). Every other
+ *  shape, every breaker and deadline sub-shape and D-CAL-CEILING are scenario-only and zero here.
+ *  D6b stage 2 moved these pins (comparisons per seed are generator-only and unchanged), each by a declared fix:
+ *   - D-FIX-ALARM: D8 (two adjacent EMAIL alarms) 20 -> 0 (seed 1: 2, seed 2: 4, seed 3: 5, seed 4: 3, seed 5: 3, seed 6: 3);
+ *     the second alarm is stripped now, so those writes are equal. The bodies inspected move 467/475/461/437/474/439 ->
+ *     472/479/465/441/476/441 (+2,774 vs 2,753 in all: the fork changes which old writes reach a PUT; the same effect as the
+ *     DEFAULT budget's 1,084 -> 1,087).
+ *   - D-ETAG512: 56 (delete 23, respond 10, update 23), new: the random generator draws etags of 257-512 characters for the
+ *     write tools; the old side refused them (invalid_input{etag}), the new side reads the event and answers conflict. Each is
+ *     checked by the class's control run (the new side with a short non-matching etag: every record equal).
+ *   - D-SCOPES: 5 (seed 3: calendar-writes:per-scope 1; seed 4: calendar-writes:old-refused-new-allowed 2; seed 5 and 6:
+ *     calendar-writes:per-scope 1 each): the random worlds with a declared tag cap AND an environment cap on `calendar-writes`
+ *     (the DEFAULT budget reaches none). The class is the contacts comparison's, ported (harness scopesClass).
+ *  Declared in all: 107 -> 148. */
 const FULL_JUDGED_PER_SEED: readonly { readonly declared: Readonly<Record<string, number>>; readonly inspected: number }[] = [
   { declared: pinOf({ 'D-CAL-REFUSED/ii:calendar-probe:path_unmatched': 4, 'D-CAL-REFUSED/iii:event-create:redirect_refused': 2,
-    'D-CAL-REFUSED/iii:event-put:redirect_refused': 2, 'D-CAL-INSPECTED/D1': 4, 'D-CAL-INSPECTED/D10': 2, 'D-CAL-INSPECTED/D8': 2 }), inspected: 467 },
+    'D-CAL-REFUSED/iii:event-put:redirect_refused': 2, 'D-CAL-INSPECTED/D1': 4, 'D-CAL-INSPECTED/D10': 2,
+    'D-ETAG512/delete_event:etag_widened': 5, 'D-ETAG512/update_event:etag_widened': 8 }), inspected: 472 },
   { declared: pinOf({ 'D-CAL-REFUSED/ii:calendar-probe:path_unmatched': 2, 'D-CAL-REFUSED/iii:event-put:redirect_refused': 3,
-    'D-CAL-INSPECTED/D1': 10, 'D-CAL-INSPECTED/D10': 1, 'D-CAL-INSPECTED/D8': 4 }), inspected: 475 },
+    'D-CAL-INSPECTED/D1': 10, 'D-CAL-INSPECTED/D10': 1,
+    'D-ETAG512/delete_event:etag_widened': 5, 'D-ETAG512/respond:etag_widened': 2, 'D-ETAG512/update_event:etag_widened': 2 }), inspected: 479 },
   { declared: pinOf({ 'D-CAL-REFUSED/ii:calendar-probe:path_unmatched': 13, 'D-CAL-REFUSED/iii:event-create:redirect_refused': 2,
-    'D-CAL-INSPECTED/D1': 4, 'D-CAL-INSPECTED/D8': 5 }), inspected: 461 },
+    'D-CAL-INSPECTED/D1': 4, 'D-ETAG512/delete_event:etag_widened': 6, 'D-ETAG512/respond:etag_widened': 2, 'D-ETAG512/update_event:etag_widened': 2,
+    'D-SCOPES/calendar-writes:per-scope': 1 }), inspected: 465 },
   { declared: pinOf({ 'D-CAL-REFUSED/ii:calendar-probe:path_unmatched': 4, 'D-CAL-REFUSED/iii:event-create:redirect_refused': 2,
     'D-CAL-REFUSED/iii:event-delete:redirect_refused': 1, 'D-CAL-REFUSED/iii:event-put:redirect_refused': 1, 'D-CAL-INSPECTED/D1': 2,
-    'D-CAL-INSPECTED/D1:old-write-refused:conflict': 2, 'D-CAL-INSPECTED/D8': 3 }), inspected: 437 },
+    'D-CAL-INSPECTED/D1:old-write-refused:conflict': 2, 'D-ETAG512/delete_event:etag_widened': 1, 'D-ETAG512/respond:etag_widened': 1,
+    'D-ETAG512/update_event:etag_widened': 3, 'D-SCOPES/calendar-writes:old-refused-new-allowed': 2 }), inspected: 441 },
   { declared: pinOf({ 'D-CAL-REFUSED/ii:calendar-probe:path_unmatched': 3, 'D-CAL-REFUSED/iii:event-put:redirect_refused': 1,
-    'D-CAL-INSPECTED/D1': 4, 'D-CAL-INSPECTED/D10': 1, 'D-CAL-INSPECTED/D8': 3 }), inspected: 474 },
+    'D-CAL-INSPECTED/D1': 4, 'D-CAL-INSPECTED/D10': 1, 'D-ETAG512/delete_event:etag_widened': 3, 'D-ETAG512/respond:etag_widened': 4,
+    'D-ETAG512/update_event:etag_widened': 2, 'D-SCOPES/calendar-writes:per-scope': 1 }), inspected: 476 },
   { declared: pinOf({ 'D-CAL-REFUSED/ii:calendar-probe:path_unmatched': 6, 'D-CAL-REFUSED/iii:event-create:redirect_refused': 3,
-    'D-CAL-INSPECTED/D1': 6, 'D-CAL-INSPECTED/D10': 2, 'D-CAL-INSPECTED/D8': 3 }), inspected: 439 },
+    'D-CAL-INSPECTED/D1': 6, 'D-CAL-INSPECTED/D10': 2, 'D-ETAG512/delete_event:etag_widened': 3, 'D-ETAG512/respond:etag_widened': 1,
+    'D-ETAG512/update_event:etag_widened': 6, 'D-SCOPES/calendar-writes:per-scope': 1 }), inspected: 441 },
 ];
+/**
+ * D6b stage 2, the TOOL side at the FULL budget, seed 1 (measured, one process; 2,293 comparisons, unclassified 0): D-CAL-REFUSED
+ * iii:event-create 2 -> 1 (one create with a redirect fault whose input the tool's schema refuses: D-SCHEMA); the tool classes by
+ * `class:tool`, 329 comparisons (D-SCHEMA 288, D-SCHEMA(id) 29, D-UNLISTED 12; no D-SCHEMA(order) in this seed). The declared
+ * fixes' shapes (D-ETAG512 13, D-FIX-HOME, D-CAL-INSPECTED) are the facade side's.
+ */
+const FULL_TOOL_SEED1: Readonly<Record<string, number>> = {
+  'D-SCHEMA:create_event': 133, 'D-SCHEMA:delete_event': 10, 'D-SCHEMA:get_event': 9, 'D-SCHEMA:list_events': 30, 'D-SCHEMA:respond': 11,
+  'D-SCHEMA:update_event': 95, 'D-SCHEMA(id):create_event': 3, 'D-SCHEMA(id):delete_event': 4, 'D-SCHEMA(id):get_event': 9,
+  'D-SCHEMA(id):list_events': 5, 'D-SCHEMA(id):respond': 4, 'D-SCHEMA(id):update_event': 4, 'D-UNLISTED:create_event': 1,
+  'D-UNLISTED:delete_event': 2, 'D-UNLISTED:get_event': 1, 'D-UNLISTED:list_events': 3, 'D-UNLISTED:respond': 1, 'D-UNLISTED:update_event': 4,
+};
 /**
  * The FULL budget's totals as stated (in this file's header and the documentation): each the sum of the per-seed pins
  * above. Asserted in EVERY DEFAULT run (the test of the budgets' sizes), so a stated total cannot drift from the pins, and
@@ -259,12 +331,15 @@ const FULL_JUDGED_PER_SEED: readonly { readonly declared: Readonly<Record<string
 const FULL_TOTALS = {
   comparisons: 13_738,
   perTool: { list_calendars: 1_050, list_events: 3_121, get_event: 1_914, create_event: 2_562, update_event: 2_265, delete_event: 1_625, respond: 1_201 },
-  // 107 declared: D-CAL-REFUSED 49 (32 nested-id probes; 9 create, 7 PUT and 1 DELETE redirects) and D-CAL-INSPECTED 58
-  // (D1 30, D1:old-write-refused:conflict 2, D10 6, D8 20).
+  // 148 declared: D-CAL-REFUSED 49 (32 nested-id probes; 9 create, 7 PUT and 1 DELETE redirects), D-CAL-INSPECTED 38 (D1 30,
+  // D1:old-write-refused:conflict 2, D10 6), D-ETAG512 56 (delete 23, respond 10, update 23), D-SCOPES 5 (per-scope 3,
+  // old-refused-new-allowed 2); D8 20 -> 0 (D-FIX-ALARM). See FULL_JUDGED_PER_SEED.
   declared: pinOf({ 'D-CAL-REFUSED/ii:calendar-probe:path_unmatched': 32, 'D-CAL-REFUSED/iii:event-create:redirect_refused': 9,
     'D-CAL-REFUSED/iii:event-put:redirect_refused': 7, 'D-CAL-REFUSED/iii:event-delete:redirect_refused': 1, 'D-CAL-INSPECTED/D1': 30,
-    'D-CAL-INSPECTED/D1:old-write-refused:conflict': 2, 'D-CAL-INSPECTED/D10': 6, 'D-CAL-INSPECTED/D8': 20 }),
-  inspected: 2_753,
+    'D-CAL-INSPECTED/D1:old-write-refused:conflict': 2, 'D-CAL-INSPECTED/D10': 6, 'D-ETAG512/delete_event:etag_widened': 23,
+    'D-ETAG512/respond:etag_widened': 10, 'D-ETAG512/update_event:etag_widened': 23, 'D-SCOPES/calendar-writes:per-scope': 3,
+    'D-SCOPES/calendar-writes:old-refused-new-allowed': 2 }),
+  inspected: 2_774,
 };
 /**
  * The DEFAULT budget's coverage minimums: three quarters of what it measured when pinned, rounded down (the 'CALDIFF DEFAULT
@@ -352,7 +427,8 @@ function realisticProblems(s: Stats): string[] {
       const name = realisticCell(op, form);
       const v = s.scenarioVerdicts.get(name);
       if (v === undefined) out.push(`${name}: no scenario`);
-      else if (v.verdict !== 'equal') out.push(`${name}: ${v.verdict}`);
+      // Tool side: a form the id grammar refuses ('!' in a name) is refused by both, the tool's before any storage read.
+      else if (v.verdict !== 'equal' && !(TOOL_SIDE && !CORE_FORMS.includes(form) && !v.oldOk && v.verdict.startsWith('D-SCHEMA(id)/'))) out.push(`${name}: ${v.verdict}`);
       else if (CORE_FORMS.includes(form) && !v.oldOk) out.push(`${name}: the old side did not succeed (${v.oldError ?? '?'})`);
     }
   }
@@ -366,12 +442,21 @@ const EQUAL_CONTROLS: readonly (readonly [string, boolean])[] = [
   ['delete-percent-', true], ['realistic-respond-stale-home', false], ['realistic-respond-expired-home', true],
   ['realistic-respond-other-partition-home', true], ['list-shadow-calendar', true], ['fold-text-', true], ['scheme-param-', true],
   ['get-whole-path-accepted', true], ['get-whole-path-no-stray', true], ['get-whole-path-stray-no-dot', true], ['stale-etag-', false],
+  // D6b D-FIX-ALARM (both sides share stripEmailAlarms): the second of two adjacent EMAIL alarms is stripped now, so the
+  // old write over a weak-tag server is refused by the server on both sides alike (was D8:old-write-refused:conflict).
+  ['strict-refused-write-d8-', false],
+  // D6b: the etag bound's edges that both sides treat alike (256: read, then conflict; 513: refused by both).
+  ['etag-len-256-', false], ['etag-len-513-', false],
 ];
 /** The declared scenarios, by name prefix and the `class/shape` prefix each must be declared under (every match). */
 const DECLARED_SCENARIOS: readonly (readonly [string, string])[] = [
   ['strict-fold-', 'D-CAL-INSPECTED/D1'], ['strict-scheme-', 'D-CAL-INSPECTED/D1'], ['get-whole-path-refused', 'D-CAL-REFUSED/ii:event-get:path_double_encoding:R4e'],
-  ['strict-refused-write-d1-', 'D-CAL-INSPECTED/D1:old-write-refused:conflict'], ['strict-refused-write-d8-', 'D-CAL-INSPECTED/D8:old-write-refused:conflict'],
+  ['strict-refused-write-d1-', 'D-CAL-INSPECTED/D1:old-write-refused:conflict'],
   ['strict-refused-write-d9-', 'D-CAL-INSPECTED/D9:old-write-refused:conflict'],
+  // D6b: an etag of 257 or 512 characters (the old bound 256, the new 512).
+  ['etag-len-257-', 'D-ETAG512/'], ['etag-len-512-', 'D-ETAG512/'],
+  // D6b D-FIX-HOME: a cached home of another shape is dropped and discovered once on the new side too.
+  ['list-stale-other-shape', 'D-FIX-HOME/'], ['events-stale-other-shape', 'D-FIX-HOME/'], ['create-default-stale-other-shape', 'D-FIX-HOME/'],
 ];
 function declaredProblems(s: Stats): string[] {
   const out: string[] = [];
@@ -430,9 +515,12 @@ describe('the calendar service against the frozen old service: randomized compar
     // No unclassified difference; every declared class and every shape at its pinned count (no shape outside the lists).
     expect(s.unclassified).toEqual([]);
     expect([...s.declaredShapes.keys()].filter((k) => !SHAPE_KEYS.includes(k))).toEqual([]);
-    expect(shapeCounts(s)).toEqual(DEFAULT_DECLARED);
+    expect(shapeCounts(s)).toEqual(TOOL_SIDE ? TOOL_DECLARED : DEFAULT_DECLARED);
+    // D6b stage 2: the tool layer's own classes (none on the facade side), pinned exactly.
+    console.log(`CALDIFF DEFAULT tool classes: ${JSON.stringify(Object.fromEntries([...s.toolClasses].sort()))}`);
+    expect(Object.fromEntries(s.toolClasses)).toEqual(TOOL_SIDE ? TOOL_STAGE2_PIN : {});
     for (const d of DECLARED_CLASSES) {
-      expect(s.declared.get(d.id) ?? 0, d.id).toBe(d.pinned);
+      expect(s.declared.get(d.id) ?? 0, d.id).toBe(TOOL_SIDE ? SHAPE_KEYS.filter((k) => k.startsWith(`${d.id}/`)).reduce((n, k) => n + TOOL_DECLARED[k]!, 0) : d.pinned);
       expect(d.pinned, `${d.id} = the sum of its shapes`).toBe(SHAPE_KEYS.filter((k) => k.startsWith(`${d.id}/`)).reduce((n, k) => n + DEFAULT_DECLARED[k]!, 0));
     }
     // The judge: every old event body through the real inspector and the independent detector; every refusal explained
@@ -521,7 +609,7 @@ describe('the calendar service against the frozen old service: randomized compar
       s.digests = [];
       await runRandomChunk(seed, 0, 60, s);
       for (const sc of (await coverageScenarios()).slice(0, 12)) await runScenario(sc, s);
-      return { digests: s.digests, declared: s.count(s.declared, ''), unclassified: s.unclassified.length };
+      return { digests: s.digests, declared: s.count(s.declared, '') + s.count(s.toolClasses, ''), unclassified: s.unclassified.length };
     };
     const a = await records(SEEDS[0]!);
     const b = await records(SEEDS[0]!);
@@ -553,7 +641,12 @@ describe('the calendar service against the frozen old service: randomized compar
         seedsRun++;
         expect(s.unclassified).toEqual([]);
         expect([...s.declaredShapes.keys()].filter((k) => !SHAPE_KEYS.includes(k))).toEqual([]);
-        expect(shapeCounts(s)).toEqual(FULL_JUDGED_PER_SEED[i]!.declared);
+        if (!TOOL_SIDE) expect(shapeCounts(s)).toEqual(FULL_JUDGED_PER_SEED[i]!.declared);
+        // Tool side (VITE_DIFF_SIDE=tool): seed 1 only is pinned, apart (the other seeds assert zero unclassified above).
+        else if (i === 0) {
+          expect(shapeCounts(s)).toEqual({ ...FULL_JUDGED_PER_SEED[0]!.declared, 'D-CAL-REFUSED/iii:event-create:redirect_refused': 1 });
+          expect(Object.fromEntries(s.toolClasses)).toEqual(FULL_TOOL_SEED1);
+        }
         expect({ inspected: s.inspected, unexplained: s.inspectorUnexplained, unrefused: s.detectorUnrefused, contradictions: s.judgeContradictions })
           .toEqual({ inspected: FULL_JUDGED_PER_SEED[i]!.inspected, unexplained: [], unrefused: [], contradictions: [] });
         expect(s.maxInFlight).toBe(1);
@@ -938,26 +1031,31 @@ describe('the classifier has teeth', () => {
   });
 
   it('D-CAL-REFUSED at a first request: only that request\'s circuit check is excused, nothing else', async () => {
-    // A cached home of another shape: the old client's first request (the listing) after its circuit check; the new side
-    // refuses the listing before any client call.
-    const c = (await scenarioNamed('list-stale-other-shape')).c;
+    // D6b D-FIX-HOME: a cached home of another shape is no longer refused; the new side drops it and discovers the home
+    // once, as the old code did after its 404, and both sides end with the discovered home cached.
+    const stale = (await scenarioNamed('list-stale-other-shape')).c;
+    const sOld = await runOnce('old', stale, NO_FAULTS);
+    const sNeu = await runOnce('new', stale, NO_FAULTS);
+    const cacheLine = (r: Rec): string => r.after.split('\n').find((l) => l.startsWith('C dav:caldav=')) ?? '';
+    expect([sOld.outcome === sNeu.outcome, cacheLine(sOld).includes('/123/calendars/'), cacheLine(sNeu)]).toEqual([true, true, cacheLine(sOld)]);
+    // A nested id with the home cached (moved here from that scenario): the old client's first request (the probe) after its
+    // circuit check; the new side refuses the probe before any client call.
+    const c = (await scenarioNamed('get-nested-id-breaker-fails')).c;
     const old = await runOnce('old', c, NO_FAULTS);
     const neu = await runOnce('new', c, NO_FAULTS);
     await judgeOldSide(old);
     const entry = old.events.indexOf('E#0');
-    expect(old.events.slice(old.requests[0]!.exchangeAt, entry)).toEqual(['S#2']);
-    expect(old.state.split('\n')[2]).toMatch(/^S#2 checkCircuitFor\(/);
-    expect(classify(old, neu)).toEqual({ kind: 'declared', id: 'D-CAL-REFUSED', shape: 'i:home-list:path_unmatched' });
-    // The old side dropped the stale entry and stored the home it discovered; the new side keeps the stale entry (so every
-    // call that reads it is refused the same way until it expires).
-    const cacheLine = (r: Rec): string => r.after.split('\n').find((l) => l.startsWith('C dav:caldav=')) ?? '';
-    expect([cacheLine(old).includes('/123/calendars/'), cacheLine(neu).includes('/123/oldcalendars/')]).toEqual([true, true]);
+    const window = old.events.slice(old.requests[0]!.exchangeAt, entry);
+    expect(window.length).toBe(1);
+    const k = Number(window[0]!.slice(2));
+    expect(old.state.split('\n')[k]).toMatch(new RegExp(`^S#${k} checkCircuitFor\\(`));
+    expect(classify(old, neu)).toEqual({ kind: 'declared', id: 'D-CAL-REFUSED', shape: 'ii:calendar-probe:path_unmatched' });
     // An EXTRA old-side storage call that is not that circuit check, before the refused request (outside its exchange) or
     // inside it: unclassified. So is a window whose one storage call is another method, or a cut moved to include an
     // earlier event.
-    expect(classify(withOldStateCall(old, 2, 'cacheGet(["dav:caldav"])', false), neu).kind).toBe('unclassified');
-    expect(classify(withOldStateCall(old, 2, 'cacheGet(["dav:caldav"])', true), neu).kind).toBe('unclassified');
-    const renamed: Rec = { ...old, state: old.state.replace(/^S#2 checkCircuitFor\(/m, 'S#2 checkCircuit(') };
+    expect(classify(withOldStateCall(old, k, 'cacheGet(["dav:caldav"])', false), neu).kind).toBe('unclassified');
+    expect(classify(withOldStateCall(old, k, 'cacheGet(["dav:caldav"])', true), neu).kind).toBe('unclassified');
+    const renamed: Rec = { ...old, state: old.state.replace(new RegExp(`^S#${k} checkCircuitFor\\(`, 'm'), `S#${k} checkCircuit(`) };
     expect(classify(renamed, neu).kind).toBe('unclassified');
     const widened: Rec = { ...old, requests: old.requests.map((q, i) => (i === 0 ? { ...q, exchangeAt: q.exchangeAt - 1 } : q)) };
     expect(classify(widened, neu).kind).toBe('unclassified');
@@ -1046,9 +1144,10 @@ describe('the classifier has teeth', () => {
   }, 180_000);
 
   it('D-CAL-REFUSED before a breaker: open, failing and older-credential breakers, each a named sub-shape, strictly', async () => {
-    // The breaker open: the old client answers circuit_open from its check before the listing; the new side refuses the
-    // listing before its client is reached. The request is the control run's (the breaker closed).
-    const open = (await scenarioNamed('list-stale-other-shape-breaker-open')).c;
+    // The breaker open: the old client answers circuit_open from its check before the probe; the new side refuses the
+    // probe before its client is reached. The request is the control run's (the breaker closed). (D6b D-FIX-HOME: moved from
+    // list-stale-other-shape-breaker-open, whose cached home the new side now drops and rediscovers, to the (ii) scenario.)
+    const open = (await scenarioNamed('get-nested-id-breaker-open')).c;
     const oOld = await runOnce('old', open, NO_FAULTS);
     const oNeu = await runOnce('new', open, NO_FAULTS);
     await judgeOldSide(oOld);
@@ -1057,9 +1156,9 @@ describe('the classifier has teeth', () => {
     expect(classify(oOld, oNeu).kind).toBe('unclassified');
     const oControl = await runOnce('old', { ...open, state: { ...open.state, circuit: 'closed' } }, NO_FAULTS);
     await judgeOldSide(oControl);
-    expect(classify(oOld, oNeu, REQUEST_JUDGE, oControl)).toEqual({ kind: 'declared', id: 'D-CAL-REFUSED', shape: 'i:home-list:path_unmatched:breaker-open' });
-    // A control run of another world (a cached home of the declared shape, whose listing the routes admit): unclassified.
-    const otherControl = await runOnce('old', { ...open, state: { ...open.state, cache: 'valid', circuit: 'closed' } }, NO_FAULTS);
+    expect(classify(oOld, oNeu, REQUEST_JUDGE, oControl)).toEqual({ kind: 'declared', id: 'D-CAL-REFUSED', shape: 'ii:calendar-probe:path_unmatched:breaker-open' });
+    // A control run of another world (an event the routes admit): unclassified.
+    const otherControl = await runOnce('old', { ...open, input: JSON.stringify({ eventId: sid('plain.ics') }), state: { ...open.state, circuit: 'closed' } }, NO_FAULTS);
     await judgeOldSide(otherControl);
     expect(classify(oOld, oNeu, REQUEST_JUDGE, otherControl).kind).toBe('unclassified');
     // A new side with one more log line, or an old side whose breaker check changed a table: unclassified.
@@ -1290,6 +1389,14 @@ describe('the legacy guards of the path and header spellings, end to end', () =>
     const { old, neu, verdict } = await compareNamed('update-c1-etag', 0);
     console.log(`CALDIFF c1-etag: old outcome ${old.outcome.split('\n')[0]}; old routes ${old.routes.join(' > ')}; new routes ${neu.routes.join(' > ')}`);
     expect(old.requests.find((q) => q.method === 'PUT')?.headers.find(([h]) => h.toLowerCase() === 'if-match')?.[1]).toBe(C1_ETAG);
+    if (TOOL_SIDE) {
+      // Tool side: the etag argument carries the C1 character, which the tool's schema refuses (invalid_input{etag}) before
+      // any quota, backup, request or log line: D-SCHEMA, not the request checker's refusal of the PUT.
+      expect(neu.outcome).toBe(errorOutcome(new BridgeError('invalid_input', { field: 'etag' })));
+      expect([neu.state, neu.egress, neu.wire, neu.logs, neu.requests.length, neu.timeline]).toEqual(['', '', '', '', 0, 'END']);
+      expect(verdict).toEqual({ kind: 'tool', id: 'D-SCHEMA', shape: 'update_event' });
+      return;
+    }
     expect([neu.outcome, neu.logLines.at(-1)]).toEqual([EXPECTED_OUTCOMES['internal{route_refused}'], refusalLineOf('event-put', 'header_value_control')]);
     expect(methodsOf(neu)).toEqual(expect.arrayContaining(['countQuota', 'putBackup']));
     expect(neu.requests.some((q) => q.method === 'PUT')).toBe(false);
@@ -1338,7 +1445,10 @@ describe('the legacy guards of the path and header spellings, end to end', () =>
 
 describe('the deadline already passed when the next request is one the checker refuses', () => {
   it('the old code answered upstream_unavailable{deadline} silently; the new path refuses: a named sub-shape, strictly', async () => {
-    for (const [name, fault, shape] of [['list-stale-other-shape-deadline-at-start', null, 'i:home-list:path_unmatched:deadline-passed'],
+    // D6b D-FIX-HOME: the (i) row (list-stale-other-shape-deadline-at-start) left this list; the new side no longer refuses a
+    // cached home of another shape (it drops it and discovers, as the old code did), so that scenario is D-FIX-HOME now.
+    // The strict checks below moved from it to the (ii) scenario at the start, with the same steps.
+    for (const [name, fault, shape] of [
       ['get-nested-id-deadline-at-start', null, 'ii:calendar-probe:path_unmatched:deadline-passed'],
       ['get-nested-id-deadline-passes', 0, 'ii:calendar-probe:path_unmatched:deadline-passed'],
       ['get-nested-id-deadline-passes', 1, 'ii:calendar-probe:path_unmatched:deadline-passed']] as const) {
@@ -1349,14 +1459,15 @@ describe('the deadline already passed when the next request is one the checker r
       expect(verdict, `${name} ${fault}`).toEqual({ kind: 'declared', id: 'D-CAL-REFUSED', shape });
     }
     // Strict: no control run, a control run of another world, or an old side whose outcome is not the deadline: not declared.
-    const c = (await scenarioNamed('list-stale-other-shape-deadline-at-start')).c;
+    const c = (await scenarioNamed('get-nested-id-deadline-at-start')).c;
     const old = await runOnce('old', c, NO_FAULTS);
     const neu = await runOnce('new', c, NO_FAULTS);
     const control = await runOnce('old', { ...c, budgetMs: 120_007 }, NO_FAULTS);
     await judgeOldSide(control);
-    expect(classify(old, neu, REQUEST_JUDGE, control)).toEqual({ kind: 'declared', id: 'D-CAL-REFUSED', shape: 'i:home-list:path_unmatched:deadline-passed' });
+    expect(classify(old, neu, REQUEST_JUDGE, control)).toEqual({ kind: 'declared', id: 'D-CAL-REFUSED', shape: 'ii:calendar-probe:path_unmatched:deadline-passed' });
     expect(classify(old, neu).kind).toBe('unclassified');
-    const other = await runOnce('old', { ...c, budgetMs: 120_007, state: { ...c.state, cache: 'valid' } }, NO_FAULTS);
+    // A control run of another world (an event the routes admit).
+    const other = await runOnce('old', { ...c, budgetMs: 120_007, input: JSON.stringify({ eventId: sid('plain.ics') }) }, NO_FAULTS);
     await judgeOldSide(other);
     expect(classify(old, neu, REQUEST_JUDGE, other).kind).toBe('unclassified');
     expect(classify({ ...old, outcome: EXPECTED_OUTCOMES['internal{route_refused}']! }, neu, REQUEST_JUDGE, control).kind).toBe('unclassified');
@@ -1519,7 +1630,9 @@ describe('the independent detector against the real inspector', () => {
       return d?.shape === off ? null : d;
     };
     for (const [shape, name] of [['D1', 'strict-d1-quoted-update'], ['D10', 'strict-d10-begin-text-update'], ['D9', 'strict-d9-cap-101-update'],
-      ['D9S', 'strict-d9s-cap-101-repeated-respond'], ['D8', 'strict-d8-two-adjacent-email-alarms-update']] as const) {
+      // D6b D-FIX-ALARM: D8 moved from strict-d8-two-adjacent-email-alarms-update (equal now: both sides strip both alarms) to
+      // a D8 shape the fix leaves (an EMAIL action after the alarm's first ACTION).
+      ['D9S', 'strict-d9s-cap-101-repeated-respond'], ['D8', 'strict-d8-later-email-action-update']] as const) {
       const s = new Stats();
       const { verdict } = await compareCase((await scenarioNamed(name)).c, NO_FAULTS, s, { detector: without(shape) });
       expect(verdict.kind, name).toBe('unclassified');
@@ -1545,4 +1658,21 @@ describe('the independent detector against the real inspector', () => {
     await runScenario(await scenarioNamed(cell), ok);
     expect(realisticProblems(ok).filter((x) => x.startsWith(`${cell}:`))).toEqual([]);
   }, 60_000);
+});
+
+// VITE_DIFF_SIDE=tool (test/unit/gateway/tool-sides.ts): the new side is the service driven through the tool core. Everything
+// above then runs unchanged against the same frozen old service with the same pinned numbers; this guard shows that calls DO
+// go through runToolCore (a side that silently fell back to the facade for every call would pass the rest).
+describe.runIf(TOOL_SIDE)('the tool side (VITE_DIFF_SIDE=tool) drives calls through the tool core', () => {
+  it('routes at least five calls of the coverage scenarios through runToolCore', async () => {
+    console.log(describeToolSide('calendar (every call of this file before the guard)'));
+    resetToolSideStats();
+    const s = new Stats();
+    for (const sc of await coverageScenarios()) {
+      await compareCase(sc.c, NO_FAULTS, s);
+      if (toolSideStats().routedTotal >= 5) break;
+    }
+    console.log(describeToolSide('calendar'));
+    expect(toolSideStats().routedTotal).toBeGreaterThanOrEqual(5);
+  }, 120_000);
 });

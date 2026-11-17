@@ -232,3 +232,59 @@ describe('canonicalJson and queryHash', () => {
     expectInvalid(() => decodeCursor(c, 'cal', h2), 'cursor');
   });
 });
+
+// D6a: the decoders use the built-ins captured at load (src/core/intrinsics.ts), not the live globals. With the live
+// built-ins they call replaced by stubs that throw, every decoder still answers exactly as before. The stubs are installed
+// and removed synchronously (nothing but the decoders runs while they are in place); the assertions run after.
+import { cursorKindOf, decodeGmailMessageId, decodeM365MessageId, encodeGmailMessageId, encodeM365MessageId, messageAccount } from '../../../src/core/ids';
+
+describe('decoding does not use the live built-ins', () => {
+  it('every decoder answers as before while JSON.parse, Number.isInteger, RegExp exec/test, TextDecoder, decodeURIComponent, Object.keys and Array.isArray throw', () => {
+    const h = '0123456789abcdef';
+    const message = encodeMessageId('INBOX', 7, 9);
+    const m365 = encodeM365MessageId('AAMkAGI2THVSAAA=');
+    const gmail = encodeGmailMessageId('18c3f0a1b2c4d5e6');
+    const event = encodePathId('e1', '/cal/home/ev1.ics');
+    const mailCursor = encodeCursor({ k: 'mail', q: h, f: 'INBOX', uv: 3, u: 5 });
+    const calCursor = encodeCursor({ k: 'cal', q: h, o: 10 });
+    const run = (): unknown[] => {
+      const out: unknown[] = [
+        decodeMessageId(message), messageAccount(message), messageAccount(m365), messageAccount(gmail), messageAccount('nope'),
+        decodeM365MessageId(m365), decodeGmailMessageId(gmail), decodePathId('e1', event),
+        cursorKindOf(mailCursor), cursorKindOf(calCursor), cursorKindOf('p1.AAAA'),
+        decodeCursor(mailCursor, 'mail', h), decodeCursor(calCursor, 'cal', h),
+      ];
+      for (const bad of [() => decodeMessageId('m1.x'), () => decodeCursor(mailCursor, 'cal', h), () => decodeGmailMessageId('mg1.zz')]) {
+        try { bad(); out.push('no error'); } catch (e) { out.push((e as BridgeError).code); }
+      }
+      return out;
+    };
+    const baseline = run();
+    const G = globalThis as unknown as Record<string, unknown>;
+    const targets: readonly (readonly [object, string])[] = [
+      [JSON, 'parse'], [Number, 'isInteger'], [RegExp.prototype, 'exec'], [RegExp.prototype, 'test'], [TextDecoder.prototype, 'decode'],
+      [G, 'TextDecoder'], [G, 'decodeURIComponent'], [Object, 'keys'], [Array, 'isArray'],
+    ];
+    const thrower = (): never => { throw new Error('stubbed built-in used'); };
+    const saved = targets.map(([o, k]) => Object.getOwnPropertyDescriptor(o, k));
+    let stubbed: unknown[] = [];
+    let stubsThrow = 0;
+    let failure: unknown = null;
+    try {
+      targets.forEach(([o, k]) => Object.defineProperty(o, k, { value: thrower, writable: true, configurable: true }));
+      try { JSON.parse('1'); } catch { stubsThrow++; }
+      try { Number.isInteger(1); } catch { stubsThrow++; }
+      try { /a/.test('a'); } catch { stubsThrow++; }
+      try { Object.keys({}); } catch { stubsThrow++; }
+      stubbed = run();
+    } catch (e) {
+      failure = e;
+    } finally {
+      targets.forEach(([o, k], i) => { const d = saved[i]; if (d !== undefined) Object.defineProperty(o, k, d); });
+    }
+    expect(failure).toBeNull();
+    expect(stubsThrow).toBe(4);
+    expect(stubbed).toEqual(baseline);
+    expect(baseline[0]).toEqual({ mailbox: 'INBOX', uidValidity: 7, uid: 9 });
+  });
+});

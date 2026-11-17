@@ -51,7 +51,7 @@ import type { Env } from '../../../../src/core/env';
 import { BridgeError, type ErrorCode, type SafeDetail } from '../../../../src/core/errors';
 import { decodeCursor, decodePathId, encodePathId, queryHash } from '../../../../src/core/ids';
 import { LIMITS } from '../../../../src/core/limits';
-import type { Logger } from '../../../../src/core/log';
+import type { LogFields, Logger } from '../../../../src/core/log';
 import { capFor, type EffectivePolicy } from '../../../../src/core/policy';
 import type { CalendarService, EventFields, EventTimeIn, ListEventsQuery } from '../../../../src/core/services';
 import type { BridgeStateApi } from '../../../../src/core/state';
@@ -505,6 +505,19 @@ function fakeCall(w: World, tl: string[], state: BridgeStateApi, log: Logger, po
     },
   };
   const ctx: CalendarCallContext = {
+    // The call's log: a line reaches the recording logger with its fields in the order the old code wrote them.
+    log: {
+      event: () => { throw new Error('ops.test: unexpected ctx.log.event'); },
+      line: (l) => {
+        const f: LogFields = {};
+        if (l.cid !== false) f.cid = CID;
+        if (l.upstream !== undefined) f.upstream = l.upstream;
+        if (l.decision !== undefined) f.decision = l.decision;
+        if (l.reason !== undefined) f.reason = l.reason;
+        if (l.count !== undefined) f.count = l.count;
+        log[l.level](l.event, f);
+      },
+    },
     async quota(action) {
       tl.push(`# quota ${action}`);
       const limit = capFor(policy(), action);
@@ -609,7 +622,6 @@ async function runNew(w: World, c: Call): Promise<NewRun> {
     cfg, now,
     gate: () => { tl.push('# gate'); return gateView(); },
     finalBody: (ics) => (w.mutator === undefined ? ics : w.mutator(ics)),
-    trace: { log, cid: CID },
   };
   const backupTarget = c.tool === 'update_event' || c.tool === 'delete_event' || c.tool === 'respond' ? c.i.eventId : undefined;
   const side = fakeCall(w, tl, state, log, writePolicy, backupTarget);
@@ -1123,7 +1135,7 @@ async function runNewWithoutSnapshot(c: Call): Promise<NewRun> {
   const policy = requireBindingPolicy({ env, cfg, log }, 'calendar');
   const side = fakeCall(world, tl, state, log, () => policy, c.tool === 'update_event' ? c.i.eventId : undefined);
   const ctx: CalendarCallContext = { ...side.ctx, snapshotOf: () => null, snapshotText: () => null };
-  const opsEnv: CalendarOpsEnv = { cfg, now: recordingClock(tl), gate: () => ({ policy, selfAddresses: cfg.selfAddresses }), finalBody: (s) => s, trace: { log, cid: CID } };
+  const opsEnv: CalendarOpsEnv = { cfg, now: recordingClock(tl), gate: () => ({ policy, selfAddresses: cfg.selfAddresses }), finalBody: (s) => s };
   if (c.tool !== 'update_event') throw new Error('update only');
   try {
     return { tl, value: await updateEventOp(opsEnv, { ...c.i })(ctx, side.conn), decisions: side.decisions, connectorArgs: side.connectorArgs };
@@ -1429,7 +1441,7 @@ describe('rule (j): category errors raised as the old service raised them', () =
     const cfg = parseConfig(env);
     const policy = requireBindingPolicy({ env, cfg, log }, 'calendar');
     const side = fakeCall(world, tl, recordingState(world, tl), log, () => policy, idOf(P));
-    const opsEnv: CalendarOpsEnv = { cfg, now: recordingClock(tl), gate: () => ({ policy, selfAddresses: cfg.selfAddresses }), finalBody: (s) => s, trace: { log, cid: CID } };
+    const opsEnv: CalendarOpsEnv = { cfg, now: recordingClock(tl), gate: () => ({ policy, selfAddresses: cfg.selfAddresses }), finalBody: (s) => s };
     const readOnlyConn = { ...side.conn, createEvent: undefined, putEvent: undefined, deleteEvent: undefined } as unknown as Checked<CalendarConnector>;
     const built = buildNewEvent({ summary: 'x', ...WHEN }, { cfg, nowMs: T0, gate: { policy, selfAddresses: cfg.selfAddresses } });
     for (const op of [
@@ -1466,7 +1478,7 @@ describe('rule (k): the address a create answers must be the event it asked for,
     const cfg = parseConfig(env);
     const policy = requireBindingPolicy({ env, cfg, log }, 'calendar');
     const side = fakeCall(world, tl, recordingState(world, tl), log, () => policy, undefined);
-    const opsEnv: CalendarOpsEnv = { cfg, now: recordingClock(tl), gate: () => ({ policy, selfAddresses: cfg.selfAddresses }), finalBody: (s) => s, trace: { log, cid: CID } };
+    const opsEnv: CalendarOpsEnv = { cfg, now: recordingClock(tl), gate: () => ({ policy, selfAddresses: cfg.selfAddresses }), finalBody: (s) => s };
     const restoreUuid = patchUuid(tl);
     const built = ((): ReturnType<typeof buildNewEvent> => {
       try {

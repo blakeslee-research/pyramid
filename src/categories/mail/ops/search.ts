@@ -8,11 +8,12 @@
 // read from another folder (compared by container local id, which is equal exactly when sameFolder holds), then EXAMINE,
 // UID SEARCH and the listing FETCH (the connector's search), then the envelopes and the next cursor (the presenter).
 import { BridgeError } from '../../../core/errors';
-import type { MailEnvelope, Page } from '../../../core/services';
+import type { Page } from '../../../core/services';
 import type { CallContext, Checked, LocalId, MailCapability } from '../../../gateway/contract';
 import { packMailboxLocal } from '../../../protocols/imap/local-id';
 import type { MailConnector, MailPageRequest, MailQuery } from '../dto';
-import { presentSearchPage } from '../present/icloud';
+import { presentSearchPage, type MailEnvelopeOut } from '../present/icloud';
+import { resolveMailFolderRef, type MailFolderRef } from './folders';
 
 /**
  * What the old service's search validation produced (its `search` before withImapSession, src/mail/service.ts:770-794
@@ -23,6 +24,13 @@ import { presentSearchPage } from '../present/icloud';
  */
 export interface MailSearchArgs {
   readonly folder: string;
+  /**
+   * D6b stage 2: the folder as the tool layer classified it (a role, an exact mailbox name or a container local id), resolved
+   * against the session's listing with no role interpretation of an exact name (resolveMailFolderRef). Absent (every call that
+   * does not come through the tool layer): `folder` is resolved as it always was. `folder` stays the text the caller gave,
+   * which is what the query hash and the cursor are bound to.
+   */
+  readonly folderRef?: MailFolderRef;
   readonly terms: { readonly from?: string; readonly to?: string; readonly subject?: string; readonly text?: string };
   readonly since?: string;
   readonly before?: string;
@@ -54,8 +62,10 @@ function queryOf(container: LocalId, a: MailSearchArgs): MailQuery {
 }
 
 /** One page of envelopes, newest first (the old service's MailService.search, inside the session). */
-export async function searchMail(_ctx: CallContext<MailCapability>, conn: Checked<MailConnector>, a: MailSearchArgs): Promise<Page<MailEnvelope>> {
-  const container = await conn.resolveContainer({ ref: a.folder, field: 'folder' });
+export async function searchMail(_ctx: CallContext<MailCapability>, conn: Checked<MailConnector>, a: MailSearchArgs): Promise<Page<MailEnvelopeOut>> {
+  const container = a.folderRef !== undefined
+    ? await resolveMailFolderRef(conn, a.folderRef, 'folder', { fresh: false })
+    : await conn.resolveContainer({ ref: a.folder, field: 'folder' });
   // The old service: `!sameFolder(cursor.f, mailbox)`. Container local ids are equal exactly when sameFolder holds; a cursor folder
   // that has no local id (a lone surrogate) names no listed folder, as sameFolder said.
   if (a.cursor !== null && packMailboxLocal(a.cursor.f) !== container.local) throw new BridgeError('invalid_input', { field: 'cursor' });
@@ -64,5 +74,6 @@ export async function searchMail(_ctx: CallContext<MailCapability>, conn: Checke
     position: a.cursor === null ? null : { f: a.cursor.f, uv: a.cursor.uv, u: a.cursor.u },
   };
   const found = await conn.search(queryOf(container.local, a), page);
-  return presentSearchPage(found, a.queryHash, a.includeSnippets);
+  // The tool layer (the only caller that passes a folder reference) also gets the received time.
+  return presentSearchPage(found, a.queryHash, a.includeSnippets, a.folderRef !== undefined);
 }

@@ -1,15 +1,20 @@
-// D4c-mail-1 (plan §2.9 item 4; owner decision 2026-11-13: OBSERVE FIRST): the once-per-isolate realm observation in
-// createServices (src/services/registry.ts), which is on the LIVE path (built for every tool call). Pinned here:
+// D4c-mail-1 (plan §2.9 item 4; owner decision 2026-11-13: OBSERVE FIRST): the once-per-isolate realm observation, on
+// the LIVE path (every MCP request that lists a category tool builds a call state). D6b stage 1 moved it from
+// createServices (src/services/registry.ts) to the tool layer (src/gateway/tools.ts observeRealmOnce), which runs it when
+// a request's call state is first built, at the same moment createServices ran it. Each "call" below is what
+// createServices did, in its order: the observation, then the service groups over the per-call view (`legacyServices`).
+// Pinned here:
 //  - a clean realm writes no line, on the first call and on every later call;
 //  - a replaced captured built-in writes EXACTLY ONE closed-code line per isolate, however many calls follow, and only
 //    the closed fields (cid, reason `realm_tampered`, the number of changed entries) — the line is checked as the real
 //    logger writes it;
 //  - the observation never throws: not when the logger throws, not when the check itself throws;
-//  - createServices returns the same services either way, and the observation reads nothing of `deps` (the reads of the
-//    first call, which observes, equal the reads of a later call, which does not).
-// "Once per isolate" is module state, so each case imports a FRESH registry module graph (vi.resetModules), which is what
-// a new isolate evaluates. The fresh graph captures its intrinsics at import (a pristine realm), and only then does a
-// case replace a built-in; every replaced global is restored in a `finally`.
+//  - the same services are built either way, and the observation reads nothing of `deps` (the reads of the first call,
+//    which observes, equal the reads of a later call, which does not);
+//  - buildServer is where it runs on the live path: the first request that lists a category tool observes, once.
+// "Once per isolate" is module state, so each case imports a FRESH tool-layer module graph (vi.resetModules), which is
+// what a new isolate evaluates. The fresh graph captures its intrinsics at import (a pristine realm), and only then does
+// a case replace a built-in; every replaced global is restored in a `finally`.
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { env as runtimeEnv } from 'cloudflare:workers';
 import { makeDeps } from '../../../src/app';
@@ -19,7 +24,7 @@ import type { Env } from '../../../src/core/env';
 import { realmIntact } from '../../../src/core/intrinsics';
 import type { Logger } from '../../../src/core/log';
 import type { Services } from '../../../src/services/registry';
-import { captureLogger, TEST_VARS, testServiceContext } from '../../fakes/test-deps';
+import { captureLogger, TEST_VARS, testScope, testServiceContext } from '../../fakes/test-deps';
 
 const INTRINSICS_PATH = '../../../src/core/intrinsics';
 type CreateServices = (deps: AppDeps, sctx: ServiceContext) => Services;
@@ -30,10 +35,18 @@ function appDeps(): AppDeps {
   return makeDeps(env, parseConfig(env), captureLogger().log);
 }
 
-/** createServices of a fresh module graph: a new isolate's view of the registry and its intrinsics. */
+/** What createServices did, over a tool-layer module graph: the observation, then every group over the per-call view. */
+function callOf(m: typeof import('../../../src/gateway/tools')): CreateServices {
+  return (deps, sctx) => {
+    m.observeRealmOnce(sctx.log, sctx.correlationId);
+    return m.legacyServices({ deps, scope: testScope({ correlationId: sctx.correlationId }), nonce: 'realm-obs' }, { sctx });
+  };
+}
+
+/** The "call" of a fresh module graph: a new isolate's view of the tool layer and its intrinsics. */
 async function freshCreateServices(): Promise<CreateServices> {
   vi.resetModules();
-  return (await import('../../../src/services/registry')).createServices;
+  return callOf(await import('../../../src/gateway/tools'));
 }
 
 /** Which groups exist (the services themselves are fresh objects per call). */
@@ -60,7 +73,7 @@ afterEach(() => {
 });
 afterAll(() => expect(realmIntact()).toEqual({ intact: true }));
 
-describe('createServices: the once-per-isolate realm observation', () => {
+describe('the tool layer: the once-per-isolate realm observation', () => {
   it('a clean realm: no line on the first call or on any later call; the services are built as before', async () => {
     const createServices = await freshCreateServices();
     const cap = captureLogger();
@@ -136,7 +149,7 @@ describe('createServices: the once-per-isolate realm observation', () => {
       ...(await importOriginal<typeof import('../../../src/core/intrinsics')>()),
       realmIntact: () => { checks++; throw new Error('check failed'); },
     }));
-    const { createServices } = await import('../../../src/services/registry');
+    const createServices = callOf(await import('../../../src/gateway/tools'));
     const cap = captureLogger();
     const first = createServices(appDeps(), testServiceContext(cap.log));
     const second = createServices(appDeps(), testServiceContext(cap.log));
@@ -159,5 +172,16 @@ describe('createServices: the once-per-isolate realm observation', () => {
     expect(firstReads.length).toBeGreaterThan(0);
     expect(groups(s1)).toEqual(groups(s2));
     expect(tamperLines(cap.lines)).toHaveLength(1);
+  });
+
+  it('on the live path it runs in buildServer: the first request that lists a category tool observes, once per isolate', async () => {
+    vi.resetModules();
+    const { buildServer } = await import('../../../src/mcp/server');
+    const cap = captureLogger();
+    const deps = { ...appDeps(), log: cap.log };
+    await withReplacedBuiltIn(() => {
+      for (let i = 0; i < 3; i++) buildServer({ deps, scope: testScope({ correlationId: `cid-build-${i}` }), nonce: 'realm-obs' });
+    });
+    expect(cap.lines).toEqual(['{"level":"error","event":"internal_error","cid":"cid-build-0","reason":"realm_tampered","count":1}']);
   });
 });

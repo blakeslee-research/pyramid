@@ -1,6 +1,7 @@
 // Opaque ids and cursors (DESIGN §6.2). Every decode re-validates every field.
 import { b64urlDecode, b64urlEncode, sha256Hex } from './crypto';
 import { BridgeError } from './errors';
+import { isArray, hasOwnProperty, isInteger, jsonParse, jsonStringify, keys as objectKeys, regExpTest, utf8Decode } from './intrinsics';
 
 export type MessageId = string;    // 'm1.' + b64url(utf8 mailbox) + '.' + uidValidity + '.' + uid
 export type CalendarId = string;   // 'k1.' + b64url(collection path exactly as in the server's href)
@@ -30,15 +31,14 @@ export const ID_PATTERNS: {
 };
 
 const UINT32_MAX = 4_294_967_295;
-const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function isUint32Positive(n: number): boolean {
-  return Number.isInteger(n) && n >= 1 && n <= UINT32_MAX;
+  return isInteger(n) && n >= 1 && n <= UINT32_MAX;
 }
 
 function decodeUtf8B64(s: string): string | null {
   try {
-    return utf8Decoder.decode(b64urlDecode(s));
+    return utf8Decode(b64urlDecode(s), { fatal: true, ignoreBOM: true });
   } catch {
     return null;
   }
@@ -56,7 +56,7 @@ export function encodeMessageId(mailbox: string, uidValidity: number, uid: numbe
 /** Throws invalid_input{field:'id'} unless the id is well-formed. */
 export function decodeMessageId(id: string): { mailbox: string; uidValidity: number; uid: number } {
   const bad = (): never => { throw new BridgeError('invalid_input', { field: 'id' }); };
-  if (typeof id !== 'string' || !ID_PATTERNS.message.test(id)) return bad();
+  if (typeof id !== 'string' || !regExpTest(ID_PATTERNS.message, id)) return bad();
   const parts = id.split('.');
   if (parts.length !== 4) return bad();
   const uidValidity = Number(parts[2]);
@@ -70,9 +70,9 @@ export function decodeMessageId(id: string): { mailbox: string; uidValidity: num
 /** The account a well-formed message id of any account belongs to; null when it matches none of the patterns. */
 export function messageAccount(id: unknown): MailAccount | null {
   if (typeof id !== 'string') return null;
-  if (ID_PATTERNS.message.test(id)) return 'icloud';
-  if (ID_PATTERNS.m365Message.test(id)) return 'm365';
-  if (ID_PATTERNS.gmailMessage.test(id)) return 'gmail';
+  if (regExpTest(ID_PATTERNS.message, id)) return 'icloud';
+  if (regExpTest(ID_PATTERNS.m365Message, id)) return 'm365';
+  if (regExpTest(ID_PATTERNS.gmailMessage, id)) return 'gmail';
   return null;
 }
 
@@ -91,9 +91,9 @@ export function encodeM365MessageId(graphId: string): M365MessageId {
 /** Throws invalid_input{field} unless the id is a well-formed Microsoft 365 message id. */
 export function decodeM365MessageId(id: string, field = 'id'): string {
   const bad = (): never => { throw new BridgeError('invalid_input', { field }); };
-  if (typeof id !== 'string' || !ID_PATTERNS.m365Message.test(id)) return bad();
+  if (typeof id !== 'string' || !regExpTest(ID_PATTERNS.m365Message, id)) return bad();
   const graphId = decodeUtf8B64(id.slice(4));
-  if (graphId === null || !GRAPH_ID_RE.test(graphId)) return bad();
+  if (graphId === null || !regExpTest(GRAPH_ID_RE, graphId)) return bad();
   return graphId;
 }
 
@@ -104,7 +104,7 @@ export function encodeGmailMessageId(gmailId: string): GmailMessageId {
 
 /** Throws invalid_input{field} unless the id is a well-formed Gmail message id. */
 export function decodeGmailMessageId(id: string, field = 'id'): string {
-  if (typeof id !== 'string' || !ID_PATTERNS.gmailMessage.test(id)) throw new BridgeError('invalid_input', { field });
+  if (typeof id !== 'string' || !regExpTest(ID_PATTERNS.gmailMessage, id)) throw new BridgeError('invalid_input', { field });
   return id.slice(4);
 }
 
@@ -113,7 +113,7 @@ const PATH_PATTERN: Record<PathKind, RegExp> = { k1: ID_PATTERNS.calendar, e1: I
 const PATH_FIELD: Record<PathKind, string> = { k1: 'calendarId', e1: 'eventId', c1: 'id' };
 
 /** Own keys only: `'__proto__' in PATH_PATTERN` is true and would reach Object.prototype. */
-const isPathKind = (kind: unknown): kind is PathKind => typeof kind === 'string' && Object.prototype.hasOwnProperty.call(PATH_PATTERN, kind);
+const isPathKind = (kind: unknown): kind is PathKind => typeof kind === 'string' && hasOwnProperty(PATH_PATTERN, kind);
 
 export function encodePathId(kind: PathKind, path: string): string {
   if (!isPathKind(kind) || typeof path !== 'string' || path.length === 0) throw new BridgeError('internal');
@@ -126,7 +126,7 @@ export function encodePathId(kind: PathKind, path: string): string {
 export function decodePathId(kind: PathKind, id: string): string {
   const field = isPathKind(kind) ? PATH_FIELD[kind] : 'id';
   const bad = (): never => { throw new BridgeError('invalid_input', { field }); };
-  if (!isPathKind(kind) || typeof id !== 'string' || !PATH_PATTERN[kind].test(id)) return bad();
+  if (!isPathKind(kind) || typeof id !== 'string' || !regExpTest(PATH_PATTERN[kind], id)) return bad();
   const path = decodeUtf8B64(id.slice(3));
   if (path === null || path.length === 0) return bad();
   return path;
@@ -155,31 +155,31 @@ export function encodeCursor(s: CursorState): string {
 const HASH_RE = /^[0-9a-f]{16}$/;
 
 function validCursorFields(s: Record<string, unknown>, kind: CursorKind): boolean {
-  const keys = Object.keys(s).sort().join(',');
+  const keys = objectKeys(s).sort().join(',');
   if (kind === 'mail') {
     if (keys !== 'f,k,q,u,uv') return false;
     const f = s.f;
-    return typeof f === 'string' && f.length > 0 && f.length <= MAX_CURSOR_FOLDER_CHARS && !/[\u0000\r\n]/.test(f)
+    return typeof f === 'string' && f.length > 0 && f.length <= MAX_CURSOR_FOLDER_CHARS && !regExpTest(/[\u0000\r\n]/, f)
       && typeof s.uv === 'number' && isUint32Positive(s.uv)
       && typeof s.u === 'number' && isUint32Positive(s.u);
   }
   if (kind === 'graph' || kind === 'gmail') {
     if (keys !== 'f,k,q,t') return false;
     const f = s.f;
-    return typeof f === 'string' && f.length > 0 && f.length <= MAX_CURSOR_FOLDER_CHARS && !/[\u0000-\u001f\u007f]/.test(f)
-      && typeof s.t === 'string' && PAGE_TOKEN_RE.test(s.t);
+    return typeof f === 'string' && f.length > 0 && f.length <= MAX_CURSOR_FOLDER_CHARS && !regExpTest(/[\u0000-\u001f\u007f]/, f)
+      && typeof s.t === 'string' && regExpTest(PAGE_TOKEN_RE, s.t);
   }
   if (keys !== 'k,o,q') return false;
-  return typeof s.o === 'number' && Number.isInteger(s.o) && s.o >= 0 && s.o <= 1_000_000;
+  return typeof s.o === 'number' && isInteger(s.o) && s.o >= 0 && s.o <= 1_000_000;
 }
 
 /** The kind a cursor claims (for routing only: decodeCursor still validates it in full); null when unreadable. */
 export function cursorKindOf(c: unknown): CursorKind | null {
-  if (typeof c !== 'string' || !ID_PATTERNS.cursor.test(c)) return null;
+  if (typeof c !== 'string' || !regExpTest(ID_PATTERNS.cursor, c)) return null;
   const json = decodeUtf8B64(c.slice(3));
   if (json === null) return null;
   try {
-    const k: unknown = (JSON.parse(json) as { k?: unknown } | null)?.k;
+    const k: unknown = (jsonParse(json) as { k?: unknown } | null)?.k;
     return k === 'mail' || k === 'cal' || k === 'card' || k === 'graph' || k === 'gmail' ? k : null;
   } catch {
     return null;
@@ -189,30 +189,35 @@ export function cursorKindOf(c: unknown): CursorKind | null {
 /** Throws invalid_input{field:'cursor'} on any malformation or kind/query mismatch. */
 export function decodeCursor(c: string, kind: CursorKind, queryHash: string): CursorState {
   const bad = (): never => { throw new BridgeError('invalid_input', { field: 'cursor' }); };
-  if (typeof c !== 'string' || !ID_PATTERNS.cursor.test(c)) return bad();
+  if (typeof c !== 'string' || !regExpTest(ID_PATTERNS.cursor, c)) return bad();
   const json = decodeUtf8B64(c.slice(3));
   if (json === null) return bad();
   let parsed: unknown;
   try {
-    parsed = JSON.parse(json);
+    parsed = jsonParse(json);
   } catch {
     return bad();
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return bad();
+  if (typeof parsed !== 'object' || parsed === null || isArray(parsed)) return bad();
   const s = parsed as Record<string, unknown>;
-  if (s.k !== kind || typeof s.q !== 'string' || !HASH_RE.test(s.q) || s.q !== queryHash) return bad();
+  if (s.k !== kind || typeof s.q !== 'string' || !regExpTest(HASH_RE, s.q) || s.q !== queryHash) return bad();
   if (!validCursorFields(s, kind)) return bad();
   return s as CursorState;
 }
 
-/** Canonical JSON: object keys sorted recursively, `undefined` dropped (as JSON.stringify), top-level `omit` keys removed. */
+/**
+ * Canonical JSON: object keys sorted recursively, `undefined` dropped (as JSON.stringify), top-level `omit` keys removed.
+ * D6b: the array test, the key list and the serializer are the captured built-ins (src/core/intrinsics.ts), so a later
+ * reassignment of `Array.isArray`, `Object.keys` or `JSON.stringify` cannot change a query hash; the output is unchanged
+ * for every input.
+ */
 export function canonicalJson(value: unknown, omit: readonly string[] = []): string {
   const norm = (v: unknown, top: boolean): unknown => {
-    if (Array.isArray(v)) return v.map((x) => (x === undefined ? null : norm(x, false)));
+    if (isArray(v)) return v.map((x) => (x === undefined ? null : norm(x, false)));
     if (v !== null && typeof v === 'object') {
       const o = v as Record<string, unknown>;
       const out: Record<string, unknown> = {};
-      for (const k of Object.keys(o).sort()) {
+      for (const k of objectKeys(o).sort()) {
         if (top && omit.includes(k)) continue;
         const x = o[k];
         if (x === undefined || typeof x === 'function' || typeof x === 'symbol') continue;
@@ -222,7 +227,7 @@ export function canonicalJson(value: unknown, omit: readonly string[] = []): str
     }
     return v;
   };
-  return JSON.stringify(norm(value, true)) ?? 'null';
+  return jsonStringify(norm(value, true)) ?? 'null';
 }
 
 /** 16 hex of sha256(canonical JSON: sorted keys, no cursor/limit). */

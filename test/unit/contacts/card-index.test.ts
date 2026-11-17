@@ -2,13 +2,12 @@
 // PHOTO stripping, summaries and local search matching.
 import { describe, expect, it } from 'vitest';
 import { secretFingerprint } from '../../../src/core/secrets';
-import { CardDav } from '../../../src/contacts/carddav';
 import {
   groupNamesFor, matchesQuery, normalizeSearch, parseSummary, prepareQuery, summarize, syncIndex, type PersonSummary,
-} from '../../../src/contacts/card-index';
+} from '../../../src/categories/contacts/index';
+import { runContactsCall } from '../../../src/gateway/contacts-call';
 import { DavClient } from '../../../src/dav/client';
 import { davCircuitPort, LEGACY_ACCOUNT } from '../../../src/gateway/account-state';
-import { discoverHome } from '../../../src/dav/discovery';
 import { FakeDav } from '../../fakes/fake-dav';
 import { FakeState } from '../../fakes/fake-state';
 import { createTestDeps, TEST_PASSWORD, type TestDeps } from '../../fakes/test-deps';
@@ -16,11 +15,16 @@ import { APPLE_CARD, APPLE_UID, GROUP_CARD, simpleCard, withInlinePhoto } from '
 
 const BOOK = '/123/carddavhome/card/';
 
+// The sync runs through the contacts call entry (the real iCloud CardDAV connector behind the checked connector and the
+// connector handles), as the service's search does.
 function setup(dav: FakeDav, state?: FakeState): { t: TestDeps; sync: () => ReturnType<typeof syncIndex> } {
   const t = createTestDeps({ dav, ...(state !== undefined ? { state } : {}) });
   const client = new DavClient({ egress: t.egress, service: 'carddav', circuit: davCircuitPort(t.deps.state, LEGACY_ACCOUNT, () => secretFingerprint(t.env, 'APPLE_APP_PASSWORD')), log: t.log, sctx: t.sctx });
-  const cardDav = new CardDav(client, () => discoverHome(client, 'carddav', t.deps.state), t.log);
-  return { t, sync: () => syncIndex({ cardDav, state: t.deps.state, log: t.log, cid: t.sctx.correlationId }) };
+  return {
+    t,
+    sync: () => runContactsCall(t.deps, t.sctx, { tool: 'contacts_search', kind: 'read', dav: client },
+      (ctx, conn) => syncIndex({ conn, ctx })),
+  };
 }
 
 function seed(dav: FakeDav, n: number): string[] {

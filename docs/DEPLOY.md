@@ -15,7 +15,7 @@ Commands use `pnpm exec wrangler …` because Wrangler is a project dependency. 
 
 > ⚠️ **Before you start: the agent-exfiltration warning.** Any other internet-capable tool or connector that is active in the same agent session as this bridge can carry data read through the bridge out of your control. The bridge cannot prevent that. Read [SECURITY.md](SECURITY.md) and decide in step 4 which read capabilities you actually want.
 
-Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · 18 Updating a live deployment: D4c-0c (remove) · 19 Updating a live deployment: D4c-mail-1 (realm) · 20 Updating a live deployment: D4c-mail-2 (iCloud mail category) · 21 Updating a live deployment: D4c-mail-3 (linked mail, enforcing) · 22 Updating a live deployment: D4c-mail-4 (unsubscribe and message bodies) · 23 Updating a live deployment: D4c-calendar (calendar category, enforcing) · Security checklist
+Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · 18 Updating a live deployment: D4c-0c (remove) · 19 Updating a live deployment: D4c-mail-1 (realm) · 20 Updating a live deployment: D4c-mail-2 (iCloud mail category) · 21 Updating a live deployment: D4c-mail-3 (linked mail, enforcing) · 22 Updating a live deployment: D4c-mail-4 (unsubscribe and message bodies) · 23 Updating a live deployment: D4c-calendar (calendar category, enforcing) · 24 Updating a live deployment: D4c-contacts (contacts category, enforcing) · 25 Updating a live deployment: D6a (storage and kit) · 26 Updating a live deployment: D6b (the tool surface) · Security checklist
 
 ---
 
@@ -1404,9 +1404,123 @@ Then sign in with a passkey. The old calendar service returns, with the checker 
 ### Still owed
 
 - **`calendar_respond`** is the one calendar tool your scripted calendar test of 2026-11-15 did not cover; [LIVE-TEST.md](LIVE-TEST.md) item 5.9 has an optional check. A real send, a message over 4 MiB and linked work accounts have also never been exercised live.
-- **Contacts** still run on the old path, with the checker only logging; they move in the contacts update.
+- **Contacts** still run on the old path, with the checker only logging; they move in the contacts update. *(2026-11-17: they moved in D4c-contacts, section 24.)*
 - The cached home that is never re-discovered for 24 hours, and the email-alarm helper that skips the alarm after each one it removes, are owed fixes ([GATEWAY-CONTRACTS.md C§23.13](GATEWAY-CONTRACTS.md#c2313-open-notes-and-what-this-step-does-not-close)).
 - Section 22's owed items are unchanged.
+
+## 24. Updating a live deployment: D4c-contacts (contacts category, enforcing)
+
+This section is for a deployment that runs D4c-calendar (section 23, commit `60195b3`). D4c-contacts moves the four contacts tools onto the same connector layer ([GATEWAY-DESIGN.md §13.7](GATEWAY-DESIGN.md#137-expand-then-contract-sequence-decision-13); what was built is in [GATEWAY-CONTRACTS.md C§24](GATEWAY-CONTRACTS.md#c24-amendments-from-the-d4c-contacts-build)). The request checker, which has only logged contact requests until now, **refuses** one outside its declared list before it leaves; every update or delete of a contact must match the reading and the backup taken in the same call, and every updated card body is checked. **What you and the AI client see stays the same.** Nothing stored changes: no schema, id, cursor or setting, and a contact Claude creates still carries the old marker line.
+
+### What changes for the caller
+
+Five things the old code allowed are refused now (each needs something unusual; the logs of 2026-11-11 to 2026-11-17 show 23 contacts calls, all fine):
+
+- **A cached address-book home of another shape**: contacts calls fail until the cache entry expires (24 hours); it is not re-discovered.
+- **An id whose path is of another shape or whose name the guards refuse**: the call fails with the route-refusal error. A contact iCloud itself lists under such a name still appears in `contacts_search`, but reading, updating or deleting it fails.
+- **A write that iCloud redirects to another path, owner or service**: refused, nothing is sent there.
+- **A change or delete whose read of the contact came back without an entity tag**: refused before the backup (iCloud always sends one).
+- **A first search of about 19,000 or more changed contacts** (more than 1,000 requests in one call) fails once with the route-refusal error; what it already indexed stays, so the next search continues.
+- **A card body the contact check refuses** (a changed provenance line, or a dropped email, phone, URL, address or UID on a contact you made in Apple Contacts): none is expected.
+
+The contacts tools now also **accept** second-format ids (`c2.icloud.…`) on input; nothing emits them.
+
+### Deploy
+
+Prerequisite: D4c-calendar is deployed and section 23's checks passed. No new variable, secret or setting. Save the AI client's account information output, and a `contacts_search` result (no query), as the "before". Deploy from a **clean checkout of the commit that adds this section**, run `pnpm run deploy:checked` and note the **rollback target** (the D4c-calendar version) and the UTC time it prints. The rehearsal pairs D4c-calendar (commit `60195b3`) with this tree, both schema v5, and must end with a line that reads `rehearsal: OK — D4c-calendar -> D4c-contacts -> D4c-calendar -> D4c-contacts on one persisted store`. If it names D4c-mail-4 or `e06082c` instead, you are not deploying the commit that adds this section: stop.
+
+### Verify, in this order
+
+Stop and roll back at the first real failure. **Correct means exactly what it looked like before this deploy.**
+
+1. **Sign in on the owner page with a passkey.** The storage-schema line still reads v5. The account information is identical to your saved copy.
+2. **Search contacts** with no query, then by a name: the same contacts as your saved result and as Contacts shows, groups not listed. **Open one contact** you made in Apple Contacts: its fields, labels and groups as in Contacts, `createdByBridge` false.
+3. **Create a test contact with a non-ASCII name**, search for it and open it (`createdByBridge` true), add a phone number, then delete it. Each step succeeds, your devices show it appear, change and disappear, and `/owner` shows a backup for the change and for the delete.
+
+### Check the logs
+
+Watch with `pnpm exec wrangler tail`, as in section 15. **Healthy:** each step shows its `"event":"tool_call"` line with the contacts tool's name and `"code":"ok"`. The one new kind of line is the handle's refusal line of section 23, now with a contacts route (`book-list`, `multiget`, `card-get`, `card-create`, `card-put`, `card-delete`): `"code":"route_refused"` (rule `path_unmatched` and similar; `requests_capped` for the large first sync) or `host_refused`, or `inspector_refused` on `card-put`. **Such a line means a contacts request or body was stopped before it left.** Roll back and report one that a check above produced, or that follows a call that worked before (with its time and the step; the line carries no address, path, tag or content). A refusal for one oddly named contact or one odd body is the change listed above: report it, no rollback needed unless a check failed. Also roll back and report an `"event":"internal_error"` line naming `icloud-contacts`.
+
+### Rolling back D4c-contacts
+
+**If every contacts call fails, roll back at once**: that is a cached home or a path shape the checker refuses (not dropped for up to 24 hours). Roll back **one step**, to the version `deploy:checked` printed:
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+Then sign in with a passkey. The old contacts service returns, with the checker logging CardDAV requests again. **There is nothing to undo**: no schema change (still v5), no new Durable Object method, no change to ids, cursors or entity tags, the discovery cache keeps its key (`dav:carddav`) and value, and backups and daily counters are the same rows. After a rollback the `c2.icloud.…` ids are refused as before. **Never roll back further than one step** (see [Rolling back](#rolling-back)).
+
+### Still owed
+
+The contacts owed list is in [GATEWAY-CONTRACTS.md C§24.8](GATEWAY-CONTRACTS.md#c248-owed); [LIVE-TEST.md](LIVE-TEST.md) item 6.6 is the longer check. Section 23's owed items are unchanged.
+
+## 25. Updating a live deployment: D6a (storage and kit)
+
+This section is for a deployment that runs D4c-contacts (section 24, commit `807b30d`). D6a is the first of the two deploys of the new tool surface, and **nothing you or the AI client see changes**: the same tools, results, errors, ids and log lines. It adds two storage methods (`cursorPut`, `cursorTake`) that nothing calls yet, makes the id decoders use the captured built-ins, moves the category log lines onto one interface, and lets each connector declaration list which input fields its errors may name ([GATEWAY-CONTRACTS.md C§25](GATEWAY-CONTRACTS.md#c25-amendments-from-the-d6a-build)). No schema change (still v5), no new variable, secret or setting, and no id or cursor form changes.
+
+It can go out **directly after section 24**, each from its own commit, contacts first: deploy D4c-contacts, check it as section 24 says, then deploy D6a.
+
+### Deploy
+
+Prerequisite: D4c-contacts is deployed and section 24's checks passed. Deploy from a **clean checkout of the commit that adds this section**, run `pnpm run deploy:checked` and note the **rollback target** (the D4c-contacts version) and the UTC time it prints. The rehearsal pairs D4c-contacts (commit `807b30d`) with this tree, both schema v5, and must end with a line that reads `rehearsal: OK — D4c-contacts -> D6a -> D4c-contacts -> D6a on one persisted store`. If it names D4c-calendar or `60195b3` instead, you are not deploying the commit that adds this section: stop. To run it alone: `REHEARSAL_PREVIOUS_REF=807b30d pnpm run test:rehearsal`.
+
+### Verify
+
+1. **Sign in on the owner page with a passkey.** The storage-schema line still reads v5; the account information is identical to your saved copy from section 24.
+2. **Make one call per family**: `mail_search` with a small limit, `calendar_list_events` for a day you know, and `contacts_search` with a name. Each gives what it gave before.
+
+### Check the logs
+
+Watch with `pnpm exec wrangler tail`. **Healthy:** each call shows its `"event":"tool_call"` line with `"code":"ok"`, and **no new kind of line and no new error line** (in particular no `connector_error` line). There is nothing to see for the cursor methods, which have no caller.
+
+### Rolling back D6a
+
+Roll back **one step**, to the version `deploy:checked` printed (D4c-contacts, commit `807b30d`):
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+Then sign in with a passkey. **There is nothing to undo**: no schema change, nothing the old code reads is written differently, and no cursor row is written (nothing calls `cursorPut`); the old code never reads the `cursors` table, so a row left by later code would stay unread (the rehearsal runs with one present).
+
+## 26. Updating a live deployment: D6b (the tool surface)
+
+D6b is the visible half of the new tool surface ([GATEWAY-CONTRACTS.md C§26](GATEWAY-CONTRACTS.md#c26-amendments-from-the-d6b-build); the reference is [TOOLS.md](TOOLS.md)). The tools now take and return accounts, ids and cursors in a new form, `accounts_list` is new, and `account_info` is reshaped. Inside the Worker nothing stored changes form: no schema change (still v5), no new variable, secret or setting; the new things stored are paging-cursor rows (kept one hour) and, on a contact Claude creates, the line `X-PYRAMID-CREATED:1`. It also ships two storage methods that nothing calls yet.
+
+**Prerequisite: section 25 (D6a) is live and its checks passed.** D6b is the first caller of the cursor methods D6a shipped; deployed before D6a it would fail every paging call.
+
+### What changes for the caller
+
+- **20 tools** (new: `accounts_list`). Read tools search every account you can use and answer `{items, sources, partial, nextCursor}`; **every write needs `account`** (for you today: `icloud`).
+- Every item and result names its `account`; outcome sentences name it ("Sent from iCloud."); ids and cursors are in a new form.
+- An **old id or `p1.` cursor is refused** with `stale_id` ("Search again for current ids."); a read tool given the old `account` argument is refused with a hint to use `accounts`.
+- `account_info` moves the mail address under its account and drops `capabilities`, `mailAccounts` and the top-level `health`.
+- Small fixes: a contact's birthday without a year reads `--MM-DD`; an event with two email alarms can be updated; a contact update or delete that loses to a `conflict` costs no daily write; etags may be 512 characters; a refused cached calendar or contacts home is dropped and found again.
+
+### Deploy, then start a new conversation
+
+Deploy from a **clean checkout of the commit that adds this section**, run `pnpm run deploy:checked` and note the **rollback target** (the D6a version) and the UTC time it prints. The rehearsal pairs D6a (commit `24c834c`) with this tree, both schema v5, and must end with a line that reads `rehearsal: OK — D6a -> D6b -> D6a -> D6b on one persisted store`. If it names D4c-contacts or `807b30d` instead, you are not deploying the commit that adds this section: stop. To run it alone: `REHEARSAL_PREVIOUS_REF=24c834c pnpm run test:rehearsal`.
+
+**After the deploy, and after any rollback, start a new conversation in Claude.** A conversation started before keeps the old tool list: its writes lack `account` and its ids are in the old format, so they are refused (`stale_id` with a hint, or `invalid_input` naming `account`) and nothing is changed. Sign in on the owner page with a passkey first.
+
+### Verify (the steps are [LIVE-TEST.md](LIVE-TEST.md) section 11)
+
+Stop and roll back at the first real failure. **Correct** means: `accounts_list` lists `icloud` (and `m365`, `gmail` if configured); one search, one read by id and one write **with `account`** in each of mail, calendar and contacts work and carry `account` and `tags`; an old id answers `stale_id`; a second page with `nextCursor` works; the storage-schema line still reads v5.
+
+### Check the logs
+
+With `pnpm exec wrangler tail`: each call shows its `"event":"tool_call"` line with `"code":"ok"` (or the expected refusal, such as `stale_id` for the old-id check). **No new error line**: in particular no `"event":"internal_error"` and no `state_method_missing`. Roll back on one that a check above produced.
+
+### Rolling back D6b
+
+Roll back **one step**, to the version `deploy:checked` printed (D6a, commit `24c834c`), then start a new conversation:
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+**Keeps working:** every id Claude holds in the new form that names iCloud still decodes in D6a, and stored rows (idempotency, audit, backups) are in the old form already. **Stops working:** `p2.` cursors (refused; page again), the new arguments (`accounts`, `tags`, `account` on writes: `unknown_field`) and `accounts_list` (unknown tool). Cursor rows left behind are swept by D6a; contacts created in between keep their marker and stay protected. Never roll back further than one step.
 
 ---
 

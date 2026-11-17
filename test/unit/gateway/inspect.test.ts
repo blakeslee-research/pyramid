@@ -28,8 +28,8 @@ const run = (s: InspectorSpec, req = REQ, inputs = INPUTS, now = clock()) => run
 const outcome = (o: ReturnType<typeof runInspector>) => (o.ok ? 'ok' : { code: o.error.code, reason: o.error.detail.reason, rule: o.rule });
 
 describe('the registry', () => {
-  it('the production registry holds exactly the calendar category\'s ics-participants (D4c-calendar; vcard-contact arrives with D4c-contacts)', () => {
-    expect(INSPECTORS.ids).toEqual(['ics-participants']);
+  it('the production registry holds exactly the calendar category\'s ics-participants (D4c-calendar) and the contacts category\'s vcard-contact (D4c-contacts)', () => {
+    expect(INSPECTORS.ids).toEqual(['ics-participants', 'vcard-contact']);
     expect(Object.isFrozen(INSPECTORS)).toBe(true);
   });
 
@@ -56,7 +56,7 @@ describe('the registry', () => {
 
 describe('fail closed', () => {
   it('an unknown inspector id → internal{inspector_refused}', () => {
-    expect(outcome(runInspector(INSPECTORS, 'vcard-contact', REQ, INPUTS, clock()))).toEqual({ code: 'internal', reason: 'inspector_refused', rule: 'inspector_unknown' });
+    expect(outcome(runInspector(INSPECTORS, 'json-body', REQ, INPUTS, clock()))).toEqual({ code: 'internal', reason: 'inspector_refused', rule: 'inspector_unknown' });   // D4c-contacts: vcard-contact is registered now; any other name stays unknown
     expect(outcome(runInspector(createInspectorRegistry([spec(() => ({ ok: true }))]), 'other-one', REQ, INPUTS, clock()))).toMatchObject({ rule: 'inspector_unknown' });
     expect(outcome(runInspector({ ids: ['test-inspector'] }, 'test-inspector', REQ, INPUTS, clock()))).toMatchObject({ rule: 'inspector_unknown' });   // a forged registry
   });

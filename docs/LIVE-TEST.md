@@ -11,6 +11,7 @@ Every item has an **Expected** result and a line for what you **Observed**. Fill
 - **Where the checks run.** You call tools by asking Claude (chat first, then Duet) in plain language, for example *"call mail_list_folders"*. Use a session with this connector and **no other network-capable tools** (see the warning in [SECURITY.md](SECURITY.md)).
 - **Watch the logs.** Keep `pnpm exec wrangler tail` open in a terminal from section 3 on.
 - **Never paste** the app-specific password, setup token or client secret into a chat. Whenever an item says "change the secret", do it in your own terminal.
+- **Since the tool-surface update (D6b) Claude must name the account** (`icloud`) in every write and may pass `accounts` or `tags` to a read; it learns the ids from `accounts_list`. A conversation started before that deploy cannot do this: **start a new conversation** before section 4 and before section 11. Ids in results are the new `m2.`, `k2.`, `e2.`, `c2.` forms.
 - **Order matters** a little: sections 1–3 first (they establish the connection), then item 4.0, then the rest.
 - **Remember to undo** the temporary configuration changes some items ask for (they say so).
 
@@ -172,7 +173,7 @@ Use test messages. "Ask Claude" means ask in plain language; the tool name is in
 
 - [ ] **4.1 `account_info`**
   - **Do:** ask for `account_info`.
-  - **Expected:** `capabilities` match your switches; `outboundAllowlist` is exactly what you configured; `mailAddress`, `ownerTimeZone` and `nowLocal` are right; `limits` lists all seven daily caps (`sendPerDay`, `draftsPerDay`, `mailUpdatesPerDay`, `mailTrashPerDay`, `calendarWritesPerDay`, `contactWritesPerDay`, `deletesPerDay`) as `null`, because the shipped configuration sets none (a number appears only for a cap you added); `usageToday` is near zero on a fresh day (it is counted even with no cap); `health.circuitOpen` is `false` and `health.configProblems` is empty.
+  - **Expected:** the listed tools match your switches; `outboundAllowlist` is exactly what you configured; `accounts[0].address` (the account `icloud`), `ownerTimeZone` and `nowLocal` are right; `limits["account:icloud"]` lists all seven daily caps (`sendPerDay`, `draftsPerDay`, `mailUpdatesPerDay`, `mailTrashPerDay`, `calendarWritesPerDay`, `contactWritesPerDay`, `deletesPerDay`) as `null`, because the shipped configuration sets none (a number appears only for a cap you added); `usageToday["account:icloud"]` is near zero on a fresh day (it is counted even with no cap); `accounts[0].health.circuitOpen` is `false` and `configProblems` is empty. (Before D6b: `capabilities`, `mailAddress` and a top-level `health`.)
   - **If it fails:** use the problem codes in [OPERATIONS.md](OPERATIONS.md#configuration-problem-codes-account_info-and-owner).
   - Observed: ______________________________
 
@@ -385,6 +386,14 @@ Use disposable contacts, ideally one created in Apple Contacts with a custom lab
   - **If it fails:** a missing backup is a safety-net failure; stop deleting and report.
   - Observed: ______________________________
 
+- [ ] **6.6 After the contacts update: everything as before, nothing refused** (all contacts tools; SEC-46, SEC-76, SEC-108, SEC-113)
+  - **Why:** since D4c-contacts ([DEPLOY.md section 24](DEPLOY.md#24-updating-a-live-deployment-d4c-contacts-contacts-category-enforcing)) the contacts tools run on the connector layer, and the request checker refuses contact requests outside its declared list instead of only logging them. Nothing you see should change, apart from the rare refusals DEPLOY.md section 24 lists under "What changes for the caller".
+  - **Do:** before the update, save a `contacts_search` result with no query; after it, repeat the search and compare. Open one contact made in Apple Contacts (`createdByBridge` false). Create a test contact with a **non-ASCII name** (for example "Zoë Müller-Test") and one email, search for it by a part of the name, open it (`createdByBridge` true), add a phone number keeping the email, then try to replace its email with another one on a contact made in Apple Contacts (6.3 step 2, still refused), and finally delete the test contact and look at its backup on `/owner`.
+  - **Expected:** every result as before the update; the non-ASCII name comes back exactly as written, on your devices too; one backup per change and delete; in `wrangler tail`, no `"event":"upstream"` line with a contacts `"route"` (`book-list`, `multiget`, `card-get`, `card-create`, `card-put`, `card-delete`) and a `"code"` such as `route_refused`, `host_refused` or `inspector_refused`.
+  - **If it fails:** a contacts call that worked before now fails, or such a refusal line appears: roll back as DEPLOY.md section 24 says (at once if every contacts call fails) and report the line.
+  - **Not covered here:** an upper-case `.VCF` card name (no test reads one through multiget, [GATEWAY-CONTRACTS.md C§24.5](GATEWAY-CONTRACTS.md#c245-proof-and-its-limits)); if Apple Contacts has any, note whether they appear in a search.
+  - Observed: ______________________________
+
 ## 7. Concurrency, lifetime and Duet
 
 - [ ] **7.1 Connect from Duet** (U-2)
@@ -427,7 +436,7 @@ Use disposable contacts, ideally one created in Apple Contacts with a custom lab
 
 - [ ] **8.1 A wrong app-specific password trips the circuit breaker; restoring it closes the breaker**
   - **Do:** in your own terminal run `pnpm exec wrangler secret put APPLE_APP_PASSWORD` and enter a deliberately wrong value. Make mail calls from Claude. Then run the same command and enter the **real** password again.
-  - **Expected:** calls first return `upstream_auth_failed`; after three failures in a row, `circuit_open` (no further Apple traffic; `account_info` shows `health.circuitOpen: true`; the owner page shows the breaker **OPEN**; the log shows a `circuit` event with `reason: "opened"`). After you restore the secret, the breaker closes by itself and calls work again.
+  - **Expected:** calls first return `upstream_auth_failed`; after three failures in a row, `circuit_open` (no further Apple traffic; `account_info` shows `circuitOpen: true` in the account's `health`; the owner page shows the breaker **OPEN**; the log shows a `circuit` event with `reason: "opened"`). After you restore the secret, the breaker closes by itself and calls work again.
   - **If it fails:** a breaker that stays open after the secret is restored: click **Reset** on `/owner` and record it. Do not repeat the test: each failure is a real login attempt against Apple.
   - Observed: ______________________________
 
@@ -493,8 +502,8 @@ Run these for each provider you set up in [DEPLOY.md §14](DEPLOY.md#14-optional
   - Observed: ______________________________
 
 - [ ] **10.4 Read through the funnel** (U-24)
-  - **Do:** switch the account on (`CAP_*_MAIL_READ = "true"`, deploy). From Claude: `account_info`; *"List my <account> mail folders"*; *"Search my <account> inbox for unread mail from last week"*; open one result; search with a word from a subject; open a message with a large attachment (over 4 MB) and one with a small text attachment, and read the small attachment.
-  - **Expected:** `mailAccounts` shows the account with `"linked": true`. Folders, search and messages match what Outlook / Gmail show; reading does **not** mark the message read; results are inside the `⟦untrusted⟧` envelope; the large message shows its body with `attachmentsComplete: false`; the small attachment is readable.
+  - **Do:** switch the account on (`CAP_*_MAIL_READ = "true"`, deploy). From Claude: `accounts_list`; *"List my <account> mail folders"* (`accounts: ["<account>"]`); *"Search my <account> inbox for unread mail from last week"*; open one result; search with a word from a subject; open a message with a large attachment (over 4 MB) and one with a small text attachment, and read the small attachment.
+  - **Expected:** `accounts_list` shows the account with `status: "ok"` (not `not_linked`). Folders, search and messages match what Outlook / Gmail show; reading does **not** mark the message read; results are inside the `⟦untrusted⟧` envelope; the large message shows its body with `attachmentsComplete: false`; the small attachment is readable.
   - **If it fails:** a wrong or missing `sizeBytes` on Microsoft 365, or a keyword search that misses obvious matches: record it (U-24).
   - Observed: ______________________________
 
@@ -520,6 +529,48 @@ Run these for each provider you set up in [DEPLOY.md §14](DEPLOY.md#14-optional
   - **Do:** after 10.4 (a folder listing, a search with a second page, opening a message and reading an attachment, per provider), search the captured output and the dashboard logs for the session for: `"code":"route_refused"` and `"code":"host_refused"` (including `"reason":"requests_capped"`); `"reason":"connector_output_invalid"`, `"reason":"connector_error"`, `"reason":"core_error_altered"` and `"reason":"core_error_detail_dropped"`, each with `"connector":"graph-mail"` or `"connector":"gmail-mail"`; and `"code":"skip_malformed"` and `"code":"page"` with `"connector":"graph-mail"`.
   - **Expected:** none of them. (A `"reason":"status"` line from `graph` or `gmail` is a provider error answer and is explained by the tool's result.)
   - **If it fails:** copy each line with its time and the call that produced it, and report it. If work-mail reads that should work fail, switch the account off (`CAP_*_MAIL_READ = "false"`, deploy) until a fix deploy, usually to the connector's declaration or the connector, is ready. A `skip_malformed` or `page` line with folders missing from the listing is reported the same way.
+  - Observed: ______________________________
+
+---
+
+## 11. The tool surface (D6b)
+
+Run these once after the D6b deploy ([DEPLOY.md section 26](DEPLOY.md#26-updating-a-live-deployment-d6b-the-tool-surface)), in a **new conversation**, with `pnpm exec wrangler tail` open. The tool reference is [TOOLS.md](TOOLS.md). Nothing here needs a work account; with one linked, also repeat 11.2 with `tags: ["work"]`.
+
+- [ ] **11.1 `accounts_list` and a fresh tool list**
+  - **Do:** in a new conversation ask for `accounts_list`, then for the list of the bridge's tools.
+  - **Expected:** `icloud` is listed with label "iCloud", tag `personal`, status `ok`, and per category the access you configured (`read-write-send` for mail with send on); `tags` is `["personal"]` (plus `work` if a work account is configured). 20 tools are listed when every family is on (19 plus `accounts_list`); each write tool has a required `account`; no description names an account.
+  - **If it fails:** a tool list that still shows tools without `account` is a conversation from before the deploy: start a new one. `accounts_list` missing: the old version is running.
+  - Observed: ______________________________
+
+- [ ] **11.2 One search, one read by id and one write with `account` in each family**
+  - **Do:** *"Search my inbox for mail from the last week"*; open one result; save a draft (`mail_draft`, `account: "icloud"`). *"What is on my calendar next week?"*; open one event; create a throw-away event with `account`, then delete it with its etag. *"Find <a contact>"*; open it; create a throw-away contact with `account`, update a field with its etag, then delete it.
+  - **Expected:** searches answer `{items, sources, partial, nextCursor}` with one `ok` source `icloud` and `partial: false`; every item and every result carries `account: "icloud"` (items and by-id results also `tags`), right after `id` (first when there is no `id`); ids start `m2.icloud.`, `e2.icloud.`, `k2.icloud.`, `c2.icloud.`; outcome sentences name iCloud ("Created in iCloud.", "Deleted from iCloud. …"); the draft, event and contact appear in Apple Mail, Calendar and Contacts and the deletions disappear. The created contact's card carries `X-PYRAMID-CREATED:1` (visible in the owner-page backup `.vcf` of its later change) and reads `createdByBridge: true`.
+  - **If it fails:** `invalid_input` naming `account` or `cross_account_reference`: the id belongs to another account or the write has no `account`. Anything else: record the error and the log line.
+  - Observed: ______________________________
+
+- [ ] **11.3 An old id answers `stale_id`**
+  - **Do:** ask Claude to call `mail_get` with an id of the old form (for example one from an earlier saved result, starting `m1.`), and `mail_search` with a `cursor` starting `p1.`.
+  - **Expected:** `stale_id` with `reason: "legacy_format"` and the hint "Search again for current ids."; nothing is read. A read tool given `account: "icloud"` answers `invalid_input` (`field: "account"`, `reason: "unknown_field"`) with a hint to use `accounts`.
+  - **If it fails:** an old id that works means the old code is running.
+  - Observed: ______________________________
+
+- [ ] **11.4 Paging with a cursor**
+  - **Do:** search with `limit: 2` (a folder with at least 5 messages), then pass `nextCursor` back as `cursor` with the same arguments, until it is `null`. Then pass the same cursor with a different `folder`, and a made-up `p2.AAAAAAAAAAAAAAAAAAAAAA`.
+  - **Expected:** pages continue without repeats or gaps, newest first, and the last has `nextCursor: null`; a cursor with other arguments, and the made-up one, answer `invalid_input` with `field: "cursor"`. Reusing an earlier page's cursor works again (a cursor is not used up) until it is an hour old.
+  - **If it fails:** a repeated or skipped message, or `state_method_missing` in the log (the cursor methods of the previous step are not live): roll back and report.
+  - Observed: ______________________________
+
+- [ ] **11.5 A move against a fresh folder listing, and `folder` forms** (U-3)
+  - **Do:** `mail_list_folders`, then `mail_update` with `moveTo` set to the `f2.` id of your throw-away folder, and `mail_search` with `folder` set to a role (`sent`, in capitals) and to the throw-away folder's exact name.
+  - **Expected:** the move succeeds and returns a `newId`; the search answers for the role and for the name; `moveTo` of an `f2.` id naming Drafts or Sent is refused with `gate_refused` (`protected_folder`).
+  - **If it fails:** a refused move of a folder that exists: record the folder name and the error.
+  - Observed: ______________________________
+
+- [ ] **11.6 The logs show nothing new that is wrong**
+  - **Do:** search the captured output and the dashboard logs of 11.1 to 11.5 for `"event":"internal_error"`, `"code":"internal"`, `state_method_missing`, `route_refused` and `connector_error`.
+  - **Expected:** none. Each step shows its `"event":"tool_call"` line with `"code":"ok"` except the deliberate refusals (11.3, 11.4: `stale_id`, `invalid_input`).
+  - **If it fails:** copy each line with its time and the call that produced it, and report it; roll back if a check above failed because of it.
   - Observed: ______________________________
 
 ---

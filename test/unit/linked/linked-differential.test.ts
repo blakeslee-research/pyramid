@@ -148,18 +148,19 @@ import { LINK_MARKERS } from '../../../src/core/link-render';
 import * as NL from '../../fixtures/mail/mime/newsletters';
 import { encodeCursor, encodeM365MessageId } from '../../../src/core/ids';
 import { statusError } from '../../../src/gateway/oauth/access';
+import { describeToolSide, resetToolSideStats, TOOL_SIDE, toolSideStats } from '../gateway/tool-sides';
 import {
-  BASIC_ROOTS, checkerAnswer, checkerRefuses, CID, classify, coverageScenarios, describeStats, errorOutcome, expectedRebuild, faultsForB,
-  formsOf, FULL_CASES_PER_CHUNK, FULL_CHUNKS_PER_SEED, gmsg, graphWorld, indexForm, INDEX_IDS, LINES, linkAsNewCodeReadsIt, LIVE_SIDE,
+  BASIC_ROOTS, checkerAnswer, checkerRefuses, CID, classify, compareCase, coverageScenarios, describeStats, errorOutcome, expectedRebuild, faultsForB,
+  formsOf, FULL_CASES_PER_CHUNK, FULL_CHUNKS_PER_SEED, gmsg, graphWorld, indexForm, INDEX_IDS, LINES, linkAsNewCodeReadsIt, NEW_SIDE,
   matchingClasses, needsRebuiltRun, NO_FAULTS, okOutcome, ORACLE_SIDE, pathOf, REC_FIELDS, REQ_FAULTS, runOnce, runRandomChunk, runScenario,
   scenario, SEEDS, STATE_FAULTS, Stats, TOOLS, PROVIDERS, verbatimPath, newsletterScenarios, NL_LONG_VALUE, NL_LONG_VALUE_REBUILT_EXPECTED,
-  bodyEdgeScenarios, NL_NOTE_MAILTO_EXPECTED,
+  bodyEdgeScenarios, NL_NOTE_MAILTO_EXPECTED, fixAttClass,
   type CaseLike, type CaseSpec, type DeclaredClass, type Faults, type Rec, type Side,
 } from './differential-harness';
 
 const BUDGET: 'default' | 'full' = (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_LINKED_DIFF_BUDGET === 'full' ? 'full' : 'default';
-/** Side B: the live modules, the facades. */
-const SIDE_B: Side = LIVE_SIDE;
+/** Side B: the live modules, the facades (with VITE_DIFF_SIDE=tool: the same modules driven through the tool core). */
+const SIDE_B: Side = NEW_SIDE;
 
 const DEFAULT_SEEDS = 2;
 const DEFAULT_CASES = 150;
@@ -184,21 +185,66 @@ const DEFAULT_PIN = {
  *  newsletter scenarios added their 56 and 16,349 before the body edge scenarios added their 17 (none refused; the tests
  *  'the newsletter scenarios' and 'the body edge scenarios' pin the 56 and the 17). */
 const DEFAULT_TRAFFIC = { apiRequests: 16366, refused: 261, by: { 'D-INDEX-FORM': 24, 'D-R3': 113, 'D-REFUSED': 124 } as Record<string, number>, refusalLines: 107 };
-/** The FULL budget per seed: comparisons, classes, the stale-token form and the rebuilt runs (the header gives times). */
+/**
+ * D6b stage 2, the TOOL side (VITE_DIFF_SIDE=tool, projectToLegacy), pinned separately. Against DEFAULT_PIN: D-LOG 45 → 44
+ * (one case's input is refused by the tool schema first: D-SCHEMA); and the stage-2 classes (harness stage2Class):
+ * D-SCHEMA, inputs the tool schema refuses (bad maxChars, since, limit, unknown keys, malformed ids), refused invalid_input
+ * with no effect; D-SCHEMA(id), ids the schema's shape admits that the tool layer's decoder refuses, the old side refusing
+ * too; D-ROLE, an m365 search for a role word the account lacks: not_found{folder} → unsupported{folder_role_missing} (plan
+ * section 2 row 4). The traffic: the old requests refused by the real checker in D-SCHEMA comparisons are accounted for by
+ * the new side sending none.
+ */
+const TOOL_DEFAULT_PIN = {
+  comparisons: 2924,
+  classes: {
+    'D-DANGLE': 153, 'D-GMAIL-DATE': 1, 'D-INDEX-FORM': 47, 'D-LOG': 44, 'D-OUTPUT-INVALID': 1, 'D-PROTO-NAME': 4, 'D-R3': 119, 'D-R3+D-DANGLE': 1,
+    'D-R3+D-LOG': 2, 'D-R3+D-REFUSED': 2, 'D-REFUSED': 116, 'D-ROLE': 17, 'D-SCHEMA': 125, 'D-SCHEMA(id)': 4,
+  } as Record<string, number>,
+  staleTokens: 2,
+  rebuiltRuns: 3,
+};
+const TOOL_DEFAULT_TRAFFIC = { apiRequests: 16366, refused: 261, by: { 'D-INDEX-FORM': 24, 'D-R3': 113, 'D-REFUSED': 124 } as Record<string, number>, refusalLines: 107 };
+/** The FULL budget per seed: comparisons, classes, the stale-token form and the rebuilt runs (the header gives times).
+ *  D6b stage 2 added one class to every seed, D-FIX-ATT (harness fixAttClass): the binary-attachment refusal of mail_get_attachment
+ *  gained a fixed hint, so an `attachment` comparison whose old outcome is unsupported{binary_attachment} and whose new outcome is
+ *  exactly that plus the hint differs in that one field and nothing else: 12, 1, 12, 5, 5, 13 comparisons (m365 and gmail; the
+ *  DEFAULT budget reaches none). Nothing else moved: the comparisons and every other count are the pre-stage-2 pins. */
 const FULL_PER_SEED: readonly { readonly comparisons: number; readonly classes: Record<string, number>; readonly staleTokens: number; readonly rebuiltRuns: number }[] = [
-  { comparisons: 15_618, staleTokens: 13, rebuiltRuns: 123, classes: { 'D-DANGLE': 665, 'D-GMAIL-DATE': 12, 'D-INDEX-FORM': 149, 'D-LOG': 181, 'D-LOG+D-DANGLE': 3,
+  { comparisons: 15_618, staleTokens: 13, rebuiltRuns: 123, classes: { 'D-DANGLE': 665, 'D-FIX-ATT': 12, 'D-GMAIL-DATE': 12, 'D-INDEX-FORM': 149, 'D-LOG': 181, 'D-LOG+D-DANGLE': 3,
     'D-PROTO-NAME': 27, 'D-R3': 1165, 'D-R3+D-DANGLE': 77, 'D-R3+D-LOG': 29, 'D-R3+D-REFUSED': 70, 'D-REFUSED': 312 } },
-  { comparisons: 15_588, staleTokens: 18, rebuiltRuns: 94, classes: { 'D-DANGLE': 677, 'D-GMAIL-DATE': 5, 'D-INDEX-FORM': 174, 'D-LOG': 165, 'D-LOG+D-DANGLE': 2,
+  { comparisons: 15_588, staleTokens: 18, rebuiltRuns: 94, classes: { 'D-DANGLE': 677, 'D-FIX-ATT': 1, 'D-GMAIL-DATE': 5, 'D-INDEX-FORM': 174, 'D-LOG': 165, 'D-LOG+D-DANGLE': 2,
     'D-PROTO-NAME': 13, 'D-R3': 1034, 'D-R3+D-DANGLE': 109, 'D-R3+D-LOG': 20, 'D-R3+D-REFUSED': 70, 'D-REFUSED': 265 } },
-  { comparisons: 15_900, staleTokens: 5, rebuiltRuns: 135, classes: { 'D-DANGLE': 654, 'D-GMAIL-DATE': 12, 'D-INDEX-FORM': 169, 'D-LOG': 143, 'D-LOG+D-DANGLE': 1,
+  { comparisons: 15_900, staleTokens: 5, rebuiltRuns: 135, classes: { 'D-DANGLE': 654, 'D-FIX-ATT': 12, 'D-GMAIL-DATE': 12, 'D-INDEX-FORM': 169, 'D-LOG': 143, 'D-LOG+D-DANGLE': 1,
     'D-PROTO-NAME': 25, 'D-R3': 1434, 'D-R3+D-DANGLE': 79, 'D-R3+D-LOG': 32, 'D-R3+D-REFUSED': 72, 'D-REFUSED': 339 } },
-  { comparisons: 15_323, staleTokens: 7, rebuiltRuns: 103, classes: { 'D-DANGLE': 713, 'D-GMAIL-DATE': 8, 'D-INDEX-FORM': 148, 'D-LOG': 181, 'D-LOG+D-DANGLE': 1,
+  { comparisons: 15_323, staleTokens: 7, rebuiltRuns: 103, classes: { 'D-DANGLE': 713, 'D-FIX-ATT': 5, 'D-GMAIL-DATE': 8, 'D-INDEX-FORM': 148, 'D-LOG': 181, 'D-LOG+D-DANGLE': 1,
     'D-PROTO-NAME': 26, 'D-R3': 1161, 'D-R3+D-DANGLE': 67, 'D-R3+D-LOG': 18, 'D-R3+D-REFUSED': 37, 'D-REFUSED': 309 } },
-  { comparisons: 15_236, staleTokens: 8, rebuiltRuns: 74, classes: { 'D-DANGLE': 611, 'D-GMAIL-DATE': 15, 'D-INDEX-FORM': 145, 'D-LOG': 162, 'D-LOG+D-DANGLE': 2,
+  { comparisons: 15_236, staleTokens: 8, rebuiltRuns: 74, classes: { 'D-DANGLE': 611, 'D-FIX-ATT': 5, 'D-GMAIL-DATE': 15, 'D-INDEX-FORM': 145, 'D-LOG': 162, 'D-LOG+D-DANGLE': 2,
     'D-PROTO-NAME': 14, 'D-R3': 908, 'D-R3+D-DANGLE': 80, 'D-R3+D-LOG': 10, 'D-R3+D-REFUSED': 76, 'D-REFUSED': 275 } },
-  { comparisons: 15_446, staleTokens: 21, rebuiltRuns: 73, classes: { 'D-DANGLE': 595, 'D-GMAIL-DATE': 12, 'D-INDEX-FORM': 185, 'D-LOG': 152, 'D-PROTO-NAME': 11,
+  { comparisons: 15_446, staleTokens: 21, rebuiltRuns: 73, classes: { 'D-DANGLE': 595, 'D-FIX-ATT': 13, 'D-GMAIL-DATE': 12, 'D-INDEX-FORM': 185, 'D-LOG': 152, 'D-PROTO-NAME': 11,
     'D-R3': 1181, 'D-R3+D-DANGLE': 79, 'D-R3+D-LOG': 34, 'D-R3+D-REFUSED': 69, 'D-REFUSED': 316 } },
 ];
+
+/**
+ * D6b stage 2, the TOOL side at the FULL budget, seed 1 only (measured, one process; unclassified 0; the comparisons are the
+ * facade side's 15,618). Against FULL_PER_SEED[0]: D-DANGLE 665 -> 663, D-LOG 181 -> 178, D-PROTO-NAME 27 -> 26, D-R3 1,165 ->
+ * 1,156 and rebuilt runs 123 -> 132 (comparisons the tool side's own classes take first: the tool schema refuses their input,
+ * or a role word the account lacks answers differently), and the tool side's own classes: D-SCHEMA 1,045 (inputs the tool schema
+ * refuses: bad ids, limits, since, unknown keys, malformed cursors), D-SCHEMA(id) 8, D-ROLE 25 (a role word the account lacks:
+ * unsupported{folder_role_missing}) and D-CURSOR-LONG 21: two generated m365 searches (#942, #1343) with their fault variants,
+ * each with a forged p1 cursor carrying a 4,000-character page token (5,421-5,427 characters). Today's code takes a p1 cursor up
+ * to 8,192 characters; a `p2.` row never holds a position over 4,096 (plan section 3 and risk 4: the cap could truncate a real
+ * Graph skiptoken), so no handle can stand for such a cursor and the core refuses the one the projection mints, as a malformed
+ * stored state, invalid_input{cursor}, before any storage call, request or log line (nothing is sent upstream). D-FIX-ATT 12 is
+ * the facade side's.
+ */
+const TOOL_FULL_SEED1 = {
+  comparisons: 15_618, staleTokens: 13, rebuiltRuns: 132,
+  classes: {
+    'D-CURSOR-LONG': 21, 'D-DANGLE': 663, 'D-FIX-ATT': 12, 'D-GMAIL-DATE': 12, 'D-INDEX-FORM': 149, 'D-LOG': 178, 'D-LOG+D-DANGLE': 3,
+    'D-PROTO-NAME': 26, 'D-R3': 1156, 'D-R3+D-DANGLE': 77, 'D-R3+D-LOG': 29, 'D-R3+D-REFUSED': 70, 'D-REFUSED': 312, 'D-ROLE': 25,
+    'D-SCHEMA': 1045, 'D-SCHEMA(id)': 8,
+  } as Record<string, number>,
+};
 
 function coverage(s: Stats): Record<string, number> {
   const outcomeHas = (sub: string): number => { let n = 0; for (const [k, v] of s.outcomes) if (k.includes(sub)) n += v; return n; };
@@ -265,7 +311,9 @@ describe('linked mail: the frozen copies against the live modules, randomized co
     expect(s.unclassifiedCount).toBe(0);
     expect(s.decoratorLinesB).toBe(0);
     expect(s.cappedLinesB).toBe(0);
-    expect({ comparisons: s.comparisons, classes: Object.fromEntries(s.classes), staleTokens: s.staleTokens, rebuiltRuns: s.rebuiltRuns }).toEqual(DEFAULT_PIN);
+    console.log(`LDIFF DEFAULT forms: ${JSON.stringify(Object.fromEntries([...s.forms].filter(([k]) => /^D-(SCHEMA|ROLE)/.test(k)).sort()))}`);
+    console.log(`LDIFF DEFAULT traffic: ${JSON.stringify({ apiRequests: s.oldApiRequests, refused: s.oldRefused, by: Object.fromEntries(s.oldRefusedBy), refusalLines: s.refusalLinesChecked })}`);
+    expect({ comparisons: s.comparisons, classes: Object.fromEntries(s.classes), staleTokens: s.staleTokens, rebuiltRuns: s.rebuiltRuns }).toEqual(TOOL_SIDE ? TOOL_DEFAULT_PIN : DEFAULT_PIN);
     // The old side's traffic: every API request it sent was put to the real checker; each one refused belongs to a
     // comparison whose class accounts for the new side not sending it; every refusal line of the new side in a refusal
     // class is reproduced by the real checker; the new side sent nothing the checker refuses.
@@ -273,7 +321,7 @@ describe('linked mail: the frozen copies against the live modules, randomized co
     expect(s.oldRefusedUnattributedCount).toBe(0);
     expect(s.newRefusedSent).toEqual([]);
     expect(s.refusalLinesUnreproduced).toEqual([]);
-    expect({ apiRequests: s.oldApiRequests, refused: s.oldRefused, by: Object.fromEntries(s.oldRefusedBy), refusalLines: s.refusalLinesChecked }).toEqual(DEFAULT_TRAFFIC);
+    expect({ apiRequests: s.oldApiRequests, refused: s.oldRefused, by: Object.fromEntries(s.oldRefusedBy), refusalLines: s.refusalLinesChecked }).toEqual(TOOL_SIDE ? TOOL_DEFAULT_TRAFFIC : DEFAULT_TRAFFIC);
     expect(Object.keys(cov).sort()).toEqual(Object.keys(MIN_COVERAGE).sort());
     for (const [k, min] of Object.entries(MIN_COVERAGE)) expect(cov[k], k).toBeGreaterThanOrEqual(min);
   }, 300_000);
@@ -289,7 +337,7 @@ describe('linked mail: the frozen copies against the live modules, randomized co
         expect(s.unclassifiedCount).toBe(0);
         expect(s.decoratorLinesB).toBe(0);
         expect(s.cappedLinesB).toBe(0);
-        expect({ comparisons: s.comparisons, classes: Object.fromEntries(s.classes), staleTokens: s.staleTokens, rebuiltRuns: s.rebuiltRuns }).toEqual(FULL_PER_SEED[i]);
+        expect({ comparisons: s.comparisons, classes: Object.fromEntries(s.classes), staleTokens: s.staleTokens, rebuiltRuns: s.rebuiltRuns }).toEqual(TOOL_SIDE ? TOOL_FULL_SEED1 : FULL_PER_SEED[i]);
       }, 3_600_000);
     }
   });
@@ -1005,4 +1053,44 @@ describe('the body edge scenarios: long addresses, a whole body under the result
       expect(outcomes.get(name)!.outcome, name).not.toMatch(new RegExp(`[${L}${R}]`, 'u'));
     }
   }, 120_000);
+});
+
+// VITE_DIFF_SIDE=tool (test/unit/gateway/tool-sides.ts): side B is the live modules driven through the tool core
+// (TOOL_LIVE_SIDE). Everything above then runs unchanged against the same frozen copies with the same pinned numbers; this
+// guard shows that calls DO go through runToolCore (a side that silently fell back to the facades for every call would pass
+// the rest).
+describe.runIf(TOOL_SIDE)('the tool side (VITE_DIFF_SIDE=tool) drives calls through the tool core', () => {
+  it('routes at least five calls of the coverage scenarios through runToolCore', async () => {
+    console.log(describeToolSide('linked (every call of this file before the guard)'));
+    resetToolSideStats();
+    const s = new Stats();
+    for (const sc of coverageScenarios()) {
+      await compareCase(ORACLE_SIDE, SIDE_B, sc.c, NO_FAULTS, s);
+      if (toolSideStats().routedTotal >= 5) break;
+    }
+    console.log(describeToolSide('linked'));
+    expect(toolSideStats().routedTotal).toBeGreaterThanOrEqual(5);
+  }, 120_000);
+});
+
+// =====================================================================================================================
+// D6b stage 2's declared fix D-FIX-ATT: its detector has teeth (synthetic records).
+
+describe('D-FIX-ATT: a strict detector', () => {
+  const HINT = 'This attachment is not text, so it cannot be read here. Other attachments of the same email may be text: '
+    + 'mail_get lists each attachment with its type and whether it is readable.';
+  const rec = (outcome: string): Rec => ({ ...Object.fromEntries(REC_FIELDS.map((f) => [f, ''])), outcome } as unknown as Rec);
+  const refusal = (detail: Record<string, string>): string => errorOutcome(new BridgeError('unsupported', detail));
+  const att = { tool: 'attachment' } as CaseSpec;
+
+  it('only the binary refusal and the same refusal with the fixed hint, every other record equal', () => {
+    const old = rec(refusal({ reason: 'binary_attachment' }));
+    const neu = rec(refusal({ reason: 'binary_attachment', hint: HINT }));
+    expect(fixAttClass(att, old, neu)).toBe(true);
+    expect(fixAttClass({ tool: 'get' } as CaseSpec, old, neu)).toBe(false);
+    expect(fixAttClass(att, old, rec(refusal({ reason: 'binary_attachment', hint: `${HINT}.` })))).toBe(false);
+    expect(fixAttClass(att, old, rec(refusal({ reason: 'gmail_rejected', hint: HINT })))).toBe(false);
+    expect(fixAttClass(att, rec(refusal({ reason: 'gmail_rejected' })), neu)).toBe(false);
+    for (const f of REC_FIELDS) if (f !== 'outcome') expect(fixAttClass(att, old, { ...neu, [f]: 'x' }), f).toBe(false);
+  });
 });

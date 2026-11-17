@@ -788,11 +788,23 @@ describe('header instances', () => {
     expect(unsubscribeFromHeaders([{ key: 'subject', value: GOOD }, post(ONE_CLICK_VALUE)])).toBeNull();
   });
 
-  it('exactly one: the field; two (even identical): no field', () => {
+  it('exactly one: the field; two that differ: no field', () => {
     expect(unsubscribeFromHeaders([lu(GOOD)])).not.toBeNull();
-    expect(unsubscribeFromHeaders([lu(GOOD), lu(GOOD)])).toBeNull();
     expect(unsubscribeFromHeaders([lu(GOOD), { key: 'subject', value: 'x' }, lu('<https://other.example.org/u>')])).toBeNull();
     expect(unsubscribeFromHeaders([lu(GOOD), lu('')])).toBeNull();
+  });
+
+  // D6b FIX D-FIX-UNSUB (was: two instances, even identical, gave no field).
+  it('D-FIX-UNSUB: identical duplicate instances collapse to one; a differing byte, or a third differing one, still gives no field', () => {
+    expect(unsubscribeFromHeaders([lu(GOOD), lu(GOOD)])).toEqual(unsubscribeFromHeaders([lu(GOOD)]));
+    expect(unsubscribeFromHeaders([lu(GOOD), lu(GOOD)])).not.toBeNull();
+    expect(unsubscribeFromHeaders([lu(GOOD), { key: 'subject', value: 'x' }, lu(GOOD), lu(GOOD)])).toEqual(unsubscribeFromHeaders([lu(GOOD)]));
+    expect(unsubscribeFromHeaders([lu(GOOD), lu(`${GOOD} `)])).toBeNull();
+    expect(unsubscribeFromHeaders([lu(GOOD), lu(GOOD), lu('<https://other.example.org/u>')])).toBeNull();
+    // identical but unusable stays absent (the collapse does not make a bad value good)
+    expect(unsubscribeFromHeaders([lu('<http://list.example.org/u>'), lu('<http://list.example.org/u>')])).toBeNull();
+    // the post header is unchanged by it: one oneClick header, exactly one, still decides oneClick
+    expect(unsubscribeFromHeaders([lu(GOOD), lu(GOOD), post(ONE_CLICK_VALUE)])?.oneClick).toBe(true);
   });
 
   it('look-alike keys never match: whitespace before the colon, other case, prefixes', () => {

@@ -477,7 +477,10 @@ export async function withImapSession<K extends ImapSessionKind, T>(deps: AppDep
       return await runImapSession(deps, sctx, account, kind, run, progress);
     } catch (e) {
       const retry = kind === 'read' && attempt === 0 && progress.loggedIn && isUnavailable(e)
-        && e.detail.reason !== 'deadline' && sctx.signal?.aborted !== true
+        && e.detail.reason !== 'deadline'
+        // D6b FIX D-FIX-NORETRY: a connector answer that failed its own schema check is deterministic; a second session
+        // would meet the same answer, so a read is not retried on it (it used to log retry_session and run again).
+        && e.detail.reason !== 'connector_output_invalid' && sctx.signal?.aborted !== true
         && remainingMs(sctx) > READ_RETRY_DELAY_MS + MIN_RETRY_BUDGET_MS;
       if (!retry) throw e;
       sctx.log.warn('upstream', { cid: sctx.correlationId, upstream: 'imap', reason: 'retry_session', attempt: 1 });

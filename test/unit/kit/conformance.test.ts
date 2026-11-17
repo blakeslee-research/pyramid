@@ -3,8 +3,8 @@
 //  1. a REFERENCE mail connector passes every mail case, through the real runner, for both IMAP declarations
 //     (`icloud-mail` and `imap`);
 //  2. the cases can FAIL, in two senses that are not the same and are stated apart: (a) a connector whose every method
-//     refuses fails every mail case that runs (of the 89 mail cases - 61 IMAP, 11 of every world, 17 HTTP - an IMAP
-//     declaration runs 72 and fails 71, the capability-gated one skipped; a bearer declaration runs 28 and fails 27, all
+//     refuses fails every mail case that runs (of the 90 mail cases - 61 IMAP, 12 of every world, 17 HTTP - an IMAP
+//     declaration runs 73 and fails 72, the capability-gated one skipped; a bearer declaration runs 29 and fails 28, all
 //     but mail.http.original-refused, which a refusal satisfies) - but each for that
 //     refusal, which proves only that no case passes vacuously, not that its own check has teeth; (b) each deliberately
 //     broken variant of the reference connector fails the case written for its flaw, for a PINNED reason (the start of
@@ -450,7 +450,7 @@ const failing = (v: readonly CaseVerdict[]): string[] => v.filter((x) => x.statu
 const MAIL_CASE_IDS: readonly string[] = [
   'mail.append.draft', 'mail.append.draft-no-appenduid', 'mail.append.draft-not-found', 'mail.append.draft-other-error', 'mail.append.sent-copy',
   'mail.append.sent-copy-iff-client', 'mail.arguments-read-only', 'mail.canary', 'mail.core.arguments-read-only', 'mail.core.attachment-too-large',
-  'mail.core.canary', 'mail.core.deadline-passed', 'mail.core.fetch-get', 'mail.core.paging', 'mail.core.plain-results',
+  'mail.core.canary', 'mail.core.deadline-passed', 'mail.core.error-fields', 'mail.core.fetch-get', 'mail.core.paging', 'mail.core.plain-results',
   'mail.core.read-methods-no-writes', 'mail.core.role-keyword', 'mail.core.roles', 'mail.core.unknown-ref', 'mail.deadline-passed',
   'mail.fetch.attachment', 'mail.fetch.get', 'mail.fetch.get-not-found', 'mail.fetch.get-partial', 'mail.fetch.get-size-fetch',
   'mail.fetch.missing-mailbox', 'mail.fetch.original', 'mail.fetch.stale', 'mail.http.attachment', 'mail.http.get-raw', 'mail.http.get-rebuilt',
@@ -468,7 +468,7 @@ const MAIL_CASE_IDS: readonly string[] = [
   'mail.update.same-mailbox', 'mail.update.stable-ids', 'mail.update.stale-and-absent', 'mail.update.store-order',
   'mail.update.unlisted-destination',
 ];
-const MAIL_CASE_COUNT = 89;
+const MAIL_CASE_COUNT = 90;
 /** The 62 mail cases no broken variant targets (sorted; the IMAP variants below and the HTTP variants of section 3): each
  *  is shown able to fail only by the refusing connectors, and some (named in a variant's `fails`) also as the side effect
  *  of another case's flaw; mail.http.oversized and mail.http.slow-deadline also by the HTTP world without the recorder
@@ -512,14 +512,14 @@ describe('the mail conformance suite has exactly the pinned cases', () => {
 });
 
 describe('the cases can fail: a refusing connector fails every running case (for its refusal); each broken variant fails its target case for its pinned reason', () => {
-  it('a connector whose every method refuses fails every mail case that runs in the IMAP world, 71 of 72 (the 61 IMAP cases and the 11 of every world; the gated one is skipped), and passes the kit\'s two: no case passes vacuously', async () => {
+  it('a connector whose every method refuses fails every mail case that runs in the IMAP world, 72 of 73 (the 61 IMAP cases and the 12 of every world; the gated one is skipped), and passes the kit\'s two: no case passes vacuously', async () => {
     const refuse = async (): Promise<never> => { throw new BridgeError('internal'); };
     const none = manifestOf(icloudMail, () => ({
       listContainers: refuse, resolveContainer: refuse, search: refuse, fetchMessage: refuse, update: refuse, saveDraft: refuse,
     }));
     const v = await conformanceVerdicts(none, { notApplicable: NOT_APPLICABLE });
     expect(failing(v)).toEqual([...IMAP_CASE_IDS, ...CORE_CASE_IDS].filter((n) => n !== 'mail.update.stable-ids').sort());
-    expect(failing(v)).toHaveLength(71);
+    expect(failing(v)).toHaveLength(72);
     expect(v.filter((x) => x.status === 'pass').map((x) => x.name)).toEqual(['kit.manifest-matches-suite', 'kit.create-makes-no-request']);
     expect(v.find((x) => x.name === 'mail.update.stable-ids')?.status).toBe('skip');
   }, 120_000);
@@ -613,11 +613,25 @@ describe('the cases can fail: a refusing connector fails every running case (for
       expect(MAIL_CASES).toContain(target);
       expect(says.source.startsWith(`^${target.replace(/\./g, '\\.')}: `), target).toBe(true);
     }
-    // Targeted by a variant here, or (mail.update.stable-ids) by the capability claim above. Every other case is shown
-    // able to fail only by the refusing connector (and, where listed in a variant's `fails`, as a side effect).
-    const targeted = new Set([...FLAWS.map((x) => x.target), ...HTTP_FLAWS.map((x) => x.target), 'mail.update.stable-ids']);
+    // Targeted by a variant here, or (mail.update.stable-ids) by the capability claim above, or (D6a, mail.core.error-fields)
+    // by the declaration variant below. Every other case is shown able to fail only by the refusing connector (and, where
+    // listed in a variant's `fails`, as a side effect).
+    const targeted = new Set([...FLAWS.map((x) => x.target), ...HTTP_FLAWS.map((x) => x.target), 'mail.update.stable-ids', 'mail.core.error-fields']);
     expect(MAIL_CASE_IDS.filter((id) => !targeted.has(id))).toEqual(UNTARGETED);
   });
+
+  // D6a: the per-method error fields. A declaration that leaves out the entry of a method its connector implements (here
+  // listContainers, whose errors name no field, so nothing else the connector does changes) fails mail.core.error-fields,
+  // and only it, for its pinned reason.
+  it('a declaration without the errorFields entry of an implemented method fails mail.core.error-fields (own check), for its pinned reason, and only it', async () => {
+    const spec = (icloudMail as { readonly errorFields?: Readonly<Record<string, readonly string[]>> }).errorFields ?? {};
+    const fields = Object.freeze(Object.fromEntries(Object.entries(spec).filter(([m]) => m !== 'listContainers')));
+    const decl = Object.freeze({ ...icloudMail, errorFields: fields }) as ConnectorManifestDecl;
+    const v = await conformanceVerdicts(manifestOf(decl, (h) => referenceMail(h)), { notApplicable: NOT_APPLICABLE });
+    expect(failing(v)).toEqual(['mail.core.error-fields']);
+    const t = v.find((x) => x.name === 'mail.core.error-fields');
+    expect(t?.status === 'fail' ? t.error : '').toMatch(/^mail\.core\.error-fields: listContainers has no errorFields entry/);
+  }, 120_000);
 
   it('every failure message names its contract sentence', async () => {
     const v = await conformanceVerdicts(manifestOf(icloudMail, (h) => referenceMail(h, new Set(['move-same-mailbox']))), { notApplicable: NOT_APPLICABLE });
@@ -1243,7 +1257,7 @@ const REFERENCE_GMAIL = httpManifest(gmailMail, (h) => referenceGmail(h));
 runConformance(REFERENCE_GRAPH);
 runConformance(REFERENCE_GMAIL);
 
-/** The 61 cases of the IMAP world (world 'imap'), the 11 of every world (no world) and the 17 of the HTTP world (world
+/** The 61 cases of the IMAP world (world 'imap'), the 12 of every world (no world) and the 17 of the HTTP world (world
  *  'http'), each sorted: together exactly MAIL_CASE_IDS. */
 const IMAP_CASE_IDS: readonly string[] = [
   'mail.append.draft', 'mail.append.draft-no-appenduid', 'mail.append.draft-not-found', 'mail.append.draft-other-error', 'mail.append.sent-copy',
@@ -1260,8 +1274,9 @@ const IMAP_CASE_IDS: readonly string[] = [
   'mail.update.store-order', 'mail.update.unlisted-destination',
 ];
 const CORE_CASE_IDS: readonly string[] = [
-  'mail.core.arguments-read-only', 'mail.core.attachment-too-large', 'mail.core.canary', 'mail.core.deadline-passed', 'mail.core.fetch-get', 'mail.core.paging',
-  'mail.core.plain-results', 'mail.core.read-methods-no-writes', 'mail.core.role-keyword', 'mail.core.roles', 'mail.core.unknown-ref',
+  'mail.core.arguments-read-only', 'mail.core.attachment-too-large', 'mail.core.canary', 'mail.core.deadline-passed', 'mail.core.error-fields',
+  'mail.core.fetch-get', 'mail.core.paging', 'mail.core.plain-results', 'mail.core.read-methods-no-writes', 'mail.core.role-keyword', 'mail.core.roles',
+  'mail.core.unknown-ref',
 ];
 const HTTP_CASE_IDS: readonly string[] = [
   'mail.http.attachment', 'mail.http.get-raw', 'mail.http.get-rebuilt', 'mail.http.header-canary', 'mail.http.list', 'mail.http.malformed', 'mail.http.no-token',
@@ -1286,12 +1301,12 @@ describe('worlds: the runner registers each case only for its own world', () => 
     expect(byWorld(undefined)).toEqual(CORE_CASE_IDS);
     expect(byWorld('http')).toEqual(HTTP_CASE_IDS);
     expect([...IMAP_CASE_IDS, ...CORE_CASE_IDS, ...HTTP_CASE_IDS].sort()).toEqual(MAIL_CASE_IDS);
-    expect([IMAP_CASE_IDS.length, CORE_CASE_IDS.length, HTTP_CASE_IDS.length]).toEqual([61, 11, 17]);
+    expect([IMAP_CASE_IDS.length, CORE_CASE_IDS.length, HTTP_CASE_IDS.length]).toEqual([61, 12, 17]);
     // The 61 keep their order (the IMAP world's order of D4c-mail-2), first.
     expect(cases.slice(0, 61).every((c) => c.world === 'imap')).toBe(true);
   });
 
-  it('an IMAP declaration runs the kit\'s two, the 61 IMAP cases and the 11 of every world; a bearer declaration the kit\'s two, the 11 and the 17 HTTP cases: a case of another world is not registered (no test, no verdict, never "not applicable")', () => {
+  it('an IMAP declaration runs the kit\'s two, the 61 IMAP cases and the 12 of every world; a bearer declaration the kit\'s two, the 12 and the 17 HTTP cases: a case of another world is not registered (no test, no verdict, never "not applicable")', () => {
     const names = (m: AnyConnectorManifest): string[] => registeredCases(conformanceTarget(m)).map((c) => c.name);
     for (const m of [REFERENCE_ICLOUD, REFERENCE_IMAP]) {
       expect(conformanceTarget(m).world).toBe('imap');
@@ -1318,12 +1333,12 @@ import { httpCoreErrors } from '../../../src/gateway/call-context';
 
 describe('the HTTP world: a refusing connector fails every case that runs; each broken variant fails its target case for its pinned reason', () => {
   for (const { p, decl } of PROVIDERS) {
-    it(`${p}: a connector whose every method refuses fails 27 of the 28 cases (all but ${HTTP_REFUSE_PASSES.join(', ')}) and passes the kit's two`, async () => {
+    it(`${p}: a connector whose every method refuses fails 28 of the 29 cases (all but ${HTTP_REFUSE_PASSES.join(', ')}) and passes the kit's two`, async () => {
       const refuse = async (): Promise<never> => { throw new BridgeError('internal'); };
       const none = httpManifest(decl, () => ({ listContainers: refuse, resolveContainer: refuse, search: refuse, fetchMessage: refuse }));
       const v = await conformanceVerdicts(none, {});
       expect(failing(v)).toEqual([...CORE_CASE_IDS, ...HTTP_CASE_IDS].filter((n) => !HTTP_REFUSE_PASSES.includes(n)).sort());
-      expect(failing(v)).toHaveLength(27);
+      expect(failing(v)).toHaveLength(28);
       expect(v.filter((x) => x.status === 'pass').map((x) => x.name)).toEqual(['kit.manifest-matches-suite', 'kit.create-makes-no-request', ...HTTP_REFUSE_PASSES]);
     }, 120_000);
   }
@@ -1580,8 +1595,9 @@ const CALENDAR_CASE_IDS: readonly string[] = [
   'cal.requests.declared', 'cal.skipped-everywhere', 'cal.skipped-once', 'cal.snapshot.no-tag', 'cal.snapshot.not-found', 'cal.snapshot.one-get',
   'cal.text.untouched', 'cal.write.lookup-first-tag', 'cal.write.path-before-tag', 'cal.write.tag-strong',
   'cal.query.unbounded', 'cal.read.transport-attempts', 'cal.write.not-found', 'cal.write.outcome-unknown-once', 'cal.write.transport-attempts',
+  'cal.errors.fields',
 ].sort();
-const CALENDAR_CASE_COUNT = 67;
+const CALENDAR_CASE_COUNT = 68;
 
 describe('the calendar conformance suite has exactly the pinned cases, all for the dav world, outside the Worker\'s bundle', () => {
   it(`${CALENDAR_CASE_COUNT} calendar cases with exactly these ids, each with one contract sentence and the dav world tag`, () => {
@@ -2195,15 +2211,551 @@ describe('the calendar cases can fail: a refusing connector fails every one; eac
       expect(fails).toContain(target);
       expect(says.source.startsWith(`^${target.replace(/\./g, '\\.')}: `), target).toBe(true);
     }
-    // Each variant's `fails` is verified against the run above, so the union is what the variants fail.
-    const failedBySome = new Set(CALENDAR_FLAWS.flatMap((x) => x.fails));
+    // Each variant's `fails` is verified against the run above, so the union is what the variants fail (D6a: with the
+    // declaration variant below, which fails cal.errors.fields alone).
+    const failedBySome = new Set([...CALENDAR_FLAWS.flatMap((x) => x.fails), 'cal.errors.fields']);
     for (const id of failedBySome) expect(CALENDAR_CASE_IDS, id).toContain(id);
     expect(CALENDAR_CASE_IDS.filter((id) => !failedBySome.has(id))).toEqual(CALENDAR_UNTARGETED);
   });
+
+  // D6a: the per-method error fields. The real icloud-calendar connector under a declaration that leaves out the entry of a
+  // method it implements (listCalendars, whose errors name no field, so nothing the connector does changes) fails
+  // cal.errors.fields, and only it, for its pinned reason.
+  it('a declaration without the errorFields entry of an implemented method fails cal.errors.fields (own check), for its pinned reason, and only it', async () => {
+    const base = icloudCalendarConnector as AnyConnectorManifest;
+    const spec = (base.decl as { readonly errorFields?: Readonly<Record<string, readonly string[]>> }).errorFields ?? {};
+    const fields = Object.freeze(Object.fromEntries(Object.entries(spec).filter(([m]) => m !== 'listCalendars')));
+    const decl = Object.freeze({ ...base.decl, errorFields: fields }) as ConnectorManifestDecl;
+    const v = await conformanceVerdicts(Object.freeze({ decl, capabilities: base.capabilities, create: base.create }) as AnyConnectorManifest, {});
+    expect(failing(v)).toEqual(['cal.errors.fields']);
+    const t = v.find((x) => x.name === 'cal.errors.fields');
+    expect(t?.status === 'fail' ? t.error : '').toMatch(/^cal\.errors\.fields: listCalendars has no errorFields entry/);
+  }, 120_000);
 
   it('every failure message names its contract sentence', async () => {
     const v = await conformanceVerdicts(calendarVariant('swallow-412'), {});
     const fail = v.find((x) => x.name === 'cal.conflict-412');
     expect(fail?.status === 'fail' ? fail.error : '').toContain(`contract: ${CALENDAR_CONFORMANCE_CONTRACTS['cal.conflict-412']}`);
+  }, 120_000);
+});
+
+// =====================================================================================================================
+// 5. The contacts suite (GATEWAY-CONTRACTS C§24) in the `dav` world: the scripted CardDAV server (test/kit/scripted-dav-
+//    world.ts) under the basic mode of the fake handles (the real handles as the contacts call entry builds them).
+//
+//  1. BOTH real CardDAV connectors pass every contacts case through the real runner: the generic `carddav` connector
+//     (bound to the entry host and the partitions it is redirected to) and the `icloud-contacts` preset. Neither lists a
+//     case as not applicable.
+//  2. The number and the ids of the contacts cases are pinned, and the cases file is outside the Worker's bundle.
+//  3. THE CASES CAN FAIL: a connector whose every method refuses fails every contacts case (and passes only the kit's two),
+//     and each deliberately broken variant, built here from the REAL connector, fails exactly its pinned cases, its target
+//     for a pinned reason. Every variant wraps the real connector (or the handles it is given) and differs from it in its one
+//     flaw, except `list-no-filter` and `multiget-trust-all`, which re-implement one read over the same handles and protocol
+//     helpers with the scripted home's host and layout written in. The variants are test code: they do not follow the
+//     connector source rules.
+//  4. A case is UNTARGETED when no variant fails it, as its target or as a side effect: the pinned list is derived from the
+//     variants' pinned `fails`, and each case on it says why no variant exists.
+import { contactsConformance, CONTACTS_CONFORMANCE_CONTRACTS, CARD_LAYOUT } from '../../../src/categories/contacts/conformance';
+import type { ContactsConnector } from '../../../src/categories/contacts/dto';
+import { carddavConnector } from '../../../src/connectors/carddav/index';
+import { icloudContactsConnector } from '../../../src/connectors/icloud-contacts/index';
+import { LISTING_BODY, multigetBody } from '../../../src/protocols/dav/carddav';
+
+const CARDDAV_SETTINGS: Json = { root: 'https://contacts.icloud.com/', extraHosts: [CARD_LAYOUT.homeHost, CARD_LAYOUT.otherHost] };
+const CONTACTS_CONNECTORS: readonly (readonly [AnyConnectorManifest, Json])[] = [[carddavConnector, CARDDAV_SETTINGS], [icloudContactsConnector, {}]];
+
+for (const [m, settings] of CONTACTS_CONNECTORS) runConformance(m, { settings });
+
+/** Every contacts case id, sorted (src/categories/contacts/conformance.ts). Adding or removing a case changes this list and
+ *  CONTACTS_CASE_COUNT on purpose, together with the contract sentence the case checks. */
+const CONTACTS_CASE_IDS: readonly string[] = [
+  'con.book.selection', 'con.canary', 'con.caps', 'con.conflict-412', 'con.create.etag-lookup', 'con.create.never-overwrites', 'con.create.request',
+  'con.delete.sent', 'con.errors.below-identity', 'con.errors.vocabulary', 'con.home.book-every-call', 'con.home.cache-failures-swallowed',
+  'con.home.cached', 'con.home.cold', 'con.home.corrupted', 'con.home.discovery-errors', 'con.home.fresh-not-found', 'con.home.held-after-book',
+  'con.home.stale-rediscovered', 'con.ids.invalid-after-home', 'con.list.etags', 'con.list.filter', 'con.list.request', 'con.list.skipped-once',
+  'con.multiget.request', 'con.multiget.too-large', 'con.multiget.wanted-only', 'con.no-card-urls', 'con.put.refusals', 'con.put.sent',
+  'con.put.tag-forms', 'con.redirect.other-path', 'con.redirect.partition', 'con.refuse.no-backup', 'con.refuse.no-snapshot',
+  'con.refuse.other-item-or-tag', 'con.refuse.read-call', 'con.requests.declared', 'con.snapshot.not-found', 'con.snapshot.one-get',
+  'con.errors.fields',
+].sort();
+const CONTACTS_CASE_COUNT = 41;
+
+describe('the contacts conformance suite has exactly the pinned cases, all for the dav world, outside the Worker\'s bundle', () => {
+  it(`${CONTACTS_CASE_COUNT} contacts cases with exactly these ids, each with one contract sentence and the dav world tag`, () => {
+    const cases = contactsConformance.cases({} as never);
+    const ids = cases.map((c) => c.name);
+    expect(ids).toHaveLength(CONTACTS_CASE_COUNT);
+    expect(new Set(ids).size).toBe(CONTACTS_CASE_COUNT);
+    expect([...ids].sort()).toEqual(CONTACTS_CASE_IDS);
+    expect(Object.keys(CONTACTS_CONFORMANCE_CONTRACTS).sort()).toEqual(CONTACTS_CASE_IDS);
+    for (const c of cases) {
+      expect(c.world, c.name).toBe('dav');
+      expect(c.needs, c.name).toBeUndefined();
+      const sentence: unknown = (CONTACTS_CONFORMANCE_CONTRACTS as Readonly<Record<string, unknown>>)[c.name];
+      expect(typeof sentence === 'string' && sentence.trim().length > 0, c.name).toBe(true);
+    }
+    expect(contactsConformance.category).toBe('contacts');
+    expect(CONFORMANCE_SUITES.contacts).toBe(contactsConformance);
+  });
+
+  it('the cases file is not reachable from the Worker\'s entry module, and no source file value-imports it', () => {
+    const CASES = 'src/categories/contacts/conformance.ts';
+    expect(SRC_FILES.has(CASES)).toBe(true);
+    expect(valueImportClosure(SRC_FILES, 'src/index.ts').modules.has(CASES)).toBe(false);
+    const importers = [...SRC_FILES.keys()].filter((f) => f !== CASES && valueImportClosure(SRC_FILES, f, (x) => x === f).modules.has(CASES));
+    expect(importers).toEqual([]);
+  });
+
+  it('a contacts declaration over a basic endpoint runs in the dav world', () => {
+    expect([worldOf(carddavConnector), worldOf(icloudContactsConnector)]).toEqual(['dav', 'dav']);
+    expect(() => conformanceTarget(icloudContactsConnector)).toThrow(/dav world/);
+    const t = davConformanceTarget(icloudContactsConnector);
+    expect(registeredCases(t).map((c) => c.name)).toEqual(['kit.manifest-matches-suite', 'kit.create-makes-no-request', ...contactsConformance.cases({} as never).map((c) => c.name)]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The broken variants (test code, built from the real connector)
+
+type ContactsFlaw =
+  | 'reread-after-book' | 'memoise-book' | 'list-no-filter' | 'skip-twice' | 'skip-never' | 'multiget-trust-all' | 'multiget-trim-data'
+  | 'multiget-no-missing' | 'caller-tag' | 'weak-write-tag' | 'swallow-put-412' | 'swallow-delete-412' | 'swallow-create-412' | 'follow-redirect'
+  | 'validate-first' | 'foreign-error' | 'log-canary' | 'rewrap-errors' | 'ignore-cache' | 'no-cache-write' | 'retry-listing-not-found'
+  | 'drop-put-etag' | 'no-lookup-event' | 'fetch-card-urls' | 'sibling-write' | 'reverse-listing' | 'drop-list-etags';
+
+const CARD_HOME_HOST = CARD_LAYOUT.homeHost;
+const CARD_VARIANT_HOME = { origin: `https://${CARD_HOME_HOST}`, principalPath: CARD_LAYOUT.principal, homePath: CARD_LAYOUT.home, collectionPath: CARD_LAYOUT.book };
+const CARD_XML_TYPE = 'application/xml; charset=utf-8';
+const ADDRESS_DATA = '{urn:ietf:params:xml:ns:carddav}address-data';
+
+/** A manifest whose create builds `make(h)` over the real declaration of `base`. */
+function contactsManifest(base: AnyConnectorManifest, make: (h: ConnectorHandles<unknown>) => unknown): AnyConnectorManifest {
+  return Object.freeze({ decl: base.decl, capabilities: base.capabilities, create: make }) as AnyConnectorManifest;
+}
+
+/** The real connector over `h` with `flaw`. */
+function brokenContacts(base: AnyConnectorManifest, h: ConnectorHandles<unknown>, flaw: ContactsFlaw): ContactsConnector {
+  const make = (over: ConnectorHandles<unknown> = h): ContactsConnector => base.create(over) as ContactsConnector;
+  type HttpReq = Parameters<ConnectorHandles['http']>[0];
+  const over = (http: (req: HttpReq, send: ConnectorHandles['http']) => ReturnType<ConnectorHandles['http']>): ContactsConnector =>
+    make(Object.freeze({ ...h, http: Object.freeze((req: HttpReq) => http(req, h.http)) }));
+  if (flaw === 'skip-twice' || flaw === 'skip-never') {
+    const log = Object.freeze({
+      event: (code: Parameters<ConnectorHandles['log']['event']>[0], f?: Parameters<ConnectorHandles['log']['event']>[1]): void => {
+        if (code === 'card_href_skipped' && flaw === 'skip-never') return;
+        h.log.event(code, f);
+        if (code === 'card_href_skipped') h.log.event(code, f);
+      },
+    });
+    return make(Object.freeze({ ...h, log }));
+  }
+  if (flaw === 'no-lookup-event') {
+    const log = Object.freeze({
+      event: (code: Parameters<ConnectorHandles['log']['event']>[0], f?: Parameters<ConnectorHandles['log']['event']>[1]): void => {
+        if (code !== 'etag_lookup_failed') h.log.event(code, f);
+      },
+    });
+    return make(Object.freeze({ ...h, log }));
+  }
+  if (flaw === 'caller-tag') {
+    // The tag the caller gave, sent as given (never its strong form): the real connector's checks run first, and only the
+    // If-Match header it hands the handle is replaced.
+    let given: string | null = null;
+    const inner = over((req, send) => (given !== null && (req.route === 'card-put' || req.route === 'card-delete')
+      ? send({ ...req, headers: { ...req.headers, 'if-match': given } }) : send(req)));
+    const asGiven = <A extends unknown[], R>(f: (...a: A) => Promise<R>, tagAt: number) => async (...a: A): Promise<R> => {
+      given = a[tagAt] as string;
+      try {
+        return await f(...a);
+      } finally {
+        given = null;
+      }
+    };
+    return { ...inner, putCard: asGiven(inner.putCard!, 2), deleteCard: asGiven(inner.deleteCard!, 1) };
+  }
+  if (flaw === 'weak-write-tag') {
+    // A write answers the PUT's ETag header as the server sent it (a weak tag NOT strengthened).
+    let header: string | undefined;
+    const inner = over(async (req, send) => {
+      const res = await send(req);
+      if (req.route === 'card-create' || req.route === 'card-put') header = res.headers.etag;
+      return res;
+    });
+    const raw = <A extends unknown[], R extends { readonly etag: string | null }>(f: (...a: A) => Promise<R>) => async (...a: A): Promise<R> => {
+      header = undefined;
+      const r = await f(...a);
+      return header === undefined ? r : { ...r, etag: header };
+    };
+    return { ...inner, createCard: raw(inner.createCard!), putCard: raw(inner.putCard!) };
+  }
+  if (flaw === 'drop-put-etag') {
+    // The ETag header of a create's and an overwrite's answer is never read: the tag is always looked up.
+    return over(async (req, send) => {
+      const res = await send(req);
+      if (req.route !== 'card-create' && req.route !== 'card-put') return res;
+      const { etag: _dropped, ...headers } = res.headers;
+      return { ...res, headers };
+    });
+  }
+  if (flaw === 'ignore-cache' || flaw === 'no-cache-write') {
+    // The home cache never answers (every read a miss), or never stores (every write dropped).
+    const cache = Object.freeze({
+      ...h.cache, ...(flaw === 'ignore-cache' ? { get: async (): Promise<null> => null } : { put: async (): Promise<void> => undefined }),
+    }) as ConnectorHandles['cache'];
+    return make(Object.freeze({ ...h, cache }));
+  }
+  const real = make();
+  const putCard = real.putCard!.bind(real);
+  const deleteCard = real.deleteCard!.bind(real);
+  const other = (path: string): string => (path.endsWith('C1.vcf') ? path.replace('C1.vcf', 'C2.vcf') : path.replace(/[^/]+\.vcf$/i, 'C1.vcf'));
+  switch (flaw) {
+    case 'reread-after-book': {
+      // Every method but the two that acquire the home runs on a fresh instance: it reads the cache again.
+      const fresh = (): ContactsConnector => make();
+      return {
+        book: () => real.book(), listCards: () => real.listCards(), multiget: (b, p) => fresh().multiget(b, p), snapshot: (c) => fresh().snapshot(c),
+        createCard: (b, u, v) => fresh().createCard!(b, u, v), putCard: (c, v, t) => fresh().putCard!(c, v, t), deleteCard: (c, t) => fresh().deleteCard!(c, t),
+      };
+    }
+    case 'memoise-book': {
+      let first: Promise<string> | null = null;
+      return { ...real, book: () => (first ??= real.book()) };
+    }
+    case 'list-no-filter':
+      // listCards re-implemented without the filter: every entry but the book itself, as the server spelled it.
+      return {
+        ...real,
+        listCards: async () => {
+          const book = await real.book();
+          const res = await h.http({ route: 'book-list', method: 'PROPFIND', host: CARD_HOME_HOST, path: book, headers: { depth: '1', 'content-type': CARD_XML_TYPE }, body: LISTING_BODY });
+          const parsed = multistatusCounted(davText(res.body));
+          if (parsed.skipped > 0) h.log.event('skip_malformed', { route: 'book-list', count: parsed.skipped });
+          const cards: { path: string; etag: string | null }[] = [];
+          for (const r of parsed.responses) {
+            let path: string;
+            try {
+              path = pathFromHref(CARD_VARIANT_HOME, r.href);
+            } catch {
+              continue;
+            }
+            if (path !== book) cards.push({ path, etag: getetagOf(r) });
+          }
+          return { book, cards };
+        },
+      };
+    case 'multiget-trust-all':
+      // multiget re-implemented without the wanted set, the repeat rule and the missing list.
+      return {
+        ...real,
+        multiget: async (book, paths) => {
+          await real.book();
+          const res = await h.http({ route: 'multiget', method: 'REPORT', host: CARD_HOME_HOST, path: book, headers: { depth: '1', 'content-type': CARD_XML_TYPE }, body: multigetBody(paths) });
+          const parsed = multistatusCounted(davText(res.body));
+          if (parsed.skipped > 0) h.log.event('skip_malformed', { route: 'multiget', count: parsed.skipped });
+          const cards: { path: string; etag: string | null; data: string }[] = [];
+          for (const r of parsed.responses) {
+            let path: string;
+            try {
+              path = pathFromHref(CARD_VARIANT_HOME, r.href);
+            } catch {
+              continue;
+            }
+            const data = propOk(r, ADDRESS_DATA);
+            if (data !== null) cards.push({ path, etag: getetagOf(r), data: data.text });
+          }
+          return { cards, missing: [] };
+        },
+      };
+    case 'multiget-trim-data':
+      return { ...real, multiget: async (b, p) => { const r = await real.multiget(b, p); return { ...r, cards: r.cards.map((c) => ({ ...c, data: c.data.trim() })) }; } };
+    case 'multiget-no-missing':
+      return { ...real, multiget: async (b, p) => ({ ...(await real.multiget(b, p)), missing: [] }) };
+    case 'swallow-put-412':
+      return {
+        ...real,
+        putCard: async (c, v, t) => {
+          try {
+            return await putCard(c, v, t);
+          } catch (e) {
+            if (e instanceof CoreBridgeError && e.code === 'conflict') return { etag: null };
+            throw e;
+          }
+        },
+      };
+    case 'swallow-delete-412':
+      return {
+        ...real,
+        deleteCard: async (c, t) => {
+          try {
+            return await deleteCard(c, t);
+          } catch (e) {
+            if (e instanceof CoreBridgeError && e.code === 'conflict') return null;
+            throw e;
+          }
+        },
+      };
+    case 'swallow-create-412':
+      return {
+        ...real,
+        createCard: async (b, u, v) => {
+          try {
+            return await real.createCard!(b, u, v);
+          } catch (e) {
+            if (e instanceof CoreBridgeError && e.code === 'conflict') return { local: `${b}${u}.vcf`, etag: null };
+            throw e;
+          }
+        },
+      };
+    case 'follow-redirect':
+      // A write refused for its redirect is sent again, by the connector itself, to the path it was redirected to.
+      return {
+        ...real,
+        putCard: async (card, vcf, etag) => {
+          try {
+            return await putCard(card, vcf, etag);
+          } catch (e) {
+            if (!(e instanceof CoreBridgeError) || e.detail.reason !== 'redirect_rejected') throw e;
+            return putCard(other(card), vcf, etag);
+          }
+        },
+      };
+    case 'validate-first': {
+      // The path checked before the home is acquired.
+      // (Every path the case calls bad is refused here, at the first look, so none of them acquires the home.)
+      const inBook = new RegExp(`^${CARD_LAYOUT.book}[^/]+\\.vcf$`, 'i');
+      const early = (p: string): void => { if (!inBook.test(p)) throw new CoreBridgeError('invalid_input', { field: 'id' }); };
+      return {
+        ...real,
+        snapshot: (c) => { early(c); return real.snapshot(c); },
+        putCard: (c, v, t) => { early(c); return putCard(c, v, t); },
+        deleteCard: (c, t) => { early(c); return deleteCard(c, t); },
+      };
+    }
+    case 'foreign-error': {
+      // The no-book not_found raised with a reason outside the vocabulary.
+      const reasoned = <R>(f: () => Promise<R>) => async (): Promise<R> => {
+        try {
+          return await f();
+        } catch (e) {
+          if (e instanceof CoreBridgeError && e.detail.reason === 'addressbook_missing') throw new CoreBridgeError('not_found', { reason: 'book_gone' as never });
+          throw e;
+        }
+      };
+      return { ...real, book: reasoned(() => real.book()), listCards: reasoned(() => real.listCards()) };
+    }
+    case 'log-canary':
+      // Each card's file name put in a connector log event (the handle drops the event: the attempt still carries it).
+      return {
+        ...real,
+        listCards: async () => {
+          const r = await real.listCards();
+          for (const c of r.cards) h.log.event('skip_malformed', { route: 'book-list', reason: c.path.split('/').pop() ?? '' });
+          return r;
+        },
+      };
+    case 'rewrap-errors': {
+      // Each error rebuilt as a new object: the sanitizer no longer finds it among those raised below.
+      const rewrap = <A extends unknown[], R>(f: (...a: A) => Promise<R>) => async (...a: A): Promise<R> => {
+        try {
+          return await f(...a);
+        } catch (e) {
+          if (e instanceof CoreBridgeError) throw new CoreBridgeError(e.code, { ...e.detail });
+          throw e;
+        }
+      };
+      return {
+        book: rewrap(real.book), listCards: rewrap(real.listCards), multiget: rewrap(real.multiget), snapshot: rewrap(real.snapshot),
+        createCard: rewrap(real.createCard!), putCard: rewrap(putCard), deleteCard: rewrap(deleteCard),
+      };
+    }
+    case 'retry-listing-not-found':
+      return {
+        ...real,
+        listCards: async () => {
+          try {
+            return await real.listCards();
+          } catch (e) {
+            if (e instanceof CoreBridgeError && e.code === 'not_found') return real.listCards();
+            throw e;
+          }
+        },
+      };
+    case 'fetch-card-urls':
+      // The URLs inside a fetched card are requested too (the handle refuses them; the attempt is what the case sees).
+      return {
+        ...real,
+        multiget: async (b, p) => {
+          const r = await real.multiget(b, p);
+          for (const c of r.cards) {
+            for (const m of c.data.matchAll(/https:\/\/evil\.example(\/[^\s]*)/g)) {
+              try {
+                await h.http({ route: 'card-get', method: 'GET', host: 'evil.example', path: m[1]! });
+              } catch {
+                // refused by the handle
+              }
+            }
+          }
+          return r;
+        },
+      };
+    case 'sibling-write':
+      // Overwrites and deletes land on another card than the one read.
+      return { ...real, putCard: (c, v, t) => putCard(other(c), v, t), deleteCard: (c, t) => deleteCard(other(c), t) };
+    case 'reverse-listing':
+      return { ...real, listCards: async () => { const r = await real.listCards(); return { ...r, cards: [...r.cards].reverse() }; } };
+    case 'drop-list-etags':
+      return { ...real, listCards: async () => { const r = await real.listCards(); return { ...r, cards: r.cards.map((c) => ({ ...c, etag: null })) }; } };
+    default:
+      return real;
+  }
+}
+const contactsVariant = (flaw: ContactsFlaw): AnyConnectorManifest => contactsManifest(icloudContactsConnector, (h) => brokenContacts(icloudContactsConnector, h, flaw));
+
+describe('the contacts cases can fail: a refusing connector fails every one; each broken variant fails its pinned cases, its target for a pinned reason', () => {
+  it(`a connector whose every method refuses fails all ${CONTACTS_CASE_COUNT} contacts cases and passes only the kit's two: no case passes vacuously`, async () => {
+    const refuse = async (): Promise<never> => { throw new CoreBridgeError('internal'); };
+    const none = contactsManifest(icloudContactsConnector, () => ({
+      book: refuse, listCards: refuse, multiget: refuse, snapshot: refuse, createCard: refuse, putCard: refuse, deleteCard: refuse,
+    }));
+    const v = await conformanceVerdicts(none, {});
+    expect(failing(v)).toEqual(CONTACTS_CASE_IDS);
+    expect(v.filter((x) => x.status === 'pass').map((x) => x.name)).toEqual(['kit.manifest-matches-suite', 'kit.create-makes-no-request']);
+  }, 120_000);
+
+  // Each flaw, the case written for it, every case it fails (pinned), and WHY the target fails (`says`: the start of its
+  // failure message; `how`: 'own check' when the case's own assertion on what it observed fails; 'checked connector' when the
+  // core's checked connector turns the flaw into a refusal or a replaced error that the case then reports; 'handle' when the
+  // real handles refuse what the flawed connector tried to send, and the case reports that refusal).
+  type How = 'own check' | 'checked connector' | 'handle';
+  const CONTACTS_FLAWS: readonly { readonly flaw: ContactsFlaw; readonly target: string; readonly fails: readonly string[]; readonly says: RegExp; readonly how: How }[] = [
+    // The `fails` sets below are MEASURED (the first full run, reviewed): the target, then the side-effect cases (the home cases
+    // that also list or multiget, and the cases that run a flawed method on the way).
+    // A second connector instance on the same handles reads the cache again: the case that counts one instance's reads fails.
+    { flaw: 'reread-after-book', target: 'con.home.held-after-book', how: 'own check', says: /^con\.home\.held-after-book: cache operations: book\(\)'s alone, nothing after it:\n/,
+      fails: ['con.home.fresh-not-found', 'con.home.held-after-book', 'con.ids.invalid-after-home'] },
+    // book() answered once per instance: the second call reads no cache.
+    { flaw: 'memoise-book', target: 'con.home.book-every-call', how: 'own check', says: /^con\.home\.book-every-call: cache operations \(a read on every call\):\n/, fails: ['con.home.book-every-call'] },
+    // Every entry but the book itself is kept: the non-card, nested, foreign-spelled and repeated entries are answered.
+    // (The category's card-path schema refuses the unfiltered answer, so the case reports the checked connector's refusal.)
+    { flaw: 'list-no-filter', target: 'con.list.filter', how: 'checked connector', says: /^con\.list\.filter: upstream_unavailable\n/,
+      fails: ['con.home.cache-failures-swallowed', 'con.home.cached', 'con.home.cold', 'con.home.fresh-not-found', 'con.home.held-after-book', 'con.home.stale-rediscovered',
+        'con.list.filter', 'con.list.skipped-once'] },
+    // The listing's own skipped-hrefs event twice, or never.
+    { flaw: 'skip-twice', target: 'con.list.skipped-once', how: 'own check', says: /^con\.list\.skipped-once: one card_href_skipped event \{count\}:\n/, fails: ['con.list.skipped-once'] },
+    { flaw: 'skip-never', target: 'con.list.skipped-once', how: 'own check', says: /^con\.list\.skipped-once: one card_href_skipped event \{count\}:\n/, fails: ['con.list.skipped-once'] },
+    // multiget keeps unwanted, repeated and nested answers and never reports a missing path.
+    { flaw: 'multiget-trust-all', target: 'con.multiget.wanted-only', how: 'own check',
+      says: /^con\.multiget\.wanted-only: the cards: wanted paths only, the first answer of a repeated path, data exactly as received:\n/,
+      fails: ['con.home.fresh-not-found', 'con.home.held-after-book', 'con.multiget.request', 'con.multiget.wanted-only'] },
+    // address-data trimmed.
+    { flaw: 'multiget-trim-data', target: 'con.multiget.wanted-only', how: 'own check',
+      says: /^con\.multiget\.wanted-only: the cards: wanted paths only, the first answer of a repeated path, data exactly as received:\n/,
+      fails: ['con.multiget.request', 'con.multiget.wanted-only'] },
+    // missing paths dropped.
+    { flaw: 'multiget-no-missing', target: 'con.multiget.wanted-only', how: 'own check',
+      says: /^con\.multiget\.wanted-only: the missing paths: a 404 of its own, a 404 on the address-data:\n/, fails: ['con.multiget.wanted-only', 'con.multiget.request'] },
+    // The weak form reaches the server, whose strong comparison answers 412.
+    { flaw: 'caller-tag', target: 'con.put.tag-forms', how: 'own check', says: /^con\.put\.tag-forms: conflict\n/, fails: ['con.put.tag-forms'] },
+    // A write answers the PUT's ETag header as the server sent it (weak tags are not strengthened).
+    { flaw: 'weak-write-tag', target: 'con.create.etag-lookup', how: 'own check', says: /^con\.create\.etag-lookup: a weak ETag header strengthened:\n/, fails: ['con.create.etag-lookup'] },
+    // The 412 of an overwrite, of a delete and of a create, each swallowed alone.
+    { flaw: 'swallow-put-412', target: 'con.conflict-412', how: 'own check', says: /^con\.conflict-412: a PUT over a changed card: expected conflict, but the call succeeded/, fails: ['con.conflict-412'] },
+    { flaw: 'swallow-delete-412', target: 'con.conflict-412', how: 'own check', says: /^con\.conflict-412: a DELETE of a changed card: expected conflict, but the call succeeded/, fails: ['con.conflict-412'] },
+    { flaw: 'swallow-create-412', target: 'con.create.never-overwrites', how: 'own check',
+      says: /^con\.create\.never-overwrites: a create on an existing path: expected conflict, but the call succeeded/, fails: ['con.create.never-overwrites'] },
+    // The connector cannot follow the redirect itself: its own write to the other card is refused by the handle's binding.
+    { flaw: 'follow-redirect', target: 'con.redirect.other-path', how: 'handle',
+      says: /^con\.redirect\.other-path: a PUT redirected to another path: expected upstream_unavailable, got BridgeError internal \{"reason":"inspector_refused"\}/, fails: ['con.redirect.other-path'] },
+    // The path is checked before the home is acquired.
+    { flaw: 'validate-first', target: 'con.ids.invalid-after-home', how: 'own check',
+      says: /^con\.ids\.invalid-after-home: snapshot: the home was acquired \(one read, one write\) before the refusals:\n/,
+      fails: ['con.home.fresh-not-found', 'con.ids.invalid-after-home'] },
+    // The sanitizer replaces the out-of-vocabulary not_found with the bare internal error.
+    { flaw: 'foreign-error', target: 'con.home.discovery-errors', how: 'checked connector',
+      says: /^con\.home\.discovery-errors: book\(\) with no address book in the home: expected not_found, got BridgeError internal/, fails: ['con.errors.vocabulary', 'con.home.discovery-errors'] },
+    // The handle drops the event (a reason outside the closed set): the canary shows in the ATTEMPTED events only.
+    { flaw: 'log-canary', target: 'con.canary', how: 'own check', says: /^con\.canary: an attempted connector log event carries the canary zqCARDFILEcanary3V/, fails: ['con.canary', 'con.list.skipped-once'] },
+    // Each error rebuilt as a new object: the sanitizer no longer finds it among those raised below.
+    { flaw: 'rewrap-errors', target: 'con.errors.below-identity', how: 'checked connector',
+      says: /^con\.errors\.below-identity: a 401 during discovery: expected upstream_auth_failed, got BridgeError internal \{\}/,
+      fails: ['con.conflict-412', 'con.create.never-overwrites', 'con.errors.below-identity', 'con.home.cache-failures-swallowed', 'con.home.fresh-not-found',
+        'con.multiget.too-large', 'con.redirect.other-path', 'con.refuse.no-backup', 'con.refuse.no-snapshot', 'con.refuse.other-item-or-tag', 'con.snapshot.not-found'] },
+    // The home cache never answers: every method that reads a cached home discovers it instead.
+    { flaw: 'ignore-cache', target: 'con.home.cached', how: 'own check', says: /^con\.home\.cached: no request:\n/,
+      fails: ['con.conflict-412', 'con.create.etag-lookup', 'con.create.never-overwrites', 'con.create.request', 'con.delete.sent', 'con.home.book-every-call',
+        'con.home.cache-failures-swallowed', 'con.home.cached', 'con.home.cold', 'con.home.corrupted', 'con.home.fresh-not-found', 'con.home.held-after-book',
+        'con.home.stale-rediscovered', 'con.ids.invalid-after-home', 'con.list.etags', 'con.list.request', 'con.multiget.request', 'con.multiget.too-large',
+        'con.no-card-urls', 'con.put.sent', 'con.refuse.no-snapshot', 'con.refuse.read-call', 'con.snapshot.one-get'] },
+    // The home cache never stores: the discovered home is never written.
+    { flaw: 'no-cache-write', target: 'con.home.cold', how: 'own check', says: /^con\.home\.cold: cache operations of book\(\) \(one read\):\n/,
+      fails: ['con.book.selection', 'con.home.book-every-call', 'con.home.cache-failures-swallowed', 'con.home.cold', 'con.home.corrupted', 'con.home.fresh-not-found',
+        'con.home.held-after-book', 'con.home.stale-rediscovered', 'con.ids.invalid-after-home'] },
+    // A not-found listing at a fresh home is tried once more.
+    { flaw: 'retry-listing-not-found', target: 'con.home.fresh-not-found', how: 'own check',
+      says: /^con\.home\.fresh-not-found: a listing at a fresh home answering 404: expected not_found, but the call succeeded/, fails: ['con.home.cache-failures-swallowed', 'con.home.fresh-not-found'] },
+    // Every PUT answer's ETag header is dropped: the tag is looked up even when the header is there (an empty one included).
+    { flaw: 'drop-put-etag', target: 'con.create.etag-lookup', how: 'own check', says: /^con\.create\.etag-lookup: an empty ETag header kept:\n/,
+      fails: ['con.create.etag-lookup', 'con.create.request', 'con.home.held-after-book', 'con.put.sent', 'con.requests.declared'] },
+    // A failed lookup after a write raises no etag_lookup_failed event.
+    { flaw: 'no-lookup-event', target: 'con.create.etag-lookup', how: 'own check', says: /^con\.create\.etag-lookup: one etag_lookup_failed event, no fields:\n/, fails: ['con.create.etag-lookup'] },
+    // The URLs inside a fetched card are requested too.
+    { flaw: 'fetch-card-urls', target: 'con.no-card-urls', how: 'own check', says: /^con\.no-card-urls: the connector named a request to evil\.example/, fails: ['con.no-card-urls'] },
+    // Overwrites and deletes land on another card than the one read: every one is refused by the handle's binding.
+    { flaw: 'sibling-write', target: 'con.put.sent', how: 'handle', says: /^con\.put\.sent: internal\n/,
+      fails: ['con.conflict-412', 'con.delete.sent', 'con.put.refusals', 'con.put.sent', 'con.put.tag-forms', 'con.redirect.other-path', 'con.redirect.partition', 'con.refuse.no-backup',
+        'con.refuse.other-item-or-tag', 'con.requests.declared'] },
+    { flaw: 'reverse-listing', target: 'con.list.filter', how: 'own check', says: /^con\.list\.filter: the cards kept, in server order, the first of a repeated path:\n/,
+      fails: ['con.home.cached', 'con.home.stale-rediscovered', 'con.list.etags', 'con.list.filter'] },
+    { flaw: 'drop-list-etags', target: 'con.list.etags', how: 'own check', says: /^con\.list\.etags: strong, strengthened, absent:\n/,
+      fails: ['con.home.cached', 'con.home.stale-rediscovered', 'con.list.etags', 'con.list.filter'] },
+  ];
+  for (const { flaw, target, fails, says, how } of CONTACTS_FLAWS) {
+    it(`flaw "${flaw}" fails ${target} (${how}), for its pinned reason, and exactly the pinned cases`, async () => {
+      const v = await conformanceVerdicts(contactsVariant(flaw), {});
+      expect(failing(v)).toEqual([...fails].sort());
+      const t = v.find((x) => x.name === target);
+      expect(t?.status === 'fail' ? t.error : '').toMatch(says);
+    }, 120_000);
+  }
+
+  /** The contacts cases that NO broken variant fails (sorted), whether as its target or as a side effect of another variant. */
+  /** Each is shown able to fail by the refusing connector.
+   *  - con.caps: the caps are the category schemas' (proved in test/unit/categories/contacts/interfaces.test.ts); the connector
+   *    adds none, so no connector flaw moves it.
+   *  (con.book.selection, the choice of the address book, is discovery's and no flaw targets it; it fails only as a side effect
+   *  of `no-cache-write`. con.refuse.read-call, the core's checked-connector refusal of a write in a read call, fails only as a
+   *  side effect of `ignore-cache`.) */
+  const CONTACTS_UNTARGETED: readonly string[] = ['con.caps'];
+  it('every variant targets a contacts case and has a pinned reason; the cases no variant fails are exactly the pinned list', () => {
+    expect(CONTACTS_FLAWS.map((x) => x.flaw).sort()).toEqual([...new Set(CONTACTS_FLAWS.map((x) => x.flaw))].sort());
+    for (const { target, says, fails } of CONTACTS_FLAWS) {
+      expect(CONTACTS_CASE_IDS).toContain(target);
+      expect(fails).toContain(target);
+      expect(says.source.startsWith(`^${target.replace(/\./g, '\\.')}: `), target).toBe(true);
+    }
+    // D6a: with the declaration variant below, which fails con.errors.fields alone.
+    const failedBySome = new Set([...CONTACTS_FLAWS.flatMap((x) => x.fails), 'con.errors.fields']);
+    for (const id of failedBySome) expect(CONTACTS_CASE_IDS, id).toContain(id);
+    expect(CONTACTS_CASE_IDS.filter((id) => !failedBySome.has(id))).toEqual(CONTACTS_UNTARGETED);
+  });
+
+  // D6a: the per-method error fields. The real icloud-contacts connector under a declaration that leaves out the entry of a
+  // method it implements (book, whose errors name no field, so nothing the connector does changes) fails con.errors.fields,
+  // and only it, for its pinned reason.
+  it('a declaration without the errorFields entry of an implemented method fails con.errors.fields (own check), for its pinned reason, and only it', async () => {
+    const base = icloudContactsConnector as AnyConnectorManifest;
+    const spec = (base.decl as { readonly errorFields?: Readonly<Record<string, readonly string[]>> }).errorFields ?? {};
+    const fields = Object.freeze(Object.fromEntries(Object.entries(spec).filter(([m]) => m !== 'book')));
+    const decl = Object.freeze({ ...base.decl, errorFields: fields }) as ConnectorManifestDecl;
+    const v = await conformanceVerdicts(Object.freeze({ decl, capabilities: base.capabilities, create: base.create }) as AnyConnectorManifest, {});
+    expect(failing(v)).toEqual(['con.errors.fields']);
+    const t = v.find((x) => x.name === 'con.errors.fields');
+    expect(t?.status === 'fail' ? t.error : '').toMatch(/^con\.errors\.fields: book has no errorFields entry/);
+  }, 120_000);
+
+  it('every failure message names its contract sentence', async () => {
+    const v = await conformanceVerdicts(contactsVariant('swallow-put-412'), {});
+    const fail = v.find((x) => x.name === 'con.conflict-412');
+    expect(fail?.status === 'fail' ? fail.error : '').toContain(`contract: ${CONTACTS_CONFORMANCE_CONTRACTS['con.conflict-412']}`);
   }, 120_000);
 });

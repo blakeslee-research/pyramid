@@ -124,9 +124,14 @@ describe('client-held tags', () => {
       await rejectsWith(w.svc.upsert({ id: idOf(BRIDGE), etag, fields: { note: 'mine' } }), 'conflict');
       await rejectsWith(w.svc.delete({ id: idOf(BRIDGE), etag }), 'conflict');
     }
-    for (const etag of ['"other"', 'W/"other"', w.etags.bridge!.slice(1, -1), '*']) {
+    for (const etag of ['"other"', 'W/"other"', w.etags.bridge!.slice(1, -1)]) {
       await rejectsWith(w.svc.upsert({ id: idOf(BRIDGE), etag, fields: { note: 'mine' } }), 'conflict');
     }
+    // D6b D-FIX-QUOTA: the wildcard is refused as invalid_input{etag} before any request or quota (it was a conflict).
+    const quotaCalls = (): number => w.t.state.calls.filter((c) => c.method === 'countQuota' || c.method === 'consumeQuota').length;
+    const before = quotaCalls();
+    await rejectsWith(w.svc.upsert({ id: idOf(BRIDGE), etag: '*', fields: { note: 'mine' } }), 'invalid_input');
+    expect(quotaCalls()).toBe(before);
     expect(w.dav.requestsFor('PUT')).toHaveLength(0);
     expect(w.dav.requestsFor('DELETE')).toHaveLength(0);
     expect(w.t.state.backups).toHaveLength(0);
@@ -144,21 +149,30 @@ describe('client-held tags', () => {
     expect(w.t.records().some((r) => r.event === 'upstream' && r.status === 412)).toBe(true);
   });
 
-  it('a GET with no ETag and a client * → internal from the DAV client, and no PUT or DELETE reaches the server', async () => {
+  // D-CON-NOETAG (D4c-contacts plan §6): a read without an ETag is refused right after the read, before the backup, with
+  // upstream_unavailable{etag_missing}. (Before D4c-contacts the client's tag was used: '*' → internal from the DAV client, a
+  // client tag sent in strong form. Unreachable live: iCloud always sends an ETag.)
+  it('a GET with no ETag and a client * → upstream_unavailable{etag_missing} before the backup, and no PUT or DELETE reaches the server', async () => {
     const w = world();
     w.dav.route('GET', BRIDGE, (_r, d) => new Response(d.getResource(BRIDGE)!.body, { status: 200, headers: { 'Content-Type': 'text/vcard' } }));
-    await rejectsWith(w.svc.upsert({ id: idOf(BRIDGE), etag: '*', fields: { note: 'overwrite' } }), 'internal');
-    await rejectsWith(w.svc.delete({ id: idOf(BRIDGE), etag: ' * ' }), 'internal');
+    // D6b D-FIX-QUOTA: a wildcard client tag is refused as invalid_input{etag} before any request (it reached this read before);
+    // the read without an ETag is still etag_missing for any other client tag.
+    await rejectsWith(w.svc.upsert({ id: idOf(BRIDGE), etag: '*', fields: { note: 'overwrite' } }), 'invalid_input');
+    await rejectsWith(w.svc.delete({ id: idOf(BRIDGE), etag: ' * ' }), 'invalid_input');
+    await rejectsWith(w.svc.upsert({ id: idOf(BRIDGE), etag: '"c-old"', fields: { note: 'overwrite' } }), 'upstream_unavailable');
+    await rejectsWith(w.svc.delete({ id: idOf(BRIDGE), etag: '"c-old"' }), 'upstream_unavailable');
     expect(w.dav.requestsFor('PUT')).toHaveLength(0);
     expect(w.dav.requestsFor('DELETE')).toHaveLength(0);
+    expect(w.t.state.backups).toHaveLength(0);
     expect(w.dav.getResource(BRIDGE)!.body).toBe(BRIDGE_CARD);
   });
 
-  it('a GET with no ETag still accepts a client tag (unchanged), sent in strong form', async () => {
+  it('a GET with no ETag refuses even a client tag (D-CON-NOETAG): etag_missing, no PUT, no backup', async () => {
     const w = world();
     w.dav.route('GET', BRIDGE, (_r, d) => new Response(d.getResource(BRIDGE)!.body, { status: 200, headers: { 'Content-Type': 'text/vcard' } }));
-    await w.svc.upsert({ id: idOf(BRIDGE), etag: `W/${w.etags.bridge!}`, fields: { note: 'x' } });
-    expect(w.dav.requestsFor('PUT', BRIDGE)[0]!.headers.get('if-match')).toBe(w.etags.bridge);
+    await rejectsWith(w.svc.upsert({ id: idOf(BRIDGE), etag: `W/${w.etags.bridge!}`, fields: { note: 'x' } }), 'upstream_unavailable');
+    expect(w.dav.requestsFor('PUT', BRIDGE)).toHaveLength(0);
+    expect(w.t.state.backups).toHaveLength(0);
   });
 });
 

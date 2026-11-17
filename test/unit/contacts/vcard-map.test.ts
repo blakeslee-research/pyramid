@@ -147,7 +147,7 @@ describe('property and line injection through every writable field (SEC-28)', ()
     const doc = VCardDoc.parse(text);
     const names = doc.lines.map((l) => `${l.group === null ? '' : `${l.group}.`}${l.name.toUpperCase()}`);
     expect(names).toEqual([
-      'BEGIN', 'VERSION', 'PRODID', 'N', 'FN', 'UID', 'X-ICLOUD-MCP-BRIDGE', 'NICKNAME', 'TITLE', 'ORG', 'BDAY', 'NOTE',
+      'BEGIN', 'VERSION', 'PRODID', 'N', 'FN', 'UID', 'X-PYRAMID-CREATED' /* D6b D-FIX-MARKER (was X-ICLOUD-MCP-BRIDGE) */, 'NICKNAME', 'TITLE', 'ORG', 'BDAY', 'NOTE',
       'item1.EMAIL', 'item1.X-ABLABEL', 'item2.TEL', 'item2.X-ABLABEL', 'URL', 'item3.ADR', 'item3.X-ABLABEL', 'REV', 'END',
     ]);
     expect(doc.lines.every((l) => l.ok)).toBe(true);
@@ -220,7 +220,7 @@ describe('writing labels and new cards', () => {
     const text = newCardText(validateFields({ given: 'Ana', family: 'Ñúñez', note: 'ü'.repeat(100) }), UID, NOW);
     const lines = text.split('\r\n');
     expect(lines.pop()).toBe('');
-    expect(lines.slice(0, 7)).toEqual(['BEGIN:VCARD', 'VERSION:3.0', 'PRODID:-//icloud-mcp-bridge//EN', 'N:Ñúñez;Ana;;;', 'FN:Ana Ñúñez', `UID:${UID}`, 'X-ICLOUD-MCP-BRIDGE:1']);
+    expect(lines.slice(0, 7)).toEqual(['BEGIN:VCARD', 'VERSION:3.0', 'PRODID:-//icloud-mcp-bridge//EN', 'N:Ñúñez;Ana;;;', 'FN:Ana Ñúñez', `UID:${UID}`, 'X-PYRAMID-CREATED:1']);   // D6b D-FIX-MARKER (was X-ICLOUD-MCP-BRIDGE:1)
     expect(lines.at(-2)).toBe('REV:2026-11-11T12:00:00Z');
     expect(lines.at(-1)).toBe('END:VCARD');
     for (const l of lines) expect(utf8.encode(l).byteLength).toBeLessThanOrEqual(75);

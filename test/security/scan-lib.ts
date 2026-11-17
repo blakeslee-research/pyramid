@@ -538,7 +538,8 @@ const PROTOCOL_DIRS = ['imap', 'mime', 'dav', 'ical', 'vcard', 'mailrest'];
 
 /** The src/core modules a connector-safe protocol module may value-import (transitively): pure, no gate, config or I/O. */
 export const BASE_CORE: ReadonlySet<string> = new Set([
-  'address', 'body-text', 'content', 'crypto', 'errors', 'etag', 'limits', 'link-render', 'list-unsubscribe', 'retry', 'transport',
+  // 'intrinsics' (D6a): it has no imports of its own, and connector-safe protocol code (imap/local-id) must be able to use the captured built-ins.
+  'address', 'body-text', 'content', 'crypto', 'errors', 'etag', 'intrinsics', 'limits', 'link-render', 'list-unsubscribe', 'retry', 'transport',
 ].map((m) => `src/core/${m}.ts`));
 /**
  * The packages allowed in a safe closure: the three P4a protocol packages plus `html-to-text`, which src/core/content.ts

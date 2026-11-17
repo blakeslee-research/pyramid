@@ -5,8 +5,9 @@
 // src/calendar/caldav.ts at that commit, since deleted; preserved as the frozen copy test/oracle/calendar-caldav-head.ts).
 //
 // Every object below lists its keys in the old code's order: the rendered JSON follows insertion order. Nothing is
-// trimmed, defaulted or normalized on the way: an event without STATUS keeps `status: null`, and an empty URL property
-// keeps `url: ''` (both preserved, C§23.10), because toInstance and toDetail are called unchanged.
+// trimmed, defaulted or normalized on the way: an event without STATUS keeps `status: null` (preserved, C§23.10), because
+// toInstance and toDetail are called unchanged. D6b D-FIX-URL: toDetail now gives `url: null` for an empty URL property (it
+// gave '' before), so the presenter does too.
 import type { Config } from '../../../core/config';
 import { encodePathId, type CalendarId } from '../../../core/ids';
 import type { CalendarInfo, EventDetail, EventInstance } from '../../../core/services';

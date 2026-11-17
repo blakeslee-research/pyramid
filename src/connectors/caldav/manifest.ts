@@ -91,4 +91,16 @@ export const caldav = defineConnectorDecl({
   },
   limits: { concurrency: 1, requestMs: 20_000, maxResponseBytes: 8_388_608, requestsPerCall: 1000 },
   baseCapabilities: ['cal.list.clientExpand', 'cal.scope.instance', 'cal.concurrency.strong', 'cal.respond'],
+  // D6a: the input fields an error of each method may name: resolveResourcePath's (src/protocols/dav/href.ts), by the kind of
+  // path the method checks. createEvent checks the new event's path, so it names the event.
+  errorFields: {
+    listCalendars: [],
+    containerOf: ['eventId'],
+    probeCalendar: ['calendarId'],
+    queryEvents: ['calendarId'],
+    snapshot: ['eventId'],
+    createEvent: ['eventId'],
+    putEvent: ['eventId'],
+    deleteEvent: ['eventId'],
+  },
 });

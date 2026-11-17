@@ -51,9 +51,10 @@ describe('a legacy linked_accounts row is never read', () => {
     const h = mcpHarness({ env: { ...LINKED_ENV } });
     const from = await seedLegacy(h.state);
     const result = JSON.parse(textOf(await callTool(h, 'account_info', {}))).result;
-    expect(result.mailAccounts.filter((a: { account: string }) => a.account !== 'icloud')).toEqual([
-      { account: 'm365', address: M365_ADDRESS, access: 'read-only', linked: false, linkedAt: null },
-      { account: 'gmail', address: GMAIL_ADDRESS, access: 'read-only', linked: false, linkedAt: null },
+    // D6b: account_info lists `accounts` (mailAccounts is gone); an unlinked work account's status is not_linked.
+    expect(result.accounts.filter((a: { account: string }) => a.account !== 'icloud')).toMatchObject([
+      { account: 'm365', address: M365_ADDRESS, status: 'not_linked' },
+      { account: 'gmail', address: GMAIL_ADDRESS, status: 'not_linked' },
     ]);
     expect(h.state.callCount('linkList')).toBe(1);
     expect(legacyCallsSince(h.state, from)).toEqual([]);

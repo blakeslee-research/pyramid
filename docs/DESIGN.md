@@ -279,7 +279,7 @@ Workstreams: **S** scaffold/shared core · **A** auth + Durable Object + owner p
 3. Shared contracts (§6) live in S files; changes go through the supervisor and are made by S.
 4. `pnpm test:e2e` (T) and final verification run after all merge.
 
-**Single-owner seams.** Worker entry `src/index.ts` and composition `src/app.ts` (S) import `createAuthFront`, `runMaintenance`, `createMcpApiHandler`, `createServices` and `BridgeState`. Tool registration has one owner: `src/mcp/server.ts` (T) calls the four `register<Area>Tools`. `wrangler.jsonc` and `package.json` have one owner (S); a workstream needing a dependency or binding asks the supervisor.
+**Single-owner seams.** Worker entry `src/index.ts` and composition `src/app.ts` (S) import `createAuthFront`, `runMaintenance`, `createMcpApiHandler`, `createServices` and `BridgeState`. Tool registration has one owner: `src/mcp/server.ts` (T) calls the four `register<Area>Tools` *(since D6b: `buildServer` registers `account_info` and `accounts_list`, then `registerCategoryTools` of `src/gateway/tools.ts`)*. `wrangler.jsonc` and `package.json` have one owner (S); a workstream needing a dependency or binding asks the supervisor.
 
 ```
 .gitignore .npmrc package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json                S
@@ -311,10 +311,10 @@ src/protocols/dav/xml.ts          S  XML build/parse
 src/protocols/dav/multistatus.ts  S  207 parsing
 src/protocols/dav/client.ts       S  DavClient
 src/protocols/dav/href.ts         S  href/id validation
-src/protocols/dav/discovery.ts    S  principal/home discovery + DO cache
+src/protocols/dav/discovery.ts    S  principal/home discovery + DO cache (since D4c-contacts not in the Worker bundle: the connectors use connector-io.ts; kept for tests and types, to be retired, GATEWAY-CONTRACTS.md C§24.8)
 src/dav/*.ts, src/mail/{imap,smtp,mime}/*.ts, src/calendar/{ical-map,recurrence,rrule-safety,vtimezone}.ts,
   src/contacts/vcard*.ts, src/linked/common.ts   S  P4a re-export shims to the src/protocols/ modules (removed in P6)
-src/services/registry.ts      S  createServices
+src/services/registry.ts      S  createServices (since D6b no longer used by the MCP server: the tool layer builds each call's state; kept as the unit tests' seam until D6c)
 src/auth/front.ts             A  createAuthFront
 src/auth/edge.ts              A  edge guard (§3.1)
 src/auth/ip.ts                A  CIDR parse/match, ipKey
@@ -349,25 +349,28 @@ src/connectors/{imap,icloud-mail}/index.ts  M  the IMAP connector and its iCloud
 src/linked/{graph,gmail}.ts   M  the work-mail services: since D4c-mail-3 facades (checks, then one runLinkedMailCall in gateway/call-context.ts)
 src/connectors/{graph-mail,gmail-mail}/index.ts  M  the work-mail connectors: every Graph and Gmail request, checked by the request checker before any token (D4c-mail-3)
 src/protocols/mailrest/{graph,gmail}.ts  M  the work-mail connectors' pure provider helpers (D4c-mail-3)
+docs/CONNECTORS.md            -  the connector authoring guide (2026-11-17): trust tiers, manifest and handles reference, errors, the conformance kit, the source rules, registering a connector
 src/calendar/caldav.ts        C  CalDAV requests, collection sharing/privilege probe (deleted in D4c-calendar: the CalDAV connectors in src/connectors/{caldav,icloud-calendar}/ and src/protocols/dav/{caldav,connector-io}.ts do this work)
 src/protocols/ical/ical-map.ts      C  VEVENT ↔ DTO, read-modify-write, param sanitizing, assertParticipants
 src/protocols/ical/recurrence.ts    C  instance expansion (RecurIterator under the guard's budgets; zone caps)
 src/protocols/ical/rrule-safety.ts  C  recurrence-rule termination guard (DP-1): normalise, plan, bound, everSatisfiable
 src/protocols/ical/vtimezone.ts     C  VTIMEZONE generation and Intl offsets
 src/calendar/service.ts       C  createCalendarService (since D4c-calendar a facade: one runCalendarCall per tool call into the calendar category, src/gateway/calendar-call.ts and src/categories/calendar/)
-src/contacts/carddav.ts       K  CardDAV requests (PROPFIND, adaptive multiget)
-src/contacts/card-index.ts    K  DO-backed summary index sync
+src/contacts/carddav.ts       K  CardDAV requests (PROPFIND, adaptive multiget) (deleted in D4c-contacts: the CardDAV connectors in src/connectors/{carddav,icloud-contacts}/ and src/protocols/dav/{carddav,connector-io}.ts do this work)
+src/contacts/card-index.ts    K  DO-backed summary index sync (deleted in D4c-contacts: moved to src/categories/contacts/index.ts)
 src/protocols/vcard/vcard.ts      K  line-preserving vCard 3.0 parser/editor
 src/protocols/vcard/vcard-map.ts  K  vCard ↔ DTO, Apple labels, contact-point protection
-src/contacts/service.ts       K  createContactsService
+src/contacts/service.ts       K  createContactsService (since D4c-contacts a facade: one runContactsCall per tool call into the contacts category, src/gateway/contacts-call.ts and src/categories/contacts/)
 src/mcp/handler.ts            T  createMcpApiHandler
 src/mcp/compat.ts             T  normalizeMcpRequest
 src/mcp/server.ts             T  buildServer (the only tool-registration entry)
 src/mcp/schemas.ts            T  shared zod pieces
 src/mcp/render.ts             T  envelope rendering, size guard
 src/mcp/audit.ts              T  audit record builder
-src/mcp/tools/account.ts      T  account_info
-src/mcp/tools/mail.ts         T  mail_* tools
+src/mcp/tools/account.ts      T  account_info (since D6b also registers accounts_list, src/mcp/tools/accounts.ts)
+src/gateway/{tools,resolve,fanout,cursors,quotas}.ts  M  the tool layer since D6b: registration and the call wrapper, selectors and targets, fan-out, `p2` cursors, multi-scope quotas
+src/categories/{mail,calendar,contacts}/{tools,entry}.ts  M  since D6b the tool specs and the former facade bodies (the tools are registered from here)
+src/mcp/tools/mail.ts         T  mail_* tools (since D6b only a re-export shim, deleted in D6c)
 src/mcp/tools/calendar.ts     T  calendar_* tools
 src/mcp/tools/contacts.ts     T  contacts_* tools
 test/fakes/{scripted-transport,fake-dav,fake-state,fake-services,test-deps,soft-authenticator}.ts   S
@@ -440,7 +443,7 @@ ESM TypeScript, `strict`, `noUncheckedIndexedAccess`. Files under `src/core`, `s
 
 **C**: `src/calendar/service.ts`: `createCalendarService(deps, sctx): CalendarService`. `src/calendar/caldav.ts`: `class CalDav { constructor(dav: DavClient, home: () => Promise<DavHome>) }` *(deleted in D4c-calendar; the CalDAV connectors replace it, GATEWAY-CONTRACTS.md C§23.1)*. `src/protocols/ical/ical-map.ts` exports `assertParticipants(ics: string, expected: ReadonlySet<string>): void`.
 
-**K**: `src/contacts/service.ts`: `createContactsService(deps, sctx): ContactsService`. `src/contacts/carddav.ts`: `class CardDav { constructor(dav: DavClient, home: () => Promise<DavHome>) }`.
+**K**: `src/contacts/service.ts`: `createContactsService(deps, sctx): ContactsService`. `src/contacts/carddav.ts`: `class CardDav { constructor(dav: DavClient, home: () => Promise<DavHome>) }` *(deleted in D4c-contacts; the CardDAV connectors replace it, GATEWAY-CONTRACTS.md C§24.1)*.
 
 **T**: `src/mcp/handler.ts`: `createMcpApiHandler(deps, scope): ExportedHandlerWithFetch<Env>`. `src/mcp/compat.ts`: §9.6. `src/mcp/server.ts`: `buildServer(t: ToolDeps): McpServer`, `type ToolDeps = { deps: AppDeps; scope: RequestScope; services: () => Services; nonce: string }`. `src/mcp/tools/{account,mail,calendar,contacts}.ts`: `register<Area>Tools(server, t): void` (effective families only). `src/mcp/render.ts`: `renderSuccess(tool: string, data: unknown, nonce: string): CallToolResult`, `renderError(e, cid): CallToolResult`. `src/mcp/audit.ts`: `auditRecord(tool: string, input: unknown, outcome: { result?: unknown; error?: unknown }, cid: string): Omit<AuditEntry, 'at'>`.
 
@@ -522,6 +525,11 @@ export interface ServiceContext { correlationId: string; deadlineAt: number; sig
 `correlationId`: 12 random base64url chars, returned in `X-Correlation-Id` and in error payloads. Self aliases are never added to the allowlist.
 
 ### 6.2 Identifiers and cursors (`src/core/ids.ts`)
+*(2026-11-17, D6b: the forms below are the ones **inside** the gateway (operations, idempotency and audit rows, backups, per-account
+cursors). The tools no longer show them: they emit and accept `m2.`/`f2.`/`k2.`/`e2.`/`c2.<account>.<payload>` ids (payload up to
+1,400 characters) and `p2.<22>` cursor handles kept in the Durable Object for one hour, translated at the tool boundary
+(`src/gateway/tools.ts`, `src/gateway/ids.ts`, `src/gateway/cursors.ts`); an old id or `p1.` cursor from a client is `stale_id`.
+GATEWAY-CONTRACTS.md C§26.1 and C§26.4; `docs/TOOLS.md`.)*
 ```ts
 export type MessageId = string;    // 'm1.' + b64url(utf8 mailbox) + '.' + uidValidity + '.' + uid
 export type CalendarId = string;   // 'k1.' + b64url(collection path exactly as in the server's href, e.g. '/123/calendars/home/')
@@ -985,6 +993,14 @@ After every write tool call (tools 6, 7, 8, 12–15, 18, 19), whether it succeed
 
 ## 7. Tool catalog (19 tools)
 
+*(2026-11-17, D6b: this catalog describes the tools as first built. The tool layer now has **20** tools (`accounts_list` is new and
+`account_info` is reshaped); the read tools take `accounts?`/`tags?` instead of `account` and answer `{items, sources, partial,
+nextCursor}`, every write requires `account`, every item and result carries `account` (and `tags`), ids and cursors are in the new
+forms, etags are up to 512 characters, outcome sentences name the account label, descriptions name no account, and the server
+instructions below are replaced by a composed text (a core sentence plus one per category). The tools are registered by
+`src/gateway/tools.ts` from specs in `src/categories/*/tools.ts`, not by `register<Area>Tools`. `docs/TOOLS.md` is the current
+reference and GATEWAY-CONTRACTS.md C§26 says how it was built; the schemas, descriptions and instructions below are history.)*
+
 Shared zod pieces (`src/mcp/schemas.ts`); every object schema is `.strict()`:
 ```ts
 const Line = (max: number) => z.string().max(max).regex(/^[^\u0000-\u001f\u007f-\u009f]*$/);
@@ -1408,7 +1424,7 @@ Bridge-created cards use plain replace (subject to the duplicate-name rule). A c
 
 **Groups.** A card with `X-ADDRESSBOOKSERVER-KIND:group` is excluded from results. Its `X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:<UID>` lines give `Contact.groups` (the group FNs), taken from the index as of the last sync (empty when the index is empty). **Photos** are never fetched or returned.
 
-**Index (`card-index.ts`).** `syncIndex()` runs these steps:
+**Index (`src/categories/contacts/index.ts`; `card-index.ts` until D4c-contacts).** `syncIndex()` runs these steps:
 1. Discover the home and `collectionPath`.
 2. Run the listing PROPFIND (§9.4 step 2).
 3. `cardIndexGet(collectionPath)` (the per-account `cardIndexGetFor(state, 'icloud', collectionPath)`; for `icloud` it reads today's `card_index` rows).
@@ -1799,7 +1815,11 @@ link's token rather than followed as given.)*
 - Gmail flags: seen = no `UNREAD`, flagged = `STARRED`; Graph: `isRead`, `flag.flagStatus`. `answered` is always false.
 
 ### 14.6 Tools
-The four mail read tools serve every effective mail account and are listed when at least one is effective (their family
+*(2026-11-17, D6b: superseded. The mail read tools no longer take `account` (they take `accounts?`/`tags?` and search every enabled mail
+account at once, answering `{items, sources, partial, nextCursor}`); an old `account` argument on a read tool is refused with a hint;
+the write tools take a required `account` and the work accounts have no write operation; `account_info` no longer lists
+`mailAccounts` (`accounts_list` and `account_info.accounts` do); the `m365_disabled`/`gmail_disabled` reasons are not used. See
+`docs/TOOLS.md`.)* The four mail read tools serve every effective mail account and are listed when at least one is effective (their family
 is any of `mail.read`, `m365.mail.read`, `gmail.mail.read`). `mail_list_folders` and `mail_search` take an optional
 `account` (`icloud` | `m365` | `gmail`; default the first effective in that order, or the cursor's account);
 `mail_get` and `mail_get_attachment` take the account from the id. Each call re-checks the family of the account it
@@ -1899,7 +1919,7 @@ Verified behaviour:
 | M4 No audit trail | ACCEPT | §6.6 audit; §6.13; §3 `/owner`; SEC-48 |
 | M5 Envelope covers only some untrusted text | ACCEPT | §6.8 whole-result envelope + `sanitizeTree`; SEC-30 |
 | M6 The agent's other tools | ACCEPT as documentation; read families stay on per the owner's decision | §8.1; §11 step 11 |
-| M7 Contacts search downloads everything | ACCEPT | §6.6 card index; §9.4; §9.8 Index; `src/contacts/card-index.ts` |
+| M7 Contacts search downloads everything | ACCEPT | §6.6 card index; §9.4; §9.8 Index; `src/categories/contacts/index.ts` (was `src/contacts/card-index.ts` until D4c-contacts) |
 | M8 Worker memory with large messages | ACCEPT WITH MODIFICATION: `arraybuffer` is kept, but only for messages ≤ 4 MiB; larger ones are fetched partially | §6.7 `attachmentsComplete`; §6.10; §9.1 Full message; tool 5 |
 | M9 DO argument-limit contradiction | ACCEPT | §6.6 argument validation |
 | M10 Provider CORS/OPTIONS/subpaths (verified in source) | ACCEPT WITH MODIFICATION: the Origin allowlist also admits `https://claude.ai` and `https://claude.com` so Claude's backend is not broken (CORS headers are stripped anyway) | §3; §3.1; §5.1 `withBaseHeaders`; SEC-32, SEC-35; U-15 |

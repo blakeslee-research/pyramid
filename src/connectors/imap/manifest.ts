@@ -37,4 +37,17 @@ export const imap = defineConnectorDecl({
     'mail.containers.folders', 'mail.search.substring', 'mail.search.unread', 'mail.search.flagged', 'mail.search.ordered',
     'mail.draft', 'mail.send', 'mail.sentCopy.client',
   ],
+  // D6a: the input fields an error of each method may name. A folder name that fails the IMAP rules is invalid_input{folder}
+  // (src/protocols/imap/commands.ts mailbox, utf7.ts), raised by every method that opens or names a mailbox (a move
+  // destination is a folder name too); a folder the owner typed is resolved by resolveContainer for the argument it names
+  // (folders.ts resolveFolder); an original to reply to or forward is not_found / stale_id for its argument (fetchMessage).
+  errorFields: {
+    listContainers: ['folder'],
+    resolveContainer: ['folder', 'moveTo'],
+    search: ['folder'],
+    fetchMessage: ['folder', 'replyToId', 'forwardId'],
+    update: ['folder'],
+    saveDraft: ['folder'],
+    saveSentCopy: ['folder'],
+  },
 });

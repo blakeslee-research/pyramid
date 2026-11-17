@@ -1,19 +1,33 @@
-// buildServer: the only tool-registration entry (DESIGN §5.1, §7; SEC-16).
-import { createMcpHandler } from '@modelcontextprotocol/server';
+// buildServer: the only tool-registration entry (DESIGN §5.1, §7; SEC-16) and the static tool surface (D6b; SEC-82).
+//  - SEC-82: over configuration × grant, a tool is listed iff its legacy family is effective AND a binding the grant sees
+//    has its op enabled after policy; every listed tool's entry (title, description, schema, annotations) is byte for
+//    byte the same in every configuration and grant; no description, schema or the instructions names an account id,
+//    label or tag of the configuration.
+//  - SEC-16: the 128 iCloud family combinations list exactly account_info, accounts_list and the effective families' tools.
+//  - the server instructions are the core sentence plus each category's sentence (GATEWAY-DESIGN §9.10).
+import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import { afterEach, describe, expect, it } from 'vitest';
+import { z } from 'zod';
+import { CALENDAR_INSTRUCTIONS, CALENDAR_TOOLS } from '../../../src/categories/calendar/tools';
+import { CONTACTS_INSTRUCTIONS, CONTACTS_TOOLS } from '../../../src/categories/contacts/tools';
+import { MAIL_INSTRUCTIONS, MAIL_TOOLS } from '../../../src/categories/mail/tools';
+import { __setGatewayConfigForTest } from '../../../src/config/load';
 import type { Family } from '../../../src/core/config';
 import type { Env } from '../../../src/core/env';
-import { __setServicesFactoryForTest } from '../../../src/app';
-import type { AppDeps } from '../../../src/core/context';
-import { buildServer, SERVER_INSTRUCTIONS, type ToolDeps } from '../../../src/mcp/server';
-import { createServices } from '../../../src/services/registry';
-import { createFakeServices } from '../../fakes/fake-services';
-import { createTestDeps } from '../../fakes/test-deps';
-import { ALL_TOOLS, callTool, errorOf, harness, listTools, modernRequest, post, readRpc, resetSeam, type ToolResult } from './helpers';
+import { visibleBindings, type GrantView } from '../../../src/gateway/accounts';
+import type { AnyToolSpec } from '../../../src/gateway/tools';
+import {
+  buildServer, CORE_INSTRUCTIONS, CORE_INSTRUCTIONS_TAIL, READ_ONLY, registerBridgeTool, SERVER_INSTRUCTIONS, type ToolDeps,
+} from '../../../src/mcp/server';
+import { createTestDeps, type TestDeps } from '../../fakes/test-deps';
+import { GMAIL_VARS, M365_VARS, STRONG_KEY, WORKED_EXAMPLE, WORKED_EXAMPLE_SECRETS } from '../config/helpers';
+import { callTool, harness, modernRequest, post, readRpc, resetSeam, type ToolResult } from './helpers';
 
-afterEach(resetSeam);
+afterEach(() => {
+  resetSeam();
+  __setGatewayConfigForTest(null);
+});
 
-/** The iCloud families (the linked work-account families are covered in tools-linked.test.ts). */
 type IcloudFamily = Exclude<Family, 'm365.mail.read' | 'gmail.mail.read'>;
 const FAMILY_TOOLS: Record<IcloudFamily, string[]> = {
   'mail.read': ['mail_list_folders', 'mail_search', 'mail_get', 'mail_get_attachment'],
@@ -30,10 +44,12 @@ const FLAG: Record<IcloudFamily, keyof Env> = {
   'contacts.read': 'CAP_CONTACTS_READ', 'contacts.write': 'CAP_CONTACTS_WRITE',
 };
 const FAMILIES = Object.keys(FAMILY_TOOLS) as IcloudFamily[];
+const CORE = ['account_info', 'accounts_list'];
 
-/** §7 table: [title, readOnly, destructive, idempotent, openWorld]. */
+/** §7 table: [title, readOnly, destructive, idempotent, openWorld] (names and annotations unchanged by D6b). */
 const CATALOG: Record<string, [string, boolean, boolean, boolean, boolean]> = {
   account_info: ['Account and bridge status', true, false, true, false],
+  accounts_list: ['List accounts', true, false, true, false],
   mail_list_folders: ['List mail folders', true, false, true, false],
   mail_search: ['Search mail', true, false, true, false],
   mail_get: ['Read an email', true, false, true, false],
@@ -53,6 +69,10 @@ const CATALOG: Record<string, [string, boolean, boolean, boolean, boolean]> = {
   contacts_upsert: ['Create or update a contact', false, true, false, false],
   contacts_delete: ['Delete a contact', false, true, false, false],
 };
+const ALL_20 = Object.keys(CATALOG);
+const SPECS: readonly AnyToolSpec[] = [...MAIL_TOOLS, ...CALENDAR_TOOLS, ...CONTACTS_TOOLS];
+
+type ListedTool = { name: string; title?: string; description?: string; annotations?: Record<string, boolean>; inputSchema: any };
 
 function envFor(on: ReadonlySet<Family>): Partial<Env> {
   const e: Partial<Env> = {};
@@ -60,18 +80,124 @@ function envFor(on: ReadonlySet<Family>): Partial<Env> {
   return e;
 }
 
-function expected(on: ReadonlySet<Family>): string[] {
-  return ['account_info', ...FAMILIES.filter((f) => on.has(f)).flatMap((f) => FAMILY_TOOLS[f])].sort();
+/** tools/list through the library and buildServer (with an optional synthetic grant). */
+async function listWith(td: ToolDeps): Promise<ListedTool[]> {
+  const handler = createMcpHandler(() => buildServer(td), { legacy: 'stateless', responseMode: 'json' });
+  const res = await handler.fetch(new Request('https://bridge.test/mcp', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+  }));
+  const msg = await readRpc(null, res);
+  return (msg.result as { tools: ListedTool[] }).tools;
 }
 
-describe('tools/list', () => {
-  it('all families on: exactly the 19 tools, each with a title, description, annotations and a strict object schema', async () => {
-    const h = harness();
-    const tools = await listTools(h);
-    expect(tools.map((t) => t.name).sort()).toEqual([...ALL_TOOLS].sort());
+const tdOf = (t: TestDeps, grant?: GrantView): ToolDeps => ({ deps: t.deps, scope: t.scope, nonce: 'abcdEFGH', ...(grant ? { grant } : {}) });
+
+/** The configurations of the SEC-82 matrix. `prepare` installs a declared config when there is one. */
+const CONFIGS: readonly { name: string; env: Partial<Env>; prepare?: () => void }[] = [
+  { name: 'synthesized, iCloud only', env: {} },
+  { name: 'synthesized, iCloud and both linked accounts', env: { ...M365_VARS, ...GMAIL_VARS, LINKED_TOKEN_KEY: STRONG_KEY } as Partial<Env> },
+  { name: 'synthesized, iCloud read-only families', env: { CAP_MAIL_WRITE: 'false', CAP_MAIL_SEND: 'false', CAP_CALENDAR_WRITE: 'false', CAP_CONTACTS_WRITE: 'false' } },
+  { name: 'declared, the worked example', env: { ...WORKED_EXAMPLE_SECRETS, ...M365_VARS, ...GMAIL_VARS, LINKED_TOKEN_KEY: STRONG_KEY } as Partial<Env>,
+    prepare: () => __setGatewayConfigForTest(WORKED_EXAMPLE) },
+];
+
+const GRANTS: readonly (GrantView | undefined)[] = [
+  undefined, { tags: '*' }, { tags: ['personal'] }, { tags: ['work'] }, { tags: ['school'] }, { tags: ['personal', 'work'] },
+  { tags: ['family', 'finance'] }, { tags: [] },
+];
+
+/** The listing predicate (plan §2): the core tools always; a category tool iff family AND a visible binding with its op. */
+function expectedListing(t: TestDeps, grant: GrantView): string[] {
+  const listed = SPECS.filter((s) => s.legacyFamilies.some((f) => t.deps.cfg.effective[f] === true)
+    && visibleBindings(t.deps, grant, s.category).some((vb) => vb.ops[s.op] === true));
+  return [...CORE, ...listed.map((s) => s.name)];
+}
+
+/** Every account id, label and tag a configuration declares (seen through the grant that sees everything). */
+function namesOf(t: TestDeps): { ids: string[]; labels: string[]; tags: string[] } {
+  const all = visibleBindings(t.deps, { tags: '*' });
+  return {
+    ids: [...new Set(all.map((b) => b.account))],
+    labels: [...new Set(all.map((b) => b.label))].filter((l) => l.length >= 4),
+    tags: [...new Set(all.flatMap((b) => [...b.tags]))],
+  };
+}
+
+const word = (w: string): RegExp => new RegExp(`(?<![A-Za-z0-9_-])${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_-])`);
+
+/** src/mcp/schemas.ts `Label`: the vCard TYPE vocabulary, fixed product text (not a configured tag). */
+const VCARD_LABEL_TEXT = 'home, work, mobile, iphone, main, other, or a custom label.';
+
+/** Every string VALUE of a JSON schema (descriptions, enums, consts, defaults, patterns), not its property names: a field
+ *  whose name happens to equal a tag of some config (contacts' `family` name field vs the `family` tag) names nothing. */
+function schemaValues(v: unknown, out: string[] = []): string[] {
+  if (typeof v === 'string') out.push(v);
+  else if (Array.isArray(v)) for (const x of v) schemaValues(x, out);
+  else if (v !== null && typeof v === 'object') for (const x of Object.values(v)) schemaValues(x, out);
+  return out;
+}
+
+describe('SEC-82: the tool surface is static over configuration × grant; only the listing varies', () => {
+  it('lists exactly the predicate\'s tools, and every tool\'s entry is the same everywhere', async () => {
+    const seen = new Map<string, string>();
+    let nonTrivial = 0;
+    for (const c of CONFIGS) {
+      c.prepare?.();
+      const t = createTestDeps({ env: c.env });
+      if (c.name.startsWith('declared')) expect(visibleBindings(t.deps, { tags: '*' }).length, c.name).toBeGreaterThan(0);
+      for (const g of GRANTS) {
+        const tools = await listWith(tdOf(t, g));
+        const where = `${c.name} / ${JSON.stringify(g ?? 'default')}`;
+        expect(tools.map((x) => x.name), where).toEqual(expectedListing(t, g ?? { tags: '*' }));
+        if (tools.length > CORE.length) nonTrivial++;
+        for (const x of tools) {
+          const text = JSON.stringify(x);
+          const before = seen.get(x.name);
+          if (before === undefined) seen.set(x.name, text);
+          else expect(text, `${x.name} in ${where}`).toBe(before);
+        }
+      }
+      __setGatewayConfigForTest(null);
+    }
+    expect(nonTrivial).toBeGreaterThan(4);
+    expect([...seen.keys()].sort()).toEqual([...ALL_20].sort());
+  });
+
+  it('no description, schema or the instructions names an account id, label or tag; no schema is an enum of accounts', async () => {
+    const forbidden = new Set<string>();
+    const labels = new Set<string>();
+    for (const c of CONFIGS) {
+      c.prepare?.();
+      const n = namesOf(createTestDeps({ env: c.env }));
+      for (const x of [...n.ids, ...n.tags]) forbidden.add(x);
+      for (const l of n.labels) labels.add(l);
+      __setGatewayConfigForTest(null);
+    }
+    expect(forbidden.has('icloud')).toBe(true);
+    const tools = await listWith(tdOf(createTestDeps({ env: { ...M365_VARS, ...GMAIL_VARS, LINKED_TOKEN_KEY: STRONG_KEY } as Partial<Env> })));
+    for (const x of tools) {
+      const schema = JSON.stringify(x.inputSchema);
+      // The one fixed vocabulary text that shares a word with the fixture's tags: the vCard TYPE labels ("work").
+      const values = schemaValues(x.inputSchema).filter((s) => s !== VCARD_LABEL_TEXT);
+      for (const f of forbidden) {
+        expect(word(f).test(x.description ?? ''), `${x.name} description names ${f}`).toBe(false);
+        expect(values.some((s) => word(f).test(s)), `${x.name} schema names ${f}`).toBe(false);
+      }
+      for (const l of labels) expect(`${x.description ?? ''}${schema}`.includes(l), `${x.name} names label ${l}`).toBe(false);
+      expect(schema).not.toMatch(/"enum":\["icloud"/);
+    }
+    for (const f of forbidden) expect(word(f).test(SERVER_INSTRUCTIONS), `instructions name ${f}`).toBe(false);
+    for (const l of labels) expect(SERVER_INSTRUCTIONS.includes(l)).toBe(false);
+  });
+});
+
+describe('tools/list (SEC-16)', () => {
+  it('all families on: the 20 tools, each with its title, a description, annotations and a strict object schema', async () => {
+    const tools = await listWith(tdOf(createTestDeps()));
+    expect(tools.map((t) => t.name)).toEqual(ALL_20);
     for (const t of tools) {
       const [title, readOnly, destructive, idempotent, openWorld] = CATALOG[t.name]!;
-      expect(t.name).toMatch(/^[a-z][a-z_]{0,63}$/);
       expect(t.title).toBe(title);
       expect(t.description?.length).toBeGreaterThan(20);
       expect(t.annotations).toEqual({ readOnlyHint: readOnly, destructiveHint: destructive, idempotentHint: idempotent, openWorldHint: openWorld });
@@ -80,67 +206,49 @@ describe('tools/list', () => {
     }
   });
 
-  it('advertises idempotencyKey exactly on the write tools', async () => {
-    const h = harness();
-    for (const t of await listTools(h)) {
-      const isWrite = !CATALOG[t.name]![1];
-      expect(Object.keys(t.inputSchema.properties ?? {}).includes('idempotencyKey')).toBe(isWrite);
+  it('write tools require account and offer idempotencyKey; fan-out tools offer accounts and tags; by-id tools neither', async () => {
+    for (const t of await listWith(tdOf(createTestDeps()))) {
+      if (CORE.includes(t.name)) continue;
+      const spec = SPECS.find((s) => s.name === t.name)!;
+      const props = Object.keys(t.inputSchema.properties ?? {});
+      const required: string[] = t.inputSchema.required ?? [];
+      expect(props.includes('idempotencyKey'), t.name).toBe(spec.write);
+      expect(required.includes('account'), t.name).toBe(spec.targeting === 'account');
+      expect(props.includes('accounts') && props.includes('tags'), t.name).toBe(spec.targeting === 'fanout');
+      if (spec.targeting === 'byId') expect(props.some((p) => ['account', 'accounts', 'tags'].includes(p)), t.name).toBe(false);
     }
   });
 
-  it('all 128 flag combinations list exactly account_info plus the effective families\' tools (SEC-16)', async () => {
+  it('all 128 family combinations list exactly the core tools plus the effective families\' tools', async () => {
     for (let mask = 0; mask < 128; mask++) {
       const on = new Set(FAMILIES.filter((_, i) => (mask & (1 << i)) !== 0));
-      const h = harness({ env: envFor(on) });
-      const names = (await listTools(h)).map((t) => t.name).sort();
-      expect(names, `mask ${mask}`).toEqual(expected(on));
-      resetSeam();
-    }
-  });
-
-  it('each write family off on its own removes only its tools', async () => {
-    for (const f of ['mail.write', 'mail.send', 'calendar.write', 'contacts.write'] as IcloudFamily[]) {
-      const on = new Set(FAMILIES.filter((x) => x !== f));
-      const h = harness({ env: envFor(on) });
-      const names = (await listTools(h)).map((t) => t.name);
-      for (const tool of FAMILY_TOOLS[f]) expect(names).not.toContain(tool);
-      expect(names).toHaveLength(19 - FAMILY_TOOLS[f].length);
-      resetSeam();
+      const names = (await listWith(tdOf(createTestDeps({ env: envFor(on) })))).map((t) => t.name).sort();
+      expect(names, `mask ${mask}`).toEqual([...CORE, ...FAMILIES.filter((f) => on.has(f)).flatMap((f) => FAMILY_TOOLS[f])].sort());
     }
   });
 
   it('missing prerequisites make families ineffective even when switched on', async () => {
-    const noPw = harness({ env: { APPLE_APP_PASSWORD: undefined } });
-    expect((await listTools(noPw)).map((t) => t.name)).toEqual(['account_info']);
-    resetSeam();
-    const noDav = harness({ env: { DAV_USERNAME: undefined } });
-    const names = (await listTools(noDav)).map((t) => t.name);
+    expect((await listWith(tdOf(createTestDeps({ env: { APPLE_APP_PASSWORD: undefined } })))).map((t) => t.name)).toEqual(CORE);
+    const names = (await listWith(tdOf(createTestDeps({ env: { DAV_USERNAME: undefined } })))).map((t) => t.name);
     expect(names.some((n) => n.startsWith('calendar_') || n.startsWith('contacts_'))).toBe(false);
     expect(names).toContain('mail_send');
   });
 
-  it('a service that is unavailable hides its families even when they are effective', async () => {
-    for (const g of ['mail', 'calendar', 'contacts'] as const) {
-      const h = harness({ unavailable: [g] });
-      const names = (await listTools(h)).map((t) => t.name);
-      expect(names.some((n) => n.startsWith(`${g}_`))).toBe(false);
-      expect(names).toContain('account_info');
-      resetSeam();
-    }
-  });
-
   it('a malformed flag value counts as off', async () => {
-    const h = harness({ env: { CAP_MAIL_SEND: 'TRUE', CAP_CONTACTS_WRITE: '1' } });
-    const names = (await listTools(h)).map((t) => t.name);
+    const names = (await listWith(tdOf(createTestDeps({ env: { CAP_MAIL_SEND: 'TRUE', CAP_CONTACTS_WRITE: '1' } })))).map((t) => t.name);
     expect(names).not.toContain('mail_send');
     expect(names).not.toContain('contacts_upsert');
+  });
+
+  it('a grant that sees no binding lists only the core tools', async () => {
+    expect((await listWith(tdOf(createTestDeps(), { tags: [] }))).map((t) => t.name)).toEqual(CORE);
   });
 });
 
 describe('calling a tool that is not listed', () => {
   it('a disabled tool gets the SDK unknown-tool error and the service is never called (SEC-16)', async () => {
     const h = harness({ env: { CAP_MAIL_SEND: 'false' } });
-    const { body, headers } = modernRequest('tools/call', { name: 'mail_send', arguments: { to: ['friend@example.org'], subject: 's', body: 'b' } });
+    const { body, headers } = modernRequest('tools/call', { name: 'mail_send', arguments: { account: 'icloud', to: ['friend@example.org'], subject: 's', body: 'b' } });
     const res = await post(h, body, { headers });
     const msg = await readRpc(h, res);
     const isToolError = (msg.result as ToolResult | undefined)?.isError === true;
@@ -150,46 +258,8 @@ describe('calling a tool that is not listed', () => {
   });
 });
 
-describe('fail closed at call time', () => {
-  it('a service that disappears after listing → disabled', async () => {
-    const t = createTestDeps();
-    const fake = createFakeServices();
-    let calls = 0;
-    const toolDeps: ToolDeps = {
-      deps: t.deps, scope: t.scope, nonce: 'abcdEFGH',
-      services: () => (calls++ === 0 ? fake.services() : fake.services(['mail'])),
-    };
-    const handler = createMcpHandler(() => buildServer(toolDeps), { legacy: 'stateless', responseMode: 'json' });
-    const res = await handler.fetch(new Request('https://bridge.test/mcp', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'mail_list_folders', arguments: {} } }),
-    }));
-    const msg = await readRpc(null, res);
-    expect(errorOf(msg.result as ToolResult).code).toBe('disabled');
-    expect(fake.calls).toHaveLength(0);
-  });
-
-  it('a services factory that throws lists only account_info and logs the error class only', async () => {
-    const t = createTestDeps();
-    const toolDeps: ToolDeps = {
-      deps: t.deps, scope: t.scope, nonce: 'abcdEFGH',
-      services: () => { throw new Error('secret upstream detail'); },
-    };
-    const server = buildServer(toolDeps);
-    const handler = createMcpHandler(() => server, { legacy: 'stateless', responseMode: 'json' });
-    const res = await handler.fetch(new Request('https://bridge.test/mcp', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
-    }));
-    const msg = await readRpc(null, res);
-    expect((msg.result as { tools: { name: string }[] }).tools.map((x) => x.name)).toEqual(['account_info']);
-    expect(t.logs.join('\n')).not.toContain('secret upstream detail');
-    expect(t.records().some((r) => r.event === 'internal_error' && r.errName === 'Error')).toBe(true);
-  });
-});
-
-describe('server identity', () => {
-  it('initialize returns the name, version and the §7 instructions', async () => {
+describe('server identity and instructions', () => {
+  it('initialize returns the name, version and the composed instructions', async () => {
     const h = harness();
     const res = await post(h, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'c', version: '1' } } });
     const msg = await readRpc(h, res);
@@ -201,81 +271,60 @@ describe('server identity', () => {
     expect(r.capabilities.resources).toBeUndefined();
   });
 
+  it('the instructions are the core sentence, each category\'s sentence in order, then the closing sentence (GATEWAY-DESIGN §9.10)', () => {
+    const parts = [CORE_INSTRUCTIONS, MAIL_INSTRUCTIONS, CALENDAR_INSTRUCTIONS, CONTACTS_INSTRUCTIONS, CORE_INSTRUCTIONS_TAIL].map((s) => s.trim()).filter((s) => s !== '');
+    expect(SERVER_INSTRUCTIONS).toBe(parts.join(' '));
+    expect(SERVER_INSTRUCTIONS.startsWith('Pyramid connects the owner\'s mail, calendar and contacts accounts. Call accounts_list first')).toBe(true);
+    expect(SERVER_INSTRUCTIONS).toContain('⟦untrusted⟧');
+    expect(SERVER_INSTRUCTIONS).toContain('Every write needs account');
+    expect(SERVER_INSTRUCTIONS.endsWith('call account_info for the current time.')).toBe(true);
+    for (const s of [MAIL_INSTRUCTIONS, CALENDAR_INSTRUCTIONS, CONTACTS_INSTRUCTIONS]) expect(typeof s).toBe('string');
+  });
+
+  it('the instructions say that a send saved as a draft is expected, and that shared calendars and a contact\'s existing details are protected (GATEWAY-DESIGN §9.10)', () => {
+    expect(MAIL_INSTRUCTIONS).toContain('mail_send delivers directly only to allowlisted recipients and otherwise saves a draft for the owner to review; that is expected behaviour, not an error.');
+    expect(CALENDAR_INSTRUCTIONS).toContain('Shared calendars are protected, and some writes are refused by policy.');
+    expect(CONTACTS_INSTRUCTIONS).toContain('A contact\'s existing details are protected, and some writes are refused by policy.');
+    for (const s of [MAIL_INSTRUCTIONS, CALENDAR_INSTRUCTIONS, CONTACTS_INSTRUCTIONS]) expect(SERVER_INSTRUCTIONS).toContain(s);
+  });
+
   it('rejects tool arguments with more than 2000 elements (maxToolInputElements)', async () => {
     const h = harness();
-    const r = await callTool(h, 'mail_update', { ids: Array.from({ length: 2100 }, () => 'x') });
+    const r = await callTool(h, 'mail_update', { account: 'icloud', ids: Array.from({ length: 2100 }, () => 'x') });
     expect(r.isError).toBe(true);
     expect(h.fake.calls).toHaveLength(0);
   });
 });
 
-describe('service groups are independent (one failing constructor hides only its own tools)', () => {
-  /** Deps whose `egress` getter throws: the DAV-backed constructors (calendar, contacts) read it at construction. */
-  function brokenDavDeps(): { t: ReturnType<typeof createTestDeps>; deps: AppDeps } {
-    const t = createTestDeps();
-    const deps = Object.create(t.deps, { egress: { get: () => { throw new TypeError('secret constructor detail'); } } }) as AppDeps;
-    return { t, deps };
-  }
-
-  it('createServices: the failing groups are null, the others are built; each failure is logged with a reason code', () => {
-    const { t, deps } = brokenDavDeps();
-    const s = createServices(deps, t.sctx);
-    expect(s.mail).not.toBeNull();
-    expect(s.calendar).toBeNull();
-    expect(s.contacts).toBeNull();
-    const reasons = t.records().filter((r) => r.event === 'internal_error').map((r) => [r.reason, r.errName]);
-    expect(reasons).toEqual([['service_unavailable_calendar', 'TypeError'], ['service_unavailable_contacts', 'TypeError']]);
-    expect(t.logs.join('\n')).not.toContain('secret constructor detail');
-  });
-
-  it('tools/list keeps the healthy families and drops only the broken ones', async () => {
-    const { t, deps } = brokenDavDeps();
-    let built: ReturnType<typeof createServices> | undefined;
-    const toolDeps: ToolDeps = { deps: t.deps, scope: t.scope, nonce: 'abcdEFGH', services: () => (built ??= createServices(deps, t.sctx)) };
-    const handler = createMcpHandler(() => buildServer(toolDeps), { legacy: 'stateless', responseMode: 'json' });
+describe('registerBridgeTool', () => {
+  async function call(server: McpServer, name: string, args: unknown): Promise<ToolResult> {
+    const handler = createMcpHandler(() => server, { legacy: 'stateless', responseMode: 'json' });
     const res = await handler.fetch(new Request('https://bridge.test/mcp', {
       method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
     }));
-    const msg = await readRpc(null, res);
-    const names = (msg.result as { tools: { name: string }[] }).tools.map((x) => x.name);
-    expect(names).toEqual(['account_info', ...FAMILY_TOOLS['mail.read'], ...FAMILY_TOOLS['mail.write'], ...FAMILY_TOOLS['mail.send']]);
-  });
+    return (await readRpc(null, res)).result as ToolResult;
+  }
 
-  it('the test seam still replaces createServices wholesale', () => {
-    const fake = createFakeServices();
-    const s = fake.services();
-    __setServicesFactoryForTest(() => s);
+  it('a core tool validates with its input; a category tool gets the raw arguments; both are rendered; errors never throw', async () => {
     const t = createTestDeps();
-    expect(createServices(t.deps, t.sctx)).toBe(s);
-    __setServicesFactoryForTest(null);
-  });
-});
-
-describe('the audit write without an account (SEC-96 plumbing: every write today is icloud\'s)', () => {
-  it('stores exactly what it stored before: the storage call gets the five pre-SEC-96 fields and no `account` key', async () => {
-    const h = harness();
-    errorOf(await callTool(h, 'mail_update', { ids: [] }));
-    const ok = await callTool(h, 'mail_send', { to: ['friend@example.org'], subject: 's', body: 'b' });
-    expect(ok.isError).not.toBe(true);
-    const cid = h.scope.correlationId;
-    const want = [
-      { cid, tool: 'mail_update', outcome: 'invalid_input', targets: [], decision: null },
-      { cid, tool: 'mail_send', outcome: 'ok', targets: ['<22222222-3333-4444-5555-666666666666@icloud.com>'], decision: 'send' },
-    ];
-    const passed = h.state.calls.filter((c) => c.method === 'recordAudit').map((c) => c.args);
-    expect(passed.map((a) => a.length)).toEqual([1, 1]);
-    const rows = passed.map((a) => a[0] as Record<string, unknown>);
-    expect(rows).toStrictEqual(want);
-    for (const r of rows) {
-      expect(Reflect.ownKeys(r)).toEqual(['cid', 'tool', 'outcome', 'targets', 'decision']);
-      expect(Object.hasOwn(r, 'account')).toBe(false);
-    }
-    expect(JSON.stringify(rows[1])).toBe(`{"cid":${JSON.stringify(cid)},"tool":"mail_send","outcome":"ok",`
-      + '"targets":["<22222222-3333-4444-5555-666666666666@icloud.com>"],"decision":"send"}');
-    // And the stored rows are today's: no account.
-    expect(h.state.audit.map((a) => Reflect.ownKeys(a))).toEqual([
-      ['at', 'cid', 'tool', 'outcome', 'targets', 'decision'], ['at', 'cid', 'tool', 'outcome', 'targets', 'decision'],
-    ]);
+    const td = tdOf(t);
+    const seen: unknown[] = [];
+    const server = new McpServer({ name: 'x', version: '1' }, { capabilities: { tools: { listChanged: false } } });
+    registerBridgeTool(server, td, {
+      name: 'core_tool', title: 'c', description: 'core tool for the test', family: 'always', annotations: READ_ONLY,
+      input: z.object({ a: z.string() }).strict(), run: async (i) => { seen.push(i); return { ok: i.a }; },
+    });
+    registerBridgeTool(server, td, {
+      name: 'cat_tool', title: 'c', description: 'category tool for the test', family: { category: 'mail', op: 'read' }, annotations: READ_ONLY,
+      input: z.object({ b: z.string() }).strict(), call: async (args) => { seen.push(args); return { raw: true }; },
+    });
+    expect((await call(server, 'core_tool', { a: 1 })).isError).toBe(true);
+    expect(seen).toEqual([]);
+    expect((await call(server, 'core_tool', { a: 'x' })).isError).not.toBe(true);
+    expect((await call(server, 'cat_tool', { b: 1, extra: 'raw' })).isError).not.toBe(true);
+    expect(seen).toEqual([{ a: 'x' }, { b: 1, extra: 'raw' }]);
+    const lines = t.records().filter((r) => r.event === 'tool_call').map((r) => [r.tool, r.code]);
+    expect(lines).toEqual([['core_tool', 'invalid_input'], ['core_tool', 'ok'], ['cat_tool', 'ok']]);
   });
 });

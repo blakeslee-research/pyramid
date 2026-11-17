@@ -29,4 +29,15 @@ export const icloudCalendar = defineConnectorDecl({
   },
   limits: { concurrency: 1, requestMs: 20_000, maxResponseBytes: 8_388_608, requestsPerCall: 1000 },
   baseCapabilities: ['cal.list.clientExpand', 'cal.scope.instance', 'cal.concurrency.strong', 'cal.respond'],
+  // D6a: the same code as the generic CalDAV connector, so the same lists (see ../caldav/manifest).
+  errorFields: {
+    listCalendars: [],
+    containerOf: ['eventId'],
+    probeCalendar: ['calendarId'],
+    queryEvents: ['calendarId'],
+    snapshot: ['eventId'],
+    createEvent: ['eventId'],
+    putEvent: ['eventId'],
+    deleteEvent: ['eventId'],
+  },
 });

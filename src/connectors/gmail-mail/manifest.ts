@@ -81,4 +81,12 @@ export const gmailMail = defineConnectorDecl({
   // The maximum is 52. The vault's own refresh and single retry happen below the handle and are not counted.
   limits: { concurrency: 5, requestMs: 20_000, maxResponseBytes: 6_291_456, requestsPerCall: 52 },
   baseCapabilities: ['mail.containers.labels', 'mail.ids.stable', 'mail.search.unread', 'mail.search.flagged', 'mail.search.ordered'],
+  // D6a: the input fields an error of each method may name. Only resolveContainer names one: a label the owner typed that the
+  // provider does not have (or `archive`, which Gmail has no label for) is not_found{folder} or {moveTo} (index.ts resolveRef).
+  errorFields: {
+    listContainers: [],
+    resolveContainer: ['folder', 'moveTo'],
+    search: [],
+    fetchMessage: [],
+  },
 });

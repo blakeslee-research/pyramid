@@ -1,21 +1,28 @@
-// The contact summary index in the Durable Object (DESIGN §9.8 "Index", §6.6 card index). No Workers-runtime imports.
+// The contact summary index in the Durable Object (DESIGN §9.8 "Index", §6.6 card index) as the contacts category's own
+// code: the pure helpers moved byte for byte from the old src/contacts/card-index.ts (at commit 60195b3, kept as the test
+// oracle test/oracle/contacts-card-index-head.ts), and syncIndex over the checked connector and the call context's index
+// port. No Workers-runtime imports.
 //
-// syncIndex(): discover the home → listing PROPFIND (ETags) → cardIndexGet → changed = ETag differs or is absent,
-// removed = indexed but no longer listed → addressbook-multiget of the changed hrefs only (PHOTO lines stripped
-// before parsing) → cardIndexApply in chunks of ≤ 500 operations. Search runs locally over the index; iCloud's
-// addressbook-query is never used.
-import { BridgeError } from '../core/errors';
-import { sameEtagVersion } from '../core/etag';
-import type { CardIndexEntry, BridgeStateApi } from '../core/state';
-import type { Logger } from '../core/log';
-import { encodePathId } from '../core/ids';
-import type { ContactSummary } from '../core/services';
-import type { DavHome } from '../protocols/dav/discovery';
-import { withHome } from '../protocols/dav/discovery';
-import { cardIndexApplyFor, cardIndexGetFor, LEGACY_ACCOUNT } from '../gateway/account-state';
-import type { CardDav, MultigetBatch } from './carddav';
-import { stripPhoto, VCardDoc } from '../protocols/vcard/vcard';
-import { readCard } from '../protocols/vcard/vcard-map';
+// syncIndex(): the cards listing (the connector acquires the home, rediscovering once if a cached home 404s, and lists the
+// ETags) → the stored index → changed = ETag differs or is absent, removed = indexed but no longer listed → addressbook-
+// multiget of the changed paths only (PHOTO lines stripped before parsing) → index apply in chunks of ≤ 500 operations.
+// Search runs locally over the index; iCloud's addressbook-query is never used.
+//
+// THE MULTIGET ORCHESTRATION stays here, as it was in the old CardDav.multiget: batches of at most LIMITS.cardMultigetBatch
+// paths, at most 2 in flight, a batch failing with too_large split in half recursively (a single card still too large is
+// skipped with the `card_too_large` line), and each completed (sub-)batch applied to the index in completion order. The
+// connector's multiget is ONE REPORT.
+import { BridgeError } from '../../core/errors';
+import { sameEtagVersion } from '../../core/etag';
+import type { CardIndexEntry } from '../../core/state';
+import { encodePathId } from '../../core/ids';
+import { LIMITS } from '../../core/limits';
+import type { ContactSummary } from '../../core/services';
+import type { ContactsCallContext } from '../../gateway/contacts-call';
+import type { Checked, ToolLog } from '../../gateway/contract';
+import { stripPhoto, VCardDoc } from '../../protocols/vcard/vcard';
+import { readCard } from '../../protocols/vcard/vcard-map';
+import type { ContactsConnector, FetchedCardDto } from './dto';
 
 const APPLY_CHUNK = 500;
 const SEARCH_MAX = 2_048;
@@ -147,7 +154,7 @@ export function entryFor(path: string, etag: string | null, text: string): CardI
   return { href: path, etag, summaryJson: summarize(text) };
 }
 
-async function applyChunked(state: BridgeStateApi, collection: string, upserts: CardIndexEntry[], deletes: string[]): Promise<void> {
+async function applyChunked(ctx: ContactsCallContext, collection: string, upserts: CardIndexEntry[], deletes: string[]): Promise<void> {
   let u = 0;
   let d = 0;
   while (u < upserts.length || d < deletes.length) {
@@ -155,22 +162,75 @@ async function applyChunked(state: BridgeStateApi, collection: string, upserts: 
     d += del.length;
     const up = upserts.slice(u, u + (APPLY_CHUNK - del.length));
     u += up.length;
-    await cardIndexApplyFor(state, LEGACY_ACCOUNT, collection, up, del);
+    await ctx.indexApply(collection, up, del);
   }
 }
 
-export interface SyncResult { home: DavHome; collection: string; entries: CardIndexEntry[]; fetched: number; removed: number }
+/** One completed (sub-)batch of a multiget. */
+interface MultigetBatch { cards: readonly FetchedCardDto[]; missing: readonly string[] }
+
+const MAX_IN_FLIGHT = 2;
+
+/**
+ * The old CardDav.multiget over the connector's one-REPORT multiget: batches of `cardMultigetBatch`, at most 2 in flight. A
+ * batch failing with too_large is split in half recursively; a single card that is still too large is skipped (log
+ * card_too_large). `onBatch` receives each completed (sub-)batch in completion order.
+ */
+async function multigetBatches(conn: Checked<ContactsConnector>, book: string, paths: readonly string[],
+  onBatch: (b: MultigetBatch) => Promise<void>, log: ToolLog): Promise<void> {
+  const batches: string[][] = [];
+  for (let i = 0; i < paths.length; i += LIMITS.cardMultigetBatch) batches.push(paths.slice(i, i + LIMITS.cardMultigetBatch));
+  let next = 0;
+  const fetchBatch = async (batch: string[]): Promise<void> => {
+    let got: MultigetBatch;
+    try {
+      got = await conn.multiget(book, batch);
+    } catch (e) {
+      if (!(e instanceof BridgeError) || e.code !== 'too_large') throw e;
+      if (batch.length === 1) {
+        // Today's line carries no correlation id (`cid: false`).
+        log.line({ level: 'warn', event: 'upstream', upstream: 'carddav', reason: 'card_too_large', count: 1, cid: false });
+        await onBatch({ cards: [], missing: [] });
+        return;
+      }
+      const mid = Math.ceil(batch.length / 2);
+      await fetchBatch(batch.slice(0, mid));
+      await fetchBatch(batch.slice(mid));
+      return;
+    }
+    // Cards the server did not answer for are neither updated nor removed (the next sync retries them).
+    await onBatch({ cards: got.cards, missing: got.missing });
+  };
+  let failed = false;
+  const worker = async (): Promise<void> => {
+    while (!failed && next < batches.length) {
+      const b = batches[next++]!;
+      try {
+        await fetchBatch(b);
+      } catch (e) {
+        failed = true;   // stop the other worker from starting new batches
+        throw e;
+      }
+    }
+  };
+  const workers: Promise<void>[] = [];
+  for (let i = 0; i < Math.min(MAX_IN_FLIGHT, batches.length); i++) workers.push(worker());
+  const results = await Promise.allSettled(workers);
+  for (const r of results) if (r.status === 'rejected') throw r.reason;
+}
+
+export interface SyncResult { collection: string; entries: CardIndexEntry[]; fetched: number; removed: number }
 
 /** Brings the index up to date with the server (§9.8 syncIndex). */
-export async function syncIndex(o: { cardDav: CardDav; state: BridgeStateApi; log: Logger; cid?: string }): Promise<SyncResult> {
-  const { cardDav, state, log } = o;
+export async function syncIndex(o: { conn: Checked<ContactsConnector>; ctx: ContactsCallContext }): Promise<SyncResult> {
+  const { conn, ctx } = o;
   // 1–2. Home (rediscovered once if a cached home 404s) and the ETag listing.
-  const { home, listed } = await withHome(cardDav.dav, 'carddav', state, async (h) => ({ home: h, listed: await cardDav.list(h) }));
-  const collection = home.collectionPath;
-  if (collection === null) throw new BridgeError('not_found', { reason: 'addressbook_missing' });
+  const listing = await conn.listCards();
+  const listed = listing.cards;
+  const collection = listing.book;
   // 3. Current index.
   const current = new Map<string, CardIndexEntry>();
-  for (const e of await cardIndexGetFor(state, LEGACY_ACCOUNT, collection)) current.set(e.href, e);
+  for (const e of await ctx.indexGet(collection)) current.set(e.href, e);
   // 4. Diff.
   const listedEtag = new Map<string, string | null>();
   for (const l of listed) listedEtag.set(l.path, l.etag);
@@ -180,14 +240,14 @@ export async function syncIndex(o: { cardDav: CardDav; state: BridgeStateApi; lo
   }).map((l) => l.path);
   const removed = [...current.keys()].filter((h) => !listedEtag.has(h));
   if (removed.length > 0) {
-    await applyChunked(state, collection, [], removed);
+    await applyChunked(ctx, collection, [], removed);
     for (const h of removed) current.delete(h);
   }
   // 5–6. Multiget only the changed cards; apply each batch as it completes so progress survives a deadline.
   let fetched = 0;
   let unstorable = 0;
   if (changed.length > 0) {
-    await cardDav.multiget(changed, async (b: MultigetBatch) => {
+    await multigetBatches(conn, collection, changed, async (b: MultigetBatch) => {
       const upserts: CardIndexEntry[] = [];
       for (const c of b.cards) {
         const e = entryFor(c.path, c.etag ?? listedEtag.get(c.path) ?? null, c.data);
@@ -195,12 +255,12 @@ export async function syncIndex(o: { cardDav: CardDav; state: BridgeStateApi; lo
         upserts.push(e);
       }
       const deletes = b.missing.filter((p) => current.has(p));
-      if (upserts.length > 0 || deletes.length > 0) await applyChunked(state, collection, upserts, deletes);
+      if (upserts.length > 0 || deletes.length > 0) await applyChunked(ctx, collection, upserts, deletes);
       for (const p of deletes) current.delete(p);
       for (const e of upserts) current.set(e.href, e);
       fetched += upserts.length;
-    }, home);
+    }, ctx.log);
   }
-  if (unstorable > 0) log.warn('upstream', { cid: o.cid, upstream: 'carddav', reason: 'card_etag_missing', count: unstorable });
-  return { home, collection, entries: [...current.values()], fetched, removed: removed.length };
+  if (unstorable > 0) ctx.log.line({ level: 'warn', event: 'upstream', upstream: 'carddav', reason: 'card_etag_missing', count: unstorable });
+  return { collection, entries: [...current.values()], fetched, removed: removed.length };
 }

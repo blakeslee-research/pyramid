@@ -434,3 +434,214 @@ describe('src/gateway/contract.ts', () => {
     expect(structuredClone(r)).toEqual(r);
   });
 });
+
+// =====================================================================================================================
+// D6b: the bindings a grant sees (visibleBindings, opEnabled), their status (bindingStatus) and the accounts_list view
+// (accountsListView). Synthetic grants (tag lists) over the design's worked example (§7.2) in declared mode, and the
+// synthesized live shape. In D6b every live grant is `{tags: '*'}`; the filtering is proven here before D7a narrows it.
+import { M365_VARS, STRONG_KEY, WORKED_EXAMPLE, WORKED_EXAMPLE_SECRETS, clone } from '../config/helpers';
+import {
+  accountsListView, bindingStatus, opEnabled, visibleBindings, type GrantView, type VisibleBinding,
+} from '../../../src/gateway/accounts';
+import { FakeState } from '../../fakes/fake-state';
+
+const ALL: GrantView = { tags: '*' };
+
+function declared(literal: unknown = WORKED_EXAMPLE): { env: Env; cfg: Config } {
+  const env = testEnv({ ...WORKED_EXAMPLE_SECRETS } as Partial<Env>);
+  const cfg = parseConfig(env);
+  __setGatewayConfigForTest(literal);
+  expect(getGatewayConfigFor(env, cfg).mode).toBe('declared');
+  return { env, cfg };
+}
+
+const keyOf = (vb: VisibleBinding): string => `${vb.account}/${vb.category}`;
+
+describe('D6b visibleBindings', () => {
+  it('a `*` grant sees every binding, in config order (accounts in file order; mail, calendar, contacts)', () => {
+    const d = declared();
+    expect(visibleBindings(d, ALL).map(keyOf)).toEqual([
+      'icloud/mail', 'icloud/calendar', 'icloud/contacts', 'm365/mail', 'm365/calendar', 'gmail/mail', 'gmail/calendar', 'school/mail',
+      'fastmail/mail', 'fastmail/calendar', 'fastmail/contacts',
+    ]);
+    expect(visibleBindings(d, ALL, 'mail').map(keyOf)).toEqual(['icloud/mail', 'm365/mail', 'gmail/mail', 'school/mail', 'fastmail/mail']);
+    expect(visibleBindings(d, ALL, 'contacts').map(keyOf)).toEqual(['icloud/contacts', 'fastmail/contacts']);
+  });
+
+  it('a tag grant sees exactly the bindings sharing a tag (binding tags replace the account\'s)', () => {
+    const d = declared();
+    expect(visibleBindings(d, { tags: ['family'] }).map(keyOf)).toEqual(['icloud/calendar']);
+    expect(visibleBindings(d, { tags: ['school'] }).map(keyOf)).toEqual(['school/mail']);
+    expect(visibleBindings(d, { tags: ['work', 'school'] }).map(keyOf)).toEqual(['m365/mail', 'm365/calendar', 'school/mail']);
+    expect(visibleBindings(d, { tags: ['finance'] }).map(keyOf)).toEqual(['fastmail/mail', 'fastmail/calendar', 'fastmail/contacts']);
+    expect(visibleBindings(d, { tags: [] })).toEqual([]);
+    expect(visibleBindings(d, { tags: ['nope'] })).toEqual([]);
+    expect(visibleBindings(d, { tags: 'all' as unknown as '*' })).toEqual([]);
+  });
+
+  it('carries label, tags, address and the binding from the model; frozen', () => {
+    const d = declared();
+    const cal = visibleBindings(d, ALL, 'calendar')[0]!;
+    expect(cal).toMatchObject({ account: 'icloud', label: 'Personal iCloud', tags: ['personal', 'family'], address: 'me@example.com', category: 'calendar' });
+    expect(cal.binding.connector).toBe('icloud-calendar');
+    expect(Object.isFrozen(cal)).toBe(true);
+    expect(Object.isFrozen(cal.ops)).toBe(true);
+  });
+
+  it('ops = configured op ∧ policy (read-only turns writes off; draft-only keeps send) ∧ the legacy family (fail closed)', () => {
+    const d = declared();
+    const e = d.cfg.effective;
+    const by = new Map(visibleBindings(d, ALL).map((vb) => [keyOf(vb), vb]));
+    expect(e['mail.read'] && e['mail.write'] && e['mail.send'] && e['calendar.write'] && e['contacts.write']).toBe(true);
+    expect(by.get('icloud/mail')!.ops).toEqual({ read: true, write: true, send: true });
+    expect(by.get('icloud/calendar')!.ops).toEqual({ read: true, write: true, send: false });
+    expect(by.get('icloud/contacts')!.ops).toEqual({ read: true, write: true, send: false });
+    // graph-mail: read only through m365.mail.read; its configured write and send have no legacy family → off.
+    expect(by.get('m365/mail')!.ops).toEqual({ read: e['m365.mail.read'], write: false, send: false });
+    expect(by.get('gmail/mail')!.ops).toEqual({ read: e['gmail.mail.read'], write: false, send: false });
+    // Connectors with no legacy family (graph-calendar, google-calendar, imap, caldav, carddav): every op off.
+    for (const k of ['m365/calendar', 'gmail/calendar', 'fastmail/mail', 'fastmail/calendar', 'fastmail/contacts']) {
+      expect(by.get(k)!.ops, k).toEqual({ read: false, write: false, send: false });
+    }
+    expect(by.get('school/mail')!.readOnly).toBe(true);
+    expect(by.get('fastmail/mail')!.draftOnly).toBe(true);
+    expect(by.get('icloud/mail')!.readOnly).toBe(false);
+  });
+
+  it('a read-only tag turns write and send off; draft-only keeps them', () => {
+    const lit = clone(WORKED_EXAMPLE) as unknown as { accounts: { id: string; tags: string[] }[] };
+    lit.accounts[0]!.tags = ['personal', 'school'];
+    const d = declared(lit);
+    const mail = visibleBindings(d, ALL, 'mail')[0]!;
+    expect(mail.readOnly).toBe(true);
+    expect(mail.ops).toEqual({ read: true, write: false, send: false });
+    lit.accounts[0]!.tags = ['personal', 'finance'];
+    const d2 = declared(lit);
+    const mail2 = visibleBindings(d2, ALL, 'mail')[0]!;
+    expect(mail2.draftOnly).toBe(true);
+    expect(mail2.ops).toEqual({ read: true, write: true, send: true });
+  });
+
+  it('a capability family switched off turns that op off for the icloud binding', () => {
+    const env = testEnv({ ...WORKED_EXAMPLE_SECRETS, CAP_MAIL_SEND: 'false' } as Partial<Env>);
+    const cfg = parseConfig(env);
+    __setGatewayConfigForTest(WORKED_EXAMPLE);
+    expect(visibleBindings({ env, cfg }, ALL, 'mail')[0]!.ops.send).toBe(false);
+  });
+
+  it('fails closed: a throwing or invalid model gives no binding at all', () => {
+    const env = testEnv();
+    const cfg = parseConfig(env);
+    __setGatewayConfigForTest(null, new Error('boom'));
+    expect(visibleBindings({ env, cfg }, ALL)).toEqual([]);
+    __setGatewayConfigForTest({ version: 99 });
+    expect(visibleBindings({ env, cfg }, ALL)).toEqual([]);
+  });
+
+  it('the synthesized live shape: icloud mail, calendar and contacts, tag personal, label iCloud', () => {
+    const env = testEnv();
+    const cfg = parseConfig(env);
+    const vbs = visibleBindings({ env, cfg }, ALL);
+    expect(vbs.map(keyOf)).toEqual(['icloud/mail', 'icloud/calendar', 'icloud/contacts']);
+    for (const vb of vbs) expect(vb).toMatchObject({ label: 'iCloud', tags: ['personal'], address: 'owner@icloud.com' });
+  });
+});
+
+describe('D6b opEnabled', () => {
+  const vb = (ops: unknown): VisibleBinding => ({ ops } as unknown as VisibleBinding);
+  it('true only for an own op that is exactly true', () => {
+    expect(opEnabled(vb({ read: true, write: false, send: false }), 'read')).toBe(true);
+    expect(opEnabled(vb({ read: true, write: false, send: false }), 'write')).toBe(false);
+    expect(opEnabled(vb({ read: 1, write: 'true', send: false }), 'read')).toBe(false);
+    expect(opEnabled(vb({ read: true }), 'write')).toBe(false);
+    expect(opEnabled(vb(Object.create({ read: true }) as object), 'read')).toBe(false);
+    expect(opEnabled(vb({ read: true }), 'toString' as 'read')).toBe(false);
+    expect(opEnabled(null as unknown as VisibleBinding, 'read')).toBe(false);
+    expect(opEnabled(vb(null), 'read')).toBe(false);
+  });
+});
+
+describe('D6b bindingStatus and accountsListView', () => {
+  const caps = (c: string): readonly string[] => [`cap:${c}`];
+
+  it('icloud: ok, or circuit_open while the breaker is open', async () => {
+    const env = testEnv();
+    const cfg = parseConfig(env);
+    const state = new FakeState();
+    const [mail] = visibleBindings({ env, cfg }, ALL, 'mail');
+    expect(await bindingStatus({ env, cfg, state }, mail!)).toBe('ok');
+    state.circuit = { open: true, consecutiveFailures: 3, openedAt: 1 };
+    expect(await bindingStatus({ env, cfg, state }, mail!)).toBe('circuit_open');
+  });
+
+  it('linked mail: not_linked until linked, ok once linked, config_problem without a strong LINKED_TOKEN_KEY', async () => {
+    const vars = { ...M365_VARS, M365_CLIENT_SECRET: 'm365-secret-value' } as Partial<Env>;
+    const env = testEnv({ ...vars, LINKED_TOKEN_KEY: STRONG_KEY } as Partial<Env>);
+    const cfg = parseConfig(env);
+    const state = new FakeState();
+    const m365 = visibleBindings({ env, cfg }, ALL, 'mail').find((v) => v.account === 'm365')!;
+    expect(m365.binding.connector).toBe('graph-mail');
+    expect(await bindingStatus({ env, cfg, state }, m365)).toBe('not_linked');
+    // A legacy `linked_accounts` row is never read (owner decision 24): still not linked.
+    state.linked.set('m365', { provider: 'm365', address: 'me@corp.example', linkId: 'L1', linkedAt: 1, updatedAt: 1, sealed: 's1.x' });
+    expect(await bindingStatus({ env, cfg, state }, m365)).toBe('not_linked');
+    // A link in `links` (the store account_info read before D6b) makes it ok.
+    await state.linkPut('m365', 'microsoft', 'me@corp.example', `s1.${'A'.repeat(16)}.${'B'.repeat(40)}`, ['mail.read']);
+    expect(await bindingStatus({ env, cfg, state }, m365)).toBe('ok');
+    const weakEnv = testEnv(vars);
+    const weakCfg = parseConfig(weakEnv);
+    const weak = visibleBindings({ env: weakEnv, cfg: weakCfg }, ALL, 'mail').find((v) => v.account === 'm365');
+    if (weak !== undefined) expect(await bindingStatus({ env: weakEnv, cfg: weakCfg, state }, weak)).toBe('config_problem');
+  });
+
+  it('a binding whose policy cannot be resolved is config_problem', async () => {
+    const env = testEnv();
+    const cfg = parseConfig(env);
+    const [mail] = visibleBindings({ env, cfg }, ALL, 'mail');
+    const forged = { ...mail!, account: 'nobody' } as VisibleBinding;
+    expect(await bindingStatus({ env, cfg, state: new FakeState() }, forged)).toBe('config_problem');
+  });
+
+  it('the D§9.3 shape for the synthesized account; a category filter; the breaker shows on the account and each category', async () => {
+    const env = testEnv();
+    const cfg = parseConfig(env);
+    const state = new FakeState();
+    expect(await accountsListView({ env, cfg, state }, ALL, undefined, caps)).toEqual({
+      accounts: [{
+        account: 'icloud', label: 'iCloud', status: 'ok', categories: {
+          mail: { tags: ['personal'], connector: 'icloud-mail', access: 'read-write-send', capabilities: ['cap:icloud-mail'] },
+          calendar: { tags: ['personal'], connector: 'icloud-calendar', access: 'read-write', capabilities: ['cap:icloud-calendar'] },
+          contacts: { tags: ['personal'], connector: 'icloud-contacts', access: 'read-write', capabilities: ['cap:icloud-contacts'] },
+        },
+      }],
+      tags: ['personal'],
+    });
+    expect(Object.keys((await accountsListView({ env, cfg, state }, ALL, 'calendar', caps)).accounts[0]!.categories)).toEqual(['calendar']);
+    state.circuit = { open: true, consecutiveFailures: 3, openedAt: 1 };
+    const v = await accountsListView({ env, cfg, state }, ALL, 'mail', caps);
+    expect(v.accounts[0]!.status).toBe('circuit_open');
+    expect(v.accounts[0]!.categories.mail!.status).toBe('circuit_open');
+    // The breaker is read once per view, not once per binding.
+    const before = state.callCount('getControl');
+    await accountsListView({ env, cfg, state }, ALL, undefined, caps);
+    expect(state.callCount('getControl') - before).toBe(1);
+  });
+
+  it('only what the grant sees: accounts, categories and tags; access after policy (read-only, draft)', async () => {
+    const lit = clone(WORKED_EXAMPLE) as unknown as { accounts: { id: string; tags: string[] }[] };
+    lit.accounts[0]!.tags = ['personal', 'finance'];
+    const d = declared(lit);
+    const state = new FakeState();
+    const v = await accountsListView({ ...d, state }, { tags: ['finance'] }, undefined, caps);
+    expect(v.accounts.map((a) => a.account)).toEqual(['icloud', 'fastmail']);
+    expect(Object.keys(v.accounts[0]!.categories)).toEqual(['mail', 'contacts']);   // the calendar's own tags exclude finance
+    expect(v.accounts[0]!.categories.mail!.access).toBe('read-write-draft');
+    expect(v.tags).toEqual(['finance', 'personal']);
+    const school = await accountsListView({ ...d, state }, { tags: ['school'] }, undefined, caps);
+    expect(school.accounts.map((a) => a.account)).toEqual(['school']);
+    expect(school.accounts[0]!.categories.mail!.access).toBe('read-only');
+    expect(school.tags).toEqual(['school']);
+    const none = await accountsListView({ ...d, state }, { tags: ['nope'] }, undefined, caps);
+    expect(none).toEqual({ accounts: [], tags: [] });
+  });
+});

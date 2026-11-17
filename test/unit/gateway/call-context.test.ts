@@ -416,15 +416,17 @@ describe('the checked connector: the method table\'s methods only, frozen argume
     }
   });
 
-  it('in a READ call, connector_output_invalid (an upstream_unavailable after login) gets withImapSession\'s one read retry, which meets the same answer', async () => {
-    const h = await harness([loginOnly(), loginOnly()]);
+  // D6b FIX D-FIX-NORETRY (was: gets withImapSession's one read retry, which meets the same answer): a connector answer that
+  // failed its schema check is deterministic, so a READ call is not run a second time on it.
+  it('in a READ call, connector_output_invalid is NOT retried: one session, one invalid line, no retry_session line (D-FIX-NORETRY)', async () => {
+    const h = await harness([loginOnly()]);
     const record = install({ listContainers: async () => 'zqmarker-value' });
     const e = await caught(readCall(h, async (_ctx, conn) => conn.listContainers()));
     expect(e).toMatchObject({ code: 'upstream_unavailable', detail: { reason: 'connector_output_invalid' } });
     h.connector.assertDone();
-    expect(record.handles).toHaveLength(2);
-    expect(lines(h, 'connector_output_invalid')).toHaveLength(2);
-    expect(lines(h, 'retry_session')).toHaveLength(1);
+    expect(record.handles).toHaveLength(1);
+    expect(lines(h, 'connector_output_invalid')).toHaveLength(1);
+    expect(lines(h, 'retry_session')).toHaveLength(0);
   });
 
   it('a class-based connector works: inherited methods are found from descriptors and called with the instance as `this`', async () => {
@@ -510,10 +512,18 @@ describe('what a connector throws is sanitized; what the core session raised pas
       [new BridgeError('internal', { reason: 'session_closed' }), 'internal'],
     ];
     const queue = [...kept.map((k) => k[0]), ...outside.map((k) => k[0])];
-    install({ search: async () => { throw queue.shift()!; } });
+    // D6a: each fixture is thrown from a method whose declaration lists its field (iCloud: search names folder, fetchMessage
+    // names replyToId and forwardId).
+    const viaFetch = (e: BridgeError | undefined): boolean => {
+      const field = (e?.detail as { readonly field?: unknown } | undefined)?.field;
+      return field === 'replyToId' || field === 'forwardId';
+    };
+    install({ search: async () => { throw queue.shift()!; }, fetchMessage: async () => { throw queue.shift()!; } });
     const got = await writeCall(h, async (_ctx, conn) => {
       const out: unknown[] = [];
-      for (let i = 0; i < kept.length + outside.length; i++) out.push(await failure(() => searchOnce(conn)));
+      for (let i = 0; i < kept.length + outside.length; i++) {
+        out.push(await failure(() => (viaFetch(queue[0]) ? conn.fetchMessage(LOCAL5, { mode: 'original', field: 'replyToId' }) : searchOnce(conn))));
+      }
       return out;
     });
     kept.forEach(([original, detail], i) => {
@@ -534,6 +544,16 @@ describe('what a connector throws is sanitized; what the core session raised pas
       expect(JSON.stringify(toToolError(e, 'cid'))).not.toContain('zqmarker');
     });
     expect(h.logs.join('\n')).not.toContain('zqmarker');
+  });
+
+  it('D6a: a field thrown from a method whose declaration does not list it is the bare internal error and the one connector_error line', async () => {
+    const h = await harness([loginOnly()]);
+    install({ search: async () => { throw new BridgeError('not_found', { field: 'replyToId' }); } });   // iCloud: search lists only folder
+    const got = await writeCall(h, async (_ctx, conn) => failure(() => searchOnce(conn))) as BridgeError;
+    expect(got).toBeInstanceOf(BridgeError);
+    expect({ code: got.code, detail: got.detail }).toEqual({ code: 'internal', detail: {} });
+    expect(lines(h, 'connector_error')).toEqual([{ level: 'error', event: 'internal_error', cid: h.sctx.correlationId, connector: 'icloud-mail', tool: 'mail_update',
+      method: 'search', reason: 'connector_error', errName: 'bridge_error', code: 'not_found' }]);
   });
 
   it('the reviewer\'s probes: a reserved code, an OAuth-only code and a free-text reason, thrown or as update\'s first fatal error, never reach the caller', async () => {

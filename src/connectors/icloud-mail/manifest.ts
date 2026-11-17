@@ -31,4 +31,14 @@ export const icloudMail = defineConnectorDecl({
     'mail.containers.folders', 'mail.search.substring', 'mail.search.unread', 'mail.search.flagged', 'mail.search.ordered',
     'mail.draft', 'mail.send', 'mail.sentCopy.client',
   ],
+  // D6a: the same code as the generic IMAP connector, so the same lists (see ../imap/manifest).
+  errorFields: {
+    listContainers: ['folder'],
+    resolveContainer: ['folder', 'moveTo'],
+    search: ['folder'],
+    fetchMessage: ['folder', 'replyToId', 'forwardId'],
+    update: ['folder'],
+    saveDraft: ['folder'],
+    saveSentCopy: ['folder'],
+  },
 });

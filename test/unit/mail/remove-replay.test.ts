@@ -11,7 +11,7 @@ import { __setServicesFactoryForTest } from '../../../src/app';
 import { encodeMessageId } from '../../../src/core/ids';
 import { createMailService } from '../../../src/mail/service';
 import { createFakeServices } from '../../fakes/fake-services';
-import { callTool, CLIENT_ID, enveloped, resetSeam, type Harness as McpHarness } from '../mcp/helpers';
+import { callTool, CLIENT_ID, enveloped, resetSeam, v2Of, type Harness as McpHarness } from '../mcp/helpers';
 import {
   copyMove, expectLeasesReleased, fetchSummaries, harness, imapCommands, imapLogin, logout, open, pinUuid, Tags, UV, TRASH_UV, type Harness,
 } from './helpers';
@@ -26,6 +26,8 @@ afterEach(() => {
 });
 
 const id = (uid: number): string => encodeMessageId('INBOX', UV, uid);
+// D6b: through the tool, ids are second-format (the client's) and a write names its account; the state keeps today's forms.
+const v2 = (uid: number): string => v2Of(id(uid));
 
 /** The mail harness (scripted IMAP, FakeState, real egress) wrapped as the MCP-layer harness, with the REAL MailService behind the tools. */
 function toolHarness(h: Harness): McpHarness {
@@ -52,12 +54,12 @@ describe('mail_update remove: an idempotent replay returns the stored first resu
     ]);
     const th = toolHarness(h);
     const keyA = 'remove-key-aaaa-0001';
-    const argsA = { ids: [id(5)], remove: true, idempotencyKey: keyA };
+    const argsA = { account: 'icloud', ids: [v2(5)], remove: true, idempotencyKey: keyA };
 
     // 1. First call: the default (Archive).
     const first = enveloped(await callTool(th, 'mail_update', argsA));
     expect(first.result.removeTo).toBe('archive');
-    expect(first.result.results).toEqual([{ id: id(5), ok: true, newId: encodeMessageId('Archive', 300, 21), error: null, removal: 'archived' }]);
+    expect(first.result.results).toEqual([{ id: v2(5), ok: true, newId: v2Of(encodeMessageId('Archive', 300, 21)), error: null, removal: 'archived' }]);
     expect(first.result.outcome).toMatch(/Archive/);
     expect(h.state.callCount('getMailRemoveDefault')).toBe(1);
     expect(h.connector.calls).toHaveLength(1);
@@ -95,9 +97,9 @@ describe('mail_update remove: an idempotent replay returns the stored first resu
     expect(h.state.audit.at(-1)).toMatchObject({ tool: 'mail_update', outcome: 'ok', decision: 'remove:archive' });
 
     // 4. A NEW call after the flip (a new key) follows the setting: Deleted Messages, labelled trashed, one trash move counted.
-    const second = enveloped(await callTool(th, 'mail_update', { ids: [id(7)], remove: true, idempotencyKey: 'remove-key-bbbb-0002' }));
+    const second = enveloped(await callTool(th, 'mail_update', { account: 'icloud', ids: [v2(7)], remove: true, idempotencyKey: 'remove-key-bbbb-0002' }));
     expect(second.result.removeTo).toBe('trash');
-    expect(second.result.results).toEqual([{ id: id(7), ok: true, newId: encodeMessageId('Deleted Messages', TRASH_UV, 40), error: null, removal: 'trashed' }]);
+    expect(second.result.results).toEqual([{ id: v2(7), ok: true, newId: v2Of(encodeMessageId('Deleted Messages', TRASH_UV, 40)), error: null, removal: 'trashed' }]);
     expect(second.result.outcome).toMatch(/Trash/);
     expect(h.state.callCount('getMailRemoveDefault')).toBe(2);
     expect(h.state.quotaUsed('mail-trash', 'utc-day')).toBe(1);
@@ -122,10 +124,10 @@ describe('mail_update remove: an idempotent replay returns the stored first resu
     ]);
     const th = toolHarness(h);
     const key = 'remove-key-cccc-0003';
-    enveloped(await callTool(th, 'mail_update', { ids: [id(5)], remove: true, idempotencyKey: key }));
+    enveloped(await callTool(th, 'mail_update', { account: 'icloud', ids: [v2(5)], remove: true, idempotencyKey: key }));
     await h.state.setMailRemoveDefault('trash');
     const before = h.state.calls.length;
-    const res = await callTool(th, 'mail_update', { ids: [id(6)], remove: true, idempotencyKey: key });
+    const res = await callTool(th, 'mail_update', { account: 'icloud', ids: [v2(6)], remove: true, idempotencyKey: key });
     expect(res.isError).toBe(true);
     expect(JSON.parse(res.content[0]!.text).error).toMatchObject({ code: 'invalid_input', field: 'idempotencyKey' });
     expect(h.state.calls.slice(before).map((c) => c.method)).not.toContain('getMailRemoveDefault');

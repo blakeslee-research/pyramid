@@ -18,10 +18,14 @@ import type { CategoryId } from './schema';
 /** The account today's services act for (GATEWAY-DESIGN §7.5, §13.5). */
 export const LEGACY_ACCOUNT = 'icloud';
 
-export function requireBindingPolicy(deps: { env: Env; cfg: Config; log?: Logger }, category: CategoryId): EffectivePolicy {
+/**
+ * D6b: `account` names the binding's account (the call's target binding); omitted → today's `icloud`, so every caller
+ * written before D6b keeps its exact behaviour. An account without a binding for `category` fails closed as above.
+ */
+export function requireBindingPolicy(deps: { env: Env; cfg: Config; log?: Logger }, category: CategoryId, account: string = LEGACY_ACCOUNT): EffectivePolicy {
   let policy: EffectivePolicy | null = null;
   try {
-    policy = policyForBinding(getGatewayConfigFor(deps.env, deps.cfg), LEGACY_ACCOUNT, category);
+    policy = policyForBinding(getGatewayConfigFor(deps.env, deps.cfg), account, category);
   } catch (e) {
     const errName = e !== null && typeof e === 'object' && typeof (e as { constructor?: unknown }).constructor === 'function'
       ? (e as { constructor: { name: string } }).constructor.name : typeof e;

@@ -50,7 +50,7 @@ import {
   smtpAuth, smtpLogin, smtpSend, smtpTransaction, Tags, text, UV, type Harness,
 } from '../../mail/helpers';
 import {
-  CallLog, DRAFTS, FAKE_MESSAGE_ID, FAKE_NOW, FAKE_UUID, fails, fakeConnector, fakeContext, fakeTrace, FRIEND, ORIGINAL_RAW, ownerAddress, policyOf,
+  CallLog, DRAFTS, FAKE_MESSAGE_ID, FAKE_NOW, FAKE_UUID, fails, fakeConnector, fakeContext, FRIEND, ORIGINAL_RAW, ownerAddress, policyOf,
   referenceConnector, referenceContext, SENT, STRANGER, type Call, type FakeConnectorScript, type FakeContextScript,
 } from './compose-fakes';
 
@@ -93,18 +93,18 @@ async function settle<T>(p: Promise<T>): Promise<Outcome<T>> {
 
 function setup(conn: FakeConnectorScript = {}, ctx: FakeContextScript = {}) {
   const log = new CallLog();
-  return { log, conn: fakeConnector(log, conn), ctx: fakeContext(log, ctx), trace: fakeTrace(log, CID) };
+  return { log, conn: fakeConnector(log, conn), ctx: fakeContext(log, ctx) };
 }
 
 async function draftWith(req: MailComposeArgs, conn: FakeConnectorScript = {}, ctx: FakeContextScript = {}) {
   const s = setup(conn, ctx);
-  const out = await settle(mailDraft(s.ctx, s.conn, req, s.trace));
+  const out = await settle(mailDraft(s.ctx, s.conn, req));
   return { ...s, out };
 }
 
 async function sendWith(req: MailComposeArgs, conn: FakeConnectorScript = {}, ctx: FakeContextScript = {}) {
   const s = setup(conn, ctx);
-  const out = await settle(mailSend(s.ctx, s.conn, req, s.trace));
+  const out = await settle(mailSend(s.ctx, s.conn, req));
   return { ...s, out };
 }
 
@@ -497,8 +497,7 @@ async function runOps(s: Scenario): Promise<{ h: Harness; out: Outcome<unknown> 
   const out = await settle<unknown>(withImapSession(h.deps, h.sctx, 'write', (sess) => {
     const ctx = referenceContext(h.deps, h.sctx, address, policy);
     const conn = referenceConnector(sess);
-    const trace = { log: h.sctx.log, cid: h.sctx.correlationId };
-    return s.tool === 'draft' ? mailDraft(ctx, conn, args, trace) : mailSend(ctx, conn, args, trace);
+    return s.tool === 'draft' ? mailDraft(ctx, conn, args) : mailSend(ctx, conn, args);
   }));
   return { h, out };
 }

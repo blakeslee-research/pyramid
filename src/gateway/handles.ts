@@ -56,12 +56,16 @@
 //     header in strong form or null (strongEtagOrNull), the route's parser output, and the exact body text the
 //     transport returned.
 //
-// The legacy DAV client (ConnectorInstanceInput.davLegacy, core only, set by the calendar call entry alone): on `basic`
-// endpoints the route checker accepts the three spellings today's CalDAV code sends (routes.ts
-// CheckOptions.davLegacySpellings), on every request and every redirect hop of a write, and a connector's
-// `skip_malformed` event `{route, count}` naming a route of a basic endpoint is rendered as today's DAV client line
-// (`warn upstream {reason: 'href_skipped', count}`, nothing else), outside MAX_LOG_EVENTS, at most once per response the
-// handle returned on that route. Without it (every mail call) neither applies and every event keeps its rendering.
+// The legacy DAV client (ConnectorInstanceInput.davLegacy, core only, set by the calendar and contacts call entries
+// alone, through src/gateway/dav-call.ts): on `basic` endpoints the route checker accepts the three spellings today's
+// CalDAV and CardDAV code sends (routes.ts CheckOptions.davLegacySpellings), on every request and every redirect hop of a
+// write; a connector's `skip_malformed` event `{route, count}` naming a route of a basic endpoint is rendered as today's
+// DAV client line (`warn upstream {reason: 'href_skipped', count}`, nothing else), outside MAX_LOG_EVENTS, at most once
+// per response the handle returned on that route; and the CardDAV connector's two events are rendered as today's CardDAV
+// lines (`card_href_skipped` {count} → `warn upstream {upstream: 'carddav', reason: 'card_href_skipped', count}`,
+// `etag_lookup_failed` → `warn upstream {upstream: 'carddav', reason: 'etag_lookup_failed'}`), outside MAX_LOG_EVENTS,
+// each at most once per response the handle returned through a `carddav` transport. Without it (every mail call)
+// none applies and every event keeps its rendering (the two CardDAV codes are dropped).
 //
 // DAV header spelling (the equivalence recording pins `JSON.stringify(req.headers)`, so name case AND order reach the
 // recording): the checker accepts lowercase names only; the DAV adapter re-spells them as today's client does (Depth,
@@ -214,21 +218,27 @@ export interface ConnectorInstanceInput<S> {
   readonly budget: Counter;
   /**
    * The call state (inspect.ts). Default NO_CALL_STATE (every mail call). A CallStateWriter (createCallState, the
-   * calendar call) also receives the snapshots this instance records: its recordSnapshot is read once, here.
+   * calendar and contacts calls) also receives the snapshots this instance records: its recordSnapshot is read once, here.
    */
   readonly call?: CallStateView | CallStateWriter;
   /** Default INSPECTORS (the production registry). */
   readonly inspectors?: InspectorRegistry;
   /**
    * Core only, never part of the contract and never reachable from ConnectorHandles: reproduce today's DAV client on the
-   * declaration's `basic` endpoints (C§23.7 R2/R4/R5 and C§23.2 amendment A-C3). WHO SETS IT: the calendar call
-   * entry (src/gateway/calendar-call.ts) alone, with `true`; contacts does not in this step, mail never. When true:
+   * declaration's `basic` endpoints (C§23.7 R2/R4/R5 and C§23.2 amendment A-C3). WHO SETS IT: the calendar and contacts
+   * call entries (src/gateway/calendar-call.ts, src/gateway/contacts-call.ts, through src/gateway/dav-call.ts) alone,
+   * with `true`; mail never. When true:
    *  - the route checker accepts the three legacy spellings behind their guards (routes.ts CheckOptions
    *    .davLegacySpellings) on every request of a basic endpoint and on every redirect hop of a write;
    *  - a `skip_malformed` event naming a declared route of a basic endpoint is rendered as today's DAV client line
    *    instead of the connector-event line: exactly two own data properties, `route` and `count` (an integer 1 to
    *    1,000,000), else the event is dropped; written as `warn upstream {reason: 'href_skipped', count}` (no call id,
-   *    connector or route), outside MAX_LOG_EVENTS, at most once per response this instance returned on that route.
+   *    connector or route), outside MAX_LOG_EVENTS, at most once per response this instance returned on that route;
+   *  - a `card_href_skipped` event (exactly one own data property `count`, an integer 1 to 1,000,000) is written as
+   *    `warn upstream {upstream: 'carddav', reason: 'card_href_skipped', count}` and an `etag_lookup_failed` event (no
+   *    fields) as `warn upstream {upstream: 'carddav', reason: 'etag_lookup_failed'}` (today's CardDAV lines, no call id),
+   *    outside MAX_LOG_EVENTS, each at most once per response this instance returned through a `carddav` transport;
+   *    malformed fields drop the event.
    *    Every other event keeps its rendering.
    * Read once, when the instance is built; absent or anything but `true`: neither.
    */
@@ -578,6 +588,11 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
     : null;
   // Responses this instance returned per route: each lets the connector report ONE skipped-entries event (davLegacy).
   const skipAllowance = newMap<string, number>();
+  // Responses this instance returned through a `carddav` transport, and the CardDAV legacy lines written against them:
+  // each response lets the connector report ONE card_href_skipped and ONE etag_lookup_failed event (davLegacy).
+  let cardResponses = 0;
+  let cardSkipLines = 0;
+  let etagLookupLines = 0;
 
   // The instance's lifetime and the connector's own signal (derived, so a connector cannot alter the call's signal).
   let ended = false;
@@ -959,6 +974,7 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
         const resHeaders = responseHeaders(res.headers);
         if (m.snapshot !== null && res.status >= 200 && res.status <= 299) recordFrom(m, res.status, resHeaders, bytes, text);
         if (davLegacy) mapSet(skipAllowance, m.route, (mapGet(skipAllowance, m.route) ?? 0) + 1);
+        if (davLegacy && service === 'carddav') cardResponses++;
         return freeze({ status: res.status, headers: resHeaders, body: bytes, finalUrl });
       };
     }
@@ -1141,11 +1157,51 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
     mapSet(skipAllowance, sf.route, left - 1);
     log.warn('upstream', { reason: 'href_skipped', count: sf.count });
   }
+  /** The count of a `card_href_skipped` event under davLegacy: EXACTLY one own data property `count` (an integer 1 to
+   *  1,000,000) on a plain object without symbols; else null and the event is dropped. A getter is never run. */
+  function cardSkipCount(f: unknown): number | null {
+    if (!isObj(f)) return null;
+    const proto = protoOf(f) as unknown;
+    if ((proto !== objectPrototype && proto !== null) || ownSymbols(f).length > 0) return null;
+    const names = ownNames(f);
+    if (names.length !== 1 || names[0] !== 'count') return null;
+    const c = ownDescriptor(f, 'count');
+    if (c === undefined || !hasOwn(c, 'value')) return null;
+    const count: unknown = c.value;
+    if (typeof count !== 'number' || !isInteger(count) || count < 1 || count > LOG_NUMBER_BOUNDS.count[1]) return null;
+    return count;
+  }
+  /** No fields: absent, or a plain object without own properties or symbols. */
+  function noFields(f: unknown): boolean {
+    if (f === undefined) return true;
+    if (!isObj(f)) return false;
+    const proto = protoOf(f) as unknown;
+    return (proto === objectPrototype || proto === null) && ownSymbols(f).length === 0 && ownNames(f).length === 0;
+  }
+  /** Today's CardDAV lines (the old src/contacts/carddav.ts list() and etagAfterWrite()), each at most once per response
+   *  this instance returned through a `carddav` transport, outside MAX_LOG_EVENTS: warn, `upstream`, then upstream,
+   *  reason (and count), nothing else. */
+  function davCardLine(code: 'card_href_skipped' | 'etag_lookup_failed', f: unknown): void {
+    if (code === 'card_href_skipped') {
+      const count = cardSkipCount(f);
+      if (count === null || cardSkipLines >= cardResponses) return;
+      cardSkipLines++;
+      log.warn('upstream', { upstream: 'carddav', reason: 'card_href_skipped', count });
+      return;
+    }
+    if (!noFields(f) || etagLookupLines >= cardResponses) return;
+    etagLookupLines++;
+    log.warn('upstream', { upstream: 'carddav', reason: 'etag_lookup_failed' });
+  }
   const logHandle: ConnectorLog = freeze({
     event: freeze((code: ConnectorLogCode, f?: unknown): void => {
       try {
         if (davLegacy && code === 'skip_malformed' && namesBasicRoute(f)) {
           if (!ended) davSkipLine(f);
+          return;
+        }
+        if (davLegacy && (code === 'card_href_skipped' || code === 'etag_lookup_failed')) {
+          if (!ended) davCardLine(code, f);
           return;
         }
         if (ended || logged >= MAX_LOG_EVENTS || typeof code !== 'string' || !setHas(LOG_CODES, code)) return;

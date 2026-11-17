@@ -45,7 +45,7 @@ import { checkCalendarWrite, type AttendeeGate } from '../../../core/gate';
 import { decodePathId, encodePathId, type CalendarId, type EventId, type RecurrenceId } from '../../../core/ids';
 import type { CalendarInfo, CalendarWriteResult, EventFields } from '../../../core/services';
 import type { CalendarCallContext, CalendarOperation } from '../../../gateway/calendar-call';
-import type { Checked, OutboundDecision } from '../../../gateway/contract';
+import type { Checked, OutboundDecision, ToolLog, ToolLogDecision, ToolLogReason } from '../../../gateway/contract';
 import {
   assertParticipants, editEvent, existingParticipantsGate, type BuildContext, type BuiltEvent, type EditOutcome, type EditRequest,
 } from '../../../protocols/ical/ical-map';
@@ -60,7 +60,7 @@ export interface CheckedUpdate {
    *  so the connector raises invalid_input{eventId} after the home acquisition, as readForWrite did), and the backup
    *  target (the spec's `backupTarget`; ctx.backup refuses a target that does not decode to the snapshot's path). */
   readonly eventId: EventId;
-  /** checkEtag(i.etag): 1 to 256 characters, no control character; compared with the snapshot's tag (sameEtagVersion). */
+  /** checkEtag(i.etag): 1 to 512 characters (D6b: was 256), no control character; compared with the snapshot's tag (sameEtagVersion). */
   readonly etag: string;
   /** As given (editEvent validates it). */
   readonly recurrenceId?: RecurrenceId;
@@ -119,19 +119,19 @@ function buildContext(env: CalendarOpsEnv): BuildContext {
 }
 
 /** The old logGate. */
-function logGate(env: CalendarOpsEnv, g: AttendeeGate, op: string): void {
-  env.trace.log.info('gate', { cid: env.trace.cid, decision: g.decision === 'refused' ? `refused:${g.reason}` : g.decision, reason: op });
+function logGate(log: ToolLog, g: AttendeeGate, op: ToolLogReason): void {
+  log.line({ level: 'info', event: 'gate', decision: g.decision === 'refused' ? `refused:${g.reason}` : g.decision, reason: op });
 }
 
 /** §6.9 rule 5 on a fresh probe (the old probeWritable); probe errors propagate (nothing is written). The info is the old
  *  CalDav.probeCalendar's tail: the entry with the requested path through toCalendarInfos, the info of that path. */
-async function probeWritable(env: CalendarOpsEnv, conn: CheckedCalendarConnector, calendarPath: string): Promise<CalendarInfo> {
+async function probeWritable(env: CalendarOpsEnv, log: ToolLog, conn: CheckedCalendarConnector, calendarPath: string): Promise<CalendarInfo> {
   const entry = await conn.probeCalendar(calendarPath);
   const info = presentCalendars([{ ...entry, local: calendarPath }], env.cfg).find((c) => c.id === encodePathId('k1', calendarPath));
   if (info === undefined) throw new BridgeError('not_found');
   const check = checkCalendarWrite(env.cfg, info);
   if (!check.ok) {
-    env.trace.log.warn('gate', { cid: env.trace.cid, decision: check.code === 'readonly_calendar' ? 'readonly' : 'refused:shared_calendar', reason: 'calendar_write' });
+    log.line({ level: 'warn', event: 'gate', decision: check.code === 'readonly_calendar' ? 'readonly' : 'refused:shared_calendar', reason: 'calendar_write' });
     if (check.code === 'readonly_calendar') throw new BridgeError('readonly_calendar');
     throw new BridgeError('gate_refused', { reason: check.reason });
   }
@@ -139,12 +139,12 @@ async function probeWritable(env: CalendarOpsEnv, conn: CheckedCalendarConnector
 }
 
 /** SEC-43 on the exact bytes to be written (the old assertBody): finalBody, then assertParticipants; a mismatch is logged. */
-function assertBody(env: CalendarOpsEnv, ics: string, expected: ReadonlySet<string>): string {
+function assertBody(env: CalendarOpsEnv, log: ToolLog, ics: string, expected: ReadonlySet<string>): string {
   const body = env.finalBody(ics);
   try {
     assertParticipants(body, expected);
   } catch (e) {
-    env.trace.log.error('gate', { cid: env.trace.cid, decision: 'refused:participant_mismatch', reason: 'assert_participants' });
+    log.line({ level: 'error', event: 'gate', decision: 'refused:participant_mismatch', reason: 'assert_participants' });
     throw e;
   }
   return body;
@@ -176,7 +176,7 @@ async function readForWrite(env: CalendarOpsEnv, ctx: CalendarCallContext, conn:
   : Promise<{ path: string; original: string; etag: string }> {
   const path = pathOrEmpty('e1', eventId);
   const calendarPath = await conn.containerOf(path);
-  await probeWritable(env, conn, calendarPath);
+  await probeWritable(env, ctx.log, conn, calendarPath);
   await conn.snapshot(path);
   const snap = ctx.snapshotOf();
   const original = ctx.snapshotText();
@@ -189,13 +189,13 @@ async function readForWrite(env: CalendarOpsEnv, ctx: CalendarCallContext, conn:
 
 /** The old runEdit: parse, the year from the clock, editEvent inside withZones (whose build context reads the clock again);
  *  a gate refusal of the edit is logged with the operation's name. */
-function runEdit(env: CalendarOpsEnv, original: string, req: EditRequest, op: string): EditOutcome {
+function runEdit(env: CalendarOpsEnv, log: ToolLog, original: string, req: EditRequest, op: ToolLogReason): EditOutcome {
   const root = parseIcs(original);
   const y = yearOf(env.now());
   try {
     return withZones(root, { fromYear: y - 1, toYear: y + 2 }, () => editEvent(root, req, buildContext(env)));
   } catch (e) {
-    if (e instanceof BridgeError && e.code === 'gate_refused') env.trace.log.warn('gate', { cid: env.trace.cid, decision: `refused:${e.detail.reason ?? ''}`, reason: op });
+    if (e instanceof BridgeError && e.code === 'gate_refused') log.line({ level: 'warn', event: 'gate', decision: `refused:${e.detail.reason ?? ''}` as ToolLogDecision, reason: op });
     throw e;
   }
 }
@@ -203,13 +203,13 @@ function runEdit(env: CalendarOpsEnv, original: string, req: EditRequest, op: st
 /** Assert → outbound → quota → backup → PUT with If-Match (the old commitEdit: the shared tail of update, delete-instance
  *  and respond). The backup is always op 'update', as the old commitEdit hardcoded it. */
 async function commitEdit(env: CalendarOpsEnv, ctx: CalendarCallContext, conn: With<'putEvent'>, eventId: EventId, path: string, etag: string,
-  out: EditOutcome, op: string, mode: 'write' | 'respond'): Promise<CalendarWriteResult> {
-  const body = assertBody(env, out.ics, out.expected);
+  out: EditOutcome, op: ToolLogReason, mode: 'write' | 'respond'): Promise<CalendarWriteResult> {
+  const body = assertBody(env, ctx.log, out.ics, out.expected);
   ctx.outbound(bodyDecision(env, mode, out.expected));
   await ctx.quota('calendar-writes');
   const backupId = await ctx.backup('update');
   const res = await withOutcomeHint(() => conn.putEvent(path, body, etag));
-  logGate(env, out.gate, op);
+  logGate(ctx.log, out.gate, op);
   return { eventId, etag: res.etag, recurrenceId: out.recurrenceId, gate: out.gate, backupId };
 }
 
@@ -242,13 +242,13 @@ export function createEventOp(env: CalendarOpsEnv, built: BuiltEvent, calendarId
       calendarPath = decodePathId('k1', def.id);
     }
     // 3. Fresh probe + rule 5.
-    await probeWritable(env, conn, calendarPath);
+    await probeWritable(env, ctx.log, conn, calendarPath);
     // 4. SEC-43 assertion on the exact bytes, the decision, then quota, then PUT If-None-Match: *.
-    const body = assertBody(env, built.ics, built.expected);
+    const body = assertBody(env, ctx.log, built.ics, built.expected);
     ctx.outbound(bodyDecision(env, 'write', built.expected));
     await ctx.quota('calendar-writes');
     const res = await withOutcomeHint(() => conn.createEvent(calendarPath, built.uid, body));
-    logGate(env, built.gate, 'create');
+    logGate(ctx.log, built.gate, 'create');
     if (res.local !== `${calendarPath}${built.uid}.ics`) throw new BridgeError('internal');
     return { eventId: encodePathId('e1', res.local), etag: res.etag, recurrenceId: null, gate: built.gate, backupId: null };
   };
@@ -266,7 +266,7 @@ export function updateEventOp(env: CalendarOpsEnv, i: CheckedUpdate): CalendarOp
     const conn = requireMethod(checked, 'putEvent');
     const { path, original, etag: current } = await readForWrite(env, ctx, conn, i.eventId, i.etag);
     const req: EditRequest = { kind: 'update', scope: i.scope, changes: i.changes, ...(i.recurrenceId !== undefined ? { recurrenceId: i.recurrenceId } : {}) };
-    const out = runEdit(env, original, req, 'update');
+    const out = runEdit(env, ctx.log, original, req, 'update');
     return commitEdit(env, ctx, conn, i.eventId, path, current, out, 'update', 'write');
   };
 }
@@ -284,7 +284,7 @@ export function deleteEventOp(env: CalendarOpsEnv, i: CheckedDelete): CalendarOp
     if (i.scope === 'this') {
       const conn = requireMethod(checked, 'putEvent');
       const { path, original, etag: current } = await readForWrite(env, ctx, conn, i.eventId, i.etag);
-      const out = runEdit(env, original, { kind: 'delete-instance', recurrenceId: i.recurrenceId }, 'delete');
+      const out = runEdit(env, ctx.log, original, { kind: 'delete-instance', recurrenceId: i.recurrenceId }, 'delete');
       return commitEdit(env, ctx, conn, i.eventId, path, current, out, 'delete', 'write');
     }
     const conn = requireMethod(checked, 'deleteEvent');
@@ -295,7 +295,7 @@ export function deleteEventOp(env: CalendarOpsEnv, i: CheckedDelete): CalendarOp
     try {
       gate = existingParticipantsGate(root, env.gate());
     } catch (e) {
-      if (e instanceof BridgeError && e.code === 'gate_refused') env.trace.log.warn('gate', { cid: env.trace.cid, decision: `refused:${e.detail.reason ?? ''}`, reason: 'delete' });
+      if (e instanceof BridgeError && e.code === 'gate_refused') ctx.log.line({ level: 'warn', event: 'gate', decision: `refused:${e.detail.reason ?? ''}` as ToolLogDecision, reason: 'delete' });
       throw e;
     }
     ctx.outbound({ kind: 'attendee', mode: 'write', allowed: gate.decision === 'allow' ? [...gate.attendees] : [], notify: gate.decision === 'allow' });
@@ -303,7 +303,7 @@ export function deleteEventOp(env: CalendarOpsEnv, i: CheckedDelete): CalendarOp
     await ctx.quota('calendar-writes');
     const backupId = await ctx.backup('delete');
     await withOutcomeHint(() => conn.deleteEvent(path, current));
-    logGate(env, gate, 'delete');
+    logGate(ctx.log, gate, 'delete');
     return { eventId: i.eventId, etag: null, recurrenceId: null, gate, backupId };
   };
 }
@@ -315,7 +315,7 @@ export function respondOp(env: CalendarOpsEnv, i: CheckedRespond): CalendarOpera
     const conn = requireMethod(checked, 'putEvent');
     const { path, original, etag: current } = await readForWrite(env, ctx, conn, i.eventId, i.etag);
     const req: EditRequest = { kind: 'respond', response: i.response, ...(i.recurrenceId !== undefined ? { recurrenceId: i.recurrenceId } : {}) };
-    const out = runEdit(env, original, req, 'respond');
+    const out = runEdit(env, ctx.log, original, req, 'respond');
     return commitEdit(env, ctx, conn, i.eventId, path, current, out, 'respond', 'respond');
   };
 }

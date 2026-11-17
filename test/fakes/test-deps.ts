@@ -81,8 +81,17 @@ export function testScope(over: Partial<RequestScope> = {}): RequestScope {
   return { correlationId: 'cid-test-0001', startedAt: Date.now(), clientIp: '160.79.104.10', ...over };
 }
 
+/**
+ * A budget of this many ms or more gets a signal without a timer: AbortSignal.timeout leaves an uncancellable timer that
+ * stays active for the whole budget, each kit world used to leave one of 120 s, and the Workers test runtime allows only
+ * 10,000 active timers per file (the conformance file ran into it). No test waits a minute of real time for an abort;
+ * a test that needs the signal to abort in real time uses a shorter budget, which keeps the real timer.
+ */
+const NO_TIMER_BUDGET_MS = 60_000;
+
 export function testServiceContext(log: Logger, budgetMs = 120_000, correlationId = 'cid-test-0001'): ServiceContext {
-  return { correlationId, deadlineAt: Date.now() + budgetMs, signal: AbortSignal.timeout(budgetMs), log };
+  const signal = budgetMs >= NO_TIMER_BUDGET_MS ? new AbortController().signal : AbortSignal.timeout(budgetMs);
+  return { correlationId, deadlineAt: Date.now() + budgetMs, signal, log };
 }
 
 export interface TestDepsOptions {

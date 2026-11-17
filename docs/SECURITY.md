@@ -129,6 +129,8 @@ Three scan rules in `test/security/env-rules.test.ts` keep it this way:
 - **R2:** only the broker indexes, casts or reflectively reads the environment object. The exception is a count-pinned list: the configuration parser, the memo key and the legacy layer, which index non-secret variable names from constant lists, and the passkey module's check that the `STATE` binding exists. Any new site fails the pin.
 - **R3:** the identifier `process` appears nowhere in `src/`.
 
+The rules a connector's source must obey (no network or environment access, imports only from an allowlist, no shared state, errors from a closed vocabulary) are described in plain terms in [CONNECTORS.md](CONNECTORS.md), sections 11 and 14.
+
 ---
 
 ## 5. Prompt injection and the server-side gates
@@ -222,8 +224,8 @@ Stated plainly. These are what remains after the design; some are consequences o
 12. **Delete, then recreate.** A contact can be deleted (with a 30-day backup) and a different one created under the freed name, which then has no protection history. Check the audit trail for `contacts_delete` rows you did not expect.
 13. **Daily caps, if you set them, can double across midnight UTC.** Counters reset at 00:00 UTC, so up to twice a configured cap can be used within a short time around that moment.
 14. **Subscribed and third-party calendars are hostile input.** Their events are read and returned like your own (inside the envelope). An invitation or subscription can carry text written to manipulate the agent, or recurrence rules built to stress the bridge; the recurrence guard shows such series once, unexpanded.
-15. **Identifiers reveal your account number.** iCloud's calendar and contact paths contain your Apple Account's numeric identifier, so event, calendar and contact ids returned to the agent, and audit targets, contain it.
-16. **Imported cards can pose as bridge-created.** A contact card that carries the line `X-ICLOUD-MCP-BRIDGE:1`, for example one you imported from someone else, is treated as created by the bridge and is not protected.
+15. **Identifiers reveal your account number.** iCloud's calendar and contact paths contain your Apple Account's numeric identifier, so event, calendar and contact ids returned to the agent (now `e2.`, `k2.` and `c2.` ids), and audit targets, contain it. Results also name your accounts' labels and tags to the agent, as owner configuration.
+16. **Imported cards can pose as bridge-created.** A contact card that carries the line `X-ICLOUD-MCP-BRIDGE:1` or `X-PYRAMID-CREATED:1` (the line a card created by the bridge carries since the tool-surface update; both are recognised), for example one you imported from someone else, is treated as created by the bridge and is not protected.
 17. **The worst case still costs time.** A calendar listing full of complicated recurring events can still take seconds of CPU per request before the guard's budget stops expansion. It cannot hang the Worker, but it is not free.
 18. **Revoking a single grant can lag.** It relies on Workers KV, which is eventually consistent, so an access token issued moments before can work until it expires (at most 15 minutes). **Revoke all grants**, client rotation and recovery are immediate, and so is the kill switch.
 19. **Sharing detection relies on iCloud.** Shared calendars are recognised from the sharing properties the server reports (`src/categories/calendar/present/icloud.ts` and the write check in the calendar operations); on 2026-11-15 a live listing showed a shared calendar reported as shared and not writable. If iCloud ever stopped reporting them, the shared-calendar gate could not detect sharing. Since D4c-calendar there is no switch to fall back on: the remedy would be a code change, and the earlier fallback logic is preserved in the frozen copy `test/oracle/calendar-caldav-head.ts`.
@@ -321,7 +323,7 @@ These are the design's numbered requirements (SEC-n). Each has an automated test
 | SEC-71 | While linking is paused nothing is stored. For the full flow: a link is stored only when the granted scopes are read-only, a refresh token was issued, and the account is exactly the configured work address. |
 | SEC-72 | Unlinking, re-linking and configuration changes take effect on the next call; a token refresh never resurrects or overwrites a newer link. |
 | SEC-73 | Work-account mail gets exactly the iCloud content hygiene (same parser, same envelope), including messages too large to fetch raw. |
-| SEC-74 | The account a call reaches comes from the validated `account`, id or cursor, and its switch is re-checked per call; the write tools accept iCloud ids only. |
+| SEC-74 | The account a call reaches comes from the validated `accounts`/`account` argument or an id, and its switch is re-checked per call; every write names its account and every id in it must belong to that account; the work accounts have no write operation. Paging cursors are server-side handles bound to the grant, tool and query. Old-format ids and cursors are refused (since the tool-surface update). |
 
 ---
 
