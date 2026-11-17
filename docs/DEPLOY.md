@@ -1455,6 +1455,35 @@ Then sign in with a passkey. The old contacts service returns, with the checker 
 
 The contacts owed list is in [GATEWAY-CONTRACTS.md C§24.8](GATEWAY-CONTRACTS.md#c248-owed); [LIVE-TEST.md](LIVE-TEST.md) item 6.6 is the longer check. Section 23's owed items are unchanged.
 
+## 25. Updating a live deployment: D6a (storage and kit)
+
+This section is for a deployment that runs D4c-contacts (section 24, commit `807b30d`). D6a is the first of the two deploys of the new tool surface, and **nothing you or the AI client see changes**: the same tools, results, errors, ids and log lines. It adds two storage methods (`cursorPut`, `cursorTake`) that nothing calls yet, makes the id decoders use the captured built-ins, moves the category log lines onto one interface, and lets each connector declaration list which input fields its errors may name ([GATEWAY-CONTRACTS.md C§25](GATEWAY-CONTRACTS.md#c25-amendments-from-the-d6a-build)). No schema change (still v5), no new variable, secret or setting, and no id or cursor form changes.
+
+It can go out **directly after section 24**, each from its own commit, contacts first: deploy D4c-contacts, check it as section 24 says, then deploy D6a.
+
+### Deploy
+
+Prerequisite: D4c-contacts is deployed and section 24's checks passed. Deploy from a **clean checkout of the commit that adds this section**, run `pnpm run deploy:checked` and note the **rollback target** (the D4c-contacts version) and the UTC time it prints. The rehearsal pairs D4c-contacts (commit `807b30d`) with this tree, both schema v5, and must end with a line that reads `rehearsal: OK — D4c-contacts -> D6a -> D4c-contacts -> D6a on one persisted store`. If it names D4c-calendar or `60195b3` instead, you are not deploying the commit that adds this section: stop. To run it alone: `REHEARSAL_PREVIOUS_REF=807b30d pnpm run test:rehearsal`.
+
+### Verify
+
+1. **Sign in on the owner page with a passkey.** The storage-schema line still reads v5; the account information is identical to your saved copy from section 24.
+2. **Make one call per family**: `mail_search` with a small limit, `calendar_list_events` for a day you know, and `contacts_search` with a name. Each gives what it gave before.
+
+### Check the logs
+
+Watch with `pnpm exec wrangler tail`. **Healthy:** each call shows its `"event":"tool_call"` line with `"code":"ok"`, and **no new kind of line and no new error line** (in particular no `connector_error` line). There is nothing to see for the cursor methods, which have no caller.
+
+### Rolling back D6a
+
+Roll back **one step**, to the version `deploy:checked` printed (D4c-contacts, commit `807b30d`):
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+Then sign in with a passkey. **There is nothing to undo**: no schema change, nothing the old code reads is written differently, and no cursor row is written (nothing calls `cursorPut`); the old code never reads the `cursors` table, so a row left by later code would stay unread (the rehearsal runs with one present).
+
 ---
 
 ## Security checklist: mistakes that weaken security

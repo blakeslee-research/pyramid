@@ -64,8 +64,8 @@ import { LIMITS } from '../core/limits';
 import { capFor, type EffectivePolicy } from '../core/policy';
 import type { DailyQuotaKey, QuotaResult } from '../core/state';
 import type { DavClient } from '../protocols/dav/client';
-import type { AnyConnectorManifest, Checked, InternalReason, OutboundDecision, RecordedSnapshot } from './contract';
-import { type DavCall, type DavCallCategory, type DavContextHandle, runDavCall } from './dav-call';
+import type { AnyConnectorManifest, Checked, InternalReason, OutboundDecision, RecordedSnapshot, ToolLog } from './contract';
+import { createToolLog, type DavCall, type DavCallCategory, type DavContextHandle, runDavCall } from './dav-call';
 import type { CallStateWriter } from './inspect';
 import { CATEGORIES, connectorManifest } from './registry';
 
@@ -95,6 +95,9 @@ export interface CalendarCallSpec {
  * (a failing consumeQuota is the bare internal error with no log line; delete-all charges twice).
  */
 export interface CalendarCallContext {
+  /** D6a: the call's log (contract ToolLog): `line` writes the lines the operations wrote through the service logger
+   *  before D6a (CalendarOpsTrace), byte for byte; nothing once the call has ended. Allowed in a read call. */
+  readonly log: ToolLog;
   /**
    * One unit of the action's daily cap, the old service's consume(key, capFor(policy, key)) verbatim: no cap → counted
    * with the state's countQuota, a failure only logged (`quota` warn line, decision count_failed, with the error-name
@@ -219,6 +222,8 @@ function calendarCallContext(deps: AppDeps, sctx: ServiceContext, call: Calendar
   };
 
   const ctx: CalendarCallContext = freeze({
+    log: createToolLog(log, cid, () => ended),
+
     quota: freeze(async (action: 'calendar-writes' | 'deletes'): Promise<void> => {
       writing();
       if (action !== 'calendar-writes' && action !== 'deletes') throw new BridgeError('internal');

@@ -84,9 +84,8 @@ export function createContactsService(deps: AppDeps, sctx: ServiceContext): Cont
   const cid = sctx.correlationId;
   const dav = new DavClient({ egress: deps.egress, service: 'carddav',
     circuit: davCircuitPort(state, LEGACY_ACCOUNT, () => secretFingerprint(deps.env, 'APPLE_APP_PASSWORD')), log, sctx });
-  /** What every operation receives: the clock at the old points, and today's logger and correlation id for the log lines the
-   *  call context cannot carry. */
-  const env: ContactsOpsEnv = Object.freeze({ now: () => deps.now(), trace: Object.freeze({ log, cid }) });
+  /** What every operation receives: the clock at the old points. */
+  const env: ContactsOpsEnv = Object.freeze({ now: () => deps.now() });
 
   /** Every failure leaves as a BridgeError; anything else becomes `internal` (only the constructor name is logged). */
   async function guarded<T>(fn: () => Promise<T>): Promise<T> {

@@ -23,7 +23,7 @@ function setup(dav: FakeDav, state?: FakeState): { t: TestDeps; sync: () => Retu
   return {
     t,
     sync: () => runContactsCall(t.deps, t.sctx, { tool: 'contacts_search', kind: 'read', dav: client },
-      (ctx, conn) => syncIndex({ conn, ctx, trace: { log: t.log, cid: t.sctx.correlationId } })),
+      (ctx, conn) => syncIndex({ conn, ctx })),
   };
 }
 

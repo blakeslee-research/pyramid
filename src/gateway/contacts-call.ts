@@ -35,8 +35,8 @@ import type { EffectivePolicy } from '../core/policy';
 import type { CardIndexEntry } from '../core/state';
 import type { DavClient } from '../protocols/dav/client';
 import { cardIndexApplyFor, cardIndexGetFor, LEGACY_ACCOUNT } from './account-state';
-import type { AnyConnectorManifest, Checked, InternalReason, RecordedSnapshot } from './contract';
-import { type DavCall, type DavCallCategory, type DavContextHandle, runDavCall } from './dav-call';
+import type { AnyConnectorManifest, Checked, InternalReason, RecordedSnapshot, ToolLog } from './contract';
+import { createToolLog, type DavCall, type DavCallCategory, type DavContextHandle, runDavCall } from './dav-call';
 import type { CallStateWriter } from './inspect';
 import { connectorManifest } from './registry';
 
@@ -63,6 +63,10 @@ export interface ContactsCallSpec {
  * What a contacts operation receives besides the checked connector.
  */
 export interface ContactsCallContext {
+  /** D6a: the call's log (contract ToolLog): `line` writes the lines the operations wrote through the service logger
+   *  before D6a (ContactsOpsTrace), byte for byte (`card_too_large` with `cid: false`); nothing once the call has
+   *  ended. Allowed in a read call. */
+  readonly log: ToolLog;
   /**
    * One unit of a daily cap: the old service's consume(key, limit) verbatim. `limit` null → counted with the state's
    * countQuota(key, 1), a failure only logged (`quota` warn line {cid, reason: key, decision: 'count_failed', errName})
@@ -162,6 +166,8 @@ function contactsCallContext(deps: AppDeps, sctx: ServiceContext, call: DavCall<
   };
 
   const ctx: ContactsCallContext = freeze({
+    log: createToolLog(log, cid, () => ended),
+
     quota: freeze(async (key: 'contact-writes' | 'deletes', limit: DailyCap): Promise<void> => {
       writing();
       if (key !== 'contact-writes' && key !== 'deletes') throw new BridgeError('internal');

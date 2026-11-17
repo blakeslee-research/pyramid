@@ -243,7 +243,7 @@ describe('mail category: its importers outside the category, and what of it the 
       'src/categories/contacts/ops/write': ['src/contacts/service.ts'],
       // The data model: the call context validates connector errors with it; the registry and the three mail connectors'
       // code (IMAP, Graph, Gmail) use its types only.
-      'src/categories/mail/dto': ['src/connectors/gmail-mail/index.ts (type)', 'src/connectors/graph-mail/index.ts (type)', 'src/connectors/imap/index.ts (type)',
+      'src/categories/mail/dto': ['src/connectors/_template/index.ts (type)', 'src/connectors/gmail-mail/index.ts (type)', 'src/connectors/graph-mail/index.ts (type)', 'src/connectors/imap/index.ts (type)',
         'src/gateway/call-context.ts', 'src/gateway/call-context.ts (type)', 'src/gateway/registry.ts (type)'],
       // The module: only the registry's CATEGORIES table.
       'src/categories/mail/module': ['src/gateway/registry.ts'],

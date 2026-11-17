@@ -40,7 +40,7 @@ import type { ComposedMessage, ConformanceCase, ConformanceSuite, ConformanceTar
 import { linkedStatusError } from '../../gateway/kit';
 import { packMailboxLocal, packMessageLocal } from '../../protocols/imap/local-id';
 import {
-  MailAppendedDto, MailContainerDto, MailContainerListDto, MailFetchedDto, MailSearchPageDto, MailUpdateOutcomeDto,
+  MAIL_ERROR_FIELDS, MailAppendedDto, MailContainerDto, MailContainerListDto, MailFetchedDto, MailSearchPageDto, MailUpdateOutcomeDto,
   type MailChange, type MailConnector, type MailContainerRef, type MailFetchOptions, type MailPageRequest, type MailQuery,
   type MailUpdateOptions,
 } from './dto';
@@ -575,6 +575,7 @@ export const MAIL_CONFORMANCE_CONTRACTS = {
   'mail.core.paging': 'Whatever the protocol: search resumes from `next`: three pages of at most three over the seven inbox messages yield every message exactly once, and the last page\'s next is null.',
   'mail.core.fetch-get': 'Whatever the protocol: fetchMessage(id, {mode:"get"}) of a small message answers its whole MIME text (IMAP: mode get; linked: mode linked in the raw form), header block and body.',
   'mail.core.attachment-too-large': 'Whatever the protocol: fetchMessage(id, {mode:"attachment"}) of a message above 4 MiB (4,194,304 bytes) is too_large{limit: 4194304}, and no message body is requested.',
+  'mail.core.error-fields': 'Whatever the protocol: a connector naming a field its method may not name loses it (the core turns that error into the bare internal error), so the declaration\'s errorFields lists, for every method the connector implements, the fields of MAIL_ERROR_FIELDS its errors may name; resolveContainer lists moveTo, and resolveContainer({ref, field:"moveTo"}) of a name no container has arrives as not_found{field:"moveTo"}.',
   // ---- The HTTP world (world 'http'): the linked connectors over the scripted Graph and Gmail APIs ----
   'mail.http.list': 'listContainers over the provider\'s container model: Graph, the folder tree breadth-first with "/"-joined paths, roles from the six well-known folders, counts from the listing, locals "id:<folder id>", the root listing and the six well-known reads issued first and in that order; Gmail, the labels without unlisted system labels, roles from the system label ids, counts from one label read per label in listing order, and "All Mail" (local "*", kind virtual) last.',
   'mail.http.resolve': 'resolveContainer: Graph, a role keyword reads its well-known folder (local "wk:<name>", counts null), a path is looked up exactly then case-insensitively in the folder tree, and a missing well-known folder (404, no status event) or path is not_found{field}; Gmail, a role keyword and "All Mail" resolve with no request, a label by name or id from the label list, and "archive" or an unknown name is not_found{field}.',
@@ -646,6 +647,26 @@ function describeThrown(e: unknown): string {
   if (e instanceof BridgeError) return `BridgeError ${e.code} ${show(e.detail)}`;
   return e instanceof Error ? `${e.name}: ${e.message}` : typeof e;
 }
+/**
+ * D6a: the declaration's per-method error fields (ConnectorManifestDecl.errorFields), checked for the methods the connector
+ * implements (`methods`: the keys of the checked connector): the declaration has them; each implemented method has an
+ * entry, an array of fields of `vocabulary`. Fails with the first problem; answers the entries by method.
+ */
+function declaredErrorFields(decl: unknown, methods: readonly string[], vocabulary: readonly string[]): Map<string, readonly string[]> {
+  const spec: unknown = typeof decl === 'object' && decl !== null ? (decl as { readonly errorFields?: unknown }).errorFields : undefined;
+  if (typeof spec !== 'object' || spec === null || Array.isArray(spec)) return fail('the declaration has no errorFields (the fields each method\'s errors may name)');
+  const out = new Map<string, readonly string[]>();
+  for (const m of methods) {
+    const list: unknown = Object.prototype.hasOwnProperty.call(spec, m) ? (spec as Readonly<Record<string, unknown>>)[m] : undefined;
+    if (!Array.isArray(list)) return fail(`${m} has no errorFields entry (the fields its errors may name; [] for none)`);
+    for (const f of list as readonly unknown[]) {
+      check(typeof f === 'string' && vocabulary.includes(f), `${m}: errorFields names ${show(f)}, which is not a field of the category's vocabulary`);
+    }
+    out.set(m, list as readonly string[]);
+  }
+  return out;
+}
+
 /** The BridgeError `p` rejects with: `code`, and each key of `detail` equal ('bare': neither field nor reason). */
 async function rejects(p: Promise<unknown>, code: string, detail: Readonly<Record<string, unknown>> | 'bare' | null, what: string): Promise<BridgeError> {
   let thrown: unknown = null;
@@ -1709,6 +1730,13 @@ function coreCases(t: Target): ConformanceCase[] {
     def('mail.core.unknown-ref', async () => {
       const { c } = openCore(t);
       await rejects(c.resolveContainer({ ref: 'No Such Folder 9', field: 'folder' }), 'not_found', { field: 'folder' }, 'ref of an unknown name');
+    }),
+    def('mail.core.error-fields', async () => {
+      const { c } = openCore(t);
+      const lists = declaredErrorFields(t.manifest.decl, Object.keys(c), MAIL_ERROR_FIELDS);
+      check((lists.get('resolveContainer') ?? []).includes('moveTo'),
+        'resolveContainer names the field moveTo, which its errorFields entry does not list: the core would drop that error to the bare internal error');
+      await rejects(c.resolveContainer({ ref: 'No Such Folder 9', field: 'moveTo' }), 'not_found', { field: 'moveTo' }, 'ref of an unknown name (moveTo)');
     }),
     def('mail.core.role-keyword', async () => {
       const { c } = openCore(t);

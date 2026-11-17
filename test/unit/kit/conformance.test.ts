@@ -3,8 +3,8 @@
 //  1. a REFERENCE mail connector passes every mail case, through the real runner, for both IMAP declarations
 //     (`icloud-mail` and `imap`);
 //  2. the cases can FAIL, in two senses that are not the same and are stated apart: (a) a connector whose every method
-//     refuses fails every mail case that runs (of the 89 mail cases - 61 IMAP, 11 of every world, 17 HTTP - an IMAP
-//     declaration runs 72 and fails 71, the capability-gated one skipped; a bearer declaration runs 28 and fails 27, all
+//     refuses fails every mail case that runs (of the 90 mail cases - 61 IMAP, 12 of every world, 17 HTTP - an IMAP
+//     declaration runs 73 and fails 72, the capability-gated one skipped; a bearer declaration runs 29 and fails 28, all
 //     but mail.http.original-refused, which a refusal satisfies) - but each for that
 //     refusal, which proves only that no case passes vacuously, not that its own check has teeth; (b) each deliberately
 //     broken variant of the reference connector fails the case written for its flaw, for a PINNED reason (the start of
@@ -450,7 +450,7 @@ const failing = (v: readonly CaseVerdict[]): string[] => v.filter((x) => x.statu
 const MAIL_CASE_IDS: readonly string[] = [
   'mail.append.draft', 'mail.append.draft-no-appenduid', 'mail.append.draft-not-found', 'mail.append.draft-other-error', 'mail.append.sent-copy',
   'mail.append.sent-copy-iff-client', 'mail.arguments-read-only', 'mail.canary', 'mail.core.arguments-read-only', 'mail.core.attachment-too-large',
-  'mail.core.canary', 'mail.core.deadline-passed', 'mail.core.fetch-get', 'mail.core.paging', 'mail.core.plain-results',
+  'mail.core.canary', 'mail.core.deadline-passed', 'mail.core.error-fields', 'mail.core.fetch-get', 'mail.core.paging', 'mail.core.plain-results',
   'mail.core.read-methods-no-writes', 'mail.core.role-keyword', 'mail.core.roles', 'mail.core.unknown-ref', 'mail.deadline-passed',
   'mail.fetch.attachment', 'mail.fetch.get', 'mail.fetch.get-not-found', 'mail.fetch.get-partial', 'mail.fetch.get-size-fetch',
   'mail.fetch.missing-mailbox', 'mail.fetch.original', 'mail.fetch.stale', 'mail.http.attachment', 'mail.http.get-raw', 'mail.http.get-rebuilt',
@@ -468,7 +468,7 @@ const MAIL_CASE_IDS: readonly string[] = [
   'mail.update.same-mailbox', 'mail.update.stable-ids', 'mail.update.stale-and-absent', 'mail.update.store-order',
   'mail.update.unlisted-destination',
 ];
-const MAIL_CASE_COUNT = 89;
+const MAIL_CASE_COUNT = 90;
 /** The 62 mail cases no broken variant targets (sorted; the IMAP variants below and the HTTP variants of section 3): each
  *  is shown able to fail only by the refusing connectors, and some (named in a variant's `fails`) also as the side effect
  *  of another case's flaw; mail.http.oversized and mail.http.slow-deadline also by the HTTP world without the recorder
@@ -512,14 +512,14 @@ describe('the mail conformance suite has exactly the pinned cases', () => {
 });
 
 describe('the cases can fail: a refusing connector fails every running case (for its refusal); each broken variant fails its target case for its pinned reason', () => {
-  it('a connector whose every method refuses fails every mail case that runs in the IMAP world, 71 of 72 (the 61 IMAP cases and the 11 of every world; the gated one is skipped), and passes the kit\'s two: no case passes vacuously', async () => {
+  it('a connector whose every method refuses fails every mail case that runs in the IMAP world, 72 of 73 (the 61 IMAP cases and the 12 of every world; the gated one is skipped), and passes the kit\'s two: no case passes vacuously', async () => {
     const refuse = async (): Promise<never> => { throw new BridgeError('internal'); };
     const none = manifestOf(icloudMail, () => ({
       listContainers: refuse, resolveContainer: refuse, search: refuse, fetchMessage: refuse, update: refuse, saveDraft: refuse,
     }));
     const v = await conformanceVerdicts(none, { notApplicable: NOT_APPLICABLE });
     expect(failing(v)).toEqual([...IMAP_CASE_IDS, ...CORE_CASE_IDS].filter((n) => n !== 'mail.update.stable-ids').sort());
-    expect(failing(v)).toHaveLength(71);
+    expect(failing(v)).toHaveLength(72);
     expect(v.filter((x) => x.status === 'pass').map((x) => x.name)).toEqual(['kit.manifest-matches-suite', 'kit.create-makes-no-request']);
     expect(v.find((x) => x.name === 'mail.update.stable-ids')?.status).toBe('skip');
   }, 120_000);
@@ -613,11 +613,25 @@ describe('the cases can fail: a refusing connector fails every running case (for
       expect(MAIL_CASES).toContain(target);
       expect(says.source.startsWith(`^${target.replace(/\./g, '\\.')}: `), target).toBe(true);
     }
-    // Targeted by a variant here, or (mail.update.stable-ids) by the capability claim above. Every other case is shown
-    // able to fail only by the refusing connector (and, where listed in a variant's `fails`, as a side effect).
-    const targeted = new Set([...FLAWS.map((x) => x.target), ...HTTP_FLAWS.map((x) => x.target), 'mail.update.stable-ids']);
+    // Targeted by a variant here, or (mail.update.stable-ids) by the capability claim above, or (D6a, mail.core.error-fields)
+    // by the declaration variant below. Every other case is shown able to fail only by the refusing connector (and, where
+    // listed in a variant's `fails`, as a side effect).
+    const targeted = new Set([...FLAWS.map((x) => x.target), ...HTTP_FLAWS.map((x) => x.target), 'mail.update.stable-ids', 'mail.core.error-fields']);
     expect(MAIL_CASE_IDS.filter((id) => !targeted.has(id))).toEqual(UNTARGETED);
   });
+
+  // D6a: the per-method error fields. A declaration that leaves out the entry of a method its connector implements (here
+  // listContainers, whose errors name no field, so nothing else the connector does changes) fails mail.core.error-fields,
+  // and only it, for its pinned reason.
+  it('a declaration without the errorFields entry of an implemented method fails mail.core.error-fields (own check), for its pinned reason, and only it', async () => {
+    const spec = (icloudMail as { readonly errorFields?: Readonly<Record<string, readonly string[]>> }).errorFields ?? {};
+    const fields = Object.freeze(Object.fromEntries(Object.entries(spec).filter(([m]) => m !== 'listContainers')));
+    const decl = Object.freeze({ ...icloudMail, errorFields: fields }) as ConnectorManifestDecl;
+    const v = await conformanceVerdicts(manifestOf(decl, (h) => referenceMail(h)), { notApplicable: NOT_APPLICABLE });
+    expect(failing(v)).toEqual(['mail.core.error-fields']);
+    const t = v.find((x) => x.name === 'mail.core.error-fields');
+    expect(t?.status === 'fail' ? t.error : '').toMatch(/^mail\.core\.error-fields: listContainers has no errorFields entry/);
+  }, 120_000);
 
   it('every failure message names its contract sentence', async () => {
     const v = await conformanceVerdicts(manifestOf(icloudMail, (h) => referenceMail(h, new Set(['move-same-mailbox']))), { notApplicable: NOT_APPLICABLE });
@@ -1243,7 +1257,7 @@ const REFERENCE_GMAIL = httpManifest(gmailMail, (h) => referenceGmail(h));
 runConformance(REFERENCE_GRAPH);
 runConformance(REFERENCE_GMAIL);
 
-/** The 61 cases of the IMAP world (world 'imap'), the 11 of every world (no world) and the 17 of the HTTP world (world
+/** The 61 cases of the IMAP world (world 'imap'), the 12 of every world (no world) and the 17 of the HTTP world (world
  *  'http'), each sorted: together exactly MAIL_CASE_IDS. */
 const IMAP_CASE_IDS: readonly string[] = [
   'mail.append.draft', 'mail.append.draft-no-appenduid', 'mail.append.draft-not-found', 'mail.append.draft-other-error', 'mail.append.sent-copy',
@@ -1260,8 +1274,9 @@ const IMAP_CASE_IDS: readonly string[] = [
   'mail.update.store-order', 'mail.update.unlisted-destination',
 ];
 const CORE_CASE_IDS: readonly string[] = [
-  'mail.core.arguments-read-only', 'mail.core.attachment-too-large', 'mail.core.canary', 'mail.core.deadline-passed', 'mail.core.fetch-get', 'mail.core.paging',
-  'mail.core.plain-results', 'mail.core.read-methods-no-writes', 'mail.core.role-keyword', 'mail.core.roles', 'mail.core.unknown-ref',
+  'mail.core.arguments-read-only', 'mail.core.attachment-too-large', 'mail.core.canary', 'mail.core.deadline-passed', 'mail.core.error-fields',
+  'mail.core.fetch-get', 'mail.core.paging', 'mail.core.plain-results', 'mail.core.read-methods-no-writes', 'mail.core.role-keyword', 'mail.core.roles',
+  'mail.core.unknown-ref',
 ];
 const HTTP_CASE_IDS: readonly string[] = [
   'mail.http.attachment', 'mail.http.get-raw', 'mail.http.get-rebuilt', 'mail.http.header-canary', 'mail.http.list', 'mail.http.malformed', 'mail.http.no-token',
@@ -1286,12 +1301,12 @@ describe('worlds: the runner registers each case only for its own world', () => 
     expect(byWorld(undefined)).toEqual(CORE_CASE_IDS);
     expect(byWorld('http')).toEqual(HTTP_CASE_IDS);
     expect([...IMAP_CASE_IDS, ...CORE_CASE_IDS, ...HTTP_CASE_IDS].sort()).toEqual(MAIL_CASE_IDS);
-    expect([IMAP_CASE_IDS.length, CORE_CASE_IDS.length, HTTP_CASE_IDS.length]).toEqual([61, 11, 17]);
+    expect([IMAP_CASE_IDS.length, CORE_CASE_IDS.length, HTTP_CASE_IDS.length]).toEqual([61, 12, 17]);
     // The 61 keep their order (the IMAP world's order of D4c-mail-2), first.
     expect(cases.slice(0, 61).every((c) => c.world === 'imap')).toBe(true);
   });
 
-  it('an IMAP declaration runs the kit\'s two, the 61 IMAP cases and the 11 of every world; a bearer declaration the kit\'s two, the 11 and the 17 HTTP cases: a case of another world is not registered (no test, no verdict, never "not applicable")', () => {
+  it('an IMAP declaration runs the kit\'s two, the 61 IMAP cases and the 12 of every world; a bearer declaration the kit\'s two, the 12 and the 17 HTTP cases: a case of another world is not registered (no test, no verdict, never "not applicable")', () => {
     const names = (m: AnyConnectorManifest): string[] => registeredCases(conformanceTarget(m)).map((c) => c.name);
     for (const m of [REFERENCE_ICLOUD, REFERENCE_IMAP]) {
       expect(conformanceTarget(m).world).toBe('imap');
@@ -1318,12 +1333,12 @@ import { httpCoreErrors } from '../../../src/gateway/call-context';
 
 describe('the HTTP world: a refusing connector fails every case that runs; each broken variant fails its target case for its pinned reason', () => {
   for (const { p, decl } of PROVIDERS) {
-    it(`${p}: a connector whose every method refuses fails 27 of the 28 cases (all but ${HTTP_REFUSE_PASSES.join(', ')}) and passes the kit's two`, async () => {
+    it(`${p}: a connector whose every method refuses fails 28 of the 29 cases (all but ${HTTP_REFUSE_PASSES.join(', ')}) and passes the kit's two`, async () => {
       const refuse = async (): Promise<never> => { throw new BridgeError('internal'); };
       const none = httpManifest(decl, () => ({ listContainers: refuse, resolveContainer: refuse, search: refuse, fetchMessage: refuse }));
       const v = await conformanceVerdicts(none, {});
       expect(failing(v)).toEqual([...CORE_CASE_IDS, ...HTTP_CASE_IDS].filter((n) => !HTTP_REFUSE_PASSES.includes(n)).sort());
-      expect(failing(v)).toHaveLength(27);
+      expect(failing(v)).toHaveLength(28);
       expect(v.filter((x) => x.status === 'pass').map((x) => x.name)).toEqual(['kit.manifest-matches-suite', 'kit.create-makes-no-request', ...HTTP_REFUSE_PASSES]);
     }, 120_000);
   }
@@ -1580,8 +1595,9 @@ const CALENDAR_CASE_IDS: readonly string[] = [
   'cal.requests.declared', 'cal.skipped-everywhere', 'cal.skipped-once', 'cal.snapshot.no-tag', 'cal.snapshot.not-found', 'cal.snapshot.one-get',
   'cal.text.untouched', 'cal.write.lookup-first-tag', 'cal.write.path-before-tag', 'cal.write.tag-strong',
   'cal.query.unbounded', 'cal.read.transport-attempts', 'cal.write.not-found', 'cal.write.outcome-unknown-once', 'cal.write.transport-attempts',
+  'cal.errors.fields',
 ].sort();
-const CALENDAR_CASE_COUNT = 67;
+const CALENDAR_CASE_COUNT = 68;
 
 describe('the calendar conformance suite has exactly the pinned cases, all for the dav world, outside the Worker\'s bundle', () => {
   it(`${CALENDAR_CASE_COUNT} calendar cases with exactly these ids, each with one contract sentence and the dav world tag`, () => {
@@ -2195,11 +2211,26 @@ describe('the calendar cases can fail: a refusing connector fails every one; eac
       expect(fails).toContain(target);
       expect(says.source.startsWith(`^${target.replace(/\./g, '\\.')}: `), target).toBe(true);
     }
-    // Each variant's `fails` is verified against the run above, so the union is what the variants fail.
-    const failedBySome = new Set(CALENDAR_FLAWS.flatMap((x) => x.fails));
+    // Each variant's `fails` is verified against the run above, so the union is what the variants fail (D6a: with the
+    // declaration variant below, which fails cal.errors.fields alone).
+    const failedBySome = new Set([...CALENDAR_FLAWS.flatMap((x) => x.fails), 'cal.errors.fields']);
     for (const id of failedBySome) expect(CALENDAR_CASE_IDS, id).toContain(id);
     expect(CALENDAR_CASE_IDS.filter((id) => !failedBySome.has(id))).toEqual(CALENDAR_UNTARGETED);
   });
+
+  // D6a: the per-method error fields. The real icloud-calendar connector under a declaration that leaves out the entry of a
+  // method it implements (listCalendars, whose errors name no field, so nothing the connector does changes) fails
+  // cal.errors.fields, and only it, for its pinned reason.
+  it('a declaration without the errorFields entry of an implemented method fails cal.errors.fields (own check), for its pinned reason, and only it', async () => {
+    const base = icloudCalendarConnector as AnyConnectorManifest;
+    const spec = (base.decl as { readonly errorFields?: Readonly<Record<string, readonly string[]>> }).errorFields ?? {};
+    const fields = Object.freeze(Object.fromEntries(Object.entries(spec).filter(([m]) => m !== 'listCalendars')));
+    const decl = Object.freeze({ ...base.decl, errorFields: fields }) as ConnectorManifestDecl;
+    const v = await conformanceVerdicts(Object.freeze({ decl, capabilities: base.capabilities, create: base.create }) as AnyConnectorManifest, {});
+    expect(failing(v)).toEqual(['cal.errors.fields']);
+    const t = v.find((x) => x.name === 'cal.errors.fields');
+    expect(t?.status === 'fail' ? t.error : '').toMatch(/^cal\.errors\.fields: listCalendars has no errorFields entry/);
+  }, 120_000);
 
   it('every failure message names its contract sentence', async () => {
     const v = await conformanceVerdicts(calendarVariant('swallow-412'), {});
@@ -2245,8 +2276,9 @@ const CONTACTS_CASE_IDS: readonly string[] = [
   'con.multiget.request', 'con.multiget.too-large', 'con.multiget.wanted-only', 'con.no-card-urls', 'con.put.refusals', 'con.put.sent',
   'con.put.tag-forms', 'con.redirect.other-path', 'con.redirect.partition', 'con.refuse.no-backup', 'con.refuse.no-snapshot',
   'con.refuse.other-item-or-tag', 'con.refuse.read-call', 'con.requests.declared', 'con.snapshot.not-found', 'con.snapshot.one-get',
+  'con.errors.fields',
 ].sort();
-const CONTACTS_CASE_COUNT = 40;
+const CONTACTS_CASE_COUNT = 41;
 
 describe('the contacts conformance suite has exactly the pinned cases, all for the dav world, outside the Worker\'s bundle', () => {
   it(`${CONTACTS_CASE_COUNT} contacts cases with exactly these ids, each with one contract sentence and the dav world tag`, () => {
@@ -2701,10 +2733,25 @@ describe('the contacts cases can fail: a refusing connector fails every one; eac
       expect(fails).toContain(target);
       expect(says.source.startsWith(`^${target.replace(/\./g, '\\.')}: `), target).toBe(true);
     }
-    const failedBySome = new Set(CONTACTS_FLAWS.flatMap((x) => x.fails));
+    // D6a: with the declaration variant below, which fails con.errors.fields alone.
+    const failedBySome = new Set([...CONTACTS_FLAWS.flatMap((x) => x.fails), 'con.errors.fields']);
     for (const id of failedBySome) expect(CONTACTS_CASE_IDS, id).toContain(id);
     expect(CONTACTS_CASE_IDS.filter((id) => !failedBySome.has(id))).toEqual(CONTACTS_UNTARGETED);
   });
+
+  // D6a: the per-method error fields. The real icloud-contacts connector under a declaration that leaves out the entry of a
+  // method it implements (book, whose errors name no field, so nothing the connector does changes) fails con.errors.fields,
+  // and only it, for its pinned reason.
+  it('a declaration without the errorFields entry of an implemented method fails con.errors.fields (own check), for its pinned reason, and only it', async () => {
+    const base = icloudContactsConnector as AnyConnectorManifest;
+    const spec = (base.decl as { readonly errorFields?: Readonly<Record<string, readonly string[]>> }).errorFields ?? {};
+    const fields = Object.freeze(Object.fromEntries(Object.entries(spec).filter(([m]) => m !== 'book')));
+    const decl = Object.freeze({ ...base.decl, errorFields: fields }) as ConnectorManifestDecl;
+    const v = await conformanceVerdicts(Object.freeze({ decl, capabilities: base.capabilities, create: base.create }) as AnyConnectorManifest, {});
+    expect(failing(v)).toEqual(['con.errors.fields']);
+    const t = v.find((x) => x.name === 'con.errors.fields');
+    expect(t?.status === 'fail' ? t.error : '').toMatch(/^con\.errors\.fields: book has no errorFields entry/);
+  }, 120_000);
 
   it('every failure message names its contract sentence', async () => {
     const v = await conformanceVerdicts(contactsVariant('swallow-put-412'), {});

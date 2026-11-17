@@ -22,7 +22,7 @@ import { sameEtagVersion } from '../../../core/etag';
 import { encodePathId, type ContactId } from '../../../core/ids';
 import { capFor, type EffectivePolicy } from '../../../core/policy';
 import type { ContactsCallContext, ContactsOperation } from '../../../gateway/contacts-call';
-import type { Checked } from '../../../gateway/contract';
+import type { Checked, ToolLogReason } from '../../../gateway/contract';
 import { VCardDoc } from '../../../protocols/vcard/vcard';
 import { applyFields, displayNameOf, isGroupCard, nameKey, newCardText, readCard, type ValidFields } from '../../../protocols/vcard/vcard-map';
 import type { ContactsConnector } from '../dto';
@@ -68,7 +68,7 @@ function requireMethod<M extends 'createCard' | 'putCard' | 'deleteCard'>(conn: 
 }
 
 /** After a successful write the index update is best effort: the next sync repairs it. Never throws. */
-async function indexAfterWrite(env: ContactsOpsEnv, ctx: ContactsCallContext, book: string,
+async function indexAfterWrite(ctx: ContactsCallContext, book: string,
   upsert: { path: string; etag: string | null; text: string } | null, deletePath: string | null): Promise<void> {
   try {
     const entry = upsert === null ? null : entryFor(upsert.path, upsert.etag, upsert.text);
@@ -76,7 +76,7 @@ async function indexAfterWrite(env: ContactsOpsEnv, ctx: ContactsCallContext, bo
     if (entry === null && deletes.length === 0) return;
     await ctx.indexApply(book, entry === null ? [] : [entry], deletes);
   } catch {
-    env.trace.log.warn('upstream', { cid: env.trace.cid, upstream: 'carddav', reason: 'index_update_failed' });
+    ctx.log.line({ level: 'warn', event: 'upstream', upstream: 'carddav', reason: 'index_update_failed' });
   }
 }
 
@@ -88,7 +88,7 @@ export async function refuseDuplicateName(env: ContactsOpsEnv, ctx: ContactsCall
   display: string, selfPath: string | null): Promise<void> {
   const key = nameKey(display);
   if (key.length === 0) return;
-  const synced = await syncIndex({ conn, ctx, trace: env.trace });
+  const synced = await syncIndex({ conn, ctx });
   let found = false;
   const ids: string[] = [];
   for (const e of synced.entries) {
@@ -103,7 +103,7 @@ export async function refuseDuplicateName(env: ContactsOpsEnv, ctx: ContactsCall
     }
   }
   if (!found) return;
-  env.trace.log.warn('gate', { cid: env.trace.cid, decision: 'refused', reason: 'duplicate_contact_name' });
+  ctx.log.line({ level: 'warn', event: 'gate', decision: 'refused', reason: 'duplicate_contact_name' });
   throw new BridgeError('gate_refused', { reason: 'duplicate_contact_name', field: 'fullName', ids, hint: DUPLICATE_NAME_HINT });
 }
 
@@ -144,7 +144,7 @@ export function createOp(env: ContactsOpsEnv, policy: EffectivePolicy, i: Checke
     const created = await conn.createCard(book, uid, text);
     if (created.local !== path) throw new BridgeError('internal');
     const { etag } = created;
-    await indexAfterWrite(env, ctx, book, { path, etag, text }, null);
+    await indexAfterWrite(ctx, book, { path, etag, text }, null);
     return { id: encodePathId('c1', path), etag, created: true, backupId: null };
   };
 }
@@ -162,7 +162,7 @@ export function updateOp(env: ContactsOpsEnv, policy: EffectivePolicy, i: Checke
     try {
       applyFields(cur.doc, fields, env.now());
     } catch (e) {
-      if (e instanceof BridgeError && e.code === 'gate_refused') env.trace.log.warn('gate', { cid: env.trace.cid, decision: 'refused', reason: e.detail.reason ?? 'gate' });
+      if (e instanceof BridgeError && e.code === 'gate_refused') ctx.log.line({ level: 'warn', event: 'gate', decision: 'refused', reason: (e.detail.reason ?? 'gate') as ToolLogReason });
       throw e;
     }
     // A rename (bridge-created cards, or filling in an empty name) may not take another contact's name.
@@ -171,7 +171,7 @@ export function updateOp(env: ContactsOpsEnv, policy: EffectivePolicy, i: Checke
     const text = cur.doc.toString();
     const backupId = await ctx.backup('update');
     const put = await conn.putCard(path, text, cur.etag);
-    await indexAfterWrite(env, ctx, book, { path, etag: put.etag, text }, null);
+    await indexAfterWrite(ctx, book, { path, etag: put.etag, text }, null);
     return { id, etag: put.etag, created: false, backupId };
   };
 }
@@ -188,7 +188,7 @@ export function deleteOp(env: ContactsOpsEnv, policy: EffectivePolicy, i: Checke
     await ctx.quota('deletes', capFor(policy, 'deletes'));
     const backupId = await ctx.backup('delete');
     await conn.deleteCard(path, cur.etag);
-    await indexAfterWrite(env, ctx, book, null, path);
+    await indexAfterWrite(ctx, book, null, path);
     return { deleted: true as const, backupId };
   };
 }

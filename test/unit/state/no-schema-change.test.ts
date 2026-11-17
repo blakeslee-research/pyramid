@@ -9,16 +9,16 @@
 // HOW THE LIST WAS DERIVED: from the committed tree at HEAD = e5e1791 (D4c-0c, the previous deploy step and this step's
 // rollback target), by `git show HEAD:src/state/bridge-state.ts`, taking the method declarations of `export class
 // BridgeState` (two-space-indented `name(` / `async name(` / `override async name(`: the last is `alarm`), constructor
-// excluded; src/state/ is byte-identical to HEAD in
-// this step (`git diff --exit-code HEAD -- src/state src/core/state.ts`), and the runtime list below equals it.
+// excluded; src/state/ was byte-identical to HEAD in that step. D6a (the step after D4c-contacts) adds exactly two methods,
+// `cursorPut` and `cursorTake` (no caller yet, schema unchanged at v5); the runtime list below is the D4c-0c list plus those two.
 import { describe, expect, it } from 'vitest';
 import { BridgeState, SCHEMA_VERSION } from '../../../src/state/bridge-state';
 
-/** BridgeState's own prototype methods at D4c-0c (e5e1791), sorted. */
+/** BridgeState's own prototype methods at D4c-0c (e5e1791) plus D6a's two (cursorPut, cursorTake: no caller yet), sorted. */
 const METHODS_AT_D4C_0C: readonly string[] = [
   'acquireLease', 'advanceGrantsNotBefore', 'alarm', 'armConnect', 'cacheDelete', 'cacheGet', 'cachePut', 'cardIndex2Apply', 'cardIndex2Get', 'cardIndexApply',
   'cardIndexGet', 'checkCircuit', 'checkCircuitFor', 'claimOnce', 'claimUse', 'clearFailures', 'consumeQuota', 'consumeQuotas', 'countQuota',
-  'createSession', 'deleteCredential', 'deleteSession', 'disarmConnect', 'enrollCredential', 'getBackup', 'getChallengeKey', 'getControl',
+  'createSession', 'cursorPut', 'cursorTake', 'deleteCredential', 'deleteSession', 'disarmConnect', 'enrollCredential', 'getBackup', 'getChallengeKey', 'getControl',
   'getEnrollment', 'getMailRemoveDefault', 'getSession', 'healthFor', 'idemBegin', 'idemFinish', 'linkDelete', 'linkGet', 'linkList', 'linkPut',
   'linkRotate', 'linkedDelete', 'linkedGet', 'linkedList', 'linkedPut', 'linkedRotate', 'listAudit', 'listBackups', 'listCredentials',
   'lockoutStatus', 'noteAppleAuth', 'noteAuthFor', 'putBackup', 'putChallenge', 'recordAudit', 'recordFailure', 'releaseLease', 'releaseOnce',
@@ -29,8 +29,8 @@ const METHODS_AT_D4C_0C: readonly string[] = [
 const ownMethods = (proto: object): string[] =>
   Object.getOwnPropertyNames(proto).filter((k) => k !== 'constructor' && typeof Object.getOwnPropertyDescriptor(proto, k)?.value === 'function').sort();
 
-describe('D4c-mail-1 adds no Durable Object method (the schema itself is pinned in migration-compat.test.ts)', () => {
-  it('BridgeState has exactly the methods it had at D4c-0c', () => {
+describe('D6a adds only cursorPut and cursorTake to the Durable Object and no schema change (the schema itself is pinned in migration-compat.test.ts)', () => {
+  it('BridgeState has exactly the methods it had at D4c-0c plus cursorPut and cursorTake', () => {
     expect([...METHODS_AT_D4C_0C]).toEqual([...METHODS_AT_D4C_0C].sort());
     expect(ownMethods(BridgeState.prototype)).toEqual(METHODS_AT_D4C_0C);
   });

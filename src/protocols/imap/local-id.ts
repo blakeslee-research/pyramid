@@ -1,7 +1,7 @@
 // IMAP local ids and search positions (GATEWAY-CONTRACTS C§1 "LocalId rules", C§6; D4c-mail plan §2.3 "Container
 // identity", §2.5, §2.11 A-M8). Pure functions over strings and numbers: no I/O, no state, no exported table or
-// regular expression. A CONNECTOR-SAFE protocol module: it value-imports only src/core/crypto (base64url) and
-// ./folders (the INBOX rule), so the IMAP connectors may import it by value, and core and category code use the same
+// regular expression. A CONNECTOR-SAFE protocol module: it value-imports only src/core/crypto (base64url),
+// src/core/intrinsics (the captured built-ins the decoders use, D6a) and ./folders (the INBOX rule), so the IMAP connectors may import it by value, and core and category code use the same
 // functions, so both sides agree on every byte. It answers plain strings: protocol code may not import the gateway
 // contract, not even its types (a source rule), so a connector brands a result with the kit's asLocal.
 //
@@ -22,6 +22,7 @@
 //
 // Every function answers null for input it does not accept; nothing here throws or echoes a value.
 import { b64urlDecode, b64urlEncode } from '../../core/crypto';
+import { isArray, isInteger, objectPrototype, ownDescriptor, ownNames, ownSymbols, protoOf, regExpTest, utf8Decode } from '../../core/intrinsics';
 import { isInbox } from './folders';
 
 /** A message's parts as decodeMessageId (src/core/ids.ts) returns them. */
@@ -41,17 +42,15 @@ const MAX_POSITION_FOLDER_CHARS = 1000;
 /** The longest container local id (a LocalId, C§1). */
 const MAX_LOCAL_CHARS = 1000;
 
-/** The same decoder settings as src/core/ids.ts: invalid UTF-8 is refused, and a leading BOM is kept as a character. */
-const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function isUint32Positive(n: unknown): n is number {
-  return typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= UINT32_MAX;
+  return typeof n === 'number' && isInteger(n) && n >= 1 && n <= UINT32_MAX;
 }
 
 /** The UTF-8 text a base64url string encodes, or null (src/core/ids.ts decodeUtf8B64). */
 function decodeUtf8B64(s: string): string | null {
   try {
-    return utf8.decode(b64urlDecode(s));
+    return utf8Decode(b64urlDecode(s), { fatal: true, ignoreBOM: true });
   } catch {
     return null;
   }
@@ -90,7 +89,7 @@ export function packMessageLocal(mailbox: string, uidValidity: number, uid: numb
 /** The parts of a message local id, or null: exactly what decodeMessageId returns for `m1.` + `local`, and null
  *  exactly where it refuses (a fresh object each time). */
 export function unpackMessageLocal(local: string): ImapMessageRef | null {
-  if (typeof local !== 'string' || !MESSAGE_LOCAL.test(local)) return null;
+  if (typeof local !== 'string' || !regExpTest(MESSAGE_LOCAL, local)) return null;
   const parts = local.split('.');
   if (parts.length !== 3) return null;
   const uidValidity = Number(parts[1]);
@@ -125,7 +124,7 @@ export function packMailboxLocal(name: string): string | null {
  *  packMailboxLocal produces for some name (malformed base64url, invalid UTF-8, an empty name, or an INBOX spelled other
  *  than `INBOX`). packMailboxLocal(unpackMailboxLocal(x)) === x for every x this accepts. */
 export function unpackMailboxLocal(local: string): string | null {
-  if (typeof local !== 'string' || !MAILBOX_LOCAL.test(local)) return null;
+  if (typeof local !== 'string' || !regExpTest(MAILBOX_LOCAL, local)) return null;
   const name = decodeUtf8B64(local);
   if (name === null || name.length === 0 || canonicalMailbox(name) !== name || !wellFormed(name)) return null;
   return b64urlEncode(name) === local ? name : null;
@@ -156,14 +155,14 @@ export function packImapPosition(f: string, uv: number, u: number): ImapPosition
  *  null) whose own properties are exactly the data properties `f`, `uv` and `u` with valid values. Reads descriptors only,
  *  so no getter runs. */
 export function unpackImapPosition(v: unknown): ImapPosition | null {
-  if (typeof v !== 'object' || v === null || Array.isArray(v)) return null;
-  const proto: unknown = Object.getPrototypeOf(v);
-  if (proto !== Object.prototype && proto !== null) return null;
-  if (Object.getOwnPropertySymbols(v).length !== 0) return null;
-  const names = Object.getOwnPropertyNames(v);
+  if (typeof v !== 'object' || v === null || isArray(v)) return null;
+  const proto: unknown = protoOf(v);
+  if (proto !== objectPrototype && proto !== null) return null;
+  if (ownSymbols(v).length !== 0) return null;
+  const names = ownNames(v);
   if (names.length !== 3) return null;
   const read = (k: 'f' | 'uv' | 'u'): unknown => {
-    const d = Object.getOwnPropertyDescriptor(v, k);
+    const d = ownDescriptor(v, k);
     return d !== undefined && 'value' in d && d.enumerable === true ? d.value : undefined;
   };
   const f = read('f');

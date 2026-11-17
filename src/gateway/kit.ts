@@ -70,15 +70,65 @@ export type CapabilityOf<M> = CapabilityOfModule<M>;
  * `impl` is read once, through its own data properties only (a getter or an inherited method is refused, and no code
  * of `impl` runs here); the two functions are called later with the definition as `this`, so they must not use `this`.
  * A declaration that is not frozen (not built by defineConnectorDecl) or a missing function → internal, at module load:
- * the Worker then fails to load and the deploy is refused, never a half-defined connector.
+ * the Worker then fails to load and the deploy is refused, never a half-defined connector. D6a: the declaration's
+ * per-method error fields (`errorFields`) are carried with it (by identity) and checked here (checkErrorFields): a
+ * malformed one → internal at module load as well.
  */
 export function defineConnector<const D extends ConnectorManifestDecl, Conn>(
   decl: D, impl: ConnectorImpl<Conn, CapabilitiesOfDecl<D>, SettingsOfDecl<D>>,
 ): ConnectorManifest<D['category'], Conn, CapabilitiesOfDecl<D>, SettingsOfDecl<D>, D> {
   if (typeof decl !== 'object' || decl === null || !isFrozen(decl)) throw new BridgeError('internal');
+  checkErrorFields(decl);
   const capabilities = ownFunction(impl, 'capabilities') as ConnectorImpl<Conn, CapabilitiesOfDecl<D>, SettingsOfDecl<D>>['capabilities'];
   const create = ownFunction(impl, 'create') as ConnectorImpl<Conn, CapabilitiesOfDecl<D>, SettingsOfDecl<D>>['create'];
   return freeze({ decl, capabilities, create });
+}
+
+/** D6a: a method key of `errorFields` (a connector method's name, 'create' or 'capabilities') and a field name. */
+const ERROR_FIELD_METHOD = /^[a-z][A-Za-z0-9]{0,39}$/;
+const ERROR_FIELD_NAME = /^[a-z][A-Za-z0-9]{0,39}$/;
+const MAX_ERROR_FIELD_METHODS = 64;
+const MAX_ERROR_FIELDS = 64;
+
+/**
+ * D6a: the declaration's per-method error fields (contract ConnectorErrorFields), checked when the connector is defined:
+ * absent, or a frozen object (Object.prototype or a null prototype, no symbol key) of at most 64 method keys, each
+ * /^[a-z][A-Za-z0-9]{0,39}$/ and an own DATA property holding a frozen genuine array (prototype Array.prototype, own
+ * properties exactly `length` and its indices) of at most 64 distinct field names, each /^[a-z][A-Za-z0-9]{0,39}$/.
+ * Anything else → internal, at module load. Which names a category accepts is the type's (ErrorFieldFor) and the
+ * category's error vocabulary's business: the checked connector parses `field` with that vocabulary first.
+ */
+function checkErrorFields(decl: object): void {
+  const bad = (): never => { throw new BridgeError('internal'); };
+  const d = ownDescriptor(decl, 'errorFields');
+  if (d === undefined) return;
+  if (!hasOwn(d, 'value')) bad();
+  const spec: unknown = d.value;
+  if (spec === undefined) return;
+  if (typeof spec !== 'object' || spec === null || isArray(spec) || !isFrozen(spec) || ownSymbols(spec).length !== 0) bad();
+  const proto = protoOf(spec as object);
+  if (proto !== objectPrototype && proto !== null) bad();
+  const methods = ownNames(spec as object);
+  if (methods.length > MAX_ERROR_FIELD_METHODS) bad();
+  for (let i = 0; i < methods.length; i++) {
+    const m = methods[i] as string;
+    if (!regExpTest(ERROR_FIELD_METHOD, m)) bad();
+    const md = ownDescriptor(spec as object, m);
+    if (md === undefined || !hasOwn(md, 'value')) bad();
+    const list: unknown = (md as PropertyDescriptor).value;
+    if (!isArray(list) || protoOf(list) !== ARRAY_PROTOTYPE || !isFrozen(list) || ownSymbols(list).length !== 0) bad();
+    const len = ownDescriptor(list as object, 'length')?.value;
+    if (typeof len !== 'number' || len > MAX_ERROR_FIELDS || ownNames(list as object).length !== len + 1) bad();
+    const seen: string[] = [];
+    for (let j = 0; j < (len as number); j++) {
+      const fd = ownDescriptor(list as object, j);
+      if (fd === undefined || !hasOwn(fd, 'value')) bad();
+      const f: unknown = (fd as PropertyDescriptor).value;
+      if (typeof f !== 'string' || !regExpTest(ERROR_FIELD_NAME, f)) bad();
+      for (let k = 0; k < seen.length; k++) if (seen[k] === f) bad();
+      seen[seen.length] = f as string;
+    }
+  }
 }
 
 function ownFunction(o: unknown, key: string): unknown {

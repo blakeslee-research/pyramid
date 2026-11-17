@@ -53,6 +53,10 @@ const MAX_HEALTH_ACCOUNTS = 32;
 const MAX_CIRCUIT_ROWS = 256;   // one kept for icloud's health row
 const MAX_LINK_ROWS = 64;
 const MAX_INDEX_ACCOUNTS = 64;   // distinct accounts (other than icloud) holding card_index2 rows; rows per account are unbounded
+// Schema v4 `cursors` (mirror of BridgeState): fixed lifetime, state limit and row bound.
+const CURSOR_TTL_MS = 3600_000;
+const MAX_CURSOR_STATE = 65_536;
+const MAX_CURSOR_ROWS = 5_000;
 
 const LOCKOUT = {
   passkey: { max: 5, windowMs: 15 * 60_000, lockMs: 15 * 60_000 },
@@ -235,6 +239,8 @@ export class FakeState implements BridgeStateApi {
   readonly links = new Map<string, LinkRecord>();
   /** Schema v4 `card_index2`: per account (never icloud, whose index is `cardIndex` above), one collection at a time. */
   readonly cardIndex2 = new Map<string, { collection: string; entries: Map<string, CardIndexEntry> }>();
+  /** Schema v4 `cursors` rows by handle, oldest first (insertion order; the real object evicts by expiry, then insertion order). */
+  readonly cursors = new Map<string, { grant: string; tool: string; qhash: string; state: string; expiresAt: number }>();
   private nextBackupId = 1;
   private challengeSeq = 0;
 
@@ -1084,5 +1090,35 @@ export class FakeState implements BridgeStateApi {
     }
     for (const h of dels) entries.delete(h);
     for (const u of ups) entries.set(u.href, u);
+  }
+
+  // ----- schema v4 `cursors` (mirror BridgeState exactly) -----
+
+  async cursorPut(grant: string, tool: string, qhash: string, state: string): Promise<string> {
+    this.enter('cursorPut', [grant, tool, qhash, state]);
+    const g = S512(grant, 'grant');
+    const tl = S512(tool, 'tool');
+    const q = S512(qhash, 'qhash');
+    const s = str(state, 'state', MAX_CURSOR_STATE);
+    const b = new Uint8Array(16);
+    crypto.getRandomValues(b);
+    const handle = b64urlEncode(b);
+    this.cursors.set(handle, { grant: g, tool: tl, qhash: q, state: s, expiresAt: expiry(this.now(), CURSOR_TTL_MS, 'expiry') });
+    // Storage bound: the oldest rows beyond MAX_CURSOR_ROWS go, never the row just written. Expired rows are only removed by
+    // eviction here (the real object also sweeps them in its alarm; cursorTake ignores them either way).
+    const excess = [...this.cursors.entries()].filter(([h]) => h !== handle)
+      .sort((x, y) => x[1].expiresAt - y[1].expiresAt).slice(0, Math.max(0, this.cursors.size - MAX_CURSOR_ROWS));
+    for (const [h] of excess) this.cursors.delete(h);
+    return handle;
+  }
+
+  async cursorTake(handle: string, grant: string, tool: string, qhash: string): Promise<string | null> {
+    this.enter('cursorTake', [handle, grant, tool, qhash]);
+    const h = S512(handle, 'handle');
+    const g = S512(grant, 'grant');
+    const tl = S512(tool, 'tool');
+    const q = S512(qhash, 'qhash');
+    const r = this.cursors.get(h);
+    return r !== undefined && r.grant === g && r.tool === tl && r.qhash === q && r.expiresAt > this.now() ? r.state : null;
   }
 }

@@ -75,7 +75,7 @@ import type {
   MailUpdateRequest, MailUpdateResult, Page, SendResult,
 } from '../core/services';
 import { stateCall, type MailRemoveTarget } from '../core/state';
-import { mailDraft, mailSend, type MailComposeArgs, type MailOpsTrace } from '../categories/mail/ops/compose';
+import { mailDraft, mailSend, type MailComposeArgs } from '../categories/mail/ops/compose';
 import { listMailFolders } from '../categories/mail/ops/folders';
 import { getMailAttachment, getMailMessage, type MailMessageRef } from '../categories/mail/ops/read';
 import { runMailRemove } from '../categories/mail/ops/remove';
@@ -271,8 +271,6 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
   const { cfg, state } = deps;
   const log = sctx.log;
   const cid = sctx.correlationId;
-  /** Today's logger and correlation id, for the send path's log lines the call context's ToolLog cannot carry. */
-  const trace: MailOpsTrace = Object.freeze({ log, cid });
 
   /** Every failure leaves as a BridgeError; anything else becomes `internal` (only the constructor name is logged). */
   async function guarded<T>(op: string, fn: () => Promise<T>): Promise<T> {
@@ -376,7 +374,7 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
       requireFamily('mail.write');
       const req = composeArg(r);
       const policy = writePolicy();
-      return runMailCall(deps, sctx, { tool: 'mail_draft', kind: 'write', policy }, (ctx, conn) => mailDraft(ctx, conn, req, trace));
+      return runMailCall(deps, sctx, { tool: 'mail_draft', kind: 'write', policy }, (ctx, conn) => mailDraft(ctx, conn, req));
     }),
 
     send: (r: ComposeRequest) => guarded('mail_send', async (): Promise<SendResult> => {
@@ -385,7 +383,7 @@ export function createMailService(deps: AppDeps, sctx: ServiceContext): MailServ
       // ≥ 1 recipient after defaults (§7 tool 8): without a reply there are no defaults to wait for.
       if (req.to.length + (req.cc?.length ?? 0) + (req.bcc?.length ?? 0) === 0 && req.reply === undefined) throw invalid('to');
       const policy = writePolicy();
-      return runMailCall(deps, sctx, { tool: 'mail_send', kind: 'write', policy }, (ctx, conn) => mailSend(ctx, conn, req, trace));
+      return runMailCall(deps, sctx, { tool: 'mail_send', kind: 'write', policy }, (ctx, conn) => mailSend(ctx, conn, req));
     }),
   };
 }

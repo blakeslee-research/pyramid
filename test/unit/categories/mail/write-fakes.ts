@@ -289,6 +289,9 @@ export function fakeContext(rec: CallRecorder, o: FakeContextOptions = {}): Fake
         rec.record('ctx', 'log', [code, fields]);
         logs.push({ code, fields });
       },
+      line() {
+        // no write operation writes a line yet
+      },
     },
     idempotencyKey: null,
     clientId: () => notUsed('clientId'),

@@ -47,7 +47,13 @@ import { LIMITS } from '../core/limits';
 import type { LogFields } from '../core/log';
 import type { EffectivePolicy } from '../core/policy';
 import { cacheDeleteFor, cacheGetFor, cachePutFor, LEGACY_ACCOUNT } from './account-state';
-import { checkedMailConnector, type CheckedMailConnector, type CheckedMailConnectorInput, httpCoreErrors, thrownKind } from './call-context';
+import {
+  checkedMailConnector, type CheckedMailConnector, type CheckedMailConnectorInput, createToolLog, httpCoreErrors, thrownKind,
+} from './call-context';
+
+/** D6a: the category log interface builder (call-context.ts createToolLog), for the two DAV call contexts: re-exported
+ *  here so that the call entries keep reaching the call context only through this shared wiring. */
+export { createToolLog };
 import type { AnyConnectorManifest, Checked, ConnectorHandles, ConnectorManifestDecl, Counter, InternalReason } from './contract';
 import { type AccountCachePort, type BasicTransport, createConnectorHandles, type ConnectorInstance } from './handles';
 import { type CallStateWriter, createCallState } from './inspect';

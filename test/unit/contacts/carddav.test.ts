@@ -31,7 +31,7 @@ function setup(dav: FakeDav = FakeDav.icloud({ user: 'owner@example.com', passwo
   const write = <T>(fn: ContactsOperation<T>): Promise<T> =>
     runContactsCall(t.deps, t.sctx, { tool: 'contacts_upsert', kind: 'write', policy: requireBindingPolicy(t.deps, 'contacts'), dav: client }, fn);
   const sync = (): ReturnType<typeof syncIndex> => runContactsCall(t.deps, t.sctx, { tool: 'contacts_search', kind: 'read', dav: client },
-    (ctx, conn) => syncIndex({ conn, ctx, trace: { log: t.log, cid: t.sctx.correlationId } }));
+    (ctx, conn) => syncIndex({ conn, ctx }));
   return { dav, t, read, write, sync };
 }
 

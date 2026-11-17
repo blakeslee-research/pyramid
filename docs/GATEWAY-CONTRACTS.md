@@ -345,7 +345,7 @@ submission); `outbound` and a send-mode `compose` are likewise refused outside t
 `clientId`, `snapshotOf` and `backup` are inert for mail (no v2 id or client id is emitted, and mail has no snapshot
 route and backs nothing up). `Checked<Conn>` is built as the checked connector of C§20.5. The compose operations also
 take the service's logger and correlation id (`MailOpsTrace`), because `ToolLog` cannot express three of today's
-send-path lines (C§20.8).
+send-path lines (C§20.8). *(2026-11-17: D6a built the log interface, `ToolLog.line`; `MailOpsTrace` is deleted, C§25.3.)*
 
 **What D4c-calendar ships of this section** (2026-11-16; C§23.4, C§23.5). The calendar module
 (`src/categories/calendar/module.ts`: ops read and write, id kinds `k` and `e`, the quota actions `calendar-writes` and
@@ -355,7 +355,7 @@ the old service's quota semantics. `RecordedSnapshot` (above) gains the required
 (amendment A-C4). The handle records the snapshot, and the call context's `backup` sets the mark only after its backup
 write resolved; a backup with no snapshot is `internal{snapshot_missing}`, not `internal{backup_failed}` as the listing
 above says. The operations take the service's logger and correlation id (`CalendarOpsTrace`), as mail's compose
-operations do.
+operations do. *(2026-11-17: D6a deleted both traces; the operations log through `ToolLog.line`, C§25.3.)*
 
 ### C§2.3 Tool specs
 
@@ -1752,7 +1752,8 @@ export type ConsumeQuotasResult =
 // is a PROPERTY of that entry object, not an extra positional argument.
 /** Shipping later (the tables exist from v4 and stay unused until then; D§13.1): `cursorPut` and `cursorTake` ship with
  *  D4c-contacts, one deploy before D6 calls them [2026-11-17: deferred to D6, C§24.6; nothing in storage changes in
- *  D4c-contacts]; `grantViewGet` and `grantViewPut` ship with D6, one deploy before D7a
+ *  D4c-contacts; then built in D6a with no caller, first callers in D6b, C§25.1]; `grantViewGet` and `grantViewPut` ship with D6
+ *  [2026-11-17: with D6b, not D6a], one deploy before D7a
  *  calls them; an account-purge method ships one deploy before the phase that first lets an account be removed. Their
  *  signatures are not part of this contract yet, because a shipped method's signature cannot change. A cursor is not
  *  consumed when it is taken and stays reusable until it expires (decision 42); how many grant views are kept per
@@ -2683,7 +2684,7 @@ those files and in `routes.test.ts`, `patterns.test.ts` and `manifest-compile.te
 | `ctx.outbound`, `ctx.compose`, `ctx.send`, category modules | the types are built (D4c-mail-1, C§19.1); no implementation | D4c-mail-2 (mail), D4c-calendar, D4c-contacts |
 | `gateway/kit.ts` (subset), `gateway/dto-common.ts` | built; D4c-mail-1 added `defineConnector`, `ConnectorOf`, `KIT_LIMITS`, `linkedStatusError` and `gateway/category-kit.ts` | |
 | Per-protocol logins from the binding (`smtpUsername`) | built, live; the interim `Config` fallback was **removed in D4c-mail-1** | |
-| Cursor methods `cursorPut`, `cursorTake` | not built | D4c-contacts (semantics: decision 42) |
+| Cursor methods `cursorPut`, `cursorTake` | not built *(2026-11-17: built in D6a, no caller; first callers in D6b, C§25.1)* | D4c-contacts (semantics: decision 42) |
 | Conformance kit (C§15), `test/kit/` | the types are built (D4c-mail-1); no runner | D4c-mail-2 (IMAP), D4c-mail-3 (HTTP worlds) |
 | Connector concurrency ceiling (`limits.concurrency` 1 to 4) | the Graph and Gmail declarations say 4, below today's linked-mail concurrency (Gmail 5, Graph listings wider); kept at 4 by default (D§13.7) | checked against the recorded linked scenarios: D4c-mail-3 |
 | Live-shape findings R1 to R5 (D§6.11) | observed only; each can be logged if it occurs | decided before enforcing: R1 and R3 in D4c-mail-3 (defaults in D§13.7), R2, R4 and R5 in D4c-calendar and D4c-contacts |
@@ -2726,7 +2727,7 @@ C§24.4); `INSPECTORS` is not empty (`ics-participants`, `vcard-contact`); snaps
 comparison are built and live for both DAV protocols; findings R2, R4 and R5 are decided for both (C§23.7, C§24.4); the
 category modules and `CONNECTORS` entries exist for calendar and contacts. **The cursor methods `cursorPut` and `cursorTake`
 do not arrive with D4c-contacts: they are deferred to D6, because nothing in storage changes in that step (C§24.6).** C§24.6
-gives the state after D4c-contacts.
+gives the state after D4c-contacts. *(2026-11-17: they arrive in D6a, C§25.1.)*
 
 ## C§19 Amendments from the D4c-mail-1 build
 
@@ -3280,11 +3281,11 @@ local variable or a property included.
 
 **Open contract notes** (owed to the authoring-kit phase or the step named):
 
-- The category log interface (`ToolLog`) cannot express three send-path log lines of today (they need a level, an
+- ~~The category log interface (`ToolLog`) cannot express three send-path log lines of today (they need a level, an
   `upstream` field and a `code` field), so the compose operations take the service's logger and correlation id as an
-  explicit parameter (`MailOpsTrace`). The contract should gain what they need.
-- The per-method restriction of which `field` a connector may name is not enforced: any field of `MAIL_ERROR_FIELDS` is
-  accepted with `not_found` or `stale_id`.
+  explicit parameter (`MailOpsTrace`). The contract should gain what they need.~~ *Closed in D6a: `ToolLog.line`, C§25.3.*
+- ~~The per-method restriction of which `field` a connector may name is not enforced: any field of `MAIL_ERROR_FIELDS` is
+  accepted with `not_found` or `stale_id`.~~ *Closed in D6a: `errorFields`, C§25.4.*
 - Errors raised by the connector **handles** (as opposed to the session) are not recognized as core-raised and reach the
   client as the bare `internal` error; closing it needs the handles to record what they throw as the session scope does.
   It is unreachable with the real connector. *(2026-11-14: closed for the HTTP path by D4c-mail-3, C§21.6; still open for
@@ -3414,7 +3415,7 @@ This table replaces the rows of C§19.7 that D4c-mail-2 changed.
 | Call-scoped IMAP session | **built**, opened eagerly where `withImapSession` opened it | |
 | Call context, compose registry, outbound record, send, claim and release | **built** for mail (C§20.4, C§20.5) | the multi-scope quota (P6 or P8); `ids`, `clientId`, snapshots and backup for later categories |
 | Mail-model amendments | **built** (C§20.2) | the linked providers' shapes (D4c-mail-3) |
-| Connector output re-validation; closed connector error vocabulary | **built** (C§20.5) | the per-method `field` restriction (C§20.8) |
+| Connector output re-validation; closed connector error vocabulary | **built** (C§20.5) | the per-method `field` restriction (C§20.8) *(built in D6a, C§25.4)* |
 | Conformance kit | **built** for IMAP; 61 mail cases over both IMAP connectors; suites joined by the kit (E11) | `FakeHttp` and HTTP worlds (D4c-mail-3) |
 | v2 id decoder | **built**: decodes `m2` (three accounts) and `f2.icloud`; emits nothing | emitting (P6), after folder ids resolve by local id |
 | `remove` (decisions 43–46) | preserved through the category: one `update` with per-source destinations (E6) | |
@@ -5407,7 +5408,8 @@ Each is also in GATEWAY-SECURITY.md under "Not closed by D4c-calendar" where it 
   (C§23.12).
 - **For the authoring kit (P5):** a category log interface that can express the calendar's levels and reasons (the
   operations take the service's logger and correlation id, as mail's compose operations do); the per-method `field`
-  restriction of connector errors; the DAV preset pattern in the guide.
+  restriction of connector errors; the DAV preset pattern in the guide. *(2026-11-17: the log interface and the `field`
+  restriction are built in D6a, C§25.3 and C§25.4.)*
 - **For the tool surface (P6):** the facade, the four frozen copies and the comparison are deleted together; tool
   descriptions' etag hints; multi-scope quotas; fan-out across calendar accounts.
 - **Refusing `*` before the quota** (owed since D4c-0a) stays open: reachable only when a read answers a literal `*`
@@ -5576,7 +5578,7 @@ group names are best effort; groups are left out of search, `not_found` on get, 
 
 1. **The provenance marker written on a created card does not change**: a create still writes `X-ICLOUD-MCP-BRIDGE:1`;
    `X-PYRAMID-CREATED:1` moves to the tool-surface step (`vcard-map.ts` is untouched).
-2. **`cursorPut` and `cursorTake` are deferred to D6**: nothing in storage changes in this step.
+2. **`cursorPut` and `cursorTake` are deferred to D6**: nothing in storage changes in this step. *(Built in D6a, C§25.1.)*
 3. **The quota is still charged before the etag comparison**, to be revisited with the other quota work.
 4. **The checker enforces for contacts from this step** (the log gate of C§24.4).
 5. **The inspector is deliberately minimal**, with the stated limit of C§24.3.
@@ -5590,7 +5592,7 @@ the live path; `CONNECTORS` holds `icloud-contacts` and `carddav` (category `con
 ### C§24.7 Corrections to the sections above
 
 Dated pointers sit where a statement became untrue: C§5 and C§18.3 (the registry is not empty, CardDAV enforces); C§8 (a create
-writes the old marker, build decision 1); C§11 and C§18.3 (`cursorPut` and `cursorTake` ship with D6); C§23.5, C§23.7 and C§23.13
+writes the old marker, build decision 1); C§11 and C§18.3 (`cursorPut` and `cursorTake` ship with D6, in fact D6a: C§25.1); C§23.5, C§23.7 and C§23.13
 (both DAV call entries set `davLegacy`; contacts are on the new path). The "after step X" tables of C§19.7, C§21.11 and C§23.14
 were true when written. The inspector of C§24.3 refuses no body the old code wrote.
 
@@ -5601,11 +5603,98 @@ Each is also in GATEWAY-DESIGN §18 under "Left by D4c-contacts":
 - Retire `src/protocols/dav/discovery.ts`: move its `DavHome` type into `connector-io.ts` and delete the file (tests and
   types still use it).
 - The provenance marker rename: `X-PYRAMID-CREATED:1` on create, with the tool surface.
-- `cursorPut` and `cursorTake` (D6).
+- `cursorPut` and `cursorTake` (D6). *(Built in D6a, no caller; C§25.1.)*
 - The quota order: charge after the etag comparison, with the other quota work.
 - Re-discovery of a refused cached home (shared with calendar, C§23.13).
 - The test fake's lower-case-only card data, so a test reads an upper-case `.VCF` card through multiget.
 - Identity lines FN, N, NICKNAME and ORG are not covered by the inspector (C§24.3).
+
+## C§25 Amendments from the D6a build
+
+D6a ("storage and kit") is the invisible first of the two tool-surface deploys (GATEWAY-DESIGN §13.7; D6b is the visible
+one). Nothing a caller sees changes: tools, results, errors, ids, cursors and log lines are as in D4c-contacts, the
+schema stays v5, and no setting or emitted id format changes. It is built on top of the not-yet-deployed contacts step.
+
+### C§25.1 The cursor methods
+
+`BridgeStateApi` (`src/core/state.ts`) and `BridgeState` (`src/state/bridge-state.ts`) gain two methods over the `cursors`
+table (schema v4). **Their signatures are permanent from the deploy.**
+
+```ts
+cursorPut(grant: string, tool: string, qhash: string, state: string): Promise<string>;
+cursorTake(handle: string, grant: string, tool: string, qhash: string): Promise<string | null>;
+```
+
+- `cursorPut` stores `state` (1 to 65,536 UTF-16 units) bound to `grant`, `tool` and `qhash` (each 1 to 512 characters) and
+  returns a random 22-character url-safe handle (16 random bytes). The lifetime is fixed in the object at 1 hour; a caller
+  cannot choose it. An argument outside those bounds is an invalid argument and nothing is written.
+- The table holds at most 5,000 rows: a put beyond that evicts the oldest rows (earliest expiry, then insertion order),
+  never the row just written.
+- `cursorTake` returns the state, or `null` when the handle is absent, expired, or bound to another grant, tool or query
+  hash; the cases are not told apart. It does **not** consume the row (decision 42). A malformed argument (empty or over
+  512 characters) is an invalid argument, not `null`.
+- The alarm deletes expired `cursors` rows, at most 1,000 per run (`CURSOR_SWEEP_LIMIT`); `cursorTake` ignores an expired row
+  whether or not it was swept.
+- **No caller exists.** The scan rule in `test/security/source-scan.test.ts` fails if anything in `src/` other than the two
+  declaring files names either method, so the first caller (D6b) is one deploy after the methods are live (§13.4).
+  `grantViewGet` and `grantViewPut` are **not** in D6a; they ship with D6b, still one deploy before their first caller in D7a.
+
+### C§25.2 The id decoders use the captured built-ins
+
+`src/core/ids.ts` and `src/protocols/imap/local-id.ts` call the built-ins captured at load (`src/core/intrinsics.ts`:
+`regExpTest`, `jsonParse`, `utf8Decode`, `isArray`, `isInteger` and the like) instead of the live ones. This was owed before
+second-format ids are emitted. `intrinsics` joined the base set of core modules that connector-safe protocol code may
+import (`test/security/scan-lib.ts`); it has no imports of its own.
+
+### C§25.3 The category log interface
+
+Category operations write their log lines through `ToolLog.line(l: ToolLogLine)` (`src/gateway/contract.ts`), built by
+`createToolLog(log, cid, ended)` in `src/gateway/call-context.ts` and exposed on the mail call context and on the calendar and
+contacts call contexts (`log`). A line has a `level` (`info`, `warn`, `error`), an `event` (`gate` or `upstream`) and optional
+`upstream`, `decision`, `reason`, `count` and `cid: false`; a failure is passed as `codeOf`, and the core derives the line's `code`
+from it (a `BridgeError`'s code, else the old constructor-name or `typeof` form). `upstream` is one of `imap`, `smtp`,
+`caldav`, `carddav`; `decision` and `reason` are closed unions (`ToolLogDecision`, `ToolLogReason`). A member outside its set
+is dropped from the line, never echoed; `line` never throws and writes nothing once the call has ended. `MailOpsTrace`,
+`CalendarOpsTrace` and `ContactsOpsTrace` are deleted; the lines are byte-identical to before.
+
+### C§25.4 Per-method error fields
+
+A connector declaration may carry `errorFields`: per connector method (or `create`, `capabilities`), the list of input fields
+its errors may name (`ConnectorManifestDecl.errorFields`; literal fields outside the category's error vocabulary fail to
+compile). It is given in each connector's `manifest.ts`. `defineConnector` validates the shape at module load (frozen
+object, at most 64 methods, each at most 64 distinct names of `/^[a-z][A-Za-z0-9]{0,39}$/`, own data properties only), and a
+malformed one is `internal`, so the Worker fails to load and the deploy is refused. The checked connector treats an error
+naming a field its method does not list like an unknown error code: the bare `internal` error and one `connector_error`
+line. A method with no entry, and a declaration with no `errorFields`, behave as before; errors the core raised pass through
+unchanged. One conformance case per category checks it: `mail.core.error-fields`, `cal.errors.fields`, `con.errors.fields`
+(kit totals: mail 90, calendar 68, contacts 41).
+
+### C§25.5 Proof, and one repair
+
+The four old-versus-new comparisons pass unchanged at default and full budget (mail 2,059 and 73,278; linked 2,924 and
+93,111; calendar 3,073 and 13,738; contacts 2,222 and 40,092; zero unclassified), which is the evidence that results and log
+lines did not change; the recorded equivalence file is unchanged. The rollback rehearsal D4c-contacts, D6a, D4c-contacts, D6a
+(`test/e2e/rollback-rehearsal.sh`, previous ref `807b30d`) passes on one store with an unexpired `cursors` row, of the kind
+`cursorPut` writes, present throughout. The live bundle still has 157 modules. Two importer pins that the authoring-kit commit
+(`6da04fa`) had left failing (`test/unit/gateway/kit.test.ts`, `test/unit/categories/mail/module.test.ts`) are repaired.
+
+*(2026-11-17, three notes.)*
+
+1. The old-versus-new comparisons do **not** prove the decoder change: the frozen copies import `src/core/ids.ts` and
+   `src/core/intrinsics.ts` from the live tree, so both sides run the new decoders. That change rests on the unit tests in
+   `test/unit/core/ids.test.ts` and `test/unit/categories/mail/local-id.test.ts`.
+2. Limits of the cursor methods, for the next step to respect: the stored state is not checked for well-formed text, so
+   callers store only JSON text; the worst-case table size is bounded but large (5,000 rows of up to 65,536 characters); the
+   5,000-row cap is shared across grants, so very heavy paging by one client can evict another's cursors early; absent,
+   expired and mismatched are one indistinguishable answer.
+3. Still to do in the next step: `canonicalJson` and `queryHash` in `src/core/ids.ts` use live built-ins and become the
+   cursor's query-hash binding there; move them to the captured ones when the first caller is added.
+
+### C§25.6 Corrections to the sections above
+
+Dated pointers sit where a statement became untrue: C§2.2 (the compose, calendar and contacts operations no longer take a
+trace); C§11 and C§18.3 (the cursor methods are built, no caller); C§20.8, C§20.10 and C§23.13 (the log interface and the
+per-method field restriction are built); C§24.6 to C§24.8 (the cursor methods).
 
 ## Appendix: the paper tests, and what is still open
 

@@ -1274,6 +1274,88 @@ describe('the removed-mail preference rule itself (precision)', () => {
 });
 
 // ---------------------------------------------------------------------------------------------
+// The cursor storage methods (deploy D6a): shipped with NO caller, as the removed-mail methods were in D4c-0b. The
+// Durable Object class defines them and the state API interface declares them; nothing else in src/ may name them until
+// the tool-surface deploy (D6b) adds its callers and moves them into an allow-list here.
+
+/** Stores a server-side cursor row and returns its handle (src/state/bridge-state.ts; BridgeStateApi.cursorPut). */
+const CURSOR_PUT_METHOD = 'cursorPut';
+/** Reads a cursor row back by handle (src/state/bridge-state.ts; BridgeStateApi.cursorTake). */
+const CURSOR_TAKE_METHOD = 'cursorTake';
+/** THE one place to allow callers. D6a ships the methods with no caller, so this list is empty. */
+export const CURSOR_METHOD_ALLOWED_FILES: readonly string[] = [];
+
+/** What each exempt file holds, as for the other two rules: ONE occurrence per name, the definition or the declaration. */
+export const CURSOR_METHOD_DEFINITION_COUNTS: DefinitionCounts = {
+  'src/state/bridge-state.ts': { cursorPut: 1, cursorTake: 1 },
+  'src/core/state.ts': { cursorPut: 1, cursorTake: 1 },
+};
+
+/**
+ * Any reference to a cursor storage method outside the two definition files and the allowed files: a call, optional call,
+ * `.call`/`.bind`, bracket or quoted-name use, `stateCall(stub, 'cursorPut', …)`, destructuring, alias or type reference.
+ * Searched text and limits are as for scanLinkMethods.
+ */
+export function scanCursorMethods(file: string, src: string, allowed: readonly string[] = CURSOR_METHOD_ALLOWED_FILES): Violation[] {
+  if (STATE_METHOD_FILES.has(file) || allowed.includes(file)) return [];
+  return namesInEitherDecoding(file, stripSource(src).noComments, [CURSOR_PUT_METHOD, CURSOR_TAKE_METHOD], 'cursor storage method outside its allowed files (no caller until D6b)');
+}
+
+describe('the cursor storage methods have no caller (D6a)', () => {
+  it('holds for every file in src/', () => {
+    expect(runRule(FILES, scanCursorMethods)).toEqual([]);
+    expect([...CURSOR_METHOD_ALLOWED_FILES]).toEqual([]);
+  });
+
+  it('the pins cover exactly the two exempt files and the two names, and each name appears exactly once in each (the definition, the declaration)', () => {
+    expect(Object.keys(CURSOR_METHOD_DEFINITION_COUNTS).sort()).toEqual([...STATE_METHOD_FILES].sort());
+    for (const f of STATE_METHOD_FILES) expect(Object.keys(CURSOR_METHOD_DEFINITION_COUNTS[f]!).sort(), f).toEqual([CURSOR_PUT_METHOD, CURSOR_TAKE_METHOD].sort());
+    expect(definitionCountProblems(FILES, CURSOR_METHOD_DEFINITION_COUNTS)).toEqual([]);
+  });
+
+  it('is not vacuous: both definition files define both methods', () => {
+    for (const f of STATE_METHOD_FILES) {
+      const code = stripSource(FILES.get(f)!).code;
+      for (const n of [CURSOR_PUT_METHOD, CURSOR_TAKE_METHOD]) expect(code, `${f} ${n}`).toMatch(new RegExp(`(?<![\\w$])${n}\\(`));
+    }
+  });
+
+  it('flags every spelling of a use outside the exempt files, in any file, and nothing that only looks alike', () => {
+    const flagged = [
+      'await state.cursorPut(g, t, h, s);', 'const c = await this.state.cursorTake(handle, g, t, h);', 'await state?.cursorPut?.(a);', "await state['cursorTake'](a);",
+      "await stateCall(stub, 'cursorPut', a, b, c, d);", 'const { cursorTake } = state;', 'const put = state.cursorPut.bind(state);', "type P = BridgeStateApi['cursorPut'];",
+      "await state['cursor\\x50ut'](a);", "await state['cursor\\\nTake'](a);",
+    ];
+    for (const file of ['src/mcp/tools/mail.ts', 'src/gateway/accounts.ts', 'src/auth/owner.ts', 'src/app.ts', 'src/state/other.ts']) {
+      for (const src of flagged) expect(scanCursorMethods(file, src).length, `${file}: ${src}`).toBeGreaterThan(0);
+    }
+    for (const src of [
+      '// await state.cursorPut(a)\nconst a = 1;', '/* cursorTake */ const a = 1;', "const m = 'cursor put and cursor take';", 'const a = cursorPutter(x); const b = x.cursorTakeAll; const c = recursorPut;',
+      'const cursorTaken = 1; const cursor = state.cursor;',
+    ]) expect(scanCursorMethods('src/mcp/tools/mail.ts', src), src).toEqual([]);
+    // The exempt files are not flagged by the call rule (the definition counts guard them), and an allowed file is accepted.
+    for (const f of STATE_METHOD_FILES) expect(scanCursorMethods(f, 'async cursorPut(a: string) { return a; }\ncursorTake(h: string): Promise<string | null>;')).toEqual([]);
+    expect(scanCursorMethods('src/gateway/cursors.ts', 'await state.cursorPut(a, b, c, d);', ['src/gateway/cursors.ts'])).toEqual([]);
+    expect(scanCursorMethods('src/gateway/other.ts', 'await state.cursorPut(a, b, c, d);', ['src/gateway/cursors.ts']).length).toBe(1);
+  });
+
+  it('a forwarding helper, alias or quoted name added to an exempt file breaks its occurrence pin; comments and look-alikes do not', () => {
+    const withAppended = (file: string, extra: string): Map<string, string> => new Map([...FILES].map(([f, s]) => [f, f === file ? `${s}\n${extra}\n` : s] as const));
+    const harmless = '// cursorPut cursorTake\n/* cursorPut */\nexport const a = cursorPutter; export const b = recursorTake;';
+    for (const f of STATE_METHOD_FILES) {
+      expect(definitionCountProblems(withAppended(f, harmless), CURSOR_METHOD_DEFINITION_COUNTS), f).toEqual([]);
+      expect(definitionCountProblems(withAppended(f, 'export const fwd = (s: BridgeStateApi) => s.cursorPut;'), CURSOR_METHOD_DEFINITION_COUNTS))
+        .toEqual([`${f}: cursorPut appears 2 times in its code, pinned 1`]);
+      expect(definitionCountProblems(withAppended(f, "export const fwd = (s: BridgeStateApi) => stateCall(s, 'cursor\\x54ake');"), CURSOR_METHOD_DEFINITION_COUNTS))
+        .toEqual([`${f}: cursorTake appears 2 times in its code, pinned 1`]);
+    }
+    const files = new Map(FILES);
+    files.set('src/core/state.ts', FILES.get('src/core/state.ts')!.replace(/(?<![\w$])cursorTake(?![\w$])/g, 'renamed'));
+    expect(definitionCountProblems(files, CURSOR_METHOD_DEFINITION_COUNTS)).toEqual(['src/core/state.ts: cursorTake appears 0 times in its code, pinned 1']);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
 // No server-initiated MCP messages.
 //
 // src/mcp/handler.ts creates the MCP handler with response mode 'auto': a reply is one JSON body unless the code

@@ -92,4 +92,16 @@ export const carddav = defineConnectorDecl({
   },
   limits: { concurrency: 2, requestMs: 20_000, maxResponseBytes: 8_388_608, requestsPerCall: 1000 },
   baseCapabilities: ['contacts.provenance.marker'],
+  // D6a: the input fields an error of each method may name: resolveResourcePath's for a contact (src/protocols/dav/href.ts),
+  // and multiget's own check that the address book it is given is the connector's (index.ts), all `id`. The two listings
+  // take no input.
+  errorFields: {
+    book: [],
+    listCards: [],
+    multiget: ['id'],
+    snapshot: ['id'],
+    createCard: ['id'],
+    putCard: ['id'],
+    deleteCard: ['id'],
+  },
 });

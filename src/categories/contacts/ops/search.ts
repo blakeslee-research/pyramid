@@ -5,14 +5,12 @@
 import type { ContactSummary, Page } from '../../../core/services';
 import type { ContactsOperation } from '../../../gateway/contacts-call';
 import { encodeCursor } from '../../../core/ids';
-import { matchesQuery, parseSummary, prepareQuery, syncIndex, toSummary, type ContactsOpsTrace } from '../index';
+import { matchesQuery, parseSummary, prepareQuery, syncIndex, toSummary } from '../index';
 
 /** What every contacts operation receives from the facade, besides its checked input. */
 export interface ContactsOpsEnv {
   /** deps.now, read at exactly the points the old service read it. */
   readonly now: () => number;
-  /** The service context's logger and correlation id, for the log lines the call context cannot carry. */
-  readonly trace: ContactsOpsTrace;
 }
 
 /** contacts_search's input as the facade checked it (the old search before its first CardDAV call). */
@@ -27,11 +25,11 @@ export interface CheckedSearch {
   readonly qh: string;
 }
 
-export function searchOp(env: ContactsOpsEnv, i: CheckedSearch): ContactsOperation<Page<ContactSummary>> {
+export function searchOp(_env: ContactsOpsEnv, i: CheckedSearch): ContactsOperation<Page<ContactSummary>> {
   return async (ctx, conn) => {
     const { text, limit, offset, qh } = i;
     const collator = new Intl.Collator('en', { sensitivity: 'base' });
-    const synced = await syncIndex({ conn, ctx, trace: env.trace });
+    const synced = await syncIndex({ conn, ctx });
     const query = prepareQuery(text);
     const all: ContactSummary[] = [];
     for (const e of synced.entries) {

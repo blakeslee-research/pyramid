@@ -21,14 +21,13 @@
 //  - state.claimOnce / releaseOnce (:415, :425)     → ctx.claimOnce / ctx.releaseOnce
 //  - s.imap.append(Sent, \Seen) (:420)               → conn.saveSentCopy
 // The three log lines of the send path keep the old service's exact form (level, event, every field, the correlation
-// id): the contract's ToolLog cannot express them (no level, no `upstream`, no `code`), so the facade passes the
-// service context's logger and correlation id as MailOpsTrace.
+// id): they are written through the call context's log (ctx.log.line, contract ToolLog), which carries the level, the
+// `upstream` and the `code` of the failure that was thrown.
 import { normalizeAddress } from '../../../core/address';
 import { BridgeError } from '../../../core/errors';
 import { decideRecipientsFor, isAllowlistedFor, type RecipientGate } from '../../../core/gate';
 import type { MessageId } from '../../../core/ids';
 import { LIMITS } from '../../../core/limits';
-import type { Logger } from '../../../core/log';
 import type { DraftResult, SendResult } from '../../../core/services';
 import type {
   CallContext, CallPolicy, Checked, ComposedMessage, ComposeOriginal, ComposeRequest, LocalId, MailCapability,
@@ -41,13 +40,6 @@ import type { MailConnector } from '../dto';
 export type MailCallContext = CallContext<MailCapability>;
 /** The checked mail connector a mail operation receives. */
 export type CheckedMailConnector = Checked<MailConnector>;
-
-/** The service context's logger and correlation id (ServiceContext.log and .correlationId), for log lines the contract's ToolLog
- *  cannot carry exactly. */
-export interface MailOpsTrace {
-  readonly log: Logger;
-  readonly cid: string;
-}
 
 /** A message reference exactly as the facade's validator (src/mail/service.ts messageIdArg) returns it. */
 export interface MailMessageRef {
@@ -80,11 +72,6 @@ export function uncertainSendHint(messageIdHeader: string): string {
 
 /** The mail tools' legacy message-id prefix: a message id is `m1.` followed by its message LocalId (local-id.ts). */
 const MESSAGE_ID_PREFIX = 'm1.';
-
-function errName(e: unknown): string {
-  return e !== null && typeof e === 'object' && typeof (e as { constructor?: unknown }).constructor === 'function'
-    ? (e as { constructor: { name: string } }).constructor.name : typeof e;
-}
 
 /** The message LocalId of a validated reference: its id without `m1.` (the connector decodes exactly the mailbox,
  *  UIDVALIDITY and UID the old service's examineRef used). */
@@ -142,13 +129,12 @@ async function storeDraft(ctx: MailCallContext, conn: CheckedMailConnector, draf
  * Best effort: never throws, never causes a re-send; false when the copy could not be confirmed. A definite failure of
  * the append frees the claim; an unknown outcome keeps it (the copy may exist). Old service.ts:412-433.
  */
-async function saveSentCopy(ctx: MailCallContext, conn: CheckedMailConnector, sent: ComposedMessage, trace: MailOpsTrace): Promise<boolean> {
-  const { log, cid } = trace;
+async function saveSentCopy(ctx: MailCallContext, conn: CheckedMailConnector, sent: ComposedMessage): Promise<boolean> {
   try {
     if (conn.saveSentCopy === undefined) throw new BridgeError('unsupported', { reason: 'capability_missing' });
     const folder = await conn.resolveContainer({ role: 'sent' });
     if (!(await ctx.claimOnce('sent-append', sent.messageIdHeader))) {
-      log.warn('upstream', { cid, upstream: 'imap', reason: 'sent_copy_claimed' });
+      ctx.log.line({ level: 'warn', event: 'upstream', upstream: 'imap', reason: 'sent_copy_claimed' });
       return false;
     }
     try {
@@ -162,7 +148,7 @@ async function saveSentCopy(ctx: MailCallContext, conn: CheckedMailConnector, se
       throw e;
     }
   } catch (e) {
-    log.warn('upstream', { cid, upstream: 'imap', reason: 'sent_copy_failed', code: e instanceof BridgeError ? e.code : errName(e) });
+    ctx.log.line({ level: 'warn', event: 'upstream', upstream: 'imap', reason: 'sent_copy_failed', codeOf: e });
     return false;
   }
 }
@@ -191,10 +177,8 @@ function checkedRecipients(policy: CallPolicy, gateRecipients: readonly string[]
 /**
  * mail_draft (old service.ts:884-895, inside the session): fail early without a Drafts folder; the original of a reply or
  * forward; the draft composed in this call; Drafts again (served from the session's memo), the drafts quota, the append.
- * `trace` is unused here; it is taken so every mail operation has one signature.
  */
-export async function mailDraft(ctx: MailCallContext, conn: CheckedMailConnector, req: MailComposeArgs, trace: MailOpsTrace): Promise<DraftResult> {
-  void trace;
+export async function mailDraft(ctx: MailCallContext, conn: CheckedMailConnector, req: MailComposeArgs): Promise<DraftResult> {
   await conn.resolveContainer({ role: 'drafts' });   // fail before any work when there is no Drafts folder
   const orig = await loadOriginal(conn, req);
   const draft = ctx.compose('draft', composeRequest(req, orig));
@@ -210,8 +194,7 @@ export async function mailDraft(ctx: MailCallContext, conn: CheckedMailConnector
  * submitted; a confirmed send gets a best-effort Sent copy. Otherwise the message is saved as a draft (the Bcc header kept,
  * the same Message-ID and Date as the send form, because the call context composes both with one uuid and clock).
  */
-export async function mailSend(ctx: MailCallContext, conn: CheckedMailConnector, req: MailComposeArgs, trace: MailOpsTrace): Promise<SendResult> {
-  const { log, cid } = trace;
+export async function mailSend(ctx: MailCallContext, conn: CheckedMailConnector, req: MailComposeArgs): Promise<SendResult> {
   const policy = ctx.policy;
   await conn.listContainers({ counts: false });
   const orig = await loadOriginal(conn, req);
@@ -233,8 +216,8 @@ export async function mailSend(ctx: MailCallContext, conn: CheckedMailConnector,
       }
       throw e;
     }
-    log.info('upstream', { cid, upstream: 'smtp', reason: 'sent', count: recipients.length });
-    const sentCopySaved = await saveSentCopy(ctx, conn, sendForm, trace);
+    ctx.log.line({ level: 'info', event: 'upstream', upstream: 'smtp', reason: 'sent', count: recipients.length });
+    const sentCopySaved = await saveSentCopy(ctx, conn, sendForm);
     return { disposition: 'sent', gate: { decision: 'send', recipients }, messageIdHeader: sendForm.messageIdHeader, draftId: null, sentCopySaved };
   }
   // Saved as a draft instead of sent (the Bcc header is kept so the owner sees every intended recipient).

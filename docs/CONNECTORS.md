@@ -74,7 +74,7 @@ Its kit run is `test/unit/connectors/_template.test.ts`, which also holds the pr
    cases pass and delete the matching `SKIPPED` entries. The template's `TemplateApi` answers every request with an empty
    folder list; once your connector returns data, its API must serve data too, and the template's API is not enough
    (section 10.6 says what to replace it with). `test/unit/connectors/toy-connector.test.ts`, over the toy connector in
-   `test/fixtures/toy-connector/`, is a worked example of a REST connector with real scripted data that runs 15 of the 28
+   `test/fixtures/toy-connector/`, is a worked example of a REST connector with real scripted data that runs 16 of the 29
    stock mail cases.
 6. **Run the kit for this one connector:**
 
@@ -482,8 +482,8 @@ The world is chosen from your declaration (`worldOf`):
 
 | World | Chosen when | Serves | Cases |
 |---|---|---|---|
-| `imap` | `egress.imap` declared | `ScriptedImapServer` (`test/kit/scripted-imap-server.ts`) over the category fixtures | the kit's 2 + `mail.core.*` (11) + the 61 IMAP-tagged mail cases |
-| `http` | an HTTP endpoint with `auth: 'bearer'` | `ScriptedHttpServer` (`test/kit/fake-http.ts`) behind a bearer transport | the kit's 2 + `mail.core.*` (11) + `mail.http.*` (17) |
+| `imap` | `egress.imap` declared | `ScriptedImapServer` (`test/kit/scripted-imap-server.ts`) over the category fixtures | the kit's 2 + `mail.core.*` (12) + the 61 IMAP-tagged mail cases |
+| `http` | an HTTP endpoint with `auth: 'bearer'` | `ScriptedHttpServer` (`test/kit/fake-http.ts`) behind a bearer transport | the kit's 2 + `mail.core.*` (12) + `mail.http.*` (17) |
 | `dav` | calendar or contacts, HTTP `basic` endpoint | `ScriptedDavWorld` (`test/kit/scripted-dav-world.ts`) | the kit's 2 + the calendar (`cal.*`) or contacts suite |
 
 A case tagged for another world is not registered at all (no test, no verdict). The suites assert, in every category:
@@ -592,8 +592,8 @@ cannot pass them, and `notApplicable` cannot skip them (section 10.3). The templ
    case cannot be dropped silently, and that every verdict passes. A reviewer reads `SKIPPED` first (checklist item 12).
 
 The kit's generic checks (handles ended, results plain data, no canary in logs or errors) still run around every case. Remove a `SKIPPED`
-entry as soon as the connector makes the case pass. With real data and an API as in part 1, all 11 `mail.core.*` cases run, and of
-the 17 `mail.http.*` cases `original-refused`, `no-token`, `header-canary` and `slow-deadline` do: 15 of 28 (the toy connector's
+entry as soon as the connector makes the case pass. With real data and an API as in part 1, all 12 `mail.core.*` cases run, and of
+the 17 `mail.http.*` cases `original-refused`, `no-token`, `header-canary` and `slow-deadline` do: 16 of 29 (the toy connector's
 count). The other 13 stay skipped whatever you do, because they pin the scripted Gmail or Graph API itself (its paths, its route
 names such as `labels`, its rebuilt form) or the linked mapping (`linkedStatusError`'s `gmail_status`, `gmail_malformed`); a
 connector of another API passes them only once the kit has a provider for it (section 15). Your own cases cover what those pin
@@ -734,8 +734,12 @@ State of the tree on 2026-11-17, so nobody builds on something that is not there
   built. IMAP and DAV connectors pass the stock suites in their own worlds.
 - **Calendar and contacts interfaces are DAV-shaped.** REST calendar connectors (`google-calendar`, `graph-calendar`) are P9; the
   config table names them, but no manifest exists.
-- **Per-method error fields.** The vocabularies list the fields a category's errors may name (`MAIL_ERROR_FIELDS`, calendar per code), not per method;
-  a connector may name any listed field in any method. The per-method restriction is not built.
-- **Category log interface.** A connector logs through `h.log` (section 9). The categories' own log lines (`ToolLog`, `MailOpsTrace` and its calendar and
-  contacts counterparts) are core code, not a connector concern.
+- **Per-method error fields (built, D6a).** The vocabularies list the fields a category's errors may name (`MAIL_ERROR_FIELDS`, calendar per code); a
+  declaration narrows that per method with `errorFields` (method name -> field names, see each connector's manifest and the template's comment). An
+  error of a method that names a field outside its list is refused as one outside the vocabulary (the bare `internal` and one `connector_error` line);
+  a method without an entry is held to the category's list only. It applies to what the connector's own code raises (and to `update`'s first fatal
+  error), not to errors the core raised beneath it.
+- **Category log interface (built, D6a).** A connector logs through `h.log` (section 9). The categories' own log lines go through the call context's
+  `ToolLog` (`log.line`, a closed vocabulary of level, event, `upstream`, `decision` and `reason`); the former `MailOpsTrace` and its calendar and contacts
+  counterparts are gone. It is core and category code, not a connector concern.
 - **Arbitrary account binding** (P8): connectors are chosen from fixed tables today (section 13, step 5).

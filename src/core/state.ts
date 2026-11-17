@@ -180,6 +180,14 @@ export interface BridgeStateApi {
   // ----- owner preference (schema v5, deploy D4c-0b; first callers in D4c-0c). Never change these two. -----
   getMailRemoveDefault(): Promise<MailRemoveTarget>;   // 'trash' only when the stored value is exactly 'trash'; otherwise 'archive'
   setMailRemoveDefault(to: MailRemoveTarget): Promise<void>;   // exactly 'archive' or 'trash'; anything else is an invalid argument (nothing written)
+  // ----- paging cursors (schema v4 `cursors`, deploy D6a; first callers in D6b). Never change these two. -----
+  cursorPut(grant: string, tool: string, qhash: string, state: string): Promise<string>;
+     // stores `state` (1..65,536 chars, else an invalid argument) bound to grant, tool and qhash (each 1..512 chars); returns a
+     // random 22-char url-safe handle; the lifetime is fixed in the object at 1 hour; at most 5,000 rows: a put beyond that
+     // evicts the oldest rows (never the new one)
+  cursorTake(handle: string, grant: string, tool: string, qhash: string): Promise<string | null>;
+     // the stored state, or null when the handle is absent, expired, or bound to another grant, tool or qhash (the cases are
+     // not told apart); does not consume the row (it stays until it expires or is evicted)
 }
 
 export const STATE_OBJECT_NAME = 'bridge-state-v1';

@@ -87,7 +87,6 @@ function checkEtag(v: unknown): string {
 export function createCalendarService(deps: AppDeps, sctx: ServiceContext): CalendarService {
   const { cfg, state } = deps;
   const log = sctx.log;
-  const cid = sctx.correlationId;
   const dav = new DavClient({ egress: deps.egress, service: 'caldav',
     circuit: davCircuitPort(state, LEGACY_ACCOUNT, () => secretFingerprint(deps.env, 'APPLE_APP_PASSWORD')), log, sctx });
   const ownerTz = cfg.timeZone;
@@ -106,9 +105,9 @@ export function createCalendarService(deps: AppDeps, sctx: ServiceContext): Cale
   /** The new event's build context: the clock read, then the gate view, in that order (as before). */
   const ctx = (): BuildContext => ({ cfg, nowMs: deps.now(), gate: gateView() });
   /** What every operation receives: the clock, the gate view (never called by a read) and the test seam at the old
-   *  points, and today's logger and correlation id for the log lines the call context cannot carry. */
+   *  points. */
   const env: CalendarOpsEnv = Object.freeze({
-    cfg, now: () => deps.now(), gate: gateView, finalBody, trace: Object.freeze({ log, cid }),
+    cfg, now: () => deps.now(), gate: gateView, finalBody,
   });
 
   function require(family: 'calendar.read' | 'calendar.write'): void {

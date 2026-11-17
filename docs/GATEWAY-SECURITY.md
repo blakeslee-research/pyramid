@@ -99,7 +99,7 @@ in the phase listed in D§18.
 | 62 | linear, invisible-free sanitizing | CORE | — |
 | 63 | audit targets only from validated input | CORE | accepts the v2 id patterns |
 | 64 | Trash counting | CAT(mail) | per scope |
-| 65 | DO storage bounds | CORE | plus bounds on `circuits` (256 rows), `links` (64 rows; 1 to 32 scopes each, stored sorted and de-duplicated) and `card_index2` (at most 64 distinct accounts, `icloud` not counted; rows per account are unbounded, as in today's index) from P3, and on `cursors` (5,000 rows of up to 64 KiB, about 320 MB worst case) and `grant_views` in the phases that ship their methods (D4c-contacts and D6); those two tables exist from v4 but are not swept or bounded before then |
+| 65 | DO storage bounds | CORE | plus bounds on `circuits` (256 rows), `links` (64 rows; 1 to 32 scopes each, stored sorted and de-duplicated) and `card_index2` (at most 64 distinct accounts, `icloud` not counted; rows per account are unbounded, as in today's index) from P3, and on `cursors` (5,000 rows of up to 64 KiB, about 320 MB worst case) and `grant_views` in the phases that ship their methods (D4c-contacts and D6); those two tables exist from v4 but are not swept or bounded before then *(2026-11-17: done for `cursors` in D6a, which ships its methods: 5,000 rows of up to 64 KiB, expired rows swept in the alarm 1,000 per run; `grant_views` is still to come, with D6b)* |
 | 66 | inert seams; no work at module load | CORE | the new hook `__setGatewayConfigForTest` is listed |
 | 67 | work accounts read-only by construction | CORE | R: SEC-84, 95, 101 (structure driven by policy) |
 | 68 | client secrets read only in egress/secrets | CORE | R: `core/secrets.ts` and egress (SEC-99) |
@@ -231,13 +231,13 @@ for the mail service guard's `internal_error` line, whose `reason` is the mail t
   for itself on each call; and the over-reach of refusing the name `registry` for any identifier (accepted). The
   handles refusing use after the call ended, and the checked connector's copies, stand behind these; closing them for
   third-party code is the lock-down question (before third-party connectors).
-- The id decoder's callees in `src/protocols/imap/local-id.ts` and `src/core/ids.ts` use the live built-ins, not the
-  captured ones.
-- The per-method restriction of which `field` a connector may name is not enforced (any field of the closed list is
-  accepted with `not_found` or `stale_id`).
-- The contract's category log interface cannot express three send-path log lines (a level, an `upstream` field, a `code`
+- ~~The id decoder's callees in `src/protocols/imap/local-id.ts` and `src/core/ids.ts` use the live built-ins, not the
+  captured ones.~~ *(2026-11-17: closed in D6a.)*
+- ~~The per-method restriction of which `field` a connector may name is not enforced (any field of the closed list is
+  accepted with `not_found` or `stale_id`).~~ *(2026-11-17: closed in D6a.)*
+- ~~The contract's category log interface cannot express three send-path log lines (a level, an `upstream` field, a `code`
   field), so the compose operations take the service's logger and correlation id (`MailOpsTrace`): an open contract note
-  for the authoring-kit phase.
+  for the authoring-kit phase.~~ *(2026-11-17: closed in D6a.)*
 - In a read call, the single read retry also fires when a connector's output is invalid; the retry meets the same answer.
 - The `icloud-mail` connector may still write the legacy folder cache (`mail:folders`) of the `icloud` account through
   the cache handle (the handle factory's table `LEGACY_CACHE_KEYS` in `src/gateway/handles.ts` allows that key for that
@@ -592,6 +592,18 @@ except the one marked closed):
 - **The legacy spellings' residual risk** (above) holds for CardDAV paths as well; the guards are the same.
 - **The generic `carddav` connector is bound to nothing** (P8).
 - **Closed:** "Contacts are still observed, not enforced" (above).
+
+*Closed by D6a* (built 2026-11-17, not yet deployed; C§25; nothing a caller sees changes):
+
+- **Cursor storage bounds and sweep (SEC-65, SEC-89).** `cursors` holds at most 5,000 rows of at most 64 KiB, with a fixed
+  1 hour lifetime; the alarm deletes expired rows, at most 1,000 per run. `cursorTake` returns `null` for an absent,
+  expired or foreign (other grant, tool or query hash) handle without telling them apart, and does not consume the row. No
+  code calls either method yet (a scan rule fails if one does). `grant_views` is still not bounded or swept (D6b).
+- **The id decoders** (`src/core/ids.ts`, `src/protocols/imap/local-id.ts`) use the captured built-ins (C§25.2).
+- **Per-method error fields** (C§25.4): an error naming a field its method does not list becomes the bare `internal` error
+  with one `connector_error` line; a malformed `errorFields` declaration fails the Worker's load.
+- **The category log interface** (C§25.3): category operations log through `ToolLog.line` with closed sets of upstreams,
+  decisions and reasons; the three `*OpsTrace` types are gone and the log lines are byte-identical.
 
 ---
 
@@ -1107,7 +1119,7 @@ object, and no later write by a connector can change what the operation, the ser
 the comparison with the record and the rebuild from it stay as a second line (C§20.5). Only the core emits ids: a message id is `m1.` followed by the
 connector's local id, built by the presenter. *Tests:* `test/unit/categories/mail/dto.test.ts`,
 `test/unit/gateway/call-context.test.ts`, the connector tests and the conformance kit (every raw result parsed with the
-category's schema after every case). **Remains:** the per-method restriction of which `field` a connector may name; the
+category's schema after every case). **Remains:** ~~the per-method restriction of which `field` a connector may name~~ *(built in D6a, C§25.4)*; the
 HTTP connectors (D4c-mail-3).
 
 *Status after D4c-mail-3 (2026-11-14; the linked connectors, and errors from below them).* **Enforced on every linked
@@ -1329,7 +1341,7 @@ after validation, never copied from connector data; labels are sanitized. *Test:
 field is rejected by its DTO schema.
 
 **SEC-89. Cursors (P6).** Cursors are random DO handles bound to grant id, tool and query hash, with a 1 h TTL, 64 KiB
-state and 5,000 rows. A cursor of another grant or query gives `invalid_input{field:'cursor'}`. *Test:*
+state and 5,000 rows. A cursor of another grant or query gives `invalid_input{field:'cursor'}`. *(2026-11-17: the storage half, `cursorPut` and `cursorTake` with the bounds and the sweep, is built in D6a with no caller; the `invalid_input{cursor}` mapping comes with the first callers in D6b.)* *Test:*
 `unit/state/cursors.test.ts`, `unit/gateway/cursors.test.ts`.
 
 **SEC-90. Per-account isolation (P4b).** Circuit, leases, login quota, caches, contacts index and health are per

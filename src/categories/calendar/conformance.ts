@@ -57,7 +57,7 @@
 import { BridgeError } from '../../core/errors';
 import type { ConformanceCase, ConformanceSuite, ConformanceTarget, ConnectorHandles } from '../../gateway/contract';
 import {
-  CalCreatedDto, CalendarConnectorErrorDto, CalendarEntryDto, CalendarEntryListDto, CalPutDto, DavCollectionPathDto, EventResourceListDto,
+  CALENDAR_ERROR_FIELDS, CalCreatedDto, CalendarConnectorErrorDto, CalendarEntryDto, CalendarEntryListDto, CalPutDto, DavCollectionPathDto, EventResourceListDto,
   type CalendarConnector,
 } from './dto';
 
@@ -308,6 +308,7 @@ export const CALENDAR_CONFORMANCE_CONTRACTS = {
   'cal.list.repeats-dropped': 'A path repeated in the listing is answered once, at its first position.',
   'cal.container.parent': 'containerOf answers the parent collection of a valid event path, after acquiring the home, with no request of its own.',
   'cal.container.invalid-after-home': 'containerOf of an empty or invalid event path (outside the home, not ending in .ics, a dot segment) is invalid_input{eventId}, raised after the home acquisition (its cache read and, on a cold cache, its discovery).',
+  'cal.errors.fields': 'A connector naming a field its method may not name loses it (the core turns that error into the bare internal error), so the declaration\'s errorFields lists, for every method the connector implements, the fields of CALENDAR_ERROR_FIELDS its errors may name; containerOf lists eventId, and containerOf of an empty path arrives as invalid_input{eventId}.',
   'cal.probe.entry': 'probeCalendar sends one fresh Depth-0 PROPFIND (calendar-probe) of the requested collection on the home\'s host, never cached, and answers its entry with local equal to the requested path.',
   'cal.probe.matching': 'The probe reads the response whose href names the requested path; else a lone response (an href spelled differently, %40 against @) is still the requested collection; several responses of which none names it give not_found.',
   'cal.probe.not-found': 'A collection that is not an event calendar (a plain collection, a scheduling inbox, a VTODO-only calendar) is a bare not_found raised by the connector; a missing one is the transport\'s not_found, passed by identity.',
@@ -732,7 +733,34 @@ function containerCases(t: Target): ConformanceCase[] {
       eq(await container(c, E1), HOME_CAL, 'a valid path on the same instance');
       eq(wire(w), DISCOVERY, 'no request beyond the discovery');
     }),
+    def('cal.errors.fields', async () => {
+      const { c } = await open(t, { cache: VALID_HOME });
+      const lists = declaredErrorFields(t.manifest.decl, Object.keys(c), CALENDAR_ERROR_FIELDS);
+      check((lists.get('containerOf') ?? []).includes('eventId'),
+        'containerOf names the field eventId, which its errorFields entry does not list: the core would drop that error to the bare internal error');
+      await rejects(c.containerOf(''), 'invalid_input', { field: 'eventId' }, 'containerOf(\'\')');
+    }),
   ];
+}
+
+/**
+ * D6a: the declaration's per-method error fields (ConnectorManifestDecl.errorFields), checked for the methods the connector
+ * implements (`methods`: the keys of the checked connector): the declaration has them; each implemented method has an
+ * entry, an array of fields of `vocabulary`. Fails with the first problem; answers the entries by method.
+ */
+function declaredErrorFields(decl: unknown, methods: readonly string[], vocabulary: readonly string[]): Map<string, readonly string[]> {
+  const spec: unknown = typeof decl === 'object' && decl !== null ? (decl as { readonly errorFields?: unknown }).errorFields : undefined;
+  if (typeof spec !== 'object' || spec === null || Array.isArray(spec)) return fail('the declaration has no errorFields (the fields each method\'s errors may name)');
+  const out = new Map<string, readonly string[]>();
+  for (const m of methods) {
+    const list: unknown = Object.prototype.hasOwnProperty.call(spec, m) ? (spec as Readonly<Record<string, unknown>>)[m] : undefined;
+    if (!Array.isArray(list)) return fail(`${m} has no errorFields entry (the fields its errors may name; [] for none)`);
+    for (const f of list as readonly unknown[]) {
+      check(typeof f === 'string' && vocabulary.includes(f), `${m}: errorFields names ${show(f)}, which is not a field of the category's vocabulary`);
+    }
+    out.set(m, list as readonly string[]);
+  }
+  return out;
 }
 
 function probeCases(t: Target): ConformanceCase[] {

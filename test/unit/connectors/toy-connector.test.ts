@@ -50,7 +50,7 @@ const SKIPPED: Readonly<Record<string, string>> = {
 const RUNS: readonly string[] = [
   'kit.manifest-matches-suite', 'kit.create-makes-no-request',
   'mail.core.plain-results', 'mail.core.canary', 'mail.core.arguments-read-only', 'mail.core.read-methods-no-writes', 'mail.core.deadline-passed',
-  'mail.core.roles', 'mail.core.unknown-ref', 'mail.core.role-keyword', 'mail.core.paging', 'mail.core.fetch-get', 'mail.core.attachment-too-large',
+  'mail.core.roles', 'mail.core.unknown-ref', 'mail.core.error-fields', 'mail.core.role-keyword', 'mail.core.paging', 'mail.core.fetch-get', 'mail.core.attachment-too-large',
   'mail.http.original-refused', 'mail.http.no-token', 'mail.http.header-canary', 'mail.http.slow-deadline',
 ];
 
@@ -374,8 +374,8 @@ describe('the toy connector and the conformance kit', () => {
     expect(Object.keys(SKIPPED).filter((n) => !all.includes(n))).toEqual([]);
     expect(Object.values(SKIPPED).filter((r) => r.trim().length < 20)).toEqual([]);
     expect(all.filter((n) => !(n in SKIPPED))).toEqual(RUNS);
-    expect(all).toHaveLength(2 + 28);
-    expect(RUNS).toHaveLength(2 + 15);
+    expect(all).toHaveLength(2 + 29);
+    expect(RUNS).toHaveLength(2 + 16);
   });
 
   it('every case registered for it passes', async () => {

@@ -84,10 +84,10 @@ const SAMPLES = 4_000;
 // ---------------------------------------------------------------------------------------------------------------------
 
 describe('local-id: a connector-safe protocol module', () => {
-  it('value-imports only core/crypto and ./folders (nothing else, not even types), and its whole value closure stays inside what a connector may share', () => {
+  it('value-imports only core/crypto, core/intrinsics and ./folders (nothing else, not even types), and its whole value closure stays inside what a connector may share', () => {
     const src = SRC_FILES.get(FILE)!;
     const refs = importsOf(stripSource(src).noComments).map((r) => `${resolveSpec(FILE, r.spec)}|${r.typeOnly ? 'type' : 'value'}`).sort();
-    expect(refs).toEqual(['src/core/crypto|value', 'src/protocols/imap/folders|value']);
+    expect(refs).toEqual(['src/core/crypto|value', 'src/core/intrinsics|value', 'src/protocols/imap/folders|value']);   // D6a: + the captured built-ins
     const closure = [...valueImportClosure(SRC_FILES, FILE).modules.keys()];
     for (const m of closure) expect(BASE_CORE.has(m) || m.startsWith('src/protocols/'), m).toBe(true);
     expect(SAFE_PROTOCOLS.has('src/protocols/imap/local-id')).toBe(true);
@@ -367,5 +367,48 @@ describe('local-id: nothing is thrown, nothing is echoed, no hook of a value run
       }
     }
     expect(calls).toBe(0);
+  });
+});
+
+// D6a: the decoders use the built-ins captured at load (src/core/intrinsics.ts), not the live globals. With the live
+// built-ins they call replaced by stubs that throw, every decoder answers exactly as before (the stubs are installed and
+// removed synchronously; the assertions run after).
+describe('local-id: decoding does not use the live built-ins', () => {
+  it('answers as before while Number.isInteger, RegExp exec/test, TextDecoder, Object.keys/getPrototypeOf/getOwnPropertyNames/getOwnPropertySymbols/getOwnPropertyDescriptor and Array.isArray throw', () => {
+    const message = packMessageLocal('Archive/2024', 7, 9)!;
+    const mailbox = packMailboxLocal('INBOX')!;
+    const position = { f: 'INBOX', uv: 3, u: 5 };
+    const run = (): unknown[] => [
+      unpackMessageLocal(message), unpackMessageLocal('not.valid'), unpackMailboxLocal(mailbox), unpackMailboxLocal('!!'), mailboxLocalOfMessage(message),
+      unpackImapPosition(position), unpackImapPosition([]), unpackImapPosition({ f: 'INBOX', uv: 0, u: 1 }), unpackImapPosition(Object.create(null)),
+    ];
+    const baseline = run();
+    const G = globalThis as unknown as Record<string, unknown>;
+    const targets: readonly (readonly [object, string])[] = [
+      [Number, 'isInteger'], [RegExp.prototype, 'exec'], [RegExp.prototype, 'test'], [TextDecoder.prototype, 'decode'], [G, 'TextDecoder'],
+      [Object, 'keys'], [Object, 'getPrototypeOf'], [Object, 'getOwnPropertyNames'], [Object, 'getOwnPropertySymbols'],
+      [Object, 'getOwnPropertyDescriptor'], [Array, 'isArray'],
+    ];
+    const thrower = (): never => { throw new Error('stubbed built-in used'); };
+    const saved = targets.map(([o, k]) => Object.getOwnPropertyDescriptor(o, k));
+    let stubbed: unknown[] = [];
+    let stubsThrow = 0;
+    let failure: unknown = null;
+    try {
+      targets.forEach(([o, k]) => Object.defineProperty(o, k, { value: thrower, writable: true, configurable: true }));
+      try { Number.isInteger(1); } catch { stubsThrow++; }
+      try { /a/.test('a'); } catch { stubsThrow++; }
+      try { Array.isArray([]); } catch { stubsThrow++; }
+      stubbed = run();
+    } catch (e) {
+      failure = e;
+    } finally {
+      targets.forEach(([o, k], i) => { const d = saved[i]; if (d !== undefined) Object.defineProperty(o, k, d); });
+    }
+    expect(failure).toBeNull();
+    expect(stubsThrow).toBe(3);
+    expect(stubbed).toEqual(baseline);
+    expect(baseline[0]).toEqual({ mailbox: 'Archive/2024', uidValidity: 7, uid: 9 });
+    expect(baseline[4]).toBe(packMailboxLocal('Archive/2024'));
   });
 });

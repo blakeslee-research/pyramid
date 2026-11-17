@@ -114,4 +114,19 @@ export const templateManifest = defineConnectorDecl({
   //    must not appear on a read-only declaration.
   // An empty list is valid: the template does nothing, so it claims nothing.
   baseCapabilities: [],
+  // Per method, the input fields an error of that method may name (`detail.field`). List every field some `throw new
+  // BridgeError(code, { field })` in that method (or a helper it calls) can name, and nothing else: the checked connector
+  // turns an error naming a field outside its method's list into the bare `internal` error and logs one connector_error
+  // line, exactly as it does for a code outside the category's vocabulary. `[]` says the method never names a field; a
+  // method without an entry is held to the category's list only (MAIL_ERROR_FIELDS), so give every method an entry. The
+  // mail vocabulary: folder, moveTo, id, ids, replyToId, forwardId, cursor, remove, trash, index. The template names one:
+  // resolveContainer, for an unknown folder name, as the argument the owner typed it in. A connector with update,
+  // saveDraft or saveSentCopy adds their entries; a REST connector whose folder names reach the provider only through
+  // resolveContainer has no other field to list.
+  errorFields: {
+    listContainers: [],
+    resolveContainer: ['folder', 'moveTo'],
+    search: [],
+    fetchMessage: [],
+  },
 });

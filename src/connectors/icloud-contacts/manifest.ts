@@ -29,4 +29,14 @@ export const icloudContacts = defineConnectorDecl({
   },
   limits: { concurrency: 2, requestMs: 20_000, maxResponseBytes: 8_388_608, requestsPerCall: 1000 },
   baseCapabilities: ['contacts.provenance.marker'],
+  // D6a: the same code as the generic CardDAV connector, so the same lists (see ../carddav/manifest).
+  errorFields: {
+    book: [],
+    listCards: [],
+    multiget: ['id'],
+    snapshot: ['id'],
+    createCard: ['id'],
+    putCard: ['id'],
+    deleteCard: ['id'],
+  },
 });

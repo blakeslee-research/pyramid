@@ -21,7 +21,7 @@
 // Schema v4 (GATEWAY-DESIGN §13.1, deploy D3) adds per-account rows with methods that have no caller yet (their first
 // callers ship in D4b, SEC-105): `circuits` (breaker and health per account; at most 256 rows), `links` (per-account
 // OAuth links, sealed tokens only; at most 64 rows), `card_index2` (per-account contact index), an optional `account`
-// on audit and backup rows, and the `cursors` and `grant_views` tables (created, not yet used). The live `icloud`
+// on audit and backup rows, and the `cursors` and `grant_views` tables (created; D6a adds cursorPut and cursorTake over `cursors`, with no caller yet; `grant_views` is not yet used). The live `icloud`
 // account (the legacy alias, §13.5) keeps today's rows: its breaker in `control`, its index in `card_index`, NULL
 // account columns.
 //
@@ -80,6 +80,15 @@ const MAX_LINK_ROWS = 64;
 /** At most this many DISTINCT accounts (other than icloud, which uses the legacy `card_index`) may hold rows in `card_index2`;
  *  the first apply of a new account beyond it is refused. The number of ROWS per account is unbounded, as in today's index. */
 const MAX_INDEX_ACCOUNTS = 64;
+// Schema v4 `cursors` (GATEWAY-DESIGN §13.1; first callers in the next deploy step): the lifetime is fixed here, not by the caller.
+/** One cursor row lives this long; `expires_at` is the creation time plus this, so expiry order is creation order. */
+const CURSOR_TTL_MS = 3600_000;
+/** `state` of one cursor: at most 64 KiB (UTF-16 code units, as MAX_SUMMARY_JSON). */
+const MAX_CURSOR_STATE = 65_536;
+/** At most this many `cursors` rows: a put beyond it evicts the oldest rows. */
+const MAX_CURSOR_ROWS = 5_000;
+/** The alarm deletes at most this many expired `cursors` rows per run (the rest go on the next run; `cursorTake` ignores expired rows). */
+const CURSOR_SWEEP_LIMIT = 1_000;
 /** The error code a failed authentication records as an account's last error. */
 const AUTH_FAILED_CODE = 'upstream_auth_failed';
 
@@ -630,6 +639,7 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
     this.#sql.exec('DELETE FROM quotas WHERE expires_at <= ?', t);
     this.#sql.exec('DELETE FROM idem WHERE expires_at <= ?', t);
     this.#sql.exec('DELETE FROM cache WHERE expires_at <= ?', t);
+    this.#sql.exec('DELETE FROM cursors WHERE rowid IN (SELECT rowid FROM cursors WHERE expires_at <= ? LIMIT ?)', t, CURSOR_SWEEP_LIMIT);
     this.#sql.exec('UPDATE control SET connect_armed_until = NULL WHERE id = 1 AND connect_armed_until <= ?', t);
     this.#pruneRetention(t);
   }
@@ -1557,6 +1567,43 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
           ON CONFLICT (account, collection, href) DO UPDATE SET etag = excluded.etag, summary_json = excluded.summary_json`,
         a, collection, u.href, u.etag, u.summaryJson);
       }
+    });
+  }
+
+  // ----- schema v4 `cursors`: paging state bound to (grant, tool, query hash); no caller yet (GATEWAY-DESIGN §13.4) -----
+
+  async cursorPut(grant: string, tool: string, qhash: string, state: string): Promise<string> {
+    const g = S512(grant, 'grant');
+    const tl = S512(tool, 'tool');
+    const q = S512(qhash, 'qhash');
+    const s = str(state, 'state', MAX_CURSOR_STATE);
+    const b = new Uint8Array(16);
+    crypto.getRandomValues(b);
+    const handle = b64urlEncode(b);
+    this.#tx(() => {
+      this.#sql.exec('INSERT INTO cursors (handle, grant_id, tool, qhash, state, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
+        handle, g, tl, q, s, expiry(this.#now(), CURSOR_TTL_MS, 'expiry'));
+      // Storage bound: at most MAX_CURSOR_ROWS rows; the oldest (earliest expiry, then insertion order) beyond it are evicted,
+      // never the row just written.
+      const n = this.#first<{ n: number }>('SELECT count(*) AS n FROM cursors')!.n;
+      if (n > MAX_CURSOR_ROWS) {
+        this.#sql.exec('DELETE FROM cursors WHERE rowid IN (SELECT rowid FROM cursors WHERE handle != ? ORDER BY expires_at, rowid LIMIT ?)',
+          handle, n - MAX_CURSOR_ROWS);
+      }
+    });
+    return handle;
+  }
+
+  /** The stored state, or null: absent, expired, or bound to another grant, tool or query hash (not told apart). Does not consume. */
+  async cursorTake(handle: string, grant: string, tool: string, qhash: string): Promise<string | null> {
+    const h = S512(handle, 'handle');
+    const g = S512(grant, 'grant');
+    const tl = S512(tool, 'tool');
+    const q = S512(qhash, 'qhash');
+    return this.#tx(() => {
+      const r = this.#first<{ state: string }>(
+        'SELECT state FROM cursors WHERE handle = ? AND grant_id = ? AND tool = ? AND qhash = ? AND expires_at > ?', h, g, tl, q, this.#now());
+      return r === undefined ? null : r.state;
     });
   }
 }

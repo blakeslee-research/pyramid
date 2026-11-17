@@ -30,7 +30,7 @@
 import { BridgeError } from '../../core/errors';
 import type { ConformanceCase, ConformanceSuite, ConformanceTarget, ConnectorHandles } from '../../gateway/contract';
 import {
-  BookPathDto, CardBatchDto, CardCreatedDto, CardEtagDto, CardListingDto, ContactsConnectorErrorDto, type ContactsConnector,
+  BookPathDto, CardBatchDto, CardCreatedDto, CardEtagDto, CardListingDto, CONTACTS_ERROR_FIELDS, ContactsConnectorErrorDto, type ContactsConnector,
 } from './dto';
 
 // =====================================================================================================================
@@ -231,6 +231,7 @@ export const CONTACTS_CONFORMANCE_CONTRACTS = {
   'con.redirect.partition': 'A write redirected to the same path on another partition host is followed and lands there.',
   'con.redirect.other-path': 'A write redirected to another path is refused (upstream_unavailable{redirect_rejected}, passed by identity), nothing is written there, and the connector does not write the other path itself.',
   'con.errors.below-identity': 'Errors raised below the connector (authentication 401, too large 413, an oversized answer, the deadline) reach the category as the very object raised.',
+  'con.errors.fields': 'A connector naming a field its method may not name loses it (the core turns that error into the bare internal error), so the declaration\'s errorFields lists, for every method the connector implements, the fields of CONTACTS_ERROR_FIELDS its errors may name; snapshot lists id, and snapshot of an empty path arrives as invalid_input{field:"id"}.',
   'con.errors.vocabulary': 'Every error the connector itself raises is in the closed contacts vocabulary and reaches the category with the same code and detail; errors raised below pass untouched.',
   'con.caps': 'An answer at a schema cap is accepted (a 2,048-character card path), and one past a cap is refused by the category\'s schema, not by the connector.',
   'con.canary': 'No upstream data (names, card text and paths, entity tags, response headers, cached values) and no credential reaches a log line, an attempted connector log event, the console, or an error the connector throws.',
@@ -1033,7 +1034,34 @@ function errorCases(t: Target): ConformanceCase[] {
       noCanary(errors.map(text), canaries, 'a thrown error');
       noCanary(w.connectorAnswers().filter((a) => a.threw).map((a) => text(a.value)), canaries, 'an error the connector threw');
     }),
+    def('con.errors.fields', async () => {
+      const { c } = await open(t, { cache: VALID_HOME });
+      const lists = declaredErrorFields(t.manifest.decl, Object.keys(c), CONTACTS_ERROR_FIELDS);
+      check((lists.get('snapshot') ?? []).includes('id'),
+        'snapshot names the field id, which its errorFields entry does not list: the core would drop that error to the bare internal error');
+      await rejects(c.snapshot(''), 'invalid_input', { field: 'id' }, 'snapshot(\'\')');
+    }),
   ];
+}
+
+/**
+ * D6a: the declaration's per-method error fields (ConnectorManifestDecl.errorFields), checked for the methods the connector
+ * implements (`methods`: the keys of the checked connector): the declaration has them; each implemented method has an
+ * entry, an array of fields of `vocabulary`. Fails with the first problem; answers the entries by method.
+ */
+function declaredErrorFields(decl: unknown, methods: readonly string[], vocabulary: readonly string[]): Map<string, readonly string[]> {
+  const spec: unknown = typeof decl === 'object' && decl !== null ? (decl as { readonly errorFields?: unknown }).errorFields : undefined;
+  if (typeof spec !== 'object' || spec === null || Array.isArray(spec)) return fail('the declaration has no errorFields (the fields each method\'s errors may name)');
+  const out = new Map<string, readonly string[]>();
+  for (const m of methods) {
+    const list: unknown = Object.prototype.hasOwnProperty.call(spec, m) ? (spec as Readonly<Record<string, unknown>>)[m] : undefined;
+    if (!Array.isArray(list)) return fail(`${m} has no errorFields entry (the fields its errors may name; [] for none)`);
+    for (const f of list as readonly unknown[]) {
+      check(typeof f === 'string' && vocabulary.includes(f), `${m}: errorFields names ${show(f)}, which is not a field of the category's vocabulary`);
+    }
+    out.set(m, list as readonly string[]);
+  }
+  return out;
 }
 
 function flowCases(t: Target): ConformanceCase[] {

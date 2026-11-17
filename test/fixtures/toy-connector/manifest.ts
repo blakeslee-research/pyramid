@@ -58,4 +58,12 @@ export const toyMailManifest = defineConnectorDecl({
   // resolutions), so 11 fails them with internal{route_refused}. 24 covers the kit's longest case with room.
   limits: { concurrency: 1, requestMs: 20_000, maxResponseBytes: 4_194_304, requestsPerCall: 24 },
   baseCapabilities: ['mail.containers.folders', 'mail.ids.stable', 'mail.search.unread', 'mail.search.flagged', 'mail.search.ordered'],
+  // The fields an error of each method may name: only resolveContainer names one (not_found{folder|moveTo} for an unknown
+  // folder name, index.ts); every other error of the toy connector names none.
+  errorFields: {
+    listContainers: [],
+    resolveContainer: ['folder', 'moveTo'],
+    search: [],
+    fetchMessage: [],
+  },
 });

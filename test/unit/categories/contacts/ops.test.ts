@@ -8,13 +8,13 @@
 import { describe, expect, it } from 'vitest';
 import { BridgeError } from '../../../../src/core/errors';
 import { decodeCursor, encodePathId, queryHash } from '../../../../src/core/ids';
-import type { Logger } from '../../../../src/core/log';
+import type { LogFields, Logger } from '../../../../src/core/log';
 import type { EffectivePolicy } from '../../../../src/core/policy';
 import type { CardIndexEntry } from '../../../../src/core/state';
 import type { Checked, RecordedSnapshot } from '../../../../src/gateway/contract';
 import type { ContactsCallContext } from '../../../../src/gateway/contacts-call';
 import type { ContactsConnector } from '../../../../src/categories/contacts/dto';
-import { entryFor, syncIndex, type ContactsOpsTrace } from '../../../../src/categories/contacts/index';
+import { entryFor, syncIndex } from '../../../../src/categories/contacts/index';
 import { getOp } from '../../../../src/categories/contacts/ops/get';
 import { searchOp, type ContactsOpsEnv } from '../../../../src/categories/contacts/ops/search';
 import { createOp, deleteOp, DUPLICATE_NAME_HINT, updateOp } from '../../../../src/categories/contacts/ops/write';
@@ -60,8 +60,7 @@ function run(w: World = {}) {
   let maxInFlight = 0;
   const raw = (level: string) => (event: string, fields?: Record<string, unknown>): void => { T.push(`L ${level} ${event} ${JSON.stringify(fields ?? {})}`); };
   const log: Logger = { info: raw('info'), warn: raw('warn'), error: raw('error') };
-  const trace: ContactsOpsTrace = { log, cid: CID };
-  const env: ContactsOpsEnv = { now: () => { T.push('now'); return T0; }, trace };
+  const env: ContactsOpsEnv = { now: () => { T.push('now'); return T0; } };
 
   const conn = {
     async book() { T.push('book'); return BOOK; },
@@ -113,6 +112,19 @@ function run(w: World = {}) {
   for (const m of w.missingMethods ?? []) delete conn[m];
 
   const ctx: ContactsCallContext = {
+    // The call's log: a line reaches the recording logger with its fields in the order the old code wrote them.
+    log: {
+      event: () => { throw new Error('ops.test: unexpected ctx.log.event'); },
+      line: (l) => {
+        const f: LogFields = {};
+        if (l.cid !== false) f.cid = CID;
+        if (l.upstream !== undefined) f.upstream = l.upstream;
+        if (l.decision !== undefined) f.decision = l.decision;
+        if (l.reason !== undefined) f.reason = l.reason;
+        if (l.count !== undefined) f.count = l.count;
+        log[l.level](l.event, f);
+      },
+    },
     async quota(key, limit) { T.push(`quota ${key} ${String(limit)}`); w.quota?.(key, limit); },
     snapshotOf: () => (snap === null ? null : ({ route: 'card-get', item: snap.path, owner: 'o', host: 'h', collection: BOOK.slice(0, -1), path: snap.path, container: null, status: 200, etag: snap.etag, parsed: null } as unknown as RecordedSnapshot)),
     snapshotText: () => (snap === null ? null : snap.body),
@@ -163,9 +175,9 @@ describe('syncIndex and search', () => {
 
   it('a second sync with nothing changed lists and reads the index only', async () => {
     const r = run({ cards: people(3) });
-    await syncIndex({ conn: r.conn, ctx: r.ctx, trace: r.env.trace });
+    await syncIndex({ conn: r.conn, ctx: r.ctx });
     r.T.length = 0;
-    const s = await syncIndex({ conn: r.conn, ctx: r.ctx, trace: r.env.trace });
+    const s = await syncIndex({ conn: r.conn, ctx: r.ctx });
     expect(r.T).toEqual(['list', `index.get ${BOOK}`]);
     expect(s).toMatchObject({ collection: BOOK, fetched: 0, removed: 0 });
   });
@@ -174,7 +186,7 @@ describe('syncIndex and search', () => {
     const cards = people(3);
     const gone = `${BOOK}GONE.vcf`;
     const r = run({ cards, index: [{ href: gone, etag: '"g"', summaryJson: '{"v":1}' }] });
-    const s = await syncIndex({ conn: r.conn, ctx: r.ctx, trace: r.env.trace });
+    const s = await syncIndex({ conn: r.conn, ctx: r.ctx });
     expect(r.T.slice(0, 3)).toEqual(['list', `index.get ${BOOK}`, `index.apply ${BOOK} up= del=${gone}`]);
     expect(r.T[3]).toBe('multiget 3');
     expect(s).toMatchObject({ fetched: 3, removed: 1 });
@@ -182,7 +194,7 @@ describe('syncIndex and search', () => {
 
   it('splits a batch that is too large in half, in the old order, and skips a single oversized card with the card_too_large line', async () => {
     const r = run({ cards: people(20), tooLargeOver: 4, poison: `${BOOK}P007.vcf` });
-    const s = await syncIndex({ conn: r.conn, ctx: r.ctx, trace: r.env.trace });
+    const s = await syncIndex({ conn: r.conn, ctx: r.ctx });
     expect(s.fetched).toBe(19);
     expect(r.T.filter((l) => l.startsWith('multiget')).map((l) => Number(l.slice(9)))).toEqual([20, 10, 5, 3, 2, 5, 3, 2, 1, 2, 10, 5, 3, 2, 5, 3, 2]);
     // The line carries no correlation id, as before.
@@ -194,12 +206,12 @@ describe('syncIndex and search', () => {
     let n = 0;
     const real = (r.conn as unknown as { multiget: (b: string, p: readonly string[]) => Promise<unknown> }).multiget;
     (r.conn as unknown as { multiget: unknown }).multiget = async (b: string, p: readonly string[]) => { if (++n === 2) throw new BridgeError('upstream_unavailable'); return real(b, p); };
-    expect((await code(syncIndex({ conn: r.conn, ctx: r.ctx, trace: r.env.trace }))).code).toBe('upstream_unavailable');
+    expect((await code(syncIndex({ conn: r.conn, ctx: r.ctx }))).code).toBe('upstream_unavailable');
   });
 
   it('cards that cannot be stored (no tag anywhere) are counted in one card_etag_missing line, with the correlation id', async () => {
     const r = run({ cards: { [`${BOOK}A.vcf`]: { body: simpleCard({ uid: 'A', fn: 'A' }), etag: null } } });
-    await syncIndex({ conn: r.conn, ctx: r.ctx, trace: r.env.trace });
+    await syncIndex({ conn: r.conn, ctx: r.ctx });
     expect(r.T.filter((l) => l.startsWith('L '))).toEqual([`L warn upstream {"cid":"${CID}","upstream":"carddav","reason":"card_etag_missing","count":1}`]);
     expect(r.index.size).toBe(0);
   });
@@ -222,7 +234,7 @@ describe('getOp', () => {
   const grp = `${BOOK}GRP.vcf`;
   it('book, snapshot, the index for the group names: the card and tag are the recorded snapshot', async () => {
     const r = run({ cards: { [BRIDGE]: { body: BRIDGE_CARD, etag: '"b1"' }, [grp]: { body: GROUP_CARD, etag: '"g1"' } } });
-    const g = await syncIndex({ conn: r.conn, ctx: r.ctx, trace: r.env.trace });
+    const g = await syncIndex({ conn: r.conn, ctx: r.ctx });
     expect(g.entries).toHaveLength(2);
     r.T.length = 0;
     const c = await getOp(r.env, { id: idOf(BRIDGE), path: BRIDGE })(r.ctx, r.conn);

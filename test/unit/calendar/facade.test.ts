@@ -963,7 +963,7 @@ describe('the facade\'s wiring: one runCalendarCall per method, its spec, and th
     }
   });
 
-  it('the operations\' environment: the configuration, the clock, the gate view (the memoized policy), the seam, the logger and correlation id', async () => {
+  it('the operations\' environment: the configuration, the clock, the gate view (the memoized policy), the seam', async () => {
     const b = build({ warm: true });
     current = b.tl;
     try {
@@ -971,10 +971,8 @@ describe('the facade\'s wiring: one runCalendarCall per method, its spec, and th
       await svc.listCalendars();
       const env: CalendarOpsEnv = vi.mocked(listCalendarsOp).mock.calls.at(-1)![0];
       expect(Object.isFrozen(env)).toBe(true);
-      expect(Object.keys(env).sort()).toEqual(['cfg', 'finalBody', 'gate', 'now', 'trace']);
+      expect(Object.keys(env).sort()).toEqual(['cfg', 'finalBody', 'gate', 'now']);
       expect(env.cfg).toBe(b.deps.cfg);
-      expect(env.trace).toEqual({ log: b.sctx.log, cid: CID });
-      expect(env.trace.log).toBe(b.sctx.log);
       b.tl.length = 0;
       expect(env.now()).toBe(T0);
       expect(b.tl).toEqual(['N']);

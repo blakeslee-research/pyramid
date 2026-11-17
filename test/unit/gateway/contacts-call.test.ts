@@ -924,13 +924,14 @@ describe("the operation's own errors propagate unchanged; the entry adds no I/O 
   });
 
   /** Throws `thrown` from the connector's book, through the checked connector; answers what the operation got. */
-  async function raisedByTheConnector(thrown: unknown): Promise<{ w: World; got: unknown }> {
+  async function raisedByTheConnector(thrown: unknown, method: 'book' | 'snapshot' = 'book'): Promise<{ w: World; got: unknown }> {
     const w = world();
+    const boom = async (): Promise<never> => { throw thrown; };
     useManifest(defineConnector(icloudContacts, {
       capabilities: async () => [],
-      create: () => ({ book: async () => { throw thrown; }, listCards: async () => null, multiget: async () => null, snapshot: async () => null }),
+      create: () => ({ book: boom, listCards: async () => null, multiget: async () => null, snapshot: boom }),
     }));
-    const got = await runContactsCall(w.deps, w.sctx, readSpec(w), async (_ctx, conn) => failure(conn.book()));
+    const got = await runContactsCall(w.deps, w.sctx, readSpec(w), async (_ctx, conn) => failure(method === 'snapshot' ? conn.snapshot(CARD) : conn.book()));
     return { w, got };
   }
 
@@ -949,20 +950,33 @@ describe("the operation's own errors propagate unchanged; the entry adds no I/O 
 
   it('a connector error inside the vocabulary passes, rebuilt as a NEW error with exactly its allowed detail, and no line (every row, reason and field)', async () => {
     const table = CONTACTS_CONNECTOR_ERRORS as Readonly<Record<string, { reasons: readonly string[]; fields: readonly string[] }>>;
-    const variants: BridgeError[] = [];
+    // D6a: each field is thrown from a method whose errorFields entry lists it (icloud-contacts: snapshot names id); every
+    // other error from book, which lists none.
+    const variants: [BridgeError, 'book' | 'snapshot'][] = [];
     for (const [code, row] of Object.entries(table)) {
-      variants.push(new BridgeError(code as 'internal'));
-      for (const reason of row.reasons) variants.push(new BridgeError(code as 'internal', { reason }));
-      for (const field of row.fields) variants.push(new BridgeError(code as 'internal', { field: field as 'id' }));
+      variants.push([new BridgeError(code as 'internal'), 'book']);
+      for (const reason of row.reasons) variants.push([new BridgeError(code as 'internal', { reason }), 'book']);
+      for (const field of row.fields) variants.push([new BridgeError(code as 'internal', { field: field as 'id' }), 'snapshot']);
     }
     expect(variants.length).toBeGreaterThan(8);
-    for (const thrown of variants) {
-      const { w, got } = await raisedByTheConnector(thrown);
+    expect(variants.filter(([, m]) => m === 'snapshot').length).toBeGreaterThan(0);
+    for (const [thrown, method] of variants) {
+      const { w, got } = await raisedByTheConnector(thrown, method);
       const label = `${thrown.code} ${JSON.stringify(thrown.detail)}`;
       expect(got, label).not.toBe(thrown);
       expect(shapeOf(got), label).toEqual(shapeOf(thrown));
       expect(lines(w), label).toEqual([]);
     }
+  });
+
+  it('D6a: a field thrown from a method whose errorFields entry does not list it is the bare internal error and the one connector_error line', async () => {
+    const thrown = new BridgeError('invalid_input', { field: 'id' });   // icloud-contacts: book lists no field
+    const { w, got } = await raisedByTheConnector(thrown, 'book');
+    expect(shapeOf(got)).toEqual(shapeOf(new BridgeError('internal')));
+    expect(got).not.toBe(thrown);
+    expect(lines(w)).toEqual([{
+      level: 'error', event: 'internal_error', cid: CID, method: 'book', tool: 'contacts_get', code: 'invalid_input', reason: 'connector_error', errName: 'bridge_error', connector: 'icloud-contacts',
+    }]);
   });
 
   it('the result is what the operation returned, and the seam restored to null serves the registry again', async () => {

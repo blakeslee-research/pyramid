@@ -15,12 +15,11 @@
 import { BridgeError } from '../../core/errors';
 import { sameEtagVersion } from '../../core/etag';
 import type { CardIndexEntry } from '../../core/state';
-import type { Logger } from '../../core/log';
 import { encodePathId } from '../../core/ids';
 import { LIMITS } from '../../core/limits';
 import type { ContactSummary } from '../../core/services';
 import type { ContactsCallContext } from '../../gateway/contacts-call';
-import type { Checked } from '../../gateway/contract';
+import type { Checked, ToolLog } from '../../gateway/contract';
 import { stripPhoto, VCardDoc } from '../../protocols/vcard/vcard';
 import { readCard } from '../../protocols/vcard/vcard-map';
 import type { ContactsConnector, FetchedCardDto } from './dto';
@@ -167,13 +166,6 @@ async function applyChunked(ctx: ContactsCallContext, collection: string, upsert
   }
 }
 
-/** The service context's logger and correlation id (ServiceContext.log and .correlationId), for the log lines the call
- *  context cannot carry (the gate lines, `card_too_large`, `card_etag_missing`, `index_update_failed`). */
-export interface ContactsOpsTrace {
-  readonly log: Logger;
-  readonly cid: string;
-}
-
 /** One completed (sub-)batch of a multiget. */
 interface MultigetBatch { cards: readonly FetchedCardDto[]; missing: readonly string[] }
 
@@ -185,7 +177,7 @@ const MAX_IN_FLIGHT = 2;
  * card_too_large). `onBatch` receives each completed (sub-)batch in completion order.
  */
 async function multigetBatches(conn: Checked<ContactsConnector>, book: string, paths: readonly string[],
-  onBatch: (b: MultigetBatch) => Promise<void>, trace: ContactsOpsTrace): Promise<void> {
+  onBatch: (b: MultigetBatch) => Promise<void>, log: ToolLog): Promise<void> {
   const batches: string[][] = [];
   for (let i = 0; i < paths.length; i += LIMITS.cardMultigetBatch) batches.push(paths.slice(i, i + LIMITS.cardMultigetBatch));
   let next = 0;
@@ -196,7 +188,8 @@ async function multigetBatches(conn: Checked<ContactsConnector>, book: string, p
     } catch (e) {
       if (!(e instanceof BridgeError) || e.code !== 'too_large') throw e;
       if (batch.length === 1) {
-        trace.log.warn('upstream', { upstream: 'carddav', reason: 'card_too_large', count: 1 });
+        // Today's line carries no correlation id (`cid: false`).
+        log.line({ level: 'warn', event: 'upstream', upstream: 'carddav', reason: 'card_too_large', count: 1, cid: false });
         await onBatch({ cards: [], missing: [] });
         return;
       }
@@ -229,8 +222,8 @@ async function multigetBatches(conn: Checked<ContactsConnector>, book: string, p
 export interface SyncResult { collection: string; entries: CardIndexEntry[]; fetched: number; removed: number }
 
 /** Brings the index up to date with the server (§9.8 syncIndex). */
-export async function syncIndex(o: { conn: Checked<ContactsConnector>; ctx: ContactsCallContext; trace: ContactsOpsTrace }): Promise<SyncResult> {
-  const { conn, ctx, trace } = o;
+export async function syncIndex(o: { conn: Checked<ContactsConnector>; ctx: ContactsCallContext }): Promise<SyncResult> {
+  const { conn, ctx } = o;
   // 1–2. Home (rediscovered once if a cached home 404s) and the ETag listing.
   const listing = await conn.listCards();
   const listed = listing.cards;
@@ -266,8 +259,8 @@ export async function syncIndex(o: { conn: Checked<ContactsConnector>; ctx: Cont
       for (const p of deletes) current.delete(p);
       for (const e of upserts) current.set(e.href, e);
       fetched += upserts.length;
-    }, trace);
+    }, ctx.log);
   }
-  if (unstorable > 0) trace.log.warn('upstream', { cid: trace.cid, upstream: 'carddav', reason: 'card_etag_missing', count: unstorable });
+  if (unstorable > 0) ctx.log.line({ level: 'warn', event: 'upstream', upstream: 'carddav', reason: 'card_etag_missing', count: unstorable });
   return { collection, entries: [...current.values()], fetched, removed: removed.length };
 }

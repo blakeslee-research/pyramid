@@ -72,7 +72,7 @@ const SKIPPED: Readonly<Record<string, string>> = {
 
 /** The mail-suite cases (and the kit's own) this connector runs and passes. */
 const RUNS: readonly string[] = [
-  'kit.manifest-matches-suite', 'kit.create-makes-no-request', 'mail.core.unknown-ref', 'mail.http.original-refused',
+  'kit.manifest-matches-suite', 'kit.create-makes-no-request', 'mail.core.unknown-ref', 'mail.core.error-fields', 'mail.http.original-refused',
 ];
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -242,7 +242,7 @@ describe('the template and the conformance kit', () => {
     expect(Object.keys(SKIPPED).filter((n) => !all.includes(n))).toEqual([]);
     expect(Object.keys(SKIPPED).filter((n) => SKIPPED[n]!.trim().length < 20)).toEqual([]);
     expect(all.filter((n) => !(n in SKIPPED))).toEqual(RUNS);
-    expect(all).toHaveLength(2 + 28);
+    expect(all).toHaveLength(2 + 29);
     expect(Object.keys(SKIPPED)).toHaveLength(26);
   });
 
@@ -250,7 +250,7 @@ describe('the template and the conformance kit', () => {
     expect(mine()).toEqual([...RUNS, 'template.list-on-declared-route', 'template.read-only', 'template.status-mapping', 'template.error-without-provider-text', 'template.malformed-id']);
     const verdicts = await conformanceVerdicts(templateConnector, TEMPLATE_OPTIONS);
     expect(verdicts.filter((v) => v.status !== 'pass')).toEqual([]);
-    expect(verdicts).toHaveLength(9);
+    expect(verdicts).toHaveLength(10);
   });
 
   it('the declaration is the one the connector carries, by identity, and it is read-only', () => {

@@ -406,7 +406,26 @@ export interface SettingsSchema<S> {
   safeParse(input: unknown): { readonly success: true; readonly data: S } | { readonly success: false };
 }
 
+/** D6a: the input fields a connector error may name (`detail.field`), per category: restated from each category's dto
+ *  (MAIL_ERROR_FIELDS, CALENDAR_ERROR_FIELDS, CONTACTS_ERROR_FIELDS), as this module imports nothing. */
+export type MailErrorFieldName = 'folder' | 'moveTo' | 'id' | 'ids' | 'replyToId' | 'forwardId' | 'cursor' | 'remove' | 'trash' | 'index';
+export type CalendarErrorFieldName = 'calendarId' | 'eventId';
+export type ContactsErrorFieldName = 'id';
+/** The error field vocabulary of category C. */
+export type ErrorFieldFor<C extends CategoryName> =
+  C extends 'mail' ? MailErrorFieldName : C extends 'calendar' ? CalendarErrorFieldName : C extends 'contacts' ? ContactsErrorFieldName : never;
+/**
+ * D6a (P5 owed item "the per-method `field` restriction"): per connector method (a key: the method's name, /^[a-z][A-Za-z0-9]{0,39}$/,
+ * or 'create' / 'capabilities'), the fields an error that method raises may name. An error of that method naming a field
+ * outside its list is handled as an error outside the closed connector vocabulary (the bare internal error and one
+ * `internal_error` line, reason connector_error); so is update's firstFatal. A method without a key is held to the
+ * category's vocabulary only, as before D6a. Data only: arrays of field names, deep-frozen with the declaration.
+ */
+export type ConnectorErrorFields<C extends CategoryName = CategoryName> = { readonly [method: string]: readonly ErrorFieldFor<C>[] };
+
 interface ConnectorDeclBase<C extends CategoryName, Cap extends string, S> {
+  /** D6a: per method, the fields its errors may name (ConnectorErrorFields). Optional; checked by defineConnector. */
+  readonly errorFields?: ConnectorErrorFields<C>;
   /** /^[a-z][a-z0-9-]{1,30}$/, a key of CONNECTORS. */
   readonly id: string;
   readonly category: C;
@@ -476,8 +495,18 @@ type CapabilityProblems<D> = D extends { readonly category: infer C; readonly ba
       : string extends X ? never : DeclMsg<Exclude<X, CapabilityFor<C & CategoryName>>, `category ${C & string}: unknown base capability `>
     : never
   : never;
+// D6a: a literal field in `errorFields` outside the declared category's error field vocabulary (ErrorFieldFor). A wide
+// category or a wide field list reports nothing, like the checks above.
+type ErrorFieldsIn<F> = F[keyof F] extends infer T ? T extends readonly (infer X)[] ? X : never : never;
+type ErrorFieldProblems<D> = D extends { readonly category: infer C; readonly errorFields: infer F }
+  ? [C] extends [CategoryName]
+    ? CategoryName extends C ? never
+      : string extends ErrorFieldsIn<F> ? never
+        : DeclMsg<Exclude<ErrorFieldsIn<F>, ErrorFieldFor<C & CategoryName>>, `category ${C & string}: unknown error field `>
+    : never
+  : never;
 /** never when declaration D passes every literal-level check; otherwise a union of messages. */
-export type ConnectorDeclProblems<D> = EndpointProblems<EndpointsOf<D>> | MailOnlyProblems<D> | CapabilityProblems<D>;
+export type ConnectorDeclProblems<D> = EndpointProblems<EndpointsOf<D>> | MailOnlyProblems<D> | CapabilityProblems<D> | ErrorFieldProblems<D>;
 
 // ---------------------------------------------------------------------------------------------------------------------
 // C§4 The HTTP handle
@@ -887,7 +916,72 @@ export interface IdEncoder {
   /** `kind` must be one of this category's idKinds. */
   encode(kind: string, local: LocalId): string;
 }
-export interface ToolLog { event(code: 'gate' | 'quota' | 'upstream' | 'source', f: SafeLogFields): void }
+/**
+ * D6a (P5 owed item "the category log interface"): the log a category operation writes through its call context
+ * (CallContext.log; the calendar and contacts call contexts' `log`). `event` is the original narrow form (one `warn`
+ * line, the correlation id, the fields of SafeLogFields; `gate` adds `decision: 'refused'`; `source` writes event
+ * `upstream`). `line` writes ONE line exactly as described by a ToolLogLine, through the call's logger, with the call's
+ * correlation id unless `cid: false`: it expresses every line the operations wrote through the service logger before
+ * D6a (the removed MailOpsTrace, CalendarOpsTrace and ContactsOpsTrace), byte for byte. Every string of a ToolLogLine
+ * comes from a closed vocabulary below; a member outside it (or a count that is not a non-negative safe integer) is
+ * dropped from the line, as the logger drops an unknown field, never echoed. Neither member ever throws, and both write
+ * nothing once the call has ended.
+ */
+export interface ToolLog {
+  event(code: 'gate' | 'quota' | 'upstream' | 'source', f: SafeLogFields): void;
+  /** D6a: one line as described (see ToolLogLine). */
+  line(l: ToolLogLine): void;
+}
+
+/** D6a: the level of a ToolLog line (the logger's info / warn / error). */
+export type ToolLogLevel = 'info' | 'warn' | 'error';
+/** D6a: the event of a ToolLog line (src/core/log.ts LogEvent, the two a category operation writes). */
+export type ToolLogEvent = 'gate' | 'upstream';
+/** D6a: the `upstream` field (src/core/log.ts LogFields.upstream, the four services a category operation names). */
+export type ToolLogUpstream = 'imap' | 'smtp' | 'caldav' | 'carddav';
+/** D6a: why a gate refused (core/gate.ts AttendeeGate and CalendarWriteCheck reasons, ical-map's participant_mismatch). */
+export type ToolLogGateRefusal =
+  | 'participants_not_allowlisted' | 'organizer_not_allowlisted' | 'draft_only' | 'shared_calendar' | 'participant_mismatch';
+/**
+ * D6a: the `decision` field of a gate line. 'refused' (mail, contacts); 'readonly' (a read-only calendar); the attendee
+ * gate's 'none' / 'allow' / 'stripped'; `refused:<reason>` (calendar); and 'refused:' exactly, the calendar edit line's
+ * form for a gate refusal without a reason (today's `refused:${reason ?? ''}`).
+ */
+export type ToolLogDecision =
+  | 'refused' | 'readonly' | 'none' | 'allow' | 'stripped' | `refused:${ToolLogGateRefusal}` | 'refused:';
+/** D6a: why a recurring series was skipped in a listing (protocols/ical/rrule-safety.ts UnsafeReason, and recurrence.ts's
+ *  'library_error' and 'listing_budget'). */
+export type ToolLogSeriesSkip =
+  | 'rrule_malformed' | 'rrule_unsupported' | 'rrule_too_large' | 'rrule_unsatisfiable' | 'rrule_sparse' | 'rrule_start'
+  | 'rrule_multiple' | 'series_too_large' | 'library_error' | 'listing_budget';
+/** D6a: the `reason` field of a ToolLog line: exactly the reasons the category operations write. */
+export type ToolLogReason =
+  // mail: the send path, and the protected-folder refusal
+  | 'sent' | 'sent_copy_claimed' | 'sent_copy_failed' | 'protected_folder'
+  // calendar: the listing's skip lines (series and zones), the gate lines' operation and rule names
+  | 'ical_skipped' | 'expansion_limit' | `series_skipped:${ToolLogSeriesSkip}` | 'vtimezone_unsafe' | 'zone_cap'
+  | 'create' | 'update' | 'delete' | 'respond' | 'calendar_write' | 'assert_participants'
+  // contacts: the index and multiget lines, the gate lines (`gate`: a refusal without a reason, as today)
+  | 'index_update_failed' | 'card_too_large' | 'card_etag_missing' | 'duplicate_contact_name' | 'contact_point_protected' | 'gate';
+
+/** D6a: one ToolLog line. Members absent are absent from the line; the logger orders the fields, not this object. */
+export interface ToolLogLine {
+  readonly level: ToolLogLevel;
+  readonly event: ToolLogEvent;
+  readonly upstream?: ToolLogUpstream;
+  readonly decision?: ToolLogDecision;
+  readonly reason?: ToolLogReason;
+  /**
+   * The value a failure threw: the line's `code` is derived from it by the core, never written by the category: a
+   * BridgeError's code (`instanceof`), else the old errName (the value's constructor name, or its `typeof`), exactly as
+   * the send path's `sent_copy_failed` line wrote it. Absent: no `code`.
+   */
+  readonly codeOf?: unknown;
+  /** A non-negative safe integer. */
+  readonly count?: number;
+  /** false: the line carries no correlation id (contacts' `card_too_large` line, as today). Absent: the call's `cid`. */
+  readonly cid?: false;
+}
 
 export interface CallContext<Cap extends string> {
   readonly tool: string;

@@ -142,6 +142,7 @@ describe('kit: module hygiene', () => {
     expect(importers.sort()).toEqual([
       'src/categories/mail/conformance.ts -> src/gateway/kit',
       'src/categories/mail/dto.ts -> src/gateway/dto-common', 'src/categories/mail/dto.ts -> src/gateway/kit',
+      'src/connectors/_template/index.ts -> src/gateway/kit', 'src/connectors/_template/manifest.ts -> src/gateway/kit', // P5a: the authoring template (defineConnector, defineConnectorDecl)
       'src/connectors/caldav/index.ts -> src/gateway/kit', // D4c-calendar: the CalDAV connector's code (defineConnector, BridgeError)
       'src/connectors/caldav/manifest.ts -> src/gateway/kit',
       'src/connectors/carddav/index.ts -> src/gateway/kit', // D4c-contacts: the CardDAV connector's code (defineConnector, BridgeError)

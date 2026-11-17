@@ -258,13 +258,16 @@ const CONTACTS_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   'src/core/crypto.ts': '2938e15652e87d3a89756388fab42aa4574144f18676cf2eaf68a46198699224',
   'src/core/errors.ts': '2f0f5a04c72e78cb5e5ccd08af27d1594b1dceebb42e60bbf580271484cc3388',
   'src/core/etag.ts': 'a4bc56e3fb5132be2f7004493dc08475d6d27b54e4a812a82065159e03ef3a00',
-  'src/core/ids.ts': 'defe25dd2bdc771733fe24ee6b2136e863b119fac043bf638d861227f8585041',
+  // D6a: the id decoders use the captured built-ins (src/core/intrinsics.ts, which joins the closure), same answers.
+  'src/core/ids.ts': '619b0c3b501f08d7de74a22dbbbdd797efa4664fb12ef0660a7545d1dd5f8505',
+  'src/core/intrinsics.ts': 'eeeae89224b3f81eeed8a0a41e3f3390606d15450e17d5ac9188f1b0e5d255b7',
   'src/core/limits.ts': 'd952165218db3b536fa348b480ecc38a3ad517c3f3e2d3e1872253f1b1854d6b',
   'src/core/link-render.ts': '1f98b6a83e824cdd914e92bfae6a79480c897fe1702965c69aaf021cfc0da716',
   'src/core/policy.ts': '36b96758868593cc2579bf98cea60de15fa3e5acc61961a0c5a539cb3c16c972',
   'src/core/retry.ts': '99da63362201bbab36fdc2e0685d6cbd3bc8e39e369bdcba21b349b7965c9c73',
   'src/core/secrets.ts': '65958841bbd45e452ed61df0a08c1576f69cb4907afef73358fb27ef0b2d1a1c',
-  'src/core/state.ts': 'a7bd365ba18ce54eef7a32ecabd15d30f36e59d39b00c9ab7545b550fe0e6d57',
+  // D6a: the two new cursor method types on the state interface (cursorPut, cursorTake); nothing the copies call changed.
+  'src/core/state.ts': '7f57aec0e8a3f06b21d03c04258a8e87dc0619913ec0c30181287524cac5302a',
   'src/gateway/account-state.ts': '1f037d14a25aa37e8585c2d61c648f8f81aacdf2f4ccac7acd6493fa3fd61774',
   'src/protocols/dav/href.ts': 'df4cee03f4d9fd98d6c6e755aed5323c9b850f52402c2b3728913476b1746d2f',
   'src/protocols/dav/multistatus.ts': '8c40bfaa7d23f36361685b42719bbbacb538dbf992e35bb05ae7a8df497d1a2b',
