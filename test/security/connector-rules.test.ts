@@ -121,7 +121,7 @@ const PINNED_SAFE_PROTOCOLS = [
   // D4c-contacts: + dav/carddav, the CardDAV connectors' pure request-body and listing-filter helpers (value imports: the
   // other dav modules only; module scope: constants).
   'src/protocols/dav/caldav', 'src/protocols/dav/carddav', 'src/protocols/dav/client', 'src/protocols/dav/connector-io',
-  'src/protocols/dav/discovery', 'src/protocols/dav/href', 'src/protocols/dav/multistatus', 'src/protocols/dav/xml',
+  'src/protocols/dav/href', 'src/protocols/dav/multistatus', 'src/protocols/dav/xml', // D6c: src/protocols/dav/discovery is deleted (connector-io replaced it)
   'src/protocols/ical/rrule-safety',
   'src/protocols/imap/client', 'src/protocols/imap/commands', 'src/protocols/imap/folders', 'src/protocols/imap/local-id', 'src/protocols/imap/parser',
   'src/protocols/imap/utf7',

@@ -2,10 +2,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BridgeError } from '../../../src/core/errors';
 import type { ContactFields } from '../../../src/core/services';
-import { unescapeText, VCardDoc } from '../../../src/contacts/vcard';
+import { unescapeText, VCardDoc } from '../../../src/protocols/vcard/vcard';
 import {
   applyFields, flat, hasName, isBridgeCreated, isGroupCard, nameKey, newCardText, readAbLabel, readCard, toContact, validateFields,
-} from '../../../src/contacts/vcard-map';
+} from '../../../src/protocols/vcard/vcard-map';
 import { APPLE_CARD, APPLE_UID, BRIDGE_CARD, GROUP_CARD, withInlinePhoto } from '../../fixtures/vcard/cards';
 
 const NOW = Date.UTC(2026, 10, 11, 12, 0, 0);

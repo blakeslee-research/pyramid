@@ -9,8 +9,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { __setGatewayConfigForTest, getGatewayConfigFor } from '../../../src/config/load';
 import type { Env } from '../../../src/core/env';
 import { encodeMessageId } from '../../../src/core/ids';
-import type { FolderEntry } from '../../../src/mail/imap/folders';
-import { createMailService, PROTECTED_FOLDER_HINT } from '../../../src/mail/service';
+import type { FolderEntry } from '../../../src/protocols/imap/folders';
+import { createIcloudMailEntry as createMailService, PROTECTED_FOLDER_HINT } from '../../../src/categories/mail/entry';
 import { smallMessage } from '../../fixtures/mail/service/originals';
 import {
   caught, expectLeasesReleased, fetchSummaries, harness, ICLOUD_FOLDERS, imapCommands, imapLogin, logout, move, MOVE_CAPS, open,

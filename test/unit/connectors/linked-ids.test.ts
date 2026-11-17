@@ -26,8 +26,8 @@ import {
 } from '../../../src/core/ids';
 import { decodeGlobalId, legacyMessageIdFromV2 } from '../../../src/gateway/ids';
 import { isLocalId } from '../../../src/gateway/kit';
-import { GRAPH_ROLE_FOLDERS } from '../../../src/linked/graph';
-import { ALL_MAIL, GMAIL_ROLE_LABELS } from '../../../src/linked/gmail';
+import { GRAPH_ROLE_FOLDERS } from '../../../src/categories/mail/entry';
+import { ALL_MAIL, GMAIL_ROLE_LABELS } from '../../../src/categories/mail/entry';
 import { isGmailId, isLabelId } from '../../../src/protocols/mailrest/gmail';
 import { isGraphId, listedLocal } from '../../../src/protocols/mailrest/graph';
 

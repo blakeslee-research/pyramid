@@ -1,11 +1,11 @@
 // Shared harness for the MCP-layer suites: drives the real handler (createMcpApiHandler → SDK → buildServer → tools)
-// with fake services injected through the app.ts services seam, a FakeState and a capturing logger.
+// with fake entries injected through the gateway/tools.ts entry seam, a FakeState and a capturing logger.
 import { expect } from 'vitest';
-import { __setServicesFactoryForTest } from '../../../src/app';
+import { __setEntriesForTest } from '../../../src/gateway/tools';
 import type { Env } from '../../../src/core/env';
 import { createMcpApiHandler } from '../../../src/mcp/handler';
 import { ENVELOPE_KEY } from '../../../src/mcp/render';
-import { createFakeServices, type FakeServices, type ServiceGroup } from '../../fakes/fake-services';
+import { createFakeEntries, type EntryGroup, type FakeEntries } from '../../fakes/fake-entries';
 import { createTestDeps, TEST_PASSWORD, type TestDeps } from '../../fakes/test-deps';
 
 export const CLIENT_ID = 'client-own-1';
@@ -13,21 +13,21 @@ export const MODERN = '2026-07-28';
 export const LEGACY = '2025-06-18';
 
 export interface Harness extends TestDeps {
-  fake: FakeServices;
+  fake: FakeEntries;
   /** Every response body text seen by `post`/`call` (for the canary check). */
   bodies: string[];
 }
 
 export interface HarnessOptions {
   env?: Partial<Env>;
-  /** Service groups the factory returns as null even when their families are effective. */
-  unavailable?: ServiceGroup[];
+  /** Entry groups the factory returns as null even when their families are effective. */
+  unavailable?: EntryGroup[];
   /** When false, scope.control is left unset so the handler loads it from state. */
   presetControl?: boolean;
   now?: () => number;
 }
 
-/** Builds deps + fake services and installs the services seam (removed again after each test). */
+/** Builds deps + fake entries and installs the entry seam (removed again after each test). */
 export function harness(o: HarnessOptions = {}): Harness {
   const t = createTestDeps({ env: o.env ?? {}, ...(o.now ? { now: o.now } : {}) });
   t.state.oauthClientId = CLIENT_ID;
@@ -37,10 +37,10 @@ export function harness(o: HarnessOptions = {}): Harness {
       hasCredentials: true, connectArmedUntil: null,
     };
   }
-  const fake = createFakeServices();
+  const fake = createFakeEntries();
   const base = fake.factory();
   const unavailable = o.unavailable ?? [];
-  __setServicesFactoryForTest((deps, sctx) => {
+  __setEntriesForTest((deps, sctx) => {
     const s = base(deps, sctx);
     for (const g of unavailable) s[g] = null;
     return s;
@@ -48,9 +48,9 @@ export function harness(o: HarnessOptions = {}): Harness {
   return { ...t, fake, bodies: [] };
 }
 
-/** Call from each suite's afterEach: removes the services seam. */
+/** Call from each suite's afterEach: removes the entry seam. */
 export function resetSeam(): void {
-  __setServicesFactoryForTest(null);
+  __setEntriesForTest(null);
 }
 
 export interface AuthCtx { props?: unknown; auth?: unknown }

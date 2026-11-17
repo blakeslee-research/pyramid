@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { loginPassword } from '../../../src/core/secrets';
 import { BridgeError, toToolError } from '../../../src/core/errors';
 import type { ByteTransport } from '../../../src/core/transport';
-import { dotStuff, parseEhlo, SmtpClient } from '../../../src/mail/smtp/client';
+import { dotStuff, parseEhlo, SmtpClient } from '../../../src/protocols/smtp/client';
 import { ScriptedConnector, ScriptedTransport, type ScriptStep } from '../../fakes/scripted-transport';
 import { createTestDeps, TEST_PASSWORD } from '../../fakes/test-deps';
 import { auth, EHLO_NAME, PLAIN_EHLO, QUIT, session, STARTTLS, tlsEhlo } from '../../fixtures/mail/smtp/transcripts';

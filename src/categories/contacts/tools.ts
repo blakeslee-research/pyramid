@@ -13,8 +13,8 @@
 //    core merges the sources by collated full name and shapes `{items, sources, partial, nextCursor}`;
 //  - `account` and `tags` on items and results, and the `p2.` cursor handles.
 //
-// The account of a call is `call.target`. The icloud account's entry is the request's (`call.legacyService('contacts')`: the
-// unit tests' fake-services seam keeps working until stage 3); any other account's entry is built here, once per source context.
+// The account of a call is `call.target`. The icloud account's entry is the request's (`call.entry('contacts')`, which the
+// unit tests' entry seam can replace); any other account's entry is built here, once per source context.
 //
 // No value is imported from src/mcp/server.ts: that module imports gateway/tools.ts, which imports this one, so a value read
 // at this module's top level would be read before server.ts has evaluated. The annotations are therefore written out here
@@ -68,12 +68,12 @@ const OWN_ENTRIES = new WeakMap<ServiceContext, Map<string, ContactsService>>();
 
 /**
  * The contacts entry of this call's account. The icloud account's is today's `requireService(t, 'contacts')`
- * (`call.legacyService`: built once per request, honouring the services test seam until stage 3). Any other account gets its
+ * (`call.entry`: built once per request, honouring the entry test seam). Any other account gets its
  * own entry over the call's deps and source context, with that account's circuit and policy.
  */
 function entryFor(call: ToolCall): ContactsService {
   const account = call.target?.account ?? 'icloud';
-  if (account === 'icloud') return call.legacyService('contacts');
+  if (account === 'icloud') return call.entry('contacts');
   let per = OWN_ENTRIES.get(call.sctx);
   if (per === undefined) {
     per = new Map();

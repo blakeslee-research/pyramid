@@ -1,7 +1,7 @@
 // Modified UTF-7 mailbox names (RFC 3501 §5.1.3; DESIGN §9.1 "Quoting", SEC-25).
 import { describe, expect, it } from 'vitest';
 import { BridgeError } from '../../../src/core/errors';
-import { decode, encode, isCanonical } from '../../../src/mail/imap/utf7';
+import { decode, encode, isCanonical } from '../../../src/protocols/imap/utf7';
 
 function codeOf(f: () => unknown): { code: string; detail: unknown } | null {
   try {

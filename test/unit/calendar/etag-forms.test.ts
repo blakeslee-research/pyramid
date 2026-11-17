@@ -6,7 +6,7 @@
 // attempts against FakeDav's 'weak-get' style (only the GET header is weak) and must fail on that code.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CalendarWriteResult } from '../../../src/core/services';
-import { DavClient } from '../../../src/dav/client';
+import { DavClient } from '../../../src/protocols/dav/client';
 import { APPLE_INVITATION, PLAIN, WEEKLY_DST } from '../../fixtures/ical/events';
 import { CAL, calendarBed, rejectsWith, type CalendarBed } from '../../fixtures/dav/calendar/setup';
 import type { FakeEtagStyle } from '../../fakes/fake-dav';

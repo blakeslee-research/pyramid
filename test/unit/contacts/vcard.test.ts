@@ -4,8 +4,8 @@ import { BridgeError } from '../../../src/core/errors';
 import {
   components, escapeText, foldLine, newLine, parseContentLine, parseLines, renderLine, splitEscaped, stripPhoto, typeValues,
   unescapeText, VCardDoc,
-} from '../../../src/contacts/vcard';
-import { applyFields, readCard, validateFields } from '../../../src/contacts/vcard-map';
+} from '../../../src/protocols/vcard/vcard';
+import { applyFields, readCard, validateFields } from '../../../src/protocols/vcard/vcard-map';
 import { APPLE_CARD, BRIDGE_CARD, GROUP_CARD, withInlinePhoto } from '../../fixtures/vcard/cards';
 
 const utf8 = new TextEncoder();

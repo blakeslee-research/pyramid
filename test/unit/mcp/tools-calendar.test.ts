@@ -16,7 +16,7 @@ import { untrusted } from '../../../src/core/content';
 import { BridgeError } from '../../../src/core/errors';
 import type { CalendarWriteResult } from '../../../src/core/services';
 import { encodeGlobalId } from '../../../src/gateway/ids';
-import { FAKE_IDS, fakeEventDetail, fakeEventInstance } from '../../fakes/fake-services';
+import { FAKE_IDS, fakeEventDetail, fakeEventInstance } from '../../fakes/fake-entries';
 import { callTool, enveloped, errorOf, expectNoCanary, harness, resetSeam } from './helpers';
 
 afterEach(resetSeam);

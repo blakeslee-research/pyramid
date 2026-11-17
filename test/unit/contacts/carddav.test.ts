@@ -11,7 +11,7 @@ import { secretFingerprint } from '../../../src/core/secrets';
 import { BridgeError } from '../../../src/core/errors';
 import { syncIndex } from '../../../src/categories/contacts/index';
 import { LISTING_BODY, multigetBody } from '../../../src/protocols/dav/carddav';
-import { DavClient } from '../../../src/dav/client';
+import { DavClient } from '../../../src/protocols/dav/client';
 import { davCircuitPort, LEGACY_ACCOUNT } from '../../../src/gateway/account-state';
 import { runContactsCall, type ContactsOperation } from '../../../src/gateway/contacts-call';
 import { FakeDav } from '../../fakes/fake-dav';

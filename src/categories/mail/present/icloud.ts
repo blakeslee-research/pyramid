@@ -204,8 +204,8 @@ export async function presentAttachment(f: AttachmentFetched, index: number, max
  * what the provider cannot tell said as null instead of invented (D§9.9): `answered` is null (neither provider's mapping knows
  * it; the connector's `false` was a placeholder) and `sizeBytes` is the provider's size or null (it was 0). `dtos` are the
  * connector's items that `page` was built from, in the same order (both linked presenters build one envelope per item).
- * Keys in the iCloud envelope's order. The result is typed as today's page: the entries keep today's types until stage 3 moves
- * them (the tool layer reads these two fields through its own wider type).
+ * Keys in the iCloud envelope's order. The result is typed as today's page: the entries keep today's types (the tool layer
+ * reads these two fields through its own wider type).
  */
 export function withLinkedFacts(page: Page<MailEnvelope>, dtos: readonly Pick<MailEnvelopeDto, 'receivedAt' | 'sizeBytes'>[]): Page<MailEnvelope> {
   if (page.items.length !== dtos.length) throw new BridgeError('internal');

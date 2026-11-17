@@ -33,7 +33,7 @@
 // Determinism without normalisation: a fixed correlation id, a FakeClock for the services and the state, and a pinned
 // crypto.randomUUID (Message-IDs, event UIDs, card names). Timeouts and deadlines are not recorded (time-dependent).
 import { vi } from 'vitest';
-import { __setServicesFactoryForTest } from '../../../src/app';
+import { __setEntriesForTest } from '../../../src/gateway/tools';
 import type { Config } from '../../../src/core/config';
 import { parseConfig } from '../../../src/core/config';
 import type { AppDeps, RequestScope } from '../../../src/core/context';
@@ -339,7 +339,7 @@ const noFetch = (url: URL): typeof fetch => async () => { throw new Error(`equiv
 
 /** Records one scenario from a fresh world. Throws if a script was not consumed exactly. */
 export async function record(s: Scenario, testVars: Readonly<Partial<Env>>): Promise<Recording> {
-  __setServicesFactoryForTest(null);
+  __setEntriesForTest(null);
   forgetLinkedAccessTokens();
   const o = await s.world();
   const rec = new Recorder();

@@ -33,14 +33,14 @@
 //    for a fan-out tool (e.g. 'id', 'calendarId'). Results and items hold legacy ids; the core encodes them. A result
 //    never carries `account` or `tags`: the core adds them (in test mode a result that does is a named error).
 //
-// It also owns what src/services/registry.ts `createServices` did per request:
+// It also owns what the service registry's `createServices` did per request (before D6b):
 //  - the per-call deps view: the observe-mode checked egress over the request's deps (MOVED VERBATIM, same timing: the
 //    view is built once per request, when the request's service context is made, and `egress` is wrapped lazily on its
 //    first read through the view; test/unit/gateway/deps-view.test.ts pins it);
 //  - the once-per-isolate realm observation (observeRealmOnce, same timing: on the request that first builds a call
 //    state, i.e. in buildServer when any tool family is effective; test/unit/gateway/realm-observe.test.ts);
-//  - UNTIL STAGE 3: today's service groups behind `ToolCall.legacyService(group)` (today's `requireService`), built once
-//    per request and lazily per group, and the services test seam whose fakes the existing tool tests drive.
+//  - the request's entries (one per connector group) behind `ToolCall.entry(group)`, built once per request and lazily
+//    per group, and the entry test seam (`__setEntriesForTest`) whose fakes the tool tests drive.
 //
 // Module-cycle note: src/mcp/server.ts imports this module and this module imports server.ts (registerBridgeTool, used
 // only inside functions) and the category tool modules; nothing here reads an imported value at module top level, and
@@ -61,10 +61,10 @@ import { BridgeError } from '../core/errors';
 import { withIdempotency } from '../core/idempotency';
 import { realmIntact } from '../core/intrinsics';
 import type { Logger } from '../core/log';
+import type { CalendarService, ContactsService, MailService, ReadMailService } from '../core/services';
 import { auditRecord } from '../mcp/audit';
 import { registerBridgeTool, type BridgeAnnotations, type ToolDeps } from '../mcp/server';
 import { FANOUT_SELECTORS, parseToolInput, WRITE_SELECTOR } from '../mcp/schemas';
-import type { Services } from '../services/registry';
 import { visibleBindings, type GrantView, type VisibleBinding } from './accounts';
 import { checkedEgress } from './checked-egress';
 import type { AccountId, CategoryName, OpClass } from './contract';
@@ -89,8 +89,14 @@ export interface IdField {
   readonly accepts?: readonly ('id' | 'role' | 'name')[];
 }
 
-/** Until stage 3 deletes the facades: today's service groups (src/services/registry.ts `Services`). */
-export type LegacyGroup = keyof Services;
+/** The per-request entries, one per connector group (`m365` and `gmail`: the linked work mail accounts, read-only). */
+export type EntryGroup = 'mail' | 'calendar' | 'contacts' | 'm365' | 'gmail';
+
+/** One request's entries (null = unavailable). The test seam supplies them through `EntriesFactory`. */
+export type Entries = {
+  mail: MailService | null; calendar: CalendarService | null; contacts: ContactsService | null;
+  m365: ReadMailService | null; gmail: ReadMailService | null;
+};
 
 /** What a spec's `run` / `page` gets for one call (one source of a fan-out). */
 export interface ToolCall {
@@ -106,10 +112,10 @@ export interface ToolCall {
   /** The request's logger. */
   readonly log: Logger;
   /**
-   * Until stage 3 deletes the facades: the service of `group` for this call (the fake-services seam of the unit tests,
-   * or the group's entry over `deps` above, built once per call state). An absent group → BridgeError('disabled').
+   * The entry of `group` for this call (the entry seam of the unit tests, or the group's entry over `deps` above, built
+   * once per call state). An absent group → BridgeError('disabled').
    */
-  legacyService<G extends LegacyGroup>(group: G): NonNullable<Services[G]>;
+  entry<G extends EntryGroup>(group: G): NonNullable<Entries[G]>;
 }
 
 interface SpecBase<I> {
@@ -184,10 +190,11 @@ function isTestMode(): boolean {
   return (import.meta as { env?: { MODE?: string } }).env?.MODE === 'test';
 }
 
-type ServicesFactory = (deps: AppDeps, sctx: ServiceContext) => Services;
+/** Test seam: the entries of a request, given the request's raw deps and service context. */
+export type EntriesFactory = (deps: AppDeps, sctx: ServiceContext) => Entries;
 
 let callDepsOverride: ((d: AppDeps) => AppDeps) | null = null;
-let servicesOverride: ServicesFactory | null = null;
+let entriesOverride: EntriesFactory | null = null;
 
 /**
  * Test mode only: replaces the deps the per-call view wraps (`f(deps)`, called once per request when its call state is
@@ -200,15 +207,16 @@ export function __setCallDepsForTest(f: ((d: AppDeps) => AppDeps) | null): void 
 }
 
 /**
- * Stage 1, test mode only: app.ts `__setServicesFactoryForTest` installs its factory here too, so `legacyService` (and
- * the listing) serve the factory's groups exactly as createServices's override did. Never call this from anywhere else.
+ * Test mode only: replaces the entries of every request (null removes it). The factory runs when the request's call state
+ * is built, over the raw deps (no per-call view, no realm observation), and supplies the entry of each group for
+ * `ToolCall.entry` and the listing. Inert outside test mode (it neither sets nor is read).
  */
-export function __setServicesSeamForTest(f: ServicesFactory | null): void {
+export function __setEntriesForTest(f: EntriesFactory | null): void {
   if (!isTestMode()) return;
-  servicesOverride = f;
+  entriesOverride = f;
 }
 
-// ----- the realm observation (moved from src/services/registry.ts createServices) -----
+// ----- the realm observation (moved from the service registry's createServices) -----
 
 /** D4c-mail-1: true once this isolate ran the realm observation below (never reset; once per isolate). */
 let realmObserved = false;
@@ -232,7 +240,7 @@ export function observeRealmOnce(log: Logger, cid: string): void {
   }
 }
 
-// ----- the per-call deps view (moved verbatim from src/services/registry.ts createServices) -----
+// ----- the per-call deps view (moved verbatim from the service registry's createServices) -----
 
 /**
  * GATEWAY-P4c D4c-0: every service built for a call sees the observe-mode checked egress (the request always goes out as
@@ -266,18 +274,18 @@ interface CallState {
   readonly sctx: ServiceContext;
   /** The per-call deps view. */
   readonly deps: AppDeps;
-  /** Test mode: the services seam's groups (built when the state is, as createServices's override was). */
-  readonly seamed: Services | null;
-  /** Stage 1: the groups built so far (null = unavailable), lazily, each at most once. */
-  readonly built: { [G in LegacyGroup]?: Services[G] };
+  /** Test mode: the entry seam's groups (built when the state is). */
+  readonly seamed: Entries | null;
+  /** The entries built so far (null = unavailable), lazily, each at most once. */
+  readonly built: { [G in EntryGroup]?: Entries[G] };
 }
 
 /** One call state per request (per ToolDeps, which handler.ts makes once per request). */
 const states = new WeakMap<ToolDeps, CallState>();
 
 function newState(t: ToolDeps, sctx: ServiceContext, observe: boolean): CallState {
-  const seam = servicesOverride !== null && isTestMode() ? servicesOverride : null;
-  // The services seam replaced createServices wholesale (no realm observation, the raw deps): unchanged.
+  const seam = entriesOverride !== null && isTestMode() ? entriesOverride : null;
+  // The entry seam supplies the entries wholesale (no realm observation, the raw deps).
   const seamed = seam === null ? null : seam(t.deps, sctx);
   const base = callDepsOverride !== null && isTestMode() ? callDepsOverride(t.deps) : t.deps;
   if (seam === null && observe) observeRealmOnce(sctx.log, sctx.correlationId);
@@ -285,13 +293,12 @@ function newState(t: ToolDeps, sctx: ServiceContext, observe: boolean): CallStat
 }
 
 /**
- * The request's call state, built on first use: in buildServer at the first effective family (today's moment). A test's
- * own ToolDeps.services never reached createServices, so it observes nothing (as before).
+ * The request's call state, built on first use: in buildServer at the first effective family (today's moment).
  */
 function stateOf(t: ToolDeps): CallState {
   let s = states.get(t);
   if (s === undefined) {
-    s = newState(t, makeServiceContext(t.scope, t.deps.log), t.services === undefined);
+    s = newState(t, makeServiceContext(t.scope, t.deps.log), true);
     states.set(t, s);
   }
   return s;
@@ -302,12 +309,12 @@ export function callDeps(t: ToolDeps): AppDeps {
   return stateOf(t).deps;
 }
 
-// ----- stage 1: today's service groups -----
+// ----- the entry groups -----
 
-const GROUPS: readonly LegacyGroup[] = ['mail', 'calendar', 'contacts', 'm365', 'gmail'];
+const GROUPS: readonly EntryGroup[] = ['mail', 'calendar', 'contacts', 'm365', 'gmail'];
 
-/** Today's group of each family (familyAvailable's second argument). */
-const GROUP_OF: Readonly<Record<Family, LegacyGroup>> = {
+/** The group of each family (seamAdmits' second argument). */
+const GROUP_OF: Readonly<Record<Family, EntryGroup>> = {
   'mail.read': 'mail', 'mail.write': 'mail', 'mail.send': 'mail', 'calendar.read': 'calendar', 'calendar.write': 'calendar',
   'contacts.read': 'contacts', 'contacts.write': 'contacts', 'm365.mail.read': 'm365', 'gmail.mail.read': 'gmail',
 };
@@ -317,7 +324,7 @@ const LISTING_ORDER: readonly Family[] = [
   'mail.read', 'm365.mail.read', 'gmail.mail.read', 'mail.write', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read', 'contacts.write',
 ];
 
-function groupEnabled(e: Readonly<Record<Family, boolean>>, g: LegacyGroup): boolean {
+function groupEnabled(e: Readonly<Record<Family, boolean>>, g: EntryGroup): boolean {
   switch (g) {
     case 'mail': return e['mail.read'] || e['mail.write'] || e['mail.send'];
     case 'calendar': return e['calendar.read'] || e['calendar.write'];
@@ -327,7 +334,7 @@ function groupEnabled(e: Readonly<Record<Family, boolean>>, g: LegacyGroup): boo
   }
 }
 
-function construct(g: LegacyGroup, deps: AppDeps, sctx: ServiceContext): unknown {
+function construct(g: EntryGroup, deps: AppDeps, sctx: ServiceContext): unknown {
   switch (g) {
     case 'mail': return createIcloudMailEntry(deps, sctx);
     case 'calendar': return createCalendarEntry(deps, sctx);
@@ -343,10 +350,10 @@ function errNameOf(e: unknown): string {
 }
 
 /**
- * One service group, built independently of the others (registry.ts buildGroup, moved): a constructor that throws makes
- * only its own group null and is logged with a reason code and the error's class name only.
+ * One entry group, built independently of the others: a constructor that throws makes only its own group null and is
+ * logged with a reason code and the error's class name only.
  */
-function buildGroup<T>(sctx: ServiceContext, group: LegacyGroup, enabled: boolean, build: () => T): T | null {
+function buildGroup<T>(sctx: ServiceContext, group: EntryGroup, enabled: boolean, build: () => T): T | null {
   if (!enabled) return null;
   try {
     return build();
@@ -361,45 +368,35 @@ function buildGroup<T>(sctx: ServiceContext, group: LegacyGroup, enabled: boolea
 }
 
 /** The group of this call state: the seam's, or built once over the view (null = unavailable). */
-function groupOf<G extends LegacyGroup>(s: CallState, g: G): Services[G] {
+function groupOf<G extends EntryGroup>(s: CallState, g: G): Entries[G] {
   if (s.seamed !== null) return s.seamed[g];
   if (!(g in s.built)) {
-    const built = s.built as Record<LegacyGroup, unknown>;
+    const built = s.built as Record<EntryGroup, unknown>;
     built[g] = buildGroup(s.sctx, g, groupEnabled(s.deps.cfg.effective, g), () => construct(g, s.deps, s.sctx));
   }
-  return s.built[g] as Services[G];
+  return s.built[g] as Entries[G];
 }
 
 function errName(e: unknown): string {
   return e instanceof Error ? e.constructor.name : typeof e;
 }
 
-/** A test's own ToolDeps.services; a construction failure counts as "not available" (logged). Was server.ts servicesOrNull. */
-function servicesOrNull(t: ToolDeps, services: () => Services): Services | null {
-  try {
-    return services();
-  } catch (e) {
-    t.deps.log.error('internal_error', { cid: t.scope.correlationId, reason: 'services', errName: errName(e) });
-    return null;
-  }
-}
-
-/** Today's requireService: the group for a call; absent → `disabled` (fail closed even if a tool were somehow registered). */
-function legacyService<G extends LegacyGroup>(t: ToolDeps, s: CallState, g: G): NonNullable<Services[G]> {
-  const v = t.services !== undefined ? servicesOrNull(t, t.services)?.[g] : groupOf(s, g);
+/** The entry of a group for a call; absent → `disabled` (fail closed even if a tool were somehow registered). */
+function entryOf<G extends EntryGroup>(s: CallState, g: G): NonNullable<Entries[G]> {
+  const v = groupOf(s, g);
   if (v == null) throw new BridgeError('disabled');
-  return v as NonNullable<Services[G]>;
+  return v as NonNullable<Entries[G]>;
 }
 
 /**
- * Stage 1, for tests: every group of this request, in createServices's order, as legacyService would build it (null =
- * unavailable). With `opts.sctx` a fresh, unshared call state over that context (no realm observation).
+ * For tests: every group of this request, as `ToolCall.entry` would build it (null = unavailable). With `opts.sctx` a
+ * fresh, unshared call state over that context (no realm observation).
  */
-export function legacyServices(t: ToolDeps, opts: { readonly sctx?: ServiceContext } = {}): Services {
+export function requestEntries(t: ToolDeps, opts: { readonly sctx?: ServiceContext } = {}): Entries {
   const s = opts.sctx !== undefined ? newState(t, opts.sctx, false) : stateOf(t);
-  const out = {} as Record<LegacyGroup, unknown>;
+  const out = {} as Record<EntryGroup, unknown>;
   for (const g of GROUPS) out[g] = groupOf(s, g);
-  return out as Services;
+  return out as Entries;
 }
 
 
@@ -558,13 +555,13 @@ function toolAvailable(spec: AnyToolSpec, t: ToolDeps): boolean {
 }
 
 /**
- * Until stage 3: with a test's own services (ToolDeps.services, or the services seam) a tool is also listed only when
- * one of its effective legacy families has its group (today's familyAvailable). Without them: always true.
+ * With the entry seam a tool is also listed only when one of its effective legacy families has its group (fakes with
+ * unavailable groups hide tools). Without the seam: always true.
  */
 function seamAdmits(spec: AnyToolSpec, t: ToolDeps): boolean {
-  const seamed = t.services !== undefined ? servicesOrNull(t, t.services) : stateOf(t).seamed;
-  if (t.services === undefined && seamed === null) return true;
-  return spec.legacyFamilies.some((f) => t.deps.cfg.effective[f] === true && seamed?.[GROUP_OF[f]] != null);
+  const seamed = stateOf(t).seamed;
+  if (seamed === null) return true;
+  return spec.legacyFamilies.some((f) => t.deps.cfg.effective[f] === true && seamed[GROUP_OF[f]] != null);
 }
 
 // ----- steps 1-5: everything before idempotency, quota, lease or network -----
@@ -636,7 +633,7 @@ function prepare(spec: AnyToolSpec, args: unknown, t: ToolDeps, s: CallState): P
 function callFor(t: ToolDeps, s: CallState, target: VisibleBinding | null, sctx: ServiceContext): ToolCall {
   return {
     deps: s.deps, sctx, scope: t.scope, target, log: t.deps.log,
-    legacyService: <G extends LegacyGroup>(g: G) => legacyService(t, s, g),
+    entry: <G extends EntryGroup>(g: G) => entryOf(s, g),
   };
 }
 
@@ -846,7 +843,7 @@ function allSpecs(): readonly AnyToolSpec[] {
  * named error in test mode and is left out (logged) in a deployed Worker. `only` restricts it to one category.
  */
 export function registerCategoryTools(server: McpServer, t: ToolDeps, only?: CategoryName): void {
-  if (t.services === undefined && LISTING_ORDER.some((f) => t.deps.cfg.effective[f] === true)) stateOf(t);
+  if (LISTING_ORDER.some((f) => t.deps.cfg.effective[f] === true)) stateOf(t);
   for (const spec of allSpecs()) {
     if (only !== undefined && spec.category !== only) continue;
     const problem = specProblem(spec);

@@ -37,8 +37,8 @@ Only the outermost I/O is replaced:
 The I/O fakes enter through the documented test seam, `app.ts` `__setCallDepsForTest` (test mode only). The tool layer
 still builds its own per-call dependencies and service state (the observe-mode checked egress, the realm check); the
 installed function receives the app's dependencies and changes only `deps.egress` (the real egress over the fakes) and
-`deps.now`. No production code path is bypassed. No end-to-end test uses the fake-services seam
-(`__setServicesFactoryForTest`, which a later clean-up step removes).
+`deps.now`. No production code path is bypassed. No end-to-end test uses the fake-entries seam
+(`__setEntriesForTest` in `src/gateway/tools.ts`).
 
 Each scenario (`World.create()`) also gets the following:
 

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { secretFingerprint } from '../../../src/core/secrets';
 import { BridgeError } from '../../../src/core/errors';
 import { LIMITS } from '../../../src/core/limits';
-import { encodeFolderCache } from '../../../src/mail/imap/folders';
+import { encodeFolderCache } from '../../../src/protocols/imap/folders';
 import { FOLDER_CACHE_TTL_SEC, submitSmtp, withImapSession, type SmtpSubmission } from '../../../src/mail/session';
 import { FakeClock, FakeState } from '../../fakes/fake-state';
 import type { ScriptStep } from '../../fakes/scripted-transport';

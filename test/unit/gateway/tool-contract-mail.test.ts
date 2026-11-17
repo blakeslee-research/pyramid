@@ -17,7 +17,7 @@ import { encodeGlobalId, translateStoredV1 } from '../../../src/gateway/ids';
 import { packMailboxLocal } from '../../../src/protocols/imap/local-id';
 import { NESTED_MIXED } from '../../fixtures/mail/mime/messages';
 import { smallMessage } from '../../fixtures/mail/service/originals';
-import { FAKE_IDS, fakeEnvelope } from '../../fakes/fake-services';
+import { FAKE_IDS, fakeEnvelope } from '../../fakes/fake-entries';
 import { bytes, caught, UV } from '../mail/helpers';
 import { container, envelopeOf, fakeConnector, fetchedAttachment, recordingContext, type Reply } from '../categories/mail/read-fakes';
 import { callTool, enveloped, errorOf, harness, listTools, resetSeam } from '../mcp/helpers';
@@ -247,7 +247,7 @@ describe('the entry serves its own account only (a second account of one connect
   const target = (account: string, connector: string) => ({ account, label: 'Second', tags: [], address: null, category: 'mail', binding: { connector }, ops: {}, readOnly: false, draftOnly: false });
   const callFor = (account: string, connector: string) => {
     const reached: string[] = [];
-    const call = { target: target(account, connector), legacyService: (g: string) => { reached.push(g); return {}; } };
+    const call = { target: target(account, connector), entry: (g: string) => { reached.push(g); return {}; } };
     return { call: call as never, reached };
   };
   const send = { to: ['a@example.test'], subject: 's', body: 'b' };

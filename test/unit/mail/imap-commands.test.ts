@@ -6,7 +6,7 @@ import {
   buildStatus, buildUidCopy, buildUidExpunge, buildUidFetchBody, buildUidFetchSize, buildUidFetchSummaries, buildUidMove,
   buildUidSearch, buildUidStoreDeleted, buildUidStoreFlags, imapDate, isAtom, mailbox, plainInitialResponse, quoted,
   renderCommand, uidSet, type CommandPart, type SearchCriteria,
-} from '../../../src/mail/imap/commands';
+} from '../../../src/protocols/imap/commands';
 import { prng } from '../../fixtures/mail/imap/search';
 
 const enc = new TextEncoder();

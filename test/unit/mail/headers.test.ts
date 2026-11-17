@@ -5,7 +5,7 @@ import { BridgeError } from '../../../src/core/errors';
 import {
   bareAddresses, encodeWords, formatAddressHeader, formatDate, formatHeader, isMessageId, needsEncoding, newMessageId,
   safeDisplayName, sanitizeHeaderValue, validMessageId, validMessageIdList, type HeaderName,
-} from '../../../src/mail/mime/headers';
+} from '../../../src/protocols/mime/headers';
 
 describe('sanitizeHeaderValue', () => {
   it('turns every C0/C1 control (CR, LF, NUL, TAB, DEL, NEL) and U+2028/9 into a space, collapses and trims', () => {

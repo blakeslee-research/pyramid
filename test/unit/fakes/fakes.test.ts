@@ -5,7 +5,7 @@ import {
 } from '@simplewebauthn/server';
 import { BridgeError } from '../../../src/core/errors';
 import { StreamReader, StreamWriter } from '../../../src/core/transport';
-import { createFakeServices, FAKE_IDS } from '../../fakes/fake-services';
+import { createFakeEntries, FAKE_IDS } from '../../fakes/fake-entries';
 import { FakeClock, FakeState } from '../../fakes/fake-state';
 import { ScriptedConnector, ScriptedTransport } from '../../fakes/scripted-transport';
 import { SoftAuthenticator } from '../../fakes/soft-authenticator';
@@ -182,18 +182,18 @@ describe('FakeState', () => {
   });
 });
 
-describe('fake services', () => {
+describe('fake entries', () => {
   it('records calls and honours overrides', async () => {
-    const f = createFakeServices();
+    const f = createFakeEntries();
     const res = await f.mail.send({ to: ['friend@example.org'], subject: 's', body: 'b' });
     expect(res.disposition).toBe('sent');
     f.calendar.impl.getEvent = async () => { throw new BridgeError('not_found'); };
     await expect(f.calendar.getEvent(FAKE_IDS.event)).rejects.toMatchObject({ code: 'not_found' });
     expect(f.callsTo('mail', 'send')).toHaveLength(1);
     const t = createTestDeps({ env: { CAP_CONTACTS_READ: 'false', CAP_CONTACTS_WRITE: 'false' } });
-    const services = f.factory()(t.deps, t.sctx);
-    expect(services.contacts).toBeNull();
-    expect(services.mail).toBe(f.mail);
+    const entries = f.factory()(t.deps, t.sctx);
+    expect(entries.contacts).toBeNull();
+    expect(entries.mail).toBe(f.mail);
   });
 });
 

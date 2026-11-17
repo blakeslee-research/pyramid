@@ -7,10 +7,10 @@
 // first result back, not a second move to a different folder, and the replay must not even look at the setting. A NEW call
 // (a new key) after the flip follows the setting.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { __setServicesFactoryForTest } from '../../../src/app';
+import { __setEntriesForTest } from '../../../src/gateway/tools';
 import { encodeMessageId } from '../../../src/core/ids';
-import { createMailService } from '../../../src/mail/service';
-import { createFakeServices } from '../../fakes/fake-services';
+import { createIcloudMailEntry as createMailService } from '../../../src/categories/mail/entry';
+import { createFakeEntries } from '../../fakes/fake-entries';
 import { callTool, CLIENT_ID, enveloped, resetSeam, v2Of, type Harness as McpHarness } from '../mcp/helpers';
 import {
   copyMove, expectLeasesReleased, fetchSummaries, harness, imapCommands, imapLogin, logout, open, pinUuid, Tags, UV, TRASH_UV, type Harness,
@@ -36,8 +36,8 @@ function toolHarness(h: Harness): McpHarness {
     killSwitch: false, circuit: { open: false, consecutiveFailures: 0, openedAt: null }, oauthClientId: CLIENT_ID,
     hasCredentials: true, connectArmedUntil: null,
   };
-  __setServicesFactoryForTest((deps, sctx) => ({ mail: createMailService(deps, sctx), calendar: null, contacts: null, m365: null, gmail: null }));
-  return { ...h, fake: createFakeServices(), bodies: [] };
+  __setEntriesForTest((deps, sctx) => ({ mail: createMailService(deps, sctx), calendar: null, contacts: null, m365: null, gmail: null }));
+  return { ...h, fake: createFakeEntries(), bodies: [] };
 }
 
 describe('mail_update remove: an idempotent replay returns the stored first result', () => {

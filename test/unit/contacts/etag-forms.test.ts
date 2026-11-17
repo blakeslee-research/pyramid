@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { BridgeError } from '../../../src/core/errors';
 import { decodePathId, encodePathId } from '../../../src/core/ids';
 import type { ContactsService } from '../../../src/core/services';
-import { createContactsService } from '../../../src/contacts/service';
+import { createContactsEntry as createContactsService } from '../../../src/categories/contacts/entry';
 import { FakeDav, type FakeEtagStyle } from '../../fakes/fake-dav';
 import { createTestDeps, TEST_PASSWORD, type TestDeps } from '../../fakes/test-deps';
 import { BRIDGE_CARD, simpleCard } from '../../fixtures/vcard/cards';

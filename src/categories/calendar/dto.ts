@@ -395,7 +395,7 @@ export type CalendarConnectorErrorDto = z.output<typeof CalendarConnectorErrorDt
 // below the handle retries reads as today). The HOME is per connector instance (one instance per tool call): the first
 // method that needs it acquires it with the old method's semantics (listCalendars with withHome, every other method with
 // getHome: the cache read, then on a miss the `principal` and `home-set` PROPFINDs and the 24 h cache write, exactly as
-// src/protocols/dav/discovery.ts at the base), and every later method of the instance reuses it without reading the
+// src/protocols/dav/discovery.ts at the base, deleted in D6c), and every later method of the instance reuses it without reading the
 // cache again, which is the old code's single home acquisition per call. A method that validates a path does so against
 // the home AFTER acquiring it, as the old code did. An id is decoded (decodePathId) BEFORE containerOf, probeCalendar or
 // any other path method is called, and the category passes '' for an id it could not decode, so the invalid-id error

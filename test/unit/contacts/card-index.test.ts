@@ -6,7 +6,7 @@ import {
   groupNamesFor, matchesQuery, normalizeSearch, parseSummary, prepareQuery, summarize, syncIndex, type PersonSummary,
 } from '../../../src/categories/contacts/index';
 import { runContactsCall } from '../../../src/gateway/contacts-call';
-import { DavClient } from '../../../src/dav/client';
+import { DavClient } from '../../../src/protocols/dav/client';
 import { davCircuitPort, LEGACY_ACCOUNT } from '../../../src/gateway/account-state';
 import { FakeDav } from '../../fakes/fake-dav';
 import { FakeState } from '../../fakes/fake-state';

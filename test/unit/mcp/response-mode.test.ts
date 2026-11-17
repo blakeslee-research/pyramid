@@ -12,8 +12,6 @@
 import { createMcpHandler, McpServer, type AuthInfo } from '@modelcontextprotocol/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { createServices } from '../../../src/services/registry';
-import { makeServiceContext } from '../../../src/core/context';
 import { BridgeError } from '../../../src/core/errors';
 import { MCP_MAX_BODY_BYTES, normalizeMcpRequest } from '../../../src/mcp/compat';
 import { createMcpApiHandler } from '../../../src/mcp/handler';
@@ -194,11 +192,7 @@ async function observe(res: Response, exchange: boolean): Promise<Observed> {
 function freshServer(cell: Cell): { h: Harness; toolDeps: ToolDeps; authInfo: AuthInfo } {
   const h = harness({ now: () => FIXED_NOW });
   cell.setup?.(h);
-  let services: ReturnType<typeof createServices> | undefined;
-  const toolDeps: ToolDeps = {
-    deps: h.deps, scope: h.scope, nonce: NONCE,
-    services: () => (services ??= createServices(h.deps, makeServiceContext(h.scope, h.deps.log))),
-  };
+  const toolDeps: ToolDeps = { deps: h.deps, scope: h.scope, nonce: NONCE };
   const authInfo: AuthInfo = { token: 'tok-abc', clientId: 'client-own-1', scopes: ['mcp'], resource: new URL('https://bridge.test/mcp') };
   return { h, toolDeps, authInfo };
 }

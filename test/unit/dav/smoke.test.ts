@@ -3,18 +3,22 @@
 import { describe, expect, it } from 'vitest';
 import { secretFingerprint } from '../../../src/core/secrets';
 import { BridgeError } from '../../../src/core/errors';
-import { DavClient } from '../../../src/dav/client';
+import { DavClient } from '../../../src/protocols/dav/client';
 import { davCircuitPort, LEGACY_ACCOUNT } from '../../../src/gateway/account-state';
-import { discoverHome, type DavHome } from '../../../src/dav/discovery';
-import { isValidHref, pathFromHref, resolveResourcePath } from '../../../src/dav/href';
-import { hasResourceType, parseMultistatus, propOk } from '../../../src/dav/multistatus';
-import { el, NS, parseXml, renderXml } from '../../../src/dav/xml';
+import { discoverHome as discoverFrozen, type DavHome } from '../../oracle/dav-discovery-head'; // D6c: the discovery module is deleted; its frozen copy serves this smoke test
+import { isValidHref, pathFromHref, resolveResourcePath } from '../../../src/protocols/dav/href';
+import { hasResourceType, parseMultistatus, propOk } from '../../../src/protocols/dav/multistatus';
+import { el, NS, parseXml, renderXml } from '../../../src/protocols/dav/xml';
 import { FakeDav } from '../../fakes/fake-dav';
 import { createTestDeps, TEST_PASSWORD, type TestDeps } from '../../fakes/test-deps';
 
 function client(t: TestDeps, service: 'caldav' | 'carddav'): DavClient {
   return new DavClient({ egress: t.egress, service, circuit: davCircuitPort(t.deps.state, LEGACY_ACCOUNT, () => secretFingerprint(t.env, 'APPLE_APP_PASSWORD')), log: t.log, sctx: t.sctx });
 }
+
+/** The frozen discovery is typed against the frozen client class (private members make the two distinct types); it only calls the public methods the live client has too. */
+const discoverHome = (c: DavClient, service: 'caldav' | 'carddav', state: Parameters<typeof discoverFrozen>[2]): Promise<DavHome> =>
+  discoverFrozen(c as unknown as Parameters<typeof discoverFrozen>[0], service, state);
 
 const LIST_BODY = renderXml(
   el(NS.DAV, 'propfind', [el(NS.DAV, 'prop', [el(NS.DAV, 'resourcetype'), el(NS.DAV, 'displayname'), el(NS.ICAL, 'calendar-order')])]),

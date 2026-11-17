@@ -134,7 +134,7 @@
 //    call ended (internal{session_closed}).
 //
 // TEST SEAM: __setMailConnectorsForTest(table) overlays connector manifests by id, for both entry points; inert outside
-// test mode (the guarded pattern of src/app.ts and src/services/registry.ts, pinned by test/security/source-scan.test.ts).
+// test mode (the guarded pattern of src/app.ts and src/gateway/tools.ts, pinned by test/security/source-scan.test.ts).
 import type { AppDeps, ServiceContext } from '../core/context';
 import type { Logger, LogFields } from '../core/log';
 import type { GatewayAccount, GatewayBinding } from '../config/schema';

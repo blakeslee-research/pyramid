@@ -6,7 +6,7 @@ import { BridgeError } from '../../../src/core/errors';
 import { decodeCursor, encodeM365MessageId } from '../../../src/core/ids';
 import { LIMITS } from '../../../src/core/limits';
 import { forgetLinkedAccessTokens } from '../../../src/linked/access';
-import { createGraphMailService } from '../../../src/linked/graph';
+import { createGraphMailEntry as createGraphMailService } from '../../../src/categories/mail/entry';
 import { openToken } from '../../../src/gateway/oauth/seal';
 import { FakeLinked, json, LINKED_ENV, linkDirect, M365_ADDRESS, M365_SECRET, rawMessage } from '../../fakes/fake-linked';
 import { createTestDeps, type TestDeps } from '../../fakes/test-deps';

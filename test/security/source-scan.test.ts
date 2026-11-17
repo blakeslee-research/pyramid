@@ -21,33 +21,15 @@ const FILES: ReadonlyMap<string, string> = SRC_FILES;
 
 const NO_CLOUDFLARE_DIRS = ['src/core/', 'src/dav/', 'src/mail/', 'src/calendar/', 'src/contacts/', 'src/linked/', 'src/config/', 'src/protocols/'];
 /**
- * GATEWAY-DESIGN P4a: the protocol code moved to src/protocols/; each old path keeps a re-export shim (old file → the
- * module it re-exports) until the tool-surface phase. Tests import the shims; nothing under src/ may.
+ * GATEWAY-DESIGN P4a: the protocol code moved to src/protocols/; each old path kept a re-export shim until the tool-surface
+ * phase. D6c deleted all 21 (and the D6b facade shims); these are the module paths they had, kept ONLY so that an import of
+ * one from src/ is still flagged (it could not resolve anyway; the rule stops a shim from being quietly re-created).
  */
-export const SHIMS: ReadonlyMap<string, string> = new Map([
-  ['src/mail/imap/client.ts', 'src/protocols/imap/client'], ['src/mail/imap/commands.ts', 'src/protocols/imap/commands'],
-  ['src/mail/imap/folders.ts', 'src/protocols/imap/folders'], ['src/mail/imap/parser.ts', 'src/protocols/imap/parser'],
-  ['src/mail/imap/utf7.ts', 'src/protocols/imap/utf7'], ['src/mail/smtp/client.ts', 'src/protocols/smtp/client'],
-  ['src/mail/mime/compose.ts', 'src/protocols/mime/compose'], ['src/mail/mime/headers.ts', 'src/protocols/mime/headers'],
-  ['src/mail/mime/parse.ts', 'src/protocols/mime/parse'], ['src/dav/client.ts', 'src/protocols/dav/client'],
-  ['src/dav/discovery.ts', 'src/protocols/dav/discovery'], ['src/dav/href.ts', 'src/protocols/dav/href'],
-  ['src/dav/multistatus.ts', 'src/protocols/dav/multistatus'], ['src/dav/xml.ts', 'src/protocols/dav/xml'],
-  ['src/calendar/ical-map.ts', 'src/protocols/ical/ical-map'], ['src/calendar/recurrence.ts', 'src/protocols/ical/recurrence'],
-  ['src/calendar/rrule-safety.ts', 'src/protocols/ical/rrule-safety'], ['src/calendar/vtimezone.ts', 'src/protocols/ical/vtimezone'],
-  ['src/contacts/vcard.ts', 'src/protocols/vcard/vcard'], ['src/contacts/vcard-map.ts', 'src/protocols/vcard/vcard-map'],
-  ['src/linked/common.ts', 'src/protocols/mailrest/common'],
-]);
-const SHIM_MODULES: ReadonlySet<string> = new Set([...SHIMS.keys()].map((f) => f.replace(/\.ts$/, '')));
-/**
- * D6b stage 1 (TEMPORARY, emptied in stage 3 when the files are deleted): the facade modules whose bodies moved, statement for
- * statement, to the category entries and tool specs. Each is now ONLY `export { … } from '<its target>';` (the names it always
- * exported, so the ~75 tests that import these paths run unchanged against the moved code). Unlike SHIMS, src/ code still
- * imports some of them (the service registry's constructors) until stage 3, so they are not in SHIM_MODULES.
- */
-export const FACADE_SHIMS: ReadonlyMap<string, string> = new Map([
-  ['src/mail/service.ts', 'src/categories/mail/entry'], ['src/linked/graph.ts', 'src/categories/mail/entry'], ['src/linked/gmail.ts', 'src/categories/mail/entry'],
-  ['src/calendar/service.ts', 'src/categories/calendar/entry'], ['src/contacts/service.ts', 'src/categories/contacts/entry'],
-  ['src/mcp/tools/mail.ts', 'src/categories/mail/tools'], ['src/mcp/tools/calendar.ts', 'src/categories/calendar/tools'], // src/mcp/tools/contacts.ts is `export {};` (no helper was imported elsewhere): not a re-export
+const RETIRED_SHIM_MODULES: ReadonlySet<string> = new Set([
+  'src/mail/imap/client', 'src/mail/imap/commands', 'src/mail/imap/folders', 'src/mail/imap/parser', 'src/mail/imap/utf7', 'src/mail/smtp/client',
+  'src/mail/mime/compose', 'src/mail/mime/headers', 'src/mail/mime/parse', 'src/dav/client', 'src/dav/discovery', 'src/dav/href', 'src/dav/multistatus',
+  'src/dav/xml', 'src/calendar/ical-map', 'src/calendar/recurrence', 'src/calendar/rrule-safety', 'src/calendar/vtimezone', 'src/contacts/vcard',
+  'src/contacts/vcard-map', 'src/linked/common',
 ]);
 /** The third-party packages protocol code uses (P4a: exactly what the moved files imported). */
 const PROTOCOL_PACKAGES: ReadonlySet<string> = new Set(['ical.js', 'fast-xml-parser', 'postal-mime']);
@@ -114,7 +96,7 @@ export function scanFile(file: string, src: string): Violation[] {
       v.push({ file, line: imp.line, rule: 'imports src/contacts' });
     }
     // P4a: nothing under src/ imports a re-export shim, so the bundle never contains one.
-    if (imp.spec.startsWith('.') && SHIM_MODULES.has(resolved)) v.push({ file, line: imp.line, rule: `imports the shim ${resolved}` });
+    if (imp.spec.startsWith('.') && RETIRED_SHIM_MODULES.has(resolved)) v.push({ file, line: imp.line, rule: `imports the shim ${resolved}` });
     // P4a layering: protocol code imports only src/core/*, other protocol modules and its pinned packages.
     if (file.startsWith('src/protocols/')) {
       const ok = imp.spec.startsWith('.') ? resolved.startsWith('src/core/') || resolved.startsWith('src/protocols/') : PROTOCOL_PACKAGES.has(imp.spec);
@@ -166,28 +148,13 @@ export function scanFile(file: string, src: string): Violation[] {
 }
 
 /**
- * P4a shim rule: every pinned shim is exactly `export * from '<relative path to its module>';` (comments aside) and its
- * module exists; no other file under src/ consists solely of re-exports, so an unregistered shim cannot appear.
+ * P4a shim rule, as kept by D6c: no file under src/ consists solely of re-exports (the pinned shims and facade shims are gone, so
+ * none is registered and any new one is reported).
  */
 export function shimProblems(files: ReadonlyMap<string, string>): string[] {
   const out: string[] = [];
-  for (const [shim, target] of SHIMS) {
-    const src = files.get(shim);
-    if (src === undefined) { out.push(`${shim}: missing`); continue; }
-    if (stripSource(src).noComments.trim() !== `export * from '${relativeSpec(shim, target)}';`) out.push(`${shim}: not exactly a re-export of ${target}`);
-    if (!files.has(`${target}.ts`)) out.push(`${shim}: target ${target}.ts missing`);
-  }
-  // D6b stage 1: each facade shim is nothing but `export { … } from` its one target (any names), and its target exists.
-  for (const [shim, target] of FACADE_SHIMS) {
-    const src = files.get(shim);
-    if (src === undefined) { out.push(`${shim}: missing`); continue; }
-    const noComments = stripSource(src).noComments;
-    const from = [...noComments.matchAll(/\bfrom\s*(['"])([^'"\n]+)\1/g)].map((m) => resolveSpec(shim, m[2]!));
-    if (!isReexportOnly(noComments) || from.length === 0 || from.some((t) => t !== target)) out.push(`${shim}: not only a re-export from ${target}`);
-    if (!files.has(`${target}.ts`)) out.push(`${shim}: target ${target}.ts missing`);
-  }
   for (const [file, src] of files) {
-    if (!SHIMS.has(file) && !FACADE_SHIMS.has(file) && isReexportOnly(stripSource(src).noComments)) out.push(`${file}: an unregistered re-export-only module`);
+    if (isReexportOnly(stripSource(src).noComments)) out.push(`${file}: an unregistered re-export-only module`);
   }
   return out;
 }
@@ -378,7 +345,7 @@ describe('source rules hold for every file in src/', () => {
     const dirs = ['src/protocols/dav/', 'src/dav/', 'src/calendar/', 'src/contacts/'];
     // D6b stage 1: the two entries (the moved facade bodies) are scoped like the services they were.
     const scoped = [...FILES].filter(([f]) => dirs.some((d) => f.startsWith(d)) || f === 'src/categories/calendar/entry.ts' || f === 'src/categories/contacts/entry.ts');
-    expect(scoped.length).toBeGreaterThan(10);
+    expect(scoped.length).toBeGreaterThan(8); // D6c: the shims and protocols/dav/discovery.ts are gone: 7 files under protocols/dav + the 2 entries = 9 (was > 10)
     for (const [f, src] of scoped) {
       const s = stripSource(src);
       expect(importsOf(s.noComments).map((r) => resolveSpec(f, r.spec)), f).not.toContain('src/core/credentials');
@@ -386,9 +353,11 @@ describe('source rules hold for every file in src/', () => {
     }
   });
 
-  it('every pinned P4a shim is exactly `export * from` its module, and no other file is re-export-only', () => {
-    expect(SHIMS.size).toBe(21);
-    expect(FACADE_SHIMS.size).toBe(7); // D6b stage 1 (temporary): the five facades and the two tool modules that still re-export helpers
+  it('no file under src/ is re-export-only (D6c: the 21 P4a shims and the D6b facade shims are deleted, none is registered)', () => {
+    expect(RETIRED_SHIM_MODULES.size).toBe(21);
+    for (const m of RETIRED_SHIM_MODULES) expect(FILES.has(`${m}.ts`), m).toBe(false);
+    for (const f of ['src/mail/service.ts', 'src/linked/graph.ts', 'src/linked/gmail.ts', 'src/calendar/service.ts', 'src/contacts/service.ts',
+      'src/mcp/tools/mail.ts', 'src/mcp/tools/calendar.ts', 'src/mcp/tools/contacts.ts', 'src/protocols/dav/discovery.ts']) expect(FILES.has(f), f).toBe(false);
     expect(shimProblems(FILES)).toEqual([]);
   });
 
@@ -398,7 +367,7 @@ describe('source rules hold for every file in src/', () => {
     for (const [file, src] of FILES) {
       for (const r of importsOf(stripSource(src).noComments)) {
         if (file.startsWith('src/protocols/') && !r.spec.startsWith('.')) packages.add(r.spec);
-        if (r.spec.startsWith('.') && SHIM_MODULES.has(resolveSpec(file, r.spec))) shimImports++;
+        if (r.spec.startsWith('.') && RETIRED_SHIM_MODULES.has(resolveSpec(file, r.spec))) shimImports++;
       }
     }
     expect(shimImports).toBe(0);
@@ -553,21 +522,13 @@ describe('the scanner itself (precision)', () => {
     expect(rules('src/mail/x.ts', "import { z } from 'zod';")).toEqual([]);
   });
 
-  it('the shim rule rejects a shim that does anything else, a missing target, and an unregistered re-export module', () => {
+  it('the re-export rule reports any re-export-only module under src/ (D6c: no shim is registered any more)', () => {
     const base = new Map(FILES);
     expect(shimProblems(base)).toEqual([]);
     expect(relativeSpec('src/mail/imap/client.ts', 'src/protocols/imap/client')).toBe('../../protocols/imap/client');
     expect(relativeSpec('src/linked/common.ts', 'src/protocols/mailrest/common')).toBe('../protocols/mailrest/common');
-    const withShim = (src: string): string[] => shimProblems(new Map([...base, ['src/dav/href.ts', src]]));
-    expect(withShim("// P4a shim\nexport * from '../protocols/dav/href';\n")).toEqual([]);
-    for (const src of ["export * from '../protocols/dav/xml';", "export * from '../protocols/dav/href';\nexport const x = 1;",
-      "export { isValidPath } from '../protocols/dav/href';", "export * from '../protocols/dav/href'", "import '../protocols/dav/href';"]) {
-      expect(withShim(src), src).toEqual(['src/dav/href.ts: not exactly a re-export of src/protocols/dav/href']);
-    }
-    const noTarget = new Map(base);
-    noTarget.delete('src/protocols/dav/href.ts');
-    expect(shimProblems(noTarget)).toEqual(['src/dav/href.ts: target src/protocols/dav/href.ts missing']);
-    for (const src of ["export * from '../protocols/dav/href';", "export { a, type B } from './a';\nexport * as ns from './b'", "export type { T } from './t';"]) {
+    for (const src of ["export * from '../protocols/dav/href';", "// P4a shim\nexport * from '../protocols/dav/href';\n", "export { a, type B } from './a';\nexport * as ns from './b'",
+      "export type { T } from './t';", "export { isValidPath } from '../protocols/dav/href';"]) {
       expect(shimProblems(new Map([...base, ['src/mail/x.ts', src]])), src).toEqual(['src/mail/x.ts: an unregistered re-export-only module']);
     }
     for (const src of ["export { a } from './a';\nexport const b = 1;", "export {};", '']) {
@@ -1525,7 +1486,7 @@ describe('no server-initiated MCP messages under src/ (keeps the MCP response mo
   });
 
   it('is not vacuous: it scans the MCP files, and those files really use the library (so the rule sees real code)', () => {
-    for (const f of ['src/mcp/handler.ts', 'src/mcp/server.ts', 'src/mcp/tools/account.ts', 'src/mcp/tools/mail.ts']) expect(FILES.has(f), f).toBe(true);
+    for (const f of ['src/mcp/handler.ts', 'src/mcp/server.ts', 'src/mcp/tools/account.ts', 'src/mcp/tools/accounts.ts']) expect(FILES.has(f), f).toBe(true); // D6c: src/mcp/tools/mail.ts is deleted
     expect(stripSource(FILES.get('src/mcp/handler.ts')!).code).toMatch(/createMcpHandler\(/);
     expect(stripSource(FILES.get('src/mcp/server.ts')!).code).toMatch(/server\.registerTool\(/);
     // The names are the ones in @modelcontextprotocol/server 2.4.0's types (Server, McpServer, ServerContext, handler.notify).
@@ -1617,7 +1578,7 @@ describe('the server-message rule itself (precision)', () => {
     ];
 
     it('flags every notify spelling in every MCP file', () => {
-      for (const f of ['src/mcp/tools/mail.ts', 'src/mcp/server.ts', 'src/mcp/handler.ts', 'src/mcp/render.ts']) {
+      for (const f of ['src/mcp/tools/accounts.ts', 'src/mcp/server.ts', 'src/mcp/handler.ts', 'src/mcp/render.ts']) {
         for (const src of SENDS) expect(hits(src, f), `${f}: ${src}`).toBeGreaterThan(0);
       }
     });
@@ -1846,15 +1807,14 @@ describe('test seams stay inert in a deployed Worker (test-seam rule)', () => {
     for (const [file, src] of FILES) for (const h of testHooksOf(stripSource(src).code)) found.push(`${file} ${h.name}`);
     expect(found.sort()).toEqual([
       'src/app.ts __setCallDepsForTest', // D6b stage 1: the tool layer's deps seam (the e2e helpers' seam), forwarded to src/gateway/tools.ts
-      'src/app.ts __setFrontFactoryForTest', 'src/app.ts __setServicesFactoryForTest', // D6b stage 1: kept for the fakes of the existing tool tests (gone in stage 3)
-      'src/categories/calendar/entry.ts __setIcsMutatorForTest', // D6b stage 1: moved with the facade body (src/calendar/service.ts re-exports it)
+      'src/app.ts __setFrontFactoryForTest', // D6c: src/app.ts __setServicesFactoryForTest is gone (the fakes go through src/gateway/tools.ts __setEntriesForTest)
+      'src/categories/calendar/entry.ts __setIcsMutatorForTest', // D6b stage 1: moved with the facade body
       'src/config/load.ts __setGatewayConfigForTest',
       'src/gateway/calendar-call.ts __setCalendarConnectorsForTest', // D4c-calendar: the calendar call entry's manifest overlay
       'src/gateway/call-context.ts __setMailConnectorsForTest',
       'src/gateway/contacts-call.ts __setContactsConnectorsForTest', // D4c-contacts: the contacts call entry's manifest overlay
-      'src/gateway/tools.ts __setCallDepsForTest', 'src/gateway/tools.ts __setServicesSeamForTest', // D6b stage 1: the tool layer's seams (the second only for the fakes, gone in stage 3)
+      'src/gateway/tools.ts __setCallDepsForTest', 'src/gateway/tools.ts __setEntriesForTest', // D6c: the tool layer's seams (the second replaces __setServicesSeamForTest: the per-request entries, for the fakes)
       'src/protocols/ical/rrule-safety.ts __clearRuleCacheForTest',
-      'src/services/registry.ts __setServicesOverride',
     ]);
     const ds = stripSource(FILES.get('src/state/bridge-state.ts')!).code;
     expect([...ds.matchAll(/\bthis\s*\.\s*clock\s*\(/g)]).toHaveLength(1);
@@ -2055,8 +2015,8 @@ describe('the tool-registration rule itself (precision)', () => {
       '\\u0072egisterBridgeTool(server, t, spec);', '\\u{72}egisterBridgeTool(server, t, spec);', 'registerBridge\\u0054ool(server, t, spec);',
       "srv['\\u0072egisterBridgeTool'](server, t, spec);", "srv['register\\x42ridgeTool'](server, t, spec);",
     ];
-    for (const file of ['src/connectors/icloud-mail/index.ts', 'src/connectors/imap/manifest.ts', 'src/categories/mail/tools.ts', 'src/categories/mail/module.ts', 'src/services/registry.ts',
-      'src/gateway/kit.ts', 'src/mcp/tools/mail.ts', 'src/mcp/render.ts', 'src/mcp/tools/index.ts', 'src/mcp/tools/new-category.ts', 'src/app.ts']) {
+    for (const file of ['src/connectors/icloud-mail/index.ts', 'src/connectors/imap/manifest.ts', 'src/categories/mail/tools.ts', 'src/categories/mail/module.ts',
+      'src/gateway/kit.ts', 'src/mcp/render.ts', 'src/mcp/tools/index.ts', 'src/mcp/tools/new-category.ts', 'src/app.ts']) {
       mustFlag(SPELLINGS.map((s) => [s, file] as const), 'registerBridgeTool');
     }
   });
@@ -2090,12 +2050,12 @@ describe('the tool-registration rule itself (precision)', () => {
   });
 
   it('flags a value import of the server module from any file outside the pinned importers, and a direct library registration anywhere but server.ts', () => {
-    for (const file of ['src/gateway/kit.ts', 'src/mcp/tools/mail.ts', 'src/connectors/imap/index.ts', 'src/categories/mail/tools.ts', 'src/services/registry.ts', 'src/mcp/render.ts', 'src/app.ts']) {
+    for (const file of ['src/gateway/kit.ts', 'src/mcp/tools/accounts.ts', 'src/connectors/imap/index.ts', 'src/categories/mail/tools.ts', 'src/mcp/render.ts', 'src/app.ts']) {
       const to = relativeSpec(file, SERVER_MODULE);
       mustFlag([[`import { buildServer } from '${to}';`, file], [`import { READ_ONLY } from '${to}.ts';`, file], [`const m = await import('${to}');`, file]],
         'value import of src/mcp/server outside the pinned importers');
     }
-    for (const file of [TOOL, 'src/mcp/handler.ts', 'src/gateway/kit.ts', 'src/connectors/imap/index.ts', 'src/categories/mail/tools.ts', 'src/services/registry.ts']) {
+    for (const file of [TOOL, 'src/mcp/handler.ts', 'src/gateway/kit.ts', 'src/connectors/imap/index.ts', 'src/categories/mail/tools.ts']) {
       mustFlag([
         ['server.registerTool(name, cfg, h);', file], ['await server.server.setRequestHandler(schema, h);', file], ["server['registerTool'](name, cfg, h);", file],
         ['const { registerTool } = server;', file], ['const f = server.registerTool.bind(server);', file], ["server['regis\\u0074erTool'](name, cfg, h);", file], ['server.setRequestHandler(s, h);', 'src/mcp/server.ts'],
@@ -2281,7 +2241,7 @@ describe('the gateway network rule itself (precision)', () => {
       'const x = a?.self; const y = a.window?.size; const z = a?.global;',
     ]) { expect(hits(src), src).toEqual([]); n++; }
     // Other directories are not this rule's scope (the first rule of this file covers them).
-    for (const file of ['src/auth/x.ts', 'src/core/egress.ts', 'src/mcp/server.ts', 'src/gatewayx/y.ts', 'src/connectors/imap/index.ts', 'src/services/registry.ts']) { expect(hits('await fetch(u); globalThis.fetch(u);', file), file).toEqual([]); n++; }
+    for (const file of ['src/auth/x.ts', 'src/core/egress.ts', 'src/mcp/server.ts', 'src/gatewayx/y.ts', 'src/connectors/imap/index.ts']) { expect(hits('await fetch(u); globalThis.fetch(u);', file), file).toEqual([]); n++; }
     expect(n).toBeGreaterThanOrEqual(30);
   });
 
@@ -2489,16 +2449,16 @@ describe('reach: the handles, the inspectors and the category kit have only thei
     // order) happens to reach it first through the Gmail facade. Which facade comes first does not matter: all three are
     // trusted service code, and what matters is that nothing else imports it.
     // D6b stage 1: the three facades' bodies are ONE module now (src/categories/mail/entry.ts), which is the only file that imports it
-    // besides the shared DAV wiring; the facades are re-export shims.
+    // besides the shared DAV wiring (D6c: the facade shims and the service registry are deleted).
     expect(live.get('src/gateway/call-context.ts')).toBe('src/categories/mail/entry.ts');
     expect([...FILES].filter(([f, s]) => valueTargets(FILES, f, s).some((r) => !r.typeOnly && r.target === 'src/gateway/call-context.ts')).map(([f]) => f).sort())
       .toEqual(['src/categories/mail/entry.ts', 'src/gateway/dav-call.ts']); // D4c-calendar: + the calendar call entry (its recorder and checked connector); D4c-contacts: the shared DAV wiring took that over
     // D4c-calendar: the calendar call entry is value-imported by the calendar facade alone; D4c-contacts: the contacts call
     // entry by the contacts facade alone, and the shared wiring (dav-call) by the two call entries alone.
     expect([...FILES].filter(([f, s]) => valueTargets(FILES, f, s).some((r) => !r.typeOnly && r.target === 'src/gateway/calendar-call.ts')).map(([f]) => f).sort())
-      .toEqual(['src/categories/calendar/entry.ts']); // D6b stage 1: the moved facade body (src/calendar/service.ts is a shim)
+      .toEqual(['src/categories/calendar/entry.ts']); // D6b stage 1: the moved facade body (D6c: the shim is deleted)
     expect([...FILES].filter(([f, s]) => valueTargets(FILES, f, s).some((r) => !r.typeOnly && r.target === 'src/gateway/contacts-call.ts')).map(([f]) => f).sort())
-      .toEqual(['src/categories/contacts/entry.ts']); // D6b stage 1: the moved facade body (src/contacts/service.ts is a shim)
+      .toEqual(['src/categories/contacts/entry.ts']); // D6b stage 1: the moved facade body (D6c: the shim is deleted)
     expect([...FILES].filter(([f, s]) => valueTargets(FILES, f, s).some((r) => !r.typeOnly && r.target === 'src/gateway/dav-call.ts')).map(([f]) => f).sort())
       .toEqual(['src/gateway/calendar-call.ts', 'src/gateway/contacts-call.ts']);
     // D4c-contacts: the shared DAV wiring (dav-call) is a pinned importer of both (REACH_PINS), but the breadth-first walk reaches
@@ -2522,7 +2482,7 @@ describe('reach: the handles, the inspectors and the category kit have only thei
     expect([...live.keys()].sort()).toEqual([
       'src/app.ts', 'src/auth/authorize.ts', 'src/auth/browser-js.ts', 'src/auth/edge.ts', 'src/auth/front.ts', 'src/auth/ip.ts',
       'src/auth/link-account.ts', 'src/auth/maintenance.ts', 'src/auth/owner.ts', 'src/auth/pages.ts', 'src/auth/passkey.ts', 'src/auth/provider.ts',
-      'src/auth/session.ts', 'src/auth/setup.ts', 'src/auth/token-guard.ts', 'src/calendar/service.ts',
+      'src/auth/session.ts', 'src/auth/setup.ts', 'src/auth/token-guard.ts',
       'src/categories/calendar/dto.ts', 'src/categories/calendar/entry.ts', 'src/categories/calendar/hooks.ts', 'src/categories/calendar/inspect.ts', 'src/categories/calendar/module.ts',
       'src/categories/calendar/ops/get.ts', 'src/categories/calendar/ops/list.ts', 'src/categories/calendar/ops/write.ts',
       'src/categories/calendar/present/icloud.ts', 'src/categories/calendar/tools.ts',
@@ -2537,7 +2497,7 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       'src/connectors/carddav/index.ts', 'src/connectors/carddav/manifest.ts', 'src/connectors/gmail-mail/index.ts', 'src/connectors/gmail-mail/manifest.ts',
       'src/connectors/graph-mail/index.ts', 'src/connectors/graph-mail/manifest.ts', 'src/connectors/icloud-calendar/index.ts', 'src/connectors/icloud-calendar/manifest.ts', 'src/connectors/icloud-contacts/index.ts', 'src/connectors/icloud-contacts/manifest.ts', 'src/connectors/icloud-mail/index.ts',
       'src/connectors/icloud-mail/manifest.ts', 'src/connectors/imap/index.ts', 'src/connectors/imap/manifest.ts',
-      'src/contacts/service.ts', 'src/core/address.ts', 'src/core/body-text.ts', 'src/core/config.ts', 'src/core/content.ts', 'src/core/context.ts',
+      'src/core/address.ts', 'src/core/body-text.ts', 'src/core/config.ts', 'src/core/content.ts', 'src/core/context.ts',
       'src/core/crypto.ts', 'src/core/egress.ts', 'src/core/errors.ts', 'src/core/etag.ts', 'src/core/gate.ts', 'src/core/http.ts',
       'src/core/idempotency.ts', 'src/core/ids.ts', 'src/core/intrinsics.ts', 'src/core/limits.ts', 'src/core/link-render.ts', 'src/core/list-unsubscribe.ts',
       'src/core/log.ts', 'src/core/policy.ts',
@@ -2549,7 +2509,7 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       'src/gateway/dto-common.ts', 'src/gateway/fanout.ts', 'src/gateway/handles.ts', 'src/gateway/hosts.ts', 'src/gateway/ids.ts', 'src/gateway/inspect.ts',
       'src/gateway/kit.ts', 'src/gateway/oauth/access.ts', 'src/gateway/oauth/providers.ts', 'src/gateway/oauth/seal.ts', 'src/gateway/quotas.ts', 'src/gateway/registry.ts',
       'src/gateway/resolve.ts', 'src/gateway/routes.ts', 'src/gateway/send.ts', 'src/gateway/session-scope.ts', 'src/gateway/sessions/imap.ts', 'src/gateway/sessions/smtp.ts', 'src/gateway/tools.ts',
-      'src/index.ts', 'src/linked/gmail.ts', 'src/linked/graph.ts', 'src/mail/service.ts', 'src/mcp/audit.ts', 'src/mcp/compat.ts',
+      'src/index.ts', 'src/mcp/audit.ts', 'src/mcp/compat.ts',
       'src/mcp/handler.ts', 'src/mcp/render.ts', 'src/mcp/schemas.ts', 'src/mcp/server.ts', 'src/mcp/tools/account.ts', 'src/mcp/tools/accounts.ts',
       'src/protocols/dav/caldav.ts', 'src/protocols/dav/carddav.ts', 'src/protocols/dav/client.ts',
       'src/protocols/dav/connector-io.ts',
@@ -2559,9 +2519,9 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       'src/protocols/imap/utf7.ts', 'src/protocols/mailrest/common.ts', 'src/protocols/mailrest/gmail.ts', 'src/protocols/mailrest/graph.ts',
       'src/protocols/mime/compose.ts', 'src/protocols/mime/headers.ts',
       'src/protocols/mime/parse.ts', 'src/protocols/smtp/client.ts', 'src/protocols/vcard/vcard-map.ts', 'src/protocols/vcard/vcard.ts',
-      'src/services/registry.ts', 'src/state/bridge-state.ts', 'src/state/state-keys.ts',
+      'src/state/bridge-state.ts', 'src/state/state-keys.ts',
     ]);
-    expect(live.size).toBe(166); // D6b stage 2: + 5 (gateway/{cursors,fanout,quotas,resolve}.ts, mcp/tools/accounts.ts). D6b stage 1: 157 + 7 (gateway/tools and the entry and tools of the three categories) - 3 (src/mcp/tools/{mail,calendar,contacts}.ts: no longer imported by live code); the facade shims and the service registry are still in the bundle until stage 3
+    expect(live.size).toBe(160); // D6c (confirmed by the test run: 166 - the service registry - the five facade shims src/{mail/service,linked/graph,linked/gmail,calendar/service,contacts/service}.ts). Before D6c, D6b stage 2: + 5 (gateway/{cursors,fanout,quotas,resolve}.ts, mcp/tools/accounts.ts). D6b stage 1: 157 + 7 (gateway/tools and the entry and tools of the three categories) - 3 (src/mcp/tools/{mail,calendar,contacts}.ts: no longer imported by live code); the facade shims and the service registry were still in the bundle until D6c
   });
 
   it('flags a value import of a pinned module from any other file, in every form, and accepts type-only imports and listed importers', () => {
@@ -2569,7 +2529,6 @@ describe('reach: the handles, the inspectors and the category kit have only thei
     const hits = (file: string, src: string, pins?: Readonly<Record<string, readonly string[]>>): string[] => scanReach(file, src, pins, files).map((x) => x.rule);
     for (const [file, src, mod] of [
       ['src/mail/service.ts', "import { createConnectorHandles } from '../gateway/handles';", 'src/gateway/handles'],
-      ['src/services/registry.ts', "import { createConnectorHandles } from '../gateway/handles.ts';", 'src/gateway/handles'],
       ['src/gateway/routes.ts', "import { INSPECTORS } from './inspect';", 'src/gateway/inspect'],
       ['src/gateway/checked-egress.ts', "export { INSPECTORS } from './inspect';", 'src/gateway/inspect'],
       ['src/gateway/inspect.ts', "import './handles';", 'src/gateway/handles'],

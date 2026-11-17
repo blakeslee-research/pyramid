@@ -9,12 +9,12 @@ import { decodeCursor, encodeCursor, encodeMessageId, queryHash } from '../../..
 import { LIMITS } from '../../../src/core/limits';
 import type { ComposeRequest, MailService } from '../../../src/core/services';
 import type { QuotaKey, QuotaResult } from '../../../src/core/state';
-import { encodeFolderCache, type FolderEntry } from '../../../src/mail/imap/folders';
-import { parseMessage } from '../../../src/mail/mime/parse';
+import { encodeFolderCache, type FolderEntry } from '../../../src/protocols/imap/folders';
+import { parseMessage } from '../../../src/protocols/mime/parse';
 import {
-  ATTACHMENTS_LISTED_MAX, createMailService, FOLDERS_LISTED_MAX, LIST_ADDRESSES_MAX, PROTECTED_FOLDER_HINT, SENT_CLAIM_TTL_SEC, STATUS_MAX,
+  ATTACHMENTS_LISTED_MAX, createIcloudMailEntry as createMailService, FOLDERS_LISTED_MAX, LIST_ADDRESSES_MAX, PROTECTED_FOLDER_HINT, SENT_CLAIM_TTL_SEC, STATUS_MAX,
   TRASH_CAP_HINT, TRASH_CAP_REASON, uncertainSendHint,
-} from '../../../src/mail/service';
+} from '../../../src/categories/mail/entry';
 import { FakeClock, FakeState } from '../../fakes/fake-state';
 import type { ScriptStep } from '../../fakes/scripted-transport';
 import { ICLOUD_LIST } from '../../fixtures/mail/imap/icloud';

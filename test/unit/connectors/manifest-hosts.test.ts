@@ -53,9 +53,10 @@ const UNIVERSE: readonly string[] = [
   TCP_TARGETS.imap.hostname, TCP_TARGETS.smtp.hostname, ...Object.values(LINKED_HOSTS),
 ];
 
-/** The root URL discovery uses for a service (src/protocols/dav/discovery.ts ROOT_URL is module-private; read it from source). */
+/** The root URL discovery uses for a service (ROOT_URL is module-private; D6c: src/protocols/dav/discovery.ts is deleted, so it is read from its frozen copy test/oracle/dav-discovery-head.ts, byte-identical in that line). */
+const DISCOVERY_SRC = Object.values(import.meta.glob('/test/oracle/dav-discovery-head.ts', { query: '?raw', import: 'default', eager: true }))[0]! as string;
 function discoveryRootHost(service: 'caldav' | 'carddav'): string {
-  const src = SRC_FILES.get('src/protocols/dav/discovery.ts')!;
+  const src = DISCOVERY_SRC;
   const m = new RegExp(`ROOT_URL[^\\n]*${service}: 'https://([^/']+)/'`).exec(src);
   expect(m, `discovery.ts ROOT_URL for ${service}`).not.toBeNull();
   return m![1]!;

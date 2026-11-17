@@ -7,7 +7,7 @@ import { StreamReader } from '../../../src/core/transport';
 import {
   classifyLine, fetchItems, literalMarker, MAX_LITERALS, normalizeFetchKey, parseResponse, parseSearchData, readResponse,
   tokenBytes, tokenCount, tokenText, tokenUint32, TopK, type ImapResponse, type RawResponse, type ReadResponseOptions, type Token,
-} from '../../../src/mail/imap/parser';
+} from '../../../src/protocols/imap/parser';
 import { prng, SEARCH_100K, searchFixture } from '../../fixtures/mail/imap/search';
 import { HEADER_LUNCH, MESSAGE_LUNCH, wire } from '../../fixtures/mail/imap/messages';
 

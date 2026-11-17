@@ -5,7 +5,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { BridgeError } from '../../../../src/core/errors';
 import { forgetAccessTokens, linkedAccountFor, openVault } from '../../../../src/gateway/oauth/access';
-import { createGraphMailService } from '../../../../src/linked/graph';
+import { createGraphMailEntry as createGraphMailService } from '../../../../src/categories/mail/entry';
 import { FakeLinked, LINKED_ENV, M365_ADDRESS, GMAIL_ADDRESS } from '../../../fakes/fake-linked';
 import type { FakeState } from '../../../fakes/fake-state';
 import { createTestDeps } from '../../../fakes/test-deps';

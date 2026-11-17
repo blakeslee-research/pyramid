@@ -4,8 +4,8 @@ import { describe, expect, it } from 'vitest';
 import { BridgeError } from '../../../src/core/errors';
 import {
   composeMessage, defaultReplyRecipients, originalFromParsed, quotedPrintable, type ComposeInput, type OriginalMessage,
-} from '../../../src/mail/mime/compose';
-import { parseMessage } from '../../../src/mail/mime/parse';
+} from '../../../src/protocols/mime/compose';
+import { parseMessage } from '../../../src/protocols/mime/parse';
 import {
   DECEPTIVE_FROM, HOSTILE_ORIGINAL, INJECTED_BCC, THREAD_ORIGINAL,
 } from '../../fixtures/mail/mime/messages';

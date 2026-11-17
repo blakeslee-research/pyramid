@@ -31,7 +31,7 @@ import {
 } from '../../oracle/mail-service-head';
 import { packMailboxLocal, packMessageLocal } from '../../../src/protocols/imap/local-id';
 import { composeMessage } from '../../../src/protocols/mime/compose';
-import { createMailService as createFacade } from '../../../src/mail/service';
+import { createIcloudMailEntry as createFacade } from '../../../src/categories/mail/entry';
 import { renderError } from '../../../src/mcp/render';
 import { FakeClock, FakeState } from '../../fakes/fake-state';
 import type { ScriptStep } from '../../fakes/scripted-transport';

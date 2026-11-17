@@ -1522,6 +1522,22 @@ pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode imme
 
 **Keeps working:** every id Claude holds in the new form that names iCloud still decodes in D6a, and stored rows (idempotency, audit, backups) are in the old form already. **Stops working:** `p2.` cursors (refused; page again), the new arguments (`accounts`, `tags`, `account` on writes: `unknown_field`) and `accounts_list` (unknown tool). Cursor rows left behind are swept by D6a; contacts created in between keep their marker and stay protected. Never roll back further than one step.
 
+## 27. Updating a live deployment: D6c (clean-up)
+
+D6c removes scaffolding: the old facades, the service registry, the re-export shims and the old-versus-new comparisons ([GATEWAY-CONTRACTS.md C§27](GATEWAY-CONTRACTS.md#c27-amendments-from-the-d6c-build-clean-up-nothing-a-caller-sees-changes)). Nothing a caller sees changes (the tool list and one call of each tool are byte-identical to D6b), and nothing stored changes: no schema change (still v5), no new variable, secret or setting.
+
+**It can ship with any deploy after D6b (section 26).** It needs nothing from you beyond deploying: no new conversation, nothing visible, no owner step.
+
+### Deploy and verify
+
+Deploy from a **clean checkout of the commit that adds this section**, with `pnpm run deploy:checked`; note the **rollback target** (the D6b version) it prints. The rehearsal pairs D6b (commit `29cac29`) with this tree, both schema v5, and must end with a line that reads `rehearsal: OK — D6b -> D6c -> D6b -> D6c on one persisted store`. To run it alone: `REHEARSAL_PREVIOUS_REF=29cac29 pnpm run test:rehearsal`.
+
+**Correct** means: one search or read in each of mail, calendar and contacts behaves as before (same results, `account` and `tags` still present). With `pnpm exec wrangler tail`, each call shows `"event":"tool_call"` with `"code":"ok"` and **no new error line** (no `"event":"internal_error"`, no `service_unavailable_*`). Roll back on one that a check produced.
+
+### Rolling back D6c
+
+Roll back **one step**, to the version `deploy:checked` printed (D6b, commit `29cac29`): `pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate`. Both versions read and write the same rows, so nothing is lost and no new conversation is needed. Never roll back further than one step.
+
 ---
 
 ## Security checklist: mistakes that weaken security

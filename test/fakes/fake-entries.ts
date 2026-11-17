@@ -1,23 +1,23 @@
-// Fake MailService / CalendarService / ContactsService for the tool layer's tests (DESIGN §10.1).
+// Fake mail / calendar / contacts entries for the tool layer's tests (DESIGN §10.1).
 // Every method records its call (group, method, cloned args) and then runs an override from `impl`
 // if one is set, otherwise returns realistic canned data built from the real DTO helpers.
 //
-//   const fake = createFakeServices();
+//   const fake = createFakeEntries();
 //   fake.mail.impl.send = async () => { throw new BridgeError('busy'); };
-//   __setServicesFactoryForTest(fake.factory());          // app.ts seam (test mode only)
-//   // or build Services directly: fake.services()
+//   __setEntriesForTest(fake.factory());                  // src/gateway/tools.ts seam (test mode only)
+//   // or build Entries directly: fake.entries()
 //   expect(fake.callsTo('mail', 'send')).toHaveLength(1);
-import type { AppDeps, ServiceContext } from '../../src/core/context';
+import type { ServiceContext } from '../../src/core/context';
 import { untrusted } from '../../src/core/content';
 import { encodeMessageId, encodePathId } from '../../src/core/ids';
 import type {
   AttachmentContent, CalendarInfo, CalendarService, CalendarWriteResult, ComposeRequest, Contact, ContactSummary, ContactsService,
   DraftResult, EventDetail, EventInstance, MailEnvelope, MailFolder, MailMessage, MailService, MailUpdateResult, Page, SendResult,
 } from '../../src/core/services';
-import type { Services } from '../../src/services/registry';
+import type { EntryGroup, Entries, EntriesFactory } from '../../src/gateway/tools';
 
-export type ServiceGroup = 'mail' | 'calendar' | 'contacts' | 'm365' | 'gmail';
-export interface FakeCall { group: ServiceGroup; method: string; args: unknown[] }
+export type { EntryGroup };
+export interface FakeCall { group: EntryGroup; method: string; args: unknown[] }
 
 // ----- canned identifiers -----
 export const FAKE_IDS = {
@@ -89,7 +89,7 @@ export function fakeContact(over: Partial<Contact> = {}): Contact {
 class Recorder<S> {
   /** Per-method overrides; set any method to replace the canned behaviour. */
   impl: Partial<S> = {};
-  constructor(protected readonly group: ServiceGroup, protected readonly sink: FakeCall[]) {}
+  constructor(protected readonly group: EntryGroup, protected readonly sink: FakeCall[]) {}
 
   protected async run<R>(method: keyof S & string, args: unknown[], dflt: () => R | Promise<R>): Promise<R> {
     let copy: unknown[];
@@ -188,25 +188,25 @@ export class FakeContactsService extends Recorder<ContactsService> implements Co
   }
 }
 
-export interface FakeServices {
+export interface FakeEntries {
   mail: FakeMailService; calendar: FakeCalendarService; contacts: FakeContactsService;
   /** The linked work accounts (only their read methods are part of the contract). */
   m365: FakeMailService; gmail: FakeMailService;
   /** All calls across the three services, in order. */
   calls: FakeCall[];
-  callsTo(group: ServiceGroup, method: string): FakeCall[];
-  /** A Services object; groups listed in `disabled` are null. */
-  services(disabled?: ServiceGroup[]): Services;
+  callsTo(group: EntryGroup, method: string): FakeCall[];
+  /** An Entries object; groups listed in `disabled` are null. */
+  entries(disabled?: EntryGroup[]): Entries;
   /**
-   * A factory for app.ts's `__setServicesFactoryForTest`. With `respectConfig` (default true) a group is null when
-   * none of its families is effective in `deps.cfg`, exactly as the real createServices does.
+   * A factory for `__setEntriesForTest`. With `respectConfig` (default true) a group is null when
+   * none of its families is effective in `deps.cfg`, exactly as the real entries' availability does.
    */
-  factory(o?: { respectConfig?: boolean }): (deps: AppDeps, sctx: ServiceContext) => Services;
+  factory(o?: { respectConfig?: boolean }): EntriesFactory;
   /** The ServiceContexts the factory was called with. */
   contexts: ServiceContext[];
 }
 
-export function createFakeServices(): FakeServices {
+export function createFakeEntries(): FakeEntries {
   const calls: FakeCall[] = [];
   const mail = new FakeMailService('mail', calls);
   const calendar = new FakeCalendarService('calendar', calls);
@@ -217,7 +217,7 @@ export function createFakeServices(): FakeServices {
   return {
     mail, calendar, contacts, m365, gmail, calls, contexts,
     callsTo: (group, method) => calls.filter((c) => c.group === group && c.method === method),
-    services: (disabled = []) => ({
+    entries: (disabled = []) => ({
       mail: disabled.includes('mail') ? null : mail,
       calendar: disabled.includes('calendar') ? null : calendar,
       contacts: disabled.includes('contacts') ? null : contacts,

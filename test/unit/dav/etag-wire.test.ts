@@ -4,7 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import { secretFingerprint } from '../../../src/core/secrets';
 import { BridgeError } from '../../../src/core/errors';
-import { DavClient } from '../../../src/dav/client';
+import { DavClient } from '../../../src/protocols/dav/client';
 import { davCircuitPort, LEGACY_ACCOUNT } from '../../../src/gateway/account-state';
 import { FakeDav, type FakeEtagStyle } from '../../fakes/fake-dav';
 import { createTestDeps, TEST_PASSWORD, type TestDeps } from '../../fakes/test-deps';

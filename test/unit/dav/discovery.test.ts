@@ -1,11 +1,16 @@
 // Principal/home discovery and its DO cache (DESIGN §6.11, §9.4, C-10, C-11): iCloud-shaped fixtures, hostile servers,
 // cache validation and poisoning between the two DAV services, withHome's single rediscovery.
+// D6c: src/protocols/dav/discovery.ts is deleted; this file now pins the behaviour of its FROZEN copy
+// (test/oracle/dav-discovery-head.ts) on hostile servers, not of live code. The same table against the live
+// `discoverHomeVia` / `withHomeVia` (src/protocols/dav/connector-io.ts), through the real connectors, handles and request
+// checker and compared with this frozen copy case by case, is test/unit/dav/discovery-live.test.ts: add a hostile case
+// here and add it there too.
 import { describe, expect, it } from 'vitest';
 import { secretFingerprint } from '../../../src/core/secrets';
 import { BridgeError } from '../../../src/core/errors';
-import { DavClient } from '../../../src/dav/client';
+import { DavClient } from '../../oracle/dav-client-head'; // the frozen discovery takes the frozen client (private members make the two classes distinct types)
 import { davCircuitPort, LEGACY_ACCOUNT } from '../../../src/gateway/account-state';
-import { discoverHome, DISCOVERY_BODIES, invalidateHome, withHome, type DavHome } from '../../../src/dav/discovery';
+import { discoverHome, DISCOVERY_BODIES, invalidateHome, withHome, type DavHome } from '../../oracle/dav-discovery-head';
 import { FakeDav } from '../../fakes/fake-dav';
 import { createTestDeps, TEST_PASSWORD, type TestDeps } from '../../fakes/test-deps';
 

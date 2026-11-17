@@ -514,7 +514,7 @@ The kit proves the contract; a connector's own test, `*-unit.test.ts`, proves it
 `fakeBearer` (`test/kit/fake-bearer.ts`: a scripted bearer transport recording every `(path, maxBytes, timeoutMs)`),
 `fakeHandles` / `fakeBearerHandles` / `fakeDavHandles` (`test/kit/fake-handles.ts`), `FakeClock` (`test/kit/fake-clock.ts`),
 and `ScriptedHttpServer`'s fault injection (`server.statusAt(route, n, status)`, `redirectAt`, `oversizedAt`, `slowAt`). The existing
-ones also compare against frozen copies of the old code (a differential); a new connector has no old code, so test its
+ones were once also compared against frozen copies of the old code (a differential; deleted in D6c, still reproducible at commit `29cac29`; the frozen copies remain for some tests, C§27); a new connector has no old code, so test its
 requests, its mappings and each error site directly. Every connector test ends by running the source rules over its own
 files and expecting no findings, as `_template.test.ts` does:
 

@@ -1,32 +1,33 @@
 #!/usr/bin/env bash
 # Rollback rehearsal for a deploy step, with REAL Worker builds (`pnpm run test:rehearsal`; GATEWAY-DESIGN §13.3, SEC-91).
-# One persisted local store is opened in turn by the previous deploy step (D6a, commit 24c834c, schema v5) and by this tree
-# (D6b, schema v5: this deploy has no schema change), each under `wrangler dev --local`:
+# One persisted local store is opened in turn by the previous deploy step (D6b, commit 29cac29, schema v5) and by this tree
+# (D6c, schema v5: this deploy has NO storage change: it removes scaffolding, so both versions read and write the same rows),
+# each under `wrangler dev --local`:
 #
-#   1/4  D6a on an empty store                 builds schema v5 (min_reader 3, `control.mail_remove_to` = 'archive'); a
+#   1/4  D6b on an empty store                 builds schema v5 (min_reader 3, `control.mail_remove_to` = 'archive'); a
 #                                             passkey challenge key, the WebAuthn user id and a setup lockout are stored;
 #                                             no cursor row and no idempotency row yet
-#   2/4  D6b opens the D6a store               nothing to migrate: version 5, min_reader 3, the same column; the control
-#                                             row's identity fields and the lockout read back unchanged. WHILE D6b runs, the
-#                                             script has D6b's OWN code make what D6b is the first to make: a paging call's
-#                                             `p2.` cursor row (src/gateway/cursors.ts putCursor over the object's cursorPut)
-#                                             and a write with an idempotency key (src/core/idempotency.ts withIdempotency,
-#                                             key form from src/gateway/tools.ts idemKeyFor, stored result in the FIRST id
-#                                             format), and takes the second-format ids D6b emits for a message, folder,
-#                                             calendar, event and contact. After the stop it checks the rows (one cursor row of
-#                                             state version 2, one finished idempotency row, no second-format id stored), writes
-#                                             the non-default value 'trash' into `control.mail_remove_to` (the owner's choice on
-#                                             the owner page) and snapshots the WHOLE control row
-#   3/4  D6a reopens the store                 the one-step rollback: it opens, reads the same rows, and changes neither
+#   2/4  D6c opens the D6b store               nothing to migrate: version 5, min_reader 3, the same column; the control
+#                                             row's identity fields and the lockout read back unchanged. WHILE D6c runs, the
+#                                             script has D6c's OWN code make the rows a paging call and an idempotent write
+#                                             make: a `p2.` cursor row (src/gateway/cursors.ts putCursor over the object's
+#                                             cursorPut) and a write with an idempotency key (src/core/idempotency.ts
+#                                             withIdempotency, key form from src/gateway/tools.ts idemKeyFor, stored result in
+#                                             the FIRST id format), and takes the second-format ids D6c emits for a message,
+#                                             folder, calendar, event and contact. After the stop it checks the rows (one
+#                                             cursor row of state version 2, one finished idempotency row, no second-format id
+#                                             stored), writes the non-default value 'trash' into `control.mail_remove_to` (the
+#                                             owner's choice on the owner page) and snapshots the WHOLE control row
+#   3/4  D6b reopens the store                 the one-step rollback: it opens, reads the same rows, and changes neither
 #                                             schema_meta, the table definitions, ANY column of the control row, the cursor row
-#                                             nor the idempotency row. And D6a's OWN code, over those rows, shows: its idempotency
-#                                             wrapper replays the stored result without running the write; its tool input schemas
-#                                             accept the second-format message, attachment, folder, calendar, event and contact
-#                                             ids D6b emitted (D6a accepts m2./f2.icloud/k2./e2./c2. on input); its cursorTake
-#                                             reads the p2 row; and a `p2.` cursor is refused with invalid_input{cursor}, not a
-#                                             crash
-#   4/4  D6b reopens the store                 the roll-forward again: nothing re-runs, the whole control row, 'trash' included,
-#                                             is still the snapshot; D6b's takeCursor reads its row and the idempotency key still
+#                                             nor the idempotency row. And D6b's OWN code, over those rows, shows: the query
+#                                             hash and the idempotency key it computes are the very ones D6c stored; its
+#                                             takeCursor reads the `p2.` row D6c wrote; its idempotency wrapper replays the
+#                                             stored result without running the write; and its tool input schemas accept the
+#                                             second-format message, attachment, folder, calendar, event and contact ids and
+#                                             the `p2.` cursor D6c emitted (both versions speak the same formats)
+#   4/4  D6c reopens the store                 the roll-forward again: nothing re-runs, the whole control row, 'trash' included,
+#                                             is still the snapshot; D6c's takeCursor reads its row and the idempotency key still
 #                                             replays the stored result
 #
 # WHAT IT CANNOT DO. The real MCP route needs an OAuth token, which needs the owner's passkey (a WebAuthn assertion a shell
@@ -34,9 +35,9 @@
 # Google) exists here. So the cursor row and the idempotency row are made by calling each tree's own production functions
 # (cursor storage, idempotency wrapper, key form, id encoders, tool input schemas) from a Worker entry the script generates
 # in the throwaway directory (write_entry), over the real Durable Object and the real persisted store. NOT covered here: a
-# real tool call through the MCP handler (the whole-tool replay of a stored v1 result with its ids re-encoded, and the
-# `account` argument D6a refuses as unknown_field after a rollback: the owner opens a new conversation, DEPLOY.md), the
-# fan-out and the labels. Those are covered by the unit and end-to-end suites.
+# real tool call through the MCP handler (the whole-tool replay of a stored v1 result with its ids re-encoded), the fan-out
+# and the labels. Those are covered by the unit and end-to-end suites (and D6c's proof that nothing a client sees changed is
+# a byte comparison of tools/list and of one call of each tool against D6b, in the step's report).
 #
 # What each step expects lives in the constants at the top of the script (the labels, the previous commit, the expected
 # schema_meta of each side, and the query and answers that tell the two schemas apart, the column's default and the
@@ -58,7 +59,7 @@
 #
 #   pnpm run test:rehearsal                                # or: bash test/e2e/rollback-rehearsal.sh
 #   REHEARSAL_KEEP=1 pnpm run test:rehearsal               # keep the throwaway directory (logs, store) for inspection
-#   REHEARSAL_PREVIOUS_REF=<commit> pnpm run test:rehearsal   # rehearse against another previous commit (default 24c834c)
+#   REHEARSAL_PREVIOUS_REF=<commit> pnpm run test:rehearsal   # rehearse against another previous commit (default 29cac29)
 #   REHEARSAL_CURRENT_TREE=<abs dir> pnpm run test:rehearsal  # rehearse another "current" tree (default: this checkout)
 #
 # Portable: bash 3.2 (macOS /bin/bash) and bash 5.x, BSD or GNU userlands. Unlike boot-smoke.sh it does not depend on a
@@ -72,15 +73,15 @@ set -eu
 set -o pipefail
 
 # --- what this schema step expects (change only these at the next schema step) -----------------------------------------
-PREVIOUS_LABEL="D6a"                     # the deploy step a one-step rollback returns to
-CURRENT_LABEL="D6b"                      # this tree
-PREVIOUS_DEFAULT_REF="24c834c"        # the previous deploy step's commit
+PREVIOUS_LABEL="D6b"                     # the deploy step a one-step rollback returns to
+CURRENT_LABEL="D6c"                      # this tree
+PREVIOUS_DEFAULT_REF="29cac29"        # the previous deploy step's commit
 PREVIOUS_SCHEMA="v5"
 CURRENT_SCHEMA="v5"
 # schema_meta as the previous code leaves an empty store, and as the current code leaves any store (min_reader stays 3).
 PREVIOUS_META='[{"k":"min_reader","v":3},{"k":"version","v":5}]'
 CURRENT_META='[{"k":"min_reader","v":3},{"k":"version","v":5}]'
-# The column the latest schema step added (v5): its exact shape on each side (D6a changes no schema, so it is present on
+# The column the latest schema step added (v5): its exact shape on each side (D6c changes no schema, so it is present on
 # both; a step that adds a column sets ADDED_PREVIOUS to '[]'), its default, and the NON-default value step 2 writes.
 ADDED_Q="SELECT name, type, \"notnull\" AS nn, dflt_value AS d FROM pragma_table_info('control') WHERE name = 'mail_remove_to'"
 ADDED_PREVIOUS='[{"name":"mail_remove_to","type":"TEXT","nn":1,"d":"'"'archive'"'"}]'
@@ -93,7 +94,7 @@ WRITE_STATEMENT="UPDATE control SET mail_remove_to = ? WHERE id = 1"   # what th
 WRITE_VALUE="trash"                                                   # a value the default never is
 WRITTEN_VALUE='[{"mail_remove_to":"trash"}]'
 WRITTEN_TEXT="mail_remove_to = 'trash' (written after step 2)"
-CURSORS_Q="SELECT handle, grant_id, tool, qhash, state FROM cursors"    # the `p2.` cursor rows (first writer: D6b)
+CURSORS_Q="SELECT handle, grant_id, tool, qhash, state FROM cursors"    # the `p2.` cursor rows (written by D6c in step 2; D6b reads them in step 3)
 IDEM_Q="SELECT key, tool, fingerprint, state, result_json FROM idem"    # the idempotency rows (keys, fingerprints, stored results)
 CONTROL_ROW_Q="SELECT * FROM control"                                # the WHOLE control row, every column
 # What the Worker entry added for this rehearsal does (see write_entry): the one tool-level fact each side can show without
@@ -275,8 +276,8 @@ cd "$WORK"
 # the tree's own Durable Object class and hands every request to the tree's own Worker, except the /__rehearsal/ routes below.
 # WHY: the real MCP route needs an OAuth token, which needs the owner's passkey (a WebAuthn assertion this script cannot
 # make), so the tool layers themselves cannot be driven from a shell. These routes run each tree's OWN production code over
-# the shared store instead: D6b's cursor storage, idempotency wrapper and key form and id encoders; D6a's cursorTake,
-# idempotency wrapper and tool input schemas. What they do NOT run is the MCP handler, the front, a service or an upstream
+# the shared store instead: D6c's cursor storage, idempotency wrapper and key form and id encoders (writing the rows); D6b's
+# query hash, key form, takeCursor, idempotency wrapper and tool input schemas (reading them back). What they do NOT run is the MCP handler, the front, a service or an upstream
 # (see the header). Nothing here is reachable in a deployment: the file exists only under $WORK.
 write_entry() {
   kind="$1"
@@ -288,12 +289,15 @@ write_entry() {
     old) cat > "$out.tpl" <<'RH_ENTRY_OLD'
 // Rehearsal Worker entry (generated; lives in the throwaway directory only). The real Worker of @TREE@ (default export,
 // OAuth front, MCP handler, BridgeState Durable Object) answers every request except POST /__rehearsal/old-check, which
-// runs that tree's OWN code over the shared store: its cursor storage, its idempotency wrapper and its tool input schemas.
+// runs that tree's OWN code over the shared store: its query hash and key form, its cursor storage, its idempotency wrapper
+// and its tool input schemas.
 import app from '@TREE@/src/index';
 export { BridgeState } from '@TREE@/src/state/bridge-state';
 import { getState } from '@TREE@/src/core/state';
 import { withIdempotency } from '@TREE@/src/core/idempotency';
 import { BridgeError } from '@TREE@/src/core/errors';
+import { cursorQueryHash, takeCursor } from '@TREE@/src/gateway/cursors';
+import { idemKeyFor } from '@TREE@/src/gateway/tools';
 import {
   ContactsGetInput, GetEventInput, ListEventsInput, MailGetAttachmentInput, MailGetInput, MailSearchInput, parseToolInput,
 } from '@TREE@/src/mcp/schemas';
@@ -317,18 +321,27 @@ export default {
       cursor: string; grant: string; tool: string; q: string; key: string; input: unknown; ids: Record<string, string>;
     };
     const state = getState(env as never);
-    // The `p2.` row the next code left: this code's own cursorTake reads it (it never writes or reads that format itself).
-    const cursorState = await state.cursorTake(b.cursor.slice(3), b.grant, b.tool, b.q);
+    // This code's own query hash and idempotency key form: the very ones the next code stored (both versions form the same).
+    const q = await cursorQueryHash(b.tool, { folder: 'inbox' }, ['icloud']);
+    const ownKey = idemKeyFor('calendar_create_event', 'icloud', b.input as Record<string, unknown>) ?? '';
+    // The `p2.` row the next code left: this code's own takeCursor reads it (same grant, tool and query hash).
+    let parts: unknown = null;
+    let partsError: string | null = null;
+    try {
+      parts = await takeCursor(state, b.grant, b.tool, q, b.cursor, ['icloud']);
+    } catch (e) {
+      partsError = e instanceof Error ? e.message : String(e);
+    }
     // The write with the idempotency key: this code's own wrapper must replay the stored result and must not run the write.
     let ran = false;
     let replayJson: string | null = null;
     let replayError: string | null = null;
     try {
-      replayJson = JSON.stringify(await withIdempotency(state, b.key, 'calendar_create_event', b.input, async () => { ran = true; throw new Error('must not run'); }));
+      replayJson = JSON.stringify(await withIdempotency(state, ownKey, 'calendar_create_event', b.input, async () => { ran = true; throw new Error('must not run'); }));
     } catch (e) {
       replayError = e instanceof BridgeError ? e.code : String(e);
     }
-    // The ids the next code emitted, as INPUT of this code's read tools; and a `p2.` cursor, which it must refuse cleanly.
+    // The ids the next code emitted, as INPUT of this code's read tools; and the `p2.` cursor, which it accepts as input too.
     const ids = {
       message: outcome(() => parseToolInput(MailGetInput, { id: b.ids.message })),
       attachment: outcome(() => parseToolInput(MailGetAttachmentInput, { id: b.ids.message, index: 0 })),
@@ -338,7 +351,7 @@ export default {
       contact: outcome(() => parseToolInput(ContactsGetInput, { id: b.ids.contact })),
     };
     const p2 = outcome(() => parseToolInput(MailSearchInput, { cursor: b.cursor }));
-    return json({ cursorState, ran, replayJson, replayError, ids, p2 });
+    return json({ qSame: q === b.q, keySame: ownKey === b.key, parts, partsError, ran, replayJson, replayError, ids, p2 });
   },
 };
 RH_ENTRY_OLD
@@ -589,7 +602,7 @@ say "step $STEP: OK (schema $PREVIOUS_SCHEMA, min_reader 3, $ADDED_PREVIOUS_TEXT
 STEP="2/4 ($CURRENT_LABEL opens the $PREVIOUS_LABEL store)"
 start_worker current-first "$CURRENT_TREE" new
 check_reads
-# The next code makes what it is the first to make: a paging call's `p2.` cursor row and a write with an idempotency key
+# This code makes the rows a paging call and an idempotent write make: a `p2.` cursor row and a write with an idempotency key
 # (its own cursor storage, wrapper and key form; see write_entry for what this does and does not run).
 rpc /__rehearsal/new-write '{}'
 NEW_WRITE="$BODY"
@@ -630,22 +643,25 @@ STEP="3/4 ($PREVIOUS_LABEL reopens the $CURRENT_SCHEMA store: the one-step rollb
 start_worker previous-rollback "$PREV" old
 check_reads
 expect_post /setup/options '{"setupToken":"wrong-token"}' 429 '"error":"locked"'
-# The previous code's OWN code over the rows and ids the next code made.
+# The previous code's OWN code over the rows and ids the new code made.
 OLD_REQUEST="$(node -e 'const w = JSON.parse(process.argv[1]); process.stdout.write(JSON.stringify({ cursor: w.cursor, grant: w.grant, tool: w.tool, q: w.q, key: w.key, input: w.input, ids: w.ids }))' "$NEW_WRITE")"
 rpc /__rehearsal/old-check "$OLD_REQUEST"
 OLD="$BODY"
+# the very query hash and idempotency key the next code stored
+expect_jget qSame true "the previous code forms another cursor query hash than the one the new code stored"
+expect_jget keySame true "the previous code forms another idempotency key than the one the new code stored"
+# its cursor storage reads the next code's cursor row (opens the store, reads the row)
+expect_jget partsError null "the previous code could not read the cursor row the new code wrote: $(jget "$OLD" partsError)"
+case "$(jget "$OLD" parts)" in '{"icloud":{"pos":"p1.rehearsalposition0123","skip":0,"done":false}}') ;; *) fail "the previous code read the cursor row differently: $(jget "$OLD" parts)" ;; esac
 # the idempotent write replays from its stored row, without running the write
 [ "$(jget "$OLD" replayJson)" = "$RH_RESULT" ] || fail "the previous code did not replay the stored result: $(jget "$OLD" replayJson) (error: $(jget "$OLD" replayError))"
 expect_jget ran false "the previous code ran the write instead of replaying it"
-# a second-format id from the next code is accepted as input by the previous code's read tools
+# a second-format id and the p2 cursor from the next code are accepted as input by the previous code's read tools
 for kind in message attachment folder event calendar contact; do expect_jget "ids.$kind" accepted "the previous code refused a second-format $kind id"; done
-# its cursor storage reads the next code's cursor row (opens the store, reads the row), and the p2 cursor is refused cleanly
-case "$(jget "$OLD" cursorState)" in '{"v":2,"tool":"'"$RH_TOOL"'","parts":{"icloud":{'*) ;; *) fail "the previous code did not read the cursor row: $(jget "$OLD" cursorState)" ;; esac
-expect_jget p2.code invalid_input "the previous code did not refuse the p2 cursor with invalid_input"
-expect_jget p2.field cursor "the previous code refused the p2 cursor on another field"
+expect_jget p2 accepted "the previous code refused the p2 cursor the new code emitted"
 stop_worker
 check_current_store
-say "step $STEP: OK (opened, read the same rows, wrote no schema change; every column of the control row unchanged, $WRITTEN_TEXT kept; $PREVIOUS_LABEL replayed the idempotent write from its stored row without running it, took the second-format message, folder, calendar, event and contact ids as input, read the p2 cursor row, and refused a p2 cursor with invalid_input{cursor}; the cursor and idempotency rows are unchanged)"
+say "step $STEP: OK (opened, read the same rows, wrote no schema change; every column of the control row unchanged, $WRITTEN_TEXT kept; $PREVIOUS_LABEL formed the same query hash and idempotency key, read the p2 cursor row, replayed the idempotent write from its stored row without running it, and took the second-format message, folder, calendar, event and contact ids and the p2 cursor as input; the cursor and idempotency rows are unchanged)"
 
 # --- 4/4: roll forward again -------------------------------------------------------------------------------------------
 STEP="4/4 ($CURRENT_LABEL reopens the store: roll forward again)"

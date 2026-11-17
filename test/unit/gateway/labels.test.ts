@@ -14,7 +14,7 @@ import { CATEGORIES } from '../../../src/gateway/registry';
 import { label, runToolCore } from '../../../src/gateway/tools';
 import { renderSuccess } from '../../../src/mcp/render';
 import type { ToolDeps } from '../../../src/mcp/server';
-import { fakeContact, fakeContactSummary, FAKE_IDS } from '../../fakes/fake-services';
+import { fakeContact, fakeContactSummary, FAKE_IDS } from '../../fakes/fake-entries';
 import { harness, resetSeam, type Harness } from '../mcp/helpers';
 
 afterEach(resetSeam);

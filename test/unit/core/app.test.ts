@@ -3,13 +3,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { env as runtimeEnv } from 'cloudflare:workers';
 import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
-import { __setFrontFactoryForTest, __setServicesFactoryForTest, handleFetch, handleScheduled, makeDeps } from '../../../src/app';
+import { __setFrontFactoryForTest, handleFetch, handleScheduled, makeDeps } from '../../../src/app';
 import { parseConfig } from '../../../src/core/config';
 import type { AppDeps, RequestScope } from '../../../src/core/context';
 import type { Env } from '../../../src/core/env';
 import { BridgeError } from '../../../src/core/errors';
-import { createServices, type Services } from '../../../src/services/registry';
-import { captureLogger, TEST_PASSWORD, TEST_VARS, testServiceContext } from '../../fakes/test-deps';
+import { __setEntriesForTest, requestEntries, type Entries } from '../../../src/gateway/tools';
+import { captureLogger, TEST_PASSWORD, TEST_VARS, testScope, testServiceContext } from '../../fakes/test-deps';
 
 type FrontFactory = Parameters<typeof __setFrontFactoryForTest>[0];
 
@@ -61,7 +61,7 @@ beforeEach(() => {
 
 afterEach(() => {
   __setFrontFactoryForTest(null);
-  __setServicesFactoryForTest(null);
+  __setEntriesForTest(null);
   vi.restoreAllMocks();
 });
 
@@ -84,19 +84,20 @@ describe('test seams', () => {
     expect(typeof c.deps.now()).toBe('number');
   });
 
-  it('the services seam replaces createServices and resets with null', () => {
-    const fake: Services = { mail: null, calendar: null, contacts: null, m365: null, gmail: null };
+  it('the entries seam replaces the request entries and resets with null', () => {
+    const fake: Entries = { mail: null, calendar: null, contacts: null, m365: null, gmail: null };
     let seen: AppDeps | null = null;
-    __setServicesFactoryForTest((deps) => { seen = deps; return fake; });
+    __setEntriesForTest((deps) => { seen = deps; return fake; });
     const cfg = parseConfig(envWith());
     const deps = { cfg } as AppDeps;
-    expect(createServices(deps, testServiceContext(captureLogger().log))).toBe(fake);
+    const t = { deps, scope: testScope(), nonce: 'app-seam' };
+    expect(requestEntries(t, { sctx: testServiceContext(captureLogger().log) })).toEqual(fake);
     expect(seen).toBe(deps);
-    __setServicesFactoryForTest(null);
-    // With no family effective, the real registry builds no service (constructors are never reached).
+    __setEntriesForTest(null);
+    // With no family effective, the real entries are not built (constructors are never reached).
     const off = parseConfig(envWith({ CAP_MAIL_READ: 'false', CAP_MAIL_WRITE: 'false', CAP_MAIL_SEND: 'false', CAP_CALENDAR_READ: 'false',
       CAP_CALENDAR_WRITE: 'false', CAP_CONTACTS_READ: 'false', CAP_CONTACTS_WRITE: 'false' }));
-    expect(createServices({ cfg: off } as AppDeps, testServiceContext(captureLogger().log))).toEqual({ mail: null, calendar: null, contacts: null, m365: null, gmail: null });
+    expect(requestEntries({ deps: { cfg: off } as AppDeps, scope: testScope(), nonce: 'app-seam' }, { sctx: testServiceContext(captureLogger().log) })).toEqual({ mail: null, calendar: null, contacts: null, m365: null, gmail: null });
   });
 });
 

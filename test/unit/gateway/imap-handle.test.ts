@@ -98,9 +98,9 @@ const CONNECTOR_USES = [
 ] as const satisfies readonly (keyof ImapWriteSession)[];
 
 describe('every method the IMAP connector uses is on the handle', () => {
-  it('src/connectors/imap/index.ts reaches IMAP only through `s.<member>` inside its `imap(kind, async (s) => …)` callbacks, each member exists; src/mail/service.ts has no IMAP or SMTP use at all', async () => {
+  it('src/connectors/imap/index.ts reaches IMAP only through `s.<member>` inside its `imap(kind, async (s) => …)` callbacks, each member exists; src/categories/mail/entry.ts (D6c: the body of the deleted src/mail/service.ts) has no IMAP or SMTP use at all', async () => {
     const connectorSrc = Object.values(import.meta.glob('/src/connectors/imap/index.ts', { query: '?raw', import: 'default', eager: true }))[0]! as string;
-    const serviceSrc = Object.values(import.meta.glob('/src/mail/service.ts', { query: '?raw', import: 'default', eager: true }))[0]! as string;
+    const serviceSrc = Object.values(import.meta.glob('/src/categories/mail/entry.ts', { query: '?raw', import: 'default', eager: true }))[0]! as string;
     const { code, noComments } = stripSource(connectorSrc);
     // Each callback: `imap('read' | 'write', async (s) => { … })`, its body found by bracket matching on the lexed code.
     const opens = [...noComments.matchAll(/\bimap\('(?:read|write)', async \(s\) => \{/g)].map((m) => (m.index ?? 0) + m[0].length - 1);
@@ -122,7 +122,7 @@ describe('every method the IMAP connector uses is on the handle', () => {
     expect(service.code).not.toMatch(/(?<![\w$.])s\s*\.\s*imap\b|\.\s*imap\s*\./);
     expect(service.code).not.toMatch(/(?<![\w$])(?:withImapSession|withSmtpSession|imapSessionScope|createConnectorHandles|submitSmtp)(?![\w$])/);
     expect(service.code).not.toMatch(/\.\s*client\b|(?<![\w$])(?:ImapClient|SmtpClient)(?![\w$])/);
-    expect(importsOf(service.noComments).map((r) => resolveSpec('src/mail/service.ts', r.spec)).filter((t) => /^src\/(?:mail\/session|gateway\/sessions\/|gateway\/send$|gateway\/handles$|gateway\/session-scope$|protocols\/(?:imap|smtp)\/client$)/.test(t))).toEqual([]);
+    expect(importsOf(service.noComments).map((r) => resolveSpec('src/categories/mail/entry.ts', r.spec)).filter((t) => /^src\/(?:mail\/session|gateway\/sessions\/|gateway\/send$|gateway\/handles$|gateway\/session-scope$|protocols\/(?:imap|smtp)\/client$)/.test(t))).toEqual([]);
   });
 });
 

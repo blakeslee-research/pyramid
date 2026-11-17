@@ -5,7 +5,7 @@
 // backups. iCloud-specific quirks (sharing props, 503s, lost responses) are covered by the unit tests.
 import ICAL from 'ical.js';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { createCalendarService } from '../../src/calendar/service';
+import { createCalendarEntry as createCalendarService } from '../../src/categories/calendar/entry';
 import { BridgeError } from '../../src/core/errors';
 import { encodePathId } from '../../src/core/ids';
 import type { CalendarService } from '../../src/core/services';

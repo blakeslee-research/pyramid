@@ -1,6 +1,6 @@
 // The mail category's entries (D6b stage 1): the bodies of the three mail facades MOVED AS THEY WERE, statement for
 // statement, from src/mail/service.ts (the iCloud account), src/linked/graph.ts (Microsoft 365) and src/linked/gmail.ts
-// (Gmail), which are now re-export shims of this module under their old names:
+// (Gmail), which were re-export shims of this module under their old names until D6c deleted them:
 //
 //   createIcloudMailEntry  was createMailService      (src/mail/service.ts)
 //   createGraphMailEntry   was createGraphMailService  (src/linked/graph.ts)
@@ -73,7 +73,7 @@ export { ALL_MAIL, GMAIL_ROLE_LABELS } from '../../protocols/mailrest/gmail';
 //
 // MailService (DESIGN §6.7, §7 tools 2–8, §9.1–§9.3) for the live iCloud account: the FACADE of the mail category
 // (D4c-mail plan §1.2, §1.3). `createMailService(deps, sctx)` keeps its export, its signature and its results, so the MCP
-// tools, createServices and every caller see the same service. Each method does HERE, in today's order and with today's
+// tools and every caller see the same service. Each method does HERE, in today's order and with today's
 // errors, everything that comes before the session: the family check, the re-validation of every input, the write policy
 // and, for `remove` only, the owner's removed-mail choice. It then runs ONE call through the call context
 // (src/gateway/call-context.ts runMailCall: the call's one IMAP session, opened exactly where this service has always
@@ -469,7 +469,7 @@ export function createIcloudMailEntry(deps: AppDeps, sctx: ServiceContext): Mail
 // Microsoft 365 (was src/linked/graph.ts). Its header, as it was:
 //
 // `m365` over the mail category. `createGraphMailService(deps, sctx)` keeps its export, its signature and its results, so
-// the MCP tools and createServices see the same service. Each method does HERE, in today's order and with today's errors,
+// the MCP tools and every caller see the same service. Each method does HERE, in today's order and with today's errors,
 // everything that comes before the call's first Graph request: the family switch (m365.mail.read), then openVault (the
 // account's link, read from storage: a missing, mismatched or unreadable link answers here, before any token is touched),
 // then the re-validation of every input. It then runs ONE linked call (src/gateway/call-context.ts runLinkedMailCall: the
@@ -552,7 +552,7 @@ export function createGraphMailEntry(deps: AppDeps, sctx: ServiceContext): ReadM
 // Gmail (was src/linked/gmail.ts). Its header, as it was:
 //
 // account `gmail` over the mail category. `createGmailMailService(deps, sctx)` keeps its export, its signature and its
-// results, so the MCP tools and createServices see the same service. Each method does HERE, in today's order and with
+// results, so the MCP tools and every caller see the same service. Each method does HERE, in today's order and with
 // today's errors, everything that comes before the call's first Gmail request: the family switch (gmail.mail.read), then
 // openVault (the account's link, read from storage: a missing, mismatched or unreadable link answers here, before any
 // token is touched), then the re-validation of every input. It then runs ONE linked call (src/gateway/call-context.ts

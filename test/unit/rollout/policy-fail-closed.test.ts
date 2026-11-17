@@ -7,10 +7,10 @@
 // and contacts reads are unaffected in this deploy and still succeed. The gated test hook is reset after every test.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { __setGatewayConfigForTest } from '../../../src/config/load';
-import { createContactsService } from '../../../src/contacts/service';
+import { createContactsEntry as createContactsService } from '../../../src/categories/contacts/entry';
 import { BridgeError } from '../../../src/core/errors';
 import { encodeMessageId, encodePathId } from '../../../src/core/ids';
-import { createMailService } from '../../../src/mail/service';
+import { createIcloudMailEntry as createMailService } from '../../../src/categories/mail/entry';
 import { FakeDav } from '../../fakes/fake-dav';
 import { createTestDeps, TEST_PASSWORD } from '../../fakes/test-deps';
 import { CAL, calendarBed } from '../../fixtures/dav/calendar/setup';

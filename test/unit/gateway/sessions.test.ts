@@ -16,7 +16,7 @@ import type { BridgeStateApi } from '../../../src/core/state';
 import { icloudSessionAccount, type SessionAccount } from '../../../src/gateway/accounts';
 import { submitSmtp } from '../../../src/gateway/send';
 import { FOLDER_CACHE_TTL_SEC, withImapSession } from '../../../src/gateway/sessions/imap';
-import { createMailService } from '../../../src/mail/service';
+import { createIcloudMailEntry as createMailService } from '../../../src/categories/mail/entry';
 import { FakeClock, FakeState } from '../../fakes/fake-state';
 import { ICLOUD_LIST } from '../../fixtures/mail/imap/icloud';
 import {
