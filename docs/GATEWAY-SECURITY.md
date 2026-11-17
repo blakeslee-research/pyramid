@@ -467,6 +467,112 @@ D4c-mail-3" and "Not closed by D4c-mail-2" above stay open):
 - **The comparisons cannot see the new rendering rules**: the frozen copies import the tree's parser and HTML
   conversion, so both comparisons now test the old orchestration over the current rendering (C§22.9).
 
+**Status notes after D4c-calendar (decision 41).** No requirement above is weakened or renumbered, and none is added. The
+seven calendar tools run through the calendar category and the `icloud-calendar` connector with no change a client can
+see apart from the refusals the enforcing checker and the stricter inspector now make where the old code sent the
+request or body (a request built from a cached home of another path shape, a client id decoding to a path outside the
+declared shapes or to a name a guard refuses, a calendar the server lists under a refused name, a write redirected to
+another path, owner or service, a C1 control in the server's entity tag, and an event body the inspector refuses;
+C§23.6, C§23.7), the request checker enforces for CalDAV, and SEC-76, SEC-86 and SEC-108 gain their CalDAV status below
+(C§23). The build also took five decisions under earlier ones, to be told to the owner (GATEWAY-DESIGN Appendix A).
+Outside the SEC-75..115 list:
+
+- **SEC-20 (calendar gates, no `ACTION:EMAIL`).** The gates run in the category, unchanged and in the old order, and an
+  edit still strips email alarms (`editEvent`); the `ics-participants` inspector now also refuses any outgoing body that
+  carries one (`forbidden_field`).
+- **SEC-23 (one egress module, pinned targets).** Unchanged as the outer layer. `src/core/egress.ts` gains one optional
+  field, `DavHttpRequest.onRedirect`, called on each redirect hop after the pin re-validated it; it can only refuse a hop,
+  and every caller that does not pass it behaves as before (`test/unit/core/egress-redirect-hook.test.ts`).
+- **SEC-31 (allowlisted logging; canary).** New on the calendar path, all through the allowlisted logger with closed
+  fields and no URL, path, address, tag or body: the handle's refusal line, `"event":"upstream"` with a declared calendar
+  `route`, a `code` (`route_refused`, `host_refused`, `snapshot_missing`, `backup_missing`, `gate_missing`,
+  `inspector_refused`, `gate_refused`, or `upstream_unavailable` for a refused redirect hop) and the rule as `reason`, at
+  most one per route and rule and 16 per call, then one `log_capped` line; the checked connector's `connector_error`,
+  `connector_output_invalid`, `core_error_altered` and `core_error_detail_dropped` lines and the wiring's `internal_error`
+  line, as on the mail path, now naming `icloud-calendar`. The old `href_skipped` line is rendered by the core from a
+  connector event, byte for byte as before. A refusal of the participants inspector names no address. The calendar
+  conformance case `cal.canary` checks, for the flows it runs, that no upstream data (calendar names, event text and paths,
+  entity tags, response headers, cached values) and no credential reaches a log line, an attempted connector log event,
+  the console, or an error the connector throws.
+- **SEC-42 (shared-calendar refusal).** `checkCalendarWrite` runs in the category, unchanged, on the probed collection.
+  For an update, a delete or a response the write is bound by the handle to the snapshot on item, owner, host, collection
+  and raw path, and the collection rule ties that snapshot to the probed collection (C§23.4). **A create is bound to
+  nothing the core recorded**: the route check confines it to the declared shape, the inspector checks its participants,
+  and the category checks that the address it returns is the chosen calendar's path, UID and `.ics`, but whether the
+  calendar is shared or read-only rests on the connector's own answer to the probe. So the rule holds for the product's
+  connector and is not enforced against hostile connector code (below).
+- **SEC-47 (backup before overwrite or delete).** Served by SEC-108, now live for CalDAV: the backup body is the
+  core-recorded reading, and the mark is set only after the backup write resolved.
+- **SEC-59 (recurrence guard).** Unchanged code, now called by the category operations; connectors import no iCalendar
+  code, so no connector can influence the guard.
+- **SEC-66 (inert seams; no work at module load).** The new test hook `__setCalendarConnectorsForTest` is inert outside
+  test mode, like the mail one. Loading the registry now also builds the calendar data model's schemas and the two CalDAV
+  connectors, CPU only.
+- **SEC-79 (output re-validation).** Every calendar connector result is parsed by the calendar method table's schemas
+  before category code sees it (C§23.2); a connector's own error is rebuilt from the closed calendar vocabulary (C§23.3).
+
+*Not closed by D4c-calendar* (each also in C§23.13 and in D§18 under "Left by D4c-calendar"; the items of "Not closed by
+D4c-mail-4", "Not closed by D4c-mail-3" and "Not closed by D4c-mail-2" above stay open):
+
+- **A create is bound to nothing the core recorded.** The shared-calendar and read-only decision for a create rests on the
+  connector's own answer to the probe (SEC-42 above): it holds for the product's connector and is not enforced against
+  hostile connector code. To close before any third-party calendar connector can be registered: bind a create to a
+  core-recorded probe.
+- **The participants inspector's stated limits** (C§23.6; the header of `src/categories/calendar/inspect.ts` is the full
+  list). For a reader that splits lines at a character other than LF: a hidden `ACTION:EMAIL` in a foreign stored event
+  is not refused (only an event written by someone else can have that shape, and harm needs a server that both splits at
+  the break and executes an email alarm without an attendee); a hidden END, which is allowed on purpose because it cannot
+  move a line into an alarm or another event, can leave such a reader an event without organizer, or without organizer
+  and attendees, so that a scheduling server could send cancellations to people who were already attendees (nobody new
+  is reached); an address split by a second kind of break passes; relative principal paths, group prefixes outside the
+  name class and schemes outside the list (`mailto:`, `urn:`, `http:`, `https:`, `tel:`, `sip:`, `sips:`) pass; a reader
+  that treats a no-break space as a fold is not read; only the letter `i` has look-alikes (U+0130, U+0131). Addresses
+  inside the parameters of visible lines (`EMAIL`, `SENT-BY`, `DELEGATED-TO`, `DELEGATED-FROM`, `MEMBER`) are not checked;
+  scheduling messages go to `ORGANIZER` and `ATTENDEE` values. A response may change anything but the participants and
+  their statuses (recurrence, sequence, method, status); its messages can still reach only the snapshot's participants.
+  A co-invitee's status can be swapped between occurrences of a series when that co-invitee held both statuses somewhere
+  in the snapshot (the respond rule compares each status with the set of statuses the participant carried anywhere in the
+  reading, not occurrence by occurrence). In an update or respond call a connector could delete the backed-up event
+  instead of overwriting it: the delete route carries no inspector (the binding and the backup still apply). **The
+  inspector's time budget is no CPU defence:** it is measured after the inspector returns; what bounds the work is that
+  its own scanning is linear in its input and that no line over 100 parameters is ever shown to the iCalendar library,
+  whose cost grows with parameters times line length (the most the cap admits was measured at tens of milliseconds at
+  8 MiB). Deliberate over-refusals: a hidden `Attendee:` line whose text holds a scheme word such as `hotel:`, and a break
+  inside the parameters of a hidden participant line, are refused.
+- **The `stripEmailAlarms` skip bug** in the shared `ical-map.ts` (it skips the alarm after each one it removes). The
+  inspector refuses what it leaves (`forbidden_field`), so no email alarm is sent, but an update, response or
+  one-occurrence deletion of a stored event with two adjacent EMAIL alarms is refused until the helper is fixed.
+- **A connector can cause one skipped-entries warn line per response it received** (bounded by the per-call request
+  ceiling), with a count of its choosing and no call id.
+- **Enforcement consequences** (C§23.7). A cached calendar home of another path shape is refused and not dropped, so
+  every calendar call that reads it fails until the cache entry expires, 24 hours (the old code dropped it on the server's
+  not-found answer and discovered again; the remedy is a rollback; owed). One calendar whose name the checker refuses (a
+  dot-named one, one with an encoded control character, or a guard-refused name) makes every event listing fail; calendar
+  paths are assigned by the server or the owner, not by event content. An event whose file name the guards refuse is still
+  listed but cannot be read, updated or deleted: the read is refused before any quota charge or backup.
+- **The legacy spellings' residual risk.** A server that reads stray bytes leniently can merge two segments, or see an
+  empty one, and so resolve another resource inside the same calendar home; a decoder that trusts announced lengths can
+  compute another ASCII character, a control character included, from three lead-byte sequences. What is guaranteed: no
+  accepted path holds an encoded separator, dot or control character, or an overlong form; no reading finds a `/` or `\`
+  that was not written, nor a `.` or `..` segment; and the write binding compares the raw request path of an overwrite, so
+  two spellings never bind as one. The old client sent exactly these bytes to the same server.
+- **Contacts are still observed, not enforced**: every CardDAV request still goes out after the observe decorator's
+  check, with no handle, snapshot binding or `vcard-contact` inspector (D4c-contacts).
+- **Never exercised on the live deployment:** `calendar_respond`, a real send, a message over 4 MiB, and linked work
+  accounts (LIVE-TEST.md). `calendar_respond` runs through the same snapshot, binding, backup and inspector as the update.
+  No conformance case records a response decision: the respond rule is proven by the inspector's unit tests and by the
+  comparison.
+- **The mailto address-case limit from the mail step** (C§22.10): the owner chose later, with other mail work.
+- **Refusing `*` before the quota** (left by D4c-0a) stays open: the connector and the handle refuse it before the wire,
+  after the quota and the backup.
+- **The backup's account** is not recorded (SEC-96): every calendar write is the legacy account's.
+- **No capability check** runs for an edit of one occurrence or a response; both declared connectors carry both
+  capabilities. The checks are owed before a calendar connector without those capabilities is registered.
+- **Older than this step, unchanged and recorded here:** one event whose address exceeds the id limit makes a whole
+  listing fail (whether a sender can cause such an address through an invitation is unknown); dot look-alike characters
+  in valid UTF-8 escapes are accepted on every calendar route; a read redirected to the contacts host is fetched with the
+  owner's credentials before the client rejects the answer (a foreign host is refused before any fetch).
+
 ---
 
 ## 3. SEC-75..115: new requirements
@@ -747,6 +853,28 @@ negatives, where nothing reaches the transport), `routes.test.ts`, `manifest-com
 requests, and a refused request never reaches it), the HTTP conformance cases (C§21.7) and the linked comparison
 (C§21.8). **Remains:** enforcement for CalDAV (D4c-calendar) and CardDAV (D4c-contacts); findings R2, R4 and R5; and
 nothing about real provider data can be confirmed before a work account is linked again (D8).
+
+*Status after D4c-calendar (2026-11-16; enforcing for CalDAV).* **Enforced now for every CalDAV request of the seven
+calendar tools** (C§23.7): each exists only as a connector's `h.http` call on the `icloud-calendar` connector, and the
+handle sends only the outputs of the checker compiled from the real declaration, checking before the concurrency slot,
+the deadline and the DAV transport. A refused request never leaves, no credential is attached and the circuit is not
+consulted; the client gets `internal` with reason `route_refused` or `host_refused`, and one closed warn line is logged
+(at most one per route and rule, 16 per call). Discovered partition hosts are admitted by the declared host pattern and
+every final address is re-validated; the egress pin stays the outer layer. **Findings R2, R4 and R5 are decided for
+CalDAV:** the three legacy spellings are accepted for calendar requests only, through a core-only checker option that only
+the calendar call entry turns on (never the observe decorator, never contacts, unreachable from a connector), behind
+guards under which no accepted path holds an encoded separator, dot or control character, or an overlong form, and no
+reading of it, lenient or not, finds a `/` or `\` that was not written, nor a `.` or `..` segment (what the guards do not
+guarantee is under "Not closed by D4c-calendar"); an `if-match` holding a C1 control is refused. **Five request shapes
+the old code sent are now refused** (C§23.7): a request built from a cached home of another path shape, a client id
+decoding to a path outside the declared shapes or to a name a guard refuses, a write redirected to another path, owner or
+service, a calendar the server itself lists under a refused name (the whole event listing fails), and a C1 control
+character in the server's entity tag passed back on an update. **Redirects:** each hop of a redirected write is re-checked
+against the route and the snapshot binding (item, owner and fixed path segments), without host equality or raw-path
+equality; reads follow redirects as before. At most one request
+is in flight and at most 1,000 are accepted per call. *Tests:* `test/unit/gateway/routes-dav-spellings.test.ts`,
+`calendar-decorator.test.ts`, `handles-snapshot.test.ts`, `calendar-call.test.ts`, the calendar conformance cases
+(C§23.8) and the calendar comparison (C§23.9). **Remains:** enforcement for CardDAV (D4c-contacts) and the findings there.
 
 **SEC-77. Owner-configured hosts (P4c for manifest hosts and host patterns, which SEC-98 builds on; P8 for hosts
 from config).** Every host from config, from a manifest, or matched by a manifest pattern
@@ -1120,6 +1248,31 @@ cover the whole collection path including the principal segment, the recorded sn
 pathname, and both must be compared (consider also binding the principal segment to the discovered principal). Nothing
 records a snapshot in D4c-0, so every snapshot-bound route is refused and no write can be sent through a handle.
 
+*Status after D4c-calendar (2026-11-16; CalDAV).* **Built and live for CalDAV:** the `ics-participants` inspector and its
+parser (`src/categories/calendar/inspect.ts`, registered in `INSPECTORS`; C§23.6), snapshot recording, and the binding the
+D4c-0 review owed: the recorded snapshot holds the host, the raw collection path (which includes the principal segment)
+and the raw path, and every overwrite and delete is refused unless its decoded item and owner, its own host, its raw
+collection and its raw path equal the snapshot's (C§23.5). A create is not bound to a recording (see "Not closed by
+D4c-calendar"). The participants and the owning calendar of an update, delete or response come
+from the core-recorded GET, never from a connector's return value, and the operation ties the snapshot to the probed
+calendar (the collection rule, C§23.4). Before a calendar write leaves, the outgoing body is read by the real parser and
+by a strict scanner that must agree; an organizer or attendee outside a top-level event is refused, an email alarm is
+refused, in write mode every participant must be in the recorded decision's allowed set or be one of the owner's
+addresses, and in respond mode the organizers and the attendees must each equal the snapshot's and every participant
+other than the owner must keep a status it already had; a refusal echoes no address. **The inspector is stricter than
+the old code** in the shapes C§23.6 lists (a hidden BEGIN; a hidden participant line that carries an address, on the plain
+and the fold reading; a line over 100 parameters; a bad property or component name; a grouped participant; a participant
+outside a direct event; an email alarm the old stripping left in): the old code wrote such bodies and they are now refused
+before they are sent. A hidden END is allowed on purpose (C§23.6 gives the argument and its limit). *Corrections to the text above*,
+both kept unchanged from before the step (C§23.10, C§23.12): an event with no organizer other than the owner, or no owner
+attendee, gives `not_found{reason:'not_invited'}`, not `gate_refused`; and a response to an event with a co-invitee the
+gate does not allow **is** refused, because rule 3 runs over the existing participants before the response rule, so the
+respond rule of the inspector never meets such a body. *Tests:* `test/unit/categories/calendar/inspect.test.ts`,
+`test/unit/gateway/handles-snapshot.test.ts` (another item, owner, host or collection refused), the conformance cases
+`cal.refuse.*` (C§23.8) and `test/unit/gateway/inspector-names.test.ts`; the respond rule is proven by the inspector's unit
+tests and the comparison, not by a conformance case. **Remains:** the inspector's known limits and the create's binding
+("Not closed by D4c-calendar"); Google and Graph (P9).
+
 **SEC-87. Fan-out bounds (P6).** A fan-out refuses more than `maxAccounts` targets with `too_many_targets`; runs at
 most 4 accounts concurrently and `limits.concurrency` per binding; gives a single target the full call deadline less
 the 5 s reserve, and each of several targets `min(callDeadline − 5 s, scheduledAt + 45 s)`; shares the render and
@@ -1220,6 +1373,10 @@ today is the `icloud` account's, so nothing stored changes. *Tests:* `test/unit/
 the byte-identical rows, an invalid id), `test/unit/mcp/server.test.ts`, and `test/unit/gateway/category-kit.test.ts`.
 **Remains:** the backup's account (`accountArg` is ready; D4c-calendar), and the first caller that passes a non-`icloud`
 account (a later phase).
+
+*Status after D4c-calendar.* The calendar call context writes the backup row exactly as before (`{cid, kind: 'event',
+target, op, body}`, the client's `e1.` id as target), with no account: every calendar write is the legacy account's, for
+which `accountArg` adds nothing. **Remains:** passing the account when a calendar write can be another account's (P6).
 
 **SEC-97. Container resolution (P6).** Every container reference (mail folder and `moveTo`, `calendarId`, address
 book) is resolved against a listing of that account's containers (for writes, taken in this call with
@@ -1443,6 +1600,26 @@ unconditional replace and delete added to the real icloud-contacts declaration d
 to send them"), `routes.test.ts` ("the compliant shape of each destructive method compiles, and nothing weaker does", and
 every missing or contradictory field per method), `manifest-compile.test.ts` (every `DELETE`, `PATCH` and `PUT` of the real
 declarations has its protections) and `canary.test.ts`.
+
+*Status after D4c-calendar (2026-11-16; CalDAV).* **The recording side is built and live for CalDAV** (C§23.4, C§23.5). The
+handle records the snapshot of a 2xx `event-get` response in a per-call writer (`createCallState`), with the request's
+own host, raw collection and raw path besides item, owner, status, tag and parsed participants, and the exact body text.
+`ctx.backup(op)` of the calendar call context stores **that** text as the backup, after checking that the path decoded
+from the client's event id equals the snapshot's raw path; **the order is the rule**: the text is read, the backup write
+is awaited, and only once it has resolved is the reading marked backed up, so a failed write leaves it unmarked and a
+snapshot recorded while the write was in flight is not marked. A re-read inherits the mark only when it is the same reading
+(same item, owner, host, collection and a present, equal tag); any other recording clears it, and recording never sets
+it. Every overwrite and delete is sent only if bound to the snapshot on item, owner, host and collection
+(`snapshot_missing`, `snapshot_item`, `snapshot_owner`, `snapshot_host`, `snapshot_collection`, and on an overwrite
+`snapshot_path`: the raw request path must equal the snapshot's, so two spellings of one name never bind as one), and backed up
+(`backup_missing`); on a `'match'` route the `if-match` must name the snapshot's version by `sameEtagVersion`
+(`snapshot_etag`) and a trimmed `*` is refused (`if_match_wildcard`), which closes the remainder of D4c-0 and D4c-0a above.
+Each hop of a redirected write is re-checked against the route and the binding (`redirect_refused`). *Tests:*
+`test/unit/gateway/handles-snapshot.test.ts`, `handles.test.ts` (its snapshot fixtures now carry the request's tag, host
+and collection), `test/unit/gateway/calendar-call.test.ts` (the backup order and its refusals), the conformance cases
+`cal.refuse.no-backup`, `cal.refuse.other-tag`, `cal.refuse.other-host`, `cal.refuse.other-collection-spelling`,
+`cal.redirect.partition` and `cal.redirect.other-path`. **Remains:** CardDAV (D4c-contacts); refusing `*` before the
+quota (left by D4c-0a; the connector and the handle refuse it before the wire).
 
 **SEC-109. Manifest scan (P4c).** No registered manifest declares a route reaching sending, permanent deletion,
 mailbox settings, rules or filters, forwarding, delegation, send-as, calendar ACLs or settings, or subscriptions (the

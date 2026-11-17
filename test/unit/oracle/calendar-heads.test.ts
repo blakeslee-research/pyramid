@@ -1,0 +1,389 @@
+// Pins the four frozen copies of the old calendar code (test/oracle/calendar-service-head.ts, calendar-caldav-head.ts,
+// dav-client-head.ts and dav-discovery-head.ts) to the bytes of src/calendar/service.ts, src/calendar/caldav.ts,
+// src/protocols/dav/client.ts and src/protocols/dav/discovery.ts at commit e06082c, the base of D4c-calendar. The calendar
+// comparison tests use the copies as 'today'; they are only as good as the copies are exact. So, for each copy: strip its
+// header, undo its relative import specifier change, and the sha256 of what is left must be the one written below
+// (computed from `git show e06082c:<path>` when the copies were frozen). Any edit of a copy's body fails this file.
+// Nothing here reads the tree's files that the copies stand for: their paths are used only to restore the copies' import
+// specifiers, and src/calendar/caldav.ts no longer exists in the tree (the copy is pinned to its blob at the base).
+// Also pinned here:
+//  - the change is limited to import specifiers, each re-rooted from the source's directory to test/oracle/, with the
+//    three frozen modules (the CalDAV module, the DAV client, the DAV discovery) mapped to their copies: the copies import
+//    each other, never the tree's originals, and everything else they import is the tree's;
+//  - no file under src/ imports anything under test/ (the copies are test code, never product code);
+//  - CALENDAR_SHARED_MODULES, the modules of src/ the copies still share with the tree (exactly their value-import
+//    closure, computed with the scan library's own function), each with its sha256 at the base: an edit of shared code
+//    turns this file red instead of silently changing both sides of the comparison, so the step making it must first
+//    vendor a frozen copy of what it edits (or re-pin here with a written reason);
+//  - the old etag-forms assertion (test/unit/calendar/etag-forms.test.ts spied DavClient.prototype.put and .delete to show
+//    that the service hands the READ's entity tag to the DAV client, not the client's), kept running against the frozen
+//    service and the frozen client.
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DavClient as TreeDavClient } from '../../../src/protocols/dav/client';
+import { APPLE_INVITATION, PLAIN, WEEKLY_DST } from '../../fixtures/ical/events';
+import { CAL, calendarBed } from '../../fixtures/dav/calendar/setup';
+import type { FakeEtagStyle } from '../../fakes/fake-dav';
+import * as caldavHead from '../../oracle/calendar-caldav-head';
+import * as serviceHead from '../../oracle/calendar-service-head';
+import * as clientHead from '../../oracle/dav-client-head';
+import * as discoveryHead from '../../oracle/dav-discovery-head';
+import { moduleRefsOf, relativeSpec, resolveSpec, SRC_FILES, stripSource, valueImportClosure } from '../../security/scan-lib';
+
+const BASE = 'e06082c';
+const first = (g: Record<string, string>): string => Object.values(g)[0] as string;
+const RAW_SERVICE = first(import.meta.glob('/test/oracle/calendar-service-head.ts', { query: '?raw', import: 'default', eager: true }));
+const RAW_CALDAV = first(import.meta.glob('/test/oracle/calendar-caldav-head.ts', { query: '?raw', import: 'default', eager: true }));
+const RAW_CLIENT = first(import.meta.glob('/test/oracle/dav-client-head.ts', { query: '?raw', import: 'default', eager: true }));
+const RAW_DISCOVERY = first(import.meta.glob('/test/oracle/dav-discovery-head.ts', { query: '?raw', import: 'default', eager: true }));
+
+interface Copy {
+  /** The copy's path. */
+  readonly copy: string;
+  /** The file it copies, at BASE. */
+  readonly source: string;
+  /** `git rev-parse e06082c:<source>`. */
+  readonly blob: string;
+  /** sha256 of `git show e06082c:<source>`. */
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly lines: number;
+  /** Relative import specifiers in the source (every one is rewritten). */
+  readonly specifiers: number;
+  /** The source module's runtime exports. */
+  readonly exports: readonly string[];
+  readonly raw: string;
+  readonly module: Readonly<Record<string, unknown>>;
+}
+
+const COPIES: readonly Copy[] = [
+  {
+    copy: 'test/oracle/calendar-service-head.ts', source: 'src/calendar/service.ts', blob: '4097e39dcc0d9f4dae2eef79301371c6d6a7eb05',
+    sha256: '1c2a27ce66eb601051d0d775af7bf4e3f71979a9697aae11fa068e671f8110e2', bytes: 21_419, lines: 393, specifiers: 19,
+    exports: ['__setIcsMutatorForTest', 'createCalendarService'], raw: RAW_SERVICE, module: serviceHead,
+  },
+  {
+    copy: 'test/oracle/calendar-caldav-head.ts', source: 'src/calendar/caldav.ts', blob: '1aad0688b290cb76e6ddeea07f002699e933d25b',
+    sha256: '9bed2fc1fb8efa887acb8ed0f6ce4505cb1d6814d78a542e53ec95bd1765d135', bytes: 15_846, lines: 322, specifiers: 9,
+    exports: ['CALENDAR_CONTENT_TYPE', 'CALENDAR_PROPFIND_BODY', 'CalDav', 'SHARING_PROPS_TRUSTED', 'caldavUtc', 'calendarQueryBody', 'parentCollection',
+      'toCalendarEntry', 'toCalendarInfos'],
+    raw: RAW_CALDAV, module: caldavHead,
+  },
+  {
+    copy: 'test/oracle/dav-client-head.ts', source: 'src/protocols/dav/client.ts', blob: 'f907a4f3e4779adb0ce0acbf67012b15f2c49cf3',
+    sha256: 'c9ca3657f92c718cfa8c5ba346a244cb485209d224a6655a0924fe3348393fee', bytes: 14_894, lines: 288, specifiers: 10,
+    exports: ['DavClient'], raw: RAW_CLIENT, module: clientHead,
+  },
+  {
+    copy: 'test/oracle/dav-discovery-head.ts', source: 'src/protocols/dav/discovery.ts', blob: '688158eb0d81c482e6520bcb69b29e03a539041d',
+    sha256: '527fef3bb5de382ce26f74ec1f484fc42b6bd44db81ed0cfdf15ab083a18004f', bytes: 8_317, lines: 164, specifiers: 7,
+    exports: ['DISCOVERY_BODIES', 'discoverHome', 'invalidateHome', 'withHome'], raw: RAW_DISCOVERY, module: discoveryHead,
+  },
+];
+
+const noExt = (p: string): string => p.replace(/\.ts$/, '');
+/** Copy module → the source module it stands for, and back (paths without `.ts`). */
+const SOURCE_OF: ReadonlyMap<string, string> = new Map(COPIES.map((c) => [noExt(c.copy), noExt(c.source)]));
+const COPY_OF: ReadonlyMap<string, string> = new Map(COPIES.map((c) => [noExt(c.source), noExt(c.copy)]));
+
+const marker = (c: Copy): string =>
+  `// ===== end of the oracle header; below: ${c.source} at ${BASE}, byte for byte except relative import specifiers =====\n`;
+
+/** A copy without its header: everything after the one end-of-header marker line. */
+function body(c: Copy, raw: string = c.raw): string {
+  const m = marker(c);
+  const at = raw.indexOf(m);
+  expect(at).toBeGreaterThan(0);
+  expect(raw.indexOf(m, at + 1)).toBe(-1);
+  return raw.slice(at + m.length);
+}
+
+/** An import statement's line that ends in a relative specifier (a one-line import, or a multi-line one's last line). */
+const SPEC_LINE = /^((?:import\b.*|\}) from ')(\.{1,2}\/[^']*)(';)$/;
+
+/** Undoes the specifier change: each relative specifier resolved from the copy's place, a copy mapped back to the module
+ *  it stands for, and the result made relative to the source's place (scan-lib's resolveSpec and relativeSpec). */
+function restore(c: Copy, b: string): string {
+  return b.split('\n').map((line) => {
+    const m = SPEC_LINE.exec(line);
+    if (m === null) return line;
+    const target = resolveSpec(c.copy, m[2]!);
+    return `${m[1]}${relativeSpec(c.source, SOURCE_OF.get(target) ?? target)}${m[3]}`;
+  }).join('\n');
+}
+
+async function sha256Hex(s: string): Promise<string> {
+  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)));
+  return [...d].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+describe.each(COPIES)('the frozen copy $copy', (c) => {
+  it(`is ${c.source} at ${BASE} (blob ${c.blob.slice(0, 7)}), byte for byte, once its header is stripped and its specifiers restored`, async () => {
+    expect(typeof c.raw).toBe('string');
+    const restored = restore(c, body(c));
+    expect(new TextEncoder().encode(restored).byteLength).toBe(c.bytes);
+    expect(restored.split('\n').length - 1).toBe(c.lines);
+    expect(await sha256Hex(restored)).toBe(c.sha256);
+  });
+
+  it(`differs from that file only in its ${c.specifiers} relative import specifiers, re-rooted to test/oracle/ with the frozen modules mapped to their copies`, () => {
+    const now = body(c).split('\n');
+    const then = restore(c, body(c)).split('\n');
+    expect(now.length).toBe(then.length);
+    const changed: string[] = [];
+    for (let i = 0; i < now.length; i++) {
+      const a = now[i]!;
+      const b = then[i]!;
+      if (a === b) continue;
+      // Only the specifier of an import statement changed.
+      expect(a, a).toMatch(SPEC_LINE);
+      expect(b, b).toMatch(SPEC_LINE);
+      expect(a.replace(/from '[^']*';$/, '')).toBe(b.replace(/from '[^']*';$/, ''));
+      const sa = SPEC_LINE.exec(a)![2]!;
+      const sb = SPEC_LINE.exec(b)![2]!;
+      // The rule the copy was made with: the original's target, a frozen module replaced by its copy, relative to test/oracle/.
+      const target = resolveSpec(c.source, sb);
+      expect(sa).toBe(relativeSpec(c.copy, COPY_OF.get(target) ?? target));
+      changed.push(sb);
+    }
+    const relative = restore(c, body(c)).split('\n').map((l) => SPEC_LINE.exec(l)?.[2]).filter((s): s is string => s !== undefined);
+    expect(changed).toEqual(relative);
+    expect(changed.length).toBe(c.specifiers);
+  });
+
+  it('names its source path, commit and blob in its header', () => {
+    const header = c.raw.slice(0, c.raw.indexOf(marker(c)));
+    expect(header.startsWith('// FROZEN ORACLE - NEVER EDIT THIS FILE.\n')).toBe(true);
+    expect(header).toContain(`a byte copy of ${c.source} as it was at commit ${BASE}`);
+    expect(header.replace(/\n\/\/ /g, ' ')).toContain(c.blob);
+    expect(header.split('\n').every((l) => l === '' || l.startsWith('//'))).toBe(true);
+  });
+
+  it('fails on any edit of its body (the pin is not vacuous)', async () => {
+    const b = body(c);
+    const edits = [
+      b.replace("import { BridgeError } from '../../src/core/errors';", "import { BridgeError } from '../../src/core/errors'; "),
+      b.replace(/\bthrow new BridgeError\('internal'\)/, "throw new BridgeError('internal', {})"),
+      b.replace('await ', 'await  '),
+      `${b} `,
+      b.replace('\n', '\r\n'),
+    ];
+    for (const edited of edits) {
+      expect(edited).not.toBe(b);
+      expect(await sha256Hex(restore(c, edited))).not.toBe(c.sha256);
+    }
+  });
+
+  it('exports its source module\'s runtime names', () => {
+    expect(Object.keys(c.module).sort()).toEqual([...c.exports].sort());
+  });
+});
+
+describe('the copies import each other, never the tree\'s originals', () => {
+  /** Every relative module reference of a copy (value and type), resolved: `<target>|<value or type>`. */
+  const refsOf = (c: Copy): string[] => moduleRefsOf(stripSource(c.raw))
+    .filter((r) => r.spec !== null && r.spec.startsWith('.'))
+    .map((r) => `${resolveSpec(c.copy, r.spec!)}|${r.typeOnly ? 'type' : 'value'}`);
+  const at = (copy: string): Copy => COPIES.find((c) => c.copy === copy)!;
+
+  it('the service copy value-imports the CalDAV, client and discovery copies', () => {
+    const refs = refsOf(at('test/oracle/calendar-service-head.ts'));
+    for (const r of ['test/oracle/calendar-caldav-head|value', 'test/oracle/dav-client-head|value', 'test/oracle/dav-discovery-head|value']) {
+      expect(refs, r).toContain(r);
+    }
+  });
+
+  it('the CalDAV and discovery copies take the client (and the CalDAV copy the discovery) types from the copies', () => {
+    expect(refsOf(at('test/oracle/calendar-caldav-head.ts'))).toEqual(expect.arrayContaining(['test/oracle/dav-client-head|type', 'test/oracle/dav-discovery-head|type']));
+    expect(refsOf(at('test/oracle/dav-discovery-head.ts'))).toContain('test/oracle/dav-client-head|type');
+  });
+
+  it('no copy references a tree module it stands for (or a P4a shim of one); every other reference is the tree\'s src/', () => {
+    const originals = new Set([...COPY_OF.keys(), 'src/dav/client', 'src/dav/discovery', 'src/dav/href', 'src/dav/multistatus', 'src/dav/xml']);
+    for (const c of COPIES) {
+      for (const r of refsOf(c)) {
+        const target = r.slice(0, r.indexOf('|'));
+        expect(originals.has(target), `${c.copy} -> ${target}`).toBe(false);
+        expect(target.startsWith('src/') || SOURCE_OF.has(target), `${c.copy} -> ${target}`).toBe(true);
+      }
+    }
+  });
+
+  it('at run time the frozen service uses the frozen client, not the tree\'s (the class objects differ)', () => {
+    expect(clientHead.DavClient).not.toBe(TreeDavClient);
+    expect(caldavHead.CalDav).not.toBe(undefined);
+  });
+});
+
+describe('the copies are test code', () => {
+  it('no file under src/ imports anything under test/', () => {
+    const into = (file: string, src: string): string[] => moduleRefsOf(stripSource(src))
+      .filter((r) => r.spec !== null && r.spec.startsWith('.') && resolveSpec(file, r.spec).startsWith('test/'))
+      .map((r) => `${file} -> ${r.spec!}`);
+    // The check sees such an import (not vacuous) ...
+    expect(into('src/calendar/service.ts', "import { createCalendarService } from '../../test/oracle/calendar-service-head';")).toHaveLength(1);
+    expect(into('src/categories/calendar/x.ts', "export { DavClient } from '../../../test/oracle/dav-client-head';")).toHaveLength(1);
+    expect(into('src/gateway/x.ts', "const m = await import('../../test/oracle/dav-discovery-head');")).toHaveLength(1);
+    // ... and no file under src/ has one.
+    const found: string[] = [];
+    for (const [file, src] of SRC_FILES) found.push(...into(file, src));
+    expect(SRC_FILES.size).toBeGreaterThan(100);
+    expect(found).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The shared-module pin
+
+/**
+ * The modules of src/ the frozen copies share with the tree (exactly their value-import closure), with the sha256 of each
+ * at commit e06082c. The comparison cannot see a change to one of these, because both sides would change together: so a
+ * change turns this pin red, and the step making it vendors a frozen copy of the module first (or re-pins it here with a
+ * written reason). The modules the copies reach only through `import type` are not shared code (nothing of them runs);
+ * see SHARED_EXCEPTIONS for the two the comparison's world supplies.
+ */
+const CALENDAR_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze({
+  'src/config/binding-policy.ts': '54b59701edd74b7ff368db3c3d03b978263f27dac40e5c4ee1d91e57d7f425ad',
+  'src/config/connectors.ts': '48c709cd2c75896f2c6bdc65b281aa802817f3c32de6904892c2e465d2d6883c',
+  'src/config/load.ts': '3f8631e4382927837ef6c05eec9e692dfb57cde92fc46566ffa04178280c0e4b',
+  'src/config/pyramid.config.ts': '34e9eeb3b98f8ffbf4d047e6c3cd362c1a815878152400be61e31c93ce24882b',
+  'src/config/schema.ts': 'ede54c80c3a6f53cbe1134ae9c6664111d5031be0e627e7593c7f2fe96522127',
+  'src/core/address.ts': 'a6d9c4dd952c4395fc52692422b5115b09a53e344c862fc51e5668ad37873cea',
+  'src/core/config.ts': 'e051fb70dd07a2a9ead1a2073a7b8d34b56eeecea05e5dd7dda6b9f1d222dddd',
+  'src/core/content.ts': 'c520ced6e58ec853a64882e0b9d27789a21104f03d295d103a53677703b1ede7',
+  'src/core/crypto.ts': '2938e15652e87d3a89756388fab42aa4574144f18676cf2eaf68a46198699224',
+  'src/core/errors.ts': '2f0f5a04c72e78cb5e5ccd08af27d1594b1dceebb42e60bbf580271484cc3388',
+  'src/core/etag.ts': 'a4bc56e3fb5132be2f7004493dc08475d6d27b54e4a812a82065159e03ef3a00',
+  'src/core/gate.ts': 'b66598c72b10a69348fa4fe991ad38f5ef32356a3d5075e014e29e5ac3465857',
+  'src/core/ids.ts': 'defe25dd2bdc771733fe24ee6b2136e863b119fac043bf638d861227f8585041',
+  'src/core/limits.ts': 'd952165218db3b536fa348b480ecc38a3ad517c3f3e2d3e1872253f1b1854d6b',
+  'src/core/link-render.ts': '1f98b6a83e824cdd914e92bfae6a79480c897fe1702965c69aaf021cfc0da716',
+  'src/core/policy.ts': '36b96758868593cc2579bf98cea60de15fa3e5acc61961a0c5a539cb3c16c972',
+  'src/core/retry.ts': '99da63362201bbab36fdc2e0685d6cbd3bc8e39e369bdcba21b349b7965c9c73',
+  'src/core/secrets.ts': '65958841bbd45e452ed61df0a08c1576f69cb4907afef73358fb27ef0b2d1a1c',
+  'src/core/state.ts': 'a7bd365ba18ce54eef7a32ecabd15d30f36e59d39b00c9ab7545b550fe0e6d57',
+  'src/gateway/account-state.ts': '1f037d14a25aa37e8585c2d61c648f8f81aacdf2f4ccac7acd6493fa3fd61774',
+  'src/protocols/dav/href.ts': 'df4cee03f4d9fd98d6c6e755aed5323c9b850f52402c2b3728913476b1746d2f',
+  'src/protocols/dav/multistatus.ts': '8c40bfaa7d23f36361685b42719bbbacb538dbf992e35bb05ae7a8df497d1a2b',
+  'src/protocols/dav/xml.ts': 'd61ac0af1a311cf13a9d1b05e4e9a64f36a1b9f21125d4c100422a1309bf4e4b',
+  'src/protocols/ical/ical-map.ts': 'a032b275627f9bec011583528436da4bea43d5c517c33ee073a524f6ce263e38',
+  'src/protocols/ical/recurrence.ts': 'b18fa5035993eafc95daa01357e14b71c6f6268eb793c2c39f1d0a351ea9c0db',
+  'src/protocols/ical/rrule-safety.ts': 'ae96e5572909b4c68e66edd4204dabcad9c172a8df7a64a1947d7d38e27911b6',
+  'src/protocols/ical/vtimezone.ts': 'c8f288017ecb766d96cf94b36501c6a986a253d69e053343f3f208cfa55b3b38',
+  'src/state/state-keys.ts': '667110d1a66522b01fc5b1d0544b86ecb5633ec7c038c6bb2c3733a61bb55a49',
+});
+
+/**
+ * Deliberate exceptions: modules the copies reference with `import type` only (so they are not in the closure above), which
+ * the comparison's WORLD supplies to both sides at run time. src/core/egress.ts: the egress the test world builds over
+ * FakeDav and hands to both sides as deps.egress; the calendar step itself changes it (the optional redirect hook), and it
+ * cannot be frozen because it is the world (its own tests cover the change). src/core/log.ts: the logger both sides write
+ * to is the world's (sctx.log), so its line format is the same object on both sides, not code under comparison.
+ */
+const SHARED_EXCEPTIONS: readonly string[] = ['src/core/egress.ts', 'src/core/log.ts'];
+
+/** The packages the copies reach (pinned by pnpm-lock.yaml, not here), and the two string arguments of the old service's
+ *  own `require(family)` function, which the scanner reads as `require()` calls. */
+const CLOSURE_PACKAGES: readonly string[] = ['calendar.read', 'calendar.write', 'fast-xml-parser', 'html-to-text', 'ical.js', 'zod'];
+/** What the scanner cannot resolve: only that function's own declaration, `function require(family: …)`, which it reads as
+ *  a computed `require()`. */
+const CLOSURE_UNRESOLVED: readonly string[] = ['<computed>'];
+
+describe('CALENDAR_SHARED_MODULES: the code the copies share with the tree is pinned at its base value', () => {
+  const files: ReadonlyMap<string, string> = new Map([...SRC_FILES, ...COPIES.map((c) => [c.copy, c.raw] as const)]);
+  const closure = (): { modules: string[]; packages: string[]; unresolved: string[] } => {
+    const modules = new Set<string>();
+    const packages = new Set<string>();
+    const unresolved = new Set<string>();
+    for (const c of COPIES) {
+      const r = valueImportClosure(files, c.copy);
+      for (const m of r.modules.keys()) modules.add(m);
+      for (const p of r.packages.keys()) packages.add(p);
+      for (const u of r.unresolved.keys()) unresolved.add(u);
+    }
+    for (const c of COPIES) modules.delete(c.copy);
+    return { modules: [...modules].sort(), packages: [...packages].sort(), unresolved: [...unresolved].sort() };
+  };
+
+  it('is exactly the copies\' value-import closure in src/ (computed with the scan library), nothing else unresolved', () => {
+    const c = closure();
+    expect(c.modules).toEqual(Object.keys(CALENDAR_SHARED_MODULES).sort());
+    expect(c.packages).toEqual([...CLOSURE_PACKAGES]);
+    expect(c.unresolved).toEqual([...CLOSURE_UNRESOLVED]);
+    // The one unresolved reference is the service copy's (and so the base service's) own require function.
+    const service = COPIES[0]!;
+    expect(valueImportClosure(files, service.copy).unresolved.get('<computed>')).toBe(service.copy);
+    for (const c2 of COPIES.slice(1)) expect(valueImportClosure(files, c2.copy).unresolved.size, c2.copy).toBe(0);
+  });
+
+  it('every pinned module still has its sha256 at the base', async () => {
+    const changed: string[] = [];
+    for (const [file, sha] of Object.entries(CALENDAR_SHARED_MODULES)) {
+      const src = SRC_FILES.get(file);
+      expect(typeof src, file).toBe('string');
+      if (await sha256Hex(src!) !== sha) changed.push(file);
+    }
+    expect(changed).toEqual([]);
+  });
+
+  it('the exceptions are reached by `import type` only, and are listed with their reasons', () => {
+    const c = closure();
+    for (const f of SHARED_EXCEPTIONS) {
+      expect(c.modules, f).not.toContain(f);
+      expect(Object.keys(CALENDAR_SHARED_MODULES), f).not.toContain(f);
+      const typeRefs = COPIES.flatMap((copy) => moduleRefsOf(stripSource(copy.raw))
+        .filter((r) => r.spec !== null && r.spec.startsWith('.') && `${resolveSpec(copy.copy, r.spec)}.ts` === f));
+      expect(typeRefs.length, f).toBeGreaterThan(0);
+      expect(typeRefs.every((r) => r.typeOnly), f).toBe(true);
+    }
+  });
+
+  it('is not vacuous: one more value import grows the closure, and one changed byte changes a checksum', async () => {
+    const service = COPIES[0]!;
+    const more = service.raw.replace("import { LIMITS } from '../../src/core/limits';", "import { LIMITS } from '../../src/core/limits';\nimport { egressHosts } from '../../src/core/egress';");
+    expect(more).not.toBe(service.raw);
+    expect([...valueImportClosure(new Map([...files, [service.copy, more]]), service.copy).modules.keys()]).toContain('src/core/egress.ts');
+    const src = SRC_FILES.get('src/core/etag.ts')!;
+    expect(await sha256Hex(`${src.slice(0, -1)} `)).not.toBe(CALENDAR_SHARED_MODULES['src/core/etag.ts']);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The old etag-forms assertion, on the frozen client
+
+describe('the frozen service hands the READ\'s tag to the frozen DAV client, not the client\'s (the etag-forms spy case at the base)', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+  const WORKING: FakeEtagStyle[] = ['strong', 'weak-get', 'weak-all'];
+  const BERLIN = { OWNER_TIMEZONE: 'Europe/Berlin' };
+
+  it.each(WORKING)('style %s: update, delete-this, delete-all and respond pass the GET\'s strong tag', async (style) => {
+    const puts: string[] = [];
+    const deletes: string[] = [];
+    const treeCalls: string[] = [];
+    const put = clientHead.DavClient.prototype.put;
+    const del = clientHead.DavClient.prototype.delete;
+    vi.spyOn(clientHead.DavClient.prototype, 'put').mockImplementation(function (this: clientHead.DavClient, ...a: Parameters<clientHead.DavClient['put']>) {
+      if ('ifMatch' in a[3]) puts.push(a[3].ifMatch);
+      return put.apply(this, a);
+    });
+    vi.spyOn(clientHead.DavClient.prototype, 'delete').mockImplementation(function (this: clientHead.DavClient, ...a: Parameters<clientHead.DavClient['delete']>) {
+      deletes.push(a[1]);
+      return del.apply(this, a);
+    });
+    // The control: the tree's client is never used by the frozen service.
+    vi.spyOn(TreeDavClient.prototype, 'put').mockImplementation(() => { treeCalls.push('put'); throw new Error('the tree client was used'); });
+    vi.spyOn(TreeDavClient.prototype, 'delete').mockImplementation(() => { treeCalls.push('delete'); throw new Error('the tree client was used'); });
+    const bed = calendarBed({ env: BERLIN });
+    bed.dav.etagStyle = style;
+    const svc = serviceHead.createCalendarService(bed.t.deps, bed.t.sctx);
+    const plain = bed.seed(CAL.home, 'plain.ics', PLAIN);
+    const weekly = bed.seed(CAL.home, 'weekly.ics', WEEKLY_DST);
+    const inv = bed.seed(CAL.home, 'invite.ics', APPLE_INVITATION);
+    const u = await svc.updateEvent({ eventId: plain.eventId, etag: `W/${plain.etag}`, scope: 'all', changes: { summary: 'x' } });
+    await svc.deleteEvent({ eventId: weekly.eventId, etag: `W/${weekly.etag}`, scope: 'this', recurrenceId: '2026-10-21T07:00:00Z' });
+    await svc.respond({ eventId: inv.eventId, etag: `W/${inv.etag}`, response: 'accepted' });
+    await svc.deleteEvent({ eventId: plain.eventId, etag: `W/${u.etag!}`, scope: 'all' });
+    expect(puts).toEqual([plain.etag, weekly.etag, inv.etag]);
+    expect(deletes).toEqual([u.etag]);
+    expect(treeCalls).toEqual([]);
+  });
+});

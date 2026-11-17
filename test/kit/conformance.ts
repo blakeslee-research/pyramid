@@ -64,6 +64,17 @@ import { type HttpProviderKind, ScriptedHttpServer, scriptedGmailServer, scripte
 import { ScriptedImapServer } from './scripted-imap-server';
 import { createWriteGate } from '../../src/gateway/session-scope';
 import { CONFORMANCE_SUITES, type SuiteCategory } from './suites';
+// The `dav` world (GATEWAY-CONTRACTS C§23.8): a calendar declaration whose HTTP egress is a basic endpoint runs in the
+// scripted calendar server (test/kit/scripted-dav-world.ts) under the basic mode of fake-handles.ts (the real handles,
+// built as the calendar call entry builds them except where that mode's header says otherwise, with production's
+// recorder of errors raised below the connector), behind the
+// checked connector over the calendar method table and the calendar error vocabulary. Its target is DavKitTarget (below);
+// the IMAP and HTTP worlds and KitTarget are unchanged.
+import type { CalendarWorldSeed } from '../../src/categories/calendar/conformance';
+import { CalendarConnectorErrorDto } from '../../src/categories/calendar/dto';
+import { CALENDAR_CONNECTOR_METHODS, calendarModule } from '../../src/categories/calendar/module';
+import { DavCallWorld, fakeDavHandles, type FakeDavHandles } from './fake-handles';
+import { ScriptedDavWorld } from './scripted-dav-world';
 
 /** What a connector author supplies besides the manifest (C§15 WireScript). Neither world needs anything: the scripted
  *  IMAP server speaks IMAP over the suite's world, the scripted HTTP providers serve the HTTP fixtures. */
@@ -73,6 +84,8 @@ export interface WireScript {
   /** Another HTTP world for the declaration's provider (default: scriptedGraphServer / scriptedGmailServer over
    *  MAIL_HTTP_FIXTURES[provider]). */
   readonly http?: (provider: HttpProviderKind, fixtures: MailWorldSeedCore) => ScriptedHttpServer;
+  /** Another calendar server over the suite's fixtures (default: new ScriptedDavWorld(fixtures)). */
+  readonly dav?: (fixtures: CalendarWorldSeed) => ScriptedDavWorld;
 }
 
 export interface ConformanceOptions {
@@ -89,11 +102,13 @@ export interface ConformanceOptions {
 }
 
 /** The world a declaration's handles serve: 'imap' for an `egress.imap` declaration, 'http' for one whose HTTP egress is
- *  a bearer endpoint; anything else has no conformance world (yet). */
-export function worldOf(m: AnyConnectorManifest): 'imap' | 'http' {
+ *  a bearer endpoint, 'dav' for a calendar declaration whose HTTP egress is a basic endpoint; anything else has no
+ *  conformance world (yet). */
+export function worldOf(m: AnyConnectorManifest): 'imap' | 'http' | 'dav' {
   const egress = m.decl.egress;
   if (egress.imap !== undefined) return 'imap';
   if ((egress.http ?? []).some((ep) => ep.auth === 'bearer')) return 'http';
+  if (m.decl.category === 'calendar' && (egress.http ?? []).some((ep) => ep.auth === 'basic')) return 'dav';
   throw new Error(`conformance: ${m.decl.id} has neither an IMAP nor a bearer HTTP egress: no conformance world serves it`);
 }
 
@@ -113,13 +128,14 @@ function httpProviderOf(m: AnyConnectorManifest): HttpProviderKind {
 export const KIT_HTTP_RECORDER: (() => HttpCoreErrorsLike) | null = httpCoreErrors;
 
 /** Whether `c` is registered for a target of world `world` (its own world, or none). */
-export function inWorld(c: ConformanceCase, world: 'imap' | 'http'): boolean {
+export function inWorld(c: ConformanceCase, world: 'imap' | 'http' | 'dav'): boolean {
   return c.world === undefined || c.world === world;
 }
 
 /** The checked-connector factory of each category: the one its call context uses (calendar and contacts join with their
- *  categories; until then a manifest of theirs has no suite either). */
-const CHECKED: { readonly [C in SuiteCategory]: typeof checkedMailConnector } = { mail: checkedMailConnector };
+ *  categories; until then a manifest of theirs has no suite either). A calendar connector runs in the dav world, whose
+ *  target builds it with the calendar inputs (checkedCalendarConnector below); KitTarget never sees one. */
+const CHECKED: { readonly [C in SuiteCategory]: typeof checkedMailConnector } = { mail: checkedMailConnector, calendar: checkedMailConnector };
 
 function categoryOf(m: AnyConnectorManifest): SuiteCategory {
   const c = m.decl.category;
@@ -139,8 +155,8 @@ function methodsOf(m: AnyConnectorManifest): Readonly<Record<string, { readonly 
   return CATEGORIES[categoryOf(m)].connectorMethods as unknown as Readonly<Record<string, { readonly output: DtoSchema }>>;
 }
 
-/** One handles instance of a case: the IMAP mode's or the bearer mode's. */
-type KitInstance = FakeHandles | FakeBearerHandles;
+/** One handles instance of a case: the IMAP mode's, the bearer mode's or the basic (DAV) mode's. */
+type KitInstance = FakeHandles | FakeBearerHandles | FakeDavHandles;
 /** The world of a case's handles. */
 export type KitWorld = MailCallWorld | HttpCallWorld;
 
@@ -178,7 +194,9 @@ export class KitTarget implements ConformanceTarget<unknown, KitWorld> {
 
   constructor(readonly manifest: AnyConnectorManifest, private readonly o: ConformanceOptions = {}) {
     this.settings = o.settings ?? {};
-    this.world = worldOf(manifest);
+    const world = worldOf(manifest);
+    if (world === 'dav') throw new Error(`conformance: ${manifest.decl.id} runs in the dav world: use davConformanceTarget`);
+    this.world = world;
   }
 
   /** Starts collecting for one case. */
@@ -314,6 +332,130 @@ export function conformanceTarget(m: AnyConnectorManifest, o: ConformanceOptions
   return new KitTarget(m, o);
 }
 
+/**
+ * The checked connector of a calendar connector: the very factory the calendar call entry uses (call-context.ts
+ * checkedMailConnector, generalized with the category's error vocabulary), over the calendar method table
+ * (CALENDAR_CONNECTOR_METHODS), the declaration, the call kind, the declaration's base capabilities, the handles' logger
+ * and correlation id, the recorder's coreError and the calendar error vocabulary (CalendarConnectorErrorDto). The one place
+ * the kit builds it.
+ */
+function checkedCalendarConnector(connector: unknown, m: AnyConnectorManifest, f: FakeDavHandles): CheckedMailConnector {
+  return checkedMailConnector({
+    connector, methods: CALENDAR_CONNECTOR_METHODS, decl: m.decl, kind: f.mode, baseCapabilities: m.decl.baseCapabilities,
+    capabilityVocabulary: calendarModule.capabilities, errorDto: CalendarConnectorErrorDto,
+    log: f.log, correlationId: f.correlationId, tool: KIT_TOOL, coreError: f.coreError, writes: f.writes,
+  });
+}
+
+/** The ConformanceTarget of a `dav`-world declaration (a calendar connector over a basic endpoint): as KitTarget, over the
+ *  scripted calendar server and the basic mode of the fake handles. */
+export class DavKitTarget implements ConformanceTarget<unknown, DavCallWorld> {
+  readonly settings: Json;
+  readonly kitWorld = 'dav' as const;
+  private run: CaseRun | null = null;
+  private readonly owners = new WeakMap<object, FakeDavHandles>();
+
+  constructor(readonly manifest: AnyConnectorManifest, private readonly o: ConformanceOptions = {}) {
+    this.settings = o.settings ?? {};
+    if (worldOf(manifest) !== 'dav') throw new Error(`conformance: ${manifest.decl.id} does not run in the dav world`);
+  }
+
+  begin(): CaseRun {
+    this.run = { instances: [], checked: [], schemaFailures: [], thrown: [], console: [] };
+    return this.run;
+  }
+
+  end(): void {
+    this.run = null;
+  }
+
+  private current(): CaseRun {
+    if (this.run === null) throw new Error('conformance: handles() or connector() called outside a case run');
+    return this.run;
+  }
+
+  handles(o: ConformanceHandleOptions = {}): ConnectorHandles<unknown> & { readonly calls: readonly RecordedCall[]; readonly world: DavCallWorld } {
+    const run = this.current();
+    const seed = suiteFor(this.manifest, this.o).fixtures as unknown as CalendarWorldSeed;
+    const server = this.o.wire?.dav?.(seed) ?? new ScriptedDavWorld(seed);
+    const factory = this.o.httpRecorder === undefined ? KIT_HTTP_RECORDER : this.o.httpRecorder;
+    const f = fakeDavHandles(this.manifest, {
+      server, recorder: factory === null ? null : factory(), settings: this.settings, consoleLines: run.console,
+      ...(o.mode !== undefined ? { mode: o.mode } : {}),
+      ...(o.deadlineMs !== undefined ? { deadlineMs: o.deadlineMs } : {}),
+    });
+    run.instances.push(f);
+    const h = Object.freeze({ ...f.handles, calls: f.calls, world: f.world });
+    this.owners.set(h, f);
+    return h;
+  }
+
+  /** The manifest's connector over `h`, behind the core's checked connector (an observer between them, as KitTarget's). */
+  connector(h: ConnectorHandles<unknown>): unknown {
+    const run = this.current();
+    const f = typeof h === 'object' && h !== null ? this.owners.get(h) : undefined;
+    if (f === undefined) throw new Error('conformance: connector(h) takes handles from handles()');
+    let created: unknown;
+    try {
+      created = this.manifest.create(h);
+    } catch (e) {
+      run.thrown.push(e);
+      throw e;
+    }
+    const checked = checkedCalendarConnector(this.observed(created, run, f), this.manifest, f);
+    run.checked.push(checked);
+    return checked.conn;
+  }
+
+  /** KitTarget's observer, over the calendar method table. */
+  private observed(c: unknown, run: CaseRun, f: FakeDavHandles): unknown {
+    if ((typeof c !== 'object' && typeof c !== 'function') || c === null) return c;
+    const methods = CALENDAR_CONNECTOR_METHODS as unknown as Readonly<Record<string, { readonly output: DtoSchema }>>;
+    const out: Record<string, unknown> = {};
+    for (const name of Object.keys(methods)) {
+      const d = methodDescriptor(c, name);
+      if (d === undefined || ('value' in d && d.value === undefined)) continue;
+      if (!('value' in d) || typeof d.value !== 'function') {
+        Object.defineProperty(out, name, { ...d, enumerable: true, configurable: false });
+        continue;
+      }
+      const fn = d.value as (...a: unknown[]) => unknown;
+      const schema = methods[name]!.output;
+      out[name] = async (...args: unknown[]): Promise<unknown> => {
+        let result: unknown;
+        try {
+          result = await fn.apply(c, args);
+        } catch (e) {
+          run.thrown.push(e);
+          f.recordAnswer({ method: name, threw: true, value: e });
+          throw e;
+        }
+        f.recordAnswer({ method: name, threw: false, value: result });
+        let r: ReturnType<DtoSchema['safeParse']> | null;
+        try {
+          r = schema.safeParse(result);
+        } catch {
+          r = null;
+        }
+        if (r === null) run.schemaFailures.push(`${name}: the schema threw`);
+        else if (!r.success) run.schemaFailures.push(`${name}: paths ${JSON.stringify(r.error.issues.map((i) => i.path.map(String).join('.')))}`);
+        return result;
+      };
+    }
+    return Object.freeze(out);
+  }
+}
+
+/** A target for a `dav`-world declaration (the kit's own tests drive cases through it). */
+export function davConformanceTarget(m: AnyConnectorManifest, o: ConformanceOptions = {}): DavKitTarget {
+  return new DavKitTarget(m, o);
+}
+
+/** The target of `m`'s world: DavKitTarget for the dav world, KitTarget for the others. */
+function targetFor(m: AnyConnectorManifest, o: ConformanceOptions): KitTarget | DavKitTarget {
+  return worldOf(m) === 'dav' ? davConformanceTarget(m, o) : conformanceTarget(m, o);
+}
+
 const CONSOLE_METHODS = ['log', 'info', 'warn', 'error', 'debug'] as const;
 
 function errorText(e: unknown): string {
@@ -325,7 +467,7 @@ function errorText(e: unknown): string {
  * Runs one case over `t` with the generic checks around it. Throws the case's own failure (with any generic problem
  * appended), or the generic problems alone.
  */
-export async function runConformanceCase(t: KitTarget, c: ConformanceCase): Promise<void> {
+export async function runConformanceCase(t: KitTarget | DavKitTarget, c: ConformanceCase): Promise<void> {
   const run = t.begin();
   const saved = CONSOLE_METHODS.map((k) => [k, console[k]] as const);
   for (const k of CONSOLE_METHODS) {
@@ -373,7 +515,7 @@ export async function runConformanceCase(t: KitTarget, c: ConformanceCase): Prom
 }
 
 /** The kit's own cases, which every connector of every category runs first. */
-export function kitCases(t: KitTarget): ConformanceCase[] {
+export function kitCases(t: KitTarget | DavKitTarget): ConformanceCase[] {
   return [
     {
       name: 'kit.manifest-matches-suite',
@@ -392,6 +534,8 @@ export function kitCases(t: KitTarget): ConformanceCase[] {
         if (h.calls.length > 0) throw new Error(`create() made requests: ${JSON.stringify(h.calls)}`);
         if (h.world instanceof HttpCallWorld) {
           if (h.world.requests().length > 0) throw new Error('create() sent a request to the provider');
+        } else if (h.world instanceof DavCallWorld) {
+          if (h.world.requests().length > 0 || h.world.cacheOps().length > 0) throw new Error('create() sent a request to the server or touched the cache');
         } else if (h.world.commands().length > 0 || h.world.server.connections > 0) throw new Error('create() opened an IMAP connection');
       },
     },
@@ -418,13 +562,13 @@ export function caseDisposition(m: AnyConnectorManifest, c: ConformanceCase, not
 }
 
 /** The cases registered for `t`: the kit's own, then the suite's cases of t's world (or of every world), in order. */
-export function registeredCases(t: KitTarget, o: ConformanceOptions = {}): ConformanceCase[] {
-  return [...kitCases(t), ...suiteFor(t.manifest, o).cases(t).filter((c) => inWorld(c, t.world))];
+export function registeredCases(t: KitTarget | DavKitTarget, o: ConformanceOptions = {}): ConformanceCase[] {
+  return [...kitCases(t), ...suiteFor(t.manifest, o).cases(t).filter((c) => inWorld(c, t instanceof DavKitTarget ? t.kitWorld : t.world))];
 }
 
 /** Every case of `m`'s suite (and the kit's), run in order; the verdicts (the kit's own tests and reports use this). */
 export async function conformanceVerdicts(m: AnyConnectorManifest, o: ConformanceOptions = {}): Promise<CaseVerdict[]> {
-  const t = conformanceTarget(m, o);
+  const t = targetFor(m, o);
   const out: CaseVerdict[] = [];
   for (const c of registeredCases(t, o)) {
     const d = caseDisposition(m, c, o.notApplicable);
@@ -448,7 +592,7 @@ export async function conformanceVerdicts(m: AnyConnectorManifest, o: Conformanc
 
 /** Registers the conformance suite of `m`'s category as vitest tests: one per case (C§15 runConformance). */
 export function runConformance(m: AnyConnectorManifest, o: ConformanceOptions = {}): void {
-  const t = conformanceTarget(m, o);
+  const t = targetFor(m, o);
   const cases = registeredCases(t, o);
   describe(`conformance: ${m.decl.id} (${m.decl.category})`, () => {
     for (const c of cases) {

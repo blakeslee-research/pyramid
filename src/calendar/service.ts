@@ -1,37 +1,64 @@
-// CalendarService (DESIGN §6.7, §6.9, §9.4, §9.7; SEC-20, SEC-22, SEC-28, SEC-38, SEC-42, SEC-43, SEC-47).
-// No Workers-runtime imports (the Node integration tests load this module); egress is reached only through
-// DavClient. The constructor does no I/O.
+// CalendarService (DESIGN §6.7, §6.9, §9.4, §9.7; SEC-20, SEC-22, SEC-28, SEC-38, SEC-42, SEC-43, SEC-47) for the live
+// iCloud account: the FACADE of the calendar category. `createCalendarService(deps, sctx)` keeps its export, its signature
+// and its results, so the MCP tools, createServices and every caller see the same service. Each method does HERE, in the
+// old service's order and with its errors, everything that service did before its first CalDAV or storage call: the
+// family check, the re-validation of the input, the write policy and, for a create, the pure build of the new event. It
+// then runs ONE call through the calendar call entry (src/gateway/calendar-call.ts runCalendarCall: the iCloud CalDAV
+// connector behind the checked connector, the connector handles with the request checker, and the calendar call context)
+// with ONE category operation (src/categories/calendar/ops/), which does the rest in the old order. "The old service" is
+// this file as it was before it became the facade, kept as the test oracle test/oracle/calendar-service-head.ts.
 //
-// Every write follows the same order, failing closed at each step:
-//   validate typed input (no raw ICS is ever accepted) → fresh Depth-0 probe of the target calendar →
-//   checkCalendarWrite (read-only / shared) → [GET + etag check + rule 3 over every VEVENT] → build/modify →
-//   assertParticipants on the exact bytes to be PUT → quotas → backup of the previous body (failure = no write) →
-//   PUT/DELETE with If-None-Match / If-Match.
-import type { DailyCap } from '../core/config';
+//   method         tool                     here, before the call, in this order                     kind   operation
+//   listCalendars  calendar_list_calendars  family calendar.read                                     read   listCalendarsOp
+//   listEvents     calendar_list_events     family calendar.read; start; end; the range; limit;      read   listEventsOp
+//                                           text (checked, then cleaned); calendarIds (the count,
+//                                           then each id decoded); the query hash; the cursor
+//   getEvent       calendar_get_event       family calendar.read                                     read   getEventOp
+//   createEvent    calendar_create_event    family calendar.write; an object; the write policy; the   write  createEventOp
+//                                           new event (the clock, then the gate view; the UID drawn)
+//   updateEvent    calendar_update_event    family calendar.write; etag; scope; changes; the policy  write  updateEventOp
+//   deleteEvent    calendar_delete_event    family calendar.write; etag; scope; a recurrenceId with  write  deleteEventOp
+//                                           scope 'this'; the write policy
+//   respond        calendar_respond         family calendar.write; etag; response; the write policy  write  respondOp
+//
+// Ids. An event or calendar id is never decoded here for the operation: it is handed over as the client gave it, and the
+// operation decodes it before the connector is called, so a bad id is refused after the home acquisition, as before
+// (listEvents' calendarIds are the exception, decoded here, as before). The client's event id of an update, a delete or a
+// respond is also the call's backup target (the putBackup target, as before). This service accepts the first-format ids
+// only (`k1.`, `e1.`), as before: a second-format id (`k2.icloud.…`, `e2.icloud.…`) never reaches it from the tools, whose
+// input schemas translate it to the first-format id of the same path before the tool calls this service
+// (src/mcp/schemas.ts over src/gateway/ids.ts). Nothing this service returns carries a second-format id.
+//
+// The DAV client. ONE per service instance, built when the instance is created, as before (building it does no I/O: the
+// secret fingerprint is read, and the circuit checked, before the client's first request), and passed in every call, so
+// the circuit is checked once per instance and noteAuthFor('ok') written after its first 2xx, exactly as before.
+//
+// The write policy is resolved once per instance, by the write methods only, at the point the old service resolved it:
+// after the input checks and before any I/O (no policy → internal{policy_unavailable}, read-only → disabled{read_only};
+// nothing is written). Reads never consult it. No Workers-runtime module is imported (the Node integration tests load
+// this module).
 import type { AppDeps, ServiceContext } from '../core/context';
 import { secretFingerprint } from '../core/secrets';
 import { BridgeError } from '../core/errors';
-import { sameEtagVersion } from '../core/etag';
-import { checkCalendarWrite, type AttendeeGate, type GateView } from '../core/gate';
-import { capFor, type EffectivePolicy } from '../core/policy';
+import type { GateView } from '../core/gate';
+import type { EffectivePolicy } from '../core/policy';
 import { requireBindingPolicy } from '../config/binding-policy';
-import { decodeCursor, decodePathId, encodeCursor, encodePathId, queryHash, type CalendarId, type EventId } from '../core/ids';
+import { decodeCursor, decodePathId, encodePathId, queryHash, type EventId } from '../core/ids';
 import { LIMITS } from '../core/limits';
-import type { DailyQuotaKey } from '../core/state';
 import type {
   CalendarInfo, CalendarService, CalendarWriteResult, EventDetail, EventFields, EventInstance, ListEventsQuery, Page,
 } from '../core/services';
 import { DavClient } from '../protocols/dav/client';
 import { davCircuitPort, LEGACY_ACCOUNT } from '../gateway/account-state';
-import { discoverHome, withHome, type DavHome } from '../protocols/dav/discovery';
-import { resolveResourcePath } from '../protocols/dav/href';
-import { CalDav, parentCollection, toCalendarInfos } from './caldav';
-import { assertParticipants, buildNewEvent, editEvent, existingParticipantsGate, matchesText, parseTimeIn, toDetail, toInstance, type BuildContext, type EditRequest } from '../protocols/ical/ical-map';
-import { expandInWindow, findInstance, masterOccurrence, newExpansionBudget, newZoneBudget, parseIcs, withZones } from '../protocols/ical/recurrence';
+import { runCalendarCall, type CalendarCallSpec, type CalendarTool } from '../gateway/calendar-call';
+import { getEventOp } from '../categories/calendar/ops/get';
+import { listCalendarsOp, listEventsOp, type CalendarOpsEnv } from '../categories/calendar/ops/list';
+import {
+  createEventOp, deleteEventOp, respondOp, updateEventOp, type CheckedDelete, type CheckedRespond, type CheckedUpdate,
+} from '../categories/calendar/ops/write';
+import { buildNewEvent, parseTimeIn, type BuildContext } from '../protocols/ical/ical-map';
 
 const DAY_MS = 86_400_000;
-const MAX_INSTANCES = 10_000;
-const OUTCOME_HINT = 'Fetch the event or list that time range before retrying.';
 
 // ---- test seam (no-op outside Vitest; same pattern as app.ts) --------------------------------------------------
 function isTestMode(): boolean {
@@ -50,10 +77,6 @@ function finalBody(ics: string): string {
 }
 // -----------------------------------------------------------------------------------------------------------------
 
-function yearOf(ms: number): number {
-  return new Date(ms).getUTCFullYear();
-}
-
 function checkEtag(v: unknown): string {
   if (typeof v !== 'string' || v.length === 0 || v.length > 256 || /[\u0000-\u001f\u007f]/.test(v)) {
     throw new BridgeError('invalid_input', { field: 'etag' });
@@ -67,7 +90,6 @@ export function createCalendarService(deps: AppDeps, sctx: ServiceContext): Cale
   const cid = sctx.correlationId;
   const dav = new DavClient({ egress: deps.egress, service: 'caldav',
     circuit: davCircuitPort(state, LEGACY_ACCOUNT, () => secretFingerprint(deps.env, 'APPLE_APP_PASSWORD')), log, sctx });
-  const caldav = new CalDav(dav, () => discoverHome(dav, 'caldav', state));
   const ownerTz = cfg.timeZone;
   /**
    * The calendar binding's effective policy (GATEWAY-DESIGN §8), resolved once per instance. Called by every write
@@ -81,137 +103,34 @@ export function createCalendarService(deps: AppDeps, sctx: ServiceContext): Cale
   }
   /** The gate rules' input: the policy's allowlist and draft-only flag, and the owner's own addresses (identity). */
   const gateView = (): GateView => ({ policy: writePolicy(), selfAddresses: cfg.selfAddresses });
+  /** The new event's build context: the clock read, then the gate view, in that order (as before). */
   const ctx = (): BuildContext => ({ cfg, nowMs: deps.now(), gate: gateView() });
+  /** What every operation receives: the clock, the gate view (never called by a read) and the test seam at the old
+   *  points, and today's logger and correlation id for the log lines the call context cannot carry. */
+  const env: CalendarOpsEnv = Object.freeze({
+    cfg, now: () => deps.now(), gate: gateView, finalBody, trace: Object.freeze({ log, cid }),
+  });
 
   function require(family: 'calendar.read' | 'calendar.write'): void {
     if (cfg.dav === null || cfg.effective[family] !== true) throw new BridgeError('disabled');
   }
 
-  /** State calls throw only BridgeError. */
-  async function st<T>(f: () => Promise<T>): Promise<T> {
-    try {
-      return await f();
-    } catch (e) {
-      if (e instanceof BridgeError) throw e;
-      throw new BridgeError('internal');
-    }
-  }
-
+  /** A read call's spec: no policy, no backup target. */
+  const readSpec = (tool: CalendarTool): CalendarCallSpec => ({ tool, kind: 'read', dav });
   /**
-   * One unit of a daily cap. A configured cap fails closed (a DO failure → internal); with no cap (null) the write is
-   * only counted, and a failure to count is logged and never blocks it.
+   * A write call's spec: the policy just resolved and, for a write that starts from the event (update, delete, respond),
+   * the client's event id as the backup target. A target that is not a string is left out: the old service refused such an
+   * id only after the home acquisition (as an invalid event id), and so does the operation, while the call entry would
+   * refuse the spec before any I/O.
    */
-  async function consume(key: DailyQuotaKey, limit: DailyCap): Promise<void> {
-    if (limit === null) {
-      try {
-        await state.countQuota(key, 1);
-      } catch (e) {
-        log.warn('quota', { cid, reason: key, decision: 'count_failed', errName: e instanceof Error ? e.constructor.name : typeof e });
-      }
-      return;
-    }
-    const r = await st(() => state.consumeQuota(key, 1, limit, 'utc-day'));
-    if (!r.allowed) {
-      log.warn('quota', { cid, reason: key, count: r.used });
-      throw new BridgeError('daily_cap_reached', { limit: r.limit });
-    }
-  }
-
-  /** SEC-47: the previous body is stored before any overwrite or delete; failure → nothing is written. */
-  async function backup(op: 'update' | 'delete', target: EventId, body: string): Promise<number> {
-    if (body.length > LIMITS.maxBackupChars) throw new BridgeError('too_large', { reason: 'backup_too_large' });
-    try {
-      return await state.putBackup({ cid, kind: 'event', target, op, body });
-    } catch {
-      log.error('upstream', { cid, reason: 'backup_failed' });
-      throw new BridgeError('internal', { reason: 'backup_failed' });
-    }
-  }
-
-  function logGate(g: AttendeeGate, op: string): void {
-    log.info('gate', { cid, decision: g.decision === 'refused' ? `refused:${g.reason}` : g.decision, reason: op });
-  }
-
-  /** §6.9 rule 5 on a fresh probe; probe errors propagate (nothing is written). */
-  async function probeWritable(home: DavHome, calendarPath: string): Promise<CalendarInfo> {
-    const info = await caldav.probeCalendar(home, calendarPath, cfg);
-    const check = checkCalendarWrite(cfg, info);
-    if (!check.ok) {
-      log.warn('gate', { cid, decision: check.code === 'readonly_calendar' ? 'readonly' : 'refused:shared_calendar', reason: 'calendar_write' });
-      if (check.code === 'readonly_calendar') throw new BridgeError('readonly_calendar');
-      throw new BridgeError('gate_refused', { reason: check.reason });
-    }
-    return info;
-  }
-
-  function assertBody(ics: string, expected: ReadonlySet<string>): string {
-    const body = finalBody(ics);
-    try {
-      assertParticipants(body, expected);
-    } catch (e) {
-      log.error('gate', { cid, decision: 'refused:participant_mismatch', reason: 'assert_participants' });
-      throw e;
-    }
-    return body;
-  }
-
-  async function withOutcomeHint<T>(f: () => Promise<T>): Promise<T> {
-    try {
-      return await f();
-    } catch (e) {
-      if (e instanceof BridgeError && e.code === 'outcome_unknown') throw new BridgeError('outcome_unknown', { hint: OUTCOME_HINT });
-      throw e;
-    }
-  }
-
-  function eventLocation(home: DavHome, eventId: EventId): { path: string; calendarPath: string } {
-    const path = decodePathId('e1', eventId);
-    resolveResourcePath(home, path, 'event');
-    return { path, calendarPath: parentCollection(path) };
-  }
-
-  /**
-   * Steps 1–2 of §9.7 "Update": probe + writability, then GET with the etag check. The client's etag must name the
-   * same version as the GET's (RFC 9110 weak comparison, D4c-0a); the returned `etag` is the GET's (strong form),
-   * which is what the write sends in If-Match.
-   */
-  async function readForWrite(eventId: EventId, etag: string): Promise<{ home: DavHome; path: string; original: string; etag: string }> {
-    const home = await caldav.getHome();
-    const { path, calendarPath } = eventLocation(home, eventId);
-    await probeWritable(home, calendarPath);
-    const cur = await caldav.getEvent(home, path);
-    if (cur.etag === null) throw new BridgeError('upstream_unavailable', { reason: 'etag_missing' });
-    if (!sameEtagVersion(cur.etag, etag)) throw new BridgeError('conflict');
-    return { home, path, original: cur.ics, etag: cur.etag };
-  }
-
-  function runEdit(original: string, req: EditRequest, op: string): ReturnType<typeof editEvent> {
-    const root = parseIcs(original);
-    const y = yearOf(deps.now());
-    try {
-      return withZones(root, { fromYear: y - 1, toYear: y + 2 }, () => editEvent(root, req, ctx()));
-    } catch (e) {
-      if (e instanceof BridgeError && e.code === 'gate_refused') log.warn('gate', { cid, decision: `refused:${e.detail.reason ?? ''}`, reason: op });
-      throw e;
-    }
-  }
-
-  /** Assert → quota → backup → PUT with If-Match (shared tail of update, delete-instance and respond). */
-  async function commitEdit(eventId: EventId, home: DavHome, path: string, etag: string, original: string,
-    out: ReturnType<typeof editEvent>, op: string): Promise<CalendarWriteResult> {
-    const body = assertBody(out.ics, out.expected);
-    await consume('calendar-writes', capFor(writePolicy(), 'calendar-writes'));
-    const backupId = await backup('update', eventId, original);
-    const res = await withOutcomeHint(() => caldav.putEvent(home, path, body, etag));
-    logGate(out.gate, op);
-    return { eventId, etag: res.etag, recurrenceId: out.recurrenceId, gate: out.gate, backupId };
-  }
+  const writeSpec = (tool: CalendarTool, policy: EffectivePolicy, eventId?: unknown): CalendarCallSpec => ({
+    tool, kind: 'write', policy, dav, ...(typeof eventId === 'string' ? { backupTarget: eventId } : {}),
+  });
 
   return {
     async listCalendars(): Promise<CalendarInfo[]> {
       require('calendar.read');
-      const entries = await withHome(dav, 'caldav', state, (h) => caldav.listCalendarsAt(h));
-      return toCalendarInfos(entries, cfg);
+      return runCalendarCall(deps, sctx, readSpec('calendar_list_calendars'), listCalendarsOp(env));
     },
 
     async listEvents(q: ListEventsQuery): Promise<Page<EventInstance>> {
@@ -233,108 +152,22 @@ export function createCalendarService(deps: AppDeps, sctx: ServiceContext): Cale
       }
       const qh = await queryHash({ start: q.start, end: q.end, calendarIds: q.calendarIds ?? null, text: q.text ?? null });
       const offset = q.cursor === undefined ? 0 : Number(decodeCursor(q.cursor, 'cal', qh).o);
-
-      const { home, infos } = await withHome(dav, 'caldav', state, async (h) => ({ home: h, infos: toCalendarInfos(await caldav.listCalendarsAt(h), cfg) }));
-      const cals = wanted === null ? infos : infos.filter((c) => wanted!.has(c.id));
-      if (wanted !== null && cals.length !== wanted.size) throw new BridgeError('not_found');
-
-      const window = { fromYear: yearOf(start.ms), toYear: yearOf(end.ms) };
-      const all: { inst: EventInstance; startMs: number }[] = [];
-      let limitHits = 0;
-      let skipped = 0;
-      // D-1 / P-1: one work budget and one zone budget for the whole listing; series and zones beyond them are
-      // skipped (reported in `skipped` and logged by reason), never iterated.
-      const budget = newExpansionBudget();
-      const zoneBudget = newZoneBudget();
-      const seriesSkips = new Map<string, number>();
-      const zoneSkips = new Map<string, number>();
-      const bump = (m: Map<string, number>, reason: string): void => { m.set(reason, (m.get(reason) ?? 0) + 1); };
-      for (const cal of cals) {
-        const calPath = decodePathId('k1', cal.id);
-        let resources;
-        try {
-          resources = await caldav.queryEvents(home, calPath, start.ms, end.ms);
-        } catch (e) {
-          if (e instanceof BridgeError && e.code === 'not_found') continue;   // calendar vanished meanwhile
-          throw e;
-        }
-        for (const r of resources) {
-          try {
-            const root = parseIcs(r.ics);
-            const eventId = encodePathId('e1', r.path);
-            withZones(root, window, () => {
-              const opts = { ownerTz, onLimit: () => { limitHits++; }, onSkip: (reason: string) => bump(seriesSkips, reason), budget };
-              for (const occ of expandInWindow(root, start.ms, end.ms, opts)) {
-                if (text !== null && !matchesText(occ.item, text)) continue;
-                if (all.length >= MAX_INSTANCES) break;
-                all.push({ inst: toInstance(occ, { eventId, calendarId: cal.id, etag: r.etag, writable: cal.writable, cfg }), startMs: occ.startMs });
-              }
-            }, { zoneBudget, onZoneSkip: (reason) => bump(zoneSkips, reason) });
-          } catch (e) {
-            if (e instanceof BridgeError && e.code !== 'upstream_unavailable' && e.code !== 'invalid_input') throw e;
-            skipped++;
-          }
-        }
-      }
-      if (skipped > 0) log.warn('upstream', { cid, upstream: 'caldav', reason: 'ical_skipped', count: skipped });
-      if (limitHits > 0) log.warn('upstream', { cid, upstream: 'caldav', reason: 'expansion_limit', count: limitHits });
-      for (const [reason, count] of seriesSkips) log.warn('upstream', { cid, upstream: 'caldav', reason: `series_skipped:${reason}`, count });
-      for (const [reason, count] of zoneSkips) log.warn('upstream', { cid, upstream: 'caldav', reason, count });
-      let seriesSkipped = limitHits;
-      for (const count of seriesSkips.values()) seriesSkipped += count;
-      all.sort((a, b) => a.startMs - b.startMs
-        || (a.inst.eventId < b.inst.eventId ? -1 : a.inst.eventId > b.inst.eventId ? 1 : 0)
-        || ((a.inst.recurrenceId ?? '') < (b.inst.recurrenceId ?? '') ? -1 : (a.inst.recurrenceId ?? '') > (b.inst.recurrenceId ?? '') ? 1 : 0));
-      const items = all.slice(offset, offset + limit).map((x) => x.inst);
-      const nextCursor = offset + limit < all.length ? encodeCursor({ k: 'cal', q: qh, o: offset + limit }) : null;
-      return { items, nextCursor, ...(seriesSkipped > 0 ? { skipped: seriesSkipped } : {}) };
+      return runCalendarCall(deps, sctx, readSpec('calendar_list_events'), listEventsOp(env, { start, end, limit, text, wanted, offset, qh }));
     },
 
     async getEvent(eventId: EventId, recurrenceId?: string): Promise<EventDetail> {
       require('calendar.read');
-      const home = await caldav.getHome();
-      const { path, calendarPath } = eventLocation(home, eventId);
-      const info = await caldav.probeCalendar(home, calendarPath, cfg);
-      const cur = await caldav.getEvent(home, path);
-      const root = parseIcs(cur.ics);
-      const y = yearOf(deps.now());
-      const ridYear = recurrenceId === undefined ? y : Number(recurrenceId.slice(0, 4)) || y;
-      return withZones(root, { fromYear: Math.min(y, ridYear) - 1, toYear: Math.max(y, ridYear) + 1 }, () => {
-        const occ = recurrenceId === undefined ? masterOccurrence(root, ownerTz) : findInstance(root, recurrenceId, ownerTz);
-        if (occ === null) throw new BridgeError('not_found');
-        return toDetail(occ, { eventId, calendarId: encodePathId('k1', calendarPath) as CalendarId, etag: cur.etag, writable: info.writable, cfg });
-      });
+      return runCalendarCall(deps, sctx, readSpec('calendar_get_event'), getEventOp(env, eventId, recurrenceId));
     },
 
     async createEvent(i): Promise<CalendarWriteResult> {
       require('calendar.write');
       if (i === null || typeof i !== 'object') throw new BridgeError('invalid_input', { field: 'summary' });
-      // 1. Typed input only → the complete body (pure; fails before any network I/O). It validates and applies the
-      // attendee gate together, so the policy is resolved just before it.
-      writePolicy();
+      // Typed input only → the complete body (pure; fails before any network I/O). It validates and applies the attendee
+      // gate together, so the policy is resolved just before it.
+      const policy = writePolicy();
       const built = buildNewEvent(i, ctx());
-      // 2. Target calendar: the given id, or the default from a listing.
-      let home: DavHome;
-      let calendarPath: string;
-      if (i.calendarId !== undefined) {
-        home = await caldav.getHome();
-        calendarPath = decodePathId('k1', i.calendarId);
-        resolveResourcePath(home, calendarPath, 'calendar');
-      } else {
-        const listed = await withHome(dav, 'caldav', state, async (h) => ({ h, infos: toCalendarInfos(await caldav.listCalendarsAt(h), cfg) }));
-        const def = listed.infos.find((c) => c.isDefault);
-        if (def === undefined) throw new BridgeError('invalid_input', { field: 'calendarId' });
-        home = listed.h;
-        calendarPath = decodePathId('k1', def.id);
-      }
-      // 3. Fresh probe + rule 5.
-      await probeWritable(home, calendarPath);
-      // 4. SEC-43 assertion on the exact bytes, then quota, then PUT If-None-Match: *.
-      const body = assertBody(built.ics, built.expected);
-      await consume('calendar-writes', capFor(writePolicy(), 'calendar-writes'));
-      const res = await withOutcomeHint(() => caldav.createEvent(home, calendarPath, built.uid, body));
-      logGate(built.gate, 'create');
-      return { eventId: encodePathId('e1', res.path), etag: res.etag, recurrenceId: null, gate: built.gate, backupId: null };
+      return runCalendarCall(deps, sctx, writeSpec('calendar_create_event', policy), createEventOp(env, built, i.calendarId));
     },
 
     async updateEvent(i): Promise<CalendarWriteResult> {
@@ -343,11 +176,11 @@ export function createCalendarService(deps: AppDeps, sctx: ServiceContext): Cale
       if (i.scope !== 'this' && i.scope !== 'all') throw new BridgeError('invalid_input', { field: 'scope' });
       const changes: EventFields = i.changes;
       if (changes === null || typeof changes !== 'object') throw new BridgeError('invalid_input', { field: 'changes' });
-      writePolicy();
-      const { home, path, original, etag: current } = await readForWrite(i.eventId, etag);
-      const req: EditRequest = { kind: 'update', scope: i.scope, changes, ...(i.recurrenceId !== undefined ? { recurrenceId: i.recurrenceId } : {}) };
-      const out = runEdit(original, req, 'update');
-      return commitEdit(i.eventId, home, path, current, original, out, 'update');
+      const policy = writePolicy();
+      const checked: CheckedUpdate = {
+        eventId: i.eventId, etag, scope: i.scope, changes, ...(i.recurrenceId !== undefined ? { recurrenceId: i.recurrenceId } : {}),
+      };
+      return runCalendarCall(deps, sctx, writeSpec('calendar_update_event', policy, i.eventId), updateEventOp(env, checked));
     },
 
     async deleteEvent(i): Promise<CalendarWriteResult> {
@@ -355,39 +188,22 @@ export function createCalendarService(deps: AppDeps, sctx: ServiceContext): Cale
       const etag = checkEtag(i?.etag);
       if (i.scope !== 'this' && i.scope !== 'all') throw new BridgeError('invalid_input', { field: 'scope' });
       if (i.scope === 'this' && i.recurrenceId === undefined) throw new BridgeError('invalid_input', { field: 'recurrenceId' });
-      writePolicy();
-      const { home, path, original, etag: current } = await readForWrite(i.eventId, etag);
-      if (i.scope === 'this') {
-        const out = runEdit(original, { kind: 'delete-instance', recurrenceId: i.recurrenceId! }, 'delete');
-        return commitEdit(i.eventId, home, path, current, original, out, 'delete');
-      }
-      // Scope 'all': rule 3 over every VEVENT, then deletes + calendar-writes quotas, backup, DELETE If-Match.
-      const root = parseIcs(original);
-      let gate: AttendeeGate;
-      try {
-        gate = existingParticipantsGate(root, gateView());
-      } catch (e) {
-        if (e instanceof BridgeError && e.code === 'gate_refused') log.warn('gate', { cid, decision: `refused:${e.detail.reason ?? ''}`, reason: 'delete' });
-        throw e;
-      }
-      await consume('deletes', capFor(writePolicy(), 'deletes'));
-      await consume('calendar-writes', capFor(writePolicy(), 'calendar-writes'));
-      const backupId = await backup('delete', i.eventId, original);
-      await withOutcomeHint(() => caldav.deleteEvent(home, path, current));
-      logGate(gate, 'delete');
-      return { eventId: i.eventId, etag: null, recurrenceId: null, gate, backupId };
+      const policy = writePolicy();
+      const checked: CheckedDelete = i.scope === 'this'
+        ? { eventId: i.eventId, etag, scope: 'this', recurrenceId: i.recurrenceId! }
+        : { eventId: i.eventId, etag, scope: 'all', ...(i.recurrenceId !== undefined ? { recurrenceId: i.recurrenceId } : {}) };
+      return runCalendarCall(deps, sctx, writeSpec('calendar_delete_event', policy, i.eventId), deleteEventOp(env, checked));
     },
 
     async respond(i): Promise<CalendarWriteResult> {
       require('calendar.write');
       const etag = checkEtag(i?.etag);
       if (i.response !== 'accepted' && i.response !== 'declined' && i.response !== 'tentative') throw new BridgeError('invalid_input', { field: 'response' });
-      writePolicy();
-      const { home, path, original, etag: current } = await readForWrite(i.eventId, etag);
-      const req: EditRequest = { kind: 'respond', response: i.response, ...(i.recurrenceId !== undefined ? { recurrenceId: i.recurrenceId } : {}) };
-      const out = runEdit(original, req, 'respond');
-      return commitEdit(i.eventId, home, path, current, original, out, 'respond');
+      const policy = writePolicy();
+      const checked: CheckedRespond = {
+        eventId: i.eventId, etag, response: i.response, ...(i.recurrenceId !== undefined ? { recurrenceId: i.recurrenceId } : {}),
+      };
+      return runCalendarCall(deps, sctx, writeSpec('calendar_respond', policy, i.eventId), respondOp(env, checked));
     },
   };
 }
-

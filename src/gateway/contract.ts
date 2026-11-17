@@ -579,6 +579,35 @@ export interface RecordedSnapshot {
   readonly item: string;
   /** The decoded `owner` capture, or the body value at SnapshotSpec.owner.json (Graph: the expanded calendar id). */
   readonly owner: string;
+  /**
+   * Amendment A-C4 (D4c-calendar, C§23.5): the host the snapshot request was checked for and sent to, in lower case: the checked
+   * request's own `host` (HttpRequest.host), or the endpoint's entry host when the request named none; never the host a
+   * redirect ended on. A `requiresSnapshot` route is bound to it, as to `collection`, `item` and `owner`. A redirected
+   * WRITE is re-checked hop by hop against the route's host rules and against item, owner and collection, NOT by host
+   * equality, so that a redirect to another partition of the same service keeps working. The handle sets it on every
+   * snapshot it records.
+   */
+  readonly host: string;
+  /**
+   * Amendment A-C4 (D4c-calendar, C§23.5): the raw (still percent-encoded) request pathname up to the end of the route's `owner`
+   * capture, WITHOUT a trailing slash: the collection the item lives in, exactly as sent (CalDAV
+   * `/123/calendars/a%40b/x.ics` → `/123/calendars/a%40b`). The request itself, on a `requiresSnapshot` route, is bound to
+   * it byte for byte (the raw spelling must match, as the item, owner and host must). A redirect hop is not: its
+   * collection is compared by its fixed segments (the ones before the owner capture), equal raw or equal once percent-decoded,
+   * and its owner is compared decoded, as the checker decoded the hop's captures, so `@` spelled `%40` is the same
+   * calendar; never by raw spelling and never by host equality. The handle sets it on every snapshot it records.
+   */
+  readonly collection: string;
+  /**
+   * Amendment A-C4 (D4c-calendar, C§23.5): the raw request pathname exactly as it was checked and sent, without the query, and
+   * never a redirect's (CalDAV `/123/calendars/a%40b/x.ics`). A route that OVERWRITES is bound to it: the request's raw
+   * pathname must equal it byte for byte, since an escaped reserved character is not the character itself (`a%2Bb.ics` is
+   * not `a+b.ics`) and a respelled path could name a resource that was never read or backed up. A route that requires a
+   * snapshot without overwriting is not bound to it (it may address a sibling of the item read), and a redirect hop is
+   * never compared by raw path. A call context's backup compares the path decoded from the backup target with it. The
+   * handle sets it on every snapshot it records.
+   */
+  readonly path: string;
   /** `owner` resolved against a fresh listing; null if not listed. */
   readonly container: ResolvedContainer | null;
   readonly status: number;
@@ -930,7 +959,7 @@ export interface ConformanceCase {
   readonly needs?: string;
   /** Amendment A-M17 (D4c-mail-3, C§21): the world the case is written for; absent = every world. The runner skips a
    *  case whose world differs from the target's, without reporting it as not applicable. */
-  readonly world?: 'imap' | 'http';
+  readonly world?: 'imap' | 'http' | 'dav';
   run(): Promise<void>;
 }
 /** One call the fake handles recorded. */

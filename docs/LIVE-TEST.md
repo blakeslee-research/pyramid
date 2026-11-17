@@ -275,7 +275,7 @@ Use a test calendar, and a second calendar that you share with another person or
 - [ ] **5.1 List calendars; shared calendars show `shared: true`** (U-14)
   - **Do:** `calendar_list_calendars`.
   - **Expected:** your personal calendars show `shared: false, writable: true` (one has `isDefault: true`); the calendar you shared shows `shared: true, writable: false`; subscribed or read-only ones show `readOnly: true` or `shared: true`.
-  - **If it fails:** a calendar you know is shared shows `shared: false`. Then iCloud does not report the sharing properties the bridge checks (U-14), and the shared-calendar protection cannot detect sharing. Fallback: set the constant `SHARING_PROPS_TRUSTED` to `false` in the calendar code; every calendar except the lowest-order writable one is then treated as shared unless it is listed in `CALENDAR_WRITE_SHARED`. This is a code change; report it.
+  - **If it fails:** a calendar you know is shared shows `shared: false`. Then iCloud does not report the sharing properties the bridge checks (U-14), and the shared-calendar protection cannot detect sharing. There is no switch to fall back on since D4c-calendar (on 2026-11-15 a live listing showed a shared calendar reported as shared and not writable): report it, and keep `CALENDAR_WRITE_SHARED` empty; the remedy is a code change, for which the earlier fallback logic is preserved in `test/oracle/calendar-caldav-head.ts`.
   - Observed: ______________________________
 
 - [ ] **5.2 A timed event in another time zone** (U-4)
@@ -337,6 +337,14 @@ Use a test calendar, and a second calendar that you share with another person or
     3. Ask Claude to list events for January 2026 (`calendar_list_events`), then to get that event for one instance (`calendar_get_event` with its `eventId` and `recurrenceId` `2026-01-01T09:00:00Z`), then to delete the whole event (`calendar_delete_event`, scope `all`).
   - **Expected:** step 1 is refused with `invalid_input`, field `rrule`, and nothing is created. In step 3 the listing works and returns your other events; the imported event appears **once**, with `recurrenceUnexpanded: true`; the page has `skipped: 1` and a `note` saying recurring events could not be expanded safely. The single-instance request returns `unsupported`, reason `recurrence_unsafe`. The scope-`all` delete succeeds (with a backup).
   - **If it fails:** a listing that times out or fails with `internal`, or a Worker error in the logs: delete the event in Apple Calendar at once and report. (If Apple Calendar itself refuses to import the file, record that; the read-side check then cannot be done this way.)
+  - Observed: ______________________________
+
+- [ ] **5.9 After the calendar update: everything as before, nothing refused** (all calendar tools; SEC-76, SEC-86, SEC-108)
+  - **Why:** since D4c-calendar ([DEPLOY.md section 23](DEPLOY.md#23-updating-a-live-deployment-d4c-calendar-calendar-category-enforcing)) the calendar tools run on the connector layer, and the request checker refuses calendar requests outside its declared list instead of only logging them. Nothing you see should change, apart from the rare refusals that DEPLOY.md section 23 lists under "What changes for the caller" (a cached home of another shape, an id or calendar name the guards refuse, a redirected write, a C1 control in an entity tag, an event body with a hidden line break before an attendee line, a line over 100 parameters or an email alarm left over from the old code).
+  - **Do:** before the update, save a calendar listing; after it, list calendars and compare; list one month; open a recurring event and one occurrence; create, move and delete a test event; change and delete one occurrence of a weekly test series, then delete the series. Optionally, accept an invitation from an allowlisted organizer (5.6), the one tool your scripted test of 2026-11-15 did not cover.
+  - **Expected:** every result as before the update; one backup per change and delete on `/owner`; in `wrangler tail`, no `"event":"upstream"` line with a calendar `"route"` and a `"code"` such as `route_refused` or `host_refused`.
+  - **If it fails:** a calendar call that worked before now fails, or such a refusal line appears: roll back as DEPLOY.md section 23 says and report the line.
+  - **Never exercised on the live deployment yet:** `calendar_respond`, a real send, a message over 4 MiB, and linked work accounts. The first has the optional check above; the others are recorded as owed in [GATEWAY-CONTRACTS.md C§23.13](GATEWAY-CONTRACTS.md#c2313-open-notes-and-what-this-step-does-not-close).
   - Observed: ______________________________
 
 ## 6. Contacts
@@ -533,7 +541,7 @@ Run these for each provider you set up in [DEPLOY.md §14](DEPLOY.md#14-optional
 | U-11 | HTML-to-text formatter behaviour | 4.12 | per-tag formatter (code) |
 | U-12 | The WebAuthn library on the Workers runtime | 2.1 | WebCrypto verification (code) |
 | U-13 | MCP SDK result shapes | `pnpm run test:e2e` | escalate; never hand-patch |
-| U-14 | iCloud reports calendar-sharing properties | 5.1, 5.5 | constant `SHARING_PROPS_TRUSTED = false` (code) |
+| U-14 | iCloud reports calendar-sharing properties | 5.1, 5.5 | none since D4c-calendar: a code change (the earlier logic is in `test/oracle/calendar-caldav-head.ts`) |
 | U-15 | Whether Claude sends `Origin`, and which callback it uses | 3.3, 3.4 | `OAUTH_EXTRA_REDIRECT_URI`, then rotate the client |
 | U-16 | CardDAV first-sync speed on a large address book | 6.1 | retry; record |
 | U-17 | App-specific password with or without hyphens | 4.0a | store it without hyphens |

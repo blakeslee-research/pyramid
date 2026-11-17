@@ -960,8 +960,10 @@ export interface ParsedTarget {
   readonly encodedSlashes?: readonly number[];
 }
 /** parseTarget options. `encodedSlash`: tolerate an uppercase `%2F` in the pathname (and report where), for a route
- *  that declares `encodedSlash` captures; checkRequest then requires each one inside such a capture. */
-export interface TargetOptions { readonly encodedSlash?: boolean }
+ *  that declares `encodedSlash` captures; checkRequest then requires each one inside such a capture. `davLegacySpellings`:
+ *  accept the legacy DAV path spellings R2 and R4 behind their guards (CheckOptions.davLegacySpellings, which is the only
+ *  way checkRequest sets it: on routes of `basic` endpoints only). Absent: today's rules exactly. */
+export interface TargetOptions { readonly encodedSlash?: boolean; readonly davLegacySpellings?: boolean }
 export type TargetResult = { readonly ok: true; readonly target: ParsedTarget } | { readonly ok: false; readonly rule: TargetRule };
 
 const PATH_CHARS: ReadonlySet<string> = new Set(PATH_ALPHABET);
@@ -972,8 +974,13 @@ const HEX = /^[0-9A-Fa-f]{2}$/;
 const isUnreservedCode = (v: number): boolean => (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5a) || (v >= 0x61 && v <= 0x7a)
   || v === 0x2d || v === 0x2e || v === 0x5f || v === 0x7e;
 
-/** Scans the escapes of `s`; returns the first problem class or null. */
-function escapeProblem(s: string, part: 'path' | 'query'): TargetRule | null {
+/**
+ * Scans the escapes of `s`; returns the first problem class or null. With `legacy` (the opt-in legacy DAV spellings,
+ * CheckOptions.davLegacySpellings) two path escapes are not refused here: an escaped unreserved character (R2) and an
+ * escaped '%' (R4, which legacyPathRule then judges on the pathname decoded once). Every other rule is unchanged: '%2F',
+ * '%5C' and '%2E' (in either case) are refused with or without it.
+ */
+function escapeProblem(s: string, part: 'path' | 'query', legacy = false): TargetRule | null {
   for (let i = s.indexOf('%'); i >= 0; i = s.indexOf('%', i + 1)) {
     const hex = s.slice(i + 1, i + 3);
     if (!regExpTest(HEX, hex)) return part === 'path' ? 'path_percent_invalid' : 'query_percent_invalid';
@@ -982,8 +989,8 @@ function escapeProblem(s: string, part: 'path' | 'query'): TargetRule | null {
     if (part === 'path') {
       if (v === 0x2f || v === 0x5c) return 'path_encoded_separator';
       if (v === 0x2e) return 'path_encoded_dot';
-      if (v === 0x25) return 'path_double_encoding';
-      if (isUnreservedCode(v)) return 'path_noncanonical_escape';
+      if (v === 0x25 && !legacy) return 'path_double_encoding';
+      if (isUnreservedCode(v) && !legacy) return 'path_noncanonical_escape';
     }
   }
   return null;
@@ -991,6 +998,318 @@ function escapeProblem(s: string, part: 'path' | 'query'): TargetRule | null {
 
 function decodes(s: string): boolean {
   return percentDecodeOrNull(s) !== null;
+}
+
+// ---- The legacy DAV spellings (CheckOptions.davLegacySpellings; C§23.7 R2/R4; decision 41 and the no-change rule) ----
+
+/** The bytes `s` names: each escape its byte, every other character its code (callers pass ASCII text whose every '%'
+ *  starts a valid escape: a pathname that passed the character and escape rules, or a capture of one, checked first). */
+function escapedBytes(s: string): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) === 0x25) {
+      out.push(parseIntRadix(s.slice(i + 1, i + 3), 16));
+      i += 2;
+    } else {
+      out.push(s.charCodeAt(i));
+    }
+  }
+  return out;
+}
+
+/** The value of one hexadecimal digit's character code, or -1. */
+function hexDigit(c: number | undefined): number {
+  if (c === undefined) return -1;
+  if (c >= 0x30 && c <= 0x39) return c - 0x30;
+  if (c >= 0x41 && c <= 0x46) return c - 0x37;
+  if (c >= 0x61 && c <= 0x66) return c - 0x57;
+  return -1;
+}
+
+/** The length of the valid UTF-8 sequence that begins at `bytes[i]` (1 for ASCII), or 0 when none begins there (the
+ *  shortest form only: no overlong form, no surrogate, nothing above U+10FFFF). */
+function validSequenceLength(bytes: readonly number[], i: number): number {
+  const b0 = bytes[i]!;
+  if (b0 < 0x80) return 1;
+  let n = 0;
+  let lo = 0x80;
+  let hi = 0xbf;
+  if (b0 >= 0xc2 && b0 <= 0xdf) n = 2;
+  else if (b0 >= 0xe0 && b0 <= 0xef) { n = 3; if (b0 === 0xe0) lo = 0xa0; if (b0 === 0xed) hi = 0x9f; }
+  else if (b0 >= 0xf0 && b0 <= 0xf4) { n = 4; if (b0 === 0xf0) lo = 0x90; if (b0 === 0xf4) hi = 0x8f; }
+  if (n === 0 || i + n > bytes.length) return 0;
+  for (let k = 1; k < n; k++) {
+    const b = bytes[i + k]!;
+    if (b < (k === 1 ? lo : 0x80) || b > (k === 1 ? hi : 0xbf)) return 0;
+  }
+  return n;
+}
+
+/** `bytes[start..end)` decoded: each valid UTF-8 sequence its character; each byte that begins none becomes `invalid(b)`
+ *  ('' drops it, as a decoder that strips invalid bytes does). */
+function decodeBytes(bytes: readonly number[], start: number, end: number, invalid: (b: number) => string): string {
+  let out = '';
+  for (let i = start; i < end;) {
+    const n = validSequenceLength(bytes, i);
+    if (n === 0 || i + n > end) {
+      out += invalid(bytes[i]!);
+      i++;
+      continue;
+    }
+    const b0 = bytes[i]!;
+    let cp = n === 1 ? b0 : n === 2 ? b0 & 0x1f : n === 3 ? b0 & 0x0f : b0 & 0x07;
+    for (let k = 1; k < n; k++) cp = cp * 64 + (bytes[i + k]! & 0x3f);
+    out += cp > 0xffff ? fromCharCode(0xd800 + ((cp - 0x10000) >> 10), 0xdc00 + ((cp - 0x10000) & 0x3ff)) : fromCharCode(cp);
+    i += n;
+  }
+  return out;
+}
+
+/** The length of the sequence a lead byte announces (C2 to DF: 2, E0 to EF: 3, F0 to F4: 4); 1 for any other byte. */
+function announcedLength(b: number): number {
+  return b >= 0xf0 && b <= 0xf4 ? 4 : b >= 0xe0 && b <= 0xef ? 3 : b >= 0xc2 && b <= 0xdf ? 2 : 1;
+}
+
+/** The code point a decoder that trusts the announced length and checks no continuation byte computes for the lead byte
+ *  at `bytes[i]`: the lead's low bits, then the low six bits of each following byte it announces (whatever those bytes
+ *  are, '/' included); -1 when `bytes[i]` announces no longer sequence or the path ends first. */
+function lowBitsValue(bytes: readonly number[], i: number): number {
+  const b0 = bytes[i]!;
+  const n = announcedLength(b0);
+  if (n === 1 || i + n > bytes.length) return -1;
+  let cp = n === 2 ? b0 & 0x1f : n === 3 ? b0 & 0x0f : b0 & 0x07;
+  for (let k = 1; k < n; k++) cp = cp * 64 + (bytes[i + k]! & 0x3f);
+  return cp;
+}
+
+/** `bytes[start..end)` as a decoder reads them that, at a byte beginning no valid UTF-8 sequence, drops that byte and
+ *  the bytes it announces (announcedLength; never past `end`): each valid sequence is its character. */
+function dropAnnounced(bytes: readonly number[], start: number, end: number): string {
+  let out = '';
+  for (let i = start; i < end;) {
+    const n = validSequenceLength(bytes, i);
+    if (n === 0 || i + n > end) {
+      i += announcedLength(bytes[i]!);
+      continue;
+    }
+    out += decodeBytes(bytes, i, i + n, () => '');
+    i += n;
+  }
+  return out;
+}
+
+/**
+ * The guards of the legacy DAV spellings, run INSTEAD of the UTF-8 decode check, on a pathname that already passed every
+ * character rule and escapeProblem with `legacy`. Null when acceptable, else the rule today's checker refuses such a path
+ * with. On the bytes the pathname names (decoded once; a byte 2F can only be a literal '/', since '%2F' is refused, and no
+ * byte is 5C, since '\' and '%5C' are refused):
+ *  - R2, at every byte that begins no valid UTF-8 sequence (a stray byte; path_percent_invalid otherwise):
+ *     a. it is not C0, C1 or F5 to FF, bytes that only ever occur in overlong or out-of-range forms;
+ *     b. it is not E0 followed by 80 to 9F, nor F0 followed by 80 to 8F (overlong three- and four-byte forms);
+ *     c. the code point a decoder that trusts the announced length computes from it (lowBitsValue) is not '.', '/' or
+ *        '\'. Derivation (re-derivable by computing lowBitsValue for every lead byte C2 to F4 followed by every sequence,
+ *        of the announced length, of bytes an accepted path can hold: 20 to 7E except 5C, and 80 to FF): C2 to DF give at
+ *        least 80, E1 to EF at least 1000, F1 to F4 at least 40000; E0 and F0 give ASCII only when the low six bits of
+ *        the first following byte are 0 or 1 (for F0: 0, then 0 or 1 for the second); with a, b and the escape rules
+ *        the bytes refused here are exactly E0 40 then 2E 2F 6E 6F AE AF EE EF, E0 41 then 9C DC, F0 40 40 or F0 40 80
+ *        then 2E 2F 6E 6F AE AF EE EF, and F0 40 41 or F0 40 81 then 9C DC (in Latin-1: a, b and c refuse 'à@' or 'àA'
+ *        and 'ð@' only when followed so, plus every name with the bytes C0, C1 or F5 to FF: 'À', 'Á', 'õ' to 'ÿ').
+ *     So no decoder, however lenient about overlong forms or continuation bytes, reads a stray byte as '/', '\' or '.'.
+ *     d. its segment, with every stray byte removed (as a decoder that strips invalid bytes reads it), is neither empty
+ *        or spaces only before any ';', nor dot-like (dotLikeSegment: '.', '..', '...', '..;x', fullwidth dots), so no
+ *        stripping server can find an empty or dot segment the checker did not see (`..%E9` is refused);
+ *     e. read by a decoder that drops each stray byte together with the bytes it announces (dropAnnounced), neither its
+ *        segment nor any segment of the whole path (where such a byte can swallow a following '/') is dot-like
+ *        (`%C2a..` is refused: such a decoder reads it as `..`).
+ *    Valid UTF-8 never meets any of these, so the option refuses no path that is accepted without it.
+ *    Deliberately NOT refused: a stray lead byte whose announced bytes reach a '/' (`caf%E9/`, `caf%E91/x.ics`, the
+ *    ordinary shape of a Latin-1 name), and a segment that only the drop-announced reading leaves empty (`%E9t%E9`).
+ *    A server that swallows the announced bytes (dropping them, replacing them with one character, or computing one
+ *    from their low bits) could then merge two segments into one, or see an empty segment, and so resolve a resource
+ *    other than the one the route's captures name: on the calendar routes, for an item route a name directly in the
+ *    same calendar home, joined from the calendar name and the item name as that server reads them (so still ending in
+ *    the item's final 's'); for a collection route the calendar named without that byte and what follows it (or with
+ *    one character in their place). A server that drops a stray byte alone, or replaces it one for one, sees the
+ *    checked segments (though, like every lenient reading, it reads another name in each: `caf%E9.ics` as `caf.ics`).
+ *    No reading finds a '/' or '\' that was not written, nor a '.' or '..' segment; no accepted path holds an escaped
+ *    separator, dot or control character, or an overlong form. A length-trusting decoder can still compute another
+ *    ASCII character, a control character included, from E0 40, E0 41 or F0 40 and what follows (E0 40 80 is U+0000).
+ *    The old client sent exactly these bytes to the same server. The snapshot binding compares legacyCaptureValue, an
+ *    injective decoding, so two spellings never bind as one.
+ *  - R4: every '%' on those bytes (it can only come from an escaped '%') is judged by what follows it, and the path is
+ *    judged as a server that decodes twice reads it ("decoded again": every escape that a accepts becomes its character,
+ *    every other byte stays itself; an escape never spans a '/'):
+ *     a. two hexadecimal digits: they must name a printable ASCII character other than '/', '.', '\' and '%' (else
+ *        path_double_encoding). Decoded again, each such place is exactly that one character: no '/', '\', dot,
+ *        percent sign, control character or byte outside ASCII (a '?', '#' or ';' can be one: see e and Not covered).
+ *     b. 'u' or 'U' (path_double_encoding, whatever comes after it, the end of a segment or path included): the one
+ *        non-standard escape introducer. A server that decodes twice and also honours `%uXXXX` escapes reads `%u002e`
+ *        as '.' and `%u002f` as '/'. No other character after a '%' introduces an escape form.
+ *     c. anything else (no digit, one hexadecimal digit and then something that is not one, a non-hexadecimal
+ *        character, another '%', the end of the segment or path): that '%' is no escape (a strict server reads a
+ *        literal '%', a server that decodes again leaves it as it is) and is accepted, except that it is refused
+ *        (path_double_encoding) when its next byte begins no valid UTF-8 sequence (a stray byte, R2), or its next byte
+ *        is a hexadecimal digit and the byte after that is a stray byte (a server that strips invalid bytes, or drops
+ *        them with the bytes they announce, and then decodes a second time would join the '%' to what follows the
+ *        stray byte: `%25%E92F` would read `%2F`, '/'), or by d.
+ *     d. the bytes after a '%' that c accepts, decoded again, may not begin with two hexadecimal digits, nor with 'u' or
+ *        'U' (path_double_encoding): a server that decodes a third time would read an escape assembled from pieces
+ *        (`home%25%2532F..%25%2532Fother` is `home%2F..%2Fother` after its second decoding and `home/../other` after
+ *        its third; `%252%2546` is `%2F` after its second; `%25%2575002e` is `%u002e`). With a, b and d, no '%' left
+ *        after the second decoding begins an escape (a makes none; each that c leaves is followed by its followers
+ *        decoded again), so every further decoding, standard or `%u`-honouring, reads exactly the second's path.
+ *     e. every segment that holds such a '%', decoded again and read with its stray bytes dropped (as R2 d reads one) and
+ *        with them and the bytes they announce dropped (as R2 e), may not be dot-like (dotLikeSegment: a server that
+ *        trims spaces or strips a ';' parameter reads a dot segment), nor, with the stray bytes dropped, empty or
+ *        spaces only before any ';' (path_double_encoding): `%2520..` reads ` ..`, `%2520.%253B` reads ` .;`,
+ *        `%2520%2520.` reads `  .`, `..;%2541` reads `..;A`, `%2520` reads ` `. And when the path holds such a '%' and a
+ *        stray byte, the WHOLE path decoded again, read with each stray byte and the bytes it announces dropped
+ *        (dropAnnounced, where such a byte can swallow a following '/' and merge two segments) and split at '/', may hold
+ *        no dot-like segment (path_double_encoding): `%F1%2541/a..%3Bx.ics` is F1 41 2F 61 2E 2E 3B ... after the second
+ *        decoding, which that reading reads as `..;x.ics` (its once-decoded twin `%F1%41/a..%3Bx.ics` is refused by R2
+ *        e). Without a stray byte no reading swallows a '/', so the segments of the whole path are those judged one by
+ *        one. A segment without such a '%' reads the same once or twice decoded; it is judged as without the option, and
+ *        by R2 and the whole-path reading above where the path holds a stray byte.
+ *    So in a path that holds an escaped '%', no reading by any number of decodings (with or without trimming spaces,
+ *    stripping a ';' parameter, dropping stray bytes alone, or dropping them with the bytes they announce) finds a '/',
+ *    '\' or control character not written, nor a dot-like segment that the checker did not see as one (a literal `...`
+ *    or `..;x` segment, accepted without the option, stays accepted where no stray byte is in the path); no segment that
+ *    holds an escaped '%' reads as empty or spaces only with its stray bytes dropped; and a server that decodes any
+ *    number of times beyond the first reads the second decoding's path.
+ *    Refused: `%252F`, `%25%32%46`, `%25%32%35`, `%250D`, `%25C0%25AF` (a); `%25u002e`, `%25U002E`, `%25%75002e`, `%25u` at
+ *    the end of a segment (b); `%25%E92F`, `%252%E9F` (c, stray byte); `%25%2532F`, `%252%2546`, `%25%2541%2542`
+ *    (`%AB` after the second decoding), `%25%2575` (d); `%2520..`, `%2520.%253B`, `%2520%2520.`, `..;%2541`, `%2520`
+ *    as a whole segment, `%F1%2541/a..%3Bx.ics`, `%F1%2541/a.%3Bx.ics` (e). Accepted: `%2540`, the '@' of
+ *    `abc%2540google.com.ics`, `a%2541`, `a%257E`, `a%2520b` (a); `100%25.ics`, `50%25off.ics`, `pct%25-3.ics`,
+ *    `100%257`, `%25a/`, a name ending in `%25`, `%25%25`, `%25%2541` (c, and not d: one hexadecimal digit after the
+ *    second decoding): ordinary names the old client served.
+ *    Not covered: a server that decodes twice and then takes a '?' or '#' it produced (`%253F`, `%2523`) as the start
+ *    of a query or a fragment reads a shorter path (as the old client's requests read to it). Deliberately not refused:
+ *    a segment without an escaped '%' in a path without a stray byte is judged as without the option (`..;x` and `...`
+ *    are accepted with the option as without it, also beside a segment that holds `%25`); and, as R2 allows, a segment
+ *    that only the drop-announced reading of the whole path leaves empty or spaces only (`%E9ab/%2541/`, where E9
+ *    swallows `ab`; `%F1%2541/a%2520/`, which that reading reads as ` `): a server reading so merges or empties
+ *    segments as described under R2.
+ */
+function legacyPathRule(pathname: string): TargetRule | null {
+  const bytes = escapedBytes(pathname);
+  let segStart = 0;
+  let strayInSegment = false;
+  let strayInPath = false;
+  for (let i = 0; i <= bytes.length;) {
+    if (i === bytes.length || bytes[i] === 0x2f) {
+      if (strayInSegment) {
+        const stripped = decodeBytes(bytes, segStart, i, () => '');
+        const semi = stripped.indexOf(';');
+        const head = semi < 0 ? stripped : stripped.slice(0, semi);
+        if (head.split(' ').join('') === '' || dotLikeSegment(stripped)) return 'path_percent_invalid';
+        if (dotLikeSegment(dropAnnounced(bytes, segStart, i))) return 'path_percent_invalid';
+      }
+      segStart = i + 1;
+      strayInSegment = false;
+      i++;
+      continue;
+    }
+    const n = validSequenceLength(bytes, i);
+    if (n > 0) {
+      i += n;
+      continue;
+    }
+    const b = bytes[i]!;
+    const next = bytes[i + 1];
+    if (b === 0xc0 || b === 0xc1 || b >= 0xf5) return 'path_percent_invalid';
+    if (b === 0xe0 && next !== undefined && next >= 0x80 && next <= 0x9f) return 'path_percent_invalid';
+    if (b === 0xf0 && next !== undefined && next >= 0x80 && next <= 0x8f) return 'path_percent_invalid';
+    const low = lowBitsValue(bytes, i);
+    if (low === 0x2e || low === 0x2f || low === 0x5c) return 'path_percent_invalid';
+    strayInSegment = true;
+    strayInPath = true;
+    i++;
+  }
+  if (strayInPath && dropAnnounced(bytes, 0, bytes.length).split('/').some(dotLikeSegment)) return 'path_percent_invalid';
+  /** R4's "decoded again": the byte that `bytes[j..]` begins with (an escape a accepts is its character, any other byte
+   *  itself) and where the next one begins (`j` must be inside the path). */
+  const decodedAgain = (j: number): readonly [number, number] => {
+    const hi = bytes[j] === 0x25 ? hexDigit(bytes[j + 1]) : -1;
+    const lo = hi >= 0 ? hexDigit(bytes[j + 2]) : -1;
+    return lo >= 0 ? [hi * 16 + lo, j + 3] : [bytes[j]!, j + 1];
+  };
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] !== 0x25) continue;
+    const c1 = bytes[i + 1];
+    if (c1 === 0x75 || c1 === 0x55) return 'path_double_encoding';
+    const hi = hexDigit(c1);
+    const lo = hexDigit(bytes[i + 2]);
+    if (hi >= 0 && lo >= 0) {
+      const v = hi * 16 + lo;
+      if (v < 0x20 || v > 0x7e || v === 0x2f || v === 0x2e || v === 0x5c || v === 0x25) return 'path_double_encoding';
+    } else if (c1 !== undefined && validSequenceLength(bytes, i + 1) === 0) {
+      return 'path_double_encoding';
+    } else if (hi >= 0 && bytes[i + 2] !== undefined && validSequenceLength(bytes, i + 2) === 0) {
+      return 'path_double_encoding';
+    } else if (i + 1 < bytes.length) {
+      // d: decoded again, the followers may not begin an escape.
+      const [first, next] = decodedAgain(i + 1);
+      if (first === 0x75 || first === 0x55) return 'path_double_encoding';
+      if (hexDigit(first) >= 0 && next < bytes.length && hexDigit(decodedAgain(next)[0]) >= 0) return 'path_double_encoding';
+    }
+  }
+  // e: each segment that holds a '%', decoded again, read with its stray bytes dropped and with them and the bytes they
+  // announce dropped; and, when any segment holds one, the whole path decoded again and read with the stray bytes and
+  // the bytes they announce dropped (where such a byte can swallow a following '/').
+  let percentInPath = false;
+  for (let s = 0; s < bytes.length;) {
+    let end = s;
+    let percent = false;
+    while (end < bytes.length && bytes[end] !== 0x2f) {
+      if (bytes[end] === 0x25) percent = true;
+      end++;
+    }
+    if (percent) {
+      percentInPath = true;
+      const twice: number[] = [];
+      for (let j = s; j < end;) {
+        const [c, next] = decodedAgain(j);
+        twice.push(c);
+        j = next;
+      }
+      const stripped = decodeBytes(twice, 0, twice.length, () => '');
+      const semi = stripped.indexOf(';');
+      const head = semi < 0 ? stripped : stripped.slice(0, semi);
+      if (head.split(' ').join('') === '' || dotLikeSegment(stripped) || dotLikeSegment(dropAnnounced(twice, 0, twice.length))) {
+        return 'path_double_encoding';
+      }
+    }
+    s = end + 1;
+  }
+  if (percentInPath && strayInPath) {
+    const twice: number[] = [];
+    for (let j = 0; j < bytes.length;) {
+      const [c, next] = decodedAgain(j);
+      twice.push(c);
+      j = next;
+    }
+    if (dropAnnounced(twice, 0, twice.length).split('/').some(dotLikeSegment)) return 'path_double_encoding';
+  }
+  return null;
+}
+
+/**
+ * A capture's decoded value under the legacy DAV spellings, for a raw capture that percentDecode refused; null when its
+ * text is not ASCII with every '%' starting a valid escape (then capture_encoding, as without the option). The bytes are
+ * decoded as UTF-8, except that every byte which does not begin a valid sequence becomes the lone surrogate U+DC00 + that
+ * byte (U+DC80 to U+DCFF) and decoding resumes at the next byte. Injective (encoding each character back as UTF-8, and
+ * each such surrogate as its byte, gives the bytes again), and never equal to a value decoded from UTF-8, which holds no
+ * lone surrogate; so the snapshot binding on decoded `item` and `owner` stays exact.
+ */
+function legacyCaptureValue(raw: string): string | null {
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    if (c > 0x7e) return null;
+    if (c === 0x25 && (hexDigit(raw.charCodeAt(i + 1)) < 0 || hexDigit(raw.charCodeAt(i + 2)) < 0)) return null;
+  }
+  const bytes = escapedBytes(raw);
+  return decodeBytes(bytes, 0, bytes.length, (b) => fromCharCode(0xdc00 + b));
 }
 
 /**
@@ -1011,9 +1330,14 @@ function decodes(s: string): boolean {
  * strings are returned with the offsets, else the strict refusal (today's rule) is returned. So lowercase `%2f`, `%5C`,
  * `%2E`, `%25`, and every other problem keep their strict outcome, and the query is never affected (a query value
  * already admits `%2F`; a key that decodes to '/' is query_key_invalid as before).
+ *
+ * With `o.davLegacySpellings` (the legacy DAV spellings; checkRequest passes it only on routes of `basic` endpoints, and
+ * only under CheckOptions.davLegacySpellings) exactly three things differ, all in the PATH: an escaped unreserved
+ * character is accepted (R2); a byte sequence that is not UTF-8 is accepted unless legacyPathRule's R2 guard refuses it;
+ * an escaped '%' is accepted when legacyPathRule's R4 guard admits it (R4). Nothing is normalized either way.
  */
 export function parseTarget(path: unknown, o?: TargetOptions): TargetResult {
-  const strict = parseStrict(path);
+  const strict = parseStrict(path, o !== undefined && o.davLegacySpellings === true);
   if (o === undefined || o.encodedSlash !== true) return strict;
   if (strict.ok) return freeze({ ok: true, target: freeze({ ...strict.target, encodedSlashes: freeze([] as number[]) }) });
   if (strict.rule !== 'path_encoded_separator' || typeof path !== 'string') return strict;
@@ -1022,12 +1346,12 @@ export function parseTarget(path: unknown, o?: TargetOptions): TargetResult {
   const offsets: number[] = [];
   for (let i = pathname.indexOf('%2F'); i >= 0; i = pathname.indexOf('%2F', i + 3)) offsets.push(i);
   if (offsets.length === 0) return strict;
-  const relaxed = parseStrict(pathname.split('%2F').join('%2B') + (q < 0 ? '' : path.slice(q)));
+  const relaxed = parseStrict(pathname.split('%2F').join('%2B') + (q < 0 ? '' : path.slice(q)), o.davLegacySpellings === true);
   if (!relaxed.ok) return strict;
   return freeze({ ok: true, target: freeze({ ...relaxed.target, pathname, encodedSlashes: freeze(offsets) }) });
 }
 
-function parseStrict(path: unknown): TargetResult {
+function parseStrict(path: unknown, legacy = false): TargetResult {
   const bad = (rule: TargetRule): TargetResult => freeze({ ok: false, rule });
   if (typeof path !== 'string') return bad('path_not_string');
   if (path.length === 0 || path.length > MAX_TARGET) return bad(path.length === 0 ? 'path_not_rooted' : 'path_too_long');
@@ -1045,7 +1369,7 @@ function parseStrict(path: unknown): TargetResult {
   const query = q < 0 ? null : path.slice(q + 1);
   if (pathname.length > MAX_PATHNAME) return bad('path_too_long');
   for (const ch of pathname) if (!setHas(PATH_CHARS, ch)) return bad('path_char');
-  const pe = escapeProblem(pathname, 'path');
+  const pe = escapeProblem(pathname, 'path', legacy);
   if (pe !== null) return bad(pe);
   const segs = pathname.split('/').slice(1);
   for (let i = 0; i < segs.length; i++) {
@@ -1053,7 +1377,12 @@ function parseStrict(path: unknown): TargetResult {
     if (s === '.' || s === '..') return bad('path_dot_segment');
     if (s === '' && i < segs.length - 1) return bad('path_empty_segment');
   }
-  if (!decodes(pathname)) return bad('path_percent_invalid');
+  if (legacy) {
+    const lr = legacyPathRule(pathname);
+    if (lr !== null) return bad(lr);
+  } else if (!decodes(pathname)) {
+    return bad('path_percent_invalid');
+  }
   const pairs: [string, string][] = [];
   if (query !== null) {
     if (query.length === 0) return bad('query_empty');
@@ -1167,10 +1496,17 @@ function utf8Length(s: string): number {
   return n;
 }
 
-function headerValueRule(v: string): RefusalRule | null {
+/** The value rules of one caller header. `latin1` (the legacy DAV spelling R5: an entity tag with Latin-1 characters,
+ *  echoed in `if-match`; set only for that header under CheckOptions.davLegacySpellings on a `basic` endpoint) also
+ *  admits U+00A0 to U+00FF; the C1 controls U+0080 to U+009F stay refused (header_value_control), as does everything
+ *  above U+00FF, every C0 control, DEL, CR and LF. */
+function headerValueRule(v: string, latin1 = false): RefusalRule | null {
   if (regExpTest(/[\r\n]/, v)) return 'header_value_crlf';
   if (regExpTest(/[\x00-\x08\x0b-\x1f\x7f]/, v)) return 'header_value_control';
-  if (regExpTest(/[^\t\x20-\x7e]/, v)) return 'header_value_non_ascii';
+  if (latin1) {
+    if (regExpTest(/[\x80-\x9f]/, v)) return 'header_value_control';
+    if (regExpTest(/[^\t\x20-\x7e\xa0-\xff]/, v)) return 'header_value_non_ascii';
+  } else if (regExpTest(/[^\t\x20-\x7e]/, v)) return 'header_value_non_ascii';
   if (v.length === 0) return 'header_value_empty';
   if (regExpTest(/^[\t ]|[\t ]$/, v)) return 'header_value_whitespace';
   if (v.length > MAX_HEADER_VALUE) return 'header_value_too_long';
@@ -1338,14 +1674,46 @@ function dotLikeCapture(route: CRoute, captures: Readonly<Record<string, string>
 }
 
 /**
+ * Options of checkRequest. CORE ONLY: no connector can pass them (a connector reaches the checker only through h.http,
+ * whose request carries no options).
+ */
+export interface CheckOptions {
+  /**
+   * The legacy DAV spellings (C§23.7, live-shape findings R2, R4, R5; settled under decision 41 and the step's no-change
+   * rule, with no separate owner decision): accept, on routes of `basic` (DAV) endpoints only (the option is ignored on
+   * every other endpoint), the three request spellings today's CalDAV code sends: R2, an escaped unreserved character
+   * or a byte sequence that is not UTF-8 in the path; R4, an escaped '%' in the path; R5, Latin-1 characters in the
+   * `if-match` value. Each behind its guard (escapeProblem, legacyPathRule, legacyCaptureValue, headerValueRule); nothing
+   * is normalized, so the string checked is the string sent.
+   * WHO MAY SET IT: only the connector handles (src/gateway/handles.ts), for an instance whose core-only factory input
+   * `davLegacy` (ConnectorInstanceInput) is true, on each request and on each redirect hop of a write. Only the calendar
+   * call entry sets that input. The observe decorator (src/gateway/checked-egress.ts) never passes it, and contacts does
+   * not get it in this step, so their verdicts are unchanged.
+   */
+  readonly davLegacySpellings?: boolean;
+}
+
+const DAV_LEGACY_OPTION: TargetOptions = freeze({ davLegacySpellings: true });
+
+/** True only for an own data property `davLegacySpellings` that is exactly `true` (a getter is never run). */
+function legacySpellingsAsked(o: unknown): boolean {
+  if (typeof o !== 'object' || o === null) return false;
+  const d = ownDescriptor(o, 'davLegacySpellings');
+  return d !== undefined && hasOwn(d, 'value') && d.value === true;
+}
+
+/**
  * Checks one request of a connector against the bound checker, in the order of D§6.2: route (and that it belongs to
  * `endpoint`), method (exact, case-sensitive), target (parseTarget), path pattern (anchored, linear-time VM), captures
  * (must percent-decode), query keys, headers, the route's precondition header, body, host, forced values. Returns a
  * RouteMatch whose `url` / `target` is the only thing the handle may send, or a refusal with one closed reason and
  * rule. The binding's mode (write routes in read-only mode → disabled{read_only}), inspectors and snapshot binding are
  * the handle's: the match carries the facts it needs. Never throws.
+ *
+ * `o` (CheckOptions) is core-only. Absent, or without `davLegacySpellings: true`, the check is exactly the one above.
  */
-export function checkRequest(checker: BoundChecker, endpoint: string, req: HttpRequest | unknown, forced: ForcedValues = {}): CheckResult {
+export function checkRequest(checker: BoundChecker, endpoint: string, req: HttpRequest | unknown, forced: ForcedValues = {},
+  o?: CheckOptions): CheckResult {
   let routeName: string | null = null;
   try {
     const b = weakMapGet(BOUND, checker);
@@ -1360,9 +1728,11 @@ export function checkRequest(checker: BoundChecker, endpoint: string, req: HttpR
     if (route.endpoint !== endpoint) return refuse('route_endpoint_mismatch', routeName);
     const ep = lookup(b.m.endpoints, route.endpoint)!;
     if (f.method !== route.method) return refuse('method_mismatch', routeName);
+    // The legacy DAV spellings: only when the caller asked for them, and only on a route of a `basic` (DAV) endpoint.
+    const lenient = ep.auth === 'basic' && legacySpellingsAsked(o);
 
     // Target and path pattern
-    const t = parseTarget(f.path, route.slashSegments.length > 0 ? ENCODED_SLASH_OPTION : undefined);
+    const t = parseTarget(f.path, route.slashSegments.length > 0 ? ENCODED_SLASH_OPTION : lenient ? DAV_LEGACY_OPTION : undefined);
     if (!t.ok) return refuse(t.rule, routeName);
     const { pathname, query: rawQuery, pairs } = t.target;
     const slashes = t.target.encodedSlashes ?? [];
@@ -1385,7 +1755,10 @@ export function checkRequest(checker: BoundChecker, endpoint: string, req: HttpR
       try {
         decoded = percentDecode(raw);
       } catch {
-        return refuse('capture_encoding', routeName);
+        // Under the legacy DAV spellings a capture that is not UTF-8 (R2) gets its injective lone-surrogate form.
+        const legacy = lenient ? legacyCaptureValue(raw) : null;
+        if (legacy === null) return refuse('capture_encoding', routeName);
+        decoded = legacy;
       }
       captures[name] = freeze({ raw, decoded });
     }
@@ -1423,7 +1796,7 @@ export function checkRequest(checker: BoundChecker, endpoint: string, req: HttpR
         if (!regExpTest(HEADER_NAME_RE, name)) return refuse(regExpTest(HEADER_NAME_RE, name.toLowerCase()) ? 'header_name_case' : 'header_name_invalid', routeName);
         if (!setHas(route.headers, name)) return refuse('header_not_listed', routeName);
         if (typeof value !== 'string') return refuse('header_value_invalid', routeName);
-        const vr = headerValueRule(value);
+        const vr = headerValueRule(value, lenient && name === 'if-match');
         if (vr !== null) return refuse(vr, routeName);
         bytes += name.length + value.length + 4;
         headers[name] = value;

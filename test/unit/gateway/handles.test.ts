@@ -37,7 +37,7 @@ function view(o: { outbound?: OutboundDecision | null; snapshot?: SnapshotState 
   };
 }
 const snap = (item: string, owner: string, backedUp: boolean, parsed: unknown = { attendees: ['a@example.com'] }): SnapshotState => ({
-  recorded: { route: 'item-get', item, owner, container: null, status: 200, etag: '"e1"', parsed: parsed as never }, backedUp,
+  recorded: { route: 'item-get', item, owner, host: 'dav.example.com', collection: `/items/${owner}`, path: `/items/${owner}/${item}.ics`, container: null, status: 200, etag: '"e1"', parsed: parsed as never }, backedUp,
 });
 
 // =====================================================================================================================
@@ -243,7 +243,13 @@ describe('steps 4 and 6: snapshot binding (SEC-108)', () => {
 
   it('captures are compared decoded (`%40` in the path equals `@` in the recorded owner) on the real CalDAV declaration', async () => {
     const decl = CONNECTOR_DECLS['icloud-calendar'];
-    const t = harness({ decl, call: view({ snapshot: { ...snap('PLAIN-1.ics', 'a@b', true), recorded: { ...snap('PLAIN-1.ics', 'a@b', true).recorded, route: 'event-get' } } }) });
+    // D4c-calendar: the snapshot carries the request's own entity tag, host and collection (the old code always sends the
+    // tag it just read, from the host and collection it read it at).
+    const recorded = {
+      ...snap('PLAIN-1.ics', 'a@b', true).recorded, route: 'event-get', host: 'p42-caldav.icloud.com', collection: '/123/calendars/a%40b',
+      path: '/123/calendars/a%40b/PLAIN-1.ics', etag: '"e4"',
+    };
+    const t = harness({ decl, call: view({ snapshot: { ...snap('PLAIN-1.ics', 'a@b', true), recorded } }) });
     await t.h.http({ route: 'event-delete', method: 'DELETE', host: 'p42-caldav.icloud.com', path: '/123/calendars/a%40b/PLAIN-1.ics', headers: { 'if-match': '"e4"' } });
     expect(t.egress.dav[0]!.req.url).toBe('https://p42-caldav.icloud.com/123/calendars/a%40b/PLAIN-1.ics');
   });
@@ -390,10 +396,12 @@ describe('steps 7-10: transport, limits, deadline, response', () => {
     expect(JSON.stringify(e.detail) + e.message).not.toContain(CANARY_SECRET);
   });
 
-  it('a response over the route\'s limit after decoding is too_large', async () => {
+  it('a DAV response is not measured again after the transport decoded it (D4c-calendar: the transport\'s own cap is the route limit)', async () => {
     const t = harness();
     t.egress.davResponder = (r) => ({ status: 200, headers: new Headers(), body: 'é'.repeat(600), finalUrl: r.url });
-    expect((await rejection(t.h.http({ route: 'item-get', method: 'GET', path: '/items/home/a.ics' }))).code).toBe('too_large');
+    const res = await t.h.http({ route: 'item-get', method: 'GET', path: '/items/home/a.ics' });
+    expect(res.body.byteLength).toBe(1_200);
+    expect(new TextDecoder().decode(res.body)).toBe('é'.repeat(600));
   });
 
   it('auth "none" and "custom" endpoints have no transport in D4c-0', async () => {
@@ -505,7 +513,13 @@ describe('the real iCloud CalDAV declaration produces the recorded (golden) egre
     [{ route: 'event-delete', method: 'DELETE', host: 'p42-caldav.icloud.com', path: '/123/calendars/home/PLAIN-1.ics', headers: { 'if-match': '"e4"' } }],
   ] as HttpRequest[][])('%j', async (req) => {
     const s = snap(req.path.split('/').at(-1)!, 'home', true);
-    const t = harness({ decl: CONNECTOR_DECLS['icloud-calendar'], inspectors: approve, call: view({ snapshot: { ...s, recorded: { ...s.recorded, route: 'event-get' } } }) });
+    // D4c-calendar: the snapshot carries the request's own entity tag, host and collection (the old code always sends the
+    // tag it just read, from the host and collection it read it at).
+    const recorded = {
+      ...s.recorded, route: 'event-get', host: req.host ?? 'caldav.icloud.com', collection: req.path.split('/').slice(0, 4).join('/'), path: req.path,
+      etag: req.headers?.['if-match'] ?? s.recorded.etag,
+    };
+    const t = harness({ decl: CONNECTOR_DECLS['icloud-calendar'], inspectors: approve, call: view({ snapshot: { ...s, recorded } }) });
     await t.h.http(req);
     const line = t.egress.dav[0]!.line;
     // The golden stores each line inside a JSON string: compare in that escaped form, the whole line.
@@ -1382,8 +1396,12 @@ describe('the error-recording hook: every error the handle itself raises on the 
     t.egress.davResponder = () => { throw new BridgeError('too_large', { reason: 'dav_response' }); };
     expect(reasonOf(await rejection(t.h.http(propfind())))).toEqual({ code: 'too_large', reason: 'dav_response' });
     t.egress.davResponder = () => { throw new TypeError(CANARY_SECRET); };
-    expect(reasonOf(await rejection(t.h.http(propfind())))).toEqual({ code: 'upstream_unavailable', reason: 'network' });
-    expect(seen).toEqual([]);
+    const network = await rejection(t.h.http(propfind()));
+    expect(reasonOf(network)).toEqual({ code: 'upstream_unavailable', reason: 'network' });
+    // D4c-calendar (C§23.5): the network error the DAV sender ITSELF makes of a thrown non-BridgeError is
+    // recorded, as on the bearer path; the transport's own BridgeError above is not.
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toBe(network);
   });
 
   it('every refusal goes through the one refusal function, so the DAV path\'s refusals are recorded too (when a hook is given)', async () => {
@@ -1403,9 +1421,7 @@ describe('the error-recording hook: every error the handle itself raises on the 
     const redirected = harness({ modules });
     redirected.egress.davResponder = () => ({ status: 207, headers: new Headers(), body: '', finalUrl: 'https://evil.example.org/' });
     expect(await raised(redirected.h.http(propfind()), seen)).toEqual({ code: 'upstream_unavailable', reason: 'redirect_rejected' });
-    const big = harness({ modules });
-    big.egress.davResponder = (r) => ({ status: 200, headers: new Headers(), body: 'é'.repeat(600), finalUrl: r.url });
-    expect(await raised(big.h.http({ route: 'item-get', method: 'GET', path: '/items/home/a.ics' }), seen)).toEqual({ code: 'too_large', reason: undefined });
+    // (D4c-calendar: a DAV body is no longer measured again after decoding, so the former too_large case raises nothing.)
     const noneDecl = {
       ...CANARY_REST, id: 'canary-none', auth: { kind: 'password', protocols: ['imap'] },
       egress: { http: [{ name: 'open', host: { fixed: 'open.example.com' }, auth: 'none', routes: [{ name: 'r', method: 'GET', path: '/x', class: 'read' }] }] },

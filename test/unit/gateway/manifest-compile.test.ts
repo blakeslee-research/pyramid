@@ -544,7 +544,8 @@ describe('encodedSlash in the registry declarations', () => {
 // =====================================================================================================================
 // The per-call request ceiling (limits.requestsPerCall) in the registry declarations: set by the two linked work-mail
 // declarations only, each to the exact maximum the replaced code could send in one tool call (its derivation pinned from
-// that code's own caps, read from the frozen oracle copies and the live limits), absent from the other six.
+// that code's own caps, read from the frozen oracle copies and the live limits), and since D4c-calendar by the two CalDAV
+// declarations, to the contract maximum 1,000 (C§23.7); absent from the other four.
 import { LIMITS as CORE_LIMITS } from '../../../src/core/limits';
 import { GRAPH_FOLDER_REQUESTS_MAX as GRAPH_WALK_CAP, GRAPH_ROLES as GRAPH_ROLE_LIST } from '../../../src/protocols/mailrest/graph';
 
@@ -557,9 +558,11 @@ describe('limits.requestsPerCall in the registry declarations', () => {
     expect(decl('gmail-mail').limits).toEqual({ concurrency: 5, requestMs: 20_000, maxResponseBytes: 6_291_456, requestsPerCall: 52 });
   });
 
-  it('no other declaration sets it (the iCloud mail, IMAP, calendar and contacts handles are unbounded by it, as before)', () => {
-    expect(DECLS.filter(([, d]) => d.limits.requestsPerCall !== undefined).map(([id]) => id).sort()).toEqual(['gmail-mail', 'graph-mail']);
-    for (const id of ['icloud-mail', 'imap', 'caldav', 'carddav', 'icloud-calendar', 'icloud-contacts']) expect('requestsPerCall' in decl(id).limits, id).toBe(false);
+  it('besides them only the two CalDAV declarations set it, to 1,000 (the iCloud mail, IMAP and contacts handles are unbounded by it, as before)', () => {
+    // D4c-calendar: caldav and icloud-calendar set the contract maximum, 1,000 (C§23.7: below it a listing the old code served could be refused).
+    expect(DECLS.filter(([, d]) => d.limits.requestsPerCall !== undefined).map(([id]) => id).sort()).toEqual(['caldav', 'gmail-mail', 'graph-mail', 'icloud-calendar']);
+    for (const id of ['caldav', 'icloud-calendar']) expect(decl(id).limits.requestsPerCall, id).toBe(1000);
+    for (const id of ['icloud-mail', 'imap', 'carddav', 'icloud-contacts']) expect('requestsPerCall' in decl(id).limits, id).toBe(false);
   });
 
   it('graph-mail: 66 = the folder walk\'s request cap (60) + the six well-known reads, the largest tool (mail_list_folders)', () => {

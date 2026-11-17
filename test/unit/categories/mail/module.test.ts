@@ -224,6 +224,14 @@ describe('mail category: its importers outside the category, and what of it the 
     }
     for (const list of Object.values(importers)) list.sort();
     expect(importers).toEqual({
+      // D4c-calendar: the calendar data model (the call entry validates connector errors with it; the registry and the
+      // CalDAV connector's code use its types only), the module (the registry), the inspector (the gateway's INSPECTORS
+      // registration) and the operations (the calendar facade only).
+      'src/categories/calendar/dto': ['src/connectors/caldav/index.ts (type)', 'src/gateway/calendar-call.ts', 'src/gateway/registry.ts (type)'],
+      'src/categories/calendar/inspect': ['src/gateway/inspect.ts'],
+      'src/categories/calendar/module': ['src/gateway/registry.ts'],
+      'src/categories/calendar/ops/get': ['src/calendar/service.ts'], 'src/categories/calendar/ops/list': ['src/calendar/service.ts'],
+      'src/categories/calendar/ops/write': ['src/calendar/service.ts'],
       // The data model: the call context validates connector errors with it; the registry and the three mail connectors'
       // code (IMAP, Graph, Gmail) use its types only.
       'src/categories/mail/dto': ['src/connectors/gmail-mail/index.ts (type)', 'src/connectors/graph-mail/index.ts (type)', 'src/connectors/imap/index.ts (type)',
@@ -244,6 +252,10 @@ describe('mail category: its importers outside the category, and what of it the 
     const live = valueImportClosure(SRC_FILES, 'src/index.ts').modules;
     expect(live.size).toBeGreaterThan(50);
     expect([...SRC_FILES.keys()].filter((f) => isTarget(f.replace(/\.ts$/, '')) && live.has(f)).sort()).toEqual([
+      // D4c-calendar: the eight live calendar category files (never its conformance cases, pinned in source-scan.test.ts).
+      'src/categories/calendar/dto.ts', 'src/categories/calendar/hooks.ts', 'src/categories/calendar/inspect.ts', 'src/categories/calendar/module.ts',
+      'src/categories/calendar/ops/get.ts', 'src/categories/calendar/ops/list.ts', 'src/categories/calendar/ops/write.ts',
+      'src/categories/calendar/present/icloud.ts',
       'src/categories/mail/dto.ts', 'src/categories/mail/hooks.ts', 'src/categories/mail/module.ts', 'src/categories/mail/ops/compose.ts',
       'src/categories/mail/ops/folders.ts', 'src/categories/mail/ops/linked-gmail.ts', 'src/categories/mail/ops/linked-graph.ts',
       'src/categories/mail/ops/read.ts', 'src/categories/mail/ops/remove.ts', 'src/categories/mail/ops/search.ts',

@@ -101,20 +101,18 @@ describe('REGRESSION: the live weak-GET failure (iCloud shows W/"x" on a GET, "x
 describe('the service hands the READ\'s tag to the DAV client, not the client\'s (as contacts does)', () => {
   afterEach(() => { vi.restoreAllMocks(); });
 
-  // The DAV client also normalizes what it sends, so the wire cannot tell the two apart; this pins the service layer
-  // itself, so that removing either layer of the fix is still caught.
+  // The service's writes reach the DAV client through its one transport method, send (the connector handles' DAV
+  // transport); this pins the If-Match each PUT and DELETE hands it. (The old service handed the tag to the client's put
+  // and delete; that hand-over is pinned against the frozen client in test/unit/oracle/calendar-heads.test.ts.)
   it.each(WORKING)('style %s: update, delete-this, delete-all and respond pass the GET\'s strong tag', async (style) => {
     const puts: string[] = [];
     const deletes: string[] = [];
-    const put = DavClient.prototype.put;
-    const del = DavClient.prototype.delete;
-    vi.spyOn(DavClient.prototype, 'put').mockImplementation(function (this: DavClient, ...a: Parameters<DavClient['put']>) {
-      if ('ifMatch' in a[3]) puts.push(a[3].ifMatch);
-      return put.apply(this, a);
-    });
-    vi.spyOn(DavClient.prototype, 'delete').mockImplementation(function (this: DavClient, ...a: Parameters<DavClient['delete']>) {
-      deletes.push(a[1]);
-      return del.apply(this, a);
+    const send = DavClient.prototype.send;
+    vi.spyOn(DavClient.prototype, 'send').mockImplementation(function (this: DavClient, ...a: Parameters<DavClient['send']>) {
+      const ifMatch = a[2]['If-Match'];
+      if (a[0] === 'PUT' && ifMatch !== undefined) puts.push(ifMatch);
+      if (a[0] === 'DELETE' && ifMatch !== undefined) deletes.push(ifMatch);
+      return send.apply(this, a);
     });
     const bed = bedWith(style, { env: BERLIN });
     const plain = bed.seed(CAL.home, 'plain.ics', PLAIN);

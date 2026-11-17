@@ -1,10 +1,12 @@
 // SEC-76 / SEC-86 (GATEWAY-P4c plan §5(d), §5(e) step 7, §7 W4): the inspector framework of src/gateway/inspect.ts.
-// The registry (malformed specs and duplicates refused at build; the production registry is EMPTY in D4c-0), running
-// one inspector (fail closed on an unknown id, a missing gate decision, an oversize body, a throwing inspector, a
-// malformed or asynchronous verdict, and a slow inspector; verdicts mapped to the closed C§10 refusals), what the
+// The registry (malformed specs and duplicates refused at build; the production registry holds exactly ics-participants
+// since D4c-calendar, empty before), running one inspector (fail closed on an unknown id, a missing gate decision, an
+// oversize body, a throwing inspector, a malformed or asynchronous verdict, and a slow inspector; verdicts mapped to the
+// closed C§10 refusals), what the
 // inspector is shown (frozen, private copies), the forced-query values and the D4c-0 call state. Test inspectors are
 // injected through the framework's own seam (createInspectorRegistry); the last block proves through the REAL handles
-// and the REAL CalDAV declaration that a declared inspector with no registered inspector refuses the request.
+// and the REAL CalDAV declaration that the declared ics-participants inspector refuses a request with no recorded gate
+// decision, and that the same request passes once a test inspector of that id is injected.
 import { afterAll, describe, expect, it } from 'vitest';
 import type { InspectedRequest, InspectionContext, InspectorSpec, OutboundDecision } from '../../../src/gateway/contract';
 import { BridgeError } from '../../../src/core/errors';
@@ -26,8 +28,8 @@ const run = (s: InspectorSpec, req = REQ, inputs = INPUTS, now = clock()) => run
 const outcome = (o: ReturnType<typeof runInspector>) => (o.ok ? 'ok' : { code: o.error.code, reason: o.error.detail.reason, rule: o.rule });
 
 describe('the registry', () => {
-  it('the production registry is empty in D4c-0 (ics-participants arrives with D4c-calendar, vcard-contact with D4c-contacts)', () => {
-    expect(INSPECTORS.ids).toEqual([]);
+  it('the production registry holds exactly the calendar category\'s ics-participants (D4c-calendar; vcard-contact arrives with D4c-contacts)', () => {
+    expect(INSPECTORS.ids).toEqual(['ics-participants']);
     expect(Object.isFrozen(INSPECTORS)).toBe(true);
   });
 
@@ -54,7 +56,7 @@ describe('the registry', () => {
 
 describe('fail closed', () => {
   it('an unknown inspector id → internal{inspector_refused}', () => {
-    expect(outcome(runInspector(INSPECTORS, 'ics-participants', REQ, INPUTS, clock()))).toEqual({ code: 'internal', reason: 'inspector_refused', rule: 'inspector_unknown' });
+    expect(outcome(runInspector(INSPECTORS, 'vcard-contact', REQ, INPUTS, clock()))).toEqual({ code: 'internal', reason: 'inspector_refused', rule: 'inspector_unknown' });
     expect(outcome(runInspector(createInspectorRegistry([spec(() => ({ ok: true }))]), 'other-one', REQ, INPUTS, clock()))).toMatchObject({ rule: 'inspector_unknown' });
     expect(outcome(runInspector({ ids: ['test-inspector'] }, 'test-inspector', REQ, INPUTS, clock()))).toMatchObject({ rule: 'inspector_unknown' });   // a forged registry
   });
@@ -157,15 +159,15 @@ describe('the D4c-0 call state and forced values', () => {
 });
 
 describe('through the real handles and the real CalDAV declaration', () => {
-  it('event-create declares ics-participants, which is not registered in D4c-0: refused, nothing sent', async () => {
+  it('event-create declares ics-participants, registered since D4c-calendar: without a recorded decision the real inspector refuses (gate_missing), nothing sent', async () => {
     const t = harness({ decl: CONNECTOR_DECLS['icloud-calendar'], imap: null });
     const e = await rejection(t.h.http({
       route: 'event-create', method: 'PUT', host: 'p42-caldav.icloud.com', path: '/123/calendars/home/NEW.ics',
       headers: { 'content-type': 'text/calendar; charset=utf-8', 'if-none-match': '*' }, body: 'BEGIN:VCALENDAR',
     }));
-    expect({ code: e.code, reason: e.detail.reason }).toEqual({ code: 'internal', reason: 'inspector_refused' });
+    expect({ code: e.code, reason: e.detail.reason }).toEqual({ code: 'internal', reason: 'gate_missing' });
     expect(t.egress.calls).toBe(0);
-    expect(t.lines.map((l) => JSON.parse(l))).toEqual([{ level: 'warn', event: 'upstream', cid: 'cid-canary-0001', route: 'event-create', code: 'inspector_refused', reason: 'inspector_unknown' }]);
+    expect(t.lines.map((l) => JSON.parse(l))).toEqual([{ level: 'warn', event: 'upstream', cid: 'cid-canary-0001', route: 'event-create', code: 'gate_missing', reason: 'inspector_gate_missing' }]);
   });
 
   it('the same request passes once a test inspector of that id is injected through the seam', async () => {

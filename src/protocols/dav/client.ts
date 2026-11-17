@@ -143,6 +143,23 @@ export class DavClient {
     await this.exchange('DELETE', url, { 'If-Match': strongEtag(ifMatch) }, undefined);
   }
 
+  /**
+   * The DAV transport of the connector handles (D4c-calendar, C§23.5; additive, no other method changed): ONE
+   * request through exactly the machinery the methods above use: the URL check, the deadline check, the circuit check
+   * before this client's first request, the retries with jitter and their `upstream` warn lines (reads 4 attempts,
+   * writes 3 on 429/503 only, a network error on a write outcome_unknown), auth noting, the status mapping and the refusal
+   * of a response served off this client's service host. `headers` are sent exactly as given (the handle spells them as
+   * these methods do); `If-None-Match: *` selects `put`'s create semantics (a 412 on a retried attempt is outcome_unknown).
+   * `o.onRedirect` is handed to the egress, which calls it with each redirect target before following it (the handle
+   * passes it for write routes; without it every redirect is followed as before). Answers only a 2xx response; every other
+   * outcome is the error the methods above throw. It parses nothing and checks no header value: the handle sends only what
+   * its route checker accepted, and the caller parses the body (the methods above do both).
+   */
+  async send(method: 'PROPFIND' | 'REPORT' | 'GET' | 'PUT' | 'DELETE', url: string, headers: Record<string, string>,
+    body: string | undefined, o?: { readonly onRedirect?: (next: string) => boolean }): Promise<DavHttpResponse> {
+    return this.exchange(method, url, headers, body, headers['If-None-Match'] === '*', false, o?.onRedirect);
+  }
+
   // -------------------------------------------------------------------------------------------
 
   private checkUrl(url: string): void {
@@ -194,7 +211,7 @@ export class DavClient {
   }
 
   private async exchange(method: Method, url: string, headers: Record<string, string>, body: string | undefined, createOnly = false,
-    syncPrecondition = false): Promise<DavHttpResponse> {
+    syncPrecondition = false, onRedirect?: (next: string) => boolean): Promise<DavHttpResponse> {
     this.checkUrl(url);
     const { sctx, log } = this.o;
     if (sctx.signal.aborted || Date.now() >= sctx.deadlineAt) throw this.deadlineError();
@@ -210,6 +227,7 @@ export class DavClient {
           res = await this.o.egress.davFetch({
             service: this.service, method, url, headers, ...(body !== undefined ? { body } : {}),
             timeoutMs: Math.min(LIMITS.davRequestMs, remaining), maxResponseBytes: LIMITS.davMaxResponseBytes,
+            ...(onRedirect !== undefined ? { onRedirect } : {}),
           });
         } catch (e) {
           const reason = e instanceof BridgeError ? e.detail.reason : 'network';

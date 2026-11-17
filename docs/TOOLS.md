@@ -428,6 +428,14 @@ iCloud calendars are reached over CalDAV. Recurring events are expanded **locall
 - **Backups.** Before every overwrite and delete, the previous version is stored for 30 days (see [OPERATIONS.md](OPERATIONS.md#restoring-from-backups)). If it cannot be stored, the write is **not** made.
 - Every write counts toward `LIMIT_CALENDAR_WRITES_PER_DAY` (a limit only if the owner has set it) and is audited. Unknown properties of existing events (Apple-specific ones) are kept.
 
+**Since the calendar update (D4c-calendar), a few rare cases answer differently** (the full list is in [GATEWAY-CONTRACTS.md C§23.7 and C§23.9](GATEWAY-CONTRACTS.md#c237-enforcing-the-legacy-spellings-and-the-limits); [DEPLOY.md section 23](DEPLOY.md#23-updating-a-live-deployment-d4c-calendar-calendar-category-enforcing) says what to do if one appears). Each is refused with `internal` (reason `route_refused`) before anything is sent, where the old code went on, except the last two:
+
+- An event or calendar id that names a path of another shape, or a name the bridge's address checks refuse (a name that starts with a dot, an encoded control character, a stray byte, a double-encoded dot or slash): the call fails. An event with such a file name is still **listed** by `calendar_list_events`, but `calendar_get_event`, `calendar_update_event` and `calendar_delete_event` fail on it, before any quota charge or backup.
+- A calendar that iCloud lists under such a name makes the **whole** `calendar_list_events` fail.
+- An entity tag with a C1 control character passed back to `calendar_update_event` (the quota is counted and the backup taken, then the write is refused).
+- A write that iCloud redirects to another path, owner or service: `upstream_unavailable` (reason `redirect_rejected`); nothing is sent to the other address.
+- An event body that the participants check refuses, now also in a few shapes the old code let through (a hidden line break before an attendee line that holds an address, a line with more than 100 parameters, or an email alarm the old code left behind): `internal` (reason `inspector_refused`), or `gate_refused` (reason `participant_mismatch`) for a participant outside a direct event.
+
 ### Recurring events
 
 `ical.js`, the library that expands recurring events, can loop without end on some recurrence rules, for example a daily rule that only matches 30 February. The bridge therefore checks every rule before expanding it.

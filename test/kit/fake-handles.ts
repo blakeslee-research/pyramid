@@ -655,3 +655,264 @@ export function imapCoreWorld(w: MailCallWorld): MailCallWorld & MailCoreWorld {
   };
   return Object.assign(Object.create(w) as MailCallWorld, core) as MailCallWorld & MailCoreWorld;
 }
+
+// =====================================================================================================================
+// The basic mode (GATEWAY-CONTRACTS C§23.8): REAL handles for a basic-auth DAV connector (the CalDAV connectors) over the
+// scripted calendar server, built as the calendar call entry builds a calendar call's handles (src/gateway/calendar-call.ts)
+// with the same factory, call state, legacy DAV option, transport shape, cache port, error hook, `writable` (true exactly
+// in a write call) and account address (null). What still differs from the call entry: the account's owner addresses and
+// time zone are the kit's constants (KIT_ACCOUNT), not the configuration's; the expansion budget is a plain 1,000-unit
+// counter, not LIMITS.expansionMaxIterations; the settings are the case's, parsed with the declaration's schema (the call
+// entry binds the empty settings unparsed); the checker is compiled for KIT_PUBLIC_HOSTNAME; the DAV client is one per
+// handles instance over the test egress (test-deps), with no observe-mode decorator below it, and its deadline is the
+// kit's (120 s unless a case names one); and no calendar call context is built (the category's part is played by the
+// world, below).
+//
+//   const server = new ScriptedDavWorld(CALENDAR_WORLD_SEED);          // test/kit/scripted-dav-world.ts
+//   const f = fakeDavHandles(icloudCalendar, { server, recorder: httpCoreErrors() });
+//   const conn = icloudCalendarConnector.create(f.handles);
+//   await conn.listCalendars();
+//   await f.end();
+//   server.requests(); f.world.cacheOps(); f.world.logLines();
+//
+// What is real: the handles factory (createConnectorHandles) with the checker compiled from the declaration and bound to
+// the settings, ONE call state (createCallState: the handles record every snapshot into it, the participants inspector
+// reads its decision), the core-only legacy DAV option (`davLegacy: true`, set by the calendar call entry alone), the basic
+// transport `{ service: 'caldav', davFetch }` whose davFetch is the DAV client's `send` (src/protocols/dav/client.ts:
+// retry, circuit, status mapping, per-attempt log lines) over the REAL egress (test-deps' pins, header allowlist and
+// redirect checks) over the scripted server, wrapped by the recorder of errors raised below the connector (`recorder`,
+// production's httpCoreErrors() by default in the kit) whose `record` is the handles' recordError hook and whose
+// `coreError` is what the checked connector's sanitizer consults; the account cache port over the account-state helpers
+// (as the call context builds it) over the Durable Object fake that holds the discovery cache; the circuit port over the
+// same fake; the clock Date.now and the deadline. What is fake: the server, the Durable Object and the logger's sink.
+//
+// The category's part. Where the contract requires the category to act around a connector method, the world plays it on
+// the SAME call state the handles use: `decide(...)` records the outbound decision (as ctx.outbound does), `backup()` reads
+// the recorded snapshot's text and marks it backed up (as ctx.backup does after its putBackup resolved).
+//
+// Recording, as in the bearer mode: `calls` (h.http requests and their refusals, handle uses after end()), every attempted
+// h.log.event (own data only), every request the connector named (route, method, host, path), every value raised below
+// the connector (thrown by the transport or handed to recordError) and the connector's answers.
+import type {
+  CalendarCacheOp, CalendarConformanceWorld, CalendarConnectorAnswer, CalendarConnectorRequest, CalendarWorldCalendarSeed, CalendarWorldFault,
+  CalendarWorldRequest, CalendarWorldSnapshot,
+} from '../../src/categories/calendar/conformance';
+import type { DavHttpRequest } from '../../src/core/egress';
+import { secretFingerprint } from '../../src/core/secrets';
+import { cacheDeleteFor, cacheGetFor, cachePutFor, davCircuitPort, LEGACY_ACCOUNT } from '../../src/gateway/account-state';
+import { type CallStateWriter, createCallState } from '../../src/gateway/inspect';
+import { DavClient } from '../../src/protocols/dav/client';
+import type { ScriptedDavWorld } from './scripted-dav-world';
+
+/** The home cache key a CalDAV connector names (src/protocols/dav/connector-io.ts davHomeCacheKey('caldav')). */
+const DAV_HOME_KEY = 'dav:caldav';
+
+export interface FakeDavHandlesOptions {
+  /** The scripted calendar server and its state (test/kit/scripted-dav-world.ts). */
+  readonly server: ScriptedDavWorld;
+  /** The recorder of errors raised below the connector (production's httpCoreErrors()), or null for none. */
+  readonly recorder: HttpCoreErrorsLike | null;
+  /** The tool call's op class (default 'write'). */
+  readonly mode?: 'read' | 'write';
+  /** The binding's settings (validated by the declaration's schema first; default {}). */
+  readonly settings?: unknown;
+  /** The handles' deadline, ms from now (default 120 s; 0: already passed). */
+  readonly deadlineMs?: number;
+  /** Where console lines of this call are collected. */
+  readonly consoleLines?: string[];
+}
+
+export interface FakeDavHandles {
+  readonly handles: ConnectorHandles<unknown>;
+  readonly real: ConnectorHandles<unknown>;
+  /** Ends the call: the handles instance, then the recorder (as the calendar call entry ends it). Idempotent. */
+  end(): Promise<void>;
+  readonly ended: boolean;
+  readonly calls: readonly RecordedCall[];
+  readonly world: DavCallWorld;
+  readonly server: ScriptedDavWorld;
+  readonly logs: readonly string[];
+  readonly usedAfterEnd: readonly string[];
+  /** Requests that reached the server after end() (the handles refuse them: always 0 unless a handle is broken). */
+  lateRequests(): number;
+  readonly mode: 'read' | 'write';
+  readonly writes: WriteGate;
+  coreError(e: unknown): unknown;
+  readonly log: Logger;
+  readonly correlationId: string;
+  /** The call state the handles record into (the category's part acts on it). */
+  readonly callState: CallStateWriter;
+  recordAnswer(a: CalendarConnectorAnswer): void;
+}
+
+/** REAL handles for the basic (DAV) declaration of `m` over `o.server` (see the section header). */
+export function fakeDavHandles(m: AnyConnectorManifest | ConnectorManifestDecl, o: FakeDavHandlesOptions): FakeDavHandles {
+  const decl: ConnectorManifestDecl = 'decl' in m ? m.decl : m;
+  const compiled = compileManifest(decl, KIT_PUBLIC_HOSTNAME);
+  if (!compiled.ok) throw new Error(`fakeDavHandles: the declaration does not compile: ${JSON.stringify(compiled.problems)}`);
+  const parsedSettings = decl.settings.safeParse(o.settings ?? {});
+  if (!parsedSettings.success) throw new Error('fakeDavHandles: the settings do not parse with the declaration\'s schema');
+  const bound = bindSettings(compiled.manifest, parsedSettings.data);
+  if (!bound.ok) throw new Error(`fakeDavHandles: the settings do not bind: ${JSON.stringify(bound.problems)}`);
+  if (!(decl.egress.http ?? []).some((ep) => ep.auth === 'basic')) throw new Error(`fakeDavHandles: ${decl.id} has no basic HTTP endpoint`);
+
+  const mode = o.mode ?? 'write';
+  const server = o.server;
+  const deadlineMs = o.deadlineMs ?? KIT_DEADLINE_MS;
+  const t = createTestDeps({ dav: server.dav, state: server.state, budgetMs: Math.max(deadlineMs, 1) });
+  const deadlineAt = Date.now() + deadlineMs;
+  const sctx = { ...t.sctx, deadlineAt };
+  const client = new DavClient({
+    egress: t.egress, service: 'caldav', circuit: davCircuitPort(t.deps.state, LEGACY_ACCOUNT, () => secretFingerprint(t.env, 'APPLE_APP_PASSWORD')),
+    log: t.log, sctx,
+  });
+  const recorder = o.recorder;
+  const raised: unknown[] = [];
+  const below = async (req: DavHttpRequest): ReturnType<DavClient['send']> => {
+    try {
+      return await client.send(req.method, req.url, req.headers ?? {}, req.body, req.onRedirect !== undefined ? { onRedirect: req.onRedirect } : undefined);
+    } catch (e) {
+      raised.push(e);
+      throw e;
+    }
+  };
+  const davFetch = recorder === null ? below : recorder.wrap(below);
+  const state = server.state;
+  const callState = createCallState();
+  const budget = { left: 1_000, take(n: number): boolean { if (n > this.left) return false; this.left -= n; return true; }, get remaining(): number { return this.left; } };
+  const instance = createConnectorHandles({
+    decl, checker: bound.checker, account: { ...KIT_ACCOUNT, address: null }, writable: mode === 'write', callKind: mode, settings: parsedSettings.data,
+    transports: { basic: { service: 'caldav', davFetch } },
+    cache: {
+      get: (account: string, key: string) => cacheGetFor(state, account, key),
+      put: (account: string, key: string, value: string, ttlSec: number) => cachePutFor(state, account, key, value, ttlSec),
+      delete: (account: string, key: string) => cacheDeleteFor(state, account, key),
+    },
+    log: t.log, correlationId: t.sctx.correlationId, now: () => Date.now(), deadlineAt, signal: sctx.signal, budget, call: callState,
+    davLegacy: true,
+    recordError: (e: BridgeError) => { raised.push(e); recorder?.record(e); },
+  });
+  const real = instance.handles;
+  const calls: RecordedCall[] = [];
+  const rec = (c: RecordedCall): void => { calls.push(Object.freeze(c)); };
+  const usedAfterEnd: string[] = [];
+  const attempts: string[] = [];
+  const named: CalendarConnectorRequest[] = [];
+  const consoleLines = o.consoleLines ?? [];
+  const answers: CalendarConnectorAnswer[] = [];
+  let ended = false;
+  let requestsAtEnd = 0;
+  const after = (name: string): void => {
+    if (!ended) return;
+    usedAfterEnd.push(name);
+    rec({ kind: name === 'http' ? 'http' : name === 'cache' ? 'cache' : 'imap', name: `h.${name}`, target: null, refused: 'ended' });
+  };
+  const ownString = (req: unknown, k: string): string | null => {
+    const d = typeof req === 'object' && req !== null ? Object.getOwnPropertyDescriptor(req, k) : undefined;
+    return d !== undefined && 'value' in d && typeof d.value === 'string' ? d.value : null;
+  };
+  const handles: ConnectorHandles<unknown> = Object.freeze({
+    account: real.account,
+    settings: real.settings,
+    mode: real.mode,
+    http: Object.freeze(async (req: Parameters<ConnectorHandles['http']>[0]) => {
+      after('http');
+      const route = ownString(req, 'route') ?? '';
+      named.push(Object.freeze({ route, method: ownString(req, 'method') ?? '', host: ownString(req, 'host'), path: ownString(req, 'path') ?? '' }));
+      try {
+        const r = await real.http(req);
+        rec({ kind: 'http', name: route, target: null, refused: null });
+        return r;
+      } catch (e) {
+        rec({ kind: 'http', name: route, target: null, refused: e instanceof BridgeError ? (e.detail.reason ?? e.code) : 'error' });
+        throw e;
+      }
+    }),
+    cache: Object.freeze({
+      get: (k: string) => { after('cache'); return real.cache.get(k); },
+      put: (k: string, v: string, ttl: number) => { after('cache'); return real.cache.put(k, v, ttl); },
+      delete: (k: string) => { after('cache'); return real.cache.delete(k); },
+    }),
+    log: Object.freeze({
+      event: (code: Parameters<ConnectorHandles['log']['event']>[0], f?: Parameters<ConnectorHandles['log']['event']>[1]) => {
+        after('log');
+        attempts.push(describeEvent(code, f));
+        real.log.event(code, f);
+      },
+    }),
+    now: real.now,
+    deadlineAt: real.deadlineAt,
+    signal: real.signal,
+    budget: real.budget,
+  });
+  const world = new DavCallWorld(server, real, callState, t.logs, attempts, consoleLines, answers, named, raised);
+  return {
+    handles, real, calls, world, server, logs: t.logs, usedAfterEnd, mode, writes: createWriteGate(),
+    coreError: recorder === null ? () => undefined : (e: unknown) => recorder.coreError(e),
+    log: t.log, correlationId: t.sctx.correlationId, callState,
+    recordAnswer: (a: CalendarConnectorAnswer): void => { answers.push(Object.freeze({ ...a })); },
+    lateRequests: () => (ended ? server.dav.requests.length - requestsAtEnd : 0),
+    get ended(): boolean { return ended; },
+    end(): Promise<void> {
+      if (!ended) {
+        ended = true;
+        requestsAtEnd = server.dav.requests.length;
+        // As the calendar call entry ends a call: the handles instance, then the recorder.
+        instance.end();
+        recorder?.end();
+      }
+      return Promise.resolve();
+    },
+  };
+}
+
+/** The calendar world of one call: the scripted server, plus the call's state, logs, console, answers and requests. */
+export class DavCallWorld implements CalendarConformanceWorld {
+  constructor(
+    readonly server: ScriptedDavWorld, private readonly real: ConnectorHandles<unknown>, private readonly callState: CallStateWriter,
+    private readonly lines: readonly string[], private readonly attempts: readonly string[], private readonly consoleOut: readonly string[],
+    private readonly answers: readonly CalendarConnectorAnswer[], private readonly named: readonly CalendarConnectorRequest[],
+    private readonly raised: readonly unknown[],
+  ) {}
+
+  addCalendar(s: CalendarWorldCalendarSeed): void { this.server.addCalendar(s); }
+  putEvent(path: string, ics: string): string { return this.server.putEvent(path, ics); }
+  removeEvent(path: string): void { this.server.removeEvent(path); }
+  answer(method: string, path: string, a: Parameters<CalendarConformanceWorld['answer']>[2]): void { this.server.answer(method, path, a); }
+  fault(f: CalendarWorldFault): void { this.server.fault(f); }
+  redirect(r: Parameters<CalendarConformanceWorld['redirect']>[0]): void { this.server.redirect(r); }
+  failAuth(): void { this.server.failAuth(); }
+  etagStyle(s: 'strong' | 'weak-get'): void { this.server.etagStyle(s); }
+  omitPutEtag(on: boolean): void { this.server.omitPutEtag(on); }
+  failCache(op: 'get' | 'put' | 'delete', times: number, kind: 'error' | 'missing-method'): void { this.server.failCache(op, times, kind); }
+  async seedHomeCache(raw: string): Promise<void> {
+    await this.real.cache.put(DAV_HOME_KEY, raw, 86_400);
+    this.server.markCache();
+  }
+  decide(d: { readonly allowed: readonly string[]; readonly mode: 'write' | 'respond'; readonly notify: boolean }): void {
+    this.callState.recordOutbound({ kind: 'attendee', mode: d.mode, allowed: [...d.allowed], notify: d.notify });
+  }
+  backup(): boolean {
+    this.callState.snapshotText();
+    this.callState.markBackedUp();
+    return this.callState.snapshot()?.backedUp === true;
+  }
+  snapshot(): CalendarWorldSnapshot | null {
+    const s = this.callState.snapshot();
+    if (s === null) return null;
+    const r = s.recorded;
+    return Object.freeze({ route: r.route, item: r.item, owner: r.owner, host: r.host, collection: r.collection, path: r.path, etag: r.etag, backedUp: s.backedUp });
+  }
+  /** The recorded text (reading it marks nothing: only backup() calls markBackedUp). */
+  snapshotText(): string | null { return this.callState.snapshotText(); }
+  requests(): readonly CalendarWorldRequest[] { return this.server.requests(); }
+  connectorRequests(): readonly CalendarConnectorRequest[] { return [...this.named]; }
+  cacheOps(): readonly CalendarCacheOp[] { return this.server.cacheOps(); }
+  storedEvent(path: string): { readonly body: string; readonly etag: string } | null { return this.server.storedEvent(path); }
+  raisedBelow(): readonly unknown[] { return [...this.raised]; }
+  logLines(): readonly string[] { return [...this.lines]; }
+  connectorLogAttempts(): readonly string[] { return [...this.attempts]; }
+  consoleLines(): readonly string[] { return [...this.consoleOut]; }
+  connectorAnswers(): readonly CalendarConnectorAnswer[] { return [...this.answers]; }
+  canaries(): readonly string[] { return this.server.canaries(); }
+}

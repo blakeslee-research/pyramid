@@ -29,6 +29,13 @@ export const DAV_REQUEST_HEADERS: readonly ['depth', 'if-match', 'if-none-match'
 export interface DavHttpRequest {
   service: DavService; method: 'PROPFIND' | 'REPORT' | 'GET' | 'PUT' | 'DELETE'; url: string;
   headers?: Record<string, string>; body?: string; timeoutMs: number; maxResponseBytes: number;
+  /**
+   * Optional (D4c-calendar; GATEWAY-CONTRACTS C§23.5): called with each redirect target, after the pin re-validated it and before
+   * it is fetched (the absolute URL, fragment removed). Anything but `true` (a throw included) ends the request with
+   * upstream_unavailable{redirect_rejected} and nothing is sent to that target. Absent: every valid redirect is followed,
+   * as before. The connector handles pass it for write routes only (through DavClient.send).
+   */
+  onRedirect?: (next: string) => boolean;
 }
 export interface DavHttpResponse { status: number; headers: Headers; body: string; finalUrl: string }
 
@@ -293,6 +300,16 @@ function buildEgress(env: Env, cfg: Config, impl?: EgressImpl): Egress {
             }
           }
           if (next === null) throw new BridgeError('upstream_unavailable', { reason: 'redirect_rejected' });
+          const hook = req.onRedirect;
+          if (hook !== undefined) {
+            let allowed = false;
+            try {
+              allowed = typeof hook === 'function' && hook(next.href) === true;
+            } catch {
+              allowed = false;
+            }
+            if (!allowed) throw new BridgeError('upstream_unavailable', { reason: 'redirect_rejected' });
+          }
           url = next;
           continue;
         }
