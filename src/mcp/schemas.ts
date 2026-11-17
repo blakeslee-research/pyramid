@@ -10,7 +10,7 @@ import { isValidTimeZone } from '../core/config';
 import { BridgeError } from '../core/errors';
 import { ID_PATTERNS } from '../core/ids';
 import { LIMITS } from '../core/limits';
-import { legacyCalendarIdFromV2, legacyEventIdFromV2, legacyFolderFromV2, legacyMessageIdFromV2 } from '../gateway/ids';
+import { legacyCalendarIdFromV2, legacyContactIdFromV2, legacyEventIdFromV2, legacyFolderFromV2, legacyMessageIdFromV2 } from '../gateway/ids';
 
 // ---------------------------------------------------------------------------------------------
 // Primitive pieces
@@ -55,7 +55,10 @@ export const CalendarIdListingZ = z.string().regex(ID_PATTERNS.calendar);
  */
 export const EventIdZ = acceptingV2(legacyEventIdFromV2, EventIdListingZ);
 export const CalendarIdZ = acceptingV2(legacyCalendarIdFromV2, CalendarIdListingZ);
-export const ContactIdZ = z.string().regex(ID_PATTERNS.contact);
+/** Today's contact id (`c1.`): the listing twin of ContactIdZ. */
+export const ContactIdListingZ = z.string().regex(ID_PATTERNS.contact);
+/** A contact id: `c1.…`, or `c2.icloud.…` translated to it (src/gateway/ids.ts); the published schema is its twin's. */
+export const ContactIdZ = acceptingV2(legacyContactIdFromV2, ContactIdListingZ);
 export const CursorZ = z.string().regex(ID_PATTERNS.cursor);
 export const Etag = Line(256).min(1);
 export const IdemKey = z.string().regex(/^[A-Za-z0-9_-]{8,64}$/).optional()

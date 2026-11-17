@@ -3,7 +3,8 @@
 // decision). Today's CalDAV code can send three spellings the
 // checker refuses: an escaped unreserved character or a byte sequence that is not UTF-8 in a server-supplied path (R2), a
 // literal percent sign (`%25`) in a path (R4), and Latin-1 characters in the entity tag it echoes in If-Match (R5). The
-// calendar call accepts them exactly as today, behind guards, and nothing else changes:
+// calendar and contacts calls (the only setters of the option, through src/gateway/dav-call.ts) accept them exactly as
+// today, behind guards, and nothing else changes (F: the CardDAV routes, judged exactly as the CalDAV ones):
 //  A. WITHOUT the option the checker is the committed one, byte for byte: a corpus of requests (the recorded equivalence
 //     traffic, and every spelling and guard probe below on every route of five declarations) gives outcomes whose digest
 //     was pinned from the checker BEFORE the option existed.
@@ -1106,5 +1107,135 @@ describe('E. nothing else moves', () => {
     await e.davFetch(dav('/123/calendars/home/abc%2540google.com.ics', { method: 'DELETE', headers: { 'If-Match': '"e1"' } }) as never);
     await e.davFetch(dav('/123/calendars/home/PLAIN-2.ics', { method: 'PUT', headers: { 'Content-Type': 'text/calendar; charset=utf-8', 'If-Match': '"café-1"' }, body: 'BEGIN:VCALENDAR' }) as never);
     expect(cap.records().map((l) => l.code)).toEqual(['path_noncanonical_escape', 'path_percent_invalid', 'path_double_encoding', 'header_value_non_ascii']);
+  });
+});
+
+// =====================================================================================================================
+// F. CardDAV (D4c-contacts). The contacts call sets the option too. legacyPathRule did not change: its rules are per byte,
+// per segment and per whole path and never read the extension or a fixed segment, and the card routes have the calendar
+// routes' shape (`/<digits>/carddavhome/<book>/` for `/<digits>/calendars/<calendar>/`, a `.vcf` item for an `.ics` one,
+// with the same capture classes). These pins re-check the derivations on card paths (routes.ts, the CardDAV paragraph of
+// legacyPathRule's comment).
+describe('F. the CardDAV routes: the option and its guards act on card paths exactly as on calendar paths', () => {
+  const card = (name: string, path: string, o: { legacy?: boolean; headers?: Record<string, string> } = {}): CheckResult => check(name, path, { ...o, b: BEDS.contacts });
+  const ITEM_ROUTES = ['card-get', 'card-etag', 'card-create', 'card-put', 'card-delete'] as const;
+  const BOOK_ROUTES = ['book-list', 'multiget'] as const;
+
+  it.each([
+    ['R2: an escaped unreserved character', '/123/carddavhome/card/%7Euser-1.vcf', '~user-1.vcf', 'path_noncanonical_escape'],
+    ['R2: an escaped letter', '/123/carddavhome/card/%41BC.vcf', 'ABC.vcf', 'path_noncanonical_escape'],
+    ['R2: a Latin-1 byte (not UTF-8)', '/123/carddavhome/card/caf%E9.vcf', 'caf\udce9.vcf', 'path_percent_invalid'],
+    ['R2: lower-case hex of the same byte', '/123/carddavhome/card/caf%e9.VCF', 'caf\udce9.VCF', 'path_percent_invalid'],
+    ['R4: an escaped percent sign', '/123/carddavhome/card/abc%2540google.com.vcf', 'abc%40google.com.vcf', 'path_double_encoding'],
+    ['R4 then R2', '/123/carddavhome/card/a%25%34%31.vcf', 'a%41.vcf', 'path_double_encoding'],
+  ] as const)('%s', (_label, path, item, without) => {
+    expect(ruleOf(card('card-get', path))).toBe(without);
+    const r = card('card-get', path, { legacy: true });
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.url).toBe(`https://contacts.icloud.com${path}`);
+    expect(r.pathname).toBe(path);
+    expect(r.item).toBe(item);
+    expect(r.captures.item!.raw).toBe(path.split('/').at(-1));
+    for (const name of ITEM_ROUTES) expect(ruleOf(card(name, path, { legacy: true })), name).toBe('accepted');
+  });
+
+  it('R2 and R4 in the book capture: the book decodes the same way on the book and item routes, the raw path unchanged', () => {
+    const r = card('card-put', '/123/carddavhome/caf%E9%7E%2540/x.vcf', { legacy: true });
+    expect(r.ok && [r.owner, r.captures.owner!.raw]).toEqual(['caf\udce9~%40', 'caf%E9%7E%2540']);
+    for (const name of BOOK_ROUTES) expect(ruleOf(card(name, '/123/carddavhome/caf%E9%7E%2540/', { legacy: true })), name).toBe('accepted');
+  });
+
+  it('R5: a Latin-1 entity tag in if-match on card-put and card-delete', () => {
+    for (const name of ['card-put', 'card-delete']) {
+      for (const tag of [`"caf${C(0xe9)}-1"`, `W/"${C(0xff)}"`, `"${C(0xa0)}x"`]) {
+        expect(ruleOf(card(name, '/123/carddavhome/card/x.vcf', { headers: { 'if-match': tag } })), tag).toBe('header_value_non_ascii');
+        const r = card(name, '/123/carddavhome/card/x.vcf', { legacy: true, headers: { 'if-match': tag } });
+        expect(r.ok && r.headers['if-match'], tag).toBe(tag);
+      }
+    }
+  });
+
+  it('parity: every corpus segment, in the item, at its end, in the book, and as the book alone, has the same rule on the card routes as on the calendar routes, with and without the option', () => {
+    const pairs = (s: string): readonly (readonly [string, string, string, string])[] => [
+      ['event-get', `/123/calendars/home/${s}.ics`, 'card-get', `/123/carddavhome/card/${s}.vcf`],
+      ['event-get', `/123/calendars/home/x${s}.ics`, 'card-get', `/123/carddavhome/card/x${s}.vcf`],
+      ['event-put', `/123/calendars/${s}/x.ics`, 'card-put', `/123/carddavhome/${s}/x.vcf`],
+      ['event-delete', `/123/calendars/home/${s}x.ics`, 'card-delete', `/123/carddavhome/card/${s}x.vcf`],
+      ['calendar-probe', `/123/calendars/${s}/`, 'book-list', `/123/carddavhome/${s}/`],
+      ['calendar-probe', `/123/calendars/${s}/`, 'multiget', `/123/carddavhome/${s}/`],
+    ];
+    let compared = 0;
+    let added = 0;
+    for (const s of SEGMENTS) {
+      for (const [calRoute, calPath, cardRoute, cardPath] of pairs(s)) {
+        for (const legacy of [false, true]) {
+          const cal = ruleOf(check(calRoute, calPath, { legacy }));
+          const got = ruleOf(card(cardRoute, cardPath, { legacy }));
+          expect(got, `${cardRoute} ${cardPath} legacy=${String(legacy)}`).toBe(cal);
+          compared++;
+          if (legacy && got === 'accepted' && ruleOf(card(cardRoute, cardPath)) !== 'accepted') added++;
+        }
+      }
+    }
+    expect(compared).toBe(SEGMENTS.length * 12);
+    expect(added).toBeGreaterThan(100);
+  });
+
+  it("the guards' probes are refused as the whole book segment, with the rule the calendar segment gets (spellings of '/', '\\\\', '.', '%' and the dot segments a lenient server could read); in the item each has the calendar item's rule", () => {
+    const probes: readonly (readonly [string, string])[] = [
+      ['%C0%AF', 'path_percent_invalid'], ['%E0%80%AE', 'path_percent_invalid'], ['%F0%80%80%AF', 'path_percent_invalid'], ['%C1%9C', 'path_percent_invalid'],
+      ['a%E0@.', 'path_percent_invalid'], ['..%E9', 'path_percent_invalid'], ['%C2a..', 'path_percent_invalid'], ['%E9', 'path_percent_invalid'],
+      ['%252F', 'path_double_encoding'], ['%252E', 'path_double_encoding'], ['%255C', 'path_double_encoding'], ['%25u002e', 'path_double_encoding'],
+      ['%25%2532F', 'path_double_encoding'], ['%2520..', 'path_double_encoding'], ['%25%E92F', 'path_double_encoding'],
+    ];
+    for (const [s, rule] of probes) {
+      for (const name of BOOK_ROUTES) expect(ruleOf(card(name, `/123/carddavhome/${s}/`, { legacy: true })), `${name} ${s}`).toBe(rule);
+      expect(ruleOf(check('calendar-probe', `/123/calendars/${s}/`, { legacy: true })), `calendar ${s}`).toBe(rule);
+      for (const name of ITEM_ROUTES) {
+        expect(ruleOf(card(name, `/123/carddavhome/card/${s}.vcf`, { legacy: true })), `${name} ${s}`)
+          .toBe(ruleOf(check('event-get', `/123/calendars/home/${s}.ics`, { legacy: true })));
+      }
+    }
+  });
+
+  it('enumeration: a stray lead byte in the item or at the end of the book; read with each stray byte and the bytes it announces dropped, an accepted card path still ends in the item\'s final "f", directly in the CardDAV home, and holds no dot segment', () => {
+    const dropAnnounced = (bytes: readonly number[]): string => {
+      let out = '';
+      for (let i = 0; i < bytes.length;) {
+        const b = bytes[i]!;
+        if (b < 0x80) { out += String.fromCharCode(b); i++; continue; }
+        const n = b >= 0xf0 && b <= 0xf4 ? 4 : b >= 0xe0 && b <= 0xef ? 3 : b >= 0xc2 && b <= 0xdf ? 2 : 1;
+        // Every stray byte here is a lead byte followed by ASCII, so it begins no valid sequence: drop it and what it announces.
+        i += n;
+      }
+      return out;
+    };
+    const bytesOf = (p: string): number[] => {
+      const out: number[] = [];
+      for (let i = 0; i < p.length; i++) {
+        if (p[i] === '%') { out.push(parseInt(p.slice(i + 1, i + 3), 16)); i += 2; } else out.push(p.charCodeAt(i));
+      }
+      return out;
+    };
+    const dotLike = (seg: string): boolean => /^\.{1,3}(;.*)?$/.test(seg.trim());
+    const leads = ['C2', 'DF', 'E1', 'EF', 'F1', 'F4', 'E9', 'C3'];
+    let accepted = 0;
+    for (const lead of leads) {
+      for (const shape of [
+        (l: string) => `/123/carddavhome/card/x%${l}.vcf`, (l: string) => `/123/carddavhome/card/xy%${l}z.vcf`, (l: string) => `/123/carddavhome/card/%${l}ab.vcf`,
+        (l: string) => `/123/carddavhome/caf%${l}/x.vcf`, (l: string) => `/123/carddavhome/caf%${l}/abcdef.vcf`, (l: string) => `/123/carddavhome/b%${l}/A.vcf`,
+      ]) {
+        const path = shape(lead);
+        if (ruleOf(card('card-get', path, { legacy: true })) !== 'accepted') continue;
+        accepted++;
+        const read = dropAnnounced(bytesOf(path));
+        expect(read.endsWith('f'), `${path} reads ${read}`).toBe(true);
+        expect(read.startsWith('/123/carddavhome/'), path).toBe(true);
+        expect(read.slice('/123/carddavhome/'.length).split('/').length, `${path} reads ${read}`).toBeLessThanOrEqual(2);
+        expect(read.split('/').some((seg) => seg !== '' && dotLike(seg)), `${path} reads ${read}`).toBe(false);
+      }
+    }
+    expect(accepted).toBe(leads.length * 6);
   });
 });

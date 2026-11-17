@@ -901,3 +901,118 @@ describe('K. the legacy option is core-only: not reachable from the handles, and
     ]);
   });
 });
+
+// =====================================================================================================================
+// L. D4c-contacts: the CardDAV connector's two legacy events, rendered under the option as today's CardDAV lines
+// (the old src/contacts/carddav.ts list() and etagAfterWrite()), each at most once per response the handle returned
+// through a `carddav` transport, outside MAX_LOG_EVENTS; dropped without the option.
+describe('L. the CardDAV legacy lines (card_href_skipped, etag_lookup_failed)', () => {
+  const CARD_HOST = 'p42-contacts.icloud.com';
+  const CARD_SKIPPED = (n: number): string => `{"level":"warn","event":"upstream","upstream":"carddav","reason":"card_href_skipped","count":${n}}`;
+  const ETAG_FAILED = '{"level":"warn","event":"upstream","upstream":"carddav","reason":"etag_lookup_failed"}';
+
+  /** Exactly how the contacts call entry builds a contacts call's handles (src/gateway/dav-call.ts). */
+  function cardBed(o: { readonly davLegacy?: boolean; readonly service?: 'carddav' | 'caldav' } = {}): Bed {
+    const dav = FakeDav.icloud({ user: 'owner@example.com', password: TEST_PASSWORD });
+    dav.putResource(`${dav.addressBookPath}A.vcf`, 'BEGIN:VCARD\r\nVERSION:3.0\r\nUID:A\r\nFN:A\r\nEND:VCARD\r\n', 'text/vcard; charset=utf-8');
+    const t = createTestDeps({ dav });
+    const decl = CONNECTOR_DECLS['icloud-contacts'] as ConnectorManifestDecl;
+    const client = new DavClient({
+      egress: t.egress, service: 'carddav', circuit: davCircuitPort(t.deps.state, LEGACY_ACCOUNT, () => secretFingerprint(t.env, 'APPLE_APP_PASSWORD')),
+      log: t.log, sctx: t.sctx,
+    });
+    const compiled = compileManifest(decl, 'bridge.test');
+    if (!compiled.ok) throw new Error('icloud-contacts does not compile');
+    const bound = bindSettings(compiled.manifest, {});
+    if (!bound.ok) throw new Error('icloud-contacts does not bind');
+    const basic: BasicTransport = {
+      service: o.service ?? 'carddav',
+      davFetch: (req) => client.send(req.method, req.url, req.headers ?? {}, req.body, req.onRedirect !== undefined ? { onRedirect: req.onRedirect } : undefined),
+    };
+    const state = createCallState();
+    const recorded: BridgeError[] = [];
+    const instance = createConnectorHandles({
+      decl, checker: bound.checker, account: { id: 'icloud', address: null, selfAddresses: ['owner@icloud.com'], timeZone: 'UTC' },
+      writable: false, callKind: 'read', settings: {}, transports: { basic }, cache: new FakeCache(), log: t.log, correlationId: t.sctx.correlationId,
+      now: () => Date.now(), deadlineAt: t.sctx.deadlineAt, signal: t.sctx.signal, budget: { take: () => true, remaining: 1 },
+      call: state, ...(o.davLegacy === false ? {} : { davLegacy: true }), recordError: (e) => { recorded.push(e); },
+    });
+    return { dav, t, state, h: instance.handles, instance, recorded, lines: () => t.logs.map((l) => JSON.parse(l) as Record<string, unknown>) };
+  }
+  const bookList = (b: Bed): HttpRequest => ({
+    route: 'book-list', method: 'PROPFIND', host: CARD_HOST, path: b.dav.addressBookPath, headers: { depth: '1', 'content-type': XML }, body: '<x/>',
+  });
+
+  it("with the option (the contacts call): today's two CardDAV lines exactly, nothing else, after a response", async () => {
+    const b = cardBed();
+    await b.h.http(bookList(b));
+    b.t.logs.length = 0;
+    b.h.log.event('card_href_skipped', { count: 2 });
+    b.h.log.event('etag_lookup_failed');
+    expect(b.t.logs).toEqual([CARD_SKIPPED(2), ETAG_FAILED]);
+  });
+
+  it('each at most once per response the handle returned through the carddav transport, none before one; the two codes counted apart', async () => {
+    const b = cardBed();
+    b.h.log.event('card_href_skipped', { count: 1 });   // no response yet
+    b.h.log.event('etag_lookup_failed');                // no response yet
+    await b.h.http(bookList(b));
+    b.t.logs.length = 0;
+    b.h.log.event('card_href_skipped', { count: 3 });
+    b.h.log.event('card_href_skipped', { count: 4 });   // a second for the same response: dropped
+    b.h.log.event('etag_lookup_failed');
+    b.h.log.event('etag_lookup_failed', {});            // a plain empty object is no fields; a second: dropped
+    await b.h.http(bookList(b));
+    b.h.log.event('etag_lookup_failed', {});
+    b.h.log.event('card_href_skipped', { count: 5 });
+    expect(b.t.logs).toEqual([CARD_SKIPPED(3), ETAG_FAILED, ETAG_FAILED, CARD_SKIPPED(5)]);
+  });
+
+  it('outside the per-call cap on connector events', async () => {
+    const b = cardBed();
+    await b.h.http(bookList(b));
+    b.t.logs.length = 0;
+    for (let i = 0; i < MAX_LOG_EVENTS + 5; i++) b.h.log.event('page', { reason: 'truncated' });
+    b.h.log.event('card_href_skipped', { count: 7 });
+    b.h.log.event('etag_lookup_failed');
+    expect(b.t.logs).toHaveLength(MAX_LOG_EVENTS + 2);
+    expect(b.t.logs.slice(-2)).toEqual([CARD_SKIPPED(7), ETAG_FAILED]);
+  });
+
+  it('any other shape is dropped (never rendered another way): a route beside the count, a reason, count 0, a fraction, a string, too large, a getter (never run), an inherited or symbol key, a field on etag_lookup_failed; and after the call ended', async () => {
+    const b = cardBed();
+    await b.h.http(bookList(b));
+    b.t.logs.length = 0;
+    let reads = 0;
+    for (const f of [
+      { route: 'book-list', count: 1 }, { count: 1, reason: 'malformed' }, {}, { count: 0 }, { count: 1.5 }, { count: '1' }, { count: 1_000_001 },
+      { get count() { reads++; return 1; } }, Object.assign(Object.create({ x: 1 }) as object, { count: 1 }), { count: 1, [Symbol('s')]: 1 }, null, 'x',
+    ]) b.h.log.event('card_href_skipped', f as never);
+    for (const f of [{ count: 1 }, { reason: 'x' }, null, 'x', 0, Object.create({ x: 1 }) as object]) b.h.log.event('etag_lookup_failed', f as never);
+    expect(b.t.logs).toEqual([]);
+    expect(reads).toBe(0);
+    b.instance.end();
+    b.h.log.event('card_href_skipped', { count: 1 });
+    b.h.log.event('etag_lookup_failed');
+    expect(b.t.logs).toEqual([]);
+  });
+
+  it('without the option, or over a transport that is not carddav, neither is ever rendered (they are not connector-event codes)', async () => {
+    for (const b of [cardBed({ davLegacy: false }), cardBed({ service: 'caldav' })]) {
+      await b.h.http(bookList(b)).catch(() => undefined);
+      b.t.logs.length = 0;
+      b.h.log.event('card_href_skipped', { count: 2 });
+      b.h.log.event('etag_lookup_failed');
+      expect(b.t.logs).toEqual([]);
+    }
+  });
+
+  it("the multistatus parser's own skip_malformed event on a card route is today's href_skipped line, beside the CardDAV one", async () => {
+    const b = cardBed();
+    await b.h.http(bookList(b));
+    b.t.logs.length = 0;
+    b.h.log.event('skip_malformed', { route: 'book-list', count: 1 });
+    b.h.log.event('card_href_skipped', { count: 2 });
+    expect(b.t.logs).toEqual(['{"level":"warn","event":"upstream","reason":"href_skipped","count":1}', CARD_SKIPPED(2)]);
+  });
+});

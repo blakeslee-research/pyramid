@@ -748,9 +748,9 @@ describe('the imap manifest and its instances', () => {
     expect(imapConnector.decl).toBe(CONNECTOR_DECLS.imap);
     expect(CONNECTORS.imap).toBe(imapConnector);
     expect(Object.isFrozen(imapConnector)).toBe(true);
-    // The two IMAP connectors, the two linked HTTP connectors and (D4c-calendar) the two CalDAV connectors; the CardDAV
-    // connectors have no code yet.
-    expect(Object.keys(CONNECTORS).sort()).toEqual(['caldav', 'gmail-mail', 'graph-mail', 'icloud-calendar', 'icloud-mail', 'imap']);
+    // The two IMAP connectors, the two linked HTTP connectors, (D4c-calendar) the two CalDAV connectors and (D4c-contacts) the two
+    // CardDAV connectors.
+    expect(Object.keys(CONNECTORS).sort()).toEqual(['caldav', 'carddav', 'gmail-mail', 'graph-mail', 'icloud-calendar', 'icloud-contacts', 'icloud-mail', 'imap']);
   });
 
   it('create() makes no request and two instances share no state (each its own methods, each on its own call)', async () => {

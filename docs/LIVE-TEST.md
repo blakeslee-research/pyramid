@@ -385,6 +385,14 @@ Use disposable contacts, ideally one created in Apple Contacts with a custom lab
   - **If it fails:** a missing backup is a safety-net failure; stop deleting and report.
   - Observed: ______________________________
 
+- [ ] **6.6 After the contacts update: everything as before, nothing refused** (all contacts tools; SEC-46, SEC-76, SEC-108, SEC-113)
+  - **Why:** since D4c-contacts ([DEPLOY.md section 24](DEPLOY.md#24-updating-a-live-deployment-d4c-contacts-contacts-category-enforcing)) the contacts tools run on the connector layer, and the request checker refuses contact requests outside its declared list instead of only logging them. Nothing you see should change, apart from the rare refusals DEPLOY.md section 24 lists under "What changes for the caller".
+  - **Do:** before the update, save a `contacts_search` result with no query; after it, repeat the search and compare. Open one contact made in Apple Contacts (`createdByBridge` false). Create a test contact with a **non-ASCII name** (for example "Zoë Müller-Test") and one email, search for it by a part of the name, open it (`createdByBridge` true), add a phone number keeping the email, then try to replace its email with another one on a contact made in Apple Contacts (6.3 step 2, still refused), and finally delete the test contact and look at its backup on `/owner`.
+  - **Expected:** every result as before the update; the non-ASCII name comes back exactly as written, on your devices too; one backup per change and delete; in `wrangler tail`, no `"event":"upstream"` line with a contacts `"route"` (`book-list`, `multiget`, `card-get`, `card-create`, `card-put`, `card-delete`) and a `"code"` such as `route_refused`, `host_refused` or `inspector_refused`.
+  - **If it fails:** a contacts call that worked before now fails, or such a refusal line appears: roll back as DEPLOY.md section 24 says (at once if every contacts call fails) and report the line.
+  - **Not covered here:** an upper-case `.VCF` card name (no test reads one through multiget, [GATEWAY-CONTRACTS.md C§24.5](GATEWAY-CONTRACTS.md#c245-proof-and-its-limits)); if Apple Contacts has any, note whether they appear in a search.
+  - Observed: ______________________________
+
 ## 7. Concurrency, lifetime and Duet
 
 - [ ] **7.1 Connect from Duet** (U-2)

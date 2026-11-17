@@ -512,8 +512,12 @@ export interface HttpResponse {
 
 /** Amendment A-M14 (D4c-mail-3, C§21): `status`, a provider answered a declared route with a non-2xx status the connector
  *  maps to an error (`{route, status}`, status 100..599); the core renders it as the token vault's own line,
- *  `upstream {cid, upstream: <endpoint of the route>, reason: 'status', status}`. */
-export type ConnectorLogCode = 'page' | 'retry' | 'fallback' | 'skip_malformed' | 'probe' | 'mapping_gap' | 'status';
+ *  `upstream {cid, upstream: <endpoint of the route>, reason: 'status', status}`.
+ *  D4c-contacts: `card_href_skipped` (`{count}`) and `etag_lookup_failed` (no fields), the CardDAV connector's two
+ *  legacy events; rendered ONLY under the core's davLegacy option (handles.ts), as today's CardDAV lines, and dropped
+ *  everywhere else (they are not in CONNECTOR_LOG_CODES). */
+export type ConnectorLogCode = 'page' | 'retry' | 'fallback' | 'skip_malformed' | 'probe' | 'mapping_gap' | 'status'
+  | 'card_href_skipped' | 'etag_lookup_failed';
 /** Nothing else is accepted; strings are closed sets or names. */
 export interface SafeLogFields {
   readonly route?: string; readonly status?: number; readonly count?: number; readonly ms?: number;

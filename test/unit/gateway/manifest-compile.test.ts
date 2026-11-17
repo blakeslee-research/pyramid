@@ -558,11 +558,12 @@ describe('limits.requestsPerCall in the registry declarations', () => {
     expect(decl('gmail-mail').limits).toEqual({ concurrency: 5, requestMs: 20_000, maxResponseBytes: 6_291_456, requestsPerCall: 52 });
   });
 
-  it('besides them only the two CalDAV declarations set it, to 1,000 (the iCloud mail, IMAP and contacts handles are unbounded by it, as before)', () => {
+  it('besides them only the two CalDAV and the two CardDAV declarations set it, to 1,000 (the iCloud mail and IMAP handles are unbounded by it, as before)', () => {
     // D4c-calendar: caldav and icloud-calendar set the contract maximum, 1,000 (C§23.7: below it a listing the old code served could be refused).
-    expect(DECLS.filter(([, d]) => d.limits.requestsPerCall !== undefined).map(([id]) => id).sort()).toEqual(['caldav', 'gmail-mail', 'graph-mail', 'icloud-calendar']);
-    for (const id of ['caldav', 'icloud-calendar']) expect(decl(id).limits.requestsPerCall, id).toBe(1000);
-    for (const id of ['icloud-mail', 'imap', 'carddav', 'icloud-contacts']) expect('requestsPerCall' in decl(id).limits, id).toBe(false);
+    // D4c-contacts: carddav and icloud-contacts set it too (a first sync of about 19,000 changed cards is the most one call sends).
+    expect(DECLS.filter(([, d]) => d.limits.requestsPerCall !== undefined).map(([id]) => id).sort()).toEqual(['caldav', 'carddav', 'gmail-mail', 'graph-mail', 'icloud-calendar', 'icloud-contacts']);
+    for (const id of ['caldav', 'icloud-calendar', 'carddav', 'icloud-contacts']) expect(decl(id).limits.requestsPerCall, id).toBe(1000);
+    for (const id of ['icloud-mail', 'imap']) expect('requestsPerCall' in decl(id).limits, id).toBe(false);
   });
 
   it('graph-mail: 66 = the folder walk\'s request cap (60) + the six well-known reads, the largest tool (mail_list_folders)', () => {

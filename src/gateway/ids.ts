@@ -219,3 +219,36 @@ export function legacyCalendarIdFromV2(value: unknown): string | null {
 export function legacyEventIdFromV2(value: unknown): string | null {
   return legacyPathIdFromV2(value, 'event');
 }
+
+// =====================================================================================================================
+// Contact ids: decoded on input only, the contacts twin of the calendar section above
+//
+//   c2.icloud.<P>  P = b64url(utf8 card resource path): today's `c1.` payload byte for byte  -> `c1.` + P
+//
+// Every rule of the calendar twin applies (exact prefix, `icloud` only, today's payload grammar, canonical base64url and
+// valid UTF-8, the DAV path rules, and the first-format id decoding back to the same path), with the ending of a card
+// resource, '.vcf' in any letter case (every id the contacts tools return has such a path). The contacts tools' input
+// schemas (src/mcp/schemas.ts ContactIdZ) translate it before today's schema validates it, so the contacts service sees
+// only the first-format id. Nothing emits this form. `c` is the contacts category module's id kind (restated, not imported).
+
+/** The contact id kind decoded here, with its letter (the contacts category module's id kind). */
+export const V2_CONTACT_ID_KINDS: { readonly contact: 'c' } = freeze({ contact: 'c' } as const);
+
+const CONTACT_GLOBAL_ID = /^c2\.icloud\.([A-Za-z0-9_-]{4,1400})$/;
+const CONTACT_PATH_END = /\.vcf$/i;
+
+/** The first-format contact id (`c1.`) that `c2.icloud.<b64url(path)>` stands for, or null. */
+export function legacyContactIdFromV2(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > MAX_CALENDAR_GLOBAL_ID_CHARS) return null;
+  const m = regExpExec(CONTACT_GLOBAL_ID, value);
+  if (m === null) return null;
+  const payload = m[1] ?? '';
+  const path = canonicalText(payload);
+  if (path === null || !isValidPath(path) || !regExpTest(CONTACT_PATH_END, path)) return null;
+  const id = `c1.${payload}`;
+  try {
+    return regExpTest(ID_PATTERNS.contact, id) && decodePathId('c1', id) === path ? id : null;
+  } catch {
+    return null;
+  }
+}

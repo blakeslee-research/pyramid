@@ -21,7 +21,7 @@ import { LEGACY_CACHE_KEYS as STATE_LEGACY_CACHE_KEYS } from '../../../src/state
 const RAW: Record<string, string> = {
   ...import.meta.glob('/src/gateway/handles.ts', { query: '?raw', import: 'default', eager: true }),
   ...import.meta.glob('/src/core/egress.ts', { query: '?raw', import: 'default', eager: true }),
-  ...import.meta.glob('/src/contacts/carddav.ts', { query: '?raw', import: 'default', eager: true }),
+  ...import.meta.glob('/src/categories/contacts/index.ts', { query: '?raw', import: 'default', eager: true }),   // D4c-contacts: the multiget fan-out moved here from src/contacts/carddav.ts
   ...import.meta.glob('/src/calendar/*.ts', { query: '?raw', import: 'default', eager: true }),
   ...import.meta.glob('/src/protocols/dav/discovery.ts', { query: '?raw', import: 'default', eager: true }),
   ...import.meta.glob('/src/gateway/sessions/imap.ts', { query: '?raw', import: 'default', eager: true }),
@@ -49,7 +49,7 @@ describe('restated constants agree', () => {
   });
 
   it('DAV concurrency: contacts declare today\'s MAX_IN_FLIGHT; calendar declares 1 and today\'s calendar code never fans out', () => {
-    const m = /const MAX_IN_FLIGHT = (\d+);/.exec(src('/src/contacts/carddav.ts'));
+    const m = /const MAX_IN_FLIGHT = (\d+);/.exec(src('/src/categories/contacts/index.ts'));
     expect(m).not.toBeNull();
     const inFlight = Number(m![1]);
     for (const id of ['carddav', 'icloud-contacts']) expect(CONNECTOR_DECLS[id as 'carddav'].limits.concurrency, id).toBe(inFlight);

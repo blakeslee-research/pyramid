@@ -4,16 +4,17 @@
 // closed), so a missing registration would refuse every calendar write: this test finds it before a deploy does.
 //
 // The declarations are read through the registry module (CONNECTOR_DECLS), so a connector added there is covered without
-// editing this file. One name is known to be pending: `vcard-contact`, which the CardDAV declarations already name and
-// whose inspector arrives with the contacts step; it is pinned below and must leave the list the day it is registered.
+// editing this file. No name is pending any more: `vcard-contact`, which the CardDAV declarations name, shipped with D4c-contacts
+// (the PENDING list below is empty and must stay so: a name may be listed there only until its inspector is registered).
 import { describe, expect, it } from 'vitest';
 import { icsParticipantsInspector } from '../../../src/categories/calendar/inspect';
+import { vcardContactInspector } from '../../../src/categories/contacts/inspect';
 import type { ConnectorManifestDecl, RouteSpec } from '../../../src/gateway/contract';
 import { createInspectorRegistry, INSPECTORS } from '../../../src/gateway/inspect';
 import { CONNECTOR_DECLS } from '../../../src/gateway/registry';
 
 /** Names a declaration uses before their inspector ships, with the step that ships it. Nothing else may be here. */
-const PENDING: Readonly<Record<string, string>> = { 'vcard-contact': 'the contacts step (D4c-contacts)' };
+const PENDING: Readonly<Record<string, string>> = {};
 
 interface Use { connector: string; route: string; name: string; via: 'inspect' | 'snapshot.parse' }
 
@@ -60,10 +61,10 @@ describe('inspector names in real connector declarations', () => {
     }
   });
 
-  it('the calendar inspector export alone satisfies every calendar name (a registry built from it here)', () => {
-    const local = new Set(createInspectorRegistry([icsParticipantsInspector]).ids);
+  it('the calendar and contacts inspector exports alone satisfy every name in use (a registry built from them here)', () => {
+    const local = new Set(createInspectorRegistry([icsParticipantsInspector, vcardContactInspector]).ids);
     const calendarNames = new Set(USES.filter((u) => !(u.name in PENDING)).map((u) => u.name));
     for (const n of calendarNames) expect(local.has(n), n).toBe(true);
-    expect([...calendarNames]).toEqual(['ics-participants']);
+    expect([...calendarNames].sort()).toEqual(['ics-participants', 'vcard-contact']);
   });
 });

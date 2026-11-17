@@ -42,7 +42,7 @@ export const CONNECTOR_BASES: Readonly<Partial<Record<ConnectorDeclId, Connector
 // =====================================================================================================================
 // The category registry and the full connector map (C§2.4 `CATEGORIES`, `CONNECTORS`; D4c-mail plan §1.4).
 //
-// CATEGORIES holds the category modules: the mail and the calendar modules (contacts arrives with its own deploy).
+// CATEGORIES holds the category modules: the mail, calendar and contacts modules.
 // CONNECTORS holds each connector's FULL manifest (contract amendment B1: what the kit's defineConnector returns, the
 // declaration kept by identity beside `capabilities` and `create`), keyed by connector id and typed per id: an entry must
 // be built over that id's own declaration (its type is the declaration's literal type) and implement its category's
@@ -59,24 +59,28 @@ export const CONNECTOR_BASES: Readonly<Partial<Record<ConnectorDeclId, Connector
 // random value.
 import type { AnyConnectorManifest, CapabilityFor, CategoryName, ConnectorManifest } from './contract';
 import type { CalendarConnector } from '../categories/calendar/dto';
+import type { ContactsConnector } from '../categories/contacts/dto';
+import { contactsModule } from '../categories/contacts/module';
 import { calendarModule } from '../categories/calendar/module';
 import type { MailConnector } from '../categories/mail/dto';
 import { mailModule } from '../categories/mail/module';
 import { hasOwnProperty } from '../core/intrinsics';
 import { caldavConnector } from '../connectors/caldav/index';
+import { carddavConnector } from '../connectors/carddav/index';
 import { gmailMailConnector } from '../connectors/gmail-mail/index';
 import { graphMailConnector } from '../connectors/graph-mail/index';
 import { icloudCalendarConnector } from '../connectors/icloud-calendar/index';
+import { icloudContactsConnector } from '../connectors/icloud-contacts/index';
 import { icloudMailConnector } from '../connectors/icloud-mail/index';
 import { imapConnector } from '../connectors/imap/index';
 
 /** Category id → its module (deep-frozen by defineCategory, except its schemas; a module carries no conformance suite,
  *  amendment E11, C§20.6). */
-export const CATEGORIES = Object.freeze({ mail: mailModule, calendar: calendarModule } as const);
+export const CATEGORIES = Object.freeze({ mail: mailModule, calendar: calendarModule, contacts: contactsModule } as const);
 
 /** The connector interface of a category: mail's and the calendar's in this deploy. Contacts has none until its module
  *  exists, so no entry of its connectors can be typed (and so added) before then. */
-export type ConnectorInterfaceOf<C extends CategoryName> = C extends 'mail' ? MailConnector : C extends 'calendar' ? CalendarConnector : never;
+export type ConnectorInterfaceOf<C extends CategoryName> = C extends 'mail' ? MailConnector : C extends 'calendar' ? CalendarConnector : C extends 'contacts' ? ContactsConnector : never;
 /** What CONNECTORS[K] holds: defineConnector's result over K's own declaration, implementing its category's interface. */
 export type ConnectorEntry<K extends ConnectorDeclId> = ConnectorManifest<
   (typeof CONNECTOR_DECLS)[K]['category'], ConnectorInterfaceOf<(typeof CONNECTOR_DECLS)[K]['category']>,
@@ -92,6 +96,8 @@ export const CONNECTORS: ConnectorTable = Object.freeze({
   'gmail-mail': gmailMailConnector,
   'icloud-calendar': icloudCalendarConnector,
   caldav: caldavConnector,
+  'icloud-contacts': icloudContactsConnector,
+  carddav: carddavConnector,
 } satisfies ConnectorTable);
 
 /** The full manifest of connector `id`, or undefined: an id with no code yet, an unknown id, or a key that is not an own

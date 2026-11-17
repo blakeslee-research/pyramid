@@ -557,7 +557,8 @@ D4c-mail-4", "Not closed by D4c-mail-3" and "Not closed by D4c-mail-2" above sta
   that was not written, nor a `.` or `..` segment; and the write binding compares the raw request path of an overwrite, so
   two spellings never bind as one. The old client sent exactly these bytes to the same server.
 - **Contacts are still observed, not enforced**: every CardDAV request still goes out after the observe decorator's
-  check, with no handle, snapshot binding or `vcard-contact` inspector (D4c-contacts).
+  check, with no handle, snapshot binding or `vcard-contact` inspector (D4c-contacts). *(2026-11-17: closed by
+  D4c-contacts; see the status note after SEC-77 and "Not closed by D4c-contacts" below.)*
 - **Never exercised on the live deployment:** `calendar_respond`, a real send, a message over 4 MiB, and linked work
   accounts (LIVE-TEST.md). `calendar_respond` runs through the same snapshot, binding, backup and inspector as the update.
   No conformance case records a response decision: the respond rule is proven by the inspector's unit tests and by the
@@ -572,6 +573,25 @@ D4c-mail-4", "Not closed by D4c-mail-3" and "Not closed by D4c-mail-2" above sta
   listing fail (whether a sender can cause such an address through an invitation is unknown); dot look-alike characters
   in valid UTF-8 escapes are accepted on every calendar route; a read redirected to the contacts host is fetched with the
   owner's credentials before the client rejects the answer (a foreign host is refused before any fetch).
+
+*Not closed by D4c-contacts* (each also in C§24.8 and in D§18 under "Left by D4c-contacts"; the items above stay open,
+except the one marked closed):
+
+- **The inspector's stated limit** (C§24.3): FN, N, NICKNAME and ORG are not inspected (the old code rewrites N and ORG
+  on a foreign card and drops duplicate FN or NICKNAME lines behind an empty first one, so no byte rule holds); the
+  category's add-only code and its tests protect them. There are no hidden-line rules, because a contact write sends
+  nothing to anyone and every later reader parses the card with the same parser. On a card the gateway created only the
+  provenance rule applies.
+- **The provenance marker is still the old one**: a create writes `X-ICLOUD-MCP-BRIDGE:1`, not `X-PYRAMID-CREATED:1`,
+  which moves to the tool-surface step (SEC-113). Both are recognized forever, so nothing weakens.
+- **The refused request shapes** (C§24.4): a card the server lists under a refused name appears in `contacts_search`
+  (the checker inspects the multiget's target, not the hrefs in its body) but cannot be read, updated or deleted; a
+  cached home of another path shape fails every call that reads it for up to 24 hours (shared with calendar, owed).
+- **The quota is charged before the etag comparison** (build decision 3). (A C1 control in an entity tag cannot reach a
+  contacts write: the client's tag argument rejects it and the DAV client drops a server tag that holds one.)
+- **The legacy spellings' residual risk** (above) holds for CardDAV paths as well; the guards are the same.
+- **The generic `carddav` connector is bound to nothing** (P8).
+- **Closed:** "Contacts are still observed, not enforced" (above).
 
 ---
 
@@ -862,7 +882,8 @@ consulted; the client gets `internal` with reason `route_refused` or `host_refus
 (at most one per route and rule, 16 per call). Discovered partition hosts are admitted by the declared host pattern and
 every final address is re-validated; the egress pin stays the outer layer. **Findings R2, R4 and R5 are decided for
 CalDAV:** the three legacy spellings are accepted for calendar requests only, through a core-only checker option that only
-the calendar call entry turns on (never the observe decorator, never contacts, unreachable from a connector), behind
+the calendar call entry turns on (never the observe decorator, unreachable from a connector; *since D4c-contacts the
+contacts call entry turns it on too, for CardDAV, see the status after D4c-calendar*), behind
 guards under which no accepted path holds an encoded separator, dot or control character, or an overlong form, and no
 reading of it, lenient or not, finds a `/` or `\` that was not written, nor a `.` or `..` segment (what the guards do not
 guarantee is under "Not closed by D4c-calendar"); an `if-match` holding a C1 control is refused. **Five request shapes
@@ -875,6 +896,28 @@ equality; reads follow redirects as before. At most one request
 is in flight and at most 1,000 are accepted per call. *Tests:* `test/unit/gateway/routes-dav-spellings.test.ts`,
 `calendar-decorator.test.ts`, `handles-snapshot.test.ts`, `calendar-call.test.ts`, the calendar conformance cases
 (C§23.8) and the calendar comparison (C§23.9). **Remains:** enforcement for CardDAV (D4c-contacts) and the findings there.
+
+*Status after D4c-contacts (2026-11-17; enforcing for CardDAV).* **Enforced now for every CardDAV request of the four
+contacts tools** (C§24.4), in the same way as for CalDAV: each exists only as a connector's `h.http` call on the
+`icloud-contacts` connector, checked by the handle before the concurrency slot, the deadline and the transport; a refusal
+is `internal` with reason `route_refused` or `host_refused` and the same closed warn line. The retained live logs of
+2026-11-11 to 2026-11-17 show 23 contacts calls, all ok, and no would-refuse line. **Findings R2, R4 and R5 are decided
+for CardDAV** exactly as for CalDAV: the contacts call entry also turns on the core-only legacy option (still never the
+observe decorator, unreachable from a connector), behind the same guards. **Write binding:** `card-put` and `card-delete`
+are bound to the snapshot recorded in the call (item, owner, host, collection, raw path, strong entity tag, `*` refused,
+backup taken first); a create uses `If-None-Match: *` and the category checks the created path equals book + UID +
+`.vcf`; the edited and backed-up body is the core-recorded snapshot, never a connector return; each hop of a redirected
+write is re-checked. **The `vcard-contact` inspector** (SEC-46, SEC-113; C§24.3) refuses an update body that is not an
+editable card, whose provenance lines differ from the snapshot's, or (on a card the gateway did not create) that drops or
+changes an email, phone, URL, address, IMPP or UID line; it is deliberately minimal and does not inspect FN, N, NICKNAME
+or ORG. **Request shapes the old code sent that are now refused:** a cached home of another path shape, an id that
+decodes to a path outside the declared shapes or to a guarded name, a write redirected elsewhere, a write read without an
+entity tag (`etag_missing`), and more than 1,000 requests in one call (a C1 control in an entity tag, refused for
+calendar, cannot reach a contacts write, and the comparison's class for it stays at zero). At most two
+requests are in flight. *Tests:* `contacts-decorator.test.ts`, `contacts-call.test.ts`, `routes-dav-spellings.test.ts`,
+`handles-snapshot.test.ts`, the contacts conformance cases and the contacts comparison (C§24.5). This closes the
+"Remains" of the D4c-mail-3 and D4c-calendar status notes above and the CardDAV halves of the snapshot-binding and
+redirect items under SEC-86 and SEC-108; **what remains** is "Not closed by D4c-contacts".
 
 **SEC-77. Owner-configured hosts (P4c for manifest hosts and host patterns, which SEC-98 builds on; P8 for hosts
 from config).** Every host from config, from a manifest, or matched by a manifest pattern
@@ -1563,6 +1606,7 @@ every DAV write route that lists `if-match` or `if-none-match` declares the matc
 (an overwrite through the create route is refused with no egress call). **Remains:** snapshot recording, the `ctx.backup`
 mark and its inheritance on a re-read, and the `If-Match` comparison with the recorded snapshot's etag: D4c-calendar
 (CalDAV) and D4c-contacts (CardDAV). That comparison must also refuse `if-match: *`, which satisfies a `'match'` route today.
+*(2026-11-17: built for both, C§23.5, C§24.2.)*
 
 *Status after D4c-0a (the etag fix, a standalone deploy between D4c-0 and D4c-mail-1).* Not overwriting a concurrent change
 rests on an etag precondition, and on iCloud it was not satisfiable: a direct read could answer a weak tag (`W/"x"`)
@@ -1584,7 +1628,8 @@ unconditionally; a create still sends `If-None-Match: *`. *Test:* `test/unit/dav
 refused before any request"). One consequence: the client's own etag is no longer sent to the server, so a stale client
 etag is stopped by the bridge's comparison, and the server's `If-Match` guards only the window between the read and the
 write. **Remains:** the comparison with the recorded snapshot's etag that D4c-calendar and D4c-contacts owe (above) must
-use this same `sameEtagVersion`, not a string comparison, and must still refuse `*`.
+use this same `sameEtagVersion`, not a string comparison, and must still refuse `*`. *(2026-11-17: built for CalDAV in
+D4c-calendar and for CardDAV in D4c-contacts, C§23.5, C§24.2.)*
 
 *Added after the review of the D4c-0 build: no manifest can declare an unconditional overwrite or delete.* The first
 version of the compile rules fired `overwrites_unconditional` only when a route set `overwrites` itself, and left
@@ -1619,7 +1664,10 @@ Each hop of a redirected write is re-checked against the route and the binding (
 and collection), `test/unit/gateway/calendar-call.test.ts` (the backup order and its refusals), the conformance cases
 `cal.refuse.no-backup`, `cal.refuse.other-tag`, `cal.refuse.other-host`, `cal.refuse.other-collection-spelling`,
 `cal.redirect.partition` and `cal.redirect.other-path`. **Remains:** CardDAV (D4c-contacts); refusing `*` before the
-quota (left by D4c-0a; the connector and the handle refuse it before the wire).
+quota (left by D4c-0a; the connector and the handle refuse it before the wire). *(2026-11-17: built for CardDAV in
+D4c-contacts with the same rules; its conformance cases are `con.refuse.no-backup`, `con.refuse.no-snapshot`,
+`con.refuse.other-item-or-tag`, `con.redirect.partition` and `con.redirect.other-path`, C§24.2. The quota still comes
+first.)*
 
 **SEC-109. Manifest scan (P4c).** No registered manifest declares a route reaching sending, permanent deletion,
 mailbox settings, rules or filters, forwarding, delegation, send-as, calendar ACLs or settings, or subscriptions (the
@@ -1691,9 +1739,11 @@ multi-account phase; the v4 migration test with an unexpected legacy linked-acco
 **SEC-113. Contact provenance markers (P0 for the reader, P4c for the writer).** A card counts as created by the
 gateway iff it has an ungrouped line named `X-ICLOUD-MCP-BRIDGE` or `X-PYRAMID-CREATED` (case-insensitive) whose value
 is `1` after unescaping and trimming; every build from D0 on recognizes both, forever (decision 28). From D4c-contacts,
-create writes `X-PYRAMID-CREATED:1` and never the old marker. No update adds, removes or changes a provenance line on
+create writes `X-PYRAMID-CREATED:1` and never the old marker *(2026-11-17: not yet; D4c-contacts left the writer
+unchanged, so a create still writes `X-ICLOUD-MCP-BRIDGE:1`, and the rename moves to the tool-surface step, C§24.6)*. No
+update adds, removes or changes a provenance line on
 any card, so a card the gateway did not create can never gain a marker and an old-marker card keeps its marker; the
-`vcard-contact` inspector refuses an update body whose provenance lines differ from the recorded snapshot's. *Test:*
+`vcard-contact` inspector (built in D4c-contacts, C§24.3) refuses an update body whose provenance lines differ from the recorded snapshot's. *Test:*
 `unit/contacts/provenance-marker.test.ts` for the D0 reader (both markers, grouped and wrong-value lines, case variants),
 then `unit/contacts/vcard-map.test.ts` and `unit/contacts/protection.test.ts` for the writer (they stay at their paths behind the P4a shims and move with the category phase); a reader test
 running the D4c-calendar build's reader over a card written by the D4c-contacts writer (gateway-created); the contacts
@@ -1789,7 +1839,7 @@ end-to-end test (C§22.8).
 | Unanchored or over-broad host patterns | anchored compilation, literal suffixes, SEC-77 on every match (SEC-98) |
 | A rollback of the deploy that accepts v2 props exposes everything to a narrowed grant | accept-implies-enforce, 401 in every earlier build (SEC-92) |
 | The pre-tag (v1) authorization keeps an unscoped view after tag scoping ships | the owner reconnects with a tag choice right after D7b; D7c refuses v1; each P7 step rolls back by one step (SEC-92, D§11.6) |
-| A rollback makes gateway-created contacts look foreign, or an update makes a foreign contact look gateway-created | reader of both markers from D0, writer from D4c-contacts; markers written only on create (SEC-113) |
+| A rollback makes gateway-created contacts look foreign, or an update makes a foreign contact look gateway-created | reader of both markers from D0, writer of the new marker later than D4c-contacts (2026-11-17: moved to the tool-surface step); markers written only on create (SEC-113) |
 | A rollback followed by a roll-forward locks the owner out | tolerant reader that never writes downward; re-runnable migrations (SEC-91) |
 | A new Worker calls a Durable Object running older code | methods before callers; `stateCall`; immediate code updates on deploy and on rollback (SEC-105) |
 | Declaring accounts silently drops today's safety variables | restrictive legacy layer (SEC-102) |
@@ -1856,7 +1906,8 @@ These remain after the design and are accepted explicitly:
 
 The contacts provenance marker is not renamed in P10 and is never renamed: new cards carry the new marker
 `X-PYRAMID-CREATED:1` from D4c-contacts (its reader ships in D0, reader before writer), and the old marker stays
-recognized forever (§6.2, SEC-113, decision 28).
+recognized forever (§6.2, SEC-113, decision 28). *(2026-11-17: D4c-contacts did not ship the writer; new cards still
+carry the old marker until the tool-surface step.)*
 
 ### 6.2 Never renamed
 
@@ -1864,8 +1915,8 @@ recognized forever (§6.2, SEC-113, decision 28).
 |---|---|
 | the seal salt `'icloud-mcp-bridge/linked-accounts'` (`src/gateway/oauth/seal.ts:19`), the template `` `${purpose}-v1` `` and the purposes `seal`, `link-state` (`seal.ts:31`, `seal.ts:35`) | sealed tokens and in-flight link states become unreadable |
 | `STATE_OBJECT_NAME 'bridge-state-v1'` (`src/core/state.ts:107`) and the class `BridgeState` | a new name is an empty object: passkeys, audit, backups and counters would be lost |
-| recognition of the `X-ICLOUD-MCP-BRIDGE:1` vCard marker (`src/protocols/vcard/vcard-map.ts:12`); it must never stop being recognized, although new cards carry `X-PYRAMID-CREATED:1` | every card created before D4c-contacts carries only the old marker and would otherwise look foreign and become add-only (decision 28, SEC-113) |
-| the `X-PYRAMID-CREATED:1` vCard marker | every card created from D4c-contacts on carries it |
+| recognition of the `X-ICLOUD-MCP-BRIDGE:1` vCard marker (`src/protocols/vcard/vcard-map.ts:12`); it must never stop being recognized, although new cards carry `X-PYRAMID-CREATED:1` once its writer ships | every card created before that writer ships carries only the old marker and would otherwise look foreign and become add-only (decision 28, SEC-113) |
+| the `X-PYRAMID-CREATED:1` vCard marker | every card created from the step that ships its writer on carries it (planned for D4c-contacts, moved to the tool-surface step on 2026-11-17) |
 | `OWNER_USER_ID` (`src/auth/provider.ts:10`) | part of the grant keys `grant:<userId>:…` in KV |
 | the account id `icloud` | the storage alias (circuit, quotas, leases, cache, card index, idempotency keys, NULL account columns) depends on it |
 | the secret names (`APPLE_APP_PASSWORD`, `M365_CLIENT_SECRET`, `GMAIL_CLIENT_SECRET`, `LINKED_TOKEN_KEY`, `SETUP_TOKEN`) | the owner would have to re-set them; synthesis and the example config reference them |

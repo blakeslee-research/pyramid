@@ -510,3 +510,51 @@ describe('second-format calendar and event ids (input only)', () => {
   });
 });
 const SEED_CAL = 0x5eedca1e;
+
+// =====================================================================================================================
+// Second-format contact ids (input only): `c2.icloud.<b64url(path)>` → today's `c1.` id of the same path. The same strictness
+// as the calendar twin above (exact prefix, icloud only, today's payload grammar, canonical base64url, valid UTF-8, the DAV
+// path rules, the first-format id decoding back to the path), with the ending of a card, '.vcf' in any letter case.
+import { contactsModule } from '../../../src/categories/contacts/module';
+import { legacyContactIdFromV2, V2_CONTACT_ID_KINDS } from '../../../src/gateway/ids';
+
+describe('second-format contact ids (input only)', () => {
+  const BOOK = '/123/carddavhome/card/';
+  const c2 = (path: string): string => `c2.icloud.${enc(path)}`;
+  const LONGEST = `/${'c'.repeat(1045)}.vcf`;
+
+  it('the kind letter is the contacts category module\'s id kind', () => {
+    expect(V2_CONTACT_ID_KINDS).toEqual({ contact: contactsModule.idKinds.contact!.letter });
+    expect(V2_CONTACT_ID_KINDS).toEqual({ contact: 'c' });
+    expect(Object.isFrozen(V2_CONTACT_ID_KINDS)).toBe(true);
+  });
+
+  const cards: readonly [string, string][] = [
+    ['a plain card', `${BOOK}C2.vcf`], ['an upper-case extension', `${BOOK}X.VCF`], ['an escaped space', `${BOOK}a%20b.vcf`], ['a bridge-created name', `${BOOK}ABCDEF01-2345-4678-9ABC-000000000001.vcf`],
+    ['an escaped non-ASCII byte', `${BOOK}caf%E9.vcf`], ['the longest a first-format id holds', LONGEST],
+  ];
+  it.each(cards)('%s maps to today\'s c1. id of the same path', (_l, path) => {
+    const legacy = legacyContactIdFromV2(c2(path));
+    expect(legacy).toBe(calEncodePath('c1', path));
+    expect(legacy).toBe(`c1.${enc(path)}`);
+    expect(ID_PATTERNS.contact.test(legacy!)).toBe(true);
+    expect(calDecodePath('c1', legacy!)).toBe(path);
+    expect(legacyCalendarIdFromV2(c2(path))).toBeNull();
+    expect(legacyEventIdFromV2(c2(path))).toBeNull();
+  });
+
+  it('refuses everything else, and never throws', () => {
+    expect(enc(LONGEST)).toHaveLength(1400);
+    const refused: unknown[] = [
+      c2(`/${'c'.repeat(1046)}.vcf`), `c2.m365.${enc(`${BOOK}a.vcf`)}`, `c2.gmail.${enc(`${BOOK}a.vcf`)}`, c2(`${BOOK}a.txt`), c2(BOOK), c2(`${BOOK}../a.vcf`),
+      c2(`${BOOK}a.vcf`.slice(1)), `${c2(`${BOOK}a.vcf`)}=`, `${c2(`${BOOK}a.vcf`)}.`, `C2.icloud.${enc(`${BOOK}a.vcf`)}`, `c2.ICLOUD.${enc(`${BOOK}a.vcf`)}`,
+      'c2.icloud.!!!!', 'c2.icloud.', 'c2.icloud.abc', `e2.icloud.${enc(`${BOOK}a.vcf`)}`, `k2.icloud.${enc(`${BOOK}a.vcf`)}`, `c1.${enc(`${BOOK}a.vcf`)}`,
+      '', 5, null, undefined, {}, [], 'c2.icloud.'.padEnd(5000, 'A'),
+    ];
+    for (const v of refused) {
+      let r: string | null = 'unset';
+      expect(() => { r = legacyContactIdFromV2(v); }, String(v)).not.toThrow();
+      expect(r, String(v).slice(0, 60)).toBeNull();
+    }
+  });
+});

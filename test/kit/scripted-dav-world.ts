@@ -25,6 +25,7 @@
 import type {
   CalendarCacheOp, CalendarWorldCalendarSeed, CalendarWorldFault, CalendarWorldRequest, CalendarWorldSeed,
 } from '../../src/categories/calendar/conformance';
+import type { ContactsWorldSeed } from '../../src/categories/contacts/conformance';
 import { BridgeError } from '../../src/core/errors';
 import { FakeDav } from '../fakes/fake-dav';
 import { FakeState } from '../fakes/fake-state';
@@ -49,12 +50,18 @@ export class ScriptedDavWorld {
   private readonly failedAt = new Set<number>();
   private readonly pendingFailures: Record<'cacheGet' | 'cachePut' | 'cacheDelete', number> = { cacheGet: 0, cachePut: 0, cacheDelete: 0 };
 
-  constructor(seed: CalendarWorldSeed, o: { readonly now?: () => number } = {}) {
+  constructor(seed: CalendarWorldSeed | ContactsWorldSeed, o: { readonly now?: () => number } = {}) {
     this.dav = FakeDav.icloud({ user: DAV_WORLD_USER, password: TEST_PASSWORD });
     this.state = new FakeState(o.now !== undefined ? { now: o.now } : {});
     this.planted = [...seed.canaries];
-    for (const c of seed.calendars) this.addCalendar(c);
-    for (const e of seed.events) this.dav.putResource(e.path, e.ics);
+    if ('cards' in seed) {
+      // D4c-contacts: the address books and cards of a contacts seed (the iCloud layout's own book `card/` is already there).
+      for (const b of seed.books) this.dav.addCollection(b.path, b.displayname !== null ? { displayname: b.displayname } : {}, 'addressbook');
+      for (const c of seed.cards) this.dav.putResource(c.path, c.vcf, c.contentType);
+    } else {
+      for (const c of seed.calendars) this.addCalendar(c);
+      for (const e of seed.events) this.dav.putResource(e.path, e.ics);
+    }
     this.dav.requests.length = 0;
     this.watchState();
   }

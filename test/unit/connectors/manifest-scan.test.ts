@@ -30,6 +30,7 @@ const IDS = DECLS.map(([id]) => id);
  */
 const CONNECTOR_CODE_FILES: readonly string[] = [
   'src/connectors/caldav/index.ts', 'src/connectors/icloud-calendar/index.ts', // D4c-calendar: the two CalDAV connectors' code
+  'src/connectors/carddav/index.ts', 'src/connectors/icloud-contacts/index.ts', // D4c-contacts: the two CardDAV connectors' code
   'src/connectors/gmail-mail/index.ts', 'src/connectors/graph-mail/index.ts', 'src/connectors/icloud-mail/index.ts', 'src/connectors/imap/index.ts',
 ];
 /** The manifests: exactly one `manifest.ts` per registered connector. */
@@ -42,7 +43,7 @@ const EXPORT_NAMES: Readonly<Record<string, string>> = {
 const routesOf = (d: ConnectorManifestDecl): readonly RouteSpec[] => (d.egress.http ?? []).flatMap((e) => e.routes);
 
 describe('the manifest files pass the connector rules as they stand', () => {
-  it('src/connectors/ holds exactly one manifest.ts per registered connector, the index.ts of the two IMAP, the two linked HTTP and the two CalDAV connectors, and nothing else', () => {
+  it('src/connectors/ holds exactly one manifest.ts per registered connector, the index.ts of the two IMAP, the two linked HTTP, the two CalDAV and the two CardDAV connectors, and nothing else', () => {
     expect(IDS).toHaveLength(8);
     expect([...ALL_CONNECTOR_FILES.keys()].sort()).toEqual([...IDS.map((id) => `src/connectors/${id}/manifest.ts`), ...CONNECTOR_CODE_FILES].sort());
     expect([...MANIFEST_FILES.keys()].sort()).toEqual(IDS.map((id) => `src/connectors/${id}/manifest.ts`).sort());

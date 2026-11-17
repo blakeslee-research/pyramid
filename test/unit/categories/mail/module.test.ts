@@ -232,6 +232,15 @@ describe('mail category: its importers outside the category, and what of it the 
       'src/categories/calendar/module': ['src/gateway/registry.ts'],
       'src/categories/calendar/ops/get': ['src/calendar/service.ts'], 'src/categories/calendar/ops/list': ['src/calendar/service.ts'],
       'src/categories/calendar/ops/write': ['src/calendar/service.ts'],
+      // D4c-contacts: the same for the contacts category (the contacts call entry validates connector errors with the data
+      // model; the registry and the CardDAV connector's code use its types only), the module (the contacts call entry, which
+      // takes its error vocabulary and method table, and the registry), the inspector (INSPECTORS) and the operations (the
+      // contacts facade only). Its card index (index.ts) and hooks are imported from inside the category alone.
+      'src/categories/contacts/dto': ['src/connectors/carddav/index.ts (type)', 'src/gateway/contacts-call.ts', 'src/gateway/registry.ts (type)'],
+      'src/categories/contacts/inspect': ['src/gateway/inspect.ts'],
+      'src/categories/contacts/module': ['src/gateway/contacts-call.ts', 'src/gateway/registry.ts'],
+      'src/categories/contacts/ops/get': ['src/contacts/service.ts'], 'src/categories/contacts/ops/search': ['src/contacts/service.ts'],
+      'src/categories/contacts/ops/write': ['src/contacts/service.ts'],
       // The data model: the call context validates connector errors with it; the registry and the three mail connectors'
       // code (IMAP, Graph, Gmail) use its types only.
       'src/categories/mail/dto': ['src/connectors/gmail-mail/index.ts (type)', 'src/connectors/graph-mail/index.ts (type)', 'src/connectors/imap/index.ts (type)',
@@ -256,6 +265,9 @@ describe('mail category: its importers outside the category, and what of it the 
       'src/categories/calendar/dto.ts', 'src/categories/calendar/hooks.ts', 'src/categories/calendar/inspect.ts', 'src/categories/calendar/module.ts',
       'src/categories/calendar/ops/get.ts', 'src/categories/calendar/ops/list.ts', 'src/categories/calendar/ops/write.ts',
       'src/categories/calendar/present/icloud.ts',
+      // D4c-contacts: the eight live contacts category files (never its conformance cases).
+      'src/categories/contacts/dto.ts', 'src/categories/contacts/hooks.ts', 'src/categories/contacts/index.ts', 'src/categories/contacts/inspect.ts',
+      'src/categories/contacts/module.ts', 'src/categories/contacts/ops/get.ts', 'src/categories/contacts/ops/search.ts', 'src/categories/contacts/ops/write.ts',
       'src/categories/mail/dto.ts', 'src/categories/mail/hooks.ts', 'src/categories/mail/module.ts', 'src/categories/mail/ops/compose.ts',
       'src/categories/mail/ops/folders.ts', 'src/categories/mail/ops/linked-gmail.ts', 'src/categories/mail/ops/linked-graph.ts',
       'src/categories/mail/ops/read.ts', 'src/categories/mail/ops/remove.ts', 'src/categories/mail/ops/search.ts',

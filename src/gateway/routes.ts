@@ -1136,6 +1136,17 @@ function dropAnnounced(bytes: readonly number[], start: number, end: number): st
  *    ASCII character, a control character included, from E0 40, E0 41 or F0 40 and what follows (E0 40 80 is U+0000).
  *    The old client sent exactly these bytes to the same server. The snapshot binding compares legacyCaptureValue, an
  *    injective decoding, so two spellings never bind as one.
+ *    CardDAV (D4c-contacts; the derivations re-checked, nothing changed): the card routes have the calendar routes' shape
+ *    with `carddavhome` for `calendars` and a `.vcf` item for an `.ics` one, and every rule here and under R4 is per
+ *    byte, per segment or per whole path: none reads the extension or a fixed segment, and the fixed segments
+ *    (`/<digits>/carddavhome/`) hold no escape, so a stray byte or a '%' only ever sits in the book or item capture. The
+ *    lead-byte table of c, the refused bytes and the examples hold as written. A server that swallows announced bytes
+ *    reads, on an item route (`card-get`, `card-etag`, `card-create`, `card-put`, `card-delete`:
+ *    `/<digits>/carddavhome/<book>/<name>.vcf`), a name directly in the CardDAV home joined from the book and item names,
+ *    still ending in the item's final 'f' (a stray byte announces at most three following bytes, and the item ends in the
+ *    four ASCII bytes `.vcf`, so the last is never swallowed); on a collection route (`book-list`, `multiget`:
+ *    `/<digits>/carddavhome/<book>/`), the book named without that byte and what follows it, or with one character in
+ *    their place. test/unit/gateway/routes-dav-spellings.test.ts holds a corpus of card paths.
  *  - R4: every '%' on those bytes (it can only come from an escaped '%') is judged by what follows it, and the path is
  *    judged as a server that decodes twice reads it ("decoded again": every escape that a accepts becomes its character,
  *    every other byte stays itself; an escape never spans a '/'):
@@ -1681,14 +1692,15 @@ export interface CheckOptions {
   /**
    * The legacy DAV spellings (C§23.7, live-shape findings R2, R4, R5; settled under decision 41 and the step's no-change
    * rule, with no separate owner decision): accept, on routes of `basic` (DAV) endpoints only (the option is ignored on
-   * every other endpoint), the three request spellings today's CalDAV code sends: R2, an escaped unreserved character
+   * every other endpoint), the three request spellings today's CalDAV and CardDAV code sends: R2, an escaped unreserved character
    * or a byte sequence that is not UTF-8 in the path; R4, an escaped '%' in the path; R5, Latin-1 characters in the
    * `if-match` value. Each behind its guard (escapeProblem, legacyPathRule, legacyCaptureValue, headerValueRule); nothing
    * is normalized, so the string checked is the string sent.
    * WHO MAY SET IT: only the connector handles (src/gateway/handles.ts), for an instance whose core-only factory input
    * `davLegacy` (ConnectorInstanceInput) is true, on each request and on each redirect hop of a write. Only the calendar
-   * call entry sets that input. The observe decorator (src/gateway/checked-egress.ts) never passes it, and contacts does
-   * not get it in this step, so their verdicts are unchanged.
+   * and contacts call entries set that input (src/gateway/calendar-call.ts and src/gateway/contacts-call.ts, through
+   * src/gateway/dav-call.ts). The observe decorator (src/gateway/checked-egress.ts) never passes it, so its verdicts are
+   * unchanged.
    */
   readonly davLegacySpellings?: boolean;
 }

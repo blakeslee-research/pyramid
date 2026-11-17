@@ -1017,6 +1017,11 @@ unchanged `parseIcs` and `participantKey`). The framework gains `runParser` (a s
 body, fail soft) and the call-state writer `createCallState`; `NO_CALL_STATE` stays the call state of every mail call.
 `test/unit/gateway/inspector-names.test.ts` ties every inspector name in a real declaration to the registry.
 
+**What D4c-contacts ships of this section** (2026-11-17; C§24.3). `INSPECTORS` also holds `vcard-contact`, in
+`src/categories/contacts/inspect.ts`: the snapshot parser of `card-get` and the inspector of `card-put`. It is minimal on
+purpose (provenance lines byte-equal; add-only contact points and UID on a foreign card; no hidden-line rules) and refuses
+no body the old contacts code wrote.
+
 ## C§6 Mail data model and connector interface
 
 ### C§6.1 Connector-facing DTOs
@@ -1466,10 +1471,12 @@ the category on `ContactSnapshot`, and `vcard-contact` repeats it on the wire.
 **Provenance (decision 28, D§10.3, SEC-113).** For CardDAV, `provenance` is `true` iff the card has an ungrouped
 `X-ICLOUD-MCP-BRIDGE` or `X-PYRAMID-CREATED` line (property name case-insensitive) whose value is `1` after unescaping
 and trimming. Both markers are recognized forever, by `protocols/vcard` (and before P4a by `src/contacts/vcard-map.ts`)
-from D0 on. `create` writes `X-PYRAMID-CREATED:1` (from D4c-contacts) and never the old marker. `update` never adds,
+from D0 on. `create` writes `X-PYRAMID-CREATED:1` (from D4c-contacts) and never the old marker. *(2026-11-17,
+D4c-contacts: not in that step. The create still writes `X-ICLOUD-MCP-BRIDGE:1`; the writer moves to the tool-surface step,
+C§24.6, C§24.8.)* `update` never adds,
 removes or changes a provenance line, on any card: an old-marker card keeps `X-ICLOUD-MCP-BRIDGE:1`, and a card with no
 marker never gains one. `vcard-contact` refuses an update body whose provenance lines differ from the snapshot's, with
-`internal{inspector_refused}`.
+`internal{inspector_refused}`. *(Built in D4c-contacts, C§24.3.)*
 
 ## C§9 Capability vocabulary
 
@@ -1744,7 +1751,8 @@ export type ConsumeQuotasResult =
 // BridgeStateApi: `recordAudit` and `putBackup` keep their single entry-object argument; the optional `account?: AccountId`
 // is a PROPERTY of that entry object, not an extra positional argument.
 /** Shipping later (the tables exist from v4 and stay unused until then; D§13.1): `cursorPut` and `cursorTake` ship with
- *  D4c-contacts, one deploy before D6 calls them; `grantViewGet` and `grantViewPut` ship with D6, one deploy before D7a
+ *  D4c-contacts, one deploy before D6 calls them [2026-11-17: deferred to D6, C§24.6; nothing in storage changes in
+ *  D4c-contacts]; `grantViewGet` and `grantViewPut` ship with D6, one deploy before D7a
  *  calls them; an account-purge method ships one deploy before the phase that first lets an account be removed. Their
  *  signatures are not part of this contract yet, because a shipped method's signature cannot change. A cursor is not
  *  consumed when it is taken and stays reusable until it expires (decision 42); how many grant views are kept per
@@ -2711,6 +2719,14 @@ first use, the HTTP conformance worlds, enforcing for Graph and Gmail, findings 
 ceiling describe the state after D4c-0. D4c-mail-3 built them (C§21); the ceiling was not "kept at 4" but raised to
 today's fan-out, 7 for Graph and 5 for Gmail, with the contract's type widened to 1 to 8 (C§21.5). C§21.11 gives the
 table as it stands now.
+
+**Updated by D4c-contacts (2026-11-17).** Of the rows above, these no longer hold after D4c-calendar and D4c-contacts: the
+checker is no longer in observe mode on any live request (CalDAV enforces since D4c-calendar, CardDAV since D4c-contacts,
+C§24.4); `INSPECTORS` is not empty (`ics-participants`, `vcard-contact`); snapshot recording, the binding and the `If-Match`
+comparison are built and live for both DAV protocols; findings R2, R4 and R5 are decided for both (C§23.7, C§24.4); the
+category modules and `CONNECTORS` entries exist for calendar and contacts. **The cursor methods `cursorPut` and `cursorTake`
+do not arrive with D4c-contacts: they are deferred to D6, because nothing in storage changes in that step (C§24.6).** C§24.6
+gives the state after D4c-contacts.
 
 ## C§19 Amendments from the D4c-mail-1 build
 
@@ -4778,7 +4794,8 @@ recorded through the error hook, as on the bearer path; a DAV body is no longer 
 decoded it (an invalid byte decodes to U+FFFD, which re-encodes larger; the transport's own cap is the route limit, tied
 by `test/unit/gateway/constants-tied.test.ts`). **`davLegacy`** (`ConnectorInstanceInput`, core-only, set by the calendar
 call entry alone) turns on the legacy spellings of C§23.7 on every request and every redirect hop of a write, and the
-skipped-entries rendering of A-C3. *Tests:* `test/unit/gateway/handles-snapshot.test.ts`, `handles.test.ts`,
+skipped-entries rendering of A-C3. *(2026-11-17: also set by the contacts call entry, which adds two CardDAV line
+renderings, `card_href_skipped` and `etag_lookup_failed`; C§24.)* *Tests:* `test/unit/gateway/handles-snapshot.test.ts`, `handles.test.ts`,
 `test/unit/core/egress-redirect-hook.test.ts` (no hook: identical requests and outcomes over every redirect fixture),
 `test/unit/dav/client-send.test.ts`.
 
@@ -4971,7 +4988,9 @@ spellings themselves must keep working.
 **The legacy spellings (live-shape findings R2, R4, R5).** The old CalDAV code can send three spellings the checker refuses
 by default. They keep working for calendar only, through `CheckOptions.davLegacySpellings` (`src/gateway/routes.ts`),
 which the handles pass only for an instance built with `davLegacy`, which only the calendar call entry sets: never the
-observe decorator, never contacts, and no connector can reach it. It applies on routes of `basic` endpoints only, and
+observe decorator, never contacts, and no connector can reach it. *(2026-11-17, D4c-contacts: the contacts call entry sets
+it too, through the shared `dav-call.ts`, for CardDAV; still never the observe decorator, C§24.4.)* It applies on routes
+of `basic` endpoints only, and
 nothing is normalized, so the string checked is the string sent:
 
 - **R2:** an escaped unreserved character (`%7E`, `%41`) or a byte sequence that is not UTF-8 (`caf%E9.ics`) in a path;
@@ -5379,7 +5398,7 @@ Each is also in GATEWAY-SECURITY.md under "Not closed by D4c-calendar" where it 
 - **Contacts are still on the old path** and observed, not enforced. `connector-io.ts` already carries a CardDAV branch,
   built and tested against the frozen discovery but wired to nothing; the snapshot recording and binding, the backup
   mark, the If-Match comparison, the write-redirect re-check, `DavClient.send`, `createCallState`, the generalized checked
-  connector and the DAV kit world are what D4c-contacts will reuse.
+  connector and the DAV kit world are what D4c-contacts will reuse. *(2026-11-17: D4c-contacts reused them, C§24.)*
 - **The generic `caldav` connector is bound to nothing** (P8).
 - **Never exercised live:** `calendar_respond`, a real send, a message over 4 MiB, and linked work accounts (LIVE-TEST.md).
 - **The preserved oddities** of C§23.10.
@@ -5413,6 +5432,180 @@ This table adds to C§21.11 and C§22.11.
 | Errors raised below the connector | recognized by identity on the HTTP and DAV paths | the IMAP handles |
 | Conformance kit | three worlds; 67 calendar cases over two connectors | contacts |
 | `src/calendar/service.ts` | a facade; the frozen copies and the comparison kept | all deleted in P6 |
+
+## C§24 Amendments from the D4c-contacts build
+
+Recorded when D4c-contacts was built on top of D4c-calendar (commit `60195b3`, live). The four contacts tools
+(`contacts_search`, `contacts_get`, `contacts_upsert`, `contacts_delete`) now run on the category-and-connector path that
+mail and calendar run on, and **the request checker enforces for CardDAV** (decision 41). This section states only what is
+specific to contacts; **everything shared is in C§23** (order rules C§23.4, snapshot binding, `If-Match` and write
+redirects C§23.5, enforcing, the refusal line and the legacy spellings C§23.7, the DAV conformance world C§23.8, the shape
+of the comparison C§23.9). **Apart from the refusals of C§24.4, nothing a client can see changes.** No storage, schema,
+emitted id format, cache key or setting changes (the discovery cache entry `dav:carddav` is byte-identical). Rollback is one
+step, to `60195b3`.
+
+The code is the source of truth: `src/contacts/service.ts` (the facade), `src/gateway/contacts-call.ts` (the call entry and
+its context) over `src/gateway/dav-call.ts` (the wiring, extracted from `calendar-call.ts`; calendar behaviour is meant
+unchanged and the calendar comparison pins it), `src/categories/contacts/` (`dto.ts`, `module.ts`, `hooks.ts`, `index.ts`
+the card index, `ops/{search,get,write}.ts`, `inspect.ts`, `conformance.ts`), `src/connectors/carddav/index.ts` with the
+preset `src/connectors/icloud-contacts/index.ts`, and `src/protocols/dav/carddav.ts`. `src/contacts/carddav.ts` and
+`src/contacts/card-index.ts` are deleted (they survive as frozen copies, C§24.5). `src/protocols/dav/discovery.ts` is no
+longer in the Worker bundle but stays in the tree for tests and types (owed, C§24.8). **No new owner answer was asked
+for**; the build took six decisions under earlier ones, to be told to the owner (C§24.6; GATEWAY-DESIGN Appendix A).
+
+### C§24.1 How a contacts call runs
+
+The facade keeps its export, signature and results. Each method does, in the old order, what the old method did before its
+first CardDAV or storage call (family check, validation, cursor, write policy), then makes **one** `runContactsCall(deps,
+sctx, {tool, kind, policy?, dav, backupTarget?}, operation)`. Steps 1 to 5 are `runDavCall` (C§23.1) with the contacts
+tables, the cache key mapped to `dav:carddav` and `davLegacy` set. The entry's own context, `ContactsCallContext`, has
+`quota(key, limit)` (the old `consume`, verbatim, `count_failed` line included), `snapshotOf()`, `snapshotText()`,
+`backup(op)` (kind `contact`; the client's `c1.` id must decode to the snapshot's raw path), `indexGet`, `indexApply` and
+`now`; every member refuses after the call ended, and quota and backup refuse in a read call. **The operation charges the
+quota**, at the old points. Contacts never read the time-zone setting (`dav-call.ts` hands them `UTC`). Two differences
+from calendar, both kept from the old code:
+
+- **Home acquisition is not memoised per instance.** `book()` and `listCards()` read the cache on every call (the second
+  also drops a cached home answering `not_found` and discovers once more); every other method uses the home the last of
+  those two acquired. A create reads the cache twice; the comparison pins the order of storage calls.
+- **Multiget orchestration stays in the category** (`src/categories/contacts/index.ts`): batches of at most
+  `LIMITS.cardMultigetBatch` (20) paths, two in flight, a batch refused as `too_large` split in half (a single card still
+  too large is skipped with `card_too_large`), each batch applied to the index in completion order. The connector's
+  `multiget` is one REPORT. Both declarations: concurrency 2, `requestsPerCall` 1,000.
+
+### C§24.2 The connector interface and the writes
+
+`ContactsConnector` (`src/categories/contacts/dto.ts`) has seven methods over raw DAV paths (as C§23.2): `book()`,
+`listCards()`, `multiget(book, paths)` and `snapshot(card)` (one GET; the core records body and tag), read and required;
+`createCard`, `putCard` and `deleteCard`, write and optional (a missing one is `unsupported{capability_missing}` before
+anything else; both connectors have all three). The closed error vocabulary is `invalid_input{field: id}`,
+`not_found{addressbook_missing}`, `upstream_unavailable` with the discovery, href and XML reasons, and bare `internal`
+(`CONTACTS_CONNECTOR_ERRORS`, tied to the connector code by an errors-scan test). No binding uses the generic `carddav`
+connector (P8).
+
+| Tool | Requests, in order | Binding |
+|---|---|---|
+| `contacts_upsert`, create | [`listCards`, `multiget`: duplicate-name check] · `book` · `createCard` | `card-create` unbound (`If-None-Match: *`); the category checks the created path equals book + UID + `.vcf` |
+| `contacts_upsert`, update | quota · `book` · `snapshot` · [duplicate-name check] · backup · `putCard` | `card-put` |
+| `contacts_delete` | quota · `book` · `snapshot` · deletes quota · backup · `deleteCard` | `card-delete` |
+
+`card-put` and `card-delete` are bound to the snapshot (item, owner, host, collection, raw path, strong entity tag, `*`
+refused, backup taken first) by the rules of C§23.5. The edited and backed-up body is the core-recorded snapshot, never a
+connector return. **A write whose read answered without an entity tag is refused after the quota and before the backup**,
+`upstream_unavailable{etag_missing}` (the old code wrote with the client's tag; iCloud always sends one).
+
+### C§24.3 The `vcard-contact` inspector
+
+`vcardContactInspector` (`src/categories/contacts/inspect.ts`), registered in `INSPECTORS`: id `vcard-contact`, format
+`vcard`, `needsOutbound` false; the snapshot parser of `card-get` and the inspector of `card-put` (`card-delete` has none).
+**It is deliberately minimal.** A contact write sends nothing to anyone, and every later Pyramid reader parses the card with
+the same `VCardDoc`, so a line hidden from the parser is hidden from every reader: no hidden-line rules (the calendar's
+exist because a scheduling server may act on a line our parser cannot see) and no group check (the category refuses
+`contact_group` first). Rules on a `card-put` body, against the snapshot recorded in the call:
+
+1. Valid UTF-8 and an editable card (`assertEditable`), else `unparseable` (also when no well-formed snapshot is recorded).
+2. **Provenance (SEC-113):** the provenance lines (`PROVENANCE_MARKERS`, any case, grouped or not) are byte-equal to the
+   snapshot's, in order and number, else `forbidden_field`.
+3. **Add-only (SEC-46):** on a card not created by the gateway, every non-blank snapshot EMAIL, TEL, URL, ADR and IMPP line
+   and every UID line is still present, byte-identical as an unfolded logical line (counted, order free), else
+   `body_mismatch`.
+
+The refusals reuse the existing closed reasons; the client sees `internal{inspector_refused}`. **Stated limit:** FN, N,
+NICKNAME and ORG are not inspected: the old code legitimately rewrites N and ORG on a foreign card and drops duplicate FN or
+NICKNAME lines behind an empty first one, so no byte rule holds; the category's add-only code and its tests protect them.
+The inspector runs before the handle's binding refusal (C§23.5), so a PUT with no bound snapshot reports
+`inspector_refused` where a DELETE reports `snapshot_missing`; both come before anything is sent, and the category never
+sends such a PUT.
+
+### C§24.4 Enforcing, and the declared differences
+
+Enforcement, the refusal line and the legacy spellings R2, R4 and R5 are C§23.7's, the guards unchanged (`legacyPathRule`
+needed no code change; its doc comment and spelling corpus gained CardDAV paths). `davLegacy` is now set by both DAV call
+entries; the observe decorator reports only the three legacy spellings for CardDAV
+(`test/unit/gateway/contacts-decorator.test.ts`). The gate was clean: the retained live logs of 2026-11-11 to 2026-11-17
+show 23 contacts calls, all `ok`, and no would-refuse line from observe mode. Declared classes of the comparison:
+
+| Class | Old | New | Caller sees |
+|---|---|---|---|
+| `D-CON-REFUSED-1` | a cached home of another path shape: dropped, discovered again | refused, entry kept up to 24 h | `internal{route_refused}` on each call that reads it; **roll back if every contacts call fails** (shared with calendar, owed) |
+| `D-CON-REFUSED-2` | an id outside the card path shapes, or a guarded name: sent | refused at the read (after the quota, for a write) | `internal{route_refused}` |
+| `D-CON-REFUSED-3` | a card the server lists under a refused name (leading dot, escaped control, a guarded legacy form): fetched | still **listed by `contacts_search`** (the checker inspects the multiget's target, the book, not the hrefs in its body); get, upsert and delete of it fail | `internal{route_refused}` |
+| `D-CON-REDIRECT` | a write redirected to another path, owner or service: followed | refused before anything is sent there | `upstream_unavailable{redirect_rejected}` |
+| `D-CON-C1ETAG` | a C1 control in an entity tag | **unreachable for contacts**: the client's `etag` argument rejects C1 characters, and the DAV client drops a server tag that holds one, so the write goes out with the client's tag and old and new are equal; the class stays declared and pinned at zero | none |
+| `D-CON-NOETAG` | a write read without a tag: written with the client's tag | refused after the quota, before the backup | `upstream_unavailable{etag_missing}` |
+| `D-CON-CEILING` | no bound but the deadline | over 1,000 requests in one call (a first sync of about 19,000 or more changed cards) refused; batches already applied stay indexed, so the next search continues | `internal{route_refused}`, log rule `requests_capped` (not `request_ceiling`) |
+| `D-CON-INSPECTED` | a body breaking C§24.3: written | refused | `internal{inspector_refused}`; none expected on bodies the old code wrote |
+
+The breaker and deadline sub-shapes of `D-CON-REFUSED-1` and `-2` are the calendar's (C§23.7): the request is now checked
+before the breaker and the deadline, so a call that failed with `circuit_open` or `deadline` can fail with `route_refused`.
+**Preserved oddities:** a birthday without a year shows the placeholder year 1604; an imported card's unlabelled email and
+phone; the quota charged before the etag comparison (a `conflict` costs one contact write); the 512-versus-256 etag length
+mismatch; tool descriptions; an index update that fails after a successful write is swallowed with `index_update_failed`;
+group names are best effort; groups are left out of search, `not_found` on get, `unsupported{contact_group}` on write.
+
+### C§24.5 Proof, and its limits
+
+- **Conformance kit** (`src/categories/contacts/conformance.ts`): 40 cases in the `dav` world, passed by both CardDAV
+  connectors and shown able to fail by 27 deliberately broken connector variants (`test/unit/kit/conformance.test.ts`). One
+  case is targeted by no variant, `con.caps` (the caps are the category schema's, tested in
+  `test/unit/categories/contacts/interfaces.test.ts`). **Test limit:** the shared test fake returns card data only for
+  lower-case `.vcf` paths, so no test reads an upper-case `.VCF` card through multiget. The product handles it: the routes
+  accept any case, and both the path resolver and the listing filter lower-case before comparing.
+- **The old-versus-new comparison** (`test/unit/contacts/{differential-harness.ts,facade-differential.test.ts}`) runs the
+  facade against frozen copies of the old service, CardDAV module and card index (`test/oracle/contacts-{service,carddav,card-index}-head.ts`,
+  frozen at `60195b3`, pinned with the modules they share by `test/unit/oracle/contacts-heads.test.ts`). The judge is the
+  product's own checker, hop re-check and inspector, with an independent detector written from C§24.3; anything outside the
+  declared classes fails. Default budget, in the normal suite: `node_modules/.bin/vitest run --maxWorkers=1
+  test/unit/contacts/facade-differential.test.ts`. Full budget, opt-in, one seed per process (`--no-fsModuleCache` is
+  required with the variable): `for n in 1 2 3 4; do VITE_CON_DIFF_FULL=1 node_modules/.bin/vitest run --maxWorkers=1
+  --no-fsModuleCache -t "seed $n of 4" test/unit/contacts/facade-differential.test.ts || break; done`.
+- **Results**, none unclassified, no defect found in the new code. **Default:** 2,222 comparisons, 1,441 random plus 781
+  scenarios (the realistic matrix included), about 45 seconds. Declared in the default run: `D-CON-REFUSED-1` 9 (4 plain;
+  breaker open 1, breaker check failed 2, older credential 1, deadline passed 1), `D-CON-REFUSED-2` 16, `D-CON-REFUSED-3`
+  14, `D-CON-REDIRECT` 30 (create 8, put 13, delete 9), `D-CON-NOETAG` 12 (update 5, delete 7), `D-CON-CEILING` 1,
+  `D-CON-INSPECTED` 0, `D-CON-C1ETAG` 0. **Full:** 4 seeds × 10 chunks × 600 random cases, 9,999 / 10,060 / 9,939 / 10,094 =
+  40,092 comparisons, about 5.5 minutes for all four; declared per seed `D-CON-REDIRECT` 24 / 27 / 18 / 15 and
+  `D-CON-NOETAG` 67 / 83 / 85 / 82, every other class 0 (the random generator uses realistic card names only, so the
+  refused name shapes are reached by the scenarios alone). **Inspector:** 270 old-path `card-put` bodies read in the
+  default run and 2,458 in the full one, none refused, the independent detector agreeing on each; separately, 2,000 update
+  bodies written by the old update code over generated books are all approved. A new declared shape or a changed count is
+  a change of behaviour to decide on, not a number to re-pin.
+- The equivalence golden, the end-to-end files and the schema pins are unchanged (DEPLOY.md section 24 has the rehearsal).
+
+### C§24.6 Build decisions, and what exists after this step
+
+1. **The provenance marker written on a created card does not change**: a create still writes `X-ICLOUD-MCP-BRIDGE:1`;
+   `X-PYRAMID-CREATED:1` moves to the tool-surface step (`vcard-map.ts` is untouched).
+2. **`cursorPut` and `cursorTake` are deferred to D6**: nothing in storage changes in this step.
+3. **The quota is still charged before the etag comparison**, to be revisited with the other quota work.
+4. **The checker enforces for contacts from this step** (the log gate of C§24.4).
+5. **The inspector is deliberately minimal**, with the stated limit of C§24.3.
+6. **Inspector refusals reuse the existing closed reasons.**
+
+After this step the checker enforces for `graph-mail`, `gmail-mail`, `icloud-calendar` and `icloud-contacts` and observes nothing on
+the live path; `CONNECTORS` holds `icloud-contacts` and `carddav` (category `contacts`); `INSPECTORS` holds `ics-participants` and
+`vcard-contact` (JSON and MIME inspectors: P9); snapshot recording, binding and the backup mark are live for CalDAV and CardDAV;
+`src/contacts/service.ts` is a facade whose frozen copies and comparison go in P6.
+
+### C§24.7 Corrections to the sections above
+
+Dated pointers sit where a statement became untrue: C§5 and C§18.3 (the registry is not empty, CardDAV enforces); C§8 (a create
+writes the old marker, build decision 1); C§11 and C§18.3 (`cursorPut` and `cursorTake` ship with D6); C§23.5, C§23.7 and C§23.13
+(both DAV call entries set `davLegacy`; contacts are on the new path). The "after step X" tables of C§19.7, C§21.11 and C§23.14
+were true when written. The inspector of C§24.3 refuses no body the old code wrote.
+
+### C§24.8 Owed
+
+Each is also in GATEWAY-DESIGN §18 under "Left by D4c-contacts":
+
+- Retire `src/protocols/dav/discovery.ts`: move its `DavHome` type into `connector-io.ts` and delete the file (tests and
+  types still use it).
+- The provenance marker rename: `X-PYRAMID-CREATED:1` on create, with the tool surface.
+- `cursorPut` and `cursorTake` (D6).
+- The quota order: charge after the etag comparison, with the other quota work.
+- Re-discovery of a refused cached home (shared with calendar, C§23.13).
+- The test fake's lower-case-only card data, so a test reads an upper-case `.VCF` card through multiget.
+- Identity lines FN, N, NICKNAME and ORG are not covered by the inspector (C§24.3).
 
 ## Appendix: the paper tests, and what is still open
 

@@ -32,8 +32,8 @@
 //     owner); writable exactly in a write call (the facade's writePolicy() already refused a read-only binding); the
 //     account cache port (the account-state helpers over the state stub; the legacy key `dav:caldav`); the service log,
 //     correlation id, deadline and signal; the clock Date.now; a fresh expansion budget; the call state; `davLegacy`
-//     (today's three request spellings and today's `href_skipped` line; this entry alone sets it); the recorder's
-//     `record` as the error hook.
+//     (today's three request spellings and today's `href_skipped` line; set by the two DAV call entries alone, this one
+//     and src/gateway/contacts-call.ts); the recorder's `record` as the error hook.
 //  4. The connector from the manifest's create(handles): anything it throws is the bare internal error and one
 //     `internal_error` line {cid, connector, tool, method: 'create', reason: 'connector_error', errName} (create does no
 //     I/O, so nothing it throws is an error raised below it). Then the checked connector (checkedMailConnector, the one
@@ -45,6 +45,8 @@
 //     passes by identity. In `finally`, on success and on every failure, the context, the checked connector, the handle
 //     instance (its queued requests refused, the connector's signal aborted, every handle refusing from then on) and the
 //     recorder are ended, in that order.
+// Steps 1 to 5 run in the shared DAV call wiring (src/gateway/dav-call.ts runDavCall, D4c-contacts), unchanged, with the
+// calendar's tables (CALENDAR_CATEGORY below); this file keeps the calendar call context and the test seam.
 //
 // THE CALL CONTEXT (CalendarCallContext; not mail's CallContext). Its storage calls are the old service's, made the way
 // it made them: directly on the state stub, never through stateCall or the mail context's quota helpers, so a missing
@@ -55,28 +57,17 @@
 // pattern of src/app.ts and src/gateway/call-context.ts, pinned by test/security/source-scan.test.ts).
 import { CalendarConnectorErrorDto, type CalendarConnector } from '../categories/calendar/dto';
 import type { AppDeps, ServiceContext } from '../core/context';
-import type { DavHttpRequest, DavHttpResponse } from '../core/egress';
 import { BridgeError } from '../core/errors';
 import { decodePathId } from '../core/ids';
-import {
-  apply, defineProperty, freeze, hasOwn, hasOwnProperty, isArray, isSafeInteger, mapGet, mapSet, newMap, newSet, newWeakMap,
-  ownDescriptor, setAdd, setHas, weakMapGet, weakMapSet,
-} from '../core/intrinsics';
+import { freeze, hasOwnProperty } from '../core/intrinsics';
 import { LIMITS } from '../core/limits';
-import type { LogFields } from '../core/log';
 import { capFor, type EffectivePolicy } from '../core/policy';
 import type { DailyQuotaKey, QuotaResult } from '../core/state';
 import type { DavClient } from '../protocols/dav/client';
-import { cacheDeleteFor, cacheGetFor, cachePutFor, LEGACY_ACCOUNT } from './account-state';
-import { checkedMailConnector, type CheckedMailConnector, httpCoreErrors, thrownKind } from './call-context';
-import type {
-  AnyConnectorManifest, Checked, ConnectorHandles, ConnectorManifestDecl, Counter, InternalReason, OutboundDecision, RecordedSnapshot,
-} from './contract';
-import { type AccountCachePort, type BasicTransport, createConnectorHandles, type ConnectorInstance } from './handles';
-import { type CallStateWriter, createCallState } from './inspect';
+import type { AnyConnectorManifest, Checked, InternalReason, OutboundDecision, RecordedSnapshot } from './contract';
+import { type DavCall, type DavCallCategory, type DavContextHandle, runDavCall } from './dav-call';
+import type { CallStateWriter } from './inspect';
 import { CATEGORIES, connectorManifest } from './registry';
-import { bindSettings, type BoundChecker, compileManifest, type CompileResult } from './routes';
-import { createWriteGate } from './session-scope';
 
 /** The seven calendar tools, by their published names. */
 export type CalendarTool = 'calendar_list_calendars' | 'calendar_list_events' | 'calendar_get_event'
@@ -167,21 +158,19 @@ const TOOL_KINDS: Readonly<Record<CalendarTool, 'read' | 'write'>> = freeze({
   calendar_respond: 'write',
 } as const);
 
-/** The calendar capability vocabulary (the category module's), for the wiring's check of the base capabilities. */
-const CALENDAR_CAPABILITY_SET: ReadonlySet<string> = (() => {
-  const s = newSet<string>();
-  for (const c of CATEGORIES.calendar.capabilities) setAdd(s, c);
-  return s;
-})();
+/** The calendar category, as the shared DAV call wiring takes it (src/gateway/dav-call.ts, steps 1 to 5). */
+const CALENDAR_CATEGORY: DavCallCategory<CalendarTool> = freeze({
+  category: 'calendar' as const,
+  service: 'caldav' as const,
+  connectors: CALENDAR_CONNECTORS,
+  tools: TOOL_KINDS,
+  methods: CATEGORIES.calendar.connectorMethods,
+  capabilities: CATEGORIES.calendar.capabilities,
+  errorDto: CalendarConnectorErrorDto,
+  manifestFor: (id: string) => manifestFor(id),
+});
 
 const internal = (reason: InternalReason): BridgeError => new BridgeError('internal', { reason });
-
-/** An own data property's value, or ABSENT (no such property, or an accessor, which is never run). */
-const ABSENT: unique symbol = Symbol('absent');
-function ownData(o: object, key: string): unknown {
-  const d = ownDescriptor(o, key);
-  return d === undefined || !hasOwn(d, 'value') ? ABSENT : (d.value as unknown);
-}
 
 // =====================================================================================================================
 // The call
@@ -193,197 +182,17 @@ function ownData(o: object, key: string): unknown {
  * unchanged.
  */
 export async function runCalendarCall<T>(deps: AppDeps, sctx: ServiceContext, spec: CalendarCallSpec, fn: CalendarOperation<T>): Promise<T> {
-  const call = calendarCallOf(spec, fn);
-  const w = calendarWiring(deps, sctx, call.tool);
-  const recorder = httpCoreErrors();
-  const state = createCallState();
-  const client = call.dav;
-  const send = call.send;
-  // The DAV transport below the handle: the facade's client, its errors recorded (and frozen) by identity as they pass.
-  const davFetch = recorder.wrap((req: DavHttpRequest): Promise<DavHttpResponse> => apply(send, client, [
-    req.method, req.url, req.headers ?? {}, req.body, req.onRedirect !== undefined ? { onRedirect: req.onRedirect } : undefined,
-  ]) as Promise<DavHttpResponse>);
-  const basic: BasicTransport = freeze({ service: 'caldav' as const, davFetch });
-  let instance: ConnectorInstance<unknown> | null = null;
-  let checked: CheckedMailConnector | null = null;
-  let context: ContextHandle | null = null;
-  try {
-    instance = createConnectorHandles<unknown>({
-      decl: w.decl,
-      checker: w.checker,
-      account: { id: LEGACY_ACCOUNT, address: null, selfAddresses: [...deps.cfg.selfAddresses], timeZone: deps.cfg.timeZone },
-      writable: call.kind === 'write',
-      callKind: call.kind,
-      settings: {},
-      transports: { basic },
-      cache: cachePort(deps),
-      log: sctx.log,
-      correlationId: sctx.correlationId,
-      now: () => Date.now(),
-      deadlineAt: sctx.deadlineAt,
-      signal: sctx.signal,
-      budget: expansionBudget(),
-      call: state,
-      davLegacy: true,
-      recordError: recorder.record,
-    });
-    let made: unknown;
-    try {
-      made = apply(w.create, w.manifest, [instance.handles]);
-    } catch (e) {
-      sctx.log.error('internal_error', {
-        cid: sctx.correlationId, connector: w.decl.id, tool: call.tool, method: 'create', reason: 'connector_error', errName: thrownKind(e),
-      });
-      throw new BridgeError('internal');
-    }
-    checked = checkedMailConnector({
-      connector: made, methods: CATEGORIES.calendar.connectorMethods, decl: w.decl, kind: call.kind, baseCapabilities: w.baseCaps,
-      capabilityVocabulary: CATEGORIES.calendar.capabilities, errorDto: CalendarConnectorErrorDto,
-      log: sctx.log, correlationId: sctx.correlationId, tool: call.tool, coreError: recorder.coreError, writes: createWriteGate(),
-    });
-    context = calendarCallContext(deps, sctx, call, state);
-    return await fn(context.ctx, checked.conn as unknown as Checked<CalendarConnector>);
-  } finally {
-    context?.end();
-    checked?.end();
-    instance?.end();
-    recorder.end();
-  }
+  return runDavCall<CalendarTool, CalendarCallContext, CalendarConnector, T>(deps, sctx, CALENDAR_CATEGORY, spec, fn,
+    (call, state) => calendarCallContext(deps, sctx, call, state));
 }
 
-/** The spec's parts, each read once (step 1 of the header). */
-interface CalendarCall {
-  readonly tool: CalendarTool;
-  readonly kind: 'read' | 'write';
-  /** The facade's very policy object (a write call); null for a read call. */
-  readonly policy: EffectivePolicy | null;
-  readonly dav: object;
-  /** The client's `send`, read once. */
-  readonly send: (...args: unknown[]) => unknown;
-  readonly backupTarget: string | null;
-}
-
-/** Step 1: the spec, each part read once as an own data property; anything else → bare internal (no line, no I/O); then a
- *  write call without a policy → internal{policy_unavailable}. */
-function calendarCallOf(spec: unknown, fn: unknown): CalendarCall {
-  const refused = (): never => { throw new BridgeError('internal'); };
-  if (typeof spec !== 'object' || spec === null || typeof fn !== 'function') return refused();
-  const tool = ownData(spec, 'tool');
-  const kind = ownData(spec, 'kind');
-  const policy = ownData(spec, 'policy');
-  const dav = ownData(spec, 'dav');
-  const backupTarget = ownData(spec, 'backupTarget');
-  if (typeof tool !== 'string' || !hasOwnProperty(TOOL_KINDS, tool) || TOOL_KINDS[tool as CalendarTool] !== kind) return refused();
-  if (typeof dav !== 'object' || dav === null) return refused();
-  const send: unknown = (dav as { readonly send?: unknown }).send;
-  if (typeof send !== 'function') return refused();
-  if (backupTarget !== ABSENT && backupTarget !== undefined && typeof backupTarget !== 'string') return refused();
-  if (kind === 'write' && (typeof policy !== 'object' || policy === null)) throw internal('policy_unavailable');
-  return freeze({
-    tool: tool as CalendarTool, kind: kind as 'read' | 'write',
-    policy: kind === 'write' ? policy as EffectivePolicy : null,
-    dav, send: send as CalendarCall['send'],
-    backupTarget: typeof backupTarget === 'string' ? backupTarget : null,
-  });
-}
-
-// =====================================================================================================================
-// Wiring (before any I/O; fails closed with one line)
-
-interface CalendarWiring {
-  readonly manifest: AnyConnectorManifest;
-  readonly decl: ConnectorManifestDecl;
-  readonly checker: BoundChecker;
-  readonly baseCaps: readonly string[];
-  readonly create: (h: ConnectorHandles<unknown>) => unknown;
-}
-
-/** Declarations compiled once per isolate, per declaration object and public hostname (a failure is kept too). */
-const COMPILED = newWeakMap<object, Map<string, CompileResult>>();
-const MAX_HOSTNAMES = 4;
-
-function compiledFor(decl: ConnectorManifestDecl, hostname: string): CompileResult {
-  let per = weakMapGet(COMPILED, decl);
-  if (per === undefined) {
-    per = newMap<string, CompileResult>();
-    weakMapSet(COMPILED, decl, per);
-  }
-  const hit = mapGet(per, hostname);
-  if (hit !== undefined) return hit;
-  if (per.size >= MAX_HOSTNAMES) per.clear();
-  const r = compileManifest(decl, hostname);
-  mapSet(per, hostname, r);
-  return r;
-}
-
-/** Step 2 of the header: the account's connector, its declaration, the bound checker and the base capabilities. */
-function calendarWiring(deps: AppDeps, sctx: ServiceContext, tool: string): CalendarWiring {
-  const fail = (reason: string, f: LogFields = {}): never => {
-    sctx.log.error('internal_error', { cid: sctx.correlationId, tool, reason, ...f });
-    throw new BridgeError('internal');
-  };
-  const id = CALENDAR_CONNECTORS.icloud;
-  const manifest = manifestFor(id);
-  if (manifest === undefined || typeof manifest !== 'object' || manifest === null) return fail('connector_unavailable', { connector: id });
-  const decl = ownData(manifest, 'decl');
-  const create = ownData(manifest, 'create');
-  const capabilities = ownData(manifest, 'capabilities');
-  if (typeof decl !== 'object' || decl === null || typeof create !== 'function' || typeof capabilities !== 'function') {
-    return fail('connector_malformed', { connector: id });
-  }
-  if (ownData(decl, 'id') !== id || ownData(decl, 'category') !== 'calendar') return fail('connector_mismatch', { connector: id });
-  const d = decl as ConnectorManifestDecl;
-  let hostname = '';
-  try {
-    hostname = typeof deps.cfg.hostname === 'string' ? deps.cfg.hostname : '';
-  } catch {
-    hostname = '';
-  }
-  const compiled = compiledFor(d, hostname);
-  if (!compiled.ok) return fail('checker_unavailable', { connector: id, code: compiled.problems[0]?.code ?? 'declaration_malformed' });
-  const bound = bindSettings(compiled.manifest, {});
-  if (!bound.ok) return fail('checker_unavailable', { connector: id, code: bound.problems[0]?.code ?? 'checker_unknown' });
-  const declared = ownData(decl, 'baseCapabilities');
-  if (!isArray(declared)) return fail('capabilities_invalid', { connector: id });
-  const baseCaps: string[] = [];
-  for (const c of declared as readonly unknown[]) {
-    if (typeof c !== 'string' || !setHas(CALENDAR_CAPABILITY_SET, c)) return fail('capabilities_invalid', { connector: id });
-    baseCaps.push(c);
-  }
-  return freeze({ manifest, decl: d, checker: bound.checker, baseCaps: freeze(baseCaps), create: create as CalendarWiring['create'] });
-}
-
-/** The per-account cache methods the handles take (the account-state helpers over the state stub). */
-function cachePort(deps: AppDeps): AccountCachePort {
-  const state = deps.state;
-  return freeze({
-    get: (account: string, key: string) => cacheGetFor(state, account, key),
-    put: (account: string, key: string, value: string, ttlSec: number) => cachePutFor(state, account, key, value, ttlSec),
-    delete: (account: string, key: string) => cacheDeleteFor(state, account, key),
-  });
-}
-
-/** The call's expansion budget (SEC-59; the calendar connectors expand nothing, the handles require one). */
-function expansionBudget(): Counter {
-  let left: number = LIMITS.expansionMaxIterations;
-  const c = {
-    take: freeze((n: number): boolean => {
-      if (typeof n !== 'number' || !isSafeInteger(n) || n < 0 || n > left) return false;
-      left -= n;
-      return true;
-    }),
-  };
-  defineProperty(c, 'remaining', { enumerable: true, get: freeze((): number => left) });
-  return freeze(c) as unknown as Counter;
-}
+/** The spec's parts, each read once (step 1 of the header; dav-call.ts DavCall). */
+type CalendarCall = DavCall<CalendarTool>;
 
 // =====================================================================================================================
 // The context
 
-interface ContextHandle {
-  readonly ctx: CalendarCallContext;
-  end(): void;
-}
+type ContextHandle = DavContextHandle<CalendarCallContext>;
 
 /** The path a client's `e1.` id names, or null when it does not decode. */
 function eventPathOf(id: string): string | null {

@@ -1,3 +1,22 @@
+// FROZEN ORACLE - NEVER EDIT THIS FILE.
+//
+// What it is: a byte copy of src/contacts/carddav.ts as it was at commit 60195b3 (D4c-calendar; blob
+// 23095a591f4b26be4cf5cc58767e53ac8118e75d), the CardDAV module of the old contacts service, before its pure parts moved to src/protocols/dav/carddav.ts for the CardDAV connectors. Only the relative import specifiers
+// differ from that file: they resolve from test/oracle/, and the modules frozen beside it (src/contacts/service.ts,
+// src/contacts/carddav.ts, src/contacts/card-index.ts, src/protocols/dav/client.ts, src/protocols/dav/discovery.ts) are
+// imported as their frozen copies instead of the tree's; every other byte below the end marker is the original.
+// test/unit/oracle/contacts-heads.test.ts pins it: it strips this header, undoes the specifier change, and compares the
+// result with the sha256 of `git show 60195b3:src/contacts/carddav.ts`; any edit to the body fails it. The same test pins the sha256 of every
+// tree module the contacts copies still share with the tree (CONTACTS_SHARED_MODULES), so an edit of shared code cannot
+// silently change both sides of the comparison.
+//
+// What it is for: the 'today' side of the contacts comparison tests. They drive the old contacts service and the facade
+// (src/contacts/service.ts) through identical CardDAV and state worlds and compare everything observable. It is test code:
+// nothing under src/ may import it.
+//
+// When it goes: delete the three contacts copies and the comparison tests together when the tool-surface phase (P6)
+// replaces the legacy tool behaviour these copies define.
+// ===== end of the oracle header; below: src/contacts/carddav.ts at 60195b3, byte for byte except relative import specifiers =====
 // CardDAV requests over the shared DAV plumbing (DESIGN §9.4 "Address book", §9.5). No Workers-runtime module imports
 // and no value imports from core/egress.ts (the Node integration tests load this module).
 //
@@ -5,14 +24,14 @@
 // resolveResourcePath (a .vcf directly inside the address book); anything else is skipped. Paths are never decoded.
 // Only the address-book collection and its .vcf resources are ever requested: URLs found inside cards (PHOTO URIs,
 // URL properties, …) are never fetched.
-import { BridgeError } from '../core/errors';
-import { LIMITS } from '../core/limits';
-import type { Logger } from '../core/log';
-import type { DavClient } from '../protocols/dav/client';
-import type { DavHome } from '../protocols/dav/discovery';
-import { pathFromHref, resolveResourcePath } from '../protocols/dav/href';
-import { getetagOf, propOk, type DavResponse } from '../protocols/dav/multistatus';
-import { el, NS, renderXml } from '../protocols/dav/xml';
+import { BridgeError } from '../../src/core/errors';
+import { LIMITS } from '../../src/core/limits';
+import type { Logger } from '../../src/core/log';
+import type { DavClient } from './dav-client-head';
+import type { DavHome } from './dav-discovery-head';
+import { pathFromHref, resolveResourcePath } from '../../src/protocols/dav/href';
+import { getetagOf, propOk, type DavResponse } from '../../src/protocols/dav/multistatus';
+import { el, NS, renderXml } from '../../src/protocols/dav/xml';
 
 const D = (local: string): string => `{${NS.DAV}}${local}`;
 const CARD = (local: string): string => `{${NS.CARDDAV}}${local}`;

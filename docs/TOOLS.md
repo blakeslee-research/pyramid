@@ -573,6 +573,16 @@ Each of these gives `invalid_input` with field `rrule`.
 
 iCloud contacts are reached over CardDAV. The bridge keeps an index of contact summaries so repeated searches are fast. The first search (the initial index sync) can take longer on a large address book (unverified for very large address books, see [LIVE-TEST.md](LIVE-TEST.md) item 6.1). Contact photos are never fetched, returned or written. Contact groups are read-only and are not listed as contacts.
 
+**Since the contacts update (D4c-contacts), a few rare cases answer differently** (the full list is in [GATEWAY-CONTRACTS.md C§24.4](GATEWAY-CONTRACTS.md#c244-enforcing-and-the-declared-differences); [DEPLOY.md section 24](DEPLOY.md#24-updating-a-live-deployment-d4c-contacts-contacts-category-enforcing) says what to do if one appears). Each is refused with `internal` (reason `route_refused`) before anything is sent, where the old code went on, except the ones marked:
+
+- A contact id that names a path of another shape, or a name the bridge's address checks refuse (a name that starts with a dot, an encoded control character, a stray byte, a double-encoded dot or slash): the call fails. A contact whose file name iCloud lists in such a form is still **listed** by `contacts_search`, but `contacts_get`, `contacts_upsert` and `contacts_delete` fail on it (for a write, after the quota is counted).
+- A first search that would need more than 1,000 requests (about 19,000 or more changed contacts) fails once; the contacts it already indexed stay, so the next search continues.
+- A write that iCloud redirects to another path, owner or service: `upstream_unavailable` (reason `redirect_rejected`); nothing is sent to the other address.
+- A change or delete whose read of the contact came back without an entity tag: `upstream_unavailable` (reason `etag_missing`), after the quota is counted and before the backup; iCloud always sends one.
+- A card body the contact check refuses (none is expected from the bridge's own edits): `internal` (reason `inspector_refused`).
+
+The contact tools also accept second-format ids (`c2.icloud.…`) on input; nothing returns them.
+
 ### contacts_search
 
 **Purpose.** Find contacts by name, email, phone or organization (case-insensitive substring). Omit `query` to list everyone. **Family:** `contacts.read`.

@@ -604,3 +604,65 @@ describe('calendar ids on input: k2.icloud. and e2.icloud. are accepted and tran
     }
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Contact ids on input. The contacts tools accept `c2.icloud.<b64url(path)>` and translate it to the `c1.` id of the same path
+// before today's id schema validates it (src/gateway/ids.ts legacyContactIdFromV2): the parsed value never holds a second-
+// format id, a refused one keeps today's first issue, and every other input parses exactly as with the listing twin
+// ContactIdListingZ. The published JSON Schemas do not change (test/unit/mcp/tools-list-pin.test.ts).
+import { ContactIdListingZ, ContactIdZ, ContactsDeleteInput, ContactsGetInput } from '../../../src/mcp/schemas';
+
+describe('contact ids on input: c2.icloud. is accepted and translated to the first-format id', () => {
+  const BOOK = '/123/carddavhome/card/';
+  const CARD = `${BOOK}C2.vcf`;
+  const c2 = (path: string): string => `c2.icloud.${v2Enc(path)}`;
+  const C1 = calPathId('c1', CARD);
+
+  it('every contacts tool input that takes an id translates the second-format id', () => {
+    expect(parseToolInput(ContactsGetInput, { id: c2(CARD) })).toEqual({ id: C1 });
+    expect(parseToolInput(ContactsDeleteInput, { id: c2(CARD), etag: '"e1"' }).id).toBe(C1);
+    expect(parseToolInput(ContactsUpsertInput, { id: c2(CARD), etag: '"e1"', fields: { nickname: 'x' } }).id).toBe(C1);
+    expect(parseToolInput(ContactsUpsertInput, { id: c2(`${BOOK}UP.VCF`), etag: '"e1"', fields: { nickname: 'x' } }).id).toBe(calPathId('c1', `${BOOK}UP.VCF`));
+  });
+
+  it('a refused second-format id keeps today\'s first issue (that of any malformed id of the field), and is never echoed', () => {
+    const refused = [`c2.m365.${v2Enc(CARD)}`, `c2.icloud.${v2Enc(`${BOOK}x.txt`)}`, `c2.icloud.${v2Enc(CARD.slice(1))}`, `c2.icloud.${v2Enc(CARD)}=`,
+      `c2.icloud.${v2Enc(BOOK)}`, 'c2.icloud.!!!!', `C2.icloud.${v2Enc(CARD)}`, `c2.icloud.${v2Enc(`${BOOK}../x.vcf`)}`, `c2.icloud.${'A'.repeat(1401)}`,
+      `e2.icloud.${v2Enc(CARD)}`, `c2.icloud.${v2Enc(CARD)}.`];
+    const first = (r: { success: boolean; error?: { issues: unknown[] } }): Record<string, unknown> => {
+      const { input: _i, ...rest } = r.error!.issues[0] as Record<string, unknown>;
+      return rest;
+    };
+    for (const v of refused) {
+      const now = ContactsGetInput.safeParse({ id: v });
+      const twin = ContactIdListingZ.safeParse(v);
+      expect(now.success, v).toBe(false);
+      expect(twin.success).toBe(false);
+      expect(first(now)).toEqual({ ...first(twin), path: ['id'] });
+      const detail = fieldOf(ContactsGetInput, { id: v });
+      expect(detail).toEqual({ field: 'id' });
+      expect(JSON.stringify(detail)).not.toContain(v);
+    }
+  });
+
+  it('first-format ids and every other value parse exactly as with today\'s id schema (the listing twin)', () => {
+    const values: unknown[] = [C1, calPathId('c1', `${BOOK}a%40b.vcf`), 'c1.!!!!', 'c1.abc', '', 5, null, undefined, [C1], { id: C1 }, `${C1} `, c2(CARD)];
+    for (const v of values) {
+      const a = ContactIdZ.safeParse(v);
+      const b = ContactIdListingZ.safeParse(v);
+      if (typeof v === 'string' && v.startsWith('c2.icloud.')) {
+        expect(a.success && !b.success, v).toBe(true);
+        continue;
+      }
+      expect(a.success, String(v)).toBe(b.success);
+      if (a.success && b.success) expect(a.data).toBe(b.data);
+      if (!a.success && !b.success) expect(a.error.issues).toEqual(b.error.issues);
+    }
+  });
+
+  it('the published JSON Schema of a contact id is its listing twin\'s', () => {
+    for (const target of ['draft-2020-12', 'draft-07'] as const) {
+      expect(JSON.stringify(forListing(ContactIdZ)['~standard'].jsonSchema.input({ target }))).toBe(JSON.stringify(forListing(ContactIdListingZ)['~standard'].jsonSchema.input({ target })));
+    }
+  });
+});

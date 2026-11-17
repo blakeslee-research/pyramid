@@ -1,21 +1,40 @@
+// FROZEN ORACLE - NEVER EDIT THIS FILE.
+//
+// What it is: a byte copy of src/contacts/card-index.ts as it was at commit 60195b3 (D4c-calendar; blob
+// 8684bf27994ce694d9356fdb364e479db1a819e8), the card index of the old contacts service, before it moved into the contacts category (src/categories/contacts/index.ts). Only the relative import specifiers
+// differ from that file: they resolve from test/oracle/, and the modules frozen beside it (src/contacts/service.ts,
+// src/contacts/carddav.ts, src/contacts/card-index.ts, src/protocols/dav/client.ts, src/protocols/dav/discovery.ts) are
+// imported as their frozen copies instead of the tree's; every other byte below the end marker is the original.
+// test/unit/oracle/contacts-heads.test.ts pins it: it strips this header, undoes the specifier change, and compares the
+// result with the sha256 of `git show 60195b3:src/contacts/card-index.ts`; any edit to the body fails it. The same test pins the sha256 of every
+// tree module the contacts copies still share with the tree (CONTACTS_SHARED_MODULES), so an edit of shared code cannot
+// silently change both sides of the comparison.
+//
+// What it is for: the 'today' side of the contacts comparison tests. They drive the old contacts service and the facade
+// (src/contacts/service.ts) through identical CardDAV and state worlds and compare everything observable. It is test code:
+// nothing under src/ may import it.
+//
+// When it goes: delete the three contacts copies and the comparison tests together when the tool-surface phase (P6)
+// replaces the legacy tool behaviour these copies define.
+// ===== end of the oracle header; below: src/contacts/card-index.ts at 60195b3, byte for byte except relative import specifiers =====
 // The contact summary index in the Durable Object (DESIGN §9.8 "Index", §6.6 card index). No Workers-runtime imports.
 //
 // syncIndex(): discover the home → listing PROPFIND (ETags) → cardIndexGet → changed = ETag differs or is absent,
 // removed = indexed but no longer listed → addressbook-multiget of the changed hrefs only (PHOTO lines stripped
 // before parsing) → cardIndexApply in chunks of ≤ 500 operations. Search runs locally over the index; iCloud's
 // addressbook-query is never used.
-import { BridgeError } from '../core/errors';
-import { sameEtagVersion } from '../core/etag';
-import type { CardIndexEntry, BridgeStateApi } from '../core/state';
-import type { Logger } from '../core/log';
-import { encodePathId } from '../core/ids';
-import type { ContactSummary } from '../core/services';
-import type { DavHome } from '../protocols/dav/discovery';
-import { withHome } from '../protocols/dav/discovery';
-import { cardIndexApplyFor, cardIndexGetFor, LEGACY_ACCOUNT } from '../gateway/account-state';
-import type { CardDav, MultigetBatch } from './carddav';
-import { stripPhoto, VCardDoc } from '../protocols/vcard/vcard';
-import { readCard } from '../protocols/vcard/vcard-map';
+import { BridgeError } from '../../src/core/errors';
+import { sameEtagVersion } from '../../src/core/etag';
+import type { CardIndexEntry, BridgeStateApi } from '../../src/core/state';
+import type { Logger } from '../../src/core/log';
+import { encodePathId } from '../../src/core/ids';
+import type { ContactSummary } from '../../src/core/services';
+import type { DavHome } from './dav-discovery-head';
+import { withHome } from './dav-discovery-head';
+import { cardIndexApplyFor, cardIndexGetFor, LEGACY_ACCOUNT } from '../../src/gateway/account-state';
+import type { CardDav, MultigetBatch } from './contacts-carddav-head';
+import { stripPhoto, VCardDoc } from '../../src/protocols/vcard/vcard';
+import { readCard } from '../../src/protocols/vcard/vcard-map';
 
 const APPLY_CHUNK = 500;
 const SEARCH_MAX = 2_048;

@@ -1673,6 +1673,7 @@ describe('test seams stay inert in a deployed Worker (test-seam rule)', () => {
       'src/config/load.ts __setGatewayConfigForTest',
       'src/gateway/calendar-call.ts __setCalendarConnectorsForTest', // D4c-calendar: the calendar call entry's manifest overlay
       'src/gateway/call-context.ts __setMailConnectorsForTest',
+      'src/gateway/contacts-call.ts __setContactsConnectorsForTest', // D4c-contacts: the contacts call entry's manifest overlay
       'src/protocols/ical/rrule-safety.ts __clearRuleCacheForTest',
       'src/services/registry.ts __setServicesOverride',
     ]);
@@ -2146,9 +2147,10 @@ export const REGISTRY_MODULE = 'src/gateway/registry.ts';
 /** Module (path without .ts) → the files under src/ that may value-import it. Why each: see the comment above. */
 export const REACH_PINS: Readonly<Record<string, readonly string[]>> = {
   // D4c-calendar: the calendar call entry builds its handles and call state itself; the calendar module takes defineCategory.
-  'src/gateway/handles': ['src/gateway/call-context.ts', 'src/gateway/calendar-call.ts'],
-  'src/gateway/inspect': ['src/gateway/handles.ts', 'src/gateway/calendar-call.ts'],
-  'src/gateway/category-kit': ['src/mcp/audit.ts', 'src/categories/mail/module.ts', 'src/categories/mail/present/icloud.ts', 'src/categories/mail/present/graph.ts', 'src/categories/calendar/module.ts'],
+  // D4c-contacts: the calendar and contacts call entries share the wiring in src/gateway/dav-call.ts, which is where the handles and the inspectors are reached.
+  'src/gateway/handles': ['src/gateway/call-context.ts', 'src/gateway/dav-call.ts'],
+  'src/gateway/inspect': ['src/gateway/handles.ts', 'src/gateway/dav-call.ts'],
+  'src/gateway/category-kit': ['src/mcp/audit.ts', 'src/categories/mail/module.ts', 'src/categories/mail/present/icloud.ts', 'src/categories/mail/present/graph.ts', 'src/categories/calendar/module.ts', 'src/categories/contacts/module.ts'],
 };
 
 const valueTargets = (files: ReadonlyMap<string, string>, file: string, src: string): { target: string | null; spec: string | null; line: number; typeOnly: boolean }[] =>
@@ -2295,9 +2297,9 @@ describe('reach: the handles, the inspectors and the category kit have only thei
   it('holds for every file in src/, and the pins are real', () => {
     expect(runRule(FILES, (f, s) => scanReach(f, s))).toEqual([]);
     expect(reachPinProblems()).toEqual([]);
-    expect(REACH_PINS).toEqual({ // D4c-calendar: the calendar call entry (handles, inspect) and the calendar module (kit) joined
-      'src/gateway/handles': ['src/gateway/call-context.ts', 'src/gateway/calendar-call.ts'], 'src/gateway/inspect': ['src/gateway/handles.ts', 'src/gateway/calendar-call.ts'],
-      'src/gateway/category-kit': ['src/mcp/audit.ts', 'src/categories/mail/module.ts', 'src/categories/mail/present/icloud.ts', 'src/categories/mail/present/graph.ts', 'src/categories/calendar/module.ts'],
+    expect(REACH_PINS).toEqual({ // D4c-calendar: the calendar call entry (handles, inspect) and the calendar module (kit) joined; D4c-contacts: the shared DAV wiring (dav-call) replaces the calendar call entry as the importer, and the contacts module joined the kit's
+      'src/gateway/handles': ['src/gateway/call-context.ts', 'src/gateway/dav-call.ts'], 'src/gateway/inspect': ['src/gateway/handles.ts', 'src/gateway/dav-call.ts'],
+      'src/gateway/category-kit': ['src/mcp/audit.ts', 'src/categories/mail/module.ts', 'src/categories/mail/present/icloud.ts', 'src/categories/mail/present/graph.ts', 'src/categories/calendar/module.ts', 'src/categories/contacts/module.ts'],
     });
   });
 
@@ -2309,19 +2311,31 @@ describe('reach: the handles, the inspectors and the category kit have only thei
     // trusted service code, and what matters is that nothing else imports it.
     expect(live.get('src/gateway/call-context.ts')).toBe('src/linked/gmail.ts');
     expect([...FILES].filter(([f, s]) => valueTargets(FILES, f, s).some((r) => !r.typeOnly && r.target === 'src/gateway/call-context.ts')).map(([f]) => f).sort())
-      .toEqual(['src/gateway/calendar-call.ts', 'src/linked/gmail.ts', 'src/linked/graph.ts', 'src/mail/service.ts']); // D4c-calendar: + the calendar call entry (its recorder and checked connector)
-    // D4c-calendar: the calendar call entry is value-imported by the calendar facade alone.
+      .toEqual(['src/gateway/dav-call.ts', 'src/linked/gmail.ts', 'src/linked/graph.ts', 'src/mail/service.ts']); // D4c-calendar: + the calendar call entry (its recorder and checked connector); D4c-contacts: the shared DAV wiring took that over
+    // D4c-calendar: the calendar call entry is value-imported by the calendar facade alone; D4c-contacts: the contacts call
+    // entry by the contacts facade alone, and the shared wiring (dav-call) by the two call entries alone.
     expect([...FILES].filter(([f, s]) => valueTargets(FILES, f, s).some((r) => !r.typeOnly && r.target === 'src/gateway/calendar-call.ts')).map(([f]) => f).sort())
       .toEqual(['src/calendar/service.ts']);
-    // D4c-calendar: the walk now reaches both first through the calendar call entry (a pinned importer of each, REACH_PINS).
-    expect(live.get('src/gateway/handles.ts')).toBe('src/gateway/calendar-call.ts');
-    expect(live.get('src/gateway/inspect.ts')).toBe('src/gateway/calendar-call.ts');
+    expect([...FILES].filter(([f, s]) => valueTargets(FILES, f, s).some((r) => !r.typeOnly && r.target === 'src/gateway/contacts-call.ts')).map(([f]) => f).sort())
+      .toEqual(['src/contacts/service.ts']);
+    expect([...FILES].filter(([f, s]) => valueTargets(FILES, f, s).some((r) => !r.typeOnly && r.target === 'src/gateway/dav-call.ts')).map(([f]) => f).sort())
+      .toEqual(['src/gateway/calendar-call.ts', 'src/gateway/contacts-call.ts']);
+    // D4c-contacts: the shared DAV wiring (dav-call) is a pinned importer of both (REACH_PINS), but the breadth-first walk reaches
+    // handles first through the call context, and inspect first through the shared wiring (the calendar call entry's wiring comes first).
+    expect(live.get('src/gateway/handles.ts')).toBe('src/gateway/call-context.ts');
+    expect(live.get('src/gateway/inspect.ts')).toBe('src/gateway/dav-call.ts');
+    expect(live.get('src/gateway/dav-call.ts')).toBe('src/gateway/calendar-call.ts'); // reached through the call entries only (the calendar's first)
     expect(live.get('src/gateway/calendar-call.ts')).toBe('src/calendar/service.ts'); // D4c-calendar: reached through the facade only
+    expect(live.get('src/gateway/contacts-call.ts')).toBe('src/contacts/service.ts'); // D4c-contacts: reached through the facade only
     expect(live.get('src/gateway/category-kit.ts')).toBe('src/mcp/audit.ts');
     expect(live.has('src/categories/mail/conformance.ts')).toBe(false);
     expect(live.has('src/categories/calendar/conformance.ts')).toBe(false); // D4c-calendar: the calendar cases stay test material, as mail's
     expect([...live.keys()].filter((f) => !f.startsWith('src/'))).toEqual([]);
     // D4c-calendar: +13 (the calendar call entry, category, connector and DAV protocol modules), -1 (src/calendar/caldav.ts: no longer imported, then deleted).
+    // D4c-contacts: +13 (the contacts category: dto, hooks, index, inspect, module, ops/get, ops/search, ops/write; the carddav and
+    // icloud-contacts connectors; the contacts and shared DAV call entries; protocols/dav/carddav), -3 (src/contacts/card-index.ts and
+    // src/contacts/carddav.ts: moved into the category and the connector, then deleted; src/protocols/dav/discovery.ts: the old
+    // CardDAV code was its last live importer, so it is no longer in the bundle)
     expect([...live.keys()].sort()).toEqual([
       'src/app.ts', 'src/auth/authorize.ts', 'src/auth/browser-js.ts', 'src/auth/edge.ts', 'src/auth/front.ts', 'src/auth/ip.ts',
       'src/auth/link-account.ts', 'src/auth/maintenance.ts', 'src/auth/owner.ts', 'src/auth/pages.ts', 'src/auth/passkey.ts', 'src/auth/provider.ts',
@@ -2329,28 +2343,30 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       'src/categories/calendar/dto.ts', 'src/categories/calendar/hooks.ts', 'src/categories/calendar/inspect.ts', 'src/categories/calendar/module.ts',
       'src/categories/calendar/ops/get.ts', 'src/categories/calendar/ops/list.ts', 'src/categories/calendar/ops/write.ts',
       'src/categories/calendar/present/icloud.ts',
+      'src/categories/contacts/dto.ts', 'src/categories/contacts/hooks.ts', 'src/categories/contacts/index.ts', 'src/categories/contacts/inspect.ts',
+      'src/categories/contacts/module.ts', 'src/categories/contacts/ops/get.ts', 'src/categories/contacts/ops/search.ts', 'src/categories/contacts/ops/write.ts',
       'src/categories/mail/dto.ts', 'src/categories/mail/hooks.ts', 'src/categories/mail/module.ts', 'src/categories/mail/ops/compose.ts',
       'src/categories/mail/ops/folders.ts', 'src/categories/mail/ops/linked-gmail.ts', 'src/categories/mail/ops/linked-graph.ts',
       'src/categories/mail/ops/read.ts', 'src/categories/mail/ops/remove.ts', 'src/categories/mail/ops/search.ts',
       'src/categories/mail/ops/update.ts', 'src/categories/mail/present/gmail.ts', 'src/categories/mail/present/graph.ts',
       'src/categories/mail/present/icloud.ts', 'src/config/binding-policy.ts', 'src/config/connectors.ts',
       'src/config/load.ts', 'src/config/pyramid.config.ts', 'src/config/schema.ts', 'src/connectors/caldav/index.ts', 'src/connectors/caldav/manifest.ts',
-      'src/connectors/carddav/manifest.ts', 'src/connectors/gmail-mail/index.ts', 'src/connectors/gmail-mail/manifest.ts',
-      'src/connectors/graph-mail/index.ts', 'src/connectors/graph-mail/manifest.ts', 'src/connectors/icloud-calendar/index.ts', 'src/connectors/icloud-calendar/manifest.ts', 'src/connectors/icloud-contacts/manifest.ts', 'src/connectors/icloud-mail/index.ts',
-      'src/connectors/icloud-mail/manifest.ts', 'src/connectors/imap/index.ts', 'src/connectors/imap/manifest.ts', 'src/contacts/card-index.ts',
-      'src/contacts/carddav.ts', 'src/contacts/service.ts', 'src/core/address.ts', 'src/core/body-text.ts', 'src/core/config.ts', 'src/core/content.ts', 'src/core/context.ts',
+      'src/connectors/carddav/index.ts', 'src/connectors/carddav/manifest.ts', 'src/connectors/gmail-mail/index.ts', 'src/connectors/gmail-mail/manifest.ts',
+      'src/connectors/graph-mail/index.ts', 'src/connectors/graph-mail/manifest.ts', 'src/connectors/icloud-calendar/index.ts', 'src/connectors/icloud-calendar/manifest.ts', 'src/connectors/icloud-contacts/index.ts', 'src/connectors/icloud-contacts/manifest.ts', 'src/connectors/icloud-mail/index.ts',
+      'src/connectors/icloud-mail/manifest.ts', 'src/connectors/imap/index.ts', 'src/connectors/imap/manifest.ts',
+      'src/contacts/service.ts', 'src/core/address.ts', 'src/core/body-text.ts', 'src/core/config.ts', 'src/core/content.ts', 'src/core/context.ts',
       'src/core/crypto.ts', 'src/core/egress.ts', 'src/core/errors.ts', 'src/core/etag.ts', 'src/core/gate.ts', 'src/core/http.ts',
       'src/core/idempotency.ts', 'src/core/ids.ts', 'src/core/intrinsics.ts', 'src/core/limits.ts', 'src/core/link-render.ts', 'src/core/list-unsubscribe.ts',
       'src/core/log.ts', 'src/core/policy.ts',
       'src/core/retry.ts', 'src/core/secrets.ts', 'src/core/state.ts', 'src/core/transport.ts', 'src/gateway/account-state.ts',
-      'src/gateway/accounts.ts', 'src/gateway/calendar-call.ts', 'src/gateway/call-context.ts', 'src/gateway/category-kit.ts', 'src/gateway/checked-egress.ts',
+      'src/gateway/accounts.ts', 'src/gateway/calendar-call.ts', 'src/gateway/call-context.ts', 'src/gateway/category-kit.ts', 'src/gateway/checked-egress.ts', 'src/gateway/contacts-call.ts', 'src/gateway/dav-call.ts',
       'src/gateway/dto-common.ts', 'src/gateway/handles.ts', 'src/gateway/hosts.ts', 'src/gateway/ids.ts', 'src/gateway/inspect.ts',
       'src/gateway/kit.ts', 'src/gateway/oauth/access.ts', 'src/gateway/oauth/providers.ts', 'src/gateway/oauth/seal.ts', 'src/gateway/registry.ts',
       'src/gateway/routes.ts', 'src/gateway/send.ts', 'src/gateway/session-scope.ts', 'src/gateway/sessions/imap.ts', 'src/gateway/sessions/smtp.ts',
       'src/index.ts', 'src/linked/gmail.ts', 'src/linked/graph.ts', 'src/mail/service.ts', 'src/mcp/audit.ts', 'src/mcp/compat.ts',
       'src/mcp/handler.ts', 'src/mcp/render.ts', 'src/mcp/schemas.ts', 'src/mcp/server.ts', 'src/mcp/tools/account.ts', 'src/mcp/tools/calendar.ts',
-      'src/mcp/tools/contacts.ts', 'src/mcp/tools/mail.ts', 'src/protocols/dav/caldav.ts', 'src/protocols/dav/client.ts',
-      'src/protocols/dav/connector-io.ts', 'src/protocols/dav/discovery.ts',
+      'src/mcp/tools/contacts.ts', 'src/mcp/tools/mail.ts', 'src/protocols/dav/caldav.ts', 'src/protocols/dav/carddav.ts', 'src/protocols/dav/client.ts',
+      'src/protocols/dav/connector-io.ts',
       'src/protocols/dav/href.ts', 'src/protocols/dav/multistatus.ts', 'src/protocols/dav/xml.ts', 'src/protocols/ical/ical-map.ts',
       'src/protocols/ical/recurrence.ts', 'src/protocols/ical/rrule-safety.ts', 'src/protocols/ical/vtimezone.ts', 'src/protocols/imap/client.ts',
       'src/protocols/imap/commands.ts', 'src/protocols/imap/folders.ts', 'src/protocols/imap/local-id.ts', 'src/protocols/imap/parser.ts',
@@ -2359,7 +2375,7 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       'src/protocols/mime/parse.ts', 'src/protocols/smtp/client.ts', 'src/protocols/vcard/vcard-map.ts', 'src/protocols/vcard/vcard.ts',
       'src/services/registry.ts', 'src/state/bridge-state.ts', 'src/state/state-keys.ts',
     ]);
-    expect(live.size).toBe(147); // D4c-calendar: 135 + 13 - 1 (see the list)
+    expect(live.size).toBe(157); // D4c-contacts: 147 + 13 - 3 (see the list)
   });
 
   it('flags a value import of a pinned module from any other file, in every form, and accepts type-only imports and listed importers', () => {

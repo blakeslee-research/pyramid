@@ -12,7 +12,7 @@
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import ICAL from 'ical.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { summarize } from '../../src/contacts/card-index';
+import { summarize } from '../../src/categories/contacts/index';
 import { createContactsService } from '../../src/contacts/service';
 import { untrusted } from '../../src/core/content';
 import { encodeMessageId, encodePathId } from '../../src/core/ids';

@@ -6,7 +6,8 @@
 // What it holds:
 //  - the registry of inspectors by id, built once from InspectorSpec values (createInspectorRegistry). The production
 //    registry INSPECTORS holds the calendar category's `ics-participants` (src/categories/calendar/inspect.ts, from
-//    D4c-calendar); `vcard-contact` arrives with D4c-contacts, the JSON and MIME inspectors with P9. A route that names an
+//    D4c-calendar) and the contacts category's `vcard-contact` (src/categories/contacts/inspect.ts, from D4c-contacts);
+//    the JSON and MIME inspectors arrive with P9. A route that names an
 //    inspector the registry does not hold is refused (fail closed), which is what every other declared `inspect` route
 //    gets until its inspector ships.
 //  - runInspector: runs one inspector over the CHECKED request (the route match's pathname, decoded query and private
@@ -31,6 +32,7 @@ import type {
 import { copyBytes, type ForcedValues, genuineByteLength } from './routes';
 import { BridgeError } from '../core/errors';
 import { icsParticipantsInspector } from '../categories/calendar/inspect';
+import { vcardContactInspector } from '../categories/contacts/inspect';
 // D4c-mail-1 (plan §2.9 item 3): the framework's decisions (the registry lookup, the spec checks, the body size, the
 // verdict shape) use the CAPTURED built-ins, so a connector that replaced a live global cannot change them. Left live,
 // deliberately: Array/String prototype methods on the core's own values (`map`, `trim`, `toLowerCase`, `includes`) and
@@ -92,9 +94,9 @@ export function createInspectorRegistry(specs: readonly InspectorSpec[]): Inspec
   return registry;
 }
 
-/** The production registry: the calendar category's `ics-participants` (D4c-calendar). A route naming any other
- *  inspector is refused until it ships (see the header). */
-export const INSPECTORS: InspectorRegistry = createInspectorRegistry([icsParticipantsInspector]);
+/** The production registry: the calendar category's `ics-participants` (D4c-calendar) and the contacts category's
+ *  `vcard-contact` (D4c-contacts). A route naming any other inspector is refused until it ships (see the header). */
+export const INSPECTORS: InspectorRegistry = createInspectorRegistry([icsParticipantsInspector, vcardContactInspector]);
 
 // =====================================================================================================================
 // The call state the handles read

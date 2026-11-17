@@ -311,7 +311,7 @@ src/protocols/dav/xml.ts          S  XML build/parse
 src/protocols/dav/multistatus.ts  S  207 parsing
 src/protocols/dav/client.ts       S  DavClient
 src/protocols/dav/href.ts         S  href/id validation
-src/protocols/dav/discovery.ts    S  principal/home discovery + DO cache
+src/protocols/dav/discovery.ts    S  principal/home discovery + DO cache (since D4c-contacts not in the Worker bundle: the connectors use connector-io.ts; kept for tests and types, to be retired, GATEWAY-CONTRACTS.md C§24.8)
 src/dav/*.ts, src/mail/{imap,smtp,mime}/*.ts, src/calendar/{ical-map,recurrence,rrule-safety,vtimezone}.ts,
   src/contacts/vcard*.ts, src/linked/common.ts   S  P4a re-export shims to the src/protocols/ modules (removed in P6)
 src/services/registry.ts      S  createServices
@@ -355,11 +355,11 @@ src/protocols/ical/recurrence.ts    C  instance expansion (RecurIterator under t
 src/protocols/ical/rrule-safety.ts  C  recurrence-rule termination guard (DP-1): normalise, plan, bound, everSatisfiable
 src/protocols/ical/vtimezone.ts     C  VTIMEZONE generation and Intl offsets
 src/calendar/service.ts       C  createCalendarService (since D4c-calendar a facade: one runCalendarCall per tool call into the calendar category, src/gateway/calendar-call.ts and src/categories/calendar/)
-src/contacts/carddav.ts       K  CardDAV requests (PROPFIND, adaptive multiget)
-src/contacts/card-index.ts    K  DO-backed summary index sync
+src/contacts/carddav.ts       K  CardDAV requests (PROPFIND, adaptive multiget) (deleted in D4c-contacts: the CardDAV connectors in src/connectors/{carddav,icloud-contacts}/ and src/protocols/dav/{carddav,connector-io}.ts do this work)
+src/contacts/card-index.ts    K  DO-backed summary index sync (deleted in D4c-contacts: moved to src/categories/contacts/index.ts)
 src/protocols/vcard/vcard.ts      K  line-preserving vCard 3.0 parser/editor
 src/protocols/vcard/vcard-map.ts  K  vCard ↔ DTO, Apple labels, contact-point protection
-src/contacts/service.ts       K  createContactsService
+src/contacts/service.ts       K  createContactsService (since D4c-contacts a facade: one runContactsCall per tool call into the contacts category, src/gateway/contacts-call.ts and src/categories/contacts/)
 src/mcp/handler.ts            T  createMcpApiHandler
 src/mcp/compat.ts             T  normalizeMcpRequest
 src/mcp/server.ts             T  buildServer (the only tool-registration entry)
@@ -440,7 +440,7 @@ ESM TypeScript, `strict`, `noUncheckedIndexedAccess`. Files under `src/core`, `s
 
 **C**: `src/calendar/service.ts`: `createCalendarService(deps, sctx): CalendarService`. `src/calendar/caldav.ts`: `class CalDav { constructor(dav: DavClient, home: () => Promise<DavHome>) }` *(deleted in D4c-calendar; the CalDAV connectors replace it, GATEWAY-CONTRACTS.md C§23.1)*. `src/protocols/ical/ical-map.ts` exports `assertParticipants(ics: string, expected: ReadonlySet<string>): void`.
 
-**K**: `src/contacts/service.ts`: `createContactsService(deps, sctx): ContactsService`. `src/contacts/carddav.ts`: `class CardDav { constructor(dav: DavClient, home: () => Promise<DavHome>) }`.
+**K**: `src/contacts/service.ts`: `createContactsService(deps, sctx): ContactsService`. `src/contacts/carddav.ts`: `class CardDav { constructor(dav: DavClient, home: () => Promise<DavHome>) }` *(deleted in D4c-contacts; the CardDAV connectors replace it, GATEWAY-CONTRACTS.md C§24.1)*.
 
 **T**: `src/mcp/handler.ts`: `createMcpApiHandler(deps, scope): ExportedHandlerWithFetch<Env>`. `src/mcp/compat.ts`: §9.6. `src/mcp/server.ts`: `buildServer(t: ToolDeps): McpServer`, `type ToolDeps = { deps: AppDeps; scope: RequestScope; services: () => Services; nonce: string }`. `src/mcp/tools/{account,mail,calendar,contacts}.ts`: `register<Area>Tools(server, t): void` (effective families only). `src/mcp/render.ts`: `renderSuccess(tool: string, data: unknown, nonce: string): CallToolResult`, `renderError(e, cid): CallToolResult`. `src/mcp/audit.ts`: `auditRecord(tool: string, input: unknown, outcome: { result?: unknown; error?: unknown }, cid: string): Omit<AuditEntry, 'at'>`.
 
@@ -1408,7 +1408,7 @@ Bridge-created cards use plain replace (subject to the duplicate-name rule). A c
 
 **Groups.** A card with `X-ADDRESSBOOKSERVER-KIND:group` is excluded from results. Its `X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:<UID>` lines give `Contact.groups` (the group FNs), taken from the index as of the last sync (empty when the index is empty). **Photos** are never fetched or returned.
 
-**Index (`card-index.ts`).** `syncIndex()` runs these steps:
+**Index (`src/categories/contacts/index.ts`; `card-index.ts` until D4c-contacts).** `syncIndex()` runs these steps:
 1. Discover the home and `collectionPath`.
 2. Run the listing PROPFIND (§9.4 step 2).
 3. `cardIndexGet(collectionPath)` (the per-account `cardIndexGetFor(state, 'icloud', collectionPath)`; for `icloud` it reads today's `card_index` rows).
@@ -1899,7 +1899,7 @@ Verified behaviour:
 | M4 No audit trail | ACCEPT | §6.6 audit; §6.13; §3 `/owner`; SEC-48 |
 | M5 Envelope covers only some untrusted text | ACCEPT | §6.8 whole-result envelope + `sanitizeTree`; SEC-30 |
 | M6 The agent's other tools | ACCEPT as documentation; read families stay on per the owner's decision | §8.1; §11 step 11 |
-| M7 Contacts search downloads everything | ACCEPT | §6.6 card index; §9.4; §9.8 Index; `src/contacts/card-index.ts` |
+| M7 Contacts search downloads everything | ACCEPT | §6.6 card index; §9.4; §9.8 Index; `src/categories/contacts/index.ts` (was `src/contacts/card-index.ts` until D4c-contacts) |
 | M8 Worker memory with large messages | ACCEPT WITH MODIFICATION: `arraybuffer` is kept, but only for messages ≤ 4 MiB; larger ones are fetched partially | §6.7 `attachmentsComplete`; §6.10; §9.1 Full message; tool 5 |
 | M9 DO argument-limit contradiction | ACCEPT | §6.6 argument validation |
 | M10 Provider CORS/OPTIONS/subpaths (verified in source) | ACCEPT WITH MODIFICATION: the Origin allowlist also admits `https://claude.ai` and `https://claude.com` so Claude's backend is not broken (CORS headers are stripped anyway) | §3; §3.1; §5.1 `withBaseHeaders`; SEC-32, SEC-35; U-15 |

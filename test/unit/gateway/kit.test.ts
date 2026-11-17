@@ -143,11 +143,15 @@ describe('kit: module hygiene', () => {
       'src/categories/mail/conformance.ts -> src/gateway/kit',
       'src/categories/mail/dto.ts -> src/gateway/dto-common', 'src/categories/mail/dto.ts -> src/gateway/kit',
       'src/connectors/caldav/index.ts -> src/gateway/kit', // D4c-calendar: the CalDAV connector's code (defineConnector, BridgeError)
-      'src/connectors/caldav/manifest.ts -> src/gateway/kit', 'src/connectors/carddav/manifest.ts -> src/gateway/kit',
+      'src/connectors/caldav/manifest.ts -> src/gateway/kit',
+      'src/connectors/carddav/index.ts -> src/gateway/kit', // D4c-contacts: the CardDAV connector's code (defineConnector, BridgeError)
+      'src/connectors/carddav/manifest.ts -> src/gateway/kit',
       'src/connectors/gmail-mail/index.ts -> src/gateway/kit', 'src/connectors/gmail-mail/manifest.ts -> src/gateway/kit',
       'src/connectors/graph-mail/index.ts -> src/gateway/kit', 'src/connectors/graph-mail/manifest.ts -> src/gateway/kit',
       'src/connectors/icloud-calendar/index.ts -> src/gateway/kit', // D4c-calendar: the iCloud calendar preset (defineConnector)
-      'src/connectors/icloud-calendar/manifest.ts -> src/gateway/kit', 'src/connectors/icloud-contacts/manifest.ts -> src/gateway/kit',
+      'src/connectors/icloud-calendar/manifest.ts -> src/gateway/kit',
+      'src/connectors/icloud-contacts/index.ts -> src/gateway/kit', // D4c-contacts: the iCloud contacts preset (defineConnector)
+      'src/connectors/icloud-contacts/manifest.ts -> src/gateway/kit',
       'src/connectors/icloud-mail/index.ts -> src/gateway/kit', 'src/connectors/icloud-mail/manifest.ts -> src/gateway/kit',
       'src/connectors/imap/index.ts -> src/gateway/kit', 'src/connectors/imap/manifest.ts -> src/gateway/kit',
       'src/gateway/dto-common.ts -> src/gateway/kit',

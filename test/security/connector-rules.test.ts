@@ -118,7 +118,9 @@ const PINNED_SAFE_PROTOCOLS = [
   // D4c-calendar: + dav/caldav and dav/connector-io, the CalDAV connectors' helper modules (value imports: core/errors,
   // core/etag and the other dav modules only; module scope: string constants, private helpers, one private regular
   // expression and one private namespace-prefix table, nothing written after load).
-  'src/protocols/dav/caldav', 'src/protocols/dav/client', 'src/protocols/dav/connector-io',
+  // D4c-contacts: + dav/carddav, the CardDAV connectors' pure request-body and listing-filter helpers (value imports: the
+  // other dav modules only; module scope: constants).
+  'src/protocols/dav/caldav', 'src/protocols/dav/carddav', 'src/protocols/dav/client', 'src/protocols/dav/connector-io',
   'src/protocols/dav/discovery', 'src/protocols/dav/href', 'src/protocols/dav/multistatus', 'src/protocols/dav/xml',
   'src/protocols/ical/rrule-safety',
   'src/protocols/imap/client', 'src/protocols/imap/commands', 'src/protocols/imap/folders', 'src/protocols/imap/local-id', 'src/protocols/imap/parser',
@@ -2753,6 +2755,29 @@ const IMPORT_PINS: Readonly<Record<string, Record<string, string[]>>> = {
     'value src/protocols/dav/connector-io': ['DAV_HOME_TTL_SEC', 'davHomeCacheKey', 'discoverHomeVia', 'multistatusCounted', 'withHomeVia'],
     'value src/protocols/dav/href': ['isValidPath', 'pathFromHref', 'resolveResourcePath', 'splitAbsoluteHref'],
     'value src/protocols/dav/multistatus': ['getetagOf', 'propOk'],
+  },
+  // D4c-contacts: the CardDAV connector's value names are request body and header builders, response and text readers, href
+  // and path checks, and the home discovery with its cache key (davText, etagFromHeader and ifMatchValue are the CalDAV
+  // module's pure text helpers); none builds a client result (the contacts category does).
+  'src/connectors/carddav/index.ts': {
+    'type src/categories/contacts/dto': ['CardBatchDto', 'CardCreatedDto', 'CardEtagDto', 'CardListingDto', 'ContactsConnector'],
+    'type src/gateway/contract': ['ConnectorHandles', 'ConnectorImpl', 'ContactsCapability', 'HttpResponse'],
+    'type src/protocols/dav/connector-io': ['DavHome', 'DavPort', 'DavPreset'],
+    'type src/protocols/dav/multistatus': ['DavResponse'],
+    'value src/connectors/carddav/manifest': ['carddav'],
+    'value src/gateway/kit': ['BridgeError', 'defineConnector'],
+    'value src/protocols/dav/caldav': ['davText', 'etagFromHeader', 'ifMatchValue'],
+    'value src/protocols/dav/carddav': ['ETAG_BODY', 'LISTING_BODY', 'VCARD_CONTENT_TYPE', 'isCardListed', 'multigetBody'],
+    'value src/protocols/dav/connector-io': ['DAV_HOME_TTL_SEC', 'davHomeCacheKey', 'discoverHomeVia', 'multistatusCounted', 'withHomeVia'],
+    'value src/protocols/dav/href': ['isValidPath', 'pathFromHref', 'resolveResourcePath', 'splitAbsoluteHref'],
+    'value src/protocols/dav/multistatus': ['getetagOf', 'propOk'],
+  },
+  'src/connectors/icloud-contacts/index.ts': { // D4c-contacts: the iCloud preset over the CardDAV implementation
+    'type src/protocols/dav/connector-io': ['DavPreset'],
+    'value src/connectors/carddav/index': ['carddavImpl'],
+    'value src/connectors/icloud-contacts/manifest': ['icloudContacts'],
+    'value src/gateway/kit': ['defineConnector'],
+    'value src/protocols/dav/connector-io': ['isIcloudDavOrigin'],
   },
   'src/connectors/icloud-calendar/index.ts': { // D4c-calendar: the iCloud preset over the CalDAV implementation
     'type src/protocols/dav/connector-io': ['DavPreset'],

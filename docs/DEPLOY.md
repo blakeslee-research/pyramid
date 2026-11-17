@@ -1404,9 +1404,56 @@ Then sign in with a passkey. The old calendar service returns, with the checker 
 ### Still owed
 
 - **`calendar_respond`** is the one calendar tool your scripted calendar test of 2026-11-15 did not cover; [LIVE-TEST.md](LIVE-TEST.md) item 5.9 has an optional check. A real send, a message over 4 MiB and linked work accounts have also never been exercised live.
-- **Contacts** still run on the old path, with the checker only logging; they move in the contacts update.
+- **Contacts** still run on the old path, with the checker only logging; they move in the contacts update. *(2026-11-17: they moved in D4c-contacts, section 24.)*
 - The cached home that is never re-discovered for 24 hours, and the email-alarm helper that skips the alarm after each one it removes, are owed fixes ([GATEWAY-CONTRACTS.md C§23.13](GATEWAY-CONTRACTS.md#c2313-open-notes-and-what-this-step-does-not-close)).
 - Section 22's owed items are unchanged.
+
+## 24. Updating a live deployment: D4c-contacts (contacts category, enforcing)
+
+This section is for a deployment that runs D4c-calendar (section 23, commit `60195b3`). D4c-contacts moves the four contacts tools onto the same connector layer ([GATEWAY-DESIGN.md §13.7](GATEWAY-DESIGN.md#137-expand-then-contract-sequence-decision-13); what was built is in [GATEWAY-CONTRACTS.md C§24](GATEWAY-CONTRACTS.md#c24-amendments-from-the-d4c-contacts-build)). The request checker, which has only logged contact requests until now, **refuses** one outside its declared list before it leaves; every update or delete of a contact must match the reading and the backup taken in the same call, and every updated card body is checked. **What you and the AI client see stays the same.** Nothing stored changes: no schema, id, cursor or setting, and a contact Claude creates still carries the old marker line.
+
+### What changes for the caller
+
+Five things the old code allowed are refused now (each needs something unusual; the logs of 2026-11-11 to 2026-11-17 show 23 contacts calls, all fine):
+
+- **A cached address-book home of another shape**: contacts calls fail until the cache entry expires (24 hours); it is not re-discovered.
+- **An id whose path is of another shape or whose name the guards refuse**: the call fails with the route-refusal error. A contact iCloud itself lists under such a name still appears in `contacts_search`, but reading, updating or deleting it fails.
+- **A write that iCloud redirects to another path, owner or service**: refused, nothing is sent there.
+- **A change or delete whose read of the contact came back without an entity tag**: refused before the backup (iCloud always sends one).
+- **A first search of about 19,000 or more changed contacts** (more than 1,000 requests in one call) fails once with the route-refusal error; what it already indexed stays, so the next search continues.
+- **A card body the contact check refuses** (a changed provenance line, or a dropped email, phone, URL, address or UID on a contact you made in Apple Contacts): none is expected.
+
+The contacts tools now also **accept** second-format ids (`c2.icloud.…`) on input; nothing emits them.
+
+### Deploy
+
+Prerequisite: D4c-calendar is deployed and section 23's checks passed. No new variable, secret or setting. Save the AI client's account information output, and a `contacts_search` result (no query), as the "before". Deploy from a **clean checkout of the commit that adds this section**, run `pnpm run deploy:checked` and note the **rollback target** (the D4c-calendar version) and the UTC time it prints. The rehearsal pairs D4c-calendar (commit `60195b3`) with this tree, both schema v5, and must end with a line that reads `rehearsal: OK — D4c-calendar -> D4c-contacts -> D4c-calendar -> D4c-contacts on one persisted store`. If it names D4c-mail-4 or `e06082c` instead, you are not deploying the commit that adds this section: stop.
+
+### Verify, in this order
+
+Stop and roll back at the first real failure. **Correct means exactly what it looked like before this deploy.**
+
+1. **Sign in on the owner page with a passkey.** The storage-schema line still reads v5. The account information is identical to your saved copy.
+2. **Search contacts** with no query, then by a name: the same contacts as your saved result and as Contacts shows, groups not listed. **Open one contact** you made in Apple Contacts: its fields, labels and groups as in Contacts, `createdByBridge` false.
+3. **Create a test contact with a non-ASCII name**, search for it and open it (`createdByBridge` true), add a phone number, then delete it. Each step succeeds, your devices show it appear, change and disappear, and `/owner` shows a backup for the change and for the delete.
+
+### Check the logs
+
+Watch with `pnpm exec wrangler tail`, as in section 15. **Healthy:** each step shows its `"event":"tool_call"` line with the contacts tool's name and `"code":"ok"`. The one new kind of line is the handle's refusal line of section 23, now with a contacts route (`book-list`, `multiget`, `card-get`, `card-create`, `card-put`, `card-delete`): `"code":"route_refused"` (rule `path_unmatched` and similar; `requests_capped` for the large first sync) or `host_refused`, or `inspector_refused` on `card-put`. **Such a line means a contacts request or body was stopped before it left.** Roll back and report one that a check above produced, or that follows a call that worked before (with its time and the step; the line carries no address, path, tag or content). A refusal for one oddly named contact or one odd body is the change listed above: report it, no rollback needed unless a check failed. Also roll back and report an `"event":"internal_error"` line naming `icloud-contacts`.
+
+### Rolling back D4c-contacts
+
+**If every contacts call fails, roll back at once**: that is a cached home or a path shape the checker refuses (not dropped for up to 24 hours). Roll back **one step**, to the version `deploy:checked` printed:
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+Then sign in with a passkey. The old contacts service returns, with the checker logging CardDAV requests again. **There is nothing to undo**: no schema change (still v5), no new Durable Object method, no change to ids, cursors or entity tags, the discovery cache keeps its key (`dav:carddav`) and value, and backups and daily counters are the same rows. After a rollback the `c2.icloud.…` ids are refused as before. **Never roll back further than one step** (see [Rolling back](#rolling-back)).
+
+### Still owed
+
+The contacts owed list is in [GATEWAY-CONTRACTS.md C§24.8](GATEWAY-CONTRACTS.md#c248-owed); [LIVE-TEST.md](LIVE-TEST.md) item 6.6 is the longer check. Section 23's owed items are unchanged.
 
 ---
 
