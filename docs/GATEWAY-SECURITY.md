@@ -144,7 +144,7 @@ weakened or renumbered. Two are touched outside the SEC-75..113 list below:
   with closed fields only: `{"level":"error","event":"internal_error","cid":…,"reason":"realm_tampered","count":N}`
   (the handle factory's variant adds `"connector":"<id>"` before `count`). `count` is the number of captured built-ins
   that changed; the line never names one or carries a value. The line is observation only: nothing is refused (decision
-  48). `src/services/registry.ts` and `src/gateway/handles.ts` write it; `test/unit/gateway/realm-observe.test.ts` pins
+  48). `src/gateway/handles.ts` writes it (and, until D6c, `src/services/registry.ts`; since D6b the tool layer, `src/gateway/tools.ts`, writes the once-per-isolate observation); `test/unit/gateway/realm-observe.test.ts` pins
   its exact shape through the real logger.
 - **SEC-66 (inert seams; no work at module load).** `src/core/intrinsics.ts` reads and records built-ins when it loads;
   that capture is deliberate (it must run before any other module), calls no random, crypto, timer or clock function,
@@ -393,7 +393,7 @@ stay open unless marked):
   routes keep Graph's own path characters). To close: narrow them once real Graph traffic has been observed.
 - **Only the Graph presenter imports the category kit**; the Gmail presenter builds its untrusted text through shared
   helpers. To close: both presenters build untrusted text the same way.
-- **Unused code.** `isLabelId` in `src/protocols/mailrest/gmail.ts` has no user under `src/`, and `src/linked/common.ts`
+- **Unused code.** `isLabelId` in `src/protocols/mailrest/gmail.ts` has no user under `src/`, and `src/linked/common.ts` (*2026-11-17, D6c: deleted*)
   has no importer. To close: remove them or give them their user.
 - **"Clean logs before enforcing" (decision 41) is vacuous for Graph and Gmail.** Those logs have never carried
   work-mail traffic, because nothing has been linked since the request checker was deployed; decision 47 chose enforcing
@@ -649,6 +649,8 @@ the 35 recorded calls and the tests named at each requirement):
 - **The server instructions no longer say that a `mail_send` draft is expected behaviour** (the tool description says the email
   is saved as a draft and the result says so).
 
+*D6c (2026-11-17, C§27; nothing a caller sees changes).* The old-versus-new comparisons, the facades and the service registry named in the earlier sections of this document no longer exist; those proofs stay as history and are reproducible by checking out commit `29cac29`. The recorded-call replay (`test/unit/gateway/equivalence.test.ts`), the per-tool contract tests and the tests against the frozen copies under `test/oracle/` protect those areas now. The "legacy seam" of the item above is gone (the tool layer reaches entries through `ToolCall.entry(group)`); the frozen copies, `src/mail/session.ts` and the types in `src/core/services.ts` are owed to a later test-only step (D6d, D§18). The "no importer" finding about `src/linked/common.ts` are closed by the deletion.
+
 ---
 
 ## 3. SEC-75..115: new requirements
@@ -697,7 +699,7 @@ file is its imports plus one `defineConnectorDecl` declaration and nothing else 
 of connector-safe protocol modules is **unchanged**: the iCal mapping, recurrence and time-zone modules stay off it until
 D4c-calendar. The rules for `src/connectors/**` do not yet include a rule for `UntrustedText` (SEC-111). Also from D4c-0,
 two rules outside the connector tree (`test/security/source-scan.test.ts`): **R-REG**, `registerBridgeTool` may appear
-only in its definition (`src/mcp/server.ts`) and the four tool files `src/mcp/tools/{account,calendar,contacts,mail}.ts`,
+only in its definition (`src/mcp/server.ts`) and the tool files (`src/gateway/tools.ts` and `src/mcp/tools/account.ts`; *2026-11-17, D6c: the old `src/mcp/tools/{calendar,contacts,mail}.ts` are deleted*),
 as a plain named import or a direct call, `registerTool` only in `server.ts`, `setRequestHandler` nowhere, and
 `src/mcp/server` may be value-imported only by those files and `src/mcp/handler.ts`, always as a static named-only import
 (`gateway/tools.ts` joins the pins at P6, D§17.2); and **R-NET**, no file under `src/gateway/` uses `fetch` in any

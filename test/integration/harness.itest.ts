@@ -6,7 +6,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { discoverHome } from '../../src/dav/discovery';
+import { discoverHome as discoverFrozen } from '../oracle/dav-discovery-head'; // D6c: the discovery module is deleted; its frozen copy serves this test
 import { StreamReader, StreamWriter, type ByteTransport } from '../../src/core/transport';
 import { createNodeConnect } from './node-transport';
 import { createIntegrationContext, createTestEgress, loadEndpoints, type Endpoints, type IntegrationContext } from './test-egress';
@@ -291,12 +291,12 @@ describe('CalDAV / CardDAV over Node fetch (Radicale) through the pinned-host se
   });
 
   it('the shared src/dav client discovers the seeded calendar home and address book', async () => {
-    const cal = await discoverHome(ctx.davClient('caldav'), 'caldav', ctx.state);
+    const cal = await discoverFrozen(ctx.davClient('caldav') as unknown as Parameters<typeof discoverFrozen>[0], 'caldav', ctx.state);
     expect(cal.origin).toBe('https://caldav.icloud.com');
     expect(cal.principalPath).toBe(ep.dav.principalPath);
     expect(cal.homePath.startsWith('/owner%40example.com/')).toBe(true);
 
-    const card = await discoverHome(ctx.davClient('carddav'), 'carddav', ctx.state);
+    const card = await discoverFrozen(ctx.davClient('carddav') as unknown as Parameters<typeof discoverFrozen>[0], 'carddav', ctx.state);
     expect(card.origin).toBe('https://contacts.icloud.com');
     expect(card.collectionPath).toBe(ep.dav.addressbookPath);
   });

@@ -3,10 +3,10 @@
 // `1` after unescaping and trimming. D0 recognizes both; new cards still carry the old marker.
 import { describe, expect, it } from 'vitest';
 import { BridgeError } from '../../../src/core/errors';
-import { VCardDoc } from '../../../src/contacts/vcard';
+import { VCardDoc } from '../../../src/protocols/vcard/vcard';
 import {
   BRIDGE_MARKER, PROVENANCE_MARKERS, PYRAMID_MARKER, applyFields, isBridgeCreated, newCardText, readCard, validateFields,
-} from '../../../src/contacts/vcard-map';
+} from '../../../src/protocols/vcard/vcard-map';
 import { APPLE_CARD } from '../../fixtures/vcard/cards';
 
 const NOW = Date.UTC(2026, 10, 11, 12, 0, 0);

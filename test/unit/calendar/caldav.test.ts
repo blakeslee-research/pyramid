@@ -7,8 +7,8 @@ import { describe, expect, it } from 'vitest';
 import { presentCalendars } from '../../../src/categories/calendar/present/icloud';
 import { encodePathId } from '../../../src/core/ids';
 import { CALENDAR_PROPFIND_BODY, calendarQueryBody, toCalendarEntry, type CalendarEntry } from '../../../src/protocols/dav/caldav';
-import { type DavHome } from '../../../src/dav/discovery';
-import { parseMultistatus } from '../../../src/dav/multistatus';
+import { type DavHome } from '../../../src/protocols/dav/connector-io';
+import { parseMultistatus } from '../../../src/protocols/dav/multistatus';
 import { CALENDARS_PROPFIND } from '../../fixtures/dav/calendar/propfind';
 import { testConfig } from '../../fakes/test-deps';
 

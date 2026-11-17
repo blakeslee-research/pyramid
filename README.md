@@ -109,13 +109,14 @@ src/index.ts, src/app.ts      Worker entry and composition root
 src/core/                     config, errors, logger, egress (the only outbound path), gates, ids, limits, content hygiene
 src/auth/                     edge guard, OAuth provider setup, token guard, /authorize, /setup, /owner, passkeys, maintenance
 src/state/bridge-state.ts     the Durable Object (all atomic state)
-src/protocols/                protocol code: IMAP, SMTP, MIME, WebDAV plumbing (XML, multistatus, client, discovery),
+src/protocols/                protocol code: IMAP, SMTP, MIME, WebDAV plumbing (XML, multistatus, client, hrefs, connector I/O),
                               iCalendar mapping, recurrence and its safety guard, time zones, vCard editor, mail-REST mapping
-src/dav/                      re-export shims to src/protocols/dav (until the tool-surface phase)
-src/mail/                     mail session and service (src/mail/{imap,smtp,mime}: re-export shims to src/protocols)
-src/calendar/                 CalDAV, calendar service (plus re-export shims to src/protocols/ical)
-src/contacts/                 CardDAV, contact index, contacts service (plus re-export shims to src/protocols/vcard)
-src/mcp/                      MCP handler, compatibility shim, tool registration, rendering, audit
+src/config/                   the typed gateway config (schema, loader, connector tables, binding policy)
+src/connectors/               the connectors: iCloud mail, calendar and contacts, IMAP, Microsoft 365 and Gmail mail, CalDAV, CardDAV
+src/categories/               the mail, calendar and contacts categories: entries, operations, presenters, tool specs
+src/gateway/                  accounts, registry, call contexts, checked egress, sessions, OAuth token vault, cursors, tool registration
+src/mail/, src/linked/        thin wrappers (mail session; linked-account access tokens)
+src/mcp/                      MCP handler, request normalization, server, rendering, audit, the account tools
 test/unit, test/security      unit tests in workerd; source-scan and configuration tests
 test/review                   proof-of-concept tests from the security reviews, kept as regression tests
 test/e2e                      the whole Worker end to end (workerd), the leak canary, and the real-runtime boot check

@@ -13,21 +13,23 @@ import { createMcpHandler } from '@modelcontextprotocol/server';
 import ICAL from 'ical.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { summarize } from '../../src/categories/contacts/index';
-import { createContactsService } from '../../src/contacts/service';
+import { createContactsEntry as createContactsService } from '../../src/categories/contacts/entry';
 import { untrusted } from '../../src/core/content';
 import { encodeMessageId, encodePathId } from '../../src/core/ids';
-import { parseMessage } from '../../src/mail/mime/parse';
-import { createMailService } from '../../src/mail/service';
+import { parseMessage } from '../../src/protocols/mime/parse';
+import { createIcloudMailEntry as createMailService } from '../../src/categories/mail/entry';
+import { __setEntriesForTest } from '../../src/gateway/tools';
 import { renderSuccess } from '../../src/mcp/render';
 import { buildServer, type ToolDeps } from '../../src/mcp/server';
 import { FakeDav } from '../fakes/fake-dav';
-import { createFakeServices } from '../fakes/fake-services';
+import { createFakeEntries } from '../fakes/fake-entries';
 import { createTestDeps, TEST_PASSWORD } from '../fakes/test-deps';
 import { CAL, calendarBed, rejectsWith } from '../fixtures/dav/calendar/setup';
 import { simpleCard } from '../fixtures/vcard/cards';
 import { caught, fetchSummaries, harness, imapLogin, logout, move, MOVE_CAPS, open, pinUuid, UV } from '../unit/mail/helpers';
 
 afterEach(() => {
+  __setEntriesForTest(null);
   vi.restoreAllMocks();
 });
 
@@ -280,8 +282,9 @@ describe('D-5 invisible variation selectors (and other format characters) reach 
 describe('D-6 a rejected write call can store tens of KB of caller-chosen strings in the audit table', () => {
   it('D-6 the audit row of a call that failed validation carries at most one id worth of targets', async () => {
     const t = createTestDeps();
-    const fake = createFakeServices();
-    const toolDeps: ToolDeps = { deps: t.deps, scope: t.scope, nonce: 'abcdEFGH', services: () => fake.services() };
+    const fake = createFakeEntries();
+    __setEntriesForTest(fake.factory({ respectConfig: false }));
+    const toolDeps: ToolDeps = { deps: t.deps, scope: t.scope, nonce: 'abcdEFGH' };
     const handler = createMcpHandler(() => buildServer(toolDeps), { legacy: 'stateless', responseMode: 'json' });
     // Event-shaped ids are not valid mail_update ids, so validation fails before any service or quota is touched. (D6b: in
     // the second format, with the write's `account`; a first-format id would be answered stale_id before the schema.)

@@ -7,8 +7,8 @@
 // breaker; and a missing Durable Object method (deploy skew) is internal{state_method_missing}, never swallowed by the
 // client's own error mapping.
 import { describe, expect, it } from 'vitest';
-import { createCalendarService } from '../../../src/calendar/service';
-import { createContactsService } from '../../../src/contacts/service';
+import { createCalendarEntry as createCalendarService } from '../../../src/categories/calendar/entry';
+import { createContactsEntry as createContactsService } from '../../../src/categories/contacts/entry';
 import { sha256Hex } from '../../../src/core/crypto';
 import { BridgeError } from '../../../src/core/errors';
 import { secretFingerprint } from '../../../src/core/secrets';

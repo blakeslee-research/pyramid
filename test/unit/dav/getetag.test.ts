@@ -2,7 +2,7 @@
 // empty → null, only from a 2xx propstat), plus a structural check that the CalDAV connector (with its protocol module)
 // and the CardDAV connector (with its protocol module) do not extract getetag themselves (a future extraction must not bypass the normalization).
 import { describe, expect, it } from 'vitest';
-import { getetagOf, parseMultistatus, type DavResponse } from '../../../src/dav/multistatus';
+import { getetagOf, parseMultistatus, type DavResponse } from '../../../src/protocols/dav/multistatus';
 import { captureLogger } from '../../fakes/test-deps';
 import { stripSource } from '../../security/scan-lib';
 

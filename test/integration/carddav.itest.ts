@@ -9,11 +9,11 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { BridgeError } from '../../src/core/errors';
 import { decodePathId, encodePathId } from '../../src/core/ids';
 import type { ContactsService } from '../../src/core/services';
-import { createContactsService } from '../../src/contacts/service';
-import { VCardDoc } from '../../src/contacts/vcard';
-import { readCard } from '../../src/contacts/vcard-map';
-import type { DavClient } from '../../src/dav/client';
-import { discoverHome, type DavHome } from '../../src/dav/discovery';
+import { createContactsEntry as createContactsService } from '../../src/categories/contacts/entry';
+import { VCardDoc } from '../../src/protocols/vcard/vcard';
+import { readCard } from '../../src/protocols/vcard/vcard-map';
+import type { DavClient } from '../../src/protocols/dav/client';
+import { discoverHome as discoverFrozen, type DavHome } from '../oracle/dav-discovery-head'; // D6c: the discovery module is deleted; its frozen copy serves this test
 import { APPLE_CARD, APPLE_UID } from '../fixtures/vcard/cards';
 import { createIntegrationContext, loadEndpoints, type Endpoints, type IntegrationContext } from './test-egress';
 
@@ -53,7 +53,7 @@ beforeAll(async () => {
   });
   svc = createContactsService(ctx.deps, ctx.sctx);
   dav = ctx.davClient('carddav');
-  home = await discoverHome(dav, 'carddav', ctx.state);
+  home = await discoverFrozen(dav as unknown as Parameters<typeof discoverFrozen>[0], 'carddav', ctx.state); // the frozen discovery is typed against the frozen client class
   expect(home.collectionPath).not.toBeNull();
   // An Apple-style card that the bridge did not create, written directly (not through the service).
   const path = `${home.collectionPath!}itest-apple-${suffix}.vcf`;

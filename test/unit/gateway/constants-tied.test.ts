@@ -22,8 +22,9 @@ const RAW: Record<string, string> = {
   ...import.meta.glob('/src/gateway/handles.ts', { query: '?raw', import: 'default', eager: true }),
   ...import.meta.glob('/src/core/egress.ts', { query: '?raw', import: 'default', eager: true }),
   ...import.meta.glob('/src/categories/contacts/index.ts', { query: '?raw', import: 'default', eager: true }),   // D4c-contacts: the multiget fan-out moved here from src/contacts/carddav.ts
-  ...import.meta.glob('/src/calendar/*.ts', { query: '?raw', import: 'default', eager: true }),
-  ...import.meta.glob('/src/protocols/dav/discovery.ts', { query: '?raw', import: 'default', eager: true }),
+  ...import.meta.glob('/src/protocols/ical/*.ts', { query: '?raw', import: 'default', eager: true }),   // D6c: src/calendar/ is gone (shims deleted); the calendar code is these and the entry
+  ...import.meta.glob('/src/categories/calendar/entry.ts', { query: '?raw', import: 'default', eager: true }),
+  ...import.meta.glob('/src/protocols/dav/connector-io.ts', { query: '?raw', import: 'default', eager: true }),   // D6c: src/protocols/dav/discovery.ts is deleted; the key is in davHomeCacheKey
   ...import.meta.glob('/src/gateway/sessions/imap.ts', { query: '?raw', import: 'default', eager: true }),
 } as Record<string, string>;
 const src = (path: string): string => {
@@ -54,7 +55,7 @@ describe('restated constants agree', () => {
     const inFlight = Number(m![1]);
     for (const id of ['carddav', 'icloud-contacts']) expect(CONNECTOR_DECLS[id as 'carddav'].limits.concurrency, id).toBe(inFlight);
     for (const id of ['caldav', 'icloud-calendar']) expect(CONNECTOR_DECLS[id as 'caldav'].limits.concurrency, id).toBe(1);
-    const calendar = Object.entries(RAW).filter(([p]) => p.startsWith('/src/calendar/'));
+    const calendar = Object.entries(RAW).filter(([p]) => p.startsWith('/src/protocols/ical/') || p === '/src/categories/calendar/entry.ts');
     expect(calendar.length).toBeGreaterThan(0);
     for (const [p, s] of calendar) expect(/Promise\.(?:all|allSettled|any|race)\b|IN_FLIGHT/.test(s), p).toBe(false);
   });
@@ -89,7 +90,8 @@ describe('restated constants agree', () => {
   it('the legacy cache keys agree across the handles, the state layer and the code that stores them; the reserved ids are their first segments', () => {
     const handles = Object.values(LEGACY_CACHE_KEYS).flat().sort();
     expect(handles).toEqual([...STATE_LEGACY_CACHE_KEYS].sort());
-    expect(src('/src/protocols/dav/discovery.ts')).toContain("{ caldav: 'dav:caldav', carddav: 'dav:carddav' }");
+    expect(src('/src/protocols/dav/connector-io.ts')).toContain("if (service === 'caldav') return 'dav:caldav';");
+    expect(src('/src/protocols/dav/connector-io.ts')).toContain("if (service === 'carddav') return 'dav:carddav';");
     expect(src('/src/gateway/sessions/imap.ts')).toContain("const FOLDER_CACHE_KEY = 'mail:folders';");
     const firstSegments = [...new Set(STATE_LEGACY_CACHE_KEYS.map((k) => k.split(':')[0]!))].sort();
     expect([...RESERVED_CONNECTOR_IDS].sort()).toEqual(firstSegments);

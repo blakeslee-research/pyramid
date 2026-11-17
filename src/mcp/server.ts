@@ -18,18 +18,15 @@ import { toToolError } from '../core/errors';
 import type { GrantView } from '../gateway/accounts';
 import type { CategoryName, OpClass } from '../gateway/contract';
 import { registerCategoryTools } from '../gateway/tools';
-import type { Services } from '../services/registry';
 import { renderError, renderSuccess } from './render';
 import { forListing, parseToolInput } from './schemas';
 import { registerAccountTools } from './tools/account';
 
 /**
- * What every tool of one request shares. `services` is TESTS ONLY until stage 3 (handler.ts never sets it): a test's
- * own service groups, used for the listing and by `ToolCall.legacyService` exactly as the services memo was; it goes
- * with the fake services in stage 3. `grant` is TESTS ONLY until D7a (handler.ts never sets it): the grant view the
+ * What every tool of one request shares. `grant` is TESTS ONLY until D7a (handler.ts never sets it): the grant view the
  * tools apply; absent = every v1 grant's view, `{tags: '*'}`.
  */
-export type ToolDeps = { deps: AppDeps; scope: RequestScope; services?: () => Services; nonce: string; grant?: GrantView };
+export type ToolDeps = { deps: AppDeps; scope: RequestScope; nonce: string; grant?: GrantView };
 
 export const SERVER_NAME = 'icloud-mcp-bridge';
 export const SERVER_VERSION = '0.1.0';

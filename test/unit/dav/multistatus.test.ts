@@ -2,7 +2,7 @@
 // status lines, propstats, and the helpers.
 import { describe, expect, it } from 'vitest';
 import { BridgeError } from '../../../src/core/errors';
-import { hasResourceType, parseMultistatus, parseMultistatusDetailed, parseStatusLine, propHref, propOk } from '../../../src/dav/multistatus';
+import { hasResourceType, parseMultistatus, parseMultistatusDetailed, parseStatusLine, propHref, propOk } from '../../../src/protocols/dav/multistatus';
 import { captureLogger } from '../../fakes/test-deps';
 
 const D = (l: string): string => `{DAV:}${l}`;

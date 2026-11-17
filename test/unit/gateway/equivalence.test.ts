@@ -40,7 +40,7 @@
 import { describe, expect, it } from 'vitest';
 import { sha256Hex } from '../../../src/core/crypto';
 import { encodeGmailMessageId, encodeM365MessageId, encodeMessageId, encodePathId } from '../../../src/core/ids';
-import { parseMessage } from '../../../src/mail/mime/parse';
+import { parseMessage } from '../../../src/protocols/mime/parse';
 import { FakeDav } from '../../fakes/fake-dav';
 import { FakeLinked, gmailB64, json, LINKED_ENV, linkDirect, M365_ADDRESS, GMAIL_ADDRESS, rawMessage } from '../../fakes/fake-linked';
 import { FakeClock, FakeState } from '../../fakes/fake-state';

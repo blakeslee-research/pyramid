@@ -5,7 +5,7 @@ import type { MailboxRole } from '../../../src/core/config';
 import { BridgeError } from '../../../src/core/errors';
 import {
   decodeFolderCache, encodeFolderCache, isSelectable, requireRole, resolveFolder, resolveRoles, roleOf, type FolderEntry,
-} from '../../../src/mail/imap/folders';
+} from '../../../src/protocols/imap/folders';
 import { testConfig } from '../../fakes/test-deps';
 
 const f = (name: string, ...flags: string[]): FolderEntry => ({ name, delimiter: '/', flags });

@@ -1,6 +1,6 @@
 // Calendar test bed (workstream C): a FakeDav iCloud account with calendars covering every sharing state, the real
 // egress pin (createTestDeps), FakeState, and a CalendarService over them.
-import { createCalendarService } from '../../../../src/calendar/service';
+import { createCalendarEntry as createCalendarService } from '../../../../src/categories/calendar/entry';
 import type { Env } from '../../../../src/core/env';
 import { encodePathId } from '../../../../src/core/ids';
 import type { CalendarService } from '../../../../src/core/services';

@@ -12,7 +12,7 @@ import type { CalendarWriteResult } from '../../../src/core/services';
 import { encodeGlobalId } from '../../../src/gateway/ids';
 import { stripEmailAlarms } from '../../../src/protocols/ical/ical-map';
 import { DAV_HOME_TTL_SEC, homeCacheValue, isIcloudDavOrigin, withHomeVia, type DavHome, type DavPort, type DavPreset } from '../../../src/protocols/dav/connector-io';
-import { FAKE_IDS, fakeEventDetail, fakeEventInstance } from '../../fakes/fake-services';
+import { FAKE_IDS, fakeEventDetail, fakeEventInstance } from '../../fakes/fake-entries';
 import { callTool, enveloped, errorOf, harness, listTools, resetSeam } from '../mcp/helpers';
 
 afterEach(resetSeam);

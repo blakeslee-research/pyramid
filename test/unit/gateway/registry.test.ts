@@ -21,7 +21,7 @@ import type { ConnectorManifestDecl, HttpEndpoint, RouteSpec } from '../../../sr
 import { CONNECTOR_BASES, CONNECTOR_DECLS } from '../../../src/gateway/registry';
 import { LINKED_SCOPES } from '../../../src/gateway/oauth/providers';
 import { CALENDAR_PROPFIND_BODY, calendarQueryBody } from '../../../src/protocols/dav/caldav';
-import { DISCOVERY_BODIES } from '../../../src/protocols/dav/discovery';
+import { DISCOVERY_BODIES } from '../../oracle/dav-discovery-head'; // D6c: the discovery module is deleted; the frozen copy's bodies are byte-identical
 
 const DECLS: readonly (readonly [string, ConnectorManifestDecl])[] = Object.entries(CONNECTOR_DECLS);
 const decl = (id: string): ConnectorManifestDecl => DECLS.find(([k]) => k === id)![1];

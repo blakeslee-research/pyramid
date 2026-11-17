@@ -14,7 +14,7 @@ import { secretPresent } from '../../../src/core/secrets';
 import * as contract from '../../../src/gateway/contract';
 import { icloudSessionAccount, type SessionAccount } from '../../../src/gateway/accounts';
 import { withImapSession } from '../../../src/gateway/sessions/imap';
-import { createMailService } from '../../../src/mail/service';
+import { createIcloudMailEntry as createMailService } from '../../../src/categories/mail/entry';
 import { submitSmtp as submitMailSmtp, withImapSession as withMailSession } from '../../../src/mail/session';
 import { encodeMessageId } from '../../../src/core/ids';
 import { TEST_PASSWORD, testConfig, testEnv } from '../../fakes/test-deps';

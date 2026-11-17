@@ -34,8 +34,8 @@ import type { ComposeRequest as ToolComposeRequest } from '../../../../src/core/
 import type { QuotaKey, QuotaResult } from '../../../../src/core/state';
 import type { LocalId } from '../../../../src/gateway/contract';
 import { mailDraft, mailSend, uncertainSendHint, type MailComposeArgs } from '../../../../src/categories/mail/ops/compose';
-import { mailbox as wireMailbox } from '../../../../src/mail/imap/commands';
-import { encodeFolderCache, type FolderEntry } from '../../../../src/mail/imap/folders';
+import { mailbox as wireMailbox } from '../../../../src/protocols/imap/commands';
+import { encodeFolderCache, type FolderEntry } from '../../../../src/protocols/imap/folders';
 import { createMailService, uncertainSendHint as todayUncertainSendHint } from '../../../oracle/mail-service-head';
 import { withImapSession } from '../../../../src/mail/session';
 import { originalFromParsed } from '../../../../src/protocols/mime/compose';

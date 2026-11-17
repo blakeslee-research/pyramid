@@ -27,7 +27,7 @@ import type { FakeLinked } from '../fakes/fake-linked';
 import type { Env } from '../../src/core/env';
 import { encodeMessageId, encodePathId } from '../../src/core/ids';
 import { STATE_OBJECT_NAME, type BridgeStateApi } from '../../src/core/state';
-import { encodeFolderCache, type FolderEntry } from '../../src/mail/imap/folders';
+import { encodeFolderCache, type FolderEntry } from '../../src/protocols/imap/folders';
 import { ENVELOPE_KEY } from '../../src/mcp/render';
 import { FakeDav } from '../fakes/fake-dav';
 import { FakeClock } from '../fakes/fake-state';

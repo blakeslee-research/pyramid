@@ -10,7 +10,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { b64urlDecode } from '../../../src/core/crypto';
 import { parseJsonObject as vaultParseJsonObject } from '../../../src/gateway/oauth/access';
 import { forgetLinkedAccessTokens } from '../../../src/linked/access';
-import { GRAPH_FOLDERS_MAX as LIVE_FOLDERS_MAX, GRAPH_ROLE_FOLDERS as LIVE_ROLE_FOLDERS } from '../../../src/linked/graph';
+import { GRAPH_FOLDERS_MAX as LIVE_FOLDERS_MAX, GRAPH_ROLE_FOLDERS as LIVE_ROLE_FOLDERS } from '../../../src/categories/mail/entry';
 import { synthesizeAndParse, type SearchArgs } from '../../../src/protocols/mailrest/common';
 import * as G from '../../../src/protocols/mailrest/graph';
 import { createGraphMailService, GRAPH_FOLDERS_MAX as HEAD_FOLDERS_MAX, GRAPH_ROLE_FOLDERS as HEAD_ROLE_FOLDERS } from '../../oracle/linked-graph-head';

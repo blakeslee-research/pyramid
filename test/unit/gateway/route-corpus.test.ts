@@ -10,7 +10,7 @@
 //  C. The whole recording's egress traffic, token calls included, replayed through the DECORATOR with a capturing
 //     logger: ZERO observations, and the wrapped egress receives the identical objects. This is what the owner's log
 //     check after deploying relies on.
-//  D. The live path: real tool calls through the real MCP handler → createServices (which installs the decorator) →
+//  D. The live path: real tool calls through the real MCP handler → the tool layer (which installs the decorator) →
 //     the real services and egress over FakeDav / FakeLinked (the e2e fixture world's iCloud and the linked fakes of
 //     the equivalence suite): zero observations; and one deliberately odd href proves the decorator is on that path.
 //  E. Live-shape risks: request strings today's code can send that the recording does not contain, each with the line
@@ -205,7 +205,7 @@ function stubEgress(final: (req: DavHttpRequest) => string): { egress: Egress; s
 }
 
 describe('C. the whole recorded traffic through the decorator: zero observations', () => {
-  it('every DAV, linked API and token call of the 35 scenarios, one decorator per scenario (as createServices builds one per call)', async () => {
+  it('every DAV, linked API and token call of the 35 scenarios, one decorator per scenario (as the tool layer builds one per call)', async () => {
     const cap = captureLogger();
     const recorded = recordedRequests();
     const tokens = recordedTokenCalls();
@@ -250,7 +250,7 @@ describe('C. the whole recorded traffic through the decorator: zero observations
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
-// D. The live path: real tool calls through createServices (which installs the decorator)
+// D. The live path: real tool calls through the tool layer (which installs the decorator)
 
 const CAL_HOME = '/123/calendars/';
 const CAL = { home: `${CAL_HOME}home/`, family: `${CAL_HOME}family/`, holidays: `${CAL_HOME}holidays/` } as const;
@@ -389,7 +389,7 @@ function live(name: string, world: () => { o: Awaited<ReturnType<Scenario['world
   };
 }
 
-describe('D. the live path through createServices: zero observations on today\'s tool calls', () => {
+describe('D. the live path through the tool layer: zero observations on today\'s tool calls', () => {
   it('calendar, contacts, Microsoft 365 and Gmail tool calls over the e2e fixture world, a partition redirect included', async () => {
     const dav = (): { o: { dav: FakeDav }; seeds: DavSeeds } => { const s = davWorld(); return { o: { dav: s.dav }, seeds: s }; };
     const redirected = (): { o: { dav: FakeDav }; seeds: DavSeeds } => {

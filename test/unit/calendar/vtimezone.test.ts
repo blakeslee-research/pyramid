@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { BridgeError } from '../../../src/core/errors';
 import {
   EMIT_TZID, findTransitions, generateVtimezone, isUtcZone, localToUtcMs, zoneOffsetMinutes,
-} from '../../../src/calendar/vtimezone';
+} from '../../../src/protocols/ical/vtimezone';
 
 const H = 3_600_000;
 

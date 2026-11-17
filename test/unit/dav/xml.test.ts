@@ -2,7 +2,7 @@
 // expansion, depth bombs, namespaces, single decoding, and an escaping builder.
 import { describe, expect, it } from 'vitest';
 import { BridgeError } from '../../../src/core/errors';
-import { childNamed, childrenNamed, clark, decodeXmlEntities, el, escapeXml, NS, parseXml, renderXml } from '../../../src/dav/xml';
+import { childNamed, childrenNamed, clark, decodeXmlEntities, el, escapeXml, NS, parseXml, renderXml } from '../../../src/protocols/dav/xml';
 
 function reason(fn: () => unknown): string {
   try {

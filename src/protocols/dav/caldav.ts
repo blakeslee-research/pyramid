@@ -9,7 +9,7 @@
 // and the protocol modules beside it; never src/core/ids, and nothing outside that base.
 import { BridgeError } from '../../core/errors';
 import { strongEtag, strongEtagOrNull } from '../../core/etag';
-import type { DavHome } from './discovery';
+import type { DavHome } from './connector-io';
 import { pathFromHref, resolveResourcePath } from './href';
 import { hasResourceType, propOk, type DavResponse } from './multistatus';
 import { childrenNamed, el, NS, renderXml, type XmlNode } from './xml';

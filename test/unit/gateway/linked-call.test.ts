@@ -98,7 +98,7 @@ interface WorldOptions {
   readonly egressThrows?: (req: LinkedHttpRequest) => unknown;
   /** The link is sealed under another LINKED_TOKEN_KEY (an unseal failure). */
   readonly otherKey?: boolean;
-  /** The services' observe-mode decorator wraps the egress, as createServices wraps it. */
+  /** The services' observe-mode decorator wraps the egress, as the tool layer wraps it. */
   readonly observe?: boolean;
 }
 

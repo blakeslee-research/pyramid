@@ -29,7 +29,7 @@ import {
 import type { VisibleBinding } from '../../../src/gateway/accounts';
 import { forListing, GlobalIdZ, IdemKey } from '../../../src/mcp/schemas';
 import { buildServer, READ_ONLY, writeHints, type ToolDeps } from '../../../src/mcp/server';
-import { FAKE_IDS } from '../../fakes/fake-services';
+import { FAKE_IDS } from '../../fakes/fake-entries';
 import { createTestDeps, type TestDeps } from '../../fakes/test-deps';
 import { callTool, enveloped, errorOf, harness, readRpc, resetSeam, type Harness } from '../mcp/helpers';
 

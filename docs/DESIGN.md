@@ -311,10 +311,10 @@ src/protocols/dav/xml.ts          S  XML build/parse
 src/protocols/dav/multistatus.ts  S  207 parsing
 src/protocols/dav/client.ts       S  DavClient
 src/protocols/dav/href.ts         S  href/id validation
-src/protocols/dav/discovery.ts    S  principal/home discovery + DO cache (since D4c-contacts not in the Worker bundle: the connectors use connector-io.ts; kept for tests and types, to be retired, GATEWAY-CONTRACTS.md C§24.8)
+src/protocols/dav/discovery.ts    S  principal/home discovery + DO cache (deleted in D6c: the connectors use connector-io.ts, which also exports `DavHome`; a frozen copy is `test/oracle/dav-discovery-head.ts`, C§27)
 src/dav/*.ts, src/mail/{imap,smtp,mime}/*.ts, src/calendar/{ical-map,recurrence,rrule-safety,vtimezone}.ts,
-  src/contacts/vcard*.ts, src/linked/common.ts   S  P4a re-export shims to the src/protocols/ modules (removed in P6)
-src/services/registry.ts      S  createServices (since D6b no longer used by the MCP server: the tool layer builds each call's state; kept as the unit tests' seam until D6c)
+  src/contacts/vcard*.ts, src/linked/common.ts   S  P4a re-export shims to the src/protocols/ modules (all deleted in D6c, C§27; src/dav/, src/calendar/, src/contacts/ no longer exist)
+src/services/registry.ts      S  createServices (deleted in D6c; since D6b the tool layer builds each call's state, and the unit tests' seam is `__setEntriesForTest` in src/gateway/tools.ts, C§27)
 src/auth/front.ts             A  createAuthFront
 src/auth/edge.ts              A  edge guard (§3.1)
 src/auth/ip.ts                A  CIDR parse/match, ipKey
@@ -342,7 +342,7 @@ src/gateway/sessions/imap.ts  M  per-account IMAP session: circuit + login quota
 src/gateway/sessions/smtp.ts  M  per-account SMTP connect and AUTH
 src/gateway/send.ts           M  the SMTP send recipe (lease, circuit, submission)
 src/mail/session.ts           M  thin wrapper: binds the `icloud` session account to the gateway sessions (unused under src/ since D4c-mail-2; kept with its tests until P6)
-src/mail/service.ts           M  createMailService: since D4c-mail-2 a facade (checks, then one call through gateway/call-context.ts)
+src/mail/service.ts           M  createMailService: a facade since D4c-mail-2 (deleted in D6c: the entry is src/categories/mail/entry.ts); src/mail/ now holds only session.ts (frozen-copy support, to go in D6d)
 src/gateway/call-context.ts   M  runMailCall: the call's IMAP session, handles, checked connector and call context (D4c-mail-2)
 src/categories/mail/**        M  the mail category: data model, module, hooks, operations, the iCloud presenter (D4c-mail-2)
 src/connectors/{imap,icloud-mail}/index.ts  M  the IMAP connector and its iCloud preset: every IMAP command of the mail tools (D4c-mail-2)
@@ -355,12 +355,12 @@ src/protocols/ical/ical-map.ts      C  VEVENT ↔ DTO, read-modify-write, param 
 src/protocols/ical/recurrence.ts    C  instance expansion (RecurIterator under the guard's budgets; zone caps)
 src/protocols/ical/rrule-safety.ts  C  recurrence-rule termination guard (DP-1): normalise, plan, bound, everSatisfiable
 src/protocols/ical/vtimezone.ts     C  VTIMEZONE generation and Intl offsets
-src/calendar/service.ts       C  createCalendarService (since D4c-calendar a facade: one runCalendarCall per tool call into the calendar category, src/gateway/calendar-call.ts and src/categories/calendar/)
+src/calendar/service.ts       C  createCalendarService (a facade since D4c-calendar, deleted in D6c: the entry is src/categories/calendar/entry.ts)
 src/contacts/carddav.ts       K  CardDAV requests (PROPFIND, adaptive multiget) (deleted in D4c-contacts: the CardDAV connectors in src/connectors/{carddav,icloud-contacts}/ and src/protocols/dav/{carddav,connector-io}.ts do this work)
 src/contacts/card-index.ts    K  DO-backed summary index sync (deleted in D4c-contacts: moved to src/categories/contacts/index.ts)
 src/protocols/vcard/vcard.ts      K  line-preserving vCard 3.0 parser/editor
 src/protocols/vcard/vcard-map.ts  K  vCard ↔ DTO, Apple labels, contact-point protection
-src/contacts/service.ts       K  createContactsService (since D4c-contacts a facade: one runContactsCall per tool call into the contacts category, src/gateway/contacts-call.ts and src/categories/contacts/)
+src/contacts/service.ts       K  createContactsService (a facade since D4c-contacts, deleted in D6c: the entry is src/categories/contacts/entry.ts)
 src/mcp/handler.ts            T  createMcpApiHandler
 src/mcp/compat.ts             T  normalizeMcpRequest
 src/mcp/server.ts             T  buildServer (the only tool-registration entry)
@@ -370,10 +370,10 @@ src/mcp/audit.ts              T  audit record builder
 src/mcp/tools/account.ts      T  account_info (since D6b also registers accounts_list, src/mcp/tools/accounts.ts)
 src/gateway/{tools,resolve,fanout,cursors,quotas}.ts  M  the tool layer since D6b: registration and the call wrapper, selectors and targets, fan-out, `p2` cursors, multi-scope quotas
 src/categories/{mail,calendar,contacts}/{tools,entry}.ts  M  since D6b the tool specs and the former facade bodies (the tools are registered from here)
-src/mcp/tools/mail.ts         T  mail_* tools (since D6b only a re-export shim, deleted in D6c)
-src/mcp/tools/calendar.ts     T  calendar_* tools
-src/mcp/tools/contacts.ts     T  contacts_* tools
-test/fakes/{scripted-transport,fake-dav,fake-state,fake-services,test-deps,soft-authenticator}.ts   S
+src/mcp/tools/mail.ts         T  mail_* tools (deleted in D6c; the specs are src/categories/mail/tools.ts)
+src/mcp/tools/calendar.ts     T  calendar_* tools (deleted in D6c; the specs are src/categories/calendar/tools.ts)
+src/mcp/tools/contacts.ts     T  contacts_* tools (deleted in D6c; the specs are src/categories/contacts/tools.ts)
+test/fakes/{scripted-transport,fake-dav,fake-state,fake-entries,test-deps,soft-authenticator}.ts   S
 test/unit/core/{app,config,context,crypto,http,transport,egress,secrets,retry,ids,content,
            address,gate,idempotency,errors,log,smoke}.test.ts                                     S
 test/unit/dav/{xml,multistatus,client,href,discovery}.test.ts  test/fixtures/dav/discovery/**    S
@@ -415,13 +415,13 @@ ESM TypeScript, `strict`, `noUncheckedIndexedAccess`. Files under `src/core`, `s
   - `handleFetch(req, env, ctx): Promise<Response>`: (1) `BRIDGE_DISABLED` (`isBridgeDisabled`: fails closed, §4.1) → 503 for `/mcp`, `/token`; (2) `getConfig`; `hostname_invalid` → 503; (3) `makeDeps`, new `RequestScope`; (4) `createAuthFront(deps, createMcpApiHandler(deps, scope), scope).fetch(req, env, ctx)`; (5) `withBaseHeaders`. Any exception → 500 `{"error":"internal","correlationId":cid}`. Adds `X-Correlation-Id`.
   - `handleScheduled(env): Promise<void>` → `runMaintenance(deps)`.
   - `makeDeps(env, cfg): AppDeps`.
-  - Test seams, no-ops unless `import.meta.env?.MODE === 'test'`: `__setServicesFactoryForTest(f: typeof createServices | null)`, `__setFrontFactoryForTest(f: typeof createAuthFront | null)`. S's own app tests use the front seam so they never depend on stub behaviour.
+  - Test seams, no-ops unless `import.meta.env?.MODE === 'test'`: `__setFrontFactoryForTest(f: typeof createAuthFront | null)`. S's own app tests use the front seam so they never depend on stub behaviour.
 - `src/core/config.ts`: `parseConfig(env): Config`; `getConfig(env): Config` (memoized per isolate, keyed by a hash of all var values plus secret presence); `FAMILIES: readonly Family[]`; `isValidTimeZone(tz: string): boolean` — true iff `tz.length ≤ 64`, matches `^[A-Za-z][A-Za-z0-9_+-]*(\/[A-Za-z0-9_+-]+){0,2}$`, and `new Intl.DateTimeFormat('en-US', { timeZone: tz })` does not throw.
 - `src/core/context.ts`: §6.1 types, `makeServiceContext(scope, log, budgetMs = LIMITS.toolBudgetMs): ServiceContext`.
 - `src/core/crypto.ts`: `sha256Hex(d: string | Uint8Array): Promise<string>`; `randomToken(bytes = 32): string` (base64url); `timingSafeEqualStr(a, b): Promise<boolean>` (HMAC both with a fresh random key, compare digests); `b64urlEncode(d: Uint8Array | string): string`; `b64urlDecode(s): Uint8Array`.
 - `src/core/http.ts`: `baseHeaders(): Headers`; `withBaseHeaders(r): Response` (copies when headers are immutable; deletes every header whose name starts with `access-control-`); `htmlEscape(s)` (escapes ``& < > " ' / ` ``); `jsonResponse(status, body, extra?)`; `textResponse(status, text)`; `htmlResponse(html, nonce, extra?)` (SEC-10 CSP, `X-Frame-Options: DENY`); `newNonce()`.
 - `src/core/retry.ts`: `withRetry<T>(fn: (attempt: number) => Promise<T>, policy: { attempts; baseMs; maxMs }, classify: (e) => { retry: false } | { retry: true; afterMs?: number }, deadlineAt: number): Promise<T>`; full-jitter backoff.
-- `src/services/registry.ts`: `createServices(deps, sctx): Services`, `type Services = { mail: MailService | null; calendar: CalendarService | null; contacts: ContactsService | null }`; a group is `null` when none of its families is effective, or when its constructor throws (only that group; the others are still built). Constructors do no I/O. The internal `__setServicesOverride` hook is inert outside test mode (SEC-66).
+- *(2026-11-17, D6c: deleted, GATEWAY-CONTRACTS.md C§27; the entries are reached through `ToolCall.entry(group)`.)* `src/services/registry.ts`: `createServices(deps, sctx): Services`, `type Services = { mail: MailService | null; calendar: CalendarService | null; contacts: ContactsService | null }`; a group is `null` when none of its families is effective, or when its constructor throws (only that group; the others are still built). Constructors do no I/O. The internal `__setServicesOverride` hook is inert outside test mode (SEC-66).
 - All other S files: §6.
 
 **A**
@@ -439,13 +439,13 @@ ESM TypeScript, `strict`, `noUncheckedIndexedAccess`. Files under `src/core`, `s
 - `src/auth/maintenance.ts`: `runMaintenance(deps): Promise<void>` — `purgeExpiredData` in batches via `getOAuthApi(providerOptions(...), env)`.
 - `src/state/bridge-state.ts`: `export class BridgeState extends DurableObject<Env> implements BridgeStateApi` (§6.6).
 
-**M**: `src/mail/service.ts`: `createMailService(deps, sctx): MailService`. `new ImapClient(t: ByteTransport, o: { commandTimeoutMs; maxLiteralBytes; searchMaxLineBytes })`; `new SmtpClient(t, o: { stepTimeoutMs; ehloName })` (constructible from a transport alone). The gateway sessions (`src/gateway/sessions/`) are the only code calling `egress.openTcp`, and the only code that constructs an `ImapClient` or `SmtpClient`. Since D4c-mail-2 the mail service is a facade: after its checks it makes one `runMailCall` (`src/gateway/call-context.ts`), which opens the call's session; the IMAP connector (`src/connectors/imap/index.ts`) issues the commands through frozen connector handles over that session, and nothing outside the session module holds the raw client (GATEWAY-CONTRACTS.md C§20). The IMAP client is constructed with a required `kind` (`'read'` or `'write'`). `src/protocols/mime/compose.ts`: `composeMessage(i: ComposeInput): { bytes: Uint8Array; messageIdHeader: string; envelopeRecipients: string[] }` (`ComposeInput` M-local).
+**M**: *(2026-11-17, D6c: deleted, GATEWAY-CONTRACTS.md C§27; the entries are reached through `ToolCall.entry(group)`.)* `src/mail/service.ts`: `createMailService(deps, sctx): MailService`. `new ImapClient(t: ByteTransport, o: { commandTimeoutMs; maxLiteralBytes; searchMaxLineBytes })`; `new SmtpClient(t, o: { stepTimeoutMs; ehloName })` (constructible from a transport alone). The gateway sessions (`src/gateway/sessions/`) are the only code calling `egress.openTcp`, and the only code that constructs an `ImapClient` or `SmtpClient`. Since D4c-mail-2 the mail service is a facade: after its checks it makes one `runMailCall` (`src/gateway/call-context.ts`), which opens the call's session; the IMAP connector (`src/connectors/imap/index.ts`) issues the commands through frozen connector handles over that session, and nothing outside the session module holds the raw client (GATEWAY-CONTRACTS.md C§20). The IMAP client is constructed with a required `kind` (`'read'` or `'write'`). `src/protocols/mime/compose.ts`: `composeMessage(i: ComposeInput): { bytes: Uint8Array; messageIdHeader: string; envelopeRecipients: string[] }` (`ComposeInput` M-local).
 
-**C**: `src/calendar/service.ts`: `createCalendarService(deps, sctx): CalendarService`. `src/calendar/caldav.ts`: `class CalDav { constructor(dav: DavClient, home: () => Promise<DavHome>) }` *(deleted in D4c-calendar; the CalDAV connectors replace it, GATEWAY-CONTRACTS.md C§23.1)*. `src/protocols/ical/ical-map.ts` exports `assertParticipants(ics: string, expected: ReadonlySet<string>): void`.
+**C**: *(2026-11-17, D6c: deleted, GATEWAY-CONTRACTS.md C§27; the entries are reached through `ToolCall.entry(group)`.)* `src/calendar/service.ts`: `createCalendarService(deps, sctx): CalendarService`. `src/calendar/caldav.ts`: `class CalDav { constructor(dav: DavClient, home: () => Promise<DavHome>) }` *(deleted in D4c-calendar; the CalDAV connectors replace it, GATEWAY-CONTRACTS.md C§23.1)*. `src/protocols/ical/ical-map.ts` exports `assertParticipants(ics: string, expected: ReadonlySet<string>): void`.
 
-**K**: `src/contacts/service.ts`: `createContactsService(deps, sctx): ContactsService`. `src/contacts/carddav.ts`: `class CardDav { constructor(dav: DavClient, home: () => Promise<DavHome>) }` *(deleted in D4c-contacts; the CardDAV connectors replace it, GATEWAY-CONTRACTS.md C§24.1)*.
+**K**: *(2026-11-17, D6c: deleted, GATEWAY-CONTRACTS.md C§27; the entries are reached through `ToolCall.entry(group)`.)* `src/contacts/service.ts`: `createContactsService(deps, sctx): ContactsService`. `src/contacts/carddav.ts`: `class CardDav { constructor(dav: DavClient, home: () => Promise<DavHome>) }` *(deleted in D4c-contacts; the CardDAV connectors replace it, GATEWAY-CONTRACTS.md C§24.1)*.
 
-**T**: `src/mcp/handler.ts`: `createMcpApiHandler(deps, scope): ExportedHandlerWithFetch<Env>`. `src/mcp/compat.ts`: §9.6. `src/mcp/server.ts`: `buildServer(t: ToolDeps): McpServer`, `type ToolDeps = { deps: AppDeps; scope: RequestScope; services: () => Services; nonce: string }`. `src/mcp/tools/{account,mail,calendar,contacts}.ts`: `register<Area>Tools(server, t): void` (effective families only). `src/mcp/render.ts`: `renderSuccess(tool: string, data: unknown, nonce: string): CallToolResult`, `renderError(e, cid): CallToolResult`. `src/mcp/audit.ts`: `auditRecord(tool: string, input: unknown, outcome: { result?: unknown; error?: unknown }, cid: string): Omit<AuditEntry, 'at'>`.
+**T**: `src/mcp/handler.ts`: `createMcpApiHandler(deps, scope): ExportedHandlerWithFetch<Env>`. `src/mcp/compat.ts`: §9.6. `src/mcp/server.ts`: `buildServer(t: ToolDeps): McpServer`, `type ToolDeps = { deps: AppDeps; scope: RequestScope; nonce: string }`. `src/mcp/tools/{account,accounts}.ts` and the `tools.ts` of each category (since D6b; the old `src/mcp/tools/{mail,calendar,contacts}.ts` were deleted in D6c): `register<Area>Tools(server, t): void` (effective families only). `src/mcp/render.ts`: `renderSuccess(tool: string, data: unknown, nonce: string): CallToolResult`, `renderError(e, cid): CallToolResult`. `src/mcp/audit.ts`: `auditRecord(tool: string, input: unknown, outcome: { result?: unknown; error?: unknown }, cid: string): Omit<AuditEntry, 'at'>`.
 
 ---
 
@@ -969,7 +969,7 @@ export class DavClient {
   delete(url: string, ifMatch: string): Promise<void>;
 }
 
-// src/protocols/dav/discovery.ts
+// src/protocols/dav/discovery.ts (deleted in D6c; the discovery now lives in connector-io.ts, the frozen copy is test/oracle/dav-discovery-head.ts)
 export interface DavHome { origin: string; principalPath: string; homePath: string; collectionPath: string | null }
 export function discoverHome(c: DavClient, service: DavService, state: BridgeStateApi): Promise<DavHome>;   // cached 24 h
 export function invalidateHome(service: DavService, state: BridgeStateApi): Promise<void>;
@@ -1497,7 +1497,7 @@ export default defineConfig({
 - **DAV.** `fake-dav.ts` (S) is a fake `fetch` injected via `impl.fetch`, so the host pin still runs. It routes on (method, path, Depth) to fixture XML or handlers, injects 503s, implements ETag/If-Match, and can serve calendars with sharing props.
 - **Durable Object.** The real `BridgeState` is tested through `env.STATE` (`runInDurableObject` where needed). Other suites use `fake-state.ts` (S), a complete in-memory `BridgeStateApi` with the same semantics and argument limits.
 - **Daily caps (optional).** Tests that exercise a cap set it explicitly in their config; none relies on a default. The suites cover: absent, empty and whitespace values parse to `null` (no cap) and report no problem; valid values parse to their number; invalid values (sign, fraction, exponent, hex, text, non-ASCII digits, above the maximum, non-string) fail closed with cap 0 and only that variable's problem code, never echoing the value; with no cap, sends, drafts, mail updates, Trash moves, calendar writes, contact writes and deletes are never refused for volume well past the former defaults and are still counted; a failed count does not block an uncapped action while a configured cap still fails closed; `countQuota` is tested against both the real DO and the fake (counting, sharing the `consumeQuota` counter, UTC reset, concurrency, saturation, argument checks, refusing `imap-logins`); `account_info` reports `null` limits with usage; the owner page shows `no daily cap`; the e2e and integration suites cover send and Trash with no cap, and the SMTP integration test checks that a configured send cap is still enforced.
-- **MCP layer.** T uses `fake-services.ts`; `soft-authenticator.ts` (S) generates ES256 registrations and assertions.
+- **MCP layer.** T uses `fake-entries.ts` (was `fake-services.ts` until D6c); `soft-authenticator.ts` (S) generates ES256 registrations and assertions.
 - **Smoke (S, `unit/core/smoke.test.ts`).** Imports and minimal calls in workerd for SimpleWebAuthn, `@modelcontextprotocol/server`, postal-mime, ical.js, fast-xml-parser and html-to-text, and a check that `Buffer` is available.
 
 **Required fixtures.**
@@ -1953,7 +1953,7 @@ Facts that had to differ from, or be added to, this document to compile against 
 | C-3 | `@types/node` | Pinned to `22.20.5` (latest 22.x at scaffold time). | §13 |
 | C-4 | `fetch` method syntax vs. the §10.3 scan | The source-scan regex `(?<![\w.])fetch\s*\(` also matches method shorthand and method signatures (`{ fetch(req…) }`, `async fetch(`). Outside `egress.ts`, write handler objects and their types in property form: `{ fetch: async (req, env, ctx) => … }`, `{ fetch: (req: Request, env: Env, ctx: ExecutionContext) => Promise<Response> }`. Calls through a member (`handler.fetch(…)`) are fine. Likewise `createEgress` is defined as `export const createEgress: (env, cfg, impl?) => Egress` so its definition never matches the third-argument regex. | §5.1, §10.3 |
 | C-5 | `http.ts` `extra` | `jsonResponse(status, body, extra?: HeadersInit)`; `htmlResponse(html, nonce, extra?: { status?: number; headers?: HeadersInit })` (default status 200). Extra headers are merged first (every `Set-Cookie` kept); CSP, `X-Frame-Options`, content type and base headers always win. `cspFor(nonce)` is also exported. | §5.1 |
-| C-6 | Services seam | The override set by `app.ts`'s `__setServicesFactoryForTest` is held in `src/services/registry.ts` (internal `__setServicesOverride`), so T simply calls `createServices(deps, sctx)` and the seam applies in tests; no import of `app.ts` from `src/mcp/**` is needed. | §5.1 |
+| C-6 | Services seam | The override set by `app.ts`'s `__setServicesFactoryForTest` is held in `src/services/registry.ts` (internal `__setServicesOverride`), so T simply calls `createServices(deps, sctx)` and the seam applies in tests; no import of `app.ts` from `src/mcp/**` is needed. *(2026-11-17, D6c: the registry and both seams are deleted; the seam is `__setEntriesForTest` in `src/gateway/tools.ts`, GATEWAY-CONTRACTS.md C§27.2.)* | §5.1 |
 | C-7 | Runtime-module typing | `src/core/env.ts` augments `Cloudflare.Env` (extends the bridge `Env`) and `Cloudflare.GlobalProps` (`mainModule` = `src/index`, `durableNamespaces` = `'BridgeState'`), so `env` and `exports` from the workers runtime module are typed in tests without `wrangler types` emitting an Env. | §4.3, §6.1 |
 | C-8 | `XMLParser` options | The §6.11 options alone mangle DAV data with `fast-xml-parser@5.12.0`: `parseTagValue` (default true) turns `<ic:calendar-order>1</…>` and digit-only text into numbers, `trimValues` (default true) trims `calendar-data`/`address-data`, and CDATA would be merged into text and then entity-decoded. `parseXml` therefore also sets `parseTagValue: false, parseAttributeValue: false, trimValues: false, cdataPropName: '#cdata', attributeNamePrefix: '', ignoreDeclaration: true, ignorePiTags: true` and calls `parse(xml, true)` (the library's well-formedness validator). It also rejects `<!DOCTYPE`/`<!ENTITY` case-insensitively, an unbound prefix, an undeclared entity (`&nbsp;`), an invalid numeric reference, and more than one root (`xml_invalid`; nesting > 64 → `xml_rejected`). `XmlNode.text` is the element's own text + CDATA, decoded and untrimmed; an unprefixed name without a default namespace stays bare (`local`, not `{}local`). | §6.11 |
 | C-9 | `src/dav` imports | `src/dav/**` and `src/protocols/**` (the DAV code moved to `src/protocols/dav` in P4a) may not import any *value* from `src/core/egress.ts` (not only `Egress`): that module imports `cloudflare:sockets`, which the Node integration tests cannot load. `client.ts`/`discovery.ts` keep their own per-service host regexes (`caldav` → `^(p\d{1,3}-)?caldav\.icloud\.com$`, `carddav` → `^(p\d{1,3}-)?contacts\.icloud\.com$`), stricter than `DAV_HOST_RE`. | §5.1, §6.11 |
@@ -2008,7 +2008,7 @@ A completeness check of the finished tree against this document and the owner do
 | CC-5 | The DP-1 end-to-end scenario was still marked as an expected failure | now a normal test: no hang, the hostile series listed once with `recurrenceUnexpanded`, `skipped: 1`, the other events listed | §10.2 |
 | CC-6 | The recurrence iteration cap lived outside `LIMITS` | `LIMITS.expansionMaxIterations` = 50,000, read by `recurrence.ts`; guard tuning constants and the cursor encoding invariant stay in their modules | §6.10, §9.7 |
 | CC-7 | `takeConnectArm()` had no caller | removed from the contract, the DO and the fake; tests use `takeConnectArmForGrant()` | §6.6, Appendix C-14 |
-| CC-8 | Test seams (`__setServicesOverride`, the rrule verdict-cache reset, the DO's replaceable clock) were not provably inert in a deployment | every hook guarded by `isTestMode()`; the DO clock read through `#now()`; a source-scan rule enforces both | §6.6, §10.3; SEC-66 |
+| CC-8 | Test seams (`__setServicesOverride` (deleted in D6c; now `__setEntriesForTest`), the rrule verdict-cache reset, the DO's replaceable clock) were not provably inert in a deployment | every hook guarded by `isTestMode()`; the DO clock read through `#now()`; a source-scan rule enforces both | §6.6, §10.3; SEC-66 |
 | CC-9 | `boot-smoke.sh` relied on bash job control and GNU tools; `start-worker.sh` relied on `openssl -addext` and wrote `.wrangler/` into the tree | process-tree stop without job control, colour-insensitive startup-error detection, portable shell (bash 3.2 and 5.x); certificate extensions from a config file; config copy outside the tree | §10.2, §10.6 |
 | CC-10 | The owner documents had been written before the code and contradicted it (for example, calling the correct consent page without arming a security failure) | README and all of `docs/` rewritten against the code; LIVE-TEST covers every U-item and each new gate | §10.5, §12.2 |
 

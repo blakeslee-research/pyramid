@@ -3,8 +3,8 @@ import ICAL from 'ical.js';
 import { describe, expect, it } from 'vitest';
 import {
   buildNewEvent, editEvent, parseTimeIn, sanitizeParam, toDetail, toInstance, validateRrule, type BuildContext, type EditRequest,
-} from '../../../src/calendar/ical-map';
-import { findInstance, masterOccurrence, parseIcs, withZones } from '../../../src/calendar/recurrence';
+} from '../../../src/protocols/ical/ical-map';
+import { findInstance, masterOccurrence, parseIcs, withZones } from '../../../src/protocols/ical/recurrence';
 import { BridgeError } from '../../../src/core/errors';
 import { policyOfConfig } from '../../../src/core/gate';
 import { APPLE_INVITATION, PLAIN, PLAIN_WITH_EMAIL_ALARM, WEEKLY_DST } from '../../fixtures/ical/events';

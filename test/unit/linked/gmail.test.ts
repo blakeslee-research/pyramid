@@ -5,7 +5,7 @@ import { BridgeError } from '../../../src/core/errors';
 import { encodeGmailMessageId } from '../../../src/core/ids';
 import { LIMITS } from '../../../src/core/limits';
 import { forgetLinkedAccessTokens } from '../../../src/linked/access';
-import { createGmailMailService } from '../../../src/linked/gmail';
+import { createGmailMailEntry as createGmailMailService } from '../../../src/categories/mail/entry';
 import { FakeLinked, GMAIL_ADDRESS, GMAIL_SECRET, gmailB64, json, LINKED_ENV, linkDirect, rawMessage } from '../../fakes/fake-linked';
 import { createTestDeps } from '../../fakes/test-deps';
 

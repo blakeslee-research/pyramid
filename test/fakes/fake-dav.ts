@@ -6,7 +6,7 @@
 // strong ETags (opt-in `etagStyle` shows them weak where iCloud does), getctag/sync-token per collection, Basic auth checking, injected faults (status codes, network
 // errors before or after the write is applied), redirects, and custom per-route handlers / fixture bodies.
 // Routing ignores the host (both p42-caldav and caldav share one path space); the host is recorded in `requests`.
-import { escapeXml, childNamed, childrenNamed, NS, parseXml, type XmlNode } from '../../src/dav/xml';
+import { escapeXml, childNamed, childrenNamed, NS, parseXml, type XmlNode } from '../../src/protocols/dav/xml';
 
 export const FAKE_DSID = '123';
 

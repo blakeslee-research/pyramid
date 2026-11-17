@@ -15,15 +15,14 @@
 // its own session against a listing taken in the call (fresh for a write); an exact name never gets a role reading.
 //
 // The account is the call's target binding (`call.target`): its connector says which entry serves it (mailGroupOf in entry.ts:
-// icloud-mail → the iCloud entry, graph-mail and gmail-mail → the read-only linked entries). Until stage 3 deletes the facades
-// the entry is reached through `call.legacyService(group)`, which is also the seam of the unit tests' fake services.
+// icloud-mail → the iCloud entry, graph-mail and gmail-mail → the read-only linked entries). The entry is reached through
+// `call.entry(group)`, which is also the seam of the unit tests' fake entries.
 //
 // Descriptions are static: they never name an account, a label or a tag (SEC-82); they say "call accounts_list". The annotations
 // are built here (not imported from src/mcp/server.ts: the server imports the tool layer, which imports this module, and the
 // specs are built when the module loads); the literals are server.ts's READ_ONLY and writeHints.
 import type { z } from 'zod';
 import type { Family } from '../../core/config';
-import type { AppDeps } from '../../core/context';
 import { BridgeError } from '../../core/errors';
 import type {
   ComposeRequest, MailFolder, MailRemoval, MailSearchQuery, MailService, MailUpdateRequest, MailUpdateResult, ReadMailService, SendResult,
@@ -90,9 +89,9 @@ function groupOf(call: ToolCall): 'mail' | 'm365' | 'gmail' {
 /** The read half of the target account's entry (all three accounts have it). */
 function readEntry(call: ToolCall): ReadMailService {
   switch (groupOf(call)) {
-    case 'mail': return call.legacyService('mail');
-    case 'm365': return call.legacyService('m365');
-    case 'gmail': return call.legacyService('gmail');
+    case 'mail': return call.entry('mail');
+    case 'm365': return call.entry('m365');
+    case 'gmail': return call.entry('gmail');
   }
 }
 
@@ -102,7 +101,7 @@ function readEntry(call: ToolCall): ReadMailService {
  */
 function writeEntry(call: ToolCall): MailService {
   if (groupOf(call) !== 'mail') throw new BridgeError('disabled', { reason: 'read_only' });
-  return call.legacyService('mail');
+  return call.entry('mail');
 }
 
 // ----- folder references -----
@@ -194,15 +193,6 @@ export function explainRemove(r: MailUpdateResult, label: string): MailUpdateRes
       ? `No removal was confirmed in ${label}: ${counts}. ${chosen} Nothing was deleted permanently.`
       : `Nothing was removed in ${label}: ${counts}. Nothing was deleted permanently.`;
   return { ...r, outcome };
-}
-
-// ----- compatibility with the facade-era helpers (the shim src/mcp/tools/mail.ts re-exports them until stage 3) -----
-
-const LEGACY_READ_FAMILY: Readonly<Record<'icloud' | 'm365' | 'gmail', Family>> = { icloud: 'mail.read', m365: 'm365.mail.read', gmail: 'gmail.mail.read' };
-
-/** The first-format account ids whose read family is effective, in the default order. Kept only for the shim of stage 1; no spec reads it. */
-export function readableAccounts(deps: AppDeps): ('icloud' | 'm365' | 'gmail')[] {
-  return (['icloud', 'm365', 'gmail'] as const).filter((a) => deps.cfg.effective[LEGACY_READ_FAMILY[a]] === true);
 }
 
 /** Every mail read family: a read tool is listed and callable while ANY of them is effective (fail closed AND with the op until P8). */

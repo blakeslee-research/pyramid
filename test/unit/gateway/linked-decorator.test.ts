@@ -1,14 +1,14 @@
 // The observe-mode decorator (src/gateway/checked-egress.ts) writes nothing for linked mail requests made through the new
-// path. In production createServices (src/services/registry.ts) hands every service a view of `deps` whose egress is the
+// path. In production the tool layer (src/gateway/tools.ts; the service registry's createServices before D6b) hands every entry a view of `deps` whose egress is the
 // decorator around the real egress; the linked facades pass those deps to openVault and runLinkedMailCall, so every
 // Graph and Gmail request still passes the decorator, AFTER the enforcing handle has checked it against the same
-// declaration. Over the fake providers, with the real egress and the services built by createServices itself:
+// declaration. Over the fake providers, with the real egress and the entries built by the tool layer itself (requestEntries):
 //  - every request of each linked tool reaches the decorator and produces no observation line, including a folder page
 //    rebuilt from a paging link (the decorator sees the rebuilt target, not the link) and ids with an encoded slash;
 //  - a request the checker refuses never reaches the decorator at all: the decorator receives nothing (no API request,
 //    no token request), writes nothing, and the call fails internal{route_refused} with the handle's one refusal line;
 //  - the decorator in this wiring is live (the checks above are not vacuous): a request no declared route accepts,
-//    handed to the very decorator createServices built, is observed (route_unmatched).
+//    handed to the very decorator the tool layer built, is observed (route_unmatched).
 // What reaches the decorator is recorded by a spy around checkedEgress (vi.mock), which delegates to the real one and
 // wraps only the returned decorator's linkedFetch to note each request before handing it on unchanged.
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -17,11 +17,11 @@ import { encodeGmailMessageId, encodeM365MessageId } from '../../../src/core/ids
 import type { ReadMailService } from '../../../src/core/services';
 import { checkedEgress, OBSERVATION_CODES } from '../../../src/gateway/checked-egress';
 import { forgetLinkedAccessTokens } from '../../../src/linked/access';
-import { createServices } from '../../../src/services/registry';
+import { requestEntries } from '../../../src/gateway/tools';
 import { FakeLinked, gmailB64, json, LINKED_ENV, linkDirect, rawMessage } from '../../fakes/fake-linked';
 import { createTestDeps, type TestDeps } from '../../fakes/test-deps';
 
-/** Every request each decorator createServices built received, in order ('<target> <path>'). */
+/** Every request each decorator the tool layer built received, in order ('<target> <path>'). */
 const reached: string[] = [];
 const decorators: Egress[] = [];
 
@@ -66,7 +66,7 @@ async function bed(p: 'm365' | 'gmail'): Promise<Bed> {
   await linkDirect(t.env, t.state, fake, p);
   if (p === 'm365') graphWorld(fake);
   else gmailWorld(fake);
-  const services = createServices(t.deps, t.sctx);
+  const services = requestEntries({ deps: t.deps, scope: t.scope, nonce: 'linked-decorator' }, { sctx: t.sctx });
   const svc = p === 'm365' ? services.m365 : services.gmail;
   expect(svc).not.toBeNull();
   return { t, fake, svc: svc! };
@@ -223,7 +223,7 @@ describe('a request the checker refuses never reaches the decorator', () => {
   });
 });
 
-describe('the decorator createServices built is live (the silence above is not vacuous)', () => {
+describe('the decorator the tool layer built is live (the silence above is not vacuous)', () => {
   it('a Graph request no declared route accepts, handed to that very decorator, is observed', async () => {
     const b = await bed('m365');
     await b.svc.listFolders();

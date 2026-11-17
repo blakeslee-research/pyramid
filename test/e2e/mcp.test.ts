@@ -5,7 +5,7 @@ import ICAL from 'ical.js';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../../src/core/env';
 import type { AuditEntry, BackupMeta } from '../../src/core/state';
-import { parseMessage } from '../../src/mail/mime/parse';
+import { parseMessage } from '../../src/protocols/mime/parse';
 import { PLAIN, PLAIN_WITH_EMAIL_ALARM } from '../fixtures/ical/events';
 import { NESTED_MIXED, word } from '../fixtures/mail/mime/messages';
 import { ATTACKER, REPLY_TO_ATTACKER, smallMessage } from '../fixtures/mail/service/originals';

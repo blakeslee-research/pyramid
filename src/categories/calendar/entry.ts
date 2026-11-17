@@ -1,6 +1,6 @@
 // D6b stage 1: the calendar category's ENTRY, moved here AS IT WAS from src/calendar/service.ts (statement for statement,
-// only the import paths adjusted; src/calendar/service.ts is now a re-export shim of this file, `createCalendarEntry` under
-// its old name `createCalendarService`). `createCalendarEntry(deps, sctx, account = 'icloud')` takes the account the call
+// only the import paths adjusted; src/calendar/service.ts was a re-export shim of this file, `createCalendarEntry` under
+// its old name `createCalendarService`, until D6c deleted it). `createCalendarEntry(deps, sctx, account = 'icloud')` takes the account the call
 // reaches. D6b stage 2: the account is the call's target binding (its DAV circuit, its policy via requireBindingPolicy and its
 // call spec); `icloud` is today's behaviour exactly. Etags are 1 to 512 characters (was 256).
 //

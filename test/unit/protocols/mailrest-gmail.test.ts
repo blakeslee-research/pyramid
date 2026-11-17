@@ -13,7 +13,7 @@ import { decodeCursor, queryHash } from '../../../src/core/ids';
 import type { MailFlags } from '../../../src/core/services';
 import { parseJsonObject } from '../../../src/gateway/oauth/access';
 import { forgetLinkedAccessTokens } from '../../../src/linked/access';
-import * as live from '../../../src/linked/gmail';
+import * as live from '../../../src/categories/mail/entry';
 import { searchArgs, searchHashInput, synthesizeAndParse } from '../../../src/protocols/mailrest/common';
 import * as G from '../../../src/protocols/mailrest/gmail';
 import * as oracle from '../../oracle/linked-gmail-head';

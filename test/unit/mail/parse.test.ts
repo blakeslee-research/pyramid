@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { LIMITS } from '../../../src/core/limits';
 import {
   extractAttachment, isFullParse, parseHeaderFields, parseMessage, snippetFromPartial, toEmailAddresses,
-} from '../../../src/mail/mime/parse';
+} from '../../../src/protocols/mime/parse';
 import {
   DECEPTIVE_FROM, deeplyNested, HIDDEN_MARKERS, HOSTILE_ORIGINAL, HTML_ONLY_HIDDEN, LATIN1, MIXED_TEXT_AND_HTML,
   MULTIPART_ALTERNATIVE, NESTED_MIXED, oversizedMessage, TRUNCATED,

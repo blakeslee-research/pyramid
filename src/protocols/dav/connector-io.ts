@@ -1,7 +1,7 @@
 // DAV home discovery over ports, for connectors (GATEWAY-CONTRACTS C§23.1, C§23.11). CONNECTOR-SAFE protocol code: it
 // value-imports only core base modules and other connector-safe protocol modules, holds no module state beyond frozen
 // constants, and performs no I/O itself: a connector supplies a DavPort over its handles (h.http for the PROPFINDs,
-// h.cache for the cache). It re-implements src/protocols/dav/discovery.ts (which contacts still uses, unchanged) for both
+// h.cache for the cache). It replaced the old discovery module (src/protocols/dav/discovery.ts, deleted in D6c) for both
 // services, the CardDAV address-book step included, with the same requests, the same cache key, TTL and value bytes, the
 // same validation and the same errors; it is compared with the frozen copy of that module (test/oracle/dav-discovery-head.ts)
 // over the same worlds. Imports: core base modules (BASE_CORE in test/security/scan-lib.ts) and the protocol modules beside it
@@ -13,15 +13,15 @@ import { hasResourceType, parseMultistatusDetailed, propHref, propOk, type DavRe
 import { el, NS, renderXml } from './xml';
 
 /**
- * A discovered DAV home (D6b: the type lives here now; src/protocols/dav/discovery.ts, deleted in stage 3, declares the same
- * shape until then, so the two are interchangeable).
+ * A discovered DAV home (the type lives here; the old src/protocols/dav/discovery.ts, deleted in D6c, declared the same
+ * shape, and so does its frozen copy test/oracle/dav-discovery-head.ts).
  */
 export interface DavHome { origin: string; principalPath: string; homePath: string; collectionPath: string | null }
 
 const D = (local: string): string => `{${NS.DAV}}${local}`;
 const bad = (reason: string): BridgeError => new BridgeError('upstream_unavailable', { reason });
 
-// The discovery request bodies, byte for byte discovery.ts DISCOVERY_BODIES (kept private: this module's exports are
+// The discovery request bodies, byte for byte the old discovery.ts DISCOVERY_BODIES (kept private: this module's exports are
 // fixed).
 const PRINCIPAL_BODY: string = renderXml(el(NS.DAV, 'propfind', [el(NS.DAV, 'prop', [el(NS.DAV, 'current-user-principal')])]), { d: NS.DAV });
 const CALENDAR_HOME_BODY: string = renderXml(el(NS.DAV, 'propfind', [el(NS.DAV, 'prop', [el(NS.CALDAV, 'calendar-home-set')])]), { d: NS.DAV, c: NS.CALDAV });
@@ -67,7 +67,7 @@ export interface DavPreset {
   readonly originOk: (origin: string) => boolean;
 }
 
-/** The discovery cache's lifetime, seconds (src/protocols/dav/discovery.ts CACHE_TTL_SEC: 24 h). */
+/** The discovery cache's lifetime, seconds (the old discovery.ts CACHE_TTL_SEC: 24 h). */
 export const DAV_HOME_TTL_SEC = 86_400;
 
 /** The cache key of a service's discovered home as a connector passes it to h.cache: `dav:caldav` or `dav:carddav`

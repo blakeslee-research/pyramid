@@ -475,8 +475,8 @@ describe('the false-positive guard: importing the app and every module under src
     const entry = await import('../../../src/index');
     const modules = import.meta.glob('/src/**/*.ts', {} as never) as unknown as Record<string, () => Promise<unknown>>;
     const paths = Object.keys(modules).filter((p) => !p.endsWith('.d.ts'));
-    // The app, the tools, the services, the registry and the eight declarations, the gateway and the libraries they import.
-    for (const p of ['app.ts', 'mcp/server.ts', 'services/registry.ts', 'gateway/registry.ts', 'gateway/checked-egress.ts', 'gateway/handles.ts',
+    // The app, the tools (D6c: gateway/tools.ts replaces the deleted services/registry.ts), the registry and the eight declarations, the gateway and the libraries they import.
+    for (const p of ['app.ts', 'mcp/server.ts', 'gateway/tools.ts', 'gateway/registry.ts', 'gateway/checked-egress.ts', 'gateway/handles.ts',
       'auth/front.ts', 'connectors/caldav/manifest.ts', 'connectors/carddav/manifest.ts', 'connectors/gmail-mail/manifest.ts',
       'connectors/graph-mail/manifest.ts', 'connectors/icloud-calendar/manifest.ts', 'connectors/icloud-contacts/manifest.ts',
       'connectors/icloud-mail/manifest.ts', 'connectors/imap/manifest.ts']) {

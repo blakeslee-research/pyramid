@@ -13,11 +13,11 @@ import { encodeMessageId } from '../../src/core/ids';
 import { LIMITS } from '../../src/core/limits';
 import type { MailService } from '../../src/core/services';
 import { StreamReader, StreamWriter, type ByteTransport } from '../../src/core/transport';
-import { IMAP_DEFAULTS, ImapClient } from '../../src/mail/imap/client';
-import { composeMessage } from '../../src/mail/mime/compose';
-import { createMailService } from '../../src/mail/service';
+import { IMAP_DEFAULTS, ImapClient } from '../../src/protocols/imap/client';
+import { composeMessage } from '../../src/protocols/mime/compose';
+import { createIcloudMailEntry as createMailService } from '../../src/categories/mail/entry';
 import { submitSmtp } from '../../src/mail/session';
-import { SmtpClient } from '../../src/mail/smtp/client';
+import { SmtpClient } from '../../src/protocols/smtp/client';
 import { createIntegrationContext, loadEndpoints, type Endpoints, type IntegrationContext } from './test-egress';
 
 let ep: Endpoints;

@@ -3,8 +3,8 @@
 import { describe, expect, it } from 'vitest';
 import { BridgeError } from '../../../src/core/errors';
 import { decodePathId, encodePathId } from '../../../src/core/ids';
-import type { DavHome } from '../../../src/dav/discovery';
-import { isValidHref, isValidPath, pathFromHref, resolveResourcePath, splitAbsoluteHref } from '../../../src/dav/href';
+import type { DavHome } from '../../../src/protocols/dav/connector-io';
+import { isValidHref, isValidPath, pathFromHref, resolveResourcePath, splitAbsoluteHref } from '../../../src/protocols/dav/href';
 
 const cal: DavHome = { origin: 'https://p42-caldav.icloud.com', principalPath: '/123/principal/', homePath: '/123/calendars/', collectionPath: null };
 const card: DavHome = { origin: 'https://p42-contacts.icloud.com', principalPath: '/123/principal/', homePath: '/123/carddavhome/', collectionPath: '/123/carddavhome/card/' };

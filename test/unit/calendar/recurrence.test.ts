@@ -2,7 +2,7 @@
 // TZIDs without VTIMEZONE, long-running rules, hostile VTIMEZONEs.
 import ICAL from 'ical.js';
 import { describe, expect, it } from 'vitest';
-import { expandInWindow, findInstance, masterOccurrence, parseIcs, timeOut, withZones, type Occurrence } from '../../../src/calendar/recurrence';
+import { expandInWindow, findInstance, masterOccurrence, parseIcs, timeOut, withZones, type Occurrence } from '../../../src/protocols/ical/recurrence';
 import { BridgeError } from '../../../src/core/errors';
 import { LIMITS } from '../../../src/core/limits';
 import {

@@ -10,12 +10,12 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   dayNumber, daysInMonthIcal, everSatisfiable, isLeapIcal, normalizeRecur, planRule, recurData, RRULE_COST_UNITS, RRULE_INIT_MAX,
   RRULE_PER_CALL_MAX, shapeProblem, timezoneRuleCost, weekdayIcal, type NormalizedRule, type RulePlan, type WallTime,
-} from '../../../src/calendar/rrule-safety';
+} from '../../../src/protocols/ical/rrule-safety';
 import {
   expandInWindow, findInstance, masterOccurrence, newExpansionBudget, newZoneBudget, parseIcs, wallOf, withZones, type Occurrence,
-} from '../../../src/calendar/recurrence';
-import { validateRrule } from '../../../src/calendar/ical-map';
-import { zoneGenerationCount } from '../../../src/calendar/vtimezone';
+} from '../../../src/protocols/ical/recurrence';
+import { validateRrule } from '../../../src/protocols/ical/ical-map';
+import { zoneGenerationCount } from '../../../src/protocols/ical/vtimezone';
 import { BridgeError } from '../../../src/core/errors';
 import { CAL, calendarBed, rejectsWith } from '../../fixtures/dav/calendar/setup';
 import { ACCEPTED_RULES, REJECTED_RULES, vcalendar, vevent, type CorpusRule } from '../../fixtures/ical/rrule-corpus';

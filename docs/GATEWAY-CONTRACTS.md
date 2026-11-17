@@ -2882,7 +2882,7 @@ swapped built-ins), `patterns.test.ts`, `manifest-compile.test.ts`.
   caller passes an account yet.
 - **The tamper check, observing (decision 48).** `realmIntact()` (`src/core/intrinsics.ts`) returns `{intact: true}` or
   `{intact: false, changed: […]}` from a closed list of names, and never throws, logs or refuses.
-  `createServices` (`src/services/registry.ts`, on the live path) calls it once per isolate on its first call and, only
+  `createServices` (`src/services/registry.ts`, on the live path; *2026-11-17, D6c: deleted, the tool layer does this now, C§26.2*) calls it once per isolate on its first call and, only
   when a captured built-in was replaced, writes one `error` line, `{"level":"error","event":"internal_error","cid":…,"reason":"realm_tampered","count":N}`;
   `createConnectorHandles` calls it at each new instance until its first finding, writes the same line with
   `"connector":"<id>"` before `count`, and then stops for the isolate, and the handles are built as usual in either case.
@@ -2985,6 +2985,9 @@ them; C§18 and C§19 keep what was true at their step, with a dated pointer her
 step: the choices recorded below are the builders', within decisions 43 to 48.
 
 ### C§20.1 How a mail call runs
+
+*(2026-11-17, D6c: the facade named here is deleted; the entry (`entry.ts`) is reached through `ToolCall.entry(group)`, C§27.)*
+
 
 `createMailService` (`src/mail/service.ts`) keeps its export, signature and results, and is now a **facade**. Each
 method does, in today's order and with today's errors, what comes before the session: the family check, the
@@ -3318,6 +3321,9 @@ local variable or a property included.
 
 ### C§20.9 Proof of no behaviour change, and the review
 
+*(2026-11-17, D6c: the old-versus-new comparisons described here were deleted with the facades (C§27). The proofs below stay as history and are reproducible by checking out commit `29cac29`, the last commit that contains them; today the replay of the recorded calls, the per-tool contract tests and the comparisons against the frozen copies protect this area, OPERATIONS.md.)*
+
+
 - **The equivalence golden** is unchanged (no file under `test/fixtures/` changes); its 15 iCloud mail scenarios now run
   through the facade, the category and the connector and record identical storage calls, wire commands and results.
 - **The existing mail service tests** (`test/unit/mail/`) and the `mail_update` `remove` tests pass with their files
@@ -3456,6 +3462,9 @@ recorded scenarios, frozen copies of the old services with a randomized comparis
 kit (C§21.8), and C§21.8 says plainly what those cannot see.
 
 ### C§21.1 How a linked mail call runs
+
+*(2026-11-17, D6c: the facade named here is deleted; the entry (`entry.ts`) is reached through `ToolCall.entry(group)`, C§27.)*
+
 
 `createGraphMailService` (`src/linked/graph.ts`) and `createGmailMailService` (`src/linked/gmail.ts`) keep their exports,
 signatures and results, and are now **facades**. Each method does, inside today's `guarded` and in today's order, what
@@ -3749,6 +3758,9 @@ cases that need an error raised below the connector to arrive by identity (`mail
 to fail at least by the refusing connectors.
 
 ### C§21.8 Proof, and its limits
+
+*(2026-11-17, D6c: the old-versus-new comparisons described here were deleted with the facades (C§27). The proofs below stay as history and are reproducible by checking out commit `29cac29`, the last commit that contains them; today the replay of the recorded calls, the per-tool contract tests and the comparisons against the frozen copies protect this area, OPERATIONS.md.)*
+
 
 Nothing of this step can be exercised on the live deployment (the work-mail switches are off and nothing may be linked),
 so everything below runs in tests:
@@ -4274,6 +4286,9 @@ this step is live, whatever is deployed later.
 
 ### C§22.8 Proof, and its limits
 
+*(2026-11-17, D6c: the old-versus-new comparisons described here were deleted with the facades (C§27). The proofs below stay as history and are reproducible by checking out commit `29cac29`, the last commit that contains them; today the replay of the recorded calls, the per-tool contract tests and the comparisons against the frozen copies protect this area, OPERATIONS.md.)*
+
+
 - **The three modules alone:** `test/unit/core/list-unsubscribe.test.ts` (the hostile header cases, raw messages
   through real postal-mime for folding, duplicates and look-alike keys, seeded property tests), `link-render.test.ts`
   (links the old rule kept render as before; the 200 and 2,048 boundaries, rules (a) and (b), the text before a link at
@@ -4520,6 +4535,9 @@ shapes of C§23.6, with a hidden END deliberately allowed; and the old fallback 
 are removed (C§23.11).
 
 ### C§23.1 How a calendar call runs
+
+*(2026-11-17, D6c: the facade named here is deleted; the entry (`entry.ts`) is reached through `ToolCall.entry(group)`, C§27.)*
+
 
 `createCalendarService(deps, sctx)` keeps its export, signature and results and is now a **facade**. Each method does,
 in the old order, what the old method did before its first CalDAV or storage call (the family check, input validation,
@@ -5126,6 +5144,9 @@ connector could get wrong. The product connector is also held by its unit test a
 
 ### C§23.9 Proof, and its limits
 
+*(2026-11-17, D6c: the old-versus-new comparisons described here were deleted with the facades (C§27). The proofs below stay as history and are reproducible by checking out commit `29cac29`, the last commit that contains them; today the replay of the recorded calls, the per-tool contract tests and the comparisons against the frozen copies protect this area, OPERATIONS.md.)*
+
+
 - **Frozen copies.** `test/oracle/calendar-service-head.ts`, `calendar-caldav-head.ts`, `dav-client-head.ts` and
   `dav-discovery-head.ts` are byte copies of `src/calendar/service.ts`, `src/calendar/caldav.ts`,
   `src/protocols/dav/client.ts` and `src/protocols/dav/discovery.ts` at commit `e06082c` (only relative import specifiers
@@ -5467,6 +5488,9 @@ for**; the build took six decisions under earlier ones, to be told to the owner 
 
 ### C§24.1 How a contacts call runs
 
+*(2026-11-17, D6c: the facade named here is deleted; the entry (`entry.ts`) is reached through `ToolCall.entry(group)`, C§27.)*
+
+
 The facade keeps its export, signature and results. Each method does, in the old order, what the old method did before its
 first CardDAV or storage call (family check, validation, cursor, write policy), then makes **one** `runContactsCall(deps,
 sctx, {tool, kind, policy?, dav, backupTarget?}, operation)`. Steps 1 to 5 are `runDavCall` (C§23.1) with the contacts
@@ -5556,6 +5580,9 @@ mismatch; tool descriptions; an index update that fails after a successful write
 group names are best effort; groups are left out of search, `not_found` on get, `unsupported{contact_group}` on write.
 
 ### C§24.5 Proof, and its limits
+
+*(2026-11-17, D6c: the old-versus-new comparisons described here were deleted with the facades (C§27). The proofs below stay as history and are reproducible by checking out commit `29cac29`, the last commit that contains them; today the replay of the recorded calls, the per-tool contract tests and the comparisons against the frozen copies protect this area, OPERATIONS.md.)*
+
 
 - **Conformance kit** (`src/categories/contacts/conformance.ts`): 40 cases in the `dav` world, passed by both CardDAV
   connectors and shown able to fail by 27 deliberately broken connector variants (`test/unit/kit/conformance.test.ts`). One
@@ -5744,7 +5771,7 @@ broken spec (an error in test mode; the tool is left out and logged in a deploye
    right after `id` (first when there is none); a connector-supplied `account` is refused by the strict DTOs; 10. audit (writes), over today's input
    form and the inner result, **also for a refused write** (`stale_id` included; a fixed row when nothing was resolved); 11. render.
 The wrapper also owns what `createServices` did: the observe-mode checked-egress view of the deps (built once per request) and the once-per-isolate
-realm observation. The category entries (`entry.ts`) are the former facade bodies, taking an account. **Until D6c** the facades, the service registry
+realm observation. The category entries (`entry.ts`) are the former facade bodies, taking an account. **Until D6c** (*2026-11-17: D6c deleted all of these; the seam is now `ToolCall.entry(group)` and `__setEntriesForTest`, C§27.2*) the facades, the service registry
 and `ToolCall.legacyService` still exist as the seam the unit tests drive; an entry's constructor that throws no longer hides its tools (the call
 answers `disabled`, with the `service_unavailable_<group>` line). `account_info` (`src/mcp/tools/account.ts`) and `accounts_list`
 (`src/mcp/tools/accounts.ts`) are core tools registered first.
@@ -5817,6 +5844,9 @@ A write that ran but whose result cannot be presented (ids encoded, labels attac
 
 ### C§26.8 Proof
 
+*(2026-11-17, D6c: the old-versus-new comparisons described here were deleted with the facades (C§27). The proofs below stay as history and are reproducible by checking out commit `29cac29`, the last commit that contains them; today the replay of the recorded calls, the per-tool contract tests and the comparisons against the frozen copies protect this area, OPERATIONS.md.)*
+
+
 **Stage 1** (invisible: the tools moved onto the tool layer): `tools/list` byte-identical to D6a and the four comparisons unchanged. **Stage 2** (visible): the four
 old-versus-new comparisons run on **two sides**: the facades, and the new tool core under an independent projection back to the old shapes
 (`test/unit/gateway/projection-sides.ts`, which reimplements the id grammar and serves its own cursor rows; selected with `VITE_DIFF_SIDE=tool`;
@@ -5841,12 +5871,45 @@ calendar and contact ids (the hint is right); the single-scope cap limit (C§26.
 `account_info` keeps `outboundAllowlist` and `writableSharedCalendars` at the top and moves the address under its account; outcome sentences use the label "iCloud". The C§6.3 renames beyond D§9 (`containerIds`,
 `sentCopy`, `confirmed`) are **not** in this step. **D6c** (a later step, nothing a caller sees changes, shippable with any later deploy) deletes the facade shims (`src/{mail,calendar,contacts}/service.ts`,
 `src/linked/{graph,gmail}.ts`), the service registry and the `legacyService` seam, the fake services, the frozen copies of the old code and the four comparisons, and `src/protocols/dav/discovery.ts`. D6b ships with the proofs
-still reproducible in the tree. **Rollback** is one step to D6a: second-format ids still decode there, stored rows are in the old form, cursor rows are swept; `p2.` cursors, the new arguments and `accounts_list` do not work there.
+still reproducible in the tree. *(2026-11-17: D6c did this, C§27; the proofs of C§26.8 are reproducible at commit `29cac29`.)* **Rollback** is one step to D6a: second-format ids still decode there, stored rows are in the old form, cursor rows are swept; `p2.` cursors, the new arguments and `accounts_list` do not work there.
 
 ### C§26.10 Corrections to the sections above
 
 Dated pointers sit where a statement became untrue: C§1 (the id grammar), C§2.3 (the spec shape), C§6.3 (which renames were built), C§23.12 (the calendar payload), C§25.1 and C§25.5 (the cursor callers, the
 query-hash built-ins).
+
+## C§27 Amendments from the D6c build (clean-up; nothing a caller sees changes)
+
+D6c (decision 56, built in the narrower form of Appendix A decision 63) removes scaffolding. The tool list and one call of each tool were compared byte for
+byte with a build of the D6b commit (`29cac29`) and are identical; no stored row, schema (still v5) or setting changes.
+
+### C§27.1 What was deleted
+
+- The five facades, one-line re-exports since D6b: `src/mail/service.ts`, `src/linked/{graph,gmail}.ts`, `src/calendar/service.ts`, `src/contacts/service.ts`.
+- The service registry `src/services/registry.ts` and its seam: `ToolCall.legacyService`, `__setServicesFactoryForTest`, `__setServicesSeamForTest`, `ToolDeps.services`.
+- `src/mcp/tools/{mail,calendar,contacts}.ts` (re-export shims since D6b) and `src/protocols/dav/discovery.ts` (the `DavHome` type is exported from `src/protocols/dav/connector-io.ts`).
+- 21 P4a re-export shims under `src/mail/{imap,smtp,mime}/`, `src/dav/`, `src/calendar/`, `src/contacts/` and `src/linked/common.ts`. `src/dav/`, `src/calendar/`, `src/contacts/` and `src/services/` no longer exist; `src/mail/` holds only `session.ts`, `src/linked/` only `access.ts`. The live bundle has 160 modules (was 166).
+- Tests: the four old-versus-new comparisons (`test/unit/{mail,calendar,contacts}/differential-harness.ts` with `facade-differential.test.ts`; `test/unit/linked/differential-harness.ts` with `linked-differential.test.ts`), `test/unit/gateway/tool-sides.ts`, the three facade-only tests (`test/unit/{mail,calendar}/facade.test.ts`, `test/unit/linked/linked-facade.test.ts`), and `test/fakes/fake-services.ts` (now `test/fakes/fake-entries.ts`).
+
+### C§27.2 The entry seam
+
+The tool specs reach their category entries through `ToolCall.entry(group)`. The test seam is `__setEntriesForTest` in `src/gateway/tools.ts` (a no-op outside test mode); the tool tests and the end-to-end suite drive it with `test/fakes/fake-entries.ts`. A throwing entry constructor still answers `disabled` (C§26.2).
+
+### C§27.3 What stays, and why (the narrower cut)
+
+The frozen copies `test/oracle/*-head.ts` and their pin tests `test/unit/oracle/*` stay, because 22 other test files still use them as their reference side. The heads import `src/mail/session.ts` and type-import `src/core/services.ts` and are pinned by checksum, so neither can be edited or repointed; both stay with them (`session.ts` is not in the bundle). `test/unit/dav/discovery.test.ts` now pins the frozen discovery (`test/oracle/dav-discovery-head.ts`) on the hostile-server table, and the new `test/unit/dav/discovery-live.test.ts` runs the same table over twin worlds against the live discovery path (the real connector, handles and DAV client) and holds it to the frozen copy. New: `test/unit/linked/linked-order.test.ts` pins the order of checks of the work-mail entries, which only a deleted facade test showed. `test/unit/gateway/equivalence.test.ts` and `projection-sides.ts` stay as the permanent regression net.
+
+### C§27.4 Proof
+
+The `tools/list` result and one call of each tool are byte-identical to a build of `29cac29`. The replay of the 35 recorded real calls (`equivalence.test.ts`) and the 87 end-to-end tests pass with their assertions unchanged. The four deleted comparisons are not re-run: their last results are those of C§26.8, and they are reproducible by checking out `29cac29` (the last commit that contains them).
+
+### C§27.5 Rollback, and what is owed
+
+Rollback is one step to `29cac29` (D6b). Both versions read and write the same rows; the rehearsal (`test/e2e/rollback-rehearsal.sh`, previous ref `29cac29`) passes. **Owed (D6d, test-only):** retire the frozen copies and rewrite the 22 tests that use them, then delete `src/mail/session.ts` and move the types of `src/core/services.ts` into the categories.
+
+### C§27.6 Corrections to the sections above
+
+Where an earlier section tells the reader to run a deleted comparison or names a deleted file as current, a dated note (2026-11-17, D6c) points here. Every such proof stays valid as history: check out `29cac29`.
 
 ## Appendix: the paper tests, and what is still open
 

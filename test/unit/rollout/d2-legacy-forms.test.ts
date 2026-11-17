@@ -4,9 +4,9 @@
 // and without daily caps, and checks from the recorded calls that consumeQuotas is never called and that every quota
 // key, lease kind and cache key is one today's code already uses (pinned below as literals).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createContactsService } from '../../../src/contacts/service';
+import { createContactsEntry as createContactsService } from '../../../src/categories/contacts/entry';
 import { encodeMessageId, encodePathId } from '../../../src/core/ids';
-import { createMailService } from '../../../src/mail/service';
+import { createIcloudMailEntry as createMailService } from '../../../src/categories/mail/entry';
 import { FakeDav } from '../../fakes/fake-dav';
 import { FakeClock, type FakeState } from '../../fakes/fake-state';
 import { createTestDeps, TEST_PASSWORD } from '../../fakes/test-deps';

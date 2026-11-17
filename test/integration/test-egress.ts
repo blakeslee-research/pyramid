@@ -22,7 +22,7 @@ import type { Env } from '../../src/core/env';
 import { BridgeError } from '../../src/core/errors';
 import { createLogger, type Logger } from '../../src/core/log';
 import type { ByteTransport } from '../../src/core/transport';
-import { DavClient } from '../../src/dav/client';
+import { DavClient } from '../../src/protocols/dav/client';
 import { loginPassword, secretFingerprint } from '../../src/core/secrets';
 import { davCircuitPort, LEGACY_ACCOUNT } from '../../src/gateway/account-state';
 import { FakeState } from '../fakes/fake-state';

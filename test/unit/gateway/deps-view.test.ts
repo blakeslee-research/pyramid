@@ -1,4 +1,4 @@
-// The tool layer (src/gateway/tools.ts; createServices in src/services/registry.ts before D6b) wraps `deps.egress` in the
+// The tool layer (src/gateway/tools.ts; createServices in the service registry before D6b) wraps `deps.egress` in the
 // observe-mode decorator through a lazy Proxy view of `deps` whose `get` trap returns the WRAPPED egress (D4c-0; review
 // C-N2 "deps view" pin). A Proxy `get` trap may not return another value for a target property that is a
 // non-configurable, non-writable data property (the engine throws a TypeError), so the view works only while
@@ -7,7 +7,7 @@
 //  - exactly what breaks it: freezing deps (or making `egress` both non-writable and non-configurable) makes every group
 //    whose constructor reads `deps.egress` (calendar, contacts) unavailable; sealing, preventing extensions, or making
 //    `egress` only non-writable or only non-configurable does not.
-// D6b stage 1: the groups are built through `legacyServices` (what `ToolCall.legacyService` serves) over the per-call
+// D6b: the groups are built through `requestEntries` (what `ToolCall.entry` serves) over the per-call
 // view; the assertions are the ones pinned against createServices before the move.
 import { describe, expect, it } from 'vitest';
 import { env as runtimeEnv } from 'cloudflare:workers';
@@ -15,7 +15,7 @@ import { makeDeps } from '../../../src/app';
 import { parseConfig } from '../../../src/core/config';
 import type { AppDeps } from '../../../src/core/context';
 import type { Env } from '../../../src/core/env';
-import { legacyServices } from '../../../src/gateway/tools';
+import { requestEntries } from '../../../src/gateway/tools';
 import { captureLogger, TEST_VARS, testScope, testServiceContext } from '../../fakes/test-deps';
 
 function appDeps(): AppDeps {
@@ -27,7 +27,7 @@ function appDeps(): AppDeps {
 /** Builds the service groups over the per-call view of `deps` and reports which exist and which constructor failures were logged. */
 function build(deps: AppDeps): { groups: Record<string, boolean>; failures: string[] } {
   const cap = captureLogger();
-  const s = legacyServices({ deps, scope: testScope(), nonce: 'deps-view' }, { sctx: testServiceContext(cap.log) });
+  const s = requestEntries({ deps, scope: testScope(), nonce: 'deps-view' }, { sctx: testServiceContext(cap.log) });
   const groups = { mail: s.mail !== null, calendar: s.calendar !== null, contacts: s.contacts !== null };
   const failures = cap.records().filter((l) => l.event === 'internal_error').map((l) => `${String(l.reason)} ${String(l.errName)}`);
   return { groups, failures };

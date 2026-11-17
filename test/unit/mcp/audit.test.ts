@@ -4,7 +4,7 @@ import { BridgeError } from '../../../src/core/errors';
 import { encodeMessageId } from '../../../src/core/ids';
 import { accountArg } from '../../../src/gateway/category-kit';
 import { auditRecord, MAX_TARGET_CHARS, MAX_TARGETS } from '../../../src/mcp/audit';
-import { FAKE_IDS } from '../../fakes/fake-services';
+import { FAKE_IDS } from '../../fakes/fake-entries';
 import { callTool, enveloped, errorOf, harness, ICLOUD, resetSeam, v2Of } from './helpers';
 
 afterEach(resetSeam);

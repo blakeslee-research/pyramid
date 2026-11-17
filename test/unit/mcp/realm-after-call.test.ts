@@ -1,19 +1,19 @@
 // The captured built-ins are intact after REAL work (D4c-mail-1 "realm"; plan §2.9 items 3-4). The false-positive guard
 // in test/unit/core/intrinsics.test.ts imports every module and serves two unauthenticated requests; this file goes
 // further: authenticated tools/call requests through the real MCP handler (createMcpApiHandler, the MCP library, the
-// schema library) and the REAL services (no services seam) against the existing fakes (the scripted IMAP server, the
+// schema library) and the REAL services (no entry seam) against the existing fakes (the scripted IMAP server, the
 // fake DAV server, the fake Durable Object). Between them the calls run the MIME parser, the compose path, the calendar
 // code with its recurrence expansion and the recurrence guard, and the vCard code. After EACH call:
 //  - realmIntact() of the intrinsics module reports intact. That module is the FIRST import of this file, so it
 //    captured the realm before any app module was evaluated, exactly as src/index.ts imports it first in production;
-//  - no log line carries the reason `realm_tampered` (the observation in createServices runs once per isolate, on the
+//  - no log line carries the reason `realm_tampered` (the observation in the tool layer runs once per isolate, on the
 //    first call, so the realmIntact() assertion is the per-call evidence; the log check pins that the live path logged
 //    nothing either).
 // A not-intact result here would mean a library replaced a captured built-in while doing ordinary work: a finding for
 // the owner, not a test to adjust.
 import { realmIntact } from '../../../src/core/intrinsics';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { __setServicesFactoryForTest } from '../../../src/app';
+import { __setEntriesForTest } from '../../../src/gateway/tools';
 import { encodeMessageId, encodePathId } from '../../../src/core/ids';
 import { createMcpApiHandler } from '../../../src/mcp/handler';
 import { FakeDav } from '../../fakes/fake-dav';
@@ -45,7 +45,7 @@ interface World { call(tool: string, args?: Record<string, unknown>): Promise<Ou
 
 /** A fresh world: real services over the fakes, an authenticated owner, the folder cache primed. */
 async function world(o: { scripts?: (ScriptStep[] | { openError: true })[]; dav?: FakeDav; clock?: FakeClock } = {}): Promise<World> {
-  __setServicesFactoryForTest(null);
+  __setEntriesForTest(null);
   const clock = o.clock ?? new FakeClock();
   const state = new FakeState({ now: clock.now });
   const connector = new ScriptedConnector(o.scripts ?? []);
@@ -99,7 +99,7 @@ function davWorld(): { dav: FakeDav; gym: { id: string; etag: string }; apple: {
 }
 
 afterEach(() => {
-  __setServicesFactoryForTest(null);
+  __setEntriesForTest(null);
   vi.restoreAllMocks();
 });
 

@@ -6,10 +6,10 @@ import { decodeCursor, decodeMessageId, encodeCursor, encodeMessageId } from '..
 import { LIMITS } from '../../../src/core/limits';
 import {
   decodeMailboxName, expandUidSet, IMAP_DEFAULTS, ImapClient, internalDateToIso, isImapAuthFailure, toMailFlags, type ImapClientOptions,
-} from '../../../src/mail/imap/client';
-import { mailbox } from '../../../src/mail/imap/commands';
-import { resolveRoles } from '../../../src/mail/imap/folders';
-import { encode as utf7Encode } from '../../../src/mail/imap/utf7';
+} from '../../../src/protocols/imap/client';
+import { mailbox } from '../../../src/protocols/imap/commands';
+import { resolveRoles } from '../../../src/protocols/imap/folders';
+import { encode as utf7Encode } from '../../../src/protocols/imap/utf7';
 import { ScriptedConnector, ScriptedTransport, type ScriptStep } from '../../fakes/scripted-transport';
 import { captureLogger, createTestDeps, TEST_PASSWORD } from '../../fakes/test-deps';
 import { ICLOUD_CAPS, ICLOUD_GREETING, ICLOUD_LIST, ICLOUD_USER, icloudExamine, icloudLogin, plainIr } from '../../fixtures/mail/imap/icloud';

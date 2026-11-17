@@ -10,7 +10,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { QuotaKey } from '../../../src/core/state';
 import type { EffectivePolicy } from '../../../src/core/policy';
-import { createMailService } from '../../../src/mail/service';
+import { createIcloudMailEntry as createMailService } from '../../../src/categories/mail/entry';
 import { FakeClock, FakeState } from '../../fakes/fake-state';
 import { caught, expectLeasesReleased, FRIEND, harness, imapLogin, logout, pinUuid } from './helpers';
 

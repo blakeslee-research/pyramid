@@ -22,7 +22,7 @@ import { encodeCursor, encodeGmailMessageId, encodeM365MessageId, encodeMessageI
 import type { MailRemoval, MailUpdateResult, SendResult } from '../../../src/core/services';
 import { explainRemove, explainSend } from '../../../src/categories/mail/tools';
 import { encodeGlobalId, translateStoredV1 } from '../../../src/gateway/ids';
-import { FAKE_IDS, fakeEnvelope } from '../../fakes/fake-services';
+import { FAKE_IDS, fakeEnvelope } from '../../fakes/fake-entries';
 import { LINKED_ENV } from '../../fakes/fake-linked';
 import { callTool, enveloped, errorOf, expectNoCanary, harness, listTools, resetSeam } from './helpers';
 

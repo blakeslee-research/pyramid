@@ -15,7 +15,7 @@ import { encodeGlobalId } from '../../../src/gateway/ids';
 import { VCardDoc } from '../../../src/protocols/vcard/vcard';
 import { applyFields, isBridgeCreated, newCardText, PYRAMID_MARKER, readCard, validateFields } from '../../../src/protocols/vcard/vcard-map';
 import { FakeDav } from '../../fakes/fake-dav';
-import { FAKE_IDS, fakeContact, fakeContactSummary } from '../../fakes/fake-services';
+import { FAKE_IDS, fakeContact, fakeContactSummary } from '../../fakes/fake-entries';
 import { createTestDeps, TEST_PASSWORD } from '../../fakes/test-deps';
 import { BRIDGE_CARD, simpleCard } from '../../fixtures/vcard/cards';
 import { callTool, enveloped, errorOf, harness, listTools, resetSeam } from '../mcp/helpers';

@@ -82,11 +82,11 @@ describe('keys: icloud keeps today\'s bare keys, another account gets suffixed o
     expect([leaseKindFor('icloud', 'imap'), leaseKindFor('icloud', 'smtp')]).toEqual([...LEGACY_LEASE_KINDS]);
   });
 
-  it('the literals the session code passes are exactly these (src/gateway/sessions/imap.ts, src/gateway/send.ts, src/mail/session.ts, src/protocols/dav/discovery.ts)', () => {
+  it('the literals the session code passes are exactly these (src/gateway/sessions/imap.ts, src/gateway/send.ts, src/mail/session.ts, src/protocols/dav/connector-io.ts)', () => {
     const imap = Object.values(import.meta.glob('/src/gateway/sessions/imap.ts', { query: '?raw', import: 'default', eager: true }))[0]! as string;
     const send = Object.values(import.meta.glob('/src/gateway/send.ts', { query: '?raw', import: 'default', eager: true }))[0]! as string;
     const wrapper = Object.values(import.meta.glob('/src/mail/session.ts', { query: '?raw', import: 'default', eager: true }))[0]! as string;
-    const discovery = Object.values(import.meta.glob('/src/protocols/dav/discovery.ts', { query: '?raw', import: 'default', eager: true }))[0]!;
+    const discovery = Object.values(import.meta.glob('/src/protocols/dav/connector-io.ts', { query: '?raw', import: 'default', eager: true }))[0]! as string; // D6c: src/protocols/dav/discovery.ts is deleted; the key lives in davHomeCacheKey
     // The icloud keys the helpers produce are today's bare keys.
     expect([leaseKindFor('icloud', 'imap'), leaseKindFor('icloud', 'smtp'), loginQuotaKeyFor('icloud'), cacheKeyFor('icloud', 'mail:folders')])
       .toEqual(['imap', 'smtp', 'imap-logins', 'mail:folders']);
@@ -108,7 +108,8 @@ describe('keys: icloud keeps today\'s bare keys, another account gets suffixed o
     expect(wrapper.match(/icloudSessionAccount\(deps\)/g)).toHaveLength(2);
     expect(icloudSessionAccount(createTestDeps().deps)!.id).toBe(LEGACY_ACCOUNT);
     expect(icloudSessionAccount(createTestDeps().deps)!.maxLeases).toBe(testConfig().imapMaxConnections);
-    expect(discovery).toContain(`caldav: '${cacheKeyFor('icloud', 'dav:caldav')}', carddav: '${cacheKeyFor('icloud', 'dav:carddav')}'`);
+    expect(discovery).toContain(`if (service === 'caldav') return '${cacheKeyFor('icloud', 'dav:caldav')}';`);
+    expect(discovery).toContain(`if (service === 'carddav') return '${cacheKeyFor('icloud', 'dav:carddav')}';`);
   });
 
   it('another account: imap@<id>, smtp@<id>, imap-logins@a:<id>, c:<id>:<key>', () => {

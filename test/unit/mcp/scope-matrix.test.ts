@@ -11,7 +11,7 @@ import { __setGatewayConfigForTest } from '../../../src/config/load';
 import type { Env } from '../../../src/core/env';
 import { visibleBindings, type GrantView } from '../../../src/gateway/accounts';
 import { buildServer } from '../../../src/mcp/server';
-import { FAKE_IDS } from '../../fakes/fake-services';
+import { FAKE_IDS } from '../../fakes/fake-entries';
 import { GMAIL_VARS, M365_VARS, STRONG_KEY, WORKED_EXAMPLE, WORKED_EXAMPLE_SECRETS } from '../config/helpers';
 import { harness, readRpc, resetSeam, type Harness } from './helpers';
 

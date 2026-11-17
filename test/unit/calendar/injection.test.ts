@@ -3,8 +3,8 @@
 // builder, which must be caught before any PUT.
 import ICAL from 'ical.js';
 import { afterEach, describe, expect, it } from 'vitest';
-import { assertParticipants, buildNewEvent, type BuildContext } from '../../../src/calendar/ical-map';
-import { __setIcsMutatorForTest } from '../../../src/calendar/service';
+import { assertParticipants, buildNewEvent, type BuildContext } from '../../../src/protocols/ical/ical-map';
+import { __setIcsMutatorForTest } from '../../../src/categories/calendar/entry';
 import { BridgeError } from '../../../src/core/errors';
 import { policyOfConfig } from '../../../src/core/gate';
 import { PLAIN } from '../../fixtures/ical/events';

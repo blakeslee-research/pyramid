@@ -3,7 +3,7 @@
 // NOTHING in this module percent-decodes or normalizes a path; `new URL()` is never applied to an href
 // because it would resolve dot segments.
 import { BridgeError } from '../../core/errors';
-import type { DavHome } from './discovery';
+import type { DavHome } from './connector-io';
 
 const MAX_HREF_CHARS = 2048;
 const PATH_CHARS_RE = /^[A-Za-z0-9._~%@+=,:/-]+$/;

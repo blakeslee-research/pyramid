@@ -8,8 +8,7 @@
 // anything under test/ (the copies are test code, never product code).
 import { beforeEach, describe, expect, it } from 'vitest';
 import { forgetLinkedAccessTokens } from '../../../src/linked/access';
-import * as liveGmail from '../../../src/linked/gmail';
-import * as liveGraph from '../../../src/linked/graph';
+import { ALL_MAIL, createGmailMailEntry, createGraphMailEntry, GMAIL_ROLE_LABELS, GRAPH_FOLDERS_MAX, GRAPH_ROLE_FOLDERS } from '../../../src/categories/mail/entry';
 import * as oracleGmail from '../../oracle/linked-gmail-head';
 import * as oracleGraph from '../../oracle/linked-graph-head';
 import { FakeLinked, json, LINKED_ENV, linkDirect } from '../../fakes/fake-linked';
@@ -26,6 +25,11 @@ interface Pin {
   readonly imports: number;
   readonly exports: readonly string[];
 }
+
+// D6c: the two facade modules (src/linked/graph.ts, src/linked/gmail.ts) are deleted. The live code offers the same names
+// from src/categories/mail/entry.ts, the factories under their entry names; this object is the facades' export surface.
+const liveGraph = { GRAPH_FOLDERS_MAX, GRAPH_ROLE_FOLDERS, createGraphMailService: createGraphMailEntry };
+const liveGmail = { ALL_MAIL, GMAIL_ROLE_LABELS, createGmailMailService: createGmailMailEntry };
 
 const RAW = import.meta.glob('/test/oracle/linked-*-head.ts', { query: '?raw', import: 'default', eager: true });
 const rawOf = (n: string): string => RAW[`/test/oracle/linked-${n}-head.ts`] as string;

@@ -1,5 +1,5 @@
 // The observe-mode decorator (src/gateway/checked-egress.ts) writes nothing for the calendar requests the new path sends
-// (GATEWAY-CONTRACTS C§23.7; any such line is a defect). In production createServices (src/services/registry.ts) hands every
+// (GATEWAY-CONTRACTS C§23.7; any such line is a defect). In production the tool layer (src/gateway/tools.ts) hands every
 // service a view of `deps` whose egress is the decorator around the real egress (with sctx.log and the config's
 // hostname); the calendar facade builds its DavClient on that egress, and from D4c-calendar the calendar call's handles
 // send every request through that client (DavClient.send). So every CalDAV request still passes the decorator, AFTER the

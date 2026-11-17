@@ -5,7 +5,7 @@ import { untrusted, type UntrustedText } from '../../../src/core/content';
 import { BridgeError, ERROR_MESSAGES, type ErrorCode } from '../../../src/core/errors';
 import { LIMITS } from '../../../src/core/limits';
 import { ENVELOPE_KEY, envelopeNotice, renderError, renderSuccess } from '../../../src/mcp/render';
-import { fakeEnvelope, fakeMessage } from '../../fakes/fake-services';
+import { fakeEnvelope, fakeMessage } from '../../fakes/fake-entries';
 import { TEST_PASSWORD } from '../../fakes/test-deps';
 
 const NONCE = 'Nn0nce_9';

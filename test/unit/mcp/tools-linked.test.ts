@@ -17,7 +17,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { encodeGmailMessageId, encodeM365MessageId } from '../../../src/core/ids';
 import { encodeGlobalId, translateStoredV1 } from '../../../src/gateway/ids';
-import { FAKE_IDS, fakeEnvelope } from '../../fakes/fake-services';
+import { FAKE_IDS, fakeEnvelope } from '../../fakes/fake-entries';
 import { GMAIL_ADDRESS, LINKED_ENV, M365_ADDRESS } from '../../fakes/fake-linked';
 import { callTool, enveloped, errorOf, expectNoCanary, harness, listTools, resetSeam, textOf } from './helpers';
 

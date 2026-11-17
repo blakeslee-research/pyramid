@@ -268,7 +268,8 @@ const CALENDAR_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   // D6b: the two grant-view method types on the state interface (grantViewGet, grantViewPut; no caller); nothing the copies call changed.
   'src/core/state.ts': '2f6c6b14555f9244ecd56a9b374448470e21bd223de3172ba21dfc6f8b9aade8',
   'src/gateway/account-state.ts': '1f037d14a25aa37e8585c2d61c648f8f81aacdf2f4ccac7acd6493fa3fd61774',
-  'src/protocols/dav/href.ts': 'df4cee03f4d9fd98d6c6e755aed5323c9b850f52402c2b3728913476b1746d2f',
+  // D6c: the DavHome type import re-rooted (src/protocols/dav/discovery.ts deleted; the type comes from ./connector-io); no code changed.
+  'src/protocols/dav/href.ts': 'c57684414035e7c715a849459cc352cf937cb0301ce4e9fadb8e7453feb3806f',
   'src/protocols/dav/multistatus.ts': '8c40bfaa7d23f36361685b42719bbbacb538dbf992e35bb05ae7a8df497d1a2b',
   'src/protocols/dav/xml.ts': 'd61ac0af1a311cf13a9d1b05e4e9a64f36a1b9f21125d4c100422a1309bf4e4b',
   // D6b: two declared fixes that move BOTH sides of the comparison (re-pinned counts in facade-differential.test.ts):

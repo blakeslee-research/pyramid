@@ -17,7 +17,7 @@
 //  - `account` and `tags` on items and results, and the `p2.` cursor handles.
 //
 // The account of a call is `call.target` (the binding the core resolved). The icloud account's entry is the request's
-// (`call.legacyService('calendar')`: the unit tests' fake-services seam keeps working until stage 3); any other account's entry
+// (`call.entry('calendar')`, which the unit tests' entry seam can replace); any other account's entry
 // is built here, once per source context.
 //
 // No value is imported from src/mcp/server.ts: that module imports gateway/tools.ts, which imports this one, so a value read
@@ -128,12 +128,12 @@ const OWN_ENTRIES = new WeakMap<ServiceContext, Map<string, CalendarService>>();
 
 /**
  * The calendar entry of this call's account. The icloud account's is today's `requireService(t, 'calendar')`
- * (`call.legacyService`: built once per request, honouring the services test seam until stage 3). Any other account gets its
+ * (`call.entry`: built once per request, honouring the entry test seam). Any other account gets its
  * own entry over the call's deps and source context, with that account's circuit and policy.
  */
 function entryFor(call: ToolCall): CalendarService {
   const account = call.target?.account ?? 'icloud';
-  if (account === 'icloud') return call.legacyService('calendar');
+  if (account === 'icloud') return call.entry('calendar');
   let per = OWN_ENTRIES.get(call.sctx);
   if (per === undefined) {
     per = new Map();

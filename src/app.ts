@@ -9,9 +9,8 @@ import type { Env } from './core/env';
 import { jsonResponse, withBaseHeaders } from './core/http';
 import { createLogger, type Logger } from './core/log';
 import { getState } from './core/state';
-import { __setCallDepsForTest as setCallDeps, __setServicesSeamForTest } from './gateway/tools';
+import { __setCallDepsForTest as setCallDeps } from './gateway/tools';
 import { createMcpApiHandler } from './mcp/handler';
-import { __setServicesOverride, type createServices } from './services/registry';
 
 // ---------------------------------------------------------------------------------------------
 // Test seams: no-ops unless `import.meta.env.MODE === 'test'` (set by Vite/Vitest; undefined in the wrangler bundle).
@@ -21,16 +20,6 @@ function isTestMode(): boolean {
 }
 
 let frontOverride: typeof createAuthFront | null = null;
-
-/**
- * Replaces `createServices` everywhere (registry.createServices delegates to it, and the tool layer's legacyService
- * serves its groups). Test mode only. D6b stage 1 keeps it for the fake-services tool tests; it goes in stage 3.
- */
-export function __setServicesFactoryForTest(f: typeof createServices | null): void {
-  if (!isTestMode()) return;
-  __setServicesOverride(f);
-  __setServicesSeamForTest(f);
-}
 
 /**
  * Replaces the deps the tool layer's per-call view wraps (`f(deps)`, once per request; the real service groups, the

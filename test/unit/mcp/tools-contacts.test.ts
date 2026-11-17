@@ -14,7 +14,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { untrusted } from '../../../src/core/content';
 import { BridgeError } from '../../../src/core/errors';
 import { encodeGlobalId } from '../../../src/gateway/ids';
-import { FAKE_IDS, fakeContact, fakeContactSummary } from '../../fakes/fake-services';
+import { FAKE_IDS, fakeContact, fakeContactSummary } from '../../fakes/fake-entries';
 import { callTool, enveloped, errorOf, expectNoCanary, harness, resetSeam } from './helpers';
 
 afterEach(resetSeam);
