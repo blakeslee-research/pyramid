@@ -1,4 +1,5 @@
 // First-time enrollment and recovery (DESIGN §2.3, §2.4; SEC-7, SEC-8).
+import { env as workerEnv } from 'cloudflare:workers';
 import { describe, expect, it } from 'vitest';
 import { oauthHelpers } from '../../../src/auth/provider';
 import { sha256Hex } from '../../../src/core/crypto';
@@ -228,19 +229,46 @@ describe('registration', () => {
     expect((await b.postJson('/setup/verify', { setupToken: SETUP_TOKEN, response: { ...reg, rawId: 'x' } })).status).toBe(400);
     expect((await b.postJson('/setup/verify', { setupToken: SETUP_TOKEN, response: reg })).status).toBe(200);
   });
-  it('success: one credential, a fresh owner session, connection disarmed, redirect to /owner', async () => {
+  it('success: one credential, a fresh owner session, connection disarmed, redirect to the Security page', async () => {
     const h = harness();
     await h.state.armConnect(h.clock.now() + 600_000);
     const b = new Browser(h);
     const res = await enrollOwner(b, newAuthenticator(), { name: 'My \u0007laptop‮' });
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ redirectTo: '/owner?notice=enrolled' });
+    expect(await res.json()).toEqual({ redirectTo: '/owner/security?notice=enrolled' });
     expect(res.headers.getSetCookie()[0]).toMatch(/^__Host-owner=[A-Za-z0-9_-]{43}; HttpOnly; Secure; SameSite=Strict; Path=\/; Max-Age=600$/);
     expect(h.state.credentials).toHaveLength(1);
     expect(h.state.credentials[0]?.name).toBe('My laptop');
     expect(h.state.connectArmedUntil).toBeNull();
     const html = await ownerHtml(b);
     expect(html).toContain('Only one passkey is enrolled');
+    // The landing page the redirect names: the notice, and the place to add the second passkey it asks for.
+    const landing = await ownerHtml(b, '/owner/security?notice=enrolled');
+    expect(landing).toContain('id="notice"');
+    expect(landing).toContain('Add a second passkey now');
+    expect(landing).toContain('id="passkeys"');
+    expect(landing).toContain('Add a passkey');
+  });
+  it('a failed grant clean-up lands on the page that has the "Revoke all grants" button the notice names', async () => {
+    // The KV listing of grants fails while the owner enrolls, so the clean-up fails; the enrollment itself stands.
+    let down = true;
+    const kv = new Proxy(workerEnv.OAUTH_KV, {
+      get(target, prop) {
+        if (prop === 'list' && down) return () => { throw new Error('kv unavailable'); };
+        const v: unknown = Reflect.get(target, prop);
+        return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+      },
+    });
+    const h = harness({ kv });
+    const b = new Browser(h);
+    const res = await enrollOwner(b, newAuthenticator());
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ redirectTo: '/owner/security?notice=revoke-failed' });
+    expect(h.state.credentials).toHaveLength(1);
+    down = false;   // the store is back: the page the owner is sent to lists the grants
+    const landing = await ownerHtml(b, '/owner/security?notice=revoke-failed');
+    expect(landing).toContain('click “Revoke all grants” below');
+    expect(landing).toContain('>Revoke all grants<');
   });
   it('of two concurrent verifications exactly one succeeds', async () => {
     const h = harness();

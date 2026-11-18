@@ -9,7 +9,7 @@ Contents:
 
 1. How the requirements are organised
 2. SEC-1..74: who owns each existing requirement
-3. SEC-75..115: the new requirements, each with its test
+3. SEC-75..118: the new requirements, each with its test
 4. New risks and their mitigations
 5. Residual risks
 6. Naming: what is renamed, and what must never be renamed
@@ -99,7 +99,7 @@ in the phase listed in D§18.
 | 62 | linear, invisible-free sanitizing | CORE | — |
 | 63 | audit targets only from validated input | CORE | accepts the v2 id patterns |
 | 64 | Trash counting | CAT(mail) | per scope |
-| 65 | DO storage bounds | CORE | plus bounds on `circuits` (256 rows), `links` (64 rows; 1 to 32 scopes each, stored sorted and de-duplicated) and `card_index2` (at most 64 distinct accounts, `icloud` not counted; rows per account are unbounded, as in today's index) from P3, and on `cursors` (5,000 rows of up to 64 KiB, about 320 MB worst case) and `grant_views` in the phases that ship their methods (D4c-contacts and D6); those two tables exist from v4 but are not swept or bounded before then *(2026-11-17: done for `cursors` in D6a, which ships its methods: 5,000 rows of up to 64 KiB, expired rows swept in the alarm 1,000 per run; `grant_views` is still to come, with D6b)* |
+| 65 | DO storage bounds | CORE | plus bounds on `circuits` (256 rows), `links` (64 rows; 1 to 32 scopes each, stored sorted and de-duplicated) and `card_index2` (at most 64 distinct accounts, `icloud` not counted; rows per account are unbounded, as in today's index) from P3, and on `cursors` (5,000 rows of up to 64 KiB, about 320 MB worst case) and `grant_views` in the phases that ship their methods (D4c-contacts and D6); those two tables exist from v4 but are not swept or bounded before then *(2026-11-17: done for `cursors` in D6a, which ships its methods: 5,000 rows of up to 64 KiB, expired rows swept in the alarm 1,000 per run; `grant_views` is still to come, with D6b)* *(2026-11-18: S1a, which ships the methods of two more tables with no caller: `settings_revs` (the newest 200 revisions of up to 1 MiB, about 200 MiB worst case, SEC-116) and `sealed_secrets` (256 rows of up to 16 KiB, SEC-117))* |
 | 66 | inert seams; no work at module load | CORE | the new hook `__setGatewayConfigForTest` is listed |
 | 67 | work accounts read-only by construction | CORE | R: SEC-84, 95, 101 (structure driven by policy) |
 | 68 | client secrets read only in egress/secrets | CORE | R: `core/secrets.ts` and egress (SEC-99) |
@@ -651,12 +651,19 @@ the 35 recorded calls and the tests named at each requirement):
 
 *D6c (2026-11-17, C§27; nothing a caller sees changes).* The old-versus-new comparisons, the facades and the service registry named in the earlier sections of this document no longer exist; those proofs stay as history and are reproducible by checking out commit `29cac29`. The recorded-call replay (`test/unit/gateway/equivalence.test.ts`), the per-tool contract tests and the tests against the frozen copies under `test/oracle/` protect those areas now. The "legacy seam" of the item above is gone (the tool layer reaches entries through `ToolCall.entry(group)`); the frozen copies, `src/mail/session.ts` and the types in `src/core/services.ts` are owed to a later test-only step (D6d, D§18). The "no importer" finding about `src/linked/common.ts` are closed by the deletion.
 
+*S1a (2026-11-18, C§28; the first step of Run 2, D§20; nothing a Claude client sees changes).* Built: schema v6 with `settings_revs` and `sealed_secrets` and ten storage methods that **nothing calls** (a scan rule with an empty
+allow-list), and the owner panel as four pages that only read (SEC-116 to SEC-118; SEC-65 gains the bounds of the two tables). **Not built, and not rules of the running system:** the settings document and its validation, sealing a secret,
+every writer of either table, the passkey step-up, sign-in for Google and Microsoft accounts and every protection D§20.3 plans for them; those take the next free SEC numbers when their steps are built. *Not closed by S1a:*
+a concurrent sign-in for one account can pass an identity check done before the link write (only the owner can cause it, and only once sign-in exists); the Activity filter reaches the newest 500 audit rows only; the Security page does not guard its
+KV reads, so a KV outage is an error page there; when the health read fails the Overview counts the accounts whose status is "unavailable" as needing attention.
+
 ---
 
-## 3. SEC-75..115: new requirements
+## 3. SEC-75..118: new requirements
 
 Each requirement lists the phase whose exit criteria include it. SEC-114 and SEC-115 were added with D4c-mail-4
-(decision 49).
+(decision 49). SEC-116 to SEC-118 were added with S1a (Run 2, D§20; decisions 66, 71, 75, 76 and 77). The numbers SEC-113 and SEC-114 are taken (SEC-113 contact provenance, SEC-114 the unsubscribe field), so the
+later Run 2 requirements (sign-in, break-glass, REST writes, owner text, presets, web tools, owner-configured hosts) take the next free numbers, from SEC-119, when their steps are built.
 
 **SEC-75. Connector static rules (P4b).** Every file under `src/connectors/**`:
 
@@ -1877,6 +1884,28 @@ before anything reads them, and `mail_get` converts a message's HTML at most twi
 `test/unit/mcp/render.test.ts` (the middle-aware and whole-body cap), `test/unit/protocols/mime-parse.test.ts` (the
 designed limit: header values keep the brackets), `list-unsubscribe.test.ts` (the field's mailto text), and the
 end-to-end test (C§22.8).
+
+**SEC-116. The settings document is stored opaquely, bounded and revisioned, and nothing calls the method yet (S1a; decisions 71 and 76; C§28.2).** `settings_revs` holds one row per revision of one JSON object, as text. The object never
+interprets it: it checks only that the text is well formed (no lone surrogate), at most 1,048,576 UTF-8 bytes, and parses to an object (not an array, not `null`). A change summary is 1 to 1,024 characters without control, format (bidirectional and
+zero-width), separator or lone-surrogate characters. A write is a compare-and-set on the head revision in one transaction: a stale caller gets the current revision back and nothing is written, revisions are consecutive, an `undoOf` must name a kept
+revision, and the newest 200 are kept (the older ones are deleted in the same transaction), so the table cannot exceed about 200 MiB. **The same rule covers all ten schema v6 methods: nothing in `src/` outside the two files that define and declare them
+may name any of them** (the scan accepts no spelling of a call, an alias or a quoted name, pins one occurrence per name in each of those files, and keeps the allow-list empty), so the first caller ships one deploy later, as §13.4 requires. The migration
+creates each table only if absent and then compares its columns with the exact shape; another shape fails the open and rolls it back (SEC-91). *Not a rule yet:* anything about what a document may contain, who may write one or what a change needs; those arrive with the
+first writer. *Test:* `unit/state/settings.test.ts` (bounds, compare-and-set, eviction, argument grammar, on the real object and the fake), `unit/state/migration-compat.test.ts` and `rollback-d6c.test.ts`, the S1a rule in `security/source-scan.test.ts`, and the rehearsal.
+
+**SEC-117. Sealed secrets are opaque and bounded, values are never listed, and a removed account's rows are purged exactly (S1a; decisions 75, 76 and 77; C§28.2, C§28.3).** `sealed_secrets` holds a name (`app:`, `tool:` or `acct:`, then 1 to 95 of
+`[a-z0-9:_.-]` starting with a letter or digit) and a sealed value: `s1.` and dot-separated base64url segments, at most 16,384 characters, at most 256 rows (a new name past it throws; replacing one always fits). The object never opens a value, `secretList`
+returns names and times only, and no log line carries a value. The grammar is permanent: only a storage change can add a prefix or a namespace. `accountPurge` removes one account's `links`, `circuits`, `card_index2`, quota, cache, idempotency and `acct:` secret rows in
+one transaction, refuses `icloud`, and matches only by exact comparison (never `LIKE`), so one account's id never reaches another's rows (`work` against `work2`, `work-2`, `my-work`, `wor`, `app:work`). It keeps audit and backup rows, leases and paging cursors.
+`linkScopesSet` replaces a link's scopes only while that link is current, and refuses a sparse or non-plain array. *Not a rule yet:* sealing and opening (nothing seals a panel secret in S1a, so the table is empty), the key purposes, and who may write a secret. *Test:*
+`unit/state/secrets-store.test.ts`, `purge.test.ts` (counts, survivors and per-table row deltas), `link-scopes.test.ts`.
+
+**SEC-118. The owner panel's pages only read, accept a strict filter, and say what failed (S1a; C§28.5).** The four pages are `GET` only (other methods are 405) and need the owner session (otherwise a 303 to the sign-in page). Opening one changes no state apart from the
+retention deletes `listAudit` and `listBackups` always did; `/owner/action` stays the only state-changing owner route and its checks are unchanged. Every value is escaped, the CSP nonce is per response, a `?notice=` code selects only a fixed text and
+nothing from the query string is reflected. Reading usage uses `consumeQuotas` with amount 0 and no limit (it writes nothing and can refuse nothing), 32 counters per call. The Activity filter has a closed grammar: the query string at most 512 characters, each of `tool`, `account`, `outcome` and `offset`
+at most once, in the grammar of the thing it names, `offset` a multiple of 25 up to 500; anything else is a 400 with nothing read, and the filter runs in memory over at most 500 rows. Per page the Durable Object reads are at most 4 (Overview, plus one `linkList` when needed), 10 (Accounts),
+3 (Activity) and 1 (Security, plus two KV reads). A read that fails marks only its own part "unavailable" and logs one `owner_action` warn line with a fixed reason; the Security page's KV reads are the exception (an error response). No page reads a sealed value, a token or a secret, and the audit rows it shows
+are identifiers, never content (SEC-48). *Test:* `unit/auth/pages.test.ts` (each page, with data and with failed reads), `unit/auth/owner.test.ts` (routing, session, the grammar, the read counts, 505 seeded rows), `unit/gateway/accounts.test.ts` (`bindingStatusesWith`) and `test/browser/owner-flows.mjs` (a real browser).
 
 ---
 

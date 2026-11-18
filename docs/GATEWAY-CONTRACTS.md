@@ -28,6 +28,7 @@ Contents:
 - C§19 Amendments from the D4c-mail-1 build (contract types, kit, data-model primitives, checker rules, the IMAP handle; the planned mail-model amendments; what exists after D4c-mail-1)
 - C§20 Amendments from the D4c-mail-2 build (how a mail call runs; the mail model and connector interface as built; the module, the session scope and the call context; the checked connector and the closed connector error vocabulary; the conformance kit; the id decoder; rules C14 to C17; the proof; what exists after D4c-mail-2)
 - C§23 Amendments from the D4c-calendar build (how a calendar call runs; the CalDAV connector interface and data model; the error vocabulary; the call context; snapshot recording, binding, If-Match and write redirects; the `ics-participants` inspector; enforcing and the legacy spellings; the proof; what was preserved; corrections to the sections above)
+- C§28 Amendments from the S1a build (schema v6: the two tables and ten storage methods with no caller; the owner panel's four pages, their reads and the Activity filter; limits)
 
 **Build status.** The sections below are the target. P4b built the IMAP handle of C§4 and the account-descriptor and
 cache types; D4c-0 (the first P4c deploy) built the connector declaration, route specs, the route-spec checker, the
@@ -1764,7 +1765,8 @@ export type ConsumeQuotasResult =
  *  D4c-contacts, one deploy before D6 calls them [2026-11-17: deferred to D6, C§24.6; nothing in storage changes in
  *  D4c-contacts; then built in D6a with no caller, first callers in D6b, C§25.1]; `grantViewGet` and `grantViewPut` ship with D6
  *  [2026-11-17: with D6b, not D6a], one deploy before D7a
- *  calls them; an account-purge method ships one deploy before the phase that first lets an account be removed. Their
+ *  calls them; an account-purge method ships one deploy before the phase that first lets an account be removed
+ *  [2026-11-18: `accountPurge`, built in S1a with no caller, C§28.2, together with nine other methods]. Their
  *  signatures are not part of this contract yet, because a shipped method's signature cannot change. A cursor is not
  *  consumed when it is taken and stays reusable until it expires (decision 42); how many grant views are kept per
  *  authorization and when they expire is still open. */
@@ -5910,6 +5912,177 @@ Rollback is one step to `29cac29` (D6b). Both versions read and write the same r
 ### C§27.6 Corrections to the sections above
 
 Where an earlier section tells the reader to run a deleted comparison or names a deleted file as current, a dated note (2026-11-17, D6c) points here. Every such proof stays valid as history: check out `29cac29`.
+
+## C§28 Amendments from the S1a build (storage and the four-page owner panel)
+
+S1a is the first step of Run 2 (GATEWAY-DESIGN §20; DEPLOY.md section 28). It is built on D6c (`992ff92`), which must be live first. **Nothing a Claude
+client sees changes**: tools, results, errors, ids, cursors and log lines are as in D6c. It ships two things: schema v6 with ten Durable Object methods that
+have no caller yet, and the owner panel as four pages built only from methods that already existed.
+
+### C§28.1 Schema v6 (`MIGRATIONS[5]`, `min_reader` stays 3)
+
+```sql
+CREATE TABLE IF NOT EXISTS settings_revs (rev INTEGER PRIMARY KEY, at INTEGER NOT NULL, doc TEXT NOT NULL, summary TEXT NOT NULL, undo_of INTEGER);
+CREATE TABLE IF NOT EXISTS sealed_secrets (name TEXT PRIMARY KEY, sealed TEXT NOT NULL, at INTEGER NOT NULL);
+```
+
+The migration is purely additive and re-runnable. `CREATE TABLE IF NOT EXISTS` silently accepts an older table of the same name with another shape, so each
+statement is followed by a new step kind, `{ checkTable: [table, columns] }` (`MigrationStep` gains it; `TableColumn` is `[name, declaredType, notNull, default, pkPosition]`).
+It compares `pragma_table_info` (names, declared types, NOT NULL, defaults and primary-key positions, in order) with the shape the statement creates, and
+throws on any difference. The whole open then rolls back like any failing step: no v6 table, the version row not advanced. The last statement is the
+`min_reader` insert that does nothing on conflict, so a v6 store still records oldest compatible code 3. No existing table or row is touched. D6c opens a v6 store
+(6 > 5, but 3 ≤ 5), writes nothing and never reads the two tables (`test/unit/state/migration-compat.test.ts`, `rollback-d6c.test.ts`).
+
+### C§28.2 The ten methods (permanent from the deploy)
+
+`BridgeStateApi` (`src/core/state.ts`) and `BridgeState` (`src/state/bridge-state.ts`) gain these. **Names, argument lists and the bounds below cannot change once
+deployed.** Every argument violation is an invalid argument (a plain `Error`, `bridge-state: invalid argument`) and nothing is written. The object checks
+shapes and bounds only: it never interprets a settings document and never opens a sealed value.
+
+```ts
+settingsGet(knownRev: number): Promise<SettingsHead | { rev: number; unchanged: true }>;
+settingsApply(expectRev: number, doc: string, summary: string, undoOf: number | null): Promise<{ ok: true; rev: number; at: number } | { ok: false; rev: number }>;
+settingsHistory(limit: number, beforeRev: number | null): Promise<{ rev: number; at: number; summary: string; undoOf: number | null; bytes: number }[]>;
+settingsRevision(rev: number): Promise<{ rev: number; at: number; doc: string; summary: string; undoOf: number | null } | null>;
+secretPut(name: string, sealed: string): Promise<{ name: string; at: number }>;
+secretGet(name: string): Promise<{ sealed: string; at: number } | null>;
+secretDelete(name: string): Promise<boolean>;
+secretList(): Promise<{ name: string; at: number }[]>;
+accountPurge(account: string): Promise<{ links: number; circuits: number; index: number; quotas: number; cache: number; idempotency: number; secrets: number }>;
+linkScopesSet(account: string, linkId: string, scopes: string[]): Promise<boolean>;
+// SettingsHead = { rev: number; at: number; doc: string }
+```
+
+**The settings document** (`settings_revs`):
+
+- The head is the highest `rev`; **rev 0 with `doc` `''` and `at` 0 means nothing was ever written**. Revisions are numbered head + 1, so they are consecutive.
+- `settingsGet(knownRev)`: `knownRev` is an integer ≥ -1. When the head rev equals it, the answer is `{ rev, unchanged: true }` and the document is not read out; otherwise the head. The
+  revision number is the only cache key a caller has.
+- `settingsApply(expectRev, doc, summary, undoOf)`, **one transaction**: `expectRev` is an integer ≥ 0. A head other than `expectRev` returns `{ ok: false, rev: head }` and writes nothing.
+  Otherwise it stores revision head + 1 and returns it with its time. `doc` is well-formed text (no lone surrogate) of **1 to 1,048,576 UTF-8 bytes** that parses as a JSON
+  object (not an array, not `null`); nothing else about it is checked. `summary` is 1 to 1,024 UTF-16 units with none of the Unicode classes Cc, Cf, Cs, Zl, Zp (controls, format
+  characters such as zero-width joiners and bidirectional marks, lone surrogates, line and paragraph separators). `undoOf` is `null` or an integer ≥ 1 naming a revision that is still
+  kept, checked **after** the compare-and-set (a stale caller sees the conflict, not the argument error); a revision that is gone throws and nothing is written. The newest **200**
+  revisions are kept: the same transaction deletes the older ones. An apply whose `undoOf` is the oldest kept revision is accepted and evicts it, so `undoOf` can dangle.
+- `settingsHistory(limit, beforeRev)`: `limit` 1 to 200 (else invalid); `beforeRev` `null` (from the head) or an integer ≥ 0. Newest first, no documents. `bytes` is the document's
+  UTF-8 length, computed in SQL as `length(CAST(doc AS BLOB))`, which reads each stored document: a page of 200 rows of 1 MiB reads up to about 200 MiB, so callers ask for small pages.
+- `settingsRevision(rev)`: `rev` an integer ≥ 0; the kept revision in full, or `null` (rev 0 never exists).
+
+**Sealed secrets** (`sealed_secrets`):
+
+- `name` matches `/^(app|tool|acct):[a-z0-9][a-z0-9:_.-]{0,94}$/`. `sealed` matches `/^s1\.[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/` and is at most 16,384 characters. The grammar
+  is deliberately wider than the token seal's (`SEALED_RE`): it accepts today's `s1.<iv>.<ciphertext>` form, a one-segment form and a later key-id-carrying form. It is permanent; only a
+  Durable Object change can widen the prefix or the three namespaces, one deploy before its first caller.
+- `secretPut` stores or replaces (`at` is the time of the last put). **At most 256 rows**: a NEW name once 256 exist throws (`bridge-state: secret store full`); replacing an existing
+  name always fits. It has no compare-and-set and is not atomic with `settingsApply`.
+- `secretGet` returns the row or `null`. `secretDelete` returns `false` when there was nothing to delete. `secretList` returns names and times ordered by name, **never a value**.
+
+**`linkScopesSet(account, linkId, scopes)`** replaces a link's granted scopes only while `linkId` is still the account's current link, and returns `false` otherwise (and for an account with
+no link). `account` is a config account id other than `icloud` (invalid argument). `scopes` is as for `linkPut` (1 to 32, each 1 to 256 printable ASCII characters without a space, stored
+sorted and de-duplicated), and stricter: it must be a plain array (`Array.prototype`) whose every index is its own entry, so a hole or an inherited entry is an invalid argument.
+
+### C§28.3 What `accountPurge` deletes, and what it leaves
+
+`accountPurge(account)` refuses `icloud` (its rows are the live legacy ones; invalid argument) and any id outside the account grammar. In **one transaction** it deletes, for that account only:
+
+| Rows | Match | Count key |
+|---|---|---|
+| `links` | the account | `links` |
+| `circuits` | the account | `circuits` |
+| `card_index2` | the account | `index` |
+| `quotas` | the keys `<action>@a:<account>` for each of the seven daily actions, and `imap-logins@a:<account>` (`accountQuotaKeys`, `src/state/state-keys.ts`) | `quotas` |
+| `cache` | keys starting `c:<account>:` (`accountCachePrefix`) | `cache` |
+| `idem` | keys of the form `<tool>:<account>:<key>`, compared exactly against the row's own `tool` column | `idempotency` |
+| `sealed_secrets` | the name `acct:<account>` or a name starting `acct:<account>:` | `secrets` |
+
+Every match is an exact compare (`substr` or equality), never `LIKE`, which folds ASCII case and treats `_` as a wildcard; the `:` after the id keeps `work` from matching `work2` or
+`my-work`. The idempotency rows go so that an id removed and created again never replays the old account's stored result (an `icloud` key is `<tool>:<key>` and cannot match). The result counts the rows deleted per kind.
+
+**Left in place:** audit rows and backup rows (history), leases, paging cursors (one hour), grant views, and `caps:` cache keys (nothing writes a per-account `caps:` key today). Settings
+documents are not touched: the object does not interpret them.
+
+### C§28.4 The no-caller rule
+
+Nothing in `src/` may name any of the ten methods except the two files that define or declare them. `test/security/source-scan.test.ts` (`S1A_STATE_METHODS`,
+`S1A_STATE_METHOD_ALLOWED_FILES`, `scanS1aStateMethods`) fails on any reference in any spelling (property, optional call, quoted, `stateCall(stub, '…')`, destructured, bound, an indexed type, hex or
+line-continuation escapes inside a quoted name), pins each name to **exactly one** occurrence in each of the two definition files (so a forwarding helper or alias there breaks the pin), and
+holds the allow-list **empty**. S1b's callers go in by adding files to that list, one deploy after the methods are live (§13.4). The scan cannot see a name assembled at run time; none exists in `src/`.
+
+### C§28.5 The owner panel: four pages
+
+The panel is four pages, each built by one module under `src/auth/pages/` (`layout`, `overview`, `accounts`, `activity`, `security`, view models in `types`), re-exported by `src/auth/pages.ts`; the
+router is `src/auth/owner.ts`. The live bundle has 165 modules (was 160).
+
+| Route | Page |
+|---|---|
+| `GET /owner` | Overview: kill switch, iCloud circuit breaker, Connect Claude, accounts summary, health, the ten newest audit rows, schema line |
+| `GET /owner/accounts` | Accounts: one card per account, work sign-ins, removed mail, the read-only rules for every account |
+| `GET /owner/activity` | Activity: the audit trail with a filter and paging, and the backups |
+| `GET /owner/security` | Security: passkeys, OAuth client, grants, IP allowlist |
+
+**Protections.** All four go through one function (`ownerPageResponse`). No valid session is a 303 to `/owner/login`; any method other than GET is a 405. The frame every page carries is the CSRF token, the page's
+single-use action token and one fixed notice: a `?notice=` code that is a key of `NOTICES` selects a fixed text, anything else is ignored, and nothing from the query string is ever reflected. The response is
+`htmlResponse`: a per-response CSP nonce, no inline handlers, `no-store`, framing denied. The edge guard in front is unchanged (Host pin, `/owner` outside the IP allowlist, the shared rate limit). The pages **only read**: `/owner/action` stays
+the one state-changing owner route, with the same checks (session, `Origin`, CSRF, content type, single-use action token) and the same thirteen actions (sign-out included); each action now redirects (303) to the page its form lives on with its
+notice (`ACTION_HOME`: Overview for the kill switch, breaker reset and arming; Accounts for unlink and the removed-mail switch; Security for passkeys, grants and the OAuth client; sign-out to the sign-in page). Enrolling a
+first passkey now redirects to `/owner/security?notice=enrolled` (or `revoke-failed`, which lands on a Security page that has the "Revoke all grants" button). The only writes a page GET can cause are the
+retention deletes that `listAudit` and `listBackups` already did on every call (housekeeping, as before).
+
+**Reads, per page** (Durable Object calls, worst case; the session lookup and the edge's control read come before; `getControl` is taken from the request scope, which the edge fills for every `/owner` page, and is called only if it is not):
+
+| Page | Reads |
+|---|---|
+| Overview | `listCredentials` 1, `storageStats` 1, `listAudit(10)` 1, `healthFor` 1 (≤ 32 accounts) = 4; plus `linkList` 1 only when a linked-mail account's status needs it |
+| Accounts | `linkList` 1, `healthFor` 1, `consumeQuotas` ≤ 7, `getMailRemoveDefault` 1 = 10 |
+| Activity | `listAudit(500)` 1, `listBackups(100)` 1, `storageStats` 1 = 3, whatever the filter |
+| Security | `listCredentials` 1, plus two reads of the OAuth provider's KV store (the grant listing, limit 100; the active client's registered redirect URIs, in `own` mode) |
+
+Usage is read through `consumeQuotas` with **amount 0 and no limit**, 32 counters per call, which writes nothing and can refuse nothing (a real-object test shows it writes no row, also across a UTC day rollover),
+never one call per counter. Per account and action the card shows the **tightest** cap over every scope its bindings fall under, with that scope's counter, so "used of limit" is one coherent pair; an action with no cap is not listed
+("nothing is counted"). The status of each binding comes from `bindingStatusesWith(deps, vbs, reads)` (`src/gateway/accounts.ts`; `StatusReads` is exported and `bindingStatuses` is a thin wrapper with unchanged behaviour): the
+panel passes its own one-shot copies of `getControl` and `linkList`, so a status that later needs another read fails to compile instead of reading quietly as "unavailable".
+
+**When a read fails.** Each independent read is separate, and a failure only marks its own part "unavailable" (`null` in the view model, one `owner_action` warn line with a fixed `reason`: `health_failed`, `usage_failed`,
+`audit_failed`, `backups_failed`, `storage_stats_failed`, `linked_list_failed`, `recent_audit_failed`, `accounts_config_unavailable`, `mail_remove_read_failed`, `state_method_missing`); the page still renders. An account whose
+status cannot be worked out shows "unavailable". **Not guarded:** the Security page's KV reads (the grant listing and `listCredentials`): the view has no "unavailable" for them (an empty list would lie), so a failure is an error response.
+
+**The Activity filter** (`GET /owner/activity?tool=&account=&outcome=&offset=`; it changes no state). The query string is at most 512 characters; each known field at most once; a field that is empty means no filter. Grammar:
+`tool` `/^[a-z][a-z0-9_]{0,40}$/`; `account` the config account id grammar; `outcome` `ok`, `failed` (any outcome other than `ok`) or one of the closed error codes; `offset` `/^(0|[1-9][0-9]{0,3})$/`, at most 500 and a multiple of 25. Anything else about a known
+field answers **400** ("That filter is not valid.", a link back) and nothing is read; unknown parameter names are ignored, as on every owner page. The page reads the newest 500 audit rows once, filters them **in memory**, and shows 25 per page with
+"Newer" and "Older" links built from encoded parameters; the choices in the drop-downs are the values those 500 rows hold (a selection no longer present is kept). A row with no account reads as `icloud`. The page says what it searched: "Showing [matches among]
+the newest N of M stored calls. Older stored calls are not searched." (M from `storageStats().auditRows`), or "the newest N recorded calls" when M is unreadable or no larger than N. Audit rows record only calls that change something (SEC-48).
+
+### C§28.6 Proof, and its limits
+
+Recorded at the fix pass (the final gate repeats the full runs): `tsc --noEmit` clean; `test/unit/state` and `test/unit/fakes` (34 files, 668 tests), `test/unit/auth` and `test/unit/gateway/accounts.test.ts` (14 files, 500 tests) and the
+two oracle head pins pass; `test/security` passes except the two `config.test.ts` placeholder tests, which fail by design in a checkout whose `wrangler.jsonc` holds real values. The state tests are `settings.test.ts` (bounds, compare-and-set,
+eviction at 200, the argument grammar, the document bound at 1,048,576 on the real object and the fake), `secrets-store.test.ts` (grammar, 256-row bound, no value listed), `purge.test.ts` (the match rules above with ids `work2`, `work-2`, `my-work`, `wor`, `app:work`,
+`tool:work`; counts, survivors and per-table row deltas, on the real object and the fake), `link-scopes.test.ts`, `rollback-d6c.test.ts` and `migration-compat.test.ts` (the shape check, forward, back and forward again against a frozen copy of the D6c object). The
+page tests render every page with data and with each failed read; the owner tests cover routing, the filter grammar (505 seeded rows, `storageStats` failing) and that the page builder no longer uses a stand-in state object. The rollback rehearsal
+(`test/e2e/rollback-rehearsal.sh`, previous ref `992ff92`, D6c to S1a to D6c to S1a) also writes one settings revision and one sealed-secret row through the new methods during step 2 and checks that the D6c object leaves them untouched and S1a reads them back. The equivalence golden
+(`test/fixtures/equivalence/d3-golden.json`), the tool contracts and the end-to-end suite are not touched. The two checksum pins of `src/core/state.ts` (`calendar-heads.test.ts`, `contacts-heads.test.ts`) were moved; the change to that file and to `src/state/state-keys.ts` removes no line.
+
+### C§28.7 Limits, decisions, what exists after
+
+**Limits, for S2 to respect:**
+
+- **Worst-case storage.** `settings_revs` is bounded by 200 revisions of up to 1 MiB (about 200 MiB; a row stays under SQLite's row limit); `sealed_secrets` by 256 rows of up to 16 KiB (about 4 MiB).
+- **The revision number is the only cache key of `settingsGet`.** Never delete the head row; a point-in-time restore of the store would reissue revision numbers with different documents, so an isolate cache must also expire by time.
+- **The summary refuses format characters,** including zero-width joiners (family and profession emoji), flag tag sequences and soft hyphens: a caller must strip them from owner text and cut to 1,024 UTF-16 units, or the whole apply throws.
+- **Secret writes** have no compare-and-set and are not atomic with `settingsApply`: store under versioned names referenced by the document and clean orphans through `secretList`. A later purge extension must keep the exact match rule above.
+- **Concurrent sign-ins** for one account can both pass an identity check done with `linkGet` before `linkPut`; only the owner can cause it.
+- **`settingsHistory` cost** (above): callers ask for small pages (25 to 50). The panel must never offer undo of the oldest kept revision.
+- **Panel:** when `healthFor` fails the Overview counts every account whose status is "unavailable" as needing attention; the Activity filter reaches only the newest 500 rows (a paged, server-side filtered read comes with the next step); `?offset=500` is reachable only by hand and shows an
+  empty page with no "Newer" link; `listAudit` and `listBackups` delete expired rows during a page GET.
+- **Purge scope:** it keeps cursors, leases and `caps:` keys (above).
+- **Bash 3.2:** the rehearsal script's added lines contain no bashism by pattern search; they were not run under bash 3.2.
+
+**Decisions.** Appendix A decisions 64 to 79 and the Run 2 section (D§20); the three requirements this step adds are SEC-116 to SEC-118. **Exists after S1a:** the schema, the ten methods and the four pages; nothing reads a settings document, opens a secret or purges an account.
+**Rollback** is one step to D6c: it ignores the two tables and shows the old single page (DEPLOY.md section 28).
+
+### C§28.8 Corrections to the sections above
+
+A dated pointer sits in the C§11 note on the account-purge method (`accountPurge` is built, with nine other methods and no callers). C§18.3 and the earlier method lists describe the methods of their time and are not edited; an earlier mention of the owner panel as one page (C§18 and later) is superseded by C§28.5.
 
 ## Appendix: the paper tests, and what is still open
 

@@ -1,7 +1,8 @@
 // /owner* (DESIGN §3, §2.1, §2.5; SEC-9, SEC-45, SEC-48, SEC-55; P-2).
 import { env as workerEnv } from 'cloudflare:workers';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { OWNER_ACTIONS } from '../../../src/auth/owner';
+import { __setGatewayConfigForTest, getGatewayConfigFor } from '../../../src/config/load';
 import { NOTICES, REMOVED_MAIL_NOTE, REMOVED_MAIL_TRASH_CONFIRM, REMOVED_MAIL_UNAVAILABLE_TEXT } from '../../../src/auth/pages';
 import { oauthHelpers } from '../../../src/auth/provider';
 import { htmlEscape } from '../../../src/core/http';
@@ -12,6 +13,14 @@ import {
   csrfFrom, enrollOwner, exchangeCode, grantIdOf, harness, issueTokens, login, loginOptions, newAuthenticator, ownerAction, ownerHtml,
   refreshTokens, unescapeHtml, type Harness, type Tokens,
 } from './helpers';
+
+afterEach(() => __setGatewayConfigForTest(null));
+
+const OWNER_SOURCE: string = (import.meta.glob('/src/auth/owner.ts', { query: '?raw', import: 'default', eager: true }) as Record<string, string>)['/src/auth/owner.ts'] ?? '';
+
+/** The four owner pages (src/auth/pages/layout.ts OWNER_SECTIONS), by section. */
+const PAGES = { overview: '/owner', accounts: '/owner/accounts', activity: '/owner/activity', security: '/owner/security' } as const;
+const NEW_PAGES = [PAGES.accounts, PAGES.activity, PAGES.security] as const;
 
 async function enrolled(h: Harness = harness()): Promise<{ h: Harness; b: Browser; auth: ReturnType<typeof newAuthenticator> }> {
   const b = new Browser(h);
@@ -29,6 +38,27 @@ describe('sign-in', () => {
     const page = await new Browser(h).get('/owner/login');
     expect(page.status).toBe(200);
     expect(await page.text()).toContain('data-page="login"');
+  });
+  it('every page of the panel, without a session, redirects to the login page exactly as /owner does, reading nothing', async () => {
+    const h = harness();
+    const reference = await new Browser(h).get('/owner');
+    for (const path of NEW_PAGES) {
+      for (const query of ['', '?notice=kill-on', '?tool=mail_send&offset=25']) {
+        const res = await new Browser(h).get(path + query);
+        expect(res.status, path + query).toBe(303);
+        expect(res.headers.get('Location'), path + query).toBe(`${ORIGIN}/owner/login`);
+        expect(await res.text()).toBe('');
+        // The same response headers as /owner's redirect.
+        const keep = (r: Response): [string, string][] => [...r.headers].filter(([k]) => k !== 'location' && k !== 'set-cookie').sort();
+        expect(keep(res), path + query).toEqual(keep(reference));
+      }
+    }
+    // A forged or expired cookie is no session either.
+    const forged = new Browser(h);
+    forged.cookies.set('__Host-owner', 'x'.repeat(43));
+    for (const path of Object.values(PAGES)) expect((await forged.get(path)).status, path).toBe(303);
+    // No page asked the state object for anything but the edge's control read and the session lookup.
+    expect(h.state.calls.filter((c) => !['getSession', 'getControl'].includes(c.method as string))).toEqual([]);
   });
   it('a passkey login mints a session; its stateless challenge is claimed once used', async () => {
     const h = harness();
@@ -102,38 +132,70 @@ describe('the dashboard', () => {
     const { owner, tokens } = await issueTokens(h);
     await h.state.recordAudit({ cid: 'cid-audit-1', tool: 'mail_send', outcome: 'ok', targets: ['m1.abc.1.2'], decision: 'send' });
     await h.state.putBackup({ cid: 'cid-b', kind: 'event', target: 'e1.ZXZ0', op: 'update', body: 'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n' });
-    const html = await ownerHtml(owner.browser);
-    expect(html).toContain(owner.client.clientId);
-    expect(html).toContain(tokens.access_token.split(':')[1]);
-    expect(html).toContain('<code>mail.read</code>');
-    expect(html).toContain('<code>owner@icloud.com</code>');
-    expect(html).toContain('<code>friend@example.org</code>');
-    expect(html).toContain('<code>160.79.104.0&#x2F;21</code>');
-    expect(html).toContain('mail_send');
-    expect(html).toContain('cid-audit-1');
-    expect(html).toContain('href="/owner/backup/1"');
-    expect(html).toContain('Only one passkey is enrolled');
-    // No form can change the allowlist, flags or limits.
-    const actions = [...html.matchAll(/name="action" value="([^"]+)"/g)].map((m) => m[1]);
+    const overview = await ownerHtml(owner.browser, PAGES.overview);
+    const accounts = await ownerHtml(owner.browser, PAGES.accounts);
+    const activity = await ownerHtml(owner.browser, PAGES.activity);
+    const security = await ownerHtml(owner.browser, PAGES.security);
+    // Security: the client, the grants, the passkeys, the IP allowlist.
+    expect(security).toContain(owner.client.clientId);
+    expect(security).toContain(tokens.access_token.split(':')[1]);
+    expect(security).toContain('<code>160.79.104.0&#x2F;21</code>');
+    expect(security).toContain('Only one passkey is enrolled');
+    // Accounts: the capability families and the outbound allowlist.
+    expect(accounts).toContain('iCloud mail: read <span class="muted mono">mail.read</span>');
+    expect(accounts).toContain('<code>owner@icloud.com</code>');
+    expect(accounts).toContain('<code>friend@example.org</code>');
+    // Activity: the audit trail and the backups.
+    expect(activity).toContain('mail_send');
+    expect(activity).toContain('cid-audit-1');
+    expect(activity).toContain('href="/owner/backup/1"');
+    // Overview: the switches, the newest audit rows, and the one-passkey warning.
+    expect(overview).toContain('mail_send');
+    expect(overview).toContain('Only one passkey is enrolled');
+    // Each page marks itself in the navigation and carries all four links.
+    for (const [section, path] of Object.entries(PAGES)) {
+      const html = await ownerHtml(owner.browser, path);
+      expect(html, path).toContain(`data-section="${section}"`);
+      for (const p of Object.values(PAGES)) expect(html, `${path} → ${p}`).toContain(`<a href="${p}"`);   // fixed paths, written literally
+      expect(/<nav\b[^>]*>([\s\S]*?)<\/nav>/.exec(html)?.[1]?.match(/aria-current="page"/g), path).toHaveLength(1);   // (the style block names the attribute too)
+    }
+    // No form can change the allowlist, flags or limits, and every form posts to the one action endpoint with a known action.
+    const all = [overview, accounts, activity, security].join('\n');
+    const actions = [...all.matchAll(/name="action" value="([^"]+)"/g)].map((m) => m[1]);
     expect(new Set(actions).size).toBeGreaterThan(5);
     for (const a of actions) expect((OWNER_ACTIONS as readonly string[]).includes(a ?? '')).toBe(true);
+    for (const f of all.matchAll(/<form [^>]*method="post"[^>]*>/g)) expect(f[0]).toContain('action="/owner/action"');
   });
   it('the read-only limits show every unset daily cap as "no daily cap" and a configured one as its number', async () => {
     const { b } = await enrolled(harness({ env: { LIMIT_SEND_PER_DAY: '25' } }));
-    const html = await ownerHtml(b);
-    expect(html).toContain('<dt>sendPerDay</dt><dd>25</dd>');
-    for (const k of ['draftsPerDay', 'mailUpdatesPerDay', 'mailTrashPerDay', 'calendarWritesPerDay', 'contactWritesPerDay', 'deletesPerDay']) {
-      expect(html, k).toContain(`<dt>${k}</dt><dd>no daily cap</dd>`);
+    const html = await ownerHtml(b, PAGES.accounts);
+    expect(html).toContain('<dt>Sends per day <span class="muted mono">sendPerDay</span></dt><dd>25</dd>');
+    const capLabels: Record<string, string> = {
+      draftsPerDay: 'Drafts per day', mailUpdatesPerDay: 'Mail changes per day', mailTrashPerDay: 'Messages moved to Trash per day',
+      calendarWritesPerDay: 'Calendar changes per day', contactWritesPerDay: 'Contact changes per day', deletesPerDay: 'Deletes per day',
+    };
+    for (const [k, label] of Object.entries(capLabels)) {
+      expect(html, k).toContain(`<dt>${label} <span class="muted mono">${k}</span></dt><dd>no daily cap</dd>`);
     }
-    expect(html).toContain('<dt>imapMaxConnections</dt><dd>2</dd>');
+    expect(html).toContain('<dt>Mail connections at once <span class="muted mono">imapMaxConnections</span></dt><dd>2</dd>');
+    // The capabilities table: a plain label first, the raw family code as secondary text.
+    expect(html).toContain('<td>iCloud mail: read <span class="muted mono">mail.read</span></td>');
+    expect(html).toContain('<td>Microsoft 365 mail: read <span class="muted mono">m365.mail.read</span></td>');
+    expect(html).toContain('<td>Gmail mail: read <span class="muted mono">gmail.mail.read</span></td>');
+    // The account card shows today's use against that limit.
+    expect(html).toMatch(/data-usage="send">0 of 25 sends</);
   });
-  it('renders only fixed notice texts', async () => {
+  it('renders only fixed notice texts, on every page', async () => {
     const { b } = await enrolled();
-    const known = await (await b.get('/owner?notice=kill-on')).text();
-    expect(known).toContain('Kill switch is ON');
-    const unknown = await (await b.get('/owner?notice=%3Cscript%3Ealert(1)%3C%2Fscript%3E')).text();
-    expect(unknown).not.toContain('alert(1)');
-    expect(unknown).not.toContain('id="notice"');
+    for (const path of Object.values(PAGES)) {
+      const known = await (await b.get(`${path}?notice=kill-on`)).text();
+      expect(known, path).toContain('Kill switch is ON');
+      const unknown = await (await b.get(`${path}?notice=%3Cscript%3Ealert(1)%3C%2Fscript%3E`)).text();
+      expect(unknown, path).not.toContain('alert(1)');
+      expect(unknown, path).not.toContain('id="notice"');
+      // A prototype key is no notice either.
+      expect(await (await b.get(`${path}?notice=toString`)).text(), path).not.toContain('id="notice"');
+    }
   });
   it('escapes every stored string (audit rows, backup targets, passkey names, grant data)', async () => {
     const { h, b } = await enrolled();
@@ -143,33 +205,39 @@ describe('the dashboard', () => {
     h.state.credentials.push({ ...h.state.credentials[0]!, id: 'second-cred', name: evil.slice(0, 60) });
     const client = await oauthHelpers(h.deps).createClient({ redirectUris: [CLAUDE_CALLBACK], clientName: evil });
     await h.state.setOAuthClientId(client.clientId);
-    const html = await ownerHtml(b);
-    expect(html).not.toContain('<img src=x');
-    expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;&quot;&#39;&#96;');
+    const escaped = '&lt;img src=x onerror=alert(1)&gt;&quot;&#39;&#96;';
+    const pages: Record<string, string> = {};
+    for (const [section, path] of Object.entries(PAGES)) {
+      pages[section] = await ownerHtml(b, path);
+      expect(pages[section], section).not.toContain('<img src=x');
+    }
+    expect(pages.overview).toContain(escaped);   // the newest audit row
+    expect(pages.activity).toContain(escaped);   // the audit table, the filter choices and the backup target
+    expect(pages.security).toContain(escaped);   // the second passkey's name
   });
 
   it('shows the redirect URIs REGISTERED on the active client, and warns when the configuration differs from them', async () => {
     const { h, b } = await enrolled();
     const dd = (html: string, label: string): string | undefined => new RegExp(`<dt>${label}</dt><dd>([\\s\\S]*?)</dd>`).exec(html)?.[1];
     // No client yet: the configured list, as what the new client will register.
-    let html = await ownerHtml(b);
+    let html = await ownerHtml(b, PAGES.security);
     expect(dd(html, 'Redirect URIs')).toContain('(registered when the client is created)');
     // A client created through the owner page registers the configured list: no warning.
     await createOAuthClient(b);
-    html = await ownerHtml(b);
+    html = await ownerHtml(b, PAGES.security);
     expect(unescapeHtml(dd(html, 'Redirect URIs') ?? '')).toContain(CLAUDE_CALLBACK);
     expect(html).not.toContain('id="redirect-mismatch"');
     // A client registered with another list (e.g. before OAUTH_EXTRA_REDIRECT_URI changed): the page shows what the
     // client really has and asks for a rotation.
     const older = await oauthHelpers(h.deps).createClient({ redirectUris: [CLAUDE_CALLBACK], clientName: 'Claude' });
     await h.state.setOAuthClientId(older.clientId);
-    html = await ownerHtml(b);
+    html = await ownerHtml(b, PAGES.security);
     expect(unescapeHtml(dd(html, 'Redirect URIs') ?? '')).toBe(`<code>${CLAUDE_CALLBACK}</code>`);
     expect(unescapeHtml(dd(html, 'Configured redirect URIs') ?? '')).toContain('https://claude.com/api/mcp/auth_callback');
     expect(html).toContain('id="redirect-mismatch"');
     // A pinned client that no longer exists.
     await oauthHelpers(h.deps).deleteClient(older.clientId);
-    html = await ownerHtml(b);
+    html = await ownerHtml(b, PAGES.security);
     expect(html).toContain('id="client-missing"');
     expect(html).not.toContain('id="redirect-mismatch"');
   });
@@ -184,7 +252,7 @@ describe('the dashboard', () => {
     const after = harness({ kv, state: before.state, clock: before.clock, env: { OAUTH_EXTRA_REDIRECT_URI: extra } });
     const same = new Browser(after);
     for (const [k, v] of b.cookies) same.cookies.set(k, v);
-    const html = await ownerHtml(same);
+    const html = await ownerHtml(same, PAGES.security);
     expect(html).toContain('id="redirect-mismatch"');
     expect(unescapeHtml(html)).toContain(`<dt>Configured redirect URIs</dt><dd><code>https://claude.ai/api/mcp/auth_callback</code><br><code>https://claude.com/api/mcp/auth_callback</code><br><code>${extra}</code></dd>`);
   });
@@ -193,13 +261,439 @@ describe('the dashboard', () => {
     const { h, b } = await enrolled();
     await h.state.recordAudit({ cid: 'c1', tool: 'mail_update', outcome: 'ok', targets: [], decision: null });
     await h.state.putBackup({ cid: 'c2', kind: 'contact', target: 'c1.abcd', op: 'delete', body: 'abcd' });
-    let html = await ownerHtml(b);
+    let html = await ownerHtml(b, PAGES.activity);
     expect(html).toContain('Stored: 1 audit row.');
     expect(html).toContain('Stored: 1 backup, 4 bytes of at most 1,000,000,000.');
-    expect(html).toContain('id="grants-lag"');
+    expect(await ownerHtml(b, PAGES.security)).toContain('id="grants-lag"');
     h.state.failNext('storageStats');
-    html = await ownerHtml(b);
+    html = await ownerHtml(b, PAGES.activity);
     expect(html).toContain('Storage figures are unavailable right now.');
+    // The rest of the Activity page is still there.
+    expect(html).toContain('mail_update');
+    expect(html).toContain('href="/owner/backup/1"');
+  });
+});
+
+/** Every page of the panel renders (200) with the same response headers as /owner, and carries the page's own action token. */
+describe('the panel pages (GET /owner, /owner/accounts, /owner/activity, /owner/security)', () => {
+  it('each page needs a session, and with one answers 200 with the very headers /owner answers with', async () => {
+    const { h, b } = await enrolled();
+    const overview = await b.get('/owner');
+    expect(overview.status).toBe(200);
+    const header = (r: Response, name: string): string | null => r.headers.get(name);
+    for (const name of ['Content-Type', 'Cache-Control', 'X-Frame-Options', 'X-Content-Type-Options', 'Referrer-Policy']) {
+      expect(header(overview, name), name).not.toBeNull();
+    }
+    expect(overview.headers.get('Cache-Control')).toBe('no-store');
+    expect(overview.headers.get('X-Frame-Options')).toBe('DENY');
+    const csp = (r: Response): string => (r.headers.get('Content-Security-Policy') ?? '').replace(/'nonce-[^']+'/g, "'nonce-N'");
+    expect(csp(overview)).toContain("'nonce-N'");
+    const shape = (r: Response): string[] => [...r.headers].map(([k]) => k).sort();
+    for (const path of NEW_PAGES) {
+      const res = await b.get(path);
+      expect(res.status, path).toBe(200);
+      expect(shape(res), path).toEqual(shape(overview));
+      for (const name of ['Content-Type', 'Cache-Control', 'X-Frame-Options', 'X-Content-Type-Options', 'Referrer-Policy']) {
+        expect(res.headers.get(name), `${path} ${name}`).toBe(overview.headers.get(name));
+      }
+      expect(csp(res), path).toBe(csp(overview));
+      // The CSP nonce is fresh per response and matches the one on the page's script and style blocks.
+      const nonce = /'nonce-([A-Za-z0-9_-]+)'/.exec(res.headers.get('Content-Security-Policy') ?? '')?.[1] ?? '';
+      expect(nonce, path).not.toBe('');
+      const html = await res.text();
+      expect(html, path).toContain(`nonce="${nonce}"`);
+      expect(html, path).toContain('data-page="owner"');
+      // Each rendered page carries its own CSRF token and a fresh single-use action token.
+      expect(csrfFrom(html), path).toBe(csrfFrom(await ownerHtml(b)));
+      expect(actionTokenFrom(html), path).not.toBe(actionTokenFrom(await ownerHtml(b, path)));
+    }
+    // Only GET (and nothing else) is routed.
+    for (const path of NEW_PAGES) {
+      for (const m of ['POST', 'PUT', 'DELETE', 'PATCH']) {
+        const res = await h.send(new Request(ORIGIN + path, { method: m, headers: { Cookie: b.cookieHeader(), Origin: ORIGIN } }), { ip: OWNER_IP });
+        expect(res.status, `${m} ${path}`).toBe(405);
+        expect(res.headers.get('Allow'), `${m} ${path}`).toBe('GET');
+      }
+    }
+  });
+
+  it('with the kill switch on, the owner can still reach every page (as /owner today)', async () => {
+    const { b } = await enrolled();
+    await ownerAction(b, 'kill-on');
+    for (const path of Object.values(PAGES)) expect((await b.get(path)).status, path).toBe(200);
+  });
+
+  it('pages only read: no state-changing method is called by any GET (the action token is a pure HMAC)', async () => {
+    const { h, b } = await enrolled();
+    h.state.calls.length = 0;
+    for (const path of Object.values(PAGES)) expect((await b.get(path)).status).toBe(200);
+    const allowed = new Set(['getSession', 'getControl', 'listCredentials', 'storageStats', 'listAudit', 'listBackups', 'healthFor', 'linkList',
+      'consumeQuotas', 'getMailRemoveDefault']);
+    expect([...new Set(h.state.calls.map((c) => c.method as string))].filter((m) => !allowed.has(m))).toEqual([]);
+    // consumeQuotas is only ever asked to READ: amount 0, no limit.
+    for (const c of h.state.calls.filter((x) => x.method === 'consumeQuotas')) {
+      for (const it of c.args[0] as { amount: number; limit: number | null }[]) expect(it).toMatchObject({ amount: 0, limit: null });
+    }
+    expect(h.state.callCount('countQuota')).toBe(0);
+    expect(h.state.callCount('consumeQuota')).toBe(0);
+    expect([...h.state.quotas.keys()]).toEqual([]);
+  });
+
+  it('Durable Object calls per page stay within the documented bound', async () => {
+    const { h, b } = await enrolled();
+    const per = async (path: string): Promise<number> => {
+      const before = h.state.calls.length;
+      expect((await b.get(path)).status).toBe(200);
+      return h.state.calls.length - before;
+    };
+    // Counted with the edge's control read and the session lookup (2): Overview 2 + 4 reads, Accounts 2 + 10, Activity 2 + 3, Security 2 + 1.
+    expect(await per(PAGES.overview)).toBeLessThanOrEqual(6);
+    expect(await per(PAGES.accounts)).toBeLessThanOrEqual(12);
+    expect(await per(PAGES.activity)).toBeLessThanOrEqual(5);
+    expect(await per(PAGES.security)).toBeLessThanOrEqual(3);
+  });
+
+  describe('Overview', () => {
+    it('shows the switches, the sign-in health, the accounts at a glance and the newest audit rows', async () => {
+      const { h, b } = await enrolled();
+      for (let i = 0; i < 12; i++) await h.state.recordAudit({ cid: `cid-${String(i).padStart(2, '0')}`, tool: 'mail_update', outcome: 'ok', targets: [], decision: null });
+      const html = await ownerHtml(b, PAGES.overview);
+      expect(html).toContain('id="tile-kill"');
+      expect(html).toContain('id="tile-accounts"');
+      expect(html).toContain('1 account');
+      expect(html).toContain('1 account:</div>');
+      expect(html).toContain('1 working');
+      expect(html).toContain('data-health="icloud"');
+      // The newest ten rows only (the Activity page has the rest).
+      expect(html.match(/<code>mail_update<\/code>/g)).toHaveLength(10);
+      expect(h.state.calls.filter((c) => c.method === 'listAudit').map((c) => c.args)).toEqual([[10]]);
+    });
+    it('a failed read marks only its own part unavailable; the page is still 200', async () => {
+      const { h, b } = await enrolled();
+      h.state.failNext('listAudit');
+      h.state.failNext('storageStats');
+      h.state.failNext('healthFor');
+      const res = await b.get('/owner');
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).toContain('Recent activity is unavailable right now.');
+      expect(html).toContain('Storage schema: unavailable');
+      expect(html).toContain('Health is unavailable right now.');
+      expect(html).toContain('id="tile-kill"');
+      // The Overview does not read the link rows (only the Accounts page shows them), so linkList is not asked and stays armed.
+      expect(html).toContain('1 account');
+      expect(h.records().filter((r) => r.event === 'owner_action' && ['recent_audit_failed', 'storage_stats_failed', 'health_failed', 'linked_list_failed'].includes(String(r.reason))).length).toBeGreaterThanOrEqual(3);
+    });
+  });
+
+  describe('Accounts', () => {
+    it('one card per account: status, what Claude may do, rules, usage against the limit, health', async () => {
+      const h = harness({ env: { LIMIT_SEND_PER_DAY: '25', CAP_MAIL_SEND: 'false' } });
+      const { b } = await enrolled(h);
+      await h.state.consumeQuota('send', 3, 100, 'utc-day');
+      const html = await ownerHtml(b, PAGES.accounts);
+      expect(html).toContain('data-account="icloud"');
+      expect(html).toContain('data-category="mail"');
+      expect(html).toContain('iCloud Mail');
+      expect(html).toMatch(/data-usage="send">3 of 25 sends</);
+      expect(html).toContain(`Usage counts the UTC day <code>${new Date(h.clock.now()).toISOString().slice(0, 10)}</code>`);
+      expect(html).toContain('data-health="icloud"');
+    });
+    it('a usage count is read for the account (never consumed): reading the page twice shows the same number', async () => {
+      const h = harness({ env: { LIMIT_SEND_PER_DAY: '25' } });
+      const { b } = await enrolled(h);
+      await h.state.consumeQuota('send', 2, 100, 'utc-day');
+      const first = await ownerHtml(b, PAGES.accounts);
+      const second = await ownerHtml(b, PAGES.accounts);
+      expect(first).toMatch(/data-usage="send">2 of 25 sends</);
+      expect(second).toMatch(/data-usage="send">2 of 25 sends</);
+      expect(h.state.quotaUsed('send', 'utc-day')).toBe(2);
+    });
+    it('a failed read marks only its own part unavailable: usage, health, links and the removed-mail setting', async () => {
+      const h = harness({ env: { LIMIT_SEND_PER_DAY: '25' } });
+      const { b } = await enrolled(h);
+      h.state.failNext('consumeQuotas');
+      h.state.failNext('healthFor');
+      h.state.failNext('linkList');
+      h.state.failNext('getMailRemoveDefault');
+      const res = await b.get(PAGES.accounts);
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).toMatch(/data-usage="send">sends: unavailable \(limit 25\)</);
+      expect(html).toContain('data-health="icloud"');
+      expect(html).toContain('unavailable');
+      expect(h.records().filter((r) => r.event === 'owner_action' && r.reason === 'linked_list_failed')).toHaveLength(1);
+      expect(html).toContain('data-account="icloud"');
+      expect(html).toContain(htmlEscape(REMOVED_MAIL_UNAVAILABLE_TEXT));
+      expect(html).toContain('Rules for every account');
+    }, 20_000);
+    it('a model that cannot be built answers 200 with the account list unavailable, and the rest of the page', async () => {
+      const { b } = await enrolled();
+      __setGatewayConfigForTest(null, new TypeError('forced'));
+      const res = await b.get(PAGES.accounts);
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).toContain('id="accounts-unavailable"');
+      expect(html).toContain('Rules for every account');
+      const overview = await (await b.get('/owner')).text();
+      expect(overview).toContain('Accounts are unavailable right now.');
+    });
+    it('with up to 32 accounts the Durable Object is asked a bounded number of times, never once per counter', async () => {
+      const accounts = Array.from({ length: 32 }, (_, i) => ({
+        id: `acct-${String(i).padStart(2, '0')}`, label: `Account ${i}`, tags: ['personal'], address: `a${i}@example.org`,
+        policy: { dailyCaps: { 'contact-writes': 10, deletes: 5 } },
+        auth: { kind: 'password', username: `u${i}@example.org`, secret: 'APPLE_APP_PASSWORD' },
+        services: { contacts: { connector: 'icloud-contacts', ops: { read: true, write: true } } },
+      }));
+      const h = harness();
+      const { b } = await enrolled(h);
+      __setGatewayConfigForTest({ version: 1, tags: { personal: {} }, accounts });
+      const model = getGatewayConfigFor(h.deps.env, h.deps.cfg);
+      expect(model.accounts).toHaveLength(32);
+      await h.state.consumeQuota('contact-writes@a:acct-03', 4, 10, 'utc-day');
+      h.state.calls.length = 0;
+      const res = await b.get(PAGES.accounts);
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      for (const a of accounts) expect(html, a.id).toContain(`data-account="${a.id}"`);
+      expect(html).toMatch(/data-account="acct-03"[\s\S]*?data-usage="contact-writes">4 of 10 contact changes</);
+      const count = (m: string): number => h.state.callCount(m as Parameters<typeof h.state.callCount>[0]);
+      expect(count('healthFor')).toBe(1);
+      expect(count('linkList')).toBe(1);
+      expect(count('getControl')).toBeLessThanOrEqual(2);   // the edge's read, and at most one for the statuses
+      expect(count('consumeQuotas')).toBeLessThanOrEqual(2);   // 64 counters, 32 per call
+      expect(count('countQuota')).toBe(0);
+      expect(count('consumeQuota')).toBe(0);
+      expect(h.state.calls.length).toBeLessThanOrEqual(12);
+      const keys = h.state.calls.filter((c) => c.method === 'consumeQuotas').flatMap((c) => (c.args[0] as { key: string }[]).map((i) => i.key));
+      expect(new Set(keys).size).toBe(keys.length);
+      expect(keys).toHaveLength(64);
+    }, 30_000);
+  });
+
+  describe('Security', () => {
+    it('lists the passkeys, the client and the grants; a failed redirect lookup is marked, not fatal', async () => {
+      const h = harness();
+      const { owner, tokens } = await issueTokens(h);
+      const html = await ownerHtml(owner.browser, PAGES.security);
+      expect(html).toContain(owner.client.clientId);
+      expect(html).toContain(tokens.access_token.split(':')[1]);
+      expect(html).toContain('id="passkeys"');
+      expect(html).toContain('id="add-passkey"');
+      expect(html).not.toContain(owner.client.clientSecret);
+      expect(h.state.callCount('listCredentials')).toBeGreaterThanOrEqual(1);
+    });
+  });
+});
+
+describe('the activity filter (GET /owner/activity)', () => {
+  async function seeded(): Promise<{ h: Harness; b: Browser }> {
+    const { h, b } = await enrolled();
+    const rows: [string, string, 'ok' | 'daily_cap_reached' | 'gate_refused', string?][] = [
+      ['mail_send', 'icloud', 'ok'], ['mail_send', 'icloud', 'gate_refused'], ['mail_update', 'icloud', 'ok'],
+      ['calendar_update', 'work-cal', 'ok', 'work-cal'], ['calendar_update', 'work-cal', 'daily_cap_reached', 'work-cal'],
+    ];
+    let i = 0;
+    for (const [tool, , outcome, account] of rows) {
+      await h.state.recordAudit({ cid: `cid-row-${i++}`, tool, outcome, targets: [], decision: null, ...(account !== undefined ? { account } : {}) });
+    }
+    return { h, b };
+  }
+  const cids = (html: string): string[] => [...html.matchAll(/cid-row-\d+/g)].map((m) => m[0]);
+  /** The rows of the audit table only (the filter form and the paging links hold no cid). */
+  const rowsOf = (html: string): string[] => [...new Set(cids(html))];
+
+  it('no filter lists every row newest first; each known field narrows it; nothing is written', async () => {
+    const { h, b } = await seeded();
+    const all = await ownerHtml(b, PAGES.activity);
+    expect(rowsOf(all)).toEqual(['cid-row-4', 'cid-row-3', 'cid-row-2', 'cid-row-1', 'cid-row-0']);
+    expect(rowsOf(await ownerHtml(b, '/owner/activity?tool=mail_send'))).toEqual(['cid-row-1', 'cid-row-0']);
+    expect(rowsOf(await ownerHtml(b, '/owner/activity?account=work-cal'))).toEqual(['cid-row-4', 'cid-row-3']);
+    // The legacy alias also matches rows that carry no account.
+    expect(rowsOf(await ownerHtml(b, '/owner/activity?account=icloud'))).toEqual(['cid-row-2', 'cid-row-1', 'cid-row-0']);
+    expect(rowsOf(await ownerHtml(b, '/owner/activity?outcome=ok'))).toEqual(['cid-row-3', 'cid-row-2', 'cid-row-0']);
+    expect(rowsOf(await ownerHtml(b, '/owner/activity?outcome=failed'))).toEqual(['cid-row-4', 'cid-row-1']);
+    expect(rowsOf(await ownerHtml(b, '/owner/activity?outcome=gate_refused'))).toEqual(['cid-row-1']);
+    expect(rowsOf(await ownerHtml(b, '/owner/activity?tool=calendar_update&outcome=daily_cap_reached&account=work-cal'))).toEqual(['cid-row-4']);
+    // Empty values mean "any" (what the filter form sends for its first option).
+    expect(rowsOf(await ownerHtml(b, '/owner/activity?tool=&account=&outcome='))).toHaveLength(5);
+    // No match: the empty state, still 200.
+    expect(await ownerHtml(b, '/owner/activity?tool=mail_send&account=work-cal')).toContain('id="activity-empty"');
+    // Unknown parameters are ignored, as on every owner page.
+    expect(rowsOf(await ownerHtml(b, '/owner/activity?color=blue&tool=mail_update'))).toEqual(['cid-row-2']);
+    // One read of the newest 500 rows per request, whatever the filter.
+    expect(h.state.calls.filter((c) => c.method === 'listAudit').every((c) => c.args[0] === 500)).toBe(true);
+    expect(h.state.callCount('recordAudit')).toBe(5);   // the seeding only
+  });
+
+  it('says how many of the stored calls the page looked at, and that the filter does not search older ones', async () => {
+    const { h, b } = await enrolled();
+    for (let i = 0; i < 505; i++) {
+      await h.state.recordAudit({ cid: `cid-row-${i}`, tool: i === 0 ? 'mail_send' : 'mail_update', outcome: 'ok', targets: [], decision: null });
+    }
+    const scope = (html: string): string => /<p class="muted" id="activity-scope">([^<]*)<\/p>/.exec(html)?.[1] ?? '';
+    expect(scope(await ownerHtml(b, PAGES.activity))).toBe('Showing the newest 500 of 505 stored calls. Older stored calls are not searched.');
+    // The one `mail_send` call is the oldest row, outside the newest 500: the filter finds nothing, and the page says what it searched.
+    const none = await ownerHtml(b, '/owner/activity?tool=mail_send');
+    expect(none).toContain('id="activity-empty"');
+    // The empty state still says what was searched, so "no match" is not mistaken for "never happened".
+    expect(scope(none)).toBe('Showing matches among the newest 500 of 505 stored calls. Older stored calls are not searched.');
+    const some = await ownerHtml(b, '/owner/activity?tool=mail_update');
+    expect(scope(some)).toBe('Showing matches among the newest 500 of 505 stored calls. Older stored calls are not searched.');
+    expect(some).not.toContain('keeps the newest 500');
+    // When the figure cannot be read, only the rows read are named.
+    h.state.failNext('storageStats');
+    expect(scope(await ownerHtml(b, PAGES.activity))).toBe('Showing the newest 500 recorded calls.');
+  });
+
+  it('the Accounts page reads statuses through explicit reads, not a hand-made stand-in for the state object', () => {
+    expect(OWNER_SOURCE).toContain('bindingStatusesWith(');
+    expect(OWNER_SOURCE).not.toMatch(/as unknown as BridgeStateApi/);
+    expect(OWNER_SOURCE).not.toMatch(/\bbindingStatuses\(/);
+  });
+
+  it('pages with offset in steps of the page size over the filtered rows, and says whether older rows exist', async () => {
+    const { h, b } = await enrolled();
+    for (let i = 0; i < 60; i++) await h.state.recordAudit({ cid: `cid-row-${i}`, tool: 'mail_update', outcome: 'ok', targets: [], decision: null });
+    const first = await ownerHtml(b, PAGES.activity);
+    expect(rowsOf(first)).toHaveLength(25);
+    expect(rowsOf(first)[0]).toBe('cid-row-59');
+    expect(first).toContain('id="activity-older"');
+    expect(first).not.toContain('id="activity-newer"');
+    const second = await ownerHtml(b, '/owner/activity?offset=25');
+    expect(rowsOf(second)[0]).toBe('cid-row-34');
+    expect(second).toContain('id="activity-newer"');
+    expect(second).toContain('id="activity-older"');
+    const third = await ownerHtml(b, '/owner/activity?offset=50');
+    expect(rowsOf(third)).toHaveLength(10);
+    expect(third).not.toContain('id="activity-older"');
+    // A page past the end is empty, not an error.
+    expect((await b.get('/owner/activity?offset=500')).status).toBe(200);
+  });
+
+  it('a failed audit read marks the log unavailable (200); the backups and the rest still render', async () => {
+    const { h, b } = await seeded();
+    await h.state.putBackup({ cid: 'cid-b', kind: 'contact', target: 'c1.abcd', op: 'update', body: 'x' });
+    h.state.failNext('listAudit');
+    const res = await b.get(PAGES.activity);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('id="activity-unavailable"');
+    expect(html).toContain('href="/owner/backup/1"');
+    h.state.failNext('listBackups');
+    h.state.failNext('storageStats');
+    const html2 = await ownerHtml(b, PAGES.activity);
+    expect(html2).toContain('id="backups-unavailable"');
+    expect(html2).toContain('Storage figures are unavailable right now.');
+    expect(rowsOf(html2)).toHaveLength(5);
+  });
+
+  it('hostile, malformed and oversized parameters are refused (400) without reading anything, and are never reflected', async () => {
+    const { h, b } = await seeded();
+    h.state.calls.length = 0;
+    const hostile = '<script>alert(1)</script>';
+    const bad: string[] = [
+      `tool=${encodeURIComponent(hostile)}`, `account=${encodeURIComponent(hostile)}`, `outcome=${encodeURIComponent(hostile)}`,
+      'tool=Mail_Send', 'tool=mail send', 'tool=../../etc/passwd', 'tool=1abc', `tool=${'a'.repeat(42)}`, `tool=${'a'.repeat(5000)}`,
+      'account=ICLOUD', 'account=a', `account=${'a'.repeat(32)}`, 'account=-x', 'account=work_cal',
+      'outcome=OK', 'outcome=nope', 'outcome=toString', 'outcome=__proto__', 'outcome=constructor', 'outcome=ok%20', 'outcome=daily_cap_reached,ok',
+      'offset=-1', 'offset=1', 'offset=24', 'offset=026', 'offset=25.0', 'offset=1e2', 'offset=0x19', 'offset=abc', 'offset=501', 'offset=525',
+      'offset=99999999999999999999', 'offset=%2B25', 'offset=%2025',
+      'tool=mail_send&tool=mail_update', 'account=icloud&account=icloud', 'outcome=ok&outcome=ok', 'offset=25&offset=25',
+      `notice=kill-on&${'x=1&'.repeat(200)}tool=${'b'.repeat(40)}`,
+      `x=${'y'.repeat(600)}`,
+    ];
+    for (const q of bad) {
+      const res = await b.get(`/owner/activity?${q}`);
+      expect(res.status, q.slice(0, 80)).toBe(400);
+      const html = await res.text();
+      expect(html, q.slice(0, 80)).toContain('That filter is not valid.');
+      expect(html).not.toContain('alert(1)');
+      expect(html).not.toContain('passwd');
+      expect(res.headers.get('Cache-Control')).toBe('no-store');
+      expect(res.headers.get('X-Frame-Options')).toBe('DENY');
+    }
+    // Nothing was read for any of them but the edge's control read and the session lookup.
+    expect(h.state.calls.filter((c) => !['getSession', 'getControl'].includes(c.method as string))).toEqual([]);
+    // Valid edge values are accepted: the longest tool name, a 31-character account id, the largest offset.
+    expect((await b.get(`/owner/activity?tool=a${'b'.repeat(40)}`)).status).toBe(200);
+    expect((await b.get(`/owner/activity?account=a${'b'.repeat(30)}`)).status).toBe(200);
+    expect((await b.get('/owner/activity?offset=500')).status).toBe(200);
+    expect((await b.get('/owner/activity?offset=0')).status).toBe(200);
+  });
+
+  it('the filter choices are the values of the rows read, and the current selection is kept', async () => {
+    const { b } = await seeded();
+    const html = await ownerHtml(b, '/owner/activity?outcome=gate_refused');
+    for (const t of ['mail_send', 'mail_update', 'calendar_update']) expect(html).toContain(`<option value="${t}">${t}</option>`);
+    expect(html).toContain('<option value="gate_refused" selected>gate_refused</option>');
+    expect(html).toContain('<option value="daily_cap_reached">daily_cap_reached</option>');
+    expect(html).toContain('<option value="work-cal">work-cal</option>');
+  });
+});
+
+describe('where an action returns to (the page its form lives on)', () => {
+  const home = (res: Response): string => (res.headers.get('Location') ?? '').replace(ORIGIN, '');
+  it('Overview actions stay on Overview', async () => {
+    const { b } = await enrolled();
+    expect(home(await ownerAction(b, 'kill-on'))).toBe('/owner?notice=kill-on');
+    expect(home(await ownerAction(b, 'kill-off'))).toBe('/owner?notice=kill-off');
+    expect(home(await ownerAction(b, 'circuit-reset'))).toBe('/owner?notice=circuit-reset');
+    expect(home(await ownerAction(b, 'connect-arm'))).toBe('/owner?notice=armed');
+    expect(home(await ownerAction(b, 'connect-disarm'))).toBe('/owner?notice=disarmed');
+  });
+  it('Accounts actions return to Accounts', async () => {
+    const { b } = await enrolled();
+    expect(home(await ownerAction(b, 'mail-remove-trash'))).toBe('/owner/accounts?notice=mail-remove-trash');
+    expect(home(await ownerAction(b, 'mail-remove-archive'))).toBe('/owner/accounts?notice=mail-remove-archive');
+    expect(home(await ownerAction(b, 'linked-unlink', { provider: 'm365' }))).toBe('/owner/accounts?notice=unlink-none');
+    expect(home(await ownerAction(b, 'linked-unlink', { provider: 'nope' }))).toBe('/owner/accounts?notice=link-invalid');
+  });
+  it('Security actions return to Security', async () => {
+    const { h, b } = await enrolled();
+    expect(home(await ownerAction(b, 'grant-revoke', { grantId: '../../x' }))).toBe('/owner/security?notice=grant-invalid');
+    expect(home(await ownerAction(b, 'grants-revoke-all'))).toBe('/owner/security?notice=grants-revoked');
+    expect(home(await ownerAction(b, 'passkey-delete', { credentialId: 'nope' }))).toBe('/owner/security?notice=passkey-unknown');
+    expect(home(await ownerAction(b, 'passkey-delete', { credentialId: h.state.credentials[0]?.id ?? '' }))).toBe('/owner/security?notice=passkey-last');
+  });
+  it('each landing page shows that notice, and the page it returns to is a 200', async () => {
+    const { b } = await enrolled();
+    for (const [action, path, text] of [
+      ['kill-on', '/owner', NOTICES['kill-on']], ['mail-remove-trash', '/owner/accounts', NOTICES['mail-remove-trash']],
+      ['passkey-delete', '/owner/security', NOTICES['passkey-unknown']],
+    ] as const) {
+      const res = await ownerAction(b, action, action === 'passkey-delete' ? { credentialId: 'nope' } : {});
+      expect(res.status).toBe(303);
+      const next = home(res);
+      expect(next.startsWith(path), next).toBe(true);
+      const page = await b.get(next);
+      expect(page.status).toBe(200);
+      expect(await page.text()).toContain(htmlEscape(text ?? ''));
+    }
+  });
+  it('actions taken from a new page enforce the same session, Origin, CSRF and single-use action token', async () => {
+    const { h, b } = await enrolled();
+    for (const path of NEW_PAGES) {
+      const html = await ownerHtml(b, path);
+      const csrf = csrfFrom(html);
+      const at = actionTokenFrom(html);
+      const action = path === PAGES.accounts ? 'mail-remove-trash' : 'kill-on';
+      const base = { action, csrf, at };
+      expect((await new Browser(h).postForm('/owner/action', base)).status, path).toBe(303);
+      expect((await b.postForm('/owner/action', { ...base, csrf: 'x'.repeat(43) })).status, path).toBe(403);
+      expect((await b.postForm('/owner/action', base, { origin: 'https://evil.test' })).status, path).toBe(403);
+      expect((await b.postForm('/owner/action', base, { origin: null })).status, path).toBe(403);
+      expect((await b.postForm('/owner/action', base, { contentType: 'text/plain' })).status, path).toBe(400);
+      expect((await b.postForm('/owner/action', { action, csrf })).status, path).toBe(409);
+      expect((await b.postForm('/owner/action', { ...base, at: 'x' })).status, path).toBe(409);
+      expect(h.state.killSwitch, path).toBe(false);
+      // With everything right the action works exactly once and returns to the page it was started from.
+      const ok = await b.postForm('/owner/action', base);
+      expect(ok.status, path).toBe(303);
+      expect(home(ok), path).toBe(`${action === 'mail-remove-trash' ? PAGES.accounts : PAGES.overview}?notice=${action}`);
+      expect((await b.postForm('/owner/action', base)).status, path).toBe(409);
+      if (action === 'kill-on') await ownerAction(b, 'kill-off');
+    }
   });
 });
 
@@ -477,7 +971,7 @@ describe('each owner action', () => {
   });
   it('the linked-accounts area reads linkList (never the legacy list) and shows the interim note', async () => {
     const { h, b } = await enrolled();
-    const html = await ownerHtml(b);
+    const html = await ownerHtml(b, PAGES.accounts);
     expect(html).toContain('Linking returns in a later update.');
     expect(html).toContain('No work account is configured.');
     expect(html).not.toContain('/owner/link/start');
@@ -488,7 +982,7 @@ describe('each owner action', () => {
     const { h, b } = await enrolled();
     await ownerAction(b, 'connect-arm');
     expect(h.state.connectArmedUntil).toBe(h.clock.now() + 600_000);
-    expect(await ownerHtml(b)).toContain('Armed until');
+    expect(await ownerHtml(b)).toContain('<div class="v">Armed</div>');
     await ownerAction(b, 'connect-disarm');
     expect(h.state.connectArmedUntil).toBeNull();
   });
@@ -499,8 +993,8 @@ describe('each owner action', () => {
     expect(owner.client.clientSecret).toMatch(/^[A-Za-z0-9_-]{32}$/);
     const info = await oauthHelpers(h.deps).lookupClient(owner.client.clientId);
     expect(info).toMatchObject({ clientName: 'Claude', redirectUris: [CLAUDE_CALLBACK, 'https://claude.com/api/mcp/auth_callback'], grantTypes: ['authorization_code', 'refresh_token'], responseTypes: ['code'], tokenEndpointAuthMethod: 'client_secret_basic' });
-    // The secret never appears on the dashboard.
-    expect(await ownerHtml(owner.browser)).not.toContain(owner.client.clientSecret);
+    // The secret never appears on any page of the panel.
+    for (const path of Object.values(PAGES)) expect(await ownerHtml(owner.browser, path), path).not.toContain(owner.client.clientSecret);
     const rotated = await createOAuthClient(owner.browser);
     expect(rotated.clientId).not.toBe(owner.client.clientId);
     expect(h.state.oauthClientId).toBe(rotated.clientId);
@@ -561,7 +1055,7 @@ describe('the removed-mail switch (owner decision 44)', () => {
 
   it('the default page says Archive and offers one button, to Trash, which asks for confirmation; reading it changes nothing', async () => {
     const { h, b } = await enrolled();
-    const html = await ownerHtml(b);
+    const html = await ownerHtml(b, PAGES.accounts);
     expect(html).toContain('<h2>Removed mail</h2>');
     const s = section(html);
     expect(s.p).toContain('<p id="mail-remove" data-mail-remove="archive">');
@@ -570,10 +1064,10 @@ describe('the removed-mail switch (owner decision 44)', () => {
     expect(s.p).toContain(`data-confirm="${htmlEscape(REMOVED_MAIL_TRASH_CONFIRM)}"`);
     expect(s.p).toContain('>Send to Trash instead</button>');
     expect(html).toContain(htmlEscape(REMOVED_MAIL_NOTE));
-    // The section sits between "Connect Claude" and "OAuth client".
+    // The section sits after the work sign-ins and before the rules for every account.
     const at = (x: string): number => html.indexOf(x);
-    expect(at('<h2>Connect Claude</h2>')).toBeLessThan(at('<h2>Removed mail</h2>'));
-    expect(at('<h2>Removed mail</h2>')).toBeLessThan(at('<h2>OAuth client</h2>'));
+    expect(at('<h2>Work sign-ins</h2>')).toBeLessThan(at('<h2>Removed mail</h2>'));
+    expect(at('<h2>Removed mail</h2>')).toBeLessThan(at('<h2>Rules for every account</h2>'));
     // One read per page, through the getter; the page never writes.
     expect(h.state.callCount('getMailRemoveDefault')).toBe(1);
     expect(h.state.callCount('setMailRemoveDefault')).toBe(0);
@@ -583,10 +1077,10 @@ describe('the removed-mail switch (owner decision 44)', () => {
     const { h, b } = await enrolled();
     const toTrash = await ownerAction(b, 'mail-remove-trash');
     expect(toTrash.status).toBe(303);
-    expect(toTrash.headers.get('Location')).toBe(`${ORIGIN}/owner?notice=mail-remove-trash`);
+    expect(toTrash.headers.get('Location')).toBe(`${ORIGIN}/owner/accounts?notice=mail-remove-trash`);
     expect(h.state.mailRemoveTo).toBe('trash');
-    let html = await ownerHtml(b, '/owner?notice=mail-remove-trash');
-    expect(html).toContain(`<p class="notice" id="notice">${htmlEscape(NOTICES['mail-remove-trash'] ?? '')}</p>`);
+    let html = await ownerHtml(b, '/owner/accounts?notice=mail-remove-trash');
+    expect(html).toContain(`<p class="notice" id="notice" role="status">${htmlEscape(NOTICES['mail-remove-trash'] ?? '')}</p>`);
     expect(NOTICES['mail-remove-trash']).toBe('Removed mail now goes to Trash. iCloud deletes messages in Trash after about 30 days.');
     let s = section(html);
     expect(s.p).toContain('<p id="mail-remove" data-mail-remove="trash">');
@@ -598,10 +1092,10 @@ describe('the removed-mail switch (owner decision 44)', () => {
     expect(h.state.killSwitch).toBe(false);
     const toArchive = await ownerAction(b, 'mail-remove-archive');
     expect(toArchive.status).toBe(303);
-    expect(toArchive.headers.get('Location')).toBe(`${ORIGIN}/owner?notice=mail-remove-archive`);
+    expect(toArchive.headers.get('Location')).toBe(`${ORIGIN}/owner/accounts?notice=mail-remove-archive`);
     expect(h.state.mailRemoveTo).toBe('archive');
-    html = await ownerHtml(b, '/owner?notice=mail-remove-archive');
-    expect(html).toContain(`<p class="notice" id="notice">${htmlEscape(NOTICES['mail-remove-archive'] ?? '')}</p>`);
+    html = await ownerHtml(b, '/owner/accounts?notice=mail-remove-archive');
+    expect(html).toContain(`<p class="notice" id="notice" role="status">${htmlEscape(NOTICES['mail-remove-archive'] ?? '')}</p>`);
     expect(NOTICES['mail-remove-archive']).toBe('Removed mail now goes to Archive.');
     s = section(html);
     expect(s.p).toContain('data-mail-remove="archive"');
@@ -615,18 +1109,18 @@ describe('the removed-mail switch (owner decision 44)', () => {
   it('a failed read still renders the page (200), says "unavailable" and offers no switch; a missing method is logged as such', async () => {
     const { h, b } = await enrolled();
     h.state.failNext('getMailRemoveDefault');
-    let res = await b.get('/owner');
+    let res = await b.get(PAGES.accounts);
     expect(res.status).toBe(200);
     let html = await res.text();
     expect(html).toContain('<h2>Removed mail</h2>');
     expect(html).toContain(`<p id="mail-remove">${htmlEscape(REMOVED_MAIL_UNAVAILABLE_TEXT)}</p>`);
     expect(html).not.toContain('data-mail-remove');
     expect(html).not.toMatch(/value="mail-remove-/);
-    expect(html).toContain('value="kill-on"');   // the rest of the page is there
+    expect(html).toContain('Rules for every account');   // the rest of the page is there
     expect(h.records().filter((r) => r.event === 'owner_action' && r.reason === 'mail_remove_read_failed')).toHaveLength(1);
     // Deploy skew: an object without the method (stateCall's state_method_missing).
     Object.defineProperty(h.state, 'getMailRemoveDefault', { value: undefined, configurable: true });
-    res = await b.get('/owner');
+    res = await b.get(PAGES.accounts);
     expect(res.status).toBe(200);
     html = await res.text();
     expect(html).toContain(htmlEscape(REMOVED_MAIL_UNAVAILABLE_TEXT));
@@ -638,7 +1132,7 @@ describe('the removed-mail switch (owner decision 44)', () => {
   it('an unexpected stored value is shown as unavailable, with no switch', async () => {
     const { h, b } = await enrolled();
     Object.defineProperty(h.state, 'getMailRemoveDefault', { value: async () => '<b>junk</b>', configurable: true });
-    const html = await ownerHtml(b);
+    const html = await ownerHtml(b, PAGES.accounts);
     expect(html).toContain(htmlEscape(REMOVED_MAIL_UNAVAILABLE_TEXT));
     expect(html).not.toContain('junk');
     expect(html).not.toMatch(/value="mail-remove-/);
@@ -656,7 +1150,7 @@ describe('the removed-mail switch (owner decision 44)', () => {
     expect(h.state.mailRemoveTo).toBe('archive');
     // A later click with a working setter goes through.
     Object.defineProperty(h.state, 'setMailRemoveDefault', { value: FakeState.prototype.setMailRemoveDefault, configurable: true });
-    expect((await ownerAction(b, 'mail-remove-trash')).headers.get('Location')).toBe(`${ORIGIN}/owner?notice=mail-remove-trash`);
+    expect((await ownerAction(b, 'mail-remove-trash')).headers.get('Location')).toBe(`${ORIGIN}/owner/accounts?notice=mail-remove-trash`);
     expect(h.state.mailRemoveTo).toBe('trash');
   });
 });
@@ -674,7 +1168,7 @@ describe('adding a passkey', () => {
     const phone = newAuthenticator();
     const res = await addFlow(b, phone, csrf);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ redirectTo: '/owner?notice=passkey-added' });
+    expect(await res.json()).toEqual({ redirectTo: '/owner/security?notice=passkey-added' });
     expect(h.state.credentials.map((c) => c.name)).toEqual(['Laptop', 'Phone']);
     expect(await ownerHtml(b)).not.toContain('Only one passkey is enrolled');
     expect((await login(new Browser(h), phone)).status).toBe(200);
@@ -759,11 +1253,18 @@ describe('routing', () => {
     expect((await b.get('/owner/action')).status).toBe(405);
     expect((await b.get('/owner/login/verify')).status).toBe(405);
   });
+  it('the new pages are exactly /owner/accounts, /owner/activity and /owner/security: near misses are 404', async () => {
+    const { b } = await enrolled();
+    for (const path of ['/owner/accounts/', '/owner/Accounts', '/owner/accounts/x', '/owner/accounts.html', '/owner/activity/', '/owner/ACTIVITY',
+      '/owner/activity/1', '/owner/security/', '/owner/security/x', '/owner/settings']) {
+      expect((await b.get(path)).status, path).toBe(404);
+    }
+  });
   it('the IP allowlist never applies to /owner (SEC-13)', async () => {
     const { h, auth } = await enrolled();
     const b = new Browser(h, STRANGER_IP);
     expect((await login(b, auth)).status).toBe(200);
-    expect((await b.get('/owner')).status).toBe(200);
+    for (const path of Object.values(PAGES)) expect((await b.get(path)).status, path).toBe(200);
   });
   it('connected owners keep working after a re-login (the arming flow end to end)', async () => {
     const h = harness();

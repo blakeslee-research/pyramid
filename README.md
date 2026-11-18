@@ -17,8 +17,8 @@ The bridge logs in to iCloud with an Apple **app-specific password** that exists
 **It is:**
 
 - A stateless MCP server (Streamable HTTP at `https://<your-host>/mcp`) with 19 tools for mail, calendar and contacts ([docs/TOOLS.md](docs/TOOLS.md)).
-- Optionally, one funnel for your **work mail** too: link a Microsoft 365 and/or a Google Workspace (Gmail) mailbox on the owner page, and the same mail tools read it (`account: "m365"` or `"gmail"`). Work accounts are **read-only** by construction: the bridge only ever sends read requests to them and refuses to store a token that could do more ([docs/DEPLOY.md](docs/DEPLOY.md#14-optional-work-mail-accounts-microsoft-365-gmail-read-only)). Check your employer's policy before linking work mail.
-- Its own OAuth 2.1 authorization server. You approve each connection with a **passkey** on the bridge's own consent page. An approval succeeds only within 10 minutes of you clicking **Connect Claude now** on the owner page.
+- Optionally, one funnel for your **work mail** too: link a Microsoft 365 and/or a Google Workspace (Gmail) mailbox on the owner panel (its Accounts page), and the same mail tools read it (`account: "m365"` or `"gmail"`). Work accounts are **read-only** by construction: the bridge only ever sends read requests to them and refuses to store a token that could do more ([docs/DEPLOY.md](docs/DEPLOY.md#14-optional-work-mail-accounts-microsoft-365-gmail-read-only)). Check your employer's policy before linking work mail.
+- Its own OAuth 2.1 authorization server. You approve each connection with a **passkey** on the bridge's own consent page. An approval succeeds only within 10 minutes of you clicking **Connect Claude now** on the owner panel's Overview page.
 - A set of server-side safety gates for an agent that may be manipulated:
   - mail goes out only to an allowlist of addresses, otherwise it becomes a draft for you to review;
   - calendar attendees follow the same allowlist;
@@ -84,7 +84,7 @@ The repository has a single initial commit and the rest of the tree is uncommitt
    2. Create the KV namespace. Edit `wrangler.jsonc`: replace every `REPLACE_ME` (route, KV id, hostname, mail address, DAV username), and set the capability switches and the allowlist.
    3. `pnpm exec wrangler secret put APPLE_APP_PASSWORD` and `pnpm exec wrangler secret put SETUP_TOKEN`, typed in **your own** terminal only.
    4. `pnpm exec wrangler deploy`; optionally add the WAF rule.
-   5. Enroll two passkeys at `https://<host>/setup` and `/owner`, create the OAuth client on `/owner`, click **Connect Claude now**, and add the custom connector in Claude.
+   5. Enroll two passkeys at `https://<host>/setup` and on the owner panel's Security page (`/owner/security`), create the OAuth client there, click **Connect Claude now** on the Overview page (`/owner`), and add the custom connector in Claude.
 3. Run the manual checklist in [docs/LIVE-TEST.md](docs/LIVE-TEST.md). No automated test and no AI agent has ever held your real iCloud credentials, so only you can do this.
 4. Keep [docs/OPERATIONS.md](docs/OPERATIONS.md) at hand for rotation, the kill switches, restoring backups, alerts and incident response.
 
@@ -93,7 +93,7 @@ The repository has a single initial commit and the rest of the tree is uncommitt
 | Document | Contents |
 |---|---|
 | [docs/DEPLOY.md](docs/DEPLOY.md) | Ordered first-deployment guide, every variable and secret |
-| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Owner page, rotation, kill switches, audit, backups, limits, logs and alerts, upgrades, incident response, troubleshooting |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | The owner panel (four pages: Overview, Accounts, Activity, Security), rotation, kill switches, audit, backups, limits, logs and alerts, upgrades, incident response, troubleshooting |
 | [docs/SECURITY.md](docs/SECURITY.md) | Threat model, trust boundaries, what the gates do and do not guarantee, residual risks, requirements SEC-1…SEC-66 |
 | [docs/LIVE-TEST.md](docs/LIVE-TEST.md) | Manual post-deployment checklist, including every item that cannot be verified offline |
 | [docs/TOOLS.md](docs/TOOLS.md) | Reference for all 19 MCP tools, identifiers, pagination, time zones, the untrusted-content envelope, errors |

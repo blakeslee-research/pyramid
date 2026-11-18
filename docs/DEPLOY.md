@@ -15,7 +15,7 @@ Commands use `pnpm exec wrangler …` because Wrangler is a project dependency. 
 
 > ⚠️ **Before you start: the agent-exfiltration warning.** Any other internet-capable tool or connector that is active in the same agent session as this bridge can carry data read through the bridge out of your control. The bridge cannot prevent that. Read [SECURITY.md](SECURITY.md) and decide in step 4 which read capabilities you actually want.
 
-Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · 18 Updating a live deployment: D4c-0c (remove) · 19 Updating a live deployment: D4c-mail-1 (realm) · 20 Updating a live deployment: D4c-mail-2 (iCloud mail category) · 21 Updating a live deployment: D4c-mail-3 (linked mail, enforcing) · 22 Updating a live deployment: D4c-mail-4 (unsubscribe and message bodies) · 23 Updating a live deployment: D4c-calendar (calendar category, enforcing) · 24 Updating a live deployment: D4c-contacts (contacts category, enforcing) · 25 Updating a live deployment: D6a (storage and kit) · 26 Updating a live deployment: D6b (the tool surface) · Security checklist
+Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · 18 Updating a live deployment: D4c-0c (remove) · 19 Updating a live deployment: D4c-mail-1 (realm) · 20 Updating a live deployment: D4c-mail-2 (iCloud mail category) · 21 Updating a live deployment: D4c-mail-3 (linked mail, enforcing) · 22 Updating a live deployment: D4c-mail-4 (unsubscribe and message bodies) · 23 Updating a live deployment: D4c-calendar (calendar category, enforcing) · 24 Updating a live deployment: D4c-contacts (contacts category, enforcing) · 25 Updating a live deployment: D6a (storage and kit) · 26 Updating a live deployment: D6b (the tool surface) · 27 Updating a live deployment: D6c (clean-up) · 28 Updating a live deployment: S1a (storage, and the four-page owner panel) · Security checklist
 
 ---
 
@@ -1537,6 +1537,74 @@ Deploy from a **clean checkout of the commit that adds this section**, with `pnp
 ### Rolling back D6c
 
 Roll back **one step**, to the version `deploy:checked` printed (D6b, commit `29cac29`): `pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate`. Both versions read and write the same rows, so nothing is lost and no new conversation is needed. Never roll back further than one step.
+
+## 28. Updating a live deployment: S1a (storage, and the four-page owner panel)
+
+S1a is the first of five deploys of "Run 2" ([GATEWAY-DESIGN.md §20](GATEWAY-DESIGN.md#20-run-2-sign-in-for-google-and-microsoft-accounts-and-an-owner-panel-that-manages-things); the contract is [GATEWAY-CONTRACTS.md C§28](GATEWAY-CONTRACTS.md#c28-amendments-from-the-s1a-build-storage-and-the-four-page-owner-panel)). **Nothing you or the AI client see through Claude changes**: the same tools, results, errors, ids and log lines. Two things change. The owner panel is now four pages instead of one. And the storage schema becomes v6, which adds two empty tables and ten storage methods that **nothing calls yet**: they do nothing until the next step. No new variable, secret or setting, and no change to `wrangler.jsonc`.
+
+**Prerequisite: section 27 (D6c, commit `992ff92`) is live and its checks passed.** If you have not deployed D6c yet, deploy it and check it first. A rollback from S1a goes to D6c, so deploying both together would leave you nothing to roll back to.
+
+### What you will see
+
+The owner panel has a navigation bar with four pages. Every control that existed before is still there, on the page that fits it, and after you use one you come back to that page.
+
+| Page | Address | What it holds |
+|---|---|---|
+| **Overview** | `/owner` | The kill switch, the iCloud circuit breaker, **Connect Claude now**, the accounts at a glance (how many work, need attention or are off), the ten latest recorded changes, and the storage-schema line. |
+| **Accounts** | `/owner/accounts` | One card per account: its status in plain words, what Claude may do there (read, write, send, per mail, calendar and contacts), any extra rule (read-only, draft-only), today's usage against each daily limit, and its sign-in health. Below the cards: the work sign-ins, where removed mail goes, and the rules that apply to every account (still read-only here). |
+| **Activity** | `/owner/activity` | What Claude changed through the bridge, newest first, with a filter by tool, account and outcome, and the stored backups with their **Download** links. |
+| **Security** | `/owner/security` | Passkeys (add, delete), the OAuth client (create, rotate), grants (revoke one or all) and the IP allowlist. |
+
+Two details. **Activity shows only calls that change something**, as the audit trail always has: reads are not recorded, and if Claude has changed nothing in the last 30 days the page says "No write calls recorded in the last 30 days." And the page that follows enrolling a first passkey is now Security, not Overview (it shows the same notice and the "add a second passkey" prompt). Pages only read: opening one changes nothing.
+
+### Deploy
+
+Deploy from a **clean checkout of the commit that adds this section**.
+
+1. Before deploying: confirm that D6c is live and that its checks passed. Note the owner page's storage-schema line (it reads v5 now) and the audit and backup counts, as in section 15, and **note the UTC time**: this step changes the storage schema, so that time is your reference point if the store ever needs recovery.
+2. Run the checked deploy and note the **rollback target** (the D6c version) and the UTC time it prints:
+
+   ```bash
+   pnpm run deploy:checked
+   ```
+
+   The rehearsal inside it pairs D6c (commit `992ff92`, schema v5) with this tree (schema v6) on one persisted store, and must end with a line that reads `rehearsal: OK — D6c -> S1a -> D6c -> S1a on one persisted store`. If it names D6b or `29cac29` instead, you are not deploying the commit that adds this section: stop. If it fails, its last line says `rehearsal: it is NOT safe to deploy S1a (schema v6) until this rehearsal passes: a one-step rollback to D6c might not open its store.` Do not deploy, and do not skip it. To run it alone: `REHEARSAL_PREVIOUS_REF=992ff92 pnpm run test:rehearsal`.
+
+Do not use a split or gradual deployment (`wrangler versions deploy` with percentages), and do not edit the Durable Object's storage by hand.
+
+### Verify, in this order
+
+Stop and roll back at the first real failure.
+
+1. **Sign in on the owner page with a passkey. This first.** The navigation shows **Overview, Accounts, Activity, Security**. At the bottom of Overview the storage-schema line reads `Storage schema v6 (oldest compatible code: v3; this code: v6)`.
+2. **Accounts:** the **iCloud** card shows the status **OK** ("Working"), the services Claude may use with their abilities, and **Used today**: one line per daily limit you have set (for example "12 of 50 sends"), or "nothing is counted" if you have set none. A card for an account that is switched off or needs attention says why instead.
+3. **Activity:** the table lists your latest recorded changes (or the "No write calls recorded" line). If it has rows, choose one **Tool** in the filter and click **Filter**: only rows of that tool remain; **Clear** brings them back. Check that **Backups** still lists backups with **Download** links.
+4. **Security** lists your passkeys (at least two), the OAuth client and the grants; **Overview** shows the kill switch and **Connect Claude now** as before. Do not click anything that changes state.
+5. **In Claude:** run `account_info` and one `mail_search` with a small limit. Both return what they returned before; there is no need for a new conversation.
+
+### Check the logs
+
+Watch live with `pnpm exec wrangler tail` while you do the checks. **Healthy:** each Claude call shows its `"event":"tool_call"` line with `"code":"ok"`, and **no new kind of line** for them. Roll back and report if any of these appear:
+
+| Search | Meaning and action |
+|---|---|
+| an exception whose message starts `bridge-state:`, in particular `bridge-state: schema requires newer code` or `bridge-state: table … has an unexpected shape` | The Durable Object refused to start on its stored schema, or found a table of one of the new names with another shape. Sign-in and everything else fails. Roll back and report |
+| `"reason":"state_method_missing"` or `"reason":"state_unavailable"` | A call to the storage object failed. Nothing in this step calls the new methods, so it should not happen: roll back and report |
+| `"event":"internal_error"` with a `route` under `/owner` | An internal error on an owner page or during passkey sign-in. Roll back and report |
+
+One kind of line is **not** a reason to roll back: `"event":"owner_action"` at level `warn` with a `reason` such as `health_failed`, `usage_failed`, `audit_failed`, `backups_failed`, `storage_stats_failed`, `linked_list_failed` or `accounts_config_unavailable`. It means one part of a page could not be read just now and said "unavailable" for that part while the rest of the page worked. Reload the page; if the same reason keeps coming back, roll back and report. A `reason` of `activity_query` means the Activity address was typed or edited by hand into something that is not a valid filter.
+
+### Rolling back S1a
+
+Roll back **one step**, to the version `deploy:checked` printed (D6c, commit `992ff92`), with the same command as in the earlier sections:
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+Then sign in with a passkey. **There is nothing to undo.** You will see the old single owner page again: `/owner/accounts`, `/owner/activity` and `/owner/security` answer "not found", and every control is on `/owner`. The D6c code opens the v6 store (the stored oldest compatible code is still 3), writes nothing, never reads the two new tables, and leaves them in place, empty. The storage-schema line then reads `Storage schema v6 (oldest compatible code: v3; this code: v5)`; that is expected and not a fault. Rolling forward again runs nothing. Nothing Claude sees differs between the two versions, so no new conversation is needed. **Never roll back further than one step.**
+
+**The next step** (S2) is the first to call the ten storage methods, and the first to let the panel change anything. Do not deploy it before this one is live and confirmed.
 
 ---
 

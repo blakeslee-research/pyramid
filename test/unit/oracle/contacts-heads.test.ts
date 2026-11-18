@@ -270,7 +270,9 @@ const CONTACTS_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   'src/core/secrets.ts': '65958841bbd45e452ed61df0a08c1576f69cb4907afef73358fb27ef0b2d1a1c',
   // D6a: the two new cursor method types on the state interface (cursorPut, cursorTake); nothing the copies call changed.
   // D6b: the two grant-view method types on the state interface (grantViewGet, grantViewPut; no caller); nothing the copies call changed.
-  'src/core/state.ts': '2f6c6b14555f9244ecd56a9b374448470e21bd223de3172ba21dfc6f8b9aade8',
+  // S1a: the ten schema-v6 method types and their result types on the state interface, and accountQuotaKeys / accountCachePrefix in
+  // state-keys (purely additive; no caller); nothing the copies call changed.
+  'src/core/state.ts': 'c91d23f5e0e12707765277ebe2c926126ee6482cf158d3ec97c9b6960868e0b0',
   'src/gateway/account-state.ts': '1f037d14a25aa37e8585c2d61c648f8f81aacdf2f4ccac7acd6493fa3fd61774',
   // D6c: the DavHome type import re-rooted (src/protocols/dav/discovery.ts deleted; the type comes from ./connector-io); no code changed.
   'src/protocols/dav/href.ts': 'c57684414035e7c715a849459cc352cf937cb0301ce4e9fadb8e7453feb3806f',
@@ -280,7 +282,7 @@ const CONTACTS_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   // and D-FIX-MARKER (a created card carries X-PYRAMID-CREATED:1).
   'src/protocols/vcard/vcard-map.ts': 'dfeddfb2bbf40ac6b6d94a76bfb2a587a01bfed96cea1f21a19898a5a1538346',
   'src/protocols/vcard/vcard.ts': 'b7bbebbf27a6110a07354dc627b62e2f30b4b0a9be13d93f0088815beb058dd2',
-  'src/state/state-keys.ts': '667110d1a66522b01fc5b1d0544b86ecb5633ec7c038c6bb2c3733a61bb55a49',
+  'src/state/state-keys.ts': '4c901e29b3312338320c64b99c0ae13107992bfa82d48f837c4ae2363abadf86',
 });
 
 /**

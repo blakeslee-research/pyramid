@@ -14,9 +14,11 @@ import type {
   DailyQuotaKey, LinkedAccountInfo, LinkedAccountRecord, LinkedProviderKey,
   AccountLeaseKind, QuotaItem, QuotasResult, ScopedCacheKey, ScopedDailyQuotaKey, ScopedQuotaKey,
   AccountArg, AccountHealth, LinkInfo, LinkProvider, LinkRecord, MailRemoveTarget,
+  AccountPurgeCounts, SealedSecretInfo, SettingsApplyResult, SettingsGetResult, SettingsHistoryEntry, SettingsRevision,
 } from '../../src/core/state';
 import {
   isAccountId, isCacheKey, isDailyQuotaKey, isLeaseKind, isQuotaKey, LEGACY_STORAGE_ACCOUNT, LINK_PROVIDERS, MAX_QUOTA_ITEMS,
+  accountCachePrefix, accountQuotaKeys,
 } from '../../src/state/state-keys';
 
 /** A manually advanced clock. */
@@ -57,6 +59,15 @@ const MAX_INDEX_ACCOUNTS = 64;   // distinct accounts (other than icloud) holdin
 const CURSOR_TTL_MS = 3600_000;
 const MAX_CURSOR_STATE = 65_536;
 const MAX_CURSOR_ROWS = 5_000;
+// Schema v6 `settings_revs` and `sealed_secrets` (mirror of BridgeState): argument limits and storage bounds.
+const MAX_SETTINGS_REVS = 200;
+const MAX_SETTINGS_DOC_BYTES = 1_048_576;
+const MAX_SETTINGS_SUMMARY = 1_024;
+const SUMMARY_UNPRINTABLE_RE = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
+const SECRET_NAME_RE = /^(app|tool|acct):[a-z0-9][a-z0-9:_.-]{0,94}$/;
+const SEALED_SECRET_RE = /^s1\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/;
+const MAX_SEALED_SECRET = 16_384;
+const MAX_SEALED_SECRET_ROWS = 256;
 
 const LOCKOUT = {
   passkey: { max: 5, windowMs: 15 * 60_000, lockMs: 15 * 60_000 },
@@ -180,6 +191,47 @@ function cardIndexOpsArg(upserts: unknown, deleteHrefs: unknown): { ups: CardInd
     return { href: S2048(x.href, 'upsert.href'), etag: S512(x.etag, 'upsert.etag'), summaryJson: str(x.summaryJson, 'upsert.summaryJson', 65_536) };
   });
   return { ups, dels: Array.from(deleteHrefs as unknown[], (h: unknown) => S2048(h, 'deleteHref')) };
+}
+// Schema v6 arguments (mirror of BridgeState's).
+function intArg(v: unknown, what: string, min: number): number {
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < min) throw invalidArg(what);
+  return v;
+}
+function settingsDocArg(v: unknown): string {
+  if (typeof v !== 'string' || v.length === 0 || v.length > MAX_SETTINGS_DOC_BYTES || !v.isWellFormed()
+    || new TextEncoder().encode(v).byteLength > MAX_SETTINGS_DOC_BYTES) throw invalidArg('doc');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(v);
+  } catch {
+    throw invalidArg('doc');
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw invalidArg('doc');
+  return v;
+}
+function summaryArg(v: unknown): string {
+  const s = str(v, 'summary', MAX_SETTINGS_SUMMARY);
+  if (SUMMARY_UNPRINTABLE_RE.test(s)) throw invalidArg('summary');
+  return s;
+}
+function secretNameArg(v: unknown): string {
+  if (typeof v !== 'string' || !SECRET_NAME_RE.test(v)) throw invalidArg('name');
+  return v;
+}
+function sealedSecretArg(v: unknown): string {
+  if (typeof v !== 'string' || v.length > MAX_SEALED_SECRET || !SEALED_SECRET_RE.test(v)) throw invalidArg('sealed');
+  return v;
+}
+function denseScopesArg(v: unknown): string[] {
+  if (!Array.isArray(v) || Object.getPrototypeOf(v) !== Array.prototype || v.length < 1 || v.length > MAX_LINK_SCOPES) throw invalidArg('scopes');
+  const out: string[] = [];
+  for (let i = 0; i < v.length; i++) {
+    if (!Object.hasOwn(v, i)) throw invalidArg('scopes[]');
+    const s: unknown = v[i];
+    if (typeof s !== 'string' || !LINK_SCOPE_RE.test(s)) throw invalidArg('scopes[]');
+    out.push(s);
+  }
+  return [...new Set(out)].sort();
 }
 /** noteAppleAuth's breaker rule, for any account. */
 function breakerAfter(cur: CircuitState, storedFp: string | null, o: 'ok' | 'failed', fp: string, t: number): CircuitState {
@@ -867,9 +919,9 @@ export class FakeState implements BridgeStateApi {
     return {
       auditRows: this.audit.length, auditMaxRows: LIMITS.auditMaxRows,
       backups: this.backups.length, backupBytes: this.backupBytes(), backupMaxBytes: LIMITS.backupMaxTotalBytes,
-      // Mirrors a real object at schema v5 (v4 and v5 both record min_reader 3) running v5 code. The shared storageStats
+      // Mirrors a real object at schema v6 (v4, v5 and v6 all record min_reader 3) running v6 code. The shared storageStats
       // suite (test/unit/state/backup.test.ts) pins both variants to SCHEMA_VERSION, so the two cannot drift apart.
-      schemaVersion: 5, minReader: 3, codeVersion: 5,
+      schemaVersion: 6, minReader: 3, codeVersion: 6,
     };
   }
 
@@ -1172,5 +1224,124 @@ export class FakeState implements BridgeStateApi {
     const stale = [...this.grantViews.values()].filter((r) => r.at <= cutoff).slice(0, 1_000);
     for (const r of stale) this.grantViews.delete(`${r.grant}\u0000${r.configHash}`);
     return stale.length;
+  }
+
+  // ----- schema v6 `settings_revs` (Run 2 S1a; mirror BridgeState exactly; no caller until S1b) -----
+
+  /** The kept revisions, oldest first (the real table, ordered by rev). */
+  readonly settingsRevs: { rev: number; at: number; doc: string; summary: string; undoOf: number | null }[] = [];
+
+  private settingsHeadRev(): number {
+    return this.settingsRevs.length === 0 ? 0 : this.settingsRevs[this.settingsRevs.length - 1]!.rev;
+  }
+
+  async settingsGet(knownRev: number): Promise<SettingsGetResult> {
+    this.enter('settingsGet', [knownRev]);
+    const known = intArg(knownRev, 'knownRev', -1);
+    const rev = this.settingsHeadRev();
+    if (rev === known) return { rev, unchanged: true };
+    const r = this.settingsRevs[this.settingsRevs.length - 1];
+    return r === undefined ? { rev: 0, at: 0, doc: '' } : { rev: r.rev, at: r.at, doc: r.doc };
+  }
+
+  async settingsApply(expectRev: number, doc: string, summary: string, undoOf: number | null): Promise<SettingsApplyResult> {
+    this.enter('settingsApply', [expectRev, doc, summary, undoOf]);
+    const expected = intArg(expectRev, 'expectRev', 0);
+    const d = settingsDocArg(doc);
+    const s = summaryArg(summary);
+    const u = undoOf === null ? null : intArg(undoOf, 'undoOf', 1);
+    const head = this.settingsHeadRev();
+    if (head !== expected) return { ok: false, rev: head };
+    if (u !== null && !this.settingsRevs.some((r) => r.rev === u)) throw invalidArg('undoOf');
+    const rev = head + 1;
+    const at = this.now();
+    this.settingsRevs.push({ rev, at, doc: d, summary: s, undoOf: u });
+    if (this.settingsRevs.length > MAX_SETTINGS_REVS) this.settingsRevs.splice(0, this.settingsRevs.length - MAX_SETTINGS_REVS);
+    return { ok: true, rev, at };
+  }
+
+  async settingsHistory(limit: number, beforeRev: number | null): Promise<SettingsHistoryEntry[]> {
+    this.enter('settingsHistory', [limit, beforeRev]);
+    const n = intArg(limit, 'limit', 1);
+    if (n > MAX_SETTINGS_REVS) throw invalidArg('limit');
+    const before = beforeRev === null ? null : intArg(beforeRev, 'beforeRev', 0);
+    return [...this.settingsRevs].reverse().filter((r) => before === null || r.rev < before).slice(0, n)
+      .map((r): SettingsHistoryEntry => ({ rev: r.rev, at: r.at, summary: r.summary, undoOf: r.undoOf, bytes: new TextEncoder().encode(r.doc).byteLength }));
+  }
+
+  async settingsRevision(rev: number): Promise<SettingsRevision | null> {
+    this.enter('settingsRevision', [rev]);
+    const v = intArg(rev, 'rev', 0);
+    const r = this.settingsRevs.find((x) => x.rev === v);
+    return r === undefined ? null : clone(r);
+  }
+
+  // ----- schema v6 `sealed_secrets` (mirror BridgeState exactly; no caller until S1b) -----
+
+  /** Sealed secrets by name. */
+  readonly sealedSecrets = new Map<string, { sealed: string; at: number }>();
+
+  async secretPut(name: string, sealed: string): Promise<SealedSecretInfo> {
+    this.enter('secretPut', [name, sealed]);
+    const n = secretNameArg(name);
+    const s = sealedSecretArg(sealed);
+    if (!this.sealedSecrets.has(n) && this.sealedSecrets.size >= MAX_SEALED_SECRET_ROWS) throw new Error('fake-state: secret store full');
+    const at = this.now();
+    this.sealedSecrets.set(n, { sealed: s, at });
+    return { name: n, at };
+  }
+
+  async secretGet(name: string): Promise<{ sealed: string; at: number } | null> {
+    this.enter('secretGet', [name]);
+    const r = this.sealedSecrets.get(secretNameArg(name));
+    return r === undefined ? null : clone(r);
+  }
+
+  async secretDelete(name: string): Promise<boolean> {
+    this.enter('secretDelete', [name]);
+    return this.sealedSecrets.delete(secretNameArg(name));
+  }
+
+  async secretList(): Promise<SealedSecretInfo[]> {
+    this.enter('secretList', []);
+    return [...this.sealedSecrets.keys()].sort().map((n) => ({ name: n, at: this.sealedSecrets.get(n)!.at }));
+  }
+
+  // ----- schema v6 additions over the v4 per-account rows (mirror BridgeState exactly; no caller until S1b) -----
+
+  async accountPurge(account: string): Promise<AccountPurgeCounts> {
+    this.enter('accountPurge', [account]);
+    const a = linkAccountArg(account);
+    const quotaKeys = new Set(accountQuotaKeys(a));
+    const prefix = accountCachePrefix(a);
+    const quotaRows = [...this.quotas.keys()].filter((k) => quotaKeys.has(k.slice(0, k.indexOf(SEP))));
+    const cacheRows = [...this.cache.keys()].filter((k) => k.startsWith(prefix));
+    // `<tool>:<account>:<key>` by the row's own tool and an exact prefix (BridgeState's substr compare).
+    const idemRows = [...this.idem].filter(([k, r]) => k.startsWith(`${r.tool}:${a}:`)).map(([k]) => k);
+    // `acct:<account>` or `acct:<account>:…` (BridgeState's exact name / prefix compare; `work` never matches `acct:work2`).
+    const secretRows = [...this.sealedSecrets.keys()].filter((k) => k === `acct:${a}` || k.startsWith(`acct:${a}:`));
+    const out: AccountPurgeCounts = {
+      links: this.links.has(a) ? 1 : 0, circuits: this.circuits.has(a) ? 1 : 0, index: this.cardIndex2.get(a)?.entries.size ?? 0,
+      quotas: quotaRows.length, cache: cacheRows.length, idempotency: idemRows.length, secrets: secretRows.length,
+    };
+    this.links.delete(a);
+    this.circuits.delete(a);
+    this.cardIndex2.delete(a);
+    for (const k of quotaRows) this.quotas.delete(k);
+    for (const k of cacheRows) this.cache.delete(k);
+    for (const k of idemRows) this.idem.delete(k);
+    for (const k of secretRows) this.sealedSecrets.delete(k);
+    return out;
+  }
+
+  async linkScopesSet(account: string, linkId: string, scopes: string[]): Promise<boolean> {
+    this.enter('linkScopesSet', [account, linkId, scopes]);
+    const a = linkAccountArg(account);
+    const id = linkIdArg(linkId);
+    const sc = denseScopesArg(scopes);
+    const r = this.links.get(a);
+    if (r === undefined || r.linkId !== id) return false;
+    this.links.set(a, { ...r, scopes: sc, updatedAt: this.now() });
+    return true;
   }
 }

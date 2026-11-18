@@ -266,7 +266,9 @@ const CALENDAR_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   'src/core/secrets.ts': '65958841bbd45e452ed61df0a08c1576f69cb4907afef73358fb27ef0b2d1a1c',
   // D6a: the two new cursor method types on the state interface (cursorPut, cursorTake); nothing the copies call changed.
   // D6b: the two grant-view method types on the state interface (grantViewGet, grantViewPut; no caller); nothing the copies call changed.
-  'src/core/state.ts': '2f6c6b14555f9244ecd56a9b374448470e21bd223de3172ba21dfc6f8b9aade8',
+  // S1a: the ten schema-v6 method types and their result types on the state interface, and accountQuotaKeys / accountCachePrefix in
+  // state-keys (purely additive; no caller); nothing the copies call changed.
+  'src/core/state.ts': 'c91d23f5e0e12707765277ebe2c926126ee6482cf158d3ec97c9b6960868e0b0',
   'src/gateway/account-state.ts': '1f037d14a25aa37e8585c2d61c648f8f81aacdf2f4ccac7acd6493fa3fd61774',
   // D6c: the DavHome type import re-rooted (src/protocols/dav/discovery.ts deleted; the type comes from ./connector-io); no code changed.
   'src/protocols/dav/href.ts': 'c57684414035e7c715a849459cc352cf937cb0301ce4e9fadb8e7453feb3806f',
@@ -278,7 +280,7 @@ const CALENDAR_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   'src/protocols/ical/recurrence.ts': 'b18fa5035993eafc95daa01357e14b71c6f6268eb793c2c39f1d0a351ea9c0db',
   'src/protocols/ical/rrule-safety.ts': 'ae96e5572909b4c68e66edd4204dabcad9c172a8df7a64a1947d7d38e27911b6',
   'src/protocols/ical/vtimezone.ts': 'c8f288017ecb766d96cf94b36501c6a986a253d69e053343f3f208cfa55b3b38',
-  'src/state/state-keys.ts': '667110d1a66522b01fc5b1d0544b86ecb5633ec7c038c6bb2c3733a61bb55a49',
+  'src/state/state-keys.ts': '4c901e29b3312338320c64b99c0ae13107992bfa82d48f837c4ae2363abadf86',
 });
 
 /**

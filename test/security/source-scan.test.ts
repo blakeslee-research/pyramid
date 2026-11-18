@@ -1410,6 +1410,96 @@ describe('the grant-view storage methods have no caller (D6b)', () => {
 });
 
 // ---------------------------------------------------------------------------------------------
+// The schema v6 storage methods (Run 2, deploy S1a): the settings document, the sealed panel secrets, the per-account purge
+// and the link scope update, shipped with NO caller, as the grant-view methods were in D6b. The Durable Object class defines
+// them and the state API interface declares them; nothing else in src/ may name them until S1b adds the callers and moves
+// each one into an allow-list here (the plan's S1b rules: the writers only from src/auth/** and src/settings/**, the
+// secret read only from src/core/secrets.ts).
+
+/** The ten methods S1a adds (src/state/bridge-state.ts; BridgeStateApi), sorted. */
+export const S1A_STATE_METHODS: readonly string[] = [
+  'accountPurge', 'linkScopesSet', 'secretDelete', 'secretGet', 'secretList', 'secretPut', 'settingsApply', 'settingsGet', 'settingsHistory',
+  'settingsRevision',
+];
+/** THE one place to allow callers. S1a ships the methods with no caller, so this list is empty. */
+export const S1A_STATE_METHOD_ALLOWED_FILES: readonly string[] = [];
+
+/** ONE occurrence per name in each exempt file: the definition, the declaration. */
+export const S1A_STATE_METHOD_DEFINITION_COUNTS: DefinitionCounts = {
+  'src/state/bridge-state.ts': Object.fromEntries(S1A_STATE_METHODS.map((n) => [n, 1])),
+  'src/core/state.ts': Object.fromEntries(S1A_STATE_METHODS.map((n) => [n, 1])),
+};
+
+/** Any reference to an S1a storage method outside the two definition files and the allowed files (as scanCursorMethods). */
+export function scanS1aStateMethods(file: string, src: string, allowed: readonly string[] = S1A_STATE_METHOD_ALLOWED_FILES): Violation[] {
+  if (STATE_METHOD_FILES.has(file) || allowed.includes(file)) return [];
+  return namesInEitherDecoding(file, stripSource(src).noComments, S1A_STATE_METHODS, 'S1a storage method outside its allowed files (no caller until S1b)');
+}
+
+describe('the S1a storage methods have no caller (schema v6: settings, sealed secrets, purge, link scopes)', () => {
+  it('holds for every file in src/', () => {
+    expect(runRule(FILES, scanS1aStateMethods)).toEqual([]);
+    expect([...S1A_STATE_METHOD_ALLOWED_FILES]).toEqual([]);
+    expect([...S1A_STATE_METHODS]).toEqual([...S1A_STATE_METHODS].sort());
+    expect(S1A_STATE_METHODS).toHaveLength(10);
+  });
+
+  it('the pins cover exactly the two exempt files and the ten names, and each name appears exactly once in each (the definition, the declaration)', () => {
+    expect(Object.keys(S1A_STATE_METHOD_DEFINITION_COUNTS).sort()).toEqual([...STATE_METHOD_FILES].sort());
+    for (const f of STATE_METHOD_FILES) expect(Object.keys(S1A_STATE_METHOD_DEFINITION_COUNTS[f]!).sort(), f).toEqual([...S1A_STATE_METHODS]);
+    expect(definitionCountProblems(FILES, S1A_STATE_METHOD_DEFINITION_COUNTS)).toEqual([]);
+  });
+
+  it('is not vacuous: both definition files define or declare all ten', () => {
+    for (const f of STATE_METHOD_FILES) {
+      const code = stripSource(FILES.get(f)!).code;
+      for (const n of S1A_STATE_METHODS) expect(code, `${f} ${n}`).toMatch(new RegExp(`(?<![\\w$])${n}\\(`));
+    }
+  });
+
+  it('flags every spelling of a use of each method outside the exempt files, and nothing that only looks alike', () => {
+    for (const n of S1A_STATE_METHODS) {
+      const head = n.slice(0, 4);
+      const tail = n.slice(5);
+      const fifth = n.charCodeAt(4).toString(16).padStart(2, '0');
+      for (const src of [
+        `await state.${n}(a);`, `await state?.${n}?.(a);`, `await state['${n}'](a);`, `await stateCall(stub, '${n}', a);`, `const { ${n} } = state;`,
+        `const f = state.${n}.bind(state);`, `type T = BridgeStateApi['${n}'];`, `await state['${head}\\x${fifth}${tail}'](a);`,
+        `await state['${head}\\\n${n.slice(4)}'](a);`,
+      ]) {
+        for (const file of ['src/auth/owner.ts', 'src/settings/store.ts', 'src/core/secrets.ts', 'src/mcp/tools/account.ts', 'src/state/other.ts']) {
+          expect(scanS1aStateMethods(file, src).length, `${file}: ${src}`).toBeGreaterThan(0);
+        }
+      }
+    }
+    for (const src of [
+      '// await state.settingsApply(0, doc, s, null)\nconst a = 1;', '/* secretGet secretPut accountPurge */ const a = 1;',
+      "const m = 'settings get and secret put';", 'const a = settingsGetter; const b = x.secretListAll; const c = reaccountPurge; const d = linkScopesSetter;',
+      'const settingsRev = 1; const secret = state.secret; const settings = state.settings;',
+    ]) expect(scanS1aStateMethods('src/auth/owner.ts', src), src).toEqual([]);
+    // The exempt files are not flagged by the call rule (the definition counts guard them), and an allowed file is accepted.
+    for (const f of STATE_METHOD_FILES) expect(scanS1aStateMethods(f, 'async secretGet(n: string) { return n; }\nsettingsGet(k: number): Promise<unknown>;')).toEqual([]);
+    expect(scanS1aStateMethods('src/core/secrets.ts', 'await state.secretGet(n);', ['src/core/secrets.ts'])).toEqual([]);
+    expect(scanS1aStateMethods('src/core/other.ts', 'await state.secretGet(n);', ['src/core/secrets.ts']).length).toBe(1);
+  });
+
+  it('a forwarding helper, alias or quoted name added to an exempt file breaks its occurrence pin; comments and look-alikes do not', () => {
+    const withAppended = (file: string, extra: string): Map<string, string> => new Map([...FILES].map(([f, s]) => [f, f === file ? `${s}\n${extra}\n` : s] as const));
+    const harmless = '// settingsApply secretGet accountPurge\n/* linkScopesSet */\nexport const a = settingsGetter; export const b = resecretPut;';
+    for (const f of STATE_METHOD_FILES) {
+      expect(definitionCountProblems(withAppended(f, harmless), S1A_STATE_METHOD_DEFINITION_COUNTS), f).toEqual([]);
+      expect(definitionCountProblems(withAppended(f, 'export const fwd = (s: BridgeStateApi) => s.secretGet;'), S1A_STATE_METHOD_DEFINITION_COUNTS))
+        .toEqual([`${f}: secretGet appears 2 times in its code, pinned 1`]);
+      expect(definitionCountProblems(withAppended(f, "export const fwd = (s: BridgeStateApi) => stateCall(s, 'account\\x50urge', 'x');"), S1A_STATE_METHOD_DEFINITION_COUNTS))
+        .toEqual([`${f}: accountPurge appears 2 times in its code, pinned 1`]);
+    }
+    const files = new Map(FILES);
+    files.set('src/core/state.ts', FILES.get('src/core/state.ts')!.replace(/(?<![\w$])settingsHistory(?![\w$])/g, 'renamed'));
+    expect(definitionCountProblems(files, S1A_STATE_METHOD_DEFINITION_COUNTS)).toEqual(['src/core/state.ts: settingsHistory appears 0 times in its code, pinned 1']);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
 // No server-initiated MCP messages.
 //
 // src/mcp/handler.ts creates the MCP handler with response mode 'auto': a reply is one JSON body unless the code
@@ -2474,6 +2564,7 @@ describe('reach: the handles, the inspectors and the category kit have only thei
     expect(live.has('src/categories/mail/conformance.ts')).toBe(false);
     expect(live.has('src/categories/calendar/conformance.ts')).toBe(false); // D4c-calendar: the calendar cases stay test material, as mail's
     expect([...live.keys()].filter((f) => !f.startsWith('src/'))).toEqual([]);
+    // S1a: +5 (the owner panel's page modules src/auth/pages/{accounts,activity,layout,overview,security}.ts, imported by src/auth/pages.ts).
     // D4c-calendar: +13 (the calendar call entry, category, connector and DAV protocol modules), -1 (src/calendar/caldav.ts: no longer imported, then deleted).
     // D4c-contacts: +13 (the contacts category: dto, hooks, index, inspect, module, ops/get, ops/search, ops/write; the carddav and
     // icloud-contacts connectors; the contacts and shared DAV call entries; protocols/dav/carddav), -3 (src/contacts/card-index.ts and
@@ -2481,7 +2572,8 @@ describe('reach: the handles, the inspectors and the category kit have only thei
     // CardDAV code was its last live importer, so it is no longer in the bundle)
     expect([...live.keys()].sort()).toEqual([
       'src/app.ts', 'src/auth/authorize.ts', 'src/auth/browser-js.ts', 'src/auth/edge.ts', 'src/auth/front.ts', 'src/auth/ip.ts',
-      'src/auth/link-account.ts', 'src/auth/maintenance.ts', 'src/auth/owner.ts', 'src/auth/pages.ts', 'src/auth/passkey.ts', 'src/auth/provider.ts',
+      'src/auth/link-account.ts', 'src/auth/maintenance.ts', 'src/auth/owner.ts', 'src/auth/pages.ts', 'src/auth/pages/accounts.ts', 'src/auth/pages/activity.ts', 'src/auth/pages/layout.ts',
+      'src/auth/pages/overview.ts', 'src/auth/pages/security.ts', 'src/auth/passkey.ts', 'src/auth/provider.ts',
       'src/auth/session.ts', 'src/auth/setup.ts', 'src/auth/token-guard.ts',
       'src/categories/calendar/dto.ts', 'src/categories/calendar/entry.ts', 'src/categories/calendar/hooks.ts', 'src/categories/calendar/inspect.ts', 'src/categories/calendar/module.ts',
       'src/categories/calendar/ops/get.ts', 'src/categories/calendar/ops/list.ts', 'src/categories/calendar/ops/write.ts',
@@ -2521,7 +2613,7 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       'src/protocols/mime/parse.ts', 'src/protocols/smtp/client.ts', 'src/protocols/vcard/vcard-map.ts', 'src/protocols/vcard/vcard.ts',
       'src/state/bridge-state.ts', 'src/state/state-keys.ts',
     ]);
-    expect(live.size).toBe(160); // D6c (confirmed by the test run: 166 - the service registry - the five facade shims src/{mail/service,linked/graph,linked/gmail,calendar/service,contacts/service}.ts). Before D6c, D6b stage 2: + 5 (gateway/{cursors,fanout,quotas,resolve}.ts, mcp/tools/accounts.ts). D6b stage 1: 157 + 7 (gateway/tools and the entry and tools of the three categories) - 3 (src/mcp/tools/{mail,calendar,contacts}.ts: no longer imported by live code); the facade shims and the service registry were still in the bundle until D6c
+    expect(live.size).toBe(165); // S1a: 160 + the five owner panel page modules src/auth/pages/*.ts. D6c (confirmed by the test run: 166 - the service registry - the five facade shims src/{mail/service,linked/graph,linked/gmail,calendar/service,contacts/service}.ts). Before D6c, D6b stage 2: + 5 (gateway/{cursors,fanout,quotas,resolve}.ts, mcp/tools/accounts.ts). D6b stage 1: 157 + 7 (gateway/tools and the entry and tools of the three categories) - 3 (src/mcp/tools/{mail,calendar,contacts}.ts: no longer imported by live code); the facade shims and the service registry were still in the bundle until D6c
   });
 
   it('flags a value import of a pinned module from any other file, in every form, and accepts type-only imports and listed importers', () => {

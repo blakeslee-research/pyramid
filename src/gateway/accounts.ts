@@ -243,8 +243,9 @@ export function opEnabled(vb: VisibleBinding, op: OpClass): boolean {
   return ops !== null && typeof ops === 'object' && hasOwn(ops, op) && ops[op] === true;
 }
 
-/** What bindingStatus reads from the Durable Object, at most once each per call (accountsListView shares it). */
-interface StatusReads {
+/** What bindingStatus reads from the Durable Object, at most once each per call (accountsListView shares it). Exported so a
+ *  caller that already holds the answers (the owner panel's pages) passes them explicitly instead of a partial state object. */
+export interface StatusReads {
   circuitOpen(): Promise<boolean>;
   linked(): Promise<ReadonlySet<string>>;
 }
@@ -292,7 +293,13 @@ export async function bindingStatus(deps: Pick<AppDeps, 'env' | 'cfg' | 'state'>
 /** bindingStatus of each binding, the Durable Object read at most once per kind for all of them (account_info: one
  *  linkList per call, as before D6b). Each entry is the status, or null when its read failed. */
 export async function bindingStatuses(deps: Pick<AppDeps, 'env' | 'cfg' | 'state'>, vbs: readonly VisibleBinding[]): Promise<(BindingStatus | null)[]> {
-  const reads = statusReads(deps);
+  return bindingStatusesWith(deps, vbs, statusReads(deps));
+}
+
+/** bindingStatuses with the Durable Object reads supplied by the caller (each is called at most once per binding and should
+ *  share its answer): no state object is needed, so a status that needs a new read fails to compile here instead of quietly
+ *  reading as "could not be worked out". An entry is null when its read failed. */
+export async function bindingStatusesWith(deps: Pick<AppDeps, 'env' | 'cfg'>, vbs: readonly VisibleBinding[], reads: StatusReads): Promise<(BindingStatus | null)[]> {
   return Promise.all(vbs.map((vb) => statusWith(deps, vb, reads).catch((): null => null)));
 }
 

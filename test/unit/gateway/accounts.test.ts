@@ -441,7 +441,8 @@ describe('src/gateway/contract.ts', () => {
 // synthesized live shape. In D6b every live grant is `{tags: '*'}`; the filtering is proven here before D7a narrows it.
 import { M365_VARS, STRONG_KEY, WORKED_EXAMPLE, WORKED_EXAMPLE_SECRETS, clone } from '../config/helpers';
 import {
-  accountsListView, bindingStatus, opEnabled, visibleBindings, type GrantView, type VisibleBinding,
+  accountsListView, bindingStatus, bindingStatuses, bindingStatusesWith, opEnabled, visibleBindings, type GrantView, type StatusReads,
+  type VisibleBinding,
 } from '../../../src/gateway/accounts';
 import { FakeState } from '../../fakes/fake-state';
 
@@ -592,6 +593,35 @@ describe('D6b bindingStatus and accountsListView', () => {
     const weakCfg = parseConfig(weakEnv);
     const weak = visibleBindings({ env: weakEnv, cfg: weakCfg }, ALL, 'mail').find((v) => v.account === 'm365');
     if (weak !== undefined) expect(await bindingStatus({ env: weakEnv, cfg: weakCfg, state }, weak)).toBe('config_problem');
+  });
+
+  it('bindingStatusesWith: statuses from reads the caller supplies (no state object), each read asked only when needed; bindingStatuses is the same', async () => {
+    const vars = { ...M365_VARS, M365_CLIENT_SECRET: 'm365-secret-value' } as Partial<Env>;
+    const env = testEnv({ ...vars, LINKED_TOKEN_KEY: STRONG_KEY } as Partial<Env>);
+    const cfg = parseConfig(env);
+    const vbs = visibleBindings({ env, cfg }, ALL);
+    const calls = { circuit: 0, linked: 0 };
+    const reads = (open: boolean, linked: string[]): StatusReads => ({
+      circuitOpen: async () => { calls.circuit++; return open; },
+      linked: async () => { calls.linked++; return new Set(linked); },
+    });
+    const closed = await bindingStatusesWith({ env, cfg }, vbs, reads(false, []));
+    const statusOf = (r: (string | null)[], account: string, category: string): string | null => r[vbs.findIndex((v) => v.account === account && v.category === category)] ?? null;
+    expect(statusOf(closed, 'icloud', 'mail')).toBe('ok');
+    expect(statusOf(closed, 'm365', 'mail')).toBe('not_linked');
+    // Each read is made through the object the caller passed, once per binding that needs it (the caller's one-shot wrapper shares it).
+    expect(calls.circuit).toBe(vbs.filter((v) => v.account === 'icloud').length);
+    expect(calls.linked).toBe(vbs.filter((v) => v.binding.connector === 'graph-mail' || v.binding.connector === 'gmail-mail').length);
+    expect(statusOf(await bindingStatusesWith({ env, cfg }, vbs, reads(true, ['m365'])), 'icloud', 'mail')).toBe('circuit_open');
+    expect(statusOf(await bindingStatusesWith({ env, cfg }, vbs, reads(false, ['m365'])), 'm365', 'mail')).toBe('ok');
+    // A read that fails marks only the bindings that needed it as null (could not be worked out), the rest keep their status.
+    const broken = await bindingStatusesWith({ env, cfg }, vbs, { ...reads(false, []), linked: async () => { throw new Error('down'); } });
+    expect(statusOf(broken, 'm365', 'mail')).toBeNull();
+    expect(statusOf(broken, 'icloud', 'mail')).toBe('ok');
+    // bindingStatuses (the state-object form) answers exactly the same.
+    const state = new FakeState();
+    await state.linkPut('m365', 'microsoft', 'me@corp.example', `s1.${'A'.repeat(16)}.${'B'.repeat(40)}`, ['mail.read']);
+    expect(await bindingStatuses({ env, cfg, state }, vbs)).toEqual(await bindingStatusesWith({ env, cfg }, vbs, reads(false, ['m365'])));
   });
 
   it('a binding whose policy cannot be resolved is config_problem', async () => {

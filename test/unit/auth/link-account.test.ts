@@ -93,8 +93,8 @@ describe('the interim link flow (linking returns in a later update)', () => {
 
   it('the owner page offers no Link button and says linking returns in a later update', async () => {
     const { b } = await owner();
-    const html = await ownerHtml(b);
-    expect(html).toContain('Linked work accounts');
+    const html = await ownerHtml(b, '/owner/accounts');
+    expect(html).toContain('Work sign-ins');
     expect(html).toContain('Linking returns in a later update.');
     expect(html).not.toContain('/owner/link/start');
     expect(html).toContain(`<code>${M365_ADDRESS}</code>`);
@@ -107,20 +107,20 @@ describe('unlinking (the per-account links table)', () => {
   it('deletes the link through linkDelete at once; unknown and absent accounts change nothing', async () => {
     const { h, fake, b } = await owner();
     await linkDirect(h.env, h.state, fake, 'gmail');
-    expect(await ownerHtml(b)).toContain(`linked as <code>${GMAIL_ADDRESS}</code>`);
+    expect(await ownerHtml(b, '/owner/accounts')).toContain(`linked as <code>${GMAIL_ADDRESS}</code>`);
     const res = await ownerAction(b, 'linked-unlink', { provider: 'gmail' });
-    expect(res.headers.get('Location')).toBe(`${ORIGIN}/owner?notice=unlinked-gmail`);
+    expect(res.headers.get('Location')).toBe(`${ORIGIN}/owner/accounts?notice=unlinked-gmail`);
     expect(await h.state.linkGet('gmail')).toBeNull();
     expect(h.state.calls.filter((c) => c.method === 'linkDelete').map((c) => c.args[0])).toEqual(['gmail']);
-    expect((await ownerAction(b, 'linked-unlink', { provider: 'gmail' })).headers.get('Location')).toBe(`${ORIGIN}/owner?notice=unlink-none`);
-    expect((await ownerAction(b, 'linked-unlink', { provider: 'icloud' })).headers.get('Location')).toBe(`${ORIGIN}/owner?notice=link-invalid`);
+    expect((await ownerAction(b, 'linked-unlink', { provider: 'gmail' })).headers.get('Location')).toBe(`${ORIGIN}/owner/accounts?notice=unlink-none`);
+    expect((await ownerAction(b, 'linked-unlink', { provider: 'icloud' })).headers.get('Location')).toBe(`${ORIGIN}/owner/accounts?notice=link-invalid`);
     expect(h.state.callCount('linkedDelete')).toBe(0);
   });
 
   it('Unlink still needs the CSRF token, our Origin and an unused action token', async () => {
     const { h, fake, b } = await owner();
     await linkDirect(h.env, h.state, fake, 'm365');
-    const html = await ownerHtml(b);
+    const html = await ownerHtml(b, '/owner/accounts');
     const form = { csrf: csrfFrom(html), at: actionTokenFrom(html), action: 'linked-unlink', provider: 'm365' };
     expect((await b.postForm('/owner/action', { ...form, csrf: 'wrong' })).status).toBe(403);
     expect((await b.postForm('/owner/action', form, { origin: 'https://evil.example' })).status).toBe(403);

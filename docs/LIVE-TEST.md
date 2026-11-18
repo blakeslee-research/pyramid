@@ -65,13 +65,13 @@ Source of the **Expected** results: the route table and the edge guard in the de
 
 - [ ] **2.1 Enroll the first passkey** (also settles U-12: the WebAuthn library on the Workers runtime)
   - **Do:** follow [DEPLOY.md](DEPLOY.md) step 10.
-  - **Expected:** your browser asks for your biometric or PIN; enrollment succeeds and you land on `/owner` with the notice "Passkey enrolled. Add a second passkey now…".
+  - **Expected:** your browser asks for your biometric or PIN; enrollment succeeds and you land on the Security page (`/owner/security`) with the notice "Passkey enrolled. Add a second passkey now…".
   - **If it fails:** "The setup token is wrong." with the right token means the token is missing, weak (look for `setup_token_weak` on the owner page later, or a `setup` log line with that reason) or already used; set a new one with `openssl rand -base64 36`. "The passkey prompt was cancelled or failed." straight away means the authenticator cannot create a discoverable passkey; use another one. An error after a successful browser prompt points to the WebAuthn library on the runtime (U-12). Its fallback is a code change (WebCrypto verification); report it.
   - Observed: ______________________________
 
 - [ ] **2.2 Enroll a second passkey**
-  - **Do:** on `/owner`, **Add a passkey** on a different authenticator. Then **Sign out** and sign in again with each passkey in turn.
-  - **Expected:** both sign in; the owner page lists two passkeys, each with a **Delete** button, and the one-passkey warning is gone. With only one passkey there is no **Delete** button.
+  - **Do:** on the Security page (`/owner/security`), **Add a passkey** on a different authenticator. Then **Sign out** and sign in again with each passkey in turn.
+  - **Expected:** both sign in; the Security page lists two passkeys, each with a **Delete** button, and the one-passkey warning is gone. With only one passkey there is no **Delete** button.
   - **If it fails:** keep one working passkey; delete nothing until both work.
   - Observed: ______________________________
 
@@ -88,7 +88,7 @@ Source of the **Expected** results: the route table and the edge guard in the de
   - Observed: ______________________________
 
 - [ ] **2.5 Kill switch toggles** (the 503 itself is checked in 7.3, because your own IP gets 403 before the kill switch matters)
-  - **Do:** on `/owner`, kill switch **Turn ON** and confirm; check the page shows it on; then **Turn off**.
+  - **Do:** on the Overview page (`/owner`), kill switch **Turn ON** and confirm; check the page shows it on; then **Turn off**.
   - **Expected:** the state changes and persists across reloads; the owner page keeps working while it is on.
   - **If it fails:** use the hard switch (`BRIDGE_DISABLED`) and report.
   - Observed: ______________________________
@@ -100,7 +100,7 @@ Source of the **Expected** results: the route table and the edge guard in the de
   - Observed: ______________________________
 
 - [ ] **2.7 A resubmitted owner form changes nothing (409)**
-  - **Do:** on `/owner`, click **Create OAuth client** and confirm (this is also step 3.1, so store the id and secret now). On the "OAuth client created" page, reload and confirm the browser's resubmission prompt.
+  - **Do:** on the Security page (`/owner/security`), click **Create OAuth client** and confirm (this is also step 3.1, so store the id and secret now). On the "OAuth client created" page, reload and confirm the browser's resubmission prompt.
   - **Expected:** a 409 page: "This owner form was already submitted, so nothing was changed this time. If you just created or rotated the OAuth client, the client ID and secret you were shown are still the current ones. …". No new secret is shown; the owner page still shows the same client ID.
   - **If it fails:** a second client created by the reload: report it, and use the newest id and secret.
   - Observed: ______________________________
@@ -109,7 +109,7 @@ Source of the **Expected** results: the route table and the edge guard in the de
 
 - [ ] **3.1 Create the OAuth client and arm** (prerequisite for U-1)
   - **Do:** [DEPLOY.md](DEPLOY.md) steps 11 and 12 (`own` mode): **Create OAuth client** (done in 2.7), store the id and secret in a password manager, **Connect Claude now**.
-  - **Expected:** id and secret shown once; the owner page shows "Armed until …", about 10 minutes ahead.
+  - **Expected:** id and secret shown once; the Overview page shows "Armed until …", about 10 minutes ahead.
   - **If it fails:** report it.
   - Observed: ______________________________
 
@@ -141,7 +141,7 @@ Source of the **Expected** results: the route table and the edge guard in the de
 
 - [ ] **3.6 Token exchange works with the client secret** (SEC-12)
   - **Do:** arm, connect again, then from Claude call `account_info`.
-  - **Expected:** a result. The owner page lists **one** grant (a new connection replaces the previous one).
+  - **Expected:** a result. The Security page lists **one** grant (a new connection replaces the previous one).
   - **If it fails:** 401 `invalid_client` at `/token` means a wrong id or secret (rotate and re-add); 401 `invalid_token` on `/mcp` means a client mismatch.
   - Observed: ______________________________
 
@@ -310,7 +310,7 @@ Use a test calendar, and a second calendar that you share with another person or
   - Observed: ______________________________
 
 - [ ] **5.7 The backup appears on `/owner` and re-imports**
-  - **Do:** update one test event and delete another (scope `all`). Sign in to `/owner`, find the backups, **Download** them, and import the `.ics` files into Calendar.
+  - **Do:** update one test event and delete another (scope `all`). Sign in to `/owner/activity`, find the backups (under **Backups**), **Download** them, and import the `.ics` files into Calendar.
   - **Expected:** one backup per overwrite or delete (matching `backupId` in the tool result and `b<id>` in the audit row); the files are named `backup-<id>.ics`; importing restores the previous version. `usageToday.deletes` went up by one for the scope-`all` delete. The storage line under the backups shows the count and bytes.
   - **If it fails:** a missing backup is a failure of the safety net; stop deleting and report.
   - Observed: ______________________________
@@ -343,7 +343,7 @@ Use a test calendar, and a second calendar that you share with another person or
 - [ ] **5.9 After the calendar update: everything as before, nothing refused** (all calendar tools; SEC-76, SEC-86, SEC-108)
   - **Why:** since D4c-calendar ([DEPLOY.md section 23](DEPLOY.md#23-updating-a-live-deployment-d4c-calendar-calendar-category-enforcing)) the calendar tools run on the connector layer, and the request checker refuses calendar requests outside its declared list instead of only logging them. Nothing you see should change, apart from the rare refusals that DEPLOY.md section 23 lists under "What changes for the caller" (a cached home of another shape, an id or calendar name the guards refuse, a redirected write, a C1 control in an entity tag, an event body with a hidden line break before an attendee line, a line over 100 parameters or an email alarm left over from the old code).
   - **Do:** before the update, save a calendar listing; after it, list calendars and compare; list one month; open a recurring event and one occurrence; create, move and delete a test event; change and delete one occurrence of a weekly test series, then delete the series. Optionally, accept an invitation from an allowlisted organizer (5.6), the one tool your scripted test of 2026-11-15 did not cover.
-  - **Expected:** every result as before the update; one backup per change and delete on `/owner`; in `wrangler tail`, no `"event":"upstream"` line with a calendar `"route"` and a `"code"` such as `route_refused` or `host_refused`.
+  - **Expected:** every result as before the update; one backup per change and delete under **Backups** on `/owner/activity`; in `wrangler tail`, no `"event":"upstream"` line with a calendar `"route"` and a `"code"` such as `route_refused` or `host_refused`.
   - **If it fails:** a calendar call that worked before now fails, or such a refusal line appears: roll back as DEPLOY.md section 23 says and report the line.
   - **Never exercised on the live deployment yet:** `calendar_respond`, a real send, a message over 4 MiB, and linked work accounts. The first has the optional check above; the others are recorded as owed in [GATEWAY-CONTRACTS.md C§23.13](GATEWAY-CONTRACTS.md#c2313-open-notes-and-what-this-step-does-not-close).
   - Observed: ______________________________
@@ -381,7 +381,7 @@ Use disposable contacts, ideally one created in Apple Contacts with a custom lab
   - Observed: ______________________________
 
 - [ ] **6.5 Delete a contact and restore it from its backup** (`contacts_delete`)
-  - **Do:** delete the disposable contact, **Download** its backup (`backup-<id>.vcf`) on `/owner`, and import it into Contacts.
+  - **Do:** delete the disposable contact, **Download** its backup (`backup-<id>.vcf`) under **Backups** on `/owner/activity`, and import it into Contacts.
   - **Expected:** the contact disappears; a `.vcf` backup is available; importing restores it with its details.
   - **If it fails:** a missing backup is a safety-net failure; stop deleting and report.
   - Observed: ______________________________
@@ -415,7 +415,7 @@ Use disposable contacts, ideally one created in Apple Contacts with a custom lab
   - Observed: ______________________________
 
 - [ ] **7.4 Kill switch while Duet is mid-session** (U-2)
-  - **Do:** while a session is active, **Turn ON** the kill switch on `/owner`, make a call, then **Turn off** and make another call.
+  - **Do:** while a session is active, **Turn ON** the kill switch on the Overview page (`/owner`), make a call, then **Turn off** and make another call.
   - **Expected:** while on, calls fail with 503 `temporarily_unavailable` (a `kill_switch` event in `wrangler tail`); after turning it off the **same connection recovers** without re-authorizing.
   - **If it fails:** record how Duet shows the failure and whether the connection survives.
   - Observed: ______________________________
@@ -436,18 +436,18 @@ Use disposable contacts, ideally one created in Apple Contacts with a custom lab
 
 - [ ] **8.1 A wrong app-specific password trips the circuit breaker; restoring it closes the breaker**
   - **Do:** in your own terminal run `pnpm exec wrangler secret put APPLE_APP_PASSWORD` and enter a deliberately wrong value. Make mail calls from Claude. Then run the same command and enter the **real** password again.
-  - **Expected:** calls first return `upstream_auth_failed`; after three failures in a row, `circuit_open` (no further Apple traffic; `account_info` shows `circuitOpen: true` in the account's `health`; the owner page shows the breaker **OPEN**; the log shows a `circuit` event with `reason: "opened"`). After you restore the secret, the breaker closes by itself and calls work again.
+  - **Expected:** calls first return `upstream_auth_failed`; after three failures in a row, `circuit_open` (no further Apple traffic; `account_info` shows `circuitOpen: true` in the account's `health`; the Overview page shows the breaker **OPEN**; the log shows a `circuit` event with `reason: "opened"`). After you restore the secret, the breaker closes by itself and calls work again.
   - **If it fails:** a breaker that stays open after the secret is restored: click **Reset** on `/owner` and record it. Do not repeat the test: each failure is a real login attempt against Apple.
   - Observed: ______________________________
 
 - [ ] **8.2 Revoking one grant forces re-authorization with arming**
-  - **Do:** on `/owner`, click **Revoke** on the grant. Make a call from Claude. Reconnect once **without** arming, then arm and reconnect.
+  - **Do:** on the Security page (`/owner/security`), click **Revoke** on the grant. Make a call from Claude. Reconnect once **without** arming, then arm and reconnect.
   - **Expected:** calls fail with 401 after revocation (allow up to a few minutes: single-grant revocation relies on KV and the current access token can last until it expires); reconnecting without arming is refused after the passkey; with arming it succeeds.
   - **If it fails:** a revoked grant that still works after 15 minutes: turn on the kill switch and report.
   - Observed: ______________________________
 
 - [ ] **8.3 "Revoke all grants" is immediate**
-  - **Do:** with a working connection, click **Revoke all grants** on `/owner`, then immediately make a call from Claude.
+  - **Do:** with a working connection, click **Revoke all grants** on the Security page (`/owner/security`), then immediately make a call from Claude.
   - **Expected:** the call fails with 401 (`invalid_token`) at once; `wrangler tail` shows an `auth_reject` with `reason: "grant_stale"`. Arm and reconnect, and calls work again.
   - **If it fails:** a call that still works after "Revoke all grants": turn on the kill switch and report.
   - Observed: ______________________________
@@ -485,8 +485,8 @@ Run these for each provider you set up in [DEPLOY.md §14](DEPLOY.md#14-optional
 > **Interim: linking is paused.** In this update the owner link routes refuse with "Linking a work account returns in a later update. Nothing was linked.", the owner page shows each provider's link status and offers **Unlink** only, and nothing is linked on the live deployment. Steps 10.1 to 10.3 (and any step that says to link or re-link) are not currently available; keep them for when per-account linking returns. Until then, the only check here is that the owner page shows each configured provider as not linked and that the link routes refuse.
 
 - [ ] **10.1 Linking works in your organization** (U-21, U-23)
-  - **Do:** on `/owner`, **Link** the account, sign in with your work account, approve, then **Finish linking**.
-  - **Expected:** the owner page shows **linked as** your work address. The Finish linking page submits without a "Cross-origin request refused" error.
+  - **Do:** on the Accounts page (`/owner/accounts`), **Link** the account, sign in with your work account, approve, then **Finish linking**.
+  - **Expected:** the Accounts page shows **linked as** your work address. The Finish linking page submits without a "Cross-origin request refused" error.
   - **If it fails:** "Need admin approval" or a Google "access blocked" page: ask an administrator to grant consent (Microsoft) or trust the client ID (Workspace API controls). A "Cross-origin request refused" page: record the browser and its version.
   - Observed: ______________________________
 
@@ -571,6 +571,36 @@ Run these once after the D6b deploy ([DEPLOY.md section 26](DEPLOY.md#26-updatin
   - **Do:** search the captured output and the dashboard logs of 11.1 to 11.5 for `"event":"internal_error"`, `"code":"internal"`, `state_method_missing`, `route_refused` and `connector_error`.
   - **Expected:** none. Each step shows its `"event":"tool_call"` line with `"code":"ok"` except the deliberate refusals (11.3, 11.4: `stale_id`, `invalid_input`).
   - **If it fails:** copy each line with its time and the call that produced it, and report it; roll back if a check above failed because of it.
+  - Observed: ______________________________
+
+---
+
+## 12. The four-page owner panel (S1a)
+
+Run these once after the S1a deploy ([DEPLOY.md section 28](DEPLOY.md#28-updating-a-live-deployment-s1a-storage-and-the-four-page-owner-panel)). They only look at the panel; nothing changes what Claude sees.
+
+- [ ] **12.1 The four pages open and the schema is v6**
+  - **Do:** sign in at `/owner/login` with a passkey, then click **Accounts**, **Activity**, **Security** and **Overview** in the navigation bar.
+  - **Expected:** each page opens and marks itself in the bar. At the bottom of Overview the line reads `Storage schema v6 (oldest compatible code: v3; this code: v6)`.
+  - **If it fails:** a page that says a part is "unavailable" while the rest works is a read that failed just now: reload; if it persists, look for an `"event":"owner_action"` warn line in `wrangler tail`. A blank error page or an `internal_error` on a `/owner` route: roll back (DEPLOY.md section 28).
+  - Observed: ______________________________
+
+- [ ] **12.2 The iCloud account card**
+  - **Do:** open **Accounts**.
+  - **Expected:** one card for `icloud` with the status **OK**, its mail, calendar and contacts services with the abilities you configured, "read-only" or "draft-only" if you set them, and under **Used today** either "nothing is counted" or one line per daily limit you set (for example "0 of 5 drafts"). If you have a daily limit, make one matching write from Claude (for example a draft with a limit on drafts) and reload: the count goes up by one.
+  - **If it fails:** a status of **Needs attention** says why; fix that before judging the card.
+  - Observed: ______________________________
+
+- [ ] **12.3 The Activity log and its filter**
+  - **Do:** open **Activity**. If it lists changes, choose one **Tool** and click **Filter**, then **Clear**. Edit the address bar to `/owner/activity?outcome=x%20y`.
+  - **Expected:** the list shows only that tool's rows after **Filter** and all rows after **Clear**; the page says which calls it searched ("the newest … recorded calls"). The edited address answers "That filter is not valid." and changes nothing. Reads from Claude are not in the list.
+  - **If it fails:** a list that ignores the filter, or a valid filter answered with an error, is a defect: report it.
+  - Observed: ______________________________
+
+- [ ] **12.4 Controls come back to their own page**
+  - **Do:** on Overview, **Turn ON** the kill switch and **Turn off** again; on Security, open the grants list.
+  - **Expected:** after each button you are back on the page it lives on, with a one-line notice; Security lists your passkeys, the OAuth client and the grants.
+  - **If it fails:** report it with the page and the button.
   - Observed: ______________________________
 
 ---

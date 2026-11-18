@@ -79,6 +79,24 @@ export interface LinkInfo { account: string; provider: LinkProvider; address: st
   updatedAt: number }
 /** `sealed`: the AES-GCM-sealed refresh token (the `s1.` form), never plaintext. */
 export interface LinkRecord extends LinkInfo { sealed: string }
+// ----- schema v6 (Run 2, deploy S1a): the settings document and the sealed panel secrets. Shipped without callers (first
+// callers in S1b); permanent once deployed. -----
+/** The head of the settings document: rev 0 with doc '' (and at 0) when nothing was ever written. `doc` is JSON text of an object. */
+export interface SettingsHead { rev: number; at: number; doc: string }
+/** settingsGet: the head, or only its rev when it equals the caller's `knownRev`. */
+export type SettingsGetResult = SettingsHead | { rev: number; unchanged: true };
+/** settingsApply: the new revision, or (compare-and-set lost) the current head rev and nothing written. */
+export type SettingsApplyResult = { ok: true; rev: number; at: number } | { ok: false; rev: number };
+/** One revision without its document: `bytes` is the document's UTF-8 length; `undoOf` the revision it undoes, if any. */
+export interface SettingsHistoryEntry { rev: number; at: number; summary: string; undoOf: number | null; bytes: number }
+/** One kept revision in full. */
+export interface SettingsRevision { rev: number; at: number; doc: string; summary: string; undoOf: number | null }
+/** A sealed secret's name and the time it was last put; never its value. */
+export interface SealedSecretInfo { name: string; at: number }
+/** accountPurge: the rows deleted per kind (`index`: card_index2 rows; `quotas`: quota rows of every window; `cache`: cache rows;
+ *  `idempotency`: the account's idempotency rows; `secrets`: its sealed secrets, `acct:<account>` and `acct:<account>:…`). */
+export interface AccountPurgeCounts { links: number; circuits: number; index: number; quotas: number; cache: number; idempotency: number;
+  secrets: number }
 
 export interface BridgeStateApi {
   getControl(): Promise<ControlState>;
@@ -197,6 +215,36 @@ export interface BridgeStateApi {
   grantViewGet(grant: string, configHash: string | null): Promise<{ configHash: string; view: string; at: number } | null>;
      // the view of (grant, configHash), or with a null configHash the grant's most recently used one; null when none.
      // A hit refreshes the row's time (`at`, returned)
+  // ----- schema v6 (Run 2, deploy S1a; first callers in S1b). Never change these ten. Every argument violation is an
+  // invalid argument (a plain Error) and nothing is written. -----
+  settingsGet(knownRev: number): Promise<SettingsGetResult>;
+     // knownRev: an integer >= -1. The head (rev 0, at 0, doc '' when never written), or { rev, unchanged: true } when the
+     // head rev equals knownRev (the document is not read out)
+  settingsApply(expectRev: number, doc: string, summary: string, undoOf: number | null): Promise<SettingsApplyResult>;
+     // compare-and-set on the head rev (expectRev an integer >= 0): a different head returns { ok: false, rev: head } and writes
+     // nothing; otherwise stores revision head + 1 and returns it with its time. doc: well-formed JSON text of an object (not an
+     // array or null), 1..1,048,576 UTF-8 bytes, never interpreted; summary: 1..1,024 characters, no control, format, separator
+     // or lone-surrogate character; undoOf: null or a revision still kept (else an invalid argument). Keeps the newest 200
+     // revisions (older ones are deleted in the same transaction)
+  settingsHistory(limit: number, beforeRev: number | null): Promise<SettingsHistoryEntry[]>;
+     // newest first, at most `limit` (1..200) revisions below beforeRev (an integer >= 0; null = from the head), no documents
+  settingsRevision(rev: number): Promise<SettingsRevision | null>;   // a kept revision in full (rev an integer >= 0), or null
+  secretPut(name: string, sealed: string): Promise<SealedSecretInfo>;
+     // stores (or replaces) a sealed value. name /^(app|tool|acct):[a-z0-9][a-z0-9:_.-]{0,94}$/; sealed: `s1.` and one or more
+     // dot-separated base64url segments, at most 16,384 characters. At most 256 rows: a NEW name beyond that is refused
+     // (throws); replacing an existing name always fits
+  secretGet(name: string): Promise<{ sealed: string; at: number } | null>;
+  secretDelete(name: string): Promise<boolean>;                   // false when there was nothing to delete
+  secretList(): Promise<SealedSecretInfo[]>;                       // names and times only, ordered by name; never a value
+  accountPurge(account: string): Promise<AccountPurgeCounts>;
+     // a config account id other than `icloud` (refused: invalid argument): deletes, in ONE transaction, its links and
+     // circuits rows, its card_index2 rows, its quota rows (`<action>@a:<account>`, `imap-logins@a:<account>`) and its cache
+     // rows (`c:<account>:…`), its sealed secrets (`acct:<account>`, `acct:<account>:…`) and its idempotency rows
+     // (`<tool>:<account>:<key>`: an account id removed and created again must never replay the old account's stored result);
+     // returns the counts. Audit and backup rows, leases and paging cursors are kept
+  linkScopesSet(account: string, linkId: string, scopes: string[]): Promise<boolean>;
+     // replaces the granted scopes (as linkPut: 1-32 scopes, sorted and de-duplicated; a hole, an inherited entry or a
+     // non-plain array is an invalid argument) only while link `linkId` is still the account's current one; false otherwise
 }
 
 export const STATE_OBJECT_NAME = 'bridge-state-v1';

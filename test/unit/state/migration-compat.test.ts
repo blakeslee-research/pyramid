@@ -3,7 +3,7 @@
 // object's own transaction with MIGRATIONS.slice(0, k), or with a synthetic, re-runnable, additive migration NEXT =
 // SCHEMA_VERSION + 1 on top of the shipped code). Each test uses its own Durable Object. The D2 -> D3 -> D2 -> D3
 // rehearsal with the frozen D2 class is in rollback-d3.test.ts; schema v5 itself (D4c-0b) is pinned here and in
-// mail-remove.test.ts.
+// mail-remove.test.ts; schema v6 (Run 2 S1a: settings_revs, sealed_secrets) here and in rollback-d6c.test.ts.
 import { evictDurableObject, runInDurableObject } from 'cloudflare:test';
 import { describe, expect, it } from 'vitest';
 import { MIGRATIONS, SCHEMA_VERSION, migrateSchema, type MigrationStep } from '../../../src/state/bridge-state';
@@ -32,12 +32,27 @@ const V5_STEPS: readonly MigrationStep[] = [
   { addColumn: ['control', 'mail_remove_to', "TEXT NOT NULL DEFAULT 'archive'"] },
   `INSERT INTO schema_meta (k, v) VALUES ('min_reader', 3) ON CONFLICT (k) DO NOTHING`,
 ];
+/** The exact v6 steps (Run 2 deploy S1a): two shape-checked tables, then min_reader kept at 3. */
+const V6_STEPS: readonly MigrationStep[] = [
+  `CREATE TABLE IF NOT EXISTS settings_revs (rev INTEGER PRIMARY KEY, at INTEGER NOT NULL, doc TEXT NOT NULL, summary TEXT NOT NULL,
+      undo_of INTEGER)`,
+  { checkTable: ['settings_revs', [['rev', 'INTEGER', 0, null, 1], ['at', 'INTEGER', 1, null, 0], ['doc', 'TEXT', 1, null, 0],
+    ['summary', 'TEXT', 1, null, 0], ['undo_of', 'INTEGER', 0, null, 0]]] },
+  `CREATE TABLE IF NOT EXISTS sealed_secrets (name TEXT PRIMARY KEY, sealed TEXT NOT NULL, at INTEGER NOT NULL)`,
+  { checkTable: ['sealed_secrets', [['name', 'TEXT', 0, null, 1], ['sealed', 'TEXT', 1, null, 0], ['at', 'INTEGER', 1, null, 0]]] },
+  `INSERT INTO schema_meta (k, v) VALUES ('min_reader', 3) ON CONFLICT (k) DO NOTHING`,
+];
+/** The two statements a { checkTable } step executes (a mismatch throws after the second). */
+const CHECK_TABLE_STATEMENTS = [
+  `SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?`,
+  'SELECT name, type, "notnull", dflt_value, pk FROM pragma_table_info(?) ORDER BY cid',
+];
 /** The store this code leaves behind. */
 const META_NOW = [{ k: 'min_reader', v: 3 }, { k: 'version', v: SCHEMA_VERSION }];
 
-/** The statements migrateSchema executes for these steps (a guarded addColumn reads pragma_table_info first). */
+/** The statements migrateSchema executes for these steps (a guarded addColumn reads pragma_table_info first; a checkTable runs two reads). */
 function executed(steps: readonly MigrationStep[], absent: boolean): string[] {
-  return steps.flatMap((s) => typeof s === 'string' ? [s] : [
+  return steps.flatMap((s) => typeof s === 'string' ? [s] : 'checkTable' in s ? CHECK_TABLE_STATEMENTS : [
     'SELECT 1 AS x FROM pragma_table_info(?) WHERE name = ?', ...(absent ? [`ALTER TABLE ${s.addColumn[0]} ADD COLUMN ${s.addColumn[1]} ${s.addColumn[2]}`] : []),
   ]);
 }
@@ -111,15 +126,17 @@ async function rejection(p: Promise<unknown>): Promise<unknown> {
 const V3_TABLES = ['control', 'claims', 'challenges', 'lockouts', 'lockout_failures', 'credentials', 'sessions', 'leases', 'quotas',
   'idem', 'cache', 'card_index', 'audit', 'backups', 'backup_chunks', 'linked_accounts'];
 const V4_TABLES = ['circuits', 'links', 'card_index2', 'cursors', 'grant_views'];
+const V6_TABLES = ['settings_revs', 'sealed_secrets'];
 const V4_STEP = /^(CREATE (TABLE|INDEX) IF NOT EXISTS|INSERT .* ON CONFLICT \(k\) DO NOTHING)/;
 
-/** Takes a fresh store back to exactly a v4 store: the v5 column removed, the version row back to 4 (min_reader 3 kept). */
+/** Takes a fresh store back to exactly a v4 store: the v5 column and the two v6 tables removed, the version row back to 4 (min_reader 3 kept). */
 function toV4(st: DurableObjectState): void {
   st.storage.sql.exec('ALTER TABLE control DROP COLUMN mail_remove_to');
+  for (const t of V6_TABLES) st.storage.sql.exec(`DROP TABLE ${t}`);
   setMeta(st, { version: 4, min_reader: 3 });
 }
 
-/** Takes a fresh store back to exactly a v3 store: the v5 column, the v4 tables and columns and the min_reader row removed. */
+/** Takes a fresh store back to exactly a v3 store: the v6 tables, the v5 column, the v4 tables and columns and the min_reader row removed. */
 function toV3(st: DurableObjectState): void {
   toV4(st);
   for (const t of V4_TABLES) st.storage.sql.exec(`DROP TABLE ${t}`);
@@ -134,13 +151,13 @@ function controlRow(st: DurableObjectState): Record<string, SqlStorageValue> {
 }
 
 describe('tolerant schema reader (SEC-91)', () => {
-  it('the shipped code is schema v5; v1-v3 are plain statements and every v4 and v5 step is re-runnable', () => {
-    expect(SCHEMA_VERSION).toBe(5);
-    expect(MIGRATIONS.length).toBe(5);
+  it('the shipped code is schema v6; v1-v3 are plain statements and every v4, v5 and v6 step is re-runnable', () => {
+    expect(SCHEMA_VERSION).toBe(6);
+    expect(MIGRATIONS.length).toBe(6);
     for (const steps of MIGRATIONS.slice(0, 3)) for (const step of steps) expect(typeof step).toBe('string');
     for (const step of MIGRATIONS[3]!) {
       if (typeof step === 'string') expect(step).toMatch(V4_STEP);
-      else expect(step.addColumn[2]).toBe('TEXT');   // nullable, no DEFAULT needed
+      else expect('addColumn' in step && step.addColumn[2]).toBe('TEXT');   // nullable, no DEFAULT needed
     }
     expect(MIGRATIONS[3]!.filter((s) => typeof s !== 'string')).toEqual([{ addColumn: ['audit', 'account', 'TEXT'] }, { addColumn: ['backups', 'account', 'TEXT'] }]);
     // v4 itself records min_reader 3, as its last step, so the D2 code (three migrations) still opens the store.
@@ -148,32 +165,36 @@ describe('tolerant schema reader (SEC-91)', () => {
     // v5 is exactly one guarded column with a DEFAULT (NOT NULL is safe: the only insert into control names only `id`) and
     // the explicit min_reader 3, so the v4 code (D4c-0a) still opens the store after a one-step rollback.
     expect(MIGRATIONS[4]).toEqual(V5_STEPS);
+    // v6 is two shape-checked CREATE TABLE IF NOT EXISTS steps and the explicit min_reader 3, so the v5 code (D6c) still opens the store.
+    expect(MIGRATIONS[5]).toEqual(V6_STEPS);
+    expect(MIGRATIONS[5]!.at(-1)).toBe(`INSERT INTO schema_meta (k, v) VALUES ('min_reader', 3) ON CONFLICT (k) DO NOTHING`);
+    for (const step of MIGRATIONS[5]!) if (typeof step === 'string') expect(step).toMatch(V4_STEP);
     for (const step of MIGRATIONS[4]!) if (typeof step === 'string') expect(step).toMatch(V4_STEP);
   });
 
-  it('a fresh store migrates to the code version (every v1-v5 table and column) with min_reader 3, recorded by v4 and v5', async () => {
+  it('a fresh store migrates to the code version (every v1-v6 table and column) with min_reader 3, recorded by v4, v5 and v6', async () => {
     const s = await makeReal();
     await inObject(s, (st) => {
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 5 }]);
-      for (const t of [...V3_TABLES, ...V4_TABLES]) expect(hasTable(st, t), t).toBe(true);
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 6 }]);
+      for (const t of [...V3_TABLES, ...V4_TABLES, ...V6_TABLES]) expect(hasTable(st, t), t).toBe(true);
       expect(hasColumn(st, 'audit', 'account')).toBe(true);
       expect(hasColumn(st, 'backups', 'account')).toBe(true);
       expect(controlRow(st)).toMatchObject({ mail_remove_to: 'archive' });
     });
-    expect(await s.state.storageStats()).toMatchObject({ schemaVersion: 5, minReader: 3, codeVersion: 5 });
+    expect(await s.state.storageStats()).toMatchObject({ schemaVersion: 6, minReader: 3, codeVersion: 6 });
   });
 
   it('runs every migration on an empty store (simulated), then writes only the version (min_reader comes from v4\'s own step)', async () => {
     const s = await makeReal();
     await inObject(s, (st) => {
-      for (const t of [...V3_TABLES, ...V4_TABLES, 'schema_meta']) st.storage.sql.exec(`DROP TABLE ${t}`);
+      for (const t of [...V3_TABLES, ...V4_TABLES, ...V6_TABLES, 'schema_meta']) st.storage.sql.exec(`DROP TABLE ${t}`);
       const r = recording(st.storage.sql);
       openAs(st, MIGRATIONS, r.sql);
       expect(r.statements[0]).toBe(SCHEMA_META_CREATE);
       expect(r.statements.slice(2, -1)).toEqual(executed(MIGRATIONS.flat(), true));
       expect(r.statements.at(-1)).toMatch(/^INSERT INTO schema_meta .*MAX\(schema_meta\.v, excluded\.v\)/);
       expect(meta(st)).toEqual(META_NOW);
-      for (const t of [...V3_TABLES, ...V4_TABLES]) expect(hasTable(st, t), t).toBe(true);
+      for (const t of [...V3_TABLES, ...V4_TABLES, ...V6_TABLES]) expect(hasTable(st, t), t).toBe(true);
       expect(controlRow(st)).toMatchObject({ mail_remove_to: 'archive' });
     });
   });
@@ -272,13 +293,13 @@ describe('tolerant schema reader (SEC-91)', () => {
       toV3(st);   // back to exactly v3
       const r = recording(st.storage.sql);
       openAs(st, MIGRATIONS, r.sql);
-      // v4 then v5, in order, and nothing else.
+      // v4, v5 then v6, in order, and nothing else.
       expect(r.statements.slice(2, -1)).toEqual(executed(MIGRATIONS.slice(3).flat(), true));
-      expect(r.statements.slice(2, -1)).toEqual([...executed(MIGRATIONS[3]!, true), ...executed(V5_STEPS, true)]);
+      expect(r.statements.slice(2, -1)).toEqual([...executed(MIGRATIONS[3]!, true), ...executed(V5_STEPS, true), ...executed(V6_STEPS, true)]);
       expect(meta(st)).toEqual(META_NOW);
       for (const t of V4_TABLES) expect(hasTable(st, t), t).toBe(true);
       expect(controlRow(st)).toMatchObject({ oauth_client_id: 'kept', mail_remove_to: 'archive' });
-      // Older code (v3) on this v5 store, allowed by min_reader 3: opens, writes nothing, and the version stays 5.
+      // Older code (v3) on this v6 store, allowed by min_reader 3: opens, writes nothing, and the version stays 6.
       const old = recording(st.storage.sql);
       openAs(st, MIGRATIONS.slice(0, 3), old.sql);
       expect(old.rowsWritten()).toBe(0);
@@ -296,7 +317,7 @@ describe('tolerant schema reader (SEC-91)', () => {
       expect(hasColumn(st, 'control', 'mail_remove_to')).toBe(false);
       const before = controlRow(st);
       const r = recording(st.storage.sql);
-      openAs(st, MIGRATIONS, r.sql);
+      openAs(st, MIGRATIONS.slice(0, 5), r.sql);   // the v5 code (D4c-0b) opening a v4 store
       expect(r.statements.slice(2, -1)).toEqual(executed(V5_STEPS, true));
       expect(r.statements.slice(2, -1)).toEqual([
         'SELECT 1 AS x FROM pragma_table_info(?) WHERE name = ?',
@@ -316,7 +337,7 @@ describe('tolerant schema reader (SEC-91)', () => {
       toV4(st);
       setMeta(st, { version: 4 });
       openAs(st, MIGRATIONS);
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 5 }]);
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 6 }]);
       const r = recording(st.storage.sql);
       openAs(st, MIGRATIONS.slice(0, 4), r.sql);
       openAs(st, MIGRATIONS.slice(0, 3), r.sql);
@@ -324,12 +345,12 @@ describe('tolerant schema reader (SEC-91)', () => {
     });
   });
 
-  it('the v4 code (D4c-0a: the first four migrations) opens a v5 store and writes nothing; v4-era writes keep the v5 value', async () => {
+  it('the v4 code (D4c-0a: the first four migrations) opens a v6 store and writes nothing; v4-era writes keep the v5 value', async () => {
     const s = await makeReal();
     await s.state.setMailRemoveDefault('trash');
     await inObject(s, (st) => {
       const before = { meta: meta(st), control: controlRow(st) };
-      expect(before.meta).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 5 }]);
+      expect(before.meta).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 6 }]);
       const r = recording(st.storage.sql);
       openAs(st, MIGRATIONS.slice(0, 4), r.sql);
       expect(r.statements).toEqual([SCHEMA_META_CREATE, `SELECT k, v FROM schema_meta WHERE k IN ('version', 'min_reader')`]);
@@ -363,7 +384,7 @@ describe('tolerant schema reader (SEC-91)', () => {
     await reopen(s);
     await reinstallClock(s);
     await inObject(s, (st) => {
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 5 }]);
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 6 }]);
       const r = recording(st.storage.sql);
       openAs(st, MIGRATIONS, r.sql);
       expect(r.statements).toHaveLength(2);
@@ -373,7 +394,7 @@ describe('tolerant schema reader (SEC-91)', () => {
     expect(await s.state.getControl()).toMatchObject({ oauthClientId: 'cid', killSwitch: true, connectArmedUntil: null });
   });
 
-  it('a version forced back to 4 under a v5 store re-runs v5 cleanly (no ALTER), simulated and through the real constructor, keeping trash', async () => {
+  it('a version forced back to 4 under a v6 store re-runs v5 and v6 cleanly (no ALTER), simulated and through the real constructor, keeping trash', async () => {
     const s = await makeReal();
     await s.state.setMailRemoveDefault('trash');
     await inObject(s, (st) => {
@@ -381,16 +402,80 @@ describe('tolerant schema reader (SEC-91)', () => {
       st.storage.sql.exec(`UPDATE schema_meta SET v = 4 WHERE k = 'version'`);
       const r = recording(st.storage.sql);
       openAs(st, MIGRATIONS, r.sql);
-      expect(r.statements.slice(2, -1)).toEqual(executed(V5_STEPS, false));
+      expect(r.statements.slice(2, -1)).toEqual([...executed(V5_STEPS, false), ...executed(V6_STEPS, false)]);
       expect(r.statements.some((q) => q.startsWith('ALTER TABLE'))).toBe(false);
-      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 5 }]);
+      expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 6 }]);
       expect(controlRow(st)).toEqual(before);
       st.storage.sql.exec(`UPDATE schema_meta SET v = 4 WHERE k = 'version'`);
     });
     await reopen(s);
     await reinstallClock(s);
-    await inObject(s, (st) => expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 5 }]));
+    await inObject(s, (st) => expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: 6 }]));
     expect(await s.state.getMailRemoveDefault()).toBe('trash');
+  });
+
+  it('v6 on a v5 store runs only the v6 steps (two shape-checked creates and the min_reader insert), keeps every row, min_reader stays 3', async () => {
+    const s = await makeReal();
+    await s.state.setOAuthClientId('kept');
+    await s.state.setMailRemoveDefault('trash');
+    await inObject(s, (st) => {
+      for (const t of V6_TABLES) st.storage.sql.exec(`DROP TABLE ${t}`);
+      setMeta(st, { version: 5, min_reader: 3 });   // exactly the v5 store D6c leaves
+      const before = controlRow(st);
+      const r = recording(st.storage.sql);
+      openAs(st, MIGRATIONS, r.sql);
+      expect(r.statements.slice(2, -1)).toEqual(executed(V6_STEPS, true));
+      expect(r.statements.slice(2, -1).filter((q) => q.startsWith('CREATE TABLE IF NOT EXISTS'))).toHaveLength(2);
+      expect(r.statements.slice(2, -1).filter((q) => CHECK_TABLE_STATEMENTS.includes(q))).toHaveLength(4);
+      expect(meta(st)).toEqual(META_NOW);
+      for (const t of V6_TABLES) expect(hasTable(st, t), t).toBe(true);
+      expect(controlRow(st)).toEqual(before);
+    });
+    expect(await s.state.getControl()).toMatchObject({ oauthClientId: 'kept' });
+    expect(await s.state.getMailRemoveDefault()).toBe('trash');
+  });
+
+  it('the v5 code (D6c: the first five migrations) opens a v6 store holding settings and secrets, writes nothing and leaves them; forward again keeps them', async () => {
+    const s = await makeReal();
+    expect(await s.state.settingsApply(0, '{"a":1}', 'first', null)).toMatchObject({ ok: true, rev: 1 });
+    await s.state.secretPut('app:k', 's1.AAAA.BBBB');
+    await inObject(s, (st) => {
+      const before = meta(st);
+      expect(before).toEqual(META_NOW);
+      const r = recording(st.storage.sql);
+      openAs(st, MIGRATIONS.slice(0, 5), r.sql);
+      expect(r.statements).toEqual([SCHEMA_META_CREATE, `SELECT k, v FROM schema_meta WHERE k IN ('version', 'min_reader')`]);
+      expect(r.rowsWritten()).toBe(0);
+      expect(meta(st)).toEqual(before);
+    });
+    // v5-era writes (what the previous code does) neither touch nor need the two tables.
+    await s.state.setKillSwitch(true);
+    await reopen(s);
+    await reinstallClock(s);
+    await inObject(s, (st) => {
+      const r = recording(st.storage.sql);
+      openAs(st, MIGRATIONS, r.sql);
+      expect(r.statements).toHaveLength(2);
+      expect(r.rowsWritten()).toBe(0);
+    });
+    expect(await s.state.settingsGet(-1)).toMatchObject({ rev: 1, doc: '{"a":1}' });
+    expect(await s.state.secretGet('app:k')).toMatchObject({ sealed: 's1.AAAA.BBBB' });
+    expect((await s.state.getControl()).killSwitch).toBe(true);
+  });
+
+  it('a version forced back to 5 under a v6 store re-runs v6 cleanly: the checks pass on the existing tables and no row is lost', async () => {
+    const s = await makeReal();
+    await s.state.settingsApply(0, '{"a":1}', 'first', null);
+    await s.state.secretPut('app:k', 's1.AAAA.BBBB');
+    await inObject(s, (st) => {
+      st.storage.sql.exec(`UPDATE schema_meta SET v = 5 WHERE k = 'version'`);
+      const r = recording(st.storage.sql);
+      openAs(st, MIGRATIONS, r.sql);
+      expect(r.statements.slice(2, -1)).toEqual(executed(V6_STEPS, false));
+      expect(meta(st)).toEqual(META_NOW);
+      expect(st.storage.sql.exec('SELECT rev, doc FROM settings_revs').toArray()).toEqual([{ rev: 1, doc: '{"a":1}' }]);
+      expect(st.storage.sql.exec('SELECT name FROM sealed_secrets').toArray()).toEqual([{ name: 'app:k' }]);
+    });
   });
 
   it('forward, back, forward with a synthetic next migration: rows survive, the current code\'s queries agree, and it re-runs cleanly', async () => {
@@ -544,5 +629,31 @@ describe('the shipped migration entries are pinned', () => {
     v3[0] = `${first.slice(0, 1)}${first.slice(1, 2) === first.slice(1, 2).toUpperCase() ? first.slice(1, 2).toLowerCase() : first.slice(1, 2).toUpperCase()}${first.slice(2)}`;
     expect(await sha256Hex(JSON.stringify(entries))).not.toBe(pinned);
     expect(JSON.stringify(MIGRATIONS[4])).toContain('mail_remove_to');
+  });
+});
+
+// The same rule for the SIX entries of schema v6 (Run 2 deploy S1a): this pin is new, the one above stays as it was (so the
+// first five entries are pinned twice, once alone and once with v6). The next schema step appends a seventh entry and adds
+// a NEW pin for the first seven; it changes neither of these.
+describe('the shipped migration entries are pinned (six entries, v1 to v6)', () => {
+  const SHIPPED_ENTRIES_V6 = 6;
+  const SHIPPED_SHA256_V6 = '19e92636cce9bd4d9e8453cceaa0c908ab5d5e6cb81a138212798842f40b87c8';
+  async function sha256Hex(text: string): Promise<string> {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  it('the first six entries (v1 to v6) hash to the pinned value, so none of them has been edited', async () => {
+    expect(MIGRATIONS.length).toBeGreaterThanOrEqual(SHIPPED_ENTRIES_V6);
+    expect(await sha256Hex(JSON.stringify(MIGRATIONS.slice(0, SHIPPED_ENTRIES_V6)))).toBe(SHIPPED_SHA256_V6);
+  });
+
+  it('the hash changes with any character of the v6 entry (the pin has teeth), including the object steps', async () => {
+    const entries = JSON.parse(JSON.stringify(MIGRATIONS.slice(0, SHIPPED_ENTRIES_V6))) as (string | { checkTable: [string, unknown[][]] })[][];
+    const pinned = await sha256Hex(JSON.stringify(entries));
+    expect(pinned).toBe(await sha256Hex(JSON.stringify(MIGRATIONS.slice(0, SHIPPED_ENTRIES_V6))));
+    const check = entries[5]!.find((s) => typeof s !== 'string') as { checkTable: [string, unknown[][]] };
+    check.checkTable[1][1]![2] = 0;   // `at` nullable instead of NOT NULL
+    expect(await sha256Hex(JSON.stringify(entries))).not.toBe(pinned);
   });
 });

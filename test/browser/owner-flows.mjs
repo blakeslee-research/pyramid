@@ -2,8 +2,10 @@
 //
 // Drives headless Chromium with a CDP virtual authenticator against `wrangler dev` (start-worker.sh) and covers:
 // first-time setup (resident key required; a non-discoverable authenticator cannot enroll), sign-out/sign-in with
-// discoverable credentials, the owner page and every owner action (OAuth client create/rotate, single-use action
-// tokens, second passkey and its deletion, kill switch, arm/disarm, circuit reset, revoke one/all grants), complete
+// discoverable credentials, the owner panel's four pages (Overview, Accounts, Activity, Security, reached through its
+// navigation, and the activity filter) and every owner action from the page its form lives on (OAuth client
+// create/rotate, single-use action tokens, second passkey and its deletion, kill switch, arm/disarm, circuit reset,
+// revoke one/all grants), complete
 // OAuth authorization-code flows acting as Claude's client (metadata, PKCE S256, consent with a fresh passkey
 // assertion, code exchange, MCP tools/list with every family, refresh), the grants-not-valid-before epoch, the MCP
 // rate-limit keying, and the negative checks. Every page is watched for CSP violations, script errors and console
@@ -235,6 +237,11 @@ async function goto(p) {
   return r;
 }
 const dd = (label) => page.locator(`dt:text-is("${label}") + dd`);
+// The owner panel's pages (src/auth/pages/layout.ts OWNER_SECTIONS): where each owner action's form lives.
+const PANEL = { overview: '/owner', accounts: '/owner/accounts', activity: '/owner/activity', security: '/owner/security' };
+const tab = (label) => page.locator(`nav.tabs a:text-is("${label}")`);
+/** The text of the Overview's "Connect Claude" tile: its state and detail ("Armed until …" / "Not armed No connection …"). */
+const connectTile = async () => `${(await page.locator('#tile-connect .v').textContent()).trim()} ${(await page.locator('#tile-connect .muted').textContent()).trim()}`;
 function authorizeUrl(clientId, challenge, state) {
   const q = new URLSearchParams({
     response_type: 'code', client_id: clientId, redirect_uri: REDIRECT_URI, code_challenge: challenge,
@@ -286,7 +293,7 @@ async function replayForm(fields) {
   });
 }
 const mcpStatus = async (access) => (await toolsList(access)).status;
-const grantIdsOnPage = () => page.locator('h2:text-is("Grants") + table tbody tr td:first-child code').allTextContents();
+const grantIdsOnPage = () => page.locator('#grants tbody tr td:first-child code').allTextContents();
 
 let fatal = null;
 try {
@@ -339,14 +346,15 @@ try {
   await page.fill('#setup-token', SETUP_TOKEN);
   await page.fill('#passkey-name', 'Laptop');
   await page.click('#enroll');
-  await page.waitForURL(`${ORIGIN}/owner?notice=enrolled`, { timeout: 20_000 });
-  must('setup lands on /owner?notice=enrolled', true, page.url());
+  await page.waitForURL(`${ORIGIN}/owner/security?notice=enrolled`, { timeout: 20_000 });
+  must('setup lands on /owner/security?notice=enrolled', true, page.url());
   check('enrolled notice shown', ((await page.locator('#notice').textContent()) ?? '').startsWith('Passkey enrolled.'), await page.locator('#notice').textContent());
-  check('owner page warns that only one passkey is enrolled', (await page.locator('.danger').first().textContent())?.includes('Only one passkey is enrolled'));
+  check('Security page warns that only one passkey is enrolled', (await page.locator('.danger').first().textContent())?.includes('Only one passkey is enrolled'));
   const credsA = await creds(authA);
   check('one discoverable credential created for the RP ID', credsA.length === 1 && credsA[0].isResidentCredential && credsA[0].rpId === HOST,
     credsA.map((c) => ({ rpId: c.rpId, resident: c.isResidentCredential, signCount: c.signCount })));
-  check('passkey listed with its name', (await page.locator('h2:text("Passkeys") + table tbody tr td').first().textContent()) === 'Laptop');
+  await goto(PANEL.security);
+  check('passkey listed with its name (Security page)', (await page.locator('#passkeys tbody tr td').first().textContent()) === 'Laptop');
   // Enrollment is closed now, but /setup does not say so (review R-7): the same static page, and a setup attempt is
   // answered exactly like a wrong token: 403 with the same body.
   const closed = await api('GET', '/setup');
@@ -403,6 +411,45 @@ try {
   await page.waitForURL(`${ORIGIN}/owner`, { timeout: 20_000 });
   check('the same passkey as a discoverable credential signs in again', page.url() === `${ORIGIN}/owner`, page.url());
 
+  step('2c. The four pages of the owner panel, through the navigation');
+  await budget(14);
+  await goto(PANEL.overview);
+  const tabs = await page.locator('nav.tabs a').evaluateAll((as) => as.map((a) => ({ text: a.textContent, href: a.getAttribute('href'), current: a.getAttribute('aria-current') })));
+  check('the navigation lists Overview, Accounts, Activity and Security in that order, Overview marked as the current page',
+    JSON.stringify(tabs.map((t) => [t.text, t.href])) === JSON.stringify([['Overview', '/owner'], ['Accounts', '/owner/accounts'], ['Activity', '/owner/activity'], ['Security', '/owner/security']])
+      && tabs.filter((t) => t.current === 'page').map((t) => t.text).join() === 'Overview', tabs);
+  check('Overview: the accounts tile counts the one configured account and reads as a sentence ("1 account: N working")',
+    /1 account: \d+ working/.test(((await page.locator('#tile-accounts').textContent()) ?? '').replace(/\s+/g, ' ')), await page.locator('#tile-accounts').textContent());
+  for (const [label, href] of [['Accounts', PANEL.accounts], ['Activity', PANEL.activity], ['Security', PANEL.security], ['Overview', PANEL.overview]]) {
+    await tab(label).click();
+    await page.waitForURL(`${ORIGIN}${href}`);
+    check(`${label}: reached through the navigation, titled ${label}, marked as the current page`,
+      (await page.locator('h1').textContent()) === label && (await page.locator('nav.tabs a[aria-current="page"]').allTextContents()).join() === label,
+      { url: page.url(), h1: await page.locator('h1').textContent() });
+  }
+  await goto(PANEL.accounts);
+  const iCloudBadge = ((await page.locator('[data-account="icloud"] .badge').textContent()) ?? '').trim();
+  const deletesUsage = ((await page.locator('[data-account="icloud"] [data-usage="deletes"]').textContent()) ?? '').trim();
+  check('Accounts: one card for the iCloud account, a plain-language status and today\'s usage against the daily limit',
+    (await page.locator('#accounts article[data-account]').count()) === 1 && iCloudBadge === 'OK' && deletesUsage === '0 of 10 deletes',
+    { badge: iCloudBadge, deletes: deletesUsage });
+  await goto(PANEL.activity);
+  check('Activity: the filter form (a GET, no state change), the storage line and either the log or its empty state',
+    (await page.locator('form#activity-filter[method="get"]').count()) === 1 && (await page.locator('#audit-storage').count()) === 1
+      && (await page.locator('#activity, #activity-empty').count()) === 1, page.url());
+  await page.selectOption('#activity-filter select[name="outcome"]', 'failed');
+  await page.click('#activity-filter button[type="submit"]');
+  await page.waitForURL((u) => u.origin === ORIGIN && u.pathname === PANEL.activity && u.searchParams.get('outcome') === 'failed');
+  check('Activity: submitting the filter is a GET (the choice is in the query string) and the page keeps it selected',
+    (await page.locator('#activity-filter select[name="outcome"]').inputValue()) === 'failed' && !(await page.url()).includes('csrf'), page.url());
+  expectHttpErrors = true;
+  r = await goto(`${PANEL.activity}?tool=${encodeURIComponent('<script>')}`);
+  expectHttpErrors = false;
+  check('Activity: a hostile filter value is refused (400), not reflected', r.status() === 400 && !(await page.content()).includes('<script>alert'), r.status());
+  await goto(PANEL.security);
+  check('Security: the passkeys, the OAuth client and the grants',
+    (await page.locator('#passkeys').count()) === 1 && (await page.locator('#add-passkey').count()) === 1 && (await page.locator('h2:text-is("Grants")').count()) === 1, page.url());
+
   // ============================================================================================ 3. owner page
   step('3a. Create the OAuth client (single-use action token)');
   await budget(10);
@@ -429,7 +476,8 @@ try {
   check('the 409 page offers "Open the owner page"', (await page.locator('a[href="/owner"]').textContent()) === 'Open the owner page');
   await page.click('a[href="/owner"]');
   await page.waitForURL(`${ORIGIN}/owner`);
-  check('owner page shows the active client id (unchanged by the resubmission), not the secret',
+  await goto(PANEL.security);
+  check('the Security page shows the active client id (unchanged by the resubmission), not the secret',
     (await dd('Active client ID').textContent()) === clientId && !(await page.content()).includes(clientSecret));
   check('redirect URI listed', (await dd('Redirect URIs').textContent()).includes(REDIRECT_URI));
   let a;
@@ -446,39 +494,62 @@ try {
   const addOpts = page.waitForResponse((x) => x.url().endsWith('/owner/passkeys/options'));
   await page.click('#add-passkey');
   const addOptsBody = await (await addOpts).json();
-  await page.waitForURL(`${ORIGIN}/owner?notice=passkey-added`, { timeout: 20_000 });
-  check('second passkey added', (await page.locator('#notice').textContent()) === 'Passkey added.', page.url());
+  await page.waitForURL(`${ORIGIN}/owner/security?notice=passkey-added`, { timeout: 20_000 });
+  check('second passkey added, and the owner stays on the Security page', (await page.locator('#notice').textContent()) === 'Passkey added.', page.url());
   check('add-passkey options exclude the enrolled credential and require a resident key',
     addOptsBody.options?.excludeCredentials?.length === 1 && addOptsBody.options?.authenticatorSelection?.residentKey === 'required', addOptsBody.options?.excludeCredentials?.length);
-  const rows = await page.locator('h2:text("Passkeys") + table tbody tr').allTextContents();
+  const rows = await page.locator('#passkeys tbody tr').allTextContents();
   check('two passkeys listed, the one-passkey warning is gone', rows.length === 2 && (await page.locator('.danger').count()) === 0, rows);
   check('authenticator B holds one credential', (await creds(authB)).length === 1);
 
-  step('3c. Read-only capability / allowlist display');
-  const fam = await page.locator('h2:text("Capabilities") + table tbody tr').allTextContents();
-  check('seven iCloud families on and effective, the two linked work-account families off',
+  step('3c. Read-only capability / allowlist display (Accounts page; IP allowlist on Security)');
+  await budget(8);
+  await goto(PANEL.accounts);
+  const fam = await page.locator('h3:text-is("Capabilities") + .tw table tbody tr').allTextContents();
+  // Each row: a plain label, then the raw family code as secondary text, then the switch and effective state.
+  check('seven iCloud families on and effective, the two linked work-account families off, each with a plain label and its code',
     fam.length === 9 && fam.slice(0, 7).every((t) => /onon$/.test(t.replace(/\s/g, '')))
-      && fam[7].replace(/\s/g, '') === 'm365.mail.readoffoff' && fam[8].replace(/\s/g, '') === 'gmail.mail.readoffoff', fam);
-  const linkedRows = await page.locator('h2:text("Linked work accounts") + table tbody tr').allTextContents();
-  check('linked work accounts listed as not configured, with no Link button', linkedRows.length === 2
-    && linkedRows.every((t) => t.includes('not configured')) && (await page.locator('a[href^="/owner/link/start"]').count()) === 0, linkedRows);
-  const allow = await page.locator('h2:text("Outbound allowlist") + ul li').allTextContents();
+      && fam[0].replace(/\s/g, '') === 'iCloudmail:readmail.readonon' && fam[4].replace(/\s/g, '') === 'iCloudcalendar:writecalendar.writeonon'
+      && fam[7].replace(/\s/g, '') === 'Microsoft365mail:readm365.mail.readoffoff' && fam[8].replace(/\s/g, '') === 'Gmailmail:readgmail.mail.readoffoff', fam);
+  const workSignIns = await page.locator('h2:text-is("Work sign-ins") ~ p').allTextContents();
+  check('no work account is configured: the section says so, with the interim note and no Link button',
+    workSignIns.some((t) => t.includes('No work account is configured.')) && workSignIns.some((t) => t.includes('Linking returns in a later update.'))
+      && (await page.locator('a[href^="/owner/link/start"]').count()) === 0, workSignIns);
+  const allow = await page.locator('h3:text-is("Outbound allowlist") + ul li').allTextContents();
   check('outbound allowlist shows owner@icloud.com', allow.length === 1 && allow[0] === 'owner@icloud.com', allow);
-  const ipText = await page.locator('h3:text("IP allowlist") + p').textContent();
-  const cidrs = await page.locator('h3:text("IP allowlist") + p + ul li').allTextContents();
-  check('IP allowlist shown as enforced with the Anthropic ranges and the local extra', ipText === 'Enforced' && cidrs.includes('160.79.104.0/21') && cidrs.includes('153.61.208.0/20') && cidrs.includes('127.0.0.1/32'), { ipText, cidrs });
-  const limits = await page.locator('h3:text("Limits") + dl dt').allTextContents();
+  const removedMail = await page.locator('#mail-remove').getAttribute('data-mail-remove');
+  check('the removed-mail setting is on the Accounts page (Archive by default)', removedMail === 'archive', removedMail);
+  const limits = await page.locator('h3:text-is("Limits") + .panel dl dt').allTextContents();
   check('limits and owner time zone shown', limits.length >= 8 && (await dd('Owner time zone').textContent()) === 'Europe/Berlin', limits);
   // start-worker.sh sets only LIMIT_DELETES_PER_DAY=10; every other daily cap is unset (wrangler.jsonc ships none).
+  // Each limit's term is a plain label with the raw key as secondary text (a span inside the dt).
+  const limitLabels = {
+    sendPerDay: 'Sends per day', draftsPerDay: 'Drafts per day', mailUpdatesPerDay: 'Mail changes per day', mailTrashPerDay: 'Messages moved to Trash per day',
+    calendarWritesPerDay: 'Calendar changes per day', contactWritesPerDay: 'Contact changes per day', deletesPerDay: 'Deletes per day', imapMaxConnections: 'Mail connections at once',
+  };
   const capText = {};
-  for (const k of ['sendPerDay', 'draftsPerDay', 'mailUpdatesPerDay', 'mailTrashPerDay', 'calendarWritesPerDay', 'contactWritesPerDay', 'deletesPerDay', 'imapMaxConnections']) {
-    capText[k] = await dd(k).textContent();
+  const capTerm = {};
+  for (const k of Object.keys(limitLabels)) {
+    capText[k] = await page.locator(`dt:has(span.mono:text-is("${k}")) + dd`).textContent();
+    capTerm[k] = ((await page.locator(`dt:has(span.mono:text-is("${k}"))`).textContent()) ?? '').replace(/\s+/g, ' ').trim();
   }
-  check('unset daily caps show "no daily cap"; the one set shows its number; IMAP connections unchanged',
+  check('unset daily caps show "no daily cap"; the one set shows its number; IMAP connections unchanged; each limit has a plain label and its key',
     ['sendPerDay', 'draftsPerDay', 'mailUpdatesPerDay', 'mailTrashPerDay', 'calendarWritesPerDay', 'contactWritesPerDay'].every((k) => capText[k] === 'no daily cap')
-      && capText.deletesPerDay === '10' && capText.imapMaxConnections === '2', capText);
-  check('no forms change capabilities or the allowlist', (await page.locator('form input[name="action"]').evaluateAll((els) => els.map((e) => e.value)))
+      && capText.deletesPerDay === '10' && capText.imapMaxConnections === '2'
+      && Object.entries(limitLabels).every(([k, label]) => capTerm[k] === `${label} ${k}`), { capText, capTerm });
+  const accountsActions = await page.locator('form input[name="action"]').evaluateAll((els) => els.map((e) => e.value));
+  await goto(PANEL.security);
+  const ipText = await page.locator('h2:text("IP allowlist") + p').textContent();
+  const cidrs = await page.locator('h2:text("IP allowlist") + p + ul li').allTextContents();
+  check('IP allowlist shown as enforced with the Anthropic ranges and the local extra (Security page)', ipText === 'Enforced' && cidrs.includes('160.79.104.0/21') && cidrs.includes('153.61.208.0/20') && cidrs.includes('127.0.0.1/32'), { ipText, cidrs });
+  const securityActions = await page.locator('form input[name="action"]').evaluateAll((els) => els.map((e) => e.value));
+  await goto(PANEL.overview);
+  const overviewActions = await page.locator('form input[name="action"]').evaluateAll((els) => els.map((e) => e.value));
+  check('no forms change capabilities or the allowlist (any page)', [...accountsActions, ...securityActions, ...overviewActions]
     .every((x) => ['logout', 'client-rotate', 'grant-revoke', 'grants-revoke-all', 'kill-on', 'kill-off', 'circuit-reset', 'passkey-delete', 'connect-arm', 'connect-disarm', 'linked-unlink', 'mail-remove-archive', 'mail-remove-trash'].includes(x)));
+  check('each action\'s form is on the page the owner expects: Overview has the switches, Accounts the removed-mail setting, Security the client, grants and passkeys',
+    ['kill-on', 'circuit-reset', 'connect-arm'].every((x) => overviewActions.includes(x)) && accountsActions.includes('mail-remove-trash')
+      && ['client-rotate', 'grants-revoke-all'].every((x) => securityActions.includes(x)), { overviewActions, accountsActions, securityActions });
   check('configuration problems: none', (await dd('Configuration problems').textContent()) === 'none', await dd('Configuration problems').textContent());
 
   step('3d. Soft kill switch, and a replayed form changes nothing');
@@ -486,13 +557,13 @@ try {
   const killOnFields = await formFields('kill-on');
   await actionButton('kill-on').click();
   await page.waitForURL(`${ORIGIN}/owner?notice=kill-on`);
-  check('kill switch ON shown', (await page.locator('dt:text-is("Kill switch") + dd span').textContent()) === 'ON');
+  check('kill switch ON shown', (await page.locator('#tile-kill .v span').textContent()) === 'ON');
   a = await api('POST', '/token', { headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'grant_type=refresh_token&refresh_token=x' });
   const m = await api('POST', '/mcp', { headers: { 'Content-Type': 'application/json' }, body: '{}' });
   check('while ON: /token and /mcp answer 503 temporarily_unavailable', a.status === 503 && m.status === 503 && json(a)?.error === 'temporarily_unavailable', { token: a.status, mcp: m.status, body: a.text });
   await actionButton('kill-off').click();
   await page.waitForURL(`${ORIGIN}/owner?notice=kill-off`);
-  check('kill switch restored to off', (await page.locator('dt:text-is("Kill switch") + dd span').textContent()) === 'off');
+  check('kill switch restored to off', (await page.locator('#tile-kill .v span').textContent()) === 'off');
   const replay = await replayForm(killOnFields);
   a = await api('POST', '/mcp', { headers: { 'Content-Type': 'application/json' }, body: '{}' });
   check('replaying the earlier "Turn ON" form (spent action token) → 409 and the kill switch stays off',
@@ -523,13 +594,13 @@ try {
   await goto('/owner');
   await actionButton('connect-arm').click();
   await page.waitForURL(`${ORIGIN}/owner?notice=armed`);
-  const armedText = await page.locator('h2:text("Connect Claude") + p').textContent();
+  const armedText = await connectTile();
   check('arming confirmed on the page (Armed until …, a Disarm button)', armedText.startsWith('Armed until') && (await actionButton('connect-disarm').count()) === 1, armedText);
   check('armed notice text', (await page.locator('#notice').textContent())?.startsWith('Connection armed for 10 minutes.'), await page.locator('#notice').textContent());
   await actionButton('connect-disarm').click();
   await page.waitForURL(`${ORIGIN}/owner?notice=disarmed`);
   check('Disarm: "Connection disarmed.", back to "Not armed." with the Connect Claude now button',
-    (await page.locator('#notice').textContent()) === 'Connection disarmed.' && (await page.locator('h2:text("Connect Claude") + p').textContent()).startsWith('Not armed.') && (await actionButton('connect-arm').count()) === 1);
+    (await page.locator('#notice').textContent()) === 'Connection disarmed.' && (await connectTile()).startsWith('Not armed ') && (await actionButton('connect-arm').count()) === 1);
   const pd = pkce();
   r = await page.goto(authorizeUrl(clientId, pd.challenge, 'state-disarmed'));
   expectHttpErrors = true;
@@ -540,7 +611,7 @@ try {
   expectHttpErrors = false;
   check('after Disarm an approval is refused (403 not_armed)', dr.status() === 403 && disarmedText === NOT_ARMED_TEXT, { status: dr.status() });
   await arm();
-  check('armed again', (await page.locator('h2:text("Connect Claude") + p').textContent()).startsWith('Armed until'));
+  check('armed again', (await connectTile()).startsWith('Armed until'));
 
   // ============================================================================================ 4. OAuth flow
   step('4a. Metadata (as Claude)');
@@ -614,12 +685,14 @@ try {
   rpc = rpcOf(a);
   let info = null;
   try { info = JSON.parse(rpc?.result?.content?.[0]?.text ?? 'null')?.result ?? null; } catch { /* reported below */ }
-  check('account_info (no upstream I/O) → 200 with now, time zone, seven iCloud capabilities on, two linked ones off, no configuration problems',
+  // Since D6b the tool answers per account (`accounts`, each with its status and health) and lists the configuration problems
+  // at the top level; the seven iCloud families are checked through tools/list above.
+  const iCloudInfo = Array.isArray(info?.accounts) ? info.accounts.find((x) => x?.account === 'icloud') : undefined;
+  check('account_info (no upstream I/O) → 200 with now, time zone, the one iCloud account with a closed breaker, no configuration problems',
     a.status === 200 && rpc?.result?.isError !== true && info?.ownerTimeZone === 'Europe/Berlin' && typeof info?.now === 'string'
-      && Object.values(info?.capabilities ?? {}).length === 9 && Object.values(info.capabilities).slice(0, 7).every(Boolean)
-      && info.capabilities['m365.mail.read'] === false && info.capabilities['gmail.mail.read'] === false
-      && Array.isArray(info?.health?.configProblems) && info.health.configProblems.length === 0 && info?.health?.circuitOpen === false,
-    { status: a.status, tz: info?.ownerTimeZone, caps: info?.capabilities, health: info?.health, error: rpc?.error });
+      && info.accounts.length === 1 && iCloudInfo?.health?.circuitOpen === false
+      && Array.isArray(info?.configProblems) && info.configProblems.length === 0,
+    { status: a.status, tz: info?.ownerTimeZone, accounts: info?.accounts, configProblems: info?.configProblems, error: rpc?.error });
   a = await tokenRequest(clientId, clientSecret, { grant_type: 'refresh_token', refresh_token: tok.refresh_token, resource: RESOURCE });
   const tok2 = json(a);
   check('refresh → 200 with a new access token and a rotated refresh token',
@@ -645,11 +718,11 @@ try {
   // ============================================================================================ 6. revoke all
   step('6. Revoke all grants: the grants-not-valid-before epoch');
   await budget(12);
-  await goto('/owner');
+  await goto(PANEL.security);
   check('the grant from the OAuth flow is listed', (await grantIdsOnPage()).length === 1 && (await grantIdsOnPage())[0] === grantIdOf(tok2.access_token), await grantIdsOnPage());
   check('the access token works before revoking', (await mcpStatus(tok2.access_token)) === 200);
   await actionButton('grants-revoke-all').click();
-  await page.waitForURL(`${ORIGIN}/owner?notice=grants-revoked`);
+  await page.waitForURL(`${ORIGIN}/owner/security?notice=grants-revoked`);
   check('"All grants revoked." and the grant table is empty',
     (await page.locator('#notice').textContent()) === 'All grants revoked.' && (await page.locator('h2:text-is("Grants") + p').textContent()) === 'No grants.');
   a = await toolsList(tok2.access_token);
@@ -669,12 +742,12 @@ try {
   // workers-oauth-provider replaces an earlier grant of the same user, client and resource when a new one is approved
   // (completeAuthorization revokeExistingGrants defaults to true): reconnecting never leaves two grants behind.
   const tok4 = await connect(clientId, clientSecret, 'state-second');
-  await goto('/owner');
+  await goto(PANEL.security);
   const ids = await grantIdsOnPage();
   check('connecting again replaces the earlier grant: exactly one grant is listed (the new one)', ids.length === 1 && ids[0] === grantIdOf(tok4.access_token), ids);
   check('the replaced grant\'s token is rejected, the new grant\'s token works', (await mcpStatus(tok3.access_token)) === 401 && (await mcpStatus(tok4.access_token)) === 200);
   await page.locator(`tr:has(code:text-is("${grantIdOf(tok4.access_token)}")) button`).click();
-  await page.waitForURL(`${ORIGIN}/owner?notice=grant-revoked`);
+  await page.waitForURL(`${ORIGIN}/owner/security?notice=grant-revoked`);
   check('Revoke on a grant row: "Grant revoked." and the grant table is empty', (await page.locator('#notice').textContent()) === 'Grant revoked.' && (await page.locator('h2:text-is("Grants") + p').textContent()) === 'No grants.');
   check('the revoked grant\'s access token is rejected at /mcp', (await mcpStatus(tok4.access_token)) === 401);
   a = await tokenRequest(clientId, clientSecret, { grant_type: 'refresh_token', refresh_token: tok4.refresh_token, resource: RESOURCE });
@@ -684,19 +757,19 @@ try {
   step('8. Reset the circuit breaker');
   await budget(6);
   await goto('/owner');
-  const circuitBefore = (await dd('iCloud circuit breaker').textContent()).replace(/\s+/g, ' ').trim();
+  const circuitBefore = ((await page.locator('#tile-circuit .v').textContent()) ?? '').trim();
   await actionButton('circuit-reset').click();
   await page.waitForURL(`${ORIGIN}/owner?notice=circuit-reset`);
   check('"Circuit breaker reset." shown and the breaker reads closed',
-    (await page.locator('#notice').textContent()) === 'Circuit breaker reset.' && /closed/.test(await dd('iCloud circuit breaker').textContent()),
-    { before: circuitBefore, after: (await dd('iCloud circuit breaker').textContent()).replace(/\s+/g, ' ').trim() });
+    (await page.locator('#notice').textContent()) === 'Circuit breaker reset.' && /closed/.test((await page.locator('#tile-circuit .v').textContent()) ?? ''),
+    { before: circuitBefore, after: ((await page.locator('#tile-circuit .v').textContent()) ?? '').trim() });
 
   // ============================================================================================ 9. rotate the client
   step('9. Rotate the OAuth client');
   await budget(14);
   const tok6 = await connect(clientId, clientSecret, 'state-before-rotation');
   check('a grant exists before the rotation and works', (await mcpStatus(tok6.access_token)) === 200);
-  await goto('/owner');
+  await goto(PANEL.security);
   const oldClientId = clientId;
   const oldSecret = clientSecret;
   check('the form says "Rotate OAuth client"', (await actionButton('client-rotate').textContent()) === 'Rotate OAuth client');
@@ -712,12 +785,13 @@ try {
   check('reloading the "rotated" page → 409 "already submitted"', reloaded2?.status() === 409 && (await page.locator('.warn').first().textContent())?.trim() === STALE_FORM_TEXT, reloaded2?.status());
   await page.click('a[href="/owner"]');
   await page.waitForURL(`${ORIGIN}/owner`);
+  await goto(PANEL.security);
   check('the active client id is the rotated one, unchanged by the resubmission', (await dd('Active client ID').textContent()) === clientId);
   check('the old grant\'s access token is rejected (client and grants gone)', (await mcpStatus(tok6.access_token)) === 401);
   a = await tokenRequest(oldClientId, oldSecret, { grant_type: 'refresh_token', refresh_token: tok6.refresh_token, resource: RESOURCE });
   check('the OLD client id and secret with the old grant\'s refresh token get no tokens (401 invalid_client: the old client is gone)',
     a.status === 401 && json(a)?.error === 'invalid_client' && !json(a)?.access_token, { status: a.status, body: a.text });
-  await goto('/owner');
+  await goto(PANEL.security);
   check('no grants are listed after rotation', (await page.locator('h2:text-is("Grants") + p').textContent()) === 'No grants.');
   await arm();
   expectHttpErrors = true;
@@ -743,17 +817,18 @@ try {
   await page.click('#login');
   await page.waitForURL(`${ORIGIN}/owner`, { timeout: 20_000 });
   check('sign-in with the first passkey (Laptop) works after adding the second', page.url() === `${ORIGIN}/owner`);
-  const grantRows = await page.locator('h2:text("Grants") + table tbody tr').count();
-  check('the grant from the latest OAuth flow is listed on the owner page', grantRows === 1, grantRows);
-  const lastUsed = await page.locator('h2:text("Passkeys") + table tbody tr').allTextContents();
+  await goto(PANEL.security);
+  const grantRows = await page.locator('#grants tbody tr').count();
+  check('the grant from the latest OAuth flow is listed on the Security page', grantRows === 1, grantRows);
+  const lastUsed = await page.locator('#passkeys tbody tr').allTextContents();
   check('both passkeys show a last-used time', lastUsed.every((t) => /UTC.*UTC/.test(t)), lastUsed);
 
   step('10b. Delete the second passkey; the last one cannot be deleted');
   await budget(12);
   check('with two passkeys every row has a Delete button', (await actionButton('passkey-delete').count()) === 2);
   await page.locator('tr:has(td:text-is("Phone")) button').click();
-  await page.waitForURL(`${ORIGIN}/owner?notice=passkey-deleted`);
-  const afterDelete = await page.locator('h2:text("Passkeys") + table tbody tr').allTextContents();
+  await page.waitForURL(`${ORIGIN}/owner/security?notice=passkey-deleted`);
+  const afterDelete = await page.locator('#passkeys tbody tr').allTextContents();
   check('"Passkey deleted." — only Laptop is left, the one-passkey warning is back, and there is no Delete button for the last passkey',
     (await page.locator('#notice').textContent()) === 'Passkey deleted.' && afterDelete.length === 1 && afterDelete[0].startsWith('Laptop')
       && (await page.locator('.danger').first().textContent())?.includes('Only one passkey is enrolled') && (await actionButton('passkey-delete').count()) === 0,
@@ -762,10 +837,10 @@ try {
   const lastId = Buffer.from((await creds(authA2))[0].credentialId, 'base64').toString('base64url');
   const forged = await replayForm({ ...(await formFields('logout')), action: 'passkey-delete', credentialId: lastId });
   check('a forged delete of the LAST passkey is refused by the server (303 to ?notice=passkey-last)',
-    forged.status === 303 && String(forged.headers.location ?? '').endsWith('/owner?notice=passkey-last'), { status: forged.status, location: forged.headers.location });
-  await goto('/owner?notice=passkey-last');
+    forged.status === 303 && String(forged.headers.location ?? '').endsWith('/owner/security?notice=passkey-last'), { status: forged.status, location: forged.headers.location });
+  await goto('/owner/security?notice=passkey-last');
   check('the owner page then says "The last passkey cannot be deleted." and Laptop is still listed',
-    (await page.locator('#notice').textContent()) === 'The last passkey cannot be deleted.' && (await page.locator('h2:text("Passkeys") + table tbody tr').count()) === 1);
+    (await page.locator('#notice').textContent()) === 'The last passkey cannot be deleted.' && (await page.locator('#passkeys tbody tr').count()) === 1);
 
   step('10c. The deleted passkey no longer signs in; the remaining one does');
   await budget(10);
@@ -800,6 +875,17 @@ try {
     { total: anon.length, unauthorized: anon.filter((x) => x.status === 401).length, limited: limited.length, retryAfter: limited[0]?.headers['retry-after'] });
   a = await toolsList(tok5.access_token);
   check('while the anonymous budget is spent, a holder of a valid token is NOT affected (charged to its own grant)', a.status === 200, a.status);
+
+  // Optional (not a check): OWNER_FLOWS_DUMP=<dir> saves the raw HTML of the four panel pages as the signed-in owner sees them
+  // now, after a whole run's worth of grants, tool calls and audit rows, for a person to read.
+  if (process.env.OWNER_FLOWS_DUMP) {
+    await budget(8);
+    await goto(PANEL.overview);
+    for (const [name, href] of Object.entries(PANEL)) {
+      const html = await page.evaluate(async (u) => (await fetch(u, { credentials: 'same-origin' })).text(), href);
+      writeFileSync(path.join(process.env.OWNER_FLOWS_DUMP, `${name}.html`), html);
+    }
+  }
 
   await actionButton('logout').click().catch(() => undefined);
   void authA3;

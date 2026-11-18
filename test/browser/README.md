@@ -9,7 +9,7 @@ Starting the Worker under `wrangler dev` is itself a check: workerd refuses work
 (for example generating random values at module load), which the unit-test runtime tolerates. If the Worker does not
 come up, `start-worker.sh` exits and the log in `/tmp/wrangler.log` shows why.
 
-What it covers, in order (113 checks in the script; it prints each as PASS or FAIL; the numbering below groups them by topic, and the script's own step numbers differ slightly in order):
+What it covers, in order (126 checks in the script; it prints each as PASS or FAIL; the numbering below groups them by topic, and the script's own step numbers differ slightly in order):
 
 1. **First-time setup.**
    - The throwaway `SETUP_TOKEN` is strong (random, 48 characters).
@@ -24,14 +24,15 @@ What it covers, in order (113 checks in the script; it prints each as PASS or FA
    passkey: the sign-in options carry an **empty `allowCredentials`**, so the browser must find the passkey as a
    discoverable credential. A credential imported **without** discoverability cannot sign in (the page ends on "The
    passkey prompt was cancelled or failed."); the same passkey as a discoverable credential can.
-3. **Owner page.**
+3. **Owner panel** (four pages: `/owner` Overview, `/owner/accounts`, `/owner/activity`, `/owner/security`).
    - Every owner form carries the CSRF token and a **single-use action token**. Create the OAuth client: the id and
      secret are shown once. **Reloading that page (form resubmission) shows the 409 "already submitted" page**, no
      secret, and the client id is unchanged.
    - Add a second passkey from a second virtual authenticator.
-   - Check the read-only display: capabilities, outbound allowlist, IP allowlist, limits and time zone. The unset
-     daily caps show `no daily cap`, the deletes cap shows `10` (set by `start-worker.sh`), and the IMAP connection
-     limit shows `2`.
+   - Check the read-only display: capabilities (Accounts page), outbound allowlist (Accounts page), IP allowlist
+     (Security page), limits and time zone (Accounts page). Each capability and limit shows a plain label with the
+     raw code or key as small secondary text. The unset daily caps show `no daily cap`, the deletes cap shows `10`
+     (set by `start-worker.sh`), and the IMAP connection limit shows `2`.
    - Turn the kill switch on: `/token` and `/mcp` answer 503. Turn it off again. **Replaying the earlier "Turn ON"
      form** (spent action token) answers 409 and changes nothing.
    - **Connect Claude now**, then **Disarm**: an approval after Disarm is refused.

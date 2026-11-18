@@ -293,11 +293,11 @@ describe('FakeState: the removed-mail preference (schema v5)', () => {
     expect(s.mailRemoveTo).toBe('trash');
   });
 
-  it('leaves getControl\'s shape unchanged and reports schema v5 (min_reader 3) in storageStats', async () => {
+  it('leaves getControl\'s shape unchanged and reports schema v6 (min_reader 3) in storageStats', async () => {
     const s = new FakeState();
     await s.setMailRemoveDefault('trash');
     expect(Object.keys(await s.getControl()).sort()).toEqual(
       ['circuit', 'connectArmedUntil', 'grantsNotBefore', 'hasCredentials', 'killSwitch', 'oauthClientId']);
-    expect(await s.storageStats()).toMatchObject({ schemaVersion: 5, minReader: 3, codeVersion: 5 });
+    expect(await s.storageStats()).toMatchObject({ schemaVersion: 6, minReader: 3, codeVersion: 6 });
   });
 });

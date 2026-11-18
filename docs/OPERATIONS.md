@@ -10,57 +10,76 @@ Contents: [The owner page](#the-owner-page) · [Re-authorizing](#re-authorizing-
 
 ## The owner page
 
-`https://mcp.example.com/owner` is your control panel. You can reach it from any browser; it is **not** subject to the Anthropic IP allowlist, and it is protected by a passkey sign-in.
+`https://mcp.example.com/owner` is your control panel. You can reach it from any browser; it is **not** subject to the Anthropic IP allowlist, and it is protected by a passkey sign-in. It has **four pages**, with a navigation bar at the top: **Overview** (`/owner`), **Accounts** (`/owner/accounts`), **Activity** (`/owner/activity`) and **Security** (`/owner/security`). *(Before the S1a update it was one page; if you roll back to D6c it is one page again.)*
 
 - **Sign-in:** `https://mcp.example.com/owner/login` → **Sign in with passkey** (user verification required). Without a session, `/owner` redirects there.
 - **Session:** lasts **10 minutes** (cookie `__Host-owner`, `HttpOnly; Secure; SameSite=Strict`). Sign in again when it ends.
 - **Throttling:** five failed passkey sign-ins within 15 minutes lock that client address group out for 15 minutes, even for a correct passkey. An address group is one IPv4 address, or one IPv6 /56 network. Other addresses are unaffected. A sign-in whose challenge expired or went missing (for example, a page left open too long) does not count as a failure; reload the page and try again.
 - The kill switch and `BRIDGE_DISABLED` do **not** disable the owner page.
 
-### What the page shows
+### What the pages show
 
-From top to bottom:
+Every page starts with your hostname, when the session ends and **Sign out**, then the navigation bar, and (after you use a control) a one-line notice about what happened. The pages only show things: opening one changes nothing, and each button below returns you to its own page. If one part of a page cannot be read just now (for example the health figures), that part says it is unavailable and the rest of the page still works; reload to try again.
 
-- your hostname, when the session ends, and **Sign out**;
-- a red warning while only one passkey is enrolled;
-- **Status:** the kill switch, the iCloud circuit breaker (open or closed, since when, consecutive failures), the **iCloud sign-in health** line (last successful sign-in, and the last error code with its time; it shows **no data yet** until the first sign-in attempt to the mail or DAV server after the data-path update, accepted or rejected, then fills in. A rejected sign-in also records the last error code and time, so until one succeeds the line reads that no successful sign-in is recorded yet, followed by the last error. The last error is kept after a later success, so compare the two times: an error older than the last success is history, and one newer is marked "since the last success". After a rollback to the previous version the line stops updating until you roll forward again, because the earlier code records only the circuit breaker), and the configuration problems (codes only);
-- **Connect Claude:** "Not armed" or "Armed until …";
-- **Removed mail:** where mail goes when your AI client removes it with the `remove` action of `mail_update` ("When you ask your AI client to remove or delete an email, it goes to **Archive**" or "…**Trash**", with the iCloud 30-day note when Trash is chosen), one button to switch to the other place, and a note: drafts always go to Trash, mail you explicitly ask to put in Trash still goes there, the bridge never deletes anything permanently, and if Archive is chosen and your iCloud account has no Archive folder, removing is refused and nothing moves. Archive is the default. If the setting cannot be read, the section says "Where removed mail goes is unavailable right now." and offers no button; the rest of the page is unaffected;
-- **OAuth client:** the mode, the active client ID (never the secret), and the redirect URIs. In `own` mode these are the URIs **registered on the client**; if your configuration (`OAUTH_EXTRA_REDIRECT_URI`) differs from them, a warning tells you to rotate the client. It also warns if the client cannot be found or read;
-- **Grants:** the active connections (up to 100), with a note that this list is read from Workers KV and can lag by a minute or so;
-- **Passkeys:** name, created, last used;
-- read-only configuration: capabilities (switch and effective state), the outbound allowlist, writable shared calendars, the IP allowlist, the limits (each optional daily cap as its number, or **no daily cap** when you have not set one, plus `imapMaxConnections`; today's usage is not shown on the page, read it from `account_info`), and the owner time zone;
-- **Audit:** the latest 100 write calls, and a line with the stored row count against its bound;
+**Overview** (`/owner`), from top to bottom:
+
+- a red warning while only one passkey is enrolled (it links to Security);
+- four tiles: the **kill switch**, the **iCloud circuit breaker** (open or closed, since when, consecutive failures, **Reset**), **Connect Claude** ("Not armed" or "Armed until …", with **Connect Claude now** or **Disarm**) and **Accounts** (how many accounts there are, and how many work, need attention or are off; it links to the Accounts page);
+- **Status:** the **iCloud sign-in health** line (last successful sign-in, and the last error code with its time; it shows **no data yet** until the first sign-in attempt to the mail or DAV server after the data-path update, accepted or rejected, then fills in. A rejected sign-in also records the last error code and time, so until one succeeds the line reads that no successful sign-in is recorded yet, followed by the last error. The last error is kept after a later success, so compare the two times: an error older than the last success is history, and one newer is marked "since the last success". After a rollback to the previous version the line stops updating until you roll forward again, because the earlier code records only the circuit breaker), and the configuration problems (codes only);
+- the explanation of **Connect Claude**;
+- **Recent activity:** the ten newest recorded changes, with a link to the Activity page;
+- the **storage-schema line**.
+
+**Accounts** (`/owner/accounts`):
+
+- **One card per account** (your iCloud account today): its label, id, tags and address; a status (**OK**, **Needs attention**, **Off**, or unavailable) with a sentence saying why; **Claude may**: for mail, calendar and contacts, which connector serves it and what Claude may do there (read, write, send, or no access); **Rules**: read-only or draft-only, or no extra restriction; **Used today**: for each daily limit you have set, "used of limit" (for example "12 of 50 sends"; the day is the UTC day, and a limit starts again at 00:00 UTC), or "nothing is counted" if you have set none; and the sign-in health. A limit of 0 reads "(not allowed)".
+- **Work sign-ins:** the linked Microsoft 365 and Gmail accounts, each with its configured address, whether agents can use it, and whether and since when it is linked, with **Unlink**; the interim note that linking is unavailable ([below](#work-mail-accounts)).
+- **Removed mail:** where mail goes when your AI client removes it with the `remove` action of `mail_update` ("When you ask your AI client to remove or delete an email, it goes to **Archive**" or "…**Trash**", with the iCloud 30-day note when Trash is chosen), one button to switch to the other place, and a note: drafts always go to Trash, mail you explicitly ask to put in Trash still goes there, the bridge never deletes anything permanently, and if Archive is chosen and your iCloud account has no Archive folder, removing is refused and nothing moves. Archive is the default. If the setting cannot be read, the section says "Where removed mail goes is unavailable right now." and offers no button;
+- **Rules for every account**, read-only configuration: capabilities (switch and effective state), the outbound allowlist, writable shared calendars, the limits (each optional daily cap as its number, or **no daily cap** when you have not set one, plus `imapMaxConnections`) and the owner time zone.
+
+**Activity** (`/owner/activity`):
+
+- the **audit trail**, newest first: time, tool, account, outcome and detail (decision, targets, correlation id). It records **only calls that change something**; reads are not in it ([The audit trail](#the-audit-trail)). With no recorded change in 30 days it says so;
+- a **filter** by tool, account and outcome (**Succeeded**, **Failed (any error)**, or one error code), with **Filter** and **Clear**, and **Newer** and **Older** links at 25 rows a page. The page reads the **newest 500** recorded calls and filters those, and says what it searched: "Showing [matches among] the newest 500 of N stored calls. Older stored calls are not searched." Calls older than the newest 500 are therefore not found by the filter. A filter typed or edited by hand into something that is not valid answers "That filter is not valid." and shows nothing;
+- a line with the stored audit-row count against its bound;
 - **Backups (30 days):** the stored backups with **Download** links, and a line with the stored count and bytes against the bound.
 
-The two storage lines turn into warnings at 90 % of their bound. If the figures cannot be read, both say "Storage figures are unavailable right now."
+**Security** (`/owner/security`):
+
+- a red warning while only one passkey is enrolled;
+- **Passkeys:** name, created, last used, with **Add a passkey** and **Delete**;
+- **OAuth client:** the mode, the active client ID (never the secret), and the redirect URIs, with **Create OAuth client** or **Rotate OAuth client**. In `own` mode the URIs shown are those **registered on the client**; if your configuration (`OAUTH_EXTRA_REDIRECT_URI`) differs from them, a warning tells you to rotate the client. It also warns if the client cannot be found or read;
+- **Grants:** the active connections (up to 100), with a note that this list is read from Workers KV and can lag by a minute or so, and **Revoke** and **Revoke all grants**;
+- the **IP allowlist for `/mcp` and `/token`**.
+
+The two storage lines (audit and backups, both on the Activity page) turn into warnings at 90 % of their bound. If the figures cannot be read, both say "Storage figures are unavailable right now."
 
 ### What each control does
 
 Every control is a form protected by your session, a CSRF token, an `Origin` check and a **single-use action token**. Use the page itself rather than scripts. If a form is submitted twice (a reload, the Back button, a double click), the second submission gets a **409 page: "This owner form was already submitted, so nothing was changed this time…"** with a link back. Nothing changes; open the owner page again to continue.
 
-| Button | Effect |
+| Button (page) | Effect |
 |---|---|
 | **Sign out** | Ends your owner session. |
-| **Turn ON** / **Turn off** (kill switch) | Soft kill switch on or off ([below](#kill-switches)). Turning it on asks for confirmation. |
-| **Reset** (circuit breaker) | Closes the circuit breaker ([below](#the-circuit-breaker)). |
-| **Connect Claude now** | Opens a 10-minute window in which one new connection can be approved. |
-| **Disarm** | Closes that window at once. |
-| **Send to Trash instead** (removed mail) | Shown while removed mail goes to Archive. Makes `remove` send mail to Trash from now on. Asks for confirmation first: "Send removed mail to Trash from now on? iCloud deletes messages in Trash after about 30 days." The page then says "Removed mail now goes to Trash." Mail that is already in Archive stays there. |
-| **Send to Archive instead** (removed mail) | Shown while removed mail goes to Trash. Makes `remove` send mail to Archive from now on. Asks for no confirmation. The page then says "Removed mail now goes to Archive." Mail already in Trash stays there. |
-| **Create OAuth client** | Shown while no client exists. Creates the confidential client for `own` mode and shows its id and secret **once**. |
-| **Rotate OAuth client** | Shown once a client exists. Creates a new client, shows its id and secret once, and invalidates **every** existing grant immediately. The old client can no longer authenticate. |
-| **Revoke** (per grant) | Revokes one connection ([timing below](#revocation-timing)). |
-| **Revoke all grants** | Revokes every connection, effective immediately. |
-| **Add a passkey** | Registers an additional passkey (up to 10). |
-| **Delete** (per passkey) | Deletes a passkey. Shown only while two or more exist; the last passkey cannot be deleted. |
-| **Download** (per backup) | Downloads one stored backup as a file (`GET /owner/backup/<id>`). |
+| **Turn ON** / **Turn off** (kill switch, Overview) | Soft kill switch on or off ([below](#kill-switches)). Turning it on asks for confirmation. |
+| **Reset** (circuit breaker, Overview) | Closes the circuit breaker ([below](#the-circuit-breaker)). |
+| **Connect Claude now** (Overview) | Opens a 10-minute window in which one new connection can be approved. |
+| **Disarm** (Overview) | Closes that window at once. |
+| **Send to Trash instead** (removed mail, Accounts) | Shown while removed mail goes to Archive. Makes `remove` send mail to Trash from now on. Asks for confirmation first: "Send removed mail to Trash from now on? iCloud deletes messages in Trash after about 30 days." The page then says "Removed mail now goes to Trash." Mail that is already in Archive stays there. |
+| **Send to Archive instead** (removed mail, Accounts) | Shown while removed mail goes to Trash. Makes `remove` send mail to Archive from now on. Asks for no confirmation. The page then says "Removed mail now goes to Archive." Mail already in Trash stays there. |
+| **Create OAuth client** (Security) | Shown while no client exists. Creates the confidential client for `own` mode and shows its id and secret **once**. |
+| **Rotate OAuth client** (Security) | Shown once a client exists. Creates a new client, shows its id and secret once, and invalidates **every** existing grant immediately. The old client can no longer authenticate. |
+| **Revoke** (per grant, Security) | Revokes one connection ([timing below](#revocation-timing)). |
+| **Revoke all grants** (Security) | Revokes every connection, effective immediately. |
+| **Add a passkey** (Security) | Registers an additional passkey (up to 10). |
+| **Delete** (per passkey, Security) | Deletes a passkey. Shown only while two or more exist; the last passkey cannot be deleted. |
+| **Download** (per backup, Activity) | Downloads one stored backup as a file (`GET /owner/backup/<id>`). |
 
-### What the page cannot do
+### What the pages cannot do
 
-It cannot change the allowlist, the capability switches or the daily caps (if you set any). Those are deploy-time configuration only: edit `wrangler.jsonc` and run `pnpm exec wrangler deploy`. This is deliberate: nothing that an attacker reaches through the agent, or through a stolen session, can widen the bridge's permissions.
+They cannot change the allowlist, the capability switches or the daily caps (if you set any); the Accounts page shows them read-only. Those are deploy-time configuration only: edit `wrangler.jsonc` and run `pnpm exec wrangler deploy`. This is deliberate: nothing that an attacker reaches through the agent, or through a stolen session, can widen the bridge's permissions.
 
-The one setting the page does store is the removed-mail switch above. It is a choice between two destinations that an agent can already reach with `trash` and `moveTo`, and neither deletes anything, so it widens nothing: it cannot change what the agent may do, only whether `remove` sends mail to Archive or to Trash. It is read only when a call uses `remove`, and the agent cannot change it. Every other setting, and every policy and limit, stays in `wrangler.jsonc`.
+The one setting the panel does store is the removed-mail switch above. It is a choice between two destinations that an agent can already reach with `trash` and `moveTo`, and neither deletes anything, so it widens nothing: it cannot change what the agent may do, only whether `remove` sends mail to Archive or to Trash. It is read only when a call uses `remove`, and the agent cannot change it. Every other setting, and every policy and limit, stays in `wrangler.jsonc`.
 
 ---
 
@@ -79,7 +98,7 @@ Access tokens last 15 minutes and Claude refreshes them by itself; that needs no
 
 To re-authorize:
 
-1. Sign in to `/owner` and click **Connect Claude now**.
+1. Sign in to `/owner` (the Overview page) and click **Connect Claude now**.
 2. In Claude, reconnect the connector, or remove and re-add it (in `own` mode, with the current OAuth client id and secret).
 3. Approve on the consent page with your passkey.
 
@@ -89,8 +108,8 @@ If Duet reports the connector as unauthorized or disconnected, this is almost al
 
 | Action | When the old tokens stop working |
 |---|---|
-| **Revoke all grants** | Immediately, everywhere. A "grants not valid before" time in the Durable Object rejects every older grant on `/mcp` and at `/token`. |
-| **Rotate OAuth client** | Immediately (same mechanism). |
+| **Revoke all grants** (Security) | Immediately, everywhere. A "grants not valid before" time in the Durable Object rejects every older grant on `/mcp` and at `/token`. |
+| **Rotate OAuth client** (Security) | Immediately (same mechanism). |
 | Passkey enrollment or recovery with a setup token | Immediately (same mechanism). |
 | **Revoke** on one grant | Usually within about a minute. This relies on Workers KV, which is eventually consistent, so an access token issued moments before can, in rare cases, keep working until it expires (at most 15 minutes). Use **Revoke all grants** when that matters. |
 | Kill switch | Immediately, for all traffic to `/mcp` and `/token`, but it revokes nothing: turning it off restores the existing connections. |
@@ -117,7 +136,7 @@ The circuit breaker resets by itself when the stored password changes (it compar
 
 ### OAuth client (id and secret)
 
-1. On `/owner`, click **Rotate OAuth client** and confirm. Every existing grant stops working at once.
+1. On the Security page (`/owner/security`), click **Rotate OAuth client** and confirm. Every existing grant stops working at once.
 2. Store the new id and secret in your password manager (shown once). If you reload the page you get the 409 page; the values you were shown stay valid.
 3. Click **Connect Claude now**, then re-add the connector in Claude with the new id and secret, and approve with your passkey.
 
@@ -134,13 +153,13 @@ Rotate whenever the secret may have been seen by anyone else, and after changing
 
 ### Passkeys
 
-On `/owner`: add a new passkey first, sign in with it to test it, then delete the old one. Keep at least two. Up to 10 are allowed. Passkeys are bound to `PUBLIC_HOSTNAME`; do not change the hostname.
+On the Security page (`/owner/security`): add a new passkey first, sign in with it to test it, then delete the old one. Keep at least two. Up to 10 are allowed. Passkeys are bound to `PUBLIC_HOSTNAME`; do not change the hostname.
 
 ---
 
 ## Work mail accounts
 
-Linked Microsoft 365 and Gmail accounts are read-only through the bridge ([DEPLOY.md §14](DEPLOY.md#14-optional-work-mail-accounts-microsoft-365-gmail-read-only)). The owner page section **Linked work accounts** shows, per provider, the configured address, whether agents can use it (its `CAP_*_MAIL_READ` switch), and whether and since when it is linked.
+Linked Microsoft 365 and Gmail accounts are read-only through the bridge ([DEPLOY.md §14](DEPLOY.md#14-optional-work-mail-accounts-microsoft-365-gmail-read-only)). The **Work sign-ins** section of the Accounts page (`/owner/accounts`) shows, per provider, the configured address, whether agents can use it (its `CAP_*_MAIL_READ` switch), and whether and since when it is linked.
 
 **Interim: linking is unavailable.** Since the gateway token-vault update, the section says **"Linking returns in a later update"** and has no **Link** button; `/owner/link/start`, `/callback` and `/finish` answer 409 with the same message and change nothing. **Unlink** still works for an existing link. Links made before that update (the old storage) are not carried over: such an account shows as **not linked**, and agent calls answer `disabled` (`account_not_linked`). The Link / Re-link steps below apply again once linking returns.
 
@@ -166,14 +185,14 @@ What you see:
 
 - Tools return `upstream_auth_failed` ("iCloud rejected the app-specific password…").
 - After **three consecutive** Apple authentication failures, the circuit breaker opens and tools return `circuit_open`. No further traffic is sent to Apple, so the bridge does not keep hammering a revoked login.
-- `account_info` shows `circuitOpen: true` in the account's `health` (and `status: "circuit_open"`). The owner page shows the breaker as **OPEN** with the time it opened.
+- `account_info` shows `circuitOpen: true` in the account's `health` (and `status: "circuit_open"`). The Overview page shows the breaker as **OPEN** with the time it opened.
 - The Worker log has `circuit` events with reason `auth_failed`, then `opened`.
 
 What to do:
 
 1. Create a new app-specific password at account.apple.com.
 2. `pnpm exec wrangler secret put APPLE_APP_PASSWORD`.
-3. The breaker closes by itself on the next call, because the password changed. If it stays open, click **Reset** on `/owner`.
+3. The breaker closes by itself on the next call, because the password changed. If it stays open, click **Reset** on the Overview page (`/owner`).
 4. Verify with `account_info` and one read call.
 
 ---
@@ -184,7 +203,7 @@ Purpose: stop repeated bad logins to Apple, which could trigger throttling or a 
 
 - **Opens** after 3 consecutive Apple authentication failures (IMAP, SMTP or DAV).
 - **While open**, every iCloud-backed tool returns `circuit_open` immediately, with no network traffic. Tools that need no iCloud (`account_info`) still work.
-- **Closes** when you click **Reset** on `/owner`, or by itself when `APPLE_APP_PASSWORD` changes.
+- **Closes** when you click **Reset** on the Overview page (`/owner`), or by itself when `APPLE_APP_PASSWORD` changes.
 - ⚠️ Fix the cause *first*, then reset. Resetting with a still-wrong password spends three more login attempts and opens the breaker again.
 
 ---
@@ -195,7 +214,7 @@ Use these to stop the bridge from serving the agent. Both affect only `/mcp` and
 
 | | Soft | Hard |
 |---|---|---|
-| **How** | On `/owner`, kill switch **Turn ON** (and **Turn off** to restore). | Set `"BRIDGE_DISABLED": "true"` in the `vars` of `wrangler.jsonc` and run `pnpm exec wrangler deploy`; **or** detach the custom-domain route (remove it from `wrangler.jsonc` and deploy, or remove the domain in the dashboard). |
+| **How** | On the Overview page (`/owner`), kill switch **Turn ON** (and **Turn off** to restore). | Set `"BRIDGE_DISABLED": "true"` in the `vars` of `wrangler.jsonc` and run `pnpm exec wrangler deploy`; **or** detach the custom-domain route (remove it from `wrangler.jsonc` and deploy, or remove the domain in the dashboard). |
 | **Needs** | A passkey sign-in and a working Durable Object. | Only your Cloudflare access. No passkey, no Durable Object. |
 | **Effect** | `/mcp` and `/token` answer `503 {"error":"temporarily_unavailable"}` before any Apple call. Immediate. | `/mcp` and `/token` answer 503 (with `BRIDGE_DISABLED`); with the route detached nothing is reachable at all. |
 | **Undo** | **Turn off**. | Set `"BRIDGE_DISABLED": "false"` and deploy; re-attach the route. |
@@ -210,7 +229,7 @@ Choose the soft switch for a quick pause or while investigating; the hard switch
 
 ## The audit trail
 
-Every **write** tool call is recorded, whether it succeeded, failed or replayed an idempotent result. Reads are not in the audit trail; they appear only as content-free `tool_call` log lines. Rows are kept 30 days, and at most 100,000 rows are kept (beyond that the oldest are dropped, so a very large burst of actions can push older rows out early). The owner page shows the **newest 100**.
+Every **write** tool call is recorded, whether it succeeded, failed or replayed an idempotent result. Reads are not in the audit trail; they appear only as content-free `tool_call` log lines. Rows are kept 30 days, and at most 100,000 rows are kept (beyond that the oldest are dropped, so a very large burst of actions can push older rows out early). The **Activity** page (`/owner/activity`) reads the **newest 500** and shows them 25 to a page, with a filter by tool, account and outcome; the filter searches only those 500, and the page says how many rows are stored in all.
 
 Each row has: time · tool · outcome (`ok` or the error code) · decision · targets · correlation id.
 
@@ -257,7 +276,7 @@ Not backed up: mail (changes are limited to flags, moves and moves to Trash, and
 
 To restore:
 
-1. Sign in to `/owner` and find the backup. Each row shows time, kind (`event` or `contact`), operation (`update` or `delete`), target and size. Match it to the audit row (`b<id>`).
+1. Sign in to `/owner/activity` and find the backup (under **Backups**). Each row shows time, kind (`event` or `contact`), operation (`update` or `delete`), target and size. Match it to the audit row (`b<id>`).
 2. Click **Download**. You get `backup-<id>.ics` (events) or `backup-<id>.vcf` (contacts). Only a signed-in owner session can download.
 3. Import the file on your Mac or iPhone: open the `.ics` with Calendar (**File → Import**, choose the calendar), or the `.vcf` with Contacts (**File → Import**).
 4. **Check the result.** For a deleted item, the import recreates it. For an overwritten item, the import may create a second copy instead of replacing the changed one; if so, delete the unwanted copy yourself. Importing does not pass through the bridge, so none of its gates apply; for events with attendees, make sure Calendar does not send invitations you do not want.
@@ -278,7 +297,7 @@ A restored contact card is an ordinary card again. A card that carries the line 
 - **A whole number in the range shown** (digits only; no sign, fraction or exponent; `0` allowed): that many per UTC day, applied as described in the table. `0` allows none.
 - **Anything else** (`"unlimited"`, `"-1"`, `"2.5"`, a number above the range): the cap fails closed. It counts as `0` (the action is refused or, for sends, becomes a draft) and a configuration problem `limit_<name>_per_day_invalid` is reported ([codes below](#configuration-problem-codes-account_info-and-owner)).
 
-All counters reset at **00:00 UTC**. Every action is counted whether or not a cap is set. Today's usage is returned by `account_info` (`usageToday`, per scope, for example `usageToday["account:icloud"]`: `send`, `drafts`, `mailUpdates`, `mailTrash`, `calendarWrites`, `contactWrites`, `deletes`), next to each cap (`limits`, the same scopes; `null` means no cap is set). The owner page shows the caps (or **no daily cap**) but not today's usage.
+All counters reset at **00:00 UTC**. Every action is counted whether or not a cap is set. Today's usage is returned by `account_info` (`usageToday`, per scope, for example `usageToday["account:icloud"]`: `send`, `drafts`, `mailUpdates`, `mailTrash`, `calendarWrites`, `contactWrites`, `deletes`), next to each cap (`limits`, the same scopes; `null` means no cap is set). The Accounts page shows the caps (or **no daily cap**) under "Rules for every account", and, per account, today's usage against each cap you have set ("12 of 50 sends"; an action with no cap is not listed there, though it is still counted).
 
 | Variable | Range | When reached (only if set) |
 |---|---|---|
@@ -367,8 +386,8 @@ The bridge sends no email, push message or other alert. The owner page and `acco
 | Failed passkey sign-ins or consents | `event = "passkey"` |
 | A connection was approved, denied or refused for not being armed | `event = "consent"` (`decision = "approve"`, `"deny"`, `"rejected"`; `reason = "not_armed"`) |
 | Owner actions (who changed what, and refused forms) | `event = "owner_action"` |
-| The removed-mail switch was used on the owner page | `event = "owner_action"` and `decision = "mail-remove-archive"` or `"mail-remove-trash"` (level `info`; like the kill switch it writes no audit row, because the audit table lists tool calls) |
-| The owner page could not read the removed-mail setting (the page still opens and says it is unavailable) | `event = "owner_action"` and `level = "warn"` with `reason = "state_method_missing"` (the storage object is too old to have the setting) or `"mail_remove_read_failed"` |
+| The removed-mail switch was used on the Accounts page | `event = "owner_action"` and `decision = "mail-remove-archive"` or `"mail-remove-trash"` (level `info`; like the kill switch it writes no audit row, because the audit table lists tool calls) |
+| The Accounts page could not read the removed-mail setting (the page still opens and says it is unavailable) | `event = "owner_action"` and `level = "warn"` with `reason = "state_method_missing"` (the storage object is too old to have the setting) or `"mail_remove_read_failed"` |
 | A `remove` was refused for want of an Archive or Trash folder, or for lack of MOVE and UIDPLUS | `event = "tool_call"`, `tool = "mail_update"` and `code = "unsupported"` (the line carries no reason: read the reason in the tool's error result, and check `mail_list_folders` for a folder with role `archive`) |
 | A `remove` could not read the removed-mail setting (nothing moved) | `event = "internal_error"` with `reason = "remove_setting_unavailable"` (the read failed), `"remove_setting_invalid"` (the stored value is neither `archive` nor `trash`) or `"state_method_missing"` (the storage object is too old), followed by a `tool_call` line with `code = "internal"` |
 | A JavaScript built-in that the gateway captured at start-up was found replaced (observation only: nothing is refused and no result changes) | `event = "internal_error"` and `reason = "realm_tampered"`, level `error`, with `count` (how many captured built-ins changed; the line never names one or carries a value). At most one such line per Worker instance, written on that instance's first authenticated request to the MCP endpoint, of any kind (its `cid` is that request's); since D4c-mail-2 the check also runs each time an iCloud mail call creates its connector, until its first finding, and that line carries `"connector":"icloud-mail"` before `count`; this path too writes at most one line per instance, so one instance can write two (one from each path). **Action:** copy the line with its time and report it; it is evidence that something in the running Worker replaced a built-in, not a failure of the bridge, so do not roll back for it alone ([DEPLOY.md](DEPLOY.md#19-updating-a-live-deployment-d4c-mail-1-realm) says what does mean roll back). A later deploy will make the check refuse, once the logs are clean. The "any `level = "error"`" alert below will fire on it |
@@ -448,14 +467,14 @@ Only the deploy ([DEPLOY.md section 26](DEPLOY.md#26-updating-a-live-deployment-
 Use this when you suspect that someone else has used the connector, that a secret or token has leaked, that an agent was manipulated into doing something, or that a device holding your passkey is lost. Do the steps in order; stop and think before skipping any.
 
 1. **Stop the traffic: turn on the kill switch.**
-   - On `/owner`: kill switch **Turn ON**.
+   - On the Overview page (`/owner`): kill switch **Turn ON**.
    - If you cannot sign in, or the page does not respond: the **hard** switch (`"BRIDGE_DISABLED": "true"` and `pnpm exec wrangler deploy`, or detach the domain route).
    - Note the time.
-2. **Invalidate every token: Revoke all grants** on `/owner`. This takes effect immediately.
+2. **Invalidate every token: Revoke all grants** on the Security page (`/owner/security`). This takes effect immediately.
 3. **Rotate the OAuth client: Rotate OAuth client.** This invalidates the client secret in case it leaked.
 4. **Rotate the Apple app-specific password:** create a new one, `pnpm exec wrangler secret put APPLE_APP_PASSWORD`, then **revoke the old one** at account.apple.com. If you believe your Apple Account itself is at risk, also review its signed-in devices and change its password, which in itself revokes all app-specific passwords; then create a fresh one.
 5. **Review what happened:**
-   - the audit rows on `/owner` (the last 100 are shown; correlate by time and correlation id);
+   - the audit rows on the Activity page (`/owner/activity`; newest first, filterable by tool, account and outcome; correlate by time and correlation id);
    - the backups list;
    - in Apple Mail: **Sent**, **Drafts** and **Trash** (mail you did not write, drafts you did not ask for, messages moved). Recover anything you need from Trash soon: iCloud empties it after about 30 days;
    - in Calendar and Contacts: new, changed or removed items, and contacts with addresses you do not recognise (the bridge allows *adding* addresses to existing contacts);
@@ -481,7 +500,7 @@ If you cannot sign in because every enrolled passkey is lost, the break-glass pa
 
    A token different from the one used before reopens enrollment, with a fresh failed-attempt budget.
 2. Open `https://mcp.example.com/setup`, enter the token and click **Create passkey**. Completing it **replaces all existing passkeys, revokes every grant (immediately), ends all owner sessions and disarms** any connection window.
-3. On `/owner`, add a second passkey, then delete the token: `pnpm exec wrangler secret delete SETUP_TOKEN`. (`/setup` keeps showing the same page; that is expected.)
+3. On the Security page (`/owner/security`), add a second passkey, then delete the token: `pnpm exec wrangler secret delete SETUP_TOKEN`. (`/setup` keeps showing the same page; that is expected.)
 4. Reconnect: click **Rotate OAuth client** (or **Create OAuth client**), then **Connect Claude now**, and re-add the connector.
 5. If the loss might have been a theft rather than an accident, run the [incident runbook](#incident-response-runbook), including rotating the Apple app-specific password.
 
@@ -515,7 +534,7 @@ First check `account_info` and `accounts_list` (from Claude) and the owner page:
 | The consent page appears although you did not arm | Correct: the page never reveals the arming | Approving without a live arming is refused after your passkey (next row). Click **Deny** if you did not start it. |
 | After approving: "Not approved: this bridge was not armed for a new connection…" (403 `not_armed`) | You did not click **Connect Claude now**, the 10 minutes passed, or the arming was already used | Click **Connect Claude now**, then start again **from Claude** (do not reuse the old page). |
 | "This consent page expired or was already used. Start again from Claude." | The consent page is older than 10 minutes, was used already, or was opened in another browser | Start again from Claude. |
-| Owner page: "Redirect URIs" warning about the configuration differing from the client | `OAUTH_EXTRA_REDIRECT_URI` changed after the client was created | **Rotate OAuth client**, then re-add the connector. |
+| Security page: "Redirect URIs" warning about the configuration differing from the client | `OAUTH_EXTRA_REDIRECT_URI` changed after the client was created | **Rotate OAuth client**, then re-add the connector. |
 | A 409 page "This owner form was already submitted, so nothing was changed this time…" | A reload, the Back button or a double click resubmitted an owner form | Nothing changed. Open the owner page again. After creating or rotating the client, the id and secret you were shown are still current. |
 | Sign-in or consent: "Too many failed attempts from this network." (429 `locked`) | 5 failed passkey attempts in 15 minutes from your address group; setup: 5 failures in 60 minutes | Wait (15 or 60 minutes), or use another network. |
 | Setup: "Setup is paused after too many failed attempts…" (429 `setup_locked`) | 50 failed setup attempts in 60 minutes across all addresses | Wait up to an hour, or set a new `SETUP_TOKEN` (it gets a fresh budget). Check the logs for `setup` events: someone may be guessing. |
@@ -551,7 +570,7 @@ First check `account_info` and `accounts_list` (from Claude) and the owner page:
 | `mail_send` returned `disposition: "draft"` | Expected: a recipient is not allowlisted, the allowlist is empty or invalid, or the send cap you set (`LIMIT_SEND_PER_DAY`) is used | Review and send the draft from Apple Mail (check every recipient, including Bcc), or allowlist the address (configuration). |
 | `too_large`, reason `search_result` | A mailbox search matched an enormous number of messages | Add filters (sender, dates, subject). |
 | `too_large`, reason `backup_too_large` | The item to be overwritten or deleted exceeds 1,000,000 characters and cannot be backed up | Make the change in Apple's apps. |
-| `internal`, reason `backup_failed` | The backup could not be stored: usually the backup store is full (see the storage line on `/owner`) | Wait until older backups expire, or make the change in Apple's apps. |
+| `internal`, reason `backup_failed` | The backup could not be stored: usually the backup store is full (see the storage line under Backups on the Activity page) | Wait until older backups expire, or make the change in Apple's apps. |
 | `too_large`, reason `result_too_large` | Even with every text field shortened, the result exceeded 120,000 characters | Lower `limit` or `maxChars`. (`resultTruncated: true` in a successful result means text fields were shortened.) |
 | `unsupported`, reason `search_criteria` | iCloud rejected the search (for example non-ASCII or `text`; unverified, U-6) | Simplify the search. |
 | `unsupported`, reason `move_unavailable` | The IMAP server offers neither MOVE nor UIDPLUS (U-3) | None in the bridge; flagging and reading still work. |
@@ -616,11 +635,13 @@ It prints one line, for example `0 problems, synthesized: icloud{mail,calendar,c
 
 ### Storage schema
 
-The owner page shows the storage schema of the Durable Object under the backups line, for example `Storage schema v5 (oldest compatible code: v3; this code: v5)`. The first number is the schema the store is at, the second is the oldest code version that may still open it, and the third is the code version now running.
+The Overview page shows the storage schema of the Durable Object on its last line (before S1a it was under the backups line of the single owner page), for example `Storage schema v6 (oldest compatible code: v3; this code: v6)`. The first number is the schema the store is at, the second is the oldest code version that may still open it, and the third is the code version now running.
 
 Schema v4 (deploy step D3, [DESIGN.md](DESIGN.md) §4.6) only adds things: a circuit breaker and health record per account (`circuits`), one OAuth link per account (`links`), a contact index per account (`card_index2`), two tables for later updates (`cursors`, `grant_views`), and an optional account on audit and backup rows. Nothing existing is copied or changed: your iCloud account keeps using exactly the rows it uses today, so its breaker, counters, contact index, audit and backups carry on as before. Of the new tables, only `circuits` is in use today: its `icloud` row holds the health columns that feed the iCloud sign-in health line on the owner page (the iCloud breaker itself stays in `control`). `links` is read and deleted by live code (the OAuth access path and the owner page's unlink), but nothing writes a row to it yet, because the link flow that creates one ships later, so it is empty. `card_index2` is written only for accounts other than `icloud`; every caller today passes `icloud`, which keeps using `card_index`, so it is empty. `cursors` and `grant_views` have no methods yet and stay empty. Because v4 records "oldest compatible code: v3", rolling back one step to D2 still opens the store ([DEPLOY.md, "Rolling back"](DEPLOY.md#rolling-back)).
 
 Schema v5 (deploy step D4c-0b, [DEPLOY.md section 17](DEPLOY.md#17-updating-a-live-deployment-d4c-0b-remove-storage)) adds one column to the stored control record, `mail_remove_to`, with the default `archive`. It is meant to hold where mail goes when your AI client removes it with the `remove` action of `mail_update`: Archive, or Trash if you choose that. Nothing uses it until D4c-0c is deployed, which brings the action and the owner-page switch; D4c-0b adds only the two storage methods that read and write it, and nothing calls them. From D4c-0c on, the column holds where removed mail goes, and the owner page's "Removed mail" switch is the only thing that changes it. After D4c-0b the storage line reads `Storage schema v5 (oldest compatible code: v3; this code: v5)` and nothing else on the owner page changes. v5 still records oldest compatible code v3, so rolling back one step to D4c-0a opens the store and writes nothing; after such a rollback the line reads `Storage schema v5 (oldest compatible code: v3; this code: v4)`, which is expected and not a fault, and there is nothing to undo. Rolling forward again runs nothing and keeps the stored value.
+
+Schema v6 (deploy step S1a, [DEPLOY.md section 28](DEPLOY.md#28-updating-a-live-deployment-s1a-storage-and-the-four-page-owner-panel)) adds two empty tables: `settings_revs`, which will hold the settings you manage on the panel (a revision per change, the newest 200 kept), and `sealed_secrets`, which will hold secrets you enter on the panel, stored only in sealed form (at most 256). It also adds ten storage methods to read and write them and to remove an account's stored rows, and **nothing calls them yet**, so both tables stay empty until a later update brings the first writer. If a table of either name already existed with another shape, the new code refuses to start and the update rolls back as a whole, so a half-made table is never used. After S1a the storage line reads `Storage schema v6 (oldest compatible code: v3; this code: v6)`. v6 still records oldest compatible code v3, so rolling back one step to D6c opens the store and writes nothing and leaves the two tables as they are; after such a rollback the line reads `Storage schema v6 (oldest compatible code: v3; this code: v5)`, which is expected and not a fault, and there is nothing to undo. The storage line is at the bottom of the Overview page.
 
 Before deploying a schema step, rehearse the rollback on your Mac:
 
@@ -628,4 +649,4 @@ Before deploying a schema step, rehearse the rollback on your Mac:
 pnpm run test:rehearsal
 ```
 
-It starts the previous deploy step and this checkout in turn with `wrangler dev --local`, alternately on one local store, in the order previous → this → previous → this. The two steps it pairs are named by the labels at the top of `test/e2e/rollback-rehearsal.sh`, which each deploy step updates; the deploy step's section of [DEPLOY.md](DEPLOY.md) names them too. At the time of writing they are D4c-mail-1 (commit 20dd784, schema v5) and this checkout, D4c-mail-2 (schema v5: this deploy changes no schema) *(2026-11-14: since D4c-mail-3 they are D4c-mail-2, commit 178a0fc, schema v5, and this checkout, D4c-mail-3, schema v5: that deploy changes no schema either; the final line then reads `rehearsal: OK — D4c-mail-2 -> D4c-mail-3 -> D4c-mail-2 -> D4c-mail-3 on one persisted store (…)`)*; below, `<previous>` and `<this>` stand for the two labels. After each start it checks that the stored data still reads back (the setup lockout stored in the first step still answers `429` `locked`, and the sign-in options still answer with a challenge), and after each stop that the store is as expected: schema v5 with oldest compatible code v3, the `mail_remove_to` column with its exact definition, the sign-in challenge key, the WebAuthn user id and the setup lockout as the first step stored them, and, from the second step on, every table definition unchanged. After the second step (`<this>` opening the `<previous>` store) it writes the non-default value `trash` into `mail_remove_to`, as the owner page would, and records the whole control record; the rollback and the roll-forward must then leave that record exactly as recorded (a column rewritten to the value it already holds would not show). It prints one `OK` line per step (`rehearsal: step 1/4 (<previous> on an empty store): OK (…)` and so on) and a final `rehearsal: OK — <previous> -> <this> -> <previous> -> <this> on one persisted store (…)`, or `rehearsal: FAIL in step …` naming the step, with the wrangler log, ending with `rehearsal: it is NOT safe to deploy <this> (schema v5) until this rehearsal passes: a one-step rollback to <previous> might not open its store.` The step labels, the previous commit and the expected schema values are constants at the top of `test/e2e/rollback-rehearsal.sh`, which each deploy step updates. It never touches the repository or the deployed worker; everything lives in a temporary directory that is removed afterwards (`REHEARSAL_KEEP=1` keeps it). It needs Node 22.13 or later, and takes under a minute.
+It starts the previous deploy step and this checkout in turn with `wrangler dev --local`, alternately on one local store, in the order previous → this → previous → this. The two steps it pairs are named by the labels at the top of `test/e2e/rollback-rehearsal.sh`, which each deploy step updates; the deploy step's section of [DEPLOY.md](DEPLOY.md) names them too. At the time of writing they are D4c-mail-1 (commit 20dd784, schema v5) and this checkout, D4c-mail-2 (schema v5: this deploy changes no schema) *(2026-11-14: since D4c-mail-3 they are D4c-mail-2, commit 178a0fc, schema v5, and this checkout, D4c-mail-3, schema v5: that deploy changes no schema either; the final line then reads `rehearsal: OK — D4c-mail-2 -> D4c-mail-3 -> D4c-mail-2 -> D4c-mail-3 on one persisted store (…)`)*; below, `<previous>` and `<this>` stand for the two labels. After each start it checks that the stored data still reads back (the setup lockout stored in the first step still answers `429` `locked`, and the sign-in options still answer with a challenge), and after each stop that the store is as expected: schema v5 with oldest compatible code v3, the `mail_remove_to` column with its exact definition, the sign-in challenge key, the WebAuthn user id and the setup lockout as the first step stored them, and, from the second step on, every table definition unchanged. After the second step (`<this>` opening the `<previous>` store) it writes the non-default value `trash` into `mail_remove_to`, as the owner page would, and records the whole control record; the rollback and the roll-forward must then leave that record exactly as recorded (a column rewritten to the value it already holds would not show). It prints one `OK` line per step (`rehearsal: step 1/4 (<previous> on an empty store): OK (…)` and so on) and a final `rehearsal: OK — <previous> -> <this> -> <previous> -> <this> on one persisted store (…)`, or `rehearsal: FAIL in step …` naming the step, with the wrangler log, ending with `rehearsal: it is NOT safe to deploy <this> (schema v5) until this rehearsal passes: a one-step rollback to <previous> might not open its store.` The step labels, the previous commit and the expected schema values are constants at the top of `test/e2e/rollback-rehearsal.sh`, which each deploy step updates. It never touches the repository or the deployed worker; everything lives in a temporary directory that is removed afterwards (`REHEARSAL_KEEP=1` keeps it). It needs Node 22.13 or later, and takes under a minute. *(2026-11-18: since S1a the two steps are D6c, commit `992ff92`, schema v5, and this checkout, S1a, schema v6; the final line reads `rehearsal: OK — D6c -> S1a -> D6c -> S1a on one persisted store (…)`, the expected schema is v6 on the S1a side, and the S1a step also writes one settings revision and one sealed-secret row through the new methods and checks that D6c leaves them as they were.)*

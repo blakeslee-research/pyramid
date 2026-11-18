@@ -65,10 +65,10 @@ describeBoth('the removed-mail preference', (make) => {
     expect(await state.getControl()).toEqual(before);
   });
 
-  it('reports schema v5 with min_reader 3 in storageStats', async () => {
+  it('reports schema v6 with min_reader 3 in storageStats', async () => {
     const { state } = await make();
-    expect(SCHEMA_VERSION).toBe(5);
-    expect(await state.storageStats()).toMatchObject({ schemaVersion: 5, minReader: 3, codeVersion: 5 });
+    expect(SCHEMA_VERSION).toBe(6);
+    expect(await state.storageStats()).toMatchObject({ schemaVersion: 6, minReader: 3, codeVersion: 6 });
   });
 });
 
@@ -133,6 +133,6 @@ describe('the removed-mail preference: storage (real Durable Object)', () => {
     };
     const real = await outcomes(await makeReal());
     expect(real).toEqual(await outcomes(makeFake()));
-    expect(real.at(-1)).toEqual([5, 3, 5]);
+    expect(real.at(-1)).toEqual([6, 3, 6]);
   });
 });

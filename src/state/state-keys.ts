@@ -152,3 +152,21 @@ export function storageKeyFor(account: string, c: StorageConcern): string {
   }
   throw invalid();
 }
+
+// The per-account keys of one account other than `icloud`, as the purge of that account (schema v6, accountPurge) deletes
+// them. `icloud` is refused: its keys are today's bare ones, shared with nothing else, and never purged.
+
+/** Every quota key that belongs to `account` alone: each daily action's `<action>@a:<account>` (in QUOTA_ACTIONS order),
+ *  then the per-minute `imap-logins@a:<account>`. Throws for `icloud` or an invalid account id. */
+export function accountQuotaKeys(account: string): string[] {
+  if (!isSuffixAccount(account)) throw invalid();
+  return [...QUOTA_ACTIONS.map((a) => `${a}@a:${account}`), `${LOGIN_QUOTA}@a:${account}`];
+}
+
+/** The prefix of every cache key that belongs to `account` alone (`c:<account>:`, storageKeyFor's connector cache form). The
+ *  `:` after the id keeps one account's prefix from matching another id that starts with it. Throws for `icloud` or an
+ *  invalid account id. */
+export function accountCachePrefix(account: string): string {
+  if (!isSuffixAccount(account)) throw invalid();
+  return `c:${account}:`;
+}

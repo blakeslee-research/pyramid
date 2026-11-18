@@ -67,7 +67,7 @@ describe('a legacy linked_accounts row is never read', () => {
     const b = new Browser(h);
     expect((await login(b, auth)).status).toBe(200);
     const from = await seedLegacy(h.state);
-    const html = await ownerHtml(b);
+    const html = await ownerHtml(b, '/owner/accounts');
     expect((html.match(/not linked/g) ?? []).length).toBe(2);
     expect(html).not.toContain('linked as');
     expect(html).not.toContain('value="linked-unlink"');
