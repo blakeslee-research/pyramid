@@ -6,11 +6,12 @@
 // this file is src/mail/service.ts as it was at commit 20dd784, before it became the facade; that version is kept as the
 // test oracle test/oracle/mail-service-head.ts.
 //
-// The second entry point, `runLinkedMailCall` (the last section, "Linked mail calls", which has its own header), is what
-// the two linked work-mail facades (src/linked/graph.ts, src/linked/gmail.ts) call once per read tool call: no session and
-// no context; handles that ENFORCE the linked connector's declaration over the token vault's raw request, and a recorder
-// of the errors raised below the connector. Both entry points share the checked-connector factory, the error sanitizer
-// and the compile cache.
+// The second entry point, `runRestMailCall` (S2; the last section, "REST mail calls", which has its own header), is what
+// the mail entry calls once per tool call of a REST account (a panel account signed in with Microsoft or Google), reads
+// and writes alike: no session; handles that ENFORCE the REST connector's declaration over the token vault's raw request,
+// with the per-call abilities the core computes (restCallAbilities); a recorder of the errors raised below the connector;
+// and the same call context as iCloud, whose send runs the binding's REST recipe (src/gateway/rest-send.ts). Both entry
+// points share the checked-connector factory, the error sanitizer, the context and the compile cache.
 //
 //   runMailCall(deps, sctx, { tool, kind, policy? }, (ctx, conn) => operation(ctx, conn, …))
 //
@@ -143,7 +144,7 @@ import type {
   AccountSummary, AnyConnectorManifest, CallContext, CallPolicy, Checked, ComposedMessage, ComposeRequest, ConnectorHandles,
   ConnectorManifestDecl, Counter, DtoSchema, InternalReason, MailCapability, OutboundDecision, QuotaActionName,
   QuotaRefusalDetail, SafeLogFields, SendRequest, SendOutcome, ToolLog, ToolLogDecision, ToolLogLine, ToolLogReason,
-  ToolLogUpstream,
+  ToolLogUpstream, WriteTargets,
 } from './contract';
 import { normalizeAddress } from '../core/address';
 import { BridgeError, type ErrorCode, type SafeDetail } from '../core/errors';
@@ -156,7 +157,7 @@ import { LIMITS } from '../core/limits';
 import { decideRecipientsFor } from '../core/gate';
 import { getGatewayConfigFor } from '../config/load';
 import {
-  MAIL_CAPABILITIES, MAIL_CONNECTOR_OAUTH_CODES, MAIL_ERROR_CODES, MAIL_ERROR_FIELDS, MAIL_LINKED_ERRORS, MailConnectorErrorDto,
+  MAIL_CAPABILITIES, MAIL_CONNECTOR_OAUTH_CODES, MAIL_ERROR_CODES, MAIL_ERROR_FIELDS, MAIL_LINKED_ERRORS, MAIL_LINKED_HINTED, MailConnectorErrorDto,
 } from '../categories/mail/dto';
 import { composeMessage } from '../protocols/mime/compose';
 import { cacheDeleteFor, cacheGetFor, cachePutFor, LEGACY_ACCOUNT } from './account-state';
@@ -316,7 +317,7 @@ function isTestMode(): boolean {
 let connectorsForTest: Readonly<Record<string, AnyConnectorManifest>> | null = null;
 
 /**
- * Test hook: both entry points, runMailCall (iCloud mail) and runLinkedMailCall (the linked work-mail accounts), take
+ * Test hook: both entry points, runMailCall (iCloud mail) and runRestMailCall (the REST mail accounts), take
  * connector `id`'s manifest from `table` when it has that own key (any other id still comes from CONNECTORS); null
  * restores the registry. Inert outside test mode (it neither sets nor is read), so a deployed Worker always uses the
  * CONNECTORS table. Never call this from src/.
@@ -407,7 +408,7 @@ async function runAttempt<T>(deps: AppDeps, sctx: ServiceContext, a: AttemptInpu
       connector: made, methods: CATEGORIES.mail.connectorMethods, decl: a.w.decl, kind: a.kind, baseCapabilities: a.w.baseCaps,
       ...sink, coreError: scope.coreError, writes,
     });
-    context = callContext(deps, sctx, a, { handles, budget, address, errors });
+    context = callContext(deps, sctx, icloudContextInput(deps, sctx, a), { handles, budget, address, errors, registry: newRegistry() });
     return await a.fn(context.ctx, conn.conn);
   } finally {
     context?.end();
@@ -554,7 +555,15 @@ function entitled(provider: 'microsoft' | 'google' | null, code: unknown, detail
     }
     if (mine !== undefined) return !hinted || hint === mine;
     if (others) return false;
-    return !hinted;
+    if (!hinted) return true;
+    // S2: a hint on a pair every declaration may raise bare, only for the provider it is listed for (MAIL_LINKED_HINTED).
+    if (provider === null) return false;
+    const listed = MAIL_LINKED_HINTED[provider];
+    for (let i = 0; i < listed.length; i++) {
+      const x = listed[i]!;
+      if (x.code === code && x.reason === reason && x.hint === hint) return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -814,6 +823,10 @@ export interface CheckedMailConnectorInput extends ConnectorLogSink {
    *  hint; the iCloud path and the test kit's IMAP mode). A linked call passes linkedCoreDetailRules (a vouched hint of
    *  the token vault may stay; see "Linked mail calls"). */
   readonly coreDetailRules?: (e: unknown) => boolean;
+  /** S2: called (synchronously, a plain function) with every thread reference the connector's `threadRef` returned, as
+   *  the method table's schema parsed it (a string; null is not recorded), before the category receives it. A REST call
+   *  records them for the draft inspector and the gmail-send recipe. Absent: nothing is recorded (iCloud, the kit). */
+  readonly onThreadRef?: (ref: string) => void;
 }
 
 interface MethodRow {
@@ -951,6 +964,7 @@ export function checkedMailConnector(input: CheckedMailConnectorInput): CheckedM
   if (kind !== 'read' && kind !== 'write') throw new BridgeError('internal');
   if (typeof writes !== 'object' || writes === null || typeof writes.enter !== 'function') throw new BridgeError('internal');
   const enter = writes.enter;
+  const onThreadRef = typeof input.onThreadRef === 'function' ? input.onThreadRef : undefined;
   const rows = methodRows(input.methods);
   const caps = newSet<string>();
   const baseCaps = input.baseCapabilities;
@@ -1006,6 +1020,7 @@ export function checkedMailConnector(input: CheckedMailConnectorInput): CheckedM
         if (fatal !== null && !errors.entitled(ownData(fatal, 'code'), ownData(fatal, 'detail'), name)) {
           throw errors.invalidOutput(name, { path: ['firstFatal'], code: 'custom' });
         }
+        if (onThreadRef !== undefined && name === 'threadRef' && typeof parsed === 'string') onThreadRef(parsed);
         return parsed;
       }),
     });
@@ -1029,6 +1044,8 @@ interface ContextParts {
   readonly budget: Counter;
   readonly address: string | null;
   readonly errors: ConnectorErrors;
+  /** The call's registry (composed messages, thread references), shared with the call state the handles read (S2). */
+  readonly registry: CallRegistry;
 }
 
 /** A composed message as the registry keeps it: the core's private copy of the bytes. */
@@ -1038,6 +1055,56 @@ interface Composed {
   readonly messageIdHeader: string;
   readonly from: string;
   readonly envelopeRecipients: readonly string[];
+}
+
+/**
+ * S2: what one call records while it runs, read by the context (send) and, for a REST call, by the call state the
+ * handles hand the write inspectors: every message ctx.compose produced (private copies) and every thread reference the
+ * checked connector's `threadRef` returned. Core only; one per call (per attempt for iCloud).
+ */
+interface CallRegistry {
+  readonly composed: Composed[];
+  readonly threads: string[];
+  /** S2 (finding C-4): the destinations (container LocalIds) the category recorded through ctx.recordWriteTargets. */
+  readonly resolved: string[];
+  /** S2 (finding C-4): the message LocalIds the category recorded through ctx.recordWriteTargets. */
+  readonly targets: string[];
+}
+
+function newRegistry(): CallRegistry {
+  return { composed: [], threads: [], resolved: [], targets: [] };
+}
+
+/** Most write-target messages one call records (two update-sized batches) and most destinations. */
+const MAX_WRITE_TARGETS = 2 * LIMITS.mailUpdateMaxIds;
+const MAX_WRITE_DESTINATIONS = 8;
+
+/**
+ * What the context is built from (S2: the iCloud attempt and the REST call both describe themselves this way, so the
+ * context is one function for both). `submit` runs the binding's send recipe with the core's private copy of the
+ * message, the recorded recipients and the thread reference the send was asked for (already checked by `threadRefOk`).
+ */
+interface ContextInput {
+  readonly tool: string;
+  readonly kind: 'read' | 'write';
+  readonly policy: CallPolicy | undefined;
+  /** The account the quotas are charged to (bare keys for `icloud`). */
+  readonly accountId: string;
+  readonly label: string;
+  readonly tags: readonly string[];
+  readonly baseCaps: readonly MailCapability[];
+  readonly manifest: AnyConnectorManifest;
+  readonly capabilities: (h: ConnectorHandles<unknown>) => unknown;
+  /** The recipe `submit` runs, or null when the declaration's recipe is not the one this entry point submits with
+   *  (then send is internal, at the point the iCloud path has always refused it). */
+  readonly recipe: 'smtp' | 'graph-sendmail' | 'gmail-send' | null;
+  /** A send request's `threadRef` (an own data property: ABSENT, undefined, null or a value) is acceptable. */
+  readonly threadRefOk: (v: unknown) => boolean;
+  readonly submit: (s: { readonly entry: Composed; readonly message: Uint8Array; readonly recipients: readonly string[]; readonly threadRef: string | null }) => Promise<SendOutcome>;
+  /** S2 (finding C-1): true when the recipe submits the message's HEADERS as its recipients (graph-sendmail, gmail-send):
+   *  a send-mode message then keeps its Bcc header (compose.ts sendBccHeader). False for SMTP (iCloud), whose envelope
+   *  carries Bcc: the send-mode bytes stay exactly what they always were. */
+  readonly sendBccHeader: boolean;
 }
 
 const QUOTA_ACTION_SET: ReadonlySet<string> = (() => {
@@ -1054,7 +1121,7 @@ const TOOL_LOG_CODES: ReadonlySet<string> = (() => {
 // ----- D6a: the category log interface (contract ToolLog), shared by the mail, calendar and contacts call contexts -----
 
 /** The closed `upstream` values of a ToolLog line (contract ToolLogUpstream). */
-export const TOOL_LOG_UPSTREAMS = freeze(['imap', 'smtp', 'caldav', 'carddav'] as const satisfies readonly ToolLogUpstream[]);
+export const TOOL_LOG_UPSTREAMS = freeze(['imap', 'smtp', 'caldav', 'carddav', 'graph', 'gmail'] as const satisfies readonly ToolLogUpstream[]);
 /** The closed `decision` values of a ToolLog line (contract ToolLogDecision): every value the removed trace code could
  *  write. test/unit/gateway/category-log.test.ts ties this list to the type and the type to its sources. */
 export const TOOL_LOG_DECISIONS = freeze([
@@ -1209,14 +1276,31 @@ function stringList(v: unknown, max: number): readonly string[] | null {
   return freeze(out);
 }
 
-function callContext<T>(deps: AppDeps, sctx: ServiceContext, a: AttemptInput<T>, p: ContextParts): ContextHandle {
+/** The iCloud attempt as the context's input (the values the context read from the attempt before S2, unchanged). */
+function icloudContextInput<T>(deps: AppDeps, sctx: ServiceContext, a: AttemptInput<T>): ContextInput {
+  return {
+    tool: a.tool, kind: a.kind, policy: a.policy, accountId: a.account.id, label: a.w.gwAccount.label, tags: a.w.binding.tags,
+    baseCaps: a.w.baseCaps, manifest: a.w.manifest, capabilities: a.w.capabilities,
+    recipe: a.w.decl.send === 'smtp' ? 'smtp' : null,
+    threadRefOk: (v: unknown): boolean => v === ABSENT || v === undefined || v === null,
+    submit: async (s): Promise<SendOutcome> => {
+      await submitSmtp(deps, sctx, a.account, {
+        from: s.entry.from, recipients: [...s.recipients], message: s.message, messageIdHeader: s.entry.messageIdHeader,
+      });
+      return freeze({ confirmed: true });
+    },
+    sendBccHeader: false,
+  };
+}
+
+function callContext(deps: AppDeps, sctx: ServiceContext, a: ContextInput, p: ContextParts): ContextHandle {
   const state = deps.state;
   const log = sctx.log;
   const cid = sctx.correlationId;
   const write = a.kind === 'write';
   let ended = false;
   let drawn: { readonly uuid: string; readonly now: number } | null = null;
-  const composed: Composed[] = [];
+  const composed: Composed[] = p.registry.composed;
   let decision: { readonly recipients: readonly string[] } | null = null;
   const submitted = newSet<string>();
   const sent = newSet<string>();
@@ -1255,9 +1339,9 @@ function callContext<T>(deps: AppDeps, sctx: ServiceContext, a: AttemptInput<T>,
   const quotaLog = { log, cid };
 
   const account: AccountSummary = freeze({
-    id: a.account.id,
-    label: a.w.gwAccount.label,
-    tags: freeze([...a.w.binding.tags]),
+    id: a.accountId,
+    label: a.label,
+    tags: freeze([...a.tags]),
     address: p.address,
     selfAddresses: freeze([] as string[]),
     timeZone: deps.cfg.timeZone,
@@ -1272,7 +1356,7 @@ function callContext<T>(deps: AppDeps, sctx: ServiceContext, a: AttemptInput<T>,
     account,
     caps: ((): ReadonlySet<MailCapability> => {
       const s = newSet<MailCapability>();
-      for (const c of a.w.baseCaps) setAdd(s, c);
+      for (const c of a.baseCaps) setAdd(s, c);
       return s;
     })(),
     policy: callPolicy,
@@ -1287,13 +1371,13 @@ function callContext<T>(deps: AppDeps, sctx: ServiceContext, a: AttemptInput<T>,
     quota: freeze(async (action: QuotaActionName, n: number, detail: QuotaRefusalDetail = {}): Promise<void> => {
       writing();
       const key = quotaKey(action, n);
-      await chargeQuota(state, policy(), a.account.id, key, n, detail, quotaLog);
+      await chargeQuota(state, policy(), a.accountId, key, n, detail, quotaLog);
     }),
 
     quotaAllows: freeze(async (action: QuotaActionName, n: number): Promise<boolean> => {
       writing();
       const key = quotaKey(action, n);
-      const allowed = await quotaAllowsFor(state, policy(), a.account.id, key, n, quotaLog);
+      const allowed = await quotaAllowsFor(state, policy(), a.accountId, key, n, quotaLog);
       if (allowed && key === 'send') sendsAllowed += n;
       return allowed;
     }),
@@ -1325,6 +1409,8 @@ function callContext<T>(deps: AppDeps, sctx: ServiceContext, a: AttemptInput<T>,
       const r = composeMessage({
         mode, from, to: request.to, cc: request.cc, bcc: request.bcc, subject: request.subject, body: request.body,
         reply: request.reply, forward: request.forward, quoteOriginal: request.quoteOriginal, now, uuid: () => uuid,
+        // S2 (finding C-1): a REST recipe takes the recipients from the headers, so its send form keeps Bcc; never iCloud.
+        ...(mode === 'send' && a.sendBccHeader === true ? { sendBccHeader: true } : {}),
       });
       const kept = copyGenuineBytes(r.bytes);
       if (kept === null) throw new BridgeError('internal');
@@ -1345,7 +1431,8 @@ function callContext<T>(deps: AppDeps, sctx: ServiceContext, a: AttemptInput<T>,
       if (!emailTool || sendsAllowed < 1) throw gateMismatch();
       if (typeof r !== 'object' || r === null) throw gateMismatch();
       const threadRef = ownData(r, 'threadRef');
-      if (threadRef !== ABSENT && threadRef !== undefined && threadRef !== null) throw gateMismatch();
+      // iCloud: none at all. A REST call: none, or (gmail-send) a thread reference the checked connector returned in this call.
+      if (!a.threadRefOk(threadRef)) throw gateMismatch();
       const message = ownData(r, 'message');
       const bytes = typeof message === 'object' && message !== null ? copyGenuineBytes(ownData(message, 'bytes')) : null;
       if (bytes === null) throw gateMismatch();
@@ -1356,7 +1443,7 @@ function callContext<T>(deps: AppDeps, sctx: ServiceContext, a: AttemptInput<T>,
       // An email decision, for exactly that message's envelope (same recipients, same order, same spelling).
       const d = decision;
       if (d === null || !sameList(d.recipients, entry.envelopeRecipients)) throw gateMismatch();
-      if (a.w.decl.send !== 'smtp') throw new BridgeError('internal');
+      if (a.recipe === null) throw new BridgeError('internal');
       const message2 = copyGenuineBytes(entry.bytes);
       if (message2 === null) throw new BridgeError('internal');
       // Defence in depth, immediately before submission: the old service's gate decision, run again over the recorded recipients
@@ -1365,11 +1452,12 @@ function callContext<T>(deps: AppDeps, sctx: ServiceContext, a: AttemptInput<T>,
       if (regate.decision !== 'send' || !isArray(regate.recipients) || !sameList(regate.recipients, d.recipients)) throw gateMismatch();
       sendsAllowed -= 1;
       setAdd(submitted, entry.messageIdHeader);
-      await submitSmtp(deps, sctx, a.account, {
-        from: entry.from, recipients: [...d.recipients], message: message2, messageIdHeader: entry.messageIdHeader,
+      // The binding's recipe (iCloud: submitSmtp, while the IMAP session is open; REST: rest-send.ts submitRest).
+      const outcome = await a.submit({
+        entry, message: message2, recipients: d.recipients, threadRef: typeof threadRef === 'string' ? threadRef : null,
       });
       setAdd(sent, entry.messageIdHeader);
-      return freeze({ confirmed: true });
+      return outcome;
     }),
 
     claimOnce: freeze(async (purpose: 'sent-append', key: string): Promise<boolean> => {
@@ -1395,7 +1483,7 @@ function callContext<T>(deps: AppDeps, sctx: ServiceContext, a: AttemptInput<T>,
       live();
       let raw: unknown;
       try {
-        raw = await apply(a.w.capabilities, a.w.manifest, [p.handles]);
+        raw = await apply(a.capabilities, a.manifest, [p.handles]);
       } catch (e) {
         throw p.errors.sanitize(e, 'capabilities');
       }
@@ -1409,92 +1497,134 @@ function callContext<T>(deps: AppDeps, sctx: ServiceContext, a: AttemptInput<T>,
       }
       return out;
     }),
+
+    // S2 (finding C-4): what the category decided this call may change, for the write inspectors (restCallState). A write
+    // call only; plain data copied; bounded.
+    recordWriteTargets: freeze((t: WriteTargets): void => {
+      writing();
+      if (typeof t !== 'object' || t === null) throw gateMismatch();
+      const messages = stringList(ownData(t, 'messages'), LIMITS.mailUpdateMaxIds);
+      const destination = ownData(t, 'destination');
+      if (messages === null || (destination !== null && typeof destination !== 'string')) throw gateMismatch();
+      const reg = p.registry;
+      for (const m of messages) {
+        if (reg.targets.includes(m)) continue;
+        if (reg.targets.length >= MAX_WRITE_TARGETS) throw gateMismatch();
+        reg.targets.push(m);
+      }
+      if (typeof destination === 'string' && !reg.resolved.includes(destination)) {
+        if (reg.resolved.length >= MAX_WRITE_DESTINATIONS) throw gateMismatch();
+        reg.resolved.push(destination);
+      }
+    }),
   });
 
   return freeze({ ctx, end: freeze((): void => { ended = true; }) });
 }
 
 // =====================================================================================================================
-// Linked mail calls (D4c-mail-3 "linked mail, enforcing"; C§21)
+// REST mail calls (S2; was "Linked mail calls", D4c-mail-3 "linked mail, enforcing", C§21)
 //
-// runLinkedMailCall is the second entry point: what the two linked work-mail facades (src/linked/graph.ts for the account
-// `m365`, src/linked/gmail.ts for `gmail`) call once per read tool call (mail_list_folders, mail_search, mail_get,
-// mail_get_attachment), AFTER they did, in today's order, everything that comes before a call's first provider request:
-// the family check, openVault (the account's link read from storage) and the validation of every input. It does no
-// storage and no network I/O of its own:
+// runRestMailCall is the entry point of every mail tool call of a REST account: a panel account signed in with Microsoft
+// (connector graph-mail) or Google (gmail-mail). It replaces runLinkedMailCall, which served the two read-only linked
+// accounts, and serves reads AND writes over the same bearer handles. The entry (src/categories/mail/entry.ts) uses it so:
 //
-//   runLinkedMailCall(deps, sctx, { tool, account, api }, (conn) => operation(conn, …))
+//   const api = await openRestMailVault(deps, sctx, 'mail_update', account);     // where it used to call openVault
+//   …the input validated, the write policy resolved (requireBindingPolicy(deps, 'mail', account))…
+//   return runRestMailCall(deps, sctx, { tool: 'mail_update', account, api, policy }, (ctx, conn, rest) => runMailUpdate(ctx, conn, req, rest));
 //
-//  1. The spec: a linked read tool, the account `m365` or `gmail`, and the vault the facade opened for THAT account (its
-//     provider is the account, its raw `request` a function), and an operation. Anything else → bare internal, with no
-//     log line and no I/O.
-//  2. The wiring: the account's connector from the fixed table LINKED_MAIL_CONNECTORS (the account id IS the provider,
-//     oauth/access.ts linkedAccountFor; today's linked services never consult the gateway model, and reading it would add
-//     a failure mode before a call that today cannot fail there; test/unit/gateway/linked-call.test.ts ties the table to
-//     the synthesized model); its manifest through manifestFor (the test seam applies); a declaration of that id, of the
-//     mail category, authenticating with OAuth at the account's own provider (LINK_PROVIDER_OF), with exactly one bearer
-//     endpoint; the route checker compiled once per isolate and public hostname (compiledFor, the iCloud path's cache)
-//     and bound with `{}` (both linked declarations' settings are the empty strict object); the base capabilities, all
-//     in the mail vocabulary. A failure is the iCloud wiring's one `internal_error` line {cid, tool, reason, connector,
-//     code?} (reason connector_unavailable, connector_malformed, connector_mismatch, checker_unavailable or
-//     capabilities_invalid) and a bare internal.
-//  3. The bearer transport the handles send through. Its host is the bound checker's entry host of that endpoint, what
-//     the handle compares a match's host with (never read from src/core/egress.ts: that module value-imports the Workers
-//     socket module and stays out of this file's import closure, which the Node integration tests load through
-//     src/mail/service.ts; the linked-call test ties the two host tables together). Its `request` is the vault's raw
-//     request (LinkedApi.request) wrapped by the call's recorder. The handle runs the checker BEFORE the slot, the
-//     deadline and the transport, so a request no declared route accepts is refused (internal{route_refused |
-//     host_refused} and the handle's refusal line) before the vault is asked for a token and before any byte leaves:
-//     ENFORCING. The connector never sees a token: the vault attaches it, refreshes it on a 401 and retries one transient
-//     failure (its own single retry, as today; nothing here retries), and the handle hands back the final response with
-//     its headers lowercased, without www-authenticate or set-cookie.
-//  4. The handles (createConnectorHandles): a READ call of a binding that is NOT writable, settings `{}`, no IMAP opener,
-//     transports {bearer} only, the account (id, the vault's address, no self addresses, the configured time zone), the
-//     service context's log, correlation id, deadline and signal, the wall clock, a fresh expansion budget, the
-//     per-account cache port (the linked connectors never call it), and the recorder's `record` as the error hook.
-//  5. The connector from the manifest's create(handles) (a throw sanitized as 'create'), behind the SAME checked-connector
-//     factory as iCloud: a read call (a write method is refused with internal{read_session}; the write gate is never
-//     entered), with the recorder's coreError and the linked detail rules below.
-//  6. fn(checked connector); in `finally` the checked connector, the handle instance (its queued requests refused, the
-//     connector's signal aborted, every handle refusing from then on) and the recorder are ended, in that order.
-// No IMAP session and no call context (no linked operation uses a context member: no quota, compose, send or capability
-// check), so no circuit, no quota and no retry beyond the vault's own, exactly as today.
+// THE ABILITIES (restCallAbilities; the security rule "REST writes"). What a call may do at the provider is computed by
+// the core from the CALL (the tool) and the BINDING (its switches and its effective policy, read from the request's
+// configuration on every call, never cached across calls), never from the connector and never from the stored sign-in:
+//  - a read tool: {write: false, send: false};
+//  - mail_update and mail_draft: {write: ops.write ∧ ¬readOnly, send: false};
+//  - mail_send: {write: ops.send ∧ ¬readOnly, send: ops.send ∧ ¬readOnly ∧ ¬draftOnly}.
+// `ops` is the binding's after the legacy layer's CAP_MAIL_* switches. openRestMailVault opens the vault with exactly
+// these (the vault drops `send` further when the stored sign-in cannot submit, which makes the call draft-only); every
+// API request the vault sends carries them to the egress, whose method-and-path table refuses a write or send request
+// the call may not make (the outer pin). So a binding whose writing is switched off cannot write in its very next call,
+// whatever its token allows.
 //
-// THE RECORDER (httpCoreErrors, exported for the test kit's bearer mode): the HTTP counterpart of the session scope's
-// record (session-scope.ts). An error raised BELOW the connector reaches the sanitizer through connector code, which must
-// rethrow it as it is; that "the core raised this very object in this call" is a fact the core records at the moment of
-// the raise, under the object's identity (a key a connector cannot forge), never a property a connector could set.
-// `wrap(f)` gives the transport function whose rejection with a BridgeError (from the vault, its refresh and the egress:
-// re-link, refused or unavailable sign-in, deadline, redirect, network, timeout, too_large) is recorded before it is
-// passed on unchanged; `record` is the handles' error hook (every refusal, and the upstream_unavailable{network} the
-// bearer sender makes of anything else a transport throws). The recorder vouches ONLY for a BridgeError (prototype
-// exactly BridgeError.prototype) with an own data `code` of the ErrorCode vocabulary and an own data plain `detail` whose
-// own properties are data properties holding a string or a finite number; anything else is passed on unrecorded (the
-// sanitizer then holds it to the closed connector vocabulary). FROZEN WHEN RECORDED: at that moment, before any connector
-// code can see it, the error object and its detail (primitives only, so that is all the way down) are frozen; what a
-// `cause` holds is never touched. No core code writes to an error after raising it, so the freeze changes nothing for
-// the core; a connector's write fails however long after the raise it is attempted. `coreError(e)` answers the
-// sanitizer's question by identity (the recorded object while it is exactly as recorded, else the error as recorded,
-// rebuilt; undefined for anything not recorded), never throws and runs no code of `e`. After `end()` nothing more is
-// recorded. One recorder per call: what one call recorded is unknown to every other.
+//  1. The spec: a mail tool, an account id, the vault opened for that account, and (write tools only, required) the
+//     binding's effective policy; anything else → bare internal, no line, no I/O.
+//  2. The wiring (restWiring): the account's mail binding in the request's gateway model; its connector (graph-mail or
+//     gmail-mail, the only REST mail connectors) through manifestFor (the test seam applies); a declaration of that id,
+//     of the mail category, authenticating with OAuth at the provider of the binding's app, with exactly one bearer
+//     endpoint; the route checker compiled once per isolate and hostname (compiledFor) and bound with the binding's
+//     settings; the base capabilities, all in the mail vocabulary. The abilities are computed again (restCallAbilities)
+//     and the vault's must not exceed them; its account must be the spec's and its kind the connector's (a vault opened
+//     for a read tool, or for another account, is never used for a write). A failure is one `internal_error` line
+//     {cid, tool, reason, connector?, code?} and a bare internal.
+//  3. The bearer transport: its host is the bound checker's entry host of the endpoint; its `request` is the vault's raw
+//     request wrapped by the call's recorder (below). The handle runs the checker BEFORE the vault is asked for a token,
+//     so a request no declared route accepts is refused before any byte leaves (ENFORCING). The connector never sees a
+//     token. A GET is retried by the vault as it always was; a POST or PATCH never (except once after a 401).
+//  4. The handles: a read call (read tools) or a write call (mail_update, mail_draft, mail_send). `writable` is the
+//     handles' binding fact (SEC-84): in a write call exactly the call's write ability (so a write route exists only
+//     then); in a read call whether the binding may write at all (not read-only under its policy, write or send switched
+//     on), so that a write route in a read call is refused for what it is (internal{route_refused}, write_in_read_call)
+//     and on a read-only binding as disabled{read_only}, as for iCloud; a read call never writes either way (the handle
+//     refuses every write route of a read call, and its abilities at the egress are none). The binding's settings, transports {bearer}
+//     only, the account (id, the vault's address, no self addresses, the configured time zone), and the call state:
+//     NO_CALL_STATE's members plus composedDrafts() (private copies of every draft-mode message ctx.compose produced in
+//     this call) and threadRefs() (every value the checked connector's threadRef returned in this call), which the
+//     draft inspectors require (a draft body equal to a composed draft; a threadId the call recorded); and (review
+//     finding C-4) resolved() and targets(): the destinations and messages the category recorded through
+//     ctx.recordWriteTargets, which the move, label, flag and trash inspectors require. In a WRITE call the handles also
+//     get the tool's write routes (REST_WRITE_ROUTES: draft-create only for mail_draft and mail_send; the flag, move,
+//     modify and trash routes only for mail_update) and the call's ONE write gate, the gate the checked connector enters
+//     for update and saveDraft (review finding C-2): any other write route, and any write route sent from a read method
+//     (fetchMessage, threadRef, resolveContainer, …), is refused (internal{route_refused}) before any request.
+//  5. The connector from create(handles), behind the SAME checked-connector factory as iCloud (a write method refused in
+//     a read call), with the recorder's coreError, the linked detail rules and the thread-reference hook.
+//  6. The shared call context (callContext, the iCloud context's very function): quotas charged to the account
+//     (`<action>@a:<account>`, src/gateway/quotas.ts), compose from the vault's address, the outbound decision, and
+//     ctx.send dispatching on the declaration's recipe: graph-sendmail and gmail-send run src/gateway/rest-send.ts
+//     submitRest after every check iCloud's send makes. Both recipes take the recipients from the message's headers, so a
+//     send-mode message of a REST call keeps its Bcc header (compose.ts sendBccHeader; review finding C-1). A read call's context permits nothing (every writing member
+//     refuses with internal{read_session}).
+//  7. fn(ctx, conn, rest) with rest = {upstream: 'graph' | 'gmail', sentCopy} from the declaration; in `finally` the
+//     context, the checked connector, the handles and the recorder are ended, in that order.
+// No IMAP session: no circuit and no login quota; nothing here retries.
+//
+// THE RECORDER (httpCoreErrors, exported for the test kit's bearer mode and the DAV calls): the HTTP counterpart of the
+// session scope's record (session-scope.ts). An error raised BELOW the connector reaches the sanitizer through connector
+// code, which must rethrow it as it is; that "the core raised this very object in this call" is a fact the core records
+// at the moment of the raise, under the object's identity (a key a connector cannot forge), never a property a connector
+// could set. `wrap(f)` gives the transport function whose rejection with a BridgeError (from the vault, its refresh and
+// the egress: re-link, refused or unavailable sign-in, a write status, deadline, redirect, network, timeout, too_large,
+// the abilities pin) is recorded before it is passed on unchanged; `record` is the handles' error hook (every refusal,
+// and the upstream_unavailable{network} the bearer sender makes of anything else a transport throws). The recorder
+// vouches ONLY for a BridgeError (prototype exactly BridgeError.prototype) with an own data `code` of the ErrorCode
+// vocabulary and an own data plain `detail` whose own properties are data properties holding a string or a finite
+// number; anything else is passed on unrecorded (the sanitizer then holds it to the closed connector vocabulary). FROZEN
+// WHEN RECORDED: at that moment, before any connector code can see it, the error object and its detail are frozen; what
+// a `cause` holds is never touched. `coreError(e)` answers the sanitizer's question by identity (the recorded object
+// while it is exactly as recorded, else the error as recorded, rebuilt; undefined for anything not recorded), never
+// throws and runs no code of `e`. After `end()` nothing more is recorded. One recorder per call.
 //
 // HINTS ON VOUCHED ERRORS. The iCloud rules (keptErrorDetail, withinDetailRules) admit no hint: the IMAP session never
-// attaches one. The vault does: relinkHint(p) for a re-link or a refused grant, and "<provider> sign-in is temporarily
-// unavailable; retry later." when the token endpoint fails. So the checked connectors built here take
-// linkedCoreDetailRules as their `coreDetailRules`: the withinDetailRules rule, plus a hint EQUAL to one of VAULT_HINTS
-// (the closed list, built from the providers module's own function and provider-name table), plus, for too_large only,
-// the two token-answer reasons the egress spells with a hyphen (`m365-token_response`, `google-token_response`), which
-// DETAIL_REASON refuses. They apply only to errors the recorder vouched for (identity): a connector's own error, whatever
-// its shape, hint or reason, is held to the closed connector vocabulary as before. test/unit/gateway/
-// linked-errors-scan.test.ts proves that every error the vault, the providers module, the egress's linked fetch and the
-// handle's HTTP path construct passes unchanged.
+// attaches one. The vault does (VAULT_HINTS, closed, built from the vault's and the providers module's own functions),
+// so the checked connectors built here take linkedCoreDetailRules as their `coreDetailRules`: the withinDetailRules
+// rule, plus a hint EQUAL to one of VAULT_HINTS, plus, for too_large only, the two token-answer reasons the egress spells
+// with a hyphen (`m365-token_response`, `google-token_response`), which DETAIL_REASON refuses. They apply only to errors
+// the recorder vouched for (identity): a connector's own error is held to the closed connector vocabulary as before.
+// test/unit/gateway/linked-errors-scan.test.ts proves that every error the vault, the providers module, the egress's
+// API fetch and the handle's HTTP path construct passes unchanged.
 //
 // (Import declarations are hoisted: these load with the ones at the top of the file and sit here with the section that
 // uses them.)
-import type { LinkedApi } from './oauth/access';
-import { LINK_PROVIDER_OF, PROVIDER_NAMES, relinkHint } from './oauth/providers';
+import type { MailRestBinding } from '../categories/mail/ops/update';
+import { policyForBinding, type EffectivePolicy } from '../core/policy';
+import { isPanelOAuthApp } from '../config/schema';
+import { openRestVault, writeStatusError, type RestVault, type VaultAbilities } from './oauth/access';
+import { KIND_OF, PROVIDER_NAMES, relinkHint, signInAgainHint, type OAuthApp, type RestKind } from './oauth/providers';
 import type { BearerTransport } from './handles';
+import type { RestCallStateView } from './inspect';
+import { submitRest } from './rest-send';
 import { boundHosts } from './routes';
+
+export type { MailRestBinding } from '../categories/mail/ops/update';
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The recorder of errors raised below the connector
@@ -1591,7 +1721,7 @@ export interface HttpCoreErrors {
   end(): void;
 }
 
-/** A new recorder: one per linked call (runLinkedMailCall), or per connector instance in the test kit's bearer mode. */
+/** A new recorder: one per REST call (runRestMailCall) or DAV call, or per connector instance in the test kit's bearer mode. */
 export function httpCoreErrors(): HttpCoreErrors {
   let ended = false;
   const raised = newWeakMap<object, HttpRaised>();
@@ -1641,20 +1771,55 @@ export function httpCoreErrors(): HttpCoreErrors {
 // ---------------------------------------------------------------------------------------------------------------------
 // The detail rules of vouched errors
 
+/** The REST kinds (src/gateway/oauth/providers.ts RestKind), in a fixed order. */
+const REST_KINDS: readonly RestKind[] = freeze(['m365', 'gmail'] as const);
+
+/** The `disabled{account_not_linked}` hint openRestVault gives an account nobody has signed in to (restated: the vault
+ *  builds it inline; test/unit/gateway/linked-errors-scan.test.ts drives the real vault and finds this very text). */
+export function notLinkedHint(p: RestKind): string {
+  return `The owner has not signed in to this ${PROVIDER_NAMES[p]} account yet (owner page, Accounts).`;
+}
+
+/** Every hint the vault's write-status mapping gives `p` (writeStatusError itself, over every status branch it maps). */
+function writeStatusHints(p: RestKind): string[] {
+  const out: string[] = [];
+  const enc = new TextEncoder();
+  const res = (status: number, body = ''): { status: number; headers: Headers; bytes: Uint8Array } => ({ status, headers: new Headers(), bytes: enc.encode(body) });
+  const samples = [
+    writeStatusError(p, 'POST', '/', res(400)),
+    writeStatusError(p, 'POST', '/', res(401)),
+    writeStatusError(p, 'POST', '/', res(403, '{"error":{"code":"ErrorAccessDenied"}}')),
+    writeStatusError(p, 'POST', '/', res(403, '{"error":{"errors":[{"reason":"domainPolicy"}]}}')),
+    writeStatusError(p, 'POST', '/', res(403)),
+    writeStatusError(p, 'PATCH', '/', res(500)),
+  ];
+  for (const e of samples) if (typeof e.detail.hint === 'string') out.push(e.detail.hint);
+  return out;
+}
+
 /**
  * The hints the token vault attaches to errors it raises below the connector, closed, per provider: relinkHint (a
- * re-link, a refused grant: providers.ts grantFailure, access.ts refresh) and the "sign-in is temporarily unavailable"
- * hint, which grantFailure builds inline from the provider name (it has no function of its own; the linked-call test
- * drives the real refresh against an unavailable token endpoint and finds that very text here).
+ * re-link, a refused grant: providers.ts grantFailure, access.ts refresh and unopenable links), the "sign-in is
+ * temporarily unavailable" hint grantFailure builds inline, signInAgainHint (insufficient_scope: the floor, a 403
+ * ErrorAccessDenied / insufficientPermissions), the account_not_linked hint, and every hint of the write-status mapping
+ * (writeStatusError: rejected, re-link, sign in again, the administrator's block, forbidden, unavailable). Each once.
+ * S2 fix pass B-2: also the app-credentials hint grantFailure builds inline for upstream_auth_failed{app_credentials_rejected}
+ * (the same text as providers.ts appCredentialsHint; test/unit/gateway/linked-call.test.ts ties the two).
  */
-export const VAULT_HINTS: readonly string[] = freeze([
-  relinkHint('m365'), relinkHint('gmail'),
-  `${PROVIDER_NAMES.m365} sign-in is temporarily unavailable; retry later.`,
-  `${PROVIDER_NAMES.gmail} sign-in is temporarily unavailable; retry later.`,
-]);
+export const VAULT_HINTS: readonly string[] = ((): readonly string[] => {
+  const all: string[] = [];
+  for (const p of REST_KINDS) {
+    all.push(relinkHint(p), `${PROVIDER_NAMES[p]} sign-in is temporarily unavailable; retry later.`, signInAgainHint(p), notLinkedHint(p));
+    all.push(`${PROVIDER_NAMES[p]} refused this app's client id or secret. The owner must check the app on the owner page (Provider apps): the secret may have expired, or the wrong value was pasted.`);
+    all.push(...writeStatusHints(p));
+  }
+  const out: string[] = [];
+  for (const h of all) if (!out.includes(h)) out.push(h);
+  return freeze(out);
+})();
 
-/** The reasons the egress gives a token answer over its cap (core/egress.ts, `${target}_response` for the two token
- *  targets): today's client sees them, and their hyphen fails DETAIL_REASON. Admitted for too_large only. */
+/** The reasons the egress gives a token answer over its cap (core/egress.ts, `${LINKED_TARGET_LABELS[target]}_response`
+ *  for the two token targets): today's client sees them, and their hyphen fails DETAIL_REASON. Admitted for too_large only. */
 const TOKEN_ANSWER_REASONS: readonly string[] = freeze(['m365-token_response', 'google-token_response']);
 
 /** True when `v` is a string equal (===) to an element of `list`. */
@@ -1695,119 +1860,222 @@ export function withinLinkedDetailRules(e: unknown, hints: readonly string[]): b
   }
 }
 
-/** The detail rules of every checked connector a linked call builds (CheckedMailConnectorInput.coreDetailRules); exported
- *  so the test kit's bearer mode builds its checked connector exactly as runLinkedMailCall does. */
+/** The detail rules of every checked connector a REST call builds (CheckedMailConnectorInput.coreDetailRules); exported
+ *  so the test kit's bearer mode builds its checked connector exactly as runRestMailCall does. */
 export const linkedCoreDetailRules: (e: unknown) => boolean = freeze((e: unknown): boolean => withinLinkedDetailRules(e, VAULT_HINTS));
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The abilities and the vault
+
+/** The mail tools a REST account serves. */
+export type RestMailTool = 'mail_list_folders' | 'mail_search' | 'mail_get' | 'mail_get_attachment' | 'mail_update' | 'mail_draft' | 'mail_send';
+/** The read tools (a read call: no context member that writes, no write route). */
+export const REST_READ_TOOLS: readonly RestMailTool[] = freeze(['mail_list_folders', 'mail_search', 'mail_get', 'mail_get_attachment'] as const);
+/** The write tools (a write call), in the order of the tool list. */
+export const REST_WRITE_TOOLS: readonly RestMailTool[] = freeze(['mail_update', 'mail_draft', 'mail_send'] as const);
+
+const REST_READ_SET: ReadonlySet<string> = (() => {
+  const s = newSet<string>();
+  for (const t of REST_READ_TOOLS) setAdd(s, t);
+  return s;
+})();
+const REST_WRITE_SET: ReadonlySet<string> = (() => {
+  const s = newSet<string>();
+  for (const t of REST_WRITE_TOOLS) setAdd(s, t);
+  return s;
+})();
+
+/** What the core knows of each REST mail connector: its provider, its REST kind, the `upstream` of its log lines and the
+ *  one send recipe it may declare. Fixed: no other connector is a REST mail connector. */
+export const REST_MAIL_CONNECTORS: Readonly<Record<'graph-mail' | 'gmail-mail', {
+  readonly provider: 'microsoft' | 'google'; readonly kind: RestKind; readonly upstream: 'graph' | 'gmail'; readonly recipe: 'graph-sendmail' | 'gmail-send';
+}>> = freeze({
+  'graph-mail': freeze({ provider: 'microsoft', kind: 'm365', upstream: 'graph', recipe: 'graph-sendmail' } as const),
+  'gmail-mail': freeze({ provider: 'google', kind: 'gmail', upstream: 'gmail', recipe: 'gmail-send' } as const),
+});
+type RestConnectorMeta = (typeof REST_MAIL_CONNECTORS)[keyof typeof REST_MAIL_CONNECTORS];
+
+/**
+ * S2 (review finding C-2): the write routes each write tool of a REST call may use, per connector, by route name. The
+ * handles refuse every other write route of the declaration (internal{route_refused}, write_route_not_allowed), so a
+ * call whose write ability exists for one purpose cannot be used for another: mail_draft and mail_send create drafts only
+ * (the Graph send recipe's own draft is a core request, never a connector route), mail_update changes flags, moves and
+ * trashes only. A route named here that the declaration lacks is never matched; a write route the declaration adds is
+ * refused in every tool until it is listed here. test/unit/gateway/linked-call.test.ts ties the lists to the declarations.
+ */
+export const REST_WRITE_ROUTES: Readonly<Record<'graph-mail' | 'gmail-mail', Readonly<Record<'mail_update' | 'mail_draft' | 'mail_send', readonly string[]>>>> = freeze({
+  'graph-mail': freeze({
+    mail_update: freeze(['message-flags', 'message-move']), mail_draft: freeze(['draft-create']), mail_send: freeze(['draft-create']),
+  }),
+  'gmail-mail': freeze({
+    mail_update: freeze(['message-modify', 'message-trash']), mail_draft: freeze(['draft-create']), mail_send: freeze(['draft-create']),
+  }),
+});
+
+/** The write routes `tool` may use on connector `id` (REST_WRITE_ROUTES), or an empty list (a read tool, another
+ *  connector: no write route at all). Never throws. */
+export function restWriteRoutes(id: string, tool: string): readonly string[] {
+  if ((id !== 'graph-mail' && id !== 'gmail-mail') || (tool !== 'mail_update' && tool !== 'mail_draft' && tool !== 'mail_send')) return freeze([]);
+  return REST_WRITE_ROUTES[id][tool];
+}
+
+const ACCOUNT_ID_RE = /^[a-z][a-z0-9-]{1,30}$/;
+const NO_ABILITIES: VaultAbilities = freeze({ write: false, send: false });
+
+/** One REST mail binding as the request's gateway model holds it. */
+interface RestBinding {
+  readonly gwAccount: GatewayAccount;
+  readonly binding: GatewayBinding;
+  readonly meta: RestConnectorMeta;
+  readonly app: OAuthApp;
+  readonly policy: EffectivePolicy | null;
+  readonly ops: { readonly read: boolean; readonly write: boolean; readonly send: boolean };
+}
+
+/**
+ * The REST mail binding of `account` in the request's gateway model (deps.cfg, the settings overlay of this request), or
+ * a reason it has none: the account and its mail binding, a REST mail connector, the account's OAuth app (a panel app of
+ * the connector's provider), the binding's effective policy (policyForBinding, null when unavailable) and its ops after
+ * the legacy layer (a CAP_MAIL_* switch that turns an op off turns it off here). Read fresh on every call. Never throws.
+ */
+function restBindingOf(deps: Pick<AppDeps, 'env' | 'cfg'>, account: string): RestBinding | 'binding_unavailable' | 'app_unavailable' {
+  try {
+    if (typeof account !== 'string' || !regExpTest(ACCOUNT_ID_RE, account) || account === LEGACY_ACCOUNT) return 'binding_unavailable';
+    const model = getGatewayConfigFor(deps.env, deps.cfg);
+    const gwAccount = model.accounts.find((x) => x.id === account);
+    const binding = gwAccount?.services.mail;
+    if (gwAccount === undefined || binding === undefined || gwAccount.auth.kind !== 'oauth2') return 'binding_unavailable';
+    const connector = binding.connector as string;
+    if (connector !== 'graph-mail' && connector !== 'gmail-mail') return 'binding_unavailable';
+    const meta = REST_MAIL_CONNECTORS[connector];
+    const appId = gwAccount.auth.app;
+    const app = hasOwnProperty(model.oauthApps, appId) ? model.oauthApps[appId] : undefined;
+    if (!isPanelOAuthApp(app) || app.provider !== meta.provider) return 'app_unavailable';
+    // The deployment's ceilings: the legacy layer's CAP_MAIL_* (declared mode) and the CAP_MAIL_* switches themselves
+    // (cfg.flags, synthesized mode), which remain ceilings for every mail account.
+    const flags = deps.cfg.flags;
+    const off = (op: 'read' | 'write' | 'send'): boolean => (model.legacy !== null && model.legacy.opsOff.some((o) => o.category === 'mail' && o.op === op))
+      || flags[op === 'read' ? 'mail.read' : op === 'write' ? 'mail.write' : 'mail.send'] !== true;
+    const ops = freeze({
+      read: binding.ops.read === true && !off('read'),
+      write: binding.ops.write === true && !off('write'),
+      send: binding.ops.send === true && !off('send'),
+    });
+    return freeze({
+      gwAccount, binding, meta, ops, policy: policyForBinding(model, account, 'mail'),
+      app: freeze({ id: appId, provider: app.provider, clientId: app.clientId, authority: app.authority }),
+    });
+  } catch {
+    return 'binding_unavailable';
+  }
+}
+
+/**
+ * The abilities one call of `tool` on `account` may use at the provider (see the section's header), computed from the
+ * call and the binding's switches and effective policy as the request's configuration holds them NOW; never from the
+ * connector or the stored sign-in. A read tool, an unknown tool, an account without a REST mail binding or a binding
+ * whose policy cannot be resolved: none. Never throws.
+ */
+export function restCallAbilities(deps: Pick<AppDeps, 'env' | 'cfg'>, tool: RestMailTool, account: string): VaultAbilities {
+  if (typeof tool !== 'string' || !setHas(REST_WRITE_SET, tool)) return NO_ABILITIES;
+  const b = restBindingOf(deps, account);
+  if (typeof b === 'string' || b.policy === null) return NO_ABILITIES;
+  const p = b.policy;
+  if (tool === 'mail_send') {
+    const write = b.ops.send && p.readOnly !== true;
+    return freeze({ write, send: write && p.draftOnly !== true });
+  }
+  return freeze({ write: b.ops.write && p.readOnly !== true, send: false });
+}
+
+/**
+ * Opens the token vault of `account` for one call of `tool` (where the entry used to call openVault, so its refusals
+ * come first as they always did): the binding's app, and exactly restCallAbilities(deps, tool, account). An unknown tool
+ * or an account without a REST mail binding → bare disabled; a binding whose app is not a usable panel app → one
+ * `internal_error` line {cid, tool, reason: 'app_unavailable'} and a bare internal; then openRestVault's own refusals
+ * (account_not_linked, relink_required, insufficient_scope, state_unavailable).
+ */
+export async function openRestMailVault(deps: AppDeps, sctx: ServiceContext, tool: RestMailTool, account: string): Promise<RestVault> {
+  if (typeof tool !== 'string' || (!setHas(REST_READ_SET, tool) && !setHas(REST_WRITE_SET, tool))) throw new BridgeError('disabled');
+  const b = restBindingOf(deps, account);
+  if (b === 'binding_unavailable') throw new BridgeError('disabled');
+  if (b === 'app_unavailable') {
+    sctx.log.error('internal_error', { cid: sctx.correlationId, tool, reason: 'app_unavailable' });
+    throw new BridgeError('internal');
+  }
+  return openRestVault(deps, sctx, { account, app: b.app }, restCallAbilities(deps, tool, account));
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The call
 
-/** Linked account → its connector (the account id is the provider: oauth/access.ts linkedAccountFor). Fixed (2 above). */
-export const LINKED_MAIL_CONNECTORS: Readonly<{ m365: 'graph-mail'; gmail: 'gmail-mail' }> = freeze({ m365: 'graph-mail', gmail: 'gmail-mail' } as const);
-
-export interface LinkedMailCallSpec {
-  /** The tool (log lines). */
-  readonly tool: 'mail_list_folders' | 'mail_search' | 'mail_get' | 'mail_get_attachment';
-  /** The linked account, whose id is its provider. */
-  readonly account: 'm365' | 'gmail';
-  /** The vault the facade opened for this call (openVault ran first, exactly as today). */
-  readonly api: LinkedApi;
+export interface RestMailCallSpec {
+  /** The tool (log lines; its abilities). */
+  readonly tool: RestMailTool;
+  /** The panel account. */
+  readonly account: string;
+  /** The vault openRestMailVault opened for THIS tool and account in this request. */
+  readonly api: RestVault;
+  /** mail_update, mail_draft, mail_send (required): the binding's effective policy the entry resolved
+   *  (requireBindingPolicy(deps, 'mail', account)); the call context reads this very object. Read tools: absent. */
+  readonly policy?: CallPolicy;
 }
 
-/** A category operation: it receives the checked connector of the linked call and returns the tool's result. */
-export type LinkedMailOperation<T> = (conn: Checked<MailConnector>) => Promise<T>;
+/** A category operation of a REST call: the call context, the checked connector and what the core says of the binding. */
+export type RestMailOperation<T> = (ctx: CallContext<MailCapability>, conn: Checked<MailConnector>, rest: MailRestBinding) => Promise<T>;
 
-const LINKED_TOOLS: ReadonlySet<string> = (() => {
-  const s = newSet<string>();
-  for (const t of ['mail_list_folders', 'mail_search', 'mail_get', 'mail_get_attachment']) setAdd(s, t);
-  return s;
-})();
-
-type BearerRequest = BearerTransport['request'];
-
-/** The spec's parts, each read once as an own data property (step 1). */
-interface LinkedCall {
-  readonly tool: LinkedMailCallSpec['tool'];
-  readonly account: LinkedMailCallSpec['account'];
-  readonly api: object;
-  /** The vault's raw request (LinkedApi.request), read once. */
-  readonly request: BearerRequest;
+/** The spec's parts, each read once (step 1). */
+interface RestCall {
+  readonly tool: RestMailTool;
+  readonly kind: 'read' | 'write';
+  readonly account: string;
+  readonly api: RestVault;
+  readonly request: BearerTransport['request'];
   readonly address: string | null;
+  readonly vaultKind: unknown;
+  readonly vaultAccount: unknown;
+  readonly abilities: VaultAbilities;
+  readonly policy: CallPolicy | undefined;
 }
 
-/**
- * Runs one linked read call: `fn` with the checked connector of the account's connector, behind handles that enforce its
- * declaration over the vault's raw request (see the section's header). Errors of the wiring and of `fn` propagate
- * unchanged; what the connector throws is sanitized first (an error the core raised below it passes by identity).
- */
-export async function runLinkedMailCall<T>(deps: AppDeps, sctx: ServiceContext, spec: LinkedMailCallSpec, fn: LinkedMailOperation<T>): Promise<T> {
-  const call = linkedCallOf(spec, fn);
-  const w = linkedWiring(deps, sctx, call.tool, call.account);
-  const recorder = httpCoreErrors();
-  const api = call.api;
-  const request = call.request;
-  const send: BearerRequest = (path, o) => apply(request, api, [path, o]) as ReturnType<BearerRequest>;
-  const bearer: BearerTransport = freeze({ host: w.host, request: recorder.wrap(send) });
-  const sink: ConnectorLogSink = { log: sctx.log, correlationId: sctx.correlationId, tool: call.tool };
-  const errors = connectorErrors(sink, w.decl, recorder.coreError, linkedCoreDetailRules);
-  let instance: ConnectorInstance<unknown> | null = null;
-  let checked: CheckedMailConnector | null = null;
-  try {
-    instance = createConnectorHandles<unknown>({
-      decl: w.decl,
-      checker: w.checker,
-      account: { id: call.account, address: call.address, selfAddresses: [], timeZone: deps.cfg.timeZone },
-      writable: false,
-      callKind: 'read',
-      settings: {},
-      transports: { bearer },
-      cache: cachePort(deps),
-      log: sctx.log,
-      correlationId: sctx.correlationId,
-      now: () => Date.now(),
-      deadlineAt: sctx.deadlineAt,
-      signal: sctx.signal,
-      budget: expansionBudget(),
-      recordError: recorder.record,
-    });
-    let made: unknown;
-    try {
-      made = apply(w.create, w.manifest, [instance.handles]);
-    } catch (e) {
-      throw errors.sanitize(e, 'create');
-    }
-    checked = checkedMailConnector({
-      connector: made, methods: CATEGORIES.mail.connectorMethods, decl: w.decl, kind: 'read', baseCapabilities: w.baseCaps,
-      ...sink, coreError: recorder.coreError, writes: createWriteGate(), coreDetailRules: linkedCoreDetailRules,
-    });
-    return await fn(checked.conn);
-  } finally {
-    checked?.end();
-    instance?.end();
-    recorder.end();
-  }
-}
-
-/** Step 1: the spec's parts, read once through own data properties; anything else → bare internal (no line, no I/O). */
-function linkedCallOf(spec: unknown, fn: unknown): LinkedCall {
+/** Step 1: the spec's parts; anything else → bare internal (no line, no I/O). */
+function restCallOf(spec: unknown, fn: unknown): RestCall {
   const refused = (): never => { throw new BridgeError('internal'); };
   if (typeof spec !== 'object' || spec === null || typeof fn !== 'function') return refused();
   const tool = ownData(spec, 'tool');
   const account = ownData(spec, 'account');
   const api = ownData(spec, 'api');
-  if (typeof tool !== 'string' || !setHas(LINKED_TOOLS, tool)) return refused();
-  if (account !== 'm365' && account !== 'gmail') return refused();
-  if (typeof api !== 'object' || api === null || ownData(api, 'provider') !== account) return refused();
+  const policy = ownData(spec, 'policy');
+  if (typeof tool !== 'string' || (!setHas(REST_READ_SET, tool) && !setHas(REST_WRITE_SET, tool))) return refused();
+  if (typeof account !== 'string' || !regExpTest(ACCOUNT_ID_RE, account)) return refused();
+  if (typeof api !== 'object' || api === null) return refused();
+  const write = setHas(REST_WRITE_SET, tool);
+  if (write && (typeof policy !== 'object' || policy === null)) throw internal('policy_unavailable');
   const request = ownData(api, 'request');
   if (typeof request !== 'function') return refused();
   const address = ownData(api, 'address');
+  // The vault's abilities are an accessor of the core's own vault object (its current pin, a fresh copy per read).
+  let abilities: VaultAbilities;
+  try {
+    const a = (api as RestVault).abilities as unknown;
+    if (typeof a !== 'object' || a === null) return refused();
+    const w = (a as { write?: unknown }).write;
+    const s = (a as { send?: unknown }).send;
+    if (typeof w !== 'boolean' || typeof s !== 'boolean') return refused();
+    abilities = freeze({ write: w, send: s });
+  } catch {
+    return refused();
+  }
   return freeze({
-    tool: tool as LinkedMailCallSpec['tool'], account, api, request: request as BearerRequest,
-    address: typeof address === 'string' ? address : null,
+    tool: tool as RestMailTool, kind: write ? 'write' as const : 'read' as const, account, api: api as RestVault,
+    request: request as BearerTransport['request'], address: typeof address === 'string' ? address : null,
+    vaultKind: ownData(api, 'kind'), vaultAccount: ownData(api, 'account'), abilities,
+    policy: write ? (policy as CallPolicy) : undefined,
   });
 }
 
-interface LinkedWiring {
+interface RestWiring {
+  readonly rb: RestBinding;
   readonly manifest: AnyConnectorManifest;
   readonly decl: ConnectorManifestDecl;
   readonly checker: BoundChecker;
@@ -1815,10 +2083,13 @@ interface LinkedWiring {
   readonly host: string;
   readonly baseCaps: readonly MailCapability[];
   readonly create: (h: ConnectorHandles<unknown>) => unknown;
+  readonly capabilities: (h: ConnectorHandles<unknown>) => unknown;
+  /** The abilities this call may use (restCallAbilities, computed again here). */
+  readonly allowed: VaultAbilities;
 }
 
 /** The bound checker's entry host of the declaration's one bearer endpoint, or null (no such endpoint, or several). */
-function linkedBearerHost(decl: ConnectorManifestDecl, checker: BoundChecker): string | null {
+function restBearerHost(decl: ConnectorManifestDecl, checker: BoundChecker): string | null {
   try {
     let endpoint: string | null = null;
     for (const ep of decl.egress.http ?? []) {
@@ -1835,13 +2106,24 @@ function linkedBearerHost(decl: ConnectorManifestDecl, checker: BoundChecker): s
   }
 }
 
-/** Step 2: the wiring (no storage call, no egress); a failure is the iCloud wiring's line and a bare internal. */
-function linkedWiring(deps: AppDeps, sctx: ServiceContext, tool: string, account: 'm365' | 'gmail'): LinkedWiring {
+/** Step 2: the wiring (no storage call, no egress); a failure is one `internal_error` line and a bare internal. */
+function restWiring(deps: AppDeps, sctx: ServiceContext, call: RestCall): RestWiring {
+  const tool = call.tool;
   const fail = (reason: string, f: LogFields = {}): never => {
     sctx.log.error('internal_error', { cid: sctx.correlationId, tool, reason, ...f });
     throw new BridgeError('internal');
   };
-  const id = LINKED_MAIL_CONNECTORS[account];
+  const rb = restBindingOf(deps, call.account);
+  if (typeof rb === 'string') return fail(rb);
+  const id = rb.binding.connector as string;
+  // The vault must be the one opened for this account at its provider, with no ability beyond this call's.
+  if (call.vaultAccount !== call.account || call.vaultKind !== rb.meta.kind || KIND_OF[rb.app.provider] !== rb.meta.kind) {
+    return fail('vault_mismatch', { connector: id });
+  }
+  const allowed = restCallAbilities(deps, tool, call.account);
+  if ((call.abilities.write && !allowed.write) || (call.abilities.send && !allowed.send)) return fail('abilities_exceeded', { connector: id });
+  // A write call needs the vault opened for it: a vault opened for a read tool (no write ability) is not one.
+  if (call.kind === 'write' && call.abilities.write !== allowed.write) return fail('abilities_mismatch', { connector: id });
   const manifest = manifestFor(id);
   if (manifest === undefined || typeof manifest !== 'object' || manifest === null) return fail('connector_unavailable', { connector: id });
   const decl = ownData(manifest, 'decl');
@@ -1851,7 +2133,7 @@ function linkedWiring(deps: AppDeps, sctx: ServiceContext, tool: string, account
     return fail('connector_malformed', { connector: id });
   }
   const d = decl as ConnectorManifestDecl;
-  if (d.id !== id || d.category !== 'mail' || oauthProviderOf(d) !== LINK_PROVIDER_OF[account]) return fail('connector_mismatch', { connector: id });
+  if (d.id !== id || d.category !== 'mail' || oauthProviderOf(d) !== rb.meta.provider) return fail('connector_mismatch', { connector: id });
   let hostname = '';
   try {
     hostname = typeof deps.cfg.hostname === 'string' ? deps.cfg.hostname : '';
@@ -1860,14 +2142,153 @@ function linkedWiring(deps: AppDeps, sctx: ServiceContext, tool: string, account
   }
   const compiled = compiledFor(d, hostname);
   if (!compiled.ok) return fail('checker_unavailable', { connector: id, code: compiled.problems[0]?.code ?? 'declaration_malformed' });
-  const bound = bindSettings(compiled.manifest, {});
+  const bound = bindSettings(compiled.manifest, rb.binding.settings);
   if (!bound.ok) return fail('checker_unavailable', { connector: id, code: bound.problems[0]?.code ?? 'checker_unknown' });
-  const host = linkedBearerHost(d, bound.checker);
+  const host = restBearerHost(d, bound.checker);
   if (host === null) return fail('connector_mismatch', { connector: id });
   const baseCaps: MailCapability[] = [];
   for (const c of d.baseCapabilities) {
     if (typeof c !== 'string' || !setHas(MAIL_CAPABILITY_SET, c)) return fail('capabilities_invalid', { connector: id });
     baseCaps.push(c as MailCapability);
   }
-  return freeze({ manifest, decl: d, checker: bound.checker, host, baseCaps: freeze(baseCaps), create: create as LinkedWiring['create'] });
+  return freeze({
+    rb, manifest, decl: d, checker: bound.checker, host, baseCaps: freeze(baseCaps), allowed,
+    create: create as RestWiring['create'], capabilities: capabilities as RestWiring['capabilities'],
+  });
 }
+
+/** The most draft-mode messages and thread references the call state hands an inspection (the inspector's own bound). */
+const MAX_CALL_RECORDS = 16;
+
+/** The call state of a REST call (step 4): NO_CALL_STATE's members (no decision, no snapshot, no composed hashes; the
+ *  destinations the category recorded as `resolved`, S2 C-4; written out here because the inspectors module is value-imported only by the handles and the DAV call
+ *  entry, a pinned reach rule), plus the call's draft-mode messages (fresh private copies on every read) and its thread
+ *  references. */
+function restCallState(reg: CallRegistry): RestCallStateView {
+  return freeze({
+    outbound: freeze(() => null),
+    snapshot: freeze(() => null),
+    // S2 (finding C-4): the destinations and the messages the category recorded (ctx.recordWriteTargets), fresh copies.
+    // `targets` is ALWAYS present here, so the write inspectors apply the write-target rules on every REST call.
+    resolved: freeze((): readonly string[] => freeze([...reg.resolved])),
+    targets: freeze((): readonly string[] => freeze([...reg.targets])),
+    composed: freeze((): readonly string[] => freeze([])),
+    composedDrafts: freeze((): readonly Uint8Array[] => {
+      const out: Uint8Array[] = [];
+      for (const c of reg.composed) {
+        if (c.mode !== 'draft' || out.length >= MAX_CALL_RECORDS) continue;
+        const copy = copyGenuineBytes(c.bytes);
+        if (copy !== null) out.push(copy);
+      }
+      return freeze(out);
+    }),
+    threadRefs: freeze((): readonly string[] => freeze([...reg.threads])),
+  });
+}
+
+/** mail_send when the vault cannot submit (the stored sign-in lacks the send scope): the policy made draft-only, so every
+ *  send becomes a draft (an empty allowlist, as EffectivePolicy has under draft-only). */
+function draftOnlyPolicy(p: CallPolicy): CallPolicy {
+  return freeze({
+    readOnly: p.readOnly, draftOnly: true, allowlist: freeze({ set: freeze(newSet<string>()), invalid: p.allowlist.invalid }), caps: p.caps,
+  });
+}
+
+/**
+ * Runs one mail tool call of a REST account: `fn` with the call context, the checked connector of the account's
+ * connector and the binding's facts, behind handles that enforce its declaration over the vault's raw request (see the
+ * section's header). A write tool whose computed write ability is false is refused here, before any request: the
+ * binding is read-only (disabled{read_only}) or its switch is off (bare disabled). Errors of the wiring, the context and
+ * `fn` propagate unchanged; what the connector throws is sanitized first (an error the core raised below it passes by
+ * identity).
+ */
+export async function runRestMailCall<T>(deps: AppDeps, sctx: ServiceContext, spec: RestMailCallSpec, fn: RestMailOperation<T>): Promise<T> {
+  const call = restCallOf(spec, fn);
+  const w = restWiring(deps, sctx, call);
+  if (call.kind === 'write' && !w.allowed.write) {
+    throw w.rb.policy !== null && w.rb.policy.readOnly ? new BridgeError('disabled', { reason: 'read_only' }) : new BridgeError('disabled');
+  }
+  const meta = w.rb.meta;
+  const recorder = httpCoreErrors();
+  const api = call.api;
+  const request = call.request;
+  const send: BearerTransport['request'] = (path, o) => apply(request, api, [path, o]) as ReturnType<BearerTransport['request']>;
+  const bearer: BearerTransport = freeze({ host: w.host, request: recorder.wrap(send) });
+  const sink: ConnectorLogSink = { log: sctx.log, correlationId: sctx.correlationId, tool: call.tool };
+  const errors = connectorErrors(sink, w.decl, recorder.coreError, linkedCoreDetailRules);
+  const registry = newRegistry();
+  const address = call.address === null ? null : normalizeAddress(call.address);
+  // mail_send whose vault cannot submit: draft-only for this call (the send becomes a draft).
+  const policy = call.policy !== undefined && call.tool === 'mail_send' && !call.abilities.send ? draftOnlyPolicy(call.policy) : call.policy;
+  const recipe = w.decl.send === meta.recipe ? meta.recipe : null;
+  const budget = expansionBudget();
+  // S2 (finding C-2): ONE write gate for the call, entered by the checked connector for update and saveDraft and consulted
+  // by the handles, so a write route is sent only from inside a write-declared method; and the tool's own write routes.
+  // A read call gets neither (its write routes are refused by the handles already; nothing of a read call changes).
+  const writes = createWriteGate();
+  const writeRules = call.kind === 'write'
+    ? { writeRoutes: restWriteRoutes(w.decl.id, call.tool), writeGate: freeze({ isOpen: freeze((): boolean => writes.isOpen()) }) }
+    : {};
+  let instance: ConnectorInstance<unknown> | null = null;
+  let checked: CheckedMailConnector | null = null;
+  let context: ContextHandle | null = null;
+  try {
+    instance = createConnectorHandles<unknown>({
+      decl: w.decl,
+      checker: w.checker,
+      account: { id: call.account, address: call.address, selfAddresses: [], timeZone: deps.cfg.timeZone },
+      writable: call.kind === 'write'
+        ? w.allowed.write && call.abilities.write
+        : w.rb.policy !== null && w.rb.policy.readOnly !== true && (w.rb.ops.write || w.rb.ops.send),
+      callKind: call.kind,
+      settings: w.rb.binding.settings,
+      transports: { bearer },
+      cache: cachePort(deps),
+      log: sctx.log,
+      correlationId: sctx.correlationId,
+      now: () => Date.now(),
+      deadlineAt: sctx.deadlineAt,
+      signal: sctx.signal,
+      budget,
+      call: restCallState(registry),
+      recordError: recorder.record,
+      ...writeRules,
+    });
+    let made: unknown;
+    try {
+      made = apply(w.create, w.manifest, [instance.handles]);
+    } catch (e) {
+      throw errors.sanitize(e, 'create');
+    }
+    checked = checkedMailConnector({
+      connector: made, methods: CATEGORIES.mail.connectorMethods, decl: w.decl, kind: call.kind, baseCapabilities: w.baseCaps,
+      ...sink, coreError: recorder.coreError, writes, coreDetailRules: linkedCoreDetailRules,
+      onThreadRef: (ref: string): void => {
+        if (registry.threads.length < MAX_CALL_RECORDS && !registry.threads.includes(ref)) registry.threads.push(ref);
+      },
+    });
+    const input: ContextInput = {
+      tool: call.tool, kind: call.kind, policy, accountId: call.account, label: w.rb.gwAccount.label, tags: w.rb.binding.tags,
+      baseCaps: w.baseCaps, manifest: w.manifest, capabilities: w.capabilities, recipe,
+      threadRefOk: (v: unknown): boolean => v === ABSENT || v === undefined || v === null
+        || (recipe === 'gmail-send' && typeof v === 'string' && registry.threads.includes(v)),
+      submit: (s): Promise<SendOutcome> => {
+        if (recipe === null) throw new BridgeError('internal');
+        return submitRest(api, recipe, { bytes: s.message, messageIdHeader: s.entry.messageIdHeader }, s.threadRef);
+      },
+      // S2 (finding C-1): both REST recipes take the recipients from the To, Cc and Bcc headers (and remove Bcc before
+      // delivery), so the send form keeps its Bcc header; the bytes submitted are still exactly the composed send-mode
+      // message the gate decided on (same envelope), and only the core recipe ever receives them.
+      sendBccHeader: recipe === 'graph-sendmail' || recipe === 'gmail-send',
+    };
+    context = callContext(deps, sctx, input, { handles: instance.handles, budget, address, errors, registry });
+    const rest: MailRestBinding = freeze({ upstream: meta.upstream, sentCopy: w.decl.sentCopy === 'server' ? 'server' : 'client' });
+    return await fn(context.ctx, checked.conn, rest);
+  } finally {
+    context?.end();
+    checked?.end();
+    instance?.end();
+    recorder.end();
+  }
+}
+

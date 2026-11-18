@@ -20,10 +20,16 @@ import type { AnyToolSpec, IdField } from '../../../src/gateway/tools';
 import { b64urlEncode } from '../../../src/core/crypto';
 import { packMailboxLocal } from '../../../src/protocols/imap/local-id';
 
-function vb(account: string, category: CategoryName, o: { ops?: Partial<Record<OpClass, boolean>>; tags?: string[]; readOnly?: boolean } = {}): VisibleBinding {
+/** The connector of a mail binding of the fixture: Run 2 S2 decodes a mail id by the KIND of its account's mail binding. */
+function connectorOf(account: string, category: CategoryName): string {
+  if (category !== 'mail') return 'test';
+  return account === 'm365' ? 'graph-mail' : account === 'gmail' ? 'gmail-mail' : 'icloud-mail';
+}
+
+function vb(account: string, category: CategoryName, o: { ops?: Partial<Record<OpClass, boolean>>; tags?: string[]; readOnly?: boolean; connector?: string } = {}): VisibleBinding {
   return Object.freeze({
     account, label: `Label ${account}`, tags: o.tags ?? ['personal'], address: null, category,
-    binding: { connector: 'test' } as unknown as GatewayBinding,
+    binding: { connector: o.connector ?? connectorOf(account, category) } as unknown as GatewayBinding,
     ops: { read: true, write: true, send: true, ...o.ops }, readOnly: o.readOnly ?? false, draftOnly: false,
   });
 }
@@ -162,6 +168,49 @@ describe('by id', () => {
       .toEqual({ code: 'stale_id', detail: { field: 'id', reason: 'legacy_format', hint: 'Search again for current ids.' } });
     expect(err(caught(() => resolveCall(UPDATE, { account: 'icloud', ids: [m2('icloud', M1), M1] }, WORLD, 8))))
       .toEqual({ code: 'stale_id', detail: { field: 'ids', reason: 'legacy_format', hint: 'Search again for current ids.' } });
+  });
+});
+
+describe('Run 2 S2: mail ids decode by the KIND of the account\'s mail binding, never by its name', () => {
+  const kinds = (account: string, kind: 'icloud' | 'm365' | 'gmail'): (legacy: string) => string =>
+    (legacy) => encodeGlobalId('message', account, legacy, (a) => (a === account ? kind : null));
+  // Two Microsoft accounts and two Google ones, one of each named after the OTHER provider.
+  const MANY: readonly VisibleBinding[] = [
+    vb('icloud', 'mail'),
+    vb('work', 'mail', { connector: 'graph-mail', tags: ['work'] }), vb('gmail', 'mail', { connector: 'graph-mail', tags: ['work'] }),
+    vb('home', 'mail', { connector: 'gmail-mail' }), vb('m365', 'mail', { connector: 'gmail-mail' }),
+  ];
+
+  it('any number of accounts per provider: each id names its own account and carries its kind\'s legacy form', () => {
+    for (const [acct, kind, legacy] of [['work', 'm365', MO1], ['gmail', 'm365', MO1], ['home', 'gmail', MG1], ['m365', 'gmail', MG1]] as const) {
+      const r = resolveCall(GET, { id: kinds(acct, kind)(legacy) }, MANY, 8);
+      expect(r.targets.map((t) => t.account), acct).toEqual([acct]);
+      expect(r.input, acct).toEqual({ id: legacy });
+    }
+  });
+
+  it('the name is never the kind: an id spelled for the provider the name suggests is invalid_input (or read as the kind\'s own)', () => {
+    // `m365` is a Google account here: a Graph payload is not one of its ids.
+    expect(err(caught(() => resolveCall(GET, { id: `m2.m365.${MO1.slice(4)}` }, MANY, 8)))).toEqual({ code: 'invalid_input', detail: { field: 'id' } });
+    // `gmail` is a Microsoft account here. A Gmail id (hex) is also a well-formed Graph id (any printable text of 1 to
+    // 512 characters), so the payload is read as a MICROSOFT id of `gmail`: the legacy form handed on is mo1., never mg1.
+    const r = resolveCall(GET, { id: `m2.gmail.${b64urlEncode(MG1.slice(4))}` }, MANY, 8);
+    expect(r.targets.map((t) => t.account)).toEqual(['gmail']);
+    expect(r.input).toEqual({ id: encodeM365MessageId(MG1.slice(4)) });
+  });
+
+  it('a write in a REST account takes only its own ids (W2) and a folder id of that account', () => {
+    const own = kinds('work', 'm365')(MO1);
+    const r = resolveCall(UPDATE, { account: 'work', ids: [own], moveTo: forged('f', 'work', 'wk:archive') }, MANY, 8);
+    expect(r.targets.map((t) => t.account)).toEqual(['work']);
+    expect(r.input).toEqual({ ids: [MO1], moveTo: { local: 'wk:archive' } });
+    const other = kinds('gmail', 'm365')(MO1);
+    expect(caught(() => resolveCall(UPDATE, { account: 'work', ids: [own, other] }, MANY, 8)).detail).toMatchObject({ field: 'ids', reason: 'cross_account_reference' });
+  });
+
+  it('a fan-out targets several REST accounts of each provider, in binding order', () => {
+    const r = resolveCall(SEARCH, { accounts: ['work', 'gmail', 'home'] }, MANY, 8);
+    expect(r.targets.map((t) => t.account)).toEqual(['work', 'gmail', 'home']);
   });
 });
 

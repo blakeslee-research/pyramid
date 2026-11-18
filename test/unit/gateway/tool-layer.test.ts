@@ -9,7 +9,9 @@
 //    nothing reaches a service, the idempotency table or the audit table's targets for any of them;
 //  - ids reach the service in the first format and leave in the second; labels follow `id`;
 //  - idempotency keys: `tool:key` for icloud (today's), `tool:<account>:key` otherwise; the fingerprint is today's;
-//  - the audit row of an icloud write is today's row (no account; first-format targets).
+//  - the audit row of an icloud write is today's row (no account; first-format targets);
+//  - Run 2 S2: Google and Microsoft accounts declared through stored settings, any number per provider: each call reaches
+//    the entry of ITS account (restEntry), ids take the first form of the account's KIND inside and its own name outside.
 // The second-format ids expected here come from an independent statement of the grammar (plan §1), not the product encoder.
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -18,7 +20,7 @@ import { CALENDAR_TOOLS } from '../../../src/categories/calendar/tools';
 import { CONTACTS_TOOLS } from '../../../src/categories/contacts/tools';
 import { MAIL_TOOLS } from '../../../src/categories/mail/tools';
 import { __setGatewayConfigForTest } from '../../../src/config/load';
-import type { Family } from '../../../src/core/config';
+import { withSettings, type Family } from '../../../src/core/config';
 import { b64urlEncode, sha256Hex } from '../../../src/core/crypto';
 import type { Env } from '../../../src/core/env';
 import { BridgeError } from '../../../src/core/errors';
@@ -31,11 +33,16 @@ import { forListing, GlobalIdZ, IdemKey } from '../../../src/mcp/schemas';
 import { buildServer, READ_ONLY, writeHints, type ToolDeps } from '../../../src/mcp/server';
 import { FAKE_IDS } from '../../fakes/fake-entries';
 import { createTestDeps, type TestDeps } from '../../fakes/test-deps';
+import { encodeGmailMessageId, encodeM365MessageId } from '../../../src/core/ids';
+import { panelAccount, panelApps, panelDoc, panelSnapshot, STRONG_KEY } from '../config/helpers';
+import { resetSettingsCache } from '../../../src/settings/store';
 import { callTool, enveloped, errorOf, harness, readRpc, resetSeam, type Harness } from '../mcp/helpers';
 
 afterEach(resetSeam);
 
 const READS: readonly Family[] = ['mail.read', 'm365.mail.read', 'gmail.mail.read'];
+const WRITES: readonly Family[] = ['mail.write', 'm365.mail.read', 'gmail.mail.read'];
+const SENDS: readonly Family[] = ['mail.send', 'm365.mail.read', 'gmail.mail.read'];
 
 /** tool → [category, op, targeting, legacy families]. */
 const MAPPING: Readonly<Record<string, readonly [string, string, string, readonly Family[]]>> = {
@@ -43,9 +50,9 @@ const MAPPING: Readonly<Record<string, readonly [string, string, string, readonl
   mail_search: ['mail', 'read', 'fanout', READS],
   mail_get: ['mail', 'read', 'byId', READS],
   mail_get_attachment: ['mail', 'read', 'byId', READS],
-  mail_update: ['mail', 'write', 'account', ['mail.write']],
-  mail_draft: ['mail', 'write', 'account', ['mail.write']],
-  mail_send: ['mail', 'send', 'account', ['mail.send']],
+  mail_update: ['mail', 'write', 'account', WRITES],
+  mail_draft: ['mail', 'write', 'account', WRITES],
+  mail_send: ['mail', 'send', 'account', SENDS],
   calendar_list_calendars: ['calendar', 'read', 'fanout', ['calendar.read']],
   calendar_list_events: ['calendar', 'read', 'fanout', ['calendar.read']],
   calendar_get_event: ['calendar', 'read', 'byId', ['calendar.read']],
@@ -366,5 +373,74 @@ describe('step 1 at call time (a client with a stale tool list): the W3 reason w
       expect(d.egressCalls).toEqual([]);
       expect(d.state.calls).toEqual([]);
     }
+  });
+});
+
+describe('Run 2 S2: Google and Microsoft accounts, one entry per account', () => {
+  const GRAPH_ID = 'AAMkAGI2THVSAAA=';
+  const GMAIL_ID = '18c2f0a1b2c3d4e5';
+  const MO1 = encodeM365MessageId(GRAPH_ID);
+  const MG1 = encodeGmailMessageId(GMAIL_ID);
+  /** The grammar of plan §1, restated: a Graph id's payload is today's mo1 payload; a Gmail id's is b64url(hex). */
+  const v2Graph = (account: string): string => `m2.${account}.${MO1.slice(4)}`;
+  const v2Gmail = (account: string): string => `m2.${account}.${b64urlEncode(GMAIL_ID)}`;
+
+  /**
+   * A harness with two Microsoft accounts (`work`, `lab`) and one Google account (`home`), all switches on (`over` applied):
+   * the document is STORED (the /mcp handler loads it per request, as live) and the harness's Config is overlaid with it too
+   * (runToolCore and buildServer, which skip the handler). The isolate's settings cache is reset first.
+   */
+  async function restHarness(over: Parameters<typeof panelAccount>[2] = {}): Promise<Harness> {
+    resetSettingsCache();
+    const h = harness({ env: { LINKED_TOKEN_KEY: STRONG_KEY } as Partial<Env> });
+    const doc = panelDoc({ apps: await panelApps(), accounts: [panelAccount('work', 'ms', over), panelAccount('lab', 'ms', over), panelAccount('home', 'google', over)] });
+    await h.state.settingsApply(0, JSON.stringify(doc), 'seed', null);
+    h.deps.cfg = withSettings(h.deps.cfg, panelSnapshot(doc));
+    return h;
+  }
+  afterEach(() => resetSettingsCache());
+
+  it('a by-id read reaches the entry of the id\'s account with the legacy id of its kind; the result id names that account', async () => {
+    const h = await restHarness();
+    const work = h.fake.restAccount('graph', 'work');
+    const r = await runToolCore('mail_get', { id: v2Graph('work') }, toolDepsOf(h)) as Record<string, unknown>;
+    expect(h.fake.callsTo('m365', 'get', 'work').map((c) => c.args[0])).toEqual([MO1]);
+    expect(r.id).toBe(v2Graph('work'));
+    expect(r.account).toBe('work');
+    expect(r.tags).toEqual(['work']);
+    // `lab` has no own fake: the Microsoft group fake serves it; `work`'s fake is not called for it.
+    await runToolCore('mail_get', { id: v2Graph('lab') }, toolDepsOf(h));
+    expect(h.fake.callsTo('m365', 'get').filter((c) => c.account === undefined).map((c) => c.args[0])).toEqual([MO1]);
+    expect(work.impl).toEqual({});
+    const g = await runToolCore('mail_get', { id: v2Gmail('home') }, toolDepsOf(h)) as Record<string, unknown>;
+    expect(h.fake.callsTo('gmail', 'get').map((c) => c.args[0])).toEqual([MG1]);
+    expect(g.id).toBe(v2Gmail('home'));
+  });
+
+  it('a fan-out reaches one entry per account, each item labelled with its own account', async () => {
+    const h = await restHarness();
+    h.fake.restAccount('graph', 'work');
+    h.fake.restAccount('graph', 'lab');
+    const r = await runToolCore('mail_list_folders', { accounts: ['work', 'lab'] }, toolDepsOf(h)) as { items: { id: string; account: string }[]; sources: { account: string }[] };
+    expect(r.sources.map((x) => x.account)).toEqual(['work', 'lab']);
+    expect(h.fake.callsTo('m365', 'listFolders', 'work')).toHaveLength(1);
+    expect(h.fake.callsTo('m365', 'listFolders', 'lab')).toHaveLength(1);
+    for (const it of r.items) expect(it.id.startsWith(`f2.${it.account}.`), it.id).toBe(true);
+  });
+
+  it('writes are listed and callable for a REST account exactly when its switches allow; keys are tool:<account>:key', async () => {
+    const h = await restHarness();
+    expect((await listed(toolDepsOf(h))).map((t) => t.name)).toEqual([...TOOLS_20]);
+    const args = { account: 'work', ids: [v2Graph('work')], markRead: true, idempotencyKey: 'key-12345678' };
+    const r = enveloped(await callTool(h, 'mail_update', args)).result;
+    expect(h.fake.callsTo('m365', 'update').map((c) => c.args[0])).toEqual([{ ids: [MO1], markRead: true }]);
+    expect(r.results[0].id).toBe(v2Graph('work'));
+    expect(h.state.calls.filter((c) => c.method === 'idemBegin').map((c) => c.args[0])).toEqual(['mail_update:work:key-12345678']);
+    // A Gmail id in a Microsoft account's write is another account's id.
+    expect(errorOf(await callTool(h, 'mail_update', { account: 'work', ids: [v2Gmail('home')], markRead: true }))).toMatchObject({ reason: 'cross_account_reference' });
+    // Read-only switches: the write tools are not listed for these accounts (iCloud still lists them) and are refused at call time.
+    const ro = await restHarness({ readOnly: true });
+    expect(errorOf(await callTool(ro, 'mail_update', { account: 'work', ids: [v2Graph('work')], markRead: true }))).toMatchObject({ code: 'disabled', reason: 'read_only' });
+    expect(ro.fake.callsTo('m365', 'update')).toEqual([]);
   });
 });

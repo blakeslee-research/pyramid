@@ -670,23 +670,36 @@ export function reach(roots: readonly unknown[]): Reach {
 }
 
 // =====================================================================================================================
-// The REAL linked connectors' walk (canary.test.ts, its last section): the real graph-mail and gmail-mail connectors run
-// inside the REAL runLinkedMailCall, over the REAL token vault (openVault: the link read from storage, its raw `request`,
-// the real egress pinning the host and attaching the access token) whose API traffic the kit's scripted Graph or Gmail
-// server answers (test/kit/fake-http.ts, plugged in behind test/fakes/fake-linked.ts, which issues and checks the access
-// tokens). Between the checked connector and the real instance sits only an observer, as for iCloud above: it records
-// the handles create() received, the instance it returned, every argument list and answer, and, inside each method, the
-// response h.http answers to one probe request of its own over those handles (what a connector is handed by the handle).
+// The REAL REST mail connectors' walk (canary.test.ts, its last section; rewritten for Run 2 S2). The real graph-mail and
+// gmail-mail connectors run inside the REAL runRestMailCall, over the REAL token vault (openRestMailVault: the binding's panel
+// app and the call's abilities, then openRestVault: the link3 row read from storage, its raw `request`, the real egress
+// pinning the host, the method and the path and attaching the access token and the app's client secret) whose API traffic the
+// kit's scripted Graph or Gmail server answers (test/kit/fake-http.ts, plugged in behind W2's ScriptedProviders, which also
+// answers the token endpoints and issues and checks the access tokens). The account is declared the way the product declares
+// it: a panel document in the stored settings (an app and an account whose id is `m365` or `gmail`), loaded through the real
+// loadSettings and applied with withSettings; its client secret and its sign-in sealed under the test key. Between the checked
+// connector and the real instance sits only an observer, as for iCloud above: it records the handles create() received, the
+// instance it returned, every argument list and answer, and, inside each method, the response h.http answers to one probe
+// request of its own over those handles (what a connector is handed by the handle).
 import { GMAIL_MAIL_SEED, GRAPH_MAIL_SEED } from '../../../src/categories/mail/conformance';
 import { gmailMailConnector } from '../../../src/connectors/gmail-mail/index';
 import { gmailMail } from '../../../src/connectors/gmail-mail/manifest';
 import { graphMailConnector } from '../../../src/connectors/graph-mail/index';
 import { graphMail } from '../../../src/connectors/graph-mail/manifest';
-import { forgetAccessTokens, type LinkedApi, linkedAccountFor, openVault } from '../../../src/gateway/oauth/access';
-import { FakeLinked, GMAIL_SECRET, LINK_KEY, LINKED_ENV, linkDirect, M365_SECRET } from '../../fakes/fake-linked';
+import { withSettings } from '../../../src/core/config';
+import { openRestMailVault, runRestMailCall, type RestMailOperation, type RestMailTool } from '../../../src/gateway/call-context';
+import { forgetAccessTokens, type RestVault } from '../../../src/gateway/oauth/access';
+import { loadSettings, resetSettingsCache } from '../../../src/settings/store';
 import { scriptedGmailServer, scriptedGraphServer, type ScriptedHttpServer } from '../../kit/fake-http';
+import {
+  G_APP, G_SECRET, LINK_KEY, linkedDeps, MS_APP, MS_SECRET, panelAccount, type ProviderScript, type Recorded, ScriptedProviders, seedAppSecret, seedLink, seedSettings,
+} from './oauth/helpers';
 
 export type LinkedP = 'm365' | 'gmail';
+/** The connector id of each REST account (the key of the call context's test seam). */
+export const LINKED_CONNECTOR_ID: Readonly<Record<LinkedP, 'graph-mail' | 'gmail-mail'>> = { m365: 'graph-mail', gmail: 'gmail-mail' };
+/** The panel app each REST account of the bed signs in with (W2's helper fixtures). */
+const LINKED_APP = { m365: MS_APP, gmail: G_APP } as const;
 /** The real connector and its declaration, per linked account. */
 export const LINKED_REAL: Readonly<Record<LinkedP, { readonly connector: AnyConnectorManifest; readonly decl: ConnectorManifestDecl }>> = {
   m365: { connector: graphMailConnector as unknown as AnyConnectorManifest, decl: graphMail },
@@ -756,17 +769,45 @@ export function observedRealLinked(p: LinkedP): { readonly manifest: AnyConnecto
   return { manifest, record };
 }
 
-/** The token hosts the vault's refresh goes to (the fake answers both). */
-const TOKEN_HOSTS: ReadonlySet<string> = new Set(['login.microsoftonline.com', 'oauth2.googleapis.com']);
+/** One provider's token script as the walk reads it: the counters and the issued set, and the refusal switch (`refuse`). */
+export interface RestBedToken {
+  /** Access tokens the scripted token endpoint has issued (the first is `firstAccessToken`). */
+  readonly counter: number;
+  /** The refresh token the endpoint currently accepts. */
+  readonly refresh: string;
+  readonly issued: ReadonlySet<string>;
+  /** True: the token endpoint refuses every grant with an OAuth error (the stored sign-in is dead). */
+  refuse: boolean;
+}
+/** The providers' side of the bed, as the pre-S2 walk saw the FakeLinked (kept so the walk reads the same): per account the
+ *  tokens, every request that reached a provider (token endpoints and APIs), and a revocation of the access tokens. */
+export interface RestBedFake {
+  readonly tokens: Readonly<Record<LinkedP, RestBedToken>>;
+  readonly requests: readonly Recorded[];
+  revokeAccess(p: LinkedP): void;
+}
 
-/** A linked test bed (see the section header). */
+function tokenView(s: ProviderScript): RestBedToken {
+  return {
+    get counter() { return s.counter; },
+    get refresh() { return s.refresh; },
+    get issued() { return s.issued; },
+    get refuse() { return s.refuse !== null; },
+    set refuse(v: boolean) { s.refuse = v ? 'invalid_grant' : null; },
+  };
+}
+
+/** A linked test bed (see the section header). `deps` and `cfg` carry the settings overlay of the stored panel document. */
 export interface LinkedBed extends TestDeps {
   readonly p: LinkedP;
   readonly server: ScriptedHttpServer;
-  readonly fake: FakeLinked;
-  /** The vault the facade would open (openVault over the stored link), and the spy the call is given: it records every
+  readonly providers: ScriptedProviders;
+  readonly fake: RestBedFake;
+  /** The vault openRestMailVault opened (for a read tool of this account), and the spy the call is given: it records every
    *  path its raw request received and every value that request rejected with. */
-  readonly vault: { readonly real: LinkedApi; readonly api: LinkedApi; readonly calls: string[]; readonly raised: unknown[] };
+  readonly vault: { readonly real: RestVault; readonly api: RestVault; readonly calls: string[]; readonly raised: unknown[] };
+  /** The first access token the scripted token endpoint issues for this account. */
+  readonly firstAccessToken: string;
   /** Requests that reached a token endpoint (each a token fetched or refused). */
   tokenRequests(): number;
   /** Every credential string of the bed: issued access tokens, refresh tokens (the stored one and any rotation), the
@@ -774,22 +815,29 @@ export interface LinkedBed extends TestDeps {
   credentials(): string[];
 }
 
-/** A linked bed for `p`: the isolate's access-token cache emptied, the link stored, the vault opened (no request yet). */
+/** A REST bed for `p`: the isolate's access-token cache and settings cache emptied, the panel account, its app's secret and
+ *  its link stored, the settings loaded and applied, the vault opened (no request yet). */
 export async function realLinkedBed(p: LinkedP): Promise<LinkedBed> {
   forgetAccessTokens();
+  resetSettingsCache();
   const server = p === 'm365' ? scriptedGraphServer(GRAPH_MAIL_SEED) : scriptedGmailServer(GMAIL_MAIL_SEED);
-  const fake = new FakeLinked();
-  fake.route(server.host as 'graph.microsoft.com' | 'gmail.googleapis.com', /^\//, async (r) => {
+  const providers = new ScriptedProviders();
+  providers.route(server.host as 'graph.microsoft.com' | 'gmail.googleapis.com', /^\//, async (r) => {
     const res = await server.request(r.url.pathname + r.url.search, { maxBytes: 64 * 1024 * 1024, timeoutMs: 20_000 });
     return new Response(res.bytes, { status: res.status, headers: res.headers });
   });
-  const t = createTestDeps({ env: { ...LINKED_ENV }, fetch: fake.fetch });
-  const firstRefresh = fake.tokens[p].refresh;
-  await linkDirect(t.env, t.state, fake, p);
-  const real = await openVault(t.deps, t.sctx, linkedAccountFor(t.cfg, p));
+  const t = linkedDeps({ providers });
+  const app = LINKED_APP[p];
+  await seedSettings(t.state, [app], [panelAccount(p, app.id)]);
+  await seedAppSecret(t.env, t.state, app);
+  await seedLink(t.env, t.state, p, app);
+  const snap = await loadSettings(t.deps, 'canary-bed');
+  const cfg = withSettings(t.cfg, snap);
+  const deps = { ...t.deps, cfg };
+  const real = await openRestMailVault(deps, t.sctx, 'mail_list_folders', p);
   const calls: string[] = [];
   const raised: unknown[] = [];
-  const api: LinkedApi = {
+  const api: RestVault = {
     ...real,
     request: (path, o) => {
       calls.push(path);
@@ -797,17 +845,36 @@ export async function realLinkedBed(p: LinkedP): Promise<LinkedBed> {
     },
   };
   const sealed = (): string[] => t.state.calls.flatMap((c) => c.args).filter((a): a is string => typeof a === 'string' && a.startsWith('s1.'));
-  /** Every access token the fake ever issued (its `issued` set forgets revoked ones; the counter does not). */
-  const everIssued = (): string[] => (['m365', 'gmail'] as const).flatMap((q) =>
-    Array.from({ length: fake.tokens[q].counter }, (_, i) => `${q}-access-${String(i + 1).padStart(6, '0')}`));
-  return {
-    ...t, p, server, fake, vault: { real, api, calls, raised },
-    tokenRequests: () => fake.requests.filter((r) => TOKEN_HOSTS.has(r.url.hostname)).length,
-    credentials: () => [
-      ...everIssued(), ...fake.tokens.m365.issued, ...fake.tokens.gmail.issued, firstRefresh, fake.tokens.m365.refresh, fake.tokens.gmail.refresh,
-      M365_SECRET, GMAIL_SECRET, LINK_KEY, ...sealed(),
-    ],
+  const pad = (n: number, w: number): string => String(n).padStart(w, '0');
+  /** Every access token the scripted endpoints ever issued (their `issued` sets forget revoked ones; the counters do not). */
+  const everIssued = (): string[] => [
+    ...Array.from({ length: providers.ms.counter }, (_, i) => `ms-access-${pad(i + 1, 6)}`),
+    ...Array.from({ length: providers.g.counter }, (_, i) => `g-access-${pad(i + 1, 6)}`),
+  ];
+  /** Every refresh token the Microsoft script rotated through, and Google's (which never rotates). */
+  const refreshTokens = (): string[] => [
+    ...Array.from({ length: providers.ms.refreshes + 1 }, (_, i) => `ms-refresh-${pad(i + 1, 4)}`), providers.ms.refresh, providers.g.refresh, 'g-refresh-0001',
+  ];
+  const fake: RestBedFake = {
+    tokens: { m365: tokenView(providers.ms), gmail: tokenView(providers.g) },
+    get requests() { return providers.requests; },
+    revokeAccess: (q) => providers.revokeAccess(q === 'm365' ? 'ms' : 'g'),
   };
+  return {
+    ...t, deps, cfg, p, server, providers, fake, vault: { real, api, calls, raised },
+    firstAccessToken: p === 'm365' ? 'ms-access-000001' : 'g-access-000001',
+    tokenRequests: () => providers.tokenRequests().length,
+    credentials: () => [...everIssued(), ...providers.ms.issued, ...providers.g.issued, ...refreshTokens(), MS_SECRET, G_SECRET, LINK_KEY, ...sealed()],
+  };
+}
+
+/**
+ * One mail tool call of the bed's account through the real entry point, as the mail entry makes it: runRestMailCall over the
+ * bed's vault (the spy), with the connector in the test seam. Read tools only (a write tool needs the entry's resolved policy).
+ */
+export function runRestBedCall<T>(bed: LinkedBed, tool: Extract<RestMailTool, 'mail_list_folders' | 'mail_search' | 'mail_get' | 'mail_get_attachment'>,
+  fn: (conn: Parameters<RestMailOperation<T>>[1]) => Promise<T>): Promise<T> {
+  return runRestMailCall(bed.deps, bed.sctx, { tool, account: bed.p, api: bed.vault.api }, (_ctx, conn) => fn(conn));
 }
 
 /** A hostile request a stub connector sends through h.http on the real linked entry point, and the checker's refusal. */
@@ -845,6 +912,10 @@ export const LINKED_BEARER_ATTEMPTS: Readonly<Record<LinkedP, readonly LinkedBea
     { name: 'a percent-encoded slash on a route without encoded slashes', reason: 'route_refused', req: G({ route: 'well-known', path: '/v1.0/me/mailFolders/inbox%2F..' }) },
     { name: 'a dot-segment id', reason: 'route_refused', req: G({ route: 'message-meta', path: '/v1.0/me/messages/..' }) },
     { name: 'a body on GET', reason: 'route_refused', req: G({ path: '/v1.0/me/mailFolders', body: ATTEMPT }) },
+    // S2: the write routes exist in the declaration, but not in a read call (a write route compiles only for a writable binding).
+    { name: 'a declared write route in a read call (move)', reason: 'route_refused', req: G({ route: 'message-move', method: 'POST', path: '/v1.0/me/messages/AAMkMsg0001/move' }) },
+    { name: 'a declared write route in a read call (flags)', reason: 'route_refused', req: G({ route: 'message-flags', method: 'PATCH', path: '/v1.0/me/messages/AAMkMsg0001' }) },
+    { name: 'a declared write route in a read call (draft create)', reason: 'route_refused', req: G({ route: 'draft-create', method: 'POST', path: '/v1.0/me/messages' }) },
   ],
   gmail: [
     { name: 'an undeclared route', reason: 'route_refused', req: L({ route: `send-${ATTEMPT}`, path: '/gmail/v1/users/me/messages/send' }) },
@@ -862,5 +933,9 @@ export const LINKED_BEARER_ATTEMPTS: Readonly<Record<LinkedP, readonly LinkedBea
     { name: 'a percent-encoded slash outside an id capture', reason: 'route_refused', req: L({ path: '/gmail/v1/users/me%2Flabels' }) },
     { name: 'a percent-encoded slash in an id capture that admits none', reason: 'route_refused', req: L({ route: 'label', path: '/gmail/v1/users/me/labels/Label_7%2F..' }) },
     { name: 'a body on GET', reason: 'route_refused', req: L({ path: '/gmail/v1/users/me/labels', body: ATTEMPT }) },
+    // S2: the write routes exist in the declaration, but not in a read call (a write route compiles only for a writable binding).
+    { name: 'a declared write route in a read call (modify)', reason: 'route_refused', req: L({ route: 'message-modify', method: 'POST', path: '/gmail/v1/users/me/messages/18c2f0a1b2c3d401/modify' }) },
+    { name: 'a declared write route in a read call (trash)', reason: 'route_refused', req: L({ route: 'message-trash', method: 'POST', path: '/gmail/v1/users/me/messages/18c2f0a1b2c3d401/trash' }) },
+    { name: 'a declared write route in a read call (draft create)', reason: 'route_refused', req: L({ route: 'draft-create', method: 'POST', path: '/gmail/v1/users/me/drafts' }) },
   ],
 };

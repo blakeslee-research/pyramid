@@ -350,3 +350,70 @@ export async function issueTokens(h: Harness): Promise<{ owner: Owner; tokens: T
 export function grantIdOf(tokenOrCode: string): string {
   return tokenOrCode.split(':')[1] ?? '';
 }
+
+// ----- S2: the settings change flow (POST /owner/settings/plan → confirm page → POST /owner/settings/apply) -----
+
+/** A strong LINKED_TOKEN_KEY for suites that store panel secrets (the SETUP_TOKEN strength rule). */
+export const PANEL_TOKEN_KEY = 'pk-9Xq2-Lm7R-v4Tz-8Wc3-Hn6B-d1Fg-5Js0-Ke';
+
+/** A confirm page as the browser sees it: the hidden fields of its form, the passkey options (widening only), the direction. */
+export interface PlanPage {
+  res: Response;
+  html: string;
+  /** The confirm form's hidden fields (csrf, at, hash, base, the edit's fields, and an empty stepup when it widens). */
+  fields: Record<string, string>;
+  stepUp: PublicKeyCredentialRequestOptionsJSON | null;
+  direction: 'narrow' | 'widen' | null;
+}
+
+/** Reads a confirm page (the answer of the plan step, or a re-plan from the apply step). */
+export async function readPlanPage(res: Response): Promise<PlanPage> {
+  const html = await res.text();
+  const form = /<form method="post" action="\/owner\/settings\/apply" id="confirm-change"([^>]*)>([\s\S]*?)<\/form>/.exec(html);
+  const fields: Record<string, string> = {};
+  for (const m of (form?.[2] ?? '').matchAll(/<input type="hidden" name="([^"]*)" value="([^"]*)">/g)) fields[unescapeHtml(m[1] ?? '')] = unescapeHtml(m[2] ?? '');
+  const attr = /data-stepup="([^"]*)"/.exec(form?.[1] ?? '')?.[1];
+  const stepUp = attr === undefined ? null : JSON.parse(unescapeHtml(attr)) as PublicKeyCredentialRequestOptionsJSON;
+  const d = /data-direction="(narrow|widen)"/.exec(html)?.[1];
+  return { res, html, fields, stepUp, direction: d === 'narrow' || d === 'widen' ? d : null };
+}
+
+/** Loads `page` (for its tokens) and posts a settings form to the plan step, as a browser does. */
+export async function planChange(browser: Browser, page: string, fields: Record<string, string>): Promise<PlanPage> {
+  const html = await ownerHtml(browser, page);
+  return readPlanPage(await browser.postForm('/owner/settings/plan', { csrf: csrfFrom(html), at: actionTokenFrom(html), ...fields }));
+}
+
+/**
+ * Confirms a plan as the confirm page's form does: its hidden fields, plus the secret when asked again, plus a step-up
+ * answer (from `auth` over the page's own options, or the raw `stepup` JSON given).
+ */
+export async function confirmChange(browser: Browser, p: PlanPage, o: {
+  auth?: SoftAuthenticator; secret?: string; stepup?: string; assertOpts?: Parameters<SoftAuthenticator['assert']>[1]; origin?: string | null;
+  drop?: string[];
+} = {}): Promise<Response> {
+  const fields: Record<string, string> = { ...p.fields };
+  if (o.secret !== undefined) fields.secret = o.secret;
+  if (o.stepup !== undefined) fields.stepup = o.stepup;
+  else if (p.stepUp !== null && o.auth !== undefined) {
+    const assertion = await o.auth.assert(p.stepUp, o.assertOpts ?? {});
+    fields.stepup = JSON.stringify({ challenge: p.stepUp.challenge, assertion });
+  }
+  for (const k of o.drop ?? []) delete fields[k];
+  return browser.postForm('/owner/settings/apply', fields, o.origin === undefined ? {} : { origin: o.origin });
+}
+
+/** A step-up answer (the form's `stepup` JSON) over arbitrary request options, e.g. another change's or a sign-in's. */
+export async function stepUpAnswer(auth: SoftAuthenticator, options: PublicKeyCredentialRequestOptionsJSON,
+  assertOpts: Parameters<SoftAuthenticator['assert']>[1] = {}): Promise<string> {
+  return JSON.stringify({ challenge: options.challenge, assertion: await auth.assert(options, assertOpts) });
+}
+
+/** The hidden fields of the first form posting to `action` in `html` (e.g. the clean-up form). */
+export function formFieldsFor(html: string, action: string): Record<string, string> {
+  const esc = action.replace(/[/.*+?^${}()|[\]\\]/g, '\\$&');
+  const form = new RegExp(`<form [^>]*action="${esc}"[^>]*>([\\s\\S]*?)</form>`).exec(html);
+  const fields: Record<string, string> = {};
+  for (const m of (form?.[1] ?? '').matchAll(/<input type="hidden" name="([^"]*)" value="([^"]*)">/g)) fields[unescapeHtml(m[1] ?? '')] = unescapeHtml(m[2] ?? '');
+  return fields;
+}

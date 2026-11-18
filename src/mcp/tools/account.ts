@@ -2,13 +2,24 @@
 // (src/mcp/tools/accounts.ts). Always listed; account_info calls no provider (configuration and Durable Object reads
 // only) and is not enveloped. Everything per account is limited to the accounts the grant sees (SEC-103); global-scope
 // limits and usage appear only for a grant that sees everything (tags '*', every grant in D6b).
+//
+// Run 2 S2: a Google or Microsoft account's row also carries `hint` (a plain sentence when its status is not ok:
+// not_linked, app_credentials_rejected, relink_required, insufficient_scope, config_problem), `signedInAs` (the display
+// address recorded at sign-in,
+// or null), `provider` ('google' | 'microsoft') and, when the stored sign-in allows more than the account's switches,
+// `signInAllowsMore: true` (owner decision: allowed and reported; every call is still held to the switches). Its usage is
+// the `account:<id>` scope (counters `<action>@a:<id>`), as for every account. Never a scope string, an id or a secret.
+// An iCloud row is unchanged.
 import type { McpServer } from '@modelcontextprotocol/server';
 import { LEGACY_ACCOUNT } from '../../config/binding-policy';
 import { getGatewayConfigFor } from '../../config/load';
 import type { GatewayConfig } from '../../config/schema';
 import { policyForBinding, type CapScope } from '../../core/policy';
-import type { DailyQuotaKey, ScopedDailyQuotaKey } from '../../core/state';
-import { bindingStatuses, visibleBindings, type GrantView, type VisibleBinding } from '../../gateway/accounts';
+import type { AccountHealth, DailyQuotaKey, ScopedDailyQuotaKey } from '../../core/state';
+import {
+  bindingDetailsWith, restKindOfConnector, stateStatusReads, visibleBindings, type BindingDetail, type GrantView, type StatusReads,
+  type VisibleBinding,
+} from '../../gateway/accounts';
 import type { AccountId } from '../../gateway/contract';
 import { encodeGlobalId } from '../../gateway/ids';
 import { quotaKeyFor, type StateQuotaAction } from '../../state/state-keys';
@@ -138,13 +149,17 @@ async function accountInfo(t: ToolDeps, grant: GrantView): Promise<unknown> {
     }
   }
 
-  // Per-account health (one Durable Object read for every account shown; null fields when it failed).
+  // Per-account health (one Durable Object read for every account shown; null fields when it failed). The status of a Google
+  // or Microsoft account reads the same answer (no second healthFor).
   type Health = { circuitOpen: boolean | null; lastOkAt: string | null; lastErrorCode: string | null };
   const health = new Map<AccountId, Health>();
+  const healthAccounts = accounts.slice(0, 32);
+  let healthCall: Promise<readonly AccountHealth[]> | null = null;
   const healthRead = (async () => {
     if (accounts.length === 0) return;
     try {
-      const rows = await state.healthFor(accounts.slice(0, 32));
+      healthCall = state.healthFor(healthAccounts);
+      const rows = await healthCall;
       for (const h of rows) {
         health.set(h.account, {
           circuitOpen: h.circuit.open,
@@ -158,25 +173,46 @@ async function accountInfo(t: ToolDeps, grant: GrantView): Promise<unknown> {
   })();
 
   // Per-account status: the first binding status that is not ok, in category order (null when it could not be read).
-  // The Durable Object is read once per kind for every binding (one linkList per call, as before D6b).
-  const statusRead = bindingStatuses(t.deps, bindings).then((all) => accounts.map((a) => {
-    const statuses = all.filter((_, i) => bindings[i]!.account === a);
-    if (statuses.some((s) => s === null)) return null;
-    return statuses.find((s) => s !== 'ok') ?? 'ok';
+  // The Durable Object is read once per kind for every binding (one linkList per call, as before D6b; health shared above).
+  const base = stateStatusReads(t.deps);
+  const statusReads: StatusReads = {
+    circuitOpen: () => base.circuitOpen(),
+    links: () => base.links(),
+    health: async (list) => {
+      const shared = healthCall;
+      if (shared !== null && list.every((a) => healthAccounts.includes(a))) return (await shared).filter((h) => list.includes(h.account));
+      return base.health(list);
+    },
+  };
+  const statusRead = bindingDetailsWith(t.deps, bindings, statusReads).then((all) => accounts.map((a) => {
+    const mine = all.filter((_, i) => bindings[i]!.account === a);
+    if (mine.some((d) => d === null)) return null;
+    const details = mine as BindingDetail[];
+    return details.find((d) => d.status !== 'ok') ?? details[0] ?? null;
   }));
 
   await Promise.all([...reads, healthRead]);
-  const statuses = await statusRead;
+  const details = await statusRead;
 
   const accountRows = accounts.map((a, i) => {
     const mine = bindings.filter((b) => b.account === a);
-    return {
+    const d = details[i] ?? null;
+    const row: Record<string, unknown> = {
       account: a,
       label: mine[0]?.label ?? a,
       address: mine.find((b) => b.address !== null)?.address ?? null,
-      status: statuses[i] ?? null,
+      status: d === null ? null : d.status,
       health: health.get(a) ?? { circuitOpen: null, lastOkAt: null, lastErrorCode: null },
     };
+    // Google and Microsoft accounts only (an iCloud row is unchanged).
+    if (mine.some((b) => restKindOfConnector(b.binding.connector) !== null)) {
+      const rest = d === null ? null : d;
+      if (rest !== null && rest.hint !== null) row.hint = rest.hint;
+      row.signedInAs = rest === null ? null : rest.signedInAs;
+      row.provider = rest === null ? null : rest.provider;
+      if (rest !== null && rest.overScoped) row.signInAllowsMore = true;
+    }
+    return row;
   });
 
   // The shared iCloud calendars writes may change (owner config), as second-format calendar ids; only when the grant

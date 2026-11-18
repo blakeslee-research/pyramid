@@ -23,7 +23,8 @@
 //   N1 credentials → placeholders derived from the canaries, by EXACT value only (any other value stays raw and shows
 //      up as a difference): the Apple app password; the SASL PLAIN / AUTH PLAIN blobs of the expected login names; the
 //      DAV Basic header of the expected DAV user; the circuit fingerprint sha256('fp1:'+password)[0:16]; the two OAuth
-//      client secrets; the link sealing key; the fake providers' refresh and access tokens (numbered as issued).
+//      client secrets; the link sealing key; the fake providers' refresh and access tokens (numbered as issued; `m365-…` /
+//      `gmail-…`, and since S2 also `ms-…` / `g-…`, both written as the recorded `<m365 …>` / `<gmail …>`).
 //   N2 lease holders `<cid>.<12 random chars>` → `<holder#n>`, numbered by first appearance in the scenario (so an
 //      acquire and its release still have to name the same holder).
 //   N3 the per-response envelope nonce (8 random chars) → `<nonce>` in tool results.
@@ -32,18 +33,28 @@
 //      but a token form, is written as `<N bytes sha256:<first 16 hex>>` (exact: one changed byte changes the digest).
 // Determinism without normalisation: a fixed correlation id, a FakeClock for the services and the state, and a pinned
 // crypto.randomUUID (Message-IDs, event UIDs, card names). Timeouts and deadlines are not recorded (time-dependent).
+//
+// RUN 2 S2. (a) The /mcp handler reads the stored settings once per request (loadSettings: `settingsGet`), above the tool.
+// That read is NOT part of the golden: it is the declared, counted rule D-S2-SETTINGS, enforced HERE for every recording
+// (record() throws otherwise) and reported in Recording.settingsReads: exactly one `do settingsGet [n]` per recorded tool
+// call, the FIRST event of that call, with n = -1 on the first call of a scenario (the isolate's settings cache is reset at
+// every record start) and the stored head's revision on every later call (0 for an empty document); none at all with
+// PANEL_SETTINGS=off. It is removed from `events`; any other new event still shows as a difference. (b) env.STATE reaches
+// the same recorded FakeState, so the secrets broker's `secretGet` of a panel app's client secret (called by the egress,
+// through getState(env)) is recorded like every other Durable Object call.
 import { vi } from 'vitest';
 import { __setEntriesForTest } from '../../../src/gateway/tools';
 import type { Config } from '../../../src/core/config';
-import { parseConfig } from '../../../src/core/config';
+import { parseConfig, parsePanelSettings } from '../../../src/core/config';
 import type { AppDeps, RequestScope } from '../../../src/core/context';
 import { sha256Hex } from '../../../src/core/crypto';
 import { createEgress, type ConnectFn, type Egress } from '../../../src/core/egress';
 import type { Env } from '../../../src/core/env';
 import type { BridgeStateApi } from '../../../src/core/state';
-import { forgetLinkedAccessTokens } from '../../../src/linked/access';
+import { forgetAccessTokens } from '../../../src/gateway/oauth/access';
 import { createMcpApiHandler } from '../../../src/mcp/handler';
 import { ENVELOPE_KEY } from '../../../src/mcp/render';
+import { resetSettingsCache } from '../../../src/settings/store';
 import type { FakeDav } from '../../fakes/fake-dav';
 import { GMAIL_SECRET, LINK_KEY, M365_SECRET, type FakeLinked } from '../../fakes/fake-linked';
 import { FakeClock, FakeState } from '../../fakes/fake-state';
@@ -63,7 +74,15 @@ export const EQ_UUID = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
 type RawEvent = string | { prefix: string; body: Uint8Array | string; raw?: boolean };
 
 export interface ToolOutcome { tool: string; isError: boolean; result: unknown }
-export interface Recording { events: string[]; results: ToolOutcome[] }
+export interface Recording {
+  events: string[];
+  results: ToolOutcome[];
+  /** D-S2-SETTINGS: the settings reads removed from `events`, one per recorded tool call, in call order (see the header). */
+  settingsReads: string[];
+}
+
+/** D-S2-SETTINGS: the one settings read the handler makes per call (`n`: -1 cold, else the known revision). */
+export const settingsReadLine = (n: number): string => `do settingsGet ${JSON.stringify([n])}`;
 
 const latin1 = (b: Uint8Array): string => { let s = ''; for (const x of b) s += String.fromCharCode(x); return s; };
 const utf8 = new TextEncoder();
@@ -127,6 +146,8 @@ export class Recorder {
   active = false;
   readonly raw: RawEvent[] = [];
   readonly results: ToolOutcome[] = [];
+  /** Index into `raw` where each recorded tool call starts (D-S2-SETTINGS). */
+  readonly callStarts: number[] = [];
   private readonly streams = new Map<ScriptedTransport, ClientStream>();
   private readonly protoOf = new Map<ScriptedTransport, 'imap' | 'smtp'>();
 
@@ -262,6 +283,8 @@ class Normaliser {
     for (const [value, placeholder] of this.creds) out = out.split(value).join(placeholder);
     // The fake providers' tokens, numbered as the fake issued them (N1).
     out = out.replace(/\b(m365|gmail)-(refresh|access)-0*(\d+)\b/g, (_m, p: string, k: string, n: string) => `<${p} ${k} token ${n}>`);
+    // The same tokens under the provider names the S2 fakes may use (`ms-…` Microsoft, `g-…` Google), mapped to the recorded names.
+    out = out.replace(/\b(ms|g)-(refresh|access)-0*(\d+)\b/g, (_m, p: string, k: string, n: string) => `<${p === 'ms' ? 'm365' : 'gmail'} ${k} token ${n}>`);
     for (const [id, placeholder] of this.linkIds) out = out.split(id).join(placeholder);
     const esc = this.cid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     out = out.replace(new RegExp(`${esc}\\.[A-Za-z0-9_-]{12}`, 'g'), (h) => {
@@ -317,6 +340,8 @@ export interface World {
   readonly dav: FakeDav | null; readonly linked: FakeLinked | null;
   /** One tools/call through the real MCP handler; its outcome is recorded when recording. */
   call(tool: string, args?: Record<string, unknown>): Promise<ToolOutcome>;
+  /** Run 2 S2: one tools/list through the real MCP handler (not recorded): the listed tools as the client receives them. */
+  list(): Promise<unknown>;
 }
 
 export interface Scenario {
@@ -340,13 +365,17 @@ const noFetch = (url: URL): typeof fetch => async () => { throw new Error(`equiv
 /** Records one scenario from a fresh world. Throws if a script was not consumed exactly. */
 export async function record(s: Scenario, testVars: Readonly<Partial<Env>>): Promise<Recording> {
   __setEntriesForTest(null);
-  forgetLinkedAccessTokens();
+  forgetAccessTokens();
+  resetSettingsCache();
   const o = await s.world();
   const rec = new Recorder();
   const clock = new FakeClock();
   const fake = new FakeState({ now: clock.now });
+  // Run 2 S2: getState(env) (the secrets broker) reaches the same FakeState, through the recording proxy.
+  const recordedState = rec.state(fake);
+  const stateNs = { idFromName: () => ({}), get: () => recordedState } as unknown as Env['STATE'];
   const env: Env = {
-    OAUTH_KV: unusedBinding<KVNamespace>('OAUTH_KV'), STATE: unusedBinding<Env['STATE']>('STATE'),
+    OAUTH_KV: unusedBinding<KVNamespace>('OAUTH_KV'), STATE: stateNs,
     RL_MCP: fakeRateLimit(), RL_AUTH: fakeRateLimit(), ...testVars, ...o.env,
   } as Env;
   const cfg = parseConfig(env);
@@ -359,16 +388,30 @@ export async function record(s: Scenario, testVars: Readonly<Partial<Env>>): Pro
     : dav?.fetch ?? noFetch(url));
   const real = createEgress(env, cfg, { fetch: rec.fetch(route), connect: rec.connect(connector) });
   const { log } = captureLogger();
-  const deps: AppDeps = { env, cfg, log, state: rec.state(fake), egress: rec.egress(real), now: clock.now };
+  const deps: AppDeps = { env, cfg, log, state: recordedState, egress: rec.egress(real), now: clock.now };
   const uuid = vi.spyOn(crypto, 'randomUUID').mockReturnValue(EQ_UUID as ReturnType<Crypto['randomUUID']>);
   const unhook = rec.hookTransports();
+  const scopeNow = (): RequestScope => ({
+    correlationId: EQ_CID, startedAt: clock.now(), clientIp: '160.79.104.10',
+    control: { killSwitch: false, circuit: { open: false, consecutiveFailures: 0, openedAt: null }, oauthClientId: CLIENT_ID, hasCredentials: true, connectArmedUntil: null },
+  });
   const world: World = {
     env, cfg, deps, fake, clock, connector, dav, linked,
+    async list() {
+      const { body, headers } = modernRequest('tools/list', {});
+      const req = new Request('https://bridge.test/mcp', {
+        method: 'POST', body: JSON.stringify(body),
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...headers },
+      });
+      const handler = createMcpApiHandler(deps, scopeNow());
+      const res = await handler.fetch(req as Parameters<typeof handler.fetch>[0], env, goodCtx() as unknown as ExecutionContext);
+      const msg = await readRpc(null, res);
+      if (msg.error !== undefined) throw new Error(`equivalence: JSON-RPC error for tools/list: ${JSON.stringify(msg.error)}`);
+      return msg.result;
+    },
     async call(tool, args = {}) {
-      const scope: RequestScope = {
-        correlationId: EQ_CID, startedAt: clock.now(), clientIp: '160.79.104.10',
-        control: { killSwitch: false, circuit: { open: false, consecutiveFailures: 0, openedAt: null }, oauthClientId: CLIENT_ID, hasCredentials: true, connectArmedUntil: null },
-      };
+      const scope = scopeNow();
+      if (rec.active) rec.callStarts.push(rec.raw.length);
       const { body, headers } = modernRequest('tools/call', { name: tool, arguments: args });
       const req = new Request('https://bridge.test/mcp', {
         method: 'POST', body: JSON.stringify(body),
@@ -387,17 +430,38 @@ export async function record(s: Scenario, testVars: Readonly<Partial<Env>>): Pro
       return outcome;
     },
   };
+  let headRev = 0;
   try {
     await s.setup?.(world);
+    // The stored head's revision (D-S2-SETTINGS: the argument of every settings read after the first). Read directly, not recorded.
+    headRev = (await fake.settingsGet(-1)).rev;
+    resetSettingsCache();
     rec.active = true;
     await s.run(world);
     rec.active = false;
   } finally {
     unhook();
     uuid.mockRestore();
-    forgetLinkedAccessTokens();
+    forgetAccessTokens();
+    resetSettingsCache();
   }
   connector.assertDone();
+
+  // D-S2-SETTINGS (see the header): exactly one settings read per recorded call, its first event, with the expected argument;
+  // none with PANEL_SETTINGS=off. Removed from the events; a read anywhere else is left in place (and shows as a difference).
+  const off = parsePanelSettings(env.PANEL_SETTINGS).off;
+  const drop = new Set<number>();
+  const settingsReads: string[] = [];
+  rec.callStarts.forEach((at, i) => {
+    if (off) return;
+    const want = settingsReadLine(i === 0 ? -1 : headRev);
+    const got = rec.raw[at];
+    if (got !== want) throw new Error(`equivalence: D-S2-SETTINGS: call ${i} of ${s.name} must start with ${want}, found ${typeof got === 'string' ? got : '(a body or nothing)'}`);
+    drop.add(at);
+    settingsReads.push(want);
+  });
+  const settingsLeft = rec.raw.filter((e, i) => !drop.has(i) && typeof e === 'string' && e.startsWith('do settingsGet ')).length;
+  if (settingsLeft > 0) throw new Error(`equivalence: D-S2-SETTINGS: ${settingsLeft} settings read(s) outside the call boundaries in ${s.name}`);
 
   // Normalise.
   const linkIds = new Map<string, string>();
@@ -405,11 +469,11 @@ export async function record(s: Scenario, testVars: Readonly<Partial<Env>>): Pro
   for (const [a, r] of fake.links) linkIds.set(r.linkId, `<linkId:${a}>`);
   const n = new Normaliser(await credentialTable(cfg), linkIds, EQ_CID);
   const events: string[] = [];
-  for (const e of rec.raw) events.push(await n.event(e));
+  for (const [i, e] of rec.raw.entries()) if (!drop.has(i)) events.push(await n.event(e));
   const results = rec.results.map((r) => {
     const doc = r.result as Record<string, unknown> | null;
     const nonce = doc !== null && typeof doc === 'object' && typeof doc[ENVELOPE_KEY] === 'string' ? doc[ENVELOPE_KEY] as string : null;
     return { ...r, result: n.result(r.result, nonce) };
   });
-  return { events, results };
+  return { events, results, settingsReads };
 }

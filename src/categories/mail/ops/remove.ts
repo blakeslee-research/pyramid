@@ -30,16 +30,28 @@
 //     (null: the group stays; it is still selected, checked and flag-updated, never moved) (:707-724);
 // 10. the old service's items in input order, each with its `removal` label (null for a failed item), `removeTo` = the
 //     choice, and its handling when nothing succeeded (:725-735).
+//
+// S2, REST bindings (a trailing `rest`, MailRestBinding, from the core; absent = iCloud, all of the above unchanged). A
+// REST id names no source container and there is no session folder view, so the routing above cannot be computed: every
+// id goes to the chosen container, resolved by its role (Archive: Graph's `archive` well-known folder, Gmail's archive,
+// which removes INBOX; Trash: Deleted Items / TRASH), passed to ONE update as `moveTo`, and each item's label is
+// `archived` or `trashed`. Then, as above: Archive never quietly means Trash; protection; the move capability; the
+// mail-updates quota for every id and, with Trash chosen, the mail-trash quota for every id (a REST id cannot tell that a
+// message is already in Trash). A missing Archive, at resolution or answered by the move itself (Graph: the vault's
+// not_found or unsupported{m365_rejected} for the first move to `archive`, which the connector maps to
+// unsupported{folder_role_missing}), is unsupported{folder_role_missing, field 'remove'} with the REST hint, which tells the owner to set the
+// removal default to Trash (dto.ts MAIL_ARCHIVE_MISSING_HINT). Nothing is ever deleted permanently.
 import { BridgeError } from '../../../core/errors';
 import { freeze, nullObject } from '../../../core/intrinsics';
 import type { MailRemoval, MailUpdateResult } from '../../../core/services';
 import type { LocalId } from '../../../gateway/contract';
-import type { MailContainerDto, MailContainerTarget } from '../dto';
+import { MAIL_ARCHIVE_MISSING_HINT, type MailContainerDto, type MailContainerTarget } from '../dto';
 import { isDraftsFolder, isTrashFolder } from '../hooks';
 import {
-  chargeUpdateQuotas, countTrashLandings, flagChangeOf, localsOf, mapUpdateResults, plannedMoves, refuseProtectedDestination,
+  chargeUpdateQuotas, countTrashLandings, flagChangeOf, localsOf, mapUpdateResults, plannedMoves, recordRestTargets, refuseProtectedDestination,
   requireMoveCapability, requireUpdatable, throwIfNothingSucceeded, updateTargets,
-  type CheckedMailConnector, type MailCallContext, type MailDestination, type MailUpdateArgs, type MailUpdateItem, type UpdateTarget,
+  type CheckedMailConnector, type MailCallContext, type MailDestination, type MailRestBinding, type MailUpdateArgs, type MailUpdateItem,
+  type UpdateTarget,
 } from './update';
 
 // =====================================================================================================================
@@ -52,6 +64,8 @@ export const REMOVE_ARCHIVE_MISSING_HINT = 'The owner has chosen Archive for rem
   + 'they can create a folder named Archive in iCloud Mail, or choose Trash for removed mail on the bridge\'s owner page.';
 /** The missing-Trash refusal's hint (the old service's REMOVE_TRASH_MISSING_HINT). */
 export const REMOVE_TRASH_MISSING_HINT = 'This iCloud account has no Trash folder, so nothing was moved or changed. Tell the owner.';
+/** S2: the missing-Trash refusal's hint for a REST account (the missing-Archive one is dto.ts MAIL_ARCHIVE_MISSING_HINT). */
+export const REMOVE_TRASH_MISSING_REST_HINT = 'This account has no Trash folder that can be used, so nothing was moved or changed. Tell the owner.';
 
 // =====================================================================================================================
 // Types
@@ -72,19 +86,25 @@ type SourceFacts = Pick<MailContainerDto, 'local' | 'role' | 'roleHints'>;
 // Steps
 
 /** unsupported{folder_role_missing, field 'remove'} with the role's hint (the old service's missingRemoveFolder). */
-function missingRemoveFolder(role: 'archive' | 'trash'): BridgeError {
-  return new BridgeError('unsupported', {
-    reason: 'folder_role_missing', field: 'remove', hint: role === 'archive' ? REMOVE_ARCHIVE_MISSING_HINT : REMOVE_TRASH_MISSING_HINT,
-  });
+function missingRemoveFolder(role: 'archive' | 'trash', rest?: MailRestBinding): BridgeError {
+  const hint = rest === undefined
+    ? (role === 'archive' ? REMOVE_ARCHIVE_MISSING_HINT : REMOVE_TRASH_MISSING_HINT)
+    : (role === 'archive' ? MAIL_ARCHIVE_MISSING_HINT : REMOVE_TRASH_MISSING_REST_HINT);
+  return new BridgeError('unsupported', { reason: 'folder_role_missing', field: 'remove', hint });
+}
+
+/** True for the missing-role refusal (unsupported{folder_role_missing}), whoever raised it. */
+function isRoleMissing(e: unknown): boolean {
+  return e instanceof BridgeError && e.code === 'unsupported' && e.detail.reason === 'folder_role_missing';
 }
 
 /** The Archive or Trash role container; an unresolved role (after the connector's one refresh) → the remove refusal with
  *  its hint; any other error unchanged (the old service's removeRole). */
-async function removeRole(conn: CheckedMailConnector, role: 'archive' | 'trash'): Promise<MailContainerDto> {
+async function removeRole(conn: CheckedMailConnector, role: 'archive' | 'trash', rest?: MailRestBinding): Promise<MailContainerDto> {
   try {
     return await conn.resolveContainer({ role });
   } catch (e) {
-    if (e instanceof BridgeError && e.code === 'unsupported' && e.detail.reason === 'folder_role_missing') throw missingRemoveFolder(role);
+    if (isRoleMissing(e)) throw missingRemoveFolder(role, rest);
     throw e;
   }
 }
@@ -92,10 +112,44 @@ async function removeRole(conn: CheckedMailConnector, role: 'archive' | 'trash')
 /** Archive chosen: the Archive role container, refused as missing when it is a Trash folder ("Archive" never quietly
  *  means Trash). Decided on the container as the connector describes it after the resolution (the old service: the view
  *  re-read after roleFolder). */
-async function resolveArchive(conn: CheckedMailConnector): Promise<MailContainerDto> {
-  const archive = await removeRole(conn, 'archive');
-  if (isTrashFolder(archive)) throw missingRemoveFolder('archive');
+async function resolveArchive(conn: CheckedMailConnector, rest?: MailRestBinding): Promise<MailContainerDto> {
+  const archive = await removeRole(conn, 'archive', rest);
+  if (isTrashFolder(archive)) throw missingRemoveFolder('archive', rest);
   return archive;
+}
+
+/** S2: `remove` for a REST binding (see the header): every id to the chosen container, by role, as one `moveTo` update. */
+async function runRestRemove(ctx: MailCallContext, conn: CheckedMailConnector, req: MailUpdateArgs, removeTo: MailRemovePreference,
+  rest: MailRestBinding): Promise<MailUpdateResult> {
+  const updatable = requireUpdatable(conn);
+  const targets = updateTargets(req.refs, rest);
+  // 1. The chosen container, by role (Archive never quietly means Trash).
+  const dest = removeTo === 'archive' ? await resolveArchive(conn, rest) : await removeRole(conn, 'trash', rest);
+  // 2. Nothing moves into Drafts or Sent.
+  refuseProtectedDestination(ctx, dest, 'remove');
+  const moves = plannedMoves(targets, () => dest);
+  // 3. The move capability.
+  await requireMoveCapability(ctx, moves);
+  // 4. All or nothing, before the first write: every id, then (Trash chosen) every id against the trash cap.
+  await chargeUpdateQuotas(ctx, targets.length, removeTo === 'trash' ? countTrashLandings(moves, () => true) : 0);
+  // 5. One update, the destination as `moveTo` (a REST id names no source container); the write targets recorded first
+  // for the inspectors (review finding C-4).
+  recordRestTargets(ctx, targets, dest);
+  let outcome: Awaited<ReturnType<typeof updatable.update>>;
+  try {
+    outcome = await updatable.update(localsOf(targets), { ...flagChangeOf(req), moveTo: freeze({ local: dest.local }) });
+  } catch (e) {
+    // The provider answered that the Archive folder does not exist: the Graph connector maps the vault's not_found and
+    // unsupported{m365_rejected} for a move to `archive` (nothing moved yet) to unsupported{folder_role_missing}, for the
+    // whole call (review finding C-5); the REST hint is attached here.
+    if (removeTo === 'archive' && isRoleMissing(e)) throw missingRemoveFolder('archive', rest);
+    throw e;
+  }
+  // 6. The items with their labels, in input order; then the handling when nothing succeeded.
+  const removal: MailRemoval = removeTo === 'archive' ? 'archived' : 'trashed';
+  const results = mapUpdateResults(targets, outcome, rest).map((item): MailUpdateItem => ({ ...item, removal: item.ok ? removal : null }));
+  throwIfNothingSucceeded(results, outcome.firstFatal);
+  return { results, removeTo };
 }
 
 /** The old service's `route`, over the source container's role and hints. */
@@ -144,9 +198,10 @@ function routeFor(routes: ReadonlyMap<string, RemoveRoute>, source: string): Rem
  * the old service's result: `{ results (each with `removal`), removeTo }`.
  */
 export async function runMailRemove(ctx: MailCallContext, conn: CheckedMailConnector, req: MailUpdateArgs,
-  removeTo: MailRemovePreference): Promise<MailUpdateResult> {
+  removeTo: MailRemovePreference, rest?: MailRestBinding): Promise<MailUpdateResult> {
   // What the facade guarantees (its validator and setting read); fail closed if it did not hold.
   if (!req.remove || req.trash || req.moveTo !== undefined || (removeTo !== 'archive' && removeTo !== 'trash')) throw new BridgeError('internal');
+  if (rest !== undefined) return runRestRemove(ctx, conn, req, removeTo, rest);
   const updatable = requireUpdatable(conn);
   const targets = updateTargets(req.refs);
   const sources = distinctSources(targets);

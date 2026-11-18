@@ -1,7 +1,25 @@
 // /owner* (DESIGN §3, §2.1, §2.5; SEC-9, SEC-45, SEC-48, SEC-55; P-2).
 import { env as workerEnv } from 'cloudflare:workers';
-import { afterEach, describe, expect, it } from 'vitest';
-import { OWNER_ACTIONS } from '../../../src/auth/owner';
+import type { PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/server';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// The clean-up's call to revokeStoredLink is observed (S2 fix pass A-8); by default it is the real function.
+vi.mock('../../../src/gateway/oauth/access', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../../../src/gateway/oauth/access')>();
+  return { ...real, revokeStoredLink: vi.fn(real.revokeStoredLink) };
+});
+
+import {
+  APP_CREDENTIALS_REJECTED_REASON, CLEANUP_SETTINGS_UNREADABLE, CONFLICT_MESSAGE, OWNER_ACTIONS, SECRET_AGAIN_MISSING,
+  SECRET_MISMATCH_MESSAGE, SECRET_WRITTEN_CONFLICT_MESSAGE, STEPUP_FAILED_MESSAGE, STEPUP_REQUIRED_MESSAGE, STALE_FORM_MESSAGE,
+  accountStatus, deriveAccountId,
+} from '../../../src/auth/owner';
+import { revokeStoredLink } from '../../../src/gateway/oauth/access';
+import { canonicalJson } from '../../../src/settings/doc';
+import { ipKey } from '../../../src/auth/ip';
+import { CARRIES_WRITE_TEXT, NARROW_TEXT } from '../../../src/auth/pages';
+import { RECIPIENTS_CEILING_TEXT } from '../../../src/auth/pages/policy';
+import { resetSettingsCache } from '../../../src/settings/store';
 import { __setGatewayConfigForTest, getGatewayConfigFor } from '../../../src/config/load';
 import { NOTICES, REMOVED_MAIL_NOTE, REMOVED_MAIL_TRASH_CONFIRM, REMOVED_MAIL_UNAVAILABLE_TEXT } from '../../../src/auth/pages';
 import { oauthHelpers } from '../../../src/auth/provider';
@@ -12,15 +30,25 @@ import {
   Browser, CLAUDE_CALLBACK, ORIGIN, OWNER_IP, STRANGER_IP, actionTokenFrom, approveFlow, callMcp, connectedOwner, createOAuthClient,
   csrfFrom, enrollOwner, exchangeCode, grantIdOf, harness, issueTokens, login, loginOptions, newAuthenticator, ownerAction, ownerHtml,
   refreshTokens, unescapeHtml, type Harness, type Tokens,
+  PANEL_TOKEN_KEY, confirmChange, formFieldsFor, planChange, readPlanPage, stepUpAnswer,
 } from './helpers';
 
-afterEach(() => __setGatewayConfigForTest(null));
+// The settings store caches the head per isolate by revision; every test has its own state object.
+beforeEach(() => resetSettingsCache());
+afterEach(() => {
+  __setGatewayConfigForTest(null);
+  resetSettingsCache();
+});
 
 const OWNER_SOURCE: string = (import.meta.glob('/src/auth/owner.ts', { query: '?raw', import: 'default', eager: true }) as Record<string, string>)['/src/auth/owner.ts'] ?? '';
 
-/** The four owner pages (src/auth/pages/layout.ts OWNER_SECTIONS), by section. */
-const PAGES = { overview: '/owner', accounts: '/owner/accounts', activity: '/owner/activity', security: '/owner/security' } as const;
-const NEW_PAGES = [PAGES.accounts, PAGES.activity, PAGES.security] as const;
+/** The owner pages (src/auth/pages/layout.ts OWNER_SECTIONS), by section; S2 added Provider apps, Policy and Changes. */
+const PAGES = {
+  overview: '/owner', accounts: '/owner/accounts', apps: '/owner/apps', policy: '/owner/policy', changes: '/owner/changes',
+  activity: '/owner/activity', security: '/owner/security',
+} as const;
+/** Every GET page but /owner, plus the account editor (which takes a query). */
+const NEW_PAGES = [PAGES.accounts, PAGES.apps, PAGES.policy, PAGES.changes, PAGES.activity, PAGES.security, '/owner/account?new=1'] as const;
 
 async function enrolled(h: Harness = harness()): Promise<{ h: Harness; b: Browser; auth: ReturnType<typeof newAuthenticator> }> {
   const b = new Browser(h);
@@ -326,9 +354,13 @@ describe('the panel pages (GET /owner, /owner/accounts, /owner/activity, /owner/
   it('pages only read: no state-changing method is called by any GET (the action token is a pure HMAC)', async () => {
     const { h, b } = await enrolled();
     h.state.calls.length = 0;
-    for (const path of Object.values(PAGES)) expect((await b.get(path)).status).toBe(200);
+    for (const path of [...Object.values(PAGES), '/owner/account?new=1', '/owner/account?id=icloud', '/owner/changes?rev=1']) {
+      expect((await b.get(path)).status, path).toBe(200);
+    }
     const allowed = new Set(['getSession', 'getControl', 'listCredentials', 'storageStats', 'listAudit', 'listBackups', 'healthFor', 'linkList',
-      'consumeQuotas', 'getMailRemoveDefault']);
+      'consumeQuotas', 'getMailRemoveDefault',
+      // S2: the settings pages read the settings head, the sealed-secret NAMES, the history and single revisions.
+      'settingsGet', 'secretList', 'settingsHistory', 'settingsRevision']);
     expect([...new Set(h.state.calls.map((c) => c.method as string))].filter((m) => !allowed.has(m))).toEqual([]);
     // consumeQuotas is only ever asked to READ: amount 0, no limit.
     for (const c of h.state.calls.filter((x) => x.method === 'consumeQuotas')) {
@@ -346,11 +378,18 @@ describe('the panel pages (GET /owner, /owner/accounts, /owner/activity, /owner/
       expect((await b.get(path)).status).toBe(200);
       return h.state.calls.length - before;
     };
-    // Counted with the edge's control read and the session lookup (2): Overview 2 + 4 reads, Accounts 2 + 10, Activity 2 + 3, Security 2 + 1.
-    expect(await per(PAGES.overview)).toBeLessThanOrEqual(6);
-    expect(await per(PAGES.accounts)).toBeLessThanOrEqual(12);
+    // Counted with the edge's control read and the session lookup (2): Overview 2 + 4 reads + settingsGet, Accounts 2 + 10 +
+    // settingsGet + secretList, Activity 2 + 3, Security 2 + 1; S2: Provider apps 2 + 2, Policy 2 + 1, Changes 2 + 1 (+ 2 with
+    // one change's details), the account editor 2 + 4.
+    expect(await per(PAGES.overview)).toBeLessThanOrEqual(7);
+    expect(await per(PAGES.accounts)).toBeLessThanOrEqual(14);
     expect(await per(PAGES.activity)).toBeLessThanOrEqual(5);
     expect(await per(PAGES.security)).toBeLessThanOrEqual(3);
+    expect(await per(PAGES.apps)).toBeLessThanOrEqual(4);
+    expect(await per(PAGES.policy)).toBeLessThanOrEqual(3);
+    expect(await per(PAGES.changes)).toBeLessThanOrEqual(3);
+    expect(await per('/owner/changes?rev=2')).toBeLessThanOrEqual(5);
+    expect(await per('/owner/account?new=1')).toBeLessThanOrEqual(4);
   });
 
   describe('Overview', () => {
@@ -464,7 +503,9 @@ describe('the panel pages (GET /owner, /owner/accounts, /owner/activity, /owner/
       expect(count('consumeQuotas')).toBeLessThanOrEqual(2);   // 64 counters, 32 per call
       expect(count('countQuota')).toBe(0);
       expect(count('consumeQuota')).toBe(0);
-      expect(h.state.calls.length).toBeLessThanOrEqual(12);
+      expect(count('settingsGet')).toBe(1);
+      expect(count('secretList')).toBe(1);
+      expect(h.state.calls.length).toBeLessThanOrEqual(14);
       const keys = h.state.calls.filter((c) => c.method === 'consumeQuotas').flatMap((c) => (c.args[0] as { key: string }[]).map((i) => i.key));
       expect(new Set(keys).size).toBe(keys.length);
       expect(keys).toHaveLength(64);
@@ -969,11 +1010,12 @@ describe('each owner action', () => {
     h.state.failNext('healthFor');
     expect(await ownerHtml(b)).toContain('Health is unavailable right now.');
   });
-  it('the linked-accounts area reads linkList (never the legacy list) and shows the interim note', async () => {
+  it('the Accounts page reads linkList (never the legacy list); with no app yet it points to Provider apps (S2: the interim note is gone)', async () => {
     const { h, b } = await enrolled();
     const html = await ownerHtml(b, PAGES.accounts);
-    expect(html).toContain('Linking returns in a later update.');
-    expect(html).toContain('No work account is configured.');
+    expect(html).not.toContain('Signing in these work accounts here returns in a later update.');
+    expect(html).not.toContain('<h2>Work sign-ins</h2>');
+    expect(html).toContain('id="add-account-hint"');
     expect(html).not.toContain('/owner/link/start');
     expect(h.state.callCount('linkList')).toBe(1);
     expect(h.state.callCount('linkedList')).toBe(0);
@@ -1064,9 +1106,9 @@ describe('the removed-mail switch (owner decision 44)', () => {
     expect(s.p).toContain(`data-confirm="${htmlEscape(REMOVED_MAIL_TRASH_CONFIRM)}"`);
     expect(s.p).toContain('>Send to Trash instead</button>');
     expect(html).toContain(htmlEscape(REMOVED_MAIL_NOTE));
-    // The section sits after the work sign-ins and before the rules for every account.
+    // The section sits after the account cards and before the rules for every account.
     const at = (x: string): number => html.indexOf(x);
-    expect(at('<h2>Work sign-ins</h2>')).toBeLessThan(at('<h2>Removed mail</h2>'));
+    expect(at('id="accounts"')).toBeLessThan(at('<h2>Removed mail</h2>'));
     expect(at('<h2>Removed mail</h2>')).toBeLessThan(at('<h2>Rules for every account</h2>'));
     // One read per page, through the getter; the page never writes.
     expect(h.state.callCount('getMailRemoveDefault')).toBe(1);
@@ -1253,11 +1295,18 @@ describe('routing', () => {
     expect((await b.get('/owner/action')).status).toBe(405);
     expect((await b.get('/owner/login/verify')).status).toBe(405);
   });
-  it('the new pages are exactly /owner/accounts, /owner/activity and /owner/security: near misses are 404', async () => {
+  it('the pages are exactly their paths: near misses are 404', async () => {
     const { b } = await enrolled();
     for (const path of ['/owner/accounts/', '/owner/Accounts', '/owner/accounts/x', '/owner/accounts.html', '/owner/activity/', '/owner/ACTIVITY',
-      '/owner/activity/1', '/owner/security/', '/owner/security/x', '/owner/settings']) {
+      '/owner/activity/1', '/owner/security/', '/owner/security/x', '/owner/settings', '/owner/apps/', '/owner/Apps', '/owner/policy/x',
+      '/owner/changes/', '/owner/account/', '/owner/accounts/remove-cleanup', '/owner/settings/', '/owner/settings/undo']) {
       expect((await b.get(path)).status, path).toBe(404);
+    }
+    // The three settings POST routes answer GET with 405.
+    for (const path of ['/owner/settings/plan', '/owner/settings/apply', '/owner/account/remove-cleanup']) {
+      const res = await b.get(path);
+      expect(res.status, path).toBe(405);
+      expect(res.headers.get('Allow'), path).toBe('POST');
     }
   });
   it('the IP allowlist never applies to /owner (SEC-13)', async () => {
@@ -1272,5 +1321,590 @@ describe('routing', () => {
     const b2 = new Browser(h);
     expect((await login(b2, owner.auth)).status).toBe(200);
     expect((await ownerAction(b2, 'connect-arm')).status).toBe(303);
+  });
+});
+
+// =====================================================================================================================
+// S2: the settings pages and the change flow (plan S2 §2 "Panel", §3.3; the panel settings integrity rule)
+
+const PLANTED_SECRET = 'S3cret-Value-Planted-7f9e2d1c';
+const GOOGLE_CLIENT = '1234567890-abcdef.apps.googleusercontent.com';
+const ALLOW_REMOVE_FRIEND = { edit: 'allow-remove', scope: 'global', address: 'friend@example.org' };
+const capSend = (n: string): Record<string, string> => ({ edit: 'caps-set', scope: 'global', 'cap-send': n });
+type Owned = Awaited<ReturnType<typeof enrolled>>;
+
+async function panelOwner(): Promise<Owned> {
+  return enrolled(harness({ env: { LINKED_TOKEN_KEY: PANEL_TOKEN_KEY } }));
+}
+const headRev = async (h: Harness): Promise<number> => (await h.state.settingsGet(-1)).rev;
+const where = (r: Response): string => (r.headers.get('Location') ?? '').replace(ORIGIN, '');
+
+/** Applies `fields` from `page`: a restricting change directly, a widening one with the passkey. */
+async function applyFrom(t: Owned, page: string, fields: Record<string, string>, secret?: string): Promise<Response> {
+  const p = await planChange(t.b, page, fields);
+  expect(p.res.status, p.html.slice(0, 400)).toBe(200);
+  return confirmChange(t.b, p, { ...(p.direction === 'widen' ? { auth: t.auth } : {}), ...(secret !== undefined ? { secret } : {}) });
+}
+
+async function addGoogleApp(t: Owned): Promise<void> {
+  const r = await applyFrom(t, '/owner/apps', { edit: 'app-put', app: '', provider: 'google', label: 'Google', clientId: GOOGLE_CLIENT, secret: PLANTED_SECRET }, PLANTED_SECRET);
+  expect(where(r)).toBe('/owner/apps?notice=settings-applied');
+}
+
+async function addAccount(t: Owned, label = 'Work mail'): Promise<string> {
+  const p = await planChange(t.b, '/owner/account?new=1', { edit: 'account-add', label, app: 'google', loginHint: '', enabled: '1', read: '1', write: '1', send: '1' });
+  expect(p.direction).toBe('widen');
+  const r = await confirmChange(t.b, p, { auth: t.auth });
+  expect(where(r)).toBe('/owner/accounts?notice=settings-applied');
+  return p.fields.account ?? '';
+}
+
+describe('S2 settings pages (GET)', () => {
+  it('Provider apps: the exact redirect address, the how-tos and the add forms; a failed settings read says unavailable', async () => {
+    const t = await enrolled();
+    const html = await ownerHtml(t.b, PAGES.apps);
+    expect(html).toContain('<code id="redirect-uri">https:&#x2F;&#x2F;bridge.test&#x2F;owner&#x2F;link&#x2F;callback</code>');
+    expect(html).toContain('id="howto-google"');
+    expect(html).toContain('id="add-microsoft-app"');
+    expect(html).toContain('id="apps-empty"');
+    t.h.state.failNext('settingsGet');
+    resetSettingsCache();
+    const failed = await t.b.get(PAGES.apps);
+    expect(failed.status).toBe(200);
+    const text = await failed.text();
+    expect(text).toContain('id="apps-unavailable"');
+    expect(text).toContain('id="redirect-uri"');
+  });
+  it('the account editor: add, iCloud, an unknown account; a malformed query is 400, reads nothing and reflects nothing', async () => {
+    const t = await enrolled();
+    expect(await ownerHtml(t.b, '/owner/account?new=1')).toContain('id="no-apps"');
+    expect(await ownerHtml(t.b, '/owner/account?id=icloud')).toContain('name="edit" value="icloud-switches"');
+    expect(await ownerHtml(t.b, '/owner/account?id=nobody')).toContain('id="account-unavailable"');
+    for (const q of ['', '?id=ICLOUD', '?new=2', '?new=1&id=work', '?id=a1&id=b1', '?id=%3Cscript%3E', `?id=${'a'.repeat(600)}`]) {
+      const before = t.h.state.callCount('settingsGet');
+      const res = await t.b.get(`/owner/account${q}`);
+      expect(res.status, q).toBe(400);
+      expect(await res.text(), q).not.toContain('<script>');
+      expect(t.h.state.callCount('settingsGet'), q).toBe(before);
+    }
+  });
+  it('Policy: the deployment’s rules until the panel manages them; Changes: empty, then one row with its readable details', async () => {
+    const t = await enrolled();
+    const policy = await ownerHtml(t.b, PAGES.policy);
+    expect(policy).toContain('id="policy-unmanaged"');
+    expect(policy).toContain('<code>friend@example.org</code>');
+    expect(policy).toContain('id="caps-form"');
+    expect(await ownerHtml(t.b, PAGES.changes)).toContain('id="changes-empty"');
+    expect((await applyFrom(t, PAGES.policy, ALLOW_REMOVE_FRIEND)).status).toBe(303);
+    const changes = await ownerHtml(t.b, PAGES.changes);
+    expect(changes).toContain('id="changes"');
+    expect(changes).toMatch(/name="rev" value="1"><button type="submit">Undo<\/button>/);
+    const details = await ownerHtml(t.b, '/owner/changes?rev=1');
+    expect(details).toContain('<h2 id="change-details">Change #1</h2>');
+    expect(details).toMatch(/<td data-label="Before" class="before"><span class="before">friend@example.org<\/span><\/td><td data-label="After" class="after"><span class="muted">\(none\)<\/span>/);
+    for (const q of ['?before=x', '?rev=0', '?rev=1&rev=2', '?before=-1']) expect((await t.b.get(`/owner/changes${q}`)).status, q).toBe(400);
+    t.h.state.failNext('settingsHistory');
+    expect(await ownerHtml(t.b, PAGES.changes)).toContain('id="changes-unavailable"');
+  });
+  it('right after a sign-in the Accounts page names the account and its kind; hostile query values show nothing', async () => {
+    const t = await panelOwner();
+    await addGoogleApp(t);
+    const id = await addAccount(t);
+    await t.h.state.linkPut(id, 'google', 'me@work.example', `s1.${'A'.repeat(16)}.${'B'.repeat(24)}`, ['openid', 'https://www.googleapis.com/auth/gmail.modify']);
+    const html = await ownerHtml(t.b, `/owner/accounts?notice=signed-in&account=${id}&kind=organisation&grant=exact`);
+    expect(html).toMatch(/id="signed-in" data-account="work-mail">Work mail: signed in as me@work\.example\. It is a work or school account\.</);
+    expect(html).toContain('(work or school account)');
+    for (const q of [`account=${id}&kind=%3Cb%3E`, 'account=nobody&kind=personal', `account=${id}&account=x`, `account=${id}&grant=all`]) {
+      const other = await ownerHtml(t.b, `/owner/accounts?notice=signed-in&${q}`);
+      expect(other, q).not.toContain('id="signed-in"');
+      expect(other, q).not.toContain('<b>');
+    }
+  });
+});
+
+describe('the change flow (POST /owner/settings/plan, POST /owner/settings/apply)', () => {
+  it('plan needs Origin, a session, the CSRF token and a fresh action token, and saves nothing', async () => {
+    const t = await enrolled();
+    const html = await ownerHtml(t.b, PAGES.policy);
+    const base = { csrf: csrfFrom(html), at: actionTokenFrom(html), ...ALLOW_REMOVE_FRIEND };
+    const anon = await new Browser(t.h).postForm('/owner/settings/plan', base);
+    expect(anon.status).toBe(303);
+    expect(where(anon)).toBe('/owner/login?notice=session-expired');
+    expect((await t.b.postForm('/owner/settings/plan', base, { origin: 'https://evil.test' })).status).toBe(403);
+    expect((await t.b.postForm('/owner/settings/plan', base, { origin: null })).status).toBe(403);
+    expect((await t.b.postForm('/owner/settings/plan', { ...base, csrf: 'x'.repeat(43) })).status).toBe(403);
+    expect((await t.b.postForm('/owner/settings/plan', base, { contentType: 'text/plain' })).status).toBe(400);
+    expect((await t.b.postForm('/owner/settings/plan', { ...base, addresses: 'a'.repeat(5000) })).status).toBe(400);
+    // None of those spent the page's action token.
+    const ok = await readPlanPage(await t.b.postForm('/owner/settings/plan', base));
+    expect(ok.res.status).toBe(200);
+    expect(ok.direction).toBe('narrow');
+    expect(ok.html).toContain('friend@example.org');
+    expect(ok.html).toContain('data-section="policy"');
+    expect(ok.fields.hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(ok.fields).toMatchObject({ edit: 'allow-remove', scope: 'global', address: 'friend@example.org', base: '0' });
+    // ...which is single use.
+    const again = await t.b.postForm('/owner/settings/plan', base);
+    expect(again.status).toBe(409);
+    expect(await again.text()).toContain(htmlEscape(STALE_FORM_MESSAGE));
+    expect(t.h.state.callCount('settingsApply')).toBe(0);
+    expect(t.h.state.callCount('secretPut')).toBe(0);
+    expect(await headRev(t.h)).toBe(0);
+  });
+
+  it('a restricting change applies with session, CSRF and the action token alone: no passkey is asked', async () => {
+    const t = await enrolled();
+    const p = await planChange(t.b, PAGES.policy, ALLOW_REMOVE_FRIEND);
+    expect(p.stepUp).toBeNull();
+    // The attribute on the form (the page's inline script names data-stepup in its own text).
+    expect(p.html).not.toContain(' data-stepup="');
+    const r = await confirmChange(t.b, p);
+    expect(r.status).toBe(303);
+    expect(where(r)).toBe('/owner/policy?notice=settings-applied');
+    expect(await headRev(t.h)).toBe(1);
+    const policy = await ownerHtml(t.b, `${PAGES.policy}?notice=settings-applied`);
+    expect(policy).toContain(htmlEscape(NOTICES['settings-applied'] ?? ''));
+    expect(policy).not.toContain('id="policy-unmanaged"');
+    expect(policy).toContain('<code>owner@icloud.com</code>');
+    expect(policy).not.toContain('<code>friend@example.org</code>');
+    // No assertion was verified or claimed.
+    expect(t.h.state.calls.filter((c) => c.method === 'claimUse' && c.args[0] === 'webauthn')).toHaveLength(0);
+  });
+
+  it('a deployment ceiling: the Policy page says it limits the list; an addition it keeps out needs the passkey and is said to be ineffective for now', async () => {
+    // The test deployment sets OUTBOUND_ALLOWLIST = owner@icloud.com, friend@example.org (test/fakes/test-deps.ts).
+    const t = await enrolled();
+    const before = await ownerHtml(t.b, PAGES.policy);
+    expect(before).toContain('id="allowlist-ceiling"');
+    expect(before).toContain(htmlEscape(RECIPIENTS_CEILING_TEXT));
+    expect(before).not.toContain('id="calendars-ceiling"');   // CALENDAR_WRITE_SHARED is not set: no ceiling, no words
+    // An address outside the ceiling: no effect while the ceiling stands, but it takes effect the moment the ceiling is
+    // widened or removed, so it is 'widen' (S2 fix pass A-1; it used to be narrow). The page names it as not in effect.
+    const p = await planChange(t.b, PAGES.policy, { edit: 'allow-add', scope: 'global', addresses: 'stranger@example.net' });
+    expect(p.direction).toBe('widen');
+    expect(p.html).toContain('id="plan-ceiling"');
+    expect(p.html).toContain('<code>stranger@example.net</code>');
+    expect(p.html).not.toContain('data-reason="ceiling"');
+    expect(p.html).not.toContain(htmlEscape(NARROW_TEXT));
+    expect(p.stepUp).not.toBeNull();
+    expect((await readPlanPage(await confirmChange(t.b, p))).html).toContain(htmlEscape(STEPUP_REQUIRED_MESSAGE));
+    expect(await headRev(t.h)).toBe(0);
+    const p2 = await planChange(t.b, PAGES.policy, { edit: 'allow-add', scope: 'global', addresses: 'stranger@example.net' });
+    expect(where(await confirmChange(t.b, p2, { auth: t.auth }))).toBe('/owner/policy?notice=settings-applied');
+    const after = await ownerHtml(t.b, PAGES.policy);
+    expect(/id="allowlist-ceiling">([\s\S]*?)<\/p>/.exec(after)?.[1]).toContain('<code>stranger@example.net</code>');
+    // A plain removal still reads as restricting.
+    const r = await planChange(t.b, PAGES.policy, ALLOW_REMOVE_FRIEND);
+    expect(r.html).toContain(htmlEscape(NARROW_TEXT));
+    expect(r.html).not.toContain('data-reason="ceiling"');
+  });
+
+  it('apply needs the same checks; a replayed action token is refused and changes nothing; a missing hash is 400', async () => {
+    const t = await enrolled();
+    const p = await planChange(t.b, PAGES.policy, ALLOW_REMOVE_FRIEND);
+    expect((await confirmChange(t.b, p, { origin: 'https://evil.test' })).status).toBe(403);
+    const anon = await new Browser(t.h).postForm('/owner/settings/apply', p.fields);
+    expect(where(anon)).toBe('/owner/login?notice=session-expired');
+    expect((await confirmChange(t.b, { ...p, fields: { ...p.fields, csrf: 'y'.repeat(43) } })).status).toBe(403);
+    expect(await headRev(t.h)).toBe(0);
+    expect((await confirmChange(t.b, p)).status).toBe(303);
+    const replay = await confirmChange(t.b, p);
+    expect(replay.status).toBe(409);
+    expect(await replay.text()).toContain(htmlEscape(STALE_FORM_MESSAGE));
+    expect(await headRev(t.h)).toBe(1);
+    const p2 = await planChange(t.b, PAGES.policy, capSend('5'));
+    expect((await confirmChange(t.b, p2, { drop: ['hash'] })).status).toBe(400);
+    expect(await headRev(t.h)).toBe(1);
+  });
+
+  it('a widening change needs the passkey: refused without a proof, with another change’s proof or a sign-in challenge', async () => {
+    const t = await enrolled();
+    expect((await applyFrom(t, PAGES.policy, capSend('5'))).status).toBe(303);   // no limit → 5: restricting
+    const p1 = await planChange(t.b, PAGES.policy, capSend('10'));
+    expect(p1.direction).toBe('widen');
+    expect(p1.stepUp?.userVerification).toBe('required');
+    expect(p1.stepUp?.allowCredentials?.map((c) => c.id)).toEqual(t.h.state.credentials.map((c) => c.id));
+    // Without a proof: the plan again, nothing saved.
+    const r1 = await readPlanPage(await confirmChange(t.b, p1));
+    expect(r1.html).toContain(htmlEscape(STEPUP_REQUIRED_MESSAGE));
+    expect(r1.fields.hash).toBe(p1.fields.hash);
+    expect(await headRev(t.h)).toBe(1);
+    // A proof made for another change (another hash).
+    const other = await planChange(t.b, PAGES.policy, capSend('20'));
+    const r2 = await readPlanPage(await confirmChange(t.b, r1, { stepup: await stepUpAnswer(t.auth, other.stepUp as PublicKeyCredentialRequestOptionsJSON) }));
+    expect(r2.html).toContain(htmlEscape(STEPUP_FAILED_MESSAGE));
+    // A sign-in challenge.
+    const lo = (await (await loginOptions(t.b)).json()) as { options: PublicKeyCredentialRequestOptionsJSON };
+    const r3 = await readPlanPage(await confirmChange(t.b, r2, { stepup: await stepUpAnswer(t.auth, lo.options) }));
+    expect(r3.html).toContain(htmlEscape(STEPUP_FAILED_MESSAGE));
+    expect(await headRev(t.h)).toBe(1);
+    // The right one.
+    const ok = await confirmChange(t.b, r3, { auth: t.auth });
+    expect(where(ok)).toBe('/owner/policy?notice=settings-applied');
+    expect(await headRev(t.h)).toBe(2);
+    expect(await ownerHtml(t.b, PAGES.policy)).toContain('name="cap-send" value="10"');
+  });
+
+  it('failed step-ups count on the lockout of the requesting address, never on a key posted in the form', async () => {
+    const t = await enrolled();
+    expect((await applyFrom(t, PAGES.policy, capSend('5'))).status).toBe(303);
+    let p = await planChange(t.b, PAGES.policy, capSend('10'));
+    for (let i = 0; i < 5; i++) {
+      const assertion = await t.auth.assert(p.stepUp as PublicKeyCredentialRequestOptionsJSON, { tamperSignature: true });
+      p = await readPlanPage(await confirmChange(t.b, p, { stepup: JSON.stringify({ challenge: p.stepUp?.challenge, assertion, ipKey: 'forged-key' }) }));
+      expect(p.html, String(i)).toContain(htmlEscape(STEPUP_FAILED_MESSAGE));
+    }
+    expect((await t.h.state.lockoutStatus('passkey', await ipKey(OWNER_IP))).locked).toBe(true);
+    expect((await t.h.state.lockoutStatus('passkey', 'forged-key')).locked).toBe(false);
+    // While locked, even a valid answer is refused.
+    expect((await readPlanPage(await confirmChange(t.b, p, { auth: t.auth }))).html).toContain(htmlEscape(STEPUP_FAILED_MESSAGE));
+    expect(await headRev(t.h)).toBe(1);
+  });
+
+  it('undo: of a restricting change without a passkey, of a widening change only with one', async () => {
+    const t = await enrolled();
+    expect((await applyFrom(t, PAGES.policy, capSend('5'))).status).toBe(303);    // rev 1
+    expect((await applyFrom(t, PAGES.policy, capSend('10'))).status).toBe(303);   // rev 2, with the passkey
+    expect(await ownerHtml(t.b, PAGES.changes)).toMatch(/name="rev" value="2"><button type="submit">Undo<\/button>/);
+    const u2 = await planChange(t.b, PAGES.changes, { edit: 'undo', rev: '2' });   // back to 5
+    expect(u2.direction).toBe('narrow');
+    expect(where(await confirmChange(t.b, u2))).toBe('/owner/changes?notice=settings-applied');
+    expect(await headRev(t.h)).toBe(3);
+    const u3 = await planChange(t.b, PAGES.changes, { edit: 'undo', rev: '3' });   // back to 10
+    expect(u3.direction).toBe('widen');
+    const refused = await readPlanPage(await confirmChange(t.b, u3));
+    expect(refused.html).toContain(htmlEscape(STEPUP_REQUIRED_MESSAGE));
+    expect(await headRev(t.h)).toBe(3);
+    expect(where(await confirmChange(t.b, refused, { auth: t.auth }))).toBe('/owner/changes?notice=settings-applied');
+    expect(await headRev(t.h)).toBe(4);
+    const changes = await ownerHtml(t.b, PAGES.changes);
+    expect(changes).toContain('(undid change 3)');
+  });
+
+  it('a change saved in between: the apply shows the new plan, saves nothing, and the new plan can be confirmed', async () => {
+    const t = await enrolled();
+    const p = await planChange(t.b, PAGES.policy, ALLOW_REMOVE_FRIEND);
+    expect((await applyFrom(t, PAGES.policy, capSend('5'))).status).toBe(303);   // another tab, first
+    const r = await readPlanPage(await confirmChange(t.b, p));
+    expect(r.res.status).toBe(200);
+    expect(r.html).toContain(htmlEscape(CONFLICT_MESSAGE));
+    expect(r.fields.hash).not.toBe(p.fields.hash);
+    expect(r.fields.base).toBe('1');
+    expect(await headRev(t.h)).toBe(1);
+    expect(where(await confirmChange(t.b, r))).toBe('/owner/policy?notice=settings-applied');
+    expect(await headRev(t.h)).toBe(2);
+  });
+
+  it('a change that cannot be made says why in plain words and saves nothing', async () => {
+    const t = await enrolled();
+    const cases: [string, Record<string, string>, string][] = [
+      [PAGES.policy, { edit: 'allow-add', scope: 'global', addresses: 'not-an-address friend2@example.org' }, 'Not a valid email address: not-an-address'],
+      [PAGES.changes, { edit: 'undo', rev: '99' }, 'can no longer be undone'],
+      [PAGES.policy, { edit: 'nonsense' }, 'Unknown change.'],
+      [PAGES.policy, { ...ALLOW_REMOVE_FRIEND, scope: 'nobody' }, 'That account does not exist'],
+      [PAGES.policy, { edit: 'caps-set', scope: 'global', 'cap-send': '-1' }, 'enter a whole number'],
+      [PAGES.policy, { edit: 'calendar-add', calendar: 'not-a-calendar' }, 'starts with k1.'],
+      [PAGES.apps, { edit: 'app-put', app: '', provider: 'google', label: '', clientId: 'x', secret: 'short' }, 'Enter a name'],
+    ];
+    for (const [page, fields, text] of cases) {
+      const p = await planChange(t.b, page, fields);
+      expect(p.res.status, text).toBe(422);
+      expect(p.html, text).toContain(htmlEscape(text));
+      expect(p.html, text).toContain('<h1>This change cannot be made</h1>');
+    }
+    // A field sent twice.
+    const html = await ownerHtml(t.b, PAGES.policy);
+    const body = `csrf=${encodeURIComponent(csrfFrom(html))}&at=${encodeURIComponent(actionTokenFrom(html))}&edit=allow-remove&scope=global&address=friend%40example.org&address=owner%40icloud.com`;
+    const dup = await t.h.send(new Request(`${ORIGIN}/owner/settings/plan`, {
+      method: 'POST', body, headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: ORIGIN, Cookie: t.b.cookieHeader() },
+    }), { ip: OWNER_IP });
+    expect(dup.status).toBe(422);
+    expect(await dup.text()).toContain('sent more than once');
+    expect(t.h.state.callCount('settingsApply')).toBe(0);
+  });
+
+  it('settings that cannot be read: plan and apply refuse (503) and save nothing', async () => {
+    const t = await enrolled();
+    const html = await ownerHtml(t.b, PAGES.policy);
+    t.h.state.failNext('settingsGet');
+    resetSettingsCache();
+    const r = await t.b.postForm('/owner/settings/plan', { csrf: csrfFrom(html), at: actionTokenFrom(html), ...ALLOW_REMOVE_FRIEND });
+    expect(r.status).toBe(503);
+    expect(await r.text()).toContain('could not be read just now');
+    expect(t.h.state.callCount('settingsApply')).toBe(0);
+  });
+
+  it('adding a provider app: the secret is entered, pasted again to confirm, stored sealed, and never shown anywhere', async () => {
+    const t = await panelOwner();
+    const fields = { edit: 'app-put', app: '', provider: 'google', label: 'Google', clientId: GOOGLE_CLIENT, secret: PLANTED_SECRET };
+    const p = await planChange(t.b, PAGES.apps, fields);
+    expect(p.res.status).toBe(200);
+    expect(p.direction).toBe('widen');
+    expect(p.fields).toMatchObject({ app: 'google', provider: 'google', secretSet: '1' });
+    expect('secret' in p.fields).toBe(false);
+    expect(p.html).toMatch(/<input type="password" name="secret" value=""/);
+    expect(p.html).toContain('the secret you entered (new)');
+    // Not pasted again.
+    const r1 = await confirmChange(t.b, p, { auth: t.auth });
+    expect(r1.status).toBe(422);
+    expect(await r1.text()).toContain(htmlEscape(SECRET_AGAIN_MISSING));
+    // Pasted differently.
+    const p2 = await planChange(t.b, PAGES.apps, fields);
+    const r2 = await confirmChange(t.b, p2, { auth: t.auth, secret: `${PLANTED_SECRET}x` });
+    expect(r2.status).toBe(409);
+    expect(await r2.text()).toContain(htmlEscape(SECRET_MISMATCH_MESSAGE));
+    expect(await headRev(t.h)).toBe(0);
+    expect(t.h.state.callCount('secretPut')).toBe(0);
+    // The same.
+    const p3 = await planChange(t.b, PAGES.apps, fields);
+    expect(where(await confirmChange(t.b, p3, { auth: t.auth, secret: PLANTED_SECRET }))).toBe('/owner/apps?notice=settings-applied');
+    expect(t.h.state.callCount('secretPut')).toBe(1);
+    const apps = await ownerHtml(t.b, PAGES.apps);
+    expect(apps).toMatch(/data-secret="stored">Stored on \d{4}-\d{2}-\d{2} /);
+    expect(apps).toContain(`<code>${htmlEscape(GOOGLE_CLIENT)}</code>`);
+    // Never in a response, a log line or a state-object argument, nor in its base64 forms.
+    const b64 = btoa(PLANTED_SECRET);
+    const forms = [PLANTED_SECRET, b64, b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')];
+    const everything = [...t.h.seen, JSON.stringify(t.h.records()), JSON.stringify(t.h.state.calls)].join('\n');
+    for (const f of forms) expect(everything.includes(f), f).toBe(false);
+  });
+
+  it('adding an account: everything on by default, confirmed with the passkey; the Accounts page then offers Sign in', async () => {
+    const t = await panelOwner();
+    await addGoogleApp(t);
+    const p = await planChange(t.b, '/owner/account?new=1', { edit: 'account-add', label: 'Work mail', app: 'google', loginHint: '', enabled: '1', read: '1', write: '1', send: '1' });
+    expect(p.direction).toBe('widen');
+    expect(p.fields).toMatchObject({ account: 'work-mail', enabled: '1', read: '1', write: '1', send: '1', readOnly: '0', draftOnly: '0' });
+    const refused = await readPlanPage(await confirmChange(t.b, p));
+    expect(refused.html).toContain(htmlEscape(STEPUP_REQUIRED_MESSAGE));
+    expect(where(await confirmChange(t.b, refused, { auth: t.auth }))).toBe('/owner/accounts?notice=settings-applied');
+    const html = await ownerHtml(t.b, PAGES.accounts);
+    expect(html).toContain('data-manage="work-mail"');
+    expect(html).toContain('href="&#x2F;owner&#x2F;link&#x2F;start?account=work-mail&amp;mode=full"');
+    expect(html).toContain('Not signed in yet');
+    expect(await ownerHtml(t.b, '/owner/account?id=work-mail')).toContain('name="edit" value="account-remove"');
+  });
+
+  it('switching writing off: at once, without a passkey; reading stays; the sign-in is kept and a read-only sign-in is offered', async () => {
+    const t = await panelOwner();
+    await addGoogleApp(t);
+    const id = await addAccount(t);
+    await t.h.state.linkPut(id, 'google', 'me@work.example', `s1.${'A'.repeat(16)}.${'B'.repeat(24)}`, ['openid', 'https://www.googleapis.com/auth/gmail.modify']);
+    const switches = (write: string): Record<string, string> => ({ edit: 'account-switches', account: id, enabled: '1', read: '1', write, send: write });
+    const off = await planChange(t.b, `/owner/account?id=${id}`, switches('0'));
+    expect(off.direction).toBe('narrow');
+    expect(where(await confirmChange(t.b, off))).toBe('/owner/accounts?notice=settings-applied');
+    const html = await ownerHtml(t.b, PAGES.accounts);
+    expect(html).toContain('Claude may read.');
+    expect(html).toContain(htmlEscape(CARRIES_WRITE_TEXT));
+    expect(html).toContain(`account=${id}&amp;mode=readonly`);
+    expect(t.h.state.callCount('linkDelete')).toBe(0);
+    expect((await t.h.state.linkList()).map((l) => l.account)).toContain(id);
+    // Back on lets Claude do more: the passkey is asked.
+    expect((await planChange(t.b, `/owner/account?id=${id}`, switches('1'))).direction).toBe('widen');
+  });
+
+  it('removing an account: a restricting change, then the clean-up purges its rows; refused while it is still in the settings', async () => {
+    const t = await panelOwner();
+    await addGoogleApp(t);
+    const id = await addAccount(t);
+    await t.h.state.linkPut(id, 'google', 'me@work.example', `s1.${'A'.repeat(16)}.${'B'.repeat(24)}`, ['openid', 'https://www.googleapis.com/auth/gmail.modify']);
+    const acc = await ownerHtml(t.b, PAGES.accounts);
+    const early = await t.b.postForm('/owner/account/remove-cleanup', { csrf: csrfFrom(acc), at: actionTokenFrom(acc), account: id });
+    expect(early.status).toBe(409);
+    expect(t.h.state.callCount('accountPurge')).toBe(0);
+    const p = await planChange(t.b, `/owner/account?id=${id}`, { edit: 'account-remove', account: id });
+    expect(p.direction).toBe('narrow');
+    const removed = await confirmChange(t.b, p);
+    expect(removed.status).toBe(200);
+    const page = await removed.text();
+    expect(page).toContain('id="cleanup-form"');
+    const fields = formFieldsFor(page, '/owner/account/remove-cleanup');
+    expect(fields).toMatchObject({ account: id, app: 'google' });
+    expect((await t.h.state.linkList()).some((l) => l.account === id)).toBe(true);   // until the clean-up
+    expect((await t.b.postForm('/owner/account/remove-cleanup', fields, { origin: 'https://evil.test' })).status).toBe(403);
+    const done = await t.b.postForm('/owner/account/remove-cleanup', fields);
+    expect(done.status).toBe(200);
+    const text = await done.text();
+    expect(text).toContain('1 stored sign-in');
+    // This test row cannot be opened with the app, so nothing was sent to Google and the page says how to withdraw it.
+    expect(text).toContain('id="revoke-failed"');
+    expect(t.h.state.calls.filter((c) => c.method === 'accountPurge').map((c) => c.args)).toEqual([[id]]);
+    expect((await t.h.state.linkList()).some((l) => l.account === id)).toBe(false);
+    expect((await t.b.postForm('/owner/account/remove-cleanup', fields)).status).toBe(409);   // single use
+    const again = await ownerHtml(t.b, PAGES.accounts);
+    expect((await t.b.postForm('/owner/account/remove-cleanup', { csrf: csrfFrom(again), at: actionTokenFrom(again), account: 'icloud' })).status).toBe(400);
+    expect(t.h.state.callCount('accountPurge')).toBe(1);
+  });
+
+  it('a new account never takes the id of a removed account whose sign-in is still stored', async () => {
+    const t = await panelOwner();
+    await addGoogleApp(t);
+    await t.h.state.linkPut('work-mail', 'google', 'old@work.example', `s1.${'A'.repeat(16)}.${'B'.repeat(24)}`, ['openid']);
+    const p = await planChange(t.b, '/owner/account?new=1', { edit: 'account-add', label: 'Work mail', app: 'google', enabled: '1', read: '1' });
+    expect(p.fields.account).toBe('work-mail-2');
+    expect(deriveAccountId('Work mail', new Set())).toBe('work-mail');
+    expect(deriveAccountId('iCloud', new Set())).toBe('icloud-2');
+    expect(deriveAccountId('123 Mail', new Set())).toBe('account-123-mail');
+    expect(deriveAccountId('Ünïcode', new Set())).toBe('unicode');
+    expect(deriveAccountId('', new Set(['account']))).toBe('account-2');
+  });
+
+  it('secrets-forget-unused deletes only the stored secrets no app uses', async () => {
+    const t = await panelOwner();
+    await addGoogleApp(t);
+    t.h.clock.advance(1000);
+    expect(where(await applyFrom(t, PAGES.apps, { edit: 'app-remove', app: 'google' }))).toBe('/owner/apps?notice=settings-applied');
+    const apps = await ownerHtml(t.b, PAGES.apps);
+    expect(apps).toContain('id="unused-secrets"');
+    const r = await t.b.postForm('/owner/action', { csrf: csrfFrom(apps), at: actionTokenFrom(apps), action: 'secrets-forget-unused' });
+    expect(where(r)).toBe('/owner/apps?notice=secrets-forgotten');
+    expect(t.h.state.callCount('secretDelete')).toBe(1);
+    expect(where(await ownerAction(t.b, 'secrets-forget-unused'))).toBe('/owner/apps?notice=secrets-none');
+    expect(OWNER_ACTIONS).toContain('secrets-forget-unused');
+  });
+});
+
+describe('S2 fix pass: the owner panel', () => {
+  const LINK_SEALED = `s1.${'A'.repeat(16)}.${'B'.repeat(24)}`;
+  const GMAIL_SCOPES = ['openid', 'https://www.googleapis.com/auth/gmail.modify'];
+
+  /** Writes `edit(head document)` as a new head revision directly (a document the panel itself would never write). */
+  async function rewriteHead(h: Harness, edit: (doc: { v: number; sections: Record<string, unknown> }) => void): Promise<void> {
+    const head = await h.state.settingsGet(-1);
+    if ('unchanged' in head) throw new Error('settingsGet(-1) always returns the head');
+    const doc = JSON.parse(head.doc === '' ? '{"v":1,"sections":{}}' : head.doc) as { v: number; sections: Record<string, unknown> };
+    edit(doc);
+    const r = await h.state.settingsApply(head.rev, canonicalJson(doc), 'seed', null);
+    expect(r.ok).toBe(true);
+    resetSettingsCache();
+  }
+
+  it('A-2: an unreadable accounts section offers no leftovers and refuses the clean-up; a live account is never purged', async () => {
+    const t = await panelOwner();
+    await addGoogleApp(t);
+    const id = await addAccount(t);
+    await t.h.state.linkPut(id, 'google', 'me@work.example', LINK_SEALED, GMAIL_SCOPES);
+    // The accounts section becomes unreadable for this version (its view fails closed to no account at all).
+    await rewriteHead(t.h, (doc) => { (doc.sections.accounts as { minReader: number }).minReader = 2; });
+    const html = await ownerHtml(t.b, PAGES.accounts);
+    expect(html).not.toContain(`data-leftover="${id}"`);
+    expect(html).toContain('id="leftovers-unknown"');
+    const r = await t.b.postForm('/owner/account/remove-cleanup', { csrf: csrfFrom(html), at: actionTokenFrom(html), account: id });
+    expect(r.status).toBe(503);
+    expect(await r.text()).toContain(htmlEscape(CLEANUP_SETTINGS_UNREADABLE));
+    expect(t.h.state.callCount('accountPurge')).toBe(0);
+    expect((await t.h.state.linkList()).some((l) => l.account === id)).toBe(true);
+  });
+
+  it('A-2: an account the validator dropped (its app is unknown) is still in the stored document: no leftover, no clean-up', async () => {
+    const t = await panelOwner();
+    await addGoogleApp(t);
+    const id = await addAccount(t);
+    await t.h.state.linkPut(id, 'google', 'me@work.example', LINK_SEALED, GMAIL_SCOPES);
+    await rewriteHead(t.h, (doc) => { ((doc.sections.accounts as { items: { app: string }[] }).items[0]!).app = 'gone-app'; });
+    const html = await ownerHtml(t.b, PAGES.accounts);
+    expect(html).not.toContain(`data-leftover="${id}"`);
+    const r = await t.b.postForm('/owner/account/remove-cleanup', { csrf: csrfFrom(html), at: actionTokenFrom(html), account: id });
+    expect(r.status).toBe(409);
+    expect(await r.text()).toContain('still in the settings');
+    expect(t.h.state.callCount('accountPurge')).toBe(0);
+  });
+
+  it('A-4: a conflict after an existing app’s new secret was stored says the secret is stored, not "nothing saved"', async () => {
+    const t = await panelOwner();
+    await addGoogleApp(t);
+    const NEW_SECRET = 'S3cret-Value-Replaced-2a4b6c8d';
+    const fields = { edit: 'app-put', app: 'google', provider: 'google', label: 'Google', clientId: GOOGLE_CLIENT, secret: NEW_SECRET };
+    const p = await planChange(t.b, PAGES.apps, fields);
+    expect(p.direction).toBe('widen');
+    const realPut = t.h.state.secretPut.bind(t.h.state);
+    const spy = vi.spyOn(t.h.state, 'secretPut').mockImplementation(async (name, sealed) => {
+      const r = await realPut(name, sealed);
+      // Another tab saves first, between the secret write and the compare-and-set.
+      const head = await t.h.state.settingsGet(-1);
+      if ('unchanged' in head) throw new Error('settingsGet(-1) always returns the head');
+      await t.h.state.settingsApply(head.rev, head.doc, 'racing apply', null);
+      return r;
+    });
+    const before = [...t.h.state.sealedSecrets.values()].map((s) => s.sealed);
+    const r = await readPlanPage(await confirmChange(t.b, p, { auth: t.auth, secret: NEW_SECRET }));
+    spy.mockRestore();
+    expect(r.html).toContain(htmlEscape(SECRET_WRITTEN_CONFLICT_MESSAGE));
+    expect(r.html).not.toContain(htmlEscape(CONFLICT_MESSAGE));
+    expect(await headRev(t.h)).toBe(2);   // the racing apply only
+    expect([...t.h.state.sealedSecrets.values()].map((s) => s.sealed)).not.toEqual(before);
+    expect(r.html).not.toContain(NEW_SECRET);
+  });
+
+  it('A-6: a change the readable lines cannot show (an unknown section) is said above the confirm button', async () => {
+    const t = await enrolled();
+    expect((await applyFrom(t, PAGES.policy, capSend('5'))).status).toBe(303);   // rev 1
+    await rewriteHead(t.h, (doc) => { doc.sections.tools = { minReader: 2, items: { future: true } }; });   // rev 2
+    const p = await planChange(t.b, PAGES.changes, { edit: 'undo', rev: '2' });
+    expect(p.res.status).toBe(200);
+    expect(p.html).toMatch(/<p class="warn" id="plan-unlisted" data-unlisted="1">This also changes 1 other setting that is not listed here\./);
+    expect(p.html.indexOf('id="plan-unlisted"')).toBeLessThan(p.html.indexOf('id="confirm-change"'));
+    // An ordinary change lists everything: nothing is said.
+    const plain = await planChange(t.b, PAGES.policy, capSend('4'));
+    expect(plain.html).not.toContain('id="plan-unlisted"');
+  });
+
+  it('A-7: right after a sign-in as another address than the account’s hint, the page says so', async () => {
+    const t = await panelOwner();
+    await addGoogleApp(t);
+    const p = await planChange(t.b, '/owner/account?new=1', { edit: 'account-add', label: 'Work mail', app: 'google', loginHint: 'me@work.example', enabled: '1', read: '1', write: '1', send: '1' });
+    expect(where(await confirmChange(t.b, p, { auth: t.auth }))).toBe('/owner/accounts?notice=settings-applied');
+    const id = p.fields.account ?? '';
+    await t.h.state.linkPut(id, 'google', 'someone@else.example', LINK_SEALED, GMAIL_SCOPES);
+    const html = await ownerHtml(t.b, `/owner/accounts?notice=signed-in&account=${id}&kind=organisation&grant=exact`);
+    expect(html).toContain('id="signed-in-other"');
+    expect(html).toContain('You signed in as someone@else.example, but this account was set up for me@work.example.');
+  });
+
+  it('A-8: the clean-up passes every other Google account with its app, and a shared sign-in is not withdrawn; the purge still runs', async () => {
+    const t = await panelOwner();
+    await addGoogleApp(t);
+    const keep = await addAccount(t, 'Work mail');
+    const gone = await addAccount(t, 'Work mail two');
+    await t.h.state.linkPut(keep, 'google', 'me@work.example', LINK_SEALED, GMAIL_SCOPES);
+    await t.h.state.linkPut(gone, 'google', 'me@work.example', LINK_SEALED, GMAIL_SCOPES);
+    const p = await planChange(t.b, `/owner/account?id=${gone}`, { edit: 'account-remove', account: gone });
+    // A-10: the confirm page says what the clean-up that follows deletes.
+    expect(p.html).toContain('id="plan-removal"');
+    expect(p.html).toContain('withdraws the sign-in at Google');
+    const page = await (await confirmChange(t.b, p)).text();
+    const fields = formFieldsFor(page, '/owner/account/remove-cleanup');
+    const revoke = vi.mocked(revokeStoredLink);
+    revoke.mockClear();
+    revoke.mockResolvedValueOnce('shared');
+    const done = await t.b.postForm('/owner/account/remove-cleanup', fields);
+    expect(done.status).toBe(200);
+    const text = await done.text();
+    expect(text).toContain('id="revoke-shared"');
+    expect(text).not.toContain('id="revoke-failed"');
+    expect(revoke).toHaveBeenCalledTimes(1);
+    const google = { id: 'google', provider: 'google', clientId: GOOGLE_CLIENT, authority: 'google' };
+    expect(revoke.mock.calls[0]!.slice(1)).toEqual([gone, google, [{ account: keep, app: google }]]);
+    expect(t.h.state.calls.filter((c) => c.method === 'accountPurge').map((c) => c.args)).toEqual([[gone]]);
+    expect((await t.h.state.linkList()).map((l) => l.account)).toEqual([keep]);
+  });
+
+  it('A-9: the provider refusing the app’s client id or secret reads as needing attention, pointing to Provider apps', () => {
+    const services = [{ category: 'mail', connector: 'Gmail', ops: ['read'] }] as Parameters<typeof accountStatus>[1];
+    expect(accountStatus(['app_credentials_rejected'], services, null, true)).toEqual({ state: 'attention', reason: APP_CREDENTIALS_REJECTED_REASON });
+    expect(APP_CREDENTIALS_REJECTED_REASON).toContain('Provider apps');
+    const health = { account: 'work', circuit: { open: false, consecutiveFailures: 0, openedAt: null }, lastOkAt: 1, lastErrorCode: 'app_credentials_rejected' as const, lastErrorAt: 2 };
+    expect(accountStatus(['ok'], services, health, true)).toEqual({ state: 'attention', reason: APP_CREDENTIALS_REJECTED_REASON });
+    expect(accountStatus(['ok'], services, null, true)).toEqual({ state: 'ok', reason: 'Working.' });
+  });
+
+  it('A-10: an app labelled with its provider’s name is shown once', async () => {
+    const t = await panelOwner();
+    await addGoogleApp(t);
+    await addAccount(t);
+    const html = await ownerHtml(t.b, PAGES.accounts);
+    expect(html).toContain('Signs in through: Google</p>');
+    expect(html).not.toContain('Google · Google');
   });
 });

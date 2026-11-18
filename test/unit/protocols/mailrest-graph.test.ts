@@ -1,24 +1,23 @@
-// The connector-safe Graph helpers (src/protocols/mailrest/graph.ts) against today's code (D4c-mail-3, GATEWAY-CONTRACTS C§21.1).
-// Oracles, in order of strength:
-//  - today's EXPORTED values: GRAPH_ROLE_FOLDERS and GRAPH_FOLDERS_MAX of the frozen copy test/oracle/linked-graph-head.ts
-//    (src/linked/graph.ts now re-exports the helper module's own), and the vault's parseJsonObject (src/gateway/oauth/access.ts);
-//  - today's SERVICE (the frozen copy) driven over FakeLinked with the real egress: the request paths it sends for searches,
-//    listings and reads must equal the paths the helpers build;
-//  - test-local copies of today's PRIVATE helpers (folderOf, nextPath, pageTokenOf, sizeOf, flagsOf, isoOrNull, kqlWords,
-//    searchPath), each tied to the oracle's source text by its distinctive lines, compared over seeded random inputs.
-import { beforeEach, describe, expect, it } from 'vitest';
+// The connector-safe Graph helpers (src/protocols/mailrest/graph.ts) against the replaced code (D4c-mail-3, GATEWAY-CONTRACTS
+// C§21.1). S2 retired the frozen copy of the old Graph service these were first compared with; what stays:
+//  - the old code's EXPORTED values as literals (GRAPH_ROLE_FOLDERS, GRAPH_FOLDERS_MAX), and the vault's parseJsonObject
+//    (src/gateway/oauth/access.ts);
+//  - test-local copies of the old code's PRIVATE helpers (folderOf, nextPath, pageTokenOf, sizeOf, flagsOf, isoOrNull,
+//    kqlWords, searchPath), now pinned literals (they were tied to the frozen copy's text until S2), compared over seeded
+//    random inputs. The request paths the connector sends are pinned in test/unit/connectors/graph-mail-unit.test.ts and
+//    by the seven linked recordings;
+//  - S2: the write builders (paths, canonical bodies, destinations, role of a well-known folder).
+import { describe, expect, it } from 'vitest';
 import { b64urlDecode } from '../../../src/core/crypto';
 import { parseJsonObject as vaultParseJsonObject } from '../../../src/gateway/oauth/access';
-import { forgetLinkedAccessTokens } from '../../../src/linked/access';
 import { GRAPH_FOLDERS_MAX as LIVE_FOLDERS_MAX, GRAPH_ROLE_FOLDERS as LIVE_ROLE_FOLDERS } from '../../../src/categories/mail/entry';
 import { synthesizeAndParse, type SearchArgs } from '../../../src/protocols/mailrest/common';
 import * as G from '../../../src/protocols/mailrest/graph';
-import { createGraphMailService, GRAPH_FOLDERS_MAX as HEAD_FOLDERS_MAX, GRAPH_ROLE_FOLDERS as HEAD_ROLE_FOLDERS } from '../../oracle/linked-graph-head';
-import { FakeLinked, json, LINKED_ENV, linkDirect } from '../../fakes/fake-linked';
-import { createTestDeps } from '../../fakes/test-deps';
-
-/** The frozen oracle's source text (its body is src/linked/graph.ts at 20dd784, pinned by test/unit/oracle/linked-heads.test.ts). */
-const ORACLE_SRC: string = (import.meta.glob('/test/oracle/linked-graph-head.ts', { query: '?raw', import: 'default', eager: true }) as Record<string, string>)['/test/oracle/linked-graph-head.ts'] ?? '';
+/** The replaced code's exported values (src/linked/graph.ts at 20dd784), as literals since S2 retired its frozen copy. */
+const HEAD_ROLE_FOLDERS = Object.freeze({
+  inbox: 'inbox', sent: 'sentitems', drafts: 'drafts', trash: 'deleteditems', junk: 'junkemail', archive: 'archive',
+} as const);
+const HEAD_FOLDERS_MAX = 1_000;
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Seeded randomness and hostile inputs
@@ -145,55 +144,10 @@ function tSearchPath(urlPart: string, a: SearchArgs, pageToken: string | null): 
   return { path: `${base}&$filter=${enc(f.join(' and '))}&$orderby=${enc('receivedDateTime desc')}${page}`, clientFilter: false };
 }
 
-describe('the test-local copies are today\'s code (tied to the frozen oracle\'s text)', () => {
-  it('every distinctive line of the copied helpers appears verbatim in test/oracle/linked-graph-head.ts', () => {
-    for (const line of [
-      "const SKIPTOKEN_RE = /^st:[A-Za-z0-9._~%+/=!*'(),-]{1,4000}$/;",
-      'const SKIP_RE = /^sk:[1-9]\\d{0,5}$/;',
-      'const FOLDER_REF_RE = /^(?:wk:[a-z]{4,12}|id:[!-~]{1,512})$/;',
-      'const SIZE_PROP = "Integer 0x0E08";',
-      "const SIZE_EXPAND = `$expand=singleValueExtendedProperties(${encodeURIComponent(`$filter=id eq '${SIZE_PROP}'`)})`;",
-      `const LIST_SELECT = '${T_LIST_SELECT}';`,
-      `const FOLDER_SELECT = '${T_FOLDER_SELECT}';`,
-      "  if (!isObj(v) || typeof v.id !== 'string' || typeof v.displayName !== 'string') return null;",
-      "  const n = (x: unknown): number | null => (typeof x === 'number' && Number.isInteger(x) && x >= 0 ? x : null);",
-      '  return { id: v.id, displayName: v.displayName, total: n(v.totalItemCount), unread: n(v.unreadItemCount), children: n(v.childFolderCount) ?? 0 };',
-      "    return u.protocol === 'https:' && u.hostname === 'graph.microsoft.com' ? u.pathname + u.search : null;",
-      '  const q = new URL(`https://x${p}`).searchParams;',
-      '    const t = `st:${enc(st)}`;',
-      '  return sk !== null && SKIP_RE.test(`sk:${sk}`) ? `sk:${sk}` : null;',
-      "    if (isObj(p) && typeof p.id === 'string' && /^integer\\s+0x0*e08$/i.test(p.id.trim())) {",
-      '      return Number.isSafeInteger(n) && n >= 0 ? n : null;',
-      "  return { seen: m.isRead === true, flagged: flag === 'flagged', answered: false, draft: m.isDraft === true };",
-      '  return Number.isFinite(t) ? new Date(t).toISOString() : null;',
-      "  return v.replace(/[^\\p{L}\\p{N}@._+-]+/gu, ' ').trim().split(' ').filter((w) => w.length > 0).slice(0, 20).map((w) => `${prefix}${w}`);",
-      '    const base = `/v1.0/me/mailFolders/${urlPart}/messages?${LIST_SELECT}&${SIZE_EXPAND}&$top=${a.limit}`;',
-      "    const page = pageToken === null ? '' : pageToken.startsWith('st:') ? `&$skiptoken=${pageToken.slice(3)}` : `&$skip=${pageToken.slice(3)}`;",
-      "      if (a.since !== undefined) words.push(`received>=${a.since}`);",
-      "      if (a.before !== undefined) words.push(`received<${a.before}`);",
-      "      return { path: `${base}&$search=${enc(`\"${words.join(' ')}\"`)}${page}`, clientFilter: a.unreadOnly || a.flaggedOnly };",
-      "    const f = [`receivedDateTime ge ${a.since !== undefined ? `${a.since}T00:00:00Z` : '1900-01-01T00:00:00Z'}`];",
-      "    return { path: `${base}&$filter=${enc(f.join(' and '))}&$orderby=${enc('receivedDateTime desc')}${page}`, clientFilter: false };",
-      // today's request templates (the path builders)
-      "    const res = await api.get(`/v1.0/me/mailFolders/${GRAPH_ROLE_FOLDERS[role]}?$select=id,displayName`, { notFound: 'null' });",
-      '    const m = await api.getJson(`/v1.0/me/messages/${enc(gid)}?$select=id,parentFolderId,receivedDateTime,isRead,isDraft,flag&${SIZE_EXPAND}`);',
-      '        const f = await api.getJson(`/v1.0/me/mailFolders/${enc(parent)}?$select=displayName`);',
-      "      const res = await api.get(`/v1.0/me/messages/${enc(gid)}/$value`, { maxBytes: LIMITS.fullParseMaxBytes });",
-      '      const full = await api.getJson(`/v1.0/me/messages/${enc(gid)}?$select=internetMessageHeaders,subject,from,toRecipients,ccRecipients,bccRecipients,replyTo,internetMessageId,receivedDateTime,body`);',
-      '      const atts = await api.getJson(`/v1.0/me/messages/${enc(gid)}/attachments?$select=name,contentType,size,isInline&$top=100`);',
-      '      let path: string | null = `${base}?${FOLDER_SELECT}&$top=100`;',
-      "        if (f.folder.children > 0) next.push(...await listLevel(`/v1.0/me/mailFolders/${enc(f.folder.id)}/childFolders`, f.path));",
-      "    let frontier = await listLevel('/v1.0/me/mailFolders', '');",
-      'const GRAPH_FOLDER_REQUESTS_MAX = 60;',
-      'const FOLDER_DEPTH_MAX = 6;',
-    ]) expect(ORACLE_SRC, line).toContain(line);
-  });
-});
-
 // ---------------------------------------------------------------------------------------------------------------------
 
 describe('constants equal today\'s', () => {
-  it('the role table and the limits deep-equal the frozen oracle\'s exports; the facade re-exports the very same table', () => {
+  it('the role table and the limits deep-equal the replaced code\'s exports (literals); the facade re-exports the very same table', () => {
     expect(G.GRAPH_ROLE_FOLDERS).toEqual(HEAD_ROLE_FOLDERS);
     // src/linked/graph.ts re-exports this module's constants: the facade's exports are the old code's values, and the
     // same object, not a copy.
@@ -494,64 +448,70 @@ describe('container locals (GATEWAY-CONTRACTS C§21.3, A-M12)', () => {
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Today's service (the frozen oracle) sends exactly the paths the helpers build
+// S2 writes: the paths and canonical bodies of the move, flags and draft routes, the well-known destinations, the role of
+// each well-known folder
 
-describe('the frozen oracle service sends the paths the helpers build', () => {
-  beforeEach(() => forgetLinkedAccessTokens());
+describe('S2 write builders', () => {
+  it('paths: the move and flags paths encode the id as the read paths do; the draft path is the collection', () => {
+    for (const id of ['AAMkAGI2THVSAAA=', 'AAMk/Odd+Id=', '.AAMkDotted', "a!*'()b"]) {
+      expect(G.messageMovePath(id)).toBe(`/v1.0/me/messages/${encodeURIComponent(id)}/move`);
+      expect(G.messageFlagsPath(id)).toBe(`/v1.0/me/messages/${encodeURIComponent(id)}`);
+      expect(G.messageFlagsPath(id)).toBe(G.messageMetaPath(id).split('?')[0]);
+    }
+    expect(G.GRAPH_DRAFT_CREATE_PATH).toBe('/v1.0/me/messages');
+  });
 
-  async function oracleWorld(answer: (pathname: string, search: string) => Response) {
-    const fake = new FakeLinked();
-    const t = createTestDeps({ env: { ...LINKED_ENV }, fetch: fake.fetch });
-    await linkDirect(t.env, t.state, fake, 'm365');
-    fake.route('graph.microsoft.com', /^\/v1\.0\/me\/.+/, (r) => answer(r.url.pathname, r.url.search));
-    const svc = createGraphMailService(t.deps, t.sctx);
-    const graphPaths = (): string[] => t.egressCalls.filter((c) => c.kind === 'linked' && c.detail.startsWith('graph ')).map((c) => c.detail.slice(6));
-    return { svc, graphPaths };
-  }
-
-  it('searches: the messages-list path equals searchPath for seeded random searches (role folder and path folder)', async () => {
-    const r = rng(107);
-    for (let i = 0; i < 12; i++) {
-      const folderId = i % 2 === 0 ? null : `AQMk${printableId(r, 2, 10).replace(/[/?#%\\]/g, 'x')}`;
-      const { svc, graphPaths } = await oracleWorld((pathname) => {
-        if (pathname === '/v1.0/me/mailFolders/inbox') return json(200, { id: 'AQMkInbox', displayName: 'Inbox' });
-        if (pathname === '/v1.0/me/mailFolders') return json(200, { value: [{ id: folderId ?? 'AQMkOther', displayName: 'Projects', childFolderCount: 0 }] });
-        return json(200, { value: [] });
-      });
-      const q: Record<string, unknown> = { folder: folderId === null ? 'inbox' : 'projects', limit: 1 + Math.floor(r() * 50), includeSnippets: r() < 0.5 };
-      if (r() < 0.5) q.unreadOnly = true;
-      if (r() < 0.5) q.flaggedOnly = true;
-      for (const k of ['from', 'to', 'subject', 'text']) if (r() < 0.4) q[k] = hostileString(r, 40).replace(/[\u0000-\u001f\u007f-\u009f\uD800-\uDFFF]/g, '').slice(0, 200);
-      if (r() < 0.4) q.since = '2026-11-01';
-      if (r() < 0.4) q.before = '2026-12-01';
-      await svc.search(q as never);
-      const sent = graphPaths();
-      const a: SearchArgs = { folder: String(q.folder), unreadOnly: q.unreadOnly === true, flaggedOnly: q.flaggedOnly === true, limit: q.limit as number, includeSnippets: q.includeSnippets as boolean };
-      for (const k of ['from', 'to', 'subject', 'text'] as const) { const v = (q[k] as string | undefined)?.trim(); if (v !== undefined && v.length > 0) a[k] = v; }
-      if (q.since !== undefined) a.since = q.since as string;
-      if (q.before !== undefined) a.before = q.before as string;
-      const urlPart = folderId === null ? 'inbox' : G.folderUrlPart(folderId);
-      expect(sent.at(-1)).toBe(G.searchPath(urlPart, a, null).path);
-      expect(sent.at(0)).toBe(folderId === null ? G.wellKnownPath('inbox') : G.folderPagePath(G.FOLDERS_BASE));
+  it('flagsBody: isRead and the NESTED flag, only the keys given, canonical JSON; nothing given → null', () => {
+    expect(G.flagsBody({ markRead: true })).toBe('{"isRead":true}');
+    expect(G.flagsBody({ markRead: false })).toBe('{"isRead":false}');
+    expect(G.flagsBody({ flagged: true })).toBe('{"flag":{"flagStatus":"flagged"}}');
+    expect(G.flagsBody({ flagged: false })).toBe('{"flag":{"flagStatus":"notFlagged"}}');
+    expect(G.flagsBody({ markRead: true, flagged: false })).toBe('{"isRead":true,"flag":{"flagStatus":"notFlagged"}}');
+    expect(G.flagsBody({})).toBeNull();
+    for (const c of [{ markRead: true }, { flagged: true }, { markRead: false, flagged: true }]) {
+      const b = G.flagsBody(c)!;
+      expect(JSON.stringify(JSON.parse(b))).toBe(b);
     }
   });
 
-  it('a listing and a read: the oracle\'s paths equal the builders\' (root, six well-knowns, children; meta, folder, $value)', async () => {
-    const { svc, graphPaths } = await oracleWorld((pathname) => {
-      if (pathname === '/v1.0/me/mailFolders') return json(200, { value: [{ id: 'A/B+C', displayName: 'Inbox', childFolderCount: 1 }] });
-      if (pathname.endsWith('/childFolders')) return json(200, { value: [] });
-      if (pathname.endsWith('/$value')) return new Response('Subject: x\r\n\r\nbody');
-      if (pathname.startsWith('/v1.0/me/messages/')) return json(200, { id: 'm', parentFolderId: 'P=1' });
-      if (/^\/v1\.0\/me\/mailFolders\/[a-z]+$/.test(pathname)) return json(404, {});
-      return json(200, { displayName: 'Inbox' });
-    });
-    await svc.listFolders();
-    expect(graphPaths()).toEqual([
-      G.folderPagePath(G.FOLDERS_BASE), ...G.GRAPH_ROLES.map((r) => G.wellKnownPath(G.wellKnownName(r)!)), G.folderPagePath(G.childFoldersBase('A/B+C')),
-    ]);
-    const before = graphPaths().length;
-    const { encodeM365MessageId } = await import('../../../src/core/ids');
-    await svc.get(encodeM365MessageId('AAMk/q=='), { maxChars: 5000 });
-    expect(graphPaths().slice(before)).toEqual([G.messageMetaPath('AAMk/q=='), G.folderGetPath('P=1'), G.messageRawPath('AAMk/q==')]);
+  it('moveBody and moveDestinationOf: the four well-known destinations and opaque ids only', () => {
+    expect([...G.GRAPH_MOVE_WELL_KNOWN]).toEqual(['inbox', 'archive', 'deleteditems', 'junkemail']);
+    expect([...G.GRAPH_PROTECTED_WELL_KNOWN]).toEqual(['drafts', 'sentitems', 'outbox']);
+    expect(Object.isFrozen(G.GRAPH_MOVE_WELL_KNOWN) && Object.isFrozen(G.GRAPH_PROTECTED_WELL_KNOWN)).toBe(true);
+    expect(G.moveBody('deleteditems')).toBe('{"destinationId":"deleteditems"}');
+    expect(G.moveBody('AQMk/Odd+Id==')).toBe('{"destinationId":"AQMk/Odd+Id=="}');
+    for (const w of G.GRAPH_MOVE_WELL_KNOWN) expect(G.moveDestinationOf(`wk:${w}`)).toBe(w);
+    for (const w of [...G.GRAPH_PROTECTED_WELL_KNOWN, 'msgfolderroot', 'Inbox', 'recoverableitemsdeletions']) expect(G.moveDestinationOf(`wk:${w}`), w).toBeNull();
+    expect(G.moveDestinationOf('id:AAMkAGI2')).toBe('AAMkAGI2');
+    for (const l of ['id:sentitems', 'id:Drafts', 'id:', 'id:a b', 'ix:abc', 'inbox', '', 'wk:']) expect(G.moveDestinationOf(l), l).toBeNull();
+  });
+
+  it('roleOfWellKnown inverts the role table', () => {
+    for (const r of G.GRAPH_ROLES) expect(G.roleOfWellKnown(G.GRAPH_ROLE_FOLDERS[r])).toBe(r);
+    for (const n of ['outbox', 'Inbox', '', 'constructor']) expect(G.roleOfWellKnown(n)).toBeNull();
+  });
+
+  it('draftMimeBody is standard base64 with padding, no line breaks, over every length remainder', () => {
+    const r = rng(0x5eed_00d2);
+    for (let n = 0; n < 200; n++) {
+      const bytes = new Uint8Array(n).map(() => Math.floor(r() * 256));
+      let bin = '';
+      for (const b of bytes) bin += String.fromCharCode(b);
+      expect(G.draftMimeBody(bytes), String(n)).toBe(btoa(bin));
+    }
+  });
+
+  it('createdIdOf: the 201 answer\'s id when it is a Graph id, else null', () => {
+    expect(G.createdIdOf({ id: 'AAMkX=' })).toBe('AAMkX=');
+    for (const b of [null, {}, { id: 1 }, { id: 'a b' }, { id: '' }, { id: 'x'.repeat(513) }]) expect(G.createdIdOf(b as never)).toBeNull();
+  });
+});
+
+describe('S2 review finding C-3: the Outbox well-known name', () => {
+  it('is `outbox`, one of the protected destinations, never a move destination, and its read path is the well-known route\'s', () => {
+    expect(G.GRAPH_OUTBOX_WELL_KNOWN).toBe('outbox');
+    expect(G.GRAPH_PROTECTED_WELL_KNOWN).toContain(G.GRAPH_OUTBOX_WELL_KNOWN);
+    expect(G.moveDestinationOf(`wk:${G.GRAPH_OUTBOX_WELL_KNOWN}`)).toBeNull();
+    expect(G.wellKnownPath(G.GRAPH_OUTBOX_WELL_KNOWN)).toBe('/v1.0/me/mailFolders/outbox?$select=id,displayName');
   });
 });

@@ -4,12 +4,18 @@
 // Order: Host/Origin re-check → auth props/scope/client pin (401 invalid_token) → POST only (405) → drop
 // Mcp-Session-Id (SEC-41: no session state) → normalizeMcpRequest (1 MiB cap, header repair) → a fresh SDK handler
 // whose factory builds a fresh McpServer with only the effective families' tools.
+//
+// Run 2 (S2): after auth and the method check, the stored panel settings are read ONCE per request (loadSettings: one
+// settingsGet, reused by revision) and the request's deps get `cfg = withSettings(cfg, snap)`. With an empty document
+// (or PANEL_SETTINGS=off) that is the very same Config object, so nothing a client sees changes.
 import { createMcpHandler, type AuthInfo } from '@modelcontextprotocol/server';
+import { withSettings } from '../core/config';
 import type { AppDeps, RequestScope } from '../core/context';
 import { randomToken } from '../core/crypto';
 import type { Env, ExportedHandlerWithFetch } from '../core/env';
 import { jsonResponse } from '../core/http';
 import type { ControlState } from '../core/state';
+import { loadSettings } from '../settings/store';
 import { checkHostAndOrigin, MCP_MAX_BODY_BYTES, normalizeMcpRequest } from './compat';
 import { buildServer, type ToolDeps } from './server';
 
@@ -95,10 +101,15 @@ export function createMcpApiHandler(deps: AppDeps, scope: RequestScope): Exporte
     }
     for (const adjust of normalized.adjustments) log.info('compat', { cid, adjust });
 
+    // The stored panel settings, once per request (never throws: an unavailable store fails closed per section).
+    const settings = await loadSettings(deps, cid);
+    const cfg = withSettings(deps.cfg, settings);
+    const requestDeps: AppDeps = cfg === deps.cfg ? deps : { ...deps, cfg };
+
     // One ToolDeps per request: the tool layer (src/gateway/tools.ts) keys the request's call state on it (its service
     // context and per-call deps view, built once at the first effective tool family, as the services memo was).
     const toolDeps: ToolDeps = {
-      deps,
+      deps: requestDeps,
       scope,
       nonce: randomToken(6),
     };

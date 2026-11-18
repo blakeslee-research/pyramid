@@ -317,7 +317,19 @@ export function fakeGraphConnector(world: World): FakeLinkedConnector {
           if (f !== null) level.push({ folder: f, path: [...prefix, f.displayName] });
         }
         if (out.length + level.length > 1000) throw new BridgeError('too_large', { reason: 'too_many_folders', limit: 1000 });
-        path = nextPath(body['@odata.nextLink']);
+        // R3 (as the real connector, D4c-mail-3): the next page is rebuilt on our base from the link's $skiptoken or $skip,
+        // never sent as the server spelled it. S2 made the real entry this file's reference side (the frozen copies, which
+        // sent the link verbatim, are retired), so the fake follows the real request shape.
+        const link = nextPath(body['@odata.nextLink']);
+        if (link === null) {
+          path = null;
+        } else {
+          const q = new URL(`https://x${link}`).searchParams;
+          const st = q.get('$skiptoken');
+          const sk = q.get('$skip');
+          path = st !== null ? `${base}?${FOLDER_SELECT}&$top=100&$skiptoken=${enc(st)}`
+            : sk !== null && /^[1-9]\d{0,5}$/.test(sk) ? `${base}?${FOLDER_SELECT}&$top=100&$skip=${sk}` : null;
+        }
       }
       return level;
     };
@@ -686,4 +698,107 @@ export function fakeGmailConnector(world: World): FakeLinkedConnector {
     },
   };
   return { conn: checkedOf(impl, calls), calls, requests };
+}
+
+// =====================================================================================================================
+// Run 2 S2: Google and Microsoft accounts declared through STORED SETTINGS (the M365_* / GMAIL_* variables configure
+// nothing), for the tests of the REST mail entry (test/unit/linked/*.test.ts, linked-ops, linked-entitlement):
+//  - restDeps: createTestDeps with a strong LINKED_TOKEN_KEY, env.STATE reaching the FakeState (the secrets broker), the
+//    apps `ms` (the fake's Microsoft client, authority = the fake's tenant, so the token URL is the one FakeLinked answers)
+//    and `google`, their client secrets sealed under their refs, the accounts stored as a settings document AND the
+//    request Config overlaid with it (what src/mcp/handler.ts does per request);
+//  - linkRest: a link3 sign-in of an account with the fake's current refresh token, its granted scopes and the address;
+//  - restEntry: the entry of an account (createRestMailEntry over its visible binding).
+// Default accounts: `m365` (app `ms`) and `gmail` (app `google`), read-only switches, as the pre-S2 linked accounts were.
+
+import type { MailService } from '../../../../src/core/services';
+import { withSettings } from '../../../../src/core/config';
+import type { Env } from '../../../../src/core/env';
+import { createRestMailEntry } from '../../../../src/categories/mail/entry';
+import { visibleBindings } from '../../../../src/gateway/accounts';
+import type { OAuthApp } from '../../../../src/gateway/oauth/providers';
+import { secretRefOf, type PanelAccount } from '../../../../src/settings/doc';
+import { resetSettingsCache } from '../../../../src/settings/store';
+import {
+  GMAIL_ADDRESS, GMAIL_CLIENT, GMAIL_SECRET, LINK_KEY, M365_ADDRESS, M365_CLIENT, M365_SECRET, M365_TENANT,
+} from '../../../fakes/fake-linked';
+import { FakeState } from '../../../fakes/fake-state';
+import { createTestDeps, type TestDeps } from '../../../fakes/test-deps';
+import { panelDoc, panelSnapshot } from '../../config/helpers';
+import { seedAppSecret, seedLink, stateNamespace } from '../../gateway/oauth/helpers';
+
+/** The two panel apps of the REST tests (the fake providers' clients). */
+export const REST_APPS: { readonly ms: OAuthApp; readonly google: OAuthApp } = Object.freeze({
+  ms: Object.freeze({ id: 'ms', provider: 'microsoft', clientId: M365_CLIENT, authority: M365_TENANT }),
+  google: Object.freeze({ id: 'google', provider: 'google', clientId: GMAIL_CLIENT, authority: 'google' }),
+});
+
+/** Read-only switches (the pre-S2 linked accounts were read-only). */
+export const READ_ONLY_SWITCHES = Object.freeze({ ops: Object.freeze({ read: true, write: false, send: false }) });
+
+/** A panel account of the REST tests (label = id; switches on unless `over` says otherwise). */
+export function restAccount(id: string, app: 'ms' | 'google', over: Partial<PanelAccount> = {}): PanelAccount {
+  return { id, label: id, app, enabled: true, ops: { read: true, write: true, send: true }, readOnly: false, draftOnly: false, ...over };
+}
+
+/** The default accounts: `m365` on `ms` and `gmail` on `google`, read-only switches. */
+export function defaultRestAccounts(): PanelAccount[] {
+  return [
+    restAccount('m365', 'ms', { ops: { ...READ_ONLY_SWITCHES.ops } }),
+    restAccount('gmail', 'google', { ops: { ...READ_ONLY_SWITCHES.ops } }),
+  ];
+}
+
+export interface RestDepsOptions {
+  readonly fetch?: typeof fetch;
+  readonly env?: Partial<Env>;
+  readonly accounts?: readonly PanelAccount[];
+  readonly budgetMs?: number;
+  readonly now?: () => number;
+}
+
+/** createTestDeps with the panel accounts declared through stored settings (see the section header). */
+export async function restDeps(o: RestDepsOptions = {}): Promise<TestDeps> {
+  const now = o.now ?? (() => Date.now());
+  const state = new FakeState({ now });
+  const t = createTestDeps({
+    env: { LINKED_TOKEN_KEY: LINK_KEY, STATE: stateNamespace(state), ...o.env } as Partial<Env>,
+    state, now, ...(o.fetch !== undefined ? { fetch: o.fetch } : {}), ...(o.budgetMs !== undefined ? { budgetMs: o.budgetMs } : {}),
+  });
+  const apps = {
+    ms: { provider: 'microsoft' as const, label: 'Microsoft', clientId: M365_CLIENT, authority: M365_TENANT, secretRef: await secretRefOf(REST_APPS.ms) },
+    google: { provider: 'google' as const, label: 'Google', clientId: GMAIL_CLIENT, authority: 'google', secretRef: await secretRefOf(REST_APPS.google) },
+  };
+  const doc = panelDoc({ apps, accounts: [...(o.accounts ?? defaultRestAccounts())] });
+  const head = await state.settingsGet(-1);
+  await state.settingsApply(head.rev, JSON.stringify(doc), 'seed', null);
+  // The store's per-isolate head cache is keyed by revision only (a fresh FakeState starts at revision 1 again).
+  resetSettingsCache();
+  if (t.env.LINKED_TOKEN_KEY !== undefined) {
+    await seedAppSecret(t.env, state, REST_APPS.ms, M365_SECRET);
+    await seedAppSecret(t.env, state, REST_APPS.google, GMAIL_SECRET);
+  }
+  const cfg = withSettings(t.cfg, panelSnapshot(doc));
+  t.deps.cfg = cfg;
+  return { ...t, cfg };
+}
+
+/**
+ * Signs `account` in (default: the account named after `p`) with the fake's current refresh token of `p`, its scopes and
+ * the fake identity's address, sealed in the link3 form for the account's app. `env` seals it (another key: a link the
+ * deployment cannot open); `app` the app it is sealed for (another client id: a link that no longer opens).
+ */
+export async function linkRest(t: TestDeps, fake: FakeLinked, p: 'm365' | 'gmail', o: { account?: string; env?: Env; app?: OAuthApp } = {}): Promise<void> {
+  const tok = fake.tokens[p];
+  const app = o.app ?? (p === 'm365' ? REST_APPS.ms : REST_APPS.google);
+  await seedLink(o.env ?? t.env, t.state, o.account ?? p, app, {
+    refreshToken: tok.refresh, scopes: tok.scope.trim().split(/\s+/), address: p === 'm365' ? M365_ADDRESS : GMAIL_ADDRESS,
+  });
+}
+
+/** The REST mail entry of `account` (its visible mail binding in `t.deps`); throws when the account has no binding. */
+export function restEntry(t: TestDeps, account: string): MailService {
+  const vb = visibleBindings(t.deps, { tags: '*' }, 'mail').find((b) => b.account === account);
+  if (vb === undefined) throw new Error(`linked-fakes: no visible mail binding for ${account}`);
+  return createRestMailEntry(t.deps, t.sctx, vb);
 }

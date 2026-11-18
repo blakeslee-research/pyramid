@@ -1,7 +1,10 @@
 // Message composition (DESIGN s.9.3, SEC-19, SEC-44). Pure: no I/O.
 // The header set and order are fixed; From is fixed (the caller passes cfg.mail.address); every header value is
 // sanitized whatever its source; every address is bare; Message-IDs from an original are syntax-checked; Bcc is
-// written only for drafts, never for a message that is submitted over SMTP.
+// written for drafts, never for a message that is submitted over SMTP (the envelope carries Bcc there). S2: a send-mode
+// message submitted through a REST recipe (graph-sendmail, gmail-send) keeps its Bcc header (`sendBccHeader`): those
+// providers take every recipient from the To, Cc and Bcc HEADERS and remove Bcc before delivery. Without the option the
+// output is byte for byte what it always was.
 import { normalizeAddress } from '../../core/address';
 import { sanitizeText, truncateChars } from '../../core/content';
 import { BridgeError } from '../../core/errors';
@@ -25,7 +28,7 @@ export interface OriginalMessage {
 }
 
 export interface ComposeInput {
-  /** 'send' -> no Bcc header (Bcc recipients are envelope-only); 'draft' -> Bcc header and X-Generated-By. */
+  /** 'send' -> no Bcc header (Bcc recipients are envelope-only) unless `sendBccHeader`; 'draft' -> Bcc header and X-Generated-By. */
   mode: 'send' | 'draft';
   /** The fixed sender: cfg.mail.address. */
   from: string;
@@ -44,6 +47,14 @@ export interface ComposeInput {
   now: number;
   /** Test seam for the Message-ID local part (default crypto.randomUUID()). */
   uuid?: () => string;
+  /**
+   * S2, send mode only: true writes the Bcc header in the SEND form too, for a message submitted through a REST recipe
+   * (graph-sendmail, gmail-send), whose provider takes the recipients from the To, Cc and Bcc headers and removes Bcc
+   * before delivery. The core sets it from the binding's send recipe (src/gateway/call-context.ts); absent or anything
+   * but `true` (iCloud: SMTP, the envelope carries Bcc): no Bcc header in send mode, the output unchanged. Ignored in
+   * draft mode (a draft always carries its Bcc header).
+   */
+  sendBccHeader?: boolean;
 }
 
 export interface ComposeResult {
@@ -209,7 +220,7 @@ export function composeMessage(i: ComposeInput): ComposeResult {
   h.push(formatAddressHeader('From', [from]));
   if (to.length > 0) h.push(formatAddressHeader('To', to));
   if (cc.length > 0) h.push(formatAddressHeader('Cc', cc));
-  if (i.mode === 'draft' && bcc.length > 0) h.push(formatAddressHeader('Bcc', bcc));
+  if ((i.mode === 'draft' || i.sendBccHeader === true) && bcc.length > 0) h.push(formatAddressHeader('Bcc', bcc));
   h.push(formatHeader('Subject', subject, 'text'));
   h.push(formatHeader('Date', formatDate(i.now), 'structured'));
   h.push(formatHeader('Message-ID', messageIdHeader, 'structured'));

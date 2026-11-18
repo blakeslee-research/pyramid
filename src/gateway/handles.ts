@@ -16,6 +16,9 @@
 //     internal{route_refused | host_refused | gate_missing};
 //  2. a header the endpoint declares as a secret header → internal{route_refused} (the core alone may set it);
 //  3. a write route: the binding not writable → disabled{read_only}; writable but a read call → internal{route_refused};
+//     S2, when the core supplies them (a REST write call): a write route outside the tool's write-route set
+//     (writeRoutes) → internal{route_refused} (write_route_not_allowed), and one while the checked connector's write gate
+//     is closed (writeGate: outside update and saveDraft) → internal{route_refused} (write_gate_closed);
 //  4. the snapshot binding (requiresSnapshot / overwrites) is computed against the call state (C§3, SEC-108): the
 //     recorded snapshot's decoded item and owner, its host (the request's own, never compared on a redirect hop) and its
 //     collection (the raw pathname up to the end of the owner capture) must all equal the request's, and on an
@@ -27,9 +30,12 @@
 //     C§23.5): a trimmed `*` → internal{route_refused} (if_match_wildcard), a value that does not name the snapshot's
 //     entity-tag version (sameEtagVersion), or a snapshot recorded without a tag → internal{snapshot_missing}
 //     (snapshot_etag); then an overwrite without the backed-up mark → internal{backup_missing};
-//  7. the transport for the endpoint's auth: basic → the DAV egress function; bearer → the vault's raw request; any
-//     other auth ('none', 'custom') has NO transport in this deploy → internal{route_refused}; a request the transport
-//     cannot carry exactly as checked (method, header, body, host) → internal{route_refused};
+//  7. the transport for the endpoint's auth: basic → the DAV egress function; bearer → the vault's raw request (a GET
+//     exactly as before S2; from S2 also a POST or PATCH of a write route, which by step 3 exists only in a write call of
+//     a writable binding, carrying the method, the checked body and the route's body kind, which alone fixes the content
+//     type: BearerRequestOptions); any other auth ('none', 'custom') has NO transport in this deploy →
+//     internal{route_refused}; a request the transport cannot carry exactly as checked (method, header, body, host) →
+//     internal{route_refused};
 //  7b. when the declaration sets limits.requestsPerCall: the request is counted (it passed every check above), and one
 //     past the ceiling is refused → internal{route_refused}, rule requests_capped; a refused request is never counted;
 //  8. a concurrency slot (limits.concurrency per instance), then the deadline (upstream_unavailable{deadline}); on a
@@ -76,7 +82,7 @@
 import type {
   AccountDescriptor, AccountId, CacheHandle, ConnectorHandles, ConnectorLog, ConnectorLogCode, ConnectorManifestDecl,
   Counter, EndpointAuth, HttpMethod, HttpRequest, HttpResponse, ImapAppendFlag, ImapFolderRole, ImapHandle, ImapReadSession,
-  ImapSearchCriteria, ImapSessionKind, ImapStoreFlag, ImapWriteSession, InternalReason, Json, RecordedSnapshot,
+  ImapSearchCriteria, ImapSessionKind, ImapStoreFlag, ImapWriteSession, InternalReason, Json, RecordedSnapshot, RouteBodyType,
 } from './contract';
 import type { DavHttpRequest, DavHttpResponse, DavService, LinkedHttpResponse } from '../core/egress';
 import type { Logger } from '../core/log';
@@ -159,6 +165,9 @@ export const HANDLE_RULES = [
   'snapshot_owner', 'snapshot_host', 'snapshot_collection', 'snapshot_etag', 'if_match_wildcard', 'backup_missing',
   'transport_unavailable', 'transport_method', 'transport_header', 'transport_body', 'transport_host', 'deadline', 'final_url',
   'redirect_refused', 'response_too_large', 'ended', 'refusals_capped', 'requests_capped', 'snapshot_path',
+  // S2 (REST writes): a write route outside the call's write-route set; a write route while the checked connector's write
+  // gate is closed (outside a write-declared method).
+  'write_route_not_allowed', 'write_gate_closed',
 ] as const;
 export type HandleRule = (typeof HANDLE_RULES)[number];
 
@@ -172,10 +181,24 @@ export interface BasicTransport {
   readonly service: DavService;
   readonly davFetch: (req: DavHttpRequest) => Promise<DavHttpResponse>;
 }
+/**
+ * What the handle passes the vault's raw request. A GET (every read route) passes exactly `{maxBytes, timeoutMs}`, as
+ * before S2. A POST or PATCH (a bearer write route, S2) adds the method, the checked body (the route match's private
+ * copy; a zero-length Uint8Array for an 'empty' route) and the route's body kind, from which the vault and its egress
+ * set the one content type (json → application/json, mime-base64 → text/plain, empty → none). The handle never passes
+ * abilities: the vault opened for the call carries the call's own (the egress's outer pin).
+ */
+export interface BearerRequestOptions {
+  readonly maxBytes: number;
+  readonly timeoutMs: number;
+  readonly method?: 'POST' | 'PATCH';
+  readonly body?: Uint8Array;
+  readonly bodyType?: RouteBodyType;
+}
 /** The token vault's raw request (LinkedApi.request) and the host the vault pins (bearer endpoints). */
 export interface BearerTransport {
   readonly host: string;
-  readonly request: (path: string, o: { maxBytes: number; timeoutMs: number }) => Promise<LinkedHttpResponse>;
+  readonly request: (path: string, o: BearerRequestOptions) => Promise<LinkedHttpResponse>;
 }
 export interface HandleTransports {
   readonly basic?: BasicTransport;
@@ -253,6 +276,23 @@ export interface ConnectorInstanceInput<S> {
    * swallowed, so it changes neither the error nor the refusal. Absent: no call (the iCloud mail path passes none).
    */
   readonly recordError?: (e: BridgeError) => void;
+  /**
+   * S2, core only (src/gateway/call-context.ts runRestMailCall, a write call): the names of the write routes THIS tool may
+   * use (restWriteRoutes: mail_draft and mail_send the draft-create route only; mail_update the flag, move, modify and
+   * trash routes only). A write route whose name is not listed → internal{route_refused}, rule write_route_not_allowed,
+   * before any inspector or transport. Read once (copied) when the instance is built; a value that is not a genuine array
+   * of strings → internal. Absent: no such restriction (iCloud, the DAV calls, read calls).
+   */
+  readonly writeRoutes?: readonly string[];
+  /**
+   * S2, core only (runRestMailCall, a write call): the write gate the checked connector enters for a write-declared method
+   * (update, saveDraft) and leaves once its promise settled (session-scope.ts createWriteGate). A write route while the
+   * gate is closed → internal{route_refused}, rule write_gate_closed, before any inspector or transport: a read method
+   * (fetchMessage, threadRef, resolveContainer, …) never writes, as the IMAP session scope has always enforced for
+   * iCloud. Its `isOpen` is read once when the instance is built and called as a plain function; anything else → internal.
+   * Absent: no such check.
+   */
+  readonly writeGate?: { readonly isOpen: () => boolean };
 }
 
 export interface ConnectorInstance<S> {
@@ -553,6 +593,27 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
   // The per-call request ceiling (LimitsDecl.requestsPerCall), when declared: a positive integer, else a wiring mistake.
   const requestCeiling: unknown = decl.limits.requestsPerCall;
   if (requestCeiling !== undefined && (!isInteger(requestCeiling) || (requestCeiling as number) < 1)) throw new BridgeError('internal');
+  // S2: the call's write-route set and the checked connector's write gate (core only; absent: neither check), read once.
+  let writeRouteSet: Set<string> | null = null;
+  const writeRoutesIn: unknown = input.writeRoutes;
+  if (writeRoutesIn !== undefined) {
+    if (!isArray(writeRoutesIn)) throw new BridgeError('internal');
+    writeRouteSet = newSet<string>();
+    const n = ownData(writeRoutesIn, 'length');
+    if (typeof n !== 'number' || !isInteger(n) || n < 0 || n > 64) throw new BridgeError('internal');
+    for (let i = 0; i < n; i++) {
+      const r = ownData(writeRoutesIn, `${i}`);
+      if (typeof r !== 'string') throw new BridgeError('internal');
+      setAdd(writeRouteSet, r);
+    }
+  }
+  let gateOpen: (() => unknown) | null = null;
+  const gateIn: unknown = input.writeGate;
+  if (gateIn !== undefined) {
+    const f = isObj(gateIn) ? ownData(gateIn, 'isOpen') : undefined;
+    if (typeof f !== 'function') throw new BridgeError('internal');
+    gateOpen = f as () => unknown;
+  }
 
   // Route → endpoint, and each endpoint's secret headers, from the declaration.
   const routeEndpoint = newMap<string, string>();
@@ -693,6 +754,17 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
     if (m.class === 'write') {
       if (!writable) refuse(m.route, new BridgeError('disabled', { reason: 'read_only' }), 'read_only');
       if (!writeCall) refuse(m.route, internal('route_refused'), 'write_in_read_call');
+      // S2: only the write routes of this tool, and only from inside a write-declared method (the gate open).
+      if (writeRouteSet !== null && !setHas(writeRouteSet, m.route)) refuse(m.route, internal('route_refused'), 'write_route_not_allowed');
+      if (gateOpen !== null) {
+        let open = false;
+        try {
+          open = apply(gateOpen, undefined, []) === true;
+        } catch {
+          open = false;
+        }
+        if (!open) refuse(m.route, internal('route_refused'), 'write_gate_closed');
+      }
     }
 
     // 4. Snapshot binding (computed now, refused after the inspector, D§6.2 order): the four keys decide whether the
@@ -722,6 +794,11 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
       }, {
         outbound, self: a.selfAddresses, snapshot: parsedSnapshot,
         resolved: call.resolved(), composed: call.composed(),
+        // S2: the call's draft-mode messages and thread references (a view without them: none, so a draft is refused).
+        ...(typeof call.composedDrafts === 'function' ? { composedDrafts: call.composedDrafts() } : {}),
+        ...(typeof call.threadRefs === 'function' ? { threadRefs: call.threadRefs() } : {}),
+        // S2: the write targets the category recorded (a view without them: none recorded, no target rules).
+        ...(typeof call.targets === 'function' ? { targets: call.targets() } : {}),
       }, nowFn);
       if (!o.ok) refuse(m.route, o.error, o.rule);
     }
@@ -981,15 +1058,27 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
     if (auth === 'bearer') {
       const t = transports.bearer;
       if (t === undefined) refuse(m.route, internal('route_refused'), 'transport_unavailable');
-      if (m.method !== 'GET') refuse(m.route, internal('route_refused'), 'transport_method');
+      // S2, the bearer write rule: a GET carries no body and goes as before (exactly `{maxBytes, timeoutMs}`); a POST or
+      // PATCH only on a write route with a body kind (the compiler admits no other), carrying the method, the checked body
+      // and the body kind, which alone fixes the content type the egress sends. Every other method has no bearer transport.
+      const get = m.method === 'GET';
+      const write = (m.method === 'POST' || m.method === 'PATCH') && m.class === 'write' && m.bodyType !== null;
+      if (!get && !write) refuse(m.route, internal('route_refused'), 'transport_method');
       if (keys(m.headers).length > 0) refuse(m.route, internal('route_refused'), 'transport_header');
-      if (m.body !== null) refuse(m.route, internal('route_refused'), 'transport_body');
+      if (get && m.body !== null) refuse(m.route, internal('route_refused'), 'transport_body');
+      if (write && (m.bodyType === 'empty') !== (m.body === null)) refuse(m.route, internal('route_refused'), 'transport_body');
       if (m.host !== t.host) refuse(m.route, internal('host_refused'), 'transport_host');
       const request = t.request;
+      const options = (timeoutMs: number): BearerRequestOptions => (get
+        ? { maxBytes: m.maxResponseBytes, timeoutMs }
+        : {
+          maxBytes: m.maxResponseBytes, timeoutMs, method: m.method as 'POST' | 'PATCH',
+          body: m.body === null ? newBytes(0) : m.body, bodyType: m.bodyType as RouteBodyType,
+        });
       return async (timeoutMs) => {
         let res: LinkedHttpResponse;
         try {
-          res = await request(m.target, { maxBytes: m.maxResponseBytes, timeoutMs });
+          res = await request(m.target, options(timeoutMs));
         } catch (e) {
           // The transport's own BridgeError passes unchanged and unrecorded here; anything else becomes a network error
           // the handle raises (and records). The thrown value itself is never handed on.

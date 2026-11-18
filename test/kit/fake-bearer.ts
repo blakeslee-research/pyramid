@@ -31,23 +31,43 @@
 // `recordError` (optional) is forwarded unchanged as the handle input's `recordError` property (the handles' error hook
 // of amendment A-M16). The option is typed from the handle input, `ConnectorInstanceInput<unknown>['recordError']`, so a
 // test passing anything else is a type error.
+//
+// S2 (bearer writes): a write route reaches the script as `request(path, { maxBytes, timeoutMs, method, body, bodyType })`
+// (handles.ts BearerRequestOptions); its call record then also carries `method`, `body` (a private copy of the bytes the
+// handle sent; zero-length for an 'empty' route) and `bodyType`, while a GET's record stays exactly `{ path, maxBytes,
+// timeoutMs }`. A write route exists only in a write call of a writable binding, so a write test passes
+// `{ callKind: 'write', writable: true }`; `call` (optional) is the call state handed to the handles (draft and thread
+// inspectors read its composedDrafts and threadRefs; default NO_CALL_STATE, under which every draft route is refused).
+// `bodyText(call)` decodes a recorded body as UTF-8 for assertions.
 import type { LinkedHttpResponse } from '../../src/core/egress';
 import { createLogger, type Logger } from '../../src/core/log';
-import type { AccountDescriptor, ConnectorHandles, ConnectorManifestDecl, Counter, Json } from '../../src/gateway/contract';
-import { type AccountCachePort, type BearerTransport, type ConnectorInstance, type ConnectorInstanceInput, createConnectorHandles } from '../../src/gateway/handles';
+import type { AccountDescriptor, ConnectorHandles, ConnectorManifestDecl, Counter, Json, RouteBodyType } from '../../src/gateway/contract';
+import {
+  type AccountCachePort, type BearerRequestOptions as HandleBearerOptions, type BearerTransport, type ConnectorInstance, type ConnectorInstanceInput,
+  createConnectorHandles,
+} from '../../src/gateway/handles';
+import type { CallStateView } from '../../src/gateway/inspect';
 import { bindSettings, compileManifest } from '../../src/gateway/routes';
 import { FakeClock } from './fake-clock';
 import { KIT_CORRELATION_ID, KIT_DEADLINE_MS, KIT_PUBLIC_HOSTNAME } from './fake-handles';
 
-/** The options the vault's raw request receives from the handle. */
-export interface BearerRequestOptions { readonly maxBytes: number; readonly timeoutMs: number }
+/** The options the vault's raw request receives from the handle (a GET: maxBytes and timeoutMs only). */
+export type BearerRequestOptions = HandleBearerOptions;
 /** One answer of the script for one request. */
 export type BearerAnswer = (path: string, o: BearerRequestOptions) => LinkedHttpResponse | Promise<LinkedHttpResponse>;
 /** A queue entry: a response, a function for that one request, or anything else, which is THROWN. */
 export type BearerQueueEntry = LinkedHttpResponse | BearerAnswer | Error;
 export type BearerScript = BearerAnswer | readonly BearerQueueEntry[];
-/** One request that reached the transport. */
-export interface BearerCall { readonly path: string; readonly maxBytes: number; readonly timeoutMs: number }
+/** One request that reached the transport (a write also records its method, body copy and body kind). */
+export interface BearerCall {
+  readonly path: string; readonly maxBytes: number; readonly timeoutMs: number;
+  readonly method?: 'POST' | 'PATCH'; readonly body?: Uint8Array; readonly bodyType?: RouteBodyType;
+}
+
+/** A recorded write body as UTF-8 text ('' when the call carried none). */
+export function bodyText(c: BearerCall): string {
+  return c.body === undefined ? '' : new TextDecoder().decode(c.body);
+}
 
 /** Thrown by the transport for a request after the queue is empty. */
 export class FakeBearerExhausted extends Error {
@@ -79,6 +99,13 @@ export interface FakeBearerOptions {
   readonly signal?: AbortSignal;
   /** Forwarded unchanged as the handle input's `recordError` (see the header); omitted when undefined. */
   readonly recordError?: ConnectorInstanceInput<unknown>['recordError'];
+  /** S2: the call state handed to the handles (default: none, so NO_CALL_STATE). */
+  readonly call?: CallStateView;
+  /** S2 (review finding C-2): forwarded unchanged as the handle input's `writeRoutes` (the tool's write routes); omitted
+   *  when undefined. */
+  readonly writeRoutes?: ConnectorInstanceInput<unknown>['writeRoutes'];
+  /** S2 (review finding C-2): forwarded unchanged as the handle input's `writeGate`; omitted when undefined. */
+  readonly writeGate?: ConnectorInstanceInput<unknown>['writeGate'];
 }
 
 export interface FakeBearer {
@@ -146,9 +173,12 @@ export function fakeBearer(decl: ConnectorManifestDecl, script: BearerScript, o:
   const calls: BearerCall[] = [];
   const queue: BearerQueueEntry[] | null = typeof script === 'function' ? null : [...script];
   let exhausted = 0;
-  const request = async (path: string, ro: { maxBytes: number; timeoutMs: number }): Promise<LinkedHttpResponse> => {
-    calls.push(Object.freeze({ path, maxBytes: ro.maxBytes, timeoutMs: ro.timeoutMs }));
-    const opts: BearerRequestOptions = Object.freeze({ maxBytes: ro.maxBytes, timeoutMs: ro.timeoutMs });
+  const request = async (path: string, ro: BearerRequestOptions): Promise<LinkedHttpResponse> => {
+    const write = ro.method !== undefined
+      ? { method: ro.method, body: new Uint8Array(ro.body ?? new Uint8Array(0)), ...(ro.bodyType !== undefined ? { bodyType: ro.bodyType } : {}) }
+      : {};
+    calls.push(Object.freeze({ path, maxBytes: ro.maxBytes, timeoutMs: ro.timeoutMs, ...write }));
+    const opts: BearerRequestOptions = Object.freeze({ maxBytes: ro.maxBytes, timeoutMs: ro.timeoutMs, ...write });
     if (queue === null) return (script as BearerAnswer)(path, opts);
     if (queue.length === 0) {
       exhausted++;
@@ -171,6 +201,9 @@ export function fakeBearer(decl: ConnectorManifestDecl, script: BearerScript, o:
     settings: {}, transports: { bearer: transport }, cache: new MapCache(), log, correlationId: KIT_CORRELATION_ID, now: clock.now,
     deadlineAt, signal: o.signal ?? new AbortController().signal, budget,
     ...(o.recordError !== undefined ? { recordError: o.recordError } : {}),
+    ...(o.call !== undefined ? { call: o.call } : {}),
+    ...(o.writeRoutes !== undefined ? { writeRoutes: o.writeRoutes } : {}),
+    ...(o.writeGate !== undefined ? { writeGate: o.writeGate } : {}),
   };
   const instance = createConnectorHandles(input);
   return {

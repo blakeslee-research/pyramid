@@ -3,7 +3,7 @@
 // the latest few audit rows and the storage schema line. Pure function of its view model; every value is escaped.
 import type { StorageStats } from '../../core/state';
 import { outcomeBadge, accountCell } from './activity';
-import { actionForm, esc, fmtTime, onOff, ownerShell, relTime, table, accountLabel } from './layout';
+import { actionForm, configProblemItems, esc, fmtTime, onOff, ownerShell, relTime, table, accountLabel } from './layout';
 import type { AccountHealthView, OverviewView } from './types';
 
 /** The health line when nothing has been recorded for an account yet. */
@@ -15,6 +15,12 @@ export const RECENT_UNAVAILABLE_TEXT = 'Recent activity is unavailable right now
 /** Shown when the accounts could not be counted. */
 export const ACCOUNTS_UNAVAILABLE_TEXT = 'Accounts are unavailable right now.';
 
+/** What the two error codes a sign-in health line can carry mean, in plain words (an unknown code is shown as the code alone). */
+const HEALTH_ERROR_WORDS: Readonly<Record<string, string>> = Object.freeze({
+  upstream_auth_failed: 'the sign-in was refused',
+  app_credentials_rejected: 'the provider refused the app’s client id or secret',
+});
+
 /** The health sentence (markup, every value escaped): last successful sign-in, last error and when; "no data yet" before anything is recorded. */
 export function healthText(h: AccountHealthView): string {
   if (h.lastOkAt === null && h.lastErrorAt === null) return esc(HEALTH_NO_DATA_TEXT);
@@ -22,6 +28,8 @@ export function healthText(h: AccountHealthView): string {
   if (h.lastErrorAt !== null) {
     const current = h.lastOkAt === null || h.lastErrorAt > h.lastOkAt;
     text += ` · last error <code>${esc(h.lastErrorCode ?? 'unknown')}</code> at ${esc(fmtTime(h.lastErrorAt))}${current ? ' (since the last success)' : ''}`;
+    const words = h.lastErrorCode !== null && Object.prototype.hasOwnProperty.call(HEALTH_ERROR_WORDS, h.lastErrorCode) ? HEALTH_ERROR_WORDS[h.lastErrorCode] : undefined;
+    if (words !== undefined) text += ` — ${esc(words)}`;
   }
   return text;
 }
@@ -99,7 +107,7 @@ ${armed ? actionForm(v, 'connect-disarm', 'Disarm') : actionForm(v, 'connect-arm
 
   const status = [
     v.health !== undefined ? healthRows(v.health) : '',
-    `<dt>Configuration problems</dt><dd>${v.problems.length === 0 ? 'none' : v.problems.map((p) => `<code>${esc(p)}</code>`).join(' ')}</dd>`,
+    `<dt>Configuration problems</dt><dd>${v.problems.length === 0 ? 'none' : configProblemItems(v.problems).join('<br>')}</dd>`,
   ].filter((x) => x !== '').join('\n');
 
   const body = `${v.passkeyCount < 2 ? '<p class="danger" id="one-passkey"><strong>Only one passkey is enrolled.</strong> Add a second passkey on another device under <a href="/owner/security">Security</a>; losing the only passkey means recovery through a new SETUP_TOKEN.</p>\n' : ''}<div class="tiles">

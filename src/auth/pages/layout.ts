@@ -30,14 +30,21 @@ export const NOTICES: Readonly<Record<string, string>> = Object.freeze({
   'grant-invalid': 'That grant id is not valid.',
   armed: 'Connection armed for 10 minutes. Now start adding or reconnecting the connector from your own Claude and approve with your passkey. Deny any request you did not just start yourself.',
   disarmed: 'Connection disarmed.',
-  'linked-m365': 'Microsoft 365 account linked (read-only).',
-  'linked-gmail': 'Gmail account linked (read-only).',
-  'unlinked-m365': 'Microsoft 365 account unlinked: the bridge deleted its stored token. To revoke the app\'s access entirely, also remove it under My Apps (myapps.microsoft.com).',
-  'unlinked-gmail': 'Gmail account unlinked: the bridge deleted its stored token. To revoke the app\'s access entirely, also remove it under Google Account → Security → Third-party connections.',
-  'unlink-none': 'That account was not linked.',
+  'linked-m365': 'Microsoft 365 account signed in (read-only).',
+  'linked-gmail': 'Gmail account signed in (read-only).',
+  'unlinked-m365': 'Microsoft 365 sign-in deleted: the bridge deleted its stored token. To withdraw the app\'s access entirely, also remove it under My Apps (myapps.microsoft.com).',
+  'unlinked-gmail': 'Gmail sign-in deleted: the bridge deleted its stored token. To withdraw the app\'s access entirely, also remove it under Google Account → Security → Third-party connections.',
+  'unlink-none': 'That account was not signed in.',
   'link-invalid': 'Unknown account type.',
   'mail-remove-archive': 'Removed mail now goes to Archive.',
   'mail-remove-trash': 'Removed mail now goes to Trash. iCloud deletes messages in Trash after about 30 days.',
+  // S2: settings changes (the change flow, owner.ts settingsApply) and the clean-up after removing an account.
+  'settings-applied': 'Saved. Claude uses the new settings from its next request.',
+  'secrets-forgotten': 'The stored secrets that no app uses any more were deleted.',
+  'secrets-none': 'There were no unused stored secrets to delete.',
+  'account-cleaned': 'The removed account’s stored sign-in and data were deleted.',
+  // After a successful sign-in (src/auth/link-account.ts SIGNED_IN_NOTICE); the account card shows the address and kind.
+  'signed-in': 'Signed in. The account below shows the address the provider reported and the kind of account.',
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -124,6 +131,122 @@ export function codeList(items: readonly string[], empty: string): string {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Settings forms (S2). Every settings change posts to /owner/settings/plan, which shows exactly what will change before
+// anything is saved (the confirm page); nothing is changed by these forms directly. Field names: owner.ts SETTINGS_FIELDS.
+
+/** Where every settings form posts. */
+export const SETTINGS_PLAN_PATH = '/owner/settings/plan';
+export const SETTINGS_APPLY_PATH = '/owner/settings/apply';
+
+/** The hidden inputs of a form: the two tokens and the given fields (all escaped). */
+export function hiddenFields(t: FormTokens, fields: Readonly<Record<string, string>>): string {
+  const all: [string, string][] = [['csrf', t.csrf], ['at', t.actionToken], ...Object.entries(fields)];
+  return all.map(([k, val]) => `<input type="hidden" name="${esc(k)}" value="${esc(val)}">`).join('');
+}
+
+/**
+ * A settings form: posts `edit` and its fields to the plan step, with the visible inputs `inner` (markup built from escaped
+ * values by the caller) and a submit button. The button says what happens next: nothing is saved before the confirm page.
+ */
+export function settingsForm(t: FormTokens, edit: string, fields: Readonly<Record<string, string>>, inner: string, button: string,
+  opts: { id?: string; inline?: boolean } = {}): string {
+  const id = opts.id !== undefined ? ` id="${esc(opts.id)}"` : '';
+  const cls = opts.inline === true ? 'inline' : 'settings';
+  return `<form class="${cls}" method="post" action="${SETTINGS_PLAN_PATH}"${id}>${hiddenFields(t, { edit, ...fields })}${inner}<button type="submit">${esc(button)}</button></form>`;
+}
+
+/** A one-button settings form (e.g. "Remove", "Switch off"). */
+export function settingsButton(t: FormTokens, edit: string, fields: Readonly<Record<string, string>>, label: string): string {
+  return settingsForm(t, edit, fields, '', label, { inline: true });
+}
+
+/** A labelled text input with an optional hint under it. */
+export function textField(name: string, label: string, value: string, o: {
+  maxlength?: number; required?: boolean; hint?: string; type?: 'text' | 'password' | 'email' | 'number'; placeholder?: string; id?: string;
+  min?: number; max?: number;
+} = {}): string {
+  const type = o.type ?? 'text';
+  const attrs = [
+    `type="${type}"`, `name="${esc(name)}"`,
+    type === 'password' ? 'value=""' : `value="${esc(value)}"`,
+    o.maxlength !== undefined ? `maxlength="${o.maxlength}"` : '',
+    o.min !== undefined ? `min="${o.min}"` : '', o.max !== undefined ? `max="${o.max}"` : '',
+    o.required === true ? 'required' : '',
+    o.placeholder !== undefined ? `placeholder="${esc(o.placeholder)}"` : '',
+    o.id !== undefined ? `id="${esc(o.id)}"` : '',
+    'autocomplete="off"', 'spellcheck="false"',
+  ].filter((a) => a !== '').join(' ');
+  return `<label>${esc(label)} <input ${attrs}>${o.hint !== undefined ? `<span class="hint">${esc(o.hint)}</span>` : ''}</label>`;
+}
+
+/** A checkbox that posts '1' when ticked (an unticked box posts nothing, which the server reads as off). */
+export function checkField(name: string, label: string, checked: boolean, hint?: string): string {
+  return `<label class="check"><input type="checkbox" name="${esc(name)}" value="1"${checked ? ' checked' : ''}> <span>${esc(label)}${hint !== undefined ? `<span class="hint">${esc(hint)}</span>` : ''}</span></label>`;
+}
+
+/** A labelled drop-down. */
+export function selectField(name: string, label: string, options: readonly { value: string; text: string }[], selected: string, hint?: string): string {
+  const opts = options.map((o) => `<option value="${esc(o.value)}"${o.value === selected ? ' selected' : ''}>${esc(o.text)}</option>`).join('');
+  return `<label>${esc(label)} <select name="${esc(name)}">${opts}</select>${hint !== undefined ? `<span class="hint">${esc(hint)}</span>` : ''}</label>`;
+}
+
+/** The provider's name in plain words. */
+export function providerName(p: string | null): string {
+  return p === 'google' ? 'Google' : p === 'microsoft' ? 'Microsoft' : 'unknown provider';
+}
+
+/**
+ * Shown on the Provider apps, Accounts and Add account pages while the deployment secret LINKED_TOKEN_KEY is missing or too
+ * weak: without it no client secret and no sign-in can be stored. `wrangler secret put` makes the new value live by itself
+ * (it deploys a new version of the Worker), so nothing else has to be deployed.
+ */
+export const TOKEN_KEY_MISSING_TEXT = 'Pyramid cannot store app secrets or sign-ins yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak. Create a long random value (for example with “openssl rand -base64 36”) and save it with “wrangler secret put LINKED_TOKEN_KEY” in your terminal. It takes effect within moments and nothing else has to be deployed. Then try again.';
+
+/** The banner for TOKEN_KEY_MISSING_TEXT, or '' when the key is fine (or the page was not told). */
+export function tokenKeyBanner(missing: boolean | undefined): string {
+  return missing === true ? `<p class="warn" id="token-key-missing">${esc(TOKEN_KEY_MISSING_TEXT)}</p>\n` : '';
+}
+
+/**
+ * A configuration problem code in a sentence the owner can act on, or null for a code with no sentence (then the page shows
+ * the code alone). A daily limit code (limit_send_per_day_invalid) names its variable (LIMIT_SEND_PER_DAY).
+ */
+export function configProblemSentence(code: string): string | null {
+  const limit = /^limit_([a-z_]+)_invalid$/.exec(code);
+  if (limit !== null) {
+    return `The deployment setting LIMIT_${(limit[1] as string).toUpperCase()} is not a whole number in range, so that action is blocked (its limit counts as 0). Correct it in wrangler.jsonc and redeploy, or remove it.`;
+  }
+  switch (code) {
+    case 'linked_token_key_missing': return TOKEN_KEY_MISSING_TEXT;
+    case 'setup_token_weak': return 'The deployment secret SETUP_TOKEN is too weak, so it counts as not set and no new passkey can be enrolled. Replace it with a long random value using “wrangler secret put SETUP_TOKEN”.';
+    case 'password_missing': return 'The deployment secret APPLE_APP_PASSWORD is not set, so Claude cannot reach iCloud. Save it with “wrangler secret put APPLE_APP_PASSWORD”.';
+    case 'allowlist_invalid': return 'The deployment setting OUTBOUND_ALLOWLIST is not valid, so Claude may send to no one (every email is saved as a draft). Correct it in wrangler.jsonc and redeploy.';
+    case 'calendar_write_shared_invalid': return 'The deployment setting CALENDAR_WRITE_SHARED is not valid, so Claude may change no shared calendar. Correct it in wrangler.jsonc and redeploy.';
+    case 'panel_settings_invalid': return 'The deployment setting PANEL_SETTINGS must be “on” or “off”; any other value is treated as “on”. Correct it in wrangler.jsonc and redeploy.';
+    default: return null;
+  }
+}
+
+/** The configuration problems as one markup string per problem: the sentence when there is one, then the small raw code. */
+export function configProblemItems(problems: readonly string[]): string[] {
+  return problems.map((p) => {
+    const s = configProblemSentence(p);
+    return s === null ? `<code>${esc(p)}</code>` : `${esc(s)} <span class="muted mono">${esc(p)}</span>`;
+  });
+}
+
+/** What each daily limit counts, in the owner's words, by quota action. An unknown action is shown as its own text. */
+export const CAP_LABEL: Readonly<Record<string, string>> = Object.freeze({
+  send: 'Emails sent per day', drafts: 'Drafts saved per day', 'mail-updates': 'Mail changes per day (move, flag, mark read)',
+  'mail-trash': 'Messages moved to Trash per day', 'calendar-writes': 'Calendar changes per day',
+  'contact-writes': 'Contact changes per day', deletes: 'Deletes per day',
+});
+
+export function capLabel(action: string): string {
+  return Object.prototype.hasOwnProperty.call(CAP_LABEL, action) ? (CAP_LABEL[action] as string) : action;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Styles (one nonce'd <style>; light and dark follow the browser's setting)
 
 export const CSS = `
@@ -193,6 +316,21 @@ label{display:block;margin:.5rem 0}
 .status{min-height:1.4em;font-weight:600}
 .empty{padding:1.2rem;text-align:center;color:var(--mute);background:var(--card);border:1px dashed var(--line);border-radius:.7rem}
 .num{font-variant-numeric:tabular-nums}
+form.settings{background:var(--card);border:1px solid var(--line);border-radius:.8rem;padding:.8rem 1.1rem;margin:.6rem 0}
+form.settings label{max-width:34rem}form.settings input[type="text"],form.settings input[type="password"],form.settings input[type="email"],form.settings select{display:block;width:100%;margin-top:.15rem}
+form.settings input[type="number"]{display:block;width:9rem;margin-top:.15rem}
+.hint{display:block;color:var(--mute);font-size:.82rem;font-weight:400}
+label.check{display:flex;gap:.5rem;align-items:flex-start}label.check input{margin-top:.3rem}
+.switches{display:grid;gap:.1rem 1.2rem;grid-template-columns:repeat(auto-fill,minmax(min(100%,15rem),1fr))}
+.actions{display:flex;flex-wrap:wrap;gap:.2rem .4rem;align-items:center;margin:.5rem 0}
+.copy{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}.copy code{padding:.3rem .5rem;background:var(--offbg);border-radius:.4rem}
+.diff td.before{color:var(--bad)}.diff td.after{color:var(--ok)}
+.big{font-size:1.05rem}
+a.button{display:inline-block;padding:.38rem .9rem;margin:.15rem .2rem .15rem 0;border:1px solid var(--accent);border-radius:.5rem;text-decoration:none;background:var(--card)}
+fieldset{border:0;padding:0;margin:.6rem 0}legend{font-weight:600;padding:0;margin-bottom:.2rem}
+.manage{border-top:1px solid var(--line);margin-top:.6rem;padding-top:.5rem}
+details{margin:.5rem 0}summary{cursor:pointer;color:var(--accent)}
+ol.steps{padding-left:1.4rem}ol.steps li{margin:.25rem 0}
 @media (max-width:40rem){
 main{padding:.8rem .8rem 2.5rem}
 .tw{border:0;background:none}
@@ -249,6 +387,9 @@ ${withScript ? `<script nonce="${n}">${WEBAUTHN_HELPERS_JS}</script>` : ''}
 export const OWNER_SECTIONS: readonly { id: OwnerSection; label: string; href: string }[] = [
   { id: 'overview', label: 'Overview', href: '/owner' },
   { id: 'accounts', label: 'Accounts', href: '/owner/accounts' },
+  { id: 'apps', label: 'Provider apps', href: '/owner/apps' },
+  { id: 'policy', label: 'Policy', href: '/owner/policy' },
+  { id: 'changes', label: 'Changes', href: '/owner/changes' },
   { id: 'activity', label: 'Activity', href: '/owner/activity' },
   { id: 'security', label: 'Security', href: '/owner/security' },
 ];

@@ -3,7 +3,8 @@
 // and style blocks carry the per-response nonce, and there are no inline event handlers, so the strict CSP set
 // by htmlResponse holds. Pages are returned as strings; callers wrap them with htmlResponse(html, nonce).
 //
-// The owner panel's pages live in ./pages/ (layout, overview, accounts, activity, security; view models in types.ts);
+// The owner panel's pages live in ./pages/ (layout, overview, accounts, activity, security, and since S2 apps, account-edit,
+// policy and changes; view models in types.ts);
 // this file re-exports them all, so every importer keeps working, and holds the non-owner pages (consent, setup, sign-in,
 // errors, client created, link finish).
 import { esc, json, layout } from './pages/layout';
@@ -13,14 +14,32 @@ export type {
   AccountCardView, AccountCategory, AccountHealthView, AccountOp, AccountServiceView, AccountStatusView, AccountUsageView, AccountsView,
   ActivityFilter, ActivityView, ClientCreatedView, ConsentView, LinkedAccountView, OverviewView, OwnerFamilyView, OwnerFrame,
   OwnerGrantView, OwnerPasskeyView, OwnerSection, RegisteredRedirectsView, SecurityView,
+  // S2: the pages that manage settings.
+  AccountEditView, AccountsManageView, AppsView, ChangeLineView, ChangeRowView, ChangesView, ICloudSwitchesView, PanelAccountView,
+  PlanRefusedView, PlanView, PolicyView, ProviderAppView, ProviderKind, RemoveCleanupView, SecretStateView, SignInView, SwitchesView,
 } from './pages/types';
 export {
-  NOTICES, OWNER_SECTIONS, layout, ownerNav, ownerShell, relTime,
+  NOTICES, OWNER_SECTIONS, SETTINGS_APPLY_PATH, SETTINGS_PLAN_PATH, layout, ownerNav, ownerShell, relTime,
 } from './pages/layout';
 export {
-  ACCOUNTS_LIST_UNAVAILABLE_TEXT, LINKING_PAUSED_NOTE, NO_ACCOUNTS_TEXT, REMOVED_MAIL_NOTE, REMOVED_MAIL_TRASH_CONFIRM,
-  REMOVED_MAIL_UNAVAILABLE_TEXT, accountsPage,
+  ACCOUNTS_LIST_UNAVAILABLE_TEXT, ALLOWS_MORE_TEXT, CARRIES_WRITE_TEXT, LINKING_PAUSED_NOTE, MISSING_SCOPE_TEXT, NO_ACCOUNTS_TEXT,
+  NOT_SIGNED_IN_TEXT, PANEL_OFF_TEXT, REMOVED_MAIL_NOTE, REMOVED_MAIL_TRASH_CONFIRM, REMOVED_MAIL_UNAVAILABLE_TEXT, SIGN_IN_AGAIN_TEXT,
+  accountsPage, signInHref, switchesSummary,
 } from './pages/accounts';
+export {
+  APPS_UNAVAILABLE_TEXT, NO_APPS_TEXT, SECRETS_FORGET_CONFIRM, SECRET_WRITE_ONLY_TEXT, appsPage,
+} from './pages/apps';
+export {
+  ACCOUNT_UNAVAILABLE_TEXT, GOOGLE_WITHDRAW_TEXT, ICLOUD_RESTRICT_TEXT, MICROSOFT_WITHDRAW_TEXT, NEW_ACCOUNT_DRAFTS_TEXT, WRITE_OFF_TEXT,
+  accountEditPage, countsText, removeCleanupPage,
+} from './pages/account-edit';
+export {
+  ALLOWLIST_EMPTY_TEXT, POLICY_UNMANAGED_TEXT, UNAVAILABLE_PART_TEXT, policyPage,
+} from './pages/policy';
+export {
+  CHANGES_EMPTY_TEXT, CHANGES_UNAVAILABLE_TEXT, DIFF_UNAVAILABLE_TEXT, NARROW_TEXT, SECRET_AGAIN_TEXT, WIDEN_TEXT, changesPage, planPage,
+  planRefusedPage,
+} from './pages/changes';
 export {
   ACTIVITY_EMPTY_TEXT, ACTIVITY_NO_MATCH_TEXT, ACTIVITY_UNAVAILABLE_TEXT, BACKUPS_UNAVAILABLE_TEXT, STORAGE_UNAVAILABLE_TEXT, activityHref, activityPage,
 } from './pages/activity';
@@ -105,15 +124,16 @@ ${v.oldClientRemovalFailed ? '<p class="warn">The previous client record could n
 }
 
 /**
- * After the work provider's sign-in (link-account.ts): the session cookie is SameSite=Strict and was not sent with the
- * provider's redirect, so linking finishes with this same-origin form. 'same-origin' referrer: the POST must carry Origin.
+ * After the provider's sign-in (link-account.ts): the session cookie is SameSite=Strict and was not sent with the
+ * provider's redirect, so signing in finishes with this same-origin form. 'same-origin' referrer: the POST must carry
+ * Origin. S2: `address` carries the panel account's id (the provider's address is only known after the exchange).
  */
 export function linkFinishPage(v: { providerName: string; address: string; code: string; state: string }, nonce: string): string {
   const body = `
-<h1>Finish linking ${esc(v.providerName)}</h1>
-<p>Link the ${esc(v.providerName)} account <strong>${esc(v.address)}</strong> to this bridge, read-only?</p>
-<p class="warn">Continue only if you started linking from your own owner page a moment ago.</p>
-<form method="post" action="/owner/link/finish"><input type="hidden" name="code" value="${esc(v.code)}"><input type="hidden" name="state" value="${esc(v.state)}"><button type="submit">Finish linking</button></form>
-<p><a href="/owner">Cancel</a></p>`;
-  return layout('Finish linking', 'link-finish', nonce, body, false, 'same-origin');
+<h1>Finish signing in with ${esc(v.providerName)}</h1>
+<p>Store this ${esc(v.providerName)} sign-in for the account <strong>${esc(v.address)}</strong>? What Claude may do there is set by the account’s switches on the owner panel.</p>
+<p class="warn">Continue only if you started signing in from your own owner panel a moment ago.</p>
+<form method="post" action="/owner/link/finish"><input type="hidden" name="code" value="${esc(v.code)}"><input type="hidden" name="state" value="${esc(v.state)}"><button type="submit">Finish signing in</button></form>
+<p><a href="/owner/accounts">Cancel</a></p>`;
+  return layout('Finish signing in', 'link-finish', nonce, body, false, 'same-origin');
 }

@@ -32,17 +32,35 @@
 // and write result carries `account` (and `tags` on items and by-id results) right after `id`, or first without one;
 // a fan-out result has exactly one `ok` source of the account and `partial: false`.
 //
+// RUN 2 S2 (Google and Microsoft accounts declared on the owner panel). The 28 iCloud scenarios run with an EMPTY stored
+// settings document and must be exactly what they were; the handler's one settings read per call is the harness's counted
+// rule D-S2-SETTINGS (equivalence-harness.ts: asserted and removed in every recording). The 7 linked scenarios declare
+// `m365` and `gmail` THROUGH STORED SETTINGS (apps `ms` and `google` with the fake providers' client ids, the Microsoft
+// authority being the tenant the recording used; accounts `m365` and `gmail` with read-only switches; client secrets
+// sealed under their refs; sign-ins sealed in the link3 form) and differ from the golden by exactly the three closed
+// entries of S2_DECLARED below, each scoped to the linked scenarios: D-S2-SECRET (the egress reads the app's sealed client
+// secret, one secretGet before each token request), D-S2-HEALTH (the vault notes the sign-in's health after each refresh,
+// one noteAuthFor) and D-S2-TOKENPATH (the Microsoft token request names the app's token target `ms-token`, its path
+// carrying the app's authority where the deployment's tenant was). The rotation write (linkRotate) is the recording's own
+// call under its P4b rename; no scope narrowing happens (linkScopesSet does not appear). Every request URL, body and
+// result is otherwise identical. The golden file is never regenerated or edited.
+//
 // REGENERATING (only on the pre-P4b code, only for a reviewed reason, e.g. a new scenario): both switches are needed,
 //   VITE_EQUIVALENCE_RECORD=1 node_modules/.bin/vitest run test/unit/gateway/equivalence.test.ts -u
 // (the path BEFORE `-u`: vitest 5 reads a word after `-u` as its value and would then run the whole suite).
 // Without the variable the golden is never written; with the variable but without `-u` the run fails instead of
 // writing; with a non-empty EXPECTED_RENAMES it refuses (the golden is the D3 recording, a rename is declared above).
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { sha256Hex } from '../../../src/core/crypto';
 import { encodeGmailMessageId, encodeM365MessageId, encodeMessageId, encodePathId } from '../../../src/core/ids';
 import { parseMessage } from '../../../src/protocols/mime/parse';
 import { FakeDav } from '../../fakes/fake-dav';
-import { FakeLinked, gmailB64, json, LINKED_ENV, linkDirect, M365_ADDRESS, GMAIL_ADDRESS, rawMessage } from '../../fakes/fake-linked';
+import {
+  FakeLinked, gmailB64, json, M365_ADDRESS, GMAIL_ADDRESS, GMAIL_CLIENT, GMAIL_SECRET, LINK_KEY, M365_CLIENT, M365_SECRET, M365_TENANT, rawMessage,
+} from '../../fakes/fake-linked';
+import type { OAuthApp } from '../../../src/gateway/oauth/providers';
+import { secretRefOf } from '../../../src/settings/doc';
+import { panelAccount as oauthPanelAccount, seedAppSecret, seedLink, seedSettings } from './oauth/helpers';
 import { FakeClock, FakeState } from '../../fakes/fake-state';
 import type { ScriptStep } from '../../fakes/scripted-transport';
 import { TEST_PASSWORD, TEST_VARS } from '../../fakes/test-deps';
@@ -239,11 +257,38 @@ function gmailFake(): FakeLinked {
     });
 }
 
+/**
+ * The two panel apps of the linked recordings: the fake providers' client ids; the Microsoft authority is the tenant the
+ * recording's token path carried (so the token URL is the recorded one).
+ */
+export const LINKED_APPS: { readonly ms: OAuthApp; readonly google: OAuthApp } = Object.freeze({
+  ms: Object.freeze({ id: 'ms', provider: 'microsoft', clientId: M365_CLIENT, authority: M365_TENANT }),
+  google: Object.freeze({ id: 'google', provider: 'google', clientId: GMAIL_CLIENT, authority: 'google' }),
+});
+const READ_ONLY_SWITCHES = { ops: { read: true, write: false, send: false } };
+
+/**
+ * Run 2 S2: `m365` and `gmail` declared THROUGH STORED SETTINGS (apps `ms` and `google`, read-only switches), their client
+ * secrets sealed under their refs, and `p` signed in (link3: a pin and the fake's current refresh token, its granted scopes,
+ * the recorded address). Setup only: nothing here is recorded.
+ */
+async function seedLinked(w: World, p: 'm365' | 'gmail'): Promise<void> {
+  await seedSettings(w.fake, [LINKED_APPS.ms, LINKED_APPS.google], [
+    oauthPanelAccount('m365', 'ms', READ_ONLY_SWITCHES), oauthPanelAccount('gmail', 'google', READ_ONLY_SWITCHES),
+  ]);
+  await seedAppSecret(w.env, w.fake, LINKED_APPS.ms, M365_SECRET);
+  await seedAppSecret(w.env, w.fake, LINKED_APPS.google, GMAIL_SECRET);
+  const t = w.linked!.tokens[p];
+  await seedLink(w.env, w.fake, p, p === 'm365' ? LINKED_APPS.ms : LINKED_APPS.google, {
+    refreshToken: t.refresh, scopes: t.scope.trim().split(/\s+/), address: p === 'm365' ? M365_ADDRESS : GMAIL_ADDRESS,
+  });
+}
+
 function linkedScenario(name: string, covers: string, p: 'm365' | 'gmail', run: (w: World) => Promise<void>): Scenario {
   return {
     name, covers,
-    world: () => ({ env: { ...LINKED_ENV }, linked: p === 'm365' ? m365Fake() : gmailFake() }),
-    setup: (w) => linkDirect(w.env, w.fake, w.linked!, p),
+    world: () => ({ env: { LINKED_TOKEN_KEY: LINK_KEY }, linked: p === 'm365' ? m365Fake() : gmailFake() }),
+    setup: (w) => seedLinked(w, p),
     run,
   };
 }
@@ -530,6 +575,63 @@ export const STAGE2_DECLARED: readonly Declared[] = [
   },
 ];
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Run 2 S2: the three declared, closed entries of the linked recordings (see the header)
+
+const LINKED_SCENARIOS = ['m365.list_folders', 'm365.search', 'm365.get', 'm365.warm_token', 'gmail.list_folders', 'gmail.search', 'gmail.get'] as const;
+const M365_SCENARIOS = LINKED_SCENARIOS.filter((n) => n.startsWith('m365.'));
+const GMAIL_SCENARIOS = LINKED_SCENARIOS.filter((n) => n.startsWith('gmail.'));
+/** The recorded Microsoft token request (its egress line), with the deployment's tenant in the path and the old target name. */
+const M365_TOKEN_FORM = 'form={"grant_type":"refresh_token","refresh_token":"<m365 refresh token 1>","scope":"offline_access https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/User.Read"} max=65536';
+const M365_TOKEN_EGRESS = (target: string, authority: string): string => `egress linkedFetch ${target} /${authority}/oauth2/v2.0/token ${M365_TOKEN_FORM}`;
+const M365_TOKEN_WIRE = `wire fetch POST https://login.microsoftonline.com/${M365_TENANT}/oauth2/v2.0/token auth=- ["content-type: application/x-www-form-urlencoded","user-agent: icloud-mcp-bridge/1"]`;
+const GMAIL_TOKEN_WIRE = 'wire fetch POST https://oauth2.googleapis.com/token auth=- ["content-type: application/x-www-form-urlencoded","user-agent: icloud-mcp-bridge/1"]';
+const GMAIL_TOKEN_BODY = 'wire fetch body "grant_type=refresh_token&refresh_token=<gmail refresh token 1>&client_id=123456789-abcdef0123.apps.googleusercontent.com&client_secret=<GMAIL_CLIENT_SECRET>"';
+const M365_ROTATE = 'do linkRotate ["m365","<linkId:m365>","<sealed#1>"]';
+const healthLine = (account: string): string => `do noteAuthFor ${JSON.stringify([account, 'ok', 'oauth'])}`;
+const secretLine = (ref: string): string => `do secretGet ${JSON.stringify([ref])}`;
+
+/** The secret refs of the two apps (`app:<id>:<first 12 hex of sha256(clientId)>`), computed before the scenarios run. */
+const S2_REFS: { ms: string; google: string } = { ms: '', google: '' };
+beforeAll(async () => {
+  S2_REFS.ms = await secretRefOf(LINKED_APPS.ms);
+  S2_REFS.google = await secretRefOf(LINKED_APPS.google);
+});
+
+/** The closed table of Run 2 S2 differences of the linked recordings. Nothing else may differ. */
+export function s2Declared(refs: { readonly ms: string; readonly google: string } = S2_REFS): readonly Declared[] {
+  const perScenario = (f: (n: string) => readonly DeclaredEdit[]): Record<string, readonly DeclaredEdit[]> =>
+    Object.fromEntries(LINKED_SCENARIOS.map((n) => [n, f(n)]));
+  return [
+    {
+      id: 'D-S2-TOKENPATH',
+      reason: 'plan 3.8, 5.1: the Microsoft token request is the panel app\'s: the egress target `ms-token` (it was `m365-token`), '
+        + 'the path carrying the app\'s authority where the deployment\'s tenant was (the recording\'s app has that same tenant, so '
+        + 'the URL the provider receives is unchanged). Google\'s token target was already `google-token`.',
+      scenarios: [...M365_SCENARIOS],
+      edits: [{ golden: [M365_TOKEN_EGRESS('m365-token', M365_TENANT)], now: [M365_TOKEN_EGRESS('ms-token', M365_TENANT)] }],
+    },
+    {
+      id: 'D-S2-SECRET',
+      reason: 'plan 3.7, 3.8, 5.1: the client secret is a sealed panel secret: after validating a token request and before sending it, '
+        + 'the egress reads it from the Durable Object (secretGet of the app\'s ref, through the secrets broker), one per token request.',
+      scenarios: [...LINKED_SCENARIOS],
+      edits: perScenario((n) => (n.startsWith('m365.')
+        ? [{ golden: [M365_TOKEN_WIRE], now: [secretLine(refs.ms), M365_TOKEN_WIRE] }]
+        : [{ golden: [GMAIL_TOKEN_WIRE], now: [secretLine(refs.google), GMAIL_TOKEN_WIRE] }])),
+    },
+    {
+      id: 'D-S2-HEALTH',
+      reason: 'plan 3.13, 5.1: after each refresh the vault notes the sign-in\'s auth health (noteAuthFor ok, fingerprint `oauth`), which '
+        + 'account_info reads as relink_required after a failure; Microsoft: after the rotation write, Google: after the token answer.',
+      scenarios: [...LINKED_SCENARIOS],
+      edits: perScenario((n) => (n.startsWith('m365.')
+        ? [{ golden: [M365_ROTATE], now: [M365_ROTATE, healthLine('m365')] }]
+        : [{ golden: [GMAIL_TOKEN_BODY], now: [GMAIL_TOKEN_BODY, healthLine('gmail')] }])),
+    },
+  ];
+}
+
 /** The golden's lines with every declared edit of `scenario` applied; throws when an edit does not apply exactly once. */
 export function applyDeclared(scenario: string, golden: readonly string[], table: readonly Declared[]): string[] {
   let out = [...golden];
@@ -735,6 +837,50 @@ describe('the D3 equivalence golden', () => {
     expect(hiddenProblems('contacts_search', fan({ items: [{ ...item, tags: undefined }], sources: [src], partial: false, nextCursor: null }), false, gs, 'icloud')).toHaveLength(1);
   });
 
+  it('Run 2 S2: the declared table of the linked recordings is closed (three entries, linked scenarios only, each edit a real change that applies)', () => {
+    const table = s2Declared();
+    expect(table.map((d) => d.id)).toEqual(['D-S2-TOKENPATH', 'D-S2-SECRET', 'D-S2-HEALTH']);
+    expect(S2_REFS.ms).toMatch(/^app:ms:[0-9a-f]{12}$/);
+    expect(S2_REFS.google).toMatch(/^app:google:[0-9a-f]{12}$/);
+    for (const d of table) {
+      for (const n of d.scenarios) {
+        expect(LINKED_SCENARIOS as readonly string[], `${d.id} names ${n}`).toContain(n);
+        expect(editsOf(d, n).length, `${d.id} in ${n}`).toBeGreaterThan(0);
+        for (const e of editsOf(d, n)) expect(e.now, `${d.id} in ${n}`).not.toEqual(e.golden);
+      }
+      if (!Array.isArray(d.edits)) expect(Object.keys(d.edits).sort(), d.id).toEqual([...d.scenarios].sort());
+    }
+    // No iCloud scenario is touched; every linked scenario gets exactly the secret read and the health note, Microsoft also the path.
+    for (const n of SCENARIOS.map((x) => x.name)) {
+      const ids = table.filter((d) => d.scenarios.includes(n)).map((d) => d.id);
+      expect(ids, n).toEqual(n.startsWith('m365.') ? ['D-S2-TOKENPATH', 'D-S2-SECRET', 'D-S2-HEALTH'] : n.startsWith('gmail.') ? ['D-S2-SECRET', 'D-S2-HEALTH'] : []);
+      // Each edit applies exactly once to the golden (with the P4b renames), so none is vacuous.
+      if (golden !== null) expect(() => applyDeclared(n, lines(applyRenames(n, golden.scenarios[n]!.events, EXPECTED_RENAMES), []), table)).not.toThrow();
+    }
+  });
+
+  it('Run 2 S2: tools/list and a read call are byte-identical with an empty stored document and with PANEL_SETTINGS=off (apart from the settings read)', async () => {
+    const s = SCENARIOS.find((x) => x.name === 'mail.list_folders')!;
+    const runWith = async (env: Record<string, string>): Promise<{ r: Recording; listing: unknown }> => {
+      let listing: unknown = null;
+      replay.account = 'icloud';
+      replay.projection = createLegacyProjection();
+      const r = await record({
+        ...s, world: async () => ({ ...(await s.world()), env }),
+        setup: async (w) => { await s.setup?.(w); listing = await w.list(); },
+      }, TEST_VARS);
+      return { r, listing };
+    };
+    const empty = await runWith({});
+    const off = await runWith({ PANEL_SETTINGS: 'off' });
+    expect(empty.listing).toEqual(off.listing);
+    expect(JSON.stringify(empty.listing)).toBe(JSON.stringify(off.listing));
+    expect(empty.r.events).toEqual(off.r.events);
+    expect(empty.r.results).toEqual(off.r.results);
+    expect(empty.r.settingsReads).toEqual(['do settingsGet [-1]']);
+    expect(off.r.settingsReads).toEqual([]);
+  });
+
   it('stage 2, D-FIX-MARKER changes only the marker line: the created card with the old marker has the recorded digest', async () => {
     const s = SCENARIOS.find((x) => x.name === 'contacts.upsert')!;
     let dav: FakeDav | null = null;
@@ -775,7 +921,9 @@ describe('the D3 equivalence golden', () => {
       const dropped = r.events.filter((e) => DROPPED_EVENTS.test(e));
       dropCounts[s.name] = dropped.length;
       const now = lines(r.events.filter((e) => !DROPPED_EVENTS.test(e)), projected(r.results, replay.account, replay.projection));
-      const want = applyDeclared(s.name, lines(applyRenames(s.name, g!.events, EXPECTED_RENAMES), g!.results), STAGE2_DECLARED);
+      const want = applyDeclared(s.name, lines(applyRenames(s.name, g!.events, EXPECTED_RENAMES), g!.results), [...STAGE2_DECLARED, ...s2Declared()]);
+      // D-S2-SETTINGS: one settings read per call, checked and removed by the harness.
+      expect(r.settingsReads.length, 'one settings read per call').toBe(r.results.length);
       const report = firstDivergence(s.name, want, now);
       if (report !== null && DIFF_ALL) console.log(`=== ${s.name}\n${allDifferences(want, now).join('\n')}`);
       if (report !== null) expect.fail(report);

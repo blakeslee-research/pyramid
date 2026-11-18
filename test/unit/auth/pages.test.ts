@@ -15,6 +15,21 @@ import {
 import { cspFor, htmlEscape, htmlResponse, newNonce } from '../../../src/core/http';
 import type { StorageStats } from '../../../src/core/state';
 import { familyLabel } from '../../../src/auth/pages/accounts';
+import {
+  ALLOWS_MORE_TEXT, ALLOWLIST_EMPTY_TEXT, APPS_UNAVAILABLE_TEXT, CARRIES_WRITE_TEXT, CHANGES_EMPTY_TEXT, CHANGES_UNAVAILABLE_TEXT,
+  DIFF_UNAVAILABLE_TEXT, MICROSOFT_WITHDRAW_TEXT, MISSING_SCOPE_TEXT, NARROW_TEXT, NEW_ACCOUNT_DRAFTS_TEXT, NO_APPS_TEXT, NOT_SIGNED_IN_TEXT,
+  PANEL_OFF_TEXT, POLICY_UNMANAGED_TEXT, SECRET_AGAIN_TEXT, SIGN_IN_AGAIN_TEXT, WIDEN_TEXT, accountEditPage, appsPage, changesPage, planPage,
+  planRefusedPage, policyPage, removeCleanupPage,
+  type AccountEditView, type AccountsManageView, type AppsView, type ChangesView, type PanelAccountView, type PlanView, type PolicyView,
+  type RemoveCleanupView, type SwitchesView,
+} from '../../../src/auth/pages';
+import { CEILING_KEPT_TEXT, CEILING_NARROW_TEXT, removalFollowsText, unlistedText } from '../../../src/auth/pages/changes';
+import { LEFTOVERS_UNKNOWN_TEXT, hintMismatchText, signsInThrough } from '../../../src/auth/pages/accounts';
+import { REVOKE_SHARED_TEXT } from '../../../src/auth/pages/account-edit';
+import { TOKEN_KEY_MISSING_TEXT, configProblemSentence } from '../../../src/auth/pages/layout';
+import {
+  CALENDARS_CEILING_EMPTY_TEXT, CALENDARS_CEILING_TEXT, CEILING_OUTSIDE_TEXT, RECIPIENTS_CEILING_EMPTY_TEXT, RECIPIENTS_CEILING_TEXT,
+} from '../../../src/auth/pages/policy';
 import { unescapeHtml } from './helpers';
 
 const XSS = `<script>alert(1)</script>"'\`<img src=x onerror=alert(2)>&amp;`;
@@ -230,9 +245,10 @@ describe('owner panel: the shared frame and navigation', () => {
     ['security', '/owner/security', (n) => securityPage(securityView(), n)],
   ];
 
-  it('offers Overview / Accounts / Activity / Security, in that order, from one list', () => {
-    expect(OWNER_SECTIONS.map((s) => s.id)).toEqual(['overview', 'accounts', 'activity', 'security']);
-    expect(OWNER_SECTIONS.map((s) => s.href)).toEqual(['/owner', '/owner/accounts', '/owner/activity', '/owner/security']);
+  it('offers Overview / Accounts / Provider apps / Policy / Changes / Activity / Security, in that order, from one list', () => {
+    expect(OWNER_SECTIONS.map((s) => s.id)).toEqual(['overview', 'accounts', 'apps', 'policy', 'changes', 'activity', 'security']);
+    expect(OWNER_SECTIONS.map((s) => s.href)).toEqual(['/owner', '/owner/accounts', '/owner/apps', '/owner/policy', '/owner/changes', '/owner/activity', '/owner/security']);
+    expect(OWNER_SECTIONS.map((s) => s.label)).toEqual(['Overview', 'Accounts', 'Provider apps', 'Policy', 'Changes', 'Activity', 'Security']);
   });
 
   for (const [id, href, render] of pages) {
@@ -462,7 +478,7 @@ describe('accounts page', () => {
     expect(failed).toContain('Rules for every account');
   });
 
-  it('keeps the work sign-ins (with Unlink), the removed-mail switch and the read-only rules', () => {
+  it('keeps the work sign-ins (with Delete this sign-in), the removed-mail switch and the read-only rules', () => {
     const html = page({ accounts: [clean()], mailRemove: 'archive', csrf: 'c', actionToken: 'a', problems: ['p1'] });
     expect(html).toContain('<h2>Work sign-ins</h2>');
     expect(html).toContain('id="linking-paused"');
@@ -669,6 +685,7 @@ describe('overview page: the sign-in health line and the schema line (formerly o
     expect(ok).toContain('last successful sign-in 2026-11-11 12:00:00 UTC</dd>');
     const failedAfter = page({ health: [{ ...none, lastOkAt: now, lastErrorCode: 'upstream_auth_failed', lastErrorAt: now + 60_000 }] });
     expect(failedAfter).toContain('last error <code>upstream_auth_failed</code> at 2026-11-11 12:01:00 UTC (since the last success)');
+    expect(failedAfter).toContain('the sign-in was refused');
     const recovered = page({ health: [{ ...none, lastOkAt: now + 120_000, lastErrorCode: 'upstream_auth_failed', lastErrorAt: now }] });
     expect(recovered).not.toContain('(since the last success)');
     expect(page({ health: [{ ...none, lastErrorCode: 'upstream_auth_failed', lastErrorAt: now }] })).toContain('last successful sign-in none recorded');
@@ -743,19 +760,19 @@ describe('accounts page: the work sign-ins, the removed-mail switch and the limi
   it('says linking returns in a later update, offers no Link button, and lists configured accounts with their status', () => {
     const html = page({ linked: [work(), work({ provider: 'gmail', name: 'Gmail', address: null })] });
     expect(html).toContain(`<p class="notice" id="linking-paused">${htmlEscape(LINKING_PAUSED_NOTE)}</p>`);
-    expect(LINKING_PAUSED_NOTE).toBe('Linking returns in a later update.');
+    expect(LINKING_PAUSED_NOTE).toBe('Signing in these work accounts here returns in a later update.');
     expect(html).not.toContain('/owner/link/start');
     expect(html).toContain('<td>Microsoft 365</td><td><code>owner@work.example</code></td>');
-    expect(html).toContain('not linked');
+    expect(html).toContain('not signed in yet');
     expect(html).not.toContain('<td>Gmail</td>');   // neither configured nor linked: not listed
     expect(page({ linked: [work({ address: null })] })).toContain('No work account is configured.');
     expect(page({ linked: [work({ linkStateUnavailable: true })] })).toContain('status unavailable');
   });
 
-  it('a link shows its address and time and an Unlink form; an unconfigured account that still holds a link is listed', () => {
+  it('a link shows its address and time and a Delete-this-sign-in form; an unconfigured account that still holds a link is listed', () => {
     const html = page({ linked: [work({ address: null, link: { address: XSS, linkedAt: now, updatedAt: now } })] });
     expect(html).toContain('<td>not configured</td>');
-    expect(html).toContain(`linked as <code>${XSS_ESCAPED}</code> since 2026-11-11 12:00:00 UTC`);
+    expect(html).toContain(`signed in as <code>${XSS_ESCAPED}</code> since 2026-11-11 12:00:00 UTC`);
     expect(html).toContain('value="linked-unlink"');
     expect(html).toContain('<input type="hidden" name="provider" value="m365">');
     expect(html).not.toContain('<script>alert');
@@ -783,7 +800,7 @@ describe('accounts page: the work sign-ins, the removed-mail switch and the limi
       expect(s).toContain('<input type="hidden" name="csrf" value="csrf-token"><input type="hidden" name="at" value="action-token">');
       expect(s).toContain(`<p id="mail-remove-note">${htmlEscape(REMOVED_MAIL_NOTE)}</p>`);
       expect(REMOVED_MAIL_NOTE).toBe('Drafts always go to Trash. Mail you explicitly ask to put in Trash still goes there, and the bridge never '
-        + 'deletes anything permanently. If Archive is chosen and your iCloud account has no Archive folder, removing is refused and nothing moves.');
+        + 'deletes anything permanently. If Archive is chosen and the account has no Archive folder, removing is refused and nothing moves.');
     });
 
     it('Trash: says so with the 30-day note and offers one button, to Archive, with no confirmation', () => {
@@ -909,5 +926,612 @@ describe('security page: the OAuth client\'s redirect URIs and the grant list (f
     expect(html).toMatch(/<h2>Grants<\/h2>\s*<p>No grants\.<\/p>/);
     expect(html.indexOf('id="grants-lag"')).toBeGreaterThan(html.indexOf('value="grants-revoke-all"'));
     expect(html.indexOf('id="grants-lag"')).toBeLessThan(html.indexOf('<h2>IP allowlist'));
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// S2: the pages that manage settings (Provider apps, the account editor, Policy, Changes, the confirm page) and the
+// management part of the Accounts page.
+
+const sw = (over: Partial<SwitchesView> = {}): SwitchesView => ({ enabled: true, read: true, write: true, send: true, readOnly: false, draftOnly: false, ...over });
+
+function panelAccount(over: Partial<PanelAccountView> = {}): PanelAccountView {
+  return {
+    id: XSS, label: XSS, app: XSS, appLabel: XSS, provider: 'google', switches: sw(), loginHint: XSS,
+    signIn: { state: 'signed-in', address: XSS, kind: 'personal', since: NOW, updatedAt: NOW, allowsMore: true, missing: true, carriesWrite: true, broken: true },
+    canSignIn: true, signInBlocked: XSS, allowlist: [XSS], caps: { send: 5, [XSS]: 1 },
+    ...over,
+  };
+}
+
+function manageView(over: Partial<AccountsManageView> = {}): AccountsManageView {
+  return {
+    panelAccounts: [panelAccount()], icloud: { switches: sw({ write: false }), ceiling: { read: true, write: true, send: false } }, hasApps: true,
+    leftovers: [{ account: XSS, provider: 'google', address: XSS }], panelOff: false, signedIn: { account: XSS, kind: 'organisation', extra: true },
+    ...over,
+  };
+}
+
+function appsView(over: Partial<AppsView> = {}): AppsView {
+  return {
+    ...frame(),
+    apps: [
+      { id: XSS, provider: 'microsoft', label: XSS, clientId: XSS, authority: XSS, secret: { state: 'stored', at: NOW }, usedBy: [XSS] },
+      { id: 'google', provider: 'google', label: 'Google', clientId: 'cid.apps.googleusercontent.com', authority: 'google', secret: { state: 'missing' }, usedBy: [] },
+    ],
+    redirectUri: XSS, unusedSecrets: 2, problems: [XSS],
+    ...over,
+  };
+}
+
+function editView(over: Partial<AccountEditView> = {}): AccountEditView {
+  return {
+    ...frame(), mode: 'edit', account: panelAccount(),
+    apps: [{ id: XSS, label: XSS, provider: 'google', secretStored: false }, { id: 'ms', label: 'Work', provider: 'microsoft', secretStored: true }],
+    icloud: { switches: null, ceiling: { read: true, write: false, send: false } },
+    capActions: ['send', 'drafts', XSS],
+    ...over,
+  };
+}
+
+function policyView(over: Partial<PolicyView> = {}): PolicyView {
+  return {
+    ...frame(), managed: false, allowlist: [XSS, 'friend@example.org'], caps: { send: 10, [XSS]: 2 }, sharedCalendars: [XSS],
+    accounts: [{ id: XSS, label: XSS, allowlist: [XSS], caps: { drafts: 3 } }, { id: 'plain', label: 'Plain', allowlist: null, caps: {} }],
+    capActions: ['send', 'drafts', 'deletes'], deploymentCaps: { deletes: 10, send: null }, problems: [XSS],
+    ...over,
+  };
+}
+
+function changesView(over: Partial<ChangesView> = {}): ChangesView {
+  return {
+    ...frame(),
+    rows: [
+      { rev: 12, at: NOW - 60_000, summary: XSS, undoOf: null, canUndo: true, head: true },
+      { rev: 11, at: NOW - 3_600_000, summary: 'Renamed an account', undoOf: 9, canUndo: true, head: false },
+      { rev: 10, at: NOW - 7_200_000, summary: 'Oldest one', undoOf: null, canUndo: false, head: false },
+    ],
+    page: { before: null, size: 25, older: 10 },
+    selected: { rev: 12, at: NOW, summary: XSS, lines: [{ what: XSS, before: XSS, after: null }, { what: 'Send allowlist', before: null, after: 'a@b.example' }] },
+    ...over,
+  };
+}
+
+function planView(over: Partial<PlanView> = {}): PlanView {
+  return {
+    ...frame(), section: 'policy', summary: XSS, direction: 'widen', hash: 'f'.repeat(64),
+    lines: [{ what: XSS, before: null, after: XSS }], fields: { edit: 'allow-add', scope: 'global', addresses: XSS, base: '3' },
+    secretAgain: false, stepUp: { challenge: XSS, rpId: 'bridge.test', allowCredentials: [{ id: XSS, type: 'public-key' }], userVerification: 'required' },
+    message: XSS, back: '/owner/policy',
+    ...over,
+  };
+}
+
+function cleanupView(over: Partial<RemoveCleanupView> = {}): RemoveCleanupView {
+  return { ...frame(), account: XSS, provider: 'microsoft', app: XSS, result: null, ...over };
+}
+
+/** Every POST form carries both tokens and posts to one of the owner's own endpoints. */
+function expectOwnerForms(html: string): void {
+  for (const f of postForms(html)) {
+    expect(f).toMatch(/action="\/owner\/(action|settings\/plan|settings\/apply|account\/remove-cleanup)"/);
+    expect(f).toContain(`<input type="hidden" name="csrf" value="${XSS_ESCAPED}">`);
+    expect(f).toContain(`<input type="hidden" name="at" value="${XSS_ESCAPED}">`);
+  }
+}
+
+/** No external resource, no external link, no inline handler, and every password input is empty. */
+function expectSelfContained(html: string): void {
+  expect(html).not.toMatch(/<(link|img|iframe|object|embed)\b/i);
+  expect(html).not.toMatch(/\b(src|href|action)="https?:/i);
+  expect(html).not.toMatch(/@import|url\(/);
+  for (const m of html.matchAll(/<input [^>]*type="password"[^>]*>/g)) expect(m[0]).toContain('value=""');
+}
+
+describe('S2 pages: the shared frame', () => {
+  const pages: [string, string, (n: string) => string][] = [
+    ['apps', 'Provider apps', (n) => appsPage(appsView(), n)],
+    ['accounts', 'account editor', (n) => accountEditPage(editView(), n)],
+    ['accounts', 'add an account', (n) => accountEditPage(editView({ mode: 'add', account: null }), n)],
+    ['accounts', 'iCloud switches', (n) => accountEditPage(editView({ mode: 'icloud', account: null }), n)],
+    ['accounts', 'clean-up', (n) => removeCleanupPage(cleanupView(), n)],
+    ['policy', 'Policy', (n) => policyPage(policyView(), n)],
+    ['changes', 'Changes', (n) => changesPage(changesView(), n)],
+    ['policy', 'confirm page', (n) => planPage(planView(), n)],
+    ['policy', 'refused change', (n) => planRefusedPage({ ...frame(), section: 'policy', reasons: [XSS], back: '/owner/policy' }, n)],
+    ['accounts', 'Accounts with management', (n) => accountsPage(accountsView({ manage: manageView() }), n)],
+  ];
+  for (const [section, name, render] of pages) {
+    it(`${name}: marks its section, nonce-only, every value escaped, forms carry both tokens, nothing external`, () => {
+      const nonce = newNonce();
+      const html = render(nonce);
+      expect(html).toContain(`data-section="${section}"`);
+      expect(html).toContain('<body data-page="owner"');
+      const nav = /<nav\b[^>]*>([\s\S]*?)<\/nav>/.exec(html)?.[1] ?? '';
+      expect(nav.match(/aria-current="page"/g)).toHaveLength(1);
+      expect(nav).toContain(`aria-current="page">${htmlEscape(OWNER_SECTIONS.find((s) => s.id === section)?.label ?? '')}</a>`);
+      expectNonceOnly(html, nonce);
+      expectEscaped(html);
+      expectOwnerForms(html);
+      expectSelfContained(html);
+      expect(html.match(/<meta name="referrer"[^>]*>/g)).toEqual(['<meta name="referrer" content="same-origin">']);
+    });
+  }
+});
+
+describe('Provider apps page', () => {
+  const page = (over: Partial<AppsView> = {}): string => appsPage(appsView({ csrf: 'c', actionToken: 'a', notice: null, ...over }), newNonce());
+
+  it('with data: one card per app, the secret only as the time it was stored, who signs in, who uses it', () => {
+    const html = page();
+    expect(html.match(/<article class="card" data-app=/g)).toHaveLength(2);
+    expect(html).toContain('<span data-secret="stored">Stored on 2026-11-18 12:00:00 UTC</span>');
+    expect(html).toContain('data-secret="missing"');
+    expect(html).toContain('<span class="badge attention">Secret missing</span>');
+    expect(html).toContain(`Only the organisation ${XSS_ESCAPED}`);
+    // An app in use cannot be removed; an unused one offers Remove through the confirm page.
+    expect(html).toContain('To remove this app, first remove the accounts that use it.');
+    expect(html).toMatch(/<form class="inline" method="post" action="\/owner\/settings\/plan">[^]*?name="edit" value="app-remove"[^]*?name="app" value="google"/);
+  });
+  it('the redirect address is shown exactly, with a Copy button, and appears in both how-tos', () => {
+    const html = page({ redirectUri: 'https://bridge.test/owner/link/callback' });
+    expect(html).toContain('<code id="redirect-uri">https:&#x2F;&#x2F;bridge.test&#x2F;owner&#x2F;link&#x2F;callback</code>');
+    expect(html).toContain('<button type="button" data-copy="redirect-uri" data-status="copy-status">Copy</button>');
+    for (const id of ['howto-google', 'howto-microsoft']) {
+      const block = new RegExp(`<details id="${id}">([\\s\\S]*?)</details>`).exec(html)?.[1] ?? '';
+      expect(block, id).toContain('bridge.test&#x2F;owner&#x2F;link&#x2F;callback');
+    }
+    expect(html).toContain('Publish app');
+    expect(html).toContain('Any Entra ID Tenant + Personal Microsoft accounts');
+  });
+  it('add forms: Google and Microsoft, a write-only secret field, Microsoft asks who may sign in', () => {
+    const html = page();
+    const google = /<form[^>]*id="add-google-app"[\s\S]*?<\/form>/.exec(html)?.[0] ?? '';
+    const microsoft = /<form[^>]*id="add-microsoft-app"[\s\S]*?<\/form>/.exec(html)?.[0] ?? '';
+    for (const f of [google, microsoft]) {
+      expect(f).toContain('action="/owner/settings/plan"');
+      expect(f).toContain('name="edit" value="app-put"');
+      expect(f).toContain('name="app" value=""');
+      expect(f).toMatch(/<input type="password" name="secret" value=""[^>]*required/);
+    }
+    expect(google).toContain('name="provider" value="google"');
+    expect(google).not.toContain('name="authority"');
+    expect(microsoft).toContain('name="provider" value="microsoft"');
+    expect(microsoft).toContain('<select name="authority">');
+    expect(microsoft).toContain('name="tenant"');
+    // A change form keeps the stored secret when left empty, and never shows it.
+    expect(html).toContain('Leave empty to keep the stored secret.');
+  });
+  it('unused secrets: a Delete button behind a confirmation, only when there are some', () => {
+    expect(page()).toMatch(/<form class="inline" method="post" action="\/owner\/action" data-confirm="[^"]+">[^]*?value="secrets-forget-unused"/);
+    expect(page({ unusedSecrets: 0 })).not.toContain('secrets-forget-unused');
+    expect(page({ unusedSecrets: null })).not.toContain('secrets-forget-unused');
+  });
+  it('empty: an empty state and both add forms; failed: unavailable, no add forms, the redirect address still shown', () => {
+    const empty = page({ apps: [], problems: [] });
+    expect(empty).toContain(`<div class="empty" id="apps-empty">${htmlEscape(NO_APPS_TEXT)}</div>`);
+    expect(empty).toContain('id="add-google-app"');
+    expect(empty).not.toContain('id="settings-problems"');
+    const failed = page({ apps: null });
+    expect(failed).toContain(`<p class="warn" id="apps-unavailable">${htmlEscape(APPS_UNAVAILABLE_TEXT)}</p>`);
+    expect(failed).not.toContain('id="add-google-app"');
+    expect(failed).toContain('id="redirect-uri"');
+  });
+  it('a missing or weak LINKED_TOKEN_KEY is said in a sentence with the command, on the apps and accounts pages, and nowhere else', () => {
+    const html = page({ tokenKeyMissing: true });
+    expect(html).toContain(`<p class="warn" id="token-key-missing">${htmlEscape(TOKEN_KEY_MISSING_TEXT)}</p>`);
+    expect(TOKEN_KEY_MISSING_TEXT).toContain('wrangler secret put LINKED_TOKEN_KEY');
+    expect(page()).not.toContain('token-key-missing');
+    expect(page({ tokenKeyMissing: false })).not.toContain('token-key-missing');
+    expect(accountsPage(accountsView({ notice: null, tokenKeyMissing: true }), newNonce())).toContain('id="token-key-missing"');
+    expect(accountEditPage(editView({ csrf: 'c', actionToken: 'a', notice: null, mode: 'add', tokenKeyMissing: true }), newNonce())).toContain('id="token-key-missing"');
+  });
+  it('the how-tos say what the provider facts say: who can register, where the redirect goes, the secret Value, its lifetime, the Google limits', () => {
+    const html = page();
+    const ms = /<details id="howto-microsoft">([\s\S]*?)<\/details>/.exec(html)?.[1] ?? '';
+    expect(ms).toContain('Default Directory');
+    expect(ms).toContain('Authentication → Add a platform');
+    expect(ms).toContain('no query string');
+    expect(ms).toContain('not the Secret ID');
+    expect(ms).toContain('at most 24 months');
+    expect(ms).toContain('refused this app’s client id or secret');
+    const g = /<details id="howto-google">([\s\S]*?)<\/details>/.exec(html)?.[1] ?? '';
+    expect(g).toContain('In production');
+    expect(g).toContain('7 days');
+    expect(g).toContain('no logo');
+    expect(g).toContain('unverified');
+    expect(g).toContain('OAuth client');
+    expect(g).toContain('at most 100 Google accounts');
+    for (const block of [ms, g]) expect(block).toContain('docs/DEPLOY.md, section 29');
+  });
+});
+
+describe('Accounts page: managing accounts (S2)', () => {
+  const page = (m: Partial<AccountsManageView> = {}, over: Partial<AccountsView> = {}): string =>
+    accountsPage(accountsView({ notice: null, csrf: 'c', actionToken: 'a', linked: undefined, accounts: [card({ id: 'work' }), card({ id: 'icloud' })],
+      manage: manageView({ panelAccounts: [panelAccount({ id: 'work', label: 'Work' })], signedIn: null, leftovers: [], ...m }), ...over }), newNonce());
+
+  it('a new account that has never signed in says so once, calmly, and points at the button', () => {
+    const html = page({}, {
+      accounts: [card({ id: 'work', status: { state: 'attention', reason: NOT_SIGNED_IN_TEXT } })],
+      manage: manageView({ panelAccounts: [panelAccount({ id: 'work', signIn: { state: 'none' } })], signedIn: null, leftovers: [] }),
+    });
+    expect(html.split(htmlEscape(NOT_SIGNED_IN_TEXT))).toHaveLength(2);
+    expect(html).not.toContain('class="reason"');
+    expect(html).toContain('<span class="badge attention">Not signed in yet</span>');
+    expect(html).not.toContain('Needs attention');
+    expect(NOT_SIGNED_IN_TEXT).toContain('normal for a new account');
+    expect(NOT_SIGNED_IN_TEXT).toContain('Sign in button');
+    expect(html).toContain('data-signin="full">Sign in</a>');
+    // Without a manage block (panel off) the card keeps its own sentence.
+    const bare = page({}, { accounts: [card({ id: 'work', status: { state: 'attention', reason: NOT_SIGNED_IN_TEXT } })], manage: undefined });
+    expect(bare).toContain(`<p class="reason">${htmlEscape(NOT_SIGNED_IN_TEXT)}</p>`);
+  });
+  it('a blocked first sign-in does not point at a button that is not there', () => {
+    const html = page({ panelAccounts: [panelAccount({ id: 'work', signIn: { state: 'none' }, canSignIn: false, signInBlocked: 'Its provider app is missing.' })] });
+    expect(html).toContain('signing in is not possible until this is fixed');
+    expect(html).not.toContain(htmlEscape(NOT_SIGNED_IN_TEXT));
+  });
+  it('configuration problems are sentences with the raw code beside them; an unknown code stays a code', () => {
+    const html = page({}, { problems: ['linked_token_key_missing', 'limit_send_per_day_invalid', 'something_new'] });
+    expect(html).toContain(`<li>${htmlEscape(TOKEN_KEY_MISSING_TEXT)} <span class="muted mono">linked_token_key_missing</span></li>`);
+    expect(html).toContain('LIMIT_SEND_PER_DAY');
+    expect(html).toContain('<li><code>something_new</code></li>');
+    expect(configProblemSentence('something_new')).toBeNull();
+  });
+  it('Add account, and per panel account: how it signs in, the switches in plain words, the sign-in state and its links', () => {
+    const html = page();
+    expect(html).toContain('<a class="button" href="/owner/account?new=1">Add an account</a>');
+    const work = /<article class="card" data-account="work">([\s\S]*?)<\/article>/.exec(html)?.[1] ?? '';
+    expect(work).toContain('data-manage="work"');
+    expect(work).toContain('Claude may read, write, send.');
+    expect(work).toContain(`Signed in as <strong>${XSS_ESCAPED}</strong> (personal account)`);
+    expect(work).toContain(htmlEscape(SIGN_IN_AGAIN_TEXT));
+    expect(work).toContain(htmlEscape(CARRIES_WRITE_TEXT));
+    expect(work).toContain('href="&#x2F;owner&#x2F;link&#x2F;start?account=work&amp;mode=full"');
+    expect(work).toContain('href="&#x2F;owner&#x2F;link&#x2F;start?account=work&amp;mode=readonly"');
+    expect(work).toContain('Sign in again read-only');
+    // One click switches it off, through the confirm page, keeping the other switches as they are.
+    expect(work).toMatch(/action="\/owner\/settings\/plan">[^]*?name="edit" value="account-switches"[^]*?name="account" value="work"[^]*?name="enabled" value="0"[^]*?name="write" value="1"/);
+    expect(work).toContain('href="/owner/account?id=work"');
+    // iCloud: a link to its switches.
+    expect(html).toContain('href="/owner/account?id=icloud"');
+    // The rules now point to the Policy page.
+    expect(html).toContain('id="rules-source"');
+  });
+  it('the sign-in states in plain words: none, missing permission, allows more, unavailable, blocked', () => {
+    const none = page({ panelAccounts: [panelAccount({ id: 'work', signIn: { state: 'none' } })] });
+    expect(none).toContain(htmlEscape(NOT_SIGNED_IN_TEXT));
+    expect(none).toContain('data-signin="full">Sign in</a>');
+    expect(none).not.toContain('data-signin="readonly"');
+    const missing = page({ panelAccounts: [panelAccount({ id: 'work', signIn: { state: 'signed-in', address: 'w@x.example', kind: null, since: NOW, updatedAt: NOW, allowsMore: true, missing: true, carriesWrite: false, broken: false } })] });
+    expect(missing).toContain(htmlEscape(MISSING_SCOPE_TEXT));
+    expect(missing).toContain(htmlEscape(ALLOWS_MORE_TEXT));
+    expect(missing).not.toContain('(personal account)');
+    const unavailable = page({ panelAccounts: [panelAccount({ id: 'work', signIn: { state: 'unavailable' } })] });
+    expect(unavailable).toContain('data-signin-state="unavailable"');
+    expect(unavailable).not.toContain('data-signin="full"');
+    const blocked = page({ panelAccounts: [panelAccount({ id: 'work', signIn: { state: 'none' }, canSignIn: false, signInBlocked: 'Its provider app is missing.' })] });
+    expect(blocked).toContain('Its provider app is missing.');
+    expect(blocked).not.toContain('/owner/link/start');
+  });
+  it('writing switched off keeps the stored sign-in, says it still carries write permission, offers a read-only sign-in', () => {
+    const html = page({ panelAccounts: [panelAccount({
+      id: 'work', switches: sw({ write: false, send: false }),
+      signIn: { state: 'signed-in', address: 'w@x.example', kind: 'organisation', since: NOW, updatedAt: NOW, allowsMore: true, missing: false, carriesWrite: true, broken: false },
+    })] });
+    expect(html).toContain('Claude may read.');
+    expect(html).toContain('(work or school account)');
+    expect(html).toContain(htmlEscape(CARRIES_WRITE_TEXT));
+    expect(html).toContain('Sign in again read-only');
+    // The account is not signed out: nothing on the page removes its sign-in.
+    expect(html).not.toContain('linked-unlink');
+    expect(html).not.toContain('remove-cleanup');
+  });
+  it('right after a sign-in: which account, the address and the kind, and an over-wide sign-in warning', () => {
+    const html = page({ signedIn: { account: 'work', kind: 'organisation', extra: true } });
+    expect(html).toMatch(/<p class="notice" id="signed-in" data-account="work">Work: signed in as [^<]*\. It is a work or school account\. /);
+    expect(html).toContain(htmlEscape(ALLOWS_MORE_TEXT));
+  });
+  it('a panel account the configuration does not list still gets a card; leftovers of a removed account offer the clean-up', () => {
+    const html = page({ panelAccounts: [panelAccount({ id: 'off-acct', label: 'Off', switches: sw({ enabled: false }) })], leftovers: [{ account: 'gone', provider: 'google', address: 'g@x.example' }] });
+    expect(html).toContain('data-account="off-acct"');
+    expect(html).toContain('Switched off: Claude cannot use this account.');
+    expect(html).toContain('name="enabled" value="1"');
+    expect(html).toMatch(/<li data-leftover="gone">[^]*?<form class="inline" method="post" action="\/owner\/account\/remove-cleanup">[^]*?name="account" value="gone"/);
+  });
+  it('right after a sign-in as another address than the hint: says so prominently (case-insensitive; only with a hint) (A-7)', () => {
+    const signedIn = (address: string, loginHint: string | null): string => page({
+      signedIn: { account: 'work', kind: null, extra: false },
+      panelAccounts: [panelAccount({ id: 'work', label: 'Work', loginHint,
+        signIn: { state: 'signed-in', address, kind: null, since: NOW, updatedAt: NOW, allowsMore: false, missing: false, carriesWrite: false, broken: false } })],
+    });
+    const other = signedIn('someone@else.example', 'me@work.example');
+    expect(other).toContain('<p class="warn" id="signed-in-other" data-account="work"><strong>You signed in as someone@else.example, but this account was set up for me@work.example. If that is not the address you meant: open this account, choose “Remove this account”, run the clean-up it then offers (“Delete the stored sign-in and data”), and add the account again.</strong></p>');
+    expect(signedIn('Me@Work.Example', 'me@work.example')).not.toContain('id="signed-in-other"');
+    expect(signedIn('someone@else.example', null)).not.toContain('id="signed-in-other"');
+    expect(signedIn(XSS, 'me@work.example')).toContain(XSS_ESCAPED);
+    expect(signedIn(XSS, 'me@work.example')).not.toContain('<script>alert');
+    expect(hintMismatchText(panelAccount({ loginHint: 'a@b.example', signIn: { state: 'none' } }))).toBeNull();
+  });
+  it('how an account signs in: the app’s label once when it is the provider’s name, else provider · label (A-10)', () => {
+    expect(signsInThrough({ provider: 'google', appLabel: 'Google' })).toBe('Google');
+    expect(signsInThrough({ provider: 'google', appLabel: 'google ' })).toBe('google ');
+    expect(signsInThrough({ provider: 'microsoft', appLabel: 'Work tenant' })).toBe('Microsoft · Work tenant');
+    expect(signsInThrough({ provider: 'google', appLabel: null })).toContain('its app is missing');
+    const html = page({ panelAccounts: [panelAccount({ id: 'work', label: 'Work', provider: 'google', appLabel: 'Google' })] });
+    expect(html).toContain('<p class="sub">Signs in through: Google</p>');
+    expect(html).not.toContain('Google · Google');
+  });
+  it('settings that cannot be read for sure: no leftovers and no clean-up offered, and the page says why (A-2)', () => {
+    const html = page({ leftovers: null, leftoversUnknown: true });
+    expect(html).toContain(`<p class="warn" id="leftovers-unknown">${htmlEscape(LEFTOVERS_UNKNOWN_TEXT)}</p>`);
+    expect(html).not.toContain('remove-cleanup');
+    expect(page({ leftovers: [] })).not.toContain('id="leftovers-unknown"');
+  });
+  it('no app yet: points to Provider apps; settings unreadable: says so; panel off: nothing to manage', () => {
+    expect(page({ hasApps: false })).toContain('id="add-account-hint"');
+    expect(page({ hasApps: false })).not.toContain('href="/owner/account?new=1"');
+    const failed = page({ panelAccounts: null, leftovers: null, hasApps: null });
+    expect(failed).toContain('id="panel-accounts-unavailable"');
+    expect(failed).toContain('Rules for every account');
+    const off = page({ panelOff: true });
+    expect(off).toContain(htmlEscape(PANEL_OFF_TEXT));
+    expect(off).not.toContain('data-manage=');
+    expect(off).not.toContain('/owner/settings/plan');
+  });
+});
+
+describe('the account editor', () => {
+  const page = (over: Partial<AccountEditView> = {}): string => accountEditPage(editView({ csrf: 'c', actionToken: 'a', notice: null, ...over }), newNonce());
+
+  it('add: every switch on by default, a note that sends to others become drafts, the apps to choose from', () => {
+    const html = page({ mode: 'add', account: null });
+    const form = /<form[^>]*id="add-account-form"[\s\S]*?<\/form>/.exec(html)?.[0] ?? '';
+    expect(form).toContain('action="/owner/settings/plan"');
+    expect(form).toContain('name="edit" value="account-add"');
+    for (const k of ['enabled', 'read', 'write', 'send']) expect(form, k).toContain(`name="${k}" value="1" checked>`);
+    for (const k of ['readOnly', 'draftOnly']) expect(form, k).toMatch(new RegExp(`name="${k}" value="1">`));
+    expect(form).toContain(htmlEscape(NEW_ACCOUNT_DRAFTS_TEXT));
+    expect(form).toContain('(no client secret stored yet)');
+    expect(form).toContain('<option value="ms">Work (Microsoft)</option>');
+    expect(page({ mode: 'add', account: null, apps: [] })).toContain('id="no-apps"');
+    expect(page({ mode: 'add', account: null, apps: null })).toContain('id="apps-unavailable"');
+  });
+  it('edit: rename, switches, hint, own allowlist, own limits and remove, each through the confirm page', () => {
+    const html = page({ account: panelAccount({ id: 'work', allowlist: null }) });
+    for (const edit of ['account-rename', 'account-switches', 'account-hint', 'allow-own', 'caps-set', 'account-remove']) {
+      expect(html, edit).toContain(`name="edit" value="${edit}"`);
+    }
+    expect(html).toContain('This account uses the global send allowlist');
+    expect(html).toContain('name="on" value="1"');
+    expect(html).toContain('Turn writing and sending off');
+    expect(html).toContain('name="cap-send" value="5"');
+    expect(html).toContain('name="cap-drafts" value=""');
+    expect(html).toContain('withdraws the sign-in at Google');
+  });
+  it('edit: the app’s label is shown once when it is the provider’s name (A-10)', () => {
+    const html = page({ account: panelAccount({ id: 'work', provider: 'google', appLabel: 'Google' }) });
+    expect(html).toContain('<code>work</code> · Google</p>');
+    expect(html).not.toContain('Google · Google');
+  });
+  it('edit with its own list: each address with Remove, an add form, and the way back to the global list', () => {
+    const html = page({ account: panelAccount({ id: 'work', allowlist: ['a@x.example', 'b@x.example'], provider: 'microsoft' }) });
+    expect(html.match(/name="edit" value="allow-remove"/g)).toHaveLength(2);
+    expect(html).toContain('name="scope" value="work"');
+    expect(html).toContain('name="edit" value="allow-add"');
+    expect(html).toContain('name="on" value="0"');
+    expect(html).toContain(htmlEscape(MICROSOFT_WITHDRAW_TEXT));
+    const empty = page({ account: panelAccount({ id: 'work', allowlist: [] }) });
+    expect(empty).toContain('Empty: every email of this account is saved as a draft.');
+  });
+  it('iCloud: what the deployment allows, a capped switch says so, unmanaged says the deployment applies', () => {
+    const html = page({ mode: 'icloud', account: null });
+    expect(html).toContain('id="icloud-ceiling"');
+    expect(html).toContain('The deployment does not allow this, so it stays off.');
+    expect(html).toContain('id="icloud-unmanaged"');
+    expect(html).toContain('name="edit" value="icloud-switches"');
+    expect(page({ mode: 'icloud', account: null, icloud: null })).toContain('id="account-unavailable"');
+  });
+  it('an account that cannot be read says so and offers the way back', () => {
+    const html = page({ account: null });
+    expect(html).toContain('id="account-unavailable"');
+    expect(html).not.toContain('/owner/settings/plan');
+  });
+});
+
+describe('the clean-up after removing an account', () => {
+  const page = (over: Partial<RemoveCleanupView> = {}): string => removeCleanupPage(cleanupView({ csrf: 'c', actionToken: 'a', ...over }), newNonce());
+  it('before: one button that posts the account and its app; Microsoft says how to withdraw the app', () => {
+    const html = page({ account: 'work', app: 'ms' });
+    expect(html).toMatch(/<form method="post" action="\/owner\/account\/remove-cleanup" id="cleanup-form">[^]*?name="account" value="work"[^]*?name="app" value="ms"/);
+    expect(html).toContain(htmlEscape(MICROSOFT_WITHDRAW_TEXT));
+    expect(page({ app: null })).not.toContain('name="app"');
+  });
+  it('after: what was deleted in plain words, and whether Google withdrew the sign-in', () => {
+    const counts = { links: 1, circuits: 0, index: 0, quotas: 3, cache: 2, idempotency: 1, secrets: 0 };
+    const g = page({ account: 'work', provider: 'google', result: { counts, revoked: true } });
+    expect(g).toContain('1 stored sign-in, 3 daily counters, 2 cached items, 1 remembered request');
+    expect(g).toContain('id="revoked"');
+    expect(page({ provider: 'google', result: { counts, revoked: false } })).toContain('id="revoke-failed"');
+    expect(page({ provider: 'google', result: { counts: { links: 0 }, revoked: null } })).toContain('nothing (there was nothing stored)');
+    expect(page({ result: { counts, revoked: null } })).toContain('id="microsoft-withdraw"');
+  });
+  it('after: a Google sign-in another account here shares is not withdrawn, and the page says why (A-8)', () => {
+    const html = page({ account: 'work', provider: 'google', result: { counts: { links: 1 }, revoked: 'shared' } });
+    expect(html).toContain(`<p class="notice" id="revoke-shared">${htmlEscape(REVOKE_SHARED_TEXT)}</p>`);
+    expect(REVOKE_SHARED_TEXT).toBe('Not withdrawn at Google, because another account here uses the same Google sign-in.');
+    expect(html).not.toContain('id="revoke-failed"');
+    expect(html).not.toContain('id="revoked"');
+    expect(html).toContain('1 stored sign-in');
+  });
+});
+
+describe('Policy page', () => {
+  const page = (over: Partial<PolicyView> = {}): string => policyPage(policyView({ csrf: 'c', actionToken: 'a', notice: null, ...over }), newNonce());
+  it('unmanaged: says the deployment applies now; the allowlist with Remove each, add, limits, shared calendars', () => {
+    const html = page();
+    expect(html).toContain(htmlEscape(POLICY_UNMANAGED_TEXT));
+    expect(html.match(/name="edit" value="allow-remove"/g)).toHaveLength(2);
+    expect(html).toContain('name="scope" value="global"');
+    expect(html).toContain('id="allowlist-add"');
+    expect(html).toContain('name="cap-send" value="10"');
+    expect(html).toContain('name="cap-deletes" value=""');
+    expect(html).toContain('id="deployment-caps"');
+    expect(html).toContain('Deletes per day: 10');
+    expect(html).toContain('name="edit" value="calendar-remove"');
+    expect(html).toContain('id="calendar-add"');
+    expect(html).toContain('id="account-lists"');
+    expect(html).toContain('href="/owner/account?id=');
+    expect(page({ managed: true })).not.toContain('id="policy-unmanaged"');
+  });
+  it('empty lists read in plain words; failed parts say unavailable and the rest renders', () => {
+    const empty = page({ allowlist: [], sharedCalendars: [], accounts: [], problems: [] });
+    expect(empty).toContain(htmlEscape(ALLOWLIST_EMPTY_TEXT));
+    expect(empty).toContain('None: Claude may change only your own calendars.');
+    expect(empty).toContain('No account has its own list or limits.');
+    const failed = page({ allowlist: null, caps: null, sharedCalendars: null, accounts: null });
+    for (const id of ['allowlist-unavailable', 'caps-unavailable', 'calendars-unavailable', 'account-lists-unavailable']) expect(failed, id).toContain(`id="${id}"`);
+    expect(failed).toContain('<h2>Daily limits</h2>');
+  });
+  it('a deployment ceiling over a list is said in plain words, with the listed entries it keeps out; no ceiling, no words', () => {
+    const none = page({ managed: true, allowlist: ['boss@corp.example'], sharedCalendars: ['k1.L2NhbC9hLw'] });
+    expect(none).not.toContain('id="allowlist-ceiling"');
+    expect(none).not.toContain('id="calendars-ceiling"');
+    expect(page({ managed: true, ceilings: { recipients: null, calendars: null } })).not.toContain('-ceiling"');
+    // Present: the rule; the entries outside the ceiling are named as not in effect.
+    const both = page({ managed: true, allowlist: ['boss@corp.example', 'friend@example.org'], sharedCalendars: ['k1.L2NhbC9hLw', 'k1.L2NhbC9iLw'],
+      ceilings: { recipients: ['boss@corp.example'], calendars: ['k1.L2NhbC9hLw', 'k1.L2NhbC9iLw'] } });
+    const recips = /<p class="warn" id="allowlist-ceiling">([\s\S]*?)<\/p>/.exec(both)?.[1] ?? '';
+    expect(recips).toContain(htmlEscape(RECIPIENTS_CEILING_TEXT));
+    expect(recips).toContain(`${htmlEscape(CEILING_OUTSIDE_TEXT)} <code>friend@example.org</code>`);
+    expect(recips).not.toContain('boss@corp.example');
+    expect(both).toContain(`<p class="muted" id="calendars-ceiling">${htmlEscape(CALENDARS_CEILING_TEXT)}</p>`);
+    // Present and empty: nobody, whatever the list holds.
+    const empty = page({ managed: true, ceilings: { recipients: [], calendars: [] } });
+    expect(empty).toContain(`<p class="warn" id="allowlist-ceiling">${htmlEscape(RECIPIENTS_CEILING_EMPTY_TEXT)}</p>`);
+    expect(empty).toContain(`<p class="warn" id="calendars-ceiling">${htmlEscape(CALENDARS_CEILING_EMPTY_TEXT)}</p>`);
+    // Escaped like every value.
+    expect(page({ allowlist: [XSS], ceilings: { recipients: ['a@b.example'], calendars: null } })).toContain(`<code>${XSS_ESCAPED}</code>`);
+  });
+});
+
+describe('Changes page', () => {
+  const page = (over: Partial<ChangesView> = {}): string => changesPage(changesView({ csrf: 'c', actionToken: 'a', notice: null, ...over }), newNonce());
+  it('who-what-when, Undo where allowed (never for the oldest kept), details, and older changes', () => {
+    const html = page();
+    expect(html.match(/name="edit" value="undo"/g)).toHaveLength(2);
+    expect(html).toMatch(/name="rev" value="12"><button type="submit">Undo<\/button>/);
+    expect(html).toMatch(/name="rev" value="11"><button type="submit">Go back to before this change<\/button>/);
+    expect(html).not.toContain('name="rev" value="10"');
+    expect(html).toContain('(undid change 9)');
+    expect(html).toContain('href="&#x2F;owner&#x2F;changes?rev=11"');
+    expect(html).toContain('href="&#x2F;owner&#x2F;changes?before=10">Older changes</a>');
+    expect(html).not.toContain('Newest changes');
+    expect(page({ page: { before: 10, size: 25, older: null } })).toContain('<a href="/owner/changes">Newest changes</a>');
+  });
+  it('a readable diff of the selected change; a diff that cannot be worked out says so', () => {
+    const html = page();
+    expect(html).toContain('<h2 id="change-details">Change #12</h2>');
+    expect(html).toContain('<table class="stack" id="diff">');
+    expect(html).toContain('<span class="muted">(none)</span>');
+    expect(html).toContain('a@b.example');
+    expect(page({ selected: { rev: 3, at: NOW, summary: 's', lines: null } })).toContain(htmlEscape(DIFF_UNAVAILABLE_TEXT));
+  });
+  it('empty and failed', () => {
+    expect(page({ rows: [], selected: null })).toContain(htmlEscape(CHANGES_EMPTY_TEXT));
+    const failed = page({ rows: null, selected: null });
+    expect(failed).toContain(htmlEscape(CHANGES_UNAVAILABLE_TEXT));
+    expect(failed).not.toContain('class="pager"');
+  });
+});
+
+describe('the confirm page of a change', () => {
+  const page = (over: Partial<PlanView> = {}): string => planPage(planView({ csrf: 'c', actionToken: 'a', notice: null, ...over }), newNonce());
+  const confirmForm = (html: string): string => /<form method="post" action="\/owner\/settings\/apply" id="confirm-change"[\s\S]*?<\/form>/.exec(html)?.[0] ?? '';
+
+  it('a change that restricts: says no passkey is needed, posts the same edit with the hash, saves without a ceremony', () => {
+    const html = page({ direction: 'narrow', stepUp: null, message: null });
+    expect(html).toContain(htmlEscape(NARROW_TEXT));
+    const f = confirmForm(html);
+    expect(f).not.toContain('data-stepup');
+    expect(f).not.toContain('name="stepup"');
+    expect(f).toContain(`name="hash" value="${'f'.repeat(64)}"`);
+    expect(f).toContain('name="edit" value="allow-add"');
+    expect(f).toContain('name="base" value="3"');
+    expect(f).toContain('<button type="submit">Save this change</button>');
+    expect(html).toContain('<a href="&#x2F;owner&#x2F;policy">Cancel: change nothing</a>');
+    expect(html).toContain('Nothing has been saved yet.');
+  });
+  it('a change that lets Claude do more: says so, carries the passkey options as data, and an empty stepup field', () => {
+    const html = page();
+    expect(html).toContain(htmlEscape(WIDEN_TEXT));
+    const f = confirmForm(html);
+    const attr = /data-stepup="([^"]*)"/.exec(f)?.[1] ?? '';
+    expect(JSON.parse(unescapeHtml(attr))).toEqual(planView().stepUp);
+    expect(f).toContain('<input type="hidden" name="stepup" value="">');
+    expect(f).toContain('Confirm with passkey and save');
+    expect(html).toContain('id="stepup-status"');
+    expect(html).toContain(`<p class="warn" id="plan-message">${XSS_ESCAPED}</p>`);
+  });
+  it('a change that stores a client secret asks for it again in an empty password field; the page never holds it', () => {
+    const html = page({ secretAgain: true, fields: { edit: 'app-put', app: 'google', provider: 'google', label: 'G', clientId: 'id', authority: 'google', tenant: '', secretSet: '1', base: '0' } });
+    expect(html).toContain(htmlEscape(SECRET_AGAIN_TEXT));
+    expect(confirmForm(html)).toMatch(/<input type="password" name="secret" value=""[^>]*required/);
+    expect(confirmForm(html)).toContain('name="secretSet" value="1"');
+  });
+  it('narrow only because a deployment ceiling keeps out what it adds: says that (not "only restricts") and names the entries', () => {
+    const html = page({ direction: 'narrow', stepUp: null, message: null, ceilingKept: ['friend@example.org', XSS] });
+    expect(html).not.toContain(htmlEscape(NARROW_TEXT));
+    expect(html).toContain(`<p class="warn" id="plan-direction" data-direction="narrow" data-reason="ceiling">${htmlEscape(CEILING_NARROW_TEXT)} <code>friend@example.org</code> <code>${XSS_ESCAPED}</code></p>`);
+    expect(confirmForm(html)).not.toContain('data-stepup');
+    // Nothing kept out: the plain restricting text.
+    expect(page({ direction: 'narrow', stepUp: null, ceilingKept: [] })).toContain(htmlEscape(NARROW_TEXT));
+    // A widening change that also adds something a ceiling keeps out: still the passkey text, plus a note naming it.
+    const widen = page({ ceilingKept: ['friend@example.org'] });
+    expect(widen).toContain(htmlEscape(WIDEN_TEXT));
+    expect(widen).toContain(`<p class="muted" id="plan-ceiling">${htmlEscape(CEILING_KEPT_TEXT)} <code>friend@example.org</code></p>`);
+    expect(page()).not.toContain('id="plan-ceiling"');
+  });
+  it('changes the lines do not show are said plainly above the confirm button; none, nothing said (A-6)', () => {
+    const html = page({ unlisted: 3 });
+    const at = html.indexOf('id="plan-unlisted"');
+    expect(at).toBeGreaterThan(html.indexOf('id="plan-lines"'));
+    expect(at).toBeLessThan(html.indexOf('id="confirm-change"'));
+    expect(html).toContain(`<p class="warn" id="plan-unlisted" data-unlisted="3">${htmlEscape(unlistedText(3))}</p>`);
+    expect(unlistedText(3)).toBe('This also changes 3 other settings that are not listed here. Saving saves them too. If you did not expect that, cancel.');
+    expect(unlistedText(1)).toBe('This also changes 1 other setting that is not listed here. Saving saves it too. If you did not expect that, cancel.');
+    for (const n of [undefined, 0, -1, Number.NaN]) expect(page({ unlisted: n }), String(n)).not.toContain('id="plan-unlisted"');
+  });
+  it('removing an account: the confirm page says a clean-up step follows and what it deletes (A-10)', () => {
+    const g = page({ direction: 'narrow', stepUp: null, removal: { provider: 'google' } });
+    expect(g).toContain(`<p id="plan-removal">${htmlEscape(removalFollowsText('google'))}</p>`);
+    expect(removalFollowsText('google')).toBe('After you save, one more step follows: Pyramid deletes this account’s stored sign-in, its daily counters and the data it cached for it, and withdraws the sign-in at Google.');
+    expect(removalFollowsText('microsoft')).not.toContain('Google');
+    expect(page()).not.toContain('id="plan-removal"');
+    expect(page({ removal: null })).not.toContain('id="plan-removal"');
+  });
+  it('the lines: what, before and after; no line says there is no visible difference', () => {
+    expect(page()).toContain('<table class="stack" id="plan-lines">');
+    expect(page({ lines: [] })).toContain('No visible difference.');
+  });
+  it('a refused change lists the reasons and goes back', () => {
+    const html = planRefusedPage({ ...frame({ csrf: 'c', actionToken: 'a', notice: null }), section: 'apps', reasons: ['First reason', XSS], back: '/owner/apps' }, newNonce());
+    expect(html).toContain('<h1>This change cannot be made</h1>');
+    expect(html).toContain('<li>First reason</li>');
+    expect(html).toContain('<a href="&#x2F;owner&#x2F;apps">Back</a>');
+    expect(html).not.toContain('/owner/settings/apply');
+  });
+});
+
+describe('the inline script: step-up and copy (S2)', () => {
+  it('runs the passkey ceremony for a widening change and submits the answer as a normal form field, never as markup', () => {
+    const js = WEBAUTHN_HELPERS_JS;
+    expect(js).toContain("byId('confirm-change')");
+    expect(js).toContain("readJsonAttr(form, 'data-stepup')");
+    expect(js).toContain('field.value = JSON.stringify({ challenge: options.challenge, assertion: assertionJSON(cred) })');
+    expect(js).toContain('form.submit()');
+    expect(js).toContain('navigator.clipboard.writeText');
+    expect(js).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
   });
 });

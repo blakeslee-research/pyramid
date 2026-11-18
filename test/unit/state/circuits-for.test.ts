@@ -80,6 +80,32 @@ describeBoth('per-account circuits (schema v4)', (make) => {
     expect((await state.healthFor(['m365']))[0]).toMatchObject({ lastOkAt: t0 + 2000, lastErrorCode: 'upstream_auth_failed', lastErrorAt: t0 + 1000 });
   });
 
+  it("app_rejected (S2 fix pass) records 'app_credentials_rejected' and its time only: no breaker count, lastOkAt kept, a later ok supersedes it", async () => {
+    const { state, clock } = await make();
+    const t0 = clock.now();
+    // A first note on a new row: closed, nothing counted.
+    expect(await state.noteAuthFor('gmail', 'app_rejected', 'fp')).toEqual(CLOSED);
+    expect(await state.healthFor(['gmail'])).toEqual([{ account: 'gmail', circuit: CLOSED, lastOkAt: null, lastErrorCode: 'app_credentials_rejected', lastErrorAt: t0 }]);
+    clock.advance(1000);
+    await state.noteAuthFor('m365', 'ok', 'fp');
+    await state.noteAuthFor('m365', 'failed', 'fp');
+    await state.noteAuthFor('m365', 'failed', 'fp');
+    clock.advance(1000);
+    // Two failures counted; app_rejected never makes it three (the breaker stays shut) and keeps lastOkAt.
+    for (let i = 0; i < 5; i++) expect(await state.noteAuthFor('m365', 'app_rejected', 'other-fp')).toEqual({ open: false, consecutiveFailures: 2, openedAt: null });
+    expect((await state.healthFor(['m365']))[0]).toMatchObject({ lastOkAt: t0 + 1000, lastErrorCode: 'app_credentials_rejected', lastErrorAt: t0 + 2000 });
+    // The fingerprint was not replaced: the next failure with the old one continues the count.
+    expect(await state.noteAuthFor('m365', 'failed', 'fp')).toMatchObject({ open: true, consecutiveFailures: 3 });
+    clock.advance(1000);
+    await state.noteAuthFor('gmail', 'ok', 'fp');
+    expect((await state.healthFor(['gmail']))[0]).toMatchObject({ lastOkAt: t0 + 3000, lastErrorCode: 'app_credentials_rejected', lastErrorAt: t0 });
+    // icloud: health only, today's breaker untouched.
+    expect(await state.noteAuthFor('icloud', 'app_rejected', 'fp')).toEqual(CLOSED);
+    expect((await state.getControl()).circuit).toEqual(CLOSED);
+    await expectInvalid(state.noteAuthFor('m365', 'app-rejected' as 'ok', 'fp'));
+    await expectInvalid(state.noteAuthFor('m365', 'app_rejected', ''));
+  });
+
   it("one account's failures never open another's breaker, nor icloud's", async () => {
     const { state } = await make();
     await fails(state, 'm365', 'fp', 3);

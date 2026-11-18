@@ -281,3 +281,75 @@ describe('imapCoreWorld: the IMAP world as a core world', () => {
     await f.end();
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S2: write mode of the bearer handles (writable, method/body/bodyType forwarding, the call state the draft inspectors read,
+// a real write count); read mode refuses every write route before the transport.
+
+describe('fakeBearerHandles in write mode', () => {
+  const RAW = 'From: owner@work.example\r\nTo: friend@example.org\r\nSubject: Plan\r\nMessage-ID: <w@work.example>\r\n\r\nHello\r\n';
+
+  it('a Graph draft reaches the provider only as the exact base64 of what the call composed; any other body is refused before the transport', async () => {
+    const server = scriptedGraphServer(GRAPH_MAIL_SEED);
+    const f = fakeBearerHandles(graphMail, { server, recorder: null, mode: 'write' });
+    const other = await caught(f.handles.http({ route: 'draft-create', method: 'POST', path: '/v1.0/me/messages', body: btoa(RAW) }));
+    expect([other.code, other.detail.reason]).toEqual(['internal', 'inspector_refused']);   // nothing composed yet
+    expect(f.world.writeRequests()).toBe(0);
+    const m = f.world.composeDraft(RAW);
+    expect([m.mode, m.messageIdHeader, m.from, m.envelopeRecipients]).toEqual(['draft', '<w@work.example>', 'owner@work.example', ['friend@example.org']]);
+    const res = await f.handles.http({ route: 'draft-create', method: 'POST', path: '/v1.0/me/messages', body: btoa(RAW) });
+    expect(res.status).toBe(201);
+    expect(f.world.writeRequests()).toBe(1);
+    expect(f.world.createdDrafts().map((d) => d.raw)).toEqual([RAW]);
+    const changed = await caught(f.handles.http({ route: 'draft-create', method: 'POST', path: '/v1.0/me/messages', body: btoa(`${RAW} `) }));
+    expect(changed.detail.reason).toBe('inspector_refused');
+    expect(f.world.writeRequests()).toBe(1);
+    await f.end();
+  });
+
+  it('a Gmail draft may carry only a thread id the connector\'s threadRef answered in this call (read from the connector\'s answers)', async () => {
+    const server = scriptedGmailServer(GMAIL_MAIL_SEED);
+    const f = fakeBearerHandles(gmailMail, { server, recorder: null, mode: 'write' });
+    f.world.composeDraft(RAW);
+    const raw = btoa(RAW).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const draft = (thread: string): ReturnType<typeof f.handles.http> => f.handles.http({
+      route: 'draft-create', method: 'POST', path: '/gmail/v1/users/me/drafts', body: JSON.stringify({ message: { raw, threadId: thread } }),
+    });
+    expect((await caught(draft('18c2f0a1b2c3d401'))).detail.reason).toBe('inspector_refused');
+    f.recordAnswer({ method: 'threadRef', threw: false, value: '18c2f0a1b2c3d401' });
+    expect((await draft('18c2f0a1b2c3d401')).status).toBe(200);
+    expect((await caught(draft('18c2f0a1b2c3d402'))).detail.reason).toBe('inspector_refused');
+    expect(f.world.createdDrafts().map((d) => d.threadId)).toEqual(['18c2f0a1b2c3d401']);
+    await f.end();
+  });
+
+  // S2 (review finding C-2): the kit's read call is now built as production builds one for a writable binding, so its write
+  // route is refused as internal{route_refused} (write_in_read_call); it was disabled{read_only}, which production answers
+  // only for a binding that may not write (`writable: false`, the second half).
+  it('write routes in read mode are refused by the handle as production refuses them, and no write ever reaches the provider', async () => {
+    for (const [decl, server, route, method, path, body] of [
+      [graphMail, scriptedGraphServer(GRAPH_MAIL_SEED), 'message-flags', 'PATCH', '/v1.0/me/messages/AAMkMsg0002', '{"isRead":true}'],
+      [gmailMail, scriptedGmailServer(GMAIL_MAIL_SEED), 'message-trash', 'POST', '/gmail/v1/users/me/messages/18c2f0a1b2c3d402/trash', undefined],
+    ] as const) {
+      const f = fakeBearerHandles(decl, { server, recorder: null });
+      const e = await caught(f.handles.http({ route, method, path, ...(body !== undefined ? { body } : {}) }));
+      expect([e.code, e.detail.reason]).toEqual(['internal', 'route_refused']);
+      expect(JSON.parse(f.logs.at(-1)!).reason).toBe('write_in_read_call');
+      expect([f.world.writeRequests(), f.world.upstreamRequests()]).toEqual([0, 0]);
+      await f.end();
+    }
+  });
+
+  it('a read call of a binding that may not write (writable: false) refuses a write route as disabled{read_only}, as production does', async () => {
+    for (const [decl, server, route, method, path, body] of [
+      [graphMail, scriptedGraphServer(GRAPH_MAIL_SEED), 'message-flags', 'PATCH', '/v1.0/me/messages/AAMkMsg0002', '{"isRead":true}'],
+      [gmailMail, scriptedGmailServer(GMAIL_MAIL_SEED), 'message-trash', 'POST', '/gmail/v1/users/me/messages/18c2f0a1b2c3d402/trash', undefined],
+    ] as const) {
+      const f = fakeBearerHandles(decl, { server, recorder: null, writable: false });
+      const e = await caught(f.handles.http({ route, method, path, ...(body !== undefined ? { body } : {}) }));
+      expect([e.code, e.detail.reason]).toEqual(['disabled', 'read_only']);
+      expect([f.world.writeRequests(), f.world.upstreamRequests()]).toEqual([0, 0]);
+      await f.end();
+    }
+  });
+});

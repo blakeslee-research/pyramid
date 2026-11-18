@@ -3,9 +3,9 @@
 //  1. a REFERENCE mail connector passes every mail case, through the real runner, for both IMAP declarations
 //     (`icloud-mail` and `imap`);
 //  2. the cases can FAIL, in two senses that are not the same and are stated apart: (a) a connector whose every method
-//     refuses fails every mail case that runs (of the 90 mail cases - 61 IMAP, 12 of every world, 17 HTTP - an IMAP
-//     declaration runs 73 and fails 72, the capability-gated one skipped; a bearer declaration runs 29 and fails 28, all
-//     but mail.http.original-refused, which a refusal satisfies) - but each for that
+//     refuses fails every mail case that runs (of the 103 mail cases - 61 IMAP, 12 of every world, 30 HTTP - an IMAP
+//     declaration runs 73 and fails 72, the capability-gated one skipped; a bearer declaration runs 42 and fails 42 (Graph: 41, all
+//     but mail.http.thread-ref, which a connector without threadRef satisfies) - but each for that
 //     refusal, which proves only that no case passes vacuously, not that its own check has teeth; (b) each deliberately
 //     broken variant of the reference connector fails the case written for its flaw, for a PINNED reason (the start of
 //     that case's failure message), and the exact set of cases it fails is pinned. (b) covers the cases listed in FLAWS;
@@ -455,8 +455,11 @@ const MAIL_CASE_IDS: readonly string[] = [
   'mail.fetch.attachment', 'mail.fetch.get', 'mail.fetch.get-not-found', 'mail.fetch.get-partial', 'mail.fetch.get-size-fetch',
   'mail.fetch.missing-mailbox', 'mail.fetch.original', 'mail.fetch.stale', 'mail.http.attachment', 'mail.http.get-raw', 'mail.http.get-rebuilt',
   'mail.http.header-canary', 'mail.http.list', 'mail.http.malformed', 'mail.http.no-token', 'mail.http.nothing-after-failure',
-  'mail.http.original-refused', 'mail.http.oversized', 'mail.http.paging-links', 'mail.http.redirect', 'mail.http.resolve', 'mail.http.search',
-  'mail.http.slow-deadline', 'mail.http.status-absent-sites', 'mail.http.status-mapping', 'mail.list.counts-at-most-200',
+  'mail.http.original', 'mail.http.oversized', 'mail.http.paging-links', 'mail.http.redirect', 'mail.http.resolve', 'mail.http.save-draft',
+  'mail.http.save-draft-refused', 'mail.http.search', 'mail.http.slow-deadline', 'mail.http.status-absent-sites', 'mail.http.status-mapping',
+  'mail.http.thread-ref', 'mail.http.update-archive', 'mail.http.update-archive-missing', 'mail.http.update-flags', 'mail.http.update-move',
+  'mail.http.update-partial', 'mail.http.update-protected', 'mail.http.update-trash', 'mail.http.write-outcome-unknown',
+  'mail.http.write-read-call', 'mail.http.write-status-mapping', 'mail.list.counts-at-most-200',
   'mail.list.counts-deadline', 'mail.list.counts-only-when-asked', 'mail.list.fresh', 'mail.list.role-hints', 'mail.list.roles-by-name',
   'mail.list.roles-by-special-use', 'mail.list.status-broken-throws', 'mail.list.status-error-usable', 'mail.list.status-not-found',
   'mail.no-untrusted-text', 'mail.read-methods-read-sessions', 'mail.resolve.local-current-view', 'mail.resolve.local-malformed',
@@ -468,8 +471,8 @@ const MAIL_CASE_IDS: readonly string[] = [
   'mail.update.same-mailbox', 'mail.update.stable-ids', 'mail.update.stale-and-absent', 'mail.update.store-order',
   'mail.update.unlisted-destination',
 ];
-const MAIL_CASE_COUNT = 90;
-/** The 62 mail cases no broken variant targets (sorted; the IMAP variants below and the HTTP variants of section 3): each
+const MAIL_CASE_COUNT = 103;
+/** The 75 mail cases no broken variant targets (sorted; the IMAP variants below and the HTTP variants of section 3): each
  *  is shown able to fail only by the refusing connectors, and some (named in a variant's `fails`) also as the side effect
  *  of another case's flaw; mail.http.oversized and mail.http.slow-deadline also by the HTTP world without the recorder
  *  (section 3). None guards a sentence the checked connector, the handles or the session does not also enforce on its
@@ -484,7 +487,10 @@ const UNTARGETED: readonly string[] = [
   'mail.core.role-keyword', 'mail.core.roles', 'mail.core.unknown-ref', 'mail.deadline-passed', 'mail.fetch.attachment', 'mail.fetch.get',
   'mail.fetch.get-not-found', 'mail.fetch.get-partial', 'mail.fetch.get-size-fetch', 'mail.fetch.missing-mailbox', 'mail.fetch.original',
   'mail.fetch.stale', 'mail.http.attachment', 'mail.http.get-raw', 'mail.http.get-rebuilt', 'mail.http.list', 'mail.http.no-token',
-  'mail.http.original-refused', 'mail.http.oversized', 'mail.http.resolve', 'mail.http.search', 'mail.http.slow-deadline',
+  'mail.http.original', 'mail.http.oversized', 'mail.http.resolve', 'mail.http.save-draft', 'mail.http.save-draft-refused', 'mail.http.search',
+  'mail.http.slow-deadline', 'mail.http.thread-ref', 'mail.http.update-archive', 'mail.http.update-archive-missing', 'mail.http.update-flags',
+  'mail.http.update-move', 'mail.http.update-partial', 'mail.http.update-protected', 'mail.http.update-trash', 'mail.http.write-outcome-unknown',
+  'mail.http.write-read-call', 'mail.http.write-status-mapping',
   'mail.list.counts-at-most-200', 'mail.list.fresh', 'mail.list.role-hints', 'mail.list.roles-by-name', 'mail.list.roles-by-special-use',
   'mail.list.status-error-usable', 'mail.list.status-not-found', 'mail.resolve.local-current-view', 'mail.resolve.local-malformed',
   'mail.resolve.ref-refresh', 'mail.resolve.role', 'mail.resolve.role-missing', 'mail.search.criteria', 'mail.search.empty', 'mail.search.page',
@@ -839,8 +845,66 @@ function linkedBase(h: ConnectorHandles<unknown>, p: 'm365' | 'gmail', flaws: Re
     if (!ok2xx(r)) return statusFail(route, r);
     return parseObj(r.body);
   };
-  return { send, statusFail, getJson, getAbsent, malformed };
+  /** A write (S2): h.http with a method and a body. A network failure or timeout of a non-idempotent POST (`unknown`) leaves
+   *  its outcome unknown; anything else from below is rethrown as it is. */
+  const write = async (route: string, method: 'POST' | 'PATCH', path: string, body: string | undefined, unknown: boolean): Promise<HttpResponse> => {
+    try {
+      return await h.http({ route, method, path, ...(body !== undefined ? { body } : {}) });
+    } catch (e) {
+      if (unknown && e instanceof BridgeError && e.code === 'upstream_unavailable' && (e.detail.reason === 'network' || e.detail.reason === 'timeout')) throw new BridgeError('outcome_unknown');
+      throw e;
+    }
+  };
+  /** The write status rule: the event, then 409 and 412 are conflict, a 5xx of a non-idempotent POST an unknown outcome, anything
+   *  else linkedStatusError. (No flaw touches it: the flaws are the read paths'.) */
+  const writeFail = (route: string, r: HttpResponse, unknown: boolean): never => {
+    h.log.event('status', { route, status: r.status } as never);
+    if (r.status === 409 || r.status === 412) throw new BridgeError('conflict');
+    if (unknown && r.status >= 500 && r.status <= 599) throw new BridgeError('outcome_unknown');
+    throw linkedStatusError(p, r.status, r.headers['retry-after'] ?? null);
+  };
+  return { send, statusFail, getJson, getAbsent, malformed, write, writeFail };
 }
+
+type UpdateOutcome = Awaited<ReturnType<NonNullable<MailConnector['update']>>>;
+/** The update loop both reference connectors share (the contract of the real connectors': one id at a time, in order; not_found
+ *  fails that id only; an unknown outcome fails that id and later ids are not tried; any other failure is thrown when nothing
+ *  succeeded and nothing is unknown, else it is first fatal and later ids carry its code without a request). */
+async function runUpdate(ids: readonly LocalId[], one: (id: LocalId) => Promise<LocalId | null>): Promise<UpdateOutcome> {
+  const results: MailUpdateResultDto[] = [];
+  let firstFatal: UpdateOutcome['firstFatal'] = null;
+  let succeeded = false;
+  let stopped: string | null = null;
+  for (const id of ids) {
+    if (stopped !== null) {
+      results.push({ local: id, ok: false, newLocal: null, error: stopped } as MailUpdateResultDto);
+      continue;
+    }
+    try {
+      const newLocal = await one(id);
+      results.push({ local: id, ok: true, newLocal, error: null });
+      succeeded = true;
+    } catch (e) {
+      if (!(e instanceof BridgeError)) throw e;
+      if (e.code === 'not_found') {
+        results.push({ local: id, ok: false, newLocal: null, error: 'not_found' });
+        continue;
+      }
+      if (e.code === 'outcome_unknown') {
+        results.push({ local: id, ok: false, newLocal: null, error: 'outcome_unknown' });
+        stopped = 'upstream_unavailable';
+        continue;
+      }
+      if (!succeeded && !results.some((r) => r.error === 'outcome_unknown')) throw e;
+      results.push({ local: id, ok: false, newLocal: null, error: e.code } as MailUpdateResultDto);
+      const code = ['conflict', 'rate_limited', 'too_large', 'unsupported', 'upstream_auth_failed', 'internal'].includes(e.code) ? e.code : 'upstream_unavailable';
+      firstFatal = { code, detail: {} } as UpdateOutcome['firstFatal'];
+      stopped = e.code;
+    }
+  }
+  return { results, firstFatal };
+}
+const stdBase64 = (bytes: Uint8Array): string => btoa(Array.from(bytes, (c) => String.fromCharCode(c)).join(''));
 
 interface GraphBox { readonly local: LocalId; readonly name: string; readonly fullName: string; readonly path: string[]; readonly role: MailRole | null; readonly urlPart: string; readonly messages: number | null; readonly unseen: number | null }
 
@@ -1043,7 +1107,18 @@ function referenceGraph(h: ConnectorHandles<unknown>, flaws: ReadonlySet<HttpFla
       return { items, next };
     },
     async fetchMessage(id: LocalId, o: MailFetchOptions) {
-      if (o.mode === 'original' || !/^[!-~]{1,512}$/.test(id)) throw new BridgeError('internal');
+      if (!/^[!-~]{1,512}$/.test(id)) throw new BridgeError('internal');
+      if (o.mode === 'original') {
+        let raw: Uint8Array | null;
+        try {
+          raw = await rawOf(id);
+        } catch (e) {
+          if (e instanceof BridgeError && e.code === 'not_found') throw new BridgeError('not_found', { field: o.field });
+          throw e;
+        }
+        if (raw === null) throw new BridgeError('too_large', { limit: FULL });
+        return { mode: 'original' as const, bytes: raw, sizeBytes: raw.byteLength };
+      }
       const { meta, folder } = await metaOf(id);
       const size = sizeOf(meta);
       if (o.mode === 'attachment') {
@@ -1073,6 +1148,51 @@ function referenceGraph(h: ConnectorHandles<unknown>, flaws: ReadonlySet<HttpFla
           })),
         },
       };
+    },
+    async update(ids: readonly LocalId[], change: MailChange) {
+      const out: Obj = {};
+      if (typeof change.markRead === 'boolean') out.isRead = change.markRead;
+      if (typeof change.flagged === 'boolean') out.flag = { flagStatus: change.flagged ? 'flagged' : 'notFlagged' };
+      const patch = Object.keys(out).length > 0 ? JSON.stringify(out) : null;
+      let dest: string | null = null;
+      const target = change.moveTo;
+      if (target !== undefined) {
+        const box = memo.get(target.local);
+        if (box !== undefined && (box.role === 'drafts' || box.role === 'sent')) throw new BridgeError('internal');
+        if (target.local.startsWith('wk:')) {
+          dest = target.local.slice(3);
+          if (!['inbox', 'archive', 'deleteditems', 'junkemail'].includes(dest)) throw new BridgeError('internal');
+        } else if (target.local.startsWith('id:')) {
+          dest = target.local.slice(3);
+        } else {
+          throw new BridgeError('internal');
+        }
+      }
+      if (patch === null && dest === null) throw new BridgeError('internal');
+      return runUpdate(ids, async (id) => {
+        if (patch !== null) {
+          const r = await b.write('message-flags', 'PATCH', `/v1.0/me/messages/${enc(id)}`, patch, false);
+          if (!ok2xx(r)) return b.writeFail('message-flags', r, false);
+        }
+        if (dest === null) return null;
+        const r = await b.write('message-move', 'POST', `/v1.0/me/messages/${enc(id)}/move`, JSON.stringify({ destinationId: dest }), true);
+        if (!ok2xx(r)) {
+          if (dest === 'archive' && (r.status === 400 || r.status === 404)) {
+            h.log.event('status', { route: 'message-move', status: r.status });
+            throw new BridgeError('unsupported', { reason: 'folder_role_missing' });
+          }
+          return b.writeFail('message-move', r, true);
+        }
+        const moved = str((parseObj(r.body) ?? {}).id);
+        return moved === null ? null : (moved as LocalId);
+      });
+    },
+    async saveDraft(m: ComposedMessage) {
+      if (m.mode !== 'draft') throw new BridgeError('internal');
+      const r = await b.write('draft-create', 'POST', '/v1.0/me/messages', stdBase64(m.bytes), true);
+      if (!ok2xx(r)) return b.writeFail('draft-create', r, true);
+      const id = str((parseObj(r.body) ?? {}).id);
+      return { local: id === null ? null : (id as LocalId) };
     },
   };
 }
@@ -1117,6 +1237,29 @@ function referenceGmail(h: ConnectorHandles<unknown>, flaws: ReadonlySet<HttpFla
       return null;
     }
   };
+  const archiveBox = (): MailContainerDto => ({
+    local: '~archive' as LocalId, name: 'Archive', fullName: 'Archive', path: ['Archive'], kind: 'virtual', role: 'archive', roleHints: [], selectable: false, messages: null, unseen: null,
+  });
+  /** The raw form of a message (route message-raw, 6 MiB): null for a too_large of any origin or a message above 4 MiB. */
+  const rawFor = async (id: string): Promise<Uint8Array | null> => {
+    let r: HttpResponse;
+    try {
+      r = await b.send('message-raw', `/gmail/v1/users/me/messages/${id}?format=raw`);
+    } catch (e) {
+      if (e instanceof BridgeError && e.code === 'too_large') return null;
+      throw e;
+    }
+    if (r.status === 413) {
+      h.log.event('status', { route: 'message-raw', status: 413 });
+      return null;
+    }
+    if (!ok2xx(r)) return b.statusFail('message-raw', r);
+    const o2 = parseObj(r.body);
+    if (o2 === null) throw b.malformed();
+    const bytes = b64(o2.raw);
+    if (bytes === null) throw b.malformed();
+    return bytes.byteLength > FULL ? null : bytes;
+  };
   return {
     async listContainers() {
       const kept = (await labels()).filter((l) => l.type !== 'system' || GMAIL_LISTED.has(l.id));
@@ -1132,12 +1275,14 @@ function referenceGmail(h: ConnectorHandles<unknown>, flaws: ReadonlySet<HttpFla
     },
     async resolveContainer(ref: MailContainerRef) {
       if ('role' in ref) {
+        if (ref.role === 'archive') return archiveBox();
         const id = GMAIL_ROLE_LABEL[ref.role];
         if (id === undefined) throw new BridgeError('unsupported', { reason: 'folder_role_missing' });
         return label(id, id, null);
       }
       if ('local' in ref) {
         if (ref.local === '*') return allMail();
+        if (ref.local === '~archive') return archiveBox();
         if (GMAIL_ROLE_OF[ref.local] !== undefined) return label(ref.local, ref.local, null);
         throw new BridgeError('not_found');
       }
@@ -1197,29 +1342,22 @@ function referenceGmail(h: ConnectorHandles<unknown>, flaws: ReadonlySet<HttpFla
       return { items, next: tok !== null && (flaws.has('follow-link') || /^[A-Za-z0-9_-]{1,512}$/.test(tok)) ? { f: q.container, t: tok } : null };
     },
     async fetchMessage(id: LocalId, o: MailFetchOptions) {
-      if (o.mode === 'original' || !/^[0-9a-f]{6,32}$/.test(id)) throw new BridgeError('internal');
+      if (!/^[0-9a-f]{6,32}$/.test(id)) throw new BridgeError('internal');
+      if (o.mode === 'original') {
+        let raw: Uint8Array | null;
+        try {
+          raw = await rawFor(id);
+        } catch (e) {
+          if (e instanceof BridgeError && e.code === 'not_found') throw new BridgeError('not_found', { field: o.field });
+          throw e;
+        }
+        if (raw === null) throw new BridgeError('too_large', { limit: FULL });
+        return { mode: 'original' as const, bytes: raw, sizeBytes: raw.byteLength };
+      }
       const min = await b.getJson('message', `/gmail/v1/users/me/messages/${id}?format=minimal`);
       const ids = labelIdsOf(min);
       const size = count(min.sizeEstimate);
-      const rawOf = async (): Promise<Uint8Array | null> => {
-        let r: HttpResponse;
-        try {
-          r = await b.send('message-raw', `/gmail/v1/users/me/messages/${id}?format=raw`);
-        } catch (e) {
-          if (e instanceof BridgeError && e.code === 'too_large') return null;
-          throw e;
-        }
-        if (r.status === 413) {
-          h.log.event('status', { route: 'message-raw', status: 413 });
-          return null;
-        }
-        if (!ok2xx(r)) return b.statusFail('message-raw', r);
-        const o2 = parseObj(r.body);
-        if (o2 === null) throw b.malformed();
-        const bytes = b64(o2.raw);
-        if (bytes === null) throw b.malformed();
-        return bytes.byteLength > FULL ? null : bytes;
-      };
+      const rawOf = (): Promise<Uint8Array | null> => rawFor(id);
       if (o.mode === 'attachment') {
         if (size !== null && size > FULL) throw new BridgeError('too_large', { limit: FULL });
         const raw = await rawOf();
@@ -1241,6 +1379,63 @@ function referenceGmail(h: ConnectorHandles<unknown>, flaws: ReadonlySet<HttpFla
           attachments: [],
         },
       };
+    },
+    async update(ids: readonly LocalId[], change: MailChange) {
+      const add: string[] = [];
+      const remove: string[] = [];
+      let trash = false;
+      const target = change.moveTo;
+      if (target !== undefined) {
+        const l = target.local;
+        if (l === 'TRASH') trash = true;
+        else if (l === '~archive' || l === '*') remove.push('INBOX');
+        else if (l === 'INBOX') add.push('INBOX');
+        else if (/^Label_[0-9]{1,20}$/.test(l)) {
+          add.push(l);
+          remove.push('INBOX');
+        } else throw new BridgeError('unsupported', { reason: 'move_unavailable' });
+      }
+      if (change.markRead === true) remove.push('UNREAD');
+      else if (change.markRead === false) add.push('UNREAD');
+      if (change.flagged === true) add.push('STARRED');
+      else if (change.flagged === false) remove.push('STARRED');
+      const body = add.length + remove.length === 0 ? null : JSON.stringify({ ...(add.length > 0 ? { addLabelIds: add } : {}), ...(remove.length > 0 ? { removeLabelIds: remove } : {}) });
+      if (body === null && !trash) throw new BridgeError('internal');
+      return runUpdate(ids, async (id) => {
+        if (body !== null) {
+          const r = await b.write('message-modify', 'POST', `/gmail/v1/users/me/messages/${id}/modify`, body, false);
+          if (!ok2xx(r)) return b.writeFail('message-modify', r, false);
+        }
+        if (trash) {
+          const r = await b.write('message-trash', 'POST', `/gmail/v1/users/me/messages/${id}/trash`, undefined, false);
+          if (!ok2xx(r)) return b.writeFail('message-trash', r, false);
+        }
+        return id;
+      });
+    },
+    async saveDraft(m: ComposedMessage, o: { readonly threadRef?: string | null }) {
+      if (m.mode !== 'draft') throw new BridgeError('internal');
+      const raw = stdBase64(m.bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      const thread = o.threadRef;
+      const body = JSON.stringify({ message: typeof thread === 'string' ? { raw, threadId: thread } : { raw } });
+      const r = await b.write('draft-create', 'POST', '/gmail/v1/users/me/drafts', body, true);
+      if (!ok2xx(r)) return b.writeFail('draft-create', r, true);
+      const message = (parseObj(r.body) ?? {}).message;
+      const id = isObj(message) ? str(message.id) : null;
+      return { local: id === null || !/^[0-9a-f]{6,32}$/.test(id) ? null : (id as LocalId) };
+    },
+    async threadRef(id: LocalId) {
+      if (!/^[0-9a-f]{6,32}$/.test(id)) throw new BridgeError('internal');
+      const r = await b.send('message-thread', `/gmail/v1/users/me/messages/${id}?format=minimal`);
+      if (r.status === 404 || r.status === 410) {
+        h.log.event('status', { route: 'message-thread', status: r.status });
+        throw new BridgeError('not_found', { field: 'replyToId' });
+      }
+      if (!ok2xx(r)) return b.statusFail('message-thread', r);
+      const o2 = parseObj(r.body);
+      if (o2 === null) throw b.malformed();
+      const t = str(o2.threadId);
+      return t !== null && /^[0-9a-f]{6,32}$/.test(t) ? t : null;
     },
   };
 }
@@ -1280,12 +1475,16 @@ const CORE_CASE_IDS: readonly string[] = [
 ];
 const HTTP_CASE_IDS: readonly string[] = [
   'mail.http.attachment', 'mail.http.get-raw', 'mail.http.get-rebuilt', 'mail.http.header-canary', 'mail.http.list', 'mail.http.malformed', 'mail.http.no-token',
-  'mail.http.nothing-after-failure', 'mail.http.original-refused', 'mail.http.oversized', 'mail.http.paging-links', 'mail.http.redirect', 'mail.http.resolve',
-  'mail.http.search', 'mail.http.slow-deadline', 'mail.http.status-absent-sites', 'mail.http.status-mapping',
+  'mail.http.nothing-after-failure', 'mail.http.original', 'mail.http.oversized', 'mail.http.paging-links', 'mail.http.redirect', 'mail.http.resolve',
+  'mail.http.save-draft', 'mail.http.save-draft-refused', 'mail.http.search', 'mail.http.slow-deadline', 'mail.http.status-absent-sites',
+  'mail.http.status-mapping', 'mail.http.thread-ref', 'mail.http.update-archive', 'mail.http.update-archive-missing', 'mail.http.update-flags',
+  'mail.http.update-move', 'mail.http.update-partial', 'mail.http.update-protected', 'mail.http.update-trash', 'mail.http.write-outcome-unknown',
+  'mail.http.write-read-call', 'mail.http.write-status-mapping',
 ];
-/** The cases a refusing connector passes in the HTTP world, and why it may: `original` is refused with the bare internal
- *  error and no request, which is exactly what refusing everything does. */
-const HTTP_REFUSE_PASSES: readonly string[] = ['mail.http.original-refused'];
+/** The cases a refusing connector passes in the HTTP world, per provider, and why it may: Graph has no `threadRef` (the MIME
+ *  headers carry the thread), and a connector that implements nothing has none either, so `mail.http.thread-ref` is satisfied
+ *  for Graph by exactly what refusing everything does. Gmail has threadRef, so there the refusing connector fails every case. */
+const HTTP_REFUSE_PASSES: Readonly<Record<'graph' | 'gmail', readonly string[]>> = { graph: ['mail.http.thread-ref'], gmail: [] };
 
 const PROVIDERS = [
   { p: 'graph', decl: graphMail, ref: referenceGraph },
@@ -1301,12 +1500,12 @@ describe('worlds: the runner registers each case only for its own world', () => 
     expect(byWorld(undefined)).toEqual(CORE_CASE_IDS);
     expect(byWorld('http')).toEqual(HTTP_CASE_IDS);
     expect([...IMAP_CASE_IDS, ...CORE_CASE_IDS, ...HTTP_CASE_IDS].sort()).toEqual(MAIL_CASE_IDS);
-    expect([IMAP_CASE_IDS.length, CORE_CASE_IDS.length, HTTP_CASE_IDS.length]).toEqual([61, 12, 17]);
+    expect([IMAP_CASE_IDS.length, CORE_CASE_IDS.length, HTTP_CASE_IDS.length]).toEqual([61, 12, 30]);
     // The 61 keep their order (the IMAP world's order of D4c-mail-2), first.
     expect(cases.slice(0, 61).every((c) => c.world === 'imap')).toBe(true);
   });
 
-  it('an IMAP declaration runs the kit\'s two, the 61 IMAP cases and the 12 of every world; a bearer declaration the kit\'s two, the 12 and the 17 HTTP cases: a case of another world is not registered (no test, no verdict, never "not applicable")', () => {
+  it('an IMAP declaration runs the kit\'s two, the 61 IMAP cases and the 12 of every world; a bearer declaration the kit\'s two, the 12 and the 30 HTTP cases: a case of another world is not registered (no test, no verdict, never "not applicable")', () => {
     const names = (m: AnyConnectorManifest): string[] => registeredCases(conformanceTarget(m)).map((c) => c.name);
     for (const m of [REFERENCE_ICLOUD, REFERENCE_IMAP]) {
       expect(conformanceTarget(m).world).toBe('imap');
@@ -1333,13 +1532,14 @@ import { httpCoreErrors } from '../../../src/gateway/call-context';
 
 describe('the HTTP world: a refusing connector fails every case that runs; each broken variant fails its target case for its pinned reason', () => {
   for (const { p, decl } of PROVIDERS) {
-    it(`${p}: a connector whose every method refuses fails 28 of the 29 cases (all but ${HTTP_REFUSE_PASSES.join(', ')}) and passes the kit's two`, async () => {
+    const passes = HTTP_REFUSE_PASSES[p];
+    it(`${p}: a connector whose every method refuses fails ${42 - passes.length} of the 42 cases (all but ${passes.length === 0 ? 'none' : passes.join(', ')}) and passes the kit's two`, async () => {
       const refuse = async (): Promise<never> => { throw new BridgeError('internal'); };
-      const none = httpManifest(decl, () => ({ listContainers: refuse, resolveContainer: refuse, search: refuse, fetchMessage: refuse }));
+      const none = httpManifest(decl, () => ({ listContainers: refuse, resolveContainer: refuse, search: refuse, fetchMessage: refuse, update: refuse, saveDraft: refuse }));
       const v = await conformanceVerdicts(none, {});
-      expect(failing(v)).toEqual([...CORE_CASE_IDS, ...HTTP_CASE_IDS].filter((n) => !HTTP_REFUSE_PASSES.includes(n)).sort());
-      expect(failing(v)).toHaveLength(28);
-      expect(v.filter((x) => x.status === 'pass').map((x) => x.name)).toEqual(['kit.manifest-matches-suite', 'kit.create-makes-no-request', ...HTTP_REFUSE_PASSES]);
+      expect(failing(v)).toEqual([...CORE_CASE_IDS, ...HTTP_CASE_IDS].filter((n) => !passes.includes(n)).sort());
+      expect(failing(v)).toHaveLength(42 - passes.length);
+      expect(v.filter((x) => x.status === 'pass').map((x) => x.name)).toEqual(['kit.manifest-matches-suite', 'kit.create-makes-no-request', ...passes]);
     }, 120_000);
   }
 });
@@ -1388,14 +1588,17 @@ const HTTP_FLAWS: readonly { readonly flaw: HttpFlaw; readonly p: Provider; read
       'mail.http.status-absent-sites'] },
   // A status event at an absent site (Graph's well-known reads also serve role resolution).
   { flaw: 'status-at-absent', p: 'graph', target: 'mail.http.status-absent-sites', how: 'own check', says: /^mail\.http\.status-absent-sites: status events at the absent site:\n/,
-    fails: ['mail.http.resolve', 'mail.http.status-absent-sites'] },
+    // S2: the missing Archive folder's well-known read is an absent site too (mail.http.update-archive-missing).
+    fails: ['mail.http.resolve', 'mail.http.status-absent-sites', 'mail.http.update-archive-missing'] },
   { flaw: 'status-at-absent', p: 'gmail', target: 'mail.http.status-absent-sites', how: 'own check',
     says: /^mail\.http\.status-absent-sites: status events at the absent site \(label counts\):\n/, fails: ['mail.http.status-absent-sites'] },
   // No status event where one is required.
   { flaw: 'omit-status', p: 'graph', target: 'mail.http.status-mapping', how: 'own check', says: /^mail\.http\.status-mapping: listContainers answered 401: status events:\n/,
-    fails: ['mail.http.nothing-after-failure', 'mail.http.status-mapping'] },
+    // S2: a reply's original that is gone answers not_found after one status event (mail.http.original).
+    fails: ['mail.http.nothing-after-failure', 'mail.http.original', 'mail.http.status-mapping'] },
   { flaw: 'omit-status', p: 'gmail', target: 'mail.http.status-mapping', how: 'own check', says: /^mail\.http\.status-mapping: listContainers answered 401: status events:\n/,
-    fails: ['mail.http.nothing-after-failure', 'mail.http.status-mapping'] },
+    // S2: a reply's original that is gone answers not_found after one status event (mail.http.original).
+    fails: ['mail.http.nothing-after-failure', 'mail.http.original', 'mail.http.status-mapping'] },
   // An error raised below the connector re-created instead of rethrown: no longer the recorded object, so the sanitizer
   // holds it to the connector vocabulary (redirect_rejected and timeout pass rebuilt, not by identity; too_large{graph_response}
   // is outside it and becomes internal).
@@ -1447,7 +1650,7 @@ describe('the HTTP world without the recorder (an error raised below the connect
 });
 
 describe('the HTTP world\'s handles and connector', () => {
-  it('the connector a case holds is the core\'s checked connector (frozen, null prototype, the table\'s read methods only; frozen argument copies in)', async () => {
+  it('the connector a case holds is the core\'s checked connector (frozen, null prototype, the table\'s methods the connector implements, and no other; frozen argument copies in)', async () => {
     const seen: unknown[] = [];
     const probe = httpManifest(graphMail, (h) => {
       const c = referenceGraph(h);
@@ -1461,7 +1664,7 @@ describe('the HTTP world\'s handles and connector', () => {
         const c = t.connector(h) as Record<string, unknown>;
         expect(Object.getPrototypeOf(c)).toBe(null);
         expect(Object.isFrozen(c)).toBe(true);
-        expect(Object.keys(c).sort()).toEqual(['fetchMessage', 'listContainers', 'resolveContainer', 'search']);
+        expect(Object.keys(c).sort()).toEqual(['fetchMessage', 'listContainers', 'resolveContainer', 'saveDraft', 'search', 'update']);
         const r = { role: 'inbox' };
         await (c.resolveContainer as (x: unknown) => Promise<unknown>)(r);
         expect(seen[0]).not.toBe(r);

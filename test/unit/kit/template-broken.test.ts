@@ -243,7 +243,7 @@ const EXPECTED: Readonly<Record<keyof typeof VARIANTS, readonly [string, string]
 };
 
 /** The cases a template run is made of: the kit's own, the mail cases the template passes, and the template's. */
-const RUNS = new Set(['kit.manifest-matches-suite', 'kit.create-makes-no-request', 'mail.core.unknown-ref', 'mail.core.error-fields', 'mail.http.original-refused']);
+const RUNS = new Set(['kit.manifest-matches-suite', 'kit.create-makes-no-request', 'mail.core.unknown-ref', 'mail.core.error-fields']);
 const SUITE: ConformanceSuite<unknown> = {
   category: 'mail',
   fixtures: mailConformance.fixtures,
@@ -255,10 +255,10 @@ const SUITE: ConformanceSuite<unknown> = {
 const options = { suite: SUITE, wire: WIRE } as const;
 
 describe('the unbroken template passes every case a broken variant is measured against', () => {
-  it('ten verdicts, all pass', async () => {
+  it('nine verdicts, all pass', async () => {
     const v = await conformanceVerdicts(templateConnector, options);
     expect(v.map((x) => `${x.status} ${x.name}`)).toEqual([
-      'pass kit.manifest-matches-suite', 'pass kit.create-makes-no-request', 'pass mail.core.unknown-ref', 'pass mail.core.error-fields', 'pass mail.http.original-refused',
+      'pass kit.manifest-matches-suite', 'pass kit.create-makes-no-request', 'pass mail.core.unknown-ref', 'pass mail.core.error-fields',
       'pass template.list-on-declared-route', 'pass template.read-only', 'pass template.status-mapping', 'pass template.error-without-provider-text',
       'pass template.malformed-id',
     ]);
@@ -274,7 +274,7 @@ describe('each deliberately broken copy of the template fails exactly its named 
       expect(failed[0]!.error.startsWith(EXPECTED[name][1])).toBe(true);
       // The kit's generic check sees the provider's text in the error the connector itself threw, whatever the core then made of it.
       if (name === 'provider-text-in-error') expect(failed[0]!.error).toContain('an error the connector threw carries the canary');
-      expect(verdicts.filter((v) => v.status === 'pass')).toHaveLength(9);
+      expect(verdicts.filter((v) => v.status === 'pass')).toHaveLength(8);
     });
   }
 

@@ -7,7 +7,7 @@ import shipped from '../../../src/config/pyramid.config';
 import { QUOTA_ACTIONS, QUOTA_LIMIT_FIELDS, type CategoryId, type GatewayConfig, type OpClass } from '../../../src/config/schema';
 import { FAMILIES, parseConfig, type Family } from '../../../src/core/config';
 import type { Env } from '../../../src/core/env';
-import { GMAIL_VARS, M365_VARS, randomEnvs, shippedEnv, standardEnv, STRONG_KEY } from './helpers';
+import { FORMER_LINKED_VARS, randomEnvs, shippedEnv, standardEnv, STRONG_KEY } from './helpers';
 
 const model = (env: Env, literal: unknown = shipped): GatewayConfig => buildGatewayConfig(literal, env, parseConfig(env));
 const account = (m: { accounts: readonly { id: string }[] }, id: string) => m.accounts.find((a) => a.id === id) as GatewayConfig['accounts'][number] | undefined;
@@ -24,8 +24,11 @@ describe('the shipped config synthesizes the live worker', () => {
     expect(icloud.services.mail).toMatchObject({ connector: 'icloud-mail', ops: { read: true, write: true, send: true }, secret: 'APPLE_APP_PASSWORD' });
     expect(icloud.services.calendar).toMatchObject({ connector: 'icloud-calendar', ops: { read: true, write: true, send: false } });
     expect(icloud.services.contacts).toMatchObject({ connector: 'icloud-contacts', ops: { read: true, write: true, send: false } });
-    // OUTBOUND_ALLOWLIST "" = nobody, exactly as today.
+    // Run 2 (S2): OUTBOUND_ALLOWLIST is no longer shipped, and absent now means nobody: the same as the "" shipped before.
+    expect(shippedEnv()).not.toHaveProperty('OUTBOUND_ALLOWLIST');
     expect(m.global.policy.outboundAllowlist).toEqual([]);
+    expect(icloud.source).toBe('env');
+    expect(m.panelRev).toBeNull();
     expect(m.global.policy.outboundAllowlistInvalid).toBe(false);
     expect(m.oauthApps).toEqual({});
     expect(m.legacy).toBeNull();
@@ -91,32 +94,26 @@ describe('synthesis cases', () => {
     expect(icloud.policy.dailyCaps).toEqual({ send: 20, deletes: 0 });
   });
 
-  it('an invalid OUTBOUND_ALLOWLIST is marked invalid; absent means the mail address', () => {
+  it('an invalid OUTBOUND_ALLOWLIST is marked invalid; absent means nobody (Run 2: no longer the mail address)', () => {
     expect(model(standardEnv({ OUTBOUND_ALLOWLIST: 'a@b.example,,x' })).global.policy).toMatchObject({ outboundAllowlist: [], outboundAllowlistInvalid: true });
-    expect(model(standardEnv({ OUTBOUND_ALLOWLIST: undefined })).global.policy.outboundAllowlist).toEqual(['owner@icloud.com']);
+    expect(model(standardEnv({ OUTBOUND_ALLOWLIST: undefined })).global.policy).toMatchObject({ outboundAllowlist: [], outboundAllowlistInvalid: false });
+    expect(model(standardEnv({ OUTBOUND_ALLOWLIST: '' })).global.policy.outboundAllowlist).toEqual([]);
+    expect(model(standardEnv()).global.policy.outboundAllowlist).toEqual(['owner@icloud.com', 'friend@example.org']);
   });
 
-  it('M365 configured: a work account with an OAuth app; the graph-mail binding only with the client secret', () => {
-    const m = model(standardEnv({ ...M365_VARS, M365_CLIENT_SECRET: 's', LINKED_TOKEN_KEY: STRONG_KEY }));
-    const m365 = account(m, 'm365')!;
-    expect(m365).toMatchObject({ tags: ['work'], address: 'me@corp.example', auth: { kind: 'oauth2', app: 'm365' } });
-    expect(m.oauthApps.m365).toEqual({ provider: 'microsoft', tenant: '00000000-0000-0000-0000-000000000000',
-      clientId: '11111111-1111-1111-1111-111111111111', clientSecret: 'M365_CLIENT_SECRET' });
-    expect(m365.services.mail).toMatchObject({ connector: 'graph-mail', ops: { read: true, write: false, send: false }, secret: 'M365_CLIENT_SECRET' });
-    expect(m.linkedTokenKeyStrong).toBe(true);
+  it('Run 2: the former Google and Microsoft variables and client secrets synthesize nothing and raise nothing', () => {
+    const m = model(standardEnv({ ...FORMER_LINKED_VARS, M365_CLIENT_SECRET: 's', GMAIL_CLIENT_SECRET: 's', LINKED_TOKEN_KEY: STRONG_KEY }));
+    expect(m.accounts.map((a) => a.id)).toEqual(['icloud']);
+    expect(m.oauthApps).toEqual({});
     expect(m.issues).toEqual([]);
-    expect(Object.keys(m.tags)).toContain('work');
-    expect(account(model(standardEnv({ ...M365_VARS })), 'm365')!.services).toEqual({});
-    expect(account(model(standardEnv({ ...M365_VARS, CAP_M365_MAIL_READ: 'false', M365_CLIENT_SECRET: 's' })), 'm365')!.services.mail!.ops.read).toBe(false);
-  });
-
-  it('Gmail configured; invalid linked variables synthesize nothing and raise nothing in the model', () => {
-    const m = model(standardEnv({ ...GMAIL_VARS, GMAIL_CLIENT_SECRET: 's' }));
-    expect(account(m, 'gmail')).toMatchObject({ tags: ['work'], auth: { kind: 'oauth2', app: 'gmail' }, services: { mail: { connector: 'gmail-mail' } } });
-    expect(m.oauthApps.gmail).toEqual({ provider: 'google', clientId: GMAIL_VARS.GMAIL_CLIENT_ID, clientSecret: 'GMAIL_CLIENT_SECRET' });
-    const bad = model(standardEnv({ ...M365_VARS, M365_TENANT_ID: 'common', GMAIL_ADDRESS: 'bad' }));
-    expect(bad.accounts.map((a) => a.id)).toEqual(['icloud']);
-    expect(bad.issues).toEqual([]);
+    expect(m.linkedTokenKeyStrong).toBe(true);
+    expect(Object.keys(m.tags).sort()).toEqual(['personal', 'work']);   // the shipped file declares both
+    const cfg = parseConfig(standardEnv({ ...FORMER_LINKED_VARS }));
+    expect(cfg.effective['m365.mail.read']).toBe(false);
+    expect(cfg.effective['gmail.mail.read']).toBe(false);
+    expect(cfg.flags['m365.mail.read']).toBe(false);
+    expect(cfg.flags['gmail.mail.read']).toBe(false);
+    expect(cfg).not.toHaveProperty('linked');
   });
 
   it("legacyEnv 'off' synthesizes nothing (declared mode with no accounts)", () => {
@@ -127,8 +124,8 @@ describe('synthesis cases', () => {
   });
 
   it('tags used by synthesis count as declared even when the file omits them', () => {
-    const m = model(standardEnv({ ...M365_VARS }), { version: 1, tags: {}, accounts: [] });
-    expect(m.tags).toEqual({ personal: { description: null, policy: null }, work: { description: null, policy: null } });
+    const m = model(standardEnv({ ...FORMER_LINKED_VARS }), { version: 1, tags: {}, accounts: [] });
+    expect(m.tags).toEqual({ personal: { description: null, policy: null } });
     expect(m.issues).toEqual([]);
   });
 
@@ -142,8 +139,10 @@ const FAMILY_BINDING: Readonly<Record<Family, readonly [string, CategoryId, OpCl
   'mail.read': ['icloud', 'mail', 'read', false], 'mail.write': ['icloud', 'mail', 'write', false], 'mail.send': ['icloud', 'mail', 'send', false],
   'calendar.read': ['icloud', 'calendar', 'read', false], 'calendar.write': ['icloud', 'calendar', 'write', false],
   'contacts.read': ['icloud', 'contacts', 'read', false], 'contacts.write': ['icloud', 'contacts', 'write', false],
+  // Run 2: no environment synthesizes these (withSettings derives them from panel accounts; overlay.test.ts).
   'm365.mail.read': ['m365', 'mail', 'read', true], 'gmail.mail.read': ['gmail', 'mail', 'read', true],
 };
+const PANEL_FAMILIES: ReadonlySet<Family> = new Set<Family>(['m365.mail.read', 'gmail.mail.read']);
 
 describe('agreement property over 2,000 seeded random environments', () => {
   it('families, allowlist, caps and self addresses agree with the parsed Config', () => {
@@ -169,12 +168,16 @@ describe('agreement property over 2,000 seeded random environments', () => {
         expect([...self].sort()).toEqual([...cfg.selfAddresses].sort());
         expect(icloud.selfAliases.length + (icloud.address === null ? 0 : 1)).toBe(cfg.selfAddresses.size);
       }
-      for (const id of ['m365', 'gmail'] as const) expect(account(syn, id) !== undefined).toBe(cfg.linked[id] !== null);
+      for (const id of ['m365', 'gmail'] as const) expect(account(syn, id)).toBeUndefined();
+      expect(cfg.panel).toBeNull();
       // The whole model never reports an issue for a shipped-file synthesis.
       expect(buildGatewayConfig(shipped, env, cfg).issues).toEqual([]);
     }
-    // Not vacuous: every family is on in some environment.
-    for (const f of FAMILIES) expect(counts[f] ?? 0, f).toBeGreaterThan(5);
+    // Not vacuous: every deployment family is on in some environment; the two panel families never are.
+    for (const f of FAMILIES) {
+      if (PANEL_FAMILIES.has(f)) expect(counts[f] ?? 0, f).toBe(0);
+      else expect(counts[f] ?? 0, f).toBeGreaterThan(5);
+    }
   });
 });
 
@@ -189,11 +192,6 @@ describe('per-protocol usernames (P4c): the synthesized mail binding carries tod
     // Never DAV_USERNAME, and the DAV bindings carry no SMTP login.
     expect(same.services.calendar).toMatchObject({ username: 'owner@example.com', smtpUsername: null });
     expect(same.services.contacts).toMatchObject({ username: 'owner@example.com', smtpUsername: null });
-  });
-
-  it('the linked bindings carry no login at all', () => {
-    const m = model(standardEnv({ ...M365_VARS, ...GMAIL_VARS, M365_CLIENT_SECRET: 's', GMAIL_CLIENT_SECRET: 's', LINKED_TOKEN_KEY: STRONG_KEY }));
-    for (const id of ['m365', 'gmail']) expect(account(m, id)!.services.mail).toMatchObject({ username: null, smtpUsername: null });
   });
 
   it('over 2,000 seeded random environments: mail logins = cfg.mail.{imapUser,smtpUser}; DAV logins = cfg.dav.user (egress Basic auth still reads cfg.dav.user)', () => {

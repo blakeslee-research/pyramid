@@ -1,0 +1,303 @@
+// The panel settings document (Run 2, deploy S2; GATEWAY-DESIGN §20.2, GATEWAY-CONTRACTS C§28 for its storage). One JSON
+// document, revisioned by the Durable Object (`settings_revs`), in SECTIONS. Each section carries a `minReader`: the
+// oldest code version that may apply it. This module holds the types, the zod schemas, the fail-closed defaults, the
+// canonical JSON form and the change hash. Pure: no I/O, no clock, no work at module load beyond constants and schemas.
+//
+// THE SECTION RULE. A MISSING section means "not managed by the panel": the deployment values apply, as before S2. A
+// PRESENT section that this code cannot apply (its `minReader` is above CODE_SETTINGS_VERSION, or it fails validation)
+// gets its FAIL-CLOSED default and raises `settings_section_unreadable`:
+//   apps, accounts   none
+//   icloud           read-only (write and send off, read-only and draft-only on)
+//   policy           allowlist nobody, every daily cap 0, no writable shared calendar
+// Unknown sections are kept verbatim when a change is applied and ignored when the document is read. Later steps add
+// sections and never add fields to these four.
+//
+// The document never contains a secret: an app names its sealed client secret by reference (`secretRef`), and the
+// secret itself lives in the Durable Object's sealed-secret table, written only by src/settings/store.ts.
+import { z } from 'zod';
+import { normalizeAddress } from '../core/address';
+import { sha256Hex } from '../core/crypto';
+import { ID_PATTERNS } from '../core/ids';
+import { AccountIdZ, QUOTA_ACTIONS, QUOTA_MAX_DAILY, type QuotaAction } from '../config/schema';
+
+export const DOC_VERSION = 1;
+/** /^[a-z][a-z0-9-]{1,30}$/ */
+export type AppId = string;
+/** AccountIdZ; never 'icloud' in `accounts`. */
+export type AccountId = string;
+/** minReader: the oldest code version (S2 = 1) that may apply the section. */
+export interface Sec<T> { minReader: number; items: T }
+/** The sections S2 knows. */
+export type SectionName = 'apps' | 'accounts' | 'icloud' | 'policy';
+export const SECTION_NAMES: readonly SectionName[] = Object.freeze(['apps', 'accounts', 'icloud', 'policy'] as const);
+
+export interface PanelDoc {
+  v: 1;
+  sections: {
+    apps?: Sec<Record<AppId, PanelApp>>; accounts?: Sec<PanelAccount[]>; icloud?: Sec<AccountSwitches>; policy?: Sec<PanelPolicy>;
+  } & Record<string, unknown>;   // unknown sections are kept verbatim on apply and ignored on read
+}
+export type PanelProvider = 'google' | 'microsoft';
+export interface PanelApp {
+  provider: PanelProvider;
+  /** 1..60 plain characters (display only). */
+  label: string;
+  /** 1..256 printable ASCII characters [!-~]. */
+  clientId: string;
+  /** Microsoft: 'common' | 'organizations' | 'consumers' | a tenant GUID or verified domain. Google: always 'google'. */
+  authority: string;
+  /** `app:<appId>:<first 12 hex of sha256(clientId)>` (secretRefOf). */
+  secretRef: `app:${AppId}:${string}`;
+}
+export interface AccountSwitches { enabled: boolean; ops: { read: boolean; write: boolean; send: boolean }; readOnly: boolean; draftOnly: boolean }
+export interface PanelAccount extends AccountSwitches {
+  id: AccountId;
+  /** 1..60 plain characters. */
+  label: string;
+  app: AppId;
+  /** An address, used only to steer the provider's account picker; never an identity. */
+  loginHint?: string;
+  /** ≤ 200 normalized addresses; absent = no account-level list (the global list still applies). */
+  outboundAllowlist?: string[];
+  dailyCaps?: Partial<Record<QuotaAction, number>>;
+}
+export interface PanelPolicy {
+  /** ≤ 200 normalized addresses: the global list, the ceiling over account lists. */
+  outboundAllowlist: string[];
+  dailyCaps: Partial<Record<QuotaAction, number>>;
+  /** ≤ 100 calendar ids (the CALENDAR_WRITE_SHARED id form, `k1.…`). */
+  writableSharedCalendars: string[];
+}
+/** The section versions S2 writes. */
+export const SECTION_MIN_READER = { apps: 1, accounts: 1, icloud: 1, policy: 1 } as const;
+/** The settings version this code reads. */
+export const CODE_SETTINGS_VERSION = 1;
+
+// ---------------------------------------------------------------------------------------------
+// Bounds
+
+export const MAX_APPS = 16;
+export const MAX_ACCOUNTS = 32;
+export const MAX_ALLOWLIST = 200;
+export const MAX_SHARED_CALENDARS = 100;
+export const MAX_LABEL = 60;
+/** settingsApply's document limit (C§28): UTF-8 bytes of the canonical JSON. */
+export const MAX_DOC_BYTES = 1_048_576;
+/** settingsApply's summary limit (C§28): UTF-16 code units. */
+export const MAX_SUMMARY = 1_024;
+/** A panel-entered client secret: 8..512 printable ASCII characters. The one definition is src/core/secrets.ts's (with
+ *  secretRefOf, the sealed-secret name); re-exported here for the planner and the panel. */
+export { PANEL_SECRET_RE, secretRefOf } from '../core/secrets';
+/** The account id the deployment's iCloud account always has; never a panel account id. */
+export const ICLOUD_ACCOUNT = 'icloud';
+
+// ---------------------------------------------------------------------------------------------
+// Problems (never a value: a code and identifiers only)
+
+export const SETTINGS_PROBLEM_CODES = [
+  'settings_section_unreadable', 'settings_doc_invalid', 'settings_unavailable', 'settings_off', 'settings_too_large',
+  'settings_no_change', 'edit_invalid', 'app_invalid', 'app_unknown', 'app_in_use', 'app_provider_changed', 'secret_invalid',
+  'secret_required', 'account_invalid', 'account_unknown', 'account_duplicate', 'account_reserved', 'account_app_unknown',
+  'too_many', 'policy_invalid', 'icloud_invalid', 'undo_unavailable',
+] as const;
+export type SettingsProblemCode = (typeof SETTINGS_PROBLEM_CODES)[number];
+export interface SettingsProblem {
+  readonly code: SettingsProblemCode;
+  readonly section?: SectionName;
+  readonly account?: AccountId;
+  readonly app?: AppId;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The validated view and the per-request snapshot
+
+/**
+ * What the code applies, per section: null = the section is missing (the deployment values apply); otherwise the
+ * validated section, or its fail-closed default when it was present but unreadable. Frozen.
+ */
+export interface SettingsView {
+  readonly apps: Readonly<Record<AppId, Readonly<PanelApp>>> | null;
+  readonly accounts: readonly Readonly<PanelAccount>[] | null;
+  readonly icloud: Readonly<AccountSwitches> | null;
+  readonly policy: Readonly<PanelPolicy> | null;
+}
+
+/**
+ * One request's settings (loadSettings in src/settings/store.ts).
+ *  - `rev`: the head revision (-1 when off, or unavailable with nothing cached).
+ *  - `doc`: the stored document AS STORED (sections verbatim, unknown and unreadable ones included), or null when nothing
+ *    is stored (rev 0), the stored text is not a version-1 document, or the store is off/unavailable with nothing cached.
+ *    Only planChange edits it; everything that APPLIES settings reads `view`.
+ *  - `view`: the validated sections (see SettingsView).
+ *  - `source`: 'store' (read now or reused by revision), 'off' (PANEL_SETTINGS=off: deployment values only, no panel
+ *    accounts), 'unavailable' (the read failed: fail closed).
+ *  - `at`: the head's time (0 when unknown).
+ */
+export interface SettingsSnapshot {
+  rev: number; doc: PanelDoc | null; problems: readonly SettingsProblem[]; source: 'store' | 'off' | 'unavailable';
+  view: SettingsView; at: number;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Defaults
+
+export const EMPTY_VIEW: SettingsView = Object.freeze({ apps: null, accounts: null, icloud: null, policy: null });
+/** A new account (and the plan's `account.add` defaults): everything on (owner decision). */
+export const DEFAULT_SWITCHES: Readonly<AccountSwitches> = Object.freeze({
+  enabled: true, ops: Object.freeze({ read: true, write: true, send: true }), readOnly: false, draftOnly: false,
+});
+function allCapsZero(): Partial<Record<QuotaAction, number>> {
+  const caps: Partial<Record<QuotaAction, number>> = {};
+  for (const a of QUOTA_ACTIONS) caps[a] = 0;
+  return caps;
+}
+/** Each section's fail-closed default (the section rule above). */
+export const FAIL_CLOSED: {
+  readonly apps: Readonly<Record<AppId, Readonly<PanelApp>>>;
+  readonly accounts: readonly Readonly<PanelAccount>[];
+  readonly icloud: Readonly<AccountSwitches>;
+  readonly policy: Readonly<PanelPolicy>;
+} = Object.freeze({
+  apps: Object.freeze({}),
+  accounts: Object.freeze([]) as readonly Readonly<PanelAccount>[],
+  icloud: Object.freeze({ enabled: true, ops: Object.freeze({ read: true, write: false, send: false }), readOnly: true, draftOnly: true }),
+  policy: Object.freeze({
+    outboundAllowlist: Object.freeze([]) as unknown as string[], dailyCaps: Object.freeze(allCapsZero()),
+    writableSharedCalendars: Object.freeze([]) as unknown as string[],
+  }),
+});
+/** Every section fail-closed: the view when the document cannot be read at all, or the store is unavailable with nothing known. */
+export const ALL_FAIL_CLOSED_VIEW: SettingsView = Object.freeze({
+  apps: FAIL_CLOSED.apps, accounts: FAIL_CLOSED.accounts, icloud: FAIL_CLOSED.icloud, policy: FAIL_CLOSED.policy,
+});
+/** The document with no section (what a first change starts from). */
+export function emptyDoc(): PanelDoc {
+  return { v: 1, sections: {} };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Field rules and zod schemas
+
+/** What the Durable Object refuses in a summary (C§28), also refused in labels: controls, format characters (bidirectional
+ *  controls, zero-width joiners), surrogates, line and paragraph separators. */
+export const UNPRINTABLE_RE = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
+const UNPRINTABLE_GLOBAL_RE = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu;
+const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const DOMAIN_LABEL = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
+const DOMAIN_RE = new RegExp(`^${DOMAIN_LABEL}(?:\\.${DOMAIN_LABEL})+$`);
+const SECRET_REF_RE = /^app:([a-z][a-z0-9-]{1,30}):([0-9a-f]{12})$/;
+
+/** What a label may not contain: UNPRINTABLE_RE except the zero-width joiner, which emoji sequences need (summaries strip it). */
+const LABEL_UNPRINTABLE_RE = /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]|(?!\u200D)\p{Cf}/u;
+
+/** A plain label: 1..60 characters, no leading or trailing whitespace, no control, format (bar U+200D) or separator character. */
+export function isPlainLabel(v: unknown): v is string {
+  return typeof v === 'string' && v.length >= 1 && v.length <= MAX_LABEL && v.trim() === v && !LABEL_UNPRINTABLE_RE.test(v);
+}
+/** A Microsoft authority: common, organizations, consumers, a tenant GUID or a verified domain (lowercase, ≤ 253). */
+export function isMicrosoftAuthority(v: unknown): v is string {
+  if (typeof v !== 'string' || v.length > 253) return false;
+  if (v === 'common' || v === 'organizations' || v === 'consumers') return true;
+  if (GUID_RE.test(v)) return true;
+  return DOMAIN_RE.test(v) && !/^\d+$/.test(v.slice(v.lastIndexOf('.') + 1));
+}
+/** A normalized address (normalizeAddress(v) === v). */
+export function isNormalizedAddress(v: unknown): v is string {
+  return typeof v === 'string' && v.length <= 254 && normalizeAddress(v) === v;
+}
+
+export const AppIdZ = z.string().regex(/^[a-z][a-z0-9-]{1,30}$/);
+export const PanelAccountIdZ = AccountIdZ.refine((v) => v !== ICLOUD_ACCOUNT);
+const LabelZ = z.string().refine(isPlainLabel);
+const ClientIdZ = z.string().regex(/^[\x21-\x7e]{1,256}$/);
+const AllowlistZ = z.array(z.string().refine(isNormalizedAddress)).max(MAX_ALLOWLIST)
+  .refine((l) => new Set(l).size === l.length);
+const CapsZ = z.partialRecord(z.enum(QUOTA_ACTIONS), z.number().int().min(0))
+  .refine((caps) => Object.entries(caps).every(([a, n]) => n === undefined || n <= QUOTA_MAX_DAILY[a as QuotaAction]));
+const OpsZ = z.object({ read: z.boolean(), write: z.boolean(), send: z.boolean() }).strict();
+export const AccountSwitchesZ = z.object({ enabled: z.boolean(), ops: OpsZ, readOnly: z.boolean(), draftOnly: z.boolean() }).strict();
+export const PanelAppZ = z.object({
+  provider: z.enum(['google', 'microsoft']), label: LabelZ, clientId: ClientIdZ, authority: z.string().max(253),
+  secretRef: z.string().regex(SECRET_REF_RE),
+}).strict().refine((a) => (a.provider === 'google' ? a.authority === 'google' : isMicrosoftAuthority(a.authority)));
+export const PanelAccountZ = z.object({
+  id: PanelAccountIdZ, label: LabelZ, app: AppIdZ,
+  enabled: z.boolean(), ops: OpsZ, readOnly: z.boolean(), draftOnly: z.boolean(),
+  loginHint: z.string().refine(isNormalizedAddress).optional(),
+  outboundAllowlist: AllowlistZ.optional(),
+  dailyCaps: CapsZ.optional(),
+}).strict();
+export const PanelPolicyZ = z.object({
+  outboundAllowlist: AllowlistZ,
+  dailyCaps: CapsZ,
+  writableSharedCalendars: z.array(z.string().max(1500).regex(ID_PATTERNS.calendar)).max(MAX_SHARED_CALENDARS)
+    .refine((l) => new Set(l).size === l.length),
+}).strict();
+/** A section's wrapper: `minReader` a positive integer, `items` anything (checked by the section's own schema). */
+export const SectionShellZ = z.object({ minReader: z.number().int().min(1).max(1_000_000), items: z.unknown() }).strict();
+
+/** Whether `ref` has the secret-ref form and names `appId` (the hash part is checked where the client id is known). */
+export function secretRefNames(ref: unknown, appId: string): boolean {
+  if (typeof ref !== 'string') return false;
+  const m = SECRET_REF_RE.exec(ref);
+  return m !== null && m[1] === appId;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Canonical JSON and the change hash
+
+function canon(v: unknown, depth: number): string {
+  if (depth > 64) throw new RangeError('canonicalJson: too deep');
+  if (v === null || typeof v === 'boolean') return JSON.stringify(v);
+  if (typeof v === 'number') return Number.isFinite(v) ? JSON.stringify(v) : 'null';
+  if (typeof v === 'string') return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${Array.from(v as unknown[], (x) => (x === undefined || typeof x === 'function' ? 'null' : canon(x, depth + 1))).join(',')}]`;
+  if (typeof v === 'object') {
+    const o = v as Record<string, unknown>;
+    const keys = Object.keys(o).filter((k) => o[k] !== undefined && typeof o[k] !== 'function').sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canon(o[k], depth + 1)}`).join(',')}}`;
+  }
+  return 'null';
+}
+
+/** Sorted keys (code-unit order), no whitespace; `undefined` members are dropped, as JSON.stringify does. */
+export function canonicalJson(v: unknown): string {
+  return canon(v, 0);
+}
+
+/** UTF-8 byte length of `s`. */
+export function utf8Bytes(s: string): number {
+  return new TextEncoder().encode(s).length;
+}
+
+/**
+ * The hash a change is confirmed under (the passkey step-up is bound to it): sha256 hex of the canonical JSON of the base
+ * revision, the next document and, per secret written, a digest of that secret (secretDigest), so a confirmed hash also
+ * pins which secret value is stored. Never the secret itself.
+ */
+export async function changeHash(base: number, next: PanelDoc, secretDigests: Readonly<Record<string, string>>): Promise<string> {
+  return sha256Hex(`pyramid-settings-change-v1\n${canonicalJson({ base, next, secrets: secretDigests })}`);
+}
+
+/** The digest of one panel-entered secret, for changeHash. */
+export async function secretDigest(plain: string): Promise<string> {
+  return sha256Hex(`pyramid-settings-secret-v1\n${plain}`);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Owner-typed text in summaries
+
+/**
+ * `s` made acceptable to settingsApply's summary rule (C§28): every character UNPRINTABLE_RE matches is removed (zero-width
+ * joiners inside emoji included), whitespace runs become one space, and the result is cut to `max` UTF-16 code units
+ * without splitting a surrogate pair. Never empty: an empty result is replaced by `fallback`.
+ */
+export function plainText(s: string, max: number = MAX_SUMMARY, fallback = '-'): string {
+  let t = String(s).replace(UNPRINTABLE_GLOBAL_RE, '').replace(/\s+/g, ' ').trim();
+  if (t.length > max) {
+    t = t.slice(0, max);
+    const last = t.charCodeAt(t.length - 1);
+    if (last >= 0xd800 && last <= 0xdbff) t = t.slice(0, -1);
+  }
+  return t.length === 0 ? fallback.slice(0, max) : t;
+}

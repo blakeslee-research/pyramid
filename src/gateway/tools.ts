@@ -40,7 +40,10 @@
 //  - the once-per-isolate realm observation (observeRealmOnce, same timing: on the request that first builds a call
 //    state, i.e. in buildServer when any tool family is effective; test/unit/gateway/realm-observe.test.ts);
 //  - the request's entries (one per connector group) behind `ToolCall.entry(group)`, built once per request and lazily
-//    per group, and the entry test seam (`__setEntriesForTest`) whose fakes the tool tests drive.
+//    per group, and the entry test seam (`__setEntriesForTest`) whose fakes the tool tests drive;
+//  - since Run 2 S2, the entries of the Google and Microsoft mail accounts: ONE PER (group, account) behind
+//    `ToolCall.restEntry(group, target)` (group 'graph' or 'gmail'), so any number of accounts per provider works. With an
+//    empty settings document there are none, and nothing here changes what is listed or called.
 //
 // Module-cycle note: src/mcp/server.ts imports this module and this module imports server.ts (registerBridgeTool, used
 // only inside functions) and the category tool modules; nothing here reads an imported value at module top level, and
@@ -51,7 +54,7 @@ import { CALENDAR_TOOLS } from '../categories/calendar/tools';
 import { createCalendarEntry } from '../categories/calendar/entry';
 import { CONTACTS_TOOLS } from '../categories/contacts/tools';
 import { createContactsEntry } from '../categories/contacts/entry';
-import { createGmailMailEntry, createGraphMailEntry, createIcloudMailEntry } from '../categories/mail/entry';
+import { createIcloudMailEntry, createRestMailEntry } from '../categories/mail/entry';
 import { MAIL_TOOLS } from '../categories/mail/tools';
 import { LEGACY_ACCOUNT } from '../config/binding-policy';
 import { getGatewayConfigFor } from '../config/load';
@@ -65,12 +68,12 @@ import type { CalendarService, ContactsService, MailService, ReadMailService } f
 import { auditRecord } from '../mcp/audit';
 import { registerBridgeTool, type BridgeAnnotations, type ToolDeps } from '../mcp/server';
 import { FANOUT_SELECTORS, parseToolInput, WRITE_SELECTOR } from '../mcp/schemas';
-import { visibleBindings, type GrantView, type VisibleBinding } from './accounts';
+import { accountKindOf, restKindOfConnector, visibleBindings, type GrantView, type VisibleBinding } from './accounts';
 import { checkedEgress } from './checked-egress';
 import type { AccountId, CategoryName, OpClass } from './contract';
 import { cursorGrant, cursorQueryHash, putCursor, takeCursor } from './cursors';
 import { hasMore, runFanout, type FanoutOutcome } from './fanout';
-import { decodeGlobalIdOf, encodeGlobalId, isLegacyFormat } from './ids';
+import { decodeGlobalIdOf, encodeGlobalId, isLegacyFormat, kindByName, type AccountKindOf } from './ids';
 import { CATEGORIES } from './registry';
 import { resolveCall } from './resolve';
 
@@ -89,13 +92,25 @@ export interface IdField {
   readonly accepts?: readonly ('id' | 'role' | 'name')[];
 }
 
-/** The per-request entries, one per connector group (`m365` and `gmail`: the linked work mail accounts, read-only). */
+/**
+ * The per-request entry groups of the seam: `mail` (iCloud), `calendar`, `contacts`, and `m365` / `gmail`, which stand for
+ * the Microsoft and Google mail accounts (Run 2 S2: reads and writes). The real REST entries are per account
+ * (restEntry); the seam's `m365` / `gmail` entry serves every account of that provider unless `rest` names the account.
+ */
 export type EntryGroup = 'mail' | 'calendar' | 'contacts' | 'm365' | 'gmail';
+
+/** A REST mail entry group: Microsoft Graph or the Gmail API (src/categories/mail/entry.ts mailGroupOf). */
+export type RestMailGroup = 'graph' | 'gmail';
+
+/** The seam group standing for each REST mail group. */
+const SEAM_GROUP_OF: Readonly<Record<RestMailGroup, 'm365' | 'gmail'>> = { graph: 'm365', gmail: 'gmail' };
 
 /** One request's entries (null = unavailable). The test seam supplies them through `EntriesFactory`. */
 export type Entries = {
   mail: MailService | null; calendar: CalendarService | null; contacts: ContactsService | null;
-  m365: ReadMailService | null; gmail: ReadMailService | null;
+  m365: MailService | ReadMailService | null; gmail: MailService | ReadMailService | null;
+  /** Test seam only: per REST account, keyed `<group>:<account>` (e.g. `graph:work`); absent → the provider's group above. */
+  rest?: Readonly<Record<string, MailService | null>>;
 };
 
 /** What a spec's `run` / `page` gets for one call (one source of a fan-out). */
@@ -116,6 +131,11 @@ export interface ToolCall {
    * once per call state). An absent group → BridgeError('disabled').
    */
   entry<G extends EntryGroup>(group: G): NonNullable<Entries[G]>;
+  /**
+   * Run 2 S2: the mail entry of the Google or Microsoft account of `target` (one per account and call state; the seam's
+   * per-account entry, else its provider group). An unavailable entry, or a target of another group → BridgeError('disabled').
+   */
+  restEntry(group: RestMailGroup, target: VisibleBinding): MailService;
 }
 
 interface SpecBase<I> {
@@ -278,6 +298,8 @@ interface CallState {
   readonly seamed: Entries | null;
   /** The entries built so far (null = unavailable), lazily, each at most once. */
   readonly built: { [G in EntryGroup]?: Entries[G] };
+  /** The REST entries built so far, per `<group>:<account>` (null = unavailable), each at most once. */
+  readonly rest: Map<string, MailService | null>;
 }
 
 /** One call state per request (per ToolDeps, which handler.ts makes once per request). */
@@ -289,7 +311,7 @@ function newState(t: ToolDeps, sctx: ServiceContext, observe: boolean): CallStat
   const seamed = seam === null ? null : seam(t.deps, sctx);
   const base = callDepsOverride !== null && isTestMode() ? callDepsOverride(t.deps) : t.deps;
   if (seam === null && observe) observeRealmOnce(sctx.log, sctx.correlationId);
-  return { sctx, deps: depsView(base, sctx), seamed, built: {} };
+  return { sctx, deps: depsView(base, sctx), seamed, built: {}, rest: new Map() };
 }
 
 /**
@@ -334,13 +356,23 @@ function groupEnabled(e: Readonly<Record<Family, boolean>>, g: EntryGroup): bool
   }
 }
 
+/** The first visible mail binding of a REST seam group's provider (requestEntries' `m365` / `gmail`), or null. */
+function firstRestBinding(deps: AppDeps, g: 'm365' | 'gmail'): VisibleBinding | null {
+  for (const vb of visibleBindings(deps, { tags: '*' }, 'mail')) if (restKindOfConnector(vb.binding.connector) === g) return vb;
+  return null;
+}
+
 function construct(g: EntryGroup, deps: AppDeps, sctx: ServiceContext): unknown {
   switch (g) {
     case 'mail': return createIcloudMailEntry(deps, sctx);
     case 'calendar': return createCalendarEntry(deps, sctx);
     case 'contacts': return createContactsEntry(deps, sctx);
-    case 'm365': return createGraphMailEntry(deps, sctx);
-    case 'gmail': return createGmailMailEntry(deps, sctx);
+    case 'm365':
+    case 'gmail': {
+      // The group as one entry exists for the tests' requestEntries only: the entry of the provider's first account.
+      const vb = firstRestBinding(deps, g);
+      return vb === null ? null : createRestMailEntry(deps, sctx, vb);
+    }
   }
 }
 
@@ -386,6 +418,31 @@ function entryOf<G extends EntryGroup>(s: CallState, g: G): NonNullable<Entries[
   const v = groupOf(s, g);
   if (v == null) throw new BridgeError('disabled');
   return v as NonNullable<Entries[G]>;
+}
+
+/**
+ * Run 2 S2: the REST entry of `target`'s account for a call (see ToolCall.restEntry). The seam's per-account entry, else its
+ * provider group; without the seam, built once per (group, account) per call state when the provider's family is
+ * effective (a constructor that throws makes only that account's entry unavailable, logged as its group's).
+ */
+function restEntryOf(s: CallState, group: RestMailGroup, target: VisibleBinding): MailService {
+  if (target === null || typeof target !== 'object' || (group !== 'graph' && group !== 'gmail')) throw new BridgeError('disabled');
+  const kind = restKindOfConnector(target.binding.connector);
+  const seamGroup = SEAM_GROUP_OF[group];
+  if (kind !== seamGroup) throw new BridgeError('disabled');
+  const key = `${group}:${target.account}`;
+  let v: MailService | ReadMailService | null | undefined;
+  if (s.seamed !== null) {
+    const per = s.seamed.rest;
+    v = per !== undefined && Object.prototype.hasOwnProperty.call(per, key) ? per[key] : s.seamed[seamGroup];
+  } else {
+    if (!s.rest.has(key)) {
+      s.rest.set(key, buildGroup(s.sctx, seamGroup, groupEnabled(s.deps.cfg.effective, seamGroup), () => createRestMailEntry(s.deps, s.sctx, target)));
+    }
+    v = s.rest.get(key);
+  }
+  if (v == null) throw new BridgeError('disabled');
+  return v as MailService;
 }
 
 /**
@@ -583,7 +640,7 @@ interface Prepared {
   readonly account: AccountId | null;
 }
 
-function legacyForm(spec: AnyToolSpec, validated: Record<string, unknown>, resolved: Record<string, unknown>): Record<string, unknown> {
+function legacyForm(spec: AnyToolSpec, validated: Record<string, unknown>, resolved: Record<string, unknown>, kindOf: AccountKindOf): Record<string, unknown> {
   let out = resolved;
   for (const f of spec.idFields) {
     if (f.accepts === undefined) continue;
@@ -592,7 +649,7 @@ function legacyForm(spec: AnyToolSpec, validated: Record<string, unknown>, resol
     if (!own(validated, key)) {
       delete copy[key];
     } else {
-      const mapped = rewriteAt(validated, segsOf(f.path), 0, (v) => decodeGlobalIdOf(f.kind, v)?.legacy ?? v) as Record<string, unknown>;
+      const mapped = rewriteAt(validated, segsOf(f.path), 0, (v) => decodeGlobalIdOf(f.kind, v, kindOf)?.legacy ?? v) as Record<string, unknown>;
       copy[key] = mapped[key];
     }
     out = copy;
@@ -615,7 +672,8 @@ function prepare(spec: AnyToolSpec, args: unknown, t: ToolDeps, s: CallState): P
   // 3. zod over the spec input plus the selectors.
   const validated = parseToolInput(toolInputSchema(spec), args) as Record<string, unknown>;
   // 4. targets, id decoding, W1-W3 (SEC-80/81): before idempotency, quota, lease or network.
-  const r = resolveCall(spec, validated, visibleBindings(t.deps, grantOf(t)), fanoutMax(t.deps));
+  const visible = visibleBindings(t.deps, grantOf(t));
+  const r = resolveCall(spec, validated, visible, fanoutMax(t.deps));
   if (r.targets.length === 0) throw new BridgeError('invalid_input', { reason: 'no_matching_accounts' });
   if (spec.targeting !== 'fanout' && r.targets.length !== 1) throw new BridgeError('internal', { reason: 'targets' });
   // 5. the category's validate hook (none declared today).
@@ -623,7 +681,7 @@ function prepare(spec: AnyToolSpec, args: unknown, t: ToolDeps, s: CallState): P
   hooks.validate?.(spec.name, r.input, new Set<string>());
   return {
     spec, s, targets: r.targets, input: r.input, perTarget: r.perTarget,
-    legacy: legacyForm(spec, validated, r.input),
+    legacy: legacyForm(spec, validated, r.input, accountKindOf(visible)),
     account: spec.targeting === 'fanout' ? null : r.targets[0]!.account,
   };
 }
@@ -634,6 +692,7 @@ function callFor(t: ToolDeps, s: CallState, target: VisibleBinding | null, sctx:
   return {
     deps: s.deps, sctx, scope: t.scope, target, log: t.deps.log,
     entry: <G extends EntryGroup>(g: G) => entryOf(s, g),
+    restEntry: (g: RestMailGroup, vb: VisibleBinding) => restEntryOf(s, g, vb),
   };
 }
 
@@ -708,12 +767,15 @@ async function execute(p: Prepared, t: ToolDeps): Promise<unknown> {
 
 // ----- steps 8 and 9: ids to the second format, then labels -----
 
-/** Step 8: every declared output id of `v` (a result, or one fan-out item) in the second format of `account`. */
-export function encodeOutputIds(spec: AnyToolSpec, v: unknown, account: AccountId): unknown {
+/**
+ * Step 8: every declared output id of `v` (a result, or one fan-out item) in the second format of `account`, whose mail
+ * KIND `kindOf` gives (the target bindings' kinds; the default reads the accounts of before Run 2 S2 by name).
+ */
+export function encodeOutputIds(spec: AnyToolSpec, v: unknown, account: AccountId, kindOf: AccountKindOf = kindByName): unknown {
   let out = v;
   for (const f of spec.outputIds) {
     if (isTestMode() && isRecord(out) && !own(out, topKey(f.path))) specMistake(spec, `output id '${f.path}' matches nothing in a result`);
-    out = rewriteAt(out, segsOf(f.path), 0, (s) => encodeGlobalId(f.kind, account, s));
+    out = rewriteAt(out, segsOf(f.path), 0, (s) => encodeGlobalId(f.kind, account, s, kindOf));
   }
   return out;
 }
@@ -739,19 +801,20 @@ export function label(v: unknown, vb: VisibleBinding, withTags: boolean): unknow
 /** Steps 8 and 9 over the inner result: the caller-visible result. */
 function present(p: Prepared, inner: unknown): unknown {
   const spec = p.spec;
+  const kindOf = accountKindOf(p.targets);
   if (spec.targeting !== 'fanout') {
     const vb = p.targets[0]!;
     if (isTestMode() && isRecord(inner) && (own(inner, 'account') || own(inner, 'tags'))) {
       specMistake(spec, 'the result carries account or tags (labels are the core\'s)');
     }
-    return label(encodeOutputIds(spec, inner, vb.account), vb, spec.targeting === 'byId');
+    return label(encodeOutputIds(spec, inner, vb.account, kindOf), vb, spec.targeting === 'byId');
   }
   const f = inner as FanoutInner;
   const byAccount = new Map(p.targets.map((vb) => [vb.account, vb] as const));
   const items = f.out.items.map((it) => {
     const vb = byAccount.get(it.account);
     if (vb === undefined) throw new BridgeError('internal', { reason: 'fanout_account' });
-    return label(encodeOutputIds(spec, it, vb.account), vb, true);
+    return label(encodeOutputIds(spec, it, vb.account, kindOf), vb, true);
   });
   return {
     items,

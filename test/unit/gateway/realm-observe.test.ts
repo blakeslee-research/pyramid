@@ -23,7 +23,7 @@ import type { AppDeps, ServiceContext } from '../../../src/core/context';
 import type { Env } from '../../../src/core/env';
 import { realmIntact } from '../../../src/core/intrinsics';
 import type { Logger } from '../../../src/core/log';
-import type { Entries } from '../../../src/gateway/tools';
+import type { Entries, EntryGroup } from '../../../src/gateway/tools';
 import { captureLogger, TEST_VARS, testScope, testServiceContext } from '../../fakes/test-deps';
 
 const INTRINSICS_PATH = '../../../src/core/intrinsics';
@@ -50,7 +50,7 @@ async function freshCreateEntries(): Promise<CreateEntries> {
 }
 
 /** Which groups exist (the services themselves are fresh objects per call). */
-const groups = (s: Entries): Record<keyof Entries, boolean> => ({
+const groups = (s: Entries): Record<EntryGroup, boolean> => ({
   mail: s.mail !== null, calendar: s.calendar !== null, contacts: s.contacts !== null, m365: s.m365 !== null, gmail: s.gmail !== null,
 });
 
@@ -78,7 +78,7 @@ describe('the tool layer: the once-per-isolate realm observation', () => {
     const createEntries = await freshCreateEntries();
     const cap = captureLogger();
     const deps = appDeps();
-    const built: Record<keyof Entries, boolean>[] = [];
+    const built: Record<EntryGroup, boolean>[] = [];
     for (let i = 0; i < 4; i++) built.push(groups(createEntries(deps, testServiceContext(cap.log))));
     expect(tamperLines(cap.lines)).toEqual([]);
     expect(cap.lines).toEqual([]);
@@ -90,7 +90,7 @@ describe('the tool layer: the once-per-isolate realm observation', () => {
     const cap = captureLogger();
     const deps = appDeps();
     const built = await withReplacedBuiltIn(() => {
-      const out: Record<keyof Entries, boolean>[] = [];
+      const out: Record<EntryGroup, boolean>[] = [];
       for (let i = 0; i < 6; i++) out.push(groups(createEntries(deps, testServiceContext(cap.log, 120_000, `cid-realm-${i}`))));
       return out;
     });

@@ -248,31 +248,39 @@ describe('the copies are test code', () => {
  */
 const CONTACTS_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze({
   // D6b: requireBindingPolicy gains an optional `account` (default `icloud`); the copies call it without one, same answers.
-  'src/config/binding-policy.ts': 'facb7527597023196999fa1e925436d132fdda19e168903255ae1375f63587cb',
+  // S2: binding-policy.ts changed in comments only; load.ts gains the panel layer (accounts and apps from the stored settings, overlaid
+  // after the environment's), schema.ts the panel app and account shapes, config.ts the optional legacy ceilings, the panel view and
+  // withSettings, ids.ts the mail account kinds list, secrets.ts the panel app secrets: all additions, the copies call none of them and
+  // every environment-only answer they use is unchanged (the calendar and contacts comparison suites run on the same tree and pass).
+  'src/config/binding-policy.ts': '2bdee0e8d3da1d828eadb97b7359d6f2d34e51b605ae1de5b4083d5bf8840553',
   'src/config/connectors.ts': '48c709cd2c75896f2c6bdc65b281aa802817f3c32de6904892c2e465d2d6883c',
-  'src/config/load.ts': '3f8631e4382927837ef6c05eec9e692dfb57cde92fc46566ffa04178280c0e4b',
+  'src/config/load.ts': '25cab9c1d4e938c434e359172b801b42f9a5dde504fafa46bd6bbb00db7574cb',
   'src/config/pyramid.config.ts': '34e9eeb3b98f8ffbf4d047e6c3cd362c1a815878152400be61e31c93ce24882b',
-  'src/config/schema.ts': 'ede54c80c3a6f53cbe1134ae9c6664111d5031be0e627e7593c7f2fe96522127',
+  'src/config/schema.ts': 'b4e60f7e830969d35623c084a2b04457bd89d736d92af3239416630ba73225aa',
   'src/core/address.ts': 'a6d9c4dd952c4395fc52692422b5115b09a53e344c862fc51e5668ad37873cea',
-  'src/core/config.ts': 'e051fb70dd07a2a9ead1a2073a7b8d34b56eeecea05e5dd7dda6b9f1d222dddd',
+  // S2 fix pass (A-3): a CALENDAR_WRITE_SHARED that is present but blank is now a legacy ceiling of nobody (legacyCeilings only);
+  // calendarWriteShared, which the copies' world reads, is built exactly as before.
+  'src/core/config.ts': 'b96db7cb522b82e3548b485d5f07cdca4b09d9fec3d76a463b5828abf3ead405',
   'src/core/content.ts': 'c520ced6e58ec853a64882e0b9d27789a21104f03d295d103a53677703b1ede7',
   'src/core/crypto.ts': '2938e15652e87d3a89756388fab42aa4574144f18676cf2eaf68a46198699224',
   'src/core/errors.ts': '2f0f5a04c72e78cb5e5ccd08af27d1594b1dceebb42e60bbf580271484cc3388',
   'src/core/etag.ts': 'a4bc56e3fb5132be2f7004493dc08475d6d27b54e4a812a82065159e03ef3a00',
   // D6a: the id decoders use the captured built-ins (src/core/intrinsics.ts, which joins the closure), same answers.
   // D6b: canonicalJson (queryHash) reads the captured built-ins (isArray, keys, jsonStringify); the same output for every input.
-  'src/core/ids.ts': 'b873c98a71c1451d1cdc0e288448176abbc01ba38927a3b92ee09a895490e8e4',
+  'src/core/ids.ts': '1417cd0f58bbcb0c7a099d65a5d5842b85b9f4d03d8d2dcfb400782263180bf1',
   'src/core/intrinsics.ts': 'eeeae89224b3f81eeed8a0a41e3f3390606d15450e17d5ac9188f1b0e5d255b7',
   'src/core/limits.ts': 'd952165218db3b536fa348b480ecc38a3ad517c3f3e2d3e1872253f1b1854d6b',
   'src/core/link-render.ts': '1f98b6a83e824cdd914e92bfae6a79480c897fe1702965c69aaf021cfc0da716',
   'src/core/policy.ts': '36b96758868593cc2579bf98cea60de15fa3e5acc61961a0c5a539cb3c16c972',
   'src/core/retry.ts': '99da63362201bbab36fdc2e0685d6cbd3bc8e39e369bdcba21b349b7965c9c73',
-  'src/core/secrets.ts': '65958841bbd45e452ed61df0a08c1576f69cb4907afef73358fb27ef0b2d1a1c',
+  'src/core/secrets.ts': '77872a8aaed52b4a7429e1b0eec1721cd2d715458a4411e1d6881266a3a8e626',
   // D6a: the two new cursor method types on the state interface (cursorPut, cursorTake); nothing the copies call changed.
   // D6b: the two grant-view method types on the state interface (grantViewGet, grantViewPut; no caller); nothing the copies call changed.
   // S1a: the ten schema-v6 method types and their result types on the state interface, and accountQuotaKeys / accountCachePrefix in
   // state-keys (purely additive; no caller); nothing the copies call changed.
-  'src/core/state.ts': 'c91d23f5e0e12707765277ebe2c926126ee6482cf158d3ec97c9b6960868e0b0',
+  // S2 fix pass (B-2): noteAuthFor's outcome gains 'app_rejected' and AccountHealth.lastErrorCode the string
+  // 'app_credentials_rejected' (a widened union and comments; no schema change); nothing the copies call changed.
+  'src/core/state.ts': '9d81c9e657f3e27283c491d1408171fa0a2723287d32e33f4cc741074010c869',
   'src/gateway/account-state.ts': '1f037d14a25aa37e8585c2d61c648f8f81aacdf2f4ccac7acd6493fa3fd61774',
   // D6c: the DavHome type import re-rooted (src/protocols/dav/discovery.ts deleted; the type comes from ./connector-io); no code changed.
   'src/protocols/dav/href.ts': 'c57684414035e7c715a849459cc352cf937cb0301ce4e9fadb8e7453feb3806f',

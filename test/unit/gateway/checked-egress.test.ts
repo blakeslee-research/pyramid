@@ -10,14 +10,13 @@
 //  - The checker's CPU per request, measured on the largest real path.
 import { describe, expect, it } from 'vitest';
 import type { DavHttpRequest, DavHttpResponse, Egress, LinkedHttpRequest, LinkedHttpResponse } from '../../../src/core/egress';
-import type { AppDeps } from '../../../src/core/context';
 import type { Logger } from '../../../src/core/log';
 import type { ConnectorManifestDecl } from '../../../src/gateway/contract';
 import {
-  type CheckerSource, checkedEgress, EXCLUDED_IDENTITY_READS, finalUrlHost, OBSERVATION_CODES, OBSERVE_CAP, observedChecker,
+  type CheckerSource, checkedEgress, EXCLUDED_IDENTITY_READS, EXCLUDED_LINKED_TARGETS, finalUrlHost, OBSERVATION_CODES, OBSERVE_CAP, observedChecker,
 } from '../../../src/gateway/checked-egress';
 import { compilePattern, execPattern } from '../../../src/gateway/hosts';
-import { tokenIdentity } from '../../../src/gateway/oauth/providers';
+import { GMAIL_PROFILE_PATH, GRAPH_ME_PATH } from '../../../src/gateway/oauth/identity';
 import { CONNECTOR_DECLS } from '../../../src/gateway/registry';
 import { bindSettings, checkHost, checkRequest, compileManifest } from '../../../src/gateway/routes';
 import { captureLogger } from '../../fakes/test-deps';
@@ -519,9 +518,11 @@ describe('excluded: core OAuth traffic is never checked', () => {
       checkHost: (...a) => { checks++; return checkHost(...a); },
     });
     const { e, calls, lines } = setup({ source });
+    const app = { id: 'ms', provider: 'microsoft' as const, clientId: 'c', authority: 'common' };
     const reqs: LinkedHttpRequest[] = [
-      { target: 'm365-token', path: '/11111111-2222-3333-4444-555555555555/oauth2/v2.0/token', form: { grant_type: 'refresh_token', refresh_token: 'r' }, timeoutMs: 1, maxResponseBytes: 65_536 },
-      { target: 'google-token', path: '/token', form: { grant_type: 'refresh_token', refresh_token: 'r' }, timeoutMs: 1, maxResponseBytes: 65_536 },
+      { target: 'ms-token', path: '/common/oauth2/v2.0/token', form: { grant_type: 'refresh_token', refresh_token: 'r' }, app, timeoutMs: 1, maxResponseBytes: 65_536 },
+      { target: 'google-token', path: '/token', form: { grant_type: 'refresh_token', refresh_token: 'r' }, app: { ...app, id: 'google', provider: 'google', authority: 'google' }, timeoutMs: 1, maxResponseBytes: 65_536 },
+      { target: 'google-revoke', path: '/revoke', form: { token: 'r' }, app: { ...app, id: 'google', provider: 'google', authority: 'google' }, timeoutMs: 1, maxResponseBytes: 16_384 },
       { target: 'graph', path: EXCLUDED_IDENTITY_READS.graph, bearer: 'tok-0123456789', timeoutMs: 1, maxResponseBytes: 65_536 },
       { target: 'gmail', path: EXCLUDED_IDENTITY_READS.gmail, bearer: 'tok-0123456789', timeoutMs: 1, maxResponseBytes: 65_536 },
     ];
@@ -536,13 +537,50 @@ describe('excluded: core OAuth traffic is never checked', () => {
     expect(lines()).toEqual([line({ connector: 'graph-mail', upstream: 'graph', reason: 'route_unmatched', method: 'GET', code: 'path_unmatched' })]);
   });
 
-  it('the identity-read exclusions are the exact paths providers.ts tokenIdentity sends', async () => {
-    const { e, calls, lines } = setup({ answer: () => Promise.resolve({ status: 200, headers: new Headers(), bytes: new TextEncoder().encode('{}') }) });
-    const deps = { egress: e } as unknown as AppDeps;
-    await tokenIdentity(deps, 'm365', 'access-token-123');
-    await tokenIdentity(deps, 'gmail', 'access-token-123');
-    expect(calls.map((c) => (c.args[0] as LinkedHttpRequest).path)).toEqual([EXCLUDED_IDENTITY_READS.graph, EXCLUDED_IDENTITY_READS.gmail]);
+  it('the identity-read exclusions are the exact paths identity.ts identityOf sends; the token targets are the S2 names', () => {
+    expect(EXCLUDED_IDENTITY_READS).toEqual({ graph: GRAPH_ME_PATH, gmail: GMAIL_PROFILE_PATH });
+    expect(EXCLUDED_LINKED_TARGETS).toEqual(['ms-token', 'google-token', 'google-revoke']);
+    expect(Object.isFrozen(EXCLUDED_LINKED_TARGETS)).toBe(true);
+  });
+});
+
+describe('excluded: bearer writes (S2) pass through untouched and are never observed', () => {
+  it('a connector\'s POST and PATCH write routes and the core\'s send recipes: same objects through, no line, no check', async () => {
+    let checks = 0;
+    const source = realSource({
+      checkRequest: (...a) => { checks++; return checkRequest(...a); },
+      checkHost: (...a) => { checks++; return checkHost(...a); },
+    });
+    const result = Promise.resolve({ status: 201, headers: new Headers(), bytes: new TextEncoder().encode('{}') });
+    const { e, calls, lines } = setup({ source, answer: () => result });
+    const body = new TextEncoder().encode('{}');
+    const ab = { write: true, send: true };
+    const reqs: LinkedHttpRequest[] = [
+      linkedReq({ target: 'graph', method: 'POST', path: '/v1.0/me/messages', body: new TextEncoder().encode('QUJD'), bodyType: 'mime-base64', abilities: ab }),
+      linkedReq({ target: 'graph', method: 'PATCH', path: '/v1.0/me/messages/AAMk', body, bodyType: 'json', abilities: ab }),
+      linkedReq({ target: 'graph', method: 'POST', path: '/v1.0/me/messages/AAMk/send', body: new Uint8Array(0), bodyType: 'empty', abilities: ab }),
+      linkedReq({ target: 'gmail', method: 'POST', path: '/gmail/v1/users/me/messages/send', body, bodyType: 'json', abilities: ab }),
+      linkedReq({ target: 'gmail', method: 'POST', path: '/gmail/v1/users/me/drafts', body, bodyType: 'json', abilities: ab }),
+      // Even a write no rule would accept: the egress pins it, the decorator stays silent.
+      linkedReq({ target: 'graph', method: 'POST', path: '/v1.0/me/sendMail', body, bodyType: 'json', abilities: ab }),
+    ];
+    for (const r of reqs) expect(e.linkedFetch(r)).toBe(result);
+    await settle();
+    expect(calls.map((c) => c.args[0])).toEqual(reqs);
+    for (let i = 0; i < reqs.length; i++) expect(calls[i]!.args[0]).toBe(reqs[i]);
     expect(lines()).toEqual([]);
+    expect(checks).toBe(0);
+  });
+
+  it('a GET (method absent or GET) is still observed as before', async () => {
+    const { e, lines } = setup();
+    void e.linkedFetch(linkedReq({ target: 'graph', method: 'GET', path: '/v1.0/me/nowhere' }));
+    void e.linkedFetch(linkedReq({ target: 'graph', path: '/v1.0/me/nowhere' }));
+    await settle();
+    expect(lines()).toEqual([
+      line({ connector: 'graph-mail', upstream: 'graph', reason: 'route_unmatched', method: 'GET', code: 'path_unmatched' }),
+      line({ connector: 'graph-mail', upstream: 'graph', reason: 'route_unmatched', method: 'GET', code: 'path_unmatched' }),
+    ]);
   });
 });
 

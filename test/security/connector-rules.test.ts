@@ -2800,38 +2800,48 @@ const IMPORT_PINS: Readonly<Record<string, Record<string, string[]>>> = {
     'value src/protocols/dav/connector-io': ['isIcloudDavOrigin'],
   },
   'src/connectors/gmail-mail/index.ts': {
+    // S2: the writes (update, saveDraft, threadRef) add the append/change/update DTO types and ThreadRefDto, ComposedMessage, and the pure
+    // request-body and path builders of the modify, trash, draft and thread routes (src/protocols/mailrest/gmail.ts); none sends a byte.
     'type src/categories/mail/dto': [
-      'MailConnector', 'MailContainerDto', 'MailContainerListDto', 'MailContainerRef', 'MailEnvelopeDto', 'MailFetchOptions', 'MailFetchedDto',
-      'MailListOptions', 'MailPageRequest', 'MailQuery', 'MailSearchPageDto',
+      'MailAppendOptions', 'MailAppendedDto', 'MailChange', 'MailConnector', 'MailContainerDto', 'MailContainerListDto', 'MailContainerRef',
+      'MailEnvelopeDto', 'MailFetchOptions', 'MailFetchedDto', 'MailListOptions', 'MailPageRequest', 'MailQuery', 'MailSearchPageDto',
+      'MailUpdateOptions', 'MailUpdateOutcomeDto', 'MailUpdateResultDto', 'ThreadRefDto',
     ],
-    'type src/gateway/contract': ['ConnectorHandles', 'ConnectorImpl', 'HttpResponse', 'LocalId', 'MailCapability'],
+    'type src/gateway/contract': ['ComposedMessage', 'ConnectorHandles', 'ConnectorImpl', 'HttpResponse', 'LocalId', 'MailCapability'],
     'type src/protocols/mailrest/gmail': ['GmailLabel'],
     'value src/connectors/gmail-mail/manifest': ['gmailMail'],
     'value src/gateway/kit': ['BridgeError', 'KIT_LIMITS', 'asLocal', 'defineConnector', 'linkedStatusError'],
     'value src/protocols/mailrest/common': ['mapLimit'],
     'value src/protocols/mailrest/gmail': [
-      'ALL_MAIL', 'GMAIL_LABELS_PATH', 'decodeGmailB64', 'flagsOf', 'gmailSearchTerms', 'headerBlock', 'headerList', 'internalIso',
-      'internalIsoOrNull', 'isGmailId', 'isJsonObject', 'isListedSystem', 'isPageToken', 'keptRebuiltHeaders', 'labelCountsOf', 'labelIdsOf',
-      'labelPath', 'labelsOf', 'locationOf', 'messageIdsOf', 'messagePath', 'messagesListPath', 'metadataPath', 'nextPageTokenOf',
-      'parseGmailJson', 'roleLabelOf', 'roleOfLabel', 'sizeEstimate', 'stringOrNull', 'walkParts',
+      'ALL_MAIL', 'GMAIL_DRAFTS_PATH', 'GMAIL_LABELS_PATH', 'decodeGmailB64', 'draftBody', 'draftMessageIdOf', 'flagsOf', 'gmailSearchTerms',
+      'headerBlock', 'headerList', 'internalIso', 'internalIsoOrNull', 'isGmailId', 'isJsonObject', 'isListedSystem', 'isModifiableLabel',
+      'isPageToken', 'keptRebuiltHeaders', 'labelCountsOf', 'labelIdsOf', 'labelPath', 'labelsOf', 'locationOf', 'messageIdsOf', 'messagePath',
+      'messagesListPath', 'metadataPath', 'modifyBody', 'modifyPath', 'nextPageTokenOf', 'parseGmailJson', 'roleLabelOf', 'roleOfLabel',
+      'sizeEstimate', 'stringOrNull', 'threadIdOf', 'threadPath', 'trashPath', 'walkParts',
     ],
     'value src/protocols/mime/parse': ['decodeCharset', 'isFullParse'],
   },
   'src/connectors/graph-mail/index.ts': {
+    // S2: the writes (update, saveDraft) add the append/change/update DTO types, ComposedMessage and HttpMethod, and the pure request-body
+    // and path builders of the draft-create, move and flags routes (src/protocols/mailrest/graph.ts); none sends a byte.
+    // S2 fix pass (C-3): MailListOptions (the write's fresh listing asks for Outbox) and GRAPH_OUTBOX_WELL_KNOWN, the constant
+    // well-known name it reads; neither sends a byte on its own.
     'type src/categories/mail/dto': [
-      'MailConnector', 'MailContainerDto', 'MailContainerListDto', 'MailContainerRef', 'MailEnvelopeDto', 'MailFetchOptions', 'MailFetchedDto',
-      'MailPageRequest', 'MailQuery', 'MailRole', 'MailSearchPageDto',
+      'MailAppendOptions', 'MailAppendedDto', 'MailChange', 'MailConnector', 'MailContainerDto', 'MailContainerListDto', 'MailContainerRef',
+      'MailEnvelopeDto', 'MailFetchOptions', 'MailFetchedDto', 'MailListOptions', 'MailPageRequest', 'MailQuery', 'MailRole', 'MailSearchPageDto',
+      'MailUpdateOptions', 'MailUpdateOutcomeDto', 'MailUpdateResultDto',
     ],
-    'type src/gateway/contract': ['ConnectorHandles', 'HttpResponse', 'LocalId'],
+    'type src/gateway/contract': ['ComposedMessage', 'ConnectorHandles', 'HttpMethod', 'HttpResponse', 'LocalId'],
     'type src/protocols/mailrest/graph': ['GraphFolder'],
     'value src/connectors/graph-mail/manifest': ['graphMail'],
     'value src/gateway/kit': ['BridgeError', 'KIT_LIMITS', 'asLocal', 'defineConnector', 'linkedStatusError'],
     'value src/protocols/mailrest/graph': [
-      'FOLDERS_BASE', 'FOLDER_DEPTH_MAX', 'GRAPH_FOLDERS_MAX', 'GRAPH_FOLDER_REQUESTS_MAX', 'GRAPH_ROLES', 'attachmentsPath', 'childFoldersBase',
-      'flagsOf', 'folderGetPath', 'folderOf', 'folderPagePath', 'folderUrlPart', 'headerListOf', 'isGraphId', 'isJsonObject', 'isSkip',
-      'isSkipToken', 'isoOrNull', 'keptHeaders', 'listedLocal', 'messageFullPath', 'messageMetaPath', 'messageRawPath', 'pageTokenOf',
-      'parseJsonObject', 'rawAddressOf', 'rawAddressesOf', 'rebuiltPagePath', 'roleKeyword', 'searchPath', 'sizeOf', 'strOrNull', 'wellKnownName',
-      'wellKnownPath',
+      'FOLDERS_BASE', 'FOLDER_DEPTH_MAX', 'GRAPH_DRAFT_CREATE_PATH', 'GRAPH_FOLDERS_MAX', 'GRAPH_FOLDER_REQUESTS_MAX', 'GRAPH_OUTBOX_WELL_KNOWN', 'GRAPH_ROLES',
+      'attachmentsPath', 'childFoldersBase', 'createdIdOf', 'draftMimeBody', 'flagsBody', 'flagsOf', 'folderGetPath', 'folderOf', 'folderPagePath',
+      'folderUrlPart', 'headerListOf', 'isGraphId', 'isJsonObject', 'isSkip', 'isSkipToken', 'isoOrNull', 'keptHeaders', 'listedLocal',
+      'messageFlagsPath', 'messageFullPath', 'messageMetaPath', 'messageMovePath', 'messageRawPath', 'moveBody', 'moveDestinationOf',
+      'pageTokenOf', 'parseJsonObject', 'rawAddressOf', 'rawAddressesOf', 'rebuiltPagePath', 'roleKeyword', 'searchPath', 'sizeOf', 'strOrNull',
+      'wellKnownName', 'wellKnownPath',
     ],
     'value src/protocols/mime/parse': ['isFullParse'],
   },

@@ -1002,10 +1002,10 @@ export class FakeState implements BridgeStateApi {
     return clone(r.circuit);
   }
 
-  async noteAuthFor(account: string, outcome: 'ok' | 'failed', fingerprint: string): Promise<CircuitState> {
+  async noteAuthFor(account: string, outcome: 'ok' | 'failed' | 'app_rejected', fingerprint: string): Promise<CircuitState> {
     this.enter('noteAuthFor', [account, outcome, fingerprint]);
     const a = accountArg(account);
-    const o = oneOf(outcome, ['ok', 'failed'] as const, 'outcome');
+    const oa = oneOf(outcome, ['ok', 'failed', 'app_rejected'] as const, 'outcome');
     const fp = S512(fingerprint, 'fingerprint');
     const t = this.now();
     let r = this.circuits.get(a);
@@ -1014,6 +1014,13 @@ export class FakeState implements BridgeStateApi {
       r = { circuit: { open: false, consecutiveFailures: 0, openedAt: null }, fp: null, lastOkAt: null, lastErrorCode: null, lastErrorAt: null };
       this.circuits.set(a, r);
     }
+    if (oa === 'app_rejected') {
+      // Health only: the breaker, its fingerprint and lastOkAt are untouched (the real object's rule).
+      r.lastErrorCode = 'app_credentials_rejected';
+      r.lastErrorAt = t;
+      return clone(a === LEGACY_STORAGE_ACCOUNT ? this.circuit : r.circuit);
+    }
+    const o: 'ok' | 'failed' = oa;
     if (o === 'ok') r.lastOkAt = t;
     else { r.lastErrorCode = 'upstream_auth_failed'; r.lastErrorAt = t; }
     if (a === LEGACY_STORAGE_ACCOUNT) {

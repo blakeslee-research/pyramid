@@ -70,7 +70,10 @@ export interface LinkedAccountRecord extends LinkedAccountInfo { sealed: string 
 /** Per-account health (GATEWAY-DESIGN §14): the breaker, and the last success and last error (a code, never upstream text).
  *  The last error code and time are KEPT after a later success (and the last success time after a later failure): a reader
  *  decides which is current by comparing lastOkAt with lastErrorAt. */
-export interface AccountHealth { account: string; circuit: CircuitState; lastOkAt: number | null; lastErrorCode: ErrorCode | null;
+export interface AccountHealth { account: string; circuit: CircuitState; lastOkAt: number | null;
+  /** 'upstream_auth_failed' (noteAuthFor 'failed') or, since S2's fix pass, 'app_credentials_rejected' (noteAuthFor
+   *  'app_rejected'). Readers must treat any other stored string as a failure needing attention, never throw on it. */
+  lastErrorCode: ErrorCode | 'app_credentials_rejected' | null;
   lastErrorAt: number | null }
 /** The provider of a per-account OAuth link (the config schema's OAuth providers). */
 export type LinkProvider = 'microsoft' | 'google';
@@ -169,10 +172,12 @@ export interface BridgeStateApi {
   // cardIndexApply do; the link methods refuse `icloud` (invalid argument).
   checkCircuitFor(account: string, fingerprint: string): Promise<CircuitState>;
      // as checkCircuit, per account: no row = closed (nothing written); open + fingerprint ≠ stored → closes
-  noteAuthFor(account: string, outcome: 'ok' | 'failed', fingerprint: string): Promise<CircuitState>;
+  noteAuthFor(account: string, outcome: 'ok' | 'failed' | 'app_rejected', fingerprint: string): Promise<CircuitState>;
      // as noteAppleAuth, per account (3 consecutive failures open it); also records health: 'ok' → lastOkAt, 'failed' →
-     // lastErrorCode 'upstream_auth_failed' and lastErrorAt. At most 256 circuit rows, one of them kept for icloud's
-     // health: a new account beyond that is refused (throws)
+     // lastErrorCode 'upstream_auth_failed' and lastErrorAt. 'app_rejected' (S2: the provider refused the panel APP's
+     // client credentials) → lastErrorCode 'app_credentials_rejected' and lastErrorAt only: the breaker, its fingerprint
+     // and lastOkAt are untouched, and the current circuit is returned. At most 256 circuit rows, one of them kept for
+     // icloud's health: a new account beyond that is refused (throws)
   resetCircuitFor(account: string): Promise<void>;   // as resetCircuit; keeps the fingerprint and health
   healthFor(accounts: readonly string[]): Promise<AccountHealth[]>;   // 1-32 distinct accounts, in input order; reads only;
      // a sparse array (a hole), undefined or null item is an invalid argument

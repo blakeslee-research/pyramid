@@ -27,6 +27,7 @@ import { connectorImportTargets, connectorRulesAll, runRule, SRC_FILES } from '.
 // The stock cases the toy cannot run, each with its reason
 
 const GMAIL_PINNED = 'pins the scripted Gmail API (its paths, label routes and answers); Quillpost is another API';
+const READ_ONLY_TOY = 'writes, or reads the original of a reply, which a read-only connector (no update, saveDraft or threadRef; no mail.update.move or mail.draft capability) does not do';
 const LINKED_MAPPING = 'expects linkedStatusError (gmail_status, gmail_malformed, ...) or injects its fault on a Gmail route name; the toy maps statuses with statusToError (toy.status-mapping)';
 
 /** Mail-suite case name → why the toy skips it. */
@@ -44,6 +45,23 @@ const SKIPPED: Readonly<Record<string, string>> = {
   'mail.http.malformed': LINKED_MAPPING,
   'mail.http.oversized': `${LINKED_MAPPING} (the oversized answer is scripted on route 'labels', then expects the rebuilt form)`,
   'mail.http.nothing-after-failure': LINKED_MAPPING,
+  // S2: the REST connectors write; the toy is read-only (it declares neither mail.update.move nor mail.draft and implements no
+  // update, saveDraft or threadRef), so the cases that write, and the one that reads the original of a reply (the toy composes
+  // nothing and refuses fetchMessage mode original, toy.fetch), have nothing to run.
+  'mail.http.original': READ_ONLY_TOY,
+  'mail.http.update-flags': READ_ONLY_TOY,
+  'mail.http.update-move': READ_ONLY_TOY,
+  'mail.http.update-trash': READ_ONLY_TOY,
+  'mail.http.update-archive': READ_ONLY_TOY,
+  'mail.http.update-archive-missing': READ_ONLY_TOY,
+  'mail.http.update-protected': READ_ONLY_TOY,
+  'mail.http.update-partial': READ_ONLY_TOY,
+  'mail.http.write-read-call': READ_ONLY_TOY,
+  'mail.http.write-status-mapping': READ_ONLY_TOY,
+  'mail.http.write-outcome-unknown': READ_ONLY_TOY,
+  'mail.http.save-draft': READ_ONLY_TOY,
+  'mail.http.save-draft-refused': READ_ONLY_TOY,
+  'mail.http.thread-ref': READ_ONLY_TOY,
 };
 
 /** The kit's and the mail suite's cases the toy runs and passes. */
@@ -51,7 +69,7 @@ const RUNS: readonly string[] = [
   'kit.manifest-matches-suite', 'kit.create-makes-no-request',
   'mail.core.plain-results', 'mail.core.canary', 'mail.core.arguments-read-only', 'mail.core.read-methods-no-writes', 'mail.core.deadline-passed',
   'mail.core.roles', 'mail.core.unknown-ref', 'mail.core.error-fields', 'mail.core.role-keyword', 'mail.core.paging', 'mail.core.fetch-get', 'mail.core.attachment-too-large',
-  'mail.http.original-refused', 'mail.http.no-token', 'mail.http.header-canary', 'mail.http.slow-deadline',
+  'mail.http.no-token', 'mail.http.header-canary', 'mail.http.slow-deadline',
 ];
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -374,8 +392,8 @@ describe('the toy connector and the conformance kit', () => {
     expect(Object.keys(SKIPPED).filter((n) => !all.includes(n))).toEqual([]);
     expect(Object.values(SKIPPED).filter((r) => r.trim().length < 20)).toEqual([]);
     expect(all.filter((n) => !(n in SKIPPED))).toEqual(RUNS);
-    expect(all).toHaveLength(2 + 29);
-    expect(RUNS).toHaveLength(2 + 16);
+    expect(all).toHaveLength(2 + 42);
+    expect(RUNS).toHaveLength(2 + 15);
   });
 
   it('every case registered for it passes', async () => {

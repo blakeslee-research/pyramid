@@ -15,14 +15,16 @@
 //  2. An idempotency row stored BEFORE stage 2 (the golden's own rows: first-format ids, the outcome sentence without the
 //     account label) replayed through the new tool path: the stored result comes back as stored, its ids in the second
 //     format, its sentence unchanged, with no session opened.
+// Run 2 S2: each recording's one settings read per call (D-S2-SETTINGS) is checked and removed by the harness
+// (equivalence-harness.ts), so `events` below are exactly what they were; Recording.settingsReads holds it.
 import { describe, expect, it } from 'vitest';
 import { CALENDAR_TOOLS } from '../../../src/categories/calendar/tools';
 import { CONTACTS_TOOLS } from '../../../src/categories/contacts/tools';
 import { MAIL_TOOLS } from '../../../src/categories/mail/tools';
 import { encodeGmailMessageId, encodeM365MessageId, encodeMessageId, encodePathId } from '../../../src/core/ids';
 import { toolInputSchema, type AnyToolSpec } from '../../../src/gateway/tools';
-import { LINKED_ENV } from '../../fakes/fake-linked';
 import { TEST_VARS } from '../../fakes/test-deps';
+import { LINK_KEY } from './oauth/helpers';
 import { UV } from '../mail/helpers';
 import { EQ_CID, record, type Recording, type Scenario, type ToolOutcome } from './equivalence-harness';
 import { b64url, CursorStore, liftArgs, liftId } from './projection-sides';
@@ -80,8 +82,9 @@ const STALE_CASES: readonly StaleCase[] = [
 
 const staleWorld = (c: StaleCase): Scenario => ({
   name: `stale.${c.tool}.${c.field}`, covers: 'a first-format input',
-  // Every account on (iCloud and both work accounts), no server scripted: a connection or a request would fail the run.
-  world: () => ({ env: { ...LINKED_ENV } }),
+  // iCloud on (a first-format id of any kind is refused before any account is resolved), a strong LINKED_TOKEN_KEY, an empty
+  // stored settings document, no server scripted: a connection or a request would fail the run.
+  world: () => ({ env: { LINKED_TOKEN_KEY: LINK_KEY } }),
   run: async (w) => { await w.call(c.tool, c.args); },
 });
 
@@ -116,6 +119,7 @@ describe('Δ1: a first-format id or a p1. cursor answers stale_id, with nothing 
     it(`${c.tool} ${c.field} (${form}.)`, async () => {
       const r = await record(staleWorld(c), TEST_VARS);
       expect(r.results).toHaveLength(1);
+      expect(r.settingsReads).toEqual(['do settingsGet [-1]']);
       const out = r.results[0]!;
       expect(out.isError).toBe(true);
       expect(out.result).toEqual({ error: {

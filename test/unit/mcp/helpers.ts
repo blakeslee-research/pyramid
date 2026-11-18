@@ -5,8 +5,13 @@ import { __setEntriesForTest } from '../../../src/gateway/tools';
 import type { Env } from '../../../src/core/env';
 import { createMcpApiHandler } from '../../../src/mcp/handler';
 import { ENVELOPE_KEY } from '../../../src/mcp/render';
+import { withSettings } from '../../../src/core/config';
+import type { AccountSwitches, PanelAccount } from '../../../src/settings/doc';
+import { resetSettingsCache } from '../../../src/settings/store';
 import { createFakeEntries, type EntryGroup, type FakeEntries } from '../../fakes/fake-entries';
+import { GMAIL_ADDRESS, LINKED_ENV, M365_ADDRESS } from '../../fakes/fake-linked';
 import { createTestDeps, TEST_PASSWORD, type TestDeps } from '../../fakes/test-deps';
+import { panelAccount, panelApps, panelDoc, panelSnapshot } from '../config/helpers';
 
 export const CLIENT_ID = 'client-own-1';
 export const MODERN = '2026-07-28';
@@ -48,9 +53,43 @@ export function harness(o: HarnessOptions = {}): Harness {
   return { ...t, fake, bodies: [] };
 }
 
-/** Call from each suite's afterEach: removes the entry seam. */
+/** Call from each suite's afterEach: removes the entry seam (and the settings store's per-isolate head cache). */
 export function resetSeam(): void {
   __setEntriesForTest(null);
+  resetSettingsCache();
+}
+
+/** The switches of the work accounts before S2 (read-only), the default of linkedHarness. */
+export const WORK_READ_ONLY: Readonly<Partial<PanelAccount>> = Object.freeze({ ops: { read: true, write: false, send: false }, readOnly: true });
+
+export interface LinkedHarnessOptions extends HarnessOptions {
+  /** The Microsoft account `m365`'s switches over WORK_READ_ONLY. */
+  m365?: Partial<PanelAccount>;
+  /** The Google account `gmail`'s switches over WORK_READ_ONLY. */
+  gmail?: Partial<PanelAccount>;
+  /** The stored iCloud switches section (absent: the deployment's). */
+  icloud?: AccountSwitches;
+}
+
+/**
+ * Run 2 S2: a harness with the two work accounts `m365` (Microsoft app `ms`) and `gmail` (Google app `google`) DECLARED
+ * through stored settings, as the panel does (the M365_* / GMAIL_* variables configure nothing any more): the document is
+ * stored, so the handler's per-request loadSettings reads it, and the Config is overlaid with it too. Read-only switches
+ * by default, as the work accounts were before S2; each account's login hint is its fixture address (account_info's
+ * `address`). The fake entries serve every account of a provider (its group fake), as before.
+ */
+export async function linkedHarness(o: LinkedHarnessOptions = {}): Promise<Harness> {
+  resetSettingsCache();
+  const h = harness({ ...o, env: { ...LINKED_ENV, ...(o.env ?? {}) } });
+  const accounts = [
+    panelAccount('m365', 'ms', { loginHint: M365_ADDRESS, ...WORK_READ_ONLY, ...(o.m365 ?? {}) }),
+    panelAccount('gmail', 'google', { loginHint: GMAIL_ADDRESS, ...WORK_READ_ONLY, ...(o.gmail ?? {}) }),
+  ];
+  const doc = panelDoc({ apps: await panelApps(), accounts, ...(o.icloud !== undefined ? { icloud: o.icloud } : {}) });
+  const head = await h.state.settingsGet(-1);
+  await h.state.settingsApply(head.rev, JSON.stringify(doc), 'seed', null);
+  h.deps.cfg = withSettings(h.deps.cfg, panelSnapshot(doc));
+  return h;
 }
 
 export interface AuthCtx { props?: unknown; auth?: unknown }

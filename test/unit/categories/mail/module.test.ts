@@ -251,6 +251,8 @@ describe('mail category: its importers outside the category, and what of it the 
         'src/gateway/call-context.ts', 'src/gateway/call-context.ts (type)', 'src/gateway/registry.ts (type)'],
       // The module: only the registry's CATEGORIES table.
       'src/categories/mail/module': ['src/gateway/registry.ts'],
+      // S2: the REST call entry hands the operations its binding facts (MailRestBinding: upstream and sentCopy); a type only.
+      'src/categories/mail/ops/update': ['src/gateway/call-context.ts (type)'],
       // D6b stage 1: the iCloud operations and presenter and the linked operations are imported only from inside the
       // category now (by the mail entry, the three facades' moved bodies). The entry is imported by the tool layer and by
       // the three facades' re-export shims; the tool specs by the tool layer and by the old tool module's helper re-export.

@@ -11,7 +11,10 @@
 // BridgeState` (two-space-indented `name(` / `async name(` / `override async name(`: the last is `alarm`), constructor
 // excluded; src/state/ was byte-identical to HEAD in that step. D6a (the step after D4c-contacts) adds exactly two methods,
 // `cursorPut` and `cursorTake` (no caller yet, schema unchanged at v5); D6b adds `grantViewGet` and `grantViewPut`; S1a (Run 2,
-// schema v6) adds ten (settings, secrets, accountPurge, linkScopesSet; no caller yet); the runtime list below is the sum.
+// schema v6) adds ten (settings, secrets, accountPurge, linkScopesSet; no caller yet); S2 (Run 2, the Google and Microsoft sign-in and
+// the settings panel) adds NO method and NO schema change: it only gives those ten their callers (src/settings/store.ts, src/auth/owner.ts,
+// src/auth/link-account.ts, src/core/secrets.ts, src/gateway/oauth/access.ts), and its rollback target S1a (6ed6358) boots on the same
+// store (test/e2e/rollback-rehearsal.sh). The runtime list below is the sum.
 import { describe, expect, it } from 'vitest';
 import { BridgeState, SCHEMA_VERSION } from '../../../src/state/bridge-state';
 
@@ -33,13 +36,13 @@ const METHODS_AT_D4C_0C: readonly string[] = [
 const ownMethods = (proto: object): string[] =>
   Object.getOwnPropertyNames(proto).filter((k) => k !== 'constructor' && typeof Object.getOwnPropertyDescriptor(proto, k)?.value === 'function').sort();
 
-describe('S1a adds exactly ten methods and schema v6 to the Durable Object (the schema itself is pinned in migration-compat.test.ts)', () => {
-  it('BridgeState has exactly the methods it had at D4c-0c plus the D6a, D6b and S1a ones', () => {
+describe('S1a added exactly ten methods and schema v6 to the Durable Object, and S2 changes neither (the schema itself is pinned in migration-compat.test.ts)', () => {
+  it('BridgeState has exactly the methods it had at D4c-0c plus the D6a, D6b and S1a ones: S2 adds and removes none', () => {
     expect([...METHODS_AT_D4C_0C]).toEqual([...METHODS_AT_D4C_0C].sort());
     expect(ownMethods(BridgeState.prototype)).toEqual(METHODS_AT_D4C_0C);
   });
 
-  it('the schema version is the S1a one (6), as the rollback rehearsal pairing assumes', () => {
+  it('the schema version is the S1a one (6) in S2 too (no schema change), as the S2 to S1a rollback rehearsal assumes', () => {
     expect(SCHEMA_VERSION).toBe(6);
   });
 

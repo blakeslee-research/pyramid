@@ -21,8 +21,7 @@
 // tools/list by eye against plan §2.
 import { afterEach, describe, expect, it } from 'vitest';
 import { sha256Hex } from '../../../src/core/crypto';
-import { LINKED_ENV } from '../../fakes/fake-linked';
-import { harness, LEGACY, listTools, post, readRpc, resetSeam } from './helpers';
+import { harness, LEGACY, linkedHarness, listTools, post, readRpc, resetSeam } from './helpers';
 
 afterEach(() => resetSeam());
 
@@ -96,7 +95,11 @@ describe('tools/list is pinned (D6b: 20 tools)', () => {
 
   it('(B) with both linked work accounts enabled: identical to A, byte for byte (SEC-82)', async () => {
     const a = await answerA();
-    const b = await listTools(harness({ env: { ...LINKED_ENV } }));
+    // S2: the work accounts are declared through stored settings (the M365_*/GMAIL_* variables configure nothing).
+    const hb = await linkedHarness();
+    // Not vacuous: both work families are effective in this configuration.
+    expect([hb.deps.cfg.effective['m365.mail.read'], hb.deps.cfg.effective['gmail.mail.read']]).toEqual([true, true]);
+    const b = await listTools(hb);
     expect(JSON.stringify(b)).toBe(JSON.stringify(a));
   });
 

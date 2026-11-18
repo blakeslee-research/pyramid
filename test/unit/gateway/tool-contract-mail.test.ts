@@ -20,10 +20,32 @@ import { smallMessage } from '../../fixtures/mail/service/originals';
 import { FAKE_IDS, fakeEnvelope } from '../../fakes/fake-entries';
 import { bytes, caught, UV } from '../mail/helpers';
 import { container, envelopeOf, fakeConnector, fetchedAttachment, recordingContext, type Reply } from '../categories/mail/read-fakes';
-import { callTool, enveloped, errorOf, harness, listTools, resetSeam } from '../mcp/helpers';
+import { callTool, enveloped, errorOf, harness, listTools, resetSeam, type Harness } from '../mcp/helpers';
+import { withSettings } from '../../../src/core/config';
+import type { Env } from '../../../src/core/env';
+import type { PanelAccount } from '../../../src/settings/doc';
+import { resetSettingsCache } from '../../../src/settings/store';
+import { panelAccount, panelApps, panelDoc, panelSnapshot, STRONG_KEY } from '../config/helpers';
 import { parseMessage } from '../../../src/protocols/mime/parse';
 
-afterEach(resetSeam);
+afterEach(() => {
+  resetSeam();
+  resetSettingsCache();
+});
+
+/**
+ * A harness with Google and Microsoft accounts declared through stored settings (Run 2 S2: the M365_* / GMAIL_* variables
+ * configure nothing): the document is stored (the handler loads it per request) and the Config overlaid with it too.
+ */
+async function panelHarness(accounts: PanelAccount[]): Promise<Harness> {
+  resetSettingsCache();
+  const h = harness({ env: { LINKED_TOKEN_KEY: STRONG_KEY } as Partial<Env> });
+  const doc = panelDoc({ apps: await panelApps(), accounts });
+  await h.state.settingsApply(0, JSON.stringify(doc), 'seed', null);
+  h.deps.cfg = withSettings(h.deps.cfg, panelSnapshot(doc));
+  return h;
+}
+const READ_ONLY_SWITCHES = { ops: { read: true, write: false, send: false } };
 
 const ok = (value: unknown): Reply => ({ value });
 const fails = (e: unknown): Reply => ({ throws: e });
@@ -45,9 +67,10 @@ describe('the mail specs (the stage-2 form)', () => {
     expect(row('mail_search')).toEqual(['mail', 'read', 'fanout', false, reads]);
     expect(row('mail_get')).toEqual(['mail', 'read', 'byId', false, reads]);
     expect(row('mail_get_attachment')).toEqual(['mail', 'read', 'byId', false, reads]);
-    expect(row('mail_update')).toEqual(['mail', 'write', 'account', true, ['mail.write']]);
-    expect(row('mail_draft')).toEqual(['mail', 'write', 'account', true, ['mail.write']]);
-    expect(row('mail_send')).toEqual(['mail', 'send', 'account', true, ['mail.send']]);
+    // Run 2 S2: a write or send tool's families are iCloud's own or a Google or Microsoft provider's (each account's op decides).
+    expect(row('mail_update')).toEqual(['mail', 'write', 'account', true, ['mail.write', 'm365.mail.read', 'gmail.mail.read']]);
+    expect(row('mail_draft')).toEqual(['mail', 'write', 'account', true, ['mail.write', 'm365.mail.read', 'gmail.mail.read']]);
+    expect(row('mail_send')).toEqual(['mail', 'send', 'account', true, ['mail.send', 'm365.mail.read', 'gmail.mail.read']]);
     const search = specOf('mail_search');
     expect(search.targeting === 'fanout' && search.merge).toEqual({ key: 'received', dir: 'desc', compare: 'instant' });
     expect(specOf('mail_list_folders').idFields).toEqual([]);
@@ -225,7 +248,7 @@ describe('rows 7-9: mail_update, mail_draft, mail_send (account)', () => {
   });
 
   it('errors: no account is invalid_input{account} (Δ5); an unknown account is unknown_account; first-format ids are stale_id; another account\'s id is cross_account_reference', async () => {
-    const h = harness({ env: { ...(await import('../../fakes/fake-linked')).LINKED_ENV } });
+    const h = await panelHarness([panelAccount('m365', 'ms', READ_ONLY_SWITCHES), panelAccount('gmail', 'google', READ_ONLY_SWITCHES)]);
     const body = { to: ['a@example.org'], subject: 's', body: 'b' };
     expect(errorOf(await callTool(h, 'mail_update', { ids: [MSG], markRead: true }))).toMatchObject({ code: 'invalid_input', field: 'account' });
     expect(errorOf(await callTool(h, 'mail_draft', body))).toMatchObject({ code: 'invalid_input', field: 'account' });
@@ -234,20 +257,24 @@ describe('rows 7-9: mail_update, mail_draft, mail_send (account)', () => {
     expect(errorOf(await callTool(h, 'mail_draft', { ...ACCOUNT, ...body, replyToId: FAKE_IDS.message }))).toMatchObject({ code: 'stale_id', field: 'replyToId', reason: 'legacy_format' });
     const gmail = encodeGlobalId('message', 'gmail', encodeGmailMessageId('18c2f0a1b2c3d4e5'));
     expect(errorOf(await callTool(h, 'mail_update', { ...ACCOUNT, ids: [gmail], markRead: true }))).toMatchObject({ code: 'invalid_input', reason: 'cross_account_reference' });
-    // A work account is read-only: the write is disabled, whatever it carries.
+    // An account whose switches are read-only: the write is disabled, whatever it carries.
     expect(errorOf(await callTool(h, 'mail_send', { account: 'gmail', ...body })).code).toBe('disabled');
     expect(h.fake.calls).toHaveLength(0);
   });
 });
 
 // =====================================================================================================================
-describe('the entry serves its own account only (a second account of one connector is not supported yet)', () => {
+describe('the entry of the call\'s account (Run 2 S2: one per Google or Microsoft account; a second iCloud account is not supported)', () => {
   // A call whose target is a second iCloud mail account (a declared configuration; not live today): the iCloud entry would act in
   // the first account's mailbox, so the answer is a bare `disabled`, before any service is reached.
   const target = (account: string, connector: string) => ({ account, label: 'Second', tags: [], address: null, category: 'mail', binding: { connector }, ops: {}, readOnly: false, draftOnly: false });
   const callFor = (account: string, connector: string) => {
     const reached: string[] = [];
-    const call = { target: target(account, connector), entry: (g: string) => { reached.push(g); return {}; } };
+    const call = {
+      target: target(account, connector),
+      entry: (g: string) => { reached.push(g); return {}; },
+      restEntry: (g: string, t: { account: string }) => { reached.push(`${g}:${t.account}`); return {}; },
+    };
     return { call: call as never, reached };
   };
   const send = { to: ['a@example.test'], subject: 's', body: 'b' };
@@ -263,11 +290,19 @@ describe('the entry serves its own account only (a second account of one connect
     }
   });
 
-  it('the three accounts that exist today are unaffected: each reaches its own entry', async () => {
-    for (const [account, connector, group] of [['icloud', 'icloud-mail', 'mail'], ['m365', 'graph-mail', 'm365'], ['gmail', 'gmail-mail', 'gmail']] as const) {
-      const { call, reached } = callFor(account, connector);
-      try { await (specOf('mail_get') as { run: (i: unknown, c: never) => unknown }).run({ id: MSG }, call); } catch { /* the stub entry has no methods */ }
-      expect(reached, account).toEqual([group]);
+  it('iCloud reaches the iCloud entry; every Google or Microsoft account its OWN entry, any number per provider, for reads and writes', async () => {
+    const cases = [
+      ['icloud', 'icloud-mail', 'mail'], ['m365', 'graph-mail', 'graph:m365'], ['gmail', 'gmail-mail', 'gmail:gmail'],
+      ['work', 'graph-mail', 'graph:work'], ['lab', 'graph-mail', 'graph:lab'], ['home', 'gmail-mail', 'gmail:home'],
+      // The name is not the provider: an account named `gmail` on graph-mail is a Microsoft account.
+      ['gmail', 'graph-mail', 'graph:gmail'],
+    ] as const;
+    for (const [account, connector, want] of cases) {
+      for (const [name, input] of [['mail_get', { id: MSG }], ['mail_update', { ids: [MSG], markRead: true }], ['mail_send', send]] as const) {
+        const { call, reached } = callFor(account, connector);
+        try { await (specOf(name) as { run: (i: unknown, c: never) => unknown }).run(input, call); } catch { /* the stub entry has no methods */ }
+        expect(reached, `${account} ${connector} ${name}`).toEqual([want]);
+      }
     }
   });
 });

@@ -239,7 +239,7 @@ describe('event (the narrow form) is unchanged', () => {
 describe('line keeps to its closed vocabularies', () => {
   it('a value outside a closed set is dropped from the line, never echoed', () => {
     const l = viaToolLog({
-      level: 'warn', event: 'upstream', upstream: 'graph' as ToolLogUpstream, decision: 'refused:Owner <x@y>' as ToolLogDecision,
+      level: 'warn', event: 'upstream', upstream: 'zq-canary' as ToolLogUpstream, decision: 'refused:Owner <x@y>' as ToolLogDecision,
       reason: 'series_skipped:zq-canary' as ToolLogReason, count: -1,
     });
     expect(l).toBe(`{"level":"warn","event":"upstream","cid":"${CID}"}`);

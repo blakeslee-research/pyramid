@@ -15,8 +15,11 @@
 // its own session against a listing taken in the call (fresh for a write); an exact name never gets a role reading.
 //
 // The account is the call's target binding (`call.target`): its connector says which entry serves it (mailGroupOf in entry.ts:
-// icloud-mail → the iCloud entry, graph-mail and gmail-mail → the read-only linked entries). The entry is reached through
-// `call.entry(group)`, which is also the seam of the unit tests' fake entries.
+// icloud-mail → the iCloud entry through `call.entry('mail')`; graph-mail and gmail-mail → THAT account's REST entry
+// through `call.restEntry(group, target)`, one per account, so any number of Google and Microsoft accounts work, for reads
+// and writes, since Run 2 S2). Both are also the seam of the unit tests' fake entries. Whether a write tool may act in an
+// account is the core's decision (resolveCall: the binding's op after its switches, policy and the deployment's
+// ceilings); the entry checks it again.
 //
 // Descriptions are static: they never name an account, a label or a tag (SEC-82); they say "call accounts_list". The annotations
 // are built here (not imported from src/mcp/server.ts: the server imports the tool layer, which imports this module, and the
@@ -71,37 +74,36 @@ function labelOf(call: ToolCall): string {
   return call.target?.label ?? DEFAULT_LABEL;
 }
 
-/** The one account each entry group serves (the entries are not parameterised by account: a second account of a group is not supported). */
-const GROUP_ACCOUNT: Readonly<Record<'mail' | 'm365' | 'gmail', string>> = { mail: 'icloud', m365: 'm365', gmail: 'gmail' };
+/** The account the iCloud entry serves: the iCloud session is pinned to it (a second iCloud mail account is not supported). */
+const ICLOUD_ACCOUNT = 'icloud';
 
 /**
- * The entry group of the call's target binding. No binding (never on the live path): the iCloud entry, today's. A target whose
- * account is not its group's own account (a declared second account of one connector) is a bare `disabled`, before anything else,
- * as for any binding the entry cannot serve: it would otherwise act in the group's own account's mailbox.
+ * The entry group of the call's target binding. No binding (never on the live path): the iCloud entry, today's. An iCloud
+ * mail binding of another account than `icloud` (a declared second iCloud account) is a bare `disabled`, before anything
+ * else: the iCloud entry would otherwise act in the `icloud` mailbox. Google and Microsoft accounts each have their own entry.
  */
-function groupOf(call: ToolCall): 'mail' | 'm365' | 'gmail' {
+function groupOf(call: ToolCall): 'mail' | 'graph' | 'gmail' {
   if (call.target === null) return 'mail';
   const group = mailGroupOf(call.target.binding.connector);
-  if (call.target.account !== GROUP_ACCOUNT[group]) throw new BridgeError('disabled');
+  if (group === 'mail' && call.target.account !== ICLOUD_ACCOUNT) throw new BridgeError('disabled');
   return group;
 }
 
-/** The read half of the target account's entry (all three accounts have it). */
-function readEntry(call: ToolCall): ReadMailService {
-  switch (groupOf(call)) {
-    case 'mail': return call.entry('mail');
-    case 'm365': return call.entry('m365');
-    case 'gmail': return call.entry('gmail');
-  }
+/** The target account's entry (reads and writes; a REST account's is its own). */
+function entryOf(call: ToolCall): MailService {
+  const group = groupOf(call);
+  if (group === 'mail') return call.entry('mail');
+  return call.restEntry(group, call.target!);
 }
 
-/**
- * The write half: only the iCloud entry has one. A write tool aimed at another account is refused as the account's policy
- * would (the core refuses it first: W3); this is the fail-closed twin if it were ever reached.
- */
+/** The read half of the target account's entry. */
+function readEntry(call: ToolCall): ReadMailService {
+  return entryOf(call);
+}
+
+/** The write half of the target account's entry (the core refused a binding without the op first: W3). */
 function writeEntry(call: ToolCall): MailService {
-  if (groupOf(call) !== 'mail') throw new BridgeError('disabled', { reason: 'read_only' });
-  return call.entry('mail');
+  return entryOf(call);
 }
 
 // ----- folder references -----
@@ -115,7 +117,7 @@ const ROLE_WORDS: readonly string[] = MAIL_FOLDER_ROLES;
  * ContainerRef objects are the live form; a plain string (a caller that did not come through the core) is a role keyword when it
  * is one, else an exact name. Anything else is invalid_input{field}.
  */
-function folderOf(v: unknown, field: 'folder' | 'moveTo', group: 'mail' | 'm365' | 'gmail'): { readonly ref: MailFolderRef; readonly text: string } {
+function folderOf(v: unknown, field: 'folder' | 'moveTo', group: 'mail' | 'graph' | 'gmail'): { readonly ref: MailFolderRef; readonly text: string } {
   const bad = (): never => { throw new BridgeError('invalid_input', { field }); };
   if (typeof v === 'string') {
     const key = v.toLowerCase();
@@ -197,6 +199,14 @@ export function explainRemove(r: MailUpdateResult, label: string): MailUpdateRes
 
 /** Every mail read family: a read tool is listed and callable while ANY of them is effective (fail closed AND with the op until P8). */
 const READ_FAMILIES: readonly Family[] = ['mail.read', 'm365.mail.read', 'gmail.mail.read'];
+/**
+ * The write and send tools' families (Run 2 S2): iCloud's own, or a Google or Microsoft provider's. Each is only the
+ * tool-level half; whether an account may write or send is its binding's op (src/gateway/accounts.ts visibleBindings:
+ * the switch, the connector, the policy, the provider family AND the deployment's CAP_MAIL_WRITE / CAP_MAIL_SEND). With
+ * an empty settings document the provider families are off, so the listing is exactly what it was.
+ */
+const WRITE_FAMILIES: readonly Family[] = ['mail.write', 'm365.mail.read', 'gmail.mail.read'];
+const SEND_FAMILIES: readonly Family[] = ['mail.send', 'm365.mail.read', 'gmail.mail.read'];
 
 type ListFoldersInput = z.output<typeof MailListFoldersInput>;
 type SearchInput = z.output<typeof MailSearchInput>;
@@ -295,7 +305,7 @@ const mailUpdate: SingleSpec<UpdateInput, unknown> = {
     + 'and any limits.',
   category: 'mail', op: 'write', annotations: writeHints({ destructive: false, idempotent: true }), input: MailUpdateInput, write: true,
   idFields: [{ path: 'ids[]', kind: 'message' }, { path: 'moveTo', kind: 'folder', accepts: ['id', 'role', 'name'] }],
-  outputIds: [{ path: 'results[].id', kind: 'message' }, { path: 'results[].newId', kind: 'message' }], legacyFamilies: ['mail.write'],
+  outputIds: [{ path: 'results[].id', kind: 'message' }, { path: 'results[].newId', kind: 'message' }], legacyFamilies: WRITE_FAMILIES,
   targeting: 'account',
   run: async (i, call) => {
     const { moveTo, ...rest } = i;
@@ -316,7 +326,7 @@ const mailDraft: SingleSpec<ComposeInput, unknown> = {
     + 'for the account ids and which accounts can save drafts.',
   category: 'mail', op: 'write', annotations: writeHints({ destructive: false }), input: Compose, write: true,
   idFields: [{ path: 'replyToId', kind: 'message' }, { path: 'forwardId', kind: 'message' }], outputIds: [{ path: 'draftId', kind: 'message' }],
-  legacyFamilies: ['mail.write'], targeting: 'account',
+  legacyFamilies: WRITE_FAMILIES, targeting: 'account',
   run: (i, call) => writeEntry(call).saveDraft(composeRequest(i)),
 };
 
@@ -327,7 +337,7 @@ const mailSend: SingleSpec<ComposeSendInput, unknown> = {
     + 'as a draft instead and the result says so. A reply or forward must refer to an email of that account.',
   category: 'mail', op: 'send', annotations: writeHints({ destructive: true, openWorld: true }), input: ComposeSend, write: true,
   idFields: [{ path: 'replyToId', kind: 'message' }, { path: 'forwardId', kind: 'message' }], outputIds: [{ path: 'draftId', kind: 'message' }],
-  legacyFamilies: ['mail.send'], targeting: 'account',
+  legacyFamilies: SEND_FAMILIES, targeting: 'account',
   run: async (i, call) => {
     const r = explainSend(await writeEntry(call).send(composeRequest(i)), labelOf(call));
     call.log.info('gate', { cid: call.scope.correlationId, tool: 'mail_send', decision: r.gate.decision, ...(r.gate.decision === 'draft' ? { reason: r.gate.reason } : {}) });

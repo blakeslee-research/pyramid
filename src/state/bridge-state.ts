@@ -1539,14 +1539,24 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
     });
   }
 
-  async noteAuthFor(account: string, outcome: 'ok' | 'failed', fingerprint: string): Promise<CircuitState> {
+  async noteAuthFor(account: string, outcome: 'ok' | 'failed' | 'app_rejected', fingerprint: string): Promise<CircuitState> {
     const a = accountArg(account);
-    const o = oneOf(outcome, ['ok', 'failed'] as const, 'outcome');
+    const oa = oneOf(outcome, ['ok', 'failed', 'app_rejected'] as const, 'outcome');
     const fp = S512(fingerprint, 'fingerprint');
     return this.#tx(() => {
       const t = this.#now();
       const row = this.#circuitRow(a);
       if (row === undefined) this.#circuitRoom(a);
+      if (oa === 'app_rejected') {
+        // S2 fix pass: the provider refused the panel app's client credentials. Health only (lastErrorCode and lastErrorAt):
+        // the breaker, its fingerprint and lastOkAt are untouched; a new row starts closed with no fingerprint.
+        this.#sql.exec(`INSERT INTO circuits (account, open, failures, opened_at, fp, last_ok_at, last_error_code, last_error_at)
+          VALUES (?, 0, 0, NULL, NULL, NULL, ?, ?) ON CONFLICT (account) DO UPDATE SET last_error_code = excluded.last_error_code,
+          last_error_at = excluded.last_error_at`, a, 'app_credentials_rejected', t);
+        if (a === LEGACY_STORAGE_ACCOUNT) return circuitOf(this.#control());
+        return row === undefined ? { ...CLOSED } : circuitRowOf(row);
+      }
+      const o: 'ok' | 'failed' = oa;
       const okAt = o === 'ok' ? t : null;
       const errorCode = o === 'failed' ? AUTH_FAILED_CODE : null;
       const errorAt = o === 'failed' ? t : null;

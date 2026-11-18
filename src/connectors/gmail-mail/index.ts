@@ -1,9 +1,25 @@
 // The Gmail mail connector (GATEWAY-CONTRACTS C§3, C§6.2; the mail connector interface of src/categories/mail/dto.ts):
-// Gmail (Google Workspace) through the Gmail API v1, read-only, over its declaration ./manifest (one bearer endpoint,
-// routes labels, label, messages-list, message, message-raw).
+// Gmail (gmail.com and Google Workspace) through the Gmail API v1, over its declaration ./manifest (one bearer endpoint,
+// read routes labels, label, messages-list, message, message-raw, message-thread; S2 write routes message-modify,
+// message-trash, draft-create).
 //
-// WHAT IT IS. The provider work of the old linked Gmail service (src/linked/gmail.ts at commit 20dd784, frozen as
-// test/oracle/linked-gmail-head.ts) MOVED here: the label list and its system-label filter, the per-label count reads
+// WRITES (S2). `update`: one `modify` per id (route message-modify) with the label changes the change asks for (read and
+// unread are UNREAD, the flag is STARRED; a move to a user label adds it and removes INBOX, a move to the Inbox adds
+// INBOX, archive removes INBOX), then, for a move to Trash, POST trash (route message-trash, no body). Spam, Sent, Drafts
+// and every other system label are never a destination (unsupported{move_unavailable} before any request), and nothing is
+// ever deleted or untrashed. Ids do not change, so `newLocal` is the id itself. Archive is the virtual container
+// `~archive` (resolveContainer({role:'archive'}): Gmail has no archive label; archived mail is All Mail without INBOX).
+// `saveDraft`: drafts.create (route draft-create) with the base64url of the DRAFT-mode message composed in this call and,
+// for a reply, the thread the category recorded (`MailAppendOptions.threadRef`, read as an own data property); local =
+// the created draft's message id. `threadRef`: the minimal read of the original (route message-thread) for its threadId.
+// Sends are not here: the core's gmail-send recipe (src/gateway/rest-send.ts) sends, and a connector never receives a
+// send-mode message. Write statuses (the connector's layer of the two-layer mapping; the vault below maps first, and an
+// error it throws reaches here by identity): 409/412 → conflict; a 5xx on drafts.create → outcome_unknown, as is a
+// network failure or timeout there (modify and trash are idempotent: upstream_unavailable); everything else as the read
+// statuses (linkedStatusError).
+//
+// WHAT IT IS. The provider work of the old linked Gmail service (src/linked/gmail.ts at commit 20dd784) MOVED here: the
+// label list and its system-label filter, the per-label count reads
 // (the first 50 labels, five at a time, each only while more than 5 s remain), folder resolution in today's order, the
 // message-id page with today's query terms and the per-hit metadata reads (five at a time, a deleted hit skipped), the
 // minimal read and then the raw form (or, for a large message, the full form) of mail_get, and the raw read of
@@ -22,17 +38,19 @@
 // category's: asked for it anyway, this connector answers not_found for the field without a request. No module-level state:
 // the per-call memo (the label list, the containers returned) lives in one create(h) call.
 import { asLocal, BridgeError, defineConnector, KIT_LIMITS, linkedStatusError } from '../../gateway/kit';
-import type { ConnectorHandles, ConnectorImpl, HttpResponse, LocalId, MailCapability } from '../../gateway/contract';
+import type { ComposedMessage, ConnectorHandles, ConnectorImpl, HttpResponse, LocalId, MailCapability } from '../../gateway/contract';
 import type {
-  MailConnector, MailContainerDto, MailContainerListDto, MailContainerRef, MailEnvelopeDto, MailFetchedDto, MailFetchOptions,
-  MailListOptions, MailPageRequest, MailQuery, MailSearchPageDto,
+  MailAppendedDto, MailAppendOptions, MailChange, MailConnector, MailContainerDto, MailContainerListDto, MailContainerRef,
+  MailEnvelopeDto, MailFetchedDto, MailFetchOptions, MailListOptions, MailPageRequest, MailQuery, MailSearchPageDto,
+  MailUpdateOptions, MailUpdateOutcomeDto, MailUpdateResultDto, ThreadRefDto,
 } from '../../categories/mail/dto';
 import { mapLimit } from '../../protocols/mailrest/common';
 import {
-  ALL_MAIL, decodeGmailB64, flagsOf, GMAIL_LABELS_PATH, gmailSearchTerms, headerBlock, headerList, internalIso, internalIsoOrNull,
-  isGmailId, isJsonObject, isListedSystem, isPageToken, keptRebuiltHeaders, labelCountsOf, labelIdsOf, labelPath, labelsOf,
-  locationOf, messageIdsOf, messagePath, messagesListPath, metadataPath, nextPageTokenOf, parseGmailJson, roleLabelOf,
-  roleOfLabel, sizeEstimate, stringOrNull, walkParts, type GmailLabel,
+  ALL_MAIL, decodeGmailB64, draftBody, draftMessageIdOf, flagsOf, GMAIL_DRAFTS_PATH, GMAIL_LABELS_PATH, gmailSearchTerms, headerBlock,
+  headerList, internalIso, internalIsoOrNull, isGmailId, isJsonObject, isListedSystem, isModifiableLabel, isPageToken,
+  keptRebuiltHeaders, labelCountsOf, labelIdsOf, labelPath, labelsOf, locationOf, messageIdsOf, messagePath, messagesListPath,
+  metadataPath, modifyBody, modifyPath, nextPageTokenOf, parseGmailJson, roleLabelOf, roleOfLabel, sizeEstimate, stringOrNull,
+  threadIdOf, threadPath, trashPath, walkParts, type GmailLabel,
 } from '../../protocols/mailrest/gmail';
 import { decodeCharset, isFullParse } from '../../protocols/mime/parse';
 import { gmailMail } from './manifest';
@@ -43,6 +61,8 @@ const LABELS_MAX = 1000;
 const COUNT_RESERVE_MS = 5_000;
 /** All Mail's container local (today's cursor `f` for a search without a label). */
 const ALL_MAIL_LOCAL = '*';
+/** S2: the virtual archive container's local (a move there removes INBOX); `~` is in no label id, so it names no label. */
+const ARCHIVE_LOCAL = '~archive';
 
 const internal = (): BridgeError => new BridgeError('internal');
 const malformed = (): BridgeError => new BridgeError('upstream_unavailable', { reason: 'gmail_malformed' });
@@ -70,8 +90,80 @@ function allMailContainer(): MailContainerDto {
   };
 }
 
+/** S2: the archive destination (no label: archived mail is All Mail without INBOX). Not listed and not searchable. */
+function archiveContainer(): MailContainerDto {
+  return {
+    local: asLocal(ARCHIVE_LOCAL), name: 'Archive', fullName: 'Archive', path: ['Archive'], kind: 'virtual', role: 'archive', roleHints: [],
+    selectable: false, messages: null, unseen: null,
+  };
+}
+
 function isOk(res: HttpResponse): boolean {
   return res.status >= 200 && res.status < 300;
+}
+
+/** The container local a write names (`{local}`, plain data the category built), else null. */
+function targetLocal(t: unknown): string | null {
+  if (t === null || typeof t !== 'object') return null;
+  const { local } = t as { readonly local?: unknown };
+  return typeof local === 'string' ? local : null;
+}
+
+/**
+ * The one destination local of an update: `change.moveTo`, else (remove's per-source form) the single value of
+ * `o.destinations`. A Gmail id names no source container, so the per-source form is accepted only when every entry names
+ * the same destination, or every entry is null (no move); a mix is a category bug (internal). Null: no move.
+ */
+function destinationLocal(change: MailChange, o: MailUpdateOptions | undefined): string | null {
+  const { moveTo } = change as { readonly moveTo?: unknown };
+  if (moveTo !== undefined) {
+    const local = targetLocal(moveTo);
+    if (local === null) throw new BridgeError('internal');
+    return local;
+  }
+  const { destinations } = (o ?? {}) as { readonly destinations?: unknown };
+  if (destinations === undefined) return null;
+  if (destinations === null || typeof destinations !== 'object') throw new BridgeError('internal');
+  let chosen: string | null | undefined;
+  for (const [, v] of Object.entries(destinations)) {
+    const local = v === null ? null : targetLocal(v);
+    if (v !== null && local === null) throw new BridgeError('internal');
+    if (chosen !== undefined && chosen !== local) throw new BridgeError('internal');
+    chosen = local;
+  }
+  return chosen ?? null;
+}
+
+/** What a move does in Gmail's terms: labels to add and remove, and whether the message then goes to Trash. */
+interface GmailMove { readonly add: readonly string[]; readonly remove: readonly string[]; readonly trash: boolean }
+
+/**
+ * The Gmail form of a move to the container `local`: Trash → the trash route; the archive container or All Mail → remove
+ * INBOX; the Inbox → add INBOX; a user label → add it and remove INBOX. Anything else (Spam, Sent, Drafts, Starred,
+ * Important, a category or chat label, an unknown local) → unsupported{move_unavailable}, before any request.
+ */
+function gmailMoveOf(local: string): GmailMove {
+  if (local === 'TRASH') return { add: [], remove: [], trash: true };
+  if (local === ARCHIVE_LOCAL || local === ALL_MAIL_LOCAL) return { add: [], remove: ['INBOX'], trash: false };
+  if (local === 'INBOX') return { add: ['INBOX'], remove: [], trash: false };
+  if (isModifiableLabel(local) && local !== 'UNREAD' && local !== 'STARRED') return { add: [local], remove: ['INBOX'], trash: false };
+  throw new BridgeError('unsupported', { reason: 'move_unavailable' });
+}
+
+/** True for a failure below the handle that leaves a non-idempotent POST's outcome unknown (network failure, timeout). */
+function isUnknownTransportFailure(e: unknown): boolean {
+  if (!(e instanceof BridgeError) || e.code !== 'upstream_unavailable') return false;
+  const { reason } = e.detail as { readonly reason?: unknown };
+  return reason === 'network' || reason === 'timeout';
+}
+
+/** The data form of an update's first fatal error: its code when a connector may raise it, with no detail (a core
+ *  error's detail may lie outside the connector vocabulary; the per-id results carry the code). */
+function fatalData(e: BridgeError): MailUpdateOutcomeDto['firstFatal'] {
+  const c = e.code;
+  const code = c === 'conflict' || c === 'rate_limited' || c === 'too_large' || c === 'unsupported' || c === 'upstream_auth_failed'
+    || c === 'internal' ? c : 'upstream_unavailable';
+  return { code, detail: {} };
 }
 
 function createGmailMail(h: ConnectorHandles<unknown>): MailConnector {
@@ -155,6 +247,8 @@ function createGmailMail(h: ConnectorHandles<unknown>): MailConnector {
       return resolveRef(r.ref, r.field);
     }
     if (typeof r.role === 'string') {
+      // S2: archive is the virtual archive container (no label; a move there removes INBOX).
+      if (r.role === 'archive') return remember(archiveContainer());
       const label = roleLabelOf(r.role);
       if (label === null) throw new BridgeError('unsupported', { reason: 'folder_role_missing' });
       return remember(roleContainer(label));
@@ -188,7 +282,7 @@ function createGmailMail(h: ConnectorHandles<unknown>): MailConnector {
 
   async function search(q: MailQuery, page: MailPageRequest): Promise<MailSearchPageDto> {
     const c = containers.get(q.container);
-    if (c === undefined) throw internal();
+    if (c === undefined || c.local === ARCHIVE_LOCAL) throw internal();
     const limit = page.limit;
     if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > KIT_LIMITS.mailSearchMax) throw internal();
     let token: string | null = null;
@@ -232,8 +326,29 @@ function createGmailMail(h: ConnectorHandles<unknown>): MailConnector {
     return raw.byteLength > KIT_LIMITS.fullParseMaxBytes ? null : raw;
   }
 
+  /**
+   * S2: the original of a reply or forward (mode 'original'): the raw form alone (route message-raw, GET
+   * /gmail/v1/users/me/messages/{id}?format=raw), decoded and handed to the core only. Larger than
+   * LIMITS.fullParseMaxBytes (or answered too_large) → too_large{limit}; gone → not_found{field}.
+   */
+  async function original(gid: string, field: 'replyToId' | 'forwardId'): Promise<MailFetchedDto> {
+    let raw: Uint8Array | null;
+    try {
+      raw = await rawMessage(gid);
+    } catch (e) {
+      if (e instanceof BridgeError && e.code === 'not_found') throw new BridgeError('not_found', { field });
+      throw e;
+    }
+    if (raw === null) throw new BridgeError('too_large', { limit: KIT_LIMITS.fullParseMaxBytes });
+    return { mode: 'original', bytes: raw, sizeBytes: raw.byteLength };
+  }
+
   async function fetchMessage(id: LocalId, o: MailFetchOptions): Promise<MailFetchedDto> {
-    const mode = (o as { readonly mode?: unknown }).mode;
+    const { mode, field } = o as { readonly mode?: unknown; readonly field?: unknown };
+    if (mode === 'original') {
+      if (!isGmailId(id) || (field !== 'replyToId' && field !== 'forwardId')) throw internal();
+      return original(id, field);
+    }
     if (mode !== 'get' && mode !== 'attachment') throw internal();
     if (!isGmailId(id)) throw internal();
     const gid: string = id;
@@ -269,7 +384,119 @@ function createGmailMail(h: ConnectorHandles<unknown>): MailConnector {
     };
   }
 
-  return Object.freeze({ listContainers, resolveContainer, search, fetchMessage });
+  // ---- S2 writes ----
+
+  /**
+   * The connector's layer of the write status mapping (the vault below maps first): the `status` event, then 409/412 →
+   * conflict; a 5xx on drafts.create (`unknown`) → outcome_unknown; anything else as a read (linkedStatusError: 400
+   * unsupported{gmail_rejected}, 401 upstream_auth_failed{linked_auth}, 403 upstream_auth_failed{linked_forbidden},
+   * 404/410 not_found, 413 too_large, 429 rate_limited{gmail_throttled}, other upstream_unavailable{gmail_status}).
+   */
+  function writeFailure(route: string, res: HttpResponse, unknown: boolean): BridgeError {
+    h.log.event('status', { route, status: res.status });
+    const s = res.status;
+    if (s === 409 || s === 412) return new BridgeError('conflict');
+    if (unknown && s >= 500 && s <= 599) return new BridgeError('outcome_unknown');
+    return linkedStatusError('gmail', s, res.headers['retry-after'] ?? null);
+  }
+
+  /** One modify (idempotent). */
+  async function modifyOne(gid: string, body: string): Promise<void> {
+    const res = await h.http({ route: 'message-modify', method: 'POST', path: modifyPath(gid), body });
+    if (!isOk(res)) throw writeFailure('message-modify', res, false);
+  }
+
+  /** One message to Trash (idempotent; no body at all). */
+  async function trashOne(gid: string): Promise<void> {
+    const res = await h.http({ route: 'message-trash', method: 'POST', path: trashPath(gid) });
+    if (!isOk(res)) throw writeFailure('message-trash', res, false);
+  }
+
+  async function update(ids: readonly LocalId[], change: MailChange, o?: MailUpdateOptions): Promise<MailUpdateOutcomeDto> {
+    const { markRead, flagged } = change as { readonly markRead?: unknown; readonly flagged?: unknown };
+    const dest = destinationLocal(change, o);
+    const move: GmailMove = dest === null ? { add: [], remove: [], trash: false } : gmailMoveOf(dest);
+    const add: string[] = [...move.add];
+    const remove: string[] = [...move.remove];
+    if (markRead === true) remove.push('UNREAD');
+    else if (markRead === false) add.push('UNREAD');
+    if (flagged === true) add.push('STARRED');
+    else if (flagged === false) remove.push('STARRED');
+    const body = add.length + remove.length === 0 ? null : modifyBody(add, remove);
+    if (add.length + remove.length > 0 && body === null) throw internal();
+    if (body === null && !move.trash) throw internal();
+    // Every id is checked before the first request, so a malformed one never leaves the batch half done.
+    for (const id of ids) if (!isGmailId(id)) throw internal();
+    const results: MailUpdateResultDto[] = [];
+    let firstFatal: MailUpdateOutcomeDto['firstFatal'] = null;
+    let succeeded = false;
+    // Once an id fails with anything but not_found, no further request is sent: every later id fails with that code.
+    let stopped: string | null = null;
+    for (const id of ids) {
+      if (stopped !== null) {
+        results.push({ local: id, ok: false, newLocal: null, error: stopped as MailUpdateResultDto['error'] });
+        continue;
+      }
+      try {
+        if (body !== null) await modifyOne(id, body);
+        if (move.trash) await trashOne(id);
+        // Gmail ids never change: the new local is the id itself.
+        results.push({ local: id, ok: true, newLocal: id, error: null });
+        succeeded = true;
+      } catch (e) {
+        if (!(e instanceof BridgeError)) throw e;
+        if (e.code === 'not_found') {
+          results.push({ local: id, ok: false, newLocal: null, error: 'not_found' });
+          continue;
+        }
+        if (e.code === 'outcome_unknown') {
+          results.push({ local: id, ok: false, newLocal: null, error: 'outcome_unknown' });
+          stopped = 'upstream_unavailable';
+          continue;
+        }
+        // Nothing has succeeded and nothing is unknown: the error itself, by identity (a core error keeps its detail).
+        if (!succeeded && !results.some((r) => r.error === 'outcome_unknown')) throw e;
+        results.push({ local: id, ok: false, newLocal: null, error: e.code });
+        firstFatal = fatalData(e);
+        stopped = e.code;
+      }
+    }
+    return { results, firstFatal };
+  }
+
+  async function saveDraft(m: ComposedMessage, o: MailAppendOptions): Promise<MailAppendedDto> {
+    const { mode, bytes } = m as { readonly mode?: unknown; readonly bytes?: unknown };
+    if (mode !== 'draft' || !(bytes instanceof Uint8Array)) throw internal();
+    // A reply's thread, recorded by the category through threadRef (MailAppendOptions.threadRef); absent or null: none.
+    const { threadRef: thread } = o as { readonly threadRef?: unknown };
+    if (thread !== undefined && thread !== null && !isGmailId(thread)) throw internal();
+    let res: HttpResponse;
+    try {
+      res = await h.http({ route: 'draft-create', method: 'POST', path: GMAIL_DRAFTS_PATH, body: draftBody(bytes, typeof thread === 'string' ? thread : null) });
+    } catch (e) {
+      if (isUnknownTransportFailure(e)) throw new BridgeError('outcome_unknown');
+      throw e;
+    }
+    if (!isOk(res)) throw writeFailure('draft-create', res, true);
+    const local = draftMessageIdOf(parseGmailJson(res.body));
+    return { local: local === null ? null : asLocal(local) };
+  }
+
+  /** S2: a Gmail reply's thread: the original's threadId (format=minimal, route message-thread); null when it has none. */
+  async function threadRef(id: LocalId): Promise<ThreadRefDto> {
+    if (!isGmailId(id)) throw internal();
+    const res = await h.http({ route: 'message-thread', method: 'GET', path: threadPath(id) });
+    if (res.status === 404 || res.status === 410) {
+      h.log.event('status', { route: 'message-thread', status: res.status });
+      throw new BridgeError('not_found', { field: 'replyToId' });
+    }
+    if (!isOk(res)) throw statusFailure('message-thread', res);
+    const body = parseGmailJson(res.body);
+    if (body === null) throw malformed();
+    return threadIdOf(body);
+  }
+
+  return Object.freeze({ listContainers, resolveContainer, search, fetchMessage, update, saveDraft, threadRef });
 }
 
 /** The code half: the declaration's base capabilities (no probe, no request) and the per-call connector. */

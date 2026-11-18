@@ -6,7 +6,7 @@ refused, and a startup crash caused by generating random numbers at module load)
 
 | Command | What runs | Time |
 |---|---|---|
-| `pnpm run test:e2e` | `test/e2e/{mcp,linked,mail-unsubscribe,canary}.test.ts` in workerd (vitest workers pool, `vitest.e2e.config.ts`) | ~30 s |
+| `pnpm run test:e2e` | `test/e2e/{mcp,linked,mail-unsubscribe,canary}.test.ts` in workerd (vitest workers pool, `vitest.e2e.config.ts`); `linked.test.ts` drives the scripted Google and Microsoft servers in `test/e2e/providers/` | ~30 s |
 | `pnpm run test:boot` | `test/e2e/boot-smoke.sh`: a real `wrangler dev --local` boot, checked with `curl` | ~10 s |
 | `pnpm run test:rehearsal` | `test/e2e/rollback-rehearsal.sh`: the previous deploy step and this tree on one persisted store, old, new, old, new (see its header for what it covers) | ~2 min |
 
@@ -33,6 +33,16 @@ Only the outermost I/O is replaced:
   the iCloud-shaped pieces in `test/unit/mail/helpers.ts` and `test/fixtures/mail/**`, and every byte the bridge
   writes is checked. Composed messages are predictable because the Message-ID UUID is pinned per call and the
   services get a fixed clock.
+- **Google and Microsoft** traffic goes to the **scripted provider servers** in `test/e2e/providers/` (below), reached
+  without any production seam: the Worker's egress calls `fetch()` only in `src/core/egress.ts`, so the test replaces
+  what that `fetch` meets. Tool calls use the egress the call-deps seam builds (`World.egressFor`, whose `fetch` is
+  `World.linked`, the `ProviderWorld`). The owner pages (the sign-in finish, the Google revoke of an account's
+  clean-up) use the egress `makeDeps` builds, whose final call is the global `fetch`: while `World.linked` is set,
+  `World.fetch` replaces `globalThis.fetch` with a function that answers the four provider hosts
+  (`login.microsoftonline.com`, `graph.microsoft.com`, `accounts.google.com`/`oauth2.googleapis.com`,
+  `gmail.googleapis.com`) from `World.linked` and passes every other host through (`interceptProviderFetch` in
+  `test/e2e/helpers.ts`). The Durable Object namespace, KV and `LINKED_TOKEN_KEY` (`E2E_LINK_KEY`, which seals the apps'
+  client secrets and the sign-ins) are the real bindings the harness already uses.
 
 The I/O fakes enter through the documented test seam, `app.ts` `__setCallDepsForTest` (test mode only). The tool layer
 still builds its own per-call dependencies and service state (the observe-mode checked egress, the realm check); the
@@ -73,14 +83,38 @@ actions) reuse `test/unit/auth/helpers.ts`, with `SoftAuthenticator` as the pass
 | **Tool contract (D6b).** `tools/list` is exactly the 20 tools in order, with no account, label or tag in any description or schema, and the same text whatever the capability switches. `accounts_list` and the reshaped `account_info` (accounts with status and health, limits and usage per scope). A read tool given `account` and a write without `account` are `invalid_input`; an unknown account or tag is refused. First-format ids and a `p1.` cursor answer `stale_id{legacy_format}` with nothing sent upstream. An idempotent write replayed returns the stored result with second-format ids and writes once. | 80, 81, 82, 96 |
 | **`p2.` paging.** `mail_search` over three IMAP pages and `contacts_search` over three pages with a server-held cursor: every item once, in order. The cursor is refused (`invalid_input{cursor}`) for another query, another tool, a tampered handle and an absent one, without any upstream contact, and still works afterwards. | 89 |
 
-## `linked.test.ts` and `mail-unsubscribe.test.ts`
+## `linked.test.ts`, `providers/` and `mail-unsubscribe.test.ts`
 
-`linked.test.ts` runs the Microsoft 365 and Gmail accounts end to end against `FakeLinked` (the providers' HTTP endpoints
-are the only fakes): one `mail_search` over both work accounts (`accounts: ['m365', 'gmail']`) with `received` order,
-account and tags after the id and null `answered`/`sizeBytes`, reads by id, a partial fan-out with one account unlinked,
-`accounts_list` and `account_info` with link status, work accounts read-only (a write is `disabled`, another account's id
-in a write is `cross_account_reference`), no secret in any response or log, and a `tools/list` identical with and without
-linked accounts.
+`linked.test.ts` runs **Google and Microsoft mail accounts end to end**: the real Worker entry, the OAuth front, the owner
+panel, the settings store, the `BridgeState` Durable Object, the MCP handler, the tool layer, the Graph and Gmail
+connectors, the core's send recipes and the egress. Only the providers' HTTP endpoints are scripted (`providers/`, below).
+It runs **four accounts**, one personal and one organisation account per provider (Microsoft: Outlook.com and a work
+tenant, one app with the `common` authority; Google: gmail.com and a Workspace domain, one app), each through the whole
+flow: the app entered on the panel (with a real passkey step-up from the soft authenticator, since every widening change
+is bound to its change hash), the account added (passkey), signed in (start, scripted authorize, callback, finish), reads
+(folders, a search with a second page, opening a message), a draft saved, a send to an allowlisted recipient, a send to a
+non-allowlisted one that becomes a draft, a move, a flag and a trash. The rest of the file covers refusals at sign-in, a
+re-sign-in as another person, a read-only re-sign-in that narrows, a switch that blocks the next write, removal that
+purges and revokes at Google, undo, token expiry and rotation, throttling and writes whose outcome is unknown, no secret
+in any response or log, and a `tools/list` that never names an account.
+
+### `providers/`: the scripted Google and Microsoft servers
+
+Test code only; no real provider, account, token or address exists in it (every value is a fixture and every token
+carries the word `FAKE`). Each server answers the way the provider's documentation says, and records, **as a violation
+that fails the test**, anything the product's egress table forbids: a method other than GET, POST or PATCH, a `PUT` or
+`DELETE`, `/sendMail`, an `/upload/` path, a path outside the table, a client secret anywhere but a token request,
+credentials on Google's revoke, a protected destination, a body outside the closed key sets. A test calls
+`assertClean()` after every scenario, so a forbidden request fails the test even when the product happens to survive it.
+
+| File | Stands for |
+|---|---|
+| `token-server.ts` | The sign-in side and the shared kit: both authorize endpoints (the client must be registered, the redirect URI must match exactly, PKCE S256, the flow parameters the product promises), the token endpoints (client authentication per app, single-use codes, the verifier against the challenge, Microsoft's refresh-token rotation, Google's non-rotation, an `id_token` on the code exchange, `invalid_grant`), Google's revoke, and the bearer check the mailbox servers use. A scripted consent says who signs in and what they tick (a permission left unticked, an extra one, one the product does not know, a refusal, no refresh token). |
+| `graph-server.ts` | A stateful Microsoft Graph mailbox, one per signed-in identity: well-known folders (with or without `archive`, because personal mailboxes are unconfirmed), messages, paging, create a draft from base64 MIME, move (the id kept under immutable ids), PATCH of read state and flag, send of a draft (202), scope checks as Graph documents them, and injected faults (throttling, errors, a lost answer after the request took effect). |
+| `gmail-server.ts` | A stateful Gmail mailbox, one per signed-in identity: labels, messages with label ids, threads, a label-change history, modify (`SENT` and `DRAFT` can never be applied), trash (an empty body), drafts, send (a thread is honoured only when the message really belongs to it), profile, scope checks, and the same injected faults. |
+
+**How the Worker reaches them** is described under "What is real and what is replaced" above (`World.linked`, `ProviderWorld`,
+`interceptProviderFetch` in `helpers.ts`); no production seam was added for it.
 
 `mail-unsubscribe.test.ts` drives `mail_get` and `mail_search` over constructed newsletters: the `unsubscribe` field and
 its validator (identical duplicate headers collapse; different ones give no field), link markers, body cuts and the
@@ -153,13 +187,17 @@ remains the backstop for blocks it cannot classify, IIFEs and class static initi
 
 ## `rollback-rehearsal.sh`: the one-step rollback
 
-Runs the previous deploy step (default `24c834c`, D6a) and this tree (D6b) on ONE persisted store: old, new, old, new. It
-checks the schema, the control row and the lockout at every step, and carries two D6b rows across the rollback: a `p2.`
-cursor row and an idempotency row whose stored result is in the first id format. Under D6a it shows the key replays
-without running the write, the second-format ids are accepted as input, the cursor row reads and a `p2.` cursor is
-refused with `invalid_input{cursor}`. It cannot drive `/mcp` (the owner's passkey is needed), so those rows are made by
-each tree's own functions through a Worker entry generated in the throwaway directory; its header lists what is not
-covered. It leaves no worktree, branch or directory behind.
+Runs the previous deploy step (default `6ed6358`, S1a) and this tree (S2) on ONE persisted store: S1a, S2, S1a, S2. S2
+changes no schema (both are v6), so the rehearsal checks what S2 does with S1a's store and what the rollback leaves. It
+checks the schema, the control row and the lockout at every step. After S2 opens the S1a store it asserts that nothing a
+client sees changed (the same `tools/list`, an `accounts_list` with only iCloud), then, while no Worker runs, seeds what
+the panel would have written (one settings revision holding a Microsoft app and an account, the app's sealed client
+secret and the account's stored sign-in, plus the owner's removed-mail choice) and checks that S2 lists the panel
+account. Under S1a (the one-step rollback) the account is gone from Claude and the three seeded rows are intact and
+byte-identical; under S2 again it returns. It cannot drive `/owner` or sign in (the owner's passkey is needed, and no
+provider exists here), so it drives each tree's own MCP handler from a Worker entry generated in the throwaway directory;
+its header lists what is not covered (a call that reaches a provider, the sealed values, the panel's pages), which
+`linked.test.ts` and the browser check cover. It leaves no worktree, branch or directory behind.
 
 ## What these tests do not cover
 
@@ -167,6 +205,9 @@ covered. It leaves no worktree, branch or directory behind.
   and parallel calls; U-2, U-15).
 - **Real iCloud** (capabilities after login, sharing properties, TZID acceptance, CardDAV speed, live throttling; U-3,
   U-4, U-6, U-14, U-16).
+- **Real Google and Microsoft** (tenant and Workspace consent policy, the unverified-app click-through, real token lifetimes
+  and rotation, throttling, personal-mailbox details such as the `archive` folder and the Sent copy's timing; U-21 to
+  U-28). The scripted servers answer as the documentation says, not as the live services do.
 - **Real IP and IPv6 egress, and the WAF** (U-7).
 - **A real browser.** The owner pages, WebAuthn with a real authenticator, and Origin/Referer behaviour of forms are
   covered by `test/browser/` (Playwright with a CDP virtual authenticator against `wrangler dev`).

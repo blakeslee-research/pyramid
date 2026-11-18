@@ -23,7 +23,6 @@ import worker from '../../src/index';
 import { __setCallDepsForTest } from '../../src/app';
 import type { AppDeps } from '../../src/core/context';
 import { createEgress, LINKED_HOSTS, type ConnectFn, type Egress } from '../../src/core/egress';
-import type { FakeLinked } from '../fakes/fake-linked';
 import type { Env } from '../../src/core/env';
 import { encodeMessageId, encodePathId } from '../../src/core/ids';
 import { STATE_OBJECT_NAME, type BridgeStateApi } from '../../src/core/state';
@@ -36,8 +35,14 @@ import { testEnv, TEST_PASSWORD } from '../fakes/test-deps';
 import { APPLE_INVITATION, PLAIN, PLAIN_WITH_EMAIL_ALARM, WEEKLY_DST } from '../fixtures/ical/events';
 import { APPLE_CARD, BRIDGE_CARD } from '../fixtures/vcard/cards';
 import {
-  ANTHROPIC_IP, approveFlow, connectedOwner, exchangeCode, SETUP_TOKEN, type Harness as AuthHarness, type Owner, type Tokens,
+  ANTHROPIC_IP, approveFlow, Browser, confirmChange, connectedOwner, exchangeCode, formFieldsFor, ownerHtml, planChange, SETUP_TOKEN, unescapeHtml,
+  type Harness as AuthHarness, type Owner, type PlanPage, type Tokens,
 } from '../unit/auth/helpers';
+import { GmailServer } from './providers/gmail-server';
+import { GraphServer } from './providers/graph-server';
+import {
+  PERSONAL_TENANT, ProviderAuth, Violations, type AuthOptions, type Consent, type Recorded,
+} from './providers/token-server';
 
 export { TEST_PASSWORD, SETUP_TOKEN, ANTHROPIC_IP };
 export const ORIGIN = 'https://bridge.test';
@@ -199,8 +204,14 @@ export class World {
   breakCalendarConstruction = false;
   /** When set, every socket connect throws this (e.g. an error whose message carries a secret). */
   connectError: Error | null = null;
-  /** When set, the linked work-account providers (Microsoft, Google) answer here; everything else goes to the fake iCloud. */
-  linked: FakeLinked | null = null;
+  /**
+   * When set, the linked work-account providers (Microsoft, Google) answer here; everything else goes to the fake iCloud.
+   * Anything with a `fetch` serves (ProviderWorld below, or the older FakeLinked). It is reached two ways: the tool layer's
+   * egress, built by the call-deps seam (egressFor), and the Worker's own egress (the owner pages' sign-in, token
+   * refreshes at removal), whose `fetch` is the global one: `fetch()` below replaces globalThis.fetch for the length of a
+   * request while `linked` is set, passing every host that is not one of the four provider hosts on to the real one.
+   */
+  linked: { readonly fetch: typeof fetch } | null = null;
   private n = 0;
 
   private constructor(name: string, env: Env) {
@@ -270,8 +281,14 @@ export class World {
     this.activate();
     const ctx = createExecutionContext();
     const handler = worker.fetch as unknown as (r: Request, e: Env, c: ExecutionContext) => Promise<Response>;
-    const res = await handler(req, env === undefined ? this.env : { ...this.env, ...env }, ctx);
-    await waitOnExecutionContext(ctx);
+    const restoreFetch = this.linked === null ? null : interceptProviderFetch(this.linked.fetch);
+    let res: Response;
+    try {
+      res = await handler(req, env === undefined ? this.env : { ...this.env, ...env }, ctx);
+      await waitOnExecutionContext(ctx);
+    } finally {
+      restoreFetch?.();
+    }
     const body = await res.clone().text();
     this.exchanges.push({ n: ++this.n, method: req.method, url: req.url, status: res.status, headers: [...res.headers], body });
     return res;
@@ -527,6 +544,201 @@ function safeJson(x: unknown): string {
   } catch {
     return String(x);
   }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The scripted providers: how the Worker under test reaches them
+//
+// The Worker's egress (src/core/egress.ts) is the only code that calls fetch() for provider traffic. Two egress instances run
+// in a request: the one the call-deps seam builds for the tool layer (World.egressFor: its `fetch` is the world's `linked`
+// directly), and the one the owner pages build with `makeDeps` (sign-in finish, remove-cleanup's Google revoke), whose final
+// I/O call is the GLOBAL fetch. While `World.linked` is set, World.fetch replaces globalThis.fetch with a function that
+// answers the four provider hosts from `linked` and passes everything else to the real fetch. No production seam is added.
+// If workerd does not let a test replace globalThis.fetch, the equivalent is the pool's `fetchMock` from cloudflare:test.
+
+const PROVIDER_HOSTS: ReadonlySet<string> = new Set(Object.values(LINKED_HOSTS));
+
+/** Replaces globalThis.fetch (see above); returns the function that puts the real one back. */
+function interceptProviderFetch(serve: typeof fetch): () => void {
+  const real = globalThis.fetch.bind(globalThis);
+  const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+    const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
+    return PROVIDER_HOSTS.has(host) ? serve(input, init) : real(input, init);
+  });
+  return () => spy.mockRestore();
+}
+
+export const MS_APP_CLIENT = '11111111-aaaa-4aaa-8aaa-ffffffffffff';
+export const MS_APP_SECRET = 'FAKE-ms-client-secret-e2e-canary-71Qz';
+export const G_APP_CLIENT = '987654321-fakee2eclient.apps.googleusercontent.com';
+export const G_APP_SECRET = 'FAKE-g-client-secret-e2e-canary-38Wx';
+/** The strong sealing key the panel and the sign-in need (a fixture). */
+export const E2E_LINK_KEY = 'e2e-link-key-Zx83-Qm1p-7Tv4-Hc2n-Rb9s-Wd6y-Kf5g';
+
+/** The scripted identities of the end-to-end providers (all fixtures; the personal Microsoft one has Graph's 16-hex /me id). */
+export const IDENTITIES = Object.freeze({
+  msPersonal: { key: 'ms-personal', provider: 'microsoft', address: 'pat.personal@outlook.example', displayName: 'Pat Personal', tid: PERSONAL_TENANT,
+    oid: '00000000-0000-0000-4a3b-2c1d0e9f8a7b', meId: '4a3b2c1d0e9f8a7b' },
+  msWork: { key: 'ms-work', provider: 'microsoft', address: 'wanda.work@contoso.example', displayName: 'Wanda Work', tid: '22222222-3333-4444-5555-666666666666',
+    oid: '77777777-8888-4999-8aaa-bbbbbbbbbbbb' },
+  msOther: { key: 'ms-other', provider: 'microsoft', address: 'otto.other@contoso.example', displayName: 'Otto Other', tid: '22222222-3333-4444-5555-666666666666',
+    oid: '88888888-9999-4aaa-8bbb-cccccccccccc' },
+  gPersonal: { key: 'g-personal', provider: 'google', address: 'gina.personal@gmail.example', displayName: 'Gina Personal', sub: '101010101010101010101' },
+  gWork: { key: 'g-work', provider: 'google', address: 'gus.work@corp.example', displayName: 'Gus Work', sub: '202020202020202020202', hd: 'corp.example' },
+  gOther: { key: 'g-other', provider: 'google', address: 'olga.other@gmail.example', displayName: 'Olga Other', sub: '303030303030303030303' },
+} as const);
+
+/**
+ * The scripted Microsoft and Google: sign-in side (token-server.ts), Graph and Gmail mailboxes, one `fetch` that dispatches
+ * by host as the real hosts do, and the record of everything the product must never send. The apps are registered with
+ * the redirect URI of this gateway.
+ */
+export class ProviderWorld {
+  readonly violations = new Violations();
+  readonly auth: ProviderAuth;
+  readonly graph: GraphServer;
+  readonly gmail: GmailServer;
+  /** Every request of the four hosts, in order. */
+  readonly requests: Recorded[] = [];
+
+  constructor(o: { auth?: AuthOptions; graphPageSize?: number } = {}) {
+    this.auth = new ProviderAuth(this.violations, o.auth);
+    this.graph = new GraphServer(this.auth, this.violations, o.graphPageSize !== undefined ? { pageSize: o.graphPageSize } : {});
+    this.gmail = new GmailServer(this.auth, this.violations);
+    const redirectUri = `${ORIGIN}/owner/link/callback`;
+    this.auth.registerApp({ provider: 'microsoft', clientId: MS_APP_CLIENT, secret: MS_APP_SECRET, redirectUri, audience: 'common' });
+    this.auth.registerApp({ provider: 'google', clientId: G_APP_CLIENT, secret: G_APP_SECRET, redirectUri, audience: 'google' });
+    for (const i of Object.values(IDENTITIES)) this.auth.addIdentity({ ...i });
+  }
+
+  readonly fetch: typeof fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    const raw = init?.body;
+    const bytes = typeof raw === 'string' ? new TextEncoder().encode(raw) : raw instanceof Uint8Array ? raw : new Uint8Array(0);
+    const r: Recorded = { method: init?.method ?? 'GET', url, headers: new Headers(init?.headers), body: new TextDecoder().decode(bytes), bytes };
+    this.requests.push(r);
+    if (url.protocol !== 'https:') this.violations.add('provider', `a request over ${url.protocol}`);
+    if (url.hostname === 'graph.microsoft.com') return this.graph.fetch(r);
+    if (url.hostname === 'gmail.googleapis.com') return this.gmail.fetch(r);
+    if (this.auth.handles(url)) return this.auth.fetch(r);
+    this.violations.add('provider', `a request to ${url.hostname}, which is no provider host`);
+    return new Response('{}', { status: 404 });
+  };
+
+  /** Fails the test when any scripted server saw a request the product must never send. */
+  assertClean(): void {
+    this.violations.assertNone();
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The panel and the sign-in, as the owner's browser drives them
+
+export interface AppInput { provider: 'google' | 'microsoft'; label: string; clientId: string; secret: string; authority?: string }
+
+/** Plans an edit on `page` and confirms it as the confirm page's form does: with the passkey when the plan asks for one. */
+export async function applyEdit(owner: Owner, page: string, fields: Record<string, string>, o: { secret?: string } = {}): Promise<{ plan: PlanPage; res: Response }> {
+  const plan = await planChange(owner.browser, page, fields);
+  if (plan.res.status !== 200) throw new Error(`plan ${fields.edit ?? ''}: ${plan.res.status} ${plan.html.slice(0, 300)}`);
+  const res = await confirmChange(owner.browser, plan, { auth: owner.auth, ...(o.secret !== undefined ? { secret: o.secret } : {}) });
+  return { plan, res };
+}
+
+export const locationOf = (res: Response): string => (res.headers.get('Location') ?? '').replace(ORIGIN, '');
+
+/** Enters a provider app on the panel (the secret typed twice, the passkey); returns its id. */
+export async function enterApp(owner: Owner, a: AppInput): Promise<string> {
+  const fields: Record<string, string> = {
+    edit: 'app-put', app: '', provider: a.provider, label: a.label, clientId: a.clientId, secret: a.secret,
+    ...(a.provider === 'microsoft' ? { authority: a.authority ?? 'common', tenant: '' } : {}),
+  };
+  const { plan, res } = await applyEdit(owner, '/owner/apps', fields, { secret: a.secret });
+  if (res.status !== 303 || locationOf(res) !== '/owner/apps?notice=settings-applied') throw new Error(`app-put ${res.status} ${(await res.text()).slice(0, 300)}`);
+  return plan.fields.app ?? '';
+}
+
+export interface AccountInput {
+  label: string; app: string; loginHint?: string;
+  /** Default: everything on. */
+  read?: boolean; write?: boolean; send?: boolean; readOnly?: boolean; draftOnly?: boolean;
+}
+const b01 = (v: boolean | undefined, dflt: boolean): string => ((v ?? dflt) ? '1' : '0');
+
+/** Adds an account on the panel (a widening change: the passkey); returns its id. */
+export async function addPanelAccount(owner: Owner, a: AccountInput): Promise<string> {
+  const { plan, res } = await applyEdit(owner, '/owner/account?new=1', {
+    edit: 'account-add', label: a.label, app: a.app, loginHint: a.loginHint ?? '', enabled: '1', read: b01(a.read, true), write: b01(a.write, true),
+    send: b01(a.send, true), readOnly: b01(a.readOnly, false), draftOnly: b01(a.draftOnly, false),
+  });
+  if (res.status !== 303 || locationOf(res) !== '/owner/accounts?notice=settings-applied') throw new Error(`account-add ${res.status} ${(await res.text()).slice(0, 300)}`);
+  return plan.fields.account ?? '';
+}
+
+/** Sets an account's switches (a restricting change needs no passkey, a widening one the owner's). */
+export async function setSwitches(owner: Owner, account: string, s: { enabled?: boolean; read?: boolean; write?: boolean; send?: boolean; readOnly?: boolean; draftOnly?: boolean }): Promise<Response> {
+  const { res } = await applyEdit(owner, `/owner/account?id=${account}`, {
+    edit: 'account-switches', account, enabled: b01(s.enabled, true), read: b01(s.read, true), write: b01(s.write, true), send: b01(s.send, true),
+    readOnly: b01(s.readOnly, false), draftOnly: b01(s.draftOnly, false),
+  });
+  return res;
+}
+
+export interface SignInResult {
+  /** The provider's redirect target the browser followed. */
+  callback: string;
+  /** The callback page (no session cookie: the session is SameSite=Strict). */
+  page: Response;
+  /** The finish answer (null when the callback already refused). */
+  finish: Response | null;
+}
+
+/**
+ * Signs `account` in: the owner's browser starts (303 to the provider), the scripted provider's consent answers, the browser
+ * returns to the callback WITHOUT the session cookie (a fresh Browser), and the Finish form is posted WITH it. `consent` says
+ * who signs in and what they tick; `mode` is the start route's (`full` | `readonly`).
+ */
+export async function signInAccount(w: World, owner: Owner, providers: ProviderWorld, account: string, consent: Consent, mode: 'full' | 'readonly' = 'full'): Promise<SignInResult> {
+  const start = await owner.browser.get(`/owner/link/start?account=${account}&mode=${mode}`);
+  if (start.status !== 303) throw new Error(`link/start ${start.status} ${(await start.text()).slice(0, 300)}`);
+  const callback = await providers.auth.authorize(start.headers.get('Location') ?? '', consent);
+  const page = await new Browser(w.auth).get(callback);
+  const u = new URL(callback);
+  const code = u.searchParams.get('code');
+  const state = u.searchParams.get('state');
+  if (page.status !== 200 || code === null || state === null) return { callback, page, finish: null };
+  const html = await page.clone().text();
+  const fields = formFieldsFor(html, '/owner/link/finish');
+  if (fields.code !== code || fields.state !== state) throw new Error('the Finish form does not carry the code and state of the redirect');
+  return { callback, page, finish: await owner.browser.postForm('/owner/link/finish', { code, state }) };
+}
+
+/** The notice query a successful sign-in lands with (`/owner/accounts?notice=signed-in&account=…&kind=…&grant=…`). */
+export function signedInNotice(res: Response | null): { account: string; kind: string; grant: string } | null {
+  if (res === null || res.status !== 303) return null;
+  const u = new URL(res.headers.get('Location') ?? '', ORIGIN);
+  if (u.pathname !== '/owner/accounts' || u.searchParams.get('notice') !== 'signed-in') return null;
+  return { account: u.searchParams.get('account') ?? '', kind: u.searchParams.get('kind') ?? '', grant: u.searchParams.get('grant') ?? '' };
+}
+
+/** Removes an account on the panel and runs the clean-up (revoke at Google, then purge); returns the clean-up page's text. */
+export async function removePanelAccount(owner: Owner, account: string): Promise<{ removed: Response; cleanup: Response; page: string }> {
+  const { res: removed } = await applyEdit(owner, `/owner/account?id=${account}`, { edit: 'account-remove', account });
+  if (removed.status !== 200) throw new Error(`account-remove ${removed.status}`);
+  const html = await removed.text();
+  const fields = formFieldsFor(html, '/owner/account/remove-cleanup');
+  const cleanup = await owner.browser.postForm('/owner/account/remove-cleanup', fields);
+  return { removed, cleanup, page: unescapeHtml(await cleanup.text()) };
+}
+
+/** Undoes revision `rev` of the settings change log (a restoring change that lets Claude do more needs the passkey). */
+export async function undoRevision(owner: Owner, rev: number): Promise<Response> {
+  const { res } = await applyEdit(owner, '/owner/changes', { edit: 'undo', rev: String(rev) });
+  return res;
+}
+
+/** The text of an owner page (for assertions). */
+export async function pageText(owner: Owner, path: string): Promise<string> {
+  return unescapeHtml(await ownerHtml(owner.browser, path));
 }
 
 /** Pins crypto.randomUUID for one mail call (Message-ID); restore with the returned function. */

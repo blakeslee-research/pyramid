@@ -9,17 +9,18 @@ import { describe, expect, it } from 'vitest';
 import { MAIL_ERROR_CODES } from '../../../../src/categories/mail/dto';
 import {
   MOVE_CAPABILITY, PROTECTED_FOLDER_HINT, TRASH_CAP_HINT, TRASH_CAP_REASON, chargeUpdateQuotas, countTrashLandings, errorFromDto,
-  mapUpdateResults, movesOut, refuseProtectedDestination, requireMoveCapability, runMailUpdate, throwIfNothingSucceeded, updateTargets,
+  mapUpdateResults, movesOut, refuseProtectedDestination, requireMoveCapability, REST_SOURCE, runMailUpdate, throwIfNothingSucceeded, updateTargets,
   type CheckedMailConnector, type MailUpdateArgs,
 } from '../../../../src/categories/mail/ops/update';
 import { BridgeError, type ErrorCode } from '../../../../src/core/errors';
+import { encodeGmailMessageId, encodeM365MessageId } from '../../../../src/core/ids';
 import { LINKED_HINTS } from '../../../../src/gateway/kit';
 import * as service from '../../../oracle/mail-service-head';
 import { sameFolder } from '../../../../src/protocols/imap/folders';
 import { mailboxLocalOfMessage, packMailboxLocal } from '../../../../src/protocols/imap/local-id';
 import {
   CallRecorder, ICLOUD_ENTRIES, allOk, bareContainer, boxLocal, failed, fakeConnector, fakeContext, folder, localOf, movedLocal,
-  msgId, ok, updateArgs, viewOf, type FakeConnectorOptions, type FakeContextOptions, type FakeOutcome,
+  msgId, ok, restContainer, updateArgs, viewOf, type FakeConnectorOptions, type FakeContextOptions, type FakeOutcome,
 } from './write-fakes';
 
 const cp = (...points: number[]): string => String.fromCodePoint(...points);
@@ -485,5 +486,119 @@ describe('source and destination compared by container local id = the old servic
     ];
     expect(countTrashLandings(moves, (d) => d.role === 'trash')).toBe(2);
     expect(countTrashLandings(moves, () => true)).toBe(3);
+  });
+});
+
+// =====================================================================================================================
+// S2: REST bindings (the trailing MailRestBinding; absent above: iCloud, unchanged)
+
+describe('REST bindings: legacy REST ids, moveTo, newLocal', () => {
+  const GRAPH = { upstream: 'graph', sentCopy: 'server' } as const;
+  const GMAIL = { upstream: 'gmail', sentCopy: 'server' } as const;
+  const G1 = 'AAMkAGI2THVSAAA';
+  const G2 = 'AAMkAGI2THVSBBB';
+  const MOVED = 'AAMkMOVEDCCC';
+  const H1 = '18c2f0a1b2c3d4e5';
+  const ARCHIVE = restContainer('wk:archive', 'Archive', 'archive');
+  const TRASH = restContainer('TRASH', 'Trash', 'trash');
+  const DRAFTS = restContainer('wk:drafts', 'Drafts', 'drafts');
+  const restArgs = (ids: readonly string[], a: { markRead?: boolean; flagged?: boolean; moveTo?: string; trash?: boolean } = {}): MailUpdateArgs => ({
+    refs: ids.map((id) => ({ id })), trash: a.trash === true, remove: false,
+    ...(a.markRead !== undefined ? { markRead: a.markRead } : {}), ...(a.flagged !== undefined ? { flagged: a.flagged } : {}),
+    ...(a.moveTo !== undefined ? { moveTo: a.moveTo } : {}),
+  });
+  function restSetup(rest: typeof GRAPH | typeof GMAIL, c: FakeConnectorOptions = {}, x: FakeContextOptions = {}) {
+    const s = setup(c, x);
+    return { ...s, run: (args: MailUpdateArgs) => runMailUpdate(s.ctx, s.conn as CheckedMailConnector, args, rest) };
+  }
+
+  it('Graph flags only: the ids decoded from mo1., one update with the flags; no new ids (Graph moves nothing)', async () => {
+    const { rec, run } = restSetup(GRAPH);
+    const r = await run(restArgs([encodeM365MessageId(G1), encodeM365MessageId(G2)], { markRead: true }));
+    expect(rec.calls()).toEqual([
+      ['ctx.quota', 'mail-updates', 2],
+      ['conn.update', [G1, G2], { markRead: true }],
+    ]);
+    expect(r.results).toEqual([
+      { id: encodeM365MessageId(G1), ok: true, newId: null, error: null },
+      { id: encodeM365MessageId(G2), ok: true, newId: null, error: null },
+    ]);
+  });
+
+  it('Graph move: the destination as moveTo (never per-source destinations); the new id from the move\'s answer, in the mo1. form', async () => {
+    const update = (): FakeOutcome => ({ results: [ok(G1, MOVED)], firstFatal: null });
+    const { rec, run } = restSetup(GRAPH, { update, resolve: () => ARCHIVE });
+    const r = await run(restArgs([encodeM365MessageId(G1)], { moveTo: 'archive', flagged: false }));
+    expect(rec.calls()).toEqual([
+      ['conn.resolveContainer', { ref: 'archive', field: 'moveTo' }],
+      ['ctx.liveCapabilities'],
+      ['ctx.quota', 'mail-updates', 1],
+      ['conn.update', [G1], { flagged: false, moveTo: { local: 'wk:archive' } }],
+    ]);
+    expect(r.results).toEqual([{ id: encodeM365MessageId(G1), ok: true, newId: encodeM365MessageId(MOVED), error: null }]);
+  });
+
+  it('S2 C-4: a REST update records its targets (the decoded ids and the destination\'s local) right before the connector\'s update', async () => {
+    const update = (): FakeOutcome => ({ results: [ok(G1, MOVED)], firstFatal: null });
+    const { rec, run, ctx } = restSetup(GRAPH, { update, resolve: () => ARCHIVE });
+    const recorded: unknown[] = [];
+    Object.assign(ctx, { recordWriteTargets: (t: unknown) => { recorded.push(t); rec.record('ctx', 'recordWriteTargets', [t]); } });
+    await run(restArgs([encodeM365MessageId(G1)], { moveTo: 'archive' }));
+    expect(rec.calls().map((c) => c[0]).slice(-2)).toEqual(['ctx.recordWriteTargets', 'conn.update']);
+    expect(recorded).toEqual([{ messages: [G1], destination: 'wk:archive' }]);
+    // A flag change records the messages and no destination.
+    const flags = restSetup(GRAPH);
+    const got: unknown[] = [];
+    Object.assign(flags.ctx, { recordWriteTargets: (t: unknown) => { got.push(t); } });
+    await flags.run(restArgs([encodeM365MessageId(G1), encodeM365MessageId(G2)], { markRead: true }));
+    expect(got).toEqual([{ messages: [G1, G2], destination: null }]);
+  });
+
+  it('S2 C-4: the iCloud path never records targets, even when the context offers it', async () => {
+    const { ctx, run } = setup();
+    const got: unknown[] = [];
+    Object.assign(ctx, { recordWriteTargets: (t: unknown) => { got.push(t); } });
+    await run(updateArgs([I5], { markRead: true }));
+    expect(got).toEqual([]);
+  });
+
+  it('Gmail trash: every id counts against the trash cap (a REST id cannot tell it is already in Trash); the id itself comes back', async () => {
+    const update = (ids: readonly string[]): FakeOutcome => ({ results: ids.map((l) => ok(l, l)), firstFatal: null });
+    const { rec, ctx, run } = restSetup(GMAIL, { update, resolve: () => TRASH });
+    const r = await run(restArgs([encodeGmailMessageId(H1)], { trash: true }));
+    expect(rec.calls()).toEqual([
+      ['conn.resolveContainer', { role: 'trash' }],
+      ['ctx.liveCapabilities'],
+      ['ctx.quota', 'mail-updates', 1],
+      ['ctx.quota', 'mail-trash', 1, { reason: TRASH_CAP_REASON, hint: TRASH_CAP_HINT }],
+      ['conn.update', [H1], { moveTo: { local: 'TRASH' } }],
+    ]);
+    expect(r.results).toEqual([{ id: encodeGmailMessageId(H1), ok: true, newId: encodeGmailMessageId(H1), error: null }]);
+    expect(ctx.used.get('mail-trash')).toBe(1);
+  });
+
+  it('a move into Drafts is refused before any quota (the protection is the same for REST)', async () => {
+    const { rec, run } = restSetup(GRAPH, { resolve: () => DRAFTS });
+    const e = await caught(run(restArgs([encodeM365MessageId(G1)], { moveTo: 'Drafts' })));
+    expect(errOf(e)).toEqual({ code: 'gate_refused', detail: { reason: 'protected_folder', field: 'moveTo', hint: PROTECTED_FOLDER_HINT } });
+    expect(rec.calls()).toEqual([['conn.resolveContainer', { ref: 'Drafts', field: 'moveTo' }], GATE]);
+  });
+
+  it('an id that is not the provider\'s legacy form is internal before any call (the entry validated it)', async () => {
+    for (const [rest, id] of [[GRAPH, encodeGmailMessageId(H1)], [GMAIL, encodeM365MessageId(G1)], [GMAIL, I5]] as const) {
+      const { rec, run } = restSetup(rest);
+      expect((await caught(run(restArgs([id], { markRead: true })))).code).toBe('internal');
+      expect(rec.calls()).toEqual([]);
+    }
+    expect(updateTargets([{ id: encodeM365MessageId(G1) }], GRAPH)).toEqual([{ ref: { id: encodeM365MessageId(G1) }, local: G1, source: REST_SOURCE }]);
+  });
+
+  it('nothing succeeded: an unknown outcome is outcome_unknown{ids} with the legacy ids; a fatal error is rethrown', async () => {
+    const unknown = (): FakeOutcome => ({ results: [failed(G1, 'outcome_unknown')], firstFatal: null });
+    const a = restSetup(GRAPH, { update: unknown });
+    expect(errOf(await caught(a.run(restArgs([encodeM365MessageId(G1)], { markRead: true }))))).toEqual({ code: 'outcome_unknown', detail: { ids: [encodeM365MessageId(G1)] } });
+    const fatal = (): FakeOutcome => ({ results: [failed(G1, 'rate_limited')], firstFatal: { code: 'rate_limited', detail: { reason: 'm365_throttled' } } });
+    const b = restSetup(GRAPH, { update: fatal });
+    expect(errOf(await caught(b.run(restArgs([encodeM365MessageId(G1)], { markRead: true }))))).toEqual({ code: 'rate_limited', detail: { reason: 'm365_throttled' } });
   });
 });

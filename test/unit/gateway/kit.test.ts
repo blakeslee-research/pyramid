@@ -572,8 +572,9 @@ describe('kit: linkedStatusError and LINKED_HINTS', () => {
 
   it('LINKED_HINTS is the closed, frozen list of exactly the hints linkedStatusError gives; isLinkedHint matches exactly', () => {
     expect(Object.isFrozen(LINKED_HINTS)).toBe(true);
-    expect(LINKED_HINTS).toHaveLength(8);
-    expect(new Set(LINKED_HINTS).size).toBe(8);
+    // S2: the ninth is the missing-Archive hint, which linkedStatusError never gives (the remove operation attaches it).
+    expect(LINKED_HINTS).toHaveLength(9);
+    expect(new Set(LINKED_HINTS).size).toBe(9);
     const given = new Set<string>();
     for (const p of ['m365', 'gmail'] as const) {
       for (let s = 0; s < 1000; s++) {
@@ -581,7 +582,7 @@ describe('kit: linkedStatusError and LINKED_HINTS', () => {
         if (h !== undefined) given.add(h);
       }
     }
-    expect([...given].sort()).toEqual([...LINKED_HINTS].sort());
+    expect([...given].sort()).toEqual(LINKED_HINTS.slice(0, 8).sort());
     for (const h of LINKED_HINTS) expect(isLinkedHint(h)).toBe(true);
     for (const v of [`${LINKED_HINTS[0]} `, LINKED_HINTS[0].toUpperCase(), '', SECRET, null, undefined, 42, new String(LINKED_HINTS[0]), [LINKED_HINTS[0]]]) {
       expect(isLinkedHint(v), String(v)).toBe(false);

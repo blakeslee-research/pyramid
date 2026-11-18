@@ -27,16 +27,17 @@
 //    target (else invalid_input{field, reason:'too_many_targets', hint}); else invalid_input{field}. The category entry
 //    resolves the ref with resolveContainerRef against a listing taken inside its own session (fresh for writes) and
 //    applies the protected-role rules to the RESOLVED entry (SEC-97): a forged id never reaches a connector unlisted.
-// The error `field` is the path without '[]' (e.g. 'ids').
+// The error `field` is the path without '[]' (e.g. 'ids'). Which first format a mail id of an account decodes to (`m1.`,
+// `mo1.`, `mg1.`) is the KIND of that account's mail binding (Run 2 S2: accountKindOf over `bindings`), never its name.
 //
 // THE INPUT RETURNED. A copy (the argument is never changed): `accounts`, `tags` and `account` removed; the id fields
 // translated as above; `cursor` and every other field unchanged (the wrapper consumes `cursor` itself). `perTarget`
 // gives each target's input: the same, with array id fields narrowed to that account's ids (a fan-out source's input).
 import { BridgeError } from '../core/errors';
 import { freeze, hasOwn, isArray } from '../core/intrinsics';
-import { opEnabled, type VisibleBinding } from './accounts';
+import { accountKindOf, opEnabled, type VisibleBinding } from './accounts';
 import type { AccountId } from './contract';
-import { decodeGlobalIdOf, decodeGlobalIdParts, globalIdAccount, isLegacyFormat, type GlobalIdKind } from './ids';
+import { decodeGlobalIdOf, decodeGlobalIdParts, globalIdAccount, isLegacyFormat, type AccountKindOf, type GlobalIdKind } from './ids';
 import type { AnyToolSpec, IdField } from './tools';
 
 /** A container reference as the entries resolve it (resolveContainerRef): an id's connector local, a role, or an exact name. */
@@ -69,7 +70,7 @@ function fieldOf(path: string): string {
 interface Leaf { readonly account: AccountId | null; readonly out: unknown; readonly name: boolean }
 
 /** Decodes one string of field `f` (see the module header). Throws the field's BridgeError. */
-function decodeLeaf(f: IdField, v: string, visible: ReadonlySet<AccountId>): Leaf {
+function decodeLeaf(f: IdField, v: string, visible: ReadonlySet<AccountId>, kindOf: AccountKindOf): Leaf {
   const field = fieldOf(f.path);
   if (isLegacyFormat(v)) throw new BridgeError('stale_id', { field, reason: 'legacy_format', hint: STALE_HINT });
   const kind = f.kind as GlobalIdKind;
@@ -79,11 +80,11 @@ function decodeLeaf(f: IdField, v: string, visible: ReadonlySet<AccountId>): Lea
     if (acct === null) throw invalid({ field });
     if (!visible.has(acct)) throw unknownAccount(field);
     if (accepts === undefined) {
-      const d = decodeGlobalIdOf(kind, v);
+      const d = decodeGlobalIdOf(kind, v, kindOf);
       if (d === null) throw invalid({ field });
       return { account: d.account, out: d.legacy, name: false };
     }
-    const p = decodeGlobalIdParts(kind, v);
+    const p = decodeGlobalIdParts(kind, v, kindOf);
     if (p === null) throw invalid({ field });
     return { account: p.account, out: freeze({ local: p.local }), name: false };
   }
@@ -144,6 +145,7 @@ function stringList(v: unknown): readonly string[] | null {
  */
 export function resolveCall(spec: AnyToolSpec, input: Record<string, unknown>, bindings: readonly VisibleBinding[], fanoutMax: number): Resolved {
   const visible = new Set<AccountId>(bindings.map((b) => b.account));
+  const kindOf = accountKindOf(bindings);
   const inCategory = bindings.filter((b) => b.category === spec.category);
   const src: Record<string, unknown> = input !== null && typeof input === 'object' ? input : {};
 
@@ -168,7 +170,7 @@ export function resolveCall(spec: AnyToolSpec, input: Record<string, unknown>, b
   delete out.account;
   for (const f of spec.idFields) {
     out = mapPath(out, segsOf(f.path), (v) => {
-      const leaf = decodeLeaf(f, v, visible);
+      const leaf = decodeLeaf(f, v, visible, kindOf);
       if (leaf.account !== null) implied.push({ field: fieldOf(f.path), account: leaf.account });
       if (leaf.name && seen.nameField === null) seen.nameField = fieldOf(f.path);
       return leaf.out;
@@ -229,7 +231,7 @@ export function resolveCall(spec: AnyToolSpec, input: Record<string, unknown>, b
     delete mine.account;
     for (const f of spec.idFields) {
       mine = mapPath(mine, segsOf(f.path), (v) => {
-        const leaf = decodeLeaf(f, v, visible);
+        const leaf = decodeLeaf(f, v, visible, kindOf);
         return leaf.account !== null && leaf.account !== t.account ? DROP : leaf.out;
       }) as Record<string, unknown>;
     }

@@ -9,7 +9,7 @@ Starting the Worker under `wrangler dev` is itself a check: workerd refuses work
 (for example generating random values at module load), which the unit-test runtime tolerates. If the Worker does not
 come up, `start-worker.sh` exits and the log in `/tmp/wrangler.log` shows why.
 
-What it covers, in order (126 checks in the script; it prints each as PASS or FAIL; the numbering below groups them by topic, and the script's own step numbers differ slightly in order):
+What it covers, in order (155 checks in the script; it prints each as PASS or FAIL; the numbering below groups them by topic, and the script's own step numbers differ slightly in order):
 
 1. **First-time setup.**
    - The throwaway `SETUP_TOKEN` is strong (random, 48 characters).
@@ -17,25 +17,40 @@ What it covers, in order (126 checks in the script; it prints each as PASS or FA
      **cannot** create a discoverable credential cannot enroll: the browser refuses, the page says "The passkey prompt
      was cancelled or failed.", and nothing is stored.
    - A wrong setup token is refused (403 `invalid_setup_token`). Submit the real token and register a passkey
-     (resident key, user verification on). The run lands signed in on `/owner?notice=enrolled`.
+     (resident key, user verification on). The run lands signed in on `/owner/security?notice=enrolled`.
    - `/setup` then still answers **200 with the same static page** (it never reveals whether enrollment is open), and
      a setup attempt with the consumed token is answered **exactly like a wrong token** (403, identical body).
 2. **Sign out and back in.** Sign out, then check that `/owner` redirects to the login page. Sign in with the
    passkey: the sign-in options carry an **empty `allowCredentials`**, so the browser must find the passkey as a
    discoverable credential. A credential imported **without** discoverability cannot sign in (the page ends on "The
    passkey prompt was cancelled or failed."); the same passkey as a discoverable credential can.
-3. **Owner panel** (four pages: `/owner` Overview, `/owner/accounts`, `/owner/activity`, `/owner/security`).
+3. **Owner panel** (seven pages: `/owner` Overview, `/owner/accounts`, `/owner/apps` Provider apps, `/owner/policy`,
+   `/owner/changes`, `/owner/activity`, `/owner/security`, each reached through the navigation).
    - Every owner form carries the CSRF token and a **single-use action token**. Create the OAuth client: the id and
      secret are shown once. **Reloading that page (form resubmission) shows the 409 "already submitted" page**, no
      secret, and the client id is unchanged.
    - Add a second passkey from a second virtual authenticator.
-   - Check the read-only display: capabilities (Accounts page), outbound allowlist (Accounts page), IP allowlist
-     (Security page), limits and time zone (Accounts page). Each capability and limit shows a plain label with the
+   - Check the read-only display ("Rules for every account" on the Accounts page, which points to Policy for changing them): capabilities, outbound allowlist, IP allowlist
+     (Security page), limits and time zone. Each capability and limit shows a plain label with the
      raw code or key as small secondary text. The unset daily caps show `no daily cap`, the deletes cap shows `10`
      (set by `start-worker.sh`), and the IMAP connection limit shows `2`.
    - Turn the kill switch on: `/token` and `/mcp` answer 503. Turn it off again. **Replaying the earlier "Turn ON"
      form** (spent action token) answers 409 and changes nothing.
    - **Connect Claude now**, then **Disarm**: an approval after Disarm is refused.
+   - **Settings (S2).** Every change is shown on a confirm page first; one that lets Claude do more is confirmed with the
+     passkey (the virtual authenticator answers the step-up), a restricting one is saved without it.
+     - Provider apps shows the exact redirect address with a Copy button and a how-to per provider. Add a Google app: the
+       confirm page asks for the passkey and the client secret again; afterwards the secret shows only as "Stored on …"
+       and never appears in a page.
+     - Add an account (every switch on, read-only and draft-only off, with the note that sends to people not on the
+       allowlist become drafts): the card offers Sign in. Switch it off (no passkey) and on again (passkey). Remove it
+       (no passkey), then run the clean-up step.
+     - iCloud: switch writing off (no passkey) and on again (passkey).
+     - Remove the one allowlist address (no passkey): the list is empty. The change log lists every change with Undo on
+       the newest, and a change's details show the removed address as "before". Undo it there (passkey): the address
+       is back.
+     - The provider-app and account steps need `LINKED_TOKEN_KEY` in `$WORK/bridge.env` (the key that seals client secrets
+       and sign-ins). Without it the script records one failure and skips them.
 4. **OAuth authorization-code flow, acting as Claude's client.**
    - Read the RFC 9728 and RFC 8414 metadata.
    - Open `/authorize` with PKCE S256, the exact redirect URI `https://claude.ai/api/mcp/auth_callback` and

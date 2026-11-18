@@ -12,24 +12,22 @@
 //    caller keeps its own fail-closed answer at the same point in its flow.
 //  - No `cloudflare:*` import: the module loads in plain Node too.
 import { setupTokenStrength, type SetupTokenStrength } from './config';
-import { sha256Hex } from './crypto';
+import { b64urlDecode, b64urlEncode, sha256Hex } from './crypto';
 import type { Env } from './env';
 import { BridgeError } from './errors';
+import { getState, stateCall } from './state';
 
-/** Every secret the Worker reads by a fixed name. */
+/** Every secret the Worker reads by a fixed name. (S2: the OAuth client secrets moved to the panel; see the end.) */
 export const SECRET_NAMES = Object.freeze([
-  'APPLE_APP_PASSWORD', 'SETUP_TOKEN', 'LINKED_TOKEN_KEY', 'M365_CLIENT_SECRET', 'GMAIL_CLIENT_SECRET',
+  'APPLE_APP_PASSWORD', 'SETUP_TOKEN', 'LINKED_TOKEN_KEY',
 ] as const);
 export type SecretName = (typeof SECRET_NAMES)[number];
 /** Passwords of a core-run login (IMAP LOGIN, SMTP AUTH, DAV Basic). */
 export type PasswordSecretName = 'APPLE_APP_PASSWORD';
-/** OAuth client secrets (client_secret_post on the token endpoints). */
-export type OAuthClientSecretName = 'M365_CLIENT_SECRET' | 'GMAIL_CLIENT_SECRET';
 /** Secrets judged by the SETUP_TOKEN strength rule (config.ts setupTokenStrength). */
 export type StrengthSecretName = 'SETUP_TOKEN' | 'LINKED_TOKEN_KEY';
 
 const PASSWORD_NAMES: ReadonlySet<string> = new Set<PasswordSecretName>(['APPLE_APP_PASSWORD']);
-const OAUTH_NAMES: ReadonlySet<string> = new Set<OAuthClientSecretName>(['M365_CLIENT_SECRET', 'GMAIL_CLIENT_SECRET']);
 const STRENGTH_NAMES: ReadonlySet<string> = new Set<StrengthSecretName>(['SETUP_TOKEN', 'LINKED_TOKEN_KEY']);
 
 /** The one place `env` is indexed by a name: the raw binding, whatever its type. */
@@ -74,11 +72,6 @@ export function basicAuthorization(env: Env, user: string, name: PasswordSecretN
   return `Basic ${btoa(bin)}`;
 }
 
-/** The OAuth client secret `name`, or null when it is missing, empty or not a string. */
-export function oauthClientSecret(env: Env, name: OAuthClientSecretName): string | null {
-  return nonEmpty(fixed(env, name, OAUTH_NAMES));
-}
-
 /** The password secret `name` for a login the core runs itself (IMAP, SMTP), or null when missing, empty or not a string. */
 export function loginPassword(env: Env, name: PasswordSecretName): string | null {
   return nonEmpty(fixed(env, name, PASSWORD_NAMES));
@@ -106,4 +99,116 @@ export function linkedTokenKey(env: Env): string | null {
 export async function secretFingerprint(env: Env, name: PasswordSecretName): Promise<string> {
   const v = fixed(env, name, PASSWORD_NAMES);
   return (await sha256Hex(`fp1:${typeof v === 'string' ? v : ''}`)).slice(0, 16);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Sealed panel secrets (S2): the client secret of each provider app is entered once on the owner panel and stored only
+// sealed, in the Durable Object's `secrets` table under `app:<appId>:<first 12 hex of sha256(clientId)>`. The key is
+// HKDF-SHA-256 over LINKED_TOKEN_KEY with the linked-accounts salt and the info 'app-secret-v1' (a key of its own: a
+// value sealed for a link never opens as a panel secret and the reverse); AES-256-GCM; the 's1.' form. The additional
+// data `app1:<appId>:<provider>:<clientId>` binds a secret to its app AND its client id, so a changed client id makes
+// the old secret unopenable. Who may call what:
+//   - sealPanelSecret: only src/settings/store.ts (the panel's apply);
+//   - appClientSecret: only src/core/egress.ts, which attaches the value to that app's token request and nothing else;
+//   - secretGet (the Durable Object method) is called here and nowhere else.
+// Nothing here logs, and no error carries a value, a name or the client id.
+
+/** A panel-entered secret: 8..512 printable ASCII characters, no space. */
+export const PANEL_SECRET_RE = /^[!-~]{8,512}$/;
+
+const encoder = new TextEncoder();
+const SALT = encoder.encode('icloud-mcp-bridge/linked-accounts');
+const APP_SECRET_INFO = encoder.encode('app-secret-v1');
+const SEALED_RE = /^s1\.([A-Za-z0-9_-]{16})\.([A-Za-z0-9_-]{24,16384})$/;
+const APP_ID_RE = /^[a-z][a-z0-9-]{1,30}$/;
+const CLIENT_ID_RE = /^[!-~]{1,256}$/;
+
+function freshBytes(b: Uint8Array): Uint8Array<ArrayBuffer> {
+  const c = new Uint8Array(b.byteLength);
+  c.set(b);
+  return c;
+}
+
+/** The AES-GCM key of panel secrets, or null when LINKED_TOKEN_KEY is absent or weak. */
+async function appSecretKey(env: Env): Promise<CryptoKey | null> {
+  const secret = linkedTokenKey(env);
+  if (secret === null) return null;
+  const ikm = await crypto.subtle.importKey('raw', freshBytes(encoder.encode(secret)), 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: freshBytes(SALT), info: freshBytes(APP_SECRET_INFO) }, ikm,
+    { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+
+/** The app a panel secret belongs to. */
+export interface PanelSecretApp { id: string; provider: 'google' | 'microsoft'; clientId: string }
+
+function appValid(app: PanelSecretApp): boolean {
+  return app !== null && typeof app === 'object' && typeof app.id === 'string' && APP_ID_RE.test(app.id)
+    && (app.provider === 'google' || app.provider === 'microsoft') && typeof app.clientId === 'string' && CLIENT_ID_RE.test(app.clientId);
+}
+
+/** The additional data of an app's client secret: `app1:<appId>:<provider>:<clientId>`. A malformed app is a bare internal. */
+export function appSecretAad(app: PanelSecretApp): string {
+  if (!appValid(app)) throw new BridgeError('internal');
+  return `app1:${app.id}:${app.provider}:${app.clientId}`;
+}
+
+/** The secret name of an app's client secret: `app:<appId>:<first 12 hex of sha256(clientId)>` (UTF-8, as entered). */
+export async function secretRefOf(app: Pick<PanelSecretApp, 'id' | 'clientId'>): Promise<`app:${string}:${string}`> {
+  if (app === null || typeof app !== 'object' || typeof app.id !== 'string' || !APP_ID_RE.test(app.id)
+    || typeof app.clientId !== 'string' || !CLIENT_ID_RE.test(app.clientId)) {
+    throw new BridgeError('internal');
+  }
+  return `app:${app.id}:${(await sha256Hex(app.clientId)).slice(0, 12)}`;
+}
+
+/**
+ * Seals a panel-entered secret under `aad` (appSecretAad for a client secret). Throws a bare internal (no value) when the
+ * value is not 8..512 printable characters, the additional data is not a non-empty string, or LINKED_TOKEN_KEY is unusable.
+ */
+export async function sealPanelSecret(env: Env, plain: string, aad: string): Promise<string> {
+  if (typeof plain !== 'string' || !PANEL_SECRET_RE.test(plain) || typeof aad !== 'string' || aad.length === 0 || aad.length > 1024) {
+    throw new BridgeError('internal');
+  }
+  const key = await appSecretKey(env);
+  if (key === null) throw new BridgeError('internal');
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: freshBytes(encoder.encode(aad)) }, key, freshBytes(encoder.encode(plain)));
+  return `s1.${b64urlEncode(iv)}.${b64urlEncode(new Uint8Array(ct))}`;
+}
+
+/** Opens a sealed panel secret; null when it does not open or is not a valid panel secret. */
+async function openPanelSecret(env: Env, sealed: unknown, aad: string): Promise<string | null> {
+  const m = typeof sealed === 'string' ? SEALED_RE.exec(sealed) : null;
+  if (m === null) return null;
+  const key = await appSecretKey(env);
+  if (key === null) return null;
+  try {
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: freshBytes(b64urlDecode(m[1]!)), additionalData: freshBytes(encoder.encode(aad)) },
+      key, freshBytes(b64urlDecode(m[2]!)));
+    const v = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(pt);
+    return PANEL_SECRET_RE.test(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The client secret of `app`, read from the Durable Object (secretGet, once per call: nothing is cached) and opened with
+ * the app's additional data; null when it is missing or does not open (another client id, another key, tampering).
+ * A malformed app is a bare internal; a state failure is internal{state_unavailable} (a missing method stays
+ * internal{state_method_missing}). Called only by the egress, after it validated the token request.
+ */
+export async function appClientSecret(env: Env, app: PanelSecretApp): Promise<string | null> {
+  const aad = appSecretAad(app);
+  const name = await secretRefOf(app);
+  let row: { sealed: string; at: number } | null;
+  try {
+    row = await stateCall(getState(env), 'secretGet', name);
+  } catch (e) {
+    const missing = e instanceof BridgeError && e.code === 'internal' && e.detail.reason === 'state_method_missing';
+    throw new BridgeError('internal', { reason: missing ? 'state_method_missing' : 'state_unavailable' });
+  }
+  if (row === null || typeof row !== 'object') return null;
+  return openPanelSecret(env, row.sealed, aad);
 }

@@ -2,24 +2,46 @@
 // Sign-in is a passkey assertion that mints a fresh session; every state-changing endpoint requires the session,
 // Origin = cfg.origin and the session's CSRF token (forms: x-www-form-urlencoded; WebAuthn: application/json).
 // Owner forms also carry a single-use action token, claimed in the DO on use, so a reloaded result page or a stale
-// form cannot repeat an action. Nothing here can change the allowlist, capability flags, policies or limits. The one
-// stored preference it sets, where mail_update's `remove` sends mail (Archive or Trash, owner decision 44), widens
-// nothing: agents can already reach both folders with `trash` and `moveTo`, and neither deletes anything.
+// form cannot repeat an action. The one stored preference /owner/action sets, where mail_update's `remove` sends mail
+// (Archive or Trash, owner decision 44), widens nothing: agents can already reach both folders with `trash` and `moveTo`,
+// and neither deletes anything.
+//
+// S2: the panel manages settings (the panel settings integrity rule). Every settings change takes the same path: a form
+// posts to POST /owner/settings/plan (session, Origin, CSRF, single-use action token), which shows exactly what will
+// change, whether it lets Claude do more and the change hash, and changes NOTHING; confirming posts the same edit to
+// POST /owner/settings/apply (the same checks and a fresh action token), which plans again from fresh state, refuses a
+// different hash (someone else's change landed first: the new plan is shown), and applies through applyChange
+// (src/settings/store.ts). Whether a change lets Claude do more is decided by the settings classifier (planChange's
+// `direction`), never here; only a 'widen' change needs the passkey step-up bound to its hash (src/auth/stepup.ts), whose
+// server-side lockout key this file fills from the request. GET pages only read.
 import { getGatewayConfigFor } from '../config/load';
-import type { GatewayConfig } from '../config/schema';
+import { QUOTA_ACTIONS, QUOTA_MAX_DAILY, type GatewayConfig, type QuotaAction } from '../config/schema';
 import type { AppDeps, RequestScope } from '../core/context';
 import type { Env } from '../core/env';
 import { ERROR_MESSAGES } from '../core/errors';
-import { FAMILIES, isLinkable, LINKED_FAMILY, LINKED_PROVIDERS } from '../core/config';
+import { baseConfigOf, FAMILIES, withSettings, type Config } from '../core/config';
+import { normalizeAddress } from '../core/address';
+import { ID_PATTERNS } from '../core/ids';
 import { POLICY_QUOTA_ACTIONS, policyForBinding, type CapScope, type PolicyCap } from '../core/policy';
 import {
-  stateCall, type AccountHealth, type AuditEntry, type ControlState, type LinkInfo, type MailRemoveTarget, type QuotaItem,
+  stateCall, type AccountHealth, type AccountPurgeCounts, type AuditEntry, type ControlState, type LinkInfo, type MailRemoveTarget,
+  type QuotaItem, type SealedSecretInfo, type SettingsHistoryEntry, type SettingsRevision,
 } from '../core/state';
 import { bindingStatusesWith, visibleBindings, type BindingStatus, type StatusReads, type VisibleBinding } from '../gateway/accounts';
 import { isStateMethodMissing } from '../gateway/account-state';
-import { forgetAccessTokens } from '../gateway/oauth/access';
-import { PROVIDER_NAMES } from '../gateway/oauth/providers';
+import { forgetAccessTokens, revokeStoredLink } from '../gateway/oauth/access';
+import { grantExceeds, linkRedirectUri, requestedScopes, scopeAbilities, type OAuthApp } from '../gateway/oauth/providers';
+import {
+  ICLOUD_ACCOUNT, PANEL_SECRET_RE, SECTION_MIN_READER, canonicalJson, emptyDoc, isMicrosoftAuthority, isNormalizedAddress, isPlainLabel,
+  type AccountSwitches, type PanelAccount, type PanelApp, type PanelDoc, type PanelPolicy, type SettingsProblem, type SettingsSnapshot,
+  type SettingsView,
+} from '../settings/doc';
+import { capLabel } from './pages/layout';
+import { changedPathsOf, flattenDoc, planChange, type PlannedChange, type SettingsEdit } from '../settings/plan';
+import { applyChange, forgetUnusedSecrets, isUndoable, loadSettings, undoPrior, unusedSecretNames } from '../settings/store';
+import { validateDoc } from '../settings/validate';
 import { linkCallback, linkFinish, linkStart } from './link-account';
+import { parseStepUpField, stepUpOptions, stepUpProof, type StepUpProof } from './stepup';
 import { sha256Hex } from '../core/crypto';
 import { baseHeaders, htmlResponse, jsonResponse, newNonce } from '../core/http';
 import { LIMITS } from '../core/limits';
@@ -29,11 +51,13 @@ import {
 } from './edge';
 import { ipKey } from './ip';
 import {
-  NOTICES, accountsPage, activityPage, clientCreatedPage, errorPage, loginPage, overviewPage, securityPage,
+  MISSING_SCOPE_TEXT, NOTICES, NOT_SIGNED_IN_TEXT, SIGN_IN_AGAIN_TEXT, accountEditPage, accountsPage, activityPage, appsPage, changesPage,
+  clientCreatedPage, errorPage, loginPage, overviewPage, planPage, planRefusedPage, policyPage, removeCleanupPage, securityPage,
 } from './pages';
 import type {
-  AccountCardView, AccountHealthView, AccountOp, AccountServiceView, AccountStatusView, AccountUsageView, ActivityFilter,
-  LinkedAccountView, OwnerFrame, OwnerGrantView, RegisteredRedirectsView,
+  AccountCardView, AccountHealthView, AccountOp, AccountServiceView, AccountStatusView, AccountUsageView, AccountsManageView,
+  ActivityFilter, ChangeLineView, ChangeRowView, ICloudSwitchesView, OwnerFrame, OwnerGrantView, OwnerSection, PanelAccountView,
+  ProviderAppView, ProviderKind, RegisteredRedirectsView, SecretStateView, SignInView, SwitchesView,
 } from './pages/types';
 import { authenticationOptions, checkAuthentication, checkRegistration, credentialName, registrationOptions } from './passkey';
 import { OWNER_USER_ID, oauthHelpers, revokeAllOwnerGrants } from './provider';
@@ -56,21 +80,32 @@ const BACKUP_PATH_RE = /^\/owner\/backup\/([1-9][0-9]{0,15})$/;
 export const OWNER_ACTIONS = [
   'logout', 'client-rotate', 'grant-revoke', 'grants-revoke-all', 'kill-on', 'kill-off', 'circuit-reset',
   'passkey-delete', 'connect-arm', 'connect-disarm', 'linked-unlink', 'mail-remove-archive', 'mail-remove-trash',
+  // S2: delete the sealed client secrets no app refers to (src/settings/store.ts forgetUnusedSecrets).
+  'secrets-forget-unused',
 ] as const;
 export type OwnerAction = (typeof OWNER_ACTIONS)[number];
 
-// The panel's four pages (src/auth/pages/layout.ts OWNER_SECTIONS). Every GET page goes through `ownerPageResponse`, so the
+// The panel's pages (src/auth/pages/layout.ts OWNER_SECTIONS). Every GET page goes through `ownerPageResponse`, so the
 // session check, the sign-in redirect and the response headers are one code path.
 const OVERVIEW_PATH = '/owner';
 const ACCOUNTS_PATH = '/owner/accounts';
 const ACTIVITY_PATH = '/owner/activity';
 const SECURITY_PATH = '/owner/security';
+// S2: the settings pages and the change flow.
+const APPS_PATH = '/owner/apps';
+const ACCOUNT_PATH = '/owner/account';
+const POLICY_PATH = '/owner/policy';
+const CHANGES_PATH = '/owner/changes';
+const PLAN_PATH = '/owner/settings/plan';
+const APPLY_PATH = '/owner/settings/apply';
+const CLEANUP_PATH = '/owner/account/remove-cleanup';
 /** The page each action's form lives on: after the action the owner is sent back there (with the result as a notice code). */
 const ACTION_HOME: Readonly<Record<OwnerAction, string>> = Object.freeze({
   logout: '/owner/login',
   'kill-on': OVERVIEW_PATH, 'kill-off': OVERVIEW_PATH, 'circuit-reset': OVERVIEW_PATH, 'connect-arm': OVERVIEW_PATH, 'connect-disarm': OVERVIEW_PATH,
   'mail-remove-archive': ACCOUNTS_PATH, 'mail-remove-trash': ACCOUNTS_PATH, 'linked-unlink': ACCOUNTS_PATH,
   'client-rotate': SECURITY_PATH, 'grant-revoke': SECURITY_PATH, 'grants-revoke-all': SECURITY_PATH, 'passkey-delete': SECURITY_PATH,
+  'secrets-forget-unused': APPS_PATH,
 });
 /** How many of the newest audit rows the Overview shows, and how many the Activity page reads, filters and pages through. */
 const OVERVIEW_RECENT_ROWS = 10;
@@ -102,6 +137,13 @@ export async function handleOwner(req: Request, env: Env, deps: AppDeps, scope: 
     case ACCOUNTS_PATH: return m === 'GET' ? accounts(req, url, deps, scope) : methodNotAllowed('GET');
     case ACTIVITY_PATH: return m === 'GET' ? activity(req, url, deps, scope) : methodNotAllowed('GET');
     case SECURITY_PATH: return m === 'GET' ? security(req, url, env, deps, scope) : methodNotAllowed('GET');
+    case APPS_PATH: return m === 'GET' ? apps(req, url, deps, scope) : methodNotAllowed('GET');
+    case ACCOUNT_PATH: return m === 'GET' ? accountEdit(req, url, deps, scope) : methodNotAllowed('GET');
+    case POLICY_PATH: return m === 'GET' ? policy(req, url, deps, scope) : methodNotAllowed('GET');
+    case CHANGES_PATH: return m === 'GET' ? changes(req, url, deps, scope) : methodNotAllowed('GET');
+    case PLAN_PATH: return m === 'POST' ? settingsPlan(req, env, deps, scope) : methodNotAllowed('POST');
+    case APPLY_PATH: return m === 'POST' ? applySettingsRoute(req, env, deps, scope) : methodNotAllowed('POST');
+    case CLEANUP_PATH: return m === 'POST' ? removeCleanup(req, deps, scope) : methodNotAllowed('POST');
     case '/owner/action': return m === 'POST' ? ownerAction(req, env, deps, scope) : methodNotAllowed('POST');
     case '/owner/passkeys/options': return m === 'POST' ? passkeyOptions(req, deps, scope) : methodNotAllowed('POST');
     case '/owner/passkeys/verify': return m === 'POST' ? passkeyVerify(req, deps, scope) : methodNotAllowed('POST');
@@ -217,9 +259,11 @@ function once<T>(read: () => Promise<T>): () => Promise<T> {
 
 // Overview. Durable Object calls, worst case: listCredentials 1, storageStats 1, listAudit 1, healthFor 1 (≤ 32 accounts) = 4,
 // plus getControl 1 only when the auth front did not already read it into the scope (it always does for /owner pages), plus
-// linkList 1 only when a linked-mail account's status needs it. The session lookup and the edge's control read come before.
-async function overview(req: Request, url: URL, deps: AppDeps, scope: RequestScope): Promise<Response> {
-  return ownerPageResponse(req, url, deps, async (frame, nonce) => {
+// linkList 1 only when a linked-mail account's status needs it. S2: plus settingsGet 1 (loadSettings), so the panel's accounts
+// and rules are counted as Claude sees them. The session lookup and the edge's control read come before.
+async function overview(req: Request, url: URL, rawDeps: AppDeps, scope: RequestScope): Promise<Response> {
+  return ownerPageResponse(req, url, rawDeps, async (frame, nonce) => {
+    const deps = overlaid(rawDeps, await readSettings(rawDeps, scope));
     const { cfg, state } = deps;
     const control = once(() => (scope.control !== undefined ? Promise.resolve(scope.control) : state.getControl()));
     const [ctl, creds, storage, recent, acc] = await Promise.all([
@@ -251,28 +295,26 @@ async function overview(req: Request, url: URL, deps: AppDeps, scope: RequestSco
 
 // Accounts. Durable Object calls, worst case (32 accounts, every action capped at its own scope): linkList 1, healthFor 1,
 // consumeQuotas ≤ 7 (up to 224 distinct counters, 32 per call; counters of a shared global or tag scope are read once),
-// getMailRemoveDefault 1 = 10; the control state comes from the scope (the edge read it), else one getControl.
-async function accounts(req: Request, url: URL, deps: AppDeps, scope: RequestScope): Promise<Response> {
-  return ownerPageResponse(req, url, deps, async (frame, nonce) => {
+// getMailRemoveDefault 1 = 10; the control state comes from the scope (the edge read it), else one getControl. S2: plus
+// settingsGet 1 and secretList 1 (whether each panel account's app has its secret, so Sign in is offered only when it works).
+async function accounts(req: Request, url: URL, rawDeps: AppDeps, scope: RequestScope): Promise<Response> {
+  return ownerPageResponse(req, url, rawDeps, async (frame, nonce) => {
+    const snap = await readSettings(rawDeps, scope);
+    const deps = overlaid(rawDeps, snap);
     const { cfg, state } = deps;
     const control = once(() => (scope.control !== undefined ? Promise.resolve(scope.control) : state.getControl()));
-    const [acc, mailRemove] = await Promise.all([gatherAccounts(deps, scope, control, true), readMailRemove(deps, scope)]);
-    // The legacy link rows (m365, gmail), display only. The account id of a work account of kind p is p.
-    const linked: LinkedAccountView[] = LINKED_PROVIDERS.map((p) => {
-      const l = acc.links?.find((x) => x.account === p);
-      return {
-        provider: p, name: PROVIDER_NAMES[p], address: cfg.linked[p]?.address ?? null, linkable: isLinkable(cfg, p),
-        enabled: cfg.effective[LINKED_FAMILY[p]] === true,
-        link: l === undefined ? null : { address: l.address, linkedAt: l.linkedAt, updatedAt: l.updatedAt },
-        linkStateUnavailable: acc.links === null,
-      };
-    });
+    const [acc, mailRemove, secrets] = await Promise.all([
+      gatherAccounts(deps, scope, control, true), readMailRemove(deps, scope),
+      quiet(deps, scope, 'secret_list_failed', () => stateCall(state, 'secretList')),
+    ]);
+    const manage = manageView(deps, snap, acc, secrets, signedInQuery(url));
     return accountsPage({
       ...frame,
       accounts: acc.cards,
       usageDay: new Date(deps.now()).toISOString().slice(0, 10),
       problems: cfg.problems,
-      linked,
+      tokenKeyMissing: !cfg.linkedTokenKeyStrong,
+      manage,
       mailRemove,
       families: FAMILIES.map((f) => ({ family: f, flag: cfg.flags[f], effective: cfg.effective[f] })),
       allowlist: [...cfg.allowlist].sort(),
@@ -325,7 +367,8 @@ async function gatherAccounts(deps: AppDeps, scope: RequestScope, control: () =>
   // The two reads a binding's status needs, answered from this page's one-shot copies: one getControl and one linkList per page.
   const shared: StatusReads = {
     circuitOpen: async () => (await control()).circuit.open === true,
-    linked: async () => new Set((await linkRows()).map((l) => l.account)),
+    links: linkRows,
+    health: (ids) => state.healthFor([...ids]),
   };
   let model: GatewayConfig | null = null;
   try {
@@ -426,23 +469,28 @@ async function gatherAccounts(deps: AppDeps, scope: RequestScope, control: () =>
   return { cards, health, links };
 }
 
+/** The words of the `app_credentials_rejected` status (Accounts cards; the Overview counts it as needing attention). */
+export const APP_CREDENTIALS_REJECTED_REASON = 'The provider refused this app’s client id or secret. The secret may have expired or been pasted wrongly: open the app on the Provider apps page and enter its client secret again.';
+
 /**
  * One account's status from its bindings' statuses (null: that read failed), what it may do and its health. `off`: nothing is
  * switched on, or the configuration cannot be used; `attention`: the owner has something to do; null: could not be worked out.
  */
-function accountStatus(statuses: readonly (BindingStatus | null)[], services: readonly AccountServiceView[], health: AccountHealth | null,
+export function accountStatus(statuses: readonly (BindingStatus | null)[], services: readonly AccountServiceView[], health: AccountHealth | null,
   healthKnown: boolean): AccountStatusView | null {
-  if (services.length === 0) return { state: 'off', reason: 'No service is set up for this account.' };
-  if (services.every((s) => s.ops.length === 0)) return { state: 'off', reason: 'Every ability of this account is switched off.' };
-  if (statuses.includes('config_problem')) return { state: 'off', reason: 'Its configuration has a problem, so Claude cannot use it (see the configuration problems).' };
-  if (statuses.includes('not_linked')) return { state: 'attention', reason: 'Not linked yet: no sign-in is stored for this account.' };
-  if (statuses.includes('relink_required')) return { state: 'attention', reason: 'The sign-in no longer works: link this account again.' };
-  if (statuses.includes('insufficient_scope')) return { state: 'attention', reason: 'The sign-in lacks a permission it needs: link this account again.' };
+  if (services.length === 0) return { state: 'off', reason: 'No service is set up for this account. Add one on the account’s page.' };
+  if (services.every((s) => s.ops.length === 0)) return { state: 'off', reason: 'Every ability of this account is switched off. Switch something on on the account’s page.' };
+  if (statuses.includes('config_problem')) return { state: 'off', reason: 'Something in its configuration is wrong, so Claude cannot use it. “Configuration problems” at the top of the Accounts page says what to fix.' };
+  if (statuses.includes('app_credentials_rejected')) return { state: 'attention', reason: APP_CREDENTIALS_REJECTED_REASON };
+  if (statuses.includes('not_linked')) return { state: 'attention', reason: NOT_SIGNED_IN_TEXT };
+  if (statuses.includes('relink_required')) return { state: 'attention', reason: SIGN_IN_AGAIN_TEXT };
+  if (statuses.includes('insufficient_scope')) return { state: 'attention', reason: MISSING_SCOPE_TEXT };
   if (statuses.includes('circuit_open') || health?.circuit.open === true) {
-    return { state: 'attention', reason: 'Paused after repeated sign-in failures. Fix the password, then reset the breaker on the Overview page.' };
+    return { state: 'attention', reason: 'Paused after repeated sign-in failures to iCloud. Fix the app-specific password, then press Reset under “iCloud circuit breaker” on the Overview page.' };
   }
   if (health !== null && health.lastErrorAt !== null && (health.lastOkAt === null || health.lastErrorAt > health.lastOkAt)) {
-    return { state: 'attention', reason: `Its most recent attempt to sign in failed (${health.lastErrorCode ?? 'unknown'}).` };
+    if (health.lastErrorCode === 'app_credentials_rejected') return { state: 'attention', reason: APP_CREDENTIALS_REJECTED_REASON };
+    return { state: 'attention', reason: `Its most recent attempt to sign in failed. Check the account’s password or sign-in, then try again (error code: ${health.lastErrorCode ?? 'unknown'}).` };
   }
   if (statuses.includes(null) || !healthKnown) return null;
   return { state: 'ok', reason: 'Working.' };
@@ -657,6 +705,13 @@ async function ownerAction(req: Request, env: Env, deps: AppDeps, scope: Request
       forgetAccessTokens();
       return back(removed ? `unlinked-${p}` : 'unlink-none');
     }
+    case 'secrets-forget-unused': {
+      // Deletes only sealed secrets the head document no longer names (src/settings/store.ts decides which); nothing from
+      // the form is read. An app removed earlier can then not be restored by Undo without entering its secret again.
+      const r = await forgetUnusedSecrets(deps);
+      log.info('owner_action', { cid, decision: 'secrets-forget-unused', count: r.deleted });
+      return back(r.deleted > 0 ? 'secrets-forgotten' : 'secrets-none');
+    }
   }
 }
 
@@ -763,4 +818,1277 @@ async function backupDownload(req: Request, id: number, deps: AppDeps, scope: Re
   h.set('X-Frame-Options', 'DENY');
   deps.log.info('owner_action', { cid: scope.correlationId, decision: 'backup-download' });
   return new Response(backup.body, { status: 200, headers: h });
+}
+
+// =====================================================================================================================
+// S2: the settings pages and the change flow
+//
+// Reads, per page (Durable Object calls, worst case; the session lookup and the edge's control read come before):
+//   Provider apps   settingsGet 1, secretList 1
+//   Account editor  settingsGet 1, secretList 1, linkList 1, healthFor 1
+//   Policy          settingsGet 1
+//   Changes         settingsHistory(26) 1 (25 shown; the 26th says whether older ones exist and whether the 25th can be
+//                   undone), plus settingsRevision 2 when one change's details are shown (that revision and the one before)
+// A part whose read fails says "unavailable"; the rest renders. settingsHistory reads each document's length, so it is
+// asked for small pages only.
+
+const CHANGES_PAGE_SIZE = 25;
+/** The step-up answer (JSON: challenge and assertion) inside the confirm form; the whole form stays within ACTION_BODY_MAX. */
+const STEPUP_FIELD_MAX = 3500;
+const HASH_RE = /^[0-9a-f]{64}$/;
+const REV_RE = /^[1-9][0-9]{0,9}$/;
+const BASE_RE = /^(?:0|[1-9][0-9]{0,9})$/;
+const APP_ID_RE = /^[a-z][a-z0-9-]{1,30}$/;
+const CLIENT_ID_RE = /^[\x21-\x7e]{1,256}$/;
+/** At most this many addresses are added by one form. */
+const ADD_ADDRESSES_MAX = 50;
+/** The readable diff of a change shows at most this many lines (and says how many more there are). */
+const DIFF_LINES_MAX = 200;
+const MAX_ALLOWLIST_ENTRIES = 200;
+
+export const CONFLICT_MESSAGE = 'Someone else’s change (or one from another tab) was saved first, so this change now looks different. Check it again below; nothing has been saved yet.';
+/** A conflict after the new client secret of an existing app was already stored (applyChange's secretWritten). */
+export const SECRET_WRITTEN_CONFLICT_MESSAGE = 'The new client secret is stored and already in use. The rest of this change was not saved, because someone else’s change (or one from another tab) was saved first. Check the change again below and apply it again.';
+/** The clean-up refused because the stored settings could not be read for sure. */
+export const CLEANUP_SETTINGS_UNREADABLE = 'The stored settings could not be read, so Pyramid cannot be sure this account was removed. Nothing was deleted. Try again once the settings can be read.';
+export const SECRET_MISMATCH_MESSAGE = 'The client secret you pasted the second time is different from the first one. Nothing was saved. Start again and paste the same secret both times.';
+export const STEPUP_REQUIRED_MESSAGE = 'This change lets Claude do more, so it needs your passkey. Nothing was saved yet.';
+export const STEPUP_FAILED_MESSAGE = 'The passkey check failed or took too long. Nothing was saved. Try again.';
+export const SECRET_AGAIN_MISSING = 'Paste the client secret once more to confirm the change. Nothing was saved.';
+
+/** The stored settings of this request. loadSettings reports a failed read as source 'unavailable'; a throw is null. */
+async function readSettings(deps: AppDeps, scope: RequestScope): Promise<SettingsSnapshot | null> {
+  try {
+    return await loadSettings(deps, scope.correlationId);
+  } catch (e) {
+    deps.log.warn('owner_action', { cid: scope.correlationId, reason: 'settings_read_failed', errName: errName(e) });
+    return null;
+  }
+}
+
+/** deps whose configuration has the stored settings applied, as Claude's requests see it (withSettings; never throws). */
+function overlaid(deps: AppDeps, snap: SettingsSnapshot | null): AppDeps {
+  if (snap === null) return deps;
+  const cfg = withSettings(deps.cfg, snap);
+  if (cfg === deps.cfg) return deps;
+  return { env: deps.env, cfg, log: deps.log, state: deps.state, egress: deps.egress, now: () => deps.now() };
+}
+
+const SECTION_TEXT: Readonly<Record<string, string>> = Object.freeze({
+  apps: 'Provider apps', accounts: 'Accounts', icloud: 'iCloud switches', policy: 'Policy (allowlist, limits, shared calendars)',
+});
+const PROBLEM_TEXT: Readonly<Record<string, string>> = Object.freeze({
+  settings_section_unreadable: 'This part of the stored settings cannot be read by this version of Pyramid, so its safest form applies (nothing is allowed that it does not know).',
+  settings_doc_invalid: 'The stored settings could not be read, so every part applies in its safest form.',
+  settings_unavailable: 'The settings could not be read just now. Nothing was changed. Try again in a moment.',
+  settings_off: 'Panel settings are switched off for this deployment (PANEL_SETTINGS=off), so nothing can be changed here.',
+  settings_too_large: 'The settings would become too large. Remove something first.',
+  settings_no_change: 'This would change nothing.',
+  edit_invalid: 'That form was not filled in correctly.',
+  app_invalid: 'The app’s details are not valid: check the name, the client ID and, for Microsoft, who may sign in.',
+  app_unknown: 'That provider app does not exist (any more).',
+  app_in_use: 'This app is still used by an account. Remove those accounts first.',
+  app_provider_changed: 'An app cannot change between Google and Microsoft. Add a new app instead.',
+  secret_invalid: 'A client secret is 8 to 512 characters, without spaces.',
+  secret_required: 'Enter the client secret: a new app, or a changed client ID, needs it.',
+  account_invalid: 'The account’s details are not valid.',
+  account_unknown: 'That account does not exist (any more).',
+  account_duplicate: 'An account with this id already exists.',
+  account_reserved: 'That account id is reserved.',
+  account_app_unknown: 'The chosen provider app does not exist.',
+  too_many: 'There are too many entries (apps, accounts, addresses or calendars). Remove some first.',
+  policy_invalid: 'The rules are not valid: check the addresses, the limits and the calendar ids.',
+  icloud_invalid: 'The iCloud switches are not valid.',
+  undo_unavailable: 'This change can no longer be undone: the version before it is no longer kept.',
+});
+
+/** A settings problem in plain words (codes and identifiers only ever; never a value). */
+export function problemText(p: SettingsProblem): string {
+  const base = Object.prototype.hasOwnProperty.call(PROBLEM_TEXT, p.code) ? PROBLEM_TEXT[p.code] as string : 'The change cannot be made.';
+  const where = [
+    p.section !== undefined && Object.prototype.hasOwnProperty.call(SECTION_TEXT, p.section) ? SECTION_TEXT[p.section] as string : null,
+    p.account !== undefined ? `account ${p.account}` : null,
+    p.app !== undefined ? `app ${p.app}` : null,
+  ].filter((x): x is string => x !== null);
+  return where.length === 0 ? base : `${base} (${where.join(', ')})`;
+}
+
+/** The problems of a snapshot in plain words; a snapshot that could not be read at all says so. */
+function snapshotProblems(snap: SettingsSnapshot | null): string[] {
+  if (snap === null || snap.source === 'unavailable') return [PROBLEM_TEXT.settings_unavailable as string];
+  if (snap.source === 'off') return [PROBLEM_TEXT.settings_off as string];
+  return [...new Set(snap.problems.map(problemText))];
+}
+
+const b01 = (x: boolean): string => (x ? '1' : '0');
+
+function toSwitches(s: Readonly<AccountSwitches>): SwitchesView {
+  return { enabled: s.enabled, read: s.ops.read, write: s.ops.write, send: s.ops.send, readOnly: s.readOnly, draftOnly: s.draftOnly };
+}
+
+/** What the deployment allows iCloud (the ceiling the panel's iCloud switches can only restrict). */
+function iCloudCeiling(cfg: Config): { read: boolean; write: boolean; send: boolean } {
+  const e = cfg.effective;
+  return {
+    read: e['mail.read'] === true || e['calendar.read'] === true || e['contacts.read'] === true,
+    write: e['mail.write'] === true || e['calendar.write'] === true || e['contacts.write'] === true,
+    send: e['mail.send'] === true,
+  };
+}
+
+function iCloudView(cfg: Config, snap: SettingsSnapshot | null): ICloudSwitchesView | null {
+  if (snap === null || snap.source !== 'store') return null;
+  return { switches: snap.view.icloud === null ? null : toSwitches(snap.view.icloud), ceiling: iCloudCeiling(cfg) };
+}
+
+function secretState(ref: string, secrets: readonly SealedSecretInfo[] | null): SecretStateView {
+  if (secrets === null) return { state: 'unavailable' };
+  const s = secrets.find((x) => x.name === ref);
+  return s === undefined ? { state: 'missing' } : { state: 'stored', at: s.at };
+}
+
+/** The sign-in state of a panel account from its `links` row, its switches and its sign-in health (display only). */
+function signInView(a: Readonly<PanelAccount>, provider: ProviderKind | null, links: readonly LinkInfo[] | null,
+  health: readonly AccountHealthView[] | null): SignInView {
+  if (links === null) return { state: 'unavailable' };
+  const row = links.find((l) => l.account === a.id);
+  if (row === undefined) return { state: 'none' };
+  const p: ProviderKind = provider ?? row.provider;
+  const ops = a.readOnly ? { read: a.ops.read, write: false, send: false } : { ...a.ops };
+  let allowsMore = false;
+  let missing = false;
+  let carriesWrite = false;
+  try {
+    const requested = requestedScopes(p, ops, a.draftOnly);
+    const need = scopeAbilities(p, requested);
+    const have = scopeAbilities(p, row.scopes);
+    allowsMore = grantExceeds(p, row.scopes, requested);
+    missing = a.enabled && ((need.read && !have.read) || (need.write && !have.write) || (need.send && !have.send));
+    carriesWrite = !ops.write && !ops.send && have.write;
+  } catch {
+    // display only: leave the warnings off
+  }
+  const h = health?.find((x) => x.account === a.id);
+  const authFailed = h !== undefined && h.lastErrorCode === 'upstream_auth_failed' && h.lastErrorAt !== null
+    && (h.lastOkAt === null || h.lastErrorAt > h.lastOkAt);
+  const broken = (provider !== null && row.provider !== provider) || authFailed;
+  return {
+    state: 'signed-in', address: row.address, kind: null, since: row.linkedAt, updatedAt: row.updatedAt,
+    allowsMore, missing, carriesWrite, broken,
+  };
+}
+
+function panelAccountView(cfg: Config, a: Readonly<PanelAccount>, apps: Readonly<Record<string, Readonly<PanelApp>>>,
+  links: readonly LinkInfo[] | null, health: readonly AccountHealthView[] | null, secrets: readonly SealedSecretInfo[] | null): PanelAccountView {
+  const app = Object.prototype.hasOwnProperty.call(apps, a.app) ? apps[a.app] ?? null : null;
+  const provider: ProviderKind | null = app?.provider ?? null;
+  let blocked: string | null = null;
+  if (app === null) blocked = 'Its provider app is missing: add the app again on the Provider apps page, or remove this account.';
+  else if (secretState(app.secretRef, secrets).state === 'missing') blocked = 'Its provider app has no client secret stored: enter it on the Provider apps page, under “Change this app”.';
+  else if (!cfg.linkedTokenKeyStrong) blocked = 'Signing in is not possible yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak. Save a long random value with “wrangler secret put LINKED_TOKEN_KEY” in your terminal; nothing else has to be deployed.';
+  const caps: Record<string, number> = {};
+  for (const [k, n] of Object.entries(a.dailyCaps ?? {})) if (typeof n === 'number') caps[k] = n;
+  return {
+    id: a.id, label: a.label, app: a.app, appLabel: app?.label ?? null, provider,
+    switches: toSwitches(a), loginHint: a.loginHint ?? null,
+    signIn: signInView(a, provider, links, health),
+    canSignIn: blocked === null, signInBlocked: blocked,
+    allowlist: a.outboundAllowlist === undefined ? null : [...a.outboundAllowlist],
+    caps,
+  };
+}
+
+type SignedInQuery = { account: string; kind: 'personal' | 'organisation' | null; extra: boolean };
+
+/**
+ * The query a successful sign-in lands with (src/auth/link-account.ts: notice=signed-in&account=&kind=&grant=), strictly:
+ * each at most once and in its grammar, else nothing is shown. The account must also be a panel account (manageView).
+ */
+function signedInQuery(url: URL): SignedInQuery | null {
+  const p = url.searchParams;
+  if (p.get('notice') !== 'signed-in' || url.search.length > OWNER_QUERY_MAX) return null;
+  if (['account', 'kind', 'grant'].some((k) => p.getAll(k).length > 1)) return null;
+  const account = p.get('account') ?? '';
+  const kind = p.get('kind');
+  const grant = p.get('grant');
+  if (!isAccountId(account) || account === ICLOUD_ACCOUNT) return null;
+  if (kind !== null && kind !== 'personal' && kind !== 'organisation') return null;
+  if (grant !== null && grant !== 'exact' && grant !== 'extra') return null;
+  return { account, kind: kind === 'personal' || kind === 'organisation' ? kind : null, extra: grant === 'extra' };
+}
+
+/** The Accounts page's management part (S2). */
+function manageView(deps: AppDeps, snap: SettingsSnapshot | null, acc: AccountsRead, secrets: readonly SealedSecretInfo[] | null,
+  signedIn: SignedInQuery | null = null): AccountsManageView {
+  if (snap !== null && snap.source === 'off') return { panelAccounts: [], icloud: null, hasApps: null, leftovers: null, panelOff: true };
+  if (snap === null || snap.source !== 'store') return { panelAccounts: null, icloud: null, hasApps: null, leftovers: null, panelOff: false };
+  const apps = snap.view.apps ?? {};
+  const list = snap.view.accounts ?? [];
+  const panelAccounts = list.map((a) => {
+    const v = panelAccountView(deps.cfg, a, apps, acc.links, acc.health, secrets);
+    // The kind is known only right after a sign-in (it is held inside the sealed sign-in, never in a row).
+    if (signedIn !== null && signedIn.account === a.id && v.signIn.state === 'signed-in') return { ...v, signIn: { ...v.signIn, kind: signedIn.kind } };
+    return v;
+  });
+  const shownSignIn = signedIn !== null && list.some((a) => a.id === signedIn.account) ? signedIn : null;
+  // Leftovers (and their irreversible clean-up) only when every account the stored settings hold is known for sure.
+  const stored = storedAccountIds(snap);
+  const known = new Set<string>([ICLOUD_ACCOUNT, ...list.map((a) => a.id), ...(stored ?? []), ...(acc.cards ?? []).map((c) => c.id)]);
+  const leftovers = stored === null || acc.links === null || acc.cards === null ? null
+    : acc.links.filter((l) => !known.has(l.account)).map((l) => ({ account: l.account, provider: l.provider, address: l.address }));
+  return {
+    panelAccounts, icloud: iCloudView(deps.cfg, snap), hasApps: Object.keys(apps).length > 0, leftovers, panelOff: false, signedIn: shownSignIn,
+    ...(stored === null ? { leftoversUnknown: true } : {}),
+  };
+}
+
+/**
+ * Every account id the stored settings hold (from the validated view AND the raw document, so an account the validator
+ * dropped still counts), or null when that cannot be known for sure: the settings are not from the store, the stored
+ * document is not a readable version-1 document, or its accounts section is present but unreadable. Nothing irreversible
+ * (a sign-in's clean-up) may be offered or done for an account unless this says the settings do not hold it.
+ */
+export function storedAccountIds(snap: SettingsSnapshot | null): Set<string> | null {
+  if (snap === null || snap.source !== 'store') return null;
+  if (snap.doc === null && snap.rev !== 0) return null;
+  if (snap.problems.some((p) => p.code === 'settings_doc_invalid' || p.code === 'settings_unavailable'
+    || (p.code === 'settings_section_unreadable' && p.section === 'accounts'))) return null;
+  const ids = new Set<string>((snap.view.accounts ?? []).map((a) => a.id));
+  const sections: unknown = snap.doc === null ? {} : (snap.doc as { sections?: unknown }).sections;
+  if (!isObj(sections)) return null;
+  if (Object.prototype.hasOwnProperty.call(sections, 'accounts')) {
+    const sec = sections.accounts;
+    const items = isObj(sec) ? sec.items : undefined;
+    if (!Array.isArray(items)) return null;
+    for (const a of items as unknown[]) {
+      if (!isObj(a) || typeof a.id !== 'string') return null;
+      ids.add(a.id);
+    }
+  }
+  return ids;
+}
+// ----- GET /owner/apps -----
+
+async function apps(req: Request, url: URL, deps: AppDeps, scope: RequestScope): Promise<Response> {
+  return ownerPageResponse(req, url, deps, async (frame, nonce) => {
+    const [snap, secrets] = await Promise.all([
+      readSettings(deps, scope),
+      quiet(deps, scope, 'secret_list_failed', () => stateCall(deps.state, 'secretList')),
+    ]);
+    let list: ProviderAppView[] | null = null;
+    let unused: number | null = null;
+    if (snap !== null && snap.source === 'store') {
+      const accountsOf = (id: string): string[] => (snap.view.accounts ?? []).filter((a) => a.app === id).map((a) => a.id);
+      list = Object.entries(snap.view.apps ?? {})
+        .map(([id, a]): ProviderAppView => ({
+          id, provider: a.provider, label: a.label, clientId: a.clientId, authority: a.authority,
+          secret: secretState(a.secretRef, secrets), usedBy: accountsOf(id),
+        }))
+        .sort((x, y) => (x.label < y.label ? -1 : x.label > y.label ? 1 : x.id < y.id ? -1 : 1));
+      if (secrets !== null) {
+        try {
+          unused = unusedSecretNames(secrets, snap.doc).length;
+        } catch {
+          unused = null;
+        }
+      }
+    }
+    return appsPage({ ...frame, apps: list, redirectUri: linkRedirectUri(deps.cfg), unusedSecrets: unused, problems: snapshotProblems(snap), tokenKeyMissing: !deps.cfg.linkedTokenKeyStrong }, nonce);
+  });
+}
+
+// ----- GET /owner/account -----
+
+type AccountQuery = { mode: 'add' } | { mode: 'icloud' } | { mode: 'edit'; id: string };
+
+/** ?new=1, ?id=icloud or ?id=<account id>, each at most once; anything else about them is null (400). */
+function parseAccountQuery(url: URL): AccountQuery | null {
+  if (url.search.length > OWNER_QUERY_MAX) return null;
+  const ids = url.searchParams.getAll('id');
+  const news = url.searchParams.getAll('new');
+  if (ids.length > 1 || news.length > 1) return null;
+  if (news.length === 1) return news[0] === '1' && ids.length === 0 ? { mode: 'add' } : null;
+  const id = ids[0];
+  if (id === undefined) return null;
+  if (id === ICLOUD_ACCOUNT) return { mode: 'icloud' };
+  return isAccountId(id) ? { mode: 'edit', id } : null;
+}
+
+async function accountEdit(req: Request, url: URL, rawDeps: AppDeps, scope: RequestScope): Promise<Response> {
+  return ownerPageResponse(req, url, rawDeps, async (frame, nonce) => {
+    const q = parseAccountQuery(url);
+    if (q === null) {
+      rawDeps.log.warn('owner_action', { cid: scope.correlationId, reason: 'account_query' });
+      return htmlResponse(errorPage('That account address is not valid.', nonce, { href: ACCOUNTS_PATH, text: 'Back to the accounts' }), nonce, { status: 400 });
+    }
+    const [snap, secrets] = await Promise.all([
+      readSettings(rawDeps, scope),
+      quiet(rawDeps, scope, 'secret_list_failed', () => stateCall(rawDeps.state, 'secretList')),
+    ]);
+    const deps = overlaid(rawDeps, snap);
+    const ok = snap !== null && snap.source === 'store';
+    const appRows = snap !== null && snap.source === 'store' ? Object.entries(snap.view.apps ?? {}).map(([id, a]) => ({
+      id, label: a.label, provider: a.provider, secretStored: secrets === null ? null : secrets.some((s) => s.name === a.secretRef),
+    })) : null;
+    const base = { ...frame, apps: appRows, capActions: [...QUOTA_ACTIONS] as string[], tokenKeyMissing: !rawDeps.cfg.linkedTokenKeyStrong };
+    if (q.mode === 'add') return accountEditPage({ ...base, mode: 'add', account: null }, nonce);
+    if (q.mode === 'icloud') return accountEditPage({ ...base, mode: 'icloud', account: null, icloud: iCloudView(rawDeps.cfg, snap) }, nonce);
+    const a = ok && snap !== null ? (snap.view.accounts ?? []).find((x) => x.id === q.id) : undefined;
+    if (a === undefined || snap === null) return accountEditPage({ ...base, mode: 'edit', account: null }, nonce);
+    const [links, healthRows] = await Promise.all([
+      quiet(deps, scope, 'linked_list_failed', () => deps.state.linkList()),
+      quiet(deps, scope, 'health_failed', () => deps.state.healthFor([a.id])),
+    ]);
+    const health: AccountHealthView[] | null = healthRows === null ? null
+      : healthRows.map((h) => ({ account: h.account, lastOkAt: h.lastOkAt, lastErrorCode: h.lastErrorCode, lastErrorAt: h.lastErrorAt }));
+    const account = panelAccountView(deps.cfg, a, snap.view.apps ?? {}, links, health, secrets);
+    return accountEditPage({ ...base, mode: 'edit', account }, nonce);
+  });
+}
+
+// ----- GET /owner/policy -----
+
+/** The deployment's LIMIT_*_PER_DAY by quota action (they still apply on top of the panel's limits). */
+function deploymentCaps(cfg: Config): Record<string, number | null> {
+  const l = cfg.limits;
+  return {
+    send: l.sendPerDay, drafts: l.draftsPerDay, 'mail-updates': l.mailUpdatesPerDay, 'mail-trash': l.mailTrashPerDay,
+    'calendar-writes': l.calendarWritesPerDay, 'contact-writes': l.contactWritesPerDay, deletes: l.deletesPerDay,
+  };
+}
+
+/** The deployment's own allowlist and shared calendars (what an unmanaged policy shows, and what the first change copies in). */
+function deploymentLists(cfg: Config): { allowlist: string[]; calendars: string[] } {
+  return {
+    allowlist: [...cfg.allowlist].filter((a) => isNormalizedAddress(a)).sort().slice(0, MAX_ALLOWLIST_ENTRIES),
+    calendars: [...cfg.calendarWriteShared].filter((c) => ID_PATTERNS.calendar.test(c)).sort().slice(0, 100),
+  };
+}
+
+async function policy(req: Request, url: URL, deps: AppDeps, scope: RequestScope): Promise<Response> {
+  return ownerPageResponse(req, url, deps, async (frame, nonce) => {
+    const snap = await readSettings(deps, scope);
+    const ok = snap !== null && snap.source === 'store';
+    const pol = ok && snap !== null ? snap.view.policy : null;
+    const dep = deploymentLists(deps.cfg);
+    const caps: Record<string, number> = {};
+    if (pol !== null) for (const [k, n] of Object.entries(pol.dailyCaps)) if (typeof n === 'number') caps[k] = n;
+    return policyPage({
+      ...frame,
+      managed: pol !== null,
+      allowlist: !ok ? null : pol !== null ? [...pol.outboundAllowlist] : dep.allowlist,
+      caps: !ok ? null : caps,
+      sharedCalendars: !ok ? null : pol !== null ? [...pol.writableSharedCalendars] : dep.calendars,
+      accounts: !ok || snap === null ? null : (snap.view.accounts ?? []).map((a) => {
+        const c: Record<string, number> = {};
+        for (const [k, n] of Object.entries(a.dailyCaps ?? {})) if (typeof n === 'number') c[k] = n;
+        return { id: a.id, label: a.label, allowlist: a.outboundAllowlist === undefined ? null : [...a.outboundAllowlist], caps: c };
+      }),
+      capActions: [...QUOTA_ACTIONS],
+      deploymentCaps: deploymentCaps(deps.cfg),
+      ceilings: deploymentCeilings(deps.cfg),
+      problems: snapshotProblems(snap),
+    }, nonce);
+  });
+}
+
+/** The deployment ceilings over the panel's lists (OUTBOUND_ALLOWLIST, CALENDAR_WRITE_SHARED; null: not set). */
+function deploymentCeilings(cfg: Config): { recipients: readonly string[] | null; calendars: readonly string[] | null } {
+  const c = baseConfigOf(cfg).legacyCeilings;
+  return { recipients: c.outboundAllowlist, calendars: c.writableSharedCalendars };
+}
+
+/**
+ * What `next` adds to a panel list, compared list by list with `cur` (the global send list, each account's own send list,
+ * the shared calendars; an unmanaged policy counts as the deployment's lists), that a deployment ceiling keeps out: such
+ * an entry has no effect while the ceiling stands (the page says so), but the change is still 'widen' and needs the
+ * passkey, because it takes effect as soon as the ceiling is widened or removed (S2 fix pass, A-1). Sorted, unique.
+ */
+function ceilingKept(cfg: Config, cur: SettingsView, next: SettingsView): string[] {
+  const { recipients, calendars } = deploymentCeilings(cfg);
+  const dep = deploymentLists(cfg);
+  const out = new Set<string>();
+  const added = (before: readonly string[], after: readonly string[], ceiling: readonly string[] | null): void => {
+    if (ceiling === null) return;
+    for (const x of after) if (!before.includes(x) && !ceiling.includes(x)) out.add(x);
+  };
+  if (next.policy !== null) {
+    added(cur.policy?.outboundAllowlist ?? dep.allowlist, next.policy.outboundAllowlist, recipients);
+    added(cur.policy?.writableSharedCalendars ?? dep.calendars, next.policy.writableSharedCalendars, calendars);
+  }
+  for (const a of next.accounts ?? []) {
+    const before = (cur.accounts ?? []).find((x) => x.id === a.id)?.outboundAllowlist ?? [];
+    added(before, a.outboundAllowlist ?? [], recipients);
+  }
+  return [...out].sort();
+}
+
+// ----- GET /owner/changes -----
+
+/** ?before=<rev> (a page further back) and ?rev=<rev> (that change's details), each at most once; else null (400). */
+function parseChangesQuery(url: URL): { before: number | null; rev: number | null } | null {
+  if (url.search.length > OWNER_QUERY_MAX) return null;
+  const one = (name: string): number | null | undefined => {
+    const all = url.searchParams.getAll(name);
+    if (all.length === 0) return null;
+    const v = all[0];
+    return all.length === 1 && v !== undefined && REV_RE.test(v) ? Number(v) : undefined;
+  };
+  const before = one('before');
+  const rev = one('rev');
+  if (before === undefined || rev === undefined) return null;
+  return { before, rev };
+}
+
+/** A stored revision's JSON text as a value, or null when it does not parse (display only). '' is the empty document. */
+function parseDocText(text: string): unknown {
+  if (text === '') return { v: 1, sections: {} };
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+async function changes(req: Request, url: URL, deps: AppDeps, scope: RequestScope): Promise<Response> {
+  return ownerPageResponse(req, url, deps, async (frame, nonce) => {
+    const q = parseChangesQuery(url);
+    if (q === null) {
+      deps.log.warn('owner_action', { cid: scope.correlationId, reason: 'changes_query' });
+      return htmlResponse(errorPage('That page of the change log is not valid.', nonce, { href: CHANGES_PATH, text: 'Back to the change log' }), nonce, { status: 400 });
+    }
+    const { state } = deps;
+    const rev = q.rev;
+    const [hist, after, before] = await Promise.all([
+      quiet(deps, scope, 'settings_history_failed', (): Promise<SettingsHistoryEntry[]> => stateCall(state, 'settingsHistory', CHANGES_PAGE_SIZE + 1, q.before)),
+      rev === null ? Promise.resolve(null)
+        : quiet(deps, scope, 'settings_revision_failed', (): Promise<SettingsRevision | null> => stateCall(state, 'settingsRevision', rev)),
+      rev === null || rev <= 1 ? Promise.resolve(null)
+        : quiet(deps, scope, 'settings_revision_failed', (): Promise<SettingsRevision | null> => stateCall(state, 'settingsRevision', rev - 1)),
+    ]);
+    let rows: ChangeRowView[] | null = null;
+    let older: number | null = null;
+    if (hist !== null) {
+      const shownRows = hist.slice(0, CHANGES_PAGE_SIZE);
+      const kept = new Set(hist.map((h) => h.rev));
+      // Undo of N restores the document before N (src/settings/store.ts isUndoable, the planner's own rule): offered for
+      // revision 1 (before it is the empty document) and when N - 1 is a kept revision this page can see; never for the
+      // oldest kept revision, never for a row whose predecessor this page cannot see.
+      rows = shownRows.map((h, i): ChangeRowView => ({
+        rev: h.rev, at: h.at, summary: h.summary, undoOf: h.undoOf, canUndo: isUndoable(h.rev, kept), head: q.before === null && i === 0,
+      }));
+      const last = shownRows[shownRows.length - 1];
+      older = hist.length > CHANGES_PAGE_SIZE && last !== undefined ? last.rev : null;
+    }
+    let selected: { rev: number; at: number; summary: string; lines: readonly ChangeLineView[] | null } | null = null;
+    if (rev !== null && after !== null) {
+      const beforeDoc = rev === 1 ? parseDocText('') : before === null ? null : parseDocText(before.doc);
+      const afterDoc = parseDocText(after.doc);
+      let lines: ChangeLineView[] | null = null;
+      if (beforeDoc !== null && afterDoc !== null) {
+        try {
+          // A section missing from a stored document meant "the deployment's values"; today's are the best stand-in.
+          lines = docLines(sectionsOf(beforeDoc), sectionsOf(afterDoc), new Set(), deploymentFallback(deps.cfg));
+        } catch {
+          lines = null;
+        }
+      }
+      selected = { rev: after.rev, at: after.at, summary: after.summary, lines };
+    }
+    return changesPage({ ...frame, rows, page: { before: q.before, size: CHANGES_PAGE_SIZE, older }, selected }, nonce);
+  });
+}
+
+// ----- readable diffs of two documents (display only; a secret appears only as "stored" or "the secret you entered") -----
+
+interface DocSections {
+  apps: Record<string, Record<string, unknown>> | null;
+  accounts: Record<string, unknown>[] | null;
+  icloud: Record<string, unknown> | null;
+  policy: Record<string, unknown> | null;
+}
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** The four known sections of a stored document, tolerantly (a stored revision may be anything that parsed as JSON). */
+function sectionsOf(doc: unknown): DocSections {
+  const out: DocSections = { apps: null, accounts: null, icloud: null, policy: null };
+  if (!isObj(doc) || !isObj(doc.sections)) return out;
+  const sections = doc.sections;
+  const items = (name: string): unknown => {
+    const s = sections[name];
+    return isObj(s) ? s.items : undefined;
+  };
+  const a = items('apps');
+  if (isObj(a)) {
+    const apps: Record<string, Record<string, unknown>> = {};
+    for (const [k, v] of Object.entries(a)) if (isObj(v)) apps[k] = v;
+    out.apps = apps;
+  }
+  const acc = items('accounts');
+  if (Array.isArray(acc)) out.accounts = acc.filter(isObj);
+  const ic = items('icloud');
+  if (isObj(ic)) out.icloud = ic;
+  const pol = items('policy');
+  if (isObj(pol)) out.policy = pol;
+  return out;
+}
+
+/** A display value: strings as they are (cut to 200), booleans as on/off, numbers as written, anything else as JSON. */
+function shown(v: unknown): string {
+  let s: string;
+  if (v === true) s = 'on';
+  else if (v === false) s = 'off';
+  else if (typeof v === 'string') s = v;
+  else if (typeof v === 'number') s = String(v);
+  else if (v === undefined || v === null) s = '';
+  else {
+    try {
+      s = JSON.stringify(v) ?? '';
+    } catch {
+      s = '?';
+    }
+  }
+  return s.length > 200 ? `${s.slice(0, 199)}…` : s;
+}
+
+interface FlatLine { what: string; value: string }
+type DiffFallback = { icloud: Readonly<AccountSwitches>; policy: Readonly<PanelPolicy> } | null;
+
+/** What a document says, as keyed lines: one per field and one per list entry, so a diff reads as added, removed, changed. */
+function flatten(s: DocSections, newSecrets: ReadonlySet<string>, fallback: DiffFallback): Map<string, FlatLine> {
+  const out = new Map<string, FlatLine>();
+  const put = (key: string, what: string, v: unknown): void => {
+    const value = shown(v);
+    if (value !== '') out.set(key, { what, value });
+  };
+  const switches = (prefix: string, name: string, o: Record<string, unknown>): void => {
+    const ops = isObj(o.ops) ? o.ops : {};
+    put(`${prefix}.enabled`, `${name}: switched on`, o.enabled);
+    put(`${prefix}.read`, `${name}: read`, ops.read);
+    put(`${prefix}.write`, `${name}: write`, ops.write);
+    put(`${prefix}.send`, `${name}: send`, ops.send);
+    put(`${prefix}.readOnly`, `${name}: read-only`, o.readOnly);
+    put(`${prefix}.draftOnly`, `${name}: draft-only`, o.draftOnly);
+  };
+  const caps = (prefix: string, name: string, c: unknown): void => {
+    if (!isObj(c)) return;
+    for (const [k, n] of Object.entries(c)) put(`${prefix}.cap.${k}`, `${name}${capLabel(k)}`, n);
+  };
+  const appsMap = s.apps ?? {};
+  for (const [id, a] of Object.entries(appsMap)) {
+    const name = `Provider app “${shown(a.label) || id}”`;
+    put(`app.${id}.provider`, `${name}: provider`, a.provider === 'google' ? 'Google' : a.provider === 'microsoft' ? 'Microsoft' : a.provider);
+    put(`app.${id}.label`, `${name}: name`, a.label);
+    put(`app.${id}.clientId`, `${name}: client ID`, a.clientId);
+    if (a.provider !== 'google') put(`app.${id}.authority`, `${name}: who may sign in`, a.authority);
+    // The value is never known here and never shown; only whether the change stores a new one.
+    if (typeof a.secretRef === 'string') put(`app.${id}.secret`, `${name}: client secret`, newSecrets.has(a.secretRef) ? 'the secret you entered (new)' : 'stored');
+  }
+  for (const a of s.accounts ?? []) {
+    const id = shown(a.id);
+    const name = `Account “${shown(a.label) || id}”`;
+    put(`acct.${id}.label`, `${name}: name`, a.label);
+    const appRow = typeof a.app === 'string' && Object.prototype.hasOwnProperty.call(appsMap, a.app) ? appsMap[a.app] : undefined;
+    put(`acct.${id}.app`, `${name}: signs in through`, appRow !== undefined ? `${shown(appRow.label)} (${shown(a.app)})` : a.app);
+    switches(`acct.${id}`, name, a);
+    put(`acct.${id}.hint`, `${name}: sign-in address hint`, a.loginHint);
+    if (Array.isArray(a.outboundAllowlist)) {
+      put(`acct.${id}.list`, `${name}: send list`, 'its own list');
+      for (const x of a.outboundAllowlist) put(`acct.${id}.allow.${shown(x)}`, `${name}: may send to`, x);
+    } else {
+      put(`acct.${id}.list`, `${name}: send list`, 'the global list only');
+    }
+    caps(`acct.${id}`, `${name}: `, a.dailyCaps);
+  }
+  const ic = s.icloud ?? (fallback === null ? null : (fallback.icloud as unknown as Record<string, unknown>));
+  if (ic !== null) switches('icloud', 'iCloud', ic);
+  const pol = s.policy ?? (fallback === null ? null : (fallback.policy as unknown as Record<string, unknown>));
+  if (pol !== null) {
+    if (Array.isArray(pol.outboundAllowlist)) for (const x of pol.outboundAllowlist) put(`policy.allow.${shown(x)}`, 'Send allowlist', x);
+    caps('policy', 'Daily limit: ', pol.dailyCaps);
+    if (Array.isArray(pol.writableSharedCalendars)) for (const x of pol.writableSharedCalendars) put(`policy.cal.${shown(x)}`, 'Shared calendar Claude may change', x);
+  }
+  return out;
+}
+
+/**
+ * The readable difference between two documents. `newSecrets`: the secret names the change writes (shown as a new secret,
+ * never its value). `fallback`: what a missing iCloud or policy section means (the deployment's values), or null.
+ */
+function docLines(before: DocSections, after: DocSections, newSecrets: ReadonlySet<string>, fallback: DiffFallback): ChangeLineView[] {
+  return capLines(docLinesAll(before, after, newSecrets, fallback));
+}
+
+/** Every line of the readable difference (docLines without the cut). */
+function docLinesAll(before: DocSections, after: DocSections, newSecrets: ReadonlySet<string>, fallback: DiffFallback): ChangeLineView[] {
+  const b = flatten(before, new Set(), fallback);
+  const a = flatten(after, newSecrets, fallback);
+  const lines: ChangeLineView[] = [];
+  for (const key of new Set([...b.keys(), ...a.keys()])) {
+    const x = b.get(key);
+    const y = a.get(key);
+    if (x?.value === y?.value) continue;
+    const what = (y ?? x)?.what ?? key;
+    lines.push({ what, before: x?.value ?? null, after: y?.value ?? null });
+  }
+  return lines;
+}
+
+/** At most DIFF_LINES_MAX lines, then one line saying how many more there are. */
+function capLines(lines: ChangeLineView[]): ChangeLineView[] {
+  if (lines.length > DIFF_LINES_MAX) {
+    const more = lines.length - DIFF_LINES_MAX;
+    return [...lines.slice(0, DIFF_LINES_MAX), { what: `and ${more} more line${more === 1 ? '' : 's'}`, before: null, after: null }];
+  }
+  return lines;
+}
+
+/** The document paths (flattenDoc) the readable difference shows. */
+const SHOWN_PATH_RE = new RegExp('^(?:apps/[^/]+/(?:provider|label|clientId|authority|secretRef)'
+  + '|accounts/[^/]+/(?:id|label|app|enabled|ops/(?:read|write|send)|readOnly|draftOnly|loginHint|outboundAllowlist|dailyCaps/[^/]+)'
+  + '|icloud/(?:enabled|ops/(?:read|write|send)|readOnly|draftOnly)'
+  + '|policy/(?:outboundAllowlist|writableSharedCalendars|dailyCaps/[^/]+))$');
+
+/**
+ * How many changed settings of `cur` → `next` the readable difference does not show (a changed minReader, a section this
+ * version does not know, a field outside the known ones, a malformed entry). A known section added or removed as a whole
+ * with its usual minReader is shown through its fields and not counted. A failure counts as 1, so the page still says that
+ * something is not listed rather than nothing.
+ */
+function unlistedChanges(cur: PanelDoc, next: PanelDoc): number {
+  try {
+    const a = flattenDoc(cur);
+    const b = flattenDoc(next);
+    let n = 0;
+    for (const p of changedPathsOf(a, b)) {
+      const parts = p.split('/');
+      const section = parts[0] ?? '';
+      if (parts.length === 2 && parts[1] === 'minReader' && Object.prototype.hasOwnProperty.call(SECTION_MIN_READER, section)) {
+        const usual = canonicalJson(SECTION_MIN_READER[section as keyof typeof SECTION_MIN_READER]);
+        const one = a.has(p) !== b.has(p);
+        if (one && (a.get(p) ?? b.get(p)) === usual) continue;
+        n++;
+        continue;
+      }
+      if (!SHOWN_PATH_RE.test(p)) n++;
+    }
+    return n;
+  } catch {
+    return 1;
+  }
+}
+
+/** What missing iCloud and policy sections mean today (the deployment's values), for the plan's "before" column. */
+function deploymentFallback(cfg: Config): { icloud: AccountSwitches; policy: PanelPolicy } {
+  const c = iCloudCeiling(cfg);
+  const lists = deploymentLists(cfg);
+  return {
+    icloud: { enabled: true, ops: { read: c.read, write: c.write, send: c.send }, readOnly: false, draftOnly: false },
+    policy: { outboundAllowlist: lists.allowlist, dailyCaps: {}, writableSharedCalendars: lists.calendars },
+  };
+}
+// ----- the edit forms (SETTINGS_FIELDS) -----
+//
+// Every settings form posts `edit` and that edit's fields (src/auth/pages/layout.ts settingsForm); the confirm page posts
+// the same fields again, normalized, with any id the plan derived (a new app's or account's), plus `hash` and `base`, and,
+// for a change that lets Claude do more, `stepup`. A client secret is never put back into a page: the plan step records
+// only `secretSet=1` and the confirm form asks for the secret again.
+//
+//   app-put           app ('' = new), provider (google|microsoft), label, clientId, authority, tenant, secret
+//   app-remove        app
+//   account-add       label, app, loginHint, enabled, read, write, send, readOnly, draftOnly ('1' = on), account (derived)
+//   account-rename    account, label
+//   account-switches  account, enabled, read, write, send, readOnly, draftOnly
+//   account-hint      account, loginHint ('' = none)
+//   account-remove    account
+//   icloud-switches   enabled, read, write, send, readOnly, draftOnly
+//   allow-add         scope (global | <account>), addresses (separated by spaces, commas or semicolons)
+//   allow-remove      scope, address
+//   allow-own         account, on (1: its own list, a copy of the global one as it applies now; 0: the global list only)
+//   caps-set          scope (global | <account>), cap-<action> for each quota action ('' = no limit)
+//   calendar-add      calendar
+//   calendar-remove   calendar
+//   undo              rev
+
+interface EditOk {
+  ok: true;
+  edit: SettingsEdit;
+  /** The normalized fields the confirm page posts again (never a secret). */
+  fields: Record<string, string>;
+  /** The client secret this edit stores (write-only), or null. */
+  secret: string | null;
+  section: OwnerSection;
+  back: string;
+  /** Where the owner lands after the change is saved. */
+  home: string;
+  /** account-remove: what the clean-up step needs. */
+  removal?: { account: string; app: string | null; provider: ProviderKind | null };
+}
+interface EditBad { ok: false; reasons: string[]; section: OwnerSection; back: string }
+interface EditContext { deps: AppDeps; snap: SettingsSnapshot; scope: RequestScope }
+
+const accountHref = (id: string): string => `${ACCOUNT_PATH}?id=${encodeURIComponent(id)}`;
+
+/** The ids a new account must not take: panel accounts, configured accounts, and accounts that still hold a stored sign-in. */
+async function takenAccountIds(ctx: EditContext): Promise<Set<string> | null> {
+  const taken = new Set<string>([ICLOUD_ACCOUNT, ...(ctx.snap.view.accounts ?? []).map((a) => a.id)]);
+  try {
+    for (const a of getGatewayConfigFor(ctx.deps.env, withSettings(ctx.deps.cfg, ctx.snap)).accounts) taken.add(a.id);
+  } catch {
+    // the configured ids are a courtesy here; the settings code refuses a duplicate anyway
+  }
+  // A removed account whose clean-up was not finished still has its sign-in row: its id must not be reused, or the new
+  // account would find the old sign-in.
+  const links = await quiet(ctx.deps, ctx.scope, 'linked_list_failed', () => ctx.deps.state.linkList());
+  if (links === null) return null;
+  for (const l of links) taken.add(l.account);
+  return taken;
+}
+
+/** An account id from a label: lowercase letters, digits and dashes, starting with a letter; a number is added when taken. */
+export function deriveAccountId(label: string, taken: ReadonlySet<string>): string | null {
+  let s = label.toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  if (!/^[a-z]/.test(s)) s = `account-${s}`.replace(/-+$/, '');
+  s = s.slice(0, 24).replace(/-+$/, '');
+  if (s.length < 2) s = 'account';
+  for (let i = 1; i < 100; i++) {
+    const id = i === 1 ? s : `${s}-${i}`;
+    if (isAccountId(id) && id !== ICLOUD_ACCOUNT && !taken.has(id)) return id;
+  }
+  return null;
+}
+
+/** A new app's id: its provider's name, then -2, -3, … when taken. */
+export function deriveAppId(provider: 'google' | 'microsoft', taken: ReadonlySet<string>): string | null {
+  for (let i = 1; i < 100; i++) {
+    const id = i === 1 ? provider : `${provider}-${i}`;
+    if (!taken.has(id)) return id;
+  }
+  return null;
+}
+
+/** policy.set: the patch alone when the panel manages the rules, else the deployment's values with the patch on top. */
+function policyEdit(ctx: EditContext, patch: Partial<PanelPolicy>): SettingsEdit {
+  if (ctx.snap.view.policy !== null) return { kind: 'policy.set', patch };
+  const dep = deploymentLists(ctx.deps.cfg);
+  return { kind: 'policy.set', patch: { outboundAllowlist: dep.allowlist, dailyCaps: {}, writableSharedCalendars: dep.calendars, ...patch } };
+}
+
+function globalAllowlist(ctx: EditContext): string[] {
+  return ctx.snap.view.policy !== null ? [...ctx.snap.view.policy.outboundAllowlist] : deploymentLists(ctx.deps.cfg).allowlist;
+}
+
+function globalCalendars(ctx: EditContext): string[] {
+  return ctx.snap.view.policy !== null ? [...ctx.snap.view.policy.writableSharedCalendars] : deploymentLists(ctx.deps.cfg).calendars;
+}
+
+const LABEL_REASON = 'Enter a name of 1 to 60 characters (letters, digits, spaces and punctuation).';
+const HINT_REASON = 'The sign-in address hint is not a valid email address.';
+
+/** Reads the edit of a settings form (plan) or of a confirm form (apply). Reads only the fields the edit names. */
+async function parseEdit(params: URLSearchParams, ctx: EditContext, stage: 'plan' | 'apply'): Promise<EditOk | EditBad> {
+  const dup = new Set<string>();
+  const get = (n: string): string => {
+    const all = params.getAll(n);
+    if (all.length > 1) dup.add(n);
+    return all[0] ?? '';
+  };
+  const flag = (n: string): boolean => get(n) === '1';
+  const view = ctx.snap.view;
+  const appsMap = view.apps ?? {};
+  const accounts = view.accounts ?? [];
+  const bad = (section: OwnerSection, back: string, ...reasons: string[]): EditBad => ({ ok: false, reasons, section, back });
+  const switches = (): AccountSwitches => ({
+    enabled: flag('enabled'), ops: { read: flag('read'), write: flag('write'), send: flag('send') }, readOnly: flag('readOnly'), draftOnly: flag('draftOnly'),
+  });
+  const switchFields = (s: AccountSwitches): Record<string, string> => ({
+    enabled: b01(s.enabled), read: b01(s.ops.read), write: b01(s.ops.write), send: b01(s.ops.send), readOnly: b01(s.readOnly), draftOnly: b01(s.draftOnly),
+  });
+  const label = (): string | null => {
+    const l = get('label').replace(/\s+/g, ' ').trim();
+    return isPlainLabel(l) ? l : null;
+  };
+  /** undefined: no hint; null: not an address. */
+  const hint = (): string | null | undefined => {
+    const h = get('loginHint').trim();
+    return h === '' ? undefined : normalizeAddress(h);
+  };
+  const account = (): Readonly<PanelAccount> | null => {
+    const id = get('account');
+    return accounts.find((a) => a.id === id) ?? null;
+  };
+  const edit = get('edit');
+  let r: EditOk | EditBad;
+  switch (edit) {
+    case 'app-put': {
+      const provider = get('provider');
+      if (provider !== 'google' && provider !== 'microsoft') { r = bad('apps', APPS_PATH, 'Unknown provider.'); break; }
+      const reasons: string[] = [];
+      const lbl = label();
+      if (lbl === null) reasons.push(LABEL_REASON);
+      const clientId = get('clientId').trim();
+      if (!CLIENT_ID_RE.test(clientId)) reasons.push('Enter the client ID exactly as the provider shows it (no spaces).');
+      const tenant = get('tenant').trim().toLowerCase();
+      const authority = provider === 'google' ? 'google' : tenant !== '' ? tenant : get('authority');
+      if (provider === 'microsoft' && !isMicrosoftAuthority(authority)) reasons.push('Choose who may sign in, or enter a valid tenant ID or domain.');
+      let secret = '';
+      if (stage === 'plan') secret = get('secret').trim();
+      else if (get('secretSet') === '1') {
+        secret = get('secret').trim();
+        if (secret === '') reasons.push(SECRET_AGAIN_MISSING);
+      }
+      if (secret !== '' && !PANEL_SECRET_RE.test(secret)) reasons.push(PROBLEM_TEXT.secret_invalid as string);
+      let id = get('app');
+      if (id === '') {
+        id = stage === 'plan' ? deriveAppId(provider, new Set(Object.keys(appsMap))) ?? '' : '';
+        if (id === '') reasons.push('No free id for a new app: remove an app first.');
+      } else if (!APP_ID_RE.test(id)) reasons.push('Unknown app.');
+      if (reasons.length > 0 || lbl === null) { r = bad('apps', APPS_PATH, ...reasons); break; }
+      const app: Omit<PanelApp, 'secretRef'> = { provider, label: lbl, clientId, authority };
+      r = {
+        ok: true, edit: { kind: 'app.put', id, app, ...(secret !== '' ? { secret } : {}) },
+        fields: { edit, app: id, provider, label: lbl, clientId, authority, tenant: '', secretSet: secret !== '' ? '1' : '' },
+        secret: secret !== '' ? secret : null, section: 'apps', back: APPS_PATH, home: APPS_PATH,
+      };
+      break;
+    }
+    case 'app-remove': {
+      const id = get('app');
+      r = APP_ID_RE.test(id)
+        ? { ok: true, edit: { kind: 'app.remove', id }, fields: { edit, app: id }, secret: null, section: 'apps', back: APPS_PATH, home: APPS_PATH }
+        : bad('apps', APPS_PATH, 'Unknown app.');
+      break;
+    }
+    case 'account-add': {
+      const back = `${ACCOUNT_PATH}?new=1`;
+      const reasons: string[] = [];
+      const lbl = label();
+      if (lbl === null) reasons.push(LABEL_REASON);
+      const app = get('app');
+      if (!Object.prototype.hasOwnProperty.call(appsMap, app)) reasons.push('Choose one of your provider apps.');
+      const h = hint();
+      if (h === null) reasons.push(HINT_REASON);
+      if (reasons.length > 0 || lbl === null || h === null) { r = bad('accounts', back, ...reasons); break; }
+      const taken = await takenAccountIds(ctx);
+      if (taken === null) { r = bad('accounts', back, 'Pyramid could not check which account names are free just now. Nothing was changed. Try again.'); break; }
+      let id = get('account');
+      if (id === '' && stage === 'plan') id = deriveAccountId(lbl, taken) ?? '';
+      if (id === '' || !isAccountId(id) || id === ICLOUD_ACCOUNT || taken.has(id)) {
+        r = bad('accounts', back, stage === 'plan' && get('account') === '' ? 'Choose a different name.' : 'This account’s id is in use now. Start again from Add an account.');
+        break;
+      }
+      const sw = switches();
+      const acct: PanelAccount = { id, label: lbl, app, ...sw, ops: { ...sw.ops }, ...(h !== undefined ? { loginHint: h } : {}) };
+      r = {
+        ok: true, edit: { kind: 'account.add', account: acct },
+        fields: { edit, account: id, label: lbl, app, loginHint: h ?? '', ...switchFields(sw) },
+        secret: null, section: 'accounts', back, home: ACCOUNTS_PATH,
+      };
+      break;
+    }
+    case 'account-rename':
+    case 'account-switches':
+    case 'account-hint':
+    case 'account-remove': {
+      const a = account();
+      if (a === null) { r = bad('accounts', ACCOUNTS_PATH, PROBLEM_TEXT.account_unknown as string); break; }
+      const back = accountHref(a.id);
+      if (edit === 'account-rename') {
+        const lbl = label();
+        r = lbl === null ? bad('accounts', back, LABEL_REASON) : {
+          ok: true, edit: { kind: 'account.update', id: a.id, patch: { label: lbl } }, fields: { edit, account: a.id, label: lbl },
+          secret: null, section: 'accounts', back, home: back,
+        };
+      } else if (edit === 'account-switches') {
+        const sw = switches();
+        r = {
+          ok: true, edit: { kind: 'account.update', id: a.id, patch: { enabled: sw.enabled, ops: { ...sw.ops }, readOnly: sw.readOnly, draftOnly: sw.draftOnly } },
+          fields: { edit, account: a.id, ...switchFields(sw) }, secret: null, section: 'accounts', back, home: ACCOUNTS_PATH,
+        };
+      } else if (edit === 'account-hint') {
+        const h = hint();
+        r = h === null ? bad('accounts', back, HINT_REASON) : {
+          ok: true, edit: { kind: 'account.update', id: a.id, patch: { loginHint: h } }, fields: { edit, account: a.id, loginHint: h ?? '' },
+          secret: null, section: 'accounts', back, home: back,
+        };
+      } else {
+        const app = Object.prototype.hasOwnProperty.call(appsMap, a.app) ? appsMap[a.app] ?? null : null;
+        r = {
+          ok: true, edit: { kind: 'account.remove', id: a.id }, fields: { edit, account: a.id }, secret: null, section: 'accounts', back, home: ACCOUNTS_PATH,
+          removal: { account: a.id, app: a.app, provider: app?.provider ?? null },
+        };
+      }
+      break;
+    }
+    case 'icloud-switches': {
+      const sw = switches();
+      r = {
+        ok: true, edit: { kind: 'icloud.set', switches: sw }, fields: { edit, ...switchFields(sw) }, secret: null,
+        section: 'accounts', back: `${ACCOUNT_PATH}?id=${ICLOUD_ACCOUNT}`, home: ACCOUNTS_PATH,
+      };
+      break;
+    }
+    case 'allow-add':
+    case 'allow-remove': {
+      const scopeId = get('scope');
+      const global = scopeId === 'global';
+      const a = global ? null : accounts.find((x) => x.id === scopeId) ?? null;
+      const section: OwnerSection = global ? 'policy' : 'accounts';
+      const back = global ? POLICY_PATH : a === null ? ACCOUNTS_PATH : accountHref(a.id);
+      if (!global && a === null) { r = bad(section, back, PROBLEM_TEXT.account_unknown as string); break; }
+      if (a !== null && a.outboundAllowlist === undefined) { r = bad(section, back, 'This account uses the global list. Give it its own list first.'); break; }
+      const cur = a !== null ? [...(a.outboundAllowlist ?? [])] : globalAllowlist(ctx);
+      let next: string[];
+      let field: Record<string, string>;
+      if (edit === 'allow-add') {
+        const raw = get('addresses').split(/[\s,;]+/).filter((x) => x.length > 0);
+        if (raw.length === 0) { r = bad(section, back, 'Enter at least one address.'); break; }
+        if (raw.length > ADD_ADDRESSES_MAX) { r = bad(section, back, `Add at most ${ADD_ADDRESSES_MAX} addresses at a time.`); break; }
+        const invalid = raw.filter((x) => normalizeAddress(x) === null);
+        if (invalid.length > 0) {
+          r = bad(section, back, ...invalid.slice(0, 5).map((x) => `Not a valid email address: ${x.length > 80 ? `${x.slice(0, 79)}…` : x}`));
+          break;
+        }
+        const adds = [...new Set(raw.map((x) => normalizeAddress(x) ?? ''))].filter((x) => x !== '');
+        next = [...new Set([...cur, ...adds])];
+        field = { addresses: adds.join(' ') };
+      } else {
+        const addr = normalizeAddress(get('address'));
+        if (addr === null || !cur.includes(addr)) { r = bad(section, back, 'That address is not on the list (any more).'); break; }
+        next = cur.filter((x) => x !== addr);
+        field = { address: addr };
+      }
+      if (next.length > MAX_ALLOWLIST_ENTRIES) { r = bad(section, back, `A list can hold at most ${MAX_ALLOWLIST_ENTRIES} addresses.`); break; }
+      const e: SettingsEdit = a === null ? policyEdit(ctx, { outboundAllowlist: next }) : { kind: 'account.update', id: a.id, patch: { outboundAllowlist: next } };
+      r = { ok: true, edit: e, fields: { edit, scope: scopeId, ...field }, secret: null, section, back, home: back };
+      break;
+    }
+    case 'allow-own': {
+      const a = account();
+      if (a === null) { r = bad('accounts', ACCOUNTS_PATH, PROBLEM_TEXT.account_unknown as string); break; }
+      const back = accountHref(a.id);
+      const on = get('on');
+      if (on === '1') {
+        if (a.outboundAllowlist !== undefined) { r = bad('accounts', back, 'This account already has its own list.'); break; }
+        // A copy of the global list as it applies now (the panel's list within the deployment's ceiling): nothing changes
+        // for the account until the owner removes an entry.
+        const list = [...withSettings(ctx.deps.cfg, ctx.snap).allowlist].filter((x) => isNormalizedAddress(x)).sort().slice(0, MAX_ALLOWLIST_ENTRIES);
+        r = { ok: true, edit: { kind: 'account.update', id: a.id, patch: { outboundAllowlist: list } }, fields: { edit, account: a.id, on }, secret: null, section: 'accounts', back, home: back };
+      } else if (on === '0') {
+        if (a.outboundAllowlist === undefined) { r = bad('accounts', back, 'This account already uses only the global list.'); break; }
+        r = { ok: true, edit: { kind: 'account.update', id: a.id, patch: { outboundAllowlist: undefined } }, fields: { edit, account: a.id, on }, secret: null, section: 'accounts', back, home: back };
+      } else r = bad('accounts', back, PROBLEM_TEXT.edit_invalid as string);
+      break;
+    }
+    case 'caps-set': {
+      const scopeId = get('scope');
+      const global = scopeId === 'global';
+      const a = global ? null : accounts.find((x) => x.id === scopeId) ?? null;
+      const section: OwnerSection = global ? 'policy' : 'accounts';
+      const back = global ? POLICY_PATH : a === null ? ACCOUNTS_PATH : accountHref(a.id);
+      if (!global && a === null) { r = bad(section, back, PROBLEM_TEXT.account_unknown as string); break; }
+      const caps: Partial<Record<QuotaAction, number>> = {};
+      const field: Record<string, string> = {};
+      const reasons: string[] = [];
+      for (const act of QUOTA_ACTIONS) {
+        const v = get(`cap-${act}`).trim();
+        field[`cap-${act}`] = v;
+        if (v === '') continue;
+        const max = QUOTA_MAX_DAILY[act];
+        if (!/^[0-9]{1,6}$/.test(v) || Number(v) > max) { reasons.push(`${capLabel(act)}: enter a whole number from 0 to ${max}, or leave it empty.`); continue; }
+        caps[act] = Number(v);
+        field[`cap-${act}`] = String(Number(v));
+      }
+      if (reasons.length > 0) { r = bad(section, back, ...reasons); break; }
+      const e: SettingsEdit = a === null ? policyEdit(ctx, { dailyCaps: caps })
+        : { kind: 'account.update', id: a.id, patch: { dailyCaps: Object.keys(caps).length === 0 ? undefined : caps } };
+      r = { ok: true, edit: e, fields: { edit, scope: scopeId, ...field }, secret: null, section, back, home: back };
+      break;
+    }
+    case 'calendar-add':
+    case 'calendar-remove': {
+      const id = get('calendar').trim();
+      if (id.length > 1500 || !ID_PATTERNS.calendar.test(id)) { r = bad('policy', POLICY_PATH, 'That is not a calendar id as Claude reports it (it starts with k1.).'); break; }
+      const cur = globalCalendars(ctx);
+      if (edit === 'calendar-add' && cur.includes(id)) { r = bad('policy', POLICY_PATH, 'That calendar is already on the list.'); break; }
+      if (edit === 'calendar-remove' && !cur.includes(id)) { r = bad('policy', POLICY_PATH, 'That calendar is not on the list (any more).'); break; }
+      const next = edit === 'calendar-add' ? [...cur, id] : cur.filter((x) => x !== id);
+      r = { ok: true, edit: policyEdit(ctx, { writableSharedCalendars: next }), fields: { edit, calendar: id }, secret: null, section: 'policy', back: POLICY_PATH, home: POLICY_PATH };
+      break;
+    }
+    case 'undo': {
+      const rev = get('rev');
+      r = REV_RE.test(rev)
+        ? { ok: true, edit: { kind: 'undo', rev: Number(rev) }, fields: { edit, rev }, secret: null, section: 'changes', back: CHANGES_PATH, home: CHANGES_PATH }
+        : bad('changes', CHANGES_PATH, PROBLEM_TEXT.edit_invalid as string);
+      break;
+    }
+    default:
+      r = bad('overview', OVERVIEW_PATH, 'Unknown change.');
+  }
+  if (dup.size > 0) return bad(r.section, r.back, 'A field of the form was sent more than once. Nothing was changed. Reload the page and try again.');
+  return r;
+}
+
+// ----- POST /owner/settings/plan, POST /owner/settings/apply, POST /owner/account/remove-cleanup -----
+
+type FormGate = { ok: true; session: OwnerSession; params: URLSearchParams } | { ok: false; response: Response };
+
+/**
+ * The checks every state-changing owner form passes, in the order /owner/action uses: same Origin, a session, a
+ * form-urlencoded body within ACTION_BODY_MAX, this session's CSRF token, and a fresh action token of this session, claimed
+ * (single use) before anything else happens.
+ */
+async function formGate(req: Request, deps: AppDeps, scope: RequestScope): Promise<FormGate> {
+  const { cfg, log, state } = deps;
+  const cid = scope.correlationId;
+  if (!isSameOrigin(req, cfg)) {
+    log.warn('owner_action', { cid, reason: 'origin' });
+    return { ok: false, response: errorHtml(403, 'Cross-origin request refused.') };
+  }
+  const session = await readOwnerSession(req, deps);
+  if (session === null) return { ok: false, response: seeOther(deps, '/owner/login?notice=session-expired') };
+  if (!hasMediaType(req, 'application/x-www-form-urlencoded')) {
+    log.warn('owner_action', { cid, reason: 'content_type' });
+    return { ok: false, response: errorHtml(400, 'Unsupported request.') };
+  }
+  const text = await readTextLimited(req, ACTION_BODY_MAX);
+  if (text === null) {
+    log.warn('owner_action', { cid, reason: 'body_too_large' });
+    return { ok: false, response: errorHtml(400, 'This form is too large to process. Nothing was changed.') };
+  }
+  const params = new URLSearchParams(text);
+  if (!(await verifyCsrf(params.get('csrf'), session, req, deps))) {
+    log.warn('owner_action', { cid, reason: 'csrf' });
+    return { ok: false, response: errorHtml(403, 'This page is out of date. Reload the owner page and try again.') };
+  }
+  const at = params.get('at');
+  const stale = (): FormGate => {
+    log.warn('owner_action', { cid, reason: 'stale_form' });
+    const nonce = newNonce();
+    return { ok: false, response: htmlResponse(errorPage(STALE_FORM_MESSAGE, nonce, { href: '/owner', text: 'Open the owner page' }), nonce, { status: 409 }) };
+  };
+  if (!(await verifyActionToken(at, session))) return stale();
+  const claimTtl = Math.max(60, Math.ceil((session.expiresAt - deps.now()) / 1000) + 60);
+  if (!(await state.claimUse('owner-action', await sha256Hex(at ?? ''), claimTtl))) return stale();
+  return { ok: true, session, params };
+}
+
+/** The frame of a page answering a POST, with a fresh action token for its own forms. */
+async function postFrame(deps: AppDeps, session: OwnerSession): Promise<OwnerFrame> {
+  return {
+    now: deps.now(), csrf: session.csrf, actionToken: await issueActionToken(session), sessionExpiresAt: session.expiresAt,
+    hostname: deps.cfg.hostname, notice: null,
+  };
+}
+
+async function refusedResponse(deps: AppDeps, session: OwnerSession, section: OwnerSection, back: string, reasons: readonly string[],
+  status = 422): Promise<Response> {
+  const nonce = newNonce();
+  return htmlResponse(planRefusedPage({ ...(await postFrame(deps, session)), section, reasons, back }, nonce), nonce, { status });
+}
+
+/** The settings as they are now, or the refusal page when they cannot be changed (the read failed, or they are off). */
+async function writableSettings(deps: AppDeps, scope: RequestScope, session: OwnerSession): Promise<SettingsSnapshot | Response> {
+  const snap = await readSettings(deps, scope);
+  if (snap === null || snap.source !== 'store') return refusedResponse(deps, session, 'overview', OVERVIEW_PATH, snapshotProblems(snap), 503);
+  return snap;
+}
+
+/** planChange for a parsed edit (an undo also gets the revision it restores). A throw is a refusal, never a plan. */
+async function planFor(deps: AppDeps, env: Env, scope: RequestScope, snap: SettingsSnapshot, e: EditOk): Promise<PlannedChange | { refused: string[] }> {
+  try {
+    const prior = e.edit.kind === 'undo' ? await undoPrior(deps, e.edit.rev) : undefined;
+    const p = await planChange(snap, e.edit, env, deps.cfg, prior);
+    if ('refused' in p) return { refused: [...new Set(p.refused.map(problemText))] };
+    return p;
+  } catch (err) {
+    deps.log.warn('owner_action', { cid: scope.correlationId, reason: 'settings_plan_failed', errName: errName(err) });
+    return { refused: ['This change could not be worked out just now. Nothing was changed. Try again.'] };
+  }
+}
+
+/** The confirm page of `planned`, with the passkey request options bound to its hash when it lets Claude do more. */
+async function planResponse(deps: AppDeps, scope: RequestScope, session: OwnerSession, snap: SettingsSnapshot, e: EditOk,
+  planned: PlannedChange, message: string | null): Promise<Response> {
+  const nonce = newNonce();
+  const frame = await postFrame(deps, session);
+  const widen = planned.direction === 'widen';
+  const stepUp = widen ? await stepUpOptions(deps, session, planned.hash, await ipKey(scope.clientIp)) : null;
+  let lines: ChangeLineView[];
+  // What the shown lines leave out: the lines past the cut, and changes the readable difference cannot show at all.
+  let unlisted = 0;
+  try {
+    // Only the NAMES of the secrets the change writes are used here, never their values.
+    const all = docLinesAll(sectionsOf(snap.doc), sectionsOf(planned.next), new Set(planned.secretPuts.map((s) => s.name)), deploymentFallback(deps.cfg));
+    lines = capLines(all);
+    unlisted = Math.max(0, all.length - DIFF_LINES_MAX);
+  } catch {
+    lines = [];
+    unlisted = 1;
+  }
+  unlisted += unlistedChanges(snap.doc ?? emptyDoc(), planned.next);
+  let kept: string[];
+  try {
+    kept = ceilingKept(deps.cfg, snap.view, validateDoc(planned.next).view);
+  } catch {
+    kept = [];
+  }
+  return htmlResponse(planPage({
+    ...frame, section: e.section, summary: planned.summary, direction: planned.direction, hash: planned.hash, lines,
+    fields: { ...e.fields, base: String(planned.base) }, secretAgain: e.secret !== null, stepUp, message, back: e.back, ceilingKept: kept,
+    unlisted, removal: e.removal === undefined ? null : { provider: e.removal.provider },
+  }, nonce), nonce);
+}
+
+/** POST /owner/settings/plan: shows exactly what an edit would change. It changes nothing (the action token is spent). */
+async function settingsPlan(req: Request, env: Env, deps: AppDeps, scope: RequestScope): Promise<Response> {
+  const g = await formGate(req, deps, scope);
+  if (!g.ok) return g.response;
+  const { session, params } = g;
+  const snap = await writableSettings(deps, scope, session);
+  if (snap instanceof Response) return snap;
+  const e = await parseEdit(params, { deps, snap, scope }, 'plan');
+  if (!e.ok) return refusedResponse(deps, session, e.section, e.back, e.reasons);
+  const planned = await planFor(deps, env, scope, snap, e);
+  if ('refused' in planned) return refusedResponse(deps, session, e.section, e.back, planned.refused);
+  deps.log.info('owner_action', { cid: scope.correlationId, decision: 'settings-plan', direction: planned.direction });
+  return planResponse(deps, scope, session, snap, e, planned, null);
+}
+
+/**
+ * POST /owner/settings/apply: plans the posted edit again from fresh state; a hash other than the confirmed one is shown as
+ * a new plan (nothing saved). A widening change carries the passkey answer, which reaches applyChange as a proof whose
+ * lockout key comes from this request, never from the form. applyChange plans once more and compares-and-sets.
+ */
+async function applySettingsRoute(req: Request, env: Env, deps: AppDeps, scope: RequestScope): Promise<Response> {
+  const { log } = deps;
+  const cid = scope.correlationId;
+  const g = await formGate(req, deps, scope);
+  if (!g.ok) return g.response;
+  const { session, params } = g;
+  const posted = params.get('hash') ?? '';
+  const postedBase = params.get('base') ?? '';
+  if (params.getAll('hash').length !== 1 || params.getAll('base').length !== 1 || !HASH_RE.test(posted) || !BASE_RE.test(postedBase)) {
+    log.warn('owner_action', { cid, reason: 'settings_apply_malformed' });
+    return errorHtml(400, 'Unsupported request.');
+  }
+  const snap = await writableSettings(deps, scope, session);
+  if (snap instanceof Response) return snap;
+  const e = await parseEdit(params, { deps, snap, scope }, 'apply');
+  if (!e.ok) return refusedResponse(deps, session, e.section, e.back, e.reasons);
+  const planned = await planFor(deps, env, scope, snap, e);
+  if ('refused' in planned) return refusedResponse(deps, session, e.section, e.back, planned.refused);
+  if (planned.hash !== posted) {
+    // Same base revision and a secret in the edit: the only thing that can differ is the secret pasted the second time.
+    // A new plan would be bound to that second secret, so the owner starts again instead.
+    if (e.secret !== null && String(planned.base) === postedBase) {
+      log.info('owner_action', { cid, decision: 'settings-apply', reason: 'secret_mismatch' });
+      return refusedResponse(deps, session, e.section, e.back, [SECRET_MISMATCH_MESSAGE], 409);
+    }
+    log.info('owner_action', { cid, decision: 'settings-apply', reason: 'replanned' });
+    return planResponse(deps, scope, session, snap, e, planned, CONFLICT_MESSAGE);
+  }
+  let proof: StepUpProof | null = null;
+  if (planned.direction === 'widen') {
+    const answer = parseStepUpField(params.get('stepup'), STEPUP_FIELD_MAX);
+    proof = answer === null ? null : stepUpProof(answer, await ipKey(scope.clientIp));
+  }
+  const result = await applyChange(deps, planned, proof, session);
+  if ('rev' in result) {
+    log.info('owner_action', { cid, decision: 'settings-apply', direction: planned.direction, rev: result.rev });
+    if (e.removal !== undefined) {
+      const nonce = newNonce();
+      return htmlResponse(removeCleanupPage({ ...(await postFrame(deps, session)), ...e.removal, result: null }, nonce), nonce);
+    }
+    return seeOther(deps, `${e.home}${e.home.includes('?') ? '&' : '?'}notice=settings-applied`);
+  }
+  if ('conflict' in result) {
+    const written = result.secretWritten === true;
+    log.info('owner_action', { cid, decision: 'settings-apply', reason: written ? 'conflict_secret_written' : 'conflict' });
+    const fresh = await writableSettings(deps, scope, session);
+    // The refusal page says "Nothing was changed", which is not true once the secret is stored: say what happened instead.
+    if (fresh instanceof Response) return written ? errorHtml(409, SECRET_WRITTEN_CONFLICT_MESSAGE) : fresh;
+    const again = await planFor(deps, env, scope, fresh, e);
+    if ('refused' in again) return written ? errorHtml(409, SECRET_WRITTEN_CONFLICT_MESSAGE) : refusedResponse(deps, session, e.section, e.back, again.refused);
+    return planResponse(deps, scope, session, fresh, e, again, written ? SECRET_WRITTEN_CONFLICT_MESSAGE : CONFLICT_MESSAGE);
+  }
+  log.warn('owner_action', { cid, decision: 'settings-apply', reason: result.refused });
+  return planResponse(deps, scope, session, snap, e, planned, result.refused === 'stepup_required' ? STEPUP_REQUIRED_MESSAGE : STEPUP_FAILED_MESSAGE);
+}
+
+/**
+ * POST /owner/account/remove-cleanup: after an account was removed from the settings, deletes what the state object still
+ * holds for it (accountPurge: its stored sign-in, counters, cache, index entries, remembered requests and sealed secrets)
+ * and, for Google, first withdraws the sign-in at Google (that needs the stored refresh token) unless another panel account
+ * holds the same sign-in ('shared': nothing is withdrawn, the purge still runs). Refused for iCloud, while the account is
+ * still in the settings (the validated view or the raw stored document) or the configuration, and when the settings cannot
+ * be read for sure (storedAccountIds: an unreadable document or accounts section is never read as "removed").
+ */
+async function removeCleanup(req: Request, deps: AppDeps, scope: RequestScope): Promise<Response> {
+  const { log, state } = deps;
+  const cid = scope.correlationId;
+  const g = await formGate(req, deps, scope);
+  if (!g.ok) return g.response;
+  const { session, params } = g;
+  const account = params.get('account') ?? '';
+  const appParam = params.get('app') ?? '';
+  if (params.getAll('account').length !== 1 || params.getAll('app').length > 1 || !isAccountId(account) || account === ICLOUD_ACCOUNT
+    || (appParam !== '' && !APP_ID_RE.test(appParam))) {
+    return refusedResponse(deps, session, 'accounts', ACCOUNTS_PATH, ['Unknown account.'], 400);
+  }
+  const snap = await writableSettings(deps, scope, session);
+  if (snap instanceof Response) return snap;
+  // The fail-closed view of an unreadable accounts section (or document) is empty: never read "absent" from it.
+  const stored = storedAccountIds(snap);
+  if (stored === null) {
+    return refusedResponse(deps, session, 'accounts', ACCOUNTS_PATH, [CLEANUP_SETTINGS_UNREADABLE], 503);
+  }
+  if (stored.has(account) || (snap.view.accounts ?? []).some((a) => a.id === account)) {
+    return refusedResponse(deps, session, 'accounts', accountHref(account), ['This account is still in the settings: remove it on its page first. Nothing was deleted.'], 409);
+  }
+  try {
+    if (getGatewayConfigFor(deps.env, withSettings(deps.cfg, snap)).accounts.some((a) => a.id === account)) {
+      return refusedResponse(deps, session, 'accounts', ACCOUNTS_PATH, ['This account belongs to the deployment’s configuration and cannot be cleaned up here.'], 409);
+    }
+  } catch {
+    return refusedResponse(deps, session, 'accounts', ACCOUNTS_PATH, ['The configuration could not be read just now. Nothing was deleted. Try again.'], 503);
+  }
+  const row = (await state.linkList()).find((l) => l.account === account) ?? null;
+  const provider: ProviderKind | null = row?.provider ?? null;
+  let revoked: boolean | 'shared' | null = null;
+  if (row !== null && row.provider === 'google') {
+    // The app the account signed in through when known, then every other Google app (the seal opens only with the right
+    // one, so a forged app id only fails to open it).
+    const apps = snap.view.apps ?? {};
+    const oauthApp = (id: string, a: Readonly<PanelApp>): OAuthApp => ({ id, provider: a.provider, clientId: a.clientId, authority: a.authority });
+    const googleApps = Object.entries(apps).filter(([, a]) => a.provider === 'google');
+    const ordered = [...googleApps.filter(([id]) => id === appParam), ...googleApps.filter(([id]) => id !== appParam)];
+    // Every OTHER panel account of the same provider with its app: when one of them holds the same Google sign-in,
+    // withdrawing it at Google would sign that account out too, so it is left in place ('shared').
+    const others = (snap.view.accounts ?? []).flatMap((a) => {
+      if (a.id === account || !Object.prototype.hasOwnProperty.call(apps, a.app)) return [];
+      const app = apps[a.app];
+      return app === undefined || app.provider !== 'google' ? [] : [{ account: a.id, app: oauthApp(a.app, app) }];
+    });
+    revoked = false;
+    for (const [id, a] of ordered) {
+      const out = await revokeStoredLink(deps, account, oauthApp(id, a), others);
+      if (out === 'unopenable') continue;
+      revoked = out === 'revoked' ? true : out === 'none' ? null : out === 'shared' ? 'shared' : false;
+      break;
+    }
+  }
+  const counts: AccountPurgeCounts = await stateCall(state, 'accountPurge', account);
+  forgetAccessTokens();
+  log.info('owner_action', {
+    cid, decision: 'account-cleanup',
+    reason: revoked === null ? 'revoke_none' : revoked === 'shared' ? 'revoke_shared' : revoked ? 'revoke_yes' : 'revoke_no',
+  });
+  const nonce = newNonce();
+  return htmlResponse(removeCleanupPage({
+    ...(await postFrame(deps, session)), account, provider, app: appParam === '' ? null : appParam,
+    result: { counts: { ...counts }, revoked },
+  }, nonce), nonce);
 }

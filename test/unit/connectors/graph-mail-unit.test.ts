@@ -2,22 +2,23 @@
 // C§21.6) driven through REAL connector handles and the REAL compiled checker over a scripted bearer transport
 // (test/kit/fake-bearer.ts): the exact (path, maxBytes, timeoutMs) of every request, the data returned (parsed with the
 // mail data model's schema for the method), the log lines (the `status` line rendered by the real handle), every error
-// site, the folder walk's bounds, the fan-out order under the handles' slot ceiling, the per-call memo; then a
-// differential against today's service (the frozen copy test/oracle/linked-graph-head.ts over FakeLinked and the real
-// egress) on shared provider worlds; and the connector source rules C0 to C17 with zero findings.
-import { beforeEach, describe, expect, it } from 'vitest';
-import { MailContainerDto, MailContainerListDto, MailFetchedDto, MailSearchPageDto } from '../../../src/categories/mail/dto';
+// site, the folder walk's bounds, the fan-out order under the handles' slot ceiling, the per-call memo; then the shared
+// provider worlds once compared with the old service (S2 retires that frozen copy: they are now run through the connector
+// alone, every request on its route's limit and every result parsing as the data model's DTO); the S2 writes (update,
+// saveDraft, the original of a reply, the role hints, the write status mapping row by row); and the connector source
+// rules C0 to C17 with zero findings.
+import { describe, expect, it } from 'vitest';
+import {
+  MailAppendedDto, MailContainerDto, MailContainerListDto, MailFetchedDto, MailSearchPageDto, MailUpdateOutcomeDto,
+} from '../../../src/categories/mail/dto';
 import { createGraphMail, graphMailConnector } from '../../../src/connectors/graph-mail/index';
 import { graphMail } from '../../../src/connectors/graph-mail/manifest';
 import { BridgeError } from '../../../src/core/errors';
-import { encodeM365MessageId } from '../../../src/core/ids';
 import type { Json, LocalId } from '../../../src/gateway/contract';
 import { linkedStatusError } from '../../../src/gateway/kit';
-import { forgetLinkedAccessTokens } from '../../../src/linked/access';
-import { createGraphMailService } from '../../oracle/linked-graph-head';
-import { FakeLinked, LINKED_ENV, linkDirect, rawMessage } from '../../fakes/fake-linked';
-import { createTestDeps } from '../../fakes/test-deps';
-import { bearerResponse, fakeBearer, type BearerAnswer, type FakeBearer } from '../../kit/fake-bearer';
+import { rawMessage } from '../../fakes/fake-linked';
+import { bearerResponse, bodyText, fakeBearer, type BearerAnswer, type FakeBearer } from '../../kit/fake-bearer';
+import * as graphB from '../../../src/protocols/mailrest/graph';
 import { KIT_CORRELATION_ID } from '../../kit/fake-handles';
 import { connectorRulesAll, SAFE_PROTOCOLS } from '../../security/scan-lib';
 import { MAIL_CONNECTOR_METHODS } from '../../../src/categories/mail/module';
@@ -50,7 +51,7 @@ const LINKED_RAW = ['From: Boss <boss@work.example>', 'To: owner@work.example', 
   'Message-ID: <q4@work.example>', 'MIME-Version: 1.0', 'Content-Type: text/plain; charset=utf-8', '', 'Numbers attached.'].join('\r\n');
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Worlds: one answer function for both sides (the connector's fake transport and today's service over FakeLinked)
+// Worlds: one answer function per provider mailbox (the connector's fake transport)
 
 interface Answer { readonly status: number; readonly body?: Json | Uint8Array; readonly headers?: Readonly<Record<string, string>> }
 type World = (pathname: string, search: string) => Answer | Error | undefined;
@@ -73,7 +74,7 @@ function mailbox(over?: World): World {
       return ok({ value: [
         { id: INBOX_ID, displayName: 'Inbox', totalItemCount: 12, unreadItemCount: 3, childFolderCount: 1 },
         { id: 'AQMkSent', displayName: 'Sent Items', totalItemCount: 4, unreadItemCount: 0, childFolderCount: 0 },
-        { id: 'AQMkProjects', displayName: 'Projects', totalItemCount: 7, unreadItemCount: 1, childFolderCount: 0 },
+        { id: 'AQMkProjects01', displayName: 'Projects', totalItemCount: 7, unreadItemCount: 1, childFolderCount: 0 },
       ] });
     }
     if (pathname === `/v1.0/me/mailFolders/${INBOX_ID}/childFolders`) {
@@ -157,7 +158,7 @@ describe('listContainers (today\'s listFolders)', () => {
     expect(list).toEqual([
       { local: 'id:AQMkInboxFolderId', name: 'Inbox', fullName: 'Inbox', path: ['Inbox'], kind: 'folder', role: 'inbox', roleHints: [], selectable: true, messages: 12, unseen: 3 },
       { local: 'id:AQMkSent', name: 'Sent Items', fullName: 'Sent Items', path: ['Sent Items'], kind: 'folder', role: 'sent', roleHints: [], selectable: true, messages: 4, unseen: 0 },
-      { local: 'id:AQMkProjects', name: 'Projects', fullName: 'Projects', path: ['Projects'], kind: 'folder', role: null, roleHints: [], selectable: true, messages: 7, unseen: 1 },
+      { local: 'id:AQMkProjects01', name: 'Projects', fullName: 'Projects', path: ['Projects'], kind: 'folder', role: null, roleHints: [], selectable: true, messages: 7, unseen: 1 },
       { local: 'id:AQMkClients', name: 'Clients', fullName: 'Inbox/Clients', path: ['Inbox', 'Clients'], kind: 'folder', role: null, roleHints: [], selectable: true, messages: 2, unseen: 2 },
     ]);
     expectParses(MailContainerListDto, list);
@@ -194,6 +195,8 @@ describe('listContainers (today\'s listFolders)', () => {
     const { conn } = setup(mailbox((p) => (p === '/v1.0/me/mailFolders/archive' ? ok({ id: INBOX_ID, displayName: 'Inbox' }) : undefined)));
     const list = await conn.listContainers();
     expect(list.find((c) => c.local === 'id:AQMkInboxFolderId')?.role).toBe('archive');
+    // S2: the earlier role stays as a role hint (in role order), so protection sees every role a folder holds.
+    expect(list.find((c) => c.local === 'id:AQMkInboxFolderId')?.roleHints).toEqual(['inbox']);
   });
 
   it('well-known is the ABSENT site: 404, 410 and a malformed answer → no role, no line, no error; a 500 → line and error', async () => {
@@ -681,9 +684,9 @@ describe('fetchMessage', () => {
     expect(statusLines(g.f)).toEqual([statusLine(413)]);
   });
 
-  it('original mode and a malformed local → internal with no request', async () => {
+  it('a malformed local → internal with no request, in every mode (S2: original mode is served, see below)', async () => {
     const { f, conn } = setup(golden());
-    expect((await failure(conn.fetchMessage(L(GID), { mode: 'original', field: 'replyToId' }))).code).toBe('internal');
+    expect((await failure(conn.fetchMessage(L('has space'), { mode: 'original', field: 'replyToId' }))).code).toBe('internal');
     for (const id of ['', 'has space', 'x'.repeat(513), `a${String.fromCodePoint(0xe9)}`]) expect((await failure(conn.fetchMessage(L(id), { mode: 'get' }))).code).toBe('internal');
     expect(f.calls).toEqual([]);
   });
@@ -700,120 +703,452 @@ describe('fetchMessage', () => {
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The differential: today's service (frozen copy) and the connector over the same provider world
+// The shared provider worlds (once compared with the old service through its frozen copy, retired in S2; the seven linked
+// recordings stay the independent literals): run through the connector alone. Every request is under /v1.0/me/ on its
+// route with that route's limit, every result parses as the data model's DTO for the method, and the errors whose site
+// is unambiguous are pinned.
 
-describe('the same world through today\'s service and through the connector', () => {
-  beforeEach(() => forgetLinkedAccessTokens());
-
-  interface Run<T> { result?: T; error?: BridgeError; paths: string[]; statuses: unknown[]; maxBytes: number[] }
-
-  async function today<T>(w: World, op: (svc: ReturnType<typeof createGraphMailService>) => Promise<T>): Promise<Run<T>> {
-    const fake = new FakeLinked();
-    const t = createTestDeps({ env: { ...LINKED_ENV }, fetch: fake.fetch });
-    await linkDirect(t.env, t.state, fake, 'm365');
-    fake.route('graph.microsoft.com', /^\/v1\.0\/me\/.+/, (r) => {
-      const a = w(r.url.pathname, decodeURIComponent(r.url.search)) ?? st(404);
-      if (a instanceof Error) throw a;
-      const body = a.body instanceof Uint8Array ? a.body : JSON.stringify(a.body ?? '');
-      return new Response(body, { status: a.status, headers: a.headers ?? {} });
-    });
-    const run: Run<T> = { paths: [], statuses: [], maxBytes: [] };
-    try { run.result = await op(createGraphMailService(t.deps, t.sctx)); } catch (e) { if (!(e instanceof BridgeError)) throw e; run.error = e; }
-    run.paths = t.egressCalls.filter((c) => c.kind === 'linked' && c.detail.startsWith('graph ')).map((c) => c.detail.slice(6));
-    run.statuses = t.logs.map((l) => JSON.parse(l) as Record<string, unknown>).filter((l) => l.reason === 'status').map((l) => l.status);
-    return run;
-  }
+describe('the shared provider worlds through the connector', () => {
+  interface Run<T> { result?: T; error?: BridgeError; paths: string[]; maxBytes: number[] }
   async function now<T>(w: World, op: (conn: ReturnType<typeof createGraphMail>) => Promise<T>): Promise<Run<T>> {
     const { f, conn } = setup(w);
-    const run: Run<T> = { paths: [], statuses: [], maxBytes: [] };
+    const run: Run<T> = { paths: [], maxBytes: [] };
     try { run.result = await op(conn); } catch (e) { if (!(e instanceof BridgeError)) throw e; run.error = e; }
     run.paths = f.calls.map((c) => c.path);
     run.maxBytes = f.calls.map((c) => c.maxBytes);
-    run.statuses = statusLines(f).map((l) => l.status);
     return run;
   }
-  function same(a: Run<unknown>, b: Run<unknown>): void {
-    expect(b.paths).toEqual(a.paths);
-    expect(b.statuses).toEqual(a.statuses);
-    expect(b.error === undefined ? null : errOf(b.error)).toEqual(a.error === undefined ? null : errOf(a.error));
+  function wellFormed(b: Run<unknown>, code: string | null | undefined): void {
     expect(b.maxBytes).toEqual(b.paths.map((p) => (p.split('?')[0]!.endsWith('/$value') ? RAW : J)));
+    for (const p of b.paths) expect(p.startsWith('/v1.0/me/'), p).toBe(true);
+    if (code !== undefined) expect(b.error === undefined ? null : b.error.code).toBe(code);
   }
 
   const many = (x: string, n: number): Json => ({ value: Array.from({ length: n }, (_, i) => ({ id: `${x}${i}`, displayName: `${x}${i}` })) });
-  const folderWorlds: readonly (readonly [string, World])[] = [
-    ['golden', mailbox()],
+  const folderWorlds: readonly (readonly [string, World, string | null | undefined])[] = [
+    ['golden', mailbox(), null],
     ['deep', mailbox((p) => {
       if (p === '/v1.0/me/mailFolders') return ok({ value: [{ id: 'L1', displayName: 'L1', childFolderCount: 1 }, { id: 'S', displayName: 'S', childFolderCount: 2 }] });
       const m = /^\/v1\.0\/me\/mailFolders\/L(\d)\/childFolders$/.exec(p);
       if (m !== null) { const n = Number(m[1]) + 1; return ok({ value: [{ id: `L${n}`, displayName: `L${n}`, childFolderCount: 1, totalItemCount: n }] }); }
       if (p === '/v1.0/me/mailFolders/S/childFolders') return ok({ value: [{ id: 'S1', displayName: '' }, { id: 7 }, { id: 'S2', displayName: 'two', unreadItemCount: -1 }] });
       return undefined;
-    })],
-    ['shared role id', mailbox((p) => (p === '/v1.0/me/mailFolders/junkemail' ? ok({ id: 'AQMkSent', displayName: 'X' }) : p === '/v1.0/me/mailFolders/drafts' ? st(404) : undefined))],
+    }), undefined],
+    ['shared role id', mailbox((p) => (p === '/v1.0/me/mailFolders/junkemail' ? ok({ id: 'AQMkSent', displayName: 'X' }) : p === '/v1.0/me/mailFolders/drafts' ? st(404) : undefined)), null],
     ['loose count', mailbox((p) => {
       if (p === '/v1.0/me/mailFolders') return ok({ value: [{ id: 'A', displayName: 'A', childFolderCount: 1 }, { id: 'B', displayName: 'B', childFolderCount: 1 }] });
       return p === '/v1.0/me/mailFolders/A/childFolders' ? ok(many('a', 600)) : p === '/v1.0/me/mailFolders/B/childFolders' ? ok(many('b', 600)) : undefined;
-    })],
-    ['too many on a level', mailbox((p) => (p === '/v1.0/me/mailFolders' ? ok(many('r', 1001)) : undefined))],
-    ['root 403', mailbox((p) => (p === '/v1.0/me/mailFolders' ? st(403) : undefined))],
-    ['child malformed', mailbox((p) => (p === `/v1.0/me/mailFolders/${INBOX_ID}/childFolders` ? ok(new TextEncoder().encode('nope')) : undefined))],
+    }), undefined],
+    ['too many on a level', mailbox((p) => (p === '/v1.0/me/mailFolders' ? ok(many('r', 1001)) : undefined)), 'too_large'],
+    ['root 403', mailbox((p) => (p === '/v1.0/me/mailFolders' ? st(403) : undefined)), 'upstream_auth_failed'],
+    ['child malformed', mailbox((p) => (p === `/v1.0/me/mailFolders/${INBOX_ID}/childFolders` ? ok(new TextEncoder().encode('nope')) : undefined)), 'upstream_unavailable'],
   ];
-  for (const [name, w] of folderWorlds) {
-    it(`mail_list_folders, ${name}: same requests, status lines, error and folders`, async () => {
-      const a = await today(w, (svc) => svc.listFolders());
+  for (const [name, w, code] of folderWorlds) {
+    it(`mail_list_folders, ${name}`, async () => {
       const b = await now(w, (conn) => conn.listContainers());
-      same(a, b);
-      if (a.result !== undefined) expect(b.result?.map((c) => ({ name: c.fullName, role: c.role, messages: c.messages, unseen: c.unseen }))).toEqual(a.result);
+      wellFormed(b, code);
+      if (b.result !== undefined) expectParses(MailContainerListDto, b.result);
     });
   }
 
-  const searchCases: readonly (readonly [string, World, Record<string, unknown>])[] = [
-    ['golden', mailbox((p) => (p.endsWith('/messages') ? ok({ value: [graphMessage()] }) : undefined)), { folder: 'inbox', limit: 20, includeSnippets: true }],
+  const searchCases: readonly (readonly [string, World, Record<string, unknown>, string | null])[] = [
+    ['golden', mailbox((p) => (p.endsWith('/messages') ? ok({ value: [graphMessage()] }) : undefined)), { folder: 'inbox', limit: 20, includeSnippets: true }, null],
     ['by path, KQL, client filter, next page', mailbox((p) => (p.endsWith('/messages') ? ok({
       value: [graphMessage({ id: 'AAMkRead1', isRead: true }), graphMessage({ id: 'AAMkU1', flag: null }), graphMessage({ id: 'AAMkU2' }), 3, graphMessage({ id: 'sp ace' })],
       '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/x/messages?$skip=20',
-    }) : undefined)), { folder: 'Inbox/Clients', from: 'boss@work.example', subject: 'Q4 "numbers"', before: '2026-12-01', unreadOnly: true, flaggedOnly: true, limit: 1, includeSnippets: false }],
-    ['unknown folder', mailbox(), { folder: 'Nope', limit: 5, includeSnippets: false }],
-    ['missing role', mailbox((p) => (p === '/v1.0/me/mailFolders/junkemail' ? st(410) : undefined)), { folder: 'junk', limit: 5, includeSnippets: false }],
-    ['400 on the list', mailbox((p) => (p.endsWith('/messages') ? st(400) : undefined)), { folder: 'inbox', text: 'x', limit: 5, includeSnippets: false }],
+    }) : undefined)), { folder: 'Inbox/Clients', from: 'boss@work.example', subject: 'Q4 "numbers"', before: '2026-12-01', unreadOnly: true, flaggedOnly: true, limit: 1, includeSnippets: false }, null],
+    ['unknown folder', mailbox(), { folder: 'Nope', limit: 5, includeSnippets: false }, 'not_found'],
+    ['missing role', mailbox((p) => (p === '/v1.0/me/mailFolders/junkemail' ? st(410) : undefined)), { folder: 'junk', limit: 5, includeSnippets: false }, 'not_found'],
+    ['400 on the list', mailbox((p) => (p.endsWith('/messages') ? st(400) : undefined)), { folder: 'inbox', text: 'x', limit: 5, includeSnippets: false }, 'unsupported'],
   ];
-  for (const [name, w, q] of searchCases) {
+  for (const [name, w, q, code] of searchCases) {
     it(`mail_search, ${name}`, async () => {
-      const a = await today(w, (svc) => svc.search(q as never));
       const b = await now(w, async (conn) => {
         const c = await conn.resolveContainer({ ref: String(q.folder), field: 'folder' });
         const { folder: _folder, limit, includeSnippets, ...terms } = q;
         return conn.search({ container: c.local, includeSnippets: includeSnippets as boolean, ...(terms as object) }, { limit: limit as number, position: null });
       });
-      same(a, b);
-      if (a.result !== undefined) {
-        expect(b.result?.items.map((i) => ({ id: encodeM365MessageId(i.local), folder: i.containerName, date: i.receivedAt, flags: i.flags, sizeBytes: i.sizeBytes ?? 0, hasAttachments: i.hasAttachments })))
-          .toEqual(a.result.items.map((i) => ({ id: i.id, folder: i.folder, date: i.date, flags: i.flags, sizeBytes: i.sizeBytes, hasAttachments: i.hasAttachments })));
-        expect(b.result?.next === null).toBe(a.result.nextCursor === null);
-      }
+      wellFormed(b, code);
+      if (b.result !== undefined) expectParses(MailSearchPageDto, b.result);
+      // A search folder is resolved without the role reads a move destination gets (the read path is unchanged).
+      expect(b.paths.filter((p) => /^\/v1\.0\/me\/mailFolders\/(sentitems|drafts|deleteditems|archive)\?/.test(p))).toEqual([]);
     });
   }
 
-  const readCases: readonly (readonly [string, World, 'get' | 'attachment'])[] = [
+  const readCases: readonly (readonly [string, World, 'get' | 'attachment', string | null])[] = [
     ['golden get', mailbox((p) => (p === `/v1.0/me/messages/${GID_ENC}/$value` ? ok(new TextEncoder().encode(LINKED_RAW))
-      : p === `/v1.0/me/messages/${GID_ENC}` ? ok({ id: GID, parentFolderId: INBOX_ID, singleValueExtendedProperties: [{ id: 'Integer 0xe08', value: '228' }] }) : undefined)), 'get'],
+      : p === `/v1.0/me/messages/${GID_ENC}` ? ok({ id: GID, parentFolderId: INBOX_ID, singleValueExtendedProperties: [{ id: 'Integer 0xe08', value: '228' }] }) : undefined)), 'get', null],
     ['large get, parent gone', mailbox((p, s) => (p === `/v1.0/me/messages/${GID_ENC}` ? (s.includes('internetMessageHeaders') ? ok({ subject: 'S' })
-      : ok({ id: GID, parentFolderId: 'Gone', singleValueExtendedProperties: [{ id: 'Integer 0xe08', value: String(RAW + 5) }] })) : p.endsWith('/attachments') ? ok({ value: [] }) : undefined)), 'get'],
-    ['413 raw get', mailbox((p, s) => (p.endsWith('/$value') ? st(413) : p === `/v1.0/me/messages/${GID_ENC}` ? (s.includes('internetMessageHeaders') ? ok({}) : ok({ id: GID })) : p.endsWith('/attachments') ? ok({ value: [] }) : undefined)), 'get'],
-    ['deleted', mailbox(), 'get'],
+      : ok({ id: GID, parentFolderId: 'Gone', singleValueExtendedProperties: [{ id: 'Integer 0xe08', value: String(RAW + 5) }] })) : p.endsWith('/attachments') ? ok({ value: [] }) : undefined)), 'get', null],
+    ['413 raw get', mailbox((p, s) => (p.endsWith('/$value') ? st(413) : p === `/v1.0/me/messages/${GID_ENC}` ? (s.includes('internetMessageHeaders') ? ok({}) : ok({ id: GID })) : p.endsWith('/attachments') ? ok({ value: [] }) : undefined)), 'get', null],
+    ['deleted', mailbox(), 'get', 'not_found'],
     ['attachment', mailbox((p) => (p.endsWith('/$value') ? ok(new TextEncoder().encode(rawMessage({ attachment: { name: 'a.txt', type: 'text/plain', text: 'hello' } })))
-      : p === `/v1.0/me/messages/${GID_ENC}` ? ok({ id: GID, parentFolderId: INBOX_ID }) : undefined)), 'attachment'],
-    ['attachment too large', mailbox((p) => (p === `/v1.0/me/messages/${GID_ENC}` ? ok({ id: GID, parentFolderId: INBOX_ID, singleValueExtendedProperties: [{ id: 'Integer 0xe08', value: String(RAW + 1) }] }) : undefined)), 'attachment'],
+      : p === `/v1.0/me/messages/${GID_ENC}` ? ok({ id: GID, parentFolderId: INBOX_ID }) : undefined)), 'attachment', null],
+    ['attachment too large', mailbox((p) => (p === `/v1.0/me/messages/${GID_ENC}` ? ok({ id: GID, parentFolderId: INBOX_ID, singleValueExtendedProperties: [{ id: 'Integer 0xe08', value: String(RAW + 1) }] }) : undefined)), 'attachment', 'too_large'],
   ];
-  for (const [name, w, mode] of readCases) {
+  for (const [name, w, mode, code] of readCases) {
     it(`mail_${mode === 'get' ? 'get' : 'get_attachment'}, ${name}`, async () => {
-      const a = await today<unknown>(w, (svc) => (mode === 'get' ? svc.get(encodeM365MessageId(GID), { maxChars: 5000 }) : svc.getAttachment(encodeM365MessageId(GID), 0, { maxChars: 5000 })));
       const b = await now(w, (conn) => conn.fetchMessage(L(GID), { mode }));
-      same(a, b);
-      if (a.result !== undefined && b.result?.mode === 'linked') {
-        const sizeToday = (a.result as { sizeBytes: number }).sizeBytes;
-        expect(b.result.form === 'raw' ? b.result.providerSize ?? b.result.bytes.length : b.result.providerSize ?? 0).toBe(sizeToday);
-      }
+      wellFormed(b, code);
+      if (b.result !== undefined) expectParses(MailFetchedDto, b.result);
     });
   }
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S2 writes: update (read and flag state, moves, trash, archive), saveDraft, the original of a reply, the role hints, and
+// the connector's layer of the write status mapping, row by row. A write call of a writable binding, over real handles.
+
+const DRAFT_BYTES = new TextEncoder().encode('From: owner@work.example\r\nTo: friend@example.com\r\nSubject: Hi\r\nMessage-ID: <d1@work.example>\r\n\r\nHello\r\n');
+const composed = (mode: 'draft' | 'send', bytes = DRAFT_BYTES) => ({
+  mode, bytes, messageIdHeader: '<d1@work.example>', from: 'owner@work.example', envelopeRecipients: ['friend@example.com'],
+});
+type WriteWorld = (method: string, pathname: string, body: string) => Answer | Error | undefined;
+function writeSetup(w: WriteWorld, o: { drafts?: readonly Uint8Array[]; noCallState?: boolean } = {}): { f: FakeBearer; conn: ReturnType<typeof createGraphMail> } {
+  const script: BearerAnswer = (path, ro) => {
+    const [p, s] = split(path);
+    const method = ro.method ?? 'GET';
+    const a = (method === 'GET' ? (w(method, p, '') ?? mailbox()(p, s)) : w(method, p, ro.body === undefined ? '' : new TextDecoder().decode(ro.body))) ?? st(404);
+    if (a instanceof Error) throw a;
+    return bearerResponse(a.status, a.body ?? '', a.headers ?? {});
+  };
+  // The write targets (finding C-4; the inspectors refuse without them): recorded before each update as the mail category
+  // records them (the ids handed to update, and `change.moveTo` or each value of `o.destinations`).
+  const targets: string[] = [];
+  const dests: string[] = [];
+  const callState = o.noCallState === true ? {} : {
+    call: {
+      outbound: () => null, snapshot: () => null, resolved: () => [...dests], composed: () => [], composedDrafts: () => o.drafts ?? [DRAFT_BYTES],
+      threadRefs: () => [], targets: () => [...targets],
+    },
+  };
+  const f = fakeBearer(graphMail, script, { callKind: 'write', writable: true, ...callState });
+  const raw = createGraphMail(f.handles);
+  const update: typeof raw.update = async (ids, change, uo) => {
+    for (const id of ids) targets.push(id);
+    if (change.moveTo !== undefined) dests.push(change.moveTo.local);
+    for (const d of Object.values(uo?.destinations ?? {})) if (d !== null) dests.push(d.local);
+    return raw.update!(ids, change, uo);
+  };
+  return { f, conn: { ...raw, update } };
+}
+const PATCH_PATH = `/v1.0/me/messages/${GID_ENC}`;
+const MOVE_PATH = `/v1.0/me/messages/${GID_ENC}/move`;
+const wcall = (path: string, method: 'POST' | 'PATCH', body: string, bodyType: string) =>
+  ({ path, maxBytes: RAW, timeoutMs: TO, method, body: new TextEncoder().encode(body), bodyType });
+
+describe('S2 update: PATCH of read and flag state, then the move, one id at a time', () => {
+  it('flags only: one PATCH with the nested flag; no move; newLocal null', async () => {
+    const { f, conn } = writeSetup((m) => (m === 'PATCH' ? ok({ id: GID }) : undefined));
+    const out = await conn.update!([L(GID)], { markRead: true, flagged: true });
+    expect(out).toEqual({ results: [{ local: GID, ok: true, newLocal: null, error: null }], firstFatal: null });
+    expectParses(MailUpdateOutcomeDto, out);
+    expect(f.calls).toEqual([wcall(PATCH_PATH, 'PATCH', '{"isRead":true,"flag":{"flagStatus":"flagged"}}', 'json')]);
+    expect(f.lines).toEqual([]);
+  });
+
+  it('a move to Deleted Items (trash) by role: the well-known read, then the move; newLocal is the 201 answer\'s id', async () => {
+    const { f, conn } = writeSetup((m) => (m === 'POST' ? { status: 201, body: { id: 'AAMkMovedId' } } : undefined));
+    const trash = await conn.resolveContainer({ role: 'trash' });
+    expect([trash.local, trash.role]).toEqual(['wk:deleteditems', 'trash']);
+    const out = await conn.update!([L(GID)], { moveTo: { local: trash.local } });
+    expect(out.results).toEqual([{ local: GID, ok: true, newLocal: 'AAMkMovedId', error: null }]);
+    expect(f.calls).toEqual([call(wkPath('deleteditems')), wcall(MOVE_PATH, 'POST', '{"destinationId":"deleteditems"}', 'json')]);
+  });
+
+  it('flags and a move for two ids: PATCH then move for the first, then the second, in order', async () => {
+    const B = 'AAMkSecond==';
+    const { f, conn } = writeSetup((m, p) => (m === 'PATCH' ? ok({}) : m === 'POST' ? { status: 201, body: { id: `${p.split('/')[4]}-m` } } : undefined));
+    const out = await conn.update!([L(GID), L(B)], { markRead: false, moveTo: { local: L('wk:inbox') } });
+    expect(out.results.map((r) => r.ok)).toEqual([true, true]);
+    expect(f.calls.map((c) => `${c.method} ${c.path} ${bodyText(c)}`)).toEqual([
+      `PATCH ${PATCH_PATH} {"isRead":false}`, `POST ${MOVE_PATH} {"destinationId":"inbox"}`,
+      `PATCH /v1.0/me/messages/${encodeURIComponent(B)} {"isRead":false}`, `POST /v1.0/me/messages/${encodeURIComponent(B)}/move {"destinationId":"inbox"}`,
+    ]);
+  });
+
+  it('a move to an opaque folder id resolved by path (field moveTo: the walk and the six role reads)', async () => {
+    const { f, conn } = writeSetup((m) => (m === 'POST' ? { status: 201, body: { id: GID } } : undefined));
+    const dest = await conn.resolveContainer({ ref: 'Projects', field: 'moveTo' });
+    expect([dest.local, dest.role, dest.roleHints]).toEqual(['id:AQMkProjects01', null, []]);
+    expect(f.calls.filter((c) => WK_ORDER.some((w) => c.path.startsWith(`/v1.0/me/mailFolders/${w}?`)))).toHaveLength(6);
+    await conn.update!([L(GID)], { moveTo: { local: dest.local } });
+    expect(bodyText(f.calls.at(-1)!)).toBe('{"destinationId":"AQMkProjects01"}');
+  });
+
+  it('archive: a 400 or 404 on the move to `archive` is unsupported{folder_role_missing} (the status line written); a missing well-known folder fails at resolution', async () => {
+    for (const status of [400, 404]) {
+      const { f, conn } = writeSetup((m) => (m === 'POST' ? st(status) : undefined));
+      const archive = await conn.resolveContainer({ role: 'archive' });
+      const e = await failure(conn.update!([L(GID)], { moveTo: { local: archive.local } }));
+      expect(errOf(e)).toEqual({ code: 'unsupported', detail: { reason: 'folder_role_missing' } });
+      expect(statusLines(f)).toEqual([statusLine(status)]);
+    }
+    const { conn } = writeSetup((m, p) => (m === 'GET' && p === '/v1.0/me/mailFolders/archive' ? st(404) : undefined));
+    expect(errOf(await failure(conn.resolveContainer({ role: 'archive' })))).toEqual({ code: 'unsupported', detail: { reason: 'folder_role_missing' } });
+  });
+
+  it('protected destinations: Drafts, Sent Items, the Outbox and any container resolved as one are refused before any request', async () => {
+    for (const local of ['wk:drafts', 'wk:sentitems', 'wk:outbox', 'wk:msgfolderroot', 'id:sentitems', 'ix:abc']) {
+      const { f, conn } = writeSetup(() => ok({}));
+      expect(errOf(await failure(conn.update!([L(GID)], { moveTo: { local: L(local) } }))), local).toEqual({ code: 'internal', detail: {} });
+      expect(f.calls, local).toEqual([]);
+    }
+    // A folder typed by path that IS Sent Items carries its role, so the category refuses it; the connector does too.
+    const { f, conn } = writeSetup(() => undefined);
+    const sent = await conn.resolveContainer({ ref: 'Sent Items', field: 'moveTo' });
+    expect([sent.local, sent.role]).toEqual(['id:AQMkSent', 'sent']);
+    const before = f.calls.length;
+    expect(errOf(await failure(conn.update!([L(GID)], { moveTo: { local: sent.local } })))).toEqual({ code: 'internal', detail: {} });
+    expect(f.calls).toHaveLength(before);
+  });
+
+  it('role hints: a listed folder that holds two roles carries the earlier as a hint, and a move into it is refused', async () => {
+    const shared: WriteWorld = (m, p) => (m === 'GET' && p === '/v1.0/me/mailFolders/junkemail' ? ok({ id: 'AQMkSent', displayName: 'X' }) : undefined);
+    const { f, conn } = writeSetup(shared);
+    const list = await conn.listContainers();
+    const s = list.find((c) => c.local === 'id:AQMkSent')!;
+    expect([s.role, s.roleHints]).toEqual(['junk', ['sent']]);
+    expectParses(MailContainerListDto, list);
+    const before = f.calls.length;
+    expect(errOf(await failure(conn.update!([L(GID)], { moveTo: { local: s.local } })))).toEqual({ code: 'internal', detail: {} });
+    expect(f.calls).toHaveLength(before);
+  });
+
+  it('remove\'s per-source form: one destination for every source is a move; a mix is internal; all null with no other change is internal', async () => {
+    const { f, conn } = writeSetup((m) => (m === 'POST' ? { status: 201, body: { id: GID } } : m === 'PATCH' ? ok({}) : undefined));
+    const one = Object.assign(Object.create(null) as Record<string, unknown>, { 'wk:inbox': { local: 'wk:deleteditems' }, 'id:X': { local: 'wk:deleteditems' } });
+    await conn.update!([L(GID)], {}, { destinations: one as never });
+    expect(bodyText(f.calls.at(-1)!)).toBe('{"destinationId":"deleteditems"}');
+    const mix = Object.assign(Object.create(null) as Record<string, unknown>, { a: { local: 'wk:deleteditems' }, b: null });
+    expect(errOf(await failure(conn.update!([L(GID)], {}, { destinations: mix as never })))).toEqual({ code: 'internal', detail: {} });
+    const none = Object.assign(Object.create(null) as Record<string, unknown>, { a: null });
+    expect(errOf(await failure(conn.update!([L(GID)], {}, { destinations: none as never })))).toEqual({ code: 'internal', detail: {} });
+  });
+
+  it('per id: not_found continues; a fatal error mid-batch stops further requests (firstFatal as data); a fatal first error is thrown', async () => {
+    const A = 'AAMkA1';
+    const B = 'AAMkB2';
+    const C = 'AAMkC3';
+    const byId = (answers: Record<string, Answer>): WriteWorld => (m, p) => (m === 'PATCH' ? answers[p.split('/')[4]!] ?? ok({}) : undefined);
+    const a = writeSetup(byId({ [B]: st(404) }));
+    const outA = await a.conn.update!([L(A), L(B), L(C)], { flagged: false });
+    expect(outA.results.map((r) => [r.local, r.ok, r.error])).toEqual([[A, true, null], [B, false, 'not_found'], [C, true, null]]);
+    expect(outA.firstFatal).toBeNull();
+    const b = writeSetup(byId({ [B]: st(429, { 'retry-after': '7' }) }));
+    const outB = await b.conn.update!([L(A), L(B), L(C)], { flagged: false });
+    expect(outB.results.map((r) => [r.local, r.ok, r.error])).toEqual([[A, true, null], [B, false, 'rate_limited'], [C, false, 'rate_limited']]);
+    expect(outB.firstFatal).toEqual({ code: 'rate_limited', detail: {} });
+    expect(b.f.calls.map((c) => c.path.split('/')[4])).toEqual([A, B]);
+    expectParses(MailUpdateOutcomeDto, outB);
+    const c = writeSetup(byId({ [A]: st(401) }));
+    expect(errOf(await failure(c.conn.update!([L(A), L(B)], { flagged: false })))).toEqual(errOf(linkedStatusError('m365', 401)));
+    expect(c.f.calls).toHaveLength(1);
+  });
+
+  it('an unknown outcome on a move (5xx, or a network failure below the handle) is outcome_unknown for that id; later ids are not tried', async () => {
+    for (const answer of [st(503), new TypeError('socket reset')]) {
+      const { f, conn } = writeSetup((m) => (m === 'POST' ? answer : undefined));
+      const out = await conn.update!([L(GID), L('AAMkNext')], { moveTo: { local: L('wk:inbox') } });
+      expect(out.results.map((r) => r.error)).toEqual(['outcome_unknown', 'upstream_unavailable']);
+      expect(out.firstFatal).toBeNull();
+      expect(f.calls).toHaveLength(1);
+    }
+    // A PATCH is idempotent: a 5xx there is upstream_unavailable{m365_status}, thrown as the first error.
+    const { conn } = writeSetup((m) => (m === 'PATCH' ? st(503) : undefined));
+    expect(errOf(await failure(conn.update!([L(GID)], { markRead: true })))).toEqual(errOf(linkedStatusError('m365', 503)));
+  });
+
+  it('a malformed id or an empty change is internal before any request', async () => {
+    const { f, conn } = writeSetup(() => ok({}));
+    expect(errOf(await failure(conn.update!([L(GID), L('sp ace')], { markRead: true })))).toEqual({ code: 'internal', detail: {} });
+    expect(errOf(await failure(conn.update!([L(GID)], {})))).toEqual({ code: 'internal', detail: {} });
+    expect(f.calls).toEqual([]);
+  });
+});
+
+describe('S2 the write status mapping (the connector\'s layer), row by row', () => {
+  const ROWS = [400, 401, 403, 404, 409, 410, 412, 413, 429, 500, 502, 503, 504] as const;
+  const kit = (s: number) => errOf(linkedStatusError('m365', s, '7'));
+  it.each(ROWS)('draft-create %i (a non-idempotent POST)', async (s) => {
+    const { f, conn } = writeSetup((m) => (m === 'POST' ? st(s, { 'retry-after': '7' }) : undefined));
+    const e = await failure(conn.saveDraft!(composed('draft') as never, { container: { local: L('wk:drafts') } }));
+    const expected = s === 409 || s === 412 ? { code: 'conflict', detail: {} } : s >= 500 ? { code: 'outcome_unknown', detail: {} } : kit(s);
+    expect(errOf(e)).toEqual(expected);
+    expect(statusLines(f)).toEqual([statusLine(s)]);
+    expect(JSON.stringify(errOf(e))).not.toContain('provider text');
+  });
+  it.each(ROWS)('message-flags %i (an idempotent PATCH)', async (s) => {
+    const { f, conn } = writeSetup((m) => (m === 'PATCH' ? st(s, { 'retry-after': '7' }) : undefined));
+    let got: unknown;
+    try {
+      const out = await conn.update!([L(GID)], { markRead: true });
+      got = { data: out.results[0]!.error };
+    } catch (e) {
+      got = errOf(e as BridgeError);
+    }
+    const expected = s === 404 || s === 410 ? { data: 'not_found' } : s === 409 || s === 412 ? { code: 'conflict', detail: {} } : kit(s);
+    expect(got).toEqual(expected);
+    expect(statusLines(f)).toEqual([statusLine(s)]);
+  });
+  it('a BridgeError the vault throws for a write (its own layer) reaches the caller as the same object', async () => {
+    const own = new BridgeError('upstream_auth_failed', { reason: 'linked_auth' });
+    const { conn } = writeSetup((m) => (m === 'POST' ? own : undefined));
+    expect(await failure(conn.saveDraft!(composed('draft') as never, { container: { local: L('wk:drafts') } }))).toBe(own);
+  });
+});
+
+describe('S2 saveDraft: the base64 MIME of the draft composed in this call', () => {
+  it('POST draft-create with the draft\'s standard base64; the 201 answer\'s id is the local', async () => {
+    const { f, conn } = writeSetup((m) => (m === 'POST' ? { status: 201, body: { id: 'AAMkDraft1', isDraft: true } } : undefined));
+    const out = await conn.saveDraft!(composed('draft') as never, { container: { local: L('wk:drafts') } });
+    expect(out).toEqual({ local: 'AAMkDraft1' });
+    expectParses(MailAppendedDto, out);
+    expect(f.calls).toEqual([wcall('/v1.0/me/messages', 'POST', graphB.draftMimeBody(DRAFT_BYTES), 'mime-base64')]);
+  });
+  it('an answer without an id is local null', async () => {
+    const { conn } = writeSetup((m) => (m === 'POST' ? { status: 201, body: {} } : undefined));
+    expect(await conn.saveDraft!(composed('draft') as never, { container: { local: L('wk:drafts') } })).toEqual({ local: null });
+  });
+  it('a send-mode message is never handed on: internal before any request', async () => {
+    const { f, conn } = writeSetup(() => ok({}));
+    expect(errOf(await failure(conn.saveDraft!(composed('send') as never, { container: { local: L('wk:drafts') } })))).toEqual({ code: 'internal', detail: {} });
+    expect(f.calls).toEqual([]);
+  });
+  it('bytes that are not the draft composed in this call, or no call state at all, are refused by the inspector: nothing sent', async () => {
+    const other = writeSetup(() => ok({}), { drafts: [new TextEncoder().encode('Subject: other\r\n\r\n')] });
+    expect(errOf(await failure(other.conn.saveDraft!(composed('draft') as never, { container: { local: L('wk:drafts') } })))).toEqual({ code: 'internal', detail: { reason: 'inspector_refused' } });
+    expect(other.f.calls).toEqual([]);
+    const none = writeSetup(() => ok({}), { noCallState: true });
+    expect(errOf(await failure(none.conn.saveDraft!(composed('draft') as never, { container: { local: L('wk:drafts') } })))).toEqual({ code: 'internal', detail: { reason: 'inspector_refused' } });
+    expect(none.f.calls).toEqual([]);
+  });
+  it('a network failure below the handle on the draft POST is outcome_unknown', async () => {
+    const { conn } = writeSetup((m) => (m === 'POST' ? new TypeError('reset') : undefined));
+    expect(errOf(await failure(conn.saveDraft!(composed('draft') as never, { container: { local: L('wk:drafts') } })))).toEqual({ code: 'outcome_unknown', detail: {} });
+  });
+  it('no threadRef: Graph threads MIME replies by their headers (UNCONFIRMED on the Outlook side)', () => {
+    const { conn } = writeSetup(() => undefined);
+    expect(conn.threadRef).toBeUndefined();
+  });
+});
+
+describe('S2 fetchMessage(original): the raw read of a reply\'s or forward\'s original', () => {
+  it('one GET of /$value; the bytes and their length; the error names the input field', async () => {
+    const raw = new TextEncoder().encode(LINKED_RAW);
+    const { f, conn } = setup(mailbox((p) => (p === RAWP ? ok(raw) : undefined)));
+    const out = await conn.fetchMessage(L(GID), { mode: 'original', field: 'replyToId' });
+    expect(out).toEqual({ mode: 'original', bytes: raw, sizeBytes: raw.length });
+    expectParses(MailFetchedDto, out);
+    expect(f.calls).toEqual([call(RAWP, RAW)]);
+    for (const field of ['replyToId', 'forwardId'] as const) {
+      const gone = setup(mailbox());
+      expect(errOf(await failure(gone.conn.fetchMessage(L(GID), { mode: 'original', field })))).toEqual({ code: 'not_found', detail: { field } });
+    }
+    const big = setup(mailbox((p) => (p.endsWith('/$value') ? st(413) : undefined)));
+    expect(errOf(await failure(big.conn.fetchMessage(L(GID), { mode: 'original', field: 'replyToId' })))).toEqual({ code: 'too_large', detail: { limit: RAW } });
+    const bad = setup(mailbox());
+    expect(errOf(await failure(bad.conn.fetchMessage(L(GID), { mode: 'original', field: 'id' } as never)))).toEqual({ code: 'internal', detail: {} });
+    expect(bad.f.calls).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S2 review fixes. C-5: the vault throws its mapped error for a non-2xx write before the connector sees an answer; a move
+// to `archive` that it answers not_found (404) or unsupported{m365_rejected} (400), first in the call, is
+// unsupported{folder_role_missing} for the whole call. C-3: a write's fresh listing and a move destination typed by path
+// read the well-known Outbox and give its folder the protected role `outbox`; a read never reads it.
+
+describe('S2 C-5: archive missing at move time, as the vault reports it (thrown, not answered)', () => {
+  const rejected = (): BridgeError => new BridgeError('unsupported', { reason: 'm365_rejected', hint: 'Microsoft 365 rejected the request (for example an id or search it cannot handle).' });
+
+  it('the vault\'s not_found and unsupported{m365_rejected} on the first move to `archive` are unsupported{folder_role_missing} for the whole call', async () => {
+    for (const thrown of [() => new BridgeError('not_found'), rejected]) {
+      const B = 'AAMkSecond==';
+      const { f, conn } = writeSetup((m) => (m === 'POST' ? thrown() : undefined));
+      const archive = await conn.resolveContainer({ role: 'archive' });
+      const e = await failure(conn.update!([L(GID), L(B)], { moveTo: { local: archive.local } }));
+      expect(errOf(e)).toEqual({ code: 'unsupported', detail: { reason: 'folder_role_missing' } });
+      // One move tried, never the second id's.
+      expect(f.calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+    }
+  });
+
+  it('after a move to `archive` succeeded, a later not_found is that message\'s own (per id), never the folder\'s', async () => {
+    const B = 'AAMkSecond==';
+    let n = 0;
+    const { conn } = writeSetup((m) => {
+      if (m !== 'POST') return undefined;
+      n++;
+      return n === 1 ? { status: 201, body: { id: GID } } : new BridgeError('not_found');
+    });
+    const archive = await conn.resolveContainer({ role: 'archive' });
+    const out = await conn.update!([L(GID), L(B)], { moveTo: { local: archive.local } });
+    expect(out.results).toEqual([
+      { local: GID, ok: true, newLocal: GID, error: null }, { local: B, ok: false, newLocal: null, error: 'not_found' },
+    ]);
+  });
+
+  it('a move to any other destination keeps the vault\'s error: not_found per id, unsupported{m365_rejected} as itself', async () => {
+    const nf = writeSetup((m) => (m === 'POST' ? new BridgeError('not_found') : undefined));
+    const out = await nf.conn.update!([L(GID)], { moveTo: { local: L('wk:deleteditems') } });
+    expect(out.results).toEqual([{ local: GID, ok: false, newLocal: null, error: 'not_found' }]);
+    const rj = writeSetup((m) => (m === 'POST' ? rejected() : undefined));
+    const e = await failure(rj.conn.update!([L(GID)], { moveTo: { local: L('wk:inbox') } }));
+    expect([e.code, e.detail.reason]).toEqual(['unsupported', 'm365_rejected']);
+  });
+});
+
+describe('S2 C-3: Outbox carries the protected role `outbox` on a write\'s fresh listing and on a move destination typed by path', () => {
+  const OUTBOX_ID = 'AQMkOutboxFolder01';
+  const withOutbox: WriteWorld = (m, p) => {
+    if (m !== 'GET') return undefined;
+    if (p === '/v1.0/me/mailFolders/outbox') return ok({ id: OUTBOX_ID, displayName: 'Outbox' });
+    if (p === '/v1.0/me/mailFolders') {
+      return ok({ value: [
+        { id: INBOX_ID, displayName: 'Inbox', totalItemCount: 12, unreadItemCount: 3, childFolderCount: 0 },
+        { id: OUTBOX_ID, displayName: 'Outbox', totalItemCount: 0, unreadItemCount: 0, childFolderCount: 0 },
+        { id: 'AQMkProjects01', displayName: 'Projects', totalItemCount: 7, unreadItemCount: 1, childFolderCount: 0 },
+      ] });
+    }
+    return undefined;
+  };
+  const outboxReads = (f: FakeBearer): number => f.calls.filter((c) => c.path === wkPath('outbox')).length;
+
+  it('a fresh listing reads Outbox after the seven requests and gives its folder the role outbox; a read listing never reads it', async () => {
+    const { f, conn } = writeSetup(withOutbox);
+    const read = await conn.listContainers({ counts: false });
+    expect(read.find((c) => c.local === `id:${OUTBOX_ID}`)?.role).toBeNull();
+    expect(outboxReads(f)).toBe(0);
+    const before = f.calls.length;
+    const fresh = await conn.listContainers({ counts: false, fresh: true });
+    expectParses(MailContainerListDto, fresh);
+    expect(fresh.find((c) => c.local === `id:${OUTBOX_ID}`)?.role).toBe('outbox');
+    expect(outboxReads(f)).toBe(1);
+    // The outbox read is the last request of the listing (after the walk and the six role reads).
+    expect(f.calls.at(-1)!.path).toBe(wkPath('outbox'));
+    expect(f.calls.length - before).toBe(1 + 6 + 1);
+  });
+
+  it('a move destination typed by path that IS Outbox carries its role; a move into it (by that local) is refused before any request', async () => {
+    const { f, conn } = writeSetup(withOutbox);
+    const dest = await conn.resolveContainer({ ref: 'Outbox', field: 'moveTo' });
+    expect([dest.local, dest.role]).toEqual([`id:${OUTBOX_ID}`, 'outbox']);
+    expect(outboxReads(f)).toBe(1);
+    const before = f.calls.length;
+    expect(errOf(await failure(conn.update!([L(GID)], { moveTo: { local: dest.local } })))).toEqual({ code: 'internal', detail: {} });
+    expect(f.calls).toHaveLength(before);
+    // A search folder typed by path (field folder, a read) reads no role at all, Outbox included.
+    const r = writeSetup(withOutbox);
+    await r.conn.resolveContainer({ ref: 'Outbox', field: 'folder' });
+    expect(outboxReads(r.f)).toBe(0);
+  });
+
+  it('a mailbox without Outbox: the read answers 404 and nothing else changes', async () => {
+    const { f, conn } = writeSetup(() => undefined);
+    const fresh = await conn.listContainers({ counts: false, fresh: true });
+    expect(fresh.some((c) => c.role === 'outbox')).toBe(false);
+    expect(outboxReads(f)).toBe(1);
+    expect(statusLines(f)).toEqual([]);
+  });
 });

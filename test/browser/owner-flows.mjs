@@ -2,8 +2,10 @@
 //
 // Drives headless Chromium with a CDP virtual authenticator against `wrangler dev` (start-worker.sh) and covers:
 // first-time setup (resident key required; a non-discoverable authenticator cannot enroll), sign-out/sign-in with
-// discoverable credentials, the owner panel's four pages (Overview, Accounts, Activity, Security, reached through its
-// navigation, and the activity filter) and every owner action from the page its form lives on (OAuth client
+// discoverable credentials, the owner panel's seven pages (Overview, Accounts, Provider apps, Policy, Changes, Activity,
+// Security, reached through its navigation, and the activity filter), the S2 settings flow (a provider app, an account,
+// switches off and on, the allowlist, the change log and undo: restricting changes without the passkey, widening ones with
+// a step-up), and every owner action from the page its form lives on (OAuth client
 // create/rotate, single-use action tokens, second passkey and its deletion, kill switch, arm/disarm, circuit reset,
 // revoke one/all grants), complete
 // OAuth authorization-code flows acting as Claude's client (metadata, PKCE S256, consent with a fresh passkey
@@ -50,6 +52,10 @@ const spki = readFileSync(path.join(WORK, 'leaf.spki'), 'utf8').trim();
 const envFile = readFileSync(path.join(WORK, 'bridge.env'), 'utf8');
 const SETUP_TOKEN = /^SETUP_TOKEN=(.+)$/m.exec(envFile)?.[1]?.trim();
 if (!SETUP_TOKEN) throw new Error(`no SETUP_TOKEN in ${WORK}/bridge.env`);
+// S2: storing a provider app's client secret (and any sign-in) needs LINKED_TOKEN_KEY; without it step 3f records one failure.
+const HAS_LINK_KEY = /^LINKED_TOKEN_KEY=.+$/m.test(envFile);
+// A throwaway client secret, typed into the Provider apps form: it must never appear in any page afterwards.
+const APP_SECRET = `GOCSPX-${randomBytes(18).toString('base64url')}`;
 
 // ----------------------------------------------------------------------------------------------- reporting
 const results = [];
@@ -238,7 +244,10 @@ async function goto(p) {
 }
 const dd = (label) => page.locator(`dt:text-is("${label}") + dd`);
 // The owner panel's pages (src/auth/pages/layout.ts OWNER_SECTIONS): where each owner action's form lives.
-const PANEL = { overview: '/owner', accounts: '/owner/accounts', activity: '/owner/activity', security: '/owner/security' };
+const PANEL = {
+  overview: '/owner', accounts: '/owner/accounts', apps: '/owner/apps', policy: '/owner/policy', changes: '/owner/changes',
+  activity: '/owner/activity', security: '/owner/security',
+};
 const tab = (label) => page.locator(`nav.tabs a:text-is("${label}")`);
 /** The text of the Overview's "Connect Claude" tile: its state and detail ("Armed until …" / "Not armed No connection …"). */
 const connectTile = async () => `${(await page.locator('#tile-connect .v').textContent()).trim()} ${(await page.locator('#tile-connect .muted').textContent()).trim()}`;
@@ -415,12 +424,14 @@ try {
   await budget(14);
   await goto(PANEL.overview);
   const tabs = await page.locator('nav.tabs a').evaluateAll((as) => as.map((a) => ({ text: a.textContent, href: a.getAttribute('href'), current: a.getAttribute('aria-current') })));
-  check('the navigation lists Overview, Accounts, Activity and Security in that order, Overview marked as the current page',
-    JSON.stringify(tabs.map((t) => [t.text, t.href])) === JSON.stringify([['Overview', '/owner'], ['Accounts', '/owner/accounts'], ['Activity', '/owner/activity'], ['Security', '/owner/security']])
+  check('the navigation lists Overview, Accounts, Provider apps, Policy, Changes, Activity and Security in that order, Overview marked as the current page',
+    JSON.stringify(tabs.map((t) => [t.text, t.href])) === JSON.stringify([['Overview', '/owner'], ['Accounts', '/owner/accounts'], ['Provider apps', '/owner/apps'],
+      ['Policy', '/owner/policy'], ['Changes', '/owner/changes'], ['Activity', '/owner/activity'], ['Security', '/owner/security']])
       && tabs.filter((t) => t.current === 'page').map((t) => t.text).join() === 'Overview', tabs);
   check('Overview: the accounts tile counts the one configured account and reads as a sentence ("1 account: N working")',
     /1 account: \d+ working/.test(((await page.locator('#tile-accounts').textContent()) ?? '').replace(/\s+/g, ' ')), await page.locator('#tile-accounts').textContent());
-  for (const [label, href] of [['Accounts', PANEL.accounts], ['Activity', PANEL.activity], ['Security', PANEL.security], ['Overview', PANEL.overview]]) {
+  for (const [label, href] of [['Accounts', PANEL.accounts], ['Provider apps', PANEL.apps], ['Policy', PANEL.policy], ['Changes', PANEL.changes],
+    ['Activity', PANEL.activity], ['Security', PANEL.security], ['Overview', PANEL.overview]]) {
     await tab(label).click();
     await page.waitForURL(`${ORIGIN}${href}`);
     check(`${label}: reached through the navigation, titled ${label}, marked as the current page`,
@@ -511,10 +522,10 @@ try {
     fam.length === 9 && fam.slice(0, 7).every((t) => /onon$/.test(t.replace(/\s/g, '')))
       && fam[0].replace(/\s/g, '') === 'iCloudmail:readmail.readonon' && fam[4].replace(/\s/g, '') === 'iCloudcalendar:writecalendar.writeonon'
       && fam[7].replace(/\s/g, '') === 'Microsoft365mail:readm365.mail.readoffoff' && fam[8].replace(/\s/g, '') === 'Gmailmail:readgmail.mail.readoffoff', fam);
-  const workSignIns = await page.locator('h2:text-is("Work sign-ins") ~ p').allTextContents();
-  check('no work account is configured: the section says so, with the interim note and no Link button',
-    workSignIns.some((t) => t.includes('No work account is configured.')) && workSignIns.some((t) => t.includes('Linking returns in a later update.'))
-      && (await page.locator('a[href^="/owner/link/start"]').count()) === 0, workSignIns);
+  const addHint = ((await page.locator('#add-account-hint').textContent()) ?? '').trim();
+  check('no provider app yet: the Accounts page points to Provider apps first and offers no sign-in link',
+    addHint.includes('Provider apps') && (await page.locator('a[href^="/owner/link/start"]').count()) === 0
+      && (await page.locator('h2:text-is("Work sign-ins")').count()) === 0, addHint);
   const allow = await page.locator('h3:text-is("Outbound allowlist") + ul li').allTextContents();
   check('outbound allowlist shows owner@icloud.com', allow.length === 1 && allow[0] === 'owner@icloud.com', allow);
   const removedMail = await page.locator('#mail-remove').getAttribute('data-mail-remove');
@@ -569,6 +580,146 @@ try {
   check('replaying the earlier "Turn ON" form (spent action token) → 409 and the kill switch stays off',
     replay.status === 409 && replay.text.includes('already submitted') && a.status === 401, { replay: replay.status, mcp: a.status });
   check('after OFF: /mcp without a token is back to 401', a.status === 401, a.status);
+
+  // ============================================================================================ 3f. settings (S2)
+  // Every settings change goes through the confirm page (POST /owner/settings/plan); a change that lets Claude do more is
+  // confirmed with the passkey (the virtual authenticator answers the step-up), a restricting one is saved without it.
+  step('3f. Settings: a provider app, an account, switches off and on, the allowlist, the change log and undo');
+  await budget(24);
+  const planUrl = `${ORIGIN}/owner/settings/plan`;
+  const direction = () => page.locator('#plan-direction').getAttribute('data-direction');
+  /** Optional (not a check): with OWNER_FLOWS_DUMP=<dir>, saves the page as shown now (its markup after its own script ran). */
+  const dumpPage = async (name) => {
+    if (process.env.OWNER_FLOWS_DUMP) writeFileSync(path.join(process.env.OWNER_FLOWS_DUMP, `${name}.html`), await page.content());
+  };
+  /** Submits the confirm page's form (the passkey is answered by the virtual authenticator when asked) and waits for `to`. */
+  async function confirmPlan(to) {
+    await page.click('#confirm-change button[type="submit"]');
+    await page.waitForURL(`${ORIGIN}${to}`, { timeout: 20_000 });
+  }
+  await goto(PANEL.apps);
+  check('Provider apps: the exact redirect address to register, with a Copy button, and a how-to per provider',
+    (await page.locator('#redirect-uri').textContent()) === `${ORIGIN}/owner/link/callback` && (await page.locator('button[data-copy="redirect-uri"]').count()) === 1
+      && (await page.locator('#howto-google, #howto-microsoft').count()) === 2, await page.locator('#redirect-uri').textContent());
+  if (HAS_LINK_KEY) {
+    await page.fill('#add-google-app input[name="clientId"]', '1234567890-browsercheck.apps.googleusercontent.com');
+    await page.fill('#add-google-app input[name="secret"]', APP_SECRET);
+    await page.click('#add-google-app button[type="submit"]');
+    await page.waitForURL(planUrl);
+    check('adding an app shows the confirm page first: it lets Claude do more (passkey), and the secret is not in the page',
+      (await direction()) === 'widen' && !(await page.content()).includes(APP_SECRET), await direction());
+    await dumpPage('confirm-add-app');
+    await page.fill('#confirm-change input[name="secret"]', APP_SECRET);
+    await confirmPlan('/owner/apps?notice=settings-applied');
+    check('the app is saved after the passkey; its secret shows only as "Stored on …", never itself',
+      ((await page.locator('[data-secret="stored"]').first().textContent()) ?? '').startsWith('Stored on ') && !(await page.content()).includes(APP_SECRET));
+    await dumpPage('apps-with-app');
+
+    await budget(16);
+    await goto('/owner/account?new=1');
+    await dumpPage('account-new');
+    const boxes =await page.locator('#add-account-form input[type="checkbox"]').evaluateAll((els) => Object.fromEntries(els.map((e) => [e.name, e.checked])));
+    check('a new account starts with everything on (read-only and draft-only off) and says that sends to others become drafts',
+      boxes.enabled && boxes.read && boxes.write && boxes.send && !boxes.readOnly && !boxes.draftOnly && (await page.locator('#drafts-note').count()) === 1, boxes);
+    await page.fill('#add-account-form input[name="label"]', 'Browser check');
+    await page.click('#add-account-form button[type="submit"]');
+    await page.waitForURL(planUrl);
+    check('adding an account lets Claude do more: the confirm page asks for the passkey', (await direction()) === 'widen', await direction());
+    await dumpPage('confirm-add-account');
+    await confirmPlan('/owner/accounts?notice=settings-applied');
+    await dumpPage('accounts-with-account');
+    const card = '[data-manage="browser-check"]';
+    check('the new account is listed with a Sign in link (to the provider, through /owner/link/start)',
+      (await page.locator(`${card} a[data-signin="full"]`).count()) === 1, await page.locator(card).count());
+    const through = (await page.locator(`${card} p.sub`).first().textContent()) ?? '';
+    check('the app it signs in through is named once, never "Google · Google" (S2 fix pass A-10)', through.startsWith('Signs in through: ') && !through.includes('Google · Google'), through);
+    const articleText = (await page.locator('article[data-account="browser-check"]').textContent()) ?? '';
+    check('a new account says it is not signed in yet in one sentence, calmly, with one vocabulary (no "linked")',
+      articleText.split('normal for a new account').length === 2 && articleText.includes('Not signed in yet') && !/linked|Needs attention/i.test(articleText), articleText.slice(0, 200));
+    await goto(PANEL.apps);
+    check('Provider apps with a LINKED_TOKEN_KEY set: no key warning; the how-tos name the verified provider facts',
+      (await page.locator('#token-key-missing').count()) === 0
+        && ((await page.locator('#howto-microsoft').textContent()) ?? '').includes('not the Secret ID')
+        && ((await page.locator('#howto-google').textContent()) ?? '').includes('OAuth client'), await page.locator('#token-key-missing').count());
+    await goto(PANEL.accounts);
+
+    await page.click(`${card} form:has(input[name="edit"][value="account-switches"]) button`);
+    await page.waitForURL(planUrl);
+    check('switching the account off is restricting: no passkey is asked', (await direction()) === 'narrow', await direction());
+    await confirmPlan('/owner/accounts?notice=settings-applied');
+    check('switched off: the account says so and offers Switch on',
+      ((await page.locator(`${card} [data-switches]`).textContent()) ?? '').startsWith('Switched off') && (await page.locator(`${card} button:text-is("Switch on")`).count()) === 1);
+    await page.click(`${card} form:has(input[name="edit"][value="account-switches"]) button`);
+    await page.waitForURL(planUrl);
+    check('switching it on again lets Claude do more: the passkey is asked', (await direction()) === 'widen', await direction());
+    await confirmPlan('/owner/accounts?notice=settings-applied');
+    check('switched on again', (await page.locator(`${card} button:text-is("Switch off")`).count()) === 1);
+
+    // Remove it again (so the later account checks see only iCloud): restricting, then the clean-up step.
+    await budget(10);
+    await goto('/owner/account?id=browser-check');
+    await dumpPage('account-edit');
+    await page.click('form:has(input[name="edit"][value="account-remove"]) button');
+    await page.waitForURL(planUrl);
+    check('removing an account is restricting (no passkey)', (await direction()) === 'narrow', await direction());
+    check('the removal\'s confirm page says that a clean-up step follows and what it deletes (S2 fix pass A-10)',
+      ((await page.locator('#plan-removal').textContent()) ?? '').includes('stored sign-in'), await page.locator('#plan-removal').count());
+    await dumpPage('confirm-remove-account');
+    await page.click('#confirm-change button[type="submit"]');
+    await page.waitForSelector('#cleanup-form');
+    await page.click('#cleanup-form button[type="submit"]');
+    await page.waitForSelector('#cleaned');
+    check('the clean-up step deletes what was stored for the removed account and says what it deleted',
+      ((await page.locator('#cleaned').textContent()) ?? '').includes('browser-check'), await page.locator('#cleaned').textContent());
+  } else {
+    check('start-worker.sh puts a LINKED_TOKEN_KEY in bridge.env (needed to store a provider app secret and an account sign-in)', false,
+      'the provider-app and account steps were skipped');
+  }
+
+  // iCloud's write switch off (restricting) and on (passkey): no provider app needed.
+  await budget(12);
+  await goto('/owner/account?id=icloud');
+  await page.uncheck('#icloud-switches-form input[name="write"]');
+  await page.click('#icloud-switches-form button[type="submit"]');
+  await page.waitForURL(planUrl);
+  check('iCloud: switching writing off is restricting, and the confirm page lists what changes',
+    (await direction()) === 'narrow' && (await page.locator('#plan-lines tbody tr').count()) >= 1, await direction());
+  await confirmPlan('/owner/accounts?notice=settings-applied');
+  await goto('/owner/account?id=icloud');
+  check('iCloud writing is off', !(await page.isChecked('#icloud-switches-form input[name="write"]')));
+  await page.check('#icloud-switches-form input[name="write"]');
+  await page.click('#icloud-switches-form button[type="submit"]');
+  await page.waitForURL(planUrl);
+  check('iCloud: switching writing on again lets Claude do more (passkey)', (await direction()) === 'widen', await direction());
+  await confirmPlan('/owner/accounts?notice=settings-applied');
+
+  // The allowlist: remove the one address (restricting), look at the change log, then undo it there (passkey).
+  await budget(16);
+  await goto(PANEL.policy);
+  check('Policy: the send allowlist starts as the deployment\'s, owner@icloud.com',
+    JSON.stringify(await page.locator('#allowlist li code').allTextContents()) === JSON.stringify(['owner@icloud.com']), await page.locator('#allowlist li code').allTextContents());
+  await page.click('#allowlist li:has(code:text-is("owner@icloud.com")) button');
+  await page.waitForURL(planUrl);
+  check('removing an address is restricting: no passkey', (await direction()) === 'narrow', await direction());
+  await confirmPlan('/owner/policy?notice=settings-applied');
+  check('the allowlist is empty now: every email becomes a draft', ((await page.locator('#allowlist').textContent()) ?? '').startsWith('Empty'));
+  await tab('Changes').click();
+  await page.waitForURL(`${ORIGIN}${PANEL.changes}`);
+  const changeRows = await page.locator('#changes tbody tr').count();
+  check('the change log lists every change, newest first, with Undo on the newest',
+    changeRows >= 3 && (await page.locator('#changes tbody tr').first().locator('button:text-is("Undo")').count()) === 1, changeRows);
+  await page.locator('#changes tbody tr').first().locator('a:text-is("Details")').click();
+  await page.waitForSelector('#change-details');
+  check('a change\'s details read as before and after: the removed address is in the "before" column',
+    (await page.locator('#diff td.before').allTextContents()).some((t) => t.includes('owner@icloud.com')));
+  await goto(PANEL.changes);
+  await page.locator('#changes tbody tr').first().locator('button:text-is("Undo")').click();
+  await page.waitForURL(planUrl);
+  check('undoing the removal lets Claude send to that address again: the passkey is asked', (await direction()) === 'widen', await direction());
+  await confirmPlan('/owner/changes?notice=settings-applied');
+  await goto(PANEL.policy);
+  check('after undo the allowlist has owner@icloud.com again',
+    JSON.stringify(await page.locator('#allowlist li code').allTextContents()) === JSON.stringify(['owner@icloud.com']));
 
   // ============================================================================================ 5a. unarmed authorize
   step('5a. NEG authorize without arming');

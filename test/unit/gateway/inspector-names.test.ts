@@ -6,11 +6,13 @@
 // The declarations are read through the registry module (CONNECTOR_DECLS), so a connector added there is covered without
 // editing this file. No name is pending any more: `vcard-contact`, which the CardDAV declarations name, shipped with D4c-contacts
 // (the PENDING list below is empty and must stay so: a name may be listed there only until its inspector is registered).
+// S2: the REST mail write routes name the six inspectors of src/gateway/inspectors/rest-mail.ts, registered with them.
 import { describe, expect, it } from 'vitest';
 import { icsParticipantsInspector } from '../../../src/categories/calendar/inspect';
 import { vcardContactInspector } from '../../../src/categories/contacts/inspect';
 import type { ConnectorManifestDecl, RouteSpec } from '../../../src/gateway/contract';
 import { createInspectorRegistry, INSPECTORS } from '../../../src/gateway/inspect';
+import { REST_MAIL_INSPECTOR_IDS, REST_MAIL_INSPECTORS } from '../../../src/gateway/inspectors/rest-mail';
 import { CONNECTOR_DECLS } from '../../../src/gateway/registry';
 
 /** Names a declaration uses before their inspector ships, with the step that ships it. Nothing else may be here. */
@@ -61,10 +63,22 @@ describe('inspector names in real connector declarations', () => {
     }
   });
 
-  it('the calendar and contacts inspector exports alone satisfy every name in use (a registry built from them here)', () => {
-    const local = new Set(createInspectorRegistry([icsParticipantsInspector, vcardContactInspector]).ids);
-    const calendarNames = new Set(USES.filter((u) => !(u.name in PENDING)).map((u) => u.name));
-    for (const n of calendarNames) expect(local.has(n), n).toBe(true);
-    expect([...calendarNames].sort()).toEqual(['ics-participants', 'vcard-contact']);
+  it('the calendar, contacts and REST mail inspector exports alone satisfy every name in use (a registry built from them here)', () => {
+    const local = new Set(createInspectorRegistry([icsParticipantsInspector, vcardContactInspector, ...REST_MAIL_INSPECTORS]).ids);
+    const names = new Set(USES.filter((u) => !(u.name in PENDING)).map((u) => u.name));
+    for (const n of names) expect(local.has(n), n).toBe(true);
+    expect([...names].sort()).toEqual([
+      'gmail-draft-create', 'gmail-empty-body', 'gmail-modify', 'graph-draft-mime', 'graph-flags-patch', 'graph-move', 'ics-participants', 'vcard-contact',
+    ]);
+  });
+
+  it('S2: each REST mail write route names its inspector, and every REST mail inspector is used by exactly the routes listed', () => {
+    const mail = USES.filter((u) => u.connector === 'graph-mail' || u.connector === 'gmail-mail').map((u) => `${u.connector} ${u.route} ${u.via} ${u.name}`).sort();
+    expect(mail).toEqual([
+      'gmail-mail draft-create inspect gmail-draft-create', 'gmail-mail message-modify inspect gmail-modify', 'gmail-mail message-trash inspect gmail-empty-body',
+      'graph-mail draft-create inspect graph-draft-mime', 'graph-mail message-flags inspect graph-flags-patch', 'graph-mail message-move inspect graph-move',
+    ]);
+    expect([...REST_MAIL_INSPECTOR_IDS].sort()).toEqual([...new Set(USES.filter((u) => u.name.startsWith('g')).map((u) => u.name))].sort());
+    for (const id of REST_MAIL_INSPECTOR_IDS) expect(INSPECTORS.ids, id).toContain(id);
   });
 });

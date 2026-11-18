@@ -4,11 +4,13 @@ import { normalizeAddress } from './address';
 import type { Env } from './env';
 import { ID_PATTERNS } from './ids';
 import { secretPresent, secretStrength } from './secrets';
+import type { SettingsProblem, SettingsSnapshot, SettingsView } from '../settings/doc';
 
 export type Family = 'mail.read' | 'mail.write' | 'mail.send' | 'calendar.read' | 'calendar.write' | 'contacts.read' | 'contacts.write'
-  // Linked work mail accounts (read-only, DESIGN §14): Microsoft 365 through Microsoft Graph, Gmail through the Gmail API.
+  // Google and Microsoft mail accounts (Run 2, S2): no deployment variable; withSettings derives them from the panel's
+  // accounts (kept as families so the tool listing order is unchanged).
   | 'm365.mail.read' | 'gmail.mail.read';
-/** A linked work mail provider (DESIGN §14). */
+/** A REST mail provider family key (kept for the listing order and the tool groups). */
 export type LinkedProvider = 'm365' | 'gmail';
 export const LINKED_PROVIDERS: readonly LinkedProvider[] = Object.freeze(['m365', 'gmail'] as const);
 /** The read family of each linked provider. */
@@ -22,19 +24,30 @@ export type ConfigProblem = 'hostname_invalid' | 'mail_address_invalid' | 'imap_
   | 'limit_send_per_day_invalid' | 'limit_drafts_per_day_invalid' | 'limit_mail_updates_per_day_invalid'
   | 'limit_mail_trash_per_day_invalid' | 'limit_calendar_writes_per_day_invalid' | 'limit_contact_writes_per_day_invalid'
   | 'limit_deletes_per_day_invalid'
-  // Linked work mail accounts (§14): a provider's identity/app variables incomplete or malformed, its OAuth client secret
-  // absent, or LINKED_TOKEN_KEY (seals the stored refresh tokens) absent or weak while a provider is configured.
-  | 'm365_config_invalid' | 'm365_client_secret_missing' | 'gmail_config_invalid' | 'gmail_client_secret_missing'
-  | 'linked_token_key_missing';
+  // LINKED_TOKEN_KEY (seals the stored refresh tokens) absent or weak while the panel declares a Google or Microsoft
+  // account (raised by withSettings).
+  | 'linked_token_key_missing'
+  // PANEL_SETTINGS set to something other than "on", "off" or empty: the stored settings still apply (as "on").
+  | 'panel_settings_invalid';
 
-/** Microsoft 365: the work address, the Entra tenant (GUID or verified domain) and the app registration's client ID. */
-export interface M365Config { address: string; tenant: string; clientId: string; hasSecret: boolean }
-/** Gmail (Google Workspace): the work address and the Google OAuth web client's ID. */
-export interface GmailConfig { address: string; clientId: string; hasSecret: boolean }
-export interface LinkedConfig {
-  m365: M365Config | null; gmail: GmailConfig | null;
-  /** LINKED_TOKEN_KEY is set and strong (the SETUP_TOKEN rule). */
-  hasKey: boolean;
+/**
+ * The deployment's legacy ceilings over the panel's lists (Run 2 decision D: until S5 the iCloud variables remain a
+ * restricting layer). null = the variable is absent, so the panel list applies alone.
+ *  - outboundAllowlist: OUTBOUND_ALLOWLIST present, even empty (= nobody); invalid = nobody.
+ *  - writableSharedCalendars: CALENDAR_WRITE_SHARED present, even empty (= none): its valid entries.
+ */
+export interface LegacyCeilings {
+  readonly outboundAllowlist: readonly string[] | null;
+  readonly writableSharedCalendars: readonly string[] | null;
+}
+
+/** The panel settings a Config was overlaid with (withSettings). */
+export interface PanelOverlay {
+  readonly rev: number;
+  readonly source: 'store' | 'unavailable';
+  /** The validated sections: null = missing (deployment values), else validated or fail-closed. */
+  readonly view: SettingsView;
+  readonly problems: readonly SettingsProblem[];
 }
 
 export interface Config {
@@ -44,10 +57,10 @@ export interface Config {
   dav: { user: string } | null;
   hasApplePassword: boolean;
   flags: Readonly<Record<Family, boolean>>; effective: Readonly<Record<Family, boolean>>;
-  allowlist: ReadonlySet<string>;           // normalized lowercase
+  allowlist: ReadonlySet<string>;           // normalized lowercase; with a panel `policy` section: the panel list ∩ the legacy ceiling
   selfAddresses: ReadonlySet<string>;       // MAIL_ADDRESS, DAV_USERNAME, and — when MAIL_ADDRESS's domain is icloud.com, me.com
                                             // or mac.com — the same local part @icloud.com, @me.com and @mac.com
-  calendarWriteShared: ReadonlySet<string>; // valid CalendarIds
+  calendarWriteShared: ReadonlySet<string>; // valid CalendarIds; with a panel `policy` section: the panel list ∩ the legacy ceiling
   timeZone: string;
   oauth: {
     mode: 'own' | 'cimd';
@@ -61,15 +74,13 @@ export interface Config {
             calendarWritesPerDay: DailyCap; contactWritesPerDay: DailyCap; deletesPerDay: DailyCap };
   imapMaxConnections: 1 | 2 | 3;
   mailboxOverrides: Readonly<Partial<Record<MailboxRole, string>>>;
-  /** Linked work mail accounts (§14). A provider is null when it is not configured (or its variables are invalid). */
-  linked: Readonly<LinkedConfig>;
+  /** LINKED_TOKEN_KEY is set and strong (the SETUP_TOKEN rule): Google and Microsoft accounts need it. */
+  linkedTokenKeyStrong: boolean;
+  /** The deployment variables still limiting the panel's lists (see LegacyCeilings). */
+  legacyCeilings: LegacyCeilings;
+  /** null: no stored settings applied (parseConfig, an empty document, PANEL_SETTINGS=off); else what withSettings applied. */
+  panel: PanelOverlay | null;
   problems: readonly ConfigProblem[];
-}
-
-/** Whether the owner can link `p` now: its variables are valid, and its client secret and LINKED_TOKEN_KEY are set. */
-export function isLinkable(cfg: Pick<Config, 'linked'>, p: LinkedProvider): boolean {
-  const a = cfg.linked[p];
-  return a !== null && a.hasSecret && cfg.linked.hasKey;
 }
 
 /** One optional per-day action cap: `null` = no cap configured; a number = that many per UTC day (0 = none allowed). */
@@ -98,11 +109,11 @@ export const FAMILIES: readonly Family[] = Object.freeze([
   'm365.mail.read', 'gmail.mail.read',
 ] as const);
 
-const FLAG_VARS: Readonly<Record<Family, keyof Env>> = {
+/** Each family's deployment switch; the two REST mail families have none (withSettings derives them). */
+const FLAG_VARS: Readonly<Partial<Record<Family, keyof Env>>> = {
   'mail.read': 'CAP_MAIL_READ', 'mail.write': 'CAP_MAIL_WRITE', 'mail.send': 'CAP_MAIL_SEND',
   'calendar.read': 'CAP_CALENDAR_READ', 'calendar.write': 'CAP_CALENDAR_WRITE',
   'contacts.read': 'CAP_CONTACTS_READ', 'contacts.write': 'CAP_CONTACTS_WRITE',
-  'm365.mail.read': 'CAP_M365_MAIL_READ', 'gmail.mail.read': 'CAP_GMAIL_MAIL_READ',
 };
 
 /** An Entra ID GUID (tenant or application id). */
@@ -146,6 +157,19 @@ export function isValidTimeZone(tz: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * PANEL_SETTINGS, the break-glass switch (Run 2): "off" (trimmed, any case) ignores the stored settings document entirely
+ * (deployment values only, no panel accounts). Absent, empty or "on" applies it; any other value applies it too and is
+ * reported as `panel_settings_invalid`, so a typo never silently drops the panel's restrictions. Pure and cheap.
+ */
+export function parsePanelSettings(v: unknown): { off: boolean; invalid: boolean } {
+  if (v === undefined || v === null) return { off: false, invalid: false };
+  if (typeof v !== 'string') return { off: false, invalid: true };
+  const t = v.trim().toLowerCase();
+  if (t === 'off') return { off: true, invalid: false };
+  return { off: false, invalid: t !== '' && t !== 'on' };
 }
 
 /**
@@ -336,7 +360,10 @@ export function parseConfig(env: Env): Config {
   const e = env as unknown as Record<string, unknown>;
 
   const flags = {} as Record<Family, boolean>;
-  for (const f of FAMILIES) flags[f] = e[FLAG_VARS[f]] === 'true';
+  for (const f of FAMILIES) {
+    const variable = FLAG_VARS[f];
+    flags[f] = variable !== undefined && e[variable] === 'true';
+  }
   const anyMail = flags['mail.read'] || flags['mail.write'] || flags['mail.send'];
   const anyDav = flags['calendar.read'] || flags['calendar.write'] || flags['contacts.read'] || flags['contacts.write'];
 
@@ -390,12 +417,11 @@ export function parseConfig(env: Env): Config {
     else problem('timezone_invalid');
   }
 
-  // Outbound allowlist: absent → [MAIL_ADDRESS]; present and empty → []; any invalid entry → [] + problem.
+  // Outbound allowlist, an optional legacy ceiling since Run 2 S2: absent → [] (nobody; the panel's policy section sets the
+  // list); present and empty → []; any invalid entry → [] + problem.
   const allowlist = new Set<string>();
   const rawAllow = e.OUTBOUND_ALLOWLIST;
-  if (typeof rawAllow !== 'string') {
-    if (mailAddress !== null) allowlist.add(mailAddress);
-  } else if (rawAllow.trim().length > 0) {
+  if (typeof rawAllow === 'string' && rawAllow.trim().length > 0) {
     const entries = rawAllow.split(',');
     const parsed: string[] = [];
     let ok = true;
@@ -478,42 +504,18 @@ export function parseConfig(env: Env): Config {
 
   if (e.RL_MCP === undefined || e.RL_MCP === null || e.RL_AUTH === undefined || e.RL_AUTH === null) problem('ratelimit_binding_missing');
 
-  // Linked work mail accounts (§14). A provider counts as configured once any of its variables is set (or its switch is
-  // on); then all of them must be valid, else it is null and `<provider>_config_invalid` is raised.
-  const hasKey = secretStrength(env, 'LINKED_TOKEN_KEY') === 'strong';
-  let m365: M365Config | null = null;
-  {
-    const rawAddr = opt(e.M365_MAIL_ADDRESS);
-    const rawTenant = opt(e.M365_TENANT_ID)?.toLowerCase();
-    const rawClient = opt(e.M365_CLIENT_ID);
-    if (rawAddr !== undefined || rawTenant !== undefined || rawClient !== undefined || flags['m365.mail.read']) {
-      const address = rawAddr === undefined ? null : normalizeAddress(rawAddr);
-      const tenant = rawTenant !== undefined && !SHARED_AUTHORITIES.has(rawTenant)
-        && (GUID_RE.test(rawTenant) || parseHostname(rawTenant) !== null) ? rawTenant : null;
-      const clientId = rawClient !== undefined && GUID_RE.test(rawClient) ? rawClient.toLowerCase() : null;
-      if (address === null || tenant === null || clientId === null) problem('m365_config_invalid');
-      else m365 = { address, tenant, clientId, hasSecret: secretPresent(env, 'M365_CLIENT_SECRET') };
-    }
-  }
-  let gmail: GmailConfig | null = null;
-  {
-    const rawAddr = opt(e.GMAIL_ADDRESS);
-    const rawClient = opt(e.GMAIL_CLIENT_ID);
-    if (rawAddr !== undefined || rawClient !== undefined || flags['gmail.mail.read']) {
-      const address = rawAddr === undefined ? null : normalizeAddress(rawAddr);
-      const clientId = rawClient !== undefined && GOOGLE_CLIENT_ID_RE.test(rawClient) ? rawClient : null;
-      if (address === null || clientId === null) problem('gmail_config_invalid');
-      else gmail = { address, clientId, hasSecret: secretPresent(env, 'GMAIL_CLIENT_SECRET') };
-    }
-  }
-  if (m365 !== null && !m365.hasSecret) problem('m365_client_secret_missing');
-  if (gmail !== null && !gmail.hasSecret) problem('gmail_client_secret_missing');
-  if ((m365 !== null || gmail !== null) && !hasKey) problem('linked_token_key_missing');
-  const linked: LinkedConfig = {
-    m365: m365 === null ? null : Object.freeze(m365), gmail: gmail === null ? null : Object.freeze(gmail), hasKey,
-  };
-  effective['m365.mail.read'] = flags['m365.mail.read'] && isLinkable({ linked }, 'm365');
-  effective['gmail.mail.read'] = flags['gmail.mail.read'] && isLinkable({ linked }, 'gmail');
+  // Google and Microsoft accounts are declared on the panel (withSettings); the deployment holds only the sealing key.
+  const linkedTokenKeyStrong = secretStrength(env, 'LINKED_TOKEN_KEY') === 'strong';
+  effective['m365.mail.read'] = false;
+  effective['gmail.mail.read'] = false;
+  if (parsePanelSettings(e.PANEL_SETTINGS).invalid) problem('panel_settings_invalid');
+
+  // The legacy ceilings over the panel's lists (decision D). A variable that is PRESENT is a ceiling, even when empty
+  // (present and empty = nobody, none), for both lists alike.
+  const legacyCeilings: LegacyCeilings = Object.freeze({
+    outboundAllowlist: typeof rawAllow === 'string' ? Object.freeze([...allowlist]) : null,
+    writableSharedCalendars: typeof e.CALENDAR_WRITE_SHARED === 'string' ? Object.freeze([...calendarWriteShared]) : null,
+  });
 
   return Object.freeze({
     hostname: hostname ?? '', origin, resource,
@@ -533,7 +535,9 @@ export function parseConfig(env: Env): Config {
     limits: Object.freeze(limits),
     imapMaxConnections,
     mailboxOverrides: Object.freeze(mailboxOverrides),
-    linked: Object.freeze(linked),
+    linkedTokenKeyStrong,
+    legacyCeilings,
+    panel: null,
     problems: Object.freeze(problems),
   });
 }
@@ -544,8 +548,7 @@ export const CONFIG_VARS = [
   'CAP_CONTACTS_READ', 'CAP_CONTACTS_WRITE', 'OAUTH_CLIENT_MODE', 'OAUTH_EXTRA_REDIRECT_URI', 'IP_ALLOWLIST_MODE',
   'IP_ALLOWLIST_EXTRA', 'LIMIT_SEND_PER_DAY', 'LIMIT_DRAFTS_PER_DAY', 'LIMIT_MAIL_UPDATES_PER_DAY', 'LIMIT_MAIL_TRASH_PER_DAY',
   'LIMIT_CALENDAR_WRITES_PER_DAY', 'LIMIT_CONTACT_WRITES_PER_DAY', 'LIMIT_DELETES_PER_DAY', 'IMAP_MAX_CONNECTIONS',
-  'MAILBOX_OVERRIDES', 'BRIDGE_DISABLED', 'CAP_M365_MAIL_READ', 'CAP_GMAIL_MAIL_READ', 'M365_MAIL_ADDRESS', 'M365_TENANT_ID',
-  'M365_CLIENT_ID', 'GMAIL_ADDRESS', 'GMAIL_CLIENT_ID',
+  'MAILBOX_OVERRIDES', 'BRIDGE_DISABLED', 'PANEL_SETTINGS',
 ] as const;
 
 /** Memo key: every var value plus secret presence (and SETUP_TOKEN strength) and rate-limit binding presence. No secret value. */
@@ -554,7 +557,7 @@ export function configKey(env: Env): string {
   const vars = CONFIG_VARS.map((k) => (typeof e[k] === 'string' ? e[k] : null));
   const pw = secretPresent(env, 'APPLE_APP_PASSWORD');
   const st = secretStrength(env, 'SETUP_TOKEN');
-  const linked = [secretPresent(env, 'M365_CLIENT_SECRET'), secretPresent(env, 'GMAIL_CLIENT_SECRET'), secretStrength(env, 'LINKED_TOKEN_KEY')];
+  const linked = secretStrength(env, 'LINKED_TOKEN_KEY');
   return JSON.stringify([vars, pw, st, e.RL_MCP != null, e.RL_AUTH != null, linked]);
 }
 
@@ -567,4 +570,89 @@ export function getConfig(env: Env): Config {
   const cfg = parseConfig(env);
   memo = { key, cfg };
   return cfg;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The panel settings overlay (Run 2, S2)
+
+/** Overlaid Config → the deployment Config it was built from. */
+const BASE_OF = new WeakMap<Config, Config>();
+/** Deployment Config → (validated view → overlaid Config): one object per (cfg, revision), so the per-Config memos downstream
+ *  (getGatewayConfigFor) keep working. A view object is reused by loadSettings for as long as the revision is. */
+const OVERLAYS = new WeakMap<Config, WeakMap<SettingsView, { rev: number; source: string; problems: readonly SettingsProblem[]; cfg: Config }>>();
+
+/** The deployment Config `cfg` was overlaid from (itself when it is not an overlay). */
+export function baseConfigOf(cfg: Config): Config {
+  return BASE_OF.get(cfg) ?? cfg;
+}
+
+function viewIsEmpty(v: SettingsView): boolean {
+  return v.apps === null && v.accounts === null && v.icloud === null && v.policy === null;
+}
+
+/**
+ * `cfg` with the stored settings `snap` applied (once per request, src/mcp/handler.ts). Overlaying an overlay starts from
+ * its deployment Config. Returns the deployment Config ITSELF (the very same object) when nothing applies: PANEL_SETTINGS
+ * off, or no section present (rev 0 with an empty document, or a document without the four sections). Otherwise a new
+ * frozen Config (memoized per deployment Config and view) with:
+ *  - `panel`: the revision, source, validated view and problems;
+ *  - with a `policy` section: `allowlist` = the panel's global list ∩ legacyCeilings.outboundAllowlist (when not null) and
+ *    `calendarWriteShared` = the panel's calendars ∩ legacyCeilings.writableSharedCalendars (when not null);
+ *  - the two REST mail families: on iff an enabled panel account uses an app of that provider, LINKED_TOKEN_KEY is strong
+ *    and CAP_MAIL_READ is on (the deployment mail switches stay ceilings for every mail account);
+ *  - `linked_token_key_missing` when a panel account exists without a strong LINKED_TOKEN_KEY.
+ * Accounts, apps, iCloud switches and daily caps reach the gateway model through `panel` (buildGatewayConfig). Never throws.
+ */
+export function withSettings(cfg: Config, snap: SettingsSnapshot): Config {
+  const base = baseConfigOf(cfg);
+  if (snap.source === 'off') return base;
+  const view = snap.view;
+  if (view === null || typeof view !== 'object' || viewIsEmpty(view)) return base;
+  let perBase = OVERLAYS.get(base);
+  if (perBase === undefined) {
+    perBase = new WeakMap();
+    OVERLAYS.set(base, perBase);
+  }
+  const hit = perBase.get(view);
+  if (hit !== undefined && hit.rev === snap.rev && hit.source === snap.source && hit.problems === snap.problems) return hit.cfg;
+
+  let allowlist = base.allowlist;
+  let calendarWriteShared = base.calendarWriteShared;
+  const policy = view.policy;
+  if (policy !== null) {
+    const ceiling = base.legacyCeilings.outboundAllowlist;
+    const list = new Set<string>();
+    for (const a of policy.outboundAllowlist) if (ceiling === null || ceiling.includes(a)) list.add(a);
+    allowlist = list;
+    const calCeiling = base.legacyCeilings.writableSharedCalendars;
+    const cals = new Set<string>();
+    for (const id of policy.writableSharedCalendars) if (calCeiling === null || calCeiling.includes(id)) cals.add(id);
+    calendarWriteShared = cals;
+  }
+
+  const flags = { ...base.flags } as Record<Family, boolean>;
+  const effective = { ...base.effective } as Record<Family, boolean>;
+  const accounts = view.accounts ?? [];
+  const apps = view.apps ?? {};
+  const uses = (provider: 'microsoft' | 'google'): boolean => accounts.some((a) =>
+    a.enabled === true && Object.hasOwn(apps, a.app) && apps[a.app]?.provider === provider);
+  for (const [family, provider] of [['m365.mail.read', 'microsoft'], ['gmail.mail.read', 'google']] as const) {
+    const any = uses(provider);
+    flags[family] = any;
+    effective[family] = any && base.linkedTokenKeyStrong && base.flags['mail.read'] === true;
+  }
+  const problems = [...base.problems];
+  if (accounts.length > 0 && !base.linkedTokenKeyStrong && !problems.includes('linked_token_key_missing')) problems.push('linked_token_key_missing');
+
+  const source: 'store' | 'unavailable' = snap.source === 'store' ? 'store' : 'unavailable';
+  const out: Config = Object.freeze({
+    ...base,
+    flags: Object.freeze(flags), effective: Object.freeze(effective),
+    allowlist, calendarWriteShared,
+    panel: Object.freeze({ rev: snap.rev, source, view, problems: Object.freeze([...snap.problems]) }),
+    problems: Object.freeze(problems),
+  });
+  BASE_OF.set(out, base);
+  perBase.set(view, { rev: snap.rev, source: snap.source, problems: snap.problems, cfg: out });
+  return out;
 }

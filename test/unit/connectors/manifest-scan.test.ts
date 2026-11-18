@@ -108,8 +108,17 @@ const FORBIDDEN_PATH: readonly RegExp[] = [
   /sendmail/i, /\/send(?![a-z])/i, /\/send\b/i, /permanentdelete/i, /mailboxsettings/i, /messagerules/i, /inboxrules/i, /\/settings/i, /\/acl/i,
   /subscription/i, /forward/i, /delegat/i, /sendas/i, /\/filters/i, /\/rules/i, /permission/i, /\/share/i, /sharing/i, /batchdelete/i,
   /\/delete(?![a-z])/i, /\/batch/i, /\/import/i, /\/watch/i, /\/stop/i,
+  // S2: no untrash (trash is one-way through the gateway) and no upload endpoint (no attachments are composed).
+  /untrash/i, /\/upload\//i, /createuploadsession/i,
 ];
 const MAIL_DAV_METHODS = { mail: ['GET'], dav: ['PROPFIND', 'REPORT', 'GET', 'PUT', 'DELETE'] } as const;
+
+/** S2 (the reviewed bearer write rule): a mail write route is admitted only as a POST or PATCH of class write with an
+ *  inspector and a body kind; a PATCH only with the flag-only inspector. */
+function reviewedBearerWrite(r: RouteSpec): boolean {
+  return (r.method === 'POST' || (r.method === 'PATCH' && r.inspect === 'graph-flags-patch')) && r.class === 'write'
+    && typeof r.inspect === 'string' && r.bodyType !== undefined;
+}
 
 /** Every SEC-109 problem of one declaration (empty when it passes). */
 function sec109Problems(id: string, d: ConnectorManifestDecl): string[] {
@@ -118,8 +127,9 @@ function sec109Problems(id: string, d: ConnectorManifestDecl): string[] {
     const src = r.path.replace(/\\/g, '');
     for (const re of FORBIDDEN_PATH) if (re.test(src)) out.push(`${id} ${r.name}: path reaches a forbidden endpoint (${re.source})`);
     if (d.category === 'mail' && r.method === 'DELETE') out.push(`${id} ${r.name}: a DELETE route on a mail connector`);
-    if (d.category === 'mail' && r.class === 'write') out.push(`${id} ${r.name}: a write route on a mail connector (P4c is read-only for REST mail)`);
-    if (d.category === 'mail' && r.method !== 'GET') out.push(`${id} ${r.name}: a ${r.method} route on a mail connector`);
+    if (d.category === 'mail' && r.method === 'PUT') out.push(`${id} ${r.name}: a PUT route on a mail connector`);
+    if (d.category === 'mail' && r.class === 'write' && !reviewedBearerWrite(r)) out.push(`${id} ${r.name}: a mail write route outside the reviewed bearer write rule`);
+    if (d.category === 'mail' && r.method !== 'GET' && !reviewedBearerWrite(r)) out.push(`${id} ${r.name}: a ${r.method} route on a mail connector`);
     if (r.method === 'DELETE' && !(r.requiresSnapshot === true && r.overwrites === true)) out.push(`${id} ${r.name}: a DELETE that is not snapshot-bound and backed up`);
     if (d.category !== 'mail' && !(MAIL_DAV_METHODS.dav as readonly string[]).includes(r.method)) out.push(`${id} ${r.name}: ${r.method} is not a method today's DAV egress sends`);
   }
@@ -130,11 +140,16 @@ function sec109Problems(id: string, d: ConnectorManifestDecl): string[] {
 describe('SEC-109: no registered manifest reaches sending, permanent deletion, settings, rules, forwarding, delegation, sharing or subscriptions', () => {
   it('every registered declaration passes', () => {
     for (const [id, d] of DECLS) expect(sec109Problems(id, d), id).toEqual([]);
-    // Every route of a mail REST connector is a GET (today's egress sends nothing else to Graph or Gmail).
+    // Every route of a mail REST connector is a GET, or (S2) one of the reviewed bearer write routes.
     for (const id of ['graph-mail', 'gmail-mail']) {
       const d = DECLS.find(([k]) => k === id)![1];
-      expect(routesOf(d).map((r) => r.method).every((m) => (MAIL_DAV_METHODS.mail as readonly string[]).includes(m)), id).toBe(true);
+      for (const r of routesOf(d)) expect((MAIL_DAV_METHODS.mail as readonly string[]).includes(r.method) || reviewedBearerWrite(r), `${id} ${r.name}`).toBe(true);
     }
+    const writes = DECLS.flatMap(([id, d]) => routesOf(d).filter((r) => r.class === 'write' && d.category === 'mail').map((r) => `${id} ${r.name}`));
+    expect(writes.sort()).toEqual([
+      'gmail-mail draft-create', 'gmail-mail message-modify', 'gmail-mail message-trash', 'graph-mail draft-create', 'graph-mail message-flags',
+      'graph-mail message-move',
+    ]);
   });
 
   it('has teeth: each forbidden shape is flagged in a synthetic declaration', () => {
@@ -155,12 +170,24 @@ describe('SEC-109: no registered manifest reaches sending, permanent deletion, s
       [graph, { path: '/gmail/v1/users/me/messages/batchDelete', method: 'POST' }], [graph, { path: '/gmail/v1/users/me/messages/(?<m>[a-f0-9]{6,32})/delete' }],
       [caldavDecl, { path: '/calendar/v3/calendars/(?<c>[a-z]{1,9})/acl' }], [caldavDecl, { path: '/[0-9]{1,20}/calendars/x.ics', method: 'DELETE', class: 'write' }],
       [caldavDecl, { path: '/[0-9]{1,20}/calendars/', method: 'POST' }],
+      // S2: a write that looks reviewed but reaches sending, untrash or an upload; an uninspected POST; a PUT; a PATCH with
+      // an inspector that is not flag-only.
+      [graph, { path: '/v1\\.0/me/messages/(?<m>[a-z]{1,9})/send', method: 'POST', class: 'write', inspect: 'graph-move', bodyType: 'empty' }],
+      [graph, { path: '/gmail/v1/users/me/messages/(?<m>[a-f0-9]{6,32})/untrash', method: 'POST', class: 'write', inspect: 'gmail-empty-body', bodyType: 'empty' }],
+      [graph, { path: '/upload/gmail/v1/users/me/messages/send', method: 'POST', class: 'write', inspect: 'gmail-draft-create', bodyType: 'json' }],
+      [graph, { path: '/v1\\.0/me/messages/(?<m>[a-z]{1,9})/createUploadSession', method: 'POST', class: 'write', inspect: 'graph-move', bodyType: 'json' }],
+      [graph, { path: '/v1\\.0/me/messages/(?<m>[a-z]{1,9})/copy', method: 'POST', class: 'write' }],
+      [graph, { path: '/gmail/v1/users/me/drafts/(?<d>[a-z0-9]{1,9})', method: 'PUT', class: 'write', inspect: 'gmail-draft-create', bodyType: 'json' }],
+      [graph, { path: '/v1\\.0/me/messages/(?<m>[a-z]{1,9})', method: 'PATCH', class: 'write', inspect: 'gmail-modify', bodyType: 'json' }],
     ];
     for (const [d, r] of flagged) expect(sec109Problems('synthetic', withRoute(d, r)).length, JSON.stringify(r)).toBeGreaterThan(0);
     expect(sec109Problems('synthetic', { ...caldavDecl, send: 'smtp' } as ConnectorManifestDecl).length).toBeGreaterThan(0);
     // And clean shapes stay clean.
-    for (const r of [{ path: '/v1\\.0/me/mailFolders/(?<f>[a-z]{1,9})/messages' }, { path: '/gmail/v1/users/me/messages/(?<m>[a-f0-9]{6,32})' }] as const) {
-      expect(sec109Problems('synthetic', withRoute(graph, r)), r.path).toEqual([]);
+    for (const r of [
+      { path: '/v1\\.0/me/mailFolders/(?<f>[a-z]{1,9})/messages' }, { path: '/gmail/v1/users/me/messages/(?<m>[a-f0-9]{6,32})' },
+      { path: '/v1\\.0/me/messages/(?<m>[a-z]{1,9})/move', method: 'POST', class: 'write', inspect: 'graph-move', bodyType: 'json' },
+    ] as const) {
+      expect(sec109Problems('synthetic', withRoute(graph, r as Partial<RouteSpec>)), r.path).toEqual([]);
     }
   });
 });

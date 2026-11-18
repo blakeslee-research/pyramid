@@ -1,9 +1,31 @@
 // The Microsoft Graph mail connector (GATEWAY-CONTRACTS C§3; D4c-mail-3 "linked mail, enforcing", recorded as built in
-// C§21.1, C§21.3 A-M9 and A-M12, C§21.4 and C§21.6). Read-only: the linked Microsoft 365 account's folders, one search page, one
-// message and one message's raw bytes for an attachment, over the declaration's routes (./manifest.ts) and nothing else.
+// C§21.1, C§21.3 A-M9 and A-M12, C§21.4 and C§21.6; S2 writes). A Microsoft account's folders, one search page, one
+// message, one message's raw bytes for an attachment or for a reply's original, and (S2) the writes: read and flag state,
+// moves (trash is a move to Deleted Items, archive a move to the `archive` well-known folder) and drafts, over the
+// declaration's routes (./manifest.ts) and nothing else.
 //
-// WHAT IT IS. The provider logic of the old Graph service (src/linked/graph.ts before it became a facade; frozen as
-// test/oracle/linked-graph-head.ts), MOVED: the folder walk (allFolders, breadth first, its request and folder bounds, the
+// WRITES (S2). `update`: one id at a time, in order: a PATCH of `isRead` and/or the nested `flag` when the change has them
+// (route message-flags), then, when a destination is set, a move with `{destinationId}` (route message-move): a
+// well-known name (inbox, archive, deleteditems, junkemail) or an opaque folder id, never Drafts, Sent Items or Outbox.
+// `newLocal` is the `id` of the move's 201 answer (null without a move). A 400 or 404 on the first move to `archive` (a
+// mailbox without the One-Click Archive folder: whether personal Outlook.com mailboxes have it is UNCONFIRMED), whether
+// the vault threw it (not_found, unsupported{m365_rejected}: the production path) or it came back as an answer, is
+// unsupported{folder_role_missing} for the whole call (review finding C-5). `saveDraft`: the base64 MIME of the
+// DRAFT-mode message composed in this call (route draft-create; a send-mode message is refused before any request);
+// local = the 201 answer's id. Sends are not here: the
+// core's graph-sendmail recipe (src/gateway/rest-send.ts) sends, and a connector never receives a send-mode message.
+// `threadRef` is not implemented: the MIME In-Reply-To and References headers are sent, and whether Outlook threads such
+// a message into the original's conversation is UNCONFIRMED. Write statuses (the connector's layer of the two-layer
+// mapping; the vault below maps first, and an error it throws reaches here by identity): 409/412 → conflict; a 5xx on
+// draft-create or a move → outcome_unknown, as is a network failure or timeout there; everything else as the read
+// statuses (linkedStatusError). Role hints: a destination typed by path (field moveTo) is resolved with the six
+// well-known reads beside the walk, so a folder that IS Drafts or Sent Items carries its role and the category refuses it;
+// a listed folder that holds several roles carries the earlier ones as roleHints. That resolution and a write's FRESH
+// listing also read the well-known Outbox afterwards (review finding C-3), whose folder takes the role `outbox`, protected
+// like Drafts and Sent; a read never reads it (its requests are today's).
+//
+// WHAT IT IS. The provider logic of the old Graph service (src/linked/graph.ts before it became a facade), MOVED: the
+// folder walk (allFolders, breadth first, its request and folder bounds, the
 // seventh level fetched and discarded), the six well-known reads and the role map (last role wins), folder resolution by
 // role keyword or by path, the message-list request (searchPath) with the client filter and the limit stop, the metadata
 // read, the parent-folder read (a not_found swallowed after its status line), the raw read (a too_large of any origin →
@@ -25,16 +47,18 @@
 // Errors raised below the connector (vault, egress, handle) are rethrown as the same object. Malformed JSON →
 // upstream_unavailable{graph_malformed}, with the vault's non-fatal UTF-8 decoding (parseJsonObject), never the kit's json().
 import { asLocal, BridgeError, defineConnector, KIT_LIMITS, linkedStatusError } from '../../gateway/kit';
-import type { ConnectorHandles, HttpResponse, LocalId } from '../../gateway/contract';
+import type { ComposedMessage, ConnectorHandles, HttpMethod, HttpResponse, LocalId } from '../../gateway/contract';
 import type {
-  MailConnector, MailContainerDto, MailContainerListDto, MailContainerRef, MailEnvelopeDto, MailFetchedDto, MailFetchOptions,
-  MailPageRequest, MailQuery, MailRole, MailSearchPageDto,
+  MailAppendedDto, MailAppendOptions, MailChange, MailConnector, MailContainerDto, MailContainerListDto, MailContainerRef,
+  MailEnvelopeDto, MailFetchedDto, MailFetchOptions, MailListOptions, MailPageRequest, MailQuery, MailRole, MailSearchPageDto,
+  MailUpdateOptions, MailUpdateOutcomeDto, MailUpdateResultDto,
 } from '../../categories/mail/dto';
 import { isFullParse } from '../../protocols/mime/parse';
 import {
-  attachmentsPath, childFoldersBase, flagsOf, FOLDER_DEPTH_MAX, folderGetPath, folderOf, folderPagePath, FOLDERS_BASE,
-  folderUrlPart, GRAPH_FOLDER_REQUESTS_MAX, GRAPH_FOLDERS_MAX, GRAPH_ROLES, headerListOf, isGraphId, isJsonObject, isoOrNull,
-  isSkip, isSkipToken, keptHeaders, listedLocal, messageFullPath, messageMetaPath, messageRawPath, pageTokenOf, parseJsonObject,
+  attachmentsPath, childFoldersBase, createdIdOf, draftMimeBody, flagsBody, flagsOf, FOLDER_DEPTH_MAX, folderGetPath, folderOf,
+  folderPagePath, FOLDERS_BASE, folderUrlPart, GRAPH_DRAFT_CREATE_PATH, GRAPH_FOLDER_REQUESTS_MAX, GRAPH_FOLDERS_MAX, GRAPH_OUTBOX_WELL_KNOWN, GRAPH_ROLES,
+  headerListOf, isGraphId, isJsonObject, isoOrNull, isSkip, isSkipToken, keptHeaders, listedLocal, messageFlagsPath,
+  messageFullPath, messageMetaPath, messageMovePath, messageRawPath, moveBody, moveDestinationOf, pageTokenOf, parseJsonObject,
   rawAddressesOf, rawAddressOf, rebuiltPagePath, roleKeyword, searchPath, sizeOf, strOrNull, wellKnownName, wellKnownPath,
   type GraphFolder,
 } from '../../protocols/mailrest/graph';
@@ -53,7 +77,8 @@ const tooLargeToRead = (): BridgeError => new BridgeError('too_large', { limit: 
 const isSuccess = (res: HttpResponse): boolean => res.status >= 200 && res.status < 300;
 
 /** The routes this connector names (each one of the declaration's). */
-type GraphRoute = 'folders' | 'folder-children' | 'well-known' | 'folder-get' | 'messages-list' | 'message-meta' | 'message-raw' | 'attachments';
+type GraphRoute = 'folders' | 'folder-children' | 'well-known' | 'folder-get' | 'messages-list' | 'message-meta' | 'message-raw' | 'attachments'
+  | 'draft-create' | 'message-move' | 'message-flags';
 
 /** One folder of the walk: the folder, its '/'-joined path, the display name of each level, and the route it was listed on. */
 interface Listed { readonly folder: GraphFolder; readonly path: string; readonly segments: readonly string[]; readonly route: GraphRoute }
@@ -75,12 +100,88 @@ function wantedOf(ref: MailContainerRef): Wanted {
   throw internal();
 }
 
-/** A listed (or path-resolved) folder as a container. */
-function listedContainer(e: Listed, local: string, role: MailRole | null): MailContainerDto {
+/** A listed (or path-resolved) folder as a container. `hints`: the folder's other roles (S2 role hints). */
+function listedContainer(e: Listed, local: string, role: MailRole | null, hints: readonly MailRole[] = []): MailContainerDto {
   return {
-    local: asLocal(local), name: e.folder.displayName, fullName: e.path, path: [...e.segments], kind: 'folder', role, roleHints: [],
+    local: asLocal(local), name: e.folder.displayName, fullName: e.path, path: [...e.segments], kind: 'folder', role, roleHints: [...hints],
     selectable: true, messages: e.folder.total, unseen: e.folder.unread,
   };
+}
+
+/** The roles a folder id holds from the well-known reads, in role order (the last one is its role, the earlier ones its
+ *  role hints: the role map keeps the last role found, as the read code always has). */
+function rolesById(found: readonly { readonly role: MailRole; readonly found: { readonly id: string } | null }[]): Map<string, MailRole[]> {
+  const out = new Map<string, MailRole[]>();
+  for (const x of found) {
+    if (x.found === null) continue;
+    const list = out.get(x.found.id) ?? [];
+    if (!list.includes(x.role)) list.push(x.role);
+    out.set(x.found.id, list);
+  }
+  return out;
+}
+
+/** The role (last) and role hints (the others) of a folder id. */
+function roleAndHints(roles: Map<string, MailRole[]>, id: string): { readonly role: MailRole | null; readonly hints: readonly MailRole[] } {
+  const list = roles.get(id) ?? [];
+  return { role: list.at(-1) ?? null, hints: list.slice(0, -1) };
+}
+
+/** The container local a write names (`{local}`, plain data the category built), else null. */
+function targetLocal(t: unknown): string | null {
+  if (t === null || typeof t !== 'object') return null;
+  const { local } = t as { readonly local?: unknown };
+  return typeof local === 'string' ? local : null;
+}
+
+/**
+ * The one destination local of an update: `change.moveTo`, else (remove's per-source form) the single value of
+ * `o.destinations`. A Graph id names no source container, so the per-source form is accepted only when every entry names
+ * the same destination, or every entry is null (no move); a mix is a category bug (internal). Null: no move.
+ */
+function destinationLocal(change: MailChange, o: MailUpdateOptions | undefined): string | null {
+  const { moveTo } = change as { readonly moveTo?: unknown };
+  if (moveTo !== undefined) {
+    const local = targetLocal(moveTo);
+    if (local === null) throw internal();
+    return local;
+  }
+  const { destinations } = (o ?? {}) as { readonly destinations?: unknown };
+  if (destinations === undefined) return null;
+  if (destinations === null || typeof destinations !== 'object') throw internal();
+  let chosen: string | null | undefined;
+  for (const [, v] of Object.entries(destinations)) {
+    const local = v === null ? null : targetLocal(v);
+    if (v !== null && local === null) throw internal();
+    if (chosen !== undefined && chosen !== local) throw internal();
+    chosen = local;
+  }
+  return chosen ?? null;
+}
+
+/** The kind of a write failure the connector maps itself (the connector's layer; see the header). */
+function isUnknownTransportFailure(e: unknown): boolean {
+  if (!(e instanceof BridgeError) || e.code !== 'upstream_unavailable') return false;
+  const { reason } = e.detail as { readonly reason?: unknown };
+  return reason === 'network' || reason === 'timeout';
+}
+
+/** What a move to `archive` answers when the mailbox has no such folder: not_found (a 404 or 410) or
+ *  unsupported{m365_rejected} (a 400), as the vault throws them and as writeFailure maps a returned answer (C-5). */
+function isArchiveMissing(e: unknown): boolean {
+  if (!(e instanceof BridgeError)) return false;
+  if (e.code === 'not_found') return true;
+  const { reason } = e.detail as { readonly reason?: unknown };
+  return e.code === 'unsupported' && reason === 'm365_rejected';
+}
+
+/** The data form of an update's first fatal error: its code when a connector may raise it, with no detail (a core
+ *  error's detail may lie outside the connector vocabulary; the per-id results carry the code). */
+function fatalData(e: BridgeError): MailUpdateOutcomeDto['firstFatal'] {
+  const c = e.code;
+  const code = c === 'conflict' || c === 'rate_limited' || c === 'too_large' || c === 'unsupported' || c === 'upstream_auth_failed'
+    || c === 'internal' ? c : 'upstream_unavailable';
+  return { code, detail: {} };
 }
 
 /** A role-resolved folder (the well-known read) as a container: no counts. */
@@ -169,9 +270,15 @@ export function createGraphMail(h: ConnectorHandles<unknown>): MailConnector {
     return out;
   }
 
-  async function listContainers(): Promise<MailContainerListDto> {
-    // Today's Promise.all: the root listing first, then the six well-known reads in role order, all started at once.
-    const [all, roles] = await Promise.all([
+  /**
+   * Today's Promise.all: the root listing first, then the six well-known reads in role order, all started at once.
+   * S2 (review finding C-3), `withOutbox` (a write's fresh listing and a move destination typed by path, never a read):
+   * THEN, once those settled, one more well-known read, Outbox, whose folder takes the role `outbox` (the last role found,
+   * so protected like Drafts and Sent: the category refuses a move into it and destinationIdOf refuses it too). Started
+   * after the seven, so the read fan-out and its order are unchanged.
+   */
+  async function foldersWithRoles(withOutbox = false): Promise<{ readonly all: Listed[]; readonly roles: Map<string, MailRole[]> }> {
+    const [all, found] = await Promise.all([
       allFolders(),
       Promise.all(GRAPH_ROLES.map(async (r) => {
         const wk = wellKnownName(r);
@@ -179,8 +286,15 @@ export function createGraphMail(h: ConnectorHandles<unknown>): MailConnector {
         return { role: r, found: await wellKnown(wk) };
       })),
     ]);
-    const roleOf = new Map<string, MailRole>();
-    for (const x of roles) if (x.found !== null) roleOf.set(x.found.id, x.role);
+    // Outbox last, so its role is the folder's role (the role map keeps the last role found) and any earlier one a hint.
+    const outbox = withOutbox ? await wellKnown(GRAPH_OUTBOX_WELL_KNOWN) : null;
+    return { all, roles: rolesById([...found, { role: 'outbox' as const, found: outbox }]) };
+  }
+
+  async function listContainers(o?: MailListOptions): Promise<MailContainerListDto> {
+    // Only a write's FRESH listing reads Outbox (a read never asks for one fresh: its requests stay today's).
+    const { fresh } = (o ?? {}) as { readonly fresh?: unknown };
+    const { all, roles } = await foldersWithRoles(fresh === true);
     const list: MailContainerDto[] = [];
     for (const e of all) {
       const local = listedLocal(e.folder.id);
@@ -188,7 +302,8 @@ export function createGraphMail(h: ConnectorHandles<unknown>): MailConnector {
         h.log.event('skip_malformed', { route: e.route, reason: 'malformed' });
         continue;
       }
-      list.push(remember(listedContainer(e, local, roleOf.get(e.folder.id) ?? null), folderUrlPart(e.folder.id)));
+      const { role, hints } = roleAndHints(roles, e.folder.id);
+      list.push(remember(listedContainer(e, local, role, hints), folderUrlPart(e.folder.id)));
     }
     return list;
   }
@@ -223,7 +338,11 @@ export function createGraphMail(h: ConnectorHandles<unknown>): MailConnector {
       if (c === null) throw new BridgeError('not_found', { field: want.field });
       return c;
     }
-    const all = await allFolders();
+    // A search folder (field `folder`) is resolved exactly as today: the walk alone, no role. A move's destination (field
+    // `moveTo`, S2) is resolved with the six well-known reads beside the walk, so a folder that IS Drafts, Sent Items or
+    // another role folder carries that role (and its role hints) and the category's protection sees it.
+    const withRoles = want.field === 'moveTo';
+    const { all, roles } = withRoles ? await foldersWithRoles(true) : { all: await allFolders(), roles: new Map<string, MailRole[]>() };
     const folder = want.text;
     const hit = all.find((e) => e.path === folder) ?? all.find((e) => e.path.toLowerCase() === folder.toLowerCase());
     if (hit === undefined) throw new BridgeError('not_found', { field: want.field });
@@ -232,7 +351,8 @@ export function createGraphMail(h: ConnectorHandles<unknown>): MailConnector {
     const urlPart = folderUrlPart(hit.folder.id);
     const local = listedLocal(hit.folder.id);
     if (local === null) throw internal();
-    return remember(listedContainer(hit, local, null), urlPart);
+    const { role: hitRole, hints } = roleAndHints(roles, hit.folder.id);
+    return remember(listedContainer(hit, local, hitRole, hints), urlPart);
   }
 
   async function search(q: MailQuery, page: MailPageRequest): Promise<MailSearchPageDto> {
@@ -292,9 +412,31 @@ export function createGraphMail(h: ConnectorHandles<unknown>): MailConnector {
     }
   }
 
+  /**
+   * S2: the original of a reply or forward (mode 'original'): the raw MIME read alone (route message-raw, GET
+   * /v1.0/me/messages/{id}/$value), handed to the core only. A message larger than LIMITS.fullParseMaxBytes (the route's
+   * 4 MiB cap, or a 413) → too_large{limit}; a message that is gone → not_found{field} for the input it came from.
+   */
+  async function original(id: string, field: 'replyToId' | 'forwardId'): Promise<MailFetchedDto> {
+    let raw: Uint8Array | null;
+    try {
+      raw = await rawMessage(id);
+    } catch (e) {
+      if (e instanceof BridgeError && e.code === 'not_found') throw new BridgeError('not_found', { field });
+      throw e;
+    }
+    if (raw === null) throw tooLargeToRead();
+    return { mode: 'original', bytes: raw, sizeBytes: raw.byteLength };
+  }
+
   async function fetchMessage(id: LocalId, o: MailFetchOptions): Promise<MailFetchedDto> {
     if (!isGraphId(id)) throw internal();
     const mode = o.mode;
+    if (mode === 'original') {
+      const { field } = o as { readonly field?: unknown };
+      if (field !== 'replyToId' && field !== 'forwardId') throw internal();
+      return original(id, field);
+    }
     if (mode !== 'get' && mode !== 'attachment') throw internal();
     // Today's messageMeta: the metadata, then the parent folder's name (also in attachment mode, where it goes unused).
     const meta = await getJson('message-meta', messageMetaPath(id));
@@ -356,7 +498,141 @@ export function createGraphMail(h: ConnectorHandles<unknown>): MailConnector {
     };
   }
 
-  return Object.freeze({ listContainers, resolveContainer, search, fetchMessage });
+  // ---- S2 writes ----
+
+  /** One write request: the route's method, the path, and the body (none for an empty route). */
+  async function sendWrite(route: GraphRoute, method: HttpMethod, path: string, body: string): Promise<HttpResponse> {
+    return h.http({ route, method, path, body });
+  }
+
+  /**
+   * The connector's layer of the write status mapping (the vault below maps first): the `status` event, then 409/412 →
+   * conflict; a 5xx on a non-idempotent POST (`unknown`: draft-create, move) → outcome_unknown; anything else as a read
+   * (linkedStatusError: 400 unsupported{m365_rejected}, 401 upstream_auth_failed{linked_auth}, 403
+   * upstream_auth_failed{linked_forbidden}, 404/410 not_found, 413 too_large, 429 rate_limited{m365_throttled}, other
+   * upstream_unavailable{m365_status}).
+   */
+  function writeFailure(route: GraphRoute, res: HttpResponse, unknown: boolean): BridgeError {
+    h.log.event('status', { route, status: res.status });
+    const s = res.status;
+    if (s === 409 || s === 412) return new BridgeError('conflict');
+    if (unknown && s >= 500 && s <= 599) return new BridgeError('outcome_unknown');
+    return linkedStatusError('m365', s, res.headers['retry-after'] ?? null);
+  }
+
+  /** A non-idempotent POST: a network failure or timeout below the handle leaves its outcome unknown. */
+  async function postOnce(route: GraphRoute, path: string, body: string): Promise<HttpResponse> {
+    try {
+      return await sendWrite(route, 'POST', path, body);
+    } catch (e) {
+      if (isUnknownTransportFailure(e)) throw new BridgeError('outcome_unknown');
+      throw e;
+    }
+  }
+
+  /** PATCH of read and flag state (idempotent). */
+  async function patchFlags(gid: string, body: string): Promise<void> {
+    const res = await sendWrite('message-flags', 'PATCH', messageFlagsPath(gid), body);
+    if (!isSuccess(res)) throw writeFailure('message-flags', res, false);
+  }
+
+  /**
+   * A move; the moved message's id from the 201 answer (null when the answer carries none). S2 (review finding C-5): a
+   * move to `archive` that Graph answers "not found" or "rejected" while NO move to it has succeeded yet in this update
+   * (`archiveUntried`) means the mailbox has no One-Click Archive folder (UNCONFIRMED for personal accounts):
+   * unsupported{folder_role_missing}, which update raises for the whole call (nothing has succeeded) and the remove
+   * operation turns into its "set removal to Trash" refusal. Both forms are mapped: the vault's own error (it throws
+   * not_found for a 404 and unsupported{m365_rejected} for a 400 before this code sees any response, the production path),
+   * and a non-2xx answer handed back as a response (writeFailure gives the same two errors), so no branch is dead.
+   */
+  async function moveOne(gid: string, destinationId: string, archiveUntried: boolean): Promise<string | null> {
+    let res: HttpResponse;
+    try {
+      res = await postOnce('message-move', messageMovePath(gid), moveBody(destinationId));
+      if (!isSuccess(res)) throw writeFailure('message-move', res, true);
+    } catch (e) {
+      if (destinationId === 'archive' && archiveUntried && isArchiveMissing(e)) throw new BridgeError('unsupported', { reason: 'folder_role_missing' });
+      throw e;
+    }
+    return createdIdOf(parseJsonObject(res.body));
+  }
+
+  /** The destinationId of the update's destination container, or null without one. Drafts, Sent Items, every other
+   *  well-known name and any container this call resolved as a protected one are refused (internal: the category checks
+   *  protection first, so reaching here is a category bug). */
+  function destinationIdOf(local: string | null): string | null {
+    if (local === null) return null;
+    const hit = memo.get(local);
+    if (hit !== undefined) {
+      const c = hit.container;
+      for (const r of ['drafts', 'sent', 'outbox', 'system'] as const) if (c.role === r || c.roleHints.includes(r)) throw internal();
+    }
+    const d = moveDestinationOf(local);
+    if (d === null) throw internal();
+    return d;
+  }
+
+  async function update(ids: readonly LocalId[], change: MailChange, o?: MailUpdateOptions): Promise<MailUpdateOutcomeDto> {
+    const { markRead, flagged } = change as { readonly markRead?: unknown; readonly flagged?: unknown };
+    const patch = flagsBody({
+      ...(typeof markRead === 'boolean' ? { markRead } : {}),
+      ...(typeof flagged === 'boolean' ? { flagged } : {}),
+    });
+    const destinationId = destinationIdOf(destinationLocal(change, o));
+    if (patch === null && destinationId === null) throw internal();
+    // Every id is checked before the first request, so a malformed one never leaves the batch half done.
+    for (const id of ids) if (!isGraphId(id)) throw internal();
+    const results: MailUpdateResultDto[] = [];
+    let firstFatal: MailUpdateOutcomeDto['firstFatal'] = null;
+    let succeeded = false;
+    // Once an id fails with anything but not_found, no further request is sent: every later id fails with that code (or
+    // upstream_unavailable after an unknown outcome, since those were never tried).
+    let stopped: string | null = null;
+    // A move to `archive` has succeeded in this update (then a later "not found" is that message's own, never the folder's).
+    let archiveMoved = false;
+    for (const id of ids) {
+      if (stopped !== null) {
+        results.push({ local: id, ok: false, newLocal: null, error: stopped as MailUpdateResultDto['error'] });
+        continue;
+      }
+      try {
+        if (patch !== null) await patchFlags(id, patch);
+        const moved = destinationId === null ? null : await moveOne(id, destinationId, !archiveMoved);
+        if (destinationId !== null) archiveMoved = true;
+        results.push({ local: id, ok: true, newLocal: moved === null ? null : asLocal(moved), error: null });
+        succeeded = true;
+      } catch (e) {
+        if (!(e instanceof BridgeError)) throw e;
+        if (e.code === 'not_found') {
+          results.push({ local: id, ok: false, newLocal: null, error: 'not_found' });
+          continue;
+        }
+        if (e.code === 'outcome_unknown') {
+          results.push({ local: id, ok: false, newLocal: null, error: 'outcome_unknown' });
+          stopped = 'upstream_unavailable';
+          continue;
+        }
+        // Nothing has succeeded and nothing is unknown: the error itself, by identity (a core error keeps its detail).
+        if (!succeeded && !results.some((r) => r.error === 'outcome_unknown')) throw e;
+        results.push({ local: id, ok: false, newLocal: null, error: e.code });
+        firstFatal = fatalData(e);
+        stopped = e.code;
+      }
+    }
+    return { results, firstFatal };
+  }
+
+  async function saveDraft(m: ComposedMessage, _o: MailAppendOptions): Promise<MailAppendedDto> {
+    // Graph saves a created message in Drafts itself; the container the category resolved is not named in the request.
+    const { mode, bytes } = m as { readonly mode?: unknown; readonly bytes?: unknown };
+    if (mode !== 'draft' || !(bytes instanceof Uint8Array)) throw internal();
+    const res = await postOnce('draft-create', GRAPH_DRAFT_CREATE_PATH, draftMimeBody(bytes));
+    if (!isSuccess(res)) throw writeFailure('draft-create', res, true);
+    const id = createdIdOf(parseJsonObject(res.body));
+    return { local: id === null ? null : asLocal(id) };
+  }
+
+  return Object.freeze({ listContainers, resolveContainer, search, fetchMessage, update, saveDraft });
 }
 
 /** The sender as zero or one raw address. */

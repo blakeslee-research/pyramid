@@ -32,7 +32,7 @@ import {
   weakMapSet,
 } from '../core/intrinsics';
 import type {
-  ConnectorManifestDecl, EndpointAuth, ForcedQuery, HttpMethod, HttpRequest, InternalReason, RouteClass, RouteConditional,
+  ConnectorManifestDecl, EndpointAuth, ForcedQuery, HttpMethod, HttpRequest, InternalReason, RouteBodyType, RouteClass, RouteConditional,
   SnapshotSpec,
 } from './contract';
 import {
@@ -79,9 +79,28 @@ const METHODS: ReadonlySet<string> = new Set<HttpMethod>(['GET', 'POST', 'PATCH'
 /** Methods that never carry a body. */
 const BODYLESS: ReadonlySet<string> = new Set<HttpMethod>(['GET', 'DELETE']);
 /** Methods that are always `write` routes (POST included: a POST may change state, so it is never a read route). Since
- *  D4c-mail-1 no POST route compiles at all (post_route_unreviewed); POST stays here so that a read POST still also
- *  reports route_class_mismatch, and the rule holds unchanged when a reviewed POST rule lifts the ban. */
+ *  D4c-mail-1 no POST route compiles on a non-bearer endpoint (post_route_unreviewed); on a bearer endpoint the reviewed
+ *  bearer write rule (S2) admits POST and PATCH (see BEARER_WRITE_METHODS). A read POST still reports route_class_mismatch. */
 const WRITE_METHODS: ReadonlySet<string> = new Set<HttpMethod>(['PUT', 'PATCH', 'DELETE', 'POST']);
+/**
+ * The reviewed bearer write rule (S2; security rule "REST writes"). On a `bearer` endpoint:
+ *  - POST and PATCH compile only as class `write` (route_class_mismatch) with an `inspect` (write_route_uninspected) and a
+ *    `bodyType` (body_type_missing). The body kind alone fixes the content type the handle sends: a bearer route lists no
+ *    caller header (CALLER_HEADERS_BY_AUTH), so a connector can choose neither a content type nor any other header.
+ *  - A PATCH must name a flag-only inspector (BEARER_FLAG_ONLY_INSPECTORS; patch_route_not_flag_only): a PATCH replaces
+ *    properties in place, so the only one admitted is the one whose inspector allows read and flag state and nothing else.
+ *  - PUT and DELETE never compile (bearer_method_forbidden): nothing is ever replaced or deleted through a provider API.
+ * The snapshot rules of DAV writes (conditional, requiresSnapshot, overwrites: review finding B-F1) do not apply to a
+ * bearer write: its protection is the inspector, the call's write ability at the egress and the handle's write-call rule.
+ * Every non-bearer rule is unchanged (post_route_unreviewed stays for every other endpoint).
+ */
+export const BEARER_WRITE_METHODS: ReadonlySet<string> = new Set<HttpMethod>(['POST', 'PATCH']);
+/** The methods that never compile on a bearer endpoint (bearer_method_forbidden). */
+export const BEARER_FORBIDDEN_METHODS: ReadonlySet<string> = new Set<HttpMethod>(['PUT', 'DELETE']);
+/** The inspectors a bearer PATCH route may name: those that admit read and flag state only. */
+export const BEARER_FLAG_ONLY_INSPECTORS: ReadonlySet<string> = new Set(['graph-flags-patch']);
+/** The body kinds of a bearer write route (contract RouteBodyType). */
+export const ROUTE_BODY_TYPES: ReadonlySet<string> = new Set<RouteBodyType>(['json', 'mime-base64', 'empty']);
 const ENDPOINT_AUTHS: ReadonlySet<string> = new Set<EndpointAuth>(['bearer', 'basic', 'none', 'custom']);
 const FORCED_KINDS: ReadonlySet<string> = new Set<ForcedQuery>(['calendar.sendUpdates']);
 /**
@@ -106,9 +125,9 @@ export const METHOD_OVERRIDE_QUERY_KEYS: ReadonlySet<string> = new Set(['method'
 export const DAV_CALLER_HEADERS: readonly string[] = freeze(['depth', 'content-type', 'if-match', 'if-none-match', 'prefer']);
 /**
  * The header allowlist per endpoint auth kind (plan §2.12; B-N1): the only names a route of such an endpoint may list.
- * `basic`: the five DAV names; `bearer`: none (the vault's raw request carries no caller header; a deliberate
- * consequence is that no PUT, PATCH or DELETE compiles on a bearer endpoint, since its precondition header could not be
- * listed, until a reviewed rule extends this list); `custom` and `none`: none until those transports are designed.
+ * `basic`: the five DAV names; `bearer`: none (the vault's raw request carries no caller header; a bearer write route's
+ * content type is fixed by its `bodyType`, and PUT and DELETE never compile there: the reviewed bearer write rule,
+ * BEARER_WRITE_METHODS); `custom` and `none`: none until those transports are designed.
  * FORBIDDEN_HEADERS still applies first, as a second line of defence.
  */
 export const CALLER_HEADERS_BY_AUTH: ReadonlyMap<string, ReadonlySet<string>> = new Map<string, ReadonlySet<string>>([
@@ -134,7 +153,7 @@ export const FORBIDDEN_HEADERS: ReadonlySet<string> = new Set([
 ]);
 
 const ROUTE_KEYS: ReadonlySet<string> = new Set(['name', 'method', 'path', 'class', 'query', 'headers', 'maxBodyBytes', 'maxResponseBytes',
-  'inspect', 'item', 'owner', 'snapshot', 'requiresSnapshot', 'overwrites', 'conditional', 'encodedSlash']);
+  'inspect', 'item', 'owner', 'snapshot', 'requiresSnapshot', 'overwrites', 'conditional', 'encodedSlash', 'bodyType']);
 const ENDPOINT_KEYS: ReadonlySet<string> = new Set(['name', 'host', 'alsoHosts', 'extraHostsSetting', 'auth', 'secretHeaders', 'routes']);
 
 // =====================================================================================================================
@@ -155,6 +174,9 @@ export const COMPILE_PROBLEM_CODES = [
   'conditional_binding', 'conditional_headers', 'overwrites_unconditional', 'conditional_missing', 'requires_snapshot_missing',
   'overwrites_missing', 'route_overlap', 'route_overlap_undecided',
   'encoded_slash_capture_unknown', 'encoded_slash_not_bearer', 'encoded_slash_class',
+  // S2, the reviewed bearer write rule (BEARER_WRITE_METHODS).
+  'bearer_method_forbidden', 'write_route_uninspected', 'patch_route_not_flag_only', 'body_type_missing', 'body_type_invalid',
+  'body_type_unexpected', 'body_type_limit',
 ] as const;
 export type CompileProblemCode = (typeof COMPILE_PROBLEM_CODES)[number] | HostProblemCode;
 
@@ -208,6 +230,10 @@ interface CRoute {
   /** The route's path pattern with ASCII letters folded (foldedPattern), for the encoded-slash rule's sibling-route
    *  comparison; only on routes of `bearer` endpoints (the only ones that may declare `encodedSlash`), else null. */
   readonly folded: CompiledPattern | null;
+  /** S2: the body kind of a bearer write route (BEARER_WRITE_METHODS), else null. */
+  readonly bodyType: RouteBodyType | null;
+  /** S2: the route's path source, for the encoded-slash rule's same-resource exception (encodedSlashRule). */
+  readonly source: string;
 }
 interface CEndpoint {
   readonly name: string;
@@ -477,9 +503,12 @@ function compileRoute(r: unknown, endpoint: string, callerHeaders: ReadonlySet<s
   const method = own(r, 'method');
   const methodOk = typeof method === 'string' && setHas(METHODS, method);
   if (!methodOk) p('route_method_invalid');
-  // No POST route compiles, in any class (plan §2.12), until a reviewed rule for destructive POSTs and the narrower
-  // non-destructive mutation kind replaces this ban (P9).
-  if (methodOk && method === 'POST') p('post_route_unreviewed');
+  // The reviewed bearer write rule (S2, BEARER_WRITE_METHODS) for bearer endpoints. Everywhere else no POST route
+  // compiles, in any class (plan §2.12): post_route_unreviewed, unchanged.
+  const bearer = auth === 'bearer';
+  const bearerWrite = bearer && methodOk && setHas(BEARER_WRITE_METHODS, method);
+  if (methodOk && method === 'POST' && !bearer) p('post_route_unreviewed');
+  if (bearer && methodOk && setHas(BEARER_FORBIDDEN_METHODS, method)) p('bearer_method_forbidden');
   const cls = own(r, 'class');
   if (cls !== 'read' && cls !== 'write') p('route_class_invalid');
   else if (methodOk && setHas(WRITE_METHODS, method) && cls !== 'write') p('route_class_mismatch');
@@ -590,6 +619,23 @@ function compileRoute(r: unknown, endpoint: string, callerHeaders: ReadonlySet<s
   const inspect = own(r, 'inspect');
   if (inspect !== undefined && (typeof inspect !== 'string' || !regExpTest(INSPECTOR_ID_RE, inspect))) p('inspector_id_invalid');
 
+  // The bearer write rule's body kind and inspector (BEARER_WRITE_METHODS). `bodyType` is required on a bearer POST or
+  // PATCH and refused anywhere else; 'empty' takes no body limit, 'json' and 'mime-base64' a positive one.
+  const bt = own(r, 'bodyType');
+  let bodyType: RouteBodyType | null = null;
+  if (bt !== undefined) {
+    if (typeof bt !== 'string' || !setHas(ROUTE_BODY_TYPES, bt)) p('body_type_invalid');
+    else if (!bearerWrite) p('body_type_unexpected');
+    else bodyType = bt as RouteBodyType;
+  }
+  if (bearerWrite) {
+    if (bt === undefined) p('body_type_missing');
+    if (inspect === undefined) p('write_route_uninspected');
+    else if (method === 'PATCH' && typeof inspect === 'string' && !setHas(BEARER_FLAG_ONLY_INSPECTORS, inspect)) p('patch_route_not_flag_only');
+    if (bodyType === 'empty' && maxBodyBytes !== null) p('body_type_limit');
+    if ((bodyType === 'json' || bodyType === 'mime-base64') && maxBodyBytes === null) p('body_type_limit');
+  }
+
   // Captures, snapshot, conditional
   const item = own(r, 'item');
   const owner = own(r, 'owner');
@@ -630,8 +676,9 @@ function compileRoute(r: unknown, endpoint: string, callerHeaders: ReadonlySet<s
   // Destructive methods (review finding B-F1): the protection never depends on a flag the author sets about their own
   // route. DELETE and PATCH are always `conditional: 'match'` + `requiresSnapshot` + `overwrites`; a PUT is always
   // conditional: 'create' (no snapshot, no overwrite: the server refuses to replace an existing item) or 'match' (with
-  // both). A missing field is its own closed code; a contradictory one is conditional_binding (above).
-  if (method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
+  // both). A missing field is its own closed code; a contradictory one is conditional_binding (above). Not on a bearer
+  // endpoint: there PUT and DELETE never compile and a PATCH is held to the bearer write rule instead.
+  if (!bearer && (method === 'PUT' || method === 'PATCH' || method === 'DELETE')) {
     if (cond === undefined) p('conditional_missing');
     const bound = method !== 'PUT' || cond === 'match';
     if (bound && !requiresSnapshot) p('requires_snapshot_missing');
@@ -647,6 +694,8 @@ function compileRoute(r: unknown, endpoint: string, callerHeaders: ReadonlySet<s
     item: typeof item === 'string' ? item : null, owner: typeof owner === 'string' ? owner : null,
     snapshot, requiresSnapshot, overwrites, conditional, slashSegments: freeze(slashSegments),
     folded: auth === 'bearer' ? foldedPattern(own(r, 'path') as string) : null,
+    bodyType,
+    source: own(r, 'path') as string,
   });
 }
 
@@ -1436,6 +1485,8 @@ export const REFUSAL_RULES = [
   'header_value_whitespace', 'header_value_too_long', 'conditional_header', 'body_not_allowed', 'body_malformed',
   'body_too_large', 'host_malformed', 'host_forbidden', 'host_not_declared', 'forced_value_missing',
   'forced_value_invalid', 'target_too_long', 'internal_error',
+  // S2: a bearer write route whose bodyType is 'json' or 'mime-base64' was sent without a body (or an empty one).
+  'body_missing',
 ] as const;
 export type RefusalRule = (typeof REFUSAL_RULES)[number];
 
@@ -1487,6 +1538,9 @@ export interface RouteMatch {
   readonly requiresSnapshot: boolean;
   readonly overwrites: boolean;
   readonly conditional: RouteConditional | null;
+  /** S2: the route's body kind (bearer write routes only, else null); it alone fixes the content type the handle sends. A
+   *  'json' or 'mime-base64' match always carries a non-empty body; an 'empty' match never carries one. */
+  readonly bodyType: RouteBodyType | null;
 }
 export type CheckResult = RouteMatch | RouteRefusal;
 
@@ -1623,6 +1677,11 @@ function encodedSlashRule(m: ManifestInternals, route: CRoute, pathname: string,
   const collapsed = collapsedPath(decoded);
   for (const other of m.routes.values()) {
     if (other.endpoint !== route.endpoint || other.name === route.name) continue;
+    // S2: a READ route is not compared with a WRITE route of the very same path source (Graph's message-meta and the
+    // message-flags PATCH address the same resource): such a match only repeats the route's own match, which the rule
+    // skips, so read verdicts stay exactly as before the write routes existed. A write route is compared with every
+    // sibling, its read twin included, so an id that collapses onto another message is never written.
+    if (route.cls === 'read' && other.cls === 'write' && other.source === route.source) continue;
     if (execPattern(other.pattern, decoded).captures !== null || execPattern(other.pattern, collapsed).captures !== null) {
       return 'path_encoded_separator';
     }
@@ -1842,6 +1901,11 @@ export function checkRequest(checker: BoundChecker, endpoint: string, req: HttpR
       }
       if (typedArrayByteLength(body) > route.maxBodyBytes) return refuse('body_too_large', routeName);
     }
+    // A bearer write route with a body kind needs its body (an 'empty' route has no body limit, so any body above was
+    // already body_not_allowed).
+    if ((route.bodyType === 'json' || route.bodyType === 'mime-base64') && (body === null || typedArrayByteLength(body) === 0)) {
+      return refuse('body_missing', routeName);
+    }
 
     // Host
     const set = lookup(b.hosts, ep.name);
@@ -1880,7 +1944,7 @@ export function checkRequest(checker: BoundChecker, endpoint: string, req: HttpR
       url: `https://${host}${target}`, pathname, query: freeze(query), captures: freeze(captures), item, owner,
       headers: freeze(headers), body, maxBodyBytes: route.maxBodyBytes, maxResponseBytes: route.maxResponseBytes,
       inspect: route.inspect, snapshot: route.snapshot, requiresSnapshot: route.requiresSnapshot, overwrites: route.overwrites,
-      conditional: route.conditional,
+      conditional: route.conditional, bodyType: route.bodyType,
     };
     return freeze(match);
   } catch {

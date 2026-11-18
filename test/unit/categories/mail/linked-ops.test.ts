@@ -1,8 +1,11 @@
 // The linked mail operations and presenters (src/categories/mail/ops/linked-{graph,gmail}.ts,
-// src/categories/mail/present/{graph,gmail}.ts) against TODAY'S linked services as the oracle: the frozen copies
-// test/oracle/linked-{graph,gmail}-head.ts (src/linked/*.ts at commit 20dd784, before they became facades), driven over
-// FakeLinked with the REAL vault and egress. For each scenario one provider world answers both sides: the oracle's
-// requests, and a fake checked connector (linked-fakes.ts) that returns the mail model's data a correct connector derives
+// src/categories/mail/present/{graph,gmail}.ts) against the REAL entry path as the reference side. Run 2 S2 retired the
+// frozen copies of the old services (test/oracle/linked-{graph,gmail}-head.ts); the reference is now the account's REST
+// entry (src/categories/mail/entry.ts createRestMailEntry: the vault, the real connector behind its checked handles, the
+// egress), driven over FakeLinked with the account declared through stored settings (linked-fakes.ts restDeps). The
+// independent literals of the old behaviour are the 7 linked recordings of the equivalence golden. For each scenario one
+// provider world answers both sides: the entry's requests, and a fake checked connector (linked-fakes.ts) that returns the
+// mail model's data a correct connector derives
 // from the same answers, every value parsed by the real DTO schemas. The operation's result must deep-equal the oracle's,
 // key order included (compared through JSON and the real tool renderer), and a refusal must equal it in code, every
 // detail field and the rendered tool error. Then direct presenter tests over hostile inputs and at the presenter rules'
@@ -22,20 +25,17 @@ import {
 import { LIMITS } from '../../../../src/core/limits';
 import type { MailSearchQuery, ReadMailService } from '../../../../src/core/services';
 import type { Checked } from '../../../../src/gateway/contract';
-import { forgetLinkedAccessTokens } from '../../../../src/linked/access';
+import { forgetAccessTokens } from '../../../../src/gateway/oauth/access';
 import { renderSuccess } from '../../../../src/mcp/render';
 import {
   intArg, maxCharsArg, messageFromParsed, plainSnippet, searchArgs, searchHashInput, structuredAddress, synthesizeAndParse,
 } from '../../../../src/protocols/mailrest/common';
 import { parseMessage } from '../../../../src/protocols/mime/parse';
-import { FakeLinked, gmailB64, LINKED_ENV, linkDirect, rawMessage } from '../../../fakes/fake-linked';
-import { createTestDeps } from '../../../fakes/test-deps';
-import { createGmailMailService } from '../../../oracle/linked-gmail-head';
-import { createGraphMailService } from '../../../oracle/linked-graph-head';
+import { FakeLinked, gmailB64, rawMessage } from '../../../fakes/fake-linked';
 import { importsOf, SRC_FILES, stripSource } from '../../../security/scan-lib';
 import {
-  fakeGmailConnector, fakeGraphConnector, folderPages, gmailWorld, graphWorld, realConnector, serveWorld, type GmailSpec, type GraphSpec, type Reply,
-  type World,
+  fakeGmailConnector, fakeGraphConnector, folderPages, gmailWorld, graphWorld, linkRest, realConnector, restDeps, restEntry, serveWorld,
+  type GmailSpec, type GraphSpec, type Reply, type World,
 } from './linked-fakes';
 import PostalMime from 'postal-mime';
 import * as NL from '../../../fixtures/mail/mime/newsletters';
@@ -48,7 +48,7 @@ const ZWSP = cp(0x200b);
 const NUL = cp(0);
 const BEL = cp(7);
 
-beforeEach(() => forgetLinkedAccessTokens());
+beforeEach(() => forgetAccessTokens());
 
 // =====================================================================================================================
 // Outcomes and the comparison
@@ -85,13 +85,13 @@ const normal = (host: string, p: string): string => {
 type Host = 'graph.microsoft.com' | 'gmail.googleapis.com';
 
 async function today(host: Host, world: World, f: (svc: ReadMailService) => Promise<unknown>): Promise<{ out: Outcome; paths: string[] }> {
-  forgetLinkedAccessTokens();
+  forgetAccessTokens();
   const fake = new FakeLinked();
   serveWorld(fake, host, world);
-  const t = createTestDeps({ env: { ...LINKED_ENV }, fetch: fake.fetch });
+  const t = await restDeps({ fetch: fake.fetch });
   const p = host === 'graph.microsoft.com' ? 'm365' : 'gmail';
-  await linkDirect(t.env, t.state, fake, p);
-  const svc = p === 'm365' ? createGraphMailService(t.deps, t.sctx) : createGmailMailService(t.deps, t.sctx);
+  await linkRest(t, fake, p);
+  const svc = restEntry(t, p);
   const out = await outcome(() => f(svc));
   return { out, paths: fake.apiRequests(host).map((r) => r.url.pathname + r.url.search) };
 }

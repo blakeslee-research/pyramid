@@ -3,13 +3,17 @@ import type { Family } from './config';
 
 export type LogEvent = 'request' | 'auth_reject' | 'ip_reject' | 'rate_limited' | 'kill_switch' | 'oauth_error' | 'consent'
   | 'passkey' | 'setup' | 'owner_action' | 'tool_call' | 'upstream' | 'circuit' | 'gate' | 'quota' | 'compat' | 'config'
-  | 'audit' | 'internal_error';
+  | 'audit' | 'internal_error' | 'owner_settings';
 
 export interface LogFields {
   cid?: string; route?: string; method?: string; status?: number; durMs?: number; tool?: string; code?: string;
   upstream?: 'imap' | 'smtp' | 'caldav' | 'carddav' | 'graph' | 'gmail' | 'm365-token' | 'google-token'; attempt?: number; count?: number; decision?: string;
   reason?: string; family?: Family; adjust?: string; errName?: string;   // errName: constructor name only
   connector?: string;   // a connector id only (LOG_CONNECTOR_ID_RE); anything else is dropped
+  // S2, the `owner_settings` line (one per applied panel settings change): the new revision, whether the change only
+  // narrowed what agents may do, and the PATHS that changed (never a value). `paths` keeps only well-formed paths
+  // (LOG_SETTINGS_PATH_RE), in order, at most LOG_SETTINGS_PATHS_MAX of them; it is written joined with ','.
+  rev?: number; direction?: 'narrow' | 'widen'; paths?: readonly string[];
 }
 
 export interface Logger {
@@ -21,10 +25,17 @@ export interface Logger {
 const EVENTS: ReadonlySet<string> = new Set<LogEvent>([
   'request', 'auth_reject', 'ip_reject', 'rate_limited', 'kill_switch', 'oauth_error', 'consent', 'passkey', 'setup',
   'owner_action', 'tool_call', 'upstream', 'circuit', 'gate', 'quota', 'compat', 'config', 'audit', 'internal_error',
+  'owner_settings',
 ]);
 
 const STRING_FIELDS = ['cid', 'route', 'method', 'tool', 'code', 'upstream', 'decision', 'reason', 'family', 'adjust', 'errName', 'connector'] as const;
-const NUMBER_FIELDS = ['status', 'durMs', 'attempt', 'count'] as const;
+const NUMBER_FIELDS = ['status', 'durMs', 'attempt', 'count', 'rev'] as const;
+const DIRECTIONS: ReadonlySet<string> = new Set(['narrow', 'widen']);
+/** One settings path as src/settings/plan.ts flattens a document (`apps/<id>/clientId`, `accounts/<id>/ops/write`,
+ *  `policy/dailyCaps/send`, `accounts/#malformed`): section, ids and field names only, never a value. */
+export const LOG_SETTINGS_PATH_RE = /^[A-Za-z#][A-Za-z0-9#_/-]{0,127}$/;
+/** At most this many paths on one line; more are cut and marked with a final `+`. */
+export const LOG_SETTINGS_PATHS_MAX = 32;
 const UPSTREAMS: ReadonlySet<string> = new Set(['imap', 'smtp', 'caldav', 'carddav', 'graph', 'gmail', 'm365-token', 'google-token']);
 const FAMILIES: ReadonlySet<string> = new Set([
   'mail.read', 'mail.write', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read', 'contacts.write',
@@ -76,6 +87,23 @@ function buildRecord(level: 'info' | 'warn' | 'error', e: LogEvent, f: LogFields
   for (const k of NUMBER_FIELDS) {
     const v = src[k];
     if (typeof v === 'number' && Number.isFinite(v)) rec[k] = Math.round(v);
+  }
+  const direction = src.direction;
+  if (typeof direction === 'string' && DIRECTIONS.has(direction)) rec.direction = direction;
+  const paths = src.paths;
+  if (Array.isArray(paths)) {
+    const kept: string[] = [];
+    let cut = false;
+    for (const p of paths as unknown[]) {
+      if (typeof p !== 'string' || !LOG_SETTINGS_PATH_RE.test(p)) continue;
+      if (kept.length >= LOG_SETTINGS_PATHS_MAX) {
+        cut = true;
+        break;
+      }
+      kept.push(p);
+    }
+    if (cut) kept.push('+');
+    rec.paths = kept.join(',');
   }
   return rec;
 }

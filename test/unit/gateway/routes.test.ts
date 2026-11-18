@@ -76,6 +76,27 @@ const REST = {
   },
 } as const;
 
+/** S2, the reviewed bearer write rule: Graph- and Gmail-shaped write routes, one per body kind and method. */
+const REST_WRITE = {
+  id: 'test-rest-write', category: 'mail', label: 'Test', contract: 1, settings: Settings, limits: LIMITS, baseCapabilities: [],
+  auth: { kind: 'oauth2', provider: 'microsoft', scopes: { read: ['Mail.Read'], write: ['Mail.ReadWrite'] } },
+  egress: {
+    http: [{
+      name: 'graph', host: { fixed: 'graph.example.com' }, auth: 'bearer',
+      routes: [
+        { name: 'meta', method: 'GET', path: '/v1\\.0/me/messages/(?<message>[A-Za-z0-9_%-]{1,64})', class: 'read' },
+        { name: 'draft', method: 'POST', path: '/v1\\.0/me/messages', class: 'write', bodyType: 'mime-base64', inspect: 'graph-draft-mime', maxBodyBytes: 64 },
+        { name: 'move', method: 'POST', path: '/v1\\.0/me/messages/(?<message>[A-Za-z0-9_%-]{1,64})/move', class: 'write', bodyType: 'json',
+          inspect: 'graph-move', maxBodyBytes: 256 },
+        { name: 'flags', method: 'PATCH', path: '/v1\\.0/me/messages/(?<message>[A-Za-z0-9_%-]{1,64})', class: 'write', bodyType: 'json',
+          inspect: 'graph-flags-patch', maxBodyBytes: 256 },
+        { name: 'trash', method: 'POST', path: '/gmail/v1/users/me/messages/(?<message>[0-9a-f]{6,32})/trash', class: 'write', bodyType: 'empty',
+          inspect: 'gmail-empty-body' },
+      ],
+    }],
+  },
+} as const;
+
 const GCAL_EVENT = '/calendar/v3/calendars/(?<owner>[^/]+)/events/(?<item>[^/]+)';
 /** Odd shapes the real manifests do not need: a capture that can end inside an escape, every listable header, a second
  *  endpoint, a forced key that is not a core key, and the Google-Calendar-shaped forced-query PATCH (on a basic endpoint:
@@ -114,6 +135,7 @@ function bind(decl: unknown, settings: unknown = {}): BoundChecker {
 const dav = bind(DAV, { extraHosts: ['dav-extra.example.org'] });
 const rest = bind(REST);
 const misc = bind(MISC);
+const restw = bind(REST_WRITE);
 
 function ok(r: CheckResult): RouteMatch {
   if (!r.ok) throw new Error(`expected a match, got ${r.reason}/${r.rule}`);
@@ -340,6 +362,21 @@ describe('compile: every problem code, failing closed', () => {
     ['encodedSlash on a capture that is part of a segment', edit(REST, (d) => {
       d.egress.http[0].routes[2].path = '/v1\\.0/me/mailFolders/f-(?<folder>[A-Za-z0-9_%-]+)'; d.egress.http[0].routes[2].encodedSlash = ['folder'];
     }), 'encoded_slash_class'],
+    // S2, the reviewed bearer write rule.
+    ['a PUT on a bearer endpoint', withAuthKind('bearer', { ...R0, method: 'PUT', class: 'write', maxBodyBytes: 9 }), 'bearer_method_forbidden'],
+    ['a DELETE on a bearer endpoint', withAuthKind('bearer', { ...R0, method: 'DELETE', class: 'write' }), 'bearer_method_forbidden'],
+    ['a bearer POST without an inspector', withAuthKind('bearer', { ...R0, method: 'POST', class: 'write', maxBodyBytes: 9, bodyType: 'json' }), 'write_route_uninspected'],
+    ['a bearer PATCH with an inspector that is not flag-only', withAuthKind('bearer', {
+      ...R0, method: 'PATCH', class: 'write', maxBodyBytes: 9, bodyType: 'json', inspect: 'graph-move',
+    }), 'patch_route_not_flag_only'],
+    ['a bearer POST without a body kind', withAuthKind('bearer', { ...R0, method: 'POST', class: 'write', maxBodyBytes: 9, inspect: 'graph-move' }), 'body_type_missing'],
+    ['an unknown body kind', withAuthKind('bearer', { ...R0, method: 'POST', class: 'write', maxBodyBytes: 9, inspect: 'graph-move', bodyType: 'form' }), 'body_type_invalid'],
+    ['a body kind on a bearer GET', withAuthKind('bearer', { ...R0, bodyType: 'json' }), 'body_type_unexpected'],
+    ['a body kind on a basic route', withRoutes({ ...R0, method: 'REPORT', class: 'write', maxBodyBytes: 9, bodyType: 'json' }), 'body_type_unexpected'],
+    ['an empty body kind with a body limit', withAuthKind('bearer', {
+      ...R0, method: 'POST', class: 'write', maxBodyBytes: 9, inspect: 'gmail-empty-body', bodyType: 'empty',
+    }), 'body_type_limit'],
+    ['a json body kind without a body limit', withAuthKind('bearer', { ...R0, method: 'POST', class: 'write', inspect: 'graph-move', bodyType: 'json' }), 'body_type_limit'],
   ];
   for (const [label, decl, code] of CASES) {
     it(`${label} → ${code}, and no checker`, () => {
@@ -766,6 +803,11 @@ const REFUSALS: readonly Case[] = [
   ['an ArrayBuffer body', dav, 'caldav', pf({ body: new ArrayBuffer(2) }), 'body_malformed'],
   ['a lone surrogate', dav, 'caldav', pf({ body: 'a\ud800b' }), 'body_malformed'],
   ['a body over the limit', dav, 'caldav', pf({ body: big(4097) }), 'body_too_large'],
+  // S2: a bearer write route with a body kind needs its body; an 'empty' route takes none.
+  ['a json write without a body', restw, 'graph', { route: 'flags', method: 'PATCH', path: '/v1.0/me/messages/abc' }, 'body_missing'],
+  ['a json write with an empty body', restw, 'graph', { route: 'flags', method: 'PATCH', path: '/v1.0/me/messages/abc', body: '' }, 'body_missing'],
+  ['a mime write with empty bytes', restw, 'graph', { route: 'draft', method: 'POST', path: '/v1.0/me/messages', body: new Uint8Array(0) }, 'body_missing'],
+  ['a body on an empty route', restw, 'graph', { route: 'trash', method: 'POST', path: '/gmail/v1/users/me/messages/abcdef12/trash', body: '' }, 'body_not_allowed'],
   // host
   ['an uppercase host', dav, 'caldav', pf({ host: 'CalDAV.example.com' }), 'host_malformed', 'host_refused'],
   ['an IP host', dav, 'caldav', pf({ host: '127.0.0.1' }), 'host_malformed', 'host_refused'],
@@ -1218,22 +1260,33 @@ function withAuthKind(kind: 'basic' | 'bearer' | 'custom' | 'none', ...routes: u
 }
 const codesOf = (decl: unknown): string[] => problemsOf(decl).map((p) => p.code);
 
-describe('compile: no POST route compiles (post_route_unreviewed)', () => {
-  it('a POST in every class, with or without a body, snapshot binding, query or header, on every auth kind', () => {
+describe('compile: no POST route compiles off a bearer endpoint (post_route_unreviewed)', () => {
+  it('a POST in every class, with or without a body, snapshot binding, query or header, on every non-bearer auth kind', () => {
     const shapes: readonly Record<string, unknown>[] = [
       { class: 'write' }, { class: 'read' }, { class: 'write', maxBodyBytes: 64 }, { class: 'read', maxBodyBytes: 64 },
       { class: 'write', item: 'id', owner: 'id', requiresSnapshot: true }, { class: 'write', query: { allowed: ['a'] } },
     ];
-    for (const kind of ['basic', 'bearer', 'custom', 'none'] as const) {
+    for (const kind of ['basic', 'custom', 'none'] as const) {
       for (const s of shapes) {
         const codes = codesOf(withAuthKind(kind, { ...R0, ...s, method: 'POST' }));
         expect(codes, `${kind} ${JSON.stringify(s)}`).toContain('post_route_unreviewed');
         // Nothing else is wrong with a write POST: the ban alone refuses it.
         if (s.class === 'write') expect(codes, `${kind} ${JSON.stringify(s)}`).toEqual(['post_route_unreviewed']);
       }
+      // Even the exact shape the bearer rule admits is refused here (and its body kind is unexpected off bearer).
+      expect(codesOf(withAuthKind(kind, { ...R0, method: 'POST', class: 'write', maxBodyBytes: 64, inspect: 'graph-move', bodyType: 'json' })).sort(), kind)
+        .toEqual(['body_type_unexpected', 'post_route_unreviewed']);
     }
     // The class rule is still there behind the ban: a read POST also reports route_class_mismatch.
     expect(codesOf(withRoutes({ ...R0, method: 'POST' })).sort()).toEqual(['post_route_unreviewed', 'route_class_mismatch']);
+  });
+
+  it('on a bearer endpoint the same shapes are held to the reviewed bearer write rule instead', () => {
+    // No inspector and no body kind: both reported, never post_route_unreviewed.
+    expect(codesOf(withAuthKind('bearer', { ...R0, method: 'POST', class: 'write' })).sort()).toEqual(['body_type_missing', 'write_route_uninspected']);
+    expect(codesOf(withAuthKind('bearer', { ...R0, method: 'POST', class: 'read', maxBodyBytes: 64, inspect: 'graph-move', bodyType: 'json' })))
+      .toEqual(['route_class_mismatch']);
+    expect(codesOf(withAuthKind('bearer', { ...R0, method: 'POST', class: 'write', maxBodyBytes: 64, inspect: 'graph-move', bodyType: 'json' }))).toEqual([]);
   });
 
   it('the same shapes on every other method compile where they did (the ban is POST only)', () => {
@@ -1325,16 +1378,34 @@ describe('the header allowlist per auth kind (compile time)', () => {
     for (const h of FORBIDDEN_HEADERS) expect(codesOf(withAuthKind(kind, { ...R0, headers: [h] })), `${kind} ${h}`).toEqual(['header_forbidden']);
   });
 
-  it('a deliberate consequence: no PUT, PATCH or DELETE compiles on a bearer endpoint (its precondition header cannot be listed)', () => {
+  it('no PUT or DELETE compiles on a bearer endpoint (bearer_method_forbidden), and a DAV-shaped PATCH does not either', () => {
     const PUT = { name: 'put', method: 'PUT', path: '/x/(?<id>[a-z]+)', class: 'write', maxBodyBytes: 9, conditional: 'create' };
-    expect(codesOf(withAuthKind('bearer', { ...PUT, headers: ['if-none-match'] })).sort()).toEqual(['conditional_headers', 'header_auth_disallowed']);
-    expect(codesOf(withAuthKind('bearer', PUT))).toEqual(['conditional_headers']);
+    expect(codesOf(withAuthKind('bearer', { ...PUT, headers: ['if-none-match'] })).sort())
+      .toEqual(['bearer_method_forbidden', 'conditional_headers', 'header_auth_disallowed']);
+    expect(codesOf(withAuthKind('bearer', PUT)).sort()).toEqual(['bearer_method_forbidden', 'conditional_headers']);
     const bound = { item: 'id', owner: 'id', requiresSnapshot: true, overwrites: true, conditional: 'match', headers: ['if-match'] };
-    for (const m of ['PUT', 'PATCH', 'DELETE']) {
+    for (const m of ['PUT', 'DELETE']) {
       const r = { name: 'w', method: m, path: '/x/(?<id>[a-z]+)', class: 'write', ...(m === 'DELETE' ? {} : { maxBodyBytes: 9 }), ...bound };
-      expect(codesOf(withAuthKind('bearer', r)).sort(), m).toEqual(['conditional_headers', 'header_auth_disallowed']);
+      expect(codesOf(withAuthKind('bearer', r)).sort(), m).toEqual(['bearer_method_forbidden', 'conditional_headers', 'header_auth_disallowed']);
       expect(codesOf(withAuthKind('basic', r)), m).toEqual([]);   // the same route on a basic endpoint compiles
     }
+    // Even with a body kind and an inspector, a PUT or DELETE is never a bearer route.
+    for (const m of ['PUT', 'DELETE']) {
+      const r = { ...R0, method: m, class: 'write', ...(m === 'PUT' ? { maxBodyBytes: 9 } : {}), inspect: 'graph-flags-patch', bodyType: 'json' };
+      expect(codesOf(withAuthKind('bearer', r)), m).toContain('bearer_method_forbidden');
+    }
+    const patch = { name: 'w', method: 'PATCH', path: '/x/(?<id>[a-z]+)', class: 'write', maxBodyBytes: 9, ...bound };
+    expect(codesOf(withAuthKind('bearer', patch)).sort())
+      .toEqual(['body_type_missing', 'conditional_headers', 'header_auth_disallowed', 'write_route_uninspected']);
+    expect(codesOf(withAuthKind('basic', patch))).toEqual([]);
+  });
+
+  it('the bearer PATCH that compiles: class write, a flag-only inspector, a json body kind, no header, no snapshot', () => {
+    const r = { ...R0, method: 'PATCH', class: 'write', maxBodyBytes: 256, inspect: 'graph-flags-patch', bodyType: 'json' };
+    expect(codesOf(withAuthKind('bearer', r))).toEqual([]);
+    expect(codesOf(withAuthKind('bearer', { ...r, inspect: 'gmail-modify' }))).toEqual(['patch_route_not_flag_only']);
+    expect(codesOf(withAuthKind('bearer', { ...r, headers: ['content-type'] }))).toEqual(['header_auth_disallowed']);
+    expect(codesOf(withAuthKind('bearer', { ...r, bodyType: 'empty' }))).toEqual(['body_type_limit']);
   });
 
   it('an endpoint with an unknown auth kind allows no header either (it is refused anyway)', () => {
@@ -1898,5 +1969,70 @@ describe('the encoded-slash rule: decoded segments that only look like dot-segme
     expect(ok(sg('plain', '/v1.0/me/plain/...')).target).toBe('/v1.0/me/plain/...');
     expect(ok(sg('pairs', '/v1.0/me/pairs/q/...')).target).toBe('/v1.0/me/pairs/q/...');
     expect(refused(sg('pairs', '/v1.0/me/pairs/.../q')).rule).toBe('path_dot_segment');
+  });
+});
+
+// =====================================================================================================================
+// S2, the reviewed bearer write rule at request time: the match carries the route's body kind and the checked body copy;
+// the body kind's presence rule; the real manifests' write routes, including the encoded-slash sibling comparison against
+// routes of other methods.
+
+describe('check: bearer write routes (S2)', () => {
+  it('a json PATCH, a mime POST and an empty POST match with their body kind; the body is a private copy of what was given', () => {
+    const body = '{"isRead":true}';
+    const m = ok(checkRequest(restw, 'graph', { route: 'flags', method: 'PATCH', path: '/v1.0/me/messages/abc', body }));
+    expect(m).toMatchObject({ route: 'flags', method: 'PATCH', class: 'write', auth: 'bearer', bodyType: 'json', target: '/v1.0/me/messages/abc',
+      inspect: 'graph-flags-patch', maxBodyBytes: 256 });
+    expect(new TextDecoder().decode(m.body!)).toBe(body);
+    const bytes = enc.encode('QUJD');
+    const d = ok(checkRequest(restw, 'graph', { route: 'draft', method: 'POST', path: '/v1.0/me/messages', body: bytes }));
+    expect(d.bodyType).toBe('mime-base64');
+    expect([...d.body!]).toEqual([...bytes]);
+    expect(d.body).not.toBe(bytes);
+    bytes[0] = 0x58;
+    expect(new TextDecoder().decode(d.body!)).toBe('QUJD');
+    const t = ok(checkRequest(restw, 'graph', { route: 'trash', method: 'POST', path: '/gmail/v1/users/me/messages/abcdef12/trash' }));
+    expect(t.bodyType).toBe('empty');
+    expect(t.body).toBeNull();
+  });
+
+  it('a read route matches with bodyType null', () => {
+    expect(ok(checkRequest(restw, 'graph', { route: 'meta', method: 'GET', path: '/v1.0/me/messages/abc' })).bodyType).toBeNull();
+    expect(ok(rg('message-meta', '/v1.0/me/messages/abc')).bodyType).toBeNull();
+  });
+
+  it('every other method on a write route is method_mismatch (PUT, DELETE, GET, the lowercase spelling)', () => {
+    for (const method of ['PUT', 'DELETE', 'GET', 'patch', 'POST']) {
+      expect(refused(checkRequest(restw, 'graph', { route: 'flags', method, path: '/v1.0/me/messages/abc', body: '{}' })).rule, method).toBe('method_mismatch');
+    }
+  });
+
+  it('the real Graph write routes: a message id that decodes onto another route of ANY method is refused', () => {
+    const real = (route: string, method: string, path: string, body?: string): CheckResult =>
+      checkRequest(realGraph, 'graph', { route, method, path, ...(body !== undefined ? { body } : {}) });
+    // A flags PATCH whose id would address the move route, the raw read or the attachment list.
+    for (const id of ['x%2Fmove', 'x%2FMove', 'x%2F%24value', 'x%2Fattachments']) {
+      expect(real('message-flags', 'PATCH', `/v1.0/me/messages/${id}`, '{"isRead":true}'), id).toEqual({ ...SEP, route: 'message-flags' });
+    }
+    // A move whose id is only slashes, or forms a dot segment.
+    expect(real('message-move', 'POST', '/v1.0/me/messages/%2F/move', '{"destinationId":"inbox"}')).toEqual({ ...SEP, route: 'message-move' });
+    expect(refused(real('message-move', 'POST', '/v1.0/me/messages/../move', '{"destinationId":"inbox"}')).rule).toBe('path_dot_segment');
+    // A legitimate encoded slash is accepted on both.
+    expect(ok(real('message-flags', 'PATCH', '/v1.0/me/messages/AAMk%2FQUJD', '{"isRead":true}')).target).toBe('/v1.0/me/messages/AAMk%2FQUJD');
+    expect(ok(real('message-move', 'POST', '/v1.0/me/messages/AAMk%2FQUJD/move', '{"destinationId":"inbox"}')).target)
+      .toBe('/v1.0/me/messages/AAMk%2FQUJD/move');
+    // The read routes now also compare against the write routes: an id that decodes onto the move route is refused.
+    expect(rg('message-meta', '/v1.0/me/messages/x%2Fmove')).toEqual({ ...SEP, route: 'message-meta' });
+  });
+
+  it('the same-resource exception: a read keeps its verdict against the write twin of its path; the write never gets it', () => {
+    // message-meta and message-flags share one path source. An id with a leading or trailing slash collapses onto the same
+    // path: accepted on the read, as before S2 (it only repeats the read's own match), refused on the PATCH (a normalizing
+    // server would write another message).
+    for (const id of ['x%2F', '%2Fx', 'inbox%2F', 'INBOX%2F']) {
+      expect(ok(rg('message-meta', `/v1.0/me/messages/${id}`)).target, id).toBe(`/v1.0/me/messages/${id}`);
+      expect(checkRequest(realGraph, 'graph', { route: 'message-flags', method: 'PATCH', path: `/v1.0/me/messages/${id}`, body: '{"isRead":true}' }), id)
+        .toEqual({ ...SEP, route: 'message-flags' });
+    }
   });
 });

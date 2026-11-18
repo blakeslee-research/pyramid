@@ -6,7 +6,7 @@ import type { Config } from './config';
 import type { Env } from './env';
 import { BridgeError } from './errors';
 import { withRetry } from './retry';
-import { basicAuthorization, oauthClientSecret } from './secrets';
+import { appClientSecret, basicAuthorization } from './secrets';
 import type { ByteTransport } from './transport';
 
 export type TcpService = 'imap' | 'smtp';
@@ -46,28 +46,51 @@ export interface Egress {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Linked work mail accounts (DESIGN §14). Read-only by construction: the two mail APIs accept GET only, the two token
-// endpoints POST only (a fixed grant form; the client credentials are attached here, never by the caller), every host
-// is hard-coded, every path is pinned to the signed-in user's own mailbox, and redirects are never followed.
+// REST mail accounts (DESIGN §14; S2). Every host is hard-coded; every API path is pinned to the signed-in user's own
+// mailbox AND to the method-and-path table below, whose write and send rows need the per-call abilities the core
+// computes (never the connector): so a binding that may not write cannot write, whatever its token allows. The token
+// endpoints take a fixed grant form, and the client credentials of the request's panel app are attached here, after
+// validation, never by the caller. Google's revocation endpoint takes the token only. Redirects are never followed.
 
-export type LinkedTarget = 'graph' | 'gmail' | 'm365-token' | 'google-token';
+export type LinkedTarget = 'graph' | 'gmail' | 'ms-token' | 'google-token' | 'google-revoke';
 
 export const LINKED_HOSTS: Readonly<Record<LinkedTarget, string>> = Object.freeze({
   graph: 'graph.microsoft.com',
   gmail: 'gmail.googleapis.com',
-  'm365-token': 'login.microsoftonline.com',
+  'ms-token': 'login.microsoftonline.com',
   'google-token': 'oauth2.googleapis.com',
+  'google-revoke': 'oauth2.googleapis.com',
 });
+
+/**
+ * The label of a target in error reasons (`<label>_response`): the Microsoft token target keeps its pre-S2 label
+ * `m365-token`, so the recorded answers and the closed reason lists (call-context, log) stay as they were.
+ */
+export const LINKED_TARGET_LABELS: Readonly<Record<LinkedTarget, string>> = Object.freeze({
+  graph: 'graph', gmail: 'gmail', 'ms-token': 'm365-token', 'google-token': 'google-token', 'google-revoke': 'google-revoke',
+});
+
+/** A request body's form; the content type is fixed by it (json → application/json, mime-base64 → text/plain, empty → none). */
+export type LinkedBodyType = 'json' | 'mime-base64' | 'empty';
 
 export interface LinkedHttpRequest {
   target: LinkedTarget;
-  /** Path plus optional query, already percent-encoded. API targets: within the user's own mailbox (see LINKED_API_PATH). */
+  /** Path plus optional query, already percent-encoded. API targets: one row of LINKED_RULES. */
   path: string;
+  timeoutMs: number; maxResponseBytes: number;
+  /** API targets: the method (default GET). Token and revoke targets: POST only (absent or 'POST'). */
+  method?: 'GET' | 'POST' | 'PATCH';
   /** API targets only (required): the access token. */
   bearer?: string;
-  /** Token targets only (required): the grant parameters; client_id and client_secret are added by egress. */
+  /** API POST/PATCH only (required there, refused on GET): the body, in the form its rule names. */
+  body?: Uint8Array;
+  bodyType?: LinkedBodyType;
+  /** API targets: the per-call pin. A write row needs `write`, a send row `send`; absent = neither (reads only). */
+  abilities?: { write: boolean; send: boolean };
+  /** Token and revoke targets (required): the panel app whose client the request belongs to. */
+  app?: { id: string; provider: 'google' | 'microsoft'; clientId: string; authority: string };
+  /** Token and revoke targets only (required): the grant parameters; client_id and client_secret are added by egress. */
   form?: Readonly<Record<string, string>>;
-  timeoutMs: number; maxResponseBytes: number;
 }
 export interface LinkedHttpResponse { status: number; headers: Headers; bytes: Uint8Array }
 
@@ -76,23 +99,73 @@ export const LINKED_API_PATH: Readonly<Record<'graph' | 'gmail', RegExp>> = Obje
   graph: /^\/v1\.0\/me(?:[/?]|$)/,
   gmail: /^\/gmail\/v1\/users\/me\//,
 });
+
+/** One row of the method-and-path table: the class says which ability it needs (read: none). */
+export interface LinkedRule {
+  readonly target: 'graph' | 'gmail'; readonly method: 'GET' | 'POST' | 'PATCH'; readonly path: RegExp;
+  readonly cls: 'read' | 'write' | 'send'; readonly bodyType: LinkedBodyType | null;
+}
+
+/**
+ * The egress outer pin for API targets (plan §3.9; the connector routes are the inner pin). Paths are matched after
+ * cleanLinkedPath; write and send rows are anchored at both ends, so they take no query string. There is no PUT, no
+ * DELETE, no /sendMail, no /upload/ path and no untrash.
+ */
+export const LINKED_RULES: readonly LinkedRule[] = Object.freeze(([
+  { target: 'graph', method: 'GET', path: /^\/v1\.0\/me(?:[/?]|$)/, cls: 'read', bodyType: null },
+  { target: 'graph', method: 'POST', path: /^\/v1\.0\/me\/messages$/, cls: 'write', bodyType: 'mime-base64' },
+  { target: 'graph', method: 'POST', path: /^\/v1\.0\/me\/messages\/[^/?]{1,1536}\/move$/, cls: 'write', bodyType: 'json' },
+  { target: 'graph', method: 'PATCH', path: /^\/v1\.0\/me\/messages\/[^/?]{1,1536}$/, cls: 'write', bodyType: 'json' },
+  { target: 'graph', method: 'POST', path: /^\/v1\.0\/me\/messages\/[^/?]{1,1536}\/send$/, cls: 'send', bodyType: 'empty' },
+  { target: 'gmail', method: 'GET', path: /^\/gmail\/v1\/users\/me\//, cls: 'read', bodyType: null },
+  { target: 'gmail', method: 'POST', path: /^\/gmail\/v1\/users\/me\/messages\/[0-9a-f]{6,32}\/modify$/, cls: 'write', bodyType: 'json' },
+  { target: 'gmail', method: 'POST', path: /^\/gmail\/v1\/users\/me\/messages\/[0-9a-f]{6,32}\/trash$/, cls: 'write', bodyType: 'empty' },
+  { target: 'gmail', method: 'POST', path: /^\/gmail\/v1\/users\/me\/drafts$/, cls: 'write', bodyType: 'json' },
+  { target: 'gmail', method: 'POST', path: /^\/gmail\/v1\/users\/me\/messages\/send$/, cls: 'send', bodyType: 'json' },
+] satisfies LinkedRule[]).map((r): LinkedRule => Object.freeze(r)));
+
+/** Request body caps: Graph MIME (base64) 4,000,000 bytes; JSON bodies 6 MiB (Gmail `raw`). */
+export const LINKED_BODY_MAX: Readonly<Record<'mime-base64' | 'json', number>> = Object.freeze({ 'mime-base64': 4_000_000, json: 6 * 1024 * 1024 });
+
 /** RFC 3986 path and query characters (no fragment, no space, no backslash). */
 const LINKED_PATH_RE = /^\/[A-Za-z0-9\-._~%!$&'()*+,;=:@/?]{0,8190}$/;
 const LINKED_BEARER_RE = /^[A-Za-z0-9\-._~+/=]{10,8192}$/;
 const LINKED_FORM_KEYS: ReadonlySet<string> = new Set(['grant_type', 'code', 'redirect_uri', 'code_verifier', 'refresh_token', 'scope']);
 const LINKED_GRANT_TYPES: ReadonlySet<string> = new Set(['authorization_code', 'refresh_token']);
+const REVOKE_FORM_KEYS: ReadonlySet<string> = new Set(['token']);
+/** A Microsoft authority in a token path (plan §3.8). */
+const MS_AUTHORITY_RE = /^(common|organizations|consumers|[0-9a-f-]{36}|[a-z0-9.-]{3,253})$/;
+const APP_ID_RE = /^[a-z][a-z0-9-]{1,30}$/;
+const CLIENT_ID_RE = /^[!-~]{1,256}$/;
+/** In a write or send path: a percent-encoded '%' (double encoding) or backslash is never a legitimate id. */
+const WRITE_PATH_FORBIDDEN_RE = /%25|%5c/i;
+/** Standard base64 (the Graph MIME body), padding at the end only. */
+const BASE64_BODY_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 /** Graph: immutable ids, so a message keeps its id when it moves between folders. */
 const GRAPH_PREFER = 'IdType="ImmutableId"';
 
 /** A path segment that is a dot segment, literally or percent-encoded. */
 const DOT_SEGMENT_RE = /^(?:\.|%2e){1,2}$/i;
 
-/** Allowed characters only, and a pathname without dot segments or empty segments (no `//`). */
+/** An encoded separator a server may decode into a path separator: `%2F` (slash) and `%5C` (backslash), any case. */
+const ENCODED_SEPARATOR_RE = /%2f|%5c/gi;
+
+/** Whether `pathname` has a dot segment (literal or percent-encoded) or an empty segment other than a trailing one. */
+function badSegments(pathname: string): boolean {
+  const segs = pathname.split('/').slice(1);
+  return segs.some((s, i) => DOT_SEGMENT_RE.test(s) || (s === '' && i < segs.length - 1));
+}
+
+/**
+ * Allowed characters only, and a pathname without dot segments or empty segments (no `//`), both as sent AND with every
+ * encoded separator (%2F, %5C, any case) read as `/` (S2 fix pass B-1): an agent-chosen id such as `x%2F..%2F..%2FmailFolders`
+ * must not climb out of `/messages/{id}` at a provider that decodes it. The path SENT is unchanged; an id that merely
+ * contains an encoded slash between ordinary characters (a Graph id `AAMk%2FAb%3D`) still passes.
+ */
 export function cleanLinkedPath(path: unknown): path is string {
   if (typeof path !== 'string' || !LINKED_PATH_RE.test(path)) return false;
   const pathname = path.split('?', 1)[0] ?? '';
-  const segs = pathname.split('/').slice(1);
-  return !segs.some((s, i) => DOT_SEGMENT_RE.test(s) || (s === '' && i < segs.length - 1));
+  return !badSegments(pathname) && !badSegments(pathname.replace(ENCODED_SEPARATOR_RE, '/'));
 }
 
 export type ConnectFn = (addr: { hostname: string; port: number }, opts: { secureTransport: 'on' | 'starttls'; allowHalfOpen: false }) => ByteTransport;
@@ -327,18 +400,32 @@ function buildEgress(env: Env, cfg: Config, impl?: EgressImpl): Egress {
     }
   }
 
-  /** The OAuth client of a token target: from the config and the provider's secret; missing → disabled. */
-  function linkedClient(target: 'm365-token' | 'google-token'): { clientId: string; secret: string; path: string } {
-    if (target === 'm365-token') {
-      const a = cfg.linked.m365;
-      const secret = oauthClientSecret(env, 'M365_CLIENT_SECRET');
-      if (a === null || secret === null) throw new BridgeError('disabled');
-      return { clientId: a.clientId, secret, path: `/${a.tenant}/oauth2/v2.0/token` };
+  /** The panel app of a token or revoke request, validated (shape and provider/target match); anything else → internal. */
+  function linkedApp(req: LinkedHttpRequest, provider: 'google' | 'microsoft'): NonNullable<LinkedHttpRequest['app']> {
+    const a = req.app;
+    if (a === null || typeof a !== 'object' || a.provider !== provider || typeof a.id !== 'string' || !APP_ID_RE.test(a.id)
+      || typeof a.clientId !== 'string' || !CLIENT_ID_RE.test(a.clientId) || typeof a.authority !== 'string') {
+      throw new BridgeError('internal');
     }
-    const a = cfg.linked.gmail;
-    const secret = oauthClientSecret(env, 'GMAIL_CLIENT_SECRET');
-    if (a === null || secret === null) throw new BridgeError('disabled');
-    return { clientId: a.clientId, secret, path: '/token' };
+    if (provider === 'microsoft' ? !MS_AUTHORITY_RE.test(a.authority) : a.authority !== 'google') throw new BridgeError('internal');
+    return { id: a.id, provider: a.provider, clientId: a.clientId, authority: a.authority };
+  }
+
+  /** The form of a token or revoke request: only `allowed` keys, each a non-empty string of at most 8,192 characters. */
+  function linkedForm(raw: unknown, allowed: ReadonlySet<string>): URLSearchParams {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new BridgeError('internal');
+    const form = new URLSearchParams();
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (!allowed.has(k) || typeof v !== 'string' || v.length === 0 || v.length > 8192) throw new BridgeError('internal');
+      form.set(k, v);
+    }
+    return form;
+  }
+
+  /** The API rule `req` falls under (method and path), or null. */
+  function linkedRule(target: 'graph' | 'gmail', method: string, path: string): LinkedRule | null {
+    for (const r of LINKED_RULES) if (r.target === target && r.method === method && r.path.test(path)) return r;
+    return null;
   }
 
   async function linkedFetch(req: LinkedHttpRequest): Promise<LinkedHttpResponse> {
@@ -349,29 +436,69 @@ function buildEgress(env: Env, cfg: Config, impl?: EgressImpl): Egress {
     }
     if (!cleanLinkedPath(req.path)) throw new BridgeError('internal');
     const headers = new Headers();
-    let method: 'GET' | 'POST';
-    let body: string | undefined;
+    let method: 'GET' | 'POST' | 'PATCH';
+    let body: string | Uint8Array<ArrayBuffer> | undefined;
     if (req.target === 'graph' || req.target === 'gmail') {
-      if (req.form !== undefined || !LINKED_API_PATH[req.target].test(req.path)) throw new BridgeError('internal');
+      if (req.form !== undefined || req.app !== undefined || !LINKED_API_PATH[req.target].test(req.path)) throw new BridgeError('internal');
       if (typeof req.bearer !== 'string' || !LINKED_BEARER_RE.test(req.bearer)) throw new BridgeError('internal');
-      method = 'GET';
+      const m = req.method ?? 'GET';
+      if (m !== 'GET' && m !== 'POST' && m !== 'PATCH') throw new BridgeError('internal');
+      const rule = linkedRule(req.target, m, req.path);
+      if (rule === null) throw new BridgeError('internal');
+      if (rule.cls === 'read') {
+        if (req.body !== undefined || req.bodyType !== undefined) throw new BridgeError('internal');
+      } else {
+        // The per-call pin: a write row needs abilities.write, a send row abilities.send (computed by the core per call).
+        const ab = req.abilities;
+        const allowed = ab !== null && typeof ab === 'object' && (rule.cls === 'write' ? ab.write === true : ab.send === true);
+        if (!allowed) throw new BridgeError('internal', { reason: 'linked_ability' });
+        if (WRITE_PATH_FORBIDDEN_RE.test(req.path) || req.bodyType !== rule.bodyType) throw new BridgeError('internal');
+        const b = req.body;
+        if (rule.bodyType === 'empty') {
+          if (b !== undefined && !(b instanceof Uint8Array && b.byteLength === 0)) throw new BridgeError('internal');
+          body = new Uint8Array(0);
+        } else {
+          if (!(b instanceof Uint8Array) || b.byteLength === 0) throw new BridgeError('internal');
+          if (b.byteLength > LINKED_BODY_MAX[rule.bodyType === 'json' ? 'json' : 'mime-base64']) throw new BridgeError('too_large', { reason: 'linked_request' });
+          if (rule.bodyType === 'mime-base64') {
+            let ascii = '';
+            for (let i = 0; i < b.byteLength; i += 8192) ascii += String.fromCharCode(...b.subarray(i, i + 8192));
+            if (!BASE64_BODY_RE.test(ascii) || ascii.length % 4 !== 0) throw new BridgeError('internal');
+          }
+          const copy = new Uint8Array(b.byteLength);
+          copy.set(b);
+          body = copy;
+          headers.set('Content-Type', rule.bodyType === 'json' ? 'application/json' : 'text/plain');
+        }
+      }
+      method = m;
       headers.set('Authorization', `Bearer ${req.bearer}`);
       if (req.target === 'graph') headers.set('Prefer', GRAPH_PREFER);
     } else {
-      if (req.bearer !== undefined || req.form === null || typeof req.form !== 'object') throw new BridgeError('internal');
-      const client = linkedClient(req.target);
-      if (req.path !== client.path) throw new BridgeError('internal');
-      const form = new URLSearchParams();
-      for (const [k, v] of Object.entries(req.form)) {
-        if (!LINKED_FORM_KEYS.has(k) || typeof v !== 'string' || v.length === 0 || v.length > 8192) throw new BridgeError('internal');
-        form.set(k, v);
+      if (req.bearer !== undefined || req.body !== undefined || req.bodyType !== undefined || req.abilities !== undefined) throw new BridgeError('internal');
+      if (req.method !== undefined && req.method !== 'POST') throw new BridgeError('internal');
+      if (req.target === 'google-revoke') {
+        linkedApp(req, 'google');
+        if (req.path !== '/revoke') throw new BridgeError('internal');
+        const form = linkedForm(req.form, REVOKE_FORM_KEYS);
+        if (form.get('token') === null) throw new BridgeError('internal');
+        // No client credentials on a revocation (Google's revoke endpoint takes the token only).
+        body = form.toString();
+      } else {
+        const provider = req.target === 'ms-token' ? 'microsoft' : 'google';
+        const app = linkedApp(req, provider);
+        const path = provider === 'microsoft' ? `/${app.authority}/oauth2/v2.0/token` : '/token';
+        if (req.path !== path) throw new BridgeError('internal');
+        const form = linkedForm(req.form, LINKED_FORM_KEYS);
+        if (!LINKED_GRANT_TYPES.has(form.get('grant_type') ?? '')) throw new BridgeError('internal');
+        // 2. Only after validation: the app's client credentials (client_secret_post, accepted by both providers).
+        const secret = await appClientSecret(env, { id: app.id, provider: app.provider, clientId: app.clientId });
+        if (secret === null) throw new BridgeError('disabled');
+        form.set('client_id', app.clientId);
+        form.set('client_secret', secret);
+        body = form.toString();
       }
-      if (!LINKED_GRANT_TYPES.has(form.get('grant_type') ?? '')) throw new BridgeError('internal');
-      // 2. Only after validation: the client credentials (client_secret_post, accepted by both providers).
-      form.set('client_id', client.clientId);
-      form.set('client_secret', client.secret);
       method = 'POST';
-      body = form.toString();
       headers.set('Content-Type', 'application/x-www-form-urlencoded');
     }
     headers.set('User-Agent', USER_AGENT);
@@ -394,7 +521,7 @@ function buildEgress(env: Env, cfg: Config, impl?: EgressImpl): Egress {
         throw new BridgeError('upstream_unavailable', { reason: 'redirect_rejected' });
       }
       try {
-        const bytes = await readBytesCapped(res, req.maxResponseBytes, `${req.target}_response`);
+        const bytes = await readBytesCapped(res, req.maxResponseBytes, `${LINKED_TARGET_LABELS[req.target]}_response`);
         return { status: res.status, headers: res.headers, bytes };
       } catch (e) {
         if (e instanceof BridgeError) throw e;

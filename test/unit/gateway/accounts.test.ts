@@ -439,12 +439,17 @@ describe('src/gateway/contract.ts', () => {
 // D6b: the bindings a grant sees (visibleBindings, opEnabled), their status (bindingStatus) and the accounts_list view
 // (accountsListView). Synthetic grants (tag lists) over the design's worked example (§7.2) in declared mode, and the
 // synthesized live shape. In D6b every live grant is `{tags: '*'}`; the filtering is proven here before D7a narrows it.
-import { M365_VARS, STRONG_KEY, WORKED_EXAMPLE, WORKED_EXAMPLE_SECRETS, clone } from '../config/helpers';
 import {
-  accountsListView, bindingStatus, bindingStatuses, bindingStatusesWith, opEnabled, visibleBindings, type GrantView, type StatusReads,
-  type VisibleBinding,
+  FORMER_LINKED_VARS, STRONG_KEY, WORKED_EXAMPLE, WORKED_EXAMPLE_SECRETS, clone, panelAccount, panelApps, panelDoc, panelSnapshot,
+} from '../config/helpers';
+import {
+  accountKindOf, accountsListView, bindingDetailsWith, bindingStatus, bindingStatuses, bindingStatusesWith, opEnabled, restAccountOf,
+  restStatusHint, visibleBindings, type GrantView, type StatusReads, type VisibleBinding,
 } from '../../../src/gateway/accounts';
-import { FakeState } from '../../fakes/fake-state';
+import { withSettings } from '../../../src/core/config';
+import type { AccountHealth, LinkInfo } from '../../../src/core/state';
+import type { PanelAccount } from '../../../src/settings/doc';
+import { FakeClock, FakeState } from '../../fakes/fake-state';
 
 const ALL: GrantView = { tags: '*' };
 
@@ -497,9 +502,11 @@ describe('D6b visibleBindings', () => {
     expect(by.get('icloud/mail')!.ops).toEqual({ read: true, write: true, send: true });
     expect(by.get('icloud/calendar')!.ops).toEqual({ read: true, write: true, send: false });
     expect(by.get('icloud/contacts')!.ops).toEqual({ read: true, write: true, send: false });
-    // graph-mail: read only through m365.mail.read; its configured write and send have no legacy family → off.
-    expect(by.get('m365/mail')!.ops).toEqual({ read: e['m365.mail.read'], write: false, send: false });
-    expect(by.get('gmail/mail')!.ops).toEqual({ read: e['gmail.mail.read'], write: false, send: false });
+    // graph-mail / gmail-mail: through the provider family (m365.mail.read / gmail.mail.read), which only panel accounts turn on
+    // (Run 2 S2): a config-file Google or Microsoft account has every op off.
+    expect(e['m365.mail.read'] || e['gmail.mail.read']).toBe(false);
+    expect(by.get('m365/mail')!.ops).toEqual({ read: false, write: false, send: false });
+    expect(by.get('gmail/mail')!.ops).toEqual({ read: false, write: false, send: false });
     // Connectors with no legacy family (graph-calendar, google-calendar, imap, caldav, carddav): every op off.
     for (const k of ['m365/calendar', 'gmail/calendar', 'fastmail/mail', 'fastmail/calendar', 'fastmail/contacts']) {
       expect(by.get(k)!.ops, k).toEqual({ read: false, write: false, send: false });
@@ -562,6 +569,95 @@ describe('D6b opEnabled', () => {
   });
 });
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Run 2 S2: Google and Microsoft accounts declared through stored settings (the M365_* / GMAIL_* variables configure nothing)
+
+const GRAPH = 'https://graph.microsoft.com/';
+const GMAILS = 'https://www.googleapis.com/auth/';
+const MS_READ = ['openid', 'profile', 'offline_access', `${GRAPH}User.Read`, `${GRAPH}Mail.Read`];
+const MS_WRITE = ['openid', 'profile', 'offline_access', `${GRAPH}User.Read`, `${GRAPH}Mail.ReadWrite`];
+const MS_SEND = [...MS_WRITE, `${GRAPH}Mail.Send`];
+const G_READ = ['openid', `${GMAILS}gmail.readonly`];
+const G_WRITE = ['openid', `${GMAILS}gmail.modify`];
+const SEALED = `s1.${'A'.repeat(16)}.${'B'.repeat(40)}`;
+const READ_ONLY_OPS = { read: true, write: false, send: false };
+
+/** testEnv (CAP_MAIL_* on) with a strong LINKED_TOKEN_KEY unless `weak`, and `accounts` declared on the panel (apps `ms`, `google`). */
+async function panelWorld(accounts: PanelAccount[], o: { weak?: boolean; env?: Record<string, string> } = {}): Promise<{ env: Env; cfg: Config }> {
+  const env = testEnv({ ...(o.weak === true ? {} : { LINKED_TOKEN_KEY: STRONG_KEY }), ...(o.env ?? {}) } as Partial<Env>);
+  const cfg = withSettings(parseConfig(env), panelSnapshot(panelDoc({ apps: await panelApps(), accounts })));
+  return { env, cfg };
+}
+
+const bindingOf = (d: { env: Env; cfg: Config }, account: string): VisibleBinding =>
+  visibleBindings(d, ALL, 'mail').find((v) => v.account === account)!;
+
+/** StatusReads over a FakeState (what bindingStatuses builds). */
+const readsOf = (state: FakeState): StatusReads => ({
+  circuitOpen: async () => (await state.getControl()).circuit.open === true,
+  links: () => state.linkList(),
+  health: (accounts) => state.healthFor([...accounts]),
+});
+
+describe('Run 2 S2: Google and Microsoft accounts from stored settings (visibleBindings)', () => {
+  it('the former M365_* / GMAIL_* variables give no account; the panel declares any number per provider, in document order', async () => {
+    const old = testEnv({ ...FORMER_LINKED_VARS, LINKED_TOKEN_KEY: STRONG_KEY } as Partial<Env>);
+    expect(visibleBindings({ env: old, cfg: parseConfig(old) }, ALL).map(keyOf)).toEqual(['icloud/mail', 'icloud/calendar', 'icloud/contacts']);
+    const d = await panelWorld([panelAccount('work', 'ms'), panelAccount('school-2', 'ms'), panelAccount('home-g', 'google'), panelAccount('lab', 'google')]);
+    expect(visibleBindings(d, ALL).map(keyOf)).toEqual(['icloud/mail', 'icloud/calendar', 'icloud/contacts', 'work/mail', 'school-2/mail', 'home-g/mail', 'lab/mail']);
+    expect(bindingOf(d, 'work').binding.connector).toBe('graph-mail');
+    expect(bindingOf(d, 'lab').binding.connector).toBe('gmail-mail');
+    expect(bindingOf(d, 'work').tags).toEqual(['work']);
+  });
+
+  it('ops = switch ∧ connector ∧ policy ∧ the provider family, and CAP_MAIL_WRITE / CAP_MAIL_SEND as ceilings', async () => {
+    const d = await panelWorld([
+      panelAccount('all', 'ms'), panelAccount('ro', 'ms', { readOnly: true }), panelAccount('draft', 'google', { draftOnly: true }),
+      panelAccount('reader', 'google', { ops: READ_ONLY_OPS }), panelAccount('off', 'ms', { enabled: false }),
+    ]);
+    expect(bindingOf(d, 'all').ops).toEqual({ read: true, write: true, send: true });
+    expect(bindingOf(d, 'ro').ops).toEqual({ read: true, write: false, send: false });
+    expect(bindingOf(d, 'ro').readOnly).toBe(true);
+    expect(bindingOf(d, 'draft').ops).toEqual({ read: true, write: true, send: true });
+    expect(bindingOf(d, 'draft').draftOnly).toBe(true);
+    expect(bindingOf(d, 'reader').ops).toEqual(READ_ONLY_OPS);
+    // A switched-off account has no binding at all.
+    expect(visibleBindings(d, ALL).some((v) => v.account === 'off')).toBe(false);
+    // The deployment's mail switches stay ceilings for every mail account.
+    const noSend = await panelWorld([panelAccount('all', 'ms')], { env: { CAP_MAIL_SEND: 'false' } });
+    expect(bindingOf(noSend, 'all').ops).toEqual({ read: true, write: true, send: false });
+    const noWrite = await panelWorld([panelAccount('all', 'google')], { env: { CAP_MAIL_WRITE: 'false' } });
+    expect(bindingOf(noWrite, 'all').ops).toEqual({ read: true, write: false, send: true });
+    const noRead = await panelWorld([panelAccount('all', 'google')], { env: { CAP_MAIL_READ: 'false' } });
+    expect(bindingOf(noRead, 'all').ops).toEqual({ read: false, write: false, send: false });
+    // Without a strong LINKED_TOKEN_KEY the provider family is off: every op.
+    const weak = await panelWorld([panelAccount('all', 'ms')], { weak: true });
+    expect(bindingOf(weak, 'all').ops).toEqual({ read: false, write: false, send: false });
+  });
+
+  it('accountKindOf: the kind is the mail binding\'s provider, never the account name', async () => {
+    const d = await panelWorld([panelAccount('gmail', 'ms'), panelAccount('m365', 'google'), panelAccount('work', 'ms')]);
+    const kindOf = accountKindOf(visibleBindings(d, ALL));
+    expect(kindOf('icloud')).toBe('icloud');
+    expect(kindOf('gmail')).toBe('m365');
+    expect(kindOf('m365')).toBe('gmail');
+    expect(kindOf('work')).toBe('m365');
+    expect(kindOf('nobody')).toBeNull();
+    // Calendar and contacts bindings give no mail kind.
+    expect(accountKindOf(visibleBindings(d, ALL, 'calendar'))('icloud')).toBeNull();
+  });
+
+  it('restAccountOf: the account\'s panel app as OAuth uses it; null for iCloud, unknown accounts and file apps', async () => {
+    const d = await panelWorld([panelAccount('work', 'ms')]);
+    const model = getGatewayConfigFor(d.env, d.cfg);
+    expect(restAccountOf(model, 'work')).toEqual({ account: 'work', kind: 'm365', app: { id: 'ms', provider: 'microsoft', clientId: '11111111-1111-1111-1111-111111111111', authority: 'common' } });
+    expect(restAccountOf(model, 'icloud')).toBeNull();
+    expect(restAccountOf(model, 'nobody')).toBeNull();
+    const file = declared();
+    expect(restAccountOf(getGatewayConfigFor(file.env, file.cfg), 'm365')).toBeNull();
+  });
+});
+
 describe('D6b bindingStatus and accountsListView', () => {
   const caps = (c: string): readonly string[] => [`cap:${c}`];
 
@@ -575,53 +671,194 @@ describe('D6b bindingStatus and accountsListView', () => {
     expect(await bindingStatus({ env, cfg, state }, mail!)).toBe('circuit_open');
   });
 
-  it('linked mail: not_linked until linked, ok once linked, config_problem without a strong LINKED_TOKEN_KEY', async () => {
-    const vars = { ...M365_VARS, M365_CLIENT_SECRET: 'm365-secret-value' } as Partial<Env>;
-    const env = testEnv({ ...vars, LINKED_TOKEN_KEY: STRONG_KEY } as Partial<Env>);
-    const cfg = parseConfig(env);
+  it('Google and Microsoft: not_linked until signed in, ok once signed in, config_problem without a strong LINKED_TOKEN_KEY', async () => {
+    const d = await panelWorld([panelAccount('m365', 'ms', { ops: READ_ONLY_OPS })]);
     const state = new FakeState();
-    const m365 = visibleBindings({ env, cfg }, ALL, 'mail').find((v) => v.account === 'm365')!;
+    const m365 = bindingOf(d, 'm365');
     expect(m365.binding.connector).toBe('graph-mail');
-    expect(await bindingStatus({ env, cfg, state }, m365)).toBe('not_linked');
+    expect(await bindingStatus({ ...d, state }, m365)).toBe('not_linked');
     // A legacy `linked_accounts` row is never read (owner decision 24): still not linked.
     state.linked.set('m365', { provider: 'm365', address: 'me@corp.example', linkId: 'L1', linkedAt: 1, updatedAt: 1, sealed: 's1.x' });
-    expect(await bindingStatus({ env, cfg, state }, m365)).toBe('not_linked');
-    // A link in `links` (the store account_info read before D6b) makes it ok.
-    await state.linkPut('m365', 'microsoft', 'me@corp.example', `s1.${'A'.repeat(16)}.${'B'.repeat(40)}`, ['mail.read']);
-    expect(await bindingStatus({ env, cfg, state }, m365)).toBe('ok');
-    const weakEnv = testEnv(vars);
-    const weakCfg = parseConfig(weakEnv);
-    const weak = visibleBindings({ env: weakEnv, cfg: weakCfg }, ALL, 'mail').find((v) => v.account === 'm365');
-    if (weak !== undefined) expect(await bindingStatus({ env: weakEnv, cfg: weakCfg, state }, weak)).toBe('config_problem');
+    expect(await bindingStatus({ ...d, state }, m365)).toBe('not_linked');
+    // A sign-in in `links` makes it ok.
+    await state.linkPut('m365', 'microsoft', 'me@corp.example', SEALED, MS_READ);
+    expect(await bindingStatus({ ...d, state }, m365)).toBe('ok');
+    // The same document without a strong key: the binding is visible (every op off) and config_problem.
+    const weak = await panelWorld([panelAccount('m365', 'ms', { ops: READ_ONLY_OPS })], { weak: true });
+    expect(await bindingStatus({ ...weak, state }, bindingOf(weak, 'm365'))).toBe('config_problem');
+  });
+
+  it('Google and Microsoft statuses, first match wins: relink_required, insufficient_scope, ok; the over-scoped sign-in is only reported', async () => {
+    const state = new FakeState();
+    const status = async (acct: PanelAccount, link: { provider?: 'microsoft' | 'google'; scopes: string[] } | null): Promise<string> => {
+      const d = await panelWorld([acct]);
+      const s = new FakeState();
+      if (link !== null) await s.linkPut(acct.id, link.provider ?? (acct.app === 'ms' ? 'microsoft' : 'google'), 'me@corp.example', SEALED, link.scopes);
+      return bindingStatus({ ...d, state: s }, bindingOf(d, acct.id));
+    };
+    const ms = (over: Partial<PanelAccount> = {}): PanelAccount => panelAccount('work', 'ms', over);
+    const g = (over: Partial<PanelAccount> = {}): PanelAccount => panelAccount('home', 'google', over);
+    // relink_required: the row names the other provider, or holds a scope outside the known universe.
+    expect(await status(ms({ ops: READ_ONLY_OPS }), { provider: 'google', scopes: G_READ })).toBe('relink_required');
+    expect(await status(ms({ ops: READ_ONLY_OPS }), { scopes: [...MS_READ, `${GRAPH}Files.Read`] })).toBe('relink_required');
+    expect(await status(g({ ops: READ_ONLY_OPS }), { scopes: [...G_READ, 'https://mail.google.com/'] })).toBe('relink_required');
+    // insufficient_scope: a write switch on a read sign-in; a send without Mail.Send (draft-only off); a read switch whose scope is gone.
+    expect(await status(ms({ ops: { read: true, write: true, send: false } }), { scopes: MS_READ })).toBe('insufficient_scope');
+    expect(await status(ms(), { scopes: MS_WRITE })).toBe('insufficient_scope');
+    expect(await status(g({ ops: { read: true, write: false, send: true } }), { scopes: G_READ })).toBe('insufficient_scope');
+    expect(await status(ms({ ops: READ_ONLY_OPS }), { scopes: ['openid', 'profile', 'offline_access', `${GRAPH}User.Read`] })).toBe('insufficient_scope');
+    // ok: Microsoft draft-only by design holds no Mail.Send (structural); Google's gmail.modify covers sending.
+    expect(await status(ms({ draftOnly: true }), { scopes: MS_WRITE })).toBe('ok');
+    expect(await status(ms(), { scopes: MS_SEND })).toBe('ok');
+    expect(await status(g(), { scopes: G_WRITE })).toBe('ok');
+    // A read-only switch with a write sign-in is ok (the sign-in is kept; the switches hold every call) and reported as over-scoped.
+    expect(await status(ms({ ops: READ_ONLY_OPS }), { scopes: MS_SEND })).toBe('ok');
+    const d = await panelWorld([ms({ ops: READ_ONLY_OPS }), g({ readOnly: true })]);
+    await state.linkPut('work', 'microsoft', 'boss@work.example', SEALED, MS_SEND);
+    await state.linkPut('home', 'google', 'me@gmail.example', SEALED, G_WRITE);
+    const vbs = [bindingOf(d, 'work'), bindingOf(d, 'home')];
+    const details = await bindingDetailsWith(d, vbs, readsOf(state));
+    expect(details.map((x) => x && { status: x.status, overScoped: x.overScoped, signedInAs: x.signedInAs, provider: x.provider, hint: x.hint })).toEqual([
+      { status: 'ok', overScoped: true, signedInAs: 'boss@work.example', provider: 'microsoft', hint: null },
+      { status: 'ok', overScoped: true, signedInAs: 'me@gmail.example', provider: 'google', hint: null },
+    ]);
+    // The stored sign-in is never changed for it.
+    expect((await state.linkList()).map((l) => [l.account, l.scopes.length])).toEqual([['home', 2], ['work', 6]]);
+  });
+
+  it('relink_required from the health the vault notes: a failure newer than the last success; a later success clears it', async () => {
+    const d = await panelWorld([panelAccount('work', 'ms', { ops: READ_ONLY_OPS })]);
+    const clock = new FakeClock();
+    const state = new FakeState({ now: clock.now });
+    await state.linkPut('work', 'microsoft', 'me@corp.example', SEALED, MS_READ);
+    const vb = bindingOf(d, 'work');
+    await state.noteAuthFor('work', 'ok', 'oauth');
+    expect(await bindingStatus({ ...d, state }, vb)).toBe('ok');
+    clock.advance(1_000);
+    await state.noteAuthFor('work', 'failed', 'oauth');
+    expect(await bindingStatus({ ...d, state }, vb)).toBe('relink_required');
+    clock.advance(1_000);
+    await state.noteAuthFor('work', 'ok', 'oauth');
+    expect(await bindingStatus({ ...d, state }, vb)).toBe('ok');
+    // Health is not read for iCloud, nor before a sign-in exists.
+    const before = state.callCount('healthFor');
+    const fresh = new FakeState();
+    expect(await bindingStatus({ ...d, state: fresh }, vb)).toBe('not_linked');
+    expect(fresh.callCount('healthFor')).toBe(0);
+    await bindingStatus({ ...d, state }, visibleBindings(d, ALL, 'mail')[0]!);
+    expect(state.callCount('healthFor')).toBe(before);
+  });
+
+  it('app_credentials_rejected (S2 fix pass B-2): from the vault\'s app_rejected note, after not_linked and before relink_required; a later success clears it', async () => {
+    const d = await panelWorld([panelAccount('work', 'ms', { ops: READ_ONLY_OPS }), panelAccount('home', 'google', { ops: READ_ONLY_OPS })]);
+    const clock = new FakeClock();
+    const state = new FakeState({ now: clock.now });
+    const vb = bindingOf(d, 'work');
+    // Not signed in: not_linked wins over the note.
+    await state.noteAuthFor('work', 'app_rejected', 'oauth');
+    expect(await bindingStatus({ ...d, state }, vb)).toBe('not_linked');
+    await state.linkPut('work', 'microsoft', 'me@corp.example', SEALED, MS_READ);
+    expect(await bindingStatus({ ...d, state }, vb)).toBe('app_credentials_rejected');
+    // It wins over relink_required (a row of the other provider), whose fix is the sign-in the app refuses anyway.
+    await state.linkPut('home', 'microsoft', 'me@corp.example', SEALED, MS_READ);
+    await state.noteAuthFor('home', 'app_rejected', 'oauth');
+    expect(await bindingStatus({ ...d, state }, bindingOf(d, 'home'))).toBe('app_credentials_rejected');
+    // A later success clears it; a later refused grant is relink_required again.
+    clock.advance(1_000);
+    await state.noteAuthFor('work', 'ok', 'oauth');
+    expect(await bindingStatus({ ...d, state }, vb)).toBe('ok');
+    clock.advance(1_000);
+    await state.noteAuthFor('work', 'failed', 'oauth');
+    expect(await bindingStatus({ ...d, state }, vb)).toBe('relink_required');
+    clock.advance(1_000);
+    await state.noteAuthFor('work', 'app_rejected', 'oauth');
+    expect(await bindingStatus({ ...d, state }, vb)).toBe('app_credentials_rejected');
+    // account_info's detail and accounts_list carry the status and its hint (the Provider apps page).
+    const [detail] = await bindingDetailsWith(d, [vb], readsOf(state));
+    expect(detail).toMatchObject({ status: 'app_credentials_rejected', hint: restStatusHint('app_credentials_rejected') });
+    expect(restStatusHint('app_credentials_rejected')).toContain('Provider apps');
+    const view = await accountsListView({ ...d, state }, ALL, 'mail', caps);
+    expect(view.accounts.find((a) => a.account === 'work')).toMatchObject({
+      status: 'app_credentials_rejected', categories: { mail: { status: 'app_credentials_rejected', hint: restStatusHint('app_credentials_rejected') } },
+    });
+    // The healthy read path reads health exactly as before: once per call.
+    const before = state.callCount('healthFor');
+    await bindingStatus({ ...d, state }, vb);
+    expect(state.callCount('healthFor') - before).toBe(1);
+  });
+
+  it('an unknown error code in stored health never throws and is not read as either note', async () => {
+    const d = await panelWorld([panelAccount('work', 'ms', { ops: READ_ONLY_OPS })]);
+    const vb = bindingOf(d, 'work');
+    const reads: StatusReads = {
+      circuitOpen: async () => false,
+      links: async () => [{ account: 'work', provider: 'microsoft', address: 'me@corp.example', linkId: 'L1', scopes: MS_READ, linkedAt: 1, updatedAt: 1 }],
+      health: async (accounts) => accounts.map((account) => ({
+        account, circuit: { open: false, consecutiveFailures: 0, openedAt: null }, lastOkAt: null, lastErrorCode: 'some_future_code' as never, lastErrorAt: 5,
+      })),
+    };
+    expect(await bindingStatusesWith(d, [vb], reads)).toEqual(['ok']);
+  });
+
+  it('every hint is a plain sentence without an id, scope or secret, and only for a status that is not ok', () => {
+    for (const s of ['config_problem', 'not_linked', 'app_credentials_rejected', 'relink_required', 'insufficient_scope'] as const) {
+      const h = restStatusHint(s)!;
+      expect(h.length).toBeGreaterThan(20);
+      expect(h).not.toMatch(/https?:|Mail\.|gmail\.|scope|[0-9a-f]{8}-/i);
+    }
+    expect(restStatusHint('ok')).toBeNull();
+    expect(restStatusHint('circuit_open')).toBeNull();
   });
 
   it('bindingStatusesWith: statuses from reads the caller supplies (no state object), each read asked only when needed; bindingStatuses is the same', async () => {
-    const vars = { ...M365_VARS, M365_CLIENT_SECRET: 'm365-secret-value' } as Partial<Env>;
-    const env = testEnv({ ...vars, LINKED_TOKEN_KEY: STRONG_KEY } as Partial<Env>);
-    const cfg = parseConfig(env);
+    const d = await panelWorld([panelAccount('m365', 'ms', { ops: READ_ONLY_OPS }), panelAccount('gmail', 'google', { ops: READ_ONLY_OPS })]);
+    const { env, cfg } = d;
     const vbs = visibleBindings({ env, cfg }, ALL);
-    const calls = { circuit: 0, linked: 0 };
+    const calls = { circuit: 0, links: 0, health: 0 };
+    const linkRow = (account: string, provider: 'microsoft' | 'google'): LinkInfo => ({
+      account, provider, address: 'me@corp.example', linkId: `L-${account}`, scopes: provider === 'microsoft' ? MS_READ : G_READ, linkedAt: 1, updatedAt: 1,
+    });
     const reads = (open: boolean, linked: string[]): StatusReads => ({
       circuitOpen: async () => { calls.circuit++; return open; },
-      linked: async () => { calls.linked++; return new Set(linked); },
+      links: async () => { calls.links++; return linked.map((a) => linkRow(a, a === 'gmail' ? 'google' : 'microsoft')); },
+      health: async (accounts) => { calls.health++; return accounts.map((account): AccountHealth => ({ account, circuit: { open: false, consecutiveFailures: 0, openedAt: null }, lastOkAt: null, lastErrorCode: null, lastErrorAt: null })); },
     });
     const closed = await bindingStatusesWith({ env, cfg }, vbs, reads(false, []));
     const statusOf = (r: (string | null)[], account: string, category: string): string | null => r[vbs.findIndex((v) => v.account === account && v.category === category)] ?? null;
     expect(statusOf(closed, 'icloud', 'mail')).toBe('ok');
     expect(statusOf(closed, 'm365', 'mail')).toBe('not_linked');
-    // Each read is made through the object the caller passed, once per binding that needs it (the caller's one-shot wrapper shares it).
+    expect(statusOf(closed, 'gmail', 'mail')).toBe('not_linked');
+    // Each read is made through the object the caller passed, once per binding that needs it; health is never read without a sign-in.
     expect(calls.circuit).toBe(vbs.filter((v) => v.account === 'icloud').length);
-    expect(calls.linked).toBe(vbs.filter((v) => v.binding.connector === 'graph-mail' || v.binding.connector === 'gmail-mail').length);
+    expect(calls.links).toBe(vbs.filter((v) => v.binding.connector === 'graph-mail' || v.binding.connector === 'gmail-mail').length);
+    expect(calls.health).toBe(0);
     expect(statusOf(await bindingStatusesWith({ env, cfg }, vbs, reads(true, ['m365'])), 'icloud', 'mail')).toBe('circuit_open');
-    expect(statusOf(await bindingStatusesWith({ env, cfg }, vbs, reads(false, ['m365'])), 'm365', 'mail')).toBe('ok');
+    calls.health = 0;
+    const both = await bindingStatusesWith({ env, cfg }, vbs, reads(false, ['m365', 'gmail']));
+    expect([statusOf(both, 'm365', 'mail'), statusOf(both, 'gmail', 'mail')]).toEqual(['ok', 'ok']);
+    // Health is read ONCE per call, for every Google and Microsoft account at once.
+    expect(calls.health).toBe(1);
     // A read that fails marks only the bindings that needed it as null (could not be worked out), the rest keep their status.
-    const broken = await bindingStatusesWith({ env, cfg }, vbs, { ...reads(false, []), linked: async () => { throw new Error('down'); } });
+    const broken = await bindingStatusesWith({ env, cfg }, vbs, { ...reads(false, []), links: async () => { throw new Error('down'); } });
     expect(statusOf(broken, 'm365', 'mail')).toBeNull();
     expect(statusOf(broken, 'icloud', 'mail')).toBe('ok');
     // bindingStatuses (the state-object form) answers exactly the same.
     const state = new FakeState();
-    await state.linkPut('m365', 'microsoft', 'me@corp.example', `s1.${'A'.repeat(16)}.${'B'.repeat(40)}`, ['mail.read']);
+    await state.linkPut('m365', 'microsoft', 'me@corp.example', SEALED, MS_READ);
     expect(await bindingStatuses({ env, cfg, state }, vbs)).toEqual(await bindingStatusesWith({ env, cfg }, vbs, reads(false, ['m365'])));
+  });
+
+  it('accountsListView: a Google or Microsoft category carries its status and a plain hint; iCloud\'s are unchanged', async () => {
+    const d = await panelWorld([panelAccount('work', 'ms', { ops: READ_ONLY_OPS }), panelAccount('home', 'google', { draftOnly: true })]);
+    const state = new FakeState();
+    await state.linkPut('home', 'google', 'me@gmail.example', SEALED, G_WRITE);
+    const v = await accountsListView({ ...d, state }, ALL, 'mail', caps);
+    expect(v.accounts.map((a) => [a.account, a.status])).toEqual([['icloud', 'ok'], ['work', 'not_linked'], ['home', 'ok']]);
+    expect(v.accounts[1]!.categories.mail).toEqual({
+      tags: ['work'], connector: 'graph-mail', access: 'read-only', capabilities: ['cap:graph-mail'], status: 'not_linked', hint: restStatusHint('not_linked'),
+    });
+    expect(v.accounts[2]!.categories.mail).toEqual({ tags: ['work'], connector: 'gmail-mail', access: 'read-write-draft', capabilities: ['cap:gmail-mail'] });
+    expect(v.tags).toEqual(['personal', 'work']);
   });
 
   it('a binding whose policy cannot be resolved is config_problem', async () => {

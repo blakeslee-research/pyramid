@@ -268,10 +268,14 @@ describe('time zone', () => {
 });
 
 describe('OUTBOUND_ALLOWLIST', () => {
-  it('absent → [MAIL_ADDRESS] only (self aliases never added)', () => {
+  // Since Run 2 S2 the variable is an optional legacy ceiling and the panel's policy section holds the list: absent is nobody
+  // (not the owner's own address, as before), and the ceiling the variable would impose is recorded as "none" (null).
+  it('absent → nobody (self addresses never added; the panel sets the list) and no legacy ceiling', () => {
     const c = cfgOf({ OUTBOUND_ALLOWLIST: undefined });
-    expect([...c.allowlist]).toEqual(['owner@icloud.com']);
+    expect([...c.allowlist]).toEqual([]);
+    expect(c.allowlist.has('owner@icloud.com')).toBe(false);
     expect(c.allowlist.has('owner@me.com')).toBe(false);
+    expect(c.legacyCeilings.outboundAllowlist).toBeNull();
   });
 
   it('absent with no valid MAIL_ADDRESS → nobody', () => {
@@ -306,7 +310,8 @@ describe('OUTBOUND_ALLOWLIST', () => {
 
   it('a non-string value is treated as absent (never as a list)', () => {
     const c = parseConfig(bare({ MAIL_ADDRESS: 'owner@icloud.com', OUTBOUND_ALLOWLIST: ['evil@x.com'] }));
-    expect([...c.allowlist]).toEqual(['owner@icloud.com']);
+    expect([...c.allowlist]).toEqual([]);
+    expect(c.legacyCeilings.outboundAllowlist).toBeNull();
   });
 });
 
@@ -332,6 +337,15 @@ describe('CALENDAR_WRITE_SHARED', () => {
 
   it('keeps valid CalendarIds, ignores blanks', () => {
     expect([...cfgOf({ CALENDAR_WRITE_SHARED: ` ${a} ,, ${b} ` }).calendarWriteShared]).toEqual([a, b]);
+  });
+
+  it('as a ceiling over the panel list: present, even empty, is a ceiling (empty = none); absent is no ceiling (A-3)', () => {
+    expect(cfgOf({ CALENDAR_WRITE_SHARED: '' }).legacyCeilings.writableSharedCalendars).toEqual([]);
+    expect(cfgOf({ CALENDAR_WRITE_SHARED: '   ' }).legacyCeilings.writableSharedCalendars).toEqual([]);
+    expect(cfgOf({ CALENDAR_WRITE_SHARED: `${a}` }).legacyCeilings.writableSharedCalendars).toEqual([a]);
+    expect(cfgOf({ CALENDAR_WRITE_SHARED: undefined }).legacyCeilings.writableSharedCalendars).toBeNull();
+    // The same rule as OUTBOUND_ALLOWLIST.
+    expect(cfgOf({ OUTBOUND_ALLOWLIST: '' }).legacyCeilings.outboundAllowlist).toEqual([]);
   });
 
   it.each(['e1.AAAA', 'k1.', 'k1.AA', 'k1.AAAA=', 'k1.AA AA', '/123/calendars/a/', 'K1.AAAA', `k1.${'A'.repeat(1401)}`])('ignores %j with a problem', (v) => {

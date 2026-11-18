@@ -37,6 +37,7 @@ import {
 // ---------------------------------------------------------------------------------------------------------------------
 // The cases an empty connector cannot meet, each with its reason
 
+const READ_ONLY_TEMPLATE = 'writes, or reads the original of a reply, which this read-only connector (no update, saveDraft or threadRef; no write capability) does not do';
 const NEEDS_DATA = 'needs the scripted provider\'s fixture data (containers, messages); an empty connector returns none';
 const ROUTES_OF_THE_LINKED_PROVIDERS = 'injects its faults on the scripted Graph/Gmail routes and expects linkedStatusError; this connector\'s route and statusToError are its own (template.status-mapping)';
 
@@ -68,11 +69,27 @@ const SKIPPED: Readonly<Record<string, string>> = {
   'mail.http.oversized': ROUTES_OF_THE_LINKED_PROVIDERS,
   'mail.http.slow-deadline': ROUTES_OF_THE_LINKED_PROVIDERS,
   'mail.http.nothing-after-failure': NEEDS_DATA,
+  // S2: the REST connectors write. This connector is read-only (no update, saveDraft or threadRef; baseCapabilities empty), so
+  // the cases that write, and the one that reads the original of a reply (it composes nothing), have nothing to run.
+  'mail.http.original': READ_ONLY_TEMPLATE,
+  'mail.http.update-flags': READ_ONLY_TEMPLATE,
+  'mail.http.update-move': READ_ONLY_TEMPLATE,
+  'mail.http.update-trash': READ_ONLY_TEMPLATE,
+  'mail.http.update-archive': READ_ONLY_TEMPLATE,
+  'mail.http.update-archive-missing': READ_ONLY_TEMPLATE,
+  'mail.http.update-protected': READ_ONLY_TEMPLATE,
+  'mail.http.update-partial': READ_ONLY_TEMPLATE,
+  'mail.http.write-read-call': READ_ONLY_TEMPLATE,
+  'mail.http.write-status-mapping': READ_ONLY_TEMPLATE,
+  'mail.http.write-outcome-unknown': READ_ONLY_TEMPLATE,
+  'mail.http.save-draft': READ_ONLY_TEMPLATE,
+  'mail.http.save-draft-refused': READ_ONLY_TEMPLATE,
+  'mail.http.thread-ref': READ_ONLY_TEMPLATE,
 };
 
 /** The mail-suite cases (and the kit's own) this connector runs and passes. */
 const RUNS: readonly string[] = [
-  'kit.manifest-matches-suite', 'kit.create-makes-no-request', 'mail.core.unknown-ref', 'mail.core.error-fields', 'mail.http.original-refused',
+  'kit.manifest-matches-suite', 'kit.create-makes-no-request', 'mail.core.unknown-ref', 'mail.core.error-fields',
 ];
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -242,15 +259,15 @@ describe('the template and the conformance kit', () => {
     expect(Object.keys(SKIPPED).filter((n) => !all.includes(n))).toEqual([]);
     expect(Object.keys(SKIPPED).filter((n) => SKIPPED[n]!.trim().length < 20)).toEqual([]);
     expect(all.filter((n) => !(n in SKIPPED))).toEqual(RUNS);
-    expect(all).toHaveLength(2 + 29);
-    expect(Object.keys(SKIPPED)).toHaveLength(26);
+    expect(all).toHaveLength(2 + 42);
+    expect(Object.keys(SKIPPED)).toHaveLength(40);
   });
 
   it('the kit registers exactly the RUNS and the five template cases for it, and every one passes', async () => {
     expect(mine()).toEqual([...RUNS, 'template.list-on-declared-route', 'template.read-only', 'template.status-mapping', 'template.error-without-provider-text', 'template.malformed-id']);
     const verdicts = await conformanceVerdicts(templateConnector, TEMPLATE_OPTIONS);
     expect(verdicts.filter((v) => v.status !== 'pass')).toEqual([]);
-    expect(verdicts).toHaveLength(10);
+    expect(verdicts).toHaveLength(9);
   });
 
   it('the declaration is the one the connector carries, by identity, and it is read-only', () => {

@@ -12,13 +12,13 @@
 import { describe, expect, it } from 'vitest';
 import { gmailMail } from '../../../src/connectors/gmail-mail/manifest';
 import { graphMail } from '../../../src/connectors/graph-mail/manifest';
-import { LINKED_HOSTS } from '../../../src/core/egress';
+import { LINKED_HOSTS, LINKED_TARGET_LABELS, type LinkedTarget } from '../../../src/core/egress';
 import { BridgeError, type ErrorCode } from '../../../src/core/errors';
 import { createLogger } from '../../../src/core/log';
 import { MAIL_CONNECTOR_METHODS } from '../../../src/categories/mail/module';
-import { checkedMailConnector, httpCoreErrors, linkedCoreDetailRules, VAULT_HINTS } from '../../../src/gateway/call-context';
+import { checkedMailConnector, httpCoreErrors, linkedCoreDetailRules, notLinkedHint, VAULT_HINTS } from '../../../src/gateway/call-context';
 import type { ConnectorManifestDecl, MailCapability } from '../../../src/gateway/contract';
-import { PROVIDER_NAMES, relinkHint } from '../../../src/gateway/oauth/providers';
+import { PROVIDER_NAMES, relinkHint, signInAgainHint } from '../../../src/gateway/oauth/providers';
 import { createWriteGate } from '../../../src/gateway/session-scope';
 import { matchingBracket, SRC_FILES, stripSource } from '../../security/scan-lib';
 
@@ -29,14 +29,18 @@ const OUTSIDE = (why: string): Where => ({ outside: why });
 /** The scanned files and, per file, every function that constructs a BridgeError (or calls a handle helper that does). */
 const CLASSIFIED: Readonly<Record<string, Readonly<Record<string, Where>>>> = {
   'src/gateway/oauth/access.ts': {
-    linkedAccountFor: OUTSIDE('called by the facade before openVault: an error before the call path, passed on directly'),
-    statusError: OUTSIDE('used by get only; the linked call path never calls get (a linked connector maps statuses with the kit)'),
-    openVault: OUTSIDE('the facade opens the vault before runLinkedMailCall: its own refusals are passed on directly'),
+    // S2: statusError is also writeStatusError's answer to a 403 that is neither a scope nor a domain refusal.
+    statusError: 'http',
+    writeStatusError: 'http',
+    // insufficient_scope is constructed in `insufficient` only; openRestVault's `floor` throws what it returns.
+    insufficient: 'http',
+    openRestVault: OUTSIDE('the entry opens the vault (openRestMailVault) before runRestMailCall: its own refusals are passed on directly'),
     get: OUTSIDE('get only'),
     getJson: OUTSIDE('getJson only'),
     remainingMs: 'http',
     refresh: 'http',
     request: 'http',
+    once: 'http',
   },
   'src/gateway/oauth/providers.ts': {
     grantFailure: 'http',
@@ -48,7 +52,8 @@ const CLASSIFIED: Readonly<Record<string, Readonly<Record<string, Where>>>> = {
     readBodyCapped: OUTSIDE('DAV only'),
     davFetch: OUTSIDE('DAV only'),
     readBytesCapped: 'http',
-    linkedClient: 'http',
+    linkedApp: 'http',
+    linkedForm: 'http',
     linkedFetch: 'http',
   },
   'src/gateway/handles.ts': {
@@ -76,6 +81,9 @@ const CLASSIFIED: Readonly<Record<string, Readonly<Record<string, Where>>>> = {
 /** The handle helpers that construct an error (their call sites are the constructions). */
 const HANDLE_HELPERS: Readonly<Record<string, ((arg: string) => string) | null>> = { internal: (arg) => arg, closedError: null, deadlineError: null };
 
+/** The egress targets a mail call reaches (the APIs, and the token endpoints of a refresh). */
+const CALL_TARGETS: readonly LinkedTarget[] = ['graph', 'gmail', 'ms-token', 'google-token'];
+
 const PROVIDER_CONTEXT = (p: P): Readonly<Record<string, readonly string[]>> => ({
   p: [p], name: [PROVIDER_NAMES[p]], 'PROVIDER_NAMES[p]': [PROVIDER_NAMES[p]], upstream: [p === 'm365' ? 'graph' : 'gmail'],
 });
@@ -84,8 +92,13 @@ const CONTEXTS: Readonly<Record<string, readonly { readonly provider: P | null; 
   'src/gateway/oauth/access.ts': [{ provider: 'm365', values: PROVIDER_CONTEXT('m365') }, { provider: 'gmail', values: PROVIDER_CONTEXT('gmail') }],
   'src/gateway/oauth/providers.ts': [{ provider: 'm365', values: PROVIDER_CONTEXT('m365') }, { provider: 'gmail', values: PROVIDER_CONTEXT('gmail') }],
   'src/gateway/oauth/seal.ts': [{ provider: null, values: {} }],
-  // readBytesCapped's `reason` is what linkedFetch passes it: `${req.target}_response` for every linked target (checked below).
-  'src/core/egress.ts': [{ provider: null, values: { reason: Object.keys(LINKED_HOSTS).map((t) => `${t}_response`), 'req.target': Object.keys(LINKED_HOSTS) } }],
+  // readBytesCapped's `reason` is what linkedFetch passes it: `${LINKED_TARGET_LABELS[req.target]}_response` (checked below)
+  // for every target a mail call reaches: the two APIs and the two token endpoints (a refresh). Google's revocation is the
+  // panel's account removal, never inside a mail call.
+  'src/core/egress.ts': [{
+    provider: null,
+    values: { reason: CALL_TARGETS.map((t) => `${LINKED_TARGET_LABELS[t]}_response`), 'req.target': CALL_TARGETS },
+  }],
   // The checker's refusal reasons (routes.ts RouteRefusal['reason'], checked below).
   'src/gateway/handles.ts': [{ provider: null, values: { 'r.reason': ['route_refused', 'host_refused', 'gate_missing'] } }],
 };
@@ -106,7 +119,7 @@ interface Evaluated {
   readonly site: Site;
   readonly provider: P | null;
   readonly code: string;
-  readonly detail: Readonly<Record<string, string>>;
+  readonly detail: Readonly<Record<string, string | number>>;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -210,13 +223,48 @@ function valuesOf(expr: string, ctx: Values): readonly string[] | null {
   if (e.length >= 2 && e.startsWith('`') && e.endsWith('`')) return templateValues(e.slice(1, -1), ctx);
   const cond = new RegExp(`^[^?'"\`]+\\?\\s*(${QUOTED})\\s*:\\s*(${QUOTED})$`).exec(e);
   if (cond !== null) return [unescape(cond[1]!.slice(1, -1)), unescape(cond[2]!.slice(1, -1))];
-  const call = /^relinkHint\(\s*([A-Za-z_$][\w$]*)\s*\)$/.exec(e);
+  // S2: a conditional whose branches are literals or templates (`send ? 'gmail_send_limit' : \`${p}_throttled\``).
+  const branches = conditionalBranches(e);
+  if (branches !== null) {
+    const a = valuesOf(branches[0], ctx);
+    const b = valuesOf(branches[1], ctx);
+    return a === null || b === null ? null : [...a, ...b];
+  }
+  const call = /^(relinkHint|signInAgainHint)\(\s*([A-Za-z_$][\w$]*)\s*\)$/.exec(e);
   if (call !== null) {
-    const ps = ctx[call[1]!];
-    return ps === undefined ? null : ps.map((p) => relinkHint(p as P));
+    const ps = ctx[call[2]!];
+    const f = call[1] === 'relinkHint' ? relinkHint : signInAgainHint;
+    return ps === undefined ? null : ps.map((p) => f(p as P));
   }
   return ctx[e] ?? null;
 }
+
+/** `COND ? A : B` with a condition free of quotes and A, B each one literal or template: [A, B], else null. */
+function conditionalBranches(e: string): [string, string] | null {
+  const q = e.indexOf('?');
+  if (q < 0 || /['"`]/.test(e.slice(0, q))) return null;
+  const rest = e.slice(q + 1);
+  let quote: string | null = null;
+  for (let i = 0; i < rest.length; i++) {
+    const c = rest[i]!;
+    if (quote !== null) {
+      if (c === '\\') i++;
+      else if (c === quote) quote = null;
+      continue;
+    }
+    if (c === "'" || c === '"' || c === '`') quote = c;
+    else if (c === ':') {
+      const a = rest.slice(0, i).trim();
+      const b = rest.slice(i + 1).trim();
+      const single = (x: string): boolean => new RegExp(`^(?:${QUOTED})$`).test(x) || (x.startsWith('`') && x.endsWith('`') && x.indexOf('`', 1) === x.length - 1);
+      return single(a) && single(b) ? [a, b] : null;
+    }
+  }
+  return null;
+}
+
+/** The one spread a detail may hold: the vault's optional Retry-After (`...(r !== undefined ? { retryAfterSec: r } : {})`). */
+const RETRY_SPREAD = /^\.\.\.\(\s*r\s*!==\s*undefined\s*\?\s*\{\s*retryAfterSec:\s*r\s*\}\s*:\s*\{\s*\}\s*\)$/;
 
 function templateValues(body: string, ctx: Values): readonly string[] | null {
   let outs: string[] = [''];
@@ -238,7 +286,7 @@ function templateValues(body: string, ctx: Values): readonly string[] | null {
   }
 }
 
-type Built = { readonly errors: readonly { readonly code: string; readonly detail: Readonly<Record<string, string>> }[] } | { readonly problem: string };
+type Built = { readonly errors: readonly { readonly code: string; readonly detail: Readonly<Record<string, string | number>> }[] } | { readonly problem: string };
 
 /** Every (code, detail) a construction can build in one case, or why this scan cannot tell. */
 function evaluate(site: Site, ctx: Values): Built {
@@ -259,10 +307,15 @@ function evaluate(site: Site, ctx: Values): Built {
   const obj = parts[1]!;
   const brace = obj.lexed.indexOf('{');
   if (brace < 0 || obj.lexed.slice(0, brace).trim() !== '') return { problem: `a detail that is not an object literal: ${site.text}` };
-  let details: Record<string, string>[] = [{}];
+  let details: Record<string, string | number>[] = [{}];
   for (const [a, b] of partSpans(obj.lexed, brace)) {
     const entryLexed = obj.lexed.slice(a, b);
     const entryRaw = obj.raw.slice(a, b);
+    if (RETRY_SPREAD.test(entryRaw.trim())) {
+      // Absent, or the clamped Retry-After (1..3600 seconds).
+      details = details.flatMap((d) => [d, { ...d, retryAfterSec: 30 }, { ...d, retryAfterSec: 3600 }]);
+      continue;
+    }
     if (entryLexed.trim().startsWith('...')) return { problem: `a spread in the detail: ${site.text}` };
     let depth = 0;
     let colon = -1;
@@ -376,9 +429,13 @@ describe('every error constructed below a linked connector passes the recorder a
     expect(await alterations(real)).toEqual([]);
   });
 
-  it('the hints those errors carry are exactly VAULT_HINTS', () => {
-    const hints = new Set(real.evaluated.map((e) => e.detail.hint).filter((h): h is string => h !== undefined));
-    expect([...hints].sort()).toEqual([...VAULT_HINTS].sort());
+  it('the hints those errors carry are exactly VAULT_HINTS, but the not-linked one (raised when the vault opens, before the call)', () => {
+    const hints = new Set(real.evaluated.map((e) => e.detail.hint).filter((h): h is string => typeof h === 'string'));
+    const notLinked = [notLinkedHint('m365'), notLinkedHint('gmail')];
+    expect([...hints].sort()).toEqual(VAULT_HINTS.filter((h) => !notLinked.includes(h)).sort());
+    // The not-linked hint is the vault's own text (openRestVault builds it inline).
+    const access = stripSource(SRC_FILES.get('src/gateway/oauth/access.ts')!).noComments;
+    expect(access).toContain('hint: `The owner has not signed in to this ${name} account yet (owner page, Accounts).`');
   });
 
   it('is not vacuous: the table\'s errors are among them, per file', () => {
@@ -392,7 +449,20 @@ describe('every error constructed below a linked connector passes the recorder a
       expect(has(real, 'upstream_auth_failed', { reason: 'relink_required', hint: relinkHint(p) })).toBe(true);
       expect(has(real, 'upstream_auth_failed', { reason: 'token_refused', hint: relinkHint(p) })).toBe(true);
       expect(has(real, 'upstream_unavailable', { reason: 'linked_token', hint: `${PROVIDER_NAMES[p]} sign-in is temporarily unavailable; retry later.` })).toBe(true);
+      // S2 fix pass B-2: the provider refused the app's client credentials (its own reason and hint, never relink).
+      expect(has(real, 'upstream_auth_failed', {
+        reason: 'app_credentials_rejected',
+        hint: `${PROVIDER_NAMES[p]} refused this app's client id or secret. The owner must check the app on the owner page (Provider apps): the secret may have expired, or the wrong value was pasted.`,
+      })).toBe(true);
+      // S2: the write path.
+      expect(has(real, 'upstream_auth_failed', { reason: 'consent_required', hint: relinkHint(p) })).toBe(true);
+      expect(has(real, 'disabled', { reason: 'insufficient_scope', hint: signInAgainHint(p) })).toBe(true);
+      expect(has(real, 'outcome_unknown', { reason: `${p}_write_unknown` })).toBe(true);
+      expect(has(real, 'rate_limited', { reason: `${p}_throttled` })).toBe(true);
+      expect(has(real, 'rate_limited', { reason: `${p}_throttled`, retryAfterSec: 30 } as never)).toBe(true);
+      expect(real.evaluated.some((e) => e.code === 'upstream_auth_failed' && e.detail.reason === 'admin_blocked' && e.provider === p)).toBe(true);
     }
+    expect(has(real, 'rate_limited', { reason: 'gmail_send_limit' })).toBe(true);
     for (const [code, detail] of [
       ['rate_limited', { reason: 'linked_token' }], ['upstream_unavailable', { reason: 'linked_token_malformed' }], ['upstream_unavailable', { reason: 'deadline' }],
       ['internal', {}], ['disabled', {}], ['upstream_unavailable', { reason: 'network' }], ['upstream_unavailable', { reason: 'timeout' }],
@@ -400,20 +470,32 @@ describe('every error constructed below a linked connector passes the recorder a
       ['too_large', { reason: 'graph_response' }], ['too_large', { reason: 'gmail_response' }], ['internal', { reason: 'route_refused' }],
       ['internal', { reason: 'host_refused' }], ['internal', { reason: 'gate_missing' }], ['internal', { reason: 'session_closed' }],
       ['disabled', { reason: 'read_only' }], ['too_large', {}],
+      ['conflict', {}], ['internal', { reason: 'linked_ability' }], ['too_large', { reason: 'linked_request' }], ['not_found', {}],
     ] as const) expect(has(real, code, detail), `${code} ${JSON.stringify(detail)}`).toBe(true);
   });
 
-  it('the scan\'s premises hold: what the egress passes as a too_large reason, the checker\'s refusal reasons, no inspector or snapshot on a linked route, and the only errors the handle refuses with that it does not construct', () => {
+  it('the scan\'s premises hold: what the egress passes as a too_large reason, the checker\'s refusal reasons, inspectors on write routes only and no snapshot on a REST route, and the only errors the handle refuses with that it does not construct', async () => {
     const egress = stripSource(SRC_FILES.get('src/core/egress.ts')!).noComments;
-    expect(egress).toContain('readBytesCapped(res, req.maxResponseBytes, `${req.target}_response`)');
-    expect(Object.keys(LINKED_HOSTS).sort()).toEqual(['gmail', 'google-token', 'graph', 'm365-token']);
+    expect(egress).toContain('readBytesCapped(res, req.maxResponseBytes, `${LINKED_TARGET_LABELS[req.target]}_response`)');
+    expect(Object.keys(LINKED_HOSTS).sort()).toEqual(['gmail', 'google-revoke', 'google-token', 'graph', 'ms-token']);
     const routes = stripSource(SRC_FILES.get('src/gateway/routes.ts')!).noComments;
     const union = /readonly reason: Extract<InternalReason, ([^>]+)>;/.exec(routes);
     expect(union?.[1]?.split('|').map((x) => x.trim().replace(/'/g, '')).sort()).toEqual([...CONTEXTS['src/gateway/handles.ts']![0]!.values['r.reason']!].sort());
     for (const decl of [graphMail, gmailMail]) {
       for (const ep of decl.egress.http) {
-        for (const r of ep.routes) for (const k of ['inspect', 'snapshot', 'requiresSnapshot', 'overwrites']) expect(Object.prototype.hasOwnProperty.call(r, k), `${decl.id} ${r.name} ${k}`).toBe(false);
+        for (const r of ep.routes) {
+          for (const k of ['snapshot', 'requiresSnapshot', 'overwrites']) expect(Object.prototype.hasOwnProperty.call(r, k), `${decl.id} ${r.name} ${k}`).toBe(false);
+          if (Object.prototype.hasOwnProperty.call(r, 'inspect')) expect(r.class, `${decl.id} ${r.name}`).toBe('write');
+        }
       }
+    }
+    // S2: an inspector's refusal reaches the sanitizer through the handle (`o.error`): the inspection framework's own
+    // errors (src/gateway/inspect.ts runInspector), each through the recorder and the sanitizer, unchanged.
+    const inspect = stripSource(SRC_FILES.get('src/gateway/inspect.ts')!).noComments;
+    for (const reason of ['inspector_refused', 'gate_missing']) {
+      expect(inspect).toContain(`new BridgeError('internal', { reason: '${reason}' })`);
+      const site = real.sites[0]!;
+      expect(await altered({ site, provider: null, code: 'internal', detail: { reason } })).toBeNull();
     }
     const handles = stripSource(SRC_FILES.get('src/gateway/handles.ts')!);
     const passed: string[] = [];
@@ -453,8 +535,8 @@ describe('the scan catches what it is for (scratch copies of the real files)', (
     const unknownFn = withEdit('src/gateway/oauth/access.ts', 'export function forgetAccessTokens(): void {',
       "function sideDoor(): never {\n  throw new BridgeError('upstream_unavailable', { reason: 'linked_token' });\n}\n\nexport function forgetAccessTokens(): void {");
     expect(scan(unknownFn).problems).toEqual([expect.stringMatching(/sideDoor: an unclassified construction/)]);
-    const opaque = withEdit('src/gateway/oauth/access.ts', "    throw new BridgeError('disabled', { reason: 'relink_required', hint: relinkHint(p) });\n    }\n    const g",
-      "    throw new BridgeError('disabled', { reason: tokenUpstream, hint: relinkHint(p) });\n    }\n    const g");
+    const opaque = withEdit('src/gateway/oauth/access.ts', "      throw new BridgeError('disabled', { reason: 'relink_required', hint: relinkHint(p) });\n    }\n    let g",
+      "      throw new BridgeError('disabled', { reason: tokenUpstream, hint: relinkHint(p) });\n    }\n    let g");
     expect(scan(opaque).problems).toEqual([expect.stringMatching(/refresh: cannot evaluate the detail's reason/)]);
   });
 });

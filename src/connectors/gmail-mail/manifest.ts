@@ -4,18 +4,33 @@
 // (internal{route_refused|host_refused}). The observe-mode decorator (`gateway/checked-egress.ts`) still checks the same
 // traffic as a third, silent layer.
 //
-// Read-only: the routes are an exact inventory of the Gmail API GETs today's code sends (src/linked/gmail.ts
-// through src/gateway/oauth/access.ts api.get / api.getJson): the label list, one label (its counts), one page of message
-// ids, and one message in the metadata / minimal form or in the raw / full form. Every path is under
+// Reads: the routes are an exact inventory of the Gmail API GETs the read code sends: the label list, one label (its
+// counts), one page of message ids, and one message in the metadata / minimal form or in the raw / full form, plus (S2)
+// `message-thread`, the minimal read of a reply's original for its threadId (threadRef). Every path is under
 // /gmail/v1/users/me/ (as egress already requires). Paths carry an already-encoded query (contract amendment A2). The
-// raw and full forms are a separate route only because today's code reads them with a larger response cap. The OAuth
-// token endpoints and the linking flow's identity read (/gmail/v1/users/me/profile) are core OAuth machinery, not
-// connector routes. No attachments endpoint is read (attachments come from the raw message), and no write, send,
-// draft, settings or delete route exists (SEC-109; writes are P9).
+// raw and full forms are a separate route only because they are read with a larger response cap. The OAuth token
+// endpoints and the sign-in flow's identity read (/gmail/v1/users/me/profile) are core OAuth machinery, not connector
+// routes. No attachments endpoint is read (attachments come from the raw message).
 //
-// Response limits equal today's per-call values: LIMITS.linkedJsonMaxBytes, and LIMITS.linkedRawMaxBytes for the raw and
-// full forms. A label id is today's LABEL_ID_RE, a message id GMAIL_ID_RE (lowercase hex), both unchanged by encoding:
-// no Gmail id can contain '/', so no route declares `encodedSlash` (amendment A-M15) and every `%2F` is refused here.
+// Writes (S2, the reviewed bearer write rule; security rule "REST writes"): exactly three, each class `write`, each with
+// a fixed body kind (`bodyType`, which alone sets the content type: no bearer route lists a caller header) and a mandatory
+// inspector (src/gateway/inspectors/rest-mail.ts):
+//  - message-modify: POST …/messages/{id}/modify, `{"addLabelIds"?, "removeLabelIds"?}`, each at most 4 labels from INBOX,
+//    UNREAD, STARRED and user labels (`Label_<digits>`), never SENT, DRAFT, TRASH, SPAM, CHAT or IMPORTANT and never one
+//    id in both lists (gmail-modify);
+//  - message-trash: POST …/messages/{id}/trash with no body at all (gmail-empty-body). Trash only: there is no untrash and
+//    no delete, so nothing is ever deleted permanently;
+//  - draft-create: POST /gmail/v1/users/me/drafts, `{"message": {"raw", "threadId"?}}`, raw the base64url of a
+//    draft-mode message composed in this call, threadId the call's recorded thread reference (gmail-draft-create).
+// There is no PUT (so no drafts.update: drafts are create-only), no DELETE, no /upload/ path, no untrash and no send
+// route: a send is the core's own recipe (gmail-send, src/gateway/rest-send.ts, messages/send), which never passes
+// through a connector, and the egress method-and-path table pins it separately. A write route exists only in a write
+// call of a writable binding (the handles), and the egress allows it only with the call's write ability (the outer pin).
+//
+// Response limits equal the read code's per-call values: LIMITS.linkedJsonMaxBytes, and LIMITS.linkedRawMaxBytes for the
+// raw and full forms; the write routes answer with a Message or Draft resource (ids and labels), within the JSON limit.
+// A label id is LABEL_ID_RE, a message id GMAIL_ID_RE (lowercase hex), both unchanged by encoding: no Gmail id can contain
+// '/', so no route declares `encodedSlash` (amendment A-M15) and every `%2F` is refused here.
 import { z } from 'zod';
 import { defineConnectorDecl } from '../../gateway/kit';
 
@@ -28,7 +43,13 @@ export const gmailMail = defineConnectorDecl({
   auth: {
     kind: 'oauth2',
     provider: 'google',
-    scopes: { read: ['https://www.googleapis.com/auth/gmail.readonly'], write: [] },
+    // Per class (plan 3.6): a read needs gmail.readonly (gmail.modify also serves); a write and a send need gmail.modify
+    // (which covers sending, so draft-only is enforced by the gateway at Google).
+    scopes: {
+      read: ['https://www.googleapis.com/auth/gmail.readonly'],
+      write: ['https://www.googleapis.com/auth/gmail.modify'],
+      send: ['https://www.googleapis.com/auth/gmail.modify'],
+    },
   },
   egress: {
     http: [{
@@ -58,6 +79,26 @@ export const gmailMail = defineConnectorDecl({
           name: 'message-raw', method: 'GET', path: '/gmail/v1/users/me/messages/(?<message>[0-9a-f]{6,32})', class: 'read',
           query: { allowed: ['format'] }, maxBodyBytes: 0, maxResponseBytes: 6_291_456,
         },
+        // S2: one message, format=minimal, for its threadId (threadRef, a Gmail reply's thread).
+        {
+          name: 'message-thread', method: 'GET', path: '/gmail/v1/users/me/messages/(?<message>[0-9a-f]{6,32})', class: 'read',
+          query: { allowed: ['format'] }, maxBodyBytes: 0, maxResponseBytes: 2_097_152,
+        },
+        // S2 writes. Labels: add or remove INBOX, UNREAD, STARRED or user labels (archive removes INBOX).
+        {
+          name: 'message-modify', method: 'POST', path: '/gmail/v1/users/me/messages/(?<message>[0-9a-f]{6,32})/modify', class: 'write',
+          bodyType: 'json', inspect: 'gmail-modify', maxBodyBytes: 1_024, maxResponseBytes: 2_097_152,
+        },
+        // Trash (never delete): no body at all.
+        {
+          name: 'message-trash', method: 'POST', path: '/gmail/v1/users/me/messages/(?<message>[0-9a-f]{6,32})/trash', class: 'write',
+          bodyType: 'empty', inspect: 'gmail-empty-body', maxBodyBytes: 0, maxResponseBytes: 2_097_152,
+        },
+        // A draft (create only): `{"message": {"raw", "threadId"?}}`, at most 6 MiB.
+        {
+          name: 'draft-create', method: 'POST', path: '/gmail/v1/users/me/drafts', class: 'write',
+          bodyType: 'json', inspect: 'gmail-draft-create', maxBodyBytes: 6_291_456, maxResponseBytes: 2_097_152,
+        },
       ],
     }],
   },
@@ -78,15 +119,31 @@ export const gmailMail = defineConnectorDecl({
   //  - mail_get: the minimal read, the raw read (tried when the size is unknown or at most 4 MiB; too large → the full
   //    form) and the full form: 3;
   //  - mail_get_attachment: the minimal read and the raw read: 2.
-  // The maximum is 52. The vault's own refresh and single retry happen below the handle and are not counted.
-  limits: { concurrency: 5, requestMs: 20_000, maxResponseBytes: 6_291_456, requestsPerCall: 52 },
-  baseCapabilities: ['mail.containers.labels', 'mail.ids.stable', 'mail.search.unread', 'mail.search.flagged', 'mail.search.ordered'],
-  // D6a: the input fields an error of each method may name. Only resolveContainer names one: a label the owner typed that the
-  // provider does not have (or `archive`, which Gmail has no label for) is not_found{folder} or {moveTo} (index.ts resolveRef).
+  // The read maximum is 52. S2's writes raise the ceiling to 160, the most one write call can legitimately send:
+  //  - mail_update / remove (at most LIMITS.mailUpdateMaxIds = 50 ids): a listing (51), the label list for a destination
+  //    named by its label (1), then per id one modify and, for trash, one trash: 2 × 50 = 100; 51 + 1 + 100 = 152, plus
+  //    8 spare = 160;
+  //  - mail_draft: the original of a reply (1), its thread (1), the draft (1).
+  // The send itself is the core recipe and never passes through these handles. The vault's own refresh and single retry
+  // happen below the handle and are not counted.
+  limits: { concurrency: 5, requestMs: 20_000, maxResponseBytes: 6_291_456, requestsPerCall: 160 },
+  // The core send recipe (messages/send with raw and threadId) and the server's own sent copy (Gmail labels it SENT).
+  send: 'gmail-send',
+  sentCopy: 'server',
+  baseCapabilities: [
+    'mail.containers.labels', 'mail.ids.stable', 'mail.search.unread', 'mail.search.flagged', 'mail.search.ordered', 'mail.update.move',
+    'mail.draft', 'mail.send', 'mail.sentCopy.server',
+  ],
+  // D6a: the input fields an error of each method may name. resolveContainer: a label the owner typed that the provider does
+  // not have (or `archive`, which Gmail has no label for) is not_found{folder} or {moveTo} (index.ts resolveRef).
+  // fetchMessage and threadRef: a reply's or forward's original that is gone is not_found{replyToId} or {forwardId}.
   errorFields: {
     listContainers: [],
     resolveContainer: ['folder', 'moveTo'],
     search: [],
-    fetchMessage: [],
+    fetchMessage: ['replyToId', 'forwardId'],
+    update: [],
+    saveDraft: [],
+    threadRef: ['replyToId'],
   },
 });

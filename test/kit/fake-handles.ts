@@ -52,7 +52,7 @@ import type {
 } from '../../src/gateway/contract';
 import { icloudSessionAccount } from '../../src/gateway/accounts';
 import { type AccountCachePort, createConnectorHandles, type ImapOpener } from '../../src/gateway/handles';
-import { NO_CALL_STATE, type CallStateView } from '../../src/gateway/inspect';
+import { NO_CALL_STATE, type CallStateView, type RestCallStateView } from '../../src/gateway/inspect';
 import { bindSettings, compileManifest } from '../../src/gateway/routes';
 import { createWriteGate, imapSessionScope, type ImapSessionScope, type WriteGate } from '../../src/gateway/session-scope';
 import { withImapSession, type ImapSession } from '../../src/gateway/sessions/imap';
@@ -439,11 +439,25 @@ export class MailCallWorld implements MailConformanceWorld {
 // Recording, as in the IMAP mode: `calls` (h.http requests and their refusals, handle uses after end()), every attempted
 // h.log.event (own data only), the response header names the handle handed the connector, and the connector's answers
 // (recordAnswer, from beneath the checked connector).
+//
+// WRITES (S2). `mode: 'write'` makes the call a write call of a writable binding (so the write routes of the declaration
+// reach the transport) and gives the handles a call state: `composedDrafts` is what the case registered with
+// `world.composeDraft(rawMime)` (as ctx.compose records the DRAFT-mode message of a call; the draft inspectors accept exactly
+// those bytes and refuse every other body), and `threadRefs` is what the connector's own `threadRef` answered in this call
+// (the Gmail draft inspector accepts that thread id only). A test supplies drafts by calling composeDraft on the world
+// BEFORE it calls saveDraft; it supplies thread references by calling the connector's threadRef first. The call state also
+// records WRITE TARGETS as the category does (ctx.recordWriteTargets, review finding C-4): the conformance runner calls
+// `recordWriteTargets` with the ids and destinations of every `update` before the connector runs it (the ids handed to
+// update, and `change.moveTo` or each value of `o.destinations`), so the flag, move, modify and trash inspectors, which
+// refuse without recorded targets (fail closed), see exactly what the category would have recorded. In `mode: 'read'`
+// (the default) a write route is refused before any request, as production refuses it (review finding C-2): for the
+// kit's writable binding as internal{route_refused} (write_in_read_call), and with `writable: false` as disabled{read_only}.
 import type {
-  MailCoreWorld, MailHttpRequestRecord, MailHttpWorld, MailNextLinkForm,
+  MailCoreRole, MailCoreWorld, MailHttpMessageState, MailHttpRequestRecord, MailHttpWorld, MailNextLinkForm,
 } from '../../src/categories/mail/conformance';
-import type { LocalId } from '../../src/gateway/contract';
+import type { ComposedMessage, LocalId } from '../../src/gateway/contract';
 import { packMessageLocal as packImapMessageLocal } from '../../src/protocols/imap/local-id';
+import { coreHeaderFields } from '../../src/categories/mail/conformance';
 import { BEARER_ACCOUNT, fakeBearer } from './fake-bearer';
 import type { ScriptedHttpServer } from './fake-http';
 
@@ -463,6 +477,13 @@ export interface FakeBearerHandlesOptions {
   readonly recorder: HttpCoreErrorsLike | null;
   /** The tool call's op class (default 'read', as every linked call). */
   readonly mode?: 'read' | 'write';
+  /**
+   * S2 (review finding C-2): whether the binding may write at all (default true: the kit's REST account has writing
+   * switched on, as the write cases need). As production computes the handles' `writable` (call-context.ts
+   * runRestMailCall): a write call is writable exactly when this is true; a READ call of a writable binding refuses a
+   * write route as internal{route_refused} (write_in_read_call), of a binding that may not write as disabled{read_only}.
+   */
+  readonly writable?: boolean;
   /** The handles' deadline, ms after the clock's start (default 120 s). */
   readonly deadlineMs?: number;
   readonly now?: number;
@@ -491,6 +512,8 @@ export interface FakeBearerHandles {
   readonly log: Logger;
   readonly correlationId: string;
   recordAnswer(a: MailConnectorAnswer): void;
+  /** Records write targets as ctx.recordWriteTargets does: message ids (strings of `ids`) and destination container locals. */
+  recordWriteTargets(ids: unknown, destinations: readonly unknown[]): void;
 }
 
 /** The linked account a bearer declaration serves (`m365` for Microsoft, `gmail` for Google). */
@@ -510,9 +533,32 @@ export function fakeBearerHandles(m: AnyConnectorManifest | ConnectorManifestDec
   const recorder = o.recorder;
   const send = server.transport.request;
   const request = recorder === null ? send : recorder.wrap(send);
-  const fb = fakeBearer(decl, (path, ro) => request(path, { maxBytes: ro.maxBytes, timeoutMs: ro.timeoutMs }), {
-    host: server.host, callKind: mode, writable: false, account: bearerAccountOf(decl), clock, deadlineMs: o.deadlineMs ?? KIT_DEADLINE_MS,
+  // S2, write mode: the call is writable (as a write call of a writable binding is) and its call state supplies what the
+  // draft inspectors read: the DRAFT-mode messages the case "composed" (world.composeDraft: what ctx.compose records) and the
+  // thread references the connector's threadRef returned in this call (read from the connector's own answers). In read mode
+  // the call has no call state, as before: a write route is refused before any request (write_in_read_call).
+  const composedDrafts: Uint8Array[] = [];
+  const answers: MailConnectorAnswer[] = [];
+  // The write targets (finding C-4): the messages and destinations recorded before each update, as the category does.
+  const targetIds: string[] = [];
+  const destinations: string[] = [];
+  const call: RestCallStateView = Object.freeze({
+    ...NO_CALL_STATE,
+    resolved: () => Object.freeze([...destinations]),
+    composedDrafts: () => composedDrafts.map((b) => new Uint8Array(b)),
+    threadRefs: () => answers.filter((a) => a.method === 'threadRef' && !a.threw && typeof a.value === 'string').map((a) => a.value as string),
+    targets: () => Object.freeze([...targetIds]),
+  });
+  const recordWriteTargets = (ids: unknown, dests: readonly unknown[]): void => {
+    if (Array.isArray(ids)) for (const id of ids) if (typeof id === 'string' && !targetIds.includes(id)) targetIds.push(id);
+    for (const d of dests) if (typeof d === 'string' && !destinations.includes(d)) destinations.push(d);
+  };
+  // The binding's writability as production computes it (see FakeBearerHandlesOptions.writable): a read call of a writable
+  // binding is writable too, so its write route is refused for what it is (write_in_read_call), never as read_only.
+  const fb = fakeBearer(decl, (path, ro) => request(path, ro), {
+    host: server.host, callKind: mode, writable: o.writable ?? true, account: bearerAccountOf(decl), clock, deadlineMs: o.deadlineMs ?? KIT_DEADLINE_MS,
     ...(recorder !== null ? { recordError: recorder.record } : {}),
+    ...(mode === 'write' ? { call } : {}),
   });
   const real = fb.handles;
   const calls: RecordedCall[] = [];
@@ -521,7 +567,6 @@ export function fakeBearerHandles(m: AnyConnectorManifest | ConnectorManifestDec
   const attempts: string[] = [];
   const seenHeaders: string[] = [];
   const consoleLines = o.consoleLines ?? [];
-  const answers: MailConnectorAnswer[] = [];
   let ended = false;
   let requestsAtEnd = 0;
   const after = (name: string): void => {
@@ -564,12 +609,13 @@ export function fakeBearerHandles(m: AnyConnectorManifest | ConnectorManifestDec
     signal: real.signal,
     budget: real.budget,
   });
-  const world = new HttpCallWorld(server, clock, fb.deadlineAt, fb.lines, attempts, consoleLines, answers, seenHeaders);
+  const world = new HttpCallWorld(server, clock, fb.deadlineAt, fb.lines, attempts, consoleLines, answers, seenHeaders, composedDrafts);
   return {
     handles, real, calls, world, server, clock, logs: fb.lines, usedAfterEnd, mode, writes: createWriteGate(),
     coreError: recorder === null ? () => undefined : (e: unknown) => recorder.coreError(e),
     log: fb.log, correlationId: fb.correlationId,
     recordAnswer: (a: MailConnectorAnswer): void => { answers.push(Object.freeze({ ...a })); },
+    recordWriteTargets,
     lateRequests: () => (ended ? server.requests().length - requestsAtEnd : 0),
     get ended(): boolean { return ended; },
     end(): Promise<void> {
@@ -590,7 +636,7 @@ export class HttpCallWorld implements MailHttpWorld {
   constructor(
     readonly server: ScriptedHttpServer, private readonly clock: FakeClock, private readonly deadlineAt: number,
     private readonly lines: readonly string[], private readonly attempts: readonly string[], private readonly consoleOut: readonly string[],
-    private readonly answers: readonly MailConnectorAnswer[], private readonly seenHeaders: readonly string[],
+    private readonly answers: readonly MailConnectorAnswer[], private readonly seenHeaders: readonly string[], private readonly drafts: Uint8Array[] = [],
   ) {}
 
   provider(): 'graph' | 'gmail' { return this.server.provider; }
@@ -617,8 +663,29 @@ export class HttpCallWorld implements MailHttpWorld {
   advance(ms: number): void { this.clock.advance(ms); }
   deadline(): number { return this.deadlineAt; }
   upstreamRequests(): number { return this.server.requests().length; }
-  /** The bearer transport carries GET only (the handle refuses anything else before it): never a write. */
-  writeRequests(): number { return 0; }
+  /** Requests of the write routes (POST, PATCH) that reached the provider; a read-mode world never sends one (the handle
+   *  refuses a write route in a read call before the transport). */
+  writeRequests(): number { return this.server.requests().filter((r) => r.method !== undefined).length; }
+  /**
+   * What ctx.compose records for a DRAFT-mode message: registers `raw` (CRLF MIME text) in this call's state, so the draft
+   * inspectors accept exactly these bytes, and returns the composed message a case hands to saveDraft. Only a write-mode
+   * call has a call state: in a read call the draft route is refused before this matters.
+   */
+  composeDraft(raw: string): ComposedMessage {
+    const bytes = new TextEncoder().encode(raw);
+    this.drafts.push(new Uint8Array(bytes));
+    const h = coreHeaderFields(raw);
+    const get = (n: string): string => h.find((x) => x.name.toLowerCase() === n)?.value ?? '';
+    const addrs = (v: string): string[] => v.split(',').map((s) => (/<([^>]+)>/.exec(s)?.[1] ?? s).trim().toLowerCase()).filter((s) => s.length > 0);
+    return {
+      mode: 'draft', bytes, messageIdHeader: get('message-id'), from: addrs(get('from'))[0] ?? '',
+      envelopeRecipients: [...new Set([...addrs(get('to')), ...addrs(get('cc')), ...addrs(get('bcc'))])],
+    };
+  }
+  moveIssuesNewIds(): void { this.server.moveIssuesNewIds(); }
+  dropRole(role: MailCoreRole): void { this.server.dropRole(role); }
+  messageState(id: string): MailHttpMessageState | null { return this.server.messageState(id); }
+  createdDrafts(): readonly { readonly id: string; readonly raw: string; readonly threadId: string | null }[] { return this.server.createdDrafts(); }
   bodyRequests(): number {
     return this.server.requests().filter((r) => r.route === 'message-raw' || r.route === 'attachments'
       || (r.route === 'message-meta' && r.path.includes('internetMessageHeaders'))).length;

@@ -1,18 +1,19 @@
 // The pure pieces of Gmail API v1 mail reading (DESIGN §14.5), shared by the gmail-mail connector
 // (src/connectors/gmail-mail/index.ts) and, for its exported constants, by the facade src/linked/gmail.ts. MOVED from
-// src/linked/gmail.ts at commit 20dd784 (frozen as test/oracle/linked-gmail-head.ts) with the same behaviour: the label,
-// page-token and message-id patterns, the role-label table and All Mail, the request paths with today's encoding and key
-// order, the search-term builder, the JSON readers, base64url bodies, the header list and header block, the bounded part
-// walk and the received-time and size conversions. test/unit/protocols/mailrest-gmail.test.ts checks every function here
-// against that oracle.
+// src/linked/gmail.ts at commit 20dd784 with the same behaviour: the label, page-token and message-id patterns, the
+// role-label table and All Mail, the request paths with today's encoding and key order, the search-term builder, the JSON
+// readers, base64url bodies, the header list and header block, the bounded part walk and the received-time and size
+// conversions. test/unit/protocols/mailrest-gmail.test.ts pins every function here with literal cases (the frozen copy
+// of the old code it was first compared with was retired in S2). S2 adds the write side (the section at the end).
 //
 // CONNECTOR-SAFE (test/security/scan-lib.ts SAFE_PROTOCOLS: its value-import closure stays inside the base). Value imports:
-// src/core/crypto (b64urlDecode, a BASE_CORE module) and ./common (quoteTerm, dateToEpochSec; itself connector-safe). Every
+// src/core/crypto (b64urlDecode, and from S2 b64urlEncode for draft bodies; a BASE_CORE module) and ./common (quoteTerm,
+// dateToEpochSec; itself connector-safe). Every
 // export is a function, a primitive or deep-frozen plain data (no RegExp, Map or Set: connector-exports.test.ts); the
 // patterns and the listed-system set stay private to this module. No I/O, no state, nothing evaluated at module load beyond
 // the constants below. Nothing here builds untrusted text: the connector returns raw strings and bytes, the presenter
 // sanitizes them.
-import { b64urlDecode } from '../../core/crypto';
+import { b64urlDecode, b64urlEncode } from '../../core/crypto';
 import { dateToEpochSec, quoteTerm } from './common';
 
 /** The mail roles a Gmail system label stands for (core/config MailboxRole; Gmail has none for archive). */
@@ -291,4 +292,77 @@ export function metadataPath(gid: string): string {
 /** One message in a form without metadata headers: minimal (route `message`), raw or full (route `message-raw`). */
 export function messagePath(gid: string, format: 'minimal' | 'raw' | 'full'): string {
   return `/gmail/v1/users/me/messages/${gid}?format=${format}`;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S2 writes: the paths and bodies of the connector's write routes (message-modify, message-trash, draft-create) and of
+// the thread read (message-thread), with the closed label rules. Pure; the JSON bodies are exactly the CANONICAL form the
+// write inspectors require (src/gateway/inspectors/rest-mail.ts: the text equals JSON.stringify of its own parse). The
+// inspectors keep their own copy of the label rules (a unit test ties them), so a mistake here cannot widen what is sent.
+
+/** The system labels a modify may add or remove (read state, star, Inbox: archive removes INBOX). */
+export const GMAIL_MODIFY_SYSTEM_LABELS: readonly string[] = Object.freeze(['INBOX', 'UNREAD', 'STARRED']);
+/** The labels never added or removed: Sent and Drafts (protected), and Trash, Spam, Chat and Important (trash is its own
+ *  route; the others are not the gateway's to change). Every label outside GMAIL_MODIFY_SYSTEM_LABELS and the user
+ *  labels is refused anyway; this list names the ones a reader looks for. */
+export const GMAIL_NEVER_MODIFIED_LABELS: readonly string[] = Object.freeze(['SENT', 'DRAFT', 'TRASH', 'SPAM', 'CHAT', 'IMPORTANT']);
+/** Most labels in one list of a modify. */
+export const GMAIL_MODIFY_MAX_PER_LIST = 4;
+/** The draft-create path (route `draft-create`). */
+export const GMAIL_DRAFTS_PATH = '/gmail/v1/users/me/drafts';
+
+/** A user label id as Gmail mints them (`Label_<digits>`). */
+const USER_LABEL_RE = /^Label_[0-9]{1,20}$/;
+
+/** A label a modify may add or remove: INBOX, UNREAD, STARRED or a user label. */
+export function isModifiableLabel(id: unknown): id is string {
+  return typeof id === 'string' && (GMAIL_MODIFY_SYSTEM_LABELS.includes(id) || USER_LABEL_RE.test(id));
+}
+
+/** One message's label change (route `message-modify`). */
+export function modifyPath(gid: string): string {
+  return `/gmail/v1/users/me/messages/${gid}/modify`;
+}
+/** One message to Trash (route `message-trash`; no body). */
+export function trashPath(gid: string): string {
+  return `/gmail/v1/users/me/messages/${gid}/trash`;
+}
+/** One message's minimal form for its threadId (route `message-thread`). */
+export function threadPath(gid: string): string {
+  return messagePath(gid, 'minimal');
+}
+
+/**
+ * The modify body `{"addLabelIds":[…],"removeLabelIds":[…]}` (an empty list left out), or null when there is nothing to
+ * change or the change breaks a label rule: a label that is not modifiable, more than GMAIL_MODIFY_MAX_PER_LIST in one
+ * list, a label twice in one list, or one label in both lists.
+ */
+export function modifyBody(add: readonly string[], remove: readonly string[]): string | null {
+  const ok = (list: readonly string[]): boolean => list.length <= GMAIL_MODIFY_MAX_PER_LIST
+    && list.every((l, i) => isModifiableLabel(l) && list.indexOf(l) === i);
+  if (!ok(add) || !ok(remove) || add.some((l) => remove.includes(l)) || add.length + remove.length === 0) return null;
+  const out: { addLabelIds?: string[]; removeLabelIds?: string[] } = {};
+  if (add.length > 0) out.addLabelIds = [...add];
+  if (remove.length > 0) out.removeLabelIds = [...remove];
+  return JSON.stringify(out);
+}
+
+/** The drafts.create body `{"message":{"raw":"<unpadded base64url>","threadId":"<id>"}}` (threadId only when given). */
+export function draftBody(bytes: Uint8Array, threadId: string | null): string {
+  const raw = b64urlEncode(bytes);
+  return JSON.stringify(threadId === null ? { message: { raw } } : { message: { raw, threadId } });
+}
+
+/** The threadId of a message answer (format=minimal) when it is a Gmail id, else null. */
+export function threadIdOf(body: Record<string, unknown> | null): string | null {
+  if (body === null) return null;
+  const t = body.threadId;
+  return typeof t === 'string' && GMAIL_ID_RE.test(t) ? t : null;
+}
+
+/** The message id of a drafts.create answer (`{id, message: {id}}`), the draft's local, when it is a Gmail id, else null. */
+export function draftMessageIdOf(body: Record<string, unknown> | null): string | null {
+  if (body === null || !isJsonObject(body.message)) return null;
+  const id = body.message.id;
+  return typeof id === 'string' && GMAIL_ID_RE.test(id) ? id : null;
 }

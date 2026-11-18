@@ -80,6 +80,9 @@ fi
   echo "IP_ALLOWLIST_EXTRA=127.0.0.1/32"
   # wrangler.jsonc ships no daily caps; set exactly one so owner-flows.mjs sees both a cap and "no daily cap".
   echo "LIMIT_DELETES_PER_DAY=10"
+  # S2: the panel adds provider apps and accounts, which seal their secrets and refresh tokens under this key (a fresh random one per
+  # run; the Worker refuses to store a secret without it). 36 random bytes = 48 base64 characters, above the strong-key floor.
+  echo "LINKED_TOKEN_KEY=$(openssl rand -base64 36)"
 } > "$WORK/bridge.env"
 chmod 600 "$WORK/bridge.env"
 

@@ -15,7 +15,7 @@ Commands use `pnpm exec wrangler …` because Wrangler is a project dependency. 
 
 > ⚠️ **Before you start: the agent-exfiltration warning.** Any other internet-capable tool or connector that is active in the same agent session as this bridge can carry data read through the bridge out of your control. The bridge cannot prevent that. Read [SECURITY.md](SECURITY.md) and decide in step 4 which read capabilities you actually want.
 
-Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Optional work mail accounts · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · 18 Updating a live deployment: D4c-0c (remove) · 19 Updating a live deployment: D4c-mail-1 (realm) · 20 Updating a live deployment: D4c-mail-2 (iCloud mail category) · 21 Updating a live deployment: D4c-mail-3 (linked mail, enforcing) · 22 Updating a live deployment: D4c-mail-4 (unsubscribe and message bodies) · 23 Updating a live deployment: D4c-calendar (calendar category, enforcing) · 24 Updating a live deployment: D4c-contacts (contacts category, enforcing) · 25 Updating a live deployment: D6a (storage and kit) · 26 Updating a live deployment: D6b (the tool surface) · 27 Updating a live deployment: D6c (clean-up) · 28 Updating a live deployment: S1a (storage, and the four-page owner panel) · Security checklist
+Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Work mail accounts (Google and Microsoft) · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · 18 Updating a live deployment: D4c-0c (remove) · 19 Updating a live deployment: D4c-mail-1 (realm) · 20 Updating a live deployment: D4c-mail-2 (iCloud mail category) · 21 Updating a live deployment: D4c-mail-3 (linked mail, enforcing) · 22 Updating a live deployment: D4c-mail-4 (unsubscribe and message bodies) · 23 Updating a live deployment: D4c-calendar (calendar category, enforcing) · 24 Updating a live deployment: D4c-contacts (contacts category, enforcing) · 25 Updating a live deployment: D6a (storage and kit) · 26 Updating a live deployment: D6b (the tool surface) · 27 Updating a live deployment: D6c (clean-up) · 28 Updating a live deployment: S1a (storage, and the four-page owner panel) · 29 Updating a live deployment: S2 (Google and Microsoft accounts, and a panel that manages things) · Security checklist
 
 ---
 
@@ -98,7 +98,7 @@ Rate-limit namespace ids must be unique within your Cloudflare account. The ship
 
 ## 4. Choose capabilities and the allowlist
 
-Decide this **before the first deploy**. The values go into `wrangler.jsonc` in step 5. Later they can only be changed by editing the file and deploying again; no tool and no owner page can change them. That is deliberate: an injected agent must not be able to widen its own permissions.
+Decide the capability switches **before the first deploy**. They go into `wrangler.jsonc` in step 5 and can only be changed by editing the file and deploying again; no tool and no owner page can change them. That is deliberate: an injected agent must not be able to widen its own permissions. The **send allowlist, the writable shared calendars and the daily limits** are different since S2 ([section 29](#29-updating-a-live-deployment-s2-google-and-microsoft-accounts-and-a-panel-that-manages-things)): you set them on the owner panel's **Policy** page after the first connection (adding to a list or raising a limit asks for your passkey). The deployment file can still hold them as an upper limit.
 
 ### Capability switches
 
@@ -116,36 +116,37 @@ There is one switch per capability family. A switch is on only when its value is
 
 `account_info` is always available. A write family does not need its read switch. `mail_send` saves its fallback drafts itself, so it does not need `CAP_MAIL_WRITE`. A family also needs its prerequisites, otherwise it stays off: a valid `MAIL_ADDRESS` and `APPLE_APP_PASSWORD` for mail; a valid `DAV_USERNAME` and `APPLE_APP_PASSWORD` for calendar and contacts.
 
+The three `CAP_MAIL_*` switches are also the **ceilings for the Google and Microsoft mail accounts** you add on the panel in section 29: an account can read only if `CAP_MAIL_READ` is on, and write or send only if `CAP_MAIL_WRITE` or `CAP_MAIL_SEND` is. Each account's own switches on the panel can only narrow them.
+
 The shipped file turns all seven on. That is a convenience default, not a recommendation: **turn on only what you will use.** Every enabled read family is something a manipulated agent can read and, through another tool, leak (see the warning at the top). Every enabled write family is something it can change within the gates described in [SECURITY.md](SECURITY.md), and with no daily cap on how much unless you set one (below).
 
 ### The recipient allowlist
 
-`OUTBOUND_ALLOWLIST` is a comma-separated list of exact email addresses (case-insensitive). The rules:
+The allowlist is a list of exact email addresses (case-insensitive), kept on the owner panel's **Policy** page ("Who Claude may send email to"). The rules:
 
-- `mail_send` delivers directly only if **every** To, Cc and Bcc address is on the list. Otherwise the message is saved as a draft for you to review and send from Apple Mail.
+- `mail_send` delivers directly only if **every** To, Cc and Bcc address is on the list. Otherwise the message is saved as a draft for you to review and send from your mail client. This holds for every account, iCloud, Google and Microsoft alike.
 - Calendar invitations follow the same list: attendees are written only if all of them are allowlisted; otherwise the event is created without attendees.
-- **The shipped value is empty (`""`), which means nobody**: every email the agent writes becomes a draft. Add addresses only for recipients the agent may email directly.
-- If the variable is removed entirely, the list is just your `MAIL_ADDRESS`.
-- One invalid entry makes the **whole** list empty (drafts only) and reports `allowlist_invalid`. This includes an empty entry, so a **trailing comma** (`"a@example.org,"`) or a doubled comma invalidates the list. Spaces around entries are fine.
+- **A new deployment's list is empty, which means nobody**: every email the agent writes becomes a draft. Add addresses (on the Policy page, with your passkey) only for recipients the agent may email directly. An account can also have its own, narrower list: an email then goes only to people on both lists.
 - Exact addresses only: no wildcards, no domains. The list is never derived from your contacts, and no tool can edit it.
+- **Optional deployment ceiling:** the variable `OUTBOUND_ALLOWLIST` (a comma-separated list) is no longer in the shipped file. If you add it, it limits the panel's list: an address counts only if it is on both. A variable that is present and empty means nobody, whatever the panel holds. One invalid entry makes the **whole** variable's list empty (drafts only) and reports `allowlist_invalid`; this includes an empty entry, so a **trailing comma** (`"a@example.org,"`) or a doubled comma invalidates it. Before S2, removing the variable made the list your `MAIL_ADDRESS`; it no longer does.
 
 ⚠️ Add only addresses you control or fully trust, and whose mailbox cannot automatically forward or publish mail elsewhere. An allowlisted address is, by definition, somewhere a manipulated agent may send your data. Do not add mailing lists, shared inboxes or addresses with auto-forwarding rules.
 
 ### Shared calendars
 
-Leave `CALENDAR_WRITE_SHARED` empty unless you need it. Writes to shared, published or subscribed calendars are refused by default (a write there can notify other people). To allow one, add its calendar id exactly as `calendar_list_calendars` returns it. You learn the id only after the first connection, so the normal path is: deploy with it empty, connect, list calendars, then add the id and deploy again.
+Leave the list empty unless you need it. Writes to shared, published or subscribed calendars are refused by default (a write there can notify other people). To allow one, add its calendar id (it starts with `k1.`) exactly as `calendar_list_calendars` returns it, on the Policy page under "Shared calendars Claude may change" (passkey). You learn the id only after the first connection, so the normal path is: connect, list calendars, then add the id on the panel. Like the allowlist, `CALENDAR_WRITE_SHARED` is optional in the deployment file and, if present, acts as a ceiling (present and empty means none).
 
 ### Daily limits (optional; none are set)
 
-**The shipped configuration sets no daily caps on what the agent may do**, because the owner chose that. The bridge then does not bound how many messages, events or contacts a manipulated agent can send, draft, change, move to Trash or delete in a day. The other gates still apply: only allowlisted recipients get mail directly, mail is never permanently deleted by the bridge, and overwritten or deleted events and contacts are backed up first. See [SECURITY.md](SECURITY.md#7-residual-risks) for what is and is not bounded.
+**A new deployment sets no daily caps on what the agent may do**, because the owner chose that. The bridge then does not bound how many messages, events or contacts a manipulated agent can send, draft, change, move to Trash or delete in a day. The other gates still apply: only allowlisted recipients get mail directly, mail is never permanently deleted by the bridge, and overwritten or deleted events and contacts are backed up first. See [SECURITY.md](SECURITY.md#7-residual-risks) for what is and is not bounded.
 
-Each cap is an optional variable (the table in step 5 lists all seven):
+You set the limits on the panel: the **Policy** page for limits that count across all accounts, and an account's own page for limits of that account (raising a limit asks for your passkey, lowering one does not). Each cap is also available as an optional variable (the table in step 5 lists all seven), which acts as a ceiling: **the lower of the panel's limit and the file's wins**.
 
-- absent or `""`: no cap (usage is still counted and shown in `account_info`);
-- a whole number in the variable's range: that many per UTC day;
-- anything else (a sign, a fraction, text, a number above the range): a configuration problem (`limit_..._per_day_invalid`) is reported, and that action is refused until you fix it.
+- absent or `""` (variable), or an empty box (panel): no cap (usage is still counted and shown in `account_info` and on the Accounts page);
+- a whole number in the range: that many per UTC day (`0` = none allowed);
+- anything else in the variable (a sign, a fraction, text, a number above the range): a configuration problem (`limit_..._per_day_invalid`) is reported, and that action is refused until you fix it.
 
-You can set any of them now or later. If you want a bound on the damage a manipulated agent could do in one day, consider at least `LIMIT_MAIL_TRASH_PER_DAY` (iCloud empties Trash after about 30 days, so mail moved there and not noticed becomes permanent) and `LIMIT_DELETES_PER_DAY`. To set them, add the lines to `vars` in step 5:
+If you want a bound on the damage a manipulated agent could do in one day, consider at least the limit on messages moved to Trash (iCloud empties Trash after about 30 days, so mail moved there and not noticed becomes permanent) and the limit on deletes. Set them on the Policy page, or, to keep them in the file, add the lines to `vars` in step 5:
 
 ```jsonc
 "LIMIT_MAIL_TRASH_PER_DAY": "50",
@@ -184,7 +185,6 @@ Also leave `compatibility_date`, `compatibility_flags`, `limits`, `observability
   "IMAP_USERNAME": "",
   "DAV_USERNAME": "you@example.com",
   "OWNER_TIMEZONE": "America/Los_Angeles",
-  "OUTBOUND_ALLOWLIST": "",
   "CAP_MAIL_READ": "true",
   "CAP_MAIL_WRITE": "true",
   "CAP_MAIL_SEND": "true",
@@ -192,20 +192,20 @@ Also leave `compatibility_date`, `compatibility_flags`, `limits`, `observability
   "CAP_CALENDAR_WRITE": "true",
   "CAP_CONTACTS_READ": "true",
   "CAP_CONTACTS_WRITE": "true",
-  "CALENDAR_WRITE_SHARED": "",
   "OAUTH_CLIENT_MODE": "own",
   "OAUTH_EXTRA_REDIRECT_URI": "",
   "IP_ALLOWLIST_MODE": "enforce",
   "IP_ALLOWLIST_EXTRA": "",
   "IMAP_MAX_CONNECTIONS": "2",
   "MAILBOX_OVERRIDES": "",
+  "PANEL_SETTINGS": "on",
   "BRIDGE_DISABLED": "false"
 }
 ```
 
-Set `OWNER_TIMEZONE` to your own zone, the `CAP_*` values according to step 4, and `OUTBOUND_ALLOWLIST` if you want any direct sends. The file sets no `LIMIT_*_PER_DAY` variables: the daily caps are optional and off (step 4, "Daily limits"; the table below lists them).
+Set `OWNER_TIMEZONE` to your own zone and the `CAP_*` values according to step 4. The file sets no `OUTBOUND_ALLOWLIST`, `CALENDAR_WRITE_SHARED` or `LIMIT_*_PER_DAY` variables: since S2 the send allowlist, the writable shared calendars and the daily caps are set on the owner panel's Policy page (step 4; the table below lists the variables you may still add as ceilings).
 
-An empty string counts as "not set" for every variable except `OUTBOUND_ALLOWLIST`, where an empty value means "nobody". Every configuration problem is reported as a code, never the value, in `account_info` and on the owner page.
+An empty string counts as "not set" for every variable except the two optional ceilings `OUTBOUND_ALLOWLIST` and `CALENDAR_WRITE_SHARED`, where a variable that is **present, even empty,** means "nobody" or "none". Every configuration problem is reported as a code, never the value, in `account_info` and on the owner page.
 
 ### The variables
 
@@ -216,9 +216,10 @@ An empty string counts as "not set" for every variable except `OUTBOUND_ALLOWLIS
 | `IMAP_USERNAME` | `MAIL_ADDRESS` | The IMAP login. Leave it empty to use the full address. If IMAP login fails with the full address, set it to the **part before the @** (`you`). Unverified which form iCloud needs; see [LIVE-TEST.md](LIVE-TEST.md) item 4.0a. Invalid → mail families off (`imap_user_invalid`). |
 | `DAV_USERNAME` | none | Your **Apple Account email** (`you@example.com`), for CalDAV and CardDAV. It must be an email address. Missing or invalid → calendar and contacts off (`dav_user_missing`). |
 | `OWNER_TIMEZONE` | `UTC` | An IANA time zone (`Europe/Berlin`, `America/New_York`) used for times given without a zone. An invalid name falls back to `UTC` and reports `timezone_invalid`. |
-| `OUTBOUND_ALLOWLIST` | shipped `""` (nobody); if removed, `MAIL_ADDRESS` | See step 4. |
+| `OUTBOUND_ALLOWLIST` | not in the file (the panel's list applies) | Optional **ceiling** over the panel's send allowlist; see step 4. Present and empty = nobody. |
+| `PANEL_SETTINGS` | `"on"` | `"off"` is the break-glass switch: the settings stored on the panel are ignored and only deployment values apply ([OPERATIONS.md](OPERATIONS.md#the-break-glass-switch-panel_settings)). Any other value applies the stored settings and reports `panel_settings_invalid`. |
 | `CAP_MAIL_READ`, `CAP_MAIL_WRITE`, `CAP_MAIL_SEND`, `CAP_CALENDAR_READ`, `CAP_CALENDAR_WRITE`, `CAP_CONTACTS_READ`, `CAP_CONTACTS_WRITE` | off | `"true"` or off. See step 4. |
-| `CALENDAR_WRITE_SHARED` | empty | Comma-separated calendar ids of shared or published calendars that may be written. Entries that do not look like a calendar id are ignored (`calendar_write_shared_invalid`). |
+| `CALENDAR_WRITE_SHARED` | not in the file (the panel's list applies) | Optional **ceiling** over the panel's writable shared calendars: comma-separated calendar ids. Present and empty = none. Entries that do not look like a calendar id are ignored (`calendar_write_shared_invalid`). |
 | `OAUTH_CLIENT_MODE` | `own` | `own` = one pre-registered confidential client with an id and secret (recommended). `cimd` = fallback if Claude does not let you enter your own OAuth client (step 12). Unknown value → `own`. |
 | `OAUTH_EXTRA_REDIRECT_URI` | none | A third exact OAuth callback URI, only if the live test shows Claude using one other than the two registered by default (`https://claude.ai/api/mcp/auth_callback`, `https://claude.com/api/mcp/auth_callback`). It must start with `https://claude.ai/` or `https://claude.com/` and have no query or fragment; otherwise it is ignored (`extra_redirect_invalid`). ⚠️ A client keeps the callback URIs it was created with, so after changing this you must **rotate the OAuth client** and re-add the connector with the new id and secret. The owner page warns you while the two differ. |
 | `IP_ALLOWLIST_MODE` | `enforce` | The in-Worker allowlist of Anthropic IP ranges on `/mcp` and `/token`. Anything other than exactly `"off"` enforces. ⚠️ Leave it on `enforce`. |
@@ -234,7 +235,7 @@ An empty string counts as "not set" for every variable except `OUTBOUND_ALLOWLIS
 | `MAILBOX_OVERRIDES` | none | JSON mapping roles to exact folder names, only if folders are not recognised: `{"sent":"Sent Messages","trash":"Deleted Messages"}`. Roles: `inbox`, `sent`, `drafts`, `trash`, `junk`, `archive`. Invalid JSON or an unknown role → the whole value is ignored (`mailbox_overrides_invalid`). |
 | `BRIDGE_DISABLED` | `false` | The hard kill switch ([OPERATIONS.md](OPERATIONS.md#kill-switches)). The bridge serves the agent only when this is absent, empty or `false` (any case). `"true"` disables it. ⚠️ **Any other value** (`"1"`, `"yes"`, a typo) **also disables it** and reports `bridge_disabled_invalid`. Keep `"false"` for normal operation. |
 
-The `LIMIT_*_PER_DAY` variables are all optional. Absent, `""` or only spaces means **no cap**. A whole number of digits (no sign, fraction or exponent) from 0 up to the maximum shown is the cap (`0` = none allowed). Anything else, including a number above the maximum, fails closed: the cap counts as `0` (that action is refused; for sends, every message becomes a draft) and the configuration problem `limit_<name>_per_day_invalid` (for example `limit_mail_trash_per_day_invalid`) is shown in `account_info` and on the owner page. Usage is counted and shown whether or not a cap is set. Caps are changed only by editing `wrangler.jsonc` and deploying. `IMAP_MAX_CONNECTIONS` is different: a value that is not a whole number falls back to the default, and out-of-range values are clamped.
+The `LIMIT_*_PER_DAY` variables are all optional. Absent, `""` or only spaces means **no cap**. A whole number of digits (no sign, fraction or exponent) from 0 up to the maximum shown is the cap (`0` = none allowed). Anything else, including a number above the maximum, fails closed: the cap counts as `0` (that action is refused; for sends, every message becomes a draft) and the configuration problem `limit_<name>_per_day_invalid` (for example `limit_mail_trash_per_day_invalid`) is shown in `account_info` and on the owner page. Usage is counted and shown whether or not a cap is set. Caps in the file are changed only by editing `wrangler.jsonc` and deploying; the panel's own limits (Policy page) are separate, and the lower of the two always wins. `IMAP_MAX_CONNECTIONS` is different: a value that is not a whole number falls back to the default, and out-of-range values are clamped.
 
 ### The two iCloud usernames
 
@@ -256,7 +257,7 @@ The `@me.com` and `@mac.com` forms of an `@icloud.com` address are recognised as
 
 ## 6. Secrets
 
-There are two secrets. You type both into **your own terminal**. ⚠️ Never paste either into a chat, an issue, a commit, or any session with an AI agent, including an AI coding assistant that is helping you deploy. The whole premise of this project is that no agent ever holds your iCloud credentials. If a secret ends up somewhere it should not, treat it as compromised: revoke the app-specific password at `account.apple.com` and create a new one, or generate a new setup token.
+There are two secrets for iCloud, and a third, optional one if you add Google or Microsoft mail accounts (6.3). You type both into **your own terminal**. ⚠️ Never paste either into a chat, an issue, a commit, or any session with an AI agent, including an AI coding assistant that is helping you deploy. The whole premise of this project is that no agent ever holds your iCloud credentials. If a secret ends up somewhere it should not, treat it as compromised: revoke the app-specific password at `account.apple.com` and create a new one, or generate a new setup token.
 
 ### 6.1 The Apple app-specific password
 
@@ -292,6 +293,17 @@ pnpm exec wrangler secret put SETUP_TOKEN
 Paste the printed value (48 characters) at the prompt. (`openssl rand -hex 24` works too.) Keep the value in your password manager until you finish step 10; you will type it into the setup page.
 
 If Wrangler says the Worker does not exist yet and offers to create it, accept: that is how the secret is attached before the first deploy. Deploying first and setting the secrets afterwards is also safe, because everything fails closed until the secrets exist.
+
+### 6.3 Optional: the sealing key for Google and Microsoft accounts
+
+Needed only when you add Google or Microsoft mail accounts on the owner panel ([section 29](#29-updating-a-live-deployment-s2-google-and-microsoft-accounts-and-a-panel-that-manages-things)), and **required** then: no provider app or sign-in can be stored without it (section 29 says what the panel shows while it is missing). `LINKED_TOKEN_KEY` seals what the panel stores: the apps' client secrets and each account's sign-in. It is a strong random value, like the setup token, and you can set it any time before you enter your first app on the panel:
+
+```bash
+openssl rand -base64 36
+pnpm exec wrangler secret put LINKED_TOKEN_KEY
+```
+
+Keep it set and keep a copy in your password manager. Changing or deleting it makes everything stored under it unreadable (nothing leaks): you then re-enter the client secrets and sign in again. Without it, the panel cannot store a client secret and the configuration problem `linked_token_key_missing` is reported once an account exists. The client secrets themselves are **not** Worker secrets: you type them into the panel, never into the terminal.
 
 ## 7. Check and deploy
 
@@ -416,8 +428,8 @@ Do this on a device and network you trust, **promptly after step 7**: until enro
 
 1. Open `https://mcp.example.com/setup`.
 2. Enter the setup token from step 6.2, optionally a name for the passkey, and click **Create passkey**. Your browser asks for your biometric or PIN. The bridge requires a discoverable passkey with user verification and records no attestation.
-3. On success you are signed in on `/owner` (the owner page), which shows a red warning until a second passkey exists. Completing enrollment replaces all existing passkeys, records the token as used, ends all owner sessions, disarms any connection arming and revokes all existing grants.
-4. **Add a second passkey** on the owner page with **Add a passkey**, on a different authenticator (another device, or a hardware security key). If you lose your only passkey you must recover through your Cloudflare account ([OPERATIONS.md](OPERATIONS.md#passkey-loss-recovery)). Up to 10 passkeys can be enrolled. **Delete** appears next to each passkey only while two or more exist; the last one cannot be deleted.
+3. On success you are signed in on the owner panel and land on its **Security** page (`/owner/security`), which shows a red warning until a second passkey exists. Completing enrollment replaces all existing passkeys, records the token as used, ends all owner sessions, disarms any connection arming and revokes all existing grants.
+4. **Add a second passkey** on the Security page with **Add a passkey**, on a different authenticator (another device, or a hardware security key). If you lose your only passkey you must recover through your Cloudflare account ([OPERATIONS.md](OPERATIONS.md#passkey-loss-recovery)). Up to 10 passkeys can be enrolled. **Delete** appears next to each passkey only while two or more exist; the last one cannot be deleted.
 5. Delete the setup token. Enrollment is already closed for that token; this is hygiene:
 
    ```bash
@@ -437,7 +449,7 @@ Notes ⚠️:
 
 In the default `own` mode, Claude connects as one pre-registered confidential client.
 
-1. Sign in at `https://mcp.example.com/owner` with a passkey.
+1. Sign in at `https://mcp.example.com/owner` with a passkey, then open the **Security** page (`/owner/security`).
 2. Under **OAuth client**, click **Create OAuth client** and confirm.
 3. The page shows a **client ID** and a **client secret, exactly once**. Copy both into your password manager immediately. They are never shown again; if you lose them, rotate the client and re-add the connector.
 
@@ -451,7 +463,7 @@ If you reload that page, or submit any owner form a second time, you get a **409
 
 The bridge accepts a new connection only within a **10-minute window that you open yourself** on the owner page. This is what stops a stranger from sending you a link that connects *their* Claude to *your* mail.
 
-1. On `/owner`, under **Connect Claude**, click **Connect Claude now**. The page shows "Armed until …". The window lasts 10 minutes and is used up by the first successful approval.
+1. On the **Overview** page (`/owner`), under **Connect Claude**, click **Connect Claude now**. The page shows "Armed until …". The window lasts 10 minutes and is used up by the first successful approval.
 2. In Claude (claude.ai, or the Claude app), open the settings for connectors and choose to add a **custom connector**. Enter:
    - **Name:** anything you like, for example `iCloud`.
    - **Remote MCP server URL:** `https://mcp.example.com/mcp`
@@ -467,7 +479,7 @@ The consent page looks the same whether or not you armed the connection; it neve
 ⚠️ Mistakes to avoid:
 
 - **Never approve a consent page you did not start.** If a link from anyone asks you to authorize, close it.
-- If you armed but did not connect, click **Disarm** on `/owner` rather than leaving the window open.
+- If you armed but did not connect, click **Disarm** on the Overview page rather than leaving the window open.
 - **Deny** never uses up the arming.
 - Refreshing an existing connection does not need arming; only a *new* authorization does (for example after the refresh token expires, or after you revoke grants).
 - Connecting again replaces the previous connection: the earlier connection's tokens stop working.
@@ -477,7 +489,7 @@ The consent page looks the same whether or not you armed the connection; it neve
 Whether your Claude account offers this can only be confirmed by trying. If it does not:
 
 1. Set `"OAUTH_CLIENT_MODE": "cimd"` in `wrangler.jsonc` and run `pnpm exec wrangler deploy`.
-2. On `/owner`, click **Connect Claude now** (arming still applies).
+2. On the Overview page (`/owner`), click **Connect Claude now** (arming still applies).
 3. Add the connector in Claude with just the URL and no client credentials. In this mode Claude identifies itself with its published client-metadata ID, `https://claude.ai/oauth/mcp-oauth-client-metadata`. The bridge accepts exactly that identifier and nothing else, and never fetches metadata documents for any other URL. The consent page then also shows **Client domain**. Consent still needs your passkey.
 4. Record in [LIVE-TEST.md](LIVE-TEST.md) that you used the fallback, and run item 3.7.
 
@@ -489,7 +501,7 @@ Whether your Claude account offers this can only be confirmed by trying. If it d
 
 - `mailAddress`, `ownerTimeZone` and `nowLocal` are what you configured;
 - `capabilities` shows exactly the switches you set to `"true"` (a capability you enabled that shows `false` means a missing prerequisite, such as `DAV_USERNAME` or the secret);
-- `outboundAllowlist` is exactly the list you intended (empty if you kept the shipped value);
+- `outboundAllowlist` is exactly the list you intended (it comes from the panel's Policy page; empty until you add addresses there);
 - `health.configProblems` is empty and `health.circuitOpen` is `false`.
 
 Then try one read-only call per enabled family: *"List my mail folders"*, *"What is on my calendar tomorrow?"*, *"Search my contacts for <a name you know>"*. If anything returns `upstream_auth_failed`, re-check the app-specific password and the usernames (step 5). Three consecutive Apple authentication failures open the circuit breaker; see [OPERATIONS.md](OPERATIONS.md#the-circuit-breaker).
@@ -500,89 +512,20 @@ Then try one read-only call per enabled family: *"List my mail folders"*, *"What
 
 Now work through [LIVE-TEST.md](LIVE-TEST.md). It settles the items that cannot be verified offline and checks each safety gate against your real account.
 
-## 14. Optional: work mail accounts (Microsoft 365, Gmail), read-only
+## 14. Work mail accounts (Google and Microsoft): set up on the panel
 
-You can let your agents **read** your work mail through this same connector, instead of adding the official Microsoft 365 or Gmail connectors. The work account is read-only through the bridge: agents can list folders, search, and read messages and text attachments. They cannot mark, move, draft, send or delete anything there, and the bridge refuses to store a token that could. The design is in [DESIGN.md §14](DESIGN.md#14-linked-work-mail-accounts-microsoft-365-gmail-read-only).
+You can let your agents use your work mail, and your personal gmail.com or Outlook.com mail, through this same connector, instead of adding the official Microsoft 365 or Gmail connectors. **Since S2 this is done entirely on the owner panel, with no variables and no deployment secrets of its own**, and the accounts are no longer read-only: Claude can read, save drafts, send, move, flag and move to Trash in them under per-account switches, the send allowlist and daily limits. The steps are in [section 29](#29-updating-a-live-deployment-s2-google-and-microsoft-accounts-and-a-panel-that-manages-things): register one app per provider at Google and at Microsoft (once), enter each app's client id and secret on the panel's **Provider apps** page, add the accounts on the **Accounts** page, and sign each one in at the provider.
 
-> ⚠️ **Check your employer's policy first.** Connecting work mail to a personal agent setup may be against it, and your organization's administrators can see and revoke the app. Everything in [SECURITY.md](SECURITY.md#1-the-most-important-warning) about read access being an exfiltration path applies to work mail too.
+What carries over from the earlier, read-only setup:
 
-You set up each provider once: an app registration at the provider, three variables, a client secret. Both providers share one more secret, `LINKED_TOKEN_KEY`. Then you link the account on the owner page and switch it on. Set up only the providers you use.
+> ⚠️ **Check your employer's policy first.** Connecting work mail to a personal agent setup may be against it, and your organization's administrators can see and revoke the app. Everything in [SECURITY.md](SECURITY.md#1-the-most-important-warning) about read access being an exfiltration path applies to work mail too, and now a manipulated agent could also change or send from these accounts within the gates (the allowlist, the account's switches, the daily limits).
 
-> **Interim: linking is paused.** In this update the owner link routes (start, callback and finish) refuse with "Linking a work account returns in a later update. Nothing was linked." The owner page shows each configured provider's link status and offers **Unlink** only. Nothing is linked on the live deployment. You can prepare the provider side (registration, variables, secrets) now; the steps under "Link, then switch on" are for when per-account linking returns and are not currently available.
+- The redirect address you register at each provider is `https://mcp.example.com/owner/link/callback` (the Provider apps page shows your exact one with a **Copy** button).
+- The sealing key `LINKED_TOKEN_KEY` is still a Worker secret ([step 6.3](#63-optional-the-sealing-key-for-google-and-microsoft-accounts)).
+- The earlier deployment variables for these accounts (`M365_TENANT_ID`, `M365_CLIENT_ID`, `M365_MAIL_ADDRESS`, `GMAIL_CLIENT_ID`, `GMAIL_ADDRESS`, `CAP_M365_MAIL_READ`, `CAP_GMAIL_MAIL_READ`) and the two secrets `M365_CLIENT_SECRET` and `GMAIL_CLIENT_SECRET` are **no longer read**; section 29 says how to tidy them up. Linking was paused between the gateway token-vault update and S2; nothing was linked on the live deployment, so there is nothing to migrate.
+- To stop Claude using an account: on the **Accounts** page click **Switch off** on its card (no passkey, effective on the next call). To remove it: its page, **Remove this account**; the panel then deletes the stored sign-in and, at Google, withdraws it. At Microsoft you withdraw the app yourself, at `https://myapps.microsoft.com` for a work or school account or your Microsoft account's privacy page ("Apps and services") for a personal one.
 
-The redirect URI for both providers is exactly:
-
-```
-https://mcp.example.com/owner/link/callback
-```
-
-### 14.1 Microsoft 365: register an app in Microsoft Entra ID
-
-1. Sign in to the Microsoft Entra admin center (`https://entra.microsoft.com`) with your **work** account, open **Identity → Applications → App registrations**, and choose **New registration**.
-2. Name: something you will recognise, such as `Mail bridge (read-only)`. Supported account types: **Accounts in this organizational directory only (single tenant)**. Redirect URI: platform **Web**, the URI above. Register.
-3. On the app's **Overview**, copy the **Application (client) ID** into `M365_CLIENT_ID` and the **Directory (tenant) ID** into `M365_TENANT_ID`.
-4. **API permissions**: keep exactly these **delegated** Microsoft Graph permissions: `Mail.Read`, `User.Read` and `offline_access`. Remove any other permission. ⚠️ Do not add `Mail.ReadWrite`, `Mail.Send` or anything else: linking is refused if the token carries more than read access. If your organization requires an administrator to consent (the portal says "Admin consent required" or you see "Need admin approval" when linking), ask an administrator to **Grant admin consent** for these three permissions.
-5. **Certificates & secrets → New client secret.** Choose an expiry (at most 24 months), copy the secret **Value** (not its ID) and store it in your own terminal:
-
-   ```bash
-   pnpm exec wrangler secret put M365_CLIENT_SECRET
-   ```
-
-   Put a reminder in your calendar a few weeks before the expiry; see [OPERATIONS.md](OPERATIONS.md#work-mail-accounts).
-
-6. Set `M365_MAIL_ADDRESS` to your work address. Linking only succeeds when you sign in as exactly that account.
-
-### 14.2 Gmail (Google Workspace): create an OAuth client
-
-1. Open the Google Cloud console (`https://console.cloud.google.com`) signed in with your **work** account and create a project (for example `mail-bridge`).
-2. **APIs & Services → Library**: enable the **Gmail API**.
-3. **Google Auth Platform** (formerly "OAuth consent screen"): app name of your choice; **Audience: Internal**. Internal apps are limited to your Workspace organization and need no Google verification. ⚠️ An "External" app left in "Testing" status issues refresh tokens that expire after 7 days, so you would have to re-link every week. Under **Data access**, add only the scope `https://www.googleapis.com/auth/gmail.readonly`.
-4. **Clients → Create client**: type **Web application**, authorized redirect URI: the URI above. Copy the **Client ID** into `GMAIL_CLIENT_ID` (it ends in `.apps.googleusercontent.com`) and store the **Client secret**:
-
-   ```bash
-   pnpm exec wrangler secret put GMAIL_CLIENT_SECRET
-   ```
-
-5. Set `GMAIL_ADDRESS` to your work address.
-6. If your Workspace restricts third-party apps (**Admin console → Security → Access and data control → API controls**), an administrator must mark this client ID as trusted.
-
-### 14.3 The sealing key, the variables, deploy
-
-Generate the key that seals the stored refresh tokens, and store it (strong, like the setup token):
-
-```bash
-openssl rand -base64 36
-pnpm exec wrangler secret put LINKED_TOKEN_KEY
-```
-
-Keep this secret set. Deleting or changing it makes every stored work-account token unreadable, and you then have to link again (nothing leaks; the bridge just asks you to re-link).
-
-In `wrangler.jsonc`, fill in the provider variables and leave the switches off for now:
-
-```jsonc
-"CAP_M365_MAIL_READ": "false",
-"M365_MAIL_ADDRESS": "you@work.example",
-"M365_TENANT_ID": "11111111-2222-3333-4444-555555555555",
-"M365_CLIENT_ID": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-"CAP_GMAIL_MAIL_READ": "false",
-"GMAIL_ADDRESS": "you@corp.example",
-"GMAIL_CLIENT_ID": "123456789012-abc123.apps.googleusercontent.com",
-```
-
-Run `pnpm run test:boot`, then `pnpm exec wrangler deploy`. On the owner page, **Configuration problems** must not show any `m365_…`, `gmail_…` or `linked_token_key_missing` code.
-
-### 14.4 Link, then switch on
-
-> **Not currently available.** Linking is paused until per-account linking arrives in a later update; the link routes refuse and the owner page has no **Link** or **Finish linking** button. The steps below are kept for when linking returns.
-
-1. Sign in on `/owner`. Under **Linked work accounts**, click **Link** next to the provider.
-2. Sign in at Microsoft or Google with your work account and approve the read-only access.
-3. The browser returns to a **Finish linking** page on your bridge. Click **Finish linking**. (Your owner session lasts 10 minutes; if it ran out, sign in again and link again.)
-4. The owner page shows **linked as you@work.example**. Linking fails with a clear message if you signed in with another account, if the token would allow more than reading mail, or if no refresh token was issued.
-5. Set `CAP_M365_MAIL_READ` and/or `CAP_GMAIL_MAIL_READ` to `"true"` and deploy again.
-6. In Claude, ask for `account_info`. `mailAccounts` lists `m365` or `gmail` with `"linked": true`. Then try *"Search my work inbox (account m365) for messages from last week"*.
-
-To stop agents from reading a work account, set its switch back to `"false"` and deploy, or click **Unlink** on the owner page (immediate). Unlinking deletes the stored token. To revoke the app at the provider too, remove it under My Apps (`https://myapps.microsoft.com`) or Google Account → Security → Third-party connections.
+> **Sections 15 to 29 are the deploy steps in the order they were made.** Sections 15 to 28 are kept as the record of those steps: where one says that linking is paused, or refers to the work-mail variables and secrets of the old section 14, [section 29 (S2)](#29-updating-a-live-deployment-s2-google-and-microsoft-accounts-and-a-panel-that-manages-things) replaces it. Deploy only the newest step you have not yet deployed, one at a time, each after the previous one is live and checked.
 
 ## 15. Updating a live deployment: D4c-0 (the request checker, observing)
 
@@ -1604,7 +1547,195 @@ pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode imme
 
 Then sign in with a passkey. **There is nothing to undo.** You will see the old single owner page again: `/owner/accounts`, `/owner/activity` and `/owner/security` answer "not found", and every control is on `/owner`. The D6c code opens the v6 store (the stored oldest compatible code is still 3), writes nothing, never reads the two new tables, and leaves them in place, empty. The storage-schema line then reads `Storage schema v6 (oldest compatible code: v3; this code: v5)`; that is expected and not a fault. Rolling forward again runs nothing. Nothing Claude sees differs between the two versions, so no new conversation is needed. **Never roll back further than one step.**
 
-**The next step** (S2) is the first to call the ten storage methods, and the first to let the panel change anything. Do not deploy it before this one is live and confirmed.
+**The next step** (S2, section 29) is the first to call the ten storage methods, and the first to let the panel change anything. Do not deploy it before this one is live and confirmed.
+
+## 29. Updating a live deployment: S2 (Google and Microsoft accounts, and a panel that manages things)
+
+S2 is the step that answers what you asked for: sign in to Google and Microsoft mail **from the owner panel, without handling keys**, and a panel that **manages** things instead of only showing them ([GATEWAY-DESIGN.md §20](GATEWAY-DESIGN.md#20-run-2-sign-in-for-google-and-microsoft-accounts-and-an-owner-panel-that-manages-things) is the roadmap; the contract is [GATEWAY-CONTRACTS.md C§29](GATEWAY-CONTRACTS.md#c29-amendments-from-the-s2-build-sign-in-for-google-and-microsoft-mail-writes-and-settings-managed-on-the-owner-panel); the reference for what Claude can do is [TOOLS.md](TOOLS.md); how to run the panel day to day is [OPERATIONS.md](OPERATIONS.md#the-owner-page)).
+
+**What you can do afterwards**
+
+- Register one **Google app** and one **Microsoft app** on the panel (their client id and secret, typed once and stored sealed; the panel never shows a secret again).
+- Add **any number of mail accounts**: personal (gmail.com, outlook.com) and work (Google Workspace, Microsoft 365). Sign each one in at the provider.
+- Claude can then **read, save drafts, send, move, flag and move to Trash** in those accounts, under per-account switches (on or off, read, write, send, read-only, draft-only), the **send allowlist** (a message to anyone not on it is saved as a draft instead) and **daily limits**.
+- From the panel you can also restrict iCloud's switches (they can only restrict, never allow more), edit the allowlist, the daily limits and the writable shared calendars, read a **change log**, and **undo**.
+- A change that lets Claude do **more** (a new app, a new account, switching something on, adding an address, raising a limit) asks for your **passkey** again. A change that only restricts (switching off, removing, lowering) does not.
+- Changes apply on Claude's **next call**. Start a **new Claude conversation** after adding your first account (and after any rollback), so the conversation has the current tool list.
+
+**Prerequisite: section 28 (S1a, commit `6ed6358`) is live and its checks passed**, and the Overview page's last line reads `Storage schema v6 (oldest compatible code: v3; this code: v6)`. S2 changes **no** schema (it still reads v6 afterwards), and it is the first code that calls the ten storage methods S1a shipped. A rollback from S2 goes to S1a, so do not deploy S1a and S2 together.
+
+### Required before any app can be stored: set `LINKED_TOKEN_KEY`
+
+**This is a required step.** `LINKED_TOKEN_KEY` is the deployment secret that seals the client secrets and the sign-ins you store, and **no provider app and no sign-in can be stored without it** (it must be a strong random value, like the setup token). If you never set it (section 14 was paused for a long time, so you may not have), set it now, in your own terminal. It can be set before or after the deploy, but before you enter your first app on the panel:
+
+```bash
+openssl rand -base64 36
+pnpm exec wrangler secret put LINKED_TOKEN_KEY
+```
+
+Paste the value `openssl` printed when Wrangler asks for it, and keep a copy in your password manager. `wrangler secret put` makes the new value live by itself: **nothing else has to be deployed**.
+
+**What the panel shows without it** (so you can tell): the **Provider apps**, **Accounts** and **Add an account** pages open with a warning that starts "Pyramid cannot store app secrets or sign-ins yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak" and gives the command above; the **Configuration problems** list shows the same sentence once an account exists (the code `linked_token_key_missing` stays beside it); an account's card says "Signing in is not possible yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak", and its Sign in button is not offered. Confirming an app on the confirm page would still fail with an internal error, and a sign-in that is somehow started stops with the same sentence. Fix it with the command above and reload.
+
+Keep it set. Changing or deleting it makes every stored client secret and sign-in unreadable; you would then re-enter the secrets and sign in again (nothing leaks).
+
+### What changes at the moment of the deploy, and what does not
+
+**Does not change:** nothing Claude sees changes **until you add an account**: the same tools, the same `tools/list`, the same results. iCloud mail, calendar and contacts keep working as before. No schema change, no new secret. Nothing is stored for the panel yet, so the panel starts empty.
+
+**Changes: several variables have left `wrangler.jsonc`.** Here is exactly what happens to each one.
+
+| Variable | After this deploy |
+|---|---|
+| `M365_TENANT_ID`, `M365_CLIENT_ID`, `M365_MAIL_ADDRESS`, `GMAIL_CLIENT_ID`, `GMAIL_ADDRESS` | **No longer read.** The apps are entered on the panel instead (Provider apps), and an account's address comes from its sign-in. |
+| `CAP_M365_MAIL_READ`, `CAP_GMAIL_MAIL_READ` | **No longer read.** There is no deployment switch per provider any more: each account has its own switches on the panel. |
+| `M365_CLIENT_SECRET`, `GMAIL_CLIENT_SECRET` (the two Worker secrets of section 14) | **No longer read.** The client secrets are typed on the panel and stored sealed. If you ever set them, delete them afterwards (below). |
+| `OUTBOUND_ALLOWLIST` | **No longer in the file, so the send allowlist is whatever the panel's Policy page says.** Until you set it there **the allowlist is nobody**: every email Claude writes (iCloud too) is saved as a draft. (Before S2, removing the variable made the list your own `MAIL_ADDRESS`; that default is gone.) |
+| `CALENDAR_WRITE_SHARED` | **No longer in the file, so the writable shared calendars are whatever the Policy page says.** Until you set them there, **no shared calendar is writable**. |
+
+**None of the removed variables needs re-entering anywhere unless you had set it**: the apps, the accounts and their switches are new on the panel, so there is nothing to carry over for the provider variables. **The Policy page starts empty: until you add a recipient there, every email Claude writes (iCloud too) is saved as a draft, and no shared calendar is writable.** So if you had set `OUTBOUND_ALLOWLIST` or `CALENDAR_WRITE_SHARED` before, re-enter those addresses and calendars on the Policy page right after deploying (below); each addition asks for your passkey. If you had **not** set `OUTBOUND_ALLOWLIST`, sends to your own address used to work by default; that default is gone, so add your own address there too if you want it.
+
+**Deploy skew.** For a few minutes after the deploy, an account whose app credentials are refused may show "Sign in again" instead of the more precise "The provider refused this app’s client id or secret" message (for a short while, old and new code can both answer). It corrects itself within minutes and needs nothing from you.
+
+**You can keep a deployment ceiling instead.** If you prefer the file to have the last word, leave `OUTBOUND_ALLOWLIST` and/or `CALENDAR_WRITE_SHARED` in `wrangler.jsonc`. A variable that is **present, even empty**, then acts as an **upper limit** over the panel's list: an address or calendar counts only if it is on both lists, and a variable that is present and empty means **nobody / none, whatever the panel holds** (the Policy page says so in a warning). The same holds for the `LIMIT_*_PER_DAY` variables: the lower of the panel's limit and the file's wins. The panel can restrict inside the file's ceiling; it cannot go beyond it.
+
+**The deployment's mail switches are still ceilings for every mail account.** `CAP_MAIL_READ` must be `"true"` for Claude to read in any Google or Microsoft account, `CAP_MAIL_WRITE` for it to save drafts, move, flag or move to Trash there, and `CAP_MAIL_SEND` for it to send. A panel account's own switches can only narrow these. If you switched one off for iCloud, it is off for the new accounts too. (This is deliberate: an account added on the panel cannot do more than the file allows.)
+
+**New variable: `PANEL_SETTINGS`.** The shipped file sets it to `"on"`. `"off"` is the **break-glass** switch: the stored panel settings are ignored (only deployment values apply, and every panel account disappears from Claude). Use it only if the stored settings ever misbehave ([OPERATIONS.md](OPERATIONS.md#the-break-glass-switch-panel_settings)). Anything other than `"on"`, `"off"` or empty applies the stored settings and shows `panel_settings_invalid`, so a typo never drops the panel's restrictions.
+
+### Deploy
+
+Deploy from a **clean checkout of the commit that adds this section**.
+
+1. Before deploying: confirm that S1a is live and its checks passed, and that `LINKED_TOKEN_KEY` is set (the required step above; `pnpm exec wrangler secret list` shows its name if it is). **Note the UTC time** (the settings are stored, so this is your reference point if the store ever needs recovery).
+2. Run the checked deploy and note the **rollback target** (the S1a version) and the UTC time it prints:
+
+   ```bash
+   pnpm run deploy:checked
+   ```
+
+   The rehearsal inside it pairs S1a (commit `6ed6358`, schema v6) with this tree (also v6) on one persisted store and must end with a line that reads `rehearsal: OK — S1a -> S2 -> S1a -> S2 on one persisted store`. If it names D6c or `992ff92` instead, you are not deploying the commit that adds this section: stop. To run it alone: `REHEARSAL_PREVIOUS_REF=6ed6358 pnpm run test:rehearsal`.
+
+Do not use a split or gradual deployment, and do not edit the Durable Object's storage by hand.
+
+### First checks, in this order
+
+Stop and roll back at the first real failure (see "Rolling back S2").
+
+1. **Sign in on the owner panel with a passkey.** The navigation now shows **Overview, Accounts, Provider apps, Policy, Changes, Activity, Security**. The Overview's last line still reads `Storage schema v6 (oldest compatible code: v3; this code: v6)`.
+2. **Provider apps** says "No provider app yet" and shows the redirect address you will register (for example `https://mcp.example.com/owner/link/callback`). **Changes** says "No change has been made on the panel yet." **Policy** shows the send allowlist ("Empty: every email Claude writes is saved as a draft") and the shared calendars ("None"), with a note that these rules come from the deployment until your first change here.
+3. **Accounts:** the **iCloud** card still shows **OK**, and now offers **Change what Claude may do here**. Do not click anything that changes state yet.
+4. **In Claude:** run `account_info` and one `mail_search` with a small limit. Both return what they returned before; no new conversation is needed yet.
+
+Then, **right away**, on the **Policy** page re-enter the addresses you want on the send allowlist and the shared calendars Claude may change (if you had any): type each in **Add addresses** or **Add a shared calendar**, click **Review the addition**, check what the page says will change, and click **Confirm with passkey and save**. Each addition asks for your passkey.
+
+### Register an app at Google (once; about 15 minutes)
+
+One Google app serves gmail.com and Google Workspace accounts. This is the same how-to the panel shows under **Provider apps → How to register a Google app**. The two should agree; if the panel's wording differs, follow the panel and tell whoever maintains this guide.
+
+1. Open `console.cloud.google.com` signed in with your **personal** Google account and create a project named "Pyramid".
+2. **APIs & Services → Library:** enable the **Gmail API**.
+3. **Google Auth Platform → Branding** (choose **Get started** if it asks): an app name and your support and developer email. Add **no logo**: a logo starts Google's verification, and the app name is not shown to you at sign-in until the app is verified anyway.
+4. **Audience: External**, then **Publish app** so that its status is **In production**. ⚠️ Leave it in **Testing** and every sign-in dies after 7 days.
+5. **Data Access → Add or Remove Scopes:** add `openid`, `…/auth/gmail.modify` and `…/auth/gmail.readonly`. Ignore the verification prompts: an app for your own use (fewer than 100 people) may stay unverified. (`gmail.modify` covers reading, drafts, sending and moving; `gmail.readonly` is what a read-only sign-in asks for.)
+6. **Clients → Create client → Web application.** Under **Authorized redirect URIs** enter exactly the redirect address the panel shows (`https://mcp.example.com/owner/link/callback`). Create it and **copy the client ID and the secret now**: Google shows the secret only once.
+7. In the panel: **Provider apps → Add a Google app.** Enter a name, paste the client ID and the secret, click **Review the new app**, and confirm with your passkey. The card then says **Ready**, "Client secret: Stored on …" (it never shows the secret itself).
+
+What will bite later, so note it now:
+
+- **Unverified-app warning.** At sign-in Google says it has not verified the app. Choose the advanced option and continue to the app (the exact labels vary). This is expected for an app of your own with under 100 users.
+- **100 Google accounts in total.** An unverified app can be used by at most 100 Google accounts **over the life of the project**; the count never resets.
+- **Six months.** Google **deletes an OAuth client that has not been used for six months** (after a warning email about 30 days before). A **sign-in unused for six months**, or a **change of the Google account's password**, ends that sign-in too: the account then says **Sign in again** and you sign in again from the Accounts page. If Google deleted the client, create a new client and change the app on the panel (it needs the new secret).
+- **A Workspace account is blocked** ("admin_policy_enforced", or the app is blocked). The organisation's administrator opens **Admin console → Security → Access and data control → API controls → Manage App Access → Configure new app**, searches for your client ID and sets it to **Trusted**. It can take up to 24 hours. Alternative: create a second project **owned by that organisation** with Audience **Internal**, and add it as a **second Google app** on the panel; the administrator must also allow internal apps to use restricted Google Workspace APIs. Accounts enrolled in Google's Advanced Protection may refuse the app outright.
+
+### Register an app at Microsoft (once; about 15 minutes)
+
+One Microsoft app serves Outlook.com and work or school accounts. This is the how-to the panel shows under **Provider apps → How to register a Microsoft app**.
+
+1. Open `entra.microsoft.com` with an account that can register apps in a directory. Microsoft's own requirement is a tenant and an Azure account with an active subscription (a "Default Directory" works). Community answers say a personal Microsoft account **without** a directory can no longer register apps; if you are in that position, create a free Azure account first.
+2. **Entra ID → App registrations → New registration.** Name it "Pyramid". Supported account types: **"Any Entra ID Tenant + Personal Microsoft accounts"**. Register. Copy the **Application (client) ID**.
+3. **Authentication → Add a platform → Web.** Redirect URI: exactly the address the panel shows (`https://mcp.example.com/owner/link/callback`). ⚠️ It must have **no query string** (Microsoft refuses one for apps that allow personal accounts), and nothing added.
+4. **Certificates & secrets → New client secret.** Choose 12 months (24 at most) and **put a reminder in your calendar** for a few weeks before it expires. Copy the secret's **Value** (not its ID): it is shown only once. An app that allows personal accounts can hold at most two secrets, so to rotate you delete one first.
+5. **API permissions → Add a permission → Microsoft Graph → Delegated:** `openid`, `profile`, `offline_access`, `User.Read`, `Mail.Read`, `Mail.ReadWrite`, `Mail.Send`.
+6. In the panel: **Provider apps → Add a Microsoft app.** Enter a name, paste the client ID and the secret's Value, keep **Any Microsoft account** under "Who may sign in", click **Review the new app**, and confirm with your passkey.
+
+What will bite later:
+
+- **A work or school account says "Need admin approval".** Give its administrator this address, with their tenant and your client ID filled in (the refusal page shows it ready-made): `https://login.microsoftonline.com/<their tenant>/adminconsent?client_id=<client ID>`. The "Grant admin consent" button in their Enterprise-applications page works only after the app exists in their tenant. Some organisations never allow an app from outside (Microsoft's recommended consent setting, or risk-based consent, blocks an unverified app from another tenant outright): their administrator can instead register a **single-tenant app inside that organisation**, which you add as a **second Microsoft app** with that organisation's tenant id as "Who may sign in".
+- **The secret expires** (24 months at most): rotate it before then ([OPERATIONS.md](OPERATIONS.md#recurring-chores)).
+- **A Microsoft sign-in lapses after 90 days without use**; every use renews it. An administrator's password reset in the organisation also ends it.
+- **Removing an account does not withdraw the app at Microsoft.** Pyramid cannot do that for you: for a work or school account open `https://myapps.microsoft.com`; for a personal account open your Microsoft account's privacy page, "Apps and services" (no official page names it; the panel says the same). Remove the app there.
+
+### Add an account and sign in
+
+For each account:
+
+1. **Accounts → Add an account.** (If there is no app yet, the page tells you to add one under Provider apps first.) The form asks for:
+   - **Name** (shown on the panel and to Claude; for example "Work mail"). The account's id is made from it (`work-mail`).
+   - **Signs in through:** one of your apps.
+   - **The address you will sign in with** (optional). It only pre-fills the provider's sign-in page; Pyramid identifies the account by the sign-in itself, not by this address.
+   - **What Claude may do:** On, Read, Write, Send, Read-only, Draft-only. A new account starts with everything on, read-only and draft-only off. The page reminds you that emails to people who are not on the allowlist are saved as drafts, so **nothing leaves without your say**.
+   Click **Review the new account**, check the page ("Check this change"), and click **Confirm with passkey and save** (a new account lets Claude do more).
+2. The Accounts page shows the new card: "Not signed in yet: this is normal for a new account" (a new account always starts there; it is not a fault). Click **Sign in**. You go to Google or Microsoft: choose the account, approve, and **tick every permission** it asks for (at Google you can untick some; Pyramid then refuses the sign-in and says a permission was missing).
+3. The provider sends you back to a page on your bridge, **Finish signing in with Google** (or Microsoft), asking "Store this sign-in for the account …?". **Click Finish signing in.** (Your owner session lasts 10 minutes and the sign-in must finish within 15; if the session ran out, sign in on the panel and start again.)
+4. You land on the Accounts page with a line such as "Work mail: signed in as you@work.example. It is a work or school account." **Read it.** The address is the one the provider reported, and it says whether the account is **personal** (gmail.com, Outlook.com) or **work or school**. If you gave an address hint and the provider reported a different one, a warning says "You signed in as … , but this account was set up for …": that is not the account you meant. Open the account (the **Change name, switches, lists or remove** link on its card), choose **Remove this account**, run the clean-up the next page offers (**Delete the stored sign-in and data**), and add the account again. A line "The stored sign-in carries more permission than the switches use" means the provider granted more than this account's switches need; it is harmless (Pyramid only uses what the switches allow), and **Sign in again read-only**, offered on the card, drops the extra permission if you want that.
+5. Start a **new Claude conversation.** Ask for `accounts_list`: the account is listed with its label, the status `ok` and, per category, its access (`read-write-send`, or `read-write-draft` while draft-only). `account_info` also shows its provider and the address it signed in as.
+
+### First use, per provider
+
+Do this once for **each provider** (one Google account and one Microsoft account), in the new conversation, with `pnpm exec wrangler tail` open. Use test mail. These are the **first real calls** through these providers; take them one at a time.
+
+1. **List folders** (`mail_list_folders` with `accounts` naming the account). Folders match what Gmail or Outlook shows (Gmail: labels).
+2. **Search with a second page:** a `mail_search` with `limit: 2` on the account, then the `nextCursor` back as `cursor`. Pages continue without repeats.
+3. **Open a message** (`mail_get`). It is inside the `⟦untrusted⟧` envelope and is **not** marked read by opening it.
+4. **Save a draft** (`mail_draft` with `account` naming it). It appears in Drafts in Gmail or Outlook.
+5. **Flag and unflag** a message (`mail_update`). Gmail: starred; Outlook: flagged. Then **move** a message to a folder of yours and **back**.
+6. **Put your own address on the allowlist** (Policy, passkey), then **send yourself one message** (`mail_send`) from each provider, and then **one more with a Bcc** (to a second address that you control: put it on the allowlist too, or the whole message is saved as a draft). These are the first real sends through these providers. Check **the Sent folder** (Gmail shows the copy at once; Outlook within a minute) and that **the Bcc recipient received it** and the visible To line does not show them.
+7. **Send to an address that is not on the allowlist.** The result says it was saved as a draft; nothing is delivered; the draft is in Drafts.
+8. On the panel, turn one switch off and on again (for example **Switch off** on the account card, then **Switch on**), then use **Changes → Undo** on the newest change. Check Claude's behaviour follows on its next call.
+
+### Check the logs
+
+Watch with `pnpm exec wrangler tail` while you do the checks; search the first session of each provider for these. **Healthy:** each Claude call shows `"event":"tool_call"` with `"code":"ok"` (or the refusal you provoked), each panel change shows one `"event":"owner_settings"` line, and none of the **Stop** lines below appears.
+
+| Search | Meaning and action |
+|---|---|
+| `"event":"owner_settings"` | One line per saved panel change: the new revision `rev`, the `direction` (`narrow`, or `widen` for a change you confirmed with your passkey) and the `paths` that changed (names only). One for each change you made. A line you did not cause: someone with your owner session changed the settings; see [OPERATIONS.md](OPERATIONS.md#incident-response-runbook) |
+| `"event":"owner_action"` with `decision` `link-start`, `link-callback` or `link-finish` | The sign-in. A good one ends with `"reason":"signed_in"`. A refusal carries one of `access_denied`, `admin_policy_enforced`, `consent_required`, `interaction_required`, `no_refresh_token`, `scope_missing`, `scope_unknown`, `identity_mismatch`, `identity_unreadable`, `tenant_mismatch`, `link_unopenable`, `link_other_provider`, `app_credentials_rejected`, `account_changed` or `state_mac`; the page you saw says what to do. Not a reason to roll back |
+| `"event":"upstream"` with `"upstream":"m365-token"` or `"google-token"` | The token calls. `"reason":"refreshed"` is normal. `"reason":"unseal_failed"`: the stored sign-in cannot be opened (the sealing key or the app's client id changed): sign in again, or report it if you changed neither. `"reason":"rotate_store_failed"`: Microsoft's new refresh token could not be stored; the sign-in may need repeating; report it if it repeats |
+| **Stop:** `"code":"route_refused"` or `"code":"host_refused"` (any `reason`, including `requests_capped`) with `"connector":"graph-mail"` or `"gmail-mail"` | The request checker refused a request the provider connector made. Nothing was sent. Real ids or paging links the declaration does not cover would show up this way. **Switch that account off** on the panel and report the line with the call that caused it |
+| **Stop:** `"reason":"connector_output_invalid"`, `"connector_error"`, `"core_error_altered"` or `"core_error_detail_dropped"` with `graph-mail` or `gmail-mail` | The connector returned something its check refused, or raised an unexpected error. **Switch that account off** and report |
+| **Stop:** `"reason":"write_unknown"` | A write (a send, a draft, a move) whose outcome the provider did not confirm; the tool answered `outcome_unknown`. **Check the mailbox first** (Drafts, Sent) before anything is repeated, then switch the account off if it repeats and report |
+| `"reason":"write_status"` or `"reason":"status"` with a `status` | The provider answered a request with an error status (403: a permission is missing or an administrator blocks it; 429: throttled). The tool's result says what happened. Not a reason to stop by itself |
+| `"event":"config"` with `"reason":"settings_unavailable"` or `"settings_apply_failed"`, or `"event":"internal_error"` | The stored settings could not be read or saved just now. While unreadable, **everything panel-managed fails closed** (see OPERATIONS). Reload; if it repeats, roll back and report |
+| `eyJ`, `ya29.`, `1//`, your client secrets or `LINKED_TOKEN_KEY` anywhere in the output | **Must never appear.** Rotate the exposed secret, remove the account, and report |
+
+### If something misbehaves
+
+**Fix forward first.** The quickest brake is the panel: **switch that account off** (**Switch off** on its card). It needs **no passkey** and applies on Claude's **next call**; the account vanishes from Claude. Nothing is deleted, and switching it on again (passkey) restores it. To keep an account but stop it writing, turn **Write** and **Send** off (or use **Turn writing and sending off** on its page): reading keeps working. If the stored settings themselves misbehave, `PANEL_SETTINGS` set to `"off"` ignores them ([OPERATIONS.md](OPERATIONS.md#the-break-glass-switch-panel_settings)).
+
+### Rolling back S2
+
+Roll back **one step**, to the version `deploy:checked` printed (S1a, commit `6ed6358`), with the same command as in the earlier sections:
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+Then sign in with a passkey and start a new Claude conversation. **Nothing stored is deleted**: the settings revisions, the sealed client secrets and the stored sign-ins stay in place, and rolling forward again resumes exactly where you were. What you will see **while rolled back**:
+
+- **Every panel account vanishes from Claude** (S1a knows only iCloud). The sign-ins stay valid at Google and Microsoft, unused. The panel is S1a's four pages: `/owner/apps`, `/owner/policy` and `/owner/changes` answer "not found" and the Accounts page shows no panel accounts.
+- **The send allowlist and the writable shared calendars become the values in S1a's deployment file** (the `OUTBOUND_ALLOWLIST` and `CALENDAR_WRITE_SHARED` that version was deployed with; empty means nobody and none), not what the Policy page holds.
+- **Daily limits and iCloud restrictions you set on the panel stop applying**, and the iCloud switches are S1a's `CAP_*` values. That can be **looser** than what you had. This is a reason to prefer switching an account off on the panel to rolling back.
+- **Unchanged:** passkeys, grants, the owner login, the OAuth client and the kill switches.
+
+Never roll back further than one step.
+
+### After the deploy: tidy up
+
+- If you had set the two old Worker secrets of section 14, delete them (the deployment no longer reads them): `pnpm exec wrangler secret list` shows what is set (names only); then `pnpm exec wrangler secret delete M365_CLIENT_SECRET` and `pnpm exec wrangler secret delete GMAIL_CLIENT_SECRET`. If a secret was never set, the delete says so; that is fine.
+- Put the two recurring reminders in your calendar ([OPERATIONS.md](OPERATIONS.md#recurring-chores)): your Microsoft client secret's expiry, and Google's six-month rules.
+
 
 ---
 
@@ -1618,7 +1749,7 @@ Then sign in with a passkey. **There is nothing to undo.** You will see the old 
 | Setting `IP_ALLOWLIST_MODE` to `"off"` without a reason | Removes the IP layer. |
 | A WAF rule that also covers `/authorize`, `/owner`, `/setup`, `/.well-known/` (or lacks the `not`) | Locks you out, or blocks Anthropic and admits everyone else. |
 | Allowlisting an address you do not fully control, or one that auto-forwards | A manipulated agent may send your data there directly. |
-| A trailing comma or typo in `OUTBOUND_ALLOWLIST` | Not a security risk (the whole list becomes empty, so everything becomes a draft), but direct sends stop working. |
+| A trailing comma or typo in an `OUTBOUND_ALLOWLIST` you added to the file | Not a security risk (the whole variable becomes empty, so everything becomes a draft), but direct sends stop working. |
 | Enabling more capability families than you need | A larger blast radius for prompt injection. |
 | Using `cimd` mode when `own` mode is available | No client secret; any Claude user's connector looks the same to the bridge. |
 | Leaving `SETUP_TOKEN` set | Anyone who obtains it can replace your passkeys. Delete it after enrollment. |
@@ -1630,7 +1761,10 @@ Then sign in with a passkey. **There is nothing to undo.** You will see the old 
 | Changing `PUBLIC_HOSTNAME` after enrolling passkeys | Passkeys stop working. |
 | A value other than `false` in `BRIDGE_DISABLED` | Not a risk, but the bridge is off (`bridge_disabled_invalid`). |
 | Running `pnpm install` without `--frozen-lockfile`, or loosening version pins | Unreviewed dependency changes. |
-| Granting the work-account app more than read access (`Mail.ReadWrite`, `Mail.Send`, `gmail.modify`, …) | Linking is refused; even so, keep the app registration read-only so a leaked token could never write. |
-| Putting `M365_CLIENT_SECRET`, `GMAIL_CLIENT_SECRET` or `LINKED_TOKEN_KEY` under `vars` | They are visible in the file and the dashboard; use `wrangler secret put`. |
-| A Google consent screen that is "External" and in "Testing" | Refresh tokens expire after 7 days; use "Internal". |
+| Handing the Google or Microsoft app more permissions than section 29 lists (for example full mailbox deletion or file access) | Pyramid refuses a sign-in that carries a permission it does not use. Keep the app registration to the listed permissions. |
+| Putting `LINKED_TOKEN_KEY` under `vars`, or creating deployment secrets for the apps' client secrets | `LINKED_TOKEN_KEY` is visible in the file and the dashboard; use `wrangler secret put`. The client secrets are not deployment secrets at all: type them into the panel. |
+| Leaving the Google app in "Testing" | Sign-ins expire after 7 days; publish the app to production (an unverified app of your own may stay unverified). |
+| Pasting an app's client secret into a chat or an AI-agent session | The same as any credential: the panel stores it sealed and never shows it again, so treat a pasted copy as exposed and create a new secret at the provider. |
+| Setting `PANEL_SETTINGS` to `"off"` and forgetting it | The panel's restrictions (iCloud switches, limits, account switches) stop applying and every panel account vanishes from Claude. It is a break-glass switch, not a setting. |
+| Adding `OUTBOUND_ALLOWLIST` or `CALENDAR_WRITE_SHARED` to the file and forgetting it | A variable that is present, even empty, caps the panel's list: an empty one means nobody or none whatever the Policy page holds (the page warns about it). |
 | Linking work mail without checking your employer's policy | A compliance problem, and the organization can revoke the app at any time. |

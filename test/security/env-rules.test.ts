@@ -34,7 +34,7 @@ const BROKER = 'src/core/secrets.ts';
 const ENV_TYPES = 'src/core/env.ts';
 
 /** The fixed secret names R1 protects; pinned to the broker's closed set below. */
-const SECRETS = ['APPLE_APP_PASSWORD', 'SETUP_TOKEN', 'LINKED_TOKEN_KEY', 'M365_CLIENT_SECRET', 'GMAIL_CLIENT_SECRET'] as const;
+const SECRETS = ['APPLE_APP_PASSWORD', 'SETUP_TOKEN', 'LINKED_TOKEN_KEY'] as const;
 const NAMES = SECRETS.join('|');
 
 const R1_IDENT = 'R1 secret named as an identifier outside secrets.ts';
@@ -238,15 +238,15 @@ describe('the environment rules themselves (precision)', () => {
       ['const pw = env.APPLE_APP_PASSWORD;', R1_IDENT],
       ['const t = deps.env.SETUP_TOKEN;', R1_IDENT],
       ['const t = deps.env?.LINKED_TOKEN_KEY;', R1_IDENT],
-      ['const { M365_CLIENT_SECRET } = env;', R1_IDENT],
-      ['const { GMAIL_CLIENT_SECRET: s } = env;', R1_IDENT],
+      ['const { LINKED_TOKEN_KEY } = env;', R1_IDENT],
+      ['const { APPLE_APP_PASSWORD: s } = env;', R1_IDENT],
       ['function f({ SETUP_TOKEN }: Env) { return SETUP_TOKEN; }', R1_IDENT],
       ['const e = { ...env }; use(e.APPLE_APP_PASSWORD);', R1_IDENT],
       ["const pw = env['APPLE_APP_PASSWORD'];", R1_KEY],
       ['const pw = env["SETUP_TOKEN"];', R1_KEY],
       ['const pw = env[`LINKED_TOKEN_KEY`];', R1_KEY],
-      ["const pw = env?.['M365_CLIENT_SECRET'];", R1_KEY],
-      ["const pw = (env as Env)[ 'GMAIL_CLIENT_SECRET' ];", R1_KEY],
+      ["const pw = env?.['LINKED_TOKEN_KEY'];", R1_KEY],
+      ["const pw = (env as Env)[ 'SETUP_TOKEN' ];", R1_KEY],
       ["const { ['APPLE_APP_PASSWORD']: pw } = env;", R1_KEY],
     ] as const) {
       expect(hits(r1, src), src).toContain(rule);

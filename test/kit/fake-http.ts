@@ -30,6 +30,18 @@
 //  - Gmail: /gmail/v1/users/me/labels (labels), …/labels/<id> (label: counts), …/messages (messages-list: maxResults,
 //    labelIds, q, pageToken; nextPageToken `pg<offset>`), …/messages/<id>?format=minimal|metadata (message) and
 //    format=raw|full (message-raw).
+// S2 adds the WRITES the connectors' write routes send (the transport then also receives the request's `method`, `body` and
+// `bodyType`, exactly as the vault's raw request does; a GET's call and its record are unchanged):
+//  - Graph: POST /v1.0/me/messages (draft-create: the base64 MIME becomes a draft in the Drafts folder, 201 with the message),
+//    POST …/messages/<id>/move (message-move: {"destinationId": a well-known name or a folder id}, 201 with the message under
+//    the SAME id, or a NEW one after `moveIssuesNewIds()`; a well-known name the world has no folder for: 404),
+//    PATCH …/messages/<id> (message-flags: isRead and the nested flag.flagStatus, 200 with the message);
+//  - Gmail: POST …/messages/<id>/modify (message-modify: addLabelIds and removeLabelIds; SENT and DRAFT can never be applied),
+//    POST …/messages/<id>/trash (message-trash: adds TRASH, removes INBOX; the body must be empty),
+//    POST …/drafts (draft-create: {"message":{"raw","threadId"?}}, a message with the DRAFT label, {id, message:{id}}).
+// The effects are real: the next listing, count or read sees them (`messageState`, `createdDrafts`). `dropRole(role)` takes
+// the folder or label holding a role out of the world (a Graph mailbox without the Archive folder). A write record carries
+// `method`, `body` (UTF-8 text) and `bodyType` besides today's four fields.
 // Anything else answers 404 with a JSON error body. Every error body carries HTTP_ERROR_BODY_CANARY.
 //
 // Answers resolve on a later macrotask (one setTimeout(0) each), so requests overlap and `maxInFlight()` shows the
@@ -51,6 +63,12 @@ type Fault =
   | { readonly kind: 'slow'; readonly ms: number }
   | { readonly kind: 'redirect'; readonly location: string };
 interface Rule { readonly route: string; readonly occurrence: Occurrence; readonly fault: Fault }
+
+/** What the transport receives besides the path (the vault's raw request options): a GET carries the first two only. */
+export interface HttpRequestOptions {
+  readonly maxBytes: number; readonly timeoutMs: number;
+  readonly method?: 'POST' | 'PATCH'; readonly body?: Uint8Array; readonly bodyType?: string;
+}
 
 /** The hosts the two providers answer on (the declarations' fixed bearer hosts). */
 export const HTTP_HOSTS: Readonly<Record<HttpProviderKind, string>> = Object.freeze({ graph: 'graph.microsoft.com', gmail: 'gmail.googleapis.com' });
@@ -99,6 +117,12 @@ export class ScriptedHttpServer {
   private readonly raised: unknown[] = [];
   private inFlight = 0;
   private maxIn = 0;
+  /** Gmail: the label ids of a message once a write changed them (else gmailLabelIdsOf(seed message)). */
+  private readonly labelSets = new Map<string, string[]>();
+  /** The drafts the world created from a draft-create request, in order. */
+  private readonly drafted: { id: string; raw: string; threadId: string | null }[] = [];
+  private newIds = false;
+  private seqId = 0;
   /** The transport the handles are given (the vault's raw request contract). */
   readonly transport: BearerTransport;
 
@@ -109,7 +133,7 @@ export class ScriptedHttpServer {
     this.seedCanaries = [...seed.canaries];
     let t = 0;
     this.hooks = { now: () => t, advance: (ms) => { t += ms; } };
-    this.transport = Object.freeze({ host: this.host, request: (path: string, o: { maxBytes: number; timeoutMs: number }) => this.request(path, o) });
+    this.transport = Object.freeze({ host: this.host, request: (path: string, o: HttpRequestOptions) => this.request(path, o) });
   }
 
   // ---- switches ----
@@ -153,6 +177,29 @@ export class ScriptedHttpServer {
   addMessage(m: MailCoreMessageSeed): void {
     this.messages.push({ ...m });
   }
+  /** A Graph move answers 201 under a NEW id (what Graph does without immutable ids) instead of the same one. */
+  moveIssuesNewIds(): void {
+    this.newIds = true;
+  }
+  /** Takes the container holding `role` (and its messages' membership) out of the world: the folder or label is gone. */
+  dropRole(role: MailCoreRole): void {
+    const i = this.containers.findIndex((c) => c.role === role);
+    if (i >= 0) this.containers.splice(i, 1);
+  }
+  /** The state of a message now (null when the world has none): its container, label ids, read, flagged and draft state. */
+  messageState(id: string): { readonly id: string; readonly container: string; readonly labels: readonly string[]; readonly seen: boolean; readonly flagged: boolean; readonly draft: boolean } | null {
+    const m = this.messages.find((x) => x.id === id);
+    if (m === undefined) return null;
+    return { id: m.id, container: m.container, labels: this.provider === 'gmail' ? this.gl(m) : [m.container], seen: m.seen, flagged: m.flagged, draft: m.draft };
+  }
+  /** Every draft the world created from a draft-create request: its id, its MIME text and its thread (Gmail), in order. */
+  createdDrafts(): readonly { readonly id: string; readonly raw: string; readonly threadId: string | null }[] {
+    return this.drafted.map((d) => ({ ...d }));
+  }
+  /** The label ids Gmail reports for `m` now. */
+  private gl(m: MailCoreMessageSeed): string[] {
+    return this.labelSets.get(m.id) ?? gmailLabelIdsOf(m);
+  }
 
   // ---- inspection ----
   requests(): readonly MailHttpRequestRecord[] {
@@ -179,14 +226,16 @@ export class ScriptedHttpServer {
     return this.containers.find((c) => c.role === 'inbox')?.id ?? null;
   }
 
-  // ---- the transport ----
-  async request(path: string, o: { maxBytes: number; timeoutMs: number }): Promise<LinkedHttpResponse> {
+  async request(path: string, o: HttpRequestOptions): Promise<LinkedHttpResponse> {
     const [pathname, query] = splitTarget(path);
-    const route = this.classify(pathname, query);
+    const route = this.classify(pathname, query, o.method ?? 'GET');
     const key = route ?? '?';
     const n = (this.counts.get(key) ?? 0) + 1;
     this.counts.set(key, n);
-    this.reqs.push(Object.freeze({ route, path, maxBytes: o.maxBytes, timeoutMs: o.timeoutMs }));
+    this.reqs.push(Object.freeze({
+      route, path, maxBytes: o.maxBytes, timeoutMs: o.timeoutMs,
+      ...(o.method !== undefined ? { method: o.method, body: new TextDecoder().decode(o.body ?? new Uint8Array(0)), ...(o.bodyType !== undefined ? { bodyType: o.bodyType } : {}) } : {}),
+    }));
     this.inFlight++;
     this.maxIn = Math.max(this.maxIn, this.inFlight);
     try {
@@ -207,7 +256,7 @@ export class ScriptedHttpServer {
       } else if (fault?.kind === 'malformed') {
         res = { status: 200, body: utf8('{"value": [ {"id": '), type: 'application/json' };
       } else {
-        res = route === null ? this.errorBody(404) : this.answer(route, pathname, new URLSearchParams(query));
+        res = route === null ? this.errorBody(404) : this.answer(route, pathname, new URLSearchParams(query), o);
       }
       if (res.body.byteLength > o.maxBytes) throw this.raise(this.tooLarge());
       const headers = new Headers({ 'content-type': res.type, 'request-id': `req-${this.reqs.length}` });
@@ -234,7 +283,8 @@ export class ScriptedHttpServer {
   }
 
   /** The declared route a received target belongs to (the server's own reading of the path), or null. */
-  classify(pathname: string, query: string): string | null {
+  classify(pathname: string, query: string, method: string = 'GET'): string | null {
+    if (method !== 'GET') return this.classifyWrite(pathname, method);
     if (this.provider === 'graph') {
       if (pathname === '/v1.0/me/mailFolders') return 'folders';
       if (/^\/v1\.0\/me\/mailFolders\/[^/]+\/childFolders$/.test(pathname)) return 'folder-children';
@@ -256,8 +306,127 @@ export class ScriptedHttpServer {
     return null;
   }
 
-  private answer(route: string, pathname: string, q: URLSearchParams): { status: number; body: Uint8Array; type: string } {
+  private answer(route: string, pathname: string, q: URLSearchParams, o: HttpRequestOptions): { status: number; body: Uint8Array; type: string } {
+    if (o.method !== undefined) return this.provider === 'graph' ? this.graphWrite(route, pathname, o) : this.gmailWrite(route, pathname, o);
     return this.provider === 'graph' ? this.graph(route, pathname, q) : this.gmail(route, pathname, q);
+  }
+
+  // ---- the writes (S2) ----
+  private classifyWrite(pathname: string, method: string): string | null {
+    if (this.provider === 'graph') {
+      if (method === 'POST' && pathname === '/v1.0/me/messages') return 'draft-create';
+      if (method === 'POST' && /^\/v1\.0\/me\/messages\/[^/]+\/move$/.test(pathname)) return 'message-move';
+      if (method === 'PATCH' && /^\/v1\.0\/me\/messages\/[^/]+$/.test(pathname)) return 'message-flags';
+      return null;
+    }
+    if (method !== 'POST') return null;
+    if (pathname === '/gmail/v1/users/me/drafts') return 'draft-create';
+    if (/^\/gmail\/v1\/users\/me\/messages\/[^/]+\/modify$/.test(pathname)) return 'message-modify';
+    if (/^\/gmail\/v1\/users\/me\/messages\/[^/]+\/trash$/.test(pathname)) return 'message-trash';
+    return null;
+  }
+  private created_(status: number, v: unknown): { status: number; body: Uint8Array; type: string } {
+    return { status, body: utf8(JSON.stringify(v)), type: 'application/json' };
+  }
+  private jsonBody(o: HttpRequestOptions): Record<string, unknown> | null {
+    try {
+      const v: unknown = JSON.parse(new TextDecoder().decode(o.body ?? new Uint8Array(0)));
+      return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  }
+  private graphWrite(route: string, pathname: string, o: HttpRequestOptions): { status: number; body: Uint8Array; type: string } {
+    if (route === 'draft-create') {
+      let raw: string;
+      try {
+        raw = new TextDecoder().decode(Uint8Array.from(atob(new TextDecoder().decode(o.body ?? new Uint8Array(0))), (ch) => ch.charCodeAt(0)));
+      } catch {
+        return this.errorBody(400);
+      }
+      const drafts = this.containers.find((c) => c.role === 'drafts');
+      if (drafts === undefined) return this.errorBody(404);
+      const id = `AAMkNewDraft${String(++this.seqId).padStart(4, '0')}`;
+      const m: MailCoreMessageSeed = {
+        id, container: drafts.id, raw, seen: true, flagged: false, draft: true, receivedAt: '2026-11-11T12:00:00Z', size: null, snippet: '', attachments: [],
+      };
+      this.messages.push(m);
+      this.drafted.push({ id, raw, threadId: null });
+      return this.created_(201, this.graphMessage(m));
+    }
+    const m = this.messages.find((x) => x.id === this.segment(pathname, 4));
+    if (m === undefined) return this.errorBody(404);
+    const body = this.jsonBody(o);
+    if (body === null) return this.errorBody(400);
+    if (route === 'message-move') {
+      const dest = body.destinationId;
+      if (typeof dest !== 'string') return this.errorBody(400);
+      const role = GRAPH_WELL_KNOWN[dest];
+      const target = role !== undefined ? this.containers.find((c) => c.role === role) : this.containers.find((c) => c.id === dest);
+      if (target === undefined) return this.errorBody(404);
+      const moved = m as { container: string; id: string };
+      moved.container = target.id;
+      if (this.newIds) moved.id = `${m.id}-m${++this.seqId}`;
+      return this.created_(201, this.graphMessage(m));
+    }
+    // message-flags
+    const w = m as { seen: boolean; flagged: boolean };
+    if (typeof body.isRead === 'boolean') w.seen = body.isRead;
+    const flag = body.flag;
+    if (flag !== null && typeof flag === 'object') w.flagged = (flag as { flagStatus?: unknown }).flagStatus === 'flagged';
+    return this.created_(200, this.graphMessage(m));
+  }
+  private gmailWrite(route: string, pathname: string, o: HttpRequestOptions): { status: number; body: Uint8Array; type: string } {
+    if (route === 'draft-create') {
+      const body = this.jsonBody(o);
+      const message = body !== null && typeof body.message === 'object' && body.message !== null ? (body.message as Record<string, unknown>) : null;
+      const rawText = message !== null && typeof message.raw === 'string' ? message.raw : null;
+      if (rawText === null || !/^[A-Za-z0-9_-]*={0,2}$/.test(rawText)) return this.errorBody(400);
+      const std = rawText.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
+      let raw: string;
+      try {
+        raw = new TextDecoder().decode(Uint8Array.from(atob(std + '='.repeat((4 - (std.length % 4)) % 4)), (ch) => ch.charCodeAt(0)));
+      } catch {
+        return this.errorBody(400);
+      }
+      const threadId = typeof message?.threadId === 'string' ? message.threadId : null;
+      const id = `18c2f0a1b2c3d5${String(++this.seqId).padStart(2, '0')}`;
+      this.messages.push({
+        id, container: 'DRAFT', raw, seen: true, flagged: false, draft: true, receivedAt: '2026-11-11T12:00:00Z', size: null, snippet: '', attachments: [],
+      });
+      this.labelSets.set(id, ['DRAFT']);
+      this.drafted.push({ id, raw, threadId });
+      return this.created_(200, { id: `r${this.seqId}`, message: { id, threadId: threadId ?? id, labelIds: ['DRAFT'] } });
+    }
+    const m = this.messages.find((x) => x.id === this.segment(pathname, 6));
+    if (m === undefined) return this.errorBody(404);
+    const labels = [...this.gl(m)];
+    if (route === 'message-trash') {
+      if ((o.body ?? new Uint8Array(0)).byteLength > 0) return this.errorBody(400);
+      if (!labels.includes('TRASH')) labels.push('TRASH');
+    } else {
+      const body = this.jsonBody(o);
+      const list = (k: string): string[] | null => {
+        const v = body?.[k];
+        return v === undefined ? [] : Array.isArray(v) && v.every((x) => typeof x === 'string') ? (v as string[]) : null;
+      };
+      const add = list('addLabelIds');
+      const remove = list('removeLabelIds');
+      if (body === null || add === null || remove === null) return this.errorBody(400);
+      for (const l of [...add, ...remove]) if (l !== 'UNREAD' && !this.containers.some((c) => c.id === l)) return this.errorBody(400);
+      if (add.some((l) => l === 'SENT' || l === 'DRAFT')) return this.errorBody(400);
+      for (const l of add) if (!labels.includes(l)) labels.push(l);
+      for (const l of remove) if (labels.includes(l)) labels.splice(labels.indexOf(l), 1);
+    }
+    if (route === 'message-trash') {
+      const i = labels.indexOf('INBOX');
+      if (i >= 0) labels.splice(i, 1);
+    }
+    this.labelSets.set(m.id, labels);
+    const w = m as { seen: boolean; flagged: boolean };
+    w.seen = !labels.includes('UNREAD');
+    w.flagged = labels.includes('STARRED');
+    return this.created_(200, { id: m.id, threadId: m.id, labelIds: labels });
   }
 
   // ---- Graph ----
@@ -386,8 +555,8 @@ export class ScriptedHttpServer {
     if (route === 'label') {
       const c = this.containers.find((x) => x.id === this.segment(pathname, 6));
       if (c === undefined) return this.errorBody(404);
-      const ms = this.messages.filter((m) => gmailLabelIdsOf(m).includes(c.id));
-      return this.json({ id: c.id, name: c.name, type: c.system ? 'system' : 'user', messagesTotal: ms.length, messagesUnread: ms.filter((m) => gmailLabelIdsOf(m).includes('UNREAD')).length });
+      const ms = this.messages.filter((m) => this.gl(m).includes(c.id));
+      return this.json({ id: c.id, name: c.name, type: c.system ? 'system' : 'user', messagesTotal: ms.length, messagesUnread: ms.filter((m) => this.gl(m).includes('UNREAD')).length });
     }
     if (route === 'messages-list') {
       const label = q.get('labelIds');
@@ -399,7 +568,7 @@ export class ScriptedHttpServer {
         if (v.length > 0) words.push(v);
       }
       const ms = this.messages
-        .filter((m) => label === null || gmailLabelIdsOf(m).includes(label))
+        .filter((m) => label === null || this.gl(m).includes(label))
         .filter((m) => !terms.includes('is:unread') || !m.seen)
         .filter((m) => !terms.includes('is:starred') || m.flagged)
         .filter((m) => words.every((w) => m.raw.toLowerCase().includes(w)))
@@ -422,7 +591,7 @@ export class ScriptedHttpServer {
     const m = this.messages.find((x) => x.id === this.segment(pathname, 6));
     if (m === undefined) return this.errorBody(404);
     const format = q.get('format');
-    const labelIds = gmailLabelIdsOf(m);
+    const labelIds = this.gl(m);
     const common = { id: m.id, threadId: m.id, labelIds, sizeEstimate: coreMessageSize(m), internalDate: String(Date.parse(m.receivedAt)) };
     const headers = coreHeaderFields(m.raw);
     const mimeType = (headers.find((h) => h.name.toLowerCase() === 'content-type')?.value ?? 'text/plain').split(';')[0]?.trim().toLowerCase() ?? 'text/plain';

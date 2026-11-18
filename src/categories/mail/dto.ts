@@ -41,7 +41,7 @@ import {
 import { LIMITS } from '../../core/limits';
 import type { ComposedMessage, LocalId, MailCapability } from '../../gateway/contract';
 import { Bytes, LocalIdZ, MAX_PAGE_ITEMS, RawText } from '../../gateway/dto-common';
-import { isLinkedHint, linkedStatusError } from '../../gateway/kit';
+import { isLinkedHint, LINKED_HINTS, linkedStatusError } from '../../gateway/kit';
 import { MAX_FOLDERS } from '../../protocols/imap/folders';
 
 // =====================================================================================================================
@@ -188,6 +188,20 @@ export const MAIL_LINKED_ERRORS = ((): Readonly<Record<'microsoft' | 'google', r
   return freeze({ microsoft: of('m365', 'graph_malformed'), google: of('gmail', 'gmail_malformed') });
 })();
 
+/** S2: the missing-Archive hint of a REST account (the last entry of src/gateway/kit.ts LINKED_HINTS): it tells the
+ *  owner to set the removal default to Trash. */
+export const MAIL_ARCHIVE_MISSING_HINT: string = LINKED_HINTS[LINKED_HINTS.length - 1] as string;
+
+/**
+ * S2: hints a provider's connector may attach to a (code, reason) pair that is NOT that provider's own: every declaration
+ * may raise the pair bare (an IMAP or Gmail connector's unsupported{folder_role_missing} stays as it was), and only the
+ * named provider may raise it with exactly this hint. Microsoft: a mailbox without the One-Click Archive folder.
+ */
+export const MAIL_LINKED_HINTED: Readonly<Record<'microsoft' | 'google', readonly MailLinkedError[]>> = freeze({
+  microsoft: freeze([freeze({ code: 'unsupported', reason: 'folder_role_missing', hint: MAIL_ARCHIVE_MISSING_HINT } as const)]),
+  google: freeze([] as MailLinkedError[]),
+});
+
 /** The vocabulary's rules that do not depend on the declaration (the union over every declaration): each present key
  *  allowed for the code, the reason in the code's list, a hint only with a linked (code, reason) of some provider. */
 function withinConnectorVocabulary(e: { readonly code: string; readonly detail: Readonly<Partial<Record<ConnectorDetailKey, unknown>>> }): boolean {
@@ -206,7 +220,7 @@ function withinConnectorVocabulary(e: { readonly code: string; readonly detail: 
   if (reason !== undefined && !listed(row.reasons, reason)) return false;
   const hint = e.detail.hint;
   if (hint === undefined) return true;
-  for (const list of [MAIL_LINKED_ERRORS.microsoft, MAIL_LINKED_ERRORS.google]) {
+  for (const list of [MAIL_LINKED_ERRORS.microsoft, MAIL_LINKED_ERRORS.google, MAIL_LINKED_HINTED.microsoft, MAIL_LINKED_HINTED.google]) {
     for (let i = 0; i < list.length; i++) {
       const x = list[i] as MailLinkedError;
       if (x.code === e.code && x.reason === reason && x.hint === hint) return true;
@@ -736,7 +750,12 @@ export interface MailUpdateOptions {
 }
 
 /** A-M7: the container the category resolved (and charged the quota or claimed for) before the append. */
-export interface MailAppendOptions { readonly container: MailContainerTarget }
+export interface MailAppendOptions {
+  readonly container: MailContainerTarget;
+  /** S2, saveDraft of a Gmail reply: the thread reference the checked connector's threadRef returned in this call (the
+   *  core recorded it; the draft inspector refuses any other). Absent or null: no thread. */
+  readonly threadRef?: string | null;
+}
 
 // =====================================================================================================================
 // The connector interface (C§6.2 with A-M1 to A-M8). Every argument is plain data; every result is parsed by the schema
