@@ -2521,7 +2521,7 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       'src/protocols/mime/parse.ts', 'src/protocols/smtp/client.ts', 'src/protocols/vcard/vcard-map.ts', 'src/protocols/vcard/vcard.ts',
       'src/state/bridge-state.ts', 'src/state/state-keys.ts',
     ]);
-    expect(live.size).toBe(160); // D6c (confirmed by the test run: 166 - the service registry - the five facade shims src/{mail/service,linked/graph,linked/gmail,calendar/service,contacts/service}.ts). Before D6c, D6b stage 2: + 5 (gateway/{cursors,fanout,quotas,resolve}.ts, mcp/tools/accounts.ts). D6b stage 1: 157 + 7 (gateway/tools and the entry and tools of the three categories) - 3 (src/mcp/tools/{mail,calendar,contacts}.ts: no longer imported by live code); the facade shims and the service registry were still in the bundle until D6c
+    expect(live.size).toBe(161); // + 1 (src/auth/favicon.ts: the site icon). D6c (confirmed by the test run: 166 - the service registry - the five facade shims src/{mail/service,linked/graph,linked/gmail,calendar/service,contacts/service}.ts). Before D6c, D6b stage 2: + 5 (gateway/{cursors,fanout,quotas,resolve}.ts, mcp/tools/accounts.ts). D6b stage 1: 157 + 7 (gateway/tools and the entry and tools of the three categories) - 3 (src/mcp/tools/{mail,calendar,contacts}.ts: no longer imported by live code); the facade shims and the service registry were still in the bundle until D6c
   });
 
   it('flags a value import of a pinned module from any other file, in every form, and accepts type-only imports and listed importers', () => {
