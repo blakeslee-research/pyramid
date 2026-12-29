@@ -2480,7 +2480,7 @@ describe('reach: the handles, the inspectors and the category kit have only thei
     // src/contacts/carddav.ts: moved into the category and the connector, then deleted; src/protocols/dav/discovery.ts: the old
     // CardDAV code was its last live importer, so it is no longer in the bundle)
     expect([...live.keys()].sort()).toEqual([
-      'src/app.ts', 'src/auth/authorize.ts', 'src/auth/browser-js.ts', 'src/auth/edge.ts', 'src/auth/front.ts', 'src/auth/ip.ts',
+      'src/app.ts', 'src/auth/authorize.ts', 'src/auth/browser-js.ts', 'src/auth/edge.ts', 'src/auth/favicon.ts', 'src/auth/front.ts', 'src/auth/ip.ts',
       'src/auth/link-account.ts', 'src/auth/maintenance.ts', 'src/auth/owner.ts', 'src/auth/pages.ts', 'src/auth/passkey.ts', 'src/auth/provider.ts',
       'src/auth/session.ts', 'src/auth/setup.ts', 'src/auth/token-guard.ts',
       'src/categories/calendar/dto.ts', 'src/categories/calendar/entry.ts', 'src/categories/calendar/hooks.ts', 'src/categories/calendar/inspect.ts', 'src/categories/calendar/module.ts',
