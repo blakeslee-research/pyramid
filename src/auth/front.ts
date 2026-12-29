@@ -4,10 +4,11 @@
 // app.ts adds the base headers and strips every Access-Control-* header from whatever this returns.
 import type { AppDeps, RequestScope } from '../core/context';
 import type { Env, ExportedHandlerWithFetch } from '../core/env';
-import { jsonResponse } from '../core/http';
+import { htmlResponse, jsonResponse, newNonce } from '../core/http';
 import { handleAuthorize } from './authorize';
 import { ISSUED_TOKEN_RE, chargeRateLimit, edgeGuard, notFound } from './edge';
 import { handleFavicon } from './favicon';
+import { indexPage } from './pages';
 import { handleOwner } from './owner';
 import { buildProvider } from './provider';
 import { handleSetup } from './setup';
@@ -20,6 +21,10 @@ function isUnder(path: string, base: string): boolean {
 /** Routes the requests the provider does not own. Anything else is 404. */
 async function routeDefault(req: Request, env: Env, deps: AppDeps, scope: RequestScope): Promise<Response> {
   const path = new URL(req.url).pathname;
+  if (path === '/' && (req.method === 'GET' || req.method === 'HEAD')) {
+    const nonce = newNonce();
+    return htmlResponse(indexPage(nonce), nonce);
+  }
   const icon = handleFavicon(req, path);
   if (icon !== null) return icon;
   if (isUnder(path, '/authorize')) return handleAuthorize(req, env, deps, scope);

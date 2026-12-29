@@ -525,3 +525,8 @@ ${storageLine(v.storage, 'backups')}
 ${schemaLine(v.storage)}`;
   return layout('Bridge owner', 'owner', nonce, body, true, 'same-origin');
 }
+
+/** The public root page: a name and nothing else, so clients that read the homepage can find the icon. */
+export function indexPage(nonce: string): string {
+  return layout('Pyramid', 'index', nonce, '\n<h1>Pyramid</h1>', false);
+}

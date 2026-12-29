@@ -51,13 +51,27 @@ describe('path variants and the 404 contract (SEC-35)', () => {
     ['POST', '/mcp%2F'], ['POST', '/mcp%2fx'], ['POST', '//mcp'], ['POST', '/mcp;x'], ['POST', '/%2e%2e/mcp/x'],
     ['POST', '/TOKEN'], ['POST', '/token/'], ['POST', '/tok%65n'], ['GET', '/Owner'], ['GET', '/owner/'], ['GET', '/OWNER/login'],
     ['GET', '/authorize/'], ['GET', '/Authorize'], ['GET', '/setup/'], ['GET', '/.well-known/oauth-authorization-server/'],
-    ['GET', '/'], ['GET', '/favicon.ico'], ['GET', '/health'], ['POST', '/register'], ['GET', '/.well-known/openid-configuration'],
+    ['POST', '/'], ['POST', '/favicon.ico'], ['GET', '/favicon.png'], ['GET', '/health'], ['POST', '/register'], ['GET', '/.well-known/openid-configuration'],
   ])('%s %s → 404 text/plain "Not found", never the MCP handler', async (method, path) => {
     const h = harness();
     const res = await h.send(new Request(ORIGIN + path, { method, headers: { Authorization: 'Bearer x', 'Content-Type': 'application/json' }, ...(method === 'POST' ? { body: '{}' } : {}) }));
     expect(res.status).toBe(404);
     expect(res.headers.get('Content-Type')).toBe('text/plain; charset=utf-8');
     expect(await res.text()).toBe('Not found');
+    expect(h.mcpCalls).toHaveLength(0);
+  });
+  it('GET / is the public index page and the icon paths serve the SVG', async () => {
+    const h = harness();
+    const home = await h.send(new Request(`${ORIGIN}/`));
+    expect(home.status).toBe(200);
+    expect(home.headers.get('Content-Type')).toBe('text/html; charset=utf-8');
+    expect(await home.text()).toContain('<link rel="icon" type="image/svg+xml" href="/favicon.svg">');
+    for (const path of ['/favicon.svg', '/favicon.ico']) {
+      const res = await h.send(new Request(ORIGIN + path));
+      expect(res.status).toBe(200);
+      expect(res.headers.get('Content-Type')).toBe('image/svg+xml');
+      expect(await res.text()).toMatch(/^<svg /);
+    }
     expect(h.mcpCalls).toHaveLength(0);
   });
   it('dot segments that resolve to /mcp are /mcp (URL normalisation happens before routing)', async () => {
