@@ -264,7 +264,10 @@ function layout(title: string, page: string, nonce: string, body: string, withSc
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="${esc(referrer)}">
 <meta name="robots" content="noindex, nofollow">
+<link rel="icon" href="/favicon.ico" sizes="48x48">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <title>${esc(title)}</title>
 <style nonce="${n}">${CSS}</style>
 </head>

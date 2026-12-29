@@ -60,17 +60,27 @@ describe('path variants and the 404 contract (SEC-35)', () => {
     expect(await res.text()).toBe('Not found');
     expect(h.mcpCalls).toHaveLength(0);
   });
-  it('GET / is the public index page and the icon paths serve the SVG', async () => {
+  it('GET / is the public index page and the icon paths serve the icon in each format', async () => {
     const h = harness();
     const home = await h.send(new Request(`${ORIGIN}/`));
     expect(home.status).toBe(200);
     expect(home.headers.get('Content-Type')).toBe('text/html; charset=utf-8');
-    expect(await home.text()).toContain('<link rel="icon" type="image/svg+xml" href="/favicon.svg">');
-    for (const path of ['/favicon.svg', '/favicon.ico']) {
+    const html = await home.text();
+    for (const href of ['/favicon.ico', '/favicon.svg', '/icon-192.png', '/apple-touch-icon.png']) expect(html).toContain(`href="${href}"`);
+    const svg = await h.send(new Request(`${ORIGIN}/favicon.svg`));
+    expect(svg.status).toBe(200);
+    expect(svg.headers.get('Content-Type')).toBe('image/svg+xml');
+    expect(await svg.text()).toMatch(/^<svg /);
+    // Magic bytes: ICO is 00 00 01 00, PNG is 89 'P' 'N' 'G'.
+    for (const [path, type, magic] of [
+      ['/favicon.ico', 'image/x-icon', [0x00, 0x00, 0x01, 0x00]],
+      ['/icon-192.png', 'image/png', [0x89, 0x50, 0x4e, 0x47]],
+      ['/apple-touch-icon.png', 'image/png', [0x89, 0x50, 0x4e, 0x47]],
+    ] as const) {
       const res = await h.send(new Request(ORIGIN + path));
-      expect(res.status).toBe(200);
-      expect(res.headers.get('Content-Type')).toBe('image/svg+xml');
-      expect(await res.text()).toMatch(/^<svg /);
+      expect(res.status, path).toBe(200);
+      expect(res.headers.get('Content-Type'), path).toBe(type);
+      expect([...new Uint8Array(await res.arrayBuffer()).slice(0, 4)], path).toEqual(magic);
     }
     expect(h.mcpCalls).toHaveLength(0);
   });
