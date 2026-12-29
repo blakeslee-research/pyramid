@@ -264,6 +264,7 @@ function layout(title: string, page: string, nonce: string, body: string, withSc
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="${esc(referrer)}">
 <meta name="robots" content="noindex, nofollow">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>${esc(title)}</title>
 <style nonce="${n}">${CSS}</style>
 </head>

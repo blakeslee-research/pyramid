@@ -7,6 +7,7 @@ import type { Env, ExportedHandlerWithFetch } from '../core/env';
 import { jsonResponse } from '../core/http';
 import { handleAuthorize } from './authorize';
 import { ISSUED_TOKEN_RE, chargeRateLimit, edgeGuard, notFound } from './edge';
+import { handleFavicon } from './favicon';
 import { handleOwner } from './owner';
 import { buildProvider } from './provider';
 import { handleSetup } from './setup';
@@ -19,6 +20,8 @@ function isUnder(path: string, base: string): boolean {
 /** Routes the requests the provider does not own. Anything else is 404. */
 async function routeDefault(req: Request, env: Env, deps: AppDeps, scope: RequestScope): Promise<Response> {
   const path = new URL(req.url).pathname;
+  const icon = handleFavicon(req, path);
+  if (icon !== null) return icon;
   if (isUnder(path, '/authorize')) return handleAuthorize(req, env, deps, scope);
   if (isUnder(path, '/setup')) return handleSetup(req, env, deps, scope);
   if (isUnder(path, '/owner')) return handleOwner(req, env, deps, scope);

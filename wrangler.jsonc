@@ -15,7 +15,7 @@
   // id make `wrangler deploy` fail, PUBLIC_HOSTNAME makes every request answer 503, MAIL_ADDRESS turns the mail
   // families off (`mail_address_invalid`) and DAV_USERNAME the calendar and contacts families (`dav_user_missing`).
   // The route pattern is your PUBLIC_HOSTNAME (a hostname you own on Cloudflare).
-  "routes": [{ "pattern": "pyramid.blakeslee.xyz", "custom_domain": true }],
+  "routes": [{ "pattern": "pyramid-mcp.dev", "custom_domain": true }],
   "limits": { "cpu_ms": 60000 },
   "observability": {
     "enabled": true,
@@ -38,7 +38,7 @@
   // Secrets (set with `wrangler secret put`, never listed here): APPLE_APP_PASSWORD, SETUP_TOKEN; for linked work
   // accounts also LINKED_TOKEN_KEY and M365_CLIENT_SECRET and/or GMAIL_CLIENT_SECRET (docs/DEPLOY.md, "Work mail accounts").
   "vars": {
-    "PUBLIC_HOSTNAME": "pyramid.blakeslee.xyz",
+    "PUBLIC_HOSTNAME": "pyramid-mcp.dev",
     "MAIL_ADDRESS": "andrew@blakeslee.me",
     "IMAP_USERNAME": "",
     "DAV_USERNAME": "andrew@blakeslee.me",
