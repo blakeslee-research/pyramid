@@ -878,7 +878,7 @@ describe('B. with the option, a server that decodes the path twice or more reads
     walk([]);
     expect(failures.slice(0, 10)).toEqual([]);
     expect(counts).toEqual(ENUMERATION_PIN);
-  });
+  }, 60_000); // CPU-bound (~3.5 s alone): its own budget so the full parallel suite cannot push it past vitest's 5 s default
 
   // A stray lead byte that, after the second decoding, swallows the bytes it announces across a '/': `%F1%2541/a..%3Bx`
   // is F1 41 2F 61 2E 2E 3B 78 after it, and a decoder that drops F1 with the three bytes it announces reads the segment

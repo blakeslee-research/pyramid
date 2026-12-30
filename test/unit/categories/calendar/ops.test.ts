@@ -849,7 +849,7 @@ describe('calendar_list_events: the frozen service and the operation make the sa
   ];
   it.each(CASES)('%s', async (_name, world, call) => {
     await compare(world, call);
-  });
+  }, 60_000); // CPU-bound (the recurrence-budget case): its own budget so the full parallel suite cannot push it past vitest's 5 s default
 
   it('the next page by the first page\'s cursor: the same offset, items and cursor bytes', async () => {
     const first = await compare(w(), { tool: 'list_events', q: { ...Q_NOV, limit: 7 } });
