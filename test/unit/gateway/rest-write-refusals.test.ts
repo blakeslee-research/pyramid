@@ -107,7 +107,7 @@ describe('each method on each route, and each route against every path family: r
         }
       }
       expect(n).toBeGreaterThan(500);
-    });
+    }, 60_000); // CPU-bound (~2 s alone): its own budget so the full parallel suite cannot push it past vitest's 5 s default
   }
 
   it('no declared route has the method PUT or DELETE, and no route path names send, sendMail, upload, untrash or a draft id', () => {
