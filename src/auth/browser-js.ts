@@ -208,6 +208,54 @@ export const WEBAUTHN_HELPERS_JS: string = String.raw`(function () {
     });
   }
 
+  // The confirm page of a settings change that lets Claude do more (data-stepup holds the passkey request options, bound to
+  // the change's hash by the server): the passkey ceremony runs first, its answer goes into the hidden "stepup" field, then
+  // the form is submitted as a normal same-origin form POST. A change that only restricts has no data-stepup and submits as is.
+  function stepUp() {
+    var form = byId('confirm-change');
+    if (!form || !form.hasAttribute('data-stepup')) { return; }
+    var options = readJsonAttr(form, 'data-stepup');
+    var field = form.querySelector('input[name="stepup"]');
+    var button = form.querySelector('button[type="submit"]');
+    var sent = false;
+    form.addEventListener('submit', function (ev) {
+      if (sent) { return; }
+      ev.preventDefault();
+      if (!supported('stepup-status') || !options || !field) { return; }
+      if (button) { button.disabled = true; }
+      setStatus('stepup-status', 'Confirm with your passkey.');
+      navigator.credentials.get({ publicKey: requestOptions(options) })
+        .then(function (cred) {
+          field.value = JSON.stringify({ challenge: options.challenge, assertion: assertionJSON(cred) });
+          sent = true;
+          setStatus('stepup-status', 'Saving.');
+          form.submit();
+        })
+        .catch(function () {
+          if (button) { button.disabled = false; }
+          setStatus('stepup-status', 'The passkey prompt was cancelled or failed. Nothing was saved. Try again, or go back.');
+        });
+    });
+  }
+
+  // "Copy" buttons: data-copy names the element whose text is copied (the redirect address on the Provider apps page).
+  function copyButtons() {
+    var buttons = doc.querySelectorAll('button[data-copy]');
+    for (var i = 0; i < buttons.length; i++) {
+      (function (b) {
+        b.addEventListener('click', function () {
+          var src = byId(b.getAttribute('data-copy') || '');
+          var statusId = b.getAttribute('data-status') || '';
+          if (!src || !navigator.clipboard) { setStatus(statusId, 'Select the address and copy it.'); return; }
+          navigator.clipboard.writeText(src.textContent || '').then(
+            function () { setStatus(statusId, 'Copied.'); },
+            function () { setStatus(statusId, 'Select the address and copy it.'); }
+          );
+        });
+      })(buttons[i]);
+    }
+  }
+
   function owner() {
     var forms = doc.querySelectorAll('form[data-confirm]');
     for (var i = 0; i < forms.length; i++) {
@@ -217,6 +265,8 @@ export const WEBAUTHN_HELPERS_JS: string = String.raw`(function () {
         });
       })(forms[i]);
     }
+    stepUp();
+    copyButtons();
     var add = byId('add-passkey');
     if (!add) { return; }
     add.addEventListener('click', function () {

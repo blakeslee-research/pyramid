@@ -36,6 +36,9 @@
 //     call's kind, the recorder's coreError; then the entry's call context (contextOf).
 //  5. fn(ctx, conn). Its errors propagate UNCHANGED. In `finally`, on success and on every failure, the context, the
 //     checked connector, the handle instance and the recorder are ended, in that order.
+// Run 2 S2: every Config read here and by the calendar operations is `deps.cfg`, the request's settings overlay
+// (withSettings in src/mcp/handler.ts), so the writable shared calendars are the panel's list under the deployment's
+// ceiling (cfg.calendarWriteShared) and the binding is the overlaid model's; nothing here reads the deployment Config.
 import { getGatewayConfigFor } from '../config/load';
 import type { GatewayBinding } from '../config/schema';
 import type { AppDeps, ServiceContext } from '../core/context';

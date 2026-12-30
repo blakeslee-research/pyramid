@@ -6,10 +6,11 @@
 // reaches the category as the bare internal error after one `connector_error` line (thrown), or as
 // upstream_unavailable{connector_output_invalid} (update's first fatal error, as data).
 //
-// The data path: `update` is a write-op method, so in a READ call (the only kind of linked call) the checked connector
-// refuses it with internal{read_session} before the connector runs; the linked connectors have no `update` at all. The
+// The data path: `update` is a write-op method, so in a READ call the checked connector refuses it with
+// internal{read_session} before the connector runs. Since Run 2 S2 a Google or Microsoft account also has WRITE calls
+// (mail_update, mail_draft, mail_send through runRestMailCall) and both connectors implement `update`; the entitlement
 // rule is the same function for both paths, so the data path is exercised here with a WRITE call over a fake connector
-// that has an `update`, under each declaration.
+// that has an `update`, under each declaration (the real connectors' write answers are W3's and the conformance kit's).
 import { describe, expect, it } from 'vitest';
 import { MAIL_LINKED_ERRORS, type MailConnector } from '../../../../src/categories/mail/dto';
 import { MAIL_CONNECTOR_METHODS } from '../../../../src/categories/mail/module';

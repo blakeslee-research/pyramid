@@ -2,6 +2,9 @@
 // vars, the design's worked example, and a small seeded generator of random environments (no dependencies).
 import { CONFIG_VARS } from '../../../src/core/config';
 import type { Env } from '../../../src/core/env';
+import { secretRefOf, type AccountSwitches, type PanelAccount, type PanelApp, type PanelDoc, type PanelPolicy,
+  type SettingsSnapshot } from '../../../src/settings/doc';
+import { parseStoredDoc } from '../../../src/settings/validate';
 import { fakeRateLimit, TEST_PASSWORD, TEST_VARS } from '../../fakes/test-deps';
 
 declare global {
@@ -55,6 +58,12 @@ export function standardEnv(over: Record<string, unknown> = {}): Env {
 }
 
 export const STRONG_KEY = 'Kx7q-Rm2p-W9vz-Ld4n-Hb8s-Tj3y-Fc6g-Qe5w';
+/**
+ * The Microsoft 365 and Gmail deployment variables of before Run 2 S2. Since S2 they configure NOTHING (the accounts come
+ * from the panel's stored settings); kept so tests can show that a deployment still carrying them gets no linked account.
+ * INTEGRATOR: tests outside test/unit/config that spread these to obtain linked accounts must declare them through stored
+ * settings instead (panelDoc and panelSnapshot below).
+ */
 export const M365_VARS = Object.freeze({
   CAP_M365_MAIL_READ: 'true', M365_MAIL_ADDRESS: 'me@corp.example', M365_TENANT_ID: '00000000-0000-0000-0000-000000000000',
   M365_CLIENT_ID: '11111111-1111-1111-1111-111111111111',
@@ -62,6 +71,47 @@ export const M365_VARS = Object.freeze({
 export const GMAIL_VARS = Object.freeze({
   CAP_GMAIL_MAIL_READ: 'true', GMAIL_ADDRESS: 'me@gmail.example', GMAIL_CLIENT_ID: '1234567890-abc.apps.googleusercontent.com',
 });
+export const FORMER_LINKED_VARS = Object.freeze({ ...M365_VARS, ...GMAIL_VARS });
+
+// ---------------------------------------------------------------------------------------------
+// Panel settings documents (Run 2, S2)
+
+/** sha256('11111111-1111-1111-1111-111111111111') and sha256('1234567890-abc.apps.googleusercontent.com'), first 12 hex, are
+ *  computed by secretRefOf at test time; these apps carry refs built with it (panelApps). */
+export const MS_CLIENT_ID = '11111111-1111-1111-1111-111111111111';
+export const GOOGLE_CLIENT_ID = '1234567890-abc.apps.googleusercontent.com';
+
+/** The two example apps, with their secret refs. */
+export async function panelApps(): Promise<Record<string, PanelApp>> {
+  return {
+    ms: { provider: 'microsoft', label: 'Microsoft', clientId: MS_CLIENT_ID, authority: 'common',
+      secretRef: await secretRefOf({ id: 'ms', clientId: MS_CLIENT_ID }) },
+    google: { provider: 'google', label: 'Google', clientId: GOOGLE_CLIENT_ID, authority: 'google',
+      secretRef: await secretRefOf({ id: 'google', clientId: GOOGLE_CLIENT_ID }) },
+  };
+}
+
+/** A panel account with everything on (the owner's default), overridable. */
+export function panelAccount(id: string, app: string, over: Partial<PanelAccount> = {}): PanelAccount {
+  return { id, label: id.toUpperCase(), app, enabled: true, ops: { read: true, write: true, send: true }, readOnly: false, draftOnly: false, ...over };
+}
+
+/** A document with the given sections (each with minReader 1 unless given as a full section). */
+export function panelDoc(s: { apps?: Record<string, PanelApp>; accounts?: PanelAccount[]; icloud?: AccountSwitches; policy?: PanelPolicy;
+  extra?: Record<string, unknown> } = {}): PanelDoc {
+  const sections: Record<string, unknown> = { ...(s.extra ?? {}) };
+  if (s.apps !== undefined) sections.apps = { minReader: 1, items: s.apps };
+  if (s.accounts !== undefined) sections.accounts = { minReader: 1, items: s.accounts };
+  if (s.icloud !== undefined) sections.icloud = { minReader: 1, items: s.icloud };
+  if (s.policy !== undefined) sections.policy = { minReader: 1, items: s.policy };
+  return { v: 1, sections } as PanelDoc;
+}
+
+/** The snapshot loadSettings would give for `doc` stored at `rev` (validated exactly as the store does). */
+export function panelSnapshot(doc: PanelDoc | null, rev = 1): SettingsSnapshot {
+  const v = doc === null ? parseStoredDoc('') : parseStoredDoc(JSON.stringify(doc));
+  return { rev: doc === null ? 0 : rev, doc: v.doc, problems: v.problems, source: 'store', view: v.view, at: 1_000 };
+}
 
 /** The worked example of GATEWAY-DESIGN §7.2, verbatim (C§16: it parses with zero issues when its secrets are set). */
 export const WORKED_EXAMPLE = {
@@ -160,11 +210,7 @@ const VALID: Readonly<Record<string, readonly string[]>> = {
   IMAP_MAX_CONNECTIONS: ['1', '2', '3', '9', '-4'],
   MAILBOX_OVERRIDES: ['{"sent":"Sent Items"}', '{"archive":"Archive 2026","trash":"Bin"}', '{}'],
   BRIDGE_DISABLED: ['false', 'FALSE', 'true'],
-  M365_MAIL_ADDRESS: ['me@corp.example'],
-  M365_TENANT_ID: ['00000000-0000-0000-0000-000000000000', 'corp.example', 'CORP.EXAMPLE'],
-  M365_CLIENT_ID: ['11111111-1111-1111-1111-111111111111', 'AAAAAAAA-1111-1111-1111-111111111111'],
-  GMAIL_ADDRESS: ['me@gmail.example'],
-  GMAIL_CLIENT_ID: ['1234567890-abc.apps.googleusercontent.com'],
+  PANEL_SETTINGS: ['on', 'off', 'OFF ', ''],
 };
 const INVALID: Readonly<Record<string, readonly string[]>> = {
   PUBLIC_HOSTNAME: ['Bad Host', '127.0.0.1', 'localhost'],
@@ -181,11 +227,7 @@ const INVALID: Readonly<Record<string, readonly string[]>> = {
   IMAP_MAX_CONNECTIONS: ['x', '1.5'],
   MAILBOX_OVERRIDES: ['notjson', '{"x":"y"}', '{"sent":""}', '[]'],
   BRIDGE_DISABLED: ['maybe', '1'],
-  M365_MAIL_ADDRESS: ['bad'],
-  M365_TENANT_ID: ['common', 'organizations', 'consumers', 'not a tenant'],
-  M365_CLIENT_ID: ['bad'],
-  GMAIL_ADDRESS: ['bad'],
-  GMAIL_CLIENT_ID: ['bad.apps.googleusercontent.com'],
+  PANEL_SETTINGS: ['of', 'disabled', '0'],
 };
 const CAP_VALID = ['true', 'true', 'false'];
 const CAP_INVALID = ['TRUE', '1', 'yes', 'True ', ' true', 'true ', 'TRUE'];
@@ -214,8 +256,6 @@ function draw(rng: () => number, name: string): unknown {
 const SECRET_POOLS: Readonly<Record<string, readonly unknown[]>> = {
   APPLE_APP_PASSWORD: [TEST_PASSWORD, TEST_PASSWORD, 'x'],
   SETUP_TOKEN: [STRONG_KEY, 'short'],
-  M365_CLIENT_SECRET: ['m365-secret'],
-  GMAIL_CLIENT_SECRET: ['gmail-secret'],
   LINKED_TOKEN_KEY: [STRONG_KEY, STRONG_KEY, 'weak-key'],
 };
 

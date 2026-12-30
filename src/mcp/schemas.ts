@@ -93,10 +93,14 @@ export const IdemKey = z.string().regex(/^[A-Za-z0-9_-]{8,64}$/).optional()
   .describe('Optional. Reuse the same key when retrying the same write so it is applied at most once.');
 
 /**
- * The mail accounts of the first id format. NOT used by any tool schema (an account enum would make tools/list depend
- * on the configuration, SEC-82); kept for the id-grammar test (test/unit/gateway/ids.test.ts).
+ * A mail account: since Run 2 S2 any account id (an iCloud account, or a Google or Microsoft account declared on the
+ * owner panel with its own id), i.e. the account reference itself. NOT an enum: an account enum would make tools/list
+ * depend on the configuration (SEC-82). Which first id format an account's mail ids take is its KIND (MailAccountKindZ),
+ * decided by its binding's provider, never by its name (src/gateway/ids.ts).
  */
-export const MailAccountZ = z.enum(['icloud', 'm365', 'gmail']);
+export const MailAccountZ = AccountRef;
+/** The mail account kinds of the first id format (`m1.` iCloud, `mo1.` Microsoft Graph, `mg1.` Gmail); the id-grammar test ties them. */
+export const MailAccountKindZ = z.enum(['icloud', 'm365', 'gmail']);
 
 const DAYS_IN_MONTH = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
 

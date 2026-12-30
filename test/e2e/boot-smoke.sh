@@ -128,8 +128,16 @@ PORT="${BOOT_PORT:-$(node -e 'const s=require("net").createServer();s.listen(0,"
 MAIN="${BOOT_MAIN:-$ROOT/src/index.ts}"
 sed -e "s#\"main\": *\"src/index.ts\"#\"main\": \"$MAIN\"#" \
     -e "s#\"pattern\": *\"REPLACE_ME\"#\"pattern\": \"$HOST\"#" \
-    -e '/"\$schema"/d' "$ROOT/wrangler.jsonc" > "$WORK/wrangler.jsonc"
+    -e '/"\$schema"/d' \
+    -e '/^[[:space:]]*"ai"[[:space:]]*:[[:space:]]*{[^{}]*}[[:space:]]*,\{0,1\}[[:space:]]*$/d' \
+    "$ROOT/wrangler.jsonc" > "$WORK/wrangler.jsonc"
 grep -q "\"main\": \"$MAIN\"" "$WORK/wrangler.jsonc" || { echo "boot-smoke: could not rewrite main in wrangler.jsonc" >&2; exit 2; }
+# Workers AI has no local simulation: with the `ai` binding wrangler dev would call Cloudflare (a login, billed calls).
+# The sed above removes the one-line entry; if any form of it is left, nothing is started.
+if [ "$(grep -v '^[[:space:]]*//' "$WORK/wrangler.jsonc" | grep -cE '"ai"[[:space:]]*:|"binding"[[:space:]]*:[[:space:]]*"AI"')" != 0 ]; then
+  echo "boot-smoke: the throwaway wrangler config still has an \"ai\" binding; write it on one line in wrangler.jsonc" >&2
+  exit 2
+fi
 
 # 3. Secrets and test settings in an env file outside the repository (as test/browser/start-worker.sh does). The setup
 #    token must be STRONG (config.ts setupTokenStrength) or the Worker treats it as absent.

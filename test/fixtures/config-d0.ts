@@ -101,7 +101,7 @@ export const FAMILIES: readonly Family[] = Object.freeze([
   'm365.mail.read', 'gmail.mail.read',
 ] as const);
 
-const FLAG_VARS: Readonly<Record<Family, keyof Env>> = {
+const FLAG_VARS: Readonly<Record<Family, string>> = {   // S2: was keyof Env (type only; two of these variables left Env)
   'mail.read': 'CAP_MAIL_READ', 'mail.write': 'CAP_MAIL_WRITE', 'mail.send': 'CAP_MAIL_SEND',
   'calendar.read': 'CAP_CALENDAR_READ', 'calendar.write': 'CAP_CALENDAR_WRITE',
   'contacts.read': 'CAP_CONTACTS_READ', 'contacts.write': 'CAP_CONTACTS_WRITE',

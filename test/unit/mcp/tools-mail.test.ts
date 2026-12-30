@@ -23,8 +23,7 @@ import type { MailRemoval, MailUpdateResult, SendResult } from '../../../src/cor
 import { explainRemove, explainSend } from '../../../src/categories/mail/tools';
 import { encodeGlobalId, translateStoredV1 } from '../../../src/gateway/ids';
 import { FAKE_IDS, fakeEnvelope } from '../../fakes/fake-entries';
-import { LINKED_ENV } from '../../fakes/fake-linked';
-import { callTool, enveloped, errorOf, expectNoCanary, harness, listTools, resetSeam } from './helpers';
+import { callTool, enveloped, errorOf, expectNoCanary, harness, linkedHarness, listTools, resetSeam } from './helpers';
 
 afterEach(resetSeam);
 
@@ -140,7 +139,7 @@ describe('mail_search', () => {
   });
 
   it('an exact name needs one target; an f2 id selects its account', async () => {
-    const h = harness({ env: { ...LINKED_ENV } });
+    const h = await linkedHarness();
     expect(errorOf(await callTool(h, 'mail_search', { folder: 'Receipts' }))).toMatchObject({ code: 'invalid_input', field: 'folder', reason: 'too_many_targets' });
     expect(h.fake.calls).toHaveLength(0);
     // An f2 id of the iCloud account searches the iCloud account only.
@@ -540,7 +539,7 @@ describe('mail_update and the idempotency fingerprint and audit record with seco
   const key = { idempotencyKey: 'move-key-00001' };
 
   it('the same request under the same key replays; another destination under it is a different request; the audit keeps first-format ids', async () => {
-    const h = harness({ env: { ...LINKED_ENV } });
+    const h = await linkedHarness();
     enveloped(await callTool(h, 'mail_update', { ...ACCOUNT, ids: [MSG], moveTo: folderId('Archive'), ...key }));
     expect(args0(h, 'update')).toEqual([{ ids: [FAKE_IDS.message], moveTo: 'Archive', moveToRef: { local: expect.any(String) } }]);
     enveloped(await callTool(h, 'mail_update', { ...ACCOUNT, ids: [MSG], moveTo: folderId('Archive'), ...key }));
@@ -568,7 +567,7 @@ describe('mail_update and the idempotency fingerprint and audit record with seco
 
 describe('a second-format message id keeps its account', () => {
   it('mail_get and mail_get_attachment: m2.gmail reaches the Gmail service only, m2.m365 the Microsoft one only, m2.icloud iCloud only', async () => {
-    const h = harness({ env: { ...LINKED_ENV } });
+    const h = await linkedHarness();
     for (const [group, legacy, id] of [['gmail', LINKED_MG, MG2], ['m365', LINKED_MO, MO2], ['mail', FAKE_IDS.message, MSG]] as const) {
       expect(enveloped(await callTool(h, 'mail_get', { id })).result.account).toBe(group === 'mail' ? 'icloud' : group);
       await callTool(h, 'mail_get_attachment', { id, index: 1 });
@@ -583,7 +582,7 @@ describe('a second-format message id keeps its account', () => {
   });
 
   it('a write names its account and every id must belong to it: another account\'s ids are cross_account_reference, a work account is read-only; no service is reached', async () => {
-    const h = harness({ env: { ...LINKED_ENV } });
+    const h = await linkedHarness();
     const to = ['friend@example.org'];
     for (const id of [MG2, MO2]) {
       expect(errorOf(await callTool(h, 'mail_update', { ...ACCOUNT, ids: [id], markRead: true }))).toMatchObject({ code: 'invalid_input', reason: 'cross_account_reference' });
@@ -609,7 +608,7 @@ import { LIMITS } from '../../../src/core/limits';
 import { LINK_MARKERS } from '../../../src/core/link-render';
 import type { MailUnsubscribe } from '../../../src/core/list-unsubscribe';
 
-const mailGetTool = async (linked = false) => (await listTools(linked ? harness({ env: { ...LINKED_ENV } }) : harness())).find((t) => t.name === 'mail_get')!;
+const mailGetTool = async (linked = false) => (await listTools(linked ? await linkedHarness() : harness())).find((t) => t.name === 'mail_get')!;
 /** 20000 → "20,000", as the description writes numbers. */
 const grouped = (n: number): string => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 

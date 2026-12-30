@@ -5,6 +5,8 @@
 // declaration's request ceiling of 5, issued in index order), what happens after one request of a fan-out failed, the `archive` reference, the
 // per-call memo, and the source rules C0 to C17 with zero findings. The data and paths come from today's fixtures
 // (test/unit/linked/gmail.test.ts, test/unit/gateway/equivalence.test.ts gmailFake) and the recorded golden scenarios.
+// S2: the writes (update through modify and trash, the archive container, saveDraft with the recorded thread, threadRef,
+// the original of a reply) and the connector's layer of the write status mapping, row by row.
 import { describe, expect, it } from 'vitest';
 import { BridgeError } from '../../../src/core/errors';
 import type { ConnectorHandles, HttpRequest, Json, LocalId } from '../../../src/gateway/contract';
@@ -228,10 +230,10 @@ describe('resolveContainer', () => {
     expect(ctor.calls().length).toBe(1);
   });
 
-  it('{role}: the role label, archive unsupported{folder_role_missing}; {local}: the memo, else a role label or *, else not_found; all with no request', async () => {
+  it('{role}: the role label, archive the virtual archive container (S2); {local}: the memo, else a role label or *, else not_found; all with no request', async () => {
     const { conn, calls } = setup([bearerResponse(200, LABELS)]);
     expect((await conn.resolveContainer({ role: 'trash' })).local).toBe('TRASH');
-    expect(shape(await failure(conn.resolveContainer({ role: 'archive' })))).toEqual({ code: 'unsupported', detail: { reason: 'folder_role_missing' } });
+    expect((await conn.resolveContainer({ role: 'archive' })).local).toBe('~archive');
     expect((await conn.resolveContainer({ local: local('SENT') })).name).toBe('SENT');
     expect((await conn.resolveContainer({ local: local('*') })).name).toBe('All Mail');
     expect(shape(await failure(conn.resolveContainer({ local: local('Label_7') })))).toEqual({ code: 'not_found', detail: {} });
@@ -275,7 +277,7 @@ describe('search', () => {
     expect(calls()).toEqual([`/gmail/v1/users/me/messages?maxResults=20&labelIds=INBOX ${J} ${T}`, `/gmail/v1/users/me/messages/${ID1}?${META} ${J} ${T}`]);
     const block = 'From: Boss <boss@corp.example>\r\nTo: owner@corp.example\r\nSubject: Board deck\r\nDate: Tue, 10 Nov 2026 09:30:00 +0000';
     expect(page).toEqual({ next: null, items: [{
-      local: ID1, containers: ['INBOX'], containerName: 'INBOX', receivedAt: '2026-11-11T12:26:40.000Z',
+      local: ID1, containers: ['INBOX', 'UNREAD'], containerName: 'INBOX', receivedAt: '2026-11-11T12:26:40.000Z',
       flags: { seen: false, flagged: false, answered: false, draft: false }, sizeBytes: 3000, hasAttachments: null,
       snippet: { kind: 'text', text: 'Numbers attached.' }, headerBlock: enc.encode(block),
     }] });
@@ -567,9 +569,9 @@ describe('fetchMessage', () => {
     expect(shape(await failure(bad.conn.fetchMessage(local(ID1), { mode: 'attachment' })))).toEqual({ code: 'upstream_unavailable', detail: { reason: 'gmail_malformed' } });
   });
 
-  it('original mode, an unknown mode or a malformed local → bare internal with no request', async () => {
+  it('an unknown mode, an original without its field, or a malformed local → bare internal with no request (S2: original mode is served, below)', async () => {
     const { conn, calls } = setup([]);
-    for (const [id, o] of [[ID1, { mode: 'original', field: 'replyToId' }], [ID1, { mode: 'x' }], ['ABCDEF12', { mode: 'get' }], ['abc', { mode: 'get' }], ['m1.x', { mode: 'attachment' }]] as const) {
+    for (const [id, o] of [[ID1, { mode: 'original', field: 'id' }], ['ABCDEF12', { mode: 'original', field: 'replyToId' }], [ID1, { mode: 'x' }], ['ABCDEF12', { mode: 'get' }], ['abc', { mode: 'get' }], ['m1.x', { mode: 'attachment' }]] as const) {
       expect(shape(await failure(conn.fetchMessage(local(id), o as never)))).toEqual({ code: 'internal', detail: {} });
     }
     expect(calls()).toEqual([]);
@@ -588,7 +590,7 @@ describe('instances, vocabulary, capabilities', () => {
     await b.resolveContainer({ ref: 'Clients/Acme', field: 'folder' });
     expect(f.calls.length).toBe(2);
     expect(Object.isFrozen(a)).toBe(true);
-    expect(Object.keys(a)).toEqual(['listContainers', 'resolveContainer', 'search', 'fetchMessage']);
+    expect(Object.keys(a)).toEqual(['listContainers', 'resolveContainer', 'search', 'fetchMessage', 'update', 'saveDraft', 'threadRef', 'describe']);
   });
 
   it('every error the connector raises is in the connector vocabulary and passes the checked connector intact for the Google declaration', async () => {
@@ -632,29 +634,8 @@ describe('instances, vocabulary, capabilities', () => {
     expect(Object.isFrozen(gmailMailConnector)).toBe(true);
     expect(typeof gmailMailImpl().create).toBe('function');
     const m: MailConnector = gmailMailConnector.create(f.handles);
-    expect(m.update).toBeUndefined();
-  });
-});
-
-describe('the helper tests\' oracle copy', () => {
-  // test/unit/protocols/mailrest-gmail.test.ts holds a copy of today's private helpers (workerd cannot evaluate the oracle's
-  // text); it is checked here because vite's import.meta.glob never lists the importing file itself.
-  const RAW: Record<string, unknown> = {
-    ...import.meta.glob('/test/oracle/linked-gmail-head.ts', { query: '?raw', import: 'default', eager: true }),
-    ...import.meta.glob('/test/unit/protocols/mailrest-gmail.test.ts', { query: '?raw', import: 'default', eager: true }),
-  };
-  it('the helper tests\' copy of today\'s helpers is the oracle\'s bytes', () => {
-    const oracleRaw = RAW['/test/oracle/linked-gmail-head.ts'] as string;
-    const copyRaw = RAW['/test/unit/protocols/mailrest-gmail.test.ts'] as string;
-    const from = oracleRaw.indexOf('/** System labels shown as folders');
-    const to = oracleRaw.indexOf('export function createGmailMailService');
-    expect(from).toBeGreaterThan(0);
-    expect(to).toBeGreaterThan(from);
-    const begin = '// ----- BEGIN verbatim copy of test/oracle/linked-gmail-head.ts (today\'s private helpers) -----\n';
-    const a = copyRaw.indexOf(begin);
-    const b = copyRaw.indexOf('// ----- END verbatim copy -----');
-    expect(a).toBeGreaterThan(0);
-    expect(copyRaw.slice(a + begin.length, b)).toBe(oracleRaw.slice(from, to));
+    // S2: the write methods exist; saveSentCopy does not (the server keeps the sent copy).
+    expect([typeof m.update, typeof m.saveDraft, typeof m.threadRef, typeof m.saveSentCopy]).toEqual(['function', 'function', 'function', 'undefined']);
   });
 });
 
@@ -675,5 +656,238 @@ describe('source rules', () => {
     expect(rules(src.replace('counts.at(i) ?? null', 'counts[i] ?? null'))).toContain('C5');
     expect(rules(src.replace("import { decodeCharset, isFullParse } from '../../protocols/mime/parse';", "import { decodeCharset, isFullParse } from '../../protocols/mime/parse';\nimport { b64urlDecode } from '../../core/crypto';"))).toContain('C1');
     expect(rules(src.replace('const internal = ', 'const f2 = () => fetch;\nconst internal = '))).toContain('C2');
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S2 writes: update (labels through modify, trash, archive), saveDraft (create only, the recorded thread), threadRef, the
+// original of a reply, and the connector's layer of the write status mapping, row by row. A write call of a writable
+// binding, over real handles.
+
+const THREAD = '18c2f0a1b2c3d4ff';
+const DRAFT_BYTES = enc.encode('From: owner@corp.example\r\nTo: friend@example.com\r\nSubject: Hi\r\nMessage-ID: <d1@corp.example>\r\n\r\nHello\r\n');
+const composed = (mode: 'draft' | 'send') => ({
+  mode, bytes: DRAFT_BYTES, messageIdHeader: '<d1@corp.example>', from: 'owner@corp.example', envelopeRecipients: ['friend@example.com'],
+});
+type WriteWorld = (method: string, path: string, body: string) => LinkedHttpResponse | Error | undefined;
+function writeSetup(w: WriteWorld, o: { drafts?: readonly Uint8Array[]; threads?: readonly string[] } = {}) {
+  const script: BearerAnswer = (path, ro) => {
+    const method = ro.method ?? 'GET';
+    const a = w(method, path, ro.body === undefined ? '' : new TextDecoder().decode(ro.body))
+      ?? (path === '/gmail/v1/users/me/labels' ? bearerResponse(200, LABELS) : bearerResponse(404, {}));
+    if (a instanceof Error) throw a;
+    return a;
+  };
+  // The write targets (finding C-4; the inspectors refuse without them): recorded before each update as the mail category
+  // records them (the ids handed to update, and `change.moveTo` or each value of `o.destinations`).
+  const targets: string[] = [];
+  const dests: string[] = [];
+  const f = fakeBearer(gmailMail, script, {
+    account: GMAIL_ACCOUNT, callKind: 'write', writable: true,
+    call: {
+      outbound: () => null, snapshot: () => null, resolved: () => [...dests], composed: () => [], composedDrafts: () => o.drafts ?? [DRAFT_BYTES],
+      threadRefs: () => o.threads ?? [THREAD], targets: () => [...targets],
+    },
+  });
+  const raw = gmailMailConnector.create(f.handles) as MailConnector;
+  const conn: MailConnector = {
+    ...raw,
+    update: async (ids, change, uo) => {
+      for (const id of ids) targets.push(id);
+      if (change.moveTo !== undefined) dests.push(change.moveTo.local);
+      for (const d of Object.values(uo?.destinations ?? {})) if (d !== null) dests.push(d.local);
+      return raw.update!(ids, change, uo);
+    },
+  };
+  const writes = (): string[] => f.calls.filter((c) => c.method !== undefined).map((c) => `${c.method} ${c.path} ${c.bodyType} ${new TextDecoder().decode(c.body)}`);
+  return { f, conn, writes };
+}
+const MODIFY = (id: string): string => `/gmail/v1/users/me/messages/${id}/modify`;
+const TRASH = (id: string): string => `/gmail/v1/users/me/messages/${id}/trash`;
+const okMsg = (path: string): LinkedHttpResponse => bearerResponse(200, { id: path.split('/')[6]!, labelIds: [] });
+
+describe('S2 update: one modify per id, then trash', () => {
+  it('read state on two ids: one modify each; ids never change, so newLocal is the id itself', async () => {
+    const { conn, writes } = writeSetup((m, p) => (m === 'POST' ? okMsg(p) : undefined));
+    const out = await conn.update!([local(ID1), local(ID2)], { markRead: true });
+    expect(out).toEqual({ results: [{ local: ID1, ok: true, newLocal: ID1, error: null }, { local: ID2, ok: true, newLocal: ID2, error: null }], firstFatal: null });
+    expect(MAIL_CONNECTOR_METHODS.update.output.safeParse(out).success).toBe(true);
+    expect(writes()).toEqual([`POST ${MODIFY(ID1)} json {"removeLabelIds":["UNREAD"]}`, `POST ${MODIFY(ID2)} json {"removeLabelIds":["UNREAD"]}`]);
+  });
+
+  it('unread, flag and a move to a user label in one modify: add the label and STARRED, remove INBOX', async () => {
+    const { conn, writes, f } = writeSetup((m, p) => (m === 'POST' ? okMsg(p) : undefined));
+    const dest = await conn.resolveContainer({ ref: 'Clients/Acme', field: 'moveTo' });
+    await conn.update!([local(ID1)], { markRead: false, flagged: true, moveTo: { local: dest.local } });
+    expect(writes()).toEqual([`POST ${MODIFY(ID1)} json {"addLabelIds":["Label_7","UNREAD","STARRED"],"removeLabelIds":["INBOX"]}`]);
+    expect(f.calls[1]).toMatchObject({ maxBytes: J, timeoutMs: T, bodyType: 'json' });
+  });
+
+  it('archive is the virtual archive container (no request to resolve it): remove INBOX', async () => {
+    const { conn, writes, f } = writeSetup((m, p) => (m === 'POST' ? okMsg(p) : undefined));
+    const archive = await conn.resolveContainer({ role: 'archive' });
+    expect(parse.container(archive)).toEqual({ local: '~archive', name: 'Archive', fullName: 'Archive', path: ['Archive'], kind: 'virtual', role: 'archive', roleHints: [], selectable: false, messages: null, unseen: null });
+    expect(f.calls).toEqual([]);
+    await conn.update!([local(ID1)], { moveTo: { local: archive.local } });
+    expect(writes()).toEqual([`POST ${MODIFY(ID1)} json {"removeLabelIds":["INBOX"]}`]);
+    // The archive container is not a search target.
+    expect((await failure(conn.search({ container: archive.local, includeSnippets: false }, { limit: 1, position: null }))).code).toBe('internal');
+  });
+
+  it('a move to the Inbox adds INBOX; a move to All Mail removes it', async () => {
+    const { conn, writes } = writeSetup((m, p) => (m === 'POST' ? okMsg(p) : undefined));
+    const inbox = await conn.resolveContainer({ role: 'inbox' });
+    await conn.update!([local(ID1)], { moveTo: { local: inbox.local } });
+    const all = await conn.resolveContainer({ ref: 'All Mail', field: 'moveTo' });
+    await conn.update!([local(ID1)], { moveTo: { local: all.local } });
+    expect(writes()).toEqual([`POST ${MODIFY(ID1)} json {"addLabelIds":["INBOX"]}`, `POST ${MODIFY(ID1)} json {"removeLabelIds":["INBOX"]}`]);
+  });
+
+  it('trash: POST trash with no body (body kind empty); with a read change, the modify first', async () => {
+    const { conn, writes, f } = writeSetup((m, p) => (m === 'POST' ? okMsg(p) : undefined));
+    const trash = await conn.resolveContainer({ role: 'trash' });
+    expect([trash.local, trash.role]).toEqual(['TRASH', 'trash']);
+    await conn.update!([local(ID1)], { moveTo: { local: trash.local } });
+    await conn.update!([local(ID2)], { markRead: true, moveTo: { local: trash.local } });
+    expect(writes()).toEqual([`POST ${TRASH(ID1)} empty `, `POST ${MODIFY(ID2)} json {"removeLabelIds":["UNREAD"]}`, `POST ${TRASH(ID2)} empty `]);
+    expect(f.calls[0]).toEqual({ path: TRASH(ID1), maxBytes: J, timeoutMs: T, method: 'POST', body: new Uint8Array(0), bodyType: 'empty' });
+  });
+
+  it('Spam, Sent, Drafts and every other system label are never a destination: unsupported{move_unavailable}, no request', async () => {
+    for (const label of ['SPAM', 'SENT', 'DRAFT', 'STARRED', 'UNREAD', 'IMPORTANT', 'CATEGORY_PROMOTIONS', 'CHAT']) {
+      const { conn, f } = writeSetup(() => bearerResponse(200, {}));
+      expect(shape(await failure(conn.update!([local(ID1)], { moveTo: { local: local(label) } }))), label).toEqual({ code: 'unsupported', detail: { reason: 'move_unavailable' } });
+      expect(f.calls, label).toEqual([]);
+    }
+  });
+
+  it('per id: not_found continues; a fatal error mid-batch stops further requests; a fatal first error is thrown by identity', async () => {
+    const ID3 = '18c2f0a1b2c3d4e7';
+    const a = writeSetup((m, p) => (m === 'POST' ? (p === MODIFY(ID2) ? bearerResponse(404, {}) : okMsg(p)) : undefined));
+    const outA = await a.conn.update!([local(ID1), local(ID2), local(ID3)], { flagged: true });
+    expect(outA.results.map((r) => [r.local, r.ok, r.error])).toEqual([[ID1, true, null], [ID2, false, 'not_found'], [ID3, true, null]]);
+    const b = writeSetup((m, p) => (m === 'POST' ? (p === MODIFY(ID2) ? bearerResponse(403, {}) : okMsg(p)) : undefined));
+    const outB = await b.conn.update!([local(ID1), local(ID2), local(ID3)], { flagged: true });
+    expect(outB.results.map((r) => r.error)).toEqual([null, 'upstream_auth_failed', 'upstream_auth_failed']);
+    expect(outB.firstFatal).toEqual({ code: 'upstream_auth_failed', detail: {} });
+    expect(b.f.calls.map((c) => c.path)).toEqual([MODIFY(ID1), MODIFY(ID2)]);
+    const own = new BridgeError('rate_limited', { reason: 'gmail_throttled', retryAfterSec: 30 });
+    const c = writeSetup((m) => (m === 'POST' ? own : undefined));
+    expect(await failure(c.conn.update!([local(ID1)], { flagged: true }))).toBe(own);
+  });
+
+  it('modify and trash are idempotent: a 5xx is upstream_unavailable{gmail_status}, never outcome_unknown', async () => {
+    const { conn } = writeSetup((m) => (m === 'POST' ? bearerResponse(503, {}) : undefined));
+    expect(shape(await failure(conn.update!([local(ID1)], { markRead: true })))).toEqual(shape(linkedStatusError('gmail', 503)));
+    const t = writeSetup((m) => (m === 'POST' ? bearerResponse(500, {}) : undefined));
+    expect(shape(await failure(t.conn.update!([local(ID1)], { moveTo: { local: local('TRASH') } })))).toEqual(shape(linkedStatusError('gmail', 500)));
+  });
+
+  it('a malformed id or an empty change is internal before any request', async () => {
+    const { conn, f } = writeSetup(() => bearerResponse(200, {}));
+    expect(shape(await failure(conn.update!([local(ID1), local('ABCDEF12')], { markRead: true })))).toEqual({ code: 'internal', detail: {} });
+    expect(shape(await failure(conn.update!([local(ID1)], {})))).toEqual({ code: 'internal', detail: {} });
+    expect(f.calls).toEqual([]);
+  });
+});
+
+describe('S2 the write status mapping (the connector\'s layer), row by row', () => {
+  const ROWS = [400, 401, 403, 404, 409, 410, 412, 413, 429, 500, 502, 503, 504] as const;
+  const kit = (s: number) => shape(linkedStatusError('gmail', s, '7'));
+  it.each(ROWS)('draft-create %i (a non-idempotent POST)', async (s) => {
+    const { conn, f } = writeSetup((m) => (m === 'POST' ? bearerResponse(s, { error: { message: 'provider text' } }, { 'retry-after': '7' }) : undefined));
+    const e = await failure(conn.saveDraft!(composed('draft') as never, { container: { local: local('DRAFT') } }));
+    expect(shape(e)).toEqual(s === 409 || s === 412 ? { code: 'conflict', detail: {} } : s >= 500 ? { code: 'outcome_unknown', detail: {} } : kit(s));
+    expect(f.lines).toEqual([STATUS_LINE(s)]);
+  });
+  it.each(ROWS)('message-modify %i (an idempotent POST)', async (s) => {
+    const { conn, f } = writeSetup((m) => (m === 'POST' ? bearerResponse(s, {}, { 'retry-after': '7' }) : undefined));
+    let got: unknown;
+    try {
+      got = { data: (await conn.update!([local(ID1)], { flagged: true })).results[0]!.error };
+    } catch (e) {
+      got = shape(e as BridgeError);
+    }
+    expect(got).toEqual(s === 404 || s === 410 ? { data: 'not_found' } : s === 409 || s === 412 ? { code: 'conflict', detail: {} } : kit(s));
+    expect(f.lines).toEqual([STATUS_LINE(s)]);
+  });
+});
+
+describe('S2 saveDraft: drafts.create with the draft composed in this call', () => {
+  it('no thread: {"message":{"raw"}}; local = the created draft\'s message id', async () => {
+    const { conn, writes } = writeSetup((m) => (m === 'POST' ? bearerResponse(200, { id: 'r-123', message: { id: ID2, threadId: THREAD } }) : undefined));
+    const out = await conn.saveDraft!(composed('draft') as never, { container: { local: local('DRAFT') } });
+    expect(out).toEqual({ local: ID2 });
+    expect(MAIL_CONNECTOR_METHODS.saveDraft.output.safeParse(out).success).toBe(true);
+    expect(writes()).toEqual([`POST /gmail/v1/users/me/drafts json {"message":{"raw":"${b64u(DRAFT_BYTES, false)}"}}`]);
+  });
+  it('a reply: the thread the category recorded (MailAppendOptions.threadRef) goes in message.threadId', async () => {
+    const { conn, writes } = writeSetup((m) => (m === 'POST' ? bearerResponse(200, { id: 'r-1', message: { id: ID2 } }) : undefined));
+    await conn.saveDraft!(composed('draft') as never, { container: { local: local('DRAFT') }, threadRef: THREAD } as never);
+    expect(writes()).toEqual([`POST /gmail/v1/users/me/drafts json {"message":{"raw":"${b64u(DRAFT_BYTES, false)}","threadId":"${THREAD}"}}`]);
+  });
+  it('a thread not recorded in this call is refused by the inspector; a malformed one is internal; nothing sent', async () => {
+    const foreign = writeSetup(() => bearerResponse(200, {}), { threads: [] });
+    expect(shape(await failure(foreign.conn.saveDraft!(composed('draft') as never, { container: { local: local('DRAFT') }, threadRef: THREAD } as never))))
+      .toEqual({ code: 'internal', detail: { reason: 'inspector_refused' } });
+    expect(foreign.f.calls).toEqual([]);
+    const bad = writeSetup(() => bearerResponse(200, {}));
+    expect(shape(await failure(bad.conn.saveDraft!(composed('draft') as never, { container: { local: local('DRAFT') }, threadRef: 'THREAD' } as never))))
+      .toEqual({ code: 'internal', detail: {} });
+    expect(bad.f.calls).toEqual([]);
+  });
+  it('a send-mode message is never handed on; bytes not composed in this call are refused by the inspector', async () => {
+    const s = writeSetup(() => bearerResponse(200, {}));
+    expect(shape(await failure(s.conn.saveDraft!(composed('send') as never, { container: { local: local('DRAFT') } })))).toEqual({ code: 'internal', detail: {} });
+    const other = writeSetup(() => bearerResponse(200, {}), { drafts: [enc.encode('Subject: x\r\n\r\n')] });
+    expect(shape(await failure(other.conn.saveDraft!(composed('draft') as never, { container: { local: local('DRAFT') } }))))
+      .toEqual({ code: 'internal', detail: { reason: 'inspector_refused' } });
+    expect([...s.f.calls, ...other.f.calls]).toEqual([]);
+  });
+  it('an answer without a message id is local null; a network failure below the handle is outcome_unknown', async () => {
+    const a = writeSetup((m) => (m === 'POST' ? bearerResponse(200, { id: 'r-1' }) : undefined));
+    expect(await a.conn.saveDraft!(composed('draft') as never, { container: { local: local('DRAFT') } })).toEqual({ local: null });
+    const b = writeSetup((m) => (m === 'POST' ? new TypeError('reset') : undefined));
+    expect(shape(await failure(b.conn.saveDraft!(composed('draft') as never, { container: { local: local('DRAFT') } })))).toEqual({ code: 'outcome_unknown', detail: {} });
+  });
+});
+
+describe('S2 threadRef: the original\'s threadId (format=minimal, route message-thread)', () => {
+  it('one GET; the threadId, or null when the answer has none', async () => {
+    const { conn, f } = setup([bearerResponse(200, { id: ID1, threadId: THREAD, labelIds: ['INBOX'] }), bearerResponse(200, { id: ID1 })]);
+    expect(await conn.threadRef!(local(ID1))).toBe(THREAD);
+    expect(await conn.threadRef!(local(ID1))).toBeNull();
+    expect(f.calls).toEqual([
+      { path: `/gmail/v1/users/me/messages/${ID1}?format=minimal`, maxBytes: J, timeoutMs: T },
+      { path: `/gmail/v1/users/me/messages/${ID1}?format=minimal`, maxBytes: J, timeoutMs: T },
+    ]);
+    expect(MAIL_CONNECTOR_METHODS.threadRef.output.safeParse(THREAD).success).toBe(true);
+  });
+  it('gone → not_found{replyToId} (with the status line); a malformed answer → gmail_malformed; a bad id → internal, no request', async () => {
+    const gone = setup([bearerResponse(404, {})]);
+    expect(shape(await failure(gone.conn.threadRef!(local(ID1))))).toEqual({ code: 'not_found', detail: { field: 'replyToId' } });
+    expect(gone.f.lines).toEqual([STATUS_LINE(404)]);
+    const bad = setup([bearerResponse(200, 'x')]);
+    expect(shape(await failure(bad.conn.threadRef!(local(ID1))))).toEqual({ code: 'upstream_unavailable', detail: { reason: 'gmail_malformed' } });
+    const id = setup([]);
+    expect(shape(await failure(id.conn.threadRef!(local('ABCDEF12'))))).toEqual({ code: 'internal', detail: {} });
+    expect(id.f.calls).toEqual([]);
+  });
+});
+
+describe('S2 fetchMessage(original): the raw form of a reply\'s or forward\'s original', () => {
+  it('one GET format=raw; the decoded bytes; the error names the input field', async () => {
+    const raw = enc.encode(LINKED_RAW);
+    const { conn, f } = setup([bearerResponse(200, { id: ID1, raw: b64u(raw, true) })]);
+    const out = await conn.fetchMessage(local(ID1), { mode: 'original', field: 'forwardId' });
+    expect(out).toEqual({ mode: 'original', bytes: raw, sizeBytes: raw.length });
+    expect(parse.fetched(out)).toEqual(out);
+    expect(f.calls).toEqual([{ path: `/gmail/v1/users/me/messages/${ID1}?format=raw`, maxBytes: R, timeoutMs: T }]);
+    for (const field of ['replyToId', 'forwardId'] as const) {
+      const gone = setup([bearerResponse(404, {})]);
+      expect(shape(await failure(gone.conn.fetchMessage(local(ID1), { mode: 'original', field })))).toEqual({ code: 'not_found', detail: { field } });
+    }
+    const huge = setup([bearerResponse(200, { raw: b64u(new Uint8Array(KIT_LIMITS.fullParseMaxBytes + 1), false) })]);
+    expect(shape(await failure(huge.conn.fetchMessage(local(ID1), { mode: 'original', field: 'replyToId' })))).toEqual({ code: 'too_large', detail: { limit: 4_194_304 } });
   });
 });

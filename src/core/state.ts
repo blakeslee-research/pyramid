@@ -35,9 +35,14 @@ export type IdemBeginResult = { state: 'new' } | { state: 'in_progress' } | { st
 export type CacheKey = 'dav:caldav' | 'dav:carddav' | 'mail:folders';
 // ----- widened key forms (GATEWAY-DESIGN §8.4, §13.5; C§2.4). Accepted from D2; nothing writes them before D4b. The
 // Durable Object validates them with src/state/state-keys.ts; a suffixed `icloud` key or lease kind is refused. -----
-/** `<action>@g`, `<action>@t:<tag>`, `<action>@a:<account>` (UTC day only) and `imap-logins@a:<account>` (minute only). */
-export type ScopedDailyQuotaKey = `${DailyQuotaKey}@g` | `${DailyQuotaKey}@t:${string}` | `${DailyQuotaKey}@a:${string}`;
-export type ScopedQuotaKey = ScopedDailyQuotaKey | `imap-logins@a:${string}`;
+/** `<action>@g`, `<action>@t:<tag>`, `<action>@a:<account>` (UTC day only) and `imap-logins@a:<account>` (minute only). Since S3
+ *  also `web-calls@g` and `web-calls@w:<id>` (UTC day only) and `web-minute@w:<id>` (minute only), accepted with no writer until S4,
+ *  and the mail-filter keys `mf-classify@g`, `mf-test@g`, `mf-classify@m:<account>` and `mf-withheld@m:<account>` (UTC day only),
+ *  accepted with no writer until the mail-filter step. */
+export type ScopedDailyQuotaKey = `${DailyQuotaKey}@g` | `${DailyQuotaKey}@t:${string}` | `${DailyQuotaKey}@a:${string}`
+  | 'web-calls@g' | `web-calls@w:${string}`
+  | 'mf-classify@g' | 'mf-test@g' | `mf-classify@m:${string}` | `mf-withheld@m:${string}`;
+export type ScopedQuotaKey = ScopedDailyQuotaKey | `imap-logins@a:${string}` | `web-minute@w:${string}`;
 /** `imap@<account>`, `smtp@<account>`: a separate lease pool per account. */
 export type AccountLeaseKind = `${LeaseKind}@${string}`;
 /** Capability probes (`caps:…`) and per-account connector caches (`c:<account>:<connector>:<key>`). */
@@ -70,7 +75,10 @@ export interface LinkedAccountRecord extends LinkedAccountInfo { sealed: string 
 /** Per-account health (GATEWAY-DESIGN §14): the breaker, and the last success and last error (a code, never upstream text).
  *  The last error code and time are KEPT after a later success (and the last success time after a later failure): a reader
  *  decides which is current by comparing lastOkAt with lastErrorAt. */
-export interface AccountHealth { account: string; circuit: CircuitState; lastOkAt: number | null; lastErrorCode: ErrorCode | null;
+export interface AccountHealth { account: string; circuit: CircuitState; lastOkAt: number | null;
+  /** 'upstream_auth_failed' (noteAuthFor 'failed') or, since S2's fix pass, 'app_credentials_rejected' (noteAuthFor
+   *  'app_rejected'). Readers must treat any other stored string as a failure needing attention, never throw on it. */
+  lastErrorCode: ErrorCode | 'app_credentials_rejected' | null;
   lastErrorAt: number | null }
 /** The provider of a per-account OAuth link (the config schema's OAuth providers). */
 export type LinkProvider = 'microsoft' | 'google';
@@ -79,6 +87,24 @@ export interface LinkInfo { account: string; provider: LinkProvider; address: st
   updatedAt: number }
 /** `sealed`: the AES-GCM-sealed refresh token (the `s1.` form), never plaintext. */
 export interface LinkRecord extends LinkInfo { sealed: string }
+// ----- schema v6 (Run 2, deploy S1a): the settings document and the sealed panel secrets. Shipped without callers (first
+// callers in S1b); permanent once deployed. -----
+/** The head of the settings document: rev 0 with doc '' (and at 0) when nothing was ever written. `doc` is JSON text of an object. */
+export interface SettingsHead { rev: number; at: number; doc: string }
+/** settingsGet: the head, or only its rev when it equals the caller's `knownRev`. */
+export type SettingsGetResult = SettingsHead | { rev: number; unchanged: true };
+/** settingsApply: the new revision, or (compare-and-set lost) the current head rev and nothing written. */
+export type SettingsApplyResult = { ok: true; rev: number; at: number } | { ok: false; rev: number };
+/** One revision without its document: `bytes` is the document's UTF-8 length; `undoOf` the revision it undoes, if any. */
+export interface SettingsHistoryEntry { rev: number; at: number; summary: string; undoOf: number | null; bytes: number }
+/** One kept revision in full. */
+export interface SettingsRevision { rev: number; at: number; doc: string; summary: string; undoOf: number | null }
+/** A sealed secret's name and the time it was last put; never its value. */
+export interface SealedSecretInfo { name: string; at: number }
+/** accountPurge: the rows deleted per kind (`index`: card_index2 rows; `quotas`: quota rows of every window; `cache`: cache rows;
+ *  `idempotency`: the account's idempotency rows; `secrets`: its sealed secrets, `acct:<account>` and `acct:<account>:…`). */
+export interface AccountPurgeCounts { links: number; circuits: number; index: number; quotas: number; cache: number; idempotency: number;
+  secrets: number }
 
 export interface BridgeStateApi {
   getControl(): Promise<ControlState>;
@@ -126,6 +152,18 @@ export interface BridgeStateApi {
   cardIndexApply(collection: string, upserts: CardIndexEntry[], deleteHrefs: string[]): Promise<void>;
   recordAudit(e: Omit<AuditEntry, 'at' | 'account'> & AccountArg): Promise<void>;   // kept 30 days; at most LIMITS.auditMaxRows rows (oldest dropped)
   listAudit(limit: number): Promise<AuditEntry[]>;              // newest first, limit ≤ 500
+  auditQuery(filter: { tool: string | null; account: string | null; outcome: string | null }, beforeSeq: number | null, limit: number):
+    Promise<{ rows: (AuditEntry & { seq: number })[]; scannedTo: number | null; scannedToAt: number | null }>;
+     // (S3; the Activity page's paged read; first caller src/auth/owner.ts only, with a listAudit fallback. Never change it.)
+     // Every argument violation is an invalid argument (a plain Error). filter: exactly the three keys, each null or a string:
+     // `tool` /^[a-z][a-z0-9_]{0,40}$/ matches a row whose whole `tool` column equals it, or whose part before the first `/`
+     // equals it, or whose part after the first `/` equals it (exact comparisons, never LIKE); `account` an account id (`icloud`
+     // matches the rows with no account); `outcome` `ok`, `failed` (anything but ok) or one closed error code. beforeSeq: null or
+     // an integer >= 1; limit: an integer 1..100. Retention is pruned first (as listAudit). One call examines at most 5,000 rows
+     // with seq below beforeSeq, newest first, and returns at most `limit` matching rows, newest first, each with its `seq`
+     // (the insertion number). scannedTo: the lowest seq examined (pass it as the next beforeSeq), or null once the oldest
+     // stored row was examined (nothing older remains). scannedToAt: the `at` of the row scannedTo names (null when scannedTo
+     // is null), so the caller can say how far back it searched even when that row is not a match
   putBackup(b: { cid: string; kind: BackupKind; target: string; op: 'update' | 'delete'; body: string } & AccountArg): Promise<number>; // kept 30 days;
      // refused (throws, nothing stored) when the stored backups would exceed LIMITS.backupMaxTotalBytes (UTF-8 bytes)
   listBackups(limit: number): Promise<BackupMeta[]>;            // newest first, limit ≤ 500
@@ -151,10 +189,12 @@ export interface BridgeStateApi {
   // cardIndexApply do; the link methods refuse `icloud` (invalid argument).
   checkCircuitFor(account: string, fingerprint: string): Promise<CircuitState>;
      // as checkCircuit, per account: no row = closed (nothing written); open + fingerprint ≠ stored → closes
-  noteAuthFor(account: string, outcome: 'ok' | 'failed', fingerprint: string): Promise<CircuitState>;
+  noteAuthFor(account: string, outcome: 'ok' | 'failed' | 'app_rejected', fingerprint: string): Promise<CircuitState>;
      // as noteAppleAuth, per account (3 consecutive failures open it); also records health: 'ok' → lastOkAt, 'failed' →
-     // lastErrorCode 'upstream_auth_failed' and lastErrorAt. At most 256 circuit rows, one of them kept for icloud's
-     // health: a new account beyond that is refused (throws)
+     // lastErrorCode 'upstream_auth_failed' and lastErrorAt. 'app_rejected' (S2: the provider refused the panel APP's
+     // client credentials) → lastErrorCode 'app_credentials_rejected' and lastErrorAt only: the breaker, its fingerprint
+     // and lastOkAt are untouched, and the current circuit is returned. At most 256 circuit rows, one of them kept for
+     // icloud's health: a new account beyond that is refused (throws)
   resetCircuitFor(account: string): Promise<void>;   // as resetCircuit; keeps the fingerprint and health
   healthFor(accounts: readonly string[]): Promise<AccountHealth[]>;   // 1-32 distinct accounts, in input order; reads only;
      // a sparse array (a hole), undefined or null item is an invalid argument
@@ -197,6 +237,36 @@ export interface BridgeStateApi {
   grantViewGet(grant: string, configHash: string | null): Promise<{ configHash: string; view: string; at: number } | null>;
      // the view of (grant, configHash), or with a null configHash the grant's most recently used one; null when none.
      // A hit refreshes the row's time (`at`, returned)
+  // ----- schema v6 (Run 2, deploy S1a; first callers in S1b). Never change these ten. Every argument violation is an
+  // invalid argument (a plain Error) and nothing is written. -----
+  settingsGet(knownRev: number): Promise<SettingsGetResult>;
+     // knownRev: an integer >= -1. The head (rev 0, at 0, doc '' when never written), or { rev, unchanged: true } when the
+     // head rev equals knownRev (the document is not read out)
+  settingsApply(expectRev: number, doc: string, summary: string, undoOf: number | null): Promise<SettingsApplyResult>;
+     // compare-and-set on the head rev (expectRev an integer >= 0): a different head returns { ok: false, rev: head } and writes
+     // nothing; otherwise stores revision head + 1 and returns it with its time. doc: well-formed JSON text of an object (not an
+     // array or null), 1..1,048,576 UTF-8 bytes, never interpreted; summary: 1..1,024 characters, no control, format, separator
+     // or lone-surrogate character; undoOf: null or a revision still kept (else an invalid argument). Keeps the newest 200
+     // revisions (older ones are deleted in the same transaction)
+  settingsHistory(limit: number, beforeRev: number | null): Promise<SettingsHistoryEntry[]>;
+     // newest first, at most `limit` (1..200) revisions below beforeRev (an integer >= 0; null = from the head), no documents
+  settingsRevision(rev: number): Promise<SettingsRevision | null>;   // a kept revision in full (rev an integer >= 0), or null
+  secretPut(name: string, sealed: string): Promise<SealedSecretInfo>;
+     // stores (or replaces) a sealed value. name /^(app|tool|acct):[a-z0-9][a-z0-9:_.-]{0,94}$/; sealed: `s1.` and one or more
+     // dot-separated base64url segments, at most 16,384 characters. At most 256 rows: a NEW name beyond that is refused
+     // (throws); replacing an existing name always fits
+  secretGet(name: string): Promise<{ sealed: string; at: number } | null>;
+  secretDelete(name: string): Promise<boolean>;                   // false when there was nothing to delete
+  secretList(): Promise<SealedSecretInfo[]>;                       // names and times only, ordered by name; never a value
+  accountPurge(account: string): Promise<AccountPurgeCounts>;
+     // a config account id other than `icloud` (refused: invalid argument): deletes, in ONE transaction, its links and
+     // circuits rows, its card_index2 rows, its quota rows (`<action>@a:<account>`, `imap-logins@a:<account>`) and its cache
+     // rows (`c:<account>:…`), its sealed secrets (`acct:<account>`, `acct:<account>:…`) and its idempotency rows
+     // (`<tool>:<account>:<key>`: an account id removed and created again must never replay the old account's stored result);
+     // returns the counts. Audit and backup rows, leases and paging cursors are kept
+  linkScopesSet(account: string, linkId: string, scopes: string[]): Promise<boolean>;
+     // replaces the granted scopes (as linkPut: 1-32 scopes, sorted and de-duplicated; a hole, an inherited entry or a
+     // non-plain array is an invalid argument) only while link `linkId` is still the account's current one; false otherwise
 }
 
 export const STATE_OBJECT_NAME = 'bridge-state-v1';

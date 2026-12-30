@@ -1,25 +1,31 @@
 // Microsoft 365 through Microsoft Graph (DESIGN §14.4, §14.5), over FakeLinked with the REAL egress: token lifecycle
 // (refresh, rotation, cached access tokens, 401 retry, relink), folders, search, read, attachments, large messages.
+// Run 2 S2: the account `m365` is declared through stored settings (app `ms`, read-only switches; linked-fakes.ts restDeps)
+// and served by its REST entry (createRestMailEntry); its sign-in is a link3 row (linkRest).
 import { beforeEach, describe, expect, it } from 'vitest';
 import { b64urlDecode } from '../../../src/core/crypto';
 import { BridgeError } from '../../../src/core/errors';
 import { decodeCursor, encodeM365MessageId } from '../../../src/core/ids';
 import { LIMITS } from '../../../src/core/limits';
-import { forgetLinkedAccessTokens } from '../../../src/linked/access';
-import { createGraphMailEntry as createGraphMailService } from '../../../src/categories/mail/entry';
-import { openToken } from '../../../src/gateway/oauth/seal';
-import { FakeLinked, json, LINKED_ENV, linkDirect, M365_ADDRESS, M365_SECRET, rawMessage } from '../../fakes/fake-linked';
-import { createTestDeps, type TestDeps } from '../../fakes/test-deps';
+import { forgetAccessTokens } from '../../../src/gateway/oauth/access';
+import type { MailService } from '../../../src/core/services';
+import { linkBindingFor, openLink } from '../../../src/gateway/oauth/seal';
+import { FakeLinked, json, M365_ADDRESS, M365_SECRET, rawMessage } from '../../fakes/fake-linked';
+import type { TestDeps } from '../../fakes/test-deps';
+import { linkRest, REST_APPS, restDeps, restEntry } from '../categories/mail/linked-fakes';
 
 const GID = 'AAMkAGI2THVSAAA=';
 const GID_BIG = 'AAMkBIGmessage==';
 const INBOX_ID = 'AQMkInboxFolderId';
 
-function setup(): { t: TestDeps; fake: FakeLinked; svc: ReturnType<typeof createGraphMailService> } {
+async function setup(): Promise<{ t: TestDeps; fake: FakeLinked; svc: MailService }> {
   const fake = new FakeLinked();
-  const t = createTestDeps({ env: { ...LINKED_ENV }, fetch: fake.fetch });
-  return { t, fake, svc: createGraphMailService(t.deps, t.sctx) };
+  const t = await restDeps({ fetch: fake.fetch });
+  return { t, fake, svc: restEntry(t, 'm365') };
 }
+
+/** The account's sign-in (the pre-S2 tests' linkDirect). */
+const linkDirect = (t: TestDeps, fake: FakeLinked): Promise<void> => linkRest(t, fake, 'm365');
 
 async function failure(p: Promise<unknown>): Promise<BridgeError> {
   try {
@@ -64,44 +70,48 @@ function withMailbox(fake: FakeLinked): FakeLinked {
     }));
 }
 
-beforeEach(() => forgetLinkedAccessTokens());
+beforeEach(() => forgetAccessTokens());
 
 describe('access to the linked account', () => {
   it('not linked: disabled{account_not_linked} with a hint, and nothing leaves the Worker', async () => {
-    const { svc, t } = setup();
+    const { svc, t } = await setup();
     const e = await failure(svc.listFolders());
     expect(e.code).toBe('disabled');
     expect(e.detail).toMatchObject({ reason: 'account_not_linked' });
     expect(t.egressCalls).toEqual([]);
   });
 
-  it('switched off: disabled even when linked', async () => {
+  it('switched off (the deployment\'s CAP_MAIL_READ, the ceiling of every mail account): disabled even when signed in', async () => {
     const fake = new FakeLinked();
-    const t = createTestDeps({ env: { ...LINKED_ENV, CAP_M365_MAIL_READ: 'false' }, fetch: fake.fetch });
-    await linkDirect(t.env, t.state, fake, 'm365');
-    expect((await failure(createGraphMailService(t.deps, t.sctx).listFolders())).code).toBe('disabled');
+    const t = await restDeps({ env: { CAP_MAIL_READ: 'false' }, fetch: fake.fetch });
+    await linkDirect(t, fake);
+    expect((await failure(restEntry(t, 'm365').listFolders())).code).toBe('disabled');
     expect(t.egressCalls).toEqual([]);
   });
 
   it('refreshes once, stores the rotated refresh token sealed, then reuses the cached access token', async () => {
-    const { svc, t, fake } = setup();
+    const { svc, t, fake } = await setup();
     withMailbox(fake);
-    await linkDirect(t.env, t.state, fake, 'm365');
+    await linkDirect(t, fake);
     const before = await t.state.linkGet('m365');
     await svc.listFolders();
     expect(fake.tokens.m365.refreshes).toBe(1);
     const after = await t.state.linkGet('m365');
     expect(after?.linkId).toBe(before?.linkId);
     expect(after?.sealed).not.toBe(before?.sealed);
-    expect(await openToken(t.env, { account: 'm365', provider: 'microsoft', address: M365_ADDRESS }, after!.sealed)).toBe(fake.tokens.m365.refresh);
-    await createGraphMailService(t.deps, t.sctx).listFolders();
+    // The rotated token is sealed in the link3 form with the same pin.
+    const opened = await openLink(t.env, await linkBindingFor('m365', REST_APPS.ms), after!.sealed);
+    const was = await openLink(t.env, await linkBindingFor('m365', REST_APPS.ms), before!.sealed);
+    expect(opened?.refreshToken).toBe(fake.tokens.m365.refresh);
+    expect(opened?.pin).toBe(was?.pin);
+    await restEntry(t, 'm365').listFolders();
     expect(fake.tokens.m365.refreshes).toBe(1);   // cached
   });
 
   it('a 401 with a cached token refreshes once and retries', async () => {
-    const { svc, t, fake } = setup();
+    const { svc, t, fake } = await setup();
     withMailbox(fake);
-    await linkDirect(t.env, t.state, fake, 'm365');
+    await linkDirect(t, fake);
     await svc.listFolders();
     fake.revokeAccess('m365');
     await svc.listFolders();
@@ -109,8 +119,8 @@ describe('access to the linked account', () => {
   });
 
   it('a refused refresh token: upstream_auth_failed{relink_required}; no provider text anywhere', async () => {
-    const { svc, t, fake } = setup();
-    await linkDirect(t.env, t.state, fake, 'm365');
+    const { svc, t, fake } = await setup();
+    await linkDirect(t, fake);
     fake.tokens.m365.refuse = true;
     const e = await failure(svc.listFolders());
     expect(e.code).toBe('upstream_auth_failed');
@@ -120,34 +130,39 @@ describe('access to the linked account', () => {
   });
 
   it('an unlink takes effect on the next call, even with a cached access token', async () => {
-    const { svc, t, fake } = setup();
+    const { svc, t, fake } = await setup();
     withMailbox(fake);
-    await linkDirect(t.env, t.state, fake, 'm365');
+    await linkDirect(t, fake);
     await svc.listFolders();
     await t.state.linkDelete('m365');
     expect((await failure(svc.listFolders())).detail.reason).toBe('account_not_linked');
   });
 
-  it('a link for another address than the configured one (the variable changed since) needs a re-link', async () => {
-    const fake = new FakeLinked();
-    const t = createTestDeps({ env: { ...LINKED_ENV, M365_MAIL_ADDRESS: 'someone-else@work.example' }, fetch: fake.fetch });
-    await linkDirect(t.env, t.state, fake, 'm365');   // sealed for owner@work.example
-    expect((await failure(createGraphMailService(t.deps, t.sctx).listFolders())).detail.reason).toBe('relink_required');
+  it('a sign-in sealed for another client id of the app (the app changed since) needs a re-link, before any token request', async () => {
+    const { svc, t, fake } = await setup();
+    await linkRest(t, fake, 'm365', { app: { ...REST_APPS.ms, clientId: '99999999-9999-9999-9999-999999999999' } });
+    expect((await failure(svc.listFolders())).detail.reason).toBe('relink_required');
+    expect(t.egressCalls).toEqual([]);
+  });
+
+  it('a sign-in held by another provider\'s row needs a re-link', async () => {
+    const { svc, t, fake } = await setup();
+    await linkRest(t, fake, 'gmail', { account: 'm365' });
+    expect((await failure(svc.listFolders())).detail.reason).toBe('relink_required');
     expect(t.egressCalls).toEqual([]);
   });
 
   it('a stored token sealed under another LINKED_TOKEN_KEY needs a re-link', async () => {
-    const fake = new FakeLinked();
-    const t = createTestDeps({ env: { ...LINKED_ENV }, fetch: fake.fetch });
-    const other = createTestDeps({ env: { ...LINKED_ENV, LINKED_TOKEN_KEY: 'another-key-9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a' } });
-    await linkDirect(other.env, t.state, fake, 'm365');
-    expect((await failure(createGraphMailService(t.deps, t.sctx).listFolders())).detail.reason).toBe('relink_required');
+    const { svc, t, fake } = await setup();
+    const other = await restDeps({ env: { LINKED_TOKEN_KEY: 'another-key-9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a' } });
+    await linkRest(t, fake, 'm365', { env: other.env });
+    expect((await failure(svc.listFolders())).detail.reason).toBe('relink_required');
   });
 
   it('every request to Graph is a GET; the client secret is sent only to the token endpoint and never logged', async () => {
-    const { svc, t, fake } = setup();
+    const { svc, t, fake } = await setup();
     withMailbox(fake);
-    await linkDirect(t.env, t.state, fake, 'm365');
+    await linkDirect(t, fake);
     await svc.listFolders();
     const graph = fake.apiRequests('graph.microsoft.com');
     expect(graph.length).toBeGreaterThan(0);
@@ -163,9 +178,9 @@ describe('access to the linked account', () => {
 
 describe('folders', () => {
   it('lists nested folders as paths with their roles and counts', async () => {
-    const { svc, t, fake } = setup();
+    const { svc, t, fake } = await setup();
     withMailbox(fake);
-    await linkDirect(t.env, t.state, fake, 'm365');
+    await linkDirect(t, fake);
     expect(await svc.listFolders()).toEqual([
       { name: 'Inbox', role: 'inbox', messages: 12, unseen: 3 },
       { name: 'Sent Items', role: 'sent', messages: 4, unseen: 0 },
@@ -177,9 +192,9 @@ describe('folders', () => {
 
 describe('search', () => {
   async function linked() {
-    const s = setup();
+    const s = await setup();
     withMailbox(s.fake);
-    await linkDirect(s.t.env, s.t.state, s.fake, 'm365');
+    await linkDirect(s.t, s.fake);
     return s;
   }
 
@@ -274,9 +289,9 @@ describe('search', () => {
 
 describe('reading', () => {
   async function linked() {
-    const s = setup();
+    const s = await setup();
     withMailbox(s.fake);
-    await linkDirect(s.t.env, s.t.state, s.fake, 'm365');
+    await linkDirect(s.t, s.fake);
     s.fake.route('graph.microsoft.com', new RegExp(`^/v1\\.0/me/mailFolders/${INBOX_ID}$`), () => json(200, { displayName: 'Inbox' }));
     return s;
   }

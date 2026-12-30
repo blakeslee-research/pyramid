@@ -29,23 +29,23 @@
     "bindings": [{ "name": "STATE", "class_name": "BridgeState" }],
     "code_update_strategy": { "mode": "immediate" }
   },
+  "ai": { "binding": "AI" },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BridgeState"] }],
   "ratelimits": [
     { "name": "RL_MCP", "namespace_id": "745797", "simple": { "limit": 120, "period": 60 } },
     { "name": "RL_AUTH", "namespace_id": "753996", "simple": { "limit": 30, "period": 60 } }
   ],
   "triggers": { "crons": ["17 3 * * *"] },
-  // Secrets (set with `wrangler secret put`, never listed here): APPLE_APP_PASSWORD, SETUP_TOKEN; for linked work
-  // accounts also LINKED_TOKEN_KEY and M365_CLIENT_SECRET and/or GMAIL_CLIENT_SECRET (docs/DEPLOY.md, "Work mail accounts").
+  // Secrets (set with `wrangler secret put`, never listed here): APPLE_APP_PASSWORD, SETUP_TOKEN; for Google and Microsoft
+  // accounts also LINKED_TOKEN_KEY (their apps' client secrets are entered on the owner panel and stored sealed).
   "vars": {
     "PUBLIC_HOSTNAME": "pyramid-mcp.dev",
     "MAIL_ADDRESS": "andrew@blakeslee.me",
     "IMAP_USERNAME": "",
     "DAV_USERNAME": "andrew@blakeslee.me",
     "OWNER_TIMEZONE": "America/Los_Angeles",
-    // Empty = nobody: every email the agent writes is saved as a draft for you to review. Add exact addresses
-    // (comma-separated) only for recipients the agent may email directly.
-    "OUTBOUND_ALLOWLIST": "",
+    // The send allowlist and the writable shared calendars are set on the owner panel (Policy). Until one is set, every
+    // email the agent writes is saved as a draft for you to review.
     "CAP_MAIL_READ": "true",
     "CAP_MAIL_WRITE": "true",
     "CAP_MAIL_SEND": "true",
@@ -53,7 +53,6 @@
     "CAP_CALENDAR_WRITE": "true",
     "CAP_CONTACTS_READ": "true",
     "CAP_CONTACTS_WRITE": "true",
-    "CALENDAR_WRITE_SHARED": "",
     "OAUTH_CLIENT_MODE": "own",
     "OAUTH_EXTRA_REDIRECT_URI": "",
     "IP_ALLOWLIST_MODE": "enforce",
@@ -66,15 +65,9 @@
     //   LIMIT_CONTACT_WRITES_PER_DAY (0–1000), LIMIT_DELETES_PER_DAY (0–100: event and contact deletions).
     "IMAP_MAX_CONNECTIONS": "2",
     "MAILBOX_OVERRIDES": "",
-    // Linked work mail accounts, read-only (docs/DEPLOY.md, "Work mail accounts"). Off until you fill these in, set the
-    // secrets, deploy, link the account on the owner page and switch its CAP_*_MAIL_READ to "true".
-    "CAP_M365_MAIL_READ": "false",
-    "M365_MAIL_ADDRESS": "",
-    "M365_TENANT_ID": "",
-    "M365_CLIENT_ID": "",
-    "CAP_GMAIL_MAIL_READ": "false",
-    "GMAIL_ADDRESS": "",
-    "GMAIL_CLIENT_ID": "",
+    // Google and Microsoft accounts, their apps, switches, allowlists and daily limits are managed on the owner panel.
+    // Break-glass: "off" ignores everything stored there (deployment values only, no panel accounts).
+    "PANEL_SETTINGS": "on",
     "BRIDGE_DISABLED": "false"
   }
 }

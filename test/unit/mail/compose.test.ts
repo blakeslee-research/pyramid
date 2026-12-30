@@ -291,3 +291,45 @@ describe('SEC-44: header injection through a hostile original', () => {
     expect(fwd).toContain('Subject: Fwd: Quarterly report Bcc: attacker@example.net\r\n');
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S2, review finding C-1: the REST send recipes (graph-sendmail, gmail-send) take the recipients from the To, Cc and Bcc
+// HEADERS of the submitted message, so their send form keeps the Bcc header (sendBccHeader). SMTP (iCloud) never does:
+// without the option the bytes are exactly what they always were.
+
+describe('sendBccHeader: the Bcc header in the send form of a REST recipe only', () => {
+  const IN = (over: Partial<ComposeInput> = {}): ComposeInput => base({ cc: ['cc@example.org'], bcc: ['hidden@example.org', 'Also@Example.org'], ...over });
+
+  it('with the option, a send-mode message writes Bcc in the draft position, with exactly the bcc part of the envelope', () => {
+    const r = composeMessage(IN({ sendBccHeader: true }));
+    const { head } = split(r.bytes);
+    expect(headerNames(head)).toEqual(['From', 'To', 'Cc', 'Bcc', 'Subject', 'Date', 'Message-ID', 'MIME-Version', 'Content-Type', 'Content-Transfer-Encoding']);
+    expect(head).toContain('Bcc: hidden@example.org, also@example.org\r\n');
+    // The envelope (what the gate decides on) is unchanged, and its Bcc part is exactly what the header names.
+    expect(r.envelopeRecipients).toEqual(['friend@example.org', 'cc@example.org', 'hidden@example.org', 'also@example.org']);
+    expect(composeMessage(IN()).envelopeRecipients).toEqual(r.envelopeRecipients);
+    // Still a send form: no X-Generated-By (a draft's mark), so the draft inspectors never take it for a draft.
+    expect(headerNames(head)).not.toContain('X-Generated-By');
+  });
+
+  it('without the option (SMTP, iCloud) the send form has no Bcc header and its bytes equal the option set to false', () => {
+    const plain = composeMessage(IN());
+    expect(headerNames(split(plain.bytes).head)).not.toContain('Bcc');
+    expect(dec.decode(plain.bytes)).not.toContain('hidden@example.org');
+    for (const off of [false, undefined, 'true' as unknown as boolean, 1 as unknown as boolean]) {
+      expect(composeMessage(IN({ sendBccHeader: off })).bytes).toEqual(plain.bytes);
+    }
+  });
+
+  it('the option changes the send form by exactly one header line, and a draft not at all', () => {
+    const plain = dec.decode(composeMessage(IN()).bytes);
+    const kept = dec.decode(composeMessage(IN({ sendBccHeader: true })).bytes);
+    expect(kept).toBe(plain.replace('Subject: ', 'Bcc: hidden@example.org, also@example.org\r\nSubject: '));
+    expect(composeMessage(IN({ mode: 'draft', sendBccHeader: true })).bytes).toEqual(composeMessage(IN({ mode: 'draft' })).bytes);
+  });
+
+  it('no Bcc recipient: no Bcc header either way', () => {
+    const r = composeMessage(base({ sendBccHeader: true }));
+    expect(r.bytes).toEqual(composeMessage(base()).bytes);
+  });
+});

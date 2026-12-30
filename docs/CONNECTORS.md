@@ -219,7 +219,7 @@ instead of `http`.
 | Field | Meaning |
 |---|---|
 | `name` | unique in the manifest (`/^[a-z][a-z0-9-]{0,39}$/`); what `h.http({ route })` names and logs show |
-| `method` | `GET`, `POST`, `PATCH`, `PUT`, `DELETE`, `PROPFIND`, `REPORT` (POST compiles on no route today) |
+| `method` | `GET`, `POST`, `PATCH`, `PUT`, `DELETE`, `PROPFIND`, `REPORT`. A POST compiles only on a `bearer` endpoint, as an inspected write route with a `bodyType` (section 8.1); a PATCH on a `bearer` endpoint only for the flag-only inspector; PUT and DELETE never compile on a `bearer` endpoint |
 | `path` | a regular-expression source matched against the whole percent-encoded path; starts with `/`; `^`/`$` are added; no lookaround, no alternation at top level, no unnamed groups |
 | `class` | `'read'` or `'write'`; PUT, PATCH, DELETE, POST must be `'write'`; writes exist only while the binding is writable |
 | `query` | `{ allowed: [...] }`: the only query keys the route accepts (`/^[A-Za-z0-9$_.~-]{1,64}$/`); a route with no `query` accepts no `?`; never `sendUpdates`/`sendNotifications` or a method-override key |
@@ -227,7 +227,8 @@ instead of `http`.
 | `maxBodyBytes`, `maxResponseBytes` | caps, at most 8 MiB; a route's `maxResponseBytes` may not exceed `limits.maxResponseBytes` (else the manifest does not compile: `response_limit_invalid`); a response over the route's cap is `too_large`, and a route without `maxBodyBytes` allows no body |
 | `item`, `owner` | names of capture groups of `path` (the thing and the collection it lives in) |
 | `snapshot`, `requiresSnapshot`, `overwrites`, `conditional` | the write protections (section 8) |
-| `inspect` | id of a category body inspector run on the request body before it is sent (below) |
+| `inspect` | id of a body inspector run on the request body before it is sent (below); **mandatory on every bearer POST and PATCH** |
+| `bodyType` | `'json'`, `'mime-base64'` or `'empty'`: the body of a bearer write route, which alone fixes its content type (section 8.1); required on every bearer POST and PATCH, refused on every other route |
 | `encodedSlash` | capture names (bearer endpoints only) inside which an uppercase `%2F` is accepted |
 
 Path rules that catch newcomers: bound every capture tightly (`(?<message>[0-9a-f]{6,32})`, never `.*`; a capture may not
@@ -239,8 +240,8 @@ captures, 512 characters of pattern. Pass the query inside `HttpRequest.path` al
 **Limits** (`LimitsDecl`): `concurrency` 1 to 8 (requests in flight; the first to wait is served first), `requestMs`
 at most 30 000 per request, `maxResponseBytes` default route cap at most 8 MiB, `requestsPerCall` 1 to 1 000 (the most
 requests one tool call may have *accepted*; the next is refused `internal{route_refused}`, rule `requests_capped`;
-size it to the worst case of your longest tool, as `graph-mail` does with 66 and `gmail-mail` with 52 and a comment
-showing the sum), and for IMAP `imapLeases` (1 to 3) and `loginsPerMinute` (at most 20). Settings may only lower them.
+size it to the worst case of your longest tool, as `graph-mail` does with 290 and `gmail-mail` with 160 and a comment
+showing the sum, the mail filter's `describe` reads included, section 6.6), and for IMAP `imapLeases` (1 to 3) and `loginsPerMinute` (at most 20). Settings may only lower them.
 Mind the kit when you size `requestsPerCall`: its cases chain several methods over **one** handles instance (one
 "call"), so they need more than any single tool. `mail.core.canary` lists, resolves, searches twice and fetches four
 messages in one call; `mail.core.roles` lists and resolves all six roles. A connector whose listing takes two pages sends
@@ -252,8 +253,9 @@ toy connector needed 24; write the kit's worst case in the comment too).
 **Snapshot and inspector declarations.** A route with `snapshot: { owner: 'path' | { json: '/pointer' }, etag: 'header' |
 { json: '/pointer' }, parse?: '<inspector id>' }` is a read GET whose response the handle *records* for the call;
 `parse` names the category inspector whose parser reads the body. `inspect: '<id>'` names an inspector the category
-registry holds (`INSPECTORS` in `src/gateway/inspect.ts`: `ics-participants` for calendar, `vcard-contact` for contacts;
-none for mail yet). An inspector is a category's pure function that approves or refuses an outgoing body (for
+registry holds (`INSPECTORS` in `src/gateway/inspect.ts`: `ics-participants` for calendar, `vcard-contact` for contacts, and for the
+two REST mail connectors the six of section 8.1: `graph-flags-patch`, `graph-move`, `graph-draft-mime`, `gmail-modify`,
+`gmail-draft-create`, `gmail-empty-body`; none for iCloud mail). An inspector is a category's pure function that approves or refuses an outgoing body (for
 example, refusing an ICS write that adds an attendee the gate did not approve). A route that names an unknown inspector
 is refused. A connector cannot add one: an inspector is core-reviewed category code.
 
@@ -278,7 +280,9 @@ binding per tool call, and the handles end with the call (a later use is `intern
 `h.http` checks, in this order, and every refusal reaches no network and no storage: the request is read once (an accessor
 property is refused unrun); the route checker (unknown route, wrong method, path not matching, query key not listed,
 header not listed, body over the cap, host not declared) → `internal{route_refused | host_refused | gate_missing}`;
-a write route when the binding is not writable → `disabled{read_only}`, and in a read call → `internal{route_refused}`;
+a write route when the binding is not writable → `disabled{read_only}`, and in a read call → `internal{route_refused}`; for a
+REST mail call also a write route outside the **tool's own set of write routes**, or sent while the **write gate** is closed
+(from any method but `update` and `saveDraft`) → `internal{route_refused}` (section 8.1);
 the snapshot binding (section 8) → `internal{snapshot_missing | backup_missing}`; the route's inspector; the transport
 (only `bearer` and `basic`); the `requestsPerCall` ceiling; a concurrency slot, then the deadline
 (`upstream_unavailable{deadline}`); the send, using the *checker's* URL, headers and body, never your originals; then the
@@ -297,7 +301,7 @@ result must parse as, whether the method may be absent, and the capability witho
 
 | Category | Required methods | Optional (a read-only connector omits them) |
 |---|---|---|
-| mail | `listContainers`, `resolveContainer`, `search`, `fetchMessage` | `update`, `saveDraft` (needs `mail.draft`), `saveSentCopy` (needs `mail.sentCopy.client`), `threadRef` |
+| mail | `listContainers`, `resolveContainer`, `search`, `fetchMessage` | `update`, `saveDraft` (needs `mail.draft`), `saveSentCopy` (needs `mail.sentCopy.client`), `threadRef`, `describe` (section 6.6; a mail connector that is wired should have it) |
 | calendar | `listCalendars`, `containerOf`, `probeCalendar`, `queryEvents`, `snapshot` | `createEvent`, `putEvent`, `deleteEvent` |
 | contacts | `book`, `listCards`, `multiget`, `snapshot` | `createCard`, `putCard`, `deleteCard` |
 
@@ -377,8 +381,65 @@ connector uses (the toy connector, `test/fixtures/toy-connector/index.ts`, does 
   receivedAt, flags } }` (the `rebuilt` form needs the provider's structured JSON; a connector without one refuses a message above
   `KIT_LIMITS.fullParseMaxBytes`, e.g. `too_large{reason:'message_too_large'}`, rather than reading it); for `attachment`,
   `{ mode: 'attachment', bytes, sizeBytes }`, after `too_large{limit: KIT_LIMITS.fullParseMaxBytes}` for a larger one with no
-  body read (`mail.core.attachment-too-large` counts body requests); `original` is the bare `internal`. Read the size first (a
-  metadata route), so a too-large message costs no body read.
+  body read (`mail.core.attachment-too-large` counts body requests); `original` (a reply's or forward's source, since S2) is
+  `{ mode: 'original', bytes, sizeBytes }` from the raw form alone, with `not_found{field: 'replyToId' | 'forwardId'}` when the
+  message is gone. Read the size first (a metadata route), so a too-large message costs no body read.
+- **`update`, `saveDraft` and `threadRef`** (a REST connector that writes, section 8.1): `update(ids, change, o)` returns one
+  verdict per id in order (`ok`, `newLocal`, an error code), stopping at the first fatal failure, which it also reports as
+  `firstFatal`; `saveDraft(message, o)` returns the created draft's local id; `threadRef(id)` (Gmail only) returns the
+  original's `threadId`.
+
+### 6.6 The owner's mail filter: `describe`, containers and search folders
+
+The owner can hide mail from the agent (contracts C§31). The filter is the core's, wrapped around your checked connector:
+**a connector never decides visibility** and imports nothing from `src/gateway/mail-filter/`. What it must supply is the truth
+about where a message is and what a listing shows of it.
+
+**`describe(ids, { snippets, mode, field? })`** (optional in the interface, needed by any connector the live path calls).
+It answers one item per id, in the order asked: `{ local, found: true, envelope }` or `{ local, found: false, error:
+'not_found' | 'stale_id', reason?: 'mailbox' }`. Rules:
+
+- the envelope is **the very one your `search` lists** for that message, field for field (build both with one function), with
+  the snippet source only when `snippets`; the filter judges a read by id by it, so a difference is a hole;
+- read only: no write, no body beyond the snippet's source, the same for every `mode`;
+- a message that is not there is an item, never a throw (and writes no `status` event); any other failure (a refused
+  request, a broken connection, a malformed answer) is thrown, so nothing is judged that was not read;
+- check every id before the first request, and keep to `limits.concurrency`;
+- it names no input field in its errors, so it needs no `errorFields` entry, and it declares no capability.
+
+A connector **without** `describe` still works with no filter, and its searches are filtered, but under a filter every call
+by id (read, attachment, reply, forward, update) answers "could not be checked".
+
+**Containers.** `envelope.containers` must hold every container of the message that your listing can name. Declare
+`mail.containers.labels` in `baseCapabilities` (not only from a probe: the core reads the declaration) **only** if a message can be in several containers, some never listed
+(Gmail); list every one, up to 50 (a list at the cap is treated as cut, and matches every folder block rule). **Without that
+capability a message is in exactly one folder**, and under a folder block rule (or an allow list made only of folder rules) a
+message whose container the listing does not hold is **hidden**, an IMAP id in an unlisted mailbox answers as a missing
+mailbox, and a resolved unlisted folder does not exist. So a listing that stops early (depth, count, a stale cache) hides
+mail rather than showing it.
+
+**Views.** A container that holds no message of its own but shows those of others must be marked: `kind: 'virtual'`
+(Gmail's All Mail, Archive) or `searchFolder: true` (Graph's saved searches). It is left out of a message's folders, and under
+such a folder policy a search of a search folder returns nothing. **The generic `imap` connector does not yet mark the
+`\All` and `\Flagged` mailboxes (RFC 6154); it must before a generic IMAP account is wired**, or a search of them would show
+mail from a blocked folder. iCloud has neither.
+
+**Before any further mail provider is wired** (a precondition, not a later clean-up): `src/gateway/mail-filter/missing.ts`
+knows the connector ids by name, so a new IMAP-based connector under a new id would not get the unlisted-mailbox rule until
+it is added there; and a generic IMAP account first needs the search-folder marker on its `\All` and `\Flagged` mailboxes
+(above).
+
+**Missing answers.** Hidden must look exactly like missing, so what each connector answers for an absent message or folder
+is a table (`MAIL_MISSING_ANSWERS` in the mail `conformance.ts`, restated in `src/gateway/mail-filter/missing.ts`), which the
+cases `mail.fetch.missing-answers` and `mail.http.missing-answers` compare with the connector. **A new mail connector id is a
+core change in that file**: `MailFilterConnectorId`, the missing answers, whether it is IMAP (`isImapConnector`, which also
+gates the unlisted-mailbox rule; a preset over `imap` under a new id is not recognised by it today) and, for a REST one, what
+a filtered search costs (`searchCost`), so that refills stay under `requestsPerCall`.
+
+**Request ceilings.** Under a filter an update makes one `describe` read per id before its first write. That is why
+`graph-mail`'s ceiling is **290** (was 240): a 50-id update to a folder named by path measures 283 requests (the manifest
+sums 284: a fresh listing 67, the destination 67, 50 describe reads, 100 writes; plus 6 spare). `gmail-mail` stays at 160
+(151 for the same call).
 
 ## 7. Errors and `statusToError`
 
@@ -419,10 +480,10 @@ hints), and write a `status` log event first; use it only for the provider that 
 
 ## 8. Writes: snapshots, backups, conditional requests
 
-Today writes exist for **DAV and IMAP only**. A mail connector has no write route (the manifest scan flags any non-GET
-route on a mail declaration), and a `bearer` endpoint can list no caller header, so no PUT, PATCH or DELETE compiles on
-one and no POST compiles anywhere. IMAP writes go through a write session (`update`, `saveDraft`, `saveSentCopy`). REST
-writes arrive with P9, with their own reviewed rules.
+Writes exist for **DAV, IMAP and, since S2, the two REST mail connectors** (Microsoft Graph and Gmail). A `bearer` endpoint
+lists no caller header, so a DAV-style PUT, PATCH or DELETE with a precondition header never compiles on one; REST writes
+follow their own reviewed rule instead (section 8.1). IMAP writes go through a write session (`update`, `saveDraft`,
+`saveSentCopy`). No connector has a send route: sending is always the core's recipe.
 
 A DAV write (from `src/connectors/caldav/manifest.ts`) is protected by its declaration, and the route compiler refuses a
 destructive route that lacks the protection:
@@ -443,6 +504,81 @@ destructive route that lacks the protection:
 
 Mail's `update` over IMAP needs no snapshot (flag changes and moves are what the session records), and the `mail` category's
 backup strategy is `none`.
+
+### 8.1 Bearer write routes (REST mail: Graph and Gmail)
+
+A REST connector writes through `h.http` over a **bearer** endpoint, under a rule of its own (the reviewed bearer write rule;
+`src/gateway/routes.ts`, security rule SEC-123). **How to declare a write route:**
+
+```ts
+{
+  name: 'message-move', method: 'POST', class: 'write',
+  path: "/v1\\.0/me/messages/(?<message>[A-Za-z0-9._~%!*'()-]{1,1536})/move",
+  encodedSlash: ['message'],
+  bodyType: 'json',                 // required: 'json' | 'mime-base64' | 'empty'
+  inspect: 'graph-move',            // required: a registered inspector's id
+  maxBodyBytes: 4_096,              // required for json and mime-base64, forbidden for empty
+  maxResponseBytes: 4_194_304,
+}
+```
+
+- **Method.** POST or PATCH only. A **PATCH** must name a flag-only inspector (today only `graph-flags-patch`:
+  `patch_route_not_flag_only`). **PUT and DELETE never compile** on a bearer endpoint (`bearer_method_forbidden`), so nothing
+  is replaced or deleted through a provider API: trash is a move, drafts are create-only.
+- **`class: 'write'`, `bodyType` and `inspect` are mandatory** (`route_class_mismatch`, `body_type_missing`,
+  `write_route_uninspected`; `bodyType` on any other route is `body_type_unexpected`). The body kind alone fixes the content
+  type the request carries (`json` as `application/json`, `mime-base64` as `text/plain`, `empty` with none), because a bearer
+  route lists no caller header: **a connector can choose neither a content type nor any header**. A `json` or `mime-base64`
+  route sent without a body is refused (`body_missing`); an `empty` route takes no body at all.
+- **The inspector is core code, not yours.** The registry (`INSPECTORS`, `src/gateway/inspect.ts`) holds six for REST mail, each
+  pure and synchronous, each refusing everything outside a closed list over **canonical** JSON (no duplicate keys, whitespace
+  or alternative spellings): `graph-flags-patch` (`isRead` and a nested `flag.flagStatus` only), `graph-move` (`inbox`,
+  `archive`, `deleteditems`, `junkemail` or an opaque folder id; never `drafts`, `sentitems` or `outbox`), `graph-draft-mime`,
+  `gmail-modify` (`INBOX`, `UNREAD`, `STARRED` and user labels; never `SENT`, `DRAFT`, `TRASH`, `SPAM`, `CHAT`, `IMPORTANT`),
+  `gmail-draft-create` and `gmail-empty-body`. A route naming an inspector the registry lacks is refused; you cannot add one
+  (adding a write inspector is core-reviewed work, like the DAV ones, and a reviewer reads it first).
+
+**What the core will and will not let a connector do in a write call.**
+
+- A write route exists only in a **write call of a writable binding**; in a read call it is `internal{route_refused}`, on a
+  read-only binding `disabled{read_only}`.
+- **Per tool:** `mail_draft` and `mail_send` may use only the draft-create route; `mail_update` only the flag, move, modify and
+  trash routes. Any other write route of your declaration is refused (`write_route_not_allowed`) until the core lists it
+  (`REST_WRITE_ROUTES`, `src/gateway/call-context.ts`).
+- **Only from `update` and `saveDraft`.** The core opens a **write gate** while a write-declared method is running; a write
+  route sent from `fetchMessage`, `threadRef`, `resolveContainer` or any read method is refused (`write_gate_closed`). (The gate
+  is a count, as for IMAP sessions.)
+- **Only what the category decided.** For `update`, the category records the message ids it asks you to change and the one
+  destination it resolved (`recordWriteTargets`); the inspectors accept a request only for those messages and that destination
+  (a Graph move to a folder id you read on your own, or a flag-only call that tries to move, is refused). The rule **fails
+  closed**: when no targets were recorded at all, the four update inspectors (`graph-flags-patch`, `graph-move`, `gmail-modify`,
+  `gmail-empty-body`) refuse every request, as they do when the recorded set does not contain the message. Your `update`
+  therefore gets the destination as `moveTo` and must send exactly what was asked.
+- **A draft must be a message the call composed.** `saveDraft(message)` sends the bytes of the composed draft-mode message and
+  nothing else (Graph: base64 MIME; Gmail: `{message: {raw, threadId?}}`); `graph-draft-mime` and `gmail-draft-create` compare the
+  body with the call's composed drafts byte for byte, and a Gmail `threadId` must be one your own `threadRef` returned in the
+  call. You never see a send-mode message.
+- **Sends are core-only.** A send is the core's recipe (`graph-sendmail`: create a draft, then send it; `gmail-send`:
+  `messages/send`), declared on the manifest as `send: 'graph-sendmail' | 'gmail-send'` and `sentCopy: 'server'`. **No connector
+  route reaches a send endpoint**, and none may: the egress's method-and-path table (`src/core/egress.ts`) is a second pin that
+  allows each write and send row only with the abilities the core computed for this call, and has no PUT, DELETE, `/sendMail`,
+  `/upload/` or `untrash`.
+- **Retries and outcomes.** Never retry a write. The vault sends a POST or PATCH once (and once more only after a 401) and maps
+  its status (`writeStatusError`, C§29.7); a POST whose result is unknown reaches you as `outcome_unknown`, a failed PATCH or
+  Gmail `modify` or `trash` (idempotent) as `upstream_unavailable`. Let those errors propagate.
+- **Request ceilings.** Size `requestsPerCall` for the longest write call (`graph-mail` 290, `gmail-mail` 160, each with its
+  arithmetic in the manifest; the mail filter's reads are part of it, section 6.6).
+
+**The conformance kit's write mode.** `handles({ mode: 'write' })` in a case builds a write call of a writable binding, so your
+declaration's write routes reach the scripted provider (`test/kit/fake-http.ts`), which holds **stateful mailboxes** the case
+inspects afterwards (`world.messageState(id)`, `world.createdDrafts()`, `world.moveIssuesNewIds()`, `world.dropRole(role)`).
+`world.composeDraft(rawMime)` registers a draft-mode message as the call composed it (what `ctx.compose` does in production), so
+the draft inspectors accept exactly those bytes. The kit's write mode also records write targets as the category does (`ctx.recordWriteTargets`), because the recorded-target rule **fails closed**: the four update inspectors (`graph-flags-patch`, `graph-move`, `gmail-modify`, `gmail-empty-body`) refuse a request when no targets were recorded at all, as well as when the recorded set does not contain the message. The write cases of the HTTP world, run for every bearer declaration, are
+`mail.http.update-flags`, `update-move`, `update-trash`, `update-archive`, `update-archive-missing`, `update-protected`,
+`update-partial`, `write-read-call`, `write-status-mapping`, `write-outcome-unknown`, `save-draft`, `save-draft-refused` and
+`thread-ref`, plus `mail.http.original` (reading a reply's or forward's source). They assert the exact write requests (route,
+method, body kind, body) and the provider's state afterwards. A read-only connector skips them with a stated reason (the toy
+connector's `SKIPPED` table does).
 
 ## 9. Logging through the handle
 
@@ -487,9 +623,13 @@ The world is chosen from your declaration (`worldOf`):
 
 | World | Chosen when | Serves | Cases |
 |---|---|---|---|
-| `imap` | `egress.imap` declared | `ScriptedImapServer` (`test/kit/scripted-imap-server.ts`) over the category fixtures | the kit's 2 + `mail.core.*` (12) + the 61 IMAP-tagged mail cases |
-| `http` | an HTTP endpoint with `auth: 'bearer'` | `ScriptedHttpServer` (`test/kit/fake-http.ts`) behind a bearer transport | the kit's 2 + `mail.core.*` (12) + `mail.http.*` (17) |
+| `imap` | `egress.imap` declared | `ScriptedImapServer` (`test/kit/scripted-imap-server.ts`) over the category fixtures | the kit's 2 + `mail.core.*` (13) + the 61 IMAP-tagged mail cases, `mail.describe.missing` and `mail.fetch.missing-answers` |
+| `http` | an HTTP endpoint with `auth: 'bearer'` | `ScriptedHttpServer` (`test/kit/fake-http.ts`) behind a bearer transport | the kit's 2 + `mail.core.*` (13) + `mail.http.*` (32: the reads, since S2 the write cases of section 8.1, and `describe` and `missing-answers`) |
 | `dav` | calendar or contacts, HTTP `basic` endpoint | `ScriptedDavWorld` (`test/kit/scripted-dav-world.ts`) | the kit's 2 + the calendar (`cal.*`) or contacts suite |
+
+The mail filter's cases are numbers **104 to 108** of the mail suite (108 in all): `mail.core.describe`, `mail.describe.missing`
+and `mail.http.describe` are about the optional `describe` and are skipped by the runner, saying so, for a connector without it
+(nothing to list in `notApplicable`); `mail.fetch.missing-answers` and `mail.http.missing-answers` run for every connector.
 
 A case tagged for another world is not registered at all (no test, no verdict). The suites assert, in every category:
 the connector is created without I/O; every request names a declared route; in a read call no write route is sent and no write
@@ -597,12 +737,14 @@ cannot pass them, and `notApplicable` cannot skip them (section 10.3). The templ
    case cannot be dropped silently, and that every verdict passes. A reviewer reads `SKIPPED` first (checklist item 12).
 
 The kit's generic checks (handles ended, results plain data, no canary in logs or errors) still run around every case. Remove a `SKIPPED`
-entry as soon as the connector makes the case pass. With real data and an API as in part 1, all 12 `mail.core.*` cases run, and of
-the 17 `mail.http.*` cases `original-refused`, `no-token`, `header-canary` and `slow-deadline` do: 16 of 29 (the toy connector's
-count). The other 13 stay skipped whatever you do, because they pin the scripted Gmail or Graph API itself (its paths, its route
-names such as `labels`, its rebuilt form) or the linked mapping (`linkedStatusError`'s `gmail_status`, `gmail_malformed`); a
-connector of another API passes them only once the kit has a provider for it (section 15). Your own cases cover what those pin
-(status mapping through `statusToError`, paging, the fetch forms).
+entry as soon as the connector makes the case pass. With real data and an API as in part 1, 12 of the 13 `mail.core.*` cases run
+(`mail.core.describe` too once you implement `describe`), and of the 32 `mail.http.*` cases `no-token`, `header-canary` and
+`slow-deadline` do: 15 of 45 for the toy connector, which has no `describe` (two cases skipped by the runner). The other 28 are
+in its `SKIPPED` table and stay there whatever you do: 13 pin the scripted Gmail or Graph API itself (its paths, its route names such as `labels`, its
+rebuilt form) or the linked mapping (`linkedStatusError`'s `gmail_status`, `gmail_malformed`), and 15 are the write cases,
+`mail.http.original` of section 8.1 and `mail.http.missing-answers`, which a read-only connector (no `update`, `saveDraft` or `threadRef`; no `mail.update.move` or
+`mail.draft` capability) has nothing to run; a connector of another API passes the first 13 only once the kit has a provider for it
+(section 15). Your own cases cover what those pin (status mapping through `statusToError`, paging, the fetch forms).
 
 ## 11. The source rules C0 to C17
 
@@ -672,6 +814,8 @@ four edits besides its two files: `CONNECTOR_BASES` in the registry, the same in
 `scan-lib.ts`, and the lists in `manifest-scan.test.ts`.
 
 A preset adds no behaviour: if a server needs different code (not different hosts and settings), it is a new connector.
+A mail preset over `imap` inherits `describe`; before one is wired, read the last two points of section 6.6 (views, and the
+filter's table of connector ids).
 
 ## 13. Registering a connector, and deploying
 
@@ -707,11 +851,16 @@ Before accepting a connector, check each of these in the diff:
 2. **Hosts**: each fixed host is the provider's own and is pinned in `core/egress.ts`; no `setting` host that bypasses the owner-host rules.
 3. **Routes**: the exact inventory of what the code sends, no more; every capture tightly bounded; every `query.allowed` key is used
    and none is `sendUpdates`; every route has `maxResponseBytes` sized to what it returns.
-4. **No forbidden reach**: no route to send, permanent delete, settings, rules, filters, forwarding, sharing; a mail connector has only GET.
+4. **No forbidden reach**: no route to send, permanent delete, settings, rules, filters, forwarding, sharing; a REST mail connector's
+   write routes are only the draft, move, flag, label and trash routes of section 8.1 (no PUT, DELETE, `/sendMail`, `/upload/`, `untrash`).
 5. **Writes** (DAV): create is `conditional: 'create'`; overwrite and delete are snapshot-bound, `overwrites`, `conditional: 'match'`; a
-   participant- or contact-bearing write has its inspector; nothing is retried.
+   participant- or contact-bearing write has its inspector; nothing is retried. **Writes** (REST, bearer): every POST and PATCH has
+   `class: 'write'`, a `bodyType` and a registered inspector (a PATCH the flag-only one); the tool's route set in `REST_WRITE_ROUTES`
+   lists it; `update` and `saveDraft` send only what the category asked and composed; no send route; the write cases of the kit pass.
 6. **Limits**: `requestsPerCall` equals the worst case of the longest tool, with the arithmetic in a comment; `concurrency` matches the real fan-out.
-7. **Capabilities**: each claimed one is implemented; each optional method present is backed by a claim; nothing claimed is untested.
+7. **Capabilities**: each claimed one is implemented; each optional method present is backed by a claim (`describe` and `threadRef`
+   need none); nothing claimed is untested. **Mail filter** (section 6.6): `describe` gives the search's envelope; `mail.containers.labels`
+   only for real labels; views marked; the connector id known to `missing.ts`.
 8. **Errors**: only vocabulary codes and reasons; `statusToError` (or `linkedStatusError` for its own provider) on every non-2xx; no upstream
    text, id or header in any error or log; a 429 maps to `rate_limited`; `field` only where the method's argument is that field.
 9. **DTOs**: `null` where the upstream cannot say; no invented values; ids pass `asLocal`/`packLocal`; ids are deterministic and fit 1 000 characters.
@@ -725,10 +874,12 @@ Before accepting a connector, check each of these in the diff:
 
 ## 15. What the code does not support yet
 
-State of the tree on 2026-11-17, so nobody builds on something that is not there:
+State of the tree on 2026-11-18 (S2), so nobody builds on something that is not there:
 
-- **REST writes.** No POST, PUT, PATCH or DELETE route compiles on a `bearer` endpoint (a bearer endpoint may list no caller header; no POST
-  route compiles at all). REST connectors are read-only until P9.
+- **REST writes (built, S2; section 8.1).** On a `bearer` endpoint a POST or PATCH compiles as an inspected write route with a `bodyType`; PUT
+  and DELETE never compile. **Not supported:** a send route in any connector (sends are the core's recipes), a new write inspector from a
+  connector (core-reviewed work), a PUT (so no draft update and no upload session), a DELETE, attachments in composed mail, and any write
+  route of a provider other than Graph and Gmail until the kit has a provider for it. A DAV write is unchanged.
 - **New OAuth providers and hosts.** `provider` is `'microsoft' | 'google'`; the bearer transport is the token vault's for those two, and a fixed host
   must be pinned in `src/core/egress.ts`. A REST connector for another vendor needs core changes first.
 - **The HTTP conformance world scripts exactly two providers**: Graph for `microsoft`, Gmail for `google` (`httpProviderOf` throws for any other
@@ -748,3 +899,5 @@ State of the tree on 2026-11-17, so nobody builds on something that is not there
   `ToolLog` (`log.line`, a closed vocabulary of level, event, `upstream`, `decision` and `reason`); the former `MailOpsTrace` and its calendar and contacts
   counterparts are gone. It is core and category code, not a connector concern.
 - **Arbitrary account binding** (P8): connectors are chosen from fixed tables today (section 13, step 5).
+- **The mail filter and a generic IMAP account** (F1, section 6.6): `\All` and `\Flagged` are not yet marked as views, and
+  `missing.ts` knows the four mail connector ids only. The calendar and contacts categories have no filter.

@@ -36,11 +36,17 @@
 // → `graph-mail`/`graph`; 'gmail' → `gmail-mail`/`gmail`. Anything else → `connector_unknown` (egress refuses it anyway).
 //
 // EXCLUDED, deliberately (core OAuth traffic, not connector routes; they never go through connector handles):
-//  - linkedFetch to the token targets 'm365-token' and 'google-token' (refresh and code grants): told apart by the
-//    closed `target` argument.
-//  - The linking flow's identity reads (gateway/oauth/providers.ts tokenIdentity): told apart by the exact (target,
-//    path) pairs below, byte-equal. Today they never reach this decorator (the linking flow builds no services); the
-//    exclusion keeps them silent if that changes. Any other /v1.0/me or /gmail/v1/users/me path is still checked.
+//  - linkedFetch to the token and revocation targets 'ms-token', 'google-token' and 'google-revoke' (refresh and code
+//    grants, Google's revocation at account removal): told apart by the closed `target` argument.
+//  - The sign-in flow's identity reads (gateway/oauth/identity.ts identityOf: GRAPH_ME_PATH, GMAIL_PROFILE_PATH): told
+//    apart by the exact (target, path) pairs, byte-equal, taken from that module. Today they never reach this decorator
+//    (the sign-in flow builds no services); the exclusion keeps them silent if that changes. Any other /v1.0/me or
+//    /gmail/v1/users/me path is still checked.
+//  - S2: every API request that is not a GET (the bearer writes: a connector's POST or PATCH write route, and the core's
+//    send recipes). The enforcing handle already checked a connector's write against its route and inspector before the
+//    vault sent it, the core's sends are not connector routes at all, and the egress pins every write by method, path and
+//    the call's abilities; observing them would only log noise (a send would read as route_unmatched). They pass
+//    through untouched, with no line.
 //
 // WHAT AN OBSERVATION PREDICTS (the closed OBSERVATION_CODES):
 //  - route_unmatched: no route of the endpoint with the request's method accepts it (`code` = the most specific
@@ -63,6 +69,7 @@ import {
   REFUSAL_RULES, type RouteMatch, type RouteRefusal, TARGET_RULES,
 } from './routes';
 import { CONNECTOR_DECLS } from './registry';
+import { GMAIL_PROFILE_PATH, GRAPH_ME_PATH } from './oauth/identity';
 
 // =====================================================================================================================
 // Vocabularies
@@ -87,12 +94,12 @@ export const LINKED_CONNECTORS: Readonly<Record<'graph' | 'gmail', { readonly co
     graph: Object.freeze({ connector: 'graph-mail', endpoint: 'graph' } as const),
     gmail: Object.freeze({ connector: 'gmail-mail', endpoint: 'gmail' } as const),
   });
-/** Linked targets that are core OAuth traffic (token grants): never checked. */
-export const EXCLUDED_LINKED_TARGETS: readonly string[] = Object.freeze(['m365-token', 'google-token']);
-/** The linking flow's identity reads (providers.ts tokenIdentity), byte-exact: never checked. */
+/** Linked targets that are core OAuth traffic (token grants, Google's revocation): never checked. */
+export const EXCLUDED_LINKED_TARGETS: readonly string[] = Object.freeze(['ms-token', 'google-token', 'google-revoke']);
+/** The sign-in flow's identity reads (identity.ts identityOf), byte-exact: never checked. */
 export const EXCLUDED_IDENTITY_READS: Readonly<Record<'graph' | 'gmail', string>> = Object.freeze({
-  graph: '/v1.0/me?$select=mail,userPrincipalName',
-  gmail: '/gmail/v1/users/me/profile',
+  graph: GRAPH_ME_PATH,
+  gmail: GMAIL_PROFILE_PATH,
 });
 
 const METHODS: ReadonlySet<string> = new Set(['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'PROPFIND', 'REPORT']);
@@ -422,6 +429,9 @@ export function checkedEgress(egress: Egress, opts: CheckedEgressOptions): Egres
   const linkedFacts = (req: LinkedHttpRequest): Facts | Line | null => {
     const target = req.target as unknown;
     if (typeof target === 'string' && EXCLUDED_LINKED_TARGETS.includes(target)) return null;
+    // S2: a bearer write (any method but GET) is not observed (see the header).
+    const method = req.method as unknown;
+    if (method !== undefined && method !== 'GET') return null;
     if (typeof target !== 'string' || !own(LINKED_CONNECTORS, target)) return { reason: 'connector_unknown', method: 'GET' };
     const path = req.path as unknown;
     if (path === EXCLUDED_IDENTITY_READS[target as 'graph' | 'gmail']) return null;

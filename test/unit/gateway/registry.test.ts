@@ -19,7 +19,7 @@ import { LISTING_BODY, multigetBody } from '../../../src/protocols/dav/carddav';
 import { LIMITS } from '../../../src/core/limits';
 import type { ConnectorManifestDecl, HttpEndpoint, RouteSpec } from '../../../src/gateway/contract';
 import { CONNECTOR_BASES, CONNECTOR_DECLS } from '../../../src/gateway/registry';
-import { LINKED_SCOPES } from '../../../src/gateway/oauth/providers';
+import { requestedScopes, requiredScopes } from '../../../src/gateway/oauth/providers';
 import { CALENDAR_PROPFIND_BODY, calendarQueryBody } from '../../../src/protocols/dav/caldav';
 import { DISCOVERY_BODIES } from '../../oracle/dav-discovery-head'; // D6c: the discovery module is deleted; the frozen copy's bodies are byte-identical
 
@@ -39,11 +39,12 @@ const SPECS = CONNECTOR_SPECS as unknown as Readonly<Record<string, {
 
 /** Connectors of the provisional table with no declaration in D4c-0 (the calendar REST connectors arrive in P9). */
 const NOT_YET_DECLARED = ['google-calendar', 'graph-calendar'];
-/** Operations the table allows that the D4c-0 declarations do not provide yet: linked mail is read-only until P9. */
-const OPS_NOT_YET_DECLARED: Readonly<Record<string, readonly ('write' | 'send')[]>> = { 'graph-mail': ['write', 'send'], 'gmail-mail': ['write', 'send'] };
+/** Operations the table allows that the declarations do not provide yet. S2 declares the REST mail writes (routes of class write) and
+ *  the core send recipes (`send`), so nothing is missing any more (linked mail was read-only until S2). */
+const OPS_NOT_YET_DECLARED: Readonly<Record<string, readonly ('write' | 'send')[]>> = {};
 /** The inspector ids each category provides (C§5), for `inspect` and `snapshot.parse`. */
 const CATEGORY_INSPECTORS: Readonly<Record<string, readonly string[]>> = {
-  mail: ['graph-message-patch', 'graph-move', 'gmail-modify', 'composed-mime'], calendar: ['ics-participants', 'google-event-json', 'graph-event-json'], contacts: ['vcard-contact'],
+  mail: ['graph-flags-patch', 'graph-move', 'graph-draft-mime', 'gmail-modify', 'gmail-draft-create', 'gmail-empty-body', 'composed-mime'], calendar: ['ics-participants', 'google-event-json', 'graph-event-json'], contacts: ['vcard-contact'],
 };
 /** Today's enforced response caps, from src/core/limits.ts. */
 const RESPONSE_CAPS = [LIMITS.davMaxResponseBytes, LIMITS.linkedJsonMaxBytes, LIMITS.fullParseMaxBytes, LIMITS.linkedRawMaxBytes];
@@ -125,14 +126,17 @@ describe('agreement with the provisional connector table (src/config/connectors.
     }
   });
 
-  it('OAuth scopes equal the scopes today\'s linking flow requests; nothing beyond read', () => {
-    for (const [id, p] of [['graph-mail', 'm365'], ['gmail-mail', 'gmail']] as const) {
+  it('OAuth scopes equal what the sign-in flow requests and what the vault requires, per class (S2: the read set, and the write and send scopes)', () => {
+    // S2 (Run 2): the scopes are per class (plan 3.6). `read` is what a read-only sign-in requests, less the OIDC scopes `openid`
+    // and `profile` (identity, not mail); `write` and `send` are the scopes any one of which the vault accepts for that class.
+    for (const [id, p] of [['graph-mail', 'microsoft'], ['gmail-mail', 'google']] as const) {
       const a = decl(id).auth;
       expect(a.kind).toBe('oauth2');
       if (a.kind !== 'oauth2') continue;
-      expect(a.scopes.read.join(' '), id).toBe(LINKED_SCOPES[p]);
-      expect(a.scopes.write, id).toEqual([]);
-      expect(a.scopes.send, id).toBeUndefined();
+      const readSignIn = requestedScopes(p, { read: true, write: false, send: false }, false).filter((s) => s !== 'openid' && s !== 'profile');
+      expect([...a.scopes.read].sort(), id).toEqual([...readSignIn].sort());
+      expect([...a.scopes.write].sort(), id).toEqual([...requiredScopes(p, 'write')].sort());
+      expect([...(a.scopes.send ?? [])].sort(), id).toEqual([...requiredScopes(p, 'send')].sort());
     }
   });
 
@@ -243,7 +247,18 @@ describe('route specs (C§3 manifest rules; plan §5(e))', () => {
           expect(r.item, at).toBeDefined();
           if (r.snapshot.owner === 'path') expect(r.owner, at).toBeDefined();
         }
-        // A write that replaces or deletes an existing item (PUT If-Match, DELETE) is snapshot-bound and overwriting;
+        // S2 (plan 3.9 compile rule): a write on a BEARER endpoint is a POST or PATCH with a fixed body kind and a
+        // mandatory inspector, no caller header, and never snapshot-bound (nothing it does replaces or deletes an item).
+        const bearer = endpointsOf(d).some((e) => e.auth === 'bearer' && e.routes.includes(r));
+        if (r.class === 'write' && bearer) {
+          expect(['POST', 'PATCH'], at).toContain(r.method);
+          expect(r.inspect, at).toBeDefined();
+          expect(r.bodyType, at).toBeDefined();
+          expect(r.headers ?? [], at).toEqual([]);
+          expect([r.requiresSnapshot ?? false, r.overwrites ?? false], at).toEqual([false, false]);
+          continue;
+        }
+        // A DAV write that replaces or deletes an existing item (PUT If-Match, DELETE) is snapshot-bound and overwriting;
         // creation (PUT If-None-Match) is not.
         if (r.class === 'write') {
           const overwriting = r.method === 'DELETE' || (r.headers ?? []).includes('if-match');
@@ -311,7 +326,8 @@ describe('limits equal today\'s enforced constants', () => {
       for (const r of routesOf(decl(id))) expect(r.maxResponseBytes, `${id} ${r.name}`).toBe(LIMITS.davMaxResponseBytes);   // dav/client.ts
     }
     for (const r of routesOf(decl('graph-mail'))) {
-      expect(r.maxResponseBytes, r.name).toBe(r.name === 'message-raw' ? LIMITS.fullParseMaxBytes : LIMITS.linkedJsonMaxBytes);   // graph.ts rawMessage
+      // graph.ts rawMessage; S2: the three write routes answer with the message's JSON, which for a draft carries its body (the 4 MiB ceiling).
+      expect(r.maxResponseBytes, r.name).toBe(['message-raw', 'draft-create', 'message-move', 'message-flags'].includes(r.name) ? LIMITS.fullParseMaxBytes : LIMITS.linkedJsonMaxBytes);
     }
     for (const r of routesOf(decl('gmail-mail'))) {
       expect(r.maxResponseBytes, r.name).toBe(r.name === 'message-raw' ? LIMITS.linkedRawMaxBytes : LIMITS.linkedJsonMaxBytes);   // gmail.ts rawMessage, get
@@ -439,8 +455,10 @@ const CASES: readonly Case[] = [
   },
   {
     ids: ['graph-mail'], route: 'well-known',
-    ok: ['inbox', 'sentitems', 'drafts', 'deleteditems', 'junkemail', 'archive'].map((w) => `/v1.0/me/mailFolders/${w}?$select=id,displayName`),
-    miss: ['/v1.0/me/mailFolders/inbox/x', '/v1.0/me/mailFolders/..', '/v1.0/me/calendars/inbox', '/v1.0/me/mailFolders/outbox', '/v1.0/me/mailFolders/inboxx'],
+    // S2 fix pass (C-3): outbox is now a well-known read (a write's fresh listing protects it by id), so it moved from the
+    // near misses to the accepted names; recoverableitemsdeletions (a hidden well-known folder) is the near miss instead.
+    ok: ['inbox', 'sentitems', 'drafts', 'deleteditems', 'junkemail', 'archive', 'outbox'].map((w) => `/v1.0/me/mailFolders/${w}?$select=id,displayName`),
+    miss: ['/v1.0/me/mailFolders/inbox/x', '/v1.0/me/mailFolders/..', '/v1.0/me/calendars/inbox', '/v1.0/me/mailFolders/recoverableitemsdeletions', '/v1.0/me/mailFolders/inboxx'],
     captures: { folder: 'inbox' },
   },
   {
@@ -476,6 +494,21 @@ const CASES: readonly Case[] = [
     ok: ['/v1.0/me/messages/AAMkAGI2THVSAAA%3D/attachments?$select=name,contentType,size,isInline&$top=100'],
     miss: ['/v1.0/me/messages/AAMk/attachments/abc', '/v1.0/me/messages/../attachments', '/v1.0/me/events/AAMk/attachments'],
   },
+  // S2 Graph writes (src/connectors/graph-mail/index.ts; plan 3.9)
+  {
+    ids: ['graph-mail'], route: 'draft-create', ok: ['/v1.0/me/messages'],
+    miss: ['/v1.0/me/messages/x', '/v1.0/me/../messages', '/v1.0/me/sendMail', '/v1.0/users/victim/messages', '/v1.0/me/messages/'],
+  },
+  {
+    ids: ['graph-mail'], route: 'message-move', ok: ['/v1.0/me/messages/AAMkAGI2THVSAAA%3D/move'],
+    miss: ['/v1.0/me/messages/AAMk/move/x', '/v1.0/me/messages/x/../move', '/v1.0/me/messages/AAMk/copy', '/v1.0/me/events/AAMk/move', '/v1.0/me/messages/AAMk/send'],
+    captures: { message: 'AAMkAGI2THVSAAA%3D' },
+  },
+  {
+    ids: ['graph-mail'], route: 'message-flags', ok: ['/v1.0/me/messages/AAMkAGI2THVSAAA%3D'],
+    miss: ['/v1.0/me/messages/AAMk/x', '/v1.0/me/../messages/AAMk', '/v1.0/me/events/AAMk', '/v1.0/me/messages/AAMk/move'],
+    captures: { message: 'AAMkAGI2THVSAAA%3D' },
+  },
   // Gmail (src/linked/gmail.ts; the equivalence recording)
   { ids: ['gmail-mail'], route: 'labels', ok: ['/gmail/v1/users/me/labels'], miss: ['/gmail/v1/users/me/labels/x/y', '/gmail/v1/users/me/../labels', '/gmail/v1/users/other/labels', '/gmail/v1/users/me/settings/filters'] },
   {
@@ -488,7 +521,24 @@ const CASES: readonly Case[] = [
     ok: ['/gmail/v1/users/me/messages?maxResults=20&labelIds=INBOX', '/gmail/v1/users/me/messages?maxResults=20&q=from%3A%22alice%22%20is%3Aunread&pageToken=0123abc'],
     miss: ['/gmail/v1/users/me/messages/send', '/gmail/v1/users/me/../messages', '/gmail/v1/users/me/drafts', '/gmail/v1/users/me/messages/batchDelete'],
   },
-  ...[['message', [`?${GMAIL_META}`, '?format=minimal']], ['message-raw', ['?format=raw', '?format=full']]].map(([name, qs]): Case => ({
+  // S2 Gmail writes and the thread read (src/connectors/gmail-mail/index.ts; plan 3.9)
+  {
+    ids: ['gmail-mail'], route: 'message-modify', ok: ['/gmail/v1/users/me/messages/18c2f0a1b2c3d4e5/modify'],
+    miss: ['/gmail/v1/users/me/messages/18c2f0a1b2c3d4e5/modify/x', '/gmail/v1/users/me/messages/../modify', '/gmail/v1/users/me/threads/18c2f0a1b2c3d4e5/modify',
+      '/gmail/v1/users/me/messages/batchModify', '/gmail/v1/users/me/messages/18C2F0A1B2C3D4E5/modify'],
+    captures: { message: '18c2f0a1b2c3d4e5' },
+  },
+  {
+    ids: ['gmail-mail'], route: 'message-trash', ok: ['/gmail/v1/users/me/messages/18c2f0a1b2c3d4e5/trash'],
+    miss: ['/gmail/v1/users/me/messages/18c2f0a1b2c3d4e5/untrash', '/gmail/v1/users/me/messages/../trash', '/gmail/v1/users/me/threads/18c2f0a1b2c3d4e5/trash',
+      '/gmail/v1/users/me/messages/18c2f0a1b2c3d4e5/trash/x'],
+    captures: { message: '18c2f0a1b2c3d4e5' },
+  },
+  {
+    ids: ['gmail-mail'], route: 'draft-create', ok: ['/gmail/v1/users/me/drafts'],
+    miss: ['/gmail/v1/users/me/drafts/r123', '/gmail/v1/users/me/../drafts', '/gmail/v1/users/me/drafts/send', '/upload/gmail/v1/users/me/drafts', '/gmail/v1/users/victim/drafts'],
+  },
+  ...[['message', [`?${GMAIL_META}`, '?format=minimal']], ['message-raw', ['?format=raw', '?format=full']], ['message-thread', ['?format=minimal']]].map(([name, qs]): Case => ({
     ids: ['gmail-mail'], route: name as string, ok: (qs as string[]).map((q) => `/gmail/v1/users/me/messages/18c2f0a1b2c3d4e5${q}`),
     miss: ['/gmail/v1/users/me/messages/18c2f0a1b2c3d4e5/trash', '/gmail/v1/users/me/messages/..', '/gmail/v1/users/me/threads/18c2f0a1b2c3d4e5',
       '/gmail/v1/users/me/messages/18C2F0A1B2C3D4E5', '/gmail/v1/users/me/messages/18c2f0a1b2c3d4e5/attachments/x'],

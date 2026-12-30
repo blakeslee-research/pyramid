@@ -18,6 +18,29 @@
 //  11. render (registerBridgeTool).
 // runToolCore runs 1-5 and 7-9 (a comparison side for the tests).
 //
+// S3 (renamed, re-described and hidden tools; presets). Registration iterates the request's tool surface
+// (src/gateway/surface.ts, ToolDeps.surface; absent → the identity surface, every text and object S2's): a hidden
+// built-in is not registered; a preset is registered when its BASE's condition holds (the base's hidden flag is ignored)
+// and its fixed selectors leave at least one target. A call of an entry runs `handleCall(base spec, args, t, entry)`:
+// after step 1, a key the preset fixes or removes that the model supplied is refused (invalid_input{field,
+// reason:'fixed_by_preset'}) before anything else; then `merged = {...args, ...fixed}` and steps 2-10 run UNCHANGED on
+// `merged`, under the BASE's name: its own schema, every gate, switch, allowlist, draft-only rule, limit and per-call
+// ability, its idempotency key and cursors, its audit decision. Below the wrapper nothing sees the called name; only the
+// audit `tool` column (`<base>/<called>` when called by another name) and the tool_call line (`called`) record it.
+// A preset's fixed `account` or `accounts` naming an account the grant no longer sees unlists it (presetTargetProblem
+// 'account_gone'), as resolveCall would refuse every call of it.
+//
+// THE MAIL FILTER (AppDeps.mailFilter, set by the /mcp handler; null: no filter is stored and nothing here differs). It is
+// applied below this layer, where an operation gets its connector (src/gateway/mail-filter/enforce.ts), so presets inherit
+// it. This layer does four things:
+//  - a filter that CANNOT BE APPLIED (its view is unreadable) refuses, first of all in handleCall, every mail call that
+//    reads or names stored mail (mailFilterRefuses): upstream_unavailable{reason:'mail_filter_unavailable'} with
+//    MAIL_FILTER_HINT, or MAIL_FILTER_UNKNOWN_HINT when the settings could not be read; before any entry, egress, quota or
+//    idempotency call (a write leaves the fixed small audit row);
+//  - every service context carries `notes`, where the filter counts, per account, what it could not judge;
+//  - the fan-out marks such an account's source (src/gateway/fanout.ts);
+//  - a mail cursor's query hash covers the filter's version, so a page never resumes under other rules.
+//
 // THE RULES A SPEC FOLLOWS (checked by specProblem at registration: a named error in test mode, the tool left out and
 // logged in a deployed Worker):
 //  - `input` is a STRICT zod object of the CATEGORY fields only (a `.superRefine` is fine). The core appends, with
@@ -40,7 +63,10 @@
 //  - the once-per-isolate realm observation (observeRealmOnce, same timing: on the request that first builds a call
 //    state, i.e. in buildServer when any tool family is effective; test/unit/gateway/realm-observe.test.ts);
 //  - the request's entries (one per connector group) behind `ToolCall.entry(group)`, built once per request and lazily
-//    per group, and the entry test seam (`__setEntriesForTest`) whose fakes the tool tests drive.
+//    per group, and the entry test seam (`__setEntriesForTest`) whose fakes the tool tests drive;
+//  - since Run 2 S2, the entries of the Google and Microsoft mail accounts: ONE PER (group, account) behind
+//    `ToolCall.restEntry(group, target)` (group 'graph' or 'gmail'), so any number of accounts per provider works. With an
+//    empty settings document there are none, and nothing here changes what is listed or called.
 //
 // Module-cycle note: src/mcp/server.ts imports this module and this module imports server.ts (registerBridgeTool, used
 // only inside functions) and the category tool modules; nothing here reads an imported value at module top level, and
@@ -51,7 +77,7 @@ import { CALENDAR_TOOLS } from '../categories/calendar/tools';
 import { createCalendarEntry } from '../categories/calendar/entry';
 import { CONTACTS_TOOLS } from '../categories/contacts/tools';
 import { createContactsEntry } from '../categories/contacts/entry';
-import { createGmailMailEntry, createGraphMailEntry, createIcloudMailEntry } from '../categories/mail/entry';
+import { createIcloudMailEntry, createRestMailEntry } from '../categories/mail/entry';
 import { MAIL_TOOLS } from '../categories/mail/tools';
 import { LEGACY_ACCOUNT } from '../config/binding-policy';
 import { getGatewayConfigFor } from '../config/load';
@@ -65,14 +91,18 @@ import type { CalendarService, ContactsService, MailService, ReadMailService } f
 import { auditRecord } from '../mcp/audit';
 import { registerBridgeTool, type BridgeAnnotations, type ToolDeps } from '../mcp/server';
 import { FANOUT_SELECTORS, parseToolInput, WRITE_SELECTOR } from '../mcp/schemas';
-import { visibleBindings, type GrantView, type VisibleBinding } from './accounts';
+import { mailFilterVersion } from '../settings/mail-filter-doc';
+import { accountKindOf, opEnabled, restKindOfConnector, visibleBindings, type GrantView, type VisibleBinding } from './accounts';
 import { checkedEgress } from './checked-egress';
 import type { AccountId, CategoryName, OpClass } from './contract';
 import { cursorGrant, cursorQueryHash, putCursor, takeCursor } from './cursors';
 import { hasMore, runFanout, type FanoutOutcome } from './fanout';
-import { decodeGlobalIdOf, encodeGlobalId, isLegacyFormat } from './ids';
+import { decodeGlobalIdOf, encodeGlobalId, isLegacyFormat, kindByName, type AccountKindOf } from './ids';
+import { unreadableRefusal } from './mail-filter/enforce';
 import { CATEGORIES } from './registry';
 import { resolveCall } from './resolve';
+import { toolSurface, type SurfaceEntry, type ToolSurface } from './surface';
+import { fieldSchema } from './tool-catalog';
 
 // ----- the interface (plan §5; writers C and D code against it) -----
 
@@ -89,13 +119,25 @@ export interface IdField {
   readonly accepts?: readonly ('id' | 'role' | 'name')[];
 }
 
-/** The per-request entries, one per connector group (`m365` and `gmail`: the linked work mail accounts, read-only). */
+/**
+ * The per-request entry groups of the seam: `mail` (iCloud), `calendar`, `contacts`, and `m365` / `gmail`, which stand for
+ * the Microsoft and Google mail accounts (Run 2 S2: reads and writes). The real REST entries are per account
+ * (restEntry); the seam's `m365` / `gmail` entry serves every account of that provider unless `rest` names the account.
+ */
 export type EntryGroup = 'mail' | 'calendar' | 'contacts' | 'm365' | 'gmail';
+
+/** A REST mail entry group: Microsoft Graph or the Gmail API (src/categories/mail/entry.ts mailGroupOf). */
+export type RestMailGroup = 'graph' | 'gmail';
+
+/** The seam group standing for each REST mail group. */
+const SEAM_GROUP_OF: Readonly<Record<RestMailGroup, 'm365' | 'gmail'>> = { graph: 'm365', gmail: 'gmail' };
 
 /** One request's entries (null = unavailable). The test seam supplies them through `EntriesFactory`. */
 export type Entries = {
   mail: MailService | null; calendar: CalendarService | null; contacts: ContactsService | null;
-  m365: ReadMailService | null; gmail: ReadMailService | null;
+  m365: MailService | ReadMailService | null; gmail: MailService | ReadMailService | null;
+  /** Test seam only: per REST account, keyed `<group>:<account>` (e.g. `graph:work`); absent → the provider's group above. */
+  rest?: Readonly<Record<string, MailService | null>>;
 };
 
 /** What a spec's `run` / `page` gets for one call (one source of a fan-out). */
@@ -116,6 +158,11 @@ export interface ToolCall {
    * once per call state). An absent group → BridgeError('disabled').
    */
   entry<G extends EntryGroup>(group: G): NonNullable<Entries[G]>;
+  /**
+   * Run 2 S2: the mail entry of the Google or Microsoft account of `target` (one per account and call state; the seam's
+   * per-account entry, else its provider group). An unavailable entry, or a target of another group → BridgeError('disabled').
+   */
+  restEntry(group: RestMailGroup, target: VisibleBinding): MailService;
 }
 
 interface SpecBase<I> {
@@ -278,18 +325,28 @@ interface CallState {
   readonly seamed: Entries | null;
   /** The entries built so far (null = unavailable), lazily, each at most once. */
   readonly built: { [G in EntryGroup]?: Entries[G] };
+  /** The REST entries built so far, per `<group>:<account>` (null = unavailable), each at most once. */
+  readonly rest: Map<string, MailService | null>;
 }
 
 /** One call state per request (per ToolDeps, which handler.ts makes once per request). */
 const states = new WeakMap<ToolDeps, CallState>();
 
-function newState(t: ToolDeps, sctx: ServiceContext, observe: boolean): CallState {
+/** The context as it is without a mail filter; with one, the context with `notes` (the entries of a request all run over
+ *  this one context, so the notes are per account). */
+function withNotes(t: ToolDeps, sctx: ServiceContext): ServiceContext {
+  if (t.deps.mailFilter === null || t.deps.mailFilter === undefined || sctx.notes !== undefined) return sctx;
+  return { ...sctx, notes: { undecided: new Map<AccountId, number>() } };
+}
+
+function newState(t: ToolDeps, given: ServiceContext, observe: boolean): CallState {
+  const sctx = withNotes(t, given);
   const seam = entriesOverride !== null && isTestMode() ? entriesOverride : null;
   // The entry seam supplies the entries wholesale (no realm observation, the raw deps).
   const seamed = seam === null ? null : seam(t.deps, sctx);
   const base = callDepsOverride !== null && isTestMode() ? callDepsOverride(t.deps) : t.deps;
   if (seam === null && observe) observeRealmOnce(sctx.log, sctx.correlationId);
-  return { sctx, deps: depsView(base, sctx), seamed, built: {} };
+  return { sctx, deps: depsView(base, sctx), seamed, built: {}, rest: new Map() };
 }
 
 /**
@@ -334,13 +391,23 @@ function groupEnabled(e: Readonly<Record<Family, boolean>>, g: EntryGroup): bool
   }
 }
 
+/** The first visible mail binding of a REST seam group's provider (requestEntries' `m365` / `gmail`), or null. */
+function firstRestBinding(deps: AppDeps, g: 'm365' | 'gmail'): VisibleBinding | null {
+  for (const vb of visibleBindings(deps, { tags: '*' }, 'mail')) if (restKindOfConnector(vb.binding.connector) === g) return vb;
+  return null;
+}
+
 function construct(g: EntryGroup, deps: AppDeps, sctx: ServiceContext): unknown {
   switch (g) {
     case 'mail': return createIcloudMailEntry(deps, sctx);
     case 'calendar': return createCalendarEntry(deps, sctx);
     case 'contacts': return createContactsEntry(deps, sctx);
-    case 'm365': return createGraphMailEntry(deps, sctx);
-    case 'gmail': return createGmailMailEntry(deps, sctx);
+    case 'm365':
+    case 'gmail': {
+      // The group as one entry exists for the tests' requestEntries only: the entry of the provider's first account.
+      const vb = firstRestBinding(deps, g);
+      return vb === null ? null : createRestMailEntry(deps, sctx, vb);
+    }
   }
 }
 
@@ -386,6 +453,31 @@ function entryOf<G extends EntryGroup>(s: CallState, g: G): NonNullable<Entries[
   const v = groupOf(s, g);
   if (v == null) throw new BridgeError('disabled');
   return v as NonNullable<Entries[G]>;
+}
+
+/**
+ * Run 2 S2: the REST entry of `target`'s account for a call (see ToolCall.restEntry). The seam's per-account entry, else its
+ * provider group; without the seam, built once per (group, account) per call state when the provider's family is
+ * effective (a constructor that throws makes only that account's entry unavailable, logged as its group's).
+ */
+function restEntryOf(s: CallState, group: RestMailGroup, target: VisibleBinding): MailService {
+  if (target === null || typeof target !== 'object' || (group !== 'graph' && group !== 'gmail')) throw new BridgeError('disabled');
+  const kind = restKindOfConnector(target.binding.connector);
+  const seamGroup = SEAM_GROUP_OF[group];
+  if (kind !== seamGroup) throw new BridgeError('disabled');
+  const key = `${group}:${target.account}`;
+  let v: MailService | ReadMailService | null | undefined;
+  if (s.seamed !== null) {
+    const per = s.seamed.rest;
+    v = per !== undefined && Object.prototype.hasOwnProperty.call(per, key) ? per[key] : s.seamed[seamGroup];
+  } else {
+    if (!s.rest.has(key)) {
+      s.rest.set(key, buildGroup(s.sctx, seamGroup, groupEnabled(s.deps.cfg.effective, seamGroup), () => createRestMailEntry(s.deps, s.sctx, target)));
+    }
+    v = s.rest.get(key);
+  }
+  if (v == null) throw new BridgeError('disabled');
+  return v as MailService;
 }
 
 /**
@@ -583,7 +675,7 @@ interface Prepared {
   readonly account: AccountId | null;
 }
 
-function legacyForm(spec: AnyToolSpec, validated: Record<string, unknown>, resolved: Record<string, unknown>): Record<string, unknown> {
+function legacyForm(spec: AnyToolSpec, validated: Record<string, unknown>, resolved: Record<string, unknown>, kindOf: AccountKindOf): Record<string, unknown> {
   let out = resolved;
   for (const f of spec.idFields) {
     if (f.accepts === undefined) continue;
@@ -592,7 +684,7 @@ function legacyForm(spec: AnyToolSpec, validated: Record<string, unknown>, resol
     if (!own(validated, key)) {
       delete copy[key];
     } else {
-      const mapped = rewriteAt(validated, segsOf(f.path), 0, (v) => decodeGlobalIdOf(f.kind, v)?.legacy ?? v) as Record<string, unknown>;
+      const mapped = rewriteAt(validated, segsOf(f.path), 0, (v) => decodeGlobalIdOf(f.kind, v, kindOf)?.legacy ?? v) as Record<string, unknown>;
       copy[key] = mapped[key];
     }
     out = copy;
@@ -600,7 +692,47 @@ function legacyForm(spec: AnyToolSpec, validated: Record<string, unknown>, resol
   return out;
 }
 
-function prepare(spec: AnyToolSpec, args: unknown, t: ToolDeps, s: CallState): Prepared {
+const FIXED_HINT = 'The owner fixed this argument in this tool; leave it out. If the tool list looks out of date, start a new conversation.';
+const PRESET_VALUE_HINT = 'This preset has a value that is no longer valid; tell the owner.';
+
+/** A fresh, unfrozen copy of a preset's fixed values (JSON values only), so nothing downstream sees the view's objects. */
+function copyFixed(fixed: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(fixed)) {
+    Object.defineProperty(out, k, { value: JSON.parse(JSON.stringify(fixed[k])) as unknown, enumerable: true, writable: true, configurable: true });
+  }
+  return out;
+}
+
+/**
+ * S3, a preset's steps 2-3 (after step 1): a key the preset fixes or removes that the model supplied (an own key of the
+ * arguments, whatever its value, even the fixed one) → invalid_input{field, reason:'fixed_by_preset', hint}; then the
+ * merged input `{...args, ...fixed}` (blocked keys stay absent). A built-in entry, or arguments that are not an object
+ * (the base's schema refuses them), pass through unchanged.
+ */
+function presetInput(entry: SurfaceEntry | null, args: unknown): unknown {
+  if (entry === null || entry.kind !== 'preset') return args;
+  const fixedKeys = Object.keys(entry.fixed);
+  if (isRecord(args)) {
+    for (const k of [...fixedKeys, ...entry.blocked]) {
+      if (own(args, k)) throw new BridgeError('invalid_input', { field: k, reason: 'fixed_by_preset', hint: FIXED_HINT });
+    }
+  } else {
+    return args;
+  }
+  const merged: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(args)) Object.defineProperty(merged, k, { value: v, enumerable: true, writable: true, configurable: true });
+  const fixed = copyFixed(entry.fixed);
+  for (const k of fixedKeys) Object.defineProperty(merged, k, { value: fixed[k], enumerable: true, writable: true, configurable: true });
+  return merged;
+}
+
+/** The first segment of an invalid_input field ('to.0' → 'to'). */
+function topField(field: unknown): string {
+  return typeof field === 'string' ? (field.split('.')[0] ?? '') : '';
+}
+
+function prepare(spec: AnyToolSpec, args: unknown, t: ToolDeps, s: CallState, entry: SurfaceEntry | null = null): Prepared {
   // 1. category and op (fail closed even if the tool is somehow registered). A client holding a stale tool list is told why
   // when bindings of the category are visible but none has the op: W3's reason (read_only when every such binding is
   // read-only, else op_disabled), as resolveCall answers for a named account; no visible binding at all → bare disabled.
@@ -609,13 +741,31 @@ function prepare(spec: AnyToolSpec, args: unknown, t: ToolDeps, s: CallState): P
     if (inCategory.length === 0) throw new BridgeError('disabled');
     throw new BridgeError('disabled', { reason: spec.op !== 'read' && inCategory.every((b) => b.readOnly) ? 'read_only' : 'op_disabled' });
   }
+  // S3: a preset's fixed and removed keys are refused before anything else, then the base runs on the merged input.
+  const input = presetInput(entry, args);
   // 2. Δ1 and Δ4, before zod.
-  legacyPreScan(spec, args);
-  readAccountArgument(spec, args);
-  // 3. zod over the spec input plus the selectors.
-  const validated = parseToolInput(toolInputSchema(spec), args) as Record<string, unknown>;
+  legacyPreScan(spec, input);
+  readAccountArgument(spec, input);
+  // 3. zod over the spec input plus the selectors. A preset whose fixed value the field's own schema refuses (a code change,
+  // or a stored value no validator checked) says so, naming the field. A problem reported ON a fixed key by a rule over
+  // several fields (too many recipients with the model's cc, a reply and a forward together) is the base's own error,
+  // unchanged: the model's arguments may be what is wrong.
+  let validated: Record<string, unknown>;
+  try {
+    validated = parseToolInput(toolInputSchema(spec), input) as Record<string, unknown>;
+  } catch (e) {
+    if (entry !== null && entry.kind === 'preset' && e instanceof BridgeError && e.code === 'invalid_input') {
+      const k = topField(e.detail.field);
+      const fixed = entry.fixed as Record<string, unknown>;
+      if (own(fixed, k) && fieldSchema(spec.name, k)?.safeParse(fixed[k]).success === false) {
+        throw new BridgeError('invalid_input', { field: k, reason: 'preset_value_invalid', hint: PRESET_VALUE_HINT });
+      }
+    }
+    throw e;
+  }
   // 4. targets, id decoding, W1-W3 (SEC-80/81): before idempotency, quota, lease or network.
-  const r = resolveCall(spec, validated, visibleBindings(t.deps, grantOf(t)), fanoutMax(t.deps));
+  const visible = visibleBindings(t.deps, grantOf(t));
+  const r = resolveCall(spec, validated, visible, fanoutMax(t.deps));
   if (r.targets.length === 0) throw new BridgeError('invalid_input', { reason: 'no_matching_accounts' });
   if (spec.targeting !== 'fanout' && r.targets.length !== 1) throw new BridgeError('internal', { reason: 'targets' });
   // 5. the category's validate hook (none declared today).
@@ -623,7 +773,7 @@ function prepare(spec: AnyToolSpec, args: unknown, t: ToolDeps, s: CallState): P
   hooks.validate?.(spec.name, r.input, new Set<string>());
   return {
     spec, s, targets: r.targets, input: r.input, perTarget: r.perTarget,
-    legacy: legacyForm(spec, validated, r.input),
+    legacy: legacyForm(spec, validated, r.input, accountKindOf(visible)),
     account: spec.targeting === 'fanout' ? null : r.targets[0]!.account,
   };
 }
@@ -634,6 +784,7 @@ function callFor(t: ToolDeps, s: CallState, target: VisibleBinding | null, sctx:
   return {
     deps: s.deps, sctx, scope: t.scope, target, log: t.deps.log,
     entry: <G extends EntryGroup>(g: G) => entryOf(s, g),
+    restEntry: (g: RestMailGroup, vb: VisibleBinding) => restEntryOf(s, g, vb),
   };
 }
 
@@ -675,12 +826,20 @@ function withRoleText(spec: AnyToolSpec, input: Record<string, unknown>, legacy:
   return out;
 }
 
+/** What a cursor's query hash covers: the resolved input, and for a mail tool under a stored filter the filter's version too
+ *  (a key no tool input can hold: every input is a strict schema). */
+async function hashedInput(spec: AnyToolSpec, input: Record<string, unknown>, t: ToolDeps): Promise<Record<string, unknown>> {
+  const view = t.deps.mailFilter?.view;
+  if (spec.category !== 'mail' || view === undefined || view.state !== 'ready') return input;
+  return { ...input, '#mailFilter': await mailFilterVersion(view) };
+}
+
 async function runFan(p: Prepared, spec: FanoutSpec<unknown, unknown>, t: ToolDeps): Promise<FanoutInner> {
   const state = p.s.deps.state;
   const grant = cursorGrant(t.scope.grantId);
   const accounts = p.targets.map((vb) => vb.account);
   const paging = own(objectInput(spec)!.shape as Record<string, unknown>, 'cursor');
-  const q = paging ? await cursorQueryHash(spec.name, p.input, accounts) : '';
+  const q = paging ? await cursorQueryHash(spec.name, await hashedInput(spec, p.input, t), accounts) : '';
   const cursor = p.input.cursor;
   const parts = paging && typeof cursor === 'string' ? await takeCursor(state, grant, spec.name, q, cursor, accounts) : null;
   // `limit` = the tool's own limit. A tool without one (mail_list_folders, calendar_list_calendars) has NO CAP: every
@@ -708,12 +867,15 @@ async function execute(p: Prepared, t: ToolDeps): Promise<unknown> {
 
 // ----- steps 8 and 9: ids to the second format, then labels -----
 
-/** Step 8: every declared output id of `v` (a result, or one fan-out item) in the second format of `account`. */
-export function encodeOutputIds(spec: AnyToolSpec, v: unknown, account: AccountId): unknown {
+/**
+ * Step 8: every declared output id of `v` (a result, or one fan-out item) in the second format of `account`, whose mail
+ * KIND `kindOf` gives (the target bindings' kinds; the default reads the accounts of before Run 2 S2 by name).
+ */
+export function encodeOutputIds(spec: AnyToolSpec, v: unknown, account: AccountId, kindOf: AccountKindOf = kindByName): unknown {
   let out = v;
   for (const f of spec.outputIds) {
     if (isTestMode() && isRecord(out) && !own(out, topKey(f.path))) specMistake(spec, `output id '${f.path}' matches nothing in a result`);
-    out = rewriteAt(out, segsOf(f.path), 0, (s) => encodeGlobalId(f.kind, account, s));
+    out = rewriteAt(out, segsOf(f.path), 0, (s) => encodeGlobalId(f.kind, account, s, kindOf));
   }
   return out;
 }
@@ -739,19 +901,20 @@ export function label(v: unknown, vb: VisibleBinding, withTags: boolean): unknow
 /** Steps 8 and 9 over the inner result: the caller-visible result. */
 function present(p: Prepared, inner: unknown): unknown {
   const spec = p.spec;
+  const kindOf = accountKindOf(p.targets);
   if (spec.targeting !== 'fanout') {
     const vb = p.targets[0]!;
     if (isTestMode() && isRecord(inner) && (own(inner, 'account') || own(inner, 'tags'))) {
       specMistake(spec, 'the result carries account or tags (labels are the core\'s)');
     }
-    return label(encodeOutputIds(spec, inner, vb.account), vb, spec.targeting === 'byId');
+    return label(encodeOutputIds(spec, inner, vb.account, kindOf), vb, spec.targeting === 'byId');
   }
   const f = inner as FanoutInner;
   const byAccount = new Map(p.targets.map((vb) => [vb.account, vb] as const));
   const items = f.out.items.map((it) => {
     const vb = byAccount.get(it.account);
     if (vb === undefined) throw new BridgeError('internal', { reason: 'fanout_account' });
-    return label(encodeOutputIds(spec, it, vb.account), vb, true);
+    return label(encodeOutputIds(spec, it, vb.account, kindOf), vb, true);
   });
   return {
     items,
@@ -781,25 +944,63 @@ export function idemKeyFor(tool: string, account: AccountId | null, input: Recor
  * tool result.
  */
 async function writeAudit(t: ToolDeps, tool: string, input: unknown, outcome: { result?: unknown; error?: unknown },
-  account: AccountId | null): Promise<void> {
+  account: AccountId | null, called?: string): Promise<void> {
   const cid = t.scope.correlationId;
   try {
-    await t.deps.state.recordAudit(auditRecord(tool, input, outcome, cid, account));
+    // S3: `called` only when the call used another name than the base's (the column is then `<base>/<called>`), so a call
+    // by the default name writes exactly the S2 row.
+    await t.deps.state.recordAudit(called === undefined ? auditRecord(tool, input, outcome, cid, account) : auditRecord(tool, input, outcome, cid, account, called));
   } catch (e) {
-    t.deps.log.warn('audit', { cid, tool, errName: errName(e) });
+    t.deps.log.warn('audit', { cid, tool, ...(called !== undefined ? { called } : {}), errName: errName(e) });
   }
+}
+
+// ----- a mail filter that cannot be applied -----
+
+/** The hints of the refusal: the stored filter cannot be read by this code; the settings could not be read just now. */
+export { MAIL_FILTER_HINT, MAIL_FILTER_UNKNOWN_HINT } from './mail-filter/enforce';
+
+/** The mail tools that may compose without naming stored mail; every other mail tool reads or names it. */
+const COMPOSE_TOOLS: readonly string[] = ['mail_draft', 'mail_send'];
+/** The arguments by which a compose names a stored message. */
+const MESSAGE_REFERENCES: readonly string[] = ['replyToId', 'forwardId'];
+
+/**
+ * Whether a mail filter that cannot be applied refuses this call (asked only under an unreadable filter view: a stored
+ * filter this code cannot read, or settings that could not be read, so mail it would hide must not be shown). A readable
+ * filter refuses nothing here: it is applied where the operation gets its connector. Every MAIL tool that reads or names stored mail is refused: mail_list_folders, mail_search, mail_get,
+ * mail_get_attachment, mail_update and any mail tool added later (fail closed), and mail_draft / mail_send when the model's
+ * arguments or the preset's fixed values give replyToId or forwardId (an own key, whatever its value). A draft or send
+ * that names no stored message, and every calendar and contacts tool, run as before. Pure: no storage, entry or egress.
+ */
+export function mailFilterRefuses(spec: AnyToolSpec, args: unknown, entry: SurfaceEntry | null): boolean {
+  if (spec.category !== 'mail') return false;
+  if (!COMPOSE_TOOLS.includes(spec.name)) return true;
+  const fixed = entry !== null && entry.kind === 'preset' ? entry.fixed as Record<string, unknown> : null;
+  return MESSAGE_REFERENCES.some((k) => (isRecord(args) && own(args, k)) || (fixed !== null && own(fixed, k)));
 }
 
 /**
  * One MCP call of a category tool, steps 1-10 (render, step 11, is registerBridgeTool's). Write tools: a call refused
  * before resolution is audited as today's fixed row (no targets); after it, over today's input form.
+ *
+ * S3: `entry` is the surface entry the call came through (null: the base by its default name, as S2). A preset's fixed and
+ * removed keys are checked and merged in `prepare`; everything else is the base's, keyed by `spec.name` (idempotency,
+ * quotas, cursors, the audit decision). The audit row's tool column carries the called name only when it differs.
  */
-async function handleCall(spec: AnyToolSpec, args: unknown, t: ToolDeps): Promise<unknown> {
+async function handleCall(spec: AnyToolSpec, args: unknown, t: ToolDeps, entry: SurfaceEntry | null = null): Promise<unknown> {
   const s = stateOf(t);
+  const called = entry !== null && entry.published !== spec.name ? entry.published : undefined;
   let prepared: Prepared | null = null;
   let audited = false;
   try {
-    prepared = prepare(spec, args, t, s);
+    // A mail filter that cannot be applied, first of all (a preset inherits it: it runs here, under its base).
+    const filter = t.deps.mailFilter?.view;
+    if (filter?.state === 'unreadable' && mailFilterRefuses(spec, args, entry)) {
+      t.deps.log.info('mail_filter', { cid: t.scope.correlationId, tool: spec.name, reason: 'section_unreadable' });
+      throw unreadableRefusal(filter.cause);
+    }
+    prepared = prepare(spec, args, t, s, entry);
     const p = prepared;
     // 6 and 7. Idempotency stores (and replays) the inner legacy result.
     const run = (): Promise<unknown> => execute(p, t);
@@ -814,7 +1015,7 @@ async function handleCall(spec: AnyToolSpec, args: unknown, t: ToolDeps): Promis
     }
     if (spec.write) {
       audited = true;
-      await writeAudit(t, spec.name, p.legacy, { result: inner }, p.account);
+      await writeAudit(t, spec.name, p.legacy, { result: inner }, p.account, called);
     }
     // A write that ran but cannot be shown: the write may have happened, so never a bare internal (a retry would repeat it).
     if (presentError !== null) {
@@ -823,7 +1024,7 @@ async function handleCall(spec: AnyToolSpec, args: unknown, t: ToolDeps): Promis
     }
     return shown;
   } catch (e) {
-    if (spec.write && !audited) await writeAudit(t, spec.name, prepared?.legacy, { error: e }, prepared?.account ?? null);
+    if (spec.write && !audited) await writeAudit(t, spec.name, prepared?.legacy, { error: e }, prepared?.account ?? null, called);
     throw e;
   }
 }
@@ -841,9 +1042,15 @@ function allSpecs(): readonly AnyToolSpec[] {
  * and schema are static (SEC-82: the same for every configuration and grant). The request's call state is built first
  * when any family is effective (today's moment: it runs the realm observation). A spec that breaks the rules above is a
  * named error in test mode and is left out (logged) in a deployed Worker. `only` restricts it to one category.
+ *
+ * S3: the entries come from the request's tool surface (ToolDeps.surface; absent → the identity surface, whose texts and
+ * objects are the specs' own): the category built-ins in S2's order, then the presets sorted by name. A hidden built-in is
+ * not registered. A preset is registered when its base's condition holds (the base's hidden flag ignored) and its fixed
+ * selectors leave a target (presetHasTarget).
  */
 export function registerCategoryTools(server: McpServer, t: ToolDeps, only?: CategoryName): void {
   if (LISTING_ORDER.some((f) => t.deps.cfg.effective[f] === true)) stateOf(t);
+  const usable = new Map<string, AnyToolSpec>();
   for (const spec of allSpecs()) {
     if (only !== undefined && spec.category !== only) continue;
     const problem = specProblem(spec);
@@ -852,17 +1059,76 @@ export function registerCategoryTools(server: McpServer, t: ToolDeps, only?: Cat
       t.deps.log.error('internal_error', { cid: t.scope.correlationId, reason: 'tool_spec_invalid', tool: spec.name });
       continue;
     }
+    usable.set(spec.name, spec);
+  }
+  const entries = surfaceOf(t).entries;
+  // B-7: a usable spec the surface has no entry for (the catalogue left it out: its spec does not match BUILTIN_TOOLS, a
+  // named error in test mode) would vanish silently; one line per such spec and request.
+  for (const name of usable.keys()) {
+    if (!entries.some((e) => e.base === name)) t.deps.log.error('internal_error', { cid: t.scope.correlationId, reason: 'tool_catalog_missing', tool: name });
+  }
+  for (const entry of entries) {
+    const spec = usable.get(entry.base);
+    if (spec === undefined) continue;   // a core tool (registered by registerAccountTools), another category, or a bad spec
+    if (entry.kind === 'builtin' && entry.hidden) continue;
     if (!toolAvailable(spec, t) || !seamAdmits(spec, t)) continue;
+    if (entry.kind === 'preset' && !presetHasTarget(spec, entry, t)) continue;
     registerBridgeTool(server, t, {
-      name: spec.name,
-      title: spec.title,
-      description: spec.description,
+      name: entry.published,
+      base: spec.name,
+      title: entry.title,
+      description: entry.description,
       family: { category: spec.category, op: spec.op },
-      annotations: spec.annotations,
+      annotations: entry.annotations,
       input: toolInputSchema(spec),
-      call: (args) => handleCall(spec, args, t),
+      listing: entry.listing(),
+      call: (args) => handleCall(spec, args, t, entry),
     });
   }
+}
+
+/** The request's tool surface (ToolDeps.surface; absent → the identity surface). */
+export function surfaceOf(t: ToolDeps): ToolSurface {
+  return t.surface ?? toolSurface(null);
+}
+
+function stringsOf(v: unknown): readonly string[] | null {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : null;
+}
+
+/** S3: whether a preset's fixed selectors leave a call that can succeed (presetTargetProblem is null). */
+export function presetHasTarget(spec: AnyToolSpec, entry: SurfaceEntry, t: ToolDeps): boolean {
+  return presetTargetProblem(spec, entry, t) === null;
+}
+
+/** Why a preset's fixed selectors leave it no call that can succeed (presetTargetProblem). */
+export type PresetTargetProblem = 'account_gone' | 'no_target';
+
+/**
+ * S3, a preset's listing condition beyond its base's, with its reason (null: it holds):
+ *  - 'account_gone': a fixed `account`, or ANY of the fixed `accounts`, is not an account the grant sees (in any category):
+ *    resolveCall would refuse every call as a whole (invalid_input{unknown_account}) over an argument the model cannot
+ *    pass, so the preset is not listed;
+ *  - 'no_target': no visible binding of the base's category with the base's op on matches the fixed `account` (when
+ *    fixed), one of the fixed `accounts` (when fixed) and one of the fixed `tags` (when fixed).
+ * The visible set is resolveCall's (every binding the grant sees, all categories); the second check is resolveCall's
+ * target predicate over the fixed selectors only.
+ */
+export function presetTargetProblem(spec: AnyToolSpec, entry: SurfaceEntry, t: ToolDeps): PresetTargetProblem | null {
+  const fixed = entry.fixed as Record<string, unknown>;
+  const account = own(fixed, 'account') ? fixed.account : undefined;
+  const accounts = own(fixed, 'accounts') ? stringsOf(fixed.accounts) : null;
+  const tags = own(fixed, 'tags') ? stringsOf(fixed.tags) : null;
+  if (account !== undefined || accounts !== null) {
+    const visible = new Set<string>(visibleBindings(t.deps, grantOf(t)).map((vb) => vb.account));
+    if (account !== undefined && (typeof account !== 'string' || !visible.has(account))) return 'account_gone';
+    if (accounts !== null && accounts.some((a) => !visible.has(a))) return 'account_gone';
+  }
+  const ok = visibleBindings(t.deps, grantOf(t), spec.category).some((vb) => opEnabled(vb, spec.op)
+    && (account === undefined || vb.account === account)
+    && (accounts === null || accounts.includes(vb.account))
+    && (tags === null || vb.tags.some((x) => tags.includes(x))));
+  return ok ? null : 'no_target';
 }
 
 /**

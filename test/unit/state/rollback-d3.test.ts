@@ -26,6 +26,7 @@ type D2Api = Omit<BridgeStateApi, 'checkCircuitFor' | 'noteAuthFor' | 'resetCirc
 const V3_TABLES = ['audit', 'backup_chunks', 'backups', 'cache', 'card_index', 'challenges', 'claims', 'control', 'credentials', 'idem',
   'leases', 'linked_accounts', 'lockout_failures', 'lockouts', 'quotas', 'schema_meta', 'sessions'];
 const V4_TABLES = ['card_index2', 'circuits', 'cursors', 'grant_views', 'links'];
+const V6_TABLES = ['sealed_secrets', 'settings_revs'];
 const SEALED = `s1.${'A'.repeat(16)}.${'B'.repeat(40)}`;
 const SEALED_2 = `s1.${'C'.repeat(16)}.${'D'.repeat(40)}`;
 const COL = '/123/carddavhome/card/';
@@ -75,12 +76,12 @@ function dump(st: DurableObjectState): Dump {
   return out;
 }
 
-/** The dump as the D2 schema sees it: no v4 tables, no `account` column (each one asserted NULL first), no v5
+/** The dump as the D2 schema sees it: no v4 or v6 tables, no `account` column (each one asserted NULL first), no v5
  *  `control.mail_remove_to` column (asserted 'archive' first: nothing in this file sets it), no schema_meta. */
 function asD2(d: Dump, nullAccountsOnly = true): Dump {
   const out: Dump = {};
   for (const [t, rows] of Object.entries(d)) {
-    if (V4_TABLES.includes(t) || t === 'schema_meta') continue;
+    if (V4_TABLES.includes(t) || V6_TABLES.includes(t) || t === 'schema_meta') continue;
     out[t] = rows.map((r) => {
       if (t === 'control' && 'mail_remove_to' in r) {
         expect(r.mail_remove_to, 'control.mail_remove_to').toBe('archive');
@@ -216,13 +217,13 @@ describe('D2 -> D3 -> D2 -> D3 on one store (SEC-91, GATEWAY-DESIGN §13.3)', ()
     await reopenCurrent(s);
     const b = await inObject(s, (st) => {
       expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: SCHEMA_VERSION }]);
-      expect(tables(st)).toEqual([...V3_TABLES, ...V4_TABLES].sort());
+      expect(tables(st)).toEqual([...V3_TABLES, ...V4_TABLES, ...V6_TABLES].sort());
       for (const [t, cols] of Object.entries(V4_COLUMNS)) expect(columns(st, t), t).toEqual(cols);
       expect(st.storage.sql.exec(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'cursors_exp'`).toArray()).toHaveLength(1);
       expect(columns(st, 'audit').at(-1)).toEqual(['account', 'TEXT', 0, null, 0]);
       expect(columns(st, 'backups').at(-1)).toEqual(['account', 'TEXT', 0, null, 0]);
       const d = dump(st);
-      for (const t of V4_TABLES) expect(d[t], t).toEqual([]);
+      for (const t of [...V4_TABLES, ...V6_TABLES]) expect(d[t], t).toEqual([]);
       // Every pre-existing table is exactly as D2 left it, apart from the added NULL account column.
       expect(asD2(d)).toEqual(asD2(a.dump));
       return d;
@@ -359,12 +360,15 @@ describe('D2 -> D3 -> D2 -> D3 on one store (SEC-91, GATEWAY-DESIGN §13.3)', ()
       const r = recording(st.storage.sql);
       st.storage.transactionSync(() => migrateSchema(r.sql, MIGRATIONS));
       const rerun = (steps: readonly MigrationStep[]): string[] =>
-        steps.flatMap((step: MigrationStep) => typeof step === 'string' ? [step] : ['SELECT 1 AS x FROM pragma_table_info(?) WHERE name = ?']);
+        steps.flatMap((step: MigrationStep) => typeof step === 'string' ? [step] : 'checkTable' in step ? [
+          `SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?`,
+          'SELECT name, type, "notnull", dflt_value, pk FROM pragma_table_info(?) ORDER BY cid',
+        ] : ['SELECT 1 AS x FROM pragma_table_info(?) WHERE name = ?']);
       const expected = rerun(MIGRATIONS.slice(3).flat());
       expect(r.statements.slice(2, -1)).toEqual(expected);
-      // Every migration above the forced version re-runs, in order: the v4 steps, then the v5 steps (and nothing else).
-      expect(r.statements.slice(2, -1)).toEqual([...rerun(MIGRATIONS[3]!), ...rerun(MIGRATIONS[4]!)]);
-      expect(SCHEMA_VERSION).toBe(5);
+      // Every migration above the forced version re-runs, in order: the v4, v5 and v6 steps (and nothing else).
+      expect(r.statements.slice(2, -1)).toEqual([...rerun(MIGRATIONS[3]!), ...rerun(MIGRATIONS[4]!), ...rerun(MIGRATIONS[5]!)]);
+      expect(SCHEMA_VERSION).toBe(6);
       expect(meta(st)).toEqual([{ k: 'min_reader', v: 3 }, { k: 'version', v: SCHEMA_VERSION }]);
       st.storage.sql.exec(`UPDATE schema_meta SET v = 3 WHERE k = 'version'`);
     });

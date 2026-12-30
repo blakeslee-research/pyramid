@@ -13,10 +13,11 @@ import { realmIntact } from '../../../src/core/intrinsics';
 import { cacheKeyFor } from '../../../src/gateway/account-state';
 import { createConnectorHandles, DAV_HEADER_SPELLING, LEGACY_CACHE_KEYS, MAX_REFUSAL_LINES } from '../../../src/gateway/handles';
 import { type CallStateView, createInspectorRegistry, NO_CALL_STATE, type SnapshotState } from '../../../src/gateway/inspect';
-import { forgetAccessTokens, openVault, type VaultAccount } from '../../../src/gateway/oauth/access';
+import { forgetAccessTokens, openRestVault, type RestVaultAccount } from '../../../src/gateway/oauth/access';
 import { CONNECTOR_DECLS } from '../../../src/gateway/registry';
 import { bindSettings, compileManifest } from '../../../src/gateway/routes';
-import { FakeLinked, json, LINKED_ENV, linkDirect, M365_ADDRESS } from '../../fakes/fake-linked';
+import { FakeLinked, json, LINKED_ACCOUNTS, linkDirect, linkedEnvFor, M365_ADDRESS } from '../../fakes/fake-linked';
+import { FakeState } from '../../fakes/fake-state';
 import { createTestDeps } from '../../fakes/test-deps';
 import {
   ATTEMPT, CANARY_DAV, CANARY_REST, CANARY_SECRET, FAKE_FOLDER_VIEW, FakeCache, FakeImap, harness, PUBLIC_HOSTNAME, RecordingEgress,
@@ -34,6 +35,13 @@ function view(o: { outbound?: OutboundDecision | null; snapshot?: SnapshotState 
   return {
     outbound: () => o.outbound ?? null, snapshot: () => o.snapshot ?? null,
     resolved: () => o.resolved ?? [], composed: () => o.composed ?? [],
+  };
+}
+/** S2 (finding C-4, fail closed): a REST write call's state recording write targets as the category does (lists read live). */
+function recording(rec: { targets: string[]; resolved: string[] }): CallStateView {
+  return {
+    outbound: () => null, snapshot: () => null, resolved: () => [...rec.resolved], composed: () => [], composedDrafts: () => [], threadRefs: () => [],
+    targets: () => [...rec.targets],
   };
 }
 const snap = (item: string, owner: string, backedUp: boolean, parsed: unknown = { attendees: ['a@example.com'] }): SnapshotState => ({
@@ -429,13 +437,14 @@ describe('bearer endpoints: the vault\'s raw request', () => {
   });
 
   describe('through the REAL vault (FakeLinked, real egress): the same calls `get` makes', () => {
-    const M365: VaultAccount = { account: 'm365', kind: 'm365', address: M365_ADDRESS };
+    const M365: RestVaultAccount = { account: LINKED_ACCOUNTS.m365.id, app: LINKED_ACCOUNTS.m365.app };
     beforeEach(() => forgetAccessTokens());
 
     async function setup() {
       const fake = new FakeLinked();
       fake.route('graph.microsoft.com', /^\/v1\.0\/me\/mailFolders$/, () => json(200, { value: [] }));
-      const t = createTestDeps({ env: { ...LINKED_ENV }, fetch: fake.fetch });
+      const state = new FakeState();
+      const t = createTestDeps({ env: linkedEnvFor(state), state, fetch: fake.fetch });
       await linkDirect(t.env, t.state, fake, 'm365');
       const recorded: string[] = [];
       const egress = { ...t.deps.egress, linkedFetch: (req: LinkedHttpRequest) => {
@@ -443,7 +452,7 @@ describe('bearer endpoints: the vault\'s raw request', () => {
         return t.deps.egress.linkedFetch(req);
       } };
       const deps = { ...t.deps, egress };
-      const api = await openVault(deps, t.sctx, M365);
+      const api = await openRestVault(deps, t.sctx, M365, { write: false, send: false });
       const decl = CONNECTOR_DECLS['graph-mail'];
       const compiled = compileManifest(decl, PUBLIC_HOSTNAME);
       if (!compiled.ok) throw new Error('graph-mail does not compile');
@@ -462,7 +471,8 @@ describe('bearer endpoints: the vault\'s raw request', () => {
       const { api, h, recorded } = await setup();
       const path = '/v1.0/me/mailFolders?$select=id,displayName&$top=100';
       await api.get(path, { maxBytes: 2_097_152 });   // warms the access token (the refresh is recorded too)
-      expect(recorded.splice(0).map((l) => l.split(' ')[0])).toEqual(['m365-token', 'graph']);
+      // S2 (plan 3.8): the Microsoft token target is 'ms-token' (the app's authority in the path), no longer 'm365-token'.
+      expect(recorded.splice(0).map((l) => l.split(' ')[0])).toEqual(['ms-token', 'graph']);
       await api.get(path, { maxBytes: 2_097_152 });
       const viaGet = recorded.splice(0);
       const res = await h.http({ route: 'folders', method: 'GET', path });
@@ -1164,9 +1174,10 @@ describe('the `status` connector log code: the core renders the token vault\'s o
     // A Retry-After on every answer keeps the vault from its one transient retry (and its 300 ms pause); the status line
     // does not depend on it.
     fake.route(pv.host, pv.re, () => json(status, { error: { code: 'X' } }, { 'retry-after': '1' }));
-    const t = createTestDeps({ env: { ...LINKED_ENV }, fetch: fake.fetch });
+    const state = new FakeState();
+    const t = createTestDeps({ env: linkedEnvFor(state), state, fetch: fake.fetch });
     await linkDirect(t.env, t.state, fake, pv.p);
-    const api = await openVault(t.deps, t.sctx, { account: pv.p, kind: pv.p, address: pv.address });
+    const api = await openRestVault(t.deps, t.sctx, { account: LINKED_ACCOUNTS[pv.p].id, app: LINKED_ACCOUNTS[pv.p].app }, { write: false, send: false });
     const compiled = compileManifest(pv.decl, PUBLIC_HOSTNAME);
     if (!compiled.ok) throw new Error('does not compile');
     const bound = bindSettings(compiled.manifest, {});
@@ -1455,13 +1466,21 @@ describe('the error-recording hook: every error the handle itself raises on the 
       const seen: unknown[] = [];
       const sent: string[] = [];
       const f = fakeBearer(GRAPH_DECL, []);
+      // A write call of a writable binding (S2), so a forged write match reaches the transport preparation.
       const { handles: h } = fresh.createConnectorHandles({
-        ...f.input, decl, checker: bound.checker, recordError: (e) => { seen.push(e); },
+        ...f.input, decl, checker: bound.checker, recordError: (e) => { seen.push(e); }, writable: true, callKind: 'write',
         transports: { bearer: { host: 'graph.microsoft.com', request: async (path) => { sent.push(path); return bearerResponse(200); } } },
       });
       const cases: [Record<string, unknown>, string][] = [
         [{ method: 'POST' }, 'transport_method'], [{ headers: Object.freeze({ accept: 'x' }) }, 'transport_header'],
         [{ body: new Uint8Array(1) }, 'transport_body'],
+        // S2: a match the compiler could never produce: a PUT or DELETE write with a body kind, a POST write without one,
+        // a json write without its body, an empty write with one.
+        [{ method: 'PUT', class: 'write', bodyType: 'json', body: new Uint8Array(1) }, 'transport_method'],
+        [{ method: 'DELETE', class: 'write', bodyType: 'empty' }, 'transport_method'],
+        [{ method: 'POST', class: 'write', bodyType: null, body: new Uint8Array(1) }, 'transport_method'],
+        [{ method: 'POST', class: 'write', bodyType: 'json', body: null }, 'transport_body'],
+        [{ method: 'POST', class: 'write', bodyType: 'empty', body: new Uint8Array(1) }, 'transport_body'],
       ];
       for (const [over, rule] of cases) {
         forged = over;
@@ -1677,16 +1696,40 @@ describe('the per-call request ceiling admits the largest legitimate call of eac
     };
   }
 
-  it('graph-mail mail_list_folders at the old code\'s maximum: the 60-request walk and the six well-known reads (66) pass; a 67th is refused', async () => {
+  it('graph-mail mail_list_folders at the read maximum: the 60-request walk and the six well-known reads (66) pass; the write ceiling is 290, a 291st is refused', async () => {
     const f = fakeBearer(GRAPH_DECL, graphTree(60));
     const list = await createGraphMail(f.handles).listContainers({ counts: true });
     expect(list).toHaveLength(59);
     expect(f.calls).toHaveLength(66);
-    expect(GRAPH_DECL.limits.requestsPerCall).toBe(66);
+    expect(GRAPH_DECL.limits.requestsPerCall).toBe(290);
     expect(f.lines).toEqual([]);
+    for (let i = 66; i < 290; i++) await f.handles.http({ route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders' });
+    expect(f.calls).toHaveLength(290);
     expect(reasonOf(await rejection(f.handles.http({ route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders' })))).toEqual({ code: 'internal', reason: 'route_refused' });
-    expect(f.calls).toHaveLength(66);
+    expect(f.calls).toHaveLength(290);
     expect(JSON.parse(f.lines.at(-1)!).reason).toBe('requests_capped');
+  });
+
+  // S2 review finding C-3: a destination typed by path also reads the well-known Outbox (one request more: 233, was 232).
+  it('S2 graph-mail: the largest write call (a listing, a destination by path with its role and Outbox reads, 50 ids flagged and moved: 233) passes', async () => {
+    const tree = graphTree(60);
+    const answer = (path: string, o: { method?: string }): ReturnType<typeof bearerResponse> => {
+      if (o.method === 'PATCH') return bearerResponse(200, { id: path.split('/').pop()! });
+      if (o.method === 'POST') return bearerResponse(201, { id: `moved-${path.split('/')[4]}` });
+      return tree(path);
+    };
+    const rec = { targets: [] as string[], resolved: [] as string[] };
+    const f = fakeBearer(GRAPH_DECL, answer, { callKind: 'write', writable: true, call: recording(rec) });
+    const conn = createGraphMail(f.handles);
+    await conn.listContainers({ counts: true });
+    const dest = await conn.resolveContainer({ ref: 'F7', field: 'moveTo' });
+    const ids = Array.from({ length: 50 }, (_, i) => `AAMkMsg${i}`) as never[];
+    rec.targets.push(...(ids as string[]));
+    rec.resolved.push(dest.local);
+    const out = await conn.update!(ids, { markRead: true, moveTo: { local: dest.local } });
+    expect(out.results.every((r) => r.ok)).toBe(true);
+    expect(f.calls).toHaveLength(66 + 67 + 100);
+    expect(f.lines).toEqual([]);
   });
 
   it('graph-mail: a walk that needs a 61st request stops at the walk\'s own cap (too_many_folders), as the old code did, never at the ceiling', async () => {
@@ -1725,18 +1768,34 @@ describe('the per-call request ceiling admits the largest legitimate call of eac
     return bearerResponse(200, { id, labelIds: ['INBOX'], snippet: 's', sizeEstimate: 10, internalDate: '1794400000000', payload: { mimeType: 'text/plain', headers: [] } });
   }
 
-  it('gmail-mail mail_search by label name with 50 hits at the old code\'s maximum (labels, one page, 50 reads: 52) passes; a 53rd is refused', async () => {
+  it('gmail-mail mail_search by label name with 50 hits at the read maximum (labels, one page, 50 reads: 52) passes; the S2 ceiling is 160, a 161st is refused', async () => {
     const f = fakeBearer(GMAIL_DECL, gmailWorld, { account: GMAIL_ACCOUNT });
     const conn = gmailMailImpl().create(f.handles) as MailConnector;
     const c = await conn.resolveContainer({ ref: 'Clients/Acme', field: 'folder' });
     const page = await conn.search({ container: c.local, includeSnippets: false } as never, { limit: 50, position: null });
     expect(page.items).toHaveLength(50);
     expect(f.calls).toHaveLength(52);
-    expect(GMAIL_DECL.limits.requestsPerCall).toBe(52);
+    expect(GMAIL_DECL.limits.requestsPerCall).toBe(160);
     expect(f.lines).toEqual([]);
+    for (let i = 52; i < 160; i++) await f.handles.http({ route: 'labels', method: 'GET', path: '/gmail/v1/users/me/labels' });
     expect(reasonOf(await rejection(f.handles.http({ route: 'labels', method: 'GET', path: '/gmail/v1/users/me/labels' })))).toEqual({ code: 'internal', reason: 'route_refused' });
-    expect(f.calls).toHaveLength(52);
+    expect(f.calls).toHaveLength(160);
     expect(JSON.parse(f.lines.at(-1)!).reason).toBe('requests_capped');
+  });
+
+  it('S2 gmail-mail: the largest write call (a listing with counts, the label list, 50 ids starred and trashed: 151) passes', async () => {
+    const answer = (path: string, o: { method?: string }): ReturnType<typeof bearerResponse> =>
+      (o.method === 'POST' ? bearerResponse(200, { id: path.split('/')[6]!, labelIds: [] }) : gmailWorld(path));
+    const rec = { targets: [...GMAIL_IDS], resolved: [] as string[] };
+    const f = fakeBearer(GMAIL_DECL, answer, { account: GMAIL_ACCOUNT, callKind: 'write', writable: true, call: recording(rec) });
+    const conn = gmailMailImpl().create(f.handles) as MailConnector;
+    await conn.listContainers({ counts: true });
+    const trash = await conn.resolveContainer({ role: 'trash' });
+    rec.resolved.push(trash.local);
+    const out = await conn.update!(GMAIL_IDS as never[], { flagged: true, moveTo: { local: trash.local } });
+    expect(out.results.every((r) => r.ok)).toBe(true);
+    expect(f.calls).toHaveLength(51 + 100);
+    expect(f.lines).toEqual([]);
   });
 
   it('gmail-mail mail_list_folders with more labels than the count cap: the listing and 50 count reads (51) pass', async () => {
@@ -1745,5 +1804,172 @@ describe('the per-call request ceiling admits the largest legitimate call of eac
     expect(list.length).toBeGreaterThan(50);
     expect(f.calls).toHaveLength(51);
     expect(f.lines).toEqual([]);
+  });
+});
+
+// =====================================================================================================================
+// S2, the bearer write transport: a POST or PATCH of a write route carries the method, the checked body (the checker's
+// private copy) and the route's body kind; a GET still passes exactly `{maxBytes, timeoutMs}`; write routes exist only in
+// a write call of a writable binding.
+
+describe('S2: bearer writes through the vault\'s raw request', () => {
+  const DRAFT = new TextEncoder().encode('Subject: Hi\r\nMessage-ID: <d1@work.example>\r\n\r\nHello\r\n');
+  // The write targets these requests name, recorded as the category records them (the update inspectors fail closed).
+  const writeState = (): CallStateView => ({
+    outbound: () => null, snapshot: () => null, resolved: () => ['wk:inbox', 'TRASH'], composed: () => [], composedDrafts: () => [DRAFT], threadRefs: () => [],
+    targets: () => ['AAMkX', '18c2f0a1b2c3d4e5'],
+  });
+
+  it('a GET passes exactly {maxBytes, timeoutMs}; a PATCH adds method, body and body kind; an empty POST a zero-length body', async () => {
+    const seen: Record<string, unknown>[] = [];
+    const answer = (_p: string, o: object): ReturnType<typeof bearerResponse> => { seen.push({ ...o }); return bearerResponse(200, { id: 'AAMkX' }); };
+    const g = fakeBearer(GRAPH_DECL, answer, { callKind: 'write', writable: true, call: writeState() });
+    await g.handles.http({ route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders' });
+    await g.handles.http({ route: 'message-flags', method: 'PATCH', path: '/v1.0/me/messages/AAMkX', body: '{"isRead":true}' });
+    expect(Object.keys(seen[0]!).sort()).toEqual(['maxBytes', 'timeoutMs']);
+    expect(Object.keys(seen[1]!).sort()).toEqual(['body', 'bodyType', 'maxBytes', 'method', 'timeoutMs']);
+    expect(seen[1]).toMatchObject({ method: 'PATCH', bodyType: 'json', maxBytes: 4_194_304 });
+    expect(new TextDecoder().decode(seen[1]!.body as Uint8Array)).toBe('{"isRead":true}');
+    g.end();
+    const m = fakeBearer(GMAIL_DECL, answer, { account: GMAIL_ACCOUNT, callKind: 'write', writable: true, call: writeState() });
+    await m.handles.http({ route: 'message-trash', method: 'POST', path: '/gmail/v1/users/me/messages/18c2f0a1b2c3d4e5/trash' });
+    expect(m.calls).toEqual([{ path: '/gmail/v1/users/me/messages/18c2f0a1b2c3d4e5/trash', maxBytes: 2_097_152, timeoutMs: 20_000, method: 'POST', body: new Uint8Array(0), bodyType: 'empty' }]);
+    m.end();
+  });
+
+  it('the body sent is the checker\'s copy: changing the connector\'s bytes after the call started changes nothing on the wire', async () => {
+    const graphB = await import('../../../src/protocols/mailrest/graph');
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => { release = r; });
+    const sentBodies: Uint8Array[] = [];
+    const f = fakeBearer(GRAPH_DECL, async (_p, o) => { await gate; sentBodies.push(new Uint8Array(o.body!)); return bearerResponse(201, { id: 'AAMkD' }); },
+      { callKind: 'write', writable: true, call: writeState() });
+    const body = new TextEncoder().encode(graphB.draftMimeBody(DRAFT));
+    const pending = f.handles.http({ route: 'draft-create', method: 'POST', path: '/v1.0/me/messages', body });
+    body.fill(0x41);
+    release();
+    await pending;
+    expect(new TextDecoder().decode(sentBodies[0])).toBe(graphB.draftMimeBody(DRAFT));
+    f.end();
+  });
+
+  it('a write route of a writable binding in a read call, and of a binding that is not writable, never reaches the vault', async () => {
+    const req = { route: 'message-move', method: 'POST', path: '/v1.0/me/messages/AAMkX/move', body: '{"destinationId":"deleteditems"}' } as const;
+    const a = fakeBearer(GRAPH_DECL, () => bearerResponse(201, {}), { callKind: 'read', writable: true });
+    expect(reasonOf(await rejection(a.handles.http(req)))).toEqual({ code: 'internal', reason: 'route_refused' });
+    expect(JSON.parse(a.lines.at(-1)!).reason).toBe('write_in_read_call');
+    const b = fakeBearer(GRAPH_DECL, () => bearerResponse(201, {}), { callKind: 'write', writable: false });
+    expect(reasonOf(await rejection(b.handles.http(req)))).toEqual({ code: 'disabled', reason: 'read_only' });
+    expect([...a.calls, ...b.calls]).toEqual([]);
+    a.end();
+    b.end();
+  });
+
+  it('a BridgeError the vault throws for a write (its own status mapping) passes through by identity, unrecorded by the handle', async () => {
+    const own = new BridgeError('outcome_unknown');
+    const seen: unknown[] = [];
+    const f = fakeBearer(GRAPH_DECL, [own], { callKind: 'write', writable: true, call: writeState(), recordError: (e) => { seen.push(e); } });
+    const e = await rejection(f.handles.http({ route: 'message-move', method: 'POST', path: '/v1.0/me/messages/AAMkX/move', body: '{"destinationId":"inbox"}' }));
+    expect(e).toBe(own);
+    expect(seen).toEqual([]);
+    f.end();
+  });
+});
+
+// =====================================================================================================================
+// S2, review finding C-2: inside a write call, the tool's write routes only (writeRoutes) and only while the checked
+// connector's write gate is open (writeGate: inside update or saveDraft). Both refusals come before the inspector and the
+// transport, as internal{route_refused} with a closed rule; read routes and calls without the two inputs are unchanged.
+
+describe('S2 C-2: the write-route set and the write gate', () => {
+  const DRAFT = new TextEncoder().encode('Subject: Hi\r\nMessage-ID: <d1@work.example>\r\n\r\nHello\r\n');
+  // The write targets these requests name, recorded as the category records them (the update inspectors fail closed).
+  const state = (): CallStateView => ({
+    outbound: () => null, snapshot: () => null, resolved: () => ['wk:deleteditems', 'TRASH'], composed: () => [], composedDrafts: () => [DRAFT], threadRefs: () => [],
+    targets: () => ['AAMkX', '18c2f0a1b2c3d4e5'],
+  });
+  const gate = (): { isOpen: () => boolean; open: () => void; close: () => void } => {
+    let n = 0;
+    return { isOpen: () => n > 0, open: () => { n++; }, close: () => { n--; } };
+  };
+  const ok = () => bearerResponse(201, { id: 'AAMkX' });
+  const MOVE = { route: 'message-move', method: 'POST', path: '/v1.0/me/messages/AAMkX/move', body: '{"destinationId":"deleteditems"}' } as const;
+  const FLAGS = { route: 'message-flags', method: 'PATCH', path: '/v1.0/me/messages/AAMkX', body: '{"isRead":true}' } as const;
+  const lastRule = (lines: readonly string[]): unknown => JSON.parse(lines.at(-1)!).reason;
+
+  it('mail_send / mail_draft (draft-create only): a move and a flag change are refused (write_route_not_allowed) even with the gate open', async () => {
+    const g = gate();
+    g.open();
+    const f = fakeBearer(GRAPH_DECL, ok, { callKind: 'write', writable: true, call: state(), writeRoutes: ['draft-create'], writeGate: { isOpen: g.isOpen } });
+    for (const r of [MOVE, FLAGS]) {
+      expect(reasonOf(await rejection(f.handles.http(r)))).toEqual({ code: 'internal', reason: 'route_refused' });
+      expect(lastRule(f.lines)).toBe('write_route_not_allowed');
+    }
+    expect(f.calls).toEqual([]);
+    // The tool's own write route passes (the draft composed in the call).
+    const graphB = await import('../../../src/protocols/mailrest/graph');
+    expect((await f.handles.http({ route: 'draft-create', method: 'POST', path: '/v1.0/me/messages', body: graphB.draftMimeBody(DRAFT) })).status).toBe(201);
+    expect(f.calls).toHaveLength(1);
+    f.end();
+  });
+
+  it('mail_update (flags, move, modify, trash): draft-create is refused (write_route_not_allowed); its own routes pass', async () => {
+    const g = gate();
+    g.open();
+    const graphB = await import('../../../src/protocols/mailrest/graph');
+    const f = fakeBearer(GRAPH_DECL, ok, { callKind: 'write', writable: true, call: state(), writeRoutes: ['message-flags', 'message-move'], writeGate: { isOpen: g.isOpen } });
+    expect(reasonOf(await rejection(f.handles.http({ route: 'draft-create', method: 'POST', path: '/v1.0/me/messages', body: graphB.draftMimeBody(DRAFT) })))).toEqual({ code: 'internal', reason: 'route_refused' });
+    expect(lastRule(f.lines)).toBe('write_route_not_allowed');
+    expect(f.calls).toEqual([]);
+    for (const r of [MOVE, FLAGS]) expect((await f.handles.http(r)).status).toBe(201);
+    expect(f.calls).toHaveLength(2);
+    f.end();
+    const gm = fakeBearer(GMAIL_DECL, () => bearerResponse(200, { id: '18c2f0a1b2c3d4e5' }), {
+      account: GMAIL_ACCOUNT, callKind: 'write', writable: true, call: state(), writeRoutes: ['message-modify', 'message-trash'], writeGate: { isOpen: g.isOpen },
+    });
+    const gmailB = await import('../../../src/protocols/mailrest/gmail');
+    expect(reasonOf(await rejection(gm.handles.http({ route: 'draft-create', method: 'POST', path: gmailB.GMAIL_DRAFTS_PATH, body: gmailB.draftBody(DRAFT, null) })))).toEqual({ code: 'internal', reason: 'route_refused' });
+    expect((await gm.handles.http({ route: 'message-trash', method: 'POST', path: gmailB.trashPath('18c2f0a1b2c3d4e5') })).status).toBe(200);
+    gm.end();
+  });
+
+  it('a write route while the gate is closed (a read method of the connector) is refused (write_gate_closed), before the inspector; reads pass', async () => {
+    const g = gate();
+    const f = fakeBearer(GRAPH_DECL, ok, { callKind: 'write', writable: true, call: state(), writeRoutes: ['message-flags', 'message-move'], writeGate: { isOpen: g.isOpen } });
+    for (const r of [MOVE, FLAGS]) {
+      expect(reasonOf(await rejection(f.handles.http(r)))).toEqual({ code: 'internal', reason: 'route_refused' });
+      expect(lastRule(f.lines)).toBe('write_gate_closed');
+    }
+    // Even a body no inspector would accept is refused by the gate first (the gate is checked before any inspector).
+    expect(reasonOf(await rejection(f.handles.http({ ...MOVE, body: '{"destinationId":"sentitems"}' })))).toEqual({ code: 'internal', reason: 'route_refused' });
+    expect(lastRule(f.lines)).toBe('write_gate_closed');
+    expect(f.calls).toEqual([]);
+    expect((await f.handles.http({ route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders' })).status).toBe(201);
+    g.open();
+    expect((await f.handles.http(MOVE)).status).toBe(201);
+    g.close();
+    expect(reasonOf(await rejection(f.handles.http(MOVE)))).toEqual({ code: 'internal', reason: 'route_refused' });
+    expect(f.calls).toHaveLength(2);
+    f.end();
+  });
+
+  it('a gate whose isOpen throws or answers anything but true is closed; malformed inputs are a wiring error', async () => {
+    for (const isOpen of [() => { throw new Error('x'); }, () => 1, () => 'true']) {
+      const f = fakeBearer(GRAPH_DECL, ok, { callKind: 'write', writable: true, call: state(), writeGate: { isOpen: isOpen as unknown as () => boolean } });
+      expect(reasonOf(await rejection(f.handles.http(MOVE)))).toEqual({ code: 'internal', reason: 'route_refused' });
+      expect(f.calls).toEqual([]);
+      f.end();
+    }
+    for (const bad of [{ writeRoutes: 'draft-create' as unknown as string[] }, { writeRoutes: [1] as unknown as string[] }, { writeGate: {} as { isOpen: () => boolean } }]) {
+      expect(() => fakeBearer(GRAPH_DECL, ok, { callKind: 'write', writable: true, ...bad })).toThrow(BridgeError);
+    }
+  });
+
+  it('without the two inputs nothing changes (iCloud, DAV, the kit): a write route of a write call is sent as before', async () => {
+    // With recorded write targets (the update inspectors fail closed without them): only writeRoutes and writeGate are absent.
+    const f = fakeBearer(GRAPH_DECL, ok, { callKind: 'write', writable: true, call: state() });
+    expect((await f.handles.http(MOVE)).status).toBe(201);
+    expect(f.calls).toHaveLength(1);
+    f.end();
   });
 });

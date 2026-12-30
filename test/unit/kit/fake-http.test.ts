@@ -4,6 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import { GMAIL_MAIL_SEED, GRAPH_MAIL_SEED, HTTP_ERROR_BODY_CANARY, coreMessageSize } from '../../../src/categories/mail/conformance';
 import { BridgeError } from '../../../src/core/errors';
+import type { RouteBodyType } from '../../../src/gateway/contract';
 import { HTTP_TOKEN_CANARY, scriptedGmailServer, scriptedGraphServer, type ScriptedHttpServer } from '../../kit/fake-http';
 
 const O = { maxBytes: 2_097_152, timeoutMs: 20_000 };
@@ -27,7 +28,7 @@ describe('scriptedGraphServer', () => {
     expect(s.transport.host).toBe('graph.microsoft.com');
     const paths = [
       `/v1.0/me/mailFolders?${FOLDER_SELECT}&$top=100`, '/v1.0/me/mailFolders/AQMkInboxFolderId/childFolders?$top=100', '/v1.0/me/mailFolders/inbox?$select=id,displayName',
-      '/v1.0/me/mailFolders/AQMkProjects?$select=displayName', '/v1.0/me/mailFolders/inbox/messages?$top=3', '/v1.0/me/messages/AAMkMsg0001?$select=id',
+      '/v1.0/me/mailFolders/AQMkProjects01?$select=displayName', '/v1.0/me/mailFolders/inbox/messages?$top=3', '/v1.0/me/messages/AAMkMsg0001?$select=id',
       '/v1.0/me/messages/AAMkMsg0001/$value', '/v1.0/me/messages/AAMkMsg0001/attachments?$top=100', '/v1.0/me/contacts',
     ];
     for (const p of paths) await get(s, p);
@@ -72,7 +73,7 @@ describe('scriptedGraphServer', () => {
     expect(body((await get(s, '/v1.0/me/mailFolders/deleteditems?$select=id,displayName')).bytes)).toEqual({ id: 'AQMkDeletedItems', displayName: 'Deleted Items' });
     const g = scriptedGraphServer({ ...GRAPH_MAIL_SEED, containers: GRAPH_MAIL_SEED.containers.filter((c) => c.role !== 'archive') });
     expect((await get(g, '/v1.0/me/mailFolders/archive')).status).toBe(404);
-    expect(body((await get(s, '/v1.0/me/mailFolders/AQMkProjects?$select=displayName')).bytes)).toEqual({ id: 'AQMkProjects', displayName: 'Projects' });
+    expect(body((await get(s, '/v1.0/me/mailFolders/AQMkProjects01?$select=displayName')).bytes)).toEqual({ id: 'AQMkProjects01', displayName: 'Projects' });
     const page = body((await get(s, '/v1.0/me/mailFolders/inbox/messages?$top=3')).bytes);
     expect((page.value as { id: string }[]).map((m) => m.id)).toEqual(['AAMkMsg0007', 'AAMkMsg0006', 'AAMkMsg0005']);
     expect(page['@odata.nextLink']).toBe('https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?%24top=100&%24skiptoken=off3');
@@ -118,7 +119,7 @@ describe('the switches (and the vault\'s contract)', () => {
     expect([r.status, r.headers.get('retry-after')]).toEqual([429, '120']);
     expect(text(r.bytes)).toContain(HTTP_ERROR_BODY_CANARY);
     expect((await get(s, '/v1.0/me/mailFolders/junkemail')).status).toBe(200);
-    const a = await get(s, '/v1.0/me/mailFolders/AQMkProjects');
+    const a = await get(s, '/v1.0/me/mailFolders/AQMkProjects01');
     const b = await get(s, '/v1.0/me/mailFolders/AQMkArchive');
     expect([a.status, b.status, a.headers.get('retry-after')]).toEqual([503, 503, null]);
     expect(s.raisedBelow()).toEqual([]);
@@ -142,7 +143,7 @@ describe('the switches (and the vault\'s contract)', () => {
     expect([slow.code, slow.detail, clock]).toEqual(['upstream_unavailable', { reason: 'timeout' }, 20_001]);
     expect((await get(s, '/v1.0/me/mailFolders/drafts')).status).toBe(200);
     expect(clock).toBe(25_001);
-    const redirect = await thrown(get(s, '/v1.0/me/mailFolders/AQMkProjects'));
+    const redirect = await thrown(get(s, '/v1.0/me/mailFolders/AQMkProjects01'));
     expect([redirect.code, redirect.detail]).toEqual(['upstream_unavailable', { reason: 'redirect_rejected' }]);
     expect(s.requests().filter((r) => r.path.includes('steal'))).toEqual([]);
     const tiny = await thrown(get(s, '/v1.0/me/messages/AAMkMsg0001/$value', { maxBytes: 10, timeoutMs: 20_000 }));
@@ -224,5 +225,84 @@ describe('scriptedGmailServer', () => {
     const id = s.plantLargeMessage();
     expect(body((await get(s, `/gmail/v1/users/me/messages/${id}?format=minimal`)).bytes).sizeEstimate).toBe(4_194_305);
     expect(s.inboxCount()).toBe(8);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S2: the writes. The transport then also receives method, body and body kind (as the vault's raw request does); a GET's call
+// and record are exactly as above (the tests above pin that), a write's record adds method, body (text) and bodyType.
+
+const send = (s: ScriptedHttpServer, path: string, method: 'POST' | 'PATCH', bodyText: string | null, bodyType: RouteBodyType = 'json'): ReturnType<ScriptedHttpServer['request']> =>
+  s.transport.request(path, { ...O, method, bodyType, ...(bodyText !== null ? { body: new TextEncoder().encode(bodyText) } : {}) });
+const MIME = 'From: owner@work.example\r\nTo: friend@example.org\r\nSubject: Plan\r\nMessage-ID: <w@work.example>\r\n\r\nHello\r\n';
+const b64 = (s: string): string => btoa(s);
+const b64u = (s: string): string => btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+describe('scriptedGraphServer writes', () => {
+  it('PATCH sets read and flag state, a POST move changes the folder (the same id, or a new one), a draft is created from base64 MIME in Drafts; records carry method, body and body kind', async () => {
+    const s = scriptedGraphServer(GRAPH_MAIL_SEED);
+    const flags = '{"isRead":true,"flag":{"flagStatus":"flagged"}}';
+    const patched = await send(s, '/v1.0/me/messages/AAMkMsg0002', 'PATCH', flags);
+    expect(patched.status).toBe(200);
+    expect(s.messageState('AAMkMsg0002')).toMatchObject({ seen: true, flagged: true, container: 'AQMkInboxFolderId' });
+    expect(s.requests()[0]).toEqual({
+      route: 'message-flags', path: '/v1.0/me/messages/AAMkMsg0002', maxBytes: O.maxBytes, timeoutMs: O.timeoutMs, method: 'PATCH', body: flags, bodyType: 'json',
+    });
+    const moved = await send(s, '/v1.0/me/messages/AAMkMsg0002/move', 'POST', '{"destinationId":"archive"}');
+    expect([moved.status, body(moved.bytes).id]).toEqual([201, 'AAMkMsg0002']);
+    expect(s.messageState('AAMkMsg0002')?.container).toBe('AQMkArchive');
+    expect((await send(s, '/v1.0/me/messages/AAMkMsg0003/move', 'POST', '{"destinationId":"AQMkProjects01"}')).status).toBe(201);
+    expect(s.messageState('AAMkMsg0003')?.container).toBe('AQMkProjects01');
+    const made = await send(s, '/v1.0/me/messages', 'POST', b64(MIME), 'mime-base64');
+    const id = body(made.bytes).id as string;
+    expect([made.status, s.messageState(id)]).toEqual([201, expect.objectContaining({ container: 'AQMkDrafts', draft: true })]);
+    expect(s.createdDrafts()).toEqual([{ id, raw: MIME, threadId: null }]);
+    const inDrafts = body((await get(s, '/v1.0/me/mailFolders/drafts/messages?$top=10')).bytes).value as { id: string }[];
+    expect(inDrafts.map((m) => m.id)).toContain(id);
+    expect((await send(s, '/v1.0/me/messages', 'POST', '!!not base64!!', 'mime-base64')).status).toBe(400);
+    expect(s.requests().map((r) => r.route)).toEqual(['message-flags', 'message-move', 'message-move', 'draft-create', 'messages-list', 'draft-create']);
+  });
+
+  it('a well-known folder the world lacks is a 404 for a move; moveIssuesNewIds answers under a new id and the old one is gone; an unknown write path is no route', async () => {
+    const s = scriptedGraphServer(GRAPH_MAIL_SEED);
+    s.dropRole('archive');
+    expect((await send(s, '/v1.0/me/messages/AAMkMsg0001/move', 'POST', '{"destinationId":"archive"}')).status).toBe(404);
+    expect(s.messageState('AAMkMsg0001')?.container).toBe('AQMkInboxFolderId');
+    s.moveIssuesNewIds();
+    const moved = body((await send(s, '/v1.0/me/messages/AAMkMsg0001/move', 'POST', '{"destinationId":"AQMkProjects01"}')).bytes).id as string;
+    expect(moved).not.toBe('AAMkMsg0001');
+    expect([s.messageState('AAMkMsg0001'), s.messageState(moved)?.container]).toEqual([null, 'AQMkProjects01']);
+    expect((await send(s, '/v1.0/me/sendMail', 'POST', b64(MIME), 'mime-base64')).status).toBe(404);
+    expect(s.requests().at(-1)?.route).toBe(null);
+    s.statusAt('message-flags', 1, 429, '30');
+    const t = await send(s, '/v1.0/me/messages/AAMkMsg0001', 'PATCH', '{"isRead":false}');
+    expect([t.status, t.headers.get('retry-after')]).toEqual([429, '30']);
+  });
+});
+
+describe('scriptedGmailServer writes', () => {
+  it('modify adds and removes labels (SENT and DRAFT can never be applied, an unknown label is 400), trash adds TRASH and drops INBOX and takes no body, drafts.create makes a DRAFT message', async () => {
+    const s = scriptedGmailServer(GMAIL_MAIL_SEED);
+    const id = '18c2f0a1b2c3d402';   // unread, in the inbox
+    const mod = await send(s, `/gmail/v1/users/me/messages/${id}/modify`, 'POST', '{"addLabelIds":["STARRED"],"removeLabelIds":["UNREAD"]}');
+    expect([mod.status, body(mod.bytes).labelIds]).toEqual([200, ['INBOX', 'STARRED']]);
+    expect(s.messageState(id)).toMatchObject({ seen: true, flagged: true });
+    expect(s.requests()[0]).toMatchObject({ route: 'message-modify', method: 'POST', bodyType: 'json', body: '{"addLabelIds":["STARRED"],"removeLabelIds":["UNREAD"]}' });
+    expect((await send(s, `/gmail/v1/users/me/messages/${id}/modify`, 'POST', '{"addLabelIds":["SENT"]}')).status).toBe(400);
+    expect((await send(s, `/gmail/v1/users/me/messages/${id}/modify`, 'POST', '{"addLabelIds":["DRAFT"]}')).status).toBe(400);
+    expect((await send(s, `/gmail/v1/users/me/messages/${id}/modify`, 'POST', '{"addLabelIds":["Label_999"]}')).status).toBe(400);
+    expect((await send(s, `/gmail/v1/users/me/messages/${id}/trash`, 'POST', '{}', 'empty')).status).toBe(400);
+    const trashed = await send(s, `/gmail/v1/users/me/messages/${id}/trash`, 'POST', null, 'empty');
+    expect([trashed.status, [...(s.messageState(id)?.labels ?? [])].sort()]).toEqual([200, ['STARRED', 'TRASH']]);
+    expect(s.requests().at(-1)).toMatchObject({ route: 'message-trash', method: 'POST', bodyType: 'empty', body: '' });
+    const made = await send(s, '/gmail/v1/users/me/drafts', 'POST', `{"message":{"raw":"${b64u(MIME)}","threadId":"18c2f0a1b2c3d401"}}`);
+    const draft = body(made.bytes) as { id: string; message: { id: string; threadId: string; labelIds: string[] } };
+    expect([made.status, draft.message.labelIds, draft.message.threadId]).toEqual([200, ['DRAFT'], '18c2f0a1b2c3d401']);
+    expect(s.createdDrafts()).toEqual([{ id: draft.message.id, raw: MIME, threadId: '18c2f0a1b2c3d401' }]);
+    expect([...(s.messageState(draft.message.id)?.labels ?? [])]).toEqual(['DRAFT']);
+    expect(body((await get(s, '/gmail/v1/users/me/labels/DRAFT')).bytes)).toMatchObject({ messagesTotal: 2 });   // the fixture's draft-flagged message, and this one
+    expect((await send(s, '/gmail/v1/users/me/drafts', 'POST', '{"message":{"raw":"!!"}}')).status).toBe(400);
+    expect((await send(s, '/gmail/v1/users/me/messages/send', 'POST', '{}')).status).toBe(404);   // the send is no connector route
+    expect(s.requests().at(-1)?.route).toBe(null);
   });
 });

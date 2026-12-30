@@ -4,12 +4,27 @@
 // Order: Host/Origin re-check → auth props/scope/client pin (401 invalid_token) → POST only (405) → drop
 // Mcp-Session-Id (SEC-41: no session state) → normalizeMcpRequest (1 MiB cap, header repair) → a fresh SDK handler
 // whose factory builds a fresh McpServer with only the effective families' tools.
+//
+// Run 2 (S2): after auth and the method check, the stored panel settings are read ONCE per request (loadSettings: one
+// settingsGet, reused by revision) and the request's deps get `cfg = withSettings(cfg, snap)`. With an empty document
+// (or PANEL_SETTINGS=off) that is the very same Config object, so nothing a client sees changes. PANEL_SETTINGS=off keeps
+// one thing of the stored settings, the mail filter (src/settings/store.ts), so it is applied below as with the switch on.
+//
+// S3: the same snapshot's `tools` view gives the request's tool surface (src/gateway/surface.ts; no `tools` section → the
+// identity surface, S2's texts), with no further storage call; and a `tools/call` request's tool name (from the parsed
+// body) is passed as ToolDeps.calledName, for the old-name answer only. The same snapshot's `mailFilter` view gives the
+// request's deps their `mailFilter` member, always set: null when no filter is stored (nothing is built for one), else what
+// applies it (src/gateway/mail-filter/enforce.ts), with the Workers AI binding when there is one. No call is made here.
 import { createMcpHandler, type AuthInfo } from '@modelcontextprotocol/server';
+import { withSettings } from '../core/config';
 import type { AppDeps, RequestScope } from '../core/context';
 import { randomToken } from '../core/crypto';
 import type { Env, ExportedHandlerWithFetch } from '../core/env';
 import { jsonResponse } from '../core/http';
 import type { ControlState } from '../core/state';
+import { createMailFilterRuntime } from '../gateway/mail-filter/enforce';
+import { toolSurface } from '../gateway/surface';
+import { loadSettings } from '../settings/store';
 import { checkHostAndOrigin, MCP_MAX_BODY_BYTES, normalizeMcpRequest } from './compat';
 import { buildServer, type ToolDeps } from './server';
 
@@ -50,6 +65,15 @@ async function verifyAuth(ctx: unknown, deps: AppDeps, scope: RequestScope): Pro
 
   const expiresAt = typeof a.expiresAt === 'number' && Number.isFinite(a.expiresAt) ? a.expiresAt : undefined;
   return { auth: { token: a.token, clientId: a.clientId, scopes: [...(a.scope as string[])], ...(expiresAt !== undefined ? { expiresAt } : {}) } };
+}
+
+/** S3: the tool name of a single `tools/call` request body, or undefined (any other method, a batch, no string name). */
+export function calledNameOf(parsedBody: unknown): string | undefined {
+  if (parsedBody === null || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) return undefined;
+  const msg = parsedBody as { method?: unknown; params?: unknown };
+  if (msg.method !== 'tools/call' || msg.params === null || typeof msg.params !== 'object' || Array.isArray(msg.params)) return undefined;
+  const name = (msg.params as { name?: unknown }).name;
+  return typeof name === 'string' ? name : undefined;
 }
 
 function withoutSessionHeader(r: Response): Response {
@@ -95,12 +119,21 @@ export function createMcpApiHandler(deps: AppDeps, scope: RequestScope): Exporte
     }
     for (const adjust of normalized.adjustments) log.info('compat', { cid, adjust });
 
+    // The stored panel settings, once per request (never throws: an unavailable store fails closed per section).
+    const settings = await loadSettings(deps, cid);
+    const cfg = withSettings(deps.cfg, settings);
+    const requestDeps: AppDeps = { ...deps, cfg, mailFilter: createMailFilterRuntime(settings.view.mailFilter, deps) };
+
     // One ToolDeps per request: the tool layer (src/gateway/tools.ts) keys the request's call state on it (its service
     // context and per-call deps view, built once at the first effective tool family, as the services memo was).
+    // S3: the tool surface of this request's settings (memoised per view; null → the identity surface).
+    const calledName = calledNameOf(normalized.parsedBody);
     const toolDeps: ToolDeps = {
-      deps,
+      deps: requestDeps,
       scope,
       nonce: randomToken(6),
+      surface: toolSurface(settings.view.tools ?? null),
+      ...(calledName !== undefined ? { calledName } : {}),
     };
     const authInfo: AuthInfo = {
       token: verified.auth.token,

@@ -480,7 +480,9 @@ export async function withImapSession<K extends ImapSessionKind, T>(deps: AppDep
         && e.detail.reason !== 'deadline'
         // D6b FIX D-FIX-NORETRY: a connector answer that failed its own schema check is deterministic; a second session
         // would meet the same answer, so a read is not retried on it (it used to log retry_session and run again).
-        && e.detail.reason !== 'connector_output_invalid' && sctx.signal?.aborted !== true
+        && e.detail.reason !== 'connector_output_invalid'
+        // The owner's mail filter could not decide: not a session failure, and a second session would ask the model again.
+        && e.detail.reason !== 'mail_filter_unavailable' && sctx.signal?.aborted !== true
         && remainingMs(sctx) > READ_RETRY_DELAY_MS + MIN_RETRY_BUDGET_MS;
       if (!retry) throw e;
       sctx.log.warn('upstream', { cid: sctx.correlationId, upstream: 'imap', reason: 'retry_session', attempt: 1 });

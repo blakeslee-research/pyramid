@@ -10,10 +10,13 @@ import type { ToolDeps } from '../server';
 
 export const ACCOUNTS_LIST_TITLE = 'List accounts';
 
+/** S3, the declared description change (D-S3-STATUS): the words inserted into the S2 text, after `not_linked, `. */
+export const ACCOUNTS_LIST_S3_INSERTION = 'app_credentials_rejected, ';
+
 export const ACCOUNTS_LIST_DESCRIPTION = 'The accounts you can use and their tags. Per account: account (the id to pass as accounts or account), '
   + 'label, status, and per category (mail, calendar, contacts) its tags, connector, access after the owner\'s policy (read-only, '
   + 'read-write, read-write-send, or read-write-draft: sends are saved as drafts for the owner), capabilities and, when it is not '
-  + 'ok, status (not_linked, relink_required, insufficient_scope, circuit_open, config_problem). Call this first. Read tools search '
+  + 'ok, status (not_linked, app_credentials_rejected, relink_required, insufficient_scope, circuit_open, config_problem). Call this first. Read tools search '
   + 'every account listed unless you pass accounts or tags; every write needs account. category limits the list to one category.';
 
 /** The capabilities a connector declares (its manifest's base capabilities; none for an unknown connector). */

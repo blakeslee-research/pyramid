@@ -9,7 +9,7 @@ Starting the Worker under `wrangler dev` is itself a check: workerd refuses work
 (for example generating random values at module load), which the unit-test runtime tolerates. If the Worker does not
 come up, `start-worker.sh` exits and the log in `/tmp/wrangler.log` shows why.
 
-What it covers, in order (113 checks in the script; it prints each as PASS or FAIL; the numbering below groups them by topic, and the script's own step numbers differ slightly in order):
+What it covers, in order (213 checks in the script; it prints each as PASS or FAIL; the numbering below groups them by topic, and the script's own step numbers differ slightly in order):
 
 1. **First-time setup.**
    - The throwaway `SETUP_TOKEN` is strong (random, 48 characters).
@@ -17,24 +17,80 @@ What it covers, in order (113 checks in the script; it prints each as PASS or FA
      **cannot** create a discoverable credential cannot enroll: the browser refuses, the page says "The passkey prompt
      was cancelled or failed.", and nothing is stored.
    - A wrong setup token is refused (403 `invalid_setup_token`). Submit the real token and register a passkey
-     (resident key, user verification on). The run lands signed in on `/owner?notice=enrolled`.
+     (resident key, user verification on). The run lands signed in on `/owner/security?notice=enrolled`.
    - `/setup` then still answers **200 with the same static page** (it never reveals whether enrollment is open), and
      a setup attempt with the consumed token is answered **exactly like a wrong token** (403, identical body).
 2. **Sign out and back in.** Sign out, then check that `/owner` redirects to the login page. Sign in with the
    passkey: the sign-in options carry an **empty `allowCredentials`**, so the browser must find the passkey as a
    discoverable credential. A credential imported **without** discoverability cannot sign in (the page ends on "The
    passkey prompt was cancelled or failed."); the same passkey as a discoverable credential can.
-3. **Owner page.**
+3. **Owner panel** (nine pages: `/owner` Overview, `/owner/accounts`, `/owner/apps` Provider apps, `/owner/policy`,
+   `/owner/tools` Tools, `/owner/mail-filter` Mail filter, `/owner/changes`, `/owner/activity`, `/owner/security`, each
+   reached through the navigation).
+   - **Mail filter (F1).** The page renders with no filter and says what a caught message means. A value that is not a
+     domain is refused (422). Adding a block rule and ticking the Financial category need no passkey. The test box
+     answers with the rule, with the category, and "Would be shown". With the rule in place, tool calls through the
+     local Worker no longer see the message: a search omits it, opening its old id answers `not_found`, folder counts
+     are null and `account_info` says a filter applies. The page shows the counts (mail withheld, AI checks, daily
+     budgets). The AI switch stands beside the privacy statement and the "Workers AI is not connected" note (the local
+     Worker has no `ai` binding); with AI on, the test box and a search say that mail could not be checked. Removing the
+     rule, and removing the whole filter, need the passkey, after which both messages are there again. The mail is a
+     scripted server inside the local Worker (see `start-worker.sh`, `POST /__check/mail`): no mail provider is
+     contacted.
    - Every owner form carries the CSRF token and a **single-use action token**. Create the OAuth client: the id and
      secret are shown once. **Reloading that page (form resubmission) shows the 409 "already submitted" page**, no
      secret, and the client id is unchanged.
    - Add a second passkey from a second virtual authenticator.
-   - Check the read-only display: capabilities, outbound allowlist, IP allowlist, limits and time zone. The unset
-     daily caps show `no daily cap`, the deletes cap shows `10` (set by `start-worker.sh`), and the IMAP connection
-     limit shows `2`.
+   - Check the read-only display ("Rules for every account" on the Accounts page, which points to Policy for changing them): capabilities, outbound allowlist, IP allowlist
+     (Security page), limits and time zone. Each capability and limit shows a plain label with the
+     raw code or key as small secondary text. The unset daily caps show `no daily cap`, the deletes cap shows `10`
+     (set by `start-worker.sh`), and the IMAP connection limit shows `2`.
    - Turn the kill switch on: `/token` and `/mcp` answer 503. Turn it off again. **Replaying the earlier "Turn ON"
      form** (spent action token) answers 409 and changes nothing.
    - **Connect Claude now**, then **Disarm**: an approval after Disarm is refused.
+   - **Settings (S2).** Every change is shown on a confirm page first; one that lets Claude do more is confirmed with the
+     passkey (the virtual authenticator answers the step-up), a restricting one is saved without it.
+     - Provider apps shows the exact redirect address with a Copy button and a how-to per provider. Add a Google app: the
+       confirm page asks for the passkey and the client secret again; afterwards the secret shows only as "Stored on …"
+       and never appears in a page.
+     - Add an account (every switch on, read-only and draft-only off, with the note that sends to people not on the
+       allowlist become drafts): the card offers Sign in. Switch it off (no passkey) and on again (passkey). Remove it
+       (no passkey), then run the clean-up step.
+     - iCloud: switch writing off (no passkey) and on again (passkey).
+     - Remove the one allowlist address (no passkey): the list is empty. The change log lists every change with Undo on
+       the newest, and a change's details show the removed address as "before". Undo it there (passkey): the address
+       is back.
+     - The provider-app and account steps need `LINKED_TOKEN_KEY` in `$WORK/bridge.env` (the key that seals client secrets
+       and sign-ins). Without it the script records one failure and skips them.
+   - **Tools (S3).** The Tools page lists the 20 built-in tools (each shown), opens with "Let Claude send only to certain
+     people" in three steps with a button, and always says that tool changes show in a new Claude conversation. The tool
+     editor previews exactly what Claude sees now (name, description, input schema as JSON, whether it can be used).
+     - **Hide** a tool: restricting, no passkey; the confirm page says Claude will not see it. **Show** it again needs the
+       passkey. **Rename** needs the passkey; the confirm page shows the planned name. Give a tool a description containing
+       `<script>` and `</pre>`: the confirm page, the Tools page and the editor show it as text (nothing runs, nothing is
+       injected), the confirm page shows all of it, and the preview adds the fixed sentences the code appends. A **refused**
+       description (a 1,400-character text with the word the screen refuses) comes back as the editor itself: the reasons
+       above it, the whole typed text still in the form, nothing saved, and no advice to use the Back button (a browser's Back
+       would show an empty form). **Restore**
+       the built-in name and description: restricting, no passkey.
+     - The guided flow: the button opens the preset form for the send tool with `to` to be fixed and `cc` and `bcc` taken
+       away. Create "send_to_accountant" (passkey): the confirm page previews what Claude will read, with no address in
+       it and no `to`, `cc` or `bcc` left to fill in. The Tools page then offers "Hide this tool" in one click
+       (no passkey); the preset stays listed under the hidden send tool. The change log reads these changes in plain
+       words and never shows a description.
+   - **Tools over MCP and the Activity log (S3, after the client rotation).** With the preset in place and the send tool
+     hidden, `tools/list` no longer lists `mail_send`, lists `send_to_accountant` with the base title and "(preset)" and a
+     schema without `to`, `cc` and `bcc`, and carries the fixed address nowhere. A call to the hidden `mail_send` is refused;
+     a call to the preset that names a recipient is refused first (`fixed_by_preset`), before anything is sent.
+     The script then **seeds audit rows** with refused write calls (an empty `mail_update` is `invalid_input` and is
+     audited; no upstream is contacted): 520 by default, set `ACTIVITY_SEED_ROWS=<n>` for a shorter run (the "past row 500"
+     claim is then only proven when n is above 500). RL_MCP allows 120 requests a minute per grant, so seeding is paced at
+     100 a minute (about five minutes for 520 rows). Activity shows 25 calls a page with "Searched back to <date>", the
+     Older link walks every stored call exactly once to "Searched everything older than the page above" (a page after the
+     first never claims "the whole log"), the filter finds the preset's call
+     ("send_to_accountant (preset of mail_send)") among all of them, and filtering by the built-in finds it too.
+     Finally the preset is removed (no passkey), the removal is undone from the change log (passkey: it lets Claude do
+     more), the preset is removed again and the send tool shown again, and the tool list is the one of step 4c.
 4. **OAuth authorization-code flow, acting as Claude's client.**
    - Read the RFC 9728 and RFC 8414 metadata.
    - Open `/authorize` with PKCE S256, the exact redirect URI `https://claude.ai/api/mcp/auth_callback` and
@@ -83,7 +139,10 @@ The script exits 0 only when every check passes, and writes a JSON report to `$W
   not with a blanket "ignore all certificate errors". The Node-side client in the script trusts the throwaway CA only.
 - The default test hostname is `mcp.example.com`; override it with `BRIDGE_HOST`. The shipped `wrangler.jsonc` holds
   `REPLACE_ME` placeholders, which the Worker never sees in this run: the script writes a copy of `wrangler.jsonc` to
-  `$WORK/wrangler.jsonc` (absolute `main`, the route pattern set to the test hostname) and passes it with `--config`.
+  `$WORK/wrangler.jsonc` and passes it with `--config`. In the copy `main` is `$WORK/entry.ts` (generated: the
+  repository's own Worker, plus the local-only `POST /__check/mail` route for the mail filter checks), the route pattern
+  is the test hostname, and the `ai` binding is deleted (Workers AI has no local simulation; the script refuses to start
+  if any form of it is left).
 - The identity and settings it needs come from the script as well. Secrets and local overrides go into
   `$WORK/bridge.env`, which is loaded with `wrangler dev --env-file` and lives outside the repository:
   - a random 48-character alphanumeric `SETUP_TOKEN` (weak tokens are treated as no token by the Worker; the script
@@ -101,8 +160,12 @@ The script exits 0 only when every check passes, and writes a JSON report to `$W
   removing `$WORK` removes it. (Wrangler also writes its logs outside the tree: under `~/.config/.wrangler/logs/` on
   Linux and `~/Library/Preferences/.wrangler/logs/` on macOS. Under `sudo` that is root's home, not yours.)
 - `RL_AUTH` allows 30 requests per minute per address group, and the local rate limiter enforces it. The script counts
-  its requests and pauses (about a minute at a time) when needed, so a full run takes about 6–8 minutes. `/mcp` is
-  charged to `RL_MCP` (120 per minute): anonymous requests per address group, authenticated ones per grant.
+  its requests and pauses (about a minute at a time) when needed, so a full run takes about 20 minutes in a container
+  (6–8 without the tool steps; the Activity seeding in step 9b adds about five minutes, see `ACTIVITY_SEED_ROWS`).
+  `/mcp` is charged to `RL_MCP` (120 per minute): anonymous requests per address group, authenticated ones per grant.
+- An owner session lasts 10 minutes, shorter than a full run. When a panel page sends the browser to the login page the
+  script signs in again with the same passkey and opens the page again (it prints a note; the sign-in itself is checked
+  in steps 2 and 10a), so a long run is not a failure.
 
 ## Prerequisites
 

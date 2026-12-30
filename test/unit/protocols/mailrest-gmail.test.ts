@@ -1,26 +1,26 @@
-// src/protocols/mailrest/gmail.ts against TODAY's Gmail code as the oracle (test/oracle/linked-gmail-head.ts, the frozen
-// copy of src/linked/gmail.ts at commit 20dd784). Today's pure helpers are private to that file, and this suite runs in
-// workerd (no eval), so they are COPIED below between two marker lines, and the first test pins the copy to the oracle's
-// bytes: the copy is today's code, not a restatement. The exported constants are compared with the oracle's exports (the
-// live module re-exports this module's own). What lived inline in today's service (the label filter, the counts, the id
-// page, the query terms, the
-// request paths) is compared with the oracle SERVICE driven over FakeLinked and the real egress: same requests, same results.
-// Seeded property tests cover query building and encoding, the JSON readers and the part walk; body decoding with and
-// without padding and with invalid input; the rebuilt-header filter is tied to synthesizeAndParse on generated lists.
-import { beforeEach, describe, expect, it } from 'vitest';
+// src/protocols/mailrest/gmail.ts against the replaced Gmail code (src/linked/gmail.ts at commit 20dd784). That code's pure
+// helpers were private, and this suite runs in workerd (no eval), so they are COPIED below between two marker lines; until
+// S2 the copy was pinned to the bytes of a frozen copy of the old service, which S2 retires, so the copy is now the pinned
+// literal reference. The old code's exported constants are literals below. What lived inline in the old service (the
+// label filter, the counts, the id page, the query terms, the request paths) is pinned in
+// test/unit/connectors/gmail-mail-unit.test.ts and by the seven linked recordings. Seeded property tests cover query
+// building and encoding, the JSON readers and the part walk; body decoding with and without padding and with invalid input;
+// the rebuilt-header filter is tied to synthesizeAndParse on generated lists. S2 adds the write builders.
+import { describe, expect, it } from 'vitest';
 import { b64urlDecode } from '../../../src/core/crypto';
 import { decodeCursor, queryHash } from '../../../src/core/ids';
 import type { MailFlags } from '../../../src/core/services';
 import { parseJsonObject } from '../../../src/gateway/oauth/access';
-import { forgetLinkedAccessTokens } from '../../../src/linked/access';
 import * as live from '../../../src/categories/mail/entry';
 import { searchArgs, searchHashInput, synthesizeAndParse } from '../../../src/protocols/mailrest/common';
 import * as G from '../../../src/protocols/mailrest/gmail';
-import * as oracle from '../../oracle/linked-gmail-head';
-import { FakeLinked, json, LINKED_ENV, linkDirect } from '../../fakes/fake-linked';
-import { createTestDeps } from '../../fakes/test-deps';
+/** The replaced code's exported values (src/linked/gmail.ts at 20dd784), as literals since S2 retired its frozen copy. */
+const oracle = Object.freeze({
+  GMAIL_ROLE_LABELS: Object.freeze({ inbox: 'INBOX', sent: 'SENT', drafts: 'DRAFT', trash: 'TRASH', junk: 'SPAM' } as const),
+  ALL_MAIL: 'All Mail',
+});
 
-// ----- BEGIN verbatim copy of test/oracle/linked-gmail-head.ts (today's private helpers) -----
+// ----- BEGIN verbatim copy of the replaced code's private helpers (src/linked/gmail.ts at 20dd784) -----
 /** System labels shown as folders; the rest (UNREAD, CHAT, CATEGORY_*) are views, not places. */
 const LISTED_SYSTEM: ReadonlySet<string> = new Set(['INBOX', 'SENT', 'DRAFT', 'SPAM', 'TRASH', 'STARRED', 'IMPORTANT']);
 const LABEL_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -188,11 +188,11 @@ function randomPart(r: R, depth: number): unknown {
 
 // ---------------------------------------------------------------------------------------------------------------------
 
-// The byte-for-byte pin of the copy above to the oracle is in test/unit/connectors/gmail-mail-unit.test.ts ("the helper
-// tests' copy of today's helpers is the oracle's bytes"): vite's import.meta.glob never lists the importing file itself.
+// The copy above is the pinned reference since S2 (its byte-for-byte tie to the frozen copy of the old service is retired
+// with that copy).
 
 describe('the verbatim copy and the constants', () => {
-  it('GMAIL_ROLE_LABELS and ALL_MAIL deep-equal the oracle\'s exports; the facade re-exports the very same table; every export is frozen', () => {
+  it('GMAIL_ROLE_LABELS and ALL_MAIL deep-equal the replaced code\'s exports (literals); the facade re-exports the very same table; every export is frozen', () => {
     expect(G.GMAIL_ROLE_LABELS).toEqual(oracle.GMAIL_ROLE_LABELS);
     // src/linked/gmail.ts re-exports this module's constants: the facade's exports are the old code's values, and the
     // same object, not a copy.
@@ -363,152 +363,49 @@ describe('the moved helpers equal today\'s on seeded inputs', () => {
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Against the oracle SERVICE: what lived inline in today's code
+// S2 writes: the paths and canonical bodies of the modify, trash, draft and thread routes, with the closed label rules
 
-interface World {
-  labels: unknown;
-  counts: Map<string, Response>;
-  list: unknown;
-  meta: Map<string, Response>;
-  minimal: Response | null;
-  raw: Response | null;
-}
-
-async function oracleWorld() {
-  const fake = new FakeLinked();
-  const t = createTestDeps({ env: { ...LINKED_ENV }, fetch: fake.fetch });
-  await linkDirect(t.env, t.state, fake, 'gmail');
-  const w: World = { labels: { labels: [] }, counts: new Map(), list: {}, meta: new Map(), minimal: null, raw: null };
-  fake.route('gmail.googleapis.com', /^\/gmail\/v1\/users\/me\/labels$/, () => json(200, w.labels));
-  fake.route('gmail.googleapis.com', /^\/gmail\/v1\/users\/me\/labels\/[^/]+$/, (rq) => (w.counts.get(decodeURIComponent(rq.url.pathname.split('/').pop()!)) ?? json(404, {})).clone());
-  fake.route('gmail.googleapis.com', /^\/gmail\/v1\/users\/me\/messages$/, () => json(200, w.list));
-  fake.route('gmail.googleapis.com', /^\/gmail\/v1\/users\/me\/messages\/[0-9a-f]+$/, (rq) => {
-    const f = rq.url.searchParams.get('format');
-    if (f === 'minimal') return w.minimal!.clone();
-    if (f === 'raw' || f === 'full') return w.raw!.clone();
-    return (w.meta.get(rq.url.pathname.split('/').pop()!) ?? json(404, {})).clone();
-  });
-  const svc = oracle.createGmailMailService(t.deps, t.sctx);
-  const paths = (): string[] => t.egressCalls.filter((c) => c.kind === 'linked' && c.detail.startsWith('gmail ')).map((c) => c.detail.slice('gmail '.length));
-  return { w, svc, paths, t };
-}
-
-beforeEach(() => forgetLinkedAccessTokens());
-
-describe('against the oracle service', () => {
-  it('query terms and the page path: seeded queries give today\'s request byte for byte', async () => {
-    const { svc, paths } = await oracleWorld();
-    const r = rng(7);
-    const dates = (): string => `${int(r, 2000, 2030)}-${String(int(r, 1, 12)).padStart(2, '0')}-${String(int(r, 1, 28)).padStart(2, '0')}`;
-    for (let i = 0; i < 200; i++) {
-      const q: Record<string, unknown> = { folder: pick(r, ['All Mail', 'all', 'inbox', ' Junk ', 'SENT', 'trash', 'Drafts']), limit: int(r, 1, 50), includeSnippets: r() < 0.5 };
-      for (const k of ['from', 'to', 'subject', 'text']) if (r() < 0.6) q[k] = r() < 0.1 ? '   ' : text(r, 30);
-      if (r() < 0.4) q.since = dates();
-      if (r() < 0.4) q.before = dates();
-      if (r() < 0.3) q.unreadOnly = r() < 0.7;
-      if (r() < 0.3) q.flaggedOnly = r() < 0.7;
-      const before = paths().length;
-      await svc.search(q as never);
-      const sent = paths().slice(before);
-      const a = searchArgs(q as never);
-      const f = a.folder.trim().toLowerCase();
-      const labelId = f === 'all mail' || f === 'all' ? null : G.roleLabelOf(f);
-      expect(sent, JSON.stringify(q)).toEqual([G.messagesListPath(a.limit, labelId, G.gmailSearchTerms(a), null)]);
-    }
+describe('S2 write builders', () => {
+  it('paths: modify, trash and the thread read are the message path\'s siblings; drafts is the collection', () => {
+    expect(G.modifyPath('18c2f0a1b2c3d4e5')).toBe('/gmail/v1/users/me/messages/18c2f0a1b2c3d4e5/modify');
+    expect(G.trashPath('18c2f0a1b2c3d4e5')).toBe('/gmail/v1/users/me/messages/18c2f0a1b2c3d4e5/trash');
+    expect(G.threadPath('18c2f0a1b2c3d4e5')).toBe(G.messagePath('18c2f0a1b2c3d4e5', 'minimal'));
+    expect(G.GMAIL_DRAFTS_PATH).toBe('/gmail/v1/users/me/drafts');
   });
 
-  it('the page token goes last, encoded; the next token only in Gmail\'s form; ids filtered and cut at the limit, in order', async () => {
-    const { svc, paths, w } = await oracleWorld();
-    const r = rng(8);
-    for (let i = 0; i < 60; i++) {
-      const ids = Array.from({ length: int(r, 0, 12) }, () => (r() < 0.8 ? hex(r, int(r, 5, 33)) : pick(r, [7, null, 'NOT-HEX', { id: 1 }])));
-      const messages = ids.map((id) => (r() < 0.95 ? { id } : id));
-      const token = pick(r, ['tok_-9', 'bad token', '', 'a'.repeat(512), 'a'.repeat(513), 5]);
-      w.list = { messages, nextPageToken: token };
-      w.meta = new Map();
-      const limit = int(r, 1, 10);
-      for (const m of messages) {
-        const id = typeof m === 'object' && m !== null ? (m as { id: unknown }).id : null;
-        if (typeof id === 'string') w.meta.set(id, r() < 0.2 ? json(404, {}) : json(200, { id, labelIds: ['INBOX'] }));
-      }
-      const before = paths().length;
-      const page = await svc.search({ folder: 'inbox', limit, includeSnippets: false });
-      const body = w.list as Record<string, unknown>;
-      const want = G.messageIdsOf(body, limit);
-      expect(paths().slice(before)).toEqual([`/gmail/v1/users/me/messages?maxResults=${limit}&labelIds=INBOX`, ...want.map((id) => G.metadataPath(id))]);
-      expect(page.items.map((x) => x.id)).toEqual(want.filter((id) => w.meta.get(id)!.status === 200).map((id) => `mg1.${id}`));
-      const next = G.nextPageTokenOf(body);
-      const qh = await queryHash(searchHashInput(searchArgs({ folder: 'inbox', limit, includeSnippets: false })));
-      expect(page.nextCursor === null ? null : String(decodeCursor(page.nextCursor, 'gmail', qh).t)).toBe(next);
-      if (page.nextCursor !== null) expect(String(decodeCursor(page.nextCursor, 'gmail', qh).f)).toBe('INBOX');
-      if (page.nextCursor !== null) {
-        const before2 = paths().length;
-        w.list = {};
-        await svc.search({ folder: 'inbox', limit, includeSnippets: false, cursor: page.nextCursor });
-        expect(paths().slice(before2)).toEqual([G.messagesListPath(limit, 'INBOX', [], next)]);
-      }
+  it('the label rules: INBOX, UNREAD, STARRED and Label_<1 to 20 digits> only; Sent, Drafts, Trash, Spam, Chat, Important never', () => {
+    expect([...G.GMAIL_MODIFY_SYSTEM_LABELS]).toEqual(['INBOX', 'UNREAD', 'STARRED']);
+    expect([...G.GMAIL_NEVER_MODIFIED_LABELS]).toEqual(['SENT', 'DRAFT', 'TRASH', 'SPAM', 'CHAT', 'IMPORTANT']);
+    expect(G.GMAIL_MODIFY_MAX_PER_LIST).toBe(4);
+    for (const l of ['INBOX', 'UNREAD', 'STARRED', 'Label_1', 'Label_12345678901234567890']) expect(G.isModifiableLabel(l), l).toBe(true);
+    for (const l of [...G.GMAIL_NEVER_MODIFIED_LABELS, 'CATEGORY_SOCIAL', 'inbox', 'Label_', 'Label_x', 'Label_123456789012345678901', '', null, 7]) {
+      expect(G.isModifiableLabel(l), String(l)).toBe(false);
     }
+    // No label is both modifiable and never modified.
+    for (const l of G.GMAIL_NEVER_MODIFIED_LABELS) expect(G.GMAIL_MODIFY_SYSTEM_LABELS).not.toContain(l);
   });
 
-  it('labels: today\'s id/name filter, type default, system filter, counts of the first 50 in order (404 and malformed → null)', async () => {
-    const { svc, paths, w } = await oracleWorld();
-    const r = rng(9);
-    for (let i = 0; i < 40; i++) {
-      const n = i % 10 === 0 ? int(r, 50, 60) : int(r, 0, 12);
-      const labels = Array.from({ length: n }, () => {
-        if (r() < 0.05) return junk(r);
-        const l: Record<string, unknown> = {
-          id: r() < 0.9 ? pick(r, ['INBOX', 'SENT', 'DRAFT', 'SPAM', 'TRASH', 'STARRED', 'IMPORTANT', 'UNREAD', 'CHAT', `Label_${int(r, 0, 99)}`]) : pick(r, ['../x', '', 5, 'a b']),
-          name: r() < 0.95 ? text(r, 10) : 3,
-        };
-        if (r() < 0.8) l.type = pick(r, ['system', 'user', 'other', 4]);
-        return l;
-      });
-      w.labels = { labels };
-      w.counts = new Map();
-      for (const l of labels) {
-        const id = (l as { id?: unknown } | null)?.id;
-        if (typeof id !== 'string') continue;
-        const roll = r();
-        w.counts.set(id, roll < 0.15 ? json(404, {}) : roll < 0.25 ? new Response('nope', { status: 200 }) : json(200, { messagesTotal: pick(r, [3, -1, 2.5, '4', 0]), messagesUnread: pick(r, [1, null, 7]) }));
-      }
-      const before = paths().length;
-      const got = await svc.listFolders();
-      const body = w.labels as Record<string, unknown>;
-      const kept = G.labelsOf(body).filter((l) => (l.type === 'system' ? G.isListedSystem(l.id) : true));
-      const counted = kept.slice(0, 50);
-      expect(paths().slice(before)).toEqual([G.GMAIL_LABELS_PATH, ...counted.map((l) => G.labelPath(l.id))]);
-      expect(got.slice(0, -1).map((x) => [x.name, x.role])).toEqual(kept.map((l) => [l.name, G.roleOfLabel(l.id)]));
-      expect(got.slice(50, -1).every((x) => x.messages === null && x.unseen === null)).toBe(true);
-      expect(got.at(-1)).toEqual({ name: 'All Mail', role: null, messages: null, unseen: null });
-      for (const [idx, l] of counted.entries()) {
-        const res = w.counts.get(l.id)!;
-        const b = res.status === 200 ? G.parseGmailJson(new Uint8Array(await res.clone().arrayBuffer())) : null;
-        const c = b === null ? null : G.labelCountsOf(b);
-        expect([got[idx]!.messages, got[idx]!.unseen]).toEqual([c?.messages ?? null, c?.unseen ?? null]);
-      }
-    }
+  it('modifyBody: canonical JSON, empty lists left out; null for nothing, a refused label, five in a list, a repeat or one label in both', () => {
+    expect(G.modifyBody(['STARRED'], [])).toBe('{"addLabelIds":["STARRED"]}');
+    expect(G.modifyBody([], ['INBOX'])).toBe('{"removeLabelIds":["INBOX"]}');
+    expect(G.modifyBody(['Label_7'], ['INBOX'])).toBe('{"addLabelIds":["Label_7"],"removeLabelIds":["INBOX"]}');
+    expect(G.modifyBody([], [])).toBeNull();
+    expect(G.modifyBody(['SENT'], [])).toBeNull();
+    expect(G.modifyBody([], ['DRAFT'])).toBeNull();
+    expect(G.modifyBody(['INBOX', 'UNREAD', 'STARRED', 'Label_1', 'Label_2'], [])).toBeNull();
+    expect(G.modifyBody(['INBOX', 'INBOX'], [])).toBeNull();
+    expect(G.modifyBody(['INBOX'], ['INBOX'])).toBeNull();
   });
 
-  it('a hit\'s envelope fields come from the moved helpers (flags, size, the received-time fallback, multipart/mixed)', async () => {
-    const { svc, w } = await oracleWorld();
-    const r = rng(10);
-    for (let i = 0; i < 40; i++) {
-      const id = hex(r, 16);
-      const m: Record<string, unknown> = {
-        id, labelIds: Array.from({ length: int(r, 0, 4) }, () => pick(r, ['UNREAD', 'STARRED', 'DRAFT', 'INBOX', 2])), sizeEstimate: pick(r, [3000, -1, 1.5, '9', undefined]),
-        internalDate: pick(r, ['1794400000000', 1794400000000, 'x', undefined, 0]),
-        payload: r() < 0.9 ? { mimeType: pick(r, ['multipart/mixed', 'MULTIPART/MIXED', 'text/plain', 5]), headers: [{ name: 'Subject', value: 's' }] } : junk(r),
-      };
-      w.list = { messages: [{ id }] };
-      w.meta = new Map([[id, json(200, m)]]);
-      const page = await svc.search({ folder: 'inbox', limit: 5, includeSnippets: false });
-      const e = page.items[0]!;
-      const p = m.payload;
-      expect(e.flags).toEqual(G.flagsOf(G.labelIdsOf(m)));
-      expect(e.sizeBytes).toBe(G.sizeEstimate(m.sizeEstimate) ?? 0);
-      expect(e.date).toBe(G.internalIsoOrNull(m.internalDate));
-      expect(e.hasAttachments).toBe(G.isJsonObject(p) && (G.stringOrNull(p.mimeType) ?? '').toLowerCase() === 'multipart/mixed' ? true : null);
-    }
+  it('draftBody: unpadded base64url of the bytes, threadId only when given; the readers of the answers', () => {
+    const bytes = new TextEncoder().encode('Subject: Hi\r\n\r\nHello ~?>\r\n');
+    const raw = Buffer.from(bytes).toString('base64url');
+    expect(G.draftBody(bytes, null)).toBe(`{"message":{"raw":"${raw}"}}`);
+    expect(G.draftBody(bytes, '18c2f0a1b2c3d4ff')).toBe(`{"message":{"raw":"${raw}","threadId":"18c2f0a1b2c3d4ff"}}`);
+    expect(G.decodeGmailB64(raw)).toEqual(bytes);
+    expect(G.threadIdOf({ id: 'a', threadId: '18c2f0a1b2c3d4ff' })).toBe('18c2f0a1b2c3d4ff');
+    for (const b of [null, {}, { threadId: 'ABC123' }, { threadId: 7 }, { threadId: '12345' }]) expect(G.threadIdOf(b as never)).toBeNull();
+    expect(G.draftMessageIdOf({ id: 'r-1', message: { id: '18c2f0a1b2c3d4e5' } })).toBe('18c2f0a1b2c3d4e5');
+    for (const b of [null, { id: 'r-1' }, { message: null }, { message: { id: 'X' } }, { message: [] }]) expect(G.draftMessageIdOf(b as never)).toBeNull();
   });
 });

@@ -2,10 +2,12 @@
 // (src/linked/graph.ts: listFolders, search, get, getAttachment, after their input checks) over the checked graph-mail
 // connector, one function per tool, each followed by its presenter (present/graph.ts). CATEGORY code.
 //
-// The facade (src/linked/graph.ts once it delegates) keeps the family switch, openVault, every input check (searchArgs,
-// the query hash, the id decode, the index, maxChars) and the cursor's decode and checks, all before any request as
-// today, and passes their results here. No call context: linked reads charge no quota, compose nothing and write
-// nothing (today's service has no quota, gate or audit step), so these take only the checked connector.
+// The entry (src/categories/mail/entry.ts createRestMailEntry, one per Microsoft account since Run 2 S2) keeps the family
+// switch, the vault, every input check (searchArgs, the query hash, the id decode, the index, maxChars) and the cursor's
+// decode and checks, all before any request as today, and passes their results here. These READS use no call context
+// member (no quota, compose or write), so they take only the checked connector; the entry calls them from
+// runRestMailCall's operation, which also receives the context. Writes go through the shared operations (ops/update.ts,
+// ops/compose.ts, ops/remove.ts).
 //
 // Order, as today:
 //  - mail_list_folders: the folder tree and the six well-known folders (the connector's listContainers, which also

@@ -27,6 +27,7 @@ import { connectorImportTargets, connectorRulesAll, runRule, SRC_FILES } from '.
 // The stock cases the toy cannot run, each with its reason
 
 const GMAIL_PINNED = 'pins the scripted Gmail API (its paths, label routes and answers); Quillpost is another API';
+const READ_ONLY_TOY = 'writes, or reads the original of a reply, which a read-only connector (no update, saveDraft or threadRef; no mail.update.move or mail.draft capability) does not do';
 const LINKED_MAPPING = 'expects linkedStatusError (gmail_status, gmail_malformed, ...) or injects its fault on a Gmail route name; the toy maps statuses with statusToError (toy.status-mapping)';
 
 /** Mail-suite case name → why the toy skips it. */
@@ -44,14 +45,35 @@ const SKIPPED: Readonly<Record<string, string>> = {
   'mail.http.malformed': LINKED_MAPPING,
   'mail.http.oversized': `${LINKED_MAPPING} (the oversized answer is scripted on route 'labels', then expects the rebuilt form)`,
   'mail.http.nothing-after-failure': LINKED_MAPPING,
+  // S2: the REST connectors write; the toy is read-only (it declares neither mail.update.move nor mail.draft and implements no
+  // update, saveDraft or threadRef), so the cases that write, and the one that reads the original of a reply (the toy composes
+  // nothing and refuses fetchMessage mode original, toy.fetch), have nothing to run.
+  'mail.http.original': READ_ONLY_TOY,
+  'mail.http.update-flags': READ_ONLY_TOY,
+  'mail.http.update-move': READ_ONLY_TOY,
+  'mail.http.update-trash': READ_ONLY_TOY,
+  'mail.http.update-archive': READ_ONLY_TOY,
+  'mail.http.update-archive-missing': READ_ONLY_TOY,
+  'mail.http.update-protected': READ_ONLY_TOY,
+  'mail.http.update-partial': READ_ONLY_TOY,
+  'mail.http.write-read-call': READ_ONLY_TOY,
+  'mail.http.write-status-mapping': READ_ONLY_TOY,
+  'mail.http.write-outcome-unknown': READ_ONLY_TOY,
+  'mail.http.save-draft': READ_ONLY_TOY,
+  'mail.http.save-draft-refused': READ_ONLY_TOY,
+  'mail.http.thread-ref': READ_ONLY_TOY,
+  'mail.http.missing-answers': READ_ONLY_TOY,
 };
+
+/** The cases about the optional `describe`, which the toy does not implement: registered for it, skipped by the kit. */
+const OPTIONAL: readonly string[] = ['mail.core.describe', 'mail.http.describe'];
 
 /** The kit's and the mail suite's cases the toy runs and passes. */
 const RUNS: readonly string[] = [
   'kit.manifest-matches-suite', 'kit.create-makes-no-request',
   'mail.core.plain-results', 'mail.core.canary', 'mail.core.arguments-read-only', 'mail.core.read-methods-no-writes', 'mail.core.deadline-passed',
   'mail.core.roles', 'mail.core.unknown-ref', 'mail.core.error-fields', 'mail.core.role-keyword', 'mail.core.paging', 'mail.core.fetch-get', 'mail.core.attachment-too-large',
-  'mail.http.original-refused', 'mail.http.no-token', 'mail.http.header-canary', 'mail.http.slow-deadline',
+  'mail.http.no-token', 'mail.http.header-canary', 'mail.http.slow-deadline',
 ];
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -373,16 +395,17 @@ describe('the toy connector and the conformance kit', () => {
     const all = registeredCases(conformanceTarget(toyMailConnector), { suite: mailConformance as unknown as ConformanceSuite<unknown> }).map((c) => c.name);
     expect(Object.keys(SKIPPED).filter((n) => !all.includes(n))).toEqual([]);
     expect(Object.values(SKIPPED).filter((r) => r.trim().length < 20)).toEqual([]);
-    expect(all.filter((n) => !(n in SKIPPED))).toEqual(RUNS);
-    expect(all).toHaveLength(2 + 29);
-    expect(RUNS).toHaveLength(2 + 16);
+    expect(all.filter((n) => !(n in SKIPPED))).toEqual([...RUNS, ...OPTIONAL]);
+    expect(all).toHaveLength(2 + 45);
+    expect(RUNS).toHaveLength(2 + 15);
   });
 
   it('every case registered for it passes', async () => {
     const mine = registeredCases(conformanceTarget(toyMailConnector, TOY_OPTIONS), TOY_OPTIONS).map((c) => c.name);
-    expect(mine).toEqual([...RUNS, ...TOY_CASES]);
+    expect(mine).toEqual([...RUNS, ...OPTIONAL, ...TOY_CASES]);
     const verdicts = await conformanceVerdicts(toyMailConnector, TOY_OPTIONS);
-    expect(verdicts.filter((v) => v.status !== 'pass')).toEqual([]);
+    expect(verdicts.filter((v) => v.status !== 'pass')).toEqual(
+      OPTIONAL.map((name) => ({ name, status: 'skip', reason: 'the connector does not implement the optional method describe' })));
   });
 });
 

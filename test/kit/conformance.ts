@@ -36,7 +36,9 @@
 //  - no log line, no console line and no error the connector threw (as it threw it, before the sanitizer) carries a
 //    canary string the world planted (or the test password).
 // A case whose `needs` capability the manifest lacks is skipped only when `notApplicable` names it with a reason; a
-// `notApplicable` entry for a case that is not capability-gated, or whose capability is present, fails.
+// `notApplicable` entry for a case that is not capability-gated, or whose capability is present, fails. A case about an
+// OPTIONAL method (`optionalMethod` on the case: the mail suite's describe cases) is skipped by the runner itself, with
+// a reason, for a connector that does not implement the method.
 //
 // WORLDS (amendment A-M17). The target's world comes from the declaration: an `egress.imap` declaration runs in the IMAP
 // world (the scripted IMAP server, fake-handles.ts); a declaration whose HTTP egress is a bearer endpoint runs in the HTTP
@@ -47,6 +49,16 @@
 // check reads: nothing reached the provider after the call ended; a handle use after the end (refused by the handles)
 // fails the case unless a connector method of the case failed (the declared dangling continuations of a failed fan-out,
 // which the ended handles refuse and never send).
+//
+// WRITES IN THE HTTP WORLD (S2). `handles({ mode: 'write' })` builds a write call of a writable binding, so the declaration's
+// write routes (Graph draft-create, message-move, message-flags; Gmail message-modify, message-trash, draft-create) reach the
+// scripted provider (test/kit/fake-http.ts), which holds real mailbox state the case then inspects (`world.messageState`,
+// `world.createdDrafts`). The call's state is the one the core's call context gives a REST mail call: the draft inspectors
+// accept only the DRAFT-mode bytes the case registered with `world.composeDraft(raw)` (what ctx.compose records) and, for a
+// Gmail reply, only a thread id this connector's own `threadRef` answered in the call (the observer below the checked
+// connector records it). A read-mode world refuses every write route before the transport. The write cases of the suite
+// (src/categories/mail/conformance.ts: `mail.http.update-*`, `save-draft*`, `thread-ref`, `original`, `write-*`) run for every
+// bearer declaration through this one target; nothing here is specific to Graph or Gmail.
 import { describe, it } from 'vitest';
 import { MAIL_HTTP_FIXTURES, type MailWorldSeed, type MailWorldSeedCore } from '../../src/categories/mail/conformance';
 import { checkedMailConnector, type CheckedMailConnector, httpCoreErrors, linkedCoreDetailRules } from '../../src/gateway/call-context';
@@ -305,6 +317,9 @@ export class KitTarget implements ConformanceTarget<unknown, KitWorld> {
       const fn = d.value as (...a: unknown[]) => unknown;
       const schema = methods[name]!.output;
       out[name] = async (...args: unknown[]): Promise<unknown> => {
+        // S2 (finding C-4): an update's write targets are recorded first, as the mail category records them before it
+        // calls update (the REST handles' inspectors refuse a write without them). The IMAP and DAV worlds record none.
+        if (name === 'update' && 'recordWriteTargets' in f) f.recordWriteTargets(args[0], updateDestinations(args[1], args[2]));
         let result: unknown;
         try {
           result = await fn.apply(c, args);
@@ -457,6 +472,19 @@ export class DavKitTarget implements ConformanceTarget<unknown, DavCallWorld> {
   }
 }
 
+/** The destination container locals of an update's arguments: `change.moveTo.local`, else each `o.destinations` value's
+ *  local (plain data read through own properties; anything malformed contributes nothing). */
+function updateDestinations(change: unknown, o: unknown): string[] {
+  const localOf = (t: unknown): unknown => (typeof t === 'object' && t !== null && Object.hasOwn(t, 'local') ? (t as { local: unknown }).local : undefined);
+  const out: unknown[] = [];
+  if (typeof change === 'object' && change !== null && Object.hasOwn(change, 'moveTo')) out.push(localOf((change as { moveTo: unknown }).moveTo));
+  if (typeof o === 'object' && o !== null && Object.hasOwn(o, 'destinations')) {
+    const ds = (o as { destinations: unknown }).destinations;
+    if (typeof ds === 'object' && ds !== null) for (const k of Object.keys(ds)) out.push(localOf((ds as Record<string, unknown>)[k]));
+  }
+  return out.filter((x): x is string => typeof x === 'string');
+}
+
 /** A target for a `dav`-world declaration (the kit's own tests drive cases through it). */
 export function davConformanceTarget(m: AnyConnectorManifest, o: ConformanceOptions = {}): DavKitTarget {
   return new DavKitTarget(m, o);
@@ -572,6 +600,30 @@ export function caseDisposition(m: AnyConnectorManifest, c: ConformanceCase, not
   return { kind: 'run' };
 }
 
+/** Whether the connector `t` builds has the method `name`: asked of the checked connector over fresh handles (creating a
+ *  connector makes no request). A connector that cannot be built counts as having it, so its case runs and says why. */
+function implementsMethod(t: KitTarget, name: string): boolean {
+  t.begin();
+  try {
+    const c = t.connector(t.handles()) as object;
+    return Object.prototype.hasOwnProperty.call(c, name);
+  } catch {
+    return true;
+  } finally {
+    t.end();
+  }
+}
+
+/** caseDisposition, after the one skip the runner makes itself: a case about an optional method the connector lacks. */
+function dispositionFor(t: KitTarget | DavKitTarget, c: ConformanceCase, notApplicable: Readonly<Record<string, string>> | undefined):
+  ReturnType<typeof caseDisposition> {
+  const method = (c as { readonly optionalMethod?: string }).optionalMethod;
+  if (method !== undefined && t instanceof KitTarget && !implementsMethod(t, method)) {
+    return { kind: 'skip', reason: `the connector does not implement the optional method ${method}` };
+  }
+  return caseDisposition(t.manifest, c, notApplicable);
+}
+
 /** The cases registered for `t`: the kit's own, then the suite's cases of t's world (or of every world), in order. */
 export function registeredCases(t: KitTarget | DavKitTarget, o: ConformanceOptions = {}): ConformanceCase[] {
   return [...kitCases(t), ...suiteFor(t.manifest, o).cases(t).filter((c) => inWorld(c, t instanceof DavKitTarget ? t.kitWorld : t.world))];
@@ -582,7 +634,7 @@ export async function conformanceVerdicts(m: AnyConnectorManifest, o: Conformanc
   const t = targetFor(m, o);
   const out: CaseVerdict[] = [];
   for (const c of registeredCases(t, o)) {
-    const d = caseDisposition(m, c, o.notApplicable);
+    const d = dispositionFor(t, c, o.notApplicable);
     if (d.kind === 'skip') {
       out.push({ name: c.name, status: 'skip', reason: d.reason });
       continue;
@@ -607,7 +659,7 @@ export function runConformance(m: AnyConnectorManifest, o: ConformanceOptions = 
   const cases = registeredCases(t, o);
   describe(`conformance: ${m.decl.id} (${m.decl.category})`, () => {
     for (const c of cases) {
-      const d = caseDisposition(m, c, o.notApplicable);
+      const d = dispositionFor(t, c, o.notApplicable);
       const title = `${c.name}${c.sec !== undefined ? ` [${c.sec}]` : ''}`;
       if (d.kind === 'skip') it.skip(`${title}: not applicable (${d.reason})`, () => undefined);
       else if (d.kind === 'error') it(title, () => { throw new Error(d.message); });

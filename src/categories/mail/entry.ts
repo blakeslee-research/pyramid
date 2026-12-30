@@ -3,8 +3,8 @@
 // (Gmail), which were re-export shims of this module under their old names until D6c deleted them:
 //
 //   createIcloudMailEntry  was createMailService      (src/mail/service.ts)
-//   createGraphMailEntry   was createGraphMailService  (src/linked/graph.ts)
-//   createGmailMailEntry   was createGmailMailService  (src/linked/gmail.ts)
+//   createRestMailEntry    was createGraphMailService  (src/linked/graph.ts) and createGmailMailService (src/linked/gmail.ts):
+//                          since Run 2 S2 one entry per Google or Microsoft account, any number of each, reads and writes
 //
 // Each is `(deps, sctx) =>` exactly the object of today, with today's methods, errors, log lines and order of calls. The
 // three headers below are the old files' own, kept with their code. The only edits to the moved code are the import paths
@@ -12,8 +12,8 @@
 // are imported as linkedErrName and linkedIntArg (the iCloud facade has its own errName and intArg, with other bodies).
 //
 // D6b STAGE 2 additions (everything else is still the moved code): the account of a call is the call's target binding, by its
-// connector (mailGroupOf / createMailEntryFor below: icloud-mail → the iCloud entry, graph-mail → the Graph entry, gmail-mail →
-// the Gmail entry); `search` takes an optional `folderRef` and `update` an optional `moveToRef` next to the strings they always
+// connector (mailGroupOf / createMailEntryFor below: icloud-mail → the iCloud entry, graph-mail and gmail-mail → that
+// account's REST entry); `search` takes an optional `folderRef` and `update` an optional `moveToRef` next to the strings they always
 // took (a folder the tool layer classified as a role, an exact mailbox name or a container local id; resolved in the entry's own
 // session against a listing taken in the call, fresh for a write; ops/folders.ts resolveMailFolderRef), and `listFolders` an
 // optional `{ containers: true }`. WITHOUT THEM NOTHING DIFFERS FROM BEFORE, byte for byte (every service-level test and the frozen
@@ -34,8 +34,10 @@ import type {
   MailUpdateRequest, MailUpdateResult, Page, ReadMailService, SendResult,
 } from '../../core/services';
 import { stateCall, type MailRemoveTarget } from '../../core/state';
-import { runLinkedMailCall, runMailCall } from '../../gateway/call-context';
-import { linkedAccountFor, openVault, type LinkedApi } from '../../gateway/oauth/access';
+import { restKindOfConnector, type VisibleBinding } from '../../gateway/accounts';
+import { openRestMailVault, runMailCall, runRestMailCall, type RestMailTool } from '../../gateway/call-context';
+import type { RestVault } from '../../gateway/oauth/access';
+import type { RestKind } from '../../gateway/oauth/providers';
 import {
   errName as linkedErrName, intArg as linkedIntArg, maxCharsArg, searchArgs, searchHashInput,
 } from '../../protocols/mailrest/common';
@@ -156,23 +158,20 @@ export type MailUpdateRequestEx = MailUpdateRequest & { moveToRef?: MailFolderRe
 /** D6b stage 2: what the tool layer asks of `listFolders`: the container facts (id, path, kind) instead of today's four fields. */
 export interface ListFoldersOpts { readonly containers?: boolean }
 
-/** The connector of a binding → today's service group (src/gateway/tools.ts LegacyGroup): the one place that says which entry serves which connector. */
-export function mailGroupOf(connector: string): 'mail' | 'm365' | 'gmail' {
+/** The mail entry group of a connector: 'mail' (iCloud), 'graph' (Microsoft Graph) or 'gmail' (the Gmail API). The one place
+ *  that says which entry serves which connector; another connector is a bare `disabled`. */
+export function mailGroupOf(connector: string): 'mail' | 'graph' | 'gmail' {
   switch (connector) {
     case 'icloud-mail': return 'mail';
-    case 'graph-mail': return 'm365';
+    case 'graph-mail': return 'graph';
     case 'gmail-mail': return 'gmail';
     default: throw new BridgeError('disabled');
   }
 }
 
-/** The mail entry of a binding's connector for this call (the account is the call's target binding; the write half exists only for icloud-mail). */
-export function createMailEntryFor(deps: AppDeps, sctx: ServiceContext, connector: string): MailService | ReadMailService {
-  switch (mailGroupOf(connector)) {
-    case 'mail': return createIcloudMailEntry(deps, sctx);
-    case 'm365': return createGraphMailEntry(deps, sctx);
-    case 'gmail': return createGmailMailEntry(deps, sctx);
-  }
+/** The mail entry of a call's target binding: the iCloud entry, or the REST entry of that Google or Microsoft account. */
+export function createMailEntryFor(deps: AppDeps, sctx: ServiceContext, vb: VisibleBinding): MailService | ReadMailService {
+  return mailGroupOf(vb.binding.connector) === 'mail' ? createIcloudMailEntry(deps, sctx) : createRestMailEntry(deps, sctx, vb);
 }
 const COMPOSE_KEYS = ['to', 'cc', 'bcc', 'subject', 'body', 'replyToId', 'forwardId', 'quoteOriginal'] as const;
 
@@ -272,7 +271,11 @@ function addressListArg(v: unknown, field: 'to' | 'cc' | 'bcc'): string[] {
   });
 }
 
-function composeArg(r: unknown): ComposeArgs {
+/**
+ * The message of mail_draft / mail_send. `refOf` checks a replyToId / forwardId: an iCloud message id by default
+ * (messageIdArg); the REST entry passes its own (the first-format id of its kind, handed to the operation as `{ id }`).
+ */
+function composeArg(r: unknown, refOf: (v: unknown, field: string) => MessageRef = messageIdArg): ComposeArgs {
   const o = objectArg(r, 'request', COMPOSE_KEYS);
   const to = addressListArg(o.to, 'to');
   const cc = o.cc === undefined ? undefined : addressListArg(o.cc, 'cc');
@@ -280,8 +283,8 @@ function composeArg(r: unknown): ComposeArgs {
   if (to.length + (cc?.length ?? 0) + (bcc?.length ?? 0) > LIMITS.maxRecipients) throw invalid('to');
   const subject = lineArg(o.subject, 'subject', LIMITS.subjectMax);
   const body = textArg(o.body, 'body', LIMITS.composeBodyMax);
-  const reply = o.replyToId === undefined ? undefined : messageIdArg(o.replyToId, 'replyToId');
-  const forward = o.forwardId === undefined ? undefined : messageIdArg(o.forwardId, 'forwardId');
+  const reply = o.replyToId === undefined ? undefined : refOf(o.replyToId, 'replyToId');
+  const forward = o.forwardId === undefined ? undefined : refOf(o.forwardId, 'forwardId');
   if (reply !== undefined && forward !== undefined) throw invalid('forwardId');
   const quoteOriginal = boolArg(o.quoteOriginal, 'quoteOriginal');
   return {
@@ -291,10 +294,11 @@ function composeArg(r: unknown): ComposeArgs {
   };
 }
 
-function updateArg(r: unknown): UpdateArgs {
+/** mail_update's request; `refOf` checks each id as composeArg's does. */
+function updateArg(r: unknown, refOf: (v: unknown, field: string) => MessageRef = messageIdArg): UpdateArgs {
   const o = objectArg(r, 'request', UPDATE_KEYS);
   if (!Array.isArray(o.ids) || o.ids.length < 1 || o.ids.length > LIMITS.mailUpdateMaxIds) throw invalid('ids');
-  const refs = o.ids.map((x) => messageIdArg(x, 'ids'));
+  const refs = o.ids.map((x) => refOf(x, 'ids'));
   if (new Set(refs.map((x) => x.id)).size !== refs.length) throw invalid('ids');
   const markRead = boolArg(o.markRead, 'markRead');
   const flagged = boolArg(o.flagged, 'flagged');
@@ -341,10 +345,37 @@ async function searchArg(q: unknown): Promise<MailSearchArgs> {
   return { folder, ...(folderRef !== undefined ? { folderRef } : {}), terms, since, before, unreadOnly, flaggedOnly, limit, includeSnippets, queryHash: qh, cursor };
 }
 
+/**
+ * Where `remove` sends mail: the owner's choice (Durable Object, owner page), read only for `remove`, after the
+ * write-policy check and before any session or sign-in. Fails closed: a missing method stays internal{state_method_missing}
+ * (GATEWAY-DESIGN §13.4); any other failure, or a value that is neither 'archive' nor 'trash', is
+ * internal{state_unavailable}, and nothing moves. The remove operation receives the choice; it never reads it. Shared by
+ * the iCloud entry (unchanged, moved here from it) and the REST entries (the choice is the owner's, for every account).
+ */
+async function removeSettingFor(deps: AppDeps, sctx: ServiceContext): Promise<MailRemoveTarget> {
+  const log = sctx.log;
+  const cid = sctx.correlationId;
+  let to: unknown;
+  try {
+    to = await stateCall(deps.state, 'getMailRemoveDefault');
+  } catch (e) {
+    // Only stateCall's missing-method error is state_method_missing (the check of src/gateway/account-state.ts, restated).
+    const methodMissing = e instanceof BridgeError && e.code === 'internal' && e.detail.reason === 'state_method_missing';
+    log.error('internal_error', { cid, reason: methodMissing ? 'state_method_missing' : 'remove_setting_unavailable', errName: errName(e) });
+    if (e instanceof BridgeError) throw e;
+    throw new BridgeError('internal', { reason: 'state_unavailable' });
+  }
+  if (to !== 'archive' && to !== 'trash') {
+    log.error('internal_error', { cid, reason: 'remove_setting_invalid', errName: typeof to });
+    throw new BridgeError('internal', { reason: 'state_unavailable' });
+  }
+  return to;
+}
+
 // ---------------------------------------------------------------------------------------------
 
 export function createIcloudMailEntry(deps: AppDeps, sctx: ServiceContext): MailService {
-  const { cfg, state } = deps;
+  const { cfg } = deps;
   const log = sctx.log;
   const cid = sctx.correlationId;
 
@@ -383,29 +414,8 @@ export function createIcloudMailEntry(deps: AppDeps, sctx: ServiceContext): Mail
     return resolvedPolicy;
   }
 
-  /**
-   * Where `remove` sends mail: the owner's choice (Durable Object, owner page), read only for `remove`, after the
-   * write-policy check and before any session. Fails closed: a missing method stays internal{state_method_missing}
-   * (GATEWAY-DESIGN §13.4); any other failure, or a value that is neither 'archive' nor 'trash', is
-   * internal{state_unavailable}, and nothing moves. The remove operation receives the choice; it never reads it.
-   */
-  async function removeSetting(): Promise<MailRemoveTarget> {
-    let to: unknown;
-    try {
-      to = await stateCall(state, 'getMailRemoveDefault');
-    } catch (e) {
-      // Only stateCall's missing-method error is state_method_missing (the check of src/gateway/account-state.ts, restated).
-      const methodMissing = e instanceof BridgeError && e.code === 'internal' && e.detail.reason === 'state_method_missing';
-      log.error('internal_error', { cid, reason: methodMissing ? 'state_method_missing' : 'remove_setting_unavailable', errName: errName(e) });
-      if (e instanceof BridgeError) throw e;
-      throw new BridgeError('internal', { reason: 'state_unavailable' });
-    }
-    if (to !== 'archive' && to !== 'trash') {
-      log.error('internal_error', { cid, reason: 'remove_setting_invalid', errName: typeof to });
-      throw new BridgeError('internal', { reason: 'state_unavailable' });
-    }
-    return to;
-  }
+  /** Where `remove` sends mail (removeSettingFor above, moved there unchanged). */
+  const removeSetting = (): Promise<MailRemoveTarget> => removeSettingFor(deps, sctx);
 
   // ----- the service: the checks above, then one call (the session where today's service opened it) -----
 
@@ -466,61 +476,131 @@ export function createIcloudMailEntry(deps: AppDeps, sctx: ServiceContext): Mail
 }
 
 // =============================================================================================
-// Microsoft 365 (was src/linked/graph.ts). Its header, as it was:
+// Google and Microsoft accounts (Run 2, S2). Was the two read-only facades of src/linked/graph.ts (account `m365`) and
+// src/linked/gmail.ts (account `gmail`), one per provider; now ONE entry per panel account (any number per provider),
+// serving reads AND writes. Its header:
 //
-// `m365` over the mail category. `createGraphMailService(deps, sctx)` keeps its export, its signature and its results, so
-// the MCP tools and every caller see the same service. Each method does HERE, in today's order and with today's errors,
-// everything that comes before the call's first Graph request: the family switch (m365.mail.read), then openVault (the
-// account's link, read from storage: a missing, mismatched or unreadable link answers here, before any token is touched),
-// then the re-validation of every input. It then runs ONE linked call (src/gateway/call-context.ts runLinkedMailCall: the
-// graph-mail connector, src/connectors/graph-mail/index.ts, behind the checked connector, every request leaving through
-// handles that ENFORCE its declaration over the vault opened here) with ONE category operation
-// (src/categories/mail/ops/linked-graph.ts), which does the rest in today's order and presents the result
-// (src/categories/mail/present/graph.ts):
+// `createRestMailEntry(deps, sctx, vb)` is the mail entry of the Google or Microsoft account of the binding `vb` (its
+// connector says which: graph-mail is Microsoft Graph, gmail-mail the Gmail API). The tool layer builds one per account
+// and call state (src/gateway/tools.ts). Each method does HERE, before the call's first provider request:
 //
-//   method         tool                 here, before the first request                          operation
-//   listFolders    mail_list_folders    family; openVault                                       listGraphFolders
-//   search         mail_search          family; openVault; the query; its hash; the cursor      searchGraph
-//   get            mail_get             family; openVault; the id; maxChars                     getGraphMessage
-//   getAttachment  mail_get_attachment  family; openVault; the id; the index; maxChars          getGraphAttachment
+//   method         tool                 here, before the first request                                   operation
+//   listFolders    mail_list_folders    family; the vault                                                list{Graph,Gmail}Folders
+//   search         mail_search          family; the vault; the query; its hash; Graph: the cursor        search{Graph,Gmail}
+//   get            mail_get             family; the vault; the id; maxChars                              get{Graph,Gmail}Message
+//   getAttachment  mail_get_attachment  family; the vault; the id; the index; maxChars                   get{Graph,Gmail}Attachment
+//   update         mail_update          family and op; the request; the write policy; `remove`: the       runMailUpdate /
+//                                       owner's removed-mail choice; then the vault                      runMailRemove
+//   saveDraft      mail_draft           family and op; the message; the write policy; the vault          mailDraft
+//   send           mail_send            family and op; the message; a recipient unless a reply; the      mailSend
+//                                       write policy; the vault
 //
-// The cursor stays checked here, as today, before any request: its pattern, its decode (kind 'graph', this query's
-// hash), its folder reference and its page token (the predicates of src/protocols/mailrest/graph.ts, today's patterns);
-// the operation only compares its folder with the resolved one. `guarded` is today's: the family switch first, then
-// openVault and everything after it inside one try, so anything that is not a BridgeError (thrown by the operation or
-// the presenter) is the line internal_error {cid, reason: <tool>, errName} and a bare internal, as today; what connector
-// code throws reaches it already sanitized by the checked connector.
-//
-// This file builds no request and reads no token: the vault it opens is handed, as it is, to runLinkedMailCall, whose
-// bearer transport is that vault's raw request. The provider helpers live in src/protocols/mailrest/graph.ts, the
-// requests in the connector, the orchestration in the operations and the results in the presenter.
+// The reads keep the order of the facades they replace, statement for statement (the 7 linked recordings pin it): the
+// family switch first, then the vault (the account's sign-in read from storage: a missing, mismatched or unreadable
+// sign-in answers here, before any token is touched), then every input check, then ONE call. The writes check everything
+// a caller sent, and the account's write policy (read-only → disabled{read_only}), BEFORE the vault: a refused write reads
+// no sign-in and sends nothing, as an iCloud write opens no session. The vault is opened through the call context's
+// openRestMailVault, which computes the call's ABILITIES from the tool and the binding (a read never may write; a write
+// tool may write when its switch is on and the account is not read-only; a send may submit unless draft-only), and the
+// call is runRestMailCall, which checks the vault against them again. The ids the methods take are the first-format ids
+// of the account's kind (`mo1.` Graph, `mg1.` Gmail) exactly as the tool layer decodes them; the operations decode them.
+// `guarded` is the facades': anything that is not a BridgeError (thrown by an operation or a presenter) is the line
+// internal_error {cid, reason: <tool>, errName} and a bare internal; what connector code throws reaches it already
+// sanitized by the checked connector. This file builds no request and reads no token.
 
-export function createGraphMailEntry(deps: AppDeps, sctx: ServiceContext): ReadMailService {
+/** The Google or Microsoft mail family of a REST kind (`m365.mail.read`, `gmail.mail.read`). */
+const REST_FAMILY: Readonly<Record<RestKind, Family>> = Object.freeze({ m365: 'm365.mail.read', gmail: 'gmail.mail.read' });
+
+/** A first-format id of a REST account's message, as the write operations take it (W5: `{ id }`, decoded by the operation). */
+interface RestMessageRef { readonly id: string }
+
+/** A REST message id of `kind` (`mo1.` for Graph, `mg1.` for Gmail), checked with today's decoders; else invalid_input{field}. */
+function restIdArg(kind: RestKind, v: unknown, field: string): RestMessageRef {
+  if (typeof v !== 'string') throw invalid(field);
+  try {
+    if (kind === 'm365') decodeM365MessageId(v, field);
+    else decodeGmailMessageId(v, field);
+  } catch {
+    throw invalid(field);
+  }
+  return { id: v };
+}
+
+/**
+ * The mail entry of the Google or Microsoft account of `vb` (see the section header). A binding of another connector, or
+ * one whose account is not a usable REST account, answers a bare `disabled` from every method, before anything else.
+ */
+export function createRestMailEntry(deps: AppDeps, sctx: ServiceContext, vb: VisibleBinding): MailService {
   const { cfg, log } = deps;
   const cid = sctx.correlationId;
+  const kind: RestKind | null = vb !== null && typeof vb === 'object' ? restKindOfConnector(vb.binding.connector) : null;
+  const account = kind !== null ? vb.account : '';
+  const family: Family | null = kind !== null ? REST_FAMILY[kind] : null;
 
-  async function guarded<T>(op: string, fn: (api: LinkedApi) => Promise<T>): Promise<T> {
-    if (cfg.effective['m365.mail.read'] !== true) throw new BridgeError('disabled');
+  /** The family switch, first in every method (the facades' first check): the provider's family is effective. */
+  function requireFamily(): RestKind {
+    if (kind === null || family === null || cfg.effective[family] !== true) throw new BridgeError('disabled');
+    return kind;
+  }
+
+  /** A write tool's op, after the family: the binding's op after policy and the legacy family (the core checked it first: W3). */
+  function requireOp(op: 'write' | 'send'): void {
+    if (vb.ops[op] !== true) throw new BridgeError('disabled', { reason: vb.readOnly ? 'read_only' : 'op_disabled' });
+  }
+
+  /** The facades' guard: the family first, then the vault and everything after it inside one try. */
+  async function guarded<T>(tool: RestMailTool, fn: (api: RestVault, k: RestKind) => Promise<T>): Promise<T> {
+    const k = requireFamily();
     try {
-      return await fn(await openVault(deps, sctx, linkedAccountFor(cfg, 'm365')));
+      return await fn(await openRestMailVault(deps, sctx, tool, account), k);
     } catch (e) {
       if (e instanceof BridgeError) throw e;
-      log.error('internal_error', { cid, reason: op, errName: linkedErrName(e) });
+      log.error('internal_error', { cid, reason: tool, errName: linkedErrName(e) });
       throw new BridgeError('internal');
     }
   }
 
+  /** A write's guard: the family and the op, then `checks` (inputs and policy; no I/O but the removed-mail read), then the vault. */
+  async function guardedWrite<A, T>(tool: RestMailTool, op: 'write' | 'send', checks: () => Promise<A>, fn: (api: RestVault, a: A) => Promise<T>): Promise<T> {
+    requireFamily();
+    requireOp(op);
+    try {
+      const a = await checks();
+      return await fn(await openRestMailVault(deps, sctx, tool, account), a);
+    } catch (e) {
+      if (e instanceof BridgeError) throw e;
+      log.error('internal_error', { cid, reason: tool, errName: linkedErrName(e) });
+      throw new BridgeError('internal');
+    }
+  }
+
+  /** The account's write policy (requireBindingPolicy: read-only → disabled{read_only}), resolved once per entry. */
+  let resolvedPolicy: EffectivePolicy | null = null;
+  function writePolicy(): EffectivePolicy {
+    if (resolvedPolicy === null) resolvedPolicy = requireBindingPolicy(deps, 'mail', account);
+    return resolvedPolicy;
+  }
+
+  const refOf = (v: unknown, field: string): MessageRef => restIdArg(requireFamily(), v, field) as unknown as MessageRef;
+
   return {
-    listFolders: (o?: ListFoldersOpts) => guarded('mail_list_folders', async (api): Promise<MailFolder[]> => {
+    listFolders: (o?: ListFoldersOpts) => guarded('mail_list_folders', async (api, k): Promise<MailFolder[]> => {
       const containers = o?.containers === true;
-      return runLinkedMailCall(deps, sctx, { tool: 'mail_list_folders', account: 'm365', api }, (conn) => (containers ? listGraphFolders(conn, true) : listGraphFolders(conn)));
+      return runRestMailCall(deps, sctx, { tool: 'mail_list_folders', account, api }, (_ctx, conn) => (k === 'm365'
+        ? (containers ? listGraphFolders(conn, true) : listGraphFolders(conn))
+        : (containers ? listGmailFolders(conn, true) : listGmailFolders(conn)))) as Promise<MailFolder[]>;
     }),
 
-    search: (q: MailSearchQueryEx) => guarded('mail_search', async (api): Promise<Page<MailEnvelope>> => {
+    search: (q: MailSearchQueryEx) => guarded('mail_search', async (api, k): Promise<Page<MailEnvelope>> => {
       const { folderRef: ref, ...plain } = q;
       const a = searchArgs(plain);
       const folderRef = ref === undefined ? undefined : refArg(ref, 'folder');
       const qh = await queryHash(searchHashInput(a));
+      if (k === 'gmail') {
+        // Gmail checks its cursor only after resolving the folder (the operation, as today).
+        return runRestMailCall(deps, sctx, { tool: 'mail_search', account, api }, (_ctx, conn) => (folderRef !== undefined
+          ? searchGmail(conn, a, qh, a.cursor, folderRef) : searchGmail(conn, a, qh, a.cursor)));
+      }
       let cursor: { f: string; t: string } | null = null;
       if (a.cursor !== undefined) {
         if (!ID_PATTERNS.cursor.test(a.cursor)) throw new BridgeError('invalid_input', { field: 'cursor' });
@@ -530,94 +610,46 @@ export function createGraphMailEntry(deps: AppDeps, sctx: ServiceContext): ReadM
         cursor = { f: String(c.f), t };
       }
       const position = cursor;
-      return runLinkedMailCall(deps, sctx, { tool: 'mail_search', account: 'm365', api }, (conn) => (folderRef !== undefined ? searchGraph(conn, a, qh, position, folderRef) : searchGraph(conn, a, qh, position)));
+      return runRestMailCall(deps, sctx, { tool: 'mail_search', account, api }, (_ctx, conn) => (folderRef !== undefined
+        ? searchGraph(conn, a, qh, position, folderRef) : searchGraph(conn, a, qh, position)));
     }),
 
-    get: (id: string, o: { maxChars: number }) => guarded('mail_get', async (api): Promise<MailMessage> => {
-      const gid = decodeM365MessageId(id);
+    get: (id: string, o: { maxChars: number }) => guarded('mail_get', async (api, k): Promise<MailMessage> => {
+      const gid = k === 'm365' ? decodeM365MessageId(id) : decodeGmailMessageId(id);
       const maxChars = maxCharsArg(o);
-      return runLinkedMailCall(deps, sctx, { tool: 'mail_get', account: 'm365', api }, (conn) => getGraphMessage(conn, gid, maxChars));
+      return runRestMailCall(deps, sctx, { tool: 'mail_get', account, api }, (_ctx, conn) => (k === 'm365'
+        ? getGraphMessage(conn, gid, maxChars) : getGmailMessage(conn, gid, maxChars)));
     }),
 
-    getAttachment: (id: string, index: number, o: { maxChars: number }) => guarded('mail_get_attachment', async (api): Promise<AttachmentContent> => {
-      const gid = decodeM365MessageId(id);
+    getAttachment: (id: string, index: number, o: { maxChars: number }) => guarded('mail_get_attachment', async (api, k): Promise<AttachmentContent> => {
+      const gid = k === 'm365' ? decodeM365MessageId(id) : decodeGmailMessageId(id);
       const idx = linkedIntArg(index, 'index', 0, 99);
       const maxChars = maxCharsArg(o);
-      return runLinkedMailCall(deps, sctx, { tool: 'mail_get_attachment', account: 'm365', api }, (conn) => getGraphAttachment(conn, gid, idx, maxChars));
-    }),
-  };
-}
-
-// =============================================================================================
-// Gmail (was src/linked/gmail.ts). Its header, as it was:
-//
-// account `gmail` over the mail category. `createGmailMailService(deps, sctx)` keeps its export, its signature and its
-// results, so the MCP tools and every caller see the same service. Each method does HERE, in today's order and with
-// today's errors, everything that comes before the call's first Gmail request: the family switch (gmail.mail.read), then
-// openVault (the account's link, read from storage: a missing, mismatched or unreadable link answers here, before any
-// token is touched), then the re-validation of every input. It then runs ONE linked call (src/gateway/call-context.ts
-// runLinkedMailCall: the gmail-mail connector, src/connectors/gmail-mail/index.ts, behind the checked connector, every
-// request leaving through handles that ENFORCE its declaration over the vault opened here) with ONE category operation
-// (src/categories/mail/ops/linked-gmail.ts), which does the rest in today's order and presents the result
-// (src/categories/mail/present/gmail.ts):
-//
-//   method         tool                 here, before the first request                          operation
-//   listFolders    mail_list_folders    family; openVault                                       listGmailFolders
-//   search         mail_search          family; openVault; the query; its hash                  searchGmail
-//   get            mail_get             family; openVault; the id; maxChars                     getGmailMessage
-//   getAttachment  mail_get_attachment  family; openVault; the id; the index; maxChars          getGmailAttachment
-//
-// The search cursor is NOT checked here: today's Gmail search resolves the folder first (the `archive` refusal with its
-// hint, the role labels and All Mail with no request, else the label list) and only then checks the cursor against it,
-// so the operation receives the cursor exactly as searchArgs returned it and keeps that order. `guarded` is today's: the
-// family switch first, then openVault and everything after it inside one try, so anything that is not a BridgeError
-// (thrown by the operation or the presenter) is the line internal_error {cid, reason: <tool>, errName} and a bare
-// internal, as today; what connector code throws reaches it already sanitized by the checked connector.
-//
-// This file builds no request and reads no token: the vault it opens is handed, as it is, to runLinkedMailCall, whose
-// bearer transport is that vault's raw request. The provider helpers live in src/protocols/mailrest/gmail.ts, the
-// requests in the connector, the orchestration in the operations and the results in the presenter.
-
-export function createGmailMailEntry(deps: AppDeps, sctx: ServiceContext): ReadMailService {
-  const { cfg, log } = deps;
-  const cid = sctx.correlationId;
-
-  async function guarded<T>(op: string, fn: (api: LinkedApi) => Promise<T>): Promise<T> {
-    if (cfg.effective['gmail.mail.read'] !== true) throw new BridgeError('disabled');
-    try {
-      return await fn(await openVault(deps, sctx, linkedAccountFor(cfg, 'gmail')));
-    } catch (e) {
-      if (e instanceof BridgeError) throw e;
-      log.error('internal_error', { cid, reason: op, errName: linkedErrName(e) });
-      throw new BridgeError('internal');
-    }
-  }
-
-  return {
-    listFolders: (o?: ListFoldersOpts) => guarded('mail_list_folders', async (api): Promise<MailFolder[]> => {
-      const containers = o?.containers === true;
-      return runLinkedMailCall(deps, sctx, { tool: 'mail_list_folders', account: 'gmail', api }, (conn) => (containers ? listGmailFolders(conn, true) : listGmailFolders(conn)));
+      return runRestMailCall(deps, sctx, { tool: 'mail_get_attachment', account, api }, (_ctx, conn) => (k === 'm365'
+        ? getGraphAttachment(conn, gid, idx, maxChars) : getGmailAttachment(conn, gid, idx, maxChars)));
     }),
 
-    search: (q: MailSearchQueryEx) => guarded('mail_search', async (api): Promise<Page<MailEnvelope>> => {
-      const { folderRef: ref, ...plain } = q;
-      const a = searchArgs(plain);
-      const folderRef = ref === undefined ? undefined : refArg(ref, 'folder');
-      const qh = await queryHash(searchHashInput(a));
-      return runLinkedMailCall(deps, sctx, { tool: 'mail_search', account: 'gmail', api }, (conn) => (folderRef !== undefined ? searchGmail(conn, a, qh, a.cursor, folderRef) : searchGmail(conn, a, qh, a.cursor)));
-    }),
+    update: (r: MailUpdateRequestEx) => guardedWrite('mail_update', 'write', async () => {
+      const req = updateArg(r, refOf);
+      const policy = writePolicy();
+      // `remove` only: the owner's setting, read after the read-only check and before the vault (as iCloud reads it before its session).
+      const setting = req.remove ? await removeSettingFor(deps, sctx) : null;
+      return { req, policy, setting };
+    }, (api, { req, policy, setting }): Promise<MailUpdateResult> => runRestMailCall(deps, sctx, { tool: 'mail_update', account, api, policy },
+      (ctx, conn, rest) => (setting !== null ? runMailRemove(ctx, conn, req, setting, rest) : runMailUpdate(ctx, conn, req, rest)))),
 
-    get: (id: string, o: { maxChars: number }) => guarded('mail_get', async (api): Promise<MailMessage> => {
-      const gid = decodeGmailMessageId(id);
-      const maxChars = maxCharsArg(o);
-      return runLinkedMailCall(deps, sctx, { tool: 'mail_get', account: 'gmail', api }, (conn) => getGmailMessage(conn, gid, maxChars));
-    }),
+    saveDraft: (r: ComposeRequest) => guardedWrite('mail_draft', 'write', async () => {
+      const req = composeArg(r, refOf);
+      return { req, policy: writePolicy() };
+    }, (api, { req, policy }): Promise<DraftResult> => runRestMailCall(deps, sctx, { tool: 'mail_draft', account, api, policy },
+      (ctx, conn, rest) => mailDraft(ctx, conn, req, rest))),
 
-    getAttachment: (id: string, index: number, o: { maxChars: number }) => guarded('mail_get_attachment', async (api): Promise<AttachmentContent> => {
-      const gid = decodeGmailMessageId(id);
-      const idx = linkedIntArg(index, 'index', 0, 99);
-      const maxChars = maxCharsArg(o);
-      return runLinkedMailCall(deps, sctx, { tool: 'mail_get_attachment', account: 'gmail', api }, (conn) => getGmailAttachment(conn, gid, idx, maxChars));
-    }),
+    send: (r: ComposeRequest) => guardedWrite('mail_send', 'send', async () => {
+      const req = composeArg(r, refOf);
+      // ≥ 1 recipient after defaults (§7 tool 8): without a reply there are no defaults to wait for.
+      if (req.to.length + (req.cc?.length ?? 0) + (req.bcc?.length ?? 0) === 0 && req.reply === undefined) throw invalid('to');
+      return { req, policy: writePolicy() };
+    }, (api, { req, policy }): Promise<SendResult> => runRestMailCall(deps, sctx, { tool: 'mail_send', account, api, policy },
+      (ctx, conn, rest) => mailSend(ctx, conn, req, rest))),
   };
 }

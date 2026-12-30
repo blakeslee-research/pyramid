@@ -10,15 +10,17 @@ The bridge logs in to iCloud with an Apple **app-specific password** that exists
 >
 > Suppose the agent session that uses this connector also has *any* other tool that can reach the internet or another party: web fetch or search, code execution with network access, another connector, another MCP server. Then anything read through this bridge (mail bodies, calendar details, contacts) can be sent out through that other tool. A malicious email or invitation can try to steer the agent into doing exactly that (prompt injection). The bridge's safety rules govern only the bridge's *own* outbound actions (sending mail, inviting attendees, editing contacts). They cannot govern what the agent does with other tools.
 >
-> Read access is an exfiltration path, for linked work mail as much as for iCloud. Either run sessions that use this connector **without** network-capable tools and untrusted connectors, or accept that risk knowingly. You can reduce it by switching off the read capabilities you do not need ([docs/DEPLOY.md](docs/DEPLOY.md), step 4). Details: [docs/SECURITY.md](docs/SECURITY.md).
+> Read access is an exfiltration path, for Google and Microsoft mail as much as for iCloud. Either run sessions that use this connector **without** network-capable tools and untrusted connectors, or accept that risk knowingly. You can reduce it by switching off the read capabilities you do not need ([docs/DEPLOY.md](docs/DEPLOY.md), step 4). Details: [docs/SECURITY.md](docs/SECURITY.md).
 
 ## What this is, and is not
 
 **It is:**
 
-- A stateless MCP server (Streamable HTTP at `https://<your-host>/mcp`) with 19 tools for mail, calendar and contacts ([docs/TOOLS.md](docs/TOOLS.md)).
-- Optionally, one funnel for your **work mail** too: link a Microsoft 365 and/or a Google Workspace (Gmail) mailbox on the owner page, and the same mail tools read it (`account: "m365"` or `"gmail"`). Work accounts are **read-only** by construction: the bridge only ever sends read requests to them and refuses to store a token that could do more ([docs/DEPLOY.md](docs/DEPLOY.md#14-optional-work-mail-accounts-microsoft-365-gmail-read-only)). Check your employer's policy before linking work mail.
-- Its own OAuth 2.1 authorization server. You approve each connection with a **passkey** on the bridge's own consent page. An approval succeeds only within 10 minutes of you clicking **Connect Claude now** on the owner page.
+- A stateless MCP server (Streamable HTTP at `https://<your-host>/mcp`) with 20 tools for mail, calendar and contacts ([docs/TOOLS.md](docs/TOOLS.md)). Since S3 you can **rename, re-describe and hide** any of them on the owner panel's **Tools** page, and make **presets** (a tool with some arguments fixed or taken away, such as a send tool that can only send to your accountant), so what Claude is shown may differ from the built-in list in TOOLS.md; every rule of the built-in tool still applies to a preset ([docs/DEPLOY.md](docs/DEPLOY.md#30-updating-a-live-deployment-s3-the-tools-page-rename-hide-and-preset-tools), [docs/OPERATIONS.md](docs/OPERATIONS.md#tools-and-presets-what-claude-sees-and-what-to-know)).
+- Optionally, one funnel for your **Google and Microsoft mail** too, personal (gmail.com, Outlook.com) or work (Google Workspace, Microsoft 365), any number of accounts. You register one Google app and one Microsoft app once, type their client id and secret on the owner panel (stored sealed, never shown again), add the accounts and sign each in at the provider, with no keys to handle in a file or terminal. The same seven mail tools then **read, save drafts, send, move, flag and move to Trash** in those accounts (`account` names the one you mean; `accounts_list` shows them, each with its provider, the address it signed in as, its status and, when something needs doing, a hint). The same gates hold: an email goes out only to the allowlist, otherwise it is saved as a draft; every account has its own switches (on or off, read, write, send, read-only, draft-only) and daily limits; a `remove` moves to Archive or Trash and nothing is deleted for good ([docs/DEPLOY.md](docs/DEPLOY.md#29-updating-a-live-deployment-s2-google-and-microsoft-accounts-and-a-panel-that-manages-things), [docs/OPERATIONS.md](docs/OPERATIONS.md#the-owner-page)). Check your employer's policy before adding work mail.
+- An owner panel that **manages** things, not only shows them: provider apps, accounts and their switches, iCloud's switches (they can only restrict), the send allowlist, daily limits and writable shared calendars, the **tools Claude sees** (rename, hide, presets), a change log with **undo**, and the audit trail (searchable across every stored call). A change that lets Claude do more asks for your passkey again; one that only restricts does not. Changes apply on Claude's next call.
+- A **mail filter** that decides which email Claude can see: hide what you list, or show only what you allow, per account, by sender, domain, folder, subject words or built-in categories (such as financial or medical), with an optional AI check through Cloudflare Workers AI that sends a little of each checked message there. Mail it catches does not exist for Claude. It is a strong default, not a guarantee, and it covers email only ([docs/DEPLOY.md](docs/DEPLOY.md#31-updating-a-live-deployment-f1-the-mail-filter), [docs/OPERATIONS.md](docs/OPERATIONS.md#the-mail-filter)).
+- Its own OAuth 2.1 authorization server. You approve each connection with a **passkey** on the bridge's own consent page. An approval succeeds only within 10 minutes of you clicking **Connect Claude now** on the owner panel's Overview page.
 - A set of server-side safety gates for an agent that may be manipulated:
   - mail goes out only to an allowlist of addresses, otherwise it becomes a draft for you to review;
   - calendar attendees follow the same allowlist;
@@ -28,7 +30,7 @@ The bridge logs in to iCloud with an Apple **app-specific password** that exists
   - mail is never permanently deleted by the bridge, and changed or deleted events and contacts are backed up for 30 days;
   - every write is audited.
 - Without daily caps by default. Each per-day cap on sends, drafts, mail updates, moves to Trash, calendar changes, contact changes and deletes is an **optional** setting that is off unless you set it, and the shipped configuration sets none. So the bridge does not bound how much a manipulated agent can do in a day: for example, how many messages it moves to Trash (iCloud empties Trash after about 30 days) or how many events and contacts it changes or deletes. You can set any cap with one variable; consider at least the Trash and delete caps ([docs/DEPLOY.md](docs/DEPLOY.md#daily-limits-optional-none-are-set), [docs/SECURITY.md](docs/SECURITY.md#7-residual-risks)).
-- Configured entirely at deploy time. The allowlist, the capability switches and any daily caps cannot be changed through any MCP tool or the owner page.
+- Capability switches set at deploy time, everything else on the owner panel. The capability switches (`CAP_*`) live in `wrangler.jsonc` and cannot be changed through any MCP tool or the owner page. The allowlist, the daily caps and the writable shared calendars are set on the owner panel (a change that adds to them asks for your passkey) and cannot be changed through any MCP tool; the deployment file can still hold them as an upper limit.
 
 **It is not:**
 
@@ -56,7 +58,7 @@ The bridge logs in to iCloud with an Apple **app-specific password** that exists
    └───────────────────────────────┬────────────────────────────────────┘
                                    │  the only outbound path, hard-coded targets
         imap.mail.me.com:993 (TLS) · smtp.mail.me.com:587 (STARTTLS) · CalDAV/CardDAV *.icloud.com (HTTPS)
-        optional, read-only work mail: graph.microsoft.com · gmail.googleapis.com (GET only) + their token endpoints
+        optional, Google and Microsoft mail: graph.microsoft.com · gmail.googleapis.com (reads, and a few fixed, checked writes) + their token endpoints
 ```
 
 No unauthenticated request reaches Apple. Every route needs a valid OAuth token for this exact resource, a passkey, or the setup token.
@@ -81,10 +83,10 @@ The repository has a single initial commit and the rest of the tree is uncommitt
 1. Read the warning above and [docs/SECURITY.md](docs/SECURITY.md).
 2. Follow [docs/DEPLOY.md](docs/DEPLOY.md) from top to bottom. In outline:
    1. `pnpm install --frozen-lockfile`, then `pnpm run typecheck`, `pnpm test` and `pnpm run test:boot`.
-   2. Create the KV namespace. Edit `wrangler.jsonc`: replace every `REPLACE_ME` (route, KV id, hostname, mail address, DAV username), and set the capability switches and the allowlist.
+   2. Create the KV namespace. Edit `wrangler.jsonc`: replace every `REPLACE_ME` (route, KV id, hostname, mail address, DAV username), and set the capability switches. (The send allowlist is set later on the owner panel.)
    3. `pnpm exec wrangler secret put APPLE_APP_PASSWORD` and `pnpm exec wrangler secret put SETUP_TOKEN`, typed in **your own** terminal only.
    4. `pnpm exec wrangler deploy`; optionally add the WAF rule.
-   5. Enroll two passkeys at `https://<host>/setup` and `/owner`, create the OAuth client on `/owner`, click **Connect Claude now**, and add the custom connector in Claude.
+   5. Enroll two passkeys at `https://<host>/setup` and on the owner panel's Security page (`/owner/security`), create the OAuth client there, click **Connect Claude now** on the Overview page (`/owner`), and add the custom connector in Claude. Optionally, then register a Google and a Microsoft app and add your mail accounts on the panel ([docs/DEPLOY.md section 29](docs/DEPLOY.md#29-updating-a-live-deployment-s2-google-and-microsoft-accounts-and-a-panel-that-manages-things)), and rename, hide or preset tools on the Tools page ([section 30](docs/DEPLOY.md#30-updating-a-live-deployment-s3-the-tools-page-rename-hide-and-preset-tools)).
 3. Run the manual checklist in [docs/LIVE-TEST.md](docs/LIVE-TEST.md). No automated test and no AI agent has ever held your real iCloud credentials, so only you can do this.
 4. Keep [docs/OPERATIONS.md](docs/OPERATIONS.md) at hand for rotation, the kill switches, restoring backups, alerts and incident response.
 
@@ -93,10 +95,10 @@ The repository has a single initial commit and the rest of the tree is uncommitt
 | Document | Contents |
 |---|---|
 | [docs/DEPLOY.md](docs/DEPLOY.md) | Ordered first-deployment guide, every variable and secret |
-| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Owner page, rotation, kill switches, audit, backups, limits, logs and alerts, upgrades, incident response, troubleshooting |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | The owner panel (nine pages: Overview, Accounts, Provider apps, Policy, Tools, Mail filter, Changes, Activity, Security), how a change is made and undone, Google and Microsoft sign-ins, rotation, kill switches, audit, backups, limits, logs and alerts, upgrades, incident response, troubleshooting |
 | [docs/SECURITY.md](docs/SECURITY.md) | Threat model, trust boundaries, what the gates do and do not guarantee, residual risks, requirements SEC-1…SEC-66 |
 | [docs/LIVE-TEST.md](docs/LIVE-TEST.md) | Manual post-deployment checklist, including every item that cannot be verified offline |
-| [docs/TOOLS.md](docs/TOOLS.md) | Reference for all 19 MCP tools, identifiers, pagination, time zones, the untrusted-content envelope, errors |
+| [docs/TOOLS.md](docs/TOOLS.md) | Reference for all 20 MCP tools (and how the owner's renames, hidden tools and presets change what a client sees), identifiers, pagination, time zones, the untrusted-content envelope, errors |
 | [docs/DESIGN.md](docs/DESIGN.md) | The design specification, describing the system as built, with the review resolutions |
 
 ## Project layout
@@ -112,10 +114,11 @@ src/state/bridge-state.ts     the Durable Object (all atomic state)
 src/protocols/                protocol code: IMAP, SMTP, MIME, WebDAV plumbing (XML, multistatus, client, hrefs, connector I/O),
                               iCalendar mapping, recurrence and its safety guard, time zones, vCard editor, mail-REST mapping
 src/config/                   the typed gateway config (schema, loader, connector tables, binding policy)
-src/connectors/               the connectors: iCloud mail, calendar and contacts, IMAP, Microsoft 365 and Gmail mail, CalDAV, CardDAV
+src/connectors/               the connectors: iCloud mail, calendar and contacts, IMAP, Microsoft and Gmail mail (reads and writes), CalDAV, CardDAV
 src/categories/               the mail, calendar and contacts categories: entries, operations, presenters, tool specs
 src/gateway/                  accounts, registry, call contexts, checked egress, sessions, OAuth token vault, cursors, tool registration
-src/mail/, src/linked/        thin wrappers (mail session; linked-account access tokens)
+src/settings/                 the panel settings: the document, planning a change, the store
+src/mail/                     the iCloud mail session
 src/mcp/                      MCP handler, request normalization, server, rendering, audit, the account tools
 test/unit, test/security      unit tests in workerd; source-scan and configuration tests
 test/review                   proof-of-concept tests from the security reviews, kept as regression tests
@@ -163,7 +166,7 @@ Other scripts: `pnpm run types` regenerates the runtime types (`wrangler types -
 - Reminders and tasks, "this and following" recurrence edits, calendar-sharing management, a free/busy tool; subscribed calendars are read-only.
 - Contact photos (never fetched, returned or written); editing contact groups (groups are read-only and hidden from lists).
 - More than one user or Apple Account; sending from aliases; MCP prompts, resources, sampling or elicitation.
-- Changing the allowlist, capability switches or limits through any tool or the owner page. These are deploy-time configuration only.
+- Changing the send allowlist, the capability switches or the limits through any MCP tool: Claude cannot change them. The capability switches (`CAP_*`) are deploy-time configuration only; the send allowlist, the daily limits and the writable shared calendars are managed by you on the owner panel (a change that adds to them asks for your passkey), and the deployment file can still hold them as an upper limit.
 
 **Other limitations to know about:**
 

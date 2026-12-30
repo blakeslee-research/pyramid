@@ -19,10 +19,14 @@
 // (src/gateway/cursors.ts). The calendar kinds `k2.` and `e2.` also keep their own decoders at the end of this file.
 //
 // ACCOUNTS. The account segment names the account exactly as the gateway names it: `icloud` (the session account of
-// src/gateway/accounts.ts) and the linked accounts, whose account id is their provider kind (`m365`, `gmail`). They are
-// the closed list core/ids.ts calls MailAccount; the tables below are keyed by that type, so a new mail account cannot be
-// added there without being decided here. Whether an account is ENABLED is not decided here: a v2 id maps to the same
-// legacy id as before, and the tool answers it exactly as it answers that legacy id (disabled, not_found, …).
+// src/gateway/accounts.ts) and, since Run 2 S2, any number of Google and Microsoft accounts declared on the owner panel,
+// each with its own id. Which FIRST FORMAT an account's ids take (`m1.`, `mo1.` or `mg1.`) is its mail binding's provider
+// KIND (core/ids.ts MailAccountKind), never its name: every function below takes an `AccountKindOf` resolver. The tool
+// boundary (src/gateway/resolve.ts, src/gateway/tools.ts) passes the visible bindings' kinds (accountKindOf in
+// src/gateway/accounts.ts); without a resolver the account is read as named after its kind (`icloud`, `m365`, `gmail`:
+// the accounts of before S2), which only the input-only decoders and the tests use. The tables below are keyed by the
+// kind, so a new kind cannot be added there without being decided here. Whether an account is ENABLED is not decided
+// here: a v2 id maps to the same legacy id as before, and the tool answers it exactly as it answers that legacy id.
 //
 // STRICTNESS. Exact prefix and separators (one regular expression, executed with the captured RegExp exec); canonical
 // base64url only (no padding, only the url-safe alphabet, no stray trailing bits, re-encoding gives the same text); valid
@@ -35,7 +39,7 @@
 // category kit and the gateway kit) on every request. test/unit/gateway/ids.test.ts ties the two.
 import { b64urlDecode, b64urlEncode } from '../core/crypto';
 import { BridgeError } from '../core/errors';
-import { decodeGmailMessageId, decodeM365MessageId, decodePathId, ID_PATTERNS, type MailAccount } from '../core/ids';
+import { decodeGmailMessageId, decodeM365MessageId, decodePathId, ID_PATTERNS, type MailAccount, type MailAccountKind } from '../core/ids';
 import { freeze, regExpExec, regExpTest, utf8Decode } from '../core/intrinsics';
 import { isValidPath } from '../protocols/dav/href';
 import { canonicalMailbox, packMailboxLocal, unpackMailboxLocal, unpackMessageLocal } from '../protocols/imap/local-id';
@@ -44,18 +48,41 @@ import { canonicalMailbox, packMailboxLocal, unpackMailboxLocal, unpackMessageLo
 export const V2_ID_KINDS: { readonly message: 'm'; readonly folder: 'f' } = freeze({ message: 'm', folder: 'f' } as const);
 export type V2IdKind = keyof typeof V2_ID_KINDS;
 
-/** The accounts a v2 id of each kind may name in this step (keyed by MailAccount: every mail account is decided). */
+/** The account KINDS a v2 id of each id kind may name (keyed by MailAccountKind: every mail account kind is decided). */
 const ACCEPTS: { readonly [K in V2IdKind]: { readonly [A in MailAccount]: boolean } } = freeze({
   message: freeze({ icloud: true, m365: true, gmail: true }),
   folder: freeze({ icloud: true, m365: false, gmail: false }),
 });
 
-/** The accounts a v2 MESSAGE id may name, and those a v2 FOLDER id may name, in this step. */
+/** The account KINDS a v2 MESSAGE id may name, and those the input-only v2 FOLDER decoder maps (legacyFolderFromV2). */
 export const V2_MESSAGE_ACCOUNTS: readonly MailAccount[] = freeze(['icloud', 'm365', 'gmail'] as MailAccount[]);
 export const V2_FOLDER_ACCOUNTS: readonly MailAccount[] = freeze(['icloud'] as MailAccount[]);
 
-/** A decoded v2 id: its kind, its account and the connector's local id (a fresh frozen object). */
-export interface GlobalIdParts { readonly kind: V2IdKind; readonly account: MailAccount; readonly local: string }
+/** A decoded v2 id: its kind, its account (any account id; its mail kind came from the resolver) and the connector's local id
+ *  (a fresh frozen object). */
+export interface GlobalIdParts { readonly kind: V2IdKind; readonly account: string; readonly local: string }
+
+/**
+ * The mail account KIND of an account id (its mail binding's provider kind), or null when the account has no mail binding
+ * this module maps. The tool boundary builds it from the visible bindings (src/gateway/accounts.ts accountKindOf).
+ */
+export type AccountKindOf = (account: string) => MailAccountKind | null;
+
+/** The default resolver: an account named after its kind (`icloud`, `m365`, `gmail`), the accounts of before Run 2 S2. */
+export function kindByName(account: string): MailAccountKind | null {
+  return account === 'icloud' || account === 'm365' || account === 'gmail' ? account : null;
+}
+
+/** `kindOf(account)` when it answers a known kind (a throwing or odd resolver is null). Never throws. */
+function kindVia(kindOf: AccountKindOf, account: string): MailAccountKind | null {
+  let k: unknown;
+  try {
+    k = kindOf(account);
+  } catch {
+    return null;
+  }
+  return k === 'icloud' || k === 'm365' || k === 'gmail' ? k : null;
+}
 
 /**
  * `<letter>2.<account>.<b64url>`: the C§1 grammar (account `[a-z][a-z0-9-]{1,30}`, payload 2..1336 base64url characters,
@@ -70,10 +97,6 @@ function kindOf(letter: string): V2IdKind | null {
   return letter === V2_ID_KINDS.message ? 'message' : letter === V2_ID_KINDS.folder ? 'folder' : null;
 }
 
-function accountOf(name: string): MailAccount | null {
-  return name === 'icloud' || name === 'm365' || name === 'gmail' ? name : null;
-}
-
 /** The UTF-8 text a canonical base64url payload encodes, or null (malformed, non-canonical or invalid UTF-8). */
 function canonicalText(payload: string): string | null {
   let text: string;
@@ -86,14 +109,14 @@ function canonicalText(payload: string): string | null {
   return b64urlEncode(text) === payload ? text : null;
 }
 
-/** True when `local` is a well-formed local id of `account` for `kind` (the connector's own rules, as today). */
+/** True when `local` is a well-formed local id of an account of kind `account` for `kind` (the connector's own rules, as today). */
 function wellFormedLocal(kind: V2IdKind, account: MailAccount, local: string): boolean {
   if (kind === 'folder') return account === 'icloud' && unpackMailboxLocal(local) !== null;
   if (account === 'icloud') return unpackMessageLocal(local) !== null;
   return legacyMessage(account, local) !== null;
 }
 
-/** The legacy message id for a well-formed local id of `account`, or null; it always matches today's legacy pattern. */
+/** The legacy message id for a well-formed local id of an account of kind `account`, or null; it always matches today's legacy pattern. */
 function legacyMessage(account: MailAccount, local: string): string | null {
   try {
     if (account === 'icloud') {
@@ -113,18 +136,19 @@ function legacyMessage(account: MailAccount, local: string): string | null {
 
 /**
  * The parts of a v2 global id of a kind and account this step supports, or null. Never throws; a value that is not
- * exactly such an id (another letter or version, an unknown account, a non-canonical or invalid payload, a local id its
- * connector would refuse) is null.
+ * exactly such an id (another letter or version, an account `accountKind` maps to no kind, a non-canonical or invalid
+ * payload, a local id its connector would refuse) is null.
  */
-export function decodeGlobalId(value: unknown): GlobalIdParts | null {
+export function decodeGlobalId(value: unknown, accountKind: AccountKindOf = kindByName): GlobalIdParts | null {
   if (typeof value !== 'string' || value.length > MAX_GLOBAL_ID_CHARS) return null;
   const m = regExpExec(GLOBAL_ID, value);
   if (m === null) return null;
   const kind = kindOf(m[1] ?? '');
-  const account = accountOf(m[2] ?? '');
-  if (kind === null || account === null || !ACCEPTS[kind][account]) return null;
+  const account = m[2] ?? '';
+  const k = kindVia(accountKind, account);
+  if (kind === null || k === null || !ACCEPTS[kind][k]) return null;
   const local = canonicalText(m[3] ?? '');
-  if (local === null || !wellFormedLocal(kind, account, local)) return null;
+  if (local === null || !wellFormedLocal(kind, k, local)) return null;
   return freeze({ kind, account, local });
 }
 
@@ -132,32 +156,31 @@ export function decodeGlobalId(value: unknown): GlobalIdParts | null {
  * Today's legacy form of a decoded v2 id: a message id (`m1.`, `mo1.`, `mg1.`) or, for an iCloud folder, the canonical
  * mailbox name. Null for anything this step does not map (a linked folder) or for parts that are not well-formed.
  */
-export function legacyFromV2(parts: GlobalIdParts): string | null {
+export function legacyFromV2(parts: GlobalIdParts, accountKind: AccountKindOf = kindByName): string | null {
   if (typeof parts !== 'object' || parts === null) return null;
   const { kind, account, local } = parts;
   if ((kind !== 'message' && kind !== 'folder') || typeof local !== 'string') return null;
-  const a = typeof account === 'string' ? accountOf(account) : null;
+  const a = typeof account === 'string' ? kindVia(accountKind, account) : null;
   if (a === null || !ACCEPTS[kind][a]) return null;
   if (kind === 'folder') return unpackMailboxLocal(local);
   return legacyMessage(a, local);
 }
 
 /**
- * The legacy message id a v2 MESSAGE id stands for, or null. `scope` 'icloud' accepts only iCloud message ids (the fields
- * that take only `m1.` ids today: mail_update ids, replyToId, forwardId); 'any' accepts every account (mail_get,
- * mail_get_attachment).
+ * The legacy message id a v2 MESSAGE id stands for, or null. `scope` 'icloud' accepts only ids of an account of kind
+ * `icloud` (`m1.`); 'any' accepts every kind.
  */
-export function legacyMessageIdFromV2(value: unknown, scope: 'icloud' | 'any'): string | null {
-  const p = decodeGlobalId(value);
-  if (p === null || p.kind !== 'message' || (scope === 'icloud' && p.account !== 'icloud')) return null;
-  return legacyFromV2(p);
+export function legacyMessageIdFromV2(value: unknown, scope: 'icloud' | 'any', accountKind: AccountKindOf = kindByName): string | null {
+  const p = decodeGlobalId(value, accountKind);
+  if (p === null || p.kind !== 'message' || (scope === 'icloud' && kindVia(accountKind, p.account) !== 'icloud')) return null;
+  return legacyFromV2(p, accountKind);
 }
 
-/** The mailbox name a v2 iCloud FOLDER id stands for, or null (a linked folder is not mapped in this step). */
-export function legacyFolderFromV2(value: unknown): string | null {
-  const p = decodeGlobalId(value);
-  if (p === null || p.kind !== 'folder' || p.account !== 'icloud') return null;
-  return legacyFromV2(p);
+/** The mailbox name a v2 iCloud FOLDER id stands for, or null (a REST account's folder is not mapped by this decoder). */
+export function legacyFolderFromV2(value: unknown, accountKind: AccountKindOf = kindByName): string | null {
+  const p = decodeGlobalId(value, accountKind);
+  if (p === null || p.kind !== 'folder' || kindVia(accountKind, p.account) !== 'icloud') return null;
+  return legacyFromV2(p, accountKind);
 }
 
 // =====================================================================================================================
@@ -272,12 +295,13 @@ export function legacyContactIdFromV2(value: unknown): string | null {
 //   calendar  k1.<P>          <-> k2.<account>.<P>           (P = b64url(collection path), today's payload byte for byte)
 //   event     e1.<P>          <-> e2.<account>.<P>
 //   contact   c1.<P>          <-> c2.<account>.<P>
-// Message and folder ids exist for the three mail accounts only (a message id's first format names the provider);
-// calendar, event and contact ids for any account id (their first format is account-free; the account travels beside
-// it). Whether an account is visible is decided by the caller (src/gateway/resolve.ts), never here.
-// encodeGlobalId(kind, account, x) is defined exactly where decodeGlobalIdOf maps some id back to x for that kind and
-// account, and then decodeGlobalIdOf(kind, encodeGlobalId(kind, account, x)) = {account, legacy: x} (an iCloud mailbox
-// name is first made canonical: any spelling of INBOX is `INBOX`). test/unit/gateway/ids.test.ts pins it.
+// Message and folder ids exist for accounts of the three mail KINDS (a message id's first format names the provider kind;
+// the account resolver says which kind an account is, see ACCOUNTS above); calendar, event and contact ids for any
+// account id (their first format is account-free; the account travels beside it). Whether an account is visible is
+// decided by the caller (src/gateway/resolve.ts), never here. encodeGlobalId(kind, account, x, k) is defined exactly where
+// decodeGlobalIdOf(…, k) maps some id back to x for that kind and account, and then
+// decodeGlobalIdOf(kind, encodeGlobalId(kind, account, x, k), k) = {account, legacy: x} (an iCloud mailbox name is first
+// made canonical: any spelling of INBOX is `INBOX`). test/unit/gateway/ids.test.ts pins it.
 
 /** The id kinds of the tool layer (src/gateway/tools.ts IdKind, restated so this module imports nothing of the tool layer). */
 export type GlobalIdKind = 'message' | 'folder' | 'calendar' | 'event' | 'contact';
@@ -324,7 +348,7 @@ function legacyPathId(kind: PathKind, payload: string): { readonly id: string; r
  * echoes. `local` is what the payload carries: the message local id; a container's listing `local` (iCloud: the packed
  * mailbox local; linked: the provider's container local); the DAV path.
  */
-export function decodeGlobalIdParts(kind: GlobalIdKind, value: unknown):
+export function decodeGlobalIdParts(kind: GlobalIdKind, value: unknown, accountKind: AccountKindOf = kindByName):
   { readonly account: string; readonly local: string; readonly legacy: string } | null {
   if (!isGlobalIdKind(kind) || typeof value !== 'string' || value.length > MAX_ANY_GLOBAL_ID_CHARS) return null;
   const m = regExpExec(ANY_GLOBAL_ID, value);
@@ -335,7 +359,7 @@ export function decodeGlobalIdParts(kind: GlobalIdKind, value: unknown):
     const p = legacyPathId(kind, payload);
     return p === null ? null : freeze({ account, local: p.path, legacy: p.id });
   }
-  const mailAccount = accountOf(account);
+  const mailAccount = kindVia(accountKind, account);
   if (mailAccount === null) return null;
   const local = canonicalText(payload);
   if (local === null) return null;
@@ -351,8 +375,9 @@ export function decodeGlobalIdParts(kind: GlobalIdKind, value: unknown):
 }
 
 /** The account and first-format value of a second-format id of `kind`, or null. Never throws. */
-export function decodeGlobalIdOf(kind: GlobalIdKind, value: unknown): { readonly account: string; readonly legacy: string } | null {
-  const p = decodeGlobalIdParts(kind, value);
+export function decodeGlobalIdOf(kind: GlobalIdKind, value: unknown, accountKind: AccountKindOf = kindByName):
+  { readonly account: string; readonly legacy: string } | null {
+  const p = decodeGlobalIdParts(kind, value, accountKind);
   return p === null ? null : freeze({ account: p.account, legacy: p.legacy });
 }
 
@@ -368,7 +393,7 @@ export function globalIdAccount(value: unknown): string | null {
  * decodeGlobalIdOf (checked on every call by decoding the result). Throws BridgeError('internal') on a value or account
  * it cannot map; never echoes it.
  */
-export function encodeGlobalId(kind: GlobalIdKind, account: string, legacy: string): string {
+export function encodeGlobalId(kind: GlobalIdKind, account: string, legacy: string, accountKind: AccountKindOf = kindByName): string {
   const fail = (): never => { throw new BridgeError('internal'); };
   if (!isGlobalIdKind(kind) || typeof account !== 'string' || typeof legacy !== 'string') return fail();
   let payload: string | null = null;
@@ -377,7 +402,7 @@ export function encodeGlobalId(kind: GlobalIdKind, account: string, legacy: stri
     const prefix = `${PATH_PREFIX[kind]}.`;
     if (legacy.startsWith(prefix)) payload = legacy.slice(prefix.length);
   } else {
-    const a = accountOf(account);
+    const a = kindVia(accountKind, account);
     if (a === null) return fail();
     if (kind === 'message') {
       if (a === 'icloud' && legacy.startsWith('m1.')) payload = b64urlEncode(legacy.slice(3));
@@ -395,7 +420,7 @@ export function encodeGlobalId(kind: GlobalIdKind, account: string, legacy: stri
   }
   if (payload === null) return fail();
   const id = `${GLOBAL_ID_LETTERS[kind]}2.${account}.${payload}`;
-  const back = decodeGlobalIdOf(kind, id);
+  const back = decodeGlobalIdOf(kind, id, accountKind);
   if (back === null || back.account !== account || back.legacy !== expect) return fail();
   return id;
 }

@@ -6,8 +6,8 @@
 // What it holds:
 //  - the registry of inspectors by id, built once from InspectorSpec values (createInspectorRegistry). The production
 //    registry INSPECTORS holds the calendar category's `ics-participants` (src/categories/calendar/inspect.ts, from
-//    D4c-calendar) and the contacts category's `vcard-contact` (src/categories/contacts/inspect.ts, from D4c-contacts);
-//    the JSON and MIME inspectors arrive with P9. A route that names an
+//    D4c-calendar), the contacts category's `vcard-contact` (src/categories/contacts/inspect.ts, from D4c-contacts) and,
+//    from S2, the six REST mail write inspectors (src/gateway/inspectors/rest-mail.ts). A route that names an
 //    inspector the registry does not hold is refused (fail closed), which is what every other declared `inspect` route
 //    gets until its inspector ships.
 //  - runInspector: runs one inspector over the CHECKED request (the route match's pathname, decoded query and private
@@ -18,9 +18,11 @@
 //  - runParser: an inspector's snapshot parser over a recorded body, for the handle's snapshot recording (fail soft:
 //    null).
 //  - CallStateView: the READ side of the call state the handles consult (outbound decision, recorded snapshot and its
-//    backed-up mark, resolved containers, composed-message hashes). NO_CALL_STATE (no decision, no snapshot, nothing
-//    resolved or composed) stays the view of every mail call, so there every forced-query route is refused with
-//    gate_missing and every snapshot-bound route with snapshot_missing.
+//    backed-up mark, resolved containers, composed-message hashes, and from S2 the draft-mode messages, thread
+//    references and write targets of the call: a REST mail call records the destination the category resolved in
+//    `resolved` and the messages it asked to change in `targets`). NO_CALL_STATE (no decision, no snapshot, nothing resolved or composed) stays the view of
+//    every iCloud mail call, so there every forced-query route is refused with gate_missing, every snapshot-bound route
+//    with snapshot_missing and every REST draft route by its inspector (body_mismatch).
 //  - CallStateWriter and createCallState (D4c-calendar): the generic writer one calendar call (later a contacts call)
 //    builds: the outbound decision its category records, the snapshot the HANDLE records from a snapshot route's
 //    response (with the exact body text the transport returned), and the backed-up mark ONLY the call context's backup
@@ -33,6 +35,7 @@ import { copyBytes, type ForcedValues, genuineByteLength } from './routes';
 import { BridgeError } from '../core/errors';
 import { icsParticipantsInspector } from '../categories/calendar/inspect';
 import { vcardContactInspector } from '../categories/contacts/inspect';
+import { REST_MAIL_INSPECTORS } from './inspectors/rest-mail';
 // D4c-mail-1 (plan §2.9 item 3): the framework's decisions (the registry lookup, the spec checks, the body size, the
 // verdict shape) use the CAPTURED built-ins, so a connector that replaced a live global cannot change them. Left live,
 // deliberately: Array/String prototype methods on the core's own values (`map`, `trim`, `toLowerCase`, `includes`) and
@@ -94,9 +97,11 @@ export function createInspectorRegistry(specs: readonly InspectorSpec[]): Inspec
   return registry;
 }
 
-/** The production registry: the calendar category's `ics-participants` (D4c-calendar) and the contacts category's
- *  `vcard-contact` (D4c-contacts). A route naming any other inspector is refused until it ships (see the header). */
-export const INSPECTORS: InspectorRegistry = createInspectorRegistry([icsParticipantsInspector, vcardContactInspector]);
+/** The production registry: the calendar category's `ics-participants` (D4c-calendar), the contacts category's
+ *  `vcard-contact` (D4c-contacts), and (S2) the six REST mail write inspectors of src/gateway/inspectors/rest-mail.ts
+ *  (graph-flags-patch, graph-move, graph-draft-mime, gmail-modify, gmail-draft-create, gmail-empty-body). A route naming
+ *  any other inspector is refused until it ships (see the header). */
+export const INSPECTORS: InspectorRegistry = createInspectorRegistry([icsParticipantsInspector, vcardContactInspector, ...REST_MAIL_INSPECTORS]);
 
 // =====================================================================================================================
 // The call state the handles read
@@ -119,6 +124,33 @@ export interface CallStateView {
   resolved(): readonly string[];
   /** sha-256 (hex) of every message ctx.compose produced in this call. */
   composed(): readonly string[];
+  /**
+   * S2: the bytes of every DRAFT-mode message ctx.compose produced in this call (the call context's private copies; the
+   * inspection context's composedDraft compares a draft body with them byte for byte). Optional: a view without it (as
+   * NO_CALL_STATE) makes every draft route refuse (fail closed). A REST mail call's call state supplies it.
+   */
+  composedDrafts?(): readonly Uint8Array[];
+  /**
+   * S2: every thread reference the checked connector's `threadRef` returned in this call (Gmail thread ids). Optional: a
+   * view without it makes every draft carrying a threadId refuse.
+   */
+  threadRefs?(): readonly string[];
+  /**
+   * S2: the message LocalIds the category recorded as write targets in this call (CallContext.recordWriteTargets); the
+   * destinations it recorded are in `resolved`. The inspectors apply the write-target rules (a move, label change, flag
+   * change or trash of a recorded message only, into a recorded destination only); a REST mail call's call state always
+   * has it (RestCallStateView). A view without it (NO_CALL_STATE, the iCloud and DAV calls) records no targets, and the
+   * four REST update inspectors then refuse every request (fail closed).
+   */
+  targets?(): readonly string[];
+}
+
+/** S2 (finding C-4, ruling 1): the call state of a REST mail call (call-context.ts restCallState): the draft-mode
+ *  messages, thread references and write targets are always present, never optional. */
+export interface RestCallStateView extends CallStateView {
+  composedDrafts(): readonly Uint8Array[];
+  threadRefs(): readonly string[];
+  targets(): readonly string[];
 }
 
 /** D4c-0's call state: no decision, no snapshot, nothing resolved or composed. Still the view of every mail call. */
@@ -324,6 +356,13 @@ export interface InspectionInputs {
   readonly snapshot: Json | null;
   readonly resolved: readonly string[];
   readonly composed: readonly string[];
+  /** S2: the draft-mode messages composed in this call (CallStateView.composedDrafts); absent = none. */
+  readonly composedDrafts?: readonly Uint8Array[];
+  /** S2: the thread references recorded in this call (CallStateView.threadRefs); absent = none. */
+  readonly threadRefs?: readonly string[];
+  /** S2: the write targets recorded in this call (CallStateView.targets); absent = the call state records none, and the
+   *  inspection context then has no `targetOk` (the REST update inspectors refuse). */
+  readonly targets?: readonly string[];
 }
 
 export type InspectOutcome =
@@ -339,6 +378,53 @@ function frozenQuery(q: Readonly<Record<string, readonly string[]>>): Readonly<R
   const out = nullObject<Record<string, readonly string[]>>();
   for (const k of keys(q)) out[k] = freeze([...(q[k] ?? [])]);
   return freeze(out);
+}
+
+/** Most draft-mode messages and thread references one call state may hand an inspection (a call composes one message). */
+const MAX_CALL_DRAFTS = 16;
+
+/** Private copies of the call's draft-mode messages (genuine Uint8Arrays only, at most MAX_CALL_DRAFTS; anything else is
+ *  dropped, so it can never match). */
+function draftCopies(v: unknown): readonly Uint8Array[] {
+  if (!isArray(v)) return freeze([]);
+  const n = ownValue(v, 'length', 0);
+  const out: Uint8Array[] = [];
+  for (let i = 0; typeof n === 'number' && i < n && i < MAX_CALL_DRAFTS; i++) {
+    const c = copyBytes(ownValue(v, `${i}`, null));
+    if (c !== null) out.push(c);
+  }
+  return freeze(out);
+}
+
+/** The call's thread references (own data strings only, at most MAX_CALL_DRAFTS). */
+function threadList(v: unknown): readonly string[] {
+  return stringsUpTo(v, MAX_CALL_DRAFTS);
+}
+
+/** Most write targets one call state may hand an inspection (a call changes at most LIMITS.mailUpdateMaxIds messages;
+ *  the core's own record is bounded below this). */
+const MAX_CALL_TARGETS = 256;
+
+/** Own data strings of an array, at most `max` of them (anything else is skipped). */
+function stringsUpTo(v: unknown, max: number): readonly string[] {
+  if (!isArray(v)) return freeze([]);
+  const n = ownValue(v, 'length', 0);
+  const out: string[] = [];
+  for (let i = 0; typeof n === 'number' && i < n && i < max; i++) {
+    const t = ownValue(v, `${i}`, null);
+    if (typeof t === 'string') out.push(t);
+  }
+  return freeze(out);
+}
+
+/** Byte equality of a private copy `a` and a value `b` that must be a genuine Uint8Array (anything else: false). */
+function sameBytes(a: Uint8Array, b: unknown): boolean {
+  const n = genuineByteLength(b);
+  if (n === null || n !== genuineByteLength(a)) return false;
+  const c = copyBytes(b);
+  if (c === null) return false;
+  for (let i = 0; i < n; i++) if (a[i] !== c[i]) return false;
+  return true;
 }
 
 /** An own DATA property's value; an accessor (never run) or an absent key → `absent`. */
@@ -393,12 +479,26 @@ export function runInspector(registry: InspectorRegistry, id: string, req: Check
       for (const x of xs) setAdd(out, x);
       return out;
     };
+    // S2: the draft-mode messages and thread references of this call, as private copies the inspector cannot reach: the
+    // two members only ever answer true or false.
+    const drafts = draftCopies(inputs.composedDrafts);
+    const threads = setOf(threadList(inputs.threadRefs));
+    // S2: the write targets, only when the call state records them (`targetOk` present); without them the flag, move,
+    // modify and trash inspectors refuse (fail closed; see InspectionContext.targetOk).
+    const recordsTargets = isArray(inputs.targets);
+    const targets = setOf(stringsUpTo(inputs.targets, MAX_CALL_TARGETS));
     const cx: InspectionContext = freeze({
       outbound: inputs.outbound,
       self: setOf(inputs.self.map((a) => a.trim().toLowerCase())),
       snapshot: inputs.snapshot,
       resolved: setOf(inputs.resolved),
       composed: setOf(inputs.composed),
+      composedDraft: freeze((bytes: Uint8Array): boolean => {
+        for (const d of drafts) if (sameBytes(d, bytes)) return true;
+        return false;
+      }),
+      threadRefOk: freeze((id: string): boolean => typeof id === 'string' && setHas(threads, id)),
+      ...(recordsTargets ? { targetOk: freeze((id: string): boolean => typeof id === 'string' && setHas(targets, id)) } : {}),
     });
     const started = now();
     let raw: unknown;

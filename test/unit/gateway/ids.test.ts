@@ -15,7 +15,7 @@ import {
   decodeGlobalId, legacyFolderFromV2, legacyFromV2, legacyMessageIdFromV2, V2_FOLDER_ACCOUNTS, V2_ID_KINDS, V2_MESSAGE_ACCOUNTS,
   type GlobalIdParts,
 } from '../../../src/gateway/ids';
-import { MailAccountZ } from '../../../src/mcp/schemas';
+import { MailAccountKindZ, MailAccountZ } from '../../../src/mcp/schemas';
 import { canonicalMailbox, packMailboxLocal, packMessageLocal } from '../../../src/protocols/imap/local-id';
 
 const cp = (...cps: number[]): string => String.fromCodePoint(...cps);
@@ -73,8 +73,11 @@ describe('the kinds, accounts and their sources', () => {
     expect(Object.isFrozen(V2_ID_KINDS)).toBe(true);
   });
 
-  it('messages may name every mail account the tools serve; folders only icloud in this step', () => {
-    expect([...V2_MESSAGE_ACCOUNTS].sort()).toEqual([...MailAccountZ.options].sort());
+  it('messages may name every mail account KIND the tools serve; folders only icloud in this step', () => {
+    expect([...V2_MESSAGE_ACCOUNTS].sort()).toEqual([...MailAccountKindZ.options].sort());
+    // Run 2 S2: an account is any account reference (its kind comes from its binding, never its name).
+    expect(MailAccountZ.safeParse('work').success && MailAccountZ.safeParse('school-2').success).toBe(true);
+    expect(MailAccountZ.safeParse('Work').success || MailAccountZ.safeParse('w').success).toBe(false);
     expect(V2_FOLDER_ACCOUNTS).toEqual(['icloud']);
     expect(Object.isFrozen(V2_MESSAGE_ACCOUNTS) && Object.isFrozen(V2_FOLDER_ACCOUNTS)).toBe(true);
   });
@@ -820,5 +823,71 @@ describe('D6b: translateStoredV1 (SEC-107: stored data, icloud only)', () => {
 
   it('never throws, whatever it is given', () => {
     for (const v of [null, undefined, 5, {}, 'm1.' + 'A'.repeat(10_000)]) expect(() => translateStoredV1(v as string)).not.toThrow();
+  });
+});
+
+// =====================================================================================================================
+// Run 2 S2: the first form of a mail id is chosen by the account's KIND (its mail binding's provider), never by its name
+
+import { kindByName, type AccountKindOf } from '../../../src/gateway/ids';
+
+describe('Run 2 S2: the account-kind resolver', () => {
+  const GRAPH_ID = 'AAMkAGI2THVSAAA=';
+  const GMAIL_ID = '18c2f0a1b2c3d4e5';
+  const kinds: Record<string, 'icloud' | 'm365' | 'gmail'> = { icloud: 'icloud', work: 'm365', 'school-2': 'm365', home: 'gmail', gmail: 'm365', m365: 'gmail' };
+  const kindOf: AccountKindOf = (a) => kinds[a] ?? null;
+
+  it('kindByName reads only the three accounts of before S2', () => {
+    expect([kindByName('icloud'), kindByName('m365'), kindByName('gmail'), kindByName('work')]).toEqual(['icloud', 'm365', 'gmail', null]);
+  });
+
+  it('any number of accounts per kind: each encodes and decodes its ids in its kind\'s first form, and only under its own name', () => {
+    const mo1 = encodeM365MessageId(GRAPH_ID);
+    const mg1 = encodeGmailMessageId(GMAIL_ID);
+    for (const a of ['work', 'school-2', 'gmail']) {
+      const v2 = encodeGlobalId('message', a, mo1, kindOf);
+      expect(v2).toBe(`m2.${a}.${mo1.slice(4)}`);
+      expect(decodeGlobalIdOf('message', v2, kindOf)).toEqual({ account: a, legacy: mo1 });
+      expect(decodeGlobalId(v2, kindOf)).toEqual({ kind: 'message', account: a, local: GRAPH_ID });
+      expect(legacyMessageIdFromV2(v2, 'any', kindOf)).toBe(mo1);
+      expect(legacyMessageIdFromV2(v2, 'icloud', kindOf)).toBeNull();
+      // A Gmail id is not a Microsoft account's id.
+      expect(() => encodeGlobalId('message', a, mg1, kindOf)).toThrow(BridgeError);
+    }
+    for (const a of ['home', 'm365']) {
+      const v2 = encodeGlobalId('message', a, mg1, kindOf);
+      expect(decodeGlobalIdOf('message', v2, kindOf)).toEqual({ account: a, legacy: mg1 });
+      expect(() => encodeGlobalId('message', a, mo1, kindOf)).toThrow(BridgeError);
+    }
+    // The NAME is never the kind: `gmail` is a Microsoft account here, `m365` a Google one. A Gmail id (16 hex digits) is
+    // also a well-formed Graph id (Graph's id class is any printable text of 1 to 512 characters), so under `gmail` it
+    // decodes as a MICROSOFT id (mo1.), never as a Gmail one; a Graph id is never a Gmail id, so under `m365` it is null.
+    expect(decodeGlobalIdOf('message', `m2.gmail.${enc(GMAIL_ID)}`, kindOf)).toEqual({ account: 'gmail', legacy: encodeM365MessageId(GMAIL_ID) });
+    expect(decodeGlobalIdOf('message', `m2.m365.${enc(GRAPH_ID)}`, kindOf)).toBeNull();
+    expect(decodeGlobalIdOf('message', `m2.gmail.${enc(GMAIL_ID)}`)).toEqual({ account: 'gmail', legacy: mg1 });
+  });
+
+  it('folders of a REST account: the container local, under any account of a REST kind; an account without a kind decodes nothing', () => {
+    for (const a of ['work', 'home']) {
+      const v2 = encodeGlobalId('folder', a, 'id:AQMkInbox', kindOf);
+      expect(decodeGlobalIdParts('folder', v2, kindOf)).toEqual({ account: a, local: 'id:AQMkInbox', legacy: 'id:AQMkInbox' });
+    }
+    expect(decodeGlobalIdOf('folder', `f2.nobody.${enc('id:AQMkInbox')}`, kindOf)).toBeNull();
+    expect(decodeGlobalIdOf('message', `m2.nobody.${enc(GMAIL_ID)}`, kindOf)).toBeNull();
+    expect(() => encodeGlobalId('message', 'nobody', encodeGmailMessageId(GMAIL_ID), kindOf)).toThrow(BridgeError);
+    // Calendar, event and contact ids need no kind (their first form is account-free).
+    const k1 = calEncodePath('k1', '/1/calendars/home/');
+    expect(decodeGlobalIdOf('calendar', encodeGlobalId('calendar', 'nobody', k1, kindOf), kindOf)).toEqual({ account: 'nobody', legacy: k1 });
+  });
+
+  it('a resolver that throws or answers anything else is no kind (nothing throws)', () => {
+    const bad: AccountKindOf = () => { throw new Error('boom'); };
+    const odd = (() => 'imap') as unknown as AccountKindOf;
+    const v2 = `m2.work.${encodeM365MessageId(GRAPH_ID).slice(4)}`;
+    for (const k of [bad, odd]) {
+      expect(decodeGlobalId(v2, k)).toBeNull();
+      expect(decodeGlobalIdOf('message', v2, k)).toBeNull();
+      expect(() => encodeGlobalId('message', 'work', encodeM365MessageId(GRAPH_ID), k)).toThrow(BridgeError);
+    }
   });
 });

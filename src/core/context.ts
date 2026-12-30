@@ -5,16 +5,31 @@ import type { Egress } from './egress';
 import type { Env } from './env';
 import { LIMITS } from './limits';
 import type { Logger } from './log';
+import type { FilterNotes, MailFilterRuntime } from '../gateway/mail-filter/types';
 import type { BridgeStateApi, ControlState } from './state';
 
-export interface AppDeps { env: Env; cfg: Config; log: Logger; state: BridgeStateApi; egress: Egress; now(): number }
+export interface AppDeps {
+  env: Env; cfg: Config; log: Logger; state: BridgeStateApi; egress: Egress; now(): number;
+  /**
+   * The request's mail filter (src/gateway/mail-filter/), set by the /mcp handler for every request: null when the owner has
+   * stored no `mailFilter` section (nothing is filtered), else what applies it. Absent on the deps of anything that never
+   * reaches a mail connector (the auth front, maintenance) and in tests; a mail call that finds it absent outside test
+   * mode is refused (src/gateway/mail-filter/enforce.ts mailConnectorFor), never served unfiltered.
+   */
+  mailFilter?: MailFilterRuntime | null;
+}
 /**
  * `grantId` (D6b): the OAuth grant of an authenticated /mcp request, set by the auth front (src/auth/front.ts) once the
  * token's grant passed its checks; null before that, and in tests without a front (cursor grant key `g:none`). Optional
  * in the type so scopes built before D6b (tests) stay valid: absent reads as null.
  */
 export interface RequestScope { correlationId: string; startedAt: number; clientIp: string | null; control?: ControlState; grantId?: string | null }
-export interface ServiceContext { correlationId: string; deadlineAt: number; signal: AbortSignal; log: Logger }
+export interface ServiceContext {
+  correlationId: string; deadlineAt: number; signal: AbortSignal; log: Logger;
+  /** What the mail filter tells the tool layer about this call: per account, how many messages it could not judge (they are
+   *  left out, and the account's search source says so). Set only when the request has a mail filter. */
+  notes?: FilterNotes;
+}
 
 /** 12 random base64url chars. */
 export function newCorrelationId(): string {

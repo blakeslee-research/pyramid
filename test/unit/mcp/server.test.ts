@@ -12,15 +12,16 @@ import { CALENDAR_INSTRUCTIONS, CALENDAR_TOOLS } from '../../../src/categories/c
 import { CONTACTS_INSTRUCTIONS, CONTACTS_TOOLS } from '../../../src/categories/contacts/tools';
 import { MAIL_INSTRUCTIONS, MAIL_TOOLS } from '../../../src/categories/mail/tools';
 import { __setGatewayConfigForTest } from '../../../src/config/load';
-import type { Family } from '../../../src/core/config';
+import { withSettings, type Family } from '../../../src/core/config';
 import type { Env } from '../../../src/core/env';
 import { visibleBindings, type GrantView } from '../../../src/gateway/accounts';
 import type { AnyToolSpec } from '../../../src/gateway/tools';
 import {
   buildServer, CORE_INSTRUCTIONS, CORE_INSTRUCTIONS_TAIL, READ_ONLY, registerBridgeTool, SERVER_INSTRUCTIONS, type ToolDeps,
 } from '../../../src/mcp/server';
+import { secretRefOf, type PanelAccount, type PanelDoc } from '../../../src/settings/doc';
 import { createTestDeps, type TestDeps } from '../../fakes/test-deps';
-import { GMAIL_VARS, M365_VARS, STRONG_KEY, WORKED_EXAMPLE, WORKED_EXAMPLE_SECRETS } from '../config/helpers';
+import { panelAccount, panelDoc, panelSnapshot, STRONG_KEY, WORKED_EXAMPLE, WORKED_EXAMPLE_SECRETS } from '../config/helpers';
 import { callTool, harness, modernRequest, post, readRpc, resetSeam, type ToolResult } from './helpers';
 
 afterEach(() => {
@@ -93,14 +94,47 @@ async function listWith(td: ToolDeps): Promise<ListedTool[]> {
 
 const tdOf = (t: TestDeps, grant?: GrantView): ToolDeps => ({ deps: t.deps, scope: t.scope, nonce: 'abcdEFGH', ...(grant ? { grant } : {}) });
 
-/** The configurations of the SEC-82 matrix. `prepare` installs a declared config when there is one. */
-const CONFIGS: readonly { name: string; env: Partial<Env>; prepare?: () => void }[] = [
-  { name: 'synthesized, iCloud only', env: {} },
-  { name: 'synthesized, iCloud and both linked accounts', env: { ...M365_VARS, ...GMAIL_VARS, LINKED_TOKEN_KEY: STRONG_KEY } as Partial<Env> },
-  { name: 'synthesized, iCloud read-only families', env: { CAP_MAIL_WRITE: 'false', CAP_MAIL_SEND: 'false', CAP_CALENDAR_WRITE: 'false', CAP_CONTACTS_WRITE: 'false' } },
-  { name: 'declared, the worked example', env: { ...WORKED_EXAMPLE_SECRETS, ...M365_VARS, ...GMAIL_VARS, LINKED_TOKEN_KEY: STRONG_KEY } as Partial<Env>,
-    prepare: () => __setGatewayConfigForTest(WORKED_EXAMPLE) },
+/**
+ * A stored settings document with Google and Microsoft accounts (Run 2 S2: the M365_* / GMAIL_* variables configure
+ * nothing). App ids `pms` / `pgoogle` do not collide with the worked example's `corp` / `google`.
+ */
+async function panelOf(accounts: PanelAccount[]): Promise<PanelDoc> {
+  const ms = { id: 'pms', clientId: '22222222-2222-2222-2222-222222222222' };
+  const g = { id: 'pgoogle', clientId: '2222222222-def.apps.googleusercontent.com' };
+  return panelDoc({
+    apps: {
+      pms: { provider: 'microsoft', label: 'Panel Microsoft', clientId: ms.clientId, authority: 'common', secretRef: await secretRefOf(ms) },
+      pgoogle: { provider: 'google', label: 'Panel Google', clientId: g.clientId, authority: 'google', secretRef: await secretRefOf(g) },
+    },
+    accounts,
+  });
+}
+const BOTH_PROVIDERS = (): PanelAccount[] => [
+  panelAccount('work-ms', 'pms'), panelAccount('work-g', 'pgoogle', { draftOnly: true }),
+  panelAccount('read-ms', 'pms', { ops: { read: true, write: false, send: false } }), panelAccount('ro-g', 'pgoogle', { readOnly: true }),
 ];
+
+/** The configurations of the SEC-82 matrix. `prepare` installs a declared config when there is one; `panel` the stored settings. */
+const CONFIGS: readonly { name: string; env: Partial<Env>; prepare?: () => void; panel?: () => PanelAccount[] }[] = [
+  { name: 'synthesized, iCloud only', env: {} },
+  { name: 'synthesized, iCloud and two accounts per provider (stored settings)', env: { LINKED_TOKEN_KEY: STRONG_KEY } as Partial<Env>, panel: BOTH_PROVIDERS },
+  { name: 'synthesized, iCloud read-only families', env: { CAP_MAIL_WRITE: 'false', CAP_MAIL_SEND: 'false', CAP_CALENDAR_WRITE: 'false', CAP_CONTACTS_WRITE: 'false' } },
+  { name: 'synthesized, read-only families with Google and Microsoft accounts (the ceilings hold)',
+    env: { CAP_MAIL_WRITE: 'false', CAP_MAIL_SEND: 'false', LINKED_TOKEN_KEY: STRONG_KEY } as Partial<Env>, panel: BOTH_PROVIDERS },
+  { name: 'synthesized, Google and Microsoft accounts read-only by their switches',
+    env: { LINKED_TOKEN_KEY: STRONG_KEY } as Partial<Env>, panel: () => [panelAccount('read-ms', 'pms', { ops: { read: true, write: false, send: false } })] },
+  { name: 'declared, the worked example and two panel accounts', env: { ...WORKED_EXAMPLE_SECRETS, LINKED_TOKEN_KEY: STRONG_KEY } as Partial<Env>,
+    prepare: () => __setGatewayConfigForTest(WORKED_EXAMPLE), panel: () => [panelAccount('work-ms', 'pms'), panelAccount('work-g', 'pgoogle')] },
+];
+
+/** createTestDeps for a configuration, its Config overlaid with the configuration's stored settings (as handler.ts does). */
+async function depsOf(c: (typeof CONFIGS)[number]): Promise<TestDeps> {
+  const t = createTestDeps({ env: c.env });
+  if (c.panel === undefined) return t;
+  const cfg = withSettings(t.deps.cfg, panelSnapshot(await panelOf(c.panel())));
+  t.deps.cfg = cfg;
+  return { ...t, cfg };
+}
 
 const GRANTS: readonly (GrantView | undefined)[] = [
   undefined, { tags: '*' }, { tags: ['personal'] }, { tags: ['work'] }, { tags: ['school'] }, { tags: ['personal', 'work'] },
@@ -144,8 +178,9 @@ describe('SEC-82: the tool surface is static over configuration × grant; only t
     let nonTrivial = 0;
     for (const c of CONFIGS) {
       c.prepare?.();
-      const t = createTestDeps({ env: c.env });
+      const t = await depsOf(c);
       if (c.name.startsWith('declared')) expect(visibleBindings(t.deps, { tags: '*' }).length, c.name).toBeGreaterThan(0);
+      if (c.panel !== undefined) expect(visibleBindings(t.deps, { tags: '*' }, 'mail').some((b) => b.binding.connector !== 'icloud-mail'), c.name).toBe(true);
       for (const g of GRANTS) {
         const tools = await listWith(tdOf(t, g));
         const where = `${c.name} / ${JSON.stringify(g ?? 'default')}`;
@@ -169,13 +204,13 @@ describe('SEC-82: the tool surface is static over configuration × grant; only t
     const labels = new Set<string>();
     for (const c of CONFIGS) {
       c.prepare?.();
-      const n = namesOf(createTestDeps({ env: c.env }));
+      const n = namesOf(await depsOf(c));
       for (const x of [...n.ids, ...n.tags]) forbidden.add(x);
       for (const l of n.labels) labels.add(l);
       __setGatewayConfigForTest(null);
     }
     expect(forbidden.has('icloud')).toBe(true);
-    const tools = await listWith(tdOf(createTestDeps({ env: { ...M365_VARS, ...GMAIL_VARS, LINKED_TOKEN_KEY: STRONG_KEY } as Partial<Env> })));
+    const tools = await listWith(tdOf(await depsOf(CONFIGS[1]!)));
     for (const x of tools) {
       const schema = JSON.stringify(x.inputSchema);
       // The one fixed vocabulary text that shares a word with the fixture's tags: the vCard TYPE labels ("work").

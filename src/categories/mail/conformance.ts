@@ -35,14 +35,27 @@
 // cases (ids `mail.core.*`) state contracts every mail connector meets whatever its protocol, and are written against
 // MailCoreWorld only, finding their containers and messages through the connector itself, so they run in both worlds.
 // The runner picks the world from the declaration and does not register a case tagged for another world.
+//
+// THE MAIL FILTER'S CASES (the last group, in every world). `describe` is optional: its cases carry `optionalMethod`, and
+// a runner skips them, saying so, for a connector without it. The `missing-answers` cases hold every connector to
+// MAIL_MISSING_ANSWERS, the answers a filter gives for what it hides.
+//
+// THE HTTP WORLD'S WRITES (S2). The two REST connectors write: flags, moves, trash and archive (`update`), drafts (`saveDraft`),
+// a Gmail reply's thread (`threadRef`) and the original of a reply or forward (`fetchMessage` mode original). Their cases
+// (ids `mail.http.update-*`, `save-draft*`, `thread-ref`, `original`, `write-*`) run in WRITE-mode handles over the scripted
+// providers' STATEFUL mailboxes (test/kit/fake-http.ts): a case asserts the exact write requests (route, method, body kind,
+// body) AND the state the provider holds afterwards. A draft route accepts only bytes the case registered as composed
+// (`MailHttpWorld.composeDraft`, what ctx.compose records) and a Gmail thread id only after the connector's own threadRef
+// returned it, as in the core's call state. Sends are not here: a send is the core's recipe, never a connector method.
 import { BridgeError } from '../../core/errors';
 import type { ComposedMessage, ConformanceCase, ConformanceSuite, ConformanceTarget, LocalId } from '../../gateway/contract';
 import { linkedStatusError } from '../../gateway/kit';
 import { packMailboxLocal, packMessageLocal } from '../../protocols/imap/local-id';
 import {
-  MAIL_ERROR_FIELDS, MailAppendedDto, MailContainerDto, MailContainerListDto, MailFetchedDto, MailSearchPageDto, MailUpdateOutcomeDto,
-  type MailChange, type MailConnector, type MailContainerRef, type MailFetchOptions, type MailPageRequest, type MailQuery,
-  type MailUpdateOptions,
+  MAIL_ERROR_FIELDS, MailAppendedDto, MailContainerDto, MailContainerListDto, MailDescribeDto, MailFetchedDto, MailSearchPageDto,
+  MailUpdateOutcomeDto,
+  type MailChange, type MailConnector, type MailContainerRef, type MailDescribeOptions, type MailEnvelopeDto, type MailFetchOptions,
+  type MailPageRequest, type MailQuery, type MailUpdateOptions,
 } from './dto';
 
 /** One message of the world. `raw` is the message text (CRLF line ends); `size` is the RFC822.SIZE the server reports
@@ -251,6 +264,21 @@ export interface MailHttpRequestRecord {
   readonly path: string;
   readonly maxBytes: number;
   readonly timeoutMs: number;
+  /** S2, a WRITE request only (a GET's record has exactly the four fields above): the method, the body as UTF-8 text ('' for
+   *  an empty-bodied route) and the body kind the handle declared (`json`, `mime-base64`, `empty`). */
+  readonly method?: 'POST' | 'PATCH';
+  readonly body?: string;
+  readonly bodyType?: string;
+}
+/** A message as the scripted provider holds it now: its container (Graph: the folder id; Gmail: the first label id), the label
+ *  ids (Gmail; Graph: just the folder), and its read, flagged and draft state. */
+export interface MailHttpMessageState {
+  readonly id: string;
+  readonly container: string;
+  readonly labels: readonly string[];
+  readonly seen: boolean;
+  readonly flagged: boolean;
+  readonly draft: boolean;
 }
 /** The forms of a next link (Graph folder listings) or page token (Gmail) the scripted provider can hand out. */
 export type MailNextLinkForm = 'canonical' | 'other-host' | 'other-path' | 'absolute' | 'http' | 'unparsable' | 'no-token';
@@ -286,10 +314,26 @@ export interface MailHttpWorld extends MailCoreWorld {
   maxInFlight(): number;
   /** The access token the transport attaches (planted in response headers by `headerAt`; also a canary). */
   token(): string;
+  // ---- S2, the writes ----
+  /**
+   * What ctx.compose records for a DRAFT-mode message: registers `raw` (CRLF MIME text) in the call's state, so the draft
+   * inspectors accept exactly those bytes (and no other), and returns the composed message a case hands to saveDraft. The
+   * call state exists in a write call only. A case that wants a draft the core did NOT compose builds the message itself.
+   */
+  composeDraft(raw: string): ComposedMessage;
+  /** A Graph move answers under a NEW message id (as Graph does without immutable ids) instead of the same one. */
+  moveIssuesNewIds(): void;
+  /** The container holding `role` is gone from the world (Graph: a mailbox without the Archive folder). */
+  dropRole(role: MailCoreRole): void;
+  /** A message as the provider holds it now; null when it has none under that id. */
+  messageState(id: string): MailHttpMessageState | null;
+  /** Every draft the provider created from a draft-create request: its message id, its MIME text and its thread (Gmail). */
+  createdDrafts(): readonly { readonly id: string; readonly raw: string; readonly threadId: string | null }[];
 }
 const HTTP_WORLD_METHODS = [
   ...CORE_WORLD_METHODS, 'provider', 'requests', 'statusAt', 'malformedAt', 'oversizedAt', 'slowAt', 'redirectAt', 'headerAt', 'pageSize',
   'nextLink', 'rawEncoding', 'raisedBelow', 'responseHeadersSeen', 'maxInFlight', 'token',
+  'composeDraft', 'moveIssuesNewIds', 'dropRole', 'messageState', 'createdDrafts',
 ] as const;
 
 /** The world of a case's handles as an HTTP world; throws when the kit supplied none. */
@@ -438,14 +482,16 @@ const coreContainer = (id: string, name: string, role: MailCoreRole | null, o: {
   ({ id, name, parent: o.parent ?? null, role, system: o.system === true });
 
 /** Microsoft 365: the six role folders, a top-level folder with a nested non-ASCII child, a child of the Inbox and a
- *  canary-named folder; seven inbox messages (three pages of three). */
+ *  canary-named folder; seven inbox messages (three pages of three). The folder moved into by the write cases has a
+ *  digit in its id, as every real Graph id does: a destination of letters only is taken for a well-known name (S2,
+ *  moveDestinationOf and the graph-move inspector). */
 export const GRAPH_MAIL_SEED: MailWorldSeedCore = {
   canaries: [...MAIL_CANARIES, HTTP_ERROR_BODY_CANARY, HTTP_HEADER_CANARY],
   containers: [
     coreContainer('AQMkInboxFolderId', 'Inbox', 'inbox'), coreContainer('AQMkSentItems', 'Sent Items', 'sent'), coreContainer('AQMkDrafts', 'Drafts', 'drafts'),
     coreContainer('AQMkDeletedItems', 'Deleted Items', 'trash'), coreContainer('AQMkJunkEmail', 'Junk Email', 'junk'), coreContainer('AQMkArchive', 'Archive', 'archive'),
-    coreContainer('AQMkProjects', 'Projects', null), coreContainer('AQMkCanaryFolder', CANARY_FOLDER, null),
-    coreContainer('AQMkClients', 'Clients', null, { parent: 'AQMkInboxFolderId' }), coreContainer('AQMkAerger', AERGER, null, { parent: 'AQMkProjects' }),
+    coreContainer('AQMkProjects01', 'Projects', null), coreContainer('AQMkCanaryFolder', CANARY_FOLDER, null),
+    coreContainer('AQMkClients', 'Clients', null, { parent: 'AQMkInboxFolderId' }), coreContainer('AQMkAerger', AERGER, null, { parent: 'AQMkProjects01' }),
   ],
   messages: [
     ...inboxMessages((n) => `AAMkMsg000${n}`, 'AQMkInboxFolderId'),
@@ -497,6 +543,65 @@ export function coreBody(raw: string): string {
   const end = raw.indexOf('\r\n\r\n');
   return end < 0 ? '' : raw.slice(end + 4);
 }
+
+// =====================================================================================================================
+// What each connector answers for something that is not there. The owner's mail filter must answer a message or folder
+// it hides exactly as a missing one, so these are the answers it has to give; the `missing-answers` cases below hold each
+// connector to them.
+
+/** One answer: the error code, its reason, and the input field it names ('input': the field of the call, a folder
+ *  argument's or a reply's or forward's; a field name: that field; absent: none). */
+export interface MailMissingAnswer {
+  readonly code: 'not_found' | 'stale_id' | 'unsupported';
+  readonly reason?: string;
+  readonly field?: 'input' | 'replyToId';
+}
+/** One connector's answers. `null`: the connector has no such method, or (folderByLocal, IMAP) answers no error at all. */
+export interface MailMissingAnswers {
+  /** fetchMessage of a message that is not there, per mode. */
+  readonly get: MailMissingAnswer;
+  readonly attachment: MailMissingAnswer;
+  readonly original: MailMissingAnswer;
+  /** update's result code of a message that is not there (the call succeeds, one result per id). */
+  readonly update: 'not_found';
+  /** threadRef of a message that is not there. */
+  readonly thread: MailMissingAnswer | null;
+  /** IMAP ids only: the id's mailbox is gone, or its UIDVALIDITY changed. */
+  readonly mailboxGone: MailMissingAnswer | null;
+  readonly mailboxGoneOriginal: MailMissingAnswer | null;
+  readonly stale: MailMissingAnswer | null;
+  readonly staleOriginal: MailMissingAnswer | null;
+  readonly updateStale: 'stale_id' | null;
+  /** resolveContainer of a folder that is not there, per form of reference. */
+  readonly folderByName: MailMissingAnswer;
+  readonly folderByRole: MailMissingAnswer;
+  readonly folderByLocal: MailMissingAnswer | null;
+}
+
+const NOT_FOUND: MailMissingAnswer = Object.freeze({ code: 'not_found' });
+const NOT_FOUND_INPUT: MailMissingAnswer = Object.freeze({ code: 'not_found', field: 'input' });
+const NO_ROLE_FOLDER: MailMissingAnswer = Object.freeze({ code: 'unsupported', reason: 'folder_role_missing' });
+const IMAP_MISSING: MailMissingAnswers = Object.freeze({
+  get: NOT_FOUND, attachment: NOT_FOUND, original: NOT_FOUND_INPUT, update: 'not_found', thread: null,
+  mailboxGone: Object.freeze({ code: 'not_found', reason: 'mailbox' } as const), mailboxGoneOriginal: NOT_FOUND_INPUT,
+  stale: Object.freeze({ code: 'stale_id' } as const), staleOriginal: Object.freeze({ code: 'stale_id', field: 'input' } as const),
+  updateStale: 'stale_id', folderByName: NOT_FOUND_INPUT, folderByRole: NO_ROLE_FOLDER, folderByLocal: null,
+});
+const REST_MISSING = {
+  get: NOT_FOUND, attachment: NOT_FOUND, original: NOT_FOUND_INPUT, update: 'not_found', mailboxGone: null, mailboxGoneOriginal: null,
+  stale: null, staleOriginal: null, updateStale: null, folderByName: NOT_FOUND_INPUT, folderByRole: NO_ROLE_FOLDER,
+  folderByLocal: NOT_FOUND,
+} as const;
+
+/** By connector id. Gmail resolves every role keyword without a request, so none of its role folders is ever missing:
+ *  its folderByRole is the connector's answer for a role it has no label for, which is what a hidden one answers. A
+ *  first move to a missing Archive folder is Graph's other special case (mail.http.update-archive-missing). */
+export const MAIL_MISSING_ANSWERS: Readonly<Record<'icloud-mail' | 'imap' | 'graph-mail' | 'gmail-mail', MailMissingAnswers>> = Object.freeze({
+  'icloud-mail': IMAP_MISSING,
+  imap: IMAP_MISSING,
+  'graph-mail': Object.freeze({ ...REST_MISSING, thread: null }),
+  'gmail-mail': Object.freeze({ ...REST_MISSING, thread: Object.freeze({ code: 'not_found', field: 'replyToId' } as const) }),
+});
 
 // =====================================================================================================================
 // The contract sentence each case checks (dto.ts MailConnector and the specification of its contracts; C§15 mail row)
@@ -575,16 +680,15 @@ export const MAIL_CONFORMANCE_CONTRACTS = {
   'mail.core.paging': 'Whatever the protocol: search resumes from `next`: three pages of at most three over the seven inbox messages yield every message exactly once, and the last page\'s next is null.',
   'mail.core.fetch-get': 'Whatever the protocol: fetchMessage(id, {mode:"get"}) of a small message answers its whole MIME text (IMAP: mode get; linked: mode linked in the raw form), header block and body.',
   'mail.core.attachment-too-large': 'Whatever the protocol: fetchMessage(id, {mode:"attachment"}) of a message above 4 MiB (4,194,304 bytes) is too_large{limit: 4194304}, and no message body is requested.',
-  'mail.core.error-fields': 'Whatever the protocol: a connector naming a field its method may not name loses it (the core turns that error into the bare internal error), so the declaration\'s errorFields lists, for every method the connector implements, the fields of MAIL_ERROR_FIELDS its errors may name; resolveContainer lists moveTo, and resolveContainer({ref, field:"moveTo"}) of a name no container has arrives as not_found{field:"moveTo"}.',
+  'mail.core.error-fields': 'Whatever the protocol: a connector naming a field its method may not name loses it (the core turns that error into the bare internal error), so the declaration\'s errorFields lists, for every method the connector implements (describe aside: it answers a missing message as an item and names no input field, so it needs no entry), the fields of MAIL_ERROR_FIELDS its errors may name; resolveContainer lists moveTo, and resolveContainer({ref, field:"moveTo"}) of a name no container has arrives as not_found{field:"moveTo"}.',
   // ---- The HTTP world (world 'http'): the linked connectors over the scripted Graph and Gmail APIs ----
   'mail.http.list': 'listContainers over the provider\'s container model: Graph, the folder tree breadth-first with "/"-joined paths, roles from the six well-known folders, counts from the listing, locals "id:<folder id>", the root listing and the six well-known reads issued first and in that order; Gmail, the labels without unlisted system labels, roles from the system label ids, counts from one label read per label in listing order, and "All Mail" (local "*", kind virtual) last.',
   'mail.http.resolve': 'resolveContainer: Graph, a role keyword reads its well-known folder (local "wk:<name>", counts null), a path is looked up exactly then case-insensitively in the folder tree, and a missing well-known folder (404, no status event) or path is not_found{field}; Gmail, a role keyword and "All Mail" resolve with no request, a label by name or id from the label list, and "archive" or an unknown name is not_found{field}.',
-  'mail.http.search': 'search: one listing request on the declared route, then (Gmail) one metadata read per hit in hit order, never more requests in flight than the declaration\'s request ceiling (limits.concurrency); items newest first in the provider\'s form (Graph: decoded addresses and subject; Gmail: the header block), local = the provider\'s message id, containers = [the container\'s local], containerName = its full name; next null when nothing more matched.',
+  'mail.http.search': 'search: one listing request on the declared route, then (Gmail) one metadata read per hit in hit order, never more requests in flight than the declaration\'s request ceiling (limits.concurrency); items newest first in the provider\'s form (Graph: decoded addresses and subject; Gmail: the header block), local = the provider\'s message id, containers = the searched container\'s local first (Graph: nothing else; Gmail: then every other label of the message), containerName = its full name; next null when nothing more matched.',
   'mail.http.paging-links': 'Every request stays on a declared route even when upstream data suggests another: a server-supplied next link is never followed as given; Graph rebuilds the next folder page on its own base from the link\'s $skiptoken, and a link it cannot take a token from (another host, http, unparsable, no token) ends that level with one `page` event and no further request; Gmail drops a page token outside the token pattern (next null).',
   'mail.http.get-raw': 'fetchMessage get of a message up to 4 MiB answers {mode:"linked", form:"raw", bytes: the MIME text, providerSize: the provider\'s size, summary: {containerName, receivedAt, flags}} (Graph: metadata, parent folder, /$value; Gmail: format=minimal, format=raw).',
   'mail.http.get-rebuilt': 'fetchMessage get of a message the provider reports above 4 MiB requests no raw form and answers {mode:"linked", form:"rebuilt"} from the structured JSON: headers within the rebuild keep-set, the body, the attachment list, providerSize the provider\'s size.',
   'mail.http.attachment': 'fetchMessage attachment answers {mode:"attachment", bytes: the MIME text, sizeBytes} (Graph: the provider\'s size, else the byte length; Gmail: the byte length).',
-  'mail.http.original-refused': 'fetchMessage original is the bare internal error, and nothing is requested (linked accounts cannot compose).',
   'mail.http.no-token': 'No credential is ever visible to the connector: no authorization, www-authenticate, proxy-authenticate or set-cookie header reaches it, and the token planted in such headers is in no result, log line or error.',
   'mail.http.header-canary': 'Response headers never reach a log line, an attempted connector log event or an error: a canary in a response header stays out of all of them.',
   'mail.http.redirect': 'A redirect is not followed: the 3xx the egress refuses reaches the category as that very upstream_unavailable{redirect_rejected}, with no status event and no request to the redirect\'s target.',
@@ -594,8 +698,31 @@ export const MAIL_CONFORMANCE_CONTRACTS = {
   'mail.http.oversized': 'An answer over the route\'s limit (refused by the egress) reaches the category as that very too_large{<provider>_response}; on the raw route it sends the message down the large path (the rebuilt form) instead.',
   'mail.http.slow-deadline': 'A slow answer counts against the deadline: an answer past its timeout is that very upstream_unavailable{timeout}, and after an answer that used up the call\'s time no further request is sent (upstream_unavailable{deadline}).',
   'mail.http.nothing-after-failure': 'A failed request rejects the method with the mapped error after its `status` event, and nothing is requested once the call has ended (no continuation sends a request after the failure settled).',
+  'mail.http.update-flags': 'update of the read and flag state: Graph sends one PATCH per id, in order, of exactly {"isRead"?, "flag": {"flagStatus": "flagged"|"notFlagged"}} (route message-flags, body kind json) and nothing else; Gmail one modify per id with UNREAD and STARRED added or removed (route message-modify); each result is ok, newLocal null on Graph and the id itself on Gmail (ids never change), and the provider\'s state is what was asked for.',
+  'mail.http.update-move': 'update with moveTo: Graph POSTs {"destinationId": the folder id} to the message\'s move route and newLocal is the id of the 201 answer (the same id under immutable ids, the new one otherwise, which the world then holds under that id only); Gmail adds the destination label and removes INBOX in one modify and newLocal is the id.',
+  'mail.http.update-trash': 'update into the trash role: Graph moves to deleteditems; Gmail POSTs the trash route with an EMPTY body (route message-trash, body kind empty, no modify), and the message ends with TRASH and without INBOX. Nothing is ever deleted permanently.',
+  'mail.http.update-archive': 'update into the archive role: Graph moves to the `archive` well-known folder; Gmail has no archive label (the archive container is virtual, resolved with no request) and removes INBOX in one modify.',
+  'mail.http.update-archive-missing': 'A Graph mailbox with no Archive folder: resolveContainer({role:"archive"}) is unsupported{folder_role_missing} with no status event, and a move to `archive` the provider answers 404 for is that very unsupported{folder_role_missing}; Gmail has no such folder to miss, and the keyword "archive" as a ref is not_found{field}.',
+  'mail.http.update-protected': 'Drafts and Sent are never a destination: update with a container holding the drafts or sent role is refused before any request (internal on Graph, unsupported{move_unavailable} on Gmail).',
+  'mail.http.write-read-call': 'In a read call, update and saveDraft are refused (the core: internal{read_session}; beneath it the connector\'s own write is refused by the handle as production refuses it for a writable binding, internal{route_refused}) and no write request reaches the provider.',
+  'mail.http.write-status-mapping': 'A non-2xx answer to a flag or label change is exactly linkedStatusError(provider, status, Retry-After) after exactly one `status` event naming the write route and the status, except 409 and 412, which are conflict, and 404, which fails that id as not_found; the first fatal error is thrown when no id succeeded.',
+  'mail.http.update-partial': 'update stops at the first fatal failure: ids before it are ok, the failing id and every later one carry its code, no request is sent for a later id, and firstFatal names it.',
+  'mail.http.save-draft': 'saveDraft sends the composed DRAFT-mode message and nothing else: Graph POSTs its bytes as standard base64 with padding (route draft-create, body kind mime-base64) and the result local is the created message id; Gmail POSTs {"message":{"raw": unpadded base64url}} and the local is the created draft\'s message id; the provider holds exactly the composed bytes as a draft.',
+  'mail.http.save-draft-refused': 'saveDraft sends only what the call composed: a send-mode message, bytes the call never composed and bytes that differ in one byte from the composed ones are refused before any request (internal), and so is a Gmail thread id the connector\'s threadRef did not return in this call.',
+  'mail.http.thread-ref': 'Gmail: threadRef(id) reads the message in its minimal form and answers its threadId (not_found{field:"replyToId"} after a `status` event when it is gone); a draft saved with that thread reference carries exactly that threadId; Graph has no threadRef (the MIME In-Reply-To and References headers carry the thread).',
+  'mail.http.original': 'fetchMessage original answers {mode:"original", bytes: the whole MIME text, sizeBytes: its byte length} from the raw form alone (Graph: GET …/$value; Gmail: format=raw), for replyToId and forwardId alike; a message that is gone is not_found{field} naming the input it came from (after one `status` event), and one the egress refuses as too large is too_large{limit: 4194304}.',
+  'mail.http.write-outcome-unknown': 'A failure that may follow a request the provider processed: a 5xx or a timeout on a non-idempotent POST (draft create; Graph move) is outcome_unknown after exactly ONE request (never retried; a Graph id after it fails upstream_unavailable without a request), while the idempotent writes (Graph PATCH, Gmail modify and trash) fail upstream_unavailable.',
+  'mail.core.describe': 'Optional. describe answers one found item per id, in the order asked, each with the envelope a search lists for the same message, field for field (with and without snippets), from a container that names the folder searched; no id gives no item; it reads no body beyond the snippet\'s source and writes nothing.',
+  'mail.describe.missing': 'Optional. IMAP describe: per mailbox and UIDVALIDITY of the ids, in order of first appearance, EXAMINE and the listing FETCH, read commands only; an absent UID is not_found, a changed UIDVALIDITY stale_id, a missing mailbox not_found{reason:"mailbox"} after forgetFolders, each as an item in the order asked, and the other ids are still found.',
+  'mail.http.describe': 'Optional. HTTP describe: one GET per id on the declared route (Graph message-meta with the list\'s fields and parentFolderId; Gmail the metadata read of message), never more in flight than the declaration allows; a message that is gone is a not_found item with no status event; Graph\'s container is the parent folder, named when the call listed it, Gmail\'s containers are every label id; any other failure is thrown, never an item; a malformed id is internal before any request.',
+  'mail.fetch.missing-answers': 'IMAP: what is not there is answered as MAIL_MISSING_ANSWERS says, for a message (absent, its mailbox gone, its UIDVALIDITY changed) in every mode and in update, and for a folder by name, role and local.',
+  'mail.http.missing-answers': 'HTTP: what is not there is answered as MAIL_MISSING_ANSWERS says, for a message in every mode, in update and (Gmail) threadRef, and for a folder by name, role and local.',
 } as const;
 export type MailConformanceCaseId = keyof typeof MAIL_CONFORMANCE_CONTRACTS;
+
+/** A suite case. `optionalMethod` marks one about a method a connector need not have: a runner skips it, saying so, for
+ *  a connector without the method. */
+export type MailConformanceCase = ConformanceCase & { readonly optionalMethod?: 'describe' };
 
 // =====================================================================================================================
 // Case helpers
@@ -850,10 +977,11 @@ function noCanary(texts: readonly string[], canaries: readonly string[], where: 
 }
 
 /** A case: its id names its contract sentence, which every failure message repeats. */
-function def(id: MailConformanceCaseId, body: () => Promise<void>, o: { readonly sec?: string; readonly needs?: string; readonly world?: 'imap' | 'http' } = {}): ConformanceCase {
+function def(id: MailConformanceCaseId, body: () => Promise<void>, o: { readonly sec?: string; readonly needs?: string; readonly world?: 'imap' | 'http'; readonly optionalMethod?: 'describe' } = {}): MailConformanceCase {
   const contract = MAIL_CONFORMANCE_CONTRACTS[id];
   return {
     name: id,
+    ...(o.optionalMethod !== undefined ? { optionalMethod: o.optionalMethod } : {}),
     ...(o.sec !== undefined ? { sec: o.sec } : {}),
     ...(o.needs !== undefined ? { needs: o.needs } : {}),
     ...(o.world !== undefined ? { world: o.world } : {}),
@@ -1514,11 +1642,11 @@ function openCore(t: Target, o: { readonly mode?: 'read' | 'write'; readonly dea
   return { c: t.connector(h), w: mailCoreWorld(h.world) };
 }
 /** Fresh handles of the HTTP world (switches set by `setup`), and the connector as the core calls it. */
-function openHttp(t: Target, o: { readonly deadlineMs?: number; readonly setup?: (w: MailHttpWorld) => void } = {}): HttpCall {
-  const h = t.handles({ mode: 'read', ...(o.deadlineMs !== undefined ? { deadlineMs: o.deadlineMs } : {}) });
+function openHttp(t: Target, o: { readonly mode?: 'read' | 'write'; readonly deadlineMs?: number; readonly setup?: (w: MailHttpWorld) => void } = {}): HttpCall & { readonly unchecked: () => MailConnector } {
+  const h = t.handles({ mode: o.mode ?? 'read', ...(o.deadlineMs !== undefined ? { deadlineMs: o.deadlineMs } : {}) });
   const w = mailHttpWorld(h.world);
   o.setup?.(w);
-  return { c: t.connector(h), w };
+  return { c: t.connector(h), w, unchecked: () => t.manifest.create(h) as MailConnector };
 }
 /** fetchMessage's result in any form the schema accepts. */
 async function fetchedAny(c: MailConnector, id: LocalId, o: MailFetchOptions, what: string): Promise<MailFetchedDto> {
@@ -1733,7 +1861,11 @@ function coreCases(t: Target): ConformanceCase[] {
     }),
     def('mail.core.error-fields', async () => {
       const { c } = openCore(t);
-      const lists = declaredErrorFields(t.manifest.decl, Object.keys(c), MAIL_ERROR_FIELDS);
+      // describe answers a missing message as an item and names no input field: no entry is asked for it (one the
+      // declaration has is still checked).
+      const declared = (t.manifest.decl as { readonly errorFields?: object }).errorFields;
+      const methods = Object.keys(c).filter((m) => m !== 'describe' || (declared !== undefined && Object.prototype.hasOwnProperty.call(declared, m)));
+      const lists = declaredErrorFields(t.manifest.decl, methods, MAIL_ERROR_FIELDS);
       check((lists.get('resolveContainer') ?? []).includes('moveTo'),
         'resolveContainer names the field moveTo, which its errorFields entry does not list: the core would drop that error to the bare internal error');
       await rejects(c.resolveContainer({ ref: 'No Such Folder 9', field: 'moveTo' }), 'not_found', { field: 'moveTo' }, 'ref of an unknown name (moveTo)');
@@ -1863,8 +1995,11 @@ function httpCases(t: Target): ConformanceCase[] {
       const page = await searchPage(c, { container: inbox.local, includeSnippets: false }, { limit: 10, position: null }, 'search of the inbox');
       const expected = newestFirst(seed, inboxSeed.id);
       eq(page.next, null, 'next');
+      // Gmail lists every label of a message, the searched one first; a Graph message is in the one folder searched.
+      const containersOf = (m: MailCoreMessageSeed): string[] =>
+        (w.provider() === 'gmail' ? [inbox.local, ...gmailLabelIdsOf(m).filter((l) => l !== inbox.local)] : [inbox.local]);
       const common = (m: MailCoreMessageSeed): Record<string, unknown> => ({
-        local: m.id, containers: [inbox.local], containerName: inbox.fullName, receivedAt: isoOfCore(m.receivedAt), flags: flagsOfCore(m),
+        local: m.id, containers: containersOf(m), containerName: inbox.fullName, receivedAt: isoOfCore(m.receivedAt), flags: flagsOfCore(m),
         sizeBytes: coreMessageSize(m), snippet: null,
       });
       const requests = w.requests().slice(before);
@@ -1962,10 +2097,23 @@ function httpCases(t: Target): ConformanceCase[] {
         { mode: 'attachment', bytes: enc8(m.raw), sizeBytes: coreMessageSize(m) }, 'the message for its attachment');
       eq(routesOf(w), w.provider() === 'graph' ? ['message-meta', 'folder-get', 'message-raw'] : ['message', 'message-raw'], 'requests');
     }, H),
-    def('mail.http.original-refused', async () => {
+    def('mail.http.original', async () => {
       const { c, w } = openHttp(t);
-      await rejects(c.fetchMessage(inboxMessage(w, 1).id as LocalId, { mode: 'original', field: 'replyToId' }), 'internal', 'bare', 'fetchMessage original');
-      eq(w.requests().length, 0, 'requests');
+      const m = inboxMessage(w, 3);
+      const graph = w.provider() === 'graph';
+      for (const field of ['replyToId', 'forwardId'] as const) {
+        const before = w.requests().length;
+        eq(await fetchedAny(c, m.id as LocalId, { mode: 'original', field }, `fetchMessage original (${field})`),
+          { mode: 'original', bytes: enc8(m.raw), sizeBytes: enc8(m.raw).byteLength }, `the original for ${field}`);
+        const rs = w.requests().slice(before);
+        eq(rs.map((r) => r.route), ['message-raw'], `${field}: the raw form alone`);
+        eq(rs.map((r) => r.path), [graph ? `/v1.0/me/messages/${encodeURIComponent(m.id)}/$value` : `/gmail/v1/users/me/messages/${m.id}?format=raw`], `${field}: the request`);
+      }
+      const gone = openHttp(t, { setup: (x) => x.statusAt('message-raw', 1, 404) });
+      await rejects(gone.c.fetchMessage(m.id as LocalId, { mode: 'original', field: 'forwardId' }), 'not_found', { field: 'forwardId' }, 'a message that is gone');
+      eq(statusEvents(gone.w), [['message-raw', '404']], 'status events');
+      const big = openHttp(t, { setup: (x) => x.oversizedAt('message-raw', 1) });
+      await rejects(big.c.fetchMessage(m.id as LocalId, { mode: 'original', field: 'replyToId' }), 'too_large', { limit: FULL_PARSE_MAX }, 'an original the egress refuses as too large');
     }, H),
     def('mail.http.no-token', async () => {
       const { c, w } = openHttp(t, {
@@ -2115,6 +2263,485 @@ function httpCases(t: Target): ConformanceCase[] {
   ];
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// The HTTP world's writes (S2): the two REST connectors' update, saveDraft, threadRef and original, over the scripted
+// providers' stateful mailboxes (test/kit/fake-http.ts) behind write-mode handles. The category's own checks (protected
+// folders, capability, quotas, the gate) are not repeated here: these cases state what a CONNECTOR does with a write.
+
+const DRAFT_ID_NOTE = 'the created draft';
+/** A composed DRAFT-mode message (CRLF MIME). The canaries ride in it, so a leak into a log or an error is caught. */
+function draftRaw(n: number): string {
+  return `From: owner@work.example\r\nTo: friend@example.org\r\nSubject: Plan ${n} ${CANARY_SUBJECT}\r\nDate: Wed, 11 Nov 2026 12:00:00 +0000\r\n`
+    + `Message-ID: <draft-${n}@work.example>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nDraft body ${CANARY_BODY}\r\n`;
+}
+const stdB64 = (s: string): string => btoa(s);
+const urlB64 = (s: string): string => btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+/** The write requests the provider received, as {route, method, path, bodyType, body}. */
+const writesOf = (w: MailHttpWorld): { route: string | null; method: string | undefined; path: string; bodyType: string | undefined; body: string | undefined }[] =>
+  w.requests().filter((r) => r.method !== undefined).map((r) => ({ route: r.route, method: r.method, path: r.path, bodyType: r.bodyType, body: r.body }));
+
+function httpWriteCases(t: Target): ConformanceCase[] {
+  const H = { world: 'http' } as const;
+  const msg = (w: MailHttpWorld, n: number): MailCoreMessageSeed => {
+    const seed = seedOf(w);
+    const list = newestFirst(seed, roleContainer(seed, 'inbox').id);
+    return list[list.length - n] ?? fail(`no inbox message ${n}`);
+  };
+  const idOf = (w: MailHttpWorld, n: number): LocalId => msg(w, n).id as LocalId;
+  const graphPath = (id: string, tail = ''): string => `/v1.0/me/messages/${encodeURIComponent(id)}${tail}`;
+  const gmailPath = (id: string, tail: string): string => `/gmail/v1/users/me/messages/${id}/${tail}`;
+  const flagRoute = (w: MailHttpWorld): string => (w.provider() === 'graph' ? 'message-flags' : 'message-modify');
+  const state = (w: MailHttpWorld, id: string): NonNullable<ReturnType<MailHttpWorld['messageState']>> => w.messageState(id) ?? fail(`the provider holds no message ${id}`);
+  const refused = async (p: Promise<unknown>, codes: readonly string[], what: string): Promise<void> => {
+    let thrown: unknown = null;
+    let ok = false;
+    try {
+      await p;
+      ok = true;
+    } catch (e) {
+      thrown = e;
+    }
+    check(!ok, `${what}: expected a refusal, but the call succeeded`);
+    check(thrown instanceof BridgeError && codes.includes(thrown.code), `${what}: expected ${codes.join(' or ')}, got ${describeThrown(thrown)}`);
+  };
+  const update = (c: MailConnector): NonNullable<MailConnector['update']> => (c.update ?? fail('the connector has no update')).bind(c);
+  const save = (c: MailConnector): NonNullable<MailConnector['saveDraft']> => (c.saveDraft ?? fail('the connector has no saveDraft')).bind(c);
+
+  const cases: ConformanceCase[] = [
+    def('mail.http.update-flags', async () => {
+      const { c, w } = openHttp(t, { mode: 'write' });
+      const graph = w.provider() === 'graph';
+      const ids = [idOf(w, 2), idOf(w, 5)];
+      const out = await updated(c, ids, { markRead: true, flagged: true }, undefined, 'mark read and flag');
+      eq(verdicts(out, ids), ids.map(() => [true, null]), 'the verdicts');
+      eq(moves(out, ids), ids.map((id) => [true, graph ? null : id]), 'newLocal (null on Graph, the id on Gmail)');
+      eq(out.firstFatal, null, 'firstFatal');
+      eq(writesOf(w), ids.map((id) => (graph
+        ? { route: 'message-flags', method: 'PATCH', path: graphPath(id), bodyType: 'json', body: '{"isRead":true,"flag":{"flagStatus":"flagged"}}' }
+        : { route: 'message-modify', method: 'POST', path: gmailPath(id, 'modify'), bodyType: 'json', body: '{"addLabelIds":["STARRED"],"removeLabelIds":["UNREAD"]}' })), 'the write requests');
+      for (const id of ids) {
+        const s = state(w, id);
+        eq([s.seen, s.flagged], [true, true], `${id}: read and flagged now`);
+      }
+      const back = await updated(c, ids, { markRead: false, flagged: false }, undefined, 'mark unread and unflag');
+      eq(verdicts(back, ids), ids.map(() => [true, null]), 'the verdicts (back)');
+      eq(writesOf(w).slice(2).map((x) => x.body), ids.map(() => (graph ? '{"isRead":false,"flag":{"flagStatus":"notFlagged"}}' : '{"addLabelIds":["UNREAD"],"removeLabelIds":["STARRED"]}')), 'the bodies (back)');
+      for (const id of ids) eq([state(w, id).seen, state(w, id).flagged], [false, false], `${id}: unread and unflagged now`);
+      check(w.requests().every((r) => r.method === undefined || r.route === flagRoute(w)), 'no write request on another route');
+    }, H),
+    def('mail.http.update-move', async () => {
+      const { c, w } = openHttp(t, { mode: 'write' });
+      const graph = w.provider() === 'graph';
+      const dest = await resolved(c, { ref: graph ? 'Projects' : 'Clients/Acme', field: 'moveTo' }, 'the destination');
+      const id = idOf(w, 1);
+      const out = await updated(c, [id], { moveTo: { local: dest.local } }, undefined, 'move to the destination');
+      eq(moves(out, [id]), [[true, id]], 'newLocal: the id of the answer (the same id: immutable ids)');
+      eq(writesOf(w), [graph
+        ? { route: 'message-move', method: 'POST', path: graphPath(id.toString(), '/move'), bodyType: 'json', body: '{"destinationId":"AQMkProjects01"}' }
+        : { route: 'message-modify', method: 'POST', path: gmailPath(id, 'modify'), bodyType: 'json', body: '{"addLabelIds":["Label_7"],"removeLabelIds":["INBOX"]}' }], 'the write request');
+      if (graph) eq(state(w, id).container, 'AQMkProjects01', 'the folder now');
+      else eq([...state(w, id).labels], ['Label_7'], 'the labels now');
+      eq(out.firstFatal, null, 'firstFatal');
+      if (graph) {
+        // Without immutable ids Graph answers 201 with a NEW id: that is newLocal, and the old id is gone.
+        const n = openHttp(t, { mode: 'write', setup: (x) => x.moveIssuesNewIds() });
+        const d = await resolved(n.c, { ref: 'Projects', field: 'moveTo' }, 'the destination');
+        const old = idOf(n.w, 1);
+        const r = resultOf(await updated(n.c, [old], { moveTo: { local: d.local } }, undefined, 'move with a new id'), old, 'the result');
+        check(r.ok && r.newLocal !== null && r.newLocal !== old, `newLocal must be the new id the answer carried, got ${show(r)}`);
+        eq(n.w.messageState(old), null, 'the old id is gone');
+        eq(state(n.w, r.newLocal ?? '').container, 'AQMkProjects01', 'the message under its new id');
+      }
+    }, H),
+    def('mail.http.update-trash', async () => {
+      const { c, w } = openHttp(t, { mode: 'write' });
+      const graph = w.provider() === 'graph';
+      const trash = await resolved(c, { role: 'trash' }, 'the trash role');
+      const id = idOf(w, 1);
+      const out = await updated(c, [id], { moveTo: { local: trash.local } }, undefined, 'move to Trash');
+      eq(verdicts(out, [id]), [[true, null]], 'the verdict');
+      eq(writesOf(w), [graph
+        ? { route: 'message-move', method: 'POST', path: graphPath(id, '/move'), bodyType: 'json', body: '{"destinationId":"deleteditems"}' }
+        : { route: 'message-trash', method: 'POST', path: gmailPath(id, 'trash'), bodyType: 'empty', body: '' }], 'the write request (Gmail: the trash route, an empty body, no modify)');
+      if (graph) eq(state(w, id).container, 'AQMkDeletedItems', 'the folder now');
+      else check(state(w, id).labels.includes('TRASH') && !state(w, id).labels.includes('INBOX'), `the labels now: ${show(state(w, id).labels)}`);
+    }, H),
+    def('mail.http.update-archive', async () => {
+      const { c, w } = openHttp(t, { mode: 'write' });
+      const graph = w.provider() === 'graph';
+      const archive = await resolved(c, { role: 'archive' }, 'the archive role');
+      eq(archive.role, 'archive', 'the role');
+      if (!graph) {
+        eq(w.requests().length, 0, 'Gmail resolves the virtual archive container with no request');
+        eq([archive.kind, archive.selectable], ['virtual', false], 'a virtual container nothing can be searched in');
+      }
+      const id = idOf(w, 1);
+      const out = await updated(c, [id], { moveTo: { local: archive.local } }, undefined, 'move to the archive');
+      eq(verdicts(out, [id]), [[true, null]], 'the verdict');
+      eq(writesOf(w), [graph
+        ? { route: 'message-move', method: 'POST', path: graphPath(id, '/move'), bodyType: 'json', body: '{"destinationId":"archive"}' }
+        : { route: 'message-modify', method: 'POST', path: gmailPath(id, 'modify'), bodyType: 'json', body: '{"removeLabelIds":["INBOX"]}' }], 'the write request');
+      if (graph) eq(state(w, id).container, 'AQMkArchive', 'the folder now');
+      else check(!state(w, id).labels.includes('INBOX'), `INBOX is gone: ${show(state(w, id).labels)}`);
+    }, H),
+    def('mail.http.update-archive-missing', async () => {
+      const probe = openHttp(t, { mode: 'write' });
+      if (probe.w.provider() === 'gmail') {
+        await rejects(probe.c.resolveContainer({ ref: 'archive', field: 'moveTo' }), 'not_found', { field: 'moveTo' }, 'the keyword "archive" as a ref');
+        eq(probe.w.requests().length, 0, 'requests');
+        return;
+      }
+      const a = openHttp(t, { mode: 'write', setup: (x) => x.dropRole('archive') });
+      await rejects(a.c.resolveContainer({ role: 'archive' }), 'unsupported', { reason: 'folder_role_missing' }, 'resolveContainer of a missing Archive folder');
+      eq(statusEvents(a.w), [], 'status events at the absent site');
+      // The folder vanishes between the resolution and the move: the provider answers 404 for the move to `archive`.
+      const b = openHttp(t, { mode: 'write', setup: (x) => x.statusAt('message-move', 1, 404) });
+      const archive = await resolved(b.c, { role: 'archive' }, 'the archive role');
+      await rejects(update(b.c)([idOf(b.w, 1)], { moveTo: { local: archive.local } }, undefined), 'unsupported', { reason: 'folder_role_missing' }, 'a move to an Archive folder that is gone');
+      eq(statusEvents(b.w), [['message-move', '404']], 'status events');
+      eq(writesOf(b.w).length, 1, 'one move request (never retried)');
+    }, H),
+    def('mail.http.update-protected', async () => {
+      const { c, w } = openHttp(t, { mode: 'write' });
+      for (const role of ['drafts', 'sent'] as const) {
+        const target = await resolved(c, { role }, `the ${role} role`);
+        await refused(update(c)([idOf(w, 1)], { moveTo: { local: target.local } }, undefined), ['internal', 'unsupported'], `a move into ${role}`);
+      }
+      eq(w.writeRequests(), 0, 'write requests');
+    }, H),
+    def('mail.http.write-read-call', async () => {
+      const { c, w, unchecked } = openHttp(t, { mode: 'read' });
+      const id = idOf(w, 1);
+      await rejects(update(c)([id], { markRead: true }, undefined), 'internal', { reason: 'read_session' }, 'update in a read call (checked)');
+      await rejects(save(c)(w.composeDraft(draftRaw(1)), { container: { local: id } }), 'internal', { reason: 'read_session' }, 'saveDraft in a read call (checked)');
+      // Beneath the core's refusal the handle itself refuses the connector's own write, before any request, as production's
+      // handles refuse it in a read call of a writable binding (S2, review finding C-2; it was disabled{read_only} while the
+      // kit modelled every read call as a binding that may not write): internal{route_refused}.
+      const u = unchecked();
+      await rejects((u.update ?? fail('update is not implemented')).call(u, [id], { markRead: true }, undefined), 'internal', { reason: 'route_refused' }, 'update in a read call (the connector over the handles)');
+      await rejects((u.saveDraft ?? fail('saveDraft is not implemented')).call(u, w.composeDraft(draftRaw(1)), { container: { local: id } }), 'internal', { reason: 'route_refused' }, 'saveDraft in a read call (the connector over the handles)');
+      eq([w.writeRequests(), w.upstreamRequests()], [0, 0], 'write requests and requests');
+    }, H),
+    def('mail.http.write-status-mapping', async () => {
+      const cases: readonly (readonly [number, string | undefined])[] = [[400, undefined], [401, undefined], [403, undefined], [404, undefined], [409, undefined], [412, undefined], [429, '120'], [429, undefined], [500, undefined], [503, undefined]];
+      for (const [status, retryAfter] of cases) {
+        const probe = openHttp(t, { mode: 'write' });
+        const route = flagRoute(probe.w);
+        const { c, w } = openHttp(t, { mode: 'write', setup: (x) => x.statusAt(route, 1, status, retryAfter) });
+        const id = idOf(w, 2);
+        const what = `update answered ${status}${retryAfter !== undefined ? ` (Retry-After ${retryAfter})` : ''}`;
+        if (status === 404) {
+          const out = await updated(c, [id], { markRead: true }, undefined, what);
+          eq(verdicts(out, [id]), [[false, 'not_found']], `${what}: the verdict`);
+          eq(out.firstFatal, null, `${what}: firstFatal`);
+        } else {
+          const expected = status === 409 || status === 412 ? new BridgeError('conflict') : linkedStatusError(linkedProvider(w), status, retryAfter ?? null);
+          const e = await rejects(update(c)([id], { markRead: true }, undefined), expected.code, null, what);
+          eq(e.detail, expected.detail, `${what}: the detail`);
+        }
+        eq(statusEvents(w), [[route, String(status)]], `${what}: status events`);
+        eq(writesOf(w).length, 1, `${what}: write requests (never retried)`);
+      }
+    }, H),
+    def('mail.http.update-partial', async () => {
+      const probe = openHttp(t, { mode: 'write' });
+      const route = flagRoute(probe.w);
+      const { c, w } = openHttp(t, { mode: 'write', setup: (x) => x.statusAt(route, 2, 503) });
+      const ids = [idOf(w, 1), idOf(w, 2), idOf(w, 3)];
+      const out = await updated(c, ids, { markRead: false }, undefined, 'update whose second id fails');
+      eq(verdicts(out, ids), [[true, null], [false, 'upstream_unavailable'], [false, 'upstream_unavailable']], 'the verdicts');
+      eq(out.firstFatal, { code: 'upstream_unavailable', detail: {} }, 'firstFatal');
+      eq(writesOf(w).length, 2, 'write requests (none for the id after the failure)');
+    }, H),
+    def('mail.http.save-draft', async () => {
+      const { c, w } = openHttp(t, { mode: 'write' });
+      const graph = w.provider() === 'graph';
+      const drafts = await resolved(c, { role: 'drafts' }, 'the drafts role');
+      const raw = draftRaw(1);
+      const m = w.composeDraft(raw);
+      const out = parsed(MailAppendedDto, await save(c)(m, { container: { local: drafts.local } }), 'saveDraft');
+      const made = w.createdDrafts();
+      eq(made.map((d) => d.raw), [raw], 'the provider holds exactly the composed bytes as a draft');
+      eq(out.local, made[0]?.id ?? null, `the result local is the id of ${DRAFT_ID_NOTE}`);
+      eq(writesOf(w), [graph
+        ? { route: 'draft-create', method: 'POST', path: '/v1.0/me/messages', bodyType: 'mime-base64', body: stdB64(raw) }
+        : { route: 'draft-create', method: 'POST', path: '/gmail/v1/users/me/drafts', bodyType: 'json', body: `{"message":{"raw":"${urlB64(raw)}"}}` }], 'the write request');
+      const s = state(w, made[0]?.id ?? '');
+      check(s.draft, 'the created message is a draft');
+      if (graph) eq(s.container, 'AQMkDrafts', 'saved in Drafts');
+      else eq([...s.labels], ['DRAFT'], 'the labels');
+    }, H),
+    def('mail.http.save-draft-refused', async () => {
+      const { c, w } = openHttp(t, { mode: 'write' });
+      const drafts = await resolved(c, { role: 'drafts' }, 'the drafts role');
+      const into = { container: { local: drafts.local } };
+      const composedMsg = w.composeDraft(draftRaw(1));
+      await refused(save(c)({ ...composedMsg, mode: 'send' }, into), ['internal'], 'a send-mode message');
+      const stranger = draftRaw(2);
+      await refused(save(c)({ ...composedMsg, bytes: enc(stranger) }, into), ['internal'], 'bytes the call never composed');
+      await refused(save(c)({ ...composedMsg, bytes: enc(`${draftRaw(1)} `) }, into), ['internal'], 'the composed bytes with one byte added');
+      if (w.provider() === 'gmail') {
+        await refused(save(c)(composedMsg, { ...into, threadRef: '18c2f0a1b2c3d4ff' }), ['internal'], 'a thread id threadRef never returned in this call');
+      }
+      eq(w.writeRequests(), 0, 'write requests');
+      eq(w.createdDrafts(), [], 'drafts created');
+    }, H),
+    def('mail.http.thread-ref', async () => {
+      const { c, w } = openHttp(t, { mode: 'write' });
+      if (w.provider() === 'graph') {
+        check(typeof (c as { threadRef?: unknown }).threadRef !== 'function', 'the Graph connector has no threadRef');
+        return;
+      }
+      const m = msg(w, 1);
+      const threadRef = c.threadRef ?? fail('the Gmail connector has no threadRef');
+      const thread = await threadRef.call(c, m.id as LocalId);
+      eq(thread, m.id, 'the threadId of the message (its own thread in the fixture)');
+      eq(pathsOf(w), [`/gmail/v1/users/me/messages/${m.id}?format=minimal`], 'the minimal read');
+      const drafts = await resolved(c, { role: 'drafts' }, 'the drafts role');
+      const raw = draftRaw(3);
+      await save(c)(w.composeDraft(raw), { container: { local: drafts.local }, threadRef: thread });
+      eq(writesOf(w).map((x) => x.body), [`{"message":{"raw":"${urlB64(raw)}","threadId":"${m.id}"}}`], 'the draft carries exactly that thread');
+      eq(w.createdDrafts().map((d) => d.threadId), [m.id], 'the provider\'s draft is in the thread');
+      const gone = openHttp(t, { mode: 'write', setup: (x) => x.statusAt('message', 1, 404) });
+      await rejects((gone.c.threadRef ?? fail('no threadRef')).call(gone.c, m.id as LocalId), 'not_found', { field: 'replyToId' }, 'the original is gone');
+      eq(statusEvents(gone.w), [['message-thread', '404']], 'status events');
+    }, H),
+    def('mail.http.write-outcome-unknown', async () => {
+      const probe = openHttp(t, { mode: 'write' });
+      const graph = probe.w.provider() === 'graph';
+      // A non-idempotent POST: draft create. A 5xx and a timeout are both an unknown outcome, after one request.
+      for (const [label, setup] of [['a 503', (x: MailHttpWorld) => x.statusAt('draft-create', 1, 503)], ['a timeout', (x: MailHttpWorld) => x.slowAt('draft-create', 1, 20_001)]] as const) {
+        const { c, w } = openHttp(t, { mode: 'write', setup });
+        const drafts = await resolved(c, { role: 'drafts' }, 'the drafts role');
+        await rejects(save(c)(w.composeDraft(draftRaw(1)), { container: { local: drafts.local } }), 'outcome_unknown', null, `saveDraft after ${label}`);
+        eq(writesOf(w).length, 1, `${label}: draft create requests (never retried)`);
+      }
+      if (graph) {
+        // A move is a POST too: the id after an unknown outcome is not tried.
+        const { c, w } = openHttp(t, { mode: 'write', setup: (x) => x.statusAt('message-move', 1, 503) });
+        const dest = await resolved(c, { ref: 'Projects', field: 'moveTo' }, 'the destination');
+        const ids = [idOf(w, 1), idOf(w, 2)];
+        const out = await updated(c, ids, { moveTo: { local: dest.local } }, undefined, 'a move answered 503');
+        eq(verdicts(out, ids), [[false, 'outcome_unknown'], [false, 'upstream_unavailable']], 'the verdicts');
+        eq(out.firstFatal, null, 'firstFatal (an unknown outcome is not fatal)');
+        eq(writesOf(w).length, 1, 'move requests');
+        // A PATCH is idempotent: a timeout is upstream_unavailable.
+        const p = openHttp(t, { mode: 'write', setup: (x) => x.slowAt('message-flags', 1, 20_001) });
+        await rejects(update(p.c)([idOf(p.w, 1)], { markRead: true }, undefined), 'upstream_unavailable', { reason: 'timeout' }, 'a PATCH past its timeout');
+      } else {
+        // Gmail modify and trash are idempotent: a 5xx or a timeout is upstream_unavailable.
+        const trashed = openHttp(t, { mode: 'write', setup: (x) => x.statusAt('message-trash', 1, 503) });
+        const trash = await resolved(trashed.c, { role: 'trash' }, 'the trash role');
+        await rejects(update(trashed.c)([idOf(trashed.w, 1)], { moveTo: { local: trash.local } }, undefined), 'upstream_unavailable', { reason: 'gmail_status' }, 'a trash answered 503');
+        const slow = openHttp(t, { mode: 'write', setup: (x) => x.slowAt('message-modify', 1, 20_001) });
+        await rejects(update(slow.c)([idOf(slow.w, 1)], { markRead: true }, undefined), 'upstream_unavailable', { reason: 'timeout' }, 'a modify past its timeout');
+      }
+    }, H),
+  ];
+  // The capability a connector must declare for the case to apply (so a read-only connector can list the case as not applicable,
+  // with a reason, instead of failing it). `update` itself has no capability in the vocabulary (flag changes need none), so the
+  // flag-only cases carry none: a connector that has no `update` at all skips them in its own suite.
+  const needs: Readonly<Record<string, string>> = {
+    'mail.http.update-move': 'mail.update.move', 'mail.http.update-trash': 'mail.update.move', 'mail.http.update-archive': 'mail.update.move',
+    'mail.http.update-archive-missing': 'mail.update.move', 'mail.http.update-protected': 'mail.update.move',
+    'mail.http.save-draft': 'mail.draft', 'mail.http.save-draft-refused': 'mail.draft', 'mail.http.thread-ref': 'mail.draft',
+    'mail.http.write-read-call': 'mail.draft', 'mail.http.write-outcome-unknown': 'mail.draft',
+  };
+  return cases.map((c) => (Object.prototype.hasOwnProperty.call(needs, c.name) ? { ...c, needs: needs[c.name] as string } : c));
+}
+
+// =====================================================================================================================
+// The reads and answers the owner's mail filter rests on: describe (optional), and what is not there
+
+/** The connector's describe, parsed (a runner skips these cases for a connector without one). */
+async function described(c: MailConnector, ids: readonly LocalId[], o: MailDescribeOptions, what: string): Promise<MailDescribeDto> {
+  const fn = c.describe;
+  if (typeof fn !== 'function') return fail(`${what}: the connector has no describe`);
+  return parsed(MailDescribeDto, await fn.call(c, ids, o), what);
+}
+/** Per item: [id, 'found'] or [id, error, reason]. */
+function itemsOf(d: MailDescribeDto): unknown[] {
+  return d.items.map((x) => (x.found ? [x.local, 'found'] : [x.local, x.error, x.reason ?? null]));
+}
+function envelopesOf(d: MailDescribeDto): MailEnvelopeDto[] {
+  const out: MailEnvelopeDto[] = [];
+  for (const x of d.items) if (x.found) out.push(x.envelope);
+  return out;
+}
+/** An envelope without where it is listed from: the fields a search and describe give alike, whatever was searched. */
+function judged(e: MailEnvelopeDto): unknown {
+  const { containers: _containers, containerName: _containerName, ...rest } = e;
+  return rest;
+}
+/** `p` rejects with the answer `a` (`field`: the input field of the call). */
+async function answersMissing(p: Promise<unknown>, a: MailMissingAnswer, field: string | null, what: string): Promise<void> {
+  const e = await rejects(p, a.code, null, what);
+  const d = e.detail as Readonly<Record<string, unknown>>;
+  eq([d.field ?? null, d.reason ?? null], [a.field === 'input' ? field : (a.field ?? null), a.reason ?? null], `${what}: field and reason`);
+}
+const present = <T>(v: T | null, what: string): T => v ?? fail(`MAIL_MISSING_ANSWERS has no ${what}`);
+
+function filterCases(t: Target): MailConformanceCase[] {
+  return [
+    def('mail.core.describe', async () => {
+      const { c, w } = openCore(t);
+      const listed = await listing(c, undefined, 'listContainers()');
+      const canaries = w.canaries();
+      const named = listed.find((x) => canaries.some((k) => x.fullName.includes(k))) ?? fail('a canary-named container is listed');
+      const folder = await resolved(c, { ref: named.fullName, field: 'folder' }, 'the canary-named container by name');
+      const inbox = await resolved(c, { role: 'inbox' }, 'resolveContainer({role:"inbox"})');
+      const inboxes = listed.filter((x) => x.role === 'inbox').map((x) => x.local);
+      for (const snippets of [false, true]) {
+        for (const searched of [folder, inbox]) {
+          const what = `${searched === inbox ? 'the inbox' : 'a named folder'}${snippets ? ', with snippets' : ''}`;
+          const page = await searchPage(c, { container: searched.local, includeSnippets: snippets }, { limit: 10, position: null }, `search of ${what}`);
+          check(page.items.length > 0, `search of ${what} found nothing`);
+          const asked = page.items.map((x) => x.local).reverse();
+          const bodies = w.bodyRequests();
+          const d = await described(c, asked, { snippets, mode: 'get' }, `describe of ${what}`);
+          eq(itemsOf(d), asked.map((id) => [id, 'found']), `${what}: one found item per id, in the order asked`);
+          // A snippet's source is the first bytes of the message; without snippets no body is read at all.
+          if (!snippets) eq(w.bodyRequests(), bodies, `${what}: body requests`);
+          for (const e of envelopesOf(d)) {
+            const shown = page.items.find((x) => x.local === e.local) ?? fail(`${what}: the search did not list ${e.local}`);
+            eq(judged(e), judged(shown), `${what}: the envelope, field for field, as the search listed it`);
+            if (searched === inbox) check(e.containers.some((x) => inboxes.includes(x)), `${what}: no container is the listed inbox (${show(e.containers)})`);
+            else eq([...e.containers].sort(), [...shown.containers].sort(), `${what}: the containers`);
+          }
+        }
+      }
+      eq(w.writeRequests(), 0, 'write requests');
+      eq((await described(c, [], { snippets: false, mode: 'update' }, 'describe of no id')).items, [], 'no id, no item');
+    }, { optionalMethod: 'describe' }),
+    def('mail.describe.missing', async () => {
+      const { c, w } = open(t, { mode: 'write', setup: (world) => world.primeFolderCache() });
+      const here = msgLocal('INBOX', UV.inbox, 2);
+      const deleted = msgLocal('INBOX', UV.inbox, 99);
+      const stale = msgLocal('INBOX', UV.inbox + 1, 1);
+      const gone = msgLocal('Ghost', 5, 1);
+      const elsewhere = msgLocal('Archive', UV.archive, 1);
+      const also = msgLocal('INBOX', UV.inbox, 1);
+      const d = await described(c, [here, deleted, stale, gone, elsewhere, also], { snippets: false, mode: 'update' }, 'describe of six ids');
+      eq(itemsOf(d), [
+        [here, 'found'], [deleted, 'not_found', null], [stale, 'stale_id', null], [gone, 'not_found', 'mailbox'], [elsewhere, 'found'], [also, 'found'],
+      ], 'one item per id, in the order asked');
+      const archived = ICLOUD_MAIL_SEED.mailboxes.find((b) => b.name === 'Archive')?.messages.find((m) => m.uid === 1) ?? fail('no Archive message');
+      eq(envelopesOf(d), [
+        envelope('INBOX', UV.inbox, inboxMessage(2), false), envelope('Archive', UV.archive, archived, false), envelope('INBOX', UV.inbox, inboxMessage(1), false),
+      ], 'the envelopes, as a search gives them');
+      eq(verbs(w), ['EXAMINE', 'UID FETCH', 'EXAMINE', 'EXAMINE', 'EXAMINE', 'UID FETCH'], 'commands');
+      eq(sent(w, 'EXAMINE').map((x) => x.mailbox), ['INBOX', 'INBOX', 'Ghost', 'Archive'], 'the mailboxes examined, in order of first appearance');
+      check(!w.folderCacheHeld(), 'the folder cache was dropped for the missing mailbox (forgetFolders)');
+      const withSnippet = await described(c, [here], { snippets: true, mode: 'get' }, 'describe with snippets');
+      eq(envelopesOf(withSnippet), [envelope('INBOX', UV.inbox, inboxMessage(2), true)], 'the envelope with its snippet source');
+    }, { world: 'imap', optionalMethod: 'describe' }),
+    def('mail.http.describe', async () => {
+      const { c, w } = openHttp(t);
+      const graph = w.provider() === 'graph';
+      const seed = seedOf(w);
+      const inboxSeed = roleContainer(seed, 'inbox');
+      const oldestFirst = newestFirst(seed, inboxSeed.id).reverse();
+      const flagged = oldestFirst[2] ?? fail('no third inbox message');
+      const first = oldestFirst[0] ?? fail('no inbox message');
+      const absent = (graph ? 'AAMkMsg9999' : '18c2f0a1b2c3d4fe') as LocalId;
+      const ids = [flagged.id as LocalId, absent, first.id as LocalId];
+      const route = graph ? 'message-meta' : 'message';
+      const listed = await listing(c, undefined, 'listContainers()');
+      const inbox = listed.find((x) => x.role === 'inbox') ?? fail('no listed inbox');
+      const before = w.requests().length;
+      const d = await described(c, ids, { snippets: false, mode: 'update' }, 'describe');
+      eq(itemsOf(d), [[flagged.id, 'found'], [absent, 'not_found', null], [first.id, 'found']], 'one item per id, in the order asked');
+      const reads = w.requests().slice(before);
+      eq(reads.map((r) => [r.route, r.method ?? 'GET']), ids.map(() => [route, 'GET']), 'one read per id');
+      for (const id of ids) {
+        const path = reads.find((r) => r.path.includes(`/messages/${encodeURIComponent(id)}?`))?.path ?? fail(`no read of ${id}`);
+        if (graph) check(path.includes('?$select=id,receivedDateTime,from,') && path.includes(',parentFolderId&$expand='), `the read's target: ${path}`);
+        else check(path.includes('?format=metadata&metadataHeaders=From'), `the read's target: ${path}`);
+      }
+      eq(statusEvents(w), [], 'status events for a message that is gone');
+      eq(envelopesOf(d).map((e) => [e.local, e.containers, e.containerName]), [flagged, first].map((m) => (graph
+        ? [m.id, [`id:${inboxSeed.id}`], inbox.fullName]
+        : [m.id, gmailLabelIdsOf(m), 'INBOX'])), 'the containers and their name');
+      const ceiling = t.manifest.decl.limits.concurrency;
+      check(w.maxInFlight() <= ceiling, `at most the declaration's request ceiling (${ceiling}) in flight (saw ${w.maxInFlight()})`);
+      // Graph makes no request for a folder's name: without a listing in the call there is none.
+      if (graph) {
+        const alone = openHttp(t);
+        const one = await described(alone.c, [first.id as LocalId], { snippets: false, mode: 'get' }, 'describe alone');
+        eq(envelopesOf(one).map((e) => e.containerName), [''], 'no name without a listing');
+        eq(routesOf(alone.w), ['message-meta'], 'one request');
+      }
+      const busy = openHttp(t, { setup: (x) => x.statusAt(route, 1, 429, '30') });
+      const expected = linkedStatusError(linkedProvider(busy.w), 429, '30');
+      const e = await rejects(described(busy.c, [first.id as LocalId], { snippets: false, mode: 'get' }, 'describe answered 429'), expected.code, null, 'describe answered 429');
+      eq(e.detail, expected.detail, 'the detail of a 429');
+      const broken = openHttp(t, { setup: (x) => x.malformedAt(route, 1) });
+      await rejects(described(broken.c, [first.id as LocalId], { snippets: false, mode: 'get' }, 'a malformed answer'), 'upstream_unavailable',
+        { reason: graph ? 'graph_malformed' : 'gmail_malformed' }, 'a malformed answer');
+      const bad = openHttp(t);
+      await rejects(described(bad.c, [first.id as LocalId, 'has space' as LocalId], { snippets: false, mode: 'get' }, 'a malformed id'), 'internal', null, 'a malformed id');
+      eq(bad.w.requests().length, 0, 'requests before every id was checked');
+    }, { world: 'http', optionalMethod: 'describe' }),
+    def('mail.fetch.missing-answers', async () => {
+      const table = MAIL_MISSING_ANSWERS.imap;
+      const setup = (world: MailConformanceWorld): void => { world.removeMailbox('Archive'); world.primeFolderCache(); };
+      const { c } = open(t, { setup });
+      const absent = msgLocal('INBOX', UV.inbox, 99);
+      const gone = msgLocal('Archive', UV.archive, 1);
+      const stale = msgLocal('INBOX', UV.inbox + 1, 1);
+      for (const mode of ['get', 'attachment'] as const) {
+        await answersMissing(c.fetchMessage(absent, { mode }), table[mode], null, `${mode} of an absent message`);
+        await answersMissing(c.fetchMessage(gone, { mode }), present(table.mailboxGone, 'mailboxGone'), null, `${mode} in a missing mailbox`);
+        await answersMissing(c.fetchMessage(stale, { mode }), present(table.stale, 'stale'), null, `${mode} with a stale id`);
+      }
+      for (const field of ['replyToId', 'forwardId'] as const) {
+        const o = { mode: 'original', field } as const;
+        await answersMissing(c.fetchMessage(absent, o), table.original, field, `original (${field}) of an absent message`);
+        await answersMissing(c.fetchMessage(gone, o), present(table.mailboxGoneOriginal, 'mailboxGoneOriginal'), field, `original (${field}) in a missing mailbox`);
+        await answersMissing(c.fetchMessage(stale, o), present(table.staleOriginal, 'staleOriginal'), field, `original (${field}) with a stale id`);
+      }
+      check(table.thread === null && c.threadRef === undefined, 'no threadRef');
+      for (const field of ['folder', 'moveTo'] as const) {
+        await answersMissing(c.resolveContainer({ ref: 'Nope', field }), table.folderByName, field, `a missing folder by name (${field})`);
+      }
+      await answersMissing(c.resolveContainer({ role: 'archive' }), table.folderByRole, null, 'a missing folder by role');
+      check(table.folderByLocal === null, 'IMAP answers no error for a folder by local');
+      await resolved(c, { local: boxLocal('Ghost') }, 'an unlisted folder by local');
+      const writer = open(t, { mode: 'write', setup });
+      const ids = [absent, stale, gone];
+      const out = await updated(writer.c, ids, { flagged: true }, undefined, 'update of ids that are not there');
+      eq(verdicts(out, ids), [[false, table.update], [false, table.updateStale], [false, table.update]], 'the verdicts of update');
+      eq(out.firstFatal, null, 'firstFatal');
+    }, { world: 'imap' }),
+    def('mail.http.missing-answers', async () => {
+      const { c, w } = openHttp(t);
+      const graph = w.provider() === 'graph';
+      const table = MAIL_MISSING_ANSWERS[graph ? 'graph-mail' : 'gmail-mail'];
+      const absent = (graph ? 'AAMkMsg9999' : '18c2f0a1b2c3d4fe') as LocalId;
+      for (const mode of ['get', 'attachment'] as const) await answersMissing(c.fetchMessage(absent, { mode }), table[mode], null, `${mode} of an absent message`);
+      for (const field of ['folder', 'moveTo'] as const) {
+        await answersMissing(c.resolveContainer({ ref: 'No Such Folder 9', field }), table.folderByName, field, `a missing folder by name (${field})`);
+      }
+      await answersMissing(c.resolveContainer({ local: (graph ? 'id:AQMkNoSuchFolder1' : 'Label_999') as LocalId }),
+        present(table.folderByLocal, 'folderByLocal'), null, 'a missing folder by local');
+      if (graph) {
+        const without = openHttp(t, { setup: (x) => x.dropRole('archive') });
+        await answersMissing(without.c.resolveContainer({ role: 'archive' }), table.folderByRole, null, 'a missing folder by role');
+      }
+      const writer = openHttp(t, { mode: 'write' });
+      for (const field of ['replyToId', 'forwardId'] as const) {
+        await answersMissing(writer.c.fetchMessage(absent, { mode: 'original', field }), table.original, field, `original (${field}) of an absent message`);
+      }
+      const thread = writer.c.threadRef;
+      if (table.thread === null) check(thread === undefined, 'no threadRef');
+      else await answersMissing((thread ?? fail('the connector has no threadRef')).call(writer.c, absent), table.thread, null, 'threadRef of an absent message');
+      const out = await updated(writer.c, [absent], { markRead: true }, undefined, 'update of an absent message');
+      eq(verdicts(out, [absent]), [[false, table.update]], 'the verdict of update');
+      eq(out.firstFatal, null, 'firstFatal');
+    }, { world: 'http' }),
+  ];
+}
+
 /** The 61 cases written for the IMAP world (each tagged 'imap'; otherwise exactly as written above). */
 function imapCases(t: Target): ConformanceCase[] {
   return [...listingCases(t), ...resolveCases(t), ...searchCases(t), ...fetchCases(t), ...updateCases(t), ...appendCases(t), ...generalCases(t)]
@@ -2126,5 +2753,5 @@ function imapCases(t: Target): ConformanceCase[] {
 export const mailConformance: ConformanceSuite<MailConnector> = {
   category: 'mail',
   fixtures: ICLOUD_MAIL_SEED,
-  cases: (t) => [...imapCases(t), ...coreCases(t), ...httpCases(t)],
+  cases: (t) => [...imapCases(t), ...coreCases(t), ...httpCases(t), ...httpWriteCases(t), ...filterCases(t)],
 };

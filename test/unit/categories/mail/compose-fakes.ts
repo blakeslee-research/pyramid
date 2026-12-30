@@ -93,8 +93,10 @@ export interface FakeConnectorScript {
   fetchMessage?: Script<[id: LocalId, o: MailFetchOptions], MailFetchedDto>;
   saveDraft?: Script<[m: ComposedMessage, o: MailAppendOptions], MailAppendedDto>;
   saveSentCopy?: Script<[m: ComposedMessage, o: MailAppendOptions], MailAppendedDto>;
+  /** S2: the Gmail thread reference of a reply's original (absent: an unexpected call). */
+  threadRef?: Script<[id: LocalId], string | null>;
   /** Methods the connector does not have. */
-  omit?: readonly ('saveDraft' | 'saveSentCopy')[];
+  omit?: readonly ('saveDraft' | 'saveSentCopy' | 'threadRef')[];
 }
 
 /** The role keyword's container: Drafts, Sent, or a role_missing refusal. */
@@ -124,7 +126,9 @@ export function fakeConnector(log: CallLog, script: FakeConnectorScript = {}): C
     update: unexpected('update'),
     ...(omit.has('saveDraft') ? {} : { saveDraft: (m: ComposedMessage, o: MailAppendOptions) => call('saveDraft', script.saveDraft, () => ({ local: null }), [m, o]) }),
     ...(omit.has('saveSentCopy') ? {} : { saveSentCopy: (m: ComposedMessage, o: MailAppendOptions) => call('saveSentCopy', script.saveSentCopy, () => ({ local: null }), [m, o]) }),
-    threadRef: unexpected('threadRef'),
+    ...(omit.has('threadRef') ? {} : {
+      threadRef: script.threadRef === undefined ? unexpected('threadRef') : (id: LocalId) => call('threadRef', script.threadRef, () => null, [id]),
+    }),
   };
   return conn;
 }

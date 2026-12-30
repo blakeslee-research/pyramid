@@ -118,6 +118,14 @@ export function bareContainer(name: string, role: MailRole | null, roleHints: re
   });
 }
 
+/** S2: a REST container as the graph-mail and gmail-mail connectors describe one (`wk:archive`, `id:<folder id>`,
+ *  `TRASH`, a label id, `*`), no counts. */
+export function restContainer(local: string, name: string, role: MailRole | null, roleHints: readonly MailRole[] = []): MailContainerDto {
+  return MailContainerDto.parse({
+    local, name, fullName: name, path: [name], kind: 'folder', role, roleHints: [...roleHints], selectable: true, messages: null, unseen: null,
+  });
+}
+
 // =====================================================================================================================
 // Ids
 

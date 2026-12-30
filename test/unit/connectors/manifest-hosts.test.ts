@@ -131,10 +131,16 @@ describe('Graph and Gmail hosts equal the linked-mail constants', () => {
     }
   });
 
-  it('no manifest names an OAuth token host: those requests belong to the core\'s OAuth machinery', () => {
+  it('no manifest names an OAuth token or revoke host: those requests belong to the core\'s OAuth machinery', () => {
+    // S2: the Microsoft token target is `ms-token` (the token path carries the app's authority) and Google gains `google-revoke`
+    // (sign-out at the provider, on the same host as the token endpoint). None of the three is a connector's.
+    expect(Object.keys(LINKED_HOSTS).sort()).toEqual(['gmail', 'google-revoke', 'google-token', 'graph', 'ms-token']);
+    expect(LINKED_HOSTS['ms-token']).toBe('login.microsoftonline.com');
+    expect(LINKED_HOSTS['google-token']).toBe('oauth2.googleapis.com');
+    expect(LINKED_HOSTS['google-revoke']).toBe('oauth2.googleapis.com');
     for (const [id, d] of DECLS) {
       for (const { host } of hostDecls(d)) {
-        expect([LINKED_HOSTS['m365-token'], LINKED_HOSTS['google-token']], id).not.toContain(host.fixed);
+        expect([LINKED_HOSTS['ms-token'], LINKED_HOSTS['google-token'], LINKED_HOSTS['google-revoke']], id).not.toContain(host.fixed);
       }
     }
   });

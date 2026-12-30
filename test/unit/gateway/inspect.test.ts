@@ -28,8 +28,10 @@ const run = (s: InspectorSpec, req = REQ, inputs = INPUTS, now = clock()) => run
 const outcome = (o: ReturnType<typeof runInspector>) => (o.ok ? 'ok' : { code: o.error.code, reason: o.error.detail.reason, rule: o.rule });
 
 describe('the registry', () => {
-  it('the production registry holds exactly the calendar category\'s ics-participants (D4c-calendar) and the contacts category\'s vcard-contact (D4c-contacts)', () => {
-    expect(INSPECTORS.ids).toEqual(['ics-participants', 'vcard-contact']);
+  it('the production registry holds exactly ics-participants (D4c-calendar), vcard-contact (D4c-contacts) and the six REST mail write inspectors (S2)', () => {
+    expect(INSPECTORS.ids).toEqual([
+      'ics-participants', 'vcard-contact', 'graph-flags-patch', 'graph-move', 'graph-draft-mime', 'gmail-modify', 'gmail-draft-create', 'gmail-empty-body',
+    ]);
     expect(Object.isFrozen(INSPECTORS)).toBe(true);
   });
 
@@ -138,6 +140,56 @@ describe('what the inspector is shown', () => {
     let second: InspectionContext | null = null;
     runInspector(createInspectorRegistry([spec((_r, cx) => { second = cx; return { ok: true }; })]), 'test-inspector', REQ, INPUTS, clock());
     expect([...second!.resolved]).toEqual(['r1']);                 // … never reaches a later run
+  });
+});
+
+describe('S2: the composed-draft and thread-reference members of the inspection context', () => {
+  const DRAFT = new TextEncoder().encode('Subject: hi\r\n\r\nbody\r\n');
+  const capture = (inputs: InspectionInputs): InspectionContext => {
+    let seen: InspectionContext | null = null;
+    runInspector(createInspectorRegistry([spec((_r, cx) => { seen = cx; return { ok: true }; })]), 'test-inspector', REQ, inputs, clock());
+    return seen!;
+  };
+
+  it('runInspector always supplies both, frozen; without drafts or threads in the inputs both answer false', () => {
+    const cx = capture(INPUTS);
+    expect(typeof cx.composedDraft).toBe('function');
+    expect(typeof cx.threadRefOk).toBe('function');
+    expect(Object.isFrozen(cx.composedDraft)).toBe(true);
+    expect(cx.composedDraft!(DRAFT)).toBe(false);
+    expect(cx.threadRefOk!('18c2f0a1b2c3d4e5')).toBe(false);
+  });
+
+  it('composedDraft is byte equality with a draft of the call: a copy of the same bytes matches, one byte off or longer does not', () => {
+    const cx = capture({ ...INPUTS, composedDrafts: [DRAFT] });
+    expect(cx.composedDraft!(new Uint8Array(DRAFT))).toBe(true);
+    const off = new Uint8Array(DRAFT);
+    off[0] = off[0]! ^ 1;
+    expect(cx.composedDraft!(off)).toBe(false);
+    expect(cx.composedDraft!(new Uint8Array([...DRAFT, 0x0a]))).toBe(false);
+    expect(cx.composedDraft!(DRAFT.subarray(1))).toBe(false);
+    for (const v of [null, 'Subject: hi', [...DRAFT], new Uint16Array(4), DRAFT.buffer]) expect(cx.composedDraft!(v as never)).toBe(false);
+  });
+
+  it('the drafts are private copies: changing the caller\'s array or bytes after the run starts changes nothing', () => {
+    const mine = new Uint8Array(DRAFT);
+    const list = [mine];
+    const cx = capture({ ...INPUTS, composedDrafts: list });
+    mine[0] = 0;
+    list.push(new Uint8Array([1, 2, 3]));
+    expect(cx.composedDraft!(DRAFT)).toBe(true);
+    expect(cx.composedDraft!(new Uint8Array([1, 2, 3]))).toBe(false);
+  });
+
+  it('threadRefOk answers exactly the recorded references, compared as strings', () => {
+    const cx = capture({ ...INPUTS, threadRefs: ['18c2f0a1b2c3d4e5'] });
+    expect(cx.threadRefOk!('18c2f0a1b2c3d4e5')).toBe(true);
+    for (const v of ['18C2F0A1B2C3D4E5', '18c2f0a1b2c3d4e', ' 18c2f0a1b2c3d4e5', 1, null]) expect(cx.threadRefOk!(v as never)).toBe(false);
+  });
+
+  it('NO_CALL_STATE supplies neither member (so a draft route is refused by its inspector)', () => {
+    expect('composedDrafts' in NO_CALL_STATE).toBe(false);
+    expect('threadRefs' in NO_CALL_STATE).toBe(false);
   });
 });
 

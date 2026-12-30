@@ -105,8 +105,9 @@ describe('A. every recorded request passes the real compiled and bound checker o
       expect(checkHost(c.checker, ENDPOINT[q.decl]!, q.rawHost), at(q)).toBeNull();
       for (const u of q.fetched) expect(checkHost(c.checker, ENDPOINT[q.decl]!, hostOf(u)), `${at(q)} fetched ${u}`).toBeNull();
     }
+    // S2: Gmail's message-thread route (format=minimal, the same 2 MiB limit) also accepts the recorded minimal reads.
     expect([...covered].sort()).toEqual([
-      'gmail-mail label', 'gmail-mail labels', 'gmail-mail message', 'gmail-mail message-raw', 'gmail-mail messages-list',
+      'gmail-mail label', 'gmail-mail labels', 'gmail-mail message', 'gmail-mail message-raw', 'gmail-mail message-thread', 'gmail-mail messages-list',
       'graph-mail folder-children', 'graph-mail folder-get', 'graph-mail folders', 'graph-mail message-meta', 'graph-mail message-raw',
       'graph-mail messages-list', 'graph-mail well-known',
       'icloud-calendar calendar-probe', 'icloud-calendar event-create', 'icloud-calendar event-delete', 'icloud-calendar event-get', 'icloud-calendar event-put',
@@ -235,7 +236,10 @@ describe('C. the whole recorded traffic through the decorator: zero observations
         calls++;
       }
       for (const t of tokens.filter((x) => x.scenario === scenario)) {
-        const req: LinkedHttpRequest = { target: t.target as LinkedHttpRequest['target'], path: t.path, form: t.form, timeoutMs: 20_000, maxResponseBytes: t.max };
+        // The frozen recording predates S2, whose Microsoft token target is 'ms-token' (plan 3.8; declared entry
+        // D-S2-TOKENPATH): the old name is mapped, the golden itself is never edited.
+        const target = t.target === 'm365-token' ? 'ms-token' : t.target;
+        const req: LinkedHttpRequest = { target: target as LinkedHttpRequest['target'], path: t.path, form: t.form, timeoutMs: 20_000, maxResponseBytes: t.max };
         sent.push(req);
         pending.push(e.linkedFetch(req));
         calls++;
@@ -592,9 +596,12 @@ describe('E. live-shape risks (findings: what observe mode would log; nothing is
       }
     }
     // Every DAV position and every fixed Graph and Gmail segment refused; only the recorded Graph ids accepted.
-    // (The accepted ones include the recorded well-known reads as folder-get also accepts them: `inbox%2Fz` is a valid
-    // folder id there, and decoded it addresses no other route.)
-    expect({ refusedN, acceptedN }).toEqual({ refusedN: 315, acceptedN: 17 });
+    // S2: +12 refused: Gmail's message-thread route also accepts the recorded minimal and raw reads (2 requests × 6
+    // segments), and refuses every %2F variant of them as the message route does.
+    // S2 fix pass (C-4): folder-get no longer accepts a lowercase word, so the 8 recorded well-known reads (`inbox`, …)
+    // match only the well-known route and are no longer counted under folder-get: -8 accepted (`inbox%2Fz` was a valid
+    // folder id there) and -24 refused (their 3 fixed segments), from 327/17.
+    expect({ refusedN, acceptedN }).toEqual({ refusedN: 303, acceptedN: 9 });
   });
 
   it('R1c a leading "." is allowed in Graph ids, so "." and ".." ids rest on the checker\'s target rule: refused on each of the six id routes', () => {
@@ -639,8 +646,9 @@ describe('E. live-shape risks (findings: what observe mode would log; nothing is
 
 // ---------------------------------------------------------------------------------------------------------------------
 // F. Linked requests through the REAL handle (D4c-mail-3: the checker ENFORCES for the linked connectors)
-//  Every linked request of the recording, and every request today's code sends over the linked unit tests' fixture
-//  worlds (driven through the frozen oracle copies of src/linked, with ids containing '/', '+', '=' and a leading '.'),
+//  Every linked request of the recording, and every request the live connectors send over the linked unit tests' fixture
+//  worlds (S2: driven through the connectors themselves, the frozen copies of the old services being retired; ids
+//  containing '/', '+', '=' and a leading '.'),
 //  goes through the real handles of test/kit/fake-bearer.ts (real createConnectorHandles, the real checker compiled
 //  from the real declaration) under the route whose response limit equals the limit today's call passes: each reaches
 //  the scripted transport byte-identical with that limit and today's timeout. Then the exhaustive id-alphabet table (what
@@ -681,25 +689,39 @@ async function viaHandle(f: Bearer, req: Record<string, unknown>): Promise<{ sen
   return { sent: f.calls.slice(before), error };
 }
 
-/** Every Graph and Gmail API request today's code sends over the linked unit tests' fixture worlds. */
+/** The answer of a FakeLinked route table for one request (its routes, without the fake's token machinery). */
+async function answerFrom(fake: FakeLinked, host: 'graph.microsoft.com' | 'gmail.googleapis.com', path: string): Promise<import('../../../src/core/egress').LinkedHttpResponse> {
+  const url = new URL(`https://${host}${path}`);
+  const rt = fake.routes.find((x) => x.method === 'GET' && x.host === host && x.path.test(url.pathname));
+  const res = rt === undefined ? json(404, { error: { code: 'ErrorItemNotFound' } }) : await rt.fn({ method: 'GET', url, headers: new Headers(), body: '', bytes: new Uint8Array(0) });
+  return { status: res.status, headers: res.headers, bytes: new Uint8Array(await res.arrayBuffer()) };
+}
+
+/**
+ * Every Graph and Gmail API request the LIVE connectors send over the linked unit tests' fixture worlds (S2: the frozen
+ * copies of the old services this table was first driven through are retired; the seven linked recordings above stay
+ * the independent literals). Each tool call is one connector instance over the real handles (test/kit/fake-bearer.ts),
+ * answered by the fixture world's route table; what reached the transport is collected.
+ */
 async function todaysLinkedTraffic(): Promise<Sent[]> {
-  const { createTestDeps } = await import('../../fakes/test-deps');
-  const { createGraphMailService } = await import('../../oracle/linked-graph-head');
-  const { createGmailMailService } = await import('../../oracle/linked-gmail-head');
-  const { forgetLinkedAccessTokens } = await import('../../../src/linked/access');
+  type Conn = import('../../../src/categories/mail/dto').MailConnector;
+  const { fakeBearer } = await bearerKit();
+  const { graphMailConnector } = await import('../../../src/connectors/graph-mail/index');
+  const { gmailMailConnector } = await import('../../../src/connectors/gmail-mail/index');
+  const { asLocal } = await import('../../../src/gateway/kit');
   const sent: Sent[] = [];
   let from = '';
-  const open = async (fake: FakeLinked, p: 'm365' | 'gmail'): Promise<ReturnType<typeof createTestDeps>> => {
-    forgetLinkedAccessTokens();
-    const t = createTestDeps({ env: { ...LINKED_ENV }, fetch: fake.fetch });
-    const e = t.deps.egress as { linkedFetch: Egress['linkedFetch'] };
-    const real = e.linkedFetch;
-    e.linkedFetch = (req) => {
-      if (req.target === 'graph' || req.target === 'gmail') sent.push({ decl: req.target === 'graph' ? 'graph-mail' : 'gmail-mail', path: req.path, max: req.maxResponseBytes, from });
-      return real(req);
-    };
-    await linkDirect(t.env, t.state, fake, p);
-    return t;
+  /** One tool call: a fresh connector instance over real handles answered by `fake`; its transport calls are collected. */
+  const call = async <T>(decl: 'graph-mail' | 'gmail-mail', fake: FakeLinked, op: (c: Conn) => Promise<T>): Promise<T> => {
+    const host = decl === 'graph-mail' ? 'graph.microsoft.com' : 'gmail.googleapis.com';
+    const f = fakeBearer(declOf(decl), (path) => answerFrom(fake, host, path));
+    try {
+      const conn = (decl === 'graph-mail' ? graphMailConnector : gmailMailConnector).create(f.handles) as Conn;
+      return await op(conn);
+    } finally {
+      for (const c of f.calls) sent.push({ decl, path: c.path, max: c.maxBytes, from });
+      f.end();
+    }
   };
   const seg = (u: URL, i: number): string => decodeURIComponent(u.pathname.split('/')[i]!);
   const raw = rawMessage({ attachment: { name: 'notes.csv', type: 'text/csv', text: 'a,b\n1,2' } });
@@ -754,32 +776,37 @@ async function todaysLinkedTraffic(): Promise<Sent[]> {
     })
     .route('graph.microsoft.com', /^\/v1\.0\/me\/messages\/[^/]+\/\$value$/, () => new Response(raw))
     .route('graph.microsoft.com', /^\/v1\.0\/me\/messages\/[^/]+\/attachments$/, () => json(200, { value: [{ name: 'deck.pptx', contentType: 'application/vnd.ms-powerpoint', size: 4_194_305, isInline: false }] }));
-  const tg = await open(g, 'm365');
-  const graphSvc = createGraphMailService(tg.deps, tg.sctx);
+  type Page = { readonly next: unknown };
+  /** A search tool call: resolve the folder (as the category does), then one page at `position`. */
+  const search = (decl: 'graph-mail' | 'gmail-mail', fake: FakeLinked, folder: string, q: Record<string, unknown>, limit: number,
+    position: unknown = null): Promise<Page> => call(decl, fake, async (c) => {
+    const container = await c.resolveContainer({ ref: folder, field: 'folder' });
+    return c.search({ container: container.local, includeSnippets: false, ...q } as never, { limit, position } as never) as Promise<Page>;
+  });
   from = 'graph listFolders (paging link, children, a child id with "/")';
-  await graphSvc.listFolders();
-  const filter = { folder: 'inbox', since: '2026-11-01', unreadOnly: true, limit: 1, includeSnippets: true };
+  await call('graph-mail', g, (c) => c.listContainers());
+  const filter = { since: '2026-11-01', unreadOnly: true, includeSnippets: true };
   from = 'graph search ($filter)';
-  const p1 = await graphSvc.search(filter);
+  const p1 = await search('graph-mail', g, 'inbox', filter, 1);
   from = 'graph search ($filter, page 2: a $skiptoken with "/")';
-  await graphSvc.search({ ...filter, cursor: p1.nextCursor! });
-  const kql = { folder: 'inbox', from: 'boss@work.example', subject: 'Q4 "numbers"', text: 'budget', before: '2026-12-01', unreadOnly: true, limit: 10, includeSnippets: false };
+  await search('graph-mail', g, 'inbox', filter, 1, p1.next);
+  const kql = { from: 'boss@work.example', subject: 'Q4 "numbers"', text: 'budget', before: '2026-12-01', unreadOnly: true };
   from = 'graph search ($search)';
-  const k1 = await graphSvc.search(kql);
+  const k1 = await search('graph-mail', g, 'inbox', kql, 10);
   from = 'graph search ($search, page 2: $skip)';
-  await graphSvc.search({ ...kql, cursor: k1.nextCursor! });
+  await search('graph-mail', g, 'inbox', kql, 10, k1.next);
   from = 'graph search by path (a folder id with "/")';
-  await graphSvc.search({ folder: 'Inbox/Odd', limit: 5, includeSnippets: false });
+  await search('graph-mail', g, 'Inbox/Odd', {}, 5);
   from = 'graph search by path (a folder id with a leading ".")';
-  await graphSvc.search({ folder: 'Dotted', limit: 5, includeSnippets: false });
+  await search('graph-mail', g, 'Dotted', {}, 5);
   from = 'graph get (a message id with "/"; its parent folder id with "/")';
-  await graphSvc.get(encodeM365MessageId(SLASH_MSG), { maxChars: 5000 });
+  await call('graph-mail', g, (c) => c.fetchMessage(asLocal(SLASH_MSG), { mode: 'get' }));
   from = 'graph attachment';
-  await graphSvc.getAttachment(encodeM365MessageId(SLASH_MSG), 0, { maxChars: 5000 });
+  await call('graph-mail', g, (c) => c.fetchMessage(asLocal(SLASH_MSG), { mode: 'attachment' }));
   from = 'graph get (a message id with a leading ".")';
-  await graphSvc.get(encodeM365MessageId(DOT_MSG), { maxChars: 5000 });
+  await call('graph-mail', g, (c) => c.fetchMessage(asLocal(DOT_MSG), { mode: 'get' }));
   from = 'graph get (a large message: structured form and attachment list)';
-  await graphSvc.get(encodeM365MessageId(BIG_MSG), { maxChars: 5000 });
+  await call('graph-mail', g, (c) => c.fetchMessage(asLocal(BIG_MSG), { mode: 'get' }));
 
   // Gmail: gmail.test.ts's labels, hits and messages (hex ids and label ids never need an escape).
   const ID1 = '18c2f0a1b2c3d4e5';
@@ -808,24 +835,22 @@ async function todaysLinkedTraffic(): Promise<Sent[]> {
         { mimeType: 'application/pdf', filename: 'report.pdf', headers: [], body: { attachmentId: 'ANGjdJ', size: 4_194_314 } },
       ] } });
     });
-  const tm = await open(gm, 'gmail');
-  const gmailSvc = createGmailMailService(tm.deps, tm.sctx);
   from = 'gmail listFolders (labels and counts)';
-  await gmailSvc.listFolders();
-  const terms = { folder: 'Clients/Acme', from: 'boss "x" (y)', subject: 'plan', text: 'q4 budget', since: '2026-11-01', before: '2026-11-15', unreadOnly: true, flaggedOnly: true, limit: 3, includeSnippets: true };
+  await call('gmail-mail', gm, (c) => c.listContainers({ counts: true }));
+  const terms = { from: 'boss "x" (y)', subject: 'plan', text: 'q4 budget', since: '2026-11-01', before: '2026-11-15', unreadOnly: true, flaggedOnly: true, includeSnippets: true };
   from = 'gmail search (every term, metadata per hit)';
-  const s1 = await gmailSvc.search(terms);
+  const s1 = await search('gmail-mail', gm, 'Clients/Acme', terms, 3);
   from = 'gmail search (page 2: pageToken)';
-  await gmailSvc.search({ ...terms, cursor: s1.nextCursor! });
+  await search('gmail-mail', gm, 'Clients/Acme', terms, 3, s1.next);
   from = 'gmail search (a role label; All Mail)';
-  await gmailSvc.search({ folder: 'junk', limit: 5, includeSnippets: false });
-  await gmailSvc.search({ folder: 'All Mail', limit: 5, includeSnippets: false });
+  await search('gmail-mail', gm, 'junk', {}, 5);
+  await search('gmail-mail', gm, 'All Mail', {}, 5);
   from = 'gmail get (minimal, raw)';
-  await gmailSvc.get(encodeGmailMessageId(ID1), { maxChars: 5000 });
+  await call('gmail-mail', gm, (c) => c.fetchMessage(asLocal(ID1), { mode: 'get' }));
   from = 'gmail attachment';
-  await gmailSvc.getAttachment(encodeGmailMessageId(ID1), 0, { maxChars: 5000 });
+  await call('gmail-mail', gm, (c) => c.fetchMessage(asLocal(ID1), { mode: 'attachment' }));
   from = 'gmail get (a large message: full)';
-  await gmailSvc.get(encodeGmailMessageId(ID3), { maxChars: 5000 });
+  await call('gmail-mail', gm, (c) => c.fetchMessage(asLocal(ID3), { mode: 'get' }));
   return sent;
 }
 
@@ -904,7 +929,11 @@ describe('F. linked requests through the real handle: byte-identical, with the d
     expect(sent.filter((s) => s.decl === 'gmail-mail' && s.path.split('?')[0]!.includes('%'))).toEqual([]);
   });
 
-  it('the id alphabet, exhaustively: every character an id may hold, as x<c>y and <c>xy, through encodeURIComponent into each id route', async () => {
+  // S2 (review finding C-4): the ids of this table are X<c>y and <c>Xy (they were x<c>y and <c>xy). folder-get no longer
+  // accepts an id of lowercase letters only (the spelling of every Graph well-known name), so `xay` would now be refused
+  // there and nowhere else; with an uppercase X every id holds a character outside [a-z] and the table tests what it always
+  // tested, one character at a time. The lowercase-only rule has its own rows below and in the test after this one.
+  it('the id alphabet, exhaustively: every character an id may hold, as X<c>y and <c>Xy, through encodeURIComponent into each id route', async () => {
     // Each id gets its OWN handle instance, as each tool call does: one instance accepts at most the declaration's
     // requestsPerCall (66), and this table sends far more than that in all, so a shared handle would refuse the rest.
     const verdicts = async (id: string): Promise<string[]> => {
@@ -919,7 +948,7 @@ describe('F. linked requests through the real handle: byte-identical, with the d
     for (let cp = 0; cp < 128; cp++) {
       const ch = String.fromCharCode(cp);
       const v = new Set<string>();
-      for (const id of [`x${ch}y`, `${ch}xy`]) for (const x of await verdicts(id)) v.add(x);
+      for (const id of [`X${ch}y`, `${ch}Xy`]) for (const x of await verdicts(id)) v.add(x);
       expect(v.size, `U+${cp.toString(16).padStart(4, '0')}`).toBe(1);
       const verdict = [...v][0]!;
       (verdictOf[verdict] ??= []).push(cp >= 0x21 && cp <= 0x7e ? ch : `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`);
@@ -938,7 +967,7 @@ describe('F. linked requests through the real handle: byte-identical, with the d
     // of ASCII controls); a lone surrogate cannot be encoded at all (encodeURIComponent throws before any request).
     for (const cp of [0x80, 0x9f, 0xa0, 0xe9, 0x20ac, 0xfffd, 0x1f600]) {
       const ch = String.fromCodePoint(cp);
-      for (const id of [`x${ch}y`, `${ch}xy`]) expect(await verdicts(id), `U+${cp.toString(16)}`).toEqual(Array(6).fill('accepted'));
+      for (const id of [`X${ch}y`, `${ch}Xy`]) expect(await verdicts(id), `U+${cp.toString(16)}`).toEqual(Array(6).fill('accepted'));
     }
     expect(() => encodeURIComponent(`x${String.fromCharCode(0xd800)}y`)).toThrow(URIError);
   });
@@ -1012,7 +1041,12 @@ describe('F. linked requests through the real handle: byte-identical, with the d
       ['reaching the raw message (other case)', 'x/$Value', ['accepted', 'accepted', 'accepted', S, 'accepted', 'accepted']],
       ['reaching a well-known folder (other case)', 'INBOX/', ['accepted', S, 'accepted', 'accepted', 'accepted', 'accepted']],
       ['near a sibling name, but not one', 'x/childFolderz', all('accepted')],
-      ['512 characters', 'a'.repeat(512), all('accepted')],
+      // S2 (review finding C-4): an id of lowercase letters only is refused by folder-get (the spelling of every Graph
+      // well-known name); this row was all accepted. The same length with one uppercase letter is accepted everywhere.
+      ['512 lowercase letters', 'a'.repeat(512), ['accepted', 'path_unmatched', 'accepted', 'accepted', 'accepted', 'accepted']],
+      ['512 characters, one uppercase', `A${'a'.repeat(511)}`, all('accepted')],
+      ['a hidden well-known folder by name', 'recoverableitemsdeletions', ['accepted', 'path_unmatched', 'accepted', 'accepted', 'accepted', 'accepted']],
+      ['Outbox by its well-known name', 'outbox', ['accepted', 'path_unmatched', 'accepted', 'accepted', 'accepted', 'accepted']],
       ['1,537 characters (a folder id over the bound)', 'a'.repeat(1537), all('path_unmatched')],
       ['512 non-ASCII characters (3,072 encoded)', String.fromCharCode(0xe9).repeat(512), all('path_too_long')],
     ];
@@ -1074,5 +1108,73 @@ describe('F. linked requests through the real handle: byte-identical, with the d
     expect(gmail.calls).toEqual([]);
     graph.end();
     gmail.end();
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// G. S2 write routes through the REAL handle: every accepted write request (built by the connectors' own body builders in
+//  src/protocols/mailrest) reaches the scripted transport byte-identical: the same path, the method, the exact body bytes,
+//  the route's body kind (which alone fixes the content type below the handle), the route's response limit and the
+//  request timeout. Only in a write call of a writable binding, with a call state holding the draft composed in the call.
+
+describe('G. write requests through the real handle: byte-identical, with the route\'s body kind and limit', () => {
+  const DRAFT = new TextEncoder().encode('From: owner@work.example\r\nTo: friend@example.com\r\nSubject: Hi\r\nMessage-ID: <d1@work.example>\r\n\r\nHello\r\n');
+  const THREAD = '18c2f0a1b2c3d4e5';
+  // S2 fix pass (finding C-4, supervisor ruling 1: fail closed): a REST write call's state records its write targets and
+  // destinations the way the mail category does, so the flag, move, modify and trash inspectors have the inputs they need.
+  const callState = (): import('../../../src/gateway/inspect').CallStateView => ({
+    outbound: () => null, snapshot: () => null,
+    resolved: () => ['wk:inbox', 'wk:archive', 'wk:deleteditems', 'wk:junkemail', 'id:AQMkOpaque/Folder+Id==', 'Label_7', 'TRASH'],
+    composed: () => [], composedDrafts: () => [DRAFT], threadRefs: () => [THREAD], targets: () => ['AAMk/Slash+Id=', THREAD],
+  });
+
+  it('every write route of both declarations, with each body kind, is sent exactly as checked', async () => {
+    const graphW = await import('../../../src/protocols/mailrest/graph');
+    const gmailW = await import('../../../src/protocols/mailrest/gmail');
+    const { bearerResponse, fakeBearer } = await bearerKit();
+    type W = { decl: 'graph-mail' | 'gmail-mail'; route: string; method: 'POST' | 'PATCH' | 'GET'; path: string; body?: string; bodyType?: string; max: number };
+    const SLASH = encodeURIComponent('AAMk/Slash+Id=');
+    const CASES: readonly W[] = [
+      { decl: 'graph-mail', route: 'draft-create', method: 'POST', path: graphW.GRAPH_DRAFT_CREATE_PATH, body: graphW.draftMimeBody(DRAFT), bodyType: 'mime-base64', max: 4_194_304 },
+      ...['inbox', 'archive', 'deleteditems', 'junkemail', 'AQMkOpaque/Folder+Id=='].map((d): W => ({
+        decl: 'graph-mail', route: 'message-move', method: 'POST', path: `/v1.0/me/messages/${SLASH}/move`, body: graphW.moveBody(d), bodyType: 'json', max: 4_194_304,
+      })),
+      ...[{ markRead: true }, { flagged: true }, { markRead: false, flagged: false }].map((c): W => ({
+        decl: 'graph-mail', route: 'message-flags', method: 'PATCH', path: graphW.messageFlagsPath('AAMk/Slash+Id='), body: graphW.flagsBody(c)!, bodyType: 'json', max: 4_194_304,
+      })),
+      { decl: 'gmail-mail', route: 'message-modify', method: 'POST', path: gmailW.modifyPath(THREAD), body: gmailW.modifyBody(['Label_7'], ['INBOX'])!, bodyType: 'json', max: 2_097_152 },
+      { decl: 'gmail-mail', route: 'message-modify', method: 'POST', path: gmailW.modifyPath(THREAD), body: gmailW.modifyBody(['UNREAD', 'STARRED'], [])!, bodyType: 'json', max: 2_097_152 },
+      { decl: 'gmail-mail', route: 'message-trash', method: 'POST', path: gmailW.trashPath(THREAD), bodyType: 'empty', max: 2_097_152 },
+      { decl: 'gmail-mail', route: 'draft-create', method: 'POST', path: gmailW.GMAIL_DRAFTS_PATH, body: gmailW.draftBody(DRAFT, null), bodyType: 'json', max: 2_097_152 },
+      { decl: 'gmail-mail', route: 'draft-create', method: 'POST', path: gmailW.GMAIL_DRAFTS_PATH, body: gmailW.draftBody(DRAFT, THREAD), bodyType: 'json', max: 2_097_152 },
+      { decl: 'gmail-mail', route: 'message-thread', method: 'GET', path: gmailW.threadPath(THREAD), max: 2_097_152 },
+    ];
+    for (const c of CASES) {
+      const f = fakeBearer(declOf(c.decl), () => bearerResponse(200, { id: 'x' }), { callKind: 'write', writable: true, call: callState() });
+      const res = await f.handles.http({ route: c.route, method: c.method, path: c.path, ...(c.body !== undefined ? { body: c.body } : {}) });
+      expect(res.status, `${c.decl} ${c.route} ${c.body ?? ''}`).toBe(200);
+      const expected = c.method === 'GET'
+        ? { path: c.path, maxBytes: c.max, timeoutMs: 20_000 }
+        : { path: c.path, maxBytes: c.max, timeoutMs: 20_000, method: c.method, body: new TextEncoder().encode(c.body ?? ''), bodyType: c.bodyType };
+      expect(f.calls, `${c.decl} ${c.route}`).toEqual([expected]);
+      expect(f.lines, `${c.decl} ${c.route}`).toEqual([]);
+      f.end();
+    }
+  });
+
+  it('the same write requests in a read call, or on a binding that is not writable, never reach the transport', async () => {
+    const graphW = await import('../../../src/protocols/mailrest/graph');
+    const { bearerResponse, fakeBearer } = await bearerKit();
+    const req = { route: 'message-flags', method: 'PATCH', path: '/v1.0/me/messages/AAMk', body: graphW.flagsBody({ markRead: true })! } as const;
+    for (const [o, code, reason] of [
+      [{ callKind: 'read' as const, writable: true }, 'internal', 'route_refused'],
+      [{ callKind: 'write' as const, writable: false }, 'disabled', 'read_only'],
+      [{ callKind: 'read' as const, writable: false }, 'disabled', 'read_only'],
+    ] as const) {
+      const f = fakeBearer(declOf('graph-mail'), () => bearerResponse(200, {}), { ...o, call: callState() });
+      await expect(f.handles.http(req)).rejects.toMatchObject({ code, detail: { reason } });
+      expect(f.calls).toEqual([]);
+      f.end();
+    }
   });
 });

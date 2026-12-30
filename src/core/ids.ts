@@ -1,7 +1,7 @@
 // Opaque ids and cursors (DESIGN §6.2). Every decode re-validates every field.
 import { b64urlDecode, b64urlEncode, sha256Hex } from './crypto';
 import { BridgeError } from './errors';
-import { isArray, hasOwnProperty, isInteger, jsonParse, jsonStringify, keys as objectKeys, regExpTest, utf8Decode } from './intrinsics';
+import { freeze, isArray, hasOwnProperty, isInteger, jsonParse, jsonStringify, keys as objectKeys, regExpTest, utf8Decode } from './intrinsics';
 
 export type MessageId = string;    // 'm1.' + b64url(utf8 mailbox) + '.' + uidValidity + '.' + uid
 export type CalendarId = string;   // 'k1.' + b64url(collection path exactly as in the server's href)
@@ -9,11 +9,19 @@ export type EventId = string;      // 'e1.' + b64url(resource path as received)
 export type ContactId = string;    // 'c1.' + b64url(resource path as received)
 export type RecurrenceId = string; // ORIGINAL instance start: timed 'YYYY-MM-DDTHH:MM:SSZ' (UTC); all-day 'YYYY-MM-DD'
 
-// Linked work accounts (DESIGN §14), read-only, so these ids are accepted only by the mail read tools:
+// Google and Microsoft mail accounts (DESIGN §14; Run 2 S2: any number of each, declared on the owner panel):
 export type M365MessageId = string;   // 'mo1.' + b64url(utf8 Microsoft Graph immutable message id)
 export type GmailMessageId = string;  // 'mg1.' + Gmail message id (lowercase hex)
-/** Which mail account a message id belongs to. */
-export type MailAccount = 'icloud' | 'm365' | 'gmail';
+/**
+ * The KIND of a mail account: which first-format message id family its mail binding uses (`m1.` iCloud IMAP, `mo1.`
+ * Microsoft Graph, `mg1.` Gmail). It is the binding's provider kind, never read from the account's name: since Run 2 S2
+ * a panel account has any id (`work`, `school-2`, …), and its kind is that of its app's provider.
+ */
+export type MailAccountKind = 'icloud' | 'm365' | 'gmail';
+/** The kinds, in a fixed order. */
+export const MAIL_ACCOUNT_KINDS: readonly MailAccountKind[] = freeze(['icloud', 'm365', 'gmail'] as MailAccountKind[]);
+/** Which mail account KIND a message id belongs to (kept under its old name: before S2 the three kinds were the three accounts). */
+export type MailAccount = MailAccountKind;
 
 export const ID_PATTERNS: {
   message: RegExp; m365Message: RegExp; gmailMessage: RegExp; anyMessage: RegExp;
@@ -67,7 +75,7 @@ export function decodeMessageId(id: string): { mailbox: string; uidValidity: num
   return { mailbox, uidValidity, uid };
 }
 
-/** The account a well-formed message id of any account belongs to; null when it matches none of the patterns. */
+/** The account KIND a well-formed message id of any account belongs to; null when it matches none of the patterns. */
 export function messageAccount(id: unknown): MailAccount | null {
   if (typeof id !== 'string') return null;
   if (regExpTest(ID_PATTERNS.message, id)) return 'icloud';

@@ -127,6 +127,12 @@ const SAMPLES: Readonly<Record<keyof typeof MAIL_DTO, () => unknown>> = {
   }),
   MailAppendedDto: () => ({ local: packMessageLocal('Drafts', 33, 4)! }),
   ThreadRefDto: () => '18c2f0a9b7d4e611',
+  MailDescribeDto: () => ({
+    items: [
+      { local: packMessageLocal('INBOX', UV, 5)!, found: true, envelope: envelope(5, HEADER_LUNCH, ['\\Seen']) },
+      { local: packMessageLocal('INBOX', UV, 7)!, found: false, error: 'not_found', reason: 'mailbox' },
+    ],
+  }),
 };
 const SCHEMAS = MAIL_DTO as unknown as Readonly<Record<keyof typeof MAIL_DTO, z.ZodType>>;
 const OBJECT_SCHEMAS = (Object.keys(SAMPLES) as (keyof typeof MAIL_DTO)[]).filter((k) => k !== 'MailContainerListDto' && k !== 'ThreadRefDto');
@@ -147,7 +153,14 @@ describe('mail dto: the module', () => {
   it('exports schemas and deep-frozen value lists only', () => {
     const isSchema = (v: unknown): boolean => typeof (v as { safeParse?: unknown } | null)?.safeParse === 'function';
     const frozenDeep = (v: unknown): boolean => v === null || typeof v !== 'object' || (Object.isFrozen(v) && Object.values(v).every((x) => isSchema(x) || frozenDeep(x)));
-    for (const [k, v] of Object.entries(dto)) expect(isSchema(v) || (typeof v === 'object' && frozenDeep(v)), k).toBe(true);
+    // S2: one primitive export, the REST missing-Archive hint (a string: immutable, no code). It is the only one.
+    const primitives = Object.entries(dto).filter(([, v]) => typeof v !== 'object' && typeof v !== 'function').map(([k]) => k);
+    expect(primitives).toEqual(['MAIL_ARCHIVE_MISSING_HINT']);
+    expect(typeof dto.MAIL_ARCHIVE_MISSING_HINT).toBe('string');
+    for (const [k, v] of Object.entries(dto)) {
+      if (primitives.includes(k)) continue;
+      expect(isSchema(v) || (typeof v === 'object' && frozenDeep(v)), k).toBe(true);
+    }
     expect(MAIL_ROLES).toEqual(['inbox', 'sent', 'drafts', 'trash', 'junk', 'archive', 'outbox', 'system']);
     expect(MAIL_FOLDER_ROLES).toEqual(['inbox', 'sent', 'drafts', 'trash', 'junk', 'archive']);
     expect(new Set(MAIL_CAPABILITIES).size).toBe(12);
@@ -185,6 +198,8 @@ describe('mail dto: today\'s real shapes are accepted', () => {
     ok(MailContainerDto, container('Sent Copy', null, null, ['sent']));
     ok(MailContainerDto, container('Deleted Messages', 'trash', null, ['archive']));
     ok(MailContainerDto, { ...container('Archive', 'archive'), selectable: false });
+    ok(MailContainerDto, { ...container('Unread mail'), searchFolder: true });
+    refused(MailContainerDto, { ...container('Unread mail'), searchFolder: false });
   });
 
   it('envelopes: a header block or none, snippets or none, every flag combination; and the decoded (Graph) form', () => {
@@ -692,6 +707,8 @@ describe('mail dto: the closed connector error vocabulary (thrown, and as update
       expect([...got].sort()).toEqual([...listed].sort());
       for (const x of MAIL_LINKED_ERRORS[provider]) if (x.hint !== null) seen.add(x.hint);
     }
+    // S2: the missing-Archive hint is not a status hint; it comes from the hinted entries (MAIL_LINKED_HINTED).
+    for (const x of [...dto.MAIL_LINKED_HINTED.microsoft, ...dto.MAIL_LINKED_HINTED.google]) if (x.hint !== null) seen.add(x.hint);
     expect([...seen].sort()).toEqual([...LINKED_HINTS].sort());
     expect(MAIL_LINKED_ERRORS.microsoft.filter((x) => x.hint !== null)).toHaveLength(4);
     expect(MAIL_LINKED_ERRORS.google.filter((x) => x.hint !== null)).toHaveLength(4);
@@ -715,7 +732,13 @@ describe('mail dto: the closed connector error vocabulary (thrown, and as update
     // raised only by the DAV transport, which no mail binding has (the call context passes `transports: {}`).
     const before = new Set(['upstream_unavailable|capability_rejected', 'upstream_unavailable|capability_missing', 'upstream_unavailable|login_unavailable',
       'upstream_unavailable|login_rejected', 'upstream_unavailable|auth_protocol', 'unsupported|auth_plain_missing', 'rate_limited|login_throttled',
-      'rate_limited|login_quota', 'disabled|read_only', 'too_large|dav_response']);
+      'rate_limited|login_quota', 'disabled|read_only', 'too_large|dav_response',
+      // S2: the egress's refusal of a REST request body over its cap (a draft's MIME or JSON). Raised below the connector,
+      // recorded by the HTTP recorder and passed to the category by identity (linked-errors-scan.test.ts pins that); it can
+      // never be an update's per-id outcome, whose bodies (a flags PATCH of at most 256 bytes, a move, a label modify) are
+      // bounded far below the cap. Like the `<target>_response` reasons the egress spells with a template, it is not part
+      // of a connector's own vocabulary.
+      'too_large|linked_request']);
     const pairs = new Set<string>();
     for (const f of files) {
       const src = SRC_FILES.get(f);

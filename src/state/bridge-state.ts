@@ -28,6 +28,11 @@
 // Schema v5 (deploy D4c-0b, owner decisions 43-44) adds `control.mail_remove_to`, where mail_update's `remove` sends mail
 // ('archive' unless the owner chooses 'trash' on the owner page), read and set only by getMailRemoveDefault and
 // setMailRemoveDefault, which have no caller yet (their first callers ship in D4c-0c).
+//
+// Schema v6 (Run 2, deploy S1a) adds `settings_revs` (the owner's settings document, one row per revision, the newest 200
+// kept) and `sealed_secrets` (panel-entered secrets, stored only sealed, at most 256 rows), with ten methods that have no
+// caller yet (their first callers ship in S1b): settings get/apply/history/revision, secret put/get/delete/list, the
+// per-account purge and the link scope update. This object never interprets a settings document or opens a secret.
 import { DurableObject } from 'cloudflare:workers';
 import { b64urlEncode } from '../core/crypto';
 import type { Env } from '../core/env';
@@ -40,9 +45,11 @@ import type {
   DailyQuotaKey, LinkedAccountInfo, LinkedAccountRecord, LinkedProviderKey,
   AccountLeaseKind, QuotaItem, QuotasResult, ScopedCacheKey, ScopedDailyQuotaKey, ScopedQuotaKey,
   AccountArg, AccountHealth, LinkInfo, LinkProvider, LinkRecord, MailRemoveTarget,
+  AccountPurgeCounts, SealedSecretInfo, SettingsApplyResult, SettingsGetResult, SettingsHistoryEntry, SettingsRevision,
 } from '../core/state';
 import {
   isAccountId, isCacheKey, isDailyQuotaKey, isLeaseKind, isQuotaKey, LEGACY_STORAGE_ACCOUNT, LINK_PROVIDERS, MAX_QUOTA_ITEMS,
+  accountCachePrefix, accountQuotaKeys,
 } from './state-keys';
 
 // ---------------------------------------------------------------------------------------------
@@ -108,6 +115,29 @@ const GRANT_VIEW_UNUSED_MS = 400 * 86_400_000;
 const GRANT_VIEW_SWEEP_LIMIT = 1_000;
 /** The error code a failed authentication records as an account's last error. */
 const AUTH_FAILED_CODE = 'upstream_auth_failed';
+// Schema v6 `settings_revs` and `sealed_secrets` (Run 2 S1a; first callers S1b). The object checks shapes and bounds only:
+// it never interprets a settings document and never opens a sealed secret.
+/** At most this many settings revisions are kept: the oldest beyond it are evicted in the transaction that writes a new one. */
+const MAX_SETTINGS_REVS = 200;
+/** A settings document is JSON text of a plain object, at most this many UTF-8 bytes (1 MiB: the built-in tool descriptions, the
+ *  presets and the web tools of the later steps can each take a few hundred KiB; 200 revisions of it are about 200 MiB at worst,
+ *  and a SQLite row of it stays under the 2 MB row limit). */
+const MAX_SETTINGS_DOC_BYTES = 1_048_576;
+/** A change summary is 1..1,024 characters (UTF-16 code units, as the other string limits here). */
+const MAX_SETTINGS_SUMMARY = 1_024;
+/** What a summary may not contain: controls, format characters (bidirectional and zero-width), line or paragraph separators,
+ *  lone surrogates. Everything else is printable. */
+const SUMMARY_UNPRINTABLE_RE = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
+/** A sealed secret's name: `app:`, `tool:` or `acct:`, then 1-95 of [a-z0-9:_.-] starting with a letter or digit. */
+const SECRET_NAME_RE = /^(app|tool|acct):[a-z0-9][a-z0-9:_.-]{0,94}$/;
+/** A sealed secret: `s1.` and one or more dot-separated base64url segments. WIDER than SEALED_RE (tokens) on purpose: this
+ *  grammar is permanent once deployed and the object never opens the value, so it accepts today's `s1.<iv>.<ciphertext>`
+ *  form (two segments) as well as a one-segment or a later key-id-carrying form. */
+const SEALED_SECRET_RE = /^s1\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/;
+/** A sealed secret is at most this many characters in total. */
+const MAX_SEALED_SECRET = 16_384;
+/** At most this many `sealed_secrets` rows: a NEW name beyond it is refused; replacing an existing name always fits. */
+const MAX_SEALED_SECRET_ROWS = 256;
 
 const LOCKOUT = {
   passkey: { max: 5, windowMs: 15 * 60_000, lockMs: 15 * 60_000 },
@@ -270,6 +300,54 @@ function cardIndexOpsArg(upserts: unknown, deleteHrefs: unknown): { ups: CardInd
   return { ups, dels: Array.from(deleteHrefs as unknown[], (h) => S2048(h, 'deleteHref')) };
 }
 
+// Schema v6 arguments.
+/** A safe integer of at least `min` (revision numbers and limits). */
+function intArg(v: unknown, what: string, min: number): number {
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < min) throw invalidArg(what);
+  return v;
+}
+/** A settings document: well-formed text of at most MAX_SETTINGS_DOC_BYTES UTF-8 bytes that parses as a JSON object (not an
+ *  array, not null). Nothing else about it is checked. The code-unit count is tested first: UTF-8 is never shorter. */
+function settingsDocArg(v: unknown): string {
+  if (typeof v !== 'string' || v.length === 0 || v.length > MAX_SETTINGS_DOC_BYTES || !v.isWellFormed()
+    || new TextEncoder().encode(v).byteLength > MAX_SETTINGS_DOC_BYTES) throw invalidArg('doc');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(v);
+  } catch {
+    throw invalidArg('doc');
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw invalidArg('doc');
+  return v;
+}
+function summaryArg(v: unknown): string {
+  const s = str(v, 'summary', MAX_SETTINGS_SUMMARY);
+  if (SUMMARY_UNPRINTABLE_RE.test(s)) throw invalidArg('summary');
+  return s;
+}
+function secretNameArg(v: unknown): string {
+  if (typeof v !== 'string' || !SECRET_NAME_RE.test(v)) throw invalidArg('name');
+  return v;
+}
+function sealedSecretArg(v: unknown): string {
+  if (typeof v !== 'string' || v.length > MAX_SEALED_SECRET || !SEALED_SECRET_RE.test(v)) throw invalidArg('sealed');
+  return v;
+}
+/** The scopes of the link scope update: as scopesArg (1-32 scopes, each 1-256 printable ASCII characters without a space;
+ *  returned sorted and de-duplicated), and strictly: a plain array (Array.prototype) whose every index is its own entry, so
+ *  a hole or an inherited entry is refused. */
+function denseScopesArg(v: unknown): string[] {
+  if (!Array.isArray(v) || Object.getPrototypeOf(v) !== Array.prototype || v.length < 1 || v.length > MAX_LINK_SCOPES) throw invalidArg('scopes');
+  const out: string[] = [];
+  for (let i = 0; i < v.length; i++) {
+    if (!Object.hasOwn(v, i)) throw invalidArg('scopes[]');
+    const s: unknown = v[i];
+    if (typeof s !== 'string' || !LINK_SCOPE_RE.test(s)) throw invalidArg('scopes[]');
+    out.push(s);
+  }
+  return [...new Set(out)].sort();
+}
+
 function validateCredential(c: unknown): StoredCredential {
   const x = obj(c, 'credential');
   const id = S512(x.id, 'credential.id');
@@ -346,11 +424,23 @@ function chunks(s: string, size: number): string[] {
 // that writes the row gets the default), and the insert that does nothing on conflict keeps min_reader at 3 (on a v4
 // store it already holds 3), so the v4 code (D4c-0a) still opens the store after a one-step rollback and writes nothing.
 // There is no CHECK constraint: getMailRemoveDefault reads anything other than 'trash' as 'archive'.
+// Schema v6 (Run 2, deploy S1a) is purely additive too: two new tables, `settings_revs` and `sealed_secrets`, each created
+// with CREATE TABLE IF NOT EXISTS and then checked by a { checkTable } step. CREATE ... IF NOT EXISTS silently accepts a
+// pre-existing table of the same name with ANOTHER shape, so the check compares the table's columns (name, declared type,
+// NOT NULL, default, primary-key position, in order) with the exact shape the statement creates and throws on any
+// difference: the whole open then rolls back (no v6 table, the version row not advanced), as any failing step does. Both
+// steps are re-runnable (a v6 store passes the check unchanged). No existing table or row is touched, and the insert that
+// does nothing on conflict keeps min_reader at 3, so the v5 code (D6c) still opens a v6 store after a one-step rollback,
+// writes nothing and never reads the two new tables.
 // (Keep long comments out of the MIGRATIONS literal: test/security/source-scan.test.ts blanks comments to whitespace,
 // and its import regex backtracks steeply over long whitespace runs there.)
 
-/** One migration step: an SQL statement, or a column added only when `pragma_table_info(table)` lacks it. */
-export type MigrationStep = string | { addColumn: [table: string, column: string, decl: string] };
+/** One column as `pragma_table_info` reports it: name, declared type, NOT NULL (0/1), default (SQL text or null), pk position. */
+export type TableColumn = readonly [name: string, type: string, notNull: 0 | 1, dflt: string | null, pk: number];
+/** One migration step: an SQL statement, a column added only when `pragma_table_info(table)` lacks it, or a check that
+ *  `table` exists as a table with exactly `columns` (in order); a check that fails throws, so the open rolls back. */
+export type MigrationStep = string | { addColumn: [table: string, column: string, decl: string] }
+  | { checkTable: [table: string, columns: readonly TableColumn[]] };
 
 export const MIGRATIONS: readonly (readonly MigrationStep[])[] = [
   [
@@ -430,6 +520,16 @@ export const MIGRATIONS: readonly (readonly MigrationStep[])[] = [
     { addColumn: ['control', 'mail_remove_to', "TEXT NOT NULL DEFAULT 'archive'"] },
     `INSERT INTO schema_meta (k, v) VALUES ('min_reader', 3) ON CONFLICT (k) DO NOTHING`,
   ],
+  // v6 (Run 2, deploy S1a): settings revisions and sealed panel secrets, each shape-checked (see "Schema v6" above).
+  [
+    `CREATE TABLE IF NOT EXISTS settings_revs (rev INTEGER PRIMARY KEY, at INTEGER NOT NULL, doc TEXT NOT NULL, summary TEXT NOT NULL,
+      undo_of INTEGER)`,
+    { checkTable: ['settings_revs', [['rev', 'INTEGER', 0, null, 1], ['at', 'INTEGER', 1, null, 0], ['doc', 'TEXT', 1, null, 0],
+      ['summary', 'TEXT', 1, null, 0], ['undo_of', 'INTEGER', 0, null, 0]]] },
+    `CREATE TABLE IF NOT EXISTS sealed_secrets (name TEXT PRIMARY KEY, sealed TEXT NOT NULL, at INTEGER NOT NULL)`,
+    { checkTable: ['sealed_secrets', [['name', 'TEXT', 0, null, 1], ['sealed', 'TEXT', 1, null, 0], ['at', 'INTEGER', 1, null, 0]]] },
+    `INSERT INTO schema_meta (k, v) VALUES ('min_reader', 3) ON CONFLICT (k) DO NOTHING`,
+  ],
 ];
 
 /** The schema version this code expects (exported for tests). */
@@ -449,9 +549,27 @@ function readSchemaMeta(sql: SqlStorage): { version: number; minReader: number }
   return { version, minReader: rawMin ?? version };
 }
 
+/** A { checkTable } step: throws unless `table` is a table whose columns are exactly `expected`, in order. Reads only. */
+function checkTable(sql: SqlStorage, table: string, expected: readonly TableColumn[]): void {
+  if (!SQL_IDENT.test(table)) throw new Error('bridge-state: invalid migration step');
+  const mismatch = (): Error => new Error(`bridge-state: table ${table} has an unexpected shape`);
+  if (sql.exec(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?`, table).toArray().length !== 1) throw mismatch();
+  const got = sql.exec<{ name: string; type: string; notnull: number; dflt_value: string | null; pk: number }>(
+    'SELECT name, type, "notnull", dflt_value, pk FROM pragma_table_info(?) ORDER BY cid', table).toArray();
+  if (got.length !== expected.length) throw mismatch();
+  got.forEach((c, i) => {
+    const [name, type, notNull, dflt, pk] = expected[i]!;
+    if (c.name !== name || c.type !== type || c.notnull !== notNull || c.dflt_value !== dflt || c.pk !== pk) throw mismatch();
+  });
+}
+
 function runStep(sql: SqlStorage, step: MigrationStep): void {
   if (typeof step === 'string') {
     sql.exec(step);
+    return;
+  }
+  if ('checkTable' in step) {
+    checkTable(sql, step.checkTable[0], step.checkTable[1]);
     return;
   }
   const [table, column, decl] = step.addColumn;
@@ -1205,6 +1323,74 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
     });
   }
 
+  /**
+   * The paged, server-side filtered read of the audit trail (S3, GATEWAY-DESIGN decision 109; first and only caller the owner
+   * panel's Activity page, src/auth/owner.ts, which falls back to listAudit while an object still runs older code). `seq` is the
+   * audit table's insertion number (its INTEGER PRIMARY KEY), so "newest first" and "below beforeSeq" are exact and a row is
+   * never seen twice or skipped between pages. One call examines at most 5,000 rows below `beforeSeq` and returns at most
+   * `limit` matches, so its cost is bounded whatever the filter (the table holds at most LIMITS.auditMaxRows rows).
+   * Every comparison is exact (substr and instr, never LIKE, which folds case and treats `_` as a wildcard). A tool column is
+   * `<base>` or `<base>/<called>` (src/mcp/audit.ts); `tool` matches the whole column, the part before the first `/` or the
+   * part after it. `account` `icloud` matches the NULL account. `outcome` is `ok`, `failed` (anything but ok) or one error code.
+   */
+  async auditQuery(filter: { tool: string | null; account: string | null; outcome: string | null }, beforeSeq: number | null,
+    limit: number): Promise<{ rows: (AuditEntry & { seq: number })[]; scannedTo: number | null; scannedToAt: number | null }> {
+    const AUDIT_SCAN_ROWS = 5000;
+    const AUDIT_PAGE_MAX = 100;
+    const f = obj(filter, 'filter');
+    const proto = Object.getPrototypeOf(f) as unknown;
+    if ((proto !== Object.prototype && proto !== null) || Object.keys(f).length !== 3
+      || !Object.hasOwn(f, 'tool') || !Object.hasOwn(f, 'account') || !Object.hasOwn(f, 'outcome')) throw invalidArg('filter');
+    const tool = f.tool === null ? null
+      : keyArg<string>(f.tool, (v) => typeof v === 'string' && /^[a-z][a-z0-9_]{0,40}$/.test(v), 'filter.tool');
+    const account = f.account === null ? null : accountArg(f.account, 'filter.account');
+    const outcome = f.outcome === null ? null
+      : keyArg<string>(f.outcome, (v) => typeof v === 'string' && (v === 'ok' || v === 'failed' || Object.hasOwn(ERROR_MESSAGES, v)), 'filter.outcome');
+    if (beforeSeq !== null && !(Number.isSafeInteger(beforeSeq) && beforeSeq >= 1)) throw invalidArg('beforeSeq');
+    if (!(Number.isSafeInteger(limit) && limit >= 1 && limit <= AUDIT_PAGE_MAX)) throw invalidArg('limit');
+    const where: string[] = [];
+    const binds: unknown[] = [];
+    if (tool !== null) {
+      where.push(`(tool = ? OR (instr(tool, '/') > 0 AND (substr(tool, 1, instr(tool, '/') - 1) = ? OR substr(tool, instr(tool, '/') + 1) = ?)))`);
+      binds.push(tool, tool, tool);
+    }
+    if (account === 'icloud') where.push('account IS NULL');
+    else if (account !== null) { where.push('account = ?'); binds.push(account); }
+    if (outcome === 'ok') where.push(`outcome = 'ok'`);
+    else if (outcome === 'failed') where.push(`outcome != 'ok'`);
+    else if (outcome !== null) { where.push('outcome = ?'); binds.push(outcome); }
+    type AuditRow = { seq: number; at: number; cid: string; tool: string; outcome: string; targets: string; decision: string | null; account: string | null };
+    return this.#tx(() => {
+      this.#pruneRetention(this.#now());
+      const upper = beforeSeq ?? Number.MAX_SAFE_INTEGER;
+      // The window is the (at most) 5,000 newest rows below `upper`; the filter runs over the window only.
+      // One pass over the window: each row carries whether it matches (`hit`) and the window's lowest row number (`lo`); the
+      // outer query keeps the matches and, once, the window's lowest row (so `lo` is known when nothing matches).
+      const cond = where.length === 0 ? '1' : where.join(' AND ');
+      const rowsAndLow = this.#rows<AuditRow & { hit: number; lo: number }>(
+        `SELECT seq, at, cid, tool, outcome, targets, decision, account, hit, lo FROM
+           (SELECT seq, at, cid, tool, outcome, targets, decision, account, CASE WHEN ${cond} THEN 1 ELSE 0 END AS hit, min(seq) OVER () AS lo FROM
+             (SELECT seq, at, cid, tool, outcome, targets, decision, account FROM audit WHERE seq < ? ORDER BY seq DESC LIMIT ?))
+         WHERE hit = 1 OR seq = lo ORDER BY seq DESC LIMIT ?`, ...binds, upper, AUDIT_SCAN_ROWS, limit + 1);
+      const found = rowsAndLow.filter((r) => r.hit === 1).slice(0, limit);
+      // The lowest row examined: the last match when the page filled up, else the lowest row of the window.
+      const lowest = found.length === limit ? found[limit - 1]!.seq : (rowsAndLow[0]?.lo ?? null);
+      // null once the oldest stored row was examined: nothing is left below `lowest`.
+      const more = lowest !== null && this.#first<{ x: number }>('SELECT 1 AS x FROM audit WHERE seq < ? LIMIT 1', lowest) !== undefined;
+      // The time of the row scannedTo names (it need not be a match), so the page can say how far back it searched.
+      const scannedToAt = more ? (this.#first<{ at: number }>('SELECT at FROM audit WHERE seq = ?', lowest)?.at ?? null) : null;
+      return {
+        rows: found.map((r): AuditEntry & { seq: number } => ({
+          seq: r.seq, at: r.at, cid: r.cid, tool: r.tool, outcome: r.outcome as AuditEntry['outcome'],
+          targets: JSON.parse(r.targets) as string[], decision: r.decision,
+          ...(typeof r.account === 'string' ? { account: r.account } : {}),
+        })),
+        scannedTo: more ? lowest : null,
+        scannedToAt,
+      };
+    });
+  }
+
   // ----- backups (previous ICS/VCF, kept 30 days) -----
 
   async putBackup(b: { cid: string; kind: BackupKind; target: string; op: 'update' | 'delete'; body: string } & AccountArg): Promise<number> {
@@ -1421,14 +1607,24 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
     });
   }
 
-  async noteAuthFor(account: string, outcome: 'ok' | 'failed', fingerprint: string): Promise<CircuitState> {
+  async noteAuthFor(account: string, outcome: 'ok' | 'failed' | 'app_rejected', fingerprint: string): Promise<CircuitState> {
     const a = accountArg(account);
-    const o = oneOf(outcome, ['ok', 'failed'] as const, 'outcome');
+    const oa = oneOf(outcome, ['ok', 'failed', 'app_rejected'] as const, 'outcome');
     const fp = S512(fingerprint, 'fingerprint');
     return this.#tx(() => {
       const t = this.#now();
       const row = this.#circuitRow(a);
       if (row === undefined) this.#circuitRoom(a);
+      if (oa === 'app_rejected') {
+        // S2 fix pass: the provider refused the panel app's client credentials. Health only (lastErrorCode and lastErrorAt):
+        // the breaker, its fingerprint and lastOkAt are untouched; a new row starts closed with no fingerprint.
+        this.#sql.exec(`INSERT INTO circuits (account, open, failures, opened_at, fp, last_ok_at, last_error_code, last_error_at)
+          VALUES (?, 0, 0, NULL, NULL, NULL, ?, ?) ON CONFLICT (account) DO UPDATE SET last_error_code = excluded.last_error_code,
+          last_error_at = excluded.last_error_at`, a, 'app_credentials_rejected', t);
+        if (a === LEGACY_STORAGE_ACCOUNT) return circuitOf(this.#control());
+        return row === undefined ? { ...CLOSED } : circuitRowOf(row);
+      }
+      const o: 'ok' | 'failed' = oa;
       const okAt = o === 'ok' ? t : null;
       const errorCode = o === 'failed' ? AUTH_FAILED_CODE : null;
       const errorAt = o === 'failed' ? t : null;
@@ -1670,6 +1866,168 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
       const t = this.#now();
       this.#sql.exec('UPDATE grant_views SET computed_at = ? WHERE grant_id = ? AND config_hash = ?', t, g, r.config_hash);
       return { configHash: r.config_hash, view: r.view_json, at: t };
+    });
+  }
+
+  // ----- schema v6 `settings_revs`: the owner's settings document (Run 2 S1a; no caller yet, first callers S1b) -----
+  // One row per revision; the head is the highest rev (0 when nothing was ever written). Revisions are numbered head + 1 by a
+  // compare-and-set on the head, so they are consecutive; the newest MAX_SETTINGS_REVS are kept. The document is opaque here.
+
+  /** The head revision number (0 when nothing was ever written). */
+  #settingsRev(): number {
+    return this.#first<{ rev: number | null }>('SELECT max(rev) AS rev FROM settings_revs')!.rev ?? 0;
+  }
+
+  async settingsGet(knownRev: number): Promise<SettingsGetResult> {
+    const known = intArg(knownRev, 'knownRev', -1);
+    return this.#tx((): SettingsGetResult => {
+      const rev = this.#settingsRev();
+      if (rev === known) return { rev, unchanged: true };
+      const r = this.#first<{ rev: number; at: number; doc: string }>('SELECT rev, at, doc FROM settings_revs WHERE rev = ?', rev);
+      return r === undefined ? { rev: 0, at: 0, doc: '' } : { rev: r.rev, at: r.at, doc: r.doc };
+    });
+  }
+
+  async settingsApply(expectRev: number, doc: string, summary: string, undoOf: number | null): Promise<SettingsApplyResult> {
+    const expected = intArg(expectRev, 'expectRev', 0);
+    const d = settingsDocArg(doc);
+    const s = summaryArg(summary);
+    const u = undoOf === null ? null : intArg(undoOf, 'undoOf', 1);
+    return this.#tx((): SettingsApplyResult => {
+      const head = this.#settingsRev();
+      if (head !== expected) return { ok: false, rev: head };
+      // An undo names a revision that is still kept (checked after the compare-and-set, so a stale caller sees the conflict).
+      if (u !== null && this.#first('SELECT 1 AS x FROM settings_revs WHERE rev = ?', u) === undefined) throw invalidArg('undoOf');
+      const rev = head + 1;
+      const at = this.#now();
+      this.#sql.exec('INSERT INTO settings_revs (rev, at, doc, summary, undo_of) VALUES (?, ?, ?, ?, ?)', rev, at, d, s, u);
+      // Storage bound: the newest MAX_SETTINGS_REVS rows are kept; older ones go in this same transaction.
+      this.#sql.exec('DELETE FROM settings_revs WHERE rev <= (SELECT rev FROM settings_revs ORDER BY rev DESC LIMIT 1 OFFSET ?)', MAX_SETTINGS_REVS);
+      return { ok: true, rev, at };
+    });
+  }
+
+  async settingsHistory(limit: number, beforeRev: number | null): Promise<SettingsHistoryEntry[]> {
+    const n = intArg(limit, 'limit', 1);
+    if (n > MAX_SETTINGS_REVS) throw invalidArg('limit');
+    const before = beforeRev === null ? null : intArg(beforeRev, 'beforeRev', 0);
+    return this.#tx(() => {
+      // `bytes`: the stored document's UTF-8 length (the store's text encoding), without reading the document out.
+      const cols = 'SELECT rev, at, summary, undo_of, length(CAST(doc AS BLOB)) AS bytes FROM settings_revs';
+      const rows = before === null
+        ? this.#rows<{ rev: number; at: number; summary: string; undo_of: number | null; bytes: number }>(`${cols} ORDER BY rev DESC LIMIT ?`, n)
+        : this.#rows<{ rev: number; at: number; summary: string; undo_of: number | null; bytes: number }>(
+          `${cols} WHERE rev < ? ORDER BY rev DESC LIMIT ?`, before, n);
+      return rows.map((r): SettingsHistoryEntry => ({ rev: r.rev, at: r.at, summary: r.summary, undoOf: r.undo_of, bytes: r.bytes }));
+    });
+  }
+
+  async settingsRevision(rev: number): Promise<SettingsRevision | null> {
+    const v = intArg(rev, 'rev', 0);
+    return this.#tx(() => {
+      const r = this.#first<{ rev: number; at: number; doc: string; summary: string; undo_of: number | null }>(
+        'SELECT rev, at, doc, summary, undo_of FROM settings_revs WHERE rev = ?', v);
+      return r === undefined ? null : { rev: r.rev, at: r.at, doc: r.doc, summary: r.summary, undoOf: r.undo_of };
+    });
+  }
+
+  // ----- schema v6 `sealed_secrets`: panel-entered secrets, stored only sealed (Run 2 S1a; no caller yet, first callers S1b) -----
+  // The object never opens a value and never lists one; at most MAX_SEALED_SECRET_ROWS rows.
+
+  async secretPut(name: string, sealed: string): Promise<SealedSecretInfo> {
+    const n = secretNameArg(name);
+    const s = sealedSecretArg(sealed);
+    return this.#tx((): SealedSecretInfo => {
+      // Storage bound: a new name is refused once MAX_SEALED_SECRET_ROWS rows exist (replacing an existing name always fits).
+      if (this.#first('SELECT 1 AS x FROM sealed_secrets WHERE name = ?', n) === undefined
+        && this.#first<{ n: number }>('SELECT count(*) AS n FROM sealed_secrets')!.n >= MAX_SEALED_SECRET_ROWS) throw new Error('bridge-state: secret store full');
+      const at = this.#now();
+      this.#sql.exec(`INSERT INTO sealed_secrets (name, sealed, at) VALUES (?, ?, ?)
+        ON CONFLICT (name) DO UPDATE SET sealed = excluded.sealed, at = excluded.at`, n, s, at);
+      return { name: n, at };
+    });
+  }
+
+  async secretGet(name: string): Promise<{ sealed: string; at: number } | null> {
+    const n = secretNameArg(name);
+    return this.#tx(() => {
+      const r = this.#first<{ sealed: string; at: number }>('SELECT sealed, at FROM sealed_secrets WHERE name = ?', n);
+      return r === undefined ? null : { sealed: r.sealed, at: r.at };
+    });
+  }
+
+  async secretDelete(name: string): Promise<boolean> {
+    const n = secretNameArg(name);
+    return this.#tx(() => {
+      if (this.#first('SELECT 1 AS x FROM sealed_secrets WHERE name = ?', n) === undefined) return false;
+      this.#sql.exec('DELETE FROM sealed_secrets WHERE name = ?', n);
+      return true;
+    });
+  }
+
+  /** Names and times only, ordered by name; never a sealed value. */
+  async secretList(): Promise<SealedSecretInfo[]> {
+    return this.#tx(() => this.#rows<{ name: string; at: number }>('SELECT name, at FROM sealed_secrets ORDER BY name')
+      .map((r): SealedSecretInfo => ({ name: r.name, at: r.at })));
+  }
+
+  // ----- schema v6 additions over the v4 per-account rows (Run 2 S1a; no caller yet, first callers S1b) -----
+
+  /**
+   * Deletes everything stored for one account other than `icloud` (refused: its rows are the live legacy ones), in ONE
+   * transaction: its `links` row, its `circuits` row, its `card_index2` rows, its quota rows (the per-day `<action>@a:<account>`
+   * keys and the per-minute `imap-logins@a:<account>` key, state-keys accountQuotaKeys) and its cache rows (`c:<account>:…`,
+   * state-keys accountCachePrefix), its idempotency rows (`<tool>:<account>:<key>`, so a re-created id never replays the old
+   * account's stored result) and its sealed secrets (`acct:<account>` and `acct:<account>:…`, exact, so `acct:work2` is not
+   * `work`'s). Audit and backup rows (history), leases and paging cursors are kept.
+   * Returns how many rows of each kind were deleted.
+   */
+  async accountPurge(account: string): Promise<AccountPurgeCounts> {
+    const a = linkAccountArg(account);
+    const quotaKeys = accountQuotaKeys(a);
+    const prefix = accountCachePrefix(a);
+    const inKeys = `key IN (${quotaKeys.map(() => '?').join(', ')})`;
+    // Two bindings, both the account id. `key` starts with `<tool>:<account>:` (exact, case-sensitive; no LIKE).
+    const idemOfAccount = `substr(key, 1, length(tool) + length(?) + 2) = tool || ':' || ? || ':'`;
+    // Sealed secrets are `acct:<account>` or `acct:<account>:<more>`: the name equals the first or starts with the second (the
+    // `:` after the id keeps `work` from matching `work2`; a config account id holds no `:`). Three bindings, the account id.
+    const secretsOfAccount = `(name = 'acct:' || ? OR substr(name, 1, length(?) + 6) = 'acct:' || ? || ':')`;
+    return this.#tx((): AccountPurgeCounts => {
+      const count = (q: string, ...b: unknown[]): number => this.#first<{ n: number }>(q, ...b)!.n;
+      const out: AccountPurgeCounts = {
+        links: count('SELECT count(*) AS n FROM links WHERE account = ?', a),
+        circuits: count('SELECT count(*) AS n FROM circuits WHERE account = ?', a),
+        index: count('SELECT count(*) AS n FROM card_index2 WHERE account = ?', a),
+        quotas: count(`SELECT count(*) AS n FROM quotas WHERE ${inKeys}`, ...quotaKeys),
+        // substr, not LIKE: exact and case-sensitive (LIKE folds ASCII case and treats `_` as a wildcard).
+        cache: count('SELECT count(*) AS n FROM cache WHERE substr(key, 1, ?) = ?', prefix.length, prefix),
+        // An idempotency key is `<tool>:<account>:<key>` for another account and `<tool>:<key>` for `icloud` (idemKeyFor); the
+        // client key (/^[A-Za-z0-9_-]{8,64}$/), the account id and the tool name hold no `:`, so the row's own tool column and
+        // an exact prefix compare match this account's rows and no other (an `icloud` key cannot start with `<account>:`).
+        idempotency: count(`SELECT count(*) AS n FROM idem WHERE ${idemOfAccount}`, a, a),
+        secrets: count(`SELECT count(*) AS n FROM sealed_secrets WHERE ${secretsOfAccount}`, a, a, a),
+      };
+      this.#sql.exec('DELETE FROM links WHERE account = ?', a);
+      this.#sql.exec('DELETE FROM circuits WHERE account = ?', a);
+      this.#sql.exec('DELETE FROM card_index2 WHERE account = ?', a);
+      this.#sql.exec(`DELETE FROM quotas WHERE ${inKeys}`, ...quotaKeys);
+      this.#sql.exec('DELETE FROM cache WHERE substr(key, 1, ?) = ?', prefix.length, prefix);
+      this.#sql.exec(`DELETE FROM idem WHERE ${idemOfAccount}`, a, a);
+      this.#sql.exec(`DELETE FROM sealed_secrets WHERE ${secretsOfAccount}`, a, a, a);
+      return out;
+    });
+  }
+
+  /** Replaces the granted scopes of link `linkId` only while it is still the account's current link; false otherwise. */
+  async linkScopesSet(account: string, linkId: string, scopes: string[]): Promise<boolean> {
+    const a = linkAccountArg(account);
+    const id = linkIdArg(linkId);
+    const sc = denseScopesArg(scopes);
+    return this.#tx(() => {
+      const r = this.#first<{ link_id: string }>('SELECT link_id FROM links WHERE account = ?', a);
+      if (r === undefined || r.link_id !== id) return false;
+      this.#sql.exec('UPDATE links SET scopes = ?, updated_at = ? WHERE account = ?', JSON.stringify(sc), this.#now(), a);
+      return true;
     });
   }
 }

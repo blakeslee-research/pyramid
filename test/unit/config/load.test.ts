@@ -287,8 +287,19 @@ describe('one case per issue code', () => {
   it('covers every issue code', () => {
     expect([...CONFIG_ISSUE_CODES].sort()).toEqual(['account_id_duplicate', 'account_id_invalid', 'auth_kind_mismatch', 'config_invalid',
       'connector_category_mismatch', 'connector_settings_invalid', 'connector_unknown', 'fanout_cap_invalid', 'host_forbidden', 'host_invalid',
-      'legacy_env_restricting', 'oauth_app_invalid', 'oauth_app_unknown', 'ops_unsupported', 'policy_invalid', 'secret_missing',
-      'secret_name_invalid', 'secret_reserved', 'tag_undeclared', 'tags_invalid']);
+      'legacy_env_restricting', 'oauth_app_invalid', 'oauth_app_unknown', 'ops_unsupported', 'panel_id_conflict', 'policy_invalid',
+      'secret_missing', 'secret_name_invalid', 'secret_reserved', 'settings_section_unreadable', 'settings_unavailable', 'tag_undeclared',
+      'tags_invalid']);
+    // The three Run 2 codes are raised only by the panel overlay (test/unit/config/overlay.test.ts); a file never raises them.
+  });
+
+  it('every account of the file or the environment has source "env", and with no stored settings panelRev is null', () => {
+    const m = build(WORKED_EXAMPLE);
+    expect(m.accounts.every((a) => a.source === 'env')).toBe(true);
+    expect(m.panelRev).toBeNull();
+    const s = build({ version: 1, tags: {}, accounts: [] }, cleanEnv({ MAIL_ADDRESS: 'owner@icloud.com' }));
+    expect(s.accounts.map((a) => [a.id, a.source])).toEqual([['icloud', 'env']]);
+    expect(s.panelRev).toBeNull();
   });
 });
 
@@ -614,6 +625,9 @@ describe('getGatewayConfigFor (P2): the model of a given Config, sharing the mem
     expect(b).not.toBe(a);
     expect(b).toEqual(a);
     expect(getGatewayConfigFor(env, other)).toBe(b);
+    // Run 2 (S2): one memo entry per Config object (the deployment Config and each settings overlay alternate per
+    // request), so building `b` did not evict `a`.
+    expect(getGatewayConfigFor(env, getConfig(env))).toBe(a);
   });
 
   it('derives the accounts from the Config it is given', () => {

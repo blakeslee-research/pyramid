@@ -6,7 +6,9 @@
 //    (nothing is sent, no draft is saved, nothing is written upstream);
 //  - the effective policy is read-only → disabled{read_only}.
 // The model is derived from the SAME `Config` the service holds (getGatewayConfigFor), so a service built from a parsed
-// test Config sees that Config's accounts. Logs carry only a reason and an error's constructor name, never a value.
+// test Config sees that Config's accounts. On /mcp that Config is the request's settings overlay (withSettings, Run 2
+// S2), so panel accounts, the panel's iCloud switches and its policy are read here with no change to this function.
+// Logs carry only a reason and an error's constructor name, never a value.
 import type { Config } from '../core/config';
 import type { Env } from '../core/env';
 import { BridgeError } from '../core/errors';

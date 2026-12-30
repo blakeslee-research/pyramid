@@ -348,7 +348,20 @@ interface RouteSpecBase {
    *  encoded_slash_class). At request time every `%2F` must lie inside the raw text of a listed capture of the matched
    *  route, else path_encoded_separator as without it; never `%2f`, `%2E`, `%5C` or `%25`. */
   readonly encodedSlash?: readonly string[];
+  /**
+   * S2 (the reviewed bearer write rule): the body a write route of a `bearer` endpoint carries, which alone fixes the
+   * request's content type (a bearer route lists no caller header, so a connector can never choose one):
+   *  - 'json': a JSON object, sent as `application/json`;
+   *  - 'mime-base64': base64 text of an RFC 5322 message, sent as `text/plain` (Graph's MIME form);
+   *  - 'empty': no body at all (a zero-length body is refused unless the route says 'empty').
+   * Required on every POST and PATCH route of a bearer endpoint (compile problem body_type_missing), refused on every
+   * other route (body_type_unexpected); a bearer POST or PATCH also needs `class: 'write'` and an `inspect`
+   * (write_route_uninspected), and PUT and DELETE never compile on a bearer endpoint (bearer_method_forbidden).
+   */
+  readonly bodyType?: RouteBodyType;
 }
+/** S2: the closed body kinds of a bearer write route (RouteSpecBase.bodyType). */
+export type RouteBodyType = 'json' | 'mime-base64' | 'empty';
 /**
  * P4c amendment A6 (route `conditional`, SEC-76/SEC-108): the precondition header a write route must carry, stated in
  * the declaration so a reader sees "this route can only create" rather than deducing it. 'create': the request carries
@@ -679,6 +692,25 @@ export interface InspectionContext {
   readonly resolved: ReadonlySet<string>;
   /** sha-256 (hex) of every message ctx.compose produced in this call. */
   readonly composed: ReadonlySet<string>;
+  /**
+   * S2: true exactly when `bytes` equal, byte for byte, a `draft`-mode message ctx.compose produced in this call (a
+   * send-mode message, another call's message or any other bytes: false). Pure and synchronous. Optional in the type so
+   * that inspectors and tests of other categories need not supply it; an inspector that needs it treats its absence as
+   * false (fail closed). The core (inspect.ts runInspector) always supplies it.
+   */
+  composedDraft?(bytes: Uint8Array): boolean;
+  /**
+   * S2: true exactly when `id` equals a thread reference recorded in this call (the value a connector's `threadRef`
+   * returned through the checked connector). Optional and fail closed, as `composedDraft`.
+   */
+  threadRefOk?(id: string): boolean;
+  /**
+   * S2: true exactly when `id` equals a message LocalId the category recorded as a write target in this call
+   * (CallContext.recordWriteTargets). PRESENT ONLY when the call state records write targets (a REST mail call's always
+   * does: RestCallStateView). Fail closed: the flag, move, modify and trash inspectors refuse every request when it is
+   * absent (S2 fix pass, ruling 1).
+   */
+  targetOk?(id: string): boolean;
 }
 export type InspectorRefusal = 'participant_mismatch' | 'forbidden_field' | 'forbidden_destination' | 'body_mismatch' | 'unparseable';
 export type InspectorVerdict = { readonly ok: true } | { readonly ok: false; readonly reason: InspectorRefusal };
@@ -937,8 +969,9 @@ export interface ToolLog {
 export type ToolLogLevel = 'info' | 'warn' | 'error';
 /** D6a: the event of a ToolLog line (src/core/log.ts LogEvent, the two a category operation writes). */
 export type ToolLogEvent = 'gate' | 'upstream';
-/** D6a: the `upstream` field (src/core/log.ts LogFields.upstream, the four services a category operation names). */
-export type ToolLogUpstream = 'imap' | 'smtp' | 'caldav' | 'carddav';
+/** D6a: the `upstream` field (src/core/log.ts LogFields.upstream, the services a category operation names). S2 adds
+ *  `graph` and `gmail` (a REST mail account's `sent` line names its provider). */
+export type ToolLogUpstream = 'imap' | 'smtp' | 'caldav' | 'carddav' | 'graph' | 'gmail';
 /** D6a: why a gate refused (core/gate.ts AttendeeGate and CalendarWriteCheck reasons, ical-map's participant_mismatch). */
 export type ToolLogGateRefusal =
   | 'participants_not_allowlisted' | 'organizer_not_allowlisted' | 'draft_only' | 'shared_calendar' | 'participant_mismatch';
@@ -1025,6 +1058,24 @@ export interface CallContext<Cap extends string> {
   releaseOnce(purpose: 'sent-append', key: string): Promise<void>;
   /** Amendment B3: the manifest's capabilities evaluated inside this call (IMAP: from the call's session, no command). */
   liveCapabilities(): Promise<ReadonlySet<Cap>>;
+  /**
+   * S2 (REST writes): records, in the call state the handles hand the write inspectors, what the category itself decided
+   * this call may change: the message LocalIds it asks the connector to update and the container LocalId it resolved as
+   * their destination (null: none). The move and label inspectors then accept a write only for a recorded message and
+   * only into a recorded destination (src/gateway/inspectors/rest-mail.ts). A write call only (internal{read_session}
+   * otherwise); malformed input → internal{gate_mismatch}; may be called more than once (the records accumulate, bounded).
+   * Optional: the contexts of other categories and the test fakes have none (a REST call without it records nothing, so
+   * its inspectors refuse every update route: fail closed).
+   */
+  recordWriteTargets?(t: WriteTargets): void;
+}
+
+/** S2: what CallContext.recordWriteTargets records (plain data; copied by the core). */
+export interface WriteTargets {
+  /** The connector's message LocalIds the category asks to change, in its order. */
+  readonly messages: readonly string[];
+  /** The container LocalId the category resolved as their destination, or null (a flag change). */
+  readonly destination: string | null;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

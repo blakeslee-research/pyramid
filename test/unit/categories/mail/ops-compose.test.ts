@@ -27,7 +27,7 @@ vi.mock('../../../../src/config/binding-policy', async (importOriginal) => {
 import { requireBindingPolicy } from '../../../../src/config/binding-policy';
 import { normalizeAddress } from '../../../../src/core/address';
 import { BridgeError } from '../../../../src/core/errors';
-import { decodeMessageId, encodeMessageId } from '../../../../src/core/ids';
+import { decodeMessageId, encodeM365MessageId, encodeMessageId } from '../../../../src/core/ids';
 import { LIMITS } from '../../../../src/core/limits';
 import type { EffectivePolicy } from '../../../../src/core/policy';
 import type { ComposeRequest as ToolComposeRequest } from '../../../../src/core/services';
@@ -765,5 +765,108 @@ describe('the operations equal the old service on the same transcripts (DO calls
     ops.h.connector.assertDone();
     expect(plain(ops.out)).toEqual(plain(today.out));
     expect(effects(ops.h)).toEqual(effects(today.h));
+  });
+});
+
+// =====================================================================================================================
+// Part 3 (S2): REST bindings, the trailing MailRestBinding (absent above: iCloud, unchanged)
+
+describe('REST bindings: the trailing MailRestBinding', () => {
+  const GRAPH = { upstream: 'graph', sentCopy: 'server' } as const;
+  const GMAIL = { upstream: 'gmail', sentCopy: 'server' } as const;
+  const GID = 'AAMkAGI2THVSAAA';
+  const HEX = '18c2f0a1b2c3d4e5';
+  const THREAD = '18c2f0a1b2c3d4ff';
+  const STATUS: MailComposeArgs = { to: [FRIEND], subject: 'Status', body: 'All good.' };
+  const sentLine = (upstream: 'graph' | 'gmail'): Call => ['log.info', 'upstream', { cid: CID, upstream, reason: 'sent', count: 1 }];
+
+  async function restSend(req: MailComposeArgs, rest: typeof GRAPH | typeof GMAIL, conn: FakeConnectorScript = {}, ctx: FakeContextScript = {}) {
+    const s = setup(conn, ctx);
+    const out = await settle(mailSend(s.ctx, s.conn, req, rest));
+    return { ...s, out };
+  }
+  async function restDraft(req: MailComposeArgs, rest: typeof GRAPH | typeof GMAIL, conn: FakeConnectorScript = {}, ctx: FakeContextScript = {}) {
+    const s = setup(conn, ctx);
+    const out = await settle(mailDraft(s.ctx, s.conn, req, rest));
+    return { ...s, out };
+  }
+
+  it('Graph send: no listing first, the recipe accepted (not confirmed), no Sent copy, sentCopySaved null, the sent line names graph', async () => {
+    const r = await restSend(STATUS, GRAPH, { omit: ['threadRef'] }, { send: { confirmed: false } });
+    const [m] = r.ctx.composed;
+    expect(r.log.calls).toEqual([
+      ['ctx.compose', 'send', { to: [FRIEND], subject: 'Status', body: 'All good.' }],
+      ['ctx.quotaAllows', 'send', 1],
+      ['ctx.outbound', { kind: 'email', recipients: [FRIEND] }],
+      ['ctx.send', { message: m }],
+      sentLine('graph'),
+    ]);
+    expect(valueOf(r.out)).toEqual({
+      disposition: 'sent', gate: { decision: 'send', recipients: [FRIEND] }, messageIdHeader: FAKE_MESSAGE_ID, draftId: null, sentCopySaved: null,
+    });
+  });
+
+  it('Gmail send: confirmed → sentCopySaved true, the sent line names gmail; no claim, no append', async () => {
+    const r = await restSend(STATUS, GMAIL, {}, { send: { confirmed: true } });
+    expect(r.log.names()).toEqual(['ctx.compose', 'ctx.quotaAllows', 'ctx.outbound', 'ctx.send', 'log.info']);
+    expect(r.log.calls[4]).toEqual(sentLine('gmail'));
+    expect(valueOf(r.out)).toMatchObject({ disposition: 'sent', sentCopySaved: true });
+  });
+
+  it('Gmail reply: the original (legacy mg1. id decoded), then its thread, which ctx.send carries', async () => {
+    const r = await restSend({ to: [], subject: '', body: 'Yes!', reply: { id: `mg1.${HEX}` } }, GMAIL, { threadRef: THREAD }, { send: { confirmed: true } });
+    const [m] = r.ctx.composed;
+    expect(r.log.calls.slice(0, 3)).toEqual([
+      ['conn.fetchMessage', HEX, { mode: 'original', field: 'replyToId' }],
+      ['conn.threadRef', HEX],
+      ['ctx.compose', 'send', { to: [], subject: '', body: 'Yes!', reply: await parsedOriginal(ORIGINAL_RAW) }],
+    ]);
+    expect(r.log.calls).toContainEqual(['ctx.send', { message: m, threadRef: THREAD }]);
+  });
+
+  it('Gmail reply to a recipient outside the allowlist: the draft joins the thread (MailAppendOptions.threadRef), draftId mg1.', async () => {
+    const r = await restSend({ to: [STRANGER], subject: 'Re', body: 'x', reply: { id: `mg1.${HEX}` } }, GMAIL, { threadRef: THREAD, saveDraft: { local: 'abcdef0123' as LocalId } });
+    const draft = r.ctx.composed[1];
+    expect(r.log.calls).toContainEqual(['conn.saveDraft', draft, { container: { local: DRAFTS.local }, threadRef: THREAD }]);
+    expect(r.log.names()).not.toContain('ctx.send');
+    expect(valueOf(r.out)).toMatchObject({ disposition: 'draft', draftId: 'mg1.abcdef0123', sentCopySaved: null });
+  });
+
+  it('a forward never asks for a thread; a Graph reply has no threadRef to ask (the connector lacks it)', async () => {
+    const fwd = await restSend({ to: [FRIEND], subject: 'Fwd', body: 'see below', forward: { id: `mg1.${HEX}` } }, GMAIL, { threadRef: THREAD });
+    expect(fwd.log.names()).not.toContain('conn.threadRef');
+    const graph = await restSend({ to: [], subject: '', body: 'ok', reply: { id: encodeM365MessageId(GID) } }, GRAPH, { omit: ['threadRef'] }, { send: { confirmed: false } });
+    expect(graph.log.calls[0]).toEqual(['conn.fetchMessage', GID, { mode: 'original', field: 'replyToId' }]);
+    expect(graph.log.names()).not.toContain('conn.threadRef');
+  });
+
+  it('an unknown REST outcome keeps the recipe\'s own hint (the iCloud Sent-copy hint does not apply)', async () => {
+    const r = await restSend(STATUS, GRAPH, { omit: ['threadRef'] }, { send: fails('outcome_unknown', { reason: 'm365_write_unknown', hint: 'the recipe hint' }) });
+    expect(errorOf(r.out)).toEqual({ code: 'outcome_unknown', detail: { reason: 'm365_write_unknown', hint: 'the recipe hint' } });
+    expect(r.log.names()).toEqual(['ctx.compose', 'ctx.quotaAllows', 'ctx.outbound', 'ctx.send']);
+  });
+
+  it('drafts: the legacy REST id of the saved draft (Graph mo1., Gmail mg1.); null when the local cannot form one', async () => {
+    const g = await restDraft(PLAN, GRAPH, { omit: ['threadRef'], saveDraft: { local: GID as LocalId } });
+    expect(valueOf(g.out).draftId).toBe(encodeM365MessageId(GID));
+    expect(g.log.calls).toEqual([
+      RESOLVE_DRAFTS,
+      ['ctx.compose', 'draft', { to: [FRIEND], subject: 'Plan', body: 'Draft body' }],
+      RESOLVE_DRAFTS,
+      ['ctx.quota', 'drafts', 1],
+      ['conn.saveDraft', g.ctx.composed[0], D(DRAFTS.local)],
+    ]);
+    const m = await restDraft(PLAN, GMAIL, { saveDraft: { local: HEX as LocalId } });
+    expect(valueOf(m.out).draftId).toBe(`mg1.${HEX}`);
+    const bad = await restDraft(PLAN, GMAIL, { saveDraft: { local: 'NOT-HEX' as LocalId } });
+    expect(valueOf(bad.out).draftId).toBeNull();
+  });
+
+  it('a malformed legacy id is invalid_input{field} before the original is fetched', async () => {
+    const r = await restDraft({ to: [], subject: '', body: 'x', reply: { id: 'm1.not-rest' } }, GMAIL);
+    expect(errorOf(r.out)).toEqual({ code: 'invalid_input', detail: { field: 'replyToId' } });
+    expect(r.log.calls).toEqual([RESOLVE_DRAFTS]);
+    const f = await restDraft({ to: [FRIEND], subject: '', body: 'x', forward: { id: `mg1.${HEX}` } }, GRAPH, { omit: ['threadRef'] });
+    expect(errorOf(f.out)).toEqual({ code: 'invalid_input', detail: { field: 'forwardId' } });
   });
 });

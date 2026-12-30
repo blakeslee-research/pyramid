@@ -145,5 +145,5 @@ async function setupVerify(req: Request, env: Env, deps: AppDeps, scope: Request
     log.error('internal_error', { cid, route: '/setup/verify', reason: 'grant_revoke_failed', errName: errName(e) });
   }
   const session = await createOwnerSession(deps);
-  return jsonResponse(200, { redirectTo: `/owner?notice=${notice}` }, { 'Set-Cookie': session.setCookie });
+  return jsonResponse(200, { redirectTo: `/owner/security?notice=${notice}` }, { 'Set-Cookie': session.setCookie });
 }

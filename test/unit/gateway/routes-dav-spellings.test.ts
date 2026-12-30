@@ -28,7 +28,9 @@ import { bindSettings, type BoundChecker, type CheckResult, checkRequest, compil
 import { isWellFormed } from '../../../src/core/intrinsics';
 import { caldav } from '../../../src/connectors/caldav/manifest';
 import { gmailMail } from '../../../src/connectors/gmail-mail/manifest';
+import { gmailMail as gmailMailS1a } from '../../fixtures/frozen/gmail-mail-manifest-s1a';
 import { graphMail } from '../../../src/connectors/graph-mail/manifest';
+import { graphMail as graphMailS1a } from '../../fixtures/frozen/graph-mail-manifest-s1a';
 import { icloudCalendar } from '../../../src/connectors/icloud-calendar/manifest';
 import { icloudContacts } from '../../../src/connectors/icloud-contacts/manifest';
 import { recordedRequests } from './recording';
@@ -61,6 +63,13 @@ const BEDS = {
   graph: bed(graphMail as ConnectorManifestDecl),
   gmail: bed(gmailMail as ConnectorManifestDecl),
 } as const;
+
+/**
+ * The five declarations as they were at the committed S1a checker (6ed6358): the Graph and Gmail declarations are the frozen
+ * copies (test/fixtures/frozen), since step S2 gave the live ones write routes, which changed the corpus (not the checker's
+ * answers on the old requests). The pinned digest below is of THIS corpus.
+ */
+const BEDS_S1A = { ...BEDS, graph: bed(graphMailS1a as ConnectorManifestDecl), gmail: bed(gmailMailS1a as ConnectorManifestDecl) } as const;
 
 /** The request a well-behaved connector would make on route `r` for `path`: today's header values, a body when allowed. */
 function requestFor(r: RouteLike, path: string, headers?: Record<string, string>): Record<string, unknown> {
@@ -141,9 +150,9 @@ const ETAGS: readonly string[] = [
 ];
 
 /** The corpus: every check the equivalence pin covers, in a fixed order, as `<label>\t<outcome>` lines. */
-function corpus(check: (checker: BoundChecker, endpoint: string, req: unknown) => CheckResult): string[] {
+function corpus(check: (checker: BoundChecker, endpoint: string, req: unknown) => CheckResult, beds: typeof BEDS = BEDS_S1A): string[] {
   const out: string[] = [];
-  for (const [name, b] of Object.entries(BEDS) as [keyof typeof BEDS, Bed][]) {
+  for (const [name, b] of Object.entries(beds) as [keyof typeof BEDS, Bed][]) {
     for (const s of SEGMENTS) {
       for (const path of SHAPES[name](s)) {
         for (const ep of b.endpoints) {
@@ -178,8 +187,8 @@ function corpus(check: (checker: BoundChecker, endpoint: string, req: unknown) =
     }
   }
   const ENDPOINT: Readonly<Record<string, [Bed, string] | undefined>> = {
-    'icloud-calendar': [BEDS.calendar, 'caldav'], 'icloud-contacts': [BEDS.contacts, 'carddav'], 'graph-mail': [BEDS.graph, 'graph'],
-    'gmail-mail': [BEDS.gmail, 'gmail'],
+    'icloud-calendar': [BEDS.calendar, 'caldav'], 'icloud-contacts': [BEDS.contacts, 'carddav'], 'graph-mail': [beds.graph, 'graph'],
+    'gmail-mail': [beds.gmail, 'gmail'],
   };
   for (const q of recordedRequests()) {
     const at = ENDPOINT[q.decl];
@@ -205,6 +214,10 @@ async function digest(lines: readonly string[]): Promise<string> {
 /** Pinned from the committed checker (src/gateway/routes.ts at git HEAD, blob sha256 2f40df6c…a5691, before the option
  *  existed), by running this corpus against it. */
 const PINNED = { checks: 25_799, accepted: 1_862, digest: 'aa23afb4a43d13b22f4097b295fbe6d3fb7c0e2f45aab07edc221732392d6163' };
+/** Pinned at S2 from the S2 checker over the live declarations (see the test that uses it). */
+// Re-pinned in the S2 fix pass (finding C-4): folder-get no longer accepts a lowercase word, so the 8 recorded
+// well-known reads are no longer accepted under folder-get (was accepted 1,899, digest b778c9aa…6a6e).
+const PINNED_LIVE = { checks: 28_715, accepted: 1_891, digest: '6d403abca00f4b60efe4d30027c0666ab79cd2560105c5cde5263892de7128b3' };
 
 // =====================================================================================================================
 describe('A. without the option the checker answers exactly as the committed one', () => {
@@ -212,6 +225,14 @@ describe('A. without the option the checker answers exactly as the committed one
     const lines = corpus((c, e, r) => checkRequest(c, e, r));
     const accepted = lines.filter((l) => l.includes('\t{"ok":true')).length;
     expect({ checks: lines.length, accepted, digest: await digest(lines) }).toEqual(PINNED);
+  });
+
+  // Pinned at S2 from THIS checker (not from a committed one: the S1a checker cannot compile the live write routes). It guards
+  // the live declarations from here on; the test above is what ties the checker to the committed one.
+  it('the corpus over the live declarations (with the S2 write routes) is stable', async () => {
+    const lines = corpus((c, e, r) => checkRequest(c, e, r), BEDS);
+    const accepted = lines.filter((l) => l.includes('\t{"ok":true')).length;
+    expect({ checks: lines.length, accepted, digest: await digest(lines) }).toEqual(PINNED_LIVE);
   });
 });
 
@@ -1067,7 +1088,8 @@ describe('D. the entity tag (R5): only if-match, only U+00A0 to U+00FF beyond to
 // =====================================================================================================================
 describe('E. nothing else moves', () => {
   it('bearer declarations ignore the option entirely (encoded slashes, sibling routes and dot-like ids included)', () => {
-    const lines = (legacy: boolean): string[] => corpus((c, e, r) => checkRequest(c, e, r, {}, legacy ? LEGACY : undefined))
+    // The LIVE declarations (with the S2 write routes), not the frozen S1a ones.
+    const lines = (legacy: boolean): string[] => corpus((c, e, r) => checkRequest(c, e, r, {}, legacy ? LEGACY : undefined), BEDS)
       .filter((l) => l.startsWith('graph-mail ') || l.startsWith('gmail-mail '));
     const off = lines(false);
     expect(off.length).toBeGreaterThan(2_000);

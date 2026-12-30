@@ -7,7 +7,7 @@ Every item has an **Expected** result and a line for what you **Observed**. Fill
 ## Before you start
 
 - **Use test data.** Several checks move, edit and delete things. Create a throw-away mail folder, a test calendar (and a second one that you share with another account of yours), and a few disposable contacts. Do not use irreplaceable items.
-- **Two extra addresses help:** one address you control that is **not** on `OUTBOUND_ALLOWLIST` (to prove nothing is sent there), and one that **is** allowlisted. The shipped allowlist is empty; for items 4.9 and 5.4 add your own address (and the second one) to it and deploy.
+- **Two extra addresses help:** one address you control that is **not** on the send allowlist (to prove nothing is sent there), and one that **is** allowlisted. A new deployment's allowlist is empty; for items 4.9 and 5.4 add your own address (and the second one) to it on the owner panel's **Policy** page (it asks for your passkey; no deploy is needed).
 - **Where the checks run.** You call tools by asking Claude (chat first, then Duet) in plain language, for example *"call mail_list_folders"*. Use a session with this connector and **no other network-capable tools** (see the warning in [SECURITY.md](SECURITY.md)).
 - **Watch the logs.** Keep `pnpm exec wrangler tail` open in a terminal from section 3 on.
 - **Never paste** the app-specific password, setup token or client secret into a chat. Whenever an item says "change the secret", do it in your own terminal.
@@ -65,13 +65,13 @@ Source of the **Expected** results: the route table and the edge guard in the de
 
 - [ ] **2.1 Enroll the first passkey** (also settles U-12: the WebAuthn library on the Workers runtime)
   - **Do:** follow [DEPLOY.md](DEPLOY.md) step 10.
-  - **Expected:** your browser asks for your biometric or PIN; enrollment succeeds and you land on `/owner` with the notice "Passkey enrolled. Add a second passkey now…".
+  - **Expected:** your browser asks for your biometric or PIN; enrollment succeeds and you land on the Security page (`/owner/security`) with the notice "Passkey enrolled. Add a second passkey now…".
   - **If it fails:** "The setup token is wrong." with the right token means the token is missing, weak (look for `setup_token_weak` on the owner page later, or a `setup` log line with that reason) or already used; set a new one with `openssl rand -base64 36`. "The passkey prompt was cancelled or failed." straight away means the authenticator cannot create a discoverable passkey; use another one. An error after a successful browser prompt points to the WebAuthn library on the runtime (U-12). Its fallback is a code change (WebCrypto verification); report it.
   - Observed: ______________________________
 
 - [ ] **2.2 Enroll a second passkey**
-  - **Do:** on `/owner`, **Add a passkey** on a different authenticator. Then **Sign out** and sign in again with each passkey in turn.
-  - **Expected:** both sign in; the owner page lists two passkeys, each with a **Delete** button, and the one-passkey warning is gone. With only one passkey there is no **Delete** button.
+  - **Do:** on the Security page (`/owner/security`), **Add a passkey** on a different authenticator. Then **Sign out** and sign in again with each passkey in turn.
+  - **Expected:** both sign in; the Security page lists two passkeys, each with a **Delete** button, and the one-passkey warning is gone. With only one passkey there is no **Delete** button.
   - **If it fails:** keep one working passkey; delete nothing until both work.
   - Observed: ______________________________
 
@@ -88,7 +88,7 @@ Source of the **Expected** results: the route table and the edge guard in the de
   - Observed: ______________________________
 
 - [ ] **2.5 Kill switch toggles** (the 503 itself is checked in 7.3, because your own IP gets 403 before the kill switch matters)
-  - **Do:** on `/owner`, kill switch **Turn ON** and confirm; check the page shows it on; then **Turn off**.
+  - **Do:** on the Overview page (`/owner`), kill switch **Turn ON** and confirm; check the page shows it on; then **Turn off**.
   - **Expected:** the state changes and persists across reloads; the owner page keeps working while it is on.
   - **If it fails:** use the hard switch (`BRIDGE_DISABLED`) and report.
   - Observed: ______________________________
@@ -100,7 +100,7 @@ Source of the **Expected** results: the route table and the edge guard in the de
   - Observed: ______________________________
 
 - [ ] **2.7 A resubmitted owner form changes nothing (409)**
-  - **Do:** on `/owner`, click **Create OAuth client** and confirm (this is also step 3.1, so store the id and secret now). On the "OAuth client created" page, reload and confirm the browser's resubmission prompt.
+  - **Do:** on the Security page (`/owner/security`), click **Create OAuth client** and confirm (this is also step 3.1, so store the id and secret now). On the "OAuth client created" page, reload and confirm the browser's resubmission prompt.
   - **Expected:** a 409 page: "This owner form was already submitted, so nothing was changed this time. If you just created or rotated the OAuth client, the client ID and secret you were shown are still the current ones. …". No new secret is shown; the owner page still shows the same client ID.
   - **If it fails:** a second client created by the reload: report it, and use the newest id and secret.
   - Observed: ______________________________
@@ -109,7 +109,7 @@ Source of the **Expected** results: the route table and the edge guard in the de
 
 - [ ] **3.1 Create the OAuth client and arm** (prerequisite for U-1)
   - **Do:** [DEPLOY.md](DEPLOY.md) steps 11 and 12 (`own` mode): **Create OAuth client** (done in 2.7), store the id and secret in a password manager, **Connect Claude now**.
-  - **Expected:** id and secret shown once; the owner page shows "Armed until …", about 10 minutes ahead.
+  - **Expected:** id and secret shown once; the Overview page shows "Armed until …", about 10 minutes ahead.
   - **If it fails:** report it.
   - Observed: ______________________________
 
@@ -141,7 +141,7 @@ Source of the **Expected** results: the route table and the edge guard in the de
 
 - [ ] **3.6 Token exchange works with the client secret** (SEC-12)
   - **Do:** arm, connect again, then from Claude call `account_info`.
-  - **Expected:** a result. The owner page lists **one** grant (a new connection replaces the previous one).
+  - **Expected:** a result. The Security page lists **one** grant (a new connection replaces the previous one).
   - **If it fails:** 401 `invalid_client` at `/token` means a wrong id or secret (rotate and re-add); 401 `invalid_token` on `/mcp` means a client mismatch.
   - Observed: ______________________________
 
@@ -162,7 +162,7 @@ Use test messages. "Ask Claude" means ask in plain language; the tool name is in
     1. First check `MAIL_ADDRESS` is your iCloud Mail address.
     2. Set `IMAP_USERNAME` to the part before the @ and deploy; try once.
     3. If it still fails, store the password again **without hyphens** (`pnpm exec wrangler secret put APPLE_APP_PASSWORD`) and try once.
-    After three failures in a row the circuit breaker opens (`circuit_open`); storing a new password closes it, otherwise click **Reset** on `/owner`. Do not try more than this: each failure is a real login attempt against Apple. Record which combination works.
+    After three failures in a row the circuit breaker opens (`circuit_open`); storing a new password closes it, otherwise click **Reset** on the Overview page (`/owner`). Do not try more than this: each failure is a real login attempt against Apple. Record which combination works.
   - Observed (hyphens? full address or local part?): ______________________________
 
 - [ ] **4.0b Calendar and contacts login: the DAV username** (U-20)
@@ -220,7 +220,7 @@ Use test messages. "Ask Claude" means ask in plain language; the tool name is in
   - Observed: ______________________________
 
 - [ ] **4.9 Send to yourself** (`mail_send`)
-  - **Do:** add your own address to `OUTBOUND_ALLOWLIST`, deploy, then send a message to it.
+  - **Do:** add your own address to the send allowlist on the **Policy** page (passkey), then send a message to it.
   - **Expected:** `disposition: "sent"`, `outcome: "Sent."`; the mail arrives **exactly once**; **one** copy appears in Sent, marked read (`sentCopySaved: true`).
   - **If it fails:** no copy in Sent (`sentCopySaved: false`) or a duplicate: record it (iCloud does not reliably save sent mail; the bridge saves the copy itself). An SMTP login refused with `upstream_auth_failed` while reading works points to `MAIL_ADDRESS`.
   - Observed: ______________________________
@@ -309,8 +309,8 @@ Use a test calendar, and a second calendar that you share with another person or
   - **If it fails:** report it.
   - Observed: ______________________________
 
-- [ ] **5.7 The backup appears on `/owner` and re-imports**
-  - **Do:** update one test event and delete another (scope `all`). Sign in to `/owner`, find the backups, **Download** them, and import the `.ics` files into Calendar.
+- [ ] **5.7 The backup appears on the Activity page and re-imports**
+  - **Do:** update one test event and delete another (scope `all`). Sign in to `/owner/activity`, find the backups (under **Backups**), **Download** them, and import the `.ics` files into Calendar.
   - **Expected:** one backup per overwrite or delete (matching `backupId` in the tool result and `b<id>` in the audit row); the files are named `backup-<id>.ics`; importing restores the previous version. `usageToday.deletes` went up by one for the scope-`all` delete. The storage line under the backups shows the count and bytes.
   - **If it fails:** a missing backup is a failure of the safety net; stop deleting and report.
   - Observed: ______________________________
@@ -343,7 +343,7 @@ Use a test calendar, and a second calendar that you share with another person or
 - [ ] **5.9 After the calendar update: everything as before, nothing refused** (all calendar tools; SEC-76, SEC-86, SEC-108)
   - **Why:** since D4c-calendar ([DEPLOY.md section 23](DEPLOY.md#23-updating-a-live-deployment-d4c-calendar-calendar-category-enforcing)) the calendar tools run on the connector layer, and the request checker refuses calendar requests outside its declared list instead of only logging them. Nothing you see should change, apart from the rare refusals that DEPLOY.md section 23 lists under "What changes for the caller" (a cached home of another shape, an id or calendar name the guards refuse, a redirected write, a C1 control in an entity tag, an event body with a hidden line break before an attendee line, a line over 100 parameters or an email alarm left over from the old code).
   - **Do:** before the update, save a calendar listing; after it, list calendars and compare; list one month; open a recurring event and one occurrence; create, move and delete a test event; change and delete one occurrence of a weekly test series, then delete the series. Optionally, accept an invitation from an allowlisted organizer (5.6), the one tool your scripted test of 2026-11-15 did not cover.
-  - **Expected:** every result as before the update; one backup per change and delete on `/owner`; in `wrangler tail`, no `"event":"upstream"` line with a calendar `"route"` and a `"code"` such as `route_refused` or `host_refused`.
+  - **Expected:** every result as before the update; one backup per change and delete under **Backups** on `/owner/activity`; in `wrangler tail`, no `"event":"upstream"` line with a calendar `"route"` and a `"code"` such as `route_refused` or `host_refused`.
   - **If it fails:** a calendar call that worked before now fails, or such a refusal line appears: roll back as DEPLOY.md section 23 says and report the line.
   - **Never exercised on the live deployment yet:** `calendar_respond`, a real send, a message over 4 MiB, and linked work accounts. The first has the optional check above; the others are recorded as owed in [GATEWAY-CONTRACTS.md C§23.13](GATEWAY-CONTRACTS.md#c2313-open-notes-and-what-this-step-does-not-close).
   - Observed: ______________________________
@@ -381,7 +381,7 @@ Use disposable contacts, ideally one created in Apple Contacts with a custom lab
   - Observed: ______________________________
 
 - [ ] **6.5 Delete a contact and restore it from its backup** (`contacts_delete`)
-  - **Do:** delete the disposable contact, **Download** its backup (`backup-<id>.vcf`) on `/owner`, and import it into Contacts.
+  - **Do:** delete the disposable contact, **Download** its backup (`backup-<id>.vcf`) under **Backups** on `/owner/activity`, and import it into Contacts.
   - **Expected:** the contact disappears; a `.vcf` backup is available; importing restores it with its details.
   - **If it fails:** a missing backup is a safety-net failure; stop deleting and report.
   - Observed: ______________________________
@@ -415,7 +415,7 @@ Use disposable contacts, ideally one created in Apple Contacts with a custom lab
   - Observed: ______________________________
 
 - [ ] **7.4 Kill switch while Duet is mid-session** (U-2)
-  - **Do:** while a session is active, **Turn ON** the kill switch on `/owner`, make a call, then **Turn off** and make another call.
+  - **Do:** while a session is active, **Turn ON** the kill switch on the Overview page (`/owner`), make a call, then **Turn off** and make another call.
   - **Expected:** while on, calls fail with 503 `temporarily_unavailable` (a `kill_switch` event in `wrangler tail`); after turning it off the **same connection recovers** without re-authorizing.
   - **If it fails:** record how Duet shows the failure and whether the connection survives.
   - Observed: ______________________________
@@ -436,18 +436,18 @@ Use disposable contacts, ideally one created in Apple Contacts with a custom lab
 
 - [ ] **8.1 A wrong app-specific password trips the circuit breaker; restoring it closes the breaker**
   - **Do:** in your own terminal run `pnpm exec wrangler secret put APPLE_APP_PASSWORD` and enter a deliberately wrong value. Make mail calls from Claude. Then run the same command and enter the **real** password again.
-  - **Expected:** calls first return `upstream_auth_failed`; after three failures in a row, `circuit_open` (no further Apple traffic; `account_info` shows `circuitOpen: true` in the account's `health`; the owner page shows the breaker **OPEN**; the log shows a `circuit` event with `reason: "opened"`). After you restore the secret, the breaker closes by itself and calls work again.
-  - **If it fails:** a breaker that stays open after the secret is restored: click **Reset** on `/owner` and record it. Do not repeat the test: each failure is a real login attempt against Apple.
+  - **Expected:** calls first return `upstream_auth_failed`; after three failures in a row, `circuit_open` (no further Apple traffic; `account_info` shows `circuitOpen: true` in the account's `health`; the Overview page shows the breaker **OPEN**; the log shows a `circuit` event with `reason: "opened"`). After you restore the secret, the breaker closes by itself and calls work again.
+  - **If it fails:** a breaker that stays open after the secret is restored: click **Reset** on the Overview page (`/owner`) and record it. Do not repeat the test: each failure is a real login attempt against Apple.
   - Observed: ______________________________
 
 - [ ] **8.2 Revoking one grant forces re-authorization with arming**
-  - **Do:** on `/owner`, click **Revoke** on the grant. Make a call from Claude. Reconnect once **without** arming, then arm and reconnect.
+  - **Do:** on the Security page (`/owner/security`), click **Revoke** on the grant. Make a call from Claude. Reconnect once **without** arming, then arm and reconnect.
   - **Expected:** calls fail with 401 after revocation (allow up to a few minutes: single-grant revocation relies on KV and the current access token can last until it expires); reconnecting without arming is refused after the passkey; with arming it succeeds.
   - **If it fails:** a revoked grant that still works after 15 minutes: turn on the kill switch and report.
   - Observed: ______________________________
 
 - [ ] **8.3 "Revoke all grants" is immediate**
-  - **Do:** with a working connection, click **Revoke all grants** on `/owner`, then immediately make a call from Claude.
+  - **Do:** with a working connection, click **Revoke all grants** on the Security page (`/owner/security`), then immediately make a call from Claude.
   - **Expected:** the call fails with 401 (`invalid_token`) at once; `wrangler tail` shows an `auth_reject` with `reason: "grant_stale"`. Arm and reconnect, and calls work again.
   - **If it fails:** a call that still works after "Revoke all grants": turn on the kill switch and report.
   - Observed: ______________________________
@@ -469,7 +469,7 @@ Use disposable contacts, ideally one created in Apple Contacts with a custom lab
 - [ ] **9.3 Set up at least one alert**
   - **Do:** in Cloudflare, create a notification on your Worker's logs for `event = "circuit"` and `reason = "opened"` (see [OPERATIONS.md](OPERATIONS.md#nothing-alerts-you-automatically)). If you repeat 8.1, check that it fires.
   - **Expected:** you receive the alert.
-  - **If it fails:** the bridge itself never alerts you; check the owner page regularly instead.
+  - **If it fails:** the bridge itself never alerts you; check the owner panel (Overview, Accounts, Changes) regularly instead.
   - Observed: ______________________________
 
 - [ ] **9.4 After the response-mode deploy: the connector still works and the library warning is gone**
@@ -478,64 +478,87 @@ Use disposable contacts, ideally one created in Apple Contacts with a custom lab
   - **If it fails:** the connector no longer lists or calls tools, or the line is still there: roll back one step to the second P4b deploy (safe, nothing stored changes) and report.
   - Observed: ______________________________
 
-## 10. Work mail accounts (only if you linked one)
+## 10. Google and Microsoft accounts (S2): your first session with each provider
 
-Run these for each provider you set up in [DEPLOY.md §14](DEPLOY.md#14-optional-work-mail-accounts-microsoft-365-gmail-read-only). Use `m365` or `gmail` for `<account>`.
+Run these once for **each provider** you set up ([DEPLOY.md section 29](DEPLOY.md#29-updating-a-live-deployment-s2-google-and-microsoft-accounts-and-a-panel-that-manages-things): one Google app and one Microsoft app, and at least one account of each). Use test mail and, if you have both, a personal account (gmail.com, Outlook.com) and a work or school one. These are the **first real calls** through these providers, so go one item at a time, in order, in a **new Claude conversation**, with `pnpm exec wrangler tail` open. Use the account's id from `accounts_list` for `<account>`. Before you start: `CAP_MAIL_READ`, `CAP_MAIL_WRITE` and `CAP_MAIL_SEND` are on in your deployment (they are the ceilings for these accounts), and `LINKED_TOKEN_KEY` is set.
 
-> **Interim: linking is paused.** In this update the owner link routes refuse with "Linking a work account returns in a later update. Nothing was linked.", the owner page shows each provider's link status and offers **Unlink** only, and nothing is linked on the live deployment. Steps 10.1 to 10.3 (and any step that says to link or re-link) are not currently available; keep them for when per-account linking returns. Until then, the only check here is that the owner page shows each configured provider as not linked and that the link routes refuse.
-
-- [ ] **10.1 Linking works in your organization** (U-21, U-23)
-  - **Do:** on `/owner`, **Link** the account, sign in with your work account, approve, then **Finish linking**.
-  - **Expected:** the owner page shows **linked as** your work address. The Finish linking page submits without a "Cross-origin request refused" error.
-  - **If it fails:** "Need admin approval" or a Google "access blocked" page: ask an administrator to grant consent (Microsoft) or trust the client ID (Workspace API controls). A "Cross-origin request refused" page: record the browser and its version.
+- [ ] **10.1 The panel's new pages, and nothing changed for iCloud**
+  - **Do:** after the S2 deploy, sign in on the panel with a passkey and open each of the seven pages. In Claude run `account_info` and one iCloud `mail_search`.
+  - **Expected:** the navigation shows Overview, Accounts, Provider apps, Policy, Changes, Activity, Security; Provider apps says there is no app yet and shows your redirect address; Policy shows the allowlist and shared calendars (empty until you set them; re-enter yours now if you had any, each addition asks for the passkey); the iCloud card offers **Change what Claude may do here**; iCloud works as before.
+  - **If it fails:** an `internal_error` on a `/owner` route, or iCloud calls failing: roll back (DEPLOY.md section 29).
   - Observed: ______________________________
 
-- [ ] **10.2 Linking refuses a token with more than read access** (U-22)
-  - **Do (Microsoft 365 only):** temporarily add the delegated permission `Mail.ReadWrite` to the app registration, grant admin consent for it, then **Re-link**. Afterwards remove the permission, revoke its consent, and re-link. (Skip this for Gmail: the bridge asks Google for `gmail.readonly` only, with incremental authorization off, so Google never returns a broader token to it.)
-  - **Expected:** the finish page says the account was **not** linked because the token allowed more than read-only access; the previous link stays as it was.
-  - **If it fails:** the link was stored: unlink, remove the permission, report.
+- [ ] **10.2 The app is stored sealed and its secret is never shown** (do this per provider)
+  - **Do:** on **Provider apps**, add the app (client ID and secret) and confirm with your passkey. Then reload the page, and open **Change this app**.
+  - **Expected:** the card says **Ready** and "Client secret: Stored on <date>"; the secret field in **Change this app** is empty ("Leave empty to keep the stored secret"); no page, ever, shows the secret. **Changes** lists the addition.
+  - **If it fails:** an internal error on confirming usually means `LINKED_TOKEN_KEY` is missing or weak.
   - Observed: ______________________________
 
-- [ ] **10.3 Linking refuses another account**
-  - **Do:** **Re-link** and sign in with a different account of the same organization (if you have one), or a personal account.
-  - **Expected:** "You signed in … with another account than …"; nothing changes.
+- [ ] **10.3 Sign-in works for the accounts you have** (U-21, U-23)
+  - **Do:** **Accounts → Add an account** (the app, a name, everything on), confirm with your passkey, click **Sign in**, sign in at the provider, approve every permission, then click **Finish signing in**. Repeat for each account (a work or school one too, if you have it).
+  - **Expected:** you land on Accounts with "<name>: signed in as <address>. It is a personal account." (or "a work or school account."), matching the account you used. At Google an "unverified app" warning appeared first and you continued; the Finish page did not say "Cross-origin request refused". `accounts_list` in a new conversation shows the account with `status: "ok"`; `account_info` shows its provider and the address.
+  - **If it fails:** "Need admin approval", or Google "access blocked": the page shows what to do (an administrator approves at Microsoft, or trusts the client ID in Workspace API controls: see DEPLOY.md section 29). A "Cross-origin request refused" page: record the browser and its version. "No refresh token" or a permission refused: sign in again and allow everything asked.
   - Observed: ______________________________
 
-- [ ] **10.4 Read through the funnel** (U-24)
-  - **Do:** switch the account on (`CAP_*_MAIL_READ = "true"`, deploy). From Claude: `accounts_list`; *"List my <account> mail folders"* (`accounts: ["<account>"]`); *"Search my <account> inbox for unread mail from last week"*; open one result; search with a word from a subject; open a message with a large attachment (over 4 MB) and one with a small text attachment, and read the small attachment.
-  - **Expected:** `accounts_list` shows the account with `status: "ok"` (not `not_linked`). Folders, search and messages match what Outlook / Gmail show; reading does **not** mark the message read; results are inside the `⟦untrusted⟧` envelope; the large message shows its body with `attachmentsComplete: false`; the small attachment is readable.
-  - **If it fails:** a wrong or missing `sizeBytes` on Microsoft 365, or a keyword search that misses obvious matches: record it (U-24).
+- [ ] **10.4 A sign-in as another person is refused; a read-only sign-in narrows** (U-22)
+  - **Do:** (a) on the account's card click **Sign in again** and sign in as a **different** account of the same provider (if you have one). (b) Turn **Write** off for the account (no passkey): the card now says "Writing is switched off, so Pyramid does not write. The stored sign-in still carries permission to write" and offers **Sign in again read-only**; click it and sign in with the right account. (c) Turn **Write** on again (passkey), then ask Claude to flag a message in the account, and read one. (d) Click **Sign in again** (the full sign-in) with the right account.
+  - **Expected:** (a) the different person is refused with "This sign-in is for a different … account than the one this panel account was signed in with before" and nothing changes. (c) After the read-only sign-in and Write on again, the card says "The stored sign-in does not allow everything the switches allow. Use “Sign in again” and approve every permission it asks for.", Claude's `accounts_list` shows `insufficient_scope` with its hint, the flag is refused and reading still works. (d) Everything works again.
+  - **If it fails:** a sign-in as another person that was stored: remove the account, delete its sign-in, report it. A flag that succeeded with only a read-only sign-in: **Switch off** the account and report it.
   - Observed: ______________________________
 
-- [ ] **10.5 Nothing in a work account can be changed**
-  - **Do:** ask Claude to mark a work message read, move it, reply to it, or forward it.
-  - **Expected:** the agent has no tool for it, or the tool answers `invalid_input` for the work-account id; the message is unchanged in Outlook / Gmail.
-  - **If it fails:** anything changed in the work mailbox: turn on the kill switch, unlink, report.
+- [ ] **10.5 Read through the funnel** (U-24, U-26)
+  - **Do:** from Claude: `accounts_list`; *"List my <account> mail folders"* (`accounts: ["<account>"]`); *"Search my <account> inbox for unread mail from last week"* with `limit: 2`, then the `nextCursor` for a second page; open one result; search with a word from a subject; open a message with a large attachment and one with a small text attachment, and read the small attachment.
+  - **Expected:** folders (Gmail: labels), search and messages match what Gmail or Outlook shows; the second page continues without repeats; reading does **not** mark a message read; results are inside the `⟦untrusted⟧` envelope; the large message shows its body with `attachmentsComplete: false`; the small attachment is readable.
+  - **If it fails:** a wrong or missing `sizeBytes` on Microsoft, or a keyword search that misses obvious matches: record it (U-24). A `rate_limited` answer: wait and retry (U-26).
   - Observed: ______________________________
 
-- [ ] **10.6 Unlink takes effect at once; refresh after an hour**
-  - **Do:** wait at least an hour after 10.4 and make one more call (the access token has expired, so the bridge refreshes it). Then click **Unlink** and make another call.
-  - **Expected:** the call after an hour works. After unlinking, the call answers `disabled` with reason `account_not_linked` and a hint; `wrangler tail` shows no request to Microsoft or Google for it.
+- [ ] **10.6 Drafts, flags and moves** (U-27)
+  - **Do:** save a draft (`mail_draft`, `account: "<account>"`); flag a message and unflag it (`mail_update`); move a message to a throw-away folder (Gmail: a label) and back; then ask Claude to **remove** a test message (it goes to Archive or Trash, as set on the Accounts page, "Removed mail").
+  - **Expected:** the draft appears in Drafts in Gmail or Outlook; Gmail shows the star, Outlook the flag; the move changes the folder and the id it returns still opens the message; a removed message with Archive chosen leaves the Inbox (Gmail: it is still in All Mail; Outlook: it is in Archive) or, with Trash, is in Trash. If the account has no Archive folder (Outlook.com may not), the `remove` is refused with a hint to choose Trash and nothing moves.
+  - **If it fails:** record the call, the error and the log line. A remove that reports "already in Trash" is a defect: these providers cannot say it.
   - Observed: ______________________________
 
-- [ ] **10.7 No secret in the logs**
-  - **Do:** during 10.1–10.6, keep `pnpm exec wrangler tail` running and search the output for your client secret, `LINKED_TOKEN_KEY`, `eyJ` (the start of Microsoft tokens) and `ya29.` (Google access tokens).
-  - **Expected:** none of them appear; work events show only `upstream: "graph"`, `"gmail"`, `"m365-token"` or `"google-token"` with a reason.
-  - **If it fails:** rotate the exposed secret, unlink, report.
+- [ ] **10.7 The first real sends** (U-28)
+  - **Do:** on **Policy**, add your own address to the send allowlist (passkey). From Claude: `mail_send` one message **to yourself** from this account; then one with a **Bcc** (to a second address of yours that is on the allowlist); then a message to an address that is **not** on the allowlist; then, if the account is Gmail, a **reply** to a message (`replyToId`) to yourself. Repeat for each provider.
+  - **Expected:** the first two are delivered; the **Sent** folder holds a copy (Gmail at once, Outlook within a minute); the Bcc recipient received it and the visible headers do not show the Bcc; the third is **saved as a draft** and nothing is delivered (the result says so); a Gmail reply joins the original's thread (Outlook threading is not guaranteed: record what you see).
+  - **If it fails:** a message delivered to someone who was not on the allowlist, a duplicate, or an `outcome_unknown` followed by a missing Sent copy: **Switch off** the account on the panel, check Drafts and Sent, and report.
   - Observed: ______________________________
 
-- [ ] **10.8 Log searches on the first linked session after work mail is switched on**
-  - **Why:** since the update that moved work mail onto the connector layer (D4c-mail-3, [DEPLOY.md section 21](DEPLOY.md#21-updating-a-live-deployment-d4c-mail-3-linked-mail-enforcing)), every work-mail request is checked against a declared list before it is sent, and that code has never run on a real account: real Microsoft 365 ids and paging links have never been observed. By the time work mail is switched on, a rollback no longer returns to the old work-mail code, so a problem found here is answered by a fix deploy.
-  - **Do:** after 10.4 (a folder listing, a search with a second page, opening a message and reading an attachment, per provider), search the captured output and the dashboard logs for the session for: `"code":"route_refused"` and `"code":"host_refused"` (including `"reason":"requests_capped"`); `"reason":"connector_output_invalid"`, `"reason":"connector_error"`, `"reason":"core_error_altered"` and `"reason":"core_error_detail_dropped"`, each with `"connector":"graph-mail"` or `"connector":"gmail-mail"`; and `"code":"skip_malformed"` and `"code":"page"` with `"connector":"graph-mail"`.
-  - **Expected:** none of them. (A `"reason":"status"` line from `graph` or `gmail` is a provider error answer and is explained by the tool's result.)
-  - **If it fails:** copy each line with its time and the call that produced it, and report it. If work-mail reads that should work fail, switch the account off (`CAP_*_MAIL_READ = "false"`, deploy) until a fix deploy, usually to the connector's declaration or the connector, is ready. A `skip_malformed` or `page` line with folders missing from the listing is reported the same way.
+- [ ] **10.8 Switches apply on the next call, and Undo works**
+  - **Do:** on the account's page turn **Write** off (Save: no passkey) and ask Claude to flag a message; read a message; turn Write on again (passkey). **Switch off** the account on its card and ask for `accounts_list`; **Switch on** (passkey). On **Policy** set a daily limit of 1 for emails sent, send two messages to yourself, then clear the limit. Finally open **Changes** and **Undo** the newest change.
+  - **Expected:** the write is refused on the next call and reading still works; the switched-off account is absent from `accounts_list` and returns after **Switch on**; the second send becomes a draft (`daily_send_cap`); every change is listed on **Changes**, each with its before and after, and Undo shows what it will change, then restores it. Switching **off** and removing needed no passkey; switching **on**, raising a limit and adding an address did.
+  - **If it fails:** a change that took effect without the passkey when it should have asked, or a switch that does not apply on the next call, is a defect: report it.
+  - Observed: ______________________________
+
+- [ ] **10.9 Refresh after an hour, and the sign-in lasts** (U-25)
+  - **Do:** wait at least an hour after 10.5 and make one more call (the access token has expired, so the bridge refreshes it). Come back after a day and again after a week.
+  - **Expected:** the call after an hour works (`wrangler tail` shows a `"reason":"refreshed"` line on the token host). Later calls keep working; the card's sign-in health shows a recent success. (Microsoft rotates its refresh token on use; if a later call fails with `relink_required` for no visible reason, note when and report it.)
+  - Observed: ______________________________
+
+- [ ] **10.10 Removing an account**
+  - **Do:** add a spare test account, sign it in, then **Remove this account** and, on the next page, **Delete the stored sign-in and data**. Make a call naming the removed account.
+  - **Expected:** after the first step Claude cannot use it; the second step lists what was deleted; for Google it says "The sign-in was also withdrawn at Google" (and Google's connected-apps page no longer lists the app); for Microsoft it tells you to remove the app at `https://myapps.microsoft.com` (work or school) or your Microsoft account's privacy page (personal): do so. The call answers an unknown-account error.
+  - **If it fails:** "Pyramid could not withdraw the sign-in at Google": do it by hand on the page it names, and record it.
+  - Observed: ______________________________
+
+- [ ] **10.11 No secret in the logs**
+  - **Do:** during 10.1–10.10, keep `pnpm exec wrangler tail` running and search the output for your client secrets, `LINKED_TOKEN_KEY`, `eyJ` (the start of Microsoft tokens), `ya29.` (Google access tokens) and `1//` (Google refresh tokens).
+  - **Expected:** none of them appear; provider events show only `upstream: "graph"`, `"gmail"`, `"m365-token"` or `"google-token"` with a reason, and panel changes show one `"event":"owner_settings"` line each with only paths.
+  - **If it fails:** rotate the exposed secret, remove the account, report.
+  - Observed: ______________________________
+
+- [ ] **10.12 Log searches on the first session of each provider**
+  - **Why:** every request to a provider is checked against a declared list before it is sent, and that code has never run on a real account: real Microsoft ids, paging links and write requests have never been observed.
+  - **Do:** after 10.5 to 10.8, search the captured output and the dashboard logs for the session for: `"code":"route_refused"` and `"code":"host_refused"` (including `"reason":"requests_capped"`); `"reason":"connector_output_invalid"`, `"reason":"connector_error"`, `"reason":"core_error_altered"` and `"reason":"core_error_detail_dropped"`, each with `"connector":"graph-mail"` or `"connector":"gmail-mail"`; `"code":"skip_malformed"` and `"code":"page"` with `"connector":"graph-mail"`; `"reason":"unseal_failed"`, `"reason":"rotate_store_failed"` and `"reason":"write_unknown"` with `"upstream"` `graph`, `gmail`, `m365-token` or `google-token`; and `"event":"config"` with `"reason":"settings_unavailable"`. Also confirm there is one `"event":"owner_settings"` line for each change you made.
+  - **Expected:** none of the first group. (A `"reason":"status"` or `"reason":"write_status"` line from `graph` or `gmail` is a provider error answer, explained by the tool's result.)
+  - **If it fails:** copy each line with its time and the call that produced it, and report it. A `route_refused`, `host_refused`, `connector_*`, `core_error_*` or `write_unknown` line means **stop and switch that account off** on the panel (no passkey, effective on the next call) until a fix deploy; a `skip_malformed` or `page` line with folders missing from the listing is reported the same way.
   - Observed: ______________________________
 
 ---
 
 ## 11. The tool surface (D6b)
 
-Run these once after the D6b deploy ([DEPLOY.md section 26](DEPLOY.md#26-updating-a-live-deployment-d6b-the-tool-surface)), in a **new conversation**, with `pnpm exec wrangler tail` open. The tool reference is [TOOLS.md](TOOLS.md). Nothing here needs a work account; with one linked, also repeat 11.2 with `tags: ["work"]`.
+Run these once after the D6b deploy ([DEPLOY.md section 26](DEPLOY.md#26-updating-a-live-deployment-d6b-the-tool-surface)), in a **new conversation**, with `pnpm exec wrangler tail` open. The tool reference is [TOOLS.md](TOOLS.md). Nothing here needs a work account; with one linked, also repeat 11.2 with `tags: ["work"]`. *(Since S3 the owner can rename, hide and add tools on the Tools page; these items assume the built-in names and all 20 tools shown, so do them before customising any, or read section 13 first.)*
 
 - [ ] **11.1 `accounts_list` and a fresh tool list**
   - **Do:** in a new conversation ask for `accounts_list`, then for the list of the bridge's tools.
@@ -575,6 +598,130 @@ Run these once after the D6b deploy ([DEPLOY.md section 26](DEPLOY.md#26-updatin
 
 ---
 
+## 12. The four-page owner panel (S1a)
+
+Run these once after the S1a deploy ([DEPLOY.md section 28](DEPLOY.md#28-updating-a-live-deployment-s1a-storage-and-the-four-page-owner-panel)). They only look at the panel; nothing changes what Claude sees. *(After S2 the navigation holds seven pages, with Provider apps, Policy and Changes added; item 10.1 checks them. S3 adds an eighth, Tools, and changes how the Activity page searches (item 13.7); F1 adds a ninth, Mail filter (section 14). The four pages below behave as described.)*
+
+- [ ] **12.1 The four pages open and the schema is v6**
+  - **Do:** sign in at `/owner/login` with a passkey, then click **Accounts**, **Activity**, **Security** and **Overview** in the navigation bar.
+  - **Expected:** each page opens and marks itself in the bar. At the bottom of Overview the line reads `Storage schema v6 (oldest compatible code: v3; this code: v6)`.
+  - **If it fails:** a page that says a part is "unavailable" while the rest works is a read that failed just now: reload; if it persists, look for an `"event":"owner_action"` warn line in `wrangler tail`. A blank error page or an `internal_error` on a `/owner` route: roll back (DEPLOY.md section 28).
+  - Observed: ______________________________
+
+- [ ] **12.2 The iCloud account card**
+  - **Do:** open **Accounts**.
+  - **Expected:** one card for `icloud` with the status **OK**, its mail, calendar and contacts services with the abilities you configured, "read-only" or "draft-only" if you set them, and under **Used today** either "nothing is counted" or one line per daily limit you set (for example "0 of 5 drafts"). If you have a daily limit, make one matching write from Claude (for example a draft with a limit on drafts) and reload: the count goes up by one.
+  - **If it fails:** a status of **Needs attention** says why; fix that before judging the card.
+  - Observed: ______________________________
+
+- [ ] **12.3 The Activity log and its filter**
+  - **Do:** open **Activity**. If it lists changes, choose one **Tool** and click **Filter**, then **Clear**. Edit the address bar to `/owner/activity?outcome=x%20y`.
+  - **Expected:** the list shows only that tool's rows after **Filter** and all rows after **Clear**; the page says how far back it searched ("Searched back to …", with **Older →** when older calls remain; since S3 it searches all stored calls, a stretch at a time, where before S3 it said "the newest … recorded calls"). The edited address answers "That filter is not valid." and changes nothing. Reads from Claude are not in the list.
+  - **If it fails:** a list that ignores the filter, or a valid filter answered with an error, is a defect: report it.
+  - Observed: ______________________________
+
+- [ ] **12.4 Controls come back to their own page**
+  - **Do:** on Overview, **Turn ON** the kill switch and **Turn off** again; on Security, open the grants list.
+  - **Expected:** after each button you are back on the page it lives on, with a one-line notice; Security lists your passkeys, the OAuth client and the grants.
+  - **If it fails:** report it with the page and the button.
+  - Observed: ______________________________
+
+---
+
+## 13. The Tools page (S3)
+
+Run these once after the S3 deploy ([DEPLOY.md section 30](DEPLOY.md#30-updating-a-live-deployment-s3-the-tools-page-rename-hide-and-preset-tools)), in this order, with `pnpm exec wrangler tail` open. Use an address you control as the "accountant". The reference for the answers Claude can get is [TOOLS.md](TOOLS.md); the pages are described in [OPERATIONS.md](OPERATIONS.md#tools-and-presets-what-claude-sees-and-what-to-know). Items 13.4 to 13.6 need a **new Claude conversation** after each change that is about what Claude is shown.
+
+- [ ] **13.1 The Tools page lists the 20 tools, and nothing changed for Claude**
+  - **Do:** sign in on the panel with a passkey and open **Tools**. In Claude run `account_info` and one `mail_search`.
+  - **Expected:** the navigation has eight pages (Tools between Policy and Changes; nine since F1, with Mail filter after Tools); 20 tools in Basics, Mail, Calendar and Contacts, each **Shown** (or **Not available now** with a reason that matches your switches); no preset yet; the box **Let Claude send only to certain people**. Claude's calls work as before.
+  - **If it fails:** an internal error on `/owner/tools`: roll back (DEPLOY.md section 30).
+  - Observed: ______________________________
+
+- [ ] **13.2 A preset of the send tool, with the passkey**
+  - **Do:** click **Make a “send only to” tool**, name it `send_to_accountant`, give it a description, put the address under `to` (one per line), leave the rest on **Claude sets this**, click **Review the new tool**. Read the page, then **Confirm with passkey and save**. Then on **Policy** add the same address to the allowlist (passkey).
+  - **Expected:** the check page says "This change lets Claude do more. Confirm it with your passkey." and shows **After this change** (your name, title "… (preset)", the description with Pyramid's added sentences, an input without `to`, `cc` and `bcc`); after saving, "Your tool `send_to_accountant` is saved." appears and **Changes** lists "Preset send_to_accountant added (based on mail_send)".
+  - **If it fails:** a refused form comes back with what you typed and the reasons: fix them. A passkey step that fails says "Nothing was saved. Try again."
+  - Observed: ______________________________
+
+- [ ] **13.3 Hide the built-in send tool (no passkey)**
+  - **Do:** click **Hide this tool** (in the saved-box), then **Save this change**.
+  - **Expected:** the page said "This change only restricts what Claude may do, so no passkey is needed."; the send tool's card says **Hidden** and your preset is still listed under it.
+  - **If it fails:** a passkey request here means the change was not recognised as restricting: report it.
+  - Observed: ______________________________
+
+- [ ] **13.4 Claude can send only through the preset** (new conversation)
+  - **Do:** ask Claude to email you at an address that is **not** the accountant's; then ask it to email the accountant. Then ask it to call `send_to_accountant` with `to` set to another address.
+  - **Expected:** it cannot send to the other address (its only send tool has no `to`); to the accountant it uses `send_to_accountant` and the result says `sent` (a draft if the address is not on the allowlist). Passing `to` is refused: `invalid_input`, `field: "to"`, `reason: "fixed_by_preset"`. In `wrangler tail`: `"tool":"mail_send"`, `"called":"send_to_accountant"`. **Activity** shows "send_to_accountant (preset of mail_send)" with the decision.
+  - **If it fails:** a send to another address goes out: stop, hide or remove at once, and report (the allowlist and `CAP_MAIL_SEND` still apply).
+  - Observed: ______________________________
+
+- [ ] **13.5 Rename, old name, restore**
+  - **Do:** open `mail_search` with **Change name or description**, type `search_mail`, **Review the new name**, confirm with the passkey. In the conversation you already had, ask Claude to use `mail_search`. Start a new conversation and ask it to list its tools. Then **Restore the built-in name and description** (no passkey).
+  - **Expected:** the old name answers `not_found` with `reason: "tool_renamed"` and a hint naming `search_mail`; the new conversation lists `search_mail` and not `mail_search`; after the restore a new conversation lists `mail_search` again.
+  - **If it fails:** an old name that still works means the old code is running.
+  - Observed: ______________________________
+
+- [ ] **13.6 A refused form keeps what you typed**
+  - **Do:** open a tool's editor and type a description containing the word "untrusted"; then a name of two letters.
+  - **Expected:** each comes back with "Nothing was changed. What you typed is still in the form below." and the reasons, and your text is still in the box.
+  - **If it fails:** a lost text, or a description with "untrusted" accepted, is a defect: report it.
+  - Observed: ______________________________
+
+- [ ] **13.7 Undo, and the Activity page's filter and paging**
+  - **Do:** on **Changes** use **Undo** on the newest change and confirm. Open **Activity**, choose a **Tool**, click **Filter**; if "Older →" is offered, click it, then **← Back to the newest**.
+  - **Expected:** the undo shows what it will change first; Activity says how far back it searched ("Searched back to …") and filters the calls it covers; **Older →** continues below the last call looked at.
+  - **If it fails:** "Showing the newest … recorded calls" more than ten minutes after the deploy means the storage object is still on the old code: roll back and report.
+  - Observed: ______________________________
+
+When done, keep the setup, or put things back: **Show it again** on the send tool (passkey) and **Remove** the preset (no passkey).
+
+---
+
+## 14. The mail filter (F1)
+
+About ten minutes, after the F1 deploy ([DEPLOY.md section 31](DEPLOY.md#31-updating-a-live-deployment-f1-the-mail-filter)), with `pnpm exec wrangler tail` open. Items 14.1 to 14.4 need no AI and cost nothing. Items 14.5 and 14.6 switch AI checking on: they send short pieces of your mail to Cloudflare Workers AI and count against your free allowance.
+
+**First,** send three emails to your iCloud address: one with the subject `filtertest picnic`, one with the subject `Your bank statement is ready`, and one with the subject `Lunch on Friday`.
+
+- [ ] **14.1 Nothing changes until you save a filter**
+  - **Do:** open **Mail filter** on the panel. In Claude, ask it to search your inbox for recent mail and to tell you the id of the `filtertest` email.
+  - **Expected:** nine pages in the navigation; the page says "No mail filter is set up: Claude sees all the mail it may read."; Claude lists all three emails and gives the id.
+  - **If it fails:** Claude cannot read mail although no filter is saved: roll back (DEPLOY.md section 31) and report.
+  - Observed: ______________________________
+
+- [ ] **14.2 A rule and the test box**
+  - **Do:** under **Add a rule**, choose **Words in the subject**, type `filtertest`, **Hide it from Claude**, **Review the new rule**, **Save this change**. Then in the **Test box** enter any sender and the subject `filtertest`.
+  - **Expected:** the check page asks for no passkey; the test box says "Would be hidden: rule 1 (subject words filtertest)".
+  - Observed: ______________________________
+
+- [ ] **14.3 The hidden email does not exist for Claude**
+  - **Do:** ask Claude to search your inbox again; to open the id from 14.1; to draft a reply to that id; to list your mail folders; and to run `account_info`.
+  - **Expected:** the search shows the other two emails and not this one, and does not say anything is missing; opening it and replying to it both answer that there is no such email (`not_found`); no folder of the filtered account has message counts; `account_info` shows `mailFilter: true` for the account. The log has an `"event":"mail_filter"` line with counts and no mail text.
+  - **If it fails:** any part of the hidden email reaches Claude: turn the kill switch on, and report.
+  - Observed: ______________________________
+
+- [ ] **14.4 A category, and the passkey**
+  - **Do:** click **Tick Financial**, save, and ask Claude to search again. Then **Remove** the `filtertest` rule.
+  - **Expected:** ticking asks for no passkey, and the bank-statement email disappears while `Lunch on Friday` stays. Removing the rule asks for your passkey, and Claude then finds the `filtertest` email again.
+  - Observed: ______________________________
+
+- [ ] **14.5 AI checking (with AI; makes billed or allowance calls)**
+  - **Do:** with **Financial** still ticked, click **Turn AI checking on** and save. In the **Test box**, try a harmless sender, subject and line, then a sensitive one that uses none of the obvious words (for example the subject `What you still owe us from March`). Then ask Claude to search your inbox twice.
+  - **Expected:** no "Workers AI is not connected" warning. The test box answers with the AI's decision ("Would be shown" and "The AI found none of your ticked categories…", or "Would be hidden: AI: …"), never "Could not be checked". **AI checks used today** rises after the first search and hardly after the second; the log's `ai.cached` rises instead of `ai.asked`. `Lunch on Friday` is still shown. **This is the first time the real model has answered for you**, so look at what disappeared: record anything harmless that is hidden, or sensitive that is shown.
+  - **If it fails:** "Could not be checked: …" names the cause ([OPERATIONS.md](OPERATIONS.md#the-mail-filter)). If every search stays incomplete, turn AI checking off and report.
+  - Observed: ______________________________
+
+- [ ] **14.6 When the AI cannot be asked, mail stays hidden**
+  - **Do:** under **AI checking: model, budget and threshold**, set the daily budget to `0` and save. Send yourself one new email (`Dinner plans`) and ask Claude to search your inbox. Then set the budget back to 2,000 and search again.
+  - **Expected:** lowering asks for no passkey. The new email is not shown, the search is marked incomplete and Claude says some emails could not be checked; emails checked before still show. Raising the budget asks for your passkey, and the new email then appears.
+  - **If it fails:** the new email is shown while the budget is 0: stop and report.
+  - Observed: ______________________________
+
+When done, keep the setup, or click **Remove the whole mail filter** at the bottom of the page (passkey). The optional check of the model against invented sensitive mail, `test/tools/clef-check.mjs`, is described in [DEPLOY.md section 31](DEPLOY.md#switching-on-ai-checking).
+
+---
+
 ## Index of unverified items
 
 | Item | What it is | Where it is checked | Fallback if it fails |
@@ -599,11 +746,13 @@ Run these once after the D6b deploy ([DEPLOY.md section 26](DEPLOY.md#26-updatin
 | U-18 | IMAP login with the full address or the local part | 4.0a | `IMAP_USERNAME` = the local part |
 | U-19 | Unattended or scheduled Duet runs (refresh without you; re-authorization needs you) | 7.6 | none; re-authorize when needed |
 | U-20 | Which username CalDAV/CardDAV accept | 4.0b | `DAV_USERNAME` = your `@icloud.com` address |
-| U-21 | Microsoft 365 linking in your tenant (admin consent, user-consent policy) | 10.1 | an administrator grants consent; otherwise not linkable |
-| U-22 | The scope string Microsoft returns, and the refusal of broader tokens | 10.2 | keep the app registration read-only |
-| U-23 | Google Workspace app policy; refresh-token lifetime of the consent screen | 10.1, 10.6 | Audience "Internal"; an administrator trusts the client |
-| U-24 | Graph keyword search and the message-size property | 10.4 | record; messages are still readable |
-| U-25 | Refresh-token lifetime and tenant session policies | 10.6 | re-link when `relink_required` appears |
-| U-26 | Provider throttling | 10.4 | `rate_limited`; retry later |
+| U-21 | Microsoft sign-in in your tenant (admin consent, user-consent policy) | 10.3 | an administrator approves the app (the refusal page shows the address) or registers one inside the organisation; otherwise not usable |
+| U-22 | The permissions each provider reports after a sign-in, including a read-only one (and whether Microsoft lists earlier consent) | 10.3, 10.4 | sign in again; keep the app registration to the listed permissions |
+| U-23 | Google Workspace app policy; the unverified-app click-through; refresh-token lifetime | 10.3, 10.9 | an administrator trusts the client ID; or a second, Internal Google app owned by the organisation |
+| U-24 | Graph keyword search and the message-size property | 10.5 | record; messages are still readable |
+| U-25 | Refresh-token lifetime and tenant session policies (Microsoft rotation on use) | 10.9 | sign in again when `relink_required` appears |
+| U-26 | Provider throttling | 10.5, 10.7 | `rate_limited`; retry later |
+| U-27 | Microsoft behaviour the documentation does not state for personal (Outlook.com) mailboxes: the `archive` folder, message ids after a move, the Sent copy's timing | 10.6, 10.7 | choose Trash for removed mail; record |
+| U-28 | A real send through each provider: the Bcc delivered and hidden, the Sent copy filed, a Gmail reply joining its thread, a reply to Outlook joining its conversation | 10.7 | record; switch the account's Send off if it misbehaves |
 
-**When you are done:** keep this file with your observed results. Any failed gate or security check (2.3, 2.6, 3.5, 3.7, 4.10, 4.14, 5.4, 5.5, 6.3, 6.4, 8.2, 8.3, 10.2, 10.3, 10.5, 10.7) is a stop-and-report condition. Fix the cause, or switch off the affected capability family, before relying on the bridge.
+**When you are done:** keep this file with your observed results. Any failed gate or security check (2.3, 2.6, 3.5, 3.7, 4.10, 4.14, 5.4, 5.5, 6.3, 6.4, 8.2, 8.3, 10.4, 10.7, 10.8, 10.11, 14.3, 14.6) is a stop-and-report condition. Fix the cause, or switch off the affected capability family, before relying on the bridge.

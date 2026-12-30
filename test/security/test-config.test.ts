@@ -36,14 +36,18 @@ describe('derived wrangler configuration for the vitest pools (SEC-99)', () => {
     expect(DERIVED_CONFIG_RELATIVE_PATH.startsWith('node_modules/')).toBe(true);
   });
 
-  it('differs from the real wrangler.jsonc in exactly that flag and the absolute main', () => {
+  it('differs from the real wrangler.jsonc in exactly that flag, the dropped `ai` binding and the absolute main', () => {
     expect(realParsed.compatibility_flags.filter((f) => f === FLAG)).toHaveLength(1);
     const derived = derive(real);
     expect(derived.compatibility_flags).toEqual(realParsed.compatibility_flags.filter((f) => f !== FLAG));
     expect(derived.compatibility_flags).not.toContain(FLAG);
     expect(derived.main).toBe(`${ROOT}/${realParsed.main}`);
+    // Workers AI has no local simulation (a call from a test pool would reach Cloudflare and be billed): the real file has
+    // the binding and the derived copy has none.
+    expect(realParsed.ai).toEqual({ binding: 'AI' });
+    expect(derived).not.toHaveProperty('ai');
     // Everything else, key by key, is identical to the real file.
-    const { compatibility_flags: _f1, main: _m1, ...restReal } = realParsed;
+    const { compatibility_flags: _f1, main: _m1, ai: _ai, ...restReal } = realParsed;
     const { compatibility_flags: _f2, main: _m2, ...restDerived } = derived;
     expect(restDerived).toEqual(restReal);
     // The other flags, in order, are untouched.
@@ -84,6 +88,7 @@ describe('derived wrangler configuration for the vitest pools (SEC-99)', () => {
     const generated = RAW['/node_modules/.cache/pyramid-test/wrangler.test.jsonc'];
     if (generated === undefined) return; // not visible to the glob in this environment; the pure checks above still hold
     const g = parseJsonc(generated) as Cfg;
+    expect(g).not.toHaveProperty('ai');
     expect(g.compatibility_flags).toEqual(realParsed.compatibility_flags.filter((f) => f !== FLAG));
     expect(g.main.startsWith('/')).toBe(true);
     expect(g.main.endsWith(`/${realParsed.main}`)).toBe(true);

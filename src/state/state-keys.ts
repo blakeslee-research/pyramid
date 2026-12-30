@@ -77,22 +77,76 @@ function isScopedLoginKey(key: string): boolean {
   return key.startsWith(prefix) && isSuffixAccount(key.slice(prefix.length));
 }
 
+// The web-tool counters (S3 ships the grammar, S4 writes them: SEC-105, readers first; decision 108). `web-calls@w:<id>` is
+// one web tool's calls per UTC day, `web-calls@g` the global web calls per UTC day, `web-minute@w:<id>` one web tool's calls
+// per minute. `<id>` is the stable id S4 assigns a web tool once and never changes on a rename. Nothing in src/ writes a
+// `web-` key in S3 (a source-scan rule with an empty allow-list pins that); the rows expire with their window, so
+// accountPurge needs no row for them.
+
+/** The per-UTC-day web counters' action name. */
+export const WEB_CALLS = 'web-calls';
+/** The per-minute web counter's action name. */
+export const WEB_MINUTE = 'web-minute';
+
+const WEB_ID_RE = /^[a-z][a-z0-9_-]{1,40}$/;
+
+/** A stable web-tool id: `[a-z][a-z0-9_-]{1,40}`. */
+export function isWebToolId(id: unknown): id is string {
+  return typeof id === 'string' && WEB_ID_RE.test(id);
+}
+
+/** `web-calls@g` or `web-calls@w:<id>`: a per-UTC-day web key. */
+function isWebDailyKey(key: string): boolean {
+  if (key === `${WEB_CALLS}@g`) return true;
+  const prefix = `${WEB_CALLS}@w:`;
+  return key.startsWith(prefix) && isWebToolId(key.slice(prefix.length));
+}
+
+/** `web-minute@w:<id>`: a per-minute web key. */
+function isWebMinuteKey(key: string): boolean {
+  const prefix = `${WEB_MINUTE}@w:`;
+  return key.startsWith(prefix) && isWebToolId(key.slice(prefix.length));
+}
+
+// The mail-filter counters (S3 ships the grammar, the next step writes them: SEC-105, readers first, exactly as for the `web-`
+// keys above). All four are per UTC day: `mf-classify@m:<account>` is one mail account's AI-classifier calls, `mf-classify@g` the
+// global classifier calls, `mf-withheld@m:<account>` one account's messages the filter withheld, `mf-test@g` the global
+// filter-test calls. `<account>` is the account-id grammar (`icloud` allowed: the key is a family of its own, not a bare
+// legacy key). Nothing in src/ writes an `mf-` key in S3 (a source-scan rule with an empty allow-list pins that); the rows
+// expire with their day, so accountPurge needs no row for them. quotaKeyFor and storageKeyFor cannot produce them.
+
+/** The per-UTC-day mail-filter counters' action names. */
+export const MF_CLASSIFY = 'mf-classify';
+export const MF_WITHHELD = 'mf-withheld';
+export const MF_TEST = 'mf-test';
+
+/** `mf-classify@g`, `mf-test@g`, `mf-classify@m:<account>` or `mf-withheld@m:<account>`: a per-UTC-day mail-filter key. */
+function isMailFilterDailyKey(key: string): boolean {
+  if (key === `${MF_CLASSIFY}@g` || key === `${MF_TEST}@g`) return true;
+  for (const action of [MF_CLASSIFY, MF_WITHHELD]) {
+    const prefix = `${action}@m:`;
+    if (key.startsWith(prefix) && isAccountId(key.slice(prefix.length))) return true;
+  }
+  return false;
+}
+
 /**
  * A key `consumeQuota` accepts for `window`. Today's bare keys accept either window (as they always did); a scoped
- * daily key needs the UTC-day window; a scoped login key needs the minute window. An unknown window is refused.
+ * daily key (and a `web-calls` or `mf-` key) needs the UTC-day window; a scoped login key (and a `web-minute` key) needs the
+ * minute window. An unknown window is refused.
  */
 export function isQuotaKey(key: unknown, window: unknown): boolean {
   if (typeof key !== 'string' || (window !== 'utc-day' && window !== 'minute')) return false;
   if (has(LEGACY_QUOTA_KEYS, key)) return true;
-  if (isScopedDailyKey(key)) return window === 'utc-day';
-  if (isScopedLoginKey(key)) return window === 'minute';
+  if (isScopedDailyKey(key) || isWebDailyKey(key) || isMailFilterDailyKey(key)) return window === 'utc-day';
+  if (isScopedLoginKey(key) || isWebMinuteKey(key)) return window === 'minute';
   return false;
 }
 
-/** A per-UTC-day key (`countQuota`, `consumeQuotas`): a daily action, bare or scoped; never a login key. */
+/** A per-UTC-day key (`countQuota`, `consumeQuotas`): a daily action, bare or scoped, or a `web-calls` or `mf-` key; never a minute key. */
 export function isDailyQuotaKey(key: unknown): boolean {
   if (typeof key !== 'string') return false;
-  return has(QUOTA_ACTIONS, key) || isScopedDailyKey(key);
+  return has(QUOTA_ACTIONS, key) || isScopedDailyKey(key) || isWebDailyKey(key) || isMailFilterDailyKey(key);
 }
 
 /** A lease kind: `imap`, `smtp`, or `imap@<account>` / `smtp@<account>` (account ≠ icloud). */
@@ -151,4 +205,22 @@ export function storageKeyFor(account: string, c: StorageConcern): string {
     return legacy ? `${c.idem.tool}:${c.idem.key}` : `${c.idem.tool}:${account}:${c.idem.key}`;
   }
   throw invalid();
+}
+
+// The per-account keys of one account other than `icloud`, as the purge of that account (schema v6, accountPurge) deletes
+// them. `icloud` is refused: its keys are today's bare ones, shared with nothing else, and never purged.
+
+/** Every quota key that belongs to `account` alone: each daily action's `<action>@a:<account>` (in QUOTA_ACTIONS order),
+ *  then the per-minute `imap-logins@a:<account>`. Throws for `icloud` or an invalid account id. */
+export function accountQuotaKeys(account: string): string[] {
+  if (!isSuffixAccount(account)) throw invalid();
+  return [...QUOTA_ACTIONS.map((a) => `${a}@a:${account}`), `${LOGIN_QUOTA}@a:${account}`];
+}
+
+/** The prefix of every cache key that belongs to `account` alone (`c:<account>:`, storageKeyFor's connector cache form). The
+ *  `:` after the id keeps one account's prefix from matching another id that starts with it. Throws for `icloud` or an
+ *  invalid account id. */
+export function accountCachePrefix(account: string): string {
+  if (!isSuffixAccount(account)) throw invalid();
+  return `c:${account}:`;
 }

@@ -292,20 +292,52 @@ export async function extractAttachment(
 
 const CRLF2 = new Uint8Array([0x0d, 0x0a, 0x0d, 0x0a]);
 
+/** A header block parsed as `headerBytes + CRLF CRLF`, or null when postal-mime cannot parse it. */
+async function headerEmail(headerBytes: Uint8Array): Promise<Email | null> {
+  const buf = new Uint8Array(headerBytes.byteLength + CRLF2.byteLength);
+  buf.set(headerBytes);
+  buf.set(CRLF2, headerBytes.byteLength);
+  try {
+    return (await runParser(buf)).email;
+  } catch {
+    return null;
+  }
+}
+
+/** A mailbox as the header states it: nothing validated, dropped or capped (an address may be '' or no address at all). */
+export interface RawMailbox { readonly name: string | null; readonly address: string }
+/** The fields of a header block before the presenters' address rules (parseRawHeaderFields). */
+export interface RawHeaderFields { readonly from: readonly RawMailbox[]; readonly to: readonly RawMailbox[]; readonly cc: readonly RawMailbox[]; readonly subject: UntrustedText }
+
+function rawMailboxes(v: Address | readonly Address[] | undefined): RawMailbox[] {
+  if (v === undefined || v === null) return [];
+  const list: readonly Address[] = Array.isArray(v) ? v : [v as Address];
+  return list.flatMap((x) => (Array.isArray(x.group) ? x.group : [x])).map((m) => ({
+    name: typeof m.name === 'string' ? m.name : null, address: typeof m.address === 'string' ? m.address : '',
+  }));
+}
+
+/**
+ * The same header block as parseHeaderFields reads, for a reader that must know what it could NOT read (the owner's mail
+ * filter): every mailbox of From, To and Cc with its address as written (groups flattened), where parseHeaderFields leaves
+ * out what it does not accept; the same subject; and null, not an empty summary, when the block cannot be parsed. For
+ * judging only: these addresses are raw third-party text and are never shown.
+ */
+export async function parseRawHeaderFields(headerBytes: Uint8Array): Promise<RawHeaderFields | null> {
+  const email = await headerEmail(headerBytes);
+  if (email === null) return null;
+  return {
+    from: rawMailboxes(email.from), to: rawMailboxes(email.to), cc: rawMailboxes(email.cc),
+    subject: untrusted(sanitizeHeaderValue(email.subject ?? ''), HEADER_VALUE_MAX),
+  };
+}
+
 /**
  * Listing headers (s.9.1 "Listing fetch"): `BODY[HEADER.FIELDS (...)]` bytes, parsed as `headerBytes + CRLF CRLF`.
  * A header block postal-mime cannot parse yields an empty summary rather than failing the listing.
  */
 export async function parseHeaderFields(headerBytes: Uint8Array): Promise<HeaderSummary> {
-  const buf = new Uint8Array(headerBytes.byteLength + CRLF2.byteLength);
-  buf.set(headerBytes);
-  buf.set(CRLF2, headerBytes.byteLength);
-  let email: Email | null = null;
-  try {
-    email = (await runParser(buf)).email;
-  } catch {
-    email = null;
-  }
+  const email = await headerEmail(headerBytes);
   if (email === null) {
     return { date: null, from: [], to: [], cc: [], subject: untrusted('', 0), messageIdHeader: null, hasAttachments: null };
   }

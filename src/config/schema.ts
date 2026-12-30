@@ -157,6 +157,10 @@ export const CONFIG_ISSUE_CODES = [
   'connector_category_mismatch', 'connector_settings_invalid', 'host_invalid', 'host_forbidden', 'secret_name_invalid',
   'secret_missing', 'secret_reserved', 'oauth_app_invalid', 'oauth_app_unknown', 'auth_kind_mismatch', 'policy_invalid',
   'ops_unsupported', 'fanout_cap_invalid', 'legacy_env_restricting',
+  // Run 2 (S2): a stored settings section that could not be applied (its fail-closed default applies; `variable` names the
+  // section), the settings store unavailable (every managed section fails closed), and a panel account or app whose id
+  // collides with one of the deployment's (the panel's is dropped).
+  'settings_section_unreadable', 'settings_unavailable', 'panel_id_conflict',
 ] as const;
 export type ConfigIssueCode = (typeof CONFIG_ISSUE_CODES)[number];
 /** Codes that report and restrict but are not errors (`pnpm check:config` passes with them). */
@@ -215,6 +219,8 @@ export type GatewayAuth =
 
 export interface GatewayAccount {
   readonly id: AccountId;
+  /** 'env': synthesized from the deployment or declared in the config file; 'panel': declared on the owner panel (Run 2). */
+  readonly source: 'env' | 'panel';
   readonly label: string;
   readonly tags: readonly Tag[];
   readonly address: string | null;
@@ -225,9 +231,29 @@ export interface GatewayAccount {
   readonly services: Readonly<Partial<Record<CategoryId, GatewayBinding>>>;
 }
 
-export type GatewayOAuthApp =
+/**
+ * An OAuth app declared on the owner panel (Run 2, S2): its client secret is a sealed panel secret named `secretRef`
+ * (`app:<appId>:<first 12 hex of sha256(clientId)>`), read only by the secrets broker for the egress. `authority`:
+ * Microsoft common | organizations | consumers | a tenant GUID or domain; Google always 'google'.
+ */
+export interface GatewayPanelOAuthApp {
+  readonly source: 'panel';
+  readonly provider: OAuthProvider;
+  readonly label: string;
+  readonly authority: string;
+  readonly clientId: string;
+  readonly secretRef: string;
+}
+/** An OAuth app of the config file (its client secret a Worker secret NAME). */
+export type GatewayFileOAuthApp =
   | { readonly provider: Extract<OAuthProvider, 'microsoft'>; readonly tenant: string; readonly clientId: string; readonly clientSecret: SecretName }
   | { readonly provider: Extract<OAuthProvider, 'google'>; readonly clientId: string; readonly clientSecret: SecretName };
+export type GatewayOAuthApp = GatewayFileOAuthApp | GatewayPanelOAuthApp;
+
+/** Whether `app` is a panel app (`source: 'panel'`). */
+export function isPanelOAuthApp(app: GatewayOAuthApp | undefined | null): app is GatewayPanelOAuthApp {
+  return app !== undefined && app !== null && (app as { source?: unknown }).source === 'panel';
+}
 
 /**
  * The legacy safety variables still present once accounts are declared (GATEWAY-DESIGN §7.6, SEC-102), as plain data
@@ -241,8 +267,6 @@ export interface LegacyLayer {
   readonly dailyCaps: Readonly<Partial<Record<QuotaAction, number>>>;
   /** CAP_MAIL_*, CAP_CALENDAR_*, CAP_CONTACTS_* present and not "true": that op off for every binding of the category. */
   readonly opsOff: readonly { readonly category: CategoryId; readonly op: OpClass }[];
-  /** CAP_M365_MAIL_READ / CAP_GMAIL_MAIL_READ present and not "true": read off for every binding of that connector. */
-  readonly connectorReadOff: readonly ConnectorId[];
   /** MAILBOX_OVERRIDES present (non-empty): the overrides (none when invalid) and whether they reached the icloud mail binding. */
   readonly mailboxOverrides: {
     readonly overrides: Readonly<Record<string, string>>; readonly invalid: boolean; readonly applied: boolean;
@@ -264,7 +288,9 @@ export interface GatewayConfig {
   readonly accounts: readonly GatewayAccount[];
   /** Declared mode only. */
   readonly legacy: LegacyLayer | null;
-  /** LINKED_TOKEN_KEY is set and strong (the linked families need it). */
+  /** LINKED_TOKEN_KEY is set and strong (Google and Microsoft accounts need it). */
   readonly linkedTokenKeyStrong: boolean;
+  /** The settings revision overlaid (cfg.panel.rev), or null when no stored settings apply. */
+  readonly panelRev: number | null;
   readonly issues: readonly ConfigIssue[];
 }

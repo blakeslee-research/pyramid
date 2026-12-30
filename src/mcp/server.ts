@@ -8,25 +8,42 @@
 // the call (a core tool: zod validation, invalid_input{field}, value never echoed, then its body; a category tool: the
 // tool layer's wrapper, src/gateway/tools.ts, which also does idempotency and audit) → rendering (§6.8) → one tool_call
 // line. The handler never throws, so the SDK never turns an exception message into a result.
+//
+// S3 (the owner's tool settings). What is listed, under which name and text, comes from the request's tool surface
+// (src/gateway/surface.ts, ToolDeps.surface, built by handler.ts from the settings' `tools` view; absent → the identity
+// surface, S2's texts and objects): the instructions are the surface's, a hidden built-in is not registered, a preset is.
+// A renamed tool's OLD name is never listed: when the request is a `tools/call` naming a retired name whose current tool is
+// registered in this request, ONE extra tool is registered under the old name for this request only, answering
+// not_found{reason:'tool_renamed', hint} naming the current tool (the server instance serves that one call, never a
+// tools/list). Otherwise an old or hidden name gets the library's unknown-tool answer. `listChanged` stays false: this
+// stateless server cannot notify a running client; the owner starts a new conversation.
 import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
 import type { z } from 'zod';
 import { CALENDAR_INSTRUCTIONS } from '../categories/calendar/tools';
 import { CONTACTS_INSTRUCTIONS } from '../categories/contacts/tools';
 import { MAIL_INSTRUCTIONS } from '../categories/mail/tools';
 import type { AppDeps, RequestScope } from '../core/context';
-import { toToolError } from '../core/errors';
+import { BridgeError, toToolError } from '../core/errors';
 import type { GrantView } from '../gateway/accounts';
 import type { CategoryName, OpClass } from '../gateway/contract';
+import { toolSurface, type ToolSurface } from '../gateway/surface';
 import { registerCategoryTools } from '../gateway/tools';
 import { renderError, renderSuccess } from './render';
-import { forListing, parseToolInput } from './schemas';
+import { forListing, parseToolInput, type ListingSchema } from './schemas';
 import { registerAccountTools } from './tools/account';
 
 /**
  * What every tool of one request shares. `grant` is TESTS ONLY until D7a (handler.ts never sets it): the grant view the
  * tools apply; absent = every v1 grant's view, `{tags: '*'}`.
+ *
+ * S3: `surface` is the request's tool surface (absent → the identity surface); `calledName` is the tool name of the
+ * request when it is a `tools/call` (handler.ts reads it from the parsed body), used only for the old-name answer.
+ *
+ * The owner's mail filter is `deps.mailFilter` (AppDeps, set by handler.ts per request), not a member of its own.
  */
-export type ToolDeps = { deps: AppDeps; scope: RequestScope; nonce: string; grant?: GrantView };
+export type ToolDeps = {
+  deps: AppDeps; scope: RequestScope; nonce: string; grant?: GrantView; surface?: ToolSurface; calledName?: string;
+};
 
 export const SERVER_NAME = 'icloud-mcp-bridge';
 export const SERVER_VERSION = '0.1.0';
@@ -55,11 +72,19 @@ export function writeHints(h: { destructive: boolean; idempotent?: boolean; open
 }
 
 interface BridgeToolBase {
+  /** The name registered (listed and called). */
   name: string;
+  /**
+   * S3: the built-in this tool runs (its default name), when `name` may differ (a renamed tool or a preset). Rendering and
+   * the tool_call line use it (`tool: base`, plus `called: name` only when the two differ). Absent: `name`.
+   */
+  base?: string;
   title: string;
-  /** Static text: never an account, label or tag (SEC-82). */
+  /** Static text: never an account, label or tag (SEC-82); owner text only as the tool surface allows. */
   description: string;
   annotations: BridgeAnnotations;
+  /** S3: the published schema when it is not forListing(input) (a surface entry's listing). */
+  listing?: ListingSchema;
 }
 
 /** A core tool (account_info, accounts_list): always listed, validated with `input`, never a write. */
@@ -79,13 +104,59 @@ export interface CategoryToolSpec extends BridgeToolBase {
   call: (args: unknown) => Promise<unknown>;
 }
 
+/** S3: a retired name, registered for the one tools/call that names it (never listed). */
+interface RetiredToolSpec extends BridgeToolBase {
+  family: 'retired';
+  call: (args: unknown) => Promise<unknown>;
+}
+
 export type BridgeToolSpec<S extends z.ZodType> = CoreToolSpec<S> | CategoryToolSpec;
 
 function errName(e: unknown): string {
   return e instanceof Error ? e.constructor.name : typeof e;
 }
 
+/** The names registered on each server (S3: the old-name answer needs to know whether the current tool is registered). */
+const registeredNames = new WeakMap<McpServer, Set<string>>();
+
+function noteRegistered(server: McpServer, name: string): void {
+  let s = registeredNames.get(server);
+  if (s === undefined) {
+    s = new Set();
+    registeredNames.set(server, s);
+  }
+  s.add(name);
+}
+
 export function registerBridgeTool<S extends z.ZodType>(server: McpServer, t: ToolDeps, spec: BridgeToolSpec<S>): void {
+  registerWrapped(server, t, spec);
+}
+
+/**
+ * S3 backstop: a name the library cannot hold. The library keeps its tools in a plain object and refuses a name whose
+ * lookup is truthy (`if (this._registeredTools[name]) throw ...`), so a name that is a member of Object.prototype
+ * (`constructor`, `toString`, `__proto__`, ...) would throw on registration and fail every request. The settings refuse
+ * such names; this check holds even for a stored one.
+ */
+export function isReservedToolName(name: unknown): boolean {
+  return typeof name !== 'string' || name in Object.prototype;
+}
+
+/** registerBridgeTool's body, shared with the retired-name registration below (the one wrapped registration path). */
+function registerWrapped<S extends z.ZodType>(server: McpServer, t: ToolDeps, spec: BridgeToolSpec<S> | RetiredToolSpec): void {
+  // S3: a name the library cannot hold is left out and logged with the base's name only (never the stored name), never thrown.
+  if (isReservedToolName(spec.name)) {
+    t.deps.log.error('internal_error', { cid: t.scope.correlationId, reason: 'tool_name_reserved', tool: spec.base ?? 'unknown' });
+    return;
+  }
+  // S3: names are unique by the settings' name rules; should two entries ever share one, the second is left out (the library
+  // would throw, failing every request) and logged.
+  if (registeredNames.get(server)?.has(spec.name) === true) {
+    t.deps.log.error('internal_error', { cid: t.scope.correlationId, reason: 'tool_name_duplicate', tool: spec.base ?? spec.name });
+    return;
+  }
+  const tool = spec.base ?? spec.name;
+  const called = tool !== spec.name ? { called: spec.name } : {};
   const handler = async (args: unknown): Promise<CallToolResult> => {
     const cid = t.scope.correlationId;
     const startedAt = Date.now();
@@ -95,25 +166,66 @@ export function registerBridgeTool<S extends z.ZodType>(server: McpServer, t: To
       result = 'call' in spec ? await spec.call(args) : await spec.run(parseToolInput(spec.input, args), t);
     } catch (e) {
       const code = toToolError(e, cid).error.code;
-      log.warn('tool_call', { cid, tool: spec.name, code, durMs: Date.now() - startedAt, ...(code === 'internal' ? { errName: errName(e) } : {}) });
+      log.warn('tool_call', { cid, tool, ...called, code, durMs: Date.now() - startedAt, ...(code === 'internal' ? { errName: errName(e) } : {}) });
       return renderError(e, cid);
     }
     try {
-      const rendered = renderSuccess(spec.name, result, t.nonce);
-      log.info('tool_call', { cid, tool: spec.name, code: 'ok', durMs: Date.now() - startedAt });
+      const rendered = renderSuccess(tool, result, t.nonce);
+      log.info('tool_call', { cid, tool, ...called, code: 'ok', durMs: Date.now() - startedAt });
       return rendered;
     } catch (e) {
       const code = toToolError(e, cid).error.code;
-      log.warn('tool_call', { cid, tool: spec.name, code, durMs: Date.now() - startedAt });
+      log.warn('tool_call', { cid, tool, ...called, code, durMs: Date.now() - startedAt });
       return renderError(e, cid);
     }
   };
   server.registerTool(spec.name, {
     title: spec.title,
     description: spec.description,
-    inputSchema: forListing(spec.input),
+    inputSchema: spec.listing ?? forListing((spec as { input: z.ZodType }).input),
     annotations: { ...spec.annotations },
   }, handler);
+  noteRegistered(server, spec.name);
+}
+
+/** A listing that validates nothing and lists an empty object (the retired name is never listed). */
+const RETIRED_LISTING: ListingSchema = {
+  '~standard': {
+    version: 1,
+    vendor: 'icloud-mcp-bridge',
+    validate: (value: unknown) => ({ value }),
+    jsonSchema: { input: () => ({ type: 'object' }), output: () => ({ type: 'object' }) },
+  },
+};
+
+/**
+ * S3: when this request is a tools/call naming a retired name whose current tool is registered here, the one extra tool
+ * under the old name, answering not_found{reason:'tool_renamed'} with the current name. Nothing else.
+ */
+function registerRetiredName(server: McpServer, t: ToolDeps, surface: ToolSurface): void {
+  const old = t.calledName;
+  if (typeof old !== 'string') return;
+  const names = registeredNames.get(server);
+  if (names === undefined || names.has(old)) return;
+  const current = surface.retired(old);
+  if (current === undefined || !names.has(current)) return;
+  const entry = surface.byName(current);
+  if (entry === undefined) return;
+  registerWrapped(server, t, {
+    name: old,
+    base: entry.base,
+    title: entry.title,
+    description: `Renamed: this tool is now called ${current}.`,
+    family: 'retired',
+    annotations: { ...entry.annotations },
+    listing: RETIRED_LISTING,
+    call: async () => {
+      throw new BridgeError('not_found', {
+        reason: 'tool_renamed',
+        hint: `This tool is now called ${current}. Start a new conversation so the current tool list is read.`,
+      });
+    },
+  });
 }
 
 /**
@@ -121,8 +233,12 @@ export function registerBridgeTool<S extends z.ZodType>(server: McpServer, t: To
  * tools a binding of the grant enables. registerCategoryTools builds the request's call state when any tool family is
  * effective (the moment createServices ran before D6b), which runs the once-per-isolate realm observation
  * (gateway/tools.ts observeRealmOnce).
+ *
+ * S3: the instructions and the tools come from the request's tool surface (identity without a `tools` section: the very
+ * SERVER_INSTRUCTIONS string and S2's tools); then, for a tools/call naming a retired name, registerRetiredName.
  */
 export function buildServer(t: ToolDeps): McpServer {
+  const surface = t.surface ?? toolSurface(null);
   // icons and websiteUrl (MCP 2025-11-25 Implementation fields): clients that show a server icon read it from here
   // rather than (or before) the site's favicon. Absolute URLs on our own origin, served by src/auth/favicon.ts.
   const origin = t.deps.cfg.origin;
@@ -136,7 +252,7 @@ export function buildServer(t: ToolDeps): McpServer {
     ],
   }, {
     capabilities: { tools: { listChanged: false } },
-    instructions: SERVER_INSTRUCTIONS,
+    instructions: surface.instructions,
     cacheHints: {
       'tools/list': { ttlMs: 300_000, cacheScope: 'private' },
       'server/discover': { ttlMs: 300_000, cacheScope: 'private' },
@@ -145,5 +261,6 @@ export function buildServer(t: ToolDeps): McpServer {
   });
   registerAccountTools(server, t);
   registerCategoryTools(server, t);
+  registerRetiredName(server, t, surface);
   return server;
 }

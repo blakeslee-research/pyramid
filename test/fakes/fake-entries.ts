@@ -7,6 +7,9 @@
 //   __setEntriesForTest(fake.factory());                  // src/gateway/tools.ts seam (test mode only)
 //   // or build Entries directly: fake.entries()
 //   expect(fake.callsTo('mail', 'send')).toHaveLength(1);
+//   // Run 2 S2: one fake per Google or Microsoft account (else the provider's group fake serves every account of it)
+//   const work = fake.restAccount('graph', 'work');
+//   expect(fake.callsTo('m365', 'send', 'work')).toHaveLength(1);
 import type { ServiceContext } from '../../src/core/context';
 import { untrusted } from '../../src/core/content';
 import { encodeMessageId, encodePathId } from '../../src/core/ids';
@@ -14,10 +17,11 @@ import type {
   AttachmentContent, CalendarInfo, CalendarService, CalendarWriteResult, ComposeRequest, Contact, ContactSummary, ContactsService,
   DraftResult, EventDetail, EventInstance, MailEnvelope, MailFolder, MailMessage, MailService, MailUpdateResult, Page, SendResult,
 } from '../../src/core/services';
-import type { EntryGroup, Entries, EntriesFactory } from '../../src/gateway/tools';
+import type { EntryGroup, Entries, EntriesFactory, RestMailGroup } from '../../src/gateway/tools';
 
 export type { EntryGroup };
-export interface FakeCall { group: EntryGroup; method: string; args: unknown[] }
+/** One recorded call. `account`: the account of a per-account REST fake (restAccount); absent for the group fakes. */
+export interface FakeCall { group: EntryGroup; method: string; args: unknown[]; account?: string }
 
 // ----- canned identifiers -----
 export const FAKE_IDS = {
@@ -89,12 +93,12 @@ export function fakeContact(over: Partial<Contact> = {}): Contact {
 class Recorder<S> {
   /** Per-method overrides; set any method to replace the canned behaviour. */
   impl: Partial<S> = {};
-  constructor(protected readonly group: EntryGroup, protected readonly sink: FakeCall[]) {}
+  constructor(protected readonly group: EntryGroup, protected readonly sink: FakeCall[], protected readonly account?: string) {}
 
   protected async run<R>(method: keyof S & string, args: unknown[], dflt: () => R | Promise<R>): Promise<R> {
     let copy: unknown[];
     try { copy = structuredClone(args); } catch { copy = args; }
-    this.sink.push({ group: this.group, method, args: copy });
+    this.sink.push({ group: this.group, method, args: copy, ...(this.account !== undefined ? { account: this.account } : {}) });
     const o = this.impl[method] as unknown;
     if (typeof o === 'function') return (await (o as (...a: unknown[]) => unknown)(...args)) as R;
     return dflt();
@@ -190,11 +194,18 @@ export class FakeContactsService extends Recorder<ContactsService> implements Co
 
 export interface FakeEntries {
   mail: FakeMailService; calendar: FakeCalendarService; contacts: FakeContactsService;
-  /** The linked work accounts (only their read methods are part of the contract). */
+  /** The Microsoft and Google mail accounts' group fakes (every account of the provider unless restAccount made its own). */
   m365: FakeMailService; gmail: FakeMailService;
-  /** All calls across the three services, in order. */
+  /** All calls across the services, in order. */
   calls: FakeCall[];
-  callsTo(group: EntryGroup, method: string): FakeCall[];
+  /** The calls of `group` to `method` (of `account` only, when given: a per-account REST fake). */
+  callsTo(group: EntryGroup, method: string, account?: string): FakeCall[];
+  /**
+   * Run 2 S2: the fake of ONE Google or Microsoft account (made on first use, recorded under group 'm365' or 'gmail' with
+   * the account): entries() and factory() hand it out under `rest['<group>:<account>']`, so a call of that account
+   * reaches it and not the group fake.
+   */
+  restAccount(group: RestMailGroup, account: string): FakeMailService;
   /** An Entries object; groups listed in `disabled` are null. */
   entries(disabled?: EntryGroup[]): Entries;
   /**
@@ -214,26 +225,53 @@ export function createFakeEntries(): FakeEntries {
   const m365 = new FakeMailService('m365', calls);
   const gmail = new FakeMailService('gmail', calls);
   const contexts: ServiceContext[] = [];
+  const perAccount = new Map<string, FakeMailService>();
+  const seamGroup = (g: RestMailGroup): 'm365' | 'gmail' => (g === 'graph' ? 'm365' : 'gmail');
+  /** The per-account fakes, `null` for those of a disabled group (or one whose family is off). */
+  const restOf = (off: (g: 'm365' | 'gmail') => boolean): Record<string, FakeMailService | null> | undefined => {
+    if (perAccount.size === 0) return undefined;
+    const out: Record<string, FakeMailService | null> = {};
+    for (const [key, svc] of perAccount) out[key] = off(key.startsWith('graph:') ? 'm365' : 'gmail') ? null : svc;
+    return out;
+  };
   return {
     mail, calendar, contacts, m365, gmail, calls, contexts,
-    callsTo: (group, method) => calls.filter((c) => c.group === group && c.method === method),
-    entries: (disabled = []) => ({
-      mail: disabled.includes('mail') ? null : mail,
-      calendar: disabled.includes('calendar') ? null : calendar,
-      contacts: disabled.includes('contacts') ? null : contacts,
-      m365: disabled.includes('m365') ? null : m365,
-      gmail: disabled.includes('gmail') ? null : gmail,
-    }),
+    callsTo: (group, method, account) => calls.filter((c) => c.group === group && c.method === method && (account === undefined || c.account === account)),
+    restAccount: (group, account) => {
+      const key = `${group}:${account}`;
+      let svc = perAccount.get(key);
+      if (svc === undefined) {
+        svc = new FakeMailService(seamGroup(group), calls, account);
+        perAccount.set(key, svc);
+      }
+      return svc;
+    },
+    entries: (disabled = []) => {
+      const rest = restOf((g) => disabled.includes(g));
+      return {
+        mail: disabled.includes('mail') ? null : mail,
+        calendar: disabled.includes('calendar') ? null : calendar,
+        contacts: disabled.includes('contacts') ? null : contacts,
+        m365: disabled.includes('m365') ? null : m365,
+        gmail: disabled.includes('gmail') ? null : gmail,
+        ...(rest !== undefined ? { rest } : {}),
+      };
+    },
     factory: (o = {}) => (deps, sctx) => {
       contexts.push(sctx);
-      if (o.respectConfig === false) return { mail, calendar, contacts, m365, gmail };
+      if (o.respectConfig === false) {
+        const rest = restOf(() => false);
+        return { mail, calendar, contacts, m365, gmail, ...(rest !== undefined ? { rest } : {}) };
+      }
       const e = deps.cfg.effective;
+      const rest = restOf((g) => e[g === 'm365' ? 'm365.mail.read' : 'gmail.mail.read'] !== true);
       return {
         mail: e['mail.read'] || e['mail.write'] || e['mail.send'] ? mail : null,
         calendar: e['calendar.read'] || e['calendar.write'] ? calendar : null,
         contacts: e['contacts.read'] || e['contacts.write'] ? contacts : null,
         m365: e['m365.mail.read'] ? m365 : null,
         gmail: e['gmail.mail.read'] ? gmail : null,
+        ...(rest !== undefined ? { rest } : {}),
       };
     },
   };

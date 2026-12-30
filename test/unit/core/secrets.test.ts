@@ -1,16 +1,20 @@
 // The secrets broker (GATEWAY-DESIGN §6.6, P4b): every accessor, the closed name sets, missing / empty / non-string
 // secrets (each must behave exactly as the call site did before the broker), the pinned credential fingerprint, and
-// that nothing a function throws or logs carries a secret value.
+// that nothing a function throws or logs carries a secret value. S2: the OAuth client secrets left the closed set; they
+// are panel secrets now (sealPanelSecret / appClientSecret, pinned at the end of this file).
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseConfig, setupTokenStrength } from '../../../src/core/config';
-import { sha256Hex } from '../../../src/core/crypto';
+import { b64urlDecode, b64urlEncode, sha256Hex } from '../../../src/core/crypto';
 import type { Env } from '../../../src/core/env';
 import { BridgeError } from '../../../src/core/errors';
 import {
-  basicAuthorization, linkedTokenKey, loginPassword, oauthClientSecret, SECRET_NAMES, secretFingerprint, secretPresent,
-  secretStrength, setupToken, type OAuthClientSecretName, type PasswordSecretName, type StrengthSecretName,
+  appClientSecret, appSecretAad, basicAuthorization, linkedTokenKey, loginPassword, PANEL_SECRET_RE, SECRET_NAMES, sealPanelSecret, secretFingerprint,
+  secretPresent, secretRefOf, secretStrength, setupToken, type PasswordSecretName, type StrengthSecretName,
 } from '../../../src/core/secrets';
+import { PANEL_SECRET_RE as DOC_PANEL_SECRET_RE, secretRefOf as docSecretRefOf } from '../../../src/settings/doc';
+import { FakeState } from '../../fakes/fake-state';
 import { TEST_PASSWORD, testEnv } from '../../fakes/test-deps';
+import { stateNamespace } from '../gateway/oauth/helpers';
 
 /** A strong token (passes the SETUP_TOKEN rule) and a weak one (too short). */
 const STRONG = 'k9Qz-Lr2v_Xw8TbYp4Nh6Js1Gm3Fd7Ca0Ue5';
@@ -46,8 +50,8 @@ function expectInternalWithoutDetail(e: unknown): void {
 }
 
 describe('the closed set', () => {
-  it('names exactly the five fixed secrets', () => {
-    expect([...SECRET_NAMES]).toEqual(['APPLE_APP_PASSWORD', 'SETUP_TOKEN', 'LINKED_TOKEN_KEY', 'M365_CLIENT_SECRET', 'GMAIL_CLIENT_SECRET']);
+  it('names exactly the three fixed secrets (the OAuth client secrets are panel secrets since S2)', () => {
+    expect([...SECRET_NAMES]).toEqual(['APPLE_APP_PASSWORD', 'SETUP_TOKEN', 'LINKED_TOKEN_KEY']);
     expect(Object.isFrozen(SECRET_NAMES)).toBe(true);
   });
 
@@ -60,9 +64,6 @@ describe('the closed set', () => {
     for (const n of bad) {
       expectInternalWithoutDetail(thrown(() => basicAuthorization(env, 'u', n as PasswordSecretName)));
       expectInternalWithoutDetail(thrown(() => loginPassword(env, n as PasswordSecretName)));
-    }
-    for (const n of ['APPLE_APP_PASSWORD', 'SETUP_TOKEN', 'LINKED_TOKEN_KEY', 'MAIL_ADDRESS', '__proto__', '']) {
-      expectInternalWithoutDetail(thrown(() => oauthClientSecret(env, n as OAuthClientSecretName)));
     }
     for (const n of ['APPLE_APP_PASSWORD', 'M365_CLIENT_SECRET', 'GMAIL_CLIENT_SECRET', 'MAIL_ADDRESS', '__proto__', '']) {
       expectInternalWithoutDetail(thrown(() => secretStrength(env, n as StrengthSecretName)));
@@ -130,17 +131,12 @@ describe('basicAuthorization', () => {
   });
 });
 
-describe('oauthClientSecret', () => {
-  it('returns each provider\'s own secret, never the other\'s', () => {
-    const env = envWith({ M365_CLIENT_SECRET: 'm-secret', GMAIL_CLIENT_SECRET: 'g-secret' });
-    expect(oauthClientSecret(env, 'M365_CLIENT_SECRET')).toBe('m-secret');
-    expect(oauthClientSecret(env, 'GMAIL_CLIENT_SECRET')).toBe('g-secret');
-  });
-
-  it('is null for a missing, empty or non-string secret', () => {
-    for (const n of ['M365_CLIENT_SECRET', 'GMAIL_CLIENT_SECRET'] as const) {
-      expect(oauthClientSecret(envWith({ [n]: '' }), n)).toBeNull();
-      for (const v of NON_STRINGS) expect(oauthClientSecret(envWith({ [n]: v }), n)).toBeNull();
+describe('the OAuth client secrets are no longer environment secrets', () => {
+  it('no accessor reads M365_CLIENT_SECRET or GMAIL_CLIENT_SECRET from env any more', () => {
+    const env = envWith({ M365_CLIENT_SECRET: CANARY, GMAIL_CLIENT_SECRET: CANARY });
+    for (const n of ['M365_CLIENT_SECRET', 'GMAIL_CLIENT_SECRET']) {
+      expect((SECRET_NAMES as readonly string[]).includes(n)).toBe(false);
+      expectInternalWithoutDetail(thrown(() => loginPassword(env, n as PasswordSecretName)));
     }
   });
 });
@@ -234,13 +230,11 @@ describe('nothing leaks', () => {
     outputs.push(secretPresent(env, 'APPLE_APP_PASSWORD'), secretStrength(env, 'SETUP_TOKEN'), secretStrength(env, 'LINKED_TOKEN_KEY'));
     outputs.push(await secretFingerprint(env, 'APPLE_APP_PASSWORD'));
     basicAuthorization(env, 'u', 'APPLE_APP_PASSWORD');
-    oauthClientSecret(env, 'M365_CLIENT_SECRET');
     loginPassword(env, 'APPLE_APP_PASSWORD');
     setupToken(env);
     linkedTokenKey(env);
     for (const fn of [
       () => basicAuthorization(env, 'u', 'SETUP_TOKEN' as PasswordSecretName),
-      () => oauthClientSecret(env, 'APPLE_APP_PASSWORD' as OAuthClientSecretName),
       () => loginPassword(env, 'M365_CLIENT_SECRET' as PasswordSecretName),
       () => secretStrength(env, 'APPLE_APP_PASSWORD' as StrengthSecretName),
     ]) {
@@ -249,5 +243,120 @@ describe('nothing leaks', () => {
     for (const s of spies) expect(s).not.toHaveBeenCalled();
     // Presence, strength and the fingerprint are the only answers that are not the secret itself; none contains it.
     expect(JSON.stringify(outputs)).not.toContain(CANARY);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S2: sealed panel secrets. Pinned against an INDEPENDENT implementation from the literal constants: HKDF-SHA-256 over
+// LINKED_TOKEN_KEY, salt 'icloud-mcp-bridge/linked-accounts', info 'app-secret-v1', AES-256-GCM, the 's1.' form, the
+// additional data 'app1:<appId>:<provider>:<clientId>', and the name 'app:<appId>:<first 12 hex of sha256(clientId)>'.
+
+const enc = new TextEncoder();
+const APP = { id: 'ms', provider: 'microsoft' as const, clientId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' };
+const APP_SECRET = 'app-secret-canary-Qv7~x.Y_0';
+
+async function appKey(secret = STRONG, info = 'app-secret-v1'): Promise<CryptoKey> {
+  const ikm = await crypto.subtle.importKey('raw', enc.encode(secret), 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: enc.encode('icloud-mcp-bridge/linked-accounts'), info: enc.encode(info) }, ikm,
+    { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+
+async function openIndependently(sealed: string, aad: string, info?: string): Promise<string | null> {
+  const m = /^s1\.([A-Za-z0-9_-]{16})\.([A-Za-z0-9_-]+)$/.exec(sealed);
+  if (m === null) return null;
+  try {
+    return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64urlDecode(m[1]!), additionalData: enc.encode(aad) }, await appKey(STRONG, info), b64urlDecode(m[2]!)));
+  } catch {
+    return null;
+  }
+}
+
+async function sealIndependently(plain: string, aad: string, info?: string): Promise<string> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(aad) }, await appKey(STRONG, info), enc.encode(plain));
+  return `s1.${b64urlEncode(iv)}.${b64urlEncode(new Uint8Array(ct))}`;
+}
+
+function panelEnv(state: FakeState, key: unknown = STRONG): Env {
+  return envWith({ LINKED_TOKEN_KEY: key, STATE: stateNamespace(state) });
+}
+
+describe('sealPanelSecret / appClientSecret', () => {
+  it('the constants: what sealPanelSecret writes an independent opener reads, under app1 additional data and the app-secret-v1 info', async () => {
+    const env = panelEnv(new FakeState());
+    expect(appSecretAad(APP)).toBe(`app1:ms:microsoft:${APP.clientId}`);
+    const sealed = await sealPanelSecret(env, APP_SECRET, appSecretAad(APP));
+    expect(sealed).toMatch(/^s1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{24,}$/);
+    expect(await openIndependently(sealed, `app1:ms:microsoft:${APP.clientId}`)).toBe(APP_SECRET);
+    // A separate key: neither the link key (seal-v1) nor any other info opens it.
+    expect(await openIndependently(sealed, `app1:ms:microsoft:${APP.clientId}`, 'seal-v1')).toBeNull();
+  });
+
+  it('secretRefOf: app:<id>:<12 hex of sha256(clientId)>, the same as the settings document\'s', async () => {
+    const ref = await secretRefOf(APP);
+    expect(ref).toBe(`app:ms:${(await sha256Hex(APP.clientId)).slice(0, 12)}`);
+    expect(ref).toBe(await docSecretRefOf(APP));
+    for (const v of [APP_SECRET, 'x'.repeat(8), 'x'.repeat(512), 'short', 'x'.repeat(513), 'with space', 'tab\tx12345', 'ünïcödé-secret']) {
+      expect(PANEL_SECRET_RE.test(v), v).toBe(DOC_PANEL_SECRET_RE.test(v));
+    }
+  });
+
+  it('appClientSecret: one secretGet of the app\'s ref, opened with the app\'s additional data', async () => {
+    const state = new FakeState();
+    const env = panelEnv(state);
+    await state.secretPut(await secretRefOf(APP), await sealIndependently(APP_SECRET, appSecretAad(APP)));
+    expect(await appClientSecret(env, APP)).toBe(APP_SECRET);
+    expect(state.calls.filter((c) => c.method === 'secretGet').map((c) => c.args)).toEqual([[await secretRefOf(APP)]]);
+  });
+
+  it('null when missing, sealed for another client id, provider or app, under another key, or tampered', async () => {
+    const state = new FakeState();
+    const env = panelEnv(state);
+    expect(await appClientSecret(env, APP)).toBeNull();
+    const ref = await secretRefOf(APP);
+    for (const aad of [`app1:ms:microsoft:other-client`, `app1:ms:google:${APP.clientId}`, `app1:ms2:microsoft:${APP.clientId}`]) {
+      await state.secretPut(ref, await sealIndependently(APP_SECRET, aad));
+      expect(await appClientSecret(env, APP), aad).toBeNull();
+    }
+    await state.secretPut(ref, await sealPanelSecret(env, APP_SECRET, appSecretAad(APP)));
+    expect(await appClientSecret(panelEnv(state, `${STRONG}-rotated`), APP)).toBeNull();
+    expect(await appClientSecret(panelEnv(state, WEAK), APP)).toBeNull();
+    const good = (await state.secretGet(ref))!.sealed;
+    await state.secretPut(ref, `${good.slice(0, -2)}${good.endsWith('AA') ? 'BA' : 'AA'}`);
+    expect(await appClientSecret(env, APP)).toBeNull();
+    // A changed client id names another secret: the old one is not even read.
+    expect(await appClientSecret(env, { ...APP, clientId: 'ffffffff-bbbb-cccc-dddd-eeeeeeeeeeee' })).toBeNull();
+  });
+
+  it('refuses a value outside 8..512 printable characters, a malformed app, or no strong key, with a bare internal', async () => {
+    const env = panelEnv(new FakeState());
+    for (const v of ['short', 'with space inside', 'x'.repeat(513), 'tab\tinside1', 'ünïcödé-secret']) {
+      expectInternalWithoutDetail(await sealPanelSecret(env, v, appSecretAad(APP)).then(() => undefined, (e: unknown) => e));
+    }
+    expectInternalWithoutDetail(await sealPanelSecret(panelEnv(new FakeState(), WEAK), APP_SECRET, appSecretAad(APP)).then(() => undefined, (e: unknown) => e));
+    expectInternalWithoutDetail(thrown(() => appSecretAad({ ...APP, id: 'Bad Id' })));
+    expectInternalWithoutDetail(thrown(() => appSecretAad({ ...APP, provider: 'yahoo' as never })));
+    expectInternalWithoutDetail(await appClientSecret(env, { ...APP, clientId: 'has space' }).then(() => undefined, (e: unknown) => e));
+  });
+
+  it('a state failure is internal{state_unavailable} and carries nothing else', async () => {
+    const state = new FakeState();
+    state.failNext('secretGet', 1, () => new Error(`boom ${APP_SECRET}`));
+    const e = await appClientSecret(panelEnv(state), APP).then(() => undefined, (x: unknown) => x);
+    expect(e).toBeInstanceOf(BridgeError);
+    expect((e as BridgeError).detail).toEqual({ reason: 'state_unavailable' });
+    expect(JSON.stringify(e)).not.toContain(APP_SECRET);
+  });
+
+  it('never writes to the console, never returns the value in an error', async () => {
+    const spies = (['log', 'info', 'warn', 'error', 'debug', 'trace'] as const).map((m) => vi.spyOn(console, m).mockImplementation(() => undefined));
+    const state = new FakeState();
+    const env = panelEnv(state);
+    await state.secretPut(await secretRefOf(APP), await sealPanelSecret(env, APP_SECRET, appSecretAad(APP)));
+    await appClientSecret(env, APP);
+    const err = await sealPanelSecret(env, `${APP_SECRET} x`, appSecretAad(APP)).then(() => undefined, (e: unknown) => e);
+    expect(JSON.stringify(err)).not.toContain(APP_SECRET);
+    for (const s of spies) expect(s).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
   });
 });

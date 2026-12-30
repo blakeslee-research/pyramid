@@ -5,14 +5,14 @@
 // and the additional data 'link2:<account>:<provider>:<address>'. A change to any of them turns these tests red.
 import { describe, expect, it } from 'vitest';
 import { b64urlDecode, b64urlEncode } from '../../../../src/core/crypto';
-import { linkMac, openToken, sealToken, type SealBinding } from '../../../../src/gateway/oauth/seal';
-import { GMAIL_ADDRESS, LINK_KEY, LINKED_ENV, M365_ADDRESS } from '../../../fakes/fake-linked';
+import { clientIdHash, linkBindingFor, linkMac, openLink, openToken, sealLink, sealToken, type LinkSealBinding, type SealBinding } from '../../../../src/gateway/oauth/seal';
+import { G_ADDRESS as GMAIL_ADDRESS, LINK_KEY, MS_ADDRESS as M365_ADDRESS } from './helpers';
 import { testEnv } from '../../../fakes/test-deps';
 
 const SALT = 'icloud-mcp-bridge/linked-accounts';
 const PURPOSES = ['seal', 'link-state'] as const;
 const enc = new TextEncoder();
-const env = testEnv({ ...LINKED_ENV });
+const env = testEnv({ LINKED_TOKEN_KEY: LINK_KEY });
 
 const M: SealBinding = { account: 'm365', provider: 'microsoft', address: M365_ADDRESS };
 const G: SealBinding = { account: 'gmail', provider: 'google', address: GMAIL_ADDRESS };
@@ -96,12 +96,82 @@ describe('account-bound additional data (link2:)', () => {
   it('the key comes from the broker: a missing or weak LINKED_TOKEN_KEY seals nothing and opens nothing', async () => {
     const sealed = await sealToken(env, M, 'refresh-token-0008');
     for (const k of [undefined, '', 'short']) {
-      const weak = testEnv({ ...LINKED_ENV, LINKED_TOKEN_KEY: k });
+      const weak = testEnv({ LINKED_TOKEN_KEY: k });
       await expect(sealToken(weak, M, 'refresh-token-0008')).rejects.toThrow('seal: key');
       expect(await openToken(weak, M, sealed)).toBeNull();
       expect(await linkMac(weak, 'x')).toBeNull();
     }
     // Another strong key: nothing opens either.
-    expect(await openToken(testEnv({ ...LINKED_ENV, LINKED_TOKEN_KEY: `${LINK_KEY}-rotated` }), M, sealed)).toBeNull();
+    expect(await openToken(testEnv({ LINKED_TOKEN_KEY: `${LINK_KEY}-rotated` }), M, sealed)).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S2: the link3 form. The same key (seal-v1) and s1. form; plaintext exactly {"v":1,"sub":"<pin>","rt":"<refresh token>"};
+// additional data 'link3:<account>:<provider>:<appId>:<first 12 hex of sha256(clientId)>'.
+
+const MS_PIN = 'ms:11111111-2222-3333-4444-555555555555:66666666-7777-8888-9999-000000000000';
+const G_PIN = 'g:109876543210987654321';
+const MS_CLIENT_ID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+const L: LinkSealBinding = { account: 'work-ms', provider: 'microsoft', appId: 'ms', clientIdHash: '' };
+
+async function sha12(s: string): Promise<string> {
+  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(s)));
+  return Array.from(d.subarray(0, 6), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+describe('link3 (pin and refresh token sealed together)', () => {
+  it('clientIdHash is the first 12 hex of sha256(clientId), as entered; linkBindingFor uses it', async () => {
+    expect(await clientIdHash(MS_CLIENT_ID)).toBe(await sha12(MS_CLIENT_ID));
+    expect(await clientIdHash(MS_CLIENT_ID)).toMatch(/^[0-9a-f]{12}$/);
+    expect(await clientIdHash(MS_CLIENT_ID.toUpperCase())).not.toBe(await clientIdHash(MS_CLIENT_ID));
+    expect(await linkBindingFor('work-ms', { id: 'ms', provider: 'microsoft', clientId: MS_CLIENT_ID }))
+      .toEqual({ ...L, clientIdHash: await sha12(MS_CLIENT_ID) });
+  });
+
+  it('the exact additional data and plaintext: an independent opener reads what sealLink wrote, and the reverse', async () => {
+    const b = { ...L, clientIdHash: await sha12(MS_CLIENT_ID) };
+    const sealed = await sealLink(env, b, { pin: MS_PIN, refreshToken: 'refresh-token-0101' });
+    expect(sealed).toMatch(/^s1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{24,}$/);
+    expect(await openIndependently(`link3:work-ms:microsoft:ms:${b.clientIdHash}`, sealed)).toBe(`{"v":1,"sub":"${MS_PIN}","rt":"refresh-token-0101"}`);
+    const mine = await sealIndependently(`link3:work-ms:microsoft:ms:${b.clientIdHash}`, `{"v":1,"sub":"${MS_PIN}","rt":"refresh-token-0102"}`);
+    expect(await openLink(env, b, mine)).toEqual({ pin: MS_PIN, refreshToken: 'refresh-token-0102' });
+  });
+
+  it('opens only for its account, provider, app and client id hash; never as link2, never under another key', async () => {
+    const b = { ...L, clientIdHash: await sha12(MS_CLIENT_ID) };
+    const sealed = await sealLink(env, b, { pin: MS_PIN, refreshToken: 'refresh-token-0103' });
+    expect(await openLink(env, b, sealed)).toEqual({ pin: MS_PIN, refreshToken: 'refresh-token-0103' });
+    for (const other of [{ ...b, account: 'work-ms2' }, { ...b, provider: 'google' as const }, { ...b, appId: 'ms2' }, { ...b, clientIdHash: 'ffffffffffff' }]) {
+      expect(await openLink(env, other, sealed), JSON.stringify(other)).toBeNull();
+    }
+    expect(await openToken(env, { account: 'work-ms', provider: 'microsoft', address: M365_ADDRESS }, sealed)).toBeNull();
+    // A link2 value never opens as link3.
+    expect(await openLink(env, b, await sealToken(env, { account: 'work-ms', provider: 'microsoft', address: M365_ADDRESS }, 'refresh-token-0104'))).toBeNull();
+    expect(await openLink(testEnv({ LINKED_TOKEN_KEY: `${LINK_KEY}-rotated` }), b, sealed)).toBeNull();
+    expect(await openLink(testEnv({ LINKED_TOKEN_KEY: undefined }), b, sealed)).toBeNull();
+  });
+
+  it('content other than exactly the link3 JSON does not open', async () => {
+    const b = { ...L, clientIdHash: await sha12(MS_CLIENT_ID) };
+    const ad = `link3:work-ms:microsoft:ms:${b.clientIdHash}`;
+    for (const pt of [
+      'refresh-token-0105', `{"v":2,"sub":"${MS_PIN}","rt":"refresh-token-0105"}`, `{"v":1,"sub":"owner@work.example","rt":"refresh-token-0105"}`,
+      `{"v":1,"sub":"${MS_PIN}","rt":"has space"}`, `{"v":1,"sub":"${MS_PIN}","rt":"refresh-token-0105","x":1}`, `{"v":1,"sub":"${MS_PIN}"}`, '[1]',
+    ]) {
+      expect(await openLink(env, b, await sealIndependently(ad, pt)), pt).toBeNull();
+    }
+  });
+
+  it('refuses to seal a malformed pin, token or binding, or without a strong key (no value in the error)', async () => {
+    const b = { ...L, clientIdHash: await sha12(MS_CLIENT_ID) };
+    await expect(sealLink(env, b, { pin: 'owner@work.example', refreshToken: 'refresh-token-0106' })).rejects.toThrow('seal: pin');
+    await expect(sealLink(env, b, { pin: 'ms:X:Y', refreshToken: 'refresh-token-0106' })).rejects.toThrow('seal: pin');
+    await expect(sealLink(env, b, { pin: G_PIN, refreshToken: 'short' })).rejects.toThrow('seal: token');
+    await expect(sealLink(env, { ...b, account: 'Bad:Account' }, { pin: G_PIN, refreshToken: 'refresh-token-0106' })).rejects.toThrow('seal: binding');
+    await expect(sealLink(env, { ...b, clientIdHash: 'xyz' }, { pin: G_PIN, refreshToken: 'refresh-token-0106' })).rejects.toThrow('seal: binding');
+    await expect(sealLink(testEnv({ LINKED_TOKEN_KEY: 'short' }), b, { pin: G_PIN, refreshToken: 'refresh-token-0106' })).rejects.toThrow('seal: key');
+    const err = await sealLink(env, b, { pin: G_PIN, refreshToken: 'tok with-space' }).catch((e: unknown) => e);
+    expect(String((err as Error).message)).not.toContain('tok with-space');
   });
 });

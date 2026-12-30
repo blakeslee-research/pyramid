@@ -34,8 +34,7 @@ const PERMISSIVE = {
 /** The meet the policy phase will compute for one binding op (test-side reference: declared op AND the layer). */
 function opAfterLayer(b: GatewayBinding, op: OpClass, layer: LegacyLayer): boolean {
   if (!b.ops[op]) return false;
-  if (layer.opsOff.some((x) => x.category === b.category && x.op === op)) return false;
-  return !(op === 'read' && layer.connectorReadOff.includes(b.connector));
+  return !layer.opsOff.some((x) => x.category === b.category && x.op === op);
 }
 function capAfterLayer(declared: number | undefined, layer: LegacyLayer, a: QuotaAction): number | undefined {
   const l = layer.dailyCaps[a];
@@ -49,17 +48,18 @@ function allowlistAfterLayer(declared: readonly string[] | null, layer: LegacyLa
   return declared === null ? base : declared.filter((x) => base.includes(x));
 }
 
-const FAMILY_OP: Readonly<Record<Family, readonly [string, 'mail' | 'calendar' | 'contacts', OpClass]>> = {
+/** The families with a deployment switch (Run 2 S2: the two REST mail families have none; they come from the panel). */
+type SwitchFamily = Exclude<Family, 'm365.mail.read' | 'gmail.mail.read'>;
+const FAMILY_OP: Readonly<Record<SwitchFamily, readonly [string, 'mail' | 'calendar' | 'contacts', OpClass]>> = {
   'mail.read': ['icloud', 'mail', 'read'], 'mail.write': ['icloud', 'mail', 'write'], 'mail.send': ['icloud', 'mail', 'send'],
   'calendar.read': ['icloud', 'calendar', 'read'], 'calendar.write': ['icloud', 'calendar', 'write'],
   'contacts.read': ['icloud', 'contacts', 'read'], 'contacts.write': ['icloud', 'contacts', 'write'],
-  'm365.mail.read': ['m365', 'mail', 'read'], 'gmail.mail.read': ['gmail', 'mail', 'read'],
 };
-const FLAG_VAR: Readonly<Record<Family, string>> = {
+const FLAG_VAR: Readonly<Record<SwitchFamily, string>> = {
   'mail.read': 'CAP_MAIL_READ', 'mail.write': 'CAP_MAIL_WRITE', 'mail.send': 'CAP_MAIL_SEND', 'calendar.read': 'CAP_CALENDAR_READ',
   'calendar.write': 'CAP_CALENDAR_WRITE', 'contacts.read': 'CAP_CONTACTS_READ', 'contacts.write': 'CAP_CONTACTS_WRITE',
-  'm365.mail.read': 'CAP_M365_MAIL_READ', 'gmail.mail.read': 'CAP_GMAIL_MAIL_READ',
 };
+const SWITCH_FAMILIES = FAMILIES.filter((f): f is SwitchFamily => Object.hasOwn(FLAG_VAR, f));
 
 describe('each legacy safety variable: absent, empty, valid, invalid', () => {
   it('OUTBOUND_ALLOWLIST: absent adds nothing; empty means nobody; valid is the list; invalid is invalid', () => {
@@ -84,7 +84,7 @@ describe('each legacy safety variable: absent, empty, valid, invalid', () => {
     expect(layerOf(env({ [variable]: 7 })).dailyCaps).toEqual({ [action]: 7 });
   });
 
-  it.each(FAMILIES.filter((f) => !f.includes('.mail.read') || f === 'mail.read'))('%s switch: absent nothing, "true" removable, anything else turns the op off', (f) => {
+  it.each(SWITCH_FAMILIES)('%s switch: absent nothing, "true" removable, anything else turns the op off', (f) => {
     const variable = FLAG_VAR[f];
     const [, category, op] = FAMILY_OP[f];
     expect(layerOf(env()).opsOff).toEqual([]);
@@ -98,9 +98,16 @@ describe('each legacy safety variable: absent, empty, valid, invalid', () => {
     }
   });
 
-  it.each([['CAP_M365_MAIL_READ', 'graph-mail'], ['CAP_GMAIL_MAIL_READ', 'gmail-mail']] as const)('%s: anything but "true" turns read off for every %s binding', (variable, connector) => {
-    expect(layerOf(env({ [variable]: 'true' })).connectorReadOff).toEqual([]);
-    for (const v of ['false', '', 'nope']) expect(layerOf(env({ [variable]: v })).connectorReadOff).toEqual([connector]);
+  it('Run 2: the former linked switches CAP_M365_MAIL_READ and CAP_GMAIL_MAIL_READ are no legacy variables any more', () => {
+    for (const variable of ['CAP_M365_MAIL_READ', 'CAP_GMAIL_MAIL_READ']) {
+      for (const v of ['true', 'false', '', 'nope']) {
+        const l = layerOf(env({ [variable]: v }));
+        expect(l).not.toHaveProperty('connectorReadOff');
+        expect(l.opsOff).toEqual([]);
+        expect(l.restricting).toEqual([]);
+        expect(l.removable).toEqual([]);
+      }
+    }
   });
 
   it('MAILBOX_OVERRIDES: absent nothing, empty removable, valid the overrides, invalid none and marked', () => {
@@ -112,12 +119,12 @@ describe('each legacy safety variable: absent, empty, valid, invalid', () => {
     expect(layerOf(env({ MAILBOX_OVERRIDES: '{"spam":"x"}' })).mailboxOverrides).toEqual({ overrides: {}, invalid: true, applied: false });
   });
 
-  it('non-safety legacy variables are removable, never issues; global variables are neither', () => {
+  it('non-safety legacy variables are removable, never issues; global variables are neither; the former linked ones are not read', () => {
     const l = layerOf(env({ MAIL_ADDRESS: 'me@example.com', IMAP_USERNAME: '', DAV_USERNAME: 'x', IMAP_MAX_CONNECTIONS: '2', CALENDAR_WRITE_SHARED: '',
-      M365_MAIL_ADDRESS: '', M365_TENANT_ID: '', M365_CLIENT_ID: '', GMAIL_ADDRESS: '', GMAIL_CLIENT_ID: '', OWNER_TIMEZONE: 'UTC', IP_ALLOWLIST_MODE: 'enforce' }));
+      M365_MAIL_ADDRESS: '', M365_TENANT_ID: '', M365_CLIENT_ID: '', GMAIL_ADDRESS: '', GMAIL_CLIENT_ID: '', OWNER_TIMEZONE: 'UTC', IP_ALLOWLIST_MODE: 'enforce',
+      PANEL_SETTINGS: 'on' }));
     expect(l.restricting).toEqual([]);
-    expect([...l.removable].sort()).toEqual(['CALENDAR_WRITE_SHARED', 'DAV_USERNAME', 'GMAIL_ADDRESS', 'GMAIL_CLIENT_ID', 'IMAP_MAX_CONNECTIONS',
-      'IMAP_USERNAME', 'M365_CLIENT_ID', 'M365_MAIL_ADDRESS', 'M365_TENANT_ID', 'MAIL_ADDRESS']);
+    expect([...l.removable].sort()).toEqual(['CALENDAR_WRITE_SHARED', 'DAV_USERNAME', 'IMAP_MAX_CONNECTIONS', 'IMAP_USERNAME', 'MAIL_ADDRESS']);
   });
 });
 
@@ -127,7 +134,8 @@ describe('in the declared model', () => {
   it('each restricting variable is reported by name with legacy_env_restricting, in CONFIG_VARS order', () => {
     const r = m(env({ OUTBOUND_ALLOWLIST: '', CAP_MAIL_SEND: 'false', CAP_M365_MAIL_READ: 'false', LIMIT_DELETES_PER_DAY: '3',
       MAILBOX_OVERRIDES: '{"sent":"S"}', CAP_MAIL_READ: 'true' }));
-    expect(r.issues).toEqual(['OUTBOUND_ALLOWLIST', 'CAP_MAIL_SEND', 'LIMIT_DELETES_PER_DAY', 'MAILBOX_OVERRIDES', 'CAP_M365_MAIL_READ']
+    // CAP_M365_MAIL_READ is no legacy variable since Run 2 S2: present, it is not reported.
+    expect(r.issues).toEqual(['OUTBOUND_ALLOWLIST', 'CAP_MAIL_SEND', 'LIMIT_DELETES_PER_DAY', 'MAILBOX_OVERRIDES']
       .map((variable) => ({ code: 'legacy_env_restricting', variable })));
     expect(r.legacy!.removable).toEqual(['CAP_MAIL_READ']);
   });
@@ -136,14 +144,15 @@ describe('in the declared model', () => {
     const allTrue = Object.fromEntries(Object.values(FLAG_VAR).map((v) => [v, 'true']));
     const r = m(env(allTrue));
     expect(r.issues).toEqual([]);
-    expect(r.legacy).toMatchObject({ opsOff: [], connectorReadOff: [], restricting: [] });
-    expect(r.legacy!.removable).toHaveLength(9);
+    expect(r.legacy).toMatchObject({ opsOff: [], restricting: [] });
+    expect(r.legacy!.removable).toHaveLength(7);
   });
 
-  it('the wrangler.jsonc linked switches ("false") keep linked mail off, and OUTBOUND_ALLOWLIST "" keeps mailing nobody', () => {
+  it('OUTBOUND_ALLOWLIST "" keeps mailing nobody; the former linked switches restrict nothing (the panel switches do, overlay.test.ts)', () => {
     const r = m(env({ OUTBOUND_ALLOWLIST: '', CAP_M365_MAIL_READ: 'false', CAP_GMAIL_MAIL_READ: 'false' }));
     const m365 = r.accounts.find((a) => a.id === 'm365')!.services.mail!;
-    expect(opAfterLayer(m365, 'read', r.legacy!)).toBe(false);
+    expect(opAfterLayer(m365, 'read', r.legacy!)).toBe(true);
+    expect(r.issues).toEqual([{ code: 'legacy_env_restricting', variable: 'OUTBOUND_ALLOWLIST' }]);
     expect(allowlistAfterLayer(['x@example.com'], r.legacy!)).toEqual([]);
   });
 
@@ -199,7 +208,7 @@ describe('PROPERTY: declaring accounts can never loosen a legacy setting (2,000 
       const layer = r.legacy!;
       const ev = e as unknown as Record<string, unknown>;
       // Switches: a present switch that is not "true" (so today's flag is off) keeps that op off for every binding.
-      for (const f of FAMILIES) {
+      for (const f of SWITCH_FAMILIES) {
         const variable = FLAG_VAR[f];
         if (ev[variable] === undefined || cfg.flags[f]) continue;   // only an undefined variable is absent (null restricts, as today)
         const [id, category, op] = FAMILY_OP[f];
@@ -253,15 +262,6 @@ describe('a capability switch that is null or any defined non-"true" value count
     }
   });
 
-  it.each([['CAP_M365_MAIL_READ', 'graph-mail'], ['CAP_GMAIL_MAIL_READ', 'gmail-mail']] as const)('%s: null and other non-"true" values turn read off for every %s binding', (variable, connector) => {
-    expect(layerOf(env({ [variable]: undefined })).connectorReadOff).toEqual([]);
-    for (const v of NOT_TRUE) {
-      const l = layerOf(env({ [variable]: v }));
-      expect(l.connectorReadOff, JSON.stringify(v)).toEqual([connector]);
-      expect(l.restricting).toEqual([variable]);
-    }
-  });
-
   it('the other legacy variables: null / non-string values are never looser than today\'s parser reads them', () => {
     for (const variable of Object.values(DAILY_CAP_SETTINGS).map((s) => s.variable)) {
       const field = Object.values(QUOTA_LIMIT_FIELDS).find((x) => DAILY_CAP_SETTINGS[x].variable === variable)!;
@@ -298,7 +298,7 @@ describe('a capability switch that is null or any defined non-"true" value count
       const r = buildGatewayConfig(PERMISSIVE, e, cfg);
       expect(r.mode).toBe('declared');
       const layer = r.legacy!;
-      for (const f of FAMILIES) {
+      for (const f of SWITCH_FAMILIES) {
         if (cfg.flags[f]) continue;                       // today: on, nothing to compare
         const [id, category, op] = FAMILY_OP[f];
         const b = r.accounts.find((a) => a.id === id)?.services[category];

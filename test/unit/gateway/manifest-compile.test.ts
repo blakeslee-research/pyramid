@@ -343,8 +343,10 @@ describe('write routes declare their precondition', () => {
 
   // The D4c-0 review's compile rules (B-F1, B-N2, B-N3, B-F6), stated structurally over every real declaration: the
   // manifests comply by their own shape, not only because the compiler accepts them.
-  it('every DELETE and PATCH route is `conditional: match` + requiresSnapshot + overwrites', () => {
-    const rs = ALL.filter((x) => x.r.method === 'DELETE' || x.r.method === 'PATCH');
+  it('every DELETE and PATCH route of a non-bearer endpoint is `conditional: match` + requiresSnapshot + overwrites', () => {
+    // S2: the one bearer PATCH (graph-mail message-flags) is held to the reviewed bearer write rule instead (below).
+    const BEARER = new Set(DECLS.flatMap(([id, d]) => endpointsOf(d).filter((e) => e.auth === 'bearer').map((e) => `${id} ${e.name}`)));
+    const rs = ALL.filter((x) => (x.r.method === 'DELETE' || x.r.method === 'PATCH') && !BEARER.has(`${x.id} ${x.ep}`));
     expect(rs.length).toBeGreaterThanOrEqual(4);   // event-delete and card-delete, in the generic and the iCloud lists
     for (const { id, ep, r } of rs) {
       const at = `${id} ${ep} ${r.name}`;
@@ -362,7 +364,7 @@ describe('write routes declare their precondition', () => {
     }
   });
 
-  it('every POST route is a write route (there are none yet), and no route allows an alias of a core query key', () => {
+  it('every POST route is a write route (the S2 bearer write routes), and no route allows an alias of a core query key', () => {
     for (const { id, ep, r } of ALL.filter((x) => x.r.method === 'POST')) expect(r.class, `${id} ${ep} ${r.name}`).toBe('write');
     for (const { id, ep, r } of ALL) {
       for (const k of r.query?.allowed ?? []) expect(['sendupdates', 'sendnotifications'], `${id} ${ep} ${r.name} ${k}`).not.toContain(k.toLowerCase().replace(/[_-]/g, ''));
@@ -370,10 +372,10 @@ describe('write routes declare their precondition', () => {
   });
 
   // The D4c-mail-1 compile rules (plan §2.12), stated structurally over every real declaration, written out here
-  // independently of routes.ts: no POST route; no allowed or forced query key that is a method override in alias form;
-  // the caller headers of each route within its endpoint's auth kind's allowlist (basic: the five DAV names; bearer,
-  // custom, none: none).
-  it('D4c-mail-1: no real route is a POST, allows or forces a method-override key, or lists a header outside its auth kind\'s allowlist', () => {
+  // independently of routes.ts: no POST route off a bearer endpoint (S2: the reviewed bearer write rule admits POST and
+  // PATCH there, below); no allowed or forced query key that is a method override in alias form; the caller headers of
+  // each route within its endpoint's auth kind's allowlist (basic: the five DAV names; bearer, custom, none: none).
+  it('D4c-mail-1: no real non-bearer route is a POST; no route allows or forces a method-override key or lists a header outside its auth kind\'s allowlist', () => {
     const OVERRIDES = ['method', 'httpmethod', 'xhttpmethod', 'xhttpmethodoverride', 'xmethodoverride'];
     const ALLOW: Readonly<Record<string, readonly string[]>> = { basic: ['depth', 'content-type', 'if-match', 'if-none-match', 'prefer'], bearer: [], custom: [], none: [] };
     let listed = 0;
@@ -382,7 +384,7 @@ describe('write routes declare their precondition', () => {
         expect(Object.keys(ALLOW), `${id} ${e.name}`).toContain(e.auth);
         for (const r of e.routes) {
           const at = `${id} ${e.name} ${r.name}`;
-          expect(r.method, at).not.toBe('POST');
+          if (e.auth !== 'bearer') expect(r.method, at).not.toBe('POST');
           for (const k of [...(r.query?.allowed ?? []), ...Object.keys(r.query?.forced ?? {})]) {
             expect(OVERRIDES, `${at} ${k}`).not.toContain(k.toLowerCase().replace(/[_-]/g, ''));
           }
@@ -399,12 +401,60 @@ describe('write routes declare their precondition', () => {
     for (const [id, d] of DECLS) expect(compileManifest(d, PUBLIC).ok, id).toBe(true);
   });
 
-  it('D4c-mail-1: the bearer endpoints (Graph, Gmail) are read-only GET routes with no caller header', () => {
+  it('S2: the bearer endpoints (Graph, Gmail) hold read GET routes and exactly the six reviewed write routes, none with a caller header', () => {
     const bearer = DECLS.flatMap(([id, d]) => endpointsOf(d).filter((e) => e.auth === 'bearer').map((e) => ({ id, e })));
     expect(bearer.map((x) => x.id).sort()).toEqual(['gmail-mail', 'graph-mail']);
+    const writes: string[] = [];
     for (const { id, e } of bearer) {
-      for (const r of e.routes) expect([r.method, r.class, r.headers ?? []], `${id} ${r.name}`).toEqual(['GET', 'read', []]);
+      for (const r of e.routes) {
+        const at = `${id} ${r.name}`;
+        expect(r.headers ?? [], at).toEqual([]);
+        expect(['PUT', 'DELETE', 'PROPFIND', 'REPORT'], at).not.toContain(r.method);
+        if (r.method === 'GET') {
+          expect([r.class, r.bodyType, r.inspect], at).toEqual(['read', undefined, undefined]);
+          continue;
+        }
+        // The reviewed bearer write rule: class write, an inspector, a body kind; no snapshot binding or precondition.
+        expect(r.class, at).toBe('write');
+        expect(typeof r.inspect, at).toBe('string');
+        expect(['json', 'mime-base64', 'empty'], at).toContain(r.bodyType);
+        expect([r.conditional, r.requiresSnapshot, r.overwrites, r.snapshot], at).toEqual([undefined, undefined, undefined, undefined]);
+        expect(r.query, at).toBeUndefined();
+        if (r.bodyType === 'empty') expect(r.maxBodyBytes ?? 0, at).toBe(0);
+        else expect(r.maxBodyBytes, at).toBeGreaterThan(0);
+        writes.push(`${at} ${r.method} ${r.bodyType} ${r.inspect} ${r.maxBodyBytes ?? 0}`);
+      }
     }
+    expect(writes.sort()).toEqual([
+      'gmail-mail draft-create POST json gmail-draft-create 6291456', 'gmail-mail message-modify POST json gmail-modify 1024',
+      'gmail-mail message-trash POST empty gmail-empty-body 0', 'graph-mail draft-create POST mime-base64 graph-draft-mime 4000000',
+      'graph-mail message-flags PATCH json graph-flags-patch 256', 'graph-mail message-move POST json graph-move 4096',
+    ]);
+  });
+
+  it('S2: the write routes\' paths are exactly the plan\'s (no send, sendMail, upload, untrash, drafts id, batch or thread path)', () => {
+    const paths = DECLS.flatMap(([id, d]) => endpointsOf(d).flatMap((e) => e.routes.filter((r) => r.class === 'write' && e.auth === 'bearer').map((r) => `${id} ${r.name} ${r.path}`)));
+    expect(paths.sort()).toEqual([
+      'gmail-mail draft-create /gmail/v1/users/me/drafts',
+      'gmail-mail message-modify /gmail/v1/users/me/messages/(?<message>[0-9a-f]{6,32})/modify',
+      'gmail-mail message-trash /gmail/v1/users/me/messages/(?<message>[0-9a-f]{6,32})/trash',
+      'graph-mail draft-create /v1\\.0/me/messages',
+      "graph-mail message-flags /v1\\.0/me/messages/(?<message>[A-Za-z0-9._~%!*'()-]{1,1536})",
+      "graph-mail message-move /v1\\.0/me/messages/(?<message>[A-Za-z0-9._~%!*'()-]{1,1536})/move",
+    ]);
+  });
+
+  it('S2: the two REST declarations name their send recipe and the server\'s sent copy, and their scopes per class', () => {
+    expect([decl('graph-mail').send, decl('graph-mail').sentCopy]).toEqual(['graph-sendmail', 'server']);
+    expect([decl('gmail-mail').send, decl('gmail-mail').sentCopy]).toEqual(['gmail-send', 'server']);
+    expect(decl('graph-mail').auth).toEqual({ kind: 'oauth2', provider: 'microsoft', scopes: {
+      read: ['offline_access', 'https://graph.microsoft.com/Mail.Read', 'https://graph.microsoft.com/User.Read'],
+      write: ['https://graph.microsoft.com/Mail.ReadWrite'], send: ['https://graph.microsoft.com/Mail.Send'],
+    } });
+    expect(decl('gmail-mail').auth).toEqual({ kind: 'oauth2', provider: 'google', scopes: {
+      read: ['https://www.googleapis.com/auth/gmail.readonly'], write: ['https://www.googleapis.com/auth/gmail.modify'],
+      send: ['https://www.googleapis.com/auth/gmail.modify'],
+    } });
   });
 
   it('no connector id is a reserved id (the first segment of a legacy cache key)', () => {
@@ -491,11 +541,12 @@ describe('encodedSlash in the registry declarations', () => {
   const declared = (d: ConnectorManifestDecl): string[] =>
     endpointsOf(d).flatMap((e) => e.routes.filter((r) => r.encodedSlash !== undefined).map((r) => `${e.name} ${r.name} ${r.encodedSlash!.join(',')}`));
 
-  it('only graph-mail declares it, on exactly its six provider-id routes (never the well-known or folders route)', () => {
+  it('only graph-mail declares it, on exactly its eight provider-id routes (the six reads and, from S2, the move and flags writes; never the well-known, folders or draft route)', () => {
     expect(DECLS.filter(([, d]) => declared(d).length > 0).map(([id]) => id)).toEqual(['graph-mail']);
     expect(declared(decl('graph-mail'))).toEqual([
       'graph folder-children folder', 'graph folder-get folder', 'graph messages-list folder',
       'graph message-meta message', 'graph message-raw message', 'graph attachments message',
+      'graph message-move message', 'graph message-flags message',
     ]);
   });
 
@@ -542,20 +593,18 @@ describe('encodedSlash in the registry declarations', () => {
 });
 
 // =====================================================================================================================
-// The per-call request ceiling (limits.requestsPerCall) in the registry declarations: set by the two linked work-mail
-// declarations only, each to the exact maximum the replaced code could send in one tool call (its derivation pinned from
-// that code's own caps, read from the frozen oracle copies and the live limits), and since D4c-calendar by the two CalDAV
-// declarations, to the contract maximum 1,000 (C§23.7); absent from the other four.
+// The per-call request ceiling (limits.requestsPerCall) in the registry declarations: set by the two REST mail
+// declarations, each to the most one tool call can legitimately send, read and (S2) write, its derivation pinned from the
+// connectors' own caps and the live limits (the frozen copies of the replaced read code are retired in S2; the read
+// maxima they pinned, 66 and 52, stay as the read rows below), and since D4c-calendar by the two CalDAV and two CardDAV
+// declarations, to the contract maximum 1,000 (C§23.7); absent from the other two.
 import { LIMITS as CORE_LIMITS } from '../../../src/core/limits';
 import { GRAPH_FOLDER_REQUESTS_MAX as GRAPH_WALK_CAP, GRAPH_ROLES as GRAPH_ROLE_LIST } from '../../../src/protocols/mailrest/graph';
 
-const ORACLES = import.meta.glob('../../oracle/linked-*-head.ts', { query: '?raw', import: 'default', eager: true }) as Record<string, string>;
-const oracleSource = (name: string): string => Object.entries(ORACLES).find(([k]) => k.endsWith(name))![1];
-
 describe('limits.requestsPerCall in the registry declarations', () => {
-  it('the two linked declarations\' limits, exactly (the ceiling beside the fan-out, timeout and response cap)', () => {
-    expect(decl('graph-mail').limits).toEqual({ concurrency: 7, requestMs: 20_000, maxResponseBytes: 4_194_304, requestsPerCall: 66 });
-    expect(decl('gmail-mail').limits).toEqual({ concurrency: 5, requestMs: 20_000, maxResponseBytes: 6_291_456, requestsPerCall: 52 });
+  it('the two REST declarations\' limits, exactly (the ceiling beside the fan-out, timeout and response cap)', () => {
+    expect(decl('graph-mail').limits).toEqual({ concurrency: 7, requestMs: 20_000, maxResponseBytes: 4_194_304, requestsPerCall: 290 });
+    expect(decl('gmail-mail').limits).toEqual({ concurrency: 5, requestMs: 20_000, maxResponseBytes: 6_291_456, requestsPerCall: 160 });
   });
 
   it('besides them only the two CalDAV and the two CardDAV declarations set it, to 1,000 (the iCloud mail and IMAP handles are unbounded by it, as before)', () => {
@@ -566,27 +615,29 @@ describe('limits.requestsPerCall in the registry declarations', () => {
     for (const id of ['icloud-mail', 'imap']) expect('requestsPerCall' in decl(id).limits, id).toBe(false);
   });
 
-  it('graph-mail: 66 = the folder walk\'s request cap (60) + the six well-known reads, the largest tool (mail_list_folders)', () => {
-    // The replaced code's caps, as it stated them (the frozen oracle copy of src/linked/graph.ts) and as the connector keeps them.
-    const src = oracleSource('linked-graph-head.ts');
-    expect(src).toContain('const GRAPH_FOLDER_REQUESTS_MAX = 60;');
-    expect(src).toContain('if (++requests > GRAPH_FOLDER_REQUESTS_MAX) throw');   // the 61st is refused before it is sent
+  // S2 review finding C-3: a write's fresh listing and a destination typed by path each read the well-known Outbox once more
+  // (67 each, were 66), so the spare shrinks from 8 to 6. The mail filter adds one read per id before the first write
+  // (describe, 50), so the ceiling is 290.
+  it('graph-mail: 290 = a fresh listing with its role and Outbox reads (67) + a destination by path with the same (67) + the mail filter\'s read per id (50) + two requests per id (100) + 6 spare role reads', () => {
     expect(GRAPH_WALK_CAP).toBe(60);
     expect(GRAPH_ROLE_LIST).toHaveLength(6);
+    expect(CORE_LIMITS.mailUpdateMaxIds).toBe(50);
+    const walkAndRoles = GRAPH_WALK_CAP + GRAPH_ROLE_LIST.length;
+    const outboxRead = 1;
     const perTool = {
-      mail_list_folders: GRAPH_WALK_CAP + GRAPH_ROLE_LIST.length,
-      mail_search: Math.max(GRAPH_WALK_CAP, 1) + 1,     // the folder by path (the walk) or by role (one read), then one page
-      mail_get: 5,                                       // metadata, parent folder, raw (tried), structured form, attachment list
-      mail_get_attachment: 3,                            // metadata, parent folder, raw
+      mail_list_folders: walkAndRoles,
+      mail_search: GRAPH_WALK_CAP + 1,                    // the folder by path (the walk), then one page
+      mail_get: 5,                                        // metadata, parent folder, raw (tried), structured form, attachment list
+      mail_get_attachment: 3,                             // metadata, parent folder, raw
+      // listing, destination, describe per id (the mail filter), PATCH + move per id, spare
+      mail_update: (walkAndRoles + outboxRead) + (walkAndRoles + outboxRead) + CORE_LIMITS.mailUpdateMaxIds + 2 * CORE_LIMITS.mailUpdateMaxIds + 6,
+      mail_draft: 3,                                      // the reply's original, the Drafts role read, the draft
     };
-    expect(perTool).toEqual({ mail_list_folders: 66, mail_search: 61, mail_get: 5, mail_get_attachment: 3 });
+    expect(perTool).toEqual({ mail_list_folders: 66, mail_search: 61, mail_get: 5, mail_get_attachment: 3, mail_update: 290, mail_draft: 3 });
     expect(decl('graph-mail').limits.requestsPerCall).toBe(Math.max(...Object.values(perTool)));
   });
 
-  it('gmail-mail: 52 = the label listing + one message-id page + one metadata read per hit (the search limit, 50), the largest tool (mail_search)', () => {
-    const src = oracleSource('linked-gmail-head.ts');
-    expect(src).toContain('LIMITS.linkedFolderCountsMax');
-    expect(src).toContain('.slice(0, a.limit)');
+  it('gmail-mail: 160 = a listing with counts (51) + the label list (1) + two requests per id (100) + 8 spare', () => {
     expect(CORE_LIMITS.linkedFolderCountsMax).toBe(50);
     expect(CORE_LIMITS.mailSearchMax).toBe(50);
     const perTool = {
@@ -594,8 +645,10 @@ describe('limits.requestsPerCall in the registry declarations', () => {
       mail_search: 1 + 1 + CORE_LIMITS.mailSearchMax,                // the label listing, one page, one read per listed id
       mail_get: 3,                                                    // minimal, raw (tried), full
       mail_get_attachment: 2,                                         // minimal, raw
+      mail_update: 1 + CORE_LIMITS.linkedFolderCountsMax + 1 + 2 * CORE_LIMITS.mailUpdateMaxIds + 8,   // listing, labels, modify + trash per id, spare
+      mail_draft: 3,                                                  // the reply's original, its thread, the draft
     };
-    expect(perTool).toEqual({ mail_list_folders: 51, mail_search: 52, mail_get: 3, mail_get_attachment: 2 });
+    expect(perTool).toEqual({ mail_list_folders: 51, mail_search: 52, mail_get: 3, mail_get_attachment: 2, mail_update: 160, mail_draft: 3 });
     expect(decl('gmail-mail').limits.requestsPerCall).toBe(Math.max(...Object.values(perTool)));
   });
 });

@@ -15,10 +15,11 @@
 // connectors build their locals with. Two forms the connectors write inline are restated: `wk:` + the well-known name
 // (the Graph connector's roleContainer) and `*` for All Mail (the Gmail connector's ALL_MAIL_LOCAL). For the empty folder
 // id the connectors answer `ix:` (the empty id's `ix:` form fits; C§21.3, A-M12), so that case expects `ix:`.
-// The private regular expressions and the spellings of today's services are read from source text (not restated), so a
-// change there turns this red. That text is the frozen copies test/oracle/linked-graph-head.ts and linked-gmail-head.ts,
-// not src/linked/graph.ts and gmail.ts: those two are now facades over the connectors and no longer hold today's code;
-// the frozen copies are today's code byte for byte (test/unit/oracle/linked-heads.test.ts pins their checksums).
+// The private regular expressions and the spellings of the reference forms are read from source text (not restated), so
+// a change there turns this red. S2 retired the frozen copies of the old services this text was first read from; it is
+// now the live protocol modules (src/protocols/mailrest/graph.ts and gmail.ts, which moved those expressions unchanged)
+// and the live connectors. S2 adds the Gmail archive container's local, `~archive`, which is no label id, no cursor
+// folder of either provider and never a search target.
 import { describe, expect, it } from 'vitest';
 import { b64urlDecode, b64urlEncode } from '../../../src/core/crypto';
 import {
@@ -32,11 +33,13 @@ import { isGmailId, isLabelId } from '../../../src/protocols/mailrest/gmail';
 import { isGraphId, listedLocal } from '../../../src/protocols/mailrest/graph';
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Today's private rules, read from the frozen copies of today's services (see the header for why)
+// The private rules, read from the live modules that hold them (see the header for why)
 
 const SOURCES: Record<string, string> = {
-  ...import.meta.glob('/test/oracle/linked-graph-head.ts', { query: '?raw', import: 'default', eager: true }),
-  ...import.meta.glob('/test/oracle/linked-gmail-head.ts', { query: '?raw', import: 'default', eager: true }),
+  ...import.meta.glob('/src/protocols/mailrest/graph.ts', { query: '?raw', import: 'default', eager: true }),
+  ...import.meta.glob('/src/protocols/mailrest/gmail.ts', { query: '?raw', import: 'default', eager: true }),
+  ...import.meta.glob('/src/connectors/graph-mail/index.ts', { query: '?raw', import: 'default', eager: true }),
+  ...import.meta.glob('/src/connectors/gmail-mail/index.ts', { query: '?raw', import: 'default', eager: true }),
   ...import.meta.glob('/src/core/ids.ts', { query: '?raw', import: 'default', eager: true }),
 } as Record<string, string>;
 function privateRegExp(file: string, name: string): RegExp {
@@ -44,10 +47,10 @@ function privateRegExp(file: string, name: string): RegExp {
   if (m === null) throw new Error(`${name} not found in ${file}`);
   return new RegExp(m[1]!, m[2]);
 }
-const FOLDER_REF_RE = privateRegExp('/test/oracle/linked-graph-head.ts', 'FOLDER_REF_RE');
+const FOLDER_REF_RE = privateRegExp('/src/protocols/mailrest/graph.ts', 'FOLDER_REF_RE');
 const GRAPH_ID_RE = privateRegExp('/src/core/ids.ts', 'GRAPH_ID_RE');
-const GMAIL_ID_RE = privateRegExp('/test/oracle/linked-gmail-head.ts', 'GMAIL_ID_RE');
-const LABEL_ID_RE = privateRegExp('/test/oracle/linked-gmail-head.ts', 'LABEL_ID_RE');
+const GMAIL_ID_RE = privateRegExp('/src/protocols/mailrest/gmail.ts', 'GMAIL_ID_RE');
+const LABEL_ID_RE = privateRegExp('/src/protocols/mailrest/gmail.ts', 'LABEL_ID_RE');
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The connectors' mapping functions
@@ -244,13 +247,21 @@ describe('A-M12: gmail-mail container LocalIds are today\'s cursor `f`', () => {
     expect(decodeCursor(encodeCursor({ k: 'gmail', q: QH, f: all, t: 'CAoQAA' }), 'gmail', QH).f).toBe('*');
   });
 
-  it('today\'s services spell the references this way (source pins: the `wk:` / `id:` refs and the `*` of All Mail)', () => {
-    const graph = SOURCES['/test/oracle/linked-graph-head.ts']!;
-    expect(graph).toContain('ref: `wk:${GRAPH_ROLE_FOLDERS[role as MailboxRole]}`');
-    expect(graph).toContain('ref: `id:${hit.folder.id}`');
-    expect(graph).toContain("encodeCursor({ k: 'graph', q: qh, f: folder.ref, t: token })");
-    const gmail = SOURCES['/test/oracle/linked-gmail-head.ts']!;
-    expect(gmail).toContain("const ref = folder.labelId ?? '*';");
-    expect(gmail).toContain("encodeCursor({ k: 'gmail', q: qh, f: ref, t: next })");
+  it('the connectors spell the references this way (source pins: the `wk:` / `id:` locals and the `*` of All Mail)', () => {
+    expect(SOURCES['/src/connectors/graph-mail/index.ts']).toContain('local: asLocal(`wk:${wk}`)');
+    expect(SOURCES['/src/protocols/mailrest/graph.ts']).toContain('return isGraphId(folderId) ? `id:${folderId}` : indexLocal(folderId);');
+    expect(SOURCES['/src/protocols/mailrest/graph.ts']).toContain('const FOLDER_REF_RE = /^(?:wk:[a-z]{4,12}|id:[!-~]{1,512})$/;');
+    expect(SOURCES['/src/connectors/gmail-mail/index.ts']).toContain("const ALL_MAIL_LOCAL = '*';");
+    expect(SOURCES['/src/protocols/mailrest/gmail.ts']).toContain('const GMAIL_ID_RE = /^[0-9a-f]{6,32}$/;');
+    expect(SOURCES['/src/protocols/mailrest/gmail.ts']).toContain('const LABEL_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;');
+  });
+
+  it('S2: the Gmail archive container `~archive` is a LocalId, no label id, no Graph folder reference, and spelled so in the connector', () => {
+    expect(SOURCES['/src/connectors/gmail-mail/index.ts']).toContain("const ARCHIVE_LOCAL = '~archive';");
+    expect(isLocalId('~archive')).toBe(true);
+    expect(LABEL_ID_RE.test('~archive')).toBe(false);
+    expect(isLabelId('~archive')).toBe(false);
+    expect(FOLDER_REF_RE.test('~archive')).toBe(false);
+    expect(gmailContainerLocal('~archive')).toBeNull();
   });
 });

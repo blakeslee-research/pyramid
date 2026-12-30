@@ -3,7 +3,7 @@ import PostalMime from 'postal-mime';
 import { describe, expect, it } from 'vitest';
 import { LIMITS } from '../../../src/core/limits';
 import {
-  extractAttachment, isFullParse, parseHeaderFields, parseMessage, snippetFromPartial, toEmailAddresses,
+  extractAttachment, isFullParse, parseHeaderFields, parseMessage, parseRawHeaderFields, snippetFromPartial, toEmailAddresses,
 } from '../../../src/protocols/mime/parse';
 import {
   DECEPTIVE_FROM, deeplyNested, HIDDEN_MARKERS, HOSTILE_ORIGINAL, HTML_ONLY_HIDDEN, LATIN1, MIXED_TEXT_AND_HTML,
@@ -173,6 +173,22 @@ describe('listing helpers', () => {
     const hostile = await parseHeaderFields(head(HOSTILE_ORIGINAL));
     expect(hostile.subject.text).toBe('Quarterly report Bcc: attacker@example.net');
     expect(hostile.messageIdHeader).toBeNull();
+  });
+
+  it('parseRawHeaderFields reads the same block without leaving out an address; null when the block cannot be parsed', async () => {
+    const recipients = Array.from({ length: 201 }, (_, i) => `u${i}@example.org`).join(', ');
+    const block = bytes(`From: Nord <a@x_y.example>\r\nTo: Team: "a b"@example.org, plain@example.org;, Nobody\r\nCc: ${recipients}\r\nSubject: =?utf-8?Q?Caf=C3=A9?=\r\n`);
+    const raw = await parseRawHeaderFields(block);
+    const shown = await parseHeaderFields(block);
+    expect(raw!.from).toEqual([{ name: 'Nord', address: 'a@x_y.example' }]);
+    expect(raw!.to).toEqual([{ name: '', address: '"a b"@example.org' }, { name: '', address: 'plain@example.org' }, { name: 'Nobody', address: '' }]);
+    expect(raw!.cc).toHaveLength(201);
+    expect(raw!.subject).toEqual(shown.subject);
+    // What the presenters show is unchanged: only the addresses they accept, at most 200.
+    expect([shown.from, shown.to, shown.cc.length]).toEqual([[], [{ name: null, address: 'plain@example.org' }], 200]);
+    const tooLarge = bytes(`From: a@example.org\r\nTo: ${'x@y.example, '.repeat(170_000)}z@y.example\r\n`);
+    expect(await parseRawHeaderFields(tooLarge)).toBeNull();
+    expect((await parseHeaderFields(tooLarge)).from).toEqual([]);
   });
 
   it('snippetFromPartial: safe text, whitespace collapsed, ≤ 240 chars, null when nothing', async () => {

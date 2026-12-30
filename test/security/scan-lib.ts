@@ -3076,3 +3076,69 @@ export function connectorStateRules(file: string, src: string): Violation[] {
   const A = analyzeRealm(src);
   return dedupe([...realmModuleState(file, A, analyzeRealm(src, true)), ...realmScheduling(file, A), ...realmAccessorRoutes(file, A), ...realmClasses(file, A)]);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Added in S2 (writer W8, for the import-name rules of source-scan.test.ts). Additive: nothing above changed.
+//  - importClausesOf: for every `import … from '<spec>'` and `export … from '<spec>'` of a lexed file, WHICH names it
+//    brings in. A rule such as "src/mcp/handler.ts may import `loadSettings` and nothing else from src/settings/store.ts"
+//    needs the clause; moduleRefsOf reports only the specifier.
+
+export interface ImportedName {
+  /** The name as the exporting module spells it: `a` for `a as b`, `default` for a default import, `*` for a namespace. */
+  name: string;
+  /** `import { type A }` marks the name; a clause of `import type …` marks every name. */
+  typeOnly: boolean;
+}
+export interface ImportClause {
+  /** The module specifier; null when the quote cannot be read as one plain string. */
+  spec: string | null;
+  line: number;
+  form: 'import' | 'export-from';
+  /** True for `import type …` / `export type … from` (the whole statement is erased). */
+  typeOnly: boolean;
+  names: ImportedName[];
+}
+
+/**
+ * The named, default and namespace imports of every `… from '<spec>'` statement, in source order. The clause is read from
+ * the lexed `code` (string contents blanked, so a quoted export name `{ 'a-b' as c }` is seen as a blank name, never as
+ * another identifier); a side-effect import (`import '<spec>'`) and a dynamic `import()` have no clause and are not listed:
+ * use moduleRefsOf for those.
+ */
+export function importClausesOf(s: Stripped): ImportClause[] {
+  const { noComments, code } = s;
+  const keywords = [...code.matchAll(/(?<![\w$.])(import|export)(?![\w$])/g)].map((m) => ({ at: m.index ?? 0, end: (m.index ?? 0) + m[0].length, word: m[1]! }));
+  const out: ImportClause[] = [];
+  for (const m of code.matchAll(/(?<![\w$.])from\s*(['"])/g)) {
+    const at = m.index ?? 0;
+    let kw: (typeof keywords)[number] | undefined;
+    for (const k of keywords) { if (k.at < at) kw = k; else break; }
+    if (kw === undefined) continue;
+    let clause = code.slice(kw.end, at).trim();
+    const quote = at + m[0].length - 1;
+    const close = noComments.indexOf(noComments[quote]!, quote + 1);
+    const spec = close < 0 || noComments.slice(quote + 1, close).includes('\n') ? null : noComments.slice(quote + 1, close);
+    const stmtType = /^type(?![\w$])\s*(?:[{*]|[A-Za-z_$])/.test(clause) && !/^type\s*,/.test(clause);
+    if (stmtType) clause = clause.replace(/^type\s*/, '');
+    const names: ImportedName[] = [];
+    const braces = /\{([^{}]*)\}/.exec(clause);
+    const outside = braces === null ? clause : clause.replace(braces[0], ',');
+    for (const part of outside.split(',')) {
+      const p = part.trim();
+      if (p === '') continue;
+      const ns = /^\*\s*(?:as\s+[\w$]+)?$/.exec(p);
+      names.push({ name: ns !== null ? '*' : 'default', typeOnly: stmtType });
+    }
+    if (braces !== null) {
+      for (const part of braces[1]!.split(',')) {
+        const p = part.trim();
+        if (p === '') continue;
+        const typed = /^type\s+(?=[\w$'"])/.test(p) && !/^type\s+as\s*$/.test(p);
+        const bare = (typed ? p.replace(/^type\s+/, '') : p).split(/\s+as\s+/)[0]!.trim();
+        names.push({ name: bare, typeOnly: stmtType || typed });
+      }
+    }
+    out.push({ spec, line: lineOf(noComments, at), form: kw.word === 'export' ? 'export-from' : 'import', typeOnly: stmtType, names });
+  }
+  return out.sort((a, b) => a.line - b.line);
+}

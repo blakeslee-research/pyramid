@@ -14,10 +14,11 @@
 //    folder sets are compared with a VERBATIM copy of the decision part of the old service's runRemove.
 // Test inputs with characters outside printable ASCII are built from numeric code points.
 import { describe, expect, it } from 'vitest';
-import type { MailContainerDto, MailContainerRef, MailUpdateOptions } from '../../../../src/categories/mail/dto';
+import { MAIL_ARCHIVE_MISSING_HINT, type MailContainerDto, type MailContainerRef, type MailUpdateOptions } from '../../../../src/categories/mail/dto';
 import {
-  REMOVE_ARCHIVE_MISSING_HINT, REMOVE_TRASH_MISSING_HINT, runMailRemove, type MailRemovePreference,
+  REMOVE_ARCHIVE_MISSING_HINT, REMOVE_TRASH_MISSING_HINT, REMOVE_TRASH_MISSING_REST_HINT, runMailRemove, type MailRemovePreference,
 } from '../../../../src/categories/mail/ops/remove';
+import { encodeGmailMessageId, encodeM365MessageId } from '../../../../src/core/ids';
 import {
   PROTECTED_FOLDER_HINT, TRASH_CAP_HINT, TRASH_CAP_REASON, type CheckedMailConnector, type MailUpdateArgs,
 } from '../../../../src/categories/mail/ops/update';
@@ -35,7 +36,7 @@ import {
   type Harness,
 } from '../../mail/helpers';
 import {
-  CallRecorder, ICLOUD_ENTRIES, boxLocal, failed, fakeConnector, fakeContext, folder, localOf, movedLocal, msgId, ok, updateArgs, viewOf,
+  CallRecorder, ICLOUD_ENTRIES, boxLocal, failed, fakeConnector, fakeContext, folder, localOf, movedLocal, msgId, ok, restContainer, updateArgs, viewOf,
   type FakeConnectorOptions, type FakeContextOptions, type FakeOutcome, type FakeView,
 } from './write-fakes';
 
@@ -849,4 +850,127 @@ describe('the routing decisions equal the old service\'s over generated folder s
     expect(compared - refused).toBeGreaterThan(900);
     expect(moved).toBeGreaterThan(900);
   }, 60_000); // CPU-bound (~2 s alone): its own budget so the full parallel suite cannot push it past vitest's 5 s default
+});
+
+// =====================================================================================================================
+// S2: REST bindings (the trailing MailRestBinding; absent above: iCloud, unchanged)
+
+describe('REST bindings: every id to the chosen container, by role, as one moveTo update', () => {
+  const GRAPH = { upstream: 'graph', sentCopy: 'server' } as const;
+  const GMAIL = { upstream: 'gmail', sentCopy: 'server' } as const;
+  const G1 = 'AAMkAGI2THVSAAA';
+  const G2 = 'AAMkAGI2THVSBBB';
+  const MOVED1 = 'AAMkMOVEDAAA';
+  const MOVED2 = 'AAMkMOVEDBBB';
+  const H1 = '18c2f0a1b2c3d4e5';
+  const ARCHIVE = restContainer('wk:archive', 'Archive', 'archive');
+  const G_ARCHIVE = restContainer('ARCHIVE', 'Archive', 'archive');
+  const DELETED = restContainer('wk:deleteditems', 'Deleted Items', 'trash');
+  const TRASH = restContainer('TRASH', 'Trash', 'trash');
+  const restRemove = (ids: readonly string[], a: { markRead?: boolean; flagged?: boolean } = {}): MailUpdateArgs => ({
+    refs: ids.map((id) => ({ id })), trash: false, remove: true,
+    ...(a.markRead !== undefined ? { markRead: a.markRead } : {}), ...(a.flagged !== undefined ? { flagged: a.flagged } : {}),
+  });
+  const byRole = (map: Partial<Record<string, MailContainerDto>>) => (ref: MailContainerRef): MailContainerDto | undefined => {
+    if (!('role' in ref)) throw new Error(`unexpected resolution ${JSON.stringify(ref)}`);
+    const c = map[ref.role];
+    if (c === undefined) throw new BridgeError('unsupported', { reason: 'folder_role_missing' });
+    return c;
+  };
+  function restSetup(rest: typeof GRAPH | typeof GMAIL, c: FakeConnectorOptions = {}, x: FakeContextOptions = {}) {
+    const s = setup(c, x);
+    return { ...s, run: (args: MailUpdateArgs, to: MailRemovePreference) => runMailRemove(s.ctx, s.conn as CheckedMailConnector, args, to, rest) };
+  }
+
+  it('Graph, Archive chosen: no listing, the Archive role, capability, the update quota only, one update with moveTo; labels archived; new ids mo1.', async () => {
+    const update = (): FakeOutcome => ({ results: [ok(G1, MOVED1), ok(G2, MOVED2)], firstFatal: null });
+    const { rec, ctx, run } = restSetup(GRAPH, { update, resolve: byRole({ archive: ARCHIVE, trash: DELETED }) });
+    const r = await run(restRemove([encodeM365MessageId(G1), encodeM365MessageId(G2)], { markRead: true }), 'archive');
+    expect(rec.calls()).toEqual([
+      ['conn.resolveContainer', { role: 'archive' }],
+      ['ctx.liveCapabilities'],
+      ['ctx.quota', 'mail-updates', 2],
+      ['conn.update', [G1, G2], { markRead: true, moveTo: { local: 'wk:archive' } }],
+    ]);
+    expect(r).toEqual({
+      results: [
+        { id: encodeM365MessageId(G1), ok: true, newId: encodeM365MessageId(MOVED1), error: null, removal: 'archived' },
+        { id: encodeM365MessageId(G2), ok: true, newId: encodeM365MessageId(MOVED2), error: null, removal: 'archived' },
+      ],
+      removeTo: 'archive',
+    });
+    expect(ctx.used.has('mail-trash')).toBe(false);
+  });
+
+  it('S2 C-4: a REST remove records its targets (the decoded ids and the chosen container\'s local) right before the connector\'s update', async () => {
+    const update = (): FakeOutcome => ({ results: [ok(G1, MOVED1)], firstFatal: null });
+    const { rec, ctx, run } = restSetup(GRAPH, { update, resolve: byRole({ archive: ARCHIVE, trash: DELETED }) });
+    const recorded: unknown[] = [];
+    Object.assign(ctx, { recordWriteTargets: (t: unknown) => { recorded.push(t); rec.record('ctx', 'recordWriteTargets', [t]); } });
+    await run(restRemove([encodeM365MessageId(G1)]), 'archive');
+    expect(rec.calls().map((c) => c[0]).slice(-2)).toEqual(['ctx.recordWriteTargets', 'conn.update']);
+    expect(recorded).toEqual([{ messages: [G1], destination: 'wk:archive' }]);
+  });
+
+  it('Gmail, Trash chosen: the Trash role, every id against both caps, one update to TRASH; labels trashed; the ids themselves', async () => {
+    const update = (ids: readonly string[]): FakeOutcome => ({ results: ids.map((l) => ok(l, l)), firstFatal: null });
+    const { rec, run } = restSetup(GMAIL, { update, resolve: byRole({ archive: G_ARCHIVE, trash: TRASH }) });
+    const r = await run(restRemove([encodeGmailMessageId(H1)]), 'trash');
+    expect(rec.calls()).toEqual([
+      ['conn.resolveContainer', { role: 'trash' }],
+      ['ctx.liveCapabilities'],
+      ['ctx.quota', 'mail-updates', 1],
+      ['ctx.quota', 'mail-trash', 1, { reason: TRASH_CAP_REASON, hint: TRASH_CAP_HINT }],
+      ['conn.update', [H1], { moveTo: { local: 'TRASH' } }],
+    ]);
+    expect(r.results).toEqual([{ id: encodeGmailMessageId(H1), ok: true, newId: encodeGmailMessageId(H1), error: null, removal: 'trashed' }]);
+  });
+
+  it('a missing Archive at resolution: unsupported{folder_role_missing, field remove} with the REST hint; nothing charged or sent', async () => {
+    const { rec, ctx, run } = restSetup(GRAPH, { resolve: byRole({ trash: DELETED }) });
+    const e = await caught(run(restRemove([encodeM365MessageId(G1)]), 'archive'));
+    expect(errOf(e)).toEqual({ code: 'unsupported', detail: { reason: 'folder_role_missing', field: 'remove', hint: MAIL_ARCHIVE_MISSING_HINT } });
+    expect(MAIL_ARCHIVE_MISSING_HINT).toContain('set the removal default to Trash');
+    expect(MAIL_ARCHIVE_MISSING_HINT).not.toBe(REMOVE_ARCHIVE_MISSING_HINT);
+    expect(rec.calls()).toEqual([['conn.resolveContainer', { role: 'archive' }]]);
+    expect(ctx.used.size).toBe(0);
+  });
+
+  it('a missing Archive answered by the move itself (Graph 400/404 on archive): the same refusal with the REST hint', async () => {
+    const update = (): FakeOutcome => { throw new BridgeError('unsupported', { reason: 'folder_role_missing' }); };
+    const { rec, run } = restSetup(GRAPH, { update, resolve: byRole({ archive: ARCHIVE }) });
+    const e = await caught(run(restRemove([encodeM365MessageId(G1)]), 'archive'));
+    expect(errOf(e)).toEqual({ code: 'unsupported', detail: { reason: 'folder_role_missing', field: 'remove', hint: MAIL_ARCHIVE_MISSING_HINT } });
+    expect(rec.calls().map((c) => c[0])).toEqual(['conn.resolveContainer', 'ctx.liveCapabilities', 'ctx.quota', 'conn.update']);
+  });
+
+  it('a missing Trash has the REST trash hint; an Archive that is a Trash folder is refused as missing (Archive never quietly means Trash)', async () => {
+    const a = restSetup(GMAIL, { resolve: byRole({}) });
+    expect(errOf(await caught(a.run(restRemove([encodeGmailMessageId(H1)]), 'trash')))).toEqual({
+      code: 'unsupported', detail: { reason: 'folder_role_missing', field: 'remove', hint: REMOVE_TRASH_MISSING_REST_HINT },
+    });
+    expect(REMOVE_TRASH_MISSING_REST_HINT).not.toBe(REMOVE_TRASH_MISSING_HINT);
+    const b = restSetup(GRAPH, { resolve: byRole({ archive: DELETED }) });
+    expect(errOf(await caught(b.run(restRemove([encodeM365MessageId(G1)]), 'archive')))).toEqual({
+      code: 'unsupported', detail: { reason: 'folder_role_missing', field: 'remove', hint: MAIL_ARCHIVE_MISSING_HINT },
+    });
+    expect(b.rec.calls()).toEqual([['conn.resolveContainer', { role: 'archive' }]]);
+  });
+
+  it('a protected destination (a role container that is Drafts) is refused with field remove before any quota', async () => {
+    const { rec, run } = restSetup(GRAPH, { resolve: byRole({ archive: restContainer('wk:archive', 'Archive', 'archive', ['drafts']) }) });
+    const e = await caught(run(restRemove([encodeM365MessageId(G1)]), 'archive'));
+    expect(errOf(e)).toEqual({ code: 'gate_refused', detail: { reason: 'protected_folder', field: 'remove', hint: PROTECTED_FOLDER_HINT } });
+    expect(rec.calls().map((c) => c[0])).toEqual(['conn.resolveContainer', 'ctx.log']);
+  });
+
+  it('a failed item has no removal label; nothing succeeded and unknown → outcome_unknown{ids}', async () => {
+    const mixed = (): FakeOutcome => ({ results: [ok(G1, MOVED1), failed(G2, 'not_found')], firstFatal: null });
+    const a = restSetup(GRAPH, { update: mixed, resolve: byRole({ archive: ARCHIVE }) });
+    const r = await a.run(restRemove([encodeM365MessageId(G1), encodeM365MessageId(G2)]), 'archive');
+    expect(r.results.map((x) => x.removal)).toEqual(['archived', null]);
+    const unknown = (): FakeOutcome => ({ results: [failed(G1, 'outcome_unknown')], firstFatal: null });
+    const b = restSetup(GRAPH, { update: unknown, resolve: byRole({ archive: ARCHIVE }) });
+    expect(errOf(await caught(b.run(restRemove([encodeM365MessageId(G1)]), 'archive')))).toEqual({ code: 'outcome_unknown', detail: { ids: [encodeM365MessageId(G1)] } });
+  });
 });

@@ -2,11 +2,12 @@
 // listFolders, search, get, getAttachment, after their input checks) over the checked gmail-mail connector, one function
 // per tool, each followed by its presenter (present/gmail.ts). CATEGORY code.
 //
-// The facade (src/linked/gmail.ts once it delegates) keeps the family switch, openVault and every input check
-// (searchArgs, the query hash, the id decode, the index, maxChars), all before any request as today, and passes their
-// results here. Unlike Graph, today's Gmail search checks its cursor only AFTER resolving the folder, so the cursor's
-// decode and checks are here, in that order. No call context: linked reads charge no quota, compose nothing and write
-// nothing (today's service has no quota, gate or audit step), so these take only the checked connector.
+// The entry (src/categories/mail/entry.ts createRestMailEntry, one per Google account since Run 2 S2) keeps the family
+// switch, the vault and every input check (searchArgs, the query hash, the id decode, the index, maxChars), all before any
+// request as today, and passes their results here. Unlike Graph, today's Gmail search checks its cursor only AFTER
+// resolving the folder, so the cursor's decode and checks are here, in that order. These READS use no call context member
+// (no quota, compose or write), so they take only the checked connector; the entry calls them from runRestMailCall's
+// operation. Writes go through the shared operations (ops/update.ts, ops/compose.ts, ops/remove.ts).
 //
 // Order, as today:
 //  - mail_list_folders: the labels, the 1,000-label refusal and the counts of the first 50 (the connector's
@@ -42,8 +43,9 @@ const badCursor = (): never => { throw new BridgeError('invalid_input', { field:
  */
 export async function listGmailFolders(conn: Checked<MailConnector>, containers = false): Promise<MailFolder[] | MailFolderOut[]> {
   const list = await conn.listContainers({ counts: true });
-  const today = presentGmailFolders(list);   // today's shape check (All Mail last, a role from the six): internal when it does not hold
-  return containers ? presentContainerList(list, (c) => c.local) : today;
+  // The tool layer's form first: the owner's mail filter may hide All Mail, which the shape check below requires.
+  if (containers) return presentContainerList(list, (c) => c.local);
+  return presentGmailFolders(list);   // today's shape check (All Mail last, a role from the six): internal when it does not hold
 }
 
 /**

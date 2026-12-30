@@ -5,14 +5,19 @@
 //  - SEC-81: naming an invisible account (in `accounts`, in `account`, or inside an id) gets the same answer as naming an
 //    account that does not exist, and reaches no service.
 // Grants are synthetic (ToolDeps.grant, tests only): in D6b every live grant sees everything.
+// Run 2 S2: the worked example's file-declared Google and Microsoft accounts no longer get a family (the M365_* / GMAIL_*
+// variables are gone); two panel accounts are declared through stored settings on top (a Microsoft and a Google one, tag
+// `work`, reads and writes on), so the matrix still covers visible and invisible REST accounts.
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { afterEach, describe, expect, it } from 'vitest';
 import { __setGatewayConfigForTest } from '../../../src/config/load';
+import { withSettings } from '../../../src/core/config';
 import type { Env } from '../../../src/core/env';
+import { secretRefOf } from '../../../src/settings/doc';
 import { visibleBindings, type GrantView } from '../../../src/gateway/accounts';
 import { buildServer } from '../../../src/mcp/server';
 import { FAKE_IDS } from '../../fakes/fake-entries';
-import { GMAIL_VARS, M365_VARS, STRONG_KEY, WORKED_EXAMPLE, WORKED_EXAMPLE_SECRETS } from '../config/helpers';
+import { panelAccount, panelDoc, panelSnapshot, STRONG_KEY, WORKED_EXAMPLE, WORKED_EXAMPLE_SECRETS } from '../config/helpers';
 import { harness, readRpc, resetSeam, type Harness } from './helpers';
 
 afterEach(() => {
@@ -20,7 +25,7 @@ afterEach(() => {
   __setGatewayConfigForTest(null);
 });
 
-const ENV = { ...WORKED_EXAMPLE_SECRETS, ...M365_VARS, ...GMAIL_VARS, LINKED_TOKEN_KEY: STRONG_KEY } as Partial<Env>;
+const ENV = { ...WORKED_EXAMPLE_SECRETS, LINKED_TOKEN_KEY: STRONG_KEY } as Partial<Env>;
 
 const GRANTS: readonly GrantView[] = [
   { tags: '*' }, { tags: ['personal'] }, { tags: ['family'] }, { tags: ['work'] }, { tags: ['school'] }, { tags: ['finance'] },
@@ -49,9 +54,21 @@ const CALLS: readonly (readonly [string, Record<string, unknown>])[] = [
   ['contacts_upsert', { account: 'icloud', fields: { fullName: 'A' } }], ['contacts_delete', { account: 'icloud', id: CONTACT, etag: '"c1"' }],
 ];
 
-function setup(): Harness {
+/** The worked example, plus two panel accounts (apps whose ids do not collide with the file's `corp` and `google`). */
+async function setup(): Promise<Harness> {
   __setGatewayConfigForTest(WORKED_EXAMPLE);
-  return harness({ env: ENV });
+  const h = harness({ env: ENV });
+  const ms = { id: 'pms', clientId: '22222222-2222-2222-2222-222222222222' };
+  const g = { id: 'pgoogle', clientId: '2222222222-def.apps.googleusercontent.com' };
+  const doc = panelDoc({
+    apps: {
+      pms: { provider: 'microsoft', label: 'Panel Microsoft', clientId: ms.clientId, authority: 'common', secretRef: await secretRefOf(ms) },
+      pgoogle: { provider: 'google', label: 'Panel Google', clientId: g.clientId, authority: 'google', secretRef: await secretRefOf(g) },
+    },
+    accounts: [panelAccount('work-ms', 'pms'), panelAccount('work-g', 'pgoogle')],
+  });
+  h.deps.cfg = withSettings(h.deps.cfg, panelSnapshot(doc));
+  return h;
 }
 
 async function rpc(h: Harness, grant: GrantView, method: string, params: Record<string, unknown>): Promise<{ text: string; msg: Record<string, unknown> }> {
@@ -129,16 +146,21 @@ function errorPayload(msg: Record<string, unknown>): Record<string, unknown> | n
 }
 
 describe('the scope matrix over the worked example', () => {
-  it('the fixture is non-trivial: several accounts, some invisible to most single-tag grants', () => {
-    const h = setup();
+  it('the fixture is non-trivial: several accounts, some invisible to most single-tag grants', async () => {
+    const h = await setup();
     const all = visibleBindings(h.deps, { tags: '*' });
     expect(new Set(all.map((b) => b.account)).size).toBeGreaterThan(2);
+    // The panel accounts are there, with reads and writes enabled (the provider families are on), visible to `work` only.
+    expect(all.filter((b) => b.account.startsWith('work-')).map((b) => [b.account, b.binding.connector, b.ops.write])).toEqual([
+      ['work-ms', 'graph-mail', true], ['work-g', 'gmail-mail', true],
+    ]);
+    expect(invisibleOf(h, { tags: ['personal'] }).ids).toEqual(expect.arrayContaining(['work-ms', 'work-g']));
     expect(invisibleOf(h, { tags: ['school'] }).ids.length).toBeGreaterThan(0);
   });
 
   it('per grant: the listing is the visible bindings\' tools, and no answer of any tool names anything invisible', async () => {
     for (const grant of GRANTS) {
-      const h = setup();
+      const h = await setup();
       const where = JSON.stringify(grant.tags);
       const inv = invisibleOf(h, grant);
       const list = await rpc(h, grant, 'tools/list', {});
@@ -165,7 +187,7 @@ describe('the scope matrix over the worked example', () => {
 
   it('SEC-81: an invisible account gets exactly the answer of an unknown one, in accounts, account and ids, and nothing runs', async () => {
     for (const grant of GRANTS.filter((g) => g.tags !== '*')) {
-      const h = setup();
+      const h = await setup();
       const inv = invisibleOf(h, grant);
       for (const hidden of inv.ids) {
         const probes: readonly (readonly [string, (a: string) => Record<string, unknown>])[] = [

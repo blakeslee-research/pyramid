@@ -1,21 +1,22 @@
 // Gmail through the Gmail API (DESIGN §14.5), over FakeLinked with the REAL egress: labels as folders, search query
 // building and paging, raw and large-message reads, attachments, and that nothing but GET ever reaches Gmail.
+// Run 2 S2: the account `gmail` is declared through stored settings (app `google`, read-only switches; linked-fakes.ts
+// restDeps) and served by its REST entry; its sign-in is a link3 row (linkRest).
 import { beforeEach, describe, expect, it } from 'vitest';
 import { BridgeError } from '../../../src/core/errors';
 import { encodeGmailMessageId } from '../../../src/core/ids';
 import { LIMITS } from '../../../src/core/limits';
-import { forgetLinkedAccessTokens } from '../../../src/linked/access';
-import { createGmailMailEntry as createGmailMailService } from '../../../src/categories/mail/entry';
-import { FakeLinked, GMAIL_ADDRESS, GMAIL_SECRET, gmailB64, json, LINKED_ENV, linkDirect, rawMessage } from '../../fakes/fake-linked';
-import { createTestDeps } from '../../fakes/test-deps';
+import { forgetAccessTokens } from '../../../src/gateway/oauth/access';
+import { FakeLinked, GMAIL_ADDRESS, GMAIL_SECRET, gmailB64, json, rawMessage } from '../../fakes/fake-linked';
+import { linkRest, restDeps, restEntry } from '../categories/mail/linked-fakes';
 
 const ID1 = '18c2f0a1b2c3d4e5';
 const ID2 = '18c2f0a1b2c3d4e6';
 
 async function setup() {
   const fake = new FakeLinked();
-  const t = createTestDeps({ env: { ...LINKED_ENV }, fetch: fake.fetch });
-  await linkDirect(t.env, t.state, fake, 'gmail');
+  const t = await restDeps({ fetch: fake.fetch });
+  await linkRest(t, fake, 'gmail');
   fake.route('gmail.googleapis.com', /^\/gmail\/v1\/users\/me\/labels$/, () => json(200, {
     labels: [
       { id: 'INBOX', name: 'INBOX', type: 'system' }, { id: 'SENT', name: 'SENT', type: 'system' }, { id: 'UNREAD', name: 'UNREAD', type: 'system' },
@@ -27,7 +28,7 @@ async function setup() {
     const id = decodeURIComponent(r.url.pathname.split('/').pop()!);
     return json(200, { id, messagesTotal: id === 'INBOX' ? 40 : 3, messagesUnread: id === 'INBOX' ? 5 : 0 });
   });
-  return { t, fake, svc: createGmailMailService(t.deps, t.sctx) };
+  return { t, fake, svc: restEntry(t, 'gmail') };
 }
 
 function metadata(id: string, over: Record<string, unknown> = {}): Record<string, unknown> {
@@ -52,7 +53,7 @@ async function failure(p: Promise<unknown>): Promise<BridgeError> {
   throw new Error('expected a BridgeError');
 }
 
-beforeEach(() => forgetLinkedAccessTokens());
+beforeEach(() => forgetAccessTokens());
 
 describe('Gmail folders (labels)', () => {
   it('lists places (not views), with roles and counts, plus All Mail', async () => {

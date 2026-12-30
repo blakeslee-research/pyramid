@@ -186,10 +186,22 @@ const LINKED_HINT_TABLE = freeze({
   } as const),
 } as const);
 
-/** Every hint linkedStatusError can give, in a fixed order (m365 then gmail: relink, forbidden, rejected, unavailable). */
+/**
+ * S2: the hint of a REST account's missing Archive folder (Graph's One-Click Archive well-known folder is absent: a move
+ * to `archive` answers 400 or 404). Bound to unsupported{folder_role_missing} for Microsoft connectors only
+ * (src/categories/mail/dto.ts MAIL_LINKED_HINTED, which reads it as the last entry of LINKED_HINTS and re-exports it as
+ * MAIL_ARCHIVE_MISSING_HINT); the remove operation attaches it for every REST account. Not a kit export (the kit's
+ * export list is pinned).
+ */
+// One literal (not a concatenation), so LinkedHint stays a union of literal types.
+const LINKED_ARCHIVE_MISSING_HINT = "This account has no Archive folder that can be used, so nothing was moved or changed. Do not use trash instead unless the owner explicitly asks for Trash. Tell the owner: they can set the removal default to Trash on the bridge's owner page.";
+
+/** Every hint linkedStatusError can give, in a fixed order (m365 then gmail: relink, forbidden, rejected, unavailable),
+ *  then (S2) the missing-Archive hint. */
 export const LINKED_HINTS = freeze([
   LINKED_HINT_TABLE.m365.relink, LINKED_HINT_TABLE.m365.forbidden, LINKED_HINT_TABLE.m365.rejected, LINKED_HINT_TABLE.m365.unavailable,
   LINKED_HINT_TABLE.gmail.relink, LINKED_HINT_TABLE.gmail.forbidden, LINKED_HINT_TABLE.gmail.rejected, LINKED_HINT_TABLE.gmail.unavailable,
+  LINKED_ARCHIVE_MISSING_HINT,
 ] as const);
 export type LinkedHint = (typeof LINKED_HINTS)[number];
 

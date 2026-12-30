@@ -23,8 +23,13 @@
 //     (:583-590).
 // The helpers are exported for the `remove` operation, which differs only in how each source container's destination is
 // decided and in the extra result fields.
+//
+// S2, REST bindings (a trailing `rest`, MailRestBinding, from the core; absent = iCloud, unchanged): the ids are the
+// provider's legacy REST ids (`mo1.` / `mg1.`), decoded here; a REST id names no source container, so a destination is
+// passed as `moveTo` (never per-source destinations), every id with a destination counts as moving out, and the new ids
+// are given back in the same legacy form (Graph: the id the move answered with; Gmail: the id itself).
 import { BridgeError, type SafeDetail } from '../../../core/errors';
-import type { MessageId } from '../../../core/ids';
+import { decodeGmailMessageId, decodeM365MessageId, encodeGmailMessageId, encodeM365MessageId, type MessageId } from '../../../core/ids';
 import type { MailUpdateResult } from '../../../core/services';
 import type { CallContext, Checked, LocalId, MailCapability } from '../../../gateway/contract';
 import { mailboxLocalOfMessage, unpackMessageLocal } from '../../../protocols/imap/local-id';
@@ -60,7 +65,7 @@ export interface MailUpdateRef {
 
 /** Exactly what the facade's validator returns (src/mail/service.ts updateArg → UpdateArgs); the facade passes it unchanged. */
 export interface MailUpdateArgs {
-  readonly refs: readonly MailUpdateRef[];
+  readonly refs: readonly (MailUpdateRef | MailRestUpdateRef)[];
   readonly markRead?: boolean;
   readonly flagged?: boolean;
   readonly moveTo?: string;
@@ -72,6 +77,25 @@ export interface MailUpdateArgs {
   readonly moveToRef?: MailFolderRef;
   readonly trash: boolean;
   readonly remove: boolean;
+}
+
+/**
+ * S2: what a mail operation is told about a REST binding (a panel account signed in with Microsoft or Google), built by
+ * the core from the connector's declaration (src/gateway/call-context.ts runRestMailCall) and handed to the operation as
+ * its trailing argument. Absent: the iCloud binding (IMAP and SMTP, `m1.` ids, a client-side Sent copy), exactly as
+ * before S2.
+ */
+export interface MailRestBinding {
+  /** The provider: the `upstream` of the send path's log lines, the legacy id form (`mo1.` / `mg1.`), the archive hint. */
+  readonly upstream: 'graph' | 'gmail';
+  /** The declaration's sentCopy: 'server' (the provider files the Sent copy itself, so none is appended). */
+  readonly sentCopy: 'client' | 'server';
+}
+
+/** S2: a REST message reference: the tool's legacy REST id (`mo1.` or `mg1.`, as the entry validated it), reported back
+ *  unchanged in the results; the operation decodes it for the binding's provider. */
+export interface MailRestUpdateRef {
+  readonly id: string;
 }
 
 /** One item of the old service's result. */
@@ -87,7 +111,7 @@ export type MailDestination = Pick<MailContainerDto, 'local' | 'role' | 'roleHin
 
 /** One id of the call: the validated ref, the connector's message LocalId, and its SOURCE container's local id. */
 export interface UpdateTarget {
-  readonly ref: MailUpdateRef;
+  readonly ref: MailUpdateRef | MailRestUpdateRef;
   /** The tool's id without its `m1.` prefix (byte for byte: src/protocols/imap/local-id.ts). */
   readonly local: LocalId;
   /** The container local id of the mailbox the id names (mailboxLocalOfMessage): every spelling of INBOX shares one. */
@@ -103,6 +127,9 @@ export interface PlannedMove {
 /** The input field a protected-destination refusal names. */
 export type ProtectedField = 'moveTo' | 'trash' | 'remove';
 
+/** S2: the source of every REST target (a REST id names no folder). Not a LocalId, so no container local equals it. */
+export const REST_SOURCE = '';
+
 // =====================================================================================================================
 // Helpers (shared with the `remove` operation)
 
@@ -117,8 +144,22 @@ export function requireUpdatable(conn: CheckedMailConnector): UpdatableMailConne
  * The ids as the connector sees them, in input order: the tool's id is `m1.` followed by the message local id, and the
  * source container is the local id of the mailbox the id spells. Pure. A ref that is not a well-formed iCloud message id
  * (which the facade's validator never lets through) is internal, before any call.
+ * S2, a REST binding (`rest`): the id is the provider's legacy REST id (`mo1.` / `mg1.`), decoded for the provider (a
+ * malformed one is internal, as above); a REST id names no source container, so every target's source is REST_SOURCE,
+ * which no container local equals (a move always moves out, and a message already in Trash is counted as landing there).
  */
-export function updateTargets(refs: readonly MailUpdateRef[]): UpdateTarget[] {
+export function updateTargets(refs: readonly (MailUpdateRef | MailRestUpdateRef)[], rest?: MailRestBinding): UpdateTarget[] {
+  if (rest !== undefined) {
+    return refs.map((ref): UpdateTarget => {
+      let local: string;
+      try {
+        local = rest.upstream === 'graph' ? decodeM365MessageId(ref.id, 'ids') : decodeGmailMessageId(ref.id, 'ids');
+      } catch {
+        throw new BridgeError('internal');
+      }
+      return { ref, local: local as LocalId, source: REST_SOURCE };
+    });
+  }
   const out: UpdateTarget[] = [];
   for (const ref of refs) {
     const id: unknown = ref.id;
@@ -183,6 +224,17 @@ export async function chargeUpdateQuotas(ctx: Pick<MailCallContext, 'quota'>, id
   if (toTrash > 0) await ctx.quota('mail-trash', toTrash, { reason: TRASH_CAP_REASON, hint: TRASH_CAP_HINT });
 }
 
+/**
+ * S2, REST bindings only (review finding C-4): records in the call state what THIS operation decided may change, the
+ * messages it asks the connector to update and the destination container it resolved (null for a flag change), right
+ * before the connector's update. The write inspectors then refuse a write to any other message or into any other
+ * folder (a folder id the connector read on its own included). The iCloud path never calls it (no inspector there).
+ */
+export function recordRestTargets(ctx: Pick<MailCallContext, 'recordWriteTargets'>, targets: readonly UpdateTarget[], dest: MailDestination | null): void {
+  if (typeof ctx.recordWriteTargets !== 'function') return;
+  ctx.recordWriteTargets(Object.freeze({ messages: localsOf(targets), destination: dest === null ? null : dest.local }));
+}
+
 /** The flag part of the change (\Seen, \Flagged), only the keys the request set. */
 export function flagChangeOf(req: Pick<MailUpdateArgs, 'markRead' | 'flagged'>): MailChange {
   return {
@@ -193,20 +245,29 @@ export function flagChangeOf(req: Pick<MailUpdateArgs, 'markRead' | 'flagged'>):
 
 /** The old service's newId of a moved message: `m1.` + the new local, null without one or when it is not a message local
  *  id (its messageIdOrNull answered null where encodeMessageId throws). */
-function newIdOf(newLocal: string | null): MessageId | null {
+function newIdOf(newLocal: string | null, rest?: MailRestBinding): MessageId | null {
+  if (rest !== undefined) {
+    // S2: Graph answers a move with the message's (immutable) id, Gmail keeps the id: the provider's legacy REST id.
+    if (newLocal === null) return null;
+    try {
+      return rest.upstream === 'graph' ? encodeM365MessageId(newLocal) : encodeGmailMessageId(newLocal);
+    } catch {
+      return null;
+    }
+  }
   return newLocal !== null && unpackMessageLocal(newLocal) !== null ? `m1.${newLocal}` : null;
 }
 
 /** The old service's items, in INPUT order, from the connector's per-id results (matched by local; a result for an id
  *  not asked about is ignored; an id without a result is `internal`, as its `out.get(id) ?? internal`). */
-export function mapUpdateResults(targets: readonly UpdateTarget[], outcome: Pick<MailUpdateOutcomeDto, 'results'>): MailUpdateItem[] {
+export function mapUpdateResults(targets: readonly UpdateTarget[], outcome: Pick<MailUpdateOutcomeDto, 'results'>, rest?: MailRestBinding): MailUpdateItem[] {
   const byLocal = new Map<string, MailUpdateOutcomeDto['results'][number]>();
   for (const r of outcome.results) byLocal.set(r.local, r);
   return targets.map((t): MailUpdateItem => {
     const r = byLocal.get(t.local);
     if (r === undefined) return { id: t.ref.id, ok: false, newId: null, error: 'internal' };
     return r.ok
-      ? { id: t.ref.id, ok: true, newId: newIdOf(r.newLocal), error: null }
+      ? { id: t.ref.id, ok: true, newId: newIdOf(r.newLocal, rest), error: null }
       : { id: t.ref.id, ok: false, newId: null, error: r.error ?? 'internal' };
   });
 }
@@ -250,11 +311,11 @@ Promise<{ readonly container: MailContainerDto; readonly field: 'trash' | 'moveT
  * mail_update without `remove`. `req` is the facade's validated request (src/mail/service.ts updateArg) with `remove`
  * false; the session is open. Returns the old service's result `{ results }`.
  */
-export async function runMailUpdate(ctx: MailCallContext, conn: CheckedMailConnector, req: MailUpdateArgs): Promise<MailUpdateResult> {
+export async function runMailUpdate(ctx: MailCallContext, conn: CheckedMailConnector, req: MailUpdateArgs, rest?: MailRestBinding): Promise<MailUpdateResult> {
   // `remove` has its own operation; the facade never sends it here (fail closed if it did).
   if (req.remove) throw new BridgeError('internal');
   const updatable = requireUpdatable(conn);
-  const targets = updateTargets(req.refs);
+  const targets = updateTargets(req.refs, rest);
   const dest = await resolveUpdateDestination(conn, req);
   if (dest !== null) refuseProtectedDestination(ctx, dest.container, dest.field);
   const to: MailContainerDto | null = dest === null ? null : dest.container;
@@ -264,8 +325,10 @@ export async function runMailUpdate(ctx: MailCallContext, conn: CheckedMailConne
   const toTrash = countTrashLandings(moves, (d) => req.trash || isTrashFolder(d));
   await chargeUpdateQuotas(ctx, targets.length, toTrash);
   const change: MailChange = { ...flagChangeOf(req), ...(to !== null ? { moveTo: { local: to.local } } : {}) };
+  // S2: a REST call records its write targets for the inspectors (iCloud: nothing, unchanged).
+  if (rest !== undefined) recordRestTargets(ctx, targets, to);
   const outcome = await updatable.update(localsOf(targets), change);
-  const results = mapUpdateResults(targets, outcome);
+  const results = mapUpdateResults(targets, outcome, rest);
   throwIfNothingSucceeded(results, outcome.firstFatal);
   return { results };
 }

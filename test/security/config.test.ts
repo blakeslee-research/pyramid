@@ -1,6 +1,6 @@
 // Deployment and supply-chain configuration (DESIGN §4.3, §11, §13; SEC-31, SEC-37, SEC-40, SEC-58; U-10).
 import { describe, expect, it } from 'vitest';
-import { DAILY_CAP_SETTINGS, FAMILIES, parseBridgeDisabled, parseConfig } from '../../src/core/config';
+import { DAILY_CAP_SETTINGS, FAMILIES, parseBridgeDisabled, parseConfig, parsePanelSettings } from '../../src/core/config';
 import type { Env } from '../../src/core/env';
 import { decideRecipients } from '../../src/core/gate';
 import { buildGatewayConfig, checkSecretName } from '../../src/config/load';
@@ -80,15 +80,12 @@ const KNOWN_VARS = new Set([
   'OAUTH_CLIENT_MODE', 'OAUTH_EXTRA_REDIRECT_URI', 'IP_ALLOWLIST_MODE', 'IP_ALLOWLIST_EXTRA', 'LIMIT_SEND_PER_DAY', 'LIMIT_DRAFTS_PER_DAY',
   'LIMIT_MAIL_UPDATES_PER_DAY', 'LIMIT_MAIL_TRASH_PER_DAY', 'LIMIT_CALENDAR_WRITES_PER_DAY', 'LIMIT_CONTACT_WRITES_PER_DAY', 'LIMIT_DELETES_PER_DAY', 'IMAP_MAX_CONNECTIONS',
   'MAILBOX_OVERRIDES', 'BRIDGE_DISABLED',
-  // Linked work mail accounts (DESIGN §14): switches, addresses, tenant and client ids. The secrets are never vars.
-  'CAP_M365_MAIL_READ', 'CAP_GMAIL_MAIL_READ', 'M365_MAIL_ADDRESS', 'M365_TENANT_ID', 'M365_CLIENT_ID', 'GMAIL_ADDRESS', 'GMAIL_CLIENT_ID',
+  // Run 2 (S2): the break-glass switch. Google and Microsoft accounts and apps live in the panel's stored settings, so no
+  // provider variable remains (and their client secrets are panel secrets, never vars or Worker secrets).
+  'PANEL_SETTINGS',
 ]);
-/** Public identifiers that may look like a token: allowed only in their exact documented format. */
-const ID_VARS: Readonly<Record<string, RegExp>> = {
-  M365_TENANT_ID: /^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[a-z0-9.-]+)$/,
-  M365_CLIENT_ID: /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/,
-  GMAIL_CLIENT_ID: /^[0-9]{1,30}-[a-z0-9]{1,64}\.apps\.googleusercontent\.com$/,
-};
+/** Public identifiers that may look like a token: allowed only in their exact documented format (none since Run 2 S2). */
+const ID_VARS: Readonly<Record<string, RegExp>> = {};
 
 describe('wrangler.jsonc (SEC-40, SEC-31, U-10)', () => {
   it('serves only from the custom domain: workers.dev and preview URLs disabled', () => {
@@ -150,6 +147,17 @@ describe('wrangler.jsonc (SEC-40, SEC-31, U-10)', () => {
     expect(wrangler.triggers?.crons).toEqual(['17 3 * * *']);
   });
 
+  it('declares the Workers AI binding as the one `ai` entry, named AI (F1, SEC-132)', () => {
+    expect(wrangler.ai).toEqual({ binding: 'AI' });
+    // Exactly one `ai` key in the whole file, comments aside (a second one would silently replace the first when parsed),
+    // and no AI Gateway: mail text goes straight to Workers AI, so that no gateway log can hold it.
+    const code = file('wrangler.jsonc').split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+    expect(code.match(/"ai"\s*:/g)).toHaveLength(1);
+    expect(code.match(/"binding"\s*:\s*"AI"/g)).toHaveLength(1);
+    expect(wrangler).not.toHaveProperty('ai_gateway');
+    expect(JSON.stringify(wrangler)).not.toMatch(/gateway/i);
+  });
+
   it('puts no secret in vars and lists no secrets.required (secrets come only from `wrangler secret put`)', () => {
     expect(wrangler.secrets).toBeUndefined();
     const vars = wrangler.vars ?? {};
@@ -171,10 +179,18 @@ describe('wrangler.jsonc (SEC-40, SEC-31, U-10)', () => {
     expect(parseBridgeDisabled(vars.BRIDGE_DISABLED)).toEqual({ disabled: false, invalid: false });
     expect(vars.IP_ALLOWLIST_MODE).toBe('enforce');
     expect(vars.OAUTH_CLIENT_MODE).toBe('own');
-    expect(vars.CALENDAR_WRITE_SHARED).toBe('');
     expect(vars.OAUTH_EXTRA_REDIRECT_URI).toBe('');
     expect(vars.IP_ALLOWLIST_EXTRA).toBe('');
-    expect(String(vars.OUTBOUND_ALLOWLIST)).not.toMatch(/\*/);
+    // Run 2 (S2): the shared calendars and the allowlist are set on the panel; the variables are optional legacy ceilings,
+    // not shipped (absent: no writable shared calendar, nobody mailed directly until the panel says otherwise).
+    expect(vars).not.toHaveProperty('CALENDAR_WRITE_SHARED');
+    expect(vars).not.toHaveProperty('OUTBOUND_ALLOWLIST');
+    // The break-glass switch ships "on": the stored settings apply (and a typo would still apply them, never drop them).
+    expect(vars.PANEL_SETTINGS).toBe('on');
+    expect(parsePanelSettings(vars.PANEL_SETTINGS)).toEqual({ off: false, invalid: false });
+    for (const gone of ['CAP_M365_MAIL_READ', 'CAP_GMAIL_MAIL_READ', 'M365_MAIL_ADDRESS', 'M365_TENANT_ID', 'M365_CLIENT_ID', 'GMAIL_ADDRESS', 'GMAIL_CLIENT_ID']) {
+      expect(vars, gone).not.toHaveProperty(gone);
+    }
   });
 
   it('ships NO daily action cap (owner decision): no LIMIT_*_PER_DAY var, and every per-day limit parses as null', () => {
@@ -192,8 +208,12 @@ describe('wrangler.jsonc (SEC-40, SEC-31, U-10)', () => {
     for (const s of Object.values(DAILY_CAP_SETTINGS)) expect(text, s.variable).toContain(s.variable);
   });
 
-  it('ships an EMPTY outbound allowlist: unedited, every email becomes a draft (nobody is mailed directly)', () => {
-    expect(wrangler.vars?.OUTBOUND_ALLOWLIST).toBe('');
+  it('ships NO outbound allowlist variable, and absent means nobody: unedited, every email becomes a draft', () => {
+    expect(wrangler.vars ?? {}).not.toHaveProperty('OUTBOUND_ALLOWLIST');
+    const cfg = parseConfig({ ...(wrangler.vars ?? {}), MAIL_ADDRESS: 'someone@icloud.com', RL_MCP: {}, RL_AUTH: {} } as unknown as Env);
+    expect([...cfg.allowlist]).toEqual([]);
+    expect(cfg.legacyCeilings).toEqual({ outboundAllowlist: null, writableSharedCalendars: null });
+    expect(cfg.panel).toBeNull();
   });
 
   it('ships every value the owner must replace as the obvious, non-validating placeholder REPLACE_ME', () => {
@@ -232,7 +252,7 @@ describe('wrangler.jsonc (SEC-40, SEC-31, U-10)', () => {
     } as unknown as Env;
     const cfg = parseConfig(env);
     expect(cfg.problems).toEqual([]);
-    // Every iCloud family; the linked work-account families stay off (they need their own variables and secrets).
+    // Every iCloud family; the Google and Microsoft families stay off (only panel accounts turn them on, withSettings).
     for (const f of FAMILIES) expect(cfg.effective[f], f).toBe(!f.startsWith('m365.') && !f.startsWith('gmail.'));
     expect([...cfg.allowlist]).toEqual([]);
     expect(decideRecipients(cfg, ['owner@icloud.com']).decision).toBe('draft');

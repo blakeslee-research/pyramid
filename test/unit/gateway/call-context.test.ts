@@ -13,12 +13,14 @@ import { BridgeError, toToolError } from '../../../src/core/errors';
 import { encodeMessageId } from '../../../src/core/ids';
 import { createLogger, type LogFields } from '../../../src/core/log';
 import { secretFingerprint } from '../../../src/core/secrets';
-import { MAIL_DTO_CAPS, MailUpdateOutcomeDto, type MailContainerDto, type MailConnector } from '../../../src/categories/mail/dto';
+import {
+  MAIL_ARCHIVE_MISSING_HINT, MAIL_DTO_CAPS, MAIL_LINKED_HINTED, MailUpdateOutcomeDto, type MailContainerDto, type MailConnector,
+} from '../../../src/categories/mail/dto';
 import { MAIL_CONNECTOR_METHODS, mailModule } from '../../../src/categories/mail/module';
 import { icloudSessionAccount } from '../../../src/gateway/accounts';
 import {
   __setMailConnectorsForTest, checkedMailConnector, type CheckedMailConnectorInput, frozenArgument, issuePath, keptErrorDetail, runMailCall,
-  SENT_CLAIM_TTL_SEC, thrownKind,
+  SENT_CLAIM_TTL_SEC, thrownKind, TOOL_LOG_UPSTREAMS,
 } from '../../../src/gateway/call-context';
 import { createWriteGate } from '../../../src/gateway/session-scope';
 import type {
@@ -1302,6 +1304,45 @@ describe('checkedMailConnector: the checked connector from explicit inputs (what
       if (keep) expect(got, `data ${label}`).toEqual({ code: thrown.code, detail: thrown.detail });
       else expect(got, `data ${label}`).toMatchObject({ code: 'upstream_unavailable', detail: { reason: 'connector_output_invalid' } });
     }
+  });
+
+  it('S2: the missing-Archive hint on unsupported{folder_role_missing} is a Microsoft connector\'s only; the bare pair stays every declaration\'s', async () => {
+    const hinted = new BridgeError('unsupported', { reason: 'folder_role_missing', hint: MAIL_ARCHIVE_MISSING_HINT });
+    const bare = new BridgeError('unsupported', { reason: 'folder_role_missing' });
+    expect(LINKED_HINTS).toContain(MAIL_ARCHIVE_MISSING_HINT);
+    expect(MAIL_LINKED_HINTED.microsoft).toEqual([{ code: 'unsupported', reason: 'folder_role_missing', hint: MAIL_ARCHIVE_MISSING_HINT }]);
+    expect(MAIL_LINKED_HINTED.google).toEqual([]);
+    const cases: [object, BridgeError, boolean][] = [
+      [m365Decl, hinted, true], [m365Decl, bare, true],
+      [gmailDecl, hinted, false], [gmailDecl, bare, true],
+      [icloudMail, hinted, false], [icloudMail, bare, true],
+      // The hint never travels with another pair.
+      [m365Decl, new BridgeError('unsupported', { reason: 'move_unavailable', hint: MAIL_ARCHIVE_MISSING_HINT }), false],
+    ];
+    for (const [decl, thrown, keep] of cases) {
+      const c = build({ ...base, search: async () => { throw thrown; } }, { decl: decl as never });
+      const e = await failure(() => c.conn.search({ container: INBOX, includeSnippets: false }, { limit: 1, position: null })) as BridgeError;
+      const label = `${(decl as { id: string }).id} ${JSON.stringify(thrown.detail)}`;
+      if (keep) expect({ code: e.code, detail: e.detail }, label).toEqual({ code: thrown.code, detail: thrown.detail });
+      else expect({ code: e.code, detail: e.detail }, label).toEqual({ code: 'internal', detail: {} });
+    }
+  });
+
+  it('S2: onThreadRef receives every thread reference threadRef returned (parsed), never null and never another method\'s value', async () => {
+    const recorded: string[] = [];
+    const c = build({ ...base, threadRef: async (id: string) => (id === 'none' ? null : '18c2f0a1b2c3d4ff') }, { onThreadRef: (r: string) => { recorded.push(r); } } as never);
+    expect(await c.conn.threadRef!('abc' as never)).toBe('18c2f0a1b2c3d4ff');
+    expect(await c.conn.threadRef!('none' as never)).toBeNull();
+    await c.conn.listContainers();
+    expect(recorded).toEqual(['18c2f0a1b2c3d4ff']);
+    // A malformed thread reference never reaches the hook: the schema refuses it first.
+    const bad = build({ ...base, threadRef: async () => 'NOT-HEX' }, { onThreadRef: (r: string) => { recorded.push(r); } } as never);
+    expect(await failure(() => bad.conn.threadRef!('abc' as never))).toMatchObject({ code: 'upstream_unavailable', detail: { reason: 'connector_output_invalid' } });
+    expect(recorded).toEqual(['18c2f0a1b2c3d4ff']);
+  });
+
+  it('S2: TOOL_LOG_UPSTREAMS names the REST providers, so a REST account\'s `sent` line keeps its upstream', () => {
+    expect(TOOL_LOG_UPSTREAMS).toEqual(['imap', 'smtp', 'caldav', 'carddav', 'graph', 'gmail']);
   });
 
   it('a write-op method holds the write gate open until its promise SETTLES; a read-op method never opens it; overlapping writes keep it open', async () => {
