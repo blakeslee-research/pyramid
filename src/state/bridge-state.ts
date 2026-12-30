@@ -1323,6 +1323,74 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
     });
   }
 
+  /**
+   * The paged, server-side filtered read of the audit trail (S3, GATEWAY-DESIGN decision 109; first and only caller the owner
+   * panel's Activity page, src/auth/owner.ts, which falls back to listAudit while an object still runs older code). `seq` is the
+   * audit table's insertion number (its INTEGER PRIMARY KEY), so "newest first" and "below beforeSeq" are exact and a row is
+   * never seen twice or skipped between pages. One call examines at most 5,000 rows below `beforeSeq` and returns at most
+   * `limit` matches, so its cost is bounded whatever the filter (the table holds at most LIMITS.auditMaxRows rows).
+   * Every comparison is exact (substr and instr, never LIKE, which folds case and treats `_` as a wildcard). A tool column is
+   * `<base>` or `<base>/<called>` (src/mcp/audit.ts); `tool` matches the whole column, the part before the first `/` or the
+   * part after it. `account` `icloud` matches the NULL account. `outcome` is `ok`, `failed` (anything but ok) or one error code.
+   */
+  async auditQuery(filter: { tool: string | null; account: string | null; outcome: string | null }, beforeSeq: number | null,
+    limit: number): Promise<{ rows: (AuditEntry & { seq: number })[]; scannedTo: number | null; scannedToAt: number | null }> {
+    const AUDIT_SCAN_ROWS = 5000;
+    const AUDIT_PAGE_MAX = 100;
+    const f = obj(filter, 'filter');
+    const proto = Object.getPrototypeOf(f) as unknown;
+    if ((proto !== Object.prototype && proto !== null) || Object.keys(f).length !== 3
+      || !Object.hasOwn(f, 'tool') || !Object.hasOwn(f, 'account') || !Object.hasOwn(f, 'outcome')) throw invalidArg('filter');
+    const tool = f.tool === null ? null
+      : keyArg<string>(f.tool, (v) => typeof v === 'string' && /^[a-z][a-z0-9_]{0,40}$/.test(v), 'filter.tool');
+    const account = f.account === null ? null : accountArg(f.account, 'filter.account');
+    const outcome = f.outcome === null ? null
+      : keyArg<string>(f.outcome, (v) => typeof v === 'string' && (v === 'ok' || v === 'failed' || Object.hasOwn(ERROR_MESSAGES, v)), 'filter.outcome');
+    if (beforeSeq !== null && !(Number.isSafeInteger(beforeSeq) && beforeSeq >= 1)) throw invalidArg('beforeSeq');
+    if (!(Number.isSafeInteger(limit) && limit >= 1 && limit <= AUDIT_PAGE_MAX)) throw invalidArg('limit');
+    const where: string[] = [];
+    const binds: unknown[] = [];
+    if (tool !== null) {
+      where.push(`(tool = ? OR (instr(tool, '/') > 0 AND (substr(tool, 1, instr(tool, '/') - 1) = ? OR substr(tool, instr(tool, '/') + 1) = ?)))`);
+      binds.push(tool, tool, tool);
+    }
+    if (account === 'icloud') where.push('account IS NULL');
+    else if (account !== null) { where.push('account = ?'); binds.push(account); }
+    if (outcome === 'ok') where.push(`outcome = 'ok'`);
+    else if (outcome === 'failed') where.push(`outcome != 'ok'`);
+    else if (outcome !== null) { where.push('outcome = ?'); binds.push(outcome); }
+    type AuditRow = { seq: number; at: number; cid: string; tool: string; outcome: string; targets: string; decision: string | null; account: string | null };
+    return this.#tx(() => {
+      this.#pruneRetention(this.#now());
+      const upper = beforeSeq ?? Number.MAX_SAFE_INTEGER;
+      // The window is the (at most) 5,000 newest rows below `upper`; the filter runs over the window only.
+      // One pass over the window: each row carries whether it matches (`hit`) and the window's lowest row number (`lo`); the
+      // outer query keeps the matches and, once, the window's lowest row (so `lo` is known when nothing matches).
+      const cond = where.length === 0 ? '1' : where.join(' AND ');
+      const rowsAndLow = this.#rows<AuditRow & { hit: number; lo: number }>(
+        `SELECT seq, at, cid, tool, outcome, targets, decision, account, hit, lo FROM
+           (SELECT seq, at, cid, tool, outcome, targets, decision, account, CASE WHEN ${cond} THEN 1 ELSE 0 END AS hit, min(seq) OVER () AS lo FROM
+             (SELECT seq, at, cid, tool, outcome, targets, decision, account FROM audit WHERE seq < ? ORDER BY seq DESC LIMIT ?))
+         WHERE hit = 1 OR seq = lo ORDER BY seq DESC LIMIT ?`, ...binds, upper, AUDIT_SCAN_ROWS, limit + 1);
+      const found = rowsAndLow.filter((r) => r.hit === 1).slice(0, limit);
+      // The lowest row examined: the last match when the page filled up, else the lowest row of the window.
+      const lowest = found.length === limit ? found[limit - 1]!.seq : (rowsAndLow[0]?.lo ?? null);
+      // null once the oldest stored row was examined: nothing is left below `lowest`.
+      const more = lowest !== null && this.#first<{ x: number }>('SELECT 1 AS x FROM audit WHERE seq < ? LIMIT 1', lowest) !== undefined;
+      // The time of the row scannedTo names (it need not be a match), so the page can say how far back it searched.
+      const scannedToAt = more ? (this.#first<{ at: number }>('SELECT at FROM audit WHERE seq = ?', lowest)?.at ?? null) : null;
+      return {
+        rows: found.map((r): AuditEntry & { seq: number } => ({
+          seq: r.seq, at: r.at, cid: r.cid, tool: r.tool, outcome: r.outcome as AuditEntry['outcome'],
+          targets: JSON.parse(r.targets) as string[], decision: r.decision,
+          ...(typeof r.account === 'string' ? { account: r.account } : {}),
+        })),
+        scannedTo: more ? lowest : null,
+        scannedToAt,
+      };
+    });
+  }
+
   // ----- backups (previous ICS/VCF, kept 30 days) -----
 
   async putBackup(b: { cid: string; kind: BackupKind; target: string; op: 'update' | 'delete'; body: string } & AccountArg): Promise<number> {

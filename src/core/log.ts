@@ -7,6 +7,7 @@ export type LogEvent = 'request' | 'auth_reject' | 'ip_reject' | 'rate_limited' 
 
 export interface LogFields {
   cid?: string; route?: string; method?: string; status?: number; durMs?: number; tool?: string; code?: string;
+  called?: string;   // S3: the published tool name a call used, only when it differs from `tool` (the base)
   upstream?: 'imap' | 'smtp' | 'caldav' | 'carddav' | 'graph' | 'gmail' | 'm365-token' | 'google-token'; attempt?: number; count?: number; decision?: string;
   reason?: string; family?: Family; adjust?: string; errName?: string;   // errName: constructor name only
   connector?: string;   // a connector id only (LOG_CONNECTOR_ID_RE); anything else is dropped
@@ -28,7 +29,7 @@ const EVENTS: ReadonlySet<string> = new Set<LogEvent>([
   'owner_settings',
 ]);
 
-const STRING_FIELDS = ['cid', 'route', 'method', 'tool', 'code', 'upstream', 'decision', 'reason', 'family', 'adjust', 'errName', 'connector'] as const;
+const STRING_FIELDS = ['cid', 'route', 'method', 'tool', 'called', 'code', 'upstream', 'decision', 'reason', 'family', 'adjust', 'errName', 'connector'] as const;
 const NUMBER_FIELDS = ['status', 'durMs', 'attempt', 'count', 'rev'] as const;
 const DIRECTIONS: ReadonlySet<string> = new Set(['narrow', 'widen']);
 /** One settings path as src/settings/plan.ts flattens a document (`apps/<id>/clientId`, `accounts/<id>/ops/write`,

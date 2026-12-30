@@ -35,9 +35,14 @@ export type IdemBeginResult = { state: 'new' } | { state: 'in_progress' } | { st
 export type CacheKey = 'dav:caldav' | 'dav:carddav' | 'mail:folders';
 // ----- widened key forms (GATEWAY-DESIGN §8.4, §13.5; C§2.4). Accepted from D2; nothing writes them before D4b. The
 // Durable Object validates them with src/state/state-keys.ts; a suffixed `icloud` key or lease kind is refused. -----
-/** `<action>@g`, `<action>@t:<tag>`, `<action>@a:<account>` (UTC day only) and `imap-logins@a:<account>` (minute only). */
-export type ScopedDailyQuotaKey = `${DailyQuotaKey}@g` | `${DailyQuotaKey}@t:${string}` | `${DailyQuotaKey}@a:${string}`;
-export type ScopedQuotaKey = ScopedDailyQuotaKey | `imap-logins@a:${string}`;
+/** `<action>@g`, `<action>@t:<tag>`, `<action>@a:<account>` (UTC day only) and `imap-logins@a:<account>` (minute only). Since S3
+ *  also `web-calls@g` and `web-calls@w:<id>` (UTC day only) and `web-minute@w:<id>` (minute only), accepted with no writer until S4,
+ *  and the mail-filter keys `mf-classify@g`, `mf-test@g`, `mf-classify@m:<account>` and `mf-withheld@m:<account>` (UTC day only),
+ *  accepted with no writer until the mail-filter step. */
+export type ScopedDailyQuotaKey = `${DailyQuotaKey}@g` | `${DailyQuotaKey}@t:${string}` | `${DailyQuotaKey}@a:${string}`
+  | 'web-calls@g' | `web-calls@w:${string}`
+  | 'mf-classify@g' | 'mf-test@g' | `mf-classify@m:${string}` | `mf-withheld@m:${string}`;
+export type ScopedQuotaKey = ScopedDailyQuotaKey | `imap-logins@a:${string}` | `web-minute@w:${string}`;
 /** `imap@<account>`, `smtp@<account>`: a separate lease pool per account. */
 export type AccountLeaseKind = `${LeaseKind}@${string}`;
 /** Capability probes (`caps:…`) and per-account connector caches (`c:<account>:<connector>:<key>`). */
@@ -147,6 +152,18 @@ export interface BridgeStateApi {
   cardIndexApply(collection: string, upserts: CardIndexEntry[], deleteHrefs: string[]): Promise<void>;
   recordAudit(e: Omit<AuditEntry, 'at' | 'account'> & AccountArg): Promise<void>;   // kept 30 days; at most LIMITS.auditMaxRows rows (oldest dropped)
   listAudit(limit: number): Promise<AuditEntry[]>;              // newest first, limit ≤ 500
+  auditQuery(filter: { tool: string | null; account: string | null; outcome: string | null }, beforeSeq: number | null, limit: number):
+    Promise<{ rows: (AuditEntry & { seq: number })[]; scannedTo: number | null; scannedToAt: number | null }>;
+     // (S3; the Activity page's paged read; first caller src/auth/owner.ts only, with a listAudit fallback. Never change it.)
+     // Every argument violation is an invalid argument (a plain Error). filter: exactly the three keys, each null or a string:
+     // `tool` /^[a-z][a-z0-9_]{0,40}$/ matches a row whose whole `tool` column equals it, or whose part before the first `/`
+     // equals it, or whose part after the first `/` equals it (exact comparisons, never LIKE); `account` an account id (`icloud`
+     // matches the rows with no account); `outcome` `ok`, `failed` (anything but ok) or one closed error code. beforeSeq: null or
+     // an integer >= 1; limit: an integer 1..100. Retention is pruned first (as listAudit). One call examines at most 5,000 rows
+     // with seq below beforeSeq, newest first, and returns at most `limit` matching rows, newest first, each with its `seq`
+     // (the insertion number). scannedTo: the lowest seq examined (pass it as the next beforeSeq), or null once the oldest
+     // stored row was examined (nothing older remains). scannedToAt: the `at` of the row scannedTo names (null when scannedTo
+     // is null), so the caller can say how far back it searched even when that row is not a match
   putBackup(b: { cid: string; kind: BackupKind; target: string; op: 'update' | 'delete'; body: string } & AccountArg): Promise<number>; // kept 30 days;
      // refused (throws, nothing stored) when the stored backups would exceed LIMITS.backupMaxTotalBytes (UTF-8 bytes)
   listBackups(limit: number): Promise<BackupMeta[]>;            // newest first, limit ≤ 500

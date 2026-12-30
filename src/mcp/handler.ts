@@ -8,6 +8,11 @@
 // Run 2 (S2): after auth and the method check, the stored panel settings are read ONCE per request (loadSettings: one
 // settingsGet, reused by revision) and the request's deps get `cfg = withSettings(cfg, snap)`. With an empty document
 // (or PANEL_SETTINGS=off) that is the very same Config object, so nothing a client sees changes.
+//
+// S3: the same snapshot's `tools` view gives the request's tool surface (src/gateway/surface.ts; no `tools` section → the
+// identity surface, S2's texts), with no further storage call; and a `tools/call` request's tool name (from the parsed
+// body) is passed as ToolDeps.calledName, for the old-name answer only. The same snapshot's `mailFilterPresent` (a later
+// step's mail filter is stored, or the settings cannot be read) becomes ToolDeps.mailFilterPresent, set only when true.
 import { createMcpHandler, type AuthInfo } from '@modelcontextprotocol/server';
 import { withSettings } from '../core/config';
 import type { AppDeps, RequestScope } from '../core/context';
@@ -15,6 +20,7 @@ import { randomToken } from '../core/crypto';
 import type { Env, ExportedHandlerWithFetch } from '../core/env';
 import { jsonResponse } from '../core/http';
 import type { ControlState } from '../core/state';
+import { toolSurface } from '../gateway/surface';
 import { loadSettings } from '../settings/store';
 import { checkHostAndOrigin, MCP_MAX_BODY_BYTES, normalizeMcpRequest } from './compat';
 import { buildServer, type ToolDeps } from './server';
@@ -56,6 +62,15 @@ async function verifyAuth(ctx: unknown, deps: AppDeps, scope: RequestScope): Pro
 
   const expiresAt = typeof a.expiresAt === 'number' && Number.isFinite(a.expiresAt) ? a.expiresAt : undefined;
   return { auth: { token: a.token, clientId: a.clientId, scopes: [...(a.scope as string[])], ...(expiresAt !== undefined ? { expiresAt } : {}) } };
+}
+
+/** S3: the tool name of a single `tools/call` request body, or undefined (any other method, a batch, no string name). */
+export function calledNameOf(parsedBody: unknown): string | undefined {
+  if (parsedBody === null || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) return undefined;
+  const msg = parsedBody as { method?: unknown; params?: unknown };
+  if (msg.method !== 'tools/call' || msg.params === null || typeof msg.params !== 'object' || Array.isArray(msg.params)) return undefined;
+  const name = (msg.params as { name?: unknown }).name;
+  return typeof name === 'string' ? name : undefined;
 }
 
 function withoutSessionHeader(r: Response): Response {
@@ -108,10 +123,21 @@ export function createMcpApiHandler(deps: AppDeps, scope: RequestScope): Exporte
 
     // One ToolDeps per request: the tool layer (src/gateway/tools.ts) keys the request's call state on it (its service
     // context and per-call deps view, built once at the first effective tool family, as the services memo was).
+    // S3: the tool surface of this request's settings (memoised per view; null → the identity surface).
+    const calledName = calledNameOf(normalized.parsedBody);
+    // S3 rollback guard: a stored `mailFilter` section (a later step's), or settings this code cannot read, means a filter
+    // this code cannot apply, so the mail tools refuse what reads or names stored mail. Set only when true: otherwise the
+    // ToolDeps object is exactly as before.
+    // With the store unavailable the cause is not known, so the refusal says the settings could not be read.
+    const mailFilterPresent = settings.view.mailFilterPresent === true;
     const toolDeps: ToolDeps = {
       deps: requestDeps,
       scope,
       nonce: randomToken(6),
+      surface: toolSurface(settings.view.tools ?? null),
+      ...(calledName !== undefined ? { calledName } : {}),
+      ...(mailFilterPresent ? { mailFilterPresent: true } : {}),
+      ...(mailFilterPresent && settings.source === 'unavailable' ? { mailFilterUnknown: true } : {}),
     };
     const authInfo: AuthInfo = {
       token: verified.auth.token,

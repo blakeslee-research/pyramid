@@ -11,6 +11,7 @@
 // the `account:<id>` scope (counters `<action>@a:<id>`), as for every account. Never a scope string, an id or a secret.
 // An iCloud row is unchanged.
 import type { McpServer } from '@modelcontextprotocol/server';
+import type { z } from 'zod';
 import { LEGACY_ACCOUNT } from '../../config/binding-policy';
 import { getGatewayConfigFor } from '../../config/load';
 import type { GatewayConfig } from '../../config/schema';
@@ -22,9 +23,10 @@ import {
 } from '../../gateway/accounts';
 import type { AccountId } from '../../gateway/contract';
 import { encodeGlobalId } from '../../gateway/ids';
+import { toolSurface, type SurfaceEntry } from '../../gateway/surface';
 import { quotaKeyFor, type StateQuotaAction } from '../../state/state-keys';
 import { AccountsListInput, EmptyInput } from '../schemas';
-import { READ_ONLY, registerBridgeTool, type ToolDeps } from '../server';
+import { READ_ONLY, registerBridgeTool, SERVER_INSTRUCTIONS, type BridgeAnnotations, type ToolDeps } from '../server';
 import { ACCOUNTS_LIST_DESCRIPTION, ACCOUNTS_LIST_TITLE, accountsList } from './accounts';
 
 /** Each per-day action: its quota action, its usageToday field, and its limits field. */
@@ -250,24 +252,65 @@ export const ACCOUNT_INFO_DESCRIPTION = 'Current date and time and the owner\'s 
   + 'action (usageToday) and its daily limit (limits; null means the owner has set no limit). Calls no mail, calendar or '
   + 'contacts provider. Call accounts_list for each account\'s categories, tags and access.';
 
-/** account_info, then accounts_list: the two tools listed for every configuration and grant, before the category tools. */
+export const ACCOUNT_INFO_TITLE = 'Account and bridge status';
+
+/** One core tool as the tool catalogue reads it. */
+export interface CoreToolDef {
+  readonly title: string;
+  readonly description: string;
+  readonly annotations: BridgeAnnotations;
+  readonly input: z.ZodType;
+}
+
+/**
+ * S3: the two core tools' texts, annotations and schemas, and the server instructions, for the tool catalogue
+ * (src/gateway/tool-catalog.ts). A function, read when the catalogue is first built (never at module load, so module
+ * order never matters); it lives here because this module is a pinned importer of the server module and the catalogue is
+ * not. Every value is the very one registered in S2.
+ */
+export function coreToolDefs(): { readonly accountInfo: CoreToolDef; readonly accountsList: CoreToolDef; readonly instructions: string } {
+  return {
+    accountInfo: { title: ACCOUNT_INFO_TITLE, description: ACCOUNT_INFO_DESCRIPTION, annotations: READ_ONLY, input: EmptyInput },
+    accountsList: { title: ACCOUNTS_LIST_TITLE, description: ACCOUNTS_LIST_DESCRIPTION, annotations: READ_ONLY, input: AccountsListInput },
+    instructions: SERVER_INSTRUCTIONS,
+  };
+}
+
+/**
+ * account_info, then accounts_list: the two tools listed for every configuration and grant, before the category tools.
+ * S3: through the request's tool surface (ToolDeps.surface; absent → the identity surface, these very texts): the owner may
+ * rename, re-describe or hide either (a hidden one is not registered). No preset is based on them.
+ */
 export function registerAccountTools(server: McpServer, t: ToolDeps): void {
-  registerBridgeTool(server, t, {
-    name: 'account_info',
-    title: 'Account and bridge status',
-    description: ACCOUNT_INFO_DESCRIPTION,
-    family: 'always',
-    annotations: READ_ONLY,
-    input: EmptyInput,
-    run: () => accountInfo(t, t.grant ?? ALL),
-  });
-  registerBridgeTool(server, t, {
-    name: 'accounts_list',
-    title: ACCOUNTS_LIST_TITLE,
-    description: ACCOUNTS_LIST_DESCRIPTION,
-    family: 'always',
-    annotations: READ_ONLY,
-    input: AccountsListInput,
-    run: (i) => accountsList(t, t.grant ?? ALL, i.category),
-  });
+  const surface = t.surface ?? toolSurface(null);
+  const entryOf = (base: 'account_info' | 'accounts_list'): SurfaceEntry | undefined =>
+    surface.entries.find((e) => e.kind === 'builtin' && e.base === base);
+  const info = entryOf('account_info');
+  if (info !== undefined && !info.hidden) {
+    registerBridgeTool(server, t, {
+      name: info.published,
+      base: 'account_info',
+      title: info.title,
+      description: info.description,
+      family: 'always',
+      annotations: info.annotations,
+      input: EmptyInput,
+      listing: info.listing(),
+      run: () => accountInfo(t, t.grant ?? ALL),
+    });
+  }
+  const list = entryOf('accounts_list');
+  if (list !== undefined && !list.hidden) {
+    registerBridgeTool(server, t, {
+      name: list.published,
+      base: 'accounts_list',
+      title: list.title,
+      description: list.description,
+      family: 'always',
+      annotations: list.annotations,
+      input: AccountsListInput,
+      listing: list.listing(),
+      run: (i) => accountsList(t, t.grant ?? ALL, i.category),
+    });
+  }
 }

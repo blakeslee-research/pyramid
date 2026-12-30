@@ -280,7 +280,16 @@ const CONTACTS_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   // state-keys (purely additive; no caller); nothing the copies call changed.
   // S2 fix pass (B-2): noteAuthFor's outcome gains 'app_rejected' and AccountHealth.lastErrorCode the string
   // 'app_credentials_rejected' (a widened union and comments; no schema change); nothing the copies call changed.
-  'src/core/state.ts': '9d81c9e657f3e27283c491d1408171fa0a2723287d32e33f4cc741074010c869',
+  // S3 (2026-11-18): src/core/state.ts gains the BridgeStateApi.auditQuery declaration (a new method type, no caller among the copies) and the
+  // widened quota key types (web-calls@g, web-calls@w:<id>, web-minute@w:<id> added to ScopedDailyQuotaKey and ScopedQuotaKey); src/state/state-keys.ts
+  // gains WEB_CALLS, WEB_MINUTE, isWebToolId and the web forms in isQuotaKey and isDailyQuotaKey (every key the copies use is accepted and refused
+  // exactly as before): purely additive for what the copies call. Re-pinned 2026-11-19 by the S3 integrator to the final files, after git diff
+  // against S2 showed no line of either file changed apart from these additions (the auditQuery result type also carries scannedToAt).
+  // S3 fix pass (S-b; re-pinned by the S3 verifier): both files gain the mail-filter key forms (mf-classify@g, mf-test@g,
+  // mf-classify@m:<account>, mf-withheld@m:<account>; UTC day only) in ScopedDailyQuotaKey, isQuotaKey and isDailyQuotaKey, OR-ed after the
+  // existing forms, and auditQuery's comment now says it reads its window once; git diff showed only additions, so every key the copies use
+  // is accepted and refused exactly as before.
+  'src/core/state.ts': '4b5661ce3ae2e83916fd1d757841114b555622db5c71ef134aeaff09c4cd32b8',
   'src/gateway/account-state.ts': '1f037d14a25aa37e8585c2d61c648f8f81aacdf2f4ccac7acd6493fa3fd61774',
   // D6c: the DavHome type import re-rooted (src/protocols/dav/discovery.ts deleted; the type comes from ./connector-io); no code changed.
   'src/protocols/dav/href.ts': 'c57684414035e7c715a849459cc352cf937cb0301ce4e9fadb8e7453feb3806f',
@@ -290,7 +299,7 @@ const CONTACTS_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   // and D-FIX-MARKER (a created card carries X-PYRAMID-CREATED:1).
   'src/protocols/vcard/vcard-map.ts': 'dfeddfb2bbf40ac6b6d94a76bfb2a587a01bfed96cea1f21a19898a5a1538346',
   'src/protocols/vcard/vcard.ts': 'b7bbebbf27a6110a07354dc627b62e2f30b4b0a9be13d93f0088815beb058dd2',
-  'src/state/state-keys.ts': '4c901e29b3312338320c64b99c0ae13107992bfa82d48f837c4ae2363abadf86',
+  'src/state/state-keys.ts': '3073a1d95814d6b1d777cede9d9dac32b7e41d2301b889efa7b6334bd061b0d3',
 });
 
 /**

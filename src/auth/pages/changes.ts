@@ -5,16 +5,19 @@
 // Claude do more is confirmed with the passkey) and the page of a change that cannot be made. Pure functions of their view
 // models; every value is escaped; the passkey request options travel in an escaped data-* attribute.
 import { esc, fmtTime, hiddenFields, json, ownerShell, relTime, settingsButton, SETTINGS_APPLY_PATH, table, textField } from './layout';
-import type { ChangeLineView, ChangesView, PlanRefusedView, PlanView } from './types';
+import { previewBlock } from './tools';
+import type { ChangeLineView, ChangesView, PlanRefusedView, PlanView, ToolPlanPreview } from './types';
 
 export const CHANGES_UNAVAILABLE_TEXT = 'The change log could not be read just now. Reload the page to try again.';
 export const CHANGES_EMPTY_TEXT = 'No change has been made on the panel yet.';
 export const DIFF_UNAVAILABLE_TEXT = 'The details of this change could not be worked out (the revision before it is no longer kept, or could not be read).';
 export const WIDEN_TEXT = 'This change lets Claude do more. Confirm it with your passkey.';
-export const NARROW_TEXT = 'This change only restricts what Claude may do (or renames something), so no passkey is needed.';
+export const NARROW_TEXT = 'This change only restricts what Claude may do, so no passkey is needed.';
 export const CEILING_NARROW_TEXT = 'This change has no effect on what Claude may do while a deployment variable in wrangler.jsonc (OUTBOUND_ALLOWLIST for recipients, CALENDAR_WRITE_SHARED for shared calendars) leaves out what it adds, so no passkey is needed. If that variable is later widened or deleted, these entries take effect:';
 export const CEILING_KEPT_TEXT = 'Not in effect while a deployment variable in wrangler.jsonc (OUTBOUND_ALLOWLIST or CALENDAR_WRITE_SHARED) leaves them out:';
-export const SECRET_AGAIN_TEXT = 'For your safety Pyramid never shows a secret back to you. Paste the client secret once more to confirm it.';
+/** On the confirm page of a tool or preset change when the planned tool list could not be worked out: no preview is shown. */
+export const PREVIEW_UNAVAILABLE_TEXT = 'The preview cannot be shown just now, so what Claude will see is not listed here. The lines above still show exactly what changes.';
+export const SECRET_AGAIN_TEXT ='For your safety Pyramid never shows a secret back to you. Paste the client secret once more to confirm it.';
 
 /** Above the confirm button when the lines do not show everything the change does (PlanView.unlisted). */
 export function unlistedText(n: number): string {
@@ -70,6 +73,15 @@ ${selected}
   return ownerShell('changes', 'Changes', lead, v, nonce, body);
 }
 
+/** S3: what Claude will see once a tool or preset change is saved: the planned name, title, description and input schema. */
+function toolPreviewSection(p: ToolPlanPreview | null | undefined): string {
+  if (p === undefined || p === null) return '';
+  return `<h2>After this change</h2>
+<p id="plan-preview-note">${esc(p.heading)}: ${esc(p.note)}</p>
+${p.after === null ? '' : previewBlock(p.after, 'plan-preview')}
+`;
+}
+
 /** The confirm page of a change: what will change, whether it lets Claude do more, and the form that saves it. */
 export function planPage(v: PlanView, nonce: string): string {
   const widen = v.direction === 'widen';
@@ -94,7 +106,7 @@ export function planPage(v: PlanView, nonce: string): string {
 ${direction}
 <h2>Exactly what changes</h2>
 ${linesTable(v.lines, 'plan-lines')}
-${unlisted}${removal}${form}
+${toolPreviewSection(v.preview)}${unlisted}${removal}${form}
 <p><a href="${esc(v.back)}">Cancel: change nothing</a></p>
 <p class="muted">Change code <code id="plan-hash">${esc(v.hash)}</code>. ${widen ? 'Your passkey confirms exactly this change: if anything else changes in the meantime, you are asked again.' : 'If someone else changes the settings in the meantime, you are shown the new difference first.'}</p>`;
   return ownerShell(v.section, 'Check this change', 'Nothing has been saved yet.', v, nonce, body);

@@ -234,7 +234,7 @@ describe('mail category: its importers outside the category, and what of it the 
       // the entry is imported by the tool layer and by the facade's re-export shim, the tool specs by the tool layer and
       // by the old tool module's helper re-export.
       'src/categories/calendar/entry': ['src/gateway/tools.ts'], // D6c: the facade shim src/calendar/service.ts is deleted,
-      'src/categories/calendar/tools': ['src/gateway/tools.ts', 'src/mcp/server.ts'], // D6b stage 2: + server.ts (the composed instructions); D6c: src/mcp/tools/calendar.ts is deleted
+      'src/categories/calendar/tools': ['src/gateway/tool-catalog.ts', 'src/gateway/tools.ts', 'src/mcp/server.ts'], // D6b stage 2: + server.ts (the composed instructions); D6c: src/mcp/tools/calendar.ts is deleted; S3: + tool-catalog.ts (the built-in tools' catalogue for the Tools page and the presets)
       // D4c-contacts: the same for the contacts category (the contacts call entry validates connector errors with the data
       // model; the registry and the CardDAV connector's code use its types only), the module (the contacts call entry, which
       // takes its error vocabulary and method table, and the registry), the inspector (INSPECTORS) and the operations (the
@@ -244,7 +244,7 @@ describe('mail category: its importers outside the category, and what of it the 
       'src/categories/contacts/module': ['src/gateway/contacts-call.ts', 'src/gateway/registry.ts'],
       // D6b stage 1: as for calendar (the old contacts tool module re-exports nothing of the specs).
       'src/categories/contacts/entry': ['src/gateway/tools.ts'], // D6c: the facade shim src/contacts/service.ts is deleted,
-      'src/categories/contacts/tools': ['src/gateway/tools.ts', 'src/mcp/server.ts'], // D6b stage 2: + server.ts (the composed instructions)
+      'src/categories/contacts/tools': ['src/gateway/tool-catalog.ts', 'src/gateway/tools.ts', 'src/mcp/server.ts'], // D6b stage 2: + server.ts (the composed instructions); S3: + tool-catalog.ts (as for calendar)
       // The data model: the call context validates connector errors with it; the registry and the three mail connectors'
       // code (IMAP, Graph, Gmail) use its types only.
       'src/categories/mail/dto': ['src/connectors/_template/index.ts (type)', 'src/connectors/gmail-mail/index.ts (type)', 'src/connectors/graph-mail/index.ts (type)', 'src/connectors/imap/index.ts (type)',
@@ -257,7 +257,7 @@ describe('mail category: its importers outside the category, and what of it the 
       // category now (by the mail entry, the three facades' moved bodies). The entry is imported by the tool layer and by
       // the three facades' re-export shims; the tool specs by the tool layer and by the old tool module's helper re-export.
       'src/categories/mail/entry': ['src/gateway/tools.ts'], // D6c: the three facade shims (src/linked/{gmail,graph}.ts, src/mail/service.ts) are deleted,
-      'src/categories/mail/tools': ['src/gateway/tools.ts', 'src/mcp/server.ts'], // D6b stage 2: + server.ts (the composed instructions); D6c: src/mcp/tools/mail.ts is deleted
+      'src/categories/mail/tools': ['src/gateway/tool-catalog.ts', 'src/gateway/tools.ts', 'src/mcp/server.ts'], // D6b stage 2: + server.ts (the composed instructions); D6c: src/mcp/tools/mail.ts is deleted; S3: + tool-catalog.ts (as for calendar)
       // The IMAP local-id codec: the gateway's id decoder and the IMAP connector.
       [LOCAL_ID]: ['src/connectors/imap/index.ts', 'src/gateway/ids.ts'],
     });

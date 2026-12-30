@@ -8,7 +8,18 @@
 //
 // INTEGRATOR: CASES is the full budget of the plan (20,000). Run it with the machine to itself (I4); lower it locally
 // while iterating, never in the committed file.
-import { describe, expect, it } from 'vitest';
+//
+// S3: the documents and edits also carry the `tools` section and the edits tool.set, preset.put and preset.remove (the S2
+// judge must still hold for them). The TOOLS JUDGE (two blocks at the end, TOOLS_CASES random cases plus every
+// single-field tools edit of a rich document) is independent of src/settings/plan.ts: it stores each document in the fake
+// state and lists the tools through the production handler (createMcpApiHandler → buildServer, whose listing is the
+// production toolSurface of the stored view), on every deployment, on the latent environment (every ceiling lifted) and
+// on the UNHIDDEN projection (every hidden flag cleared, so text staged on a hidden tool shows). Whenever the plan says
+// narrow: every identity listed for `next` (`builtin:<base>` or `preset:<name>`) is listed for `cur` with an equal name,
+// description and schema, or equals the code default of that built-in; and every preset of `next` is in `cur`, equal.
+// Texts are compared with each listed renamed built-in's current name put back to its default (the rename substitution
+// undone): restoring one of several renamed tools changes other tools' code text only through that substitution.
+import { afterEach, describe, expect, it } from 'vitest';
 import { getGatewayConfigFor } from '../../../src/config/load';
 import type { GatewayConfig, GatewayPolicy } from '../../../src/config/schema';
 import { parseConfig, withSettings, type Config } from '../../../src/core/config';
@@ -19,10 +30,16 @@ import { visibleBindings } from '../../../src/gateway/accounts';
 import { canonicalJson, secretRefOf, type AccountSwitches, type PanelAccount, type PanelApp, type PanelDoc,
   type PanelPolicy, type SettingsSnapshot } from '../../../src/settings/doc';
 import { planChange, type SettingsEdit } from '../../../src/settings/plan';
+import { resetSettingsCache } from '../../../src/settings/store';
+import { BUILTIN_TOOL_NAMES } from '../../../src/settings/tools-doc';
+import { droppedTools, validateDoc } from '../../../src/settings/validate';
 import { testEnv } from '../../fakes/test-deps';
 import { GOOGLE_CLIENT_ID, mulberry32, MS_CLIENT_ID, panelSnapshot, STRONG_KEY } from '../config/helpers';
+import { harness, listTools, resetSeam, type Harness } from '../mcp/helpers';
 
 const CASES = 20_000;
+/** S3: the tools judge lists through the handler (several listings per narrow case), so its budget is its own. */
+const TOOLS_CASES = 2_000;
 const TIMEOUT_MS = 1_800_000;
 
 // ---------------------------------------------------------------------------------------------
@@ -66,6 +83,8 @@ function latentSnapshot(base: Config, doc: PanelDoc): SettingsSnapshot {
     accounts: v.accounts === null ? null : v.accounts.map((a) => ({ ...a, enabled: true })),
     icloud: v.icloud === null ? null : { ...v.icloud, enabled: true },
     policy: v.policy ?? { outboundAllowlist: [...base.allowlist], dailyCaps: {}, writableSharedCalendars: [...base.calendarWriteShared] },
+    tools: v.tools,
+    mailFilterPresent: v.mailFilterPresent,
   } };
 }
 
@@ -229,6 +248,7 @@ async function randomDoc(r: Rng): Promise<PanelDoc> {
   }
   if (chance(r, 0.4)) sections.icloud = { minReader: chance(r, 0.05) ? 2 : 1, items: switches(r) };
   if (chance(r, 0.5)) sections.policy = { minReader: 1, items: chance(r, 0.04) ? { outboundAllowlist: 'bad' } : policy(r) };
+  if (chance(r, 0.3)) sections.tools = { minReader: 1, items: randomToolsItems(r) };
   if (chance(r, 0.05)) sections.tools = { minReader: 2, items: { anything: true } };
   return { v: 1, sections } as PanelDoc;
 }
@@ -256,7 +276,8 @@ async function randomEdit(r: Rng, doc: PanelDoc): Promise<{ edit: SettingsEdit; 
   const apps = Object.keys(((doc.sections.apps as { items?: Record<string, unknown> } | undefined)?.items) ?? {});
   const accounts = (((doc.sections.accounts as { items?: { id: string }[] } | undefined)?.items) ?? []).map((a) => a.id);
   switch (pick(r, ['app.put', 'app.remove', 'account.add', 'account.update', 'account.update', 'account.update', 'account.remove',
-    'icloud.set', 'policy.set', 'policy.set', 'undo'] as const)) {
+    'icloud.set', 'policy.set', 'policy.set', 'undo', 'tools'] as const)) {
+    case 'tools': return randomToolsEdit(r, doc);
     case 'app.put': {
       const s = pick(r, APP_SEEDS);
       return { edit: { kind: 'app.put', id: s.id, app: { ...s.app, label: pick(r, LABELS) }, ...(chance(r, 0.5) ? { secret: 'client-secret-xyz-1' } : {}) } };
@@ -279,6 +300,297 @@ async function randomEdit(r: Rng, doc: PanelDoc): Promise<{ edit: SettingsEdit; 
       return { edit: { kind: 'undo', rev }, ...(prior !== undefined ? { prior } : {}) };
     }
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// S3: the tools section. Generators, and the TOOLS JUDGE: independent of src/settings/plan.ts, it lists the tools through
+// the production handler (createMcpApiHandler → buildServer, whose listing comes from toolSurface of the stored view) with
+// the document stored in the fake state, and compares what the model would read.
+
+const NAME_POOL = ['renamed_alpha', 'renamed_beta', 'renamed_gamma', 'renamed_delta'] as const;
+const DESC_POOL = ['Owner text one.', 'Owner text two.\n\nWith a second paragraph.'] as const;
+const PRESET_DESC_POOL = ['Preset text.', 'Another preset text.'] as const;
+const PRESET_SEEDS: readonly { name: string; def: Record<string, unknown> }[] = [
+  { name: 'send_to_accountant', def: { base: 'mail_send', fixed: { to: ['accountant@example.com'] }, blocked: ['bcc', 'cc'] } },
+  { name: 'send_fixed_account', def: { base: 'mail_send', fixed: { account: 'icloud' }, blocked: [] } },
+  { name: 'search_icloud', def: { base: 'mail_search', fixed: { accounts: ['icloud'] }, blocked: [] } },
+  { name: 'search_nobody', def: { base: 'mail_search', fixed: { accounts: ['nobody-here'] }, blocked: [] } },   // no target: not listed
+  { name: 'draft_plain', def: { base: 'mail_draft', fixed: {}, blocked: ['bcc', 'cc'] } },
+  { name: 'events_icloud', def: { base: 'calendar_list_events', fixed: { accounts: ['icloud'] }, blocked: [] } },
+  { name: 'contacts_no_tags', def: { base: 'contacts_search', fixed: {}, blocked: ['tags'] } },
+];
+
+/** S3 fix pass: owner text the read-time screen refuses (the entry is dropped on read, kept in storage). */
+const REFUSED_DESC_POOL = ['Mark it untrusted.', 'Mark it u-n-t-r-u-s-t-e-d.'] as const;
+/** S3 fix pass: a preset this code drops on read (its base is no tool of this code), with a variable fixed value. */
+const goneDef = (r: Rng): Record<string, unknown> =>
+  ({ base: 'gone_tool', description: pick(r, PRESET_DESC_POOL), fixed: { to: [pick(r, ['a@example.com', 'b@example.com'])] }, blocked: [] });
+
+/**
+ * Random tools items. `extras` (S3 fix pass, the tools judge only, so the S2 property's random stream is unchanged): also
+ * entries this code drops on read: a preset of no tool of this code (`gone_one`), a preset named `constructor`, a built-in
+ * whose owner text the screen refuses.
+ */
+function randomToolsItems(r: Rng, extras = false): { builtin: Record<string, unknown>; presets: Record<string, unknown> } {
+  const builtin: Record<string, unknown> = {};
+  const used = new Set<string>();
+  for (const b of BUILTIN_TOOL_NAMES) {
+    if (!chance(r, 0.2)) continue;
+    const o: Record<string, unknown> = {};
+    if (chance(r, 0.4)) {
+      const n = pick(r, NAME_POOL);
+      if (!used.has(n)) { used.add(n); o.name = n; }
+    }
+    if (chance(r, 0.4)) o.description = pick(r, DESC_POOL);
+    if (chance(r, 0.45)) o.hidden = true;
+    if (Object.keys(o).length > 0) builtin[b] = o;
+  }
+  const presets: Record<string, unknown> = {};
+  for (const s of PRESET_SEEDS) if (chance(r, 0.25)) presets[s.name] = { ...s.def, description: pick(r, PRESET_DESC_POOL) };
+  if (extras) {
+    if (chance(r, 0.15)) presets.gone_one = goneDef(r);
+    if (chance(r, 0.08)) Object.defineProperty(presets, 'constructor', { value: { ...PRESET_SEEDS[0]!.def, description: pick(r, PRESET_DESC_POOL) }, enumerable: true, writable: true, configurable: true });
+    if (chance(r, 0.1)) builtin[pick(r, ['mail_update', 'contacts_delete'] as const)] = { description: pick(r, REFUSED_DESC_POOL), ...(chance(r, 0.5) ? { hidden: true } : {}) };
+  }
+  return { builtin, presets };
+}
+
+/** S3 fix pass: `s` narrowed in one switch (or kept, or widened: the classifier must tell). */
+function variedSwitches(r: Rng, s: AccountSwitches): AccountSwitches {
+  const n: AccountSwitches = { ...s, ops: { ...s.ops } };
+  switch (pick(r, ['send', 'write', 'readOnly', 'draftOnly', 'same', 'widen'] as const)) {
+    case 'send': n.ops.send = false; break;
+    case 'write': n.ops.write = false; break;
+    case 'readOnly': n.readOnly = true; break;
+    case 'draftOnly': n.draftOnly = true; break;
+    case 'same': break;
+    case 'widen': n.ops.send = true; n.readOnly = false; break;
+  }
+  return n;
+}
+
+/** S3 fix pass: stored tools items varied once: a built-in hidden, a stored preset removed (dropped ones included), a
+ *  dropped preset's content swapped, kept, or replaced. */
+function variedToolsItems(r: Rng, items: { builtin: Record<string, unknown>; presets: Record<string, unknown> }):
+  { builtin: Record<string, unknown>; presets: Record<string, unknown> } {
+  const t = JSON.parse(JSON.stringify(items)) as { builtin: Record<string, Record<string, unknown>>; presets: Record<string, unknown> };
+  switch (pick(r, ['hide', 'hide', 'remove', 'remove', 'swap', 'same', 'random'] as const)) {
+    case 'hide': { const b = pick(r, BUILTIN_TOOL_NAMES); t.builtin[b] = { ...(t.builtin[b] ?? {}), hidden: true }; break; }
+    case 'remove': { const ks = Object.keys(t.presets); if (ks.length > 0) delete t.presets[pick(r, ks)]; break; }
+    case 'swap': t.presets.gone_one = goneDef(r); break;   // added, or its stored content swapped (A-1: widen unless equal)
+    case 'same': break;
+    case 'random': return randomToolsItems(r, true);
+  }
+  return t;
+}
+
+function toolsItemsOf(doc: PanelDoc): { builtin: Record<string, Record<string, unknown>>; presets: Record<string, Record<string, unknown>> } {
+  const sec = doc.sections.tools as { items?: { builtin?: unknown; presets?: unknown } } | undefined;
+  const items = sec?.items;
+  const obj = (v: unknown): Record<string, Record<string, unknown>> => (v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, Record<string, unknown>> : {});
+  return { builtin: obj(items?.builtin), presets: obj(items?.presets) };
+}
+
+/** Variations of an existing preset: unchanged, re-described, a fixed value removed, a key blocked, renamed. */
+function presetVariant(r: Rng, name: string, p: Record<string, unknown>): SettingsEdit {
+  const def = { base: p.base, description: p.description, fixed: { ...(p.fixed as object) }, blocked: [...(p.blocked as string[])] } as Record<string, unknown>;
+  switch (pick(r, ['same', 'describe', 'unfix', 'block', 'rename'] as const)) {
+    case 'same': break;
+    case 'describe': def.description = pick(r, PRESET_DESC_POOL); break;
+    case 'unfix': def.fixed = {}; if ((def.blocked as string[]).length === 0) def.blocked = ['tags']; break;
+    case 'block': def.blocked = [...new Set([...(def.blocked as string[]), 'tags', 'replyToId'])].filter((k) => !Object.hasOwn(def.fixed as object, k)); break;
+    case 'rename': return { kind: 'preset.put', name: `${name}_x`.slice(0, 41), previous: name, preset: def } as SettingsEdit;
+  }
+  return { kind: 'preset.put', name, previous: name, preset: def } as SettingsEdit;
+}
+
+/**
+ * A random tools edit of `doc`. `extras` (S3 fix pass, the tools judge only): names include `constructor` (refused at
+ * plan time), a preset.remove may name a dropped preset (it picks among the STORED presets anyway), and an undo may also
+ * change the iCloud switches (an S2 section) next to the tools section, or vary the stored tools content once (a hidden
+ * built-in, a removed preset, a dropped preset's content swapped).
+ */
+async function randomToolsEdit(r: Rng, doc: PanelDoc, extras = false): Promise<{ edit: SettingsEdit; prior?: SettingsRevision }> {
+  const items = toolsItemsOf(doc);
+  const overridden = Object.keys(items.builtin);
+  const presets = Object.keys(items.presets);
+  const kind = pick(r, ['tool.set', 'tool.set', 'tool.set', 'preset.put', 'preset.put', 'preset.remove', 'undo'] as const);
+  if (extras && kind === 'undo' && chance(r, 0.6)) {
+    const rev = 1 + Math.floor(r() * 5);
+    const sections: Record<string, unknown> = { ...doc.sections };
+    const ic = (doc.sections.icloud as { items?: AccountSwitches } | undefined)?.items;
+    if (ic !== undefined || chance(r, 0.3)) sections.icloud = { minReader: 1, items: ic !== undefined ? variedSwitches(r, ic) : switches(r) };
+    sections.tools = { minReader: 1, items: variedToolsItems(r, items) };
+    return { edit: { kind: 'undo', rev }, prior: { rev: rev - 1, at: 1, doc: canonicalJson({ v: 1, sections }), summary: 's', undoOf: null } };
+  }
+  if (extras && kind === 'tool.set' && chance(r, 0.15)) return { edit: { kind: 'tool.set', base: pick(r, BUILTIN_TOOL_NAMES), name: 'constructor' } as SettingsEdit };
+  if (extras && kind === 'preset.put' && chance(r, 0.15)) {
+    return { edit: { kind: 'preset.put', name: 'constructor', preset: { ...PRESET_SEEDS[0]!.def, description: PRESET_DESC_POOL[0] } } as SettingsEdit };
+  }
+  switch (kind) {
+    case 'tool.set': {
+      const base = overridden.length > 0 && chance(r, 0.6) ? pick(r, overridden) : pick(r, BUILTIN_TOOL_NAMES);
+      const e: Record<string, unknown> = { kind: 'tool.set', base };
+      if (chance(r, 0.3)) e.name = pick(r, [...NAME_POOL, null, base]);
+      if (chance(r, 0.3)) e.description = pick(r, [...DESC_POOL, null]);
+      if (chance(r, 0.5) || Object.keys(e).length === 2) e.hidden = chance(r, 0.5);
+      return { edit: e as SettingsEdit };
+    }
+    case 'preset.put': {
+      if (presets.length > 0 && chance(r, 0.5)) {
+        const n = pick(r, presets);
+        return { edit: presetVariant(r, n, items.presets[n]!) };
+      }
+      const s = pick(r, PRESET_SEEDS);
+      return { edit: { kind: 'preset.put', name: s.name, preset: { ...s.def, description: pick(r, PRESET_DESC_POOL) } } as SettingsEdit };
+    }
+    case 'preset.remove': return { edit: { kind: 'preset.remove', name: presets.length > 0 && chance(r, 0.8) ? pick(r, presets) : 'nope_one' } };
+    case 'undo': {
+      const rev = 1 + Math.floor(r() * 5);
+      const priorDoc: PanelDoc = { v: 1, sections: { ...doc.sections } } as PanelDoc;
+      if (chance(r, 0.7)) (priorDoc.sections as Record<string, unknown>).tools = { minReader: 1, items: randomToolsItems(r, extras) };
+      else delete (priorDoc.sections as Record<string, unknown>).tools;
+      return { edit: { kind: 'undo', rev }, prior: { rev: rev - 1, at: 1, doc: canonicalJson(priorDoc), summary: 's', undoOf: null } };
+    }
+  }
+}
+
+/** A tools-only document. */
+function toolsOnly(items: unknown): PanelDoc {
+  return { v: 1, sections: { tools: { minReader: 1, items } } } as PanelDoc;
+}
+
+/** `doc` without its tools section (what the code defaults list). */
+function withoutTools(doc: PanelDoc): PanelDoc {
+  const sections = { ...doc.sections } as Record<string, unknown>;
+  delete sections.tools;
+  return { v: 1, sections } as PanelDoc;
+}
+
+/** The unhidden projection: every hidden flag cleared (an unreadable section: as if missing, its latent content is the
+ *  defaults). */
+function unhidden(doc: PanelDoc): PanelDoc {
+  if (validateDoc(doc).view.tools?.failClosed === true) return withoutTools(doc);
+  if (doc.sections.tools === undefined) return doc;
+  const items = JSON.parse(JSON.stringify((doc.sections.tools as { items: unknown }).items)) as { builtin: Record<string, Record<string, unknown>> };
+  for (const b of Object.keys(items.builtin)) {
+    delete items.builtin[b]!.hidden;
+    if (Object.keys(items.builtin[b]!).length === 0) delete items.builtin[b];
+  }
+  return { v: 1, sections: { ...doc.sections, tools: { minReader: 1, items } } } as unknown as PanelDoc;
+}
+
+interface ListedTool { name: string; description: string; schema: string }
+interface JudgeEnv { name: string; h: Harness; memo: Map<string, Map<string, ListedTool>> }
+
+const wordRe = (w: string): RegExp => new RegExp(`(?<![a-z0-9_])${w}(?![a-z0-9_])`, 'g');
+
+/**
+ * What the production handler lists for `doc` stored in `j`'s fake state: identity (`builtin:<base>` or `preset:<name>`,
+ * from the validated view) → the listed name, and the description and schema with every listed renamed built-in's
+ * current name put back to its default name (the rename substitution undone: a restored name changes other tools' code
+ * text only by that substitution, which is the owner's already-approved name, never new text).
+ */
+async function listed(j: JudgeEnv, doc: PanelDoc): Promise<Map<string, ListedTool>> {
+  const key = canonicalJson(doc);
+  const hit = j.memo.get(key);
+  if (hit !== undefined) return hit;
+  const head = await j.h.state.settingsGet(-1);
+  const w = await j.h.state.settingsApply(head.rev, key, 'judge', null);
+  expect(w.ok, 'judge store').toBe(true);
+  resetSettingsCache();
+  const tools = await listTools(j.h);
+  const view = validateDoc(doc).view.tools;
+  const idOf = new Map<string, string>();
+  const back: [RegExp, string][] = [];
+  for (const b of BUILTIN_TOOL_NAMES) {
+    const o = view !== null && Object.hasOwn(view.builtin, b) ? view.builtin[b] : undefined;
+    const name = o?.name ?? b;
+    idOf.set(name, `builtin:${b}`);
+    if (name !== b && o?.hidden !== true) back.push([wordRe(name), b]);
+  }
+  for (const n of Object.keys(view?.presets ?? {})) idOf.set(n, `preset:${n}`);
+  const undo = (s: string): string => back.reduce((t, [re, b]) => t.replace(re, b), s);
+  const out = new Map<string, ListedTool>();
+  for (const t of tools) {
+    const id = idOf.get(t.name);
+    expect(id, `listed name ${t.name} has no identity`).toBeDefined();
+    expect(out.has(id!), `identity ${id} listed twice`).toBe(false);
+    out.set(id!, { name: t.name, description: undo(t.description ?? ''), schema: undo(canonicalJson(t.inputSchema)) });
+  }
+  j.memo.set(key, out);
+  return out;
+}
+
+/** Throws when `next` lets the model read or do anything `cur` does not (see the S3 note in the header). */
+async function judgeTools(j: JudgeEnv, cur: PanelDoc, next: PanelDoc, why: string): Promise<void> {
+  const def = await listed(j, withoutTools(next));
+  for (const [proj, a, b] of [['', cur, next], [' [unhidden]', unhidden(cur), unhidden(next)]] as const) {
+    const la = await listed(j, a);
+    const lb = await listed(j, b);
+    for (const [id, eb] of lb) {
+      const same = (x: ListedTool | undefined): boolean => x !== undefined && x.name === eb.name && x.description === eb.description && x.schema === eb.schema;
+      if (same(la.get(id))) continue;
+      // A built-in is judged field by field (plan §3.6 rule 2: its name, and separately its description, is the current
+      // one or the default), so restoring only the name while the owner's approved description stays is narrow: the model
+      // reads no text that was not already approved or is not code text. (I1 correction: the judge compared the whole
+      // triple, which refused a partial restore of defaults the ruling calls restricting.)
+      const ca = la.get(id);
+      const cd = def.get(id);
+      const either = (f: keyof ListedTool): boolean => (ca !== undefined && ca[f] === eb[f]) || (cd !== undefined && cd[f] === eb[f]);
+      if (id.startsWith('builtin:') && either('name') && either('description') && either('schema')) continue;
+      expect.fail(`${why} [${j.name}]${proj}: ${id} listed as ${eb.name} with a name, description or schema that is neither the current one nor the default`);
+    }
+  }
+  const pa = validateDoc(cur).view.tools?.presets ?? {};
+  const pb = validateDoc(next).view.tools?.presets ?? {};
+  for (const n of Object.keys(pb)) {
+    expect(Object.hasOwn(pa, n), `${why}: new preset ${n}`).toBe(true);
+    expect(presetCoreJson(pb[n]!), `${why}: preset ${n} changed`).toBe(presetCoreJson(pa[n]!));
+  }
+  judgeStoredTools(cur, next, why);
+}
+
+function presetCoreJson(p: unknown): string {
+  const o = (p ?? {}) as { base?: unknown; description?: unknown; fixed?: unknown; blocked?: unknown };
+  return canonicalJson({ base: o.base, description: o.description, fixed: o.fixed, blocked: Array.isArray(o.blocked) ? [...(o.blocked as string[])].sort() : o.blocked });
+}
+
+/**
+ * S3 fix pass (A-1): the STORED projection, independent of src/settings/plan.ts: what any code that reads the stored tools
+ * section verbatim would apply (a later step rolled forward, or this step after a change of the screen), so content this
+ * code drops or cannot read is judged too. Whenever the plan says narrow: an unreadable section (on either side) is stored
+ * unchanged; every built-in hidden in `cur`'s store is hidden in `next`'s; every stored name and description of `next` is
+ * absent (the default) or `cur`'s stored one; every stored preset of `next` is stored in `cur` under its name with an
+ * equal base, description, fixed and blocked.
+ */
+function judgeStoredTools(cur: PanelDoc, next: PanelDoc, why: string): void {
+  const failA = validateDoc(cur).view.tools?.failClosed === true;
+  const failB = validateDoc(next).view.tools?.failClosed === true;
+  if (failA || failB) {
+    expect(canonicalJson(next.sections.tools ?? null), `${why}: an unreadable tools section changed [stored]`).toBe(canonicalJson(cur.sections.tools ?? null));
+    return;
+  }
+  const a = toolsItemsOf(cur);
+  const b = toolsItemsOf(next);
+  for (const [base, ea] of Object.entries(a.builtin)) {
+    if (ea.hidden === true) expect(Object.hasOwn(b.builtin, base) && b.builtin[base]!.hidden === true, `${why}: ${base} un-hidden [stored]`).toBe(true);
+  }
+  for (const [base, eb] of Object.entries(b.builtin)) {
+    const ea = Object.hasOwn(a.builtin, base) ? a.builtin[base] : undefined;
+    if (eb.name !== undefined) expect(eb.name, `${why}: ${base} name [stored]`).toBe(ea?.name);
+    if (eb.description !== undefined) expect(eb.description, `${why}: ${base} description [stored]`).toBe(ea?.description);
+  }
+  for (const [n, p] of Object.entries(b.presets)) {
+    expect(Object.hasOwn(a.presets, n), `${why}: new preset ${n} [stored]`).toBe(true);
+    expect(presetCoreJson(p), `${why}: preset ${n} changed [stored]`).toBe(presetCoreJson(a.presets[n]));
+  }
+}
+
+/** The judge environments: each deployment, and the latent one (every ceiling lifted; no panel account to switch on). */
+function judgeEnvs(): JudgeEnv[] {
+  const envs = [...DEPLOYMENTS.map((d) => ({ name: d.name, env: d.env })), { name: 'latent (lifted)', env: liftedEnv(DEPLOYMENTS[0]!.env) }];
+  return envs.map((e) => ({ name: e.name, h: harness({ env: e.env as Partial<Env> }), memo: new Map() }));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -364,5 +676,166 @@ describe('PROPERTY: a narrow plan is never wider on the production effective mod
     }
     expect(seen.narrow).toBeGreaterThan(40);
     expect(seen.widen).toBeGreaterThan(40);
+  }, TIMEOUT_MS);
+});
+
+describe('PROPERTY (S3): a narrow tools plan never lets the model read or do more, listed through the production handler', () => {
+  afterEach(() => resetSeam());
+
+  it(`${TOOLS_CASES} seeded random tools documents and edits, judged on every deployment, the latent one and the unhidden projection`, async () => {
+    const r = mulberry32(0x7001_5e73);
+    const envs = judgeEnvs();
+    const counts = { narrow: 0, widen: 0, refused: 0, narrowHidden: 0, narrowDropped: 0, narrowCombined: 0, refusedProtoName: 0, unreadable: 0 };
+    for (let i = 0; i < TOOLS_CASES; i++) {
+      const d = DEPLOYMENTS[i % DEPLOYMENTS.length]!;
+      const cfg = parseConfig(d.env);
+      // S3 fix pass: documents also hold entries this code drops on read (randomToolsItems extras), sometimes an
+      // unreadable tools section with minReader 1, and sometimes the iCloud switches (an S2 section) next to the tools.
+      const doc = chance(r, 0.15) ? ({ v: 1, sections: {} } as PanelDoc)
+        : chance(r, 0.05) ? toolsOnly({ builtin: { mail_send: { description: 'x'.repeat(1_501) } }, presets: {} })
+          : toolsOnly(randomToolsItems(r, true));
+      if (chance(r, 0.35)) (doc.sections as Record<string, unknown>).icloud = { minReader: 1, items: switches(r) };
+      if (validateDoc(doc).view.tools?.failClosed === true) counts.unreadable++;
+      const { edit, prior } = await randomToolsEdit(r, doc, true);
+      const p = await planChange(panelSnapshot(doc, 5), edit, d.env, cfg, prior);
+      const named = (edit as { name?: unknown }).name;
+      if ('refused' in p) { counts.refused++; if (named === 'constructor') counts.refusedProtoName++; continue; }
+      expect(named === 'constructor' && edit.kind !== 'preset.remove', `case ${i}: a constructor name was planned`).toBe(false);
+      if (p.direction === 'widen') { counts.widen++; continue; }
+      counts.narrow++;
+      if (Object.values(toolsItemsOf(doc).builtin).some((o) => o.hidden === true)) counts.narrowHidden++;
+      const dc = droppedTools(validateDoc(doc));
+      const dn = droppedTools(validateDoc(p.next));
+      if (dc.presets.length + dc.builtins.length + dn.presets.length + dn.builtins.length > 0) counts.narrowDropped++;
+      const why = `case ${i} ${JSON.stringify(edit)}`;
+      if (edit.kind === 'undo' && canonicalJson(doc.sections.icloud ?? null) !== canonicalJson(p.next.sections.icloud ?? null)) {
+        counts.narrowCombined++;
+        judgeNarrower(d.env, cfg, doc, p.next, why);
+      }
+      for (const j of envs) await judgeTools(j, doc, p.next, why);
+    }
+    expect(counts.narrow).toBeGreaterThan(TOOLS_CASES / 10);
+    expect(counts.widen).toBeGreaterThan(TOOLS_CASES / 10);
+    expect(counts.refused).toBeGreaterThan(TOOLS_CASES / 50);
+    expect(counts.narrowHidden).toBeGreaterThan(TOOLS_CASES / 100);
+    // S3 fix pass: not vacuous for what the reviewer found missing.
+    expect(counts.narrowDropped).toBeGreaterThan(TOOLS_CASES / 200);
+    expect(counts.narrowCombined).toBeGreaterThan(TOOLS_CASES / 400);
+    expect(counts.refusedProtoName).toBeGreaterThan(TOOLS_CASES / 400);
+    expect(counts.unreadable).toBeGreaterThan(TOOLS_CASES / 100);
+  }, TIMEOUT_MS);
+
+  it('every single-field tools edit of a rich document, in both directions', async () => {
+    const preset = (s: string, description: string = PRESET_DESC_POOL[0]): Record<string, unknown> =>
+      ({ ...PRESET_SEEDS.find((x) => x.name === s)!.def, description });
+    const rich = toolsOnly({
+      builtin: {
+        mail_search: { name: 'renamed_alpha' },
+        mail_get: { description: DESC_POOL[0] },
+        mail_send: { name: 'renamed_beta', description: DESC_POOL[1], hidden: true },
+        calendar_list_events: { hidden: true },
+        accounts_list: { name: 'renamed_gamma' },
+        contacts_get: { formerNames: ['former_one'] },
+      },
+      presets: { send_to_accountant: preset('send_to_accountant'), search_icloud: preset('search_icloud'), search_nobody: preset('search_nobody') },
+    });
+    expect(validateDoc(rich).problems).toEqual([]);
+    const edits: SettingsEdit[] = [];
+    for (const base of ['mail_search', 'mail_get', 'mail_send', 'calendar_list_events', 'accounts_list', 'mail_draft', 'contacts_get', 'account_info']) {
+      for (const name of [null, 'renamed_delta', base, 'renamed_alpha', 'former_one']) edits.push({ kind: 'tool.set', base, name } as SettingsEdit);
+      for (const description of [null, DESC_POOL[0], DESC_POOL[1]]) edits.push({ kind: 'tool.set', base, description } as SettingsEdit);
+      for (const hidden of [true, false]) edits.push({ kind: 'tool.set', base, hidden } as SettingsEdit);
+    }
+    for (const n of ['send_to_accountant', 'search_icloud', 'search_nobody']) {
+      edits.push({ kind: 'preset.remove', name: n });
+      edits.push({ kind: 'preset.put', name: n, previous: n, preset: preset(n, PRESET_DESC_POOL[1]) } as SettingsEdit);
+      edits.push({ kind: 'preset.put', name: `${n}_x`, previous: n, preset: preset(n) } as SettingsEdit);
+      edits.push({ kind: 'preset.put', name: n, previous: n, preset: { ...preset(n), blocked: [...(preset(n).blocked as string[]), 'tags'].sort() } } as SettingsEdit);
+    }
+    edits.push({ kind: 'preset.put', name: 'send_to_accountant', previous: 'send_to_accountant', preset: { ...preset('send_to_accountant'), fixed: {} } } as SettingsEdit);
+    for (const s of PRESET_SEEDS) edits.push({ kind: 'preset.put', name: `${s.name}_new`, preset: preset(s.name) } as SettingsEdit);
+    edits.push({ kind: 'undo', rev: 5 });
+
+    const envs = judgeEnvs();
+    const seen = { narrow: 0, widen: 0 };
+    const priors: (SettingsRevision | undefined)[] = [undefined];
+    for (const d of DEPLOYMENTS) {
+      const base = parseConfig(d.env);
+      for (const edit of edits) {
+        const prior = edit.kind === 'undo' ? { rev: 4, at: 1, doc: canonicalJson(toolsOnly({ builtin: {}, presets: {} })), summary: 's', undoOf: null } : priors[0];
+        const p = await planChange(panelSnapshot(rich, 5), edit, d.env, base, prior);
+        if ('refused' in p) continue;
+        seen[p.direction]++;
+        if (p.direction === 'narrow') for (const j of envs) await judgeTools(j, rich, p.next, `${d.name} ${JSON.stringify(edit)}`);
+      }
+    }
+    expect(seen.narrow).toBeGreaterThan(20);
+    expect(seen.widen).toBeGreaterThan(60);
+  }, TIMEOUT_MS);
+
+  it('S3 fix pass: every single-field tools edit, and undos, of a rich document holding dropped entries, next to the iCloud switches', async () => {
+    const preset = (s: string, description: string = PRESET_DESC_POOL[0]): Record<string, unknown> =>
+      ({ ...PRESET_SEEDS.find((x) => x.name === s)!.def, description });
+    const gone = (to: string): Record<string, unknown> => ({ base: 'gone_tool', description: PRESET_DESC_POOL[0], fixed: { to: [to] }, blocked: [] });
+    const icloud = { enabled: true, ops: { read: true, write: true, send: true }, readOnly: false, draftOnly: false };
+    const toolsItems = {
+      builtin: {
+        mail_search: { name: 'renamed_alpha' },
+        mail_send: { name: 'renamed_beta', description: REFUSED_DESC_POOL[0], hidden: true },   // text dropped on read
+        contacts_delete: { description: REFUSED_DESC_POOL[1] },                                  // text dropped on read
+        calendar_list_events: { hidden: true },
+      },
+      presets: { send_to_accountant: preset('send_to_accountant'), gone_one: gone('a@example.com'),
+        ...JSON.parse(`{"constructor":${canonicalJson(preset('search_icloud'))}}`) as Record<string, unknown> },
+    };
+    const rich: PanelDoc = { v: 1, sections: { icloud: { minReader: 1, items: icloud }, tools: { minReader: 1, items: toolsItems } } } as unknown as PanelDoc;
+    // Entry drops (screen, prototype names) come first, then the presets that no longer fit.
+    expect(droppedTools(validateDoc(rich))).toEqual({ presets: ['constructor', 'gone_one'], builtins: ['mail_send', 'contacts_delete'] });
+    const edits: SettingsEdit[] = [];
+    for (const base of ['mail_search', 'mail_send', 'contacts_delete', 'calendar_list_events', 'mail_get']) {
+      for (const name of [null, 'renamed_delta', 'renamed_beta', 'constructor', 'gone_one']) edits.push({ kind: 'tool.set', base, name } as SettingsEdit);
+      for (const description of [null, DESC_POOL[0]]) edits.push({ kind: 'tool.set', base, description } as SettingsEdit);
+      for (const hidden of [true, false]) edits.push({ kind: 'tool.set', base, hidden } as SettingsEdit);
+    }
+    for (const n of ['send_to_accountant', 'gone_one', 'constructor', 'nope_one']) edits.push({ kind: 'preset.remove', name: n });
+    for (const n of ['gone_one', 'renamed_beta', 'constructor', 'fresh_one']) edits.push({ kind: 'preset.put', name: n, preset: preset('search_icloud') } as SettingsEdit);
+    // Undos (the previous revision), each a variation of the stored document.
+    const vary = (f: (t: typeof toolsItems & Record<string, unknown>, ic: Record<string, unknown>) => void): PanelDoc => {
+      const t = JSON.parse(JSON.stringify(toolsItems)) as typeof toolsItems & Record<string, unknown>;
+      const ic = JSON.parse(JSON.stringify(icloud)) as Record<string, unknown>;
+      f(t, ic);
+      return { v: 1, sections: { icloud: { minReader: 1, items: ic }, tools: { minReader: 1, items: t } } } as unknown as PanelDoc;
+    };
+    const priors: PanelDoc[] = [
+      vary((t) => { delete (t.presets as Record<string, unknown>).gone_one; }),                                       // a dropped preset removed: narrow
+      vary((t) => { (t.presets as Record<string, unknown>).gone_one = gone('b@example.com'); }),                       // its content swapped: widen
+      vary((t) => { (t.builtin as Record<string, unknown>).mail_get = { hidden: true }; }),                            // hidden, drops kept: narrow
+      vary((t, ic) => { (t.builtin as Record<string, unknown>).mail_get = { hidden: true }; (ic.ops as Record<string, boolean>).send = false; }),   // with an S2 change
+      vary((t, ic) => { (t.builtin as Record<string, Record<string, unknown>>).contacts_delete!.description = REFUSED_DESC_POOL[0]; ic.readOnly = true; }),
+      vary((t) => { (t.builtin as Record<string, Record<string, unknown>>).mail_send!.description = 'x'.repeat(1_501); }),   // unreadable: widen
+      vary((t, ic) => { ic.enabled = false; }),                                                                       // S2 only: narrow
+    ];
+    const envs = judgeEnvs();
+    const seen = { narrow: 0, widen: 0, refused: 0 };
+    for (const d of DEPLOYMENTS) {
+      const base = parseConfig(d.env);
+      const cases: { edit: SettingsEdit; prior?: SettingsRevision }[] = [
+        ...edits.map((edit) => ({ edit })),
+        ...priors.map((p) => ({ edit: { kind: 'undo', rev: 5 } as SettingsEdit, prior: { rev: 4, at: 1, doc: canonicalJson(p), summary: 's', undoOf: null } })),
+      ];
+      for (const { edit, prior } of cases) {
+        const p = await planChange(panelSnapshot(rich, 5), edit, d.env, base, prior);
+        if ('refused' in p) { seen.refused++; continue; }
+        seen[p.direction]++;
+        const why = `${d.name} ${JSON.stringify(edit)} ${prior?.doc.slice(0, 80) ?? ''}`;
+        if (p.direction === 'narrow') {
+          judgeNarrower(d.env, base, rich, p.next, why);
+          for (const j of envs) await judgeTools(j, rich, p.next, why);
+        }
+      }
+    }
+    expect(seen.narrow).toBeGreaterThan(20);
+    expect(seen.widen).toBeGreaterThan(20);
+    expect(seen.refused).toBeGreaterThan(20);
   }, TIMEOUT_MS);
 });

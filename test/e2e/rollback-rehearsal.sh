@@ -1,51 +1,56 @@
 #!/usr/bin/env bash
 # Rollback rehearsal for a deploy step, with REAL Worker builds (`pnpm run test:rehearsal`; GATEWAY-DESIGN §13.3, SEC-91).
-# One persisted local store is opened in turn by the previous deploy step (S1a, commit 6ed6358, schema v6) and by this tree (S2,
-# schema v6 too: S2 CHANGES NO SCHEMA and adds no Durable Object method, it only gives S1a's ten methods their callers), each under
-# `wrangler dev --local`:
+# One persisted local store is opened in turn by the previous deploy step (S2, commit 068b221, schema v6) and by this tree (S3,
+# schema v6 too: S3 CHANGES NO SCHEMA, it adds ONE Durable Object method, `auditQuery`, and widens the quota key grammar by the
+# `web-calls` and `web-minute` forms), each under `wrangler dev --local`:
 #
-#   1/5  S1a on an empty store                 builds schema v6 (min_reader 3, the v6 tables empty); a passkey challenge key, the
-#                                             WebAuthn user id and a setup lockout are stored. The BASELINE is recorded: S1a's
-#                                             `tools/list` and its `accounts_list` (one iCloud account)
-#   2/5  S2 opens the S1a store                nothing is stored for the panel yet, so nothing a client sees changes: S2's
-#                                             `tools/list` is the baseline exactly and its `accounts_list` lists no panel account;
-#                                             no schema definition changed. THEN, while no Worker runs, the script seeds what
-#                                             the owner's panel would have written, with node:sqlite: ONE settings revision (a
-#                                             Microsoft app and an account that uses it, read-only), the app's sealed client
-#                                             secret under its `app:<id>:<12 hex>` name and the account's `links` row; and the
-#                                             owner's non-default `control.mail_remove_to` = 'trash'; and snapshots the WHOLE
-#                                             control row and the three seeded row sets
-#   3/5  S2 with the seeded rows               the panel account appears in `accounts_list` (the tool list never names an
-#                                             account, so `tools/list` is still the baseline); the settings head, the secret
-#                                             name and the link read back through S2's own Durable Object methods; the store is
+#   1/5  S2 on an empty store                  builds schema v6 (min_reader 3, the v6 tables empty); a passkey challenge key, the
+#                                             WebAuthn user id and a setup lockout are stored. The BASELINE is recorded: S2's
+#                                             `tools/list` (its 20 tools) and its `accounts_list` (one iCloud account). S2 counts
+#                                             one use of its own `drafts` quota (a bare daily key) in the store
+#   2/5  S3 opens the S2 store                 nothing is stored for the tool surface yet, so nothing a client sees changes except the
+#                                             one declared text: S3's `tools/list` is the baseline tool for tool (the same 20 names in
+#                                             the same order, every tool byte-equal) except that `accounts_list` has the same shape and
+#                                             a longer description (it now names the `app_credentials_rejected` status); no schema
+#                                             definition changed. THEN S3 writes, through its own Durable Object methods, what the
+#                                             owner's Tools page would have stored: ONE settings revision whose document holds a `tools`
+#                                             section (a rename, `mail_search` -> `search_mail`; a hidden `mail_send`; and a preset,
+#                                             `send_to_accountant`, based on `mail_send` with its `to` fixed and `cc`/`bcc` removed), and
+#                                             a `web-calls@g` quota row (the key form S3 accepts one deploy before S4 writes it). The
+#                                             customised `tools/list` is shown at once. Afterwards, while no Worker runs, the script
+#                                             writes the owner's non-default `control.mail_remove_to` = 'trash' and snapshots the WHOLE
+#                                             control row and the settings, quota and secret rows
+#   3/5  S3 with the stored tools section      the customised list again after a restart (the section is read from the persisted store, not
+#                                             remembered); the old name `mail_search` answers `tool_renamed`; the store is
 #                                             byte-identical to the snapshots
-#   4/5  S1a reopens the store (the rollback)  it boots (the same lockout answers, the same schema); `tools/list` equals the S1a
-#                                             baseline and `accounts_list` equals the baseline (the panel account is gone from
-#                                             Claude's side); the seeded settings revision, secret and link are INTACT, read
-#                                             through S1a's own methods and byte-identical in the file; no table definition and
-#                                             no column of the control row changed
-#   5/5  S2 again                              the roll-forward: the panel account returns in `accounts_list`, `tools/list` is
-#                                             the baseline, the rows read back, the whole control row, 'trash' included, is
-#                                             still the snapshot
+#   4/5  S2 reopens the store (the rollback)   it boots (the same lockout answers, the same schema); its `tools/list` is the baseline
+#                                             exactly, 20 tools: the hidden `mail_send` is listed again, the rename is gone and the preset
+#                                             has disappeared (the DECLARED loosening of a rollback, plan section 6); its `accounts_list`
+#                                             equals the baseline; the settings revision S3 wrote is INTACT and readable through S2's own
+#                                             methods, the `web-calls@g` row is byte-identical in the file, and S2's own quota still counts
+#                                             (a second `drafts` use makes 2); no table definition and no column of the control row changed
+#   5/5  S3 again                              the roll-forward: the customised list returns, byte-equal to step 3's; the `web-calls@g`
+#                                             counter continues from where it was (3 -> 4), `drafts` counts on (3), the whole control row,
+#                                             'trash' included, is still the snapshot
 #
 # WHAT IT CANNOT DO. The real MCP route needs an OAuth token, which needs the owner's passkey (a WebAuthn assertion a shell
 # cannot make), so the front cannot be driven, and no upstream (iCloud, Microsoft, Google) exists here: no sign-in, no token
-# refresh, no mail call, and no panel page or settings change through the browser. Instead each tree's OWN MCP handler is
+# refresh, no mail call, and no panel page or settings change through the browser (so the settings revision is written with
+# the Durable Object's own settingsApply, not through the planner and the passkey step-up). Instead each tree's OWN MCP handler is
 # driven from a Worker entry the script generates in the throwaway directory (write_entry), below the OAuth front, with the
-# request context the provider would have handed it: `tools/list` and a `tools/call` of accounts_list, over the real Durable Object
-# and the real persisted store (so S2 really reads the stored settings, applies the overlay and lists the account). NOT covered
-# here: a tool call that reaches a provider, the sealed values (the seeded ones are placeholders of the stored form that nothing
-# opens, so no key is exercised), the owner panel's pages and the change flow. Those are covered by the unit, end-to-end and browser
-# suites (test/e2e/linked.test.ts, test/browser/owner-flows.mjs). Rolling back to S1a is also expected to make S1a's tighter and
-# looser defaults apply (see the plan's section 6): that is a configuration difference between the two trees' variables, not a
-# storage one, and is not asserted here.
+# request context the provider would have handed it: `tools/list` and a `tools/call`, over the real Durable Object and the real
+# persisted store (so S3 really reads the stored settings, validates the `tools` section and builds its tool surface). NOT covered
+# here: a tool call that reaches a provider (so a preset's call is not made), the owner panel's pages and the change flow. Those are
+# covered by the unit, end-to-end and browser suites (test/e2e/linked.test.ts, test/browser/owner-flows.mjs). Rolling back to S2 is
+# expected to LOOSEN what Claude can do (hidden tools are listed and callable again, presets vanish, renamed tools return to their
+# default names; plan section 6): that is the declared cost of a rollback and is asserted here as the baseline list, not hidden.
 #
 # What each step expects lives in the constants at the top of the script (the labels, the previous commit, the expected
-# schema_meta, the column of the v5 step, the queries and seeded values), so the next step changes only those constants.
+# schema_meta, the column of the v5 step, the queries and the values S3 writes), so the next step changes only those constants.
 #
-# The rows are written with node:sqlite, the same read-write-capable module the script already uses (read-only) to read the
-# persisted store, while no Worker runs: no sqlite3 binary or other new tool is needed on the owner's machine. The statements are
-# the ones the Worker's own methods run (settingsApply, secretPut, linkPut, setMailRemoveDefault), with fixed placeholder values.
+# The control row's `mail_remove_to` is written with node:sqlite, the same read-write-capable module the script already uses
+# (read-only) to read the persisted store, while no Worker runs: no sqlite3 binary or other new tool is needed on the owner's
+# machine. The statement is the one the Worker's own setter runs, with a fixed value.
 #
 # After each start it calls two unauthenticated routes that construct the Durable Object and read its state:
 # POST /setup/options (lockout rows; the setup lockout written in step 1 must answer 429 'locked' in every later step) and
@@ -57,9 +62,12 @@
 # secrets file, wrangler's own `.wrangler/` directory and the shared --persist-to store live there too, and everything
 # is removed on exit.
 #
+# One timing caveat: the two quota counters are per UTC day. A run that crosses 00:00 UTC between its first and last step sees
+# a counter restart and fails its quota assertions; run it again.
+#
 #   pnpm run test:rehearsal                                # or: bash test/e2e/rollback-rehearsal.sh
 #   REHEARSAL_KEEP=1 pnpm run test:rehearsal               # keep the throwaway directory (logs, store) for inspection
-#   REHEARSAL_PREVIOUS_REF=<commit> pnpm run test:rehearsal   # rehearse against another previous commit (default 6ed6358)
+#   REHEARSAL_PREVIOUS_REF=<commit> pnpm run test:rehearsal   # rehearse against another previous commit (default 068b221)
 #   REHEARSAL_CURRENT_TREE=<abs dir> pnpm run test:rehearsal  # rehearse another "current" tree (default: this checkout)
 #
 # Portable: bash 3.2 (macOS /bin/bash) and bash 5.x, BSD or GNU userlands. Unlike boot-smoke.sh it does not depend on a
@@ -74,15 +82,15 @@ set -o pipefail
 
 
 # --- what this step expects (change only these at the next step) -------------------------------------------------------------
-PREVIOUS_LABEL="S1a"                     # the deploy step a one-step rollback returns to
-CURRENT_LABEL="S2"                       # this tree
-PREVIOUS_DEFAULT_REF="6ed6358"           # the previous deploy step's commit (S1a "panel pages and settings storage")
+PREVIOUS_LABEL="S2"                      # the deploy step a one-step rollback returns to
+CURRENT_LABEL="S3"                       # this tree
+PREVIOUS_DEFAULT_REF="068b221"           # the previous deploy step's commit (S2 "sign-in for Google and Microsoft mail, and a panel that manages settings")
 PREVIOUS_SCHEMA="v6"
-CURRENT_SCHEMA="v6"                      # S2 changes no schema: both sides run schema 6
+CURRENT_SCHEMA="v6"                      # S3 changes no schema: both sides run schema 6
 # schema_meta as either code leaves a store (min_reader stays 3): the same on both sides.
 PREVIOUS_META='[{"k":"min_reader","v":3},{"k":"version","v":6}]'
 CURRENT_META='[{"k":"min_reader","v":3},{"k":"version","v":6}]'
-# The column the v5 schema step added: its exact shape (present on both sides: neither S1a nor S2 adds a column), its default, and
+# The column the v5 schema step added: its exact shape (present on both sides: neither S2 nor S3 adds a column), its default, and
 # the NON-default value step 2 writes (the owner's choice on the owner page).
 ADDED_Q="SELECT name, type, \"notnull\" AS nn, dflt_value AS d FROM pragma_table_info('control') WHERE name = 'mail_remove_to'"
 ADDED_PREVIOUS='[{"name":"mail_remove_to","type":"TEXT","nn":1,"d":"'"'archive'"'"}]'
@@ -98,13 +106,27 @@ WRITTEN_TEXT="mail_remove_to = 'trash' (written after step 2)"
 CONTROL_ROW_Q="SELECT * FROM control"                                # the WHOLE control row, every column
 V6_TABLES_Q="SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('settings_revs','sealed_secrets') ORDER BY name"
 V6_TABLES='[{"name":"sealed_secrets"},{"name":"settings_revs"}]'
-REVS_Q="SELECT rev, at, doc, summary, undo_of FROM settings_revs ORDER BY rev"   # the settings revisions (seeded in step 2)
-SECRETS_Q="SELECT name, sealed, at FROM sealed_secrets ORDER BY name"            # the sealed `app:` secret (seeded in step 2)
-# The panel rows seeded in step 2 (seed_store): a Microsoft app, an account that uses it, and the account's link. Fixed inputs, so
-# the stored rows are predictable. Nothing here is a real client id, account or secret.
-PANEL_ACCOUNT="rehearsal-work"
-PANEL_APP="ms"
-PANEL_CLIENT_ID="11111111-2222-3333-4444-555555555555"
+REVS_Q="SELECT rev, at, doc, summary, undo_of FROM settings_revs ORDER BY rev"   # the settings revisions (S3 writes one in step 2)
+SECRETS_Q="SELECT name, sealed, at FROM sealed_secrets ORDER BY name"            # no sealed secret exists in this rehearsal
+# What S2 and S3 count in the quotas table. DRAFTS: S2's own bare daily key (`drafts`, one use per consume). WEB: the key form S3 adds
+# to the grammar (`web-calls@g`, global web calls per UTC day), written by S3 only; S2's Durable Object does not accept the key, so it
+# can only leave the row alone.
+DRAFTS_KEY="drafts"
+DRAFTS_Q="SELECT used FROM quotas WHERE key = 'drafts' AND win = 'utc-day'"
+WEB_QUOTA_KEY="web-calls@g"
+WEB_QUOTA_AMOUNT=3                       # S3 writes 3 in step 2 and 1 more in step 5
+WEB_ROW_Q="SELECT key, win, win_id, used, expires_at FROM quotas WHERE key LIKE 'web-%' ORDER BY key, win, win_id"
+QUOTA_KEYS_Q="SELECT key FROM quotas ORDER BY key"
+# The tools section S3 writes in step 2 (what the owner's Tools page would store): rename mail_search, hide mail_send, and a preset
+# of mail_send with its recipient fixed (cc and bcc removed). Fixed inputs; nothing here is a real address (example.com is reserved).
+BASELINE_TOOL_COUNT=20                   # S2's tools/list: 2 core tools + 18 category tools, one iCloud account
+TOOL_RENAMED_FROM="mail_search"
+TOOL_RENAMED_TO="search_mail"
+TOOL_HIDDEN="mail_send"
+TOOL_PRESET="send_to_accountant"
+TOOLS_ITEMS='{"builtin":{"mail_search":{"name":"search_mail"},"mail_send":{"hidden":true}},"presets":{"send_to_accountant":{"base":"mail_send","description":"Send an email to the accountant. The recipient is fixed by the owner.","fixed":{"to":["accountant@rehearsal.example.com"]},"blocked":["cc","bcc"]}}}'
+TOOLS_REVS_CHECK_Q="SELECT json_extract(doc, '\$.sections.tools.items.presets.send_to_accountant.base') AS b, json_extract(doc, '\$.sections.tools.minReader') AS m FROM settings_revs WHERE rev = 1"
+TOOLS_REVS_CHECK='[{"b":"mail_send","m":1}]'
 # -------------------------------------------------------------------------------------------------------------------------
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -282,23 +304,26 @@ export CI WRANGLER_SEND_METRICS NO_COLOR FORCE_COLOR WRANGLER_LOG_PATH
 cd "$WORK"
 
 # write_entry KIND TREE OUT: the Worker entry of one step, in the throwaway directory (never in the repository). It re-exports
-# the tree's own Durable Object class and hands every request to the tree's own Worker, except the two /__rehearsal/ routes below.
+# the tree's own Durable Object class and hands every request to the tree's own Worker, except the four /__rehearsal/ routes below.
 # WHY: the real MCP route needs an OAuth token, which needs the owner's passkey (a WebAuthn assertion this script cannot make), so
 # the tool layer cannot be reached through the front from a shell. /__rehearsal/mcp therefore runs each tree's OWN production code
-# below the front: its composition root's makeDeps (config, egress, state), its createMcpApiHandler (which, in S2, reads the stored
-# settings once per request and overlays them on the configuration) and the MCP library, over the shared real store, with the
-# request context the OAuth provider would have handed it (a client id the CIMD mode accepts, see the env file). What it does NOT run
-# is the OAuth front, a service call or an upstream. /__rehearsal/rows reads the three v6 row sets through the tree's own Durable
-# Object methods. The two trees get the SAME entry (the S1a code has every method the routes use). Nothing here is reachable in a
-# deployment: the file exists only under $WORK. KIND is unused (kept so the call sites read as before).
+# below the front: its composition root's makeDeps (config, egress, state), its createMcpApiHandler (which reads the stored
+# settings once per request, overlays them on the configuration and, from S3, builds the tool surface from the stored `tools`
+# section) and the MCP library, over the shared real store, with the request context the OAuth provider would have handed it (a
+# client id the CIMD mode accepts, see the env file). What it does NOT run is the OAuth front, a service call or an upstream.
+# /__rehearsal/rows reads the settings head, the sealed-secret names and the links through the tree's own Durable Object methods;
+# /__rehearsal/quota calls the tree's own consumeQuota; /__rehearsal/settings-put calls the tree's own settingsApply with a
+# document holding only a `tools` section (what the panel's apply would have stored). The two trees get the SAME entry (the S2
+# code has every method the routes use; its quota grammar refuses the web key, which is why only S3 is asked to write it).
+# Nothing here is reachable in a deployment: the file exists only under $WORK. KIND is unused (kept so the call sites read as before).
 write_entry() {
   tree="$2"
   out="$3"
   tree_ts="$(printf '%s' "$tree" | sed -e 's/[\\&#]/\\&/g')"
   cat > "$out.tpl" <<'RH_ENTRY'
 // Rehearsal Worker entry (generated; lives in the throwaway directory only). The real Worker of @TREE@ (default export,
-// OAuth front, MCP handler, BridgeState Durable Object) answers every request except POST /__rehearsal/mcp and
-// /__rehearsal/rows, which run that tree's OWN code over the shared store.
+// OAuth front, MCP handler, BridgeState Durable Object) answers every request except POST /__rehearsal/mcp, /__rehearsal/rows,
+// /__rehearsal/quota and /__rehearsal/settings-put, which run that tree's OWN code over the shared store.
 import app from '@TREE@/src/index';
 export { BridgeState } from '@TREE@/src/state/bridge-state';
 import { makeDeps } from '@TREE@/src/app';
@@ -309,11 +334,12 @@ import { createMcpApiHandler } from '@TREE@/src/mcp/handler';
 
 const MODERN = '2026-07-28';
 const json = (v: unknown, status = 200): Response => new Response(JSON.stringify(v), { status, headers: { 'content-type': 'application/json' } });
+const ROUTES = ['/__rehearsal/mcp', '/__rehearsal/rows', '/__rehearsal/quota', '/__rehearsal/settings-put'];
 
 export default {
   async fetch(req: Request, env: unknown, ctx: unknown): Promise<Response> {
     const url = new URL(req.url);
-    if (url.pathname !== '/__rehearsal/mcp' && url.pathname !== '/__rehearsal/rows') {
+    if (!ROUTES.includes(url.pathname)) {
       return (app as unknown as { fetch: (r: Request, e: unknown, c: unknown) => Promise<Response> }).fetch(req, env, ctx);
     }
     if (url.pathname === '/__rehearsal/rows') {
@@ -330,6 +356,23 @@ export default {
         settings: { rev: head.rev, doc: head.doc ?? '' }, secrets: secrets.map((s) => s.name),
         links: links.map((l) => ({ account: l.account, provider: l.provider, scopes: l.scopes })),
       });
+    }
+    if (url.pathname === '/__rehearsal/quota') {
+      // One consume of this tree's own counter, as the tree's own Durable Object method answers it (a key its grammar refuses is an error).
+      const q = (await req.json()) as { key: string; amount: number; limit: number };
+      const state = getState(env as never) as unknown as { consumeQuota(k: string, a: number, l: number, w: 'utc-day' | 'minute'): Promise<unknown> };
+      return json(await state.consumeQuota(q.key, q.amount, q.limit, 'utc-day'));
+    }
+    if (url.pathname === '/__rehearsal/settings-put') {
+      // Stores revision head + 1 whose document holds only the given `tools` items, through this tree's own settingsApply.
+      const q = (await req.json()) as { items: unknown };
+      const state = getState(env as never) as unknown as {
+        settingsGet(k: number): Promise<{ rev: number }>;
+        settingsApply(expect: number, doc: string, summary: string, undoOf: number | null): Promise<unknown>;
+      };
+      const head = await state.settingsGet(-1);
+      const doc = JSON.stringify({ v: 1, sections: { tools: { minReader: 1, items: q.items } } });
+      return json(await state.settingsApply(head.rev, doc, 'Rehearsal: tools', null));
     }
     const b = (await req.json()) as { method: string; name?: string };
     const cfg = getConfig(env as never);
@@ -488,46 +531,19 @@ check_reads() {
   expect_post /owner/login/options '{}' 200 '"challenge"'
 }
 
-# The rows S2 reads and the previous code is blind to, as each side reads them through its OWN Durable Object methods
-# (/__rehearsal/rows, see write_entry): the settings head, the sealed-secret names, the links.
+# The rows the previous code is blind to, as each side reads them through its OWN Durable Object methods (/__rehearsal/rows, see
+# write_entry): the settings head, the sealed-secret names, the links. (No secret and no link exists in this rehearsal.)
 LINKS_Q="SELECT account, provider, address, sealed, link_id, scopes, linked_at, updated_at FROM links ORDER BY account"
 
-# seed_store: writes the rows the owner's panel would have written under S2, with node:sqlite, while no Worker runs: ONE settings
-# revision (a Microsoft app and an account that uses it, read-only), the app's sealed client secret under its `app:` name (the
-# first 12 hex characters of sha256(client id), as secretRefOf computes them) and the account's `links` row. The sealed values are
-# placeholders of the stored form (`s1.` + 16 + `.` + 24 characters): nothing here opens them, and no real secret exists in this
-# script. Prints the secret's name.
-seed_store() {
-  # shellcheck disable=SC2086
-  node --no-warnings $SQLITE_FLAG -e '
-    const { DatabaseSync } = require("node:sqlite");
-    const crypto = require("node:crypto");
-    const [file, account, appId, clientId] = process.argv.slice(1);
-    const at = 1700000000000;
-    const name = "app:" + appId + ":" + crypto.createHash("sha256").update(clientId).digest("hex").slice(0, 12);
-    const doc = JSON.stringify({ v: 1, sections: {
-      apps: { minReader: 1, items: { [appId]: { provider: "microsoft", label: "Rehearsal Microsoft app", clientId, authority: "common", secretRef: name } } },
-      accounts: { minReader: 1, items: [{ id: account, label: "Rehearsal work", app: appId, enabled: true, ops: { read: true, write: false, send: false }, readOnly: true, draftOnly: false }] },
-    } });
-    const scopes = JSON.stringify(["https://graph.microsoft.com/Mail.Read", "https://graph.microsoft.com/User.Read", "offline_access", "openid", "profile"]);
-    const db = new DatabaseSync(file);
-    db.exec("BEGIN");
-    db.prepare("INSERT INTO settings_revs (rev, at, doc, summary, undo_of) VALUES (1, ?, ?, ?, NULL)").run(at, doc, "Rehearsal: a Microsoft app and an account");
-    db.prepare("INSERT INTO sealed_secrets (name, sealed, at) VALUES (?, ?, ?)").run(name, "s1.rehearsaliv00001.rehearsalcipher000000001", at);
-    db.prepare("INSERT INTO links (account, provider, address, sealed, link_id, scopes, linked_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(account, "microsoft", "rehearsal@work.example", "s1.rehearsaliv00002.rehearsalcipher000000002", "AAAAAAAAAAAAAAAAAAAAAA", scopes, at, at);
-    db.exec("COMMIT");
-    db.close();
-    process.stdout.write(name);' "$(db_file)" "$PANEL_ACCOUNT" "$PANEL_APP" "$PANEL_CLIENT_ID" || fail "could not seed the persisted store"
-}
-
-# The store as either code leaves it, after any step: the same schema_meta (S2 changes no schema, so both sides' is the current
+# The store as either code leaves it, after any step: the same schema_meta (S3 changes no schema, so both sides' is the current
 # one), the per-account tables and account columns (from v4), the v5 column with its exact shape, the two v6 tables, the control row's
 # identity fields and the lockout exactly as step 1 stored them, and (once recorded after step 1) EVERY table and index definition
-# unchanged: no schema change by either side. Before the seed the three v6 row sets are empty (neither code writes a row of its own
-# while only reading); after it they equal the seeded snapshots, byte for byte, whichever code ran since. Once step 2 has written
-# the non-default value (ROW_2 is the snapshot of the WHOLE control row taken right after that write), the added column must still
-# hold it and EVERY column of the control row must equal the snapshot; before the write it holds the default.
+# unchanged: no schema change by either side. Before step 2 the settings revisions are empty; afterwards they equal the snapshot of
+# the one revision S3 wrote (TOOLS_REVS), byte for byte, whichever code ran since. No secret and no link ever exists. The quotas
+# table holds exactly S2's `drafts` row (DRAFTS_USED uses, once step 1 counted) and, once S3 wrote it in step 2, the one
+# `web-calls@g` row (WEB_ROW, the snapshot of its whole row), which S2 must leave untouched. Once step 2 has written the non-default
+# value (ROW_2 is the snapshot of the WHOLE control row taken right after that write), the added column must still hold it and EVERY
+# column of the control row must equal the snapshot; before the write it holds the default.
 check_store() {
   expect_sql "$META_Q" "$CURRENT_META"
   expect_sql "$NEW_TABLES_Q" "$V4_TABLES"
@@ -543,23 +559,80 @@ check_store() {
   fi
   if [ -n "${CONTROL_1:-}" ]; then expect_sql "$CONTROL_Q" "$CONTROL_1"; expect_sql "$LOCK_Q" "$LOCKS_1"; fi
   if [ -n "${SCHEMA_1:-}" ]; then expect_sql "$SCHEMA_Q" "$SCHEMA_1"; fi
-  if [ -n "${SEED_REVS:-}" ]; then
-    expect_sql "$REVS_Q" "$SEED_REVS"
-    expect_sql "$SECRETS_Q" "$SEED_SECRETS"
-    expect_sql "$LINKS_Q" "$SEED_LINKS"
-  else
-    expect_sql "$REVS_Q" '[]'
-    expect_sql "$SECRETS_Q" '[]'
-    expect_sql "$LINKS_Q" '[]'
+  if [ -n "${TOOLS_REVS:-}" ]; then expect_sql "$REVS_Q" "$TOOLS_REVS"; else expect_sql "$REVS_Q" '[]'; fi
+  expect_sql "$SECRETS_Q" '[]'
+  expect_sql "$LINKS_Q" '[]'
+  if [ -n "${DRAFTS_USED:-}" ]; then expect_sql "$DRAFTS_Q" "[{\"used\":$DRAFTS_USED}]"; fi
+  if [ -n "${WEB_ROW:-}" ]; then
+    expect_sql "$WEB_ROW_Q" "$WEB_ROW"
+    expect_sql "$QUOTA_KEYS_Q" "[{\"key\":\"$DRAFTS_KEY\"},{\"key\":\"$WEB_QUOTA_KEY\"}]"
+  elif [ -n "${DRAFTS_USED:-}" ]; then
+    expect_sql "$WEB_ROW_Q" '[]'
+    expect_sql "$QUOTA_KEYS_Q" "[{\"key\":\"$DRAFTS_KEY\"}]"
   fi
 }
 
-# mcp_list / mcp_accounts: the tools/list and the accounts_list answer of the running tree (its own MCP handler, see write_entry).
+# mcp_list / mcp_accounts / mcp_call: the tools/list, the accounts_list and the tools/call answer of the running tree (its own MCP handler, see write_entry).
 mcp_list() { rpc /__rehearsal/mcp '{"method":"tools/list"}'; }
 mcp_accounts() { rpc /__rehearsal/mcp '{"method":"tools/call","name":"accounts_list"}'; }
+mcp_call() { rpc /__rehearsal/mcp "{\"method\":\"tools/call\",\"name\":\"$1\"}"; }
 # Every tool answer is wrapped in an untrusted-data envelope whose marker is random per answer (the notice repeats it), so two
 # answers of one tree are never byte-equal; the baseline comparison replaces the marker and compares the rest exactly.
 norm_envelope() { printf '%s' "$1" | sed -E 's/(⟦untrusted⟧(\\*"?:\\*"?| ))[A-Za-z0-9_-]+/\1MARKER/g'; }
+
+# tool_names BODY → the listed tool names, in order, separated by spaces.
+tool_names() {
+  node -e 'process.stdout.write(JSON.parse(process.argv[1]).result.tools.map((t) => t.name).join(" "));' "$1" || fail "could not read the tool list"
+}
+# tool_count BODY → how many tools are listed.
+tool_count() {
+  node -e 'process.stdout.write(String(JSON.parse(process.argv[1]).result.tools.length));' "$1" || fail "could not read the tool list"
+}
+# declared_diff_only BASE NEW → "OK" when NEW is BASE tool for tool: the same names in the same order, every tool byte-equal except
+# accounts_list, which keeps its whole shape and has a different description that names `app_credentials_rejected` (S3's one declared
+# change on an unchanged store); otherwise the first difference.
+declared_diff_only() {
+  node -e '
+    const a = JSON.parse(process.argv[1]).result.tools, b = JSON.parse(process.argv[2]).result.tools;
+    const say = (s) => { process.stdout.write(s); process.exit(0); };
+    if (a.length !== b.length) say("the tool count is " + b.length + ", the baseline " + a.length);
+    for (let i = 0; i < a.length; i++) {
+      if (a[i].name !== b[i].name) say("tool " + i + " is " + b[i].name + ", the baseline " + a[i].name);
+      if (a[i].name === "accounts_list") {
+        const { description: da, ...ra } = a[i];
+        const { description: db, ...rb } = b[i];
+        if (JSON.stringify(ra) !== JSON.stringify(rb)) say("accounts_list differs beyond its description");
+        if (da === db || typeof db !== "string" || !db.includes("app_credentials_rejected")) say("accounts_list description is not the declared S3 text");
+      } else if (JSON.stringify(a[i]) !== JSON.stringify(b[i])) say(a[i].name + " differs from the baseline");
+    }
+    say("OK");' "$1" "$2" || fail "could not compare the tool lists"
+}
+# customised_ok BASE NEW HIDDEN FROM TO PRESET → "OK" when NEW lists BASE's names with FROM renamed to TO in place, HIDDEN removed and
+# the preset last (presets follow the built-ins), the preset's schema lacks the fixed `to` and the blocked `cc` and `bcc` but keeps its
+# other arguments, its text carries the owner's description, and the renamed tool kept its schema and description; otherwise the
+# first difference.
+customised_ok() {
+  node -e '
+    const [baseBody, newBody, hidden, from, to, preset] = process.argv.slice(1);
+    const a = JSON.parse(baseBody).result.tools, b = JSON.parse(newBody).result.tools;
+    const say = (s) => { process.stdout.write(s); process.exit(0); };
+    const want = a.map((t) => t.name).filter((n) => n !== hidden).map((n) => (n === from ? to : n)).concat([preset]);
+    const got = b.map((t) => t.name);
+    if (JSON.stringify(want) !== JSON.stringify(got)) say("the tools are [" + got.join(" ") + "], expected [" + want.join(" ") + "]");
+    const p = b[b.length - 1];
+    const props = Object.keys((p.inputSchema && p.inputSchema.properties) || {});
+    for (const k of ["to", "cc", "bcc"]) if (props.includes(k)) say("the preset still offers " + k);
+    if (!props.includes("subject")) say("the preset lost its other arguments (" + props.join(",") + ")");
+    if (typeof p.description !== "string" || !p.description.includes("Send an email to the accountant.")) say("the preset lacks the owner description");
+    const r = b.find((t) => t.name === to);
+    if (r.inputSchema === undefined || typeof r.description !== "string") say(to + " lost its schema or description");
+    say("OK");' "$1" "$2" "$3" "$4" "$5" "$6" || fail "could not check the customised tool list"
+}
+# quota_consume KEY AMOUNT LIMIT → BODY (the tree's own consumeQuota, per UTC day); must be allowed.
+quota_consume() {
+  rpc /__rehearsal/quota "{\"key\":\"$1\",\"amount\":$2,\"limit\":$3}"
+  expect_jget allowed true "consumeQuota of $1 was refused"
+}
 
 # --- 1/5: the previous code on an empty store ------------------------------------------------------------------------
 STEP="1/5 ($PREVIOUS_LABEL on an empty store)"
@@ -572,48 +645,64 @@ check_reads
 mcp_list
 TOOLS_BASE="$BODY"
 case "$TOOLS_BASE" in *'"accounts_list"'*'"mail_search"'* | *'"mail_search"'*'"accounts_list"'*) ;; *) fail "the previous code's tool list lacks accounts_list or mail_search: $(printf '%s' "$TOOLS_BASE" | cut -c1-300)" ;; esac
+[ "$(tool_count "$TOOLS_BASE")" = "$BASELINE_TOOL_COUNT" ] || fail "the previous code lists $(tool_count "$TOOLS_BASE") tools, expected $BASELINE_TOOL_COUNT"
+case " $(tool_names "$TOOLS_BASE") " in *" $TOOL_HIDDEN "*) ;; *) fail "the previous code's tool list lacks $TOOL_HIDDEN" ;; esac
+case " $(tool_names "$TOOLS_BASE") " in *" $TOOL_RENAMED_FROM "*) ;; *) fail "the previous code's tool list lacks $TOOL_RENAMED_FROM" ;; esac
+case " $(tool_names "$TOOLS_BASE") " in *" $TOOL_PRESET "* | *" $TOOL_RENAMED_TO "*) fail "the previous code lists $TOOL_PRESET or $TOOL_RENAMED_TO before they exist" ;; esac
 mcp_accounts
 ACCTS_BASE="$BODY"
 case "$ACCTS_BASE" in *icloud*) ;; *) fail "the previous code's account list names no iCloud account: $(printf '%s' "$ACCTS_BASE" | cut -c1-300)" ;; esac
-case "$ACCTS_BASE" in *"$PANEL_ACCOUNT"*) fail "the previous code lists the panel account before it exists" ;; esac
 rpc /__rehearsal/rows '{}'
 expect_jget settings.rev 0 "the previous code reads a settings revision on an empty store"
 expect_jget secrets '[]' "the previous code reads a sealed secret on an empty store"
 expect_jget links '[]' "the previous code reads a link on an empty store"
+# The previous code counts one use of its own quota (a bare daily key), so that step 4 can show the counter still counting.
+quota_consume "$DRAFTS_KEY" 1 100
+expect_jget used 1 "the previous code's first $DRAFTS_KEY use"
 stop_worker
 expect_sql "$META_Q" "$PREVIOUS_META"
+DRAFTS_USED=1
 check_store
 CONTROL_1="$(sql "$CONTROL_Q")"
 case "$CONTROL_1" in '[{"u":1,"k":1,'*) ;; *) fail "the control row lacks the WebAuthn user id or the challenge key: $CONTROL_1" ;; esac
 LOCKS_1="$(sql "$LOCK_Q")"
 case "$LOCKS_1" in *'"scope":"setup","locked":1'*) ;; *) fail "no setup lockout was stored: $LOCKS_1" ;; esac
 SCHEMA_1="$(sql "$SCHEMA_Q")"
-say "step $STEP: OK (schema $PREVIOUS_SCHEMA, min_reader 3, $ADDED_PREVIOUS_TEXT; challenge key, WebAuthn user id and a setup lockout stored; the v6 tables exist and are empty; the baseline tool list and account list recorded)"
+say "step $STEP: OK (schema $PREVIOUS_SCHEMA, min_reader 3, $ADDED_PREVIOUS_TEXT; challenge key, WebAuthn user id and a setup lockout stored; the v6 tables exist and are empty; the baseline tool list ($BASELINE_TOOL_COUNT tools) and account list recorded; one $DRAFTS_KEY use counted)"
 
-# --- 2/5: this code opens the previous code's store; then the owner's panel rows are seeded -------------------------------
+# --- 2/5: this code opens the previous code's store; then it writes the tools section and a web quota row ----------------
 STEP="2/5 ($CURRENT_LABEL opens the $PREVIOUS_LABEL store)"
 start_worker current-first "$CURRENT_TREE" new
 check_reads
-# With nothing stored, nothing a client sees changes: the very tool list, and an account list without the panel account.
+# With nothing stored, nothing a client sees changes: every tool as the baseline, except accounts_list's declared longer description;
+# and the account list is the baseline's.
 mcp_list
-[ "$BODY" = "$TOOLS_BASE" ] || fail "$CURRENT_LABEL's tool list differs from $PREVIOUS_LABEL's on an empty store: $(printf '%s' "$BODY" | cut -c1-300)"
+got="$(declared_diff_only "$TOOLS_BASE" "$BODY")"
+[ "$got" = "OK" ] || fail "$CURRENT_LABEL's tool list differs from $PREVIOUS_LABEL's on an unchanged store beyond the declared accounts_list text: $got"
 mcp_accounts
 case "$BODY" in *icloud*) ;; *) fail "$CURRENT_LABEL's account list names no iCloud account: $(printf '%s' "$BODY" | cut -c1-300)" ;; esac
-case "$BODY" in *"$PANEL_ACCOUNT"*) fail "$CURRENT_LABEL lists the panel account before it exists" ;; esac
+[ "$(norm_envelope "$BODY")" = "$(norm_envelope "$ACCTS_BASE")" ] || fail "$CURRENT_LABEL's account list differs from $PREVIOUS_LABEL's on an unchanged store: $(printf '%s' "$BODY" | cut -c1-400)"
 rpc /__rehearsal/rows '{}'
 expect_jget settings.rev 0 "$CURRENT_LABEL reads a settings revision on an empty store"
+# S3 writes, through its own Durable Object methods, what the Tools page would store (see the header): the settings revision with the
+# tools section, and the web quota row (the key form its grammar adds one deploy before anything writes it in production).
+rpc /__rehearsal/settings-put "{\"items\":$TOOLS_ITEMS}"
+expect_jget ok true "$CURRENT_LABEL refused to store the tools settings revision"
+expect_jget rev 1 "$CURRENT_LABEL stored the tools settings revision as another number"
+quota_consume "$WEB_QUOTA_KEY" "$WEB_QUOTA_AMOUNT" 1000
+expect_jget used "$WEB_QUOTA_AMOUNT" "$CURRENT_LABEL's first $WEB_QUOTA_KEY use"
+# The customised list is shown at once (the request reads the stored head again), and equals itself after a restart (step 3).
+mcp_list
+TOOLS_S3="$BODY"
+got="$(customised_ok "$TOOLS_BASE" "$TOOLS_S3" "$TOOL_HIDDEN" "$TOOL_RENAMED_FROM" "$TOOL_RENAMED_TO" "$TOOL_PRESET")"
+[ "$got" = "OK" ] || fail "$CURRENT_LABEL's customised tool list is not what the stored tools section describes: $got"
 stop_worker
-check_store
-# Neither code changes a schema: every table and index definition is what $PREVIOUS_LABEL left (SCHEMA_1, checked by check_store).
-# The rows the owner's panel writes under $CURRENT_LABEL, written with node:sqlite while no Worker runs.
-SECRET_NAME="$(seed_store)"
-case "$SECRET_NAME" in app:"$PANEL_APP":????????????) ;; *) fail "the seeded secret's name is not app:<id>:<12 hex>: $SECRET_NAME" ;; esac
-SEED_REVS="$(sql "$REVS_Q")"
-case "$SEED_REVS" in '[{"rev":1,"at":1700000000000,"doc":"{'*'"summary":"Rehearsal: a Microsoft app and an account","undo_of":null}]') ;; *) fail "the seeded settings revision is not the expected one: $SEED_REVS" ;; esac
-SEED_SECRETS="$(sql "$SECRETS_Q")"
-case "$SEED_SECRETS" in '[{"name":"'"$SECRET_NAME"'","sealed":"s1.rehearsaliv00001.rehearsalcipher000000001","at":1700000000000}]') ;; *) fail "the seeded secret is not the expected one: $SEED_SECRETS" ;; esac
-SEED_LINKS="$(sql "$LINKS_Q")"
-case "$SEED_LINKS" in '[{"account":"'"$PANEL_ACCOUNT"'","provider":"microsoft",'*) ;; *) fail "the seeded link is not the expected one: $SEED_LINKS" ;; esac
+# The persisted rows: the one revision S3 wrote (holding the section), no other, and the web row beside S2's drafts row.
+TOOLS_REVS="$(sql "$REVS_Q")"
+case "$TOOLS_REVS" in '[{"rev":1,"at":'*'"summary":"Rehearsal: tools","undo_of":null}]') ;; *) fail "the stored settings revision is not the expected one: $TOOLS_REVS" ;; esac
+expect_sql "$TOOLS_REVS_CHECK_Q" "$TOOLS_REVS_CHECK"
+WEB_ROW="$(sql "$WEB_ROW_Q")"
+case "$WEB_ROW" in '[{"key":"'"$WEB_QUOTA_KEY"'","win":"utc-day","win_id":'*',"used":'"$WEB_QUOTA_AMOUNT"',"expires_at":'*'}]') ;; *) fail "the stored $WEB_QUOTA_KEY row is not the expected one: $WEB_ROW" ;; esac
 # The owner's choice, as the owner page stores it: a non-default value, written while no Worker runs; then the whole row.
 ROW_BEFORE_WRITE="$(sql "$CONTROL_ROW_Q")"
 write_sql "$WRITE_STATEMENT" "$WRITE_VALUE"
@@ -621,61 +710,79 @@ expect_sql "$ADDED_VALUE_Q" "$WRITTEN_VALUE"
 ROW_2="$(sql "$CONTROL_ROW_Q")"
 [ "$ROW_2" != "$ROW_BEFORE_WRITE" ] || fail "writing $WRITE_VALUE left the control row unchanged: $ROW_2"
 check_store
-say "step $STEP: OK (schema $CURRENT_SCHEMA unchanged, min_reader 3, no schema definition changed; the $PREVIOUS_LABEL rows read back unchanged; the tool list is $PREVIOUS_LABEL's and no panel account is listed; then one settings revision, the app's sealed secret $SECRET_NAME and the account's link seeded, and $WRITTEN_TEXT)"
+say "step $STEP: OK (schema $CURRENT_SCHEMA unchanged, min_reader 3, no schema definition changed; the $PREVIOUS_LABEL rows read back unchanged; the tool list is $PREVIOUS_LABEL's except the declared accounts_list text; then one settings revision holding a tools section ($TOOL_RENAMED_FROM renamed to $TOOL_RENAMED_TO, $TOOL_HIDDEN hidden, preset $TOOL_PRESET) and a $WEB_QUOTA_KEY row of $WEB_QUOTA_AMOUNT stored through $CURRENT_LABEL's own methods, the customised list shown, and $WRITTEN_TEXT)"
 
-# --- 3/5: this code sees the stored panel account ----------------------------------------------------------------------
-STEP="3/5 ($CURRENT_LABEL with the seeded settings, secret and link)"
+# --- 3/5: this code reads the stored tools section after a restart -----------------------------------------------------
+STEP="3/5 ($CURRENT_LABEL with the stored tools section)"
 start_worker current-second "$CURRENT_TREE" new
 check_reads
-# The panel account is listed (accounts_list; the tool list itself never names an account, so it is still $PREVIOUS_LABEL's exactly).
-mcp_accounts
-case "$BODY" in *"$PANEL_ACCOUNT"*) ;; *) fail "$CURRENT_LABEL does not list the stored panel account $PANEL_ACCOUNT: $(printf '%s' "$BODY" | cut -c1-400)" ;; esac
-case "$BODY" in *icloud*) ;; *) fail "$CURRENT_LABEL no longer lists the iCloud account: $(printf '%s' "$BODY" | cut -c1-300)" ;; esac
+# The customised list again, now read from the persisted store (a fresh process): byte-equal to the list step 2 showed.
 mcp_list
-[ "$BODY" = "$TOOLS_BASE" ] || fail "$CURRENT_LABEL's tool list changed with a stored panel account (it must not name an account): $(printf '%s' "$BODY" | cut -c1-300)"
+[ "$BODY" = "$TOOLS_S3" ] || fail "$CURRENT_LABEL's customised tool list changed across a restart: $(printf '%s' "$BODY" | cut -c1-300)"
+# The retired name answers `tool_renamed` and names the new tool (the hidden tool is not listed, see the list check above).
+mcp_call "$TOOL_RENAMED_FROM"
+case "$BODY" in *tool_renamed*) ;; *) fail "a call under the old name $TOOL_RENAMED_FROM does not answer tool_renamed: $(printf '%s' "$BODY" | cut -c1-400)" ;; esac
+case "$BODY" in *"$TOOL_RENAMED_TO"*) ;; *) fail "the tool_renamed answer does not name $TOOL_RENAMED_TO: $(printf '%s' "$BODY" | cut -c1-400)" ;; esac
+mcp_accounts
+case "$BODY" in *icloud*) ;; *) fail "$CURRENT_LABEL no longer lists the iCloud account: $(printf '%s' "$BODY" | cut -c1-300)" ;; esac
 rpc /__rehearsal/rows '{}'
-expect_jget settings.rev 1 "$CURRENT_LABEL does not read the seeded settings revision"
-case "$(jget "$BODY" settings.doc)" in *"\"id\":\"$PANEL_ACCOUNT\""*) ;; *) fail "$CURRENT_LABEL reads another settings document: $(jget "$BODY" settings.doc)" ;; esac
-expect_jget secrets "[\"$SECRET_NAME\"]" "$CURRENT_LABEL does not list the seeded secret"
-expect_jget links.0.account "$PANEL_ACCOUNT" "$CURRENT_LABEL does not read the seeded link"
+expect_jget settings.rev 1 "$CURRENT_LABEL does not read the stored settings revision"
+case "$(jget "$BODY" settings.doc)" in *"\"$TOOL_PRESET\""*) ;; *) fail "$CURRENT_LABEL reads another settings document: $(jget "$BODY" settings.doc)" ;; esac
+expect_jget secrets '[]' "$CURRENT_LABEL reads a sealed secret that was never stored"
+expect_jget links '[]' "$CURRENT_LABEL reads a link that was never stored"
 stop_worker
 check_store
-say "step $STEP: OK (the stored account is listed, the tool list is unchanged, the settings revision, the secret name and the link read back; nothing in the store changed)"
+say "step $STEP: OK (the customised list is shown from the persisted store and is byte-equal to step 2's, the old name answers tool_renamed, the settings revision reads back; nothing in the store changed)"
 
 # --- 4/5: the one-step rollback ----------------------------------------------------------------------------------------
 STEP="4/5 ($PREVIOUS_LABEL reopens the store: the one-step rollback)"
 start_worker previous-rollback "$PREV" old
 check_reads
 expect_post /setup/options '{"setupToken":"wrong-token"}' 429 '"error":"locked"'
-# It boots, its tool list and account list are exactly its own baseline (the panel account is gone from Claude's side)...
+# It boots, and its tool list is exactly its own baseline: all $BASELINE_TOOL_COUNT tools, the hidden one listed again, the rename gone and
+# the preset gone. This is the DECLARED loosening of a rollback (plan section 6): S2 keeps the stored section and ignores it.
 mcp_list
 [ "$BODY" = "$TOOLS_BASE" ] || fail "$PREVIOUS_LABEL's tool list after the rollback differs from its baseline: $(printf '%s' "$BODY" | cut -c1-300)"
+[ "$(tool_count "$BODY")" = "$BASELINE_TOOL_COUNT" ] || fail "$PREVIOUS_LABEL lists $(tool_count "$BODY") tools after the rollback, expected $BASELINE_TOOL_COUNT"
+case " $(tool_names "$BODY") " in *" $TOOL_HIDDEN "*) ;; *) fail "$PREVIOUS_LABEL does not list $TOOL_HIDDEN after the rollback (the declared loosening)" ;; esac
+case " $(tool_names "$BODY") " in *" $TOOL_PRESET "* | *" $TOOL_RENAMED_TO "*) fail "$PREVIOUS_LABEL lists $TOOL_PRESET or $TOOL_RENAMED_TO after the rollback" ;; esac
 mcp_accounts
-[ "$(norm_envelope "$BODY")" = "$(norm_envelope "$ACCTS_BASE")" ] || fail "$PREVIOUS_LABEL's account list after the rollback differs from its baseline (the panel account must vanish): $(printf '%s' "$BODY" | cut -c1-400)"
-# ...and the rows $CURRENT_LABEL left still read through ITS Durable Object methods (nothing stored is deleted by a rollback).
+[ "$(norm_envelope "$BODY")" = "$(norm_envelope "$ACCTS_BASE")" ] || fail "$PREVIOUS_LABEL's account list after the rollback differs from its baseline: $(printf '%s' "$BODY" | cut -c1-400)"
+# ...the settings revision $CURRENT_LABEL wrote still reads through $PREVIOUS_LABEL's own methods (nothing stored is deleted by a rollback)...
 rpc /__rehearsal/rows '{}'
 expect_jget settings.rev 1 "$PREVIOUS_LABEL does not read the settings revision after the rollback"
-expect_jget secrets "[\"$SECRET_NAME\"]" "$PREVIOUS_LABEL does not list the sealed secret after the rollback"
-expect_jget links.0.account "$PANEL_ACCOUNT" "$PREVIOUS_LABEL does not read the link after the rollback"
+case "$(jget "$BODY" settings.doc)" in *"\"$TOOL_PRESET\""*) ;; *) fail "$PREVIOUS_LABEL reads another settings document after the rollback: $(jget "$BODY" settings.doc)" ;; esac
+expect_jget secrets '[]' "$PREVIOUS_LABEL reads a sealed secret after the rollback"
+# ...and its own quota still counts: a second use of the bare daily key makes 2.
+quota_consume "$DRAFTS_KEY" 1 100
+expect_jget used 2 "$PREVIOUS_LABEL's $DRAFTS_KEY counter after the rollback"
 stop_worker
+DRAFTS_USED=2
+# The web row is byte-identical (WEB_ROW, checked by check_store): the previous code neither read, changed nor deleted it.
 check_store
-say "step $STEP: OK (opened; the tool list and the account list equal the $PREVIOUS_LABEL baseline; the seeded settings revision, sealed secret and link are intact and read through $PREVIOUS_LABEL's own methods; no schema definition changed, every column of the control row unchanged, $WRITTEN_TEXT kept)"
+say "step $STEP: OK (opened; its tool list is the $PREVIOUS_LABEL baseline exactly, $BASELINE_TOOL_COUNT tools, with $TOOL_HIDDEN listed again and $TOOL_PRESET gone (the declared loosening); the account list equals the baseline; the settings revision with the tools section is intact and read through $PREVIOUS_LABEL's own methods; the $WEB_QUOTA_KEY row is byte-identical in the file; its own $DRAFTS_KEY quota counts on (2); no schema definition changed, every column of the control row unchanged, $WRITTEN_TEXT kept)"
 
 # --- 5/5: roll forward again -------------------------------------------------------------------------------------------
 STEP="5/5 ($CURRENT_LABEL reopens the store: roll forward again)"
 start_worker current-again "$CURRENT_TREE" new
 check_reads
-mcp_accounts
-case "$BODY" in *"$PANEL_ACCOUNT"*) ;; *) fail "$CURRENT_LABEL does not list the panel account again after the rollback: $(printf '%s' "$BODY" | cut -c1-400)" ;; esac
 mcp_list
-[ "$BODY" = "$TOOLS_BASE" ] || fail "$CURRENT_LABEL's tool list differs from the baseline after the roll-forward: $(printf '%s' "$BODY" | cut -c1-300)"
+[ "$BODY" = "$TOOLS_S3" ] || fail "$CURRENT_LABEL's customised tool list differs after the roll-forward: $(printf '%s' "$BODY" | cut -c1-300)"
+mcp_accounts
+case "$BODY" in *icloud*) ;; *) fail "$CURRENT_LABEL no longer lists the iCloud account after the roll-forward: $(printf '%s' "$BODY" | cut -c1-300)" ;; esac
 rpc /__rehearsal/rows '{}'
 expect_jget settings.rev 1 "$CURRENT_LABEL does not read the settings revision after the roll-forward"
-expect_jget secrets "[\"$SECRET_NAME\"]" "$CURRENT_LABEL does not list the sealed secret after the roll-forward"
-expect_jget links.0.account "$PANEL_ACCOUNT" "$CURRENT_LABEL does not read the link after the roll-forward"
+# Both counters continue from where the rollback left them: the web counter 3 -> 4, the bare daily key 2 -> 3.
+quota_consume "$WEB_QUOTA_KEY" 1 1000
+expect_jget used 4 "$CURRENT_LABEL's $WEB_QUOTA_KEY counter after the roll-forward"
+quota_consume "$DRAFTS_KEY" 1 100
+expect_jget used 3 "$CURRENT_LABEL's $DRAFTS_KEY counter after the roll-forward"
 stop_worker
+WEB_ROW="$(sql "$WEB_ROW_Q")"
+case "$WEB_ROW" in '[{"key":"'"$WEB_QUOTA_KEY"'","win":"utc-day","win_id":'*',"used":4,"expires_at":'*'}]') ;; *) fail "the stored $WEB_QUOTA_KEY row after the roll-forward is not the expected one: $WEB_ROW" ;; esac
+DRAFTS_USED=3
 check_store
-say "step $STEP: OK (the account returns: listed again, the settings revision, secret and link read back; nothing re-ran, nothing lost: the whole control row is still the snapshot)"
+say "step $STEP: OK (the customised list returns, byte-equal to step 3's; the settings revision reads back; both counters continue ($WEB_QUOTA_KEY 4, $DRAFTS_KEY 3); nothing re-ran, nothing lost: the whole control row is still the snapshot)"
 
 STEP="end"
 if [ "$HAD_DOT_WRANGLER" = 0 ] && [ -e "$ROOT/.wrangler" ]; then fail "wrangler created $ROOT/.wrangler"; fi

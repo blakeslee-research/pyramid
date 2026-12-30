@@ -19,7 +19,8 @@ describe('parseStoredDoc', () => {
     for (const t of ['{', '[]', 'null', '{"v":2,"sections":{}}', '{"v":1}', '{"v":1,"sections":[]}', '"x"']) {
       const v = parseStoredDoc(t);
       expect(v.doc, t).toBeNull();
-      expect(v.view, t).toEqual(FAIL_CLOSED);
+      // S3 fix pass (S-a): plus `mailFilterPresent: true` (whether a mail filter is stored cannot be known).
+      expect(v.view, t).toEqual({ ...FAIL_CLOSED, mailFilterPresent: true });
       expect(v.problems, t).toEqual([{ code: 'settings_doc_invalid' }]);
     }
   });
@@ -79,6 +80,16 @@ describe('the section rule', () => {
     }
   });
 
+  it.each(['apps', 'accounts', 'icloud', 'policy', 'tools'] as const)(
+    'A-5: a valid shell whose items is null or absent makes %s unreadable, with its problem (never fail-closed silently)', (section) => {
+      for (const sec of [{ minReader: 1, items: null }, { minReader: 1 }]) {
+        const v = validateDoc({ v: 1, sections: { [section]: sec } });
+        expect(v.view[section], JSON.stringify(sec)).toEqual(FAIL_CLOSED[section]);
+        expect(v.problems, JSON.stringify(sec)).toEqual([{ code: 'settings_section_unreadable', section }]);
+        expect(v.present.has(section)).toBe(true);
+      }
+    });
+
   it('an app whose secret ref names another app fails the apps section', async () => {
     const apps = await panelApps();
     const v = validateDoc(panelDoc({ apps: { ...apps, other: { ...apps.ms! } } }));
@@ -95,10 +106,11 @@ describe('the section rule', () => {
   });
 
   it('unknown sections are kept in the doc and ignored in the view', () => {
-    const v = validateDoc(panelDoc({ extra: { tools: { minReader: 3, items: { anything: true } } } }));
+    // S3: `tools` became a known section (tools-validate.test.ts), so the unknown section here is another name.
+    const v = validateDoc(panelDoc({ extra: { future: { minReader: 3, items: { anything: true } } } }));
     expect(v.view).toBe(EMPTY_VIEW);
     expect(v.problems).toEqual([]);
-    expect(v.doc!.sections.tools).toEqual({ minReader: 3, items: { anything: true } });
+    expect(v.doc!.sections.future).toEqual({ minReader: 3, items: { anything: true } });
   });
 });
 
@@ -120,7 +132,10 @@ describe('never throws', () => {
   });
 
   it('failClosedFor gives the default of each named section only', () => {
-    expect(failClosedFor(['icloud'])).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null });
-    expect(failClosedFor([])).toEqual(EMPTY_VIEW);
+    // S3 fix pass (S-a): plus `mailFilterPresent`, true unless the caller passes what it knows (so failClosedFor([]) equals
+    // EMPTY_VIEW only with `false`).
+    expect(failClosedFor(['icloud'])).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilterPresent: true });
+    expect(failClosedFor([], false)).toEqual(EMPTY_VIEW);
+    expect(failClosedFor([])).toEqual({ ...EMPTY_VIEW, mailFilterPresent: true });
   });
 });

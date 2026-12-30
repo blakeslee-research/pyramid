@@ -18,6 +18,23 @@
 //  11. render (registerBridgeTool).
 // runToolCore runs 1-5 and 7-9 (a comparison side for the tests).
 //
+// S3 (renamed, re-described and hidden tools; presets). Registration iterates the request's tool surface
+// (src/gateway/surface.ts, ToolDeps.surface; absent → the identity surface, every text and object S2's): a hidden
+// built-in is not registered; a preset is registered when its BASE's condition holds (the base's hidden flag is ignored)
+// and its fixed selectors leave at least one target. A call of an entry runs `handleCall(base spec, args, t, entry)`:
+// after step 1, a key the preset fixes or removes that the model supplied is refused (invalid_input{field,
+// reason:'fixed_by_preset'}) before anything else; then `merged = {...args, ...fixed}` and steps 2-10 run UNCHANGED on
+// `merged`, under the BASE's name: its own schema, every gate, switch, allowlist, draft-only rule, limit and per-call
+// ability, its idempotency key and cursors, its audit decision. Below the wrapper nothing sees the called name; only the
+// audit `tool` column (`<base>/<called>` when called by another name) and the tool_call line (`called`) record it.
+// A preset's fixed `account` or `accounts` naming an account the grant no longer sees unlists it (presetTargetProblem
+// 'account_gone'), as resolveCall would refuse every call of it.
+//
+// S3 ROLLBACK GUARD (groundwork for the mail filter of a later step): with ToolDeps.mailFilterPresent true, the first thing
+// handleCall does for a mail tool is refuse every call that reads or names stored mail (mailFilterRefuses):
+// upstream_unavailable{reason:'mail_filter_unavailable', hint: MAIL_FILTER_HINT}, before any entry, egress, quota or
+// idempotency call (a write leaves the fixed small audit row). Absent or false: nothing changes.
+//
 // THE RULES A SPEC FOLLOWS (checked by specProblem at registration: a named error in test mode, the tool left out and
 // logged in a deployed Worker):
 //  - `input` is a STRICT zod object of the CATEGORY fields only (a `.superRefine` is fine). The core appends, with
@@ -68,7 +85,7 @@ import type { CalendarService, ContactsService, MailService, ReadMailService } f
 import { auditRecord } from '../mcp/audit';
 import { registerBridgeTool, type BridgeAnnotations, type ToolDeps } from '../mcp/server';
 import { FANOUT_SELECTORS, parseToolInput, WRITE_SELECTOR } from '../mcp/schemas';
-import { accountKindOf, restKindOfConnector, visibleBindings, type GrantView, type VisibleBinding } from './accounts';
+import { accountKindOf, opEnabled, restKindOfConnector, visibleBindings, type GrantView, type VisibleBinding } from './accounts';
 import { checkedEgress } from './checked-egress';
 import type { AccountId, CategoryName, OpClass } from './contract';
 import { cursorGrant, cursorQueryHash, putCursor, takeCursor } from './cursors';
@@ -76,6 +93,8 @@ import { hasMore, runFanout, type FanoutOutcome } from './fanout';
 import { decodeGlobalIdOf, encodeGlobalId, isLegacyFormat, kindByName, type AccountKindOf } from './ids';
 import { CATEGORIES } from './registry';
 import { resolveCall } from './resolve';
+import { toolSurface, type SurfaceEntry, type ToolSurface } from './surface';
+import { fieldSchema } from './tool-catalog';
 
 // ----- the interface (plan §5; writers C and D code against it) -----
 
@@ -657,7 +676,47 @@ function legacyForm(spec: AnyToolSpec, validated: Record<string, unknown>, resol
   return out;
 }
 
-function prepare(spec: AnyToolSpec, args: unknown, t: ToolDeps, s: CallState): Prepared {
+const FIXED_HINT = 'The owner fixed this argument in this tool; leave it out. If the tool list looks out of date, start a new conversation.';
+const PRESET_VALUE_HINT = 'This preset has a value that is no longer valid; tell the owner.';
+
+/** A fresh, unfrozen copy of a preset's fixed values (JSON values only), so nothing downstream sees the view's objects. */
+function copyFixed(fixed: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(fixed)) {
+    Object.defineProperty(out, k, { value: JSON.parse(JSON.stringify(fixed[k])) as unknown, enumerable: true, writable: true, configurable: true });
+  }
+  return out;
+}
+
+/**
+ * S3, a preset's steps 2-3 (after step 1): a key the preset fixes or removes that the model supplied (an own key of the
+ * arguments, whatever its value, even the fixed one) → invalid_input{field, reason:'fixed_by_preset', hint}; then the
+ * merged input `{...args, ...fixed}` (blocked keys stay absent). A built-in entry, or arguments that are not an object
+ * (the base's schema refuses them), pass through unchanged.
+ */
+function presetInput(entry: SurfaceEntry | null, args: unknown): unknown {
+  if (entry === null || entry.kind !== 'preset') return args;
+  const fixedKeys = Object.keys(entry.fixed);
+  if (isRecord(args)) {
+    for (const k of [...fixedKeys, ...entry.blocked]) {
+      if (own(args, k)) throw new BridgeError('invalid_input', { field: k, reason: 'fixed_by_preset', hint: FIXED_HINT });
+    }
+  } else {
+    return args;
+  }
+  const merged: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(args)) Object.defineProperty(merged, k, { value: v, enumerable: true, writable: true, configurable: true });
+  const fixed = copyFixed(entry.fixed);
+  for (const k of fixedKeys) Object.defineProperty(merged, k, { value: fixed[k], enumerable: true, writable: true, configurable: true });
+  return merged;
+}
+
+/** The first segment of an invalid_input field ('to.0' → 'to'). */
+function topField(field: unknown): string {
+  return typeof field === 'string' ? (field.split('.')[0] ?? '') : '';
+}
+
+function prepare(spec: AnyToolSpec, args: unknown, t: ToolDeps, s: CallState, entry: SurfaceEntry | null = null): Prepared {
   // 1. category and op (fail closed even if the tool is somehow registered). A client holding a stale tool list is told why
   // when bindings of the category are visible but none has the op: W3's reason (read_only when every such binding is
   // read-only, else op_disabled), as resolveCall answers for a named account; no visible binding at all → bare disabled.
@@ -666,11 +725,28 @@ function prepare(spec: AnyToolSpec, args: unknown, t: ToolDeps, s: CallState): P
     if (inCategory.length === 0) throw new BridgeError('disabled');
     throw new BridgeError('disabled', { reason: spec.op !== 'read' && inCategory.every((b) => b.readOnly) ? 'read_only' : 'op_disabled' });
   }
+  // S3: a preset's fixed and removed keys are refused before anything else, then the base runs on the merged input.
+  const input = presetInput(entry, args);
   // 2. Δ1 and Δ4, before zod.
-  legacyPreScan(spec, args);
-  readAccountArgument(spec, args);
-  // 3. zod over the spec input plus the selectors.
-  const validated = parseToolInput(toolInputSchema(spec), args) as Record<string, unknown>;
+  legacyPreScan(spec, input);
+  readAccountArgument(spec, input);
+  // 3. zod over the spec input plus the selectors. A preset whose fixed value the field's own schema refuses (a code change,
+  // or a stored value no validator checked) says so, naming the field. A problem reported ON a fixed key by a rule over
+  // several fields (too many recipients with the model's cc, a reply and a forward together) is the base's own error,
+  // unchanged: the model's arguments may be what is wrong.
+  let validated: Record<string, unknown>;
+  try {
+    validated = parseToolInput(toolInputSchema(spec), input) as Record<string, unknown>;
+  } catch (e) {
+    if (entry !== null && entry.kind === 'preset' && e instanceof BridgeError && e.code === 'invalid_input') {
+      const k = topField(e.detail.field);
+      const fixed = entry.fixed as Record<string, unknown>;
+      if (own(fixed, k) && fieldSchema(spec.name, k)?.safeParse(fixed[k]).success === false) {
+        throw new BridgeError('invalid_input', { field: k, reason: 'preset_value_invalid', hint: PRESET_VALUE_HINT });
+      }
+    }
+    throw e;
+  }
   // 4. targets, id decoding, W1-W3 (SEC-80/81): before idempotency, quota, lease or network.
   const visible = visibleBindings(t.deps, grantOf(t));
   const r = resolveCall(spec, validated, visible, fanoutMax(t.deps));
@@ -844,25 +920,65 @@ export function idemKeyFor(tool: string, account: AccountId | null, input: Recor
  * tool result.
  */
 async function writeAudit(t: ToolDeps, tool: string, input: unknown, outcome: { result?: unknown; error?: unknown },
-  account: AccountId | null): Promise<void> {
+  account: AccountId | null, called?: string): Promise<void> {
   const cid = t.scope.correlationId;
   try {
-    await t.deps.state.recordAudit(auditRecord(tool, input, outcome, cid, account));
+    // S3: `called` only when the call used another name than the base's (the column is then `<base>/<called>`), so a call
+    // by the default name writes exactly the S2 row.
+    await t.deps.state.recordAudit(called === undefined ? auditRecord(tool, input, outcome, cid, account) : auditRecord(tool, input, outcome, cid, account, called));
   } catch (e) {
-    t.deps.log.warn('audit', { cid, tool, errName: errName(e) });
+    t.deps.log.warn('audit', { cid, tool, ...(called !== undefined ? { called } : {}), errName: errName(e) });
   }
+}
+
+// ----- the rollback guard (S3; groundwork for the mail filter of a later step) -----
+
+/** The fixed hint of the guard's refusal (the later step answers "mail could not be checked" with the same code and reason). */
+export const MAIL_FILTER_HINT = 'The owner\'s mail filter cannot be applied by this version of the server, so mail is not available. Tell the owner.';
+/** The guard's hint when it is on because the settings could not be read (ToolDeps.mailFilterUnknown): same code and reason. */
+export const MAIL_FILTER_UNKNOWN_HINT = 'The server\'s settings could not be read just now, so mail is not available. Try again shortly; if it persists, tell the owner.';
+
+/** The mail tools that may compose without naming stored mail; every other mail tool reads or names it. */
+const COMPOSE_TOOLS: readonly string[] = ['mail_draft', 'mail_send'];
+/** The arguments by which a compose names a stored message. */
+const MESSAGE_REFERENCES: readonly string[] = ['replyToId', 'forwardId'];
+
+/**
+ * Whether the rollback guard refuses this call (asked only when ToolDeps.mailFilterPresent is true: a later step's mail
+ * filter is stored, or the settings could not be read, and this code cannot apply it, so it must not show the mail it
+ * would hide). Every MAIL tool that reads or names stored mail is refused: mail_list_folders, mail_search, mail_get,
+ * mail_get_attachment, mail_update and any mail tool added later (fail closed), and mail_draft / mail_send when the model's
+ * arguments or the preset's fixed values give replyToId or forwardId (an own key, whatever its value). A draft or send
+ * that names no stored message, and every calendar and contacts tool, run as before. Pure: no storage, entry or egress.
+ */
+export function mailFilterRefuses(spec: AnyToolSpec, args: unknown, entry: SurfaceEntry | null): boolean {
+  if (spec.category !== 'mail') return false;
+  if (!COMPOSE_TOOLS.includes(spec.name)) return true;
+  const fixed = entry !== null && entry.kind === 'preset' ? entry.fixed as Record<string, unknown> : null;
+  return MESSAGE_REFERENCES.some((k) => (isRecord(args) && own(args, k)) || (fixed !== null && own(fixed, k)));
 }
 
 /**
  * One MCP call of a category tool, steps 1-10 (render, step 11, is registerBridgeTool's). Write tools: a call refused
  * before resolution is audited as today's fixed row (no targets); after it, over today's input form.
+ *
+ * S3: `entry` is the surface entry the call came through (null: the base by its default name, as S2). A preset's fixed and
+ * removed keys are checked and merged in `prepare`; everything else is the base's, keyed by `spec.name` (idempotency,
+ * quotas, cursors, the audit decision). The audit row's tool column carries the called name only when it differs.
  */
-async function handleCall(spec: AnyToolSpec, args: unknown, t: ToolDeps): Promise<unknown> {
+async function handleCall(spec: AnyToolSpec, args: unknown, t: ToolDeps, entry: SurfaceEntry | null = null): Promise<unknown> {
   const s = stateOf(t);
+  const called = entry !== null && entry.published !== spec.name ? entry.published : undefined;
   let prepared: Prepared | null = null;
   let audited = false;
   try {
-    prepared = prepare(spec, args, t, s);
+    // S3 rollback guard, first of all (a preset inherits it: it runs here, under its base): see mailFilterRefuses.
+    if (t.mailFilterPresent === true && mailFilterRefuses(spec, args, entry)) {
+      throw new BridgeError('upstream_unavailable', {
+        reason: 'mail_filter_unavailable', hint: t.mailFilterUnknown === true ? MAIL_FILTER_UNKNOWN_HINT : MAIL_FILTER_HINT,
+      });
+    }
+    prepared = prepare(spec, args, t, s, entry);
     const p = prepared;
     // 6 and 7. Idempotency stores (and replays) the inner legacy result.
     const run = (): Promise<unknown> => execute(p, t);
@@ -877,7 +993,7 @@ async function handleCall(spec: AnyToolSpec, args: unknown, t: ToolDeps): Promis
     }
     if (spec.write) {
       audited = true;
-      await writeAudit(t, spec.name, p.legacy, { result: inner }, p.account);
+      await writeAudit(t, spec.name, p.legacy, { result: inner }, p.account, called);
     }
     // A write that ran but cannot be shown: the write may have happened, so never a bare internal (a retry would repeat it).
     if (presentError !== null) {
@@ -886,7 +1002,7 @@ async function handleCall(spec: AnyToolSpec, args: unknown, t: ToolDeps): Promis
     }
     return shown;
   } catch (e) {
-    if (spec.write && !audited) await writeAudit(t, spec.name, prepared?.legacy, { error: e }, prepared?.account ?? null);
+    if (spec.write && !audited) await writeAudit(t, spec.name, prepared?.legacy, { error: e }, prepared?.account ?? null, called);
     throw e;
   }
 }
@@ -904,9 +1020,15 @@ function allSpecs(): readonly AnyToolSpec[] {
  * and schema are static (SEC-82: the same for every configuration and grant). The request's call state is built first
  * when any family is effective (today's moment: it runs the realm observation). A spec that breaks the rules above is a
  * named error in test mode and is left out (logged) in a deployed Worker. `only` restricts it to one category.
+ *
+ * S3: the entries come from the request's tool surface (ToolDeps.surface; absent → the identity surface, whose texts and
+ * objects are the specs' own): the category built-ins in S2's order, then the presets sorted by name. A hidden built-in is
+ * not registered. A preset is registered when its base's condition holds (the base's hidden flag ignored) and its fixed
+ * selectors leave a target (presetHasTarget).
  */
 export function registerCategoryTools(server: McpServer, t: ToolDeps, only?: CategoryName): void {
   if (LISTING_ORDER.some((f) => t.deps.cfg.effective[f] === true)) stateOf(t);
+  const usable = new Map<string, AnyToolSpec>();
   for (const spec of allSpecs()) {
     if (only !== undefined && spec.category !== only) continue;
     const problem = specProblem(spec);
@@ -915,17 +1037,76 @@ export function registerCategoryTools(server: McpServer, t: ToolDeps, only?: Cat
       t.deps.log.error('internal_error', { cid: t.scope.correlationId, reason: 'tool_spec_invalid', tool: spec.name });
       continue;
     }
+    usable.set(spec.name, spec);
+  }
+  const entries = surfaceOf(t).entries;
+  // B-7: a usable spec the surface has no entry for (the catalogue left it out: its spec does not match BUILTIN_TOOLS, a
+  // named error in test mode) would vanish silently; one line per such spec and request.
+  for (const name of usable.keys()) {
+    if (!entries.some((e) => e.base === name)) t.deps.log.error('internal_error', { cid: t.scope.correlationId, reason: 'tool_catalog_missing', tool: name });
+  }
+  for (const entry of entries) {
+    const spec = usable.get(entry.base);
+    if (spec === undefined) continue;   // a core tool (registered by registerAccountTools), another category, or a bad spec
+    if (entry.kind === 'builtin' && entry.hidden) continue;
     if (!toolAvailable(spec, t) || !seamAdmits(spec, t)) continue;
+    if (entry.kind === 'preset' && !presetHasTarget(spec, entry, t)) continue;
     registerBridgeTool(server, t, {
-      name: spec.name,
-      title: spec.title,
-      description: spec.description,
+      name: entry.published,
+      base: spec.name,
+      title: entry.title,
+      description: entry.description,
       family: { category: spec.category, op: spec.op },
-      annotations: spec.annotations,
+      annotations: entry.annotations,
       input: toolInputSchema(spec),
-      call: (args) => handleCall(spec, args, t),
+      listing: entry.listing(),
+      call: (args) => handleCall(spec, args, t, entry),
     });
   }
+}
+
+/** The request's tool surface (ToolDeps.surface; absent → the identity surface). */
+export function surfaceOf(t: ToolDeps): ToolSurface {
+  return t.surface ?? toolSurface(null);
+}
+
+function stringsOf(v: unknown): readonly string[] | null {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : null;
+}
+
+/** S3: whether a preset's fixed selectors leave a call that can succeed (presetTargetProblem is null). */
+export function presetHasTarget(spec: AnyToolSpec, entry: SurfaceEntry, t: ToolDeps): boolean {
+  return presetTargetProblem(spec, entry, t) === null;
+}
+
+/** Why a preset's fixed selectors leave it no call that can succeed (presetTargetProblem). */
+export type PresetTargetProblem = 'account_gone' | 'no_target';
+
+/**
+ * S3, a preset's listing condition beyond its base's, with its reason (null: it holds):
+ *  - 'account_gone': a fixed `account`, or ANY of the fixed `accounts`, is not an account the grant sees (in any category):
+ *    resolveCall would refuse every call as a whole (invalid_input{unknown_account}) over an argument the model cannot
+ *    pass, so the preset is not listed;
+ *  - 'no_target': no visible binding of the base's category with the base's op on matches the fixed `account` (when
+ *    fixed), one of the fixed `accounts` (when fixed) and one of the fixed `tags` (when fixed).
+ * The visible set is resolveCall's (every binding the grant sees, all categories); the second check is resolveCall's
+ * target predicate over the fixed selectors only.
+ */
+export function presetTargetProblem(spec: AnyToolSpec, entry: SurfaceEntry, t: ToolDeps): PresetTargetProblem | null {
+  const fixed = entry.fixed as Record<string, unknown>;
+  const account = own(fixed, 'account') ? fixed.account : undefined;
+  const accounts = own(fixed, 'accounts') ? stringsOf(fixed.accounts) : null;
+  const tags = own(fixed, 'tags') ? stringsOf(fixed.tags) : null;
+  if (account !== undefined || accounts !== null) {
+    const visible = new Set<string>(visibleBindings(t.deps, grantOf(t)).map((vb) => vb.account));
+    if (account !== undefined && (typeof account !== 'string' || !visible.has(account))) return 'account_gone';
+    if (accounts !== null && accounts.some((a) => !visible.has(a))) return 'account_gone';
+  }
+  const ok = visibleBindings(t.deps, grantOf(t), spec.category).some((vb) => opEnabled(vb, spec.op)
+    && (account === undefined || vb.account === account)
+    && (accounts === null || accounts.includes(vb.account))
+    && (tags === null || vb.tags.some((x) => tags.includes(x))));
+  return ok ? null : 'no_target';
 }
 
 /**

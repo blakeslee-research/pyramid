@@ -56,10 +56,11 @@ export interface LinkedAccountView {
 }
 
 /**
- * The sections of the owner panel (S2: seven). Adding a page: a new id here, one entry in OWNER_SECTIONS (layout.ts), a page
- * module. The account editor (/owner/account) and the confirm page of a change are shown under the section they belong to.
+ * The sections of the owner panel (S3: eight). Adding a page: a new id here, one entry in OWNER_SECTIONS (layout.ts), a page
+ * module. The account editor (/owner/account), the tool and preset editors (/owner/tool, /owner/preset) and the confirm page
+ * of a change are shown under the section they belong to.
  */
-export type OwnerSection = 'overview' | 'accounts' | 'apps' | 'policy' | 'changes' | 'activity' | 'security';
+export type OwnerSection = 'overview' | 'accounts' | 'apps' | 'policy' | 'tools' | 'changes' | 'activity' | 'security';
 
 /**
  * What every owner page needs for its frame: the header (host, session, sign out), the notice banner and the two tokens
@@ -74,6 +75,12 @@ export interface OwnerFrame {
   hostname: string;
   /** A fixed notice code from NOTICES (unknown codes render nothing). */
   notice: string | null;
+  /**
+   * A mail filter of a newer version of Pyramid is stored and the settings were read from the store: the Overview and Accounts
+   * pages (ownerShell) show one plain warning that Claude cannot read mail until the newer version is deployed again. Absent
+   * or false: nothing is shown (also under the deployment's switch-off, where no stored settings apply).
+   */
+  mailFilterNewer?: boolean;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -175,6 +182,33 @@ export interface AccountsView extends OwnerFrame {
  */
 export interface ActivityFilter { tool: string; account: string; outcome: string }
 
+/**
+ * S3: how the paged read (auditQuery) is shown. Absent on the view: the page was built from the newest-500 read of S2 (the
+ * fallback while the storage object still runs older code), with S2's wording and its `page` offsets.
+ */
+export interface ActivityPagedView {
+  /** The `before` this page starts below (null: from the newest call). */
+  before: number | null;
+  /** The `before` of the "Older" link (the lowest call number looked at); null: nothing older is stored. */
+  older: number | null;
+  /** When the oldest call this page looked at happened (ms; auditQuery's scannedToAt): set whenever `older` is; null when
+   *  nothing older remains (or, defensively, when not known). */
+  searchedBackTo: number | null;
+  /** The oldest stored call was looked at: nothing older remains. */
+  reachedStart: boolean;
+}
+
+/**
+ * What a tool name in an audit row means, for the Tool column: a row's tool is `<base>` or, when the call used another name
+ * than the built-in one, `<base>/<called>` (src/mcp/audit.ts). `presets`: the current preset names; `renamed`: the current name
+ * of each renamed built-in, by its built-in name.
+ */
+export interface ActivityToolInfo {
+  presets: readonly string[]; renamed: Readonly<Record<string, string>>;
+  /** Each current preset's built-in (its default name), by the preset's name; absent: every preset name reads as a preset of the row's tool. */
+  presetBases?: Readonly<Record<string, string>>;
+}
+
 export interface ActivityView extends OwnerFrame {
   /** The rows of this page, newest first, already filtered and sliced by W3; null: could not be read. */
   rows: readonly AuditEntry[] | null;
@@ -189,6 +223,10 @@ export interface ActivityView extends OwnerFrame {
   backups?: readonly BackupMeta[] | null;
   /** The state object's storage figures: null could not be read; undefined: not shown. */
   storage?: StorageStats | null;
+  /** S3: the paged read's paging and reach; absent: the S2 newest-500 read. */
+  paged?: ActivityPagedView;
+  /** S3: what a `<base>/<called>` tool value means (the current presets and renames); absent: every called name reads as a preset. */
+  toolInfo?: ActivityToolInfo;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -417,10 +455,14 @@ export interface PlanView extends OwnerFrame {
   unlisted?: number;
   /** The change removes an account: the page says the clean-up step that follows and what it deletes. Absent or null: not one. */
   removal?: { provider: ProviderKind | null } | null;
+  /** S3: a tool or preset change: what Claude will see afterwards (the planned state). Absent or null: not a tools change. */
+  preview?: ToolPlanPreview | null;
 }
 
 /** A change that cannot be made: the reasons in plain words. */
-export interface PlanRefusedView extends OwnerFrame { section: OwnerSection; reasons: readonly string[]; back: string }
+export interface PlanRefusedView extends OwnerFrame {
+  section: OwnerSection; reasons: readonly string[]; back: string;
+}
 
 /** After an account was removed from the settings: the clean-up step, or its result. */
 export interface RemoveCleanupView extends OwnerFrame {
@@ -438,6 +480,164 @@ export interface RemoveCleanupView extends OwnerFrame {
      */
     revoked: boolean | 'shared' | null;
   };
+}
+
+// ---------------------------------------------------------------------------------------------
+// S3: tools (the Tools page, the tool editor, the preset editor) and the preview of what Claude will see
+//
+// Every string in these views that the owner typed (a tool name, a description, a fixed value) is untrusted text to the
+// renderer, which escapes it wherever it appears: in markup, in attributes, in form values and inside <pre>. Nothing secret.
+
+/** One reading of "can Claude use this right now": yes, or no with the reason in plain words. */
+export type ToolUsableView = { ok: true } | { ok: false; reason: string };
+
+/** What Claude sees for one tool, exactly as the tool list would carry it, and whether Claude can use it now. */
+export interface ToolPreviewView {
+  name: string;
+  title: string;
+  /** The description as Claude reads it, including the fixed sentences the code adds. */
+  description: string;
+  /** The input schema as published (a JSON value; shown as JSON). */
+  inputSchema: unknown;
+  /** false: the tool is not in Claude's list at all (a hidden built-in). */
+  listed: boolean;
+  usable: ToolUsableView;
+}
+
+/** The planned state of the tool or preset a change touches, for the confirm page. */
+export interface ToolPlanPreview {
+  /** A short heading, e.g. 'Preset send_to_accountant' (identifiers only). */
+  heading: string;
+  /** What Claude sees after the change; null: the change removes the preset (the note says so). */
+  after: ToolPreviewView | null;
+  note: string;
+}
+
+/** The groups the Tools page lists the built-in tools in ('core': the two tools every conversation has). */
+export type ToolCategoryName = 'core' | 'mail' | 'calendar' | 'contacts';
+
+/** One preset, as a line under its built-in. `fixed` is one readable line per fixed argument (a value as text). */
+export interface ToolPresetView {
+  name: string;
+  /** The built-in's default name (the preset's base) and its name now. */
+  base: string;
+  baseName: string;
+  description: string;
+  fixed: readonly { key: string; value: string }[];
+  blocked: readonly string[];
+  usable: ToolUsableView;
+}
+
+/** One built-in tool with what the owner changed about it. */
+export interface ToolRowView {
+  /** The built-in's default name, which never changes and identifies it. */
+  base: string;
+  category: ToolCategoryName;
+  /** The name Claude sees now; `renamed`: it differs from the default. */
+  name: string;
+  renamed: boolean;
+  title: string;
+  /** The description in force (the owner's, or the built-in one); `redescribed`: it is the owner's. */
+  description: string;
+  redescribed: boolean;
+  /** The built-in description (what "restore" brings back); '' when it cannot be told. */
+  defaultDescription: string;
+  hidden: boolean;
+  /** Whether Claude could use it now were it shown (accounts, switches and rules). */
+  usable: ToolUsableView;
+  presets: readonly ToolPresetView[];
+  /** Presets can be based on it (the 18 category tools; not the two core tools). */
+  canPreset: boolean;
+}
+
+export interface ToolsPageView extends OwnerFrame {
+  /** null: the settings could not be read. */
+  tools: readonly ToolRowView[] | null;
+  /** The stored tools settings cannot be read: every tool is hidden until that is undone. */
+  failClosed: boolean;
+  /** Settings problems in plain words. */
+  problems: readonly string[];
+  /** Panel settings switched off by the deployment (PANEL_SETTINGS=off): nothing can be changed here. */
+  settingsOff: boolean;
+  /** Right after a preset was saved (?saved=<name>, validated): which, and whether its built-in can be hidden now. */
+  saved: { preset: string; base: string; baseName: string; baseHidden: boolean } | null;
+  /**
+   * What the stored settings hold that this version switched off: presets that no longer fit their built-in (each can be removed
+   * here), and built-ins whose own name or description could not be used (the built-in text is shown). Absent or empty: nothing.
+   */
+  dropped?: { presets: readonly string[]; builtins: readonly { base: string; name: string }[] };
+}
+
+/**
+ * A refused tool-name or tool-description form shown as the editor again: the reasons in plain words and what was typed (the
+ * field the refused form carried; the other keeps its value). Only the owner who typed them sees these values; nothing is stored.
+ */
+export interface ToolEditRefusal { reasons: readonly string[]; name?: string; description?: string }
+
+export interface ToolEditView extends OwnerFrame {
+  /** null: the built-in is unknown or the settings could not be read. */
+  row: ToolRowView | null;
+  /** What Claude sees now. */
+  preview: ToolPreviewView | null;
+  failClosed: boolean;
+  problems: readonly string[];
+  settingsOff: boolean;
+  /** A refused form of this editor, shown again with what was typed; absent: the editor as it is stored. */
+  refused?: ToolEditRefusal;
+}
+
+/** How an argument is entered in the preset form (chosen from the argument's JSON type). */
+export type ToolArgKind = 'text' | 'longtext' | 'boolean' | 'integer' | 'number' | 'enum' | 'lines' | 'account' | 'accounts' | 'json';
+
+/** One fixable argument of a preset's built-in, as the form shows it. */
+export interface ToolArgView {
+  key: string;
+  /** The built-in refuses a call without it (it cannot be removed, only fixed or left to Claude). */
+  required: boolean;
+  /** The built-in tool's own description of the argument ('' when it has none). */
+  description: string;
+  kind: ToolArgKind;
+  /** enum: the allowed values. */
+  options?: readonly string[];
+  min?: number;
+  max?: number;
+  maxLength?: number;
+  /** What the form holds now: Claude sets it, it is fixed to `value`, or Claude cannot set it. */
+  mode: 'claude' | 'value' | 'blocked';
+  /** The fixed value in the form of the input (text; ids and entries one per line; JSON for 'json'); '' when none. */
+  value: string;
+}
+
+export interface PresetFormView {
+  /** The preset's name before this edit ('' when it is new); posted as `previous` so a rename keeps its history. */
+  previous: string;
+  name: string;
+  base: string;
+  baseName: string;
+  baseTitle: string;
+  /** The built-in's own description (code text), for reference above the preset's own. */
+  baseDescription: string;
+  description: string;
+  args: readonly ToolArgView[];
+  /** 'send-only-to': the guided form (the recipient fixed, cc and bcc removed). */
+  guide: 'send-only-to' | null;
+}
+
+export interface PresetEditView extends OwnerFrame {
+  /** 'new' without a chosen base: the page offers the bases (`bases`). 'unavailable': the preset or base is unknown, or unreadable. */
+  mode: 'new' | 'edit' | 'unavailable';
+  form: PresetFormView | null;
+  /** The category tools a preset can be based on (mode 'new' without a base). */
+  bases: readonly { base: string; name: string; title: string }[];
+  /** The configured accounts (for an argument that names accounts). */
+  accounts: readonly { id: string; label: string }[];
+  /** What Claude sees of the preset now (an existing preset); null for a new one. */
+  preview: ToolPreviewView | null;
+  failClosed: boolean;
+  problems: readonly string[];
+  settingsOff: boolean;
+  /** A refused preset form shown as the editor again (`form` holds what was typed); absent: the editor as it is stored. */
+  refused?: { reasons: readonly string[] };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -463,6 +663,11 @@ export interface RemoveCleanupView extends OwnerFrame {
 // account-edit.ts.
 // Every non-owner page (consent, setup, sign-in, error, client created, link finish) keeps its name and signature (pages.ts).
 //
-// Query parameters of GET /owner/activity (read by W3, written by the page's form and paging links):
+// Query parameters of GET /owner/activity (read by owner.ts, written by the page's form and paging links):
 //   tool, account, outcome   the filter ('' or absent = any)
-//   offset                   rows skipped (a multiple of page.size); absent = 0
+//   before                   S3: the call number the page starts below (the "Older" link's value); absent = from the newest
+//   offset                   the S2 newest-500 read only (the fallback): rows skipped, a multiple of the page size; absent = 0
+//
+// S3 (tools.ts): toolsPage(v: ToolsPageView, nonce)        GET /owner/tools
+//                toolEditPage(v: ToolEditView, nonce)      GET /owner/tool?base=<built-in name>
+//                presetEditPage(v: PresetEditView, nonce)  GET /owner/preset?new=1[&base=<category tool>[&guide=send-only-to]] | ?name=<preset>

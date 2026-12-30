@@ -558,7 +558,7 @@ Run these once for **each provider** you set up ([DEPLOY.md section 29](DEPLOY.m
 
 ## 11. The tool surface (D6b)
 
-Run these once after the D6b deploy ([DEPLOY.md section 26](DEPLOY.md#26-updating-a-live-deployment-d6b-the-tool-surface)), in a **new conversation**, with `pnpm exec wrangler tail` open. The tool reference is [TOOLS.md](TOOLS.md). Nothing here needs a work account; with one linked, also repeat 11.2 with `tags: ["work"]`.
+Run these once after the D6b deploy ([DEPLOY.md section 26](DEPLOY.md#26-updating-a-live-deployment-d6b-the-tool-surface)), in a **new conversation**, with `pnpm exec wrangler tail` open. The tool reference is [TOOLS.md](TOOLS.md). Nothing here needs a work account; with one linked, also repeat 11.2 with `tags: ["work"]`. *(Since S3 the owner can rename, hide and add tools on the Tools page; these items assume the built-in names and all 20 tools shown, so do them before customising any, or read section 13 first.)*
 
 - [ ] **11.1 `accounts_list` and a fresh tool list**
   - **Do:** in a new conversation ask for `accounts_list`, then for the list of the bridge's tools.
@@ -600,7 +600,7 @@ Run these once after the D6b deploy ([DEPLOY.md section 26](DEPLOY.md#26-updatin
 
 ## 12. The four-page owner panel (S1a)
 
-Run these once after the S1a deploy ([DEPLOY.md section 28](DEPLOY.md#28-updating-a-live-deployment-s1a-storage-and-the-four-page-owner-panel)). They only look at the panel; nothing changes what Claude sees. *(After S2 the navigation holds seven pages, with Provider apps, Policy and Changes added; item 10.1 checks them. The four pages below behave as described.)*
+Run these once after the S1a deploy ([DEPLOY.md section 28](DEPLOY.md#28-updating-a-live-deployment-s1a-storage-and-the-four-page-owner-panel)). They only look at the panel; nothing changes what Claude sees. *(After S2 the navigation holds seven pages, with Provider apps, Policy and Changes added; item 10.1 checks them. S3 adds an eighth, Tools, and changes how the Activity page searches (item 13.7). The four pages below behave as described.)*
 
 - [ ] **12.1 The four pages open and the schema is v6**
   - **Do:** sign in at `/owner/login` with a passkey, then click **Accounts**, **Activity**, **Security** and **Overview** in the navigation bar.
@@ -616,7 +616,7 @@ Run these once after the S1a deploy ([DEPLOY.md section 28](DEPLOY.md#28-updatin
 
 - [ ] **12.3 The Activity log and its filter**
   - **Do:** open **Activity**. If it lists changes, choose one **Tool** and click **Filter**, then **Clear**. Edit the address bar to `/owner/activity?outcome=x%20y`.
-  - **Expected:** the list shows only that tool's rows after **Filter** and all rows after **Clear**; the page says which calls it searched ("the newest … recorded calls"). The edited address answers "That filter is not valid." and changes nothing. Reads from Claude are not in the list.
+  - **Expected:** the list shows only that tool's rows after **Filter** and all rows after **Clear**; the page says how far back it searched ("Searched back to …", with **Older →** when older calls remain; since S3 it searches all stored calls, a stretch at a time, where before S3 it said "the newest … recorded calls"). The edited address answers "That filter is not valid." and changes nothing. Reads from Claude are not in the list.
   - **If it fails:** a list that ignores the filter, or a valid filter answered with an error, is a defect: report it.
   - Observed: ______________________________
 
@@ -625,6 +625,56 @@ Run these once after the S1a deploy ([DEPLOY.md section 28](DEPLOY.md#28-updatin
   - **Expected:** after each button you are back on the page it lives on, with a one-line notice; Security lists your passkeys, the OAuth client and the grants.
   - **If it fails:** report it with the page and the button.
   - Observed: ______________________________
+
+---
+
+## 13. The Tools page (S3)
+
+Run these once after the S3 deploy ([DEPLOY.md section 30](DEPLOY.md#30-updating-a-live-deployment-s3-the-tools-page-rename-hide-and-preset-tools)), in this order, with `pnpm exec wrangler tail` open. Use an address you control as the "accountant". The reference for the answers Claude can get is [TOOLS.md](TOOLS.md); the pages are described in [OPERATIONS.md](OPERATIONS.md#tools-and-presets-what-claude-sees-and-what-to-know). Items 13.4 to 13.6 need a **new Claude conversation** after each change that is about what Claude is shown.
+
+- [ ] **13.1 The Tools page lists the 20 tools, and nothing changed for Claude**
+  - **Do:** sign in on the panel with a passkey and open **Tools**. In Claude run `account_info` and one `mail_search`.
+  - **Expected:** the navigation has eight pages (Tools between Policy and Changes); 20 tools in Basics, Mail, Calendar and Contacts, each **Shown** (or **Not available now** with a reason that matches your switches); no preset yet; the box **Let Claude send only to certain people**. Claude's calls work as before.
+  - **If it fails:** an internal error on `/owner/tools`: roll back (DEPLOY.md section 30).
+  - Observed: ______________________________
+
+- [ ] **13.2 A preset of the send tool, with the passkey**
+  - **Do:** click **Make a “send only to” tool**, name it `send_to_accountant`, give it a description, put the address under `to` (one per line), leave the rest on **Claude sets this**, click **Review the new tool**. Read the page, then **Confirm with passkey and save**. Then on **Policy** add the same address to the allowlist (passkey).
+  - **Expected:** the check page says "This change lets Claude do more. Confirm it with your passkey." and shows **After this change** (your name, title "… (preset)", the description with Pyramid's added sentences, an input without `to`, `cc` and `bcc`); after saving, "Your tool `send_to_accountant` is saved." appears and **Changes** lists "Preset send_to_accountant added (based on mail_send)".
+  - **If it fails:** a refused form comes back with what you typed and the reasons: fix them. A passkey step that fails says "Nothing was saved. Try again."
+  - Observed: ______________________________
+
+- [ ] **13.3 Hide the built-in send tool (no passkey)**
+  - **Do:** click **Hide this tool** (in the saved-box), then **Save this change**.
+  - **Expected:** the page said "This change only restricts what Claude may do, so no passkey is needed."; the send tool's card says **Hidden** and your preset is still listed under it.
+  - **If it fails:** a passkey request here means the change was not recognised as restricting: report it.
+  - Observed: ______________________________
+
+- [ ] **13.4 Claude can send only through the preset** (new conversation)
+  - **Do:** ask Claude to email you at an address that is **not** the accountant's; then ask it to email the accountant. Then ask it to call `send_to_accountant` with `to` set to another address.
+  - **Expected:** it cannot send to the other address (its only send tool has no `to`); to the accountant it uses `send_to_accountant` and the result says `sent` (a draft if the address is not on the allowlist). Passing `to` is refused: `invalid_input`, `field: "to"`, `reason: "fixed_by_preset"`. In `wrangler tail`: `"tool":"mail_send"`, `"called":"send_to_accountant"`. **Activity** shows "send_to_accountant (preset of mail_send)" with the decision.
+  - **If it fails:** a send to another address goes out: stop, hide or remove at once, and report (the allowlist and `CAP_MAIL_SEND` still apply).
+  - Observed: ______________________________
+
+- [ ] **13.5 Rename, old name, restore**
+  - **Do:** open `mail_search` with **Change name or description**, type `search_mail`, **Review the new name**, confirm with the passkey. In the conversation you already had, ask Claude to use `mail_search`. Start a new conversation and ask it to list its tools. Then **Restore the built-in name and description** (no passkey).
+  - **Expected:** the old name answers `not_found` with `reason: "tool_renamed"` and a hint naming `search_mail`; the new conversation lists `search_mail` and not `mail_search`; after the restore a new conversation lists `mail_search` again.
+  - **If it fails:** an old name that still works means the old code is running.
+  - Observed: ______________________________
+
+- [ ] **13.6 A refused form keeps what you typed**
+  - **Do:** open a tool's editor and type a description containing the word "untrusted"; then a name of two letters.
+  - **Expected:** each comes back with "Nothing was changed. What you typed is still in the form below." and the reasons, and your text is still in the box.
+  - **If it fails:** a lost text, or a description with "untrusted" accepted, is a defect: report it.
+  - Observed: ______________________________
+
+- [ ] **13.7 Undo, and the Activity page's filter and paging**
+  - **Do:** on **Changes** use **Undo** on the newest change and confirm. Open **Activity**, choose a **Tool**, click **Filter**; if "Older →" is offered, click it, then **← Back to the newest**.
+  - **Expected:** the undo shows what it will change first; Activity says how far back it searched ("Searched back to …") and filters the calls it covers; **Older →** continues below the last call looked at.
+  - **If it fails:** "Showing the newest … recorded calls" more than ten minutes after the deploy means the storage object is still on the old code: roll back and report.
+  - Observed: ______________________________
+
+When done, keep the setup, or put things back: **Show it again** on the send tool (passkey) and **Remove** the preset (no passkey).
 
 ---
 

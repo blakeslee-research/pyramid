@@ -42,13 +42,13 @@ afterEach(() => {
 
 const OWNER_SOURCE: string = (import.meta.glob('/src/auth/owner.ts', { query: '?raw', import: 'default', eager: true }) as Record<string, string>)['/src/auth/owner.ts'] ?? '';
 
-/** The owner pages (src/auth/pages/layout.ts OWNER_SECTIONS), by section; S2 added Provider apps, Policy and Changes. */
+/** The owner pages (src/auth/pages/layout.ts OWNER_SECTIONS), by section; S2 added Provider apps, Policy and Changes, S3 Tools. */
 const PAGES = {
-  overview: '/owner', accounts: '/owner/accounts', apps: '/owner/apps', policy: '/owner/policy', changes: '/owner/changes',
+  overview: '/owner', accounts: '/owner/accounts', apps: '/owner/apps', policy: '/owner/policy', tools: '/owner/tools', changes: '/owner/changes',
   activity: '/owner/activity', security: '/owner/security',
 } as const;
 /** Every GET page but /owner, plus the account editor (which takes a query). */
-const NEW_PAGES = [PAGES.accounts, PAGES.apps, PAGES.policy, PAGES.changes, PAGES.activity, PAGES.security, '/owner/account?new=1'] as const;
+const NEW_PAGES = [PAGES.accounts, PAGES.apps, PAGES.policy, PAGES.tools, PAGES.changes, PAGES.activity, PAGES.security, '/owner/account?new=1'] as const;
 
 async function enrolled(h: Harness = harness()): Promise<{ h: Harness; b: Browser; auth: ReturnType<typeof newAuthenticator> }> {
   const b = new Browser(h);
@@ -290,7 +290,7 @@ describe('the dashboard', () => {
     await h.state.recordAudit({ cid: 'c1', tool: 'mail_update', outcome: 'ok', targets: [], decision: null });
     await h.state.putBackup({ cid: 'c2', kind: 'contact', target: 'c1.abcd', op: 'delete', body: 'abcd' });
     let html = await ownerHtml(b, PAGES.activity);
-    expect(html).toContain('Stored: 1 audit row.');
+    expect(html).toContain('Stored: 1 call.');
     expect(html).toContain('Stored: 1 backup, 4 bytes of at most 1,000,000,000.');
     expect(await ownerHtml(b, PAGES.security)).toContain('id="grants-lag"');
     h.state.failNext('storageStats');
@@ -354,13 +354,16 @@ describe('the panel pages (GET /owner, /owner/accounts, /owner/activity, /owner/
   it('pages only read: no state-changing method is called by any GET (the action token is a pure HMAC)', async () => {
     const { h, b } = await enrolled();
     h.state.calls.length = 0;
-    for (const path of [...Object.values(PAGES), '/owner/account?new=1', '/owner/account?id=icloud', '/owner/changes?rev=1']) {
+    for (const path of [...Object.values(PAGES), '/owner/account?new=1', '/owner/account?id=icloud', '/owner/changes?rev=1',
+      '/owner/tool?base=mail_send', '/owner/preset?new=1', '/owner/preset?new=1&base=mail_send&guide=send-only-to']) {
       expect((await b.get(path)).status, path).toBe(200);
     }
     const allowed = new Set(['getSession', 'getControl', 'listCredentials', 'storageStats', 'listAudit', 'listBackups', 'healthFor', 'linkList',
       'consumeQuotas', 'getMailRemoveDefault',
       // S2: the settings pages read the settings head, the sealed-secret NAMES, the history and single revisions.
-      'settingsGet', 'secretList', 'settingsHistory', 'settingsRevision']);
+      'settingsGet', 'secretList', 'settingsHistory', 'settingsRevision',
+      // S3: the Activity page's paged read.
+      'auditQuery']);
     expect([...new Set(h.state.calls.map((c) => c.method as string))].filter((m) => !allowed.has(m))).toEqual([]);
     // consumeQuotas is only ever asked to READ: amount 0, no limit.
     for (const c of h.state.calls.filter((x) => x.method === 'consumeQuotas')) {
@@ -379,11 +382,15 @@ describe('the panel pages (GET /owner, /owner/accounts, /owner/activity, /owner/
       return h.state.calls.length - before;
     };
     // Counted with the edge's control read and the session lookup (2): Overview 2 + 4 reads + settingsGet, Accounts 2 + 10 +
-    // settingsGet + secretList, Activity 2 + 3, Security 2 + 1; S2: Provider apps 2 + 2, Policy 2 + 1, Changes 2 + 1 (+ 2 with
-    // one change's details), the account editor 2 + 4.
+    // settingsGet + secretList, Activity 2 + 4 (S3: auditQuery, settingsGet, listBackups, storageStats), Security 2 + 1; S2: Provider
+    // apps 2 + 2, Policy 2 + 1, Changes 2 + 1 (+ 2 with one change's details), the account editor 2 + 4; S3: Tools, the tool
+    // editor and the preset editor 2 + 1.
     expect(await per(PAGES.overview)).toBeLessThanOrEqual(7);
     expect(await per(PAGES.accounts)).toBeLessThanOrEqual(14);
-    expect(await per(PAGES.activity)).toBeLessThanOrEqual(5);
+    expect(await per(PAGES.activity)).toBeLessThanOrEqual(6);
+    expect(await per(PAGES.tools)).toBeLessThanOrEqual(3);
+    expect(await per('/owner/tool?base=mail_send')).toBeLessThanOrEqual(3);
+    expect(await per('/owner/preset?new=1&base=mail_send')).toBeLessThanOrEqual(3);
     expect(await per(PAGES.security)).toBeLessThanOrEqual(3);
     expect(await per(PAGES.apps)).toBeLessThanOrEqual(4);
     expect(await per(PAGES.policy)).toBeLessThanOrEqual(3);
@@ -562,29 +569,30 @@ describe('the activity filter (GET /owner/activity)', () => {
     expect(await ownerHtml(b, '/owner/activity?tool=mail_send&account=work-cal')).toContain('id="activity-empty"');
     // Unknown parameters are ignored, as on every owner page.
     expect(rowsOf(await ownerHtml(b, '/owner/activity?color=blue&tool=mail_update'))).toEqual(['cid-row-2']);
-    // One read of the newest 500 rows per request, whatever the filter.
-    expect(h.state.calls.filter((c) => c.method === 'listAudit').every((c) => c.args[0] === 500)).toBe(true);
+    // S3: one paged read per request (25 rows a page), whatever the filter; the newest-500 read is only the fallback.
+    expect(h.state.calls.filter((c) => c.method === 'listAudit')).toEqual([]);
+    expect(h.state.calls.filter((c) => c.method === 'auditQuery').every((c) => c.args[2] === 25)).toBe(true);
     expect(h.state.callCount('recordAudit')).toBe(5);   // the seeding only
   });
 
-  it('says how many of the stored calls the page looked at, and that the filter does not search older ones', async () => {
+  it('S3: searches ALL stored calls: a call older than the newest 500 is found, and the page says how far back it looked', async () => {
     const { h, b } = await enrolled();
     for (let i = 0; i < 505; i++) {
       await h.state.recordAudit({ cid: `cid-row-${i}`, tool: i === 0 ? 'mail_send' : 'mail_update', outcome: 'ok', targets: [], decision: null });
     }
     const scope = (html: string): string => /<p class="muted" id="activity-scope">([^<]*)<\/p>/.exec(html)?.[1] ?? '';
-    expect(scope(await ownerHtml(b, PAGES.activity))).toBe('Showing the newest 500 of 505 stored calls. Older stored calls are not searched.');
-    // The one `mail_send` call is the oldest row, outside the newest 500: the filter finds nothing, and the page says what it searched.
-    const none = await ownerHtml(b, '/owner/activity?tool=mail_send');
-    expect(none).toContain('id="activity-empty"');
-    // The empty state still says what was searched, so "no match" is not mistaken for "never happened".
-    expect(scope(none)).toBe('Showing matches among the newest 500 of 505 stored calls. Older stored calls are not searched.');
-    const some = await ownerHtml(b, '/owner/activity?tool=mail_update');
-    expect(scope(some)).toBe('Showing matches among the newest 500 of 505 stored calls. Older stored calls are not searched.');
-    expect(some).not.toContain('keeps the newest 500');
-    // When the figure cannot be read, only the rows read are named.
-    h.state.failNext('storageStats');
-    expect(scope(await ownerHtml(b, PAGES.activity))).toBe('Showing the newest 500 recorded calls.');
+    // The newest page: 25 rows, and "Older" is offered; the line names a date, never "the newest 500".
+    const first = await ownerHtml(b, PAGES.activity);
+    expect(rowsOf(first)).toHaveLength(25);
+    expect(scope(first)).toMatch(/^Searched back to \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\. Older calls are one click away\.$/);
+    expect(first).toContain('id="activity-older"');
+    expect(first).not.toContain('keeps the newest 500');
+    expect(first).not.toContain('not searched');
+    // The one `mail_send` call is the OLDEST row, far outside the newest 500: the filter finds it.
+    const found = await ownerHtml(b, '/owner/activity?tool=mail_send');
+    expect(rowsOf(found)).toEqual(['cid-row-0']);
+    expect(scope(found)).toContain('Searched');
+    expect(found).not.toContain('id="activity-empty"');
   });
 
   it('the Accounts page reads statuses through explicit reads, not a hand-made stand-in for the state object', () => {
@@ -593,29 +601,34 @@ describe('the activity filter (GET /owner/activity)', () => {
     expect(OWNER_SOURCE).not.toMatch(/\bbindingStatuses\(/);
   });
 
-  it('pages with offset in steps of the page size over the filtered rows, and says whether older rows exist', async () => {
+  it('S3: pages by the "Older" link (a call number, 25 rows a page) over the filtered rows, and says whether older rows exist', async () => {
     const { h, b } = await enrolled();
     for (let i = 0; i < 60; i++) await h.state.recordAudit({ cid: `cid-row-${i}`, tool: 'mail_update', outcome: 'ok', targets: [], decision: null });
+    const olderOf = (html: string): string => unescapeHtml(/id="activity-older" href="([^"]*)"/.exec(html)?.[1] ?? '');
     const first = await ownerHtml(b, PAGES.activity);
     expect(rowsOf(first)).toHaveLength(25);
     expect(rowsOf(first)[0]).toBe('cid-row-59');
     expect(first).toContain('id="activity-older"');
-    expect(first).not.toContain('id="activity-newer"');
-    const second = await ownerHtml(b, '/owner/activity?offset=25');
+    expect(first).not.toContain('id="activity-newest"');
+    const second = await ownerHtml(b, olderOf(first));
+    expect(rowsOf(second)).toHaveLength(25);
     expect(rowsOf(second)[0]).toBe('cid-row-34');
-    expect(second).toContain('id="activity-newer"');
+    expect(second).toContain('id="activity-newest"');
     expect(second).toContain('id="activity-older"');
-    const third = await ownerHtml(b, '/owner/activity?offset=50');
+    const third = await ownerHtml(b, olderOf(second));
     expect(rowsOf(third)).toHaveLength(10);
+    expect(rowsOf(third)[0]).toBe('cid-row-9');
     expect(third).not.toContain('id="activity-older"');
-    // A page past the end is empty, not an error.
+    expect(/<p class="muted" id="activity-scope">([^<]*)<\/p>/.exec(third)?.[1]).toBe('Searched everything older than the page above, back to the oldest call kept.');
+    // A page past the end is empty, not an error; the S2 offset is accepted and ignored by the paged read.
+    expect((await b.get('/owner/activity?before=1')).status).toBe(200);
     expect((await b.get('/owner/activity?offset=500')).status).toBe(200);
   });
 
   it('a failed audit read marks the log unavailable (200); the backups and the rest still render', async () => {
     const { h, b } = await seeded();
     await h.state.putBackup({ cid: 'cid-b', kind: 'contact', target: 'c1.abcd', op: 'update', body: 'x' });
-    h.state.failNext('listAudit');
+    h.state.failNext('auditQuery');
     const res = await b.get(PAGES.activity);
     expect(res.status).toBe(200);
     const html = await res.text();
@@ -663,13 +676,18 @@ describe('the activity filter (GET /owner/activity)', () => {
     expect((await b.get('/owner/activity?offset=0')).status).toBe(200);
   });
 
-  it('the filter choices are the values of the rows read, and the current selection is kept', async () => {
+  it('S3: the filter offers the catalogue names, the configured accounts and the fixed outcomes, and keeps the current selection', async () => {
     const { b } = await seeded();
-    const html = await ownerHtml(b, '/owner/activity?outcome=gate_refused');
-    for (const t of ['mail_send', 'mail_update', 'calendar_update']) expect(html).toContain(`<option value="${t}">${t}</option>`);
-    expect(html).toContain('<option value="gate_refused" selected>gate_refused</option>');
-    expect(html).toContain('<option value="daily_cap_reached">daily_cap_reached</option>');
-    expect(html).toContain('<option value="work-cal">work-cal</option>');
+    const html = await ownerHtml(b, '/owner/activity?outcome=gate_refused&account=work-cal');
+    // Every built-in tool, whether or not it was ever called; not the names of calls that were never tools.
+    for (const t of ['mail_send', 'mail_update', 'calendar_update_event', 'contacts_delete', 'account_info']) expect(html).toContain(`<option value="${t}">${t}</option>`);
+    expect(html).not.toContain('<option value="calendar_update">');
+    expect(html).toContain('<option value="gate_refused" selected>Refused by Pyramid’s safety rules (gate_refused)</option>');
+    expect(html).toContain('<option value="daily_cap_reached">The daily limit for this action was reached (daily_cap_reached)</option>');
+    expect(html).toContain('<option value="icloud">iCloud</option>');
+    // An account that is not configured is offered only while it is the current selection.
+    expect(html).toContain('<option value="work-cal" selected>work-cal</option>');
+    expect(await ownerHtml(b, PAGES.activity)).not.toContain('<option value="work-cal"');
   });
 });
 
@@ -1434,7 +1452,8 @@ describe('the change flow (POST /owner/settings/plan, POST /owner/settings/apply
     expect((await t.b.postForm('/owner/settings/plan', base, { origin: null })).status).toBe(403);
     expect((await t.b.postForm('/owner/settings/plan', { ...base, csrf: 'x'.repeat(43) })).status).toBe(403);
     expect((await t.b.postForm('/owner/settings/plan', base, { contentType: 'text/plain' })).status).toBe(400);
-    expect((await t.b.postForm('/owner/settings/plan', { ...base, addresses: 'a'.repeat(5000) })).status).toBe(400);
+    // S3: the two settings routes take up to 32,768 bytes (the tool forms are larger); more is refused before anything is parsed.
+    expect((await t.b.postForm('/owner/settings/plan', { ...base, addresses: 'a'.repeat(40_000) })).status).toBe(400);
     // None of those spent the page's action token.
     const ok = await readPlanPage(await t.b.postForm('/owner/settings/plan', base));
     expect(ok.res.status).toBe(200);
@@ -1840,7 +1859,8 @@ describe('S2 fix pass: the owner panel', () => {
   it('A-6: a change the readable lines cannot show (an unknown section) is said above the confirm button', async () => {
     const t = await enrolled();
     expect((await applyFrom(t, PAGES.policy, capSend('5'))).status).toBe(303);   // rev 1
-    await rewriteHead(t.h, (doc) => { doc.sections.tools = { minReader: 2, items: { future: true } }; });   // rev 2
+    // S3: `tools` became a known section, so the still-unknown S4 name `web` stands in for "a section this code does not know".
+    await rewriteHead(t.h, (doc) => { (doc.sections as Record<string, unknown>).web = { minReader: 2, items: { future: true } }; });   // rev 2
     const p = await planChange(t.b, PAGES.changes, { edit: 'undo', rev: '2' });
     expect(p.res.status).toBe(200);
     expect(p.html).toMatch(/<p class="warn" id="plan-unlisted" data-unlisted="1">This also changes 1 other setting that is not listed here\./);

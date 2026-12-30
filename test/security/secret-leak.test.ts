@@ -472,7 +472,9 @@ describe('no secret appears in any flow', () => {
 
   it('every owner page, the change log and a history diff, the account editor', async () => {
     for (const path of ['/owner', '/owner/accounts', '/owner/apps', '/owner/policy', '/owner/changes', '/owner/activity', '/owner/security',
-      `/owner/account?id=${w.msAccount}`, `/owner/account?id=${w.gAccount}`, '/owner/account?new=1']) {
+      `/owner/account?id=${w.msAccount}`, `/owner/account?id=${w.gAccount}`, '/owner/account?new=1',
+      // S3: the Tools page and the two editors
+      '/owner/tools', '/owner/tool?base=mail_send', '/owner/preset?new=1&base=mail_send']) {
       const res = await w.b.get(path);
       expect(res.status, path).toBe(200);
     }

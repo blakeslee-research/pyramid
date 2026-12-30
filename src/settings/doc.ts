@@ -12,6 +12,10 @@
 // Unknown sections are kept verbatim when a change is applied and ignored when the document is read. Later steps add
 // sections and never add fields to these four.
 //
+// S3 adds the fifth section, `tools` (src/settings/tools-doc.ts): a MISSING tools section is the identity (the built-in
+// tools as before); a present but unreadable one fails closed to every built-in hidden and no preset. Nothing in `Config`
+// reads it: the tool layer reads `SettingsView.tools`.
+//
 // The document never contains a secret: an app names its sealed client secret by reference (`secretRef`), and the
 // secret itself lives in the Durable Object's sealed-secret table, written only by src/settings/store.ts.
 import { z } from 'zod';
@@ -19,6 +23,11 @@ import { normalizeAddress } from '../core/address';
 import { sha256Hex } from '../core/crypto';
 import { ID_PATTERNS } from '../core/ids';
 import { AccountIdZ, QUOTA_ACTIONS, QUOTA_MAX_DAILY, type QuotaAction } from '../config/schema';
+import { canonicalJson } from './canonical';
+import { FAIL_CLOSED_TOOLS, MAX_TOOLS_SECTION_BYTES, type ToolsItems, type ToolsView } from './tools-doc';
+
+export { canonicalJson, utf8Bytes } from './canonical';
+export type { BuiltinOverride, BuiltinToolName, CategoryToolName, JsonValue, PresetDef, ToolsItems, ToolsView } from './tools-doc';
 
 export const DOC_VERSION = 1;
 /** /^[a-z][a-z0-9-]{1,30}$/ */
@@ -27,14 +36,18 @@ export type AppId = string;
 export type AccountId = string;
 /** minReader: the oldest code version (S2 = 1) that may apply the section. */
 export interface Sec<T> { minReader: number; items: T }
-/** The sections S2 knows. */
-export type SectionName = 'apps' | 'accounts' | 'icloud' | 'policy';
+/** The sections this code knows: S2's four and S3's `tools`. */
+export type SectionName = 'apps' | 'accounts' | 'icloud' | 'policy' | 'tools';
+/** The four sections S2 knows (the ones the config overlay reads; each has a SECTION_MIN_READER entry). */
 export const SECTION_NAMES: readonly SectionName[] = Object.freeze(['apps', 'accounts', 'icloud', 'policy'] as const);
+/** Every section this code knows: SECTION_NAMES and `tools`. */
+export const ALL_SECTION_NAMES: readonly SectionName[] = Object.freeze(['apps', 'accounts', 'icloud', 'policy', 'tools'] as const);
 
 export interface PanelDoc {
   v: 1;
   sections: {
     apps?: Sec<Record<AppId, PanelApp>>; accounts?: Sec<PanelAccount[]>; icloud?: Sec<AccountSwitches>; policy?: Sec<PanelPolicy>;
+    tools?: Sec<ToolsItems>;
   } & Record<string, unknown>;   // unknown sections are kept verbatim on apply and ignored on read
 }
 export type PanelProvider = 'google' | 'microsoft';
@@ -68,7 +81,7 @@ export interface PanelPolicy {
   /** ≤ 100 calendar ids (the CALENDAR_WRITE_SHARED id form, `k1.…`). */
   writableSharedCalendars: string[];
 }
-/** The section versions S2 writes. */
+/** The section versions S2 writes (the `tools` section's is TOOLS_MIN_READER in ./tools-doc, 1 forever). */
 export const SECTION_MIN_READER = { apps: 1, accounts: 1, icloud: 1, policy: 1 } as const;
 /** The settings version this code reads. */
 export const CODE_SETTINGS_VERSION = 1;
@@ -85,6 +98,22 @@ export const MAX_LABEL = 60;
 export const MAX_DOC_BYTES = 1_048_576;
 /** settingsApply's summary limit (C§28): UTF-16 code units. */
 export const MAX_SUMMARY = 1_024;
+const KIB = 1_024;
+/**
+ * S3: the section byte budgets, together MAX_DOC_BYTES. A group's size is the sum of the UTF-8 bytes of the canonical JSON
+ * of each of its sections that is present (shell included). The planner checks them whenever an edit makes a group grow
+ * (a shrinking edit is always allowed) and never on read, so no stored S2 document becomes unreadable; the `tools` budget
+ * is also that section's structural bound on read (MAX_TOOLS_SECTION_BYTES). `web` is S4's section; `mailFilter` is the
+ * mail filter's (a later step; S3 fix pass S-c: 64 KiB of what was the `web` group's 160 KiB, so `web` keeps 96 KiB and the
+ * total stays MAX_DOC_BYTES); S5 names its provider section within the last budget.
+ */
+export const SECTION_BUDGETS: readonly Readonly<{ group: 'settings' | 'tools' | 'web' | 'mailFilter' | 'providers'; sections: readonly string[]; bytes: number }>[] = Object.freeze([
+  Object.freeze({ group: 'settings' as const, sections: Object.freeze(['apps', 'accounts', 'icloud', 'policy']), bytes: 448 * KIB }),
+  Object.freeze({ group: 'tools' as const, sections: Object.freeze(['tools']), bytes: MAX_TOOLS_SECTION_BYTES }),
+  Object.freeze({ group: 'web' as const, sections: Object.freeze(['web']), bytes: 96 * KIB }),
+  Object.freeze({ group: 'mailFilter' as const, sections: Object.freeze(['mailFilter']), bytes: 64 * KIB }),
+  Object.freeze({ group: 'providers' as const, sections: Object.freeze([] as string[]), bytes: 96 * KIB }),
+]);
 /** A panel-entered client secret: 8..512 printable ASCII characters. The one definition is src/core/secrets.ts's (with
  *  secretRefOf, the sealed-secret name); re-exported here for the planner and the panel. */
 export { PANEL_SECRET_RE, secretRefOf } from '../core/secrets';
@@ -99,6 +128,14 @@ export const SETTINGS_PROBLEM_CODES = [
   'settings_no_change', 'edit_invalid', 'app_invalid', 'app_unknown', 'app_in_use', 'app_provider_changed', 'secret_invalid',
   'secret_required', 'account_invalid', 'account_unknown', 'account_duplicate', 'account_reserved', 'account_app_unknown',
   'too_many', 'policy_invalid', 'icloud_invalid', 'undo_unavailable',
+  // S3, the tools section. They name the built-in (`tool`, its default name) or the preset (`preset`), and `field` an
+  // argument key or a member; `reason` is a code. `preset_dropped`: a stored preset that no longer fits its base, dropped
+  // on its own. `section_budget`: an edit that would grow a section group past its budget (SECTION_BUDGETS).
+  'tool_invalid', 'tool_name_taken', 'tool_text_refused', 'preset_invalid', 'preset_unknown', 'preset_dropped', 'section_budget',
+  // S3 fix pass (A-4, B-1): `tool_text_dropped{section:'tools', tool}`: a stored built-in override whose owner text the
+  // screen refuses, or holding a name that is a member of Object.prototype, read without its text (the tool is listed with
+  // its default name and description and keeps its hidden flag). A preset in that case is `preset_dropped`.
+  'tool_text_dropped',
 ] as const;
 export type SettingsProblemCode = (typeof SETTINGS_PROBLEM_CODES)[number];
 export interface SettingsProblem {
@@ -106,6 +143,14 @@ export interface SettingsProblem {
   readonly section?: SectionName;
   readonly account?: AccountId;
   readonly app?: AppId;
+  /** S3: a built-in tool, by its default name. */
+  readonly tool?: string;
+  /** S3: a preset, by its name. */
+  readonly preset?: string;
+  /** S3: an argument key or a member name (an identifier). */
+  readonly field?: string;
+  /** S3: a refusal code (an OwnerTextRefusal of ./tools-doc, or presetProblem's); never text the owner typed. */
+  readonly reason?: string;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -120,6 +165,16 @@ export interface SettingsView {
   readonly accounts: readonly Readonly<PanelAccount>[] | null;
   readonly icloud: Readonly<AccountSwitches> | null;
   readonly policy: Readonly<PanelPolicy> | null;
+  /** S3: null = no tools section (the built-in tools as before); FAIL_CLOSED.tools when present but unreadable. */
+  readonly tools: ToolsView | null;
+  /**
+   * S3 fix pass (S-a), a marker for the rollback guard of a later step: true when the stored document's `sections` has an
+   * own key `mailFilter` (whatever its content: this code never parses it, the unknown-section rule applies), and TRUE
+   * whenever this code cannot know (the document is not a version-1 document; the store is unavailable with no cached
+   * head younger than SETTINGS_CACHE_TTL_MS). False with no document, without such a key, and with PANEL_SETTINGS=off
+   * (the stored document is ignored: the documented break-glass). The tool layer reads it.
+   */
+  readonly mailFilterPresent: boolean;
 }
 
 /**
@@ -141,7 +196,7 @@ export interface SettingsSnapshot {
 // ---------------------------------------------------------------------------------------------
 // Defaults
 
-export const EMPTY_VIEW: SettingsView = Object.freeze({ apps: null, accounts: null, icloud: null, policy: null });
+export const EMPTY_VIEW: SettingsView = Object.freeze({ apps: null, accounts: null, icloud: null, policy: null, tools: null, mailFilterPresent: false });
 /** A new account (and the plan's `account.add` defaults): everything on (owner decision). */
 export const DEFAULT_SWITCHES: Readonly<AccountSwitches> = Object.freeze({
   enabled: true, ops: Object.freeze({ read: true, write: true, send: true }), readOnly: false, draftOnly: false,
@@ -157,6 +212,7 @@ export const FAIL_CLOSED: {
   readonly accounts: readonly Readonly<PanelAccount>[];
   readonly icloud: Readonly<AccountSwitches>;
   readonly policy: Readonly<PanelPolicy>;
+  readonly tools: ToolsView;
 } = Object.freeze({
   apps: Object.freeze({}),
   accounts: Object.freeze([]) as readonly Readonly<PanelAccount>[],
@@ -165,10 +221,13 @@ export const FAIL_CLOSED: {
     outboundAllowlist: Object.freeze([]) as unknown as string[], dailyCaps: Object.freeze(allCapsZero()),
     writableSharedCalendars: Object.freeze([]) as unknown as string[],
   }),
+  tools: FAIL_CLOSED_TOOLS,
 });
-/** Every section fail-closed: the view when the document cannot be read at all, or the store is unavailable with nothing known. */
+/** Every section fail-closed: the view when the document cannot be read at all, or the store is unavailable with nothing
+ *  known (`mailFilterPresent` true: what cannot be known is assumed present). */
 export const ALL_FAIL_CLOSED_VIEW: SettingsView = Object.freeze({
   apps: FAIL_CLOSED.apps, accounts: FAIL_CLOSED.accounts, icloud: FAIL_CLOSED.icloud, policy: FAIL_CLOSED.policy,
+  tools: FAIL_CLOSED.tools, mailFilterPresent: true,
 });
 /** The document with no section (what a first change starts from). */
 export function emptyDoc(): PanelDoc {
@@ -246,29 +305,7 @@ export function secretRefNames(ref: unknown, appId: string): boolean {
 // ---------------------------------------------------------------------------------------------
 // Canonical JSON and the change hash
 
-function canon(v: unknown, depth: number): string {
-  if (depth > 64) throw new RangeError('canonicalJson: too deep');
-  if (v === null || typeof v === 'boolean') return JSON.stringify(v);
-  if (typeof v === 'number') return Number.isFinite(v) ? JSON.stringify(v) : 'null';
-  if (typeof v === 'string') return JSON.stringify(v);
-  if (Array.isArray(v)) return `[${Array.from(v as unknown[], (x) => (x === undefined || typeof x === 'function' ? 'null' : canon(x, depth + 1))).join(',')}]`;
-  if (typeof v === 'object') {
-    const o = v as Record<string, unknown>;
-    const keys = Object.keys(o).filter((k) => o[k] !== undefined && typeof o[k] !== 'function').sort();
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${canon(o[k], depth + 1)}`).join(',')}}`;
-  }
-  return 'null';
-}
-
-/** Sorted keys (code-unit order), no whitespace; `undefined` members are dropped, as JSON.stringify does. */
-export function canonicalJson(v: unknown): string {
-  return canon(v, 0);
-}
-
-/** UTF-8 byte length of `s`. */
-export function utf8Bytes(s: string): number {
-  return new TextEncoder().encode(s).length;
-}
+// canonicalJson (sorted keys, no whitespace) and utf8Bytes are defined in ./canonical and re-exported above.
 
 /**
  * The hash a change is confirmed under (the passkey step-up is bound to it): sha256 hex of the canonical JSON of the base

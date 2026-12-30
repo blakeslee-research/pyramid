@@ -32,6 +32,22 @@
 // compare, per account and globally, each level's OWN policy as configured (read-only, draft-only, its own allowlist as a
 // list in its own right, not only after intersection with the global list, and its own caps), and the panel's iCloud
 // switches as stored (a missing section = everything on). So a panel entry a deployment ceiling keeps out is 'widen'.
+//
+// THE TOOLS SECTION (S3). The edits tool.set, preset.put and preset.remove. The planner normalises (an override equal to
+// the default becomes absent, an empty override entry is deleted, a section with nothing left is removed, `blocked` is
+// sorted), keeps formerNames (a renamed tool's or preset's previous current name, unless it was the built-in default;
+// the newest 4; a name chosen again is taken out of every list) and checks every bound of src/settings/tools-doc.ts, the
+// name rules, the owner-text screen and presetProblem (src/gateway/tool-catalog.ts). Summaries name identifiers only,
+// never a description. The classifier adds the tool model (toolsNarrower): restricting is only hiding, removing a preset
+// and restoring a default; everything else in the section needs the passkey. Every edit except an undo is also held to
+// the section byte budgets (SECTION_BUDGETS) when it makes a group grow.
+// S3 fix pass: entries the read-time parse DROPPED (a preset that no longer fits, owner text the screen refuses, a name
+// that is a member of Object.prototype) are carried over verbatim by every tools edit and their names stay reserved
+// (A-3); preset.remove also removes a dropped preset (C-1); a tool.set of a built-in whose text was dropped replaces that
+// text. The classifier also requires the stored tool content this code does not apply to be kept (droppedContentKept,
+// A-1): an unreadable section may not change at all, and every entry `next` drops must be stored in `cur` verbatim.
+// The only gateway modules this file imports are src/gateway/accounts.ts (visibleBindings) and
+// src/gateway/tool-catalog.ts (catalogTool and presetProblem, called at plan time, never at load).
 import { normalizeAddress } from '../core/address';
 import { baseConfigOf, FAMILIES, withSettings, type Config, type Family } from '../core/config';
 import type { Env } from '../core/env';
@@ -40,14 +56,20 @@ import type { SettingsRevision } from '../core/state';
 import { getGatewayConfigFor } from '../config/load';
 import { isPanelOAuthApp, type GatewayConfig, type GatewayOAuthApp, type GatewayPolicy } from '../config/schema';
 import { visibleBindings } from '../gateway/accounts';
+import { catalogTool, presetProblem } from '../gateway/tool-catalog';
 import {
-  AccountSwitchesZ, AppIdZ, DEFAULT_SWITCHES, ICLOUD_ACCOUNT, MAX_ACCOUNTS, MAX_APPS, MAX_DOC_BYTES, MAX_SUMMARY, PANEL_SECRET_RE,
-  PanelAccountZ, PanelPolicyZ, SECTION_MIN_READER, SECTION_NAMES,
+  ALL_SECTION_NAMES, AccountSwitchesZ, AppIdZ, DEFAULT_SWITCHES, ICLOUD_ACCOUNT, MAX_ACCOUNTS, MAX_APPS, MAX_DOC_BYTES, MAX_SUMMARY,
+  PANEL_SECRET_RE, PanelAccountZ, PanelPolicyZ, SECTION_BUDGETS, SECTION_MIN_READER,
   canonicalJson, changeHash, emptyDoc, isMicrosoftAuthority, isPlainLabel, plainText, secretDigest, secretRefOf, utf8Bytes,
   type AccountId, type AccountSwitches, type AppId, type PanelAccount, type PanelApp, type PanelDoc, type PanelPolicy,
   type SectionName, type SettingsProblem, type SettingsProblemCode, type SettingsSnapshot,
 } from './doc';
-import { isPlainObject, validateDoc, type ValidatedDoc } from './validate';
+import {
+  BUILTIN_TOOL_NAMES, MAX_FORMER_NAMES, MAX_PRESETS, TOOLS_MIN_READER, isBuiltinToolName, isCategoryToolName, isToolName,
+  presetShapeProblem, toolDescriptionProblem,
+  type BuiltinOverride, type BuiltinToolName, type CategoryToolName, type JsonValue, type PresetDef, type ToolsItems, type ToolsView,
+} from './tools-doc';
+import { droppedTools, isPlainObject, validateDoc, type ValidatedDoc } from './validate';
 
 export type SettingsEdit =
   | { kind: 'app.put'; id: AppId; app: Omit<PanelApp, 'secretRef'>; secret?: string }       // secret write-only
@@ -57,7 +79,13 @@ export type SettingsEdit =
   | { kind: 'account.remove'; id: AccountId }
   | { kind: 'icloud.set'; switches: AccountSwitches }
   | { kind: 'policy.set'; patch: Partial<PanelPolicy> }
-  | { kind: 'undo'; rev: number };                                                            // apply the doc as it was before rev
+  | { kind: 'undo'; rev: number }                                                             // apply the doc as it was before rev
+  // S3, the tools section. tool.set: a member left out is unchanged, null restores the default, `hidden: false` shows the
+  // tool again. preset.put: `previous` absent creates `name` (refused when the name is taken); `previous === name`
+  // changes that preset; another `previous` renames it to `name` (and changes it).
+  | { kind: 'tool.set'; base: BuiltinToolName; name?: string | null; description?: string | null; hidden?: boolean }  // null = restore default
+  | { kind: 'preset.put'; name: string; previous?: string; preset: Omit<PresetDef, 'formerNames'> }               // previous = rename
+  | { kind: 'preset.remove'; name: string };
 
 export interface PlannedChange {
   base: number; next: PanelDoc; summary: string; direction: 'narrow' | 'widen';
@@ -78,8 +106,9 @@ function cloneDoc(d: PanelDoc): PanelDoc {
 }
 
 function setSection(doc: PanelDoc, name: SectionName, items: unknown): void {
+  const minReader = name === 'tools' ? TOOLS_MIN_READER : SECTION_MIN_READER[name];
   Object.defineProperty(doc.sections, name, {
-    value: { minReader: SECTION_MIN_READER[name], items }, enumerable: true, writable: true, configurable: true,
+    value: { minReader, items }, enumerable: true, writable: true, configurable: true,
   });
 }
 
@@ -121,6 +150,271 @@ function normalizeList(raw: unknown): string[] | null {
 function dedupe(raw: unknown): string[] | null {
   if (!Array.isArray(raw) || !Array.from(raw as unknown[]).every((x) => typeof x === 'string')) return null;
   return [...new Set(raw as string[])];
+}
+
+// ---------------------------------------------------------------------------------------------
+// The tools section (S3): working copy, names, formerNames
+
+/**
+ * S3 fix pass (A-3, A-4, C-1): the stored entries the read-time parse DROPPED (droppedTools: presets by name, built-ins
+ * whose stored text was dropped by their default name), as stored (deep copies of the raw JSON), so a tools edit carries
+ * them over verbatim instead of erasing them; their names (carriedNames: a preset's name, a built-in's stored name, every
+ * former name of either) no rename or new preset may take, because the whole stored section's names are checked on read
+ * and taking one would make the section unreadable. Empty unless the stored tools section is readable.
+ */
+interface Carried { builtin: Record<string, unknown>; presets: Record<string, unknown> }
+
+function storedToolsGroups(doc: PanelDoc | null): { builtin: Record<string, unknown>; presets: Record<string, unknown> } | null {
+  if (doc === null || !isPlainObject(doc.sections) || !Object.hasOwn(doc.sections, 'tools')) return null;
+  const sec = doc.sections.tools as unknown;
+  if (!isPlainObject(sec)) return null;
+  const items: unknown = sec.items;
+  if (!isPlainObject(items)) return null;
+  const builtin: unknown = items.builtin;
+  const presets: unknown = items.presets;
+  return isPlainObject(builtin) && isPlainObject(presets) ? { builtin, presets } : null;
+}
+
+function carriedOf(cur: ValidatedDoc): Carried {
+  const out: Carried = { builtin: Object.create(null) as Record<string, unknown>, presets: Object.create(null) as Record<string, unknown> };
+  if (sectionState(cur, 'tools') !== 'readable') return out;
+  const raw = storedToolsGroups(cur.doc);
+  if (raw === null) return out;
+  const d = droppedTools(cur);
+  for (const b of d.builtins) if (Object.hasOwn(raw.builtin, b)) out.builtin[b] = JSON.parse(canonicalJson(raw.builtin[b])) as unknown;
+  for (const n of d.presets) if (Object.hasOwn(raw.presets, n)) out.presets[n] = JSON.parse(canonicalJson(raw.presets[n])) as unknown;
+  return out;
+}
+
+/** The names the carried entries hold (see Carried). */
+function carriedNames(c: Carried): Set<string> {
+  const out = new Set<string>();
+  const formers = (e: unknown): void => {
+    if (isPlainObject(e) && Array.isArray(e.formerNames)) for (const x of Array.from(e.formerNames as unknown[])) if (typeof x === 'string') out.add(x);
+  };
+  for (const b of Object.keys(c.builtin)) {
+    const e = c.builtin[b];
+    if (isPlainObject(e) && typeof e.name === 'string') out.add(e.name);
+    formers(e);
+  }
+  for (const n of Object.keys(c.presets)) { out.add(n); formers(c.presets[n]); }
+  return out;
+}
+
+/** A mutable copy of the readable tools view (null-prototype maps), or an empty one when the section is missing. A stored
+ *  entry the validator dropped is not in the view: putTools carries it over (Carried), never erases it. */
+function toolsWorkingCopy(view: ToolsView | null): ToolsItems {
+  const builtin = Object.create(null) as ToolsItems['builtin'];
+  const presets = Object.create(null) as ToolsItems['presets'];
+  if (view !== null) {
+    for (const b of Object.keys(view.builtin)) {
+      const o = view.builtin[b as BuiltinToolName]!;
+      builtin[b as BuiltinToolName] = { ...o, ...(o.formerNames !== undefined ? { formerNames: [...o.formerNames] } : {}) };
+    }
+    for (const n of Object.keys(view.presets)) {
+      const p = view.presets[n]!;
+      presets[n] = {
+        base: p.base, description: p.description, fixed: JSON.parse(canonicalJson(p.fixed)) as Record<string, JsonValue>,
+        blocked: [...p.blocked], ...(p.formerNames !== undefined ? { formerNames: [...p.formerNames] } : {}),
+      };
+    }
+  }
+  return { builtin, presets };
+}
+
+/** Every current name: each built-in's (its override's name, else its default), except `exceptBuiltin`'s, and each preset's
+ *  name, except `exceptPreset`. */
+function currentNames(items: ToolsItems, exceptBuiltin?: BuiltinToolName, exceptPreset?: string): Set<string> {
+  const out = new Set<string>();
+  for (const b of BUILTIN_TOOL_NAMES) {
+    if (b === exceptBuiltin) continue;
+    out.add((Object.hasOwn(items.builtin, b) ? items.builtin[b]?.name : undefined) ?? b);
+  }
+  for (const n of Object.keys(items.presets)) if (n !== exceptPreset) out.add(n);
+  return out;
+}
+
+/** `name` taken out of every formerNames list (a name the owner chooses again is current, never former). */
+function takeName(items: ToolsItems, name: string): void {
+  const strip = (e: { formerNames?: string[] }): void => {
+    if (e.formerNames === undefined) return;
+    const l = e.formerNames.filter((x) => x !== name);
+    if (l.length === 0) delete e.formerNames;
+    else e.formerNames = l;
+  };
+  for (const b of Object.keys(items.builtin)) strip(items.builtin[b as BuiltinToolName]!);
+  for (const n of Object.keys(items.presets)) strip(items.presets[n]!);
+}
+
+/** `list` with `old` added as the newest former name (the newest MAX_FORMER_NAMES kept). */
+function retire(list: readonly string[] | undefined, old: string): string[] {
+  return [...(list ?? []).filter((x) => x !== old), old].slice(-MAX_FORMER_NAMES);
+}
+
+/** Writes `items` as the tools section of `doc`, with the carried (dropped) entries put back verbatim (A-3: a built-in's
+ *  carried entry replaces its view entry, which holds only the same hidden flag); a section with no override and no preset
+ *  is removed (the identity). */
+function putTools(doc: PanelDoc, items: ToolsItems, carried: Carried): void {
+  for (const b of Object.keys(items.builtin)) {
+    const o = items.builtin[b as BuiltinToolName]!;
+    if (o.formerNames !== undefined && o.formerNames.length === 0) delete o.formerNames;
+    if (Object.keys(o).length === 0) delete items.builtin[b as BuiltinToolName];
+  }
+  const builtin: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const b of Object.keys(items.builtin)) builtin[b] = items.builtin[b as BuiltinToolName];
+  for (const b of Object.keys(carried.builtin)) builtin[b] = carried.builtin[b];
+  const presets: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const n of Object.keys(items.presets)) presets[n] = items.presets[n];
+  for (const n of Object.keys(carried.presets)) presets[n] = carried.presets[n];
+  if (Object.keys(builtin).length === 0 && Object.keys(presets).length === 0) {
+    delete (doc.sections as Record<string, unknown>).tools;
+    return;
+  }
+  // Plain JSON objects in the document (JSON.parse makes every key, `constructor` included, an own data property).
+  setSection(doc, 'tools', JSON.parse(canonicalJson({ builtin, presets })) as ToolsItems);
+}
+
+/** The default description of a built-in tool (the catalogue's), or undefined when the code has none. */
+function defaultDescription(base: BuiltinToolName): string | undefined {
+  try {
+    return catalogTool(base)?.description;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A preset's judged content (formerNames left out; blocked as a sorted list). */
+function presetCore(p: Readonly<PresetDef>): unknown {
+  return { base: p.base, description: p.description, fixed: p.fixed, blocked: [...p.blocked].sort() };
+}
+
+function toolSet(cur: ValidatedDoc, next: PanelDoc, edit: Extract<SettingsEdit, { kind: 'tool.set' }>, carried: Carried): { summary: string } | Refused {
+  const e = edit as unknown as Record<string, unknown>;
+  if (!isBuiltinToolName(e.base)) return refuse('tool_invalid', { section: 'tools' });
+  const b = e.base as BuiltinToolName;
+  const f = { section: 'tools' as const, tool: b };
+  for (const k of Object.keys(e)) if (!['kind', 'base', 'name', 'description', 'hidden'].includes(k)) return refuse('tool_invalid', { ...f, field: k });
+  const given = (k: string): boolean => Object.hasOwn(e, k) && e[k] !== undefined;
+  if (!given('name') && !given('description') && !given('hidden')) return refuse('tool_invalid', f);
+  const items = toolsWorkingCopy(cur.view.tools);
+  const o: BuiltinOverride = Object.hasOwn(items.builtin, b) ? items.builtin[b]! : {};
+  const parts: string[] = [];
+  // A-4: a built-in whose stored text was dropped on read is edited from what the panel shows (its default text and its
+  // hidden flag): the edit replaces the stored text, so the carried entry goes (and its names are free again).
+  if (Object.hasOwn(carried.builtin, b)) {
+    delete carried.builtin[b];
+    parts.push('refused stored text removed');
+  }
+  const reserved = carriedNames(carried);
+  if (given('name')) {
+    const wanted = e.name === null ? b : e.name;
+    if (!isToolName(wanted)) return refuse('tool_invalid', { ...f, field: 'name' });
+    if (wanted !== b && isBuiltinToolName(wanted)) return refuse('tool_name_taken', { ...f, field: 'name' });
+    const old = o.name ?? b;
+    if (wanted !== old) {
+      if (currentNames(items, b).has(wanted) || reserved.has(wanted)) return refuse('tool_name_taken', { ...f, field: 'name' });
+      if (old !== b) o.formerNames = retire(o.formerNames, old);
+      items.builtin[b] = o;
+      takeName(items, wanted);
+      if (wanted === b) delete o.name;
+      else o.name = wanted;
+      parts.push(wanted === b ? 'name restored' : `renamed to ${wanted}`);
+    }
+  }
+  if (given('description')) {
+    const d = e.description;
+    if (d === null || (typeof d === 'string' && d === defaultDescription(b))) {
+      if (o.description !== undefined) { delete o.description; parts.push('description restored'); }
+    } else {
+      const why = toolDescriptionProblem(d);
+      if (why !== null) return refuse('tool_text_refused', { ...f, field: 'description', reason: why });
+      if (d !== o.description) { o.description = d as string; parts.push('description changed'); }
+    }
+  }
+  if (given('hidden')) {
+    if (typeof e.hidden !== 'boolean') return refuse('tool_invalid', { ...f, field: 'hidden' });
+    if (e.hidden && o.hidden !== true) { o.hidden = true; parts.push('hidden'); }
+    else if (!e.hidden && o.hidden === true) { delete o.hidden; parts.push('shown'); }
+  }
+  items.builtin[b] = o;
+  putTools(next, items, carried);
+  return { summary: `Tool ${b} ${parts.length > 0 ? parts.join(', ') : 'unchanged'}` };
+}
+
+function presetPut(cur: ValidatedDoc, next: PanelDoc, edit: Extract<SettingsEdit, { kind: 'preset.put' }>, carried: Carried): { summary: string } | Refused {
+  const e = edit as unknown as Record<string, unknown>;
+  for (const k of Object.keys(e)) if (!['kind', 'name', 'previous', 'preset'].includes(k)) return refuse('preset_invalid', { section: 'tools', field: k });
+  const name = e.name;
+  if (!isToolName(name)) return refuse('preset_invalid', { section: 'tools', field: 'name' });
+  const f = { section: 'tools' as const, preset: name };
+  if (isBuiltinToolName(name)) return refuse('tool_name_taken', { ...f, field: 'name' });
+  const items = toolsWorkingCopy(cur.view.tools);
+  const prev = e.previous;
+  let old: PresetDef | undefined;
+  if (prev === undefined) {
+    if (Object.hasOwn(items.presets, name)) return refuse('tool_name_taken', { ...f, field: 'name' });
+  } else {
+    // A dropped preset is not edited (it is not in the view): remove it (preset.remove), then create one.
+    if (typeof prev !== 'string' || !Object.hasOwn(items.presets, prev)) return refuse('preset_unknown', { section: 'tools' });
+    old = items.presets[prev];
+  }
+  // A-3: a dropped entry's names stay reserved (carriedNames).
+  if (name !== prev && (currentNames(items, undefined, typeof prev === 'string' ? prev : undefined).has(name) || carriedNames(carried).has(name))) {
+    return refuse('tool_name_taken', { ...f, field: 'name' });
+  }
+  // Dropped presets are still stored, so they count towards MAX_PRESETS.
+  if (old === undefined && Object.keys(items.presets).length + Object.keys(carried.presets).length >= MAX_PRESETS) return refuse('too_many', { section: 'tools' });
+  const p = e.preset;
+  if (!isPlainObject(p)) return refuse('preset_invalid', f);
+  for (const k of Object.keys(p)) if (!['base', 'description', 'fixed', 'blocked'].includes(k)) return refuse('preset_invalid', { ...f, field: k });
+  if (!isCategoryToolName(p.base)) return refuse('preset_invalid', { ...f, field: 'base' });
+  const why = toolDescriptionProblem(p.description);
+  if (why !== null) return refuse('tool_text_refused', { ...f, field: 'description', reason: why });
+  const fixedRaw = p.fixed === undefined ? {} : p.fixed;
+  const blockedRaw = p.blocked === undefined ? [] : p.blocked;
+  const shape = presetShapeProblem(fixedRaw, blockedRaw);
+  if (shape !== null) return refuse('preset_invalid', { ...f, ...(shape.field !== '' ? { field: shape.field } : {}), reason: 'shape' });
+  const semantic = presetProblem(p.base, fixedRaw, blockedRaw);
+  if (semantic !== null) return refuse('preset_invalid', { ...f, ...(semantic.field !== '' ? { field: semantic.field } : {}), reason: semantic.reason });
+  const def: PresetDef = {
+    base: p.base as CategoryToolName, description: p.description as string,
+    fixed: JSON.parse(canonicalJson(fixedRaw)) as Record<string, JsonValue>,
+    blocked: [...(blockedRaw as string[])].sort(),
+  };
+  let former = old?.formerNames;
+  if (typeof prev === 'string' && prev !== name) {
+    former = retire(former, prev);
+    delete items.presets[prev];
+  }
+  if (former !== undefined && former.length > 0) def.formerNames = [...former];
+  items.presets[name] = def;
+  takeName(items, name);
+  putTools(next, items, carried);
+  if (old === undefined) return { summary: `Preset ${name} added (based on ${def.base})` };
+  const changed = canonicalJson(presetCore(old)) !== canonicalJson(presetCore(def));
+  if (typeof prev === 'string' && prev !== name) return { summary: `Preset ${prev} renamed to ${name}${changed ? ', changed' : ''}` };
+  return { summary: `Preset ${name} ${changed ? 'changed' : 'unchanged'}` };
+}
+
+/**
+ * preset.remove: a preset of the view, or (C-1) a DROPPED preset, one still stored but left out of the view (named by
+ * `preset_dropped`; its name need not be a valid tool name, e.g. `constructor`). Either is removed from storage. The
+ * classifier judges it like any change: a removal that only takes presets out of the stored section is narrow
+ * (droppedContentKept, toolsNarrower).
+ */
+function presetRemove(cur: ValidatedDoc, next: PanelDoc, edit: Extract<SettingsEdit, { kind: 'preset.remove' }>, carried: Carried): { summary: string } | Refused {
+  const name = (edit as unknown as Record<string, unknown>).name;
+  const items = toolsWorkingCopy(cur.view.tools);
+  if (typeof name !== 'string') return refuse('preset_unknown', { section: 'tools' });
+  if (Object.hasOwn(items.presets, name)) {
+    delete items.presets[name];
+    putTools(next, items, carried);
+    return { summary: `Preset ${name} removed` };
+  }
+  if (!Object.hasOwn(carried.presets, name)) return refuse('preset_unknown', { section: 'tools' });
+  delete carried.presets[name];
+  putTools(next, items, carried);
+  return { summary: `Preset ${name} removed (it was not shown to Claude)` };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -288,6 +582,20 @@ async function applyEdit(cur: ValidatedDoc, curDoc: PanelDoc, curRev: number, ed
       const fields = Object.keys(patch).map((k) => (Object.hasOwn(POLICY_FIELD_WORDS, k) ? POLICY_FIELD_WORDS[k]! : k)).sort().join(', ');
       return { next, touched, summary: plainText(`Change the policy: ${fields}`), secretPuts: [], undoOf: null };
     }
+    case 'tool.set':
+    case 'preset.put':
+    case 'preset.remove': {
+      // An unreadable tools section is never overwritten (undo is the way out).
+      const blocked = need('tools');
+      if (blocked !== null) return blocked;
+      // A-3: the entries the read-time parse dropped are carried over verbatim (removable with preset.remove).
+      const carried = carriedOf(cur);
+      const r = edit.kind === 'tool.set' ? toolSet(cur, next, edit, carried)
+        : edit.kind === 'preset.put' ? presetPut(cur, next, edit, carried) : presetRemove(cur, next, edit, carried);
+      if ('refused' in r) return r;
+      touched.add('tools');
+      return { next, touched, summary: r.summary, secretPuts: [], undoOf: null };
+    }
     case 'undo': {
       const rev = edit.rev;
       if (typeof rev !== 'number' || !Number.isInteger(rev) || rev < 1 || rev > curRev) return refuse('undo_unavailable');
@@ -323,9 +631,12 @@ function stripUndefined(o: Record<string, unknown>): Record<string, unknown> {
 // ---------------------------------------------------------------------------------------------
 // Document paths
 
-const KNOWN: ReadonlySet<string> = new Set(SECTION_NAMES);
+const KNOWN: ReadonlySet<string> = new Set(ALL_SECTION_NAMES);
 
-/** The document flattened to path → canonical value (accounts keyed by id; ops and daily caps one path per key). */
+/**
+ * The document flattened to path → canonical value (accounts keyed by id; ops and daily caps one path per key). S3: the
+ * tools section as `tools/builtin/<base>/<member>` and `tools/presets/<name>/<member>` (and `tools/minReader`).
+ */
 export function flattenDoc(doc: PanelDoc): Map<string, string> {
   const out = new Map<string, string>();
   const put = (p: string, v: unknown): void => { out.set(p, canonicalJson(v)); };
@@ -354,6 +665,14 @@ export function flattenDoc(doc: PanelDoc): Map<string, string> {
       }
     } else if ((name === 'icloud' || name === 'policy') && isPlainObject(items)) {
       nested(name, items);
+    } else if (name === 'tools' && isPlainObject(items) && isPlainObject(items.builtin) && isPlainObject(items.presets)
+      && Object.keys(items).every((k) => k === 'builtin' || k === 'presets')) {
+      for (const group of ['builtin', 'presets'] as const) {
+        for (const [id, entry] of Object.entries(items[group] as Record<string, unknown>)) {
+          if (isPlainObject(entry)) for (const [k, v] of Object.entries(entry)) put(`tools/${group}/${id}/${k}`, v);
+          else put(`tools/${group}/${id}`, entry);
+        }
+      }
     } else {
       put(`${name}/items`, items);
     }
@@ -408,6 +727,8 @@ function pathsAllowNarrow(a: ReadonlyMap<string, string>, b: ReadonlyMap<string,
     }
     if (section === 'icloud' && parts.length >= 2 && NARROW_ICLOUD_FIELD.test(parts.slice(1).join('/'))) continue;
     if (section === 'policy' && parts.length >= 2 && NARROW_POLICY_FIELD.test(parts.slice(1).join('/'))) continue;
+    // S3: every tools path other than minReader (above) is judged by the tool model (toolsNarrower).
+    if (section === 'tools' && parts.length >= 2) continue;
     return false;
   }
   return true;
@@ -534,6 +855,8 @@ export function latentDoc(v: ValidatedDoc, base: Config): ValidatedDoc {
       accounts: view.accounts === null ? null : view.accounts.map((a) => ({ ...a, enabled: true })),
       icloud: view.icloud === null ? null : { ...view.icloud, enabled: true },
       policy,
+      tools: view.tools,
+      mailFilterPresent: view.mailFilterPresent,
     },
   };
 }
@@ -654,8 +977,90 @@ export function modelNarrower(a: EffectiveModel, b: EffectiveModel): boolean {
 }
 
 /**
+ * THE TOOL MODEL (S3). Whether the tools view `b` (next) lets the model do or read nothing that `a` (cur) does not,
+ * compared at document level and ignoring availability: this is the LATENT tool model (every hidden flag and every
+ * switch on), so it is also the effective one. A null view is the identity (nothing hidden, every default, no preset);
+ * FAIL_CLOSED_TOOLS hides every built-in. True only if ALL of:
+ *  1. hiding only grows: every built-in hidden in `a` is hidden in `b`;
+ *  2. owner text only stays or is withdrawn, hidden or not: for EVERY built-in (hidden ones included), `b`'s current
+ *     name is `a`'s current name or the default, and `b`'s description is `a`'s owner description or the default;
+ *  3. presets only disappear: every preset of `b` is in `a` under the same name with a canonically equal
+ *     {base, description, fixed, blocked} (so creating or changing a preset, even narrower, is not narrowing, nor is
+ *     adding one to a hidden base);
+ *  4. formerNames are ignored (they only ever produce an error answer).
+ * So hiding a tool, removing a preset, restoring a default name or description (hidden or not), and hiding the base of an
+ * existing preset are narrowing; un-hiding, any new or changed name or description (hidden or not) and any created or
+ * changed preset are not.
+ */
+export function toolsNarrower(a: ToolsView | null, b: ToolsView | null): boolean {
+  const overrideOf = (v: ToolsView | null, t: BuiltinToolName): Readonly<BuiltinOverride> | undefined =>
+    (v !== null && Object.hasOwn(v.builtin, t) ? v.builtin[t] : undefined);
+  for (const t of BUILTIN_TOOL_NAMES) {
+    const oa = overrideOf(a, t);
+    const ob = overrideOf(b, t);
+    if (oa?.hidden === true && ob?.hidden !== true) return false;
+    const nameA = oa?.name ?? t;
+    const nameB = ob?.name ?? t;
+    if (nameB !== nameA && nameB !== t) return false;
+    if (ob?.description !== undefined && ob.description !== oa?.description) return false;
+  }
+  if (b !== null) {
+    for (const n of Object.keys(b.presets)) {
+      const pa = a !== null && Object.hasOwn(a.presets, n) ? a.presets[n] : undefined;
+      if (pa === undefined) return false;
+      if (canonicalJson(presetCore(pa)) !== canonicalJson(presetCore(b.presets[n]!))) return false;
+    }
+  }
+  return true;
+}
+
+/** The raw stored entry `group`/`key` of the tools section of `doc` as canonical JSON, or undefined when there is none. */
+function storedToolsEntry(doc: PanelDoc, group: 'builtin' | 'presets', key: string): string | undefined {
+  const g = storedToolsGroups(doc);
+  if (g === null) return undefined;
+  const m = group === 'builtin' ? g.builtin : g.presets;
+  return Object.hasOwn(m, key) ? canonicalJson(m[key]) : undefined;
+}
+
+/**
+ * THE STORED (LATENT) TOOL CONTENT (S3 fix pass, A-1, A-4, C-1). The tool model (toolsNarrower) compares what THIS code
+ * applies, and two documents can apply the same while storing different content this code does not read: an unreadable
+ * section (FAIL_CLOSED_TOOLS whatever it holds), a dropped preset, a built-in's dropped text. Another code version (a
+ * later step rolled forward, or this step after a screen tightening rolled back) may read that content, so a change may
+ * only be narrow if it brings in no such content. The rule, exactly: when the canonical JSON of the stored tools section
+ * (a missing section counts as its own value) is the same on both sides, it holds; otherwise
+ *  1. if either side's tools section is present but unreadable (the view's failClosed flag) it fails: widen;
+ *  2. it fails (widen) unless EVERY entry `next` drops on read (droppedTools: each `preset_dropped` preset, each
+ *     `tool_text_dropped` built-in) is stored in `cur`, at the same place (presets/<name>, builtin/<base>), with
+ *     canonically equal raw JSON.
+ * So the content of a dropped entry can never be changed, added or swapped without the passkey (two dropped copies of one
+ * preset, or two different unreadable sections, look the same to this code: rule 2 and rule 1), while a change that keeps
+ * every dropped entry verbatim (hiding a tool while a dropped preset is stored) or only takes dropped entries away
+ * (removing a dropped preset, C-1: the stored section then loses entries and gains nothing, which is a strict subset) is
+ * judged by the rest of the classifier as before: every LIVE entry still goes through toolsNarrower.
+ */
+export function droppedContentKept(cur: ValidatedDoc, next: ValidatedDoc): boolean {
+  if (cur.doc === null || next.doc === null) return false;
+  const stored = (d: PanelDoc): string | null => (Object.hasOwn(d.sections, 'tools') ? canonicalJson(d.sections.tools) : null);
+  if (stored(cur.doc) === stored(next.doc)) return true;
+  if (cur.view.tools?.failClosed === true || next.view.tools?.failClosed === true) return false;
+  const d = droppedTools(next);
+  for (const n of d.presets) {
+    const b = storedToolsEntry(next.doc, 'presets', n);
+    if (b === undefined || b !== storedToolsEntry(cur.doc, 'presets', n)) return false;
+  }
+  for (const t of d.builtins) {
+    const b = storedToolsEntry(next.doc, 'builtin', t);
+    if (b === undefined || b !== storedToolsEntry(cur.doc, 'builtin', t)) return false;
+  }
+  return true;
+}
+
+/**
  * The classifier (see the header): 'narrow' only when provably narrower on the effective model AND on the latent model
- * (every account and iCloud switched on, every deployment ceiling lifted); any doubt or failure is 'widen'.
+ * (every account and iCloud switched on, every deployment ceiling lifted), and (S3) on the tool model (toolsNarrower,
+ * which is latent by construction; nothing in Config reads the tools section, so a tools edit leaves the other models
+ * unchanged) and on the stored tool content (droppedContentKept); any doubt or failure is 'widen'.
  */
 export function classifyChange(env: Env, base: Config, cur: ValidatedDoc, next: ValidatedDoc): 'narrow' | 'widen' {
   try {
@@ -663,6 +1068,8 @@ export function classifyChange(env: Env, base: Config, cur: ValidatedDoc, next: 
     if (!pathsAllowNarrow(flattenDoc(cur.doc), flattenDoc(next.doc))) return 'widen';
     const known = new Set(cur.problems.map((p) => canonicalJson(p)));
     if (next.problems.some((p) => !known.has(canonicalJson(p)))) return 'widen';
+    if (!droppedContentKept(cur, next)) return 'widen';
+    if (!toolsNarrower(cur.view.tools, next.view.tools)) return 'widen';
     const a = effectiveModel(env, base, cur);
     const b = effectiveModel(env, base, next);
     if (a === null || b === null) return 'widen';
@@ -675,6 +1082,32 @@ export function classifyChange(env: Env, base: Config, cur: ValidatedDoc, next: 
   } catch {
     return 'widen';
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Section budgets (S3)
+
+/** UTF-8 bytes of the canonical JSON of each section of `names` present in `doc`, summed. */
+export function groupBytes(doc: PanelDoc, names: readonly string[]): number {
+  let n = 0;
+  for (const s of names) if (Object.hasOwn(doc.sections, s)) n += utf8Bytes(canonicalJson(doc.sections[s]));
+  return n;
+}
+
+/**
+ * The first budget (SECTION_BUDGETS) that `next` exceeds while growing it beyond `cur`, as a `section_budget` problem
+ * (naming the section of the group the edit touched), or null. A group that shrinks or stays is always allowed, so a
+ * stored S2 document over a budget stays editable downwards and never becomes unreadable.
+ */
+export function budgetProblem(cur: PanelDoc, next: PanelDoc, touched: ReadonlySet<SectionName>): SettingsProblem | null {
+  for (const g of SECTION_BUDGETS) {
+    if (g.sections.length === 0) continue;
+    const after = groupBytes(next, g.sections);
+    if (after <= g.bytes || after <= groupBytes(cur, g.sections)) continue;
+    const section = g.sections.find((s): s is SectionName => touched.has(s as SectionName));
+    return section !== undefined ? { code: 'section_budget', section } : { code: 'section_budget' };
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -704,10 +1137,19 @@ export async function planChange(cur: SettingsSnapshot, edit: SettingsEdit, env:
     const curForEdit = curDoc === null ? { ...curValid, doc: null } : curValid;
     const edited = await applyEdit(curValid, curDoc ?? emptyDoc(), cur.rev, edit, base, prior);
     if ('refused' in edited) return edited;
+    if (edited.undoOf === null) {
+      const over = budgetProblem(curDoc ?? emptyDoc(), edited.next, edited.touched);
+      if (over !== null) return { refused: Object.freeze([over]) };
+    }
     const nextValid = validateDoc(edited.next);
     if (nextValid.doc === null) return refuse('settings_doc_invalid');
-    const problems = nextValid.problems.filter((p) => (p.section !== undefined && edited.touched.has(p.section))
-      || (p.code === 'account_app_unknown' && (edited.touched.has('apps') || edited.touched.has('accounts'))));
+    // A-3: a dropped tools entry carried over verbatim keeps its problem (`preset_dropped`, `tool_text_dropped`); one that
+    // the current document already has is not a refusal (any new one is).
+    const carriedProblems = new Set(curValid.problems.filter((p) => p.code === 'preset_dropped' || p.code === 'tool_text_dropped')
+      .map((p) => canonicalJson(p)));
+    const problems = nextValid.problems.filter((p) => ((p.section !== undefined && edited.touched.has(p.section))
+      || (p.code === 'account_app_unknown' && (edited.touched.has('apps') || edited.touched.has('accounts'))))
+      && !carriedProblems.has(canonicalJson(p)));
     if (problems.length > 0) return { refused: Object.freeze(problems) };
 
     const text = canonicalJson(edited.next);

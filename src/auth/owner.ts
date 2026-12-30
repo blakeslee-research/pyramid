@@ -29,6 +29,9 @@ import {
 } from '../core/state';
 import { bindingStatusesWith, visibleBindings, type BindingStatus, type StatusReads, type VisibleBinding } from '../gateway/accounts';
 import { isStateMethodMissing } from '../gateway/account-state';
+import { previewEntry, toolSurface, type SurfaceEntry } from '../gateway/surface';
+import { catalogTool, fixableKeys } from '../gateway/tool-catalog';
+import { presetTargetProblem } from '../gateway/tools';
 import { forgetAccessTokens, revokeStoredLink } from '../gateway/oauth/access';
 import { grantExceeds, linkRedirectUri, requestedScopes, scopeAbilities, type OAuthApp } from '../gateway/oauth/providers';
 import {
@@ -39,7 +42,10 @@ import {
 import { capLabel } from './pages/layout';
 import { changedPathsOf, flattenDoc, planChange, type PlannedChange, type SettingsEdit } from '../settings/plan';
 import { applyChange, forgetUnusedSecrets, isUndoable, loadSettings, undoPrior, unusedSecretNames } from '../settings/store';
-import { validateDoc } from '../settings/validate';
+import {
+  BUILTIN_TOOLS, TOOL_NAME_RE, TOOLS_MIN_READER, isBuiltinToolName, isCategoryToolName, type BuiltinToolName, type CategoryToolName, type ToolsView,
+} from '../settings/tools-doc';
+import { droppedTools, validateDoc } from '../settings/validate';
 import { linkCallback, linkFinish, linkStart } from './link-account';
 import { parseStepUpField, stepUpOptions, stepUpProof, type StepUpProof } from './stepup';
 import { sha256Hex } from '../core/crypto';
@@ -51,14 +57,17 @@ import {
 } from './edge';
 import { ipKey } from './ip';
 import {
-  MISSING_SCOPE_TEXT, NOTICES, NOT_SIGNED_IN_TEXT, SIGN_IN_AGAIN_TEXT, accountEditPage, accountsPage, activityPage, appsPage, changesPage,
-  clientCreatedPage, errorPage, loginPage, overviewPage, planPage, planRefusedPage, policyPage, removeCleanupPage, securityPage,
+  MISSING_SCOPE_TEXT, NOTICES, NOT_SIGNED_IN_TEXT, PREVIEW_UNAVAILABLE_TEXT, SIGN_IN_AGAIN_TEXT, accountEditPage, accountsPage, activityPage, appsPage, changesPage,
+  clientCreatedPage, errorPage, loginPage, overviewPage, planPage, planRefusedPage, policyPage, presetEditPage, removeCleanupPage,
+  securityPage, toolEditPage, toolsPage, TOOLS_FAIL_CLOSED_TEXT,
 } from './pages';
 import type {
   AccountCardView, AccountHealthView, AccountOp, AccountServiceView, AccountStatusView, AccountUsageView, AccountsManageView,
-  ActivityFilter, ChangeLineView, ChangeRowView, ICloudSwitchesView, OwnerFrame, OwnerGrantView, OwnerSection, PanelAccountView,
-  ProviderAppView, ProviderKind, RegisteredRedirectsView, SecretStateView, SignInView, SwitchesView,
+  ActivityFilter, ActivityPagedView, ChangeLineView, ChangeRowView, ICloudSwitchesView, OwnerFrame, OwnerGrantView, OwnerSection,
+  PanelAccountView, PresetEditView, PresetFormView, ProviderAppView, ProviderKind, RegisteredRedirectsView, SecretStateView, SignInView, SwitchesView,
+  ToolCategoryName, ToolEditView, ToolPlanPreview, ToolPresetView, ToolPreviewView, ToolRowView, ToolUsableView, ToolsPageView,
 } from './pages/types';
+import { fixedValueLine, parseToolsEdit, toolArgViews, toolArgViewsTyped } from './tools-form';
 import { authenticationOptions, checkAuthentication, checkRegistration, credentialName, registrationOptions } from './passkey';
 import { OWNER_USER_ID, oauthHelpers, revokeAllOwnerGrants } from './provider';
 import { isAccountId, quotaKeyFor } from '../state/state-keys';
@@ -72,6 +81,13 @@ export const LOGIN_BIND = 'owner-login';
 /** Shown for a resubmitted (reloaded) or otherwise stale owner form; nothing was changed. */
 export const STALE_FORM_MESSAGE = 'This owner form was already submitted, so nothing was changed this time. If you just created or rotated the OAuth client, the client ID and secret you were shown are still the current ones. Open the owner page again to continue.';
 const ACTION_BODY_MAX = 4096;
+/**
+ * The two settings routes (/owner/settings/plan and /apply) take a larger body, for the tool forms: a 1,500-unit description of
+ * 3-byte characters is 13.5 KB once percent-encoded, plus fixed values (about 6 KB encoded) and the passkey answer (about 2.5 KB).
+ * Every other owner POST stays at ACTION_BODY_MAX. The limit is applied after the Origin, session and content-type checks and
+ * decided before anything is parsed (readTextLimited stops reading at the limit).
+ */
+export const SETTINGS_BODY_MAX = 32_768;
 const SMALL_JSON_MAX = 2048;
 const WEBAUTHN_JSON_MAX = 16 * 1024;
 const GRANT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -96,6 +112,10 @@ const APPS_PATH = '/owner/apps';
 const ACCOUNT_PATH = '/owner/account';
 const POLICY_PATH = '/owner/policy';
 const CHANGES_PATH = '/owner/changes';
+// S3: the Tools page, the tool editor and the preset editor.
+const TOOLS_PATH = '/owner/tools';
+const TOOL_PATH = '/owner/tool';
+const PRESET_PATH = '/owner/preset';
 const PLAN_PATH = '/owner/settings/plan';
 const APPLY_PATH = '/owner/settings/apply';
 const CLEANUP_PATH = '/owner/account/remove-cleanup';
@@ -116,6 +136,8 @@ const ACTIVITY_BACKUP_ROWS = 100;
 /** Activity filter grammar: a tool name as the tools declare it, an account id as the config schema does, an outcome code. */
 const ACTIVITY_TOOL_RE = /^[a-z][a-z0-9_]{0,40}$/;
 const ACTIVITY_OFFSET_RE = /^(?:0|[1-9][0-9]{0,3})$/;
+/** S3: the call number the paged read starts below. */
+const ACTIVITY_BEFORE_RE = /^[1-9][0-9]{0,14}$/;
 /** The longest query string an owner page accepts (the filter needs well under 200 characters). */
 const OWNER_QUERY_MAX = 512;
 /** healthFor and consumeQuotas take at most 32 entries per call. */
@@ -141,6 +163,9 @@ export async function handleOwner(req: Request, env: Env, deps: AppDeps, scope: 
     case ACCOUNT_PATH: return m === 'GET' ? accountEdit(req, url, deps, scope) : methodNotAllowed('GET');
     case POLICY_PATH: return m === 'GET' ? policy(req, url, deps, scope) : methodNotAllowed('GET');
     case CHANGES_PATH: return m === 'GET' ? changes(req, url, deps, scope) : methodNotAllowed('GET');
+    case TOOLS_PATH: return m === 'GET' ? tools(req, url, deps, scope) : methodNotAllowed('GET');
+    case TOOL_PATH: return m === 'GET' ? toolEdit(req, url, deps, scope) : methodNotAllowed('GET');
+    case PRESET_PATH: return m === 'GET' ? presetEdit(req, url, deps, scope) : methodNotAllowed('GET');
     case PLAN_PATH: return m === 'POST' ? settingsPlan(req, env, deps, scope) : methodNotAllowed('POST');
     case APPLY_PATH: return m === 'POST' ? applySettingsRoute(req, env, deps, scope) : methodNotAllowed('POST');
     case CLEANUP_PATH: return m === 'POST' ? removeCleanup(req, deps, scope) : methodNotAllowed('POST');
@@ -263,7 +288,8 @@ function once<T>(read: () => Promise<T>): () => Promise<T> {
 // and rules are counted as Claude sees them. The session lookup and the edge's control read come before.
 async function overview(req: Request, url: URL, rawDeps: AppDeps, scope: RequestScope): Promise<Response> {
   return ownerPageResponse(req, url, rawDeps, async (frame, nonce) => {
-    const deps = overlaid(rawDeps, await readSettings(rawDeps, scope));
+    const snap = await readSettings(rawDeps, scope);
+    const deps = overlaid(rawDeps, snap);
     const { cfg, state } = deps;
     const control = once(() => (scope.control !== undefined ? Promise.resolve(scope.control) : state.getControl()));
     const [ctl, creds, storage, recent, acc] = await Promise.all([
@@ -275,7 +301,7 @@ async function overview(req: Request, url: URL, rawDeps: AppDeps, scope: Request
     ]);
     const cards = acc.cards;
     return overviewPage({
-      ...frame,
+      ...frame, ...(mailFilterNewer(snap) ? { mailFilterNewer: true } : {}),
       control: ctl,
       problems: cfg.problems,
       passkeyCount: creds.length,
@@ -309,7 +335,7 @@ async function accounts(req: Request, url: URL, rawDeps: AppDeps, scope: Request
     ]);
     const manage = manageView(deps, snap, acc, secrets, signedInQuery(url));
     return accountsPage({
-      ...frame,
+      ...frame, ...(mailFilterNewer(snap) ? { mailFilterNewer: true } : {}),
       accounts: acc.cards,
       usageDay: new Date(deps.now()).toISOString().slice(0, 10),
       problems: cfg.problems,
@@ -496,47 +522,136 @@ export function accountStatus(statuses: readonly (BindingStatus | null)[], servi
   return { state: 'ok', reason: 'Working.' };
 }
 
-// Activity. Durable Object calls: listAudit 1 (the newest 500 rows), listBackups 1, storageStats 1 = 3, whatever the filter.
-async function activity(req: Request, url: URL, deps: AppDeps, scope: RequestScope): Promise<Response> {
-  return ownerPageResponse(req, url, deps, async (frame, nonce) => {
+// Activity. Durable Object calls, worst case: auditQuery 1 (the paged read; with the fallback below, listAudit 1 more), settingsGet
+// 1 (the preset names and the accounts the drop-downs offer), listBackups 1, storageStats 1 = 4 (5 in the fallback), whatever the filter.
+async function activity(req: Request, url: URL, rawDeps: AppDeps, scope: RequestScope): Promise<Response> {
+  return ownerPageResponse(req, url, rawDeps, async (frame, nonce) => {
     const q = parseActivityQuery(url);
     if (q === null) {
-      deps.log.warn('owner_action', { cid: scope.correlationId, reason: 'activity_query' });
+      rawDeps.log.warn('owner_action', { cid: scope.correlationId, reason: 'activity_query' });
       return htmlResponse(errorPage('That filter is not valid.', nonce, { href: ACTIVITY_PATH, text: 'Back to the activity log' }), nonce, { status: 400 });
     }
-    const { state } = deps;
-    const [audit, backups, storage] = await Promise.all([
-      quiet(deps, scope, 'audit_failed', () => state.listAudit(ACTIVITY_READ_ROWS)),
-      quiet(deps, scope, 'backups_failed', () => state.listBackups(ACTIVITY_BACKUP_ROWS)),
-      quiet(deps, scope, 'storage_stats_failed', () => state.storageStats()),
+    const { state } = rawDeps;
+    const [read, backups, storage, snap] = await Promise.all([
+      readAuditPage(rawDeps, scope, q),
+      quiet(rawDeps, scope, 'backups_failed', () => state.listBackups(ACTIVITY_BACKUP_ROWS)),
+      quiet(rawDeps, scope, 'storage_stats_failed', () => state.storageStats()),
+      readSettings(rawDeps, scope),
     ]);
-    const { filter, offset } = q;
-    const accountOf = (a: AuditEntry): string => a.account ?? 'icloud';
-    // Bounded in-memory filtering of the rows listAudit returned: at most 500 rows, then one page of them.
-    const matching = (audit ?? []).filter((a) => (filter.tool === '' || a.tool === filter.tool)
-      && (filter.account === '' || accountOf(a) === filter.account)
-      && (filter.outcome === '' || (filter.outcome === 'failed' ? a.outcome !== 'ok' : a.outcome === filter.outcome)));
-    const distinct = (f: (a: AuditEntry) => string): string[] => [...new Set((audit ?? []).map(f))].sort();
+    const deps = overlaid(rawDeps, snap);
+    const tools = snap !== null && snap.source === 'store' ? snap.view.tools : null;
+    const { filter } = q;
+    const common = {
+      ...frame, filter, backups, storage, toolInfo: activityToolInfo(tools),
+      choices: { tools: activityToolChoices(tools), accounts: activityAccountChoices(deps), outcomes: Object.keys(ERROR_MESSAGES).sort() },
+    };
+    if (read.kind === 'paged') {
+      return activityPage({
+        ...common,
+        rows: read.rows,
+        page: { offset: 0, size: ACTIVITY_PAGE_SIZE, hasOlder: false },
+        examined: read.rows === null ? null : read.rows.length,
+        ...(read.paged !== null ? { paged: read.paged } : {}),
+      }, nonce);
+    }
+    // The fallback (the storage object still runs older code): S2's read of the newest rows, filtered here, with S2's wording.
+    const audit = read.rows;
+    const { offset } = q;
+    const matching = (audit ?? []).filter((a) => auditRowMatches(a, filter));
     return activityPage({
-      ...frame,
+      ...common,
       rows: audit === null ? null : matching.slice(offset, offset + ACTIVITY_PAGE_SIZE),
-      filter,
-      choices: { tools: distinct((a) => a.tool), accounts: distinct(accountOf), outcomes: distinct((a) => a.outcome) },
       page: { offset, size: ACTIVITY_PAGE_SIZE, hasOlder: matching.length > offset + ACTIVITY_PAGE_SIZE },
       examined: audit === null ? null : audit.length,
-      backups,
-      storage,
     }, nonce);
   });
 }
 
+const auditAccountOf = (a: AuditEntry): string => a.account ?? 'icloud';
+
 /**
- * The Activity page's query string, strictly: the known fields `tool`, `account`, `outcome` and `offset` each at most once,
- * each in the exact grammar of the thing it names (a tool name, an account id, `ok`, `failed` or an error code; a page offset
- * that is a multiple of the page size within the rows read), and the whole query string bounded. Anything else about a known
- * field → null (the page answers 400, nothing is read). Unknown parameter names are ignored, as they are on every owner page.
+ * Whether an audit row passes the filter, with the meaning auditQuery gives it: `tool` matches the whole stored value, the part
+ * before the first `/` (the built-in) or the part after it (the name called); `account` 'icloud' also matches a row with none;
+ * `outcome` 'failed' is anything but ok.
  */
-function parseActivityQuery(url: URL): { filter: ActivityFilter; offset: number } | null {
+function auditRowMatches(a: AuditEntry, f: ActivityFilter): boolean {
+  const slash = a.tool.indexOf('/');
+  const toolOk = f.tool === '' || a.tool === f.tool || (slash >= 0 && (a.tool.slice(0, slash) === f.tool || a.tool.slice(slash + 1) === f.tool));
+  return toolOk && (f.account === '' || auditAccountOf(a) === f.account)
+    && (f.outcome === '' || (f.outcome === 'failed' ? a.outcome !== 'ok' : a.outcome === f.outcome));
+}
+
+type AuditPageRead =
+  | { kind: 'paged'; rows: readonly AuditEntry[] | null; paged: ActivityPagedView | null }
+  | { kind: 'fallback'; rows: readonly AuditEntry[] | null };
+
+/**
+ * The audit rows of one Activity page. The paged read (auditQuery) searches all stored calls, a stretch at a time. While the storage
+ * object still runs older code (the minutes after a deploy) it answers state_method_missing: the page then reads the newest 500 rows
+ * as before. Any other failure is "unavailable" (null rows).
+ */
+async function readAuditPage(deps: AppDeps, scope: RequestScope, q: { filter: ActivityFilter; before: number | null }): Promise<AuditPageRead> {
+  const { state, log } = deps;
+  const f = q.filter;
+  try {
+    const r = await stateCall(state, 'auditQuery',
+      { tool: f.tool === '' ? null : f.tool, account: f.account === '' ? null : f.account, outcome: f.outcome === '' ? null : f.outcome },
+      q.before, ACTIVITY_PAGE_SIZE);
+    // scannedToAt is the time of the row scannedTo names, a match or not, so "searched back to <date>" is shown whenever an
+    // older stretch remains.
+    return {
+      kind: 'paged',
+      rows: r.rows.map((x): AuditEntry => ({ ...x })),
+      paged: { before: q.before, older: r.scannedTo, searchedBackTo: r.scannedTo === null ? null : r.scannedToAt, reachedStart: r.scannedTo === null },
+    };
+  } catch (e) {
+    if (!isStateMethodMissing(e)) {
+      log.warn('owner_action', { cid: scope.correlationId, reason: 'audit_failed', errName: errName(e) });
+      return { kind: 'paged', rows: null, paged: null };
+    }
+    log.warn('owner_action', { cid: scope.correlationId, reason: 'state_method_missing', errName: errName(e) });
+  }
+  return { kind: 'fallback', rows: await quiet(deps, scope, 'audit_failed', () => state.listAudit(ACTIVITY_READ_ROWS)) };
+}
+
+/** What a `<built-in>/<called>` tool value means now: the current presets and the renamed built-ins. */
+function activityToolInfo(tools: ToolsView | null): { presets: string[]; renamed: Record<string, string>; presetBases: Record<string, string> } {
+  const renamed: Record<string, string> = {};
+  const presetBases: Record<string, string> = Object.create(null) as Record<string, string>;
+  if (tools !== null) {
+    for (const [base, o] of Object.entries(tools.builtin)) if (o?.name !== undefined) renamed[base] = o.name;
+    for (const [name, p] of Object.entries(tools.presets)) if (p !== undefined) presetBases[name] = p.base;
+  }
+  return { presets: tools === null ? [] : Object.keys(tools.presets).sort(), renamed, presetBases };
+}
+
+/** The tool names the filter offers: the catalogue's (every built-in, by its default name and by its current one) and the presets. */
+function activityToolChoices(tools: ToolsView | null): string[] {
+  const out = new Set<string>(BUILTIN_TOOLS.map((t) => t.name));
+  if (tools !== null) {
+    for (const o of Object.values(tools.builtin)) if (o?.name !== undefined) out.add(o.name);
+    for (const n of Object.keys(tools.presets)) out.add(n);
+  }
+  return [...out].sort();
+}
+
+/** The accounts the filter offers: the configured ones (the iCloud alias included). */
+function activityAccountChoices(deps: AppDeps): string[] {
+  try {
+    return getGatewayConfigFor(deps.env, deps.cfg).accounts.map((a) => a.id).sort();
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The Activity page's query string, strictly: the known fields `tool`, `account`, `outcome`, `before` and `offset` each at most
+ * once, each in the exact grammar of the thing it names (a tool name, an account id, `ok`, `failed` or an error code; `before` a
+ * call number; `offset` a page offset that is a multiple of the page size within the rows the fallback reads), and the whole query
+ * string bounded. Anything else about a known field → null (the page answers 400, nothing is read). Unknown parameter names are
+ * ignored, as they are on every owner page. `before` pages the paged read, `offset` only the fallback.
+ */
+function parseActivityQuery(url: URL): { filter: ActivityFilter; offset: number; before: number | null } | null {
   if (url.search.length > OWNER_QUERY_MAX) return null;
   const one = (name: string, ok: (v: string) => boolean): string | null => {
     const all = url.searchParams.getAll(name);
@@ -548,8 +663,9 @@ function parseActivityQuery(url: URL): { filter: ActivityFilter; offset: number 
   const account = one('account', (v) => isAccountId(v));
   const outcome = one('outcome', (v) => v === 'ok' || v === 'failed' || Object.hasOwn(ERROR_MESSAGES, v));
   const offset = one('offset', (v) => ACTIVITY_OFFSET_RE.test(v) && Number(v) <= ACTIVITY_READ_ROWS && Number(v) % ACTIVITY_PAGE_SIZE === 0);
-  if (tool === null || account === null || outcome === null || offset === null) return null;
-  return { filter: { tool, account, outcome }, offset: offset === '' ? 0 : Number(offset) };
+  const before = one('before', (v) => ACTIVITY_BEFORE_RE.test(v) && Number.isSafeInteger(Number(v)));
+  if (tool === null || account === null || outcome === null || offset === null || before === null) return null;
+  return { filter: { tool, account, outcome }, offset: offset === '' ? 0 : Number(offset), before: before === '' ? null : Number(before) };
 }
 
 // Security. Durable Object calls: listCredentials 1 (getControl only when the auth front did not already read it into the
@@ -833,7 +949,7 @@ async function backupDownload(req: Request, id: number, deps: AppDeps, scope: Re
 // asked for small pages only.
 
 const CHANGES_PAGE_SIZE = 25;
-/** The step-up answer (JSON: challenge and assertion) inside the confirm form; the whole form stays within ACTION_BODY_MAX. */
+/** The step-up answer (JSON: challenge and assertion) inside the confirm form; the whole form stays within SETTINGS_BODY_MAX. */
 const STEPUP_FIELD_MAX = 3500;
 const HASH_RE = /^[0-9a-f]{64}$/;
 const REV_RE = /^[1-9][0-9]{0,9}$/;
@@ -876,6 +992,7 @@ function overlaid(deps: AppDeps, snap: SettingsSnapshot | null): AppDeps {
 
 const SECTION_TEXT: Readonly<Record<string, string>> = Object.freeze({
   apps: 'Provider apps', accounts: 'Accounts', icloud: 'iCloud switches', policy: 'Policy (allowlist, limits, shared calendars)',
+  tools: 'Tools',
 });
 const PROBLEM_TEXT: Readonly<Record<string, string>> = Object.freeze({
   settings_section_unreadable: 'This part of the stored settings cannot be read by this version of Pyramid, so its safest form applies (nothing is allowed that it does not know).',
@@ -900,15 +1017,70 @@ const PROBLEM_TEXT: Readonly<Record<string, string>> = Object.freeze({
   policy_invalid: 'The rules are not valid: check the addresses, the limits and the calendar ids.',
   icloud_invalid: 'The iCloud switches are not valid.',
   undo_unavailable: 'This change can no longer be undone: the version before it is no longer kept.',
+  // S3: the tools.
+  tool_invalid: 'That change to the tool was not accepted. Nothing was changed. Reload the page and try again.',
+  tool_name_taken: 'That name is already used by another tool or preset, including a preset that is switched off (it keeps its name until you remove it). Choose a different name.',
+  tool_text_refused: 'That description is not accepted. Change the text and try again.',
+  preset_invalid: 'That preset does not fit its built-in tool. Change the fixed or removed arguments and try again.',
+  preset_unknown: 'That preset does not exist (any more). Open the Tools page to see your presets.',
+  preset_dropped: 'A preset no longer fits its built-in tool, so Claude does not see it. You can remove it on the Tools page.',
+  tool_text_dropped: 'A stored name or description of this tool is no longer accepted, so Claude sees the tool with its built-in text. You can write a new one on the Tools page.',
+  section_budget: 'The tool settings would become too large. Remove something first.',
 });
 
-/** A settings problem in plain words (codes and identifiers only ever; never a value). */
-export function problemText(p: SettingsProblem): string {
-  const base = Object.prototype.hasOwnProperty.call(PROBLEM_TEXT, p.code) ? PROBLEM_TEXT[p.code] as string : 'The change cannot be made.';
+/** Why a tool or preset name was refused although it fits the grammar: a few names are reserved (the form checks the grammar first). */
+export const RESERVED_NAME_MESSAGE = 'That name is reserved by Pyramid, so no tool or preset can use it. Choose another name.';
+/** A name that is the built-in name of a tool (another tool's own name, or a preset named like a built-in). */
+export const BUILTIN_NAME_MESSAGE = 'That is the name of a built-in tool, so it cannot be used for another tool or a preset. Choose a different name.';
+
+/** Why a description was refused, in plain words (by the owner-text screen's reason code). */
+const DESCRIPTION_REFUSAL: Readonly<Record<string, string>> = Object.freeze({
+  not_text: 'The description must be text.',
+  empty: 'The description cannot be empty. Write what Claude should read about the tool.',
+  too_long: 'The description is too long: at most 1,500 characters. Shorten it.',
+  too_many_line_feeds: 'The description has too many lines: at most 30. Join some lines.',
+  character: 'The description contains a character that is not allowed (a control or invisible character). Remove it, or retype the text.',
+  bracket: 'The description contains certain bracket characters (or look-alikes of them) that Pyramid reserves for marking text written by other people. Remove them.',
+  untrusted: 'The description cannot contain the word “untrusted”: Pyramid uses it to mark other people’s text for Claude. Remove the word.',
+  mixed_script: 'The description is not accepted: a word mixes letters from two alphabets, which can disguise text. Retype that word in one alphabet.',
+  whitespace: 'The description cannot start or end with spaces or empty lines. Remove them.',
+  blank_lines: 'The description cannot have more than one empty line in a row. Remove the extra empty lines.',
+});
+
+/** Why a preset does not fit its built-in tool, in plain words (by the catalogue's reason code). */
+function presetRefusal(reason: string | undefined, field: string | undefined): string {
+  const arg = field !== undefined && field !== '' ? `“${field}”` : 'one of the arguments';
+  switch (reason) {
+    case 'key_not_fixable': return `${arg} is not an argument this tool lets you fix or take away. Reload the page and try again.`;
+    case 'blocked_required': return `${arg} is required by the tool, so it cannot be taken away. Let Claude set it, or fix it to a value.`;
+    case 'value_invalid': return `The value for ${arg} is not accepted by the built-in tool. Change the value and try again.`;
+    case 'base_unknown': return 'A preset can be based on a mail, calendar or contacts tool only. Start again from the Tools page.';
+    default: return `The arguments you fixed or took away are not valid${field !== undefined && field !== '' ? ` (${arg})` : ''}: fix or take away at least one, each at most once, and keep the fixed values under 2,048 bytes.`;
+  }
+}
+
+/**
+ * A settings problem in plain words (codes and identifiers only ever; never a value). `edit`, when known, tells a built-in's own
+ * name from another tool's name in a refused rename (the planner's code is the same for both).
+ */
+export function problemText(p: SettingsProblem, edit?: SettingsEdit): string {
+  // The tools section unreadable: the Tools page's own sentence (what Claude sees, and what to do), with nothing appended.
+  if (p.code === 'settings_section_unreadable' && p.section === 'tools') return TOOLS_FAIL_CLOSED_TEXT;
+  let base = Object.prototype.hasOwnProperty.call(PROBLEM_TEXT, p.code) ? PROBLEM_TEXT[p.code] as string : 'The change cannot be made.';
+  if (p.code === 'tool_text_refused' && p.reason !== undefined && Object.hasOwn(DESCRIPTION_REFUSAL, p.reason)) base = DESCRIPTION_REFUSAL[p.reason] as string;
+  // The forms check the name grammar first, so a name the planner still refuses for `name` is a reserved one.
+  if ((p.code === 'tool_invalid' || p.code === 'preset_invalid') && p.field === 'name') base = RESERVED_NAME_MESSAGE;
+  else if (p.code === 'preset_invalid') base = presetRefusal(p.reason, p.field);
+  if (p.code === 'tool_name_taken') {
+    const wanted = edit !== undefined && (edit.kind === 'tool.set' || edit.kind === 'preset.put') ? edit.name : p.preset;
+    if (typeof wanted === 'string' && isBuiltinToolName(wanted)) base = BUILTIN_NAME_MESSAGE;
+  }
   const where = [
     p.section !== undefined && Object.prototype.hasOwnProperty.call(SECTION_TEXT, p.section) ? SECTION_TEXT[p.section] as string : null,
     p.account !== undefined ? `account ${p.account}` : null,
     p.app !== undefined ? `app ${p.app}` : null,
+    p.tool !== undefined ? `tool ${p.tool}` : null,
+    p.preset !== undefined ? `preset ${p.preset}` : null,
   ].filter((x): x is string => x !== null);
   return where.length === 0 ? base : `${base} (${where.join(', ')})`;
 }
@@ -917,7 +1089,27 @@ export function problemText(p: SettingsProblem): string {
 function snapshotProblems(snap: SettingsSnapshot | null): string[] {
   if (snap === null || snap.source === 'unavailable') return [PROBLEM_TEXT.settings_unavailable as string];
   if (snap.source === 'off') return [PROBLEM_TEXT.settings_off as string];
-  return [...new Set(snap.problems.map(problemText))];
+  return [...new Set(snap.problems.map((x) => problemText(x)))];
+}
+
+/** The stored tools section of a document exactly as stored (null when there is none), so a section that could not be read still counts. */
+function rawToolsSection(doc: unknown): unknown {
+  const sections: unknown = isObj(doc) ? doc.sections : undefined;
+  return isObj(sections) && Object.hasOwn(sections, 'tools') ? sections.tools : null;
+}
+
+/** Whether a change took anything away from or added anything to the tools section (a section that cannot be compared counts as touched). */
+function toolsTouched(before: unknown, after: unknown): boolean {
+  try {
+    return canonicalJson(rawToolsSection(before)) !== canonicalJson(rawToolsSection(after));
+  } catch {
+    return true;
+  }
+}
+
+/** The problems a tools page lists: the sentence about unreadable tool settings is the page's own red line already, so it is not repeated. */
+function toolsPageProblems(snap: SettingsSnapshot | null): string[] {
+  return snapshotProblems(snap).filter((x) => x !== TOOLS_FAIL_CLOSED_TEXT);
 }
 
 const b01 = (x: boolean): string => (x ? '1' : '0');
@@ -1299,20 +1491,276 @@ async function changes(req: Request, url: URL, deps: AppDeps, scope: RequestScop
   });
 }
 
+// ----- GET /owner/tools, GET /owner/tool, GET /owner/preset (S3) -----
+//
+// Durable Object calls, worst case, each page: settingsGet 1 (the stored settings; the configuration and the accounts' switches come
+// from the deployment and are read without I/O). A settings page that cannot read them says so and offers nothing to change.
+
+/**
+ * Whether the Overview and Accounts pages warn that a mail filter of a newer version is stored: only when the stored settings
+ * were read (never under the deployment's switch-off PANEL_SETTINGS=off, where no stored settings apply, nor after a failed
+ * read) and they parsed as a document that holds a mail filter this version cannot apply.
+ */
+export function mailFilterNewer(snap: SettingsSnapshot | null): boolean {
+  return snap !== null && snap.source === 'store' && snap.doc !== null && snap.view.mailFilterPresent === true;
+}
+
+/** The tools part of a settings read: whether it could be read, whether panel settings are off, and the validated view. */
+function toolsState(snap: SettingsSnapshot | null): { readable: boolean; off: boolean; view: ToolsView | null; failClosed: boolean } {
+  const readable = snap !== null && snap.source !== 'unavailable';
+  const view = readable && snap !== null ? snap.view.tools : null;
+  return { readable, off: snap !== null && snap.source === 'off', view, failClosed: view !== null && view.failClosed === true };
+}
+
+const CATEGORY_NOUN: Readonly<Record<string, string>> = Object.freeze({ mail: 'mail', calendar: 'calendars', contacts: 'contacts' });
+const OP_VERB: Readonly<Record<string, string>> = Object.freeze({ read: 'read', write: 'change', send: 'send' });
+
+/** Whether Claude could use a built-in now were it shown (the tool layer's condition: the family, and an account with the op on). */
+function baseUsable(deps: AppDeps, base: BuiltinToolName): ToolUsableView {
+  const spec = catalogTool(base)?.spec ?? null;
+  if (spec === null) return { ok: true };   // the two core tools are always there
+  const noun = CATEGORY_NOUN[spec.category] ?? spec.category;
+  const verb = OP_VERB[spec.op] ?? spec.op;
+  if (!spec.legacyFamilies.some((f) => deps.cfg.effective[f] === true)) {
+    return { ok: false, reason: `The deployment does not allow Claude to ${verb} ${noun}, so no account can. To allow it, change the CAP_ setting in wrangler.jsonc and redeploy.` };
+  }
+  const bindings = visibleBindings(deps, { tags: '*' }, spec.category);
+  if (bindings.length === 0) return { ok: false, reason: `No account is set up for ${noun} (Accounts page).` };
+  if (bindings.some((vb) => vb.ops[spec.op] === true)) return { ok: true };
+  if (spec.op !== 'read' && bindings.every((vb) => vb.readOnly)) return { ok: false, reason: 'Every account that has it is read-only (Accounts page).' };
+  return { ok: false, reason: `No account may ${verb} ${noun} now: its switches or the rules switch it off (Accounts and Policy pages).` };
+}
+
+/** Whether Claude could use a preset now: its built-in's condition, and an account its fixed account, accounts and tags still leave. */
+function presetUsable(deps: AppDeps, scope: RequestScope, entry: SurfaceEntry): ToolUsableView {
+  const b = baseUsable(deps, entry.base);
+  if (!b.ok) return b;
+  const spec = catalogTool(entry.base)?.spec ?? null;
+  const problem = spec === null ? null : presetTargetProblem(spec, entry, { deps, scope, nonce: '' });
+  if (problem === 'account_gone') {
+    return { ok: false, reason: 'An account this preset is fixed to is no longer available, so Claude does not see it; edit or remove the preset.' };
+  }
+  if (problem !== null) {
+    return { ok: false, reason: 'No account that the account, accounts or tags it is fixed to name can do this now. Change the preset, or check the Accounts page.' };
+  }
+  return { ok: true };
+}
+
+/** The 20 built-in tools as the Tools page shows them: what the owner changed, the state, and the presets under each. */
+function toolRows(deps: AppDeps, scope: RequestScope, view: ToolsView | null): ToolRowView[] {
+  const defaults = toolSurface(null);
+  const surface = toolSurface(view);
+  return BUILTIN_TOOLS.flatMap((info): ToolRowView[] => {
+    const e0 = defaults.byName(info.name);
+    if (e0 === undefined) return [];
+    const ov = view !== null && Object.hasOwn(view.builtin, info.name) ? view.builtin[info.name] : undefined;
+    const baseName = ov?.name ?? info.name;
+    const order = info.category === 'core' ? [] : fixableKeys(info.name);
+    const presets = surface.entries.filter((x) => x.kind === 'preset' && x.base === info.name).map((x): ToolPresetView => ({
+      name: x.published,
+      base: info.name,
+      baseName,
+      description: view?.presets[x.published]?.description ?? '',
+      fixed: order.filter((k) => Object.hasOwn(x.fixed, k)).map((k) => ({ key: k, value: fixedValueLine(x.fixed[k]) })),
+      blocked: order.filter((k) => x.blocked.includes(k)),
+      usable: presetUsable(deps, scope, x),
+    }));
+    return [{
+      base: info.name,
+      category: info.category as ToolCategoryName,
+      name: baseName,
+      renamed: ov?.name !== undefined,
+      title: e0.title,
+      description: ov?.description ?? e0.description,
+      redescribed: ov?.description !== undefined,
+      defaultDescription: e0.description,
+      hidden: ov?.hidden === true,
+      usable: baseUsable(deps, info.name),
+      presets,
+      canPreset: info.category !== 'core',
+    }];
+  });
+}
+
+/** What Claude sees of a built-in (`builtin`) or a preset (`preset`) under `view`; null when it is not part of the surface. */
+function previewOf(deps: AppDeps, scope: RequestScope, view: ToolsView | null, key: { builtin: BuiltinToolName } | { preset: string }): ToolPreviewView | null {
+  const entries = toolSurface(view).entries;
+  const builtin = 'builtin' in key ? key.builtin : null;
+  const preset = 'preset' in key ? key.preset : null;
+  const entry = builtin !== null
+    ? entries.find((x) => x.kind === 'builtin' && x.base === builtin)
+    : entries.find((x) => x.kind === 'preset' && x.published === preset);
+  if (entry === undefined) return null;
+  try {
+    const p = previewEntry(entry);
+    return {
+      name: p.name, title: p.title, description: p.description, inputSchema: p.inputSchema, listed: !entry.hidden,
+      usable: entry.kind === 'preset' ? presetUsable(deps, scope, entry) : baseUsable(deps, entry.base),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** The configured accounts (the iCloud alias included): id and name; [] when the configuration cannot be read. */
+function accountChoices(deps: AppDeps): { id: string; label: string }[] {
+  try {
+    return getGatewayConfigFor(deps.env, deps.cfg).accounts.map((a) => ({ id: a.id, label: a.label }));
+  } catch {
+    return [];
+  }
+}
+
+/** ?saved=<preset name> (at most once, in the name grammar), the one parameter /owner/tools reads; else null (400). */
+function parseToolsQuery(url: URL): { saved: string | null } | null {
+  if (url.search.length > OWNER_QUERY_MAX) return null;
+  const all = url.searchParams.getAll('saved');
+  if (all.length === 0) return { saved: null };
+  const v = all[0]!;
+  return all.length === 1 && TOOL_NAME_RE.test(v) ? { saved: v } : null;
+}
+
+/** ?base=<built-in default name>, exactly once; else null (400). */
+function parseToolQuery(url: URL): { base: BuiltinToolName } | null {
+  if (url.search.length > OWNER_QUERY_MAX) return null;
+  const all = url.searchParams.getAll('base');
+  const v = all[0];
+  return all.length === 1 && v !== undefined && isBuiltinToolName(v) ? { base: v } : null;
+}
+
+type PresetQuery = { mode: 'new'; base: CategoryToolName | null; guide: 'send-only-to' | null } | { mode: 'edit'; name: string };
+
+/**
+ * ?new=1 (a new preset; optionally &base=<category tool>, and with base=mail_send also &guide=send-only-to) or ?name=<preset>;
+ * each parameter at most once and no other combination; else null (400).
+ */
+function parsePresetQuery(url: URL): PresetQuery | null {
+  if (url.search.length > OWNER_QUERY_MAX) return null;
+  const p = url.searchParams;
+  const news = p.getAll('new');
+  const bases = p.getAll('base');
+  const names = p.getAll('name');
+  const guides = p.getAll('guide');
+  if ([news, bases, names, guides].some((a) => a.length > 1)) return null;
+  const name = names[0];
+  if (name !== undefined) {
+    return news.length === 0 && bases.length === 0 && guides.length === 0 && TOOL_NAME_RE.test(name) ? { mode: 'edit', name } : null;
+  }
+  if (news[0] !== '1') return null;
+  const base = bases[0];
+  if (base !== undefined && !isCategoryToolName(base)) return null;
+  const guide = guides[0];
+  if (guide !== undefined && (guide !== 'send-only-to' || base !== 'mail_send')) return null;
+  return { mode: 'new', base: base !== undefined && isCategoryToolName(base) ? base : null, guide: guide === 'send-only-to' ? 'send-only-to' : null };
+}
+
+async function tools(req: Request, url: URL, rawDeps: AppDeps, scope: RequestScope): Promise<Response> {
+  return ownerPageResponse(req, url, rawDeps, async (frame, nonce) => {
+    const q = parseToolsQuery(url);
+    if (q === null) {
+      rawDeps.log.warn('owner_action', { cid: scope.correlationId, reason: 'tools_query' });
+      return htmlResponse(errorPage('That address is not valid.', nonce, { href: TOOLS_PATH, text: 'Back to the tools' }), nonce, { status: 400 });
+    }
+    const snap = await readSettings(rawDeps, scope);
+    const deps = overlaid(rawDeps, snap);
+    const st = toolsState(snap);
+    const rows = st.readable ? toolRows(deps, scope, st.view) : null;
+    let saved: ToolsPageView['saved'] = null;
+    if (q.saved !== null && rows !== null && st.view !== null && Object.hasOwn(st.view.presets, q.saved)) {
+      const base = st.view.presets[q.saved]?.base;
+      const row = rows.find((r) => r.base === base);
+      if (base !== undefined && row !== undefined) saved = { preset: q.saved, base, baseName: row.name, baseHidden: row.hidden };
+    }
+    // What the read switched off (a preset that no longer fits its built-in, a built-in's own text that could not be used): listed
+    // so the owner can remove it, from the stored settings only (never under the deployment's switch-off).
+    const gone = snap !== null && snap.source === 'store' ? droppedTools(snap) : { presets: [] as string[], builtins: [] as string[] };
+    const dropped: NonNullable<ToolsPageView['dropped']> = {
+      presets: gone.presets.filter((n) => TOOL_NAME_RE.test(n)),
+      builtins: gone.builtins.filter(isBuiltinToolName).map((b) => ({ base: b as string, name: rows?.find((r) => r.base === b)?.name ?? b })),
+    };
+    return toolsPage({
+      ...frame, tools: rows, failClosed: st.failClosed, settingsOff: st.off, saved, problems: st.off ? [] : toolsPageProblems(snap), dropped,
+    }, nonce);
+  });
+}
+
+async function toolEdit(req: Request, url: URL, rawDeps: AppDeps, scope: RequestScope): Promise<Response> {
+  return ownerPageResponse(req, url, rawDeps, async (frame, nonce) => {
+    const q = parseToolQuery(url);
+    if (q === null) {
+      rawDeps.log.warn('owner_action', { cid: scope.correlationId, reason: 'tool_query' });
+      return htmlResponse(errorPage('That tool address is not valid.', nonce, { href: TOOLS_PATH, text: 'Back to the tools' }), nonce, { status: 400 });
+    }
+    const snap = await readSettings(rawDeps, scope);
+    const deps = overlaid(rawDeps, snap);
+    const st = toolsState(snap);
+    const row = st.readable ? toolRows(deps, scope, st.view).find((r) => r.base === q.base) ?? null : null;
+    const view: ToolEditView = {
+      ...frame, row, failClosed: st.failClosed, settingsOff: st.off, problems: st.off ? [] : toolsPageProblems(snap),
+      preview: row === null ? null : previewOf(deps, scope, st.view, { builtin: q.base }),
+    };
+    return toolEditPage(view, nonce);
+  });
+}
+
+async function presetEdit(req: Request, url: URL, rawDeps: AppDeps, scope: RequestScope): Promise<Response> {
+  return ownerPageResponse(req, url, rawDeps, async (frame, nonce) => {
+    const q = parsePresetQuery(url);
+    if (q === null) {
+      rawDeps.log.warn('owner_action', { cid: scope.correlationId, reason: 'preset_query' });
+      return htmlResponse(errorPage('That preset address is not valid.', nonce, { href: TOOLS_PATH, text: 'Back to the tools' }), nonce, { status: 400 });
+    }
+    const snap = await readSettings(rawDeps, scope);
+    const deps = overlaid(rawDeps, snap);
+    const st = toolsState(snap);
+    const base: Omit<PresetEditView, 'mode' | 'form' | 'preview'> = {
+      ...frame, bases: [], accounts: accountChoices(deps), failClosed: st.failClosed, settingsOff: st.off, problems: st.off ? [] : toolsPageProblems(snap),
+    };
+    if (!st.readable) return presetEditPage({ ...base, mode: q.mode === 'new' ? 'new' : 'unavailable', form: null, preview: null }, nonce);
+    const defaults = toolSurface(null);
+    const nameOf = (b: BuiltinToolName): string => (st.view !== null && Object.hasOwn(st.view.builtin, b) ? st.view.builtin[b]?.name : undefined) ?? b;
+    if (q.mode === 'new') {
+      const bases = BUILTIN_TOOLS.filter((t) => t.category !== 'core')
+        .map((t) => ({ base: t.name as string, name: nameOf(t.name), title: defaults.byName(t.name)?.title ?? t.name }));
+      if (q.base === null) return presetEditPage({ ...base, bases, mode: 'new', form: null, preview: null }, nonce);
+      const e0 = defaults.byName(q.base);
+      return presetEditPage({
+        ...base, bases, mode: 'new', preview: null,
+        form: {
+          previous: '', name: '', base: q.base, baseName: nameOf(q.base), baseTitle: e0?.title ?? q.base, baseDescription: e0?.description ?? '',
+          description: '', args: toolArgViews(q.base, {}, [], q.guide), guide: q.guide,
+        },
+      }, nonce);
+    }
+    const def = st.view !== null && Object.hasOwn(st.view.presets, q.name) ? st.view.presets[q.name] : undefined;
+    if (def === undefined) return presetEditPage({ ...base, mode: 'unavailable', form: null, preview: null }, nonce);
+    const e0 = defaults.byName(def.base);
+    return presetEditPage({
+      ...base, mode: 'edit', preview: previewOf(deps, scope, st.view, { preset: q.name }),
+      form: {
+        previous: q.name, name: q.name, base: def.base, baseName: nameOf(def.base), baseTitle: e0?.title ?? def.base,
+        baseDescription: e0?.description ?? '', description: def.description, args: toolArgViews(def.base, def.fixed, def.blocked, null), guide: null,
+      },
+    }, nonce);
+  });
+}
+
 // ----- readable diffs of two documents (display only; a secret appears only as "stored" or "the secret you entered") -----
 
-interface DocSections {
+export interface DocSections {
   apps: Record<string, Record<string, unknown>> | null;
   accounts: Record<string, unknown>[] | null;
   icloud: Record<string, unknown> | null;
   policy: Record<string, unknown> | null;
+  /** S3: the owner's changes to the built-in tools, and the presets (null-prototype maps, whatever the stored keys were). */
+  tools: { builtin: Record<string, Record<string, unknown>>; presets: Record<string, Record<string, unknown>> } | null;
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /** The four known sections of a stored document, tolerantly (a stored revision may be anything that parsed as JSON). */
-function sectionsOf(doc: unknown): DocSections {
-  const out: DocSections = { apps: null, accounts: null, icloud: null, policy: null };
+export function sectionsOf(doc: unknown): DocSections {
+  const out: DocSections = { apps: null, accounts: null, icloud: null, policy: null, tools: null };
   if (!isObj(doc) || !isObj(doc.sections)) return out;
   const sections = doc.sections;
   const items = (name: string): unknown => {
@@ -1331,6 +1779,15 @@ function sectionsOf(doc: unknown): DocSections {
   if (isObj(ic)) out.icloud = ic;
   const pol = items('policy');
   if (isObj(pol)) out.policy = pol;
+  const tl = items('tools');
+  if (isObj(tl)) {
+    const maps = (m: unknown): Record<string, Record<string, unknown>> => {
+      const r = Object.create(null) as Record<string, Record<string, unknown>>;
+      if (isObj(m)) for (const k of Object.keys(m)) if (isObj(m[k])) Object.defineProperty(r, k, { value: m[k], enumerable: true, writable: true, configurable: true });
+      return r;
+    };
+    out.tools = { builtin: maps(tl.builtin), presets: maps(tl.presets) };
+  }
   return out;
 }
 
@@ -1352,8 +1809,11 @@ function shown(v: unknown): string {
   return s.length > 200 ? `${s.slice(0, 199)}…` : s;
 }
 
+/** In front of a built-in tool's own description in the readable difference: the text is the built-in one, not the owner's. */
+export const BUILTIN_TEXT_MARK = '(built-in text)';
+
 interface FlatLine { what: string; value: string }
-type DiffFallback = { icloud: Readonly<AccountSwitches>; policy: Readonly<PanelPolicy> } | null;
+export type DiffFallback = { icloud: Readonly<AccountSwitches>; policy: Readonly<PanelPolicy> } | null;
 
 /** What a document says, as keyed lines: one per field and one per list entry, so a diff reads as added, removed, changed. */
 function flatten(s: DocSections, newSecrets: ReadonlySet<string>, fallback: DiffFallback): Map<string, FlatLine> {
@@ -1361,6 +1821,10 @@ function flatten(s: DocSections, newSecrets: ReadonlySet<string>, fallback: Diff
   const put = (key: string, what: string, v: unknown): void => {
     const value = shown(v);
     if (value !== '') out.set(key, { what, value });
+  };
+  /** A text shown IN FULL (a description is what the passkey approves, so it is never cut). */
+  const putText = (key: string, what: string, v: unknown): void => {
+    if (typeof v === 'string' && v !== '') out.set(key, { what, value: v });
   };
   const switches = (prefix: string, name: string, o: Record<string, unknown>): void => {
     const ops = isObj(o.ops) ? o.ops : {};
@@ -1409,6 +1873,36 @@ function flatten(s: DocSections, newSecrets: ReadonlySet<string>, fallback: Diff
     caps('policy', 'Daily limit: ', pol.dailyCaps);
     if (Array.isArray(pol.writableSharedCalendars)) for (const x of pol.writableSharedCalendars) put(`policy.cal.${shown(x)}`, 'Shared calendar Claude may change', x);
   }
+  // S3: the tools. Both sides list all 20 built-ins (a default reads as the default), so a section added or removed as a whole
+  // reads as the changes it makes. Names and descriptions are what Claude will read: shown in full, escaped by the page.
+  const tl = s.tools;
+  const identity = toolSurface(null);
+  for (const info of BUILTIN_TOOLS) {
+    const o = tl !== null && Object.hasOwn(tl.builtin, info.name) ? tl.builtin[info.name] : undefined;
+    const label = `Tool ${info.name}`;
+    putText(`tool.${info.name}.name`, `${label}: the name Claude sees`, typeof o?.name === 'string' ? o.name : info.name);
+    // A description the owner did not write reads as the built-in text itself, marked as such, so a new description that is word for
+    // word the built-in one (or the text of an old placeholder) is still a visible difference, and a restored one shows what comes back.
+    putText(`tool.${info.name}.description`, `${label}: the description Claude reads`,
+      typeof o?.description === 'string' ? o.description : `${BUILTIN_TEXT_MARK} ${identity.byName(info.name)?.description ?? '(the built-in description)'}`);
+    put(`tool.${info.name}.hidden`, `${label}: shown to Claude`, o?.hidden === true ? 'hidden' : 'shown');
+    // The old names are shown in full (never cut): two lists that differ late in the text must not read as equal.
+    const former = o?.formerNames;
+    if (Array.isArray(former) && former.length > 0) putText(`tool.${info.name}.former`, `${label}: old names that now answer “renamed”`, former.map(String).join(', '));
+  }
+  if (tl !== null) {
+    for (const name of Object.keys(tl.presets)) {
+      const p = tl.presets[name];
+      if (p === undefined) continue;
+      const label = `Preset ${name}`;
+      put(`preset.${name}.base`, `${label}: based on`, p.base);
+      putText(`preset.${name}.description`, `${label}: the description Claude reads`, p.description);
+      if (isObj(p.fixed)) for (const k of Object.keys(p.fixed)) putText(`preset.${name}.fixed.${k}`, `${label}: ${k} fixed to`, fixedValueLine(p.fixed[k]));
+      if (Array.isArray(p.blocked)) for (const k of p.blocked) put(`preset.${name}.blocked.${String(k)}`, `${label}: ${String(k)}`, 'Claude cannot set this');
+      const former = p.formerNames;
+      if (Array.isArray(former) && former.length > 0) putText(`preset.${name}.former`, `${label}: old names that now answer “renamed”`, former.map(String).join(', '));
+    }
+  }
   return out;
 }
 
@@ -1421,7 +1915,7 @@ function docLines(before: DocSections, after: DocSections, newSecrets: ReadonlyS
 }
 
 /** Every line of the readable difference (docLines without the cut). */
-function docLinesAll(before: DocSections, after: DocSections, newSecrets: ReadonlySet<string>, fallback: DiffFallback): ChangeLineView[] {
+export function docLinesAll(before: DocSections, after: DocSections, newSecrets: ReadonlySet<string>, fallback: DiffFallback): ChangeLineView[] {
   const b = flatten(before, new Set(), fallback);
   const a = flatten(after, newSecrets, fallback);
   const lines: ChangeLineView[] = [];
@@ -1448,7 +1942,10 @@ function capLines(lines: ChangeLineView[]): ChangeLineView[] {
 const SHOWN_PATH_RE = new RegExp('^(?:apps/[^/]+/(?:provider|label|clientId|authority|secretRef)'
   + '|accounts/[^/]+/(?:id|label|app|enabled|ops/(?:read|write|send)|readOnly|draftOnly|loginHint|outboundAllowlist|dailyCaps/[^/]+)'
   + '|icloud/(?:enabled|ops/(?:read|write|send)|readOnly|draftOnly)'
-  + '|policy/(?:outboundAllowlist|writableSharedCalendars|dailyCaps/[^/]+))$');
+  + '|policy/(?:outboundAllowlist|writableSharedCalendars|dailyCaps/[^/]+)'
+  // S3: a built-in's name, description, hidden flag and old names; a preset as a whole or by member.
+  + '|tools/builtin/[^/]+(?:/(?:name|description|hidden|formerNames))?'
+  + '|tools/presets/[^/]+(?:/(?:base|description|fixed|blocked|formerNames)(?:/.*)?)?)$');
 
 /**
  * How many changed settings of `cur` → `next` the readable difference does not show (a changed minReader, a section this
@@ -1464,8 +1961,9 @@ function unlistedChanges(cur: PanelDoc, next: PanelDoc): number {
     for (const p of changedPathsOf(a, b)) {
       const parts = p.split('/');
       const section = parts[0] ?? '';
-      if (parts.length === 2 && parts[1] === 'minReader' && Object.prototype.hasOwnProperty.call(SECTION_MIN_READER, section)) {
-        const usual = canonicalJson(SECTION_MIN_READER[section as keyof typeof SECTION_MIN_READER]);
+      const known = Object.prototype.hasOwnProperty.call(SECTION_MIN_READER, section) || section === 'tools';
+      if (parts.length === 2 && parts[1] === 'minReader' && known) {
+        const usual = canonicalJson(section === 'tools' ? TOOLS_MIN_READER : SECTION_MIN_READER[section as keyof typeof SECTION_MIN_READER]);
         const one = a.has(p) !== b.has(p);
         if (one && (a.get(p) ?? b.get(p)) === usual) continue;
         n++;
@@ -1510,6 +2008,12 @@ function deploymentFallback(cfg: Config): { icloud: AccountSwitches; policy: Pan
 //   calendar-add      calendar
 //   calendar-remove   calendar
 //   undo              rev
+//   S3, read by src/auth/tools-form.ts (one tool or one preset per form; `builtin` is a built-in's default name):
+//   tool-rename       builtin, name
+//   tool-describe     builtin, description
+//   tool-hide, tool-show, tool-restore   builtin
+//   preset-put        previous ('' = new), builtin, name, description, fix.<argument>, val.<argument>
+//   preset-remove     name
 
 interface EditOk {
   ok: true;
@@ -1525,7 +2029,8 @@ interface EditOk {
   /** account-remove: what the clean-up step needs. */
   removal?: { account: string; app: string | null; provider: ProviderKind | null };
 }
-interface EditBad { ok: false; reasons: string[]; section: OwnerSection; back: string }
+/** `typed`: a refused tool or preset form's fields as the owner typed them (normalized), so the editor can be shown again with them. */
+interface EditBad { ok: false; reasons: string[]; section: OwnerSection; back: string; typed?: Record<string, string> }
 interface EditContext { deps: AppDeps; snap: SettingsSnapshot; scope: RequestScope }
 
 const accountHref = (id: string): string => `${ACCOUNT_PATH}?id=${encodeURIComponent(id)}`;
@@ -1548,7 +2053,7 @@ async function takenAccountIds(ctx: EditContext): Promise<Set<string> | null> {
 
 /** An account id from a label: lowercase letters, digits and dashes, starting with a letter; a number is added when taken. */
 export function deriveAccountId(label: string, taken: ReadonlySet<string>): string | null {
-  let s = label.toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  let s = label.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
   if (!/^[a-z]/.test(s)) s = `account-${s}`.replace(/-+$/, '');
   s = s.slice(0, 24).replace(/-+$/, '');
   if (s.length < 2) s = 'account';
@@ -1824,11 +2329,26 @@ async function parseEdit(params: URLSearchParams, ctx: EditContext, stage: 'plan
         : bad('changes', CHANGES_PATH, PROBLEM_TEXT.edit_invalid as string);
       break;
     }
-    default:
-      r = bad('overview', OVERVIEW_PATH, 'Unknown change.');
+    default: {
+      // S3: the tool and preset forms (src/auth/tools-form.ts). Their field names are their own (the confirm page's `base` is the
+      // revision), and they refuse a field sent twice themselves.
+      const t = parseToolsEdit(edit, params, { accounts: configuredAccountIds(ctx) });
+      if (t === null) r = bad('overview', OVERVIEW_PATH, 'Unknown change.');
+      else if (!t.ok) r = { ...bad('tools', t.back, ...t.reasons), ...(t.typed !== undefined ? { typed: t.typed } : {}) };
+      else r = { ok: true, edit: t.edit, fields: t.fields, secret: null, section: 'tools', back: t.back, home: t.home };
+    }
   }
   if (dup.size > 0) return bad(r.section, r.back, 'A field of the form was sent more than once. Nothing was changed. Reload the page and try again.');
   return r;
+}
+
+/** The ids of the configured accounts (the iCloud alias included) as Claude's requests see them; [] when the configuration cannot be read. */
+function configuredAccountIds(ctx: EditContext): string[] {
+  try {
+    return getGatewayConfigFor(ctx.deps.env, withSettings(ctx.deps.cfg, ctx.snap)).accounts.map((a) => a.id);
+  } catch {
+    return [];
+  }
 }
 
 // ----- POST /owner/settings/plan, POST /owner/settings/apply, POST /owner/account/remove-cleanup -----
@@ -1837,10 +2357,11 @@ type FormGate = { ok: true; session: OwnerSession; params: URLSearchParams } | {
 
 /**
  * The checks every state-changing owner form passes, in the order /owner/action uses: same Origin, a session, a
- * form-urlencoded body within ACTION_BODY_MAX, this session's CSRF token, and a fresh action token of this session, claimed
- * (single use) before anything else happens.
+ * form-urlencoded body within `maxBytes` (ACTION_BODY_MAX; SETTINGS_BODY_MAX for the two settings routes, the limit decided
+ * before anything is parsed), this session's CSRF token, and a fresh action token of this session, claimed (single use)
+ * before anything else happens.
  */
-async function formGate(req: Request, deps: AppDeps, scope: RequestScope): Promise<FormGate> {
+async function formGate(req: Request, deps: AppDeps, scope: RequestScope, maxBytes: number = ACTION_BODY_MAX): Promise<FormGate> {
   const { cfg, log, state } = deps;
   const cid = scope.correlationId;
   if (!isSameOrigin(req, cfg)) {
@@ -1853,7 +2374,7 @@ async function formGate(req: Request, deps: AppDeps, scope: RequestScope): Promi
     log.warn('owner_action', { cid, reason: 'content_type' });
     return { ok: false, response: errorHtml(400, 'Unsupported request.') };
   }
-  const text = await readTextLimited(req, ACTION_BODY_MAX);
+  const text = await readTextLimited(req, maxBytes);
   if (text === null) {
     log.warn('owner_action', { cid, reason: 'body_too_large' });
     return { ok: false, response: errorHtml(400, 'This form is too large to process. Nothing was changed.') };
@@ -1889,6 +2410,67 @@ async function refusedResponse(deps: AppDeps, session: OwnerSession, section: Ow
   return htmlResponse(planRefusedPage({ ...(await postFrame(deps, session)), section, reasons, back }, nonce), nonce, { status });
 }
 
+/**
+ * S3: the settings forms the owner types text into on the Tools pages. A refused one is shown as its EDITOR again, filled with
+ * what was typed (every owner page is no-store and every field autocomplete=off, so the browser's Back button would bring back an
+ * empty form), with the reasons above it. The typed values go back only to the owner who typed them, escaped, into form fields;
+ * nothing is stored.
+ */
+const TYPED_TOOL_FORMS: ReadonlySet<string> = new Set(['tool-rename', 'tool-describe', 'preset-put']);
+
+/** The editor of a refused tool-rename, tool-describe or preset-put form with `fields` (the normalized typed fields); null when it cannot be built. */
+async function typedEditorResponse(deps: AppDeps, scope: RequestScope, session: OwnerSession, snap: SettingsSnapshot,
+  fields: Readonly<Record<string, string>>, reasons: readonly string[]): Promise<Response | null> {
+  const od = overlaid(deps, snap);
+  const st = toolsState(snap);
+  if (!st.readable || st.off || st.failClosed) return null;
+  const edit = fields.edit ?? '';
+  const base = fields.builtin ?? '';
+  const nameOf = (b: BuiltinToolName): string => (st.view !== null && Object.hasOwn(st.view.builtin, b) ? st.view.builtin[b]?.name : undefined) ?? b;
+  const common = { failClosed: st.failClosed, settingsOff: st.off, problems: toolsPageProblems(snap) };
+  if (edit === 'tool-rename' || edit === 'tool-describe') {
+    if (!isBuiltinToolName(base)) return null;
+    const row = toolRows(od, scope, st.view).find((r) => r.base === base);
+    if (row === undefined) return null;
+    const nonce = newNonce();
+    const view: ToolEditView = {
+      ...(await postFrame(deps, session)), ...common, row, preview: previewOf(od, scope, st.view, { builtin: base }),
+      refused: { reasons, ...(edit === 'tool-rename' ? { name: fields.name ?? '' } : { description: fields.description ?? '' }) },
+    };
+    return htmlResponse(toolEditPage(view, nonce), nonce, { status: 422 });
+  }
+  if (edit === 'preset-put') {
+    if (!isCategoryToolName(base)) return null;
+    const previous = fields.previous ?? '';
+    const existing = previous !== '' && st.view !== null && Object.hasOwn(st.view.presets, previous);
+    const e0 = toolSurface(null).byName(base);
+    const form: PresetFormView = {
+      previous: existing ? previous : '', name: fields.name ?? '', base, baseName: nameOf(base), baseTitle: e0?.title ?? base,
+      baseDescription: e0?.description ?? '', description: fields.description ?? '', args: toolArgViewsTyped(base, fields), guide: null,
+    };
+    const nonce = newNonce();
+    const view: PresetEditView = {
+      ...(await postFrame(deps, session)), ...common, bases: [], accounts: accountChoices(od), mode: existing ? 'edit' : 'new', form,
+      preview: existing ? previewOf(od, scope, st.view, { preset: previous }) : null, refused: { reasons },
+    };
+    return htmlResponse(presetEditPage(view, nonce), nonce, { status: 422 });
+  }
+  return null;
+}
+
+/**
+ * A refused settings form: for a tool-rename, tool-describe or preset-put form (`typed` = its normalized fields) the editor again
+ * with what was typed and the reasons; for any other form the plain refusal page.
+ */
+async function refusedForm(deps: AppDeps, scope: RequestScope, session: OwnerSession, snap: SettingsSnapshot, section: OwnerSection, back: string,
+  reasons: readonly string[], typed: Readonly<Record<string, string>> | undefined): Promise<Response> {
+  if (typed !== undefined && TYPED_TOOL_FORMS.has(typed.edit ?? '')) {
+    const page = await typedEditorResponse(deps, scope, session, snap, typed, reasons);
+    if (page !== null) return page;
+  }
+  return refusedResponse(deps, session, section, back, reasons);
+}
+
 /** The settings as they are now, or the refusal page when they cannot be changed (the read failed, or they are off). */
 async function writableSettings(deps: AppDeps, scope: RequestScope, session: OwnerSession): Promise<SettingsSnapshot | Response> {
   const snap = await readSettings(deps, scope);
@@ -1901,7 +2483,7 @@ async function planFor(deps: AppDeps, env: Env, scope: RequestScope, snap: Setti
   try {
     const prior = e.edit.kind === 'undo' ? await undoPrior(deps, e.edit.rev) : undefined;
     const p = await planChange(snap, e.edit, env, deps.cfg, prior);
-    if ('refused' in p) return { refused: [...new Set(p.refused.map(problemText))] };
+    if ('refused' in p) return { refused: [...new Set(p.refused.map((x) => problemText(x, e.edit)))] };
     return p;
   } catch (err) {
     deps.log.warn('owner_action', { cid: scope.correlationId, reason: 'settings_plan_failed', errName: errName(err) });
@@ -1930,8 +2512,15 @@ async function planResponse(deps: AppDeps, scope: RequestScope, session: OwnerSe
   }
   unlisted += unlistedChanges(snap.doc ?? emptyDoc(), planned.next);
   let kept: string[];
+  let plannedTools: ToolsView | null = null;
+  // false when the planned tool list could not be worked out: the preview is then not shown (it must never fall back to the
+  // built-in default and call that "what Claude will see").
+  let plannedKnown = false;
   try {
-    kept = ceilingKept(deps.cfg, snap.view, validateDoc(planned.next).view);
+    const plannedView = validateDoc(planned.next).view;
+    plannedTools = plannedView.tools;
+    plannedKnown = true;
+    kept = ceilingKept(deps.cfg, snap.view, plannedView);
   } catch {
     kept = [];
   }
@@ -1939,20 +2528,54 @@ async function planResponse(deps: AppDeps, scope: RequestScope, session: OwnerSe
     ...frame, section: e.section, summary: planned.summary, direction: planned.direction, hash: planned.hash, lines,
     fields: { ...e.fields, base: String(planned.base) }, secretAgain: e.secret !== null, stepUp, message, back: e.back, ceilingKept: kept,
     unlisted, removal: e.removal === undefined ? null : { provider: e.removal.provider },
+    preview: toolPlanPreview(overlaid(deps, snap), scope, plannedTools, e.edit, plannedKnown),
   }, nonce), nonce);
+}
+
+/**
+ * What Claude will see once a tool or preset change is saved (the planned state); null for any other change. `plannedKnown`
+ * false: the planned tool list could not be worked out, so a tool or preset change says the preview cannot be shown (it never
+ * shows the built-in default as "what Claude will see").
+ */
+export function toolPlanPreview(deps: AppDeps, scope: RequestScope, planned: ToolsView | null, edit: SettingsEdit, plannedKnown = true): ToolPlanPreview | null {
+  if (!plannedKnown && (edit.kind === 'tool.set' || edit.kind === 'preset.put')) {
+    return { heading: edit.kind === 'tool.set' ? `Tool ${edit.base}` : `Preset ${edit.name}`, after: null, note: PREVIEW_UNAVAILABLE_TEXT };
+  }
+  switch (edit.kind) {
+    case 'tool.set': {
+      const after = previewOf(deps, scope, planned, { builtin: edit.base });
+      return {
+        heading: `Tool ${edit.base}`, after,
+        note: after !== null && !after.listed
+          ? 'Claude will not see this tool once the change is saved, because it is hidden.'
+          : 'This is how the tool will be listed to Claude once the change is saved. A new conversation reads it.',
+      };
+    }
+    case 'preset.put': {
+      const after = previewOf(deps, scope, planned, { preset: edit.name });
+      return {
+        heading: `Preset ${edit.name}`, after,
+        note: after === null ? 'The preset would not be listed to Claude.' : 'This is how the preset will be listed to Claude once the change is saved. A new conversation reads it.',
+      };
+    }
+    case 'preset.remove':
+      return { heading: `Preset ${edit.name}`, after: null, note: 'The preset is removed: Claude no longer sees it, and a call to it is refused from then on.' };
+    default:
+      return null;
+  }
 }
 
 /** POST /owner/settings/plan: shows exactly what an edit would change. It changes nothing (the action token is spent). */
 async function settingsPlan(req: Request, env: Env, deps: AppDeps, scope: RequestScope): Promise<Response> {
-  const g = await formGate(req, deps, scope);
+  const g = await formGate(req, deps, scope, SETTINGS_BODY_MAX);
   if (!g.ok) return g.response;
   const { session, params } = g;
   const snap = await writableSettings(deps, scope, session);
   if (snap instanceof Response) return snap;
   const e = await parseEdit(params, { deps, snap, scope }, 'plan');
-  if (!e.ok) return refusedResponse(deps, session, e.section, e.back, e.reasons);
+  if (!e.ok) return refusedForm(deps, scope, session, snap, e.section, e.back, e.reasons, e.typed);
   const planned = await planFor(deps, env, scope, snap, e);
-  if ('refused' in planned) return refusedResponse(deps, session, e.section, e.back, planned.refused);
+  if ('refused' in planned) return refusedForm(deps, scope, session, snap, e.section, e.back, planned.refused, e.fields);
   deps.log.info('owner_action', { cid: scope.correlationId, decision: 'settings-plan', direction: planned.direction });
   return planResponse(deps, scope, session, snap, e, planned, null);
 }
@@ -1965,7 +2588,7 @@ async function settingsPlan(req: Request, env: Env, deps: AppDeps, scope: Reques
 async function applySettingsRoute(req: Request, env: Env, deps: AppDeps, scope: RequestScope): Promise<Response> {
   const { log } = deps;
   const cid = scope.correlationId;
-  const g = await formGate(req, deps, scope);
+  const g = await formGate(req, deps, scope, SETTINGS_BODY_MAX);
   if (!g.ok) return g.response;
   const { session, params } = g;
   const posted = params.get('hash') ?? '';
@@ -1977,9 +2600,9 @@ async function applySettingsRoute(req: Request, env: Env, deps: AppDeps, scope: 
   const snap = await writableSettings(deps, scope, session);
   if (snap instanceof Response) return snap;
   const e = await parseEdit(params, { deps, snap, scope }, 'apply');
-  if (!e.ok) return refusedResponse(deps, session, e.section, e.back, e.reasons);
+  if (!e.ok) return refusedForm(deps, scope, session, snap, e.section, e.back, e.reasons, e.typed);
   const planned = await planFor(deps, env, scope, snap, e);
-  if ('refused' in planned) return refusedResponse(deps, session, e.section, e.back, planned.refused);
+  if ('refused' in planned) return refusedForm(deps, scope, session, snap, e.section, e.back, planned.refused, e.fields);
   if (planned.hash !== posted) {
     // Same base revision and a secret in the edit: the only thing that can differ is the secret pasted the second time.
     // A new plan would be bound to that second secret, so the owner starts again instead.
@@ -2002,7 +2625,9 @@ async function applySettingsRoute(req: Request, env: Env, deps: AppDeps, scope: 
       const nonce = newNonce();
       return htmlResponse(removeCleanupPage({ ...(await postFrame(deps, session)), ...e.removal, result: null }, nonce), nonce);
     }
-    return seeOther(deps, `${e.home}${e.home.includes('?') ? '&' : '?'}notice=settings-applied`);
+    // The sentence about a changed tool list is only true after a change that touched the tools (an undo included).
+    const touchedTools = toolsTouched(snap.doc, planned.next);
+    return seeOther(deps, `${e.home}${e.home.includes('?') ? '&' : '?'}notice=${touchedTools ? 'settings-applied-tools' : 'settings-applied'}`);
   }
   if ('conflict' in result) {
     const written = result.secretWritten === true;
@@ -2011,7 +2636,7 @@ async function applySettingsRoute(req: Request, env: Env, deps: AppDeps, scope: 
     // The refusal page says "Nothing was changed", which is not true once the secret is stored: say what happened instead.
     if (fresh instanceof Response) return written ? errorHtml(409, SECRET_WRITTEN_CONFLICT_MESSAGE) : fresh;
     const again = await planFor(deps, env, scope, fresh, e);
-    if ('refused' in again) return written ? errorHtml(409, SECRET_WRITTEN_CONFLICT_MESSAGE) : refusedResponse(deps, session, e.section, e.back, again.refused);
+    if ('refused' in again) return written ? errorHtml(409, SECRET_WRITTEN_CONFLICT_MESSAGE) : refusedForm(deps, scope, session, fresh, e.section, e.back, again.refused, e.fields);
     return planResponse(deps, scope, session, fresh, e, again, written ? SECRET_WRITTEN_CONFLICT_MESSAGE : CONFLICT_MESSAGE);
   }
   log.warn('owner_action', { cid, decision: 'settings-apply', reason: result.refused });

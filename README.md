@@ -16,9 +16,9 @@ The bridge logs in to iCloud with an Apple **app-specific password** that exists
 
 **It is:**
 
-- A stateless MCP server (Streamable HTTP at `https://<your-host>/mcp`) with 20 tools for mail, calendar and contacts ([docs/TOOLS.md](docs/TOOLS.md)).
+- A stateless MCP server (Streamable HTTP at `https://<your-host>/mcp`) with 20 tools for mail, calendar and contacts ([docs/TOOLS.md](docs/TOOLS.md)). Since S3 you can **rename, re-describe and hide** any of them on the owner panel's **Tools** page, and make **presets** (a tool with some arguments fixed or taken away, such as a send tool that can only send to your accountant), so what Claude is shown may differ from the built-in list in TOOLS.md; every rule of the built-in tool still applies to a preset ([docs/DEPLOY.md](docs/DEPLOY.md#30-updating-a-live-deployment-s3-the-tools-page-rename-hide-and-preset-tools), [docs/OPERATIONS.md](docs/OPERATIONS.md#tools-and-presets-what-claude-sees-and-what-to-know)).
 - Optionally, one funnel for your **Google and Microsoft mail** too, personal (gmail.com, Outlook.com) or work (Google Workspace, Microsoft 365), any number of accounts. You register one Google app and one Microsoft app once, type their client id and secret on the owner panel (stored sealed, never shown again), add the accounts and sign each in at the provider, with no keys to handle in a file or terminal. The same seven mail tools then **read, save drafts, send, move, flag and move to Trash** in those accounts (`account` names the one you mean; `accounts_list` shows them, each with its provider, the address it signed in as, its status and, when something needs doing, a hint). The same gates hold: an email goes out only to the allowlist, otherwise it is saved as a draft; every account has its own switches (on or off, read, write, send, read-only, draft-only) and daily limits; a `remove` moves to Archive or Trash and nothing is deleted for good ([docs/DEPLOY.md](docs/DEPLOY.md#29-updating-a-live-deployment-s2-google-and-microsoft-accounts-and-a-panel-that-manages-things), [docs/OPERATIONS.md](docs/OPERATIONS.md#the-owner-page)). Check your employer's policy before adding work mail.
-- An owner panel that **manages** things, not only shows them: provider apps, accounts and their switches, iCloud's switches (they can only restrict), the send allowlist, daily limits and writable shared calendars, a change log with **undo**, and the audit trail. A change that lets Claude do more asks for your passkey again; one that only restricts does not. Changes apply on Claude's next call.
+- An owner panel that **manages** things, not only shows them: provider apps, accounts and their switches, iCloud's switches (they can only restrict), the send allowlist, daily limits and writable shared calendars, the **tools Claude sees** (rename, hide, presets), a change log with **undo**, and the audit trail (searchable across every stored call). A change that lets Claude do more asks for your passkey again; one that only restricts does not. Changes apply on Claude's next call.
 - Its own OAuth 2.1 authorization server. You approve each connection with a **passkey** on the bridge's own consent page. An approval succeeds only within 10 minutes of you clicking **Connect Claude now** on the owner panel's Overview page.
 - A set of server-side safety gates for an agent that may be manipulated:
   - mail goes out only to an allowlist of addresses, otherwise it becomes a draft for you to review;
@@ -85,7 +85,7 @@ The repository has a single initial commit and the rest of the tree is uncommitt
    2. Create the KV namespace. Edit `wrangler.jsonc`: replace every `REPLACE_ME` (route, KV id, hostname, mail address, DAV username), and set the capability switches. (The send allowlist is set later on the owner panel.)
    3. `pnpm exec wrangler secret put APPLE_APP_PASSWORD` and `pnpm exec wrangler secret put SETUP_TOKEN`, typed in **your own** terminal only.
    4. `pnpm exec wrangler deploy`; optionally add the WAF rule.
-   5. Enroll two passkeys at `https://<host>/setup` and on the owner panel's Security page (`/owner/security`), create the OAuth client there, click **Connect Claude now** on the Overview page (`/owner`), and add the custom connector in Claude. Optionally, then register a Google and a Microsoft app and add your mail accounts on the panel ([docs/DEPLOY.md section 29](docs/DEPLOY.md#29-updating-a-live-deployment-s2-google-and-microsoft-accounts-and-a-panel-that-manages-things)).
+   5. Enroll two passkeys at `https://<host>/setup` and on the owner panel's Security page (`/owner/security`), create the OAuth client there, click **Connect Claude now** on the Overview page (`/owner`), and add the custom connector in Claude. Optionally, then register a Google and a Microsoft app and add your mail accounts on the panel ([docs/DEPLOY.md section 29](docs/DEPLOY.md#29-updating-a-live-deployment-s2-google-and-microsoft-accounts-and-a-panel-that-manages-things)), and rename, hide or preset tools on the Tools page ([section 30](docs/DEPLOY.md#30-updating-a-live-deployment-s3-the-tools-page-rename-hide-and-preset-tools)).
 3. Run the manual checklist in [docs/LIVE-TEST.md](docs/LIVE-TEST.md). No automated test and no AI agent has ever held your real iCloud credentials, so only you can do this.
 4. Keep [docs/OPERATIONS.md](docs/OPERATIONS.md) at hand for rotation, the kill switches, restoring backups, alerts and incident response.
 
@@ -94,10 +94,10 @@ The repository has a single initial commit and the rest of the tree is uncommitt
 | Document | Contents |
 |---|---|
 | [docs/DEPLOY.md](docs/DEPLOY.md) | Ordered first-deployment guide, every variable and secret |
-| [docs/OPERATIONS.md](docs/OPERATIONS.md) | The owner panel (seven pages: Overview, Accounts, Provider apps, Policy, Changes, Activity, Security), how a change is made and undone, Google and Microsoft sign-ins, rotation, kill switches, audit, backups, limits, logs and alerts, upgrades, incident response, troubleshooting |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | The owner panel (eight pages: Overview, Accounts, Provider apps, Policy, Tools, Changes, Activity, Security), how a change is made and undone, Google and Microsoft sign-ins, rotation, kill switches, audit, backups, limits, logs and alerts, upgrades, incident response, troubleshooting |
 | [docs/SECURITY.md](docs/SECURITY.md) | Threat model, trust boundaries, what the gates do and do not guarantee, residual risks, requirements SEC-1…SEC-66 |
 | [docs/LIVE-TEST.md](docs/LIVE-TEST.md) | Manual post-deployment checklist, including every item that cannot be verified offline |
-| [docs/TOOLS.md](docs/TOOLS.md) | Reference for all 20 MCP tools, identifiers, pagination, time zones, the untrusted-content envelope, errors |
+| [docs/TOOLS.md](docs/TOOLS.md) | Reference for all 20 MCP tools (and how the owner's renames, hidden tools and presets change what a client sees), identifiers, pagination, time zones, the untrusted-content envelope, errors |
 | [docs/DESIGN.md](docs/DESIGN.md) | The design specification, describing the system as built, with the review resolutions |
 
 ## Project layout
@@ -165,7 +165,7 @@ Other scripts: `pnpm run types` regenerates the runtime types (`wrangler types -
 - Reminders and tasks, "this and following" recurrence edits, calendar-sharing management, a free/busy tool; subscribed calendars are read-only.
 - Contact photos (never fetched, returned or written); editing contact groups (groups are read-only and hidden from lists).
 - More than one user or Apple Account; sending from aliases; MCP prompts, resources, sampling or elicitation.
-- Changing the allowlist, capability switches or limits through any tool or the owner page. These are deploy-time configuration only.
+- Changing the send allowlist, the capability switches or the limits through any MCP tool: Claude cannot change them. The capability switches (`CAP_*`) are deploy-time configuration only; the send allowlist, the daily limits and the writable shared calendars are managed by you on the owner panel (a change that adds to them asks for your passkey), and the deployment file can still hold them as an upper limit.
 
 **Other limitations to know about:**
 

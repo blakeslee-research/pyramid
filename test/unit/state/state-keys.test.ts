@@ -4,8 +4,8 @@ import { describe, expect, it } from 'vitest';
 import type { OAuthProvider } from '../../../src/config/connectors';
 import { AccountIdZ, OAuthAppZ, QUOTA_ACTIONS as SCHEMA_QUOTA_ACTIONS } from '../../../src/config/schema';
 import {
-  CACHE_KEY_RE, isAccountId, isCacheKey, isDailyQuotaKey, isLeaseKind, isQuotaKey, isSuffixAccount, LEGACY_CACHE_KEYS, LEGACY_LEASE_KINDS,
-  LEGACY_QUOTA_KEYS, LINK_PROVIDERS, QUOTA_ACTIONS, quotaKeyFor, storageKeyFor,
+  accountQuotaKeys, CACHE_KEY_RE, isAccountId, isCacheKey, isDailyQuotaKey, isLeaseKind, isQuotaKey, isSuffixAccount, isWebToolId,
+  LEGACY_CACHE_KEYS, LEGACY_LEASE_KINDS, LEGACY_QUOTA_KEYS, LINK_PROVIDERS, QUOTA_ACTIONS, quotaKeyFor, storageKeyFor, WEB_CALLS, WEB_MINUTE,
 } from '../../../src/state/state-keys';
 
 const LONG_TAG = `t${'a'.repeat(23)}`;          // 24 chars: the longest tag
@@ -167,5 +167,74 @@ describe('isAccountId and LINK_PROVIDERS (schema v4)', () => {
     expect(OAuthAppZ.options.map((o) => o.shape.provider.value)).toEqual([...LINK_PROVIDERS]);
     const pinned: readonly OAuthProvider[] = LINK_PROVIDERS;
     expect(pinned).toHaveLength(2);
+  });
+});
+
+// S3 (decision 108): the grammar of the web-tool counters ships one deploy before S4 writes them (SEC-105, readers first). A web
+// tool id is `[a-z][a-z0-9_-]{1,40}` (2 to 41 characters), assigned once by S4 and never changed on a rename.
+describe('the web quota keys (S3 grammar, no writer until S4)', () => {
+  const LONG_ID = `w${'a'.repeat(40)}`;          // 41 characters: the longest id
+  const IDS = ['ab', 'w1', 'search-web', 'fetch_page', 'a-b_c-9', LONG_ID];
+  const BAD_IDS = ['', 'a', `${LONG_ID}a`, 'A1', 'aB', '1ab', '-ab', '_ab', 'a.b', 'a b', 'a:b', 'a/b', 'a@b', 'ab\n', ' ab', 'ab ', 'ä-b', 'ab\u0000'];
+
+  it('the names and the id grammar', () => {
+    expect(WEB_CALLS).toBe('web-calls');
+    expect(WEB_MINUTE).toBe('web-minute');
+    for (const id of IDS) expect(isWebToolId(id), id).toBe(true);
+    for (const id of [...BAD_IDS, ...NON_STRINGS]) expect(isWebToolId(id), String(id)).toBe(false);
+  });
+
+  it('web-calls@g and web-calls@w:<id> are per-UTC-day keys: UTC-day window and the daily validator only', () => {
+    for (const k of ['web-calls@g', ...IDS.map((id) => `web-calls@w:${id}`)]) {
+      expect(isQuotaKey(k, 'utc-day'), k).toBe(true);
+      expect(isQuotaKey(k, 'minute'), k).toBe(false);
+      expect(isDailyQuotaKey(k), k).toBe(true);
+    }
+  });
+
+  it('web-minute@w:<id> is a per-minute key: minute window only, never a daily key', () => {
+    for (const k of IDS.map((id) => `web-minute@w:${id}`)) {
+      expect(isQuotaKey(k, 'minute'), k).toBe(true);
+      expect(isQuotaKey(k, 'utc-day'), k).toBe(false);
+      expect(isDailyQuotaKey(k), k).toBe(false);
+    }
+  });
+
+  it('refuses a missing or malformed id, a wrong scope letter, the other window and look-alike names, in both windows', () => {
+    const bad = [
+      ...BAD_IDS.map((id) => `web-calls@w:${id}`), ...BAD_IDS.map((id) => `web-minute@w:${id}`),
+      // no scope, a wrong scope letter, a tag or account scope (only `w:<id>` and the global `@g` exist for web keys)
+      'web-calls', 'web-calls@', 'web-calls@w', 'web-calls@t:ab', 'web-calls@t:work', 'web-calls@a:m365', 'web-calls@a:ab', 'web-calls@x:ab',
+      'web-calls@W:ab', 'web-calls@G', 'web-calls@g ', 'web-calls@g@g', 'web-calls@g:ab', 'web-calls@w:ab@g', 'web-calls@w:ab@w:cd',
+      'web-minute', 'web-minute@', 'web-minute@g', 'web-minute@t:ab', 'web-minute@a:m365', 'web-minute@x:ab', 'web-minute@w', 'web-minute@w:ab@g',
+      // other names, case, a daily action with a web scope, a web action with a legacy scope
+      'WEB-CALLS@g', 'Web-Calls@w:ab', 'web_calls@g', 'web-call@g', 'web-calls-x@g', 'web@g', 'web-minutes@w:ab',
+      'send@w:ab', 'imap-logins@w:ab', 'web-calls@a:icloud', 'web-minute@a:icloud', '@w:ab', 'w:ab',
+    ];
+    for (const k of bad) {
+      for (const w of ['utc-day', 'minute']) expect(isQuotaKey(k, w), `${JSON.stringify(k)} ${w}`).toBe(false);
+      expect(isDailyQuotaKey(k), JSON.stringify(k)).toBe(false);
+    }
+    // the right key in the wrong window, and an unknown window, stay refused
+    expect(isQuotaKey('web-calls@g', 'minute')).toBe(false);
+    expect(isQuotaKey('web-calls@w:ab', 'minute')).toBe(false);
+    expect(isQuotaKey('web-minute@w:ab', 'utc-day')).toBe(false);
+    for (const w of ['hour', '', 'UTC-DAY', undefined, null, 1]) {
+      expect(isQuotaKey('web-calls@g', w)).toBe(false);
+      expect(isQuotaKey('web-minute@w:ab', w)).toBe(false);
+    }
+    for (const k of NON_STRINGS) { expect(isQuotaKey(k, 'utc-day')).toBe(false); expect(isDailyQuotaKey(k)).toBe(false); }
+  });
+
+  it("the widening leaves today's keys, the builders and the per-account purge list exactly as they were", () => {
+    expect([...LEGACY_QUOTA_KEYS]).toEqual([...QUOTA_ACTIONS, 'imap-logins']);
+    for (const k of LEGACY_QUOTA_KEYS) for (const w of ['utc-day', 'minute']) expect(isQuotaKey(k, w), `${k} ${w}`).toBe(true);
+    // accountPurge deletes exactly these rows of one account; a web key belongs to no account, expires with its window and needs no row
+    expect(accountQuotaKeys('m365')).toEqual([...QUOTA_ACTIONS.map((a) => `${a}@a:m365`), 'imap-logins@a:m365']);
+    expect(accountQuotaKeys('m365').some((k) => k.startsWith('web-'))).toBe(false);
+    // no builder makes a web key: storageKeyFor and quotaKeyFor still take only the daily actions and the login quota
+    for (const a of QUOTA_ACTIONS) expect(quotaKeyFor('global', a).startsWith('web-')).toBe(false);
+    expect(() => quotaKeyFor('global', 'web-calls' as 'send')).toThrow(/state-keys/);
+    expect(() => storageKeyFor('m365', { quota: 'web-calls' as 'send' })).toThrow(/state-keys/);
   });
 });

@@ -31,14 +31,14 @@ describe('createLogger', () => {
     const c = capture();
     const fields = {
       cid: 'c', route: '/r', method: 'GET', status: 1, durMs: 2, tool: 't', code: 'x', upstream: 'imap', attempt: 3, count: 4, decision: 'd',
-      reason: 'r', family: 'mail.read', adjust: 'a', errName: 'E', connector: 'icloud-calendar',
+      reason: 'r', family: 'mail.read', adjust: 'a', errName: 'E', connector: 'icloud-calendar', called: 'n',
       // not allowlisted:
       password: TEST_PASSWORD, token: TEST_PASSWORD, authorization: `Basic ${TEST_PASSWORD}`, email: 'owner@icloud.com', subject: 'Secret',
       url: 'https://x/?token=1', headers: { a: 1 }, body: 'b', message: TEST_PASSWORD, stack: 'at x', cause: TEST_PASSWORD, level: 'fatal', event: 'x',
     };
     c.log.info('tool_call', fields as unknown as LogFields);
     const rec = c.recs()[0]!;
-    expect(Object.keys(rec).sort()).toEqual(['adjust', 'attempt', 'cid', 'code', 'connector', 'count', 'decision', 'durMs', 'errName', 'event', 'family',
+    expect(Object.keys(rec).sort()).toEqual(['adjust', 'attempt', 'called', 'cid', 'code', 'connector', 'count', 'decision', 'durMs', 'errName', 'event', 'family',
       'level', 'method', 'reason', 'route', 'status', 'tool', 'upstream'].sort());
     expect(rec.level).toBe('info');
     expect(rec.event).toBe('tool_call');

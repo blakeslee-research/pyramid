@@ -7,9 +7,10 @@
 //    its rev is passed as knownRev and an `unchanged` answer reuses it (the same view object, so the Config overlay and the
 //    gateway model memos hit). Past 60 s the head is read in full again, because a restored store could reissue a revision
 //    number with another document.
-//  - A failed read → source 'unavailable': every section present in the last known head (all four when nothing is known,
-//    or when that head is older than 60 s) gets its fail-closed default, and one `config` error line (reason
-//    settings_unavailable, the error's constructor name).
+//  - A failed read → source 'unavailable': every section present in the last known head (every section when nothing is
+//    known, or when that head is older than 60 s) gets its fail-closed default, and one `config` error line (reason
+//    settings_unavailable, the error's constructor name). S3: the same holds for `tools`, whose default hides every
+//    built-in tool and has no preset: with a fresh head that had no tools section the built-ins stay as they are.
 //
 // applyChange, in order: (1) re-plan the edit from a fresh loadSettings, a different hash or base is a conflict; (2) a
 // widening change needs the passkey step-up bound to that hash (verifyStepUp); (3) each secret: sealPanelSecret then
@@ -26,7 +27,7 @@ import type { AppDeps } from '../core/context';
 import { BridgeError } from '../core/errors';
 import { appSecretAad, sealPanelSecret } from '../core/secrets';
 import { stateCall, type SealedSecretInfo, type SettingsRevision } from '../core/state';
-import { EMPTY_VIEW, canonicalJson, type PanelDoc, type SettingsProblem, type SettingsSnapshot } from './doc';
+import { ALL_SECTION_NAMES, EMPTY_VIEW, canonicalJson, type PanelDoc, type SettingsProblem, type SettingsSnapshot } from './doc';
 import { planChange, type PlannedChange } from './plan';
 import { failClosedFor, isPlainObject, parseApps, parseStoredDoc, type ValidatedDoc } from './validate';
 
@@ -62,20 +63,22 @@ let unavailableNothingKnown: SettingsSnapshot | null = null;
 /**
  * The snapshot of a failed read. A cached head younger than SETTINGS_CACHE_TTL_MS keeps its missing sections missing (the
  * deployment's values) and fails closed in the ones it has; with no head, or one older than that (the stored document may
- * have gained sections since, so a deployment value could be wider than what is stored now), all four fail closed.
+ * have gained sections since, so a deployment value could be wider than what is stored now), every section fails closed
+ * (S3: `tools` included, so no tool is listed until the store answers). S3 fix pass (S-a): `mailFilterPresent` is the
+ * young head's own answer, and true with no head or an old one (the stored document may have gained a mail filter since).
  */
 function unavailableSnapshot(now: number): SettingsSnapshot {
   const problem: SettingsProblem = { code: 'settings_unavailable' };
   if (cache === null || now < cache.fetchedAt || now - cache.fetchedAt >= SETTINGS_CACHE_TTL_MS) {
     unavailableNothingKnown ??= Object.freeze({
       rev: -1, doc: null, problems: Object.freeze([problem]), source: 'unavailable' as const,
-      view: failClosedFor(['apps', 'accounts', 'icloud', 'policy']), at: 0,
+      view: failClosedFor(ALL_SECTION_NAMES, true), at: 0,
     });
     return unavailableNothingKnown;
   }
   cache.unavailable ??= Object.freeze({
     rev: cache.rev, doc: cache.parsed.doc, problems: Object.freeze([...cache.parsed.problems, problem]), source: 'unavailable' as const,
-    view: failClosedFor(cache.parsed.present), at: cache.at,
+    view: failClosedFor(cache.parsed.present, cache.parsed.view.mailFilterPresent !== false), at: cache.at,
   });
   return cache.unavailable;
 }

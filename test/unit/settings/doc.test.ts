@@ -3,10 +3,30 @@
 import { describe, expect, it } from 'vitest';
 import { sha256Hex } from '../../../src/core/crypto';
 import {
-  ALL_FAIL_CLOSED_VIEW, CODE_SETTINGS_VERSION, DEFAULT_SWITCHES, FAIL_CLOSED, MAX_SUMMARY, PANEL_SECRET_RE, PanelAccountZ, PanelAppZ,
-  PanelPolicyZ, SECTION_MIN_READER, SECTION_NAMES, UNPRINTABLE_RE, canonicalJson, changeHash, emptyDoc, isMicrosoftAuthority,
-  isPlainLabel, plainText, secretDigest, secretRefNames, secretRefOf, utf8Bytes,
+  ALL_FAIL_CLOSED_VIEW, CODE_SETTINGS_VERSION, DEFAULT_SWITCHES, EMPTY_VIEW, FAIL_CLOSED, MAX_DOC_BYTES, MAX_SUMMARY, PANEL_SECRET_RE,
+  PanelAccountZ, PanelAppZ, PanelPolicyZ, SECTION_BUDGETS, SECTION_MIN_READER, SECTION_NAMES, SETTINGS_PROBLEM_CODES, UNPRINTABLE_RE,
+  canonicalJson, changeHash, emptyDoc, isMicrosoftAuthority, isPlainLabel, plainText, secretDigest, secretRefNames, secretRefOf, utf8Bytes,
 } from '../../../src/settings/doc';
+
+describe('S3 fix pass: section budgets (S-c) and the dropped-text problem code (A-4)', () => {
+  it('web 96 KiB and mailFilter 64 KiB (out of the old web 160 KiB); the total stays the document limit', () => {
+    const by = Object.fromEntries(SECTION_BUDGETS.map((g) => [g.group, g]));
+    expect(SECTION_BUDGETS.map((g) => g.group)).toEqual(['settings', 'tools', 'web', 'mailFilter', 'providers']);
+    expect(by.web!.bytes).toBe(96 * 1_024);
+    expect(by.web!.sections).toEqual(['web']);
+    expect(by.mailFilter!.bytes).toBe(64 * 1_024);
+    expect(by.mailFilter!.sections).toEqual(['mailFilter']);
+    expect(by.settings!.bytes).toBe(448 * 1_024);
+    expect(by.tools!.bytes).toBe(320 * 1_024);
+    expect(by.providers!.bytes).toBe(96 * 1_024);
+    expect(SECTION_BUDGETS.reduce((n, g) => n + g.bytes, 0)).toBe(MAX_DOC_BYTES);
+    expect(SECTION_BUDGETS.reduce((n, g) => n + g.bytes, 0)).toBe(1_024 * 1_024);
+  });
+  it('tool_text_dropped is a settings problem code', () => {
+    expect(SETTINGS_PROBLEM_CODES).toContain('tool_text_dropped');
+    expect(SETTINGS_PROBLEM_CODES).toContain('preset_dropped');
+  });
+});
 
 describe('canonical JSON', () => {
   it('sorts keys at every depth, keeps array order, drops undefined members, no whitespace', () => {
@@ -139,7 +159,9 @@ describe('defaults', () => {
     expect(FAIL_CLOSED.icloud).toEqual({ enabled: true, ops: { read: true, write: false, send: false }, readOnly: true, draftOnly: true });
     expect(FAIL_CLOSED.policy).toEqual({ outboundAllowlist: [], writableSharedCalendars: [],
       dailyCaps: { send: 0, drafts: 0, 'mail-updates': 0, 'mail-trash': 0, 'calendar-writes': 0, 'contact-writes': 0, deletes: 0 } });
-    expect(ALL_FAIL_CLOSED_VIEW).toEqual(FAIL_CLOSED);
+    // S3 fix pass (S-a): the all-fail-closed view also says a mail filter may be stored (it cannot be known).
+    expect(ALL_FAIL_CLOSED_VIEW).toEqual({ ...FAIL_CLOSED, mailFilterPresent: true });
+    expect(EMPTY_VIEW.mailFilterPresent).toBe(false);
     expect(Object.isFrozen(FAIL_CLOSED.policy.dailyCaps)).toBe(true);
   });
 

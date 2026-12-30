@@ -98,7 +98,8 @@ describe('loadSettings', () => {
     t.state.failNext('settingsGet');
     const s = await loadSettings(t.deps, 'cid-x');
     expect(s.source).toBe('unavailable');
-    expect(s.view).toEqual(FAIL_CLOSED);
+    // S3 fix pass (S-a): with nothing known a mail filter may be stored: `mailFilterPresent` true.
+    expect(s.view).toEqual({ ...FAIL_CLOSED, mailFilterPresent: true });
     expect(s.problems).toEqual([{ code: 'settings_unavailable' }]);
     const lines = t.records().filter((r) => r.event === 'config');
     expect(lines).toHaveLength(1);
@@ -112,7 +113,8 @@ describe('loadSettings', () => {
     t.state.failNext('settingsGet');
     const s = await loadSettings(t.deps, 'cid');
     expect(s.source).toBe('unavailable');
-    expect(s.view).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null });
+    // S3 fix pass (S-a): the young head had no mail filter: `mailFilterPresent` false.
+    expect(s.view).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilterPresent: false });
     // The same unavailable snapshot is reused while the outage lasts (the overlay memo keeps hitting).
     t.state.failNext('settingsGet');
     expect(await loadSettings(t.deps, 'cid')).toBe(s);
@@ -127,13 +129,14 @@ describe('loadSettings', () => {
     // Still young: the sections that head lacked keep the deployment's values.
     now += SETTINGS_CACHE_TTL_MS - 1;
     t.state.failNext('settingsGet');
-    expect((await loadSettings(t.deps, 'cid')).view).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null });
+    // S3 fix pass (S-a): `mailFilterPresent` false while the head is young, true past its lifetime.
+    expect((await loadSettings(t.deps, 'cid')).view).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilterPresent: false });
     // Past the lifetime: the stored document may have gained a policy or accounts since, so nothing falls back.
     now += 2;
     t.state.failNext('settingsGet');
     const s = await loadSettings(t.deps, 'cid');
     expect(s.source).toBe('unavailable');
-    expect(s.view).toEqual(FAIL_CLOSED);
+    expect(s.view).toEqual({ ...FAIL_CLOSED, mailFilterPresent: true });
     expect(s.problems).toContainEqual({ code: 'settings_unavailable' });
   });
 

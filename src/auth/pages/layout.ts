@@ -40,6 +40,8 @@ export const NOTICES: Readonly<Record<string, string>> = Object.freeze({
   'mail-remove-trash': 'Removed mail now goes to Trash. iCloud deletes messages in Trash after about 30 days.',
   // S2: settings changes (the change flow, owner.ts settingsApply) and the clean-up after removing an account.
   'settings-applied': 'Saved. Claude uses the new settings from its next request.',
+  // After a change that touched the tools (owner.ts settingsApply): the tool list is read when a conversation starts.
+  'settings-applied-tools': 'Saved. Claude uses the new settings from its next request; a changed tool list shows in a new Claude conversation.',
   'secrets-forgotten': 'The stored secrets that no app uses any more were deleted.',
   'secrets-none': 'There were no unused stored secrets to delete.',
   'account-cleaned': 'The removed account’s stored sign-in and data were deleted.',
@@ -190,6 +192,23 @@ export function selectField(name: string, label: string, options: readonly { val
   return `<label>${esc(label)} <select name="${esc(name)}">${opts}</select>${hint !== undefined ? `<span class="hint">${esc(hint)}</span>` : ''}</label>`;
 }
 
+/**
+ * A labelled multi-line text box with an optional hint under it. A browser drops the first line break right after the opening
+ * tag, so one is always written there: the box then holds exactly `value`, even a value that begins with a line break.
+ */
+export function textareaField(name: string, label: string, value: string, o: {
+  rows?: number; maxlength?: number; required?: boolean; hint?: string; id?: string;
+} = {}): string {
+  const attrs = [
+    `name="${esc(name)}"`, `rows="${o.rows ?? 4}"`,
+    o.maxlength !== undefined ? `maxlength="${o.maxlength}"` : '',
+    o.required === true ? 'required' : '',
+    o.id !== undefined ? `id="${esc(o.id)}"` : '',
+    'autocomplete="off"', 'spellcheck="false"',
+  ].filter((a) => a !== '').join(' ');
+  return `<label>${esc(label)} <textarea ${attrs}>\n${esc(value)}</textarea>${o.hint !== undefined ? `<span class="hint">${esc(o.hint)}</span>` : ''}</label>`;
+}
+
 /** The provider's name in plain words. */
 export function providerName(p: string | null): string {
   return p === 'google' ? 'Google' : p === 'microsoft' ? 'Microsoft' : 'unknown provider';
@@ -262,6 +281,7 @@ a{color:var(--accent)}
 h1{font-size:1.5rem;line-height:1.25;margin:.4rem 0 .3rem}
 h2{font-size:1.05rem;margin:2rem 0 .6rem;padding-bottom:.35rem;border-bottom:1px solid var(--line)}
 h3{font-size:.95rem;margin:1.2rem 0 .4rem}
+h4{font-size:.9rem;margin:.9rem 0 .3rem}
 p{margin:.5rem 0}ul{margin:.4rem 0;padding-left:1.3rem}
 .lead,.muted{color:var(--mute)}.lead{margin:0 0 1rem}
 code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.88em;overflow-wrap:anywhere}
@@ -307,8 +327,8 @@ dt{font-weight:600}dd{margin:0;overflow-wrap:anywhere}
 form.inline{display:inline}
 button{font:inherit;padding:.38rem .9rem;margin:.15rem .2rem .15rem 0;cursor:pointer;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:.5rem}
 button:hover{border-color:var(--accent)}
-button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-input,select{font:inherit;padding:.35rem .5rem;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:.5rem;max-width:100%}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+input,select,textarea{font:inherit;padding:.35rem .5rem;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:.5rem;max-width:100%}
 label{display:block;margin:.5rem 0}
 .filters{display:flex;flex-wrap:wrap;gap:.6rem 1rem;align-items:flex-end;margin:.6rem 0}
 .filters label{margin:0;font-size:.85rem;color:var(--mute);font-weight:600}.filters select{display:block;margin-top:.15rem;min-width:9rem}
@@ -325,6 +345,23 @@ label.check{display:flex;gap:.5rem;align-items:flex-start}label.check input{marg
 .actions{display:flex;flex-wrap:wrap;gap:.2rem .4rem;align-items:center;margin:.5rem 0}
 .copy{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}.copy code{padding:.3rem .5rem;background:var(--offbg);border-radius:.4rem}
 .diff td.before{color:var(--bad)}.diff td.after{color:var(--ok)}
+.diff td span{white-space:pre-wrap;overflow-wrap:anywhere}
+pre.preview{margin:.3rem 0;padding:.6rem .8rem;background:var(--offbg);border:1px solid var(--line);border-radius:.5rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.84rem;max-height:26rem}
+.preview-box{background:var(--card);border:1px solid var(--line);border-radius:.8rem;padding:.7rem 1.1rem;margin:.6rem 0}
+.preview-box h3{margin-top:.2rem}
+.toollist{display:grid;gap:.8rem;margin:.6rem 0}
+.tool .desc{margin:.3rem 0;overflow-wrap:anywhere}
+.tool .presets{margin:.5rem 0 .2rem;padding-left:1rem;border-left:3px solid var(--line)}
+.tool .presets>div{margin:.5rem 0}
+.arg{border-top:1px solid var(--line);padding:.6rem 0}
+.arg:first-of-type{border-top:0}
+.arg .name{font-weight:650}
+.arg .req{color:var(--att);font-size:.82rem;font-weight:600;margin-left:.4rem}
+.arg .doc{color:var(--mute);font-size:.88rem;margin:.1rem 0 .3rem;overflow-wrap:anywhere}
+.arg textarea,.arg input[type="text"],.arg input[type="number"],.arg select{display:block;margin:.25rem 0 0 1.6rem;width:calc(100% - 1.6rem)}
+.arg .accts label{margin:.15rem 0 .15rem 1.6rem}
+form.settings textarea{display:block;width:100%;margin-top:.15rem}
+.steps-box ol{margin:.4rem 0}
 .big{font-size:1.05rem}
 a.button{display:inline-block;padding:.38rem .9rem;margin:.15rem .2rem .15rem 0;border:1px solid var(--accent);border-radius:.5rem;text-decoration:none;background:var(--card)}
 fieldset{border:0;padding:0;margin:.6rem 0}legend{font-weight:600;padding:0;margin-bottom:.2rem}
@@ -389,6 +426,7 @@ export const OWNER_SECTIONS: readonly { id: OwnerSection; label: string; href: s
   { id: 'accounts', label: 'Accounts', href: '/owner/accounts' },
   { id: 'apps', label: 'Provider apps', href: '/owner/apps' },
   { id: 'policy', label: 'Policy', href: '/owner/policy' },
+  { id: 'tools', label: 'Tools', href: '/owner/tools' },
   { id: 'changes', label: 'Changes', href: '/owner/changes' },
   { id: 'activity', label: 'Activity', href: '/owner/activity' },
   { id: 'security', label: 'Security', href: '/owner/security' },
@@ -406,6 +444,9 @@ export function noticeBanner(code: string | null): string {
   return text !== undefined ? `<p class="notice" id="notice" role="status">${esc(text)}</p>\n` : '';
 }
 
+/** Shown on the Overview and Accounts pages while a mail filter of a newer version of Pyramid is stored (OwnerFrame.mailFilterNewer). */
+export const MAIL_FILTER_NEWER_TEXT = 'A mail filter was set up with a newer version of Pyramid. This version cannot apply it, so Claude cannot read mail until you deploy the newer version again.';
+
 /**
  * One owner page: header (host, session end, Sign out), navigation, notice banner, the page title and lead line, then
  * the body. Every owner page keeps <body data-page="owner"> (the inline script's dispatch key: confirm dialogs and the
@@ -418,7 +459,9 @@ export function ownerShell(section: OwnerSection, title: string, lead: string, v
 </div></header>
 ${ownerNav(section)}
 `;
-  const main = `${noticeBanner(v.notice)}<h1>${esc(title)}</h1>
+  const filterNewer = v.mailFilterNewer === true && (section === 'overview' || section === 'accounts')
+    ? `<p class="warn" id="mail-filter-newer">${esc(MAIL_FILTER_NEWER_TEXT)}</p>\n` : '';
+  const main = `${noticeBanner(v.notice)}${filterNewer}<h1>${esc(title)}</h1>
 ${lead !== '' ? `<p class="lead">${esc(lead)}</p>\n` : ''}${body}`;
   return layout(`${title} · Pyramid owner`, 'owner', nonce, main, true, 'same-origin', { bodyAttrs: ` data-section="${esc(section)}"`, before: head });
 }

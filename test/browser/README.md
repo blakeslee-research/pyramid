@@ -9,7 +9,7 @@ Starting the Worker under `wrangler dev` is itself a check: workerd refuses work
 (for example generating random values at module load), which the unit-test runtime tolerates. If the Worker does not
 come up, `start-worker.sh` exits and the log in `/tmp/wrangler.log` shows why.
 
-What it covers, in order (155 checks in the script; it prints each as PASS or FAIL; the numbering below groups them by topic, and the script's own step numbers differ slightly in order):
+What it covers, in order (188 checks in the script; it prints each as PASS or FAIL; the numbering below groups them by topic, and the script's own step numbers differ slightly in order):
 
 1. **First-time setup.**
    - The throwaway `SETUP_TOKEN` is strong (random, 48 characters).
@@ -24,8 +24,8 @@ What it covers, in order (155 checks in the script; it prints each as PASS or FA
    passkey: the sign-in options carry an **empty `allowCredentials`**, so the browser must find the passkey as a
    discoverable credential. A credential imported **without** discoverability cannot sign in (the page ends on "The
    passkey prompt was cancelled or failed."); the same passkey as a discoverable credential can.
-3. **Owner panel** (seven pages: `/owner` Overview, `/owner/accounts`, `/owner/apps` Provider apps, `/owner/policy`,
-   `/owner/changes`, `/owner/activity`, `/owner/security`, each reached through the navigation).
+3. **Owner panel** (eight pages: `/owner` Overview, `/owner/accounts`, `/owner/apps` Provider apps, `/owner/policy`,
+   `/owner/tools` Tools, `/owner/changes`, `/owner/activity`, `/owner/security`, each reached through the navigation).
    - Every owner form carries the CSRF token and a **single-use action token**. Create the OAuth client: the id and
      secret are shown once. **Reloading that page (form resubmission) shows the 409 "already submitted" page**, no
      secret, and the client id is unchanged.
@@ -51,6 +51,35 @@ What it covers, in order (155 checks in the script; it prints each as PASS or FA
        is back.
      - The provider-app and account steps need `LINKED_TOKEN_KEY` in `$WORK/bridge.env` (the key that seals client secrets
        and sign-ins). Without it the script records one failure and skips them.
+   - **Tools (S3).** The Tools page lists the 20 built-in tools (each shown), opens with "Let Claude send only to certain
+     people" in three steps with a button, and always says that tool changes show in a new Claude conversation. The tool
+     editor previews exactly what Claude sees now (name, description, input schema as JSON, whether it can be used).
+     - **Hide** a tool: restricting, no passkey; the confirm page says Claude will not see it. **Show** it again needs the
+       passkey. **Rename** needs the passkey; the confirm page shows the planned name. Give a tool a description containing
+       `<script>` and `</pre>`: the confirm page, the Tools page and the editor show it as text (nothing runs, nothing is
+       injected), the confirm page shows all of it, and the preview adds the fixed sentences the code appends. A **refused**
+       description (a 1,400-character text with the word the screen refuses) comes back as the editor itself: the reasons
+       above it, the whole typed text still in the form, nothing saved, and no advice to use the Back button (a browser's Back
+       would show an empty form). **Restore**
+       the built-in name and description: restricting, no passkey.
+     - The guided flow: the button opens the preset form for the send tool with `to` to be fixed and `cc` and `bcc` taken
+       away. Create "send_to_accountant" (passkey): the confirm page previews what Claude will read, with no address in
+       it and no `to`, `cc` or `bcc` left to fill in. The Tools page then offers "Hide this tool" in one click
+       (no passkey); the preset stays listed under the hidden send tool. The change log reads these changes in plain
+       words and never shows a description.
+   - **Tools over MCP and the Activity log (S3, after the client rotation).** With the preset in place and the send tool
+     hidden, `tools/list` no longer lists `mail_send`, lists `send_to_accountant` with the base title and "(preset)" and a
+     schema without `to`, `cc` and `bcc`, and carries the fixed address nowhere. A call to the hidden `mail_send` is refused;
+     a call to the preset that names a recipient is refused first (`fixed_by_preset`), before anything is sent.
+     The script then **seeds audit rows** with refused write calls (an empty `mail_update` is `invalid_input` and is
+     audited; no upstream is contacted): 520 by default, set `ACTIVITY_SEED_ROWS=<n>` for a shorter run (the "past row 500"
+     claim is then only proven when n is above 500). RL_MCP allows 120 requests a minute per grant, so seeding is paced at
+     100 a minute (about five minutes for 520 rows). Activity shows 25 calls a page with "Searched back to <date>", the
+     Older link walks every stored call exactly once to "Searched everything older than the page above" (a page after the
+     first never claims "the whole log"), the filter finds the preset's call
+     ("send_to_accountant (preset of mail_send)") among all of them, and filtering by the built-in finds it too.
+     Finally the preset is removed (no passkey), the removal is undone from the change log (passkey: it lets Claude do
+     more), the preset is removed again and the send tool shown again, and the tool list is the one of step 4c.
 4. **OAuth authorization-code flow, acting as Claude's client.**
    - Read the RFC 9728 and RFC 8414 metadata.
    - Open `/authorize` with PKCE S256, the exact redirect URI `https://claude.ai/api/mcp/auth_callback` and
@@ -117,8 +146,12 @@ The script exits 0 only when every check passes, and writes a JSON report to `$W
   removing `$WORK` removes it. (Wrangler also writes its logs outside the tree: under `~/.config/.wrangler/logs/` on
   Linux and `~/Library/Preferences/.wrangler/logs/` on macOS. Under `sudo` that is root's home, not yours.)
 - `RL_AUTH` allows 30 requests per minute per address group, and the local rate limiter enforces it. The script counts
-  its requests and pauses (about a minute at a time) when needed, so a full run takes about 6–8 minutes. `/mcp` is
-  charged to `RL_MCP` (120 per minute): anonymous requests per address group, authenticated ones per grant.
+  its requests and pauses (about a minute at a time) when needed, so a full run takes about 20 minutes in a container
+  (6–8 without the tool steps; the Activity seeding in step 9b adds about five minutes, see `ACTIVITY_SEED_ROWS`).
+  `/mcp` is charged to `RL_MCP` (120 per minute): anonymous requests per address group, authenticated ones per grant.
+- An owner session lasts 10 minutes, shorter than a full run. When a panel page sends the browser to the login page the
+  script signs in again with the same passkey and opens the page again (it prints a note; the sign-in itself is checked
+  in steps 2 and 10a), so a long run is not a failure.
 
 ## Prerequisites
 

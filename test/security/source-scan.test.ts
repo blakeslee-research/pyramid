@@ -1868,6 +1868,356 @@ describe('import boundaries of the settings store, the step-up module and the RE
 });
 
 // ---------------------------------------------------------------------------------------------
+// S3 (Run 2, the tool surface settings). New rules only; no rule above changed and none was weakened.
+//  1. `auditQuery` (the one Durable Object method S3 adds, no schema change) is named only by the owner panel (src/auth/owner.ts),
+//     which calls it through stateCall so a still-older object answers internal{state_method_missing} and the page falls back to
+//     listAudit; the two definition files hold it exactly once each.
+//  2. The `web-calls` and `web-minute` quota keys (S3 ships their grammar so the Durable Object accepts them one deploy before S4
+//     writes them, decision 108) are written by NOBODY in S3: the allow-list of files that may name them is EMPTY. The only
+//     exemption is the two files that DEFINE the grammar (src/state/state-keys.ts, src/core/state.ts: the validator and the
+//     key types); they hold no quota call.
+//  3. src/gateway/surface.ts (the pure tool-surface builder) imports no settings module but src/settings/tools-doc.ts, whose
+//     types and pure helpers it uses; it never reaches the planner, the store, the validator or the document types.
+//  4. Nothing outside src/auth/** imports src/auth/tools-form.ts (it turns the Tools page's forms into settings edits, so it
+//     belongs to the panel alone), and nothing outside src/auth/** and src/settings/** imports the planner src/settings/plan.ts.
+//     (Rule "settings" above, with its one named exemption for src/mcp/handler.ts, already keeps the planner and the store out
+//     of src/mcp/**, src/categories/**, src/connectors/** and src/protocols/**.)
+
+export const AUDIT_QUERY_METHOD = 'auditQuery';
+/** THE one place to allow callers of auditQuery. Why: the Activity page's paged read (GET /owner/activity) in the owner panel. */
+export const AUDIT_QUERY_CALLERS: readonly string[] = ['src/auth/owner.ts'];
+/** ONE occurrence in each definition file: the `async auditQuery(` definition, the `auditQuery(` declaration in BridgeStateApi. */
+export const AUDIT_QUERY_DEFINITION_COUNTS: DefinitionCounts = {
+  'src/state/bridge-state.ts': { [AUDIT_QUERY_METHOD]: 1 },
+  'src/core/state.ts': { [AUDIT_QUERY_METHOD]: 1 },
+};
+
+/** Any reference to `auditQuery` (a call, `stateCall(stub, 'auditQuery', …)`, alias, destructuring, type reference, escapes) outside its caller list and the two definition files. */
+export function scanAuditQueryCallers(file: string, src: string, allowed: readonly string[] = AUDIT_QUERY_CALLERS): Violation[] {
+  if (STATE_METHOD_FILES.has(file) || allowed.includes(file)) return [];
+  return namesInEitherDecoding(file, stripSource(src).noComments, [AUDIT_QUERY_METHOD], 'auditQuery named outside the owner panel (its one caller)');
+}
+
+/** THE (empty) allow-list of files that may name a web quota key in S3. S4 adds its writer here, in its own reviewed commit. */
+export const WEB_KEY_ALLOWED_FILES: readonly string[] = [];
+/** The only exemption: the two files that define the grammar (the key validator, and the key types of BridgeStateApi). */
+export const WEB_KEY_DEFINITION_FILES: readonly string[] = ['src/state/state-keys.ts', 'src/core/state.ts'];
+/**
+ * The spellings of a web quota key in code or string contents (escapes decoded): the names `web-calls` and `web-minute` anywhere
+ * (so `web-calls@g`, `web-calls@w:<id>` and `web-minute@w:<id>` built by literal, template or concatenation of the whole name), the
+ * identifiers `WEB_CALLS` and `WEB_MINUTE` the validator exports, and a literal that is only the prefix `web-` (closed by its quote,
+ * or continued by a template substitution), which a key could be built from.
+ */
+const WEB_KEY_SOURCE = "web-(?:calls|minute)|(?<![\\w$])(?:WEB_CALLS|WEB_MINUTE)(?![\\w$])|(['\"`])web-(?:\\1|\\$\\{)";
+
+export function scanWebQuotaKeys(file: string, src: string, allowed: readonly string[] = WEB_KEY_ALLOWED_FILES,
+  definitions: readonly string[] = WEB_KEY_DEFINITION_FILES): Violation[] {
+  if (definitions.includes(file) || allowed.includes(file)) return [];
+  const noComments = stripSource(src).noComments;
+  const rule = 'web quota key (web-calls, web-minute) named outside its definition files: nothing writes one in S3';
+  const [stripped, kept] = [decodeEscapes(noComments), decodeEscapes(noComments, { keepContinuations: true })]
+    .map((t) => matchAll(file, t, new RegExp(WEB_KEY_SOURCE, 'g'), rule));
+  return kept!.length > stripped!.length ? kept! : stripped!;
+}
+
+/** THE (empty) allow-list of files that may name an `mf-` (mail-filter) quota key in S3. The mail-filter step adds its writer here, in its own reviewed commit. */
+export const MF_KEY_ALLOWED_FILES: readonly string[] = [];
+/** The only exemption: the two files that define the grammar (the key validator, and the key types of BridgeStateApi). */
+export const MF_KEY_DEFINITION_FILES: readonly string[] = ['src/state/state-keys.ts', 'src/core/state.ts'];
+/**
+ * The spellings of an mf- quota key in code or string contents (escapes decoded): the names `mf-classify`, `mf-withheld` and
+ * `mf-test` anywhere (so every key built by literal, template or concatenation of the whole name), the identifiers `MF_CLASSIFY`,
+ * `MF_WITHHELD` and `MF_TEST` the validator exports, and a literal that is only the prefix `mf-` (closed by its quote, or continued
+ * by a template substitution), which a key could be built from.
+ */
+const MF_KEY_SOURCE = "mf-(?:classify|withheld|test)|(?<![\\w$])(?:MF_CLASSIFY|MF_WITHHELD|MF_TEST)(?![\\w$])|(['\"`])mf-(?:\\1|\\$\\{)";
+
+export function scanMailFilterQuotaKeys(file: string, src: string, allowed: readonly string[] = MF_KEY_ALLOWED_FILES,
+  definitions: readonly string[] = MF_KEY_DEFINITION_FILES): Violation[] {
+  if (definitions.includes(file) || allowed.includes(file)) return [];
+  const noComments = stripSource(src).noComments;
+  const rule = 'mail-filter quota key (mf-classify, mf-withheld, mf-test) named outside its definition files: nothing writes one in S3';
+  const [stripped, kept] = [decodeEscapes(noComments), decodeEscapes(noComments, { keepContinuations: true })]
+    .map((t) => matchAll(file, t, new RegExp(MF_KEY_SOURCE, 'g'), rule));
+  return kept!.length > stripped!.length ? kept! : stripped!;
+}
+
+export const SURFACE_FILE = 'src/gateway/surface.ts';
+export const TOOLS_DOC_FILE = 'src/settings/tools-doc.ts';
+/** The one settings module the tool-surface builder may import (the `tools` section's types, names and pure helpers). */
+export const SURFACE_SETTINGS_IMPORTS: readonly string[] = [TOOLS_DOC_FILE];
+
+/** surface.ts: any import (every form) of a settings module other than the pinned one, of a settings path no file resolves, or with a computed specifier. */
+export function scanSurfaceImports(file: string, src: string, files: ReadonlyMap<string, string> = FILES): Violation[] {
+  if (file !== SURFACE_FILE) return [];
+  const v: Violation[] = [];
+  for (const r of importFacts(files, file, src)) {
+    if (r.spec === null) { v.push({ file, line: r.line, rule: 'surface: a computed import in the pure tool-surface module' }); continue; }
+    const settings = r.target !== null ? r.target.startsWith('src/settings/') : /(^|\/)settings(\/|$)/.test(r.spec);
+    if (settings && !(r.target !== null && SURFACE_SETTINGS_IMPORTS.includes(r.target))) {
+      v.push({ file, line: r.line, rule: `surface: ${r.target ?? r.spec} imported; the tool surface imports only ${SURFACE_SETTINGS_IMPORTS.join(', ')} from settings` });
+    }
+  }
+  return v;
+}
+
+export const TOOLS_FORM_FILE = 'src/auth/tools-form.ts';
+
+/** Any import (every form) of src/auth/tools-form.ts from outside src/auth/**. No exemption. */
+export function scanToolsFormImports(file: string, src: string, files: ReadonlyMap<string, string> = FILES): Violation[] {
+  if (!file.startsWith('src/') || file.startsWith('src/auth/')) return [];
+  return importFacts(files, file, src).filter((r) => r.target === TOOLS_FORM_FILE)
+    .map((r) => ({ file, line: r.line, rule: 'tools-form: src/auth/tools-form.ts imported from outside src/auth/**' }));
+}
+
+/** Any import (every form) of the planner src/settings/plan.ts from outside src/auth/** and src/settings/**. No exemption. */
+export function scanPlannerImporters(file: string, src: string, files: ReadonlyMap<string, string> = FILES): Violation[] {
+  if (!file.startsWith('src/') || file.startsWith('src/auth/') || file.startsWith('src/settings/')) return [];
+  return importFacts(files, file, src).filter((r) => r.target === SETTINGS_PLAN_FILE)
+    .map((r) => ({ file, line: r.line, rule: 'planner: src/settings/plan.ts imported from outside src/auth/** and src/settings/**' }));
+}
+
+describe('auditQuery is named only by the owner panel (S3)', () => {
+  it('holds for every file in src/, and the pins are exact', () => {
+    expect(runRule(FILES, (f, s) => scanAuditQueryCallers(f, s))).toEqual([]);
+    expect(AUDIT_QUERY_CALLERS).toEqual(['src/auth/owner.ts']);
+    expect(Object.keys(AUDIT_QUERY_DEFINITION_COUNTS).sort()).toEqual([...STATE_METHOD_FILES].sort());
+    expect(definitionCountProblems(FILES, AUDIT_QUERY_DEFINITION_COUNTS)).toEqual([]);
+  });
+
+  it('is not vacuous: both definition files define or declare it, and the owner panel really calls it through stateCall (so an older object falls back)', () => {
+    for (const f of STATE_METHOD_FILES) expect(stripSource(FILES.get(f)!).code, f).toMatch(/(?<![\w$])auditQuery\(/);
+    expect(FILES.has('src/auth/owner.ts')).toBe(true);
+    const owner = stripSource(FILES.get('src/auth/owner.ts')!).noComments;
+    expect(namesInEitherDecoding('src/auth/owner.ts', owner, [AUDIT_QUERY_METHOD], 'x').length).toBeGreaterThan(0);
+    expect(owner).toMatch(/stateCall\(\s*[\w$.]+,\s*'auditQuery'/);
+    // The listAudit fallback is still there (the page reads S2's way while an object runs older code).
+    expect(owner).toMatch(/(?<![\w$])listAudit(?![\w$])/);
+  });
+
+  it('flags every spelling of a use outside the owner panel, accepts the panel, and ignores comments and look-alikes', () => {
+    let n = 0;
+    for (const src of [
+      'await state.auditQuery(f, null, 25);', 'await state?.auditQuery?.(f, b, 25);', "await state['auditQuery'](f, null, 25);", "await stateCall(stub, 'auditQuery', f, null, 25);",
+      'const { auditQuery } = state;', 'const q = state.auditQuery.bind(state);', "type T = BridgeStateApi['auditQuery'];", "await state['audit\\x51uery'](f, null, 25);",
+      "await state['audit\\\nQuery'](f, null, 25);", 'const q = Reflect.apply(state.auditQuery, state, args);',
+    ]) {
+      for (const file of ['src/auth/pages/activity.ts', 'src/auth/link-account.ts', 'src/settings/store.ts', 'src/mcp/handler.ts', 'src/gateway/tools.ts', 'src/state/other.ts', 'src/app.ts']) {
+        expect(scanAuditQueryCallers(file, src).length, `${file}: ${src}`).toBeGreaterThan(0);
+        n++;
+      }
+      expect(scanAuditQueryCallers('src/auth/owner.ts', src), src).toEqual([]);
+    }
+    expect(n).toBe(10 * 7);
+    for (const src of ['// await state.auditQuery(f, null, 25)\nconst a = 1;', '/* auditQuery */ const a = 1;', 'const a = auditQueryRows; const b = x.auditQueryAll; const c = preauditQuery; const d = auditQueries;',
+      "const m = 'audit query';"]) expect(scanAuditQueryCallers('src/auth/pages/activity.ts', src), src).toEqual([]);
+    // The two definition files are exempt (their counts are pinned); the rule takes its list as an argument.
+    for (const f of STATE_METHOD_FILES) expect(scanAuditQueryCallers(f, 'async auditQuery(a: F, b: number | null, c: number) { return x; }')).toEqual([]);
+    expect(scanAuditQueryCallers('src/auth/pages/activity.ts', 'await state.auditQuery(f, null, 25);', ['src/auth/pages/activity.ts'])).toEqual([]);
+    expect(scanAuditQueryCallers('src/auth/owner.ts', 'await state.auditQuery(f, null, 25);', [])).toHaveLength(1);
+  });
+
+  it('a forwarder, alias or quoted name added to a definition file breaks its occurrence pin; comments and look-alikes do not', () => {
+    const withAppended = (file: string, extra: string): Map<string, string> => new Map([...FILES].map(([f, s]) => [f, f === file ? `${s}\n${extra}\n` : s] as const));
+    for (const f of STATE_METHOD_FILES) {
+      expect(definitionCountProblems(withAppended(f, '// auditQuery\n/* auditQuery */\nexport const a = auditQueryRows; export const b = preauditQuery;'), AUDIT_QUERY_DEFINITION_COUNTS), f).toEqual([]);
+      expect(definitionCountProblems(withAppended(f, 'export const fwd = (s: BridgeStateApi) => s.auditQuery;'), AUDIT_QUERY_DEFINITION_COUNTS))
+        .toEqual([`${f}: auditQuery appears 2 times in its code, pinned 1`]);
+      expect(definitionCountProblems(withAppended(f, "export const fwd = (s: BridgeStateApi) => stateCall(s, 'audit\\x51uery', 1);"), AUDIT_QUERY_DEFINITION_COUNTS))
+        .toEqual([`${f}: auditQuery appears 2 times in its code, pinned 1`]);
+    }
+  });
+});
+
+describe('nothing writes a web quota key in S3: the allow-list is empty (decision 108)', () => {
+  it('holds for every file in src/, the allow-list is empty, and the only exemption is the two definition files', () => {
+    expect(runRule(FILES, (f, s) => scanWebQuotaKeys(f, s))).toEqual([]);
+    expect(WEB_KEY_ALLOWED_FILES).toEqual([]);
+    expect([...WEB_KEY_DEFINITION_FILES]).toEqual(['src/state/state-keys.ts', 'src/core/state.ts']);
+  });
+
+  it('is not vacuous: the definition files do name the keys, and they are the ONLY files that name them (without the exemption exactly they are flagged)', () => {
+    for (const f of WEB_KEY_DEFINITION_FILES) expect(scanWebQuotaKeys(f, FILES.get(f)!, [], []).length, f).toBeGreaterThan(0);
+    const naming = [...FILES].filter(([f, s]) => scanWebQuotaKeys(f, s, [], []).length > 0).map(([f]) => f).sort();
+    expect(naming).toEqual([...WEB_KEY_DEFINITION_FILES].sort());
+    // The validator exports the names a writer would build the keys from; the Durable Object module reaches them only through isQuotaKey and isDailyQuotaKey.
+    expect(stripSource(FILES.get('src/state/state-keys.ts')!).code).toMatch(/export const WEB_CALLS\b/);
+    expect(stripSource(FILES.get('src/state/state-keys.ts')!).code).toMatch(/export const WEB_MINUTE\b/);
+    // The validator is pure: it names no storage call at all (the other definition file only declares the interface).
+    expect(stripSource(FILES.get('src/state/state-keys.ts')!).code).not.toMatch(/(?<![\w$])(?:consumeQuotas?|countQuota|stateCall)(?![\w$])/);
+  });
+
+  it('flags every spelling of a web key outside the definition files, and nothing that only looks alike', () => {
+    let n = 0;
+    for (const src of [
+      "await state.consumeQuota('web-calls@g', 1, 5, 'utc-day');", 'const k = `web-calls@w:${id}`;', "await state.consumeQuota('web-minute@w:fetch', 1, 5, 'minute');",
+      'const k = WEB_CALLS;', "import { WEB_MINUTE } from '../state/state-keys';", "const k = 'web-' + kind + '@g';", 'const k = "web-" + a;', 'const k = `web-${kind}`;',
+      "const k = 'web\\x2dcalls@g';", "const k = 'web\\u002dminute@w:a1';", "const k = 'web-\\\ncalls@g';", "const k = 'web-minute';", "await stateCall(state, 'consumeQuotas', [{ key: 'web-calls@g', amount: 1, limit: null }]);",
+    ]) {
+      for (const file of ['src/gateway/quotas.ts', 'src/gateway/tools.ts', 'src/mcp/server.ts', 'src/auth/owner.ts', 'src/state/bridge-state.ts', 'src/settings/plan.ts', 'src/app.ts']) {
+        expect(scanWebQuotaKeys(file, src).length, `${file}: ${src}`).toBeGreaterThan(0);
+        n++;
+      }
+      for (const file of WEB_KEY_DEFINITION_FILES) expect(scanWebQuotaKeys(file, src), `${file}: ${src}`).toEqual([]);
+    }
+    expect(n).toBe(13 * 7);
+    for (const src of [
+      "// the key web-calls@g and WEB_CALLS\nconst a = 1;", '/* web-minute@w:x */ const a = 1;', 'const a = WEB_CALLSX; const b = myWEB_CALLS; const c = _WEB_MINUTE; const d = WEB_MINUTES;',
+      "const a = 'web-search'; const b = 'web'; const c = 'web_calls'; const d = 'webcalls'; const e = 'web calls'; const f = 'mail-web-ok';", "const a = 'we' + 'b';",
+      'const calls = 1; const minute = 2;',
+    ]) expect(scanWebQuotaKeys('src/gateway/quotas.ts', src), src).toEqual([]);
+    // The empty list is the one place to allow a writer: an allowed file is accepted, any other is still flagged.
+    expect(scanWebQuotaKeys('src/gateway/web-quotas.ts', "await state.consumeQuota('web-calls@g', 1, 5, 'utc-day');", ['src/gateway/web-quotas.ts'])).toEqual([]);
+    expect(scanWebQuotaKeys('src/gateway/other.ts', "await state.consumeQuota('web-calls@g', 1, 5, 'utc-day');", ['src/gateway/web-quotas.ts']).length).toBe(1);
+    expect(scanWebQuotaKeys('src/gateway/web-quotas.ts', "await state.consumeQuota('web-calls@g', 1, 5, 'utc-day');").length).toBe(1);
+  });
+});
+
+describe('nothing writes an mf- (mail-filter) quota key in S3: the allow-list is empty (readers first, as for the web keys)', () => {
+  it('holds for every file in src/, the allow-list is empty, and the only exemption is the two definition files', () => {
+    expect(runRule(FILES, (f, s) => scanMailFilterQuotaKeys(f, s))).toEqual([]);
+    expect(MF_KEY_ALLOWED_FILES).toEqual([]);
+    expect([...MF_KEY_DEFINITION_FILES]).toEqual(['src/state/state-keys.ts', 'src/core/state.ts']);
+  });
+
+  it('is not vacuous: the definition files do name the keys, and they are the ONLY files that name them', () => {
+    for (const f of MF_KEY_DEFINITION_FILES) expect(scanMailFilterQuotaKeys(f, FILES.get(f)!, [], []).length, f).toBeGreaterThan(0);
+    const naming = [...FILES].filter(([f, s]) => scanMailFilterQuotaKeys(f, s, [], []).length > 0).map(([f]) => f).sort();
+    expect(naming).toEqual([...MF_KEY_DEFINITION_FILES].sort());
+    for (const name of ['MF_CLASSIFY', 'MF_WITHHELD', 'MF_TEST']) expect(stripSource(FILES.get('src/state/state-keys.ts')!).code).toMatch(new RegExp(`export const ${name}\\b`));
+  });
+
+  it('flags every spelling of an mf- key outside the definition files, and nothing that only looks alike', () => {
+    let n = 0;
+    for (const src of [
+      "await state.consumeQuota('mf-classify@g', 1, 5, 'utc-day');", 'const k = `mf-classify@m:${id}`;', "await state.countQuota('mf-withheld@m:icloud', 1);",
+      "const k = 'mf-test@g';", 'const k = MF_CLASSIFY;', "import { MF_WITHHELD } from '../state/state-keys';", 'const k = MF_TEST + "@g";',
+      "const k = 'mf-' + kind + '@g';", 'const k = "mf-" + a;', 'const k = `mf-${kind}`;',
+      "const k = 'mf\\x2dclassify@g';", "const k = 'mf\\u002dtest@g';", "const k = 'mf-\\\nwithheld@m:a1';", "const k = 'mf-test';",
+      "await stateCall(state, 'consumeQuotas', [{ key: 'mf-classify@g', amount: 1, limit: null }]);",
+    ]) {
+      for (const file of ['src/gateway/quotas.ts', 'src/gateway/tools.ts', 'src/mcp/server.ts', 'src/auth/owner.ts', 'src/state/bridge-state.ts', 'src/settings/plan.ts', 'src/app.ts']) {
+        expect(scanMailFilterQuotaKeys(file, src).length, `${file}: ${src}`).toBeGreaterThan(0);
+        n++;
+      }
+      for (const file of MF_KEY_DEFINITION_FILES) expect(scanMailFilterQuotaKeys(file, src), `${file}: ${src}`).toEqual([]);
+    }
+    expect(n).toBe(15 * 7);
+    for (const src of [
+      "// the key mf-classify@g and MF_CLASSIFY\nconst a = 1;", '/* mf-test@g */ const a = 1;', 'const a = MF_CLASSIFYX; const b = myMF_TEST; const c = _MF_WITHHELD; const d = MF_TESTS;',
+      "const a = 'mf'; const b = 'mf_classify'; const c = 'mfclassify'; const d = 'mf classify'; const e = 'mail-mf-ok'; const f = 'IMF_FIXDATE';", "const a = 'm' + 'f';",
+      'const classify = 1; const withheld = 2;',
+    ]) expect(scanMailFilterQuotaKeys('src/gateway/quotas.ts', src), src).toEqual([]);
+    // The empty list is the one place to allow a writer: an allowed file is accepted, any other is still flagged.
+    expect(scanMailFilterQuotaKeys('src/gateway/mail-filter.ts', "await state.consumeQuota('mf-classify@g', 1, 5, 'utc-day');", ['src/gateway/mail-filter.ts'])).toEqual([]);
+    expect(scanMailFilterQuotaKeys('src/gateway/other.ts', "await state.consumeQuota('mf-classify@g', 1, 5, 'utc-day');", ['src/gateway/mail-filter.ts']).length).toBe(1);
+    expect(scanMailFilterQuotaKeys('src/gateway/mail-filter.ts', "await state.consumeQuota('mf-classify@g', 1, 5, 'utc-day');").length).toBe(1);
+  });
+});
+
+describe('import boundaries of the tool surface, the tools form and the planner (S3)', () => {
+  it('holds for every file in src/', () => {
+    expect(runRule(FILES, (f, s) => scanSurfaceImports(f, s))).toEqual([]);
+    expect(runRule(FILES, (f, s) => scanToolsFormImports(f, s))).toEqual([]);
+    expect(runRule(FILES, (f, s) => scanPlannerImporters(f, s))).toEqual([]);
+    // The existing rule (settings-free layers, one exemption) still holds exactly as pinned, with S3's new importers of the settings types in place.
+    expect(runRule(FILES, (f, s) => scanSettingsImports(f, s))).toEqual([]);
+    expect(SETTINGS_IMPORT_EXEMPTION).toEqual({ file: 'src/mcp/handler.ts', module: 'src/settings/store.ts', names: ['loadSettings'] });
+    expect([...SETTINGS_FREE_DIRS]).toEqual(['src/mcp/', 'src/categories/', 'src/connectors/', 'src/protocols/']);
+  });
+
+  it('pins the exact lists and is not vacuous: the modules exist, the surface really imports the tools-doc module, and the form is imported by the panel', () => {
+    expect([...SURFACE_SETTINGS_IMPORTS]).toEqual(['src/settings/tools-doc.ts']);
+    for (const f of [SURFACE_FILE, TOOLS_DOC_FILE, TOOLS_FORM_FILE, SETTINGS_PLAN_FILE, SETTINGS_STORE_FILE, 'src/auth/owner.ts']) expect(FILES.has(f), f).toBe(true);
+    const surface = importFacts(FILES, SURFACE_FILE, FILES.get(SURFACE_FILE)!);
+    expect(surface.filter((r) => r.target === TOOLS_DOC_FILE).length).toBeGreaterThan(0);
+    expect(surface.filter((r) => r.spec === null)).toEqual([]);
+    expect(surface.filter((r) => r.target !== null && r.target.startsWith('src/settings/')).map((r) => r.target)).toEqual(surface.filter((r) => r.target === TOOLS_DOC_FILE).map((r) => r.target));
+    // The panel is the form's importer (and the planner's, with the settings store), and that is allowed.
+    const importersOf = (m: string): string[] => [...FILES].filter(([f, s]) => importFacts(FILES, f, s).some((r) => r.target === m)).map(([f]) => f).sort();
+    expect(importersOf(TOOLS_FORM_FILE).length).toBeGreaterThan(0);
+    for (const f of importersOf(TOOLS_FORM_FILE)) expect(f.startsWith('src/auth/'), f).toBe(true);
+    for (const f of importersOf(SETTINGS_PLAN_FILE)) expect(f.startsWith('src/auth/') || f.startsWith('src/settings/'), f).toBe(true);
+    expect(importersOf(SETTINGS_PLAN_FILE)).toContain('src/auth/owner.ts');
+  });
+
+  it('the surface rule flags every other settings module in every import form, a computed import, and accepts the tools-doc module in every form', () => {
+    const files = new Map([...FILES, [SURFACE_FILE, 'export const x = 1;'], [TOOLS_DOC_FILE, 'export const y = 1;']]);
+    let n = 0;
+    for (const spec of ['../settings/plan', '../settings/store', '../settings/validate', '../settings/doc', '../settings/canonical', '../settings/plan.ts', '../settings/nope']) {
+      for (const src of [
+        `import { x } from '${spec}';`, `import type { X } from '${spec}';`, `import * as s from '${spec}';`, `export { x } from '${spec}';`, `export * from '${spec}';`, `import '${spec}';`,
+        `const m = await import('${spec}');`, `const m = require('${spec}');`, `import{x}from'${spec}';`, `import { type X, x } from '${spec}';`,
+      ]) {
+        expect(scanSurfaceImports(SURFACE_FILE, src, files).length, `${spec}: ${src}`).toBe(1);
+        n++;
+      }
+    }
+    expect(n).toBe(7 * 10);
+    expect(scanSurfaceImports(SURFACE_FILE, 'const m = await import(name);', files)).toEqual([
+      { file: SURFACE_FILE, line: 1, rule: 'surface: a computed import in the pure tool-surface module' }]);
+    for (const src of [
+      "import { x } from '../settings/tools-doc';", "import type { ToolsView } from '../settings/tools-doc';", "import { type BuiltinToolName, isCategoryToolName } from '../settings/tools-doc';",
+      "import * as t from '../settings/tools-doc';", "import { x } from '../settings/tools-doc.ts';", "export type { ToolsView } from '../settings/tools-doc';",
+      "import { forListing } from '../mcp/schemas';", "import { categoryTool } from './tool-catalog';", "import type { Config } from '../core/config';", "import { z } from 'zod';",
+      "// import { planChange } from '../settings/plan';\nconst s = \"import '../settings/store'\";",
+    ]) expect(scanSurfaceImports(SURFACE_FILE, src, files), src).toEqual([]);
+    // Other files are not this rule's scope (the settings-free layers have their own rule above).
+    expect(scanSurfaceImports('src/gateway/tool-catalog.ts', "import { planChange } from '../settings/plan';", files)).toEqual([]);
+    expect(scanSurfaceImports('src/gateway/tools.ts', "import { x } from '../settings/doc';", files)).toEqual([]);
+  });
+
+  it('the tools-form rule flags every import form from outside src/auth/**, and accepts the panel', () => {
+    const files = new Map([...FILES, [TOOLS_FORM_FILE, 'export const x = 1;']]);
+    let n = 0;
+    for (const [file, spec] of [['src/settings/plan.ts', '../auth/tools-form'], ['src/mcp/handler.ts', '../auth/tools-form'], ['src/gateway/tools.ts', '../auth/tools-form'],
+      ['src/core/config.ts', '../auth/tools-form'], ['src/categories/mail/entry.ts', '../../auth/tools-form'], ['src/app.ts', './auth/tools-form.ts']] as const) {
+      for (const src of [
+        `import { x } from '${spec}';`, `import type { X } from '${spec}';`, `import * as s from '${spec}';`, `export { x } from '${spec}';`, `export * from '${spec}';`, `import '${spec}';`,
+        `const m = await import('${spec}');`, `import{x}from'${spec}';`,
+      ]) {
+        expect(scanToolsFormImports(file, src, files).length, `${file}: ${src}`).toBe(1);
+        n++;
+      }
+    }
+    expect(n).toBe(6 * 8);
+    for (const [file, src] of [
+      ['src/auth/owner.ts', "import { parseToolsForm } from './tools-form';"], ['src/auth/pages/tools.ts', "import type { ToolsFormView } from '../tools-form';"],
+      ['src/auth/pages.ts', "import { x } from './tools-form';"], ['src/settings/plan.ts', "// import { x } from '../auth/tools-form';\nimport { y } from '../auth/tools-form-like';"],
+      ['test/unit/auth/tools-form.test.ts', "import { x } from '../../../src/auth/tools-form';"],
+    ] as const) expect(scanToolsFormImports(file, src, files), `${file}: ${src}`).toEqual([]);
+  });
+
+  it('the planner rule flags every import form from outside src/auth/** and src/settings/**, and the existing settings rule still flags the planner and the store in the layers it covers', () => {
+    let n = 0;
+    for (const [file, spec] of [['src/mcp/handler.ts', '../settings/plan'], ['src/mcp/server.ts', '../settings/plan'], ['src/gateway/surface.ts', '../settings/plan'], ['src/gateway/tools.ts', '../settings/plan'],
+      ['src/core/config.ts', '../settings/plan'], ['src/categories/mail/entry.ts', '../../settings/plan'], ['src/app.ts', './settings/plan.ts']] as const) {
+      for (const src of [`import { planChange } from '${spec}';`, `import type { SettingsEdit } from '${spec}';`, `export { planChange } from '${spec}';`, `import '${spec}';`, `const m = await import('${spec}');`]) {
+        expect(scanPlannerImporters(file, src).length, `${file}: ${src}`).toBe(1);
+        n++;
+      }
+    }
+    expect(n).toBe(7 * 5);
+    for (const [file, src] of [
+      ['src/auth/owner.ts', "import { planChange } from '../settings/plan';"], ['src/auth/pages/changes.ts', "import type { PlannedChange } from '../../settings/plan';"],
+      ['src/settings/store.ts', "import { planChange } from './plan';"], ['src/settings/validate.ts', "import type { SettingsEdit } from './plan';"],
+      ['src/mcp/handler.ts', "import type { SettingsView } from '../settings/doc';"], ['src/mcp/handler.ts', "import { loadSettings } from '../settings/store';"],
+      ['src/gateway/surface.ts', "import { isCategoryToolName } from '../settings/tools-doc';"], ['src/gateway/x.ts', "// import { planChange } from '../settings/plan';"],
+    ] as const) expect(scanPlannerImporters(file, src), `${file}: ${src}`).toEqual([]);
+    // S3 additions the existing rule must keep refusing in its settings-free layers (the one exemption is the handler's `loadSettings`, nothing else).
+    for (const file of ['src/mcp/server.ts', 'src/mcp/tools/account.ts', 'src/mcp/audit.ts', 'src/categories/mail/tools.ts', 'src/connectors/gmail-mail/index.ts', 'src/protocols/mailrest/gmail.ts']) {
+      const depth = file.split('/').length - 2;
+      const up = '../'.repeat(depth);
+      expect(scanSettingsImports(file, `import { planChange } from '${up}settings/plan';`).length, file).toBe(1);
+      expect(scanSettingsImports(file, `import { applyChange } from '${up}settings/store';`).length, file).toBe(1);
+      expect(scanSettingsImports(file, `import type { ToolsView } from '${up}settings/tools-doc';`), file).toEqual([]);
+    }
+    expect(scanSettingsImports('src/mcp/handler.ts', "import { loadSettings } from '../settings/store';")).toEqual([]);
+    expect(scanSettingsImports('src/mcp/handler.ts', "import { planChange } from '../settings/plan';").length).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
 // No server-initiated MCP messages.
 //
 // src/mcp/handler.ts creates the MCP handler with response mode 'auto': a reply is one JSON body unless the code
@@ -2942,8 +3292,8 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       'src/app.ts', 'src/auth/authorize.ts', 'src/auth/browser-js.ts', 'src/auth/edge.ts', 'src/auth/front.ts', 'src/auth/ip.ts',
       'src/auth/link-account.ts', 'src/auth/maintenance.ts', 'src/auth/owner.ts', 'src/auth/pages.ts', 'src/auth/pages/account-edit.ts', 'src/auth/pages/accounts.ts', 'src/auth/pages/activity.ts', 'src/auth/pages/apps.ts',
       'src/auth/pages/changes.ts', 'src/auth/pages/layout.ts',
-      'src/auth/pages/overview.ts', 'src/auth/pages/policy.ts', 'src/auth/pages/security.ts', 'src/auth/passkey.ts', 'src/auth/provider.ts',
-      'src/auth/session.ts', 'src/auth/setup.ts', 'src/auth/stepup.ts', 'src/auth/token-guard.ts',
+      'src/auth/pages/overview.ts', 'src/auth/pages/policy.ts', 'src/auth/pages/security.ts', 'src/auth/pages/tools.ts', 'src/auth/passkey.ts', 'src/auth/provider.ts',
+      'src/auth/session.ts', 'src/auth/setup.ts', 'src/auth/stepup.ts', 'src/auth/token-guard.ts', 'src/auth/tools-form.ts',
       'src/categories/calendar/dto.ts', 'src/categories/calendar/entry.ts', 'src/categories/calendar/hooks.ts', 'src/categories/calendar/inspect.ts', 'src/categories/calendar/module.ts',
       'src/categories/calendar/ops/get.ts', 'src/categories/calendar/ops/list.ts', 'src/categories/calendar/ops/write.ts',
       'src/categories/calendar/present/icloud.ts', 'src/categories/calendar/tools.ts',
@@ -2969,7 +3319,7 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       'src/gateway/cursors.ts', 'src/gateway/dav-call.ts',
       'src/gateway/dto-common.ts', 'src/gateway/fanout.ts', 'src/gateway/handles.ts', 'src/gateway/hosts.ts', 'src/gateway/ids.ts', 'src/gateway/inspect.ts', 'src/gateway/inspectors/rest-mail.ts',
       'src/gateway/kit.ts', 'src/gateway/oauth/access.ts', 'src/gateway/oauth/identity.ts', 'src/gateway/oauth/providers.ts', 'src/gateway/oauth/seal.ts', 'src/gateway/quotas.ts', 'src/gateway/registry.ts',
-      'src/gateway/resolve.ts', 'src/gateway/rest-send.ts', 'src/gateway/routes.ts', 'src/gateway/send.ts', 'src/gateway/session-scope.ts', 'src/gateway/sessions/imap.ts', 'src/gateway/sessions/smtp.ts', 'src/gateway/tools.ts',
+      'src/gateway/resolve.ts', 'src/gateway/rest-send.ts', 'src/gateway/routes.ts', 'src/gateway/send.ts', 'src/gateway/session-scope.ts', 'src/gateway/sessions/imap.ts', 'src/gateway/sessions/smtp.ts', 'src/gateway/surface.ts', 'src/gateway/tool-catalog.ts', 'src/gateway/tools.ts',
       'src/index.ts', 'src/mcp/audit.ts', 'src/mcp/compat.ts',
       'src/mcp/handler.ts', 'src/mcp/render.ts', 'src/mcp/schemas.ts', 'src/mcp/server.ts', 'src/mcp/tools/account.ts', 'src/mcp/tools/accounts.ts',
       'src/protocols/dav/caldav.ts', 'src/protocols/dav/carddav.ts', 'src/protocols/dav/client.ts',
@@ -2985,10 +3335,15 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       // src/gateway/rest-send.ts; the passkey step-up src/auth/stepup.ts; and the panel pages src/auth/pages/{apps,account-edit,policy,changes}.ts).
       // Written by the security-net writer before wave 2 of S2 landed; confirmed against the real closure by the integrator
       // (S2 part 2): exactly these, 177 modules.
-      'src/settings/doc.ts', 'src/settings/plan.ts', 'src/settings/store.ts', 'src/settings/validate.ts',
+      // S3: +6 (the tool surface settings: the `tools` section module src/settings/tools-doc.ts and the canonical-JSON helper it and the
+      // planner share, src/settings/canonical.ts; the tool catalogue and the pure tool-surface builder src/gateway/{tool-catalog,surface}.ts;
+      // the Tools page src/auth/pages/tools.ts and its form parser src/auth/tools-form.ts; each sits in its sorted place in this list). Written
+      // by the security-net writer while the other S3 writers were still creating these files; confirmed against the real closure by the
+      // integrator (S3 part 1, 2026-11-19): exactly these, 183 modules.
+      'src/settings/canonical.ts', 'src/settings/doc.ts', 'src/settings/plan.ts', 'src/settings/store.ts', 'src/settings/tools-doc.ts', 'src/settings/validate.ts',
       'src/state/bridge-state.ts', 'src/state/state-keys.ts',
     ]);
-    expect(live.size).toBe(177); // S2: 165 + 12 (see the list). S1a: 160 + the five owner panel page modules src/auth/pages/*.ts. D6c (confirmed by the test run: 166 - the service registry - the five facade shims src/{mail/service,linked/graph,linked/gmail,calendar/service,contacts/service}.ts). Before D6c, D6b stage 2: + 5 (gateway/{cursors,fanout,quotas,resolve}.ts, mcp/tools/accounts.ts). D6b stage 1: 157 + 7 (gateway/tools and the entry and tools of the three categories) - 3 (src/mcp/tools/{mail,calendar,contacts}.ts: no longer imported by live code); the facade shims and the service registry were still in the bundle until D6c
+    expect(live.size).toBe(183); // S3: 177 + 6 (see the list; confirmed against the real closure by the S3 integrator). S2: 165 + 12 (see the list). S1a: 160 + the five owner panel page modules src/auth/pages/*.ts. D6c (confirmed by the test run: 166 - the service registry - the five facade shims src/{mail/service,linked/graph,linked/gmail,calendar/service,contacts/service}.ts). Before D6c, D6b stage 2: + 5 (gateway/{cursors,fanout,quotas,resolve}.ts, mcp/tools/accounts.ts). D6b stage 1: 157 + 7 (gateway/tools and the entry and tools of the three categories) - 3 (src/mcp/tools/{mail,calendar,contacts}.ts: no longer imported by live code); the facade shims and the service registry were still in the bundle until D6c
   });
 
   it('flags a value import of a pinned module from any other file, in every form, and accepts type-only imports and listed importers', () => {

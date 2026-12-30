@@ -115,6 +115,11 @@ function decisionOf(tool: string, outcome: { result?: unknown; error?: unknown }
   return null;
 }
 
+/** S3: the audit `tool` column of a call of base `tool` under the published name `called` (see auditRecord). */
+export function auditToolColumn(tool: string, called?: string): string {
+  return called === undefined || called === tool ? tool : `${tool}/${called}`;
+}
+
 /** Deduplicated targets within MAX_TARGETS and MAX_TARGET_CHARS; what does not fit is counted in a `+<n> more` marker. */
 function boundTargets(all: readonly string[]): string[] {
   const unique = [...new Set(all)].filter((t) => t.length <= 2048);
@@ -139,6 +144,11 @@ function boundTargets(all: readonly string[]): string[] {
  * `account` (SEC-96): the account the call acted for. Omitted, null or `icloud` (the legacy account, every write today)
  * adds NO property, so the row is exactly the pre-SEC-96 one; any other valid account id adds `account`. An invalid id
  * throws BridgeError('internal') (accountArg; the value is never echoed), so nothing is recorded for it.
+ *
+ * `called` (S3): the published name the call used. Omitted, or equal to `tool` (the base's default name), the `tool`
+ * column is `tool`, exactly the S2 row; otherwise it is `<tool>/<called>` (a renamed tool or a preset; at most 23 + 1 + 41
+ * = 65 characters: the longest built-in name, calendar_list_calendars, then an owner-chosen name of at most 41, well within
+ * the state's 512 bound). The decision is always the base's (`decisionOf(tool)`).
  */
 export function auditRecord(
   tool: string,
@@ -146,6 +156,7 @@ export function auditRecord(
   outcome: { result?: unknown; error?: unknown },
   cid: string,
   account?: AccountId | null,
+  called?: string,
 ): Omit<AuditEntry, 'at'> {
   const acct = accountArg(account);
   const all = [...inputTargets(input), ...(outcome.error === undefined ? resultTargets(outcome.result) : [])];
@@ -153,7 +164,7 @@ export function auditRecord(
   const decision = decisionOf(tool, outcome);
   return {
     cid,
-    tool,
+    tool: auditToolColumn(tool, called),
     outcome: outcome.error === undefined ? 'ok' : errorCode(outcome.error),
     targets,
     decision: decision === null ? null : decision.slice(0, MAX_DECISION),

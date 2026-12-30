@@ -819,6 +819,62 @@ export class FakeState implements BridgeStateApi {
     return clone([...this.audit].reverse().slice(0, limit));
   }
 
+  /** The audit table's `seq` (insertion number) of each stored row, stamped on first sight in array order (the array is the
+   *  insertion order), so a row keeps its number between calls; rows seeded straight into `audit` are numbered the same way. */
+  private readonly auditSeqs = new WeakMap<object, number>();
+  private auditLastSeq = 0;
+
+  /** Mirror of BridgeState.auditQuery (S3): the same argument grammar, the same exact matching, the same 5,000-row window. */
+  async auditQuery(filter: { tool: string | null; account: string | null; outcome: string | null }, beforeSeq: number | null,
+    limit: number): Promise<{ rows: (AuditEntry & { seq: number })[]; scannedTo: number | null; scannedToAt: number | null }> {
+    this.enter('auditQuery', [filter, beforeSeq, limit]);
+    const AUDIT_SCAN_ROWS = 5000;
+    const AUDIT_PAGE_MAX = 100;
+    if (filter === null || typeof filter !== 'object' || Array.isArray(filter)) throw invalidArg('filter');
+    const proto = Object.getPrototypeOf(filter) as unknown;
+    const f = filter as unknown as Record<string, unknown>;
+    if ((proto !== Object.prototype && proto !== null) || Object.keys(f).length !== 3
+      || !Object.hasOwn(f, 'tool') || !Object.hasOwn(f, 'account') || !Object.hasOwn(f, 'outcome')) throw invalidArg('filter');
+    const tool = f.tool === null ? null
+      : keyArg<string>(f.tool, (v) => typeof v === 'string' && /^[a-z][a-z0-9_]{0,40}$/.test(v), 'filter.tool');
+    const account = f.account === null ? null : accountArg(f.account, 'filter.account');
+    const outcome = f.outcome === null ? null
+      : keyArg<string>(f.outcome, (v) => typeof v === 'string' && (v === 'ok' || v === 'failed' || ERROR_CODES.has(v)), 'filter.outcome');
+    if (beforeSeq !== null && !(Number.isSafeInteger(beforeSeq) && beforeSeq >= 1)) throw invalidArg('beforeSeq');
+    if (!(Number.isSafeInteger(limit) && limit >= 1 && limit <= AUDIT_PAGE_MAX)) throw invalidArg('limit');
+    this.pruneRetention();
+    for (const row of this.audit) if (!this.auditSeqs.has(row)) this.auditSeqs.set(row, ++this.auditLastSeq);
+    const toolMatches = (col: string): boolean => {
+      if (tool === null || col === tool) return true;
+      const slash = col.indexOf('/');
+      return slash >= 0 && (col.slice(0, slash) === tool || col.slice(slash + 1) === tool);
+    };
+    const matches = (e: AuditEntry): boolean =>
+      toolMatches(e.tool)
+      && (account === null || (account === LEGACY_STORAGE_ACCOUNT ? e.account === undefined : e.account === account))
+      && (outcome === null || (outcome === 'failed' ? e.outcome !== 'ok' : e.outcome === outcome));
+    const upper = beforeSeq ?? Number.MAX_SAFE_INTEGER;
+    const rows: (AuditEntry & { seq: number })[] = [];
+    let examined = 0;
+    let lowest: number | null = null;
+    let lowestIndex = -1;
+    for (let i = this.audit.length - 1; i >= 0; i--) {
+      const e = this.audit[i]!;
+      const seq = this.auditSeqs.get(e)!;
+      if (seq >= upper) continue;
+      if (++examined > AUDIT_SCAN_ROWS) break;
+      lowest = seq;
+      lowestIndex = i;
+      if (matches(e)) {
+        rows.push({ seq, ...clone(e) });
+        if (rows.length === limit) break;
+      }
+    }
+    // null once the oldest stored row was examined: nothing is left below `lowest` (the array is in seq order).
+    const more = lowest !== null && lowestIndex > 0;
+    return { rows, scannedTo: more ? lowest : null, scannedToAt: more ? this.audit[lowestIndex]!.at : null };
+  }
+
   // ----- backups -----
 
   async putBackup(b: { cid: string; kind: BackupKind; target: string; op: 'update' | 'delete'; body: string } & AccountArg): Promise<number> {

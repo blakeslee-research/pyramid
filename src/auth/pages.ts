@@ -4,7 +4,7 @@
 // by htmlResponse holds. Pages are returned as strings; callers wrap them with htmlResponse(html, nonce).
 //
 // The owner panel's pages live in ./pages/ (layout, overview, accounts, activity, security, and since S2 apps, account-edit,
-// policy and changes; view models in types.ts);
+// policy and changes, and since S3 tools; view models in types.ts);
 // this file re-exports them all, so every importer keeps working, and holds the non-owner pages (consent, setup, sign-in,
 // errors, client created, link finish).
 import { esc, json, layout } from './pages/layout';
@@ -17,9 +17,12 @@ export type {
   // S2: the pages that manage settings.
   AccountEditView, AccountsManageView, AppsView, ChangeLineView, ChangeRowView, ChangesView, ICloudSwitchesView, PanelAccountView,
   PlanRefusedView, PlanView, PolicyView, ProviderAppView, ProviderKind, RemoveCleanupView, SecretStateView, SignInView, SwitchesView,
+  // S3: the Tools page, the tool and preset editors, the preview, and the Activity page's paged read.
+  ActivityPagedView, ActivityToolInfo, PresetEditView, PresetFormView, ToolArgKind, ToolArgView, ToolCategoryName, ToolEditRefusal, ToolEditView,
+  ToolPlanPreview, ToolPresetView, ToolPreviewView, ToolRowView, ToolUsableView, ToolsPageView,
 } from './pages/types';
 export {
-  NOTICES, OWNER_SECTIONS, SETTINGS_APPLY_PATH, SETTINGS_PLAN_PATH, layout, ownerNav, ownerShell, relTime,
+  MAIL_FILTER_NEWER_TEXT, NOTICES, OWNER_SECTIONS, SETTINGS_APPLY_PATH, SETTINGS_PLAN_PATH, layout, ownerNav, ownerShell, relTime,
 } from './pages/layout';
 export {
   ACCOUNTS_LIST_UNAVAILABLE_TEXT, ALLOWS_MORE_TEXT, CARRIES_WRITE_TEXT, LINKING_PAUSED_NOTE, MISSING_SCOPE_TEXT, NO_ACCOUNTS_TEXT,
@@ -38,11 +41,19 @@ export {
 } from './pages/policy';
 export {
   CHANGES_EMPTY_TEXT, CHANGES_UNAVAILABLE_TEXT, DIFF_UNAVAILABLE_TEXT, NARROW_TEXT, SECRET_AGAIN_TEXT, WIDEN_TEXT, changesPage, planPage,
-  planRefusedPage,
+  planRefusedPage, PREVIEW_UNAVAILABLE_TEXT,
 } from './pages/changes';
 export {
-  ACTIVITY_EMPTY_TEXT, ACTIVITY_NO_MATCH_TEXT, ACTIVITY_UNAVAILABLE_TEXT, BACKUPS_UNAVAILABLE_TEXT, STORAGE_UNAVAILABLE_TEXT, activityHref, activityPage,
+  ACTIVITY_EMPTY_TEXT, ACTIVITY_NO_MATCH_HERE_TEXT, ACTIVITY_NO_MATCH_TEXT, ACTIVITY_NO_OLDER_TEXT, ACTIVITY_SCAN_ROWS, ACTIVITY_UNAVAILABLE_TEXT,
+  BACKUPS_UNAVAILABLE_TEXT, STORAGE_UNAVAILABLE_TEXT, activityHref, activityPage, pagedScopeText, toolCell,
 } from './pages/activity';
+export {
+  ACCOUNTS_LIST_HIDE_TEXT, ARGUMENT_RULES_TEXT, DESCRIPTION_ADDED_TEXT, DESCRIPTION_RULES_TEXT, DROPPED_BUILTIN_TEXT, DROPPED_PRESETS_TEXT,
+  DROPPED_REMOVE_TEXT,
+  FIXED_NOT_SHOWN_TEXT, NAME_RULES_TEXT, NEW_CONVERSATION_TEXT, REFUSED_EDIT_TEXT,
+  PRESETS_KEEP_WORKING_TEXT, PRESET_RULES_TEXT, RENAME_STOPS_TEXT, SEND_ALLOWLIST_TEXT, TOOLS_FAIL_CLOSED_TEXT, TOOLS_OFF_TEXT,
+  TOOLS_UNAVAILABLE_TEXT, presetEditPage, previewBlock, toolEditPage, toolsPage, usableText,
+} from './pages/tools';
 export {
   ACCOUNTS_UNAVAILABLE_TEXT, HEALTH_NO_DATA_TEXT, HEALTH_UNAVAILABLE_TEXT, RECENT_UNAVAILABLE_TEXT, overviewPage,
 } from './pages/overview';

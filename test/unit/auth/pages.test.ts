@@ -245,10 +245,10 @@ describe('owner panel: the shared frame and navigation', () => {
     ['security', '/owner/security', (n) => securityPage(securityView(), n)],
   ];
 
-  it('offers Overview / Accounts / Provider apps / Policy / Changes / Activity / Security, in that order, from one list', () => {
-    expect(OWNER_SECTIONS.map((s) => s.id)).toEqual(['overview', 'accounts', 'apps', 'policy', 'changes', 'activity', 'security']);
-    expect(OWNER_SECTIONS.map((s) => s.href)).toEqual(['/owner', '/owner/accounts', '/owner/apps', '/owner/policy', '/owner/changes', '/owner/activity', '/owner/security']);
-    expect(OWNER_SECTIONS.map((s) => s.label)).toEqual(['Overview', 'Accounts', 'Provider apps', 'Policy', 'Changes', 'Activity', 'Security']);
+  it('offers Overview / Accounts / Provider apps / Policy / Tools / Changes / Activity / Security, in that order, from one list', () => {
+    expect(OWNER_SECTIONS.map((s) => s.id)).toEqual(['overview', 'accounts', 'apps', 'policy', 'tools', 'changes', 'activity', 'security']);
+    expect(OWNER_SECTIONS.map((s) => s.href)).toEqual(['/owner', '/owner/accounts', '/owner/apps', '/owner/policy', '/owner/tools', '/owner/changes', '/owner/activity', '/owner/security']);
+    expect(OWNER_SECTIONS.map((s) => s.label)).toEqual(['Overview', 'Accounts', 'Provider apps', 'Policy', 'Tools', 'Changes', 'Activity', 'Security']);
   });
 
   for (const [id, href, render] of pages) {
@@ -521,6 +521,15 @@ describe('activity page', () => {
     expect(html).toContain('<td data-label="Account">iCloud</td>');
     expect(html).toContain('<span class="badge ok">ok</span>');
     expect(html).toContain('<span class="badge attention">upstream_error</span>');
+    // A known error code says in a sentence what it means; an unknown one stays the code alone.
+    expect(html).not.toContain('<span class="badge attention">upstream_error</span><br>');
+    const known = page({ ...clean, rows: [{ at: NOW - 30_000, cid: 'cid-3', tool: 'mail_send', outcome: 'daily_cap_reached' as never, targets: [], decision: null }] });
+    expect(known).toContain('<span class="badge attention">daily_cap_reached</span><br><span class="muted">The daily limit for this action was reached.</span>');
+    // A known decision reads as a sentence with the small code beside it; the outcome filter names a known code the same way.
+    const decided = page({ ...clean, rows: [{ at: NOW - 30_000, cid: 'cid-4', tool: 'mail_send', outcome: 'ok', targets: [], decision: 'draft:not_allowlisted' }],
+      choices: { tools: ['mail_send'], accounts: ['icloud'], outcomes: ['daily_cap_reached'] } });
+    expect(decided).toContain('<div>Saved as a draft: a recipient is not on the send allowlist. <span class="muted mono">draft:not_allowlisted</span></div>');
+    expect(decided).toContain('<option value="daily_cap_reached">The daily limit for this action was reached (daily_cap_reached)</option>');
     expect(html).toContain('<div>sent</div><div class="mono">a@x.example</div><div class="mono">b@x.example</div><div class="muted mono">cid-1</div>');
     expect(html).toContain('<p class="muted" id="activity-scope">Showing the newest 2 recorded calls.</p>');
     expect(html).not.toContain('Looked at');
@@ -608,7 +617,7 @@ describe('activity page', () => {
     const withBackups = page({ ...clean, backups: [{ id: 9, at: NOW, cid: 'c', kind: 'contact', target: 'card-1', op: 'update', bytes: 321 }],
       storage: { auditRows: 90, auditMaxRows: 100, backups: 1, backupBytes: 321, backupMaxBytes: 1000 } });
     expect(withBackups).toContain('<a href="/owner/backup/9">Download</a>');
-    expect(withBackups).toContain('<p id="audit-storage" class="warn">Stored: 90 audit rows.');
+    expect(withBackups).toContain('<p id="audit-storage" class="warn">Stored: 90 calls.');
     expect(withBackups).toContain('<p id="backups-storage">Stored: 1 backup, 321 bytes of at most 1,000.');
     expect(page({ ...clean, backups: [] })).toContain('No backups in the last 30 days.');
     expect(page(clean)).not.toContain('Backups (30 days)');
@@ -851,7 +860,7 @@ describe('activity page: the storage lines and the backups (formerly on the sing
 
   it('shows the audit and backup storage next to their views', () => {
     const html = page({ storage: stats, backups: [{ id: 7, at: NOW, cid: 'c', kind: 'event', target: 't', op: 'delete', bytes: 12 }] });
-    expect(html).toContain('<p id="audit-storage">Stored: 1 audit row. At most 100,000 are kept, each for 30 days; beyond that the oldest are dropped.</p>');
+    expect(html).toContain('<p id="audit-storage">Stored: 1 call. At most 100,000 are kept, each for 30 days; beyond that the oldest are dropped.</p>');
     expect(html).toContain('<p id="backups-storage">Stored: 2 backups, 1,234,567 bytes of at most 1,000,000,000. Each is kept 30 days; '
       + 'while the total would exceed the bound, calendar and contact changes that need a backup are refused until older backups expire.</p>');
     expect(html).toContain('href="/owner/backup/7"');

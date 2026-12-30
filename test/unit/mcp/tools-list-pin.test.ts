@@ -19,17 +19,48 @@
 // structure below (names, titles, hints, property names) was written from the plan; the checksums were filled in by the
 // integrator from this file's first run (the code was written without running tests), after checking the printed
 // tools/list by eye against plan §2.
+//
+// 2026-11-18, deliberate change (deploy step S3, the declared change D-S3-STATUS): the accounts_list description lists the
+// status `app_credentials_rejected` (inserted after `not_linked, `). Nothing else a client sees changes while no `tools`
+// settings section is stored. Proven by TEXT MINUS INSERTION: the S3 list with exactly the inserted words taken out of
+// accounts_list's description hashes to S2's pins (S2_PINNED and S2_SHA16_ACCOUNTS_LIST, kept below unchanged), so every
+// other byte of A and C, and of accounts_list's entry, is S2's. The S3 pins (PINNED, SHA16_A.accounts_list) were left
+// for the S3 integrator to fill from the first run, after checking that the S2-equality tests pass.
+import { createMcpHandler } from '@modelcontextprotocol/server';
 import { afterEach, describe, expect, it } from 'vitest';
 import { sha256Hex } from '../../../src/core/crypto';
-import { harness, LEGACY, linkedHarness, listTools, post, readRpc, resetSeam } from './helpers';
+import { buildServer, type ToolDeps } from '../../../src/mcp/server';
+import { ACCOUNTS_LIST_DESCRIPTION, ACCOUNTS_LIST_S3_INSERTION } from '../../../src/mcp/tools/accounts';
+import { harness, LEGACY, linkedHarness, listTools, modernRequest, post, readRpc, resetSeam } from './helpers';
 
 afterEach(() => resetSeam());
 
 // Filled in 2026-11-17 by the stage-2 integrator from the first run, after checking the printed tools/list against plan §2.
-const PINNED = {
+// S3 keeps them as the proof of the declared change (see the header): never update these two.
+const S2_PINNED = {
   A: '264d4d4030664aee5127eff34a637b1cabca347cb18b340031e8ef02619cce23',
   C: 'b49b21fb22e8e22c8c84520f448842b89faf5918299392e7135cd9af4c088698',
 } as const;
+/** S2's per-tool checksum of accounts_list (answer A). Never update: the S2 side of the declared change. */
+const S2_SHA16_ACCOUNTS_LIST = 'eb09680afbe4f0ff';
+
+// S3: filled 2026-11-19 by the S3 integrator from the first run, after the two "minus the insertion" tests below passed
+// against S2_PINNED and S2_SHA16_ACCOUNTS_LIST (so the only difference from S2 is the declared insertion D-S3-STATUS).
+const PINNED = {
+  A: 'e553cdcda51ecbd86742cde474123dd5cba06e73ffb1b3b714a4f21e251fb9dd',
+  C: '335b4dd6c5cdd1b7a195e4192242ec764c95d50bb25fc3c46ed28a9d0d4ebaa9',
+} as const;
+const S3_SHA16_ACCOUNTS_LIST = '4fb4cd2e8e4cbbd7';
+
+/** The insertion, exactly once, at its place: the S2 text is the S3 text with it taken out. */
+const S2_ACCOUNTS_LIST_DESCRIPTION = ACCOUNTS_LIST_DESCRIPTION.replace(ACCOUNTS_LIST_S3_INSERTION, '');
+
+/** `tools` with accounts_list's description as S2 published it (a deep copy). */
+function asS2(tools: readonly Tool[]): Tool[] {
+  const copy = JSON.parse(JSON.stringify(tools)) as Tool[];
+  for (const t of copy) if (t.name === 'accounts_list') t.description = (t.description ?? '').replace(ACCOUNTS_LIST_S3_INSERTION, '');
+  return copy;
+}
 
 /** Answer A, per tool: name, title, hints (R readOnly, D destructive, I idempotent, O openWorld), input properties. */
 const DIGEST_A: readonly (readonly [string, string, string, string])[] = [
@@ -57,7 +88,7 @@ const DIGEST_A: readonly (readonly [string, string, string, string])[] = [
 
 /** Answer A, per tool: the first 16 hex of the SHA-256 of the tool's JSON. */
 const SHA16_A: Readonly<Record<string, string>> = {
-  account_info: '8acc4cea6c6dbc4b', accounts_list: 'eb09680afbe4f0ff', mail_list_folders: '85c288f8f64eb045', mail_search: '89d8e913ce912099',
+  account_info: '8acc4cea6c6dbc4b', accounts_list: S3_SHA16_ACCOUNTS_LIST, mail_list_folders: '85c288f8f64eb045', mail_search: '89d8e913ce912099',
   mail_get: '2ede5c9a8a83c312', mail_get_attachment: '39b5e235614edd8b', mail_update: '3350c1ebe7575abf', mail_draft: 'd5bfe76e2ac98351',
   mail_send: '688fd833ca1fcad4', calendar_list_calendars: 'aacd4f347fde80a6', calendar_list_events: '8fe7145d6824ed63',
   calendar_get_event: '49a922a6c064de48', calendar_create_event: '1733323f6ba975e4', calendar_update_event: '9dc7101f741820dd',
@@ -112,6 +143,31 @@ describe('tools/list is pinned (D6b: 20 tools)', () => {
     expect(await sha256Hex(JSON.stringify(result))).toBe(PINNED.C);
   });
 
+  it('S3 (D-S3-STATUS): the inserted words appear exactly once, after not_linked, in the status list', () => {
+    expect(ACCOUNTS_LIST_S3_INSERTION).toBe('app_credentials_rejected, ');
+    expect(ACCOUNTS_LIST_DESCRIPTION.split(ACCOUNTS_LIST_S3_INSERTION)).toHaveLength(2);
+    expect(ACCOUNTS_LIST_DESCRIPTION).toContain('status (not_linked, app_credentials_rejected, relink_required, insufficient_scope, circuit_open, config_problem)');
+    expect(S2_ACCOUNTS_LIST_DESCRIPTION).toContain('status (not_linked, relink_required, insufficient_scope, circuit_open, config_problem)');
+    expect(S2_ACCOUNTS_LIST_DESCRIPTION.length + ACCOUNTS_LIST_S3_INSERTION.length).toBe(ACCOUNTS_LIST_DESCRIPTION.length);
+  });
+
+  it('S3 (D-S3-STATUS): answer A minus the insertion is S2\'s answer A byte for byte (whole list and accounts_list\'s entry)', async () => {
+    const tools = await answerA();
+    expect(tools.find((t) => t.name === 'accounts_list')!.description).toBe(ACCOUNTS_LIST_DESCRIPTION);
+    const s2 = asS2(tools);
+    expect(await sha256Hex(JSON.stringify(s2))).toBe(S2_PINNED.A);
+    expect(await sha16(s2.find((t) => t.name === 'accounts_list'))).toBe(S2_SHA16_ACCOUNTS_LIST);
+    // Every other tool is byte-identical as listed (its S2 per-tool checksum is pinned in SHA16_A above).
+    for (const t of tools.filter((x) => x.name !== 'accounts_list')) expect(await sha16(t), t.name).toBe(SHA16_A[t.name]);
+  });
+
+  it('S3 (D-S3-STATUS): answer C minus the insertion is S2\'s answer C byte for byte', async () => {
+    const h = harness();
+    const res = await post(h, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, { headers: { 'MCP-Protocol-Version': LEGACY } });
+    const result = (await readRpc(h, res)).result as { tools: Tool[] };
+    expect(await sha256Hex(JSON.stringify({ ...result, tools: asS2(result.tools) }))).toBe(S2_PINNED.C);
+  });
+
   it('ids are published as the second format, cursors as p2 handles, selectors as validated strings; no first-format form', async () => {
     const tools = await answerA();
     const schema = (n: string): any => tools.find((t) => t.name === n)!.inputSchema;
@@ -141,6 +197,28 @@ describe('tools/list is pinned (D6b: 20 tools)', () => {
     const text = JSON.stringify(tools);
     expect(text).not.toMatch(/\^(m|mo|mg|k|e|c|p)1\\\\\./);
     expect(text).not.toContain('"enum":["icloud"');
+  });
+
+  it('S3 rollback guard: the mail-filter flag on the tool deps (true, false or absent) leaves answer A byte for byte', async () => {
+    const a = await answerA();
+    const direct = async (flag: boolean | undefined): Promise<Tool[]> => {
+      const h = harness();
+      const td: ToolDeps = { deps: h.deps, scope: h.scope, nonce: 'abcdEFGH', ...(flag !== undefined ? { mailFilterPresent: flag } : {}) };
+      const handler = createMcpHandler(() => buildServer(td), { legacy: 'stateless', responseMode: 'auto' });
+      const { body, headers } = modernRequest('tools/list');
+      const res = await handler.fetch(new Request('https://bridge.test/mcp', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...headers },
+        body: JSON.stringify(body),
+      }));
+      const tools = ((await readRpc(null, res)).result as { tools: Tool[] }).tools;
+      resetSeam();
+      return tools;
+    };
+    const none = JSON.stringify(await direct(undefined));
+    expect(none).toBe(JSON.stringify(a));
+    expect(JSON.stringify(await direct(false))).toBe(none);
+    expect(JSON.stringify(await direct(true))).toBe(none);
+    expect(await sha256Hex(JSON.stringify(await direct(true)))).toBe(PINNED.A);
   });
 
   it('the pin has teeth: one changed byte in any tool changes the checksum and that tool\'s checksum', async () => {
