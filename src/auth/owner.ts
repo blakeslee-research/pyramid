@@ -30,6 +30,14 @@ import {
 import { bindingStatusesWith, visibleBindings, type BindingStatus, type StatusReads, type VisibleBinding } from '../gateway/accounts';
 import { isStateMethodMissing } from '../gateway/account-state';
 import { previewEntry, toolSurface, type SurfaceEntry } from '../gateway/surface';
+import { CATEGORIES } from '../gateway/mail-filter/categories';
+import type { AiBinding } from '../gateway/mail-filter/types';
+import { TEST_CALLS_PER_DAY, budgetCost, readFilterUsage } from '../gateway/mail-filter/verdicts';
+import {
+  AI_MODELS, CATEGORY_IDS, DEFAULT_FILTER_AI, MAIL_FILTER_MIN_READER, accountFilter, hasOwnPolicy, newFilterPolicy, parseMailFilterItems, policyAsksModel,
+  policyFor, policyIsOff, ruleDigest, type AiModel, type FilterRule, type FrozenFilterPolicy, type MailFilterItems, type MailFilterView,
+  type ReadyMailFilter,
+} from '../settings/mail-filter-doc';
 import { catalogTool, fixableKeys } from '../gateway/tool-catalog';
 import { presetTargetProblem } from '../gateway/tools';
 import { forgetAccessTokens, revokeStoredLink } from '../gateway/oauth/access';
@@ -39,8 +47,11 @@ import {
   type AccountSwitches, type PanelAccount, type PanelApp, type PanelDoc, type PanelPolicy, type SettingsProblem, type SettingsSnapshot,
   type SettingsView,
 } from '../settings/doc';
-import { capLabel } from './pages/layout';
+import { capLabel, fmtInt, plural } from './pages/layout';
 import { changedPathsOf, flattenDoc, planChange, type PlannedChange, type SettingsEdit } from '../settings/plan';
+import { gmailArchiveWarning } from './pages/mail-filter';
+import { isMailFilterEdit, parseMailFilterEdit, parseMailFilterTest, ruleValueReason, type MailFilterTestInput } from './mail-filter-form';
+import { runTestBox } from './mail-filter-test';
 import { applyChange, forgetUnusedSecrets, isUndoable, loadSettings, undoPrior, unusedSecretNames } from '../settings/store';
 import {
   BUILTIN_TOOLS, TOOL_NAME_RE, TOOLS_MIN_READER, isBuiltinToolName, isCategoryToolName, type BuiltinToolName, type CategoryToolName, type ToolsView,
@@ -57,15 +68,16 @@ import {
 } from './edge';
 import { ipKey } from './ip';
 import {
-  MISSING_SCOPE_TEXT, NOTICES, NOT_SIGNED_IN_TEXT, PREVIEW_UNAVAILABLE_TEXT, SIGN_IN_AGAIN_TEXT, accountEditPage, accountsPage, activityPage, appsPage, changesPage,
-  clientCreatedPage, errorPage, loginPage, overviewPage, planPage, planRefusedPage, policyPage, presetEditPage, removeCleanupPage,
-  securityPage, toolEditPage, toolsPage, TOOLS_FAIL_CLOSED_TEXT,
+  MAIL_FILTER_PATH, MAIL_FILTER_TEST_PATH, MODE_TEXTS, MISSING_SCOPE_TEXT, NOTICES, NOT_SIGNED_IN_TEXT, PREVIEW_UNAVAILABLE_TEXT, SIGN_IN_AGAIN_TEXT,
+  accountEditPage, accountsPage, activityPage, appsPage, changesPage, clientCreatedPage, errorPage, loginPage, mailFilterPage, overviewPage, planPage,
+  planRefusedPage, policyPage, presetEditPage, removeCleanupPage, ruleSentence, securityPage, toolEditPage, toolsPage, TOOLS_FAIL_CLOSED_TEXT,
 } from './pages';
 import type {
   AccountCardView, AccountHealthView, AccountOp, AccountServiceView, AccountStatusView, AccountUsageView, AccountsManageView,
   ActivityFilter, ActivityPagedView, ChangeLineView, ChangeRowView, ICloudSwitchesView, OwnerFrame, OwnerGrantView, OwnerSection,
   PanelAccountView, PresetEditView, PresetFormView, ProviderAppView, ProviderKind, RegisteredRedirectsView, SecretStateView, SignInView, SwitchesView,
   ToolCategoryName, ToolEditView, ToolPlanPreview, ToolPresetView, ToolPreviewView, ToolRowView, ToolUsableView, ToolsPageView,
+  MailFilterAccountView, MailFilterPageView, MailFilterPolicyView, MailFilterStateView, MailFilterTestView, PlanWarning,
 } from './pages/types';
 import { fixedValueLine, parseToolsEdit, toolArgViews, toolArgViewsTyped } from './tools-form';
 import { authenticationOptions, checkAuthentication, checkRegistration, credentialName, registrationOptions } from './passkey';
@@ -166,6 +178,8 @@ export async function handleOwner(req: Request, env: Env, deps: AppDeps, scope: 
     case TOOLS_PATH: return m === 'GET' ? tools(req, url, deps, scope) : methodNotAllowed('GET');
     case TOOL_PATH: return m === 'GET' ? toolEdit(req, url, deps, scope) : methodNotAllowed('GET');
     case PRESET_PATH: return m === 'GET' ? presetEdit(req, url, deps, scope) : methodNotAllowed('GET');
+    case MAIL_FILTER_PATH: return m === 'GET' ? mailFilter(req, url, deps, scope) : methodNotAllowed('GET');
+    case MAIL_FILTER_TEST_PATH: return m === 'POST' ? mailFilterTest(req, deps, scope) : methodNotAllowed('POST');
     case PLAN_PATH: return m === 'POST' ? settingsPlan(req, env, deps, scope) : methodNotAllowed('POST');
     case APPLY_PATH: return m === 'POST' ? applySettingsRoute(req, env, deps, scope) : methodNotAllowed('POST');
     case CLEANUP_PATH: return m === 'POST' ? removeCleanup(req, deps, scope) : methodNotAllowed('POST');
@@ -301,7 +315,9 @@ async function overview(req: Request, url: URL, rawDeps: AppDeps, scope: Request
     ]);
     const cards = acc.cards;
     return overviewPage({
-      ...frame, ...(mailFilterNewer(snap) ? { mailFilterNewer: true } : {}),
+      ...frame, ...(mailFilterUnreadable(snap) ? { mailFilterUnreadable: true } : {}),
+      mailFilter: cards === null ? null
+        : cards.filter(hasMail).map((c) => ({ id: c.id, label: c.label, state: mailFilterState(snap, c.id) })),
       control: ctl,
       problems: cfg.problems,
       passkeyCount: creds.length,
@@ -335,8 +351,8 @@ async function accounts(req: Request, url: URL, rawDeps: AppDeps, scope: Request
     ]);
     const manage = manageView(deps, snap, acc, secrets, signedInQuery(url));
     return accountsPage({
-      ...frame, ...(mailFilterNewer(snap) ? { mailFilterNewer: true } : {}),
-      accounts: acc.cards,
+      ...frame, ...(mailFilterUnreadable(snap) ? { mailFilterUnreadable: true } : {}),
+      accounts: acc.cards === null ? null : acc.cards.map((c) => (hasMail(c) ? { ...c, mailFilter: mailFilterState(snap, c.id) } : c)),
       usageDay: new Date(deps.now()).toISOString().slice(0, 10),
       problems: cfg.problems,
       tokenKeyMissing: !cfg.linkedTokenKeyStrong,
@@ -992,7 +1008,7 @@ function overlaid(deps: AppDeps, snap: SettingsSnapshot | null): AppDeps {
 
 const SECTION_TEXT: Readonly<Record<string, string>> = Object.freeze({
   apps: 'Provider apps', accounts: 'Accounts', icloud: 'iCloud switches', policy: 'Policy (allowlist, limits, shared calendars)',
-  tools: 'Tools',
+  tools: 'Tools', mailFilter: 'Mail filter',
 });
 const PROBLEM_TEXT: Readonly<Record<string, string>> = Object.freeze({
   settings_section_unreadable: 'This part of the stored settings cannot be read by this version of Pyramid, so its safest form applies (nothing is allowed that it does not know).',
@@ -1026,7 +1042,30 @@ const PROBLEM_TEXT: Readonly<Record<string, string>> = Object.freeze({
   preset_dropped: 'A preset no longer fits its built-in tool, so Claude does not see it. You can remove it on the Tools page.',
   tool_text_dropped: 'A stored name or description of this tool is no longer accepted, so Claude sees the tool with its built-in text. You can write a new one on the Tools page.',
   section_budget: 'The tool settings would become too large. Remove something first.',
+  // The mail filter (its refusals are told apart by field and reason: mailFilterProblem).
+  mail_filter_invalid: 'That change to the mail filter was not accepted. Nothing was changed. Reload the page and try again.',
+  mail_filter_stale: 'The list of rules changed since the page was loaded, so nothing was removed. Open the Mail filter page again.',
 });
+
+/** An unreadable mail filter, as the pages that list settings problems say it (the Mail filter page has its own banner). */
+export const MAIL_FILTER_UNREADABLE_PROBLEM = 'The mail filter’s settings cannot be read by this version of Pyramid, so Claude cannot read mail. Undo the change that broke them on the Changes page (it needs your passkey), or deploy the version that wrote them.';
+
+/** The mail filter's own words for a refused change; null: the general sentence of the code applies. */
+function mailFilterProblem(p: SettingsProblem, edit: SettingsEdit | undefined): string | null {
+  if (p.section !== 'mailFilter') return null;
+  if (p.code === 'settings_section_unreadable') return MAIL_FILTER_UNREADABLE_PROBLEM;
+  if (p.code === 'too_many') return 'There are too many rules (at most 200 in one list and 1,000 in all) or accounts with their own settings. Remove some first.';
+  if (p.code === 'section_budget') return 'The mail filter settings would become too large. Remove some rules first.';
+  if (p.code !== 'mail_filter_invalid') return null;
+  if (p.field === 'account' && p.reason === 'no_own_entry') return 'This account uses the settings for all accounts. Give it its own settings first.';
+  if (p.field === 'account' && p.reason === 'has_own_entry') return 'This account already has its own settings.';
+  if (p.field === 'on' && p.reason === 'needs_category') return 'AI checking needs at least one ticked category. Tick one first.';
+  if (p.field === 'rule' && p.reason === 'duplicate') return 'That rule is already in the list.';
+  if (p.field === 'value' && edit !== undefined && edit.kind === 'mf.rule.add') {
+    return ruleValueReason(edit.rule.kind, p.reason as Parameters<typeof ruleValueReason>[1]);
+  }
+  return null;
+}
 
 /** Why a tool or preset name was refused although it fits the grammar: a few names are reserved (the form checks the grammar first). */
 export const RESERVED_NAME_MESSAGE = 'That name is reserved by Pyramid, so no tool or preset can use it. Choose another name.';
@@ -1066,7 +1105,10 @@ function presetRefusal(reason: string | undefined, field: string | undefined): s
 export function problemText(p: SettingsProblem, edit?: SettingsEdit): string {
   // The tools section unreadable: the Tools page's own sentence (what Claude sees, and what to do), with nothing appended.
   if (p.code === 'settings_section_unreadable' && p.section === 'tools') return TOOLS_FAIL_CLOSED_TEXT;
-  let base = Object.prototype.hasOwnProperty.call(PROBLEM_TEXT, p.code) ? PROBLEM_TEXT[p.code] as string : 'The change cannot be made.';
+  const filterText = mailFilterProblem(p, edit);
+  // The unreadable mail filter: its own sentence, like the tools'.
+  if (p.code === 'settings_section_unreadable' && filterText !== null) return filterText;
+  let base = filterText ?? (Object.prototype.hasOwnProperty.call(PROBLEM_TEXT, p.code) ? PROBLEM_TEXT[p.code] as string : 'The change cannot be made.');
   if (p.code === 'tool_text_refused' && p.reason !== undefined && Object.hasOwn(DESCRIPTION_REFUSAL, p.reason)) base = DESCRIPTION_REFUSAL[p.reason] as string;
   // The forms check the name grammar first, so a name the planner still refuses for `name` is a reserved one.
   if ((p.code === 'tool_invalid' || p.code === 'preset_invalid') && p.field === 'name') base = RESERVED_NAME_MESSAGE;
@@ -1491,19 +1533,243 @@ async function changes(req: Request, url: URL, deps: AppDeps, scope: RequestScop
   });
 }
 
+// ----- the mail filter: what the panel reads of the settings and the filter core -----
+//
+// GET /owner/mail-filter (Durable Object calls, worst case: settingsGet 1, consumeQuotas with amount 0 for today's counters,
+// at most 3 batches) and POST /owner/mail-filter/test (formGate, settingsGet 1, at most one budgeted model call). Both only
+// read, apart from the day's AI counters that a test-box model call adds to. The mail-filter changes are settings forms and
+// go through the plan and apply steps like every other change.
+
+/**
+ * Whether the Overview and Accounts pages warn that the mail filter cannot be applied: only when the stored settings were read
+ * (never after a failed read) and the filter in them is unreadable. The deployment's switch-off PANEL_SETTINGS=off keeps the
+ * filter, so it warns too.
+ */
+export function mailFilterUnreadable(snap: SettingsSnapshot | null): boolean {
+  if (snap === null || snap.source === 'unavailable') return false;
+  return snap.view.mailFilter?.state === 'unreadable' && snap.view.mailFilter.cause === 'section';
+}
+
+/** Whether the mail filter hides anything of `account`'s mail, as this request's settings have it. */
+export function mailFilterState(snap: SettingsSnapshot | null, account: string): MailFilterStateView {
+  if (snap === null || snap.source === 'unavailable') return 'unavailable';
+  return accountFilter(snap.view.mailFilter, account).state;
+}
+
+const hasMail = (c: AccountCardView): boolean => c.services.some((s) => s.category === 'mail');
+
+function mailFilterSettingsState(snap: SettingsSnapshot | null): MailFilterPageView['settings'] {
+  if (snap === null || snap.source === 'unavailable') return 'unavailable';
+  const view = snap.view.mailFilter;
+  if (view === null) return 'none';
+  if (view.state === 'ready') return 'stored';
+  // Under PANEL_SETTINGS=off a failed read keeps the source 'off', and the filter's cause says it.
+  return view.cause === 'settings' ? 'unavailable' : 'unreadable';
+}
+
+const readyFilter = (snap: SettingsSnapshot | null): ReadyMailFilter | null =>
+  snap !== null && snap.source !== 'unavailable' && snap.view.mailFilter?.state === 'ready' ? snap.view.mailFilter : null;
+
+/** The Gmail accounts: by the configuration, and by the app of every account added on the panel (switched off ones too). */
+function gmailAccounts(deps: AppDeps, snap: SettingsSnapshot | null): Set<string> {
+  const out = new Set<string>();
+  try {
+    const model = getGatewayConfigFor(deps.env, deps.cfg);
+    if (model.mode !== 'invalid') for (const a of model.accounts) if (a.services.mail?.connector === 'gmail-mail') out.add(a.id);
+  } catch {
+    // The panel's accounts below are known without the configuration.
+  }
+  const apps = snap?.view.apps ?? {};
+  for (const a of snap?.view.accounts ?? []) if (Object.hasOwn(apps, a.app) && apps[a.app]?.provider === 'google') out.add(a.id);
+  return out;
+}
+
+/**
+ * The Gmail accounts whose policy under `filter` (its own entry, else the settings for all accounts) holds a folder rule for
+ * `archive`, named for the owner. Gmail has no Archive folder, so such a rule does nothing there.
+ */
+function gmailArchiveNames(deps: AppDeps, snap: SettingsSnapshot | null, filter: ReadyMailFilter): string[] {
+  const gmail = gmailAccounts(deps, snap);
+  return mailAccounts(deps, snap).list
+    .filter((a) => gmail.has(a.id) && policyFor(filter, a.id).rules.some((r) => r.kind === 'folder' && r.value === 'archive'))
+    .map((a) => (a.label === a.id ? a.id : `${a.label} (${a.id})`));
+}
+
+/**
+ * The accounts the mail filter pages offer: those with mail in the configuration, every account added on the panel (a
+ * switched-off one too: its filter can be set up first), and those the filter already has settings for. `complete` false:
+ * the configuration could not be read. `deps` carries the settings (overlaid).
+ */
+function mailAccounts(deps: AppDeps, snap: SettingsSnapshot | null): { list: { id: string; label: string }[]; complete: boolean } {
+  const labels = new Map<string, string>();
+  let complete = false;
+  try {
+    const model = getGatewayConfigFor(deps.env, deps.cfg);
+    if (model.mode !== 'invalid') {
+      complete = true;
+      for (const a of model.accounts) if (Object.hasOwn(a.services, 'mail')) labels.set(a.id, a.label);
+    }
+  } catch {
+    complete = false;
+  }
+  for (const a of snap?.view.accounts ?? []) if (!labels.has(a.id)) labels.set(a.id, a.label);
+  const filter = readyFilter(snap);
+  if (filter !== null) for (const id of Object.keys(filter.accounts)) if (!labels.has(id)) labels.set(id, id);
+  return { list: [...labels].map(([id, label]) => ({ id, label })), complete };
+}
+
+/** The label of a category by id (the id itself when unknown). */
+const categoryLabel = (id: string): string =>
+  Object.hasOwn(CATEGORIES, id) ? CATEGORIES[id as keyof typeof CATEGORIES].label : id;
+
+/** What applies under a policy, in one plain line. */
+function policySummary(p: FrozenFilterPolicy): string {
+  if (policyIsOff(p)) return 'nothing is hidden';
+  const blocks = p.rules.filter((r) => r.effect === 'block').length;
+  const parts: string[] = [];
+  if (p.mode === 'allow') parts.push(`only what you allow (${plural(p.rules.length - blocks, 'allow rule')})`);
+  if (blocks > 0) parts.push(plural(blocks, 'hide rule'));
+  if (p.categories.length > 0) parts.push(p.categories.map(categoryLabel).join(', '));
+  if (policyAsksModel(p)) parts.push('AI check');
+  return parts.join('; ');
+}
+
+async function policyView(p: FrozenFilterPolicy): Promise<MailFilterPolicyView> {
+  return {
+    mode: p.mode, ai: p.ai, categories: [...p.categories], aiDailyCalls: p.aiDailyCalls ?? null,
+    rules: await Promise.all(p.rules.map(async (r, index) => ({
+      index, kind: r.kind, value: r.value, effect: r.effect,
+      field: r.kind === 'address' || r.kind === 'domain' ? r.field : null,
+      digest: await ruleDigest(r),
+    }))),
+  };
+}
+
+const MODEL_NAMES: Readonly<Record<AiModel, string>> = Object.freeze({ 'clef-flash': 'Clef-flash', 'clef-2': 'Clef 2' });
+
+/** What a daily budget costs on one model if it is all used (an estimate), in plain words. */
+function costSentence(model: AiModel, dailyCalls: number): string {
+  const c = budgetCost(model, dailyCalls);
+  const calls = `${plural(dailyCalls, 'check')} a day on ${MODEL_NAMES[model]}`;
+  if (c.freeShare <= 1) {
+    return `${calls} fit in Cloudflare’s free daily allowance (which covers about ${fmtInt(c.freeCalls)} checks), so they cost nothing.`;
+  }
+  const day = c.paidUsdPerDay < 0.01 ? 'less than $0.01' : `about $${c.paidUsdPerDay.toFixed(2)}`;
+  const month = c.paidUsdPerDay * 30 < 0.01 ? '' : ` (about $${(c.paidUsdPerDay * 30).toFixed(2)} a month)`;
+  return `${calls} is more than Cloudflare’s free daily allowance (which covers about ${fmtInt(c.freeCalls)} checks): on the Workers Paid plan the rest costs ${day} a day${month}.`;
+}
+
+/** The chosen model's cost at the chosen budget, then the other model's at the same budget, so the two can be compared. */
+function costText(model: AiModel, dailyCalls: number): { text: string; exceedsFree: boolean } {
+  const others = AI_MODELS.filter((m) => m !== model);
+  return {
+    text: [`Estimate if the whole budget is used: ${costSentence(model, dailyCalls)}`, ...others.map((m) => `For comparison, ${costSentence(m, dailyCalls)}`)].join(' '),
+    exceedsFree: budgetCost(model, dailyCalls).freeShare > 1,
+  };
+}
+
+/** The view model of the Mail filter page for one target ('*' or an account id). `deps` carries the settings (overlaid). */
+async function mailFilterView(deps: AppDeps, scope: RequestScope, snap: SettingsSnapshot | null, frame: OwnerFrame, target: string,
+  test: MailFilterTestView): Promise<MailFilterPageView> {
+  const settings = mailFilterSettingsState(snap);
+  // Whether there is a filter (or room for one) to show; under the deployment's switch-off it is shown and cannot be changed.
+  const shown = settings === 'none' || settings === 'stored';
+  const { list, complete } = mailAccounts(deps, snap);
+  const filter = readyFilter(snap);
+  const usage = shown
+    ? await quiet(deps, scope, 'filter_usage_failed', () => readFilterUsage(deps.state, list.map((a) => a.id))) : null;
+  const effective = (id: string): FrozenFilterPolicy => (filter === null ? newFilterPolicy() : policyFor(filter, id));
+  const accounts: MailFilterAccountView[] = list.map((a) => {
+    const used = usage !== null && Object.hasOwn(usage.accounts, a.id) ? usage.accounts[a.id] : undefined;
+    return {
+      id: a.id, label: a.label, own: filter !== null && hasOwnPolicy(filter, a.id), state: mailFilterState(snap, a.id),
+      summary: shown ? policySummary(effective(a.id)) : '',
+      aiUsed: used?.classified ?? null, withheld: used?.withheld ?? null,
+    };
+  });
+  const known = target === '*' || list.some((a) => a.id === target);
+  const ai = filter?.ai ?? DEFAULT_FILTER_AI;
+  const cost = costText(ai.model, ai.dailyCalls);
+  return {
+    ...frame, settings, switchedOff: snap !== null && snap.source === 'off',
+    gmailArchive: filter === null ? [] : gmailArchiveNames(deps, snap, filter),
+    accounts: complete || list.length > 0 ? accounts : null,
+    target,
+    policy: shown && known ? await policyView(target === '*' ? (filter === null ? newFilterPolicy() : filter.defaults) : effective(target)) : null,
+    categories: CATEGORY_IDS.map((id) => ({ id, label: CATEGORIES[id].label, catches: CATEGORIES[id].description })),
+    ai: shown
+      ? {
+        model: ai.model, dailyCalls: ai.dailyCalls, threshold: ai.threshold, connected: deps.env.AI !== undefined && deps.env.AI !== null,
+        inUse: filter !== null && (filter.defaults.ai || Object.values(filter.accounts).some((p) => p.ai)),
+        cost: cost.text, exceedsFree: cost.exceedsFree,
+      }
+      : null,
+    usage: {
+      aiTotal: usage?.classifiedGlobal ?? null, testUsed: usage?.tests ?? null, testCap: TEST_CALLS_PER_DAY,
+      day: new Date(deps.now()).toISOString().slice(0, 10),
+    },
+    problems: snapshotProblems(snap).filter((x) => x !== MAIL_FILTER_UNREADABLE_PROBLEM && x !== PROBLEM_TEXT.settings_off),
+    test,
+  };
+}
+
+const blankTest = (account: string): MailFilterTestView => ({ account, from: '', subject: '', text: '', result: null, reasons: [] });
+
+/** ?account=<id>|* and the notice code, each at most once; anything else is null (400). No account: the settings for all. */
+function parseMailFilterQuery(url: URL): { target: string } | null {
+  if (url.search.length > OWNER_QUERY_MAX) return null;
+  for (const k of url.searchParams.keys()) if (k !== 'account' && k !== 'notice') return null;
+  const all = url.searchParams.getAll('account');
+  if (all.length > 1 || url.searchParams.getAll('notice').length > 1) return null;
+  const a = all[0];
+  if (a === undefined) return { target: '*' };
+  return a === '*' || isAccountId(a) ? { target: a } : null;
+}
+
+async function mailFilter(req: Request, url: URL, rawDeps: AppDeps, scope: RequestScope): Promise<Response> {
+  return ownerPageResponse(req, url, rawDeps, async (frame, nonce) => {
+    const q = parseMailFilterQuery(url);
+    if (q === null) {
+      rawDeps.log.warn('owner_action', { cid: scope.correlationId, reason: 'mail_filter_query' });
+      return htmlResponse(errorPage('That address is not valid.', nonce, { href: MAIL_FILTER_PATH, text: 'Back to the mail filter' }), nonce, { status: 400 });
+    }
+    const snap = await readSettings(rawDeps, scope);
+    const deps = overlaid(rawDeps, snap);
+    const first = q.target !== '*' ? q.target : mailAccounts(deps, snap).list[0]?.id ?? '';
+    return mailFilterPage(await mailFilterView(deps, scope, snap, frame, q.target, blankTest(first)), nonce);
+  });
+}
+
+/**
+ * POST /owner/mail-filter/test: would this message be hidden? The checks of every owner form, then the answer on the Mail
+ * filter page. Changes no setting; nothing is logged.
+ */
+async function mailFilterTest(req: Request, rawDeps: AppDeps, scope: RequestScope): Promise<Response> {
+  const g = await formGate(req, rawDeps, scope);
+  if (!g.ok) return g.response;
+  const { session, params } = g;
+  const snap = await readSettings(rawDeps, scope);
+  const deps = overlaid(rawDeps, snap);
+  const { input, reasons } = parseMailFilterTest(params, mailAccounts(deps, snap).list.map((a) => a.id));
+  const test: MailFilterTestView = { ...input, result: null, reasons };
+  if (reasons.length === 0) {
+    if (snap === null || snap.source === 'unavailable') test.reasons = [PROBLEM_TEXT.settings_unavailable as string];
+    else Object.assign(test, await answerTest(deps, snap, input));
+  }
+  const nonce = newNonce();
+  const target = mailAccounts(deps, snap).list.some((a) => a.id === input.account) ? input.account : '*';
+  const view = await mailFilterView(deps, scope, snap, await postFrame(rawDeps, session), target, test);
+  return htmlResponse(mailFilterPage(view, nonce), nonce, { status: test.reasons.length > 0 ? 422 : 200 });
+}
+
+async function answerTest(deps: AppDeps, snap: SettingsSnapshot, input: MailFilterTestInput): Promise<Pick<MailFilterTestView, 'result' | 'reasons'>> {
+  return runTestBox(snap.view.mailFilter, input, { state: deps.state, now: () => deps.now(), ai: deps.env.AI as AiBinding | undefined });
+}
+
 // ----- GET /owner/tools, GET /owner/tool, GET /owner/preset (S3) -----
 //
 // Durable Object calls, worst case, each page: settingsGet 1 (the stored settings; the configuration and the accounts' switches come
 // from the deployment and are read without I/O). A settings page that cannot read them says so and offers nothing to change.
-
-/**
- * Whether the Overview and Accounts pages warn that a mail filter of a newer version is stored: only when the stored settings
- * were read (never under the deployment's switch-off PANEL_SETTINGS=off, where no stored settings apply, nor after a failed
- * read) and they parsed as a document that holds a mail filter this version cannot apply.
- */
-export function mailFilterNewer(snap: SettingsSnapshot | null): boolean {
-  return snap !== null && snap.source === 'store' && snap.doc !== null && snap.view.mailFilterPresent === true;
-}
 
 /** The tools part of a settings read: whether it could be read, whether panel settings are off, and the validated view. */
 function toolsState(snap: SettingsSnapshot | null): { readable: boolean; off: boolean; view: ToolsView | null; failClosed: boolean } {
@@ -1754,15 +2020,24 @@ export interface DocSections {
   policy: Record<string, unknown> | null;
   /** S3: the owner's changes to the built-in tools, and the presets (null-prototype maps, whatever the stored keys were). */
   tools: { builtin: Record<string, Record<string, unknown>>; presets: Record<string, Record<string, unknown>> } | null;
+  /** The mail filter's items; 'unreadable': a section is there that this code cannot read; null: none. */
+  mailFilter: MailFilterItems | 'unreadable' | null;
+  /** The stored mail filter section as canonical JSON, so that two unreadable ones can be told apart. Absent: none. */
+  mailFilterStored?: string;
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /** The four known sections of a stored document, tolerantly (a stored revision may be anything that parsed as JSON). */
 export function sectionsOf(doc: unknown): DocSections {
-  const out: DocSections = { apps: null, accounts: null, icloud: null, policy: null, tools: null };
+  const out: DocSections = { apps: null, accounts: null, icloud: null, policy: null, tools: null, mailFilter: null };
   if (!isObj(doc) || !isObj(doc.sections)) return out;
   const sections = doc.sections;
+  if (Object.hasOwn(sections, 'mailFilter')) {
+    const mf = sections.mailFilter;
+    out.mailFilterStored = canonicalJson(mf);
+    out.mailFilter = isObj(mf) && mf.minReader === MAIL_FILTER_MIN_READER ? parseMailFilterItems(mf.items) ?? 'unreadable' : 'unreadable';
+  }
   const items = (name: string): unknown => {
     const s = sections[name];
     return isObj(s) ? s.items : undefined;
@@ -1926,6 +2201,114 @@ export function docLinesAll(before: DocSections, after: DocSections, newSecrets:
     const what = (y ?? x)?.what ?? key;
     lines.push({ what, before: x?.value ?? null, after: y?.value ?? null });
   }
+  lines.push(...mailFilterLines(before.mailFilter, after.mailFilter));
+  // Two sections that cannot be read look alike in words, but they are not the same settings.
+  if (before.mailFilter === 'unreadable' && after.mailFilter === 'unreadable' && before.mailFilterStored !== after.mailFilterStored) {
+    lines.push({ what: 'Mail filter', before: UNREADABLE_WORDS, after: OTHER_UNREADABLE_WORDS });
+  }
+  return lines;
+}
+
+// ----- the mail filter's lines of the readable difference -----
+
+/** What a missing mail filter amounts to: nothing filtered, the default model, budget and threshold. */
+const NO_MAIL_FILTER: MailFilterItems = Object.freeze({ defaults: newFilterPolicy(), accounts: {}, ai: { ...DEFAULT_FILTER_AI } });
+
+const UNREADABLE_WORDS = 'settings that cannot be read (Claude cannot read mail)';
+const OTHER_UNREADABLE_WORDS = 'different settings that cannot be read either (Claude still cannot read mail)';
+
+// ----- what the confirm page says about the mail filter beside its lines -----
+
+/**
+ * For each set of accounts this change moves from "everything except what the filter catches" to "only what I allow": the
+ * allow rules that will take effect, or that without one Claude will see no mail. `before` null or unreadable: no filter
+ * was being applied, so it counts as "everything except".
+ */
+function allowModeWarnings(before: MailFilterView | null, after: ReadyMailFilter): PlanWarning[] {
+  const was = before !== null && before.state === 'ready' ? before : null;
+  const out: PlanWarning[] = [];
+  const ids = [...new Set([...Object.keys(was?.accounts ?? {}), ...Object.keys(after.accounts)])].sort();
+  for (const id of [null, ...ids]) {
+    const x = was === null ? newFilterPolicy() : id === null ? was.defaults : policyFor(was, id);
+    const y = id === null ? after.defaults : policyFor(after, id);
+    if (x.mode !== 'block' || y.mode !== 'allow') continue;
+    const who = id === null ? 'the accounts without their own settings' : `account ${id}`;
+    const allows = y.rules.filter((r) => r.effect === 'allow')
+      .map((r) => ruleSentence({ ...r, field: r.kind === 'address' || r.kind === 'domain' ? r.field : null }));
+    out.push(allows.length === 0
+      ? { text: `There is no allow rule, so Claude will see no mail from ${who} until an allow rule is added.` }
+      : { text: `After saving, Claude sees from ${who} only the mail these allow rules let through and the filter does not catch:`, items: allows });
+  }
+  return out;
+}
+
+/** The confirm page's warnings for a change of the mail filter. */
+function mailFilterWarnings(deps: AppDeps, snap: SettingsSnapshot, planned: PlannedChange, after: MailFilterView | null): PlanWarning[] {
+  if (after === null || after.state !== 'ready' || !planned.changedPaths.some((p) => p.startsWith('mailFilter'))) return [];
+  const out = allowModeWarnings(snap.view.mailFilter, after);
+  const gmail = gmailArchiveNames(deps, snap, after);
+  if (gmail.length > 0) out.push({ text: gmailArchiveWarning(gmail) });
+  return out;
+}
+
+export const MODEL_WIDEN_TEXT = 'Another model may judge mail differently, so mail that is hidden today could become visible to Claude. Confirm the change of model with your passkey.';
+export const MODEL_AND_MORE_WIDEN_TEXT = 'This change lets Claude do more. It also changes the AI model, which may judge mail differently, so mail that is hidden today could become visible. Confirm it with your passkey.';
+export const MODEL_STEPUP_REQUIRED_MESSAGE = 'Changing the AI model needs your passkey, because another model may judge mail differently. Nothing was saved yet.';
+
+/** How a change of the AI model stands in a plan: not at all, as the only thing that could show more, or beside others. */
+function modelChange(before: MailFilterView | null, after: MailFilterView | null, changedPaths: readonly string[]): 'none' | 'only' | 'also' {
+  if (before?.state !== 'ready' || after?.state !== 'ready' || before.ai.model === after.ai.model) return 'none';
+  const only = changedPaths.every((p) => p.startsWith('mailFilter/ai/'))
+    && after.ai.dailyCalls <= before.ai.dailyCalls && after.ai.threshold <= before.ai.threshold;
+  return only ? 'only' : 'also';
+}
+
+/**
+ * What a change does to the mail filter, in plain words. The settings for all accounts, and every account that has its own on
+ * either side, are compared by what APPLIES to them before and after (an account's own entry, else the settings for all), so
+ * an account that only gets or drops its own copy shows that, and nothing else unless something differs. A rule is shown in
+ * full: it is what the passkey approves.
+ */
+function mailFilterLines(before: MailFilterItems | 'unreadable' | null, after: MailFilterItems | 'unreadable' | null): ChangeLineView[] {
+  if (before === null && after === null) return [];
+  const lines: ChangeLineView[] = [];
+  const line = (what: string, x: string | null, y: string | null): void => {
+    if (x !== y) lines.push({ what, before: x, after: y });
+  };
+  const presence = (s: MailFilterItems | 'unreadable' | null): string => (s === null ? 'not set up' : s === 'unreadable' ? UNREADABLE_WORDS : 'set up');
+  line('Mail filter', presence(before), presence(after));
+  if (after === 'unreadable') return lines;
+  const a = before === null || before === 'unreadable' ? NO_MAIL_FILTER : before;
+  const b = after ?? NO_MAIL_FILTER;
+  const ids = [...new Set([...Object.keys(a.accounts), ...Object.keys(b.accounts)])].sort();
+  const own = (s: MailFilterItems, id: string): boolean => Object.hasOwn(s.accounts, id);
+  const applies = (s: MailFilterItems, id: string | null): FrozenFilterPolicy =>
+    (id !== null && own(s, id) ? s.accounts[id] ?? s.defaults : s.defaults);
+  for (const id of [null, ...ids]) {
+    const name = id === null ? 'Mail filter for all accounts without their own settings' : `Mail filter for account ${id}`;
+    if (id !== null) {
+      const words = (s: MailFilterItems): string => (own(s, id) ? 'its own settings' : 'the settings for all accounts');
+      line(`${name}: settings`, words(a), words(b));
+    }
+    const x = applies(a, id);
+    const y = applies(b, id);
+    line(`${name}: what Claude sees`, MODE_TEXTS[x.mode], MODE_TEXTS[y.mode]);
+    const key = (r: Readonly<FilterRule>): string => canonicalJson(r);
+    const had = new Set(x.rules.map(key));
+    const has = new Set(y.rules.map(key));
+    const sentence = (r: Readonly<FilterRule>): string => ruleSentence({ ...r, field: r.kind === 'address' || r.kind === 'domain' ? r.field : null });
+    for (const r of x.rules) if (!has.has(key(r))) lines.push({ what: name, before: sentence(r), after: null });
+    for (const r of y.rules) if (!had.has(key(r))) lines.push({ what: name, before: null, after: sentence(r) });
+    for (const c of CATEGORY_IDS) {
+      line(`${name}: ${categoryLabel(c)} mail`, x.categories.includes(c) ? 'hidden' : 'not hidden', y.categories.includes(c) ? 'hidden' : 'not hidden');
+    }
+    line(`${name}: AI check`, x.ai ? 'on' : 'off', y.ai ? 'on' : 'off');
+    const cap = (p: FrozenFilterPolicy): string => (p.aiDailyCalls === undefined ? 'only the overall budget' : String(p.aiDailyCalls));
+    line(`${name}: its own daily limit of AI checks`, cap(x), cap(y));
+  }
+  line('Mail filter: AI model', a.ai.model, b.ai.model);
+  line('Mail filter: AI checks a day, for all accounts', String(a.ai.dailyCalls), String(b.ai.dailyCalls));
+  line('Mail filter: how sure the AI must be before a message is hidden', a.ai.threshold.toFixed(2), b.ai.threshold.toFixed(2));
   return lines;
 }
 
@@ -1945,7 +2328,9 @@ const SHOWN_PATH_RE = new RegExp('^(?:apps/[^/]+/(?:provider|label|clientId|auth
   + '|policy/(?:outboundAllowlist|writableSharedCalendars|dailyCaps/[^/]+)'
   // S3: a built-in's name, description, hidden flag and old names; a preset as a whole or by member.
   + '|tools/builtin/[^/]+(?:/(?:name|description|hidden|formerNames))?'
-  + '|tools/presets/[^/]+(?:/(?:base|description|fixed|blocked|formerNames)(?:/.*)?)?)$');
+  + '|tools/presets/[^/]+(?:/(?:base|description|fixed|blocked|formerNames)(?:/.*)?)?'
+  // The mail filter (mailFilterLines); `items` is a section this code cannot read, which its own line names.
+  + '|mailFilter/(?:defaults|accounts|ai|items)(?:/.*)?)$');
 
 /**
  * How many changed settings of `cur` → `next` the readable difference does not show (a changed minReader, a section this
@@ -1961,9 +2346,10 @@ function unlistedChanges(cur: PanelDoc, next: PanelDoc): number {
     for (const p of changedPathsOf(a, b)) {
       const parts = p.split('/');
       const section = parts[0] ?? '';
-      const known = Object.prototype.hasOwnProperty.call(SECTION_MIN_READER, section) || section === 'tools';
+      const known = Object.prototype.hasOwnProperty.call(SECTION_MIN_READER, section) || section === 'tools' || section === 'mailFilter';
       if (parts.length === 2 && parts[1] === 'minReader' && known) {
-        const usual = canonicalJson(section === 'tools' ? TOOLS_MIN_READER : SECTION_MIN_READER[section as keyof typeof SECTION_MIN_READER]);
+        const usual = canonicalJson(section === 'tools' ? TOOLS_MIN_READER : section === 'mailFilter' ? MAIL_FILTER_MIN_READER
+          : SECTION_MIN_READER[section as keyof typeof SECTION_MIN_READER]);
         const one = a.has(p) !== b.has(p);
         if (one && (a.get(p) ?? b.get(p)) === usual) continue;
         n++;
@@ -2330,6 +2716,18 @@ async function parseEdit(params: URLSearchParams, ctx: EditContext, stage: 'plan
       break;
     }
     default: {
+      // The mail filter's forms (src/auth/mail-filter-form.ts): they refuse a field sent twice themselves.
+      if (isMailFilterEdit(edit)) {
+        const withStored = overlaid(ctx.deps, ctx.snap);
+        const f = parseMailFilterEdit(edit, params, {
+          accounts: mailAccounts(withStored, ctx.snap).list.map((a) => a.id), gmail: [...gmailAccounts(withStored, ctx.snap)],
+        });
+        if (f !== null) {
+          r = f.ok ? { ok: true, edit: f.edit, fields: f.fields, secret: null, section: 'mail-filter', back: f.back, home: f.home }
+            : bad('mail-filter', f.back, ...f.reasons);
+          break;
+        }
+      }
       // S3: the tool and preset forms (src/auth/tools-form.ts). Their field names are their own (the confirm page's `base` is the
       // revision), and they refuse a field sent twice themselves.
       const t = parseToolsEdit(edit, params, { accounts: configuredAccountIds(ctx) });
@@ -2516,16 +2914,21 @@ async function planResponse(deps: AppDeps, scope: RequestScope, session: OwnerSe
   // false when the planned tool list could not be worked out: the preview is then not shown (it must never fall back to the
   // built-in default and call that "what Claude will see").
   let plannedKnown = false;
+  let warnings: PlanWarning[] = [];
+  let widenText: string | null = null;
   try {
     const plannedView = validateDoc(planned.next).view;
     plannedTools = plannedView.tools;
     plannedKnown = true;
     kept = ceilingKept(deps.cfg, snap.view, plannedView);
+    warnings = mailFilterWarnings(overlaid(deps, snap), snap, planned, plannedView.mailFilter);
+    const model = widen ? modelChange(snap.view.mailFilter, plannedView.mailFilter, planned.changedPaths) : 'none';
+    widenText = model === 'only' ? MODEL_WIDEN_TEXT : model === 'also' ? MODEL_AND_MORE_WIDEN_TEXT : null;
   } catch {
     kept = [];
   }
   return htmlResponse(planPage({
-    ...frame, section: e.section, summary: planned.summary, direction: planned.direction, hash: planned.hash, lines,
+    ...frame, section: e.section, summary: planned.summary, direction: planned.direction, hash: planned.hash, lines, warnings, widenText,
     fields: { ...e.fields, base: String(planned.base) }, secretAgain: e.secret !== null, stepUp, message, back: e.back, ceilingKept: kept,
     unlisted, removal: e.removal === undefined ? null : { provider: e.removal.provider },
     preview: toolPlanPreview(overlaid(deps, snap), scope, plannedTools, e.edit, plannedKnown),
@@ -2640,7 +3043,9 @@ async function applySettingsRoute(req: Request, env: Env, deps: AppDeps, scope: 
     return planResponse(deps, scope, session, fresh, e, again, written ? SECRET_WRITTEN_CONFLICT_MESSAGE : CONFLICT_MESSAGE);
   }
   log.warn('owner_action', { cid, decision: 'settings-apply', reason: result.refused });
-  return planResponse(deps, scope, session, snap, e, planned, result.refused === 'stepup_required' ? STEPUP_REQUIRED_MESSAGE : STEPUP_FAILED_MESSAGE);
+  const needed = modelChange(snap.view.mailFilter, validateDoc(planned.next).view.mailFilter, planned.changedPaths) === 'only'
+    ? MODEL_STEPUP_REQUIRED_MESSAGE : STEPUP_REQUIRED_MESSAGE;
+  return planResponse(deps, scope, session, snap, e, planned, result.refused === 'stepup_required' ? needed : STEPUP_FAILED_MESSAGE);
 }
 
 /**

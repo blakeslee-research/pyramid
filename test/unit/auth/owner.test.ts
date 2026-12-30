@@ -42,13 +42,14 @@ afterEach(() => {
 
 const OWNER_SOURCE: string = (import.meta.glob('/src/auth/owner.ts', { query: '?raw', import: 'default', eager: true }) as Record<string, string>)['/src/auth/owner.ts'] ?? '';
 
-/** The owner pages (src/auth/pages/layout.ts OWNER_SECTIONS), by section; S2 added Provider apps, Policy and Changes, S3 Tools. */
+/** The owner pages (src/auth/pages/layout.ts OWNER_SECTIONS), by section; S2 added Provider apps, Policy and Changes, S3 Tools, the
+ *  mail filter step Mail filter. */
 const PAGES = {
-  overview: '/owner', accounts: '/owner/accounts', apps: '/owner/apps', policy: '/owner/policy', tools: '/owner/tools', changes: '/owner/changes',
-  activity: '/owner/activity', security: '/owner/security',
+  overview: '/owner', accounts: '/owner/accounts', apps: '/owner/apps', policy: '/owner/policy', tools: '/owner/tools',
+  'mail-filter': '/owner/mail-filter', changes: '/owner/changes', activity: '/owner/activity', security: '/owner/security',
 } as const;
 /** Every GET page but /owner, plus the account editor (which takes a query). */
-const NEW_PAGES = [PAGES.accounts, PAGES.apps, PAGES.policy, PAGES.tools, PAGES.changes, PAGES.activity, PAGES.security, '/owner/account?new=1'] as const;
+const NEW_PAGES = [PAGES.accounts, PAGES.apps, PAGES.policy, PAGES.tools, PAGES['mail-filter'], PAGES.changes, PAGES.activity, PAGES.security, '/owner/account?new=1'] as const;
 
 async function enrolled(h: Harness = harness()): Promise<{ h: Harness; b: Browser; auth: ReturnType<typeof newAuthenticator> }> {
   const b = new Browser(h);
@@ -384,7 +385,8 @@ describe('the panel pages (GET /owner, /owner/accounts, /owner/activity, /owner/
     // Counted with the edge's control read and the session lookup (2): Overview 2 + 4 reads + settingsGet, Accounts 2 + 10 +
     // settingsGet + secretList, Activity 2 + 4 (S3: auditQuery, settingsGet, listBackups, storageStats), Security 2 + 1; S2: Provider
     // apps 2 + 2, Policy 2 + 1, Changes 2 + 1 (+ 2 with one change's details), the account editor 2 + 4; S3: Tools, the tool
-    // editor and the preset editor 2 + 1.
+    // editor and the preset editor 2 + 1. The Mail filter page 2 + settingsGet + the day's counters (consumeQuotas, amount 0).
+    expect(await per(PAGES['mail-filter'])).toBeLessThanOrEqual(5);
     expect(await per(PAGES.overview)).toBeLessThanOrEqual(7);
     expect(await per(PAGES.accounts)).toBeLessThanOrEqual(14);
     expect(await per(PAGES.activity)).toBeLessThanOrEqual(6);

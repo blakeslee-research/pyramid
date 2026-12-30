@@ -240,8 +240,8 @@ captures, 512 characters of pattern. Pass the query inside `HttpRequest.path` al
 **Limits** (`LimitsDecl`): `concurrency` 1 to 8 (requests in flight; the first to wait is served first), `requestMs`
 at most 30 000 per request, `maxResponseBytes` default route cap at most 8 MiB, `requestsPerCall` 1 to 1 000 (the most
 requests one tool call may have *accepted*; the next is refused `internal{route_refused}`, rule `requests_capped`;
-size it to the worst case of your longest tool, as `graph-mail` does with 66 and `gmail-mail` with 52 and a comment
-showing the sum), and for IMAP `imapLeases` (1 to 3) and `loginsPerMinute` (at most 20). Settings may only lower them.
+size it to the worst case of your longest tool, as `graph-mail` does with 290 and `gmail-mail` with 160 and a comment
+showing the sum, the mail filter's `describe` reads included, section 6.6), and for IMAP `imapLeases` (1 to 3) and `loginsPerMinute` (at most 20). Settings may only lower them.
 Mind the kit when you size `requestsPerCall`: its cases chain several methods over **one** handles instance (one
 "call"), so they need more than any single tool. `mail.core.canary` lists, resolves, searches twice and fetches four
 messages in one call; `mail.core.roles` lists and resolves all six roles. A connector whose listing takes two pages sends
@@ -301,7 +301,7 @@ result must parse as, whether the method may be absent, and the capability witho
 
 | Category | Required methods | Optional (a read-only connector omits them) |
 |---|---|---|
-| mail | `listContainers`, `resolveContainer`, `search`, `fetchMessage` | `update`, `saveDraft` (needs `mail.draft`), `saveSentCopy` (needs `mail.sentCopy.client`), `threadRef` |
+| mail | `listContainers`, `resolveContainer`, `search`, `fetchMessage` | `update`, `saveDraft` (needs `mail.draft`), `saveSentCopy` (needs `mail.sentCopy.client`), `threadRef`, `describe` (section 6.6; a mail connector that is wired should have it) |
 | calendar | `listCalendars`, `containerOf`, `probeCalendar`, `queryEvents`, `snapshot` | `createEvent`, `putEvent`, `deleteEvent` |
 | contacts | `book`, `listCards`, `multiget`, `snapshot` | `createCard`, `putCard`, `deleteCard` |
 
@@ -388,6 +388,58 @@ connector uses (the toy connector, `test/fixtures/toy-connector/index.ts`, does 
   verdict per id in order (`ok`, `newLocal`, an error code), stopping at the first fatal failure, which it also reports as
   `firstFatal`; `saveDraft(message, o)` returns the created draft's local id; `threadRef(id)` (Gmail only) returns the
   original's `threadId`.
+
+### 6.6 The owner's mail filter: `describe`, containers and search folders
+
+The owner can hide mail from the agent (contracts C§31). The filter is the core's, wrapped around your checked connector:
+**a connector never decides visibility** and imports nothing from `src/gateway/mail-filter/`. What it must supply is the truth
+about where a message is and what a listing shows of it.
+
+**`describe(ids, { snippets, mode, field? })`** (optional in the interface, needed by any connector the live path calls).
+It answers one item per id, in the order asked: `{ local, found: true, envelope }` or `{ local, found: false, error:
+'not_found' | 'stale_id', reason?: 'mailbox' }`. Rules:
+
+- the envelope is **the very one your `search` lists** for that message, field for field (build both with one function), with
+  the snippet source only when `snippets`; the filter judges a read by id by it, so a difference is a hole;
+- read only: no write, no body beyond the snippet's source, the same for every `mode`;
+- a message that is not there is an item, never a throw (and writes no `status` event); any other failure (a refused
+  request, a broken connection, a malformed answer) is thrown, so nothing is judged that was not read;
+- check every id before the first request, and keep to `limits.concurrency`;
+- it names no input field in its errors, so it needs no `errorFields` entry, and it declares no capability.
+
+A connector **without** `describe` still works with no filter, and its searches are filtered, but under a filter every call
+by id (read, attachment, reply, forward, update) answers "could not be checked".
+
+**Containers.** `envelope.containers` must hold every container of the message that your listing can name. Declare
+`mail.containers.labels` in `baseCapabilities` (not only from a probe: the core reads the declaration) **only** if a message can be in several containers, some never listed
+(Gmail); list every one, up to 50 (a list at the cap is treated as cut, and matches every folder block rule). **Without that
+capability a message is in exactly one folder**, and under a folder block rule (or an allow list made only of folder rules) a
+message whose container the listing does not hold is **hidden**, an IMAP id in an unlisted mailbox answers as a missing
+mailbox, and a resolved unlisted folder does not exist. So a listing that stops early (depth, count, a stale cache) hides
+mail rather than showing it.
+
+**Views.** A container that holds no message of its own but shows those of others must be marked: `kind: 'virtual'`
+(Gmail's All Mail, Archive) or `searchFolder: true` (Graph's saved searches). It is left out of a message's folders, and under
+such a folder policy a search of a search folder returns nothing. **The generic `imap` connector does not yet mark the
+`\All` and `\Flagged` mailboxes (RFC 6154); it must before a generic IMAP account is wired**, or a search of them would show
+mail from a blocked folder. iCloud has neither.
+
+**Before any further mail provider is wired** (a precondition, not a later clean-up): `src/gateway/mail-filter/missing.ts`
+knows the connector ids by name, so a new IMAP-based connector under a new id would not get the unlisted-mailbox rule until
+it is added there; and a generic IMAP account first needs the search-folder marker on its `\All` and `\Flagged` mailboxes
+(above).
+
+**Missing answers.** Hidden must look exactly like missing, so what each connector answers for an absent message or folder
+is a table (`MAIL_MISSING_ANSWERS` in the mail `conformance.ts`, restated in `src/gateway/mail-filter/missing.ts`), which the
+cases `mail.fetch.missing-answers` and `mail.http.missing-answers` compare with the connector. **A new mail connector id is a
+core change in that file**: `MailFilterConnectorId`, the missing answers, whether it is IMAP (`isImapConnector`, which also
+gates the unlisted-mailbox rule; a preset over `imap` under a new id is not recognised by it today) and, for a REST one, what
+a filtered search costs (`searchCost`), so that refills stay under `requestsPerCall`.
+
+**Request ceilings.** Under a filter an update makes one `describe` read per id before its first write. That is why
+`graph-mail`'s ceiling is **290** (was 240): a 50-id update to a folder named by path measures 283 requests (the manifest
+sums 284: a fresh listing 67, the destination 67, 50 describe reads, 100 writes; plus 6 spare). `gmail-mail` stays at 160
+(151 for the same call).
 
 ## 7. Errors and `statusToError`
 
@@ -514,8 +566,8 @@ A REST connector writes through `h.http` over a **bearer** endpoint, under a rul
 - **Retries and outcomes.** Never retry a write. The vault sends a POST or PATCH once (and once more only after a 401) and maps
   its status (`writeStatusError`, C§29.7); a POST whose result is unknown reaches you as `outcome_unknown`, a failed PATCH or
   Gmail `modify` or `trash` (idempotent) as `upstream_unavailable`. Let those errors propagate.
-- **Request ceilings.** Size `requestsPerCall` for the longest write call (`graph-mail` 240, `gmail-mail` 160, each with its
-  arithmetic in the manifest).
+- **Request ceilings.** Size `requestsPerCall` for the longest write call (`graph-mail` 290, `gmail-mail` 160, each with its
+  arithmetic in the manifest; the mail filter's reads are part of it, section 6.6).
 
 **The conformance kit's write mode.** `handles({ mode: 'write' })` in a case builds a write call of a writable binding, so your
 declaration's write routes reach the scripted provider (`test/kit/fake-http.ts`), which holds **stateful mailboxes** the case
@@ -571,9 +623,13 @@ The world is chosen from your declaration (`worldOf`):
 
 | World | Chosen when | Serves | Cases |
 |---|---|---|---|
-| `imap` | `egress.imap` declared | `ScriptedImapServer` (`test/kit/scripted-imap-server.ts`) over the category fixtures | the kit's 2 + `mail.core.*` (12) + the 61 IMAP-tagged mail cases |
-| `http` | an HTTP endpoint with `auth: 'bearer'` | `ScriptedHttpServer` (`test/kit/fake-http.ts`) behind a bearer transport | the kit's 2 + `mail.core.*` (12) + `mail.http.*` (30: the reads, and since S2 the write cases of section 8.1) |
+| `imap` | `egress.imap` declared | `ScriptedImapServer` (`test/kit/scripted-imap-server.ts`) over the category fixtures | the kit's 2 + `mail.core.*` (13) + the 61 IMAP-tagged mail cases, `mail.describe.missing` and `mail.fetch.missing-answers` |
+| `http` | an HTTP endpoint with `auth: 'bearer'` | `ScriptedHttpServer` (`test/kit/fake-http.ts`) behind a bearer transport | the kit's 2 + `mail.core.*` (13) + `mail.http.*` (32: the reads, since S2 the write cases of section 8.1, and `describe` and `missing-answers`) |
 | `dav` | calendar or contacts, HTTP `basic` endpoint | `ScriptedDavWorld` (`test/kit/scripted-dav-world.ts`) | the kit's 2 + the calendar (`cal.*`) or contacts suite |
+
+The mail filter's cases are numbers **104 to 108** of the mail suite (108 in all): `mail.core.describe`, `mail.describe.missing`
+and `mail.http.describe` are about the optional `describe` and are skipped by the runner, saying so, for a connector without it
+(nothing to list in `notApplicable`); `mail.fetch.missing-answers` and `mail.http.missing-answers` run for every connector.
 
 A case tagged for another world is not registered at all (no test, no verdict). The suites assert, in every category:
 the connector is created without I/O; every request names a declared route; in a read call no write route is sent and no write
@@ -681,11 +737,12 @@ cannot pass them, and `notApplicable` cannot skip them (section 10.3). The templ
    case cannot be dropped silently, and that every verdict passes. A reviewer reads `SKIPPED` first (checklist item 12).
 
 The kit's generic checks (handles ended, results plain data, no canary in logs or errors) still run around every case. Remove a `SKIPPED`
-entry as soon as the connector makes the case pass. With real data and an API as in part 1, all 12 `mail.core.*` cases run, and of
-the 30 `mail.http.*` cases `no-token`, `header-canary` and `slow-deadline` do: 15 of 42 (the toy connector's count). The other 27
-stay skipped whatever you do: 13 pin the scripted Gmail or Graph API itself (its paths, its route names such as `labels`, its
-rebuilt form) or the linked mapping (`linkedStatusError`'s `gmail_status`, `gmail_malformed`), and 14 are the write cases and
-`mail.http.original` of section 8.1, which a read-only connector (no `update`, `saveDraft` or `threadRef`; no `mail.update.move` or
+entry as soon as the connector makes the case pass. With real data and an API as in part 1, 12 of the 13 `mail.core.*` cases run
+(`mail.core.describe` too once you implement `describe`), and of the 32 `mail.http.*` cases `no-token`, `header-canary` and
+`slow-deadline` do: 15 of 45 for the toy connector, which has no `describe` (two cases skipped by the runner). The other 28 are
+in its `SKIPPED` table and stay there whatever you do: 13 pin the scripted Gmail or Graph API itself (its paths, its route names such as `labels`, its
+rebuilt form) or the linked mapping (`linkedStatusError`'s `gmail_status`, `gmail_malformed`), and 15 are the write cases,
+`mail.http.original` of section 8.1 and `mail.http.missing-answers`, which a read-only connector (no `update`, `saveDraft` or `threadRef`; no `mail.update.move` or
 `mail.draft` capability) has nothing to run; a connector of another API passes the first 13 only once the kit has a provider for it
 (section 15). Your own cases cover what those pin (status mapping through `statusToError`, paging, the fetch forms).
 
@@ -757,6 +814,8 @@ four edits besides its two files: `CONNECTOR_BASES` in the registry, the same in
 `scan-lib.ts`, and the lists in `manifest-scan.test.ts`.
 
 A preset adds no behaviour: if a server needs different code (not different hosts and settings), it is a new connector.
+A mail preset over `imap` inherits `describe`; before one is wired, read the last two points of section 6.6 (views, and the
+filter's table of connector ids).
 
 ## 13. Registering a connector, and deploying
 
@@ -799,7 +858,9 @@ Before accepting a connector, check each of these in the diff:
    `class: 'write'`, a `bodyType` and a registered inspector (a PATCH the flag-only one); the tool's route set in `REST_WRITE_ROUTES`
    lists it; `update` and `saveDraft` send only what the category asked and composed; no send route; the write cases of the kit pass.
 6. **Limits**: `requestsPerCall` equals the worst case of the longest tool, with the arithmetic in a comment; `concurrency` matches the real fan-out.
-7. **Capabilities**: each claimed one is implemented; each optional method present is backed by a claim; nothing claimed is untested.
+7. **Capabilities**: each claimed one is implemented; each optional method present is backed by a claim (`describe` and `threadRef`
+   need none); nothing claimed is untested. **Mail filter** (section 6.6): `describe` gives the search's envelope; `mail.containers.labels`
+   only for real labels; views marked; the connector id known to `missing.ts`.
 8. **Errors**: only vocabulary codes and reasons; `statusToError` (or `linkedStatusError` for its own provider) on every non-2xx; no upstream
    text, id or header in any error or log; a 429 maps to `rate_limited`; `field` only where the method's argument is that field.
 9. **DTOs**: `null` where the upstream cannot say; no invented values; ids pass `asLocal`/`packLocal`; ids are deterministic and fit 1 000 characters.
@@ -838,3 +899,5 @@ State of the tree on 2026-11-18 (S2), so nobody builds on something that is not 
   `ToolLog` (`log.line`, a closed vocabulary of level, event, `upstream`, `decision` and `reason`); the former `MailOpsTrace` and its calendar and contacts
   counterparts are gone. It is core and category code, not a connector concern.
 - **Arbitrary account binding** (P8): connectors are chosen from fixed tables today (section 13, step 5).
+- **The mail filter and a generic IMAP account** (F1, section 6.6): `\All` and `\Flagged` are not yet marked as views, and
+  `missing.ts` knows the four mail connector ids only. The calendar and contacts categories have no filter.

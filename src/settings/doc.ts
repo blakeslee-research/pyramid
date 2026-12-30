@@ -16,6 +16,11 @@
 // tools as before); a present but unreadable one fails closed to every built-in hidden and no preset. Nothing in `Config`
 // reads it: the tool layer reads `SettingsView.tools`.
 //
+// The mail-filter step adds the sixth, `mailFilter` (src/settings/mail-filter-doc.ts): a MISSING section filters nothing; a
+// present but unreadable one, and settings that cannot be read, fail closed to `{state:'unreadable'}`, under which every
+// call that reads or names stored mail is refused. Nothing in `Config` reads it: the mail layer reads
+// `SettingsView.mailFilter`.
+//
 // The document never contains a secret: an app names its sealed client secret by reference (`secretRef`), and the
 // secret itself lives in the Durable Object's sealed-secret table, written only by src/settings/store.ts.
 import { z } from 'zod';
@@ -24,9 +29,13 @@ import { sha256Hex } from '../core/crypto';
 import { ID_PATTERNS } from '../core/ids';
 import { AccountIdZ, QUOTA_ACTIONS, QUOTA_MAX_DAILY, type QuotaAction } from '../config/schema';
 import { canonicalJson } from './canonical';
+import {
+  MAX_MAIL_FILTER_SECTION_BYTES, UNREADABLE_SECTION, type MailFilterItems, type MailFilterView, type UnreadableMailFilter,
+} from './mail-filter-doc';
 import { FAIL_CLOSED_TOOLS, MAX_TOOLS_SECTION_BYTES, type ToolsItems, type ToolsView } from './tools-doc';
 
 export { canonicalJson, utf8Bytes } from './canonical';
+export type { FilterPolicy, FilterRule, MailFilterItems, MailFilterView, ReadyMailFilter, UnreadableMailFilter } from './mail-filter-doc';
 export type { BuiltinOverride, BuiltinToolName, CategoryToolName, JsonValue, PresetDef, ToolsItems, ToolsView } from './tools-doc';
 
 export const DOC_VERSION = 1;
@@ -36,18 +45,18 @@ export type AppId = string;
 export type AccountId = string;
 /** minReader: the oldest code version (S2 = 1) that may apply the section. */
 export interface Sec<T> { minReader: number; items: T }
-/** The sections this code knows: S2's four and S3's `tools`. */
-export type SectionName = 'apps' | 'accounts' | 'icloud' | 'policy' | 'tools';
+/** The sections this code knows: S2's four, S3's `tools` and the mail filter's `mailFilter`. */
+export type SectionName = 'apps' | 'accounts' | 'icloud' | 'policy' | 'tools' | 'mailFilter';
 /** The four sections S2 knows (the ones the config overlay reads; each has a SECTION_MIN_READER entry). */
 export const SECTION_NAMES: readonly SectionName[] = Object.freeze(['apps', 'accounts', 'icloud', 'policy'] as const);
-/** Every section this code knows: SECTION_NAMES and `tools`. */
-export const ALL_SECTION_NAMES: readonly SectionName[] = Object.freeze(['apps', 'accounts', 'icloud', 'policy', 'tools'] as const);
+/** Every section this code knows: SECTION_NAMES, `tools` and `mailFilter`. */
+export const ALL_SECTION_NAMES: readonly SectionName[] = Object.freeze(['apps', 'accounts', 'icloud', 'policy', 'tools', 'mailFilter'] as const);
 
 export interface PanelDoc {
   v: 1;
   sections: {
     apps?: Sec<Record<AppId, PanelApp>>; accounts?: Sec<PanelAccount[]>; icloud?: Sec<AccountSwitches>; policy?: Sec<PanelPolicy>;
-    tools?: Sec<ToolsItems>;
+    tools?: Sec<ToolsItems>; mailFilter?: Sec<MailFilterItems>;
   } & Record<string, unknown>;   // unknown sections are kept verbatim on apply and ignored on read
 }
 export type PanelProvider = 'google' | 'microsoft';
@@ -81,7 +90,8 @@ export interface PanelPolicy {
   /** ≤ 100 calendar ids (the CALENDAR_WRITE_SHARED id form, `k1.…`). */
   writableSharedCalendars: string[];
 }
-/** The section versions S2 writes (the `tools` section's is TOOLS_MIN_READER in ./tools-doc, 1 forever). */
+/** The section versions S2 writes (the `tools` section's is TOOLS_MIN_READER in ./tools-doc and the `mailFilter` section's
+ *  MAIL_FILTER_MIN_READER in ./mail-filter-doc, both 1 forever). */
 export const SECTION_MIN_READER = { apps: 1, accounts: 1, icloud: 1, policy: 1 } as const;
 /** The settings version this code reads. */
 export const CODE_SETTINGS_VERSION = 1;
@@ -103,15 +113,15 @@ const KIB = 1_024;
  * S3: the section byte budgets, together MAX_DOC_BYTES. A group's size is the sum of the UTF-8 bytes of the canonical JSON
  * of each of its sections that is present (shell included). The planner checks them whenever an edit makes a group grow
  * (a shrinking edit is always allowed) and never on read, so no stored S2 document becomes unreadable; the `tools` budget
- * is also that section's structural bound on read (MAX_TOOLS_SECTION_BYTES). `web` is S4's section; `mailFilter` is the
- * mail filter's (a later step; S3 fix pass S-c: 64 KiB of what was the `web` group's 160 KiB, so `web` keeps 96 KiB and the
- * total stays MAX_DOC_BYTES); S5 names its provider section within the last budget.
+ * is also that section's structural bound on read (MAX_TOOLS_SECTION_BYTES), and so is the `mailFilter` budget
+ * (MAX_MAIL_FILTER_SECTION_BYTES; S3 fix pass S-c: 64 KiB of what was the `web` group's 160 KiB, so `web` keeps 96 KiB and
+ * the total stays MAX_DOC_BYTES). `web` is S4's section; S5 names its provider section within the last budget.
  */
 export const SECTION_BUDGETS: readonly Readonly<{ group: 'settings' | 'tools' | 'web' | 'mailFilter' | 'providers'; sections: readonly string[]; bytes: number }>[] = Object.freeze([
   Object.freeze({ group: 'settings' as const, sections: Object.freeze(['apps', 'accounts', 'icloud', 'policy']), bytes: 448 * KIB }),
   Object.freeze({ group: 'tools' as const, sections: Object.freeze(['tools']), bytes: MAX_TOOLS_SECTION_BYTES }),
   Object.freeze({ group: 'web' as const, sections: Object.freeze(['web']), bytes: 96 * KIB }),
-  Object.freeze({ group: 'mailFilter' as const, sections: Object.freeze(['mailFilter']), bytes: 64 * KIB }),
+  Object.freeze({ group: 'mailFilter' as const, sections: Object.freeze(['mailFilter']), bytes: MAX_MAIL_FILTER_SECTION_BYTES }),
   Object.freeze({ group: 'providers' as const, sections: Object.freeze([] as string[]), bytes: 96 * KIB }),
 ]);
 /** A panel-entered client secret: 8..512 printable ASCII characters. The one definition is src/core/secrets.ts's (with
@@ -136,6 +146,13 @@ export const SETTINGS_PROBLEM_CODES = [
   // screen refuses, or holding a name that is a member of Object.prototype, read without its text (the tool is listed with
   // its default name and description and keeps its hidden flag). A preset in that case is `preset_dropped`.
   'tool_text_dropped',
+  // The mail filter's edits. `mail_filter_invalid{account?, field, reason?}`: `field` is the member of the edit that is wrong
+  // ('account', 'rule', 'value', 'mode', 'category', 'on', 'dailyCalls', 'model', 'threshold'); `reason` is a code: for
+  // 'value' a RuleValueRefusal of ./mail-filter-doc; for 'rule' 'shape' or 'duplicate'; for 'on' 'needs_category' (AI on
+  // with no ticked category); for 'account' 'no_own_entry' (the account uses the defaults: mf.own first) or
+  // 'has_own_entry'. `mail_filter_stale{account?}`: a removal whose digest is not that of the rule now at its index.
+  // Too many rules or entries are `too_many{section:'mailFilter'}`. `account` is absent for the defaults ('*').
+  'mail_filter_invalid', 'mail_filter_stale',
 ] as const;
 export type SettingsProblemCode = (typeof SETTINGS_PROBLEM_CODES)[number];
 export interface SettingsProblem {
@@ -149,7 +166,7 @@ export interface SettingsProblem {
   readonly preset?: string;
   /** S3: an argument key or a member name (an identifier). */
   readonly field?: string;
-  /** S3: a refusal code (an OwnerTextRefusal of ./tools-doc, or presetProblem's); never text the owner typed. */
+  /** S3: a refusal code (an OwnerTextRefusal of ./tools-doc, or presetProblem's; a mail-filter code); never text the owner typed. */
   readonly reason?: string;
 }
 
@@ -168,13 +185,16 @@ export interface SettingsView {
   /** S3: null = no tools section (the built-in tools as before); FAIL_CLOSED.tools when present but unreadable. */
   readonly tools: ToolsView | null;
   /**
-   * S3 fix pass (S-a), a marker for the rollback guard of a later step: true when the stored document's `sections` has an
-   * own key `mailFilter` (whatever its content: this code never parses it, the unknown-section rule applies), and TRUE
-   * whenever this code cannot know (the document is not a version-1 document; the store is unavailable with no cached
-   * head younger than SETTINGS_CACHE_TTL_MS). False with no document, without such a key, and with PANEL_SETTINGS=off
-   * (the stored document is ignored: the documented break-glass). The tool layer reads it.
+   * The mail filter, in three states (it replaces S3's marker `mailFilterPresent`):
+   *  - null: no filter. No document or no `mailFilter` section. Mail is handled exactly as before this section existed.
+   *    PANEL_SETTINGS=off does not give null for a stored filter: the switch ignores every other section, never this one;
+   *  - `{state:'ready', ...}`: the validated filter;
+   *  - `{state:'unreadable', cause}`: a filter that cannot be applied, so every call that reads or names stored mail is
+   *    refused. `cause:'section'`: the section, or the whole stored document, cannot be read by this code.
+   *    `cause:'settings'`: the store did not answer, and the last known head is missing, older than SETTINGS_CACHE_TTL_MS or
+   *    held the section.
    */
-  readonly mailFilterPresent: boolean;
+  readonly mailFilter: MailFilterView | null;
 }
 
 /**
@@ -185,7 +205,7 @@ export interface SettingsView {
  *    Only planChange edits it; everything that APPLIES settings reads `view`.
  *  - `view`: the validated sections (see SettingsView).
  *  - `source`: 'store' (read now or reused by revision), 'off' (PANEL_SETTINGS=off: deployment values only, no panel
- *    accounts), 'unavailable' (the read failed: fail closed).
+ *    accounts; `view` holds the stored mail filter and nothing else), 'unavailable' (the read failed: fail closed).
  *  - `at`: the head's time (0 when unknown).
  */
 export interface SettingsSnapshot {
@@ -196,7 +216,7 @@ export interface SettingsSnapshot {
 // ---------------------------------------------------------------------------------------------
 // Defaults
 
-export const EMPTY_VIEW: SettingsView = Object.freeze({ apps: null, accounts: null, icloud: null, policy: null, tools: null, mailFilterPresent: false });
+export const EMPTY_VIEW: SettingsView = Object.freeze({ apps: null, accounts: null, icloud: null, policy: null, tools: null, mailFilter: null });
 /** A new account (and the plan's `account.add` defaults): everything on (owner decision). */
 export const DEFAULT_SWITCHES: Readonly<AccountSwitches> = Object.freeze({
   enabled: true, ops: Object.freeze({ read: true, write: true, send: true }), readOnly: false, draftOnly: false,
@@ -213,6 +233,7 @@ export const FAIL_CLOSED: {
   readonly icloud: Readonly<AccountSwitches>;
   readonly policy: Readonly<PanelPolicy>;
   readonly tools: ToolsView;
+  readonly mailFilter: UnreadableMailFilter;
 } = Object.freeze({
   apps: Object.freeze({}),
   accounts: Object.freeze([]) as readonly Readonly<PanelAccount>[],
@@ -222,12 +243,13 @@ export const FAIL_CLOSED: {
     writableSharedCalendars: Object.freeze([]) as unknown as string[],
   }),
   tools: FAIL_CLOSED_TOOLS,
+  mailFilter: UNREADABLE_SECTION,
 });
-/** Every section fail-closed: the view when the document cannot be read at all, or the store is unavailable with nothing
- *  known (`mailFilterPresent` true: what cannot be known is assumed present). */
+/** Every section fail-closed: the view when the stored document cannot be read at all (what it holds is assumed present).
+ *  An unavailable store has the same view but for the mail filter's cause (failClosedFor in ./validate). */
 export const ALL_FAIL_CLOSED_VIEW: SettingsView = Object.freeze({
   apps: FAIL_CLOSED.apps, accounts: FAIL_CLOSED.accounts, icloud: FAIL_CLOSED.icloud, policy: FAIL_CLOSED.policy,
-  tools: FAIL_CLOSED.tools, mailFilterPresent: true,
+  tools: FAIL_CLOSED.tools, mailFilter: FAIL_CLOSED.mailFilter,
 });
 /** The document with no section (what a first change starts from). */
 export function emptyDoc(): PanelDoc {

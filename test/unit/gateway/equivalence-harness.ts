@@ -38,14 +38,14 @@
 // That read is NOT part of the golden: it is the declared, counted rule D-S2-SETTINGS, enforced HERE for every recording
 // (record() throws otherwise) and reported in Recording.settingsReads: exactly one `do settingsGet [n]` per recorded tool
 // call, the FIRST event of that call, with n = -1 on the first call of a scenario (the isolate's settings cache is reset at
-// every record start) and the stored head's revision on every later call (0 for an empty document); none at all with
-// PANEL_SETTINGS=off. It is removed from `events`; any other new event still shows as a difference. (b) env.STATE reaches
+// every record start) and the stored head's revision on every later call (0 for an empty document); the same with
+// PANEL_SETTINGS=off, where the read stays because the mail filter survives that switch. It is removed from `events`; any other new event still shows as a difference. (b) env.STATE reaches
 // the same recorded FakeState, so the secrets broker's `secretGet` of a panel app's client secret (called by the egress,
 // through getState(env)) is recorded like every other Durable Object call.
 import { vi } from 'vitest';
 import { __setEntriesForTest } from '../../../src/gateway/tools';
 import type { Config } from '../../../src/core/config';
-import { parseConfig, parsePanelSettings } from '../../../src/core/config';
+import { parseConfig } from '../../../src/core/config';
 import type { AppDeps, RequestScope } from '../../../src/core/context';
 import { sha256Hex } from '../../../src/core/crypto';
 import { createEgress, type ConnectFn, type Egress } from '../../../src/core/egress';
@@ -447,13 +447,12 @@ export async function record(s: Scenario, testVars: Readonly<Partial<Env>>): Pro
   }
   connector.assertDone();
 
-  // D-S2-SETTINGS (see the header): exactly one settings read per recorded call, its first event, with the expected argument;
-  // none with PANEL_SETTINGS=off. Removed from the events; a read anywhere else is left in place (and shows as a difference).
-  const off = parsePanelSettings(env.PANEL_SETTINGS).off;
+  // D-S2-SETTINGS (see the header): exactly one settings read per recorded call, its first event, with the expected argument.
+  // The same with PANEL_SETTINGS=off: the mail filter survives that switch, so the handler has to read the stored document
+  // to know whether there is one. Removed from the events; a read anywhere else is left in place (and shows as a difference).
   const drop = new Set<number>();
   const settingsReads: string[] = [];
   rec.callStarts.forEach((at, i) => {
-    if (off) return;
     const want = settingsReadLine(i === 0 ? -1 : headRev);
     const got = rec.raw[at];
     if (got !== want) throw new Error(`equivalence: D-S2-SETTINGS: call ${i} of ${s.name} must start with ${want}, found ${typeof got === 'string' ? got : '(a body or nothing)'}`);

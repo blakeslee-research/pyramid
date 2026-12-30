@@ -36,7 +36,9 @@
 //  - no log line, no console line and no error the connector threw (as it threw it, before the sanitizer) carries a
 //    canary string the world planted (or the test password).
 // A case whose `needs` capability the manifest lacks is skipped only when `notApplicable` names it with a reason; a
-// `notApplicable` entry for a case that is not capability-gated, or whose capability is present, fails.
+// `notApplicable` entry for a case that is not capability-gated, or whose capability is present, fails. A case about an
+// OPTIONAL method (`optionalMethod` on the case: the mail suite's describe cases) is skipped by the runner itself, with
+// a reason, for a connector that does not implement the method.
 //
 // WORLDS (amendment A-M17). The target's world comes from the declaration: an `egress.imap` declaration runs in the IMAP
 // world (the scripted IMAP server, fake-handles.ts); a declaration whose HTTP egress is a bearer endpoint runs in the HTTP
@@ -598,6 +600,30 @@ export function caseDisposition(m: AnyConnectorManifest, c: ConformanceCase, not
   return { kind: 'run' };
 }
 
+/** Whether the connector `t` builds has the method `name`: asked of the checked connector over fresh handles (creating a
+ *  connector makes no request). A connector that cannot be built counts as having it, so its case runs and says why. */
+function implementsMethod(t: KitTarget, name: string): boolean {
+  t.begin();
+  try {
+    const c = t.connector(t.handles()) as object;
+    return Object.prototype.hasOwnProperty.call(c, name);
+  } catch {
+    return true;
+  } finally {
+    t.end();
+  }
+}
+
+/** caseDisposition, after the one skip the runner makes itself: a case about an optional method the connector lacks. */
+function dispositionFor(t: KitTarget | DavKitTarget, c: ConformanceCase, notApplicable: Readonly<Record<string, string>> | undefined):
+  ReturnType<typeof caseDisposition> {
+  const method = (c as { readonly optionalMethod?: string }).optionalMethod;
+  if (method !== undefined && t instanceof KitTarget && !implementsMethod(t, method)) {
+    return { kind: 'skip', reason: `the connector does not implement the optional method ${method}` };
+  }
+  return caseDisposition(t.manifest, c, notApplicable);
+}
+
 /** The cases registered for `t`: the kit's own, then the suite's cases of t's world (or of every world), in order. */
 export function registeredCases(t: KitTarget | DavKitTarget, o: ConformanceOptions = {}): ConformanceCase[] {
   return [...kitCases(t), ...suiteFor(t.manifest, o).cases(t).filter((c) => inWorld(c, t instanceof DavKitTarget ? t.kitWorld : t.world))];
@@ -608,7 +634,7 @@ export async function conformanceVerdicts(m: AnyConnectorManifest, o: Conformanc
   const t = targetFor(m, o);
   const out: CaseVerdict[] = [];
   for (const c of registeredCases(t, o)) {
-    const d = caseDisposition(m, c, o.notApplicable);
+    const d = dispositionFor(t, c, o.notApplicable);
     if (d.kind === 'skip') {
       out.push({ name: c.name, status: 'skip', reason: d.reason });
       continue;
@@ -633,7 +659,7 @@ export function runConformance(m: AnyConnectorManifest, o: ConformanceOptions = 
   const cases = registeredCases(t, o);
   describe(`conformance: ${m.decl.id} (${m.decl.category})`, () => {
     for (const c of cases) {
-      const d = caseDisposition(m, c, o.notApplicable);
+      const d = dispositionFor(t, c, o.notApplicable);
       const title = `${c.name}${c.sec !== undefined ? ` [${c.sec}]` : ''}`;
       if (d.kind === 'skip') it.skip(`${title}: not applicable (${d.reason})`, () => undefined);
       else if (d.kind === 'error') it(title, () => { throw new Error(d.message); });

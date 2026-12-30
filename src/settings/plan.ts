@@ -46,6 +46,11 @@
 // (A-3); preset.remove also removes a dropped preset (C-1); a tool.set of a built-in whose text was dropped replaces that
 // text. The classifier also requires the stored tool content this code does not apply to be kept (droppedContentKept,
 // A-1): an unreadable section may not change at all, and every entry `next` drops must be stored in `cur` verbatim.
+//
+// THE MAIL FILTER. The `mf.*` edits (src/settings/mail-filter-plan.ts applies them). The classifier adds mailFilterNarrower:
+// a change that only hides more mail is narrow, one that could show mail that was hidden needs the passkey, judged on the
+// stored documents for every account, switched-off and future ones included. Two different stored filters of which either
+// cannot be read are never narrow.
 // The only gateway modules this file imports are src/gateway/accounts.ts (visibleBindings) and
 // src/gateway/tool-catalog.ts (catalogTool and presetProblem, called at plan time, never at load).
 import { normalizeAddress } from '../core/address';
@@ -64,6 +69,8 @@ import {
   type AccountId, type AccountSwitches, type AppId, type PanelAccount, type PanelApp, type PanelDoc, type PanelPolicy,
   type SectionName, type SettingsProblem, type SettingsProblemCode, type SettingsSnapshot,
 } from './doc';
+import { MAIL_FILTER_MIN_READER } from './mail-filter-doc';
+import { applyMailFilterEdit, flattenMailFilterItems, isMailFilterEdit, mailFilterNarrower, type MailFilterEdit } from './mail-filter-plan';
 import {
   BUILTIN_TOOL_NAMES, MAX_FORMER_NAMES, MAX_PRESETS, TOOLS_MIN_READER, isBuiltinToolName, isCategoryToolName, isToolName,
   presetShapeProblem, toolDescriptionProblem,
@@ -85,7 +92,11 @@ export type SettingsEdit =
   // changes that preset; another `previous` renames it to `name` (and changes it).
   | { kind: 'tool.set'; base: BuiltinToolName; name?: string | null; description?: string | null; hidden?: boolean }  // null = restore default
   | { kind: 'preset.put'; name: string; previous?: string; preset: Omit<PresetDef, 'formerNames'> }               // previous = rename
-  | { kind: 'preset.remove'; name: string };
+  | { kind: 'preset.remove'; name: string }
+  // The mail filter's edits (MailFilterEdit in ./mail-filter-plan, where each is described).
+  | MailFilterEdit;
+
+export type { MailFilterEdit, MailFilterTarget } from './mail-filter-plan';
 
 export interface PlannedChange {
   base: number; next: PanelDoc; summary: string; direction: 'narrow' | 'widen';
@@ -106,7 +117,7 @@ function cloneDoc(d: PanelDoc): PanelDoc {
 }
 
 function setSection(doc: PanelDoc, name: SectionName, items: unknown): void {
-  const minReader = name === 'tools' ? TOOLS_MIN_READER : SECTION_MIN_READER[name];
+  const minReader = name === 'tools' ? TOOLS_MIN_READER : name === 'mailFilter' ? MAIL_FILTER_MIN_READER : SECTION_MIN_READER[name];
   Object.defineProperty(doc.sections, name, {
     value: { minReader, items }, enumerable: true, writable: true, configurable: true,
   });
@@ -431,6 +442,20 @@ async function applyEdit(cur: ValidatedDoc, curDoc: PanelDoc, curRev: number, ed
   const apps = (): Record<string, PanelApp> => ({ ...(cur.view.apps ?? {}) });
   const accounts = (): PanelAccount[] => (cur.view.accounts ?? []).map((a) => ({ ...a }));
 
+  if (isMailFilterEdit(edit)) {
+    // An unreadable filter is never overwritten, nor removed, by an edit (undo is the way out).
+    const blocked = need('mailFilter');
+    if (blocked !== null) return blocked;
+    const filter = cur.view.mailFilter;
+    const r = await applyMailFilterEdit(filter !== null && filter.state === 'ready' ? filter : null, edit);
+    if ('refused' in r) return { refused: Object.freeze([r.refused]) };
+    // Plain JSON objects in the document (an account id may be `constructor`; JSON.parse makes every key an own property).
+    if (r.items === null) delete (next.sections as Record<string, unknown>).mailFilter;
+    else setSection(next, 'mailFilter', JSON.parse(canonicalJson(r.items)));
+    touched.add('mailFilter');
+    return { next, touched, summary: r.summary, secretPuts: [], undoOf: null };
+  }
+
   switch (edit.kind) {
     case 'app.put': {
       const blocked = need('apps') ?? need('accounts');
@@ -635,7 +660,8 @@ const KNOWN: ReadonlySet<string> = new Set(ALL_SECTION_NAMES);
 
 /**
  * The document flattened to path → canonical value (accounts keyed by id; ops and daily caps one path per key). S3: the
- * tools section as `tools/builtin/<base>/<member>` and `tools/presets/<name>/<member>` (and `tools/minReader`).
+ * tools section as `tools/builtin/<base>/<member>` and `tools/presets/<name>/<member>` (and `tools/minReader`). A readable
+ * mail filter as flattenMailFilterItems (a rule by its index, never its value), an unreadable one as `mailFilter/items`.
  */
 export function flattenDoc(doc: PanelDoc): Map<string, string> {
   const out = new Map<string, string>();
@@ -673,6 +699,10 @@ export function flattenDoc(doc: PanelDoc): Map<string, string> {
           else put(`tools/${group}/${id}`, entry);
         }
       }
+    } else if (name === 'mailFilter') {
+      const paths = flattenMailFilterItems(items);
+      if (paths === null) put('mailFilter/items', items);
+      else for (const [p, v] of paths) put(p, v);
     } else {
       put(`${name}/items`, items);
     }
@@ -729,6 +759,8 @@ function pathsAllowNarrow(a: ReadonlyMap<string, string>, b: ReadonlyMap<string,
     if (section === 'policy' && parts.length >= 2 && NARROW_POLICY_FIELD.test(parts.slice(1).join('/'))) continue;
     // S3: every tools path other than minReader (above) is judged by the tool model (toolsNarrower).
     if (section === 'tools' && parts.length >= 2) continue;
+    // And every mailFilter path by mailFilterNarrower.
+    if (section === 'mailFilter' && parts.length >= 2) continue;
     return false;
   }
   return true;
@@ -856,7 +888,7 @@ export function latentDoc(v: ValidatedDoc, base: Config): ValidatedDoc {
       icloud: view.icloud === null ? null : { ...view.icloud, enabled: true },
       policy,
       tools: view.tools,
-      mailFilterPresent: view.mailFilterPresent,
+      mailFilter: view.mailFilter,
     },
   };
 }
@@ -1060,7 +1092,8 @@ export function droppedContentKept(cur: ValidatedDoc, next: ValidatedDoc): boole
  * The classifier (see the header): 'narrow' only when provably narrower on the effective model AND on the latent model
  * (every account and iCloud switched on, every deployment ceiling lifted), and (S3) on the tool model (toolsNarrower,
  * which is latent by construction; nothing in Config reads the tools section, so a tools edit leaves the other models
- * unchanged) and on the stored tool content (droppedContentKept); any doubt or failure is 'widen'.
+ * unchanged) and on the stored tool content (droppedContentKept), and on the mail filter (mailFilterNarrower, latent by
+ * construction too); any doubt or failure is 'widen'.
  */
 export function classifyChange(env: Env, base: Config, cur: ValidatedDoc, next: ValidatedDoc): 'narrow' | 'widen' {
   try {
@@ -1070,6 +1103,7 @@ export function classifyChange(env: Env, base: Config, cur: ValidatedDoc, next: 
     if (next.problems.some((p) => !known.has(canonicalJson(p)))) return 'widen';
     if (!droppedContentKept(cur, next)) return 'widen';
     if (!toolsNarrower(cur.view.tools, next.view.tools)) return 'widen';
+    if (!mailFilterNarrower(cur, next)) return 'widen';
     const a = effectiveModel(env, base, cur);
     const b = effectiveModel(env, base, next);
     if (a === null || b === null) return 'widen';

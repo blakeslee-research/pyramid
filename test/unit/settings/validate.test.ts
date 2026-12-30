@@ -19,8 +19,8 @@ describe('parseStoredDoc', () => {
     for (const t of ['{', '[]', 'null', '{"v":2,"sections":{}}', '{"v":1}', '{"v":1,"sections":[]}', '"x"']) {
       const v = parseStoredDoc(t);
       expect(v.doc, t).toBeNull();
-      // S3 fix pass (S-a): plus `mailFilterPresent: true` (whether a mail filter is stored cannot be known).
-      expect(v.view, t).toEqual({ ...FAIL_CLOSED, mailFilterPresent: true });
+      // F1: the mail filter included (whether one is stored cannot be known).
+      expect(v.view, t).toEqual(FAIL_CLOSED);
       expect(v.problems, t).toEqual([{ code: 'settings_doc_invalid' }]);
     }
   });
@@ -80,7 +80,7 @@ describe('the section rule', () => {
     }
   });
 
-  it.each(['apps', 'accounts', 'icloud', 'policy', 'tools'] as const)(
+  it.each(['apps', 'accounts', 'icloud', 'policy', 'tools', 'mailFilter'] as const)(
     'A-5: a valid shell whose items is null or absent makes %s unreadable, with its problem (never fail-closed silently)', (section) => {
       for (const sec of [{ minReader: 1, items: null }, { minReader: 1 }]) {
         const v = validateDoc({ v: 1, sections: { [section]: sec } });
@@ -132,10 +132,11 @@ describe('never throws', () => {
   });
 
   it('failClosedFor gives the default of each named section only', () => {
-    // S3 fix pass (S-a): plus `mailFilterPresent`, true unless the caller passes what it knows (so failClosedFor([]) equals
-    // EMPTY_VIEW only with `false`).
-    expect(failClosedFor(['icloud'])).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilterPresent: true });
-    expect(failClosedFor([], false)).toEqual(EMPTY_VIEW);
-    expect(failClosedFor([])).toEqual({ ...EMPTY_VIEW, mailFilterPresent: true });
+    // F1: the mail filter is a section like the others; `cause` says why it cannot be applied.
+    expect(failClosedFor(['icloud'])).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null });
+    expect(failClosedFor([])).toEqual(EMPTY_VIEW);
+    expect(failClosedFor(['mailFilter'])).toEqual({ ...EMPTY_VIEW, mailFilter: { state: 'unreadable', cause: 'section' } });
+    expect(failClosedFor(['mailFilter'], 'settings')).toEqual({ ...EMPTY_VIEW, mailFilter: { state: 'unreadable', cause: 'settings' } });
+    expect(failClosedFor([], 'settings')).toEqual(EMPTY_VIEW);
   });
 });

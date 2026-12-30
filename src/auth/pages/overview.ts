@@ -3,7 +3,7 @@
 // the latest few audit rows and the storage schema line. Pure function of its view model; every value is escaped.
 import type { StorageStats } from '../../core/state';
 import { outcomeBadge, accountCell } from './activity';
-import { actionForm, configProblemItems, esc, fmtTime, onOff, ownerShell, relTime, table, accountLabel } from './layout';
+import { actionForm, configProblemItems, esc, fmtTime, mailFilterLine, onOff, ownerShell, relTime, table, accountLabel } from './layout';
 import type { AccountHealthView, OverviewView } from './types';
 
 /** The health line when nothing has been recorded for an account yet. */
@@ -86,6 +86,15 @@ function recentSection(v: OverviewView): string {
   return `<h2>Recent activity</h2>\n${table(['When', 'Tool', 'Account', 'Outcome'], rows, { id: 'recent' })}\n${link}`;
 }
 
+/** Per mail account, whether the mail filter applies, with a link to it. */
+function mailFilterSection(v: OverviewView): string {
+  if (v.mailFilter === undefined) return '';
+  if (v.mailFilter === null) return '<h2>Mail filter</h2>\n<p id="filter-overview-unavailable">The mail filter’s state is unavailable right now. <a href="/owner/mail-filter">Mail filter</a></p>';
+  if (v.mailFilter.length === 0) return '';
+  const items = v.mailFilter.map((a) => `<li data-filter="${esc(a.id)}">${esc(a.label)}: ${mailFilterLine(a.id, a.state)}</li>`).join('');
+  return `<h2>Mail filter</h2>\n<ul id="filter-overview">${items}</ul>`;
+}
+
 export function overviewPage(v: OverviewView, nonce: string): string {
   const c = v.control;
   const armed = c.connectArmedUntil !== null && c.connectArmedUntil > v.now;
@@ -125,6 +134,7 @@ ${status}
 <h2>Connect Claude</h2>
 <p>A connection (or reconnection) is accepted only within 10 minutes of clicking <strong>Connect Claude now</strong>, and only with your passkey. Start it from your own Claude; never approve a consent page that someone else sent you.</p>
 
+${mailFilterSection(v)}
 ${recentSection(v)}
 ${schemaLine(v.storage)}`;
   return ownerShell('overview', 'Overview', 'Whether the bridge is working, and the switches you may need.', v, nonce, body);

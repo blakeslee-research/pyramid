@@ -11,7 +11,7 @@ import { defineCategory } from '../../gateway/category-kit';
 import type { CategoryModule, ConnectorMethodTable, Json, MailCapability } from '../../gateway/contract';
 import {
   MAIL_CAPABILITIES, MAIL_DTO, MAIL_FOLDER_ROLES, MAIL_ROLES, MailAppendedDto, MailContainerDto, MailContainerListDto, MailFetchedDto,
-  MailSearchPageDto, MailUpdateOutcomeDto, ThreadRefDto, type MailConnector,
+  MailDescribeDto, MailSearchPageDto, MailUpdateOutcomeDto, ThreadRefDto, type MailConnector,
 } from './dto';
 import { mailHooks } from './hooks';
 
@@ -20,7 +20,8 @@ import { mailHooks } from './hooks';
  * before category code sees it (SEC-79), whether the method may be absent, and the capability without which the core
  * never calls it. `update` has no `requires`: flag changes need none, and a move's capability (mail.update.move) is
  * checked by the category before any write, from the call's live capabilities, as today's code checks MOVE or UIDPLUS
- * only when something moves.
+ * only when something moves. `describe` is the read the core's mail filter asks before a by-id access; it needs no
+ * capability.
  */
 export const MAIL_CONNECTOR_METHODS = {
   listContainers: { op: 'read', output: MailContainerListDto, optional: false },
@@ -31,6 +32,7 @@ export const MAIL_CONNECTOR_METHODS = {
   saveDraft: { op: 'write', output: MailAppendedDto, optional: true, requires: 'mail.draft' },
   saveSentCopy: { op: 'write', output: MailAppendedDto, optional: true, requires: 'mail.sentCopy.client' },
   threadRef: { op: 'read', output: ThreadRefDto, optional: true },
+  describe: { op: 'read', output: MailDescribeDto, optional: true },
 } as const satisfies ConnectorMethodTable<MailConnector, MailCapability>;
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;

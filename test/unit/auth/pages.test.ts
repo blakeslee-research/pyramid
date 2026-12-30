@@ -245,10 +245,10 @@ describe('owner panel: the shared frame and navigation', () => {
     ['security', '/owner/security', (n) => securityPage(securityView(), n)],
   ];
 
-  it('offers Overview / Accounts / Provider apps / Policy / Tools / Changes / Activity / Security, in that order, from one list', () => {
-    expect(OWNER_SECTIONS.map((s) => s.id)).toEqual(['overview', 'accounts', 'apps', 'policy', 'tools', 'changes', 'activity', 'security']);
-    expect(OWNER_SECTIONS.map((s) => s.href)).toEqual(['/owner', '/owner/accounts', '/owner/apps', '/owner/policy', '/owner/tools', '/owner/changes', '/owner/activity', '/owner/security']);
-    expect(OWNER_SECTIONS.map((s) => s.label)).toEqual(['Overview', 'Accounts', 'Provider apps', 'Policy', 'Tools', 'Changes', 'Activity', 'Security']);
+  it('offers Overview / Accounts / Provider apps / Policy / Tools / Mail filter / Changes / Activity / Security, in that order, from one list', () => {
+    expect(OWNER_SECTIONS.map((s) => s.id)).toEqual(['overview', 'accounts', 'apps', 'policy', 'tools', 'mail-filter', 'changes', 'activity', 'security']);
+    expect(OWNER_SECTIONS.map((s) => s.href)).toEqual(['/owner', '/owner/accounts', '/owner/apps', '/owner/policy', '/owner/tools', '/owner/mail-filter', '/owner/changes', '/owner/activity', '/owner/security']);
+    expect(OWNER_SECTIONS.map((s) => s.label)).toEqual(['Overview', 'Accounts', 'Provider apps', 'Policy', 'Tools', 'Mail filter', 'Changes', 'Activity', 'Security']);
   });
 
   for (const [id, href, render] of pages) {

@@ -277,7 +277,7 @@ describe('search', () => {
     expect(calls()).toEqual([`/gmail/v1/users/me/messages?maxResults=20&labelIds=INBOX ${J} ${T}`, `/gmail/v1/users/me/messages/${ID1}?${META} ${J} ${T}`]);
     const block = 'From: Boss <boss@corp.example>\r\nTo: owner@corp.example\r\nSubject: Board deck\r\nDate: Tue, 10 Nov 2026 09:30:00 +0000';
     expect(page).toEqual({ next: null, items: [{
-      local: ID1, containers: ['INBOX'], containerName: 'INBOX', receivedAt: '2026-11-11T12:26:40.000Z',
+      local: ID1, containers: ['INBOX', 'UNREAD'], containerName: 'INBOX', receivedAt: '2026-11-11T12:26:40.000Z',
       flags: { seen: false, flagged: false, answered: false, draft: false }, sizeBytes: 3000, hasAttachments: null,
       snippet: { kind: 'text', text: 'Numbers attached.' }, headerBlock: enc.encode(block),
     }] });
@@ -590,7 +590,7 @@ describe('instances, vocabulary, capabilities', () => {
     await b.resolveContainer({ ref: 'Clients/Acme', field: 'folder' });
     expect(f.calls.length).toBe(2);
     expect(Object.isFrozen(a)).toBe(true);
-    expect(Object.keys(a)).toEqual(['listContainers', 'resolveContainer', 'search', 'fetchMessage', 'update', 'saveDraft', 'threadRef']);
+    expect(Object.keys(a)).toEqual(['listContainers', 'resolveContainer', 'search', 'fetchMessage', 'update', 'saveDraft', 'threadRef', 'describe']);
   });
 
   it('every error the connector raises is in the connector vocabulary and passes the checked connector intact for the Google declaration', async () => {

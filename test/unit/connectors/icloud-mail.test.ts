@@ -34,7 +34,7 @@ describe('the icloud-mail preset', () => {
       const a = icloudMailConnector.create(f.handles) as unknown as Record<string, unknown>;
       const b = imapConnector.create(g.handles as never) as unknown as Record<string, unknown>;
       expect(Object.keys(a).sort()).toEqual(Object.keys(b).sort());
-      expect(Object.keys(a).sort()).toEqual(['fetchMessage', 'listContainers', 'resolveContainer', 'saveDraft', 'saveSentCopy', 'search', 'update']);
+      expect(Object.keys(a).sort()).toEqual(['describe', 'fetchMessage', 'listContainers', 'resolveContainer', 'saveDraft', 'saveSentCopy', 'search', 'update']);
       // iCloud: UIDPLUS without MOVE, so moves are available through the COPY fallback; nothing is sent for it.
       const before = f.world.commands().length;
       expect(await icloudMailConnector.capabilities(f.handles)).toEqual([...icloudMail.baseCapabilities, 'mail.update.move']);

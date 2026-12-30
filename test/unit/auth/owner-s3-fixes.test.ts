@@ -9,11 +9,11 @@
 //  C-5  the former-names lines of the readable difference are never cut
 //  C-6  a planned tool list that cannot be worked out shows "the preview cannot be shown", not the built-in default
 //  Nits and wording: the Activity page's claims, the fixed-values sentence, the switch-off text, the confirm-page sentence, and the
-//  mail-filter warning on the Overview and Accounts pages (never under the deployment's switch-off).
+//  warning about a mail filter that cannot be read, on the Overview and Accounts pages (never under the switch-off).
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { BUILTIN_TEXT_MARK, docLinesAll, mailFilterNewer, problemText, sectionsOf, toolPlanPreview } from '../../../src/auth/owner';
+import { BUILTIN_TEXT_MARK, docLinesAll, mailFilterUnreadable, problemText, sectionsOf, toolPlanPreview } from '../../../src/auth/owner';
 import {
-  DROPPED_BUILTIN_TEXT, DROPPED_PRESETS_TEXT, DROPPED_REMOVE_TEXT, FIXED_NOT_SHOWN_TEXT, MAIL_FILTER_NEWER_TEXT, NARROW_TEXT, PREVIEW_UNAVAILABLE_TEXT, REFUSED_EDIT_TEXT,
+  DROPPED_BUILTIN_TEXT, DROPPED_PRESETS_TEXT, DROPPED_REMOVE_TEXT, FIXED_NOT_SHOWN_TEXT, MAIL_FILTER_UNREADABLE_TEXT, NARROW_TEXT, PREVIEW_UNAVAILABLE_TEXT, REFUSED_EDIT_TEXT,
   TOOLS_OFF_TEXT, pagedScopeText, planPage, toolCell, type PlanView,
 } from '../../../src/auth/pages';
 import { __setGatewayConfigForTest } from '../../../src/config/load';
@@ -346,41 +346,50 @@ describe('nits and wording', () => {
 });
 
 // ---------------------------------------------------------------------------------------------
-describe('a mail filter of a newer version is stored: one warning on the Overview and Accounts pages', () => {
-  const FILTER_DOC = { v: 1, sections: { mailFilter: { minReader: 2, items: { rules: [] } } } };
-  const snapshot = (over: Partial<SettingsSnapshot> & { mailFilterPresent?: boolean }): SettingsSnapshot => ({
+describe('a stored mail filter that cannot be read: one warning on the Overview and Accounts pages', () => {
+  const UNREADABLE_DOC = { v: 1, sections: { mailFilter: { minReader: 2, items: { rules: [] } } } };
+  const READABLE_DOC = { v: 1, sections: { mailFilter: { minReader: 1, items: {
+    defaults: { mode: 'block', rules: [{ kind: 'domain', value: 'bank.example', effect: 'block', field: 'any' }], categories: [], ai: false },
+    accounts: {}, ai: { model: 'clef-flash', dailyCalls: 2000, threshold: 0.4 },
+  } } } };
+  const UNREADABLE = { state: 'unreadable', cause: 'section' };
+  const snapshot = (mailFilter: unknown, over: Partial<SettingsSnapshot> = {}): SettingsSnapshot => ({
     rev: 1, doc: { v: 1, sections: {} } as never, problems: [], source: 'store', at: 0,
-    view: { apps: null, accounts: null, icloud: null, policy: null, tools: null, mailFilterPresent: over.mailFilterPresent ?? true } as never, ...over,
+    view: { apps: null, accounts: null, icloud: null, policy: null, tools: null, mailFilter } as never, ...over,
   } as SettingsSnapshot);
 
-  it('mailFilterNewer is true only for settings read from the store that hold a mail filter', () => {
-    expect(mailFilterNewer(snapshot({}))).toBe(true);
-    expect(mailFilterNewer(snapshot({ mailFilterPresent: false }))).toBe(false);
-    expect(mailFilterNewer(snapshot({ source: 'off' }))).toBe(false);
-    expect(mailFilterNewer(snapshot({ source: 'unavailable' }))).toBe(false);
-    expect(mailFilterNewer(snapshot({ doc: null }))).toBe(false);
-    expect(mailFilterNewer(null)).toBe(false);
+  it('mailFilterUnreadable is true only for a stored filter that cannot be read, with the switch on or off', () => {
+    expect(mailFilterUnreadable(snapshot(UNREADABLE))).toBe(true);
+    expect(mailFilterUnreadable(snapshot(null))).toBe(false);
+    expect(mailFilterUnreadable(snapshot(UNREADABLE, { source: 'off' }))).toBe(true);
+    // The store did not answer under the switch: nothing is known to be broken.
+    expect(mailFilterUnreadable(snapshot({ state: 'unreadable', cause: 'settings' }, { source: 'off' }))).toBe(false);
+    expect(mailFilterUnreadable(snapshot(UNREADABLE, { source: 'unavailable' }))).toBe(false);
+    expect(mailFilterUnreadable(null)).toBe(false);
   });
 
   it('the text is plain and says what to do', () => {
-    expect(MAIL_FILTER_NEWER_TEXT).toBe('A mail filter was set up with a newer version of Pyramid. This version cannot apply it, so Claude cannot read mail until you deploy the newer version again.');
+    expect(MAIL_FILTER_UNREADABLE_TEXT).toBe('The mail filter’s settings cannot be read, so Claude cannot read mail. To fix it, undo the change on the Changes page (it needs your passkey). If panel settings are switched off for this deployment, switch them on and deploy first.');
   });
 
-  it('Overview and Accounts show it once; the other pages do not; without a mail filter, or under the switch-off, nobody does', async () => {
+  it('Overview and Accounts show it once; the other pages do not; with no or a readable filter nobody does; under the switch-off they still do', async () => {
     const t = await enrolled();
-    expect(await ownerHtml(t.b, '/owner')).not.toContain('id="mail-filter-newer"');
-    await store(t, FILTER_DOC);
+    expect(await ownerHtml(t.b, '/owner')).not.toContain('id="mail-filter-unreadable"');
+    await store(t, UNREADABLE_DOC);
     for (const path of ['/owner', '/owner/accounts']) {
       const html = await ownerHtml(t.b, path);
-      expect(html.match(/id="mail-filter-newer"/g), path).toHaveLength(1);
-      expect(html, path).toContain(htmlEscape(MAIL_FILTER_NEWER_TEXT));
+      expect(html.match(/id="mail-filter-unreadable"/g), path).toHaveLength(1);
+      expect(html, path).toContain(htmlEscape(MAIL_FILTER_UNREADABLE_TEXT));
     }
     for (const path of [TOOLS, '/owner/policy', '/owner/security', '/owner/activity', '/owner/changes']) {
-      expect(await ownerHtml(t.b, path), path).not.toContain('id="mail-filter-newer"');
+      expect(await ownerHtml(t.b, path), path).not.toContain('id="mail-filter-unreadable"');
     }
+    const readable = await enrolled();
+    await store(readable, READABLE_DOC);
+    for (const path of ['/owner', '/owner/accounts']) expect(await ownerHtml(readable.b, path), path).not.toContain('id="mail-filter-unreadable"');
     const off = await enrolled(harness({ env: { PANEL_SETTINGS: 'off' } }));
-    await store(off, FILTER_DOC);
-    for (const path of ['/owner', '/owner/accounts']) expect(await ownerHtml(off.b, path), path).not.toContain('id="mail-filter-newer"');
+    await store(off, UNREADABLE_DOC);
+    for (const path of ['/owner', '/owner/accounts']) expect(await ownerHtml(off.b, path), path).toContain('id="mail-filter-unreadable"');
   });
 });
 

@@ -19,6 +19,13 @@
 // description and schema, or equals the code default of that built-in; and every preset of `next` is in `cur`, equal.
 // Texts are compared with each listed renamed built-in's current name put back to its default (the rename substitution
 // undone): restoring one of several renamed tools changes other tools' code text only through that substitution.
+//
+// F1: THE MAIL-FILTER JUDGE (one block at the end, FILTER_CASES random cases plus every single edit of a rich filter) is
+// independent of src/settings/mail-filter-plan.ts: it asks what the agent would SEE. A fixed pool of messages and folders
+// goes through the production decideFacts and folderVisible under the policy each account has in either document; the model
+// is a fixed oracle (scores per message, category and model), and a budget lets the message of rank n be asked only when
+// it is above n. Whenever the plan says narrow, no message and no folder is visible under `next` that was hidden under
+// `cur`, for iCloud, every panel account (switched off or not), every account with an entry and one that does not exist yet.
 import { afterEach, describe, expect, it } from 'vitest';
 import { getGatewayConfigFor } from '../../../src/config/load';
 import type { GatewayConfig, GatewayPolicy } from '../../../src/config/schema';
@@ -27,8 +34,15 @@ import type { Env } from '../../../src/core/env';
 import { policyForBinding, type EffectivePolicy } from '../../../src/core/policy';
 import type { SettingsRevision } from '../../../src/core/state';
 import { visibleBindings } from '../../../src/gateway/accounts';
+import { CATEGORIES } from '../../../src/gateway/mail-filter/categories';
+import { decideFacts, folderVisible } from '../../../src/gateway/mail-filter/rules';
+import type { Addr, Facts, FolderFact } from '../../../src/gateway/mail-filter/types';
 import { canonicalJson, secretRefOf, type AccountSwitches, type PanelAccount, type PanelApp, type PanelDoc,
   type PanelPolicy, type SettingsSnapshot } from '../../../src/settings/doc';
+import {
+  CATEGORY_IDS, ruleDigest,
+  type AiModel, type CategoryId, type FilterAi, type FilterPolicy, type FilterRule, type MailFilterItems,
+} from '../../../src/settings/mail-filter-doc';
 import { planChange, type SettingsEdit } from '../../../src/settings/plan';
 import { resetSettingsCache } from '../../../src/settings/store';
 import { BUILTIN_TOOL_NAMES } from '../../../src/settings/tools-doc';
@@ -40,6 +54,8 @@ import { harness, listTools, resetSeam, type Harness } from '../mcp/helpers';
 const CASES = 20_000;
 /** S3: the tools judge lists through the handler (several listings per narrow case), so its budget is its own. */
 const TOOLS_CASES = 2_000;
+/** F1: the mail-filter judge decides every pool message under each policy of both documents. */
+const FILTER_CASES = 4_000;
 const TIMEOUT_MS = 1_800_000;
 
 // ---------------------------------------------------------------------------------------------
@@ -84,7 +100,7 @@ function latentSnapshot(base: Config, doc: PanelDoc): SettingsSnapshot {
     icloud: v.icloud === null ? null : { ...v.icloud, enabled: true },
     policy: v.policy ?? { outboundAllowlist: [...base.allowlist], dailyCaps: {}, writableSharedCalendars: [...base.calendarWriteShared] },
     tools: v.tools,
-    mailFilterPresent: v.mailFilterPresent,
+    mailFilter: v.mailFilter,
   } };
 }
 
@@ -592,6 +608,324 @@ function judgeEnvs(): JudgeEnv[] {
   const envs = [...DEPLOYMENTS.map((d) => ({ name: d.name, env: d.env })), { name: 'latent (lifted)', env: liftedEnv(DEPLOYMENTS[0]!.env) }];
   return envs.map((e) => ({ name: e.name, h: harness({ env: e.env as Partial<Env> }), memo: new Map() }));
 }
+
+// ---------------------------------------------------------------------------------------------
+// F1: the mail filter. Generators and THE MAIL-FILTER JUDGE (see the header).
+
+const FILTER_DOMAINS = ['bank.example', 'mail.bank.example', 'work.example', 'shop.example', 'xbank.example'] as const;
+const FILTER_LOCALS = ['alice', 'alice+tag', 'bob'] as const;
+const FILTER_SUBJECTS = ['Tax return', 'taxes due', 'Lunch on Friday', 'Taxi receipt', 'Secret plan', ''] as const;
+const FOLDERS: readonly FolderFact[] = [
+  { path: 'INBOX', segments: ['INBOX'], role: 'inbox', roleHints: [] },
+  { path: 'Finance', segments: ['Finance'], role: null, roleHints: [] },
+  { path: 'Finance/Bank', segments: ['Finance', 'Bank'], role: null, roleHints: [] },
+  { path: 'Shared', segments: ['Shared'], role: null, roleHints: [] },
+  { path: 'Old mail', segments: ['Old mail'], role: 'archive', roleHints: [] },
+  { path: 'Archive', segments: ['Archive'], role: null, roleHints: [] },
+  { path: 'Deleted Messages', segments: ['Deleted Messages'], role: null, roleHints: ['trash'] },
+];
+const FILTER_ACCOUNTS = ['icloud', 'a1', 'a2', 'work'] as const;
+/** An account no document names: it stands for every future one. */
+const FUTURE_ACCOUNT = 'future-one';
+
+/** One message and what the model would say of it: fixed for the whole run. */
+interface PoolMessage {
+  facts: Facts;
+  scores: Readonly<Record<AiModel, Readonly<Record<CategoryId, number>>>>;
+  instructionLike: Readonly<Record<AiModel, number>>;
+  /** How many model calls the account, and all accounts together, have made today before this message is asked about. */
+  accountRank: number;
+  globalRank: number;
+}
+function messagePool(n: number): PoolMessage[] {
+  const r = mulberry32(0xf17e_0001);
+  const addr = (): Addr => ({ local: pick(r, FILTER_LOCALS), domain: pick(r, FILTER_DOMAINS) });
+  const some = (max: number): Addr[] => Array.from({ length: Math.floor(r() * (max + 1)) }, addr);
+  const scores = (): Record<CategoryId, number> => Object.fromEntries(CATEGORY_IDS.map((c) => [c, Math.floor(r() * 101) / 100])) as Record<CategoryId, number>;
+  return Array.from({ length: n }, (_, i): PoolMessage => {
+    // One message in ten has an address that could not be read, in each field in turn.
+    const u = i % 10 === 9 ? Math.floor(i / 10) % 3 : -1;
+    const c = pick(r, CATEGORY_IDS);
+    const by = r();
+    const word = pick(r, CATEGORIES[c].words).replace('*', '');
+    const domain = pick(r, CATEGORIES[c].domains);
+    return {
+      facts: {
+        from: by < 0.2 ? [{ local: 'info', domain: domain.startsWith('.') ? `x${domain}` : domain }] : chance(r, 0.95) ? [addr()] : [],
+        fromNames: chance(r, 0.3) ? ['Alice Example'] : [], to: some(2), cc: some(1),
+        subject: by >= 0.2 && by < 0.4 ? word : pick(r, FILTER_SUBJECTS),
+        folders: chance(r, 0.9) ? [pick(r, FOLDERS), ...(chance(r, 0.3) ? [pick(r, FOLDERS)] : [])] : [],
+        labelsTruncated: chance(r, 0.05), receivedAt: null, preview: chance(r, 0.5) ? 'See you there.' : null,
+        ...(u !== -1 ? { unreadable: { from: u === 0, to: u === 1, cc: u === 2 } } : {}),
+      },
+      scores: { 'clef-flash': scores(), 'clef-2': scores() },
+      instructionLike: { 'clef-flash': chance(r, 0.1) ? 0.9 : 0.1, 'clef-2': chance(r, 0.1) ? 0.9 : 0.1 },
+      accountRank: pick(r, [0, 0, 1, 3, 10, 60]), globalRank: pick(r, [0, 0, 5, 40, 500, 3_000]),
+    };
+  });
+}
+
+/** Whether the agent sees the message under the policy: hidden and undecided are both "no". */
+function sees(p: FilterPolicy, ai: FilterAi, m: PoolMessage): boolean {
+  const d = decideFacts(p, m.facts);
+  if (d.kind !== 'needsModel') return d.kind === 'visible';
+  if (m.accountRank >= (p.aiDailyCalls ?? Infinity) || m.globalRank >= ai.dailyCalls) return false;   // over the budget: undecided
+  return m.instructionLike[ai.model] < 0.5 && p.categories.every((c) => m.scores[ai.model][c] < ai.threshold);
+}
+
+const storedFilter = (doc: PanelDoc): string | null => (Object.hasOwn(doc.sections, 'mailFilter') ? canonicalJson(doc.sections.mailFilter) : null);
+
+interface FilterWorld { pool: readonly PoolMessage[]; memo: Map<string, readonly boolean[]> }
+/** What `account` lets the agent see under `doc`: one flag per pool message, then one per folder. Read from the stored items,
+ *  not through the settings module's own lookup. */
+function visibility(w: FilterWorld, doc: PanelDoc, account: string): readonly boolean[] {
+  const size = w.pool.length + FOLDERS.length;
+  if (storedFilter(doc) === null) return new Array<boolean>(size).fill(true);
+  if (validateDoc(doc).view.mailFilter?.state !== 'ready') return new Array<boolean>(size).fill(false);
+  const items = doc.sections.mailFilter!.items;
+  const p = Object.hasOwn(items.accounts, account) ? items.accounts[account]! : items.defaults;
+  const key = canonicalJson([p, items.ai]);
+  const hit = w.memo.get(key);
+  if (hit !== undefined) return hit;
+  const out = [...w.pool.map((m) => sees(p, items.ai, m)), ...FOLDERS.map((f) => folderVisible(p, f))];
+  if (w.memo.size > 5_000) w.memo.clear();
+  w.memo.set(key, out);
+  return out;
+}
+
+function accountsOf(...docs: PanelDoc[]): string[] {
+  const out = new Set<string>([...FILTER_ACCOUNTS, FUTURE_ACCOUNT]);
+  for (const d of docs) {
+    for (const a of (d.sections.accounts as { items?: { id: string }[] } | undefined)?.items ?? []) out.add(a.id);
+    if (validateDoc(d).view.mailFilter?.state === 'ready') for (const id of Object.keys(d.sections.mailFilter!.items.accounts)) out.add(id);
+  }
+  return [...out];
+}
+
+/** What becomes visible: `<account> <index>` of every message or folder hidden under `cur` and visible under `next`; and how
+ *  many were hidden under `cur` at all. */
+function newlyVisible(w: FilterWorld, cur: PanelDoc, next: PanelDoc): { shown: string[]; hidden: number } {
+  const shown: string[] = [];
+  let hidden = 0;
+  for (const id of accountsOf(cur, next)) {
+    const a = visibility(w, cur, id);
+    const b = visibility(w, next, id);
+    a.forEach((v, i) => { if (!v) { hidden++; if (b[i]) shown.push(`${id} ${i}`); } });
+  }
+  return { shown, hidden };
+}
+
+/** Throws when a narrow plan shows anything that was hidden, or touches a filter that cannot be read. */
+function judgeFilter(w: FilterWorld, cur: PanelDoc, next: PanelDoc, why: string): number {
+  const { shown, hidden } = newlyVisible(w, cur, next);
+  expect(shown, `${why}: hidden before, visible now`).toEqual([]);
+  // Visibility cannot tell two unreadable filters apart (both hide everything), so their content must be the same.
+  for (const d of [cur, next]) {
+    if (validateDoc(d).view.mailFilter?.state === 'unreadable') expect(storedFilter(next), `${why}: an unreadable filter changed`).toBe(storedFilter(cur));
+  }
+  return hidden;
+}
+
+const RULE_SEEDS: readonly Omit<FilterRule, 'effect'>[] = [
+  ...['bank.example', 'work.example', 'shop.example'].flatMap((value) => (['from', 'any'] as const).map((field) => ({ kind: 'domain' as const, value, field }))),
+  ...['alice@bank.example', 'bob@work.example'].flatMap((value) => (['from', 'any'] as const).map((field) => ({ kind: 'address' as const, value, field }))),
+  ...['inbox', 'archive', 'trash', 'Finance', 'Finance/Bank', 'Shared'].map((value) => ({ kind: 'folder' as const, value })),
+  ...['tax*', 'tax', 'lunch', 'secret plan'].map((value) => ({ kind: 'subject' as const, value })),
+];
+function filterRule(r: Rng): FilterRule {
+  return { ...pick(r, RULE_SEEDS), effect: chance(r, 0.55) ? 'block' : 'allow' } as FilterRule;
+}
+function filterPolicy(r: Rng): FilterPolicy {
+  const p: FilterPolicy = {
+    mode: chance(r, 0.55) ? 'block' : 'allow', rules: Array.from({ length: Math.floor(r() * 5) }, () => filterRule(r)),
+    categories: CATEGORY_IDS.filter(() => chance(r, 0.3)), ai: chance(r, 0.5),
+  };
+  if (chance(r, 0.4)) p.aiDailyCalls = pick(r, [0, 1, 5, 50]);
+  return p;
+}
+function filterAi(r: Rng): FilterAi {
+  return { model: chance(r, 0.8) ? 'clef-flash' : 'clef-2', dailyCalls: pick(r, [0, 10, 100, 2_000, 50_000]), threshold: pick(r, [0.2, 0.4, 0.55, 0.8]) };
+}
+function filterItems(r: Rng): MailFilterItems {
+  const accounts: Record<string, FilterPolicy> = {};
+  for (const id of FILTER_ACCOUNTS) if (chance(r, 0.35)) accounts[id] = filterPolicy(r);
+  return { defaults: filterPolicy(r), accounts, ai: filterAi(r) };
+}
+const copyItems = (i: MailFilterItems): MailFilterItems => JSON.parse(canonicalJson(i)) as MailFilterItems;
+
+/** One or two changes of stored items, some hiding more and some less (what an undo can restore). */
+function variedFilter(r: Rng, from: MailFilterItems): MailFilterItems {
+  const t = copyItems(from);
+  const n = chance(r, 0.6) ? 1 : 2;
+  for (let i = 0; i < n; i++) {
+    const p = pick(r, [t.defaults, ...Object.values(t.accounts)]);
+    switch (pick(r, ['addRule', 'addRule', 'dropRule', 'swapField', 'tick', 'tick', 'untick', 'ai', 'mode', 'cap', 'global', 'own', 'unown', 'shuffle'] as const)) {
+      case 'addRule': p.rules.push(filterRule(r)); break;
+      case 'dropRule': p.rules.splice(Math.floor(r() * p.rules.length), 1); break;
+      case 'swapField': for (const x of p.rules) if ((x.kind === 'domain' || x.kind === 'address') && chance(r, 0.5)) x.field = x.field === 'from' ? 'any' : 'from'; break;
+      case 'tick': p.categories = CATEGORY_IDS.filter((c) => p.categories.includes(c) || chance(r, 0.3)); break;
+      case 'untick': p.categories = p.categories.filter(() => chance(r, 0.5)); break;
+      case 'ai': p.ai = chance(r, 0.6); break;
+      case 'mode': p.mode = chance(r, 0.6) ? 'allow' : 'block'; break;
+      case 'cap': if (chance(r, 0.3)) delete p.aiDailyCalls; else p.aiDailyCalls = pick(r, [0, 1, 5, 50]); break;
+      case 'global': t.ai = chance(r, 0.7) ? { ...t.ai, dailyCalls: Math.floor(t.ai.dailyCalls / 2) } : filterAi(r); break;
+      case 'own': t.accounts[pick(r, FILTER_ACCOUNTS)] = chance(r, 0.5) ? copyItems(t).defaults : filterPolicy(r); break;
+      case 'unown': delete t.accounts[pick(r, FILTER_ACCOUNTS)]; break;
+      case 'shuffle': p.rules.reverse(); break;
+    }
+  }
+  return t;
+}
+
+function filterDoc(items: unknown, rest: Record<string, unknown> = {}): PanelDoc {
+  return { v: 1, sections: { ...rest, mailFilter: { minReader: 1, items } } } as unknown as PanelDoc;
+}
+/** A stored filter this code cannot read, one of two contents. */
+const unreadableFilter = (r: Rng): PanelDoc => ({ v: 1, sections: { mailFilter: { minReader: 2, items: { later: chance(r, 0.5) } } } } as unknown as PanelDoc);
+
+async function randomFilterEdit(r: Rng, doc: PanelDoc): Promise<{ edit: SettingsEdit; prior?: SettingsRevision }> {
+  const readable = validateDoc(doc).view.mailFilter?.state === 'ready';
+  const items = readable ? doc.sections.mailFilter!.items : null;
+  const own = Object.keys(items?.accounts ?? {});
+  const account = own.length > 0 && chance(r, 0.6) ? pick(r, own) : chance(r, 0.9) ? '*' : pick(r, FILTER_ACCOUNTS);
+  const p = items === null ? null : account === '*' ? items.defaults : items.accounts[account] ?? items.defaults;
+  switch (pick(r, ['add', 'add', 'add', 'remove', 'remove', 'mode', 'category', 'category', 'ai', 'own', 'defaults', 'global', 'off', 'undo', 'undo', 'undo'] as const)) {
+    case 'add': return { edit: { kind: 'mf.rule.add', account, rule: filterRule(r) } };
+    case 'remove': {
+      const index = Math.floor(r() * Math.max(1, p?.rules.length ?? 0));
+      const old = p?.rules[index] ?? filterRule(r);
+      return { edit: { kind: 'mf.rule.remove', account, index, digest: await ruleDigest(chance(r, 0.95) ? old : filterRule(r)) } };
+    }
+    case 'mode': return { edit: { kind: 'mf.mode.set', account, mode: chance(r, 0.6) ? 'allow' : 'block' } };
+    case 'category': return { edit: { kind: 'mf.category.set', account, category: pick(r, CATEGORY_IDS), on: chance(r, 0.6) } };
+    case 'ai': return { edit: { kind: 'mf.ai.set', account, on: chance(r, 0.6), ...(chance(r, 0.5) ? { dailyCalls: pick(r, [null, 0, 1, 5, 50]) } : {}) } };
+    case 'own': return { edit: { kind: 'mf.own', account: pick(r, FILTER_ACCOUNTS) } };
+    case 'defaults': return { edit: { kind: 'mf.defaults', account: pick(r, own.length > 0 ? own : FILTER_ACCOUNTS) } };
+    case 'global': {
+      const e: { model?: AiModel; dailyCalls?: number; threshold?: number } = {};
+      if (chance(r, 0.15)) e.model = pick(r, ['clef-flash', 'clef-2'] as const);
+      if (chance(r, 0.5)) e.dailyCalls = pick(r, [0, 10, 100, 2_000, 50_000]);
+      if (chance(r, 0.5) || Object.keys(e).length === 0) e.threshold = pick(r, [0.2, 0.4, 0.55, 0.8]);
+      return { edit: { kind: 'mf.global.set', ...e } };
+    }
+    case 'off': return { edit: { kind: 'mf.off' } };
+    case 'undo': {
+      const rev = 1 + Math.floor(r() * 5);
+      const sections: Record<string, unknown> = { ...doc.sections };
+      const ic = (doc.sections.icloud as { items?: AccountSwitches } | undefined)?.items;
+      if (ic !== undefined && chance(r, 0.4)) sections.icloud = { minReader: 1, items: variedSwitches(r, ic) };
+      if (chance(r, 0.05)) delete sections.mailFilter;
+      else if (chance(r, 0.08)) sections.mailFilter = unreadableFilter(r).sections.mailFilter;
+      else sections.mailFilter = { minReader: 1, items: items !== null && chance(r, 0.9) ? variedFilter(r, items) : filterItems(r) };
+      return { edit: { kind: 'undo', rev }, prior: { rev: rev - 1, at: 1, doc: canonicalJson({ v: 1, sections }), summary: 's', undoOf: null } };
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+
+describe('PROPERTY (F1): a narrow plan never shows the agent mail that was hidden, whatever the account', () => {
+  const env = DEPLOYMENTS[0]!.env;
+  const cfg = parseConfig(env);
+
+  it(`${FILTER_CASES} seeded random filters and edits`, async () => {
+    const r = mulberry32(0xf17e_2026);
+    const w: FilterWorld = { pool: messagePool(60), memo: new Map() };
+    const ref = await refs();
+    const apps = { ms: { ...APP_SEEDS[0]!.app, secretRef: ref.get(`ms ${MS_CLIENT_ID}`)! } };
+    const counts = { narrow: 0, widen: 0, refused: 0, narrowHiding: 0, narrowSwitchedOff: 0, narrowUndo: 0, narrowCombined: 0, widenShowing: 0, unreadable: 0 };
+    for (let i = 0; i < FILTER_CASES; i++) {
+      const rest: Record<string, unknown> = {};
+      let switchedOff = false;
+      if (chance(r, 0.3)) rest.icloud = { minReader: 1, items: switches(r) };
+      if (chance(r, 0.3)) {
+        const list = ['a1', 'work'].map((id) => account(r, id, ['ms']));
+        switchedOff = list.some((a) => !a.enabled);
+        rest.apps = { minReader: 1, items: apps };
+        rest.accounts = { minReader: 1, items: list };
+      }
+      const doc = chance(r, 0.06) ? ({ v: 1, sections: rest } as unknown as PanelDoc)
+        : chance(r, 0.04) ? ({ v: 1, sections: { ...rest, ...unreadableFilter(r).sections } } as unknown as PanelDoc) : filterDoc(filterItems(r), rest);
+      const state = validateDoc(doc).view.mailFilter?.state;
+      expect(state, `case ${i}: a generated filter`).toBe(storedFilter(doc) === null ? undefined : storedFilter(doc)!.includes('"minReader":2') ? 'unreadable' : 'ready');
+      if (state === 'unreadable') counts.unreadable++;
+      const { edit, prior } = await randomFilterEdit(r, doc);
+      const p = await planChange(panelSnapshot(doc, 5), edit, env, cfg, prior);
+      if ('refused' in p) { counts.refused++; continue; }
+      const why = `case ${i} ${JSON.stringify(edit)}`;
+      if (p.direction === 'widen') {
+        counts.widen++;
+        if (newlyVisible(w, doc, p.next).shown.length > 0) counts.widenShowing++;
+        continue;
+      }
+      counts.narrow++;
+      if (judgeFilter(w, doc, p.next, why) > 0) counts.narrowHiding++;
+      if (switchedOff) counts.narrowSwitchedOff++;
+      if (edit.kind === 'undo') {
+        counts.narrowUndo++;
+        if (canonicalJson(doc.sections.icloud ?? null) !== canonicalJson(p.next.sections.icloud ?? null)) counts.narrowCombined++;
+        judgeNarrower(env, cfg, doc, p.next, why);
+      }
+    }
+    // Not vacuous: each outcome is frequent, mail was hidden before most narrow plans, and most passkey plans really show mail.
+    expect(counts.narrow).toBeGreaterThan(FILTER_CASES / 10);
+    expect(counts.widen).toBeGreaterThan(FILTER_CASES / 10);
+    expect(counts.refused).toBeGreaterThan(FILTER_CASES / 100);
+    expect(counts.narrowHiding).toBeGreaterThan(counts.narrow / 2);
+    expect(counts.widenShowing).toBeGreaterThan(counts.widen / 6);
+    expect(counts.narrowSwitchedOff).toBeGreaterThan(FILTER_CASES / 400);
+    expect(counts.narrowUndo).toBeGreaterThan(FILTER_CASES / 200);
+    expect(counts.narrowCombined).toBeGreaterThan(0);
+    expect(counts.unreadable).toBeGreaterThan(FILTER_CASES / 100);
+  }, TIMEOUT_MS);
+
+  it('every single edit of a rich filter, and an undo to every single variation of it', async () => {
+    const w: FilterWorld = { pool: messagePool(120), memo: new Map() };
+    const block = (seed: number): FilterRule => ({ ...RULE_SEEDS[seed]!, effect: 'block' } as FilterRule);
+    const allow = (seed: number): FilterRule => ({ ...RULE_SEEDS[seed]!, effect: 'allow' } as FilterRule);
+    const rich: MailFilterItems = {
+      defaults: { mode: 'block', rules: [block(0), block(13), block(16)], categories: ['financial', 'security'], ai: true, aiDailyCalls: 5 },
+      accounts: {
+        icloud: { mode: 'allow', rules: [allow(3), allow(15), block(1)], categories: ['medical'], ai: true },
+        a1: { mode: 'allow', rules: [allow(10), allow(13)], categories: [], ai: false },
+        work: { mode: 'block', rules: [], categories: ['legal'], ai: false },
+      },
+      ai: { model: 'clef-flash', dailyCalls: 100, threshold: 0.4 },
+    };
+    const doc = filterDoc(rich);
+    expect(validateDoc(doc).problems).toEqual([]);
+    const edits: SettingsEdit[] = [{ kind: 'mf.off' }, { kind: 'mf.own', account: 'a2' }];
+    for (const account of ['*', 'icloud', 'a1', 'work']) {
+      const p = account === '*' ? rich.defaults : rich.accounts[account]!;
+      for (let i = 0; i < RULE_SEEDS.length; i++) edits.push({ kind: 'mf.rule.add', account, rule: block(i) }, { kind: 'mf.rule.add', account, rule: allow(i) });
+      for (let i = 0; i < p.rules.length; i++) edits.push({ kind: 'mf.rule.remove', account, index: i, digest: await ruleDigest(p.rules[i]!) });
+      for (const mode of ['block', 'allow'] as const) edits.push({ kind: 'mf.mode.set', account, mode });
+      for (const category of CATEGORY_IDS) for (const on of [true, false]) edits.push({ kind: 'mf.category.set', account, category, on });
+      for (const on of [true, false]) for (const dailyCalls of [undefined, null, 0, 4, 5, 6]) edits.push({ kind: 'mf.ai.set', account, on, ...(dailyCalls !== undefined ? { dailyCalls } : {}) });
+      if (account !== '*') edits.push({ kind: 'mf.defaults', account });
+    }
+    for (const model of ['clef-flash', 'clef-2'] as const) edits.push({ kind: 'mf.global.set', model });
+    for (const dailyCalls of [0, 99, 100, 101, 50_000]) edits.push({ kind: 'mf.global.set', dailyCalls });
+    for (const threshold of [0.2, 0.35, 0.4, 0.45, 0.8]) edits.push({ kind: 'mf.global.set', threshold });
+    const cases: { edit: SettingsEdit; prior?: SettingsRevision }[] = edits.map((edit) => ({ edit }));
+    const r = mulberry32(0xf17e_3000);
+    for (let i = 0; i < 300; i++) {
+      cases.push({ edit: { kind: 'undo', rev: 5 }, prior: { rev: 4, at: 1, doc: canonicalJson(filterDoc(variedFilter(r, rich))), summary: 's', undoOf: null } });
+    }
+    const seen = { narrow: 0, widen: 0, widenShowing: 0 };
+    for (const { edit, prior } of cases) {
+      const p = await planChange(panelSnapshot(doc, 5), edit, env, cfg, prior);
+      if ('refused' in p) continue;
+      seen[p.direction]++;
+      const why = `${JSON.stringify(edit)} ${prior?.doc ?? ''}`;
+      if (p.direction === 'narrow') expect(judgeFilter(w, doc, p.next, why), why).toBeGreaterThan(0);
+      else if (newlyVisible(w, doc, p.next).shown.length > 0) seen.widenShowing++;
+    }
+    expect(seen.narrow).toBeGreaterThan(80);
+    expect(seen.widen).toBeGreaterThan(60);
+    expect(seen.widenShowing).toBeGreaterThan(30);
+  }, TIMEOUT_MS);
+});
 
 // ---------------------------------------------------------------------------------------------
 

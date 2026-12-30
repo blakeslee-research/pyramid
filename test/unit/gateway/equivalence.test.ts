@@ -878,7 +878,8 @@ describe('the D3 equivalence golden', () => {
     expect(empty.r.events).toEqual(off.r.events);
     expect(empty.r.results).toEqual(off.r.results);
     expect(empty.r.settingsReads).toEqual(['do settingsGet [-1]']);
-    expect(off.r.settingsReads).toEqual([]);
+    // The one read under the switch: the mail filter survives PANEL_SETTINGS=off, so the stored document is still read.
+    expect(off.r.settingsReads).toEqual(['do settingsGet [-1]']);
   });
 
   it('stage 2, D-FIX-MARKER changes only the marker line: the created card with the old marker has the recorded digest', async () => {

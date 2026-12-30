@@ -263,7 +263,7 @@ export const MAIL_DTO_CAPS = freeze({
   /** A fetched message, bytes: one IMAP literal (LIMITS.imapMaxLiteralBytes); Graph and Gmail raw messages are at most
    *  LIMITS.fullParseMaxBytes. */
   messageBytes: LIMITS.imapMaxLiteralBytes,
-  /** Per-message results of one update: LIMITS.mailUpdateMaxIds. */
+  /** Per-message results of one update, and the items of one describe (the same ids): LIMITS.mailUpdateMaxIds. */
   updateResults: LIMITS.mailUpdateMaxIds,
 } as const);
 
@@ -424,6 +424,10 @@ const containerShape = strict({
   /** Counts, only when the listing asked for them (A-M1 `counts`), else null; null also when the provider gave none. */
   messages: CountZ.nullable(),
   unseen: CountZ.nullable(),
+  /** Set only on a saved search over other folders (Graph's mailSearchFolder): a message listed from it is really in another
+   *  folder, which the listing does not say. Only the core's mail filter reads it; `kind` stays 'folder', which the tools
+   *  show, so no answer changes. */
+  searchFolder: z.literal(true).optional(),
 }).refine((c) => c.role === null || !c.roleHints.includes(c.role), { message: 'role repeated in roleHints' });
 
 export const MailContainerDto = plain(containerShape);
@@ -464,7 +468,9 @@ const envelopeCommon = {
   /** The message's LocalId. IMAP: packMessageLocal(examined name, its UIDVALIDITY, the UID): the mail tools' message id is `m1.`
    *  followed by it. */
   local: LocalIdZ,
-  /** The local of every listed container holding it (labels: several). IMAP: the examined mailbox's container local. */
+  /** The local of every container holding it. IMAP: the examined mailbox's container local. Graph: the folder searched
+   *  (describe: the parent folder). Gmail: the searched container first, then every other label it carries, listed or
+   *  not (describe: every label); a list at the cap may have been cut. */
   containers: z.array(LocalIdZ).min(1).max(MAIL_DTO_CAPS.envelopeContainers),
   /** A-M4: the provider name of the container it was found in (IMAP: the examined mailbox's name, `INBOX` for any spelling
    *  of it): the tools' `folder` field. */
@@ -599,6 +605,24 @@ export type MailLinkedRebuiltDto = z.output<typeof rebuiltShape>;
 export type MailLinkedSummaryDto = z.output<typeof linkedSummaryShape>;
 
 // =====================================================================================================================
+// Describe: the listing's envelope of messages named by id, for the owner's mail filter. A by-id access is judged by
+// exactly what a search shows of the same message.
+
+const describeItemShape = z.union([
+  /** The message is there: its envelope, with the fields a listing gives it. */
+  strict({ local: LocalIdZ, found: z.literal(true), envelope: envelopeShape }),
+  /** It is not: what an update would say of the id; `reason: 'mailbox'` when its mailbox is gone (IMAP). */
+  strict({ local: LocalIdZ, found: z.literal(false), error: z.enum(['not_found', 'stale_id']), reason: z.literal('mailbox').optional() }),
+]);
+const describeShape = strict({
+  /** One item per id asked for, in the order asked. */
+  items: z.array(describeItemShape).max(MAIL_DTO_CAPS.updateResults),
+});
+export const MailDescribeDto = plain(describeShape);
+export type MailDescribeDto = z.output<typeof MailDescribeDto>;
+export type MailDescribeItemDto = MailDescribeDto['items'][number];
+
+// =====================================================================================================================
 // Update (C§6.1 MailUpdateResultDto; A-M6 per-source destinations and the first fatal error as data)
 
 const updateResultShape = strict({
@@ -658,7 +682,7 @@ export type ThreadRefDto = z.output<typeof ThreadRefDto>;
 /** Every connector-facing schema, by name (the module's `dto`). */
 export const MAIL_DTO = freeze({
   MailContainerDto, MailContainerListDto, MailFlagsDto, MailEnvelopeDto, MailPositionDto, MailSearchPageDto, MailFetchedDto,
-  MailUpdateResultDto, MailUpdateOutcomeDto, MailAppendedDto, ThreadRefDto,
+  MailUpdateResultDto, MailUpdateOutcomeDto, MailAppendedDto, ThreadRefDto, MailDescribeDto,
 });
 
 // =====================================================================================================================
@@ -725,6 +749,14 @@ export type MailFetchOptions =
   | { readonly mode: 'get' }
   | { readonly mode: 'attachment' }
   | { readonly mode: 'original'; readonly field: 'replyToId' | 'forwardId' };
+
+/** What `describe` is asked: whether each envelope carries its snippet source, and the by-id access it stands before
+ *  (`field`: the input a reply's or forward's original came from). No connector answers differently by mode. */
+export interface MailDescribeOptions {
+  readonly snippets: boolean;
+  readonly mode: 'get' | 'attachment' | 'original' | 'update' | 'thread';
+  readonly field?: 'replyToId' | 'forwardId';
+}
 
 /** C§6.1 MailChangeDto, as passed: at least one of the three, or the per-source destinations of MailUpdateOptions. */
 export interface MailChange {
@@ -862,4 +894,21 @@ export interface MailConnector {
   saveSentCopy?(m: ComposedMessage, o: MailAppendOptions): Promise<MailAppendedDto>;
   /** C§6.2: the gmail-send recipe's thread. No connector of this step implements it. */
   threadRef?(id: LocalId): Promise<ThreadRefDto>;
+  /**
+   * The messages named by `ids` (at most LIMITS.mailUpdateMaxIds), one item per id in order, each with the envelope a
+   * search listing gives that message, or why there is none. Optional and read-only; only the core's mail filter calls
+   * it, and only when a filter applies, before a by-id read or write. A message that is not there is an item
+   * (`not_found`, or `stale_id` for a changed UIDVALIDITY), never a thrown error; anything else (a refused request, a
+   * broken connection, a malformed answer) is thrown, so the filter never judges a message it could not read.
+   * IMAP: per mailbox and UIDVALIDITY of the ids, in order of first appearance, EXAMINE expecting it (a missing
+   * mailbox → forgetFolders, then not_found{reason:'mailbox'} items; a changed UIDVALIDITY → stale_id items), then the
+   * listing FETCH of those UIDs (with the snippet bytes only when `snippets`).
+   * Graph: GET /v1.0/me/messages/{id} with the message list's fields and parentFolderId (route message-meta); containers
+   * = the parent folder's local, containerName = its full name when this call listed it, else ''; 404 or 410 →
+   * not_found.
+   * Gmail: the listing's metadata read (route message); containers = every label id (at most
+   * MAIL_DTO_CAPS.envelopeContainers; All Mail when it has none), containerName = the location label; 404 or 410 →
+   * not_found.
+   */
+  describe?(ids: readonly LocalId[], o: MailDescribeOptions): Promise<MailDescribeDto>;
 }

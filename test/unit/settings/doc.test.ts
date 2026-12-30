@@ -159,9 +159,11 @@ describe('defaults', () => {
     expect(FAIL_CLOSED.icloud).toEqual({ enabled: true, ops: { read: true, write: false, send: false }, readOnly: true, draftOnly: true });
     expect(FAIL_CLOSED.policy).toEqual({ outboundAllowlist: [], writableSharedCalendars: [],
       dailyCaps: { send: 0, drafts: 0, 'mail-updates': 0, 'mail-trash': 0, 'calendar-writes': 0, 'contact-writes': 0, deletes: 0 } });
-    // S3 fix pass (S-a): the all-fail-closed view also says a mail filter may be stored (it cannot be known).
-    expect(ALL_FAIL_CLOSED_VIEW).toEqual({ ...FAIL_CLOSED, mailFilterPresent: true });
-    expect(EMPTY_VIEW.mailFilterPresent).toBe(false);
+    // F1: a mail filter that cannot be applied (it replaces S3's marker `mailFilterPresent`); no section is no filter.
+    expect(FAIL_CLOSED.mailFilter).toEqual({ state: 'unreadable', cause: 'section' });
+    expect(ALL_FAIL_CLOSED_VIEW).toEqual(FAIL_CLOSED);
+    expect(EMPTY_VIEW.mailFilter).toBeNull();
+    expect('mailFilterPresent' in EMPTY_VIEW).toBe(false);
     expect(Object.isFrozen(FAIL_CLOSED.policy.dailyCaps)).toBe(true);
   });
 

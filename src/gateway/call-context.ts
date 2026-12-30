@@ -134,6 +134,11 @@
 //  - Every member that writes or sends refuses in a read call (internal{read_session}); every member refuses once the
 //    call ended (internal{session_closed}).
 //
+// THE OWNER'S MAIL FILTER. Both entry points hand `fn` the connector mailConnectorFor answers (mail-filter/enforce.ts), the
+// only places an operation receives one: the checked connector ITSELF when no filter applies to the account, else the
+// filtered connector, under which a caught message or folder does not exist. endMailFilter runs when `fn` has settled and
+// before the context and the connector end (the filter's counters, cache row and log line); it never throws.
+//
 // TEST SEAM: __setMailConnectorsForTest(table) overlays connector manifests by id, for both entry points; inert outside
 // test mode (the guarded pattern of src/app.ts and src/gateway/tools.ts, pinned by test/security/source-scan.test.ts).
 import type { AppDeps, ServiceContext } from '../core/context';
@@ -164,6 +169,8 @@ import { cacheDeleteFor, cacheGetFor, cachePutFor, LEGACY_ACCOUNT } from './acco
 import { icloudSessionAccount, type SessionAccount } from './accounts';
 import { chargeQuota, quotaAllows as quotaAllowsFor } from './quotas';
 import { type AccountCachePort, createConnectorHandles, type ConnectorInstance } from './handles';
+import { endMailFilter, mailConnectorFor } from './mail-filter/enforce';
+import type { MailFilterConnectorId } from './mail-filter/types';
 import { CATEGORIES, connectorManifest } from './registry';
 import { bindSettings, type BoundChecker, compileManifest, type CompileResult } from './routes';
 import { submitSmtp } from './send';
@@ -409,7 +416,16 @@ async function runAttempt<T>(deps: AppDeps, sctx: ServiceContext, a: AttemptInpu
       ...sink, coreError: scope.coreError, writes,
     });
     context = callContext(deps, sctx, icloudContextInput(deps, sctx, a), { handles, budget, address, errors, registry: newRegistry() });
-    return await a.fn(context.ctx, conn.conn);
+    const given = mailConnectorFor(conn.conn, deps.mailFilter, {
+      account: a.account.id, connector: a.w.decl.id as MailFilterConnectorId, tool: a.tool, sctx, log: sctx.log,
+      labels: a.w.baseCaps.includes('mail.containers.labels'), requestsPerCall: a.w.decl.limits.requestsPerCall,
+    });
+    try {
+      return await a.fn(context.ctx, given);
+    } finally {
+      const ending = endMailFilter(given);
+      if (ending !== undefined) await ending;
+    }
   } finally {
     context?.end();
     conn?.end();
@@ -2283,7 +2299,16 @@ export async function runRestMailCall<T>(deps: AppDeps, sctx: ServiceContext, sp
     };
     context = callContext(deps, sctx, input, { handles: instance.handles, budget, address, errors, registry });
     const rest: MailRestBinding = freeze({ upstream: meta.upstream, sentCopy: w.decl.sentCopy === 'server' ? 'server' : 'client' });
-    return await fn(context.ctx, checked.conn, rest);
+    const given = mailConnectorFor(checked.conn, deps.mailFilter, {
+      account: call.account, connector: w.decl.id as MailFilterConnectorId, tool: call.tool, sctx, log: sctx.log,
+      labels: w.baseCaps.includes('mail.containers.labels'), requestsPerCall: w.decl.limits.requestsPerCall,
+    });
+    try {
+      return await fn(context.ctx, given, rest);
+    } finally {
+      const ending = endMailFilter(given);
+      if (ending !== undefined) await ending;
+    }
   } finally {
     context?.end();
     checked?.end();

@@ -3,9 +3,10 @@
 //  1. a REFERENCE mail connector passes every mail case, through the real runner, for both IMAP declarations
 //     (`icloud-mail` and `imap`);
 //  2. the cases can FAIL, in two senses that are not the same and are stated apart: (a) a connector whose every method
-//     refuses fails every mail case that runs (of the 103 mail cases - 61 IMAP, 12 of every world, 30 HTTP - an IMAP
-//     declaration runs 73 and fails 72, the capability-gated one skipped; a bearer declaration runs 42 and fails 42 (Graph: 41, all
-//     but mail.http.thread-ref, which a connector without threadRef satisfies) - but each for that
+//     refuses fails every mail case that runs (of the 108 mail cases - 63 IMAP, 13 of every world, 32 HTTP - an IMAP
+//     declaration registers 76 and fails 73, the capability-gated one and the two describe cases skipped (the reference and
+//     refusing connectors have no describe, an optional method); a bearer declaration registers 45 and fails 43 (Graph: 42,
+//     all but mail.http.thread-ref, which a connector without threadRef satisfies) - but each for that
 //     refusal, which proves only that no case passes vacuously, not that its own check has teeth; (b) each deliberately
 //     broken variant of the reference connector fails the case written for its flaw, for a PINNED reason (the start of
 //     that case's failure message), and the exact set of cases it fails is pinned. (b) covers the cases listed in FLAWS;
@@ -36,11 +37,14 @@ import {
   type MailContainerRef, type MailEnvelopeDto, type MailErrorDto, type MailFetchOptions, type MailRole, type MailUpdateOptions,
   type MailUpdateResultDto,
 } from '../../../src/categories/mail/dto';
+import { gmailMailImpl } from '../../../src/connectors/gmail-mail/index';
+import { createGraphMail } from '../../../src/connectors/graph-mail/index';
 import { icloudMail } from '../../../src/connectors/icloud-mail/manifest';
+import { createImapMail } from '../../../src/connectors/imap/index';
 import { imap as imapDecl } from '../../../src/connectors/imap/manifest';
 import { untrusted } from '../../../src/core/content';
 import type {
-  AnyConnectorManifest, ComposedMessage, ConnectorHandles, ConnectorManifestDecl, ImapFolderView, ImapReadSession, ImapSelected,
+  AnyConnectorManifest, ComposedMessage, ConformanceSuite, ConnectorHandles, ConnectorManifestDecl, ImapFolderView, ImapReadSession, ImapSelected,
   ImapSummary, ImapWriteSession, Json, LocalId,
 } from '../../../src/gateway/contract';
 import { BridgeError, defineConnector, KIT_LIMITS } from '../../../src/gateway/kit';
@@ -450,11 +454,13 @@ const failing = (v: readonly CaseVerdict[]): string[] => v.filter((x) => x.statu
 const MAIL_CASE_IDS: readonly string[] = [
   'mail.append.draft', 'mail.append.draft-no-appenduid', 'mail.append.draft-not-found', 'mail.append.draft-other-error', 'mail.append.sent-copy',
   'mail.append.sent-copy-iff-client', 'mail.arguments-read-only', 'mail.canary', 'mail.core.arguments-read-only', 'mail.core.attachment-too-large',
-  'mail.core.canary', 'mail.core.deadline-passed', 'mail.core.error-fields', 'mail.core.fetch-get', 'mail.core.paging', 'mail.core.plain-results',
-  'mail.core.read-methods-no-writes', 'mail.core.role-keyword', 'mail.core.roles', 'mail.core.unknown-ref', 'mail.deadline-passed',
+  'mail.core.canary', 'mail.core.deadline-passed', 'mail.core.describe', 'mail.core.error-fields', 'mail.core.fetch-get', 'mail.core.paging',
+  'mail.core.plain-results', 'mail.core.read-methods-no-writes', 'mail.core.role-keyword', 'mail.core.roles', 'mail.core.unknown-ref',
+  'mail.deadline-passed', 'mail.describe.missing',
   'mail.fetch.attachment', 'mail.fetch.get', 'mail.fetch.get-not-found', 'mail.fetch.get-partial', 'mail.fetch.get-size-fetch',
-  'mail.fetch.missing-mailbox', 'mail.fetch.original', 'mail.fetch.stale', 'mail.http.attachment', 'mail.http.get-raw', 'mail.http.get-rebuilt',
-  'mail.http.header-canary', 'mail.http.list', 'mail.http.malformed', 'mail.http.no-token', 'mail.http.nothing-after-failure',
+  'mail.fetch.missing-answers', 'mail.fetch.missing-mailbox', 'mail.fetch.original', 'mail.fetch.stale', 'mail.http.attachment',
+  'mail.http.describe', 'mail.http.get-raw', 'mail.http.get-rebuilt',
+  'mail.http.header-canary', 'mail.http.list', 'mail.http.malformed', 'mail.http.missing-answers', 'mail.http.no-token', 'mail.http.nothing-after-failure',
   'mail.http.original', 'mail.http.oversized', 'mail.http.paging-links', 'mail.http.redirect', 'mail.http.resolve', 'mail.http.save-draft',
   'mail.http.save-draft-refused', 'mail.http.search', 'mail.http.slow-deadline', 'mail.http.status-absent-sites', 'mail.http.status-mapping',
   'mail.http.thread-ref', 'mail.http.update-archive', 'mail.http.update-archive-missing', 'mail.http.update-flags', 'mail.http.update-move',
@@ -471,8 +477,9 @@ const MAIL_CASE_IDS: readonly string[] = [
   'mail.update.same-mailbox', 'mail.update.stable-ids', 'mail.update.stale-and-absent', 'mail.update.store-order',
   'mail.update.unlisted-destination',
 ];
-const MAIL_CASE_COUNT = 103;
-/** The 75 mail cases no broken variant targets (sorted; the IMAP variants below and the HTTP variants of section 3): each
+const MAIL_CASE_COUNT = 108;
+/** The 77 mail cases no broken variant targets (sorted; the IMAP variants below, the HTTP variants of section 3 and the
+ *  describe variants of section 2b): each
  *  is shown able to fail only by the refusing connectors, and some (named in a variant's `fails`) also as the side effect
  *  of another case's flaw; mail.http.oversized and mail.http.slow-deadline also by the HTTP world without the recorder
  *  (section 3). None guards a sentence the checked connector, the handles or the session does not also enforce on its
@@ -485,8 +492,9 @@ const UNTARGETED: readonly string[] = [
   'mail.append.draft-no-appenduid', 'mail.append.draft-not-found', 'mail.append.draft-other-error', 'mail.append.sent-copy-iff-client',
   'mail.core.attachment-too-large', 'mail.core.deadline-passed', 'mail.core.fetch-get', 'mail.core.paging', 'mail.core.read-methods-no-writes',
   'mail.core.role-keyword', 'mail.core.roles', 'mail.core.unknown-ref', 'mail.deadline-passed', 'mail.fetch.attachment', 'mail.fetch.get',
-  'mail.fetch.get-not-found', 'mail.fetch.get-partial', 'mail.fetch.get-size-fetch', 'mail.fetch.missing-mailbox', 'mail.fetch.original',
-  'mail.fetch.stale', 'mail.http.attachment', 'mail.http.get-raw', 'mail.http.get-rebuilt', 'mail.http.list', 'mail.http.no-token',
+  'mail.fetch.get-not-found', 'mail.fetch.get-partial', 'mail.fetch.get-size-fetch', 'mail.fetch.missing-answers', 'mail.fetch.missing-mailbox',
+  'mail.fetch.original', 'mail.fetch.stale', 'mail.http.attachment', 'mail.http.get-raw', 'mail.http.get-rebuilt', 'mail.http.list',
+  'mail.http.missing-answers', 'mail.http.no-token',
   'mail.http.original', 'mail.http.oversized', 'mail.http.resolve', 'mail.http.save-draft', 'mail.http.save-draft-refused', 'mail.http.search',
   'mail.http.slow-deadline', 'mail.http.thread-ref', 'mail.http.update-archive', 'mail.http.update-archive-missing', 'mail.http.update-flags',
   'mail.http.update-move', 'mail.http.update-partial', 'mail.http.update-protected', 'mail.http.update-trash', 'mail.http.write-outcome-unknown',
@@ -518,14 +526,14 @@ describe('the mail conformance suite has exactly the pinned cases', () => {
 });
 
 describe('the cases can fail: a refusing connector fails every running case (for its refusal); each broken variant fails its target case for its pinned reason', () => {
-  it('a connector whose every method refuses fails every mail case that runs in the IMAP world, 72 of 73 (the 61 IMAP cases and the 12 of every world; the gated one is skipped), and passes the kit\'s two: no case passes vacuously', async () => {
+  it('a connector whose every method refuses fails every mail case that runs in the IMAP world, 73 of 76 (the 63 IMAP cases and the 13 of every world; the gated one and the two describe cases are skipped), and passes the kit\'s two: no case passes vacuously', async () => {
     const refuse = async (): Promise<never> => { throw new BridgeError('internal'); };
     const none = manifestOf(icloudMail, () => ({
       listContainers: refuse, resolveContainer: refuse, search: refuse, fetchMessage: refuse, update: refuse, saveDraft: refuse,
     }));
     const v = await conformanceVerdicts(none, { notApplicable: NOT_APPLICABLE });
-    expect(failing(v)).toEqual([...IMAP_CASE_IDS, ...CORE_CASE_IDS].filter((n) => n !== 'mail.update.stable-ids').sort());
-    expect(failing(v)).toHaveLength(72);
+    expect(failing(v)).toEqual([...IMAP_CASE_IDS, ...CORE_CASE_IDS].filter((n) => n !== 'mail.update.stable-ids' && !DESCRIBE_CASE_IDS.includes(n)).sort());
+    expect(failing(v)).toHaveLength(73);
     expect(v.filter((x) => x.status === 'pass').map((x) => x.name)).toEqual(['kit.manifest-matches-suite', 'kit.create-makes-no-request']);
     expect(v.find((x) => x.name === 'mail.update.stable-ids')?.status).toBe('skip');
   }, 120_000);
@@ -565,7 +573,9 @@ describe('the cases can fail: a refusing connector fails every running case (for
     // own look at the raw answers.
     { flaw: 'untrusted-text', target: 'mail.no-untrusted-text', how: 'checked connector', says: /^mail\.no-untrusted-text: upstream_unavailable\n/,
       fails: ['mail.arguments-read-only', 'mail.canary', 'mail.core.arguments-read-only', 'mail.core.canary', 'mail.core.plain-results', 'mail.no-untrusted-text', 'mail.search.snippets'] },
-    { flaw: 'refuse-unlisted', target: 'mail.resolve.local-unlisted', how: 'own check', says: /^mail\.resolve\.local-unlisted: not_found\n/, fails: ['mail.resolve.local-unlisted'] },
+    // The missing-answers case also resolves an unlisted local (IMAP answers no error for one).
+    { flaw: 'refuse-unlisted', target: 'mail.resolve.local-unlisted', how: 'own check', says: /^mail\.resolve\.local-unlisted: not_found\n/,
+      fails: ['mail.fetch.missing-answers', 'mail.resolve.local-unlisted'] },
     { flaw: 'status-deadline-inclusive', target: 'mail.list.counts-deadline', how: 'own check',
       says: /^mail\.list\.counts-deadline: STATUS at 30 s and 17\.5 s left; none at exactly 5 s left:\n/, fails: ['mail.list.counts-deadline'] },
     { flaw: 'forget-on-sent-copy', target: 'mail.append.sent-copy', how: 'own check', says: /^mail\.append\.sent-copy: no forgetFolders for a Sent copy\n/, fails: ['mail.append.sent-copy'] },
@@ -574,7 +584,7 @@ describe('the cases can fail: a refusing connector fails every running case (for
     // one-id updates (store-order) and the update the canary case swallows do not show it.
     {
       flaw: 'mutates-arguments', target: 'mail.arguments-read-only', how: 'checked connector', says: /^mail\.arguments-read-only: internal\n/,
-      fails: ['mail.arguments-read-only', 'mail.update.broken-connection', 'mail.update.copy-fallback', 'mail.update.copyuid-missing', 'mail.update.destinations',
+      fails: ['mail.arguments-read-only', 'mail.fetch.missing-answers', 'mail.update.broken-connection', 'mail.update.copy-fallback', 'mail.update.copyuid-missing', 'mail.update.destinations',
         'mail.update.first-fatal', 'mail.update.flags', 'mail.update.group-order', 'mail.update.missing-mailbox', 'mail.update.move', 'mail.update.no-copyuid',
         'mail.update.no-own-limits', 'mail.update.no-retry', 'mail.update.same-mailbox', 'mail.update.stale-and-absent', 'mail.update.unlisted-destination'],
     },
@@ -622,7 +632,7 @@ describe('the cases can fail: a refusing connector fails every running case (for
     // Targeted by a variant here, or (mail.update.stable-ids) by the capability claim above, or (D6a, mail.core.error-fields)
     // by the declaration variant below. Every other case is shown able to fail only by the refusing connector (and, where
     // listed in a variant's `fails`, as a side effect).
-    const targeted = new Set([...FLAWS.map((x) => x.target), ...HTTP_FLAWS.map((x) => x.target), 'mail.update.stable-ids', 'mail.core.error-fields']);
+    const targeted = new Set([...FLAWS.map((x) => x.target), ...HTTP_FLAWS.map((x) => x.target), 'mail.update.stable-ids', 'mail.core.error-fields', ...DESCRIBE_CASE_IDS]);
     expect(MAIL_CASE_IDS.filter((id) => !targeted.has(id))).toEqual(UNTARGETED);
   });
 
@@ -1333,7 +1343,9 @@ function referenceGmail(h: ConnectorHandles<unknown>, flaws: ReadonlySet<HttpFla
           : null;
         const se = count(m.sizeEstimate);
         items.push({
-          local: ids[i] as LocalId, containers: [q.container], containerName: name, receivedAt: internalIso(m.internalDate), flags: flagsOf(labelIdsOf(m)), sizeBytes: se,
+          // The searched container first, then every other label of the message, listed or not (at most 50 in all).
+          local: ids[i] as LocalId, containers: [...new Set([q.container, ...labelIdsOf(m).filter((l) => /^[A-Za-z0-9_-]{1,128}$/.test(l)) as LocalId[]])].slice(0, 50),
+          containerName: name, receivedAt: internalIso(m.internalDate), flags: flagsOf(labelIdsOf(m)), sizeBytes: se,
           hasAttachments: mime.toLowerCase() === 'multipart/mixed' ? true : null, snippet, headerBlock: new TextEncoder().encode(block),
         } as MailEnvelopeDto);
       });
@@ -1452,12 +1464,13 @@ const REFERENCE_GMAIL = httpManifest(gmailMail, (h) => referenceGmail(h));
 runConformance(REFERENCE_GRAPH);
 runConformance(REFERENCE_GMAIL);
 
-/** The 61 cases of the IMAP world (world 'imap'), the 12 of every world (no world) and the 17 of the HTTP world (world
+/** The 63 cases of the IMAP world (world 'imap'), the 13 of every world (no world) and the 32 of the HTTP world (world
  *  'http'), each sorted: together exactly MAIL_CASE_IDS. */
 const IMAP_CASE_IDS: readonly string[] = [
   'mail.append.draft', 'mail.append.draft-no-appenduid', 'mail.append.draft-not-found', 'mail.append.draft-other-error', 'mail.append.sent-copy',
-  'mail.append.sent-copy-iff-client', 'mail.arguments-read-only', 'mail.canary', 'mail.deadline-passed', 'mail.fetch.attachment', 'mail.fetch.get',
-  'mail.fetch.get-not-found', 'mail.fetch.get-partial', 'mail.fetch.get-size-fetch', 'mail.fetch.missing-mailbox', 'mail.fetch.original', 'mail.fetch.stale',
+  'mail.append.sent-copy-iff-client', 'mail.arguments-read-only', 'mail.canary', 'mail.deadline-passed', 'mail.describe.missing', 'mail.fetch.attachment',
+  'mail.fetch.get', 'mail.fetch.get-not-found', 'mail.fetch.get-partial', 'mail.fetch.get-size-fetch', 'mail.fetch.missing-answers',
+  'mail.fetch.missing-mailbox', 'mail.fetch.original', 'mail.fetch.stale',
   'mail.list.counts-at-most-200', 'mail.list.counts-deadline', 'mail.list.counts-only-when-asked', 'mail.list.fresh', 'mail.list.role-hints',
   'mail.list.roles-by-name', 'mail.list.roles-by-special-use', 'mail.list.status-broken-throws', 'mail.list.status-error-usable', 'mail.list.status-not-found',
   'mail.no-untrusted-text', 'mail.read-methods-read-sessions', 'mail.resolve.local-current-view', 'mail.resolve.local-malformed', 'mail.resolve.local-unlisted',
@@ -1469,13 +1482,13 @@ const IMAP_CASE_IDS: readonly string[] = [
   'mail.update.store-order', 'mail.update.unlisted-destination',
 ];
 const CORE_CASE_IDS: readonly string[] = [
-  'mail.core.arguments-read-only', 'mail.core.attachment-too-large', 'mail.core.canary', 'mail.core.deadline-passed', 'mail.core.error-fields',
-  'mail.core.fetch-get', 'mail.core.paging', 'mail.core.plain-results', 'mail.core.read-methods-no-writes', 'mail.core.role-keyword', 'mail.core.roles',
-  'mail.core.unknown-ref',
+  'mail.core.arguments-read-only', 'mail.core.attachment-too-large', 'mail.core.canary', 'mail.core.deadline-passed', 'mail.core.describe',
+  'mail.core.error-fields', 'mail.core.fetch-get', 'mail.core.paging', 'mail.core.plain-results', 'mail.core.read-methods-no-writes',
+  'mail.core.role-keyword', 'mail.core.roles', 'mail.core.unknown-ref',
 ];
 const HTTP_CASE_IDS: readonly string[] = [
-  'mail.http.attachment', 'mail.http.get-raw', 'mail.http.get-rebuilt', 'mail.http.header-canary', 'mail.http.list', 'mail.http.malformed', 'mail.http.no-token',
-  'mail.http.nothing-after-failure', 'mail.http.original', 'mail.http.oversized', 'mail.http.paging-links', 'mail.http.redirect', 'mail.http.resolve',
+  'mail.http.attachment', 'mail.http.describe', 'mail.http.get-raw', 'mail.http.get-rebuilt', 'mail.http.header-canary', 'mail.http.list',
+  'mail.http.malformed', 'mail.http.missing-answers', 'mail.http.no-token', 'mail.http.nothing-after-failure', 'mail.http.original', 'mail.http.oversized', 'mail.http.paging-links', 'mail.http.redirect', 'mail.http.resolve',
   'mail.http.save-draft', 'mail.http.save-draft-refused', 'mail.http.search', 'mail.http.slow-deadline', 'mail.http.status-absent-sites',
   'mail.http.status-mapping', 'mail.http.thread-ref', 'mail.http.update-archive', 'mail.http.update-archive-missing', 'mail.http.update-flags',
   'mail.http.update-move', 'mail.http.update-partial', 'mail.http.update-protected', 'mail.http.update-trash', 'mail.http.write-outcome-unknown',
@@ -1500,12 +1513,14 @@ describe('worlds: the runner registers each case only for its own world', () => 
     expect(byWorld(undefined)).toEqual(CORE_CASE_IDS);
     expect(byWorld('http')).toEqual(HTTP_CASE_IDS);
     expect([...IMAP_CASE_IDS, ...CORE_CASE_IDS, ...HTTP_CASE_IDS].sort()).toEqual(MAIL_CASE_IDS);
-    expect([IMAP_CASE_IDS.length, CORE_CASE_IDS.length, HTTP_CASE_IDS.length]).toEqual([61, 12, 30]);
+    expect([IMAP_CASE_IDS.length, CORE_CASE_IDS.length, HTTP_CASE_IDS.length]).toEqual([63, 13, 32]);
+    // The cases about the optional describe, and no others.
+    expect(cases.filter((c) => (c as { optionalMethod?: string }).optionalMethod === 'describe').map((c) => c.name).sort()).toEqual(DESCRIBE_CASE_IDS);
     // The 61 keep their order (the IMAP world's order of D4c-mail-2), first.
     expect(cases.slice(0, 61).every((c) => c.world === 'imap')).toBe(true);
   });
 
-  it('an IMAP declaration runs the kit\'s two, the 61 IMAP cases and the 12 of every world; a bearer declaration the kit\'s two, the 12 and the 30 HTTP cases: a case of another world is not registered (no test, no verdict, never "not applicable")', () => {
+  it('an IMAP declaration runs the kit\'s two, the 63 IMAP cases and the 13 of every world; a bearer declaration the kit\'s two, the 13 and the 32 HTTP cases: a case of another world is not registered (no test, no verdict, never "not applicable")', () => {
     const names = (m: AnyConnectorManifest): string[] => registeredCases(conformanceTarget(m)).map((c) => c.name);
     for (const m of [REFERENCE_ICLOUD, REFERENCE_IMAP]) {
       expect(conformanceTarget(m).world).toBe('imap');
@@ -1533,12 +1548,12 @@ import { httpCoreErrors } from '../../../src/gateway/call-context';
 describe('the HTTP world: a refusing connector fails every case that runs; each broken variant fails its target case for its pinned reason', () => {
   for (const { p, decl } of PROVIDERS) {
     const passes = HTTP_REFUSE_PASSES[p];
-    it(`${p}: a connector whose every method refuses fails ${42 - passes.length} of the 42 cases (all but ${passes.length === 0 ? 'none' : passes.join(', ')}) and passes the kit's two`, async () => {
+    it(`${p}: a connector whose every method refuses fails ${43 - passes.length} of the 43 cases it runs (all but ${passes.length === 0 ? 'none' : passes.join(', ')}; the two describe cases are skipped) and passes the kit's two`, async () => {
       const refuse = async (): Promise<never> => { throw new BridgeError('internal'); };
       const none = httpManifest(decl, () => ({ listContainers: refuse, resolveContainer: refuse, search: refuse, fetchMessage: refuse, update: refuse, saveDraft: refuse }));
       const v = await conformanceVerdicts(none, {});
-      expect(failing(v)).toEqual([...CORE_CASE_IDS, ...HTTP_CASE_IDS].filter((n) => !passes.includes(n)).sort());
-      expect(failing(v)).toHaveLength(42 - passes.length);
+      expect(failing(v)).toEqual([...CORE_CASE_IDS, ...HTTP_CASE_IDS].filter((n) => !passes.includes(n) && !DESCRIBE_CASE_IDS.includes(n)).sort());
+      expect(failing(v)).toHaveLength(43 - passes.length);
       expect(v.filter((x) => x.status === 'pass').map((x) => x.name)).toEqual(['kit.manifest-matches-suite', 'kit.create-makes-no-request', ...passes]);
     }, 120_000);
   }
@@ -1749,7 +1764,69 @@ describe('mail.http.search bounds the requests in flight by the declaration\'s o
 });
 
 // =====================================================================================================================
-// 4. The calendar suite (GATEWAY-CONTRACTS C§23.8) in the `dav` world: the scripted calendar server (test/kit/scripted-dav-
+// 3b. The describe cases (the mail filter's optional read): the reference connectors have no describe, so these cases are
+//     shown able to fail by variants of the REAL connectors, each differing in its describe alone.
+
+/** The cases about describe (the suite marks them `optionalMethod`), sorted. */
+const DESCRIBE_CASE_IDS: readonly string[] = ['mail.core.describe', 'mail.describe.missing', 'mail.http.describe'];
+const DESCRIBE_SUITE: ConformanceSuite<unknown> = {
+  category: 'mail',
+  fixtures: mailConformance.fixtures,
+  cases: (t) => (mailConformance as unknown as ConformanceSuite<unknown>).cases(t).filter((c) => DESCRIBE_CASE_IDS.includes(c.name)),
+};
+
+type Describe = NonNullable<MailConnector['describe']>;
+type DescribeFlaw = 'refuses' | 'drops-missing' | 'no-snippets' | 'reversed';
+function flawedDescribe(real: Describe, flaw: DescribeFlaw): Describe {
+  return async (ids, o) => {
+    if (flaw === 'refuses') throw new BridgeError('internal');
+    const d = await real(ids, flaw === 'no-snippets' ? { ...o, snippets: false } : o);
+    if (flaw === 'drops-missing') return { items: d.items.filter((x) => x.found) };
+    return flaw === 'reversed' ? { items: [...d.items].reverse() } : d;
+  };
+}
+
+const DESCRIBING: readonly (readonly [string, ConnectorManifestDecl, (h: ConnectorHandles<unknown>) => MailConnector])[] = [
+  ['imap', icloudMail, (h) => createImapMail(h)],
+  ['graph', graphMail, (h) => createGraphMail(h)],
+  ['gmail', gmailMail, (h) => gmailMailImpl().create(h)],
+];
+
+/** Per flaw: the cases it fails in the IMAP world and in the HTTP world. */
+const DESCRIBE_FLAWS: readonly (readonly [DescribeFlaw, readonly string[], readonly string[]])[] = [
+  ['refuses', ['mail.core.describe', 'mail.describe.missing'], ['mail.core.describe', 'mail.http.describe']],
+  ['drops-missing', ['mail.describe.missing'], ['mail.http.describe']],
+  ['no-snippets', ['mail.core.describe', 'mail.describe.missing'], ['mail.core.describe']],
+  ['reversed', ['mail.core.describe', 'mail.describe.missing'], ['mail.core.describe', 'mail.http.describe']],
+];
+
+describe('the describe cases can fail', () => {
+  for (const [name, decl, real] of DESCRIBING) {
+    const variant = (change: (c: MailConnector) => MailConnector): AnyConnectorManifest => {
+      const create = (h: ConnectorHandles<unknown>): MailConnector => change(real(h));
+      return name === 'imap' ? manifestOf(decl, create) : httpManifest(decl, create);
+    };
+    it(`${name}: the real connector passes them, and each broken describe fails exactly its pinned cases`, async () => {
+      const options = { suite: DESCRIBE_SUITE };
+      expect(failing(await conformanceVerdicts(variant((c) => c), options))).toEqual([]);
+      for (const [flaw, onImap, onHttp] of DESCRIBE_FLAWS) {
+        const broken = variant((c) => ({ ...c, describe: flawedDescribe(c.describe!, flaw) }));
+        expect(failing(await conformanceVerdicts(broken, options)), flaw).toEqual(name === 'imap' ? onImap : onHttp);
+      }
+    }, 240_000);
+  }
+
+  it('a connector without describe has its describe cases skipped, saying why, and no other case', async () => {
+    const without = (m: AnyConnectorManifest): Promise<CaseVerdict[]> => conformanceVerdicts(m, { suite: DESCRIBE_SUITE });
+    const reason = 'the connector does not implement the optional method describe';
+    expect((await without(REFERENCE_ICLOUD)).filter((v) => v.status !== 'pass')).toEqual(
+      ['mail.describe.missing', 'mail.core.describe'].sort().map((name) => ({ name, status: 'skip', reason })));
+    expect((await without(REFERENCE_GRAPH)).filter((v) => v.status !== 'pass').map((v) => v.status)).toEqual(['skip', 'skip']);
+  }, 120_000);
+});
+
+// =====================================================================================================================
+// 4. The calendar suite(GATEWAY-CONTRACTS C§23.8) in the `dav` world: the scripted calendar server (test/kit/scripted-dav-
 //    world.ts) under the basic mode of the fake handles (the real handles as the calendar call entry builds them).
 //
 //  1. BOTH real CalDAV connectors pass every calendar case through the real runner: the generic `caldav` connector (bound

@@ -7,12 +7,14 @@
 //
 // Run 2 (S2): after auth and the method check, the stored panel settings are read ONCE per request (loadSettings: one
 // settingsGet, reused by revision) and the request's deps get `cfg = withSettings(cfg, snap)`. With an empty document
-// (or PANEL_SETTINGS=off) that is the very same Config object, so nothing a client sees changes.
+// (or PANEL_SETTINGS=off) that is the very same Config object, so nothing a client sees changes. PANEL_SETTINGS=off keeps
+// one thing of the stored settings, the mail filter (src/settings/store.ts), so it is applied below as with the switch on.
 //
 // S3: the same snapshot's `tools` view gives the request's tool surface (src/gateway/surface.ts; no `tools` section → the
 // identity surface, S2's texts), with no further storage call; and a `tools/call` request's tool name (from the parsed
-// body) is passed as ToolDeps.calledName, for the old-name answer only. The same snapshot's `mailFilterPresent` (a later
-// step's mail filter is stored, or the settings cannot be read) becomes ToolDeps.mailFilterPresent, set only when true.
+// body) is passed as ToolDeps.calledName, for the old-name answer only. The same snapshot's `mailFilter` view gives the
+// request's deps their `mailFilter` member, always set: null when no filter is stored (nothing is built for one), else what
+// applies it (src/gateway/mail-filter/enforce.ts), with the Workers AI binding when there is one. No call is made here.
 import { createMcpHandler, type AuthInfo } from '@modelcontextprotocol/server';
 import { withSettings } from '../core/config';
 import type { AppDeps, RequestScope } from '../core/context';
@@ -20,6 +22,7 @@ import { randomToken } from '../core/crypto';
 import type { Env, ExportedHandlerWithFetch } from '../core/env';
 import { jsonResponse } from '../core/http';
 import type { ControlState } from '../core/state';
+import { createMailFilterRuntime } from '../gateway/mail-filter/enforce';
 import { toolSurface } from '../gateway/surface';
 import { loadSettings } from '../settings/store';
 import { checkHostAndOrigin, MCP_MAX_BODY_BYTES, normalizeMcpRequest } from './compat';
@@ -119,25 +122,18 @@ export function createMcpApiHandler(deps: AppDeps, scope: RequestScope): Exporte
     // The stored panel settings, once per request (never throws: an unavailable store fails closed per section).
     const settings = await loadSettings(deps, cid);
     const cfg = withSettings(deps.cfg, settings);
-    const requestDeps: AppDeps = cfg === deps.cfg ? deps : { ...deps, cfg };
+    const requestDeps: AppDeps = { ...deps, cfg, mailFilter: createMailFilterRuntime(settings.view.mailFilter, deps) };
 
     // One ToolDeps per request: the tool layer (src/gateway/tools.ts) keys the request's call state on it (its service
     // context and per-call deps view, built once at the first effective tool family, as the services memo was).
     // S3: the tool surface of this request's settings (memoised per view; null → the identity surface).
     const calledName = calledNameOf(normalized.parsedBody);
-    // S3 rollback guard: a stored `mailFilter` section (a later step's), or settings this code cannot read, means a filter
-    // this code cannot apply, so the mail tools refuse what reads or names stored mail. Set only when true: otherwise the
-    // ToolDeps object is exactly as before.
-    // With the store unavailable the cause is not known, so the refusal says the settings could not be read.
-    const mailFilterPresent = settings.view.mailFilterPresent === true;
     const toolDeps: ToolDeps = {
       deps: requestDeps,
       scope,
       nonce: randomToken(6),
       surface: toolSurface(settings.view.tools ?? null),
       ...(calledName !== undefined ? { calledName } : {}),
-      ...(mailFilterPresent ? { mailFilterPresent: true } : {}),
-      ...(mailFilterPresent && settings.source === 'unavailable' ? { mailFilterUnknown: true } : {}),
     };
     const authInfo: AuthInfo = {
       token: verified.auth.token,

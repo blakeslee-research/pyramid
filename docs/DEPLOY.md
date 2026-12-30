@@ -15,7 +15,7 @@ Commands use `pnpm exec wrangler …` because Wrangler is a project dependency. 
 
 > ⚠️ **Before you start: the agent-exfiltration warning.** Any other internet-capable tool or connector that is active in the same agent session as this bridge can carry data read through the bridge out of your control. The bridge cannot prevent that. Read [SECURITY.md](SECURITY.md) and decide in step 4 which read capabilities you actually want.
 
-Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Work mail accounts (Google and Microsoft) · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · 18 Updating a live deployment: D4c-0c (remove) · 19 Updating a live deployment: D4c-mail-1 (realm) · 20 Updating a live deployment: D4c-mail-2 (iCloud mail category) · 21 Updating a live deployment: D4c-mail-3 (linked mail, enforcing) · 22 Updating a live deployment: D4c-mail-4 (unsubscribe and message bodies) · 23 Updating a live deployment: D4c-calendar (calendar category, enforcing) · 24 Updating a live deployment: D4c-contacts (contacts category, enforcing) · 25 Updating a live deployment: D6a (storage and kit) · 26 Updating a live deployment: D6b (the tool surface) · 27 Updating a live deployment: D6c (clean-up) · 28 Updating a live deployment: S1a (storage, and the four-page owner panel) · 29 Updating a live deployment: S2 (Google and Microsoft accounts, and a panel that manages things) · 30 Updating a live deployment: S3 (the Tools page: rename, hide and preset tools) · Security checklist
+Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Work mail accounts (Google and Microsoft) · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · 18 Updating a live deployment: D4c-0c (remove) · 19 Updating a live deployment: D4c-mail-1 (realm) · 20 Updating a live deployment: D4c-mail-2 (iCloud mail category) · 21 Updating a live deployment: D4c-mail-3 (linked mail, enforcing) · 22 Updating a live deployment: D4c-mail-4 (unsubscribe and message bodies) · 23 Updating a live deployment: D4c-calendar (calendar category, enforcing) · 24 Updating a live deployment: D4c-contacts (contacts category, enforcing) · 25 Updating a live deployment: D6a (storage and kit) · 26 Updating a live deployment: D6b (the tool surface) · 27 Updating a live deployment: D6c (clean-up) · 28 Updating a live deployment: S1a (storage, and the four-page owner panel) · 29 Updating a live deployment: S2 (Google and Microsoft accounts, and a panel that manages things) · 30 Updating a live deployment: S3 (the Tools page: rename, hide and preset tools) · 31 Updating a live deployment: F1 (the mail filter) · Security checklist
 
 ---
 
@@ -71,6 +71,7 @@ The Worker uses these bindings; two need action from you.
 |---|---|---|
 | `OAUTH_KV` | KV namespace for the OAuth provider's storage | **Create it** (below). The binding name must be exactly `OAUTH_KV`. |
 | `STATE` | Durable Object `BridgeState` (SQLite) | Nothing to create. Migration `v1` in `wrangler.jsonc` creates it on the first deploy. Do not rename the class or edit the migration tag. |
+| `AI` | Workers AI, used only by the mail filter's optional AI check (since F1, [section 31](#31-updating-a-live-deployment-f1-the-mail-filter)) | Nothing to create. It is the one line `"ai": { "binding": "AI" },` in `wrangler.jsonc`. |
 | `RL_MCP`, `RL_AUTH` | Rate-limit bindings: `/mcp` 120 requests per 60 s per budget; everything else 30 per 60 s per client address group | **Check that the `namespace_id`s are unique** in your account (below). |
 
 Create the KV namespace:
@@ -174,7 +175,7 @@ Open `wrangler.jsonc` and change the things below; leave everything else as ship
 
 Each extra public URL for the Worker would be another way into the bridge that bypasses your custom domain, the Host pin and the optional firewall rule. Do not enable either.
 
-Also leave `compatibility_date`, `compatibility_flags`, `limits`, `observability` (including `"invocation_logs": false`, which stops the platform from logging request headers), `durable_objects`, `migrations` and `triggers` as shipped. The daily cron (`17 3 * * *`) runs the maintenance purge.
+Also leave `compatibility_date`, `compatibility_flags`, `limits`, `observability` (including `"invocation_logs": false`, which stops the platform from logging request headers), `durable_objects`, `ai`, `migrations` and `triggers` as shipped. The daily cron (`17 3 * * *`) runs the maintenance purge.
 
 **Variables.** The `vars` block as shipped, with the placeholders filled in for this example:
 
@@ -217,7 +218,7 @@ An empty string counts as "not set" for every variable except the two optional c
 | `DAV_USERNAME` | none | Your **Apple Account email** (`you@example.com`), for CalDAV and CardDAV. It must be an email address. Missing or invalid → calendar and contacts off (`dav_user_missing`). |
 | `OWNER_TIMEZONE` | `UTC` | An IANA time zone (`Europe/Berlin`, `America/New_York`) used for times given without a zone. An invalid name falls back to `UTC` and reports `timezone_invalid`. |
 | `OUTBOUND_ALLOWLIST` | not in the file (the panel's list applies) | Optional **ceiling** over the panel's send allowlist; see step 4. Present and empty = nobody. |
-| `PANEL_SETTINGS` | `"on"` | `"off"` is the break-glass switch: the settings stored on the panel are ignored and only deployment values apply ([OPERATIONS.md](OPERATIONS.md#the-break-glass-switch-panel_settings)). Any other value applies the stored settings and reports `panel_settings_invalid`. |
+| `PANEL_SETTINGS` | `"on"` | `"off"` is the break-glass switch: the settings stored on the panel are ignored and only deployment values apply, **except the mail filter, which keeps applying** ([OPERATIONS.md](OPERATIONS.md#the-break-glass-switch-panel_settings)). Any other value applies the stored settings and reports `panel_settings_invalid`. |
 | `CAP_MAIL_READ`, `CAP_MAIL_WRITE`, `CAP_MAIL_SEND`, `CAP_CALENDAR_READ`, `CAP_CALENDAR_WRITE`, `CAP_CONTACTS_READ`, `CAP_CONTACTS_WRITE` | off | `"true"` or off. See step 4. |
 | `CALENDAR_WRITE_SHARED` | not in the file (the panel's list applies) | Optional **ceiling** over the panel's writable shared calendars: comma-separated calendar ids. Present and empty = none. Entries that do not look like a calendar id are ignored (`calendar_write_shared_invalid`). |
 | `OAUTH_CLIENT_MODE` | `own` | `own` = one pre-registered confidential client with an id and secret (recommended). `cimd` = fallback if Claude does not let you enter your own OAuth client (step 12). Unknown value → `own`. |
@@ -1481,6 +1482,16 @@ Deploy from a **clean checkout of the commit that adds this section**, with `pnp
 
 Roll back **one step**, to the version `deploy:checked` printed (D6b, commit `29cac29`): `pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate`. Both versions read and write the same rows, so nothing is lost and no new conversation is needed. Never roll back further than one step.
 
+## Deploying several steps at once (sections 28 to 31)
+
+Sections 28 to 31 (S1a, S2, S3, F1) are written to be deployed one at a time. If you deploy several in one go, you get everything they add in one deploy (the new owner panel, Google and Microsoft accounts, the Tools page and the mail filter) and do one round of checks. You pay for it at rollback:
+
+- The one-step rollback goes to **whatever was live before**, which is older than S3. That build **ignores the mail filter and shows the hidden mail to Claude** while it runs. It also ignores hidden tools and presets, and may not know your Google and Microsoft accounts at all. **If you deploy S1a to F1 in one go, there is no rollback that keeps the filter.** Before you roll back that far, turn the **kill switch** on or **Revoke all grants**, unless you accept that hidden mail is visible ([Rolling back F1](#rolling-back-f1)).
+- Still follow each section's own steps, in order. In particular set `LINKED_TOKEN_KEY` **before** you store any sign-in app (section 29), re-enter your send allowlist on the Policy page (section 29), and check the hostname (section 30).
+- The rehearsal inside `deploy:checked` only pairs F1 with S3. Also run it against the build that is live now (the log of your last checked deploy, under `.wrangler/deploy-logs/`, names its commit): `REHEARSAL_STACKED=<that commit> bash test/e2e/rollback-rehearsal.sh`.
+
+---
+
 ## 28. Updating a live deployment: S1a (storage, and the four-page owner panel)
 
 S1a is the first of five deploys of "Run 2" ([GATEWAY-DESIGN.md §20](GATEWAY-DESIGN.md#20-run-2-sign-in-for-google-and-microsoft-accounts-and-an-owner-panel-that-manages-things); the contract is [GATEWAY-CONTRACTS.md C§28](GATEWAY-CONTRACTS.md#c28-amendments-from-the-s1a-build-storage-and-the-four-page-owner-panel)). **Nothing you or the AI client see through Claude changes**: the same tools, results, errors, ids and log lines. Two things change. The owner panel is now four pages instead of one. And the storage schema becomes v6, which adds two empty tables and ten storage methods that **nothing calls yet**: they do nothing until the next step. No new variable, secret or setting, and no change to `wrangler.jsonc`.
@@ -1601,7 +1612,7 @@ Keep it set. Changing or deleting it makes every stored client secret and sign-i
 
 **The deployment's mail switches are still ceilings for every mail account.** `CAP_MAIL_READ` must be `"true"` for Claude to read in any Google or Microsoft account, `CAP_MAIL_WRITE` for it to save drafts, move, flag or move to Trash there, and `CAP_MAIL_SEND` for it to send. A panel account's own switches can only narrow these. If you switched one off for iCloud, it is off for the new accounts too. (This is deliberate: an account added on the panel cannot do more than the file allows.)
 
-**New variable: `PANEL_SETTINGS`.** The shipped file sets it to `"on"`. `"off"` is the **break-glass** switch: the stored panel settings are ignored (only deployment values apply, and every panel account disappears from Claude). Use it only if the stored settings ever misbehave ([OPERATIONS.md](OPERATIONS.md#the-break-glass-switch-panel_settings)). Anything other than `"on"`, `"off"` or empty applies the stored settings and shows `panel_settings_invalid`, so a typo never drops the panel's restrictions.
+**New variable: `PANEL_SETTINGS`.** The shipped file sets it to `"on"`. `"off"` is the **break-glass** switch: the stored panel settings are ignored (only deployment values apply, and every panel account disappears from Claude). Use it only if the stored settings ever misbehave ([OPERATIONS.md](OPERATIONS.md#the-break-glass-switch-panel_settings)). (Since F1, section 31, the mail filter is the one exception: it keeps applying.) Anything other than `"on"`, `"off"` or empty applies the stored settings and shows `panel_settings_invalid`, so a typo never drops the panel's restrictions.
 
 ### Deploy
 
@@ -1712,7 +1723,7 @@ Watch with `pnpm exec wrangler tail` while you do the checks; search the first s
 
 ### If something misbehaves
 
-**Fix forward first.** The quickest brake is the panel: **switch that account off** (**Switch off** on its card). It needs **no passkey** and applies on Claude's **next call**; the account vanishes from Claude. Nothing is deleted, and switching it on again (passkey) restores it. To keep an account but stop it writing, turn **Write** and **Send** off (or use **Turn writing and sending off** on its page): reading keeps working. If the stored settings themselves misbehave, `PANEL_SETTINGS` set to `"off"` ignores them ([OPERATIONS.md](OPERATIONS.md#the-break-glass-switch-panel_settings)).
+**Fix forward first.** The quickest brake is the panel: **switch that account off** (**Switch off** on its card). It needs **no passkey** and applies on Claude's **next call**; the account vanishes from Claude. Nothing is deleted, and switching it on again (passkey) restores it. To keep an account but stop it writing, turn **Write** and **Send** off (or use **Turn writing and sending off** on its page): reading keeps working. If the stored settings themselves misbehave, `PANEL_SETTINGS` set to `"off"` ignores them (all but the mail filter of section 31) ([OPERATIONS.md](OPERATIONS.md#the-break-glass-switch-panel_settings)).
 
 ### Rolling back S2
 
@@ -1841,7 +1852,7 @@ pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode imme
 
 Then sign in with a passkey and start a new Claude conversation.
 
-> ⚠️ **A rollback loosens what Claude can do, if you rely on hiding.** S2 **ignores the tools settings**. After the rollback **every tool you hid is listed and callable again** (if you hid the send tool so that Claude could send only through a preset, **Claude can send to anyone on the allowlist again**), **presets are gone**, and **renamed tools are back under their built-in names and descriptions**. Nothing stored is deleted, and rolling forward restores it exactly. **If hiding a tool is a restriction you rely on, set the matching switch first**, on the panel, **before** you roll back: the account's **Write** or **Send** switch, **Draft-only**, or a narrower allowlist on **Policy**. S2 applies those, so they hold on both versions. The same loosening happens when the deployment sets `PANEL_SETTINGS` to `"off"` ([OPERATIONS.md](OPERATIONS.md#the-break-glass-switch-panel_settings)), and there it also drops every other panel restriction.
+> ⚠️ **A rollback loosens what Claude can do, if you rely on hiding.** S2 **ignores the tools settings**. After the rollback **every tool you hid is listed and callable again** (if you hid the send tool so that Claude could send only through a preset, **Claude can send to anyone on the allowlist again**), **presets are gone**, and **renamed tools are back under their built-in names and descriptions**. Nothing stored is deleted, and rolling forward restores it exactly. **If hiding a tool is a restriction you rely on, set the matching switch first**, on the panel, **before** you roll back: the account's **Write** or **Send** switch, **Draft-only**, or a narrower allowlist on **Policy**. S2 applies those, so they hold on both versions. The same loosening happens when the deployment sets `PANEL_SETTINGS` to `"off"` ([OPERATIONS.md](OPERATIONS.md#the-break-glass-switch-panel_settings)), and there it also drops every other panel restriction (since F1, all but the mail filter).
 
 What you will see **while rolled back:**
 
@@ -1854,8 +1865,201 @@ Never roll back further than one step.
 
 ### For later
 
-This version already refuses to show mail when it finds a **mail filter** stored by a newer version of Pyramid (nothing in S3 can create one): the Overview and Accounts pages then say "A mail filter was set up with a newer version of Pyramid. This version cannot apply it, so Claude cannot read mail until you deploy the newer version again." and a mail call that reads or names stored mail answers `upstream_unavailable` with `reason: "mail_filter_unavailable"`. This is so that a future rollback **hides mail instead of exposing mail the filter would have hidden**. Writing a new draft or sending without replying to or forwarding a stored message, and everything for calendars and contacts, keep working. It also applies when the stored settings cannot be read at all (see [OPERATIONS.md](OPERATIONS.md#when-the-settings-cannot-be-read)).
+This version already refuses to show mail when it finds a **mail filter** stored by a newer version of Pyramid (nothing in S3 can create one): the Overview and Accounts pages then say "A mail filter was set up with a newer version of Pyramid. This version cannot apply it, so Claude cannot read mail until you deploy the newer version again." and a mail call that reads or names stored mail answers `upstream_unavailable` with `reason: "mail_filter_unavailable"`. This is so that a future rollback **hides mail instead of exposing mail the filter would have hidden**. Writing a new draft or sending without replying to or forwarding a stored message, and everything for calendars and contacts, keep working. It also applies when the stored settings cannot be read at all (see [OPERATIONS.md](OPERATIONS.md#when-the-settings-cannot-be-read)). The filter itself arrives in [section 31](#31-updating-a-live-deployment-f1-the-mail-filter).
 
+---
+
+## 31. Updating a live deployment: F1 (the mail filter)
+
+F1 lets you decide **which email Claude can see**. A new page on the owner panel, **Mail filter** (`/owner/mail-filter`), holds the settings. Mail the filter catches does not exist for Claude: it is missing from lists and searches, and asking for it by its id answers exactly as if there were no such message. Your own mail apps are not affected, and nothing is moved or deleted. How to run it day to day is in [OPERATIONS.md](OPERATIONS.md#the-mail-filter); what Claude is told is in [TOOLS.md](TOOLS.md#the-owners-mail-filter-f1).
+
+> ⚠️ **Read [Rolling back F1](#rolling-back-f1) before you deploy.** A build older than S3 **ignores the filter and shows the hidden mail to Claude**.
+
+**What you can do afterwards**
+
+- Choose, for all accounts at once or for one account: **hide what I list**, or **show only what I allow**. The page words these as "Claude sees everything except what the filter catches" and "Claude sees only what I allow".
+- Add rules by **sender address**, **sender domain**, **folder or label**, or **words in the subject**.
+- Tick built-in **categories**: Financial, Medical, Legal, Government, Security, Employment. They use lists of English words and known sender domains. A ticked category hides mail in both modes, even mail an allow rule lets through.
+- Switch on **AI checking** for mail your rules and ticked categories did not catch ([below](#switching-on-ai-checking)). It is optional and sends a little of each such message to Cloudflare.
+- Try a sender and subject in the **test box** to see whether a message like that would be hidden.
+
+A change that only hides more **needs no passkey** (adding a rule that hides, ticking a category, turning AI checking on, switching to "only what I allow"). A change that could let Claude see more **asks for your passkey** (removing a hiding rule, unticking a category, turning AI checking off, going back to "everything except", raising the budget or the threshold, changing the model). ⚠️ Turning AI checking on needs no passkey, although it is the change that starts sending mail text to Cloudflare.
+
+### What changes at the moment of the deploy, and what does not
+
+- **Nothing Claude sees changes until you save a first filter.** No filter is stored after the deploy.
+- **The owner panel has nine pages.** **Mail filter** sits between **Tools** and **Changes**. The Overview and Accounts pages also say, per mail account, whether a filter is on.
+- **`wrangler.jsonc` gains exactly one line**, `"ai": { "binding": "AI" },`, which connects Workers AI. It is already in the file. Without it everything works except AI checking. Keep it on **one line**: the boot check and the rollback rehearsal remove it for their local runs, and they stop if they cannot.
+- **No storage migration** (the Overview's last line still reads `Storage schema v6 (oldest compatible code: v3; this code: v6)`), no new secret, no new variable.
+- **`PANEL_SETTINGS` = `"off"` no longer ignores everything.** It keeps the mail filter ([OPERATIONS.md](OPERATIONS.md#the-break-glass-switch-panel_settings)).
+
+### Before deploying
+
+1. **Section 30 (S3, commit `4937af9`, which is S3 merged with main) is live and its checks passed.** If it is not, and you want to deploy several steps together, first read [Deploying several steps at once](#deploying-several-steps-at-once-sections-28-to-31).
+2. Deploy from a **clean checkout of the commit that adds this section**.
+3. Open `wrangler.jsonc` and check that the `"ai"` line is there once. If you never want AI checking, you may delete the line; then do not turn AI checking on, or Claude will see no mail at all on that account.
+4. **Leave tracing off for this Worker.** The shipped file turns on logs only, which is what you want. Cloudflare's documentation on [traces](https://developers.cloudflare.com/workers/observability/traces/) and on [what a span records](https://developers.cloudflare.com/workers/observability/traces/spans-and-attributes/) (read 2026-12-30) does not say whether the input of a Workers AI call is recorded in a trace. Until you have checked that yourself, do not add a `traces` entry to `wrangler.jsonc` or switch tracing on in the dashboard.
+5. **Do not put an AI Gateway in front of Workers AI.** A gateway logs what is sent to it by default. Nothing needs to be created in the dashboard for F1.
+
+### Deploy
+
+1. **Note the UTC time.** It is your reference point if the store ever needs recovery.
+2. Run the checked deploy, and note the **rollback target** (the S3 version) and the UTC time it prints:
+
+   ```bash
+   pnpm run deploy:checked
+   ```
+
+   The rehearsal inside it pairs S3 (commit `4937af9`) with this tree on one local store. It must end with a line that reads `rehearsal: OK — S3 -> F1 -> S3 -> F1 on one persisted store`. If it names S2 or `068b221` instead, you are not deploying the commit that adds this section: stop. To run it alone: `bash test/e2e/rollback-rehearsal.sh`.
+
+Do not use a split or gradual deployment, and do not edit the Durable Object's storage by hand.
+
+### First checks, in the panel
+
+Stop and roll back at the first real failure. Have `pnpm exec wrangler tail` open. Before you start, send yourself an email with the subject `filtertest`.
+
+1. **Sign in with a passkey.** The navigation shows **Overview, Accounts, Provider apps, Policy, Tools, Mail filter, Changes, Activity, Security**.
+2. **Open Mail filter.** It says "No mail filter is set up: Claude sees all the mail it may read." Do not turn AI checking on yet.
+3. **In Claude:** run `account_info`, then ask Claude to search your inbox for `filtertest`. It finds the email. Ask it to tell you the email's id.
+4. **Add a rule.** Under **Add a rule**, choose **Words in the subject**, type `filtertest`, leave **Hide it from Claude**, and click **Review the new rule**. The check page says no passkey is needed. Click **Save this change**.
+5. **Use the test box.** Choose an account, enter any sender address and the subject `filtertest`, and click **Test this message**. It answers "Would be hidden: rule 1 (subject words filtertest)".
+6. **In Claude:** ask for the same search again. **The email is gone.** Ask Claude to open the id it gave you: it answers that there is no such email. `wrangler tail` shows an `"event":"mail_filter"` line with a `hidden` count and no mail text.
+7. Keep the rule, or remove it with **Remove** next to it (this asks for your passkey).
+
+The full list of checks is [LIVE-TEST.md](LIVE-TEST.md) section 14.
+
+### Switching on AI checking
+
+With AI checking on, mail that your rules and categories did not catch is put to Cloudflare's **Clef** model, which answers with scores only. A message is hidden when the model scores it at or above your **threshold** for one of your **ticked categories**, or when the model judges that its text gives orders to an AI or a mail filter.
+
+1. Read [What is sent to Cloudflare](#what-is-sent-to-cloudflare) and [What it costs](#what-it-costs).
+2. Tick at least one category (the AI is asked only about ticked categories).
+3. Click **Turn AI checking on**, then save. No passkey is asked.
+4. Lower on the page, under **AI checking: model, budget and threshold**, you can change the **model** (Clef-flash is the default; Clef 2 is selectable), the **daily budget** (default 2,000 checks, for all accounts together) and the **threshold** (default 0.40; a lower number hides more). Raising the budget or the threshold, or changing the model, asks for your passkey.
+
+**First use.** The real model has never been called by the build or its tests: there is no local copy of it, and calls are billed. So check these yourself:
+
+- The page shows no "Workers AI is not connected" warning.
+- In the test box, a sender and subject that your rules and word lists do not catch gets an answer from the AI ("Would be shown" with "The AI found none of your ticked categories…", or "Would be hidden: AI: …"), not "Could not be checked".
+- Ask Claude to search your inbox twice. **AI checks used today** goes up the first time and not (or hardly) the second. The first search after switching on can be marked incomplete, because one request checks at most 100 messages; asking again checks more.
+- **Optional, and it makes real, billed calls:** `test/tools/clef-check.mjs` sends about 130 small invented emails and one very long one to the real model. It prints the model name the answers carried, the scores for sensitive and harmless samples, and what it flagged. It reads no real mail. The script estimates it at about 6 % of one day's free allowance on Clef-flash and 45 % on Clef 2. It needs Node 22.15 or later, your Cloudflare account id and an API token with the permission "Workers AI: Read" (also "Run", if the dashboard offers it). Run it in **your own** terminal:
+
+  ```bash
+  read -rs CLOUDFLARE_API_TOKEN && export CLOUDFLARE_API_TOKEN   # paste the token, press Return; nothing is shown
+  export CLOUDFLARE_ACCOUNT_ID=<your 32-character account id>
+  node test/tools/clef-check.mjs                                 # or add --model clef-2
+  unset CLOUDFLARE_API_TOKEN
+  ```
+
+  It ends with "Nothing flagged." (exit code 0), a "Flagged: …" line (1), or a message saying why it could not run (2). A flagged entry is a sample the model judged differently from what was hoped: read its row, and decide whether to lower the threshold.
+
+### What is sent to Cloudflare
+
+This is the statement the page shows beside the AI switch:
+
+> With AI checking on, Pyramid sends mail text to Cloudflare Workers AI, which runs Cloudflare's Clef model and answers with scores only. It does this the first time anything Claude asks for comes across a message that your rules and word lists have not already decided, however old the message is, including sent mail and drafts that a search reaches. It sends the sender's name (at most 80 characters) and address, the subject (at most 300 characters) and a short preview of at most 300 characters; for iCloud, Pyramid makes that preview itself from the start of the message. Pyramid keeps the answer and a fingerprint of the text, not the text, for up to 30 days. The message is sent again after that, or sooner if the answer is dropped to make room (Pyramid keeps the newest 4,000 per account) or was not saved, and when you change the model or an update of Pyramid changes what it asks the model. Text you type into the test box is sent too, when your rules and word lists do not decide it. Cloudflare states that it does not keep these requests or use them to train models. Pyramid sends them straight to Workers AI, never through an AI Gateway, which would log them.
+
+Also: if an AI check fails or times out, the message is sent again the next time something Claude asks for meets it.
+
+Tracing and AI Gateways: see [Before deploying](#before-deploying), points 4 and 5.
+
+### What it costs
+
+These are estimates. They assume about 1,000 input tokens per message checked, which has not been measured on the real model.
+
+| | Clef-flash (default) | Clef 2 |
+|---|---|---|
+| Per 1,000 messages checked | about $0.038 | about $0.24 |
+| Checks a day covered by Cloudflare's free allowance of 10,000 neurons | about 2,894 | about 458 |
+| The default budget of 2,000 checks a day, all used | about 69 % of the allowance: no charge | more than the allowance: about $0.37 a day (about $11 a month) |
+
+The free allowance is shared with any other use of Workers AI on your account. Above it, your Workers Paid plan is billed. The test box's checks count too.
+
+A message is checked **once**, and its scores are kept for **30 days** (the newest 4,000 per account). Changing categories or the threshold does not send mail again. Changing the model does.
+
+### Check the logs
+
+**Healthy:** each Claude mail call on a filtered account shows its `"event":"tool_call"` line and an `"event":"mail_filter"` line with counts only (`examined`, `hidden`, `undecided`, `ai.asked`, `ai.cached`, `ai.failed`). No subject, address, folder name, message id or rule appears in either.
+
+| Search | Meaning and action |
+|---|---|
+| `"event":"mail_filter"` with a `reason` | Some mail was not checked. `binding_missing`: the `ai` line is missing. `budget`: your daily budget is used up. `quota`: Cloudflare's free allowance is used up. `busy`, `timeout`, `model`, `circuit`, `malformed`: the model did not answer well ([OPERATIONS.md](OPERATIONS.md#the-mail-filter)). Not a reason to roll back by itself |
+| `"reason":"section_unreadable"` | The stored filter cannot be read, so mail is refused. Undo the last filter change on **Changes**, and report it |
+| **Stop:** `"reason":"mail_filter_unwired"` or `"describe_missing"` | A fault in the code. Mail calls are refused or stay hidden. Roll back and report |
+| **Stop:** a subject, a sender or a folder name in any log line | Must never appear. Report it |
+
+### If something misbehaves
+
+**Fix forward first.** Everything is on the Mail filter page: remove a rule, untick a category, turn AI checking off, or **Remove the whole mail filter** at the bottom (each can show Claude more, so each asks for your passkey). **Undo** on **Changes** also works. To stop Claude altogether, turn the **kill switch** on (Overview).
+
+### What the filter cannot promise
+
+**The filter is a strong default, not a guarantee.**
+
+*About what it recognises*
+
+- Rules match only what they say. A sender can write from another address, or forge the From line.
+- The category word lists are in English. They miss senders they do not know and mail in other languages, and they sometimes catch harmless mail.
+- The AI reads only the sender, the subject and a short preview. Sensitive text further down, or in an attachment, is not judged, and the AI can be wrong.
+- Crafted text can sway a model. How far has not been measured.
+- A stranger can use up your AI budget by sending mail that searches reach. Mail that then cannot be checked stays hidden until the next day.
+
+*About what Claude can still learn or see*
+
+- Only email is filtered. **Calendar events and contacts are not**: an appointment or a name there is still visible.
+- A visible message may quote, forward or repeat a hidden one. A visible reply can carry the hidden message's identifier. Your own replies in Sent stay visible unless a rule catches them too: use an address or domain rule that looks at **anyone on the message** (the usual choice for a rule that hides), or also hide Sent.
+- iCloud numbers messages in order, so the numbers can show that something is missing and roughly when it arrived.
+- Claude can work out what your rules catch by writing test drafts and seeing which of them disappear.
+- If more than about 100 messages from one sender are hidden, Claude can learn that, and roughly their dates.
+- A search can be slightly slower when it meets hidden mail.
+
+*About folders*
+
+- A folder rule covers the folder and every folder inside it, except `inbox`, which covers the Inbox only. A rule that names a folder that does not exist hides nothing, so check the spelling (and update the rule if you rename the folder).
+- A copy of a message in another folder is judged by the folder the copy is in.
+- With a folder rule that hides, mail in a folder Pyramid has not listed stays hidden: a brand-new iCloud folder for up to 10 minutes; Outlook folders more than six levels deep, always; and Outlook search folders show nothing.
+- If you hide Archive or Trash, Claude can no longer move mail there, and `remove` is refused if that is where removed mail goes.
+- A rule cannot name **All Mail**. On Gmail, `archive` cannot work either (Gmail has no Archive folder): the page refuses it in a Gmail account's own settings; in the settings for all accounts it is accepted, hides nothing on Gmail, and a warning names those accounts.
+
+*Other things to expect*
+
+- A message the filter can never read stays hidden, and asking for it answers "could not be checked".
+- A filtered Gmail search can return a short page with more to follow.
+- A change to messages (mark, flag, move, remove) refused as "could not be checked" still counts toward the day's limit.
+- An account with its own settings has a **copy**: later changes to the settings for all accounts do not reach it.
+
+### Rolling back F1
+
+Roll back **one step**, to the version `deploy:checked` printed (S3), with the same command as before:
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+What happens depends on how far back you go. The stored filter is **left intact** in every case, and it applies again when F1 is deployed again.
+
+| You roll back to | What Claude sees while you are rolled back |
+|---|---|
+| **S3** (one step), with a filter stored | **No stored mail at all, in any account.** S3 does not understand the filter, so it refuses every mail tool that reads or names stored mail (`mail_filter_unavailable`) until F1 is deployed again or the filter is removed. A **new** draft or email can still be written, and calendar and contacts work. Hidden mail is **not** shown |
+| **Any build older than S3** (S2, S1a, D6c or earlier, including whatever is live today if you deploy several steps at once) | ⚠️ **The hidden mail is shown.** The older build **ignores the filter** while it runs |
+
+Also while rolled back to S3:
+
+- S3 refuses mail as long as **any** filter settings are stored, even if they no longer hide anything. To have mail working on S3, remove the filter first (**Remove the whole mail filter**, on F1, before rolling back). Claude then sees everything.
+- ⚠️ Do not use **Undo** on S3's **Changes** page to go back to before your first filter change, and do not deploy S3 with `PANEL_SETTINGS` set to `"off"`: either one shows the hidden mail.
+
+⚠️ **Before rolling back further than S3, accept that hidden mail becomes visible, or cut Claude off first:** turn the **kill switch** on (Overview), or **Revoke all grants** (Security). Both stay in force on the older build.
+
+**Prove it before you rely on it.** The rehearsal uses local copies of the builds and invented mail:
+
+```bash
+bash test/e2e/rollback-rehearsal.sh                                   # F1 back to the previous build (S3) and forward again
+REHEARSAL_STACKED=<older commit> bash test/e2e/rollback-rehearsal.sh  # an older build on the store F1 wrote
+```
+
+The first ends with `rehearsal: OK — S3 -> F1 -> S3 -> F1 on one persisted store`. The second ends with `rehearsal: OK — stacked smoke …`, and "OK" there does **not** mean the hidden mail stays hidden. Read the lines that start `rehearsal: REPORT:`. For an older build they say that it starts on the store F1 wrote, lists its own tools as before, **ignores the mail filter, so the mail the filter hid is shown to the agent while it runs**, and leaves the stored settings, counters and verdict cache intact.
+
+The stacked rehearsal can fail at its fourth step with "Address already in use", because the test server's port was taken in the moment between choosing it and starting the server. Run it again.
 
 ---
 
@@ -1885,6 +2089,8 @@ This version already refuses to show mail when it finds a **mail filter** stored
 | Putting `LINKED_TOKEN_KEY` under `vars`, or creating deployment secrets for the apps' client secrets | `LINKED_TOKEN_KEY` is visible in the file and the dashboard; use `wrangler secret put`. The client secrets are not deployment secrets at all: type them into the panel. |
 | Leaving the Google app in "Testing" | Sign-ins expire after 7 days; publish the app to production (an unverified app of your own may stay unverified). |
 | Pasting an app's client secret into a chat or an AI-agent session | The same as any credential: the panel stores it sealed and never shows it again, so treat a pasted copy as exposed and create a new secret at the provider. |
-| Setting `PANEL_SETTINGS` to `"off"` and forgetting it | The panel's restrictions (iCloud switches, limits, account switches) stop applying and every panel account vanishes from Claude. It is a break-glass switch, not a setting. |
+| Setting `PANEL_SETTINGS` to `"off"` and forgetting it | The panel's restrictions (iCloud switches, limits, account switches) stop applying and every panel account vanishes from Claude. The mail filter keeps applying. It is a break-glass switch, not a setting. |
+| Rolling back to a build older than S3 while you rely on the mail filter | That build ignores the filter and shows the hidden mail to Claude. Turn the kill switch on first ([section 31](#rolling-back-f1)). |
+| Putting an AI Gateway in front of Workers AI, or switching tracing on without checking what it records | The mail text sent for AI checking may be logged and kept. |
 | Adding `OUTBOUND_ALLOWLIST` or `CALENDAR_WRITE_SHARED` to the file and forgetting it | A variable that is present, even empty, caps the panel's list: an empty one means nobody or none whatever the Policy page holds (the page warns about it). |
 | Linking work mail without checking your employer's policy | A compliance problem, and the organization can revoke the app at any time. |

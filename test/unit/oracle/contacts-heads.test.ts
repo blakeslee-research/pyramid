@@ -260,7 +260,8 @@ const CONTACTS_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   'src/core/address.ts': 'a6d9c4dd952c4395fc52692422b5115b09a53e344c862fc51e5668ad37873cea',
   // S2 fix pass (A-3): a CALENDAR_WRITE_SHARED that is present but blank is now a legacy ceiling of nobody (legacyCeilings only);
   // calendarWriteShared, which the copies' world reads, is built exactly as before.
-  'src/core/config.ts': 'b96db7cb522b82e3548b485d5f07cdca4b09d9fec3d76a463b5828abf3ead405',
+  // F1: changed in one comment only (what PANEL_SETTINGS=off keeps); every line of code is the same.
+  'src/core/config.ts': 'c4582d3784e274f479993a38d185fed1af1e6f54c1530d812bcec1a1b23ab106',
   'src/core/content.ts': 'c520ced6e58ec853a64882e0b9d27789a21104f03d295d103a53677703b1ede7',
   'src/core/crypto.ts': '2938e15652e87d3a89756388fab42aa4574144f18676cf2eaf68a46198699224',
   'src/core/errors.ts': '2f0f5a04c72e78cb5e5ccd08af27d1594b1dceebb42e60bbf580271484cc3388',

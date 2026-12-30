@@ -156,15 +156,17 @@ export const graphMail = defineConnectorDecl({
   //  - mail_get: the metadata, the parent folder's name, the raw read (tried when the size is unknown or at most 4 MiB;
   //    too large → the large path), the structured form and the attachment list: 5;
   //  - mail_get_attachment: the metadata, the parent folder's name and the raw read: 3.
-  // The read maximum is 66. S2's writes raise the ceiling to 240, the most one write call can legitimately send:
+  // The read maximum is 66. The writes raise the ceiling to 290, the most one write call can legitimately send:
   //  - mail_update / remove (at most LIMITS.mailUpdateMaxIds = 50 ids): a fresh listing (66, and the Outbox read of a
   //    write's fresh listing: 67) and a destination resolved by path (the walk, 60, its six well-known reads for the role
-  //    hints and the Outbox read: 67), then per id one PATCH and one move: 2 × 50 = 100; 67 + 67 + 100 = 234, plus 6 spare
-  //    role reads (trash, archive, drafts, sent) = 240;
+  //    hints and the Outbox read: 67); under the owner's mail filter, one read per id before the first write (describe,
+  //    route message-meta): 50; then per id one PATCH and one move: 2 × 50 = 100; 67 + 67 + 50 + 100 = 284, plus 6 spare
+  //    role reads (trash, archive, drafts, sent) = 290;
   //  - mail_draft: the original of a reply (1), the Drafts role read (1), the draft (1).
-  // The send itself is the core recipe and never passes through these handles. The vault's own refresh and single retry
-  // happen below the handle and are not counted.
-  limits: { concurrency: 7, requestMs: 20_000, maxResponseBytes: 4_194_304, requestsPerCall: 240 },
+  // A filtered search refills only as many pages as fit below the ceiling (src/gateway/mail-filter/missing.ts). The send
+  // itself is the core recipe and never passes through these handles. The vault's own refresh and single retry happen
+  // below the handle and are not counted.
+  limits: { concurrency: 7, requestMs: 20_000, maxResponseBytes: 4_194_304, requestsPerCall: 290 },
   // The core send recipe (create a draft, then send it) and the server's own sent copy (Graph keeps one in Sent Items).
   send: 'graph-sendmail',
   sentCopy: 'server',

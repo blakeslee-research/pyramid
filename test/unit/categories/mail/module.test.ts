@@ -9,7 +9,8 @@ import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import {
   MAIL_CAPABILITIES, MAIL_DTO, MAIL_FOLDER_ROLES, MAIL_ROLES, MailAppendedDto, MailContainerDto, MailContainerListDto, MailEnvelopeDto, MailFetchedDto,
-  MailFlagsDto, MailPositionDto, MailSearchPageDto, MailUpdateOutcomeDto, MailUpdateResultDto, ThreadRefDto, type MailConnector, type MailRole,
+  MailDescribeDto, MailFlagsDto, MailPositionDto, MailSearchPageDto, MailUpdateOutcomeDto, MailUpdateResultDto, ThreadRefDto, type MailConnector,
+  type MailRole,
 } from '../../../../src/categories/mail/dto';
 import {
   holdsRole, isDraftsFolder, isProtectedFolder, isTrashFolder, MAIL_PROTECTED_FOLDER_ROLES, mailHooks,
@@ -40,6 +41,7 @@ const SAMPLE: ReadonlyMap<z.ZodType, () => unknown> = new Map<z.ZodType, () => u
   [MailFetchedDto, () => ({ mode: 'original', bytes: new Uint8Array([65]), sizeBytes: 1 })],
   [MailUpdateResultDto, () => ({ local: 'SU5CT1g.7.5', ok: true, newLocal: null, error: null })],
   [MailUpdateOutcomeDto, () => ({ results: [], firstFatal: null })], [MailAppendedDto, () => ({ local: null })], [ThreadRefDto, () => null],
+  [MailDescribeDto, () => ({ items: [{ local: 'SU5CT1g.7.5', found: true, envelope: envelope() }, { local: 'SU5CT1g.7.6', found: false, error: 'not_found' }] })],
 ]);
 
 describe('mail module: shape', () => {
@@ -89,7 +91,7 @@ describe('mail module: shape', () => {
   });
 
   it('the connector method table: one row per MailConnector method, with its op, schema, optional flag and capability', () => {
-    expect(Object.keys(MAIL_CONNECTOR_METHODS)).toEqual(['listContainers', 'resolveContainer', 'search', 'fetchMessage', 'update', 'saveDraft', 'saveSentCopy', 'threadRef']);
+    expect(Object.keys(MAIL_CONNECTOR_METHODS)).toEqual(['listContainers', 'resolveContainer', 'search', 'fetchMessage', 'update', 'saveDraft', 'saveSentCopy', 'threadRef', 'describe']);
     expect(MAIL_CONNECTOR_METHODS).toEqual({
       listContainers: { op: 'read', output: MailContainerListDto, optional: false },
       resolveContainer: { op: 'read', output: MailContainerDto, optional: false },
@@ -99,6 +101,7 @@ describe('mail module: shape', () => {
       saveDraft: { op: 'write', output: MailAppendedDto, optional: true, requires: 'mail.draft' },
       saveSentCopy: { op: 'write', output: MailAppendedDto, optional: true, requires: 'mail.sentCopy.client' },
       threadRef: { op: 'read', output: ThreadRefDto, optional: true },
+      describe: { op: 'read', output: MailDescribeDto, optional: true },
     });
     const schemas = new Set(Object.values(MAIL_DTO));
     for (const row of Object.values(MAIL_CONNECTOR_METHODS)) expect(schemas.has(row.output)).toBe(true);
@@ -246,9 +249,11 @@ describe('mail category: its importers outside the category, and what of it the 
       'src/categories/contacts/entry': ['src/gateway/tools.ts'], // D6c: the facade shim src/contacts/service.ts is deleted,
       'src/categories/contacts/tools': ['src/gateway/tool-catalog.ts', 'src/gateway/tools.ts', 'src/mcp/server.ts'], // D6b stage 2: + server.ts (the composed instructions); S3: + tool-catalog.ts (as for calendar)
       // The data model: the call context validates connector errors with it; the registry and the three mail connectors'
-      // code (IMAP, Graph, Gmail) use its types only.
+      // code (IMAP, Graph, Gmail) use its types only, and so do the four files of the mail filter's core that judge or
+      // answer in the model's terms.
       'src/categories/mail/dto': ['src/connectors/_template/index.ts (type)', 'src/connectors/gmail-mail/index.ts (type)', 'src/connectors/graph-mail/index.ts (type)', 'src/connectors/imap/index.ts (type)',
-        'src/gateway/call-context.ts', 'src/gateway/call-context.ts (type)', 'src/gateway/registry.ts (type)'],
+        'src/gateway/call-context.ts', 'src/gateway/call-context.ts (type)', 'src/gateway/mail-filter/enforce.ts (type)', 'src/gateway/mail-filter/facts.ts (type)',
+        'src/gateway/mail-filter/missing.ts (type)', 'src/gateway/mail-filter/types.ts (type)', 'src/gateway/registry.ts (type)'],
       // The module: only the registry's CATEGORIES table.
       'src/categories/mail/module': ['src/gateway/registry.ts'],
       // S2: the REST call entry hands the operations its binding facts (MailRestBinding: upstream and sentCopy); a type only.
@@ -258,8 +263,9 @@ describe('mail category: its importers outside the category, and what of it the 
       // the three facades' re-export shims; the tool specs by the tool layer and by the old tool module's helper re-export.
       'src/categories/mail/entry': ['src/gateway/tools.ts'], // D6c: the three facade shims (src/linked/{gmail,graph}.ts, src/mail/service.ts) are deleted,
       'src/categories/mail/tools': ['src/gateway/tool-catalog.ts', 'src/gateway/tools.ts', 'src/mcp/server.ts'], // D6b stage 2: + server.ts (the composed instructions); D6c: src/mcp/tools/mail.ts is deleted; S3: + tool-catalog.ts (as for calendar)
-      // The IMAP local-id codec: the gateway's id decoder and the IMAP connector.
-      [LOCAL_ID]: ['src/connectors/imap/index.ts', 'src/gateway/ids.ts'],
+      // The IMAP local-id codec: the gateway's id decoder, the IMAP connector, and the mail filter (which mailbox an id
+      // names, and the description of a folder that is not listed).
+      [LOCAL_ID]: ['src/connectors/imap/index.ts', 'src/gateway/ids.ts', 'src/gateway/mail-filter/enforce.ts', 'src/gateway/mail-filter/missing.ts'],
     });
     const live = valueImportClosure(SRC_FILES, 'src/index.ts').modules;
     expect(live.size).toBeGreaterThan(50);
@@ -308,7 +314,7 @@ describe('mail conformance cases: test material, out of the Worker bundle', () =
 
 /** Every method and field name of the interface (methods, what the category passes in, what a connector returns). */
 const INTERFACE_NAMES: readonly string[] = [
-  'listContainers', 'resolveContainer', 'search', 'fetchMessage', 'update', 'saveDraft', 'saveSentCopy', 'threadRef',
+  'listContainers', 'resolveContainer', 'search', 'fetchMessage', 'update', 'saveDraft', 'saveSentCopy', 'threadRef', 'describe', 'snippets', 'found',
   'fresh', 'counts', 'role', 'ref', 'field', 'local', 'container', 'from', 'to', 'subject', 'text', 'since', 'before', 'unreadOnly', 'flaggedOnly',
   'includeSnippets', 'timeZone', 'limit', 'position', 'mode', 'markRead', 'flagged', 'moveTo', 'destinations',
   'name', 'fullName', 'path', 'kind', 'roleHints', 'selectable', 'messages', 'unseen', 'containers', 'containerName', 'receivedAt', 'flags', 'seen',
@@ -319,8 +325,8 @@ const INTERFACE_NAMES: readonly string[] = [
 /** A connector implementing every MailConnector method with trivial bodies, written as the IMAP connector would be. */
 const SKELETON = String.raw`import type { ComposedMessage, ConnectorHandles, LocalId } from '../../gateway/contract';
 import type {
-  MailAppendOptions, MailChange, MailConnector, MailContainerDto, MailContainerRef, MailEnvelopeDto, MailFetchOptions, MailListOptions,
-  MailPageRequest, MailQuery, MailUpdateOptions, MailUpdateResultDto,
+  MailAppendOptions, MailChange, MailConnector, MailContainerDto, MailContainerRef, MailDescribeItemDto, MailDescribeOptions, MailEnvelopeDto,
+  MailFetchOptions, MailListOptions, MailPageRequest, MailQuery, MailUpdateOptions, MailUpdateResultDto,
 } from '../../categories/mail/dto';
 import { asLocal, BridgeError } from '../../gateway/kit';
 import {
@@ -436,6 +442,18 @@ export function create(h: ConnectorHandles<unknown>): MailConnector {
       return { local: a === null ? null : packMessageLocal(name, a.uidValidity, a.uid) as LocalId | null };
     }),
     threadRef: async (id: LocalId) => (id.length > 0 ? null : null),
+    describe: async (ids: readonly LocalId[], o: MailDescribeOptions) => imap('read', async (s) => {
+      const items: MailDescribeItemDto[] = [];
+      for (const id of ids) {
+        const ref = unpackMessageLocal(id);
+        if (ref === null) throw new BridgeError('internal');
+        const sel = await s.examine(ref.mailbox, { expectUidValidity: ref.uidValidity });
+        const sums = await s.fetchSummaries([ref.uid], o.snippets ? { snippetBytes: 16384 } : {});
+        const m = sums.at(0);
+        items.push(m === undefined ? { local: id, found: false, error: 'not_found' } : { local: id, found: true, envelope: envelopeOf(sel.name, sel.uidValidity, m.uid, m.header) });
+      }
+      return { items };
+    }),
   };
 }
 `;

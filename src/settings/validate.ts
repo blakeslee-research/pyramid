@@ -4,7 +4,7 @@
 //  - a present section whose `minReader` is above CODE_SETTINGS_VERSION, or whose wrapper or items fail their schema, gets
 //    its fail-closed default and one `settings_section_unreadable` problem naming the section;
 //  - a document that is not a version-1 document at all fails closed in every section (`settings_doc_invalid`), `tools`
-//    included (S3).
+//    (S3) and `mailFilter` included.
 // Inside a readable `accounts` section, an account naming an app the `apps` view does not hold is dropped on its own
 // (`account_app_unknown`): it could not sign in or call anything anyway, and dropping it only narrows.
 // NEVER THROWS: any internal failure is the all-fail-closed result. Problems carry codes and identifiers, never values.
@@ -20,8 +20,10 @@
 // (`tool_text_dropped{tool}`), a preset is dropped (`preset_dropped{preset}`). The panel lists both (droppedTools).
 // S3 fix pass (A-5): a section whose shell is valid but whose `items` is null or absent is unreadable like any other (one
 // `settings_section_unreadable`), never silently fail-closed without a problem, nor read as missing.
-// S3 fix pass (S-a): the view's `mailFilterPresent` says whether the stored document has an own `mailFilter` section
-// (a later step's; never parsed here); true whenever this cannot be known (the document is not a version-1 document).
+// The `mailFilter` section (src/settings/mail-filter-doc.ts): missing is null (no filter); anything that fails its strict
+// parse, a bound or `minReader` > 1 makes the WHOLE section unreadable, `{state:'unreadable', cause:'section'}` with one
+// `settings_section_unreadable{section:'mailFilter'}`. No entry is ever dropped on its own: a dropped block rule would show
+// mail the owner hid. A document that is not a version-1 document counts as holding an unreadable filter.
 // The only gateway module this file imports is src/gateway/tool-catalog.ts, and only its function presetProblem, called
 // at validation time, never at load (the catalogue reads the tool specs lazily).
 import { presetProblem } from '../gateway/tool-catalog';
@@ -32,6 +34,7 @@ import {
   type AccountSwitches, type PanelAccount, type PanelApp, type PanelDoc, type PanelPolicy, type SectionName,
   type SettingsProblem, type SettingsView,
 } from './doc';
+import { UNREADABLE_SETTINGS, parseMailFilterSection } from './mail-filter-doc';
 import {
   isCategoryToolName, MAX_TOOLS_SECTION_BYTES, parseToolsItems, toolsViewOf, type ToolsDrops, type ToolsItems, type ToolsView,
 } from './tools-doc';
@@ -67,11 +70,10 @@ function invalidDoc(): ValidatedDoc {
 }
 
 /**
- * The view with each section in `present` at its fail-closed default and the others missing. `mailFilterPresent` is
- * whether the document that view stands for has a `mailFilter` section: true (the fail-closed answer) unless the caller
- * knows it has none.
+ * The view with each section in `present` at its fail-closed default and the others missing. `cause` is why the mail filter,
+ * when it is one of them, cannot be applied: 'section' (the default), or 'settings' when the store did not answer.
  */
-export function failClosedFor(present: Iterable<SectionName>, mailFilterPresent = true): SettingsView {
+export function failClosedFor(present: Iterable<SectionName>, cause: 'section' | 'settings' = 'section'): SettingsView {
   const p = new Set(present);
   return Object.freeze({
     apps: p.has('apps') ? FAIL_CLOSED.apps : null,
@@ -79,7 +81,7 @@ export function failClosedFor(present: Iterable<SectionName>, mailFilterPresent 
     icloud: p.has('icloud') ? FAIL_CLOSED.icloud : null,
     policy: p.has('policy') ? FAIL_CLOSED.policy : null,
     tools: p.has('tools') ? FAIL_CLOSED.tools : null,
-    mailFilterPresent: mailFilterPresent !== false,
+    mailFilter: p.has('mailFilter') ? (cause === 'settings' ? UNREADABLE_SETTINGS : FAIL_CLOSED.mailFilter) : null,
   });
 }
 
@@ -249,10 +251,16 @@ export function validateDoc(raw: unknown): ValidatedDoc {
       tools = parsed ?? FAIL_CLOSED.tools;
     }
 
-    // S-a: an own `mailFilter` section, whatever its content (this code never parses it; the unknown-section rule applies).
-    const mailFilterPresent = Object.hasOwn(sections, 'mailFilter');
-    const view: SettingsView = apps === null && accounts === null && icloud === null && policy === null && tools === null && !mailFilterPresent
-      ? EMPTY_VIEW : deepFreeze({ apps, accounts, icloud, policy, tools, mailFilterPresent });
+    let mailFilter: SettingsView['mailFilter'] = null;
+    const filterItems = itemsOf('mailFilter');
+    if (filterItems !== undefined) {
+      const parsed = filterItems === null ? null : parseMailFilterSection(sections.mailFilter, filterItems);
+      if (parsed === null && filterItems !== null) unreadable('mailFilter');
+      mailFilter = parsed ?? FAIL_CLOSED.mailFilter;
+    }
+
+    const view: SettingsView = apps === null && accounts === null && icloud === null && policy === null && tools === null && mailFilter === null
+      ? EMPTY_VIEW : deepFreeze({ apps, accounts, icloud, policy, tools, mailFilter });
     return { doc: deepFreeze(raw as unknown as PanelDoc), view, problems: Object.freeze(problems), present };
   } catch {
     return invalidDoc();

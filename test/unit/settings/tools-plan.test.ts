@@ -553,8 +553,8 @@ describe('S3 fix pass A-4 at plan time, and A-5', () => {
   });
 });
 
-describe('S3 fix pass S-a: a mailFilter section is kept verbatim and any change to it is widening', () => {
-  it('kept by a tools edit; added, changed or removed: widen', async () => {
+describe('a mailFilter section this code cannot read is kept verbatim and any change to it is widening', () => {
+  it('kept by a tools edit, which stays narrow; added, changed or removed: widen', async () => {
     const doc = { v: 1, sections: { mailFilter: { minReader: 2, items: { rules: ['x'] } } } } as unknown as PanelDoc;
     const r = await ok(doc, set('mail_send', { hidden: true }));
     expect(r.next.sections.mailFilter).toEqual({ minReader: 2, items: { rules: ['x'] } });

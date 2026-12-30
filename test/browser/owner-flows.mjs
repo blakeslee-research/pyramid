@@ -2,8 +2,9 @@
 //
 // Drives headless Chromium with a CDP virtual authenticator against `wrangler dev` (start-worker.sh) and covers:
 // first-time setup (resident key required; a non-discoverable authenticator cannot enroll), sign-out/sign-in with
-// discoverable credentials, the owner panel's eight pages (Overview, Accounts, Provider apps, Policy, Tools, Changes, Activity,
-// Security, reached through its navigation, and the activity filter), the S2 settings flow (a provider app, an account,
+// discoverable credentials, the owner panel's nine pages (Overview, Accounts, Provider apps, Policy, Tools, Mail filter, Changes,
+// Activity, Security, reached through its navigation, and the activity filter), the mail filter (a rule, a category, the AI
+// switch, the test box, the counts, and tool calls that no longer see the caught message), the S2 settings flow (a provider app, an account,
 // switches off and on, the allowlist, the change log and undo: restricting changes without the passkey, widening ones with
 // a step-up), the S3 tools (the Tools page, hide without and rename with the passkey, a hostile description shown as text,
 // restore, a preset built through the form with the preview checked, the guided "send only to certain people" flow, what the
@@ -19,7 +20,7 @@
 //
 // Expects a FRESH Worker state (setup not yet completed): start-worker.sh with an empty $WORK/state.
 import { createHash, randomBytes } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import https from 'node:https';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -58,6 +59,8 @@ if (!SETUP_TOKEN) throw new Error(`no SETUP_TOKEN in ${WORK}/bridge.env`);
 const HAS_LINK_KEY = /^LINKED_TOKEN_KEY=.+$/m.test(envFile);
 // A throwaway client secret, typed into the Provider apps form: it must never appear in any page afterwards.
 const APP_SECRET = `GOCSPX-${randomBytes(18).toString('base64url')}`;
+// The page dumps (OWNER_FLOWS_DUMP, optional) go into a directory that need not exist yet.
+if (process.env.OWNER_FLOWS_DUMP) mkdirSync(process.env.OWNER_FLOWS_DUMP, { recursive: true });
 
 // ----------------------------------------------------------------------------------------------- reporting
 const results = [];
@@ -258,7 +261,7 @@ const dd = (label) => page.locator(`dt:text-is("${label}") + dd`);
 // The owner panel's pages (src/auth/pages/layout.ts OWNER_SECTIONS): where each owner action's form lives.
 const PANEL = {
   overview: '/owner', accounts: '/owner/accounts', apps: '/owner/apps', policy: '/owner/policy', tools: '/owner/tools', changes: '/owner/changes',
-  activity: '/owner/activity', security: '/owner/security',
+  activity: '/owner/activity', security: '/owner/security', mailFilter: '/owner/mail-filter',
 };
 const tab = (label) => page.locator(`nav.tabs a:text-is("${label}")`);
 /** The text of the Overview's "Connect Claude" tile: its state and detail ("Armed until …" / "Not armed No connection …"). */
@@ -436,14 +439,14 @@ try {
   await budget(16);
   await goto(PANEL.overview);
   const tabs = await page.locator('nav.tabs a').evaluateAll((as) => as.map((a) => ({ text: a.textContent, href: a.getAttribute('href'), current: a.getAttribute('aria-current') })));
-  check('the navigation lists Overview, Accounts, Provider apps, Policy, Tools, Changes, Activity and Security in that order, Overview marked as the current page',
+  check('the navigation lists Overview, Accounts, Provider apps, Policy, Tools, Mail filter, Changes, Activity and Security in that order, Overview marked as the current page',
     JSON.stringify(tabs.map((t) => [t.text, t.href])) === JSON.stringify([['Overview', '/owner'], ['Accounts', '/owner/accounts'], ['Provider apps', '/owner/apps'],
-      ['Policy', '/owner/policy'], ['Tools', '/owner/tools'], ['Changes', '/owner/changes'], ['Activity', '/owner/activity'], ['Security', '/owner/security']])
+      ['Policy', '/owner/policy'], ['Tools', '/owner/tools'], ['Mail filter', '/owner/mail-filter'], ['Changes', '/owner/changes'], ['Activity', '/owner/activity'], ['Security', '/owner/security']])
       && tabs.filter((t) => t.current === 'page').map((t) => t.text).join() === 'Overview', tabs);
   check('Overview: the accounts tile counts the one configured account and reads as a sentence ("1 account: N working")',
     /1 account: \d+ working/.test(((await page.locator('#tile-accounts').textContent()) ?? '').replace(/\s+/g, ' ')), await page.locator('#tile-accounts').textContent());
   for (const [label, href] of [['Accounts', PANEL.accounts], ['Provider apps', PANEL.apps], ['Policy', PANEL.policy], ['Tools', PANEL.tools],
-    ['Changes', PANEL.changes], ['Activity', PANEL.activity], ['Security', PANEL.security], ['Overview', PANEL.overview]]) {
+    ['Mail filter', PANEL.mailFilter], ['Changes', PANEL.changes], ['Activity', PANEL.activity], ['Security', PANEL.security], ['Overview', PANEL.overview]]) {
     await tab(label).click();
     await page.waitForURL(`${ORIGIN}${href}`);
     check(`${label}: reached through the navigation, titled ${label}, marked as the current page`,
@@ -903,6 +906,141 @@ try {
     changeTexts.some((t) => t.includes('Preset send_to_accountant added (based on mail_send)')) && changeTexts.some((t) => t.includes('Tool mail_send hidden'))
       && changeTexts.some((t) => t.includes('Tool mail_search renamed to search_mail')) && !changeTexts.some((t) => t.includes('window.__pwned')),
     changeTexts.slice(0, 8));
+
+  // ============================================================================================ 3h. the mail filter (F1)
+  // What mail Claude can see. A block rule, a category and AI on only restrict (no passkey); removing a rule or the whole filter lets
+  // Claude see more (passkey). This local Worker has no Workers AI binding, so the page says so and the AI never answers. The tool
+  // calls go through start-worker.sh's check route: the Worker's own MCP handler and store, with a scripted mail server.
+  step('3h. Mail filter: the page, a rule added without and removed with the passkey, a category, the AI switch, the test box, the counts, and tool calls that do not see the message');
+  /** One tool call through the local Worker (POST /__check/mail). */
+  const mailTool = async (name, args = {}) => {
+    const res = await api('POST', '/__check/mail', { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, args }), count: false });
+    const result = json(res)?.result;
+    const text = result?.content?.[0]?.text ?? res.text;
+    let doc = null;
+    try { doc = JSON.parse(text); } catch { doc = null; }
+    return { status: res.status, isError: result?.isError === true, doc, text };
+  };
+  const subjectsOf = (answer) => (answer.doc?.result?.items ?? []).map((m) => m.subject.text).sort();
+  const BOTH = JSON.stringify(['Lunch on Friday?', 'Your monthly letter']);
+  const unfiltered = await mailTool('mail_search', { folder: 'inbox' });
+  must('before any filter, a mail search through the local Worker lists both seeded messages (start-worker.sh serves the scripted mail)',
+    !unfiltered.isError && JSON.stringify(subjectsOf(unfiltered)) === BOTH, unfiltered.text.slice(0, 300));
+  const hiddenId = unfiltered.doc.result.items.find((m) => m.subject.text === 'Your monthly letter').id;
+
+  await budget(20);
+  await goto(PANEL.overview);
+  await tab('Mail filter').click();
+  await page.waitForURL(`${ORIGIN}${PANEL.mailFilter}`);
+  check('Mail filter: reached through the navigation; says no filter is set up, what a caught message means and what the filter cannot promise; the iCloud account is listed',
+    (await page.locator('h1').textContent()) === 'Mail filter' && (await page.locator('#filter-state[data-state="none"]').count()) === 1
+      && (await page.locator('#filter-caught').count()) === 1 && (await page.locator('#filter-limits').count()) === 1
+      && (await page.locator('[data-summary="icloud"]').count()) === 1 && (await page.locator('#test-form').count()) === 1, page.url());
+  await dumpPage('mail-filter-empty');
+
+  const DEFAULTS = `${PANEL.mailFilter}?account=*`;
+  const applied = `${DEFAULTS}&notice=settings-applied`;
+  await goto(DEFAULTS);
+  await page.selectOption('#rule-add select[name="kind"]', 'domain');
+  await page.fill('#rule-add input[name="value"]', 'not a domain');
+  expectHttpErrors = true; // the refused form is answered 422; the browser logs it as a console error
+  await page.click('#rule-add button[type="submit"]');
+  await page.waitForSelector('#plan-refused');
+  expectHttpErrors = false;
+  check('a value that is not a domain is refused in plain words and nothing changes', ((await page.locator('#plan-refused').textContent()) ?? '').includes('That is not a domain'),
+    await page.locator('#plan-refused').textContent());
+
+  await budget(16);
+  await goto(DEFAULTS);
+  await page.selectOption('#rule-add select[name="kind"]', 'domain');
+  await page.fill('#rule-add input[name="value"]', 'bank.example');
+  await page.selectOption('#rule-add select[name="effect"]', 'block');
+  await page.click('#rule-add button[type="submit"]');
+  await page.waitForURL(planUrl);
+  check('adding a block rule only restricts: no passkey', (await direction()) === 'narrow' && (await page.locator('#confirm-change[data-stepup]').count()) === 0, await direction());
+  await dumpPage('confirm-mail-rule');
+  await confirmPlan(applied);
+  check('the rule is listed with its value and a Remove button',
+    (await page.locator('#rules li[data-rule="0"] code').textContent()) === 'bank.example' && (await page.locator('#rules li[data-rule="0"] button').count()) === 1);
+
+  await page.click('#categories li[data-category="financial"] button');
+  await page.waitForURL(planUrl);
+  check('ticking a category only restricts: no passkey', (await direction()) === 'narrow' && (await page.locator('#confirm-change[data-stepup]').count()) === 0, await direction());
+  await confirmPlan(applied);
+  check('the category shows as ticked', (await page.locator('#categories li[data-category="financial"]').getAttribute('data-on')) === '1');
+
+  /** Fills and submits the test box; the headline of its answer. */
+  async function testBox(from, subject) {
+    await budget(8);
+    await goto(DEFAULTS);
+    await page.selectOption('#test-form select[name="account"]', 'icloud');
+    await page.fill('#test-form input[name="from"]', from);
+    await page.fill('#test-form input[name="subject"]', subject);
+    await page.click('#test-form button[type="submit"]');
+    await page.waitForSelector('#test-result');
+    return ((await page.locator('#test-result strong').textContent()) ?? '').trim();
+  }
+  const byRule = await testBox('Teller <teller@bank.example>', 'Hello');
+  check('test box: a sender the rule names would be hidden, and the answer says which rule', byRule === 'Would be hidden: rule 1 (domain bank.example)', byRule);
+  const byCategory = await testBox('news@shop.example', 'Your bank statement is ready');
+  check('test box: words of a ticked category would be hidden, and the answer says which category', byCategory.startsWith('Would be hidden: category Financial'), byCategory);
+  const shownVerdict = await testBox('ann@friends.example', 'Lunch on Friday?');
+  check('test box: an ordinary message would be shown', shownVerdict === 'Would be shown', shownVerdict);
+  await dumpPage('mail-filter-test-box');
+
+  const filtered = await mailTool('mail_search', { folder: 'inbox' });
+  check('with the rule in place a mail search does not list the message at all', !filtered.isError && JSON.stringify(subjectsOf(filtered)) === JSON.stringify(['Lunch on Friday?'])
+    && filtered.doc.result.partial === false && !filtered.text.includes('bank.example') && !filtered.text.includes('Your monthly letter'), filtered.text.slice(0, 300));
+  const opened = await mailTool('mail_get', { id: hiddenId });
+  check('opening the hidden message by its old id answers as a message that does not exist', opened.isError && opened.doc?.error?.code === 'not_found', opened.text.slice(0, 200));
+  const folders = await mailTool('mail_list_folders');
+  check('the folder list of a filtered account gives no message counts', !folders.isError && folders.doc.result.items.length > 0
+    && folders.doc.result.items.every((f) => f.messages === null && f.unseen === null), folders.text.slice(0, 200));
+  const accountRows = await mailTool('account_info');
+  check('account_info says that a mail filter applies to the account, and nothing about what it catches',
+    accountRows.doc?.result?.accounts?.find((x) => x.account === 'icloud')?.mailFilter === true && !accountRows.text.includes('bank.example'), accountRows.text.slice(0, 300));
+
+  await budget(8);
+  await goto(DEFAULTS);
+  const withheld = ((await page.locator('[data-withheld="icloud"]').textContent()) ?? '').trim();
+  const aiUsed = ((await page.locator('[data-ai-used="icloud"]').textContent()) ?? '').trim();
+  const usage = ((await page.locator('#ai-usage').textContent()) ?? '').replace(/\s+/g, ' ');
+  check('the counts: mail was withheld from this account today, no AI check was made, and the daily budgets are shown (2,000, and 100 for the test box)',
+    Number(withheld.replace(/,/g, '')) > 0 && aiUsed === '0' && usage.includes('0 of 2,000') && usage.includes('0 of 100'), { withheld, aiUsed, usage });
+  const privacy = (await page.locator('#privacy-statement').textContent()) ?? '';
+  const notConnected = (await page.locator('#ai-not-connected-here').textContent()) ?? '';
+  check('the AI switch stands beside the privacy statement, and says before it is turned on that Workers AI is not connected and which line to add',
+    privacy.startsWith('With AI checking on, Pyramid sends mail text to Cloudflare Workers AI') && privacy.includes('never through an AI Gateway') && privacy.includes('a fingerprint of the text, not the text')
+      && notConnected.includes('Workers AI is not connected. Before you turn AI checking on') && notConnected.includes('"ai": { "binding": "AI" },')
+      && (await page.locator('#ai-not-connected').count()) === 0, notConnected.slice(0, 200));
+  await page.click('button:text-is("Turn AI checking on")');
+  await page.waitForURL(planUrl);
+  check('turning AI checking on only restricts: no passkey', (await direction()) === 'narrow', await direction());
+  await confirmPlan(applied);
+  check('AI checking shows as on, with the note that unjudged mail stays hidden beside the switch and at the top of the page',
+    (await page.locator('#ai-state').getAttribute('data-ai')) === 'on' && ((await page.locator('#ai-not-connected-here').textContent()) ?? '').includes('stays hidden')
+      && ((await page.locator('#ai-not-connected').textContent()) ?? '').includes('Workers AI is not connected'));
+  await dumpPage('mail-filter-ai-on');
+  const unchecked = await testBox('ann@friends.example', 'Lunch on Friday?');
+  check('test box: a message only the AI could judge says it could not be checked', unchecked === 'Could not be checked: Workers AI is not connected.', unchecked);
+  const unjudged = await mailTool('mail_search', { folder: 'inbox' });
+  check('a mail search then hides what the AI would have to judge and says that something could not be checked',
+    !unjudged.isError && subjectsOf(unjudged).length === 0 && unjudged.doc.result.partial === true
+      && unjudged.doc.result.sources.some((s) => s.reason === 'mail_filter_unavailable'), unjudged.text.slice(0, 300));
+
+  await budget(16);
+  await goto(DEFAULTS);
+  await page.click('#rules li[data-rule="0"] button');
+  await page.waitForURL(planUrl);
+  check('removing a block rule could show Claude more: the passkey', (await direction()) === 'widen' && (await page.locator('#confirm-change[data-stepup]').count()) === 1, await direction());
+  await confirmPlan(applied);
+  check('after the passkey the rule is gone', (await page.locator('#rules li[data-rule]').count()) === 0);
+  await page.click('button:text-is("Remove the whole mail filter")');
+  await page.waitForURL(planUrl);
+  check('removing the whole filter needs the passkey', (await direction()) === 'widen' && (await page.locator('#confirm-change[data-stepup]').count()) === 1, await direction());
+  await confirmPlan('/owner/mail-filter?notice=settings-applied');
+  const afterOff = await mailTool('mail_search', { folder: 'inbox' });
+  check('with the filter removed both messages are there again', !afterOff.isError && JSON.stringify(subjectsOf(afterOff)) === BOTH, afterOff.text.slice(0, 300));
 
   // ============================================================================================ 5a. unarmed authorize
   step('5a. NEG authorize without arming');

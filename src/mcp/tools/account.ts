@@ -9,7 +9,8 @@
 // or null), `provider` ('google' | 'microsoft') and, when the stored sign-in allows more than the account's switches,
 // `signInAllowsMore: true` (owner decision: allowed and reported; every call is still held to the switches). Its usage is
 // the `account:<id>` scope (counters `<action>@a:<id>`), as for every account. Never a scope string, an id or a secret.
-// An iCloud row is unchanged.
+// An iCloud row is unchanged. Any mail account's row ends with `mailFilter: true` when the owner's mail filter applies to it
+// (without a stored filter no row changes): that a filter exists, never what it catches.
 import type { McpServer } from '@modelcontextprotocol/server';
 import type { z } from 'zod';
 import { LEGACY_ACCOUNT } from '../../config/binding-policy';
@@ -24,6 +25,7 @@ import {
 import type { AccountId } from '../../gateway/contract';
 import { encodeGlobalId } from '../../gateway/ids';
 import { toolSurface, type SurfaceEntry } from '../../gateway/surface';
+import { accountFilter } from '../../settings/mail-filter-doc';
 import { quotaKeyFor, type StateQuotaAction } from '../../state/state-keys';
 import { AccountsListInput, EmptyInput } from '../schemas';
 import { READ_ONLY, registerBridgeTool, SERVER_INSTRUCTIONS, type BridgeAnnotations, type ToolDeps } from '../server';
@@ -113,6 +115,13 @@ function limitsByScope(model: GatewayConfig | null, accounts: readonly AccountId
 /** The counter key of `action` on `scope` (bare for account:icloud, exactly today's keys). */
 function usageKey(scope: string, action: StateQuotaAction): DailyQuotaKey | ScopedDailyQuotaKey {
   return quotaKeyFor(scope as CapScope, action) as DailyQuotaKey | ScopedDailyQuotaKey;
+}
+
+/** Whether a stored mail filter applies to the account (one this code cannot read applies to every account). Settings that
+ *  could not be read say nothing of a filter. */
+function mailFiltered(t: ToolDeps, account: AccountId): boolean {
+  const f = accountFilter(t.deps.mailFilter?.view ?? null, account);
+  return f.state === 'on' || (f.state === 'unreadable' && f.cause === 'section');
 }
 
 async function accountInfo(t: ToolDeps, grant: GrantView): Promise<unknown> {
@@ -214,6 +223,7 @@ async function accountInfo(t: ToolDeps, grant: GrantView): Promise<unknown> {
       row.provider = rest === null ? null : rest.provider;
       if (rest !== null && rest.overScoped) row.signInAllowsMore = true;
     }
+    if (mailFiltered(t, a) && mine.some((b) => b.category === 'mail')) row.mailFilter = true;
     return row;
   });
 

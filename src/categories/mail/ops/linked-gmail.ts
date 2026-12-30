@@ -43,8 +43,9 @@ const badCursor = (): never => { throw new BridgeError('invalid_input', { field:
  */
 export async function listGmailFolders(conn: Checked<MailConnector>, containers = false): Promise<MailFolder[] | MailFolderOut[]> {
   const list = await conn.listContainers({ counts: true });
-  const today = presentGmailFolders(list);   // today's shape check (All Mail last, a role from the six): internal when it does not hold
-  return containers ? presentContainerList(list, (c) => c.local) : today;
+  // The tool layer's form first: the owner's mail filter may hide All Mail, which the shape check below requires.
+  if (containers) return presentContainerList(list, (c) => c.local);
+  return presentGmailFolders(list);   // today's shape check (All Mail last, a role from the six): internal when it does not hold
 }
 
 /**

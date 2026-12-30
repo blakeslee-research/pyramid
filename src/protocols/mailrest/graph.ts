@@ -36,6 +36,8 @@ export const FOLDER_DEPTH_MAX = 6;
 const SIZE_PROP = "Integer 0x0E08";
 export const SIZE_EXPAND = `$expand=singleValueExtendedProperties(${encodeURIComponent(`$filter=id eq '${SIZE_PROP}'`)})`;
 export const LIST_SELECT = '$select=id,receivedDateTime,from,toRecipients,ccRecipients,subject,bodyPreview,isRead,isDraft,flag,hasAttachments';
+/** The describe read's select (followed by SIZE_EXPAND): the message list's fields and the parent folder. */
+export const DESCRIBE_SELECT = `${LIST_SELECT},parentFolderId`;
 export const FOLDER_SELECT = '$select=id,displayName,totalItemCount,unreadItemCount,childFolderCount';
 /** The well-known read's query. */
 export const WELL_KNOWN_SELECT = '$select=id,displayName';
@@ -133,6 +135,10 @@ export function folderGetPath(folderId: string): string {
 export function messageMetaPath(gid: string): string {
   return `/v1.0/me/messages/${enc(gid)}?${META_SELECT}&${SIZE_EXPAND}`;
 }
+/** One message as the message list shows it, with its parent folder (route `message-meta`). */
+export function messageDescribePath(gid: string): string {
+  return `/v1.0/me/messages/${enc(gid)}?${DESCRIBE_SELECT}&${SIZE_EXPAND}`;
+}
 /** One message's raw MIME (route `message-raw`). */
 export function messageRawPath(gid: string): string {
   return `/v1.0/me/messages/${enc(gid)}/$value`;
@@ -164,14 +170,21 @@ export function parseJsonObject(bytes: Uint8Array): Record<string, unknown> | nu
   }
 }
 
-export interface GraphFolder { readonly id: string; readonly displayName: string; readonly total: number | null; readonly unread: number | null; readonly children: number }
+export interface GraphFolder { readonly id: string; readonly displayName: string; readonly total: number | null; readonly unread: number | null; readonly children: number;
+  /** Only on a search folder. */
+  readonly searchFolder?: true }
+
+/** The type Graph writes on a folder that is a saved search over other folders (its messages live elsewhere). It comes with
+ *  the listing's default metadata, unasked. */
+const SEARCH_FOLDER_TYPE = '#microsoft.graph.mailSearchFolder';
 
 /** A listed folder: a string id and a string displayName (any content, any length, '' allowed); counts a non-negative
- *  integer else null; childFolderCount the same, else 0. Anything else is null. */
+ *  integer else null; childFolderCount the same, else 0; marked when it is a search folder. Anything else is null. */
 export function folderOf(v: unknown): GraphFolder | null {
   if (!isJsonObject(v) || typeof v.id !== 'string' || typeof v.displayName !== 'string') return null;
   const n = (x: unknown): number | null => (typeof x === 'number' && Number.isInteger(x) && x >= 0 ? x : null);
-  return Object.freeze({ id: v.id, displayName: v.displayName, total: n(v.totalItemCount), unread: n(v.unreadItemCount), children: n(v.childFolderCount) ?? 0 });
+  return Object.freeze({ id: v.id, displayName: v.displayName, total: n(v.totalItemCount), unread: n(v.unreadItemCount), children: n(v.childFolderCount) ?? 0,
+    ...(v['@odata.type'] === SEARCH_FOLDER_TYPE ? { searchFolder: true as const } : {}) });
 }
 
 /** The size property of a message: the FIRST extended property whose id names it decides (a non-negative safe integer

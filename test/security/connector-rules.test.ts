@@ -2804,6 +2804,7 @@ const IMPORT_PINS: Readonly<Record<string, Record<string, string[]>>> = {
     // request-body and path builders of the modify, trash, draft and thread routes (src/protocols/mailrest/gmail.ts); none sends a byte.
     'type src/categories/mail/dto': [
       'MailAppendOptions', 'MailAppendedDto', 'MailChange', 'MailConnector', 'MailContainerDto', 'MailContainerListDto', 'MailContainerRef',
+      'MailDescribeDto', 'MailDescribeItemDto', 'MailDescribeOptions',
       'MailEnvelopeDto', 'MailFetchOptions', 'MailFetchedDto', 'MailListOptions', 'MailPageRequest', 'MailQuery', 'MailSearchPageDto',
       'MailUpdateOptions', 'MailUpdateOutcomeDto', 'MailUpdateResultDto', 'ThreadRefDto',
     ],
@@ -2814,7 +2815,7 @@ const IMPORT_PINS: Readonly<Record<string, Record<string, string[]>>> = {
     'value src/protocols/mailrest/common': ['mapLimit'],
     'value src/protocols/mailrest/gmail': [
       'ALL_MAIL', 'GMAIL_DRAFTS_PATH', 'GMAIL_LABELS_PATH', 'decodeGmailB64', 'draftBody', 'draftMessageIdOf', 'flagsOf', 'gmailSearchTerms',
-      'headerBlock', 'headerList', 'internalIso', 'internalIsoOrNull', 'isGmailId', 'isJsonObject', 'isListedSystem', 'isModifiableLabel',
+      'headerBlock', 'headerList', 'internalIso', 'internalIsoOrNull', 'isGmailId', 'isJsonObject', 'isLabelId', 'isListedSystem', 'isModifiableLabel',
       'isPageToken', 'keptRebuiltHeaders', 'labelCountsOf', 'labelIdsOf', 'labelPath', 'labelsOf', 'locationOf', 'messageIdsOf', 'messagePath',
       'messagesListPath', 'metadataPath', 'modifyBody', 'modifyPath', 'nextPageTokenOf', 'parseGmailJson', 'roleLabelOf', 'roleOfLabel',
       'sizeEstimate', 'stringOrNull', 'threadIdOf', 'threadPath', 'trashPath', 'walkParts',
@@ -2828,6 +2829,7 @@ const IMPORT_PINS: Readonly<Record<string, Record<string, string[]>>> = {
     // well-known name it reads; neither sends a byte on its own.
     'type src/categories/mail/dto': [
       'MailAppendOptions', 'MailAppendedDto', 'MailChange', 'MailConnector', 'MailContainerDto', 'MailContainerListDto', 'MailContainerRef',
+      'MailDescribeDto', 'MailDescribeItemDto', 'MailDescribeOptions',
       'MailEnvelopeDto', 'MailFetchOptions', 'MailFetchedDto', 'MailListOptions', 'MailPageRequest', 'MailQuery', 'MailRole', 'MailSearchPageDto',
       'MailUpdateOptions', 'MailUpdateOutcomeDto', 'MailUpdateResultDto',
     ],
@@ -2835,11 +2837,12 @@ const IMPORT_PINS: Readonly<Record<string, Record<string, string[]>>> = {
     'type src/protocols/mailrest/graph': ['GraphFolder'],
     'value src/connectors/graph-mail/manifest': ['graphMail'],
     'value src/gateway/kit': ['BridgeError', 'KIT_LIMITS', 'asLocal', 'defineConnector', 'linkedStatusError'],
+    'value src/protocols/mailrest/common': ['mapLimit'],
     'value src/protocols/mailrest/graph': [
       'FOLDERS_BASE', 'FOLDER_DEPTH_MAX', 'GRAPH_DRAFT_CREATE_PATH', 'GRAPH_FOLDERS_MAX', 'GRAPH_FOLDER_REQUESTS_MAX', 'GRAPH_OUTBOX_WELL_KNOWN', 'GRAPH_ROLES',
       'attachmentsPath', 'childFoldersBase', 'createdIdOf', 'draftMimeBody', 'flagsBody', 'flagsOf', 'folderGetPath', 'folderOf', 'folderPagePath',
       'folderUrlPart', 'headerListOf', 'isGraphId', 'isJsonObject', 'isSkip', 'isSkipToken', 'isoOrNull', 'keptHeaders', 'listedLocal',
-      'messageFlagsPath', 'messageFullPath', 'messageMetaPath', 'messageMovePath', 'messageRawPath', 'moveBody', 'moveDestinationOf',
+      'messageDescribePath', 'messageFlagsPath', 'messageFullPath', 'messageMetaPath', 'messageMovePath', 'messageRawPath', 'moveBody', 'moveDestinationOf',
       'pageTokenOf', 'parseJsonObject', 'rawAddressOf', 'rawAddressesOf', 'rebuiltPagePath', 'roleKeyword', 'searchPath', 'sizeOf', 'strOrNull',
       'wellKnownName', 'wellKnownPath',
     ],
@@ -2853,6 +2856,7 @@ const IMPORT_PINS: Readonly<Record<string, Record<string, string[]>>> = {
   'src/connectors/imap/index.ts': {
     'type src/categories/mail/dto': [
       'MailAppendOptions', 'MailAppendedDto', 'MailChange', 'MailConnector', 'MailContainerDto', 'MailContainerListDto', 'MailContainerRef',
+      'MailDescribeDto', 'MailDescribeItemDto', 'MailDescribeOptions',
       'MailEnvelopeDto', 'MailErrorDto', 'MailFetchOptions', 'MailFetchedDto', 'MailListOptions', 'MailPageRequest', 'MailQuery', 'MailRole',
       'MailSearchPageDto', 'MailUpdateOptions', 'MailUpdateOutcomeDto', 'MailUpdateResultDto',
     ],

@@ -3,14 +3,18 @@
 //
 // loadSettings, once per /mcp request (src/mcp/handler.ts) and on the owner pages:
 //  - PANEL_SETTINGS=off → {rev: -1, doc: null, source: 'off'}: deployment values only, no panel accounts (break-glass).
-//  - Otherwise ONE settingsGet(knownRev). The isolate keeps the last parsed head {rev, parsed}; while it is younger than 60 s
+//    THE MAIL FILTER IS THE ONE EXCEPTION: the switch must not show mail the owner hid, so the store is read as below and the
+//    view keeps `mailFilter` (and only that): enforced when readable, `{state:'unreadable'}` when the stored section cannot
+//    be read or the read fails, null when no filter is stored. Every other stored section is ignored.
+//  - Every case: ONE settingsGet(knownRev). The isolate keeps the last parsed head {rev, parsed}; while it is younger than 60 s
 //    its rev is passed as knownRev and an `unchanged` answer reuses it (the same view object, so the Config overlay and the
 //    gateway model memos hit). Past 60 s the head is read in full again, because a restored store could reissue a revision
 //    number with another document.
 //  - A failed read → source 'unavailable': every section present in the last known head (every section when nothing is
 //    known, or when that head is older than 60 s) gets its fail-closed default, and one `config` error line (reason
 //    settings_unavailable, the error's constructor name). S3: the same holds for `tools`, whose default hides every
-//    built-in tool and has no preset: with a fresh head that had no tools section the built-ins stay as they are.
+//    built-in tool and has no preset: with a fresh head that had no tools section the built-ins stay as they are. And for
+//    `mailFilter`, whose default refuses every call that reads or names stored mail (cause 'settings').
 //
 // applyChange, in order: (1) re-plan the edit from a fresh loadSettings, a different hash or base is a conflict; (2) a
 // widening change needs the passkey step-up bound to that hash (verifyStepUp); (3) each secret: sealPanelSecret then
@@ -64,21 +68,22 @@ let unavailableNothingKnown: SettingsSnapshot | null = null;
  * The snapshot of a failed read. A cached head younger than SETTINGS_CACHE_TTL_MS keeps its missing sections missing (the
  * deployment's values) and fails closed in the ones it has; with no head, or one older than that (the stored document may
  * have gained sections since, so a deployment value could be wider than what is stored now), every section fails closed
- * (S3: `tools` included, so no tool is listed until the store answers). S3 fix pass (S-a): `mailFilterPresent` is the
- * young head's own answer, and true with no head or an old one (the stored document may have gained a mail filter since).
+ * (S3: `tools` included, so no tool is listed until the store answers). The mail filter follows the same rule: null when the
+ * young head had no `mailFilter` section; `{state:'unreadable', cause:'settings'}` when it had one (readable or not: it may
+ * have been tightened since), and with no head or an old one (the stored document may have gained one since).
  */
 function unavailableSnapshot(now: number): SettingsSnapshot {
   const problem: SettingsProblem = { code: 'settings_unavailable' };
   if (cache === null || now < cache.fetchedAt || now - cache.fetchedAt >= SETTINGS_CACHE_TTL_MS) {
     unavailableNothingKnown ??= Object.freeze({
       rev: -1, doc: null, problems: Object.freeze([problem]), source: 'unavailable' as const,
-      view: failClosedFor(ALL_SECTION_NAMES, true), at: 0,
+      view: failClosedFor(ALL_SECTION_NAMES, 'settings'), at: 0,
     });
     return unavailableNothingKnown;
   }
   cache.unavailable ??= Object.freeze({
     rev: cache.rev, doc: cache.parsed.doc, problems: Object.freeze([...cache.parsed.problems, problem]), source: 'unavailable' as const,
-    view: failClosedFor(cache.parsed.present, cache.parsed.view.mailFilterPresent !== false), at: cache.at,
+    view: failClosedFor(cache.parsed.present, 'settings'), at: cache.at,
   });
   return cache.unavailable;
 }
@@ -95,11 +100,35 @@ function isHead(r: unknown): r is { rev: number; at: number; doc: string } {
     && (h.at === undefined || typeof h.at === 'number');
 }
 
+const SWITCHED_OFF = new WeakMap<SettingsSnapshot, SettingsSnapshot>();
+
+/**
+ * `snap` as it applies under PANEL_SETTINGS=off: nothing but the mail filter (see the header). OFF itself when there is no
+ * filter; else one snapshot per read head, so the filter's view object is the same from request to request.
+ */
+function switchedOff(snap: SettingsSnapshot): SettingsSnapshot {
+  const mailFilter = snap.view.mailFilter;
+  if (mailFilter === null) return OFF;
+  let off = SWITCHED_OFF.get(snap);
+  if (off === undefined) {
+    // Only the problems that say something about the filter: whether it, or the settings at all, could be read.
+    const problems = snap.problems.filter((p) => p.code === 'settings_unavailable' || p.code === 'settings_doc_invalid' || p.section === 'mailFilter');
+    off = Object.freeze({ ...OFF, problems: Object.freeze(problems), view: Object.freeze({ ...EMPTY_VIEW, mailFilter }) });
+    SWITCHED_OFF.set(snap, off);
+  }
+  return off;
+}
+
 /**
  * The settings for one request (see the header). Never throws. `cid` is the request's correlation id (log lines only).
  */
 export async function loadSettings(deps: Pick<AppDeps, 'state' | 'env' | 'log'>, cid: string): Promise<SettingsSnapshot> {
-  if (parsePanelSettings(deps.env.PANEL_SETTINGS).off) return OFF;
+  const snap = await readHead(deps, cid);
+  return parsePanelSettings(deps.env.PANEL_SETTINGS).off ? switchedOff(snap) : snap;
+}
+
+/** The stored head's snapshot, whatever the switch says (loadSettings applies it). Never throws. */
+async function readHead(deps: Pick<AppDeps, 'state' | 'log'>, cid: string): Promise<SettingsSnapshot> {
   const now = Date.now();
   const fresh = cache !== null && now >= cache.fetchedAt && now - cache.fetchedAt < SETTINGS_CACHE_TTL_MS ? cache : null;
   try {

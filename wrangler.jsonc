@@ -29,6 +29,7 @@
     "bindings": [{ "name": "STATE", "class_name": "BridgeState" }],
     "code_update_strategy": { "mode": "immediate" }
   },
+  "ai": { "binding": "AI" },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BridgeState"] }],
   "ratelimits": [
     { "name": "RL_MCP", "namespace_id": "745797", "simple": { "limit": 120, "period": 60 } },

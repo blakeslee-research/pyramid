@@ -14,7 +14,7 @@
 // the constants below. Nothing here builds untrusted text: the connector returns raw strings and bytes, the presenter
 // sanitizes them.
 import { b64urlDecode, b64urlEncode } from '../../core/crypto';
-import { dateToEpochSec, quoteTerm } from './common';
+import { dateToEpochSec, PROVIDER_HEADER_MAX, quoteTerm } from './common';
 
 /** The mail roles a Gmail system label stands for (core/config MailboxRole; Gmail has none for archive). */
 export type GmailRole = 'inbox' | 'sent' | 'drafts' | 'trash' | 'junk';
@@ -165,7 +165,7 @@ export function headerList(payload: unknown): GmailHeader[] {
 export function headerBlock(headers: readonly GmailHeader[]): Uint8Array {
   const lines = headers
     .filter((h) => /^[A-Za-z][A-Za-z0-9-]{0,40}$/.test(h.name))
-    .map((h) => `${h.name}: ${h.value.replace(/[\r\n\u0000]+/g, ' ').slice(0, 8000)}`);
+    .map((h) => `${h.name}: ${h.value.replace(/[\r\n\u0000]+/g, ' ').slice(0, PROVIDER_HEADER_MAX)}`);
   return new TextEncoder().encode(lines.join('\r\n'));
 }
 

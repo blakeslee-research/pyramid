@@ -85,7 +85,13 @@ const SKIPPED: Readonly<Record<string, string>> = {
   'mail.http.save-draft': READ_ONLY_TEMPLATE,
   'mail.http.save-draft-refused': READ_ONLY_TEMPLATE,
   'mail.http.thread-ref': READ_ONLY_TEMPLATE,
+  'mail.http.missing-answers': NEEDS_DATA,
 };
+
+/** The cases about the optional `describe`, which this connector does not implement: they are registered for it and the
+ *  kit skips each with its own reason (nothing to list in SKIPPED). */
+const OPTIONAL: readonly string[] = ['mail.core.describe', 'mail.http.describe'];
+const OPTIONAL_SKIPS = OPTIONAL.map((name) => ({ name, status: 'skip', reason: 'the connector does not implement the optional method describe' }));
 
 /** The mail-suite cases (and the kit's own) this connector runs and passes. */
 const RUNS: readonly string[] = [
@@ -258,16 +264,16 @@ describe('the template and the conformance kit', () => {
     const all = full().map((c) => c.name);
     expect(Object.keys(SKIPPED).filter((n) => !all.includes(n))).toEqual([]);
     expect(Object.keys(SKIPPED).filter((n) => SKIPPED[n]!.trim().length < 20)).toEqual([]);
-    expect(all.filter((n) => !(n in SKIPPED))).toEqual(RUNS);
-    expect(all).toHaveLength(2 + 42);
-    expect(Object.keys(SKIPPED)).toHaveLength(40);
+    expect(all.filter((n) => !(n in SKIPPED))).toEqual([...RUNS, ...OPTIONAL]);
+    expect(all).toHaveLength(2 + 45);
+    expect(Object.keys(SKIPPED)).toHaveLength(41);
   });
 
-  it('the kit registers exactly the RUNS and the five template cases for it, and every one passes', async () => {
-    expect(mine()).toEqual([...RUNS, 'template.list-on-declared-route', 'template.read-only', 'template.status-mapping', 'template.error-without-provider-text', 'template.malformed-id']);
+  it('the kit registers exactly the RUNS, the two describe cases and the five template cases for it; every one passes but the describe cases, which are skipped', async () => {
+    expect(mine()).toEqual([...RUNS, ...OPTIONAL, 'template.list-on-declared-route', 'template.read-only', 'template.status-mapping', 'template.error-without-provider-text', 'template.malformed-id']);
     const verdicts = await conformanceVerdicts(templateConnector, TEMPLATE_OPTIONS);
-    expect(verdicts.filter((v) => v.status !== 'pass')).toEqual([]);
-    expect(verdicts).toHaveLength(9);
+    expect(verdicts.filter((v) => v.status !== 'pass')).toEqual(OPTIONAL_SKIPS);
+    expect(verdicts).toHaveLength(11);
   });
 
   it('the declaration is the one the connector carries, by identity, and it is read-only', () => {

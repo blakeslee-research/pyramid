@@ -147,6 +147,17 @@ describe('wrangler.jsonc (SEC-40, SEC-31, U-10)', () => {
     expect(wrangler.triggers?.crons).toEqual(['17 3 * * *']);
   });
 
+  it('declares the Workers AI binding as the one `ai` entry, named AI (F1, SEC-132)', () => {
+    expect(wrangler.ai).toEqual({ binding: 'AI' });
+    // Exactly one `ai` key in the whole file, comments aside (a second one would silently replace the first when parsed),
+    // and no AI Gateway: mail text goes straight to Workers AI, so that no gateway log can hold it.
+    const code = file('wrangler.jsonc').split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+    expect(code.match(/"ai"\s*:/g)).toHaveLength(1);
+    expect(code.match(/"binding"\s*:\s*"AI"/g)).toHaveLength(1);
+    expect(wrangler).not.toHaveProperty('ai_gateway');
+    expect(JSON.stringify(wrangler)).not.toMatch(/gateway/i);
+  });
+
   it('puts no secret in vars and lists no secrets.required (secrets come only from `wrangler secret put`)', () => {
     expect(wrangler.secrets).toBeUndefined();
     const vars = wrangler.vars ?? {};

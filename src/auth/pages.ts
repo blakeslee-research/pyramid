@@ -4,7 +4,7 @@
 // by htmlResponse holds. Pages are returned as strings; callers wrap them with htmlResponse(html, nonce).
 //
 // The owner panel's pages live in ./pages/ (layout, overview, accounts, activity, security, and since S2 apps, account-edit,
-// policy and changes, and since S3 tools; view models in types.ts);
+// policy and changes, since S3 tools, and the mail filter; view models in types.ts);
 // this file re-exports them all, so every importer keeps working, and holds the non-owner pages (consent, setup, sign-in,
 // errors, client created, link finish, and the public root page).
 import { esc, json, layout } from './pages/layout';
@@ -20,10 +20,24 @@ export type {
   // S3: the Tools page, the tool and preset editors, the preview, and the Activity page's paged read.
   ActivityPagedView, ActivityToolInfo, PresetEditView, PresetFormView, ToolArgKind, ToolArgView, ToolCategoryName, ToolEditRefusal, ToolEditView,
   ToolPlanPreview, ToolPresetView, ToolPreviewView, ToolRowView, ToolUsableView, ToolsPageView,
+  // The mail filter.
+  MailFilterAccountView, MailFilterAiView, MailFilterCategoryView, MailFilterPageView, MailFilterPolicyView, MailFilterRuleView,
+  MailFilterStateView, MailFilterTestResultView, MailFilterTestView, PlanWarning,
 } from './pages/types';
 export {
-  MAIL_FILTER_NEWER_TEXT, NOTICES, OWNER_SECTIONS, SETTINGS_APPLY_PATH, SETTINGS_PLAN_PATH, layout, ownerNav, ownerShell, relTime,
+  MAIL_FILTER_STATE_TEXT, MAIL_FILTER_UNREADABLE_TEXT, NOTICES, OWNER_SECTIONS, SETTINGS_APPLY_PATH, SETTINGS_PLAN_PATH, layout, mailFilterHref,
+  mailFilterLine, ownerNav, ownerShell, relTime,
 } from './pages/layout';
+export {
+  ACCOUNTS_UNKNOWN_TEXT, AI_IDLE_TEXT, AI_LEAD, AI_NEEDS_CATEGORY_TEXT, ALLOW_IDLE_TEXT, ALLOW_NOTHING_TEXT, ALLOW_SENDER_WARNING, ALLOW_SUBJECT_WARNING,
+  BINDING_LINE, BUDGET_EXCEEDS_TEXT, BUDGET_ZERO_TEXT, CATEGORIES_LEAD, CAUGHT_TEXT, DEFAULTS_HINT, DEFAULTS_LABEL, LIMIT_TEXTS,
+  MAIL_FILTER_PATH, MAIL_FILTER_TEST_PATH, MODE_TEXTS, MODEL_LABELS, NOT_A_GUARANTEE_TEXT, NOT_CONNECTED_OFF_TEXT, NOT_CONNECTED_ON_TEXT,
+  NOT_CONNECTED_TEXT, NO_FILTER_TEXT,
+  NO_MAIL_ACCOUNT_TEXT, NO_RULES_TEXT, PRIVACY_STATEMENT, RULE_FIELD_HELP, RULE_KIND_HELP, SWITCHED_OFF_TEXT, TEST_LEAD, UNAVAILABLE_TEXT,
+  UNREADABLE_TEXT, USES_DEFAULTS_TEXT, mailFilterPage, ruleParts, ruleSentence, ruleWarning,
+  LIMITS_SUMMARY, SWITCHED_OFF_CHANGE_TEXT, SWITCHED_OFF_REPAIR_TEXT, SWITCHED_OFF_STATE_TEXTS, USES_DEFAULTS_SHOWN_TEXT, WITHHELD_HEADING,
+  gmailArchiveWarning,
+} from './pages/mail-filter';
 export {
   ACCOUNTS_LIST_UNAVAILABLE_TEXT, ALLOWS_MORE_TEXT, CARRIES_WRITE_TEXT, LINKING_PAUSED_NOTE, MISSING_SCOPE_TEXT, NO_ACCOUNTS_TEXT,
   NOT_SIGNED_IN_TEXT, PANEL_OFF_TEXT, REMOVED_MAIL_NOTE, REMOVED_MAIL_TRASH_CONFIRM, REMOVED_MAIL_UNAVAILABLE_TEXT, SIGN_IN_AGAIN_TEXT,

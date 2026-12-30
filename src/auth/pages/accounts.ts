@@ -9,7 +9,8 @@
 // Sign in again read-only, a one-click on/off switch and a link to the account editor (rename, switches, remove). Every
 // change goes through the confirm page (settingsForm); sign-in starts with a plain link to /owner/link/start.
 import {
-  actionForm, badge, codeList, configProblemItems, esc, fmtTime, hiddenFields, onOff, ownerShell, providerName, settingsButton, tokenKeyBanner, type FormTokens,
+  actionForm, badge, codeList, configProblemItems, esc, fmtTime, hiddenFields, mailFilterLine, onOff, ownerShell, providerName, settingsButton, tokenKeyBanner,
+  type FormTokens,
 } from './layout';
 import { healthText } from './overview';
 import type {
@@ -286,7 +287,7 @@ ${reason}${tags}
 <dt>Rules</dt><dd>${rulesCell(a)}</dd>
 <dt>Used today</dt><dd>${usageCell(a)}</dd>
 ${health}</dl>
-${extra}</article>`;
+${a.mailFilter === undefined ? '' : `<p data-filter="${esc(a.id)}">${mailFilterLine(a.id, a.mailFilter)}</p>\n`}${extra}</article>`;
 }
 
 /** What each limit key in the Limits list means, in the owner's words. An unknown key is shown as its own text. */

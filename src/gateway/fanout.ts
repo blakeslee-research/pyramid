@@ -30,6 +30,11 @@
 // counted as returned-past (so paging always advances), and the source is `truncated`. A listing (no cursor) reports its
 // cut source `truncated` with more: true and nextCursor null.
 //
+// MAIL THAT COULD NOT BE CHECKED. The owner's mail filter leaves out a message it cannot judge and counts it, per account,
+// in the call's `notes` (ServiceContext.notes; absent without a filter). Such a source, one target included, is `truncated`
+// with upstream_unavailable{mail_filter_unavailable}, MAIL_FILTER_SOURCE_HINT and more: true, so `partial` is true: the
+// caller learns that something is missing, never what. Its paging is unchanged.
+//
 // ALL FAILED. When every source that was asked failed (error or timeout), runFanout THROWS: one target → its error
 // unchanged; several → the first failed source's error in target order. A timeout is
 // upstream_unavailable{reason:'source_timeout'} (several targets only). Otherwise it returns; `partial` = some source not
@@ -78,6 +83,8 @@ export const FANOUT_SOURCE_MS = 45_000;
 export const FANOUT_ITEM_BUDGET = 100_000;
 /** The longest legacy position a cursor part stores. */
 export const MAX_POSITION_CHARS = 4_096;
+/** The hint of a source in which the owner's mail filter could not judge some messages (see the header). */
+export const MAIL_FILTER_SOURCE_HINT = 'Some emails could not be checked by the owner\'s mail filter right now and are not shown. Search again later, or tell the owner.';
 /** At most this many extra page reads to get past a `skip` longer than the page (a caller that lowered `limit`). */
 const MAX_REFETCH = 8;
 
@@ -138,7 +145,7 @@ async function runSource<I, Item>(spec: FanoutSpec<I, Item>, vb: VisibleBinding,
   }
   try {
     const sctx: ServiceContext = controller === null ? base
-      : { correlationId: base.correlationId, deadlineAt: deadline, signal: controller.signal, log: base.log };
+      : { correlationId: base.correlationId, deadlineAt: deadline, signal: controller.signal, log: base.log, ...(base.notes !== undefined ? { notes: base.notes } : {}) };
     const call = mk(vb, sctx);
     let pos = prior.pos;
     let skip = prior.skip;
@@ -152,6 +159,9 @@ async function runSource<I, Item>(spec: FanoutSpec<I, Item>, vb: VisibleBinding,
       const items = isArray(page.items) ? page.items : [];
       if (typeof page.skipped === 'number' && isSafeInteger(page.skipped) && page.skipped > 0) skipped += page.skipped;
       const next = typeof page.next === 'string' ? page.next : null;
+      // A STATED LIMIT of the mail filter: `skip` counts items of this page as it was the last time. When a verdict changed in
+      // between (a message that could not be checked now can be, or the other way round), the replayed page can repeat one
+      // message or pass over one. Nothing hidden is shown by it, and the page read during the outage was marked partial.
       if (skip > 0 && skip >= items.length && next !== null && round < MAX_REFETCH) {
         skip -= items.length;
         pos = next;
@@ -369,6 +379,12 @@ export async function runFanout<I, Item>(spec: FanoutSpec<I, Item>, input: I, ta
       continue;
     }
     outParts[vb.account] = freeze(part);
+    if ((base.notes?.undecided.get(vb.account) ?? 0) > 0) {
+      sources.push({
+        ...head, status: 'truncated', code: 'upstream_unavailable', reason: 'mail_filter_unavailable', hint: MAIL_FILTER_SOURCE_HINT, returned, more: true,
+      });
+      continue;
+    }
     sources.push({
       ...head, status: truncated ? 'truncated' : 'ok', ...(truncated ? { code: 'too_large' as ErrorCode, reason: 'source_budget' } : {}),
       returned, more: !part.done,

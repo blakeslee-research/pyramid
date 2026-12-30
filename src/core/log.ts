@@ -3,7 +3,7 @@ import type { Family } from './config';
 
 export type LogEvent = 'request' | 'auth_reject' | 'ip_reject' | 'rate_limited' | 'kill_switch' | 'oauth_error' | 'consent'
   | 'passkey' | 'setup' | 'owner_action' | 'tool_call' | 'upstream' | 'circuit' | 'gate' | 'quota' | 'compat' | 'config'
-  | 'audit' | 'internal_error' | 'owner_settings';
+  | 'audit' | 'internal_error' | 'owner_settings' | 'mail_filter';
 
 export interface LogFields {
   cid?: string; route?: string; method?: string; status?: number; durMs?: number; tool?: string; code?: string;
@@ -15,7 +15,15 @@ export interface LogFields {
   // narrowed what agents may do, and the PATHS that changed (never a value). `paths` keeps only well-formed paths
   // (LOG_SETTINGS_PATH_RE), in order, at most LOG_SETTINGS_PATHS_MAX of them; it is written joined with ','.
   rev?: number; direction?: 'narrow' | 'widen'; paths?: readonly string[];
+  // The `mail_filter` line (one per filtered mail call; src/gateway/mail-filter/enforce.ts): the account id, how many
+  // messages were judged, hidden and left undecided, what the model was asked, and how many provider pages a search read.
+  // Counts only: never mail text, an address, a folder or label name, a message id or a rule. `account` keeps only an
+  // account id (LOG_ACCOUNT_ID_RE).
+  account?: string; examined?: number; hidden?: number; undecided?: number; rawPages?: number; ai?: LogAiCounts;
 }
+
+/** The `ai` member of a `mail_filter` line: model calls made, answers taken from the cache, model calls that failed. */
+export interface LogAiCounts { readonly asked: number; readonly cached: number; readonly failed: number }
 
 export interface Logger {
   info(e: LogEvent, f?: LogFields): void;
@@ -26,11 +34,12 @@ export interface Logger {
 const EVENTS: ReadonlySet<string> = new Set<LogEvent>([
   'request', 'auth_reject', 'ip_reject', 'rate_limited', 'kill_switch', 'oauth_error', 'consent', 'passkey', 'setup',
   'owner_action', 'tool_call', 'upstream', 'circuit', 'gate', 'quota', 'compat', 'config', 'audit', 'internal_error',
-  'owner_settings',
+  'owner_settings', 'mail_filter',
 ]);
 
 const STRING_FIELDS = ['cid', 'route', 'method', 'tool', 'called', 'code', 'upstream', 'decision', 'reason', 'family', 'adjust', 'errName', 'connector'] as const;
-const NUMBER_FIELDS = ['status', 'durMs', 'attempt', 'count', 'rev'] as const;
+const NUMBER_FIELDS = ['status', 'durMs', 'attempt', 'count', 'rev', 'examined', 'hidden', 'undecided', 'rawPages'] as const;
+const AI_FIELDS = ['asked', 'cached', 'failed'] as const;
 const DIRECTIONS: ReadonlySet<string> = new Set(['narrow', 'widen']);
 /** One settings path as src/settings/plan.ts flattens a document (`apps/<id>/clientId`, `accounts/<id>/ops/write`,
  *  `policy/dailyCaps/send`, `accounts/#malformed`): section, ids and field names only, never a value. */
@@ -47,6 +56,8 @@ const FAMILIES: ReadonlySet<string> = new Set([
  * (`ConnectorDecl.id`). Restated, not imported, so the logger has no dependencies; a unit test keeps the two equal.
  */
 export const LOG_CONNECTOR_ID_RE = /^[a-z][a-z0-9-]{1,30}$/;
+/** The only values the `account` field carries: an account id (src/config/schema.ts AccountIdZ; restated as above). */
+export const LOG_ACCOUNT_ID_RE = /^[a-z][a-z0-9-]{1,30}$/;
 const MAX_CHARS = 64;
 /**
  * Code points stripped from every logged string, as inclusive [first, last] ranges: C0, DEL, C1, the U+2028/U+2029
@@ -71,8 +82,8 @@ function cleanString(s: string): string {
 }
 
 /** Builds the allowlisted record. Exported for tests only through `createLogger`'s sink. */
-function buildRecord(level: 'info' | 'warn' | 'error', e: LogEvent, f: LogFields | undefined): Record<string, string | number> {
-  const rec: Record<string, string | number> = { level, event: EVENTS.has(e) ? e : 'internal_error' };
+function buildRecord(level: 'info' | 'warn' | 'error', e: LogEvent, f: LogFields | undefined): Record<string, string | number | Record<string, number>> {
+  const rec: Record<string, string | number | Record<string, number>> = { level, event: EVENTS.has(e) ? e : 'internal_error' };
   if (!f || typeof f !== 'object') return rec;
   const src = f as Record<string, unknown>;
   for (const k of STRING_FIELDS) {
@@ -88,6 +99,17 @@ function buildRecord(level: 'info' | 'warn' | 'error', e: LogEvent, f: LogFields
   for (const k of NUMBER_FIELDS) {
     const v = src[k];
     if (typeof v === 'number' && Number.isFinite(v)) rec[k] = Math.round(v);
+  }
+  const account = src.account;
+  if (typeof account === 'string' && LOG_ACCOUNT_ID_RE.test(account)) rec.account = account;
+  const ai = src.ai;
+  if (ai !== null && typeof ai === 'object') {
+    const counts: Record<string, number> = {};
+    for (const k of AI_FIELDS) {
+      const v = (ai as Record<string, unknown>)[k];
+      if (typeof v === 'number' && Number.isFinite(v)) counts[k] = Math.round(v);
+    }
+    rec.ai = counts;
   }
   const direction = src.direction;
   if (typeof direction === 'string' && DIRECTIONS.has(direction)) rec.direction = direction;

@@ -51,12 +51,12 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe('loadSettings', () => {
-  it('PANEL_SETTINGS=off: deployment values only, no state call at all', async () => {
+  it('PANEL_SETTINGS=off with no mail filter stored: deployment values only; one read, to see whether there is one', async () => {
     const t = createTestDeps({ env: { PANEL_SETTINGS: ' OFF ' } });
     const s = await loadSettings(t.deps, 'cid');
     expect(s).toMatchObject({ rev: -1, doc: null, source: 'off', problems: [] });
     expect(s.view).toBe(EMPTY_VIEW);
-    expect(t.state.callCount('settingsGet')).toBe(0);
+    expect(t.state.calls.filter((c) => c.method === 'settingsGet').map((c) => c.args)).toEqual([[-1]]);
   });
 
   it('an empty store: rev 0, no document, every section missing; one settingsGet', async () => {
@@ -98,8 +98,8 @@ describe('loadSettings', () => {
     t.state.failNext('settingsGet');
     const s = await loadSettings(t.deps, 'cid-x');
     expect(s.source).toBe('unavailable');
-    // S3 fix pass (S-a): with nothing known a mail filter may be stored: `mailFilterPresent` true.
-    expect(s.view).toEqual({ ...FAIL_CLOSED, mailFilterPresent: true });
+    // F1: with nothing known a mail filter may be stored, so it fails closed too (cause: the settings, not the section).
+    expect(s.view).toEqual({ ...FAIL_CLOSED, mailFilter: { state: 'unreadable', cause: 'settings' } });
     expect(s.problems).toEqual([{ code: 'settings_unavailable' }]);
     const lines = t.records().filter((r) => r.event === 'config');
     expect(lines).toHaveLength(1);
@@ -113,8 +113,8 @@ describe('loadSettings', () => {
     t.state.failNext('settingsGet');
     const s = await loadSettings(t.deps, 'cid');
     expect(s.source).toBe('unavailable');
-    // S3 fix pass (S-a): the young head had no mail filter: `mailFilterPresent` false.
-    expect(s.view).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilterPresent: false });
+    // F1: the young head had no mail filter: still none.
+    expect(s.view).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null });
     // The same unavailable snapshot is reused while the outage lasts (the overlay memo keeps hitting).
     t.state.failNext('settingsGet');
     expect(await loadSettings(t.deps, 'cid')).toBe(s);
@@ -129,14 +129,14 @@ describe('loadSettings', () => {
     // Still young: the sections that head lacked keep the deployment's values.
     now += SETTINGS_CACHE_TTL_MS - 1;
     t.state.failNext('settingsGet');
-    // S3 fix pass (S-a): `mailFilterPresent` false while the head is young, true past its lifetime.
-    expect((await loadSettings(t.deps, 'cid')).view).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilterPresent: false });
+    // F1: no mail filter while the head is young; one that cannot be applied past its lifetime.
+    expect((await loadSettings(t.deps, 'cid')).view).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null });
     // Past the lifetime: the stored document may have gained a policy or accounts since, so nothing falls back.
     now += 2;
     t.state.failNext('settingsGet');
     const s = await loadSettings(t.deps, 'cid');
     expect(s.source).toBe('unavailable');
-    expect(s.view).toEqual({ ...FAIL_CLOSED, mailFilterPresent: true });
+    expect(s.view).toEqual({ ...FAIL_CLOSED, mailFilter: { state: 'unreadable', cause: 'settings' } });
     expect(s.problems).toContainEqual({ code: 'settings_unavailable' });
   });
 

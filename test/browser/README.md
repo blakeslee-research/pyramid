@@ -9,7 +9,7 @@ Starting the Worker under `wrangler dev` is itself a check: workerd refuses work
 (for example generating random values at module load), which the unit-test runtime tolerates. If the Worker does not
 come up, `start-worker.sh` exits and the log in `/tmp/wrangler.log` shows why.
 
-What it covers, in order (188 checks in the script; it prints each as PASS or FAIL; the numbering below groups them by topic, and the script's own step numbers differ slightly in order):
+What it covers, in order (213 checks in the script; it prints each as PASS or FAIL; the numbering below groups them by topic, and the script's own step numbers differ slightly in order):
 
 1. **First-time setup.**
    - The throwaway `SETUP_TOKEN` is strong (random, 48 characters).
@@ -24,8 +24,19 @@ What it covers, in order (188 checks in the script; it prints each as PASS or FA
    passkey: the sign-in options carry an **empty `allowCredentials`**, so the browser must find the passkey as a
    discoverable credential. A credential imported **without** discoverability cannot sign in (the page ends on "The
    passkey prompt was cancelled or failed."); the same passkey as a discoverable credential can.
-3. **Owner panel** (eight pages: `/owner` Overview, `/owner/accounts`, `/owner/apps` Provider apps, `/owner/policy`,
-   `/owner/tools` Tools, `/owner/changes`, `/owner/activity`, `/owner/security`, each reached through the navigation).
+3. **Owner panel** (nine pages: `/owner` Overview, `/owner/accounts`, `/owner/apps` Provider apps, `/owner/policy`,
+   `/owner/tools` Tools, `/owner/mail-filter` Mail filter, `/owner/changes`, `/owner/activity`, `/owner/security`, each
+   reached through the navigation).
+   - **Mail filter (F1).** The page renders with no filter and says what a caught message means. A value that is not a
+     domain is refused (422). Adding a block rule and ticking the Financial category need no passkey. The test box
+     answers with the rule, with the category, and "Would be shown". With the rule in place, tool calls through the
+     local Worker no longer see the message: a search omits it, opening its old id answers `not_found`, folder counts
+     are null and `account_info` says a filter applies. The page shows the counts (mail withheld, AI checks, daily
+     budgets). The AI switch stands beside the privacy statement and the "Workers AI is not connected" note (the local
+     Worker has no `ai` binding); with AI on, the test box and a search say that mail could not be checked. Removing the
+     rule, and removing the whole filter, need the passkey, after which both messages are there again. The mail is a
+     scripted server inside the local Worker (see `start-worker.sh`, `POST /__check/mail`): no mail provider is
+     contacted.
    - Every owner form carries the CSRF token and a **single-use action token**. Create the OAuth client: the id and
      secret are shown once. **Reloading that page (form resubmission) shows the 409 "already submitted" page**, no
      secret, and the client id is unchanged.
@@ -128,7 +139,10 @@ The script exits 0 only when every check passes, and writes a JSON report to `$W
   not with a blanket "ignore all certificate errors". The Node-side client in the script trusts the throwaway CA only.
 - The default test hostname is `mcp.example.com`; override it with `BRIDGE_HOST`. The shipped `wrangler.jsonc` holds
   `REPLACE_ME` placeholders, which the Worker never sees in this run: the script writes a copy of `wrangler.jsonc` to
-  `$WORK/wrangler.jsonc` (absolute `main`, the route pattern set to the test hostname) and passes it with `--config`.
+  `$WORK/wrangler.jsonc` and passes it with `--config`. In the copy `main` is `$WORK/entry.ts` (generated: the
+  repository's own Worker, plus the local-only `POST /__check/mail` route for the mail filter checks), the route pattern
+  is the test hostname, and the `ai` binding is deleted (Workers AI has no local simulation; the script refuses to start
+  if any form of it is left).
 - The identity and settings it needs come from the script as well. Secrets and local overrides go into
   `$WORK/bridge.env`, which is loaded with `wrangler dev --env-file` and lives outside the repository:
   - a random 48-character alphanumeric `SETUP_TOKEN` (weak tokens are treated as no token by the Worker; the script

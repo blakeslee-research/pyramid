@@ -8,7 +8,7 @@
 // ownerShell wraps a page body with the header, the navigation, the notice banner and the page title.
 import { htmlEscape as esc } from '../../core/http';
 import { WEBAUTHN_HELPERS_JS } from '../browser-js';
-import type { OwnerFrame, OwnerSection } from './types';
+import type { MailFilterStateView, OwnerFrame, OwnerSection } from './types';
 
 export { esc };
 
@@ -432,6 +432,7 @@ export const OWNER_SECTIONS: readonly { id: OwnerSection; label: string; href: s
   { id: 'apps', label: 'Provider apps', href: '/owner/apps' },
   { id: 'policy', label: 'Policy', href: '/owner/policy' },
   { id: 'tools', label: 'Tools', href: '/owner/tools' },
+  { id: 'mail-filter', label: 'Mail filter', href: '/owner/mail-filter' },
   { id: 'changes', label: 'Changes', href: '/owner/changes' },
   { id: 'activity', label: 'Activity', href: '/owner/activity' },
   { id: 'security', label: 'Security', href: '/owner/security' },
@@ -449,8 +450,27 @@ export function noticeBanner(code: string | null): string {
   return text !== undefined ? `<p class="notice" id="notice" role="status">${esc(text)}</p>\n` : '';
 }
 
-/** Shown on the Overview and Accounts pages while a mail filter of a newer version of Pyramid is stored (OwnerFrame.mailFilterNewer). */
-export const MAIL_FILTER_NEWER_TEXT = 'A mail filter was set up with a newer version of Pyramid. This version cannot apply it, so Claude cannot read mail until you deploy the newer version again.';
+/** Shown on the Overview and Accounts pages while the stored mail filter settings cannot be applied (OwnerFrame.mailFilterUnreadable). */
+export const MAIL_FILTER_UNREADABLE_TEXT = 'The mail filter’s settings cannot be read, so Claude cannot read mail. To fix it, undo the change on the Changes page (it needs your passkey). If panel settings are switched off for this deployment, switch them on and deploy first.';
+
+/** The one line per mail account the Accounts and Overview pages show, by the filter's state for it. */
+export const MAIL_FILTER_STATE_TEXT: Readonly<Record<MailFilterStateView, string>> = Object.freeze({
+  on: 'Mail filter: on. Claude does not see the mail it catches.',
+  off: 'No mail filter: Claude sees all the mail it may read.',
+  unreadable: 'Mail filter: its settings cannot be read, so Claude cannot read this mail.',
+  unavailable: 'Mail filter: unavailable right now.',
+});
+
+/** The link to the Mail filter page for one account. */
+export function mailFilterHref(account: string): string {
+  return `/owner/mail-filter?account=${encodeURIComponent(account)}`;
+}
+
+/** The line about one account's mail filter, with its link (HTML, every value escaped). */
+export function mailFilterLine(account: string, state: MailFilterStateView): string {
+  const text = Object.prototype.hasOwnProperty.call(MAIL_FILTER_STATE_TEXT, state) ? MAIL_FILTER_STATE_TEXT[state] : MAIL_FILTER_STATE_TEXT.unavailable;
+  return `<span data-mail-filter="${esc(state)}">${esc(text)}</span> <a href="/owner/mail-filter?account=${esc(encodeURIComponent(account))}">Mail filter</a>`;
+}
 
 /**
  * One owner page: header (host, session end, Sign out), navigation, notice banner, the page title and lead line, then
@@ -464,9 +484,9 @@ export function ownerShell(section: OwnerSection, title: string, lead: string, v
 </div></header>
 ${ownerNav(section)}
 `;
-  const filterNewer = v.mailFilterNewer === true && (section === 'overview' || section === 'accounts')
-    ? `<p class="warn" id="mail-filter-newer">${esc(MAIL_FILTER_NEWER_TEXT)}</p>\n` : '';
-  const main = `${noticeBanner(v.notice)}${filterNewer}<h1>${esc(title)}</h1>
+  const filterBroken = v.mailFilterUnreadable === true && (section === 'overview' || section === 'accounts')
+    ? `<p class="warn" id="mail-filter-unreadable">${esc(MAIL_FILTER_UNREADABLE_TEXT)}</p>\n` : '';
+  const main = `${noticeBanner(v.notice)}${filterBroken}<h1>${esc(title)}</h1>
 ${lead !== '' ? `<p class="lead">${esc(lead)}</p>\n` : ''}${body}`;
   return layout(`${title} · Pyramid owner`, 'owner', nonce, main, true, 'same-origin', { bodyAttrs: ` data-section="${esc(section)}"`, before: head });
 }

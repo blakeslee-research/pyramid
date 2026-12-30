@@ -56,11 +56,17 @@ export interface LinkedAccountView {
 }
 
 /**
- * The sections of the owner panel (S3: eight). Adding a page: a new id here, one entry in OWNER_SECTIONS (layout.ts), a page
+ * The sections of the owner panel (nine). Adding a page: a new id here, one entry in OWNER_SECTIONS (layout.ts), a page
  * module. The account editor (/owner/account), the tool and preset editors (/owner/tool, /owner/preset) and the confirm page
  * of a change are shown under the section they belong to.
  */
-export type OwnerSection = 'overview' | 'accounts' | 'apps' | 'policy' | 'tools' | 'changes' | 'activity' | 'security';
+export type OwnerSection = 'overview' | 'accounts' | 'apps' | 'policy' | 'tools' | 'mail-filter' | 'changes' | 'activity' | 'security';
+
+/**
+ * Whether the mail filter hides anything of one account's mail: 'on' (it does), 'off' (no filter applies), 'unreadable' (the
+ * stored filter settings cannot be read, so Claude reads no mail), 'unavailable' (the settings could not be read just now).
+ */
+export type MailFilterStateView = 'on' | 'off' | 'unreadable' | 'unavailable';
 
 /**
  * What every owner page needs for its frame: the header (host, session, sign out), the notice banner and the two tokens
@@ -76,11 +82,11 @@ export interface OwnerFrame {
   /** A fixed notice code from NOTICES (unknown codes render nothing). */
   notice: string | null;
   /**
-   * A mail filter of a newer version of Pyramid is stored and the settings were read from the store: the Overview and Accounts
-   * pages (ownerShell) show one plain warning that Claude cannot read mail until the newer version is deployed again. Absent
-   * or false: nothing is shown (also under the deployment's switch-off, where no stored settings apply).
+   * The stored mail filter settings were read but cannot be applied: the Overview and Accounts pages (ownerShell) show one
+   * plain warning that Claude cannot read mail until that is undone. Absent or false: nothing is shown. It also applies
+   * under the deployment's switch-off, which keeps the mail filter.
    */
-  mailFilterNewer?: boolean;
+  mailFilterUnreadable?: boolean;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -100,6 +106,8 @@ export interface OverviewView extends OwnerFrame {
   accountsSummary?: { total: number; ok: number; attention: number; off: number } | null;
   /** The newest few audit rows (display only): null could not be read; undefined: not shown. */
   recent?: readonly AuditEntry[] | null;
+  /** Per mail account, whether the mail filter applies; null could not be worked out; undefined: not shown. */
+  mailFilter?: readonly { id: string; label: string; state: MailFilterStateView }[] | null;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -145,6 +153,8 @@ export interface AccountCardView {
   usage: readonly AccountUsageView[] | null;
   /** Sign-in health of this account: null could not be read; undefined: not tracked. */
   health?: AccountHealthView | null;
+  /** Whether the mail filter applies to this account's mail; undefined: it has no mail (nothing is shown). */
+  mailFilter?: MailFilterStateView;
 }
 
 export interface AccountsView extends OwnerFrame {
@@ -424,6 +434,9 @@ export interface ChangesView extends OwnerFrame {
   selected: { rev: number; at: number; summary: string; lines: readonly ChangeLineView[] | null } | null;
 }
 
+/** A sentence on the confirm page about what a change will do, and the list it introduces (rules in plain words). */
+export interface PlanWarning { text: string; items?: readonly string[] }
+
 /** What the confirm page of a change shows, and what its form posts back. */
 export interface PlanView extends OwnerFrame {
   section: OwnerSection;
@@ -431,6 +444,10 @@ export interface PlanView extends OwnerFrame {
   summary: string;
   /** 'widen': the change lets Claude do more and needs the passkey. */
   direction: 'narrow' | 'widen';
+  /** widen: the sentence that says why the passkey is asked, when the general one would not (absent or null: that one). */
+  widenText?: string | null;
+  /** What the change will do that its lines alone do not say (the mail filter). Absent or empty: nothing. */
+  warnings?: readonly PlanWarning[];
   hash: string;
   lines: readonly ChangeLineView[];
   /** The hidden fields that say what to change, posted again on confirm. Never a secret. */
@@ -641,6 +658,117 @@ export interface PresetEditView extends OwnerFrame {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The mail filter (GET /owner/mail-filter and the answer of POST /owner/mail-filter/test)
+//
+// Rule values, folder names, account labels and everything typed into the test box are owner-typed or mail-derived text:
+// the renderer escapes every one of them wherever it appears.
+
+/** One rule of a filter policy, as the numbered list shows it. */
+export interface MailFilterRuleView {
+  /** Its position in the list, from 0 (what the Remove form posts). */
+  index: number;
+  kind: 'address' | 'domain' | 'folder' | 'subject';
+  value: string;
+  effect: 'block' | 'allow';
+  /** address and domain rules only: the sender, or anyone on the message; null for the others. */
+  field: 'from' | 'any' | null;
+  /** The digest of the rule (what the Remove form posts, so a stale page cannot remove another rule). */
+  digest: string;
+}
+
+/** The filter settings of one target: all accounts without their own ('*'), or one account. */
+export interface MailFilterPolicyView {
+  mode: 'block' | 'allow';
+  rules: readonly MailFilterRuleView[];
+  /** The ids of the ticked built-in categories. */
+  categories: readonly string[];
+  ai: boolean;
+  /** This account's own daily cap of AI checks; null: only the overall budget applies. */
+  aiDailyCalls: number | null;
+}
+
+/** One mail account in the page's list. */
+export interface MailFilterAccountView {
+  id: string;
+  label: string;
+  /** It has settings of its own (otherwise it uses the settings for all accounts). */
+  own: boolean;
+  /** Whether a filter applies to it now. */
+  state: MailFilterStateView;
+  /** One plain line of what applies (empty when unknown). */
+  summary: string;
+  /** Today's AI checks of this account and times a message of it was withheld; null: could not be read. */
+  aiUsed: number | null;
+  withheld: number | null;
+}
+
+/** A built-in category as the page offers it. */
+export interface MailFilterCategoryView { id: string; label: string; catches: string }
+
+/** The AI settings that apply to every account. */
+export interface MailFilterAiView {
+  model: 'clef-flash' | 'clef-2';
+  dailyCalls: number;
+  threshold: number;
+  /** The deployment has the Workers AI binding. */
+  connected: boolean;
+  /** AI checking is on for some account, or for the settings for all accounts. */
+  inUse: boolean;
+  /** What the chosen daily budget costs on the chosen model, in plain words; null: not known. */
+  cost: string | null;
+  /** The budget is more than the model's free daily allowance covers. */
+  exceedsFree: boolean;
+}
+
+/** The answer of the test box. */
+export interface MailFilterTestResultView {
+  /** 'unchecked': the AI would have to judge it and could not, so a real message like it would stay hidden. */
+  outcome: 'hidden' | 'shown' | 'unchecked';
+  /** e.g. 'Would be hidden: rule 3 (domain bank.example)'. */
+  headline: string;
+  /** Further plain sentences (what was not tested, scores); may be empty. */
+  notes: readonly string[];
+}
+
+/** The test box: what it holds now and, after a test, the answer or why the form was refused. */
+export interface MailFilterTestView {
+  account: string;
+  from: string;
+  subject: string;
+  text: string;
+  result: MailFilterTestResultView | null;
+  reasons: readonly string[];
+}
+
+export interface MailFilterPageView extends OwnerFrame {
+  /**
+   * The state of the mail filter itself: 'none': no filter is stored (Claude sees all mail it may read); 'stored': a readable
+   * filter is stored; 'unreadable': one is stored but cannot be applied (Claude reads no mail); 'unavailable': the settings
+   * could not be read just now.
+   */
+  settings: 'none' | 'stored' | 'unreadable' | 'unavailable';
+  /** Panel settings are switched off by the deployment (PANEL_SETTINGS=off): the filter above still applies, and nothing
+   *  can be changed. Absent or false: the switch is on. */
+  switchedOff?: boolean;
+  /** The Gmail accounts whose settings hold a folder rule for `archive`, which hides nothing there. Absent or empty: none. */
+  gmailArchive?: readonly string[];
+  /** The mail accounts; null: the account configuration could not be read. */
+  accounts: readonly MailFilterAccountView[] | null;
+  /** What the editor part shows: '*' (all accounts without their own settings) or an account id. */
+  target: string;
+  /** The settings that apply to `target` now; null: not known (unreadable, unavailable, or an unknown account). */
+  policy: MailFilterPolicyView | null;
+  categories: readonly MailFilterCategoryView[];
+  /** null: not known. */
+  ai: MailFilterAiView | null;
+  /** Today's AI checks in all and by the test box; null: could not be read. `day` is the UTC day they are counted for. */
+  usage: { aiTotal: number | null; testUsed: number | null; testCap: number; day: string };
+  /** Settings problems in plain words. */
+  problems: readonly string[];
+  test: MailFilterTestView;
+}
+
+// ---------------------------------------------------------------------------------------------
 // The exported page functions (implemented in overview.ts, accounts.ts, activity.ts, security.ts; pages.ts re-exports all)
 //
 //   overviewPage(v: OverviewView, nonce: string): string     GET /owner
@@ -671,3 +799,8 @@ export interface PresetEditView extends OwnerFrame {
 // S3 (tools.ts): toolsPage(v: ToolsPageView, nonce)        GET /owner/tools
 //                toolEditPage(v: ToolEditView, nonce)      GET /owner/tool?base=<built-in name>
 //                presetEditPage(v: PresetEditView, nonce)  GET /owner/preset?new=1[&base=<category tool>[&guide=send-only-to]] | ?name=<preset>
+//
+// The mail filter (mail-filter.ts): mailFilterPage(v: MailFilterPageView, nonce)   GET /owner/mail-filter[?account=<id>|*]
+// and the answer of POST /owner/mail-filter/test (fields account, from, subject, text). Its changes are settings forms
+// (edits mf-rule-add, mf-rule-remove, mf-mode, mf-category, mf-ai, mf-own, mf-defaults, mf-global, mf-off; fields in
+// src/auth/mail-filter-form.ts).

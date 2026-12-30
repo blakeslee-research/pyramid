@@ -120,16 +120,13 @@ describe('a present but unreadable tools section fails closed: every built-in hi
     for (const raw of ['not json', '[]', '{"v":2,"sections":{}}']) {
       const v = parseStoredDoc(raw);
       expect(v.view.tools).toBe(FAIL_CLOSED.tools);
-      // S3 fix pass (S-a): the view also says a mail filter may be present (it cannot be known).
-      expect(v.view).toEqual({ ...FAIL_CLOSED, mailFilterPresent: true });
+      expect(v.view).toEqual(FAIL_CLOSED);
       expect(v.present.has('tools')).toBe(true);
     }
   });
 
   it('failClosedFor names tools like any section', () => {
-    // S3 fix pass (S-a): `mailFilterPresent` is true unless the caller knows better.
-    expect(failClosedFor(['tools'])).toEqual({ apps: null, accounts: null, icloud: null, policy: null, tools: FAIL_CLOSED.tools, mailFilterPresent: true });
-    expect(failClosedFor(['tools'], false).mailFilterPresent).toBe(false);
+    expect(failClosedFor(['tools'])).toEqual({ apps: null, accounts: null, icloud: null, policy: null, tools: FAIL_CLOSED.tools, mailFilter: null });
   });
 });
 
@@ -192,39 +189,26 @@ describe('S3 fix pass (A-4, B-1): refused owner text and prototype names drop th
   });
 });
 
-describe('S3 fix pass (S-a): mailFilterPresent, the rollback-guard marker', () => {
-  it('false with no document, an empty document, a tools-only document or another unknown section; the Config stays the very same object', () => {
+// F1 reads the section S3 only recognised (its marker `mailFilterPresent` is gone); what a stored filter means is tested in
+// mail-filter-doc.test.ts. Here: the two sections are read independently of each other.
+describe('the tools section next to a mail filter', () => {
+  it('no mail filter with no document, an empty one, a tools-only one or another unknown section; the Config stays the very same object', () => {
     const env = testEnv({ LINKED_TOKEN_KEY: STRONG_KEY });
     const cfg = parseConfig(env);
-    expect(parseStoredDoc('').view.mailFilterPresent).toBe(false);
-    expect(EMPTY_VIEW.mailFilterPresent).toBe(false);
+    expect(parseStoredDoc('').view.mailFilter).toBeNull();
     for (const doc of [{ v: 1, sections: {} } as PanelDoc, toolsDoc({ builtin: { mail_send: { hidden: true } }, presets: {} }),
       panelDoc({ extra: { future: { minReader: 3, items: {} } } })]) {
       const snap = panelSnapshot(doc);
-      expect(snap.view.mailFilterPresent, JSON.stringify(doc)).toBe(false);
+      expect(snap.view.mailFilter, JSON.stringify(doc)).toBeNull();
       expect(withSettings(cfg, snap)).toBe(cfg);
     }
   });
 
-  it('true when the stored document has an own mailFilter section, whatever it holds; ignored otherwise (unknown-section rule)', () => {
-    const env = testEnv({ LINKED_TOKEN_KEY: STRONG_KEY });
-    const cfg = parseConfig(env);
-    for (const content of [{ minReader: 2, items: { rules: [] } }, null, 'x', { minReader: 1, items: null }]) {
-      const doc = { v: 1, sections: { mailFilter: content } } as unknown as PanelDoc;
-      const v = validateDoc(doc);
-      expect(v.view.mailFilterPresent, JSON.stringify(content)).toBe(true);
-      expect(v.problems).toEqual([]);
-      expect(v.view.tools).toBeNull();
-      expect(v.doc!.sections.mailFilter).toEqual(content);
-      expect(withSettings(cfg, panelSnapshot(doc))).toBe(cfg);
-    }
+  it('an unreadable mail filter leaves the tools section as it is', () => {
     const both = validateDoc({ v: 1, sections: { mailFilter: {}, tools: { minReader: 1, items: { builtin: {}, presets: {} } } } } as unknown as PanelDoc);
-    expect(both.view.mailFilterPresent).toBe(true);
-    expect(both.view.tools).not.toBeNull();
-  });
-
-  it('true when the document is not a version-1 document (it cannot be known)', () => {
-    for (const raw of ['not json', '[]', '{"v":2,"sections":{"mailFilter":{}}}', '{"v":2,"sections":{}}']) expect(parseStoredDoc(raw).view.mailFilterPresent, raw).toBe(true);
+    expect(both.view.mailFilter).toEqual({ state: 'unreadable', cause: 'section' });
+    expect(both.view.tools).toEqual({ builtin: {}, presets: {}, failClosed: false });
+    expect(both.problems).toEqual([{ code: 'settings_section_unreadable', section: 'mailFilter' }]);
   });
 });
 
@@ -296,35 +280,6 @@ describe('an unavailable store fails closed for tools exactly as for the other s
     now += SETTINGS_CACHE_TTL_MS + 1;
     t.state.failNext('settingsGet');
     const s = await loadSettings(t.deps, 'cid');
-    // S3 fix pass (S-a): past the lifetime the mail filter may have been added since: `mailFilterPresent` true.
-    expect(s.view).toEqual({ ...FAIL_CLOSED, mailFilterPresent: true });
-  });
-
-  it('S-a: mailFilterPresent through loadSettings: the stored answer, the young head\'s answer in an outage, else true; off is false', async () => {
-    const t = deps();
-    let now = 11_000_000;
-    vi.spyOn(Date, 'now').mockImplementation(() => now);
-    // Nothing known: true.
-    t.state.failNext('settingsGet');
-    expect((await loadSettings(t.deps, 'cid')).view.mailFilterPresent).toBe(true);
-    // A head without the section: false, also in an outage while the head is young; true past the lifetime.
-    await seed(t, toolsDoc({ builtin: {}, presets: {} }));
-    expect((await loadSettings(t.deps, 'cid')).view.mailFilterPresent).toBe(false);
-    t.state.failNext('settingsGet');
-    expect((await loadSettings(t.deps, 'cid')).view.mailFilterPresent).toBe(false);
-    now += SETTINGS_CACHE_TTL_MS + 1;
-    t.state.failNext('settingsGet');
-    expect((await loadSettings(t.deps, 'cid')).view.mailFilterPresent).toBe(true);
-    // A head with the section: true, also in an outage while the head is young.
-    resetSettingsCache();
-    await seed(t, { v: 1, sections: { mailFilter: { minReader: 2, items: {} } } });
-    expect((await loadSettings(t.deps, 'cid')).view.mailFilterPresent).toBe(true);
-    t.state.failNext('settingsGet');
-    expect((await loadSettings(t.deps, 'cid')).view.mailFilterPresent).toBe(true);
-    // PANEL_SETTINGS=off ignores the stored document (the documented break-glass): false.
-    const off = createTestDeps({ env: { PANEL_SETTINGS: 'off' } });
-    await seed(off, { v: 1, sections: { mailFilter: {} } });
-    resetSettingsCache();
-    expect((await loadSettings(off.deps, 'cid')).view.mailFilterPresent).toBe(false);
+    expect(s.view).toEqual({ ...FAIL_CLOSED, mailFilter: { state: 'unreadable', cause: 'settings' } });
   });
 });

@@ -28,6 +28,7 @@ import type {
 } from '../../gateway/contract';
 import type {
   MailAppendedDto, MailAppendOptions, MailChange, MailConnector, MailContainerDto, MailContainerListDto, MailContainerRef,
+  MailDescribeDto, MailDescribeItemDto, MailDescribeOptions,
   MailEnvelopeDto, MailErrorDto, MailFetchedDto, MailFetchOptions, MailListOptions, MailPageRequest, MailQuery, MailRole,
   MailSearchPageDto, MailUpdateOptions, MailUpdateOutcomeDto, MailUpdateResultDto,
 } from '../../categories/mail/dto';
@@ -473,6 +474,59 @@ export function createImapMail(h: ConnectorHandles<unknown>): MailConnector {
     });
   }
 
+  /**
+   * The messages named by `ids` as the listing shows them (the mail filter's read): per mailbox and UIDVALIDITY of the
+   * ids, in order of first appearance, EXAMINE expecting it, then the search's listing FETCH of those UIDs. Read
+   * commands only. A missing mailbox is handled as fetchMessage handles it (forgetFolders), but answered as items.
+   */
+  async function describeIds(ids: readonly LocalId[], o: MailDescribeOptions): Promise<MailDescribeDto> {
+    const { snippets } = o as { readonly snippets?: unknown };
+    if (typeof snippets !== 'boolean') throw internal();
+    // Every id is read before the first command, so a malformed one sends nothing.
+    const refs: UpdateRef[] = [];
+    const sources: { readonly mailbox: string; readonly uidValidity: number }[] = [];
+    for (const id of ids) {
+      const r = unpackMessageLocal(id);
+      if (r === null) throw internal();
+      refs.push({ id, mailbox: r.mailbox, uidValidity: r.uidValidity, uid: r.uid });
+      if (!sources.some((x) => x.mailbox === r.mailbox && x.uidValidity === r.uidValidity)) sources.push({ mailbox: r.mailbox, uidValidity: r.uidValidity });
+    }
+    if (refs.length === 0) return { items: [] };
+    const groups = sources.map((x) => ({
+      mailbox: x.mailbox,
+      uidValidity: x.uidValidity,
+      refs: refs.filter((r) => r.mailbox === x.mailbox && r.uidValidity === x.uidValidity),
+    }));
+    return imap('read', async (s) => {
+      const out = new Map<string, MailDescribeItemDto>();
+      for (const g of groups) {
+        let sel: ImapSelected;
+        try {
+          sel = await s.examine(g.mailbox, { expectUidValidity: g.uidValidity });
+        } catch (e) {
+          if (e instanceof BridgeError && e.code === 'not_found') {
+            await s.forgetFolders();
+            for (const r of g.refs) out.set(r.id, { local: r.id, found: false, error: 'not_found', reason: 'mailbox' });
+            continue;
+          }
+          if (e instanceof BridgeError && e.code === 'stale_id') {
+            for (const r of g.refs) out.set(r.id, { local: r.id, found: false, error: 'stale_id' });
+            continue;
+          }
+          throw e;
+        }
+        const uids: number[] = [];
+        for (const r of g.refs) if (!uids.includes(r.uid)) uids.push(r.uid);
+        const summaries = await s.fetchSummaries(uids, snippets ? { snippetBytes: KIT_LIMITS.snippetFetchBytes } : {});
+        for (const r of g.refs) {
+          const m = summaries.find((x) => x.uid === r.uid);
+          if (m !== undefined) out.set(r.id, { local: r.id, found: true, envelope: envelope(sel, m.uid, m, snippets) });
+        }
+      }
+      return { items: ids.map((id): MailDescribeItemDto => out.get(id) ?? { local: id, found: false, error: 'not_found' }) };
+    });
+  }
+
   /** APPEND to the container the category resolved; the result's local from APPENDUID (null without it). */
   async function append(m: ComposedMessage, o: MailAppendOptions, flags: readonly ImapAppendFlag[], forgetOnNotFound: boolean): Promise<MailAppendedDto> {
     const mailbox = mailboxOf(o.container.local);
@@ -494,6 +548,7 @@ export function createImapMail(h: ConnectorHandles<unknown>): MailConnector {
     search,
     fetchMessage,
     update,
+    describe: describeIds,
     /** \Seen \Draft; not_found drops the folder cache, every error is rethrown unchanged (the category adds its hint). */
     saveDraft: (m: ComposedMessage, o: MailAppendOptions): Promise<MailAppendedDto> => append(m, o, ['\\Seen', '\\Draft'], true),
     /** \Seen; every error rethrown, no cache drop (the old service's Sent copy appended directly). */

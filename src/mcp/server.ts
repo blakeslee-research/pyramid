@@ -39,16 +39,10 @@ import { registerAccountTools } from './tools/account';
  * S3: `surface` is the request's tool surface (absent → the identity surface); `calledName` is the tool name of the
  * request when it is a `tools/call` (handler.ts reads it from the parsed body), used only for the old-name answer.
  *
- * S3 rollback guard: `mailFilterPresent` is true when the stored settings hold a `mailFilter` section (a later step's) or
- * the code cannot know whether they do (SettingsView.mailFilterPresent). handler.ts sets it ONLY when true; this code
- * cannot apply that filter, so the mail tools then refuse every call that reads or names stored mail
- * (src/gateway/tools.ts mailFilterRefuses). Absent or false: nothing changes. `mailFilterUnknown` (set by handler.ts
- * only with `mailFilterPresent`, when the settings snapshot's source is 'unavailable'): the guard is on because the
- * settings could not be read, not because a filter is known to be stored, so its refusal carries the "try again" hint.
+ * The owner's mail filter is `deps.mailFilter` (AppDeps, set by handler.ts per request), not a member of its own.
  */
 export type ToolDeps = {
-  deps: AppDeps; scope: RequestScope; nonce: string; grant?: GrantView; surface?: ToolSurface; calledName?: string; mailFilterPresent?: boolean;
-  mailFilterUnknown?: boolean;
+  deps: AppDeps; scope: RequestScope; nonce: string; grant?: GrantView; surface?: ToolSurface; calledName?: string;
 };
 
 export const SERVER_NAME = 'icloud-mcp-bridge';

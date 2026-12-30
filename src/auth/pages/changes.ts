@@ -91,7 +91,7 @@ export function planPage(v: PlanView, nonce: string): string {
   const kept = v.ceilingKept ?? [];
   const keptCodes = kept.map((x) => `<code>${esc(x)}</code>`).join(' ');
   const direction = widen
-    ? `<p class="warn" id="plan-direction" data-direction="widen">${esc(WIDEN_TEXT)}</p>${kept.length === 0 ? '' : `\n<p class="muted" id="plan-ceiling">${esc(CEILING_KEPT_TEXT)} ${keptCodes}</p>`}`
+    ? `<p class="warn" id="plan-direction" data-direction="widen">${esc(v.widenText ?? WIDEN_TEXT)}</p>${kept.length === 0 ? '' : `\n<p class="muted" id="plan-ceiling">${esc(CEILING_KEPT_TEXT)} ${keptCodes}</p>`}`
     : kept.length === 0 ? `<p class="notice" id="plan-direction" data-direction="narrow">${esc(NARROW_TEXT)}</p>`
       : `<p class="warn" id="plan-direction" data-direction="narrow" data-reason="ceiling">${esc(CEILING_NARROW_TEXT)} ${keptCodes}</p>`;
   const secret = v.secretAgain ? `<p>${esc(SECRET_AGAIN_TEXT)}</p>${textField('secret', 'Client secret', '', { type: 'password', maxlength: 512, required: true })}` : '';
@@ -102,9 +102,10 @@ export function planPage(v: PlanView, nonce: string): string {
   const stepUpField = widen ? '<input type="hidden" name="stepup" value="">' : '';
   const form = `<form method="post" action="${SETTINGS_APPLY_PATH}" id="confirm-change"${stepUpAttr}>${hiddenFields(v, { ...v.fields, hash: v.hash })}${stepUpField}${secret}<button type="submit">${widen ? 'Confirm with passkey and save' : 'Save this change'}</button></form>
 <p id="stepup-status" class="status" role="status" aria-live="polite"></p>`;
+  const warnings = (v.warnings ?? []).map((w) => `<div class="warn" data-plan-warning><p>${esc(w.text)}</p>${w.items === undefined || w.items.length === 0 ? '' : `<ul>${w.items.map((i) => `<li>${esc(i)}</li>`).join('')}</ul>`}</div>\n`).join('');
   const body = `${message}<p class="big" id="plan-summary">${esc(v.summary)}</p>
 ${direction}
-<h2>Exactly what changes</h2>
+${warnings}<h2>Exactly what changes</h2>
 ${linesTable(v.lines, 'plan-lines')}
 ${toolPreviewSection(v.preview)}${unlisted}${removal}${form}
 <p><a href="${esc(v.back)}">Cancel: change nothing</a></p>

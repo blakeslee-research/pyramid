@@ -126,6 +126,9 @@ export const gmailMail = defineConnectorDecl({
   //  - mail_draft: the original of a reply (1), its thread (1), the draft (1).
   // The send itself is the core recipe and never passes through these handles. The vault's own refresh and single retry
   // happen below the handle and are not counted.
+  // Under the owner's mail filter an update of 50 ids sends the label list once, one read per id (describe) and the writes:
+  // 1 + 50 + 100 = 151, below the ceiling; a filtered search refills only as many pages as fit below it
+  // (src/gateway/mail-filter/missing.ts).
   limits: { concurrency: 5, requestMs: 20_000, maxResponseBytes: 6_291_456, requestsPerCall: 160 },
   // The core send recipe (messages/send with raw and threadId) and the server's own sent copy (Gmail labels it SENT).
   send: 'gmail-send',

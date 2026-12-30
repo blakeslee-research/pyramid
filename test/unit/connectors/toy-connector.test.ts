@@ -62,7 +62,11 @@ const SKIPPED: Readonly<Record<string, string>> = {
   'mail.http.save-draft': READ_ONLY_TOY,
   'mail.http.save-draft-refused': READ_ONLY_TOY,
   'mail.http.thread-ref': READ_ONLY_TOY,
+  'mail.http.missing-answers': READ_ONLY_TOY,
 };
+
+/** The cases about the optional `describe`, which the toy does not implement: registered for it, skipped by the kit. */
+const OPTIONAL: readonly string[] = ['mail.core.describe', 'mail.http.describe'];
 
 /** The kit's and the mail suite's cases the toy runs and passes. */
 const RUNS: readonly string[] = [
@@ -391,16 +395,17 @@ describe('the toy connector and the conformance kit', () => {
     const all = registeredCases(conformanceTarget(toyMailConnector), { suite: mailConformance as unknown as ConformanceSuite<unknown> }).map((c) => c.name);
     expect(Object.keys(SKIPPED).filter((n) => !all.includes(n))).toEqual([]);
     expect(Object.values(SKIPPED).filter((r) => r.trim().length < 20)).toEqual([]);
-    expect(all.filter((n) => !(n in SKIPPED))).toEqual(RUNS);
-    expect(all).toHaveLength(2 + 42);
+    expect(all.filter((n) => !(n in SKIPPED))).toEqual([...RUNS, ...OPTIONAL]);
+    expect(all).toHaveLength(2 + 45);
     expect(RUNS).toHaveLength(2 + 15);
   });
 
   it('every case registered for it passes', async () => {
     const mine = registeredCases(conformanceTarget(toyMailConnector, TOY_OPTIONS), TOY_OPTIONS).map((c) => c.name);
-    expect(mine).toEqual([...RUNS, ...TOY_CASES]);
+    expect(mine).toEqual([...RUNS, ...OPTIONAL, ...TOY_CASES]);
     const verdicts = await conformanceVerdicts(toyMailConnector, TOY_OPTIONS);
-    expect(verdicts.filter((v) => v.status !== 'pass')).toEqual([]);
+    expect(verdicts.filter((v) => v.status !== 'pass')).toEqual(
+      OPTIONAL.map((name) => ({ name, status: 'skip', reason: 'the connector does not implement the optional method describe' })));
   });
 });
 

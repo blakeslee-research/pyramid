@@ -1920,8 +1920,12 @@ export function scanWebQuotaKeys(file: string, src: string, allowed: readonly st
   return kept!.length > stripped!.length ? kept! : stripped!;
 }
 
-/** THE (empty) allow-list of files that may name an `mf-` (mail-filter) quota key in S3. The mail-filter step adds its writer here, in its own reviewed commit. */
-export const MF_KEY_ALLOWED_FILES: readonly string[] = [];
+/**
+ * THE allow-list of files that may name an `mf-` (mail-filter) quota key. S3 shipped the key grammar with no writer (the list was
+ * empty); F1, the mail filter, adds its one writer: the verdict module, which charges the model budget, counts withheld mail
+ * and reads the counters for the panel (the test box and the page call its functions and name no key).
+ */
+export const MF_KEY_ALLOWED_FILES: readonly string[] = ['src/gateway/mail-filter/verdicts.ts'];
 /** The only exemption: the two files that define the grammar (the key validator, and the key types of BridgeStateApi). */
 export const MF_KEY_DEFINITION_FILES: readonly string[] = ['src/state/state-keys.ts', 'src/core/state.ts'];
 /**
@@ -1936,7 +1940,7 @@ export function scanMailFilterQuotaKeys(file: string, src: string, allowed: read
   definitions: readonly string[] = MF_KEY_DEFINITION_FILES): Violation[] {
   if (definitions.includes(file) || allowed.includes(file)) return [];
   const noComments = stripSource(src).noComments;
-  const rule = 'mail-filter quota key (mf-classify, mf-withheld, mf-test) named outside its definition files: nothing writes one in S3';
+  const rule = 'mail-filter quota key (mf-classify, mf-withheld, mf-test) named outside its definition files and the verdict module';
   const [stripped, kept] = [decodeEscapes(noComments), decodeEscapes(noComments, { keepContinuations: true })]
     .map((t) => matchAll(file, t, new RegExp(MF_KEY_SOURCE, 'g'), rule));
   return kept!.length > stripped!.length ? kept! : stripped!;
@@ -2073,18 +2077,21 @@ describe('nothing writes a web quota key in S3: the allow-list is empty (decisio
   });
 });
 
-describe('nothing writes an mf- (mail-filter) quota key in S3: the allow-list is empty (readers first, as for the web keys)', () => {
-  it('holds for every file in src/, the allow-list is empty, and the only exemption is the two definition files', () => {
+describe('only the mail filter\'s verdict module writes an mf- quota key (F1; S3 shipped the grammar with no writer)', () => {
+  it('holds for every file in src/: the allow-list is the verdict module alone, beside the two definition files', () => {
     expect(runRule(FILES, (f, s) => scanMailFilterQuotaKeys(f, s))).toEqual([]);
-    expect(MF_KEY_ALLOWED_FILES).toEqual([]);
+    expect(MF_KEY_ALLOWED_FILES).toEqual(['src/gateway/mail-filter/verdicts.ts']);
     expect([...MF_KEY_DEFINITION_FILES]).toEqual(['src/state/state-keys.ts', 'src/core/state.ts']);
   });
 
-  it('is not vacuous: the definition files do name the keys, and they are the ONLY files that name them', () => {
-    for (const f of MF_KEY_DEFINITION_FILES) expect(scanMailFilterQuotaKeys(f, FILES.get(f)!, [], []).length, f).toBeGreaterThan(0);
+  it('is not vacuous: the definition files and the verdict module name the keys, and they are the ONLY files that name them', () => {
+    for (const f of [...MF_KEY_DEFINITION_FILES, ...MF_KEY_ALLOWED_FILES]) expect(scanMailFilterQuotaKeys(f, FILES.get(f)!, [], []).length, f).toBeGreaterThan(0);
     const naming = [...FILES].filter(([f, s]) => scanMailFilterQuotaKeys(f, s, [], []).length > 0).map(([f]) => f).sort();
-    expect(naming).toEqual([...MF_KEY_DEFINITION_FILES].sort());
+    expect(naming).toEqual([...MF_KEY_DEFINITION_FILES, ...MF_KEY_ALLOWED_FILES].sort());
     for (const name of ['MF_CLASSIFY', 'MF_WITHHELD', 'MF_TEST']) expect(stripSource(FILES.get('src/state/state-keys.ts')!).code).toMatch(new RegExp(`export const ${name}\\b`));
+    // The writer is accepted only through the list.
+    expect(scanMailFilterQuotaKeys('src/gateway/mail-filter/verdicts.ts', "const k = 'mf-test@g';")).toEqual([]);
+    expect(scanMailFilterQuotaKeys('src/gateway/mail-filter/enforce.ts', "const k = 'mf-test@g';")).toHaveLength(1);
   });
 
   it('flags every spelling of an mf- key outside the definition files, and nothing that only looks alike', () => {
@@ -2108,7 +2115,7 @@ describe('nothing writes an mf- (mail-filter) quota key in S3: the allow-list is
       "const a = 'mf'; const b = 'mf_classify'; const c = 'mfclassify'; const d = 'mf classify'; const e = 'mail-mf-ok'; const f = 'IMF_FIXDATE';", "const a = 'm' + 'f';",
       'const classify = 1; const withheld = 2;',
     ]) expect(scanMailFilterQuotaKeys('src/gateway/quotas.ts', src), src).toEqual([]);
-    // The empty list is the one place to allow a writer: an allowed file is accepted, any other is still flagged.
+    // The list is the one place to allow a writer: an allowed file is accepted, any other is still flagged.
     expect(scanMailFilterQuotaKeys('src/gateway/mail-filter.ts', "await state.consumeQuota('mf-classify@g', 1, 5, 'utc-day');", ['src/gateway/mail-filter.ts'])).toEqual([]);
     expect(scanMailFilterQuotaKeys('src/gateway/other.ts', "await state.consumeQuota('mf-classify@g', 1, 5, 'utc-day');", ['src/gateway/mail-filter.ts']).length).toBe(1);
     expect(scanMailFilterQuotaKeys('src/gateway/mail-filter.ts', "await state.consumeQuota('mf-classify@g', 1, 5, 'utc-day');").length).toBe(1);
@@ -2621,6 +2628,7 @@ describe('test seams stay inert in a deployed Worker (test-seam rule)', () => {
       'src/gateway/calendar-call.ts __setCalendarConnectorsForTest', // D4c-calendar: the calendar call entry's manifest overlay
       'src/gateway/call-context.ts __setMailConnectorsForTest',
       'src/gateway/contacts-call.ts __setContactsConnectorsForTest', // D4c-contacts: the contacts call entry's manifest overlay
+      'src/gateway/mail-filter/classifier.ts __closeCircuitForTest', // F1: closes the isolate's model circuit between tests
       'src/gateway/tools.ts __setCallDepsForTest', 'src/gateway/tools.ts __setEntriesForTest', // D6c: the tool layer's seams (the second replaces __setServicesSeamForTest: the per-request entries, for the fakes)
       'src/protocols/ical/rrule-safety.ts __clearRuleCacheForTest',
     ]);
@@ -3290,8 +3298,12 @@ describe('reach: the handles, the inspectors and the category kit have only thei
     // CardDAV code was its last live importer, so it is no longer in the bundle)
     expect([...live.keys()].sort()).toEqual([
       'src/app.ts', 'src/auth/authorize.ts', 'src/auth/browser-js.ts', 'src/auth/edge.ts', 'src/auth/favicon.ts', 'src/auth/front.ts', 'src/auth/ip.ts',
-      'src/auth/link-account.ts', 'src/auth/maintenance.ts', 'src/auth/owner.ts', 'src/auth/pages.ts', 'src/auth/pages/account-edit.ts', 'src/auth/pages/accounts.ts', 'src/auth/pages/activity.ts', 'src/auth/pages/apps.ts',
-      'src/auth/pages/changes.ts', 'src/auth/pages/layout.ts',
+      // F1: +12 (the mail filter: its settings section and planner src/settings/mail-filter-{doc,plan}.ts; the core
+      // src/gateway/mail-filter/{categories,classifier,enforce,facts,missing,rules,verdicts}.ts (types.ts is type-only, so it
+      // is not in the closure); the form, test box and page src/auth/{mail-filter-form,mail-filter-test}.ts and
+      // src/auth/pages/mail-filter.ts). Written by the proof writer from the tree; the integrator confirms list and count.
+      'src/auth/link-account.ts', 'src/auth/mail-filter-form.ts', 'src/auth/mail-filter-test.ts', 'src/auth/maintenance.ts', 'src/auth/owner.ts', 'src/auth/pages.ts', 'src/auth/pages/account-edit.ts', 'src/auth/pages/accounts.ts', 'src/auth/pages/activity.ts', 'src/auth/pages/apps.ts',
+      'src/auth/pages/changes.ts', 'src/auth/pages/layout.ts', 'src/auth/pages/mail-filter.ts',
       'src/auth/pages/overview.ts', 'src/auth/pages/policy.ts', 'src/auth/pages/security.ts', 'src/auth/pages/tools.ts', 'src/auth/passkey.ts', 'src/auth/provider.ts',
       'src/auth/session.ts', 'src/auth/setup.ts', 'src/auth/stepup.ts', 'src/auth/token-guard.ts', 'src/auth/tools-form.ts',
       'src/categories/calendar/dto.ts', 'src/categories/calendar/entry.ts', 'src/categories/calendar/hooks.ts', 'src/categories/calendar/inspect.ts', 'src/categories/calendar/module.ts',
@@ -3318,7 +3330,8 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       'src/gateway/accounts.ts', 'src/gateway/calendar-call.ts', 'src/gateway/call-context.ts', 'src/gateway/category-kit.ts', 'src/gateway/checked-egress.ts', 'src/gateway/contacts-call.ts',
       'src/gateway/cursors.ts', 'src/gateway/dav-call.ts',
       'src/gateway/dto-common.ts', 'src/gateway/fanout.ts', 'src/gateway/handles.ts', 'src/gateway/hosts.ts', 'src/gateway/ids.ts', 'src/gateway/inspect.ts', 'src/gateway/inspectors/rest-mail.ts',
-      'src/gateway/kit.ts', 'src/gateway/oauth/access.ts', 'src/gateway/oauth/identity.ts', 'src/gateway/oauth/providers.ts', 'src/gateway/oauth/seal.ts', 'src/gateway/quotas.ts', 'src/gateway/registry.ts',
+      'src/gateway/kit.ts', 'src/gateway/mail-filter/categories.ts', 'src/gateway/mail-filter/classifier.ts', 'src/gateway/mail-filter/enforce.ts', 'src/gateway/mail-filter/facts.ts',
+      'src/gateway/mail-filter/missing.ts', 'src/gateway/mail-filter/rules.ts', 'src/gateway/mail-filter/verdicts.ts', 'src/gateway/oauth/access.ts','src/gateway/oauth/identity.ts', 'src/gateway/oauth/providers.ts', 'src/gateway/oauth/seal.ts', 'src/gateway/quotas.ts', 'src/gateway/registry.ts',
       'src/gateway/resolve.ts', 'src/gateway/rest-send.ts', 'src/gateway/routes.ts', 'src/gateway/send.ts', 'src/gateway/session-scope.ts', 'src/gateway/sessions/imap.ts', 'src/gateway/sessions/smtp.ts', 'src/gateway/surface.ts', 'src/gateway/tool-catalog.ts', 'src/gateway/tools.ts',
       'src/index.ts', 'src/mcp/audit.ts', 'src/mcp/compat.ts',
       'src/mcp/handler.ts', 'src/mcp/render.ts', 'src/mcp/schemas.ts', 'src/mcp/server.ts', 'src/mcp/tools/account.ts', 'src/mcp/tools/accounts.ts',
@@ -3340,10 +3353,10 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       // the Tools page src/auth/pages/tools.ts and its form parser src/auth/tools-form.ts; each sits in its sorted place in this list). Written
       // by the security-net writer while the other S3 writers were still creating these files; confirmed against the real closure by the
       // integrator (S3 part 1, 2026-11-19): exactly these, 183 modules.
-      'src/settings/canonical.ts', 'src/settings/doc.ts', 'src/settings/plan.ts', 'src/settings/store.ts', 'src/settings/tools-doc.ts', 'src/settings/validate.ts',
+      'src/settings/canonical.ts', 'src/settings/doc.ts', 'src/settings/mail-filter-doc.ts', 'src/settings/mail-filter-plan.ts', 'src/settings/plan.ts','src/settings/store.ts', 'src/settings/tools-doc.ts', 'src/settings/validate.ts',
       'src/state/bridge-state.ts', 'src/state/state-keys.ts',
     ]);
-    expect(live.size).toBe(184); // + 1 (src/auth/favicon.ts: the site icon, merged from main). S3: 177 + 6 (see the list; confirmed against the real closure by the S3 integrator). S2: 165 + 12 (see the list). S1a: 160 + the five owner panel page modules src/auth/pages/*.ts. D6c (confirmed by the test run: 166 - the service registry - the five facade shims src/{mail/service,linked/graph,linked/gmail,calendar/service,contacts/service}.ts). Before D6c, D6b stage 2: + 5 (gateway/{cursors,fanout,quotas,resolve}.ts, mcp/tools/accounts.ts). D6b stage 1: 157 + 7 (gateway/tools and the entry and tools of the three categories) - 3 (src/mcp/tools/{mail,calendar,contacts}.ts: no longer imported by live code); the facade shims and the service registry were still in the bundle until D6c
+    expect(live.size).toBe(196); // F1: 184 + 12 (the mail filter, see the list). Before F1: + 1 (src/auth/favicon.ts: the site icon, merged from main). S3: 177 + 6 (see the list; confirmed against the real closure by the S3 integrator). S2: 165 + 12 (see the list). S1a: 160 + the five owner panel page modules src/auth/pages/*.ts. D6c (confirmed by the test run: 166 - the service registry - the five facade shims src/{mail/service,linked/graph,linked/gmail,calendar/service,contacts/service}.ts). Before D6c, D6b stage 2: + 5 (gateway/{cursors,fanout,quotas,resolve}.ts, mcp/tools/accounts.ts). D6b stage 1: 157 + 7 (gateway/tools and the entry and tools of the three categories) - 3 (src/mcp/tools/{mail,calendar,contacts}.ts: no longer imported by live code); the facade shims and the service registry were still in the bundle until D6c
   });
 
   it('flags a value import of a pinned module from any other file, in every form, and accepts type-only imports and listed importers', () => {
@@ -3381,5 +3394,236 @@ describe('reach: the handles, the inspectors and the category kit have only thei
     expect(reachPinProblems(FILES, { 'src/gateway/nope': [] })).toEqual(['src/gateway/nope: no such module']);
     expect(reachPinProblems(FILES, { 'src/gateway/inspect': ['src/gateway/gone.ts'] })).toEqual(['src/gateway/inspect: pinned importer src/gateway/gone.ts does not exist']);
     expect(reachPinProblems(FILES, { 'src/gateway/category-kit': ['src/mcp/server.ts'] })).toEqual(['src/gateway/category-kit: pinned importer src/mcp/server.ts no longer imports it (remove it from the pin)']);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// THE MAIL FILTER (F1; SEC-129, SEC-132, SEC-134). One enforcement point, one caller of the model.
+
+export const MAIL_FILTER_DIR = 'src/gateway/mail-filter/';
+export const MAIL_FILTER_CLASSIFIER_FILE = 'src/gateway/mail-filter/classifier.ts';
+export const MAIL_FILTER_ENFORCE_FILE = 'src/gateway/mail-filter/enforce.ts';
+const CALL_CONTEXT = 'src/gateway/call-context.ts';
+
+/**
+ * The files, beside the classifier, that may NAME the Workers AI binding `AI`: its type in Env, the runtime builder of a /mcp
+ * request and the owner panel (which shows whether it is connected and hands it to the test box). They only pass it on:
+ * nobody but the classifier calls its `run`.
+ */
+export const AI_BINDING_FILES: readonly string[] = ['src/auth/owner.ts', 'src/core/env.ts', 'src/gateway/mail-filter/enforce.ts'];
+
+/** The identifier or name `AI` outside its pinned files, and `run` reached on the binding (`AI`, or `ai`) outside the classifier. */
+export function scanAiBinding(file: string, src: string, allowed: readonly string[] = AI_BINDING_FILES): Violation[] {
+  if (!file.startsWith('src/') || file === MAIL_FILTER_CLASSIFIER_FILE) return [];
+  const { noComments, code } = stripSource(src);
+  const v: Violation[] = [];
+  const flag = (text: string, source: string, rule: string): void => { v.push(...matchAll(file, text, new RegExp(source, 'g'), rule)); };
+  const run = 'ai: the model is run outside src/gateway/mail-filter/classifier.ts';
+  flag(code, '(?<![\\w$])(?:AI|ai)(?![\\w$])\\s*!?\\s*(?:\\?\\.|\\.)\\s*run(?![\\w$])', run);
+  flag(code, '\\((?:[^()]|\\([^()]*\\))*(?<![\\w$])AI(?![\\w$])[^()]*\\)\\s*!?\\s*(?:\\?\\.|\\.)\\s*run(?![\\w$])', run);
+  flag(code, '\\{[^{}]*(?<![\\w$])run(?![\\w$])[^{}]*\\}\\s*=\\s*[\\w$.?!]*(?<![\\w$])(?:AI|ai)(?![\\w$])', run);
+  flag(decodeEscapes(noComments), '(?<![\\w$])(?:AI|ai)[\'"`]?\\s*\\]?\\s*!?\\s*(?:\\?\\.)?\\[\\s*[\'"`]run[\'"`]', run);
+  if (!allowed.includes(file)) {
+    const named = 'ai: the Workers AI binding `AI` named outside its pinned files';
+    flag(code, '(?<![\\w$])AI(?![\\w$])', named);
+    // The name as a string that reads the binding: `env['AI']`, `get(env, 'AI')`, `'AI' in env`. (A longer text that merely
+    // quotes it, as the panel's "add this line to wrangler.jsonc" does, reads nothing.)
+    flag(decodeEscapes(noComments), '[\\[(,]\\s*([\'"`])AI\\1|([\'"`])AI\\2\\s+in(?![\\w$])', named);
+  }
+  return v;
+}
+
+/**
+ * call-context: every read of a checked connector (`.conn`) is the first argument of mailConnectorFor, so an operation can
+ * only receive what that function answers; no other spelling of the read either.
+ */
+export function scanRawConnector(file: string, src: string): Violation[] {
+  if (file !== CALL_CONTEXT) return [];
+  const { noComments, code } = stripSource(src);
+  const v: Violation[] = [];
+  const rule = 'mail filter: the raw checked connector is used other than as mailConnectorFor\'s argument';
+  for (const m of code.matchAll(/(?<![\w$])[\w$]+\s*(?:\?\.|\.)\s*conn(?![\w$])/g)) {
+    if (!/(?<![\w$.])mailConnectorFor\s*\(\s*$/.test(code.slice(0, m.index ?? 0))) v.push({ file, line: lineOf(code, m.index ?? 0), rule });
+  }
+  v.push(...matchAll(file, noComments, /\[\s*(['"`])conn\1\s*\]/g, rule));
+  v.push(...matchAll(file, code, /(?<![\w$])(?:const|let|var)\s*\{[^{}]*(?<![\w$])conn(?![\w$])[^{}]*\}/g, rule));
+  return v;
+}
+
+/** The optional connector method `describe`: the filter's, and the conformance cases that check the connectors. */
+export const DESCRIBE_CALLERS: readonly string[] = [MAIL_FILTER_ENFORCE_FILE, 'src/categories/mail/conformance.ts'];
+/** The one file whose `.describe(…)` is zod's (a string or a constant holding one). */
+const ZOD_DESCRIBE_FILE = 'src/mcp/schemas.ts';
+
+export function scanDescribeCalls(file: string, src: string, callers: readonly string[] = DESCRIBE_CALLERS): Violation[] {
+  if (!file.startsWith('src/') || callers.includes(file)) return [];
+  const { noComments, code } = stripSource(src);
+  const v: Violation[] = [];
+  const rule = 'mail filter: the connector method `describe` reached outside src/gateway/mail-filter/enforce.ts';
+  // `(?<!\.)\.` leaves a spread (`...describe`) alone.
+  for (const m of code.matchAll(/(?:\?\.|(?<!\.)\.)\s*describe(?![\w$])/g)) {
+    const after = noComments.slice((m.index ?? 0) + m[0].length);
+    if (file === ZOD_DESCRIBE_FILE && /^\s*\(\s*(?:['"`]|[A-Z][A-Z0-9_]*\s*\))/.test(after)) continue;
+    v.push({ file, line: lineOf(code, m.index ?? 0), rule });
+  }
+  v.push(...matchAll(file, decodeEscapes(noComments), /\[\s*(['"`])describe\1\s*\]/g, rule));
+  v.push(...matchAll(file, code, /(?<![\w$])(?:const|let|var)\s*\{[^{}]*(?<![\w$])describe(?![\w$])[^{}]*\}\s*=/g, rule));
+  return v;
+}
+
+/** Who may VALUE-import the enforcement module, and who may only take types from the filter. */
+export const ENFORCE_IMPORTERS: readonly string[] = [CALL_CONTEXT, 'src/gateway/tools.ts', 'src/mcp/handler.ts'];
+
+export function scanMailFilterImports(file: string, src: string, files: ReadonlyMap<string, string> = FILES): Violation[] {
+  if (!file.startsWith('src/')) return [];
+  const v: Violation[] = [];
+  for (const r of importFacts(files, file, src)) {
+    if (r.target === null || !r.target.startsWith(MAIL_FILTER_DIR)) continue;
+    if (file.startsWith('src/categories/') && !r.typeOnly) v.push({ file, line: r.line, rule: 'mail filter: src/categories/** takes only types from the filter' });
+    if (file.startsWith('src/connectors/') || file.startsWith('src/protocols/')) v.push({ file, line: r.line, rule: 'mail filter: a connector or protocol module imports the filter (a connector never decides visibility)' });
+    if (r.target === MAIL_FILTER_ENFORCE_FILE && !r.typeOnly && !ENFORCE_IMPORTERS.includes(file)) v.push({ file, line: r.line, rule: 'mail filter: the enforcement module imported outside its pinned importers' });
+  }
+  return v;
+}
+
+export const MAIL_FILTER_PLAN_FILE = 'src/settings/mail-filter-plan.ts';
+
+/** Any import (every form) of the filter's settings planner from outside src/auth/** and src/settings/**. No exemption. */
+export function scanMailFilterPlanImports(file: string, src: string, files: ReadonlyMap<string, string> = FILES): Violation[] {
+  if (!file.startsWith('src/') || file.startsWith('src/auth/') || file.startsWith('src/settings/')) return [];
+  return importFacts(files, file, src).filter((r) => r.target === MAIL_FILTER_PLAN_FILE)
+    .map((r) => ({ file, line: r.line, rule: 'planner: src/settings/mail-filter-plan.ts imported from outside src/auth/** and src/settings/**' }));
+}
+
+/** Inside the filter only enforce.ts writes a log line (the `mail_filter` line: counts and closed reasons), and nothing uses console. */
+export function scanMailFilterLogging(file: string, src: string): Violation[] {
+  if (!file.startsWith(MAIL_FILTER_DIR)) return [];
+  const { code } = stripSource(src);
+  const v = matchAll(file, code, /(?<![\w$])console(?![\w$])/g, 'mail filter: console used');
+  if (file !== MAIL_FILTER_ENFORCE_FILE) {
+    v.push(...matchAll(file, code, /(?<![\w$])(?:log|logger)\s*(?:\?\.|\.)\s*(?:info|warn|error)(?![\w$])/g, 'mail filter: a log line written outside enforce.ts'));
+  }
+  return v;
+}
+
+describe('the mail filter: one caller of the model (SEC-132)', () => {
+  it('holds for every file in src/, and the pins are exact', () => {
+    expect(runRule(FILES, (f, s) => scanAiBinding(f, s))).toEqual([]);
+    expect(AI_BINDING_FILES).toEqual(['src/auth/owner.ts', 'src/core/env.ts', 'src/gateway/mail-filter/enforce.ts']);
+  });
+
+  it('is not vacuous: every pinned file names the binding, and the classifier runs it exactly once, rejecting when busy and naming no gateway', () => {
+    for (const f of AI_BINDING_FILES) expect(scanAiBinding(f, FILES.get(f)!, []).length, f).toBeGreaterThan(0);
+    const { code, noComments } = stripSource(FILES.get(MAIL_FILTER_CLASSIFIER_FILE)!);
+    expect([...code.matchAll(/(?<![\w$])ai\s*\.\s*run\s*\(/g)]).toHaveLength(1);
+    expect([...code.matchAll(/(?:\?\.|\.)\s*run\s*\(/g)]).toHaveLength(1);
+    expect(code).toMatch(/rejectIfBusy:\s*true/);
+    // Mail text goes straight to Workers AI: an AI Gateway option would log it.
+    expect(noComments).not.toMatch(/gateway\s*:/i);
+    expect(code).not.toMatch(/(?<![\w$])gateway(?![\w$])/i);
+  });
+
+  it('flags every way of running the model elsewhere and of naming the binding elsewhere, and accepts passing it on', () => {
+    for (const src of [
+      'await env.AI.run(id, body);', 'await env.AI?.run(id, body);', 'await deps.env.AI!.run(id);', 'await ai.run(id, body);',
+      'await (env.AI as unknown as AiBinding).run(id);', 'const { run } = env.AI;', "await env['AI']['run'](id);", "await env.AI['run'](id);",
+    ]) {
+      for (const file of ['src/gateway/mail-filter/verdicts.ts', 'src/auth/mail-filter-test.ts', ...AI_BINDING_FILES]) {
+        expect(scanAiBinding(file, src).length, `${file}: ${src}`).toBeGreaterThan(0);
+      }
+      expect(scanAiBinding(MAIL_FILTER_CLASSIFIER_FILE, src), src).toEqual([]);
+    }
+    for (const src of ['const a = env.AI;', "const b = 'AI' in env;", 'const { AI } = env;', "const c = env['A\\x49'];"]) {
+      expect(scanAiBinding('src/gateway/tools.ts', src).length, src).toBeGreaterThan(0);
+      expect(scanAiBinding('src/core/env.ts', src), src).toEqual([]);
+    }
+    for (const src of ['// env.AI.run(x)\nconst a = 1;', "const m = 'AI checking is on';", "const line = '\"ai\": { \"binding\": \"AI\" },';",'const a = o.ai.dailyCalls; const b = view.ai.model;', 'await spec.run(input); const x = MAIL_AI; const y = AIM;']) {
+      expect(scanAiBinding('src/gateway/tools.ts', src), src).toEqual([]);
+    }
+  });
+});
+
+describe('the mail filter: one enforcement point (SEC-129)', () => {
+  it('holds for every file in src/', () => {
+    expect(runRule(FILES, scanRawConnector)).toEqual([]);
+    expect(runRule(FILES, (f, s) => scanDescribeCalls(f, s))).toEqual([]);
+    expect(runRule(FILES, (f, s) => scanMailFilterImports(f, s))).toEqual([]);
+  });
+
+  it('is not vacuous: the two call sites hand out mailConnectorFor\'s answer, and nothing else names the functions that wrap', () => {
+    const cc = stripSource(FILES.get(CALL_CONTEXT)!).code;
+    expect([...cc.matchAll(/(?<![\w$.])mailConnectorFor\s*\(\s*[\w$]+\s*\.\s*conn(?![\w$])/g)]).toHaveLength(2);
+    expect([...cc.matchAll(/(?<![\w$.])mailConnectorFor\s*\(/g)]).toHaveLength(2);
+    const naming = (name: string): string[] => [...FILES].filter(([, s]) => new RegExp(`(?<![\\w$])${name}(?![\\w$])`).test(stripSource(s).code)).map(([f]) => f).sort();
+    expect(naming('mailConnectorFor')).toEqual([CALL_CONTEXT, MAIL_FILTER_ENFORCE_FILE]);
+    expect(naming('withMailFilter')).toEqual([MAIL_FILTER_ENFORCE_FILE]);
+    // The checked connector is built by the mail call context and by the calendar and contacts wiring, which never uses the mail table.
+    expect(naming('checkedMailConnector')).toEqual([CALL_CONTEXT, 'src/gateway/dav-call.ts']);
+    expect(stripSource(FILES.get('src/gateway/dav-call.ts')!).code).not.toMatch(/CATEGORIES\s*\.\s*mail(?![\w$])|MAIL_CONNECTOR_METHODS/);
+    for (const f of ENFORCE_IMPORTERS) {
+      expect(importFacts(FILES, f, FILES.get(f)!).some((r) => r.target === MAIL_FILTER_ENFORCE_FILE && !r.typeOnly), f).toBe(true);
+    }
+    expect(scanDescribeCalls(MAIL_FILTER_ENFORCE_FILE, FILES.get(MAIL_FILTER_ENFORCE_FILE)!, []).length).toBeGreaterThan(0);
+  });
+
+  it('flags the raw connector handed to an operation in every spelling', () => {
+    for (const src of [
+      'return await a.fn(context.ctx, conn.conn);', 'return await fn(context.ctx, checked.conn, rest);', 'const raw = checked?.conn;', "const raw = conn['conn'];",
+      'const { conn: raw } = checked;', 'const x = wrap(checked.conn);', 'const g = mailConnectorFor(other, checked.conn);',
+    ]) expect(scanRawConnector(CALL_CONTEXT, src).length, src).toBeGreaterThan(0);
+    for (const src of [
+      'const given = mailConnectorFor(conn.conn, deps.mailFilter, ctx);', 'const given = mailConnectorFor(\n  checked.conn, deps.mailFilter, ctx);',
+      'let conn: CheckedMailConnector | null = null; conn?.end();', '// a.fn(context.ctx, conn.conn)\nconst a = 1;',
+    ]) expect(scanRawConnector(CALL_CONTEXT, src), src).toEqual([]);
+  });
+
+  it('flags a use of describe outside the filter and accepts zod\'s in the schema module', () => {
+    for (const src of ['await c.describe(ids, o);', 'await conn.describe?.(ids, o);', 'const d = connector?.describe;', "await c['describe'](ids, o);", 'const { describe } = connector;']) {
+      for (const file of ['src/categories/mail/ops/read.ts', 'src/gateway/tools.ts', 'src/gateway/call-context.ts', 'src/mcp/schemas.ts']) {
+        expect(scanDescribeCalls(file, src).length, `${file}: ${src}`).toBeGreaterThan(0);
+      }
+      expect(scanDescribeCalls(MAIL_FILTER_ENFORCE_FILE, src), src).toEqual([]);
+    }
+    for (const src of ["const a = z.string().describe('text');", 'const b = z.boolean().optional().describe(MAIL_TEXT);']) {
+      expect(scanDescribeCalls('src/mcp/schemas.ts', src), src).toEqual([]);
+      expect(scanDescribeCalls('src/gateway/tools.ts', src).length, src).toBeGreaterThan(0);
+    }
+    for (const src of ['// c.describe(ids)\nconst a = 1;', "const s = 'x.describe(1)';", 'const x = [...describeAll]; function describe(a: string) { return describe(a); }', 'const o = { describe: true };']) {
+      expect(scanDescribeCalls('src/connectors/imap/index.ts', src), src).toEqual([]);
+    }
+  });
+
+  it('flags a value import of the filter from a category, any import from a connector or protocol module, and a new importer of enforce.ts', () => {
+    const hits = (file: string, src: string): number => scanMailFilterImports(file, src).length;
+    expect(hits('src/categories/mail/ops/read.ts', "import { decideFacts } from '../../../gateway/mail-filter/rules';")).toBe(1);
+    expect(hits('src/categories/mail/ops/read.ts', "import type { Facts } from '../../../gateway/mail-filter/types';")).toBe(0);
+    expect(hits('src/connectors/imap/index.ts', "import type { Facts } from '../../gateway/mail-filter/types';")).toBe(1);
+    expect(hits('src/protocols/mailrest/graph.ts', "import { factsOf } from '../../gateway/mail-filter/facts';")).toBe(1);
+    expect(hits('src/gateway/dav-call.ts', "import { mailConnectorFor } from './mail-filter/enforce';")).toBe(1);
+    expect(hits('src/auth/owner.ts', "export { withMailFilter } from '../gateway/mail-filter/enforce';")).toBe(1);
+    expect(hits('src/gateway/call-context.ts', "import { mailConnectorFor } from './mail-filter/enforce';")).toBe(0);
+  });
+});
+
+describe('the mail filter: the settings planner and the log (SEC-133, SEC-134)', () => {
+  it('holds for every file in src/', () => {
+    expect(runRule(FILES, (f, s) => scanMailFilterPlanImports(f, s))).toEqual([]);
+    expect(runRule(FILES, scanMailFilterLogging)).toEqual([]);
+  });
+
+  it('is not vacuous: the planner is imported by the settings planner, and enforce.ts writes the line', () => {
+    expect(importFacts(FILES, SETTINGS_PLAN_FILE, FILES.get(SETTINGS_PLAN_FILE)!).some((r) => r.target === MAIL_FILTER_PLAN_FILE)).toBe(true);
+    expect(stripSource(FILES.get(MAIL_FILTER_ENFORCE_FILE)!).noComments).toMatch(/log\.info\(\s*'mail_filter'/);
+  });
+
+  it('flags the planner imported from any other layer, and a log line elsewhere in the filter', () => {
+    for (const src of ["import { mailFilterNarrower } from '../settings/mail-filter-plan';", "import type { MailFilterEdit } from '../settings/mail-filter-plan';", "const m = await import('../settings/mail-filter-plan');"]) {
+      for (const file of ['src/gateway/tools.ts', 'src/mcp/handler.ts']) expect(scanMailFilterPlanImports(file, src).length, `${file}: ${src}`).toBe(1);
+      expect(scanMailFilterPlanImports('src/auth/owner.ts', src), src).toEqual([]);
+    }
+    for (const src of ["log.info('mail_filter', {});", 'o.runtime.log?.warn(x);', 'console.log(subject);']) {
+      expect(scanMailFilterLogging('src/gateway/mail-filter/verdicts.ts', src).length, src).toBeGreaterThan(0);
+      expect(scanMailFilterLogging('src/gateway/tools.ts', src), src).toEqual([]);
+    }
   });
 });

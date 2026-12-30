@@ -532,6 +532,8 @@ export class ScriptedHttpServer {
         receivedDateTime: m.receivedAt, body: { contentType: 'text', content: coreBody(m.raw) },
       });
     }
+    // A read that selects the message list's fields (describe) gets the listing's message object.
+    if (select.includes('bodyPreview')) return this.json(g);
     return this.json({
       id: m.id, parentFolderId: m.container, receivedDateTime: m.receivedAt, isRead: m.seen, isDraft: m.draft, flag: g.flag,
       singleValueExtendedProperties: g.singleValueExtendedProperties,

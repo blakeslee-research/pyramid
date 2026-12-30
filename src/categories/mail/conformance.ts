@@ -36,6 +36,10 @@
 // MailCoreWorld only, finding their containers and messages through the connector itself, so they run in both worlds.
 // The runner picks the world from the declaration and does not register a case tagged for another world.
 //
+// THE MAIL FILTER'S CASES (the last group, in every world). `describe` is optional: its cases carry `optionalMethod`, and
+// a runner skips them, saying so, for a connector without it. The `missing-answers` cases hold every connector to
+// MAIL_MISSING_ANSWERS, the answers a filter gives for what it hides.
+//
 // THE HTTP WORLD'S WRITES (S2). The two REST connectors write: flags, moves, trash and archive (`update`), drafts (`saveDraft`),
 // a Gmail reply's thread (`threadRef`) and the original of a reply or forward (`fetchMessage` mode original). Their cases
 // (ids `mail.http.update-*`, `save-draft*`, `thread-ref`, `original`, `write-*`) run in WRITE-mode handles over the scripted
@@ -48,9 +52,10 @@ import type { ComposedMessage, ConformanceCase, ConformanceSuite, ConformanceTar
 import { linkedStatusError } from '../../gateway/kit';
 import { packMailboxLocal, packMessageLocal } from '../../protocols/imap/local-id';
 import {
-  MAIL_ERROR_FIELDS, MailAppendedDto, MailContainerDto, MailContainerListDto, MailFetchedDto, MailSearchPageDto, MailUpdateOutcomeDto,
-  type MailChange, type MailConnector, type MailContainerRef, type MailFetchOptions, type MailPageRequest, type MailQuery,
-  type MailUpdateOptions,
+  MAIL_ERROR_FIELDS, MailAppendedDto, MailContainerDto, MailContainerListDto, MailDescribeDto, MailFetchedDto, MailSearchPageDto,
+  MailUpdateOutcomeDto,
+  type MailChange, type MailConnector, type MailContainerRef, type MailDescribeOptions, type MailEnvelopeDto, type MailFetchOptions,
+  type MailPageRequest, type MailQuery, type MailUpdateOptions,
 } from './dto';
 
 /** One message of the world. `raw` is the message text (CRLF line ends); `size` is the RFC822.SIZE the server reports
@@ -540,6 +545,65 @@ export function coreBody(raw: string): string {
 }
 
 // =====================================================================================================================
+// What each connector answers for something that is not there. The owner's mail filter must answer a message or folder
+// it hides exactly as a missing one, so these are the answers it has to give; the `missing-answers` cases below hold each
+// connector to them.
+
+/** One answer: the error code, its reason, and the input field it names ('input': the field of the call, a folder
+ *  argument's or a reply's or forward's; a field name: that field; absent: none). */
+export interface MailMissingAnswer {
+  readonly code: 'not_found' | 'stale_id' | 'unsupported';
+  readonly reason?: string;
+  readonly field?: 'input' | 'replyToId';
+}
+/** One connector's answers. `null`: the connector has no such method, or (folderByLocal, IMAP) answers no error at all. */
+export interface MailMissingAnswers {
+  /** fetchMessage of a message that is not there, per mode. */
+  readonly get: MailMissingAnswer;
+  readonly attachment: MailMissingAnswer;
+  readonly original: MailMissingAnswer;
+  /** update's result code of a message that is not there (the call succeeds, one result per id). */
+  readonly update: 'not_found';
+  /** threadRef of a message that is not there. */
+  readonly thread: MailMissingAnswer | null;
+  /** IMAP ids only: the id's mailbox is gone, or its UIDVALIDITY changed. */
+  readonly mailboxGone: MailMissingAnswer | null;
+  readonly mailboxGoneOriginal: MailMissingAnswer | null;
+  readonly stale: MailMissingAnswer | null;
+  readonly staleOriginal: MailMissingAnswer | null;
+  readonly updateStale: 'stale_id' | null;
+  /** resolveContainer of a folder that is not there, per form of reference. */
+  readonly folderByName: MailMissingAnswer;
+  readonly folderByRole: MailMissingAnswer;
+  readonly folderByLocal: MailMissingAnswer | null;
+}
+
+const NOT_FOUND: MailMissingAnswer = Object.freeze({ code: 'not_found' });
+const NOT_FOUND_INPUT: MailMissingAnswer = Object.freeze({ code: 'not_found', field: 'input' });
+const NO_ROLE_FOLDER: MailMissingAnswer = Object.freeze({ code: 'unsupported', reason: 'folder_role_missing' });
+const IMAP_MISSING: MailMissingAnswers = Object.freeze({
+  get: NOT_FOUND, attachment: NOT_FOUND, original: NOT_FOUND_INPUT, update: 'not_found', thread: null,
+  mailboxGone: Object.freeze({ code: 'not_found', reason: 'mailbox' } as const), mailboxGoneOriginal: NOT_FOUND_INPUT,
+  stale: Object.freeze({ code: 'stale_id' } as const), staleOriginal: Object.freeze({ code: 'stale_id', field: 'input' } as const),
+  updateStale: 'stale_id', folderByName: NOT_FOUND_INPUT, folderByRole: NO_ROLE_FOLDER, folderByLocal: null,
+});
+const REST_MISSING = {
+  get: NOT_FOUND, attachment: NOT_FOUND, original: NOT_FOUND_INPUT, update: 'not_found', mailboxGone: null, mailboxGoneOriginal: null,
+  stale: null, staleOriginal: null, updateStale: null, folderByName: NOT_FOUND_INPUT, folderByRole: NO_ROLE_FOLDER,
+  folderByLocal: NOT_FOUND,
+} as const;
+
+/** By connector id. Gmail resolves every role keyword without a request, so none of its role folders is ever missing:
+ *  its folderByRole is the connector's answer for a role it has no label for, which is what a hidden one answers. A
+ *  first move to a missing Archive folder is Graph's other special case (mail.http.update-archive-missing). */
+export const MAIL_MISSING_ANSWERS: Readonly<Record<'icloud-mail' | 'imap' | 'graph-mail' | 'gmail-mail', MailMissingAnswers>> = Object.freeze({
+  'icloud-mail': IMAP_MISSING,
+  imap: IMAP_MISSING,
+  'graph-mail': Object.freeze({ ...REST_MISSING, thread: null }),
+  'gmail-mail': Object.freeze({ ...REST_MISSING, thread: Object.freeze({ code: 'not_found', field: 'replyToId' } as const) }),
+});
+
+// =====================================================================================================================
 // The contract sentence each case checks (dto.ts MailConnector and the specification of its contracts; C§15 mail row)
 
 export const MAIL_CONFORMANCE_CONTRACTS = {
@@ -616,11 +680,11 @@ export const MAIL_CONFORMANCE_CONTRACTS = {
   'mail.core.paging': 'Whatever the protocol: search resumes from `next`: three pages of at most three over the seven inbox messages yield every message exactly once, and the last page\'s next is null.',
   'mail.core.fetch-get': 'Whatever the protocol: fetchMessage(id, {mode:"get"}) of a small message answers its whole MIME text (IMAP: mode get; linked: mode linked in the raw form), header block and body.',
   'mail.core.attachment-too-large': 'Whatever the protocol: fetchMessage(id, {mode:"attachment"}) of a message above 4 MiB (4,194,304 bytes) is too_large{limit: 4194304}, and no message body is requested.',
-  'mail.core.error-fields': 'Whatever the protocol: a connector naming a field its method may not name loses it (the core turns that error into the bare internal error), so the declaration\'s errorFields lists, for every method the connector implements, the fields of MAIL_ERROR_FIELDS its errors may name; resolveContainer lists moveTo, and resolveContainer({ref, field:"moveTo"}) of a name no container has arrives as not_found{field:"moveTo"}.',
+  'mail.core.error-fields': 'Whatever the protocol: a connector naming a field its method may not name loses it (the core turns that error into the bare internal error), so the declaration\'s errorFields lists, for every method the connector implements (describe aside: it answers a missing message as an item and names no input field, so it needs no entry), the fields of MAIL_ERROR_FIELDS its errors may name; resolveContainer lists moveTo, and resolveContainer({ref, field:"moveTo"}) of a name no container has arrives as not_found{field:"moveTo"}.',
   // ---- The HTTP world (world 'http'): the linked connectors over the scripted Graph and Gmail APIs ----
   'mail.http.list': 'listContainers over the provider\'s container model: Graph, the folder tree breadth-first with "/"-joined paths, roles from the six well-known folders, counts from the listing, locals "id:<folder id>", the root listing and the six well-known reads issued first and in that order; Gmail, the labels without unlisted system labels, roles from the system label ids, counts from one label read per label in listing order, and "All Mail" (local "*", kind virtual) last.',
   'mail.http.resolve': 'resolveContainer: Graph, a role keyword reads its well-known folder (local "wk:<name>", counts null), a path is looked up exactly then case-insensitively in the folder tree, and a missing well-known folder (404, no status event) or path is not_found{field}; Gmail, a role keyword and "All Mail" resolve with no request, a label by name or id from the label list, and "archive" or an unknown name is not_found{field}.',
-  'mail.http.search': 'search: one listing request on the declared route, then (Gmail) one metadata read per hit in hit order, never more requests in flight than the declaration\'s request ceiling (limits.concurrency); items newest first in the provider\'s form (Graph: decoded addresses and subject; Gmail: the header block), local = the provider\'s message id, containers = [the container\'s local], containerName = its full name; next null when nothing more matched.',
+  'mail.http.search': 'search: one listing request on the declared route, then (Gmail) one metadata read per hit in hit order, never more requests in flight than the declaration\'s request ceiling (limits.concurrency); items newest first in the provider\'s form (Graph: decoded addresses and subject; Gmail: the header block), local = the provider\'s message id, containers = the searched container\'s local first (Graph: nothing else; Gmail: then every other label of the message), containerName = its full name; next null when nothing more matched.',
   'mail.http.paging-links': 'Every request stays on a declared route even when upstream data suggests another: a server-supplied next link is never followed as given; Graph rebuilds the next folder page on its own base from the link\'s $skiptoken, and a link it cannot take a token from (another host, http, unparsable, no token) ends that level with one `page` event and no further request; Gmail drops a page token outside the token pattern (next null).',
   'mail.http.get-raw': 'fetchMessage get of a message up to 4 MiB answers {mode:"linked", form:"raw", bytes: the MIME text, providerSize: the provider\'s size, summary: {containerName, receivedAt, flags}} (Graph: metadata, parent folder, /$value; Gmail: format=minimal, format=raw).',
   'mail.http.get-rebuilt': 'fetchMessage get of a message the provider reports above 4 MiB requests no raw form and answers {mode:"linked", form:"rebuilt"} from the structured JSON: headers within the rebuild keep-set, the body, the attachment list, providerSize the provider\'s size.',
@@ -648,8 +712,17 @@ export const MAIL_CONFORMANCE_CONTRACTS = {
   'mail.http.thread-ref': 'Gmail: threadRef(id) reads the message in its minimal form and answers its threadId (not_found{field:"replyToId"} after a `status` event when it is gone); a draft saved with that thread reference carries exactly that threadId; Graph has no threadRef (the MIME In-Reply-To and References headers carry the thread).',
   'mail.http.original': 'fetchMessage original answers {mode:"original", bytes: the whole MIME text, sizeBytes: its byte length} from the raw form alone (Graph: GET …/$value; Gmail: format=raw), for replyToId and forwardId alike; a message that is gone is not_found{field} naming the input it came from (after one `status` event), and one the egress refuses as too large is too_large{limit: 4194304}.',
   'mail.http.write-outcome-unknown': 'A failure that may follow a request the provider processed: a 5xx or a timeout on a non-idempotent POST (draft create; Graph move) is outcome_unknown after exactly ONE request (never retried; a Graph id after it fails upstream_unavailable without a request), while the idempotent writes (Graph PATCH, Gmail modify and trash) fail upstream_unavailable.',
+  'mail.core.describe': 'Optional. describe answers one found item per id, in the order asked, each with the envelope a search lists for the same message, field for field (with and without snippets), from a container that names the folder searched; no id gives no item; it reads no body beyond the snippet\'s source and writes nothing.',
+  'mail.describe.missing': 'Optional. IMAP describe: per mailbox and UIDVALIDITY of the ids, in order of first appearance, EXAMINE and the listing FETCH, read commands only; an absent UID is not_found, a changed UIDVALIDITY stale_id, a missing mailbox not_found{reason:"mailbox"} after forgetFolders, each as an item in the order asked, and the other ids are still found.',
+  'mail.http.describe': 'Optional. HTTP describe: one GET per id on the declared route (Graph message-meta with the list\'s fields and parentFolderId; Gmail the metadata read of message), never more in flight than the declaration allows; a message that is gone is a not_found item with no status event; Graph\'s container is the parent folder, named when the call listed it, Gmail\'s containers are every label id; any other failure is thrown, never an item; a malformed id is internal before any request.',
+  'mail.fetch.missing-answers': 'IMAP: what is not there is answered as MAIL_MISSING_ANSWERS says, for a message (absent, its mailbox gone, its UIDVALIDITY changed) in every mode and in update, and for a folder by name, role and local.',
+  'mail.http.missing-answers': 'HTTP: what is not there is answered as MAIL_MISSING_ANSWERS says, for a message in every mode, in update and (Gmail) threadRef, and for a folder by name, role and local.',
 } as const;
 export type MailConformanceCaseId = keyof typeof MAIL_CONFORMANCE_CONTRACTS;
+
+/** A suite case. `optionalMethod` marks one about a method a connector need not have: a runner skips it, saying so, for
+ *  a connector without the method. */
+export type MailConformanceCase = ConformanceCase & { readonly optionalMethod?: 'describe' };
 
 // =====================================================================================================================
 // Case helpers
@@ -904,10 +977,11 @@ function noCanary(texts: readonly string[], canaries: readonly string[], where: 
 }
 
 /** A case: its id names its contract sentence, which every failure message repeats. */
-function def(id: MailConformanceCaseId, body: () => Promise<void>, o: { readonly sec?: string; readonly needs?: string; readonly world?: 'imap' | 'http' } = {}): ConformanceCase {
+function def(id: MailConformanceCaseId, body: () => Promise<void>, o: { readonly sec?: string; readonly needs?: string; readonly world?: 'imap' | 'http'; readonly optionalMethod?: 'describe' } = {}): MailConformanceCase {
   const contract = MAIL_CONFORMANCE_CONTRACTS[id];
   return {
     name: id,
+    ...(o.optionalMethod !== undefined ? { optionalMethod: o.optionalMethod } : {}),
     ...(o.sec !== undefined ? { sec: o.sec } : {}),
     ...(o.needs !== undefined ? { needs: o.needs } : {}),
     ...(o.world !== undefined ? { world: o.world } : {}),
@@ -1787,7 +1861,11 @@ function coreCases(t: Target): ConformanceCase[] {
     }),
     def('mail.core.error-fields', async () => {
       const { c } = openCore(t);
-      const lists = declaredErrorFields(t.manifest.decl, Object.keys(c), MAIL_ERROR_FIELDS);
+      // describe answers a missing message as an item and names no input field: no entry is asked for it (one the
+      // declaration has is still checked).
+      const declared = (t.manifest.decl as { readonly errorFields?: object }).errorFields;
+      const methods = Object.keys(c).filter((m) => m !== 'describe' || (declared !== undefined && Object.prototype.hasOwnProperty.call(declared, m)));
+      const lists = declaredErrorFields(t.manifest.decl, methods, MAIL_ERROR_FIELDS);
       check((lists.get('resolveContainer') ?? []).includes('moveTo'),
         'resolveContainer names the field moveTo, which its errorFields entry does not list: the core would drop that error to the bare internal error');
       await rejects(c.resolveContainer({ ref: 'No Such Folder 9', field: 'moveTo' }), 'not_found', { field: 'moveTo' }, 'ref of an unknown name (moveTo)');
@@ -1917,8 +1995,11 @@ function httpCases(t: Target): ConformanceCase[] {
       const page = await searchPage(c, { container: inbox.local, includeSnippets: false }, { limit: 10, position: null }, 'search of the inbox');
       const expected = newestFirst(seed, inboxSeed.id);
       eq(page.next, null, 'next');
+      // Gmail lists every label of a message, the searched one first; a Graph message is in the one folder searched.
+      const containersOf = (m: MailCoreMessageSeed): string[] =>
+        (w.provider() === 'gmail' ? [inbox.local, ...gmailLabelIdsOf(m).filter((l) => l !== inbox.local)] : [inbox.local]);
       const common = (m: MailCoreMessageSeed): Record<string, unknown> => ({
-        local: m.id, containers: [inbox.local], containerName: inbox.fullName, receivedAt: isoOfCore(m.receivedAt), flags: flagsOfCore(m),
+        local: m.id, containers: containersOf(m), containerName: inbox.fullName, receivedAt: isoOfCore(m.receivedAt), flags: flagsOfCore(m),
         sizeBytes: coreMessageSize(m), snippet: null,
       });
       const requests = w.requests().slice(before);
@@ -2469,6 +2550,198 @@ function httpWriteCases(t: Target): ConformanceCase[] {
   return cases.map((c) => (Object.prototype.hasOwnProperty.call(needs, c.name) ? { ...c, needs: needs[c.name] as string } : c));
 }
 
+// =====================================================================================================================
+// The reads and answers the owner's mail filter rests on: describe (optional), and what is not there
+
+/** The connector's describe, parsed (a runner skips these cases for a connector without one). */
+async function described(c: MailConnector, ids: readonly LocalId[], o: MailDescribeOptions, what: string): Promise<MailDescribeDto> {
+  const fn = c.describe;
+  if (typeof fn !== 'function') return fail(`${what}: the connector has no describe`);
+  return parsed(MailDescribeDto, await fn.call(c, ids, o), what);
+}
+/** Per item: [id, 'found'] or [id, error, reason]. */
+function itemsOf(d: MailDescribeDto): unknown[] {
+  return d.items.map((x) => (x.found ? [x.local, 'found'] : [x.local, x.error, x.reason ?? null]));
+}
+function envelopesOf(d: MailDescribeDto): MailEnvelopeDto[] {
+  const out: MailEnvelopeDto[] = [];
+  for (const x of d.items) if (x.found) out.push(x.envelope);
+  return out;
+}
+/** An envelope without where it is listed from: the fields a search and describe give alike, whatever was searched. */
+function judged(e: MailEnvelopeDto): unknown {
+  const { containers: _containers, containerName: _containerName, ...rest } = e;
+  return rest;
+}
+/** `p` rejects with the answer `a` (`field`: the input field of the call). */
+async function answersMissing(p: Promise<unknown>, a: MailMissingAnswer, field: string | null, what: string): Promise<void> {
+  const e = await rejects(p, a.code, null, what);
+  const d = e.detail as Readonly<Record<string, unknown>>;
+  eq([d.field ?? null, d.reason ?? null], [a.field === 'input' ? field : (a.field ?? null), a.reason ?? null], `${what}: field and reason`);
+}
+const present = <T>(v: T | null, what: string): T => v ?? fail(`MAIL_MISSING_ANSWERS has no ${what}`);
+
+function filterCases(t: Target): MailConformanceCase[] {
+  return [
+    def('mail.core.describe', async () => {
+      const { c, w } = openCore(t);
+      const listed = await listing(c, undefined, 'listContainers()');
+      const canaries = w.canaries();
+      const named = listed.find((x) => canaries.some((k) => x.fullName.includes(k))) ?? fail('a canary-named container is listed');
+      const folder = await resolved(c, { ref: named.fullName, field: 'folder' }, 'the canary-named container by name');
+      const inbox = await resolved(c, { role: 'inbox' }, 'resolveContainer({role:"inbox"})');
+      const inboxes = listed.filter((x) => x.role === 'inbox').map((x) => x.local);
+      for (const snippets of [false, true]) {
+        for (const searched of [folder, inbox]) {
+          const what = `${searched === inbox ? 'the inbox' : 'a named folder'}${snippets ? ', with snippets' : ''}`;
+          const page = await searchPage(c, { container: searched.local, includeSnippets: snippets }, { limit: 10, position: null }, `search of ${what}`);
+          check(page.items.length > 0, `search of ${what} found nothing`);
+          const asked = page.items.map((x) => x.local).reverse();
+          const bodies = w.bodyRequests();
+          const d = await described(c, asked, { snippets, mode: 'get' }, `describe of ${what}`);
+          eq(itemsOf(d), asked.map((id) => [id, 'found']), `${what}: one found item per id, in the order asked`);
+          // A snippet's source is the first bytes of the message; without snippets no body is read at all.
+          if (!snippets) eq(w.bodyRequests(), bodies, `${what}: body requests`);
+          for (const e of envelopesOf(d)) {
+            const shown = page.items.find((x) => x.local === e.local) ?? fail(`${what}: the search did not list ${e.local}`);
+            eq(judged(e), judged(shown), `${what}: the envelope, field for field, as the search listed it`);
+            if (searched === inbox) check(e.containers.some((x) => inboxes.includes(x)), `${what}: no container is the listed inbox (${show(e.containers)})`);
+            else eq([...e.containers].sort(), [...shown.containers].sort(), `${what}: the containers`);
+          }
+        }
+      }
+      eq(w.writeRequests(), 0, 'write requests');
+      eq((await described(c, [], { snippets: false, mode: 'update' }, 'describe of no id')).items, [], 'no id, no item');
+    }, { optionalMethod: 'describe' }),
+    def('mail.describe.missing', async () => {
+      const { c, w } = open(t, { mode: 'write', setup: (world) => world.primeFolderCache() });
+      const here = msgLocal('INBOX', UV.inbox, 2);
+      const deleted = msgLocal('INBOX', UV.inbox, 99);
+      const stale = msgLocal('INBOX', UV.inbox + 1, 1);
+      const gone = msgLocal('Ghost', 5, 1);
+      const elsewhere = msgLocal('Archive', UV.archive, 1);
+      const also = msgLocal('INBOX', UV.inbox, 1);
+      const d = await described(c, [here, deleted, stale, gone, elsewhere, also], { snippets: false, mode: 'update' }, 'describe of six ids');
+      eq(itemsOf(d), [
+        [here, 'found'], [deleted, 'not_found', null], [stale, 'stale_id', null], [gone, 'not_found', 'mailbox'], [elsewhere, 'found'], [also, 'found'],
+      ], 'one item per id, in the order asked');
+      const archived = ICLOUD_MAIL_SEED.mailboxes.find((b) => b.name === 'Archive')?.messages.find((m) => m.uid === 1) ?? fail('no Archive message');
+      eq(envelopesOf(d), [
+        envelope('INBOX', UV.inbox, inboxMessage(2), false), envelope('Archive', UV.archive, archived, false), envelope('INBOX', UV.inbox, inboxMessage(1), false),
+      ], 'the envelopes, as a search gives them');
+      eq(verbs(w), ['EXAMINE', 'UID FETCH', 'EXAMINE', 'EXAMINE', 'EXAMINE', 'UID FETCH'], 'commands');
+      eq(sent(w, 'EXAMINE').map((x) => x.mailbox), ['INBOX', 'INBOX', 'Ghost', 'Archive'], 'the mailboxes examined, in order of first appearance');
+      check(!w.folderCacheHeld(), 'the folder cache was dropped for the missing mailbox (forgetFolders)');
+      const withSnippet = await described(c, [here], { snippets: true, mode: 'get' }, 'describe with snippets');
+      eq(envelopesOf(withSnippet), [envelope('INBOX', UV.inbox, inboxMessage(2), true)], 'the envelope with its snippet source');
+    }, { world: 'imap', optionalMethod: 'describe' }),
+    def('mail.http.describe', async () => {
+      const { c, w } = openHttp(t);
+      const graph = w.provider() === 'graph';
+      const seed = seedOf(w);
+      const inboxSeed = roleContainer(seed, 'inbox');
+      const oldestFirst = newestFirst(seed, inboxSeed.id).reverse();
+      const flagged = oldestFirst[2] ?? fail('no third inbox message');
+      const first = oldestFirst[0] ?? fail('no inbox message');
+      const absent = (graph ? 'AAMkMsg9999' : '18c2f0a1b2c3d4fe') as LocalId;
+      const ids = [flagged.id as LocalId, absent, first.id as LocalId];
+      const route = graph ? 'message-meta' : 'message';
+      const listed = await listing(c, undefined, 'listContainers()');
+      const inbox = listed.find((x) => x.role === 'inbox') ?? fail('no listed inbox');
+      const before = w.requests().length;
+      const d = await described(c, ids, { snippets: false, mode: 'update' }, 'describe');
+      eq(itemsOf(d), [[flagged.id, 'found'], [absent, 'not_found', null], [first.id, 'found']], 'one item per id, in the order asked');
+      const reads = w.requests().slice(before);
+      eq(reads.map((r) => [r.route, r.method ?? 'GET']), ids.map(() => [route, 'GET']), 'one read per id');
+      for (const id of ids) {
+        const path = reads.find((r) => r.path.includes(`/messages/${encodeURIComponent(id)}?`))?.path ?? fail(`no read of ${id}`);
+        if (graph) check(path.includes('?$select=id,receivedDateTime,from,') && path.includes(',parentFolderId&$expand='), `the read's target: ${path}`);
+        else check(path.includes('?format=metadata&metadataHeaders=From'), `the read's target: ${path}`);
+      }
+      eq(statusEvents(w), [], 'status events for a message that is gone');
+      eq(envelopesOf(d).map((e) => [e.local, e.containers, e.containerName]), [flagged, first].map((m) => (graph
+        ? [m.id, [`id:${inboxSeed.id}`], inbox.fullName]
+        : [m.id, gmailLabelIdsOf(m), 'INBOX'])), 'the containers and their name');
+      const ceiling = t.manifest.decl.limits.concurrency;
+      check(w.maxInFlight() <= ceiling, `at most the declaration's request ceiling (${ceiling}) in flight (saw ${w.maxInFlight()})`);
+      // Graph makes no request for a folder's name: without a listing in the call there is none.
+      if (graph) {
+        const alone = openHttp(t);
+        const one = await described(alone.c, [first.id as LocalId], { snippets: false, mode: 'get' }, 'describe alone');
+        eq(envelopesOf(one).map((e) => e.containerName), [''], 'no name without a listing');
+        eq(routesOf(alone.w), ['message-meta'], 'one request');
+      }
+      const busy = openHttp(t, { setup: (x) => x.statusAt(route, 1, 429, '30') });
+      const expected = linkedStatusError(linkedProvider(busy.w), 429, '30');
+      const e = await rejects(described(busy.c, [first.id as LocalId], { snippets: false, mode: 'get' }, 'describe answered 429'), expected.code, null, 'describe answered 429');
+      eq(e.detail, expected.detail, 'the detail of a 429');
+      const broken = openHttp(t, { setup: (x) => x.malformedAt(route, 1) });
+      await rejects(described(broken.c, [first.id as LocalId], { snippets: false, mode: 'get' }, 'a malformed answer'), 'upstream_unavailable',
+        { reason: graph ? 'graph_malformed' : 'gmail_malformed' }, 'a malformed answer');
+      const bad = openHttp(t);
+      await rejects(described(bad.c, [first.id as LocalId, 'has space' as LocalId], { snippets: false, mode: 'get' }, 'a malformed id'), 'internal', null, 'a malformed id');
+      eq(bad.w.requests().length, 0, 'requests before every id was checked');
+    }, { world: 'http', optionalMethod: 'describe' }),
+    def('mail.fetch.missing-answers', async () => {
+      const table = MAIL_MISSING_ANSWERS.imap;
+      const setup = (world: MailConformanceWorld): void => { world.removeMailbox('Archive'); world.primeFolderCache(); };
+      const { c } = open(t, { setup });
+      const absent = msgLocal('INBOX', UV.inbox, 99);
+      const gone = msgLocal('Archive', UV.archive, 1);
+      const stale = msgLocal('INBOX', UV.inbox + 1, 1);
+      for (const mode of ['get', 'attachment'] as const) {
+        await answersMissing(c.fetchMessage(absent, { mode }), table[mode], null, `${mode} of an absent message`);
+        await answersMissing(c.fetchMessage(gone, { mode }), present(table.mailboxGone, 'mailboxGone'), null, `${mode} in a missing mailbox`);
+        await answersMissing(c.fetchMessage(stale, { mode }), present(table.stale, 'stale'), null, `${mode} with a stale id`);
+      }
+      for (const field of ['replyToId', 'forwardId'] as const) {
+        const o = { mode: 'original', field } as const;
+        await answersMissing(c.fetchMessage(absent, o), table.original, field, `original (${field}) of an absent message`);
+        await answersMissing(c.fetchMessage(gone, o), present(table.mailboxGoneOriginal, 'mailboxGoneOriginal'), field, `original (${field}) in a missing mailbox`);
+        await answersMissing(c.fetchMessage(stale, o), present(table.staleOriginal, 'staleOriginal'), field, `original (${field}) with a stale id`);
+      }
+      check(table.thread === null && c.threadRef === undefined, 'no threadRef');
+      for (const field of ['folder', 'moveTo'] as const) {
+        await answersMissing(c.resolveContainer({ ref: 'Nope', field }), table.folderByName, field, `a missing folder by name (${field})`);
+      }
+      await answersMissing(c.resolveContainer({ role: 'archive' }), table.folderByRole, null, 'a missing folder by role');
+      check(table.folderByLocal === null, 'IMAP answers no error for a folder by local');
+      await resolved(c, { local: boxLocal('Ghost') }, 'an unlisted folder by local');
+      const writer = open(t, { mode: 'write', setup });
+      const ids = [absent, stale, gone];
+      const out = await updated(writer.c, ids, { flagged: true }, undefined, 'update of ids that are not there');
+      eq(verdicts(out, ids), [[false, table.update], [false, table.updateStale], [false, table.update]], 'the verdicts of update');
+      eq(out.firstFatal, null, 'firstFatal');
+    }, { world: 'imap' }),
+    def('mail.http.missing-answers', async () => {
+      const { c, w } = openHttp(t);
+      const graph = w.provider() === 'graph';
+      const table = MAIL_MISSING_ANSWERS[graph ? 'graph-mail' : 'gmail-mail'];
+      const absent = (graph ? 'AAMkMsg9999' : '18c2f0a1b2c3d4fe') as LocalId;
+      for (const mode of ['get', 'attachment'] as const) await answersMissing(c.fetchMessage(absent, { mode }), table[mode], null, `${mode} of an absent message`);
+      for (const field of ['folder', 'moveTo'] as const) {
+        await answersMissing(c.resolveContainer({ ref: 'No Such Folder 9', field }), table.folderByName, field, `a missing folder by name (${field})`);
+      }
+      await answersMissing(c.resolveContainer({ local: (graph ? 'id:AQMkNoSuchFolder1' : 'Label_999') as LocalId }),
+        present(table.folderByLocal, 'folderByLocal'), null, 'a missing folder by local');
+      if (graph) {
+        const without = openHttp(t, { setup: (x) => x.dropRole('archive') });
+        await answersMissing(without.c.resolveContainer({ role: 'archive' }), table.folderByRole, null, 'a missing folder by role');
+      }
+      const writer = openHttp(t, { mode: 'write' });
+      for (const field of ['replyToId', 'forwardId'] as const) {
+        await answersMissing(writer.c.fetchMessage(absent, { mode: 'original', field }), table.original, field, `original (${field}) of an absent message`);
+      }
+      const thread = writer.c.threadRef;
+      if (table.thread === null) check(thread === undefined, 'no threadRef');
+      else await answersMissing((thread ?? fail('the connector has no threadRef')).call(writer.c, absent), table.thread, null, 'threadRef of an absent message');
+      const out = await updated(writer.c, [absent], { markRead: true }, undefined, 'update of an absent message');
+      eq(verdicts(out, [absent]), [[false, table.update]], 'the verdict of update');
+      eq(out.firstFatal, null, 'firstFatal');
+    }, { world: 'http' }),
+  ];
+}
+
 /** The 61 cases written for the IMAP world (each tagged 'imap'; otherwise exactly as written above). */
 function imapCases(t: Target): ConformanceCase[] {
   return [...listingCases(t), ...resolveCases(t), ...searchCases(t), ...fetchCases(t), ...updateCases(t), ...appendCases(t), ...generalCases(t)]
@@ -2480,5 +2753,5 @@ function imapCases(t: Target): ConformanceCase[] {
 export const mailConformance: ConformanceSuite<MailConnector> = {
   category: 'mail',
   fixtures: ICLOUD_MAIL_SEED,
-  cases: (t) => [...imapCases(t), ...coreCases(t), ...httpCases(t), ...httpWriteCases(t)],
+  cases: (t) => [...imapCases(t), ...coreCases(t), ...httpCases(t), ...httpWriteCases(t), ...filterCases(t)],
 };

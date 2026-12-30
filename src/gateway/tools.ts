@@ -30,10 +30,16 @@
 // A preset's fixed `account` or `accounts` naming an account the grant no longer sees unlists it (presetTargetProblem
 // 'account_gone'), as resolveCall would refuse every call of it.
 //
-// S3 ROLLBACK GUARD (groundwork for the mail filter of a later step): with ToolDeps.mailFilterPresent true, the first thing
-// handleCall does for a mail tool is refuse every call that reads or names stored mail (mailFilterRefuses):
-// upstream_unavailable{reason:'mail_filter_unavailable', hint: MAIL_FILTER_HINT}, before any entry, egress, quota or
-// idempotency call (a write leaves the fixed small audit row). Absent or false: nothing changes.
+// THE MAIL FILTER (AppDeps.mailFilter, set by the /mcp handler; null: no filter is stored and nothing here differs). It is
+// applied below this layer, where an operation gets its connector (src/gateway/mail-filter/enforce.ts), so presets inherit
+// it. This layer does four things:
+//  - a filter that CANNOT BE APPLIED (its view is unreadable) refuses, first of all in handleCall, every mail call that
+//    reads or names stored mail (mailFilterRefuses): upstream_unavailable{reason:'mail_filter_unavailable'} with
+//    MAIL_FILTER_HINT, or MAIL_FILTER_UNKNOWN_HINT when the settings could not be read; before any entry, egress, quota or
+//    idempotency call (a write leaves the fixed small audit row);
+//  - every service context carries `notes`, where the filter counts, per account, what it could not judge;
+//  - the fan-out marks such an account's source (src/gateway/fanout.ts);
+//  - a mail cursor's query hash covers the filter's version, so a page never resumes under other rules.
 //
 // THE RULES A SPEC FOLLOWS (checked by specProblem at registration: a named error in test mode, the tool left out and
 // logged in a deployed Worker):
@@ -85,12 +91,14 @@ import type { CalendarService, ContactsService, MailService, ReadMailService } f
 import { auditRecord } from '../mcp/audit';
 import { registerBridgeTool, type BridgeAnnotations, type ToolDeps } from '../mcp/server';
 import { FANOUT_SELECTORS, parseToolInput, WRITE_SELECTOR } from '../mcp/schemas';
+import { mailFilterVersion } from '../settings/mail-filter-doc';
 import { accountKindOf, opEnabled, restKindOfConnector, visibleBindings, type GrantView, type VisibleBinding } from './accounts';
 import { checkedEgress } from './checked-egress';
 import type { AccountId, CategoryName, OpClass } from './contract';
 import { cursorGrant, cursorQueryHash, putCursor, takeCursor } from './cursors';
 import { hasMore, runFanout, type FanoutOutcome } from './fanout';
 import { decodeGlobalIdOf, encodeGlobalId, isLegacyFormat, kindByName, type AccountKindOf } from './ids';
+import { unreadableRefusal } from './mail-filter/enforce';
 import { CATEGORIES } from './registry';
 import { resolveCall } from './resolve';
 import { toolSurface, type SurfaceEntry, type ToolSurface } from './surface';
@@ -324,7 +332,15 @@ interface CallState {
 /** One call state per request (per ToolDeps, which handler.ts makes once per request). */
 const states = new WeakMap<ToolDeps, CallState>();
 
-function newState(t: ToolDeps, sctx: ServiceContext, observe: boolean): CallState {
+/** The context as it is without a mail filter; with one, the context with `notes` (the entries of a request all run over
+ *  this one context, so the notes are per account). */
+function withNotes(t: ToolDeps, sctx: ServiceContext): ServiceContext {
+  if (t.deps.mailFilter === null || t.deps.mailFilter === undefined || sctx.notes !== undefined) return sctx;
+  return { ...sctx, notes: { undecided: new Map<AccountId, number>() } };
+}
+
+function newState(t: ToolDeps, given: ServiceContext, observe: boolean): CallState {
+  const sctx = withNotes(t, given);
   const seam = entriesOverride !== null && isTestMode() ? entriesOverride : null;
   // The entry seam supplies the entries wholesale (no realm observation, the raw deps).
   const seamed = seam === null ? null : seam(t.deps, sctx);
@@ -810,12 +826,20 @@ function withRoleText(spec: AnyToolSpec, input: Record<string, unknown>, legacy:
   return out;
 }
 
+/** What a cursor's query hash covers: the resolved input, and for a mail tool under a stored filter the filter's version too
+ *  (a key no tool input can hold: every input is a strict schema). */
+async function hashedInput(spec: AnyToolSpec, input: Record<string, unknown>, t: ToolDeps): Promise<Record<string, unknown>> {
+  const view = t.deps.mailFilter?.view;
+  if (spec.category !== 'mail' || view === undefined || view.state !== 'ready') return input;
+  return { ...input, '#mailFilter': await mailFilterVersion(view) };
+}
+
 async function runFan(p: Prepared, spec: FanoutSpec<unknown, unknown>, t: ToolDeps): Promise<FanoutInner> {
   const state = p.s.deps.state;
   const grant = cursorGrant(t.scope.grantId);
   const accounts = p.targets.map((vb) => vb.account);
   const paging = own(objectInput(spec)!.shape as Record<string, unknown>, 'cursor');
-  const q = paging ? await cursorQueryHash(spec.name, p.input, accounts) : '';
+  const q = paging ? await cursorQueryHash(spec.name, await hashedInput(spec, p.input, t), accounts) : '';
   const cursor = p.input.cursor;
   const parts = paging && typeof cursor === 'string' ? await takeCursor(state, grant, spec.name, q, cursor, accounts) : null;
   // `limit` = the tool's own limit. A tool without one (mail_list_folders, calendar_list_calendars) has NO CAP: every
@@ -931,12 +955,10 @@ async function writeAudit(t: ToolDeps, tool: string, input: unknown, outcome: { 
   }
 }
 
-// ----- the rollback guard (S3; groundwork for the mail filter of a later step) -----
+// ----- a mail filter that cannot be applied -----
 
-/** The fixed hint of the guard's refusal (the later step answers "mail could not be checked" with the same code and reason). */
-export const MAIL_FILTER_HINT = 'The owner\'s mail filter cannot be applied by this version of the server, so mail is not available. Tell the owner.';
-/** The guard's hint when it is on because the settings could not be read (ToolDeps.mailFilterUnknown): same code and reason. */
-export const MAIL_FILTER_UNKNOWN_HINT = 'The server\'s settings could not be read just now, so mail is not available. Try again shortly; if it persists, tell the owner.';
+/** The hints of the refusal: the stored filter cannot be read by this code; the settings could not be read just now. */
+export { MAIL_FILTER_HINT, MAIL_FILTER_UNKNOWN_HINT } from './mail-filter/enforce';
 
 /** The mail tools that may compose without naming stored mail; every other mail tool reads or names it. */
 const COMPOSE_TOOLS: readonly string[] = ['mail_draft', 'mail_send'];
@@ -944,9 +966,9 @@ const COMPOSE_TOOLS: readonly string[] = ['mail_draft', 'mail_send'];
 const MESSAGE_REFERENCES: readonly string[] = ['replyToId', 'forwardId'];
 
 /**
- * Whether the rollback guard refuses this call (asked only when ToolDeps.mailFilterPresent is true: a later step's mail
- * filter is stored, or the settings could not be read, and this code cannot apply it, so it must not show the mail it
- * would hide). Every MAIL tool that reads or names stored mail is refused: mail_list_folders, mail_search, mail_get,
+ * Whether a mail filter that cannot be applied refuses this call (asked only under an unreadable filter view: a stored
+ * filter this code cannot read, or settings that could not be read, so mail it would hide must not be shown). A readable
+ * filter refuses nothing here: it is applied where the operation gets its connector. Every MAIL tool that reads or names stored mail is refused: mail_list_folders, mail_search, mail_get,
  * mail_get_attachment, mail_update and any mail tool added later (fail closed), and mail_draft / mail_send when the model's
  * arguments or the preset's fixed values give replyToId or forwardId (an own key, whatever its value). A draft or send
  * that names no stored message, and every calendar and contacts tool, run as before. Pure: no storage, entry or egress.
@@ -972,11 +994,11 @@ async function handleCall(spec: AnyToolSpec, args: unknown, t: ToolDeps, entry: 
   let prepared: Prepared | null = null;
   let audited = false;
   try {
-    // S3 rollback guard, first of all (a preset inherits it: it runs here, under its base): see mailFilterRefuses.
-    if (t.mailFilterPresent === true && mailFilterRefuses(spec, args, entry)) {
-      throw new BridgeError('upstream_unavailable', {
-        reason: 'mail_filter_unavailable', hint: t.mailFilterUnknown === true ? MAIL_FILTER_UNKNOWN_HINT : MAIL_FILTER_HINT,
-      });
+    // A mail filter that cannot be applied, first of all (a preset inherits it: it runs here, under its base).
+    const filter = t.deps.mailFilter?.view;
+    if (filter?.state === 'unreadable' && mailFilterRefuses(spec, args, entry)) {
+      t.deps.log.info('mail_filter', { cid: t.scope.correlationId, tool: spec.name, reason: 'section_unreadable' });
+      throw unreadableRefusal(filter.cause);
     }
     prepared = prepare(spec, args, t, s, entry);
     const p = prepared;

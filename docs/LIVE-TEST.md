@@ -600,7 +600,7 @@ Run these once after the D6b deploy ([DEPLOY.md section 26](DEPLOY.md#26-updatin
 
 ## 12. The four-page owner panel (S1a)
 
-Run these once after the S1a deploy ([DEPLOY.md section 28](DEPLOY.md#28-updating-a-live-deployment-s1a-storage-and-the-four-page-owner-panel)). They only look at the panel; nothing changes what Claude sees. *(After S2 the navigation holds seven pages, with Provider apps, Policy and Changes added; item 10.1 checks them. S3 adds an eighth, Tools, and changes how the Activity page searches (item 13.7). The four pages below behave as described.)*
+Run these once after the S1a deploy ([DEPLOY.md section 28](DEPLOY.md#28-updating-a-live-deployment-s1a-storage-and-the-four-page-owner-panel)). They only look at the panel; nothing changes what Claude sees. *(After S2 the navigation holds seven pages, with Provider apps, Policy and Changes added; item 10.1 checks them. S3 adds an eighth, Tools, and changes how the Activity page searches (item 13.7); F1 adds a ninth, Mail filter (section 14). The four pages below behave as described.)*
 
 - [ ] **12.1 The four pages open and the schema is v6**
   - **Do:** sign in at `/owner/login` with a passkey, then click **Accounts**, **Activity**, **Security** and **Overview** in the navigation bar.
@@ -634,7 +634,7 @@ Run these once after the S3 deploy ([DEPLOY.md section 30](DEPLOY.md#30-updating
 
 - [ ] **13.1 The Tools page lists the 20 tools, and nothing changed for Claude**
   - **Do:** sign in on the panel with a passkey and open **Tools**. In Claude run `account_info` and one `mail_search`.
-  - **Expected:** the navigation has eight pages (Tools between Policy and Changes); 20 tools in Basics, Mail, Calendar and Contacts, each **Shown** (or **Not available now** with a reason that matches your switches); no preset yet; the box **Let Claude send only to certain people**. Claude's calls work as before.
+  - **Expected:** the navigation has eight pages (Tools between Policy and Changes; nine since F1, with Mail filter after Tools); 20 tools in Basics, Mail, Calendar and Contacts, each **Shown** (or **Not available now** with a reason that matches your switches); no preset yet; the box **Let Claude send only to certain people**. Claude's calls work as before.
   - **If it fails:** an internal error on `/owner/tools`: roll back (DEPLOY.md section 30).
   - Observed: ______________________________
 
@@ -678,6 +678,50 @@ When done, keep the setup, or put things back: **Show it again** on the send too
 
 ---
 
+## 14. The mail filter (F1)
+
+About ten minutes, after the F1 deploy ([DEPLOY.md section 31](DEPLOY.md#31-updating-a-live-deployment-f1-the-mail-filter)), with `pnpm exec wrangler tail` open. Items 14.1 to 14.4 need no AI and cost nothing. Items 14.5 and 14.6 switch AI checking on: they send short pieces of your mail to Cloudflare Workers AI and count against your free allowance.
+
+**First,** send three emails to your iCloud address: one with the subject `filtertest picnic`, one with the subject `Your bank statement is ready`, and one with the subject `Lunch on Friday`.
+
+- [ ] **14.1 Nothing changes until you save a filter**
+  - **Do:** open **Mail filter** on the panel. In Claude, ask it to search your inbox for recent mail and to tell you the id of the `filtertest` email.
+  - **Expected:** nine pages in the navigation; the page says "No mail filter is set up: Claude sees all the mail it may read."; Claude lists all three emails and gives the id.
+  - **If it fails:** Claude cannot read mail although no filter is saved: roll back (DEPLOY.md section 31) and report.
+  - Observed: ______________________________
+
+- [ ] **14.2 A rule and the test box**
+  - **Do:** under **Add a rule**, choose **Words in the subject**, type `filtertest`, **Hide it from Claude**, **Review the new rule**, **Save this change**. Then in the **Test box** enter any sender and the subject `filtertest`.
+  - **Expected:** the check page asks for no passkey; the test box says "Would be hidden: rule 1 (subject words filtertest)".
+  - Observed: ______________________________
+
+- [ ] **14.3 The hidden email does not exist for Claude**
+  - **Do:** ask Claude to search your inbox again; to open the id from 14.1; to draft a reply to that id; to list your mail folders; and to run `account_info`.
+  - **Expected:** the search shows the other two emails and not this one, and does not say anything is missing; opening it and replying to it both answer that there is no such email (`not_found`); no folder of the filtered account has message counts; `account_info` shows `mailFilter: true` for the account. The log has an `"event":"mail_filter"` line with counts and no mail text.
+  - **If it fails:** any part of the hidden email reaches Claude: turn the kill switch on, and report.
+  - Observed: ______________________________
+
+- [ ] **14.4 A category, and the passkey**
+  - **Do:** click **Tick Financial**, save, and ask Claude to search again. Then **Remove** the `filtertest` rule.
+  - **Expected:** ticking asks for no passkey, and the bank-statement email disappears while `Lunch on Friday` stays. Removing the rule asks for your passkey, and Claude then finds the `filtertest` email again.
+  - Observed: ______________________________
+
+- [ ] **14.5 AI checking (with AI; makes billed or allowance calls)**
+  - **Do:** with **Financial** still ticked, click **Turn AI checking on** and save. In the **Test box**, try a harmless sender, subject and line, then a sensitive one that uses none of the obvious words (for example the subject `What you still owe us from March`). Then ask Claude to search your inbox twice.
+  - **Expected:** no "Workers AI is not connected" warning. The test box answers with the AI's decision ("Would be shown" and "The AI found none of your ticked categories…", or "Would be hidden: AI: …"), never "Could not be checked". **AI checks used today** rises after the first search and hardly after the second; the log's `ai.cached` rises instead of `ai.asked`. `Lunch on Friday` is still shown. **This is the first time the real model has answered for you**, so look at what disappeared: record anything harmless that is hidden, or sensitive that is shown.
+  - **If it fails:** "Could not be checked: …" names the cause ([OPERATIONS.md](OPERATIONS.md#the-mail-filter)). If every search stays incomplete, turn AI checking off and report.
+  - Observed: ______________________________
+
+- [ ] **14.6 When the AI cannot be asked, mail stays hidden**
+  - **Do:** under **AI checking: model, budget and threshold**, set the daily budget to `0` and save. Send yourself one new email (`Dinner plans`) and ask Claude to search your inbox. Then set the budget back to 2,000 and search again.
+  - **Expected:** lowering asks for no passkey. The new email is not shown, the search is marked incomplete and Claude says some emails could not be checked; emails checked before still show. Raising the budget asks for your passkey, and the new email then appears.
+  - **If it fails:** the new email is shown while the budget is 0: stop and report.
+  - Observed: ______________________________
+
+When done, keep the setup, or click **Remove the whole mail filter** at the bottom of the page (passkey). The optional check of the model against invented sensitive mail, `test/tools/clef-check.mjs`, is described in [DEPLOY.md section 31](DEPLOY.md#switching-on-ai-checking).
+
+---
+
 ## Index of unverified items
 
 | Item | What it is | Where it is checked | Fallback if it fails |
@@ -711,4 +755,4 @@ When done, keep the setup, or put things back: **Show it again** on the send too
 | U-27 | Microsoft behaviour the documentation does not state for personal (Outlook.com) mailboxes: the `archive` folder, message ids after a move, the Sent copy's timing | 10.6, 10.7 | choose Trash for removed mail; record |
 | U-28 | A real send through each provider: the Bcc delivered and hidden, the Sent copy filed, a Gmail reply joining its thread, a reply to Outlook joining its conversation | 10.7 | record; switch the account's Send off if it misbehaves |
 
-**When you are done:** keep this file with your observed results. Any failed gate or security check (2.3, 2.6, 3.5, 3.7, 4.10, 4.14, 5.4, 5.5, 6.3, 6.4, 8.2, 8.3, 10.4, 10.7, 10.8, 10.11) is a stop-and-report condition. Fix the cause, or switch off the affected capability family, before relying on the bridge.
+**When you are done:** keep this file with your observed results. Any failed gate or security check (2.3, 2.6, 3.5, 3.7, 4.10, 4.14, 5.4, 5.5, 6.3, 6.4, 8.2, 8.3, 10.4, 10.7, 10.8, 10.11, 14.3, 14.6) is a stop-and-report condition. Fix the cause, or switch off the affected capability family, before relying on the bridge.

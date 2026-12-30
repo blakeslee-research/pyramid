@@ -29,8 +29,14 @@
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { afterEach, describe, expect, it } from 'vitest';
 import { sha256Hex } from '../../../src/core/crypto';
+import type { Env } from '../../../src/core/env';
+import { createMailFilterRuntime } from '../../../src/gateway/mail-filter/enforce';
 import { buildServer, type ToolDeps } from '../../../src/mcp/server';
 import { ACCOUNTS_LIST_DESCRIPTION, ACCOUNTS_LIST_S3_INSERTION } from '../../../src/mcp/tools/accounts';
+import {
+  mailFilterViewOf, newFilterPolicy, newMailFilterItems, UNREADABLE_SECTION, UNREADABLE_SETTINGS, type MailFilterView,
+} from '../../../src/settings/mail-filter-doc';
+import { FakeAi } from '../../fakes/fake-ai';
 import { harness, LEGACY, linkedHarness, listTools, modernRequest, post, readRpc, resetSeam } from './helpers';
 
 afterEach(() => resetSeam());
@@ -199,11 +205,15 @@ describe('tools/list is pinned (D6b: 20 tools)', () => {
     expect(text).not.toContain('"enum":["icloud"');
   });
 
-  it('S3 rollback guard: the mail-filter flag on the tool deps (true, false or absent) leaves answer A byte for byte', async () => {
+  it('the mail filter on the request deps (none stored, one that applies, one that cannot be applied) leaves answer A byte for byte', async () => {
     const a = await answerA();
-    const direct = async (flag: boolean | undefined): Promise<Tool[]> => {
+    const ai = FakeAi.forbidden();
+    // The request's deps as the /mcp handler makes them for a stored filter with this view; undefined: no filter member.
+    const direct = async (view: MailFilterView | null | undefined): Promise<Tool[]> => {
       const h = harness();
-      const td: ToolDeps = { deps: h.deps, scope: h.scope, nonce: 'abcdEFGH', ...(flag !== undefined ? { mailFilterPresent: flag } : {}) };
+      const mailFilter = view === undefined ? undefined : createMailFilterRuntime(view, { env: { AI: ai } as unknown as Env, state: h.state, now: h.deps.now });
+      if (view !== undefined) expect(mailFilter?.view ?? null).toBe(view);
+      const td: ToolDeps = { deps: view === undefined ? h.deps : { ...h.deps, mailFilter }, scope: h.scope, nonce: 'abcdEFGH' };
       const handler = createMcpHandler(() => buildServer(td), { legacy: 'stateless', responseMode: 'auto' });
       const { body, headers } = modernRequest('tools/list');
       const res = await handler.fetch(new Request('https://bridge.test/mcp', {
@@ -216,9 +226,17 @@ describe('tools/list is pinned (D6b: 20 tools)', () => {
     };
     const none = JSON.stringify(await direct(undefined));
     expect(none).toBe(JSON.stringify(a));
-    expect(JSON.stringify(await direct(false))).toBe(none);
-    expect(JSON.stringify(await direct(true))).toBe(none);
-    expect(await sha256Hex(JSON.stringify(await direct(true)))).toBe(PINNED.A);
+    // A readable filter that hides mail for every account and asks the model.
+    const ready = mailFilterViewOf({
+      ...newMailFilterItems(),
+      defaults: { ...newFilterPolicy(), rules: [{ kind: 'domain', value: 'bank.example', effect: 'block', field: 'any' }], categories: ['financial'], ai: true },
+    });
+    for (const view of [null, ready, UNREADABLE_SECTION, UNREADABLE_SETTINGS]) {
+      const listed = JSON.stringify(await direct(view));
+      expect(listed, view === null ? 'none' : view.state).toBe(none);
+      expect(await sha256Hex(listed)).toBe(PINNED.A);
+    }
+    expect(ai.calls).toHaveLength(0);
   });
 
   it('the pin has teeth: one changed byte in any tool changes the checksum and that tool\'s checksum', async () => {

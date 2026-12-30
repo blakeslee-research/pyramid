@@ -50,14 +50,16 @@ import { asLocal, BridgeError, defineConnector, KIT_LIMITS, linkedStatusError } 
 import type { ComposedMessage, ConnectorHandles, HttpMethod, HttpResponse, LocalId } from '../../gateway/contract';
 import type {
   MailAppendedDto, MailAppendOptions, MailChange, MailConnector, MailContainerDto, MailContainerListDto, MailContainerRef,
+  MailDescribeDto, MailDescribeItemDto, MailDescribeOptions,
   MailEnvelopeDto, MailFetchedDto, MailFetchOptions, MailListOptions, MailPageRequest, MailQuery, MailRole, MailSearchPageDto,
   MailUpdateOptions, MailUpdateOutcomeDto, MailUpdateResultDto,
 } from '../../categories/mail/dto';
+import { mapLimit } from '../../protocols/mailrest/common';
 import { isFullParse } from '../../protocols/mime/parse';
 import {
   attachmentsPath, childFoldersBase, createdIdOf, draftMimeBody, flagsBody, flagsOf, FOLDER_DEPTH_MAX, folderGetPath, folderOf,
   folderPagePath, FOLDERS_BASE, folderUrlPart, GRAPH_DRAFT_CREATE_PATH, GRAPH_FOLDER_REQUESTS_MAX, GRAPH_FOLDERS_MAX, GRAPH_OUTBOX_WELL_KNOWN, GRAPH_ROLES,
-  headerListOf, isGraphId, isJsonObject, isoOrNull, isSkip, isSkipToken, keptHeaders, listedLocal, messageFlagsPath,
+  headerListOf, isGraphId, isJsonObject, isoOrNull, isSkip, isSkipToken, keptHeaders, listedLocal, messageDescribePath, messageFlagsPath,
   messageFullPath, messageMetaPath, messageMovePath, messageRawPath, moveBody, moveDestinationOf, pageTokenOf, parseJsonObject,
   rawAddressesOf, rawAddressOf, rebuiltPagePath, roleKeyword, searchPath, sizeOf, strOrNull, wellKnownName, wellKnownPath,
   type GraphFolder,
@@ -104,7 +106,7 @@ function wantedOf(ref: MailContainerRef): Wanted {
 function listedContainer(e: Listed, local: string, role: MailRole | null, hints: readonly MailRole[] = []): MailContainerDto {
   return {
     local: asLocal(local), name: e.folder.displayName, fullName: e.path, path: [...e.segments], kind: 'folder', role, roleHints: [...hints],
-    selectable: true, messages: e.folder.total, unseen: e.folder.unread,
+    selectable: true, messages: e.folder.total, unseen: e.folder.unread, ...(e.folder.searchFolder === true ? { searchFolder: true as const } : {}),
   };
 }
 
@@ -189,6 +191,25 @@ function roleContainer(wk: string, displayName: string, role: MailRole): MailCon
   return {
     local: asLocal(`wk:${wk}`), name: displayName, fullName: displayName, path: [displayName], kind: 'folder', role, roleHints: [],
     selectable: true, messages: null, unseen: null,
+  };
+}
+
+/** One message's envelope in the decoded form, from its JSON object, as the message list shows it: the one builder of
+ *  `search` and `describe`. */
+function listedEnvelope(gid: string, v: Record<string, unknown>, at: { readonly folder: LocalId; readonly name: string },
+  flags: MailEnvelopeDto['flags'], withSnippet: boolean): MailEnvelopeDto {
+  return {
+    local: asLocal(gid),
+    containers: [at.folder],
+    containerName: at.name,
+    receivedAt: isoOrNull(v.receivedDateTime),
+    flags,
+    sizeBytes: sizeOf(v),
+    hasAttachments: typeof v.hasAttachments === 'boolean' ? v.hasAttachments : null,
+    snippet: withSnippet && typeof v.bodyPreview === 'string' ? { kind: 'text', text: v.bodyPreview } : null,
+    addresses: { from: oneAddress(v.from), to: rawAddressesOf(v.toRecipients), cc: rawAddressesOf(v.ccRecipients) },
+    subject: strOrNull(v.subject),
+    headersDecoded: true,
   };
 }
 
@@ -380,19 +401,7 @@ export function createGraphMail(h: ConnectorHandles<unknown>): MailConnector {
       if (gid.length < LEGACY_ID_MIN) throw internal();
       const flags = flagsOf(v);
       if (clientFilter && ((unreadOnly && flags.seen) || (flaggedOnly && !flags.flagged))) continue;
-      items.push({
-        local: asLocal(gid),
-        containers: [q.container],
-        containerName: entry.container.fullName,
-        receivedAt: isoOrNull(v.receivedDateTime),
-        flags,
-        sizeBytes: sizeOf(v),
-        hasAttachments: typeof v.hasAttachments === 'boolean' ? v.hasAttachments : null,
-        snippet: q.includeSnippets && typeof v.bodyPreview === 'string' ? { kind: 'text', text: v.bodyPreview } : null,
-        addresses: { from: oneAddress(v.from), to: rawAddressesOf(v.toRecipients), cc: rawAddressesOf(v.ccRecipients) },
-        subject: strOrNull(v.subject),
-        headersDecoded: true,
-      });
+      items.push(listedEnvelope(gid, v, { folder: q.container, name: entry.container.fullName }, flags, q.includeSnippets));
       if (items.length >= page.limit) break;
     }
     const t = pageTokenOf(body['@odata.nextLink']);
@@ -496,6 +505,34 @@ export function createGraphMail(h: ConnectorHandles<unknown>): MailConnector {
       providerSize: size,
       summary,
     };
+  }
+
+  /**
+   * One message as the message list shows it (route message-meta). The container is its parent folder, named when this
+   * call has listed it (no request is made for a name). A 404 or 410 is the absent message, with no status line; every
+   * other failure is thrown.
+   */
+  async function describeOne(id: LocalId, withSnippet: boolean): Promise<MailDescribeItemDto> {
+    const res = await send('message-meta', messageDescribePath(id));
+    if (res.status === 404 || res.status === 410) return { local: id, found: false, error: 'not_found' };
+    if (!isSuccess(res)) throw statusFailure('message-meta', res);
+    const body = parseJsonObject(res.body);
+    if (body === null || strOrNull(body.id) === null) throw malformed();
+    // No parent folder, or one that has no local: the message's folder rules could not be judged.
+    const parent = strOrNull(body.parentFolderId);
+    const folder = parent === null ? null : listedLocal(parent);
+    if (folder === null) throw malformed();
+    const at = { folder: asLocal(folder), name: memo.get(folder)?.container.fullName ?? '' };
+    return { local: id, found: true, envelope: listedEnvelope(id, body, at, flagsOf(body), withSnippet) };
+  }
+
+  /** The messages named by `ids` as the message list shows them (the mail filter's read), one GET each. */
+  async function describe(ids: readonly LocalId[], o: MailDescribeOptions): Promise<MailDescribeDto> {
+    const { snippets } = o as { readonly snippets?: unknown };
+    if (typeof snippets !== 'boolean') throw internal();
+    // Every id is checked before the first request.
+    for (const id of ids) if (!isGraphId(id)) throw internal();
+    return { items: await mapLimit(ids, KIT_LIMITS.linkedConcurrency, (id) => describeOne(id, snippets)) };
   }
 
   // ---- S2 writes ----
@@ -632,7 +669,7 @@ export function createGraphMail(h: ConnectorHandles<unknown>): MailConnector {
     return { local: id === null ? null : asLocal(id) };
   }
 
-  return Object.freeze({ listContainers, resolveContainer, search, fetchMessage, update, saveDraft });
+  return Object.freeze({ listContainers, resolveContainer, search, fetchMessage, update, saveDraft, describe });
 }
 
 /** The sender as zero or one raw address. */

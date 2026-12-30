@@ -603,7 +603,7 @@ import { GRAPH_FOLDER_REQUESTS_MAX as GRAPH_WALK_CAP, GRAPH_ROLES as GRAPH_ROLE_
 
 describe('limits.requestsPerCall in the registry declarations', () => {
   it('the two REST declarations\' limits, exactly (the ceiling beside the fan-out, timeout and response cap)', () => {
-    expect(decl('graph-mail').limits).toEqual({ concurrency: 7, requestMs: 20_000, maxResponseBytes: 4_194_304, requestsPerCall: 240 });
+    expect(decl('graph-mail').limits).toEqual({ concurrency: 7, requestMs: 20_000, maxResponseBytes: 4_194_304, requestsPerCall: 290 });
     expect(decl('gmail-mail').limits).toEqual({ concurrency: 5, requestMs: 20_000, maxResponseBytes: 6_291_456, requestsPerCall: 160 });
   });
 
@@ -616,8 +616,9 @@ describe('limits.requestsPerCall in the registry declarations', () => {
   });
 
   // S2 review finding C-3: a write's fresh listing and a destination typed by path each read the well-known Outbox once more
-  // (67 each, were 66), so the spare shrinks from 8 to 6 and the ceiling stays 240.
-  it('graph-mail: 240 = a fresh listing with its role and Outbox reads (67) + a destination by path with the same (67) + two requests per id (100) + 6 spare role reads', () => {
+  // (67 each, were 66), so the spare shrinks from 8 to 6. The mail filter adds one read per id before the first write
+  // (describe, 50), so the ceiling is 290.
+  it('graph-mail: 290 = a fresh listing with its role and Outbox reads (67) + a destination by path with the same (67) + the mail filter\'s read per id (50) + two requests per id (100) + 6 spare role reads', () => {
     expect(GRAPH_WALK_CAP).toBe(60);
     expect(GRAPH_ROLE_LIST).toHaveLength(6);
     expect(CORE_LIMITS.mailUpdateMaxIds).toBe(50);
@@ -628,10 +629,11 @@ describe('limits.requestsPerCall in the registry declarations', () => {
       mail_search: GRAPH_WALK_CAP + 1,                    // the folder by path (the walk), then one page
       mail_get: 5,                                        // metadata, parent folder, raw (tried), structured form, attachment list
       mail_get_attachment: 3,                             // metadata, parent folder, raw
-      mail_update: (walkAndRoles + outboxRead) + (walkAndRoles + outboxRead) + 2 * CORE_LIMITS.mailUpdateMaxIds + 6,   // listing, destination, PATCH + move per id, spare
+      // listing, destination, describe per id (the mail filter), PATCH + move per id, spare
+      mail_update: (walkAndRoles + outboxRead) + (walkAndRoles + outboxRead) + CORE_LIMITS.mailUpdateMaxIds + 2 * CORE_LIMITS.mailUpdateMaxIds + 6,
       mail_draft: 3,                                      // the reply's original, the Drafts role read, the draft
     };
-    expect(perTool).toEqual({ mail_list_folders: 66, mail_search: 61, mail_get: 5, mail_get_attachment: 3, mail_update: 240, mail_draft: 3 });
+    expect(perTool).toEqual({ mail_list_folders: 66, mail_search: 61, mail_get: 5, mail_get_attachment: 3, mail_update: 290, mail_draft: 3 });
     expect(decl('graph-mail').limits.requestsPerCall).toBe(Math.max(...Object.values(perTool)));
   });
 

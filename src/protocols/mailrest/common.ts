@@ -166,6 +166,9 @@ const SYNTH_HEADERS: ReadonlySet<string> = new Set([
   'from', 'to', 'cc', 'bcc', 'reply-to', 'subject', 'date', 'message-id', 'in-reply-to', 'references',
   'list-unsubscribe', 'list-unsubscribe-post',
 ]);
+/** UTF-16 units kept of one header value a provider sends as a list of headers (a value of exactly this length may have been
+ *  cut: the mail filter's src/gateway/mail-filter/facts.ts then treats its address list as incomplete). */
+export const PROVIDER_HEADER_MAX = 8_000;
 /** Largest body (UTF-16 units) taken from a large message's structured form. */
 const SYNTH_BODY_MAX = LIMITS.partialFetchBytes;
 
@@ -192,7 +195,7 @@ export async function synthesizeAndParse(input: {
   for (const h of input.headers) {
     const name = typeof h.name === 'string' ? h.name.toLowerCase() : '';
     if (!SYNTH_HEADERS.has(name) || typeof h.value !== 'string' || ++n > 200) continue;
-    head += `${name}: ${h.value.replace(/[\r\n\u0000]+/g, ' ').slice(0, 8000)}\r\n`;
+    head += `${name}: ${h.value.replace(/[\r\n\u0000]+/g, ' ').slice(0, PROVIDER_HEADER_MAX)}\r\n`;
   }
   const kind = input.body?.kind === 'html' ? 'text/html' : 'text/plain';
   const content = (input.body?.content ?? '').slice(0, SYNTH_BODY_MAX);

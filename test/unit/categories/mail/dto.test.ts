@@ -127,6 +127,12 @@ const SAMPLES: Readonly<Record<keyof typeof MAIL_DTO, () => unknown>> = {
   }),
   MailAppendedDto: () => ({ local: packMessageLocal('Drafts', 33, 4)! }),
   ThreadRefDto: () => '18c2f0a9b7d4e611',
+  MailDescribeDto: () => ({
+    items: [
+      { local: packMessageLocal('INBOX', UV, 5)!, found: true, envelope: envelope(5, HEADER_LUNCH, ['\\Seen']) },
+      { local: packMessageLocal('INBOX', UV, 7)!, found: false, error: 'not_found', reason: 'mailbox' },
+    ],
+  }),
 };
 const SCHEMAS = MAIL_DTO as unknown as Readonly<Record<keyof typeof MAIL_DTO, z.ZodType>>;
 const OBJECT_SCHEMAS = (Object.keys(SAMPLES) as (keyof typeof MAIL_DTO)[]).filter((k) => k !== 'MailContainerListDto' && k !== 'ThreadRefDto');
@@ -192,6 +198,8 @@ describe('mail dto: today\'s real shapes are accepted', () => {
     ok(MailContainerDto, container('Sent Copy', null, null, ['sent']));
     ok(MailContainerDto, container('Deleted Messages', 'trash', null, ['archive']));
     ok(MailContainerDto, { ...container('Archive', 'archive'), selectable: false });
+    ok(MailContainerDto, { ...container('Unread mail'), searchFolder: true });
+    refused(MailContainerDto, { ...container('Unread mail'), searchFolder: false });
   });
 
   it('envelopes: a header block or none, snippets or none, every flag combination; and the decoded (Graph) form', () => {

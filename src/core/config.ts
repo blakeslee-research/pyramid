@@ -160,8 +160,9 @@ export function isValidTimeZone(tz: string): boolean {
 }
 
 /**
- * PANEL_SETTINGS, the break-glass switch (Run 2): "off" (trimmed, any case) ignores the stored settings document entirely
- * (deployment values only, no panel accounts). Absent, empty or "on" applies it; any other value applies it too and is
+ * PANEL_SETTINGS, the break-glass switch (Run 2): "off" (trimmed, any case) ignores the stored settings document
+ * (deployment values only, no panel accounts), all but its mail filter, which keeps applying (src/settings/store.ts). Absent,
+ * empty or "on" applies it; any other value applies it too and is
  * reported as `panel_settings_invalid`, so a typo never silently drops the panel's restrictions. Pure and cheap.
  */
 export function parsePanelSettings(v: unknown): { off: boolean; invalid: boolean } {

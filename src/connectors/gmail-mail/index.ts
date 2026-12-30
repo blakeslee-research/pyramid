@@ -41,13 +41,14 @@ import { asLocal, BridgeError, defineConnector, KIT_LIMITS, linkedStatusError } 
 import type { ComposedMessage, ConnectorHandles, ConnectorImpl, HttpResponse, LocalId, MailCapability } from '../../gateway/contract';
 import type {
   MailAppendedDto, MailAppendOptions, MailChange, MailConnector, MailContainerDto, MailContainerListDto, MailContainerRef,
+  MailDescribeDto, MailDescribeItemDto, MailDescribeOptions,
   MailEnvelopeDto, MailFetchedDto, MailFetchOptions, MailListOptions, MailPageRequest, MailQuery, MailSearchPageDto,
   MailUpdateOptions, MailUpdateOutcomeDto, MailUpdateResultDto, ThreadRefDto,
 } from '../../categories/mail/dto';
 import { mapLimit } from '../../protocols/mailrest/common';
 import {
   ALL_MAIL, decodeGmailB64, draftBody, draftMessageIdOf, flagsOf, GMAIL_DRAFTS_PATH, GMAIL_LABELS_PATH, gmailSearchTerms, headerBlock,
-  headerList, internalIso, internalIsoOrNull, isGmailId, isJsonObject, isListedSystem, isModifiableLabel, isPageToken,
+  headerList, internalIso, internalIsoOrNull, isGmailId, isJsonObject, isLabelId, isListedSystem, isModifiableLabel, isPageToken,
   keptRebuiltHeaders, labelCountsOf, labelIdsOf, labelPath, labelsOf, locationOf, messageIdsOf, messagePath, messagesListPath,
   metadataPath, modifyBody, modifyPath, nextPageTokenOf, parseGmailJson, roleLabelOf, roleOfLabel, sizeEstimate, stringOrNull,
   threadIdOf, threadPath, trashPath, walkParts, type GmailLabel,
@@ -61,6 +62,8 @@ const LABELS_MAX = 1000;
 const COUNT_RESERVE_MS = 5_000;
 /** All Mail's container local (today's cursor `f` for a search without a label). */
 const ALL_MAIL_LOCAL = '*';
+/** The most containers one envelope lists (the schema's bound, MAIL_DTO_CAPS.envelopeContainers). */
+const ENVELOPE_CONTAINERS_MAX = 50;
 /** S2: the virtual archive container's local (a move there removes INBOX); `~` is in no label id, so it names no label. */
 const ARCHIVE_LOCAL = '~archive';
 
@@ -96,6 +99,22 @@ function archiveContainer(): MailContainerDto {
     local: asLocal(ARCHIVE_LOCAL), name: 'Archive', fullName: 'Archive', path: ['Archive'], kind: 'virtual', role: 'archive', roleHints: [],
     selectable: false, messages: null, unseen: null,
   };
+}
+
+/**
+ * A message's containers: the one searched first (none for a read by id), then every other label it carries, listed or
+ * not, because the owner's mail filter judges all of them; at most ENVELOPE_CONTAINERS_MAX. A message with no label
+ * read by id is in All Mail alone.
+ */
+function containersOf(searched: LocalId | null, labelIds: readonly string[]): LocalId[] {
+  const out: LocalId[] = [];
+  if (searched !== null) out.push(searched);
+  for (const label of labelIds) {
+    if (out.length >= ENVELOPE_CONTAINERS_MAX) break;
+    if (isLabelId(label) && !out.includes(asLocal(label))) out.push(asLocal(label));
+  }
+  if (out.length === 0) out.push(asLocal(ALL_MAIL_LOCAL));
+  return out;
 }
 
 function isOk(res: HttpResponse): boolean {
@@ -263,14 +282,15 @@ function createGmailMail(h: ConnectorHandles<unknown>): MailConnector {
     throw internal();
   }
 
-  /** One hit's envelope (block form) from its metadata answer, in the container it was searched in. */
-  function envelopeOf(gid: string, m: Record<string, unknown>, c: MailContainerDto, withSnippet: boolean): MailEnvelopeDto {
+  /** One message's envelope (block form) from its metadata answer, with the containers and name the caller gives: the
+   *  one builder of `search` and `describe`. */
+  function envelopeOf(gid: string, m: Record<string, unknown>, held: LocalId[], containerName: string, withSnippet: boolean): MailEnvelopeDto {
     const payload = m.payload;
     const payloadType = isJsonObject(payload) ? (stringOrNull(payload.mimeType) ?? '').toLowerCase() : '';
     return {
       local: asLocal(gid),
-      containers: [c.local],
-      containerName: c.fullName,
+      containers: held,
+      containerName,
       receivedAt: internalIsoOrNull(m.internalDate),
       flags: flagsOf(labelIdsOf(m)),
       sizeBytes: sizeEstimate(m.sizeEstimate),
@@ -297,13 +317,37 @@ function createGmailMail(h: ConnectorHandles<unknown>): MailConnector {
     const withSnippet = q.includeSnippets === true;
     const envs = await mapLimit(ids, KIT_LIMITS.linkedConcurrency, async (gid) => {
       const m = await getOrAbsent('message', metadataPath(gid));
-      return m === null ? null : envelopeOf(gid, m, c, withSnippet);
+      return m === null ? null : envelopeOf(gid, m, containersOf(c.local, labelIdsOf(m)), c.fullName, withSnippet);
     });
     const next = nextPageTokenOf(body);
     return {
       items: envs.filter((e): e is MailEnvelopeDto => e !== null),
       next: next === null ? null : { f: c.local, t: next },
     };
+  }
+
+  /**
+   * One message as a search shows it: the listing's own metadata read (route message). No searched container, so the
+   * containers are its labels and the name is its location label. A 404 or 410 is the absent message, with no status
+   * line; every other failure, a malformed answer included, is thrown.
+   */
+  async function describeOne(gid: LocalId, withSnippet: boolean): Promise<MailDescribeItemDto> {
+    const res = await h.http({ route: 'message', method: 'GET', path: metadataPath(gid) });
+    if (res.status === 404 || res.status === 410) return { local: gid, found: false, error: 'not_found' };
+    if (!isOk(res)) throw statusFailure('message', res);
+    const m = parseGmailJson(res.body);
+    if (m === null) throw malformed();
+    const labelIds = labelIdsOf(m);
+    return { local: gid, found: true, envelope: envelopeOf(gid, m, containersOf(null, labelIds), locationOf(labelIds), withSnippet) };
+  }
+
+  /** The messages named by `ids` as a search shows them (the mail filter's read), five at a time. */
+  async function describe(ids: readonly LocalId[], o: MailDescribeOptions): Promise<MailDescribeDto> {
+    const { snippets } = o as { readonly snippets?: unknown };
+    if (typeof snippets !== 'boolean') throw internal();
+    // Every id is checked before the first request.
+    for (const id of ids) if (!isGmailId(id)) throw internal();
+    return { items: await mapLimit(ids, KIT_LIMITS.linkedConcurrency, (id) => describeOne(id, snippets)) };
   }
 
   /** format=minimal: labels, the provider's size estimate, the received time (internalIso may throw, as today). */
@@ -496,7 +540,7 @@ function createGmailMail(h: ConnectorHandles<unknown>): MailConnector {
     return threadIdOf(body);
   }
 
-  return Object.freeze({ listContainers, resolveContainer, search, fetchMessage, update, saveDraft, threadRef });
+  return Object.freeze({ listContainers, resolveContainer, search, fetchMessage, update, saveDraft, threadRef, describe });
 }
 
 /** The code half: the declaration's base capabilities (no probe, no request) and the per-call connector. */

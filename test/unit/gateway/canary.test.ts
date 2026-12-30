@@ -604,7 +604,7 @@ describe('the REAL iCloud mail connector over real handles, through the checked 
     const conns: Checked<MailConnector>[] = [];
 
     // A read call: every read method once (listing with counts, the three container refs, a search with snippets, the
-    // three fetch modes), and four errors: two the session raises (a missing mailbox, a changed UIDVALIDITY), two the
+    // three fetch modes, a describe of a message that is there and one that is not), and four errors: two the session raises (a missing mailbox, a changed UIDVALIDITY), two the
     // connector raises itself (its not_found{mailbox} for a fetch from a missing mailbox, its internal for a malformed local).
     await runMailCall(bed.deps, bed.sctx, { tool: 'mail_search', kind: 'read' }, async (ctx, conn) => {
       ctxs.push(ctx);
@@ -617,6 +617,7 @@ describe('the REAL iCloud mail connector over real handles, through the checked 
       received.push(await conn.fetchMessage(msg('INBOX', UV_INBOX, 6), { mode: 'get' }));
       received.push(await conn.fetchMessage(msg('INBOX', UV_INBOX, 3), { mode: 'attachment' }));
       received.push(await conn.fetchMessage(msg('INBOX', UV_INBOX, 4), { mode: 'original', field: 'replyToId' }));
+      received.push(await conn.describe!([msg('INBOX', UV_INBOX, 6), msg('INBOX', UV_INBOX, 900)], { snippets: true, mode: 'get' }));
       errors.push(await caught(conn.search({ container: box('Gone'), includeSnippets: false }, { limit: 3, position: null })));
       errors.push(await caught(conn.fetchMessage(msg('INBOX', 999, 1), { mode: 'get' })));
       errors.push(await caught(conn.fetchMessage(msg('Gone', 77, 1), { mode: 'get' })));
@@ -638,9 +639,9 @@ describe('the REAL iCloud mail connector over real handles, through the checked 
     // What ran: two calls, one instance each, every method of the instance driven, every result received.
     expect(record.handles).toHaveLength(2);
     expect(record.instances).toHaveLength(2);
-    expect([...new Set(record.args.map((a) => a.method))].sort()).toEqual(['fetchMessage', 'listContainers', 'resolveContainer', 'saveDraft', 'saveSentCopy', 'search', 'update']);
-    expect(Object.keys(record.instances[0]!).sort()).toEqual(['fetchMessage', 'listContainers', 'resolveContainer', 'saveDraft', 'saveSentCopy', 'search', 'update']);
-    expect(received).toHaveLength(11);
+    expect([...new Set(record.args.map((a) => a.method))].sort()).toEqual(['describe', 'fetchMessage', 'listContainers', 'resolveContainer', 'saveDraft', 'saveSentCopy', 'search', 'update']);
+    expect(Object.keys(record.instances[0]!).sort()).toEqual(['describe', 'fetchMessage', 'listContainers', 'resolveContainer', 'saveDraft', 'saveSentCopy', 'search', 'update']);
+    expect(received).toHaveLength(12);
     expect(record.facades.map((f) => f.kind)).toContain('write');
 
     // The core objects of the calls, and the shared tables and manifests.
@@ -841,6 +842,7 @@ describe('the REAL linked mail connectors over real handles, inside runRestMailC
         conns.push(conn);
         received.push(await conn.fetchMessage(ids[0]!, { mode: 'get' }));
         received.push(await conn.fetchMessage(ids[1]!, { mode: 'attachment' }));
+        received.push(await conn.describe!([ids[0]!, MISSING[p] as LocalId], { snippets: true, mode: 'get' }));
         errors.push(await caughtLinked(conn.fetchMessage(MISSING[p] as LocalId, { mode: 'get' })));
         bed.fake.revokeAccess(p);
         bed.fake.tokens[p].refuse = true;
@@ -850,12 +852,12 @@ describe('the REAL linked mail connectors over real handles, inside runRestMailC
       // What ran: two calls, one instance each, every method driven, a real token fetched, real requests answered.
       expect(record.handles).toHaveLength(2);
       expect(record.instances).toHaveLength(2);
-      expect([...new Set(record.args.map((a) => a.method))].sort()).toEqual(['fetchMessage', 'listContainers', 'resolveContainer', 'search']);
+      expect([...new Set(record.args.map((a) => a.method))].sort()).toEqual(['describe', 'fetchMessage', 'listContainers', 'resolveContainer', 'search']);
       // S2: the instances also hold the write methods (update, saveDraft; Gmail's threadRef), which these read calls never drive.
       expect(Object.keys(record.instances[0]!).sort()).toEqual(p === 'm365'
-        ? ['fetchMessage', 'listContainers', 'resolveContainer', 'saveDraft', 'search', 'update']
-        : ['fetchMessage', 'listContainers', 'resolveContainer', 'saveDraft', 'search', 'threadRef', 'update']);
-      expect(received).toHaveLength(9);
+        ? ['describe', 'fetchMessage', 'listContainers', 'resolveContainer', 'saveDraft', 'search', 'update']
+        : ['describe', 'fetchMessage', 'listContainers', 'resolveContainer', 'saveDraft', 'search', 'threadRef', 'update']);
+      expect(received).toHaveLength(10);
       expect(record.responses).toHaveLength(record.args.length);
       // Every probe was answered 200, except the last one, made after the access token was revoked: the vault's refusal.
       expect(record.responses.slice(0, -1).every((r) => !r.threw && (r.value as { status: number }).status === 200)).toBe(true);
@@ -1045,8 +1047,9 @@ describe('the REAL linked mail connectors over real handles, inside runRestMailC
     it(`${p}: a connector looping on a declared request is cut at the declaration's requestsPerCall: the vault, the token endpoint and the server see no more`, async () => {
       const bed = await realLinkedBed(p);
       const outcomes: string[] = [];
-      // S2: the ceilings grew with the write tools (graph-mail 240, gmail-mail 160: each manifest's worst-case count of a
-      // 50-id mail_update), so the loop runs past the ceiling by TRIES - ceiling.
+      // S2: the ceilings grew with the write tools (graph-mail 290, gmail-mail 160: each manifest's worst-case count of a
+      // 50-id mail_update, Graph's with the mail filter's read of each id), so the loop runs past the ceiling by
+      // TRIES - ceiling.
       const TRIES = 300;
       const stub = (h: ConnectorHandles<unknown>): MailConnector => {
         const loop = async (): Promise<never[]> => {
@@ -1064,7 +1067,7 @@ describe('the REAL linked mail connectors over real handles, inside runRestMailC
       };
       const decl = LINKED_REAL[p].decl;
       const ceiling = decl.limits.requestsPerCall!;
-      expect(ceiling).toBe(p === 'm365' ? 240 : 160);
+      expect(ceiling).toBe(p === 'm365' ? 290 : 160);
       const stubManifest = defineConnector(decl as never, { capabilities: async () => decl.baseCapabilities.slice() as never, create: (h) => stub(h as ConnectorHandles<unknown>) as never });
       __setMailConnectorsForTest({ [LINKED_CONNECTOR_ID[p]]: stubManifest as unknown as AnyConnectorManifest });
       forgetAccessTokens();

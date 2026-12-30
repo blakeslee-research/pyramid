@@ -1696,17 +1696,17 @@ describe('the per-call request ceiling admits the largest legitimate call of eac
     };
   }
 
-  it('graph-mail mail_list_folders at the read maximum: the 60-request walk and the six well-known reads (66) pass; the S2 ceiling is 240, a 241st is refused', async () => {
+  it('graph-mail mail_list_folders at the read maximum: the 60-request walk and the six well-known reads (66) pass; the write ceiling is 290, a 291st is refused', async () => {
     const f = fakeBearer(GRAPH_DECL, graphTree(60));
     const list = await createGraphMail(f.handles).listContainers({ counts: true });
     expect(list).toHaveLength(59);
     expect(f.calls).toHaveLength(66);
-    expect(GRAPH_DECL.limits.requestsPerCall).toBe(240);
+    expect(GRAPH_DECL.limits.requestsPerCall).toBe(290);
     expect(f.lines).toEqual([]);
-    for (let i = 66; i < 240; i++) await f.handles.http({ route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders' });
-    expect(f.calls).toHaveLength(240);
+    for (let i = 66; i < 290; i++) await f.handles.http({ route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders' });
+    expect(f.calls).toHaveLength(290);
     expect(reasonOf(await rejection(f.handles.http({ route: 'folders', method: 'GET', path: '/v1.0/me/mailFolders' })))).toEqual({ code: 'internal', reason: 'route_refused' });
-    expect(f.calls).toHaveLength(240);
+    expect(f.calls).toHaveLength(290);
     expect(JSON.parse(f.lines.at(-1)!).reason).toBe('requests_capped');
   });
 
