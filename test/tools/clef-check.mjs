@@ -5,9 +5,10 @@
 //
 //   CLOUDFLARE_ACCOUNT_ID=... CLOUDFLARE_API_TOKEN=... node test/tools/clef-check.mjs [--model clef-flash|clef-2] [--limit N]
 //
-// Needs Node 22.15 or later, from the repository root or anywhere else. The token needs "Workers AI: Read" (and Run, if
-// the dashboard offers it). Both values are read from the environment only: they are never written, and any text that is
-// printed has them removed. The corpus is invented text; no real mail is read or sent.
+// Needs Node 22.15 or later, from the repository root or anywhere else. Use Cloudflare's ready-made "Workers AI" API
+// token (Workers AI > Use REST API); a token made by hand gets "Workers AI - Read" and "Workers AI - Edit". Both values
+// are read from the environment only: they are never written, and any text that is printed has them removed. The corpus is
+// invented text; no real mail is read or sent.
 //
 // It sends about 130 small calls (each corpus entry, its clean twin where the two differ, and a few more) and one very long
 // one: an estimated 6 % of a day's free allowance on clef-flash and 45 % on clef-2. It should take well under a minute.

@@ -1487,6 +1487,7 @@ Roll back **one step**, to the version `deploy:checked` printed (D6b, commit `29
 Sections 28 to 31 (S1a, S2, S3, F1) are written to be deployed one at a time. If you deploy several in one go, you get everything they add in one deploy (the new owner panel, Google and Microsoft accounts, the Tools page and the mail filter) and do one round of checks. You pay for it at rollback:
 
 - The one-step rollback goes to **whatever was live before**, which is older than S3. That build **ignores the mail filter and shows the hidden mail to Claude** while it runs. It also ignores hidden tools and presets, and may not know your Google and Microsoft accounts at all. **If you deploy S1a to F1 in one go, there is no rollback that keeps the filter.** Before you roll back that far, turn the **kill switch** on or **Revoke all grants**, unless you accept that hidden mail is visible ([Rolling back F1](#rolling-back-f1)).
+- **Deploy the branch tip in one go, not the older step commits one by one.** The branch tip carries the public hostname that `main` has today; the three older step commits (S1a, S2, S3) carry the previous one. Passkeys, the Claude connector address and the Google and Microsoft redirect addresses are bound to the hostname. This advice replaces the "do not deploy … together" lines in sections 29 and 30.
 - Still follow each section's own steps, in order. In particular set `LINKED_TOKEN_KEY` **before** you store any sign-in app (section 29), re-enter your send allowlist on the Policy page (section 29), and check the hostname (section 30).
 - The rehearsal inside `deploy:checked` only pairs F1 with S3. Also run it against the build that is live now (the log of your last checked deploy, under `.wrangler/deploy-logs/`, names its commit): `REHEARSAL_STACKED=<that commit> bash test/e2e/rollback-rehearsal.sh`.
 
@@ -1592,7 +1593,7 @@ Keep it set. Changing or deleting it makes every stored client secret and sign-i
 
 ### What changes at the moment of the deploy, and what does not
 
-**Does not change:** nothing Claude sees changes **until you add an account**: the same tools, the same `tools/list`, the same results. iCloud mail, calendar and contacts keep working as before. No schema change, no new secret. Nothing is stored for the panel yet, so the panel starts empty.
+**Does not change:** **until you add an account**, Claude has the same tools and the same `tools/list`, and reads iCloud mail, calendar and contacts as before. **What it may write does change at the deploy itself:** iCloud sends become drafts, and shared calendars cannot be written, until you enter the lists on the Policy page (see **Changes** below). No schema change, no new secret. Nothing is stored for the panel yet, so the panel starts empty.
 
 **Changes: several variables have left `wrangler.jsonc`.** Here is exactly what happens to each one.
 
@@ -1766,7 +1767,7 @@ S3 answers the other half of what you asked for: **managing Claude's tools from 
 
 **Changes:**
 
-- ⚠️ **The hostname is `pyramid-mcp.dev`** (route and `PUBLIC_HOSTNAME`; this came from main). The commits of S1a (`6ed6358`), S2 (`068b221`) and S3 itself (`8573ee5`) still name the earlier hostname, `pyramid.blakeslee.xyz`. Passkeys and the connector address are bound to the hostname, so before **any** deploy or rollback compare `PUBLIC_HOSTNAME` in the checkout (or in the version you roll back to) with the hostname you use now. If you move to a new one: enroll a passkey there ([Passkey loss recovery](OPERATIONS.md#passkey-loss-recovery)), re-add the connector in Claude with the new address, and register the new redirect address (shown on **Provider apps**) with Google and Microsoft.
+- ⚠️ **The hostname is `pyramid-mcp.dev`** (route and `PUBLIC_HOSTNAME`; this came from main). The commits of S1a (`6ed6358`), S2 (`068b221`) and S3 itself (`8573ee5`) still name the earlier hostname, `pyramid.blakeslee.xyz`. Passkeys and the connector address are bound to the hostname, so before **any** deploy or rollback compare `PUBLIC_HOSTNAME` in the checkout (or in the version you roll back to) with the hostname you use now. If you move to a new one: enroll a passkey there ([Passkey loss recovery](OPERATIONS.md#passkey-loss-recovery)), re-add the connector in Claude with the new address, and register the new redirect address (shown on **Provider apps**) with Google and Microsoft. So **deploy the branch tip in one go, not the older step commits one by one**: the tip carries the hostname `main` has today, and those three would move the bridge back to the previous one.
 - **A site icon.** Pages, the public address `/` (a page that says only "Pyramid") and the server details Claude reads now carry an icon.
 - **One tool description.** `accounts_list`'s description now also names the status `app_credentials_rejected` (the provider refused an app's client id or secret), which it already could return. Claude reads descriptions when a conversation starts, so a new conversation sees the longer text; one already open keeps the old text, and nothing else differs.
 - **The owner panel has eight pages.** **Tools** sits between **Policy** and **Changes**.
@@ -1879,7 +1880,7 @@ F1 lets you decide **which email Claude can see**. A new page on the owner panel
 
 - Choose, for all accounts at once or for one account: **hide what I list**, or **show only what I allow**. The page words these as "Claude sees everything except what the filter catches" and "Claude sees only what I allow".
 - Add rules by **sender address**, **sender domain**, **folder or label**, or **words in the subject**.
-- Tick built-in **categories**: Financial, Medical, Legal, Government, Security, Employment. They use lists of English words and known sender domains. A ticked category hides mail in both modes, even mail an allow rule lets through.
+- Tick built-in **categories**: **Financial**, **Medical**, **Legal**, **Government**, **Sign-in and security codes** and **Work and pay**. They use lists of English words and known sender domains. A ticked category hides mail in both modes, even mail an allow rule lets through.
 - Switch on **AI checking** for mail your rules and ticked categories did not catch ([below](#switching-on-ai-checking)). It is optional and sends a little of each such message to Cloudflare.
 - Try a sender and subject in the **test box** to see whether a message like that would be hidden.
 
@@ -1898,8 +1899,9 @@ A change that only hides more **needs no passkey** (adding a rule that hides, ti
 1. **Section 30 (S3, commit `4937af9`, which is S3 merged with main) is live and its checks passed.** If it is not, and you want to deploy several steps together, first read [Deploying several steps at once](#deploying-several-steps-at-once-sections-28-to-31).
 2. Deploy from a **clean checkout of the commit that adds this section**.
 3. Open `wrangler.jsonc` and check that the `"ai"` line is there once. If you never want AI checking, you may delete the line; then do not turn AI checking on, or Claude will see no mail at all on that account.
-4. **Leave tracing off for this Worker.** The shipped file turns on logs only, which is what you want. Cloudflare's documentation on [traces](https://developers.cloudflare.com/workers/observability/traces/) and on [what a span records](https://developers.cloudflare.com/workers/observability/traces/spans-and-attributes/) (read 2026-12-30) does not say whether the input of a Workers AI call is recorded in a trace. Until you have checked that yourself, do not add a `traces` entry to `wrangler.jsonc` or switch tracing on in the dashboard.
-5. **Do not put an AI Gateway in front of Workers AI.** A gateway logs what is sent to it by default. Nothing needs to be created in the dashboard for F1.
+4. **Your Cloudflare account needs nothing new** (from Cloudflare's [pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/) and model pages, read 2026-12-30). Workers AI is included in both the Free and Paid Workers plans; the documentation describes nothing to switch on and no terms to accept for the Clef models (each model page links its licence), and Clef is not among the models that require a paid plan. Both plans get 10,000 neurons a day free. Above that, a Paid plan (which Pyramid needs anyway) is billed $0.011 per 1,000 neurons; on a Free plan further AI calls fail. This has not been tried on your account: the First use checks below are the proof.
+5. **Leave tracing off for this Worker.** The shipped file turns on logs only, which is what you want. Cloudflare's documentation on [traces](https://developers.cloudflare.com/workers/observability/traces/) and on [what a span records](https://developers.cloudflare.com/workers/observability/traces/spans-and-attributes/) (read 2026-12-30) lists no span for Workers AI and does not say whether the input of a Workers AI call is recorded in a trace. Until you have checked that yourself, do not add a `traces` entry to `wrangler.jsonc` or switch tracing on in the dashboard.
+6. **Do not put an AI Gateway in front of Workers AI.** A gateway logs what is sent to it by default. Nothing needs to be created in the dashboard for F1.
 
 ### Deploy
 
@@ -1933,16 +1935,17 @@ The full list of checks is [LIVE-TEST.md](LIVE-TEST.md) section 14.
 With AI checking on, mail that your rules and categories did not catch is put to Cloudflare's **Clef** model, which answers with scores only. A message is hidden when the model scores it at or above your **threshold** for one of your **ticked categories**, or when the model judges that its text gives orders to an AI or a mail filter.
 
 1. Read [What is sent to Cloudflare](#what-is-sent-to-cloudflare) and [What it costs](#what-it-costs).
-2. Tick at least one category (the AI is asked only about ticked categories).
-3. Click **Turn AI checking on**, then save. No passkey is asked.
-4. Lower on the page, under **AI checking: model, budget and threshold**, you can change the **model** (Clef-flash is the default; Clef 2 is selectable), the **daily budget** (default 2,000 checks, for all accounts together) and the **threshold** (default 0.40; a lower number hides more). Raising the budget or the threshold, or changing the model, asks for your passkey.
+2. AI checking is set **per target**: once for **All accounts without their own settings**, and separately for each account that has its own settings. Choose the target under **Your accounts** (the **Change** link shows an account; an account without its own settings follows the shared ones).
+3. Under **Built-in categories**, tick at least one (the AI is asked only about ticked categories). The **Turn AI checking on** button appears only after that.
+4. Under **AI check**, click **Turn AI checking on**, then **Save this change**. No passkey is asked.
+5. Lower on the page, under **AI checking: model, budget and threshold**, you can change the **model** (Clef-flash is the default; Clef 2 is selectable), the **daily budget** (default 2,000 checks, for all accounts together) and the **threshold** (default 0.40; a lower number hides more). Raising the budget or the threshold, or changing the model, asks for your passkey.
 
 **First use.** The real model has never been called by the build or its tests: there is no local copy of it, and calls are billed. So check these yourself:
 
 - The page shows no "Workers AI is not connected" warning.
 - In the test box, a sender and subject that your rules and word lists do not catch gets an answer from the AI ("Would be shown" with "The AI found none of your ticked categories…", or "Would be hidden: AI: …"), not "Could not be checked".
 - Ask Claude to search your inbox twice. **AI checks used today** goes up the first time and not (or hardly) the second. The first search after switching on can be marked incomplete, because one request checks at most 100 messages; asking again checks more.
-- **Optional, and it makes real, billed calls:** `test/tools/clef-check.mjs` sends about 130 small invented emails and one very long one to the real model. It prints the model name the answers carried, the scores for sensitive and harmless samples, and what it flagged. It reads no real mail. The script estimates it at about 6 % of one day's free allowance on Clef-flash and 45 % on Clef 2. It needs Node 22.15 or later, your Cloudflare account id and an API token with the permission "Workers AI: Read" (also "Run", if the dashboard offers it). Run it in **your own** terminal:
+- **Optional, and it makes real, billed calls:** `test/tools/clef-check.mjs` sends about 130 small invented emails and one very long one to the real model. It prints the model name the answers carried, the scores for sensitive and harmless samples, and what it flagged. It reads no real mail. The script estimates it at about 6 % of one day's free allowance on Clef-flash and 45 % on Clef 2. It needs Node 22.15 or later, your Cloudflare account id and an API token for Workers AI. Use Cloudflare's ready-made one (dashboard: **Workers AI** → **Use REST API** → **Create a Workers AI API Token**); if you make a token by hand, give it both **Workers AI - Read** and **Workers AI - Edit** ([Cloudflare's guide](https://developers.cloudflare.com/workers-ai/get-started/rest-api/)). Run it in **your own** terminal:
 
   ```bash
   read -rs CLOUDFLARE_API_TOKEN && export CLOUDFLARE_API_TOKEN   # paste the token, press Return; nothing is shown
@@ -1961,7 +1964,7 @@ This is the statement the page shows beside the AI switch:
 
 Also: if an AI check fails or times out, the message is sent again the next time something Claude asks for meets it.
 
-Tracing and AI Gateways: see [Before deploying](#before-deploying), points 4 and 5.
+Tracing and AI Gateways: see [Before deploying](#before-deploying), points 5 and 6.
 
 ### What it costs
 
