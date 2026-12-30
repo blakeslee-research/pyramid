@@ -6,7 +6,7 @@
 // The owner panel's pages live in ./pages/ (layout, overview, accounts, activity, security, and since S2 apps, account-edit,
 // policy and changes, and since S3 tools; view models in types.ts);
 // this file re-exports them all, so every importer keeps working, and holds the non-owner pages (consent, setup, sign-in,
-// errors, client created, link finish).
+// errors, client created, link finish, and the public root page).
 import { esc, json, layout } from './pages/layout';
 import type { ClientCreatedView, ConsentView } from './pages/types';
 
@@ -147,4 +147,9 @@ export function linkFinishPage(v: { providerName: string; address: string; code:
 <form method="post" action="/owner/link/finish"><input type="hidden" name="code" value="${esc(v.code)}"><input type="hidden" name="state" value="${esc(v.state)}"><button type="submit">Finish signing in</button></form>
 <p><a href="/owner/accounts">Cancel</a></p>`;
   return layout('Finish signing in', 'link-finish', nonce, body, false, 'same-origin');
+}
+
+/** The public root page: a name and nothing else, so clients that read the homepage can find the icon. */
+export function indexPage(nonce: string): string {
+  return layout('Pyramid', 'index', nonce, '\n<h1>Pyramid</h1>', false);
 }

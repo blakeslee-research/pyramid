@@ -30,7 +30,7 @@ import { TOKEN_KEY_MISSING_TEXT, configProblemSentence } from '../../../src/auth
 import {
   CALENDARS_CEILING_EMPTY_TEXT, CALENDARS_CEILING_TEXT, CEILING_OUTSIDE_TEXT, RECIPIENTS_CEILING_EMPTY_TEXT, RECIPIENTS_CEILING_TEXT,
 } from '../../../src/auth/pages/policy';
-import { unescapeHtml } from './helpers';
+import { unescapeHtml, withoutSiteIcon } from './helpers';
 
 const XSS = `<script>alert(1)</script>"'\`<img src=x onerror=alert(2)>&amp;`;
 const XSS_ESCAPED = '&lt;script&gt;alert(1)&lt;&#x2F;script&gt;&quot;&#39;&#96;&lt;img src=x onerror=alert(2)&gt;&amp;amp;';
@@ -292,7 +292,7 @@ describe('owner panel: the shared frame and navigation', () => {
         : id === 'activity' ? activityPage(activityView(base), nonce) : securityPage(securityView(base), nonce);
       expect(html).not.toContain('forged');
       expect(html).not.toContain('id="notice"');
-      expect(html).not.toMatch(/<(link|img|iframe|object|embed)\b/i);
+      expect(withoutSiteIcon(html)).not.toMatch(/<(link|img|iframe|object|embed)\b/i);
       expect(html).not.toMatch(/\b(src|href)="https?:/i);
       expect(html).not.toMatch(/@import|url\(/);
     });
@@ -1031,7 +1031,7 @@ function expectOwnerForms(html: string): void {
 
 /** No external resource, no external link, no inline handler, and every password input is empty. */
 function expectSelfContained(html: string): void {
-  expect(html).not.toMatch(/<(link|img|iframe|object|embed)\b/i);
+  expect(withoutSiteIcon(html)).not.toMatch(/<(link|img|iframe|object|embed)\b/i);
   expect(html).not.toMatch(/\b(src|href|action)="https?:/i);
   expect(html).not.toMatch(/@import|url\(/);
   for (const m of html.matchAll(/<input [^>]*type="password"[^>]*>/g)) expect(m[0]).toContain('value=""');

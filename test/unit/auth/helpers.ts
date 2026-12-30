@@ -95,6 +95,23 @@ export function unescapeHtml(s: string): string {
   return s.replace(/&(amp|lt|gt|quot|#39|#x2F|#96);/g, (m, e: string) => map[e] ?? m);
 }
 
+/** The site icon's links (src/auth/pages/layout.ts): the only resources a page may name, all on our own origin (src/auth/favicon.ts). */
+export const SITE_ICON_LINKS = `<link rel="icon" href="/favicon.ico" sizes="48x48">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+`;
+
+/**
+ * `html` without the site icon's links, so a page test can go on asserting that NO <link>, image or frame is in it. The four
+ * links must be there exactly as above, once, in the head; any other or altered link stays in the result and fails that assertion.
+ */
+export function withoutSiteIcon(html: string): string {
+  const at = html.indexOf(SITE_ICON_LINKS);
+  if (at < 0 || at > html.indexOf('</head>')) throw new Error('the site icon links are not in the page head');
+  return html.slice(0, at) + html.slice(at + SITE_ICON_LINKS.length);
+}
+
 /** A browser: a cookie jar (honouring Max-Age=0), a fixed client IP, and same-origin request helpers. */
 export class Browser {
   readonly cookies = new Map<string, string>();

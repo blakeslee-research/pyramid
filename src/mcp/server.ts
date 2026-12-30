@@ -245,7 +245,18 @@ function registerRetiredName(server: McpServer, t: ToolDeps, surface: ToolSurfac
  */
 export function buildServer(t: ToolDeps): McpServer {
   const surface = t.surface ?? toolSurface(null);
-  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, {
+  // icons and websiteUrl (MCP 2025-11-25 Implementation fields): clients that show a server icon read it from here
+  // rather than (or before) the site's favicon. Absolute URLs on our own origin, served by src/auth/favicon.ts.
+  const origin = t.deps.cfg.origin;
+  const server = new McpServer({
+    name: SERVER_NAME,
+    version: SERVER_VERSION,
+    websiteUrl: `${origin}/`,
+    icons: [
+      { src: `${origin}/favicon.svg`, mimeType: 'image/svg+xml', sizes: ['any'] },
+      { src: `${origin}/icon-192.png`, mimeType: 'image/png', sizes: ['192x192'] },
+    ],
+  }, {
     capabilities: { tools: { listChanged: false } },
     instructions: surface.instructions,
     cacheHints: {

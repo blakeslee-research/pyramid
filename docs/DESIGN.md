@@ -134,6 +134,8 @@ Every response carries `Cache-Control: no-store`, `X-Content-Type-Options: nosni
 | GET | `/owner/backup/<id>` | one backup as attachment (`text/calendar` or `text/vcard`; `Content-Disposition: attachment; filename="backup-<id>.ics"` or `.vcf`) | session | no | RL_AUTH / ip |
 | POST | `/owner/action` | `action` ∈ `logout`, `client-rotate`, `grant-revoke`, `grants-revoke-all`, `kill-on`, `kill-off`, `circuit-reset`, `passkey-delete`, `connect-arm`, `connect-disarm` | session + CSRF + same Origin + the page's single-use action token `at` (stale/resubmitted → 409, nothing changes; SEC-55) | no | RL_AUTH / ip |
 | POST | `/owner/passkeys/options`, `/owner/passkeys/verify` | add a passkey | session + CSRF + same Origin | no | RL_AUTH / ip |
+| GET, HEAD | `/` | public index page: the name "Pyramid" and the site icon's links, nothing else (no state is read) | none | no | RL_AUTH / ip |
+| GET, HEAD | `/favicon.ico`, `/favicon.svg`, `/icon-192.png`, `/apple-touch-icon.png` | the site icon in each format (`src/auth/favicon.ts`, static); every HTML page links it, and `serverInfo.icons` names the SVG and the 192 px PNG | none | no | RL_AUTH / ip |
 | * | anything else | 404 `text/plain` "Not found" | — | — | RL_AUTH / ip |
 
 No `/register` (DCR off), no unauthenticated health endpoint. A asserts the provider's actual well-known paths in a test (U-8). Rate-limit rejection: 429 with `Retry-After: 60`. The kill switch affects only `/mcp` and `/token`.

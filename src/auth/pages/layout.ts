@@ -1,7 +1,8 @@
 // The shared frame of the server-rendered pages (DESIGN §5.1, SEC-10). Every interpolated value goes through htmlEscape,
 // including values we generated ourselves; structured data for the script travels in escaped data-* attributes. The only
 // script and style blocks carry the per-response nonce, and there are no inline event handlers, so the strict CSP set by
-// htmlResponse holds (style-src and script-src 'nonce-N' only: no external resources, no images, no web fonts).
+// htmlResponse holds (style-src and script-src 'nonce-N' only: no external resources, no web fonts;
+// the only images are the site icon's links in the head, served from this origin by ../favicon.ts under img-src 'self').
 //
 // The owner panel's frame lives here: OWNER_SECTIONS is the navigation (adding a page is one entry plus a page module),
 // ownerShell wraps a page body with the header, the navigation, the notice banner and the page title.
@@ -404,6 +405,10 @@ export function layout(title: string, page: string, nonce: string, body: string,
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="${esc(referrer)}">
 <meta name="robots" content="noindex, nofollow">
+<link rel="icon" href="/favicon.ico" sizes="48x48">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <title>${esc(title)}</title>
 <style nonce="${n}">${CSS}</style>
 </head>

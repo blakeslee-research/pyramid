@@ -1751,10 +1751,12 @@ S3 answers the other half of what you asked for: **managing Claude's tools from 
 
 ### What changes at the moment of the deploy, and what does not
 
-**Does not change:** until you customise a tool, nothing Claude can do changes: the same 20 tools, in the same order, with the same names, arguments and results. Nothing is stored for the Tools page yet, so it starts with every tool shown under its built-in name. No new variable or secret, and `wrangler.jsonc` is unchanged.
+**Does not change:** until you customise a tool, nothing Claude can do changes: the same 20 tools, in the same order, with the same names, arguments and results. Nothing is stored for the Tools page yet, so it starts with every tool shown under its built-in name. No new variable or secret. S3 itself does not change `wrangler.jsonc`, but the checkout you deploy from (S3 merged with main) names another hostname: see the first point below.
 
 **Changes:**
 
+- ⚠️ **The hostname is `pyramid-mcp.dev`** (route and `PUBLIC_HOSTNAME`; this came from main). The commits of S1a (`6ed6358`), S2 (`068b221`) and S3 itself (`8573ee5`) still name the earlier hostname, `pyramid.blakeslee.xyz`. Passkeys and the connector address are bound to the hostname, so before **any** deploy or rollback compare `PUBLIC_HOSTNAME` in the checkout (or in the version you roll back to) with the hostname you use now. If you move to a new one: enroll a passkey there ([Passkey loss recovery](OPERATIONS.md#passkey-loss-recovery)), re-add the connector in Claude with the new address, and register the new redirect address (shown on **Provider apps**) with Google and Microsoft.
+- **A site icon.** Pages, the public address `/` (a page that says only "Pyramid") and the server details Claude reads now carry an icon.
 - **One tool description.** `accounts_list`'s description now also names the status `app_credentials_rejected` (the provider refused an app's client id or secret), which it already could return. Claude reads descriptions when a conversation starts, so a new conversation sees the longer text; one already open keeps the old text, and nothing else differs.
 - **The owner panel has eight pages.** **Tools** sits between **Policy** and **Changes**.
 - **For the first minutes the Activity page may read in its older way.** While the storage object still runs the previous code, the page shows "Showing the newest … recorded calls" (and, if more are stored, "Older stored calls are not searched.") and pages by offset. That is expected; reload after a few minutes and the page says "Searched back to …" and offers **Older →**. A line in `wrangler tail` with `"event":"owner_action"` and `"reason":"state_method_missing"` for that page, in those first minutes only, is the same thing.

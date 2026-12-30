@@ -11,6 +11,7 @@ import {
 } from '../../../src/auth/pages';
 import { firstLine } from '../../../src/auth/pages/tools';
 import { htmlEscape, newNonce } from '../../../src/core/http';
+import { withoutSiteIcon } from './helpers';
 
 const NOW = Date.UTC(2026, 10, 18, 12);
 const XSS = `<script>alert(1)</script>"'\`<img src=x onerror=alert(2)>&amp;`;
@@ -53,7 +54,7 @@ function expectOwnerForms(html: string): void {
 }
 
 function expectSelfContained(html: string): void {
-  expect(html).not.toMatch(/<(link|img|iframe|object|embed)\b/i);
+  expect(withoutSiteIcon(html)).not.toMatch(/<(link|img|iframe|object|embed)\b/i);
   expect(html).not.toMatch(/\b(src|href|action)="https?:/i);
   expect(html).not.toMatch(/@import|url\(/);
 }

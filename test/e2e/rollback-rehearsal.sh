@@ -11,7 +11,9 @@
 #   2/5  S3 opens the S2 store                 nothing is stored for the tool surface yet, so nothing a client sees changes except the
 #                                             one declared text: S3's `tools/list` is the baseline tool for tool (the same 20 names in
 #                                             the same order, every tool byte-equal) except that `accounts_list` has the same shape and
-#                                             a longer description (it now names the `app_credentials_rejected` status); no schema
+#                                             a longer description (it now names the `app_credentials_rejected` status), and the
+#                                             server identity every result carries adds the site icon's `websiteUrl` and `icons`
+#                                             (merged from main with S3; checked exactly on the `accounts_list` answer); no schema
 #                                             definition changed. THEN S3 writes, through its own Durable Object methods, what the
 #                                             owner's Tools page would have stored: ONE settings revision whose document holds a `tools`
 #                                             section (a rename, `mail_search` -> `search_mail`; a hidden `mail_send`; and a preset,
@@ -607,6 +609,28 @@ declared_diff_only() {
     }
     say("OK");' "$1" "$2" || fail "could not compare the tool lists"
 }
+# declared_identity_diff_only BASE NEW ORIGIN → "OK" when the tool answer NEW is BASE byte for byte (both with the envelope marker
+# replaced) except the server identity the MCP library stamps on every result (`_meta`): NEW's adds exactly `websiteUrl` and the two
+# site `icons` on ORIGIN (the site icon, merged from main with S3; S2 has neither); otherwise what differs.
+declared_identity_diff_only() {
+  node -e '
+    const [base, body, origin] = process.argv.slice(1);
+    const say = (s) => { process.stdout.write(s); process.exit(0); };
+    const KEY = "io.modelcontextprotocol/serverInfo";
+    const b = JSON.parse(body);
+    const info = b.result && b.result._meta && b.result._meta[KEY];
+    if (info === undefined) say("the answer carries no server identity");
+    const { websiteUrl, icons, ...rest } = info;
+    if (websiteUrl !== origin + "/") say("websiteUrl is " + JSON.stringify(websiteUrl));
+    const want = [
+      { src: origin + "/favicon.svg", mimeType: "image/svg+xml", sizes: ["any"] },
+      { src: origin + "/icon-192.png", mimeType: "image/png", sizes: ["192x192"] },
+    ];
+    if (JSON.stringify(icons) !== JSON.stringify(want)) say("the icons are " + JSON.stringify(icons));
+    b.result._meta[KEY] = rest;
+    if (JSON.stringify(b) !== JSON.stringify(JSON.parse(base))) say("it differs beyond the declared website and icons");
+    say("OK");' "$1" "$2" "$3" || fail "could not compare the account lists"
+}
 # customised_ok BASE NEW HIDDEN FROM TO PRESET → "OK" when NEW lists BASE's names with FROM renamed to TO in place, HIDDEN removed and
 # the preset last (presets follow the built-ins), the preset's schema lacks the fixed `to` and the blocked `cc` and `bcc` but keeps its
 # other arguments, its text carries the owner's description, and the renamed tool kept its schema and description; otherwise the
@@ -675,13 +699,14 @@ STEP="2/5 ($CURRENT_LABEL opens the $PREVIOUS_LABEL store)"
 start_worker current-first "$CURRENT_TREE" new
 check_reads
 # With nothing stored, nothing a client sees changes: every tool as the baseline, except accounts_list's declared longer description;
-# and the account list is the baseline's.
+# and the account list is the baseline's, except the declared website and icons in the server identity every result carries.
 mcp_list
 got="$(declared_diff_only "$TOOLS_BASE" "$BODY")"
 [ "$got" = "OK" ] || fail "$CURRENT_LABEL's tool list differs from $PREVIOUS_LABEL's on an unchanged store beyond the declared accounts_list text: $got"
 mcp_accounts
 case "$BODY" in *icloud*) ;; *) fail "$CURRENT_LABEL's account list names no iCloud account: $(printf '%s' "$BODY" | cut -c1-300)" ;; esac
-[ "$(norm_envelope "$BODY")" = "$(norm_envelope "$ACCTS_BASE")" ] || fail "$CURRENT_LABEL's account list differs from $PREVIOUS_LABEL's on an unchanged store: $(printf '%s' "$BODY" | cut -c1-400)"
+got="$(declared_identity_diff_only "$(norm_envelope "$ACCTS_BASE")" "$(norm_envelope "$BODY")" "$ORIGIN")"
+[ "$got" = "OK" ] || fail "$CURRENT_LABEL's account list differs from $PREVIOUS_LABEL's on an unchanged store beyond the declared server identity: $got: $(printf '%s' "$BODY" | cut -c1-400)"
 rpc /__rehearsal/rows '{}'
 expect_jget settings.rev 0 "$CURRENT_LABEL reads a settings revision on an empty store"
 # S3 writes, through its own Durable Object methods, what the Tools page would store (see the header): the settings revision with the

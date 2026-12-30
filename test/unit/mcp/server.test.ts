@@ -300,6 +300,13 @@ describe('server identity and instructions', () => {
     const msg = await readRpc(h, res);
     const r = msg.result as { serverInfo: { name: string; version: string }; instructions: string; capabilities: Record<string, unknown> };
     expect(r.serverInfo).toMatchObject({ name: 'icloud-mcp-bridge', version: '0.1.0' });
+    const info = r.serverInfo as { websiteUrl?: string; icons?: { src: string; mimeType?: string }[] };
+    expect(info.websiteUrl).toMatch(/^https:\/\/[^/]+\/$/);
+    const origin = info.websiteUrl!.slice(0, -1);
+    expect(info.icons?.map((i) => [i.src, i.mimeType])).toEqual([
+      [`${origin}/favicon.svg`, 'image/svg+xml'],
+      [`${origin}/icon-192.png`, 'image/png'],
+    ]);
     expect(r.instructions).toBe(SERVER_INSTRUCTIONS);
     expect(r.capabilities.tools).toBeDefined();
     expect(r.capabilities.prompts).toBeUndefined();
