@@ -23,8 +23,9 @@
 // policy parser as the file's, so they fail closed the same way. With no stored settings, nothing here changes.
 import { normalizeAddress } from '../core/address';
 import { CONFIG_VARS, DAILY_CAP_SETTINGS, getConfig, isValidGoogleClientId, isValidM365ClientId, isValidM365Tenant,
-  parseHostname, type Config, type PanelOverlay } from '../core/config';
+  type Config, type PanelOverlay } from '../core/config';
 import type { Env } from '../core/env';
+import { checkOwnerHost, checkOwnerUrl } from '../core/owner-host';
 import { secretPresent } from '../core/secrets';
 import { connectorSpec, OP_CLASSES, type CategoryId, type ConnectorId, type ConnectorSpec,
   type OpClass } from './connectors';
@@ -87,48 +88,8 @@ export function checkSecretName(name: unknown, env: Env, extraReserved: Iterable
 // ---------------------------------------------------------------------------------------------
 // Owner-configured hosts (GATEWAY-DESIGN §12.3)
 
-const FORBIDDEN_HOST_SUFFIXES = ['localhost', 'local', 'internal', 'arpa', 'workers.dev'] as const;
-
-/** A last label the URL parser reads as an IPv4 number: decimal, octal, or 0x-prefixed hex (even a bare `0x`). */
-const NUMERIC_LAST_LABEL_RE = /^(\d+|0x[0-9a-f]*)$/i;
-
-/**
- * The owner-host rule for a bare host: a DNS name passing HOSTNAME_RE (lowercase, so no userinfo, port or IPv6
- * bracket), whose last label is not a number in any form the URL parser accepts for IPv4 (`127.1`, `0x7f.0x1`,
- * `127.0.0.0x1`) and which the URL parser leaves unchanged; not the gateway's own public hostname or a name under it,
- * and not localhost, *.local, *.internal, *.arpa or *.workers.dev. `publicHostname` is the parsed PUBLIC_HOSTNAME ('' when
- * invalid). Returns the issue code or null.
- */
-export function checkOwnerHost(host: unknown, publicHostname: string): 'host_invalid' | 'host_forbidden' | null {
-  if (typeof host !== 'string') return 'host_invalid';
-  const lower = host.toLowerCase();
-  if (FORBIDDEN_HOST_SUFFIXES.some((s) => lower === s || lower.endsWith(`.${s}`))) return 'host_forbidden';
-  if (publicHostname !== '' && (lower === publicHostname || lower.endsWith(`.${publicHostname}`))) return 'host_forbidden';
-  if (parseHostname(host) === null) return 'host_invalid';
-  // parseHostname (today's rule) only rejects an all-decimal last label; the URL parser also reads octal and hex
-  // numbers as IPv4, so an IP literal must be refused here (owner-configured hosts are DNS names only).
-  if (NUMERIC_LAST_LABEL_RE.test(host.slice(host.lastIndexOf('.') + 1))) return 'host_invalid';
-  try {
-    // Belt and braces: anything the URL parser rewrites is not a plain DNS name.
-    if (new URL(`https://${host}/`).hostname !== host) return 'host_invalid';
-  } catch {
-    return 'host_invalid';
-  }
-  return null;
-}
-
-/** Printable ASCII only (U+0021-U+007E): no control character, space, DEL or non-ASCII character anywhere in an owner URL. */
-const OWNER_URL_CHARS_RE = /^[\x21-\x7e]*$/;
-
-/**
- * The owner-host rule for an `https://host/path` URL: printable ASCII only (anywhere, the path included), no userinfo,
- * port, query or fragment; the host as above.
- */
-export function checkOwnerUrl(url: unknown, publicHostname: string): 'host_invalid' | 'host_forbidden' | null {
-  if (typeof url !== 'string' || !OWNER_URL_CHARS_RE.test(url)) return 'host_invalid';
-  const m = /^https:\/\/([^/?#\s]*)(?:\/[^?#\s]*)?$/.exec(url);
-  return m === null ? 'host_invalid' : checkOwnerHost(m[1], publicHostname);
-}
+// The owner-host rule lives in src/core/owner-host.ts (S4: web tools use it too); re-exported here for its importers.
+export { checkOwnerHost, checkOwnerUrl };
 
 function checkSettingsHosts(spec: ConnectorSpec, settings: Readonly<Record<string, unknown>>, publicHostname: string):
   'host_invalid' | 'host_forbidden' | null {

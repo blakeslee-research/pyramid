@@ -24,6 +24,10 @@
 // parse, a bound or `minReader` > 1 makes the WHOLE section unreadable, `{state:'unreadable', cause:'section'}` with one
 // `settings_section_unreadable{section:'mailFilter'}`. No entry is ever dropped on its own: a dropped block rule would show
 // mail the owner hid. A document that is not a version-1 document counts as holding an unreadable filter.
+// S4, the `web` section (src/settings/web-doc.ts): missing is null (no web tools); a shell, a bound of the section or its daily
+// limit that fails makes it unreadable: FAIL_CLOSED.web (no web tools) and one `settings_section_unreadable{section:'web'}`. One
+// bad entry, or one whose name another tool has (built-in, renamed, preset, dropped preset, a former name, another web tool),
+// is dropped on its own (`web_tool_dropped{webTool, field, reason}`): the other tool keeps the name.
 // The only gateway module this file imports is src/gateway/tool-catalog.ts, and only its function presetProblem, called
 // at validation time, never at load (the catalogue reads the tool specs lazily).
 import { presetProblem } from '../gateway/tool-catalog';
@@ -36,8 +40,10 @@ import {
 } from './doc';
 import { UNREADABLE_SETTINGS, parseMailFilterSection } from './mail-filter-doc';
 import {
-  isCategoryToolName, MAX_TOOLS_SECTION_BYTES, parseToolsItems, toolsViewOf, type ToolsDrops, type ToolsItems, type ToolsView,
+  isCategoryToolName, MAX_TOOLS_SECTION_BYTES, parseToolsItems, reservedToolNames, toolsViewOf, type ToolsDrops, type ToolsItems,
+  type ToolsView,
 } from './tools-doc';
+import { parseWebSection } from './web-doc';
 
 export interface ValidatedDoc {
   /** The document as stored (deep-frozen), or null when nothing is stored or it is not a version-1 document. */
@@ -82,6 +88,7 @@ export function failClosedFor(present: Iterable<SectionName>, cause: 'section' |
     policy: p.has('policy') ? FAIL_CLOSED.policy : null,
     tools: p.has('tools') ? FAIL_CLOSED.tools : null,
     mailFilter: p.has('mailFilter') ? (cause === 'settings' ? UNREADABLE_SETTINGS : FAIL_CLOSED.mailFilter) : null,
+    web: p.has('web') ? FAIL_CLOSED.web : null,
   });
 }
 
@@ -100,6 +107,19 @@ export function droppedTools(snapshot: { readonly problems: readonly SettingsPro
     if (p.code === 'tool_text_dropped' && typeof p.tool === 'string' && !builtins.includes(p.tool)) builtins.push(p.tool);
   }
   return { presets, builtins };
+}
+
+/**
+ * The stored web tools the read-time parse dropped in `snapshot`, for the panel (S4): still stored, removable with web.remove.
+ * `field` and `reason` as in `web_tool_dropped`. In problem order.
+ */
+export function droppedWebTools(snapshot: { readonly problems: readonly SettingsProblem[] }): { id: string; field: string; reason: string }[] {
+  const out: { id: string; field: string; reason: string }[] = [];
+  for (const p of snapshot?.problems ?? []) {
+    if (p.code !== 'web_tool_dropped' || typeof p.webTool !== 'string') continue;
+    out.push({ id: p.webTool, field: p.field ?? '', reason: p.reason ?? 'shape' });
+  }
+  return out;
 }
 
 /** One app map's items, or null when any entry fails (the whole section then fails closed). */
@@ -259,8 +279,19 @@ export function validateDoc(raw: unknown): ValidatedDoc {
       mailFilter = parsed ?? FAIL_CLOSED.mailFilter;
     }
 
+    let web: SettingsView['web'] = null;
+    const webItems = itemsOf('web');
+    if (webItems !== undefined) {
+      // The names of the stored tools section, its dropped presets and an unreadable one included.
+      const reserved = reservedToolNames(isPlainObject(sections.tools) ? sections.tools.items : null);
+      const parsed = webItems === null ? null : parseWebSection(sections.web, webItems, reserved, problems);
+      if (parsed === null && webItems !== null) unreadable('web');
+      web = parsed ?? FAIL_CLOSED.web;
+    }
+
     const view: SettingsView = apps === null && accounts === null && icloud === null && policy === null && tools === null && mailFilter === null
-      ? EMPTY_VIEW : deepFreeze({ apps, accounts, icloud, policy, tools, mailFilter });
+      && web === null
+      ? EMPTY_VIEW : deepFreeze({ apps, accounts, icloud, policy, tools, mailFilter, web });
     return { doc: deepFreeze(raw as unknown as PanelDoc), view, problems: Object.freeze(problems), present };
   } catch {
     return invalidDoc();

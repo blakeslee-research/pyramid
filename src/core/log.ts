@@ -3,7 +3,7 @@ import type { Family } from './config';
 
 export type LogEvent = 'request' | 'auth_reject' | 'ip_reject' | 'rate_limited' | 'kill_switch' | 'oauth_error' | 'consent'
   | 'passkey' | 'setup' | 'owner_action' | 'tool_call' | 'upstream' | 'circuit' | 'gate' | 'quota' | 'compat' | 'config'
-  | 'audit' | 'internal_error' | 'owner_settings' | 'mail_filter';
+  | 'audit' | 'internal_error' | 'owner_settings' | 'mail_filter' | 'web_tool';
 
 export interface LogFields {
   cid?: string; route?: string; method?: string; status?: number; durMs?: number; tool?: string; code?: string;
@@ -34,7 +34,7 @@ export interface Logger {
 const EVENTS: ReadonlySet<string> = new Set<LogEvent>([
   'request', 'auth_reject', 'ip_reject', 'rate_limited', 'kill_switch', 'oauth_error', 'consent', 'passkey', 'setup',
   'owner_action', 'tool_call', 'upstream', 'circuit', 'gate', 'quota', 'compat', 'config', 'audit', 'internal_error',
-  'owner_settings', 'mail_filter',
+  'owner_settings', 'mail_filter', 'web_tool',
 ]);
 
 const STRING_FIELDS = ['cid', 'route', 'method', 'tool', 'called', 'code', 'upstream', 'decision', 'reason', 'family', 'adjust', 'errName', 'connector'] as const;

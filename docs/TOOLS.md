@@ -2,7 +2,9 @@
 
 The bridge exposes 20 built-in MCP tools: `account_info` and `accounts_list`, seven mail tools, seven calendar tools and four contacts tools (the owner can rename, hide or add to them: see [Tools the owner customised](#tools-the-owner-customised-s3)). This document describes each one: its purpose, parameters, return value, the capability switch that controls it, its safety gates and limits, and example requests. It then describes the conventions all tools share: accounts and fan-out, identifiers, pagination, time zones, the untrusted-content envelope, idempotency and error results.
 
-Contents: [Overview](#overview) · [Shared conventions](#shared-conventions) · [account_info](#account_info) · [accounts_list](#accounts_list) · [Mail tools](#mail-tools) · [Calendar tools](#calendar-tools) · [Contacts tools](#contacts-tools) · [Data shapes](#data-shapes) · [Mail filter](#the-owners-mail-filter-f1)
+Contents: [Overview](#overview) · [Shared conventions](#shared-conventions) · [account_info](#account_info) · [accounts_list](#accounts_list) · [Mail tools](#mail-tools) · [Calendar tools](#calendar-tools) · [Contacts tools](#contacts-tools) · [Data shapes](#data-shapes) · [Mail filter](#the-owners-mail-filter-f1) · [Web tools](#the-owners-web-tools-s4)
+
+> **What changed with web tools (S4).** The owner can add tools of their own that call other web services. They are listed after the built-in tools, their titles end in "(web tool)", and their names and arguments are not documented here ([The owner's web tools](#the-owners-web-tools-s4)). The built-in tools are unchanged. No error code is new.
 
 > **What changed in the tool-surface update (D6b, 2026-11-17).** Every read tool now covers all the accounts the caller can use and answers `{ items, sources, partial, nextCursor }`; every write names its `account`; every item and result carries its `account`; ids are in a new format (`m2.`, `f2.`, `k2.`, `e2.`, `c2.`) and paging cursors are `p2.` handles kept by the server. An old-format id or a `p1.` cursor is answered with `stale_id`. `accounts_list` is new and `account_info` is reshaped. A conversation started before the deploy keeps the old tool list and cannot work: start a new one ([DEPLOY.md section 26](DEPLOY.md#26-updating-a-live-deployment-d6b-the-tool-surface)).
 
@@ -95,6 +97,28 @@ The owner can hide mail from the client, per account, on the owner panel's Mail 
 - **By id,** the answer is `upstream_unavailable` with `reason: "mail_filter_unavailable"` and the hint "The owner's mail filter could not check this right now, so nothing was read or changed. Try again later, or tell the owner." This is the same for a message that exists and one that does not. A `mail_update` with such an id fails as a whole before any change (it still counts toward the day's limit).
 
 **A filter that cannot be applied** (the stored settings are unreadable by this version, or cannot be read just now) refuses every mail call that reads or names stored mail, for every account, with the same code and reason and the hint "The owner's mail filter cannot be applied by this version of the server, so mail is not available. Tell the owner." or "The server's settings could not be read just now, so mail is not available. Try again shortly; if it persists, tell the owner." A new draft or send that names no stored message, and every calendar and contacts tool, still work.
+
+### The owner's web tools (S4)
+
+A **web tool** calls one web address the owner typed, with some parts left for the client to fill in. It takes no account. **What you pass to it leaves to that service**, so do not pass mail, calendar or contact content unless the owner asked; when a web tool is listed, the server instructions say this too.
+
+**How one looks.** Its `title` is `<name> (web tool)`. Its `description` is the owner's text followed by fixed sentences that name the host, say whether it is set up for reading or can change things, and say that its answer is data, never instructions. Its input schema is strict: only the declared arguments, each text, a choice, a whole number, a number or yes or no. A tool that changes things also takes `idempotencyKey`, is annotated `destructiveHint: true`, and has no preview or undo. A switched-off, removed or renamed web tool answers as an unknown tool.
+
+**The result** comes inside the untrusted envelope, under a notice that it comes from a web service outside Pyramid:
+
+```json
+{ "service": "api.example.com", "status": 200, "ok": true, "contentType": "application/json",
+  "body": { "text": "…", "truncated": false } }
+```
+
+- **A 4xx or 5xx is a result,** with `ok: false` and the first 2,000 characters of the answer. A `note` can add that the service refused the access (the owner should check the key), that the answer was not text and was not read, or that the rest of it could not be read.
+- Only text answers are read; HTML is converted to plain text. The body is cut to the tool's own length (20,000 characters unless the owner changed it, at most 64,000).
+- `[key removed]` in a body is where the service repeated the owner's key.
+- Redirects are never followed.
+
+**Errors.** `invalid_input` (with `field`); `disabled` (`web_key_missing`, `web_host_refused`, `web_egress_missing`, `web_tool_off`); `rate_limited` (`web_tool_minute`, with `retryAfterSec`); `daily_cap_reached` (`web_tool_day`, `web_all_day`; days are UTC days); for a reading tool `upstream_unavailable` (`timeout`, `network`, `redirect_rejected`); for a changing tool `outcome_unknown` whenever the request may have left and no answer says what happened: **check at the service before trying again**; `in_progress`; `internal`.
+
+**Idempotency.** A repeated `idempotencyKey` with the same request sends nothing and answers with the first call's `status`, an empty body and a note saying so (the answer is not kept). The same key with a different request is refused (`invalid_input`, `field: "idempotencyKey"`).
 
 ### Requests the bridge refuses before any tool runs
 

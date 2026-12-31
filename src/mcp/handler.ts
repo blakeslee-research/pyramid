@@ -15,6 +15,8 @@
 // body) is passed as ToolDeps.calledName, for the old-name answer only. The same snapshot's `mailFilter` view gives the
 // request's deps their `mailFilter` member, always set: null when no filter is stored (nothing is built for one), else what
 // applies it (src/gateway/mail-filter/enforce.ts), with the Workers AI binding when there is one. No call is made here.
+//
+// S4: the same snapshot's `web` view is ToolDeps.web, the owner's web tools (src/gateway/web-tools/register.ts).
 import { createMcpHandler, type AuthInfo } from '@modelcontextprotocol/server';
 import { withSettings } from '../core/config';
 import type { AppDeps, RequestScope } from '../core/context';
@@ -133,6 +135,7 @@ export function createMcpApiHandler(deps: AppDeps, scope: RequestScope): Exporte
       scope,
       nonce: randomToken(6),
       surface: toolSurface(settings.view.tools ?? null),
+      web: settings.view.web ?? null,
       ...(calledName !== undefined ? { calledName } : {}),
     };
     const authInfo: AuthInfo = {

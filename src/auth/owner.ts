@@ -56,7 +56,17 @@ import { applyChange, forgetUnusedSecrets, isUndoable, loadSettings, undoPrior, 
 import {
   BUILTIN_TOOLS, TOOL_NAME_RE, TOOLS_MIN_READER, isBuiltinToolName, isCategoryToolName, type BuiltinToolName, type CategoryToolName, type ToolsView,
 } from '../settings/tools-doc';
-import { droppedTools, validateDoc } from '../settings/validate';
+import { droppedTools, droppedWebTools, validateDoc } from '../settings/validate';
+import { reservedToolNames } from '../settings/tools-doc';
+import {
+  WEB_DEFAULT_GLOBAL_DAILY, WEB_MIN_READER, isWebId, type WebTool, type WebView,
+} from '../settings/web-doc';
+import { webPreview } from '../gateway/web-tools/register';
+import { readWebUsage } from '../gateway/web-tools/run';
+import {
+  KEY_FORM_REASON, WEB_TOOLS_PATH, WEB_TOOL_PATH, addressOf, blankForm, fieldOfProblem, formOfTool, newWebToolId, parseWebToolsEdit, webProblemWords,
+} from './web-tools-form';
+import { runWebTest, testBoxView } from './web-tools-test';
 import { linkCallback, linkFinish, linkStart } from './link-account';
 import { parseStepUpField, stepUpOptions, stepUpProof, type StepUpProof } from './stepup';
 import { sha256Hex } from '../core/crypto';
@@ -71,7 +81,9 @@ import {
   MAIL_FILTER_PATH, MAIL_FILTER_TEST_PATH, MODE_TEXTS, MISSING_SCOPE_TEXT, NOTICES, NOT_SIGNED_IN_TEXT, PREVIEW_UNAVAILABLE_TEXT, SIGN_IN_AGAIN_TEXT,
   accountEditPage, accountsPage, activityPage, appsPage, changesPage, clientCreatedPage, errorPage, loginPage, mailFilterPage, overviewPage, planPage,
   planRefusedPage, policyPage, presetEditPage, removeCleanupPage, ruleSentence, securityPage, toolEditPage, toolsPage, TOOLS_FAIL_CLOSED_TEXT,
+  WEB_TOOLS_FAIL_CLOSED_TEXT, changeToolWarning, freeTextWarning, webToolEditPage, webToolsPage,
 } from './pages';
+import type { WebKeyState, WebPlanPreview, WebTestView, WebToolEditView, WebToolFormView, WebToolRowView, WebToolsPageView } from './pages/types';
 import type {
   AccountCardView, AccountHealthView, AccountOp, AccountServiceView, AccountStatusView, AccountUsageView, AccountsManageView,
   ActivityFilter, ActivityPagedView, ChangeLineView, ChangeRowView, ICloudSwitchesView, OwnerFrame, OwnerGrantView, OwnerSection,
@@ -108,7 +120,7 @@ const BACKUP_PATH_RE = /^\/owner\/backup\/([1-9][0-9]{0,15})$/;
 export const OWNER_ACTIONS = [
   'logout', 'client-rotate', 'grant-revoke', 'grants-revoke-all', 'kill-on', 'kill-off', 'circuit-reset',
   'passkey-delete', 'connect-arm', 'connect-disarm', 'linked-unlink', 'mail-remove-archive', 'mail-remove-trash',
-  // S2: delete the sealed client secrets no app refers to (src/settings/store.ts forgetUnusedSecrets).
+  // S2: delete the sealed client secrets no app refers to (src/settings/store.ts forgetUnusedSecrets); S4: web tool keys too.
   'secrets-forget-unused',
 ] as const;
 export type OwnerAction = (typeof OWNER_ACTIONS)[number];
@@ -128,6 +140,8 @@ const CHANGES_PATH = '/owner/changes';
 const TOOLS_PATH = '/owner/tools';
 const TOOL_PATH = '/owner/tool';
 const PRESET_PATH = '/owner/preset';
+// S4: the Web tools page and the web tool editor (WEB_TOOLS_PATH, WEB_TOOL_PATH in ./web-tools-form), and the test button.
+const WEB_TEST_PATH = '/owner/web-tools/test';
 const PLAN_PATH = '/owner/settings/plan';
 const APPLY_PATH = '/owner/settings/apply';
 const CLEANUP_PATH = '/owner/account/remove-cleanup';
@@ -178,6 +192,9 @@ export async function handleOwner(req: Request, env: Env, deps: AppDeps, scope: 
     case TOOLS_PATH: return m === 'GET' ? tools(req, url, deps, scope) : methodNotAllowed('GET');
     case TOOL_PATH: return m === 'GET' ? toolEdit(req, url, deps, scope) : methodNotAllowed('GET');
     case PRESET_PATH: return m === 'GET' ? presetEdit(req, url, deps, scope) : methodNotAllowed('GET');
+    case WEB_TOOLS_PATH: return m === 'GET' ? webTools(req, url, deps, scope) : methodNotAllowed('GET');
+    case WEB_TOOL_PATH: return m === 'GET' ? webToolEdit(req, url, deps, scope) : methodNotAllowed('GET');
+    case WEB_TEST_PATH: return m === 'POST' ? webToolTest(req, deps, scope) : methodNotAllowed('POST');
     case MAIL_FILTER_PATH: return m === 'GET' ? mailFilter(req, url, deps, scope) : methodNotAllowed('GET');
     case MAIL_FILTER_TEST_PATH: return m === 'POST' ? mailFilterTest(req, deps, scope) : methodNotAllowed('POST');
     case PLAN_PATH: return m === 'POST' ? settingsPlan(req, env, deps, scope) : methodNotAllowed('POST');
@@ -559,7 +576,10 @@ async function activity(req: Request, url: URL, rawDeps: AppDeps, scope: Request
     const { filter } = q;
     const common = {
       ...frame, filter, backups, storage, toolInfo: activityToolInfo(tools),
-      choices: { tools: activityToolChoices(tools), accounts: activityAccountChoices(deps), outcomes: Object.keys(ERROR_MESSAGES).sort() },
+      choices: {
+        tools: [...new Set([...activityToolChoices(tools), ...activityWebChoices(snap)])].sort(), accounts: activityAccountChoices(deps),
+        outcomes: Object.keys(ERROR_MESSAGES).sort(),
+      },
     };
     if (read.kind === 'paged') {
       return activityPage({
@@ -649,6 +669,12 @@ function activityToolChoices(tools: ToolsView | null): string[] {
     for (const n of Object.keys(tools.presets)) out.add(n);
   }
   return [...out].sort();
+}
+
+/** S4: the web tools the filter offers: each by its name, and 'web' for all of them; none while there is no web tool. */
+function activityWebChoices(snap: SettingsSnapshot | null): string[] {
+  const list = snap !== null && snap.source === 'store' ? snap.view.web?.tools ?? [] : [];
+  return list.length === 0 ? [] : ['web', ...list.map((t) => t.name)];
 }
 
 /** The accounts the filter offers: the configured ones (the iCloud alias included). */
@@ -1008,7 +1034,7 @@ function overlaid(deps: AppDeps, snap: SettingsSnapshot | null): AppDeps {
 
 const SECTION_TEXT: Readonly<Record<string, string>> = Object.freeze({
   apps: 'Provider apps', accounts: 'Accounts', icloud: 'iCloud switches', policy: 'Policy (allowlist, limits, shared calendars)',
-  tools: 'Tools', mailFilter: 'Mail filter',
+  tools: 'Tools', mailFilter: 'Mail filter', web: 'Web tools',
 });
 const PROBLEM_TEXT: Readonly<Record<string, string>> = Object.freeze({
   settings_section_unreadable: 'This part of the stored settings cannot be read by this version of Pyramid, so its safest form applies (nothing is allowed that it does not know).',
@@ -1045,6 +1071,13 @@ const PROBLEM_TEXT: Readonly<Record<string, string>> = Object.freeze({
   // The mail filter (its refusals are told apart by field and reason: mailFilterProblem).
   mail_filter_invalid: 'That change to the mail filter was not accepted. Nothing was changed. Reload the page and try again.',
   mail_filter_stale: 'The list of rules changed since the page was loaded, so nothing was removed. Open the Mail filter page again.',
+  // S4: the web tools (a refused field also says why, from webReasonText).
+  web_tool_invalid: 'That web tool was not accepted. Nothing was changed.',
+  web_tool_unknown: 'That web tool does not exist (any more). Open the Web tools page to see your web tools.',
+  web_tool_dropped: 'A stored web tool no longer works with this version, so Claude does not see it. You can remove it on the Web tools page.',
+  web_key_required: 'Type the key: none is stored for this tool and this service. A new or changed service needs the key again.',
+  web_key_invalid: KEY_FORM_REASON,
+  web_limit_invalid: 'That daily limit is not accepted.',
 });
 
 /** An unreadable mail filter, as the pages that list settings problems say it (the Mail filter page has its own banner). */
@@ -1105,6 +1138,13 @@ function presetRefusal(reason: string | undefined, field: string | undefined): s
 export function problemText(p: SettingsProblem, edit?: SettingsEdit): string {
   // The tools section unreadable: the Tools page's own sentence (what Claude sees, and what to do), with nothing appended.
   if (p.code === 'settings_section_unreadable' && p.section === 'tools') return TOOLS_FAIL_CLOSED_TEXT;
+  // S4: the web tools' own sentences; a refused definition names the field and says why.
+  if (p.code === 'settings_section_unreadable' && p.section === 'web') return WEB_TOOLS_FAIL_CLOSED_TEXT;
+  if (p.code === 'section_budget' && p.section === 'web') return 'The web tool settings would become too large. Remove a web tool or shorten its texts first.';
+  if (p.code === 'web_tool_invalid' && p.reason !== undefined) {
+    const at = WEB_FIELD_WORDS[fieldOfProblem(p.field ?? '').split('.')[0] ?? ''];
+    return `${at === undefined ? 'The web tool' : at}: ${webProblemWords(p.field ?? '', p.reason)}`;
+  }
   const filterText = mailFilterProblem(p, edit);
   // The unreadable mail filter: its own sentence, like the tools'.
   if (p.code === 'settings_section_unreadable' && filterText !== null) return filterText;
@@ -1127,6 +1167,13 @@ export function problemText(p: SettingsProblem, edit?: SettingsEdit): string {
   return where.length === 0 ? base : `${base} (${where.join(', ')})`;
 }
 
+/** S4: the editor's name of a web tool's form field, for a refusal of the planner. */
+const WEB_FIELD_WORDS: Readonly<Record<string, string | undefined>> = Object.freeze({
+  name: 'Name', description: 'Description', method: 'Method', effect: 'What the call does', url: 'Address', headers: 'Headers', body: 'Body',
+  args: 'What Claude may fill in', arg: 'What Claude may fill in', auth: 'How the key is sent', secret: 'Key', dailyLimit: 'Calls a day',
+  perMinute: 'Calls a minute', maxChars: 'Characters of an answer',
+});
+
 /** The problems of a snapshot in plain words; a snapshot that could not be read at all says so. */
 function snapshotProblems(snap: SettingsSnapshot | null): string[] {
   if (snap === null || snap.source === 'unavailable') return [PROBLEM_TEXT.settings_unavailable as string];
@@ -1140,10 +1187,19 @@ function rawToolsSection(doc: unknown): unknown {
   return isObj(sections) && Object.hasOwn(sections, 'tools') ? sections.tools : null;
 }
 
-/** Whether a change took anything away from or added anything to the tools section (a section that cannot be compared counts as touched). */
+/** S4: the stored web tools of a document, which are part of Claude's tool list too (null when there are none). */
+function rawWebTools(doc: unknown): unknown {
+  const sections: unknown = isObj(doc) ? doc.sections : undefined;
+  const web: unknown = isObj(sections) && Object.hasOwn(sections, 'web') ? sections.web : undefined;
+  const items: unknown = isObj(web) ? web.items : undefined;
+  return isObj(items) && isObj(items.tools) && Object.keys(items.tools).length > 0 ? items.tools : null;
+}
+
+/** Whether a change took anything away from or added anything to the tools section or the web tools (what cannot be compared counts as touched). */
 function toolsTouched(before: unknown, after: unknown): boolean {
   try {
-    return canonicalJson(rawToolsSection(before)) !== canonicalJson(rawToolsSection(after));
+    return canonicalJson(rawToolsSection(before)) !== canonicalJson(rawToolsSection(after))
+      || canonicalJson(rawWebTools(before)) !== canonicalJson(rawWebTools(after));
   } catch {
     return true;
   }
@@ -2011,6 +2067,206 @@ async function presetEdit(req: Request, url: URL, rawDeps: AppDeps, scope: Reque
   });
 }
 
+// ----- GET /owner/web-tools, GET /owner/web-tool, POST /owner/web-tools/test (S4) -----
+//
+// Durable Object calls, worst case: settingsGet 1, secretList 1, and for the counters consumeQuotas (amount 0, two batches at
+// most). No page ever holds a key: only whether one is stored. Every change goes through /owner/settings/plan and /apply.
+
+/** The web part of a settings read: whether it could be read, whether panel settings are off, and the validated view. */
+function webState(snap: SettingsSnapshot | null): { readable: boolean; off: boolean; view: WebView | null; failClosed: boolean } {
+  const readable = snap !== null && snap.source !== 'unavailable';
+  const view = readable && snap !== null ? snap.view.web : null;
+  return { readable, off: snap !== null && snap.source === 'off', view, failClosed: view?.failClosed === true };
+}
+
+/** The problems the web pages list: the sentence about unreadable web tool settings is the page's own red line already. */
+function webPageProblems(snap: SettingsSnapshot | null): string[] {
+  return snapshotProblems(snap).filter((x) => x !== WEB_TOOLS_FAIL_CLOSED_TEXT && x !== PROBLEM_TEXT.settings_off);
+}
+
+function webKeyState(t: Readonly<WebTool>, secrets: readonly SealedSecretInfo[] | null): WebKeyState {
+  if (t.auth.kind === 'none') return 'none';
+  if (secrets === null) return 'unavailable';
+  return secrets.some((s) => s.name === t.keyRef) ? 'stored' : 'missing';
+}
+
+/** The name a stored entry holds, for one the read dropped ('' when it holds none). */
+function storedWebName(doc: unknown, id: string): string {
+  const tools = rawWebTools(doc);
+  const entry: unknown = isObj(tools) && Object.hasOwn(tools, id) ? tools[id] : undefined;
+  return isObj(entry) && typeof entry.name === 'string' && TOOL_NAME_RE.test(entry.name) ? entry.name : '';
+}
+
+async function webTools(req: Request, url: URL, deps: AppDeps, scope: RequestScope): Promise<Response> {
+  return ownerPageResponse(req, url, deps, async (frame, nonce) => {
+    const snap = await readSettings(deps, scope);
+    const st = webState(snap);
+    const list = st.view?.tools ?? [];
+    const [secrets, usage] = await Promise.all([
+      quiet(deps, scope, 'secret_list_failed', () => stateCall(deps.state, 'secretList')),
+      list.length === 0 ? Promise.resolve(null) : quiet(deps, scope, 'web_usage_failed', () => readWebUsage(deps.state, list)),
+    ]);
+    // With no tool nothing was counted and nothing is read: today's calls are then 0.
+    const none = list.length === 0;
+    const rows: WebToolRowView[] | null = st.readable ? list.map((t) => ({
+      id: t.id, name: t.name, description: t.description, host: t.host, method: t.method, effect: t.effect, enabled: t.enabled,
+      used: usage === null ? null : usage.tools.get(t.id) ?? 0, limit: t.dailyLimit, key: webKeyState(t, secrets),
+    })) : null;
+    const gone = snap !== null && snap.source === 'store' ? droppedWebTools(snap) : [];
+    const view: WebToolsPageView = {
+      ...frame, tools: rows, failClosed: st.failClosed, settingsOff: st.off, problems: st.off ? [] : webPageProblems(snap),
+      dropped: gone.map((d) => ({ id: d.id, name: storedWebName(snap?.doc, d.id) || d.id })),
+      totalUsed: none ? 0 : usage === null ? null : usage.global,
+      totalLimit: st.view === null ? WEB_DEFAULT_GLOBAL_DAILY : st.view.dailyCalls,
+      tokenKeyMissing: !deps.cfg.linkedTokenKeyStrong,
+    };
+    return webToolsPage(view, nonce);
+  });
+}
+
+/** ?new=1 or ?id=<web tool id>, exactly one of the two and once; else null (400). */
+function parseWebToolQuery(url: URL): { mode: 'new' } | { mode: 'edit'; id: string } | null {
+  if (url.search.length > OWNER_QUERY_MAX) return null;
+  const news = url.searchParams.getAll('new');
+  const ids = url.searchParams.getAll('id');
+  if (news.length === 1 && ids.length === 0 && news[0] === '1') return { mode: 'new' };
+  const id = ids[0];
+  return news.length === 0 && ids.length === 1 && id !== undefined && isWebId(id) ? { mode: 'edit', id } : null;
+}
+
+/** What the editor shows beside its form: the stored key's state, the test box of the saved tool, and the page's banners. */
+async function webEditorView(deps: AppDeps, scope: RequestScope, snap: SettingsSnapshot | null, frame: OwnerFrame,
+  form: WebToolFormView | null, over: Partial<Pick<WebToolEditView, 'errors' | 'reasons' | 'refused' | 'test'>> = {}): Promise<WebToolEditView> {
+  const st = webState(snap);
+  const stored = form === null ? undefined : st.view?.tools.find((t) => t.id === form.id);
+  const secrets = stored === undefined ? null
+    : await quiet(deps, scope, 'secret_list_failed', () => stateCall(deps.state, 'secretList'));
+  return {
+    ...frame, form, key: stored === undefined ? 'none' : webKeyState(stored, secrets), errors: {}, reasons: [], refused: false,
+    failClosed: st.failClosed, settingsOff: st.off, problems: st.off ? [] : webPageProblems(snap),
+    test: stored === undefined ? null : testBoxView(stored), tokenKeyMissing: !deps.cfg.linkedTokenKeyStrong, ...over,
+  };
+}
+
+async function webToolEdit(req: Request, url: URL, deps: AppDeps, scope: RequestScope): Promise<Response> {
+  return ownerPageResponse(req, url, deps, async (frame, nonce) => {
+    const q = parseWebToolQuery(url);
+    if (q === null) {
+      deps.log.warn('owner_action', { cid: scope.correlationId, reason: 'web_tool_query' });
+      return htmlResponse(errorPage('That web tool address is not valid.', nonce, { href: WEB_TOOLS_PATH, text: 'Back to the web tools' }), nonce, { status: 400 });
+    }
+    const snap = await readSettings(deps, scope);
+    const st = webState(snap);
+    const found = q.mode === 'edit' ? st.view?.tools.find((t) => t.id === q.id) : undefined;
+    const form = !st.readable ? null : q.mode === 'new' ? blankForm(newWebToolId()) : found === undefined ? null : formOfTool(found);
+    return webToolEditPage(await webEditorView(deps, scope, snap, frame, form), nonce);
+  });
+}
+
+/**
+ * POST /owner/web-tools/test: runs the SAVED tool `id` with the typed values (src/auth/web-tools-test.ts) and shows the answer
+ * on its editor. The checks of every owner form; the body limit of the settings routes, since a test value may be long.
+ */
+async function webToolTest(req: Request, deps: AppDeps, scope: RequestScope): Promise<Response> {
+  const g = await formGate(req, deps, scope, SETTINGS_BODY_MAX);
+  if (!g.ok) return g.response;
+  const { session, params } = g;
+  const snap = await readSettings(deps, scope);
+  const st = webState(snap);
+  const id = params.get('id') ?? '';
+  const tool = snap !== null && snap.source === 'store' ? st.view?.tools.find((t) => t.id === id) : undefined;
+  if (tool === undefined) {
+    return refusedResponse(deps, session, 'web-tools', WEB_TOOLS_PATH,
+      ['That web tool cannot be tested: it is not saved (any more), or the settings could not be read. Nothing was sent.'], 404);
+  }
+  const test: WebTestView = await runWebTest(tool, params, { deps, cid: scope.correlationId, dailyCalls: st.view?.dailyCalls ?? null });
+  const nonce = newNonce();
+  const view = await webEditorView(deps, scope, snap, await postFrame(deps, session), formOfTool(tool), { test });
+  return htmlResponse(webToolEditPage(view, nonce), nonce, { status: test.reasons.length > 0 ? 422 : 200 });
+}
+
+export const KEY_MISMATCH_MESSAGE = 'The key you pasted the second time is different from the first one. Nothing was saved. Start again and paste the same key both times.';
+export const KEY_WRITTEN_CONFLICT_MESSAGE = 'The new key is stored and already in use. The rest of this change was not saved, because someone else’s change (or one from another tab) was saved first. Check the change again below and apply it again.';
+export const KEY_UNSTORABLE_MESSAGE = 'A key cannot be stored yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak. Nothing was saved and the key you typed was not kept. Set that secret first with “wrangler secret put LINKED_TOKEN_KEY”, then enter the tool’s key again.';
+export const WEB_PUT_WIDEN_TEXT ='A new or changed web tool needs your passkey, because it decides what is sent where. Confirm exactly this change.';
+export const WEB_ON_WIDEN_TEXT = 'Switching a web tool on lets Claude use it. Confirm it with your passkey.';
+
+/** The editor to show when the planner refuses a web-put form; undefined for every other form. */
+function webRefusal(e: EditOk, reasons: string[]): WebRefusal | undefined {
+  return e.webForm === undefined ? undefined : { form: e.webForm, errors: {}, reasons };
+}
+
+/** A refused web tool form shown as the editor again, with what was typed and each problem beside its field. */
+async function webRefusedForm(deps: AppDeps, scope: RequestScope, session: OwnerSession, snap: SettingsSnapshot,
+  web: WebRefusal): Promise<Response> {
+  const nonce = newNonce();
+  const view = await webEditorView(deps, scope, snap, await postFrame(deps, session), web.form,
+    { errors: web.errors, reasons: web.reasons, refused: true, test: null });
+  return htmlResponse(webToolEditPage(view, nonce), nonce, { status: 422 });
+}
+
+/** The words of the confirm page about where the key goes. */
+function webAuthWords(t: Readonly<WebTool>): string {
+  switch (t.auth.kind) {
+    case 'none': return 'No key is sent.';
+    case 'bearer': return 'The key is sent in the header “Authorization: Bearer”.';
+    case 'basic': return `The key is sent as the password of a basic sign-in with the username ${t.auth.username}.`;
+    case 'header': return `The key is sent in the header ${t.auth.name}.`;
+    case 'query': return `The key is sent in the address, as the value of ${t.auth.name}. Services often keep addresses in their logs.`;
+  }
+}
+
+/**
+ * The confirm page's part for a web tool change, from the planned document: where the request goes, as a template, and what
+ * Claude will read. null for any other change.
+ */
+function webPlanPreview(planned: WebView | null, edit: SettingsEdit, newKey: boolean): WebPlanPreview | null {
+  if (edit.kind === 'web.remove') {
+    return {
+      heading: 'Web tool', request: null, claude: null,
+      note: 'The web tool is removed: Claude no longer sees it, and a call to it is refused. A key stored for it stays until you delete unused secrets on the Provider apps page.',
+    };
+  }
+  if (edit.kind !== 'web.put' && edit.kind !== 'web.switch') return null;
+  const tool = planned?.tools.find((t) => t.id === edit.id);
+  if (tool === undefined) return { heading: 'Web tool', note: PREVIEW_UNAVAILABLE_TEXT, request: null, claude: null };
+  const off = edit.kind === 'web.switch' && !edit.on;
+  const note = off ? 'Claude can no longer use it once the change is saved.'
+    : !tool.enabled ? 'It is saved switched off, so Claude does not see it until you switch it on.'
+      : 'This is the web tool as it will be once the change is saved. A new conversation reads it.';
+  let claude: WebPlanPreview['claude'] = null;
+  if (!off) {
+    try {
+      claude = { ...webPreview(tool), listed: tool.enabled, usable: { ok: true } };
+    } catch {
+      claude = null;
+    }
+  }
+  const all = planned === null || planned.dailyCalls === null ? 'no daily limit' : `${fmtInt(planned.dailyCalls)} a day`;
+  return {
+    heading: `Web tool ${tool.name}`, note, claude,
+    request: off ? null : {
+      host: tool.host, method: tool.method, address: addressOf(tool), headers: tool.headers.map((h) => `${h.name}: ${h.value}`),
+      body: tool.body === null ? null : JSON.stringify(tool.body, null, 2), auth: webAuthWords(tool),
+      keyNote: newKey ? 'You are saving a new key.' : tool.auth.kind === 'none' ? '' : 'The key already stored is kept.',
+      enabled: tool.enabled,
+      limits: `${tool.dailyLimit === null ? 'No daily limit' : `${fmtInt(tool.dailyLimit)} calls a day`}, ${tool.perMinute} a minute; an answer is cut at ${fmtInt(tool.maxChars)} characters. All web tools together: ${all}.`,
+    },
+  };
+}
+
+/** The warnings of the confirm page for a web tool that is saved or switched on: free text, and changes at the service. */
+function webPlanWarnings(planned: WebView | null, edit: SettingsEdit): PlanWarning[] {
+  if (edit.kind !== 'web.put' && !(edit.kind === 'web.switch' && edit.on)) return [];
+  const tool = planned?.tools.find((t) => t.id === edit.id);
+  if (tool === undefined) return [];
+  const free = tool.args.filter((a) => a.type === 'text' && a.format === 'any').map((a) => a.key);
+  const out: PlanWarning[] = [];
+  if (free.length > 0) out.push({ text: freeTextWarning(free, tool.host) });
+  if (tool.effect === 'change') out.push({ text: changeToolWarning(tool.host) });
+  return out;
+}
+
 // ----- readable diffs of two documents (display only; a secret appears only as "stored" or "the secret you entered") -----
 
 export interface DocSections {
@@ -2024,6 +2280,8 @@ export interface DocSections {
   mailFilter: MailFilterItems | 'unreadable' | null;
   /** The stored mail filter section as canonical JSON, so that two unreadable ones can be told apart. Absent: none. */
   mailFilterStored?: string;
+  /** S4: the web tools as stored (a null-prototype map) and the daily limit of all together. Absent: no web section. */
+  web?: { tools: Record<string, Record<string, unknown>>; dailyCalls: unknown };
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -2063,7 +2321,74 @@ export function sectionsOf(doc: unknown): DocSections {
     };
     out.tools = { builtin: maps(tl.builtin), presets: maps(tl.presets) };
   }
+  const web = items('web');
+  if (isObj(web) && isObj(web.tools)) {
+    const tools = Object.create(null) as Record<string, Record<string, unknown>>;
+    const stored = web.tools;
+    for (const k of Object.keys(stored)) if (isObj(stored[k])) Object.defineProperty(tools, k, { value: stored[k], enumerable: true, writable: true, configurable: true });
+    out.web = { tools, dailyCalls: web.dailyCalls };
+  }
   return out;
+}
+
+/** S4: one argument of a web tool in words, for the readable difference. */
+function webArgWords(a: Record<string, unknown>): string {
+  const kind = a.type === 'text' ? `free text, at most ${shown(a.maxLength)} characters, form: ${shown(a.format)}`
+    : a.type === 'choice' ? `one of: ${Array.isArray(a.choices) ? a.choices.map(String).join(' | ') : shown(a.choices)}`
+      : a.type === 'integer' || a.type === 'number' ? `${a.type === 'integer' ? 'a whole number' : 'a number'} from ${shown(a.min)} to ${shown(a.max)}`
+        : a.type === 'boolean' ? 'yes or no' : shown(a.type);
+  return `${kind}; ${a.required === true ? 'always filled in' : 'may be left out'}; Claude reads: ${typeof a.description === 'string' ? a.description : ''}`;
+}
+
+/** S4: how a web tool's key is sent, in words. */
+function webAuthLine(a: unknown): string {
+  if (!isObj(a)) return shown(a);
+  switch (a.kind) {
+    case 'none': return 'no key';
+    case 'bearer': return 'as a bearer token';
+    case 'basic': return `as a password, with the username ${shown(a.username)}`;
+    case 'header': return `in the header ${shown(a.name)}`;
+    case 'query': return `in the address, as ${shown(a.name)}`;
+    default: return shown(a);
+  }
+}
+
+/** S4: the address template of a stored web tool; a definition that is not well formed reads as its parts. */
+function webAddressLine(w: Record<string, unknown>): string {
+  const query = Array.isArray(w.query) && w.query.every((q) => isObj(q) && typeof q.name === 'string' && typeof q.value === 'string')
+    ? w.query as { name: string; value: string }[] : [];
+  return addressOf({ host: String(w.host), path: String(w.path), query });
+}
+
+/**
+ * S4: the web tools' lines: everything Claude reads and everything that is sent, in full (it is what the passkey approves).
+ * The key is only ever "stored" or "the key you entered (new)". A missing section has the default limit of all together.
+ */
+function flattenWeb(s: DocSections, newSecrets: ReadonlySet<string>, put: (key: string, what: string, v: unknown) => void,
+  putText: (key: string, what: string, v: unknown) => void): void {
+  const daily = s.web === undefined ? WEB_DEFAULT_GLOBAL_DAILY : s.web.dailyCalls;
+  put('web.daily', 'Web tools: most calls a day, all together', daily ?? 'no limit');
+  for (const [id, w] of Object.entries(s.web?.tools ?? {})) {
+    const name = `Web tool “${shown(w.name) || id}”`;
+    const key = `web.${id}`;
+    put(`${key}.name`, `${name}: name`, w.name);
+    putText(`${key}.description`, `${name}: the description Claude reads`, w.description);
+    put(`${key}.enabled`, `${name}: switched on`, w.enabled);
+    put(`${key}.effect`, `${name}: what a call does`, w.effect === 'read' ? 'only reads' : w.effect === 'change' ? 'changes things' : w.effect);
+    putText(`${key}.request`, `${name}: what is sent where`, `${shown(w.method)} ${webAddressLine(w)}`);
+    if (Array.isArray(w.headers)) {
+      for (const h of w.headers) if (isObj(h)) putText(`${key}.header.${String(h.name)}`, `${name}: header ${shown(h.name)}`, String(h.value));
+    }
+    if (w.body !== null && w.body !== undefined) putText(`${key}.body`, `${name}: body`, JSON.stringify(w.body));
+    if (Array.isArray(w.args)) {
+      for (const a of w.args) if (isObj(a)) putText(`${key}.arg.${String(a.key)}`, `${name}: Claude fills in ${shown(a.key)}`, webArgWords(a));
+    }
+    put(`${key}.auth`, `${name}: how the key is sent`, webAuthLine(w.auth));
+    if (typeof w.keyRef === 'string') put(`${key}.key`, `${name}: key`, newSecrets.has(w.keyRef) ? 'the key you entered (new)' : 'stored');
+    put(`${key}.dailyLimit`, `${name}: most calls a day`, w.dailyLimit ?? 'no limit');
+    put(`${key}.perMinute`, `${name}: most calls a minute`, w.perMinute);
+    put(`${key}.maxChars`, `${name}: most characters of an answer`, w.maxChars);
+  }
 }
 
 /** A display value: strings as they are (cut to 200), booleans as on/off, numbers as written, anything else as JSON. */
@@ -2178,6 +2503,8 @@ function flatten(s: DocSections, newSecrets: ReadonlySet<string>, fallback: Diff
       if (Array.isArray(former) && former.length > 0) putText(`preset.${name}.former`, `${label}: old names that now answer “renamed”`, former.map(String).join(', '));
     }
   }
+  // S4: the web tools.
+  flattenWeb(s, newSecrets, put, putText);
   return out;
 }
 
@@ -2329,6 +2656,9 @@ const SHOWN_PATH_RE = new RegExp('^(?:apps/[^/]+/(?:provider|label|clientId|auth
   // S3: a built-in's name, description, hidden flag and old names; a preset as a whole or by member.
   + '|tools/builtin/[^/]+(?:/(?:name|description|hidden|formerNames))?'
   + '|tools/presets/[^/]+(?:/(?:base|description|fixed|blocked|formerNames)(?:/.*)?)?'
+  // S4: the web tools (flattenWeb); `key` is the path a new key is planned under. An unreadable section (`web/items`) is not shown.
+  + '|web/dailyCalls'
+  + '|web/tools/[^/]+/(?:name|description|enabled|effect|method|host|path|query|headers|body|args|auth|keyRef|key|dailyLimit|perMinute|maxChars)(?:/.*)?'
   // The mail filter (mailFilterLines); `items` is a section this code cannot read, which its own line names.
   + '|mailFilter/(?:defaults|accounts|ai|items)(?:/.*)?)$');
 
@@ -2346,10 +2676,10 @@ function unlistedChanges(cur: PanelDoc, next: PanelDoc): number {
     for (const p of changedPathsOf(a, b)) {
       const parts = p.split('/');
       const section = parts[0] ?? '';
-      const known = Object.prototype.hasOwnProperty.call(SECTION_MIN_READER, section) || section === 'tools' || section === 'mailFilter';
+      const known = Object.prototype.hasOwnProperty.call(SECTION_MIN_READER, section) || section === 'tools' || section === 'mailFilter' || section === 'web';
       if (parts.length === 2 && parts[1] === 'minReader' && known) {
         const usual = canonicalJson(section === 'tools' ? TOOLS_MIN_READER : section === 'mailFilter' ? MAIL_FILTER_MIN_READER
-          : SECTION_MIN_READER[section as keyof typeof SECTION_MIN_READER]);
+          : section === 'web' ? WEB_MIN_READER : SECTION_MIN_READER[section as keyof typeof SECTION_MIN_READER]);
         const one = a.has(p) !== b.has(p);
         if (one && (a.get(p) ?? b.get(p)) === usual) continue;
         n++;
@@ -2414,9 +2744,13 @@ interface EditOk {
   home: string;
   /** account-remove: what the clean-up step needs. */
   removal?: { account: string; app: string | null; provider: ProviderKind | null };
+  /** S4, web-put: what was typed, so that a refusal of the planner can show the editor again. */
+  webForm?: WebToolFormView;
 }
+/** S4: a refused web-put form: what was typed, and what is wrong with it, by field and in general. */
+interface WebRefusal { form: WebToolFormView; errors: Record<string, string[]>; reasons: string[] }
 /** `typed`: a refused tool or preset form's fields as the owner typed them (normalized), so the editor can be shown again with them. */
-interface EditBad { ok: false; reasons: string[]; section: OwnerSection; back: string; typed?: Record<string, string> }
+interface EditBad { ok: false; reasons: string[]; section: OwnerSection; back: string; typed?: Record<string, string>; web?: WebRefusal }
 interface EditContext { deps: AppDeps; snap: SettingsSnapshot; scope: RequestScope }
 
 const accountHref = (id: string): string => `${ACCOUNT_PATH}?id=${encodeURIComponent(id)}`;
@@ -2728,6 +3062,23 @@ async function parseEdit(params: URLSearchParams, ctx: EditContext, stage: 'plan
           break;
         }
       }
+      // S4: the web tool forms (src/auth/web-tools-form.ts); they refuse a field sent twice themselves.
+      const w = await parseWebToolsEdit(edit, params, { publicHostname: ctx.deps.cfg.hostname, takenNames: takenWebNames(ctx, params.get('id') ?? '') }, stage);
+      if (w !== null) {
+        // A typed key needs the sealing secret: without it, refuse in words here (both steps), not at the sealing.
+        if (w.ok && w.secret !== null && !ctx.deps.cfg.linkedTokenKeyStrong) {
+          const reasons = [KEY_UNSTORABLE_MESSAGE];
+          r = { ...bad('web-tools', w.back, ...reasons), ...(w.form !== undefined ? { web: { form: w.form, errors: {}, reasons } } : {}) };
+          break;
+        }
+        r = w.ok
+          ? {
+            ok: true, edit: w.edit, fields: w.fields, secret: w.secret, section: 'web-tools', back: w.back, home: w.home,
+            ...(w.form !== undefined ? { webForm: w.form } : {}),
+          }
+          : { ...bad('web-tools', w.back, ...w.reasons), ...(w.form !== null ? { web: { form: w.form, errors: w.errors, reasons: w.reasons } } : {}) };
+        break;
+      }
       // S3: the tool and preset forms (src/auth/tools-form.ts). Their field names are their own (the confirm page's `base` is the
       // revision), and they refuse a field sent twice themselves.
       const t = parseToolsEdit(edit, params, { accounts: configuredAccountIds(ctx) });
@@ -2738,6 +3089,15 @@ async function parseEdit(params: URLSearchParams, ctx: EditContext, stage: 'plan
   }
   if (dup.size > 0) return bad(r.section, r.back, 'A field of the form was sent more than once. Nothing was changed. Reload the page and try again.');
   return r;
+}
+
+/** S4: the names other tools hold, which the web tool `id` may not take: the built-ins, presets and other web tools. */
+function takenWebNames(ctx: EditContext, id: string): Set<string> {
+  const sections: unknown = ctx.snap.doc === null ? undefined : (ctx.snap.doc as { sections?: unknown }).sections;
+  const tools: unknown = isObj(sections) && Object.hasOwn(sections, 'tools') ? sections.tools : undefined;
+  const names = reservedToolNames(isObj(tools) ? tools.items : null);
+  for (const t of ctx.snap.view.web?.tools ?? []) if (t.id !== id) names.add(t.name);
+  return names;
 }
 
 /** The ids of the configured accounts (the iCloud alias included) as Claude's requests see them; [] when the configuration cannot be read. */
@@ -2861,7 +3221,9 @@ async function typedEditorResponse(deps: AppDeps, scope: RequestScope, session: 
  * with what was typed and the reasons; for any other form the plain refusal page.
  */
 async function refusedForm(deps: AppDeps, scope: RequestScope, session: OwnerSession, snap: SettingsSnapshot, section: OwnerSection, back: string,
-  reasons: readonly string[], typed: Readonly<Record<string, string>> | undefined): Promise<Response> {
+  reasons: readonly string[], typed: Readonly<Record<string, string>> | undefined, web?: WebRefusal): Promise<Response> {
+  // S4: a refused web tool form is its editor again.
+  if (web !== undefined) return webRefusedForm(deps, scope, session, snap, web);
   if (typed !== undefined && TYPED_TOOL_FORMS.has(typed.edit ?? '')) {
     const page = await typedEditorResponse(deps, scope, session, snap, typed, reasons);
     if (page !== null) return page;
@@ -2916,22 +3278,28 @@ async function planResponse(deps: AppDeps, scope: RequestScope, session: OwnerSe
   let plannedKnown = false;
   let warnings: PlanWarning[] = [];
   let widenText: string | null = null;
+  // S4: the planned web tools, for the preview and the warnings of a web tool change.
+  let plannedWeb: WebView | null = null;
   try {
     const plannedView = validateDoc(planned.next).view;
     plannedTools = plannedView.tools;
     plannedKnown = true;
+    plannedWeb = plannedView.web;
     kept = ceilingKept(deps.cfg, snap.view, plannedView);
-    warnings = mailFilterWarnings(overlaid(deps, snap), snap, planned, plannedView.mailFilter);
+    warnings = [...mailFilterWarnings(overlaid(deps, snap), snap, planned, plannedView.mailFilter), ...webPlanWarnings(plannedWeb, e.edit)];
     const model = widen ? modelChange(snap.view.mailFilter, plannedView.mailFilter, planned.changedPaths) : 'none';
-    widenText = model === 'only' ? MODEL_WIDEN_TEXT : model === 'also' ? MODEL_AND_MORE_WIDEN_TEXT : null;
+    widenText = model === 'only' ? MODEL_WIDEN_TEXT : model === 'also' ? MODEL_AND_MORE_WIDEN_TEXT
+      : widen && e.edit.kind === 'web.put' ? WEB_PUT_WIDEN_TEXT : widen && e.edit.kind === 'web.switch' ? WEB_ON_WIDEN_TEXT : null;
   } catch {
     kept = [];
   }
+  const web = webPlanPreview(plannedWeb, e.edit, planned.secretPuts.length > 0);
   return htmlResponse(planPage({
     ...frame, section: e.section, summary: planned.summary, direction: planned.direction, hash: planned.hash, lines, warnings, widenText,
     fields: { ...e.fields, base: String(planned.base) }, secretAgain: e.secret !== null, stepUp, message, back: e.back, ceilingKept: kept,
     unlisted, removal: e.removal === undefined ? null : { provider: e.removal.provider },
     preview: toolPlanPreview(overlaid(deps, snap), scope, plannedTools, e.edit, plannedKnown),
+    ...(web !== null ? { web } : {}), ...(e.section === 'web-tools' ? { secretLabel: 'Key' } : {}),
   }, nonce), nonce);
 }
 
@@ -2976,9 +3344,9 @@ async function settingsPlan(req: Request, env: Env, deps: AppDeps, scope: Reques
   const snap = await writableSettings(deps, scope, session);
   if (snap instanceof Response) return snap;
   const e = await parseEdit(params, { deps, snap, scope }, 'plan');
-  if (!e.ok) return refusedForm(deps, scope, session, snap, e.section, e.back, e.reasons, e.typed);
+  if (!e.ok) return refusedForm(deps, scope, session, snap, e.section, e.back, e.reasons, e.typed, e.web);
   const planned = await planFor(deps, env, scope, snap, e);
-  if ('refused' in planned) return refusedForm(deps, scope, session, snap, e.section, e.back, planned.refused, e.fields);
+  if ('refused' in planned) return refusedForm(deps, scope, session, snap, e.section, e.back, planned.refused, e.fields, webRefusal(e, planned.refused));
   deps.log.info('owner_action', { cid: scope.correlationId, decision: 'settings-plan', direction: planned.direction });
   return planResponse(deps, scope, session, snap, e, planned, null);
 }
@@ -3003,15 +3371,15 @@ async function applySettingsRoute(req: Request, env: Env, deps: AppDeps, scope: 
   const snap = await writableSettings(deps, scope, session);
   if (snap instanceof Response) return snap;
   const e = await parseEdit(params, { deps, snap, scope }, 'apply');
-  if (!e.ok) return refusedForm(deps, scope, session, snap, e.section, e.back, e.reasons, e.typed);
+  if (!e.ok) return refusedForm(deps, scope, session, snap, e.section, e.back, e.reasons, e.typed, e.web);
   const planned = await planFor(deps, env, scope, snap, e);
-  if ('refused' in planned) return refusedForm(deps, scope, session, snap, e.section, e.back, planned.refused, e.fields);
+  if ('refused' in planned) return refusedForm(deps, scope, session, snap, e.section, e.back, planned.refused, e.fields, webRefusal(e, planned.refused));
   if (planned.hash !== posted) {
     // Same base revision and a secret in the edit: the only thing that can differ is the secret pasted the second time.
     // A new plan would be bound to that second secret, so the owner starts again instead.
     if (e.secret !== null && String(planned.base) === postedBase) {
       log.info('owner_action', { cid, decision: 'settings-apply', reason: 'secret_mismatch' });
-      return refusedResponse(deps, session, e.section, e.back, [SECRET_MISMATCH_MESSAGE], 409);
+      return refusedResponse(deps, session, e.section, e.back, [e.edit.kind === 'web.put' ? KEY_MISMATCH_MESSAGE : SECRET_MISMATCH_MESSAGE], 409);
     }
     log.info('owner_action', { cid, decision: 'settings-apply', reason: 'replanned' });
     return planResponse(deps, scope, session, snap, e, planned, CONFLICT_MESSAGE);
@@ -3037,10 +3405,11 @@ async function applySettingsRoute(req: Request, env: Env, deps: AppDeps, scope: 
     log.info('owner_action', { cid, decision: 'settings-apply', reason: written ? 'conflict_secret_written' : 'conflict' });
     const fresh = await writableSettings(deps, scope, session);
     // The refusal page says "Nothing was changed", which is not true once the secret is stored: say what happened instead.
-    if (fresh instanceof Response) return written ? errorHtml(409, SECRET_WRITTEN_CONFLICT_MESSAGE) : fresh;
+    const stored = e.edit.kind === 'web.put' ? KEY_WRITTEN_CONFLICT_MESSAGE : SECRET_WRITTEN_CONFLICT_MESSAGE;
+    if (fresh instanceof Response) return written ? errorHtml(409, stored) : fresh;
     const again = await planFor(deps, env, scope, fresh, e);
-    if ('refused' in again) return written ? errorHtml(409, SECRET_WRITTEN_CONFLICT_MESSAGE) : refusedForm(deps, scope, session, fresh, e.section, e.back, again.refused, e.fields);
-    return planResponse(deps, scope, session, fresh, e, again, written ? SECRET_WRITTEN_CONFLICT_MESSAGE : CONFLICT_MESSAGE);
+    if ('refused' in again) return written ? errorHtml(409, stored) : refusedForm(deps, scope, session, fresh, e.section, e.back, again.refused, e.fields, webRefusal(e, again.refused));
+    return planResponse(deps, scope, session, fresh, e, again, written ? stored : CONFLICT_MESSAGE);
   }
   log.warn('owner_action', { cid, decision: 'settings-apply', reason: result.refused });
   const needed = modelChange(snap.view.mailFilter, validateDoc(planned.next).view.mailFilter, planned.changedPaths) === 'only'

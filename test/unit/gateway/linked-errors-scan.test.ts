@@ -55,6 +55,10 @@ const CLASSIFIED: Readonly<Record<string, Readonly<Record<string, Where>>>> = {
     linkedApp: 'http',
     linkedForm: 'http',
     linkedFetch: 'http',
+    // S4: the web egress (createWebEgress). Only the web tool runner holds it (AppDeps.webEgress, pinned by the source scan), so
+    // no linked or mail call reaches these.
+    checked: OUTSIDE('the web egress: the checks of a web tool request'),
+    send: OUTSIDE('the web egress: sending a web tool request'),
   },
   'src/gateway/handles.ts': {
     internal: 'helper',

@@ -2,25 +2,24 @@
 # Rollback rehearsal for a deploy step, with REAL Worker builds (`pnpm run test:rehearsal`; GATEWAY-DESIGN §13.3, SEC-91).
 # One persisted local store is opened in turn by two builds, each under `wrangler dev --local`. Two modes:
 #
-# DEFAULT: THE ONE-STEP ROLLBACK, S3 <-> F1 (the mail filter). The previous deploy step is the merge commit 4937af9 (S3 plus main),
-# this tree is F1. F1 CHANGES NO SCHEMA (v6 both) and adds no Durable Object method.
+# DEFAULT: THE ONE-STEP ROLLBACK, F1 <-> S4 (web tools). The previous deploy step is 40dfa6b (F1, the mail filter), this tree is
+# S4. S4 CHANGES NO SCHEMA (v6 both) and adds no Durable Object method.
 #
-#   1/5  S3 on an empty store                 a setup lockout is stored. The BASELINE is recorded: S3's `tools/list` (its 20 tools), its
-#                                             `accounts_list` and one mail read (`mail_search` of the inbox: three seeded messages)
-#   2/5  F1 opens the S3 store                with no `mailFilter` section nothing changes: tool list, account list and mail read are
-#                                             S3's. THEN F1 writes a settings revision holding a `mailFilter` section (a subject block
-#                                             rule, the Financial category, AI on) through its own settingsApply, and reads mail under
-#                                             it: the message the rule names and the message the model scores high are NOT THERE, the
-#                                             tool list is still the baseline, a hidden id answers `not_found`. The store then holds the
-#                                             revision, the `mf-classify` and `mf-withheld` counter rows and one verdict cache row
-#                                             (fingerprints only, no mail text)
-#   3/5  F1 after a restart                   the filter applies from the persisted store; the model is not asked again (the counters
-#                                             of its calls are unchanged: the verdict cache is read back)
-#   4/5  S3 reopens the store (the rollback)  it boots; its tool list and account list are its baseline; EVERY MAIL READ ANSWERS
-#                                             `mail_filter_unavailable` (S3's rollback guard: the mail the filter hid does not reappear);
-#                                             a draft that names no stored message is still saved; the revision, the counter rows and the
-#                                             cache row are byte for byte as F1 left them
-#   5/5  F1 again                             the roll-forward: the filter applies again, from the same rows
+#   1/5  F1 on an empty store                 a setup lockout is stored. The BASELINE is recorded: F1's `tools/list` (its 20 tools), its
+#                                             server instructions, its `accounts_list` and one mail read (three seeded messages)
+#   2/5  S4 opens the F1 store                with no `web` section nothing changes: tool list, instructions, account list and mail
+#                                             read are F1's. THEN S4 stores a settings revision holding a `web` section (two web tools)
+#                                             and a `mailFilter` section, and one web tool's SEALED KEY; it lists the two tools after
+#                                             the others and calls one (a fake service in the entry: nothing leaves). The store then
+#                                             holds the revision, the sealed key, the `web-calls` counters and one `web/…` audit row
+#   3/5  S4 after a restart                   the web tools are listed and the key still opens; the filter applies
+#   4/5  F1 reopens the store (the rollback)  it boots and lists EXACTLY ITS OWN tools and instructions (the web tools are gone; a
+#                                             call of one is an unknown tool); its mail filter still applies; the sealed key, the web
+#                                             counters and the web audit row are byte for byte as S4 left them. The OWNER PANEL works:
+#                                             its pages answer 200 over this store. F1's own planner and apply then hide one tool: the
+#                                             `web` section is KEPT VERBATIM; an undo that would remove it is judged widening; "forget
+#                                             unused secrets" leaves the web tool's key alone
+#   5/5  S4 again                             the roll-forward: the web tools are back (beside F1's change) and the key still opens
 #
 # STACKED DEPLOY SMOKE: `REHEARSAL_STACKED=<ref> pnpm run test:rehearsal`. For an OLDER build than the previous step (the owner may
 # deploy several undeployed steps at once from whatever is live, for example `main`): the older build on an empty store (tool list,
@@ -35,16 +34,18 @@
 # throwaway directory (write_entry), below the OAuth front, with the request context the provider would have handed it; its OWN
 # production egress is given this checkout's scripted IMAP server (test/kit/scripted-imap-server.ts) as the socket, so a mail read runs
 # the whole tool layer, connector and IMAP client without any network; and Workers AI is replaced by a small fake in that entry (the
-# `ai` binding is deleted from every configuration used here: it has no local simulation). Not covered here: the OAuth front, the
-# owner panel's pages and change flow, linked accounts. Those are covered by the unit, end-to-end and browser suites
-# (test/e2e/mail-filter.test.ts, test/browser/owner-flows.mjs).
+# `ai` binding is deleted from every configuration used here: it has no local simulation); the web service a web tool calls is a
+# fake in the entry too. The owner panel is opened with a session the tree's own createOwnerSession mints (no passkey ceremony), and
+# its change is made with the tree's own planChange and applyChange (a narrowing one, which needs no passkey). Not covered here: the
+# OAuth front, the passkey ceremonies and the panel's forms, linked accounts. Those are covered by the unit, end-to-end and browser
+# suites (test/e2e/web-tools.test.ts, test/e2e/mail-filter.test.ts, test/browser/owner-flows.mjs).
 #
 # What each step expects lives in the constants at the top of the script, so the next step changes only those.
 #
 # After each start it calls two unauthenticated routes that construct the Durable Object and read its state: POST /setup/options
 # (lockout rows; the setup lockout written in step 1 must answer 429 'locked' in every later step) and POST /owner/login/options.
-# After each stop it reads `schema_meta`, the table definitions, the settings revisions, the mail-filter counter rows and the verdict
-# cache row straight from the persisted SQLite file (node:sqlite, read-only).
+# After each stop it reads `schema_meta`, the table definitions, the settings revisions, the sealed secrets, the mail-filter and web
+# counter rows, the web audit rows and the verdict cache row straight from the persisted SQLite file (node:sqlite, read-only).
 #
 # Nothing is written to the repository or its git metadata: the other tree is `git archive`d into a throwaway directory outside the
 # repository (with a symlink to this repository's node_modules), the wrangler configurations, the secrets file, wrangler's own
@@ -56,7 +57,7 @@
 #   pnpm run test:rehearsal                                # or: bash test/e2e/rollback-rehearsal.sh
 #   REHEARSAL_STACKED=ac14c89 pnpm run test:rehearsal      # the stacked-deploy smoke for that older build
 #   REHEARSAL_KEEP=1 pnpm run test:rehearsal               # keep the throwaway directory (logs, store) for inspection
-#   REHEARSAL_PREVIOUS_REF=<commit> pnpm run test:rehearsal   # rehearse against another previous commit (default 4937af9)
+#   REHEARSAL_PREVIOUS_REF=<commit> pnpm run test:rehearsal   # rehearse against another previous commit (default 40dfa6b)
 #   REHEARSAL_CURRENT_TREE=<abs dir> pnpm run test:rehearsal  # rehearse another "current" tree (default: this checkout)
 #
 # Portable: bash 3.2 (macOS /bin/bash) and bash 5.x, BSD or GNU userlands. Unlike boot-smoke.sh it does not depend on a
@@ -71,24 +72,32 @@ set -o pipefail
 
 
 # --- what this step expects (change only these at the next step) -------------------------------------------------------------
-PREVIOUS_LABEL="S3"                      # the deploy step a one-step rollback returns to
-CURRENT_LABEL="F1"                       # this tree
-PREVIOUS_DEFAULT_REF="4937af9"           # the previous deploy step (S3 "a Tools page …", merged with main's site icon)
-CURRENT_SCHEMA="v6"                      # F1 changes no schema: both sides run schema 6
+PREVIOUS_LABEL="F1"                      # the deploy step a one-step rollback returns to
+CURRENT_LABEL="S4"                       # this tree
+PREVIOUS_DEFAULT_REF="40dfa6b"           # the previous deploy step (F1, the mail filter)
+CURRENT_SCHEMA="v6"                      # S4 changes no schema: both sides run schema 6
 # schema_meta as either code leaves a store (min_reader stays 3).
 CURRENT_META='[{"k":"min_reader","v":3},{"k":"version","v":6}]'
-BASELINE_TOOL_COUNT=20                   # S3's tools/list: 2 core tools + 18 category tools, one iCloud account
+BASELINE_TOOL_COUNT=20                   # F1's tools/list: 2 core tools + 18 category tools, one iCloud account
 # The seeded inbox (see write_entry): one message everybody sees, one the subject rule names, one only the model catches.
 SEEN_WORD="Picnic"
 RULE_WORD="rehearsal-blocked"
 MODEL_WORD="Zebra"
 HIDDEN_HOST="hidden.example.org"         # the sender domain of both filtered messages
-# The `mailFilter` section F1 writes (what the owner's Mail filter page would store): a subject block rule, one category, AI on.
+# The `mailFilter` section S4 writes (what the owner's Mail filter page would store): a subject block rule, one category, AI on.
 FILTER_SECTION='{"minReader":1,"items":{"defaults":{"mode":"block","rules":[{"kind":"subject","value":"rehearsal-blocked","effect":"block"}],"categories":["financial"],"ai":true},"accounts":{},"ai":{"model":"clef-flash","dailyCalls":2000,"threshold":0.4}}}'
 # The one tools change of the stacked smoke (what the Tools page would store): mail_send hidden.
 TOOLS_SECTION='{"minReader":1,"items":{"builtin":{"mail_send":{"hidden":true}},"presets":{}}}'
 TOOL_HIDDEN="mail_send"
-DRAFT_ARGS='{"account":"icloud","to":["friend@rehearsal.example.org"],"subject":"Rehearsal draft","body":"A draft that names no stored message."}'
+# The two web tools S4 stores (names, ids, and what one call of the first passes). The host is never contacted: see write_entry.
+WEB_ID="w_rehearsal1"
+WEB_NAME="place_lookup"                  # GET, a bearer key, switched on: the one that is called
+WEB_OTHER="note_post"                    # POST, no key, switched on: only listed
+WEB_HOST="api.rehearsal.example.org"
+WEB_ARG="Lisbonne7"                      # the argument value of the call; it must reach no log and no audit row
+WEB_SECTION='{"minReader":1,"items":{"dailyCalls":1000,"tools":{"w_rehearsal1":{"name":"place_lookup","description":"Looks up one place in the rehearsal directory.","enabled":true,"effect":"read","method":"GET","host":"api.rehearsal.example.org","path":"/v1/places/{city}","query":[],"headers":[],"body":null,"args":[{"key":"city","description":"The city to look up.","required":true,"type":"text","maxLength":100,"format":"any"}],"auth":{"kind":"bearer"},"keyRef":null,"dailyLimit":100,"perMinute":10,"maxChars":20000},"w_rehearsal2":{"name":"note_post","description":"Saves one note in the rehearsal notebook.","enabled":true,"effect":"change","method":"POST","host":"api.rehearsal.example.org","path":"/v1/notes","query":[],"headers":[],"body":{"text":"{text}"},"args":[{"key":"text","description":"The note to save.","required":true,"type":"text","maxLength":100,"format":"any"}],"auth":{"kind":"none"},"keyRef":null,"dailyLimit":100,"perMinute":10,"maxChars":20000}}}}'
+# The pages of the previous step's owner panel that must answer over a store this tree wrote.
+PANEL_PATHS="/owner /owner/accounts /owner/activity /owner/security /owner/tools /owner/changes /owner/mail-filter /owner/apps /owner/policy"
 # The model is asked about the two messages the rule did not decide, once; a second read is answered from the verdict cache.
 CLASSIFY_ROWS='[{"key":"mf-classify@g","used":2},{"key":"mf-classify@m:icloud","used":2}]'
 WITHHELD_ROWS='[{"key":"mf-withheld@m:icloud","counted":1}]'
@@ -278,6 +287,8 @@ if [ "${#token}" -lt 32 ] || [ "$distinct" -lt 12 ]; then die "generated setup t
   echo "OAUTH_CLIENT_MODE=cimd"
 } > "$WORK/rehearsal.env"
 chmod 600 "$WORK/rehearsal.env"
+# The web tool's key: fresh per run, sealed into the store by step 2; the fake service of the entry answers 'matched' only to it.
+WEB_KEY="rhkey-$(openssl rand -hex 16)"
 
 CI=1
 WRANGLER_SEND_METRICS=false
@@ -297,22 +308,70 @@ cd "$WORK"
 # the OAuth provider would have handed it. `env.AI` is a fake that scores a message high when its text holds the word "zebra".
 # /__rehearsal/rows reads the settings head through the tree's own Durable Object method; /__rehearsal/settings-put stores a
 # document with the given sections through the tree's own settingsApply (what the panel's apply would have stored).
+# A tree with the settings store and the owner session (S2 on) also gets a second file (the `extra` routes): /__rehearsal/session
+# (its createOwnerSession), /__rehearsal/edit (its loadSettings, planChange, applyChange), /__rehearsal/forget (its
+# forgetUnusedSecrets) and /__rehearsal/web-put (S4: its webKeyRefOf, sealWebToolKey, secretPut, then settingsApply).
 # Every build gets the SAME entry and the SAME scripted server (this checkout's test/kit), so an older build needs no test code.
 # Nothing here is reachable in a deployment: the file exists only under $WORK.
 write_entry() {
   out="$2"
   tree_ts="$(printf '%s' "$1" | sed -e 's/[\\&#]/\\&/g')"
   kit_ts="$(printf '%s' "$ROOT" | sed -e 's/[\\&#]/\\&/g')"
+  if [ -f "$1/src/settings/plan.ts" ] && grep -q 'export async function createOwnerSession' "$1/src/auth/session.ts" 2>/dev/null &&
+      grep -q 'export async function forgetUnusedSecrets' "$1/src/settings/store.ts" 2>/dev/null; then
+    cat > "$out.tpl" <<'RH_EXTRA'
+// The extra routes of one tree (generated; throwaway directory only).
+import { makeDeps } from '@TREE@/src/app';
+import { createOwnerSession } from '@TREE@/src/auth/session';
+import { getConfig } from '@TREE@/src/core/config';
+import * as secrets from '@TREE@/src/core/secrets';
+import { planChange } from '@TREE@/src/settings/plan';
+import { applyChange, forgetUnusedSecrets, loadSettings, undoPrior } from '@TREE@/src/settings/store';
+
+const json = (v: unknown): Response => new Response(JSON.stringify(v), { headers: { 'content-type': 'application/json' } });
+
+export async function extra(path: string, req: Request, env: unknown): Promise<Response | null> {
+  if (!['/__rehearsal/session', '/__rehearsal/edit', '/__rehearsal/forget', '/__rehearsal/web-put'].includes(path)) return null;
+  const cfg = getConfig(env as never);
+  const deps = makeDeps(env as never, cfg) as any;
+  if (path === '/__rehearsal/session') return json(await createOwnerSession(deps));
+  if (path === '/__rehearsal/forget') return json(await forgetUnusedSecrets(deps));
+  const q = (await req.json()) as any;
+  if (path === '/__rehearsal/web-put') {
+    const s = secrets as Record<string, any>;
+    const tool = q.sections.web.items.tools[q.id];
+    const owner = { id: q.id, host: tool.host };
+    tool.keyRef = await s.webKeyRefOf(owner);
+    await deps.state.secretPut(tool.keyRef, await s.sealWebToolKey(env, q.key, owner));
+    const head = await deps.state.settingsGet(-1);
+    return json(await deps.state.settingsApply(head.rev, JSON.stringify({ v: 1, sections: q.sections }), 'Rehearsal settings', null));
+  }
+  const snap = await loadSettings(deps, 'rehearsal');
+  const prior = q.edit.kind === 'undo' ? await undoPrior(deps, q.edit.rev) : undefined;
+  const planned = await planChange(snap, q.edit, env as never, cfg, prior) as any;
+  if (planned.refused !== undefined) return json({ refused: planned.refused });
+  if (q.apply !== true) return json({ direction: planned.direction });
+  // No step-up proof and no session: only a narrowing change gets through.
+  return json({ direction: planned.direction, result: await applyChange(deps, planned, null, {} as never) });
+}
+RH_EXTRA
+  else
+    printf '%s\n' 'export async function extra(): Promise<Response | null> { return null; }' > "$out.tpl"
+  fi
+  sed -e "s#@TREE@#$tree_ts#g" "$out.tpl" > "${out%.ts}.extra.ts"
+  extra_name="$(basename "${out%.ts}.extra")"
   cat > "$out.tpl" <<'RH_ENTRY'
 // Rehearsal Worker entry (generated; lives in the throwaway directory only). The real Worker of @TREE@ (default export,
-// OAuth front, MCP handler, BridgeState Durable Object) answers every request except POST /__rehearsal/mcp, /__rehearsal/rows
-// and /__rehearsal/settings-put, which run that tree's OWN code over the shared store.
+// OAuth front, MCP handler, BridgeState Durable Object) answers every request except the POST /__rehearsal/ routes, which run that
+// tree's OWN code over the shared store.
 import app from '@TREE@/src/index';
 export { BridgeState } from '@TREE@/src/state/bridge-state';
 import { makeDeps } from '@TREE@/src/app';
 import { getConfig } from '@TREE@/src/core/config';
 import { createRequestScope } from '@TREE@/src/core/context';
 import { createEgress } from '@TREE@/src/core/egress';
+import * as egressModule from '@TREE@/src/core/egress';
+import { extra } from './@EXTRA@';
 import { getState } from '@TREE@/src/core/state';
 import { createMcpApiHandler } from '@TREE@/src/mcp/handler';
 import { ICLOUD_CAPABILITIES, scriptedImapServer } from '@KIT@/test/kit/scripted-imap-server';
@@ -345,6 +404,14 @@ const mailbox = () => scriptedImapServer({
   ],
 });
 
+// The service a web tool calls: a fake, so nothing leaves. It says whether the bearer key arrived, and echoes the header (which the
+// web egress must scrub from the answer).
+const fakeService = async (input: unknown, init?: RequestInit): Promise<Response> => {
+  const sent = new Request(input as never, init);
+  const auth = sent.headers.get('authorization');
+  return json({ path: new URL(sent.url).pathname, auth: auth === 'Bearer @WEBKEY@' ? 'matched' : 'missing', echoed: auth });
+};
+
 // Workers AI has no local simulation: scores only, as the decision model answers.
 const fakeAi = {
   run: async (_id: string, body: { model: string; state: unknown; questions: Record<string, unknown> }) => {
@@ -358,6 +425,8 @@ const fakeAi = {
 export default {
   async fetch(req: Request, env: unknown, ctx: { waitUntil(p: Promise<unknown>): void }): Promise<Response> {
     const url = new URL(req.url);
+    const more = await extra(url.pathname, req, env);
+    if (more !== null) return more;
     if (!ROUTES.includes(url.pathname)) {
       return (app as unknown as { fetch: (r: Request, e: unknown, c: unknown) => Promise<Response> }).fetch(req, env, ctx);
     }
@@ -379,7 +448,11 @@ export default {
     const world = { ...(env as Record<string, unknown>), AI: fakeAi };
     const cfg = getConfig(world as never);
     const imap = mailbox();
-    const deps = { ...makeDeps(world as never, cfg), egress: createEgress(world as never, cfg, { connect: imap.connect }) };
+    const deps = { ...makeDeps(world as never, cfg), egress: createEgress(world as never, cfg, { connect: imap.connect }) } as any;
+    // A tree with web tools (S4 on): its own web egress over the fake service, never the real fetch.
+    const createWeb = (egressModule as Record<string, any>)['createWebEgress'];
+    if (typeof createWeb === 'function') deps.webEgress = createWeb(world, cfg, { fetch: fakeService });
+    else delete deps.webEgress;
     const handler = createMcpApiHandler(deps, createRequestScope(req));
     const params: Record<string, unknown> = {
       ...(b.method === 'tools/call' ? { name: b.name, arguments: b.args ?? {} } : {}),
@@ -411,7 +484,7 @@ export default {
   },
 };
 RH_ENTRY
-  sed -e "s#@TREE@#$tree_ts#g" -e "s#@KIT@#$kit_ts#g" "$out.tpl" > "$out"
+  sed -e "s#@TREE@#$tree_ts#g" -e "s#@KIT@#$kit_ts#g" -e "s#@EXTRA@#$extra_name#g" -e "s#@WEBKEY@#$WEB_KEY#g" "$out.tpl" > "$out"
   rm -f "$out.tpl"
 }
 
@@ -436,8 +509,10 @@ start_worker() {
   entry_sed="$(printf '%s' "$entry" | sed -e 's/[\\&#]/\\&/g')"
   host_sed="$(printf '%s' "$HOST" | sed -e 's/[\\&#]/\\&/g')"
   # `main` is the entry chosen above, the route names the rehearsal host, and the `ai` binding is deleted (no local simulation:
-  # with it wrangler dev would call Cloudflare). Everything else is the tree's own configuration.
+  # with it wrangler dev would call Cloudflare). The sign-in rate limit (30 a minute) is raised, because the panel pages of
+  # step 4 pass it and rate limiting is not what is rehearsed. Everything else is the tree's own configuration.
   sed -E -e "s#\"main\": *\"src/index.ts\"#\"main\": \"$entry_sed\"#" \
+      -e 's#("name": *"RL_AUTH".*"limit": *)[0-9]+#\1600#' \
       -e "s#\"pattern\": *\"[^\"]*\"#\"pattern\": \"$host_sed\"#" \
       -e '/"\$schema"/d' \
       -e '/^[[:space:]]*"ai"[[:space:]]*:[[:space:]]*\{[^{}]*\}[[:space:]]*,?[[:space:]]*$/d' \
@@ -547,13 +622,6 @@ expect_filtered_mail() {
   expect_lacks "$HIDDEN_HOST" "$1"
   expect_has '"partial":false' "$1"
 }
-# The S3 rollback guard: an error, and no mail.
-expect_mail_unavailable() {
-  case "$ANSWER" in "ERROR "*mail_filter_unavailable*) ;; *) fail "$1: not answered with mail_filter_unavailable: $(clip "$ANSWER" 400)" ;; esac
-  expect_lacks "$SEEN_WORD" "$1"
-  expect_lacks "$RULE_WORD" "$1"
-  expect_lacks "$MODEL_WORD" "$1"
-}
 # No mail text in the Worker's log of the current step.
 expect_private_log() {
   if grep -Eq "$SEEN_WORD|$RULE_WORD|$MODEL_WORD|$HIDDEN_HOST" "$LOG"; then fail "a subject or a sender of the seeded mail is in the Worker's log"; fi
@@ -571,6 +639,62 @@ without_word() {
   out=""
   for w in $1; do [ "$w" = "$2" ] || out="$out${out:+ }$w"; done
   printf '%s' "$out"
+}
+
+# --- the web tools and the owner panel ------------------------------------------------------------------------------------
+# instructions → INSTRUCTIONS (server/discover).
+instructions() {
+  rpc /__rehearsal/mcp '{"method":"server/discover"}'
+  INSTRUCTIONS="$(jget "$BODY" result.instructions)"
+  [ "$INSTRUCTIONS" != undefined ] && [ -n "$INSTRUCTIONS" ] || fail "no server instructions: $(clip "$BODY" 300)"
+}
+# listed_without BODY "names" → the listed tools as JSON, the named ones left out.
+listed_without() {
+  node -e '
+    const drop = new Set(process.argv[2].split(" "));
+    process.stdout.write(JSON.stringify(JSON.parse(process.argv[1]).result.tools.filter((t) => !drop.has(t.name))));' "$1" "$2" ||
+    fail "could not read the tool list"
+}
+# The list is `$1` (a tools/list answer) plus the two web tools after it, sorted by name; every other entry is unchanged.
+expect_web_listed() {
+  mcp_list
+  [ "$(tool_names "$BODY")" = "$(tool_names "$1") $WEB_OTHER $WEB_NAME" ] || fail "$2: the tools are [$(tool_names "$BODY")]"
+  [ "$(listed_without "$BODY" "$WEB_OTHER $WEB_NAME")" = "$(listed_without "$1" '')" ] || fail "$2: a tool that is no web tool changed"
+}
+# One call of the key-sending web tool: answered, the key arrived at the (fake) service, and it is not in the answer.
+expect_web_call() {
+  mcp_call "$WEB_NAME" "{\"city\":\"$WEB_ARG\"}"
+  expect_ok "$1"
+  expect_has 'matched' "$1"
+  expect_has "$WEB_ARG" "$1"
+  expect_lacks "$WEB_KEY" "$1"
+}
+expect_private_web_log() {
+  if grep -Fq -e "$WEB_KEY" -e "$WEB_ARG" "$LOG"; then fail "the web tool's key or an argument value is in the Worker's log"; fi
+}
+# The web section of a settings document, with sorted members (what "kept verbatim" compares).
+web_section_of() {
+  node -e '
+    const sort = (v) => Array.isArray(v) ? v.map(sort) : v !== null && typeof v === "object"
+      ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sort(v[k])])) : v;
+    process.stdout.write(JSON.stringify(sort(JSON.parse(process.argv[1]).sections.web)) ?? "undefined");' "$1" ||
+    fail "could not read the settings document"
+}
+# panel_get PATH → STATUS, BODY, with the owner session of open_panel.
+open_panel() {
+  rpc /__rehearsal/session '{}'
+  COOKIE="$(jget "$BODY" setCookie | sed -e 's/;.*//')"
+  case "$COOKIE" in __Host-owner=?*) ;; *) fail "no owner session was created: $(clip "$BODY" 200)" ;; esac
+}
+panel_get() {
+  STATUS="$(curl -s -o "$WORK/body.txt" -w '%{http_code}' --max-time 30 -H "Cookie: $COOKIE" "$BASE$1" || echo 000)"
+  BODY="$(cat "$WORK/body.txt")"
+}
+expect_page() {
+  panel_get "$1"
+  [ "$STATUS" = "200" ] || fail "$2: GET $1 answered $STATUS: $(clip "$BODY" 300)"
+  case "$BODY" in *'<html'*) ;; *) fail "$2: GET $1 is not a page: $(clip "$BODY" 200)" ;; esac
+  case "$BODY" in *"$WEB_KEY"*) fail "$2: GET $1 shows the web tool's key" ;; esac
 }
 
 # --- the persisted store -----------------------------------------------------------------------------------------------
@@ -603,6 +727,12 @@ MF_ROWS_Q="SELECT key, win, win_id, used, expires_at FROM quotas WHERE key LIKE 
 CLASSIFY_Q="SELECT key, used FROM quotas WHERE key LIKE 'mf-classify%' ORDER BY key"
 WITHHELD_Q="SELECT key, used > 0 AS counted FROM quotas WHERE key LIKE 'mf-withheld%' ORDER BY key"
 CACHE_Q="SELECT key, value, expires_at FROM cache WHERE key LIKE '%mail-filter%' ORDER BY key"
+SECRETS_Q="SELECT name, sealed, at FROM sealed_secrets ORDER BY name"
+# The day counters only: the per-minute one ends with its minute.
+WEB_ROWS_Q="SELECT key, win, win_id, used, expires_at FROM quotas WHERE key LIKE 'web-calls%' ORDER BY key, win, win_id"
+WEB_USED_Q="SELECT key, used FROM quotas WHERE key LIKE 'web-calls%' ORDER BY key"
+WEB_AUDIT_Q="SELECT seq, at, cid, tool, outcome, targets, decision FROM audit WHERE tool LIKE 'web/%' ORDER BY seq"
+web_used() { printf '[{"key":"web-calls@g","used":%s},{"key":"web-calls@w:%s","used":%s}]' "$1" "$WEB_ID" "$1"; }
 
 # Snapshot of everything F1 (and the stacked smoke) stored, and the check that no build changed it since.
 SNAP_REVS=""
@@ -774,6 +904,8 @@ one_step() {
   TOOLS_BASE="$BODY"
   count="$(tool_names "$TOOLS_BASE" | wc -w | tr -d ' ')"
   [ "$count" = "$BASELINE_TOOL_COUNT" ] || fail "the previous code lists $count tools, expected $BASELINE_TOOL_COUNT"
+  instructions
+  INSTR_BASE="$INSTRUCTIONS"
   mcp_call accounts_list
   expect_ok "the previous code's accounts_list"
   expect_has "icloud" "the previous code's accounts_list"
@@ -781,68 +913,78 @@ one_step() {
   mcp_call mail_search '{"folder":"inbox"}'
   expect_all_mail "the previous code's mail read"
   MAIL_BASE="$ANSWER"
-  SEEN_ID="$(mcp_id "$BODY" "$SEEN_WORD")"
-  RULE_ID="$(mcp_id "$BODY" "$RULE_WORD")"
-  MODEL_ID="$(mcp_id "$BODY" "$MODEL_WORD")"
-  [ -n "$SEEN_ID" ] && [ -n "$RULE_ID" ] && [ -n "$MODEL_ID" ] || fail "the baseline mail read gave no id for one of the three messages"
   rpc /__rehearsal/rows '{}'
   expect_jget settings.rev 0 "the previous code reads a settings revision on an empty store"
   stop_worker
   expect_sql "$META_Q" "$CURRENT_META"
   record_lockout
   expect_sql "$REVS_Q" '[]'
-  expect_sql "$MF_ROWS_Q" '[]'
-  expect_sql "$CACHE_Q" '[]'
+  expect_sql "$SECRETS_Q" '[]'
+  expect_sql "$WEB_ROWS_Q" '[]'
+  expect_sql "$WEB_AUDIT_Q" '[]'
   SCHEMA_1="$(sql "$SCHEMA_Q")"
-  say "step $STEP: OK (schema $CURRENT_SCHEMA; a setup lockout stored; the baseline tool list ($BASELINE_TOOL_COUNT tools), account list and mail read recorded)"
+  say "step $STEP: OK (schema $CURRENT_SCHEMA; a setup lockout stored; the baseline tool list ($BASELINE_TOOL_COUNT tools), instructions, account list and mail read recorded)"
 
-  # --- 2/5: this code opens the store, then stores a mail filter and reads mail under it ---------------------------------
+  # --- 2/5: this code opens the store, then stores web tools, a key and a mail filter -----------------------------------
   STEP="2/5 ($CURRENT_LABEL opens the $PREVIOUS_LABEL store)"
   start_worker current-first "$CURRENT_TREE" driven
   check_reads
   mcp_list
   [ "$BODY" = "$TOOLS_BASE" ] || fail "$CURRENT_LABEL's tool list differs from $PREVIOUS_LABEL's on an unchanged store: $(clip "$BODY" 300)"
+  instructions
+  [ "$INSTRUCTIONS" = "$INSTR_BASE" ] || fail "$CURRENT_LABEL's instructions differ from $PREVIOUS_LABEL's on an unchanged store"
   mcp_call accounts_list
   [ "$ANSWER" = "$ACCTS_BASE" ] || fail "$CURRENT_LABEL's account list differs from $PREVIOUS_LABEL's on an unchanged store: $(clip "$ANSWER" 400)"
   mcp_call mail_search '{"folder":"inbox"}'
-  [ "$ANSWER" = "$MAIL_BASE" ] || fail "$CURRENT_LABEL's mail read with no mail filter differs from $PREVIOUS_LABEL's: $(clip "$ANSWER" 400)"
-  put_settings "{\"mailFilter\":$FILTER_SECTION}"
-  mcp_list
-  [ "$BODY" = "$TOOLS_BASE" ] || fail "a stored mail filter changed $CURRENT_LABEL's tool list: $(clip "$BODY" 300)"
+  [ "$ANSWER" = "$MAIL_BASE" ] || fail "$CURRENT_LABEL's mail read with no settings differs from $PREVIOUS_LABEL's: $(clip "$ANSWER" 400)"
+  rpc /__rehearsal/web-put "{\"id\":\"$WEB_ID\",\"key\":\"$WEB_KEY\",\"sections\":{\"mailFilter\":$FILTER_SECTION,\"web\":$WEB_SECTION}}"
+  expect_jget ok true "$CURRENT_LABEL refused to store the settings revision"
+  expect_jget rev 1 "$CURRENT_LABEL stored the settings revision as another number"
+  expect_web_listed "$TOOLS_BASE" "$CURRENT_LABEL with two web tools"
+  TOOLS_WEB="$BODY"
+  instructions
+  case "$INSTRUCTIONS" in "$INSTR_BASE "?*) ;; *) fail "$CURRENT_LABEL's instructions with web tools on are not the baseline plus a sentence" ;; esac
+  expect_web_call "$CURRENT_LABEL's web call"
   mcp_call mail_search '{"folder":"inbox"}'
   expect_filtered_mail "$CURRENT_LABEL's mail read under the filter"
-  mcp_call mail_get "{\"id\":\"$RULE_ID\"}"
-  case "$ANSWER" in "ERROR "*not_found*) ;; *) fail "the message the rule hides is not answered as missing: $(clip "$ANSWER" 400)" ;; esac
-  mcp_call mail_get "{\"id\":\"$MODEL_ID\"}"
-  case "$ANSWER" in "ERROR "*not_found*) ;; *) fail "the message the model hides is not answered as missing: $(clip "$ANSWER" 400)" ;; esac
-  mcp_call mail_get "{\"id\":\"$SEEN_ID\"}"
-  expect_ok "a visible message cannot be opened under the filter"
-  mcp_call mail_list_folders
-  expect_has '"unseen":null' "$CURRENT_LABEL's folder list of a filtered account"
   expect_private_log
+  expect_private_web_log
   expect_filter_logged
   stop_worker
   expect_sql "$META_Q" "$CURRENT_META"
   expect_sql "$SCHEMA_Q" "$SCHEMA_1"
   snapshot_rows
+  SNAP_SECRETS="$(sql "$SECRETS_Q")"
+  SNAP_WEB="$(sql "$WEB_ROWS_Q")"
+  SNAP_AUDIT="$(sql "$WEB_AUDIT_Q")"
   case "$SNAP_REVS" in '[{"rev":1,"at":'*'"summary":"Rehearsal settings","undo_of":null}]') ;; *) fail "the stored settings revision is not the expected one: $(clip "$SNAP_REVS" 400)" ;; esac
+  case "$SNAP_SECRETS" in '[{"name":"tool:'"$WEB_ID"':'*'","sealed":"s1.'*) ;; *) fail "the stored sealed key is not the expected one: $(clip "$SNAP_SECRETS" 200)" ;; esac
+  case "$SNAP_SECRETS$SNAP_REVS$SNAP_AUDIT" in *"$WEB_KEY"*) fail "the web tool's key is stored in the clear" ;; esac
+  case "$SNAP_AUDIT" in '[{'*'"tool":"web/'"$WEB_NAME"'","outcome":"ok"'*"$WEB_HOST"*) ;; *) fail "no audit row of the web call: $(clip "$SNAP_AUDIT" 400)" ;; esac
+  case "$SNAP_AUDIT" in *"$WEB_ARG"*) fail "the audit row holds the argument value" ;; esac
+  expect_sql "$WEB_USED_Q" "$(web_used 1)"
   expect_sql "$CLASSIFY_Q" "$CLASSIFY_ROWS"
-  expect_sql "$WITHHELD_Q" "$WITHHELD_ROWS"
   check_cache_row
-  say "step $STEP: OK (identical to $PREVIOUS_LABEL with no section; then a mailFilter revision stored, the two filtered messages gone from the search and answered as missing by id, the tool list unchanged, the counter rows and the verdict cache row stored)"
+  say "step $STEP: OK (identical to $PREVIOUS_LABEL with no section; then a revision with two web tools and a mail filter and one sealed key stored; the two tools listed after the others, the instructions one sentence longer, one call answered with the key sent and scrubbed; counters and audit row stored)"
 
-  # --- 3/5: the filter after a restart ----------------------------------------------------------------------------------
+  # --- 3/5: after a restart ---------------------------------------------------------------------------------------------
   STEP="3/5 ($CURRENT_LABEL after a restart)"
   start_worker current-second "$CURRENT_TREE" driven
   check_reads
+  expect_web_listed "$TOOLS_BASE" "$CURRENT_LABEL after a restart"
+  expect_web_call "$CURRENT_LABEL's web call after a restart"
   mcp_call mail_search '{"folder":"inbox"}'
   expect_filtered_mail "$CURRENT_LABEL's mail read after a restart"
   expect_private_log
+  expect_private_web_log
   stop_worker
   check_rows_intact
+  expect_sql "$SECRETS_Q" "$SNAP_SECRETS"
   expect_sql "$CLASSIFY_Q" "$CLASSIFY_ROWS"
-  SNAP_MF="$(sql "$MF_ROWS_Q")"
-  say "step $STEP: OK (the filter applies from the persisted store; the model was not asked again)"
+  expect_sql "$WEB_USED_Q" "$(web_used 2)"
+  SNAP_WEB="$(sql "$WEB_ROWS_Q")"
+  SNAP_AUDIT="$(sql "$WEB_AUDIT_Q")"
+  say "step $STEP: OK (the web tools are listed and the key opens from the persisted store; the filter applies; the model was not asked again)"
 
   # --- 4/5: the one-step rollback ----------------------------------------------------------------------------------------
   STEP="4/5 ($PREVIOUS_LABEL reopens the store: the one-step rollback)"
@@ -851,41 +993,85 @@ one_step() {
   expect_post /setup/options '{"setupToken":"wrong-token"}' 429 '"error":"locked"'
   mcp_list
   [ "$BODY" = "$TOOLS_BASE" ] || fail "$PREVIOUS_LABEL's tool list after the rollback differs from its baseline: $(clip "$BODY" 300)"
+  instructions
+  [ "$INSTRUCTIONS" = "$INSTR_BASE" ] || fail "$PREVIOUS_LABEL's instructions after the rollback differ from its baseline"
+  rpc /__rehearsal/mcp "{\"method\":\"tools/call\",\"name\":\"$WEB_NAME\",\"args\":{\"city\":\"$WEB_ARG\"}}"
+  case "$BODY" in *matched* | *'"status":200'*) fail "$PREVIOUS_LABEL ran the web tool: $(clip "$BODY" 300)" ;; esac
+  case "$BODY" in *'"error"'* | *'"isError":true'*) ;; *) fail "$PREVIOUS_LABEL did not refuse a call of the web tool: $(clip "$BODY" 300)" ;; esac
   mcp_call accounts_list
   [ "$ANSWER" = "$ACCTS_BASE" ] || fail "$PREVIOUS_LABEL's account list after the rollback differs from its baseline: $(clip "$ANSWER" 400)"
   mcp_call mail_search '{"folder":"inbox"}'
-  expect_mail_unavailable "$PREVIOUS_LABEL's mail search after the rollback"
-  mcp_call mail_get "{\"id\":\"$SEEN_ID\"}"
-  expect_mail_unavailable "$PREVIOUS_LABEL's mail_get after the rollback"
-  mcp_call mail_get "{\"id\":\"$RULE_ID\"}"
-  expect_mail_unavailable "$PREVIOUS_LABEL's mail_get of a filtered message after the rollback"
-  mcp_call mail_list_folders
-  expect_mail_unavailable "$PREVIOUS_LABEL's folder list after the rollback"
-  mcp_call mail_draft "$DRAFT_ARGS"
-  expect_ok "$PREVIOUS_LABEL refuses a draft that names no stored message"
+  expect_filtered_mail "$PREVIOUS_LABEL's mail read after the rollback"
   rpc /__rehearsal/rows '{}'
   expect_jget settings.rev 1 "$PREVIOUS_LABEL does not read the settings revision after the rollback"
-  case "$(jget "$BODY" settings.doc)" in *'"mailFilter"'*) ;; *) fail "$PREVIOUS_LABEL reads another settings document: $(jget "$BODY" settings.doc)" ;; esac
+  WEB_STORED="$(web_section_of "$(jget "$BODY" settings.doc)")"
+  case "$WEB_STORED" in *"$WEB_NAME"*) ;; *) fail "$PREVIOUS_LABEL reads no web section: $(clip "$WEB_STORED" 200)" ;; esac
+  # The owner panel over this store (a session of this build's own createOwnerSession).
+  open_panel
+  for path in $PANEL_PATHS; do expect_page "$path" "$PREVIOUS_LABEL's owner panel"; done
+  panel_get /owner/activity
+  case "$BODY" in *"$WEB_NAME"*) ;; *) fail "$PREVIOUS_LABEL's Activity page does not show the web call" ;; esac
+  panel_get /owner/web-tools
+  [ "$STATUS" = "404" ] || fail "$PREVIOUS_LABEL answered $STATUS for the web tools page it does not have"
   expect_private_log
+  expect_private_web_log
   stop_worker
   check_rows_intact
-  expect_sql "$MF_ROWS_Q" "$SNAP_MF"
-  say "step $STEP: OK (opened; its tool and account lists are the baseline; every mail read answers mail_filter_unavailable, so the hidden mail does not reappear; a new draft is still saved; the revision, the counter rows and the cache row are byte-identical; no schema definition changed)"
+  expect_sql "$SECRETS_Q" "$SNAP_SECRETS"
+  expect_sql "$CLASSIFY_Q" "$CLASSIFY_ROWS"      # the verdict cache is read back: the model is not asked again
+  expect_sql "$WITHHELD_Q" "$WITHHELD_ROWS"      # the count of withheld messages goes on: the filter runs
+  expect_sql "$WEB_ROWS_Q" "$SNAP_WEB"
+  expect_sql "$WEB_AUDIT_Q" "$SNAP_AUDIT"
+  say "step $STEP: OK (opened; tools, instructions and account list are the baseline, a web tool call is refused, the mail filter still applies (the model is not asked again), the panel's pages answer 200 and Activity shows the web call; the revision, the sealed key, the web counters and the audit row are byte-identical; no schema definition changed)"
+
+  # --- 4/5, continued: the previous code CHANGES the settings ------------------------------------------------------------
+  STEP="4/5 ($PREVIOUS_LABEL edits the settings)"
+  start_worker previous-edit "$PREV" driven
+  rpc /__rehearsal/edit "{\"apply\":true,\"edit\":{\"kind\":\"tool.set\",\"base\":\"$TOOL_HIDDEN\",\"hidden\":true}}"
+  expect_jget direction narrow "$PREVIOUS_LABEL's own change (hide $TOOL_HIDDEN)"
+  expect_jget result.rev 2 "$PREVIOUS_LABEL could not apply a change over a document with a web section"
+  mcp_list
+  TOOLS_EDITED="$BODY"
+  [ "$(tool_names "$TOOLS_EDITED")" = "$(without_word "$(tool_names "$TOOLS_BASE")" "$TOOL_HIDDEN")" ] || fail "$PREVIOUS_LABEL's change did not apply: $(tool_names "$TOOLS_EDITED")"
+  rpc /__rehearsal/rows '{}'
+  [ "$(web_section_of "$(jget "$BODY" settings.doc)")" = "$WEB_STORED" ] || fail "$PREVIOUS_LABEL's change did not keep the web section verbatim"
+  rpc /__rehearsal/edit '{"edit":{"kind":"undo","rev":1}}'
+  expect_jget direction widen "$PREVIOUS_LABEL's plan of an undo that would remove the web section"
+  rpc /__rehearsal/forget '{}'
+  expect_jget deleted 0 "$PREVIOUS_LABEL's 'forget unused secrets'"
+  open_panel
+  expect_page /owner/changes "$PREVIOUS_LABEL's owner panel after its change"
+  expect_page /owner/tools "$PREVIOUS_LABEL's owner panel after its change"
+  expect_private_log
+  expect_private_web_log
+  stop_worker
+  expect_sql "$SECRETS_Q" "$SNAP_SECRETS"
+  expect_sql "$WEB_ROWS_Q" "$SNAP_WEB"
+  expect_sql "$WEB_AUDIT_Q" "$SNAP_AUDIT"
+  expect_sql "$SCHEMA_Q" "$SNAP_SCHEMA"
+  SNAP_REVS="$(sql "$REVS_Q")"
+  say "step $STEP: OK (its own planner and apply hid $TOOL_HIDDEN and kept the web section verbatim; an undo that would drop it is judged widening; no secret was forgotten)"
 
   # --- 5/5: roll forward again -------------------------------------------------------------------------------------------
   STEP="5/5 ($CURRENT_LABEL reopens the store: roll forward again)"
   start_worker current-again "$CURRENT_TREE" driven
   check_reads
+  expect_web_listed "$TOOLS_EDITED" "$CURRENT_LABEL after the rollback"
+  expect_web_call "$CURRENT_LABEL's web call after the roll-forward"
   mcp_call mail_search '{"folder":"inbox"}'
   expect_filtered_mail "$CURRENT_LABEL's mail read after the roll-forward"
-  mcp_call mail_get "{\"id\":\"$RULE_ID\"}"
-  case "$ANSWER" in "ERROR "*not_found*) ;; *) fail "after the roll-forward the hidden message is not answered as missing: $(clip "$ANSWER" 400)" ;; esac
+  open_panel
+  expect_page /owner/web-tools "$CURRENT_LABEL's owner panel"
+  case "$BODY" in *"$WEB_NAME"*"$WEB_HOST"* | *"$WEB_HOST"*"$WEB_NAME"*) ;; *) fail "$CURRENT_LABEL's Web tools page does not list the stored tool" ;; esac
   expect_private_log
+  expect_private_web_log
   expect_filter_logged
   stop_worker
   check_rows_intact
+  expect_sql "$SECRETS_Q" "$SNAP_SECRETS"
   expect_sql "$CLASSIFY_Q" "$CLASSIFY_ROWS"
-  say "step $STEP: OK (the filter applies again from the same rows; the model was not asked again)"
+  expect_sql "$WEB_USED_Q" "$(web_used 3)"
+  say "step $STEP: OK (the web tools are back beside $PREVIOUS_LABEL's change, the same sealed key opens, the counters go on from 2; the filter applies)"
 
   STEP="end"
   if [ "$HAD_DOT_WRANGLER" = 0 ] && [ -e "$ROOT/.wrangler" ]; then fail "wrangler created $ROOT/.wrangler"; fi

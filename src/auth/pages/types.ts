@@ -60,7 +60,7 @@ export interface LinkedAccountView {
  * module. The account editor (/owner/account), the tool and preset editors (/owner/tool, /owner/preset) and the confirm page
  * of a change are shown under the section they belong to.
  */
-export type OwnerSection = 'overview' | 'accounts' | 'apps' | 'policy' | 'tools' | 'mail-filter' | 'changes' | 'activity' | 'security';
+export type OwnerSection = 'overview' | 'accounts' | 'apps' | 'policy' | 'tools' | 'web-tools' | 'mail-filter' | 'changes' | 'activity' | 'security';
 
 /**
  * Whether the mail filter hides anything of one account's mail: 'on' (it does), 'off' (no filter applies), 'unreadable' (the
@@ -474,6 +474,10 @@ export interface PlanView extends OwnerFrame {
   removal?: { provider: ProviderKind | null } | null;
   /** S3: a tool or preset change: what Claude will see afterwards (the planned state). Absent or null: not a tools change. */
   preview?: ToolPlanPreview | null;
+  /** S4: a web tool change: what will be sent where and what Claude will read (the planned state). Absent or null: not one. */
+  web?: WebPlanPreview | null;
+  /** S4: the label of the field that asks for a secret again (absent: 'Client secret'). */
+  secretLabel?: string;
 }
 
 /** A change that cannot be made: the reasons in plain words. */
@@ -804,3 +808,148 @@ export interface MailFilterPageView extends OwnerFrame {
 // and the answer of POST /owner/mail-filter/test (fields account, from, subject, text). Its changes are settings forms
 // (edits mf-rule-add, mf-rule-remove, mf-mode, mf-category, mf-ai, mf-own, mf-defaults, mf-global, mf-off; fields in
 // src/auth/mail-filter-form.ts).
+
+// ---------------------------------------------------------------------------------------------
+// S4: web tools (the Web tools page, the editor, the test box, the confirm page's preview)
+//
+// Every string the owner typed (a name, a description, an address, a header) and everything a web service answered is
+// untrusted text to the renderer. A stored key is in NO view: only whether one is stored.
+
+/** Whether the key a web tool sends is stored: 'none' = the tool sends no key. */
+export type WebKeyState = 'none' | 'stored' | 'missing' | 'unavailable';
+
+export interface WebToolRowView {
+  id: string;
+  name: string;
+  description: string;
+  host: string;
+  method: string;
+  effect: 'read' | 'change';
+  enabled: boolean;
+  /** Calls charged today (null: the counters could not be read). */
+  used: number | null;
+  /** The tool's own daily limit (null: none). */
+  limit: number | null;
+  key: WebKeyState;
+}
+
+export interface WebToolsPageView extends OwnerFrame {
+  /** null: the settings could not be read. */
+  tools: readonly WebToolRowView[] | null;
+  /** The stored web tool settings cannot be read: no web tool is listed to Claude. */
+  failClosed: boolean;
+  problems: readonly string[];
+  settingsOff: boolean;
+  /** Stored tools this version switched off (they can be removed here). */
+  dropped: readonly { id: string; name: string }[];
+  /** Today's calls of all web tools together and the limit on them (null: unknown / no limit). */
+  totalUsed: number | null;
+  totalLimit: number | null;
+  /** LINKED_TOKEN_KEY is missing or too weak, so no key can be stored. */
+  tokenKeyMissing?: boolean;
+}
+
+/** One row of the editor: what Claude may put at one placeholder. Text fields as typed. */
+export interface WebArgRowView {
+  key: string;
+  type: 'text' | 'choice' | 'integer' | 'number' | 'boolean';
+  required: boolean;
+  /** A placeholder in the address path is always required. */
+  requiredFixed: boolean;
+  description: string;
+  maxLength: string;
+  format: string;
+  /** One per line. */
+  choices: string;
+  min: string;
+  max: string;
+}
+
+/** The editor's fields, as strings exactly as the form holds them. */
+export interface WebToolFormView {
+  id: string;
+  isNew: boolean;
+  name: string;
+  description: string;
+  method: string;
+  /** 'read' | 'change'; '' = the method's usual choice. */
+  effect: string;
+  url: string;
+  body: string;
+  headers: readonly { name: string; value: string }[];
+  args: readonly WebArgRowView[];
+  authKind: string;
+  authUsername: string;
+  authHeader: string;
+  authQuery: string;
+  dailyLimit: string;
+  perMinute: string;
+  maxChars: string;
+  enabled: boolean;
+}
+
+/** The answer of one test run, for the owner only. */
+export interface WebTestResultView {
+  /** 'answer': the service answered; 'refused': the call was not made or got no usable answer. */
+  outcome: 'answer' | 'refused';
+  /** The HTTP status (null when there is none). */
+  status: number | null;
+  ms: number;
+  /** A plain sentence (what happened). */
+  headline: string;
+  /** The answer as Claude would get it (the result's JSON text), or ''. */
+  answer: string;
+}
+
+export interface WebToolEditView extends OwnerFrame {
+  /** null: the tool is unknown or the settings could not be read. */
+  form: WebToolFormView | null;
+  key: WebKeyState;
+  /** Problems by form field (see src/auth/web-tools-form.ts WEB_FIELDS); shown beside the field. */
+  errors: Readonly<Record<string, readonly string[]>>;
+  /** Reasons that belong to no one field; shown above the form. */
+  reasons: readonly string[];
+  /** A refused or incomplete form shown again with what was typed. */
+  refused: boolean;
+  failClosed: boolean;
+  problems: readonly string[];
+  settingsOff: boolean;
+  /** The SAVED tool as the test box runs it; null for a new tool (nothing to test yet). */
+  test: WebTestView | null;
+  /** LINKED_TOKEN_KEY is missing or too weak, so no key can be stored. */
+  tokenKeyMissing?: boolean;
+}
+
+export interface WebTestView {
+  id: string;
+  name: string;
+  host: string;
+  enabled: boolean;
+  effect: 'read' | 'change';
+  args: readonly { key: string; type: WebArgRowView['type']; required: boolean; description: string; choices: readonly string[]; value: string }[];
+  result: WebTestResultView | null;
+  reasons: readonly string[];
+}
+
+/** What the confirm page of a web tool change shows beside the lines. */
+export interface WebPlanPreview {
+  heading: string;
+  note: string;
+  /** null: the change removes the tool or cannot be previewed. */
+  request: null | {
+    host: string;
+    method: string;
+    /** The whole address as a template, with {placeholders}; never a key. */
+    address: string;
+    /** 'Name: value' lines of the fixed headers. */
+    headers: readonly string[];
+    body: string | null;
+    /** How the key is sent, in words. */
+    auth: string;
+    /** What happens to the key with this change, in words ('' = nothing to say). */
+    keyNote: string;
+    enabled: boolean;
+    limits: string;
+  };
+  claude: ToolPreviewView | null;
+}

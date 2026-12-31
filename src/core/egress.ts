@@ -3,11 +3,14 @@
 // every validation below always runs.
 import { connect as socketConnect } from 'cloudflare:sockets';
 import type { Config } from './config';
+import { htmlToSafeFullText, sanitizeBodyText } from './content';
 import type { Env } from './env';
 import { BridgeError } from './errors';
 import { withRetry } from './retry';
-import { appClientSecret, basicAuthorization } from './secrets';
+import { checkWebHost, webHeaderNameProblem } from './owner-host';
+import { appClientSecret, basicAuthorization, webToolKey } from './secrets';
 import type { ByteTransport } from './transport';
+import type { WebAuth, WebMethod } from '../settings/web-doc';
 
 export type TcpService = 'imap' | 'smtp';
 
@@ -533,4 +536,325 @@ function buildEgress(env: Env, cfg: Config, impl?: EgressImpl): Egress {
   }
 
   return { openTcp, davFetch, linkedFetch };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Web tools (S4): one HTTPS request to the host of an owner-defined tool, with that tool's stored key. A member of its own
+// (AppDeps.webEgress): no connector, category or `Egress` decorator can hold it. What it enforces, whatever its caller did:
+//   R1  https on port 443 at exactly the definition's host; the built URL parses to itself (no port, userinfo or fragment,
+//       no segment added or removed by normalization);
+//   R2/R3 the host rule and the deny list of src/core/owner-host.ts, the gateway's own name included, at send time;
+//   R4  a redirect is refused, never followed, and its target is not reported;
+//   R5  the five methods, a body only with POST, PUT and PATCH; R6 only allowed header names, printable values;
+//   R7  the key is read (webToolKey, bound to tool id and host) and attached LAST, after everything else validated;
+//   R8  the answer leaves as safe text without the key in any plain re-encoding of it, scrubbed as received AND again after the
+//       conversion (which decodes entities and drops tags and invisible characters); no error carries anything of request or answer;
+//   R9  `no-store`, at most 15 s in all, one attempt.
+// Private and metadata addresses: a Worker cannot see what a name resolves to; Cloudflare's network refuses those targets.
+
+/** One request of a web tool, built by src/gateway/web-tools/request.ts from the stored definition. */
+export interface WebHttpRequest {
+  /** The stored tool's id, host and how its key is sent. The host and the id also select the key. */
+  tool: { readonly id: string; readonly host: string; readonly auth: WebAuth };
+  method: WebMethod;
+  /** Path plus optional query, already percent-encoded. A `query` key is added by the egress. */
+  path: string;
+  /** Without the key and without a content type (the egress adds both). */
+  headers: Readonly<Record<string, string>>;
+  /** Serialized JSON (POST, PUT, PATCH), or null. */
+  body: string | null;
+  /** At most WEB_TIMEOUT_MS and WEB_RESPONSE_MAX_BYTES. */
+  timeoutMs: number; maxResponseBytes: number;
+}
+
+export interface WebHttpResponse {
+  status: number;
+  /** The media type, lower case and without parameters; null when absent or malformed. */
+  contentType: string | null;
+  /** The decoded answer as safe text (HTML converted, anything else as body text), not cut to the tool's `maxChars`, and
+   *  scrubbed of the key before and after that conversion; '' when `bodyProblem` is set. */
+  text: string;
+  /** More than `maxResponseBytes` were offered: `text` is the start only. */
+  cut: boolean;
+  /** `type`: not a text type, so not read; `timeout` / `network`: the status arrived, the body did not. */
+  bodyProblem: null | 'type' | 'timeout' | 'network';
+}
+
+/**
+ * Throws BridgeError: internal for a request that breaks a rule above, disabled{web_host_refused | web_key_missing}, and
+ * internal{state_unavailable} when the key cannot be read; in all these cases NOTHING was sent. upstream_unavailable{timeout |
+ * network | redirect_rejected} means the request may have reached the service.
+ */
+export interface WebEgress { send(req: WebHttpRequest): Promise<WebHttpResponse> }
+
+export const WEB_TIMEOUT_MS = 15_000;
+export const WEB_RESPONSE_MAX_BYTES = 256 * 1024;
+/** The longest path with query, and the largest body, a web tool request may have (before a query key is added). */
+export const WEB_PATH_MAX_CHARS = 8_190;
+export const WEB_BODY_MAX_BYTES = 128 * 1024;
+/** What replaces the key where a service echoes it. */
+export const WEB_KEY_REMOVED = '[key removed]';
+
+const WEB_SEND_METHODS: ReadonlySet<string> = new Set<WebMethod>(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
+const WEB_SEND_BODY_METHODS: ReadonlySet<string> = new Set<WebMethod>(['POST', 'PUT', 'PATCH']);
+const WEB_TOOL_ID = /^w_[a-z0-9]{10}$/;
+/** Printable ASCII, the only header values a web tool sends. */
+const WEB_HEADER_VALUE = /^[ -~]{0,2048}$/;
+const WEB_BASIC_USER = /^[!-9;-~]{1,256}$/;
+/** No control character or lone surrogate, so it can be percent-encoded. */
+const WEB_QUERY_NAME = /^[^\p{Cc}\p{Cs}]{1,100}$/u;
+const WEB_MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,99}$/;
+const WEB_TEXT_TYPE = /^(?:text\/.+|application\/(?:json|xml|[^/]+\+json|[^/]+\+xml))$/;
+const WEB_HTML_TYPE = /^(?:text\/html|application\/xhtml\+xml)$/;
+/** A zero-width space in any spelling HTML has for it. The converter would make a space of it, which would leave a key split
+ *  by one readable; it is removed before the conversion, as from every other text. */
+const WEB_ZERO_WIDTH_SPACE = new RegExp(`${String.fromCodePoint(0x200b)}|&#0*8203(?![0-9]);?|&#x0*200b(?![0-9a-f]);?|&(?:ZeroWidthSpace|Negative(?:Medium|Thick|Thin|VeryThin)Space);`, 'gi');
+const WEB_CHARSET =/;\s*charset\s*=\s*"?([a-z0-9_:.-]{1,40})/i;
+
+/** Percent-encodes everything outside RFC 3986 unreserved. `s` must be well-formed. */
+function webEncode(s: string): string {
+  return encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+/** The URL of `path` at `host`, or null unless it parses to exactly what was written (R1). */
+function webUrl(host: string, path: string): string | null {
+  const raw = `https://${host}${path}`;
+  try {
+    const u = new URL(raw);
+    const same = u.href === raw && u.protocol === 'https:' && u.hostname === host && u.port === '' && u.username === '' && u.password === '' && u.hash === ''
+      && u.pathname.split('/').length === (path.split('?', 1)[0] ?? '').split('/').length;
+    return same ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the query of `path` has a pair called `name`, however it is encoded. */
+function webQueryHas(path: string, name: string): boolean {
+  const at = path.indexOf('?');
+  return at >= 0 && new URLSearchParams(path.slice(at + 1)).has(name);
+}
+
+function base64OfBytes(b: Uint8Array): string {
+  let bin = '';
+  for (const x of b) bin += String.fromCharCode(x);
+  return btoa(bin);
+}
+
+/**
+ * The forms in which an echo may carry the key (R8), longest first: as sent, percent-encoded, JSON- and HTML-escaped, base64
+ * (standard and url-safe, whole or inside a longer encoded text at any of the three alignments) and the Basic credentials.
+ * A service that transforms it otherwise defeats this; it already has the key.
+ */
+function webKeyForms(key: string, username: string | null): string[] {
+  const forms = new Set<string>([key, encodeURI(key), encodeURIComponent(key), webEncode(key)]);
+  const json = JSON.stringify(key).slice(1, -1);
+  const unicode = (s: string, chars: RegExp): string => s.replace(chars, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  forms.add(json);
+  forms.add(json.replace(/[/]/g, '\\/'));
+  forms.add(unicode(json, /[<>&]/g));
+  forms.add(unicode(json, /[<>&'=]/g));
+  forms.add(unicode(key.replace(/\\/g, '\\\\'), /["<>&'+`]/g));
+  const html = key.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  forms.add(html);
+  forms.add(html.replace(/"/g, '&quot;'));
+  for (const quote of ['&#39;', '&#x27;', '&#039;', '&apos;']) {
+    forms.add(html.replace(/"/g, '&quot;').replace(/'/g, quote));
+    forms.add(html.replace(/"/g, '&#34;').replace(/'/g, quote));
+  }
+  const bytes = new TextEncoder().encode(key);
+  const encoded: string[] = [];
+  for (const [shift, skip] of [[0, 0], [1, 2], [2, 3]] as const) {
+    const padded = new Uint8Array(shift + bytes.byteLength);
+    padded.set(bytes, shift);
+    // Only the characters whose six bits all come from the key: what surrounds it cannot change them.
+    encoded.push(base64OfBytes(padded).slice(skip, Math.floor((8 * padded.byteLength) / 6)));
+  }
+  encoded.push(base64OfBytes(bytes));
+  if (username !== null) {
+    const basic = base64OfBytes(new TextEncoder().encode(`${username}:${key}`));
+    encoded.push(basic, basic.replace(/=+$/, ''));
+  }
+  for (const e of encoded) {
+    forms.add(e);
+    forms.add(e.replace(/\+/g, '-').replace(/[/]/g, '_'));
+  }
+  return [...forms].sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Removes the key from an answer. With `cut` (the text stops in the middle of the answer) a beginning of any form at the very
+ * end goes too. Case is ignored: percent escapes and some echoes differ in it.
+ */
+function webScrubber(key: string, username: string | null): (text: string, cut: boolean) => string {
+  const forms = webKeyForms(key, username);
+  const any = new RegExp(forms.map((f) => f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'gi');
+  return (text, cut) => {
+    const out = text.replace(any, () => WEB_KEY_REMOVED);
+    if (!cut || out === '') return out;
+    const last = out.slice(-1).toLowerCase();
+    let drop = 0;
+    for (const f of forms) {
+      const low = f.toLowerCase();
+      for (let n = Math.min(low.length - 1, out.length); n > drop; n -= 1) {
+        if (low[n - 1] === last && out.slice(-n).toLowerCase() === low.slice(0, n)) {
+          drop = n;
+          break;
+        }
+      }
+    }
+    return drop === 0 ? out : out.slice(0, -drop);
+  };
+}
+
+/** Reads at most `maxBytes` as text; `aborted` rejects when the time is up. Nothing is thrown: a failure is `failed`. */
+async function readWebText(res: Response, maxBytes: number, charset: string, aborted: Promise<never>): Promise<{ text: string; cut: boolean; failed: boolean }> {
+  if (res.body === null) return { text: '', cut: false, failed: false };
+  let decoder: TextDecoder;
+  try {
+    decoder = new TextDecoder(charset);
+  } catch {
+    decoder = new TextDecoder('utf-8');
+  }
+  const reader = res.body.getReader();
+  let total = 0;
+  let text = '';
+  try {
+    for (;;) {
+      const { done, value } = await Promise.race([reader.read(), aborted]);
+      if (done) return { text: text + decoder.decode(), cut: false, failed: false };
+      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value as ArrayBuffer);
+      const room = maxBytes - total;
+      total += chunk.byteLength;
+      if (chunk.byteLength > room) {
+        reader.cancel().catch(() => undefined);
+        // The decoder is not flushed: a character split by the cut is left out.
+        return { text: text + decoder.decode(chunk.subarray(0, room), { stream: true }), cut: true, failed: false };
+      }
+      text += decoder.decode(chunk, { stream: true });
+    }
+  } catch {
+    reader.cancel().catch(() => undefined);
+    return { text: '', cut: false, failed: true };
+  }
+}
+
+/** Test-only replacement for the final I/O call (never passed by production code). */
+export type WebEgressImpl = { fetch?: typeof fetch };
+
+// Declared under another name for the reason given at createEgress.
+export const createWebEgress: (env: Env, cfg: Config, impl?: WebEgressImpl) => WebEgress = buildWebEgress;
+
+function buildWebEgress(env: Env, cfg: Config, impl?: WebEgressImpl): WebEgress {
+  const fetchImpl: typeof fetch = impl?.fetch ?? ((input, init) => fetch(input, init));
+
+  /** Everything of a request that is checked before the key is read; internal or disabled when a rule is broken. */
+  function checked(req: WebHttpRequest): { url: string; headers: Headers } {
+    if (req === null || typeof req !== 'object' || req.tool === null || typeof req.tool !== 'object') throw new BridgeError('internal');
+    const { id, host, auth } = req.tool;
+    if (typeof id !== 'string' || !WEB_TOOL_ID.test(id) || typeof host !== 'string') throw new BridgeError('internal');
+    if (checkWebHost(host, cfg.hostname) !== null) throw new BridgeError('disabled', { reason: 'web_host_refused' });
+    if (!WEB_SEND_METHODS.has(req.method)) throw new BridgeError('internal');
+    if (!Number.isFinite(req.timeoutMs) || req.timeoutMs <= 0 || req.timeoutMs > WEB_TIMEOUT_MS
+      || !Number.isFinite(req.maxResponseBytes) || req.maxResponseBytes <= 0 || req.maxResponseBytes > WEB_RESPONSE_MAX_BYTES) {
+      throw new BridgeError('internal');
+    }
+    if (typeof req.path !== 'string' || req.path.length > WEB_PATH_MAX_CHARS || !LINKED_PATH_RE.test(req.path)) throw new BridgeError('internal');
+    const url = webUrl(host, req.path);
+    if (url === null) throw new BridgeError('internal');
+    if (req.body !== null && (typeof req.body !== 'string' || !WEB_SEND_BODY_METHODS.has(req.method)
+      || new TextEncoder().encode(req.body).byteLength > WEB_BODY_MAX_BYTES)) {
+      throw new BridgeError('internal');
+    }
+    const headers = new Headers();
+    if (req.headers === null || typeof req.headers !== 'object') throw new BridgeError('internal');
+    for (const [name, value] of Object.entries(req.headers)) {
+      if (webHeaderNameProblem(name) !== null || headers.has(name) || typeof value !== 'string' || !WEB_HEADER_VALUE.test(value)) throw new BridgeError('internal');
+      headers.set(name, value);
+    }
+    if (!headers.has('Accept')) headers.set('Accept', 'application/json, text/*;q=0.9, */*;q=0.1');
+    headers.set('User-Agent', USER_AGENT);
+    if (req.body !== null) headers.set('Content-Type', 'application/json');
+    if (auth === null || typeof auth !== 'object') throw new BridgeError('internal');
+    switch (auth.kind) {
+      case 'none':
+      case 'bearer':
+        break;
+      case 'basic':
+        if (typeof auth.username !== 'string' || !WEB_BASIC_USER.test(auth.username)) throw new BridgeError('internal');
+        break;
+      case 'header':
+        if (webHeaderNameProblem(auth.name) !== null || headers.has(auth.name)) throw new BridgeError('internal');
+        break;
+      case 'query':
+        if (typeof auth.name !== 'string' || !WEB_QUERY_NAME.test(auth.name) || webQueryHas(req.path, auth.name)) throw new BridgeError('internal');
+        break;
+      default:
+        throw new BridgeError('internal');
+    }
+    return { url, headers };
+  }
+
+  async function send(req: WebHttpRequest): Promise<WebHttpResponse> {
+    // 1. Validate everything before the key is read.
+    const { url: bare, headers } = checked(req);
+    let url = bare;
+    // 2. Only after validation: the key of this tool at this host, attached to this request and nothing else.
+    const { id, host, auth } = req.tool;
+    let scrub = (text: string, _cut: boolean): string => text;
+    if (auth.kind !== 'none') {
+      const key = await webToolKey(env, { id, host });
+      if (key === null) throw new BridgeError('disabled', { reason: 'web_key_missing' });
+      if (auth.kind === 'bearer') headers.set('Authorization', `Bearer ${key}`);
+      else if (auth.kind === 'basic') headers.set('Authorization', `Basic ${base64OfBytes(new TextEncoder().encode(`${auth.username}:${key}`))}`);
+      else if (auth.kind === 'header') headers.set(auth.name, key);
+      else {
+        const keyed = webUrl(host, `${req.path}${req.path.includes('?') ? '&' : '?'}${webEncode(auth.name)}=${webEncode(key)}`);
+        if (keyed === null) throw new BridgeError('internal');
+        url = keyed;
+      }
+      scrub = webScrubber(key, auth.kind === 'basic' ? auth.username : null);
+    }
+
+    // 3. One attempt. The deadline covers the headers and the body.
+    const controller = new AbortController();
+    const aborted = new Promise<never>((_resolve, reject) => {
+      controller.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    });
+    aborted.catch(() => undefined);
+    const timer = setTimeout(() => controller.abort(), req.timeoutMs);
+    try {
+      let res: Response;
+      try {
+        res = await Promise.race([fetchImpl(url, {
+          method: req.method, headers, ...(req.body !== null ? { body: req.body } : {}), redirect: 'manual', cache: 'no-store', signal: controller.signal,
+        }), aborted]);
+      } catch {
+        // Never the cause: a runtime's message could quote the URL, and with it a query key.
+        throw new BridgeError('upstream_unavailable', { reason: controller.signal.aborted ? 'timeout' : 'network' });
+      }
+      if (res.status === 0 || (res.status >= 300 && res.status < 400)) {
+        res.body?.cancel().catch(() => undefined);
+        throw new BridgeError('upstream_unavailable', { reason: 'redirect_rejected' });
+      }
+      const rawType = scrub(res.headers.get('content-type') ?? '', false);
+      const type = (rawType.split(';', 1)[0] ?? '').trim().toLowerCase();
+      const contentType = WEB_MEDIA_TYPE.test(type) ? type : null;
+      const isText = contentType !== null && WEB_TEXT_TYPE.test(contentType);
+      // Anything but text is not read: only whether there is a body at all.
+      const read = await readWebText(res, isText ? req.maxResponseBytes : 0, WEB_CHARSET.exec(rawType)?.[1] ?? 'utf-8', aborted);
+      const answer = (text: string, cut: boolean, bodyProblem: WebHttpResponse['bodyProblem']): WebHttpResponse =>
+        ({ status: res.status, contentType, text, cut, bodyProblem });
+      if (read.failed) return answer('', false, controller.signal.aborted ? 'timeout' : 'network');
+      if (!isText) return answer('', false, read.cut ? 'type' : null);
+      // R8, twice: the conversion can rebuild a key the first pass could not see (`&#43;`, `<wbr>`, a zero-width character).
+      const raw = scrub(read.text, read.cut);
+      const safe = WEB_HTML_TYPE.test(contentType) ? htmlToSafeFullText(raw.replace(WEB_ZERO_WIDTH_SPACE, '')).clean : sanitizeBodyText(raw);
+      return answer(scrub(safe, read.cut), read.cut, null);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return { send };
 }

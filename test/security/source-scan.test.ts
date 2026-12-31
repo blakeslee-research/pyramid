@@ -129,6 +129,8 @@ export function scanFile(file: string, src: string): Violation[] {
   v.push(...matchAll(file, code, /\bXMLHttpRequest\b|\bnew\s+WebSocket\s*\(|\bEventSource\b|\bsendBeacon\b/g, 'alternative network API'));
   // §10.3: nothing calls createEgress( with a third argument (production code never passes impl).
   v.push(...matchAll(file, code, /createEgress\([^()]*,[^()]*,/g, 'createEgress( with a third argument'));
+  // S4: the same for createWebEgress, whose third argument (`impl`) is the fake web service of the tests.
+  v.push(...matchAll(file, code, /createWebEgress\([^()]*,[^()]*,/g, 'createWebEgress( with a third argument'));
   // §10.3: console. only in log.ts.
   if (file !== 'src/core/log.ts') v.push(...matchAll(file, code, /(?<![\w.$])console\s*[.[]/g, 'console. outside log.ts'));
   // §10.3, SEC-21 (rule agreed with the IMAP worker): a match of /(?<!UID )EXPUNGE/ is allowed only in
@@ -447,6 +449,11 @@ describe('the scanner itself (precision)', () => {
     expect(rules('src/app.ts', 'createEgress(env, cfg, impl)')).toContain('createEgress( with a third argument');
     expect(rules('src/app.ts', 'egress: createEgress(env, cfg), now')).toEqual([]);
     expect(rules('src/core/egress.ts', 'export const createEgress: (env: Env, cfg: Config, impl?: EgressImpl) => Egress = buildEgress;')).toEqual([]);
+    // S4: the web egress takes the same rule.
+    expect(rules('src/app.ts', 'createWebEgress(env, cfg, { fetch: f })')).toContain('createWebEgress( with a third argument');
+    expect(rules('src/app.ts', 'createWebEgress(env, cfg, impl)')).toContain('createWebEgress( with a third argument');
+    expect(rules('src/app.ts', 'webEgress: createWebEgress(env, cfg), now')).toEqual([]);
+    expect(rules('src/core/egress.ts', 'export const createWebEgress: (env: Env, cfg: Config, impl?: WebEgressImpl) => WebEgress = buildWebEgress;')).toEqual([]);
   });
 
   it('console., EXPUNGE, remember: and allowlist writes', () => {
@@ -1598,6 +1605,11 @@ export interface FunctionPin { readonly definedIn: string; readonly callers: rea
  *  - sealPanelSecret: seals a panel-entered secret: only the settings store, inside applyChange.
  *  - applyChange, forgetUnusedSecrets: the settings writers: only the owner panel's routes (src/auth/owner.ts), which hold the
  *    session, CSRF and action-token checks. The store verifies the passkey step-up itself.
+ *  - createWebEgress (S4): builds what sends the owner's web tools; only the composition root (src/app.ts).
+ *  - webToolKey (S4): opens a web tool's key (inside the broker): only the web egress, which attaches it last.
+ *  - runWebTool (S4): runs a web tool with its stored key: only the MCP registration (register.ts) and the panel's test button,
+ *    which holds the session, CSRF and action-token checks.
+ *    sealWebToolKey: seals a key typed on the panel: only the settings store, inside applyChange.
  *  - revokeStoredLink: signs an account out at the provider: only the panel's account removal.
  *  - openRestVault: opens a REST mail account's token vault for one call: only the call context's openRestMailVault, which resolves
  *    the binding and the app and computes the call's abilities first.
@@ -1607,11 +1619,15 @@ export interface FunctionPin { readonly definedIn: string; readonly callers: rea
 export const FUNCTION_PINS: Readonly<Record<string, FunctionPin>> = {
   appClientSecret: { definedIn: 'src/core/secrets.ts', callers: ['src/core/egress.ts'] },
   applyChange: { definedIn: 'src/settings/store.ts', callers: ['src/auth/owner.ts'] },
+  createWebEgress: { definedIn: 'src/core/egress.ts', callers: ['src/app.ts'] },
   forgetUnusedSecrets: { definedIn: 'src/settings/store.ts', callers: ['src/auth/owner.ts'] },
   openRestMailVault: { definedIn: 'src/gateway/call-context.ts', callers: ['src/categories/mail/entry.ts'] },
   openRestVault: { definedIn: 'src/gateway/oauth/access.ts', callers: ['src/gateway/call-context.ts'] },
   revokeStoredLink: { definedIn: 'src/gateway/oauth/access.ts', callers: ['src/auth/owner.ts'] },
+  runWebTool: { definedIn: 'src/gateway/web-tools/run.ts', callers: ['src/auth/web-tools-test.ts', 'src/gateway/web-tools/register.ts'] },
   sealPanelSecret: { definedIn: 'src/core/secrets.ts', callers: ['src/settings/store.ts'] },
+  sealWebToolKey: { definedIn: 'src/core/secrets.ts', callers: ['src/settings/store.ts'] },
+  webToolKey: { definedIn: 'src/core/secrets.ts', callers: ['src/core/egress.ts'] },
 };
 
 /** Whole-word references to a pinned function outside its defining file and its listed callers. */
@@ -1630,11 +1646,15 @@ describe('who may call the functions that seal, read, apply and revoke (S2)', ()
     expect(FUNCTION_PINS).toEqual({
       appClientSecret: { definedIn: 'src/core/secrets.ts', callers: ['src/core/egress.ts'] },
       applyChange: { definedIn: 'src/settings/store.ts', callers: ['src/auth/owner.ts'] },
+      createWebEgress: { definedIn: 'src/core/egress.ts', callers: ['src/app.ts'] },
       forgetUnusedSecrets: { definedIn: 'src/settings/store.ts', callers: ['src/auth/owner.ts'] },
       openRestMailVault: { definedIn: 'src/gateway/call-context.ts', callers: ['src/categories/mail/entry.ts'] },
       openRestVault: { definedIn: 'src/gateway/oauth/access.ts', callers: ['src/gateway/call-context.ts'] },
       revokeStoredLink: { definedIn: 'src/gateway/oauth/access.ts', callers: ['src/auth/owner.ts'] },
+      runWebTool: { definedIn: 'src/gateway/web-tools/run.ts', callers: ['src/auth/web-tools-test.ts', 'src/gateway/web-tools/register.ts'] },
       sealPanelSecret: { definedIn: 'src/core/secrets.ts', callers: ['src/settings/store.ts'] },
+      sealWebToolKey: { definedIn: 'src/core/secrets.ts', callers: ['src/settings/store.ts'] },
+      webToolKey: { definedIn: 'src/core/secrets.ts', callers: ['src/core/egress.ts'] },
     });
     for (const [name, pin] of Object.entries(FUNCTION_PINS)) {
       const own = stripSource(FILES.get(pin.definedIn)!).code;
@@ -1687,6 +1707,8 @@ describe('who may call the functions that seal, read, apply and revoke (S2)', ()
 //  2. Nothing outside src/auth/** imports src/auth/stepup.ts. ONE named exemption: src/settings/store.ts imports `verifyStepUp`
 //     (the passkey check, which applyChange runs for a widening change) and the type `StepUpProof` (applyChange's argument).
 //  3. src/gateway/rest-send.ts (the core-built sends for REST providers) is imported only by src/gateway/call-context.ts.
+//     S4: src/gateway/web-tools/run.ts (what sends a web tool's request) only by register.ts, the panel's test button and
+//     src/auth/owner.ts, which reads today's counters; FUNCTION_PINS keeps runWebTool itself from owner.ts.
 
 export const SETTINGS_STORE_FILE = 'src/settings/store.ts';
 export const SETTINGS_PLAN_FILE = 'src/settings/plan.ts';
@@ -1699,7 +1721,11 @@ export const SETTINGS_IMPORT_EXEMPTION = { file: 'src/mcp/handler.ts', module: S
 /** The one exemption of rule 2: this file may import exactly these names from the step-up module (`verifyStepUp` a value, `StepUpProof` a type). */
 export const STEPUP_IMPORT_EXEMPTION = { file: 'src/settings/store.ts', names: [{ name: 'StepUpProof', typeOnly: true }, { name: 'verifyStepUp', typeOnly: false }] } as const;
 /** Importer pins (any import form): module → the only files that may import it. */
-export const IMPORTER_PINS: Readonly<Record<string, readonly string[]>> = { [REST_SEND_FILE]: ['src/gateway/call-context.ts'] };
+export const WEB_RUN_FILE = 'src/gateway/web-tools/run.ts';
+export const IMPORTER_PINS: Readonly<Record<string, readonly string[]>> = {
+  [REST_SEND_FILE]: ['src/gateway/call-context.ts'],
+  [WEB_RUN_FILE]: ['src/auth/owner.ts', 'src/auth/web-tools-test.ts', 'src/gateway/web-tools/register.ts'],
+};
 
 /** Every module reference of `file` with its resolved target file (null for a package or an unresolvable specifier) and, for `from` forms, its names. */
 function importFacts(files: ReadonlyMap<string, string>, file: string, src: string): { target: string | null; spec: string | null; line: number; typeOnly: boolean; form: string; names: readonly ImportedName[] | null }[] {
@@ -1761,7 +1787,10 @@ describe('import boundaries of the settings store, the step-up module and the RE
   it('pins the named exemptions and the importer list', () => {
     expect(SETTINGS_IMPORT_EXEMPTION).toEqual({ file: 'src/mcp/handler.ts', module: 'src/settings/store.ts', names: ['loadSettings'] });
     expect(STEPUP_IMPORT_EXEMPTION).toEqual({ file: 'src/settings/store.ts', names: [{ name: 'StepUpProof', typeOnly: true }, { name: 'verifyStepUp', typeOnly: false }] });
-    expect(IMPORTER_PINS).toEqual({ 'src/gateway/rest-send.ts': ['src/gateway/call-context.ts'] });
+    expect(IMPORTER_PINS).toEqual({
+      'src/gateway/rest-send.ts': ['src/gateway/call-context.ts'],
+      'src/gateway/web-tools/run.ts': ['src/auth/owner.ts', 'src/auth/web-tools-test.ts', 'src/gateway/web-tools/register.ts'],
+    });
     expect([...SETTINGS_FREE_DIRS]).toEqual(['src/mcp/', 'src/categories/', 'src/connectors/', 'src/protocols/']);
   });
 
@@ -1865,6 +1894,18 @@ describe('import boundaries of the settings store, the step-up module and the RE
     expect(scanImporterPins('test/unit/gateway/rest-send.test.ts', "import { submitRest } from '../../../src/gateway/rest-send';", IMPORTER_PINS, files)).toEqual([]);
     expect(scanImporterPins('src/gateway/accounts.ts', "import { submitRest } from './rest-send';", { [REST_SEND_FILE]: ['src/gateway/accounts.ts'] }, files)).toEqual([]);
   });
+
+  it('S4: the web tool runner is imported only by its pinned files, and owner.ts may not name runWebTool', () => {
+    for (const [file, spec] of [['src/mcp/server.ts', '../gateway/web-tools/run'], ['src/gateway/tools.ts', './web-tools/run'], ['src/auth/front.ts', '../gateway/web-tools/run.ts']] as const) {
+      for (const src of [`import { runWebTool } from '${spec}';`, `export * from '${spec}';`, `const m = await import('${spec}');`]) {
+        expect(scanImporterPins(file, src).length, `${file}: ${src}`).toBe(1);
+      }
+    }
+    expect(scanImporterPins('src/auth/owner.ts', "import { readWebUsage } from '../gateway/web-tools/run';")).toEqual([]);
+    for (const src of ["import { runWebTool } from '../gateway/web-tools/run';", 'await runWebTool(tool, args, ctx);']) {
+      expect(scanFunctionCallers('src/auth/owner.ts', src).length, src).toBeGreaterThan(0);
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -1875,7 +1916,7 @@ describe('import boundaries of the settings store, the step-up module and the RE
 //  2. The `web-calls` and `web-minute` quota keys (S3 ships their grammar so the Durable Object accepts them one deploy before S4
 //     writes them, decision 108) are written by NOBODY in S3: the allow-list of files that may name them is EMPTY. The only
 //     exemption is the two files that DEFINE the grammar (src/state/state-keys.ts, src/core/state.ts: the validator and the
-//     key types); they hold no quota call.
+//     key types); they hold no quota call. S4 adds the one writer: the web tool runner (src/gateway/web-tools/run.ts).
 //  3. src/gateway/surface.ts (the pure tool-surface builder) imports no settings module but src/settings/tools-doc.ts, whose
 //     types and pure helpers it uses; it never reaches the planner, the store, the validator or the document types.
 //  4. Nothing outside src/auth/** imports src/auth/tools-form.ts (it turns the Tools page's forms into settings edits, so it
@@ -1898,8 +1939,11 @@ export function scanAuditQueryCallers(file: string, src: string, allowed: readon
   return namesInEitherDecoding(file, stripSource(src).noComments, [AUDIT_QUERY_METHOD], 'auditQuery named outside the owner panel (its one caller)');
 }
 
-/** THE (empty) allow-list of files that may name a web quota key in S3. S4 adds its writer here, in its own reviewed commit. */
-export const WEB_KEY_ALLOWED_FILES: readonly string[] = [];
+/**
+ * THE allow-list of files that may name a web quota key. S3 shipped the grammar with no writer (the list was empty); S4, the web
+ * tools, adds its one writer: the runner, which charges the limits before anything is sent and reads the counters for the panel.
+ */
+export const WEB_KEY_ALLOWED_FILES: readonly string[] = ['src/gateway/web-tools/run.ts'];
 /** The only exemption: the two files that define the grammar (the key validator, and the key types of BridgeStateApi). */
 export const WEB_KEY_DEFINITION_FILES: readonly string[] = ['src/state/state-keys.ts', 'src/core/state.ts'];
 /**
@@ -1914,7 +1958,7 @@ export function scanWebQuotaKeys(file: string, src: string, allowed: readonly st
   definitions: readonly string[] = WEB_KEY_DEFINITION_FILES): Violation[] {
   if (definitions.includes(file) || allowed.includes(file)) return [];
   const noComments = stripSource(src).noComments;
-  const rule = 'web quota key (web-calls, web-minute) named outside its definition files: nothing writes one in S3';
+  const rule = 'web quota key (web-calls, web-minute) named outside its definition files and the web tool runner';
   const [stripped, kept] = [decodeEscapes(noComments), decodeEscapes(noComments, { keepContinuations: true })]
     .map((t) => matchAll(file, t, new RegExp(WEB_KEY_SOURCE, 'g'), rule));
   return kept!.length > stripped!.length ? kept! : stripped!;
@@ -2033,17 +2077,17 @@ describe('auditQuery is named only by the owner panel (S3)', () => {
   });
 });
 
-describe('nothing writes a web quota key in S3: the allow-list is empty (decision 108)', () => {
-  it('holds for every file in src/, the allow-list is empty, and the only exemption is the two definition files', () => {
+describe('only the web tool runner writes a web quota key (S4; S3 shipped the grammar with no writer, decision 108)', () => {
+  it('holds for every file in src/, the one writer is the runner, and the only other exemption is the two definition files', () => {
     expect(runRule(FILES, (f, s) => scanWebQuotaKeys(f, s))).toEqual([]);
-    expect(WEB_KEY_ALLOWED_FILES).toEqual([]);
+    expect(WEB_KEY_ALLOWED_FILES).toEqual(['src/gateway/web-tools/run.ts']);
     expect([...WEB_KEY_DEFINITION_FILES]).toEqual(['src/state/state-keys.ts', 'src/core/state.ts']);
   });
 
-  it('is not vacuous: the definition files do name the keys, and they are the ONLY files that name them (without the exemption exactly they are flagged)', () => {
-    for (const f of WEB_KEY_DEFINITION_FILES) expect(scanWebQuotaKeys(f, FILES.get(f)!, [], []).length, f).toBeGreaterThan(0);
+  it('is not vacuous: the definition files and the runner name the keys, and they are the ONLY files that name them (without the exemptions exactly they are flagged)', () => {
+    for (const f of [...WEB_KEY_DEFINITION_FILES, ...WEB_KEY_ALLOWED_FILES]) expect(scanWebQuotaKeys(f, FILES.get(f)!, [], []).length, f).toBeGreaterThan(0);
     const naming = [...FILES].filter(([f, s]) => scanWebQuotaKeys(f, s, [], []).length > 0).map(([f]) => f).sort();
-    expect(naming).toEqual([...WEB_KEY_DEFINITION_FILES].sort());
+    expect(naming).toEqual([...WEB_KEY_DEFINITION_FILES, ...WEB_KEY_ALLOWED_FILES].sort());
     // The validator exports the names a writer would build the keys from; the Durable Object module reaches them only through isQuotaKey and isDailyQuotaKey.
     expect(stripSource(FILES.get('src/state/state-keys.ts')!).code).toMatch(/export const WEB_CALLS\b/);
     expect(stripSource(FILES.get('src/state/state-keys.ts')!).code).toMatch(/export const WEB_MINUTE\b/);
@@ -2070,10 +2114,49 @@ describe('nothing writes a web quota key in S3: the allow-list is empty (decisio
       "const a = 'web-search'; const b = 'web'; const c = 'web_calls'; const d = 'webcalls'; const e = 'web calls'; const f = 'mail-web-ok';", "const a = 'we' + 'b';",
       'const calls = 1; const minute = 2;',
     ]) expect(scanWebQuotaKeys('src/gateway/quotas.ts', src), src).toEqual([]);
-    // The empty list is the one place to allow a writer: an allowed file is accepted, any other is still flagged.
+    // The list is the one place to allow a writer: an allowed file is accepted, any other is still flagged.
     expect(scanWebQuotaKeys('src/gateway/web-quotas.ts', "await state.consumeQuota('web-calls@g', 1, 5, 'utc-day');", ['src/gateway/web-quotas.ts'])).toEqual([]);
     expect(scanWebQuotaKeys('src/gateway/other.ts', "await state.consumeQuota('web-calls@g', 1, 5, 'utc-day');", ['src/gateway/web-quotas.ts']).length).toBe(1);
     expect(scanWebQuotaKeys('src/gateway/web-quotas.ts', "await state.consumeQuota('web-calls@g', 1, 5, 'utc-day');").length).toBe(1);
+    expect(scanWebQuotaKeys('src/gateway/web-tools/run.ts', "await state.consumeQuota('web-calls@g', 1, 5, 'utc-day');")).toEqual([]);
+    for (const f of ['src/gateway/web-tools/register.ts', 'src/gateway/web-tools/request.ts', 'src/auth/web-tools-test.ts', 'src/core/egress.ts']) {
+      expect(scanWebQuotaKeys(f, "await state.consumeQuota('web-calls@g', 1, 5, 'utc-day');").length, f).toBe(1);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// S4 (PLAN 3b, R12). What sends a web tool's request is a member of the dependencies of its own, `webEgress`, so no tool,
+// connector or category can reach it by accident: only the composition root that builds it (src/app.ts), its declaration
+// (src/core/context.ts) and the runner that uses it may name it. The builder createWebEgress and the functions that seal and
+// open a tool's key are pinned with the other functions above (FUNCTION_PINS).
+
+export const WEB_EGRESS_MEMBER_FILES: readonly string[] = ['src/app.ts', 'src/core/context.ts', 'src/gateway/web-tools/run.ts'];
+
+export function scanWebEgressMember(file: string, src: string, allowed: readonly string[] = WEB_EGRESS_MEMBER_FILES): Violation[] {
+  if (allowed.includes(file)) return [];
+  return namesInEitherDecoding(file, stripSource(src).noComments, ['webEgress'], 'webEgress named outside the composition root and the web tool runner');
+}
+
+describe('only the web tool runner reaches the web egress (S4)', () => {
+  it('holds for every file in src/, and the pin is exact and not vacuous', () => {
+    expect(runRule(FILES, (f, s) => scanWebEgressMember(f, s))).toEqual([]);
+    expect(WEB_EGRESS_MEMBER_FILES).toEqual(['src/app.ts', 'src/core/context.ts', 'src/gateway/web-tools/run.ts']);
+    for (const f of WEB_EGRESS_MEMBER_FILES) expect(scanWebEgressMember(f, FILES.get(f)!, []).length, f).toBeGreaterThan(0);
+  });
+
+  it('flags every spelling of the member elsewhere, and nothing that only looks alike', () => {
+    for (const src of [
+      'await deps.webEgress.send(r);', 'await t.deps.webEgress!.send(r);', 'const { webEgress } = deps;', "await deps['webEgress'].send(r);",
+      'const e = deps?.webEgress;', "const k = 'webEgress' in deps;", 'await deps.web\\u0045gress.send(r);',
+    ]) {
+      for (const file of ['src/mcp/server.ts', 'src/gateway/tools.ts', 'src/gateway/web-tools/register.ts', 'src/auth/web-tools-test.ts', 'src/connectors/graph-mail/index.ts']) {
+        expect(scanWebEgressMember(file, src).length, `${file}: ${src}`).toBeGreaterThan(0);
+      }
+    }
+    for (const src of ['// deps.webEgress\nconst a = 1;', "import { createWebEgress } from './core/egress';", "const m = 'web_egress_missing';", 'const webEgressImpl = 1;']) {
+      expect(scanWebEgressMember('src/mcp/server.ts', src), src).toEqual([]);
+    }
   });
 });
 
@@ -2435,7 +2518,8 @@ describe('the server-message rule itself (precision)', () => {
       expect(naming.length).toBeGreaterThan(0);
       // D6b stage 1: src/gateway/tools.ts names the library for ONE type, `McpServer` (the parameter of registerCategoryTools);
       // it is a file the member bans of this rule apply to (a file naming the library), and it holds under them.
-      expect(naming.filter((f) => !f.startsWith('src/mcp/'))).toEqual(['src/gateway/tools.ts']);
+      // S4: src/gateway/web-tools/register.ts names it for the same one type, the parameter of registerWebTools.
+      expect(naming.filter((f) => !f.startsWith('src/mcp/'))).toEqual(['src/gateway/tools.ts', 'src/gateway/web-tools/register.ts']);
     });
   });
 
@@ -2715,13 +2799,14 @@ import { importClausesOf, moduleRefsOf, resolveModuleFile, type ImportedName } f
 // the function on only under the shapes above, nothing else.
 //
 // THE PIN: D6b stage 1 — the category tools (mail, calendar, contacts) are registered by src/gateway/tools.ts (registerCategoryTools),
-// the account tool by src/mcp/tools/account.ts: the two call files. src/mcp/tools/{mail,calendar,contacts}.ts register nothing any more.
+// the account tool by src/mcp/tools/account.ts. src/mcp/tools/{mail,calendar,contacts}.ts register nothing any more. S4 adds the
+// third call file: src/gateway/web-tools/register.ts, which registers the owner's web tools.
 
 /** The one file that defines `registerBridgeTool` and calls the library's `server.registerTool`. */
 export const REGISTER_DEFINITION_FILE = 'src/mcp/server.ts';
 /** The files that call `registerBridgeTool` today (one per tool category). Why each: it registers that category's tools. */
 export const REGISTER_CALL_FILES: readonly string[] = [
-  'src/gateway/tools.ts', 'src/mcp/tools/account.ts',
+  'src/gateway/tools.ts', 'src/gateway/web-tools/register.ts', 'src/mcp/tools/account.ts',
 ];
 /** Files that may import src/mcp/server with a value import: the call files, plus the handler that builds the server (`buildServer`). */
 export const SERVER_MODULE_IMPORTERS: readonly string[] = [...REGISTER_CALL_FILES, 'src/mcp/handler.ts'];
@@ -2791,7 +2876,7 @@ describe('tool registration happens only in the pinned places (R-REG)', () => {
   });
 
   it('is not vacuous: the pinned files exist and each call file really calls registerBridgeTool, the definition file defines it, and nothing else does', () => {
-    expect(REGISTER_CALL_FILES).toEqual(['src/gateway/tools.ts', 'src/mcp/tools/account.ts']);
+    expect(REGISTER_CALL_FILES).toEqual(['src/gateway/tools.ts', 'src/gateway/web-tools/register.ts', 'src/mcp/tools/account.ts']);
     for (const f of [...REGISTER_CALL_FILES, REGISTER_DEFINITION_FILE, 'src/mcp/handler.ts']) expect(FILES.has(f), f).toBe(true);
     for (const f of REGISTER_CALL_FILES) {
       const code = stripSource(FILES.get(f)!).code;
@@ -3304,8 +3389,8 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       // src/auth/pages/mail-filter.ts). Written by the proof writer from the tree; the integrator confirms list and count.
       'src/auth/link-account.ts', 'src/auth/mail-filter-form.ts', 'src/auth/mail-filter-test.ts', 'src/auth/maintenance.ts', 'src/auth/owner.ts', 'src/auth/pages.ts', 'src/auth/pages/account-edit.ts', 'src/auth/pages/accounts.ts', 'src/auth/pages/activity.ts', 'src/auth/pages/apps.ts',
       'src/auth/pages/changes.ts', 'src/auth/pages/layout.ts', 'src/auth/pages/mail-filter.ts',
-      'src/auth/pages/overview.ts', 'src/auth/pages/policy.ts', 'src/auth/pages/security.ts', 'src/auth/pages/tools.ts', 'src/auth/passkey.ts', 'src/auth/provider.ts',
-      'src/auth/session.ts', 'src/auth/setup.ts', 'src/auth/stepup.ts', 'src/auth/token-guard.ts', 'src/auth/tools-form.ts',
+      'src/auth/pages/overview.ts', 'src/auth/pages/policy.ts', 'src/auth/pages/security.ts', 'src/auth/pages/tools.ts', 'src/auth/pages/web-tools.ts', 'src/auth/passkey.ts', 'src/auth/provider.ts',
+      'src/auth/session.ts', 'src/auth/setup.ts', 'src/auth/stepup.ts', 'src/auth/token-guard.ts', 'src/auth/tools-form.ts', 'src/auth/web-tools-form.ts', 'src/auth/web-tools-test.ts',
       'src/categories/calendar/dto.ts', 'src/categories/calendar/entry.ts', 'src/categories/calendar/hooks.ts', 'src/categories/calendar/inspect.ts', 'src/categories/calendar/module.ts',
       'src/categories/calendar/ops/get.ts', 'src/categories/calendar/ops/list.ts', 'src/categories/calendar/ops/write.ts',
       'src/categories/calendar/present/icloud.ts', 'src/categories/calendar/tools.ts',
@@ -3323,7 +3408,7 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       'src/core/address.ts', 'src/core/body-text.ts', 'src/core/config.ts', 'src/core/content.ts', 'src/core/context.ts',
       'src/core/crypto.ts', 'src/core/egress.ts', 'src/core/errors.ts', 'src/core/etag.ts', 'src/core/gate.ts', 'src/core/http.ts',
       'src/core/idempotency.ts', 'src/core/ids.ts', 'src/core/intrinsics.ts', 'src/core/limits.ts', 'src/core/link-render.ts', 'src/core/list-unsubscribe.ts',
-      'src/core/log.ts', 'src/core/policy.ts',
+      'src/core/log.ts', 'src/core/owner-host.ts', 'src/core/policy.ts',
       'src/core/retry.ts', 'src/core/secrets.ts', 'src/core/state.ts', 'src/core/transport.ts', 'src/gateway/account-state.ts',
       // D6b stage 2: +5 (src/gateway/{cursors,fanout,quotas,resolve}.ts, the tool core's cursor, fan-out, quota and selector
       // modules, and src/mcp/tools/accounts.ts, the accounts_list tool).
@@ -3332,7 +3417,7 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       'src/gateway/dto-common.ts', 'src/gateway/fanout.ts', 'src/gateway/handles.ts', 'src/gateway/hosts.ts', 'src/gateway/ids.ts', 'src/gateway/inspect.ts', 'src/gateway/inspectors/rest-mail.ts',
       'src/gateway/kit.ts', 'src/gateway/mail-filter/categories.ts', 'src/gateway/mail-filter/classifier.ts', 'src/gateway/mail-filter/enforce.ts', 'src/gateway/mail-filter/facts.ts',
       'src/gateway/mail-filter/missing.ts', 'src/gateway/mail-filter/rules.ts', 'src/gateway/mail-filter/verdicts.ts', 'src/gateway/oauth/access.ts','src/gateway/oauth/identity.ts', 'src/gateway/oauth/providers.ts', 'src/gateway/oauth/seal.ts', 'src/gateway/quotas.ts', 'src/gateway/registry.ts',
-      'src/gateway/resolve.ts', 'src/gateway/rest-send.ts', 'src/gateway/routes.ts', 'src/gateway/send.ts', 'src/gateway/session-scope.ts', 'src/gateway/sessions/imap.ts', 'src/gateway/sessions/smtp.ts', 'src/gateway/surface.ts', 'src/gateway/tool-catalog.ts', 'src/gateway/tools.ts',
+      'src/gateway/resolve.ts', 'src/gateway/rest-send.ts', 'src/gateway/routes.ts', 'src/gateway/send.ts', 'src/gateway/session-scope.ts', 'src/gateway/sessions/imap.ts', 'src/gateway/sessions/smtp.ts', 'src/gateway/surface.ts', 'src/gateway/tool-catalog.ts', 'src/gateway/tools.ts', 'src/gateway/web-tools/register.ts', 'src/gateway/web-tools/request.ts', 'src/gateway/web-tools/run.ts',
       'src/index.ts', 'src/mcp/audit.ts', 'src/mcp/compat.ts',
       'src/mcp/handler.ts', 'src/mcp/render.ts', 'src/mcp/schemas.ts', 'src/mcp/server.ts', 'src/mcp/tools/account.ts', 'src/mcp/tools/accounts.ts',
       'src/protocols/dav/caldav.ts', 'src/protocols/dav/carddav.ts', 'src/protocols/dav/client.ts',
@@ -3353,10 +3438,10 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       // the Tools page src/auth/pages/tools.ts and its form parser src/auth/tools-form.ts; each sits in its sorted place in this list). Written
       // by the security-net writer while the other S3 writers were still creating these files; confirmed against the real closure by the
       // integrator (S3 part 1, 2026-11-19): exactly these, 183 modules.
-      'src/settings/canonical.ts', 'src/settings/doc.ts', 'src/settings/mail-filter-doc.ts', 'src/settings/mail-filter-plan.ts', 'src/settings/plan.ts','src/settings/store.ts', 'src/settings/tools-doc.ts', 'src/settings/validate.ts',
+      'src/settings/canonical.ts', 'src/settings/doc.ts', 'src/settings/mail-filter-doc.ts', 'src/settings/mail-filter-plan.ts', 'src/settings/plan.ts','src/settings/store.ts', 'src/settings/tools-doc.ts', 'src/settings/validate.ts', 'src/settings/web-doc.ts', 'src/settings/web-plan.ts',
       'src/state/bridge-state.ts', 'src/state/state-keys.ts',
     ]);
-    expect(live.size).toBe(196); // F1: 184 + 12 (the mail filter, see the list). Before F1: + 1 (src/auth/favicon.ts: the site icon, merged from main). S3: 177 + 6 (see the list; confirmed against the real closure by the S3 integrator). S2: 165 + 12 (see the list). S1a: 160 + the five owner panel page modules src/auth/pages/*.ts. D6c (confirmed by the test run: 166 - the service registry - the five facade shims src/{mail/service,linked/graph,linked/gmail,calendar/service,contacts/service}.ts). Before D6c, D6b stage 2: + 5 (gateway/{cursors,fanout,quotas,resolve}.ts, mcp/tools/accounts.ts). D6b stage 1: 157 + 7 (gateway/tools and the entry and tools of the three categories) - 3 (src/mcp/tools/{mail,calendar,contacts}.ts: no longer imported by live code); the facade shims and the service registry were still in the bundle until D6c
+    expect(live.size).toBe(205); // S4: 196 + 9 (the web tools: src/core/owner-host.ts, src/settings/web-{doc,plan}.ts, src/gateway/web-tools/{register,request,run}.ts, src/auth/web-tools-{form,test}.ts, src/auth/pages/web-tools.ts). F1: 184 + 12 (the mail filter, see the list). Before F1: + 1 (src/auth/favicon.ts: the site icon, merged from main). S3: 177 + 6 (see the list; confirmed against the real closure by the S3 integrator). S2: 165 + 12 (see the list). S1a: 160 + the five owner panel page modules src/auth/pages/*.ts. D6c (confirmed by the test run: 166 - the service registry - the five facade shims src/{mail/service,linked/graph,linked/gmail,calendar/service,contacts/service}.ts). Before D6c, D6b stage 2: + 5 (gateway/{cursors,fanout,quotas,resolve}.ts, mcp/tools/accounts.ts). D6b stage 1: 157 + 7 (gateway/tools and the entry and tools of the three categories) - 3 (src/mcp/tools/{mail,calendar,contacts}.ts: no longer imported by live code); the facade shims and the service registry were still in the bundle until D6c
   });
 
   it('flags a value import of a pinned module from any other file, in every form, and accepts type-only imports and listed importers', () => {

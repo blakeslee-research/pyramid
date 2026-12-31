@@ -6,6 +6,7 @@
 // models; every value is escaped; the passkey request options travel in an escaped data-* attribute.
 import { esc, fmtTime, hiddenFields, json, ownerShell, relTime, settingsButton, SETTINGS_APPLY_PATH, table, textField } from './layout';
 import { previewBlock } from './tools';
+import { webPlanSection } from './web-tools';
 import type { ChangeLineView, ChangesView, PlanRefusedView, PlanView, ToolPlanPreview } from './types';
 
 export const CHANGES_UNAVAILABLE_TEXT = 'The change log could not be read just now. Reload the page to try again.';
@@ -18,6 +19,9 @@ export const CEILING_KEPT_TEXT = 'Not in effect while a deployment variable in w
 /** On the confirm page of a tool or preset change when the planned tool list could not be worked out: no preview is shown. */
 export const PREVIEW_UNAVAILABLE_TEXT = 'The preview cannot be shown just now, so what Claude will see is not listed here. The lines above still show exactly what changes.';
 export const SECRET_AGAIN_TEXT ='For your safety Pyramid never shows a secret back to you. Paste the client secret once more to confirm it.';
+
+/** S4: the same, for a web tool's key. */
+export const KEY_AGAIN_TEXT = 'For your safety Pyramid never shows a key back to you. Paste the key once more to confirm it.';
 
 /** Above the confirm button when the lines do not show everything the change does (PlanView.unlisted). */
 export function unlistedText(n: number): string {
@@ -94,7 +98,9 @@ export function planPage(v: PlanView, nonce: string): string {
     ? `<p class="warn" id="plan-direction" data-direction="widen">${esc(v.widenText ?? WIDEN_TEXT)}</p>${kept.length === 0 ? '' : `\n<p class="muted" id="plan-ceiling">${esc(CEILING_KEPT_TEXT)} ${keptCodes}</p>`}`
     : kept.length === 0 ? `<p class="notice" id="plan-direction" data-direction="narrow">${esc(NARROW_TEXT)}</p>`
       : `<p class="warn" id="plan-direction" data-direction="narrow" data-reason="ceiling">${esc(CEILING_NARROW_TEXT)} ${keptCodes}</p>`;
-  const secret = v.secretAgain ? `<p>${esc(SECRET_AGAIN_TEXT)}</p>${textField('secret', 'Client secret', '', { type: 'password', maxlength: 512, required: true })}` : '';
+  // S4: a web tool's key is asked under its own name, and may be longer than a client secret.
+  const isKey = v.secretLabel !== undefined;
+  const secret = v.secretAgain ? `<p>${esc(isKey ? KEY_AGAIN_TEXT : SECRET_AGAIN_TEXT)}</p>${textField('secret', v.secretLabel ?? 'Client secret', '', { type: 'password', maxlength: isKey ? 2048 : 512, required: true })}` : '';
   const unlistedCount = typeof v.unlisted === 'number' && Number.isSafeInteger(v.unlisted) && v.unlisted > 0 ? v.unlisted : 0;
   const unlisted = unlistedCount === 0 ? '' : `<p class="warn" id="plan-unlisted" data-unlisted="${esc(String(unlistedCount))}">${esc(unlistedText(unlistedCount))}</p>\n`;
   const removal = v.removal === undefined || v.removal === null ? '' : `<p id="plan-removal">${esc(removalFollowsText(v.removal.provider))}</p>\n`;
@@ -107,7 +113,7 @@ export function planPage(v: PlanView, nonce: string): string {
 ${direction}
 ${warnings}<h2>Exactly what changes</h2>
 ${linesTable(v.lines, 'plan-lines')}
-${toolPreviewSection(v.preview)}${unlisted}${removal}${form}
+${toolPreviewSection(v.preview)}${webPlanSection(v.web)}${unlisted}${removal}${form}
 <p><a href="${esc(v.back)}">Cancel: change nothing</a></p>
 <p class="muted">Change code <code id="plan-hash">${esc(v.hash)}</code>. ${widen ? 'Your passkey confirms exactly this change: if anything else changes in the meantime, you are asked again.' : 'If someone else changes the settings in the meantime, you are shown the new difference first.'}</p>`;
   return ownerShell(v.section, 'Check this change', 'Nothing has been saved yet.', v, nonce, body);

@@ -105,8 +105,9 @@ function outcomeOptionLabel(code: string): string {
   return words === '' ? code : `${words.replace(/\.$/, '')} (${code})`;
 }
 
-/** The account of an audit row; rows of the legacy alias carry none and read as iCloud. */
-export function accountCell(account: string | undefined): string {
+/** The account of an audit row; rows of the legacy alias carry none and read as iCloud. A web tool takes no account (S4). */
+export function accountCell(account: string | undefined, tool = ''): string {
+  if (account === undefined && tool.startsWith(`${WEB_BASE}/`)) return '—';
   return esc(accountLabel(account ?? 'icloud'));
 }
 
@@ -125,6 +126,8 @@ export function toolCell(tool: string, info?: ActivityToolInfo): string {
   if (m === null) return `<code>${esc(tool)}</code>`;
   const base = m[1] as string;
   const called = m[2] as string;
+  // S4: `web/<name>` is a call of one of the owner's web tools; `web` is not a built-in tool.
+  if (base === WEB_BASE) return `<code>${esc(called)}</code> <span class="muted">(web tool)</span>`;
   let how: string;
   const presetBase = info?.presetBases !== undefined && Object.hasOwn(info.presetBases, called) ? info.presetBases[called] : undefined;
   if (info !== undefined && info.presets.includes(called) && presetBase !== undefined && presetBase !== base) how = `called under this name; the tool was ${base}`;
@@ -134,8 +137,36 @@ export function toolCell(tool: string, info?: ActivityToolInfo): string {
   return `<code>${esc(called)}</code> <span class="muted">(${esc(how)})</span>`;
 }
 
+/** S4: the base of every web tool call's row (src/mcp/audit.ts webAuditRecord); as a filter it matches all of them. */
+const WEB_BASE = 'web';
+const WEB_DECISION_RE = /^http_([1-5][0-9]{2})$/;
+/** An argument of a web tool call as its row holds it: the name, and for a text or a number how long the value was. */
+const WEB_ARG_TARGET_RE = /^([a-z][a-zA-Z0-9_]{0,31})(?::([0-9]{1,6}))?$/;
+
+/** S4: the entry of a web tool row's targets for a run from the panel's test button (src/mcp/audit.ts webAuditRecord). */
+const WEB_PANEL_MARK = 'owner-test';
+export const WEB_OWNER_TEST_TEXT = 'Your own test from the Web tools page, not a call by Claude.';
+
+/** S4: the detail of a web tool call: who ran it, the status, the service and what was passed (names and lengths, never a value). */
+function webDetail(decision: string | null, targets: readonly string[]): string {
+  const status = decision === null ? null : WEB_DECISION_RE.exec(decision);
+  const answered = status === null ? (decision !== null && decision !== '' ? decisionLine(decision) : '')
+    : `<div>The service answered with status ${esc(status[1] as string)}. <span class="muted mono">${esc(decision ?? '')}</span></div>`;
+  const own = targets.includes(WEB_PANEL_MARK) ? `<div data-web-test>${esc(WEB_OWNER_TEST_TEXT)}</div>` : '';
+  const [host, ...args] = targets.filter((t) => t !== WEB_PANEL_MARK);
+  const to = host === undefined ? '' : `<div>Service: <span class="mono">${esc(host)}</span></div>`;
+  const passed = args.map((t) => {
+    const a = WEB_ARG_TARGET_RE.exec(t);
+    if (a === null) return `<div class="mono">${esc(t)}</div>`;
+    const length = a[2] === undefined ? '' : ` (${a[2] === '1' ? '1 character' : `${a[2]} characters`})`;
+    return `<div class="muted">Passed <span class="mono">${esc(a[1] as string)}</span>${esc(length)}</div>`;
+  }).join('');
+  return `${own}${answered}${to}${passed}`;
+}
+
 /** The label of a tool in the filter's drop-down: a preset says so. */
 function toolOptionLabel(tool: string, info?: ActivityToolInfo): string {
+  if (tool === WEB_BASE) return 'All web tools';
   return info !== undefined && info.presets.includes(tool) ? `${tool} (preset)` : tool;
 }
 
@@ -186,15 +217,15 @@ function filterForm(v: ActivityView): string {
 function auditTable(v: ActivityView, rows: NonNullable<ActivityView['rows']>): string {
   const cells = rows.map((a) => {
     const rel = relTime(v.now, a.at);
-    const detail = [
+    const what = a.tool.startsWith(`${WEB_BASE}/`) ? webDetail(a.decision, a.targets) : [
       a.decision !== null && a.decision !== '' ? decisionLine(a.decision) : '',
       ...a.targets.map((t) => `<div class="mono">${esc(t)}</div>`),
-      `<div class="muted mono">${esc(a.cid)}</div>`,
     ].join('');
+    const detail = `${what}<div class="muted mono">${esc(a.cid)}</div>`;
     return [
       `<span class="num">${esc(fmtTime(a.at))}</span>${rel !== '' ? `<br><span class="muted">${esc(rel)}</span>` : ''}`,
       toolCell(a.tool, v.toolInfo),
-      accountCell(a.account),
+      accountCell(a.account, a.tool),
       `${outcomeBadge(a.outcome)}${outcomeExplanation(a.outcome) === '' ? '' : `<br><span class="muted">${esc(outcomeExplanation(a.outcome))}</span>`}`,
       detail,
     ];
@@ -278,5 +309,5 @@ ${list}
 ${examined}
 ${storageLine(v.storage, 'audit')}
 ${backupsSection(v)}`;
-  return ownerShell('activity', 'Activity', 'What Claude changed through the bridge, newest first. Calls that change something are recorded for 30 days.', v, nonce, body);
+  return ownerShell('activity', 'Activity', 'What Claude changed through the bridge, newest first. Calls that change something are recorded for 30 days, and so is every call of a web tool, without what was passed or answered.', v, nonce, body);
 }

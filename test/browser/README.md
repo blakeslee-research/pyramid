@@ -9,7 +9,7 @@ Starting the Worker under `wrangler dev` is itself a check: workerd refuses work
 (for example generating random values at module load), which the unit-test runtime tolerates. If the Worker does not
 come up, `start-worker.sh` exits and the log in `/tmp/wrangler.log` shows why.
 
-What it covers, in order (213 checks in the script; it prints each as PASS or FAIL; the numbering below groups them by topic, and the script's own step numbers differ slightly in order):
+What it covers, in order (225 checks in the script; it prints each as PASS or FAIL; the numbering below groups them by topic, and the script's own step numbers differ slightly in order):
 
 1. **First-time setup.**
    - The throwaway `SETUP_TOKEN` is strong (random, 48 characters).
@@ -24,9 +24,13 @@ What it covers, in order (213 checks in the script; it prints each as PASS or FA
    passkey: the sign-in options carry an **empty `allowCredentials`**, so the browser must find the passkey as a
    discoverable credential. A credential imported **without** discoverability cannot sign in (the page ends on "The
    passkey prompt was cancelled or failed."); the same passkey as a discoverable credential can.
-3. **Owner panel** (nine pages: `/owner` Overview, `/owner/accounts`, `/owner/apps` Provider apps, `/owner/policy`,
-   `/owner/tools` Tools, `/owner/mail-filter` Mail filter, `/owner/changes`, `/owner/activity`, `/owner/security`, each
-   reached through the navigation).
+3. **Owner panel** (ten pages: `/owner` Overview, `/owner/accounts`, `/owner/apps` Provider apps, `/owner/policy`,
+   `/owner/tools` Tools, `/owner/web-tools` Web tools, `/owner/mail-filter` Mail filter, `/owner/changes`,
+   `/owner/activity`, `/owner/security`, each reached through the navigation).
+   - **Web tools (S4, step 9c in the script).** Define one tool with a `{placeholder}` (the editor comes back with a row
+     for it), confirm with the passkey, and see that the key is shown nowhere. The tool is in Claude's tool list; the
+     test button answers "refused" because the `.invalid` host cannot be reached; Activity names the call with no account
+     and no typed value. Switching it off and removing it need no passkey.
    - **Mail filter (F1).** The page renders with no filter and says what a caught message means. A value that is not a
      domain is refused (422). Adding a block rule and ticking the Financial category need no passkey. The test box
      answers with the rule, with the category, and "Would be shown". With the rule in place, tool calls through the

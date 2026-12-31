@@ -23,7 +23,14 @@ export type {
   // The mail filter.
   MailFilterAccountView, MailFilterAiView, MailFilterCategoryView, MailFilterPageView, MailFilterPolicyView, MailFilterRuleView,
   MailFilterStateView, MailFilterTestResultView, MailFilterTestView, PlanWarning,
+  // S4: web tools.
+  WebArgRowView, WebKeyState, WebPlanPreview, WebTestResultView, WebTestView, WebToolEditView, WebToolFormView, WebToolRowView,
+  WebToolsPageView,
 } from './pages/types';
+export {
+  NO_WEB_TOOLS_TEXT, WEB_TOOLS_FAIL_CLOSED_TEXT, WEB_TOOLS_LEAD, WEB_TOOLS_OFF_TEXT, WEB_TOOLS_UNAVAILABLE_TEXT, changeToolWarning,
+  freeTextWarning, webPlanSection, webToolEditPage, webToolsPage,
+} from './pages/web-tools';
 export {
   MAIL_FILTER_STATE_TEXT, MAIL_FILTER_UNREADABLE_TEXT, NOTICES, OWNER_SECTIONS, SETTINGS_APPLY_PATH, SETTINGS_PLAN_PATH, layout, mailFilterHref,
   mailFilterLine, ownerNav, ownerShell, relTime,

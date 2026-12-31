@@ -80,7 +80,7 @@ function recentSection(v: OverviewView): string {
   const rows = v.recent.map((a) => [
     `${esc(relTime(v.now, a.at) || fmtTime(a.at))}<br><span class="muted mono">${esc(fmtTime(a.at))}</span>`,
     `<code>${esc(a.tool)}</code>`,
-    accountCell(a.account),
+    accountCell(a.account, a.tool),
     outcomeBadge(a.outcome),
   ]);
   return `<h2>Recent activity</h2>\n${table(['When', 'Tool', 'Account', 'Outcome'], rows, { id: 'recent' })}\n${link}`;

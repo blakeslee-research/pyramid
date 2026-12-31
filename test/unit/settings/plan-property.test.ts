@@ -101,6 +101,7 @@ function latentSnapshot(base: Config, doc: PanelDoc): SettingsSnapshot {
     policy: v.policy ?? { outboundAllowlist: [...base.allowlist], dailyCaps: {}, writableSharedCalendars: [...base.calendarWriteShared] },
     tools: v.tools,
     mailFilter: v.mailFilter,
+    web: v.web,
   } };
 }
 

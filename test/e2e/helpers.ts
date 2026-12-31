@@ -212,6 +212,11 @@ export class World {
    * request while `linked` is set, passing every host that is not one of the four provider hosts on to the real one.
    */
   linked: { readonly fetch: typeof fetch } | null = null;
+  /**
+   * S4: when set, the web tools' services (WEB_HOSTS) answer here (test/fakes/fake-web.ts). The Worker's own web egress
+   * ends in the global `fetch`, so it is reached the way `linked` is: `fetch()` below replaces globalThis.fetch.
+   */
+  web: { readonly fetch: typeof fetch } | null = null;
   private n = 0;
 
   private constructor(name: string, env: Env) {
@@ -281,7 +286,7 @@ export class World {
     this.activate();
     const ctx = createExecutionContext();
     const handler = worker.fetch as unknown as (r: Request, e: Env, c: ExecutionContext) => Promise<Response>;
-    const restoreFetch = this.linked === null ? null : interceptProviderFetch(this.linked.fetch);
+    const restoreFetch = this.linked === null && this.web === null ? null : interceptProviderFetch(this.linked?.fetch ?? null, this.web?.fetch ?? null);
     let res: Response;
     try {
       res = await handler(req, env === undefined ? this.env : { ...this.env, ...env }, ctx);
@@ -558,12 +563,16 @@ function safeJson(x: unknown): string {
 
 const PROVIDER_HOSTS: ReadonlySet<string> = new Set(Object.values(LINKED_HOSTS));
 
-/** Replaces globalThis.fetch (see above); returns the function that puts the real one back. */
-function interceptProviderFetch(serve: typeof fetch): () => void {
+/** S4: the hosts the web tool tests call (all example names); `elsewhere.example` is where a redirect points. */
+export const WEB_HOSTS: ReadonlySet<string> = new Set(['api.example.com', 'tasks.example.org', 'elsewhere.example']);
+
+/** Replaces globalThis.fetch (see above; S4: the web hosts too); returns the function that puts the real one back. */
+function interceptProviderFetch(providers: typeof fetch | null, web: typeof fetch | null): () => void {
   const real = globalThis.fetch.bind(globalThis);
   const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
     const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
-    return PROVIDER_HOSTS.has(host) ? serve(input, init) : real(input, init);
+    if (providers !== null && PROVIDER_HOSTS.has(host)) return providers(input, init);
+    return web !== null && WEB_HOSTS.has(host) ? web(input, init) : real(input, init);
   });
   return () => spy.mockRestore();
 }
@@ -745,4 +754,38 @@ export async function pageText(owner: Owner, path: string): Promise<string> {
 export function pinUuid(uuid: string): () => void {
   const spy = vi.spyOn(crypto, 'randomUUID').mockReturnValue(uuid as ReturnType<Crypto['randomUUID']>);
   return () => spy.mockRestore();
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S4: web tools, defined on the panel as the owner's browser does
+
+/**
+ * Defines a web tool on the panel (the editor's form, the check page, the passkey; a key typed once on each). `fields` are
+ * the form's fields that differ from an unkeyed GET tool switched on. Returns the new tool's id and the check page.
+ */
+export async function addWebTool(owner: Owner, fields: Record<string, string>, key?: string): Promise<{ id: string; plan: PlanPage }> {
+  const page = '/owner/web-tool?new=1';
+  const id = formFieldsFor(await ownerHtml(owner.browser, page), '/owner/settings/plan').id ?? '';
+  const form: Record<string, string> = {
+    edit: 'web-put', id, create: '1', method: 'GET', effect: '', body: '', auth: 'none', authUsername: '', authHeader: '', authQuery: '',
+    dailyLimit: '100', perMinute: '', maxChars: '', enabled: '1', ...fields, ...(key !== undefined ? { secret: key } : {}),
+  };
+  const { plan, res } = await applyEdit(owner, page, form, key !== undefined ? { secret: key } : {});
+  if (res.status !== 303 || !locationOf(res).startsWith('/owner/web-tools?notice=settings-applied')) {
+    throw new Error(`web-put ${res.status} ${(await res.text()).slice(0, 600)}`);
+  }
+  return { id, plan };
+}
+
+/** The form fields of one text argument `key`. */
+export function webTextArg(key: string, description: string, over: { required?: boolean; maxLength?: string } = {}): Record<string, string> {
+  return {
+    [`arg.${key}.type`]: 'text', [`arg.${key}.required`]: (over.required ?? true) ? '1' : '', [`arg.${key}.description`]: description,
+    [`arg.${key}.maxLength`]: over.maxLength ?? '', [`arg.${key}.format`]: 'any',
+  };
+}
+
+/** Switches a web tool on or off; switching off asks no passkey. */
+export async function switchWebTool(owner: Owner, id: string, on: boolean): Promise<{ plan: PlanPage; res: Response }> {
+  return applyEdit(owner, `/owner/web-tool?id=${id}`, { edit: 'web-switch', id, on: on ? '1' : '0' });
 }

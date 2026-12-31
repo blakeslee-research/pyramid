@@ -1,7 +1,7 @@
 // Dependency and request context types (DESIGN §6.1).
 import type { Config } from './config';
 import { randomToken } from './crypto';
-import type { Egress } from './egress';
+import type { Egress, WebEgress } from './egress';
 import type { Env } from './env';
 import { LIMITS } from './limits';
 import type { Logger } from './log';
@@ -17,6 +17,11 @@ export interface AppDeps {
    * mode is refused (src/gateway/mail-filter/enforce.ts mailConnectorFor), never served unfiltered.
    */
   mailFilter?: MailFilterRuntime | null;
+  /**
+   * What sends the owner's web tools (S4; createWebEgress), a member of its own so that no connector, category or `Egress`
+   * decorator ever holds it. Used only by src/gateway/web-tools/run.ts. Absent: every web tool call is refused.
+   */
+  webEgress?: WebEgress;
 }
 /**
  * `grantId` (D6b): the OAuth grant of an authenticated /mcp request, set by the auth front (src/auth/front.ts) once the

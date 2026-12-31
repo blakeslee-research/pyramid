@@ -1587,7 +1587,7 @@ pnpm exec wrangler secret put LINKED_TOKEN_KEY
 
 Paste the value `openssl` printed when Wrangler asks for it, and keep a copy in your password manager. `wrangler secret put` makes the new value live by itself: **nothing else has to be deployed**.
 
-**What the panel shows without it** (so you can tell): the **Provider apps**, **Accounts** and **Add an account** pages open with a warning that starts "Pyramid cannot store app secrets or sign-ins yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak" and gives the command above; the **Configuration problems** list shows the same sentence once an account exists (the code `linked_token_key_missing` stays beside it); an account's card says "Signing in is not possible yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak", and its Sign in button is not offered. Confirming an app on the confirm page would still fail with an internal error, and a sign-in that is somehow started stops with the same sentence. Fix it with the command above and reload.
+**What the panel shows without it** (so you can tell): the **Provider apps**, **Accounts** and **Add an account** pages open with a warning that starts "Pyramid cannot store app secrets, sign-ins or web tool keys yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak" and gives the command above; the **Configuration problems** list shows the same sentence once an account exists (the code `linked_token_key_missing` stays beside it); an account's card says "Signing in is not possible yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak", and its Sign in button is not offered. Confirming an app on the confirm page would still fail with an internal error, and a sign-in that is somehow started stops with the same sentence. Fix it with the command above and reload.
 
 Keep it set. Changing or deleting it makes every stored client secret and sign-in unreadable; you would then re-enter the secrets and sign in again (nothing leaks).
 
@@ -2063,6 +2063,160 @@ REHEARSAL_STACKED=<older commit> bash test/e2e/rollback-rehearsal.sh  # an older
 The first ends with `rehearsal: OK — S3 -> F1 -> S3 -> F1 on one persisted store`. The second ends with `rehearsal: OK — stacked smoke …`, and "OK" there does **not** mean the hidden mail stays hidden. Read the lines that start `rehearsal: REPORT:`. For an older build they say that it starts on the store F1 wrote, lists its own tools as before, **ignores the mail filter, so the mail the filter hid is shown to the agent while it runs**, and leaves the stored settings, counters and verdict cache intact.
 
 The stacked rehearsal can fail at its fourth step with "Address already in use", because the test server's port was taken in the moment between choosing it and starting the server. Run it again.
+
+---
+
+## 32. Updating a live deployment: S4 (web tools)
+
+**What you will see:** a new page on the owner panel, **Web tools** (`/owner/web-tools`). **Nothing changes for Claude until you create a tool there.**
+
+The page says what a web tool is: "A web tool lets Claude call one web address that you choose, for example to look up the weather or to add an item to a list in another service. You decide the address, what Claude may fill in, how often it can be used and which key is sent. Claude never sees the key, and it cannot change the address."
+
+> ⚠️ **A web tool sends what Claude puts into it to another service**, outside your mail rules. A tool that changes things can be run by Claude without asking you each time. Read [What to know about web tools](#what-to-know-about-web-tools) before you create one.
+
+The contract is [GATEWAY-CONTRACTS.md C§32](GATEWAY-CONTRACTS.md#c32-amendments-from-the-s4-build-web-tools-the-owners-tools-that-call-other-web-services); what Claude sees is in [TOOLS.md](TOOLS.md#the-owners-web-tools-s4); how to run the page day to day is in [OPERATIONS.md](OPERATIONS.md#web-tools).
+
+**What you can do afterwards**
+
+- Make a tool that calls **one web address you type**, with `{placeholders}` for the parts Claude fills in, for example `https://api.example.com/v1/places/{city}`.
+- Choose the method (read, add, change or delete at the other service), a description Claude reads, and what Claude may put in each placeholder.
+- Store the service's **key** for that tool. It is stored encrypted and Claude never sees it.
+- Set **limits**: a new tool starts at **100 calls a day**, all web tools together at **1,000 a day**, and every tool at 10 calls a minute. You can raise, lower or remove the daily limits. (Mail and calendar have no daily limits by default; web tools do.)
+- **Test** the saved tool yourself, **switch it off** in one click, or remove it.
+- Creating or changing a tool, switching one on, a new key and a higher limit **ask for your passkey**. Switching off, removing and lowering a limit do not.
+
+### What changes at the moment of the deploy, and what does not
+
+- **Claude sees the same tools as before**, byte for byte, until a web tool is switched on.
+- **The owner panel has ten pages.** **Web tools** sits between **Tools** and **Mail filter**.
+- **No new setting, secret or binding, and no storage change or migration.** `wrangler.jsonc` is unchanged, and the Overview's last line still reads `Storage schema v6 (oldest compatible code: v3; this code: v6)`.
+- **Delete unused secrets** on **Provider apps** now also covers the keys of web tools you removed.
+- **The commit contains** web tools (the settings section, the network code, the page), its tests and these documents. One existing host rule moved to a file of its own, with no change in what it does.
+
+### Before deploying
+
+1. **Section 31 (F1, commit `40dfa6b`) is live and its checks passed.**
+2. Deploy from a **clean checkout of the commit that adds this section**.
+3. **Only for tools that send a key: `LINKED_TOKEN_KEY` must be set.** It is the same deployment secret that seals your Google and Microsoft sign-ins ([section 29](#required-before-any-app-can-be-stored-set-linked_token_key)), and it must be a strong random value (the same rule as the setup token: at least 32 characters and not repetitive). Check in your own terminal that it is there (this shows names only):
+
+   ```bash
+   pnpm exec wrangler secret list
+   ```
+
+   If `LINKED_TOKEN_KEY` is missing, create it:
+
+   ```bash
+   openssl rand -base64 36
+   pnpm exec wrangler secret put LINKED_TOKEN_KEY
+   ```
+
+   Paste the value when Wrangler asks and keep a copy in your password manager. **If it is already set, do not replace it:** a new value makes every stored secret, sign-in and web tool key unreadable.
+
+   **What the panel shows without it:** the Web tools page and the tool editor start with "Pyramid cannot store app secrets, sign-ins or web tool keys yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak. …". A tool with a typed key is refused when you press the review button (and at the confirm step, if the secret went away in between): the editor comes back with "Nothing was saved" and "A key cannot be stored yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak. Nothing was saved and the key you typed was not kept. …". Set the secret, then type the key again. **Tools without a key work whether it is set or not.**
+
+### Deploy
+
+1. **Note the UTC time.** It is your reference point if the store ever needs recovery.
+2. Run the checked deploy, and note the **rollback target** (the F1 version) and the UTC time it prints:
+
+   ```bash
+   pnpm run deploy:checked
+   ```
+
+   The rollback rehearsal inside it pairs F1 (commit `40dfa6b`) with this tree on one local store: this version first changes nothing on F1's store, then stores a web tool, its key, counters and Activity rows; F1 reopens the same store, starts, lists exactly its own tools, its panel works, and it keeps the web settings as they are; F1 refuses a call of it and still applies your mail filter; a settings change made on F1 keeps the web settings word for word; this version then has the web tool back and the same key still opens. It must end with a line that reads `rehearsal: OK — F1 -> S4 -> F1 -> S4 on one persisted store (40dfa6b -> <your checkout>)`. If the rehearsal fails, or that line names another step than F1 or another commit than `40dfa6b`, do not deploy.
+
+**Proof results: see the commit message.**
+
+Do not use a split or gradual deployment, and do not edit the Durable Object's storage by hand.
+
+### First checks, in the panel
+
+Stop and roll back at the first real failure (see [Rolling back S4](#rolling-back-s4)). Have `pnpm exec wrangler tail` open.
+
+1. **Sign in with a passkey.** The navigation shows **Overview, Accounts, Provider apps, Policy, Tools, Web tools, Mail filter, Changes, Activity, Security**.
+2. **Open Web tools.** It says "You have no web tools yet.", offers **New web tool**, and under **All web tools together** reads "Calls today: 0 of 1,000". If you mean to use keys, there is no `LINKED_TOKEN_KEY` warning.
+3. **Changes** says nothing new, and **Mail filter** shows your filter as before.
+4. **In Claude:** run `account_info` and one `mail_search` with a small limit. Both return what they returned before; no new conversation is needed.
+
+Then do the short run in [LIVE-TEST.md](LIVE-TEST.md) section 15, which makes a first tool with you.
+
+### Making a web tool
+
+1. **New web tool.** Give it a **Name** (what Claude calls it) and **What Claude reads about this tool**.
+2. Choose the **Method** and **What the call does** (only reads, or changes things), and type the **Address**. Put `{a_name}` where Claude should fill something in: a whole part of the path, or a whole value after the question mark. **Never type a key into the address or a header**; there is a key field for it.
+3. For each placeholder a row says what Claude may put there: free text, one of a list you give, a number, or yes or no. A row appears when you press the review button with a new placeholder.
+4. Choose **How the key is sent** and paste the **Key**, or leave **No key**. Set the limits.
+5. **Review the new web tool.** The check page shows **What will be sent, and where** and **What Claude will read**. Paste the key once more, then **Confirm with passkey and save**.
+
+A tool is saved **switched on** unless you untick **Switched on: Claude can use it**.
+
+### Claude and new tools
+
+**Start a new Claude conversation** to see a new or changed web tool. Switching a tool off takes effect on Claude's next call. What else is known: the server tells Claude it may keep the tool list for five minutes; and once, on 30 December, a Claude Duet session showed fewer built-in tools than the connector listed and caught up after a couple of messages, cause unknown. How Claude behaves with a new web tool has not been tried. If a new conversation does not show it after a few minutes, check the tool is **On** and tell the developer; removing and adding the connector again is a last resort that has not been shown to be needed.
+
+### What to know about web tools
+
+*About what leaves Pyramid*
+
+- **Free text is a way out.** The page warns: "Claude can type free text into {names}. Whatever Claude puts there leaves Pyramid and goes to {host}, and that could include something from your mail, calendar or contacts." A mail Claude has read could try to talk it into doing that. Prefer lists and numbers where they are enough.
+- **A tool that changes things acts on its own.** The page warns: "This tool can change things at {host}. Once it is saved and switched on, Claude can run it without asking you first, as often as its limits allow, with any values you let it fill in."
+- A web tool that reaches a service which sends messages is **not** held to your send allowlist: you chose the address. Pyramid refuses the mail and sign-in services it uses itself, and Cloudflare, but not every mail service or every other name of these.
+- The service you call can see your gateway's domain (Cloudflare adds it to the request).
+
+*About keys*
+
+- A key typed into the address or a fixed header is stored **readable** and shown on pages.
+- Pyramid removes the key from the service's answer if the service repeats it. A service that changes it first (writes it backwards, in another encoding) defeats that. It has your key anyway; Claude then might see it. Use a key that can do only what the tool needs.
+- Services that want `Authorization: Token <key>` or the bare key in `Authorization` cannot be set up. Bearer and basic sign-in can.
+
+*About limits and records*
+
+- **Someone who has your signed-in owner panel can run any saved tool** from its test box without your passkey, within the limits.
+- The kill switch stops Claude, not your own test box.
+- The minute limit counts clock minutes, so up to twice as many calls can pass across the turn of a minute.
+- **Activity** records every web tool call, reading ones too, with the service and the **length** of each value, never the value. For a list of choices, a length can give the choice away. Refused calls are recorded too.
+- The **Overview** page's recent activity does not say which entries were your own tests; **Activity** does.
+- The page that shows an **Undo** of a web tool change has the before-and-after table but no "What will be sent, and where" box.
+- Cloudflare says it refuses calls to private and internal addresses; that is its protection, not Pyramid's, and it cannot be tried on your computer.
+- A JSON body with a compact GraphQL query such as `{user{name}}` is refused as a misplaced placeholder: write `{ name }`.
+
+*Not in this step:* services that need a sign-in (OAuth), cookies or signed requests; sending or receiving files; following redirects; picking parts out of an answer; chaining tools; importing an OpenAPI description; approving each call yourself.
+
+### Check the logs
+
+**Healthy:** each web tool call shows `"event":"tool_call"` with `"tool":"web"` and `"called"` set to the tool's name, and an `"event":"web_tool"` line with `"code":"ok"` and the service's `status`.
+
+| Search | Meaning and action |
+|---|---|
+| `"event":"web_tool"` with a `code` other than `ok` | A call was refused or got no answer; `reason` says why ([OPERATIONS.md](OPERATIONS.md#web-tools)). Not a reason to roll back by itself |
+| `"event":"owner_settings"` with `paths` under `web/` | A saved change of a web tool. A line you did not cause: see [OPERATIONS.md](OPERATIONS.md#incident-response-runbook) |
+| `"event":"quota"` with a `reason` starting `web-` | A call counter could not be written, so the call was refused. Report it if it repeats |
+| **Tell the developer:** `"event":"internal_error"` with `"reason":"tool_spec_invalid"` or `"tool_name_duplicate"` and a web tool | A tool was left out of Claude's list on purpose |
+| **Stop:** a key, or a value Claude filled in, in any log line | Must never appear. Switch the tool off and report it |
+
+### If something misbehaves
+
+**Fix forward first.** **Switch off** the tool (no passkey), or **Remove** it. To take back a change, use **Undo** on **Changes**. To stop Claude altogether, turn the **kill switch** on (Overview). If you think a key was exposed, revoke it at the service.
+
+### Rolling back S4
+
+Roll back **one step**, to the version `deploy:checked` printed (F1, commit `40dfa6b`), with the same command as before:
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+Then sign in with a passkey. **What you will see while rolled back:**
+
+- **Web tools are gone from Claude's list.** F1 ignores the web settings and keeps them. Nothing Claude can do gets wider.
+- The panel has nine pages; `/owner/web-tools` answers "not found".
+- Stored keys stay encrypted and unused. Counters and Activity rows stay and do no harm; a web tool call reads there like "`look_up_place` (used for web)".
+- **Changes** still lists your web tool changes. Do not **Undo** them while rolled back unless you mean to take the settings back to that point.
+- While rolled back, do not give a preset or a renamed tool the name of a web tool: after you roll forward, the preset or tool keeps the name and the web tool is switched off and listed as no longer working.
+
+Deploying S4 again brings the web tools back, with their keys (as long as `LINKED_TOKEN_KEY` has not changed).
+
+⚠️ **Never go back further than F1 without reading [Rolling back F1](#rolling-back-f1):** S3 refuses all mail while a mail filter is stored, and any build older than S3 **shows filtered mail to Claude**.
 
 ---
 

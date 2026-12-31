@@ -4,7 +4,7 @@ import { runMaintenance } from './auth/maintenance';
 import { getGatewayConfig } from './config/load';
 import { getConfig, isBridgeDisabled, type Config } from './core/config';
 import { createRequestScope, newCorrelationId, type AppDeps } from './core/context';
-import { createEgress } from './core/egress';
+import { createEgress, createWebEgress } from './core/egress';
 import type { Env } from './core/env';
 import { jsonResponse, withBaseHeaders } from './core/http';
 import { createLogger, type Logger } from './core/log';
@@ -51,7 +51,7 @@ function unavailable(cid: string): Response {
 }
 
 export function makeDeps(env: Env, cfg: Config, log: Logger = createLogger()): AppDeps {
-  return { env, cfg, log, state: getState(env), egress: createEgress(env, cfg), now: () => Date.now() };
+  return { env, cfg, log, state: getState(env), egress: createEgress(env, cfg), webEgress: createWebEgress(env, cfg), now: () => Date.now() };
 }
 
 /**

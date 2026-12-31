@@ -114,7 +114,7 @@ describe('loadSettings', () => {
     const s = await loadSettings(t.deps, 'cid');
     expect(s.source).toBe('unavailable');
     // F1: the young head had no mail filter: still none.
-    expect(s.view).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null });
+    expect(s.view).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null, web: null });
     // The same unavailable snapshot is reused while the outage lasts (the overlay memo keeps hitting).
     t.state.failNext('settingsGet');
     expect(await loadSettings(t.deps, 'cid')).toBe(s);
@@ -130,7 +130,7 @@ describe('loadSettings', () => {
     now += SETTINGS_CACHE_TTL_MS - 1;
     t.state.failNext('settingsGet');
     // F1: no mail filter while the head is young; one that cannot be applied past its lifetime.
-    expect((await loadSettings(t.deps, 'cid')).view).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null });
+    expect((await loadSettings(t.deps, 'cid')).view).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null, web: null });
     // Past the lifetime: the stored document may have gained a policy or accounts since, so nothing falls back.
     now += 2;
     t.state.failNext('settingsGet');
@@ -284,13 +284,20 @@ describe('undo helpers', () => {
 });
 
 describe('unused secrets', () => {
-  it('unusedSecretNames: app: secrets no app references; never acct: or tool: names; none when the apps section is unreadable', async () => {
+  it('unusedSecretNames: app: secrets no app references and tool: keys no stored web tool does; never acct: names; none when the apps section is unreadable', async () => {
     const apps = await panelApps();
     const list = [{ name: apps.ms!.secretRef, at: 1 }, { name: 'app:ms:000000000000', at: 1 }, { name: 'acct:work', at: 1 }, { name: 'tool:x', at: 1 }];
-    expect(unusedSecretNames(list, panelDoc({ apps }))).toEqual(['app:ms:000000000000']);
-    expect(unusedSecretNames(list, panelDoc())).toEqual([apps.ms!.secretRef, 'app:ms:000000000000']);
+    expect(unusedSecretNames(list, panelDoc({ apps }))).toEqual(['app:ms:000000000000', 'tool:x']);
+    expect(unusedSecretNames(list, panelDoc())).toEqual([apps.ms!.secretRef, 'app:ms:000000000000', 'tool:x']);
     expect(unusedSecretNames(list, panelDoc({ extra: { apps: { minReader: 2, items: {} } } }))).toEqual([]);
     expect(unusedSecretNames(list, null)).toEqual([]);
+    // S4: a key a stored web tool references is in use, a dropped entry's too (this one is no tool at all); with a web section
+    // that cannot be read, no key is listed.
+    const web = (items: unknown, minReader = 1): string[] => unusedSecretNames(list, panelDoc({ apps, extra: { web: { minReader, items } } }));
+    expect(web({ tools: { w_abcdefghij: { keyRef: 'tool:x', host: 'api.example.com' } }, dailyCalls: null })).toEqual(['app:ms:000000000000']);
+    expect(web({ tools: {}, dailyCalls: null })).toEqual(['app:ms:000000000000', 'tool:x']);
+    for (const items of [{ tools: [] }, {}, null]) expect(web(items), JSON.stringify(items)).toEqual(['app:ms:000000000000']);
+    expect(web({ tools: {}, dailyCalls: null }, 2)).toEqual(['app:ms:000000000000']);
   });
 
   it('forgetUnusedSecrets deletes only unreferenced app secrets put before the head was written', async () => {

@@ -843,7 +843,7 @@ describe('unreadable tool settings', () => {
     const html = await ownerHtml(t.b, TOOLS);
     expect(html).toContain('id="tools-fail-closed"');
     // The red line says what Claude sees meanwhile and what to do; the same sentence is not repeated among the problems.
-    expect(html).toContain('Claude sees no tools at all');
+    expect(html).toContain('every built-in tool and preset is hidden from Claude. Web tools, if you have any, are still listed.');
     expect(html).toContain('undo the last change to the tools; undoing asks for your passkey');
     expect(html.match(/cannot be read by this version of Pyramid/g)).toHaveLength(1);
     expect(html.match(/data-state="hidden"/g)).toHaveLength(20);

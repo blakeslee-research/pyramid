@@ -57,9 +57,10 @@ function forms(html: string): { action: string; fields: Record<string, string> }
 const editForms = (html: string): Record<string, string>[] => forms(html).filter((f) => f.action === '/owner/settings/plan').map((f) => f.fields);
 
 describe('the frame', () => {
-  it('Mail filter is in the navigation after Tools and marked current; forms carry both tokens and post only to fixed paths', () => {
+  it('Mail filter is in the navigation after Tools and Web tools and marked current; forms carry both tokens and post only to fixed paths', () => {
     const ids = OWNER_SECTIONS.map((s) => s.id);
-    expect(ids.indexOf('mail-filter')).toBe(ids.indexOf('tools') + 1);
+    expect(ids.indexOf('web-tools')).toBe(ids.indexOf('tools') + 1);
+    expect(ids.indexOf('mail-filter')).toBe(ids.indexOf('tools') + 2);
     const html = render();
     expect(html).toContain('<a href="/owner/mail-filter" aria-current="page">Mail filter</a>');
     expect(html).toContain('data-section="mail-filter"');

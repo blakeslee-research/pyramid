@@ -212,3 +212,76 @@ export async function appClientSecret(env: Env, app: PanelSecretApp): Promise<st
   if (row === null || typeof row !== 'object') return null;
   return openPanelSecret(env, row.sealed, aad);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Web tool keys (S4): the key of one owner-defined web tool, entered on the owner panel and stored only sealed, in the same
+// `secrets` table under `tool:<toolId>:<first 12 hex of sha256(host)>`. Same key and form as a panel secret; the additional
+// data `tool1:<toolId>:<host>` (never the `app1:` of a client secret) binds it to its tool AND its host, so a definition that
+// points at another host cannot open it: the owner enters the key again. Who may call what:
+//   - sealWebToolKey: only src/settings/store.ts (the panel's apply);
+//   - webToolKey: only src/core/egress.ts (createWebEgress), which attaches the value after everything else validated.
+
+/** A web tool's key: 8..2,048 printable ASCII characters, no space. */
+export const WEB_KEY_RE = /^[!-~]{8,2048}$/;
+
+/** The web tool a key belongs to: its stable id and the host of its stored definition. */
+export interface WebKeyOwner { id: string; host: string }
+
+const WEB_KEY_ID_RE = /^[a-z][a-z0-9_-]{1,40}$/;
+const WEB_KEY_HOST_RE = /^[a-z0-9.-]{1,253}$/;
+
+/** The additional data of a web tool's key: `tool1:<toolId>:<host>`. A malformed owner is a bare internal. */
+function webKeyAad(o: WebKeyOwner): string {
+  if (o === null || typeof o !== 'object' || typeof o.id !== 'string' || !WEB_KEY_ID_RE.test(o.id)
+    || typeof o.host !== 'string' || !WEB_KEY_HOST_RE.test(o.host)) {
+    throw new BridgeError('internal');
+  }
+  return `tool1:${o.id}:${o.host}`;
+}
+
+/** The secret name of a web tool's key: `tool:<toolId>:<first 12 hex of sha256(host)>`. A malformed owner is a bare internal. */
+export async function webKeyRefOf(o: WebKeyOwner): Promise<`tool:${string}:${string}`> {
+  webKeyAad(o);
+  return `tool:${o.id}:${(await sha256Hex(o.host)).slice(0, 12)}`;
+}
+
+/** Seals a web tool's key for `o`. A bare internal (no value) when the key fails WEB_KEY_RE or LINKED_TOKEN_KEY is unusable. */
+export async function sealWebToolKey(env: Env, plain: string, o: WebKeyOwner): Promise<string> {
+  const aad = webKeyAad(o);
+  if (typeof plain !== 'string' || !WEB_KEY_RE.test(plain)) throw new BridgeError('internal');
+  const key = await appSecretKey(env);
+  if (key === null) throw new BridgeError('internal');
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: freshBytes(encoder.encode(aad)) }, key, freshBytes(encoder.encode(plain)));
+  return `s1.${b64urlEncode(iv)}.${b64urlEncode(new Uint8Array(ct))}`;
+}
+
+/**
+ * The key of web tool `o`, read from the Durable Object once per call (nothing is cached) and opened with the tool's own
+ * additional data; null when it is missing or does not open (another host, another deployment key, tampering). A malformed
+ * owner is a bare internal; a state failure is internal{state_unavailable | state_method_missing}, as appClientSecret.
+ */
+export async function webToolKey(env: Env, o: WebKeyOwner): Promise<string | null> {
+  const aad = webKeyAad(o);
+  const name = await webKeyRefOf(o);
+  let row: { sealed: string; at: number } | null;
+  try {
+    row = await stateCall(getState(env), 'secretGet', name);
+  } catch (e) {
+    const missing = e instanceof BridgeError && e.code === 'internal' && e.detail.reason === 'state_method_missing';
+    throw new BridgeError('internal', { reason: missing ? 'state_method_missing' : 'state_unavailable' });
+  }
+  const m = row !== null && typeof row === 'object' && typeof row.sealed === 'string' ? SEALED_RE.exec(row.sealed) : null;
+  if (m === null) return null;
+  const key = await appSecretKey(env);
+  if (key === null) return null;
+  try {
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: freshBytes(b64urlDecode(m[1]!)), additionalData: freshBytes(encoder.encode(aad)) },
+      key, freshBytes(b64urlDecode(m[2]!)));
+    const v = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(pt);
+    return WEB_KEY_RE.test(v) ? v : null;
+  } catch {
+    return null;
+  }
+}

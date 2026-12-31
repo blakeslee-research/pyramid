@@ -11,7 +11,7 @@ import type { AppsView, ProviderAppView, ProviderKind } from './types';
 export const APPS_UNAVAILABLE_TEXT = 'The provider apps could not be read just now. Reload the page to try again.';
 export const NO_APPS_TEXT = 'No provider app yet. Add a Google or a Microsoft app below, then add accounts on the Accounts page.';
 export const SECRET_WRITE_ONLY_TEXT = 'Pyramid stores the secret sealed and never shows it again, not even in part.';
-export const SECRETS_FORGET_CONFIRM = 'Delete every stored client secret that no app uses any more? An app you removed can then not be restored with Undo without entering its secret again.';
+export const SECRETS_FORGET_CONFIRM = 'Delete every stored client secret that no app uses and every web tool key that no web tool uses? An app or web tool you removed can then not be restored with Undo without entering its secret or key again.';
 
 const AUTHORITY_TEXT: Readonly<Record<string, string>> = Object.freeze({
   common: 'Any Microsoft account: personal (Outlook.com) and work or school',
@@ -148,8 +148,8 @@ ${googleHowTo(v.redirectUri)}
 ${settingsForm(v, 'app-put', { app: '', provider: 'microsoft' }, appInputs('microsoft', null), 'Review the new app', { id: 'add-microsoft-app' })}
 ${microsoftHowTo(v.redirectUri)}`;
   const unused = v.unusedSecrets === null || v.unusedSecrets === 0 ? ''
-    : `<h2>Stored secrets no app uses</h2>
-<p id="unused-secrets">${esc(v.unusedSecrets === 1 ? '1 stored secret is' : `${v.unusedSecrets} stored secrets are`)} no longer used by any app (left from a removed app or an earlier client ID).</p>
+    : `<h2>Stored secrets nothing uses</h2>
+<p id="unused-secrets">${esc(v.unusedSecrets === 1 ? '1 stored secret is' : `${v.unusedSecrets} stored secrets are`)} no longer used by any app or web tool (left from a removed app or web tool, an earlier client ID or an earlier web tool host).</p>
 ${actionForm(v, 'secrets-forget-unused', 'Delete unused secrets', { confirm: SECRETS_FORGET_CONFIRM })}`;
   const lead = 'The Google and Microsoft apps Pyramid signs your accounts in through. You register an app once per provider; every account of that provider can use it.';
   const body = `${tokenKeyBanner(v.tokenKeyMissing)}${problems}${list}

@@ -133,11 +133,11 @@ describe('the plan itself', () => {
 
   it('unknown sections are kept verbatim', async () => {
     const b = await base();
-    // S3: `tools` became a known section, so the still-unknown S4 name `web` stands in for "a section this code does
-    // not know".
-    const doc: PanelDoc = { v: 1, sections: { ...b.sections, web: { minReader: 2, items: { x: [1, 2] } } } };
+    // S4: `web` became a known section (as `tools` did in S3), so the still-unknown S5 name `providers` stands in for "a
+    // section this code does not know".
+    const doc: PanelDoc = { v: 1, sections: { ...b.sections, providers: { minReader: 2, items: { x: [1, 2] } } } };
     const p = await ok(doc, update({ label: 'Renamed' }));
-    expect(p.next.sections.web).toEqual({ minReader: 2, items: { x: [1, 2] } });
+    expect(p.next.sections.providers).toEqual({ minReader: 2, items: { x: [1, 2] } });
   });
 
   it('a first policy section starts from what the deployment applies, so a partial patch changes only what it names', async () => {

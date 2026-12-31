@@ -80,7 +80,7 @@ describe('the section rule', () => {
     }
   });
 
-  it.each(['apps', 'accounts', 'icloud', 'policy', 'tools', 'mailFilter'] as const)(
+  it.each(['apps', 'accounts', 'icloud', 'policy', 'tools', 'mailFilter', 'web'] as const)(
     'A-5: a valid shell whose items is null or absent makes %s unreadable, with its problem (never fail-closed silently)', (section) => {
       for (const sec of [{ minReader: 1, items: null }, { minReader: 1 }]) {
         const v = validateDoc({ v: 1, sections: { [section]: sec } });
@@ -133,7 +133,7 @@ describe('never throws', () => {
 
   it('failClosedFor gives the default of each named section only', () => {
     // F1: the mail filter is a section like the others; `cause` says why it cannot be applied.
-    expect(failClosedFor(['icloud'])).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null });
+    expect(failClosedFor(['icloud'])).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null, web: null });
     expect(failClosedFor([])).toEqual(EMPTY_VIEW);
     expect(failClosedFor(['mailFilter'])).toEqual({ ...EMPTY_VIEW, mailFilter: { state: 'unreadable', cause: 'section' } });
     expect(failClosedFor(['mailFilter'], 'settings')).toEqual({ ...EMPTY_VIEW, mailFilter: { state: 'unreadable', cause: 'settings' } });

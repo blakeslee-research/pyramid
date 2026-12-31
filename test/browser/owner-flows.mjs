@@ -2,7 +2,7 @@
 //
 // Drives headless Chromium with a CDP virtual authenticator against `wrangler dev` (start-worker.sh) and covers:
 // first-time setup (resident key required; a non-discoverable authenticator cannot enroll), sign-out/sign-in with
-// discoverable credentials, the owner panel's nine pages (Overview, Accounts, Provider apps, Policy, Tools, Mail filter, Changes,
+// discoverable credentials, the owner panel's ten pages (Overview, Accounts, Provider apps, Policy, Tools, Web tools, Mail filter, Changes,
 // Activity, Security, reached through its navigation, and the activity filter), the mail filter (a rule, a category, the AI
 // switch, the test box, the counts, and tool calls that no longer see the caught message), the S2 settings flow (a provider app, an account,
 // switches off and on, the allowlist, the change log and undo: restricting changes without the passkey, widening ones with
@@ -261,7 +261,7 @@ const dd = (label) => page.locator(`dt:text-is("${label}") + dd`);
 // The owner panel's pages (src/auth/pages/layout.ts OWNER_SECTIONS): where each owner action's form lives.
 const PANEL = {
   overview: '/owner', accounts: '/owner/accounts', apps: '/owner/apps', policy: '/owner/policy', tools: '/owner/tools', changes: '/owner/changes',
-  activity: '/owner/activity', security: '/owner/security', mailFilter: '/owner/mail-filter',
+  activity: '/owner/activity', security: '/owner/security', mailFilter: '/owner/mail-filter', webTools: '/owner/web-tools',
 };
 const tab = (label) => page.locator(`nav.tabs a:text-is("${label}")`);
 /** The text of the Overview's "Connect Claude" tile: its state and detail ("Armed until …" / "Not armed No connection …"). */
@@ -439,14 +439,14 @@ try {
   await budget(16);
   await goto(PANEL.overview);
   const tabs = await page.locator('nav.tabs a').evaluateAll((as) => as.map((a) => ({ text: a.textContent, href: a.getAttribute('href'), current: a.getAttribute('aria-current') })));
-  check('the navigation lists Overview, Accounts, Provider apps, Policy, Tools, Mail filter, Changes, Activity and Security in that order, Overview marked as the current page',
+  check('the navigation lists Overview, Accounts, Provider apps, Policy, Tools, Web tools, Mail filter, Changes, Activity and Security in that order, Overview marked as the current page',
     JSON.stringify(tabs.map((t) => [t.text, t.href])) === JSON.stringify([['Overview', '/owner'], ['Accounts', '/owner/accounts'], ['Provider apps', '/owner/apps'],
-      ['Policy', '/owner/policy'], ['Tools', '/owner/tools'], ['Mail filter', '/owner/mail-filter'], ['Changes', '/owner/changes'], ['Activity', '/owner/activity'], ['Security', '/owner/security']])
+      ['Policy', '/owner/policy'], ['Tools', '/owner/tools'], ['Web tools', '/owner/web-tools'], ['Mail filter', '/owner/mail-filter'], ['Changes', '/owner/changes'], ['Activity', '/owner/activity'], ['Security', '/owner/security']])
       && tabs.filter((t) => t.current === 'page').map((t) => t.text).join() === 'Overview', tabs);
   check('Overview: the accounts tile counts the one configured account and reads as a sentence ("1 account: N working")',
     /1 account: \d+ working/.test(((await page.locator('#tile-accounts').textContent()) ?? '').replace(/\s+/g, ' ')), await page.locator('#tile-accounts').textContent());
   for (const [label, href] of [['Accounts', PANEL.accounts], ['Provider apps', PANEL.apps], ['Policy', PANEL.policy], ['Tools', PANEL.tools],
-    ['Mail filter', PANEL.mailFilter], ['Changes', PANEL.changes], ['Activity', PANEL.activity], ['Security', PANEL.security], ['Overview', PANEL.overview]]) {
+    ['Web tools', PANEL.webTools], ['Mail filter', PANEL.mailFilter], ['Changes', PANEL.changes], ['Activity', PANEL.activity], ['Security', PANEL.security], ['Overview', PANEL.overview]]) {
     await tab(label).click();
     await page.waitForURL(`${ORIGIN}${href}`);
     check(`${label}: reached through the navigation, titled ${label}, marked as the current page`,
@@ -1386,6 +1386,80 @@ try {
   check('back to the built-ins: the send tool is shown again, the preset is gone, and the MCP tool list is the built-in one again',
     presetBack && (await toolCard('mail_send').getAttribute('data-state')) === 'shown' && (await page.locator('[data-preset]').count()) === 0
       && JSON.stringify([...backNames].sort()) === JSON.stringify([...builtinNames].sort()), { backNames });
+
+  // ============================================================================================ 9c. web tools (S4)
+  // A web tool is a web address the owner lets Claude call. Creating one needs the passkey, switching it off and removing it
+  // do not; its key is never shown again. The host is under .invalid, which never resolves, so nothing leaves this machine:
+  // the test button then shows that the service could not be reached.
+  step('9c. Web tools: define one with the passkey, its key shown nowhere, listed to Claude, tested, switched off and removed');
+  await budget(24);
+  const WEB_KEY = 'FAKE-web-key-Zq81mWx4';
+  const WEB_HOST = 'api.example.invalid';
+  const webNames = async () => (rpcOf(await toolsList(tok5.access_token))?.result?.tools ?? []).map((t) => t.name);
+  await goto(PANEL.webTools);
+  check('Web tools: says what a web tool is, has none yet and offers a new one',
+    ((await page.locator('body').textContent()) ?? '').includes('Claude never sees the key') && (await page.locator('#web-empty').count()) === 1
+      && (await page.locator('#web-new').count()) === 1);
+  await page.click('#web-new');
+  await page.waitForURL(`${ORIGIN}/owner/web-tool?new=1`);
+  const fillKey = async () => {
+    if (!HAS_LINK_KEY) return;
+    await page.selectOption('#web-form select[name="auth"]', 'bearer');
+    await page.fill('#web-form input[name="secret"]', WEB_KEY);
+  };
+  await page.fill('#web-form input[name="name"]', 'look_up_place');
+  await page.fill('#web-form textarea[name="description"]', 'Looks up a place.');
+  await page.fill('#web-form input[name="url"]', `https://${WEB_HOST}/v1/places/{city}`);
+  await fillKey();
+  expectHttpErrors = true; // a placeholder without a row is answered 422 with the editor again
+  await page.click('#web-form button[type="submit"]');
+  await page.waitForSelector('[data-web-arg="city"]');
+  expectHttpErrors = false;
+  check('a new {placeholder} brings the editor back with a row for it, the typed address kept and the key field empty',
+    (await page.locator('#web-form input[name="url"]').inputValue()) === `https://${WEB_HOST}/v1/places/{city}`
+      && (await page.locator('#web-form input[name="secret"]').inputValue()) === '' && (await page.locator('[data-error="arg.city"]').count()) === 1);
+  await page.fill('#web-form input[name="arg.city.description"]', 'The city');
+  await fillKey();
+  await page.click('#web-form button[type="submit"]');
+  await page.waitForSelector('#confirm-change');
+  await dumpPage('confirm-web-tool');
+  check('the confirm page shows where it is sent and what Claude will read, warns about free text, asks for the passkey, and never holds the key',
+    (await direction()) === 'widen' && (await page.locator('[data-web="host"]').textContent()) === WEB_HOST
+      && ((await page.locator('#web-claude [data-preview="description"]').textContent()) ?? '').includes(WEB_HOST)
+      && ((await page.locator('[data-plan-warning]').allTextContents()).join(' ')).includes('free text')
+      && !(await page.content()).includes(WEB_KEY), await direction());
+  if (HAS_LINK_KEY) await page.fill('#confirm-change input[name="secret"]', WEB_KEY);
+  await confirmPlan('/owner/web-tools?notice=settings-applied-tools');
+  const webRow = ((await page.locator('#web-tools tbody tr').first().textContent()) ?? '').replace(/\s+/g, ' ');
+  check('the list shows the service, on, today’s calls against the limit and whether the key is stored, never the key',
+    webRow.includes(WEB_HOST) && webRow.includes('0 of 100') && webRow.includes(HAS_LINK_KEY ? 'stored' : 'sends no key')
+      && !(await page.content()).includes(WEB_KEY), webRow);
+  check('Claude’s tool list has the new web tool', (await webNames()).includes('look_up_place'), await webNames());
+  await budget(20);
+  await page.click('#web-tools a:text-is("Open")');
+  await page.waitForSelector('#web-test-form');
+  await page.fill('#web-test-form input[name="test.city"]', 'Oslo');
+  await page.click('#web-test-form button[type="submit"]');
+  await page.waitForSelector('#web-test-result', { timeout: 30_000 });
+  check('the test button runs the saved tool and says what happened (the .invalid host cannot be reached)',
+    (await page.locator('#web-test-result').getAttribute('data-outcome')) === 'refused', await page.locator('#web-test-result').textContent());
+  await goto(`${PANEL.activity}?tool=web`);
+  const webCalls = ((await page.locator('#activity tbody tr').allTextContents()) ?? []).map((t) => t.replace(/\s+/g, ' '));
+  check('Activity lists the web tool call with its name and service, no account and never the value typed',
+    webCalls.length === 1 && webCalls[0].includes('look_up_place (web tool)') && webCalls[0].includes(WEB_HOST) && !webCalls[0].includes('Oslo') && !webCalls[0].includes('iCloud'), webCalls);
+  await goto(PANEL.webTools);
+  await page.click('#web-tools button:text-is("Switch off")');
+  await page.waitForURL(planUrl);
+  check('switching a web tool off only restricts: no passkey', (await direction()) === 'narrow' && (await page.locator('#confirm-change[data-stepup]').count()) === 0, await direction());
+  await confirmPlan('/owner/web-tools?notice=settings-applied-tools');
+  check('switched off, Claude’s tool list no longer has it', !(await webNames()).includes('look_up_place'));
+  await page.click('#web-tools button:text-is("Remove")');
+  await page.waitForURL(planUrl);
+  check('removing a web tool only restricts: no passkey', (await direction()) === 'narrow', await direction());
+  await confirmPlan('/owner/web-tools?notice=settings-applied-tools');
+  await goto(PANEL.changes);
+  check('the change log names the web tool changes and never the key',
+    ((await page.locator('#changes').textContent()) ?? '').includes('Web tool look_up_place') && !(await page.content()).includes(WEB_KEY));
 
   // ============================================================================================ 10. passkeys
   step('10a. The first passkey still signs in');

@@ -51,6 +51,11 @@
 // a change that only hides more mail is narrow, one that could show mail that was hidden needs the passkey, judged on the
 // stored documents for every account, switched-off and future ones included. Two different stored filters of which either
 // cannot be read are never narrow.
+// THE WEB TOOLS (S4). The `web.*` edits (src/settings/web-plan.ts applies them on the stored items; dropped entries stay as
+// they are). A web tool may not take the name of any other tool (reservedToolNames), nor a built-in or preset that of a stored
+// web tool, a dropped one included (webNamesOf). The classifier adds webNarrower: only switching off, removing and lowering a
+// limit are narrow, and never a change after which a web tool is live that was not (also when only the tools section changed: a
+// removed preset or a restored name can wake a web tool dropped for its name). A new key is 'widen' like every secret.
 // The only gateway modules this file imports are src/gateway/accounts.ts (visibleBindings) and
 // src/gateway/tool-catalog.ts (catalogTool and presetProblem, called at plan time, never at load).
 import { normalizeAddress } from '../core/address';
@@ -73,10 +78,12 @@ import { MAIL_FILTER_MIN_READER } from './mail-filter-doc';
 import { applyMailFilterEdit, flattenMailFilterItems, isMailFilterEdit, mailFilterNarrower, type MailFilterEdit } from './mail-filter-plan';
 import {
   BUILTIN_TOOL_NAMES, MAX_FORMER_NAMES, MAX_PRESETS, TOOLS_MIN_READER, isBuiltinToolName, isCategoryToolName, isToolName,
-  presetShapeProblem, toolDescriptionProblem,
+  presetShapeProblem, reservedToolNames, toolDescriptionProblem,
   type BuiltinOverride, type BuiltinToolName, type CategoryToolName, type JsonValue, type PresetDef, type ToolsItems, type ToolsView,
 } from './tools-doc';
 import { droppedTools, isPlainObject, validateDoc, type ValidatedDoc } from './validate';
+import { WEB_MIN_READER, storedWebNames } from './web-doc';
+import { applyWebEdit, flattenWebItems, isWebEdit, webNarrower, type WebEdit } from './web-plan';
 
 export type SettingsEdit =
   | { kind: 'app.put'; id: AppId; app: Omit<PanelApp, 'secretRef'>; secret?: string }       // secret write-only
@@ -94,14 +101,18 @@ export type SettingsEdit =
   | { kind: 'preset.put'; name: string; previous?: string; preset: Omit<PresetDef, 'formerNames'> }               // previous = rename
   | { kind: 'preset.remove'; name: string }
   // The mail filter's edits (MailFilterEdit in ./mail-filter-plan, where each is described).
-  | MailFilterEdit;
+  | MailFilterEdit
+  // S4: the web tools' edits (WebEdit in ./web-plan, where each is described). web.put's `key` is write-only.
+  | WebEdit;
 
 export type { MailFilterEdit, MailFilterTarget } from './mail-filter-plan';
+export type { WebEdit } from './web-plan';
 
 export interface PlannedChange {
   base: number; next: PanelDoc; summary: string; direction: 'narrow' | 'widen';
   changedPaths: readonly string[]; hash: string; secretPuts: readonly { name: string; plain: string }[]; undoOf: number | null;
-  /** The edit this plan was made from (applyChange re-plans it from fresh state). Holds an app.put's secret: never log or render it. */
+  /** The edit this plan was made from (applyChange re-plans it from fresh state). Holds an app.put's secret or a web.put's key:
+   *  never log or render it. */
   edit: SettingsEdit;
 }
 
@@ -117,7 +128,8 @@ function cloneDoc(d: PanelDoc): PanelDoc {
 }
 
 function setSection(doc: PanelDoc, name: SectionName, items: unknown): void {
-  const minReader = name === 'tools' ? TOOLS_MIN_READER : name === 'mailFilter' ? MAIL_FILTER_MIN_READER : SECTION_MIN_READER[name];
+  const minReader = name === 'tools' ? TOOLS_MIN_READER : name === 'mailFilter' ? MAIL_FILTER_MIN_READER
+    : name === 'web' ? WEB_MIN_READER : SECTION_MIN_READER[name];
   Object.defineProperty(doc.sections, name, {
     value: { minReader, items }, enumerable: true, writable: true, configurable: true,
   });
@@ -210,6 +222,13 @@ function carriedNames(c: Carried): Set<string> {
   }
   for (const n of Object.keys(c.presets)) { out.add(n); formers(c.presets[n]); }
   return out;
+}
+
+/** S4: the names the stored web tools hold (dropped entries and an unreadable section read leniently): no built-in or preset
+ *  may take one, because the web tool would then be dropped. */
+function webNamesOf(cur: ValidatedDoc): Set<string> {
+  const sec: unknown = cur.doc?.sections.web;
+  return storedWebNames(isPlainObject(sec) ? sec.items : null);
 }
 
 /** A mutable copy of the readable tools view (null-prototype maps), or an empty one when the section is missing. A stored
@@ -323,7 +342,10 @@ function toolSet(cur: ValidatedDoc, next: PanelDoc, edit: Extract<SettingsEdit, 
     if (wanted !== b && isBuiltinToolName(wanted)) return refuse('tool_name_taken', { ...f, field: 'name' });
     const old = o.name ?? b;
     if (wanted !== old) {
-      if (currentNames(items, b).has(wanted) || reserved.has(wanted)) return refuse('tool_name_taken', { ...f, field: 'name' });
+      // S4: restoring the default name is always possible (no web tool in use has a default name).
+      if (currentNames(items, b).has(wanted) || reserved.has(wanted) || (wanted !== b && webNamesOf(cur).has(wanted))) {
+        return refuse('tool_name_taken', { ...f, field: 'name' });
+      }
       if (old !== b) o.formerNames = retire(o.formerNames, old);
       items.builtin[b] = o;
       takeName(items, wanted);
@@ -370,7 +392,8 @@ function presetPut(cur: ValidatedDoc, next: PanelDoc, edit: Extract<SettingsEdit
     old = items.presets[prev];
   }
   // A-3: a dropped entry's names stay reserved (carriedNames).
-  if (name !== prev && (currentNames(items, undefined, typeof prev === 'string' ? prev : undefined).has(name) || carriedNames(carried).has(name))) {
+  if (name !== prev && (currentNames(items, undefined, typeof prev === 'string' ? prev : undefined).has(name) || carriedNames(carried).has(name)
+    || webNamesOf(cur).has(name))) {
     return refuse('tool_name_taken', { ...f, field: 'name' });
   }
   // Dropped presets are still stored, so they count towards MAX_PRESETS.
@@ -454,6 +477,20 @@ async function applyEdit(cur: ValidatedDoc, curDoc: PanelDoc, curRev: number, ed
     else setSection(next, 'mailFilter', JSON.parse(canonicalJson(r.items)));
     touched.add('mailFilter');
     return { next, touched, summary: r.summary, secretPuts: [], undoOf: null };
+  }
+
+  if (isWebEdit(edit)) {
+    // An unreadable section is never overwritten by an edit (undo is the way out). The stored tools section gives the names
+    // that are taken, readable or not.
+    const blocked = need('web');
+    if (blocked !== null) return blocked;
+    const sec: unknown = curDoc.sections.tools;
+    const r = await applyWebEdit(cur, edit, base.hostname, reservedToolNames(isPlainObject(sec) ? sec.items : null));
+    if ('refused' in r) return { refused: Object.freeze([r.refused]) };
+    if (r.items === null) delete (next.sections as Record<string, unknown>).web;
+    else setSection(next, 'web', r.items);
+    touched.add('web');
+    return { next, touched, summary: r.summary, secretPuts: r.secretPuts, undoOf: null };
   }
 
   switch (edit.kind) {
@@ -661,7 +698,8 @@ const KNOWN: ReadonlySet<string> = new Set(ALL_SECTION_NAMES);
 /**
  * The document flattened to path → canonical value (accounts keyed by id; ops and daily caps one path per key). S3: the
  * tools section as `tools/builtin/<base>/<member>` and `tools/presets/<name>/<member>` (and `tools/minReader`). A readable
- * mail filter as flattenMailFilterItems (a rule by its index, never its value), an unreadable one as `mailFilter/items`.
+ * mail filter as flattenMailFilterItems (a rule by its index, never its value), an unreadable one as `mailFilter/items`. The
+ * web section as `web/dailyCalls` and `web/tools/<id>/<member>` (flattenWebItems), or `web/items` when it cannot be read.
  */
 export function flattenDoc(doc: PanelDoc): Map<string, string> {
   const out = new Map<string, string>();
@@ -702,6 +740,10 @@ export function flattenDoc(doc: PanelDoc): Map<string, string> {
     } else if (name === 'mailFilter') {
       const paths = flattenMailFilterItems(items);
       if (paths === null) put('mailFilter/items', items);
+      else for (const [p, v] of paths) put(p, v);
+    } else if (name === 'web') {
+      const paths = flattenWebItems(items);
+      if (paths === null) put('web/items', items);
       else for (const [p, v] of paths) put(p, v);
     } else {
       put(`${name}/items`, items);
@@ -759,8 +801,8 @@ function pathsAllowNarrow(a: ReadonlyMap<string, string>, b: ReadonlyMap<string,
     if (section === 'policy' && parts.length >= 2 && NARROW_POLICY_FIELD.test(parts.slice(1).join('/'))) continue;
     // S3: every tools path other than minReader (above) is judged by the tool model (toolsNarrower).
     if (section === 'tools' && parts.length >= 2) continue;
-    // And every mailFilter path by mailFilterNarrower.
-    if (section === 'mailFilter' && parts.length >= 2) continue;
+    // Every mailFilter path by mailFilterNarrower, and every web path by webNarrower.
+    if ((section === 'mailFilter' || section === 'web') && parts.length >= 2) continue;
     return false;
   }
   return true;
@@ -889,6 +931,7 @@ export function latentDoc(v: ValidatedDoc, base: Config): ValidatedDoc {
       policy,
       tools: view.tools,
       mailFilter: view.mailFilter,
+      web: view.web,
     },
   };
 }
@@ -1092,8 +1135,8 @@ export function droppedContentKept(cur: ValidatedDoc, next: ValidatedDoc): boole
  * The classifier (see the header): 'narrow' only when provably narrower on the effective model AND on the latent model
  * (every account and iCloud switched on, every deployment ceiling lifted), and (S3) on the tool model (toolsNarrower,
  * which is latent by construction; nothing in Config reads the tools section, so a tools edit leaves the other models
- * unchanged) and on the stored tool content (droppedContentKept), and on the mail filter (mailFilterNarrower, latent by
- * construction too); any doubt or failure is 'widen'.
+ * unchanged) and on the stored tool content (droppedContentKept), on the mail filter (mailFilterNarrower) and on the web tools
+ * (webNarrower), both latent by construction too; any doubt or failure is 'widen'.
  */
 export function classifyChange(env: Env, base: Config, cur: ValidatedDoc, next: ValidatedDoc): 'narrow' | 'widen' {
   try {
@@ -1104,6 +1147,7 @@ export function classifyChange(env: Env, base: Config, cur: ValidatedDoc, next: 
     if (!droppedContentKept(cur, next)) return 'widen';
     if (!toolsNarrower(cur.view.tools, next.view.tools)) return 'widen';
     if (!mailFilterNarrower(cur, next)) return 'widen';
+    if (!webNarrower(cur, next)) return 'widen';
     const a = effectiveModel(env, base, cur);
     const b = effectiveModel(env, base, next);
     if (a === null || b === null) return 'widen';
@@ -1179,10 +1223,13 @@ export async function planChange(cur: SettingsSnapshot, edit: SettingsEdit, env:
     if (nextValid.doc === null) return refuse('settings_doc_invalid');
     // A-3: a dropped tools entry carried over verbatim keeps its problem (`preset_dropped`, `tool_text_dropped`); one that
     // the current document already has is not a refusal (any new one is).
-    const carriedProblems = new Set(curValid.problems.filter((p) => p.code === 'preset_dropped' || p.code === 'tool_text_dropped')
+    const carriedProblems = new Set(curValid.problems
+      .filter((p) => p.code === 'preset_dropped' || p.code === 'tool_text_dropped' || p.code === 'web_tool_dropped')
       .map((p) => canonicalJson(p)));
     const problems = nextValid.problems.filter((p) => ((p.section !== undefined && edited.touched.has(p.section))
-      || (p.code === 'account_app_unknown' && (edited.touched.has('apps') || edited.touched.has('accounts'))))
+      || (p.code === 'account_app_unknown' && (edited.touched.has('apps') || edited.touched.has('accounts')))
+      // S4: a tools edit that would make a web tool lose its name (refused above already; belt and braces).
+      || (p.code === 'web_tool_dropped' && edited.touched.has('tools')))
       && !carriedProblems.has(canonicalJson(p)));
     if (problems.length > 0) return { refused: Object.freeze(problems) };
 
@@ -1194,8 +1241,10 @@ export async function planChange(cur: SettingsSnapshot, edit: SettingsEdit, env:
 
     const changedPaths = changedPathsOf(curFlat, nextFlat);
     for (const s of edited.secretPuts) {
-      const app = s.name.split(':')[1] ?? '';
-      if (!changedPaths.includes(`apps/${app}/secret`)) changedPaths.push(`apps/${app}/secret`);
+      // `app:<app id>:<hash>` or, S4, `tool:<web tool id>:<hash>`.
+      const [kind, id] = s.name.split(':');
+      const path = kind === 'tool' ? `web/tools/${id ?? ''}/key` : `apps/${id ?? ''}/secret`;
+      if (!changedPaths.includes(path)) changedPaths.push(path);
     }
     changedPaths.sort();
     const direction = edited.secretPuts.length > 0 ? 'widen' : classifyChange(env, base, curForEdit, nextValid);

@@ -722,6 +722,66 @@ When done, keep the setup, or click **Remove the whole mail filter** at the bott
 
 ---
 
+## 15. Web tools (S4)
+
+About ten minutes, after the S4 deploy ([DEPLOY.md section 32](DEPLOY.md#32-updating-a-live-deployment-s4-web-tools)), with `pnpm exec wrangler tail` open. Items 15.1 to 15.7 send no key and nothing private. Items 15.8 and 15.9 are optional. No real web service has been called by the build or its tests, so what follows is what is **expected**.
+
+- [ ] **15.1 Nothing changes until you make a tool**
+  - **Do:** open **Web tools** on the panel. In Claude run `account_info`.
+  - **Expected:** ten pages in the navigation; "You have no web tools yet."; "Calls today: 0 of 1,000" under **All web tools together**. Claude has the tools it had before.
+  - **If it fails:** an internal error on `/owner/web-tools`: roll back (DEPLOY.md section 32).
+  - Observed: ______________________________
+
+- [ ] **15.2 A reading tool without a key**
+  - **Do:** click **New web tool**. **Name:** `example_page`. **What Claude reads about this tool:** "Reads the example page. Use it only when I ask for a test." **Method:** GET. **Address:** `https://example.com/?note={note}`. Press **Review the new web tool**: a row for `{note}` appears. Choose **Free text**, form **One word**, give it a meaning ("Any one word"), leave **No key** and the limits, and press the button again. Read the page, then **Confirm with passkey and save**.
+  - **Expected:** the check page shows **What will be sent, and where** (`GET https://example.com/?note={note}`, "No key is sent.") and **What Claude will read**. After saving, the list shows `example_page`, "Reads", **On**, "0 of 100", "sends no key".
+  - Observed: ______________________________
+
+- [ ] **15.3 Claude can call it** (new conversation)
+  - **Do:** ask Claude to run `example_page` with the word `hello`.
+  - **Expected:** the answer has status 200 and the text of the example page, marked as outside data; Claude treats it as data. In `wrangler tail`: `"event":"tool_call"` with `"tool":"web"` and `"called":"example_page"`, and `"event":"web_tool"` with `"status":200` and `"code":"ok"`. Neither line contains `hello`.
+  - **If it fails:** a new conversation does not list the tool: wait a few minutes and try another (see DEPLOY.md section 32, "Claude and new tools"), and report it.
+  - Observed: ______________________________
+
+- [ ] **15.4 The call is in Activity**
+  - **Do:** open **Activity**.
+  - **Expected:** a row "`example_page` (web tool)", succeeded, with "The service answered with status 200.", "Service: example.com" and "Passed note (5 characters)". The word `hello` appears nowhere.
+  - **If it fails:** a value you passed is shown: stop and report.
+  - Observed: ______________________________
+
+- [ ] **15.5 Your own test is marked as yours**
+  - **Do:** on **Web tools** click **Open** next to the tool. Under **Test the saved tool** type a word and click **Run the saved tool**. Then look at **Activity**.
+  - **Expected:** "The service answered with status 200." with the answer as Claude would get it; the new Activity row says "Your own test from the Web tools page, not a call by Claude."
+  - Observed: ______________________________
+
+- [ ] **15.6 Switching off needs no passkey, and Claude loses the tool**
+  - **Do:** click **Switch off**, then **Save this change**. In the conversation from 15.3, ask Claude to run the tool again.
+  - **Expected:** "This change only restricts what Claude may do, so no passkey is needed."; the call is refused as an unknown tool; a new conversation does not list it. No new Activity row for the refused call.
+  - **If it fails:** a switched-off tool still answers: stop and report.
+  - Observed: ______________________________
+
+- [ ] **15.7 Switching on needs the passkey**
+  - **Do:** click **Switch on**.
+  - **Expected:** the check page asks for your passkey ("Switching a web tool on lets Claude use it. Confirm it with your passkey.").
+  - **If it fails:** it saves without the passkey: stop and report.
+  - Observed: ______________________________
+
+- [ ] **15.8 Optional: an echoed key is removed** (never use a real key for this)
+  - **Do:** make a second reading tool whose address is on a service that **repeats the request headers back** in its answer (it will see your gateway's domain). Choose **As a bearer token** and type a made-up key such as `made-up-key-for-testing-1234`. Save with the passkey and run it from the test box.
+  - **Expected:** where the answer repeats the `Authorization` header, it reads `Bearer [key removed]`; the made-up key is on no page, in no Activity row and in no log line.
+  - **If it fails:** the made-up key appears anywhere: report it, and do not store a real key until it is fixed.
+  - Observed: ______________________________
+
+- [ ] **15.9 Optional: Cloudflare refuses a private address**
+  - **Do:** in a domain you control (not the gateway's own hostname or a name under it, which Pyramid refuses), add a **DNS only** record that points a name at a private address such as `10.0.0.1`. Make a reading tool for `https://` that name `/` and run it from the test box. Delete the record and the tool afterwards.
+  - **Expected:** Cloudflare's refusal: an answer with status 530 (error 1016), or "The service could not be reached." Never an answer from a private machine. This is Cloudflare's protection, not Pyramid's code, and it cannot be tried locally.
+  - **If it fails:** anything else answers: switch the tool off and report it.
+  - Observed: ______________________________
+
+When done, keep the tool, or click **Remove** (no passkey). The key of a removed tool stays stored until you use **Delete unused secrets** on **Provider apps**.
+
+---
+
 ## Index of unverified items
 
 | Item | What it is | Where it is checked | Fallback if it fails |

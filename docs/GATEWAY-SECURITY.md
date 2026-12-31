@@ -57,7 +57,7 @@ in the phase listed in D§18.
 | 20 | calendar gates, no ACTION:EMAIL | CAT(calendar) + CONN(caldav) | plus inspectors and snapshot-derived participants (SEC-86) |
 | 21 | never permanently delete | CAT(mail) + CONN | no delete routes (SEC-109); UID EXPUNGE only in `protocols/imap` `move()` |
 | 22 | optional daily caps | CORE | R: per scope, all-or-nothing |
-| 23 | one egress module, pinned targets | CORE | R: targets from manifests and config (SEC-76, 77) |
+| 23 | one egress module, pinned targets | CORE | R: targets from manifests and config (SEC-76, 77). *S4: still one module; a web tool's host is the owner's data (SEC-139 to SEC-141)* |
 | 24 | never fetch content URLs | CORE | *F1: no content URL is fetched still. Workers AI is the one new outbound channel for mail text, used only when the owner turns AI checking on (SEC-132).* |
 | 25 | IMAP injection | CONN (`protocols/imap`) | — |
 | 26 | SMTP STARTTLS fails closed | CORE (`protocols/smtp`, send recipe) | — |
@@ -678,14 +678,16 @@ Around them: `appClientSecret` is named only in `src/core/egress.ts`, `sealPanel
 
 *F1 (C§31; the mail filter, after S3).* Built: the `mailFilter` settings section and its passkey rule, one enforcement point around the mail connector, the optional read `describe`, the model call to Workers AI with its cache and budget, and the panel page (SEC-129 to SEC-138; SEC-24, SEC-122, SEC-127 and SEC-128 amended, SEC-119 extended by SEC-133; SEC-82 kept, `tools/list` is unchanged). **No Durable Object method is added and no schema changes.** New scan rules (`test/security/source-scan.test.ts`): the Workers AI binding and its `run`; the raw checked connector in the call context; `describe`; the imports of the filter and of its planner; no log line or `console` in the filter outside `enforce.ts`; the `mf-` keys are now written by `src/gateway/mail-filter/verdicts.ts` alone. *Not closed by F1:* residual risks 19 onward.
 
+*S4 (C§32; web tools, after F1).* Built: the `web` settings section and its passkey rule, a second egress for the owner's web tools with their sealed keys, the run path with its limits, idempotency and audit row, and the Web tools page with a test box (SEC-139 to SEC-152; SEC-23 amended, SEC-119 extended by SEC-151). **No Durable Object method is added, no schema changes, and with no web tool switched on the tool list is unchanged.** The new scan rules are listed in SEC-150; the `web-` keys are now written by `src/gateway/web-tools/run.ts` alone. *Not closed by S4:* residual risks 48 onward.
+
 ---
 
-## 3. SEC-75..138: new requirements
+## 3. SEC-75..152: new requirements
 
 Each requirement lists the phase whose exit criteria include it. SEC-114 and SEC-115 were added with D4c-mail-4
 (decision 49). SEC-116 to SEC-118 were added with S1a (Run 2, D§20; decisions 66, 71, 75, 76 and 77). **SEC-119 to SEC-123 were added with S2** (panel settings, sealed panel secrets,
 sign-in, the break-glass variable, REST writes; decisions 80 to 99). The numbers SEC-113 and SEC-114 are taken (SEC-113 contact provenance, SEC-114 the unsubscribe field), which is why the S2
-build plan's own numbering (SEC-113 to SEC-117) was moved up to these. **SEC-124 to SEC-128 were added with S3** (owner text, presets and hidden or renamed tools, the `tools` section's integrity, panel reads and keys with no caller, the rollback guard for a later mail filter; decisions 100 to 121); the later Run 2 requirements (the mail filter, web tools, owner-configured hosts) take the next free numbers, from SEC-129, when their steps are built. **SEC-129 to SEC-138 were added with F1**, the mail filter (decisions 122 to 144); web tools and owner-configured hosts take numbers from SEC-139.
+build plan's own numbering (SEC-113 to SEC-117) was moved up to these. **SEC-124 to SEC-128 were added with S3** (owner text, presets and hidden or renamed tools, the `tools` section's integrity, panel reads and keys with no caller, the rollback guard for a later mail filter; decisions 100 to 121); the later Run 2 requirements (the mail filter, web tools, owner-configured hosts) take the next free numbers, from SEC-129, when their steps are built. **SEC-129 to SEC-138 were added with F1**, the mail filter (decisions 122 to 144); web tools and owner-configured hosts take numbers from SEC-139. **SEC-139 to SEC-152 were added with S4**, web tools (decisions 145 to 167).
 
 **SEC-75. Connector static rules (P4b).** Every file under `src/connectors/**`:
 
@@ -1972,6 +1974,47 @@ are identifiers, never content (SEC-48). *Test:* `unit/auth/pages.test.ts` (each
 
 **SEC-138. Rolling back past the filter shows hidden mail: an accepted, documented hazard (F1; decision 143; C§31.11).** An already built version cannot be changed. **S3**, one step back, refuses all mail reads while a filter is stored (SEC-128), except under `PANEL_SETTINGS=off`, where S3 ignores the whole stored document and **shows hidden mail**; so does an **Undo** on S3's Changes page that goes back to before the first filter change, because it removes the section S3's guard looks for. **Any build older than S3** ignores the section and shows hidden mail. The stored rows survive and F1 applies them again on the way forward. *What the owner does (DEPLOY.md section 31):* before rolling back further than S3, accept that hidden mail becomes visible, or cut Claude off first with the kill switch or **Revoke all grants**, both of which stay in force on the older build. To have mail working on S3, remove the filter on F1 before rolling back. *Test:* `e2e/rollback-rehearsal.sh` (S3 ↔ F1; the stacked mode `REHEARSAL_STACKED=<ref>` reports what an older build does).
 
+**Web tools (S4).** A web tool is the owner's own data: one fixed address, with places Claude may fill in, that the gateway calls with a stored key (GATEWAY-DESIGN §20.5, C§32). It is an outbound channel: whatever Claude puts in an argument leaves to the service the owner chose. SEC-139 to SEC-150 are the twelve rules of the plan (R1 to R12); SEC-151 and SEC-152 are the passkey rule and the test box. They **amend SEC-23** (one egress module, pinned targets): the module is still the only one that calls `fetch`, and a web tool is its one target that comes from data, bounded by the rules below.
+
+**SEC-139. Only the stored host, over HTTPS (S4; R1).** The model never supplies a host, scheme, port, path template, method or header name. `buildWebRequest` (`src/gateway/web-tools/request.ts`) puts argument values only into places the owner's template left open, each **a whole** path segment, query value, header value or JSON string value, encoded for that place by code (a JSON value goes into a parsed tree as a typed value, never by joining text). A path value that is empty, `.`, `..` or holds `/`, `\`, `%` or a control character is refused. `createWebEgress` (`src/core/egress.ts`) builds `https://<host><path>` itself and refuses it unless it parses to exactly what was written (no port, user name or fragment, no segment added or removed). *Test:* `unit/gateway/web-tools/request.test.ts` (hostile values per place; a seeded property test over 2,000 inputs), `unit/core/web-egress.test.ts` (R1).
+
+**SEC-140. The host rule, at save time and again when sending (S4; R2).** `checkWebHost` (`src/core/owner-host.ts`): a plain lower-case DNS name (no IP literal in any spelling, port or user name), not the gateway's own hostname or a name under it, not `localhost`, `*.local`, `*.internal`, `*.arpa` or `*.workers.dev`, and no label starting `xn--`. It runs when a definition is saved (`webToolProblem`), when the stored settings are read (without the own-hostname part, which the read does not know) and in the egress before the key is read. *Test:* `unit/core/owner-host.test.ts`, `unit/core/web-egress.test.ts` (R2 and R3), `unit/settings/web-doc.test.ts`.
+
+**SEC-141. A web tool is never a way round Pyramid's own rules (S4; R3).** `checkWebHost` also refuses, with every name under each: `mail.me.com`, `icloud.com`, `icloud.com.cn`, `apple.com`, `graph.microsoft.com`, `graph.microsoft.us`, `login.microsoftonline.com`, `login.microsoft.com`, `login.live.com`, `outlook.office.com`, `outlook.office365.com`, `gmail.googleapis.com`, `www.googleapis.com`, `oauth2.googleapis.com`, `accounts.google.com` and `cloudflare.com` (the account that runs the gateway). *Not closed:* the list names the hosts Pyramid uses, not every alias, and not other mail-sending services. *Test:* `unit/core/owner-host.test.ts` (the deny list), `unit/core/web-egress.test.ts`.
+
+**SEC-142. Redirects are never followed (S4; R4).** The egress sends with `redirect: 'manual'` and refuses every 3xx as `upstream_unavailable{redirect_rejected}`; the target is not read, shown or logged. *Test:* `unit/core/web-egress.test.ts` (R4 and R9), `e2e/web-tools.test.ts`.
+
+**SEC-143. Five methods, fixed by the owner (S4; R5; decision 145).** `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, one per tool; a body only with `POST`, `PUT` and `PATCH`. Refused at save time and again in the egress. `PUT`, `PATCH` and `DELETE` are always marked as changing things. *Test:* `unit/settings/web-doc.test.ts`, `unit/core/web-egress.test.ts` (R5).
+
+**SEC-144. No header that could choose or carry something else (S4; R6).** `webHeaderNameProblem` (`src/core/owner-host.ts`), applied to fixed headers and to a key's header name, at save time and in the egress: a plain name, and none of `host`, `cookie`, `authorization`, `content-*`, `transfer-encoding`, `connection`, `keep-alive`, `upgrade`, `te`, `trailer`, `expect`, `via`, `forwarded`, `x-forwarded-*`, `x-real-ip`, `proxy-*`, `sec-*`, `cf-*`, `origin`, `referer`, `user-agent`, or the names that override a method or path at some servers (`x-http-method`, `x-http-method-override`, `x-method-override`, `x-original-url`, `x-rewrite-url`); `_` is read as `-`. No inbound request header is ever copied. *Test:* `unit/core/owner-host.test.ts` (R6), `unit/core/web-egress.test.ts`, `unit/settings/web-doc.test.ts`.
+
+**SEC-145. A key is bound to its tool and host, and attached last (S4; R7; decision 150).** A key is sealed with AES-GCM under `LINKED_TOKEN_KEY` with the additional data `tool1:<id>:<host>` (`sealWebToolKey`), so a changed host makes it unopenable and the key must be typed again: a stolen session cannot point a stored key at another service. It is opened only by `webToolKey` (`src/core/secrets.ts`) and attached only by `createWebEgress`, **after** every other part of the request has been checked. It is never in the settings document, a page, a change summary, a log or an audit row. *Test:* `unit/core/web-egress.test.ts` (the key opens only for its tool and host; R7), `unit/settings/web-plan.test.ts`, `security/web-tools-leak.test.ts`.
+
+**SEC-146. An echoed key does not reach the model (S4; R8; found in review, must-fix).** The egress replaces the key, in its plain re-encodings (as sent, percent-encoded, JSON- and HTML-escaped, base64 whole or inside a longer text, the Basic form), with `[key removed]`, in the content type and in the body, **twice**: on the answer as received, and again after the conversion to safe text, because decoding HTML entities and dropping tags and invisible characters can rebuild a key the first pass could not see. Every HTML spelling of a zero-width space is removed before the conversion (the converter would turn it into an ordinary space). After the egress the text is only cut, never transformed. *Not closed:* a service that transforms the key otherwise (C§32.8). *Test:* `unit/core/web-egress.test.ts` (R8, both passes), `unit/gateway/web-tools/run.test.ts` (R8 on the result), `unit/auth/web-tools-pages.test.ts`, `security/web-tools-leak.test.ts`.
+
+**SEC-147. One attempt, no cache, and an honest outcome (S4; R9).** `fetch` uses `cache: 'no-store'` (a key in a query or a custom header must not leave a cached answer), 15 seconds in all, one attempt and no retry. No error carries anything of the request or the answer. For a **changing** tool, anything thrown after the request was handed to the egress, other than a refusal the egress makes before it sends, becomes `outcome_unknown` (`chargeAndSend`, `src/gateway/web-tools/run.ts`), so it is not quietly sent again; with an `idempotencyKey` the record stays unknown. *Test:* `unit/core/web-egress.test.ts` (R4 and R9), `unit/gateway/web-tools/run.test.ts` (failures; an unexpected failure after the request was handed over; idempotency).
+
+**SEC-148. Limits are charged before sending and never given back (S4; R10; decision 146).** `charge` (`run.ts`): the tool's UTC minute, then its UTC day and the day of all web tools together in one transaction. A counter that cannot be written refuses the call. *Test:* `unit/gateway/web-tools/run.test.ts` (R10), `e2e/web-tools.test.ts`.
+
+**SEC-149. One audit row per call, without values (S4; R11; SEC-48).** `webAuditRecord` (`src/mcp/audit.ts`): **reads included** and refused calls too: the host, each argument's **name and length** (a boolean by name only), the status, and a mark for the owner's own test runs. Never a value, the key or anything of the answer; the `web_tool` log line likewise. A row that cannot be written does not change the answer. *Test:* `unit/gateway/web-tools/run.test.ts` (R11), `unit/mcp/web-tools.test.ts`, `security/web-tools-leak.test.ts`.
+
+**SEC-150. Only the owner defines a web tool, and only one path can run it (S4; R12).** The definitions are written only by `applyChange`; no tool, connector or category can create or change one. Scan rules (`security/source-scan.test.ts`): `createWebEgress` is called only by `src/app.ts` (and never with a test implementation there); the member `webEgress` is named only by `src/app.ts`, `src/core/context.ts` and `src/gateway/web-tools/run.ts`; `runWebTool` is called only by `web-tools/register.ts` and `src/auth/web-tools-test.ts`, and `web-tools/run.ts` is imported only by those two and `src/auth/owner.ts` (which reads today's counters); `webToolKey` only by `src/core/egress.ts`; `sealWebToolKey` only by `src/settings/store.ts`; the `web-calls` and `web-minute` quota keys are written only by `run.ts`. *Not closed:* the rules are lexical.
+
+**SEC-151. What needs the passkey (S4; extends SEC-119).** `webNarrower` (`src/settings/web-plan.ts`), judged on the stored entries, dropped ones included, and on which tools are live:
+
+| Change | Passkey |
+|---|---|
+| Create a tool (even switched off); any other change, also to a switched-off tool; any change to the answer length | yes |
+| Switch on; a new or replaced key; raise or remove a limit (one tool or all together) | yes |
+| Any edit or undo after which a web tool is live that was not, including freeing its name by removing a preset | yes |
+| Switch off; remove; lower a limit; removing a dropped entry | no |
+
+Anything this code cannot read or compare needs the passkey. *Test:* `unit/settings/web-plan.test.ts` (the passkey rule, the freed name), `unit/auth/web-tools-pages.test.ts`, `e2e/web-tools.test.ts`. There is no random property test for this half of the classifier.
+
+**SEC-152. The test box (S4).** `POST /owner/web-tools/test` passes the same checks as every state-changing owner form (`Origin`, owner session, content type, CSRF token, single-use action token), with the 32 KiB body limit of the settings routes. It runs only the **saved** tool, also while it is switched off, through the same run as Claude's calls (same validation, limits and audit row); a changing tool runs only with "Really run it" ticked; the answer is shown escaped, as Claude would get it. **No passkey:** a stolen owner session can run any saved tool within its limits. The kill switch does not stop it. *Test:* `unit/auth/web-tools-pages.test.ts` (a forged or repeated request sends nothing; the tick), `unit/auth/web-tools-test.test.ts`.
+
+**Private and metadata addresses** are not checked by this code: a Worker cannot see what a name resolves to. Cloudflare documents that a deployed Worker's `fetch` refuses private, loopback, link-local and internal targets; local tests cannot prove it (LIVE-TEST section 15 has an optional check).
+
 ---
 
 ## 4. New risks and their mitigations
@@ -2022,6 +2065,9 @@ are identifiers, never content (SEC-48). *Test:* `unit/auth/pages.test.ts` (each
 | Mail text sent to a model is logged, kept or used | off by default; bounded sender, subject and preview only; Workers AI directly, never an AI Gateway; scores only; digests stored (SEC-132) |
 | A hostile email talks the model into showing it | fixed questions, mail only in `state`, rules and categories first, an instruction question that hides (SEC-132); not closed (risk 35) |
 | A build without the filter is deployed over a stored one | S3 refuses mail; older builds show it: documented, with the kill switch and grant revocation as the owner's way out (SEC-138) |
+| A manipulated agent sends what it has read (mail, calendar, contacts) to a service through a web tool's arguments | only hosts the owner chose; bounded arguments; per-minute and daily limits; fixed sentences in the description and the instructions; a warning on the panel for free text and for changing tools; one audit row per call. The channel is narrowed, not closed (risk 48) |
+| A web tool is used to get round the send allowlist or the mail filter, or into the Cloudflare account | the deny list (SEC-141); not every alias or mail service (risk 49) |
+| A web tool's key leaks through the service's answer, or is pointed at another host | scrubbed twice (SEC-146); sealed to tool and host (SEC-145) |
 
 ---
 
@@ -2102,6 +2148,20 @@ These remain after the design and are accepted explicitly:
 | 45 | An idempotent replay within 24 hours can return an id from before the filter changed, and a draft Claude wrote can later be hidden from it | stored results are replayed as they were | re-judging stored results |
 | 46 | In a search over several accounts, when an earlier account uses up the 100 model calls allowed per request, a later account is marked "could not be checked" only when something unchecked matched there, which reveals that such a match exists (the same kind as risk 33) | one request has one cap on model calls, shared by the accounts it searches | marking every later AI account as soon as the cap is used up |
 | 47 | `src/gateway/mail-filter/missing.ts` knows the connector ids by name, so a new IMAP-based connector under a new id would not get the unlisted-mailbox rule until it is added there | only the connectors listed there are wired today | **a precondition for wiring any further mail provider:** add its id there first (CONNECTORS.md §6.6) |
+
+**S4's residual risks** (web tools; the full list of limits is C§32.8):
+
+| # | Risk | Why it is accepted | What would close it |
+|---|---|---|---|
+| 48 | A web tool is an outbound channel: a manipulated agent can put what it has read into an argument, and can run a changing tool with bad values | the owner asked for tools that read and change (decision 145) and chose their limits (decision 146) | per-call approval |
+| 49 | The deny list names the mail and identity hosts Pyramid uses, not every alias; a web tool to a mail-sending service is outside the send allowlist | the owner chooses every host | an allowlist of hosts |
+| 50 | A service that transforms the key before echoing it (hexadecimal, reversed, hashed, unusual escapes inside JSON or XML) defeats the scrub | it already holds the key | not scrubbing but refusing answers, which would make tools useless |
+| 51 | Private and metadata addresses are refused by Cloudflare's platform, not by this code, and local tests cannot prove it | a Worker cannot resolve a name | the optional live check |
+| 52 | A stolen owner session can run any saved tool from the test box without the passkey | it cannot define, alter or re-point a tool, read a key or raise a limit | a passkey for every test run |
+| 53 | Audit lengths can reveal which value of a `choice` argument was picked | values are never stored | recording names only |
+| 54 | The minute limit is a fixed UTC minute: up to twice the limit across a boundary | the day limits still hold | a sliding window |
+| 55 | A key typed into the address or a fixed header is stored readable and shown on pages | the address is shown in full so the owner can check it; the page says where a key goes | refusing values that look like keys |
+| 56 | The called service learns the gateway's domain from headers Cloudflare adds | the platform adds them | none |
 
 ---
 

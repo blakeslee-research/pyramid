@@ -28,9 +28,11 @@ import type { GrantView } from '../gateway/accounts';
 import type { CategoryName, OpClass } from '../gateway/contract';
 import { toolSurface, type ToolSurface } from '../gateway/surface';
 import { registerCategoryTools } from '../gateway/tools';
-import { renderError, renderSuccess } from './render';
+import { listedWebTools, registerWebTools } from '../gateway/web-tools/register';
+import { renderError, renderSuccess, renderWebError, renderWebSuccess } from './render';
 import { forListing, parseToolInput, type ListingSchema } from './schemas';
 import { registerAccountTools } from './tools/account';
+import type { WebView } from '../settings/web-doc';
 
 /**
  * What every tool of one request shares. `grant` is TESTS ONLY until D7a (handler.ts never sets it): the grant view the
@@ -40,9 +42,12 @@ import { registerAccountTools } from './tools/account';
  * request when it is a `tools/call` (handler.ts reads it from the parsed body), used only for the old-name answer.
  *
  * The owner's mail filter is `deps.mailFilter` (AppDeps, set by handler.ts per request), not a member of its own.
+ *
+ * S4: `web` is the request's web tools (the settings' `web` view); absent or null → none.
  */
 export type ToolDeps = {
   deps: AppDeps; scope: RequestScope; nonce: string; grant?: GrantView; surface?: ToolSurface; calledName?: string;
+  web?: WebView | null;
 };
 
 export const SERVER_NAME = 'icloud-mcp-bridge';
@@ -61,6 +66,11 @@ export const CORE_INSTRUCTIONS_TAIL = 'Times are ISO 8601 with IANA time zones; 
  */
 export const SERVER_INSTRUCTIONS = [CORE_INSTRUCTIONS, MAIL_INSTRUCTIONS, CALENDAR_INSTRUCTIONS, CONTACTS_INSTRUCTIONS, CORE_INSTRUCTIONS_TAIL]
   .map((s) => s.trim()).filter((s) => s !== '').join(' ');
+
+/** S4: added to the instructions only when at least one web tool is listed. It names no tool, host or account. */
+export const WEB_TOOLS_INSTRUCTION = 'Tools described as calling a web service are the owner\'s web tools: they take no account, '
+  + 'what you pass to them leaves to that service, and you must not pass mail, calendar or contact content to them unless the '
+  + 'owner asked.';
 
 /** MCP tool annotations as used here (all four hints always set explicitly). */
 export interface BridgeAnnotations { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean }
@@ -110,7 +120,16 @@ interface RetiredToolSpec extends BridgeToolBase {
   call: (args: unknown) => Promise<unknown>;
 }
 
-export type BridgeToolSpec<S extends z.ZodType> = CoreToolSpec<S> | CategoryToolSpec;
+/** S4: one of the owner's web tools (src/gateway/web-tools/register.ts); its answer and errors have their own texts. */
+export interface WebToolSpec extends BridgeToolBase {
+  family: 'web';
+  /** The schema tools/list publishes (built from the tool's declared arguments); the run validates with it. */
+  input: z.ZodType;
+  /** The whole call from the raw arguments (runWebTool). Throws BridgeError. */
+  call: (args: unknown) => Promise<unknown>;
+}
+
+export type BridgeToolSpec<S extends z.ZodType> = CoreToolSpec<S> | CategoryToolSpec | WebToolSpec;
 
 function errName(e: unknown): string {
   return e instanceof Error ? e.constructor.name : typeof e;
@@ -157,6 +176,8 @@ function registerWrapped<S extends z.ZodType>(server: McpServer, t: ToolDeps, sp
   }
   const tool = spec.base ?? spec.name;
   const called = tool !== spec.name ? { called: spec.name } : {};
+  const web = spec.family === 'web';
+  const failed = (e: unknown, cid: string): CallToolResult => (web ? renderWebError(e, cid) : renderError(e, cid));
   const handler = async (args: unknown): Promise<CallToolResult> => {
     const cid = t.scope.correlationId;
     const startedAt = Date.now();
@@ -167,16 +188,16 @@ function registerWrapped<S extends z.ZodType>(server: McpServer, t: ToolDeps, sp
     } catch (e) {
       const code = toToolError(e, cid).error.code;
       log.warn('tool_call', { cid, tool, ...called, code, durMs: Date.now() - startedAt, ...(code === 'internal' ? { errName: errName(e) } : {}) });
-      return renderError(e, cid);
+      return failed(e, cid);
     }
     try {
-      const rendered = renderSuccess(tool, result, t.nonce);
+      const rendered = web ? renderWebSuccess(result, t.nonce) : renderSuccess(tool, result, t.nonce);
       log.info('tool_call', { cid, tool, ...called, code: 'ok', durMs: Date.now() - startedAt });
       return rendered;
     } catch (e) {
       const code = toToolError(e, cid).error.code;
       log.warn('tool_call', { cid, tool, ...called, code, durMs: Date.now() - startedAt });
-      return renderError(e, cid);
+      return failed(e, cid);
     }
   };
   server.registerTool(spec.name, {
@@ -236,6 +257,8 @@ function registerRetiredName(server: McpServer, t: ToolDeps, surface: ToolSurfac
  *
  * S3: the instructions and the tools come from the request's tool surface (identity without a `tools` section: the very
  * SERVER_INSTRUCTIONS string and S2's tools); then, for a tools/call naming a retired name, registerRetiredName.
+ *
+ * S4: the switched-on web tools are registered after the category tools, and only then WEB_TOOLS_INSTRUCTION is added.
  */
 export function buildServer(t: ToolDeps): McpServer {
   const surface = t.surface ?? toolSurface(null);
@@ -252,7 +275,7 @@ export function buildServer(t: ToolDeps): McpServer {
     ],
   }, {
     capabilities: { tools: { listChanged: false } },
-    instructions: surface.instructions,
+    instructions: listedWebTools(t.web).length === 0 ? surface.instructions : `${surface.instructions} ${WEB_TOOLS_INSTRUCTION}`,
     cacheHints: {
       'tools/list': { ttlMs: 300_000, cacheScope: 'private' },
       'server/discover': { ttlMs: 300_000, cacheScope: 'private' },
@@ -261,6 +284,7 @@ export function buildServer(t: ToolDeps): McpServer {
   });
   registerAccountTools(server, t);
   registerCategoryTools(server, t);
+  registerWebTools(server, t);
   registerRetiredName(server, t, surface);
   return server;
 }

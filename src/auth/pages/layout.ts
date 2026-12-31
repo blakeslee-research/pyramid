@@ -43,7 +43,7 @@ export const NOTICES: Readonly<Record<string, string>> = Object.freeze({
   'settings-applied': 'Saved. Claude uses the new settings from its next request.',
   // After a change that touched the tools (owner.ts settingsApply): the tool list is read when a conversation starts.
   'settings-applied-tools': 'Saved. Claude uses the new settings from its next request; a changed tool list shows in a new Claude conversation.',
-  'secrets-forgotten': 'The stored secrets that no app uses any more were deleted.',
+  'secrets-forgotten': 'The stored secrets and web tool keys that nothing uses any more were deleted.',
   'secrets-none': 'There were no unused stored secrets to delete.',
   'account-cleaned': 'The removed account’s stored sign-in and data were deleted.',
   // After a successful sign-in (src/auth/link-account.ts SIGNED_IN_NOTICE); the account card shows the address and kind.
@@ -217,10 +217,11 @@ export function providerName(p: string | null): string {
 
 /**
  * Shown on the Provider apps, Accounts and Add account pages while the deployment secret LINKED_TOKEN_KEY is missing or too
- * weak: without it no client secret and no sign-in can be stored. `wrangler secret put` makes the new value live by itself
- * (it deploys a new version of the Worker), so nothing else has to be deployed.
+ * weak: without it no client secret, no sign-in and no web tool key can be stored (the web tool pages show it too).
+ * `wrangler secret put` makes the new value live by itself (it deploys a new version of the Worker), so nothing else has to
+ * be deployed.
  */
-export const TOKEN_KEY_MISSING_TEXT = 'Pyramid cannot store app secrets or sign-ins yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak. Create a long random value (for example with “openssl rand -base64 36”) and save it with “wrangler secret put LINKED_TOKEN_KEY” in your terminal. It takes effect within moments and nothing else has to be deployed. Then try again.';
+export const TOKEN_KEY_MISSING_TEXT = 'Pyramid cannot store app secrets, sign-ins or web tool keys yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak. Create a long random value (for example with “openssl rand -base64 36”) and save it with “wrangler secret put LINKED_TOKEN_KEY” in your terminal. It takes effect within moments and nothing else has to be deployed. Then try again.';
 
 /** The banner for TOKEN_KEY_MISSING_TEXT, or '' when the key is fine (or the page was not told). */
 export function tokenKeyBanner(missing: boolean | undefined): string {
@@ -432,6 +433,7 @@ export const OWNER_SECTIONS: readonly { id: OwnerSection; label: string; href: s
   { id: 'apps', label: 'Provider apps', href: '/owner/apps' },
   { id: 'policy', label: 'Policy', href: '/owner/policy' },
   { id: 'tools', label: 'Tools', href: '/owner/tools' },
+  { id: 'web-tools', label: 'Web tools', href: '/owner/web-tools' },
   { id: 'mail-filter', label: 'Mail filter', href: '/owner/mail-filter' },
   { id: 'changes', label: 'Changes', href: '/owner/changes' },
   { id: 'activity', label: 'Activity', href: '/owner/activity' },
