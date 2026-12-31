@@ -112,6 +112,7 @@ function latentSnapshot(base: Config, doc: PanelDoc): SettingsSnapshot {
     mailFilter: v.mailFilter,
     web: v.web,
     providers: v.providers === null ? null : { ...v.providers, accounts: v.providers.accounts.map((a) => ({ ...a, enabled: true })) },
+    basics: v.basics === null ? null : { ...v.basics, switches: {} },
   } };
 }
 

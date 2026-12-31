@@ -7,13 +7,16 @@
 //
 // The caller passes deps whose settings have this account switched on and read-only, so a switched-off account can be
 // checked and nothing could be written even by mistake.
+//
+// S5b: the same check for iCloud itself (account `icloud`), with the address, the sign-in names and the password in use, whether
+// they come from the panel or from the deployment. The seven switches still hold: a service they switch off is not checked.
 import { createCalendarEntry } from '../categories/calendar/entry';
 import { createContactsEntry } from '../categories/contacts/entry';
-import type { MailboxRole } from '../core/config';
+import { passwordLoginOf, type MailboxRole } from '../core/config';
 import type { AppDeps, ServiceContext } from '../core/context';
 import { BridgeError, type ErrorCode } from '../core/errors';
 import { davHomeCacheKey } from '../protocols/dav/connector-io';
-import { cacheDeleteFor, resetCircuitFor } from './account-state';
+import { cacheDeleteFor, LEGACY_ACCOUNT, resetCircuitFor } from './account-state';
 import { accountDeps, sessionAccountOf } from './accounts';
 import { checkSmtp } from './send';
 import { withImapSession } from './sessions/imap';
@@ -43,15 +46,23 @@ const UNSELECTABLE_FLAGS: ReadonlySet<string> = new Set(['\\noselect', '\\nonexi
 type Found = Pick<ServiceCheck, 'folders' | 'calendars' | 'books'>;
 
 /**
- * Checks each service of the provider account `account` once. Throws `disabled` (nothing contacted) when there is no such
- * account; a failing service is reported in its own entry and the others are still tried. The account's sign-in breaker is
- * reset and its cached calendar and address book homes are dropped first (the owner asks for a fresh try); the breaker still
- * stops after three refused passwords.
+ * Checks each service of the provider account `account`, or of iCloud itself (`icloud`), once. Throws `disabled` (nothing
+ * contacted) when there is no such account, or iCloud has neither an address nor a sign-in name. A failing service is reported in
+ * its own entry and the others are still tried; so is an iCloud service that a switch for every account turns off, or iCloud
+ * without any password, with nothing contacted. The account's sign-in breaker is reset and its cached calendar and address book
+ * homes (for iCloud the folder list too) are dropped first (the owner asks for a fresh try); the breaker still stops after three
+ * refused passwords.
  */
 export async function runProviderCheck(deps: AppDeps, sctx: ServiceContext, account: string): Promise<readonly ServiceCheck[]> {
   const scoped = accountDeps(deps, account);
-  const login = scoped.cfg.account?.login ?? null;
-  if (login === null) throw new BridgeError('disabled');
+  const icloud = account === LEGACY_ACCOUNT;
+  const login = icloud ? passwordLoginOf(scoped.cfg) ?? null : scoped.cfg.account?.login ?? null;
+  if (!icloud && login === null) throw new BridgeError('disabled');
+  // The services to check: the account's own; iCloud's where it has the name to sign in with.
+  const { mail, dav } = scoped.cfg;
+  const has = icloud ? { mail: mail !== null, calendar: dav !== null, contacts: dav !== null }
+    : { mail: login?.endpoints.mail != null, calendar: login?.endpoints.calendar != null, contacts: login?.endpoints.contacts != null };
+  if (!has.mail && !has.calendar && !has.contacts) throw new BridgeError('disabled');
   const inner: ServiceContext = {
     correlationId: sctx.correlationId, log: sctx.log, signal: sctx.signal,
     deadlineAt: Math.min(sctx.deadlineAt, Date.now() + CHECK_BUDGET_MS),
@@ -65,18 +76,30 @@ export async function runProviderCheck(deps: AppDeps, sctx: ServiceContext, acco
   // The check starts fresh: a discovered calendar or address book home, kept for up to 24 hours, is dropped, so that what the
   // owner corrected at the provider is looked up again.
   try {
-    const own = login.endpoints.kind === 'icloud';
-    for (const [connector, service] of [[own ? 'icloud-calendar' : 'caldav', 'caldav'], [own ? 'icloud-contacts' : 'carddav', 'carddav']] as const) {
-      await cacheDeleteFor(deps.state, account, `${connector}:${davHomeCacheKey(service)}`);
+    if (icloud) {
+      // iCloud's bare keys, as its connectors and its mail session write them.
+      for (const key of [davHomeCacheKey('caldav'), davHomeCacheKey('carddav'), 'mail:folders']) await cacheDeleteFor(deps.state, account, key);
+    } else {
+      const own = login?.endpoints.kind === 'icloud';
+      for (const [connector, service] of [[own ? 'icloud-calendar' : 'caldav', 'caldav'], [own ? 'icloud-contacts' : 'carddav', 'carddav']] as const) {
+        await cacheDeleteFor(deps.state, account, `${connector}:${davHomeCacheKey(service)}`);
+      }
     }
   } catch {
     inner.log.warn('owner_action', { cid: inner.correlationId, reason: 'cache_reset_failed' });
   }
   const out: ServiceCheck[] = [];
+  // iCloud: the switches for every account (S5b) hold for the check too. The calendar and contacts entries ask theirs themselves.
+  const on = scoped.cfg.effective;
+  const switchedOff = (service: CheckService): boolean => icloud && scoped.cfg.hasApplePassword
+    && (service === 'imap' ? !(on['mail.read'] || on['mail.write'] || on['mail.send']) : service === 'smtp' && !on['mail.send']);
   const one = async (service: CheckService, work: () => Promise<Found>): Promise<void> => {
     const started = Date.now();
     try {
       if (inner.signal.aborted || Date.now() >= inner.deadlineAt) throw new BridgeError('upstream_unavailable', { reason: 'deadline' });
+      // iCloud with a password neither on the panel nor in the deployment.
+      if (icloud && !scoped.cfg.hasApplePassword) throw new BridgeError('disabled', { reason: 'account_password_missing' });
+      if (switchedOff(service)) throw new BridgeError('disabled');
       const found = await work();
       out.push({ service, ok: true, ms: Date.now() - started, ...found, problem: null });
     } catch (e) {
@@ -86,8 +109,7 @@ export async function runProviderCheck(deps: AppDeps, sctx: ServiceContext, acco
       out.push({ service, ok: false, ms: Date.now() - started, problem: { code, reason } });
     }
   };
-  const e = login.endpoints;
-  if (e.mail !== null) {
+  if (has.mail) {
     await one('imap', async () => {
       const view = await withImapSession(scoped, inner, sessionAccountOf(scoped, account), 'read', (s) => s.folders({ fresh: true }));
       const roleOf = (name: string): MailboxRole | null =>
@@ -105,13 +127,13 @@ export async function runProviderCheck(deps: AppDeps, sctx: ServiceContext, acco
       return {};
     });
   }
-  if (e.calendar !== null) {
+  if (has.calendar) {
     await one('caldav', async () => {
       const list = await createCalendarEntry(scoped, inner, account).listCalendars();
       return { calendars: list.slice(0, LIST_MAX).map((c) => ({ name: c.name, id: c.id, shared: c.shared, readOnly: c.readOnly })) };
     });
   }
-  if (e.contacts !== null) {
+  if (has.contacts) {
     await one('carddav', async () => {
       const books = await createContactsEntry(scoped, inner, account).books();
       return { books: books.map((b) => ({ path: b.path, name: b.name, chosen: b.chosen })) };

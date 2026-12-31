@@ -15,7 +15,7 @@ Commands use `pnpm exec wrangler …` because Wrangler is a project dependency. 
 
 > ⚠️ **Before you start: the agent-exfiltration warning.** Any other internet-capable tool or connector that is active in the same agent session as this bridge can carry data read through the bridge out of your control. The bridge cannot prevent that. Read [SECURITY.md](SECURITY.md) and decide in step 4 which read capabilities you actually want.
 
-Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Work mail accounts (Google and Microsoft) · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · 18 Updating a live deployment: D4c-0c (remove) · 19 Updating a live deployment: D4c-mail-1 (realm) · 20 Updating a live deployment: D4c-mail-2 (iCloud mail category) · 21 Updating a live deployment: D4c-mail-3 (linked mail, enforcing) · 22 Updating a live deployment: D4c-mail-4 (unsubscribe and message bodies) · 23 Updating a live deployment: D4c-calendar (calendar category, enforcing) · 24 Updating a live deployment: D4c-contacts (contacts category, enforcing) · 25 Updating a live deployment: D6a (storage and kit) · 26 Updating a live deployment: D6b (the tool surface) · 27 Updating a live deployment: D6c (clean-up) · 28 Updating a live deployment: S1a (storage, and the four-page owner panel) · 29 Updating a live deployment: S2 (Google and Microsoft accounts, and a panel that manages things) · 30 Updating a live deployment: S3 (the Tools page: rename, hide and preset tools) · 31 Updating a live deployment: F1 (the mail filter) · Security checklist
+Contents: 1 Prerequisites · 2 Get the code · 3 Cloudflare resources · 4 Capabilities and the allowlist · 5 Configure `wrangler.jsonc` · 6 Secrets · 7 Check and deploy · 8 Check the domain · 9 Optional firewall rule · 10 Enroll passkeys · 11 Create the OAuth client · 12 Arm and add the connector · 13 Verify from Claude and Duet · 14 Work mail accounts (Google and Microsoft) · 15 Updating a live deployment: D4c-0 (the request checker, observing) · 16 Updating a live deployment: D4c-0a (the etag fix) · 17 Updating a live deployment: D4c-0b (remove storage) · 18 Updating a live deployment: D4c-0c (remove) · 19 Updating a live deployment: D4c-mail-1 (realm) · 20 Updating a live deployment: D4c-mail-2 (iCloud mail category) · 21 Updating a live deployment: D4c-mail-3 (linked mail, enforcing) · 22 Updating a live deployment: D4c-mail-4 (unsubscribe and message bodies) · 23 Updating a live deployment: D4c-calendar (calendar category, enforcing) · 24 Updating a live deployment: D4c-contacts (contacts category, enforcing) · 25 Updating a live deployment: D6a (storage and kit) · 26 Updating a live deployment: D6b (the tool surface) · 27 Updating a live deployment: D6c (clean-up) · 28 Updating a live deployment: S1a (storage, and the four-page owner panel) · 29 Updating a live deployment: S2 (Google and Microsoft accounts, and a panel that manages things) · 30 Updating a live deployment: S3 (the Tools page: rename, hide and preset tools) · 31 Updating a live deployment: F1 (the mail filter) · 32 Updating a live deployment: S4 (web tools) · 33 Updating a live deployment: S5a (accounts at other providers) · 34 Updating a live deployment: S5b (settings download, restore and iCloud settings on the panel) · Security checklist
 
 ---
 
@@ -99,7 +99,7 @@ Rate-limit namespace ids must be unique within your Cloudflare account. The ship
 
 ## 4. Choose capabilities and the allowlist
 
-Decide the capability switches **before the first deploy**. They go into `wrangler.jsonc` in step 5 and can only be changed by editing the file and deploying again; no tool and no owner page can change them. That is deliberate: an injected agent must not be able to widen its own permissions. The **send allowlist, the writable shared calendars and the daily limits** are different since S2 ([section 29](#29-updating-a-live-deployment-s2-google-and-microsoft-accounts-and-a-panel-that-manages-things)): you set them on the owner panel's **Policy** page after the first connection (adding to a list or raising a limit asks for your passkey). The deployment file can still hold them as an upper limit.
+Decide the capability switches **before the first deploy**. They go into `wrangler.jsonc` in step 5; no tool can change them. That is deliberate: an injected agent must not be able to widen its own permissions. Since S5b ([section 34](#34-updating-a-live-deployment-s5b-settings-download-restore-and-icloud-settings-on-the-panel)) the owner panel's **Settings** page can also switch each kind off, or on (with your passkey) where the file says `true` or has no line. **A value in the file other than `"true"` always wins over the panel.** The **send allowlist, the writable shared calendars and the daily limits** are different since S2 ([section 29](#29-updating-a-live-deployment-s2-google-and-microsoft-accounts-and-a-panel-that-manages-things)): you set them on the owner panel's **Policy** page after the first connection (adding to a list or raising a limit asks for your passkey). The deployment file can still hold them as an upper limit.
 
 ### Capability switches
 
@@ -206,6 +206,8 @@ Also leave `compatibility_date`, `compatibility_flags`, `limits`, `observability
 
 Set `OWNER_TIMEZONE` to your own zone and the `CAP_*` values according to step 4. The file sets no `OUTBOUND_ALLOWLIST`, `CALENDAR_WRITE_SHARED` or `LIMIT_*_PER_DAY` variables: since S2 the send allowlist, the writable shared calendars and the daily caps are set on the owner panel's Policy page (step 4; the table below lists the variables you may still add as ceilings).
 
+Since S5b the address, the sign-in names, the folder names, the mail connections, the time zone and the seven `CAP_*` switches can also be set on the owner panel ([section 34](#34-updating-a-live-deployment-s5b-settings-download-restore-and-icloud-settings-on-the-panel)). The panel's value then counts, except that a `CAP_*` line that is not `"true"` always wins. Keep the lines here anyway: they are the fall-back for a rollback and for `PANEL_SETTINGS` = `"off"`.
+
 An empty string counts as "not set" for every variable except the two optional ceilings `OUTBOUND_ALLOWLIST` and `CALENDAR_WRITE_SHARED`, where a variable that is **present, even empty,** means "nobody" or "none". Every configuration problem is reported as a code, never the value, in `account_info` and on the owner page.
 
 ### The variables
@@ -250,7 +252,7 @@ iCloud uses **different login names for different protocols**, and the bridge ha
 
 The same app-specific password is used for all three. If your Apple Account email *is* your iCloud address, `MAIL_ADDRESS` and `DAV_USERNAME` are the same. If mail works but calendar and contacts return `upstream_auth_failed` (or the other way round), a wrong username variable is the first thing to check.
 
-The `@me.com` and `@mac.com` forms of an `@icloud.com` address are recognised as you automatically (for invitations); there is no variable for other aliases.
+The `@me.com` and `@mac.com` forms of an `@icloud.com` address are recognised as you automatically (for invitations); there is no variable for other aliases. Since S5b you can add up to 5 further addresses of your own on the iCloud page; they too count only in invitations.
 
 ### Do not put secrets here
 
@@ -2381,6 +2383,141 @@ Deploying S5a again brings the accounts back, with their passwords (as long as `
 
 ---
 
+## 34. Updating a live deployment: S5b (settings download, restore and iCloud settings on the panel)
+
+**What you will see:**
+
+- An **eleventh page, Settings**, between **Mail filter** and **Changes**. From top to bottom:
+  - **Time zone**;
+  - **What Claude may do at all:** seven switches (read, change and send mail; read and change calendars; read and change contacts) for every account;
+  - **Move these settings to the panel:** one button that copies what `wrangler.jsonc` says now;
+  - **Still needed:** what has no password, key or sign-in yet (only shown when something is missing);
+  - **Download settings** and **Restore settings**;
+  - **What the config file still holds:** each line of the file beside what the panel has, and which of the two counts.
+- On the **iCloud page** (**Accounts**, the iCloud card, **Change what Claude may do here**): **Your addresses and sign-in names**, **Folders**, **Mail connections at once** and **Check the connection**.
+- **Nothing changes for Claude until you use them.**
+
+The contract is [GATEWAY-CONTRACTS.md C§34](GATEWAY-CONTRACTS.md#c34-amendments-from-the-s5b-build-settings-download-and-restore-and-the-icloud-settings-on-the-panel); how to use the pages day to day is in [OPERATIONS.md](OPERATIONS.md#the-settings-page-download-and-restore).
+
+**What you can do afterwards**
+
+- Change your iCloud address and sign-in names, folder names, mail connections and time zone without editing a file or deploying.
+- Switch a whole kind of action off for every account with one click.
+- Keep a copy of all your settings as a file, and put it back: a restore replaces all your settings, always asks for your passkey, and can be undone.
+
+> ⚠️ **If you ever roll back, the config file counts again.** An older version does not know what you set on the Settings page or in the new iCloud boxes. **A switch you turned off only there is ON again if `wrangler.jsonc` says `true`,** and your address, sign-in names, folder names, mail connections and time zone come from the file again.
+>
+> To keep something off even then, **also set it to `"false"` in `wrangler.jsonc`** (and deploy), or use the switches on the iCloud page and on each account's page, which older versions understand. **Keep the lines in `wrangler.jsonc` valid,** and, if you change your address or sign-in names on the panel, change them in the file too: they are your way back.
+
+### What changes at the moment of the deploy, and what does not
+
+- **Claude sees the same tools and instructions as before,** byte for byte, and Pyramid talks to iCloud as before, until you change something on the new pages.
+- **No new setting, deployment secret or binding, and no storage change or migration.** `wrangler.jsonc` gains comments only, and the Overview's last line still reads `Storage schema v6 (oldest compatible code: v3; this code: v6)`.
+- A few sentences on the panel change: the iCloud page and the Accounts page now name the Settings page beside the config file.
+- The `owner_settings` log line now also says how many settings changed.
+- **The commit contains** the settings section and its passkey rule, the settings file and its restore, the Settings page, the new iCloud boxes and connection check, their tests and these documents.
+
+### Before deploying
+
+1. **Section 31 (F1, commit `40dfa6b`) is done, and sections 32 (S4, commit `ecf4664`) and 33 (S5a, commit `67a5f00`) if you deployed those on their own.** You can deploy S4, S5a and S5b **one after another, or together**. Which version is live when you deploy this one decides what "one step back" is:
+
+   | Live just before this deploy | One step back is |
+   |---|---|
+   | S5a | **S5a** (`67a5f00`) |
+   | S4 (S5a and S5b go live together) | **S4** (`ecf4664`), and the accounts at other providers go with it |
+   | F1 (S4, S5a and S5b go live together) | **F1** (`40dfa6b`), and the web tools go too |
+
+   If S4 or S5a go live with this deploy, their own first checks (sections 32 and 33) are yours to do as well.
+
+2. Deploy from a **clean checkout of the commit that adds this section**.
+3. **`LINKED_TOKEN_KEY`** is the same deployment secret as before (sections 29 and 33). This step also uses it to mark a downloaded file as made by your Pyramid. Without it a file can still be downloaded and restored, but the check page says it cannot tell whether the file was made here. **If it is already set, do not replace it.**
+
+### Deploy
+
+1. **Note the UTC time.** It is your reference point if the store ever needs recovery.
+2. Run the checked deploy, and note the **rollback target** (the version that was live) and the UTC time it prints:
+
+   ```bash
+   pnpm run deploy:checked
+   ```
+
+   The rollback rehearsal inside it (`pnpm test:rehearsal`, which pairs **only S5a** (`67a5f00`) with this version) opens one local store with each in turn, in six steps:
+
+   1. S5a stores its own data: a mail filter, two web tools with one sealed key, an account at another provider with its password, the panel's iCloud password and a shared daily limit on drafts.
+   2. This version, with nothing saved yet, is identical: tools, instructions, accounts, a mail read, iCloud's address, the time zone, the stored rows and the schema.
+   3. This version moves the settings to the panel (nothing changes), switches `contacts.write` off on the Settings page, sets an iCloud identity and a time zone that differ from the file's, downloads the settings file, changes the time zone and restores the file. The stored settings are then the downloaded ones.
+   4. The rollback: S5a answers as it did before. iCloud signs in with the config file's name, `contacts.write` is **on** again, the new settings, the other sections, the sealed values and the counters are unchanged, and the panel's pages load.
+   5. S5a edits another setting: the new settings are kept byte for byte, an undo that would remove them counts as letting Claude do more, **Delete unused secrets** deletes nothing, and the mail filter still applies.
+   6. This version again: the switch is off, the identity and time zone are the panel's, and the counters continue.
+
+   It must end with `rehearsal: OK — S5a -> S5b -> S5a -> S5b on one persisted store (67a5f00 -> <your checkout>)`. It also prints a line beginning `rehearsal: REPORT: LOOSER after the rollback, as documented:` about the switch that is on again; that line is expected. **If it fails, do not deploy.**
+
+3. `deploy:checked` runs only the pairing with S5a. So **if F1 is live** and you deploy everything at once, **also run** the rehearsal against F1 before deploying; **if S4 is live,** against S4:
+
+   ```bash
+   REHEARSAL_STACKED=40dfa6b pnpm run test:rehearsal   # if F1 is live
+   REHEARSAL_STACKED=ecf4664 pnpm run test:rehearsal   # if S4 is live
+   ```
+
+   These run the same six steps with that version in S5a's place; its own data in step 1 is what it knows (F1: the mail filter; S4: also the two web tools and the key). They end with `rehearsal: OK — the older build 40dfa6b -> S5b -> the older build 40dfa6b -> S5b on one persisted store (40dfa6b -> <your checkout>)`, or the same line with `ecf4664`. The `LOOSER` line appears for these too. **If it fails, do not deploy.**
+
+**Proof results: see the commit message.**
+
+Do not use a split or gradual deployment, and do not edit the Durable Object's storage by hand.
+
+### First checks
+
+Stop and roll back at the first real failure (see [Rolling back S5b](#rolling-back-s5b)). Have `pnpm exec wrangler tail` open.
+
+1. **Sign in with a passkey and open Settings.** The time zone is yours, the switches read as your file says, and there is no **Settings problems** box. (The note about going back to an older version is always there.)
+2. **In Claude:** run `account_info`, one `mail_search` with a small limit and one calendar read. They return what they returned before.
+
+Then do the short run in [LIVE-TEST.md](LIVE-TEST.md) section 17.
+
+### Using it
+
+1. **Settings**, **Move these settings to the panel** (passkey). Claude sees no change. From then on you change these settings on the panel.
+2. On the iCloud page, **Check the connection**. It signs in to mail, sending, calendars and contacts and lists what it finds; it reads no mail, event or contact and sends nothing.
+3. **Download settings** and keep the file somewhere private: it names your accounts, addresses and rules. It holds no password or key, with one exception: a key you typed as a fixed header, query or body value of a web tool, instead of in its key field.
+4. To put a file back: **Restore settings**, choose it, **Check this file**, read the page, then **Confirm with passkey and restore**.
+
+### Check the logs
+
+| Search | Meaning and action |
+|---|---|
+| `"event":"owner_action"` with `"decision":"settings-download"` | The settings were downloaded. A line you did not cause: see [OPERATIONS.md](OPERATIONS.md#incident-response-runbook) |
+| `"event":"owner_action"` with `"decision":"settings-restore-check"` | A file was uploaded for checking; `"reason":"refused"` says it was not accepted. Nothing is stored by this |
+| `"event":"owner_settings"` with `count` and `paths` | A saved change, a restore included (at most 50 paths are listed). `basics/` paths are the new settings |
+| `"reason":"settings_download_failed"` or `"reason":"restore_view_failed"` | Pyramid could not make the file, or could not show a restore completely, so it did neither. Try again; if it repeats, report it |
+| **Stop:** a password, key or client secret in any log line or in a downloaded file (but for the fixed-value case above) | Must never appear. Revoke it at its provider and report it |
+
+### If something misbehaves
+
+**Fix forward first.** On the iCloud page or the Settings page, **Use the config file’s value again** takes one value back (with your passkey, except for the time zone and a switch that was on). **Undo** on **Changes** takes back a change or a whole restore. To stop one kind of action, **Switch off** on Settings (no passkey). To stop Claude altogether, turn the **kill switch** on (Overview). If the stored settings themselves misbehave and the panel cannot fix them, `PANEL_SETTINGS` = `"off"` ([the break-glass switch](OPERATIONS.md#the-break-glass-switch-panel_settings)).
+
+### Rolling back S5b
+
+Roll back **one step**, to the version `deploy:checked` printed (the table above), with the same command as before:
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+Then sign in with a passkey. **What you will see while rolled back:**
+
+- **The Settings page and the new iCloud boxes are gone.** The older version ignores what you set there and keeps it.
+- **`wrangler.jsonc` counts again:** address, sign-in names, folder names, mail connections, time zone and the seven switches. ⚠️ **A switch that was off only on the panel is on again if the file says `true`.**
+- **Settings put back by a restore stay** as ordinary settings, as far as the older version knows them.
+- **With S5a:** an iCloud password stored on the panel is still used, now with the file's sign-in names. If those belong to another Apple Account than the password, iCloud is refused: change the file, or **Use the deployment's password again**.
+- **With S4 or F1:** iCloud uses the deployment's `APPLE_APP_PASSWORD` and the file's names. Keep the current app-specific password in that secret for as long as you might roll back. What the older version lacks is in [Rolling back S5a](#rolling-back-s5a) and [Rolling back S4](#rolling-back-s4).
+- **Do not Undo changes while rolled back** unless you mean it. Undoing one that would remove the new settings asks for your passkey.
+
+Deploying S5b again brings your panel values back.
+
+⚠️ **Never go back further than F1 without reading [Rolling back F1](#rolling-back-f1).**
+
+---
+
 ## Security checklist: mistakes that weaken security
 
 | ⚠️ Mistake | Consequence |
@@ -2407,7 +2544,9 @@ Deploying S5a again brings the accounts back, with their passwords (as long as `
 | Putting `LINKED_TOKEN_KEY` under `vars`, or creating deployment secrets for the apps' client secrets | `LINKED_TOKEN_KEY` is visible in the file and the dashboard; use `wrangler secret put`. The client secrets are not deployment secrets at all: type them into the panel. |
 | Leaving the Google app in "Testing" | Sign-ins expire after 7 days; publish the app to production (an unverified app of your own may stay unverified). |
 | Pasting an app's client secret into a chat or an AI-agent session | The same as any credential: the panel stores it sealed and never shows it again, so treat a pasted copy as exposed and create a new secret at the provider. |
-| Setting `PANEL_SETTINGS` to `"off"` and forgetting it | The panel's restrictions (iCloud switches, limits, account switches) stop applying and every panel account vanishes from Claude. The mail filter keeps applying. It is a break-glass switch, not a setting. |
+| Setting `PANEL_SETTINGS` to `"off"` and forgetting it | The panel's restrictions (iCloud switches, limits, account switches, the switches and addresses of the Settings and iCloud pages) stop applying and every panel account vanishes from Claude. The mail filter keeps applying. It is a break-glass switch, not a setting. |
+| Switching a kind of action off only on the Settings page, and relying on it after a rollback | An older version reads `wrangler.jsonc`: a line that says `true` switches it on again. Set `"false"` in the file too. |
+| Keeping a downloaded settings file where others can read it | It holds no password or key (but for one typed as a fixed value of a web tool), but it names your accounts, addresses, send lists and filter rules. |
 | Rolling back to a build older than S3 while you rely on the mail filter | That build ignores the filter and shows the hidden mail to Claude. Turn the kill switch on first ([section 31](#rolling-back-f1)). |
 | Putting an AI Gateway in front of Workers AI, or switching tracing on without checking what it records | The mail text sent for AI checking may be logged and kept. |
 | Adding `OUTBOUND_ALLOWLIST` or `CALENDAR_WRITE_SHARED` to the file and forgetting it | A variable that is present, even empty, caps the panel's list: an empty one means nobody or none whatever the Policy page holds (the page warns about it). |

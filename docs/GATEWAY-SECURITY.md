@@ -9,7 +9,7 @@ Contents:
 
 1. How the requirements are organised
 2. SEC-1..74: who owns each existing requirement
-3. SEC-75..168: the new requirements, each with its test
+3. SEC-75..183: the new requirements, each with its test
 4. New risks and their mitigations
 5. Residual risks
 6. Naming: what is renamed, and what must never be renamed
@@ -682,14 +682,16 @@ Around them: `appClientSecret` is named only in `src/core/egress.ts`, `sealPanel
 
 *S5a (C§33; accounts at other providers, after S4).* Built: the `providers` settings section and its passkey rule, sealed account passwords, a login object that decides host and password together in the egress, one Config per account, the panel pages and the connection check (SEC-153 to SEC-168; SEC-23, SEC-77 and SEC-117 amended, SEC-119 extended by SEC-167, SEC-129 extended by SEC-159). Shared daily limits are charged once for all accounts, which closes D6b's "a cap at a single scope that is not the account". **No Durable Object method is added and no schema changes.** New scan rules are listed in SEC-165. *Not closed by S5a:* residual risks 57 onward.
 
+*S5b (C§34; settings download and restore and the iCloud settings on the panel, after S5a; the last step of Run 2).* Built: the `basics` settings section and its passkey rule, the settings file and the restore as one planned change with its check page, the Settings page, the boxes on the iCloud page and its connection check (SEC-169 to SEC-183; SEC-119 extended by SEC-174 and the table after SEC-183). **No Durable Object method is added and no schema changes.** New scan rules: `settingsFileMark` has one caller, `src/auth/owner.ts`. *Not closed by S5b:* residual risks 72 onward.
+
 ---
 
-## 3. SEC-75..168: new requirements
+## 3. SEC-75..183: new requirements
 
 Each requirement lists the phase whose exit criteria include it. SEC-114 and SEC-115 were added with D4c-mail-4
 (decision 49). SEC-116 to SEC-118 were added with S1a (Run 2, D§20; decisions 66, 71, 75, 76 and 77). **SEC-119 to SEC-123 were added with S2** (panel settings, sealed panel secrets,
 sign-in, the break-glass variable, REST writes; decisions 80 to 99). The numbers SEC-113 and SEC-114 are taken (SEC-113 contact provenance, SEC-114 the unsubscribe field), which is why the S2
-build plan's own numbering (SEC-113 to SEC-117) was moved up to these. **SEC-124 to SEC-128 were added with S3** (owner text, presets and hidden or renamed tools, the `tools` section's integrity, panel reads and keys with no caller, the rollback guard for a later mail filter; decisions 100 to 121); the later Run 2 requirements (the mail filter, web tools, owner-configured hosts) take the next free numbers, from SEC-129, when their steps are built. **SEC-129 to SEC-138 were added with F1**, the mail filter (decisions 122 to 144); web tools and owner-configured hosts take numbers from SEC-139. **SEC-139 to SEC-152 were added with S4**, web tools (decisions 145 to 167). **SEC-153 to SEC-168 were added with S5a**, accounts at other providers and the iCloud password on the panel (decisions 168 to 191).
+build plan's own numbering (SEC-113 to SEC-117) was moved up to these. **SEC-124 to SEC-128 were added with S3** (owner text, presets and hidden or renamed tools, the `tools` section's integrity, panel reads and keys with no caller, the rollback guard for a later mail filter; decisions 100 to 121); the later Run 2 requirements (the mail filter, web tools, owner-configured hosts) take the next free numbers, from SEC-129, when their steps are built. **SEC-129 to SEC-138 were added with F1**, the mail filter (decisions 122 to 144); web tools and owner-configured hosts take numbers from SEC-139. **SEC-139 to SEC-152 were added with S4**, web tools (decisions 145 to 167). **SEC-153 to SEC-168 were added with S5a**, accounts at other providers and the iCloud password on the panel (decisions 168 to 191). **SEC-169 to SEC-183 were added with S5b**, settings download and restore and the iCloud settings on the panel (decisions 192 to 215).
 
 **SEC-75. Connector static rules (P4b).** Every file under `src/connectors/**`:
 
@@ -2068,6 +2070,53 @@ Undoing an addition is judged like any change. *Test:* `unit/settings/provider-p
 
 **Private and metadata addresses, port 25 and certificates** are again checked only by Cloudflare's platform for a provider account: `connect()` and `fetch` refuse private, loopback and link-local targets and port 25, and check the certificate against public authorities. A Worker cannot see what a name resolves to, and local tests cannot prove it.
 
+**Settings download, restore and the iCloud settings on the panel (S5b).** The owner can download all settings as a file, restore one, and set on the panel the iCloud address, sign-in names, folder names, mail connections, the time zone and seven switches for every account (GATEWAY-DESIGN §20.7, C§34). Two new things to defend: an uploaded file can replace every rule at once, and the identity Pyramid signs in with can now change without a deploy. SEC-169 to SEC-183 are the fifteen rules of the plan (R1 to R15). They **extend SEC-119** (who writes settings, and what needs the passkey). No new outbound host: iCloud's servers stay fixed.
+
+**SEC-169. No secret is in a download (S5b; R1).** A settings file holds no password, key, client secret, sign-in, token or stored secret's name: `secretRef`, `keyRef` and `passwordRef` are left out of every entry and `icloudPassword` is `true` or `false` (`buildSettingsFile`, `src/settings/transfer.ts`). The page says what is never in it, and that a key typed as a fixed header, query or body value of a web tool **is** in it. *Test:* `security/settings-file-leak.test.ts` (marked secrets in every store, then every file, page, log and change row), `unit/settings/transfer.test.ts` ("download"), `e2e/settings-restore.test.ts` ("the settings file").
+
+**SEC-170. The download is for the signed-in owner only (S5b; R2).** `GET /owner/settings/download` needs the owner session, refuses a request the browser marks `cross-site` or `same-site`, or one with another `Origin`, and answers an attachment with `no-store`, `nosniff`, `Content-Security-Policy: default-src 'none'; sandbox` and `X-Frame-Options: DENY` (`settingsDownload`, `src/auth/owner.ts`). It is logged as `owner_action` `settings-download`, without content. **No passkey:** every page of the panel already shows a session the same data. *Test:* `unit/auth/owner-settings.test.ts` ("the download").
+
+**SEC-171. An uploaded file is hostile input (S5b; R3).** The two restore routes pass every check of an owner form first (`Origin`, session, content type, CSRF token, single-use action token; `formGate`), and the body is limited to 1.5 MiB plus 64 KiB before it is parsed. A form with an unknown or repeated field is refused (`readRestoreForm`, `src/auth/settings-form.ts`). The file is decoded as strict UTF-8, must be plain JSON at most 64 levels deep with exactly the known members, and only its canonical text, written again by this code, is used afterwards (`parseSettingsFile`). A refusal names codes, known section names and valid ids, never a text of the file, at most 20 reasons. *Test:* `unit/auth/owner-settings.test.ts` ("the restore routes pass the checks of every owner form first", "a file that cannot be restored is refused in words"), `unit/auth/settings-form.test.ts` ("readRestoreForm"), `unit/settings/transfer.test.ts` ("a file that is none").
+
+**SEC-172. What a single edit refuses, a restore refuses (S5b; R4).** The whole file or nothing: no entry is dropped, nothing is half applied (`applyRestore`, `src/settings/plan.ts`; `restoreProblems`, `src/settings/transfer.ts`). Refused are every problem of a covered section; a web tool or account server that is the gateway itself; a second account that is the owner's own iCloud mailbox (SEC-181); an id the deployment uses, unless that account is already stored under it; a kept section that would become worse; a size budget, checked on the result whatever it was before; and a result no set of accounts can be built from. **A mail filter rule that is new here must be in the form the Mail filter page itself would store** (found in review). *Test:* `unit/settings/restore-plan.test.ts` ("whatever a single edit refuses, a restore refuses"), `unit/settings/transfer.test.ts` ("what a single edit refuses").
+
+**SEC-173. No secret reference is taken from a file (S5b; R5).** A file that names one is refused. Every reference is computed here from the entry's id and destination (`restoredDoc`): an app from its id and client id, a web tool from its id and host, an account from its id, kind, servers, ports and user names, iCloud from Apple's servers. A secret stored for the same destination is therefore used again, and any change of destination gives another name (D§20.7). A stored client secret whose app has another provider in the current settings is listed as to be typed again. *Test:* `unit/settings/transfer.test.ts` ("references are computed, never read"), `unit/auth/restore-view.test.ts` ("what the restore says about secrets"), `e2e/settings-restore.test.ts` (a restore on a deployment without the secrets).
+
+**SEC-174. A restore is one planned change and always asks for the passkey (S5b; R6).** It is planned, hashed and confirmed like any change; the passkey answer is bound to that hash; it is one new revision under compare-and-set, it can be undone, and no section is written on its own (`planChange`, `applyChange`). The confirm request carries the file again, which is parsed, planned and hashed again; another hash shows a new check page. **Over stored settings that cannot be read at all, a file that does not cover every section is refused:** it would drop the parts it leaves out, the mail filter among them, not keep them (found in review, must-fix). *Test:* `unit/settings/restore-plan.test.ts` ("a restore is one planned change", "applying a restore"), `unit/auth/owner-settings.test.ts` ("restoring"), `e2e/settings-restore.test.ts` ("a restore").
+
+**SEC-175. The check page is complete (S5b; R7).** Every changed setting is on it, uncut; each part (section) carries the passkey classifier's own verdict on that part alone (`partVerdicts`); what gets looser is built from the validated settings, never from text of the file, and **every part judged looser is also named in a closing sentence**, so that one named item does not stand for the others. When the page cannot be built completely there is no page, no passkey request and nothing to confirm (`restoreView`, `src/auth/restore-view.ts`). Names, addresses and rules are escaped, invisible and direction-changing characters are written visibly, and accounts and apps are shown with their ids. A missing iCloud section is shown as "everything on" (which it means), never as what the config file and a password happen to allow. Undoing a change is shown uncut too, mail filter lines first. *Found in review (must-fix, three):* a missing iCloud section was shown as the file's effective switches; over unreadable settings, dropped parts were listed as staying; one named item hid the other loosenings of its part. *Test:* `unit/auth/restore-view.test.ts` (random pairs of documents: every change shown, every loosening pointed at), `unit/settings/restore-plan.test.ts` ("partVerdicts"), `unit/auth/settings-pages.test.ts` ("the restore check page").
+
+**SEC-176. The mail filter is never weaker than the check page said (S5b; R8).** It changes in the same revision as everything else, and a request reads the settings document once: requests in flight keep the old filter, later ones have the new one. *Test:* `unit/settings/restore-plan.test.ts` ("one compare-and-set revision … a reader sees the old filter until then, the new one after").
+
+**SEC-177. A file this version cannot fully read is refused in words (S5b; R9).** A higher `version`, or a section this version does not know, refuses the whole file; nothing of it is read in part (`parseSettingsFile`). *Test:* `unit/settings/transfer.test.ts` ("a file that is none"), `unit/auth/owner-settings.test.ts` (for each way a file can be wrong).
+
+**SEC-178. The file's mark only decides a sentence (S5b; R10).** A download carries an HMAC-SHA-256 of its canonical text under a key derived from `LINKED_TOKEN_KEY` with a purpose of its own (`settingsFileMark`, `src/core/secrets.ts`; callers: `src/auth/owner.ts` only). The check page says "Made by this Pyramid, and not changed since." or that it was not; without the secret there is no mark and the page says it cannot tell. **A marked file is validated, planned and confirmed exactly like any other**, and hand-edited files are allowed. *Test:* `unit/settings/transfer.test.ts` ("the mark"), `unit/auth/owner-settings.test.ts` (a changed file is shown for what it is), `unit/auth/settings-pages.test.ts`, `security/source-scan.test.ts` (the caller pin).
+
+**SEC-179. Some things are never on the panel and never in a file (S5b; R11).** Deployment secrets, `PUBLIC_HOSTNAME`, bindings, rate limits, `OAUTH_CLIENT_MODE`, `OAUTH_EXTRA_REDIRECT_URI`, `IP_ALLOWLIST_MODE`, `IP_ALLOWLIST_EXTRA`, `PANEL_SETTINGS` and `BRIDGE_DISABLED`: who may knock at the door and the break-glass switches are read from the deployment alone. Every variable of the config file has a stated fate (`FILE_VARIABLES`, `src/auth/owner.ts`). *Test:* `unit/auth/owner-settings.test.ts` ("the fate of every config file variable": it equals `CONFIG_VARS`, so a new variable must be given one).
+
+**SEC-180. A config-file "off" always wins (S5b; R12).** For the seven switches (`mail.read`, `mail.write`, `mail.send`, `calendar.read`, `calendar.write`, `contacts.read`, `contacts.write`): a `CAP_*` variable that is present and not `true` is off whatever is stored, so the file stays an emergency brake; with `true` the panel may switch it off; with no variable the panel decides, and it is off while nothing is stored (`applyBasics`, `src/core/config.ts`). They stay ceilings for every account. *Test:* `unit/core/basics-config.test.ts` ("the seven switches"), `unit/settings/basics-plan.test.ts` ("the passkey rule"), `e2e/settings-restore.test.ts` ("the seven switches").
+
+**SEC-181. The iCloud identity (S5b; R13).** It changes only with the passkey. The password still goes only to Apple's fixed servers. The egress takes a panel sign-in name only as a normalized address and only for iCloud's own login, and it never changes where a request goes (`davFetch`, `src/core/egress.ts`). One mailbox stays one account: a new identity that a stored second Apple Account signs in with is refused, and so is the reverse (`applyBasicsEdit`, `applyRestore`). Cached calendar and contacts homes and the folder list are stored behind the sign-in name, so a value read under another name is a miss. The check page says which password a new address will use. *Test:* `unit/gateway/icloud-identity.test.ts`, `unit/settings/basics-plan.test.ts` ("one mailbox is one account"), `unit/settings/restore-plan.test.ts`, `unit/auth/owner-settings.test.ts` (which password), `e2e/settings-restore.test.ts` (the names on the wire).
+
+**SEC-182. Settings that cannot be read switch everything off (S5b; R14).** An unreadable `basics` section turns all seven switches off, and so does a settings store that does not answer, when the last good read held such a section or there is no recent read to go by: nothing is read, changed or sent for any account (`FAIL_CLOSED_BASICS`, `src/settings/basics-doc.ts`). Only a time zone this version does not know is dropped on its own. *Test:* `unit/settings/basics-doc.test.ts` ("reading a stored section", "fail closed"), `unit/core/basics-config.test.ts`.
+
+**SEC-183. The log of a large change is bounded (S5b; R15).** The `owner_settings` line holds the number of changed paths and at most 50 of them, never a value or a text of the file (`src/settings/store.ts`, `src/core/log.ts`). *Test:* `unit/settings/basics-plan.test.ts` ("the change log line").
+
+**What needs the passkey (S5b; extends SEC-119):**
+
+| Change | Passkey |
+|---|---|
+| A restore, whatever it changes | yes |
+| "Move these settings to the panel" | yes |
+| The iCloud address, sign-in names or further own addresses, also back to the config file's | yes |
+| Folder names or mail connections, also back to the config file's | yes |
+| Switching one of the seven on; a switch from off back to the file's value | yes |
+| Switching one off; a switch from on back to the file's value | no |
+| The time zone | no |
+| Downloading; uploading a file to check it; the connection check | no |
+
+An undo, of a restore or of anything else, is judged like any change (SEC-119). *Test:* `unit/settings/basics-plan.test.ts`, `unit/settings/restore-plan.test.ts`, `unit/settings/plan-property.test.ts`, `unit/auth/owner-settings.test.ts` ("when the passkey is asked").
+
 ---
 
 ## 4. New risks and their mitigations
@@ -2235,6 +2284,23 @@ These remain after the design and are accepted explicitly:
 | 69 | A second iCloud account declared in the config file (not on the panel) would use iCloud's own password for calendars and contacts | no such account is declared | refusing such a binding |
 | 70 | The changed STARTTLS call has not been shown against iCloud's server | the old option is documented as not supported | LIVE-TEST 16.1 |
 | 71 | A stolen owner session can run the connection check of a saved account without the passkey | it cannot change where the password goes, or read mail | a passkey for the check |
+
+**S5b's residual risks** (settings download, restore and iCloud settings on the panel; the full list of limits is C§34.6):
+
+| # | Risk | Why it is accepted | What would close it |
+|---|---|---|---|
+| 72 | After a rollback the config file's switches and names apply again: a switch turned off only on the panel is on again if the file says `true` | versions already built cannot be given a guard; the page and DEPLOY.md say to set `false` in the file for what must stay off | nothing, for versions already built |
+| 73 | With a panel identity in use, the config file's own address can be added as a second Apple Account: after a rollback or a later change of the file, one mailbox is then two accounts, with two sets of filter and switches | adding it takes the owner's passkey and password | also refusing the file's own address |
+| 74 | Mail filter entries belong to an account id, so a file that replaces account `work` by `work-2` for the same mailbox puts it under the settings for all accounts | the check page shows one account removed and one added | keying the filter by mailbox, which older versions could not read |
+| 75 | A key typed as a fixed header, query or body value of a web tool, not in its key field, is in the downloaded file | the settings page says so; the key field is where a key goes | refusing values that look like keys |
+| 76 | The tenant of a Microsoft app is not part of what its stored client secret is bound to | a secret belongs to one client id, and the passkey is asked for any change | binding the tenant, which would make stored secrets unopenable |
+| 77 | If the settings store fails within 60 seconds of another instance saving the first `basics` section, that instance still uses the config file's switches | a window of at most a minute, at the first save only | never serving a cached copy |
+| 78 | A download holding a second Apple Account that has since become the deployment's own mailbox is refused on restore; a stored settings group over its size limit downloads but cannot be restored | rare, and the refusal is in words | restoring parts of a file |
+| 79 | The web tools' test box is not governed by the seven switches | it is the owner's own call, and web tools are not mail, calendar or contacts | a switch for web tools |
+| 80 | On the check page a removed preset is in the changed lines but not under "What is removed or tightened", and a refused filter rule in a file gets a general message | the change itself is shown, and nothing is stored | wording |
+| 81 | A stolen owner session can download the settings without the passkey | every page already shows a session the same data, and no secret is in the file | a passkey for the download |
+| 82 | An old but genuine file loosens what was tightened since | the mark says who made it, not how old the rules are; the red list and the passkey are the protection | refusing files older than the current settings |
+| 83 | A hand-made request can store "on" for a switch the config file holds off; it has no effect while the file holds it off, and would apply if that config line were later removed | it takes the owner's session and passkey, and the page offers no button for it | refusing to store it while the file holds the switch off |
 
 ---
 

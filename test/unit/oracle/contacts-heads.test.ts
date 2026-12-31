@@ -268,7 +268,10 @@ const CONTACTS_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   // F1: changed in one comment only (what PANEL_SETTINGS=off keeps); every line of code is the same.
   // S5a (2026-12-31): three more families (off without a stored `providers` section), two new fields (null from parseConfig) and the
   // per-account scoped Config, which the copies never ask for; every value they read is built as before.
-  'src/core/config.ts': '5dff60ddfb61b8ae855c0146e23f5a27dcdb3b0862cc928fc012c21023500861',
+  // S5b (2026-12-31): two new Config members (icloudIdentity null from parseConfig, switchVars), applyBasics, fileBasicsOf,
+  // icloudUserOf and configVarsOf; parseConfig's identity and effective derivation moved into two helpers it shares with
+  // applyBasics. Every value the copies read is built as before (config equivalence and the equivalence golden).
+  'src/core/config.ts': '1ebe6a238a309b5bffbde52f1394842209fa432cfcdc9e79a72085363e584d2c',
   'src/core/content.ts': 'c520ced6e58ec853a64882e0b9d27789a21104f03d295d103a53677703b1ede7',
   'src/core/crypto.ts': '2938e15652e87d3a89756388fab42aa4574144f18676cf2eaf68a46198699224',
   'src/core/errors.ts': '2f0f5a04c72e78cb5e5ccd08af27d1594b1dceebb42e60bbf580271484cc3388',
@@ -291,7 +294,8 @@ const CONTACTS_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   // S4: the web tool key functions (webKeyRefOf, sealWebToolKey, webToolKey) added at the end; git diff showed only additions.
   // S5a (2026-12-31): the account password functions added at the end; git diff showed only additions.
   // S5a review fixes (2026-12-31): inside the S5a additions only (git diff against HEAD still shows only additions here).
-  'src/core/secrets.ts': 'd61e315544300d867ba2677acbe6bf60a19f558b9d6414900ca02b3658d1b404',
+  // S5b (2026-12-31): settingsFileMark added at the end; git diff shows only additions.
+  'src/core/secrets.ts': 'f344e1053bdad4d268a1247122496d114d8d1033417c38446f4bb1942d3b3708',
   // D6a: the two new cursor method types on the state interface (cursorPut, cursorTake); nothing the copies call changed.
   // D6b: the two grant-view method types on the state interface (grantViewGet, grantViewPut; no caller); nothing the copies call changed.
   // S1a: the ten schema-v6 method types and their result types on the state interface, and accountQuotaKeys / accountCachePrefix in

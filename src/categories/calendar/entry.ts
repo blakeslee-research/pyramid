@@ -44,7 +44,7 @@
 // nothing is written). Reads never consult it. No Workers-runtime module is imported (the Node integration tests load
 // this module).
 import type { AppDeps, ServiceContext } from '../../core/context';
-import { passwordLoginOf } from '../../core/config';
+import { icloudUserOf, passwordLoginOf } from '../../core/config';
 import { accountFingerprint, secretFingerprint } from '../../core/secrets';
 import { BridgeError } from '../../core/errors';
 import type { GateView } from '../../core/gate';
@@ -107,8 +107,10 @@ export function createCalendarEntry(deps: AppDeps, sctx: ServiceContext, account
     if (fp === null) throw new BridgeError('disabled', { reason: 'account_password_missing' });
     return fp;
   };
+  // S5b: iCloud's sign-in name when it comes from the panel; undefined: the config file's, which the egress knows.
+  const icloudUser = icloudUserOf(cfg);
   const dav = new DavClient({ egress: deps.egress, service: 'caldav',
-    circuit: davCircuitPort(state, account, fingerprint), log, sctx, ...(login !== undefined ? { login } : {}) });
+    circuit: davCircuitPort(state, account, fingerprint), log, sctx, ...(login !== undefined ? { login } : {}), ...(icloudUser !== undefined ? { icloudUser } : {}) });
   const ownerTz = cfg.timeZone;
   /**
    * The calendar binding's effective policy (GATEWAY-DESIGN §8), resolved once per instance. Called by every write

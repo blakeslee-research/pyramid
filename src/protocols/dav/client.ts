@@ -73,6 +73,9 @@ export interface DavClientOptions {
    * Absent: iCloud's hosts, and no `login` property on the request, exactly as before.
    */
   login?: PasswordOwner;
+  /** S5b: iCloud's sign-in name when it comes from the panel (icloudUserOf), passed on every davFetch. Absent: no `icloudUser`
+   *  property on the request, and the egress uses the config file's name, exactly as before. */
+  icloudUser?: string;
 }
 
 export class DavClient {
@@ -242,6 +245,7 @@ export class DavClient {
             timeoutMs: Math.min(LIMITS.davRequestMs, remaining), maxResponseBytes: LIMITS.davMaxResponseBytes,
             ...(onRedirect !== undefined ? { onRedirect } : {}),
             ...(this.o.login !== undefined ? { login: this.o.login } : {}),
+            ...(this.o.icloudUser !== undefined ? { icloudUser: this.o.icloudUser } : {}),
           });
         } catch (e) {
           const reason = e instanceof BridgeError ? e.detail.reason : 'network';

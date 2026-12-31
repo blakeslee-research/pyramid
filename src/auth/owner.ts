@@ -19,7 +19,7 @@ import { QUOTA_ACTIONS, QUOTA_MAX_DAILY, type GatewayConfig, type QuotaAction } 
 import type { AppDeps, RequestScope } from '../core/context';
 import type { Env } from '../core/env';
 import { ERROR_MESSAGES } from '../core/errors';
-import { baseConfigOf, FAMILIES, withSettings, type Config } from '../core/config';
+import { applyBasics, baseConfigOf, configVarsOf, fileBasicsOf, FAMILIES, withSettings, type Config, type FileBasics } from '../core/config';
 import { normalizeAddress } from '../core/address';
 import { ID_PATTERNS } from '../core/ids';
 import { POLICY_QUOTA_ACTIONS, policyForBinding, type CapScope, type PolicyCap } from '../core/policy';
@@ -43,12 +43,12 @@ import { presetTargetProblem } from '../gateway/tools';
 import { forgetAccessTokens, revokeStoredLink } from '../gateway/oauth/access';
 import { grantExceeds, linkRedirectUri, requestedScopes, scopeAbilities, type OAuthApp } from '../gateway/oauth/providers';
 import {
-  ICLOUD_ACCOUNT, PANEL_SECRET_RE, SECTION_MIN_READER, canonicalJson, emptyDoc, isMicrosoftAuthority, isNormalizedAddress, isPlainLabel,
+  DEFAULT_SWITCHES, ICLOUD_ACCOUNT, PANEL_SECRET_RE, SECTION_MIN_READER, canonicalJson, emptyDoc, isMicrosoftAuthority, isNormalizedAddress, isPlainLabel,
   type AccountSwitches, type PanelAccount, type PanelApp, type PanelDoc, type PanelPolicy, type SettingsProblem, type SettingsSnapshot,
   type SettingsView,
 } from '../settings/doc';
 import { capLabel, fmtInt, plural } from './pages/layout';
-import { changedPathsOf, flattenDoc, planChange, type PlannedChange, type SettingsEdit } from '../settings/plan';
+import { changedPathsOf, flattenDoc, partVerdicts, planChange, type PlannedChange, type SettingsEdit } from '../settings/plan';
 import { gmailArchiveWarning } from './pages/mail-filter';
 import { isMailFilterEdit, parseMailFilterEdit, parseMailFilterTest, ruleValueReason, type MailFilterTestInput } from './mail-filter-form';
 import { runTestBox } from './mail-filter-test';
@@ -56,7 +56,7 @@ import { applyChange, forgetUnusedSecrets, isUndoable, loadSettings, undoPrior, 
 import {
   BUILTIN_TOOLS, TOOL_NAME_RE, TOOLS_MIN_READER, isBuiltinToolName, isCategoryToolName, type BuiltinToolName, type CategoryToolName, type ToolsView,
 } from '../settings/tools-doc';
-import { droppedTools, droppedWebTools, validateDoc } from '../settings/validate';
+import { droppedTools, droppedWebTools, validateDoc, type ValidatedDoc } from '../settings/validate';
 import { reservedToolNames } from '../settings/tools-doc';
 import {
   WEB_DEFAULT_GLOBAL_DAILY, WEB_MIN_READER, isWebId, type WebTool, type WebView,
@@ -83,14 +83,14 @@ import { baseHeaders, htmlResponse, jsonResponse, newNonce } from '../core/http'
 import { LIMITS } from '../core/limits';
 import type { OAuthHelpers } from '@cloudflare/workers-oauth-provider';
 import {
-  errName, hasMediaType, isSameOrigin, jsonPostGate, methodNotAllowed, notFound, readJsonObject, readTextLimited,
+  errName, hasMediaType, isSameOrigin, jsonPostGate, methodNotAllowed, notFound, readBodyLimited, readJsonObject, readTextLimited,
 } from './edge';
 import { ipKey } from './ip';
 import {
   MAIL_FILTER_PATH, MAIL_FILTER_TEST_PATH, MODE_TEXTS, MISSING_SCOPE_TEXT, NOTICES, NOT_SIGNED_IN_TEXT, PREVIEW_UNAVAILABLE_TEXT, SIGN_IN_AGAIN_TEXT,
   accountEditPage, accountsPage, activityPage, appsPage, changesPage, clientCreatedPage, errorPage, loginPage, mailFilterPage, overviewPage, planPage,
   planRefusedPage, policyPage, presetEditPage, removeCleanupPage, ruleSentence, securityPage, toolEditPage, toolsPage, TOOLS_FAIL_CLOSED_TEXT,
-  WEB_TOOLS_FAIL_CLOSED_TEXT, changeToolWarning, freeTextWarning, webToolEditPage, webToolsPage,
+  WEB_TOOLS_FAIL_CLOSED_TEXT, changeToolWarning, freeTextWarning, webToolEditPage, webToolsPage, settingsPage,
 } from './pages';
 import type { WebKeyState, WebPlanPreview, WebTestView, WebToolEditView, WebToolFormView, WebToolRowView, WebToolsPageView } from './pages/types';
 import type {
@@ -104,6 +104,15 @@ import type {
   ToolCategoryName, ToolEditView, ToolPlanPreview, ToolPresetView, ToolPreviewView, ToolRowView, ToolUsableView, ToolsPageView,
   MailFilterAccountView, MailFilterPageView, MailFilterPolicyView, MailFilterStateView, MailFilterTestView, PlanWarning,
 } from './pages/types';
+// S5b: the Settings page, the iCloud settings, the download and the restore.
+import { settingsFileMark } from '../core/secrets';
+import { BASICS_MIN_READER, BASICS_SWITCHES, type BasicsSwitch } from '../settings/basics-doc';
+import { MAX_SETTINGS_FILE_BYTES, buildSettingsFile, finishSettingsFile, needsOf, parseSettingsFile } from '../settings/transfer';
+import { RestoreViewError, restoreView, splitNeeds, type RestoreViewInput } from './restore-view';
+import {
+  RESTORE_APPLY_PATH, RESTORE_PATH, SETTINGS_DOWNLOAD_PATH, SETTINGS_PAGE_PATH, isSettingsFormName, parseSettingsForm, readRestoreForm,
+} from './settings-form';
+import type { ICloudBasicsView, ICloudIdentityView, RestorePlanView, SettingsFileRowView, SettingsPageView } from './pages/types';
 import { fixedValueLine, parseToolsEdit, toolArgViews, toolArgViewsTyped } from './tools-form';
 import { authenticationOptions, checkAuthentication, checkRegistration, credentialName, registrationOptions } from './passkey';
 import { OWNER_USER_ID, oauthHelpers, revokeAllOwnerGrants } from './provider';
@@ -125,6 +134,8 @@ const ACTION_BODY_MAX = 4096;
  * decided before anything is parsed (readTextLimited stops reading at the limit).
  */
 export const SETTINGS_BODY_MAX = 32_768;
+/** S5b: the two restore routes take a settings file (multipart) and nothing else takes more than the limits above. */
+export const RESTORE_BODY_MAX = MAX_SETTINGS_FILE_BYTES + 65_536;
 const SMALL_JSON_MAX = 2048;
 const WEBAUTHN_JSON_MAX = 16 * 1024;
 const GRANT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -216,6 +227,11 @@ export async function handleOwner(req: Request, env: Env, deps: AppDeps, scope: 
     case PLAN_PATH: return m === 'POST' ? settingsPlan(req, env, deps, scope) : methodNotAllowed('POST');
     case APPLY_PATH: return m === 'POST' ? applySettingsRoute(req, env, deps, scope) : methodNotAllowed('POST');
     case CLEANUP_PATH: return m === 'POST' ? removeCleanup(req, deps, scope) : methodNotAllowed('POST');
+    // S5b: the Settings page, the settings file download, and the restore (upload for checking, then confirm).
+    case SETTINGS_PAGE_PATH: return m === 'GET' ? settingsPageRoute(req, url, deps, scope) : methodNotAllowed('GET');
+    case SETTINGS_DOWNLOAD_PATH: return m === 'GET' ? settingsDownload(req, env, deps, scope) : methodNotAllowed('GET');
+    case RESTORE_PATH: return m === 'POST' ? restoreUpload(req, env, deps, scope) : methodNotAllowed('POST');
+    case RESTORE_APPLY_PATH: return m === 'POST' ? applySettingsRoute(req, env, deps, scope, 'multipart') : methodNotAllowed('POST');
     case '/owner/action': return m === 'POST' ? ownerAction(req, env, deps, scope) : methodNotAllowed('POST');
     case '/owner/passkeys/options': return m === 'POST' ? passkeyOptions(req, deps, scope) : methodNotAllowed('POST');
     case '/owner/passkeys/verify': return m === 'POST' ? passkeyVerify(req, deps, scope) : methodNotAllowed('POST');
@@ -1062,6 +1078,7 @@ function overlaid(deps: AppDeps, snap: SettingsSnapshot | null): AppDeps {
 const SECTION_TEXT: Readonly<Record<string, string>> = Object.freeze({
   apps: 'Provider apps', accounts: 'Accounts', icloud: 'iCloud switches', policy: 'Policy (allowlist, limits, shared calendars)',
   tools: 'Tools', mailFilter: 'Mail filter', web: 'Web tools', providers: 'Accounts at other providers',
+  basics: 'iCloud addresses and folders, time zone, switches for every account',
 });
 const PROBLEM_TEXT: Readonly<Record<string, string>> = Object.freeze({
   settings_section_unreadable: 'This part of the stored settings cannot be read by this version of Pyramid, so its safest form applies (nothing is allowed that it does not know).',
@@ -1216,7 +1233,96 @@ function presetRefusal(reason: string | undefined, field: string | undefined): s
  * A settings problem in plain words (codes and identifiers only ever; never a value). `edit`, when known, tells a built-in's own
  * name from another tool's name in a refused rename (the planner's code is the same for both).
  */
+/** S5b: the form's name of a basics field, and why it is refused (the codes of src/settings/basics-doc.ts). */
+const BASICS_FIELD_WORDS: Readonly<Record<string, string | undefined>> = Object.freeze({
+  icloud: 'Your addresses and sign-in names', address: 'Address Claude sends from', mailUser: 'Sign-in name for mail',
+  calendarUser: 'Sign-in name for calendars and contacts', aliases: 'Further addresses of your own', folders: 'Folders',
+  'folders/inbox': 'Folder for the inbox', 'folders/sent': 'Folder for sent mail', 'folders/drafts': 'Folder for drafts',
+  'folders/trash': 'Folder for trash', 'folders/junk': 'Folder for junk', 'folders/archive': 'Folder for the archive',
+  connections: 'Mail connections at once', timeZone: 'Time zone',
+});
+const BASICS_REASON_WORDS: Readonly<Record<string, string | undefined>> = Object.freeze({
+  shape: 'This is not filled in correctly.',
+  address_invalid: 'That is not a valid email address.',
+  user_invalid: 'That is not a name Apple can sign in with.',
+  too_many: 'Enter at most 5 further addresses.',
+  duplicate: 'An address is there twice, or is the address Claude sends from.',
+  too_long: 'That is too long.',
+  character: 'That holds a character that is not allowed.',
+  out_of_range: 'Choose 1, 2 or 3.',
+  zone_unknown: 'That time zone is not known. Use a name such as Europe/London.',
+  same_mailbox: 'A second Apple Account on this panel already signs in with this name, and one mailbox can be only one account. Remove that account first.',
+  nothing_to_copy: 'The panel already holds everything the config file supplies, so there is nothing to move.',
+});
+export const BASICS_UNREADABLE_TEXT = 'Your addresses, folder names, time zone and switches cannot be read by this version of Pyramid, so Claude can read, change and send nothing. Undo the change that broke them on the Changes page (it needs your passkey).';
+
+/** S5b: why an uploaded file is no settings file this version can read (the reasons of src/settings/transfer.ts). */
+const RESTORE_REASON_WORDS: Readonly<Record<string, string | undefined>> = Object.freeze({
+  shape: 'The file is not filled in as a settings file is.',
+  too_large: 'The file is larger than 1.5 MB, so it was not read.',
+  not_utf8: 'The file is not UTF-8 text, so it was not read.',
+  not_json: 'The file is not JSON, so it is not a settings file.',
+  too_deep: 'The file is nested too deeply to be a settings file.',
+  not_settings_file: 'This is not a Pyramid settings file.',
+  newer_version: 'This file was made by a newer version of Pyramid. Restore it on that version.',
+  unknown_section: 'This file holds settings this version of Pyramid does not know, so nothing of it was used. Restore it on the version that made it.',
+  unknown_member: 'The file holds something a settings file of this version does not have.',
+  not_covered: 'The file holds a part it says it does not speak for.',
+  model_invalid: 'No usable set of accounts would come of this file.',
+  not_all_covered: 'The stored settings cannot be read, so only a file that speaks for every part of the settings can replace them, and this one leaves parts out. Restore a complete settings file, or undo the change that broke the settings on the Changes page.',
+});
+const SECRET_MEMBERS: ReadonlySet<string> = new Set(['secretRef', 'keyRef', 'passwordRef']);
+
+function restoreProblemWords(p: SettingsProblem): string {
+  const text = p.field !== undefined && SECRET_MEMBERS.has(p.field) ? 'The file names a stored secret, which no settings file may do.'
+    : RESTORE_REASON_WORDS[p.reason ?? ''] ?? 'The file cannot be restored.';
+  const where = p.section !== undefined && Object.hasOwn(SECTION_TEXT, p.section) ? ` (${SECTION_TEXT[p.section]})` : '';
+  return `${text}${where}`;
+}
+
+const SHOWABLE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * S5b: what problemText says for these codes is about what is stored and in use ("Claude does not see it"). A refused file
+ * changes nothing, so a restore says what the file would do instead; true also of a kept entry the file would make unusable.
+ */
+const RESTORE_CODE_WORDS: Readonly<Record<string, string | undefined>> = Object.freeze({
+  settings_section_unreadable: 'A part of the settings cannot be read by this version of Pyramid, so this file cannot be restored as it is.',
+  web_tool_dropped: 'With this file, a web tool could not be used by this version of Pyramid.',
+  preset_dropped: 'With this file, a preset would no longer fit its built-in tool.',
+  tool_text_dropped: 'With this file, a name or description of a tool would not be accepted.',
+  provider_account_dropped: 'With this file, an account at another provider could not be used by this version of Pyramid.',
+  basics_dropped: 'This file holds a time zone this version of Pyramid does not know.',
+});
+
+/**
+ * S5b: one reason a restore is refused, naming the entry. Nothing of the file is in it but codes, known section names and ids
+ * of the expected form.
+ */
+function restoreRefusalText(p: SettingsProblem, edit: SettingsEdit): string {
+  const id = (v: string | undefined): string | undefined => (v !== undefined && SHOWABLE_ID_RE.test(v) ? v : undefined);
+  const clean: SettingsProblem = {
+    ...p, account: id(p.account), app: id(p.app), tool: id(p.tool), preset: id(p.preset), webTool: id(p.webTool),
+  };
+  const own = Object.hasOwn(RESTORE_CODE_WORDS, p.code) ? RESTORE_CODE_WORDS[p.code] : undefined;
+  const section = p.section !== undefined && Object.hasOwn(SECTION_TEXT, p.section) ? ` (${SECTION_TEXT[p.section]})` : '';
+  const text = p.code === 'section_budget' ? 'The settings of one part of the file are too large.'
+    : own !== undefined ? `${own}${section}` : problemText(clean, edit);
+  const who = ([['account', clean.account], ['app', clean.app], ['tool', clean.tool], ['preset', clean.preset], ['web tool', clean.webTool]] as const)
+    .flatMap(([what, v]) => (v === undefined || text.includes(`${what} ${v}`) ? [] : [`${what} ${v}`]));
+  return who.length === 0 ? text : `${text} (${who.join(', ')})`;
+}
+
 export function problemText(p: SettingsProblem, edit?: SettingsEdit): string {
+  // S5b: the basics section and a refused settings file have their own sentences.
+  if (p.code === 'settings_section_unreadable' && p.section === 'basics') return BASICS_UNREADABLE_TEXT;
+  if (p.code === 'basics_dropped') return 'The stored time zone is not one this version knows, so the config file’s time zone applies. Choose your time zone again on the Settings page.';
+  if (p.code === 'basics_invalid') {
+    const at = BASICS_FIELD_WORDS[p.field ?? ''];
+    const why = BASICS_REASON_WORDS[p.reason ?? ''] ?? 'This change to the settings was not accepted.';
+    return at === undefined ? why : `${at}: ${why}`;
+  }
+  if (p.code === 'restore_invalid') return restoreProblemWords(p);
   // The tools section unreadable: the Tools page's own sentence (what Claude sees, and what to do), with nothing appended.
   if (p.code === 'settings_section_unreadable' && p.section === 'tools') return TOOLS_FAIL_CLOSED_TEXT;
   // S4: the web tools' own sentences; a refused definition names the field and says why.
@@ -1282,10 +1388,20 @@ function rawWebTools(doc: unknown): unknown {
 function toolsTouched(before: unknown, after: unknown): boolean {
   try {
     return canonicalJson(rawToolsSection(before)) !== canonicalJson(rawToolsSection(after))
-      || canonicalJson(rawWebTools(before)) !== canonicalJson(rawWebTools(after));
+      || canonicalJson(rawWebTools(before)) !== canonicalJson(rawWebTools(after))
+      // S5b: a switch for every account changes which tools are listed.
+      || canonicalJson(rawSwitches(before)) !== canonicalJson(rawSwitches(after));
   } catch {
     return true;
   }
+}
+
+/** S5b: the stored switches for every account, as stored (null when there are none). */
+function rawSwitches(doc: unknown): unknown {
+  const sections: unknown = isObj(doc) ? doc.sections : undefined;
+  const basics: unknown = isObj(sections) && Object.hasOwn(sections, 'basics') ? sections.basics : undefined;
+  const items: unknown = isObj(basics) ? basics.items : undefined;
+  return isObj(items) && isObj(items.switches) && Object.keys(items.switches).length > 0 ? items.switches : null;
 }
 
 /** The problems a tools page lists: the sentence about unreadable tool settings is the page's own red line already, so it is not repeated. */
@@ -1516,7 +1632,7 @@ async function accountEdit(req: Request, url: URL, rawDeps: AppDeps, scope: Requ
     const base = { ...frame, apps: appRows, capActions: [...QUOTA_ACTIONS] as string[], tokenKeyMissing: !rawDeps.cfg.linkedTokenKeyStrong };
     if (q.mode === 'add') return accountEditPage({ ...base, mode: 'add', account: null }, nonce);
     if (q.mode === 'icloud') {
-      return accountEditPage({ ...base, mode: 'icloud', account: null, icloud: iCloudView(rawDeps.cfg, snap), icloudPassword: iCloudPasswordView(rawDeps.cfg, snap, secrets) }, nonce);
+      return accountEditPage(await icloudPageView(rawDeps, scope, snap, secrets, frame, {}), nonce);
     }
     // S5a: an account at another provider has its own page.
     if (ok && snap !== null && (snap.view.providers?.accounts ?? []).some((x) => x.id === q.id)) return seeOther(rawDeps, providerAccountPath(q.id));
@@ -1947,6 +2063,11 @@ function baseUsable(deps: AppDeps, base: BuiltinToolName): ToolUsableView {
   const noun = CATEGORY_NOUN[spec.category] ?? spec.category;
   const verb = OP_VERB[spec.op] ?? spec.op;
   if (!spec.legacyFamilies.some((f) => deps.cfg.effective[f] === true)) {
+    // S5b: the switch for every account is the panel's unless the config file holds it off.
+    const sw = `${spec.category}.${spec.op}` as BasicsSwitch;
+    if (BASICS_SWITCHES.includes(sw) && deps.cfg.switchVars[sw] !== 'off' && deps.cfg.flags[sw] !== true) {
+      return { ok: false, reason: `Switched off for every account (Settings page), so no account can ${verb} ${noun}.` };
+    }
     return { ok: false, reason: `The deployment does not allow Claude to ${verb} ${noun}, so no account can. To allow it, change the CAP_ setting in wrangler.jsonc and redeploy.` };
   }
   const bindings = visibleBindings(deps, { tags: '*' }, spec.category);
@@ -2405,6 +2526,8 @@ async function providerCheck(req: Request, deps: AppDeps, scope: RequestScope): 
   const { session, params } = g;
   const snap = await readSettings(deps, scope);
   const id = params.get('id') ?? '';
+  // S5b: iCloud itself.
+  if (id === ICLOUD_ACCOUNT && params.getAll('id').length === 1) return icloudCheck(deps, scope, session, snap);
   const providers = snap !== null && snap.source === 'store' ? snap.view.providers : null;
   const a = params.getAll('id').length === 1 ? providers?.accounts.find((x) => x.id === id) : undefined;
   if (snap === null || providers === null || providers === undefined || a === undefined) {
@@ -2652,6 +2775,8 @@ export interface DocSections {
   /** S5a: the accounts at other providers as stored (a null-prototype map) and the reference of the iCloud password set on
    *  the panel ('' = none). Absent: no providers section. */
   providers?: { accounts: Record<string, Record<string, unknown>>; icloudRef: string };
+  /** S5b: the basics section's items as stored; 'unreadable': a section is there that this code cannot read. Absent: none. */
+  basics?: Record<string, unknown> | 'unreadable';
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -2665,6 +2790,11 @@ export function sectionsOf(doc: unknown): DocSections {
     const mf = sections.mailFilter;
     out.mailFilterStored = canonicalJson(mf);
     out.mailFilter = isObj(mf) && mf.minReader === MAIL_FILTER_MIN_READER ? parseMailFilterItems(mf.items) ?? 'unreadable' : 'unreadable';
+  }
+  if (Object.hasOwn(sections, 'basics')) {
+    const basics = sections.basics;
+    out.basics = isObj(basics) && basics.minReader === BASICS_MIN_READER && isObj(basics.items) && isObj(basics.items.switches)
+      ? basics.items : 'unreadable';
   }
   const items = (name: string): unknown => {
     const s = sections[name];
@@ -2722,15 +2852,15 @@ function webArgWords(a: Record<string, unknown>): string {
   return `${kind}; ${a.required === true ? 'always filled in' : 'may be left out'}; Claude reads: ${typeof a.description === 'string' ? a.description : ''}`;
 }
 
-/** S4: how a web tool's key is sent, in words. */
-function webAuthLine(a: unknown): string {
+/** S4: how a web tool's key is sent, in words. `max`: the most characters of a name kept (the check page of a restore: all). */
+function webAuthLine(a: unknown, max = 200): string {
   if (!isObj(a)) return shown(a);
   switch (a.kind) {
     case 'none': return 'no key';
     case 'bearer': return 'as a bearer token';
-    case 'basic': return `as a password, with the username ${shown(a.username)}`;
-    case 'header': return `in the header ${shown(a.name)}`;
-    case 'query': return `in the address, as ${shown(a.name)}`;
+    case 'basic': return `as a password, with the username ${shown(a.username, max)}`;
+    case 'header': return `in the header ${shown(a.name, max)}`;
+    case 'query': return `in the address, as ${shown(a.name, max)}`;
     default: return shown(a);
   }
 }
@@ -2747,7 +2877,7 @@ function webAddressLine(w: Record<string, unknown>): string {
  * The key is only ever "stored" or "the key you entered (new)". A missing section has the default limit of all together.
  */
 function flattenWeb(s: DocSections, newSecrets: ReadonlySet<string>, put: (key: string, what: string, v: unknown) => void,
-  putText: (key: string, what: string, v: unknown) => void): void {
+  putText: (key: string, what: string, v: unknown) => void, full = false): void {
   const daily = s.web === undefined ? WEB_DEFAULT_GLOBAL_DAILY : s.web.dailyCalls;
   put('web.daily', 'Web tools: most calls a day, all together', daily ?? 'no limit');
   for (const [id, w] of Object.entries(s.web?.tools ?? {})) {
@@ -2765,7 +2895,7 @@ function flattenWeb(s: DocSections, newSecrets: ReadonlySet<string>, put: (key: 
     if (Array.isArray(w.args)) {
       for (const a of w.args) if (isObj(a)) putText(`${key}.arg.${String(a.key)}`, `${name}: Claude fills in ${shown(a.key)}`, webArgWords(a));
     }
-    put(`${key}.auth`, `${name}: how the key is sent`, webAuthLine(w.auth));
+    put(`${key}.auth`, `${name}: how the key is sent`, webAuthLine(w.auth, full ? Number.POSITIVE_INFINITY : 200));
     if (typeof w.keyRef === 'string') put(`${key}.key`, `${name}: key`, newSecrets.has(w.keyRef) ? 'the key you entered (new)' : 'stored');
     put(`${key}.dailyLimit`, `${name}: most calls a day`, w.dailyLimit ?? 'no limit');
     put(`${key}.perMinute`, `${name}: most calls a minute`, w.perMinute);
@@ -2774,7 +2904,7 @@ function flattenWeb(s: DocSections, newSecrets: ReadonlySet<string>, put: (key: 
 }
 
 /** A display value: strings as they are (cut to 200), booleans as on/off, numbers as written, anything else as JSON. */
-function shown(v: unknown): string {
+function shown(v: unknown, max = 200): string {
   let s: string;
   if (v === true) s = 'on';
   else if (v === false) s = 'off';
@@ -2788,20 +2918,22 @@ function shown(v: unknown): string {
       s = '?';
     }
   }
-  return s.length > 200 ? `${s.slice(0, 199)}…` : s;
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
 }
 
 /** In front of a built-in tool's own description in the readable difference: the text is the built-in one, not the owner's. */
 export const BUILTIN_TEXT_MARK = '(built-in text)';
 
 interface FlatLine { what: string; value: string }
-export type DiffFallback = { icloud: Readonly<AccountSwitches>; policy: Readonly<PanelPolicy> } | null;
+/** `file`: what the config file says, so that a basics value the panel does not hold reads as the file's. */
+export type DiffFallback = { icloud: Readonly<AccountSwitches>; policy: Readonly<PanelPolicy>; file?: FileBasics } | null;
 
-/** What a document says, as keyed lines: one per field and one per list entry, so a diff reads as added, removed, changed. */
-function flatten(s: DocSections, newSecrets: ReadonlySet<string>, fallback: DiffFallback): Map<string, FlatLine> {
+/** What a document says, as keyed lines: one per field and one per list entry, so a diff reads as added, removed, changed.
+ *  `full` (the check pages of a restore and of an undo): no value is cut, and accounts and apps are named with their ids. */
+function flatten(s: DocSections, newSecrets: ReadonlySet<string>, fallback: DiffFallback, full = false): Map<string, FlatLine> {
   const out = new Map<string, FlatLine>();
   const put = (key: string, what: string, v: unknown): void => {
-    const value = shown(v);
+    const value = shown(v, full ? Number.POSITIVE_INFINITY : 200);
     if (value !== '') out.set(key, { what, value });
   };
   /** A text shown IN FULL (a description is what the passkey approves, so it is never cut). */
@@ -2823,7 +2955,7 @@ function flatten(s: DocSections, newSecrets: ReadonlySet<string>, fallback: Diff
   };
   const appsMap = s.apps ?? {};
   for (const [id, a] of Object.entries(appsMap)) {
-    const name = `Provider app “${shown(a.label) || id}”`;
+    const name = `Provider app “${shown(a.label) || id}”${full ? ` (${id})` : ''}`;
     put(`app.${id}.provider`, `${name}: provider`, a.provider === 'google' ? 'Google' : a.provider === 'microsoft' ? 'Microsoft' : a.provider);
     put(`app.${id}.label`, `${name}: name`, a.label);
     put(`app.${id}.clientId`, `${name}: client ID`, a.clientId);
@@ -2833,7 +2965,7 @@ function flatten(s: DocSections, newSecrets: ReadonlySet<string>, fallback: Diff
   }
   for (const a of s.accounts ?? []) {
     const id = shown(a.id);
-    const name = `Account “${shown(a.label) || id}”`;
+    const name = `Account “${shown(a.label) || id}”${full ? ` (${id})` : ''}`;
     put(`acct.${id}.label`, `${name}: name`, a.label);
     const appRow = typeof a.app === 'string' && Object.prototype.hasOwnProperty.call(appsMap, a.app) ? appsMap[a.app] : undefined;
     put(`acct.${id}.app`, `${name}: signs in through`, appRow !== undefined ? `${shown(appRow.label)} (${shown(a.app)})` : a.app);
@@ -2841,7 +2973,7 @@ function flatten(s: DocSections, newSecrets: ReadonlySet<string>, fallback: Diff
     put(`acct.${id}.hint`, `${name}: sign-in address hint`, a.loginHint);
     if (Array.isArray(a.outboundAllowlist)) {
       put(`acct.${id}.list`, `${name}: send list`, 'its own list');
-      for (const x of a.outboundAllowlist) put(`acct.${id}.allow.${shown(x)}`, `${name}: may send to`, x);
+      for (const x of a.outboundAllowlist) put(`acct.${id}.allow.${shown(x, Number.POSITIVE_INFINITY)}`, `${name}: may send to`, x);
     } else {
       put(`acct.${id}.list`, `${name}: send list`, 'the global list only');
     }
@@ -2851,9 +2983,9 @@ function flatten(s: DocSections, newSecrets: ReadonlySet<string>, fallback: Diff
   if (ic !== null) switches('icloud', 'iCloud', ic);
   const pol = s.policy ?? (fallback === null ? null : (fallback.policy as unknown as Record<string, unknown>));
   if (pol !== null) {
-    if (Array.isArray(pol.outboundAllowlist)) for (const x of pol.outboundAllowlist) put(`policy.allow.${shown(x)}`, 'Send allowlist', x);
+    if (Array.isArray(pol.outboundAllowlist)) for (const x of pol.outboundAllowlist) put(`policy.allow.${shown(x, Number.POSITIVE_INFINITY)}`, 'Send allowlist', x);
     caps('policy', 'Daily limit: ', pol.dailyCaps);
-    if (Array.isArray(pol.writableSharedCalendars)) for (const x of pol.writableSharedCalendars) put(`policy.cal.${shown(x)}`, 'Shared calendar Claude may change', x);
+    if (Array.isArray(pol.writableSharedCalendars)) for (const x of pol.writableSharedCalendars) put(`policy.cal.${shown(x, Number.POSITIVE_INFINITY)}`, 'Shared calendar Claude may change', x);
   }
   // S3: the tools. Both sides list all 20 built-ins (a default reads as the default), so a section added or removed as a whole
   // reads as the changes it makes. Names and descriptions are what Claude will read: shown in full, escaped by the page.
@@ -2886,24 +3018,73 @@ function flatten(s: DocSections, newSecrets: ReadonlySet<string>, fallback: Diff
     }
   }
   // S4: the web tools.
-  flattenWeb(s, newSecrets, put, putText);
+  flattenWeb(s, newSecrets, put, putText, full);
   // S5a: the accounts at other providers and iCloud's password.
-  flattenProviders(s, newSecrets, put, caps);
+  flattenProviders(s, newSecrets, put, caps, full);
+  // S5b: iCloud's addresses, folders and connections, the time zone and the switches for every account.
+  flattenBasics(s, fallback?.file ?? null, put);
   return out;
+}
+
+const GLOBAL_SWITCH_WORDS: Readonly<Record<BasicsSwitch, string>> = Object.freeze({
+  'mail.read': 'read mail', 'mail.write': 'change mail', 'mail.send': 'send mail', 'calendar.read': 'read calendars',
+  'calendar.write': 'change calendars', 'contacts.read': 'read contacts', 'contacts.write': 'change contacts',
+});
+const FOLDER_LINE_ROLES = ['inbox', 'sent', 'drafts', 'trash', 'junk', 'archive'] as const;
+
+/**
+ * S5b: the lines of the basics section. A value the panel does not hold reads as the config file's, and says so, so that both
+ * moving a setting here and giving it back to the file read as a change. Nothing held on either side gives no line.
+ */
+function flattenBasics(s: DocSections, file: FileBasics | null, put: (key: string, what: string, v: unknown) => void): void {
+  const b = s.basics;
+  if (b === 'unreadable') {
+    put('basics.unreadable', 'Addresses, folders, time zone and switches', 'settings that cannot be read (every switch is off)');
+    return;
+  }
+  const items: Record<string, unknown> = b ?? {};
+  const fromFile = (v: string): string => (file === null ? 'as the config file says' : `${v} (from the config file)`);
+  const id = isObj(items.icloud) ? items.icloud : null;
+  const f = file?.icloud ?? null;
+  const name = (what: 'mailUser' | 'calendarUser'): string => (id !== null ? (typeof id[what] === 'string' ? String(id[what]) : 'the address')
+    : fromFile(f === null ? 'none' : f[what] ?? 'the address'));
+  put('basics.address', 'iCloud: address Claude sends from', id !== null ? id.address : fromFile(f?.address ?? 'none'));
+  put('basics.mailUser', 'iCloud: sign-in name for mail', name('mailUser'));
+  put('basics.calendarUser', 'iCloud: sign-in name for calendars and contacts', name('calendarUser'));
+  put('basics.aliases', 'iCloud: further addresses of your own',
+    id !== null ? (Array.isArray(id.aliases) && id.aliases.length > 0 ? id.aliases.map(String).join(', ') : 'none') : fromFile('none'));
+  const folders = isObj(items.folders) ? items.folders : null;
+  put('basics.folders', 'iCloud: folder names', folders === null ? fromFile(file === null || Object.keys(file.folders).length === 0 ? 'found by themselves' : 'set')
+    : 'set on this panel (a folder without a name here is found by itself)');
+  for (const role of FOLDER_LINE_ROLES) {
+    const mine = folders !== null && Object.hasOwn(folders, role) ? String(folders[role]) : null;
+    const theirs = file === null ? undefined : file.folders[role];
+    put(`basics.folder.${role}`, `iCloud: folder for ${role}`, folders !== null ? mine ?? 'found by itself'
+      : theirs === undefined ? (file === null ? 'as the config file says' : 'found by itself') : fromFile(theirs));
+  }
+  put('basics.connections', 'iCloud: mail connections at once',
+    typeof items.connections === 'number' ? items.connections : fromFile(String(file?.connections ?? '')));
+  put('basics.timeZone', 'Time zone', typeof items.timeZone === 'string' ? items.timeZone : fromFile(file?.timeZone ?? ''));
+  const switches = isObj(items.switches) ? items.switches : {};
+  for (const sw of BASICS_SWITCHES) {
+    const stored = Object.hasOwn(switches, sw) ? switches[sw] : undefined;
+    put(`basics.switch.${sw}`, `Every account: ${GLOBAL_SWITCH_WORDS[sw]}`,
+      typeof stored === 'boolean' ? stored : fromFile(file?.switches[sw] === true ? 'on' : 'off'));
+  }
 }
 
 /** S5a: the lines of the accounts at other providers. A password appears only as "stored" or "the password you entered". */
 function flattenProviders(s: DocSections, newSecrets: ReadonlySet<string>, put: (key: string, what: string, v: unknown) => void,
-  caps: (prefix: string, name: string, c: unknown) => void): void {
+  caps: (prefix: string, name: string, c: unknown) => void, full = false): void {
   // Always a line, so that setting a password and going back to the deployment's both read as a change of it.
   const ref = s.providers?.icloudRef ?? '';
   put('icloud.password', 'iCloud: app-specific password',
     ref === '' ? 'the deployment’s secret' : newSecrets.has(ref) ? 'the new one you entered' : 'the one stored on this panel');
   for (const [id, a] of Object.entries(s.providers?.accounts ?? {})) {
-    const name = `Account “${shown(a.label) || id}”`;
+    const name = `Account “${shown(a.label) || id}”${full ? ` (${id})` : ''}`;
     const key = `prov.${id}`;
     const list = (k: string, what: string, v: unknown): void => {
-      if (Array.isArray(v)) for (const x of v) put(`${key}.${k}.${shown(x)}`, `${name}: ${what}`, x);
+      if (Array.isArray(v)) for (const x of v) put(`${key}.${k}.${shown(x, Number.POSITIVE_INFINITY)}`, `${name}: ${what}`, x);
     };
     put(`${key}.label`, `${name}: name`, a.label);
     put(`${key}.kind`, `${name}: kind of account`, a.kind === 'icloud' ? 'another Apple Account' : 'another provider');
@@ -2958,9 +3139,10 @@ function docLines(before: DocSections, after: DocSections, newSecrets: ReadonlyS
 }
 
 /** Every line of the readable difference (docLines without the cut). */
-export function docLinesAll(before: DocSections, after: DocSections, newSecrets: ReadonlySet<string>, fallback: DiffFallback): ChangeLineView[] {
-  const b = flatten(before, new Set(), fallback);
-  const a = flatten(after, newSecrets, fallback);
+export function docLinesAll(before: DocSections, after: DocSections, newSecrets: ReadonlySet<string>, fallback: DiffFallback,
+  full = false): ChangeLineView[] {
+  const b = flatten(before, new Set(), fallback, full);
+  const a = flatten(after, newSecrets, fallback, full);
   const lines: ChangeLineView[] = [];
   for (const key of new Set([...b.keys(), ...a.keys()])) {
     const x = b.get(key);
@@ -3104,6 +3286,8 @@ const SHOWN_PATH_RE = new RegExp('^(?:apps/[^/]+/(?:provider|label|clientId|auth
   + '|web/dailyCalls'
   + '|web/tools/[^/]+/(?:name|description|enabled|effect|method|host|path|query|headers|body|args|auth|keyRef|key|dailyLimit|perMinute|maxChars)(?:/.*)?'
   // The mail filter (mailFilterLines); `items` is a section this code cannot read, which its own line names.
+  // S5b: the basics section (flattenBasics); `items` is a section this code cannot read, which its own line names.
+  + '|basics/(?:icloud/(?:address|mailUser|calendarUser|aliases)|folders(?:/[a-z]+)?|connections|timeZone|switches/[a-z.]+|items)'
   + '|mailFilter/(?:defaults|accounts|ai|items)(?:/.*)?)$');
 
 /**
@@ -3121,10 +3305,10 @@ function unlistedChanges(cur: PanelDoc, next: PanelDoc): number {
       const parts = p.split('/');
       const section = parts[0] ?? '';
       const known = Object.prototype.hasOwnProperty.call(SECTION_MIN_READER, section) || section === 'tools' || section === 'mailFilter' || section === 'web'
-        || section === 'providers';
+        || section === 'providers' || section === 'basics';
       if (parts.length === 2 && parts[1] === 'minReader' && known) {
         const usual = canonicalJson(section === 'tools' ? TOOLS_MIN_READER : section === 'mailFilter' ? MAIL_FILTER_MIN_READER
-          : section === 'web' ? WEB_MIN_READER : section === 'providers' ? PROVIDERS_MIN_READER
+          : section === 'web' ? WEB_MIN_READER : section === 'providers' ? PROVIDERS_MIN_READER : section === 'basics' ? BASICS_MIN_READER
             : SECTION_MIN_READER[section as keyof typeof SECTION_MIN_READER]);
         const one = a.has(p) !== b.has(p);
         if (one && (a.get(p) ?? b.get(p)) === usual) continue;
@@ -3140,12 +3324,14 @@ function unlistedChanges(cur: PanelDoc, next: PanelDoc): number {
 }
 
 /** What missing iCloud and policy sections mean today (the deployment's values), for the plan's "before" column. */
-function deploymentFallback(cfg: Config): { icloud: AccountSwitches; policy: PanelPolicy } {
-  const c = iCloudCeiling(cfg);
+function deploymentFallback(cfg: Config): { icloud: AccountSwitches; policy: PanelPolicy; file: FileBasics } {
   const lists = deploymentLists(cfg);
   return {
-    icloud: { enabled: true, ops: { read: c.read, write: c.write, send: c.send }, readOnly: false, draftOnly: false },
+    // No section restricts nothing (the passkey rule reads it the same way). What the config file allows is a separate limit:
+    // shown here, a missing password or a switch the panel turned on would read as "off".
+    icloud: { ...DEFAULT_SWITCHES, ops: { ...DEFAULT_SWITCHES.ops } },
     policy: { outboundAllowlist: lists.allowlist, dailyCaps: {}, writableSharedCalendars: lists.calendars },
+    file: fileBasicsOf(cfg),
   };
 }
 // ----- the edit forms (SETTINGS_FIELDS) -----
@@ -3268,6 +3454,12 @@ function globalCalendars(ctx: EditContext): string[] {
 const LABEL_REASON = 'Enter a name of 1 to 60 characters (letters, digits, spaces and punctuation).';
 const HINT_REASON = 'The sign-in address hint is not a valid email address.';
 
+/** S5b: the fields of the iCloud page's settings forms, shown again after a refusal. */
+const ICLOUD_FORM_FIELDS = [
+  'address', 'mailUser', 'calendarUser', 'aliases', 'folder.inbox', 'folder.sent', 'folder.drafts', 'folder.trash', 'folder.junk',
+  'folder.archive', 'connections',
+] as const;
+
 /** Reads the edit of a settings form (plan) or of a confirm form (apply). Reads only the fields the edit names. */
 async function parseEdit(params: URLSearchParams, ctx: EditContext, stage: 'plan' | 'apply'): Promise<EditOk | EditBad> {
   const dup = new Set<string>();
@@ -3315,7 +3507,18 @@ async function parseEdit(params: URLSearchParams, ctx: EditContext, stage: 'plan
   // S5a: the forms of the accounts at other providers (src/auth/provider-form.ts): their own, and the forms every account has
   // when they name one of them.
   const passwordAccounts = view.providers?.accounts ?? [];
-  if (isProviderEditName(edit) || (SHARED_ACCOUNT_EDITS.has(edit) && passwordAccounts.some((a) => a.id === get('account')))) {
+  if (isSettingsFormName(edit)) {
+    // S5b: the Settings page's and the iCloud settings' forms (src/auth/settings-form.ts).
+    const f = parseSettingsForm(edit, get);
+    const back = f?.back ?? SETTINGS_PAGE_PATH;
+    const section: OwnerSection = back === SETTINGS_PAGE_PATH ? 'settings' : 'accounts';
+    if (f === null || !f.ok) {
+      // What was typed on the iCloud page is shown there again.
+      const typed: Record<string, string> = { edit };
+      for (const n of ICLOUD_FORM_FIELDS) if (params.has(n)) typed[n] = get(n);
+      r = { ...bad(section, back, ...(f === null ? [PROBLEM_TEXT.edit_invalid as string] : f.reasons)), typed };
+    } else r = { ok: true, edit: f.edit, fields: f.fields, secret: null, section, back: f.back, home: f.home };
+  } else if (isProviderEditName(edit) || (SHARED_ACCOUNT_EDITS.has(edit) && passwordAccounts.some((a) => a.id === get('account')))) {
     const f = await parseProviderForm(edit, get, { stage, accounts: passwordAccounts, takenIds: () => takenAccountIds(ctx), deriveId: deriveAccountId });
     if (f === null) r = bad('accounts', ACCOUNTS_PATH, PROBLEM_TEXT.account_unknown as string);
     else if (!f.ok) r = { ...bad('accounts', f.back, ...f.reasons), ...(f.form !== undefined ? { provider: f.form } : {}) };
@@ -3605,15 +3808,19 @@ function configuredAccountIds(ctx: EditContext): string[] {
 
 // ----- POST /owner/settings/plan, POST /owner/settings/apply, POST /owner/account/remove-cleanup -----
 
-type FormGate = { ok: true; session: OwnerSession; params: URLSearchParams } | { ok: false; response: Response };
+/** `file`: of a multipart form only, what became of its `file` member (the restore routes). */
+type FormGate = { ok: true; session: OwnerSession; params: URLSearchParams; file: { uploaded: boolean; badText: boolean } }
+  | { ok: false; response: Response };
 
 /**
  * The checks every state-changing owner form passes, in the order /owner/action uses: same Origin, a session, a
  * form-urlencoded body within `maxBytes` (ACTION_BODY_MAX; SETTINGS_BODY_MAX for the two settings routes, the limit decided
  * before anything is parsed), this session's CSRF token, and a fresh action token of this session, claimed (single use)
- * before anything else happens.
+ * before anything else happens. S5b: `body` 'multipart' (the two restore routes, RESTORE_BODY_MAX) takes a
+ * multipart/form-data body instead; every other check is the same.
  */
-async function formGate(req: Request, deps: AppDeps, scope: RequestScope, maxBytes: number = ACTION_BODY_MAX): Promise<FormGate> {
+async function formGate(req: Request, deps: AppDeps, scope: RequestScope, maxBytes: number = ACTION_BODY_MAX,
+  body: 'form' | 'multipart' = 'form'): Promise<FormGate> {
   const { cfg, log, state } = deps;
   const cid = scope.correlationId;
   if (!isSameOrigin(req, cfg)) {
@@ -3622,16 +3829,31 @@ async function formGate(req: Request, deps: AppDeps, scope: RequestScope, maxByt
   }
   const session = await readOwnerSession(req, deps);
   if (session === null) return { ok: false, response: seeOther(deps, '/owner/login?notice=session-expired') };
-  if (!hasMediaType(req, 'application/x-www-form-urlencoded')) {
+  if (!hasMediaType(req, body === 'form' ? 'application/x-www-form-urlencoded' : 'multipart/form-data')) {
     log.warn('owner_action', { cid, reason: 'content_type' });
     return { ok: false, response: errorHtml(400, 'Unsupported request.') };
   }
-  const text = await readTextLimited(req, maxBytes);
-  if (text === null) {
+  const tooLarge = (): FormGate => {
     log.warn('owner_action', { cid, reason: 'body_too_large' });
     return { ok: false, response: errorHtml(400, 'This form is too large to process. Nothing was changed.') };
+  };
+  let params: URLSearchParams;
+  let file = { uploaded: false, badText: false };
+  if (body === 'form') {
+    const text = await readTextLimited(req, maxBytes);
+    if (text === null) return tooLarge();
+    params = new URLSearchParams(text);
+  } else {
+    const bytes = await readBodyLimited(req, maxBytes);
+    if (bytes === null) return tooLarge();
+    const form = await readRestoreForm(bytes, req.headers.get('Content-Type') ?? '');
+    if (!form.ok) {
+      log.warn('owner_action', { cid, reason: 'multipart_malformed' });
+      return { ok: false, response: errorHtml(400, 'Unsupported request.') };
+    }
+    params = form.params;
+    file = { uploaded: form.uploaded, badText: form.badText };
   }
-  const params = new URLSearchParams(text);
   if (!(await verifyCsrf(params.get('csrf'), session, req, deps))) {
     log.warn('owner_action', { cid, reason: 'csrf' });
     return { ok: false, response: errorHtml(403, 'This page is out of date. Reload the owner page and try again.') };
@@ -3645,7 +3867,7 @@ async function formGate(req: Request, deps: AppDeps, scope: RequestScope, maxByt
   if (!(await verifyActionToken(at, session))) return stale();
   const claimTtl = Math.max(60, Math.ceil((session.expiresAt - deps.now()) / 1000) + 60);
   if (!(await state.claimUse('owner-action', await sha256Hex(at ?? ''), claimTtl))) return stale();
-  return { ok: true, session, params };
+  return { ok: true, session, params, file };
 }
 
 /** The frame of a page answering a POST, with a fresh action token for its own forms. */
@@ -3716,6 +3938,13 @@ async function typedEditorResponse(deps: AppDeps, scope: RequestScope, session: 
  */
 async function refusedForm(deps: AppDeps, scope: RequestScope, session: OwnerSession, snap: SettingsSnapshot, section: OwnerSection, back: string,
   reasons: readonly string[], typed: Readonly<Record<string, string>> | undefined, web?: WebRefusal, provider?: ProviderFormView): Promise<Response> {
+  // S5b: a refused iCloud settings form is the iCloud page with what was typed; a refused form of the Settings page, or a
+  // refused settings file, is the Settings page with the reasons.
+  const named = typed?.edit ?? '';
+  if (named === 'restore' || isSettingsFormName(named)) {
+    return section === 'accounts' ? icloudPageResponse(deps, scope, session, { reasons, typed: typed ?? {} }, 422)
+      : settingsRefusedResponse(deps, scope, session, reasons, 422);
+  }
   // S5a: a refused account form is the form again, with what was typed (never the password).
   if (provider !== undefined) return providerRefusedForm(deps, scope, session, snap, provider, reasons);
   // S4: a refused web tool form is its editor again.
@@ -3739,7 +3968,7 @@ async function planFor(deps: AppDeps, env: Env, scope: RequestScope, snap: Setti
   try {
     const prior = e.edit.kind === 'undo' ? await undoPrior(deps, e.edit.rev) : undefined;
     const p = await planChange(snap, e.edit, env, deps.cfg, prior);
-    if ('refused' in p) return { refused: [...new Set(p.refused.map((x) => problemText(x, e.edit)))] };
+    if ('refused' in p) return { refused: [...new Set(p.refused.map((x) => (e.edit.kind === 'restore' ? restoreRefusalText(x, e.edit) : problemText(x, e.edit))))] };
     return p;
   } catch (err) {
     deps.log.warn('owner_action', { cid: scope.correlationId, reason: 'settings_plan_failed', errName: errName(err) });
@@ -3747,9 +3976,26 @@ async function planFor(deps: AppDeps, env: Env, scope: RequestScope, snap: Setti
   }
 }
 
+/** S5b: what the confirm page of a change of iCloud's address or sign-in names says beside its lines. */
+function identityWarnings(cfg: Config, planned: SettingsView, edit: SettingsEdit): PlanWarning[] {
+  if (edit.kind !== 'basics.icloud') return [];
+  const password = planned.providers?.icloudPassword === true ? 'the app-specific password stored on this panel'
+    : baseConfigOf(cfg).hasApplePassword ? 'the deployment’s secret APPLE_APP_PASSWORD' : 'no password: none is set';
+  const out: PlanWarning[] = [
+    { text: `iCloud signs in with ${password}. It must belong to the Apple Account of these sign-in names.` },
+    { text: 'Your send list, daily limits, folder names, shared calendars and mail filter stay, and apply to the address in use after this change.' },
+  ];
+  if ((planned.basics?.icloud?.aliases.length ?? 0) > 0) {
+    out.push({ text: 'Your further addresses count as you in calendar invitations, so Claude may put them in an event without the send list. Claude does not send from them.' });
+  }
+  return out;
+}
+
 /** The confirm page of `planned`, with the passkey request options bound to its hash when it lets Claude do more. */
 async function planResponse(deps: AppDeps, scope: RequestScope, session: OwnerSession, snap: SettingsSnapshot, e: EditOk,
   planned: PlannedChange, message: string | null): Promise<Response> {
+  // S5b: a restore has its own check page, which must be complete or is not shown at all.
+  if (e.edit.kind === 'restore') return restoreCheckResponse(deps, scope, session, snap, e, e.edit.file, planned, message);
   const nonce = newNonce();
   const frame = await postFrame(deps, session);
   const widen = planned.direction === 'widen';
@@ -3757,11 +4003,15 @@ async function planResponse(deps: AppDeps, scope: RequestScope, session: OwnerSe
   let lines: ChangeLineView[];
   // What the shown lines leave out: the lines past the cut, and changes the readable difference cannot show at all.
   let unlisted = 0;
+  // An undo can take back a whole restore: nothing of it is cut, and the mail filter's lines (a removed rule) come first.
+  const undo = e.edit.kind === 'undo';
   try {
     // Only the NAMES of the secrets the change writes are used here, never their values.
-    const all = docLinesAll(sectionsOf(snap.doc), sectionsOf(planned.next), new Set(planned.secretPuts.map((s) => s.name)), deploymentFallback(deps.cfg));
-    lines = capLines(all);
-    unlisted = Math.max(0, all.length - DIFF_LINES_MAX);
+    const all = docLinesAll(sectionsOf(snap.doc), sectionsOf(planned.next), new Set(planned.secretPuts.map((s) => s.name)),
+      deploymentFallback(deps.cfg), undo);
+    const filter = (l: ChangeLineView): boolean => l.what.startsWith('Mail filter');
+    lines = undo ? [...all.filter(filter), ...all.filter((l) => !filter(l))] : capLines(all);
+    unlisted = undo ? 0 : Math.max(0, all.length - DIFF_LINES_MAX);
   } catch {
     lines = [];
     unlisted = 1;
@@ -3785,7 +4035,8 @@ async function planResponse(deps: AppDeps, scope: RequestScope, session: OwnerSe
     plannedWeb = plannedView.web;
     provider = providerPlanPreview(deps.cfg, plannedView, e);
     kept = ceilingKept(deps.cfg, snap.view, plannedView);
-    warnings = [...mailFilterWarnings(overlaid(deps, snap), snap, planned, plannedView.mailFilter), ...webPlanWarnings(plannedWeb, e.edit)];
+    warnings = [...mailFilterWarnings(overlaid(deps, snap), snap, planned, plannedView.mailFilter), ...webPlanWarnings(plannedWeb, e.edit),
+      ...identityWarnings(deps.cfg, plannedView, e.edit)];
     const model = widen ? modelChange(snap.view.mailFilter, plannedView.mailFilter, planned.changedPaths) : 'none';
     widenText = model === 'only' ? MODEL_WIDEN_TEXT : model === 'also' ? MODEL_AND_MORE_WIDEN_TEXT
       : widen && e.edit.kind === 'web.put' ? WEB_PUT_WIDEN_TEXT : widen && e.edit.kind === 'web.switch' ? WEB_ON_WIDEN_TEXT
@@ -3858,10 +4109,11 @@ async function settingsPlan(req: Request, env: Env, deps: AppDeps, scope: Reques
  * a new plan (nothing saved). A widening change carries the passkey answer, which reaches applyChange as a proof whose
  * lockout key comes from this request, never from the form. applyChange plans once more and compares-and-sets.
  */
-async function applySettingsRoute(req: Request, env: Env, deps: AppDeps, scope: RequestScope): Promise<Response> {
+async function applySettingsRoute(req: Request, env: Env, deps: AppDeps, scope: RequestScope,
+  body: 'form' | 'multipart' = 'form'): Promise<Response> {
   const { log } = deps;
   const cid = scope.correlationId;
-  const g = await formGate(req, deps, scope, SETTINGS_BODY_MAX);
+  const g = await formGate(req, deps, scope, body === 'form' ? SETTINGS_BODY_MAX : RESTORE_BODY_MAX, body);
   if (!g.ok) return g.response;
   const { session, params } = g;
   const posted = params.get('hash') ?? '';
@@ -3872,7 +4124,14 @@ async function applySettingsRoute(req: Request, env: Env, deps: AppDeps, scope: 
   }
   const snap = await writableSettings(deps, scope, session);
   if (snap instanceof Response) return snap;
-  const e = await parseEdit(params, { deps, snap, scope }, 'apply');
+  // S5b: the restore apply route reads the file again from the form; the ordinary routes never take a restore.
+  let e: EditOk | EditBad;
+  if (body === 'multipart') {
+    if (params.get('edit') !== 'restore') return errorHtml(400, 'Unsupported request.');
+    const r = restoreEditOf(params.get('file') ?? '', g.file.badText);
+    if ('reasons' in r) return settingsRefusedResponse(deps, scope, session, r.reasons, 422);
+    e = r.e;
+  } else e = await parseEdit(params, { deps, snap, scope }, 'apply');
   if (!e.ok) return refusedForm(deps, scope, session, snap, e.section, e.back, e.reasons, e.typed, e.web, e.provider);
   const planned = await planFor(deps, env, scope, snap, e);
   if ('refused' in planned) return refusedForm(deps, scope, session, snap, e.section, e.back, planned.refused, e.fields, webRefusal(e, planned.refused), e.providerForm);
@@ -3885,7 +4144,9 @@ async function applySettingsRoute(req: Request, env: Env, deps: AppDeps, scope: 
         [e.edit.kind === 'web.put' ? KEY_MISMATCH_MESSAGE : isPasswordEdit(e.edit) ? PASSWORD_MISMATCH_MESSAGE : SECRET_MISMATCH_MESSAGE], 409);
     }
     log.info('owner_action', { cid, decision: 'settings-apply', reason: 'replanned' });
-    return planResponse(deps, scope, session, snap, e, planned, CONFLICT_MESSAGE);
+    // A restore is planned from the file and the stored document alone: on the same base revision only the file can differ.
+    const otherFile = e.edit.kind === 'restore' && String(planned.base) === postedBase;
+    return planResponse(deps, scope, session, snap, e, planned, otherFile ? RESTORE_FILE_CHANGED_MESSAGE : CONFLICT_MESSAGE);
   }
   let proof: StepUpProof | null = null;
   if (planned.direction === 'widen') {
@@ -3996,4 +4257,425 @@ async function removeCleanup(req: Request, deps: AppDeps, scope: RequestScope): 
     ...(row === null && appParam === '' ? { password: true } : {}),
     result: { counts: { ...counts }, revoked },
   }, nonce), nonce);
+}
+
+// =====================================================================================================================
+// S5b: GET /owner/settings, GET /owner/settings/download, POST /owner/settings/restore (and /apply, through
+// applySettingsRoute), and the iCloud page's addresses, folders, connections and connection check.
+//
+// Every change goes through the plan / check / apply flow above; nothing here writes a setting. The download and the pages only
+// read. An uploaded file is never stored: it travels in a hidden field to the confirm step, where it is parsed, planned and
+// hashed again, and the passkey is bound to that hash. Nothing of a refused file is echoed but codes, known section names and
+// ids of the expected form; no log line holds any text of a file.
+
+export const RESTORE_CHOOSE_REASON = 'Choose a settings file first. Nothing was changed.';
+/** The confirm step carried a file other than the one the check page was made from, and the stored settings are the same. */
+export const RESTORE_FILE_CHANGED_MESSAGE = 'This is not the file that was checked, so nothing was saved. Below is the check for the file as it is now.';
+export const RESTORE_INCOMPLETE_TEXT = 'Pyramid could not show everything this file would change, so it was not restored. Nothing was changed. Try again in a moment.';
+export const DOWNLOAD_FAILED_TEXT = 'The settings file could not be made just now. Nothing was downloaded.';
+const DOWNLOAD_UNAVAILABLE_PROBLEM = 'A settings file cannot be made just now.';
+/** The most reasons a refused file is answered with. */
+const RESTORE_REASONS_MAX = 20;
+
+/** The edit of a restore from the file's text, or why it is no settings file this version can read. */
+function restoreEditOf(text: string, badText: boolean): { e: EditOk } | { reasons: string[] } {
+  if (badText) return { reasons: [RESTORE_REASON_WORDS.not_utf8 as string] };
+  const parsed = parseSettingsFile(text);
+  if ('refused' in parsed) return { reasons: [...new Set(parsed.refused.map((p) => restoreProblemWords(p)))].slice(0, RESTORE_REASONS_MAX) };
+  return {
+    e: {
+      ok: true, edit: { kind: 'restore', file: parsed.canonical }, fields: { edit: 'restore' }, secret: null, section: 'settings',
+      back: SETTINGS_PAGE_PATH, home: SETTINGS_PAGE_PATH,
+    },
+  };
+}
+
+/** POST /owner/settings/restore: the upload, for checking. It changes and stores nothing (the action token is spent). */
+async function restoreUpload(req: Request, env: Env, deps: AppDeps, scope: RequestScope): Promise<Response> {
+  const g = await formGate(req, deps, scope, RESTORE_BODY_MAX, 'multipart');
+  if (!g.ok) return g.response;
+  const { session, params, file } = g;
+  if ([...params.keys()].some((k) => k !== 'csrf' && k !== 'at' && k !== 'file')) return errorHtml(400, 'Unsupported request.');
+  const snap = await writableSettings(deps, scope, session);
+  if (snap instanceof Response) return snap;
+  const refuse = (reasons: readonly string[]): Promise<Response> => {
+    deps.log.info('owner_action', { cid: scope.correlationId, decision: 'settings-restore-check', reason: 'refused', count: reasons.length });
+    return settingsRefusedResponse(deps, scope, session, reasons, 422);
+  };
+  const text = params.get('file') ?? '';
+  // A file, not a field's text: only an upload's bytes are decoded strictly.
+  if (!file.uploaded || (!file.badText && text === '')) return refuse([RESTORE_CHOOSE_REASON]);
+  const r = restoreEditOf(text, file.badText);
+  if ('reasons' in r) return refuse(r.reasons);
+  const planned = await planFor(deps, env, scope, snap, r.e);
+  if ('refused' in planned) return refuse(planned.refused);
+  deps.log.info('owner_action', { cid: scope.correlationId, decision: 'settings-restore-check', direction: planned.direction });
+  return planResponse(deps, scope, session, snap, r.e, planned, null);
+}
+
+/** The stored settings as a validated document; one that cannot be read at all stays unreadable. */
+function currentValidated(snap: SettingsSnapshot): ValidatedDoc {
+  if (snap.doc === null && snap.problems.length > 0) return { doc: null, view: snap.view, problems: snap.problems, present: new Set() };
+  return validateDoc(snap.doc ?? emptyDoc());
+}
+
+/** What restoreView takes from the readable difference between `cur` and a document: every line, uncut. */
+export function restoreDiff(cfg: Config, cur: PanelDoc): Pick<RestoreViewInput, 'linesOf' | 'shownPath' | 'fallback'> {
+  const before = sectionsOf(cur);
+  const fallback = deploymentFallback(cfg);
+  return {
+    linesOf: (doc) => docLinesAll(before, sectionsOf(doc), new Set(), fallback, true),
+    shownPath: (p) => SHOWN_PATH_RE.test(p),
+    fallback,
+  };
+}
+
+/** What the check page of a planned restore shows of `text` (the file it was planned from). Throws when it cannot be complete. */
+async function restorePlanView(deps: AppDeps, scope: RequestScope, snap: SettingsSnapshot, text: string, planned: PlannedChange): Promise<RestorePlanView> {
+  const parsed = parseSettingsFile(text);
+  if ('refused' in parsed) throw new RestoreViewError('unknown_part');
+  const cur = currentValidated(snap);
+  const next = validateDoc(planned.next);
+  const [secrets, links, ownMark] = await Promise.all([
+    quiet(deps, scope, 'secret_list_failed', () => stateCall(deps.state, 'secretList')),
+    quiet(deps, scope, 'linked_list_failed', () => deps.state.linkList()),
+    settingsFileMark(deps.env, parsed.unmarked),
+  ]);
+  return restoreView({
+    file: parsed.file,
+    mark: ownMark === null ? 'unknown' : parsed.file.mark === ownMark ? 'own' : 'other',
+    cur, next,
+    verdicts: partVerdicts(deps.env, deps.cfg, cur, next),
+    needs: needsOf(next.view),
+    stored: secrets === null ? null : new Set(secrets.map((s) => s.name)),
+    links,
+    ...restoreDiff(deps.cfg, cur.doc ?? emptyDoc()),
+    cfg: deps.cfg,
+  });
+}
+
+/**
+ * The check page of a restore, with the passkey request bound to the change hash (a restore always needs the passkey). The view
+ * is built first: without a complete one there is no page, no passkey request and nothing to confirm.
+ */
+async function restoreCheckResponse(deps: AppDeps, scope: RequestScope, session: OwnerSession, snap: SettingsSnapshot, e: EditOk, text: string,
+  planned: PlannedChange, message: string | null): Promise<Response> {
+  let view: RestorePlanView;
+  let kept: string[];
+  try {
+    view = await restorePlanView(deps, scope, snap, text, planned);
+    kept = ceilingKept(deps.cfg, snap.view, validateDoc(planned.next).view);
+  } catch (err) {
+    deps.log.warn('owner_action', { cid: scope.correlationId, reason: 'restore_view_failed', errName: errName(err) });
+    return settingsRefusedResponse(deps, scope, session, [RESTORE_INCOMPLETE_TEXT], 422);
+  }
+  const stepUp = await stepUpOptions(deps, session, planned.hash, await ipKey(scope.clientIp));
+  const nonce = newNonce();
+  return htmlResponse(planPage({
+    ...(await postFrame(deps, session)), section: 'settings', summary: planned.summary, direction: planned.direction, hash: planned.hash,
+    lines: [], warnings: [], widenText: null, fields: { ...e.fields, base: String(planned.base) }, secretAgain: false, stepUp, message,
+    back: e.back, ceilingKept: kept, unlisted: 0, removal: null, preview: null, restore: view, file: text,
+  }, nonce), nonce);
+}
+
+// ----- the Settings page -----
+
+const SWITCH_LABELS: Readonly<Record<BasicsSwitch, string>> = Object.freeze({
+  'mail.read': 'Read mail', 'mail.write': 'Change mail', 'mail.send': 'Send mail', 'calendar.read': 'Read calendars',
+  'calendar.write': 'Change calendars', 'contacts.read': 'Read contacts', 'contacts.write': 'Change contacts',
+});
+
+/**
+ * Every variable of the config file, by what becomes of it (PLAN 5a, 5b): 'copy' = the panel's value counts when it has one,
+ * 'limit' = a limit on top of the panel's, 'file' = only the file sets it. test/unit/auth/owner-settings.test.ts holds it equal to CONFIG_VARS.
+ */
+export const FILE_VARIABLES: readonly { variable: string; what: string; fate: SettingsFileRowView['fate'] }[] = [
+  { variable: 'MAIL_ADDRESS', what: 'Address Claude sends from', fate: 'copy' },
+  { variable: 'IMAP_USERNAME', what: 'Sign-in name for mail', fate: 'copy' },
+  { variable: 'DAV_USERNAME', what: 'Sign-in name for calendars and contacts', fate: 'copy' },
+  { variable: 'OWNER_TIMEZONE', what: 'Time zone', fate: 'copy' },
+  { variable: 'MAILBOX_OVERRIDES', what: 'Folder names', fate: 'copy' },
+  { variable: 'IMAP_MAX_CONNECTIONS', what: 'Mail connections at once', fate: 'copy' },
+  { variable: 'CAP_MAIL_READ', what: 'Read mail', fate: 'copy' },
+  { variable: 'CAP_MAIL_WRITE', what: 'Change mail', fate: 'copy' },
+  { variable: 'CAP_MAIL_SEND', what: 'Send mail', fate: 'copy' },
+  { variable: 'CAP_CALENDAR_READ', what: 'Read calendars', fate: 'copy' },
+  { variable: 'CAP_CALENDAR_WRITE', what: 'Change calendars', fate: 'copy' },
+  { variable: 'CAP_CONTACTS_READ', what: 'Read contacts', fate: 'copy' },
+  { variable: 'CAP_CONTACTS_WRITE', what: 'Change contacts', fate: 'copy' },
+  { variable: 'OUTBOUND_ALLOWLIST', what: 'Send list', fate: 'limit' },
+  { variable: 'CALENDAR_WRITE_SHARED', what: 'Shared calendars Claude may change', fate: 'limit' },
+  { variable: 'LIMIT_SEND_PER_DAY', what: 'Emails sent a day', fate: 'limit' },
+  { variable: 'LIMIT_DRAFTS_PER_DAY', what: 'Drafts a day', fate: 'limit' },
+  { variable: 'LIMIT_MAIL_UPDATES_PER_DAY', what: 'Mail changes a day', fate: 'limit' },
+  { variable: 'LIMIT_MAIL_TRASH_PER_DAY', what: 'Emails moved to the Trash a day', fate: 'limit' },
+  { variable: 'LIMIT_CALENDAR_WRITES_PER_DAY', what: 'Calendar changes a day', fate: 'limit' },
+  { variable: 'LIMIT_CONTACT_WRITES_PER_DAY', what: 'Contact changes a day', fate: 'limit' },
+  { variable: 'LIMIT_DELETES_PER_DAY', what: 'Deletions a day', fate: 'limit' },
+  { variable: 'PUBLIC_HOSTNAME', what: 'This gateway’s address', fate: 'file' },
+  { variable: 'OAUTH_CLIENT_MODE', what: 'How Claude identifies itself', fate: 'file' },
+  { variable: 'OAUTH_EXTRA_REDIRECT_URI', what: 'Extra sign-in return address', fate: 'file' },
+  { variable: 'IP_ALLOWLIST_MODE', what: 'Who may connect', fate: 'file' },
+  { variable: 'IP_ALLOWLIST_EXTRA', what: 'Extra addresses that may connect', fate: 'file' },
+  { variable: 'PANEL_SETTINGS', what: 'Switching panel settings off', fate: 'file' },
+  { variable: 'BRIDGE_DISABLED', what: 'Switching the whole gateway off', fate: 'file' },
+];
+
+/** The daily caps' quota actions by the LIMIT_ variable over them. */
+const LIMIT_ACTIONS: Readonly<Record<string, QuotaAction>> = Object.freeze({
+  LIMIT_SEND_PER_DAY: 'send', LIMIT_DRAFTS_PER_DAY: 'drafts', LIMIT_MAIL_UPDATES_PER_DAY: 'mail-updates',
+  LIMIT_MAIL_TRASH_PER_DAY: 'mail-trash', LIMIT_CALENDAR_WRITES_PER_DAY: 'calendar-writes',
+  LIMIT_CONTACT_WRITES_PER_DAY: 'contact-writes', LIMIT_DELETES_PER_DAY: 'deletes',
+});
+
+function fileRows(deps: AppDeps, view: SettingsView | null): SettingsFileRowView[] {
+  const vars: Readonly<Record<string, string | null>> = configVarsOf(deps.env);
+  const basics = view?.basics ?? null;
+  const policy = view?.policy ?? null;
+  const file = fileBasicsOf(deps.cfg);
+  const id = basics?.icloud ?? null;
+  const fid = file.icloud;
+  const folderText = (f: Readonly<Partial<Record<string, string>>>): string => canonicalJson(f);
+  const out: SettingsFileRowView[] = [];
+  for (const { variable, what, fate } of FILE_VARIABLES) {
+    const inFile = vars[variable] ?? null;
+    let panel: string | null = null;
+    /** What the file's value amounts to, in the form `panel` has. */
+    let means: string | null = inFile;
+    let why = fate === 'copy' ? 'The panel’s value counts when it has one.'
+      : fate === 'limit' ? 'A limit on top of the panel’s: the smaller one counts.'
+        : 'Only the config file can set this. It is read before any stored setting.';
+    const sw = BASICS_SWITCHES.find((s) => `CAP_${s.replace('.', '_').toUpperCase()}` === variable);
+    if (sw !== undefined) {
+      const stored = basics !== null && Object.hasOwn(basics.switches, sw) ? basics.switches[sw] : undefined;
+      panel = stored === undefined ? null : String(stored);
+      means = String(file.switches[sw]);
+      why = 'Anything but true here switches it off, whatever the panel says. With true, or nothing, the panel decides.';
+    } else if (variable === 'MAIL_ADDRESS') {
+      panel = id?.address ?? null;
+      means = fid?.address ?? inFile;
+    } else if (variable === 'IMAP_USERNAME') {
+      panel = id === null ? null : id.mailUser ?? id.address;
+      means = fid === null ? inFile : fid.mailUser ?? fid.address;
+    } else if (variable === 'DAV_USERNAME') {
+      panel = id === null ? null : id.calendarUser ?? id.address;
+      means = fid === null ? inFile : fid.calendarUser ?? fid.address;
+    } else if (variable === 'OWNER_TIMEZONE') {
+      panel = basics?.timeZone ?? null;
+      means = file.timeZone;
+    } else if (variable === 'MAILBOX_OVERRIDES') {
+      panel = basics === null || basics.folders === null ? null : folderText(basics.folders);
+      means = folderText(file.folders);
+    } else if (variable === 'IMAP_MAX_CONNECTIONS') {
+      panel = basics === null || basics.connections === null ? null : String(basics.connections);
+      means = String(file.connections);
+    } else if (variable === 'OUTBOUND_ALLOWLIST') {
+      panel = policy === null ? null : [...policy.outboundAllowlist].sort().join(',');
+      means = [...deps.cfg.allowlist].sort().join(',');
+    } else if (variable === 'CALENDAR_WRITE_SHARED') {
+      panel = policy === null ? null : [...policy.writableSharedCalendars].sort().join(',');
+      means = [...deps.cfg.calendarWriteShared].sort().join(',');
+    } else if (fate === 'limit') {
+      const n = policy?.dailyCaps[LIMIT_ACTIONS[variable] as QuotaAction];
+      panel = n === undefined ? null : String(n);
+    }
+    // A limit or a file-only line that the file does not set says nothing.
+    if (fate !== 'copy' && inFile === null) continue;
+    out.push({ variable, what, file: inFile, panel, differs: panel !== null && panel !== means, fate, why });
+  }
+  return out;
+}
+
+/** What has no password, key or sign-in; null when that cannot be worked out. */
+async function settingsNeeds(deps: AppDeps, scope: RequestScope, snap: SettingsSnapshot): Promise<SettingsPageView['needs']> {
+  const [secrets, links] = await Promise.all([
+    quiet(deps, scope, 'secret_list_failed', () => stateCall(deps.state, 'secretList')),
+    quiet(deps, scope, 'linked_list_failed', () => deps.state.linkList()),
+  ]);
+  const split = splitNeeds(snap.view, needsOf(snap.view), secrets === null ? null : new Set(secrets.map((s) => s.name)), links);
+  if (split === null) return null;
+  const base = baseConfigOf(deps.cfg);
+  const cfg = applyBasics(base, snap.view.basics);
+  if (snap.view.providers?.icloudPassword !== true && !base.hasApplePassword && (cfg.mail !== null || cfg.dav !== null)) {
+    split.needs.unshift({ text: 'iCloud needs its app-specific password', href: `${ACCOUNT_PATH}?id=${ICLOUD_ACCOUNT}` });
+  }
+  return split.needs;
+}
+
+/** The view of the Settings page; `reasons`: why a form of it, or an uploaded file, was refused. */
+async function settingsView(deps: AppDeps, scope: RequestScope, snap: SettingsSnapshot | null, frame: OwnerFrame,
+  reasons: readonly string[]): Promise<SettingsPageView> {
+  const state = snap !== null && snap.source === 'store' ? 'ok' : snap !== null && snap.source === 'off' ? 'off' : 'unavailable';
+  const view = state === 'ok' && snap !== null ? snap.view : null;
+  const basics = view?.basics ?? null;
+  const base = baseConfigOf(deps.cfg);
+  const file = fileBasicsOf(base);
+  const now = applyBasics(base, basics);
+  const held = BASICS_SWITCHES.map((s) => basics !== null && Object.hasOwn(basics.switches, s));
+  const has = [
+    ...(file.icloud === null ? [] : [basics !== null && basics.icloud !== null]),
+    basics !== null && basics.folders !== null, basics !== null && basics.connections !== null, basics !== null && basics.timeZone !== null,
+    ...held,
+  ];
+  const vars = configVarsOf(deps.env);
+  const notInFile = [
+    ...((basics?.icloud ?? null) === null && file.icloud !== null ? ['Your iCloud address and sign-in names'] : []),
+    ...((basics?.folders ?? null) === null && Object.keys(file.folders).length > 0 ? ['Your iCloud folder names'] : []),
+    ...((basics?.connections ?? null) === null && vars.IMAP_MAX_CONNECTIONS !== null ? ['Mail connections at once'] : []),
+    ...((basics?.timeZone ?? null) === null && vars.OWNER_TIMEZONE !== null ? ['Your time zone'] : []),
+    ...(held.every((x) => x) ? [] : ['Switches for every account that you have not set here']),
+  ];
+  const problems = state === 'ok' ? snapshotProblems(snap) : [];
+  let needs: SettingsPageView['needs'] = null;
+  let leftOut: string[] = [];
+  if (state === 'ok' && snap !== null) {
+    needs = await settingsNeeds(deps, scope, snap);
+    const built = await quiet(deps, scope, 'settings_file_failed', () => buildSettingsFile(snap, deps.now(), deps.cfg.hostname));
+    if (built === null) problems.push(DOWNLOAD_UNAVAILABLE_PROBLEM);
+    else {
+      leftOut = [
+        ...built.leftOut.sections.map((s) => `The whole part “${Object.hasOwn(SECTION_TEXT, s) ? SECTION_TEXT[s] : s}”`),
+        ...built.leftOut.entries,
+      ];
+    }
+  }
+  return {
+    ...frame, state, problems, ...(reasons.length > 0 ? { reasons } : {}),
+    timeZone: {
+      value: now.timeZone, onPanel: (basics?.timeZone ?? null) !== null, file: file.timeZone,
+      choices: ['UTC', ...Intl.supportedValuesOf('timeZone').filter((z) => z !== 'UTC')],
+    },
+    switches: BASICS_SWITCHES.map((key) => ({
+      key, label: SWITCH_LABELS[key], on: now.flags[key] === true, held: base.switchVars[key] === 'off',
+      onPanel: basics !== null && Object.hasOwn(basics.switches, key) ? basics.switches[key] === true : null, file: base.switchVars[key],
+    })),
+    moved: has.every((x) => x) ? 'all' : has.some((x) => x) ? 'some' : 'none',
+    fileRows: fileRows(deps, view), needs, download: { notInFile, leftOut },
+  };
+}
+
+async function settingsPageRoute(req: Request, url: URL, deps: AppDeps, scope: RequestScope): Promise<Response> {
+  return ownerPageResponse(req, url, deps, async (frame, nonce) =>
+    settingsPage(await settingsView(deps, scope, await readSettings(deps, scope), frame, []), nonce));
+}
+
+/** The Settings page again after a refused form or file. */
+async function settingsRefusedResponse(deps: AppDeps, scope: RequestScope, session: OwnerSession, reasons: readonly string[],
+  status: number): Promise<Response> {
+  const snap = await readSettings(deps, scope);
+  const nonce = newNonce();
+  const view = await settingsView(deps, scope, snap, await postFrame(deps, session), reasons);
+  return htmlResponse(settingsPage(view, nonce), nonce, { status });
+}
+
+// ----- GET /owner/settings/download -----
+
+/**
+ * The settings file (R1, R2): the owner's session, never for a request another site makes, served as an attachment that is
+ * never rendered. It is built by the settings code, which reads it back with the restore's own code, marked here, and logged
+ * without its content.
+ */
+async function settingsDownload(req: Request, env: Env, deps: AppDeps, scope: RequestScope): Promise<Response> {
+  const session = await readOwnerSession(req, deps);
+  if (session === null) return seeOther(deps, '/owner/login');
+  // The session cookie is SameSite=Strict; a browser that says the request comes from elsewhere is refused anyway.
+  const site = req.headers.get('Sec-Fetch-Site');
+  const origin = req.headers.get('Origin');
+  if (site === 'cross-site' || site === 'same-site' || (origin !== null && origin !== deps.cfg.origin)) {
+    deps.log.warn('owner_action', { cid: scope.correlationId, reason: 'origin' });
+    return errorHtml(403, 'Cross-origin request refused.');
+  }
+  const snap = await readSettings(deps, scope);
+  if (snap === null || snap.source !== 'store') {
+    return refusedResponse(deps, session, 'settings', SETTINGS_PAGE_PATH, snapshotProblems(snap), 503);
+  }
+  const now = deps.now();
+  let text: string;
+  try {
+    const built = await buildSettingsFile(snap, now, deps.cfg.hostname);
+    text = finishSettingsFile(built.unmarked, await settingsFileMark(env, built.unmarked));
+    // What is served is a file this version restores, size included.
+    if ('refused' in parseSettingsFile(text)) throw new Error('unreadable');
+  } catch (err) {
+    deps.log.warn('owner_action', { cid: scope.correlationId, reason: 'settings_download_failed', errName: errName(err) });
+    return refusedResponse(deps, session, 'settings', SETTINGS_PAGE_PATH, [DOWNLOAD_FAILED_TEXT], 500);
+  }
+  const h = baseHeaders();
+  h.set('Content-Type', 'application/json; charset=utf-8');
+  h.set('Content-Disposition', `attachment; filename="pyramid-settings-${new Date(now).toISOString().slice(0, 10)}.json"`);
+  h.set('Cache-Control', 'no-store');
+  h.set('X-Content-Type-Options', 'nosniff');
+  h.set('Content-Security-Policy', "default-src 'none'; sandbox");
+  h.set('X-Frame-Options', 'DENY');
+  deps.log.info('owner_action', { cid: scope.correlationId, decision: 'settings-download' });
+  return new Response(text, { status: 200, headers: h });
+}
+
+// ----- the iCloud page (/owner/account?id=icloud) and its connection check -----
+
+interface ICloudPageExtra { check?: ProviderCheckView; reasons?: readonly string[]; typed?: Readonly<Record<string, string>> }
+
+/** The addresses, folders and connections boxes; null when the settings cannot be read, undefined when panel settings are off. */
+function icloudBasicsView(cfg: Config, snap: SettingsSnapshot | null, extra: ICloudPageExtra): ICloudBasicsView | null | undefined {
+  if (snap !== null && snap.source === 'off') return undefined;
+  if (snap === null || snap.source !== 'store') return null;
+  const basics = snap.view.basics;
+  const file = fileBasicsOf(cfg);
+  const identity = (i: ICloudIdentityView | null): ICloudIdentityView | null => (i === null ? null
+    : { address: i.address, mailUser: i.mailUser, calendarUser: i.calendarUser, aliases: [...i.aliases] });
+  const mine = basics?.icloud ?? null;
+  return {
+    identity: { value: identity(mine ?? file.icloud), onPanel: mine !== null, file: identity(file.icloud) },
+    folders: {
+      value: { ...(basics?.folders ?? file.folders) } as Record<string, string>, onPanel: (basics?.folders ?? null) !== null,
+      file: { ...file.folders } as Record<string, string>,
+    },
+    connections: { value: basics?.connections ?? file.connections, onPanel: (basics?.connections ?? null) !== null, file: file.connections },
+    check: extra.check ?? null, reasons: extra.reasons ?? [], ...(extra.typed !== undefined ? { typed: extra.typed } : {}),
+  };
+}
+
+async function icloudPageView(deps: AppDeps, scope: RequestScope, snap: SettingsSnapshot | null, secrets: readonly SealedSecretInfo[] | null,
+  frame: OwnerFrame, extra: ICloudPageExtra): Promise<Parameters<typeof accountEditPage>[0]> {
+  const boxes = icloudBasicsView(deps.cfg, snap, extra);
+  return {
+    ...frame, apps: null, capActions: [...QUOTA_ACTIONS] as string[], tokenKeyMissing: !deps.cfg.linkedTokenKeyStrong,
+    mode: 'icloud', account: null,
+    icloud: iCloudView(applyBasics(baseConfigOf(deps.cfg), snap?.view.basics), snap), icloudPassword: iCloudPasswordView(deps.cfg, snap, secrets),
+    ...(boxes !== undefined ? { icloudBasics: boxes } : {}),
+  };
+}
+
+/** The iCloud page as the answer to a POST: after the connection check, or with a refused form. */
+async function icloudPageResponse(deps: AppDeps, scope: RequestScope, session: OwnerSession, extra: ICloudPageExtra,
+  status: number): Promise<Response> {
+  const [snap, secrets] = await Promise.all([
+    readSettings(deps, scope),
+    quiet(deps, scope, 'secret_list_failed', () => stateCall(deps.state, 'secretList')),
+  ]);
+  const nonce = newNonce();
+  const view = await icloudPageView(deps, scope, snap, secrets, await postFrame(deps, session), extra);
+  return htmlResponse(accountEditPage(view, nonce), nonce, { status });
+}
+
+/**
+ * The connection check of iCloud itself: as for another account, the check sees settings in which the account is switched on
+ * and read-only. The switches for every account still hold. Nothing is read, changed or sent.
+ */
+async function icloudCheck(deps: AppDeps, scope: RequestScope, session: OwnerSession, snap: SettingsSnapshot | null): Promise<Response> {
+  if (snap === null || snap.source !== 'store') return refusedResponse(deps, session, 'accounts', ACCOUNTS_PATH, [CHECK_REFUSED_MESSAGE], 404);
+  const checkSnap: SettingsSnapshot = {
+    ...snap, view: { ...snap.view, icloud: { enabled: true, ops: { read: true, write: false, send: false }, readOnly: true, draftOnly: false } },
+  };
+  let check: ProviderCheckView;
+  try {
+    const sctx = { correlationId: scope.correlationId, deadlineAt: Date.now() + CHECK_BUDGET_MS, signal: AbortSignal.timeout(CHECK_BUDGET_MS), log: deps.log };
+    const services = await runProviderCheck(overlaid(deps, checkSnap), sctx, ICLOUD_ACCOUNT);
+    check = { services: services.map(serviceCheckView), reasons: [] };
+    deps.log.info('owner_action', { cid: scope.correlationId, decision: 'provider-check', count: services.filter((s) => !s.ok).length });
+  } catch (err) {
+    deps.log.warn('owner_action', { cid: scope.correlationId, reason: 'provider_check_failed', errName: errName(err) });
+    check = { services: [], reasons: [CHECK_FAILED_REASON] };
+  }
+  return icloudPageResponse(deps, scope, session, { check }, check.reasons.length > 0 ? 422 : 200);
 }

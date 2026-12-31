@@ -847,6 +847,48 @@ When done, keep the account or click **Remove this account** (no passkey) and th
 
 ---
 
+## 17. Settings download, restore and iCloud settings (S5b)
+
+About fifteen minutes, after the S5b deploy ([DEPLOY.md section 34](DEPLOY.md#34-updating-a-live-deployment-s5b-settings-download-restore-and-icloud-settings-on-the-panel)), with `pnpm exec wrangler tail` open. What follows is what is **expected**.
+
+- [ ] **17.1 Nothing changed for Claude**
+  - **Do:** in a new conversation ask Claude to run `account_info`, search your mail for something recent and list this week's calendar events.
+  - **Expected:** the same accounts, tools and time zone as before the deploy, and both reads work.
+  - **If it fails:** stop and roll back (DEPLOY.md section 34).
+  - Observed: ______________________________
+
+- [ ] **17.2 Move the settings to the panel and check the connection**
+  - **Do:** open **Settings** and click **Move these settings to the panel**, then confirm with your passkey. Open the iCloud card (**Change what Claude may do here**) and press **Check the connection**.
+  - **Expected:** the confirm page asks for the passkey. Afterwards the Settings page says "Everything the config file supplies is on this panel already.", and the time zone and switches read as before. On the iCloud page your address and names say "Set on this panel.", and mail, sending, calendars and contacts each say "Signed in", with your folders, calendars and address books. No email arrives anywhere and nothing changes in iCloud.
+  - **If it fails:** on the iCloud page press **Use the config file’s value again** and report the sentence shown.
+  - Observed: ______________________________
+
+- [ ] **17.3 One real email and one calendar read**
+  - **Do:** ask Claude to send a short email to your own address (it must be on your send allowlist) and to list today's calendar events.
+  - **Expected:** the email is reported as sent, arrives from your usual address and has a copy in Sent; the events are your own, at the right times.
+  - **If it fails:** **Use the config file’s value again** on the iCloud page, try once more, and report the `code` and `reason` from the log.
+  - Observed: ______________________________
+
+- [ ] **17.4 A switch off, then on again**
+  - **Do:** on **Settings**, **Switch off** next to **Change contacts**, then **Save this change**. In a new conversation ask Claude to add a note to a test contact. Then **Switch on**.
+  - **Expected:** switching off asks for no passkey. In the new conversation `contacts_upsert` and `contacts_delete` are not in Claude's tool list (a call of one would be answered as an unknown tool, "not found", not `disabled`), so it has no way to change a contact; reading contacts still works. Switching on asks for your passkey, and a new conversation can change contacts again.
+  - **If it fails:** Claude changes a contact while the switch is off: stop and report.
+  - Observed: ______________________________
+
+- [ ] **17.5 Download and look at the file**
+  - **Do:** press **Download settings** and open `pyramid-settings-<date>.json` in a text editor.
+  - **Expected:** your settings in readable form, and no password, app-specific password, client secret, web tool key or sign-in anywhere (unless you typed one as a fixed header, query or body value of a web tool). Keep the file private.
+  - **If it fails:** you find a secret: stop, revoke it at its provider and report it.
+  - Observed: ______________________________
+
+- [ ] **17.6 Change something small, restore, then undo**
+  - **Do:** on **Settings** change the time zone to another one (no passkey). Then under **Restore settings** choose the file from 17.5 and press **Check this file**. Read the page and press **Confirm with passkey and restore**. Then open **Changes** and **Undo** the restore.
+  - **Expected:** the check page says "Made by this Pyramid, and not changed since.", "This replaces all your settings", under **What gets looser** "Nothing in this file lets Claude do more than it may now.", and under **Every changed setting** the time zone only. It asks for your passkey. Afterwards the time zone is the earlier one again, **Changes** has a line "Restore settings from a file made …", and Undo brings the other time zone back (no passkey, since only the time zone differs). Put your own time zone back when done.
+  - **If it fails:** the page shows other changes you did not make: do not confirm, keep the file and report what it lists.
+  - Observed: ______________________________
+
+---
+
 ## Index of unverified items
 
 | Item | What it is | Where it is checked | Fallback if it fails |
@@ -881,4 +923,4 @@ When done, keep the account or click **Remove this account** (no passkey) and th
 | U-28 | A real send through each provider: the Bcc delivered and hidden, the Sent copy filed, a Gmail reply joining its thread, a reply to Outlook joining its conversation | 10.7 | record; switch the account's Send off if it misbehaves |
 | U-29 | Cloudflare's connections and certificate checks to a real mail server; iCloud accepting the changed encryption step; a real provider's folders, sent copy, calendar and contacts discovery | 16.1–16.4, 16.8 | record; switch the account off, or roll back for iCloud |
 
-**When you are done:** keep this file with your observed results. Any failed gate or security check (2.3, 2.6, 3.5, 3.7, 4.10, 4.14, 5.4, 5.5, 6.3, 6.4, 8.2, 8.3, 10.4, 10.7, 10.8, 10.11, 14.3, 14.6, 16.5, 16.6, 16.9) is a stop-and-report condition. Fix the cause, or switch off the affected capability family, before relying on the bridge.
+**When you are done:** keep this file with your observed results. Any failed gate or security check (2.3, 2.6, 3.5, 3.7, 4.10, 4.14, 5.4, 5.5, 6.3, 6.4, 8.2, 8.3, 10.4, 10.7, 10.8, 10.11, 14.3, 14.6, 16.5, 16.6, 16.9, 17.1, 17.4, 17.5) is a stop-and-report condition. Fix the cause, or switch off the affected capability family, before relying on the bridge.

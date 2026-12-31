@@ -375,7 +375,7 @@ function rulesSection(v: AccountsView): string {
   const families = `<div class="tw"><table><thead><tr><th>Family</th><th>Switch</th><th>Effective</th></tr></thead><tbody>${v.families.map((f) => `<tr><td>${esc(familyLabel(f.family))} <span class="muted mono">${esc(f.family)}</span></td><td>${onOff(f.flag, 'on', 'off')}</td><td>${onOff(f.effective, 'on', 'off')}</td></tr>`).join('')}</tbody></table></div>`;
   const limits = Object.entries(v.limits).map(([k, n]) => `<dt>${Object.prototype.hasOwnProperty.call(LIMIT_LABEL, k) ? `${esc(LIMIT_LABEL[k] as string)} <span class="muted mono">${esc(k)}</span>` : esc(k)}</dt><dd>${n === null ? 'no daily cap' : esc(String(n))}</dd>`).join('');
   const source = v.manage !== undefined && !v.manage.panelOff
-    ? '<p class="muted" id="rules-source">What applies now. Change the send allowlist, the daily limits and the shared calendars on the <a href="/owner/policy">Policy</a> page.</p>'
+    ? '<p class="muted" id="rules-source">What applies now. Change the send allowlist, the daily limits and the shared calendars on the <a href="/owner/policy">Policy</a> page, and the switches below and the time zone on the <a href="/owner/settings">Settings</a> page.</p>'
     : '<p class="muted">Read-only here: these come from the deployment\'s configuration.</p>';
   return `<h2>Rules for every account</h2>
 ${source}

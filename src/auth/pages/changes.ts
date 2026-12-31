@@ -4,8 +4,10 @@
 // goes through (planPage: exactly what will change, whether it lets Claude do more, the change code; a change that lets
 // Claude do more is confirmed with the passkey) and the page of a change that cannot be made. Pure functions of their view
 // models; every value is escaped; the passkey request options travel in an escaped data-* attribute.
+import { RESTORE_APPLY_PATH } from '../settings-form';
 import { esc, fmtTime, hiddenFields, json, ownerShell, relTime, settingsButton, SETTINGS_APPLY_PATH, table, textField } from './layout';
 import { providerPlanSection } from './provider-account';
+import { RESTORE_PASSKEY_TEXT, restoreSections } from './restore';
 import { previewBlock } from './tools';
 import { webPlanSection } from './web-tools';
 import type { ChangeLineView, ChangesView, PlanRefusedView, PlanView, ToolPlanPreview } from './types';
@@ -95,7 +97,9 @@ ${p.after === null ? '' : previewBlock(p.after, 'plan-preview')}
 
 /** The confirm page of a change: what will change, whether it lets Claude do more, and the form that saves it. */
 export function planPage(v: PlanView, nonce: string): string {
-  const widen = v.direction === 'widen';
+  // S5b: a restore is always confirmed with the passkey, and has its own check page (./restore) above the same form.
+  const restore = v.restore;
+  const widen = restore !== undefined || v.direction === 'widen';
   const message = v.message === null ? '' : `<p class="warn" id="plan-message">${esc(v.message)}</p>\n`;
   // Since the S2 fix pass (A-1) an addition a deployment ceiling keeps out is 'widen' (the classifier lifts every ceiling),
   // so it shows the passkey text plus the plain note below; the narrow-with-kept-entries wording stays only as a defence.
@@ -117,13 +121,24 @@ export function planPage(v: PlanView, nonce: string): string {
     : `<p id="plan-removal">${esc(v.removal.password === true ? PASSWORD_REMOVAL_TEXT : removalFollowsText(v.removal.provider))}</p>\n`;
   const stepUpAttr = widen ? ` data-stepup="${esc(json(v.stepUp))}"` : '';
   const stepUpField = widen ? '<input type="hidden" name="stepup" value="">' : '';
-  const form = `<form method="post" action="${SETTINGS_APPLY_PATH}" id="confirm-change"${stepUpAttr}>${hiddenFields(v, { ...v.fields, hash: v.hash })}${stepUpField}${secret}<button type="submit">${widen ? 'Confirm with passkey and save' : 'Save this change'}</button></form>
+  // S5b: a restore's file travels with the confirm form (multipart, no script) to its own route.
+  const upload = v.file;
+  const posted: Record<string, string> = { ...v.fields, hash: v.hash };
+  if (upload !== undefined) delete posted.file;
+  const target = upload === undefined ? `action="${SETTINGS_APPLY_PATH}"` : `action="${RESTORE_APPLY_PATH}" enctype="multipart/form-data"`;
+  const fileField = upload === undefined ? '' : `<input type="hidden" name="file" value="${esc(upload)}">`;
+  const button = restore !== undefined ? 'Confirm with passkey and restore' : widen ? 'Confirm with passkey and save' : 'Save this change';
+  const form = `<form method="post" ${target} id="confirm-change"${stepUpAttr}>${hiddenFields(v, posted)}${stepUpField}${fileField}${secret}<button type="submit">${button}</button></form>
 <p id="stepup-status" class="status" role="status" aria-live="polite"></p>`;
   const warnings = (v.warnings ?? []).map((w) => `<div class="warn" data-plan-warning><p>${esc(w.text)}</p>${w.items === undefined || w.items.length === 0 ? '' : `<ul>${w.items.map((i) => `<li>${esc(i)}</li>`).join('')}</ul>`}</div>\n`).join('');
-  const body = `${message}<p class="big" id="plan-summary">${esc(v.summary)}</p>
+  const what = restore === undefined
+    ? `<p class="big" id="plan-summary">${esc(v.summary)}</p>
 ${direction}
 ${warnings}<h2>Exactly what changes</h2>
-${linesTable(v.lines, 'plan-lines')}
+${linesTable(v.lines, 'plan-lines')}`
+    : `${restoreSections(restore, v.summary, v.lines, linesTable)}
+${warnings}${kept.length === 0 ? '' : `<p class="muted" id="plan-ceiling">${esc(CEILING_KEPT_TEXT)} ${keptCodes}</p>\n`}<p class="warn" id="plan-direction" data-direction="widen">${esc(RESTORE_PASSKEY_TEXT)}</p>`;
+  const body = `${message}${what}
 ${toolPreviewSection(v.preview)}${webPlanSection(v.web)}${providerPlanSection(v.provider)}${unlisted}${removal}${form}
 <p><a href="${esc(v.back)}">Cancel: change nothing</a></p>
 <p class="muted">Change code <code id="plan-hash">${esc(v.hash)}</code>. ${widen ? 'Your passkey confirms exactly this change: if anything else changes in the meantime, you are asked again.' : 'If someone else changes the settings in the meantime, you are shown the new difference first.'}</p>`;

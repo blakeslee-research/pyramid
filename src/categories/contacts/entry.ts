@@ -48,7 +48,7 @@
 // policy → internal{policy_unavailable}, read-only → disabled{read_only}; nothing is written). Reads never consult it. Every
 // failure leaves as a BridgeError; anything else becomes `internal` (only the constructor name is logged).
 import type { AppDeps, ServiceContext } from '../../core/context';
-import { passwordLoginOf } from '../../core/config';
+import { icloudUserOf, passwordLoginOf } from '../../core/config';
 import { accountFingerprint, secretFingerprint } from '../../core/secrets';
 import { BridgeError } from '../../core/errors';
 import { decodeCursor, decodePathId, queryHash, type ContactId } from '../../core/ids';
@@ -113,8 +113,10 @@ export function createContactsEntry(deps: AppDeps, sctx: ServiceContext, account
     if (fp === null) throw new BridgeError('disabled', { reason: 'account_password_missing' });
     return fp;
   };
+  // S5b: iCloud's sign-in name when it comes from the panel; undefined: the config file's, which the egress knows.
+  const icloudUser = icloudUserOf(cfg);
   const dav = new DavClient({ egress: deps.egress, service: 'carddav',
-    circuit: davCircuitPort(state, account, fingerprint), log, sctx, ...(login !== undefined ? { login } : {}) });
+    circuit: davCircuitPort(state, account, fingerprint), log, sctx, ...(login !== undefined ? { login } : {}), ...(icloudUser !== undefined ? { icloudUser } : {}) });
   /** What every operation receives: the clock at the old points. */
   const env: ContactsOpsEnv = Object.freeze({ now: () => deps.now() });
 

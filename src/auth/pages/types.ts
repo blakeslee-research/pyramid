@@ -56,11 +56,11 @@ export interface LinkedAccountView {
 }
 
 /**
- * The sections of the owner panel (nine). Adding a page: a new id here, one entry in OWNER_SECTIONS (layout.ts), a page
+ * The sections of the owner panel (eleven). Adding a page: a new id here, one entry in OWNER_SECTIONS (layout.ts), a page
  * module. The account editor (/owner/account), the tool and preset editors (/owner/tool, /owner/preset) and the confirm page
  * of a change are shown under the section they belong to.
  */
-export type OwnerSection = 'overview' | 'accounts' | 'apps' | 'policy' | 'tools' | 'web-tools' | 'mail-filter' | 'changes' | 'activity' | 'security';
+export type OwnerSection = 'overview' | 'accounts' | 'apps' | 'policy' | 'tools' | 'web-tools' | 'mail-filter' | 'settings' | 'changes' | 'activity' | 'security';
 
 /**
  * Whether the mail filter hides anything of one account's mail: 'on' (it does), 'off' (no filter applies), 'unreadable' (the
@@ -383,6 +383,9 @@ export interface AccountEditView extends OwnerFrame {
   icloud?: ICloudSwitchesView | null;
   /** S5a, icloud mode: which app-specific password is in use; null: the settings could not be read; absent: not shown. */
   icloudPassword?: ICloudPasswordView | null;
+  /** S5b, icloud mode: the address, sign-in names, folders and connection count; null: the settings could not be read;
+   *  absent: not shown. */
+  icloudBasics?: ICloudBasicsView | null;
   /** The quota actions a daily limit can be set for, in display order. */
   capActions: readonly string[];
   /** The deployment secret LINKED_TOKEN_KEY is missing or too weak (no sign-in can be stored): the page says so. */
@@ -484,6 +487,10 @@ export interface PlanView extends OwnerFrame {
   secretLabel?: string;
   /** S5a: a change to a password account or the iCloud password: where the password goes and what Claude may do. */
   provider?: ProviderPlanPreview | null;
+  /** S5b: the change restores a settings file: the page is the restore check page (./restore), always with the passkey. */
+  restore?: RestorePlanView;
+  /** S5b: the file's canonical text, posted again on confirm (then the form is multipart, to the restore apply route). */
+  file?: string;
 }
 
 /** A change that cannot be made: the reasons in plain words. */
@@ -1111,4 +1118,109 @@ export interface ProviderPlanPreview {
   filterOwn?: boolean;
   /** Further plain warnings. */
   warnings: readonly string[];
+}
+
+// ---------------------------------------------------------------------------------------------
+// S5b: the Settings page (GET /owner/settings), the iCloud page's addresses, folders and connections, and the restore check
+// page. No password, key, sign-in or secret name is in any of these views.
+
+/** Something that has no password, key or sign-in: the sentence, and the panel page where it is typed. */
+export interface NeedView { text: string; href: string }
+
+/** One of the seven switches for every account. */
+export interface SettingsSwitchView {
+  /** 'mail.read', 'mail.write', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read' or 'contacts.write'. */
+  key: string;
+  label: string;
+  /** What applies now. */
+  on: boolean;
+  /** The config file holds it off (its CAP_ variable is there and is not "true"): the panel cannot switch it on. */
+  held: boolean;
+  /** What the panel has stored; null: nothing, the config file's value applies. */
+  onPanel: boolean | null;
+  /** The config file's variable: "true", anything else, or not there. */
+  file: 'on' | 'off' | 'absent';
+}
+
+/** One variable of the config file, its value beside the panel's. */
+export interface SettingsFileRowView {
+  variable: string;
+  /** What it is, in the owner's words. */
+  what: string;
+  /** The value in the config file; null: the file does not set it. */
+  file: string | null;
+  /** The value the panel has; null: the panel has none. */
+  panel: string | null;
+  differs: boolean;
+  /** 'copy': the panel's value counts instead; 'limit': a limit on top of the panel's; 'file': only the file can set it. */
+  fate: 'copy' | 'limit' | 'file';
+  /** One line: why it stays, or which of the two wins. */
+  why: string;
+}
+
+export interface SettingsPageView extends OwnerFrame {
+  /** 'off': panel settings are switched off (PANEL_SETTINGS=off); 'unavailable': the stored settings cannot be read. */
+  state: 'ok' | 'off' | 'unavailable';
+  /** Settings problems in plain words. */
+  problems: readonly string[];
+  /** Why an uploaded file (or a form of this page) was refused; absent or empty: nothing was refused. */
+  reasons?: readonly string[];
+  timeZone: { value: string; onPanel: boolean; file: string; choices: readonly string[] };
+  switches: readonly SettingsSwitchView[];
+  /** How much of what the config file supplies is on the panel already. */
+  moved: 'none' | 'some' | 'all';
+  fileRows: readonly SettingsFileRowView[];
+  /** null: it could not be worked out. */
+  needs: readonly NeedView[] | null;
+  /** notInFile: what a download does not hold because it still comes from the config file; leftOut: stored entries this
+   *  version could not use and therefore leaves out. */
+  download: { notInFile: readonly string[]; leftOut: readonly string[] };
+}
+
+/** The address Claude sends from, the sign-in names (null: the address) and further own addresses of iCloud. */
+export interface ICloudIdentityView {
+  address: string;
+  mailUser: string | null;
+  calendarUser: string | null;
+  aliases: readonly string[];
+}
+
+/** The iCloud page's three boxes: what applies (`value`), whether the panel has it, and the config file's value. */
+export interface ICloudBasicsView {
+  identity: { value: ICloudIdentityView | null; onPanel: boolean; file: ICloudIdentityView | null };
+  /** Folder names by role; a role that is absent is found by itself. */
+  folders: { value: Readonly<Record<string, string>>; onPanel: boolean; file: Readonly<Record<string, string>> };
+  connections: { value: number; onPanel: boolean; file: number };
+  /** What the last connection check found; null: none was run. */
+  check: ProviderCheckView | null;
+  /** Why the form that was just sent is refused; empty: nothing was refused. */
+  reasons: readonly string[];
+  /** A refused form: what was typed, by form field name (address, mailUser, calendarUser, aliases, folder.<role>,
+   *  connections), shown again instead of what applies. Absent: nothing was refused. */
+  typed?: Readonly<Record<string, string>>;
+}
+
+/** One part (settings section) of a restore, with every line it changes. */
+export interface RestorePartView {
+  name: string;
+  title: string;
+  /** The passkey classifier's own verdict on this part alone. */
+  verdict: 'widen' | 'narrow';
+  lines: readonly ChangeLineView[];
+}
+
+/** What the restore check page shows (src/auth/restore-view.ts). */
+export interface RestorePlanView {
+  /** As the file says it: when it was made, where, and at which change. */
+  made: { at: number | null; hostname: string | null; revision: number | null };
+  /** 'own': made by this Pyramid and not changed since; 'other': not; 'unknown': it cannot be told here. */
+  mark: 'own' | 'other' | 'unknown';
+  looser: readonly PlanWarning[];
+  tighter: readonly PlanWarning[];
+  needs: readonly NeedView[];
+  /** Stored secrets and sign-ins that entries of the file will use. */
+  usesStored: readonly string[];
+  /** What the file does not speak for, which stays as it is. */
+  kept: readonly string[];
+  parts: readonly RestorePartView[];
 }

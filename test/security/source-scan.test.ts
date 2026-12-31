@@ -346,7 +346,9 @@ describe('source rules hold for every file in src/', () => {
     for (const f of builders) {
       // D6b stage 2: the circuit is the entry's account (the call's target binding), whose default is the legacy account.
       const src = stripSource(FILES.get(f)!).noComments;
-      expect(src, f).toMatch(/new DavClient\(\{[^}]*\bcircuit: davCircuitPort\(state, account, fingerprint\), log, sctx, \.\.\.\(login !== undefined \? \{ login \} : \{\}\) \}\)/);
+      expect(src, f).toMatch(/new DavClient\(\{[^}]*\bcircuit: davCircuitPort\(state, account, fingerprint\), log, sctx, \.\.\.\(login !== undefined \? \{ login \} : \{\}\), \.\.\.\(icloudUser !== undefined \? \{ icloudUser \} : \{\}\) \}\)/);
+      // S5b: the sign-in name the owner set on the panel, read from the same Config as the login (never from the call).
+      expect(src, f).toMatch(/const icloudUser = icloudUserOf\(cfg\);/);
       // S5a: the login is the account's scoped Config's (never anything from the call); the breaker is fed the fingerprint of the
       // very password that login uses, and without a login it is the Worker secret's, as before.
       expect(src, f).toMatch(/const login = passwordLoginOf\(cfg\);\s*const fingerprint = async \(\): Promise<string> => \{\s*if \(login === undefined\) return secretFingerprint\(deps\.env, 'APPLE_APP_PASSWORD'\);\s*const fp = await accountFingerprint\(deps\.env, login\);\s*if \(fp === null\) throw new BridgeError\('disabled', \{ reason: 'account_password_missing' \}\);\s*return fp;\s*\};/);
@@ -1628,6 +1630,8 @@ export interface FunctionPin { readonly definedIn: string; readonly callers: rea
  *  - openLogin (S5a): hands that sign-in its password: only the send recipe (and the session module itself).
  *  - accountBasic (S5a): the DAV Authorization value of an account: only the egress, which attaches it last.
  *  - accountFingerprint (S5a): the password's breaker fingerprint and nothing else: only the two DAV category entries.
+ *  - settingsFileMark (S5b): the mark of a settings file (an HMAC under a key derived for that purpose): only the panel's download
+ *    and restore.
  */
 export const FUNCTION_PINS: Readonly<Record<string, FunctionPin>> = {
   accountBasic: { definedIn: 'src/core/secrets.ts', callers: ['src/core/egress.ts'] },
@@ -1645,6 +1649,7 @@ export const FUNCTION_PINS: Readonly<Record<string, FunctionPin>> = {
   sealAccountPassword: { definedIn: 'src/core/secrets.ts', callers: ['src/settings/store.ts'] },
   sealPanelSecret: { definedIn: 'src/core/secrets.ts', callers: ['src/settings/store.ts'] },
   sealWebToolKey: { definedIn: 'src/core/secrets.ts', callers: ['src/settings/store.ts'] },
+  settingsFileMark: { definedIn: 'src/core/secrets.ts', callers: ['src/auth/owner.ts'] },
   webToolKey: { definedIn: 'src/core/secrets.ts', callers: ['src/core/egress.ts'] },
 };
 
@@ -1677,6 +1682,7 @@ describe('who may call the functions that seal, read, apply and revoke (S2)', ()
       sealAccountPassword: { definedIn: 'src/core/secrets.ts', callers: ['src/settings/store.ts'] },
       sealPanelSecret: { definedIn: 'src/core/secrets.ts', callers: ['src/settings/store.ts'] },
       sealWebToolKey: { definedIn: 'src/core/secrets.ts', callers: ['src/settings/store.ts'] },
+      settingsFileMark: { definedIn: 'src/core/secrets.ts', callers: ['src/auth/owner.ts'] },
       webToolKey: { definedIn: 'src/core/secrets.ts', callers: ['src/core/egress.ts'] },
     });
     for (const [name, pin] of Object.entries(FUNCTION_PINS)) {
@@ -3412,8 +3418,8 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       // src/auth/pages/mail-filter.ts). Written by the proof writer from the tree; the integrator confirms list and count.
       'src/auth/link-account.ts', 'src/auth/mail-filter-form.ts', 'src/auth/mail-filter-test.ts', 'src/auth/maintenance.ts', 'src/auth/owner.ts', 'src/auth/pages.ts', 'src/auth/pages/account-edit.ts', 'src/auth/pages/accounts.ts', 'src/auth/pages/activity.ts', 'src/auth/pages/apps.ts',
       'src/auth/pages/changes.ts', 'src/auth/pages/layout.ts', 'src/auth/pages/mail-filter.ts',
-      'src/auth/pages/overview.ts', 'src/auth/pages/policy.ts', 'src/auth/pages/provider-account.ts', 'src/auth/pages/security.ts', 'src/auth/pages/tools.ts', 'src/auth/pages/web-tools.ts', 'src/auth/passkey.ts', 'src/auth/provider-form.ts', 'src/auth/provider.ts',
-      'src/auth/session.ts', 'src/auth/setup.ts', 'src/auth/stepup.ts', 'src/auth/token-guard.ts', 'src/auth/tools-form.ts', 'src/auth/web-tools-form.ts', 'src/auth/web-tools-test.ts',
+      'src/auth/pages/overview.ts', 'src/auth/pages/policy.ts', 'src/auth/pages/provider-account.ts', 'src/auth/pages/restore.ts', 'src/auth/pages/security.ts', 'src/auth/pages/settings.ts', 'src/auth/pages/tools.ts', 'src/auth/pages/web-tools.ts', 'src/auth/passkey.ts', 'src/auth/provider-form.ts', 'src/auth/provider.ts', 'src/auth/restore-view.ts',
+      'src/auth/session.ts', 'src/auth/settings-form.ts', 'src/auth/setup.ts', 'src/auth/stepup.ts', 'src/auth/token-guard.ts', 'src/auth/tools-form.ts', 'src/auth/web-tools-form.ts', 'src/auth/web-tools-test.ts',
       'src/categories/calendar/dto.ts', 'src/categories/calendar/entry.ts', 'src/categories/calendar/hooks.ts', 'src/categories/calendar/inspect.ts', 'src/categories/calendar/module.ts',
       'src/categories/calendar/ops/get.ts', 'src/categories/calendar/ops/list.ts', 'src/categories/calendar/ops/write.ts',
       'src/categories/calendar/present/icloud.ts', 'src/categories/calendar/tools.ts',
@@ -3461,10 +3467,10 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       // the Tools page src/auth/pages/tools.ts and its form parser src/auth/tools-form.ts; each sits in its sorted place in this list). Written
       // by the security-net writer while the other S3 writers were still creating these files; confirmed against the real closure by the
       // integrator (S3 part 1, 2026-11-19): exactly these, 183 modules.
-      'src/settings/canonical.ts', 'src/settings/doc.ts', 'src/settings/mail-filter-doc.ts', 'src/settings/mail-filter-plan.ts', 'src/settings/plan.ts', 'src/settings/provider-doc.ts', 'src/settings/provider-plan.ts', 'src/settings/store.ts', 'src/settings/tools-doc.ts', 'src/settings/validate.ts', 'src/settings/web-doc.ts', 'src/settings/web-plan.ts',
+      'src/settings/basics-doc.ts', 'src/settings/basics-plan.ts', 'src/settings/canonical.ts', 'src/settings/doc.ts', 'src/settings/mail-filter-doc.ts', 'src/settings/mail-filter-plan.ts', 'src/settings/plan.ts', 'src/settings/provider-doc.ts', 'src/settings/provider-plan.ts', 'src/settings/store.ts', 'src/settings/tools-doc.ts', 'src/settings/transfer.ts', 'src/settings/validate.ts', 'src/settings/web-doc.ts', 'src/settings/web-plan.ts',
       'src/state/bridge-state.ts', 'src/state/state-keys.ts',
     ]);
-    expect(live.size).toBe(211); // S5a: 205 + 6 (accounts at other providers: src/core/provider-endpoints.ts, src/settings/provider-{doc,plan}.ts, src/gateway/provider-check.ts, src/auth/provider-form.ts, src/auth/pages/provider-account.ts). S4: 196 + 9 (the web tools: src/core/owner-host.ts, src/settings/web-{doc,plan}.ts, src/gateway/web-tools/{register,request,run}.ts, src/auth/web-tools-{form,test}.ts, src/auth/pages/web-tools.ts). F1: 184 + 12 (the mail filter, see the list). Before F1: + 1 (src/auth/favicon.ts: the site icon, merged from main). S3: 177 + 6 (see the list; confirmed against the real closure by the S3 integrator). S2: 165 + 12 (see the list). S1a: 160 + the five owner panel page modules src/auth/pages/*.ts. D6c (confirmed by the test run: 166 - the service registry - the five facade shims src/{mail/service,linked/graph,linked/gmail,calendar/service,contacts/service}.ts). Before D6c, D6b stage 2: + 5 (gateway/{cursors,fanout,quotas,resolve}.ts, mcp/tools/accounts.ts). D6b stage 1: 157 + 7 (gateway/tools and the entry and tools of the three categories) - 3 (src/mcp/tools/{mail,calendar,contacts}.ts: no longer imported by live code); the facade shims and the service registry were still in the bundle until D6c
+    expect(live.size).toBe(218); // S5b: 211 + 7 (the settings file and the Settings page: src/settings/{basics-doc,basics-plan,transfer}.ts, src/auth/{settings-form,restore-view}.ts, src/auth/pages/{settings,restore}.ts). S5a: 205 + 6 (accounts at other providers: src/core/provider-endpoints.ts, src/settings/provider-{doc,plan}.ts, src/gateway/provider-check.ts, src/auth/provider-form.ts, src/auth/pages/provider-account.ts). S4: 196 + 9 (the web tools: src/core/owner-host.ts, src/settings/web-{doc,plan}.ts, src/gateway/web-tools/{register,request,run}.ts, src/auth/web-tools-{form,test}.ts, src/auth/pages/web-tools.ts). F1: 184 + 12 (the mail filter, see the list). Before F1: + 1 (src/auth/favicon.ts: the site icon, merged from main). S3: 177 + 6 (see the list; confirmed against the real closure by the S3 integrator). S2: 165 + 12 (see the list). S1a: 160 + the five owner panel page modules src/auth/pages/*.ts. D6c (confirmed by the test run: 166 - the service registry - the five facade shims src/{mail/service,linked/graph,linked/gmail,calendar/service,contacts/service}.ts). Before D6c, D6b stage 2: + 5 (gateway/{cursors,fanout,quotas,resolve}.ts, mcp/tools/accounts.ts). D6b stage 1: 157 + 7 (gateway/tools and the entry and tools of the three categories) - 3 (src/mcp/tools/{mail,calendar,contacts}.ts: no longer imported by live code); the facade shims and the service registry were still in the bundle until D6c
   });
 
   it('flags a value import of a pinned module from any other file, in every form, and accepts type-only imports and listed importers', () => {

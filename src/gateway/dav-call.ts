@@ -41,6 +41,7 @@
 // (withSettings in src/mcp/handler.ts), so the writable shared calendars are the panel's list under the deployment's
 // ceiling (cfg.calendarWriteShared) and the binding is the overlaid model's; nothing here reads the deployment Config.
 import { getGatewayConfigFor } from '../config/load';
+import { icloudUserOf } from '../core/config';
 import type { GatewayBinding } from '../config/schema';
 import type { AppDeps, ServiceContext } from '../core/context';
 import type { DavHttpRequest, DavHttpResponse, DavService } from '../core/egress';
@@ -227,7 +228,7 @@ interface DavWiring {
   readonly create: (h: ConnectorHandles<unknown>) => unknown;
   /** The binding's settings (`{}` for the legacy `icloud` account: its presets' hosts are fixed). */
   readonly settings: Readonly<Record<string, unknown>>;
-  /** What every cached value of the account starts with (cachePort); '' for iCloud. */
+  /** What every cached value of the account starts with (cachePort); '' for iCloud under the config file's sign-in name. */
   readonly cacheMark: string;
 }
 
@@ -287,7 +288,9 @@ function davWiring<Tool extends string>(deps: AppDeps, sctx: ServiceContext, cat
   // account takes the connector and the settings of its own binding (D6b: the account of the call).
   let id = category.connectors.icloud;
   let settings: Readonly<Record<string, unknown>> = {};
-  let cacheMark = '';
+  // S5b: with a sign-in name from the panel iCloud's cached values carry it, so a home found under another name is a miss (R13).
+  const icloudUser = account === LEGACY_ACCOUNT ? icloudUserOf(deps.cfg) : undefined;
+  let cacheMark = icloudUser === undefined ? '' : `basics:${icloudUser}\n`;
   if (account !== LEGACY_ACCOUNT) {
     const binding = bindingOf(deps, category.category, account);
     if (binding === null) return fail('connector_unavailable');
@@ -334,9 +337,9 @@ function davWiring<Tool extends string>(deps: AppDeps, sctx: ServiceContext, cat
 
 /**
  * The per-account cache methods the handles take (the account-state helpers over the state stub). `mark` (S5a) is '' for
- * iCloud; for a provider account it is the name of its sealed password, which hashes every server and user name, and each
- * value is stored behind it. A value with another or no mark was cached before a server or user name changed, or under an
- * earlier account of this id, and is a miss.
+ * iCloud under the config file's sign-in name, and names the panel's otherwise (S5b); for a provider account it is the name of
+ * its sealed password, which hashes every server and user name. Each value is stored behind it. A value with another or no mark
+ * was cached before a server or user name changed, or under an earlier account of this id, and is a miss.
  */
 function cachePort(deps: AppDeps, mark: string): AccountCachePort {
   const state = deps.state;

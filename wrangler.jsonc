@@ -40,19 +40,19 @@
   // accounts also LINKED_TOKEN_KEY (their apps' client secrets are entered on the owner panel and stored sealed).
   "vars": {
     "PUBLIC_HOSTNAME": "pyramid-mcp.dev",
-    "MAIL_ADDRESS": "andrew@blakeslee.me",
-    "IMAP_USERNAME": "",
-    "DAV_USERNAME": "andrew@blakeslee.me",
-    "OWNER_TIMEZONE": "America/Los_Angeles",
+    "MAIL_ADDRESS": "andrew@blakeslee.me", // The panel's value wins once set there; this line stays for rollbacks and PANEL_SETTINGS=off.
+    "IMAP_USERNAME": "", // The panel's value wins once set there; this line stays for rollbacks and PANEL_SETTINGS=off.
+    "DAV_USERNAME": "andrew@blakeslee.me", // The panel's value wins once set there; this line stays for rollbacks and PANEL_SETTINGS=off.
+    "OWNER_TIMEZONE": "America/Los_Angeles", // The panel's value wins once set there; this line stays for rollbacks and PANEL_SETTINGS=off.
     // The send allowlist and the writable shared calendars are set on the owner panel (Policy). Until one is set, every
     // email the agent writes is saved as a draft for you to review.
-    "CAP_MAIL_READ": "true",
-    "CAP_MAIL_WRITE": "true",
-    "CAP_MAIL_SEND": "true",
-    "CAP_CALENDAR_READ": "true",
-    "CAP_CALENDAR_WRITE": "true",
-    "CAP_CONTACTS_READ": "true",
-    "CAP_CONTACTS_WRITE": "true",
+    "CAP_MAIL_READ": "true", // Anything but true here always wins over the panel. Stays for rollbacks and PANEL_SETTINGS=off.
+    "CAP_MAIL_WRITE": "true", // Anything but true here always wins over the panel. Stays for rollbacks and PANEL_SETTINGS=off.
+    "CAP_MAIL_SEND": "true", // Anything but true here always wins over the panel. Stays for rollbacks and PANEL_SETTINGS=off.
+    "CAP_CALENDAR_READ": "true", // Anything but true here always wins over the panel. Stays for rollbacks and PANEL_SETTINGS=off.
+    "CAP_CALENDAR_WRITE": "true", // Anything but true here always wins over the panel. Stays for rollbacks and PANEL_SETTINGS=off.
+    "CAP_CONTACTS_READ": "true", // Anything but true here always wins over the panel. Stays for rollbacks and PANEL_SETTINGS=off.
+    "CAP_CONTACTS_WRITE": "true", // Anything but true here always wins over the panel. Stays for rollbacks and PANEL_SETTINGS=off.
     "OAUTH_CLIENT_MODE": "own",
     "OAUTH_EXTRA_REDIRECT_URI": "",
     "IP_ALLOWLIST_MODE": "enforce",
@@ -63,8 +63,8 @@
     //   LIMIT_DRAFTS_PER_DAY (0–1000), LIMIT_MAIL_UPDATES_PER_DAY (0–5000: messages flagged/moved),
     //   LIMIT_MAIL_TRASH_PER_DAY (0–500: messages moved to Trash), LIMIT_CALENDAR_WRITES_PER_DAY (0–1000),
     //   LIMIT_CONTACT_WRITES_PER_DAY (0–1000), LIMIT_DELETES_PER_DAY (0–100: event and contact deletions).
-    "IMAP_MAX_CONNECTIONS": "2",
-    "MAILBOX_OVERRIDES": "",
+    "IMAP_MAX_CONNECTIONS": "2", // The panel's value wins once set there; this line stays for rollbacks and PANEL_SETTINGS=off.
+    "MAILBOX_OVERRIDES": "", // The panel's value wins once set there; this line stays for rollbacks and PANEL_SETTINGS=off.
     // Google and Microsoft accounts, their apps, switches, allowlists and daily limits are managed on the owner panel.
     // Break-glass: "off" ignores everything stored there (deployment values only, no panel accounts).
     "PANEL_SETTINGS": "on",

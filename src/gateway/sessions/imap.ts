@@ -251,11 +251,12 @@ async function consumeLogin(deps: AppDeps, sctx: ServiceContext, account: Sessio
 /**
  * S5a: a provider account's list is stored behind the name of its sealed password, which hashes every server and user name:
  * a list read before one of those changed, or under an earlier account of this id, is another server's and is a miss (its
- * flags decide what a folder rule hides). '' for iCloud.
+ * flags decide what a folder rule hides). iCloud: the mark of its descriptor (S5b: the panel's sign-in name), or '' while its
+ * names are the config file's.
  */
 async function folderCacheMark(account: SessionAccount): Promise<string> {
   const login = account.login ?? null;
-  if (login === null || account.id === LEGACY_ACCOUNT) return '';
+  if (login === null || account.id === LEGACY_ACCOUNT) return account.cacheMark ?? '';
   return `acct:${account.id}:${(await endpointsHash(login.endpoints)).slice(0, 12)}\n`;
 }
 

@@ -2,7 +2,7 @@
 //
 // Drives headless Chromium with a CDP virtual authenticator against `wrangler dev` (start-worker.sh) and covers:
 // first-time setup (resident key required; a non-discoverable authenticator cannot enroll), sign-out/sign-in with
-// discoverable credentials, the owner panel's ten pages (Overview, Accounts, Provider apps, Policy, Tools, Web tools, Mail filter, Changes,
+// discoverable credentials, the owner panel's eleven pages (Overview, Accounts, Provider apps, Policy, Tools, Web tools, Mail filter, Settings, Changes,
 // Activity, Security, reached through its navigation, and the activity filter), the mail filter (a rule, a category, the AI
 // switch, the test box, the counts, and tool calls that no longer see the caught message), the S2 settings flow (a provider app, an account,
 // switches off and on, the allowlist, the change log and undo: restricting changes without the passkey, widening ones with
@@ -10,7 +10,8 @@
 // restore, a preset built through the form with the preview checked, the guided "send only to certain people" flow, what the
 // MCP tool list then shows, Activity paging past row 500 against seeded rows, undo), the S5a accounts at other providers (add
 // with the passkey, a refused form, the connection check against names that never resolve, switches, a new password,
-// removal, the iCloud password set and taken back), and every owner action from the page its form lives on (OAuth client
+// removal, the iCloud password set and taken back), the S5b Settings page (time zone, a switch, move to the panel, iCloud's address, download
+// of the settings file, its restore with the passkey, undo, a bad and a foreign file), and every owner action from the page its form lives on (OAuth client
 // create/rotate, single-use action tokens, second passkey and its deletion, kill switch, arm/disarm, circuit reset,
 // revoke one/all grants), complete
 // OAuth authorization-code flows acting as Claude's client (metadata, PKCE S256, consent with a fresh passkey
@@ -204,12 +205,16 @@ page.on('request', (r) => noteHit(r.url()));
 page.on('requestfailed', (r) => {
   const u = r.url();
   if (u.startsWith('https://claude.ai/')) return;
+  // Chromium reports the click that becomes a download as an aborted navigation. Whether the download worked is judged by
+  // the saved file (step 9e waits for it, reads it and parses it).
+  if (u === `${ORIGIN}/owner/settings/download` && r.failure()?.errorText === 'net::ERR_ABORTED') return;
   issues.requestFailed.push({ step: currentStep, url: u, failure: r.failure()?.errorText });
   console.log(`  REQUEST FAILED ${u} ${r.failure()?.errorText}`);
 });
 const htmlResponses = [];
 page.on('response', (r) => {
-  if (r.request().resourceType() === 'document' && new URL(r.url()).host === HOST) {
+  // A download (the settings file) is not a page: it has its own, stricter CSP and no script.
+  if (r.request().resourceType() === 'document' && new URL(r.url()).host === HOST && !(r.headers()['content-disposition'] ?? '').startsWith('attachment')) {
     htmlResponses.push({ url: r.url(), status: r.status(), csp: r.headers()['content-security-policy'] ?? null });
   }
 });
@@ -263,7 +268,7 @@ const dd = (label) => page.locator(`dt:text-is("${label}") + dd`);
 // The owner panel's pages (src/auth/pages/layout.ts OWNER_SECTIONS): where each owner action's form lives.
 const PANEL = {
   overview: '/owner', accounts: '/owner/accounts', apps: '/owner/apps', policy: '/owner/policy', tools: '/owner/tools', changes: '/owner/changes',
-  activity: '/owner/activity', security: '/owner/security', mailFilter: '/owner/mail-filter', webTools: '/owner/web-tools',
+  activity: '/owner/activity', security: '/owner/security', mailFilter: '/owner/mail-filter', webTools: '/owner/web-tools', settings: '/owner/settings',
 };
 const tab = (label) => page.locator(`nav.tabs a:text-is("${label}")`);
 /** The text of the Overview's "Connect Claude" tile: its state and detail ("Armed until …" / "Not armed No connection …"). */
@@ -441,14 +446,14 @@ try {
   await budget(16);
   await goto(PANEL.overview);
   const tabs = await page.locator('nav.tabs a').evaluateAll((as) => as.map((a) => ({ text: a.textContent, href: a.getAttribute('href'), current: a.getAttribute('aria-current') })));
-  check('the navigation lists Overview, Accounts, Provider apps, Policy, Tools, Web tools, Mail filter, Changes, Activity and Security in that order, Overview marked as the current page',
+  check('the navigation lists Overview, Accounts, Provider apps, Policy, Tools, Web tools, Mail filter, Settings, Changes, Activity and Security in that order, Overview marked as the current page',
     JSON.stringify(tabs.map((t) => [t.text, t.href])) === JSON.stringify([['Overview', '/owner'], ['Accounts', '/owner/accounts'], ['Provider apps', '/owner/apps'],
-      ['Policy', '/owner/policy'], ['Tools', '/owner/tools'], ['Web tools', '/owner/web-tools'], ['Mail filter', '/owner/mail-filter'], ['Changes', '/owner/changes'], ['Activity', '/owner/activity'], ['Security', '/owner/security']])
+      ['Policy', '/owner/policy'], ['Tools', '/owner/tools'], ['Web tools', '/owner/web-tools'], ['Mail filter', '/owner/mail-filter'], ['Settings', '/owner/settings'], ['Changes', '/owner/changes'], ['Activity', '/owner/activity'], ['Security', '/owner/security']])
       && tabs.filter((t) => t.current === 'page').map((t) => t.text).join() === 'Overview', tabs);
   check('Overview: the accounts tile counts the one configured account and reads as a sentence ("1 account: N working")',
     /1 account: \d+ working/.test(((await page.locator('#tile-accounts').textContent()) ?? '').replace(/\s+/g, ' ')), await page.locator('#tile-accounts').textContent());
   for (const [label, href] of [['Accounts', PANEL.accounts], ['Provider apps', PANEL.apps], ['Policy', PANEL.policy], ['Tools', PANEL.tools],
-    ['Web tools', PANEL.webTools], ['Mail filter', PANEL.mailFilter], ['Changes', PANEL.changes], ['Activity', PANEL.activity], ['Security', PANEL.security], ['Overview', PANEL.overview]]) {
+    ['Web tools', PANEL.webTools], ['Mail filter', PANEL.mailFilter], ['Settings', PANEL.settings], ['Changes', PANEL.changes], ['Activity', PANEL.activity], ['Security', PANEL.security], ['Overview', PANEL.overview]]) {
     await tab(label).click();
     await page.waitForURL(`${ORIGIN}${href}`);
     check(`${label}: reached through the navigation, titled ${label}, marked as the current page`,
@@ -1284,6 +1289,17 @@ try {
   const tok5 = json(a);
   check('fresh authorization with the new client and secret → 200 token', a.status === 200 && !!tok5?.access_token, { status: a.status, error: tok5?.error });
   check('the new token works at /mcp', (await mcpStatus(tok5.access_token)) === 200);
+  // The access token lives 15 minutes and the rest of the run takes longer than that. This hands out one with at least 5
+  // minutes left, renewed with the refresh token when needed.
+  let claude = { tokens: tok5, at: Date.now() };
+  const claudeAccess = async () => {
+    if (Date.now() - claude.at > 10 * 60_000) {
+      const renewed = await tokenRequest(clientId, clientSecret, { grant_type: 'refresh_token', refresh_token: claude.tokens.refresh_token, resource: RESOURCE });
+      if (renewed.status !== 200) throw new Error(`renewing Claude's access token answered ${renewed.status}`);
+      claude = { tokens: json(renewed), at: Date.now() };
+    }
+    return claude.tokens.access_token;
+  };
 
   // ============================================================================================ 9b. tools over MCP, the Activity log (S3)
   // The customisation from step 3g is still in place (the send tool hidden, the preset send_to_accountant): this is what Claude
@@ -1602,6 +1618,188 @@ try {
     check('without LINKED_TOKEN_KEY the iCloud password is refused in words', await refused());
   }
 
+  // ============================================================================================ 9e. settings, download, restore (S5b)
+  // The Settings page: the time zone, the switches for every account, moving what the config file says to the panel, iCloud's
+  // address, then the download of the settings as a file and its restore. Nothing here contacts Apple: the iCloud connection
+  // check is not pressed.
+  step('9e. Settings page: time zone, a switch, move to the panel, an address, download, restore, undo, a bad and a foreign file');
+  await budget(20);
+  /** Confirms the plan shown (the passkey is answered when asked) and waits for `home` with the saved notice. */
+  const confirmSettings = async (home = '/owner/settings') => {
+    await page.click('#confirm-change button[type="submit"]');
+    await page.waitForURL((u) => u.origin === ORIGIN && `${u.pathname}${u.search}`.startsWith(home) && /notice=settings-applied(-tools)?$/.test(u.search), { timeout: 20_000 });
+  };
+  const switchButton = (name) => page.locator(`form:has(input[name="edit"][value="basics-switch"]):has(input[name="switch"][value="${name}"]) button`);
+  // A refused request must never read as an empty tool list: "the tool is gone" would then pass for nothing.
+  const claudeTools = async () => {
+    const res = await toolsList(await claudeAccess());
+    const tools = rpcOf(res)?.result?.tools;
+    if (!Array.isArray(tools) || tools.length === 0) throw new Error(`tools/list answered ${res.status} without tools`);
+    return tools.map((t) => t.name);
+  };
+  const reviewTimeZone = async (zone) => {
+    await page.fill('#timezone-form input[name="timeZone"]', zone);
+    await page.click('#timezone-form button[type="submit"]');
+    await page.waitForURL(planUrl);
+  };
+  await goto('/owner');
+  await tab('Settings').click();
+  await page.waitForURL(`${ORIGIN}${PANEL.settings}`);
+  await dumpPage('settings');
+  const settingsText = ((await page.locator('main').textContent()) ?? '').replace(/\s+/g, ' ');
+  check('Settings: the time zone in use, seven switches, and the two rules in plain words (a config-file "off" wins; an older version follows the config file)',
+    (await page.locator('#timezone-now code').first().textContent()) === 'Europe/Berlin' && (await page.locator('#global-switches [data-switch]').count()) === 7
+      && settingsText.includes('that always wins') && settingsText.includes('older version of Pyramid'), await page.locator('#timezone-now').textContent());
+
+  await reviewTimeZone('Europe/London');
+  check('a new time zone needs no passkey', (await direction()) === 'narrow' && (await page.locator('#confirm-change[data-stepup]').count()) === 0, await direction());
+  await confirmSettings();
+  check('the time zone is now the one set on the panel',
+    (await page.locator('#timezone-now code').first().textContent()) === 'Europe/London' && (await page.locator('#timezone-now').getAttribute('data-source')) === 'panel');
+
+  await budget(16);
+  await switchButton('contacts.write').click();
+  await page.waitForURL(planUrl);
+  check('switching "change contacts" off needs no passkey', (await direction()) === 'narrow', await direction());
+  await confirmSettings();
+  check('switched off, Claude’s tool list has no tool that changes contacts', !(await claudeTools()).includes('contacts_upsert'));
+  await switchButton('contacts.write').click();
+  await page.waitForURL(planUrl);
+  check('switching it on again asks for the passkey', (await direction()) === 'widen', await direction());
+  await confirmSettings();
+  check('switched on, the tool is back', (await claudeTools()).includes('contacts_upsert'));
+
+  await budget(16);
+  const toolsBefore = JSON.stringify((await claudeTools()).sort());
+  await page.click('form:has(input[name="edit"][value="basics-copy"]) button');
+  await page.waitForURL(planUrl);
+  check('"Move these settings to the panel" asks for the passkey', (await direction()) === 'widen', await direction());
+  await confirmSettings();
+  check('after the move the page says everything is on the panel, and Claude’s tool list is as before',
+    (await page.locator('#moved-all').count()) === 1 && JSON.stringify((await claudeTools()).sort()) === toolsBefore);
+
+  // iCloud's address: changed and typed back; one box handed back to the config file.
+  await budget(20);
+  const ICLOUD_PAGE = '/owner/account?id=icloud';
+  const address = page.locator('#icloud-identity-form input[name="address"]');
+  const changeAddress = async (to) => {
+    await address.fill(to);
+    await page.click('#icloud-identity-form button[type="submit"]');
+    await page.waitForURL(planUrl);
+  };
+  await goto(ICLOUD_PAGE);
+  await dumpPage('icloud-settings');
+  check('the iCloud page shows the address now kept on the panel and offers the connection check',
+    (await address.inputValue()) === 'owner@icloud.com' && (await page.locator('#source-icloud').getAttribute('data-source')) === 'panel'
+      && (await page.locator('#check-form button').count()) === 1, await address.inputValue());
+  await changeAddress('owner.two@icloud.com');
+  check('a changed address asks for the passkey', (await direction()) === 'widen', await direction());
+  await confirmSettings(ICLOUD_PAGE);
+  check('the new address is shown', (await address.inputValue()) === 'owner.two@icloud.com', await address.inputValue());
+  await changeAddress('owner@icloud.com');
+  await confirmSettings(ICLOUD_PAGE);
+  check('the old address is back', (await address.inputValue()) === 'owner@icloud.com');
+  await page.click('form:has(input[name="edit"][value="basics-file"]):has(input[name="part"][value="connections"]) button');
+  await page.waitForURL(planUrl);
+  check('"Use the config file’s value again" asks for the passkey', (await direction()) === 'widen', await direction());
+  await confirmSettings(ICLOUD_PAGE);
+  check('the connections then come from the config file', (await page.locator('#source-connections').getAttribute('data-source')) === 'file');
+
+  // The download.
+  await budget(10);
+  const download = async () => {
+    await goto(PANEL.settings);
+    const [file] = await Promise.all([page.waitForEvent('download'), page.click('#download-settings')]);
+    return { name: file.suggestedFilename(), text: readFileSync(await file.path(), 'utf8') };
+  };
+  const sorted = (v) => (Array.isArray(v) ? v.map(sorted)
+    : v !== null && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
+  const sectionsOf = (text) => JSON.stringify(sorted(JSON.parse(text).sections));
+  const first = await download();
+  const doc = JSON.parse(first.text);
+  check('Download settings gives a dated JSON file with the panel’s address and time zone',
+    /^pyramid-settings-\d{4}-\d{2}-\d{2}\.json$/.test(first.name) && doc.format === 'pyramid-settings' && doc.version === 1
+      && doc.sections.basics?.icloud?.address === 'owner@icloud.com' && doc.sections.basics?.timeZone === 'Europe/London', first.name);
+  check('the file holds no password, key, client secret or secret name',
+    [ACCOUNT_PW, ICLOUD_PW, APP_SECRET, WEB_KEY].every((s) => !first.text.includes(s)) && !/secretRef|keyRef|passwordRef/.test(first.text));
+
+  // Three changes after the download; restoring the file takes each of them back.
+  await budget(24);
+  await goto(DEFAULTS);
+  await page.selectOption('#rule-add select[name="kind"]', 'domain');
+  await page.fill('#rule-add input[name="value"]', 'restore.example');
+  await page.selectOption('#rule-add select[name="effect"]', 'block');
+  await page.click('#rule-add button[type="submit"]');
+  await page.waitForURL(planUrl);
+  await confirmPlan(applied);
+  await goto(PANEL.settings);
+  await switchButton('contacts.write').click();
+  await page.waitForURL(planUrl);
+  await confirmSettings();
+  await reviewTimeZone('Europe/Berlin');
+  await confirmSettings();
+
+  const upload = async (text) => {
+    await goto(PANEL.settings);
+    await page.setInputFiles('#restore-form input[name="file"]', { name: 'settings.json', mimeType: 'application/json', buffer: Buffer.from(text) });
+    await page.click('#restore-form button[type="submit"]');
+    await page.waitForSelector('#confirm-change, #settings-refused');
+  };
+  await budget(16);
+  await upload(first.text);
+  await dumpPage('restore-check');
+  check('the check page says who made the file and that it replaces all settings',
+    (await page.locator('#restore-made').getAttribute('data-mark')) === (HAS_LINK_KEY ? 'own' : 'unknown')
+      && ((await page.locator('main').textContent()) ?? '').includes('This replaces all your settings'), await page.locator('#restore-made').textContent());
+  check('the red list comes with the removed filter rule first, and names the switch that goes back on',
+    ((await page.locator('#restore-looser li').first().textContent()) ?? '').includes('restore.example')
+      && ((await page.locator('#restore-looser').textContent()) ?? '').includes('contacts'), await page.locator('#restore-looser').textContent());
+  check('a restore asks for the passkey', (await direction()) === 'widen' && (await page.locator('#confirm-change[data-stepup]').count()) === 1, await direction());
+  await confirmSettings();
+  check('after the restore the time zone and the switch are as in the file',
+    (await page.locator('#timezone-now code').first().textContent()) === 'Europe/London' && (await claudeTools()).includes('contacts_upsert'));
+  await budget(8);
+  const second = await download();
+  check('a new download then holds the same settings as the restored file', sectionsOf(second.text) === sectionsOf(first.text));
+
+  await budget(16);
+  await goto(PANEL.changes);
+  const newest = page.locator('#changes tbody tr').first();
+  check('the change log shows the restore as one line with Undo',
+    ((await newest.textContent()) ?? '').includes('Restore settings') && (await newest.locator('button:text-is("Undo")').count()) === 1,
+    await newest.textContent());
+  await newest.locator('button:text-is("Undo")').click();
+  await page.waitForURL(planUrl);
+  await confirmSettings('/owner/changes');
+  await goto(PANEL.settings);
+  check('undo brings the three changes back',
+    (await page.locator('#timezone-now code').first().textContent()) === 'Europe/Berlin' && !(await claudeTools()).includes('contacts_upsert'));
+
+  // A file with one bad web tool, and a file that says it comes from another Pyramid. Neither is confirmed.
+  await budget(16);
+  const head = async () => {
+    await goto(PANEL.changes);
+    return (await page.locator('#changes tbody tr').first().textContent()) ?? '';
+  };
+  const headBefore = await head();
+  const bad = JSON.parse(first.text);
+  if (!bad.covers.includes('web')) bad.covers.push('web');
+  bad.sections.web = { tools: { w_aaaaaaaaaa: { name: 'not a tool name' } }, dailyCalls: null };
+  expectHttpErrors = true; // a refused upload is answered 4xx with the Settings page and the reasons
+  await upload(JSON.stringify(bad));
+  expectHttpErrors = false;
+  check('a file with one bad web tool is refused in words about the file, with no confirm button',
+    (await page.locator('#settings-refused li').count()) >= 1 && (await page.locator('#confirm-change').count()) === 0
+      && ((await page.locator('#settings-refused').textContent()) ?? '').includes('With this file, a web tool could not be used'),
+    await page.locator('#settings-refused').textContent());
+  check('nothing was changed by the refused file', (await head()) === headBefore);
+  const foreign = JSON.parse(first.text);
+  foreign.from.hostname = 'other.example.com';
+  await upload(JSON.stringify(foreign));
+  check('a file from "another Pyramid" shows the warning above the check',
+    (await page.locator('#restore-made').getAttribute('data-mark')) === (HAS_LINK_KEY ? 'other' : 'unknown')
+      && (await page.locator('#restore-made.warn').count()) === 1, await page.locator('#restore-made').textContent());
+
   // ============================================================================================ 10. passkeys
   step('10a. The first passkey still signs in');
   await budget(10);
@@ -1661,6 +1859,7 @@ try {
 
   // ============================================================================================ 11. MCP rate limit keying
   step('11. MCP rate limiting: anonymous requests are charged to the address group, not to the grant');
+  const validToken = await claudeAccess(); // renewed, if it must be, before the burst
   const anon = [];
   for (let i = 0; i < 140; i += 10) {
     anon.push(...await Promise.all(Array.from({ length: 10 }, () => api('POST', '/mcp', { headers: { 'Content-Type': 'application/json' }, body: '{}' }))));
@@ -1669,7 +1868,7 @@ try {
   check('140 anonymous POST /mcp in a burst: the anonymous budget (RL_MCP, 120/min per address group) is exhausted → 429 with Retry-After',
     limited.length > 0 && limited.every((x) => x.headers['retry-after'] !== undefined) && anon.filter((x) => x.status === 401).length >= 100,
     { total: anon.length, unauthorized: anon.filter((x) => x.status === 401).length, limited: limited.length, retryAfter: limited[0]?.headers['retry-after'] });
-  a = await toolsList(tok5.access_token);
+  a = await toolsList(validToken);
   check('while the anonymous budget is spent, a holder of a valid token is NOT affected (charged to its own grant)', a.status === 200, a.status);
 
   // Optional (not a check): OWNER_FLOWS_DUMP=<dir> saves the raw HTML of the four panel pages as the signed-in owner sees them

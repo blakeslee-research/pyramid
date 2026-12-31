@@ -404,3 +404,24 @@ export async function accountBasic(env: Env, o: PasswordOwner, user: string): Pr
 export async function accountFingerprint(env: Env, o: PasswordOwner): Promise<string | null> {
   return (await accountLogin(env, o))?.fingerprint ?? null;
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The mark of a settings file (S5b, R10). HMAC-SHA-256 over the file's canonical text without its mark, under a key of its own:
+// HKDF over LINKED_TOKEN_KEY with the same salt and the info 'settings-file-v1', so a mark is worth nothing as a sealed value and
+// the reverse. It decides ONE SENTENCE on the restore's check page (`Made by this Pyramid`, or not) and never replaces a check:
+// a marked file is validated, planned and confirmed exactly like any other. Called only by src/auth/owner.ts.
+
+const SETTINGS_FILE_INFO = encoder.encode('settings-file-v1');
+
+/** The mark (64 hex characters) of `unmarked`, the text buildSettingsFile and parseSettingsFile (src/settings/transfer.ts) give, or
+ *  null when LINKED_TOKEN_KEY is absent or weak: then no file is marked, and the page says it cannot tell. */
+export async function settingsFileMark(env: Env, unmarked: string): Promise<string | null> {
+  if (typeof unmarked !== 'string') throw new BridgeError('internal');
+  const secret = linkedTokenKey(env);
+  if (secret === null) return null;
+  const ikm = await crypto.subtle.importKey('raw', freshBytes(encoder.encode(secret)), 'HKDF', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: freshBytes(SALT), info: freshBytes(SETTINGS_FILE_INFO) }, ikm,
+    { name: 'HMAC', hash: 'SHA-256', length: 256 }, false, ['sign']);
+  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, freshBytes(encoder.encode(unmarked))));
+  return Array.from(mac, (b) => b.toString(16).padStart(2, '0')).join('');
+}

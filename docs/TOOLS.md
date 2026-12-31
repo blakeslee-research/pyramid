@@ -24,6 +24,8 @@ Contents: [Overview](#overview) · [Shared conventions](#shared-conventions) · 
 
 ### Capability switches
 
+*Since S5b the owner can also set these seven switches on the panel's **Settings** page, for every account ([OPERATIONS.md](OPERATIONS.md#the-settings-page-download-and-restore)). A `CAP_*` variable that is present and not `"true"` still wins; with `"true"` the panel can switch the kind off, and with no variable the panel decides. Where this document says a `CAP_*` variable is on or off, read "the switch in force". A switch that is off behaves exactly as the variable being off does, for every account. They do not apply to web tools.*
+
 Each tool belongs to a *family*. A family is **on** only when its `CAP_*` variable is exactly `"true"` and its prerequisites are present (see [DEPLOY.md](DEPLOY.md#4-choose-capabilities-and-the-allowlist)). A tool is **listed** to the agent only when its family is on **and** at least one account the caller may use has that operation enabled (after the owner's policy: a read-only account has no write or send operation). Tools that are not listed are absent, and calling one anyway gives the MCP SDK's unknown-tool error. Which tools exist therefore depends on your configuration; `account_info` and `accounts_list` always exist unless the owner hid them (S3). Apart from which tools are listed, the list is the same for every configuration and every grant: **a tool's name, description and input schema never name an account, a label or a tag**.
 
 A tool that is listed but whose operation is switched off later (a client with a cached tool list) answers `disabled`: with `reason: "read_only"` or `"op_disabled"` when the category has accounts the caller can use but none with that operation on (`read_only` only for a write or send when every such account is read-only), and a bare `disabled` when the tool's capability switch is off, when the category has no account the caller can use, or when the owner's declared configuration is broken (then every mail, calendar and contacts tool, reads included, answers a bare `disabled` and is not listed; `account_info` and `accounts_list` still answer, with no accounts).
@@ -217,7 +219,7 @@ A refused write (wrong account, old id, bad input) leaves its audit row like any
 
 ### Time zones and dates
 
-- **The owner's time zone** (`OWNER_TIMEZONE`, default `UTC`) applies to any time given without a zone. `account_info` returns `now`, `ownerTimeZone` and `nowLocal`; call it first when dates matter.
+- **The owner's time zone** (`OWNER_TIMEZONE`, or the one set on the panel's **Settings** page since S5b; default `UTC`) applies to any time given without a zone, for every account. `account_info` returns `now`, `ownerTimeZone` and `nowLocal`; call it first when dates matter.
 - **Time inputs** (`TimeIn`) take one of two shapes:
   - all-day: `{ "date": "2026-12-24" }`
   - timed: `{ "dateTime": "2026-12-24T15:00", "timeZone": "Europe/Berlin" }`. `dateTime` is `YYYY-MM-DDTHH:MM`, optionally with `:SS`, optionally followed by `Z` or `±HH:MM`. `timeZone` is an IANA name and optional.

@@ -100,6 +100,9 @@ describe('loadSettings', () => {
     expect(s.source).toBe('unavailable');
     // F1: with nothing known a mail filter may be stored, so it fails closed too (cause: the settings, not the section).
     expect(s.view).toEqual({ ...FAIL_CLOSED, mailFilter: { state: 'unreadable', cause: 'settings' } });
+    // S5b (R14): with nothing known all seven switches for every account are off.
+    expect(Object.values(s.view.basics?.switches ?? {})).toEqual(Array<boolean>(7).fill(false));
+    expect(s.view.basics?.failClosed).toBe(true);
     expect(s.problems).toEqual([{ code: 'settings_unavailable' }]);
     const lines = t.records().filter((r) => r.event === 'config');
     expect(lines).toHaveLength(1);
@@ -114,7 +117,7 @@ describe('loadSettings', () => {
     const s = await loadSettings(t.deps, 'cid');
     expect(s.source).toBe('unavailable');
     // F1: the young head had no mail filter: still none.
-    expect(s.view).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null, web: null, providers: null });
+    expect(s.view).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null, web: null, providers: null, basics: null });
     // The same unavailable snapshot is reused while the outage lasts (the overlay memo keeps hitting).
     t.state.failNext('settingsGet');
     expect(await loadSettings(t.deps, 'cid')).toBe(s);
@@ -130,7 +133,7 @@ describe('loadSettings', () => {
     now += SETTINGS_CACHE_TTL_MS - 1;
     t.state.failNext('settingsGet');
     // F1: no mail filter while the head is young; one that cannot be applied past its lifetime.
-    expect((await loadSettings(t.deps, 'cid')).view).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null, web: null, providers: null });
+    expect((await loadSettings(t.deps, 'cid')).view).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null, web: null, providers: null, basics: null });
     // Past the lifetime: the stored document may have gained a policy or accounts since, so nothing falls back.
     now += 2;
     t.state.failNext('settingsGet');

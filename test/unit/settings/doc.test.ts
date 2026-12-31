@@ -178,7 +178,7 @@ describe('defaults', () => {
 
   it('S2 writes and reads version 1 of the four sections', () => {
     expect(SECTION_NAMES).toEqual(['apps', 'accounts', 'icloud', 'policy']);
-    expect(ALL_SECTION_NAMES).toEqual(['apps', 'accounts', 'icloud', 'policy', 'tools', 'mailFilter', 'web', 'providers']);
+    expect(ALL_SECTION_NAMES).toEqual(['apps', 'accounts', 'icloud', 'policy', 'tools', 'mailFilter', 'web', 'providers', 'basics']);
     expect(SECTION_MIN_READER).toEqual({ apps: 1, accounts: 1, icloud: 1, policy: 1 });
     expect(CODE_SETTINGS_VERSION).toBe(1);
     expect(emptyDoc()).toEqual({ v: 1, sections: {} });

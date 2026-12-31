@@ -362,7 +362,7 @@ export async function createProviderContext(o: IntegrationContextOptions & { mai
   // The validated view as the store would give it, written out: the settings validator pulls in the tool catalogue, which
   // Node cannot load.
   const view: SettingsView = {
-    apps: null, accounts: null, icloud: null, policy: null, tools: null, mailFilter: null, web: null,
+    apps: null, accounts: null, icloud: null, policy: null, tools: null, mailFilter: null, web: null, basics: null,
     providers: { accounts: [{ id: PROVIDER_ACCOUNT, ...def }], icloudPassword: false, failClosed: false },
   };
   const cfg = withSettings(parseConfig(env), { rev: 1, doc: null, problems: [], source: 'store', view, at: Date.now() });

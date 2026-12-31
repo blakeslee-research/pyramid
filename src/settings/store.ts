@@ -21,7 +21,8 @@
 // widening change needs the passkey step-up bound to that hash (verifyStepUp); (3) each secret: sealPanelSecret (a web tool's
 // key: sealWebToolKey, bound to the tool's id and host; an account's password: sealAccountPassword, bound to the account and all
 // its servers and user names) then secretPut; (4) settingsApply (compare-and-set on the base
-// revision); (5) one owner log line with the revision, the direction and the changed paths (never a value). secretPut has no compare-and-set and is not atomic with settingsApply:
+// revision); (5) one owner log line with the revision, the direction, the number of changed paths and the first LOG_PATHS_MAX of
+// them (never a value). secretPut has no compare-and-set and is not atomic with settingsApply:
 // a lost compare-and-set after (3) answers `conflict`. The secret then sits under its name: the same name is the secret the
 // owner just confirmed with the passkey, now in use (the conflict then says `secretWritten: true`, and the panel says so);
 // a new name is an orphan, removed only by the explicit panel action (forgetUnusedSecrets), so an undo can still restore
@@ -46,6 +47,9 @@ export type { SettingsSnapshot } from './doc';
 export const SETTINGS_CACHE_TTL_MS = 60_000;
 /** The page size the owner's change log should ask settingsHistory for (it reads every document to size it, C§28). */
 export const SETTINGS_HISTORY_PAGE = 25;
+
+/** The changed paths one log line is given at most (a restore can change thousands); `count` is how many there were. */
+const LOG_PATHS_MAX = 50;
 
 interface CacheEntry {
   rev: number;
@@ -286,7 +290,8 @@ export async function applyChange(deps: AppDeps, p: PlannedChange, proof: StepUp
   }
   resetSettingsCache();
   if (!r.ok) return conflict(r.rev);
-  deps.log.info('owner_settings', { cid, rev: r.rev, direction: again.direction, paths: again.changedPaths });
+  deps.log.info('owner_settings', { cid, rev: r.rev, direction: again.direction, count: again.changedPaths.length,
+    paths: again.changedPaths.slice(0, LOG_PATHS_MAX) });
   return { rev: r.rev };
 }
 

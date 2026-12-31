@@ -149,9 +149,12 @@ describe('never throws', () => {
 
   it('failClosedFor gives the default of each named section only', () => {
     // F1: the mail filter is a section like the others; `cause` says why it cannot be applied.
-    expect(failClosedFor(['icloud'])).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null, web: null, providers: null });
+    expect(failClosedFor(['icloud'])).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null, web: null, providers: null, basics: null });
     expect(failClosedFor([])).toEqual(EMPTY_VIEW);
     expect(failClosedFor(['providers'], 'settings')).toEqual({ ...EMPTY_VIEW, providers: FAIL_CLOSED.providers });
+    // S5b: an unreadable basics section switches all seven switches off (R14).
+    expect(failClosedFor(['basics'], 'settings')).toEqual({ ...EMPTY_VIEW, basics: FAIL_CLOSED.basics });
+    expect(Object.values(FAIL_CLOSED.basics?.switches ?? {})).toEqual(Array<boolean>(7).fill(false));
     expect(failClosedFor(['mailFilter'])).toEqual({ ...EMPTY_VIEW, mailFilter: { state: 'unreadable', cause: 'section' } });
     expect(failClosedFor(['mailFilter'], 'settings')).toEqual({ ...EMPTY_VIEW, mailFilter: { state: 'unreadable', cause: 'settings' } });
     expect(failClosedFor([], 'settings')).toEqual(EMPTY_VIEW);

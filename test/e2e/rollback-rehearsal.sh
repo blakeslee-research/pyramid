@@ -2,32 +2,38 @@
 # Rollback rehearsal for a deploy step, with REAL Worker builds (`pnpm run test:rehearsal`; GATEWAY-DESIGN §13.3, SEC-91).
 # One persisted local store is opened in turn by two builds, each under `wrangler dev --local`.
 #
-# DEFAULT: THE ONE-STEP ROLLBACK, S4 <-> S5a (accounts at other providers). The previous deploy step is ecf4664 (S4, web tools),
-# this tree is S5a. S5a CHANGES NO SCHEMA (v6 both) and adds no Durable Object method.
+# DEFAULT: THE ONE-STEP ROLLBACK, S5a <-> S5b (settings download and restore, iCloud settings on the panel). The previous
+# deploy step is 67a5f00 (S5a, accounts at other providers), this tree is S5b. S5b CHANGES NO SCHEMA (v6 both) and adds no
+# Durable Object method; what it adds to a store is the settings section `basics`.
 #
-#   1/6  S4 on an empty store              a setup lockout is stored. S4's `tools/list` (20 tools), instructions, `accounts_list` and one
-#                                          mail read (three seeded messages) are recorded. THEN S4 stores its own data: a settings
-#                                          revision with two web tools and a mail filter, one web tool's SEALED KEY, one web call. Its
-#                                          answers over that data are the BASELINE of the rollback
-#   2/6  S5a opens S4's store              with nothing saved by S5a, tools, instructions, account list and mail read are S4's, byte for
-#                                          byte, and no revision or secret row changes; the web tool is called with S4's key
-#   3/6  S5a stores                        a `providers` section with one account at another provider (mail and calendar) and the iCloud
-#                                          password of the panel, two sealed `acct:` passwords, a shared daily limit on drafts and a mail
-#                                          filter entry for the account. It lists the account, reads its mail through the scripted server
-#                                          (which accepts only the stored password; one message is hidden), saves a draft there (charging
-#                                          the shared counter) and reads iCloud's mail with the panel's password
-#   4/6  S4 reopens the store              (the rollback) tools, instructions, account list and mail read are exactly the baseline of 1/6;
-#                                          the provider account is not offered and a call naming it is refused; iCloud works with the
-#                                          deployment's secret; the panel's pages answer 200; the revision, the sealed values and the
-#                                          counters are byte for byte as S5a left them
-#   5/6  S4 edits                          its own planner and apply hide one tool: the `providers` section is kept byte for byte; an undo
-#                                          that would remove it is judged widening; "forget unused secrets" deletes nothing
-#   6/6  S5a again                         the roll-forward: the account is back, the same sealed password opens, the panel's iCloud
-#                                          password applies again, the counters go on
+# "Previous" below is the other build; "its own data" is what the step before S5b would have left: a mail filter, two web
+# tools with one SEALED KEY (from S4 on), and an account at another provider with its password, the iCloud password of the
+# panel and a shared daily limit on drafts (from S5a on).
 #
-# STACKED: `REHEARSAL_STACKED=40dfa6b pnpm run test:rehearsal`. The owner may deploy S5a straight onto F1 (the mail filter), and then
-# ONE step back is F1: the same six steps with F1 in S4's place (F1 has no web tools, so its own data is the mail filter only, and
-# S5a stores the web tool in step 3 as well).
+#   1/6  previous on an empty store     a setup lockout is stored; tool list, instructions, accounts and a mail read are
+#                                       recorded. THEN previous stores its own data. Its answers over that data, account_info's
+#                                       address and time zone among them, are the BASELINE of the rollback
+#   2/6  S5b opens that store           with nothing saved by S5b: tools, instructions, account list, mail read, address and time
+#                                       zone are previous's, byte for byte; no revision or secret row changes
+#   3/6  S5b stores                     (what previous could not) the provider account, the web tools. Then `basics`: "Move these
+#                                       settings to the panel"; one switch (contacts.write) OFF on the Settings page; an iCloud
+#                                       identity that differs from the config file's; a time zone. It reads iCloud's mail signing in
+#                                       with the panel's name. It downloads the settings file, changes the time zone, and restores
+#                                       the file (checked on the real check page): the document is the downloaded one again
+#   4/6  previous reopens the store     (the rollback) tools, instructions, account list, mail read, address and time zone are
+#                                       the baseline: iCloud signs in with the CONFIG FILE's names again, and THE SWITCH THAT WAS
+#                                       OFF ONLY ON THE PANEL IS ON AGAIN (LOOSER; documented, and asserted here); the mail filter
+#                                       still hides; `basics`, the other sections and the sealed values are byte for byte as S5b left
+#                                       them; the panel's pages answer 200
+#   5/6  previous edits                 its own planner and apply hide one tool: `basics` is kept byte for byte; an undo that would
+#                                       drop it is judged widening; "forget unused secrets" deletes nothing
+#   6/6  S5b again                      the panel's values apply again: the switch is off, the identity and time zone are the
+#                                       panel's, the counters go on
+#
+# STACKED: `REHEARSAL_STACKED=ecf4664` (S4, web tools) and `REHEARSAL_STACKED=40dfa6b` (F1, the mail filter). The owner may
+# deploy S5a and S5b, or S4, S5a and S5b, in one go, and then ONE step back is that build: the same six steps with it in S5a's
+# place. S4 has no accounts at other providers and F1 has no web tools either: S5b stores those in step 3, and after the
+# rollback they are gone for the older build (narrower) with everything kept.
 #
 # A still older build (no mail filter), for example `main`, gets the STACKED DEPLOY SMOKE: the older build on an empty store (tool
 # list, account read), this tree on that store (one tools change: mail_send hidden; one filter rule), the older build again on the same
@@ -42,12 +48,13 @@
 # production egress is given this checkout's scripted IMAP server (test/kit/scripted-imap-server.ts) as the socket, so a mail read runs
 # the whole tool layer, connector and IMAP client without any network; and Workers AI is replaced by a small fake in that entry (the
 # `ai` binding is deleted from every configuration used here: it has no local simulation); the web service a web tool calls is a
-# fake in the entry too. The owner panel is opened with a session the tree's own createOwnerSession mints (no passkey ceremony), its
-# change is made with the tree's own planChange and applyChange (a narrowing one, which needs no passkey), and what needs the passkey
-# (the web tool, the provider account and its passwords) is stored with the tree's own sealing functions and settingsApply. No SMTP
-# and no DAV server is played: nothing is sent and no calendar is read. Not covered here: the OAuth front, the passkey ceremonies and
-# the panel's forms, linked accounts. Those are covered by the unit, end-to-end and browser suites
-# (test/e2e/provider-accounts.test.ts, test/e2e/web-tools.test.ts, test/e2e/mail-filter.test.ts, test/browser/owner-flows.mjs).
+# fake in the entry too. The owner panel is opened with a session the tree's own createOwnerSession mints (no passkey ceremony).
+# What needs no passkey goes through the REAL panel routes (the switch off, the time zone, the download, the upload's check page);
+# what needs it (the web tool, the provider account and its passwords, "Move these settings", the identity, the restore's confirm) is
+# stored with the tree's own planChange or sealing functions and settingsApply. No SMTP and no DAV server is played: nothing is sent
+# and no calendar is read (the sign-in names for calendars and contacts are covered by test/e2e/settings-restore.test.ts and
+# test/unit/gateway/icloud-identity.test.ts). Not covered here: the OAuth front, the passkey ceremonies, linked accounts. Those are
+# covered by the unit, end-to-end and browser suites.
 #
 # What each step expects lives in the constants at the top of the script, so the next step changes only those.
 #
@@ -65,9 +72,10 @@
 # restart and fails its counter assertions; run it again.
 #
 #   pnpm run test:rehearsal                                # or: bash test/e2e/rollback-rehearsal.sh
+#   REHEARSAL_STACKED=ecf4664 pnpm run test:rehearsal      # the same six steps against S4
 #   REHEARSAL_STACKED=40dfa6b pnpm run test:rehearsal      # the same six steps against F1
 #   REHEARSAL_KEEP=1 pnpm run test:rehearsal               # keep the throwaway directory (logs, store) for inspection
-#   REHEARSAL_PREVIOUS_REF=<commit> pnpm run test:rehearsal   # rehearse against another previous commit (default ecf4664)
+#   REHEARSAL_PREVIOUS_REF=<commit> pnpm run test:rehearsal   # rehearse against another previous commit (default 67a5f00)
 #   REHEARSAL_CURRENT_TREE=<abs dir> pnpm run test:rehearsal  # rehearse another "current" tree (default: this checkout)
 #
 # Portable: bash 3.2 (macOS /bin/bash) and bash 5.x, BSD or GNU userlands. Unlike boot-smoke.sh it does not depend on a
@@ -82,10 +90,10 @@ set -o pipefail
 
 
 # --- what this step expects (change only these at the next step) -------------------------------------------------------------
-PREVIOUS_LABEL="S4"                      # the deploy step a one-step rollback returns to
-CURRENT_LABEL="S5a"                      # this tree
-PREVIOUS_DEFAULT_REF="ecf4664"           # the previous deploy step (S4, web tools)
-CURRENT_SCHEMA="v6"                      # S5a changes no schema: both sides run schema 6
+PREVIOUS_LABEL="S5a"                     # the deploy step a one-step rollback returns to
+CURRENT_LABEL="S5b"                      # this tree
+PREVIOUS_DEFAULT_REF="67a5f00"           # the previous deploy step (S5a, accounts at other providers)
+CURRENT_SCHEMA="v6"                      # S5b changes no schema: both sides run schema 6
 # schema_meta as either code leaves a store (min_reader stays 3).
 CURRENT_META='[{"k":"min_reader","v":3},{"k":"version","v":6}]'
 BASELINE_TOOL_COUNT=20                   # tools/list of S4 and F1 with no web tool: 2 core tools + 18 category tools
@@ -124,6 +132,15 @@ PROVIDERS_SECTION='{"minReader":1,"items":{"accounts":{"rehearsal-mail":{"label"
 POLICY_SECTION='{"minReader":1,"items":{"outboundAllowlist":[],"dailyCaps":{"drafts":50},"writableSharedCalendars":[]}}'
 # The same filter as before plus an entry of the provider account's own.
 FILTER_WITH_PROVIDER='{"minReader":1,"items":{"defaults":{"mode":"block","rules":[{"kind":"subject","value":"rehearsal-blocked","effect":"block"}],"categories":["financial"],"ai":true},"accounts":{"rehearsal-mail":{"mode":"block","rules":[{"kind":"subject","value":"rehearsal-secret","effect":"block"}],"categories":[],"ai":false}},"ai":{"model":"clef-flash","dailyCalls":2000,"threshold":0.4}}}'
+# S5b: what `basics` holds in step 3. CONFIG_USER is the address and sign-in name the config file (the env file) gives.
+CONFIG_USER="rehearsal@icloud.com"
+PANEL_ADDRESS="panel.rehearsal@icloud.com"
+PANEL_MAIL_USER="panel.signin"           # the sign-in name for mail, as IMAP_USERNAME may be: the part before the @
+PANEL_CAL_USER="panel.dav@example.com"
+PANEL_ZONE="Europe/Helsinki"
+RESTORE_ZONE="Europe/Lisbon"             # changed after the download, so the restore has something to take back
+SWITCH_OFF="contacts.write"              # switched off on the Settings page only
+SWITCHED_TOOLS="contacts_upsert contacts_delete"   # what that takes off the tool list, in list order
 # -------------------------------------------------------------------------------------------------------------------------
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -299,8 +316,8 @@ if [ "${#token}" -lt 32 ] || [ "$distinct" -lt 12 ]; then die "generated setup t
   echo "SETUP_TOKEN=$token"
   echo "APPLE_APP_PASSWORD=$DEPLOY_PW"
   echo "PUBLIC_HOSTNAME=$HOST"
-  echo "MAIL_ADDRESS=rehearsal@icloud.com"
-  echo "DAV_USERNAME=rehearsal@icloud.com"
+  echo "MAIL_ADDRESS=$CONFIG_USER"
+  echo "DAV_USERNAME=$CONFIG_USER"
   echo "OUTBOUND_ALLOWLIST="
   echo "IP_ALLOWLIST_MODE=enforce"
   echo "IP_ALLOWLIST_EXTRA=127.0.0.1/32"
@@ -316,6 +333,7 @@ WEB_KEY="rhkey-$(openssl rand -hex 16)"
 PROVIDER_PW="rhpw-$(openssl rand -hex 12)"
 PANEL_PW="rhpp-$(openssl rand -hex 12)"
 ICLOUD_WITH=deployment            # which iCloud password the scripted server accepts in the next call (mcp_call)
+ICLOUD_USER=""                    # ... and which sign-in name (empty: the config file's)
 
 CI=1
 WRANGLER_SEND_METRICS=false
@@ -408,6 +426,8 @@ export async function extra(path: string, req: Request, env: unknown): Promise<R
   const prior = q.edit.kind === 'undo' ? await undoPrior(deps, q.edit.rev) : undefined;
   const planned = await planChange(snap, q.edit, env as never, cfg, prior) as any;
   if (planned.refused !== undefined) return json({ refused: planned.refused });
+  // force: what the owner confirms with the passkey (the current tree only): its planner's document, stored as it is.
+  if (q.force === true) return json({ direction: planned.direction, result: await deps.state.settingsApply(planned.base, canonicalJson(planned.next), planned.summary, null) });
   if (q.apply !== true) return json({ direction: planned.direction });
   // No step-up proof and no session: only a narrowing change gets through.
   return json({ direction: planned.direction, result: await applyChange(deps, planned, null, {} as never) });
@@ -520,15 +540,15 @@ export default {
       const head = await state.settingsGet(-1);
       return json(await state.settingsApply(head.rev, JSON.stringify({ v: 1, sections: q.sections }), 'Rehearsal settings', null));
     }
-    const b = (await req.json()) as { method: string; name?: string; args?: Record<string, unknown>; icloud?: string };
+    const b = (await req.json()) as { method: string; name?: string; args?: Record<string, unknown>; icloud?: string; icloudUser?: string };
     const world = { ...(env as Record<string, unknown>), AI: fakeAi };
     const cfg = getConfig(world as never);
-    // Each mail server accepts one login only: iCloud's the deployment's password, or the panel's when the call says so.
+    // Each mail server accepts one login only: iCloud's the sign-in name and the password (the deployment's or the panel's) the call says.
     const connect = (address: { hostname: string }, options: unknown) => {
       const other = address.hostname === '@PHOST@';
       const server = other ? providerMailbox() : mailbox();
       if (other) server.acceptOnly('@PUSER@', '@PPW@');
-      else server.acceptOnly('rehearsal@icloud.com', b.icloud === 'panel' ? '@PANELPW@' : '@DEPPW@');
+      else server.acceptOnly(b.icloudUser || 'rehearsal@icloud.com', b.icloud === 'panel' ? '@PANELPW@' : '@DEPPW@');
       return (server.connect as any)(address, options);
     };
     const deps = { ...makeDeps(world as never, cfg), egress: createEgress(world as never, cfg, { connect: connect as never }) } as any;
@@ -668,7 +688,7 @@ mcp_list() { rpc /__rehearsal/mcp '{"method":"tools/list"}'; }
 mcp_call() {
   args="${2-}"
   [ -n "$args" ] || args='{}'
-  rpc /__rehearsal/mcp "{\"method\":\"tools/call\",\"name\":\"$1\",\"args\":$args,\"icloud\":\"$ICLOUD_WITH\"}"
+  rpc /__rehearsal/mcp "{\"method\":\"tools/call\",\"name\":\"$1\",\"args\":$args,\"icloud\":\"$ICLOUD_WITH\",\"icloudUser\":\"$ICLOUD_USER\"}"
   ANSWER="$(node -e '
     const b = JSON.parse(process.argv[1]);
     const out = (s) => { process.stdout.write(s); process.exit(0); };
@@ -977,20 +997,111 @@ stacked() {
 }
 
 # =========================================================================================================================
-# THE SIX-STEP SEQUENCE: the one-step rollback (default, against S4) and the stacked rollback (REHEARSAL_STACKED, against F1).
+# THE SIX-STEP SEQUENCE: the one-step rollback (default, against S5a) and the stacked rollback (REHEARSAL_STACKED, S4 or F1).
 
-# The `providers` section of a settings document, as its BYTES in that document (the document is compact JSON).
-providers_section_of() {
+# section_bytes DOC NAME → one section of a settings document, as its BYTES in that document (the document is compact JSON).
+section_bytes() {
   node -e '
     const doc = process.argv[1];
-    const s = JSON.stringify(JSON.parse(doc).sections.providers);
+    const s = JSON.stringify(JSON.parse(doc).sections[process.argv[2]]);
     if (s === undefined || !doc.includes(s)) process.exit(1);
-    process.stdout.write(s);' "$1" || fail "no providers section can be read from the settings document: $(clip "$1" 300)"
+    process.stdout.write(s);' "$1" "$2" || fail "no $2 section can be read from the settings document: $(clip "$1" 300)"
 }
+# stored_doc → REV and DOC: the stored settings. stored_sections → DOC_SECTIONS too: the sections with sorted members (what
+# "the same settings" compares).
+stored_doc() {
+  rpc /__rehearsal/rows '{}'
+  REV="$(jget "$BODY" settings.rev)"
+  DOC="$(jget "$BODY" settings.doc)"
+}
+stored_sections() {
+  stored_doc
+  DOC_SECTIONS="$(node -e '
+    const sort = (v) => Array.isArray(v) ? v.map(sort) : v !== null && typeof v === "object"
+      ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sort(v[k])])) : v;
+    process.stdout.write(JSON.stringify(sort(JSON.parse(process.argv[1]).sections)));' "$DOC")" || fail "could not read the settings document"
+}
+expect_rev() {
+  stored_doc
+  [ "$REV" = "$1" ] || fail "$2: the settings revision is $REV, expected $1"
+}
+# read_info → INFO_ADDRESS (iCloud's) and INFO_ZONE, as account_info tells Claude.
+read_info() {
+  mcp_call account_info
+  expect_ok "account_info"
+  pair="$(node -e '
+    const r = JSON.parse(process.argv[1].slice(3)).result;
+    process.stdout.write(r.accounts.find((a) => a.account === "icloud").address + " " + r.ownerTimeZone);' "$ANSWER")" ||
+    fail "could not read account_info: $(clip "$ANSWER" 300)"
+  INFO_ADDRESS="${pair% *}"
+  INFO_ZONE="${pair#* }"
+}
+expect_info() {
+  read_info
+  [ "$INFO_ADDRESS" = "$1" ] || fail "$3: iCloud's address is $INFO_ADDRESS, expected $1"
+  [ "$INFO_ZONE" = "$2" ] || fail "$3: the time zone is $INFO_ZONE, expected $2"
+}
+
+# --- the panel's real forms (what needs no passkey) ------------------------------------------------------------------------
+# hidden HTML NAME → the value of the first hidden field NAME.
+hidden() {
+  node -e '
+    const m = new RegExp("name=\"" + process.argv[2] + "\" value=\"([^\"]*)\"").exec(process.argv[1]);
+    if (!m) process.exit(1);
+    process.stdout.write(m[1]);' "$1" "$2" || fail "the page has no field $2"
+}
+# confirm_fields HTML → the hidden fields of the check page's confirm form, urlencoded, as a browser posts them.
+confirm_fields() {
+  node -e '
+    const form = /<form method="post" action="\/owner\/settings\/apply" id="confirm-change"[^>]*>([\s\S]*?)<\/form>/.exec(process.argv[1]);
+    if (!form) process.exit(1);
+    const plain = (s) => s.replace(/&quot;/g, "\"").replace(/&#39;/g, "\x27").replace(/&#x27;/g, "\x27").replace(/&#x2F;/g, "/").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+    const out = new URLSearchParams();
+    for (const m of form[1].matchAll(/<input type="hidden" name="([^"]*)" value="([^"]*)">/g)) out.append(plain(m[1]), plain(m[2]));
+    process.stdout.write(out.toString());' "$1" || fail "the check page has no confirm form: $(clip "$1" 300)"
+}
+panel_send() {
+  STATUS="$(curl -s -o "$WORK/body.txt" -w '%{http_code}' --max-time 60 -X POST -H "Origin: $ORIGIN" -H "Cookie: $COOKIE" \
+    --data-raw "$2" "$BASE$1" || echo 000)"
+  BODY="$(cat "$WORK/body.txt")"
+}
+# panel_change FIELDS WHAT: one change from the Settings page through the panel's own plan and apply routes; it must be one
+# that needs no passkey.
+panel_change() {
+  panel_get /owner/settings
+  [ "$STATUS" = "200" ] || fail "$2: GET /owner/settings answered $STATUS"
+  csrf="$(hidden "$BODY" csrf)"
+  at="$(hidden "$BODY" at)"
+  panel_send /owner/settings/plan "csrf=$csrf&at=$at&$1"
+  [ "$STATUS" = "200" ] || fail "$2: the check page answered $STATUS: $(clip "$BODY" 300)"
+  case "$BODY" in *'data-direction="narrow"'*) ;; *) fail "$2: the check page does not call it a narrowing change" ;; esac
+  case "$BODY" in *'data-stepup="'*) fail "$2: the check page asks for the passkey" ;; esac
+  fields="$(confirm_fields "$BODY")"
+  panel_send /owner/settings/apply "$fields"
+  [ "$STATUS" = "303" ] || fail "$2: the change was not saved: $STATUS $(clip "$BODY" 300)"
+}
+# force_edit EDIT_JSON REV WHAT: what the owner confirms with the passkey: the tree's own planner, then settingsApply.
+force_edit() {
+  rpc /__rehearsal/edit "{\"force\":true,\"edit\":$1}"
+  expect_jget direction widen "$3: the planner's direction"
+  expect_jget result.ok true "$3 was not stored"
+  expect_jget result.rev "$2" "$3 was stored as another revision"
+}
+
+# --- the accounts -------------------------------------------------------------------------------------------------------
 # provider_read / icloud_read → ANSWER: the inbox of one account.
 provider_read() { mcp_call mail_search "{\"folder\":\"inbox\",\"accounts\":[\"$PROVIDER_ID\"]}"; }
 icloud_read() { mcp_call mail_search '{"folder":"inbox","accounts":["icloud"]}'; }
 provider_draft() { mcp_call mail_draft "{\"account\":\"$PROVIDER_ID\",\"to\":[\"pal@friends.example.org\"],\"subject\":\"$1\",\"body\":\"Written in the rehearsal.\"}"; }
+# provider_store WHAT: the provider account, its password, the panel's iCloud password, the shared draft limit and the
+# account's filter entry (and, when the store has no web tool yet, the web tools and their key), as revision 2.
+provider_store() {
+  web_part=""
+  [ "$prev_web" = 1 ] || web_part=",\"webId\":\"$WEB_ID\",\"webKey\":\"$WEB_KEY\",\"web\":$WEB_SECTION"
+  rpc /__rehearsal/provider-put "{\"id\":\"$PROVIDER_ID\",\"password\":\"$PROVIDER_PW\",\"panelPassword\":\"$PANEL_PW\",\"sections\":{\"providers\":$PROVIDERS_SECTION,\"policy\":$POLICY_SECTION,\"mailFilter\":$FILTER_WITH_PROVIDER}$web_part}"
+  expect_jget ok true "$1 refused to store the provider account"
+  expect_jget rev 2 "$1 stored the settings revision as another number"
+}
 expect_provider_mail() {
   expect_ok "$1"
   expect_has "$PROVIDER_WORD" "$1"
@@ -1001,21 +1112,35 @@ expect_provider_mail() {
 expect_refused_account() {
   case "$ANSWER" in "ERROR "*unknown_account*) ;; *) fail "$1: expected a refusal as an unknown account, got: $(clip "$ANSWER" 300)" ;; esac
 }
-# No password and no mail text of the provider account in this step's log.
-expect_private_provider_log() {
+# No password, no web key and no mail text in this step's log.
+expect_private_logs() {
+  expect_private_log
+  expect_private_web_log
   if grep -Fq -e "$PROVIDER_PW" -e "$PANEL_PW" -e "$PROVIDER_HIDDEN" -e "$PROVIDER_WORD" "$LOG"; then fail "a password or a subject of the provider account is in the Worker's log"; fi
 }
 draft_used() { printf '[{"key":"drafts@a:%s","used":%s},{"key":"drafts@g","used":%s}]' "$PROVIDER_ID" "$1" "$1"; }
 DRAFTS_Q="SELECT key, used FROM quotas WHERE key LIKE 'drafts@%' ORDER BY key"
 DRAFT_ROWS_Q="SELECT key, win, win_id, used, expires_at FROM quotas WHERE key LIKE 'drafts@%' ORDER BY key, win, win_id"
-LOGINS_Q="SELECT DISTINCT key FROM quotas WHERE key LIKE 'imap-logins@a:%' ORDER BY key"
+# listed NAME → 0 when the tools/list answer in BODY has it.
+listed() { case " $(tool_names "$BODY") " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+# missing_from "names" → those of the names that the tools/list answer in BODY does not have.
+missing_from() {
+  have=" $(tool_names "$BODY") "
+  out=""
+  for w in $1; do case "$have" in *" $w "*) ;; *) out="$out${out:+ }$w" ;; esac; done
+  printf '%s' "$out"
+}
 
 sequence() {
   drivable "$PREV" || die "the previous tree $PREVIOUS_REF does not export what the rehearsal entry drives"
-  [ -f "$CURRENT_TREE/src/settings/provider-doc.ts" ] || die "$CURRENT_TREE has no accounts at other providers (src/settings/provider-doc.ts)"
+  [ -f "$CURRENT_TREE/src/settings/basics-doc.ts" ] || die "$CURRENT_TREE has no settings section basics (src/settings/basics-doc.ts)"
+  [ ! -f "$PREV/src/settings/basics-doc.ts" ] || die "$PREVIOUS_REF already knows the section basics; this rehearsal is about a build from before S5b"
   prev_web=0
   [ -f "$PREV/src/settings/web-doc.ts" ] && prev_web=1
+  prev_prov=0
+  [ -f "$PREV/src/settings/provider-doc.ts" ] && prev_prov=1
   ICLOUD_WITH=deployment
+  ICLOUD_USER="$CONFIG_USER"
 
   # --- 1/6: the previous code on an empty store, then its own data --------------------------------------------------------
   STEP="1/6 ($PREVIOUS_LABEL on an empty store)"
@@ -1025,53 +1150,57 @@ sequence() {
   TOOLS_EMPTY="$BODY"
   count="$(tool_names "$TOOLS_EMPTY" | wc -w | tr -d ' ')"
   [ "$count" = "$BASELINE_TOOL_COUNT" ] || fail "the previous code lists $count tools, expected $BASELINE_TOOL_COUNT"
-  instructions
-  INSTR_EMPTY="$INSTRUCTIONS"
   mcp_call accounts_list
   expect_ok "the previous code's accounts_list"
   expect_has "icloud" "the previous code's accounts_list"
-  ACCTS_BASE="$ANSWER"
   mcp_call mail_search '{"folder":"inbox"}'
   expect_all_mail "the previous code's mail read"
-  rpc /__rehearsal/rows '{}'
-  expect_jget settings.rev 0 "the previous code reads a settings revision on an empty store"
+  expect_rev 0 "the previous code on an empty store"
   if [ "$prev_web" = 1 ]; then
     rpc /__rehearsal/web-put "{\"id\":\"$WEB_ID\",\"key\":\"$WEB_KEY\",\"sections\":{\"mailFilter\":$FILTER_SECTION,\"web\":$WEB_SECTION}}"
     expect_jget ok true "$PREVIOUS_LABEL refused to store the settings revision"
     expect_jget rev 1 "$PREVIOUS_LABEL stored the settings revision as another number"
     expect_web_listed "$TOOLS_EMPTY" "$PREVIOUS_LABEL with two web tools"
-    TOOLS_PREV="$BODY"
     expect_web_call "$PREVIOUS_LABEL's web call"
   else
     rpc /__rehearsal/settings-put "{\"sections\":{\"mailFilter\":$FILTER_SECTION}}"
     expect_jget rev 1 "$PREVIOUS_LABEL refused to store its mail filter"
-    mcp_list
-    [ "$BODY" = "$TOOLS_EMPTY" ] || fail "$PREVIOUS_LABEL's tool list changed with a mail filter"
-    TOOLS_PREV="$BODY"
   fi
+  if [ "$prev_prov" = 1 ]; then
+    provider_store "$PREVIOUS_LABEL"
+    ICLOUD_WITH=panel
+    provider_read
+    expect_provider_mail "$PREVIOUS_LABEL's read of its provider account"
+    MAIL_PROVIDER="$ANSWER"
+  fi
+  mcp_list
+  TOOLS_PREV="$BODY"
+  for t in $SWITCHED_TOOLS; do listed "$t" || fail "$PREVIOUS_LABEL does not list $t, so the rollback could not show the switch"; done
   instructions
   INSTR_PREV="$INSTRUCTIONS"
   mcp_call accounts_list
-  [ "$ANSWER" = "$ACCTS_BASE" ] || fail "$PREVIOUS_LABEL's account list changed with its own settings: $(clip "$ANSWER" 400)"
-  mcp_call mail_search '{"folder":"inbox"}'
+  ACCTS_PREV="$ANSWER"
+  [ "$prev_prov" = 0 ] || expect_has "$PROVIDER_ID" "$PREVIOUS_LABEL's accounts_list"
+  read_info
+  FILE_ADDRESS="$INFO_ADDRESS"
+  FILE_ZONE="$INFO_ZONE"
+  [ "$FILE_ADDRESS" = "$CONFIG_USER" ] || fail "$PREVIOUS_LABEL's iCloud address is $FILE_ADDRESS, not the config file's"
+  [ "$FILE_ZONE" != "$PANEL_ZONE" ] || fail "the config file's time zone is the one this rehearsal sets on the panel; choose another PANEL_ZONE"
+  icloud_read
   expect_filtered_mail "$PREVIOUS_LABEL's mail read under its filter"
   MAIL_PREV="$ANSWER"
-  expect_private_log
-  expect_private_web_log
+  expect_private_logs
   stop_worker
   expect_sql "$META_Q" "$CURRENT_META"
   record_lockout
   snapshot_rows
   check_cache_row
   SNAP_SECRETS="$(sql "$SECRETS_Q")"
-  if [ "$prev_web" = 1 ]; then
-    case "$SNAP_SECRETS" in '[{"name":"tool:'"$WEB_ID"':'*'","sealed":"s1.'*) ;; *) fail "the stored sealed key is not the expected one: $(clip "$SNAP_SECRETS" 200)" ;; esac
-    expect_sql "$WEB_USED_Q" "$(web_used 1)"
-    say "step $STEP: OK (baseline recorded; then $PREVIOUS_LABEL stored two web tools, one sealed key and a mail filter, and called one web tool)"
-  else
-    [ "$SNAP_SECRETS" = '[]' ] || fail "$PREVIOUS_LABEL stored a secret: $(clip "$SNAP_SECRETS" 200)"
-    say "step $STEP: OK (baseline recorded; then $PREVIOUS_LABEL stored a mail filter)"
-  fi
+  [ "$prev_web" = 0 ] || expect_sql "$WEB_USED_Q" "$(web_used 1)"
+  OWN_DATA="a mail filter"
+  [ "$prev_web" = 0 ] || OWN_DATA="$OWN_DATA, two web tools with one sealed key"
+  [ "$prev_prov" = 0 ] || OWN_DATA="$OWN_DATA, an account at another provider and the panel's iCloud password"
+  say "step $STEP: OK (baseline recorded; $PREVIOUS_LABEL stored $OWN_DATA)"
 
   # --- 2/6: this code over the previous store, nothing saved yet ----------------------------------------------------------
   STEP="2/6 ($CURRENT_LABEL opens the store of $PREVIOUS_LABEL)"
@@ -1082,62 +1211,107 @@ sequence() {
   instructions
   [ "$INSTRUCTIONS" = "$INSTR_PREV" ] || fail "$CURRENT_LABEL's instructions differ from $PREVIOUS_LABEL's on its store"
   mcp_call accounts_list
-  [ "$ANSWER" = "$ACCTS_BASE" ] || fail "$CURRENT_LABEL's account list differs from $PREVIOUS_LABEL's on its store: $(clip "$ANSWER" 400)"
-  mcp_call mail_search '{"folder":"inbox"}'
+  [ "$ANSWER" = "$ACCTS_PREV" ] || fail "$CURRENT_LABEL's account list differs from $PREVIOUS_LABEL's on its store: $(clip "$ANSWER" 400)"
+  expect_info "$FILE_ADDRESS" "$FILE_ZONE" "$CURRENT_LABEL with nothing saved"
+  icloud_read
   [ "$ANSWER" = "$MAIL_PREV" ] || fail "$CURRENT_LABEL's mail read differs from $PREVIOUS_LABEL's: $(clip "$ANSWER" 400)"
+  if [ "$prev_prov" = 1 ]; then
+    provider_read
+    [ "$ANSWER" = "$MAIL_PROVIDER" ] || fail "$CURRENT_LABEL's provider read differs from $PREVIOUS_LABEL's: $(clip "$ANSWER" 400)"
+  fi
   [ "$prev_web" = 0 ] || expect_web_call "$CURRENT_LABEL's web call with the key $PREVIOUS_LABEL sealed"
   open_panel
   expect_page /owner/accounts "$CURRENT_LABEL's owner panel"
-  panel_get '/owner/account?id=icloud'
-  case "$BODY" in *'data-source="deployment"'*) ;; *) fail "$CURRENT_LABEL's iCloud page does not say the deployment's password is in use" ;; esac
-  expect_private_log
-  expect_private_web_log
+  expect_page '/owner/account?id=icloud' "$CURRENT_LABEL's owner panel"
+  expect_page /owner/settings "$CURRENT_LABEL's owner panel"
+  case "$BODY" in *'id="move-note"'*) ;; *) fail "$CURRENT_LABEL's Settings page does not offer to move the settings" ;; esac
+  expect_private_logs
   stop_worker
   check_rows_intact
   expect_sql "$SECRETS_Q" "$SNAP_SECRETS"
-  if [ "$prev_web" = 1 ]; then expect_sql "$WEB_USED_Q" "$(web_used 2)"; fi
-  say "step $STEP: OK (identical to $PREVIOUS_LABEL with nothing saved: tools, instructions, account list, mail read, revision, secrets and schema)"
+  [ "$prev_web" = 0 ] || expect_sql "$WEB_USED_Q" "$(web_used 2)"
+  say "step $STEP: OK (identical to $PREVIOUS_LABEL with nothing saved: tools, instructions, account list, address and time zone, mail read, revision, secrets and schema)"
 
-  # --- 3/6: this code stores a provider account, the panel's iCloud password, a shared limit and a filter entry -----------
-  STEP="3/6 ($CURRENT_LABEL stores an account at another provider)"
+  # --- 3/6: this code stores the section `basics` and restores a file -----------------------------------------------------
+  STEP="3/6 ($CURRENT_LABEL moves the settings to the panel, changes them and restores a file)"
   start_worker current-store "$CURRENT_TREE" driven
   check_reads
-  web_part=""
-  [ "$prev_web" = 1 ] || web_part=",\"webId\":\"$WEB_ID\",\"webKey\":\"$WEB_KEY\",\"web\":$WEB_SECTION"
-  rpc /__rehearsal/provider-put "{\"id\":\"$PROVIDER_ID\",\"password\":\"$PROVIDER_PW\",\"panelPassword\":\"$PANEL_PW\",\"sections\":{\"providers\":$PROVIDERS_SECTION,\"policy\":$POLICY_SECTION,\"mailFilter\":$FILTER_WITH_PROVIDER}$web_part}"
-  expect_jget ok true "$CURRENT_LABEL refused to store the settings revision"
-  expect_jget rev 2 "$CURRENT_LABEL stored the settings revision as another number"
+  if [ "$prev_prov" = 0 ]; then
+    provider_store "$CURRENT_LABEL"
+    ICLOUD_WITH=panel
+    provider_read
+    expect_provider_mail "$CURRENT_LABEL's read of the provider account"
+    MAIL_PROVIDER="$ANSWER"
+  fi
+  mcp_list
+  TOOLS_FULL="$BODY"
+  open_panel
+  force_edit '{"kind":"basics.copy"}' 3 "Move these settings to the panel"
+  mcp_list
+  [ "$BODY" = "$TOOLS_FULL" ] || fail "moving the settings to the panel changed the tool list"
+  expect_info "$FILE_ADDRESS" "$FILE_ZONE" "after moving the settings to the panel"
+  panel_change "edit=basics-switch&switch=$SWITCH_OFF&on=0" "switching $SWITCH_OFF off on the Settings page"
+  force_edit "{\"kind\":\"basics.icloud\",\"identity\":{\"address\":\"$PANEL_ADDRESS\",\"mailUser\":\"$PANEL_MAIL_USER\",\"calendarUser\":\"$PANEL_CAL_USER\",\"aliases\":[]}}" 5 "the iCloud identity"
+  panel_change "edit=basics-timezone&timeZone=$(printf '%s' "$PANEL_ZONE" | sed 's#/#%2F#')" "the time zone on the Settings page"
+  expect_rev 6 "$CURRENT_LABEL after its four changes"
+  ICLOUD_USER="$PANEL_MAIL_USER"
+  mcp_list
+  TOOLS_S5B="$BODY"
+  gone="$(missing_from "$(tool_names "$TOOLS_FULL")")"
+  [ "$gone" = "$SWITCHED_TOOLS" ] || fail "with $SWITCH_OFF off the tools missing are [$gone], expected [$SWITCHED_TOOLS]"
+  expect_info "$PANEL_ADDRESS" "$PANEL_ZONE" "$CURRENT_LABEL with the panel's values"
+  icloud_read
+  expect_filtered_mail "$CURRENT_LABEL's iCloud read signed in with the panel's name"
+  MAIL_PANEL="$ANSWER"
   mcp_call accounts_list
-  expect_ok "$CURRENT_LABEL's accounts_list with the provider account"
-  expect_has "$PROVIDER_ID" "$CURRENT_LABEL's accounts_list"
   expect_has "$PROVIDER_LABEL" "$CURRENT_LABEL's accounts_list"
   ACCTS_NEW="$ANSWER"
   provider_read
-  expect_provider_mail "$CURRENT_LABEL's read of the provider account"
-  MAIL_PROVIDER="$ANSWER"
-  ICLOUD_WITH=panel
-  icloud_read
-  expect_filtered_mail "$CURRENT_LABEL's iCloud read with the panel's password"
-  mcp_call mail_search '{"folder":"inbox"}'
-  expect_has "$SEEN_WORD" "a search over both accounts"
-  expect_has "$PROVIDER_WORD" "a search over both accounts"
-  expect_lacks "$RULE_WORD" "a search over both accounts"
-  expect_lacks "$PROVIDER_HIDDEN" "a search over both accounts"
-  provider_draft "First draft"
-  expect_ok "$CURRENT_LABEL's draft in the provider account"
-  mcp_list
-  [ "$(tool_names "$BODY")" = "$(tool_names "$TOOLS_PREV")$([ "$prev_web" = 1 ] || printf ' %s %s' "$WEB_OTHER" "$WEB_NAME")" ] || fail "$CURRENT_LABEL's tool names with the provider account: $(tool_names "$BODY")"
-  TOOLS_NEW="$BODY"
+  [ "$ANSWER" = "$MAIL_PROVIDER" ] || fail "the provider read changed with iCloud's identity: $(clip "$ANSWER" 400)"
   expect_web_call "$CURRENT_LABEL's web call beside the provider account"
-  open_panel
-  expect_page "/owner/provider-account?id=$PROVIDER_ID" "$CURRENT_LABEL's owner panel"
-  case "$BODY" in *'data-password="stored"'*) ;; *) fail "$CURRENT_LABEL's account page does not say the password is stored" ;; esac
-  case "$BODY" in *"$PROVIDER_PW"*) fail "$CURRENT_LABEL's account page shows the password" ;; esac
-  panel_get '/owner/account?id=icloud'
-  case "$BODY" in *'data-source="panel"'*) ;; *) fail "$CURRENT_LABEL's iCloud page does not say the panel's password is in use" ;; esac
-  expect_private_log
-  expect_private_web_log
-  expect_private_provider_log
+
+  # the download (the panel's real route), one more change, then the restore of the downloaded file
+  stored_sections
+  SECTIONS_DOWNLOADED="$DOC_SECTIONS"
+  STATUS="$(curl -s -D "$WORK/headers.txt" -o "$WORK/settings.json" -w '%{http_code}' --max-time 60 -H "Cookie: $COOKIE" "$BASE/owner/settings/download" || echo 000)"
+  [ "$STATUS" = "200" ] || fail "the settings download answered $STATUS"
+  grep -qi '^content-disposition: attachment; filename="pyramid-settings-' "$WORK/headers.txt" || fail "the download is not served as an attachment"
+  if grep -Fq -e "$PROVIDER_PW" -e "$PANEL_PW" -e "$WEB_KEY" -e "$DEPLOY_PW" "$WORK/settings.json"; then fail "the downloaded file holds a password or a key"; fi
+  if grep -Eq 'secretRef|keyRef|passwordRef|"(acct|tool|app):' "$WORK/settings.json"; then fail "the downloaded file names a stored secret"; fi
+  grep -q '"basics"' "$WORK/settings.json" || fail "the downloaded file has no basics section"
+  panel_change "edit=basics-timezone&timeZone=$(printf '%s' "$RESTORE_ZONE" | sed 's#/#%2F#')" "a change after the download"
+  expect_info "$PANEL_ADDRESS" "$RESTORE_ZONE" "after the change that the restore takes back"
+  panel_get /owner/settings
+  csrf="$(hidden "$BODY" csrf)"
+  at="$(hidden "$BODY" at)"
+  STATUS="$(curl -s -o "$WORK/body.txt" -w '%{http_code}' --max-time 60 -H "Origin: $ORIGIN" -H "Cookie: $COOKIE" \
+    --form-string "csrf=$csrf" --form-string "at=$at" \
+    -F "file=@$WORK/settings.json;filename=settings.json;type=application/json" "$BASE/owner/settings/restore" || echo 000)"
+  BODY="$(cat "$WORK/body.txt")"
+  [ "$STATUS" = "200" ] || fail "uploading the downloaded file answered $STATUS: $(clip "$BODY" 300)"
+  case "$BODY" in *'data-mark="own"'*) ;; *) fail "the check page does not say the file was made here and not changed" ;; esac
+  case "$BODY" in *'data-stepup="'*) ;; *) fail "the check page of a restore does not ask for the passkey" ;; esac
+  case "$BODY" in *'action="/owner/settings/restore/apply"'*) ;; *) fail "the check page has no restore confirm form" ;; esac
+  case "$BODY" in *"$PANEL_PW"* | *"$PROVIDER_PW"* | *"$WEB_KEY"*) fail "the check page shows a password or a key" ;; esac
+  expect_rev 7 "uploading a file for the check page"
+  file_json="$(node -e 'process.stdout.write(JSON.stringify(require("node:fs").readFileSync(process.argv[1], "utf8")));' "$WORK/settings.json")" || fail "could not read the downloaded file"
+  force_edit "{\"kind\":\"restore\",\"file\":$file_json}" 8 "the restore"
+  stored_sections
+  [ "$DOC_SECTIONS" = "$SECTIONS_DOWNLOADED" ] || fail "after the restore the settings are not the downloaded ones: $(clip "$DOC_SECTIONS" 400)"
+  expect_info "$PANEL_ADDRESS" "$PANEL_ZONE" "after the restore"
+  mcp_list
+  [ "$BODY" = "$TOOLS_S5B" ] || fail "after the restore the tool list differs: $(tool_names "$BODY")"
+  icloud_read
+  [ "$ANSWER" = "$MAIL_PANEL" ] || fail "after the restore the iCloud read differs: $(clip "$ANSWER" 400)"
+  BASICS_STORED="$(section_bytes "$DOC" basics)"
+  PROVIDERS_STORED="$(section_bytes "$DOC" providers)"
+  WEB_STORED="$(section_bytes "$DOC" web)"
+  expect_page /owner/settings "$CURRENT_LABEL's owner panel"
+  case "$BODY" in *"data-switch=\"$SWITCH_OFF\" data-on=\"0\""*) ;; *) fail "the Settings page does not show $SWITCH_OFF off" ;; esac
+  case "$BODY" in *'ON again if the file says true'*) ;; *) fail "the Settings page does not warn what a rollback does to the switches" ;; esac
+  expect_page /owner/changes "$CURRENT_LABEL's owner panel"
+  case "$BODY" in *'Restore settings from a file made'*) ;; *) fail "the Changes page does not show the restore" ;; esac
+  expect_private_logs
   expect_filter_logged
   stop_worker
   expect_sql "$META_Q" "$CURRENT_META"
@@ -1146,35 +1320,37 @@ sequence() {
   SNAP_SECRETS="$(sql "$SECRETS_Q")"
   case "$SNAP_SECRETS" in '[{"name":"acct:icloud:'*'"name":"acct:'"$PROVIDER_ID"':'*'"name":"tool:'"$WEB_ID"':'*) ;; *) fail "expected the two acct: passwords and the web key: $(clip "$SNAP_SECRETS" 300)" ;; esac
   case "$SNAP_SECRETS$SNAP_REVS" in *"$PROVIDER_PW"* | *"$PANEL_PW"* | *"$WEB_KEY"*) fail "a password or a key is stored in the clear" ;; esac
-  expect_sql "$DRAFTS_Q" "$(draft_used 1)"
   SNAP_DRAFTS="$(sql "$DRAFT_ROWS_Q")"
-  expect_sql "$LOGINS_Q" '[{"key":"imap-logins@a:'"$PROVIDER_ID"'"}]'
   SNAP_WEB="$(sql "$WEB_ROWS_Q")"
   SNAP_AUDIT="$(sql "$WEB_AUDIT_Q")"
-  say "step $STEP: OK (the account is listed and reads with its sealed password, its filter entry hides one message, a draft is charged on the shared limit, iCloud reads with the panel's password; two acct: secrets stored)"
+  say "step $STEP: OK (moved to the panel with nothing changed; $SWITCH_OFF off on the Settings page; an iCloud identity of the panel's that signs in; the panel's time zone; the downloaded file holds no secret and restores to the same settings)"
 
   # --- 4/6: the rollback --------------------------------------------------------------------------------------------------
   STEP="4/6 ($PREVIOUS_LABEL reopens the store: the rollback)"
-  ICLOUD_WITH=deployment
+  ICLOUD_USER="$CONFIG_USER"                      # from here the server accepts the config file's sign-in name only
+  [ "$prev_prov" = 1 ] || ICLOUD_WITH=deployment  # a build without accounts at other providers uses the deployment's password
   start_worker previous-rollback "$PREV" driven
   check_reads
   expect_post /setup/options '{"setupToken":"wrong-token"}' 429 '"error":"locked"'
   mcp_list
-  if [ "$prev_web" = 1 ]; then
-    [ "$BODY" = "$TOOLS_PREV" ] || fail "$PREVIOUS_LABEL's tool list after the rollback differs from its baseline: $(clip "$BODY" 300)"
-  else
-    [ "$BODY" = "$TOOLS_EMPTY" ] || fail "$PREVIOUS_LABEL's tool list after the rollback differs from its baseline: $(clip "$BODY" 300)"
-  fi
+  [ "$BODY" = "$TOOLS_PREV" ] || fail "$PREVIOUS_LABEL's tool list after the rollback differs from its baseline: $(clip "$BODY" 300)"
+  # THE DOCUMENTED LOOSENING: the switch was off only on the panel and the config file says true, so it is on again.
+  for t in $SWITCHED_TOOLS; do listed "$t" || fail "$PREVIOUS_LABEL does not list $t after the rollback: the documents say a switch off only on the panel is ON again"; done
   instructions
   [ "$INSTRUCTIONS" = "$INSTR_PREV" ] || fail "$PREVIOUS_LABEL's instructions after the rollback differ from its baseline"
   mcp_call accounts_list
-  [ "$ANSWER" = "$ACCTS_BASE" ] || fail "$PREVIOUS_LABEL's account list after the rollback differs from its baseline: $(clip "$ANSWER" 400)"
-  mcp_call mail_search '{"folder":"inbox"}'
-  [ "$ANSWER" = "$MAIL_PREV" ] || fail "$PREVIOUS_LABEL's filtered iCloud read with the deployment's secret differs from its baseline: $(clip "$ANSWER" 400)"
+  [ "$ANSWER" = "$ACCTS_PREV" ] || fail "$PREVIOUS_LABEL's account list after the rollback differs from its baseline: $(clip "$ANSWER" 400)"
+  expect_info "$FILE_ADDRESS" "$FILE_ZONE" "$PREVIOUS_LABEL after the rollback (the config file's values)"
+  icloud_read
+  [ "$ANSWER" = "$MAIL_PREV" ] || fail "$PREVIOUS_LABEL's filtered iCloud read with the config file's name differs from its baseline: $(clip "$ANSWER" 400)"
   provider_read
-  expect_refused_account "$PREVIOUS_LABEL's read of the provider account"
-  provider_draft "Refused draft"
-  expect_refused_account "$PREVIOUS_LABEL's draft in the provider account"
+  if [ "$prev_prov" = 1 ]; then
+    [ "$ANSWER" = "$MAIL_PROVIDER" ] || fail "$PREVIOUS_LABEL's provider read after the rollback differs from its baseline: $(clip "$ANSWER" 400)"
+  else
+    expect_refused_account "$PREVIOUS_LABEL's read of the provider account"
+    provider_draft "Refused draft"
+    expect_refused_account "$PREVIOUS_LABEL's draft in the provider account"
+  fi
   if [ "$prev_web" = 1 ]; then
     expect_web_call "$PREVIOUS_LABEL's web call after the rollback"
   else
@@ -1182,61 +1358,59 @@ sequence() {
     case "$BODY" in *matched* | *'"status":200'*) fail "$PREVIOUS_LABEL ran the web tool: $(clip "$BODY" 300)" ;; esac
     case "$BODY" in *'"error"'* | *'"isError":true'*) ;; *) fail "$PREVIOUS_LABEL did not refuse a call of the web tool: $(clip "$BODY" 300)" ;; esac
   fi
-  rpc /__rehearsal/rows '{}'
-  expect_jget settings.rev 2 "$PREVIOUS_LABEL does not read the settings revision after the rollback"
-  PROVIDERS_STORED="$(providers_section_of "$(jget "$BODY" settings.doc)")"
-  case "$PROVIDERS_STORED" in *"$PROVIDER_ID"*) ;; *) fail "$PREVIOUS_LABEL reads no providers section" ;; esac
-  WEB_STORED="$(web_section_of "$(jget "$BODY" settings.doc)")"
+  expect_rev 8 "$PREVIOUS_LABEL after the rollback"
+  [ "$(section_bytes "$DOC" basics)" = "$BASICS_STORED" ] || fail "$PREVIOUS_LABEL reads another basics section"
   open_panel
   paths="$PANEL_PATHS"
   [ "$prev_web" = 0 ] || paths="$paths /owner/web-tools /owner/account?id=icloud"
+  [ "$prev_prov" = 0 ] || paths="$paths /owner/provider-account?id=$PROVIDER_ID"
   for path in $paths; do
     expect_page "$path" "$PREVIOUS_LABEL's owner panel"
     case "$BODY" in *"$PROVIDER_PW"* | *"$PANEL_PW"*) fail "$PREVIOUS_LABEL's page $path shows a password" ;; esac
   done
-  panel_get /owner/accounts
-  case "$BODY" in *"$PROVIDER_LABEL"*) fail "$PREVIOUS_LABEL's Accounts page offers the provider account" ;; esac
+  panel_get /owner/settings
+  [ "$STATUS" = "404" ] || fail "$PREVIOUS_LABEL answered $STATUS for the Settings page it does not have"
+  if [ "$prev_prov" = 0 ]; then
+    panel_get /owner/accounts
+    case "$BODY" in *"$PROVIDER_LABEL"*) fail "$PREVIOUS_LABEL's Accounts page offers the provider account" ;; esac
+  fi
   if [ "$prev_web" = 0 ]; then
     panel_get /owner/web-tools
     [ "$STATUS" = "404" ] || fail "$PREVIOUS_LABEL answered $STATUS for the web tools page it does not have"
   fi
-  expect_private_log
-  expect_private_web_log
-  expect_private_provider_log
+  expect_private_logs
   expect_filter_logged
   stop_worker
   check_rows_intact
   expect_sql "$SECRETS_Q" "$SNAP_SECRETS"
   expect_sql "$CLASSIFY_Q" "$CLASSIFY_ROWS"       # the verdict cache is read back: the model is not asked again
   expect_sql "$DRAFT_ROWS_Q" "$SNAP_DRAFTS"
-  [ "$prev_web" = 1 ] || expect_sql "$WEB_AUDIT_Q" "$SNAP_AUDIT"
-  if [ "$prev_web" = 1 ]; then expect_sql "$WEB_USED_Q" "$(web_used 4)"; else expect_sql "$WEB_ROWS_Q" "$SNAP_WEB"; fi
+  if [ "$prev_web" = 1 ]; then expect_sql "$WEB_USED_Q" "$(web_used 4)"; else expect_sql "$WEB_ROWS_Q" "$SNAP_WEB"; expect_sql "$WEB_AUDIT_Q" "$SNAP_AUDIT"; fi
   SNAP_WEB="$(sql "$WEB_ROWS_Q")"
   SNAP_AUDIT="$(sql "$WEB_AUDIT_Q")"
-  say "step $STEP: OK (tools, instructions, account list and filtered iCloud read are the baseline; the provider account is not offered and a call naming it is refused; iCloud works with the deployment's secret; the panel's pages answer 200; revision, sealed values and draft counters are byte-identical)"
+  say "step $STEP: OK (tools, instructions, account list, address, time zone and filtered iCloud read are the baseline; iCloud signs in with the config file's name; revision, sections, sealed values and draft counters are byte-identical; the panel's pages answer 200)"
+  report "LOOSER after the rollback, as documented: $SWITCH_OFF was switched off only on the panel and the config file says true, so it is ON again for $PREVIOUS_LABEL ($SWITCHED_TOOLS are listed). To keep something off after a rollback, also set it to false in the config file, or use the switches on the iCloud page and on each account's page."
 
   # --- 5/6: the previous code CHANGES the settings ------------------------------------------------------------------------
   STEP="5/6 ($PREVIOUS_LABEL edits the settings)"
   start_worker previous-edit "$PREV" driven
   rpc /__rehearsal/edit "{\"apply\":true,\"edit\":{\"kind\":\"tool.set\",\"base\":\"$TOOL_HIDDEN\",\"hidden\":true}}"
   expect_jget direction narrow "$PREVIOUS_LABEL's own change (hide $TOOL_HIDDEN)"
-  expect_jget result.rev 3 "$PREVIOUS_LABEL could not apply a change over a document with a providers section"
+  expect_jget result.rev 9 "$PREVIOUS_LABEL could not apply a change over a document with a basics section"
   mcp_list
-  TOOLS_EDITED="$BODY"
-  case " $(tool_names "$TOOLS_EDITED") " in *" $TOOL_HIDDEN "*) fail "$PREVIOUS_LABEL's change did not apply: $(tool_names "$TOOLS_EDITED")" ;; esac
-  rpc /__rehearsal/rows '{}'
-  [ "$(providers_section_of "$(jget "$BODY" settings.doc)")" = "$PROVIDERS_STORED" ] || fail "$PREVIOUS_LABEL's change did not keep the providers section byte for byte"
-  [ "$(web_section_of "$(jget "$BODY" settings.doc)")" = "$WEB_STORED" ] || fail "$PREVIOUS_LABEL's change did not keep the web section"
-  rpc /__rehearsal/edit '{"edit":{"kind":"undo","rev":2}}'
-  expect_jget direction widen "$PREVIOUS_LABEL's plan of an undo that would remove the providers section"
+  if listed "$TOOL_HIDDEN"; then fail "$PREVIOUS_LABEL's change did not apply: $(tool_names "$BODY")"; fi
+  stored_doc
+  [ "$(section_bytes "$DOC" basics)" = "$BASICS_STORED" ] || fail "$PREVIOUS_LABEL's change did not keep the basics section byte for byte"
+  [ "$(section_bytes "$DOC" providers)" = "$PROVIDERS_STORED" ] || fail "$PREVIOUS_LABEL's change did not keep the providers section byte for byte"
+  [ "$(section_bytes "$DOC" web)" = "$WEB_STORED" ] || fail "$PREVIOUS_LABEL's change did not keep the web section"
+  rpc /__rehearsal/edit '{"edit":{"kind":"undo","rev":3}}'
+  expect_jget direction widen "$PREVIOUS_LABEL's plan of an undo that would drop the basics section"
   rpc /__rehearsal/forget '{}'
   expect_jget deleted 0 "$PREVIOUS_LABEL's 'forget unused secrets'"
   open_panel
   expect_page /owner/changes "$PREVIOUS_LABEL's owner panel after its change"
   expect_page /owner/tools "$PREVIOUS_LABEL's owner panel after its change"
-  expect_private_log
-  expect_private_web_log
-  expect_private_provider_log
+  expect_private_logs
   stop_worker
   expect_sql "$SECRETS_Q" "$SNAP_SECRETS"
   expect_sql "$DRAFT_ROWS_Q" "$SNAP_DRAFTS"
@@ -1244,42 +1418,43 @@ sequence() {
   expect_sql "$WEB_AUDIT_Q" "$SNAP_AUDIT"
   expect_sql "$SCHEMA_Q" "$SNAP_SCHEMA"
   SNAP_REVS="$(sql "$REVS_Q")"
-  say "step $STEP: OK (its own planner and apply hid $TOOL_HIDDEN and kept the providers section byte for byte; an undo that would drop it is judged widening; no secret was forgotten)"
+  say "step $STEP: OK (its own planner and apply hid $TOOL_HIDDEN and kept basics byte for byte; an undo that would drop it is judged widening; no secret was forgotten)"
 
   # --- 6/6: roll forward again --------------------------------------------------------------------------------------------
   STEP="6/6 ($CURRENT_LABEL reopens the store: roll forward again)"
   ICLOUD_WITH=panel
+  ICLOUD_USER="$PANEL_MAIL_USER"
   start_worker current-again "$CURRENT_TREE" driven
   check_reads
   mcp_list
-  [ "$(tool_names "$BODY")" = "$(without_word "$(tool_names "$TOOLS_NEW")" "$TOOL_HIDDEN")" ] || fail "$CURRENT_LABEL's tool list after the rollback: $(tool_names "$BODY")"
+  [ "$(tool_names "$BODY")" = "$(without_word "$(tool_names "$TOOLS_S5B")" "$TOOL_HIDDEN")" ] || fail "$CURRENT_LABEL's tool list after the rollback: $(tool_names "$BODY")"
+  for t in $SWITCHED_TOOLS; do if listed "$t"; then fail "$CURRENT_LABEL lists $t: the switch is not off again"; fi; done
+  expect_info "$PANEL_ADDRESS" "$PANEL_ZONE" "$CURRENT_LABEL after the roll-forward (the panel's values)"
   mcp_call accounts_list
   [ "$ANSWER" = "$ACCTS_NEW" ] || fail "$CURRENT_LABEL's account list after the rollback differs from step 3: $(clip "$ANSWER" 400)"
+  icloud_read
+  [ "$ANSWER" = "$MAIL_PANEL" ] || fail "$CURRENT_LABEL's iCloud read with the panel's name differs from step 3: $(clip "$ANSWER" 400)"
   provider_read
   [ "$ANSWER" = "$MAIL_PROVIDER" ] || fail "$CURRENT_LABEL's provider read after the rollback differs from step 3: $(clip "$ANSWER" 400)"
-  icloud_read
-  expect_filtered_mail "$CURRENT_LABEL's iCloud read with the panel's password after the rollback"
-  provider_draft "Second draft"
-  expect_ok "$CURRENT_LABEL's second draft"
+  provider_draft "A draft after the rollback"
+  expect_ok "$CURRENT_LABEL's draft"
   expect_web_call "$CURRENT_LABEL's web call after the roll-forward"
+  expect_rev 9 "$CURRENT_LABEL after the roll-forward"
+  [ "$(section_bytes "$DOC" basics)" = "$BASICS_STORED" ] || fail "the basics section changed"
   open_panel
-  expect_page /owner/accounts "$CURRENT_LABEL's owner panel"
-  case "$BODY" in *"$PROVIDER_LABEL"*) ;; *) fail "$CURRENT_LABEL's Accounts page does not list the provider account" ;; esac
+  expect_page /owner/settings "$CURRENT_LABEL's owner panel"
+  case "$BODY" in *"data-switch=\"$SWITCH_OFF\" data-on=\"0\""*) ;; *) fail "the Settings page does not show $SWITCH_OFF off" ;; esac
   expect_page "/owner/provider-account?id=$PROVIDER_ID" "$CURRENT_LABEL's owner panel"
   case "$BODY" in *'data-password="stored"'*) ;; *) fail "$CURRENT_LABEL's account page does not say the password is stored" ;; esac
-  panel_get '/owner/account?id=icloud'
-  case "$BODY" in *'data-source="panel"'*) ;; *) fail "$CURRENT_LABEL's iCloud page does not say the panel's password is in use again" ;; esac
-  expect_private_log
-  expect_private_web_log
-  expect_private_provider_log
+  expect_private_logs
   expect_filter_logged
   stop_worker
   check_rows_intact
   expect_sql "$SECRETS_Q" "$SNAP_SECRETS"
   expect_sql "$CLASSIFY_Q" "$CLASSIFY_ROWS"
-  expect_sql "$DRAFTS_Q" "$(draft_used 2)"
+  expect_sql "$DRAFTS_Q" "$(draft_used 1)"
   if [ "$prev_web" = 1 ]; then expect_sql "$WEB_USED_Q" "$(web_used 5)"; else expect_sql "$WEB_USED_Q" "$(web_used 2)"; fi
-  say "step $STEP: OK (the account is back and the same sealed password opens, the panel's iCloud password applies again, the shared draft counter goes on from 1 to 2, the web tools and their counters are there)"
+  say "step $STEP: OK (the panel's values apply again: $SWITCH_OFF off, the panel's identity and time zone; the accounts, the sealed values and the counters are there)"
 
   STEP="end"
   if [ "$HAD_DOT_WRANGLER" = 0 ] && [ -e "$ROOT/.wrangler" ]; then fail "wrangler created $ROOT/.wrangler"; fi

@@ -7020,11 +7020,94 @@ Each is real in the code as built.
 
 ### C§33.8 Decisions, what exists after, rollback
 
-**Decisions.** Appendix A decisions 168 to 191 (D§20.6); the new requirements are SEC-153 to SEC-168. **Exists after S5a:** everything above. **Next** is S5b (settings download and restore; the remaining iCloud settings move from the config file to the panel). **Rollback** is one step: to S4 (`ecf4664`) if S4 went live first, else to F1 (`40dfa6b`), and S4's web tools go with it. Either older version ignores the `providers` section on read, keeps it and the `acct:` passwords word for word on every edit, and neither lists nor deletes them; an undo that would remove the section is judged widening. **Provider accounts disappear from Claude, which only narrows what Claude can do, and iCloud uses the deployment secret `APPLE_APP_PASSWORD` again** (none set: iCloud is off). Two hazards are in DEPLOY.md section 33: an account id reused while rolled back drops the provider account after rolling forward, and an old app-specific password revoked at Apple stops iCloud while rolled back.
+**Decisions.** Appendix A decisions 168 to 191 (D§20.6); the new requirements are SEC-153 to SEC-168. **Exists after S5a:** everything above. **Next** is S5b (settings download and restore; the remaining iCloud settings move from the config file to the panel). *(2026-12-31: S5b is built, C§34.)* **Rollback** is one step: to S4 (`ecf4664`) if S4 went live first, else to F1 (`40dfa6b`), and S4's web tools go with it. Either older version ignores the `providers` section on read, keeps it and the `acct:` passwords word for word on every edit, and neither lists nor deletes them; an undo that would remove the section is judged widening. **Provider accounts disappear from Claude, which only narrows what Claude can do, and iCloud uses the deployment secret `APPLE_APP_PASSWORD` again** (none set: iCloud is off). Two hazards are in DEPLOY.md section 33: an account id reused while rolled back drops the provider account after rolling forward, and an old app-specific password revoked at Apple stops iCloud while rolled back.
 
 ### C§33.9 Corrections to the sections above
 
 Dated pointers sit where a statement became untrue: C§24.2 (the generic `carddav` connector has accounts), C§26.5 (a shared cap is counted once), C§32.7 (the cause of the CalDAV and CardDAV integration failures is repaired) and C§32.9 (the next step). C§13's and C§16's generic connector settings are what a panel account is turned into; a panel account is not written in the config file.
+
+## C§34 Amendments from the S5b build (settings download and restore, and the iCloud settings on the panel)
+
+S5b is the second step of S5 and the last step of Run 2 (GATEWAY-DESIGN §20.7, decisions 192 onward; GATEWAY-SECURITY.md SEC-169 to SEC-183; the owner's steps are DEPLOY.md section 34). It is built on S5a (`67a5f00`). The panel gains an eleventh page, **Settings**, and new boxes on the iCloud page: the address, sign-in names, folder names, mail connections, the time zone and seven switches for every account can be set there, and all settings can be downloaded as a file and restored. **Schema v6 is unchanged, no Durable Object method is added, and there is no new variable, binding or deployment secret.** New: a ninth settings section, `basics`; the settings file; the Settings page and its routes.
+
+### C§34.1 What changes for an MCP client
+
+**Nothing while nothing is stored on the panel.** The tool list, the server instructions and every request to iCloud are byte for byte what they were. The one log change: the owner's `owner_settings` line now carries a `count` of the changed paths, lists at most 50 of them (it was 32), and a path name may contain a dot (`basics/switches/mail.send`).
+
+Once settings are stored:
+
+- **A kind switched off on the Settings page does what the config file's switch for it does, for every account** (iCloud, Google, Microsoft and the other providers): its tools **leave the tool list**, and calling one answers the protocol's unknown-tool "not found" error, not `disabled`, with no server contacted. A switch is a ceiling: an account's own switches only narrow it further. Web tools are not governed by these switches. A switch that the config file holds off shows "Held off by the config file" on the Settings page, with no button to switch it on.
+- **A time zone set on the panel applies to every account's calendar calls and to `account_info`.** Daily counters stay UTC.
+- **With an iCloud identity set on the panel**, the From address of mail, the organizer of events and the outgoing-mail (SMTP) sign-in use the panel address; IMAP and calendars and contacts each sign in with their own name (the address when none is given). Further own addresses count as the owner **in calendar invitations only**: an event may include them without the send list. Sending mail from one of them is not offered. The mail filter belongs to the account `icloud`, not to an address, so it stays in force over a new address.
+- **A restored account or web tool whose password, key, client secret or sign-in is not on this deployment refuses until it is typed or signed in**, with the answers that already exist for a missing one: an account at another provider, and iCloud when the file says it had a password of the panel's, answer `disabled` / `account_password_missing` with no server contacted; a web tool stays listed and answers `disabled` / `web_key_missing`. The restore's check page and the Settings page's **Still needed** name each one, a provider app's client secret included.
+
+### C§34.2 The `basics` section and its edits
+
+`basics` = `{minReader: 1, items: {icloud: {address, mailUser|null, calendarUser|null, aliases} | null, folders: {<role>: name} | null, connections: 1|2|3 | null, timeZone: string | null, switches: {<switch>: boolean}}}`, at most 8 KiB, counted in the budget group `settings`. The switches are `mail.read`, `mail.write`, `mail.send`, `calendar.read`, `calendar.write`, `contacts.read` and `contacts.write`. A `null` member, or an absent switch, means "as the config file says"; `folders: {}` means every folder is found by itself. An unreadable section switches all seven off (D§20.7). The planner's edits are `basics.icloud`, `basics.folders`, `basics.connections`, `basics.timeZone`, `basics.switch`, `basics.copy` and `restore`. New problem codes: `basics_invalid{field, reason}`, `basics_dropped` (a time zone this runtime does not know) and `restore_invalid{field, reason}`.
+
+### C§34.3 The panel routes
+
+`GET /owner/settings`, `GET /owner/settings/download`, `POST /owner/settings/restore` (the upload, for checking; it stores nothing) and `POST /owner/settings/restore/apply`. `POST /owner/provider-account/check` also accepts `id=icloud`. The new forms `basics-icloud`, `basics-folders`, `basics-connections`, `basics-timezone`, `basics-switch`, `basics-file` (one value back to the config file's) and `basics-copy` go through the existing plan, check page and apply routes of C§29.5. The two restore routes take `multipart/form-data` of at most 1,638,400 bytes (the file limit plus 64 KiB); every other owner request keeps its limit, and the ordinary settings routes accept no restore. The passkey rule is SEC-174 and the table after it (GATEWAY-SECURITY.md).
+
+**Refusals.** A refused restore answers HTTP 422 with the Settings page, which says "Nothing was changed." and gives the reason in a sentence; nothing from the file is echoed but codes, known section names and ids of the expected form. So are answered, among others, a file that is not JSON, one made by a newer version, one with settings this version does not know and one that names a stored secret. When the file carried from the check page to the confirm step is not the one that was checked (and the stored settings have not changed), nothing is saved and a new check page says so. The download answers 403 to a cross-site, same-site or foreign-origin request, and redirects to sign-in without a session.
+
+### C§34.4 The settings file
+
+`pyramid-settings-YYYY-MM-DD.json`, UTF-8, indented JSON, at most 1.5 MiB (1,572,864 bytes).
+
+| Member | What it is |
+|---|---|
+| `format` | `"pyramid-settings"` |
+| `version` | `1`. A file of a higher version is refused. |
+| `about` | one fixed sentence for a reader; ignored on restore |
+| `exportedAt` | when the file was made (ISO time, UTC) |
+| `from` | `{hostname, revision}`: the gateway that made it and its newest change then |
+| `covers` | the names of the sections the file speaks for: `apps`, `accounts`, `icloud`, `policy`, `tools`, `mailFilter`, `web`, `providers`, `basics` |
+| `sections` | each set section's items by name, without any secret's name; in `providers`, `icloudPassword` is `true` or `false` |
+| `needs` | a list of `{kind, id, label}`: what has a password, key, client secret or sign-in here (`app-secret`, `web-key`, `account-password`, `icloud-password`, `sign-in`); for a reader, ignored on restore |
+| `mark` | 64 hexadecimal characters, or `null` (no usable `LINKED_TOKEN_KEY`) |
+
+`format`, `version`, `exportedAt`, `from`, `covers` and `sections` are required; `about`, `needs` and `mark` are optional; any other member refuses the file.
+
+**The meaning of `covers`:** a covered section that is missing from `sections` means "not set", and a restore **removes** it. A section that is not covered stays as it is. A download covers every section this version knows, except one it cannot read (and the sign-in accounts when their apps cannot be read).
+
+A file from a deployment with a different sealing key (`LINKED_TOKEN_KEY`), or one changed since it was made, can be restored, but its check page says "This file was not made by this Pyramid, or was changed since. Check every line below before you confirm."
+
+**Never in the file:** passwords, keys, client secrets, sign-ins and tokens, any stored secret's name, passkeys, Claude's OAuth client, deployment secrets and variables, daily counters, the activity log, backups, the kill switch, and where `remove` sends mail. A key typed as a fixed header, query or body value of a web tool, instead of in its key field, **is** in the file.
+
+### C§34.5 Proof
+
+`test/unit/settings/{basics-doc,basics-plan,transfer,restore-plan}.test.ts`, `test/unit/core/basics-config.test.ts` (with the property that `applyBasics` equals `parseConfig`), `test/unit/gateway/icloud-identity.test.ts`, `test/unit/auth/{settings-form,settings-pages,restore-view,owner-settings}.test.ts`, `test/security/settings-file-leak.test.ts`, `test/e2e/settings-restore.test.ts`, the scan rules, the owner browser check and the rollback rehearsal. The equivalence recordings, `tools/list` and the instructions did not move.
+
+**The rollback rehearsal** (`test/e2e/rollback-rehearsal.sh`, real Worker builds on one persisted store) pairs S5a (`67a5f00`) with S5b by default, which is what `deploy:checked` runs; `REHEARSAL_STACKED=ecf4664` puts S4 and `REHEARSAL_STACKED=40dfa6b` puts F1 in S5a's place. Six steps: (1) the older version stores its own data (F1: a mail filter; S4: also two web tools and one sealed key; S5a: also an account at another provider and its password, the panel's iCloud password and a shared drafts limit); (2) S5b with nothing saved is identical in tools, instructions, accounts, a mail read, address, time zone, rows and schema; (3) S5b stores what the older version could not, moves the settings to the panel (nothing changes), switches `contacts.write` off on the Settings page, sets an iCloud identity and a time zone that differ from the file's, downloads the file, changes the zone and restores the file, and the stored settings equal the downloaded ones; (4) rollback: the older version answers as its baseline, iCloud signs in with the config file's name, `contacts.write` is **on** again, `basics`, the other sections, sealed values and counters are unchanged, and the panel's pages load; (5) the older version edits another setting: `basics` is kept byte for byte, an undo that would drop it is judged widening, "forget unused secrets" deletes nothing and the mail filter still applies; (6) S5b again: the switch is off, the identity and zone are the panel's, counters continue. What needs the passkey is stored there with the tree's own planner; the passkey ceremony, calendar and contacts sign-ins are covered by the other suites. A pass ends with `rehearsal: OK — S5a -> S5b -> S5a -> S5b on one persisted store (67a5f00 -> <tree>)` (stacked: `the older build ecf4664` or `40dfa6b` in place of `S5a`) and prints `rehearsal: REPORT: LOOSER after the rollback, as documented: …` for the switch that is on again.
+
+**Proof results: see the commit message.** No real provider has been contacted by the build or its tests.
+
+### C§34.6 Limits
+
+Each is real in the code as built.
+
+- **After a rollback the config file's switches and names apply again.** A switch turned off only on the panel is **on** again if the file says `true`; address, sign-in names, folder names, connections and time zone come from the file.
+- **A hand-made request can store "on" for a switch the config file holds off** (with the passkey; the page offers no button). It has no effect while the file holds it off, and would apply if that config line were later removed.
+- **With a panel identity in use, the config file's own address can be added as a second Apple Account.** After a rollback, or a later change of the file, one mailbox is then two accounts.
+- **Mail filter entries belong to an account id.** A file that replaces account `work` by `work-2` for the same mailbox puts it under the settings for all accounts (the check page shows one account removed and one added).
+- **A key typed as a fixed header, query or body value of a web tool is in the download.**
+- **The tenant of a Microsoft app is not part of what its stored client secret is bound to** (the app id and client id are; its use also needs the same provider).
+- **If the settings store fails within 60 seconds of another instance of the Worker saving the first `basics` section, that instance still uses the file's switches.**
+- **A download that holds a second Apple Account which has since become the deployment's own mailbox is refused on restore.**
+- **A stored settings group already over its size limit can be downloaded but not restored.**
+- **The web tools' test box is not governed by the seven switches.**
+- **A removed preset appears in the changed lines of the check page, not under "What is removed or tightened".**
+- **A refused mail filter rule in a file gets a general message** that does not name the rule.
+- **Not in this step:** restoring only parts of a file, merging, scheduled or automatic downloads, encrypted files or secrets in a file, sending from an alias, a time zone per account, moving sign-ins to another deployment.
+
+### C§34.7 Decisions, what exists after, rollback
+
+**Decisions.** Appendix A decisions 192 onward (D§20.7); the new requirements are SEC-169 to SEC-183. **Exists after S5b:** everything above; Run 2 is complete (D§20.1). **Rollback** is one step, to the version that was live before: S5a (`67a5f00`), or, if S5a was not deployed on its own, S4 (`ecf4664`) or F1 (`40dfa6b`). Every older version ignores the `basics` section on read, keeps it word for word on every edit, reads the config file's values again, and judges an undo that would remove it as needing the passkey. Sections a restore wrote are ordinary sections, which an older version reads as far as it knows them. DEPLOY.md section 34 has the caution about the switches.
+
+### C§34.8 Corrections to the sections above
+
+A dated pointer sits at C§33.8 (the next step is built). Where an earlier section says that an iCloud address, sign-in name, folder name, the time zone or a `CAP_` switch is set only in the config file, this section amends it: the panel may hold them, and the file's value is the fall-back (a file "off" still wins).
 
 ## Appendix: the paper tests, and what is still open
 

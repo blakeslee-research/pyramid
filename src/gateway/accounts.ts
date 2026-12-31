@@ -55,6 +55,10 @@ export interface SessionAccount {
   /** S5a: the generic IMAP connector's accounts: a role no flag tells is looked up in the wider name table
    *  (src/protocols/imap/folders.ts). Absent for iCloud's connector, the deployment's account and a further one alike. */
   readonly wideFolderNames?: true;
+  /** S5b: what `icloud`'s cached folder list starts with when its sign-in name comes from the panel (`basics:<name>` and a line
+   *  feed), so a list read under another name is a miss (R13). Absent (the property is then not set at all): the config file's
+   *  name, and the cached value as before. */
+  readonly cacheMark?: string;
   /**
    * Whether a write session may ever be needed: a mail write or send family is effective (sends append the Sent copy,
    * and the send fallback saves a draft). The binding policy's read-only switch is checked separately by the session
@@ -91,6 +95,7 @@ function bindingSessionAccount(cfg: Config, mail: MailConfig, b: GatewayBinding)
     ...(cfg.icloudLogin != null ? { login: cfg.icloudLogin } : {}),
     maxLeases: max,
     overrides: overrides as Readonly<Partial<Record<MailboxRole, string>>>,
+    ...((cfg.icloudIdentity ?? null) !== null ? { cacheMark: `basics:${b.username}\n` } : {}),
     writable: e['mail.write'] === true || e['mail.send'] === true,
   });
 }

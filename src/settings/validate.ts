@@ -32,9 +32,14 @@
 // shell or a bound of the section that fails makes it unreadable: FAIL_CLOSED.providers and one
 // `settings_section_unreadable{section:'providers'}`. One bad account, one whose id a stored sign-in account has (a dropped one
 // included), or two at one mailbox are dropped on their own (`provider_account_dropped{account, field, reason}`).
+// S5b, the `basics` section (src/settings/basics-doc.ts): missing is null (the config file's values); a shell, a member, a bound or
+// `minReader` > 1 that fails makes the WHOLE section unreadable: FAIL_CLOSED.basics (all seven switches off for every account)
+// and one `settings_section_unreadable{section:'basics'}`. Only a time zone this runtime does not know is dropped on its own
+// (`basics_dropped{field:'timeZone'}`): the file's zone applies.
 // The only gateway module this file imports is src/gateway/tool-catalog.ts, and only its function presetProblem, called
 // at validation time, never at load (the catalogue reads the tool specs lazily).
 import { presetProblem } from '../gateway/tool-catalog';
+import { parseBasicsSection } from './basics-doc';
 import { canonicalJson, utf8Bytes } from './canonical';
 import {
   ALL_FAIL_CLOSED_VIEW, ALL_SECTION_NAMES, AccountSwitchesZ, AppIdZ, CODE_SETTINGS_VERSION, EMPTY_VIEW, FAIL_CLOSED, MAX_ACCOUNTS, MAX_APPS,
@@ -95,6 +100,7 @@ export function failClosedFor(present: Iterable<SectionName>, cause: 'section' |
     mailFilter: p.has('mailFilter') ? (cause === 'settings' ? UNREADABLE_SETTINGS : FAIL_CLOSED.mailFilter) : null,
     web: p.has('web') ? FAIL_CLOSED.web : null,
     providers: p.has('providers') ? FAIL_CLOSED.providers : null,
+    basics: p.has('basics') ? FAIL_CLOSED.basics : null,
   });
 }
 
@@ -327,9 +333,17 @@ export function validateDoc(raw: unknown): ValidatedDoc {
       providers = parsed ?? FAIL_CLOSED.providers;
     }
 
+    let basics: SettingsView['basics'] = null;
+    const basicsItems = itemsOf('basics');
+    if (basicsItems !== undefined) {
+      const parsed = basicsItems === null ? null : parseBasicsSection(sections.basics, basicsItems, problems);
+      if (parsed === null && basicsItems !== null) unreadable('basics');
+      basics = parsed ?? FAIL_CLOSED.basics;
+    }
+
     const view: SettingsView = apps === null && accounts === null && icloud === null && policy === null && tools === null && mailFilter === null
-      && web === null && providers === null
-      ? EMPTY_VIEW : deepFreeze({ apps, accounts, icloud, policy, tools, mailFilter, web, providers });
+      && web === null && providers === null && basics === null
+      ? EMPTY_VIEW : deepFreeze({ apps, accounts, icloud, policy, tools, mailFilter, web, providers, basics });
     return { doc: deepFreeze(raw as unknown as PanelDoc), view, problems: Object.freeze(problems), present };
   } catch {
     return invalidDoc();

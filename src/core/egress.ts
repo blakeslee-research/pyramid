@@ -3,6 +3,7 @@
 // again before any socket or request. No env var can change either. `impl` (tests only) replaces just the final I/O call;
 // every validation below always runs.
 import { connect as socketConnect } from 'cloudflare:sockets';
+import { normalizeAddress } from './address';
 import type { Config } from './config';
 import { htmlToSafeFullText, sanitizeBodyText } from './content';
 import type { Env } from './env';
@@ -48,6 +49,13 @@ export interface DavHttpRequest {
    * and the Worker secret, exactly as before.
    */
   login?: PasswordOwner;
+  /**
+   * S5b: iCloud's sign-in name when the owner set it on the panel (icloudUserOf in ./config). The egress is built before the
+   * settings are read, so the Config it holds knows only the config file's name. A normalized address, and only for iCloud itself:
+   * without a `login`, or with the panel's iCloud login; anything else is a bare internal and nothing is sent. It never changes
+   * where a request may go or which password it carries. Absent (the property is then not set at all): the config file's name.
+   */
+  icloudUser?: string;
 }
 export interface DavHttpResponse { status: number; headers: Headers; body: string; finalUrl: string }
 
@@ -332,18 +340,24 @@ function buildEgress(env: Env, cfg: Config, impl?: EgressImpl): Egress {
   const connectImpl: ConnectFn = impl?.connect ?? defaultConnect;
   const fetchImpl: typeof fetch = impl?.fetch ?? ((input, init) => fetch(input, init));
 
-  /** The Basic value per login object: read (and opened) once per egress, which lives for one request; a failed read is not
-   *  kept. */
-  const basics = new WeakMap<PasswordOwner, Promise<string | null>>();
-  function loginBasic(login: PasswordOwner): Promise<string | null> {
-    const hit = basics.get(login);
-    if (hit !== undefined) return hit;
-    // The account's own user name; only the panel's iCloud login has none, its user name being the deployment's.
-    const user = login.endpoints.user !== '' ? login.endpoints.user : cfg.dav?.user ?? null;
+  /** The Basic value per login object and user name: read (and opened) once per egress, which lives for one request; a failed
+   *  read is not kept. */
+  const basics = new WeakMap<PasswordOwner, Map<string, Promise<string | null>>>();
+  function loginBasic(login: PasswordOwner, icloudUser: string | undefined): Promise<string | null> {
+    // The account's own user name; only the panel's iCloud login has none: its user name is the panel's (icloudUser, S5b) or the
+    // config file's.
+    const user = login.endpoints.user !== '' ? login.endpoints.user : icloudUser ?? cfg.dav?.user ?? null;
     if (user === null) throw new BridgeError('disabled');
+    let per = basics.get(login);
+    if (per === undefined) {
+      per = new Map();
+      basics.set(login, per);
+    }
+    const hit = per.get(user);
+    if (hit !== undefined) return hit;
     const read = accountBasic(env, login, user);
-    basics.set(login, read);
-    read.catch(() => { basics.delete(login); });
+    per.set(user, read);
+    read.catch(() => { basics.get(login)?.delete(user); });
     return read;
   }
 
@@ -392,6 +406,11 @@ function buildEgress(env: Env, cfg: Config, impl?: EgressImpl): Egress {
     }
     if (req.body !== undefined && typeof req.body !== 'string') throw new BridgeError('internal');
     const login = req.login;
+    const icloudUser = req.icloudUser;
+    if (icloudUser !== undefined && (typeof icloudUser !== 'string' || normalizeAddress(icloudUser) !== icloudUser
+      || (login !== undefined && (login.account !== 'icloud' || login.endpoints.user !== '')))) {
+      throw new BridgeError('internal');
+    }
     // The hosts of THIS request, for its URL and for every redirect: the login's own, or iCloud's pin without one.
     const hostAllowed = (host: string): boolean => (login === undefined ? DAV_HOST_RE.test(host) : loginDavHost(login, req.service, host, cfg.hostname));
     let url = validateDavUrl(req.url, hostAllowed);
@@ -412,12 +431,13 @@ function buildEgress(env: Env, cfg: Config, impl?: EgressImpl): Egress {
     // 2. Only after validation: credentials and the fixed User-Agent.
     let authorization: string | null;
     if (login === undefined) {
-      if (cfg.dav === null) throw new BridgeError('disabled');
-      authorization = basicAuthorization(env, cfg.dav.user, 'APPLE_APP_PASSWORD');
+      const user = icloudUser ?? cfg.dav?.user;
+      if (user === undefined) throw new BridgeError('disabled');
+      authorization = basicAuthorization(env, user, 'APPLE_APP_PASSWORD');
       if (authorization === null) throw new BridgeError('disabled');
     } else {
       // The password of the SAME object whose hosts were just checked. Missing or unopenable: refused, never another password.
-      authorization = await loginBasic(login);
+      authorization = await loginBasic(login, icloudUser);
       if (authorization === null) throw new BridgeError('disabled', { reason: 'account_password_missing' });
     }
     headers.set('Authorization', authorization);

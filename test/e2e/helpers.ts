@@ -35,8 +35,8 @@ import { testEnv, TEST_PASSWORD } from '../fakes/test-deps';
 import { APPLE_INVITATION, PLAIN, PLAIN_WITH_EMAIL_ALARM, WEEKLY_DST } from '../fixtures/ical/events';
 import { APPLE_CARD, BRIDGE_CARD } from '../fixtures/vcard/cards';
 import {
-  ANTHROPIC_IP, approveFlow, Browser, confirmChange, connectedOwner, exchangeCode, formFieldsFor, ownerHtml, planChange, SETUP_TOKEN, unescapeHtml,
-  type Harness as AuthHarness, type Owner, type PlanPage, type Tokens,
+  actionTokenFrom, ANTHROPIC_IP, approveFlow, Browser, confirmChange, connectedOwner, csrfFrom, exchangeCode, formFieldsFor, OWNER_IP, ownerHtml,
+  planChange, SETUP_TOKEN, unescapeHtml, type Harness as AuthHarness, type Owner, type PlanPage, type Tokens,
 } from '../unit/auth/helpers';
 import { GmailServer } from './providers/gmail-server';
 import { GraphServer } from './providers/graph-server';
@@ -798,4 +798,55 @@ export function webTextArg(key: string, description: string, over: { required?: 
 /** Switches a web tool on or off; switching off asks no passkey. */
 export async function switchWebTool(owner: Owner, id: string, on: boolean): Promise<{ plan: PlanPage; res: Response }> {
   return applyEdit(owner, `/owner/web-tool?id=${id}`, { edit: 'web-switch', id, on: on ? '1' : '0' });
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S5b: the settings file, downloaded and restored as the owner's browser does it
+
+/** GET /owner/settings/download with the owner's cookie; `headers` adds what a browser would send with it. */
+export async function downloadSettings(owner: Owner, headers: Record<string, string> = {}): Promise<Response> {
+  return owner.browser.get('/owner/settings/download', headers);
+}
+
+/** A multipart form as a browser posts it: text fields, and optionally a chosen file. */
+export async function postMultipart(w: World, owner: Owner, path: string, fields: Record<string, string>, file?: string): Promise<Response> {
+  const form = new FormData();
+  for (const [k, v] of Object.entries(fields)) form.append(k, v);
+  if (file !== undefined) form.append('file', new Blob([file]), 'settings.json');
+  const headers = new Headers({ Origin: ORIGIN });
+  if (owner.browser.cookies.size > 0) headers.set('Cookie', owner.browser.cookieHeader());
+  const res = await w.send(new Request(ORIGIN + path, { method: 'POST', headers, body: form }), { ip: OWNER_IP });
+  owner.browser.absorb(res);
+  return res;
+}
+
+export interface RestorePage {
+  res: Response; html: string;
+  /** The confirm form's hidden fields, the file among them. Empty when the answer is not a check page. */
+  fields: Record<string, string>;
+  stepUp: PlanPage['stepUp'];
+}
+
+export async function readRestorePage(res: Response): Promise<RestorePage> {
+  const html = await res.text();
+  const form = /<form method="post" action="\/owner\/settings\/restore\/apply" enctype="multipart\/form-data" id="confirm-change"([^>]*)>([\s\S]*?)<\/form>/.exec(html);
+  const fields: Record<string, string> = {};
+  for (const m of (form?.[2] ?? '').matchAll(/<input type="hidden" name="([^"]*)" value="([^"]*)">/g)) fields[unescapeHtml(m[1] ?? '')] = unescapeHtml(m[2] ?? '');
+  const attr = /data-stepup="([^"]*)"/.exec(form?.[1] ?? '')?.[1];
+  return { res, html, fields, stepUp: attr === undefined ? null : JSON.parse(unescapeHtml(attr)) as PlanPage['stepUp'] };
+}
+
+/** Uploads `file` on the Settings page ("Check this file"). */
+export async function uploadSettings(w: World, owner: Owner, file: string): Promise<RestorePage> {
+  const html = await ownerHtml(owner.browser, '/owner/settings');
+  return readRestorePage(await postMultipart(w, owner, '/owner/settings/restore', { csrf: csrfFrom(html), at: actionTokenFrom(html) }, file));
+}
+
+/** "Confirm with passkey and restore". `passkey: false` posts the form without the answer; `file` swaps the carried file. */
+export async function confirmRestore(w: World, owner: Owner, p: RestorePage, o: { passkey?: boolean; file?: string } = {}): Promise<Response> {
+  const fields: Record<string, string> = { ...p.fields, ...(o.file !== undefined ? { file: o.file } : {}) };
+  if (o.passkey !== false && p.stepUp !== null) {
+    fields.stepup = JSON.stringify({ challenge: p.stepUp.challenge, assertion: await owner.auth.assert(p.stepUp) });
+  }
+  return postMultipart(w, owner, '/owner/settings/restore/apply', fields);
 }

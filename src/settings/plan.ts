@@ -63,10 +63,19 @@
 // accounts), and by providersNarrower on the stored section, which also catches an account that wakes because another one was
 // removed. EVERY CHANGE WITH A SECRET (S2's client secret, S4's key, S5a's passwords) is refused in planChange with
 // `sealing_key_missing` when LINKED_TOKEN_KEY is missing or too weak: nothing is saved, and the owner is told in words.
+// THE BASICS SECTION (S5b). The `basics.*` edits (src/settings/basics-plan.ts applies them). The classifier judges them three times:
+// basicsNarrower on the stored section (only a switch off and the time zone are narrow), and the effective and the latent model
+// (both start from applyBasics; the latent document forgets the stored switches, so what lies behind a switched-off switch is
+// still judged). basics.copy is 'widen' by rule. One mailbox stays one account: a new iCloud identity may not be a stored second
+// Apple Account's, nor a new second Apple Account the identity in use (R13).
+// A RESTORE (S5b). The edit `restore` holds a settings file (src/settings/transfer.ts reads it and builds the document; it must not
+// import this module). It is ONE planned change like any other: one hash, one revision, undoable, and 'widen' by rule whatever it
+// changes (R6). Whatever a single edit refuses, a restore refuses, the whole file or nothing (R4): see applyRestore for the order.
+// The passkey classifier's verdict per section is partVerdicts (for the check page; it never decides whether the passkey is asked).
 // The only gateway modules this file imports are src/gateway/accounts.ts (visibleBindings) and
 // src/gateway/tool-catalog.ts (catalogTool and presetProblem, called at plan time, never at load).
 import { normalizeAddress } from '../core/address';
-import { baseConfigOf, FAMILIES, withSettings, type Config, type Family } from '../core/config';
+import { applyBasics, baseConfigOf, FAMILIES, fileBasicsOf, withSettings, type Config, type Family } from '../core/config';
 import type { Env } from '../core/env';
 import { policyForBinding } from '../core/policy';
 import type { SettingsRevision } from '../core/state';
@@ -74,6 +83,8 @@ import { getGatewayConfigFor } from '../config/load';
 import { isPanelOAuthApp, type GatewayConfig, type GatewayOAuthApp, type GatewayPolicy } from '../config/schema';
 import { visibleBindings } from '../gateway/accounts';
 import { catalogTool, presetProblem } from '../gateway/tool-catalog';
+import { BASICS_MIN_READER, type BasicsSwitch } from './basics-doc';
+import { applyBasicsEdit, basicsNarrower, flattenBasicsItems, isBasicsEdit, type BasicsEdit } from './basics-plan';
 import {
   ALL_SECTION_NAMES, AccountSwitchesZ, AppIdZ, DEFAULT_SWITCHES, ICLOUD_ACCOUNT, MAX_ACCOUNTS, MAX_APPS, MAX_DOC_BYTES, MAX_SUMMARY,
   PANEL_SECRET_RE, PanelAccountZ, PanelPolicyZ, SECTION_BUDGETS, SECTION_MIN_READER,
@@ -88,8 +99,10 @@ import {
   presetShapeProblem, reservedToolNames, toolDescriptionProblem,
   type BuiltinOverride, type BuiltinToolName, type CategoryToolName, type JsonValue, type PresetDef, type ToolsItems, type ToolsView,
 } from './tools-doc';
-import { PROVIDERS_MIN_READER, storedProviderIds } from './provider-doc';
+import { PROVIDERS_MIN_READER, isOwnIcloud, isProviderId, providerItemsShape, providerProblem, storedProviderIds, type ProviderAccount,
+  type ProviderAccountDef } from './provider-doc';
 import { applyProviderEdit, flattenProviderItems, isProviderEdit, providersNarrower, type ProviderEdit } from './provider-plan';
+import { parseSettingsFile, restoreProblems, restoredDoc } from './transfer';
 import { droppedTools, isPlainObject, storedSignInIds, validateDoc, type ValidatedDoc } from './validate';
 import { WEB_MIN_READER, storedWebNames } from './web-doc';
 import { applyWebEdit, flattenWebItems, isWebEdit, webNarrower, type WebEdit } from './web-plan';
@@ -114,8 +127,14 @@ export type SettingsEdit =
   // S4: the web tools' edits (WebEdit in ./web-plan, where each is described). web.put's `key` is write-only.
   | WebEdit
   // S5a: the provider accounts' edits and iCloud's password (ProviderEdit in ./provider-plan). `password` is write-only.
-  | ProviderEdit;
+  | ProviderEdit
+  // S5b: the basics section's edits (BasicsEdit in ./basics-plan, where each is described).
+  | BasicsEdit
+  // S5b: every section the settings file `file` (its text, ./transfer) speaks for, replaced as ONE change: always the passkey, one
+  // revision, undoable; the whole file or nothing. Never log or render `file`.
+  | { kind: 'restore'; file: string };
 
+export type { BasicsEdit } from './basics-plan';
 export type { MailFilterEdit, MailFilterTarget } from './mail-filter-plan';
 export type { ProviderEdit } from './provider-plan';
 export type { WebEdit } from './web-plan';
@@ -142,7 +161,8 @@ function cloneDoc(d: PanelDoc): PanelDoc {
 
 function setSection(doc: PanelDoc, name: SectionName, items: unknown): void {
   const minReader = name === 'tools' ? TOOLS_MIN_READER : name === 'mailFilter' ? MAIL_FILTER_MIN_READER
-    : name === 'web' ? WEB_MIN_READER : name === 'providers' ? PROVIDERS_MIN_READER : SECTION_MIN_READER[name];
+    : name === 'web' ? WEB_MIN_READER : name === 'providers' ? PROVIDERS_MIN_READER : name === 'basics' ? BASICS_MIN_READER
+      : SECTION_MIN_READER[name];
   Object.defineProperty(doc.sections, name, {
     value: { minReader, items }, enumerable: true, writable: true, configurable: true,
   });
@@ -506,14 +526,28 @@ async function applyEdit(env: Env, cur: ValidatedDoc, curDoc: PanelDoc, curRev: 
     return { next, touched, summary: r.summary, secretPuts: r.secretPuts, undoOf: null };
   }
 
+  if (isBasicsEdit(edit)) {
+    // An unreadable section is never overwritten by an edit (undo is the way out). A new iCloud identity is compared with the
+    // stored further Apple Accounts, so they must be readable then.
+    const blocked = need('basics') ?? (edit.kind === 'basics.icloud' || edit.kind === 'basics.copy' ? need('providers') : null);
+    if (blocked !== null) return blocked;
+    const r = applyBasicsEdit(cur, edit, { file: fileBasicsOf(base), fileUsers: icloudUsersOf(base), appleAccounts: storedAppleAccounts(curDoc) });
+    if ('refused' in r) return { refused: Object.freeze([r.refused]) };
+    if (r.items === null) delete (next.sections as Record<string, unknown>).basics;
+    else setSection(next, 'basics', r.items);
+    touched.add('basics');
+    return { next, touched, summary: r.summary, secretPuts: [], undoOf: null };
+  }
+
   if (isProviderEdit(edit)) {
     // An unreadable section is never overwritten by an edit (undo is the way out). A new account needs to know every id that is
-    // taken, so the sign-in accounts must be readable then.
-    const blocked = need('providers') ?? (edit.kind === 'provider.put' && edit.create ? need('accounts') : null);
+    // taken, so the sign-in accounts must be readable then; a further Apple Account (S5b) the names iCloud signs in with.
+    const apple = edit.kind === 'provider.put' && isPlainObject(edit.account) && edit.account.kind === 'icloud';
+    const blocked = need('providers') ?? (edit.kind === 'provider.put' && edit.create ? need('accounts') : null) ?? (apple ? need('basics') : null);
     if (blocked !== null) return blocked;
     const takenIds = storedSignInIds(curDoc.sections.accounts);
     for (const a of getGatewayConfigFor(env, base).accounts) takenIds.add(a.id);
-    const icloudUsers = [base.mail?.address, base.mail?.imapUser, base.mail?.smtpUser, base.dav?.user].filter((u): u is string => typeof u === 'string' && u !== '');
+    const icloudUsers = icloudUsersOf(applyBasics(base, cur.view.basics));
     const r = await applyProviderEdit(cur, edit, { publicHostname: base.hostname, icloudUsers, takenIds });
     if ('refused' in r) return { refused: Object.freeze([r.refused]) };
     if (r.items === null) delete (next.sections as Record<string, unknown>).providers;
@@ -713,8 +747,123 @@ async function applyEdit(env: Env, cur: ValidatedDoc, curDoc: PanelDoc, curRev: 
       }
       return { next: restored, touched, summary: 'Undo an earlier change', secretPuts: [], undoOf: rev };
     }
+    case 'restore':
+      return applyRestore(env, cur, curDoc, edit.file, base);
     default:
       return refuse('edit_invalid');
+  }
+}
+
+/** The address and sign-in names iCloud uses under `cfg` (the deployment Config, or applyBasics of it for those in force). */
+function icloudUsersOf(cfg: Config): string[] {
+  return [cfg.mail?.address, cfg.mail?.imapUser, cfg.mail?.smtpUser, cfg.dav?.user].filter((u): u is string => typeof u === 'string' && u !== '');
+}
+
+/** The stored further Apple Accounts (kind 'icloud') that are good in themselves, one the read-time parse dropped for another
+ *  reason (its id, a second account at the mailbox) included. */
+function storedAppleAccounts(doc: PanelDoc): ProviderAccount[] {
+  const sec: unknown = doc.sections.providers;
+  const raw = isPlainObject(sec) ? providerItemsShape(sec.items) : null;
+  const out: ProviderAccount[] = [];
+  for (const [id, e] of Object.entries(raw?.accounts ?? {})) {
+    if (isProviderId(id) && isPlainObject(e) && e.kind === 'icloud' && providerProblem(e, '') === null) out.push({ id, ...(e as unknown as ProviderAccountDef) });
+  }
+  return out;
+}
+
+/** The most reasons a refused restore names. */
+const MAX_RESTORE_REASONS = 20;
+/** A section that is judged together with others: while it is kept and cannot be read, none of those may change (as a single edit
+ *  of them is refused then). */
+const READ_WITH: readonly (readonly [SectionName, readonly SectionName[]])[] = [
+  ['apps', ['accounts']], ['accounts', ['apps', 'providers']], ['providers', ['accounts', 'basics']], ['basics', ['providers']],
+];
+
+/** `summary` of a restore: when the file was made and at which change there, both read from the file (codes and numbers only). */
+function restoreSummary(exportedAt: string, revision: number): string {
+  const at = Date.parse(exportedAt);
+  const when = Number.isFinite(at) ? `made ${new Date(at).toISOString().slice(0, 16).replace('T', ' ')} UTC` : 'of an unknown time';
+  return `Restore settings from a file ${when}, change #${Number.isInteger(revision) ? String(revision) : '?'} there`;
+}
+
+/**
+ * S5b: the document after restoring the settings file `text` (R4, R6, R8), or every reason why not, in this order; the first step
+ * with a reason ends it, so nothing of a refused file is ever half applied:
+ *  1. the file itself: size, UTF-8, JSON, format, version, members (parseSettingsFile);
+ *  2. the document (restoredDoc): every section the file covers replaced or removed, the others as stored, every secret's
+ *     reference computed here, never taken from the file (R5);
+ *  3. every problem of a covered section and the rules single edits have beyond validation (restoreProblems), and every problem
+ *     of a kept section that it did not have before (a web tool that loses its name to a restored preset, ...). A dropped entry in
+ *     a covered section is a reason even when the stored document has the very same one;
+ *  4. a kept section this code cannot read, when one that is judged together with it changes (READ_WITH);
+ *  5. iCloud's identity, as it will be, against every further Apple Account, as they will be (R13), wherever each comes from;
+ *  6. the byte budget of every group the file covers a section of, absolutely (a single edit only when it grows one);
+ *  7. the effective and the latent model of the result can be built.
+ * planChange then checks the document's size and that anything changes, like for every edit.
+ */
+async function applyRestore(env: Env, cur: ValidatedDoc, curDoc: PanelDoc, text: string, base: Config): Promise<Edited | Refused> {
+  if (typeof text !== 'string') return refuse('restore_invalid', { field: '', reason: 'shape' });
+  const refuseAll = (problems: readonly SettingsProblem[]): Refused => {
+    const seen = new Map<string, SettingsProblem>();
+    for (const p of problems) seen.set(canonicalJson(p), p);
+    return { refused: Object.freeze([...seen.values()].slice(0, MAX_RESTORE_REASONS)) };
+  };
+  const parsed = parseSettingsFile(text);
+  if ('refused' in parsed) return refuseAll(parsed.refused.length > 0 ? parsed.refused : [{ code: 'restore_invalid', field: '', reason: 'shape' }]);
+  const file = parsed.file;
+  const touched = new Set<SectionName>(file.covers);
+  const next = cloneDoc(await restoredDoc(file, curDoc));
+  const nextValid = validateDoc(next);
+  if (nextValid.doc === null) return refuse('settings_doc_invalid');
+
+  const icloudUsers = icloudUsersOf(applyBasics(base, nextValid.view.basics));
+  const deploymentIds = new Set(getGatewayConfigFor(env, base).accounts.map((a) => a.id));
+  const problems = [
+    ...restoreProblems(file, cur, nextValid, { publicHostname: base.hostname, icloudUsers, deploymentIds }),
+    ...restoreNewProblems(cur, nextValid, touched),
+  ];
+  if (problems.length > 0) return refuseAll(problems);
+
+  const changed = (s: SectionName): boolean => canonicalJson(curDoc.sections[s] ?? null) !== canonicalJson(next.sections[s] ?? null);
+  for (const [kept, others] of READ_WITH) {
+    if (!touched.has(kept) && sectionState(nextValid, kept) === 'unreadable' && others.some((s) => touched.has(s) && changed(s))) {
+      return refuse('settings_section_unreadable', { section: kept });
+    }
+  }
+  if (touched.has('basics') || touched.has('providers')) {
+    const own = storedAppleAccounts(next).find((a) => isOwnIcloud(a, icloudUsers));
+    if (own !== undefined) return refuse('provider_duplicate', { section: 'providers', account: own.id, field: 'user', reason: 'own_icloud' });
+  }
+  const over = restoreBudgetProblem(next, touched);
+  if (over !== null) return refuseAll([over]);
+  if (!modelsUsable(env, base, nextValid)) return refuse('restore_invalid', { field: '', reason: 'model_invalid' });
+  return { next, touched, summary: restoreSummary(file.exportedAt, file.from.revision), secretPuts: [], undoOf: null };
+}
+
+/** The problems of a restored document `next` that are reasons to refuse it: every one of a covered section, and every one `cur`
+ *  did not have (in a kept section, or the document as a whole). */
+function restoreNewProblems(cur: ValidatedDoc, next: ValidatedDoc, covered: ReadonlySet<SectionName>): SettingsProblem[] {
+  const known = new Set(cur.problems.map((p) => canonicalJson(p)));
+  return next.problems.filter((p) => (p.section !== undefined && covered.has(p.section)) || !known.has(canonicalJson(p)));
+}
+
+/** The first group with a covered section that is over its budget, whatever it was before; it names the group's largest one. */
+function restoreBudgetProblem(next: PanelDoc, covered: ReadonlySet<SectionName>): SettingsProblem | null {
+  for (const g of SECTION_BUDGETS) {
+    const here = g.sections.filter((s): s is SectionName => covered.has(s as SectionName) && Object.hasOwn(next.sections, s));
+    if (here.length === 0 || groupBytes(next, g.sections) <= g.bytes) continue;
+    const section = here.reduce((a, b) => (groupBytes(next, [b]) > groupBytes(next, [a]) ? b : a));
+    return { code: 'section_budget', section };
+  }
+  return null;
+}
+
+/** Whether both models the classifier judges by can be built from `v`. */
+function modelsUsable(env: Env, base: Config, v: ValidatedDoc): boolean {
+  try {
+    return effectiveModel(env, base, v) !== null && effectiveModel(env, liftedConfig(base), latentDoc(v, base), true) !== null;
+  } catch {
+    return false;
   }
 }
 
@@ -734,7 +883,8 @@ const KNOWN: ReadonlySet<string> = new Set(ALL_SECTION_NAMES);
  * tools section as `tools/builtin/<base>/<member>` and `tools/presets/<name>/<member>` (and `tools/minReader`). A readable
  * mail filter as flattenMailFilterItems (a rule by its index, never its value), an unreadable one as `mailFilter/items`. The
  * web section as `web/dailyCalls` and `web/tools/<id>/<member>` (flattenWebItems), or `web/items` when it cannot be read. The
- * providers section as flattenProviderItems, or `providers/items`.
+ * providers section as flattenProviderItems, or `providers/items`. The basics section as flattenBasicsItems (what is not set has no
+ * path), or `basics/items`.
  */
 export function flattenDoc(doc: PanelDoc): Map<string, string> {
   const out = new Map<string, string>();
@@ -783,6 +933,10 @@ export function flattenDoc(doc: PanelDoc): Map<string, string> {
     } else if (name === 'providers') {
       const paths = flattenProviderItems(items);
       if (paths === null) put('providers/items', items);
+      else for (const [p, text] of paths) out.set(p, text);
+    } else if (name === 'basics') {
+      const paths = flattenBasicsItems(items);
+      if (paths === null) put('basics/items', items);
       else for (const [p, text] of paths) out.set(p, text);
     } else {
       put(`${name}/items`, items);
@@ -840,9 +994,9 @@ function pathsAllowNarrow(a: ReadonlyMap<string, string>, b: ReadonlyMap<string,
     if (section === 'policy' && parts.length >= 2 && NARROW_POLICY_FIELD.test(parts.slice(1).join('/'))) continue;
     // S3: every tools path other than minReader (above) is judged by the tool model (toolsNarrower).
     if (section === 'tools' && parts.length >= 2) continue;
-    // Every mailFilter path by mailFilterNarrower, every web path by webNarrower, every providers path by providersNarrower (and
-    // by the models).
-    if ((section === 'mailFilter' || section === 'web' || section === 'providers') && parts.length >= 2) continue;
+    // Every mailFilter path by mailFilterNarrower, every web path by webNarrower, every providers path by providersNarrower and
+    // every basics path by basicsNarrower (these two by the models too).
+    if ((section === 'mailFilter' || section === 'web' || section === 'providers' || section === 'basics') && parts.length >= 2) continue;
     return false;
   }
   return true;
@@ -922,7 +1076,8 @@ const LIFTED = new WeakMap<Config, Config>();
  * The deployment Config `base` with every deployment ceiling lifted (the latent model, see the header): every CAP_* switch
  * on (each family effective wherever its identity and password are configured), no OUTBOUND_ALLOWLIST and no
  * CALENDAR_WRITE_SHARED (neither as a list nor as a ceiling), no LIMIT_* cap, LINKED_TOKEN_KEY counted as strong, no panel.
- * Everything else (identities, hosts, the password's presence) is the deployment's own. Pure; memoized per Config.
+ * Everything else (identities, hosts, the password's presence) is the deployment's own. S5b: `switchVars` says 'on' for every
+ * switch, so applyBasics finds no switch held off by the config file. Pure; memoized per Config.
  */
 export function liftedConfig(base: Config): Config {
   const hit = LIFTED.get(base);
@@ -946,6 +1101,7 @@ export function liftedConfig(base: Config): Config {
     allowlist: new Set<string>(), calendarWriteShared: new Set<string>(),
     limits: Object.freeze(limits),
     legacyCeilings: Object.freeze({ outboundAllowlist: null, writableSharedCalendars: null }),
+    switchVars: Object.freeze(Object.fromEntries(Object.keys(base.switchVars).map((k) => [k, 'on'])) as Record<BasicsSwitch, 'on'>),
     linkedTokenKeyStrong: true,
     panel: null,
   });
@@ -955,7 +1111,8 @@ export function liftedConfig(base: Config): Config {
 
 /**
  * The latent document of `v` (see the header): every panel account and iCloud switched on, and a missing policy section
- * replaced by the deployment's lists as they apply now under `base` (no caps of its own).
+ * replaced by the deployment's lists as they apply now under `base` (no caps of its own). S5b: the switches of the basics section
+ * are forgotten, those of an unreadable one included (liftedConfig has every switch on).
  */
 export function latentDoc(v: ValidatedDoc, base: Config): ValidatedDoc {
   const view = v.view;
@@ -975,6 +1132,7 @@ export function latentDoc(v: ValidatedDoc, base: Config): ValidatedDoc {
       web: view.web,
       providers: view.providers === null ? null
         : { ...view.providers, accounts: view.providers.accounts.map((a) => ({ ...a, enabled: true })) },
+      basics: view.basics === null ? null : { ...view.basics, switches: {}, failClosed: false },
     },
   };
 }
@@ -1179,8 +1337,8 @@ export function droppedContentKept(cur: ValidatedDoc, next: ValidatedDoc): boole
  * (every account and iCloud switched on, every deployment ceiling lifted), and (S3) on the tool model (toolsNarrower,
  * which is latent by construction; nothing in Config reads the tools section, so a tools edit leaves the other models
  * unchanged) and on the stored tool content (droppedContentKept), on the mail filter (mailFilterNarrower) and on the web tools
- * (webNarrower), both latent by construction too, and on the stored provider accounts (providersNarrower); any doubt or failure is
- * 'widen'.
+ * (webNarrower), both latent by construction too, on the stored provider accounts (providersNarrower) and on the stored basics
+ * section (basicsNarrower); any doubt or failure is 'widen'.
  */
 export function classifyChange(env: Env, base: Config, cur: ValidatedDoc, next: ValidatedDoc): 'narrow' | 'widen' {
   try {
@@ -1193,6 +1351,7 @@ export function classifyChange(env: Env, base: Config, cur: ValidatedDoc, next: 
     if (!mailFilterNarrower(cur, next)) return 'widen';
     if (!webNarrower(cur, next)) return 'widen';
     if (!providersNarrower(cur, next)) return 'widen';
+    if (!basicsNarrower(cur, next)) return 'widen';
     const a = effectiveModel(env, base, cur);
     const b = effectiveModel(env, base, next);
     if (a === null || b === null) return 'widen';
@@ -1205,6 +1364,37 @@ export function classifyChange(env: Env, base: Config, cur: ValidatedDoc, next: 
   } catch {
     return 'widen';
   }
+}
+
+/**
+ * S5b (R7): for each section `cur` or `next` holds, the passkey classifier's own verdict on `cur` with ONLY that section taken from
+ * `next`: 'same' (equal as stored, both missing included), else classifyChange's answer. For the check page of a restore, which
+ * marks each part by it. A part that only holds together with another one (a new account and its app) is 'widen'. `cfg`: the
+ * deployment Config or an overlay of it. Never throws.
+ */
+export function partVerdicts(env: Env, cfg: Config, cur: ValidatedDoc, next: ValidatedDoc): Readonly<Partial<Record<SectionName, 'same' | 'narrow' | 'widen'>>> {
+  const base = baseConfigOf(cfg);
+  const out: Partial<Record<SectionName, 'same' | 'narrow' | 'widen'>> = {};
+  if ((cur.doc === null && cur.problems.length > 0) || next.doc === null) {
+    // A stored document that cannot be read may hold any section: replacing it, or leaving one out, may loosen each.
+    for (const name of ALL_SECTION_NAMES) out[name] = 'widen';
+    return Object.freeze(out);
+  }
+  // Nothing stored yet is the empty document.
+  const before = cur.doc === null ? validateDoc(emptyDoc()) : cur;
+  const from = cur.doc ?? emptyDoc();
+  const to = next.doc;
+  for (const name of ALL_SECTION_NAMES) {
+    const a = Object.hasOwn(from.sections, name) ? canonicalJson(from.sections[name]) : null;
+    const b = Object.hasOwn(to.sections, name) ? canonicalJson(to.sections[name]) : null;
+    if (a === null && b === null) continue;
+    if (a === b) { out[name] = 'same'; continue; }
+    const only = cloneDoc(from);
+    if (b === null) delete (only.sections as Record<string, unknown>)[name];
+    else (only.sections as Record<string, unknown>)[name] = JSON.parse(b);
+    out[name] = classifyChange(env, base, before, validateDoc(only));
+  }
+  return Object.freeze(out);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1240,7 +1430,8 @@ export function budgetProblem(cur: PanelDoc, next: PanelDoc, touched: ReadonlySe
  * Plans `edit` on the snapshot `cur`. `cfg` is the deployment Config (an overlay is reduced to its deployment Config);
  * `prior` is the revision before an undo's target (undoPrior in store.ts), unused otherwise. Refuses (never throws):
  * PANEL_SETTINGS off or an unavailable store; an edit of a section this code cannot read; an edit whose result fails
- * validation in the sections it touched; a document over 1,048,576 bytes; a change that changes nothing.
+ * validation in the sections it touched; a document over 1,048,576 bytes; a change that changes nothing. A restore (S5b) is held to
+ * more (applyRestore). `direction` is 'widen' by rule for a change with a secret, a restore and basics.copy, else the classifier's.
  */
 export async function planChange(cur: SettingsSnapshot, edit: SettingsEdit, env: Env, cfg: Config, prior?: SettingsRevision):
   Promise<PlannedChange | Refused> {
@@ -1253,8 +1444,16 @@ export async function planChange(cur: SettingsSnapshot, edit: SettingsEdit, env:
     let curDoc: PanelDoc | null = cur.doc;
     if (curDoc === null && cur.rev === 0) curDoc = emptyDoc();
     if (curDoc === null) {
-      // The stored head is not a version-1 document: only an undo can replace it, and its classification is 'widen'.
-      if (edit.kind !== 'undo') return refuse('settings_doc_invalid');
+      // The stored head is not a version-1 document: only an undo or a restore can replace it, and its classification is 'widen'.
+      if (edit.kind !== 'undo' && edit.kind !== 'restore') return refuse('settings_doc_invalid');
+      // S5b: nothing of an unreadable document can be kept, so a file that leaves a part out would drop it, not keep it (a mail
+      // filter among them). Only a file that speaks for every part may replace it.
+      if (edit.kind === 'restore') {
+        const parsed = typeof edit.file === 'string' ? parseSettingsFile(edit.file) : null;
+        if (parsed !== null && !('refused' in parsed) && ALL_SECTION_NAMES.some((s) => !parsed.file.covers.includes(s))) {
+          return refuse('restore_invalid', { field: 'covers', reason: 'not_all_covered' });
+        }
+      }
     }
     const curValid = validateDoc(curDoc ?? emptyDoc());
     const curForEdit = curDoc === null ? { ...curValid, doc: null } : curValid;
@@ -1263,7 +1462,7 @@ export async function planChange(cur: SettingsSnapshot, edit: SettingsEdit, env:
     // S5a (S2 and S4 too): without a usable LINKED_TOKEN_KEY no secret can be sealed. Refused here, before anything is confirmed
     // or written, instead of failing at the sealing.
     if (edited.secretPuts.length > 0 && !base.linkedTokenKeyStrong) return refuse('sealing_key_missing');
-    if (edited.undoOf === null) {
+    if (edited.undoOf === null && edit.kind !== 'restore') {   // a restore: checked absolutely (applyRestore)
       const over = budgetProblem(curDoc ?? emptyDoc(), edited.next, edited.touched);
       if (over !== null) return { refused: Object.freeze([over]) };
     }
@@ -1273,9 +1472,9 @@ export async function planChange(cur: SettingsSnapshot, edit: SettingsEdit, env:
     // the current document already has is not a refusal (any new one is).
     const carriedProblems = new Set(curValid.problems
       .filter((p) => p.code === 'preset_dropped' || p.code === 'tool_text_dropped' || p.code === 'web_tool_dropped'
-        || p.code === 'provider_account_dropped')
+        || p.code === 'provider_account_dropped' || p.code === 'basics_dropped')
       .map((p) => canonicalJson(p)));
-    const problems = nextValid.problems.filter((p) => ((p.section !== undefined && edited.touched.has(p.section))
+    const problems = edit.kind === 'restore' ? restoreNewProblems(curValid, nextValid, edited.touched) : nextValid.problems.filter((p) => ((p.section !== undefined && edited.touched.has(p.section))
       || (p.code === 'account_app_unknown' && (edited.touched.has('apps') || edited.touched.has('accounts')))
       // S4: a tools edit that would make a web tool lose its name (refused above already; belt and braces).
       || (p.code === 'web_tool_dropped' && edited.touched.has('tools'))
@@ -1300,7 +1499,8 @@ export async function planChange(cur: SettingsSnapshot, edit: SettingsEdit, env:
       if (!changedPaths.includes(path)) changedPaths.push(path);
     }
     changedPaths.sort();
-    const direction = edited.secretPuts.length > 0 ? 'widen' : classifyChange(env, base, curForEdit, nextValid);
+    const direction = edited.secretPuts.length > 0 || edit.kind === 'restore' || edit.kind === 'basics.copy' ? 'widen'
+      : classifyChange(env, base, curForEdit, nextValid);
     const digests: Record<string, string> = {};
     for (const s of edited.secretPuts) digests[s.name] = await secretDigest(s.plain);
     const hash = await changeHash(cur.rev, edited.next, digests);
