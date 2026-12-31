@@ -98,7 +98,11 @@ describe('keys: icloud keeps today\'s bare keys, another account gets suffixed o
     expect(imap).toContain('releaseLeaseFor(deps.state, account.id, svc, holder)');
     expect(imap).toContain(`const FOLDER_CACHE_KEY = '${cacheKeyFor('icloud', 'mail:folders')}';`);
     expect(imap).toContain('cacheGetFor(deps.state, account.id, FOLDER_CACHE_KEY)');
-    expect(imap).toContain('cachePutFor(deps.state, account.id, FOLDER_CACHE_KEY, value, FOLDER_CACHE_TTL_SEC)');
+    // S5a: a provider account's value is stored behind its password's name. S5b: icloud's mark is its descriptor's (the panel's
+    // sign-in name), and '' with nothing set on the panel.
+    expect(imap).toContain('cachePutFor(deps.state, account.id, FOLDER_CACHE_KEY, (await folderCacheMark(account)) + value, FOLDER_CACHE_TTL_SEC)');
+    expect(imap).toContain("if (login === null || account.id === LEGACY_ACCOUNT) return account.cacheMark ?? '';");
+    expect(icloudSessionAccount(createTestDeps().deps)!.cacheMark).toBeUndefined();
     expect(imap).toContain('cacheDeleteFor(deps.state, account.id, FOLDER_CACHE_KEY)');
     expect(send).toContain("acquireLease(deps, sctx, account, 'smtp', 1)");
     expect(send).toContain("releaseLease(deps, sctx, account, 'smtp', holder)");

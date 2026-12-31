@@ -100,6 +100,9 @@ describe('loadSettings', () => {
     expect(s.source).toBe('unavailable');
     // F1: with nothing known a mail filter may be stored, so it fails closed too (cause: the settings, not the section).
     expect(s.view).toEqual({ ...FAIL_CLOSED, mailFilter: { state: 'unreadable', cause: 'settings' } });
+    // S5b (R14): with nothing known all seven switches for every account are off.
+    expect(Object.values(s.view.basics?.switches ?? {})).toEqual(Array<boolean>(7).fill(false));
+    expect(s.view.basics?.failClosed).toBe(true);
     expect(s.problems).toEqual([{ code: 'settings_unavailable' }]);
     const lines = t.records().filter((r) => r.event === 'config');
     expect(lines).toHaveLength(1);
@@ -114,7 +117,7 @@ describe('loadSettings', () => {
     const s = await loadSettings(t.deps, 'cid');
     expect(s.source).toBe('unavailable');
     // F1: the young head had no mail filter: still none.
-    expect(s.view).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null });
+    expect(s.view).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null, web: null, providers: null, basics: null });
     // The same unavailable snapshot is reused while the outage lasts (the overlay memo keeps hitting).
     t.state.failNext('settingsGet');
     expect(await loadSettings(t.deps, 'cid')).toBe(s);
@@ -130,7 +133,7 @@ describe('loadSettings', () => {
     now += SETTINGS_CACHE_TTL_MS - 1;
     t.state.failNext('settingsGet');
     // F1: no mail filter while the head is young; one that cannot be applied past its lifetime.
-    expect((await loadSettings(t.deps, 'cid')).view).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null });
+    expect((await loadSettings(t.deps, 'cid')).view).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null, web: null, providers: null, basics: null });
     // Past the lifetime: the stored document may have gained a policy or accounts since, so nothing falls back.
     now += 2;
     t.state.failNext('settingsGet');
@@ -145,6 +148,19 @@ describe('loadSettings', () => {
     const state = new Proxy(t.state, { get: (o, k) => (k === 'settingsGet' ? undefined : Reflect.get(o, k)) });
     const s = await loadSettings({ ...t.deps, state }, 'cid');
     expect(s.source).toBe('unavailable');
+  });
+
+  it('S5a: the providers section: ignored under PANEL_SETTINGS=off, fail closed while the store is unavailable', async () => {
+    const stored = panelDoc({ extra: { providers: { minReader: 1, items: { accounts: {}, icloudPassword: { ref: 'acct:icloud:0123456789ab' } } } } });
+    const off = createTestDeps({ env: { PANEL_SETTINGS: 'off', LINKED_TOKEN_KEY: STRONG_KEY } });
+    await seed(off, stored);
+    expect((await loadSettings(off.deps, 'cid')).view).toBe(EMPTY_VIEW);   // iCloud then uses the Worker secret
+    resetSettingsCache();
+    const t = deps();
+    await seed(t, stored);
+    expect((await loadSettings(t.deps, 'cid')).view.providers).toEqual({ accounts: [], icloudPassword: true, failClosed: false });
+    t.state.failNext('settingsGet');
+    expect((await loadSettings(t.deps, 'cid')).view).toEqual({ ...EMPTY_VIEW, providers: FAIL_CLOSED.providers });
   });
 });
 
@@ -284,13 +300,31 @@ describe('undo helpers', () => {
 });
 
 describe('unused secrets', () => {
-  it('unusedSecretNames: app: secrets no app references; never acct: or tool: names; none when the apps section is unreadable', async () => {
+  it('unusedSecretNames: app: secrets no app references and tool: keys no stored web tool does; acct: passwords no stored account names; none when the apps section is unreadable', async () => {
     const apps = await panelApps();
     const list = [{ name: apps.ms!.secretRef, at: 1 }, { name: 'app:ms:000000000000', at: 1 }, { name: 'acct:work', at: 1 }, { name: 'tool:x', at: 1 }];
-    expect(unusedSecretNames(list, panelDoc({ apps }))).toEqual(['app:ms:000000000000']);
-    expect(unusedSecretNames(list, panelDoc())).toEqual([apps.ms!.secretRef, 'app:ms:000000000000']);
+    expect(unusedSecretNames(list, panelDoc({ apps }))).toEqual(['app:ms:000000000000', 'acct:work', 'tool:x']);
+    expect(unusedSecretNames(list, panelDoc())).toEqual([apps.ms!.secretRef, 'app:ms:000000000000', 'acct:work', 'tool:x']);
     expect(unusedSecretNames(list, panelDoc({ extra: { apps: { minReader: 2, items: {} } } }))).toEqual([]);
     expect(unusedSecretNames(list, null)).toEqual([]);
+    // S4: a key a stored web tool references is in use, a dropped entry's too (this one is no tool at all); with a web section
+    // that cannot be read, no key is listed.
+    const web = (items: unknown, minReader = 1): string[] => unusedSecretNames(list, panelDoc({ apps, extra: { web: { minReader, items } } }));
+    expect(web({ tools: { w_abcdefghij: { keyRef: 'tool:x', host: 'api.example.com' } }, dailyCalls: null })).toEqual(['app:ms:000000000000', 'acct:work']);
+    expect(web({ tools: {}, dailyCalls: null })).toEqual(['app:ms:000000000000', 'acct:work', 'tool:x']);
+    for (const items of [{ tools: [] }, {}, null]) expect(web(items), JSON.stringify(items)).toEqual(['app:ms:000000000000', 'acct:work']);
+    expect(web({ tools: {}, dailyCalls: null }, 2)).toEqual(['app:ms:000000000000', 'acct:work']);
+  });
+
+  it('S5a: an account password is in use while a stored account names it (a dropped one too), and iCloud\'s while its reference is stored', () => {
+    const list = [{ name: 'acct:work:0123456789ab', at: 1 }, { name: 'acct:work:ffffffffffff', at: 1 }, { name: 'acct:icloud:0123456789ab', at: 1 }];
+    const names = (items: unknown, minReader = 1): string[] => unusedSecretNames(list, panelDoc({ extra: { providers: { minReader, items } } }));
+    expect(names({ accounts: { work: { passwordRef: 'acct:work:0123456789ab' } }, icloudPassword: { ref: 'acct:icloud:0123456789ab' } })).toEqual(['acct:work:ffffffffffff']);
+    expect(names({ accounts: {}, icloudPassword: null })).toEqual(list.map((s) => s.name));
+    expect(unusedSecretNames(list, panelDoc())).toEqual(list.map((s) => s.name));
+    // A section that cannot be read: a password that might be in use is never listed.
+    expect(names({ accounts: {}, icloudPassword: null }, 2)).toEqual([]);
+    for (const items of [{ accounts: [] }, {}, null]) expect(names(items), JSON.stringify(items)).toEqual([]);
   });
 
   it('forgetUnusedSecrets deletes only unreferenced app secrets put before the head was written', async () => {

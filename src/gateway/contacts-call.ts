@@ -175,13 +175,14 @@ function contactsCallContext(deps: AppDeps, sctx: ServiceContext, call: DavCall<
       writing();
       if (key !== 'contact-writes' && key !== 'deletes') throw new BridgeError('internal');
       // D6b: through the shared charge (src/gateway/quotas.ts chargeQuota); the call's account decides the storage key (the
-      // bare key for `icloud`, today's). Caps at one scope are today's single-key call, with `limit` (the tightest cap the
-      // caller read) as that cap; a policy with caps on two or more scopes for this action is charged over all of them in one
-      // consumeQuotas call. Surface 'contacts' keeps today's failure surfacing for one scope: whatever consumeQuota threw
-      // propagates unchanged, with no log line.
+      // bare key for `icloud`, today's). A cap on the account's own scope alone is today's single-key call, with `limit` (the
+      // tightest cap the caller read) as that cap; a policy with a shared cap (S5a: any other scope) or caps on two or more
+      // scopes for this action is handed over whole and charged in one consumeQuotas call. Surface 'contacts' keeps today's
+      // failure surfacing for the single key: whatever consumeQuota threw propagates unchanged, with no log line.
       const policy = call.policy;
-      const scopes = policy === null ? 0 : policy.caps.filter((c) => c.action === key).length;
-      const charged = policy !== null && scopes >= 2 ? policy : { caps: limit === null ? [] : [{ scope: `account:${call.account}` as const, action: key, limit }] };
+      const mine = policy === null ? [] : policy.caps.filter((c) => c.action === key);
+      const whole = mine.length >= 2 || mine.some((c) => c.scope !== `account:${call.account}`);
+      const charged = policy !== null && whole ? policy : { caps: limit === null ? [] : [{ scope: `account:${call.account}` as const, action: key, limit }] };
       await chargeQuota(store, charged, call.account, key, 1, {}, { log, cid, surface: 'contacts' });
     }),
 
@@ -211,7 +212,8 @@ function contactsCallContext(deps: AppDeps, sctx: ServiceContext, call: DavCall<
       if (body.length > LIMITS.maxBackupChars) throw new BridgeError('too_large', { reason: 'backup_too_large', limit: LIMITS.maxBackupChars });
       let id: number;
       try {
-        id = await store.putBackup({ cid, kind: 'contact', target, op, body });
+        // S5a: the account of a backup that is not iCloud's (the state stores none for `icloud`, today's row).
+        id = await store.putBackup({ cid, kind: 'contact', target, op, body, ...(call.account === 'icloud' ? {} : { account: call.account }) });
       } catch {
         log.error('internal_error', { cid, upstream: 'carddav', reason: 'backup_failed' });
         throw new BridgeError('internal', { reason: 'backup_failed' });

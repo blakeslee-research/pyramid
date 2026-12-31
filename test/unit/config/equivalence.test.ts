@@ -9,7 +9,8 @@
 //   linked-removed         `Config.linked` and the M365_*/GMAIL_* variables are gone (the frozen parser still reads them).
 //   new-fields             `linkedTokenKeyStrong` (= the frozen `linked.hasKey`), `legacyCeilings` (the optional deployment
 //                          ceilings OUTBOUND_ALLOWLIST and CALENDAR_WRITE_SHARED, null when absent) and `panel` (null from
-//                          parseConfig) exist only live. Each is checked against its frozen counterpart.
+//                          parseConfig) exist only live, as do (S5b) `icloudIdentity` (null from parseConfig) and
+//                          `switchVars` (the seven CAP_ variables as on/off/absent). Each is checked against its frozen counterpart.
 //   rest-families          the two families 'm365.mail.read' and 'gmail.mail.read' have no deployment switch (the variables
 //                          CAP_M365_MAIL_READ and CAP_GMAIL_MAIL_READ are gone): live they are always off here, and withSettings
 //                          derives them from the panel's accounts. Compared without them.
@@ -34,12 +35,15 @@ export const INTENDED_DIFFERENCES = [
 ] as const;
 type Intended = (typeof INTENDED_DIFFERENCES)[number];
 
-const REST_FAMILIES = ['m365.mail.read', 'gmail.mail.read'] as const;
+/** Families with no deployment switch, on only from the panel: the two REST mail ones and (S5a) those of other providers. */
+const REST_FAMILIES = ['m365.mail.read', 'gmail.mail.read', 'other.mail.read', 'other.calendar.read', 'other.contacts.read'] as const;
 /** The frozen parser's problems that came from the removed variables. */
 const D0_ONLY_PROBLEMS: readonly string[] = [
   'm365_config_invalid', 'm365_client_secret_missing', 'gmail_config_invalid', 'gmail_client_secret_missing', 'linked_token_key_missing',
 ];
 const LIVE_ONLY_PROBLEMS: readonly string[] = ['panel_settings_invalid'];
+/** The seven families with a CAP_ variable (S5b: Config.switchVars). */
+const ICLOUD_SWITCH_FAMILIES = ['mail.read', 'mail.write', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read', 'contacts.write'] as const;
 
 type Plain = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -73,7 +77,19 @@ function compare(env: Env): { live: Plain; d0: Plain; seen: ReadonlySet<Intended
     outboundAllowlist: typeof e.OUTBOUND_ALLOWLIST === 'string' ? [...d0Full.allowlist] : null,
     writableSharedCalendars: typeof e.CALENDAR_WRITE_SHARED === 'string' ? [...d0Full.calendarWriteShared] : null,
   });
-  live = omit(live, ['linkedTokenKeyStrong', 'legacyCeilings', 'panel']);
+  // S5a: the login of the panel's iCloud password, and the account a scoped Config acts as: neither is set by parsing.
+  expect(liveFull.icloudLogin, 'parseConfig never names a panel password').toBeNull();
+  expect(liveFull.account, 'parseConfig never scopes to an account').toBeNull();
+  // S5b: the panel's iCloud identity is never set by parsing; switchVars is how the file has each of the seven CAP_ variables,
+  // and agrees with the frozen flags.
+  expect(liveFull.icloudIdentity, 'parseConfig never names a panel identity').toBeNull();
+  expect(liveFull.switchVars, 'switchVars is the seven CAP_ variables as the file has them').toStrictEqual(Object.fromEntries(
+    ICLOUD_SWITCH_FAMILIES.map((f) => {
+      const v = e[`CAP_${f.replace('.', '_').toUpperCase()}`];
+      return [f, v === undefined ? 'absent' : v === 'true' ? 'on' : 'off'];
+    })));
+  for (const f of ICLOUD_SWITCH_FAMILIES) expect(liveFull.switchVars[f] === 'on', f).toBe(d0Full.flags[f]);
+  live = omit(live, ['linkedTokenKeyStrong', 'legacyCeilings', 'panel', 'icloudLogin', 'account', 'icloudIdentity', 'switchVars']);
   seen.add('new-fields');
 
   // rest-families: no deployment switch, never on from parseConfig

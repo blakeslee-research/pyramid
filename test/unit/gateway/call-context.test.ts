@@ -17,9 +17,11 @@ import {
   MAIL_ARCHIVE_MISSING_HINT, MAIL_DTO_CAPS, MAIL_LINKED_HINTED, MailUpdateOutcomeDto, type MailContainerDto, type MailConnector,
 } from '../../../src/categories/mail/dto';
 import { MAIL_CONNECTOR_METHODS, mailModule } from '../../../src/categories/mail/module';
-import { icloudSessionAccount } from '../../../src/gateway/accounts';
+import { accountDeps, icloudSessionAccount } from '../../../src/gateway/accounts';
+import { filterUnwired } from '../../../src/gateway/mail-filter/enforce';
+import { createProviderWorld, PROVIDER_DAV, providerSeed } from '../../fakes/fake-providers';
 import {
-  __setMailConnectorsForTest, checkedMailConnector, type CheckedMailConnectorInput, frozenArgument, issuePath, keptErrorDetail, runMailCall,
+  __setMailConnectorsForTest, checkedMailConnector, type CheckedMailConnectorInput, frozenArgument, issuePath, keptErrorDetail, type MailCallSpec, runMailCall,
   SENT_CLAIM_TTL_SEC, thrownKind, TOOL_LOG_UPSTREAMS,
 } from '../../../src/gateway/call-context';
 import { createWriteGate } from '../../../src/gateway/session-scope';
@@ -1790,5 +1792,65 @@ describe('send, outbound and send-mode compose: only in the send tool\'s call; s
     const d = expected('draft', new FakeClock(), REQ);
     const { result } = await sameAsToday(() => [[...imapLogin(), ...append('a2', 'Drafts', '\\Seen \\Draft', d.bytes), ...logout('a3')]], (svc) => svc.saveDraft(REQ));
     expect(result).toMatchObject({ messageIdHeader: FIXED_MESSAGE_ID });
+  });
+});
+
+// =====================================================================================================================
+// S5a: a call for an account at another provider
+
+describe('S5a: runMailCall for a provider account', () => {
+  const spec = (over: Partial<MailCallSpec> = {}): MailCallSpec => ({ tool: 'mail_search', kind: 'read', account: 'fastmail', ...over });
+  const fact = async (ctx: Ctx, conn: Conn): Promise<unknown> => ({ account: { ...ctx.account, tags: [...ctx.account.tags] }, folders: (await conn.listContainers({ counts: false })).length });
+
+  it('its own account, address, binding, connector and session; the context tells the operation so', async () => {
+    const w = await createProviderWorld({ accounts: [{ id: 'fastmail', def: { label: 'My mail', tag: 'work' } }] });
+    const deps = accountDeps(w.deps, 'fastmail');
+    expect(await runMailCall(deps, w.sctx, spec(), fact)).toEqual({
+      account: { id: 'fastmail', label: 'My mail', tags: ['work'], address: 'alice@example.org', selfAddresses: [], timeZone: w.cfg.timeZone }, folders: 8 });
+    expect(w.connects.map((c) => c.hostname)).toEqual(['mail.example.org']);
+  });
+
+  it('ONE CONFIG IS ONE ACCOUNT: the request\'s Config for a provider account, or an account\'s for iCloud or another one, is internal with one line and no I/O', async () => {
+    const w = await createProviderWorld({ accounts: [{ id: 'fastmail' }, { id: 'other', def: { address: 'o@example.org', user: 'o@example.org' } }], icloud: { seed: providerSeed(), password: 'x' } });
+    const never = async (): Promise<never> => { throw new Error('the operation must not run'); };
+    const own = accountDeps(w.deps, 'fastmail');
+    for (const [deps, s] of [[w.deps, spec()], [own, spec({ account: undefined })], [own, spec({ account: 'icloud' })], [own, spec({ account: 'other' })]] as const) {
+      const e = await caught(runMailCall(deps, w.sctx, s, never));
+      expect([e.code, e.detail]).toEqual(['internal', {}]);
+    }
+    expect(w.connects).toEqual([]);
+    expect(w.state.calls).toEqual([]);
+    expect(w.records().map((r) => [r.level, r.reason])).toEqual(Array(4).fill(['error', 'account_mismatch']));
+  });
+
+  it('quotas are charged to the account, and the message is composed from its own address and submitted at its own server', async () => {
+    const w = await createProviderWorld({ accounts: [{ id: 'fastmail' }] });
+    const deps = accountDeps(w.deps, 'fastmail');
+    const policy = requireBindingPolicy(deps, 'mail', 'fastmail');
+    await runMailCall(deps, w.sctx, spec({ tool: 'mail_send', kind: 'write', policy }), async (ctx) => {
+      const message = ctx.compose('send', { to: [FRIEND], subject: 'S', body: 'B' });
+      expect(message.from).toBe('alice@example.org');
+      expect(message.messageIdHeader).toMatch(/@example\.org>$/);
+      await allowSend(ctx);
+      ctx.outbound({ kind: 'email', recipients: [FRIEND] });
+      await ctx.send({ message });
+    });
+    expect(w.state.calls.filter((c) => c.method === 'countQuota').map((c) => c.args)).toEqual([['send@a:fastmail', 1]]);
+    expect(w.at('fastmail').smtp.mails).toMatchObject([{ from: 'alice@example.org', recipients: [FRIEND] }]);
+  });
+
+  it('a mail filter that is missing from the deps is not made up for: outside test mode the call is refused (structure.test pins the one place)', async () => {
+    const w = await createProviderWorld({ accounts: [{ id: 'fastmail' }], filter: 'absent' });
+    expect('mailFilter' in accountDeps(w.deps, 'fastmail')).toBe(false);
+    expect(filterUnwired(accountDeps(w.deps, 'fastmail').mailFilter, false)).toBe(true);
+  });
+
+  it('an account without a mail service, or switched off: a bare disabled before anything', async () => {
+    for (const def of [{ ...PROVIDER_DAV, mail: null }, { enabled: false }]) {
+      const w = await createProviderWorld({ accounts: [{ id: 'fastmail', def }] });
+      const e = await caught(runMailCall(accountDeps(w.deps, 'fastmail'), w.sctx, spec(), fact));
+      expect([e.code, e.detail]).toEqual(['disabled', {}]);
+      expect([w.connects, w.state.calls]).toEqual([[], []]);
+    }
   });
 });

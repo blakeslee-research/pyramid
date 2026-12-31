@@ -3,7 +3,7 @@ import type { Family } from './config';
 
 export type LogEvent = 'request' | 'auth_reject' | 'ip_reject' | 'rate_limited' | 'kill_switch' | 'oauth_error' | 'consent'
   | 'passkey' | 'setup' | 'owner_action' | 'tool_call' | 'upstream' | 'circuit' | 'gate' | 'quota' | 'compat' | 'config'
-  | 'audit' | 'internal_error' | 'owner_settings' | 'mail_filter';
+  | 'audit' | 'internal_error' | 'owner_settings' | 'mail_filter' | 'web_tool';
 
 export interface LogFields {
   cid?: string; route?: string; method?: string; status?: number; durMs?: number; tool?: string; code?: string;
@@ -34,7 +34,7 @@ export interface Logger {
 const EVENTS: ReadonlySet<string> = new Set<LogEvent>([
   'request', 'auth_reject', 'ip_reject', 'rate_limited', 'kill_switch', 'oauth_error', 'consent', 'passkey', 'setup',
   'owner_action', 'tool_call', 'upstream', 'circuit', 'gate', 'quota', 'compat', 'config', 'audit', 'internal_error',
-  'owner_settings', 'mail_filter',
+  'owner_settings', 'mail_filter', 'web_tool',
 ]);
 
 const STRING_FIELDS = ['cid', 'route', 'method', 'tool', 'called', 'code', 'upstream', 'decision', 'reason', 'family', 'adjust', 'errName', 'connector'] as const;
@@ -42,14 +42,15 @@ const NUMBER_FIELDS = ['status', 'durMs', 'attempt', 'count', 'rev', 'examined',
 const AI_FIELDS = ['asked', 'cached', 'failed'] as const;
 const DIRECTIONS: ReadonlySet<string> = new Set(['narrow', 'widen']);
 /** One settings path as src/settings/plan.ts flattens a document (`apps/<id>/clientId`, `accounts/<id>/ops/write`,
- *  `policy/dailyCaps/send`, `accounts/#malformed`): section, ids and field names only, never a value. */
-export const LOG_SETTINGS_PATH_RE = /^[A-Za-z#][A-Za-z0-9#_/-]{0,127}$/;
+ *  `policy/dailyCaps/send`, `basics/switches/mail.send`, `accounts/#malformed`): section, ids and field names only, never a value. */
+export const LOG_SETTINGS_PATH_RE = /^[A-Za-z#][A-Za-z0-9#_./-]{0,127}$/;
 /** At most this many paths on one line; more are cut and marked with a final `+`. */
-export const LOG_SETTINGS_PATHS_MAX = 32;
+export const LOG_SETTINGS_PATHS_MAX = 50;
 const UPSTREAMS: ReadonlySet<string> = new Set(['imap', 'smtp', 'caldav', 'carddav', 'graph', 'gmail', 'm365-token', 'google-token']);
 const FAMILIES: ReadonlySet<string> = new Set([
   'mail.read', 'mail.write', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read', 'contacts.write',
   'm365.mail.read', 'gmail.mail.read',
+  'other.mail.read', 'other.calendar.read', 'other.contacts.read',
 ]);
 /**
  * The only values the `connector` field carries: a connector id, the rule of src/gateway/routes.ts and the contract

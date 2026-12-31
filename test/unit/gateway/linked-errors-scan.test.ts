@@ -49,12 +49,18 @@ const CLASSIFIED: Readonly<Record<string, Readonly<Record<string, Where>>>> = {
   'src/gateway/oauth/seal.ts': {},
   'src/core/egress.ts': {
     openTcp: OUTSIDE('IMAP and SMTP sockets'),
+    // S5a: the Authorization value of an account's DAV login, asked by davFetch alone.
+    loginBasic: OUTSIDE('DAV only'),
     readBodyCapped: OUTSIDE('DAV only'),
     davFetch: OUTSIDE('DAV only'),
     readBytesCapped: 'http',
     linkedApp: 'http',
     linkedForm: 'http',
     linkedFetch: 'http',
+    // S4: the web egress (createWebEgress). Only the web tool runner holds it (AppDeps.webEgress, pinned by the source scan), so
+    // no linked or mail call reaches these.
+    checked: OUTSIDE('the web egress: the checks of a web tool request'),
+    send: OUTSIDE('the web egress: sending a web tool request'),
   },
   'src/gateway/handles.ts': {
     internal: 'helper',

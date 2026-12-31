@@ -571,3 +571,37 @@ export function isToolHidden(view: ToolsView | null, base: BuiltinToolName): boo
   const o = Object.hasOwn(view.builtin, base) ? view.builtin[base] : undefined;
   return o?.hidden === true;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Names other sections may not take (S4)
+
+/**
+ * Every name a web tool (the `web` section, ./web-doc) may not have, from the raw `items` of the stored tools section
+ * (whatever they are: dropped presets and an unreadable section are read leniently; null or absent = no section): the 20
+ * default names, every built-in's own name, every preset's name, and every former name of either (Claude may still call
+ * one, and is told the new name). A ToolsItems or a ToolsView works too. Never throws for JSON input.
+ */
+export function reservedToolNames(items: unknown): Set<string> {
+  const out = new Set<string>(BUILTIN_TOOL_NAMES);
+  const formers = (e: Record<string, unknown>): void => {
+    if (Array.isArray(e.formerNames)) for (const n of Array.from(e.formerNames as unknown[])) if (typeof n === 'string') out.add(n);
+  };
+  if (!isPlain(items)) return out;
+  const { builtin, presets } = items;
+  if (isPlain(builtin)) {
+    for (const b of Object.keys(builtin)) {
+      const e = builtin[b];
+      if (!isPlain(e)) continue;
+      if (typeof e.name === 'string') out.add(e.name);
+      formers(e);
+    }
+  }
+  if (isPlain(presets)) {
+    for (const n of Object.keys(presets)) {
+      out.add(n);
+      const e = presets[n];
+      if (isPlain(e)) formers(e);
+    }
+  }
+  return out;
+}

@@ -1,6 +1,8 @@
 // DavClient (DESIGN §6.11 status mapping, §9.5 retries, SEC-15, SEC-23): URL/service checks before any I/O, the circuit
 // breaker, status mapping, 503/Retry-After behaviour, ambiguous writes, deadlines — all through the REAL egress pin.
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { DavHttpRequest, Egress } from '../../../src/core/egress';
+import type { PasswordOwner } from '../../../src/core/provider-endpoints';
 import { secretFingerprint } from '../../../src/core/secrets';
 import { BridgeError } from '../../../src/core/errors';
 import { LIMITS } from '../../../src/core/limits';
@@ -549,5 +551,53 @@ describe('carddav client', () => {
     expect(c.service).toBe('carddav');
     expect(await c.propfind(`https://p42-contacts.icloud.com${dav.addressBookPath}`, 0, BODY)).toHaveLength(1);
     expect(await failure(c.propfind(URL_CAL, 0, BODY))).toBe('internal');
+  });
+});
+
+describe('S5a: a client with a login', () => {
+  const login: PasswordOwner = {
+    account: 'work',
+    endpoints: {
+      kind: 'standard', user: 'me', smtpUser: null, mail: null, contacts: null,
+      calendar: { root: 'https://dav.example.net/', hosts: ['p1.example.net'] },
+    },
+  };
+  /** An egress that records what it is asked and answers `finalUrl` (default: the request's own URL). */
+  function bed(finalUrl?: string): { c: DavClient; sent: DavHttpRequest[]; t: TestDeps } {
+    const t = createTestDeps();
+    const sent: DavHttpRequest[] = [];
+    const egress = {
+      davFetch: async (req: DavHttpRequest) => {
+        sent.push(req);
+        return { status: 200, headers: new Headers(), body: '', finalUrl: finalUrl ?? req.url };
+      },
+    } as unknown as Egress;
+    const circuit = { check: async () => 'fp', note: async () => undefined };
+    return { c: new DavClient({ egress, service: 'caldav', circuit, log: t.log, sctx: t.sctx, login }), sent, t };
+  }
+
+  it('sends to the login\'s own hosts only, and hands the login with every request', async () => {
+    const b = bed();
+    await b.c.get('https://dav.example.net/owner/work/a.ics');
+    await b.c.get('https://p1.example.net/owner/work/a.ics');
+    expect(b.sent.map((r) => r.login)).toEqual([login, login]);
+    for (const url of ['https://p42-caldav.icloud.com/1/a.ics', 'https://other.example.net/a.ics', 'https://dav.example.net.other.example/a.ics']) {
+      expect(await failure(b.c.get(url))).toBe('internal');
+    }
+    expect(b.sent).toHaveLength(2);
+  });
+
+  it('a response served by another host is redirect_rejected', async () => {
+    const b = bed('https://elsewhere.example.com/x.ics');
+    expect(await failure(b.c.get('https://dav.example.net/x.ics'))).toBe('upstream_unavailable:redirect_rejected');
+  });
+
+  it('without a login the request has no login property (iCloud\'s requests keep their shape)', async () => {
+    const t = createTestDeps();
+    const sent: DavHttpRequest[] = [];
+    const egress = { davFetch: async (req: DavHttpRequest) => { sent.push(req); return { status: 200, headers: new Headers(), body: '', finalUrl: req.url }; } } as unknown as Egress;
+    const circuit = { check: async () => 'fp', note: async () => undefined };
+    await new DavClient({ egress, service: 'caldav', circuit, log: t.log, sctx: t.sctx }).get(URL_EV);
+    expect(Object.hasOwn(sent[0]!, 'login')).toBe(false);
   });
 });

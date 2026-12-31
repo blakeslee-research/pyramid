@@ -47,8 +47,10 @@ export const CaldavSettingsZ = z.object({
   root: z.string().max(2048), extraHosts: ExtraHostsZ.optional(),
   writableShared: z.array(z.string().max(1500)).max(50).optional(),
 }).strict();
-/** `carddav`: an https root and exact extra hosts. */
-export const CarddavSettingsZ = z.object({ root: z.string().max(2048), extraHosts: ExtraHostsZ.optional() }).strict();
+/** `carddav`: an https root, exact extra hosts and (S5a) the path of the chosen address book. */
+export const CarddavSettingsZ = z.object({
+  root: z.string().max(2048), extraHosts: ExtraHostsZ.optional(), book: z.string().max(1024).optional(),
+}).strict();
 
 /** Where a connector's settings hold hosts that must pass the owner-host rules (D§12.3). */
 export interface HostSettings {

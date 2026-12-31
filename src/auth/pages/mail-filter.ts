@@ -58,6 +58,12 @@ export const SWITCHED_OFF_REPAIR_TEXT = 'To fix it, set PANEL_SETTINGS to "on" i
 export function gmailArchiveWarning(accounts: readonly string[]): string {
   return `A folder rule for “archive” does nothing on Gmail, which has no Archive folder, so it hides nothing there. This affects: ${accounts.join(', ')}. For Gmail use a rule for a sender or for words in the subject, or a folder rule that names a label.`;
 }
+/** S5a: the accounts at other providers without a filter. */
+export function unfilteredProvidersWarning(accounts: readonly string[]): string {
+  return `No mail filter applies to ${accounts.length === 1 ? 'this account at another provider' : 'these accounts at other providers'}, so Claude sees all the mail it may read there: ${accounts.join(', ')}. To filter it, tick a category or add a rule in the settings for all accounts, or give the account its own settings.`;
+}
+/** S5a: what a folder rule cannot hide at some providers. */
+export const PROVIDER_FOLDER_TEXT = 'At some providers a combined folder such as “All mail” is not marked as such. A message hidden because of its folder can then still be seen there. Rules for a sender or for words in the subject, and the categories, are not affected. Where the provider uses labels (Fastmail’s labels mode), a message can be in several folders. A folder rule hides it only in the folder you named; use a sender or subject rule as well.';
 export const ACCOUNTS_UNKNOWN_TEXT = 'The list of accounts could not be read just now. Reload the page to try again.';
 export const NO_MAIL_ACCOUNT_TEXT = 'No account with mail is set up yet. The settings for all accounts apply to every account you add.';
 export const NOT_CONNECTED_TEXT = 'Workers AI is not connected. To use AI checking, add this line at the top level of wrangler.jsonc (next to "durable_objects") and deploy. Until then, mail the AI would have to judge stays hidden from Claude.';
@@ -390,6 +396,10 @@ export function mailFilterPage(v: MailFilterPageView, nonce: string): string {
     problems,
     shown ? notConnectedBanner(v) : '',
     shown && gmail.length > 0 ? `<p class="warn" id="gmail-archive">${esc(gmailArchiveWarning(gmail))}</p>` : '',
+    // S5a: accounts at other providers: the ones no filter applies to, and what a folder rule cannot hide there.
+    shown && v.providerMail !== undefined && v.providerMail.unfiltered.length > 0
+      ? `<p class="warn" id="providers-unfiltered">${esc(unfilteredProvidersWarning(v.providerMail.unfiltered))}</p>` : '',
+    shown && v.providerMail !== undefined ? `<p class="muted" id="providers-folders">${esc(PROVIDER_FOLDER_TEXT)}</p>` : '',
     honestNotes(),
     shown ? `<h2 id="filter-accounts-heading">Your accounts</h2>\n${accountsSection(v)}` : '',
     shown ? editorSection(v) : '',

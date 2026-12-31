@@ -284,3 +284,22 @@ describe('a missing Durable Object method is internal{state_method_missing}; the
     expect(await failure(mk({ check: async () => 'fp', note: async () => { throw missing; } }).propfind(ROOT.caldav, 0, BODY))).toBe('internal:state_method_missing');
   });
 });
+
+describe('S5a: the breaker of an account at another provider', () => {
+  it('is that account\'s own: its fingerprint and its row, apart from iCloud\'s', async () => {
+    const s = new FakeState({ now: () => T0 });
+    const work = davCircuitPort(s, 'work', async () => 'fp-work');
+    for (let i = 0; i < 3; i++) await work.note('failed', 'fp-work');
+    await expect(work.check()).rejects.toMatchObject({ code: 'circuit_open' });
+    await expect(davCircuitPort(s, LEGACY_ACCOUNT, async () => 'fp-icloud').check()).resolves.toBe('fp-icloud');
+    // A new password (another fingerprint) closes it.
+    await expect(davCircuitPort(s, 'work', async () => 'fp-new').check()).resolves.toBe('fp-new');
+  });
+
+  it('a password that is not there is said as `disabled`, not turned into internal', async () => {
+    const s = new FakeState({ now: () => T0 });
+    const port = davCircuitPort(s, 'work', async () => { throw new BridgeError('disabled', { reason: 'account_password_missing' }); });
+    await expect(port.check()).rejects.toMatchObject({ code: 'disabled', detail: { reason: 'account_password_missing' } });
+    expect(s.calls).toEqual([]);
+  });
+});

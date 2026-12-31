@@ -27,6 +27,8 @@ import type { PanelAccount } from '../../../src/settings/doc';
 import { resetSettingsCache } from '../../../src/settings/store';
 import { panelAccount, panelApps, panelDoc, panelSnapshot, STRONG_KEY } from '../config/helpers';
 import { parseMessage } from '../../../src/protocols/mime/parse';
+import { runToolCore } from '../../../src/gateway/tools';
+import { createProviderWorld, PROVIDER_ADDRESS, providerBox, providerDef, providerMessage, providerSeed, type ProviderWorld } from '../../fakes/fake-providers';
 
 afterEach(() => {
   resetSeam();
@@ -62,15 +64,16 @@ describe('the mail specs (the stage-2 form)', () => {
   it('seven tools in registration order, with the targeting, id fields, merge and families of plan §2', () => {
     expect(MAIL_TOOLS.map((s) => s.name)).toEqual(['mail_list_folders', 'mail_search', 'mail_get', 'mail_get_attachment', 'mail_update', 'mail_draft', 'mail_send']);
     const row = (n: string) => { const s = specOf(n); return [s.category, s.op, s.targeting, s.write, s.legacyFamilies] as const; };
-    const reads = ['mail.read', 'm365.mail.read', 'gmail.mail.read'];
+    const reads = ['mail.read', 'm365.mail.read', 'gmail.mail.read', 'other.mail.read'];
     expect(row('mail_list_folders')).toEqual(['mail', 'read', 'fanout', false, reads]);
     expect(row('mail_search')).toEqual(['mail', 'read', 'fanout', false, reads]);
     expect(row('mail_get')).toEqual(['mail', 'read', 'byId', false, reads]);
     expect(row('mail_get_attachment')).toEqual(['mail', 'read', 'byId', false, reads]);
-    // Run 2 S2: a write or send tool's families are iCloud's own or a Google or Microsoft provider's (each account's op decides).
-    expect(row('mail_update')).toEqual(['mail', 'write', 'account', true, ['mail.write', 'm365.mail.read', 'gmail.mail.read']]);
-    expect(row('mail_draft')).toEqual(['mail', 'write', 'account', true, ['mail.write', 'm365.mail.read', 'gmail.mail.read']]);
-    expect(row('mail_send')).toEqual(['mail', 'send', 'account', true, ['mail.send', 'm365.mail.read', 'gmail.mail.read']]);
+    // Run 2 S2: a write or send tool's families are iCloud's own or the panel's: a Google, Microsoft or (S5a) other
+    // provider's (each account's op decides).
+    expect(row('mail_update')).toEqual(['mail', 'write', 'account', true, ['mail.write', 'm365.mail.read', 'gmail.mail.read', 'other.mail.read']]);
+    expect(row('mail_draft')).toEqual(['mail', 'write', 'account', true, ['mail.write', 'm365.mail.read', 'gmail.mail.read', 'other.mail.read']]);
+    expect(row('mail_send')).toEqual(['mail', 'send', 'account', true, ['mail.send', 'm365.mail.read', 'gmail.mail.read', 'other.mail.read']]);
     const search = specOf('mail_search');
     expect(search.targeting === 'fanout' && search.merge).toEqual({ key: 'received', dir: 'desc', compare: 'instant' });
     expect(specOf('mail_list_folders').idFields).toEqual([]);
@@ -452,5 +455,77 @@ describe('D-FIX-ATT: the binary-attachment refusal carries a hint', () => {
     const h = harness();
     h.fake.mail.impl.getAttachment = async () => { throw new BridgeError('unsupported', { reason: 'binary_attachment', hint: BINARY_ATTACHMENT_HINT }); };
     expect(errorOf(await callTool(h, 'mail_get_attachment', { id: MSG, index: 0 }))).toMatchObject({ code: 'unsupported', reason: 'binary_attachment', hint: BINARY_ATTACHMENT_HINT });
+  });
+});
+
+// =====================================================================================================================
+// S5a: the same contract for an account at another provider, over the real entry, session, connector and egress (R9: the
+// outbound gate, the protected folders and the switches are unchanged).
+describe('S5a: the mail tools of a provider account', () => {
+  const run = (w: ProviderWorld, name: string, args: Record<string, unknown>): Promise<Record<string, any>> =>
+    runToolCore(name, args, { deps: w.deps, scope: w.scope, nonce: 'abcdEFGH' }, { sctx: w.sctx }) as Promise<Record<string, any>>;
+  const idOf = (mailbox: string, uv: number, uid: number): string => encodeGlobalId('message', 'fastmail', encodeMessageId(mailbox, uv, uid), () => 'icloud');
+  const folderId = (name: string): string => encodeGlobalId('folder', 'fastmail', name, () => 'icloud');
+
+  it('list, search with its cursor, get: ids name the account, the keys are the contract\'s', async () => {
+    const w = await createProviderWorld({ accounts: [{ id: 'fastmail' }] });
+    const list = await run(w, 'mail_list_folders', { accounts: ['fastmail'] });
+    expect(Object.keys(list.items[0])).toEqual(['id', 'account', 'tags', 'name', 'path', 'kind', 'role', 'messages', 'unseen']);
+    expect(list.items[0]).toMatchObject({ id: folderId('INBOX'), account: 'fastmail', role: 'inbox', messages: 2, unseen: 2 });
+    const first = await run(w, 'mail_search', { accounts: ['fastmail'], limit: 1 });
+    expect(first.items.map((x: { id: string }) => x.id)).toEqual([idOf('INBOX', 11, 2)]);
+    const second = await run(w, 'mail_search', { accounts: ['fastmail'], limit: 1, cursor: first.nextCursor });
+    expect(second.items.map((x: { id: string }) => x.id)).toEqual([idOf('INBOX', 11, 1)]);
+    expect(second.nextCursor).toBeNull();
+    const m = await run(w, 'mail_get', { id: idOf('INBOX', 11, 1) });
+    expect(Object.keys(m).slice(0, 3)).toEqual(['id', 'account', 'tags']);
+    expect(JSON.stringify(m)).toContain('Body of Lunch');
+    expect(w.at('fastmail').imap.commands().some((c) => /STORE|SELECT|EXPUNGE|MOVE|APPEND/.test(c.verb))).toBe(false);
+  });
+
+  it('a send needs the send list: someone else, or draft-only, or the account\'s own cap, saves a draft and submits nothing', async () => {
+    const to = (address: string) => ({ account: 'fastmail', to: [address], subject: 's', body: 'b' });
+    const open = await createProviderWorld({ accounts: [{ id: 'fastmail', def: { dailyCaps: { send: 1 } } }] });
+    expect(await run(open, 'mail_send', to('stranger@example.net'))).toMatchObject({ disposition: 'draft', gate: { decision: 'draft', reason: 'not_allowlisted' }, sentCopySaved: null });
+    expect(open.at('fastmail').smtp.connections).toBe(0);
+    // The owner's own address at the account is no exception: it is not on the send list.
+    expect(await run(open, 'mail_send', to(PROVIDER_ADDRESS))).toMatchObject({ disposition: 'draft' });
+    expect(await run(open, 'mail_send', to('friend@example.org'))).toMatchObject({ disposition: 'sent', gate: { decision: 'send', recipients: ['friend@example.org'] } });
+    expect(await run(open, 'mail_send', to('friend@example.org'))).toMatchObject({ disposition: 'draft', gate: { reason: 'daily_send_cap' } });
+    expect(open.at('fastmail').smtp.mails).toHaveLength(1);
+
+    const own = await createProviderWorld({ accounts: [{ id: 'fastmail', def: { outboundAllowlist: ['nobody@example.net'] } }] });
+    expect(await run(own, 'mail_send', to('friend@example.org'))).toMatchObject({ disposition: 'draft' });
+    const draftOnly = await createProviderWorld({ accounts: [{ id: 'fastmail', def: { draftOnly: true } }] });
+    expect(await run(draftOnly, 'mail_send', to('friend@example.org'))).toMatchObject({ disposition: 'draft', gate: { reason: 'draft_only' } });
+    expect([own, draftOnly].map((w) => w.at('fastmail').smtp.connections)).toEqual([0, 0]);
+  });
+
+  it('nothing is moved into Drafts or Sent, by role, by id or by a name a provider uses for them', async () => {
+    const w = await createProviderWorld({ accounts: [{ id: 'fastmail', seed: providerSeed({ mailboxes: [
+      providerBox('INBOX', 11, [providerMessage(1, 'Lunch')]), providerBox('Outbox copies', 12, [], ['\\Sent']), providerBox('Gesendet', 13), providerBox('Entwürfe', 14), providerBox('Notes', 15),
+    ] }) }] });
+    for (const moveTo of ['sent', 'drafts', folderId('Outbox copies'), folderId('Gesendet'), folderId('Entwürfe')]) {
+      expect(await caught(run(w, 'mail_update', { account: 'fastmail', ids: [idOf('INBOX', 11, 1)], moveTo })), moveTo).toMatchObject({ code: 'gate_refused', detail: { reason: 'protected_folder' } });
+    }
+    expect((await run(w, 'mail_update', { account: 'fastmail', ids: [idOf('INBOX', 11, 1)], moveTo: folderId('Notes') })).results[0]).toMatchObject({ ok: true, newId: idOf('Notes', 15, 1) });
+  });
+
+  it('switches: read-only refuses a write with its reason, a switched-off op too; another account\'s id is refused; nothing is contacted', async () => {
+    const ro = await createProviderWorld({ accounts: [{ id: 'fastmail', def: { readOnly: true } }] });
+    expect(await caught(run(ro, 'mail_draft', { account: 'fastmail', to: [], subject: 's', body: 'b' }))).toMatchObject({ code: 'disabled', detail: { reason: 'read_only' } });
+    const noSend = await createProviderWorld({ accounts: [{ id: 'fastmail', def: { mail: { ...providerDef().mail!, ops: { read: true, write: true, send: false } } } }] });
+    expect(await caught(run(noSend, 'mail_send', { account: 'fastmail', to: ['friend@example.org'], subject: 's', body: 'b' }))).toMatchObject({ code: 'disabled', detail: { reason: 'op_disabled' } });
+    expect(await caught(run(noSend, 'mail_update', { account: 'fastmail', ids: [encodeGlobalId('message', 'icloud', encodeMessageId('INBOX', 11, 1))], markRead: true }))).toMatchObject({ code: 'invalid_input' });
+    expect([ro.connects, noSend.connects]).toEqual([[], []]);
+  });
+
+  it('a server without what an operation needs says so plainly, and nothing is changed', async () => {
+    const bare = await createProviderWorld({ accounts: [{ id: 'fastmail', seed: providerSeed({ capabilities: ['IMAP4rev1', 'SASL-IR'], mailboxes: [providerBox('INBOX', 11, [providerMessage(1, 'Lunch')]), providerBox('Notes', 15)] }) }] });
+    expect(await caught(run(bare, 'mail_update', { account: 'fastmail', ids: [idOf('INBOX', 11, 1)], moveTo: folderId('Notes') }))).toMatchObject({ code: 'unsupported', detail: { reason: 'move_unavailable' } });
+    expect(await caught(run(bare, 'mail_update', { account: 'fastmail', ids: [idOf('INBOX', 11, 1)], remove: true }))).toMatchObject({ code: 'unsupported', detail: { reason: 'folder_role_missing' } });
+    expect(await caught(run(bare, 'mail_draft', { account: 'fastmail', to: [], subject: 's', body: 'b' }))).toMatchObject({ code: 'unsupported', detail: { reason: 'folder_role_missing' } });
+    expect(bare.at('fastmail').imap.messages('INBOX')!.map((m) => m.flags)).toEqual([[]]);
+    expect(bare.at('fastmail').imap.sent('UID STORE')).toEqual([]);
   });
 });

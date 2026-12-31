@@ -27,6 +27,7 @@ import type { ConnectorManifestDecl } from '../../../src/gateway/contract';
 import { bindSettings, type BoundChecker, type CheckResult, checkRequest, compileManifest } from '../../../src/gateway/routes';
 import { isWellFormed } from '../../../src/core/intrinsics';
 import { caldav } from '../../../src/connectors/caldav/manifest';
+import { caldav as caldavS4 } from '../../fixtures/frozen/caldav-manifest-s4';
 import { gmailMail } from '../../../src/connectors/gmail-mail/manifest';
 import { gmailMail as gmailMailS1a } from '../../fixtures/frozen/gmail-mail-manifest-s1a';
 import { graphMail } from '../../../src/connectors/graph-mail/manifest';
@@ -67,9 +68,12 @@ const BEDS = {
 /**
  * The five declarations as they were at the committed S1a checker (6ed6358): the Graph and Gmail declarations are the frozen
  * copies (test/fixtures/frozen), since step S2 gave the live ones write routes, which changed the corpus (not the checker's
- * answers on the old requests). The pinned digest below is of THIS corpus.
+ * answers on the old requests). The generic CalDAV declaration is the frozen copy too (unchanged from S1a to S4), since step
+ * S5a gave the live one wide routes; iCloud's two are the live ones, whose routes must answer exactly as before. The pinned
+ * digest below is of THIS corpus.
  */
-const BEDS_S1A = { ...BEDS, graph: bed(graphMailS1a as ConnectorManifestDecl), gmail: bed(gmailMailS1a as ConnectorManifestDecl) } as const;
+const BEDS_S1A = { ...BEDS, caldav: bed(caldavS4 as ConnectorManifestDecl, { root: 'caldav.example.com' }),
+  graph: bed(graphMailS1a as ConnectorManifestDecl), gmail: bed(gmailMailS1a as ConnectorManifestDecl) } as const;
 
 /** The request a well-behaved connector would make on route `r` for `path`: today's header values, a body when allowed. */
 function requestFor(r: RouteLike, path: string, headers?: Record<string, string>): Record<string, unknown> {
@@ -165,7 +169,7 @@ function corpus(check: (checker: BoundChecker, endpoint: string, req: unknown) =
     [BEDS.calendar, 'event-put', '/123/calendars/home/x.ics'], [BEDS.calendar, 'event-delete', '/123/calendars/home/x.ics'],
     [BEDS.calendar, 'event-create', '/123/calendars/home/x.ics'], [BEDS.calendar, 'calendar-probe', '/123/calendars/home/'],
     [BEDS.contacts, 'card-put', '/123/carddavhome/card/x.vcf'], [BEDS.contacts, 'card-delete', '/123/carddavhome/card/x.vcf'],
-    [BEDS.caldav, 'event-put', '/123/calendars/home/x.ics'],
+    [beds.caldav, 'event-put', '/123/calendars/home/x.ics'],
   ];
   for (const [b, route, path] of tagged) {
     const ep = b.endpoints.find((e) => e.routes.some((r) => r.name === route))!;
@@ -217,7 +221,10 @@ const PINNED = { checks: 25_799, accepted: 1_862, digest: 'aa23afb4a43d13b22f409
 /** Pinned at S2 from the S2 checker over the live declarations (see the test that uses it). */
 // Re-pinned in the S2 fix pass (finding C-4): folder-get no longer accepts a lowercase word, so the 8 recorded
 // well-known reads are no longer accepted under folder-get (was accepted 1,899, digest b778c9aa…6a6e).
-const PINNED_LIVE = { checks: 28_715, accepted: 1_891, digest: '6d403abca00f4b60efe4d30027c0666ab79cd2560105c5cde5263892de7128b3' };
+// Re-pinned at S5a: the generic CalDAV declaration (the `caldav` bed) now takes any server's paths and asks /.well-known, so
+// it accepts more and is asked more; PINNED, built over the frozen S4 copy of it, did not move (was 28,715 checks, 1,891
+// accepted, digest 6d403abc…28b3).
+const PINNED_LIVE = { checks: 29_057, accepted: 2_065, digest: 'e98782279636376d02fa745eca5088e5e0f1707f91c0a60b72357784c41ea643' };
 
 // =====================================================================================================================
 describe('A. without the option the checker answers exactly as the committed one', () => {

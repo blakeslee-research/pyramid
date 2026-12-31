@@ -7,7 +7,7 @@
 //   t.deps (AppDeps) · t.state (FakeState) · t.sctx (ServiceContext) · t.scope (RequestScope) · t.logs (parsed lines)
 import { parseConfig, type Config } from '../../src/core/config';
 import type { AppDeps, RequestScope, ServiceContext } from '../../src/core/context';
-import { createEgress, type ConnectFn, type Egress } from '../../src/core/egress';
+import { createEgress, createWebEgress, type ConnectFn, type Egress } from '../../src/core/egress';
 import type { Env } from '../../src/core/env';
 import { createLogger, type Logger } from '../../src/core/log';
 import type { BridgeStateApi } from '../../src/core/state';
@@ -104,6 +104,11 @@ export interface TestDepsOptions {
   fetch?: typeof fetch;
   /** Socket impl for IMAP/SMTP (e.g. `new ScriptedConnector(scripts).connect`). */
   connect?: ConnectFn;
+  /**
+   * Web tool requests (S4) go to this fetch (`new FakeWeb().fetch`, test/fakes/fake-web.ts), behind the REAL createWebEgress; unset, a
+   * request fails as any unexpected one. When set, env.STATE reaches `state` (unless `env` gives its own), so stored keys open.
+   */
+  web?: typeof fetch;
   now?: () => number;
   /** Service budget for `sctx` (default LIMITS.toolBudgetMs = 120 s). */
   budgetMs?: number;
@@ -118,10 +123,12 @@ export interface TestDeps {
 }
 
 export function createTestDeps(o: TestDepsOptions = {}): TestDeps {
-  const env = testEnv(o.env ?? {});
-  const cfg = parseConfig(env);
   const now = o.now ?? (() => Date.now());
   const fakeState = o.state ?? new FakeState({ now });
+  const env = testEnv({
+    ...(o.web !== undefined ? { STATE: { idFromName: () => ({}), get: () => fakeState } as unknown as Env['STATE'] } : {}), ...o.env,
+  });
+  const cfg = parseConfig(env);
   const state: BridgeStateApi = fakeState;
   const { log, lines, records } = captureLogger();
   const real = createEgress(env, cfg, {
@@ -130,12 +137,13 @@ export function createTestDeps(o: TestDepsOptions = {}): TestDeps {
   });
   const egressCalls: TestDeps['egressCalls'] = [];
   const egress: Egress = {
-    openTcp: (service, timeoutMs) => { egressCalls.push({ kind: 'tcp', detail: service }); return real.openTcp(service, timeoutMs); },
+    openTcp: (service, timeoutMs, login) => { egressCalls.push({ kind: 'tcp', detail: service }); return real.openTcp(service, timeoutMs, login); },
     davFetch: (req) => { egressCalls.push({ kind: 'dav', detail: `${req.method} ${req.url}` }); return real.davFetch(req); },
     linkedFetch: (req) => { egressCalls.push({ kind: 'linked', detail: `${req.target} ${req.path}` }); return real.linkedFetch(req); },
   };
   const scope = testScope();
   const sctx = testServiceContext(log, o.budgetMs ?? 120_000, scope.correlationId);
-  const deps: AppDeps = { env, cfg, log, state, egress, now };
+  const webEgress = createWebEgress(env, cfg, { fetch: o.web ?? noNetworkFetch });
+  const deps: AppDeps = { env, cfg, log, state, egress, webEgress, now };
   return { deps, env, cfg, state: fakeState, egress, log, logs: lines, records, scope, sctx, egressCalls };
 }

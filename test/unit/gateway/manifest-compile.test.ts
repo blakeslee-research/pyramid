@@ -519,17 +519,24 @@ describe('write routes declare their precondition', () => {
   }
 });
 
-describe('the iCloud presets reuse the generic route lists unchanged', () => {
+// S5a: the generic DAV declarations take any server's paths, so the iCloud presets declare their own narrow ones. What
+// must still hold is that a preset asks for nothing its base does not: the same routes, differing in the path alone.
+describe('the iCloud presets declare the generic routes with iCloud’s own, narrower paths', () => {
   for (const [preset, base] of [['icloud-calendar', 'caldav'], ['icloud-contacts', 'carddav']] as const) {
-    it(`${preset} uses ${base}’s routes, the same list object, with nothing added or removed`, () => {
+    it(`${preset} has ${base}’s routes but the well-known one, each the same except for its path`, () => {
       const a = endpointsOf(decl(preset));
       const b = endpointsOf(decl(base));
       expect(a).toHaveLength(1);
       expect(b).toHaveLength(1);
-      expect(a[0]!.routes).toBe(b[0]!.routes);
-      expect(a[0]!.routes.map((r) => r.name)).toEqual(b[0]!.routes.map((r) => r.name));
+      expect(a[0]!.routes).not.toBe(b[0]!.routes);
+      const shared = b[0]!.routes.filter((r) => r.name !== 'well-known');
+      expect(b[0]!.routes.length).toBe(shared.length + 1);
+      const noPath = ({ path: _p, ...rest }: RouteSpec): unknown => rest;
+      expect(a[0]!.routes.map(noPath)).toEqual(shared.map(noPath));
+      a[0]!.routes.forEach((r, i) => expect(r.path, r.name).not.toBe(shared[i]!.path));
       expect(a[0]!.name).toBe(b[0]!.name);
       expect(a[0]!.auth).toBe(b[0]!.auth);
+      expect(decl(preset).errorFields).toEqual(decl(base).errorFields);
     });
   }
 });

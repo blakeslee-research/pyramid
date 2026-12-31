@@ -3,13 +3,19 @@
 import { normalizeAddress } from './address';
 import type { Env } from './env';
 import { ID_PATTERNS } from './ids';
+import { ICLOUD_PANEL_LOGIN, type DavServer, type PasswordOwner } from './provider-endpoints';
 import { secretPresent, secretStrength } from './secrets';
+import type { BasicsIdentity, BasicsSwitch, BasicsView } from '../settings/basics-doc';
 import type { SettingsProblem, SettingsSnapshot, SettingsView } from '../settings/doc';
+import type { ProviderAccount } from '../settings/provider-doc';
 
 export type Family = 'mail.read' | 'mail.write' | 'mail.send' | 'calendar.read' | 'calendar.write' | 'contacts.read' | 'contacts.write'
   // Google and Microsoft mail accounts (Run 2, S2): no deployment variable; withSettings derives them from the panel's
   // accounts (kept as families so the tool listing order is unchanged).
-  | 'm365.mail.read' | 'gmail.mail.read';
+  | 'm365.mail.read' | 'gmail.mail.read'
+  // Accounts at other providers (S5a): no deployment variable either; withSettings derives them from the panel's `providers`
+  // section. Each is on while an enabled provider account has that service; an op of one account is decided by its binding.
+  | 'other.mail.read' | 'other.calendar.read' | 'other.contacts.read';
 /** A REST mail provider family key (kept for the listing order and the tool groups). */
 export type LinkedProvider = 'm365' | 'gmail';
 export const LINKED_PROVIDERS: readonly LinkedProvider[] = Object.freeze(['m365', 'gmail'] as const);
@@ -24,8 +30,8 @@ export type ConfigProblem = 'hostname_invalid' | 'mail_address_invalid' | 'imap_
   | 'limit_send_per_day_invalid' | 'limit_drafts_per_day_invalid' | 'limit_mail_updates_per_day_invalid'
   | 'limit_mail_trash_per_day_invalid' | 'limit_calendar_writes_per_day_invalid' | 'limit_contact_writes_per_day_invalid'
   | 'limit_deletes_per_day_invalid'
-  // LINKED_TOKEN_KEY (seals the stored refresh tokens) absent or weak while the panel declares a Google or Microsoft
-  // account (raised by withSettings).
+  // LINKED_TOKEN_KEY (seals the stored refresh tokens and passwords) absent or weak while the panel declares a Google or
+  // Microsoft account, an account at another provider, or the iCloud password (raised by withSettings).
   | 'linked_token_key_missing'
   // PANEL_SETTINGS set to something other than "on", "off" or empty: the stored settings still apply (as "on").
   | 'panel_settings_invalid';
@@ -50,12 +56,21 @@ export interface PanelOverlay {
   readonly problems: readonly SettingsProblem[];
 }
 
+/** Whose Config a scoped Config is (accountConfig): one account at another provider and the login that decides where its
+ *  password goes. */
+export interface AccountScope {
+  readonly id: string;
+  readonly login: PasswordOwner;
+  /** The provider files its own Sent copy (the owner's setting), so Pyramid saves none. */
+  readonly serverSavesSent: boolean;
+}
+
 export interface Config {
   hostname: string; origin: string; resource: string;     // 'mcp.example.com' | 'https://mcp.example.com' | origin + '/mcp'
   disabledByEnv: boolean;
   mail: { address: string; imapUser: string; smtpUser: string; domain: string } | null;
   dav: { user: string } | null;
-  hasApplePassword: boolean;
+  hasApplePassword: boolean;                // the Worker secret, or a password stored on the panel (icloudLogin)
   flags: Readonly<Record<Family, boolean>>; effective: Readonly<Record<Family, boolean>>;
   allowlist: ReadonlySet<string>;           // normalized lowercase; with a panel `policy` section: the panel list ∩ the legacy ceiling
   selfAddresses: ReadonlySet<string>;       // MAIL_ADDRESS, DAV_USERNAME, and — when MAIL_ADDRESS's domain is icloud.com, me.com
@@ -80,6 +95,18 @@ export interface Config {
   legacyCeilings: LegacyCeilings;
   /** null: no stored settings applied (parseConfig, an empty document, PANEL_SETTINGS=off); else what withSettings applied. */
   panel: PanelOverlay | null;
+  /** S5a: where iCloud's password comes from. Not null: the owner stored one on the panel, and only that one is used (it
+   *  wins over the Worker secret; when it cannot be opened iCloud is refused). null: the Worker secret, as before S5a. */
+  readonly icloudLogin: PasswordOwner | null;
+  /** S5a: not null only in a scoped Config (accountConfig): the provider account this Config stands for. */
+  readonly account: AccountScope | null;
+  /** S5b: not null only when iCloud's address and sign-in names come from the panel (applyBasics): the names in use. They then
+   *  travel with every calendar and contacts request (icloudUserOf) and mark every cached iCloud value (R13). null: the config
+   *  file's names, and always in a scoped Config. */
+  readonly icloudIdentity: { readonly mailUser: string; readonly calendarUser: string } | null;
+  /** S5b: what the config file says of each CAP_ switch (R12): 'on' = `true` (the panel may switch it off), 'off' = present and
+   *  anything else (always wins), 'absent' (the panel decides; off with nothing stored). */
+  readonly switchVars: Readonly<Record<BasicsSwitch, 'on' | 'off' | 'absent'>>;
   problems: readonly ConfigProblem[];
 }
 
@@ -106,10 +133,11 @@ export const DAILY_CAP_SETTINGS: Readonly<Record<keyof Config['limits'], Readonl
 
 export const FAMILIES: readonly Family[] = Object.freeze([
   'mail.read', 'mail.write', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read', 'contacts.write',
-  'm365.mail.read', 'gmail.mail.read',
+  'm365.mail.read', 'gmail.mail.read', 'other.mail.read', 'other.calendar.read', 'other.contacts.read',
 ] as const);
 
-/** Each family's deployment switch; the two REST mail families have none (withSettings derives them). */
+/** Each family's deployment switch; the panel's families (Google, Microsoft, other providers) have none (withSettings
+ *  derives them). */
 const FLAG_VARS: Readonly<Partial<Record<Family, keyof Env>>> = {
   'mail.read': 'CAP_MAIL_READ', 'mail.write': 'CAP_MAIL_WRITE', 'mail.send': 'CAP_MAIL_SEND',
   'calendar.read': 'CAP_CALENDAR_READ', 'calendar.write': 'CAP_CALENDAR_WRITE',
@@ -355,6 +383,70 @@ export function parseMailboxOverrides(v: string): Partial<Record<MailboxRole, st
   return out;
 }
 
+/** iCloud's own families (the ones the Apple password decides), which are also the ones with a CAP_ variable. */
+const ICLOUD_FAMILIES: readonly BasicsSwitch[] = ['mail.read', 'mail.write', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read', 'contacts.write'];
+
+/** The three identity variables as the config file has them, trimmed; undefined: absent or empty. */
+interface RawIdentity { readonly mail: string | undefined; readonly imap: string | undefined; readonly dav: string | undefined }
+/** Parsed Config → its raw identity variables, for applyBasics (a switch change decides again which of them is a problem). */
+const RAW_IDENTITY = new WeakMap<Config, RawIdentity>();
+
+/**
+ * THE ONE DERIVATION of iCloud's identity, for the config file (parseConfig) and the panel's values (applyBasics) alike:
+ * `mail`, `dav`, the owner's own addresses, and the problems mail_address_invalid, imap_user_invalid, dav_user_missing and
+ * password_missing, raised in this order.
+ */
+function deriveIdentity(raw: RawIdentity, aliases: readonly string[], flags: Readonly<Record<Family, boolean>>, hasApplePassword: boolean,
+  problem: (p: ConfigProblem) => void): { mail: Config['mail']; dav: Config['dav']; selfAddresses: Set<string> } {
+  const anyMail = flags['mail.read'] || flags['mail.write'] || flags['mail.send'];
+  const anyDav = flags['calendar.read'] || flags['calendar.write'] || flags['contacts.read'] || flags['contacts.write'];
+
+  // Mail identity.
+  const mailAddress = raw.mail === undefined ? null : normalizeAddress(raw.mail);
+  if ((raw.mail !== undefined && mailAddress === null) || (raw.mail === undefined && anyMail)) problem('mail_address_invalid');
+  let mail: Config['mail'] = null;
+  if (mailAddress !== null) {
+    let imapUser: string | null;
+    if (raw.imap === undefined) imapUser = mailAddress;
+    else if (raw.imap.includes('@')) imapUser = normalizeAddress(raw.imap);
+    else imapUser = LOCAL_PART_RE.test(raw.imap) ? raw.imap : null;
+    if (imapUser === null) problem('imap_user_invalid');
+    else mail = { address: mailAddress, imapUser, smtpUser: mailAddress, domain: mailAddress.slice(mailAddress.lastIndexOf('@') + 1) };
+  }
+
+  // DAV identity.
+  const davUser = raw.dav === undefined ? null : normalizeAddress(raw.dav);
+  const dav: Config['dav'] = davUser === null ? null : { user: davUser };
+  if (dav === null && (anyDav || raw.dav !== undefined)) problem('dav_user_missing');
+  if (!hasApplePassword && (anyMail || anyDav)) problem('password_missing');
+
+  // Self addresses (never added to the allowlist).
+  const selfAddresses = new Set<string>();
+  if (mailAddress !== null) {
+    selfAddresses.add(mailAddress);
+    const at = mailAddress.lastIndexOf('@');
+    const local = mailAddress.slice(0, at);
+    if (APPLE_MAIL_DOMAINS.has(mailAddress.slice(at + 1))) {
+      for (const d of APPLE_MAIL_DOMAINS) {
+        const alias = normalizeAddress(`${local}@${d}`);
+        if (alias !== null) selfAddresses.add(alias);
+      }
+    }
+  }
+  if (davUser !== null) selfAddresses.add(davUser);
+  for (const a of aliases) selfAddresses.add(a);
+  return { mail: mail === null ? null : Object.freeze(mail), dav: dav === null ? null : Object.freeze(dav), selfAddresses };
+}
+
+/** Effective families: the switch is on and iCloud can serve it (identity and password present). */
+function deriveEffective(flags: Readonly<Record<Family, boolean>>, mail: Config['mail'], dav: Config['dav'], hasApplePassword: boolean): Record<Family, boolean> {
+  const mailOk = mail !== null && hasApplePassword;
+  const davOk = dav !== null && hasApplePassword;
+  const effective = {} as Record<Family, boolean>;
+  for (const f of FAMILIES) effective[f] = flags[f] && (f.startsWith('mail.') ? mailOk : davOk);
+  return effective;
+}
+
 export function parseConfig(env: Env): Config {
   const problems: ConfigProblem[] = [];
   const problem = (p: ConfigProblem): void => { if (!problems.includes(p)) problems.push(p); };
@@ -365,8 +457,12 @@ export function parseConfig(env: Env): Config {
     const variable = FLAG_VARS[f];
     flags[f] = variable !== undefined && e[variable] === 'true';
   }
-  const anyMail = flags['mail.read'] || flags['mail.write'] || flags['mail.send'];
-  const anyDav = flags['calendar.read'] || flags['calendar.write'] || flags['contacts.read'] || flags['contacts.write'];
+  const switchVars = {} as Record<BasicsSwitch, 'on' | 'off' | 'absent'>;
+  for (const f of ICLOUD_FAMILIES) {
+    // Only an undefined variable is absent (legacyLayer in src/config/load.ts reads them the same way).
+    const v = e[FLAG_VARS[f] ?? ''];
+    switchVars[f] = v === undefined ? 'absent' : v === 'true' ? 'on' : 'off';
+  }
 
   // Hostname.
   const hostname = parseHostname(opt(e.PUBLIC_HOSTNAME));
@@ -374,30 +470,12 @@ export function parseConfig(env: Env): Config {
   const origin = hostname === null ? '' : `https://${hostname}`;
   const resource = hostname === null ? '' : `${origin}/mcp`;
 
-  // Mail identity.
-  const rawMail = opt(e.MAIL_ADDRESS);
-  const mailAddress = rawMail === undefined ? null : normalizeAddress(rawMail);
-  if ((rawMail !== undefined && mailAddress === null) || (rawMail === undefined && anyMail)) problem('mail_address_invalid');
-  let mail: Config['mail'] = null;
-  if (mailAddress !== null) {
-    const rawImap = opt(e.IMAP_USERNAME);
-    let imapUser: string | null;
-    if (rawImap === undefined) imapUser = mailAddress;
-    else if (rawImap.includes('@')) imapUser = normalizeAddress(rawImap);
-    else imapUser = LOCAL_PART_RE.test(rawImap) ? rawImap : null;
-    if (imapUser === null) problem('imap_user_invalid');
-    else mail = { address: mailAddress, imapUser, smtpUser: mailAddress, domain: mailAddress.slice(mailAddress.lastIndexOf('@') + 1) };
-  }
-
-  // DAV identity.
-  const rawDav = opt(e.DAV_USERNAME);
-  const davUser = rawDav === undefined ? null : normalizeAddress(rawDav);
-  const dav: Config['dav'] = davUser === null ? null : { user: davUser };
-  if (dav === null && (anyDav || rawDav !== undefined)) problem('dav_user_missing');
-
-  // Secrets (presence only).
+  // iCloud's identity (mail, DAV, self addresses) and the presence of its password.
+  const rawIdentity: RawIdentity = { mail: opt(e.MAIL_ADDRESS), imap: opt(e.IMAP_USERNAME), dav: opt(e.DAV_USERNAME) };
   const hasApplePassword = secretPresent(env, 'APPLE_APP_PASSWORD');
-  if (!hasApplePassword && (anyMail || anyDav)) problem('password_missing');
+  const { mail, dav, selfAddresses } = deriveIdentity(rawIdentity, [], flags, hasApplePassword, problem);
+
+  // Secrets (strength only).
   if (secretStrength(env, 'SETUP_TOKEN') === 'weak') problem('setup_token_weak');
 
   // Hard kill switch (fails closed; an unrecognised value disables and is a problem).
@@ -405,10 +483,7 @@ export function parseConfig(env: Env): Config {
   if (bridgeDisabled.invalid) problem('bridge_disabled_invalid');
 
   // Effective families.
-  const mailOk = mail !== null && hasApplePassword;
-  const davOk = dav !== null && hasApplePassword;
-  const effective = {} as Record<Family, boolean>;
-  for (const f of FAMILIES) effective[f] = flags[f] && (f.startsWith('mail.') ? mailOk : davOk);
+  const effective = deriveEffective(flags, mail, dav, hasApplePassword);
 
   // Time zone.
   const rawTz = opt(e.OWNER_TIMEZONE);
@@ -434,21 +509,6 @@ export function parseConfig(env: Env): Config {
     if (ok) for (const a of parsed) allowlist.add(a);
     else problem('allowlist_invalid');
   }
-
-  // Self addresses (never added to the allowlist).
-  const selfAddresses = new Set<string>();
-  if (mailAddress !== null) {
-    selfAddresses.add(mailAddress);
-    const at = mailAddress.lastIndexOf('@');
-    const local = mailAddress.slice(0, at);
-    if (APPLE_MAIL_DOMAINS.has(mailAddress.slice(at + 1))) {
-      for (const d of APPLE_MAIL_DOMAINS) {
-        const alias = normalizeAddress(`${local}@${d}`);
-        if (alias !== null) selfAddresses.add(alias);
-      }
-    }
-  }
-  if (davUser !== null) selfAddresses.add(davUser);
 
   // Writable shared calendars.
   const calendarWriteShared = new Set<string>();
@@ -509,6 +569,9 @@ export function parseConfig(env: Env): Config {
   const linkedTokenKeyStrong = secretStrength(env, 'LINKED_TOKEN_KEY') === 'strong';
   effective['m365.mail.read'] = false;
   effective['gmail.mail.read'] = false;
+  effective['other.mail.read'] = false;
+  effective['other.calendar.read'] = false;
+  effective['other.contacts.read'] = false;
   if (parsePanelSettings(e.PANEL_SETTINGS).invalid) problem('panel_settings_invalid');
 
   // The legacy ceilings over the panel's lists (decision D). A variable that is PRESENT is a ceiling, even when empty
@@ -518,11 +581,10 @@ export function parseConfig(env: Env): Config {
     writableSharedCalendars: typeof e.CALENDAR_WRITE_SHARED === 'string' ? Object.freeze([...calendarWriteShared]) : null,
   });
 
-  return Object.freeze({
+  const out: Config = Object.freeze({
     hostname: hostname ?? '', origin, resource,
     disabledByEnv: bridgeDisabled.disabled,
-    mail: mail === null ? null : Object.freeze(mail),
-    dav: dav === null ? null : Object.freeze(dav),
+    mail, dav,
     hasApplePassword,
     flags: Object.freeze(flags), effective: Object.freeze(effective),
     allowlist, selfAddresses, calendarWriteShared, timeZone,
@@ -539,8 +601,14 @@ export function parseConfig(env: Env): Config {
     linkedTokenKeyStrong,
     legacyCeilings,
     panel: null,
+    icloudLogin: null,
+    account: null,
+    icloudIdentity: null,
+    switchVars: Object.freeze(switchVars),
     problems: Object.freeze(problems),
   });
+  RAW_IDENTITY.set(out, rawIdentity);
+  return out;
 }
 
 export const CONFIG_VARS = [
@@ -552,14 +620,20 @@ export const CONFIG_VARS = [
   'MAILBOX_OVERRIDES', 'BRIDGE_DISABLED', 'PANEL_SETTINGS',
 ] as const;
 
+/** The config file's variables by name, as the file has them; null: not set. CONFIG_VARS holds no secret. */
+export function configVarsOf(env: Env): Readonly<Record<(typeof CONFIG_VARS)[number], string | null>> {
+  const e = env as unknown as Record<string, unknown>;
+  return Object.fromEntries(CONFIG_VARS.map((k) => [k, typeof e[k] === 'string' ? e[k] : null])) as Record<(typeof CONFIG_VARS)[number], string | null>;
+}
+
 /** Memo key: every var value plus secret presence (and SETUP_TOKEN strength) and rate-limit binding presence. No secret value. */
 export function configKey(env: Env): string {
-  const e = env as unknown as Record<string, unknown>;
-  const vars = CONFIG_VARS.map((k) => (typeof e[k] === 'string' ? e[k] : null));
+  const file = configVarsOf(env);
+  const vars = CONFIG_VARS.map((k) => file[k]);
   const pw = secretPresent(env, 'APPLE_APP_PASSWORD');
   const st = secretStrength(env, 'SETUP_TOKEN');
   const linked = secretStrength(env, 'LINKED_TOKEN_KEY');
-  return JSON.stringify([vars, pw, st, e.RL_MCP != null, e.RL_AUTH != null, linked]);
+  return JSON.stringify([vars, pw, st, env.RL_MCP != null, env.RL_AUTH != null, linked]);
 }
 
 let memo: { key: string; cfg: Config } | null = null;
@@ -584,24 +658,151 @@ const OVERLAYS = new WeakMap<Config, WeakMap<SettingsView, { rev: number; source
 
 /** The deployment Config `cfg` was overlaid from (itself when it is not an overlay). */
 export function baseConfigOf(cfg: Config): Config {
-  return BASE_OF.get(cfg) ?? cfg;
+  const model = modelConfigOf(cfg);
+  return BASE_OF.get(model) ?? model;
 }
 
 function viewIsEmpty(v: SettingsView): boolean {
-  return v.apps === null && v.accounts === null && v.icloud === null && v.policy === null;
+  return v.apps === null && v.accounts === null && v.icloud === null && v.policy === null
+    && (v.providers === null || v.providers === undefined) && (v.basics === null || v.basics === undefined);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The config file's values and the panel's (S5b)
+//
+// ONE IDEA: a panel value counts as if it stood in the config file. applyBasics gives the deployment Config that parseConfig would
+// give for a file with those values, through the same derivation (deriveIdentity, deriveEffective), and withSettings starts from
+// it. With no `basics` section it answers the very same object, so nothing that hangs on the Config moves.
+// test/unit/core/basics-config.test.ts holds applyBasics equal to parseConfig.
+
+/** The problems in the order parseConfig raises them. */
+const PROBLEM_ORDER: readonly ConfigProblem[] = [
+  'hostname_invalid', 'mail_address_invalid', 'imap_user_invalid', 'dav_user_missing', 'password_missing', 'setup_token_weak',
+  'bridge_disabled_invalid', 'timezone_invalid', 'allowlist_invalid', 'calendar_write_shared_invalid', 'extra_redirect_invalid',
+  'ip_extra_invalid', ...Object.values(DAILY_CAP_SETTINGS).map((s) => s.problem), 'mailbox_overrides_invalid',
+  'ratelimit_binding_missing', 'panel_settings_invalid', 'linked_token_key_missing',
+];
+const IDENTITY_PROBLEMS: readonly ConfigProblem[] = ['mail_address_invalid', 'imap_user_invalid', 'dav_user_missing', 'password_missing'];
+
+/** Deployment Config → (validated `basics` → the Config with those values): one object per pair, for the memos downstream. */
+const WITH_BASICS = new WeakMap<Config, WeakMap<BasicsView, Config>>();
+
+/**
+ * The deployment Config `base` as if the config file held the panel's values `basics` (null: `base` ITSELF, the same object):
+ *  - the seven switches (R12): a CAP_ variable that is present and not `true` is off whatever the panel says; else the panel's
+ *    value, and where it has none, `base`'s. A `failClosed` section: all seven off (R14);
+ *  - `mail`, `dav` and `selfAddresses` of the panel's identity, taken whole (its further addresses are own addresses too), and
+ *    `icloudIdentity`; without one, `base`'s;
+ *  - `timeZone`, `mailboxOverrides` ({}: no override at all) and `imapMaxConnections`, each where the panel has a value;
+ *  - `effective` and `problems` judged again from the result, in parseConfig's order.
+ * Memoized per pair; baseConfigOf leads back to `base`. Pure; never throws for a validated view.
+ */
+export function applyBasics(base: Config, basics: BasicsView | null | undefined): Config {
+  if (basics === null || basics === undefined) return base;
+  let per = WITH_BASICS.get(base);
+  if (per === undefined) {
+    per = new WeakMap();
+    WITH_BASICS.set(base, per);
+  }
+  const hit = per.get(basics);
+  if (hit !== undefined) return hit;
+
+  const flags = { ...base.flags } as Record<Family, boolean>;
+  for (const f of ICLOUD_FAMILIES) {
+    const wanted = Object.hasOwn(basics.switches, f) ? basics.switches[f] : undefined;
+    if (basics.failClosed) flags[f] = false;
+    else if (wanted !== undefined) flags[f] = wanted === true && base.switchVars[f] !== 'off';
+  }
+
+  let problems = [...base.problems];
+  const drop = (gone: readonly ConfigProblem[]): void => { problems = problems.filter((p) => !gone.includes(p)); };
+  const id = basics.icloud;
+  let { mail, dav, selfAddresses } = base;
+  const raw: RawIdentity | undefined = id !== null
+    ? { mail: id.address, imap: id.mailUser ?? undefined, dav: id.calendarUser ?? id.address }
+    : RAW_IDENTITY.get(base);
+  // A Config that parseConfig did not make (a copy with other values) and no panel identity: its identity stays as it is.
+  if (raw !== undefined) {
+    drop(IDENTITY_PROBLEMS);
+    ({ mail, dav, selfAddresses } = deriveIdentity(raw, id?.aliases ?? [], flags, base.hasApplePassword, (p) => { problems.push(p); }));
+  }
+  if (basics.timeZone !== null) drop(['timezone_invalid']);
+  if (basics.folders !== null) drop(['mailbox_overrides_invalid']);
+  problems.sort((a, b) => PROBLEM_ORDER.indexOf(a) - PROBLEM_ORDER.indexOf(b));
+
+  const out: Config = Object.freeze({
+    ...base,
+    mail, dav, selfAddresses,
+    flags: Object.freeze(flags), effective: Object.freeze(deriveEffective(flags, mail, dav, base.hasApplePassword)),
+    timeZone: basics.timeZone ?? base.timeZone,
+    mailboxOverrides: basics.folders === null ? base.mailboxOverrides : Object.freeze({ ...basics.folders }),
+    imapMaxConnections: basics.connections ?? base.imapMaxConnections,
+    icloudIdentity: id !== null && mail !== null && dav !== null
+      ? Object.freeze({ mailUser: mail.imapUser, calendarUser: dav.user }) : base.icloudIdentity,
+    problems: Object.freeze(problems),
+  });
+  BASE_OF.set(out, base);
+  per.set(basics, out);
+  return out;
+}
+
+/** What the config file says, in the panel's terms: what applies where the panel has no value, and what `Move these settings to
+ *  the panel` copies. `icloud` is null when the file has no valid address or no valid sign-in name for calendars and contacts;
+ *  a name equal to the address is null in it. */
+export interface FileBasics {
+  readonly icloud: Readonly<BasicsIdentity> | null;
+  /** {}: every role is found by itself. */
+  readonly folders: Readonly<Partial<Record<MailboxRole, string>>>;
+  readonly connections: 1 | 2 | 3;
+  readonly timeZone: string;
+  /** On only where the CAP_ variable is `true`. */
+  readonly switches: Readonly<Record<BasicsSwitch, boolean>>;
+}
+
+/** The config file's values behind `cfg` (an overlay, or a Config with the panel's values, is taken back to its deployment
+ *  Config first). Pure. */
+export function fileBasicsOf(cfg: Config): FileBasics {
+  const base = baseConfigOf(cfg);
+  const { mail, dav } = base;
+  const switches = {} as Record<BasicsSwitch, boolean>;
+  for (const f of ICLOUD_FAMILIES) switches[f] = base.flags[f] === true;
+  return Object.freeze({
+    icloud: mail === null || dav === null ? null : Object.freeze({
+      address: mail.address,
+      mailUser: mail.imapUser === mail.address ? null : mail.imapUser,
+      calendarUser: dav.user === mail.address ? null : dav.user,
+      aliases: [],
+    }),
+    folders: base.mailboxOverrides, connections: base.imapMaxConnections, timeZone: base.timeZone, switches: Object.freeze(switches),
+  });
+}
+
+/**
+ * iCloud's sign-in name for calendars and contacts when it comes from the panel, else undefined (callers then set no property at
+ * all, so requests and cached values keep their shape). The egress is built before the settings are read and knows only the config
+ * file's name, so this one travels with each request (DavHttpRequest.icloudUser). Always undefined in a scoped Config.
+ */
+export function icloudUserOf(cfg: Config): string | undefined {
+  return (cfg.account ?? null) === null ? cfg.icloudIdentity?.calendarUser : undefined;
 }
 
 /**
  * `cfg` with the stored settings `snap` applied (once per request, src/mcp/handler.ts). Overlaying an overlay starts from
  * its deployment Config. Returns the deployment Config ITSELF (the very same object) when nothing applies: PANEL_SETTINGS
- * off, or no section present (rev 0 with an empty document, or a document without the four sections). Otherwise a new
+ * off, or no section present (rev 0 with an empty document, or a document without the six sections). Otherwise a new
  * frozen Config (memoized per deployment Config and view) with:
  *  - `panel`: the revision, source, validated view and problems;
+ *  - S5b: with a `basics` section: everything below starts from applyBasics(deployment Config, basics), so the panel's identity,
+ *    folder names, connections, time zone and switches count as if the config file held them;
  *  - with a `policy` section: `allowlist` = the panel's global list ∩ legacyCeilings.outboundAllowlist (when not null) and
  *    `calendarWriteShared` = the panel's calendars ∩ legacyCeilings.writableSharedCalendars (when not null);
  *  - the two REST mail families: on iff an enabled panel account uses an app of that provider, LINKED_TOKEN_KEY is strong
  *    and CAP_MAIL_READ is on (the deployment mail switches stay ceilings for every mail account);
- *  - `linked_token_key_missing` when a panel account exists without a strong LINKED_TOKEN_KEY.
+ *  - S5a: the three `other.*` families: on iff an enabled provider account has that service, LINKED_TOKEN_KEY is strong and
+ *    the category's CAP_*_READ is on;
+ *  - S5a: `icloudLogin` when the owner stored the iCloud password on the panel (then hasApplePassword is true and iCloud's
+ *    families are judged again); an unreadable `providers` section says "none stored", so the Worker secret is used;
+ *  - `linked_token_key_missing` when a panel account or the panel's iCloud password exists without a strong LINKED_TOKEN_KEY.
  * Accounts, apps, iCloud switches and daily caps reach the gateway model through `panel` (buildGatewayConfig). Never throws.
  */
 export function withSettings(cfg: Config, snap: SettingsSnapshot): Config {
@@ -617,22 +818,24 @@ export function withSettings(cfg: Config, snap: SettingsSnapshot): Config {
   const hit = perBase.get(view);
   if (hit !== undefined && hit.rev === snap.rev && hit.source === snap.source && hit.problems === snap.problems) return hit.cfg;
 
-  let allowlist = base.allowlist;
-  let calendarWriteShared = base.calendarWriteShared;
+  // S5b: the panel's basic settings count as if they stood in the config file; without any this is `base` itself.
+  const start = applyBasics(base, view.basics);
+  let allowlist = start.allowlist;
+  let calendarWriteShared = start.calendarWriteShared;
   const policy = view.policy;
   if (policy !== null) {
-    const ceiling = base.legacyCeilings.outboundAllowlist;
+    const ceiling = start.legacyCeilings.outboundAllowlist;
     const list = new Set<string>();
     for (const a of policy.outboundAllowlist) if (ceiling === null || ceiling.includes(a)) list.add(a);
     allowlist = list;
-    const calCeiling = base.legacyCeilings.writableSharedCalendars;
+    const calCeiling = start.legacyCeilings.writableSharedCalendars;
     const cals = new Set<string>();
     for (const id of policy.writableSharedCalendars) if (calCeiling === null || calCeiling.includes(id)) cals.add(id);
     calendarWriteShared = cals;
   }
 
-  const flags = { ...base.flags } as Record<Family, boolean>;
-  const effective = { ...base.effective } as Record<Family, boolean>;
+  const flags = { ...start.flags } as Record<Family, boolean>;
+  const effective = { ...start.effective } as Record<Family, boolean>;
   const accounts = view.accounts ?? [];
   const apps = view.apps ?? {};
   const uses = (provider: 'microsoft' | 'google'): boolean => accounts.some((a) =>
@@ -640,20 +843,153 @@ export function withSettings(cfg: Config, snap: SettingsSnapshot): Config {
   for (const [family, provider] of [['m365.mail.read', 'microsoft'], ['gmail.mail.read', 'google']] as const) {
     const any = uses(provider);
     flags[family] = any;
-    effective[family] = any && base.linkedTokenKeyStrong && base.flags['mail.read'] === true;
+    effective[family] = any && start.linkedTokenKeyStrong && start.flags['mail.read'] === true;
   }
-  const problems = [...base.problems];
-  if (accounts.length > 0 && !base.linkedTokenKeyStrong && !problems.includes('linked_token_key_missing')) problems.push('linked_token_key_missing');
+  const providers = view.providers ?? null;
+  const others = providers?.accounts ?? [];
+  for (const [family, service, ceiling] of [['other.mail.read', 'mail', 'mail.read'], ['other.calendar.read', 'calendar', 'calendar.read'],
+    ['other.contacts.read', 'contacts', 'contacts.read']] as const) {
+    const any = others.some((a) => a.enabled === true && a[service] !== null);
+    flags[family] = any;
+    effective[family] = any && start.linkedTokenKeyStrong && start.flags[ceiling] === true;
+  }
+  const icloudLogin = providers !== null && providers.icloudPassword === true ? ICLOUD_PANEL_LOGIN : null;
+  let problems = [...start.problems];
+  if (icloudLogin !== null && !start.hasApplePassword) {
+    // The rule of parseConfig with a password present: iCloud works without the Worker secret.
+    for (const f of ICLOUD_FAMILIES) effective[f] = start.flags[f] && (f.startsWith('mail.') ? start.mail !== null : start.dav !== null);
+    problems = problems.filter((p) => p !== 'password_missing');
+  }
+  const sealed = accounts.length > 0 || others.length > 0 || icloudLogin !== null;
+  if (sealed && !start.linkedTokenKeyStrong && !problems.includes('linked_token_key_missing')) problems.push('linked_token_key_missing');
 
   const source: 'store' | 'unavailable' = snap.source === 'store' ? 'store' : 'unavailable';
   const out: Config = Object.freeze({
-    ...base,
+    ...start,
+    hasApplePassword: start.hasApplePassword || icloudLogin !== null,
     flags: Object.freeze(flags), effective: Object.freeze(effective),
-    allowlist, calendarWriteShared,
+    allowlist, calendarWriteShared, icloudLogin,
     panel: Object.freeze({ rev: snap.rev, source, view, problems: Object.freeze([...snap.problems]) }),
     problems: Object.freeze(problems),
   });
   BASE_OF.set(out, base);
   perBase.set(view, { rev: snap.rev, source: snap.source, problems: snap.problems, cfg: out });
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// One Config per account (S5a)
+//
+// The category code (mail, calendar, contacts) reads its identity and credential from ONE Config: `mail`, `dav`,
+// `selfAddresses`, `calendarWriteShared`, `mailboxOverrides`, `effective`. For an account at another provider it is handed a
+// SCOPED Config, in which exactly these are the account's; everything about the deployment (host name, time zone, OAuth) is
+// the request's. The gateway model (accounts, policies, caps) is one per request: getGatewayConfigFor reads a scoped Config's
+// model through modelConfigOf. For `icloud` there is no scoped Config: accountConfig answers the request's Config ITSELF.
+
+/** Scoped Config → the request's Config it was made from. */
+const MODEL_OF = new WeakMap<Config, Config>();
+/** Request Config → account id → its scoped Config (null: no such provider account). */
+const SCOPED = new WeakMap<Config, Map<string, Config | null>>();
+
+/** The Config the gateway model is built from: the request's Config of a scoped one, else `cfg` itself. */
+export function modelConfigOf(cfg: Config): Config {
+  return MODEL_OF.get(cfg) ?? cfg;
+}
+
+/** The login a call under `cfg` signs in with: the scoped account's, else the panel's iCloud password, else undefined (the
+ *  Worker secret APPLE_APP_PASSWORD: callers then set no `login` property at all, so today's requests keep their shape). */
+export function passwordLoginOf(cfg: Config): PasswordOwner | undefined {
+  return cfg.account?.login ?? cfg.icloudLogin ?? undefined;
+}
+
+/** The addresses that are this account's own: its address, its aliases, and the user name when it is an address. */
+function ownAddresses(a: ProviderAccount): ReadonlySet<string> {
+  const out = new Set<string>();
+  for (const v of [a.address, ...a.aliases, a.user]) {
+    const n = typeof v === 'string' ? normalizeAddress(v) : null;
+    if (n !== null) out.add(n);
+  }
+  return out;
+}
+
+/**
+ * The login object of a provider account: providerOwner of src/settings/provider-doc.ts, written here once more because this
+ * module may not import that one as a value (it loads the config schema, which loads this module). test/unit/core/config.test.ts
+ * holds the two equal; were they ever to differ, the stored password would not open and the account would be refused.
+ */
+function loginOf(a: ProviderAccount): PasswordOwner {
+  const dav = (d: { readonly root: string; readonly hosts: readonly string[] } | null): DavServer | null =>
+    (d === null ? null : Object.freeze({ root: d.root, hosts: Object.freeze([...d.hosts]) }));
+  return Object.freeze({
+    account: a.id,
+    endpoints: Object.freeze({
+      kind: a.kind, user: a.user, smtpUser: a.smtpUser,
+      mail: a.mail === null ? null : Object.freeze({ imapHost: a.mail.imapHost, smtpHost: a.mail.smtpHost, smtpPort: a.mail.smtpPort }),
+      calendar: dav(a.calendar), contacts: dav(a.contacts),
+    }),
+  });
+}
+
+function scopedConfig(model: Config, a: ProviderAccount): Config {
+  const login = loginOf(a);
+  const address = a.address === null || a.address === undefined ? null : normalizeAddress(a.address);
+  // `mail` is set whenever the account has an address, mail service or not: a calendar event's organizer is mail.address.
+  const mail = address === null ? null
+    : Object.freeze({ address, imapUser: a.user, smtpUser: a.smtpUser ?? a.user, domain: address.slice(address.lastIndexOf('@') + 1) });
+  const on = (family: Family, op: boolean, ceiling: Family | null): boolean =>
+    a.enabled === true && op === true && model.effective[family] === true && (ceiling === null || model.flags[ceiling] === true);
+  const effective = {} as Record<Family, boolean>;
+  for (const f of FAMILIES) effective[f] = false;
+  if (a.mail !== null) {
+    effective['mail.read'] = on('other.mail.read', a.mail.ops.read, null);
+    effective['mail.write'] = on('other.mail.read', a.mail.ops.write, 'mail.write');
+    effective['mail.send'] = on('other.mail.read', a.mail.ops.send, 'mail.send');
+  }
+  if (a.calendar !== null) {
+    effective['calendar.read'] = on('other.calendar.read', a.calendar.ops.read, null);
+    effective['calendar.write'] = on('other.calendar.read', a.calendar.ops.write, 'calendar.write');
+  }
+  if (a.contacts !== null) {
+    effective['contacts.read'] = on('other.contacts.read', a.contacts.ops.read, null);
+    effective['contacts.write'] = on('other.contacts.read', a.contacts.ops.write, 'contacts.write');
+  }
+  return Object.freeze({
+    ...model,
+    mail,
+    dav: a.calendar !== null || a.contacts !== null ? Object.freeze({ user: a.user }) : null,
+    hasApplePassword: false,
+    effective: Object.freeze(effective),
+    selfAddresses: ownAddresses(a),
+    calendarWriteShared: new Set(a.calendar?.shared ?? []),
+    imapMaxConnections: 2 as const,
+    mailboxOverrides: Object.freeze({ ...(a.mail?.folders ?? {}) }),
+    icloudLogin: null,
+    icloudIdentity: null,
+    account: Object.freeze({ id: a.id, login, serverSavesSent: a.mail?.serverSavesSent === true }),
+  });
+}
+
+/**
+ * The Config of `account` for the category code. `icloud` → the request's Config itself (the very same object as before S5a).
+ * An account at another provider → its scoped Config (one object per request Config and account, so per-Config memos keep
+ * working). Anything else (unknown, or a Google or Microsoft account, which has no password) → null. Never throws.
+ */
+export function accountConfig(cfg: Config, account: string): Config | null {
+  const model = modelConfigOf(cfg);
+  if (account === 'icloud') return model;
+  let per = SCOPED.get(model);
+  if (per === undefined) {
+    per = new Map();
+    SCOPED.set(model, per);
+  }
+  const hit = per.get(account);
+  if (hit !== undefined) return hit;
+  const def = model.panel?.view.providers?.accounts.find((a) => a.id === account);
+  let out: Config | null = null;
+  if (def !== undefined) {
+    out = scopedConfig(model, def);
+    MODEL_OF.set(out, model);
+    per.set(account, out);
+  }
   return out;
 }

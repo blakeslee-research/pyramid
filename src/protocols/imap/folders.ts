@@ -7,6 +7,8 @@
 //     else the first in LIST order).
 //  3. The name table: INBOX, Sent Messages / Sent, Drafts, Deleted Messages / Trash, Junk, Archive (exact names first,
 //     then case-insensitive). INBOX always exists (RFC 3501), so the inbox role is INBOX unless overridden.
+// S5a, the generic IMAP connector only (`wideNames`): after those three, a wider name table, matched without letter case on
+// the LAST path segment (`INBOX.Sent`, `Mail/Gesendet`), exact names before segments. iCloud's connector never uses it.
 // \Noselect and \NonExistent folders never receive a role and cannot be chosen by name.
 import type { MailboxRole } from '../../core/config';
 import { BridgeError } from '../../core/errors';
@@ -30,6 +32,43 @@ const NAME_TABLE: Readonly<Record<MailboxRole, readonly string[]>> = {
   junk: ['Junk'],
   archive: ['Archive'],
 };
+
+/** The wider table, lower case: the usual English names, the names of older mail servers and programs, and the German ones. */
+const WIDE_NAME_TABLE: Readonly<Record<Exclude<MailboxRole, 'inbox'>, readonly string[]>> = {
+  sent: ['sent messages', 'sent', 'sent items', 'sent mail', 'gesendet', 'gesendete objekte', 'gesendete elemente'],
+  drafts: ['drafts', 'draft', 'entwürfe'],
+  trash: ['deleted messages', 'trash', 'deleted items', 'papierkorb', 'gelöschte objekte', 'gelöschte elemente', 'bin'],
+  junk: ['junk', 'spam', 'junk e-mail', 'junk email', 'junk mail', 'bulk mail', 'bulk', 'spamverdacht'],
+  archive: ['archive', 'archives', 'archiv'],
+};
+
+/** The last path segment of a folder's name. */
+function lastSegment(e: FolderEntry): string {
+  return e.delimiter === null || e.delimiter === '' ? e.name : e.name.slice(e.name.lastIndexOf(e.delimiter) + e.delimiter.length);
+}
+
+const folded = (s: string): string => s.normalize('NFC').toLowerCase();
+
+/**
+ * S5a: the role a folder's NAME stands for in the wider table (its last path segment, letter case ignored), or null. The generic
+ * IMAP connector uses it for the role hints too, so a folder named like Drafts or Sent is a protected destination even when
+ * another folder holds the role.
+ */
+export function wideNameRole(e: FolderEntry): Exclude<MailboxRole, 'inbox'> | null {
+  const last = folded(lastSegment(e));
+  for (const role of ['sent', 'drafts', 'trash', 'junk', 'archive'] as const) if (WIDE_NAME_TABLE[role].includes(last)) return role;
+  return null;
+}
+
+/** RFC 6154 and RFC 8457 flags of a mailbox that is a VIEW: it lists messages that are kept in other mailboxes. */
+const VIEW_FLAGS: readonly string[] = ['\\all', '\\flagged', '\\important'];
+
+/** S5a: whether `flags` (as received, any letter case) mark a view: `\All`, `\Flagged` or `\Important`. The mail filter must know,
+ *  because a message listed from a view does not say which folder holds it. */
+export function isViewFlagged(flags: Iterable<string>): boolean {
+  for (const f of flags) if (VIEW_FLAGS.includes(f.toLowerCase())) return true;
+  return false;
+}
 
 /** Most folders a cached list may hold. */
 export const MAX_FOLDERS = 10_000;
@@ -75,8 +114,19 @@ function bySpecialUse(role: Exclude<MailboxRole, 'inbox'>, entries: readonly Fol
   return byName(role, candidates) ?? candidates[0];
 }
 
-/** Resolves every role to a LIST name, or null when unresolved. */
-export function resolveRoles(entries: readonly FolderEntry[], overrides: Readonly<Partial<Record<MailboxRole, string>>>): FolderRoles {
+/** The folder the wider table gives `role`: by its order, a whole name before a last segment. A view never gets a role so. */
+function byWideName(role: Exclude<MailboxRole, 'inbox'>, entries: readonly FolderEntry[]): FolderEntry | undefined {
+  const own = entries.filter((e) => !isViewFlagged(e.flags));
+  for (const n of WIDE_NAME_TABLE[role]) {
+    const hit = own.find((e) => folded(e.name) === n) ?? own.find((e) => folded(lastSegment(e)) === n);
+    if (hit !== undefined) return hit;
+  }
+  return undefined;
+}
+
+/** Resolves every role to a LIST name, or null when unresolved. `wideNames` (S5a): the generic IMAP connector's last step. */
+export function resolveRoles(entries: readonly FolderEntry[], overrides: Readonly<Partial<Record<MailboxRole, string>>>,
+  o: { readonly wideNames?: boolean } = {}): FolderRoles {
   const selectable = entries.filter(isSelectable);
   const out = {} as Record<MailboxRole, string | null>;
   for (const role of MAILBOX_ROLES) {
@@ -89,7 +139,7 @@ export function resolveRoles(entries: readonly FolderEntry[], overrides: Readonl
       out[role] = selectable.find((e) => isInbox(e.name))?.name ?? 'INBOX';
       continue;
     }
-    out[role] = (bySpecialUse(role, selectable) ?? byName(role, selectable))?.name ?? null;
+    out[role] = (bySpecialUse(role, selectable) ?? byName(role, selectable) ?? (o.wideNames === true ? byWideName(role, selectable) : undefined))?.name ?? null;
   }
   return Object.freeze(out);
 }

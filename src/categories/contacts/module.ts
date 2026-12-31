@@ -7,7 +7,7 @@
 import { defineCategory } from '../../gateway/category-kit';
 import type { CategoryModule, ConnectorMethodTable, ContactsCapability } from '../../gateway/contract';
 import {
-  BookPathDto, CardBatchDto, CardCreatedDto, CardEtagDto, CardListingDto, CONTACTS_CAPABILITIES, CONTACTS_DTO, ContactsNullDto,
+  BookPathDto, CardBatchDto, CardBookListDto, CardCreatedDto, CardEtagDto, CardListingDto, CONTACTS_CAPABILITIES, CONTACTS_DTO, ContactsNullDto,
   type ContactsConnector,
 } from './dto';
 import { contactsHooks } from './hooks';
@@ -22,6 +22,8 @@ import { contactsHooks } from './hooks';
 export const CONTACTS_CONNECTOR_METHODS = {
   book: { op: 'read', output: BookPathDto, optional: false },
   listCards: { op: 'read', output: CardListingDto, optional: false },
+  // S5a: the address books for the owner's connection check.
+  listBooks: { op: 'read', output: CardBookListDto, optional: true },
   multiget: { op: 'read', output: CardBatchDto, optional: false },
   snapshot: { op: 'read', output: ContactsNullDto, optional: false },
   createCard: { op: 'write', output: CardCreatedDto, optional: true },

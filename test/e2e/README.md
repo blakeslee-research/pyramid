@@ -6,11 +6,15 @@ refused, and a startup crash caused by generating random numbers at module load)
 
 | Command | What runs | Time |
 |---|---|---|
-| `pnpm run test:e2e` | `test/e2e/{mcp,linked,mail-unsubscribe,canary}.test.ts` in workerd (vitest workers pool, `vitest.e2e.config.ts`); `linked.test.ts` drives the scripted Google and Microsoft servers in `test/e2e/providers/` | ~30 s |
+| `pnpm run test:e2e` | `test/e2e/{mcp,linked,mail-filter,mail-unsubscribe,web-tools,provider-accounts,settings-restore,canary}.test.ts` in workerd (vitest workers pool, `vitest.e2e.config.ts`); `linked.test.ts` drives the scripted Google and Microsoft servers in `test/e2e/providers/` | ~1 min |
 | `pnpm run test:boot` | `test/e2e/boot-smoke.sh`: a real `wrangler dev --local` boot, checked with `curl` | ~10 s |
 | `pnpm run test:rehearsal` | `test/e2e/rollback-rehearsal.sh`: the previous deploy step and this tree on one persisted store, old, new, old, new (see its header for what it covers) | ~2 min |
 
 Invoke scripts with `pnpm run …`; `pnpm deploy` is a built-in pnpm command, not the `deploy` script.
+
+`vitest.e2e.config.ts`, like the unit configuration, drops the source maps of dependencies (`dropDependencySourcemaps()`,
+`test/tools/drop-dependency-sourcemaps.ts`). The pool sends a test file's modules to workerd in one message with a limit of
+32 MiB; with the larger Worker, three end-to-end files went over it when the files ran together.
 
 ## What is real and what is replaced
 
@@ -120,6 +124,31 @@ credentials on Google's revoke, a protected destination, a body outside the clos
 its validator (identical duplicate headers collapse; different ones give no field), link markers, body cuts and the
 published `mail_get` description. Every message id it passes is read from one `mail_search` first.
 
+## `provider-accounts.test.ts`: accounts at other providers (S5a)
+
+The real Worker entry, owner panel (with the passkey), settings store, sealed passwords, generic connectors, sessions and
+egress; the provider's IMAP, SMTP and DAV servers are fakes (`test/fakes/fake-providers.ts`; its DAV paths are not
+iCloud's shapes). An account is added on the panel, checked, listed in a new session and used for mail, calendar and
+contacts. Three facts it pins: an account's own send list only narrows the global one, and `OUTBOUND_ALLOWLIST` limits
+both; a switched-off account answers `invalid_input` / `unknown_account` to the tools, not `disabled`; an account follows
+the mail filter settings for all accounts until it is given its own entry, and only then takes its own rules. The last
+test sets iCloud's password on the panel and takes it back.
+
+## `settings-restore.test.ts`: the Settings page, iCloud settings, download and restore (S5b)
+
+The same real Worker, with fake IMAP, SMTP and DAV servers for iCloud and for one provider account, and a fake web
+service. With nothing set on the panel, the tools and an iCloud read are unchanged, and moving the settings to the panel
+changes nothing for Claude. A switch turned off (no passkey) takes its tools off the list for every account, so a call
+answers as for a tool that does not exist; on again needs the passkey. A switch the config file holds off stays off even
+when the form is posted by hand (it takes the passkey, is stored, and has no effect). An iCloud identity set on the panel
+is on the wire for IMAP, SMTP, DAV and the connection check, and nothing cached under the other name is used. The
+download holds no password, key, sign-in or secret name, and is refused to another site. A restore names what gets
+looser (removed mail filter rules first), stores the downloaded document as one change, and Undo returns the exact state
+before it. On a deployment without the secrets, the account and iCloud answer `disabled` / `account_password_missing`, the
+web tool `disabled` / `web_key_missing`, and `Still needed` lists all four until each is typed. A file that is not JSON,
+newer, has an unknown section or names a stored secret is refused with a sentence and nothing stored; a file changed
+between the check and the confirmation shows a new check page.
+
 ## `canary.test.ts`: the whole-run leak canary (SEC-31, SEC-33)
 
 One long run covers successes, refusals, upstream failures, malformed input carrying the secret, and errors whose
@@ -187,17 +216,47 @@ remains the backstop for blocks it cannot classify, IIFEs and class static initi
 
 ## `rollback-rehearsal.sh`: the one-step rollback
 
-Runs the previous deploy step (default `6ed6358`, S1a) and this tree (S2) on ONE persisted store: S1a, S2, S1a, S2. S2
-changes no schema (both are v6), so the rehearsal checks what S2 does with S1a's store and what the rollback leaves. It
-checks the schema, the control row and the lockout at every step. After S2 opens the S1a store it asserts that nothing a
-client sees changed (the same `tools/list`, an `accounts_list` with only iCloud), then, while no Worker runs, seeds what
-the panel would have written (one settings revision holding a Microsoft app and an account, the app's sealed client
-secret and the account's stored sign-in, plus the owner's removed-mail choice) and checks that S2 lists the panel
-account. Under S1a (the one-step rollback) the account is gone from Claude and the three seeded rows are intact and
-byte-identical; under S2 again it returns. It cannot drive `/owner` or sign in (the owner's passkey is needed, and no
-provider exists here), so it drives each tree's own MCP handler from a Worker entry generated in the throwaway directory;
-its header lists what is not covered (a call that reaches a provider, the sealed values, the panel's pages), which
-`linked.test.ts` and the browser check cover. It leaves no worktree, branch or directory behind.
+Pairs the previous deploy step (default `67a5f00`, S5a) with this tree (S5b) on ONE persisted store. S5b changes no schema
+(both are v6); what it adds to a store is the settings section `basics`. Which build is "one step back" depends on what the
+owner has deployed, so there are three pairs, and all three must pass:
+
+| Command | One step back | Use it when |
+|---|---|---|
+| `pnpm run test:rehearsal` | `67a5f00`, S5a | S5a is live before S5b is deployed |
+| `REHEARSAL_STACKED=ecf4664 pnpm run test:rehearsal` | S4 | S5a and S5b are deployed together onto S4 |
+| `REHEARSAL_STACKED=40dfa6b pnpm run test:rehearsal` | F1 | S4, S5a and S5b are deployed together onto F1 |
+
+`pnpm run deploy:checked` runs only the first. The six steps ("previous" is the other build):
+
+1. Previous stores its own data: a mail filter; from S4 also two web tools with a sealed key; S5a also a provider account,
+   its password, the panel's iCloud password and a shared drafts limit.
+2. S5b opens that store: tools, instructions, account list, mail read, iCloud's address, time zone, revision, secrets and
+   schema are identical, and the Settings page offers to move the settings.
+3. S5b stores the provider account and web tools previous could not, then moves the settings to the panel (nothing
+   changes), switches `contacts.write` off on the Settings page, sets an iCloud identity that differs from the config
+   file's (the fake mail server then accepts only that name) and a time zone. It downloads the settings file, changes the
+   time zone, and restores the file: the stored settings equal the downloaded ones.
+4. Rollback: tools, instructions, accounts, address, time zone and filtered mail are previous's baseline, and iCloud
+   signs in with the config file's name. **The switch that was off only on the panel is ON again** (`contacts_upsert` and
+   `contacts_delete` are listed), because the config file says `true`: this is documented, and the script asserts it and
+   prints a `rehearsal: REPORT:` line saying so. To keep something off after a rollback, set it to `false` in the config
+   file too, or use the switches on the iCloud page and on each account's page. The panel pages load; sections, sealed
+   values and counters are unchanged.
+5. Previous edits a setting: `basics` stays byte-identical, undoing the change that added it counts as widening, "forget
+   unused secrets" deletes nothing.
+6. S5b again: the switch is off again, the identity and time zone are the panel's, and the counters continue.
+
+It ends with one of
+
+- `rehearsal: OK — S5a -> S5b -> S5a -> S5b on one persisted store (67a5f00 -> <tree>)`
+- `rehearsal: OK — the older build ecf4664 -> S5b -> the older build ecf4664 -> S5b on one persisted store (ecf4664 -> <tree>)`
+- `rehearsal: OK — the older build 40dfa6b -> S5b -> the older build 40dfa6b -> S5b on one persisted store (40dfa6b -> <tree>)`
+
+The switch off, the time zone, the download and the upload's check page go through the panel's real routes. What needs the
+owner's passkey is stored with the tree's own planner or sealing functions, because a shell has none; the MCP handler is
+driven from a Worker entry generated in the throwaway directory, with a scripted IMAP server and no real upstream. No DAV
+or SMTP server is played. Its header lists what is not covered, which the end-to-end tests and the browser check cover. It
+leaves no worktree, branch or directory behind.
 
 ## What these tests do not cover
 

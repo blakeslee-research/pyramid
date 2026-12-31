@@ -539,7 +539,11 @@ const PROTOCOL_DIRS = ['imap', 'mime', 'dav', 'ical', 'vcard', 'mailrest'];
 /** The src/core modules a connector-safe protocol module may value-import (transitively): pure, no gate, config or I/O. */
 export const BASE_CORE: ReadonlySet<string> = new Set([
   // 'intrinsics' (D6a): it has no imports of its own, and connector-safe protocol code (imap/local-id) must be able to use the captured built-ins.
-  'address', 'body-text', 'content', 'crypto', 'errors', 'etag', 'intrinsics', 'limits', 'link-render', 'list-unsubscribe', 'retry', 'transport',
+  // 'provider-endpoints' (S5a, supervisor sign-off 2026-12-31): the DAV client asks it which hosts an account's login admits. It is
+  // pure (types, frozen iCloud constants, host rules; no I/O, env or secrets; its one import is core/crypto), and connector-rules.test.ts
+  // pins that. Being here lets a safe protocol module load it; a connector still may not import it.
+  'address', 'body-text', 'content', 'crypto', 'errors', 'etag', 'intrinsics', 'limits', 'link-render', 'list-unsubscribe', 'provider-endpoints', 'retry',
+  'transport',
 ].map((m) => `src/core/${m}.ts`));
 /**
  * The packages allowed in a safe closure: the three P4a protocol packages plus `html-to-text`, which src/core/content.ts

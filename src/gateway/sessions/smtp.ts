@@ -3,22 +3,29 @@
 // the password the secrets broker returns at login. Nothing else: the circuit, the lease, the auth-outcome bookkeeping
 // and the transaction belong to the `smtp` send recipe (src/gateway/send.ts). It asks the injected egress for a
 // transport and never imports the egress module as a value, so it loads under Node for the integration tests.
-// Nothing here logs or returns a credential.
+// S5a: for an account with a `login` object (another provider, or iCloud with its password on the panel) that object decides
+// the server: port 465 has TLS from the start (then no STARTTLS is spoken), 587 the mandatory STARTTLS; the password comes from
+// the same object (openLogin in ./imap). Nothing here logs or returns a credential.
 import type { AppDeps, ServiceContext } from '../../core/context';
 import { LIMITS } from '../../core/limits';
+import { tcpTargetOf } from '../../core/provider-endpoints';
 import type { ByteTransport } from '../../core/transport';
 import { SmtpClient } from '../../protocols/smtp/client';
 import type { SessionAccount } from '../accounts';
-import { connectTimeoutMs, isUnavailable, loginSecret, MIN_RETRY_BUDGET_MS, remainingMs } from './imap';
+import { connectTimeoutMs, isUnavailable, MIN_RETRY_BUDGET_MS, remainingMs, type OpenedLogin } from './imap';
 
 /**
- * Opens the pinned submission connection and runs greeting, EHLO, the mandatory STARTTLS and EHLO again. A connection
+ * Opens the submission connection of `account` (iCloud's pinned one without a `login`) and runs greeting, EHLO, the mandatory STARTTLS and EHLO again. A connection
  * that dropped during that phase (before AUTH; only EHLO/STARTTLS were sent) gets one more attempt; a missing or failed
- * STARTTLS never does (fail closed).
+ * STARTTLS never does (fail closed). On a server with TLS from the start the greeting and one EHLO are all.
  */
-export async function connectSmtp(deps: AppDeps, sctx: ServiceContext): Promise<SmtpClient> {
+export async function connectSmtp(deps: AppDeps, sctx: ServiceContext, account: SessionAccount): Promise<SmtpClient> {
+  const login = account.login ?? null;
+  const implicitTls = login !== null && tcpTargetOf(login, 'smtp')?.secureTransport === 'on';
   for (let attempt = 0; ; attempt++) {
-    const transport: ByteTransport = await deps.egress.openTcp('smtp', connectTimeoutMs(sctx));
+    const transport: ByteTransport = login === null
+      ? await deps.egress.openTcp('smtp', connectTimeoutMs(sctx))
+      : await deps.egress.openTcp('smtp', connectTimeoutMs(sctx), login);
     let client: SmtpClient;
     try {
       client = new SmtpClient(transport, { stepTimeoutMs: LIMITS.smtpStepMs, ehloName: deps.cfg.hostname, deadlineAt: sctx.deadlineAt });
@@ -27,7 +34,7 @@ export async function connectSmtp(deps: AppDeps, sctx: ServiceContext): Promise<
       throw e;
     }
     try {
-      await client.start();
+      await client.start(implicitTls ? { implicitTls: true } : {});
       return client;
     } catch (e) {
       await client.close();
@@ -40,7 +47,8 @@ export async function connectSmtp(deps: AppDeps, sctx: ServiceContext): Promise<
   }
 }
 
-/** AUTH PLAIN as the account's SMTP login, with the password read from the broker now. Errors are the client's. */
-export async function authenticateSmtp(deps: AppDeps, client: SmtpClient, account: SessionAccount): Promise<void> {
-  await client.authenticate({ user: account.smtpUser, password: loginSecret(deps, account) });
+/** AUTH PLAIN as the account's SMTP login, with the password of `opened` (openLogin of the same account). Errors are the
+ *  client's. */
+export async function authenticateSmtp(client: SmtpClient, account: SessionAccount, opened: OpenedLogin): Promise<void> {
+  await client.authenticate({ user: account.smtpUser, password: opened.password() });
 }

@@ -43,7 +43,7 @@ export const NOTICES: Readonly<Record<string, string>> = Object.freeze({
   'settings-applied': 'Saved. Claude uses the new settings from its next request.',
   // After a change that touched the tools (owner.ts settingsApply): the tool list is read when a conversation starts.
   'settings-applied-tools': 'Saved. Claude uses the new settings from its next request; a changed tool list shows in a new Claude conversation.',
-  'secrets-forgotten': 'The stored secrets that no app uses any more were deleted.',
+  'secrets-forgotten': 'The stored secrets and web tool keys that nothing uses any more were deleted.',
   'secrets-none': 'There were no unused stored secrets to delete.',
   'account-cleaned': 'The removed account’s stored sign-in and data were deleted.',
   // After a successful sign-in (src/auth/link-account.ts SIGNED_IN_NOTICE); the account card shows the address and kind.
@@ -217,10 +217,12 @@ export function providerName(p: string | null): string {
 
 /**
  * Shown on the Provider apps, Accounts and Add account pages while the deployment secret LINKED_TOKEN_KEY is missing or too
- * weak: without it no client secret and no sign-in can be stored. `wrangler secret put` makes the new value live by itself
- * (it deploys a new version of the Worker), so nothing else has to be deployed.
+ * weak: without it no client secret, no sign-in, no account password and no web tool key can be stored (the web tool pages,
+ * the pages of accounts at other providers and the iCloud page show it too).
+ * `wrangler secret put` makes the new value live by itself (it deploys a new version of the Worker), so nothing else has to
+ * be deployed.
  */
-export const TOKEN_KEY_MISSING_TEXT = 'Pyramid cannot store app secrets or sign-ins yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak. Create a long random value (for example with “openssl rand -base64 36”) and save it with “wrangler secret put LINKED_TOKEN_KEY” in your terminal. It takes effect within moments and nothing else has to be deployed. Then try again.';
+export const TOKEN_KEY_MISSING_TEXT = 'Pyramid cannot store app secrets, sign-ins, account passwords or web tool keys yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak. Create a long random value (for example with “openssl rand -base64 36”) and save it with “wrangler secret put LINKED_TOKEN_KEY” in your terminal. It takes effect within moments and nothing else has to be deployed. Then try again.';
 
 /** The banner for TOKEN_KEY_MISSING_TEXT, or '' when the key is fine (or the page was not told). */
 export function tokenKeyBanner(missing: boolean | undefined): string {
@@ -239,7 +241,12 @@ export function configProblemSentence(code: string): string | null {
   switch (code) {
     case 'linked_token_key_missing': return TOKEN_KEY_MISSING_TEXT;
     case 'setup_token_weak': return 'The deployment secret SETUP_TOKEN is too weak, so it counts as not set and no new passkey can be enrolled. Replace it with a long random value using “wrangler secret put SETUP_TOKEN”.';
-    case 'password_missing': return 'The deployment secret APPLE_APP_PASSWORD is not set, so Claude cannot reach iCloud. Save it with “wrangler secret put APPLE_APP_PASSWORD”.';
+    case 'mail_address_invalid': return 'The mail address in the config file (MAIL_ADDRESS in wrangler.jsonc) is missing or is not a valid email address, so iCloud mail cannot be used. Type your address on the iCloud page (under Accounts), in “Your addresses and sign-in names”.';
+    case 'imap_user_invalid': return 'The mail sign-in name in the config file (IMAP_USERNAME in wrangler.jsonc) is not valid, so iCloud mail cannot sign in. Type your addresses and sign-in names on the iCloud page (under Accounts).';
+    case 'dav_user_missing': return 'The sign-in name for calendars and contacts in the config file (DAV_USERNAME in wrangler.jsonc) is missing or not valid. Type your addresses and sign-in names on the iCloud page (under Accounts).';
+    case 'timezone_invalid': return 'The time zone in the config file (OWNER_TIMEZONE in wrangler.jsonc) is not a known time zone. Choose your time zone on the Settings page.';
+    case 'mailbox_overrides_invalid': return 'The folder names in the config file (MAILBOX_OVERRIDES in wrangler.jsonc) are not valid. Set your folder names on the iCloud page (under Accounts).';
+    case 'password_missing': return 'The deployment secret APPLE_APP_PASSWORD is not set and no password is stored on this panel, so Claude cannot reach iCloud. Type an app-specific password on the iCloud page (under Accounts), or save the secret with “wrangler secret put APPLE_APP_PASSWORD”.';
     case 'allowlist_invalid': return 'The deployment setting OUTBOUND_ALLOWLIST is not valid, so Claude may send to no one (every email is saved as a draft). Correct it in wrangler.jsonc and redeploy.';
     case 'calendar_write_shared_invalid': return 'The deployment setting CALENDAR_WRITE_SHARED is not valid, so Claude may change no shared calendar. Correct it in wrangler.jsonc and redeploy.';
     case 'panel_settings_invalid': return 'The deployment setting PANEL_SETTINGS must be “on” or “off”; any other value is treated as “on”. Correct it in wrangler.jsonc and redeploy.';
@@ -432,7 +439,9 @@ export const OWNER_SECTIONS: readonly { id: OwnerSection; label: string; href: s
   { id: 'apps', label: 'Provider apps', href: '/owner/apps' },
   { id: 'policy', label: 'Policy', href: '/owner/policy' },
   { id: 'tools', label: 'Tools', href: '/owner/tools' },
+  { id: 'web-tools', label: 'Web tools', href: '/owner/web-tools' },
   { id: 'mail-filter', label: 'Mail filter', href: '/owner/mail-filter' },
+  { id: 'settings', label: 'Settings', href: '/owner/settings' },
   { id: 'changes', label: 'Changes', href: '/owner/changes' },
   { id: 'activity', label: 'Activity', href: '/owner/activity' },
   { id: 'security', label: 'Security', href: '/owner/security' },

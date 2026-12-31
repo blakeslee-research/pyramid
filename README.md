@@ -1,6 +1,6 @@
 # <img src="pyramid-icon.svg" alt="" width="32" height="32"> Pyramid
 
-A self-hosted [MCP](https://modelcontextprotocol.io) gateway that lets an AI agent work with your mail, calendar and contacts without being trusted with them. It runs as one Cloudflare Worker with one Durable Object, and connects iCloud, Google and Microsoft accounts.
+A self-hosted [MCP](https://modelcontextprotocol.io) gateway that lets an AI agent work with your mail, calendar and contacts without being trusted with them. It runs as one Cloudflare Worker with one Durable Object, and connects iCloud, Google and Microsoft accounts, and accounts at other providers.
 
 The design starts from an uncomfortable fact: **the client is a language model, and the data it reads is written by strangers.** Any email or calendar invitation can try to give it instructions. So Pyramid assumes the caller may already be working for an attacker, and enforces every rule on the server, below anything the model can reach.
 
@@ -25,7 +25,7 @@ The design starts from an uncomfortable fact: **the client is a language model, 
  │ egress          the only module that opens a socket or calls fetch()     │
  └──────────┬─────────────────────────────────────────────┬─────────────────┘
             ▼                                             ▼
-   Durable Object (SQLite)                  iCloud · Microsoft Graph · Gmail
+   Durable Object (SQLite)                  iCloud · Microsoft Graph · Gmail · other IMAP/DAV
    all atomic state                         and owner-defined web services
 ```
 
@@ -73,8 +73,10 @@ The owner can hide mail by sender, folder, subject, built-in category or an opti
 
 - 20 tools across mail, calendar and contacts, with search fanning out over every account ([reference](docs/TOOLS.md)).
 - Tools the owner can rename, hide, or preset with fixed arguments, such as "send, but only to my accountant".
-- Owner-defined web tools: HTTPS only, fixed host, no redirects, with a sealed key bound to that tool and host.
+- Owner-defined web tools: on the panel you give a web address, what Claude may fill in, a key Claude never sees and limits, and Claude gets a tool that calls that service and, if you choose, changes things there. HTTPS only, only the one host you typed, no redirects, with a sealed key bound to that tool and host. It is one more way for data to leave: whatever Claude puts into such a tool goes to that service ([deployment](docs/DEPLOY.md#32-updating-a-live-deployment-s4-web-tools), [operations](docs/OPERATIONS.md#web-tools)).
+- Accounts at other providers, added on the panel: mail (IMAP and SMTP), calendars (CalDAV), contacts (CardDAV) or a further Apple Account, used through the same tools under the same rules. The password is stored encrypted, goes only to the servers you typed, on the standard secure ports, and is never shown to the agent ([deployment](docs/DEPLOY.md#33-updating-a-live-deployment-s5a-accounts-at-other-providers), [operations](docs/OPERATIONS.md#accounts-at-other-providers)).
 - A passkey-protected panel for accounts, switches, limits, a change log with undo, and the audit trail.
+- A Settings page for the time zone and the switches that hold for every account, and all settings as one file to download and restore. The file holds no password or key (except one you typed as a fixed value of a web tool instead of in its key field); a restore shows every change first, asks for the passkey and can be undone ([deployment](docs/DEPLOY.md#34-updating-a-live-deployment-s5b-settings-download-restore-and-icloud-settings-on-the-panel), [operations](docs/OPERATIONS.md#the-settings-page-download-and-restore)).
 
 ## Testing
 
@@ -93,8 +95,9 @@ Findings from security reviews are kept as [regression tests](test/review). In t
 - **It cannot stop exfiltration through the agent's other tools.** If the same session can browse the web or call another service, whatever it reads here can leave that way. This is true of any mail connector. See [Security](docs/SECURITY.md).
 - One owner. It is not a multi-user service.
 - Daily action caps are optional and none are set by default.
-- iCloud mail, calendar and contacts have been exercised against the live service. The Google and Microsoft paths and web tools are proven against scripted fakes and still on the live checklist.
-- Generic IMAP, CalDAV and CardDAV connectors exist in the tree but cannot yet be configured. The DAV ones are still shaped around iCloud, so some integration tests against Radicale fail.
+- iCloud mail, calendar and contacts have been exercised against the live service. The Google and Microsoft paths, web tools and accounts at other providers are proven against scripted fakes and local test servers and are still on the live checklist; no real web service or other provider has been called by their build or tests.
+- Another provider must offer IMAP and SMTP, CalDAV or CardDAV with a password on the standard secure ports and a certificate from a public authority. A provider with only its own API needs a new connector.
+- Status: the second build run is complete: sign-in for Google and Microsoft mail, and a panel that manages accounts, tools, web tools, the mail filter, accounts at other providers and the settings themselves. Its last step (the Settings page, download and restore, and the iCloud settings on the panel) is built and awaiting deployment and its live checks.
 
 ## How it was built
 
@@ -118,7 +121,7 @@ Then replace the hostname, addresses and KV id in `wrangler.jsonc` with your own
 | Document | Contents |
 |---|---|
 | [DEPLOY](docs/DEPLOY.md) | First deployment, and each upgrade step with its rollback |
-| [OPERATIONS](docs/OPERATIONS.md) | Owner panel, kill switches, rotation, incident response |
+| [OPERATIONS](docs/OPERATIONS.md) | Owner panel (eleven pages: Overview, Accounts, Provider apps, Policy, Tools, Web tools, Mail filter, Settings, Changes, Activity, Security), kill switches, rotation, incident response |
 | [SECURITY](docs/SECURITY.md) | Threat model, trust boundaries, residual risks |
 | [TOOLS](docs/TOOLS.md) | MCP tool reference |
 | [CONNECTORS](docs/CONNECTORS.md) | How to write a connector |

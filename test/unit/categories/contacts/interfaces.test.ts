@@ -200,10 +200,12 @@ describe('the connector method table: one row per ContactsConnector method, with
   const M = moduleMod.CONTACTS_CONNECTOR_METHODS;
 
   it('lists every method of the interface, in the interface\'s order', () => {
-    expect(Object.keys(M)).toEqual(['book', 'listCards', 'multiget', 'snapshot', 'createCard', 'putCard', 'deleteCard']);
+    expect(Object.keys(M)).toEqual(['book', 'listCards', 'listBooks', 'multiget', 'snapshot', 'createCard', 'putCard', 'deleteCard']);
     expect(M).toEqual({
       book: { op: 'read', output: dto.BookPathDto, optional: false },
       listCards: { op: 'read', output: dto.CardListingDto, optional: false },
+      // S5a: only the owner's connection check calls it; a connector may leave it out.
+      listBooks: { op: 'read', output: dto.CardBookListDto, optional: true },
       multiget: { op: 'read', output: dto.CardBatchDto, optional: false },
       snapshot: { op: 'read', output: dto.ContactsNullDto, optional: false },
       createCard: { op: 'write', output: dto.CardCreatedDto, optional: true },
@@ -218,7 +220,7 @@ describe('the connector method table: one row per ContactsConnector method, with
     const schemas = new Set<unknown>(Object.values(dto.CONTACTS_DTO));
     const samples: Record<string, unknown> = {
       book: '/1/carddavhome/card/', listCards: { book: '/1/carddavhome/card/', cards: [] }, multiget: { cards: [], missing: [] }, snapshot: null,
-      createCard: { local: '/1/carddavhome/card/a.vcf', etag: null }, putCard: { etag: '"2"' }, deleteCard: null,
+      createCard: { local: '/1/carddavhome/card/a.vcf', etag: null }, listBooks: { books: [{ path: '/1/carddavhome/card/', name: 'card', chosen: true }] }, putCard: { etag: '"2"' }, deleteCard: null,
     };
     for (const [name, row] of Object.entries(M)) {
       expect(schemas.has(row.output), name).toBe(true);
@@ -226,8 +228,8 @@ describe('the connector method table: one row per ContactsConnector method, with
     }
   });
 
-  it('the optional rows are exactly the write methods, and no row requires a capability', () => {
-    expect(Object.entries(M).filter(([, r]) => r.optional).map(([n]) => n)).toEqual(['createCard', 'putCard', 'deleteCard']);
+  it('the optional rows are exactly the write methods and listBooks, and no row requires a capability', () => {
+    expect(Object.entries(M).filter(([, r]) => r.optional).map(([n]) => n)).toEqual(['listBooks', 'createCard', 'putCard', 'deleteCard']);
     expect(Object.entries(M).filter(([, r]) => r.op === 'write').map(([n]) => n)).toEqual(['createCard', 'putCard', 'deleteCard']);
     expect(Object.values(M).some((r) => 'requires' in r)).toBe(false);
   });
@@ -249,7 +251,7 @@ describe('the connector-side modules export exactly the agreed names; the protoc
   it('the data model, the module, the protocol module and the connectors', () => {
     expect(Object.keys(dto).sort()).toEqual([
       'BookPathDto', 'CARD_FETCHED_MIN_RESPONSE_BYTES', 'CARD_LISTING_MIN_RESPONSE_BYTES', 'CARD_MISSING_MIN_RESPONSE_BYTES', 'CONTACTS_CAPABILITIES',
-      'CONTACTS_CONNECTOR_ERRORS', 'CONTACTS_DTO', 'CONTACTS_DTO_CAPS', 'CONTACTS_ERROR_CODES', 'CONTACTS_ERROR_FIELDS', 'CardBatchDto', 'CardCreatedDto',
+      'CONTACTS_CONNECTOR_ERRORS', 'CONTACTS_DTO', 'CONTACTS_DTO_CAPS', 'CONTACTS_ERROR_CODES', 'CONTACTS_ERROR_FIELDS', 'CardBatchDto', 'CardBookListDto', 'CardCreatedDto',
       'CardEtagDto', 'CardListingDto', 'ContactsConnectorErrorDto', 'ContactsNullDto',
     ]);
     expect(Object.keys(moduleMod).sort()).toEqual(['CONTACTS_CONNECTOR_METHODS', 'contactsModule']);

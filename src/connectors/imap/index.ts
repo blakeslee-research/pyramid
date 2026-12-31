@@ -13,6 +13,11 @@
 // login quota, lease, TLS, login, LOGOUT and lease release) is reached only through `h.imap(kind, work)`, whose facade
 // copies every argument and answers frozen data.
 //
+// PROVIDER ACCOUNTS (S5a). The generic connector (not the iCloud preset) also reads folder names by the wider table of
+// src/protocols/imap/folders.ts, for the role hints that protect Drafts and Sent as destinations; the session resolves the
+// roles with the same table. VIEWS: a mailbox flagged \All, \Flagged or \Important lists messages kept in other mailboxes; it is
+// marked `searchFolder`, which the owner's mail filter reads (a message listed from a view does not say which folder holds it).
+//
 // WHAT IT IS NOT. No policy, quota, gate, protection rule or capability check (the category does those, in the old
 // service's order); no presentation and no untrusted text (results are raw strings and bytes: the header block, the snippet's
 // first bytes, the message bytes); no id beyond this connector's own local ids (src/protocols/imap/local-id.ts); no
@@ -33,7 +38,7 @@ import type {
   MailSearchPageDto, MailUpdateOptions, MailUpdateOutcomeDto, MailUpdateResultDto,
 } from '../../categories/mail/dto';
 import { internalDateToIso, toMailFlags } from '../../protocols/imap/client';
-import { isInbox, isSelectable, roleOf, sameFolder } from '../../protocols/imap/folders';
+import { isInbox, isSelectable, isViewFlagged, roleOf, sameFolder, wideNameRole } from '../../protocols/imap/folders';
 import {
   packImapPosition, packMailboxLocal, packMessageLocal, unpackImapPosition, unpackMailboxLocal, unpackMessageLocal,
 } from '../../protocols/imap/local-id';
@@ -124,10 +129,12 @@ function indexFolders(view: ImapFolderView): FolderIndex {
  * The container `name` described from `view` (and `index`, indexFolders(view)), listed or not. role = roleOf over the session's resolved roles. roleHints =
  * every other role the view assigns to the same folder, the roles the flags of its entries imply and the roles its
  * lower-cased name implies (the old service's refuseProtectedDestination, isTrashDestination, isDraftsIn and isTrashIn tests), in
- * MAIL_ROLES order, without role. A container that is not listed keeps the name it was resolved by, one path segment and
+ * MAIL_ROLES order, without role. `wide` (the generic connector): the wider name table implies roles too. `searchFolder` marks a
+ * view (isViewFlagged), whichever server lists it. A container that is not listed keeps the name it was resolved by, one path segment and
  * selectable true.
  */
-function describe(name: string, view: ImapFolderView, index: FolderIndex, counts: { readonly messages: number | null; readonly unseen: number | null } | null): MailContainerDto {
+function describe(name: string, view: ImapFolderView, index: FolderIndex, wide: boolean,
+  counts: { readonly messages: number | null; readonly unseen: number | null } | null): MailContainerDto {
   const group = index.get(canonicalFolder(name));
   const entry = group === undefined ? undefined : group.first;
   const fullName = entry === undefined ? name : entry.name;
@@ -135,12 +142,15 @@ function describe(name: string, view: ImapFolderView, index: FolderIndex, counts
   const flags = group === undefined ? new Set<string>() : group.flags;
   const lower = fullName.toLowerCase();
   const roles = view.roles;
+  // Listed folders only: what an unlisted name answers is restated by the mail filter (missing.ts missingContainer), under which
+  // a hidden folder and a missing one must look the same.
+  const named = wide && entry !== undefined ? wideNameRole(entry) : null;
   const inbox = holds(roles.inbox, fullName);
-  const sent = holds(roles.sent, fullName) || flags.has('\\sent') || lower === 'sent' || lower === 'sent messages';
-  const drafts = holds(roles.drafts, fullName) || flags.has('\\drafts') || lower === 'drafts';
-  const trash = holds(roles.trash, fullName) || flags.has('\\trash') || lower === 'trash' || lower === 'deleted messages';
-  const junk = holds(roles.junk, fullName) || flags.has('\\junk');
-  const archive = holds(roles.archive, fullName) || flags.has('\\archive');
+  const sent = holds(roles.sent, fullName) || flags.has('\\sent') || lower === 'sent' || lower === 'sent messages' || named === 'sent';
+  const drafts = holds(roles.drafts, fullName) || flags.has('\\drafts') || lower === 'drafts' || named === 'drafts';
+  const trash = holds(roles.trash, fullName) || flags.has('\\trash') || lower === 'trash' || lower === 'deleted messages' || named === 'trash';
+  const junk = holds(roles.junk, fullName) || flags.has('\\junk') || named === 'junk';
+  const archive = holds(roles.archive, fullName) || flags.has('\\archive') || named === 'archive';
   const hints: MailRole[] = [];
   if (inbox && role !== 'inbox') hints.push('inbox');
   if (sent && role !== 'sent') hints.push('sent');
@@ -160,12 +170,13 @@ function describe(name: string, view: ImapFolderView, index: FolderIndex, counts
     selectable: entry === undefined ? true : isSelectable(entry),
     messages: counts === null ? null : counts.messages,
     unseen: counts === null ? null : counts.unseen,
+    ...(isViewFlagged(flags) ? { searchFolder: true as const } : {}),
   };
 }
 
 /** One container described from a view read for it alone (no counts): the entries are indexed once. */
-function describeIn(name: string, view: ImapFolderView): MailContainerDto {
-  return describe(name, view, indexFolders(view), null);
+function describeIn(name: string, view: ImapFolderView, wide: boolean): MailContainerDto {
+  return describe(name, view, indexFolders(view), wide, null);
 }
 
 /** What resolveContainer was asked for, read from the variant's own fields (exactly one variant, else internal). */
@@ -240,8 +251,15 @@ interface UpdateRef { readonly id: LocalId; readonly mailbox: string; readonly u
 /** One mailbox group of an update: the ids naming that mailbox (as spelled), and where they go (null: they stay). */
 interface UpdateGroup { readonly mailbox: string; readonly refs: readonly UpdateRef[]; readonly dest: string | null }
 
+/** What the generic connector adds to the shared code; the iCloud preset passes nothing. */
+export interface ImapMailOptions {
+  /** Read folder names by the wider table (wideNameRole). */
+  readonly wideNames?: boolean;
+}
+
 /** A connector instance over the handles of one binding in one tool call (no I/O here). */
-export function createImapMail(h: ConnectorHandles<unknown>): MailConnector {
+export function createImapMail(h: ConnectorHandles<unknown>, options: ImapMailOptions = {}): MailConnector {
+  const wide = options.wideNames === true;
   const handle = h.imap;
   if (handle === undefined) throw internal();
   const imap: ImapHandle = handle;
@@ -267,7 +285,7 @@ export function createImapMail(h: ConnectorHandles<unknown>): MailConnector {
             if (err.code === 'not_found') vanished = true;   // counts stay null; the folder list is re-read next time
           }
         }
-        out.push(describe(e.name, view, index, c));
+        out.push(describe(e.name, view, index, wide, c));
       }
       if (vanished) await s.forgetFolders();
       return out;
@@ -279,14 +297,14 @@ export function createImapMail(h: ConnectorHandles<unknown>): MailConnector {
     return imap('read', async (s) => {
       if (want.kind === 'role') {
         const name = await s.roleFolder(want.role);
-        return describeIn(name, await s.folders());
+        return describeIn(name, await s.folders(), wide);
       }
       if (want.kind === 'ref') {
         const name = await s.resolveFolder(want.text, want.field);
-        return describeIn(name, await s.folders());
+        return describeIn(name, await s.folders(), wide);
       }
       // A local: the current view, no refresh (served from the session's memo when the call already read it).
-      return describeIn(want.name, await s.folders());
+      return describeIn(want.name, await s.folders(), wide);
     });
   }
 
@@ -561,7 +579,7 @@ export function createImapMail(h: ConnectorHandles<unknown>): MailConnector {
  * mail.update.move when the logged-in session advertises MOVE or UIDPLUS (the old service's move check, from the capabilities
  * cached at login: no command is sent). Called only inside a call, on the call's session.
  */
-export function imapMailImpl(base: readonly MailCapability[]): ConnectorImpl<MailConnector, MailCapability, unknown> {
+export function imapMailImpl(base: readonly MailCapability[], options?: ImapMailOptions): ConnectorImpl<MailConnector, MailCapability, unknown> {
   return {
     capabilities: async (h: ConnectorHandles<unknown>): Promise<readonly MailCapability[]> => {
       const imap: ImapHandle | undefined = h.imap;
@@ -572,9 +590,9 @@ export function imapMailImpl(base: readonly MailCapability[]): ConnectorImpl<Mai
         return out;
       });
     },
-    create: (h: ConnectorHandles<unknown>): MailConnector => createImapMail(h),
+    create: (h: ConnectorHandles<unknown>): MailConnector => createImapMail(h, options),
   };
 }
 
 /** The generic IMAP connector: its declaration (by identity) and this code. */
-export const imapConnector = defineConnector(imapDecl, imapMailImpl(imapDecl.baseCapabilities));
+export const imapConnector = defineConnector(imapDecl, imapMailImpl(imapDecl.baseCapabilities, { wideNames: true }));

@@ -24,6 +24,7 @@ import {
 } from '../../../src/gateway/handles';
 import { type CallStateWriter, createCallState } from '../../../src/gateway/inspect';
 import { bindSettings, compileManifest } from '../../../src/gateway/routes';
+import { caldav } from '../../../src/connectors/caldav/manifest';
 import { icloudCalendar } from '../../../src/connectors/icloud-calendar/manifest';
 import { icsParticipantsInspector } from '../../../src/categories/calendar/inspect';
 import { DavClient } from '../../../src/protocols/dav/client';
@@ -62,6 +63,8 @@ interface Bed {
 interface BedOptions {
   readonly davLegacy?: boolean; readonly state?: CallStateWriter | null; readonly deadlineAt?: number; readonly signal?: AbortSignal;
   readonly setup?: (dav: FakeDav) => void;
+  /** S5a: the generic caldav declaration (wide routes) bound to the same iCloud hosts, instead of the iCloud one. */
+  readonly generic?: boolean;
 }
 
 /** Exactly how the calendar call entry builds a calendar call's handles (src/gateway/calendar-call.ts). */
@@ -76,10 +79,11 @@ function bed(o: BedOptions = {}): Bed {
     egress: t.egress, service: 'caldav', circuit: davCircuitPort(t.deps.state, LEGACY_ACCOUNT, () => secretFingerprint(t.env, 'APPLE_APP_PASSWORD')),
     log: t.log, sctx: t.sctx,
   });
-  const compiled = compileManifest(icloudCalendar, 'bridge.test');
-  if (!compiled.ok) throw new Error('icloud-calendar does not compile');
-  const bound = bindSettings(compiled.manifest, {});
-  if (!bound.ok) throw new Error('icloud-calendar does not bind');
+  const decl: ConnectorManifestDecl = o.generic === true ? caldav : icloudCalendar;
+  const compiled = compileManifest(decl, 'bridge.test');
+  if (!compiled.ok) throw new Error(`${decl.id} does not compile: ${JSON.stringify(compiled.problems)}`);
+  const bound = bindSettings(compiled.manifest, o.generic === true ? { root: 'https://caldav.icloud.com/', extraHosts: [P42, P43] } : {});
+  if (!bound.ok) throw new Error(`${decl.id} does not bind`);
   const basic: BasicTransport = {
     service: 'caldav',
     davFetch: (req) => client.send(req.method, req.url, req.headers ?? {}, req.body, req.onRedirect !== undefined ? { onRedirect: req.onRedirect } : undefined),
@@ -87,7 +91,7 @@ function bed(o: BedOptions = {}): Bed {
   const state = o.state === undefined ? createCallState() : o.state;
   const recorded: BridgeError[] = [];
   const instance = createConnectorHandles({
-    decl: icloudCalendar, checker: bound.checker, account: { id: 'icloud', address: 'owner@icloud.com', selfAddresses: ['owner@icloud.com'], timeZone: 'UTC' },
+    decl, checker: bound.checker, account: { id: 'icloud', address: 'owner@icloud.com', selfAddresses: ['owner@icloud.com'], timeZone: 'UTC' },
     writable: true, callKind: 'write', settings: {}, transports: { basic }, cache: new FakeCache(), log: t.log, correlationId: t.sctx.correlationId,
     now: () => Date.now(), deadlineAt: o.deadlineAt ?? t.sctx.deadlineAt, signal: o.signal ?? t.sctx.signal, budget: { take: () => true, remaining: 1 },
     ...(state !== null ? { call: state } : {}), ...(o.davLegacy === false ? {} : { davLegacy: true }), recordError: (e) => { recorded.push(e); },
@@ -1014,5 +1018,48 @@ describe('L. the CardDAV legacy lines (card_href_skipped, etag_lookup_failed)', 
     b.h.log.event('skip_malformed', { route: 'book-list', count: 1 });
     b.h.log.event('card_href_skipped', { count: 2 });
     expect(b.t.logs).toEqual(['{"level":"warn","event":"upstream","reason":"href_skipped","count":1}', CARD_SKIPPED(2)]);
+  });
+});
+
+// =====================================================================================================================
+describe('L. S5a, wide routes: the owner is bound from the end of the path, at any depth', () => {
+  // Path shapes of three servers, each a calendar collection with an event in it.
+  const SHAPES = ['/owner/work/', '/remote.php/dav/calendars/owner/work/', '/a/b/c/d/e/f/g/work/'];
+  const seeded = (dav: FakeDav): void => {
+    for (const c of SHAPES) {
+      dav.addCalendar(c);
+      dav.putResource(`${c}E9.ics`, PLAIN);
+    }
+    dav.addCalendar('/owner/other/');
+    dav.putResource('/owner/other/E9.ics', PLAIN);
+  };
+
+  it('a snapshot records the collection that ends at the owner, and the overwrite of that event is sent', async () => {
+    for (const c of SHAPES) {
+      const b = bed({ generic: true, setup: seeded });
+      await b.h.http(get(`${c}E9.ics`));
+      expect(b.state.snapshot()!.recorded, c).toMatchObject({ item: 'E9.ics', owner: 'work', collection: c.slice(0, -1), path: `${c}E9.ics` });
+      decided(b);
+      backedUp(b);
+      await b.h.http(put(`${c}E9.ics`, b.state.snapshot()!.recorded.etag!, P42, PLAIN));
+      expect(writes(b), c).toEqual([`PUT ${P42} ${c}E9.ics`]);
+    }
+  });
+
+  it('the same item and calendar name under another path is another collection: refused, nothing written', async () => {
+    const b = bed({ generic: true, setup: (dav) => { seeded(dav); dav.addCalendar('/other/work/'); dav.putResource('/other/work/E9.ics', PLAIN); } });
+    await b.h.http(get('/owner/work/E9.ics'));
+    decided(b);
+    backedUp(b);
+    const etag = b.state.snapshot()!.recorded.etag!;
+    expect((await refusal(b.h.http(put('/other/work/E9.ics', etag, P42, PLAIN)))).reason).toBe('snapshot_missing');
+    expect((await refusal(b.h.http(put('/owner/other/E9.ics', etag, P42, PLAIN)))).reason).toBe('snapshot_missing');
+    expect(writes(b)).toEqual([]);
+  });
+
+  it('the iCloud declaration still refuses these shapes (its routes are narrow)', async () => {
+    const b = bed({ setup: seeded });
+    expect((await refusal(b.h.http(get('/owner/work/E9.ics')))).reason).toBe('route_refused');
+    expect(b.dav.requests).toEqual([]);
   });
 });

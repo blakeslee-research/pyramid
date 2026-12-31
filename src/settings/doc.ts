@@ -21,22 +21,41 @@
 // call that reads or names stored mail is refused. Nothing in `Config` reads it: the mail layer reads
 // `SettingsView.mailFilter`.
 //
-// The document never contains a secret: an app names its sealed client secret by reference (`secretRef`), and the
-// secret itself lives in the Durable Object's sealed-secret table, written only by src/settings/store.ts.
+// S4 adds the seventh, `web` (src/settings/web-doc.ts): the owner's own tools that call other web services. A MISSING section
+// means none; a present but unreadable one, and settings that cannot be read, mean none too; one bad entry is dropped alone.
+//
+// S5a adds the eighth, `providers` (src/settings/provider-doc.ts): accounts at other providers and the reference of iCloud's
+// password when it was set on the panel. A MISSING section means neither; a present but unreadable one, and settings that
+// cannot be read, mean neither too (iCloud then uses the Worker secret); one bad account is dropped alone.
+//
+// S5b adds the ninth, `basics` (src/settings/basics-doc.ts): the iCloud identity, folder names, connections, the time zone and the
+// seven switches for every account. A MISSING section, and a member that is null, mean the config file's values; a present but
+// unreadable one, and settings that cannot be read, switch all seven switches OFF: nothing is read, changed or sent.
+//
+// The document never contains a secret: an app names its sealed client secret, and a web tool its sealed key, by reference
+// (`secretRef`, `keyRef`; S5a: an account its sealed password, `passwordRef`, and iCloud's, `icloudPassword.ref`), and the
+// secret itself lives in the Durable Object's sealed-secret table, written only by
+// src/settings/store.ts.
 import { z } from 'zod';
 import { normalizeAddress } from '../core/address';
 import { sha256Hex } from '../core/crypto';
 import { ID_PATTERNS } from '../core/ids';
 import { AccountIdZ, QUOTA_ACTIONS, QUOTA_MAX_DAILY, type QuotaAction } from '../config/schema';
+import { FAIL_CLOSED_BASICS, type BasicsItems, type BasicsView } from './basics-doc';
 import { canonicalJson } from './canonical';
 import {
   MAX_MAIL_FILTER_SECTION_BYTES, UNREADABLE_SECTION, type MailFilterItems, type MailFilterView, type UnreadableMailFilter,
 } from './mail-filter-doc';
+import { FAIL_CLOSED_PROVIDERS, MAX_PROVIDERS_SECTION_BYTES, type ProviderItems, type ProviderView } from './provider-doc';
 import { FAIL_CLOSED_TOOLS, MAX_TOOLS_SECTION_BYTES, type ToolsItems, type ToolsView } from './tools-doc';
+import { FAIL_CLOSED_WEB, MAX_WEB_SECTION_BYTES, type WebItems, type WebView } from './web-doc';
 
 export { canonicalJson, utf8Bytes } from './canonical';
+export type { BasicsIdentity, BasicsItems, BasicsSwitch, BasicsView } from './basics-doc';
 export type { FilterPolicy, FilterRule, MailFilterItems, MailFilterView, ReadyMailFilter, UnreadableMailFilter } from './mail-filter-doc';
 export type { BuiltinOverride, BuiltinToolName, CategoryToolName, JsonValue, PresetDef, ToolsItems, ToolsView } from './tools-doc';
+export type { ProviderAccount, ProviderAccountDef, ProviderItems, ProviderView } from './provider-doc';
+export type { WebArg, WebAuth, WebItems, WebTool, WebToolDef, WebView } from './web-doc';
 
 export const DOC_VERSION = 1;
 /** /^[a-z][a-z0-9-]{1,30}$/ */
@@ -45,18 +64,20 @@ export type AppId = string;
 export type AccountId = string;
 /** minReader: the oldest code version (S2 = 1) that may apply the section. */
 export interface Sec<T> { minReader: number; items: T }
-/** The sections this code knows: S2's four, S3's `tools` and the mail filter's `mailFilter`. */
-export type SectionName = 'apps' | 'accounts' | 'icloud' | 'policy' | 'tools' | 'mailFilter';
+/** The sections this code knows: S2's four, S3's `tools`, the mail filter's `mailFilter`, S4's `web`, S5a's `providers` and S5b's
+ *  `basics`. */
+export type SectionName = 'apps' | 'accounts' | 'icloud' | 'policy' | 'tools' | 'mailFilter' | 'web' | 'providers' | 'basics';
 /** The four sections S2 knows (the ones the config overlay reads; each has a SECTION_MIN_READER entry). */
 export const SECTION_NAMES: readonly SectionName[] = Object.freeze(['apps', 'accounts', 'icloud', 'policy'] as const);
-/** Every section this code knows: SECTION_NAMES, `tools` and `mailFilter`. */
-export const ALL_SECTION_NAMES: readonly SectionName[] = Object.freeze(['apps', 'accounts', 'icloud', 'policy', 'tools', 'mailFilter'] as const);
+/** Every section this code knows: SECTION_NAMES, `tools`, `mailFilter`, `web`, `providers` and `basics`. */
+export const ALL_SECTION_NAMES: readonly SectionName[] = Object.freeze(['apps', 'accounts', 'icloud', 'policy', 'tools', 'mailFilter', 'web', 'providers', 'basics'] as const);
 
 export interface PanelDoc {
   v: 1;
   sections: {
     apps?: Sec<Record<AppId, PanelApp>>; accounts?: Sec<PanelAccount[]>; icloud?: Sec<AccountSwitches>; policy?: Sec<PanelPolicy>;
-    tools?: Sec<ToolsItems>; mailFilter?: Sec<MailFilterItems>;
+    tools?: Sec<ToolsItems>; mailFilter?: Sec<MailFilterItems>; web?: Sec<WebItems>; providers?: Sec<ProviderItems>;
+    basics?: Sec<BasicsItems>;
   } & Record<string, unknown>;   // unknown sections are kept verbatim on apply and ignored on read
 }
 export type PanelProvider = 'google' | 'microsoft';
@@ -90,8 +111,9 @@ export interface PanelPolicy {
   /** ≤ 100 calendar ids (the CALENDAR_WRITE_SHARED id form, `k1.…`). */
   writableSharedCalendars: string[];
 }
-/** The section versions S2 writes (the `tools` section's is TOOLS_MIN_READER in ./tools-doc and the `mailFilter` section's
- *  MAIL_FILTER_MIN_READER in ./mail-filter-doc, both 1 forever). */
+/** The section versions S2 writes (the `tools` section's is TOOLS_MIN_READER in ./tools-doc, the `mailFilter` section's
+ *  MAIL_FILTER_MIN_READER in ./mail-filter-doc, the `web` section's WEB_MIN_READER in ./web-doc, the `providers` section's
+ *  PROVIDERS_MIN_READER in ./provider-doc and the `basics` section's BASICS_MIN_READER in ./basics-doc, all 1 forever). */
 export const SECTION_MIN_READER = { apps: 1, accounts: 1, icloud: 1, policy: 1 } as const;
 /** The settings version this code reads. */
 export const CODE_SETTINGS_VERSION = 1;
@@ -115,14 +137,15 @@ const KIB = 1_024;
  * (a shrinking edit is always allowed) and never on read, so no stored S2 document becomes unreadable; the `tools` budget
  * is also that section's structural bound on read (MAX_TOOLS_SECTION_BYTES), and so is the `mailFilter` budget
  * (MAX_MAIL_FILTER_SECTION_BYTES; S3 fix pass S-c: 64 KiB of what was the `web` group's 160 KiB, so `web` keeps 96 KiB and
- * the total stays MAX_DOC_BYTES). `web` is S4's section; S5 names its provider section within the last budget.
+ * the total stays MAX_DOC_BYTES). `web` is S4's section and `providers` S5a's (MAX_PROVIDERS_SECTION_BYTES).
+ * S5b's `basics` (at most MAX_BASICS_SECTION_BYTES, 8 KiB) counts in the `settings` group, whose bytes stay as they were.
  */
 export const SECTION_BUDGETS: readonly Readonly<{ group: 'settings' | 'tools' | 'web' | 'mailFilter' | 'providers'; sections: readonly string[]; bytes: number }>[] = Object.freeze([
-  Object.freeze({ group: 'settings' as const, sections: Object.freeze(['apps', 'accounts', 'icloud', 'policy']), bytes: 448 * KIB }),
+  Object.freeze({ group: 'settings' as const, sections: Object.freeze(['apps', 'accounts', 'icloud', 'policy', 'basics']), bytes: 448 * KIB }),
   Object.freeze({ group: 'tools' as const, sections: Object.freeze(['tools']), bytes: MAX_TOOLS_SECTION_BYTES }),
-  Object.freeze({ group: 'web' as const, sections: Object.freeze(['web']), bytes: 96 * KIB }),
+  Object.freeze({ group: 'web' as const, sections: Object.freeze(['web']), bytes: MAX_WEB_SECTION_BYTES }),
   Object.freeze({ group: 'mailFilter' as const, sections: Object.freeze(['mailFilter']), bytes: MAX_MAIL_FILTER_SECTION_BYTES }),
-  Object.freeze({ group: 'providers' as const, sections: Object.freeze([] as string[]), bytes: 96 * KIB }),
+  Object.freeze({ group: 'providers' as const, sections: Object.freeze(['providers']), bytes: MAX_PROVIDERS_SECTION_BYTES }),
 ]);
 /** A panel-entered client secret: 8..512 printable ASCII characters. The one definition is src/core/secrets.ts's (with
  *  secretRefOf, the sealed-secret name); re-exported here for the planner and the panel. */
@@ -153,6 +176,36 @@ export const SETTINGS_PROBLEM_CODES = [
   // 'has_own_entry'. `mail_filter_stale{account?}`: a removal whose digest is not that of the rule now at its index.
   // Too many rules or entries are `too_many{section:'mailFilter'}`. `account` is absent for the defaults ('*').
   'mail_filter_invalid', 'mail_filter_stale',
+  // S4, the web section; `webTool` is the tool's id. `web_tool_invalid{webTool, field, reason}`: `field` is a WebField and
+  // `reason` a WebReason of ./web-doc (`field` '' or 'id': the edit or its id; a taken name is `tool_name_taken{section:'web',
+  // webTool, field:'name'}`, and so is a built-in's or preset's new name that a web tool has, with section 'tools').
+  // `web_tool_unknown`: no such tool. `web_tool_dropped{webTool, field, reason}`: a stored entry this code cannot apply, left
+  // out on its own, still stored (web.remove). `web_key_required{webTool}`: the tool sends a key and none is stored for this
+  // host (a new tool, or a changed host). `web_key_invalid{webTool}`: the key given is not 8 to 2,048 printable characters
+  // without a space, or was given for a tool that sends none. `web_limit_invalid`: web.global's daily limit.
+  'web_tool_invalid', 'web_tool_unknown', 'web_tool_dropped', 'web_key_required', 'web_key_invalid', 'web_limit_invalid',
+  // S5a, the providers section; `account` is the account's id. `provider_invalid{account?, field, reason}`: `field` is a
+  // ProviderField and `reason` a ProviderReason of ./provider-doc (`field` 'id': the id itself; '': the edit or the account as a
+  // whole). `provider_unknown`: no such account (or, for provider.update, one that was dropped). `provider_duplicate{account,
+  // field, reason}`: 'id'/'id_taken' (another account has the id), 'user'/'same_mailbox' (another stored account signs in to the
+  // same mailbox or server), 'user'/'own_icloud' (it is the deployment's own iCloud account).
+  // `provider_account_dropped{account?, field, reason}`: a stored account this code cannot apply, left out on its own, still
+  // stored (provider.put, provider.remove). `provider_password_required{account}`: a new account, or a changed server, port or
+  // user name, without a password. `provider_password_invalid{account}`: the password given is not 4 to 256 characters without a
+  // control character or an outer space (account 'icloud': the iCloud password).
+  'provider_invalid', 'provider_unknown', 'provider_duplicate', 'provider_account_dropped', 'provider_password_required',
+  'provider_password_invalid',
+  // S5a: `sealing_key_missing`: the change holds a secret (an app's client secret, a web tool's key, an account's or iCloud's
+  // password) and the deployment secret LINKED_TOKEN_KEY is missing or too weak, so it cannot be stored. Nothing was saved.
+  'sealing_key_missing',
+  // S5b, the basics section. `basics_invalid{field, reason}`: `field` is a BasicsField and `reason` a BasicsReason of
+  // ./basics-doc (`field` '': the edit as a whole). `basics_dropped{field:'timeZone', reason:'zone_unknown'}`: the stored time
+  // zone is not one this runtime knows, left out on its own (the config file's applies), still stored.
+  'basics_invalid', 'basics_dropped',
+  // S5b, a restore. `restore_invalid{section?, field, reason}`: the file as a whole, or a part of it, cannot be read or used
+  // (codes of ./transfer; from the planner {field:'', reason:'model_invalid'}: no usable set of accounts comes of it). Whatever
+  // a single edit refuses is refused with that edit's own code.
+  'restore_invalid',
 ] as const;
 export type SettingsProblemCode = (typeof SETTINGS_PROBLEM_CODES)[number];
 export interface SettingsProblem {
@@ -164,7 +217,9 @@ export interface SettingsProblem {
   readonly tool?: string;
   /** S3: a preset, by its name. */
   readonly preset?: string;
-  /** S3: an argument key or a member name (an identifier). */
+  /** S4: a web tool, by its id. */
+  readonly webTool?: string;
+  /** S3: an argument key or a member name (an identifier); S4: a WebField of ./web-doc. */
   readonly field?: string;
   /** S3: a refusal code (an OwnerTextRefusal of ./tools-doc, or presetProblem's; a mail-filter code); never text the owner typed. */
   readonly reason?: string;
@@ -195,6 +250,21 @@ export interface SettingsView {
    *    held the section.
    */
   readonly mailFilter: MailFilterView | null;
+  /** S4: null = no web section, so no web tools; FAIL_CLOSED.web (no web tools, `failClosed`) when present but unreadable or
+   *  when the store is unavailable. `tools` holds every valid tool, switched-off ones included. */
+  readonly web: WebView | null;
+  /**
+   * S5a: null = no providers section (no such account; iCloud uses the Worker secret); FAIL_CLOSED.providers (the same, with
+   * `failClosed`) when present but unreadable or when the store is unavailable. `accounts` holds every valid account,
+   * switched-off ones included; `icloudPassword` says that ICLOUD_PANEL_LOGIN is iCloud's login.
+   */
+  readonly providers: ProviderView | null;
+  /**
+   * S5b: null = no basics section (the config file's values); FAIL_CLOSED.basics (all seven switches off, `failClosed`) when
+   * present but unreadable or when the store is unavailable. A member that is null, and an absent switch, mean the file's value.
+   * Applied by applyBasics (src/core/config.ts), which also lets a CAP_ variable that is present and not `true` win.
+   */
+  readonly basics: BasicsView | null;
 }
 
 /**
@@ -216,7 +286,9 @@ export interface SettingsSnapshot {
 // ---------------------------------------------------------------------------------------------
 // Defaults
 
-export const EMPTY_VIEW: SettingsView = Object.freeze({ apps: null, accounts: null, icloud: null, policy: null, tools: null, mailFilter: null });
+export const EMPTY_VIEW: SettingsView = Object.freeze({
+  apps: null, accounts: null, icloud: null, policy: null, tools: null, mailFilter: null, web: null, providers: null, basics: null,
+});
 /** A new account (and the plan's `account.add` defaults): everything on (owner decision). */
 export const DEFAULT_SWITCHES: Readonly<AccountSwitches> = Object.freeze({
   enabled: true, ops: Object.freeze({ read: true, write: true, send: true }), readOnly: false, draftOnly: false,
@@ -234,6 +306,9 @@ export const FAIL_CLOSED: {
   readonly policy: Readonly<PanelPolicy>;
   readonly tools: ToolsView;
   readonly mailFilter: UnreadableMailFilter;
+  readonly web: WebView;
+  readonly providers: ProviderView;
+  readonly basics: BasicsView;
 } = Object.freeze({
   apps: Object.freeze({}),
   accounts: Object.freeze([]) as readonly Readonly<PanelAccount>[],
@@ -244,12 +319,16 @@ export const FAIL_CLOSED: {
   }),
   tools: FAIL_CLOSED_TOOLS,
   mailFilter: UNREADABLE_SECTION,
+  web: FAIL_CLOSED_WEB,
+  providers: FAIL_CLOSED_PROVIDERS,
+  basics: FAIL_CLOSED_BASICS,
 });
 /** Every section fail-closed: the view when the stored document cannot be read at all (what it holds is assumed present).
  *  An unavailable store has the same view but for the mail filter's cause (failClosedFor in ./validate). */
 export const ALL_FAIL_CLOSED_VIEW: SettingsView = Object.freeze({
   apps: FAIL_CLOSED.apps, accounts: FAIL_CLOSED.accounts, icloud: FAIL_CLOSED.icloud, policy: FAIL_CLOSED.policy,
-  tools: FAIL_CLOSED.tools, mailFilter: FAIL_CLOSED.mailFilter,
+  tools: FAIL_CLOSED.tools, mailFilter: FAIL_CLOSED.mailFilter, web: FAIL_CLOSED.web, providers: FAIL_CLOSED.providers,
+  basics: FAIL_CLOSED.basics,
 });
 /** The document with no section (what a first change starts from). */
 export function emptyDoc(): PanelDoc {

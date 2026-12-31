@@ -68,6 +68,10 @@
 //    `ToolCall.restEntry(group, target)` (group 'graph' or 'gmail'), so any number of accounts per provider works. With an
 //    empty settings document there are none, and nothing here changes what is listed or called.
 //
+//  - S5a: an account at another provider has no entry here: its category's tools build one per call context, over accountDeps
+//    (src/gateway/accounts.ts). This layer lists the tools for it (the `other.*` families) and adds a fixed hint to an error of
+//    its calls, because the texts of the error codes name iCloud (withAccountHint).
+//
 // Module-cycle note: src/mcp/server.ts imports this module and this module imports server.ts (registerBridgeTool, used
 // only inside functions) and the category tool modules; nothing here reads an imported value at module top level, and
 // the spec lists are read only when a function runs.
@@ -81,7 +85,7 @@ import { createIcloudMailEntry, createRestMailEntry } from '../categories/mail/e
 import { MAIL_TOOLS } from '../categories/mail/tools';
 import { LEGACY_ACCOUNT } from '../config/binding-policy';
 import { getGatewayConfigFor } from '../config/load';
-import type { Family } from '../core/config';
+import { modelConfigOf, type Family } from '../core/config';
 import { makeServiceContext, type AppDeps, type RequestScope, type ServiceContext } from '../core/context';
 import { BridgeError } from '../core/errors';
 import { withIdempotency } from '../core/idempotency';
@@ -92,7 +96,7 @@ import { auditRecord } from '../mcp/audit';
 import { registerBridgeTool, type BridgeAnnotations, type ToolDeps } from '../mcp/server';
 import { FANOUT_SELECTORS, parseToolInput, WRITE_SELECTOR } from '../mcp/schemas';
 import { mailFilterVersion } from '../settings/mail-filter-doc';
-import { accountKindOf, opEnabled, restKindOfConnector, visibleBindings, type GrantView, type VisibleBinding } from './accounts';
+import { accountKindOf, isProviderBinding, opEnabled, restKindOfConnector, visibleBindings, type GrantView, type VisibleBinding } from './accounts';
 import { checkedEgress } from './checked-egress';
 import type { AccountId, CategoryName, OpClass } from './contract';
 import { cursorGrant, cursorQueryHash, putCursor, takeCursor } from './cursors';
@@ -374,13 +378,18 @@ const GROUPS: readonly EntryGroup[] = ['mail', 'calendar', 'contacts', 'm365', '
 const GROUP_OF: Readonly<Record<Family, EntryGroup>> = {
   'mail.read': 'mail', 'mail.write': 'mail', 'mail.send': 'mail', 'calendar.read': 'calendar', 'calendar.write': 'calendar',
   'contacts.read': 'contacts', 'contacts.write': 'contacts', 'm365.mail.read': 'm365', 'gmail.mail.read': 'gmail',
+  // S5a: accounts at other providers use the entries of their category (each its own, over its own Config).
+  'other.mail.read': 'mail', 'other.calendar.read': 'calendar', 'other.contacts.read': 'contacts',
 };
 
 /** The order in which today's register*Tools asked familyAvailable, each family once. */
 const LISTING_ORDER: readonly Family[] = [
   'mail.read', 'm365.mail.read', 'gmail.mail.read', 'mail.write', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read', 'contacts.write',
+  'other.mail.read', 'other.calendar.read', 'other.contacts.read',
 ];
 
+/** Whether the request's own entry of `g` is built: the group's families (for `mail`, `calendar` and `contacts` iCloud's; a
+ *  provider account's entry is built by its category's tools and is not one of these). */
 function groupEnabled(e: Readonly<Record<Family, boolean>>, g: EntryGroup): boolean {
   switch (g) {
     case 'mail': return e['mail.read'] || e['mail.write'] || e['mail.send'];
@@ -780,6 +789,44 @@ function prepare(spec: AnyToolSpec, args: unknown, t: ToolDeps, s: CallState, en
 
 // ----- step 7: one run, or the fan-out -----
 
+/** The fixed hints of S5a (the texts of the error codes speak of iCloud). No account, server, user name or address in them. */
+export const PROVIDER_HINT = 'This is about another account than iCloud. The owner can check it on the owner page (Accounts).';
+export const ICLOUD_PASSWORD_HINT = 'The owner can replace the password on the owner page (Accounts, iCloud).';
+export const PASSWORD_MISSING_HINT = 'The password of this account is missing or can no longer be read. The owner must type it again on the owner page (Accounts).';
+
+const PROVIDER_HINTED: readonly string[] = ['upstream_unavailable', 'upstream_auth_failed', 'circuit_open'];
+const ICLOUD_HINTED: readonly string[] = ['upstream_auth_failed', 'circuit_open'];
+
+/** Whether errors of `vb`'s calls may get one of the hints above: a provider account, or iCloud with its password on the panel. */
+function hintsApply(vb: VisibleBinding, t: ToolDeps): boolean {
+  return isProviderBinding(vb) || (vb.account === LEGACY_ACCOUNT && (modelConfigOf(t.deps.cfg).icloudLogin ?? null) !== null);
+}
+
+/** `e` of a call in `vb`'s account with the fixed hint it lacks: the same code and detail in a new error. Anything else (an
+ *  error with a hint of its own, another code) is returned as it is. */
+function withAccountHint(e: unknown, vb: VisibleBinding): unknown {
+  if (!(e instanceof BridgeError) || e.detail.hint !== undefined) return e;
+  const provider = isProviderBinding(vb);
+  const hint = e.code === 'disabled' && e.detail.reason === 'account_password_missing' ? PASSWORD_MISSING_HINT
+    : (provider ? PROVIDER_HINTED : ICLOUD_HINTED).includes(e.code) ? (provider ? PROVIDER_HINT : ICLOUD_PASSWORD_HINT) : null;
+  return hint === null ? e : new BridgeError(e.code, { ...e.detail, hint });
+}
+
+/** `spec` with the hint added to what a source's page throws; `spec` itself when no target is concerned. */
+function hintedFanout(spec: FanoutSpec<unknown, unknown>, targets: readonly VisibleBinding[], t: ToolDeps): FanoutSpec<unknown, unknown> {
+  if (!targets.some((vb) => hintsApply(vb, t))) return spec;
+  return {
+    ...spec,
+    page: async (input, call, req) => {
+      try {
+        return await spec.page(input, call, req);
+      } catch (e) {
+        throw call.target !== null && hintsApply(call.target, t) ? withAccountHint(e, call.target) : e;
+      }
+    },
+  };
+}
+
 function callFor(t: ToolDeps, s: CallState, target: VisibleBinding | null, sctx: ServiceContext): ToolCall {
   return {
     deps: s.deps, sctx, scope: t.scope, target, log: t.deps.log,
@@ -846,7 +893,7 @@ async function runFan(p: Prepared, spec: FanoutSpec<unknown, unknown>, t: ToolDe
   // item of every source, per account in target order (merge compare 'none'); runFanout's merge keeps at most `limit`
   // items (0 would keep none), so the cap is passed as the largest safe integer (the listing pages ignore req.limit).
   const limit = typeof p.input.limit === 'number' ? p.input.limit : NO_CAP;
-  const out = await runFanout(spec, withoutKeys(p.input, PAGE_OMIT), p.targets, parts, limit,
+  const out = await runFanout(hintedFanout(spec, p.targets, t), withoutKeys(p.input, PAGE_OMIT), p.targets, parts, limit,
     (vb, sctx) => callFor(t, p.s, vb, sctx), p.s.sctx,
     { inputFor: (vb) => withoutKeys(withRoleText(spec, p.perTarget[vb.account] ?? p.input, p.legacy), PAGE_OMIT) });
   const more = hasMore(out.parts);
@@ -862,7 +909,14 @@ async function runFan(p: Prepared, spec: FanoutSpec<unknown, unknown>, t: ToolDe
 async function execute(p: Prepared, t: ToolDeps): Promise<unknown> {
   const spec = p.spec;
   if (spec.targeting === 'fanout') return runFan(p, spec, t);
-  return spec.run(p.input, callFor(t, p.s, p.targets[0]!, p.s.sctx));
+  const target = p.targets[0]!;
+  const call = callFor(t, p.s, target, p.s.sctx);
+  if (!hintsApply(target, t)) return spec.run(p.input, call);
+  try {
+    return await spec.run(p.input, call);
+  } catch (e) {
+    throw withAccountHint(e, target);
+  }
 }
 
 // ----- steps 8 and 9: ids to the second format, then labels -----

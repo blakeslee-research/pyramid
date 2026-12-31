@@ -49,7 +49,7 @@ function allowlistAfterLayer(declared: readonly string[] | null, layer: LegacyLa
 }
 
 /** The families with a deployment switch (Run 2 S2: the two REST mail families have none; they come from the panel). */
-type SwitchFamily = Exclude<Family, 'm365.mail.read' | 'gmail.mail.read'>;
+type SwitchFamily = Exclude<Family, 'm365.mail.read' | 'gmail.mail.read' | 'other.mail.read' | 'other.calendar.read' | 'other.contacts.read'>;
 const FAMILY_OP: Readonly<Record<SwitchFamily, readonly [string, 'mail' | 'calendar' | 'contacts', OpClass]>> = {
   'mail.read': ['icloud', 'mail', 'read'], 'mail.write': ['icloud', 'mail', 'write'], 'mail.send': ['icloud', 'mail', 'send'],
   'calendar.read': ['icloud', 'calendar', 'read'], 'calendar.write': ['icloud', 'calendar', 'write'],

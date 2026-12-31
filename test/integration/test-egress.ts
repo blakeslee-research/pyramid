@@ -12,10 +12,14 @@
 // TRANSLATES the pretend iCloud host (caldav.icloud.com / contacts.icloud.com, any pNN- prefix) to the local Radicale.
 // The product therefore keeps talking to "https://caldav.icloud.com/…" URLs and `finalUrl`s, and a client that tried a
 // different host would fail here just as it does in production.
+//
+// S5a: a request that carries a `login` (an account at another provider) is held to that login's own hosts instead, and the
+// pretend provider host (dav.example.net, createProviderContext) is translated to the same local Radicale. That is the
+// GENERIC caldav and carddav connectors against a server with its own path shapes.
 import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseConfig, type Config } from '../../src/core/config';
+import { parseConfig, passwordLoginOf, withSettings, type Config } from '../../src/core/config';
 import type { AppDeps, RequestScope, ServiceContext } from '../../src/core/context';
 import type { ConnectFn, DavHttpRequest, DavHttpResponse, DavService, Egress, TcpService } from '../../src/core/egress';
 import type { Env } from '../../src/core/env';
@@ -23,8 +27,12 @@ import { BridgeError } from '../../src/core/errors';
 import { createLogger, type Logger } from '../../src/core/log';
 import type { ByteTransport } from '../../src/core/transport';
 import { DavClient } from '../../src/protocols/dav/client';
-import { loginPassword, secretFingerprint } from '../../src/core/secrets';
+import { davHostAllowed, tcpTargetOf, type PasswordOwner } from '../../src/core/provider-endpoints';
+import { accountFingerprint, accountPasswordRefOf, loginPassword, sealAccountPassword, secretFingerprint } from '../../src/core/secrets';
 import { davCircuitPort, LEGACY_ACCOUNT } from '../../src/gateway/account-state';
+import { accountDeps } from '../../src/gateway/accounts';
+import type { SettingsView } from '../../src/settings/doc';
+import { providerOwner, type ProviderAccountDef } from '../../src/settings/provider-doc';
 import { FakeState } from '../fakes/fake-state';
 import { createNodeConnect, isLoopbackHost, type NodeTransportOptions } from './node-transport';
 
@@ -96,14 +104,14 @@ const MAX_REDIRECTS = 3;
 const USER_AGENT = 'icloud-mcp-bridge/1';
 const CONNECT_ATTEMPTS = 3;
 
-function validateDavUrl(raw: string): URL | null {
+function validateDavUrl(raw: string, hostAllowed: (host: string) => boolean = (h) => DAV_HOST_RE.test(h)): URL | null {
   if (typeof raw !== 'string' || raw.length > 8192 || /[\u0000- \u007f]/.test(raw)) return null;
   let u: URL;
   try { u = new URL(raw); } catch { return null; }
   if (u.protocol !== 'https:') return null;
   if (u.port !== '' && u.port !== '443') return null;
   if (u.username !== '' || u.password !== '') return null;
-  if (!DAV_HOST_RE.test(u.hostname)) return null;
+  if (!hostAllowed(u.hostname)) return null;
   u.hash = '';
   return u;
 }
@@ -138,9 +146,11 @@ export function createTestEgress(ep: Endpoints, options: TestEgressOptions = {})
   const davBase = new URL(ep.dav.baseUrl);
   const calls: EgressCall[] = [];
 
-  async function openTcp(service: TcpService, timeoutMs: number): Promise<ByteTransport> {
+  async function openTcp(service: TcpService, timeoutMs: number, login?: PasswordOwner): Promise<ByteTransport> {
     calls.push({ kind: 'tcp', detail: service });
     if (service !== 'imap' && service !== 'smtp') throw new BridgeError('internal');
+    // S5a: an account without a mail server of that kind gets no socket; its host names all mean the local servers.
+    if (login !== undefined && tcpTargetOf(login, service) === null) throw new BridgeError('internal');
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new BridgeError('internal');
     // Same shape as TCP_TARGETS: IMAP is implicit TLS, SMTP is plain TCP upgraded with STARTTLS.
     const target = service === 'imap'
@@ -182,7 +192,9 @@ export function createTestEgress(ep: Endpoints, options: TestEgressOptions = {})
     if (!DAV_METHODS.has(req.method)) throw new BridgeError('internal');
     if (!Number.isFinite(req.timeoutMs) || req.timeoutMs <= 0 || !Number.isFinite(req.maxResponseBytes) || req.maxResponseBytes <= 0) throw new BridgeError('internal');
     if (req.body !== undefined && typeof req.body !== 'string') throw new BridgeError('internal');
-    let url = validateDavUrl(req.url);
+    const login = req.login;
+    const hostAllowed = (host: string): boolean => (login === undefined ? DAV_HOST_RE.test(host) : davHostAllowed(login, req.service, host));
+    let url = validateDavUrl(req.url, hostAllowed);
     if (url === null) throw new BridgeError('internal');
     const headers = new Headers();
     for (const [name, value] of Object.entries(req.headers ?? {})) {
@@ -192,7 +204,8 @@ export function createTestEgress(ep: Endpoints, options: TestEgressOptions = {})
       headers.set(lower, value);
     }
     // 2. Credentials and the fixed User-Agent only after validation.
-    headers.set('Authorization', basicAuth(davCreds.username, davCreds.password));
+    // S5a: a login signs in under its own user name (the sealed password of the provider context is the server's).
+    headers.set('Authorization', basicAuth(login === undefined ? davCreds.username : login.endpoints.user, davCreds.password));
     headers.set('User-Agent', USER_AGENT);
 
     const controller = new AbortController();
@@ -218,7 +231,7 @@ export function createTestEgress(ep: Endpoints, options: TestEgressOptions = {})
             try {
               const abs = new URL(location, local);
               // A Location pointing at the local server is mapped back to the pretend iCloud host it came from.
-              if (abs.origin === davBase.origin) next = validateDavUrl(`${url.origin}${abs.pathname}${abs.search}`);
+              if (abs.origin === davBase.origin) next = validateDavUrl(`${url.origin}${abs.pathname}${abs.search}`, hostAllowed);
             } catch { next = null; }
           }
           if (next === null) throw new BridgeError('upstream_unavailable', { reason: 'redirect_rejected' });
@@ -306,4 +319,59 @@ export function createIntegrationContext(o: IntegrationContextOptions = {}): Int
   const davClient = (service: DavService): DavClient =>
     new DavClient({ egress, service, circuit: davCircuitPort(state, LEGACY_ACCOUNT, () => secretFingerprint(env, 'APPLE_APP_PASSWORD')), log, sctx });
   return { endpoints, env, cfg, egress, log, logs: lines, state, scope, sctx, deps, credentials, davClient };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S5a: an account at another provider whose servers are the local ones: calendar and contacts on Radicale, or mail
+// ---------------------------------------------------------------------------------------------------------------------
+/** The account's id, and the pretend host name of its server. */
+export const PROVIDER_ACCOUNT = 'radicale';
+export const PROVIDER_HOST = 'dav.example.net';
+const PROVIDER_MAIL_HOST = 'mail.example.org';
+/** A sealing key for this harness only. */
+const ITEST_SEAL_KEY = 'Kx7q-Rm2p-W9vz-Ld4n-Hb8s-Tj3y-Fc6g-Qe5w';
+
+/**
+ * createIntegrationContext with a `providers` settings section holding one account for the local Radicale, its password
+ * sealed in the in-memory state: `deps` and `cfg` are that account's own (accountDeps), so the entries are called with
+ * PROVIDER_ACCOUNT and run the generic connectors; `davClient` signs in as that account. With `mail` the account is a mail
+ * account on the local Dovecot and SMTP sink instead (its user is the seeded mail address; no calendar, no contacts).
+ */
+export async function createProviderContext(o: IntegrationContextOptions & { mail?: boolean } = {}): Promise<IntegrationContext> {
+  const base = createIntegrationContext(o);
+  const { endpoints: ep, state, log, sctx, egress } = base;
+  const STATE = { idFromName: () => ({}), get: () => state } as unknown as Env['STATE'];
+  const env = { ...base.env, LINKED_TOKEN_KEY: ITEST_SEAL_KEY, STATE } as Env;
+  const server = { root: `https://${PROVIDER_HOST}/`, hosts: [] as string[] };
+  const def: ProviderAccountDef = {
+    label: 'Radicale', kind: 'standard', tag: 'personal', address: ep.accounts.owner.address.toLowerCase(), aliases: [],
+    user: o.mail ? ep.accounts.owner.imapUser : ep.dav.username, smtpUser: null, enabled: true, readOnly: false, draftOnly: false,
+    mail: o.mail
+      ? {
+          imapHost: PROVIDER_MAIL_HOST, smtpHost: PROVIDER_MAIL_HOST, smtpPort: 587,
+          ops: { read: true, write: true, send: true }, folders: {}, serverSavesSent: false,
+        }
+      : null,
+    calendar: o.mail ? null : { ...server, ops: { read: true, write: true }, shared: [] },
+    contacts: o.mail ? null : { ...server, ops: { read: true, write: true }, book: null },
+    passwordRef: `acct:${PROVIDER_ACCOUNT}:000000000000`,
+  };
+  const owner = providerOwner(PROVIDER_ACCOUNT, def);
+  def.passwordRef = await accountPasswordRefOf(owner);
+  await state.secretPut(def.passwordRef, await sealAccountPassword(env, o.mail ? ep.accounts.owner.password : ep.dav.password, owner));
+  // The validated view as the store would give it, written out: the settings validator pulls in the tool catalogue, which
+  // Node cannot load.
+  const view: SettingsView = {
+    apps: null, accounts: null, icloud: null, policy: null, tools: null, mailFilter: null, web: null, basics: null,
+    providers: { accounts: [{ id: PROVIDER_ACCOUNT, ...def }], icloudPassword: false, failClosed: false },
+  };
+  const cfg = withSettings(parseConfig(env), { rev: 1, doc: null, problems: [], source: 'store', view, at: Date.now() });
+  const deps = accountDeps({ ...base.deps, env, cfg }, PROVIDER_ACCOUNT);
+  const login = passwordLoginOf(deps.cfg);
+  if (login === undefined) throw new Error('integration: the provider account was not accepted by the settings validator');
+  const davClient = (service: DavService): DavClient => new DavClient({
+    egress, service, login, log, sctx,
+    circuit: davCircuitPort(state, PROVIDER_ACCOUNT, async () => (await accountFingerprint(env, login)) ?? 'missing'),
+  });
+  return { ...base, env, cfg: deps.cfg, deps, davClient };
 }

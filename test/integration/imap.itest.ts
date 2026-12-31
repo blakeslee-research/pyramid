@@ -4,6 +4,8 @@
 // (\Flagged) · 4 Notes attached (notes.txt) · 5/6 a thread. Tests use unique subjects/Message-IDs and remove what they
 // create (by Message-ID); `servers/start-local.sh --reset` restores the pristine seed.
 import { randomUUID } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { secretFingerprint } from '../../src/core/secrets';
 import { BridgeError } from '../../src/core/errors';
@@ -15,7 +17,9 @@ import { resolveRoles } from '../../src/protocols/imap/folders';
 import { createIcloudMailEntry as createMailService } from '../../src/categories/mail/entry';
 import { withImapSession } from '../../src/mail/session';
 import { HIDDEN_MARKERS, HTML_ONLY_HIDDEN } from '../fixtures/mail/mime/messages';
-import { createIntegrationContext, loadEndpoints, type Endpoints, type IntegrationContext } from './test-egress';
+import {
+  createIntegrationContext, createProviderContext, loadEndpoints, PROVIDER_ACCOUNT, type Endpoints, type IntegrationContext,
+} from './test-egress';
 
 let ep: Endpoints;
 beforeAll(() => {
@@ -433,5 +437,40 @@ describe('session behaviour against a real server', () => {
     expect(caps).not.toContain('MOVE');
     expect(ctx.state.leaseHolders('imap')).toEqual([]);
     expect(ctx.state.calls.filter((c) => c.method === 'noteAuthFor').map((c) => c.args.slice(0, 2))).toEqual([['icloud', 'ok']]);
+  });
+});
+
+// S5a: the same servers as an account at another provider, so the GENERIC imap connector runs: the account's own login and
+// sealed password, folder roles found by name (no seeded folder carries a SPECIAL-USE flag), and its own Sent copy.
+describe('generic imap connector (an account at another provider) against Dovecot', () => {
+  async function provider(): Promise<MailService> {
+    const ctx = await createProviderContext({ endpoints: ep, mail: true });
+    return createMailService(ctx.deps, ctx.sctx, PROVIDER_ACCOUNT);
+  }
+
+  it('finds every folder role by name, then searches and reads the inbox', async () => {
+    const svc = await provider();
+    const byRole = Object.fromEntries((await svc.listFolders()).filter((f) => f.role !== null).map((f) => [f.role, f.name]));
+    expect(byRole).toMatchObject({ inbox: 'INBOX', sent: 'Sent Messages', trash: 'Deleted Messages', drafts: 'Drafts', junk: 'Junk', archive: 'Archive' });
+    const id = await seedId(svc, SEED.welcome);
+    expect((await svc.get(id, { maxChars: 1_000 })).subject.text).toBe(SEED.welcome.subject);
+  });
+
+  it('sends over STARTTLS as the account itself and files its own Sent copy', async () => {
+    const svc = await provider();
+    const subject = unique('provider-send');
+    const r = await svc.send({ to: [ep.accounts.friend.address], subject, body: 'From another provider.' });
+    try {
+      expect(r).toMatchObject({ disposition: 'sent', draftId: null, sentCopySaved: true });
+      const got = await svc.search({ folder: 'sent', subject, limit: 5, includeSnippets: false });
+      expect(got.items.map((m) => m.subject.text)).toEqual([subject]);
+      // The sink saw the account's own login, over TLS.
+      const dir = ep.smtp.outboxDir;
+      const file = readdirSync(dir).find((f) => f.endsWith('.eml') && readFileSync(join(dir, f), 'utf8').includes(r.messageIdHeader))!;
+      const meta = JSON.parse(readFileSync(join(dir, file.replace(/\.eml$/, '.json')), 'utf8')) as Record<string, unknown>;
+      expect(meta).toMatchObject({ authUser: ep.accounts.owner.imapUser, rcptTos: [ep.accounts.friend.address], tls: true });
+    } finally {
+      await purgeEverywhere(context(), r.messageIdHeader);
+    }
   });
 });

@@ -34,7 +34,7 @@ import type {
   MailUpdateRequest, MailUpdateResult, Page, ReadMailService, SendResult,
 } from '../../core/services';
 import { stateCall, type MailRemoveTarget } from '../../core/state';
-import { restKindOfConnector, type VisibleBinding } from '../../gateway/accounts';
+import { accountDeps, restKindOfConnector, type VisibleBinding } from '../../gateway/accounts';
 import { openRestMailVault, runMailCall, runRestMailCall, type RestMailTool } from '../../gateway/call-context';
 import type { RestVault } from '../../gateway/oauth/access';
 import type { RestKind } from '../../gateway/oauth/providers';
@@ -158,20 +158,22 @@ export type MailUpdateRequestEx = MailUpdateRequest & { moveToRef?: MailFolderRe
 /** D6b stage 2: what the tool layer asks of `listFolders`: the container facts (id, path, kind) instead of today's four fields. */
 export interface ListFoldersOpts { readonly containers?: boolean }
 
-/** The mail entry group of a connector: 'mail' (iCloud), 'graph' (Microsoft Graph) or 'gmail' (the Gmail API). The one place
+/** The mail entry group of a connector: 'mail' (every IMAP account: iCloud's preset and, S5a, the generic connector), 'graph' (Microsoft Graph) or 'gmail' (the Gmail API). The one place
  *  that says which entry serves which connector; another connector is a bare `disabled`. */
 export function mailGroupOf(connector: string): 'mail' | 'graph' | 'gmail' {
   switch (connector) {
-    case 'icloud-mail': return 'mail';
+    case 'icloud-mail':
+    case 'imap': return 'mail';
     case 'graph-mail': return 'graph';
     case 'gmail-mail': return 'gmail';
     default: throw new BridgeError('disabled');
   }
 }
 
-/** The mail entry of a call's target binding: the iCloud entry, or the REST entry of that Google or Microsoft account. */
+/** The mail entry of a call's target binding: the IMAP entry for its account, or the REST entry of that Google or Microsoft
+ *  account. */
 export function createMailEntryFor(deps: AppDeps, sctx: ServiceContext, vb: VisibleBinding): MailService | ReadMailService {
-  return mailGroupOf(vb.binding.connector) === 'mail' ? createIcloudMailEntry(deps, sctx) : createRestMailEntry(deps, sctx, vb);
+  return mailGroupOf(vb.binding.connector) === 'mail' ? createIcloudMailEntry(deps, sctx, vb.account) : createRestMailEntry(deps, sctx, vb);
 }
 const COMPOSE_KEYS = ['to', 'cc', 'bcc', 'subject', 'body', 'replyToId', 'forwardId', 'quoteOriginal'] as const;
 
@@ -374,8 +376,24 @@ async function removeSettingFor(deps: AppDeps, sctx: ServiceContext): Promise<Ma
 
 // ---------------------------------------------------------------------------------------------
 
-export function createIcloudMailEntry(deps: AppDeps, sctx: ServiceContext): MailService {
+/** The account the entry serves when its caller names none: the deployment's own iCloud account. */
+const ICLOUD_ACCOUNT = 'icloud';
+
+/**
+ * The mail entry of an IMAP account: `icloud` (the default; exactly the entry as it always was, over the very same deps), or
+ * (S5a) an account at another provider. For the latter everything below runs over the account's OWN deps (accountDeps): its
+ * address, its families, its folder choices and its login, and never the request's Config, so no check here can read iCloud's
+ * identity by mistake; the policy is that of its own binding, and every call names the account to runMailCall. An account that
+ * is not one of the panel's provider accounts → disabled.
+ */
+export function createIcloudMailEntry(given: AppDeps, sctx: ServiceContext, account: string = ICLOUD_ACCOUNT): MailService {
+  const deps = accountDeps(given, account);
   const { cfg } = deps;
+  const provider = account !== ICLOUD_ACCOUNT;
+  /** The spec's account, set only for a provider account (iCloud's calls keep their exact shape). */
+  const acting: { readonly account?: string } = provider ? { account } : {};
+  /** The provider files its own Sent copy (the owner's setting). */
+  const compose = provider && cfg.account?.serverSavesSent === true ? { serverSavesSent: true as const } : undefined;
   const log = sctx.log;
   const cid = sctx.correlationId;
 
@@ -410,7 +428,7 @@ export function createIcloudMailEntry(deps: AppDeps, sctx: ServiceContext): Mail
    */
   let resolvedPolicy: EffectivePolicy | null = null;
   function writePolicy(): EffectivePolicy {
-    if (resolvedPolicy === null) resolvedPolicy = requireBindingPolicy(deps, 'mail');
+    if (resolvedPolicy === null) resolvedPolicy = provider ? requireBindingPolicy(deps, 'mail', account) : requireBindingPolicy(deps, 'mail');
     return resolvedPolicy;
   }
 
@@ -423,20 +441,20 @@ export function createIcloudMailEntry(deps: AppDeps, sctx: ServiceContext): Mail
     listFolders: (o?: ListFoldersOpts) => guarded('mail_list_folders', async (): Promise<MailFolder[]> => {
       requireFamily('mail.read');
       const containers = o?.containers === true;
-      return runMailCall(deps, sctx, { tool: 'mail_list_folders', kind: 'read' }, (ctx, conn) => (containers ? listMailFolders(ctx, conn, true) : listMailFolders(ctx, conn)));
+      return runMailCall(deps, sctx, { tool: 'mail_list_folders', kind: 'read', ...acting }, (ctx, conn) => (containers ? listMailFolders(ctx, conn, true) : listMailFolders(ctx, conn)));
     }),
 
     search: (q: MailSearchQueryEx) => guarded('mail_search', async (): Promise<Page<MailEnvelope>> => {
       requireFamily('mail.read');
       const a = await searchArg(q);
-      return runMailCall(deps, sctx, { tool: 'mail_search', kind: 'read' }, (ctx, conn) => searchMail(ctx, conn, a));
+      return runMailCall(deps, sctx, { tool: 'mail_search', kind: 'read', ...acting }, (ctx, conn) => searchMail(ctx, conn, a));
     }),
 
     get: (id: MessageId, o: { maxChars: number }) => guarded('mail_get', async (): Promise<MailMessage> => {
       requireFamily('mail.read');
       const ref = messageIdArg(id, 'id');
       const maxChars = intArg(objectArg(o, 'options', ['maxChars']).maxChars, 'maxChars', 1000, LIMITS.bodyCharsMax);
-      return runMailCall(deps, sctx, { tool: 'mail_get', kind: 'read' }, (ctx, conn) => getMailMessage(ctx, conn, ref, maxChars));
+      return runMailCall(deps, sctx, { tool: 'mail_get', kind: 'read', ...acting }, (ctx, conn) => getMailMessage(ctx, conn, ref, maxChars));
     }),
 
     getAttachment: (id: MessageId, index: number, o: { maxChars: number }) => guarded('mail_get_attachment', async (): Promise<AttachmentContent> => {
@@ -444,24 +462,24 @@ export function createIcloudMailEntry(deps: AppDeps, sctx: ServiceContext): Mail
       const ref = messageIdArg(id, 'id');
       const idx = intArg(index, 'index', 0, ATTACHMENTS_LISTED_MAX - 1);
       const maxChars = intArg(objectArg(o, 'options', ['maxChars']).maxChars, 'maxChars', 1000, LIMITS.bodyCharsMax);
-      return runMailCall(deps, sctx, { tool: 'mail_get_attachment', kind: 'read' }, (ctx, conn) => getMailAttachment(ctx, conn, ref, idx, maxChars));
+      return runMailCall(deps, sctx, { tool: 'mail_get_attachment', kind: 'read', ...acting }, (ctx, conn) => getMailAttachment(ctx, conn, ref, idx, maxChars));
     }),
 
     update: (r: MailUpdateRequestEx) => guarded('mail_update', async (): Promise<MailUpdateResult> => {
       requireFamily('mail.write');
       const req = updateArg(r);
       const policy = writePolicy();
-      if (!req.remove) return runMailCall(deps, sctx, { tool: 'mail_update', kind: 'write', policy }, (ctx, conn) => runMailUpdate(ctx, conn, req));
+      if (!req.remove) return runMailCall(deps, sctx, { tool: 'mail_update', kind: 'write', policy, ...acting }, (ctx, conn) => runMailUpdate(ctx, conn, req));
       // `remove` only: the owner's setting, read after the read-only check and before any session or login.
       const setting = await removeSetting();
-      return runMailCall(deps, sctx, { tool: 'mail_update', kind: 'write', policy }, (ctx, conn) => runMailRemove(ctx, conn, req, setting));
+      return runMailCall(deps, sctx, { tool: 'mail_update', kind: 'write', policy, ...acting }, (ctx, conn) => runMailRemove(ctx, conn, req, setting));
     }),
 
     saveDraft: (r: ComposeRequest) => guarded('mail_draft', async (): Promise<DraftResult> => {
       requireFamily('mail.write');
       const req = composeArg(r);
       const policy = writePolicy();
-      return runMailCall(deps, sctx, { tool: 'mail_draft', kind: 'write', policy }, (ctx, conn) => mailDraft(ctx, conn, req));
+      return runMailCall(deps, sctx, { tool: 'mail_draft', kind: 'write', policy, ...acting }, (ctx, conn) => mailDraft(ctx, conn, req));
     }),
 
     send: (r: ComposeRequest) => guarded('mail_send', async (): Promise<SendResult> => {
@@ -470,7 +488,8 @@ export function createIcloudMailEntry(deps: AppDeps, sctx: ServiceContext): Mail
       // ≥ 1 recipient after defaults (§7 tool 8): without a reply there are no defaults to wait for.
       if (req.to.length + (req.cc?.length ?? 0) + (req.bcc?.length ?? 0) === 0 && req.reply === undefined) throw invalid('to');
       const policy = writePolicy();
-      return runMailCall(deps, sctx, { tool: 'mail_send', kind: 'write', policy }, (ctx, conn) => mailSend(ctx, conn, req));
+      return runMailCall(deps, sctx, { tool: 'mail_send', kind: 'write', policy, ...acting },
+        (ctx, conn) => (compose === undefined ? mailSend(ctx, conn, req) : mailSend(ctx, conn, req, undefined, compose)));
     }),
   };
 }

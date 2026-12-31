@@ -19,7 +19,8 @@
 //     and their settings are never read); the declaration's base capabilities, all in the category's vocabulary. A failure
 //     writes ONE `internal_error` line {cid, tool, reason, connector, code?} with a closed reason (connector_unavailable,
 //     connector_malformed, connector_mismatch, checker_unavailable, capabilities_invalid) and answers the bare internal
-//     error, before any I/O (unreachable in the live configuration).
+//     error, before any I/O (unreachable in the live configuration). S5a: any other account takes the connector and the
+//     settings of its own binding; an account at another provider also needs `deps` to be its own (accountDeps).
 //  3. Fresh per call: the call state (createCallState, src/gateway/inspect.ts), the recorder of the errors raised below the
 //     connector (httpCoreErrors, src/gateway/call-context.ts), and the handles (createConnectorHandles): the basic
 //     transport `{ service: <the category's DAV service>, davFetch }`, davFetch being the recorder's wrap of the facade
@@ -40,6 +41,7 @@
 // (withSettings in src/mcp/handler.ts), so the writable shared calendars are the panel's list under the deployment's
 // ceiling (cfg.calendarWriteShared) and the binding is the overlaid model's; nothing here reads the deployment Config.
 import { getGatewayConfigFor } from '../config/load';
+import { icloudUserOf } from '../core/config';
 import type { GatewayBinding } from '../config/schema';
 import type { AppDeps, ServiceContext } from '../core/context';
 import type { DavHttpRequest, DavHttpResponse, DavService } from '../core/egress';
@@ -151,7 +153,7 @@ export async function runDavCall<Tool extends string, X, C, T>(
       callKind: call.kind,
       settings: w.settings,
       transports: { basic },
-      cache: cachePort(deps),
+      cache: cachePort(deps, w.cacheMark),
       log: sctx.log,
       correlationId: sctx.correlationId,
       now: () => Date.now(),
@@ -226,6 +228,8 @@ interface DavWiring {
   readonly create: (h: ConnectorHandles<unknown>) => unknown;
   /** The binding's settings (`{}` for the legacy `icloud` account: its presets' hosts are fixed). */
   readonly settings: Readonly<Record<string, unknown>>;
+  /** What every cached value of the account starts with (cachePort); '' for iCloud under the config file's sign-in name. */
+  readonly cacheMark: string;
 }
 
 /** D6b: the binding of `account` for the category in the typed config model, or null (fail closed: the caller answers the
@@ -278,13 +282,25 @@ function davWiring<Tool extends string>(deps: AppDeps, sctx: ServiceContext, cat
     sctx.log.error('internal_error', { cid: sctx.correlationId, tool, reason, ...f });
     throw new BridgeError('internal');
   };
+  // S5a: one Config is one account. A provider account's Config runs that account's calls and no other, iCloud's included.
+  if (deps.cfg.account != null && deps.cfg.account.id !== account) return fail('account_mismatch');
   // The legacy account reads its connector from the category's fixed table (today's wiring, never the typed model); any other
   // account takes the connector and the settings of its own binding (D6b: the account of the call).
   let id = category.connectors.icloud;
   let settings: Readonly<Record<string, unknown>> = {};
+  // S5b: with a sign-in name from the panel iCloud's cached values carry it, so a home found under another name is a miss (R13).
+  const icloudUser = account === LEGACY_ACCOUNT ? icloudUserOf(deps.cfg) : undefined;
+  let cacheMark = icloudUser === undefined ? '' : `basics:${icloudUser}\n`;
   if (account !== LEGACY_ACCOUNT) {
     const binding = bindingOf(deps, category.category, account);
     if (binding === null) return fail('connector_unavailable');
+    // S5a: an account at another provider (its binding names a sealed password of its own) runs only over its own Config
+    // (accountDeps): with the request's, the call would act with iCloud's addresses, shared calendars and password. Its
+    // cached values start with that name (cachePort).
+    if (typeof binding.secret === 'string' && binding.secret.startsWith(`acct:${account}:`)) {
+      if (deps.cfg.account?.id !== account) return fail('connector_unavailable');
+      cacheMark = `${binding.secret}\n`;
+    }
     id = binding.connector;
     settings = binding.settings;
   }
@@ -316,15 +332,26 @@ function davWiring<Tool extends string>(deps: AppDeps, sctx: ServiceContext, cat
     if (typeof c !== 'string' || !setHas(vocabulary, c)) return fail('capabilities_invalid', { connector: id });
     baseCaps.push(c);
   }
-  return freeze({ manifest, decl: d, checker: bound.checker, baseCaps: freeze(baseCaps), create: create as DavWiring['create'], settings });
+  return freeze({ manifest, decl: d, checker: bound.checker, baseCaps: freeze(baseCaps), create: create as DavWiring['create'], settings, cacheMark });
 }
 
-/** The per-account cache methods the handles take (the account-state helpers over the state stub). */
-function cachePort(deps: AppDeps): AccountCachePort {
+/**
+ * The per-account cache methods the handles take (the account-state helpers over the state stub). `mark` (S5a) is '' for
+ * iCloud under the config file's sign-in name, and names the panel's otherwise (S5b); for a provider account it is the name of
+ * its sealed password, which hashes every server and user name. Each value is stored behind it. A value with another or no mark
+ * was cached before a server or user name changed, or under an earlier account of this id, and is a miss.
+ */
+function cachePort(deps: AppDeps, mark: string): AccountCachePort {
   const state = deps.state;
+  const get = mark === ''
+    ? (account: string, key: string) => cacheGetFor(state, account, key)
+    : async (account: string, key: string) => {
+      const v = await cacheGetFor(state, account, key);
+      return typeof v === 'string' && v.startsWith(mark) ? v.slice(mark.length) : null;
+    };
   return freeze({
-    get: (account: string, key: string) => cacheGetFor(state, account, key),
-    put: (account: string, key: string, value: string, ttlSec: number) => cachePutFor(state, account, key, value, ttlSec),
+    get,
+    put: (account: string, key: string, value: string, ttlSec: number) => cachePutFor(state, account, key, mark + value, ttlSec),
     delete: (account: string, key: string) => cacheDeleteFor(state, account, key),
   });
 }

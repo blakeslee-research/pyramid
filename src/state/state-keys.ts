@@ -79,8 +79,8 @@ function isScopedLoginKey(key: string): boolean {
 
 // The web-tool counters (S3 ships the grammar, S4 writes them: SEC-105, readers first; decision 108). `web-calls@w:<id>` is
 // one web tool's calls per UTC day, `web-calls@g` the global web calls per UTC day, `web-minute@w:<id>` one web tool's calls
-// per minute. `<id>` is the stable id S4 assigns a web tool once and never changes on a rename. Nothing in src/ writes a
-// `web-` key in S3 (a source-scan rule with an empty allow-list pins that); the rows expire with their window, so
+// per minute. `<id>` is the stable id S4 assigns a web tool once and never changes on a rename. Their one writer in src/ is
+// the web tool runner, src/gateway/web-tools/run.ts (S4; a source-scan rule pins that); the rows expire with their window, so
 // accountPurge needs no row for them.
 
 /** The per-UTC-day web counters' action name. */

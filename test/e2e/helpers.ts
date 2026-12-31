@@ -35,8 +35,8 @@ import { testEnv, TEST_PASSWORD } from '../fakes/test-deps';
 import { APPLE_INVITATION, PLAIN, PLAIN_WITH_EMAIL_ALARM, WEEKLY_DST } from '../fixtures/ical/events';
 import { APPLE_CARD, BRIDGE_CARD } from '../fixtures/vcard/cards';
 import {
-  ANTHROPIC_IP, approveFlow, Browser, confirmChange, connectedOwner, exchangeCode, formFieldsFor, ownerHtml, planChange, SETUP_TOKEN, unescapeHtml,
-  type Harness as AuthHarness, type Owner, type PlanPage, type Tokens,
+  actionTokenFrom, ANTHROPIC_IP, approveFlow, Browser, confirmChange, connectedOwner, csrfFrom, exchangeCode, formFieldsFor, OWNER_IP, ownerHtml,
+  planChange, SETUP_TOKEN, unescapeHtml, type Harness as AuthHarness, type Owner, type PlanPage, type Tokens,
 } from '../unit/auth/helpers';
 import { GmailServer } from './providers/gmail-server';
 import { GraphServer } from './providers/graph-server';
@@ -212,6 +212,17 @@ export class World {
    * request while `linked` is set, passing every host that is not one of the four provider hosts on to the real one.
    */
   linked: { readonly fetch: typeof fetch } | null = null;
+  /**
+   * S4: when set, the web tools' services (WEB_HOSTS) answer here (test/fakes/fake-web.ts). The Worker's own web egress
+   * ends in the global `fetch`, so it is reached the way `linked` is: `fetch()` below replaces globalThis.fetch.
+   */
+  web: { readonly fetch: typeof fetch } | null = null;
+  /**
+   * S5a: the servers of password accounts. Sockets and requests for `hosts` go here: from the tool layer's egress (egressFor)
+   * and, for requests, from the Worker's own egress (the owner's connection check) through the replaced global `fetch`. The
+   * Worker's own SOCKETS are `cloudflare:sockets`, which a test file mocks itself (provider-accounts.test.ts).
+   */
+  providers: { readonly hosts: ReadonlySet<string>; readonly connect: ConnectFn; readonly fetch: typeof fetch } | null = null;
   private n = 0;
 
   private constructor(name: string, env: Env) {
@@ -254,16 +265,18 @@ export class World {
   egressFor(deps: AppDeps): Egress {
     const connect: ConnectFn = (addr, opts) => {
       if (this.connectError !== null) throw this.connectError;
+      if (this.providers?.hosts.has(addr.hostname)) return this.providers.connect(addr, opts);
       return this.connector.connect(addr, opts);
     };
     const linkedHosts = new Set(Object.values(LINKED_HOSTS));
     const fetchImpl: typeof fetch = (input, init) => {
       const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
+      if (this.providers?.hosts.has(host)) return this.providers.fetch(input, init);
       return this.linked !== null && linkedHosts.has(host) ? this.linked.fetch(input, init) : this.dav.fetch(input, init);
     };
     const real = createEgress(deps.env, deps.cfg, { fetch: fetchImpl, connect });
     return {
-      openTcp: (service, timeoutMs) => { this.egressCalls.push({ kind: 'tcp', detail: service }); return real.openTcp(service, timeoutMs); },
+      openTcp: (service, timeoutMs, login) => { this.egressCalls.push({ kind: 'tcp', detail: service }); return real.openTcp(service, timeoutMs, login); },
       davFetch: (req) => { this.egressCalls.push({ kind: 'dav', detail: `${req.method} ${req.url}` }); return real.davFetch(req); },
       linkedFetch: (req) => { this.egressCalls.push({ kind: 'linked', detail: `${req.target} ${req.path}` }); return real.linkedFetch(req); },
     };
@@ -281,7 +294,8 @@ export class World {
     this.activate();
     const ctx = createExecutionContext();
     const handler = worker.fetch as unknown as (r: Request, e: Env, c: ExecutionContext) => Promise<Response>;
-    const restoreFetch = this.linked === null ? null : interceptProviderFetch(this.linked.fetch);
+    const restoreFetch = this.linked === null && this.web === null && this.providers === null ? null
+      : interceptProviderFetch(this.linked?.fetch ?? null, this.web?.fetch ?? null, this.providers);
     let res: Response;
     try {
       res = await handler(req, env === undefined ? this.env : { ...this.env, ...env }, ctx);
@@ -558,12 +572,17 @@ function safeJson(x: unknown): string {
 
 const PROVIDER_HOSTS: ReadonlySet<string> = new Set(Object.values(LINKED_HOSTS));
 
-/** Replaces globalThis.fetch (see above); returns the function that puts the real one back. */
-function interceptProviderFetch(serve: typeof fetch): () => void {
+/** S4: the hosts the web tool tests call (all example names); `elsewhere.example` is where a redirect points. */
+export const WEB_HOSTS: ReadonlySet<string> = new Set(['api.example.com', 'tasks.example.org', 'elsewhere.example']);
+
+/** Replaces globalThis.fetch (see above; S4: the web hosts too); returns the function that puts the real one back. */
+function interceptProviderFetch(providers: typeof fetch | null, web: typeof fetch | null, password: World['providers']): () => void {
   const real = globalThis.fetch.bind(globalThis);
   const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
     const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
-    return PROVIDER_HOSTS.has(host) ? serve(input, init) : real(input, init);
+    if (password?.hosts.has(host)) return password.fetch(input, init);
+    if (providers !== null && PROVIDER_HOSTS.has(host)) return providers(input, init);
+    return web !== null && WEB_HOSTS.has(host) ? web(input, init) : real(input, init);
   });
   return () => spy.mockRestore();
 }
@@ -745,4 +764,89 @@ export async function pageText(owner: Owner, path: string): Promise<string> {
 export function pinUuid(uuid: string): () => void {
   const spy = vi.spyOn(crypto, 'randomUUID').mockReturnValue(uuid as ReturnType<Crypto['randomUUID']>);
   return () => spy.mockRestore();
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S4: web tools, defined on the panel as the owner's browser does
+
+/**
+ * Defines a web tool on the panel (the editor's form, the check page, the passkey; a key typed once on each). `fields` are
+ * the form's fields that differ from an unkeyed GET tool switched on. Returns the new tool's id and the check page.
+ */
+export async function addWebTool(owner: Owner, fields: Record<string, string>, key?: string): Promise<{ id: string; plan: PlanPage }> {
+  const page = '/owner/web-tool?new=1';
+  const id = formFieldsFor(await ownerHtml(owner.browser, page), '/owner/settings/plan').id ?? '';
+  const form: Record<string, string> = {
+    edit: 'web-put', id, create: '1', method: 'GET', effect: '', body: '', auth: 'none', authUsername: '', authHeader: '', authQuery: '',
+    dailyLimit: '100', perMinute: '', maxChars: '', enabled: '1', ...fields, ...(key !== undefined ? { secret: key } : {}),
+  };
+  const { plan, res } = await applyEdit(owner, page, form, key !== undefined ? { secret: key } : {});
+  if (res.status !== 303 || !locationOf(res).startsWith('/owner/web-tools?notice=settings-applied')) {
+    throw new Error(`web-put ${res.status} ${(await res.text()).slice(0, 600)}`);
+  }
+  return { id, plan };
+}
+
+/** The form fields of one text argument `key`. */
+export function webTextArg(key: string, description: string, over: { required?: boolean; maxLength?: string } = {}): Record<string, string> {
+  return {
+    [`arg.${key}.type`]: 'text', [`arg.${key}.required`]: (over.required ?? true) ? '1' : '', [`arg.${key}.description`]: description,
+    [`arg.${key}.maxLength`]: over.maxLength ?? '', [`arg.${key}.format`]: 'any',
+  };
+}
+
+/** Switches a web tool on or off; switching off asks no passkey. */
+export async function switchWebTool(owner: Owner, id: string, on: boolean): Promise<{ plan: PlanPage; res: Response }> {
+  return applyEdit(owner, `/owner/web-tool?id=${id}`, { edit: 'web-switch', id, on: on ? '1' : '0' });
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S5b: the settings file, downloaded and restored as the owner's browser does it
+
+/** GET /owner/settings/download with the owner's cookie; `headers` adds what a browser would send with it. */
+export async function downloadSettings(owner: Owner, headers: Record<string, string> = {}): Promise<Response> {
+  return owner.browser.get('/owner/settings/download', headers);
+}
+
+/** A multipart form as a browser posts it: text fields, and optionally a chosen file. */
+export async function postMultipart(w: World, owner: Owner, path: string, fields: Record<string, string>, file?: string): Promise<Response> {
+  const form = new FormData();
+  for (const [k, v] of Object.entries(fields)) form.append(k, v);
+  if (file !== undefined) form.append('file', new Blob([file]), 'settings.json');
+  const headers = new Headers({ Origin: ORIGIN });
+  if (owner.browser.cookies.size > 0) headers.set('Cookie', owner.browser.cookieHeader());
+  const res = await w.send(new Request(ORIGIN + path, { method: 'POST', headers, body: form }), { ip: OWNER_IP });
+  owner.browser.absorb(res);
+  return res;
+}
+
+export interface RestorePage {
+  res: Response; html: string;
+  /** The confirm form's hidden fields, the file among them. Empty when the answer is not a check page. */
+  fields: Record<string, string>;
+  stepUp: PlanPage['stepUp'];
+}
+
+export async function readRestorePage(res: Response): Promise<RestorePage> {
+  const html = await res.text();
+  const form = /<form method="post" action="\/owner\/settings\/restore\/apply" enctype="multipart\/form-data" id="confirm-change"([^>]*)>([\s\S]*?)<\/form>/.exec(html);
+  const fields: Record<string, string> = {};
+  for (const m of (form?.[2] ?? '').matchAll(/<input type="hidden" name="([^"]*)" value="([^"]*)">/g)) fields[unescapeHtml(m[1] ?? '')] = unescapeHtml(m[2] ?? '');
+  const attr = /data-stepup="([^"]*)"/.exec(form?.[1] ?? '')?.[1];
+  return { res, html, fields, stepUp: attr === undefined ? null : JSON.parse(unescapeHtml(attr)) as PlanPage['stepUp'] };
+}
+
+/** Uploads `file` on the Settings page ("Check this file"). */
+export async function uploadSettings(w: World, owner: Owner, file: string): Promise<RestorePage> {
+  const html = await ownerHtml(owner.browser, '/owner/settings');
+  return readRestorePage(await postMultipart(w, owner, '/owner/settings/restore', { csrf: csrfFrom(html), at: actionTokenFrom(html) }, file));
+}
+
+/** "Confirm with passkey and restore". `passkey: false` posts the form without the answer; `file` swaps the carried file. */
+export async function confirmRestore(w: World, owner: Owner, p: RestorePage, o: { passkey?: boolean; file?: string } = {}): Promise<Response> {
+  const fields: Record<string, string> = { ...p.fields, ...(o.file !== undefined ? { file: o.file } : {}) };
+  if (o.passkey !== false && p.stepUp !== null) {
+    fields.stepup = JSON.stringify({ challenge: p.stepUp.challenge, assertion: await owner.auth.assert(p.stepUp) });
+  }
+  return postMultipart(w, owner, '/owner/settings/restore/apply', fields);
 }

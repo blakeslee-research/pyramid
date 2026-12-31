@@ -591,7 +591,8 @@ describe('CPU per request', () => {
     const prefix = '/123456789/calendars/home/';
     const path = `${prefix}${'A'.repeat(2048 - prefix.length - 4)}.ics`;
     expect(path.length).toBe(2048);
-    const routes = CONNECTOR_DECLS.caldav.egress.http[0].routes;
+    // The observed connector for CalDAV is iCloud's (DAV_CONNECTORS), which since S5a declares its own routes.
+    const routes = CONNECTOR_DECLS['icloud-calendar'].egress.http[0].routes;
     let steps = 0;
     for (const r of routes.filter((x) => x.method === 'PUT')) {
       const p = compilePattern(r.path, 'path');
@@ -613,5 +614,43 @@ describe('CPU per request', () => {
     await settle();
     expect(lines()).toEqual([]);
     expect(perCall).toBeLessThan(5);
+  });
+});
+
+describe('S5a: CPU on the wide routes of the generic CalDAV declaration (enforced for accounts at other providers)', () => {
+  it('the longest 8-segment event path costs a bounded number of VM steps on each PUT route, matching or not', () => {
+    const stem = `/${Array(7).fill('A'.repeat(250)).join('/')}/${'A'.repeat(240)}`;
+    for (const path of [`${stem}.ics`, `${stem}.txt`]) {
+      for (const r of CONNECTOR_DECLS.caldav.egress.http[0].routes.filter((x) => x.method === 'PUT')) {
+        const p = compilePattern(r.path, 'path');
+        expect(p.ok).toBe(true);
+        if (!p.ok) continue;
+        const run = execPattern(p.pattern, path);
+        expect(run.captures !== null, r.name).toBe(path.endsWith('.ics'));
+        expect(run.steps, r.name).toBeLessThan(16 * path.length);
+      }
+    }
+  });
+});
+
+describe('S5a: a request signed in as another account is not observed', () => {
+  const owner = (account: string) => ({
+    account, endpoints: { kind: 'standard' as const, user: 'me', smtpUser: null, mail: null, contacts: null, calendar: { root: 'https://dav.example.net/', hosts: [] } },
+  });
+
+  it('passes through untouched with no line, although no iCloud route would accept it', async () => {
+    const s = setup();
+    const req = davReq({ url: 'https://dav.example.net/owner/work/a.ics', login: owner('work') });
+    await s.e.davFetch(req);
+    await settle();
+    expect(s.calls[0]!.args[0]).toBe(req);
+    expect(s.lines()).toEqual([]);
+  });
+
+  it('iCloud\'s own login (the password stored on the panel) is still observed', async () => {
+    const s = setup();
+    await s.e.davFetch(davReq({ url: 'https://p42-caldav.icloud.com/not/a/declared/path', login: owner('icloud') }));
+    await settle();
+    expect(s.lines().length).toBeGreaterThan(0);
   });
 });

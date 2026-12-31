@@ -12,6 +12,7 @@ import {
   type AccountCardView, type MailFilterAccountView, type MailFilterPageView, type MailFilterPolicyView, type MailFilterRuleView,
   type OverviewView, type AccountsView,
   LIMITS_SUMMARY, SWITCHED_OFF_CHANGE_TEXT, SWITCHED_OFF_REPAIR_TEXT, SWITCHED_OFF_STATE_TEXTS, WITHHELD_HEADING, gmailArchiveWarning,
+  PROVIDER_FOLDER_TEXT, unfilteredProvidersWarning,
 } from '../../../src/auth/pages';
 import { htmlEscape, newNonce } from '../../../src/core/http';
 import { MODEL_NAME_MAX, MODEL_SUBJECT_MAX, PREVIEW_MAX } from '../../../src/gateway/mail-filter/facts';
@@ -57,9 +58,10 @@ function forms(html: string): { action: string; fields: Record<string, string> }
 const editForms = (html: string): Record<string, string>[] => forms(html).filter((f) => f.action === '/owner/settings/plan').map((f) => f.fields);
 
 describe('the frame', () => {
-  it('Mail filter is in the navigation after Tools and marked current; forms carry both tokens and post only to fixed paths', () => {
+  it('Mail filter is in the navigation after Tools and Web tools and marked current; forms carry both tokens and post only to fixed paths', () => {
     const ids = OWNER_SECTIONS.map((s) => s.id);
-    expect(ids.indexOf('mail-filter')).toBe(ids.indexOf('tools') + 1);
+    expect(ids.indexOf('web-tools')).toBe(ids.indexOf('tools') + 1);
+    expect(ids.indexOf('mail-filter')).toBe(ids.indexOf('tools') + 2);
     const html = render();
     expect(html).toContain('<a href="/owner/mail-filter" aria-current="page">Mail filter</a>');
     expect(html).toContain('data-section="mail-filter"');
@@ -358,6 +360,24 @@ describe('the test box answer', () => {
     const refused = render({ test: { account: 'work', from: '', subject: '', text: '', result: null, reasons: ['Enter the sender.'] } });
     expect(refused).toContain('id="test-refused"');
     expect(refused).toContain('<li>Enter the sender.</li>');
+  });
+});
+
+describe('mail accounts at other providers (S5a)', () => {
+  it('lists them, warns about those without a filter, and says what a folder rule cannot hide there', () => {
+    const html = render({
+      accounts: [account({ id: 'icloud', label: 'iCloud', own: false }), account({ id: 'work-mail', label: HOSTILE, own: false, state: 'off' })],
+      providerMail: { accounts: [HOSTILE], unfiltered: [HOSTILE] },
+    });
+    expect(html).toContain('id="providers-unfiltered"');
+    expect(html).toContain(htmlEscape(unfilteredProvidersWarning([HOSTILE])));
+    expect(html).toContain(htmlEscape(PROVIDER_FOLDER_TEXT));
+    expect(PROVIDER_FOLDER_TEXT).toContain('A folder rule hides it only in the folder you named; use a sender or subject rule as well.');
+    expect(html).not.toContain('<img src=x');
+    const filtered = render({ providerMail: { accounts: ['Work mail'], unfiltered: [] } });
+    expect(filtered).not.toContain('id="providers-unfiltered"');
+    expect(filtered).toContain('id="providers-folders"');
+    expect(render()).not.toContain('id="providers-folders"');
   });
 });
 

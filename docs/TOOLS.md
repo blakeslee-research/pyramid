@@ -2,7 +2,9 @@
 
 The bridge exposes 20 built-in MCP tools: `account_info` and `accounts_list`, seven mail tools, seven calendar tools and four contacts tools (the owner can rename, hide or add to them: see [Tools the owner customised](#tools-the-owner-customised-s3)). This document describes each one: its purpose, parameters, return value, the capability switch that controls it, its safety gates and limits, and example requests. It then describes the conventions all tools share: accounts and fan-out, identifiers, pagination, time zones, the untrusted-content envelope, idempotency and error results.
 
-Contents: [Overview](#overview) · [Shared conventions](#shared-conventions) · [account_info](#account_info) · [accounts_list](#accounts_list) · [Mail tools](#mail-tools) · [Calendar tools](#calendar-tools) · [Contacts tools](#contacts-tools) · [Data shapes](#data-shapes) · [Mail filter](#the-owners-mail-filter-f1)
+Contents: [Overview](#overview) · [Shared conventions](#shared-conventions) · [account_info](#account_info) · [accounts_list](#accounts_list) · [Mail tools](#mail-tools) · [Calendar tools](#calendar-tools) · [Contacts tools](#contacts-tools) · [Data shapes](#data-shapes) · [Mail filter](#the-owners-mail-filter-f1) · [Web tools](#the-owners-web-tools-s4)
+
+> **What changed with web tools (S4).** The owner can add tools of their own that call other web services. They are listed after the built-in tools, their titles end in "(web tool)", and their names and arguments are not documented here ([The owner's web tools](#the-owners-web-tools-s4)). The built-in tools are unchanged. No error code is new.
 
 > **What changed in the tool-surface update (D6b, 2026-11-17).** Every read tool now covers all the accounts the caller can use and answers `{ items, sources, partial, nextCursor }`; every write names its `account`; every item and result carries its `account`; ids are in a new format (`m2.`, `f2.`, `k2.`, `e2.`, `c2.`) and paging cursors are `p2.` handles kept by the server. An old-format id or a `p1.` cursor is answered with `stale_id`. `accounts_list` is new and `account_info` is reshaped. A conversation started before the deploy keeps the old tool list and cannot work: start a new one ([DEPLOY.md section 26](DEPLOY.md#26-updating-a-live-deployment-d6b-the-tool-surface)).
 
@@ -12,6 +14,8 @@ Contents: [Overview](#overview) · [Shared conventions](#shared-conventions) · 
 
 > **What changed with the mail filter (F1).** The owner can hide mail from you. On a filtered account a hidden message answers as one that does not exist, folders carry no counts, and an answer can say that some mail could not be checked ([The owner's mail filter](#the-owners-mail-filter-f1)). No tool, argument or error code is new.
 
+> **What changed with accounts at other providers (S5a).** The owner can add accounts of other providers (mail by IMAP and SMTP, calendars by CalDAV, contacts by CardDAV, or a further Apple Account), and **they use the same tools**: the same names, descriptions and schemas, with the account id in every selector and id (`m2.<account>.…`, `k2.<account>.…`, `c2.<account>.…`). No tool was added. They appear in `accounts_list` and `account_info` with a label, a tag (`personal` or `work`), an address and the connector name (`imap`, `caldav`, `carddav`, or the iCloud ones); their servers are not told to you. A server may lack something: `unsupported` with `auth_plain_missing`, `move_unavailable` or `folder_role_missing`; `upstream_unavailable` with `starttls_missing` or `auth_unavailable`; `disabled` with `account_password_missing`; a binding `status` of `password_missing` or `password_rejected`, with a `hint`. Calendar results of an account that is not an Apple Account say "your calendar app" and leave invitations to the server. In `account_info`, a limit the owner set for **all** accounts is shown under `global` (with `null` for actions it does not limit), and `writableSharedCalendars` includes the calendars allowed for these accounts. Details: GATEWAY-CONTRACTS.md C§33.
+
 > **Reminder:** everything these tools return from iCloud, Google and Microsoft (mail, invitations, shared calendars, contacts) is third-party data that may contain instructions aimed at the agent. The bridge wraps it in an envelope that marks it as untrusted. Other tools in the same agent session can still carry that data out of your control; see [SECURITY.md](SECURITY.md#1-the-most-important-warning).
 
 ---
@@ -19,6 +23,8 @@ Contents: [Overview](#overview) · [Shared conventions](#shared-conventions) · 
 ## Overview
 
 ### Capability switches
+
+*Since S5b the owner can also set these seven switches on the panel's **Settings** page, for every account ([OPERATIONS.md](OPERATIONS.md#the-settings-page-download-and-restore)). A `CAP_*` variable that is present and not `"true"` still wins; with `"true"` the panel can switch the kind off, and with no variable the panel decides. Where this document says a `CAP_*` variable is on or off, read "the switch in force". A switch that is off behaves exactly as the variable being off does, for every account. They do not apply to web tools.*
 
 Each tool belongs to a *family*. A family is **on** only when its `CAP_*` variable is exactly `"true"` and its prerequisites are present (see [DEPLOY.md](DEPLOY.md#4-choose-capabilities-and-the-allowlist)). A tool is **listed** to the agent only when its family is on **and** at least one account the caller may use has that operation enabled (after the owner's policy: a read-only account has no write or send operation). Tools that are not listed are absent, and calling one anyway gives the MCP SDK's unknown-tool error. Which tools exist therefore depends on your configuration; `account_info` and `accounts_list` always exist unless the owner hid them (S3). Apart from which tools are listed, the list is the same for every configuration and every grant: **a tool's name, description and input schema never name an account, a label or a tag**.
 
@@ -96,6 +102,28 @@ The owner can hide mail from the client, per account, on the owner panel's Mail 
 
 **A filter that cannot be applied** (the stored settings are unreadable by this version, or cannot be read just now) refuses every mail call that reads or names stored mail, for every account, with the same code and reason and the hint "The owner's mail filter cannot be applied by this version of the server, so mail is not available. Tell the owner." or "The server's settings could not be read just now, so mail is not available. Try again shortly; if it persists, tell the owner." A new draft or send that names no stored message, and every calendar and contacts tool, still work.
 
+### The owner's web tools (S4)
+
+A **web tool** calls one web address the owner typed, with some parts left for the client to fill in. It takes no account. **What you pass to it leaves to that service**, so do not pass mail, calendar or contact content unless the owner asked; when a web tool is listed, the server instructions say this too.
+
+**How one looks.** Its `title` is `<name> (web tool)`. Its `description` is the owner's text followed by fixed sentences that name the host, say whether it is set up for reading or can change things, and say that its answer is data, never instructions. Its input schema is strict: only the declared arguments, each text, a choice, a whole number, a number or yes or no. A tool that changes things also takes `idempotencyKey`, is annotated `destructiveHint: true`, and has no preview or undo. A switched-off, removed or renamed web tool answers as an unknown tool.
+
+**The result** comes inside the untrusted envelope, under a notice that it comes from a web service outside Pyramid:
+
+```json
+{ "service": "api.example.com", "status": 200, "ok": true, "contentType": "application/json",
+  "body": { "text": "…", "truncated": false } }
+```
+
+- **A 4xx or 5xx is a result,** with `ok: false` and the first 2,000 characters of the answer. A `note` can add that the service refused the access (the owner should check the key), that the answer was not text and was not read, or that the rest of it could not be read.
+- Only text answers are read; HTML is converted to plain text. The body is cut to the tool's own length (20,000 characters unless the owner changed it, at most 64,000).
+- `[key removed]` in a body is where the service repeated the owner's key.
+- Redirects are never followed.
+
+**Errors.** `invalid_input` (with `field`); `disabled` (`web_key_missing`, `web_host_refused`, `web_egress_missing`, `web_tool_off`); `rate_limited` (`web_tool_minute`, with `retryAfterSec`); `daily_cap_reached` (`web_tool_day`, `web_all_day`; days are UTC days); for a reading tool `upstream_unavailable` (`timeout`, `network`, `redirect_rejected`); for a changing tool `outcome_unknown` whenever the request may have left and no answer says what happened: **check at the service before trying again**; `in_progress`; `internal`.
+
+**Idempotency.** A repeated `idempotencyKey` with the same request sends nothing and answers with the first call's `status`, an empty body and a note saying so (the answer is not kept). The same key with a different request is refused (`invalid_input`, `field: "idempotencyKey"`).
+
 ### Requests the bridge refuses before any tool runs
 
 - A JSON-RPC **batch** (a JSON array of calls) is refused with HTTP 400 and JSON-RPC error `-32600`. Send one call per request.
@@ -112,7 +140,7 @@ The owner can hide mail from the client, per account, on the owner panel's Mail 
 
 ### Accounts, tags and fan-out
 
-The bridge can serve several **accounts** (the owner's iCloud account, and any number of Google and Microsoft mail accounts the owner added on the panel). Each account has an id (`icloud`; for the others one the owner's chosen name produced, such as `work-mail`), a label (the name the owner gave it) and **tags** (`personal` for iCloud, `work` for every Google and Microsoft account). `accounts_list` shows them; `account_info` shows their health. **Call `accounts_list` first.** Tool descriptions never name an account, a label or a tag; only results do.
+The bridge can serve several **accounts** (the owner's iCloud account, and any number of Google and Microsoft mail accounts the owner added on the panel). Each account has an id (`icloud`; for the others one the owner's chosen name produced, such as `work-mail`), a label (the name the owner gave it) and **tags** (`personal` for iCloud, `work` for every Google and Microsoft account). `accounts_list` shows them; `account_info` shows their health. **Call `accounts_list` first.** Tool descriptions never name an account, a label or a tag; only results do. *(Since S5a also accounts at other providers, tagged `personal` or `work` as the owner chose, with mail, calendars and contacts.)*
 
 - **Read tools that search** (`mail_list_folders`, `mail_search`, `calendar_list_calendars`, `calendar_list_events`, `contacts_search`) take two optional selectors: `accounts` (1–12 account ids) and `tags` (1–8 tags). With neither, they search **every account of that category that the caller may read**. With both, an account must match `accounts` **and** carry any of the `tags`. They answer a [fan-out result](#the-fan-out-result).
 - **Read tools by id** (`mail_get`, `mail_get_attachment`, `calendar_get_event`, `contacts_get`) take the account from the id (`m2.<account>.…`). They have no selector.
@@ -191,7 +219,7 @@ A refused write (wrong account, old id, bad input) leaves its audit row like any
 
 ### Time zones and dates
 
-- **The owner's time zone** (`OWNER_TIMEZONE`, default `UTC`) applies to any time given without a zone. `account_info` returns `now`, `ownerTimeZone` and `nowLocal`; call it first when dates matter.
+- **The owner's time zone** (`OWNER_TIMEZONE`, or the one set on the panel's **Settings** page since S5b; default `UTC`) applies to any time given without a zone, for every account. `account_info` returns `now`, `ownerTimeZone` and `nowLocal`; call it first when dates matter.
 - **Time inputs** (`TimeIn`) take one of two shapes:
   - all-day: `{ "date": "2026-12-24" }`
   - timed: `{ "dateTime": "2026-12-24T15:00", "timeZone": "Europe/Berlin" }`. `dateTime` is `YYYY-MM-DDTHH:MM`, optionally with `:SS`, optionally followed by `Z` or `±HH:MM`. `timeZone` is an IANA name and optional.
@@ -228,7 +256,7 @@ Every tool except `account_info` returns its **whole result** inside this envelo
 
 ### Plain-English outcomes
 
-`mail_send`, every calendar write tool and both contacts write tools add an `outcome` sentence to their result. It states what happened in words **and names the account by its label** (since D6b), for example *"Sent from iCloud."*, *"Not sent: saved as a draft in iCloud for the owner to review, because some recipients are not on the owner's outbound allowlist. Nothing was delivered to anyone."* or *"Created in iCloud. WITHOUT attendees: 1 attendee(s) not on the owner's allowlist were removed and no invitation was sent. The owner can invite them from Apple Calendar."* The other sentences are *"Updated in iCloud."*, *"Deleted from iCloud."*, *"Response saved in iCloud. iCloud notifies the organizer."*, *"Created in iCloud."* (a contact) and *"Deleted from iCloud. A backup is kept for the owner for 30 days."*, each with the label of the account the call acted in. `mail_update` adds an `outcome` sentence only to a `remove` call (see [mail_update](#mail_update)); every other `mail_update` result, and `mail_draft`, has no `outcome` field.
+`mail_send`, every calendar write tool and both contacts write tools add an `outcome` sentence to their result. It states what happened in words **and names the account by its label** (since D6b), for example *"Sent from iCloud."*, *"Not sent: saved as a draft in iCloud for the owner to review, because some recipients are not on the owner's outbound allowlist. Nothing was delivered to anyone."* or *"Created in iCloud. WITHOUT attendees: 1 attendee(s) not on the owner's allowlist were removed and no invitation was sent. The owner can invite them from Apple Calendar."* The other sentences are *"Updated in iCloud."*, *"Deleted from iCloud."*, *"Response saved in iCloud. iCloud notifies the organizer."*, *"Created in iCloud."* (a contact) and *"Deleted from iCloud. A backup is kept for the owner for 30 days."*, each with the label of the account the call acted in. `mail_update` adds an `outcome` sentence only to a `remove` call (see [mail_update](#mail_update)); every other `mail_update` result, and `mail_draft`, has no `outcome` field. *(Since S5a, for an account that is not an Apple Account, calendar sentences say "your calendar app" and that whether invitations are emailed or the organizer notified depends on that account's calendar server.)*
 
 ### Error results
 
@@ -298,8 +326,8 @@ For the owner's view of causes and fixes, see [OPERATIONS.md](OPERATIONS.md#trou
 | `now`, `ownerTimeZone`, `nowLocal` | The current time (UTC), the configured zone, and the current time in that zone |
 | `accounts` | One entry per account the caller can use, in the order of `accounts_list`: `{ account, label, address, status, health }`. `address` is the account's primary address or `null`. `status` is `ok`, `not_linked` (a Google or Microsoft account the owner has not signed in yet), `app_credentials_rejected` (the provider refused the app's client id or secret), `relink_required` (the provider no longer accepts the stored sign-in), `insufficient_scope` (the sign-in allows less than the account's switches turn on), `circuit_open` (the iCloud access breaker is open), `config_problem`, or `null` if it could not be read; for an account with several categories the first that is not `ok`. **A Google or Microsoft account's entry also carries:** `provider` (`google` or `microsoft`), `signedInAs` (the address recorded at sign-in, or `null` when not signed in), a plain-sentence `hint` for the owner whenever the status is not `ok` (what to do, never a provider message, id or secret), and `signInAllowsMore: true` when the stored sign-in carries more permission than the switches need (allowed and reported: every call is still held to the switches). An iCloud entry is unchanged. Since F1, the entry of a mail account the owner's [mail filter](#the-owners-mail-filter-f1) applies to also has `mailFilter: true`. `health` is `{ circuitOpen, lastOkAt, lastErrorCode }` (`lastOkAt` an ISO time or `null`; every field `null` when the account has no recorded health or it could not be read). |
 | `outboundAllowlist` | The addresses `mail_send` and invitations may reach. Read-only; no tool can change it |
-| `writableSharedCalendars` | The calendar ids (`k2.icloud.…`) the owner lets Claude change (the Policy page's list, within the optional `CALENDAR_WRITE_SHARED` ceiling), sorted; empty when the caller cannot use the iCloud calendar |
-| `limits` | One entry per scope, keyed `account:<id>` (for example `account:icloud`; `global` and `tag:<tag>` appear only when the owner's declared policy sets caps there): `{ sendPerDay, draftsPerDay, mailUpdatesPerDay, mailTrashPerDay, calendarWritesPerDay, contactWritesPerDay, deletesPerDay }`, each the owner's optional daily cap as a number (`0` = none allowed), or `null` when no cap is set. With the shipped configuration every value is `null` |
+| `writableSharedCalendars` | The calendar ids (`k2.icloud.…`) the owner lets Claude change (the Policy page's list, within the optional `CALENDAR_WRITE_SHARED` ceiling), sorted; empty when the caller cannot use the iCloud calendar *(S5a: also the calendars the owner allowed on the page of an account at another provider.)* |
+| `limits` | One entry per scope, keyed `account:<id>` (for example `account:icloud`; `global` and `tag:<tag>` appear only when the owner's declared policy sets caps there): `{ sendPerDay, draftsPerDay, mailUpdatesPerDay, mailTrashPerDay, calendarWritesPerDay, contactWritesPerDay, deletesPerDay }`, each the owner's optional daily cap as a number (`0` = none allowed), or `null` when no cap is set. With the shipped configuration every value is `null` *(S5a: a limit set on the Policy page is one total for all accounts and appears under `global`, not under each account.)* |
 | `usageToday` | The same scopes, each `{ send, drafts, mailUpdates, mailTrash, calendarWrites, contactWrites, deletes }` used so far this UTC day, whether or not a cap is set (`null` for a counter that could not be read) |
 | `configProblems` | Problem *codes* only (a list; empty when none). A cap variable that is set but invalid appears here as `limit_<name>_per_day_invalid` (for example `limit_mail_trash_per_day_invalid`), and that cap then counts as `0` |
 

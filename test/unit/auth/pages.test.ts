@@ -245,10 +245,10 @@ describe('owner panel: the shared frame and navigation', () => {
     ['security', '/owner/security', (n) => securityPage(securityView(), n)],
   ];
 
-  it('offers Overview / Accounts / Provider apps / Policy / Tools / Mail filter / Changes / Activity / Security, in that order, from one list', () => {
-    expect(OWNER_SECTIONS.map((s) => s.id)).toEqual(['overview', 'accounts', 'apps', 'policy', 'tools', 'mail-filter', 'changes', 'activity', 'security']);
-    expect(OWNER_SECTIONS.map((s) => s.href)).toEqual(['/owner', '/owner/accounts', '/owner/apps', '/owner/policy', '/owner/tools', '/owner/mail-filter', '/owner/changes', '/owner/activity', '/owner/security']);
-    expect(OWNER_SECTIONS.map((s) => s.label)).toEqual(['Overview', 'Accounts', 'Provider apps', 'Policy', 'Tools', 'Mail filter', 'Changes', 'Activity', 'Security']);
+  it('offers Overview / Accounts / Provider apps / Policy / Tools / Web tools / Mail filter / Settings / Changes / Activity / Security, in that order, from one list', () => {
+    expect(OWNER_SECTIONS.map((s) => s.id)).toEqual(['overview', 'accounts', 'apps', 'policy', 'tools', 'web-tools', 'mail-filter', 'settings', 'changes', 'activity', 'security']);
+    expect(OWNER_SECTIONS.map((s) => s.href)).toEqual(['/owner', '/owner/accounts', '/owner/apps', '/owner/policy', '/owner/tools', '/owner/web-tools', '/owner/mail-filter', '/owner/settings', '/owner/changes', '/owner/activity', '/owner/security']);
+    expect(OWNER_SECTIONS.map((s) => s.label)).toEqual(['Overview', 'Accounts', 'Provider apps', 'Policy', 'Tools', 'Web tools', 'Mail filter', 'Settings', 'Changes', 'Activity', 'Security']);
   });
 
   for (const [id, href, render] of pages) {
@@ -1486,6 +1486,9 @@ describe('the confirm page of a change', () => {
   it('a change that stores a client secret asks for it again in an empty password field; the page never holds it', () => {
     const html = page({ secretAgain: true, fields: { edit: 'app-put', app: 'google', provider: 'google', label: 'G', clientId: 'id', authority: 'google', tenant: '', secretSet: '1', base: '0' } });
     expect(html).toContain(htmlEscape(SECRET_AGAIN_TEXT));
+    // S4: a provider app's secret keeps its own name; only a web tool's is asked as "Key".
+    expect(confirmForm(html)).toContain('<label>Client secret <input');
+    expect(confirmForm(html)).not.toContain('<label>Key <input');
     expect(confirmForm(html)).toMatch(/<input type="password" name="secret" value=""[^>]*required/);
     expect(confirmForm(html)).toContain('name="secretSet" value="1"');
   });
@@ -1530,6 +1533,19 @@ describe('the confirm page of a change', () => {
     expect(html).toContain('<li>First reason</li>');
     expect(html).toContain('<a href="&#x2F;owner&#x2F;apps">Back</a>');
     expect(html).not.toContain('/owner/settings/apply');
+  });
+});
+
+describe('the Account column of a web tool row (S4)', () => {
+  const rows: OverviewView['recent'] = [
+    { at: NOW - 1000, cid: 'c-web', tool: 'web/place_info', outcome: 'ok', targets: ['api.example.com'], decision: 'http_200' },
+    { at: NOW - 2000, cid: 'c-mail', tool: 'mail_search', outcome: 'ok', targets: [], decision: null, account: 'work' },
+  ];
+  const accounts = (html: string): string[] => [...html.matchAll(/<td data-label="Account">([\s\S]*?)<\/td>/g)].map((m) => m[1] ?? '');
+
+  it('is a dash on Activity and on Overview, and a mail row still shows its account', () => {
+    expect(accounts(activityPage(activityView({ rows, backups: [] }), newNonce()))).toEqual(['—', 'work']);
+    expect(accounts(overviewPage(overviewView({ recent: rows }), newNonce()))).toEqual(['—', 'work']);
   });
 });
 

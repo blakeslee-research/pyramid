@@ -1,6 +1,7 @@
-// src/gateway/quotas.ts (D6b; GATEWAY-DESIGN §8.2, §8.4; plan §3, §8 item 7): caps on at most one scope → exactly today's
-// single-key call on the account's own key (bare for icloud: today's counters, so the recorded golden holds); caps on two
-// or more scopes → ONE consumeQuotas call, all or nothing; every capped path fails closed.
+// src/gateway/quotas.ts (D6b; GATEWAY-DESIGN §8.2, §8.4; plan §3, §8 item 7): no cap, or a cap on the account's own scope
+// alone → exactly today's single-key call on the account's own key (bare for icloud: today's counters, so the recorded
+// golden holds); a shared cap (S5a: global or a tag, even alone) or two or more scopes → ONE consumeQuotas call, all or
+// nothing; every capped path fails closed.
 import { describe, expect, it } from 'vitest';
 import { BridgeError } from '../../../src/core/errors';
 import type { BridgeStateApi } from '../../../src/core/state';
@@ -20,7 +21,7 @@ async function rejected(p: Promise<unknown>): Promise<BridgeError> {
 
 const calls = (s: FakeState): string[] => s.calls.map((c) => c.method);
 
-describe('one scope or none: today\'s single-key call', () => {
+describe('the account\'s own cap or none: today\'s single-key call', () => {
   it('no cap: countQuota on the bare key for icloud, on <action>@a:<account> otherwise; nothing else', async () => {
     const s = new FakeState();
     await chargeQuota(s, policy(cap('global', 'drafts', 5)), 'icloud', 'send', 2);
@@ -38,9 +39,9 @@ describe('one scope or none: today\'s single-key call', () => {
     expect(cap1.records()).toEqual([{ level: 'warn', event: 'quota', cid: 'c1', reason: 'send', decision: 'count_failed', errName: 'Error' }]);
   });
 
-  it('one capped scope (whichever): consumeQuota(key, n, cap, utc-day) on the account\'s key; refused → daily_cap_reached{...detail, limit}', async () => {
+  it('a cap on the account\'s own scope: consumeQuota(key, n, cap, utc-day) on the account\'s key; refused → daily_cap_reached{...detail, limit}', async () => {
     const s = new FakeState();
-    const p = policy(cap('global', 'send', 2));
+    const p = policy(cap('account:icloud', 'send', 2));
     await chargeQuota(s, p, 'icloud', 'send', 1);
     await chargeQuota(s, p, 'icloud', 'send', 1);
     const log = captureLogger();
@@ -52,13 +53,13 @@ describe('one scope or none: today\'s single-key call', () => {
     expect(s.quotaUsed('send', 'utc-day')).toBe(2);
     expect(log.records()).toEqual([{ level: 'warn', event: 'quota', cid: 'c2', reason: 'send', count: 2 }]);
     const w = new FakeState();
-    await chargeQuota(w, policy(cap('tag:work', 'send', 9)), 'work', 'send', 1);
+    await chargeQuota(w, policy(cap('account:work', 'send', 9)), 'work', 'send', 1);
     expect(w.calls).toEqual([{ method: 'consumeQuota', args: ['send@a:work', 1, 9, 'utc-day'] }]);
   });
 
   it('the same scope twice keeps the smaller limit (still one scope)', async () => {
     const s = new FakeState();
-    await chargeQuota(s, policy(cap('global', 'send', 9), cap('global', 'send', 4)), 'icloud', 'send', 1);
+    await chargeQuota(s, policy(cap('account:icloud', 'send', 9), cap('account:icloud', 'send', 4)), 'icloud', 'send', 1);
     expect(s.calls).toEqual([{ method: 'consumeQuota', args: ['send', 1, 4, 'utc-day'] }]);
   });
 
@@ -66,9 +67,32 @@ describe('one scope or none: today\'s single-key call', () => {
     const s = new FakeState();
     s.failNext('consumeQuota');
     const log = captureLogger();
-    const e = await rejected(chargeQuota(s, policy(cap('global', 'send', 2)), 'icloud', 'send', 1, {}, { log: log.log, cid: 'c3' }));
+    const e = await rejected(chargeQuota(s, policy(cap('account:icloud', 'send', 2)), 'icloud', 'send', 1, {}, { log: log.log, cid: 'c3' }));
     expect({ code: e.code, detail: e.detail }).toEqual({ code: 'internal', detail: { reason: 'state_unavailable' } });
     expect(log.records()).toEqual([{ level: 'error', event: 'quota', cid: 'c3', reason: 'send', errName: 'Error' }]);
+  });
+});
+
+describe('S5a: a shared cap is counted once, for all accounts together', () => {
+  it('one global cap of 2 allows 2 calls across accounts, not 2 per account; each account\'s own counter is kept too', async () => {
+    const s = new FakeState();
+    const p = policy(cap('global', 'send', 2));
+    await chargeQuota(s, p, 'icloud', 'send', 1);
+    await chargeQuota(s, p, 'work', 'send', 1);
+    const e = await rejected(chargeQuota(s, p, 'other', 'send', 1));
+    expect({ code: e.code, detail: e.detail }).toEqual({ code: 'daily_cap_reached', detail: { limit: 2 } });
+    expect([s.quotaUsed('send@g', 'utc-day'), s.quotaUsed('send', 'utc-day'), s.quotaUsed('send@a:work', 'utc-day'), s.quotaUsed('send@a:other', 'utc-day')])
+      .toEqual([2, 1, 1, 0]);
+  });
+
+  it('a lone tag cap is shared too; an account cap stays per account', async () => {
+    const s = new FakeState();
+    await chargeQuota(s, policy(cap('tag:work', 'deletes', 5)), 'work', 'deletes', 1);
+    expect(s.calls).toEqual([{ method: 'consumeQuotas', args: [[{ key: 'deletes@t:work', amount: 1, limit: 5 }, { key: 'deletes@a:work', amount: 1, limit: null }]] }]);
+    const t = new FakeState();
+    await chargeQuota(t, policy(cap('account:work', 'send', 1)), 'work', 'send', 1);
+    await chargeQuota(t, policy(cap('account:other', 'send', 1)), 'other', 'send', 1);
+    expect(calls(t)).toEqual(['consumeQuota', 'consumeQuota']);
   });
 });
 
@@ -112,9 +136,9 @@ describe('two or more scopes: one consumeQuotas call (first caller)', () => {
   });
 });
 
-describe('one scope: today\'s failure surfacing per category (surface)', () => {
+describe('the single counter: today\'s failure surfacing per category (surface)', () => {
   const failing = (e: unknown): BridgeStateApi => ({ consumeQuota: async () => { throw e; } }) as unknown as BridgeStateApi;
-  const p = policy(cap('global', 'deletes', 3));
+  const p = policy(cap('account:icloud', 'deletes', 3));
   it('calendar: a BridgeError passes unchanged, anything else is the bare internal error; no line', async () => {
     const log = captureLogger();
     const typed = new BridgeError('upstream_unavailable', { reason: 'x' });
@@ -159,7 +183,7 @@ describe('arguments', () => {
     expect(await quotaAllows(s, policy(), 'icloud', 'send', 1)).toBe(true);
     // A fresh state: the uncapped count above already used today's `send` counter.
     const t = new FakeState();
-    expect(await quotaAllows(t, policy(cap('global', 'send', 1)), 'icloud', 'send', 1)).toBe(true);
-    expect(await quotaAllows(t, policy(cap('global', 'send', 1)), 'icloud', 'send', 1)).toBe(false);
+    expect(await quotaAllows(t, policy(cap('account:icloud', 'send', 1)), 'icloud', 'send', 1)).toBe(true);
+    expect(await quotaAllows(t, policy(cap('account:icloud', 'send', 1)), 'icloud', 'send', 1)).toBe(false);
   });
 });

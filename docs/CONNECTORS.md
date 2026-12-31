@@ -420,14 +420,15 @@ mail rather than showing it.
 
 **Views.** A container that holds no message of its own but shows those of others must be marked: `kind: 'virtual'`
 (Gmail's All Mail, Archive) or `searchFolder: true` (Graph's saved searches). It is left out of a message's folders, and under
-such a folder policy a search of a search folder returns nothing. **The generic `imap` connector does not yet mark the
-`\All` and `\Flagged` mailboxes (RFC 6154); it must before a generic IMAP account is wired**, or a search of them would show
-mail from a blocked folder. iCloud has neither.
+such a folder policy a search of a search folder returns nothing. Since S5a the IMAP code (`imap` and the preset over it)
+marks mailboxes flagged `\All`, `\Flagged` or `\Important` (RFC 6154, RFC 8457) as `searchFolder: true`. A server whose
+combined folder carries no such flag is not recognised (GATEWAY-SECURITY.md risk 58).
 
 **Before any further mail provider is wired** (a precondition, not a later clean-up): `src/gateway/mail-filter/missing.ts`
 knows the connector ids by name, so a new IMAP-based connector under a new id would not get the unlisted-mailbox rule until
-it is added there; and a generic IMAP account first needs the search-folder marker on its `\All` and `\Flagged` mailboxes
-(above).
+it is added there. `imap` and `icloud-mail` are listed. Also check that a message cannot sit in several folders without the
+server saying so (Gmail's labels over IMAP): a folder rule cannot hide it, which is why S5a refuses Google's and Microsoft's
+mail hosts for password accounts.
 
 **Missing answers.** Hidden must look exactly like missing, so what each connector answers for an absent message or folder
 is a table (`MAIL_MISSING_ANSWERS` in the mail `conformance.ts`, restated in `src/gateway/mail-filter/missing.ts`), which the
@@ -800,11 +801,19 @@ export const icloudMailConnector = defineConnector(icloudMail, imapMailImpl(iclo
 | `caldav` | `caldavImpl({ baseCapabilities, davPreset })` | its manifest and a `davPreset` function returning `{ service: 'caldav', rootUrl, originOk }` |
 | `carddav` | `carddavImpl({ baseCapabilities, davPreset })` | the same, `service: 'carddav'` |
 
-A DAV preset's manifest may reuse the base's route list (`routes: caldav.egress.http[0].routes`, importing
-`'../caldav/manifest'`), which `CONNECTOR_BASES` permits. The base's routes have **iCloud's path shape**
-(`/<dsid>/calendars/<calendar>/<name>.ics`); a server with another layout needs its own routes and so its own manifest,
-not a shared list. `davPreset.originOk` is the rule a discovered principal's or home's origin must pass
+**Since S5a each DAV preset declares its own routes.** `icloud-calendar` and `icloud-contacts` hold iCloud's narrow path
+shapes (`/<dsid>/calendars/<calendar>/<name>.ics`), moved there unchanged; the generic `caldav` and `carddav` declare wide
+ones, since every server lays its paths out differently: any clean path of up to 8 segments to read, an item as
+`…/<collection>/<name>.ics` or `.vcf` to write, and one `/.well-known/…` route. On a wide route the collection is bound from
+the **end** of the path (`ownerSegmentOf` in `src/gateway/handles.ts` answers -2 for a capture followed only by one
+segment), and what holds a request is the account's hosts, the method, the inspector, the snapshot, the backup and the
+entity tag. A preset for one server with a known layout should keep narrow routes. A preset's `davPreset` may also set
+`wellKnownPath` (asked before the root when the owner typed a host alone) and `ownerMarksShared` (a calendar of another
+`{DAV:}owner` counts as shared). `davPreset.originOk` is the rule a discovered principal's or home's origin must pass
 (`isIcloudDavOrigin` is the iCloud one, in `src/protocols/dav/connector-io.ts`).
+
+**Contacts connectors** may implement the optional read `listBooks()` (the address books of the home, at most 100, one
+marked `chosen`), used by the owner's connection check only; `carddav` also reads a `book` setting.
 
 **`CONNECTOR_BASES`** (`src/gateway/registry.ts`) maps a preset's id to its base's id; C1 lets a connector import the files of
 the connector it is based on and nothing else under `src/connectors/`. The rules' own copy, `CONNECTOR_BASES` in
@@ -834,10 +843,12 @@ connector is a visible, reviewed diff.
    `connector-rules.test.ts`. `test/unit/connectors/manifest-hosts.test.ts` requires every fixed host a manifest declares to be one
    the egress layer pins (`src/core/egress.ts`: `TCP_TARGETS`, `LINKED_HOSTS` with `LINKED_API_PATH`, the DAV pin), so a new host
    is a core change to review.
-5. Wiring: the live call path picks connectors from fixed tables today (`calendar-call.ts`, `contacts-call.ts`,
-   `LINKED_MAIL_CONNECTORS` in `call-context.ts`). A registered connector that none of them names is never called, which is
-   the case today for the generic `imap`, `caldav` and `carddav`; binding arbitrary accounts is P8. To
-   use a connector, the owner configures an account binding (`docs/GATEWAY-DESIGN.md` §7).
+5. Wiring: for the `icloud` account the live call path picks connectors from fixed tables (`calendar-call.ts`,
+   `contacts-call.ts`, `LINKED_MAIL_CONNECTORS` in `call-context.ts`). Any other account takes the connector and settings of
+   its own binding. Since S5a that is how the accounts the owner adds on the panel reach the generic `imap`, `caldav` and
+   `carddav` (and the three presets, for a further Apple Account): no file declaration is needed. **Where a password goes**
+   is not a connector matter: the core builds one `login` object for the account (`PasswordOwner`,
+   `src/core/provider-endpoints.ts`), and the egress takes host and password from it alone. A connector never sees it.
 
 **Who deploys.** You do not. The owner runs every deploy from a per-step commit, with a checklist. A connector in the registry is
 in the deployed bundle, so registering one is a deploy; adding files that nothing imports, as `_template` does, is not. Run
@@ -898,6 +909,10 @@ State of the tree on 2026-11-18 (S2), so nobody builds on something that is not 
 - **Category log interface (built, D6a).** A connector logs through `h.log` (section 9). The categories' own log lines go through the call context's
   `ToolLog` (`log.line`, a closed vocabulary of level, event, `upstream`, `decision` and `reason`); the former `MailOpsTrace` and its calendar and contacts
   counterparts are gone. It is core and category code, not a connector concern.
-- **Arbitrary account binding** (P8): connectors are chosen from fixed tables today (section 13, step 5).
-- **The mail filter and a generic IMAP account** (F1, section 6.6): `\All` and `\Flagged` are not yet marked as views, and
-  `missing.ts` knows the four mail connector ids only. The calendar and contacts categories have no filter.
+- **Arbitrary account binding** (P8): built in S5a for accounts that sign in with a password, added on the panel
+  (section 13, step 5). *(2026-12-31.)*
+- **The mail filter** (F1, section 6.6): `missing.ts` knows the four mail connector ids only. The calendar and contacts
+  categories have no filter. A generic IMAP account's `\All`, `\Flagged` and `\Important` mailboxes are marked as views
+  since S5a.
+- **Other providers' own APIs, other ports and private certificates:** not supported; a password account speaks IMAP,
+  SMTP, CalDAV or CardDAV on 993, 465, 587 or 443.

@@ -36,7 +36,7 @@ export type CacheKey = 'dav:caldav' | 'dav:carddav' | 'mail:folders';
 // ----- widened key forms (GATEWAY-DESIGN §8.4, §13.5; C§2.4). Accepted from D2; nothing writes them before D4b. The
 // Durable Object validates them with src/state/state-keys.ts; a suffixed `icloud` key or lease kind is refused. -----
 /** `<action>@g`, `<action>@t:<tag>`, `<action>@a:<account>` (UTC day only) and `imap-logins@a:<account>` (minute only). Since S3
- *  also `web-calls@g` and `web-calls@w:<id>` (UTC day only) and `web-minute@w:<id>` (minute only), accepted with no writer until S4,
+ *  also `web-calls@g` and `web-calls@w:<id>` (UTC day only) and `web-minute@w:<id>` (minute only), written by the web tool runner (S4),
  *  and the mail-filter keys `mf-classify@g`, `mf-test@g`, `mf-classify@m:<account>` and `mf-withheld@m:<account>` (UTC day only),
  *  accepted with no writer until the mail-filter step. */
 export type ScopedDailyQuotaKey = `${DailyQuotaKey}@g` | `${DailyQuotaKey}@t:${string}` | `${DailyQuotaKey}@a:${string}`

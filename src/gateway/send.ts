@@ -8,17 +8,18 @@
 //   noteAuthFor → one transaction to exactly the recipients given → QUIT → close → release. A connection lost after
 //   the message was transmitted is outcome_unknown with a hint saying the message may or may not have been delivered
 //   (Sent holds no copy). Never retried once the transaction has started.
+// S5a: `account` may be an account at another provider: its login object gives the server and the password (./sessions/smtp).
+// checkSmtp runs the same steps up to the sign-in for the owner page's connection check, and no transaction.
 // Nothing here logs or returns a credential, an address, a subject or a message: log records carry reason codes.
 import { normalizeAddress } from '../core/address';
 import type { AppDeps, ServiceContext } from '../core/context';
 import { BridgeError } from '../core/errors';
 import { LIMITS } from '../core/limits';
-import { secretFingerprint } from '../core/secrets';
 import { validMessageId } from '../protocols/mime/headers';
 import type { SmtpClient } from '../protocols/smtp/client';
 import { noteAuthOutcome, requireCircuitClosed } from './account-state';
 import type { SessionAccount } from './accounts';
-import { accountContext, acquireLease, checkDeadline, releaseLease, requireAccountSecret, requireWritable } from './sessions/imap';
+import { accountContext, acquireLease, checkDeadline, openLogin, releaseLease, requireAccountSecret, requireWritable } from './sessions/imap';
 import { authenticateSmtp, connectSmtp } from './sessions/smtp';
 
 export interface SmtpSubmission {
@@ -43,6 +44,42 @@ function uncertainHint(messageIdHeader: string): string {
 }
 
 /**
+ * One signed-in SMTP connection of `account`: credential → circuit → the account's one SMTP lease → connect (TLS) → AUTH PLAIN →
+ * noteAuth → `work` → QUIT → close → release.
+ */
+async function withSmtp(deps: AppDeps, sctx: ServiceContext, account: SessionAccount, work: (client: SmtpClient) => Promise<void>): Promise<void> {
+  const opened = await openLogin(deps, account);
+  const fp = opened.fingerprint;
+  const c = accountContext(deps, sctx, account);
+  await requireCircuitClosed(c, 'smtp', fp);
+  const holder = await acquireLease(deps, sctx, account, 'smtp', 1);
+  let client: SmtpClient | null = null;
+  try {
+    client = await connectSmtp(deps, sctx, account);
+    try {
+      await authenticateSmtp(client, account, opened);
+    } catch (e) {
+      if (e instanceof BridgeError && e.code === 'upstream_auth_failed') await noteAuthOutcome(c, 'smtp', 'failed', fp);
+      throw e;
+    }
+    await noteAuthOutcome(c, 'smtp', 'ok', fp);
+    await work(client);
+    await client.quit();
+  } finally {
+    if (client !== null) await client.close();
+    await releaseLease(deps, sctx, account, 'smtp', holder);
+  }
+}
+
+/** Signs in to `account`'s submission server and leaves (the owner's connection check): no transaction, so nothing is sent
+ *  whatever the account may do. Errors: as submitSmtp's up to the sign-in. */
+export async function checkSmtp(deps: AppDeps, sctx: ServiceContext, account: SessionAccount): Promise<void> {
+  requireAccountSecret(deps, account);
+  checkDeadline(sctx);
+  await withSmtp(deps, sctx, account, async () => undefined);
+}
+
+/**
  * Submits one message for `account` over SMTP to exactly `m.recipients` (the caller passes the outbound gate's list,
  * and the client re-validates every address). Errors: disabled, circuit_open, busy, upstream_auth_failed (circuit
  * 'failed'), upstream_unavailable{…}, too_large, and outcome_unknown with a hint saying the message may or may not have
@@ -60,20 +97,7 @@ export async function submitSmtp(deps: AppDeps, sctx: ServiceContext, maybeAccou
   const account = requireAccountSecret(deps, maybeAccount);
   requireWritable(account);
   checkDeadline(sctx);
-  const fp = await secretFingerprint(deps.env, account.secret);
-  const c = accountContext(deps, sctx, account);
-  await requireCircuitClosed(c, 'smtp', fp);
-  const holder = await acquireLease(deps, sctx, account, 'smtp', 1);
-  let client: SmtpClient | null = null;
-  try {
-    client = await connectSmtp(deps, sctx);
-    try {
-      await authenticateSmtp(deps, client, account);
-    } catch (e) {
-      if (e instanceof BridgeError && e.code === 'upstream_auth_failed') await noteAuthOutcome(c, 'smtp', 'failed', fp);
-      throw e;
-    }
-    await noteAuthOutcome(c, 'smtp', 'ok', fp);
+  await withSmtp(deps, sctx, account, async (client) => {
     try {
       await client.send({ from: m.from, recipients: [...m.recipients] }, m.message);
     } catch (e) {
@@ -83,9 +107,5 @@ export async function submitSmtp(deps: AppDeps, sctx: ServiceContext, maybeAccou
       }
       throw e;
     }
-    await client.quit();
-  } finally {
-    if (client !== null) await client.close();
-    await releaseLease(deps, sctx, account, 'smtp', holder);
-  }
+  });
 }

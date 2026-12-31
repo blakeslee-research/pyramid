@@ -722,6 +722,173 @@ When done, keep the setup, or click **Remove the whole mail filter** at the bott
 
 ---
 
+## 15. Web tools (S4)
+
+About ten minutes, after the S4 deploy ([DEPLOY.md section 32](DEPLOY.md#32-updating-a-live-deployment-s4-web-tools)), with `pnpm exec wrangler tail` open. Items 15.1 to 15.7 send no key and nothing private. Items 15.8 and 15.9 are optional. No real web service has been called by the build or its tests, so what follows is what is **expected**.
+
+- [ ] **15.1 Nothing changes until you make a tool**
+  - **Do:** open **Web tools** on the panel. In Claude run `account_info`.
+  - **Expected:** ten pages in the navigation; "You have no web tools yet."; "Calls today: 0 of 1,000" under **All web tools together**. Claude has the tools it had before.
+  - **If it fails:** an internal error on `/owner/web-tools`: roll back (DEPLOY.md section 32).
+  - Observed: ______________________________
+
+- [ ] **15.2 A reading tool without a key**
+  - **Do:** click **New web tool**. **Name:** `example_page`. **What Claude reads about this tool:** "Reads the example page. Use it only when I ask for a test." **Method:** GET. **Address:** `https://example.com/?note={note}`. Press **Review the new web tool**: a row for `{note}` appears. Choose **Free text**, form **One word**, give it a meaning ("Any one word"), leave **No key** and the limits, and press the button again. Read the page, then **Confirm with passkey and save**.
+  - **Expected:** the check page shows **What will be sent, and where** (`GET https://example.com/?note={note}`, "No key is sent.") and **What Claude will read**. After saving, the list shows `example_page`, "Reads", **On**, "0 of 100", "sends no key".
+  - Observed: ______________________________
+
+- [ ] **15.3 Claude can call it** (new conversation)
+  - **Do:** ask Claude to run `example_page` with the word `hello`.
+  - **Expected:** the answer has status 200 and the text of the example page, marked as outside data; Claude treats it as data. In `wrangler tail`: `"event":"tool_call"` with `"tool":"web"` and `"called":"example_page"`, and `"event":"web_tool"` with `"status":200` and `"code":"ok"`. Neither line contains `hello`.
+  - **If it fails:** a new conversation does not list the tool: wait a few minutes and try another (see DEPLOY.md section 32, "Claude and new tools"), and report it.
+  - Observed: ______________________________
+
+- [ ] **15.4 The call is in Activity**
+  - **Do:** open **Activity**.
+  - **Expected:** a row "`example_page` (web tool)", succeeded, with "The service answered with status 200.", "Service: example.com" and "Passed note (5 characters)". The word `hello` appears nowhere.
+  - **If it fails:** a value you passed is shown: stop and report.
+  - Observed: ______________________________
+
+- [ ] **15.5 Your own test is marked as yours**
+  - **Do:** on **Web tools** click **Open** next to the tool. Under **Test the saved tool** type a word and click **Run the saved tool**. Then look at **Activity**.
+  - **Expected:** "The service answered with status 200." with the answer as Claude would get it; the new Activity row says "Your own test from the Web tools page, not a call by Claude."
+  - Observed: ______________________________
+
+- [ ] **15.6 Switching off needs no passkey, and Claude loses the tool**
+  - **Do:** click **Switch off**, then **Save this change**. In the conversation from 15.3, ask Claude to run the tool again.
+  - **Expected:** "This change only restricts what Claude may do, so no passkey is needed."; the call is refused as an unknown tool; a new conversation does not list it. No new Activity row for the refused call.
+  - **If it fails:** a switched-off tool still answers: stop and report.
+  - Observed: ______________________________
+
+- [ ] **15.7 Switching on needs the passkey**
+  - **Do:** click **Switch on**.
+  - **Expected:** the check page asks for your passkey ("Switching a web tool on lets Claude use it. Confirm it with your passkey.").
+  - **If it fails:** it saves without the passkey: stop and report.
+  - Observed: ______________________________
+
+- [ ] **15.8 Optional: an echoed key is removed** (never use a real key for this)
+  - **Do:** make a second reading tool whose address is on a service that **repeats the request headers back** in its answer (it will see your gateway's domain). Choose **As a bearer token** and type a made-up key such as `made-up-key-for-testing-1234`. Save with the passkey and run it from the test box.
+  - **Expected:** where the answer repeats the `Authorization` header, it reads `Bearer [key removed]`; the made-up key is on no page, in no Activity row and in no log line.
+  - **If it fails:** the made-up key appears anywhere: report it, and do not store a real key until it is fixed.
+  - Observed: ______________________________
+
+- [ ] **15.9 Optional: Cloudflare refuses a private address**
+  - **Do:** in a domain you control (not the gateway's own hostname or a name under it, which Pyramid refuses), add a **DNS only** record that points a name at a private address such as `10.0.0.1`. Make a reading tool for `https://` that name `/` and run it from the test box. Delete the record and the tool afterwards.
+  - **Expected:** Cloudflare's refusal: an answer with status 530 (error 1016), or "The service could not be reached." Never an answer from a private machine. This is Cloudflare's protection, not Pyramid's code, and it cannot be tried locally.
+  - **If it fails:** anything else answers: switch the tool off and report it.
+  - Observed: ______________________________
+
+When done, keep the tool, or click **Remove** (no passkey). The key of a removed tool stays stored until you use **Delete unused secrets** on **Provider apps**.
+
+---
+
+## 16. Accounts at other providers (S5a)
+
+About twenty minutes, after the S5a deploy ([DEPLOY.md section 33](DEPLOY.md#33-updating-a-live-deployment-s5a-accounts-at-other-providers)), with `pnpm exec wrangler tail` open. Use an account of your own at a provider you already have (never a work account, and none created for this). No real provider has been contacted by the build or its tests, so what follows is what is **expected**.
+
+- [ ] **16.1 One real iCloud email** (do this first)
+  - **Do:** ask Claude to send a short email to your own address (it must be on your send allowlist).
+  - **Expected:** reported as sent; it arrives; a copy is in Sent.
+  - **If it fails:** if sending worked before the deploy, roll back and report it (DEPLOY.md section 33). If it already failed before the deploy and still fails, report the `code` and `reason` from the log.
+  - Observed: ______________________________
+
+- [ ] **16.2 Add your provider account**
+  - **Do:** **Accounts**, **Add an account at another provider**, pick your provider (or **Other**), type a name, your address and an app password, tick **Mail** and, if the provider has them, **Calendar** and **Contacts**. **Review the new account**.
+  - **Expected:** the check page lists every server and port under "The password you type will be sent to these servers, and to no other:", says what Claude may do, and says which mail filter applies or "No mail filter applies to this account: Claude will see all the mail it may read there. …". It asks for your passkey. Type the password once more and confirm.
+  - Observed: ______________________________
+
+- [ ] **16.3 Check the connection**
+  - **Do:** on the account's page press **Check the connection**.
+  - **Expected:** "Signed in" for incoming mail and outgoing mail; the folders with the role each plays (inbox, sent, drafts, trash, junk, archive); calendars and address books if you ticked them. If a role is missing, choose a folder for it (passkey). In `wrangler tail`: an `owner_action` line with `"decision":"provider-check"`. No email arrives anywhere and nothing changes at the provider.
+  - **If it fails:** read the sentence on the page; correct the server, user name or password and check again. Do not press the button many times with a wrong password.
+  - Observed: ______________________________
+
+- [ ] **16.4 Claude reads it** (new conversation)
+  - **Do:** ask Claude which accounts it has, then to search the new account for a recent message and open it.
+  - **Expected:** the account is listed beside the others with its name and address; Claude does not know its server names; the message is read.
+  - **If it fails:** wait a few minutes and try a new conversation; then check the account is **On**.
+  - Observed: ______________________________
+
+- [ ] **16.5 The mail filter applies to it**
+  - **Do:** on **Mail filter**, add a block rule for a sender who has written to it, in the settings for all accounts. (The account follows those until you give it settings of its own with **Give this account its own settings**; from then on only its own rules apply to it.) Save (no passkey is needed to hide more). Ask Claude to search for that sender in this account.
+  - **Expected:** no result, as if the message did not exist. Remove the rule afterwards (passkey).
+  - **If it fails:** Claude shows the message: switch the account off and report it.
+  - Observed: ______________________________
+
+- [ ] **16.6 A send becomes a draft until you list the recipient**
+  - **Do:** ask Claude to send a short email **from this account** to an address of yours that is **not** on your send allowlist.
+  - **Expected:** a draft in the account's Drafts folder, not a sent message. Then add the address to the send allowlist on **Policy** (passkey; an account’s own send list only narrows that one, and an `OUTBOUND_ALLOWLIST` in the file must allow the address too), ask again, and it is sent; check Sent (if you see two copies, tick **The server itself saves a copy of sent mail** under **More**).
+  - **If it fails:** it is sent to an address that is not listed: stop and report.
+  - Observed: ______________________________
+
+- [ ] **16.7 Switching off needs no passkey, switching on does**
+  - **Do:** click **Switch off**, then **Save this change**. In a new conversation ask for the account. Then **Switch on**.
+  - **Expected:** switching off says no passkey is needed, and the account is gone for Claude; switching on asks for your passkey and the account comes back.
+  - Observed: ______________________________
+
+- [ ] **16.8 Set iCloud's password on the panel, then take it back**
+  - **Do:** make a new app-specific password at `account.apple.com` (do **not** revoke the old one). Open the iCloud card (**Change what Claude may do here**), type it under **App-specific password**, **Review the new password**, type it again and confirm with your passkey. Ask Claude to search your iCloud mail. Then click **Use the deployment’s password again** (passkey) and search once more.
+  - **Expected:** first "In use now: the password stored on this panel."; iCloud mail reads; after taking it back "In use now: the deployment’s secret APPLE_APP_PASSWORD (set from the command line)." and it reads again. Never type your Apple Account password.
+  - **If it fails:** take the panel's password back and report the error.
+  - Observed: ______________________________
+
+- [ ] **16.9 A Gmail address is refused**
+  - **Do:** **Add an account at another provider**, **Other**, type `imap.gmail.com` and `smtp.gmail.com` as the servers and any password, and press **Review the new account**.
+  - **Expected:** nothing is saved: the form comes back with "Incoming mail server: This service is reached in its own way: add a Google or Microsoft account under “Add an account” instead." No connection is made.
+  - **If it fails:** the form is accepted: cancel on the check page and report it.
+  - Observed: ______________________________
+
+- [ ] **16.10 Optional: Cloudflare refuses a private address**
+  - **Do:** as 15.9, but add an account with **Other** whose incoming server is a name in your own domain that points at a private address, with a made-up password, save it and press **Check the connection**. Remove the account and the record afterwards.
+  - **Expected:** "The server could not be reached, …" or "The server did not answer in time." Never an answer from a private machine. This is Cloudflare's protection, not Pyramid's code.
+  - Observed: ______________________________
+
+When done, keep the account or click **Remove this account** (no passkey) and then the clean-up button, which deletes its stored password.
+
+---
+
+## 17. Settings download, restore and iCloud settings (S5b)
+
+About fifteen minutes, after the S5b deploy ([DEPLOY.md section 34](DEPLOY.md#34-updating-a-live-deployment-s5b-settings-download-restore-and-icloud-settings-on-the-panel)), with `pnpm exec wrangler tail` open. What follows is what is **expected**.
+
+- [ ] **17.1 Nothing changed for Claude**
+  - **Do:** in a new conversation ask Claude to run `account_info`, search your mail for something recent and list this week's calendar events.
+  - **Expected:** the same accounts, tools and time zone as before the deploy, and both reads work.
+  - **If it fails:** stop and roll back (DEPLOY.md section 34).
+  - Observed: ______________________________
+
+- [ ] **17.2 Move the settings to the panel and check the connection**
+  - **Do:** open **Settings** and click **Move these settings to the panel**, then confirm with your passkey. Open the iCloud card (**Change what Claude may do here**) and press **Check the connection**.
+  - **Expected:** the confirm page asks for the passkey. Afterwards the Settings page says "Everything the config file supplies is on this panel already.", and the time zone and switches read as before. On the iCloud page your address and names say "Set on this panel.", and mail, sending, calendars and contacts each say "Signed in", with your folders, calendars and address books. No email arrives anywhere and nothing changes in iCloud.
+  - **If it fails:** on the iCloud page press **Use the config file’s value again** and report the sentence shown.
+  - Observed: ______________________________
+
+- [ ] **17.3 One real email and one calendar read**
+  - **Do:** ask Claude to send a short email to your own address (it must be on your send allowlist) and to list today's calendar events.
+  - **Expected:** the email is reported as sent, arrives from your usual address and has a copy in Sent; the events are your own, at the right times.
+  - **If it fails:** **Use the config file’s value again** on the iCloud page, try once more, and report the `code` and `reason` from the log.
+  - Observed: ______________________________
+
+- [ ] **17.4 A switch off, then on again**
+  - **Do:** on **Settings**, **Switch off** next to **Change contacts**, then **Save this change**. In a new conversation ask Claude to add a note to a test contact. Then **Switch on**.
+  - **Expected:** switching off asks for no passkey. In the new conversation `contacts_upsert` and `contacts_delete` are not in Claude's tool list (a call of one would be answered as an unknown tool, "not found", not `disabled`), so it has no way to change a contact; reading contacts still works. Switching on asks for your passkey, and a new conversation can change contacts again.
+  - **If it fails:** Claude changes a contact while the switch is off: stop and report.
+  - Observed: ______________________________
+
+- [ ] **17.5 Download and look at the file**
+  - **Do:** press **Download settings** and open `pyramid-settings-<date>.json` in a text editor.
+  - **Expected:** your settings in readable form, and no password, app-specific password, client secret, web tool key or sign-in anywhere (unless you typed one as a fixed header, query or body value of a web tool). Keep the file private.
+  - **If it fails:** you find a secret: stop, revoke it at its provider and report it.
+  - Observed: ______________________________
+
+- [ ] **17.6 Change something small, restore, then undo**
+  - **Do:** on **Settings** change the time zone to another one (no passkey). Then under **Restore settings** choose the file from 17.5 and press **Check this file**. Read the page and press **Confirm with passkey and restore**. Then open **Changes** and **Undo** the restore.
+  - **Expected:** the check page says "Made by this Pyramid, and not changed since.", "This replaces all your settings", under **What gets looser** "Nothing in this file lets Claude do more than it may now.", and under **Every changed setting** the time zone only. It asks for your passkey. Afterwards the time zone is the earlier one again, **Changes** has a line "Restore settings from a file made …", and Undo brings the other time zone back (no passkey, since only the time zone differs). Put your own time zone back when done.
+  - **If it fails:** the page shows other changes you did not make: do not confirm, keep the file and report what it lists.
+  - Observed: ______________________________
+
+---
+
 ## Index of unverified items
 
 | Item | What it is | Where it is checked | Fallback if it fails |
@@ -754,5 +921,6 @@ When done, keep the setup, or click **Remove the whole mail filter** at the bott
 | U-26 | Provider throttling | 10.5, 10.7 | `rate_limited`; retry later |
 | U-27 | Microsoft behaviour the documentation does not state for personal (Outlook.com) mailboxes: the `archive` folder, message ids after a move, the Sent copy's timing | 10.6, 10.7 | choose Trash for removed mail; record |
 | U-28 | A real send through each provider: the Bcc delivered and hidden, the Sent copy filed, a Gmail reply joining its thread, a reply to Outlook joining its conversation | 10.7 | record; switch the account's Send off if it misbehaves |
+| U-29 | Cloudflare's connections and certificate checks to a real mail server; iCloud accepting the changed encryption step; a real provider's folders, sent copy, calendar and contacts discovery | 16.1–16.4, 16.8 | record; switch the account off, or roll back for iCloud |
 
-**When you are done:** keep this file with your observed results. Any failed gate or security check (2.3, 2.6, 3.5, 3.7, 4.10, 4.14, 5.4, 5.5, 6.3, 6.4, 8.2, 8.3, 10.4, 10.7, 10.8, 10.11, 14.3, 14.6) is a stop-and-report condition. Fix the cause, or switch off the affected capability family, before relying on the bridge.
+**When you are done:** keep this file with your observed results. Any failed gate or security check (2.3, 2.6, 3.5, 3.7, 4.10, 4.14, 5.4, 5.5, 6.3, 6.4, 8.2, 8.3, 10.4, 10.7, 10.8, 10.11, 14.3, 14.6, 16.5, 16.6, 16.9, 17.1, 17.4, 17.5) is a stop-and-report condition. Fix the cause, or switch off the affected capability family, before relying on the bridge.

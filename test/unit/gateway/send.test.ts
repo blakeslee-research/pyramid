@@ -5,8 +5,11 @@
 // envelope is refused before anything is contacted; and the mail-session wrapper runs it for the icloud account.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LIMITS } from '../../../src/core/limits';
-import { icloudSessionAccount } from '../../../src/gateway/accounts';
-import { submitSmtp, type SmtpSubmission } from '../../../src/gateway/send';
+import { accountDeps, icloudSessionAccount, sessionAccountOf } from '../../../src/gateway/accounts';
+import { checkSmtp, submitSmtp, type SmtpSubmission } from '../../../src/gateway/send';
+import {
+  createProviderWorld, PANEL_ICLOUD_PASSWORD, PROVIDER_ADDRESS, PROVIDER_PASSWORD, providerDef, providerSeed, SMTP_HOST, type ProviderWorld,
+} from '../../fakes/fake-providers';
 import { submitSmtp as wrapperSubmit } from '../../../src/mail/session';
 import { FakeClock, type FakeState } from '../../fakes/fake-state';
 import { PLAIN_EHLO, QUIT, STARTTLS, tlsEhlo } from '../../fixtures/mail/smtp/transcripts';
@@ -215,5 +218,84 @@ describe('a missing password is answered before the read-only check (SEC-84)', (
     expect(h.state.calls).toEqual([]);
     expect(h.connector.calls).toEqual([]);
     expectNoEgress(h);
+  });
+});
+
+// =====================================================================================================================
+// S5a: sending for an account at another provider
+
+describe('S5a: submission through the account\'s own server', () => {
+  const TO = 'friend@example.org';
+  const note = (from = PROVIDER_ADDRESS): SmtpSubmission => ({ from, recipients: [TO], messageIdHeader: '<s5a-1@example.org>',
+    message: new TextEncoder().encode(`From: ${from}\r\nTo: ${TO}\r\nSubject: Status\r\nMessage-ID: <s5a-1@example.org>\r\n\r\nAll good.\r\n`) });
+  const go = (w: ProviderWorld, m = note()) => submitSmtp(accountDeps(w.deps, 'fastmail'), w.sctx, sessionAccountOf(w.deps, 'fastmail'), m);
+  const mail587 = { mail: { ...providerDef().mail!, smtpPort: 587 as const } };
+
+  it('port 465: TLS from the start and no STARTTLS; port 587: nothing but EHLO before STARTTLS, AUTH only over TLS', async () => {
+    const direct = await createProviderWorld({ accounts: [{ id: 'fastmail' }] });
+    await go(direct);
+    expect(direct.connects).toEqual([{ hostname: SMTP_HOST, port: 465, secureTransport: 'on' }]);
+    expect(direct.at('fastmail').smtp.verbs).toEqual(['EHLO', 'AUTH', 'MAIL', 'RCPT', 'DATA', 'QUIT'].map((v) => `${v} tls`));
+    const upgraded = await createProviderWorld({ accounts: [{ id: 'fastmail', def: mail587 }] });
+    await go(upgraded);
+    expect(upgraded.connects).toEqual([{ hostname: SMTP_HOST, port: 587, secureTransport: 'starttls' }]);
+    expect(upgraded.at('fastmail').smtp.verbs).toEqual(['EHLO plain', 'STARTTLS plain', ...['EHLO', 'AUTH', 'MAIL', 'RCPT', 'DATA', 'QUIT'].map((v) => `${v} tls`)]);
+    for (const w of [direct, upgraded]) expect(w.at('fastmail').smtp.mails).toMatchObject([{ user: PROVIDER_ADDRESS, from: PROVIDER_ADDRESS, recipients: [TO] }]);
+  });
+
+  it('its own SMTP user name, breaker, lease (one) and no login quota; never a key of iCloud\'s', async () => {
+    const w = await createProviderWorld({ accounts: [{ id: 'fastmail', def: { smtpUser: 'alice-smtp' } }] });
+    await go(w);
+    expect(w.at('fastmail').smtp.logins).toEqual([{ user: 'alice-smtp', ok: true }]);
+    // A password stored on the panel: the breaker is fed a hash of its sealed text, never of the password.
+    const sealed = w.state.sealedSecrets.get(w.at('fastmail').def.passwordRef)!.sealed;
+    const fp = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`fp2:${sealed}`)))]
+      .map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 16);
+    expect(calls(w.state)).toEqual([
+      `secretGet ${JSON.stringify([w.at('fastmail').def.passwordRef])}`,
+      `checkCircuitFor ${JSON.stringify(['fastmail', fp])}`,
+      `acquireLease ${JSON.stringify(['smtp@fastmail', '<holder>', LIMITS.imapLeaseTtlMs, 1])}`,
+      `noteAuthFor ${JSON.stringify(['fastmail', 'ok', fp])}`,
+      `releaseLease ${JSON.stringify(['smtp@fastmail', '<holder>'])}`,
+    ]);
+  });
+
+  it('a server that lacks what is needed: starttls_missing, auth_unavailable; a wrong password; a missing one. Nothing is submitted', async () => {
+    const plain = await createProviderWorld({ accounts: [{ id: 'fastmail', def: mail587, smtp: { starttls: false } }] });
+    expect(await caught(go(plain))).toMatchObject({ code: 'upstream_unavailable', detail: { reason: 'starttls_missing' } });
+    const login = await createProviderWorld({ accounts: [{ id: 'fastmail', smtp: { auth: 'LOGIN CRAM-MD5' } }] });
+    expect(await caught(go(login))).toMatchObject({ code: 'upstream_unavailable', detail: { reason: 'auth_unavailable' } });
+    const wrong = await createProviderWorld({ accounts: [{ id: 'fastmail', serverPassword: 'another one' }] });
+    expect((await caught(go(wrong))).code).toBe('upstream_auth_failed');
+    expect(wrong.state.calls.filter((c) => c.method === 'noteAuthFor').map((c) => c.args[1])).toEqual(['failed']);
+    const missing = await createProviderWorld({ accounts: [{ id: 'fastmail', password: null }] });
+    expect(await caught(go(missing))).toMatchObject({ code: 'disabled', detail: { reason: 'account_password_missing' } });
+    expect(missing.connects).toEqual([]);
+    for (const w of [plain, login, wrong, missing]) {
+      expect(w.at('fastmail').smtp.mails).toEqual([]);
+      expect(w.state.leaseHolders('smtp@fastmail')).toEqual([]);
+      expect(w.logs.join('\n')).not.toContain(PROVIDER_PASSWORD);
+    }
+    expect([plain, login].map((w) => w.at('fastmail').smtp.logins)).toEqual([[], []]);
+  });
+
+  it('iCloud with the panel\'s password: its pinned server and STARTTLS as ever, that password', async () => {
+    const w = await createProviderWorld({ accounts: [], icloudPassword: PANEL_ICLOUD_PASSWORD, icloud: { seed: providerSeed(), password: PANEL_ICLOUD_PASSWORD } });
+    await submitSmtp(w.deps, w.sctx, icloudSessionAccount(w.deps), note(OWNER));
+    expect(w.connects).toEqual([{ hostname: 'smtp.mail.me.com', port: 587, secureTransport: 'starttls' }]);
+    expect(w.icloudSmtp!.logins).toEqual([{ user: OWNER, ok: true }]);
+    expect(w.icloudSmtp!.mails).toHaveLength(1);
+  });
+
+  it('checkSmtp signs in and leaves: no transaction, also for an account that may not write', async () => {
+    const w = await createProviderWorld({ accounts: [{ id: 'fastmail', def: { mail: { ...providerDef().mail!, ops: { read: true, write: false, send: false } } } }] });
+    const account = sessionAccountOf(w.deps, 'fastmail')!;
+    expect(account.writable).toBe(false);
+    await checkSmtp(accountDeps(w.deps, 'fastmail'), w.sctx, account);
+    expect(w.at('fastmail').smtp.verbs).toEqual(['EHLO tls', 'AUTH tls', 'QUIT tls']);
+    expect(w.state.leaseHolders('smtp@fastmail')).toEqual([]);
+    expect((await caught(submitSmtp(w.deps, w.sctx, account, note()))).detail).toEqual({ reason: 'read_only' });
+    const wrong = await createProviderWorld({ accounts: [{ id: 'fastmail', serverPassword: 'another one' }] });
+    expect((await caught(checkSmtp(wrong.deps, wrong.sctx, sessionAccountOf(wrong.deps, 'fastmail')!))).code).toBe('upstream_auth_failed');
   });
 });

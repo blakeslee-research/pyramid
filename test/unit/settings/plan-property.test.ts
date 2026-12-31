@@ -26,12 +26,19 @@
 // is a fixed oracle (scores per message, category and model), and a budget lets the message of rank n be asked only when
 // it is above n. Whenever the plan says narrow, no message and no folder is visible under `next` that was hidden under
 // `cur`, for iCloud, every panel account (switched off or not), every account with an entry and one that does not exist yet.
+//
+// S5a: the documents and edits also carry the `providers` section (accounts at other providers, a further Apple Account, one with
+// the id of a sign-in account, two at one mailbox) and the edits provider.put, provider.update, provider.remove and
+// icloud.password. The judge needs no projection of its own for them: the production overlay makes gateway accounts of them, so
+// a new or woken account is a new policy level and a new binding; it now also compares every binding's connector, user names,
+// secret name and settings, its writable shared calendars, and whether iCloud's password comes from the panel.
 import { afterEach, describe, expect, it } from 'vitest';
 import { getGatewayConfigFor } from '../../../src/config/load';
 import type { GatewayConfig, GatewayPolicy } from '../../../src/config/schema';
 import { parseConfig, withSettings, type Config } from '../../../src/core/config';
 import type { Env } from '../../../src/core/env';
 import { policyForBinding, type EffectivePolicy } from '../../../src/core/policy';
+import { accountPasswordRefOf } from '../../../src/core/secrets';
 import type { SettingsRevision } from '../../../src/core/state';
 import { visibleBindings } from '../../../src/gateway/accounts';
 import { CATEGORIES } from '../../../src/gateway/mail-filter/categories';
@@ -44,6 +51,8 @@ import {
   type AiModel, type CategoryId, type FilterAi, type FilterPolicy, type FilterRule, type MailFilterItems,
 } from '../../../src/settings/mail-filter-doc';
 import { planChange, type SettingsEdit } from '../../../src/settings/plan';
+import { providerOwner, type ProviderAccountDef } from '../../../src/settings/provider-doc';
+import type { ProviderEdit } from '../../../src/settings/provider-plan';
 import { resetSettingsCache } from '../../../src/settings/store';
 import { BUILTIN_TOOL_NAMES } from '../../../src/settings/tools-doc';
 import { droppedTools, validateDoc } from '../../../src/settings/validate';
@@ -101,13 +110,18 @@ function latentSnapshot(base: Config, doc: PanelDoc): SettingsSnapshot {
     policy: v.policy ?? { outboundAllowlist: [...base.allowlist], dailyCaps: {}, writableSharedCalendars: [...base.calendarWriteShared] },
     tools: v.tools,
     mailFilter: v.mailFilter,
+    web: v.web,
+    providers: v.providers === null ? null : { ...v.providers, accounts: v.providers.accounts.map((a) => ({ ...a, enabled: true })) },
+    basics: v.basics === null ? null : { ...v.basics, switches: {} },
   } };
 }
 
 interface Projected {
   cfg: Config;
   model: GatewayConfig;
-  bindings: Map<string, { ops: Record<string, boolean>; configured: Record<string, boolean>; policy: EffectivePolicy; latent: EffectivePolicy; app: string }>;
+  bindings: Map<string, { ops: Record<string, boolean>; configured: Record<string, boolean>; policy: EffectivePolicy; latent: EffectivePolicy; app: string;
+    /** Where the binding signs in: connector, user names, secret name and settings (but for the writable shared calendars). */
+    identity: string; shared: readonly string[] }>;
   /** Each account's own policy level and the global one ('*global'), as the overlay built them. */
   levels: Map<string, GatewayPolicy>;
 }
@@ -128,8 +142,11 @@ function project(rawEnv: Env, rawBase: Config, doc: PanelDoc, lifted = false): P
     const acct = model.accounts.find((a) => a.id === vb.account)!;
     const app = acct.auth.kind === 'oauth2' ? model.oauthApps[acct.auth.app] : undefined;
     const { label: _l, ...appId } = (app ?? {}) as Record<string, unknown>;
+    const { writableShared, ...settings } = vb.binding.settings as Record<string, unknown>;
     bindings.set(`${vb.account}/${vb.category}`, {
       ops: { ...vb.ops }, configured: { ...vb.binding.ops }, policy: policy!, latent: latent!, app: canonicalJson(appId),
+      identity: canonicalJson({ connector: vb.binding.connector, username: vb.binding.username, smtp: vb.binding.smtpUsername, secret: vb.binding.secret, settings }),
+      shared: Array.isArray(writableShared) ? writableShared.map(String) : [],
     });
   }
   const levels = new Map<string, GatewayPolicy>([['*global', model.global.policy]]);
@@ -194,7 +211,10 @@ function judgeProjected(a: Projected, b: Projected, why: string): void {
       expect(cb.get(k) ?? Infinity, `${why}: ${key} cap ${k}`).toBeLessThanOrEqual(ca.get(k) ?? Infinity);
     }
     expect(nb.app, `${why}: ${key} app identity`).toBe(na!.app);
+    expect(nb.identity, `${why}: ${key} server identity`).toBe(na!.identity);
+    for (const x of nb.shared) expect(na!.shared.includes(x), `${why}: ${key} shared calendar ${x}`).toBe(true);
   }
+  expect(b.cfg.icloudLogin !== null, `${why}: where the iCloud password comes from`).toBe(a.cfg.icloudLogin !== null);
   for (const x of b.cfg.allowlist) expect(a.cfg.allowlist.has(x), `${why}: global allowlist ${x}`).toBe(true);
   for (const x of b.cfg.calendarWriteShared) expect(a.cfg.calendarWriteShared.has(x), `${why}: calendar ${x}`).toBe(true);
   for (const id of Object.keys(b.model.oauthApps)) expect(Object.hasOwn(a.model.oauthApps, id), `${why}: new app ${id}`).toBe(true);
@@ -252,6 +272,106 @@ function policy(r: Rng): PanelPolicy {
   return { outboundAllowlist: subset(r, ADDRS), dailyCaps: caps(r), writableSharedCalendars: subset(r, CALS) };
 }
 
+// S5a: accounts at other providers. `a1` is also a sign-in account's id (the provider account is then left out, until the other
+// one goes); `box` and `twin` are one mailbox (both are left out while both are stored); `apple` is a further Apple Account.
+const PROVIDER_SEEDS: Readonly<Record<string, Omit<ProviderAccountDef, 'passwordRef'>>> = {
+  box: {
+    label: 'Box', kind: 'standard', tag: 'personal', address: 'me@example.org', aliases: [], user: 'me@example.org', smtpUser: null,
+    enabled: true, readOnly: false, draftOnly: false,
+    mail: { imapHost: 'mail.example.org', smtpHost: 'mail.example.org', smtpPort: 465, ops: { read: true, write: true, send: true }, folders: {}, serverSavesSent: false },
+    calendar: { root: 'https://dav.example.net/', hosts: [], ops: { read: true, write: true }, shared: ['k1.L2NhbC9hLw'] },
+    contacts: null,
+  },
+  twin: {
+    label: 'Twin', kind: 'standard', tag: 'work', address: 'other@example.org', aliases: [], user: 'ME@example.org', smtpUser: null,
+    enabled: true, readOnly: false, draftOnly: false,
+    mail: { imapHost: 'mail.example.org', smtpHost: 'smtp.example.org', smtpPort: 587, ops: { read: true, write: false, send: false }, folders: {}, serverSavesSent: true },
+    calendar: null, contacts: null,
+  },
+  a1: {
+    label: 'Books', kind: 'standard', tag: 'personal', address: null, aliases: [], user: 'reader', smtpUser: null,
+    enabled: true, readOnly: true, draftOnly: false, mail: null, calendar: null,
+    contacts: { root: 'https://cards.example.net/dav/', hosts: ['cards2.example.net'], ops: { read: true, write: false }, book: null },
+  },
+  apple: {
+    label: 'Second Apple', kind: 'icloud', tag: 'personal', address: 'second.person@icloud.com', aliases: [], user: 'second.person@icloud.com', smtpUser: null,
+    enabled: true, readOnly: false, draftOnly: true,
+    mail: { imapHost: 'imap.mail.me.com', smtpHost: 'smtp.mail.me.com', smtpPort: 587, ops: { read: true, write: true, send: false }, folders: {}, serverSavesSent: false },
+    calendar: null, contacts: null,
+  },
+};
+const PROVIDER_IDS = Object.keys(PROVIDER_SEEDS);
+/** The reference only has to have the right form: the document never says whether it is the right hash. */
+const ICLOUD_REF = 'acct:icloud:0123456789ab';
+const FAKE_PASSWORD = 'not a real password';
+
+/** `d` with random switches, abilities, lists and limits; the servers sometimes others, with their own password reference. */
+async function providerDef(r: Rng, id: string, d: Omit<ProviderAccountDef, 'passwordRef'>): Promise<ProviderAccountDef> {
+  const def = JSON.parse(canonicalJson(d)) as Omit<ProviderAccountDef, 'passwordRef'>;
+  const s = switches(r);
+  Object.assign(def, { label: pick(r, LABELS), enabled: s.enabled, readOnly: s.readOnly, draftOnly: s.draftOnly });
+  if (def.mail !== null) {
+    def.mail.ops = { ...s.ops };
+    if (def.kind === 'standard' && chance(r, 0.1)) def.mail.smtpHost = 'relay.example.org';
+  }
+  if (def.calendar !== null) {
+    def.calendar.ops = { read: chance(r, 0.8), write: chance(r, 0.6) };
+    def.calendar.shared = subset(r, CALS);
+  }
+  if (def.contacts !== null) def.contacts.ops = { read: chance(r, 0.8), write: chance(r, 0.6) };
+  if (chance(r, 0.4)) def.outboundAllowlist = subset(r, ADDRS);
+  if (chance(r, 0.4)) def.dailyCaps = caps(r);
+  return { ...def, passwordRef: await accountPasswordRefOf(providerOwner(id, def)) };
+}
+async function randomProviders(r: Rng): Promise<unknown> {
+  const accounts: Record<string, unknown> = {};
+  for (const id of PROVIDER_IDS) if (chance(r, id === 'twin' ? 0.2 : 0.45)) accounts[id] = await providerDef(r, id, PROVIDER_SEEDS[id]!);
+  if (chance(r, 0.05)) accounts.broken = { label: 'No account at all' };
+  return { minReader: 1, items: { accounts, icloudPassword: chance(r, 0.3) ? { ref: ICLOUD_REF } : null } };
+}
+const providersOf = (doc: PanelDoc): Record<string, ProviderAccountDef> =>
+  ((doc.sections.providers as { items?: { accounts?: Record<string, ProviderAccountDef> } } | undefined)?.items?.accounts) ?? {};
+
+function randomProviderPatch(r: Rng): Record<string, unknown> {
+  const p: Record<string, unknown> = {};
+  const n = 1 + Math.floor(r() * 2);
+  for (let i = 0; i < n; i++) {
+    switch (pick(r, ['label', 'enabled', 'readOnly', 'draftOnly', 'mail', 'calendar', 'contacts', 'shared', 'allowlist', 'caps'] as const)) {
+      case 'label': p.label = pick(r, LABELS); break;
+      case 'enabled': p.enabled = chance(r, 0.4); break;
+      case 'readOnly': p.readOnly = chance(r, 0.6); break;
+      case 'draftOnly': p.draftOnly = chance(r, 0.6); break;
+      case 'mail': p.ops = { mail: { read: chance(r, 0.7), write: chance(r, 0.4), send: chance(r, 0.4) } }; break;
+      case 'calendar': p.ops = { calendar: { read: chance(r, 0.7), write: chance(r, 0.4) } }; break;
+      case 'contacts': p.ops = { contacts: { read: chance(r, 0.7), write: chance(r, 0.4) } }; break;
+      case 'shared': p.shared = subset(r, CALS); break;
+      case 'allowlist': p.outboundAllowlist = chance(r, 0.2) ? undefined : subset(r, ADDRS); break;
+      case 'caps': p.dailyCaps = chance(r, 0.2) ? undefined : caps(r); break;
+    }
+  }
+  return p;
+}
+function randomProviderEdit(r: Rng, doc: PanelDoc): SettingsEdit {
+  const stored = providersOf(doc);
+  const id = pick(r, [...Object.keys(stored), ...Object.keys(stored), 'box']);
+  switch (pick(r, ['update', 'update', 'update', 'put', 'remove', 'icloud'] as const)) {
+    case 'update': return { kind: 'provider.update', id, patch: randomProviderPatch(r) } as ProviderEdit;
+    case 'remove': return { kind: 'provider.remove', id };
+    case 'icloud': return { kind: 'icloud.password', password: chance(r, 0.5) ? null : FAKE_PASSWORD };
+    case 'put': {
+      const create = !Object.hasOwn(stored, id);
+      const { passwordRef: _p, ...account } = JSON.parse(canonicalJson(stored[id] ?? { ...PROVIDER_SEEDS.box!, passwordRef: '' })) as ProviderAccountDef;
+      const changed = pick(r, ['nothing', 'server', 'user', 'tag', 'off', 'aliases'] as const);
+      if (changed === 'server' && account.mail) account.mail.imapHost = 'imap.example.org';
+      if (changed === 'user') account.user = 'someone.else';
+      if (changed === 'tag') account.tag = 'work';
+      if (changed === 'off') account.enabled = false;
+      if (changed === 'aliases') account.aliases = ['alias@example.org'];
+      return { kind: 'provider.put', id, create, account, ...(chance(r, 0.4) ? { password: FAKE_PASSWORD } : {}) };
+    }
+  }
+}
+
 async function randomDoc(r: Rng): Promise<PanelDoc> {
   const ref = await refs();
   const sections: Record<string, unknown> = {};
@@ -266,6 +386,8 @@ async function randomDoc(r: Rng): Promise<PanelDoc> {
   if (chance(r, 0.5)) sections.policy = { minReader: 1, items: chance(r, 0.04) ? { outboundAllowlist: 'bad' } : policy(r) };
   if (chance(r, 0.3)) sections.tools = { minReader: 1, items: randomToolsItems(r) };
   if (chance(r, 0.05)) sections.tools = { minReader: 2, items: { anything: true } };
+  if (chance(r, 0.45)) sections.providers = await randomProviders(r);
+  if (chance(r, 0.03)) sections.providers = { minReader: 2, items: { later: chance(r, 0.5) } };
   return { v: 1, sections } as PanelDoc;
 }
 
@@ -292,8 +414,9 @@ async function randomEdit(r: Rng, doc: PanelDoc): Promise<{ edit: SettingsEdit; 
   const apps = Object.keys(((doc.sections.apps as { items?: Record<string, unknown> } | undefined)?.items) ?? {});
   const accounts = (((doc.sections.accounts as { items?: { id: string }[] } | undefined)?.items) ?? []).map((a) => a.id);
   switch (pick(r, ['app.put', 'app.remove', 'account.add', 'account.update', 'account.update', 'account.update', 'account.remove',
-    'icloud.set', 'policy.set', 'policy.set', 'undo', 'tools'] as const)) {
+    'icloud.set', 'policy.set', 'policy.set', 'undo', 'tools', 'provider', 'provider', 'provider'] as const)) {
     case 'tools': return randomToolsEdit(r, doc);
+    case 'provider': return { edit: randomProviderEdit(r, doc) };
     case 'app.put': {
       const s = pick(r, APP_SEEDS);
       return { edit: { kind: 'app.put', id: s.id, app: { ...s.app, label: pick(r, LABELS) }, ...(chance(r, 0.5) ? { secret: 'client-secret-xyz-1' } : {}) } };
@@ -933,7 +1056,7 @@ describe('PROPERTY: a narrow plan is never wider on the production effective mod
   it(`${CASES} seeded random documents and edits over ${DEPLOYMENTS.length} deployments`, async () => {
     const r = mulberry32(0x5e771265);
     const bases = DEPLOYMENTS.map((d) => ({ ...d, cfg: parseConfig(d.env) }));
-    const counts = { narrow: 0, widen: 0, refused: 0, narrowWithSomethingOff: 0 };
+    const counts = { narrow: 0, widen: 0, refused: 0, narrowWithSomethingOff: 0, narrowProvider: 0 };
     for (let i = 0; i < CASES; i++) {
       const d = bases[i % bases.length]!;
       const doc = await randomDoc(r);
@@ -943,6 +1066,7 @@ describe('PROPERTY: a narrow plan is never wider on the production effective mod
       if (p.direction === 'widen') { counts.widen++; continue; }
       counts.narrow++;
       const view = panelSnapshot(doc).view;
+      if (edit.kind.startsWith('provider.')) counts.narrowProvider++;
       if ((view.accounts ?? []).some((a) => !a.enabled) || view.icloud?.enabled === false) counts.narrowWithSomethingOff++;
       judgeNarrower(d.env, d.cfg, doc, p.next, `case ${i} (${d.name}) ${edit.kind}`);
       expect(p.secretPuts).toEqual([]);
@@ -952,6 +1076,7 @@ describe('PROPERTY: a narrow plan is never wider on the production effective mod
     expect(counts.widen).toBeGreaterThan(CASES / 20);
     expect(counts.refused).toBeGreaterThan(CASES / 50);
     expect(counts.narrowWithSomethingOff).toBeGreaterThan(CASES / 200);
+    expect(counts.narrowProvider).toBeGreaterThan(CASES / 200);
   }, TIMEOUT_MS);
 
   it('every single-field edit of a rich document, in both directions', async () => {
@@ -1010,6 +1135,64 @@ describe('PROPERTY: a narrow plan is never wider on the production effective mod
     }
     expect(seen.narrow).toBeGreaterThan(40);
     expect(seen.widen).toBeGreaterThan(40);
+  }, TIMEOUT_MS);
+
+  it('S5a: every single edit of a rich providers section, next to sign-in accounts, in both directions', async () => {
+    const ref = await refs();
+    const apps = { ms: { ...APP_SEEDS[0]!.app, secretRef: ref.get(`ms ${MS_CLIENT_ID}`)! } };
+    const signIn: PanelAccount = { id: 'a1', label: 'L', app: 'ms', enabled: true, ops: { read: true, write: true, send: true }, readOnly: false, draftOnly: false };
+    const withRef = async (id: string, d: Omit<ProviderAccountDef, 'passwordRef'>): Promise<ProviderAccountDef> =>
+      ({ ...d, passwordRef: await accountPasswordRefOf(providerOwner(id, d)) });
+    const box = await withRef('box', { ...PROVIDER_SEEDS.box!, outboundAllowlist: ['boss@corp.example'], dailyCaps: { send: 5 } });
+    const accounts: Record<string, ProviderAccountDef> = {
+      box, a1: await withRef('a1', PROVIDER_SEEDS.a1!), apple: await withRef('apple', PROVIDER_SEEDS.apple!),
+      shut: await withRef('shut', { ...box, enabled: false, readOnly: true, draftOnly: true, user: 'shut', address: 'shut@example.org' }),
+    };
+    const rich = { v: 1, sections: {
+      apps: { minReader: 1, items: apps }, accounts: { minReader: 1, items: [signIn] },
+      providers: { minReader: 1, items: { accounts, icloudPassword: null } },
+    } } as unknown as PanelDoc;
+    // `a1` belongs to the sign-in account, so the provider account of that id is left out.
+    expect(validateDoc(rich).view.providers!.accounts.map((a) => a.id)).toEqual(['apple', 'box', 'shut']);
+    const edits: SettingsEdit[] = [
+      { kind: 'account.remove', id: 'a1' }, { kind: 'account.update', id: 'a1', patch: { enabled: false } },
+      { kind: 'icloud.password', password: FAKE_PASSWORD }, { kind: 'provider.remove', id: 'a1' },
+    ];
+    for (const id of ['box', 'shut', 'apple']) {
+      const patches: Record<string, unknown>[] = [{ label: 'Renamed' }, { outboundAllowlist: undefined }, { dailyCaps: undefined }];
+      for (const v of [true, false]) {
+        patches.push({ enabled: v }, { readOnly: v }, { draftOnly: v }, { ops: { mail: { read: v, write: true, send: true } } },
+          { ops: { mail: { read: true, write: v, send: false } } }, { ops: { mail: { read: true, write: false, send: v } } }, { ops: { calendar: { read: true, write: v } } });
+      }
+      for (const l of [[], ['boss@corp.example'], ['boss@corp.example', 'team@corp.example']]) patches.push({ outboundAllowlist: l });
+      for (const c of [{}, { send: 4 }, { send: 6 }, { send: 5, drafts: 1 }]) patches.push({ dailyCaps: c });
+      for (const c of [[], ['k1.L2NhbC9hLw'], ['k1.L2NhbC9hLw', 'k1.L2NhbC9iLw']]) patches.push({ shared: c });
+      for (const patch of patches) edits.push({ kind: 'provider.update', id, patch } as SettingsEdit);
+      edits.push({ kind: 'provider.remove', id });
+      const { passwordRef: _p, ...account } = accounts[id]!;
+      edits.push({ kind: 'provider.put', id, create: false, account: { ...account, tag: 'work' } });
+      edits.push({ kind: 'provider.put', id, create: false, account: { ...account, aliases: ['alias@example.org'] } });
+      edits.push({ kind: 'provider.put', id, create: false, account: { ...account, mail: { ...account.mail!, serverSavesSent: true } } });
+      edits.push({ kind: 'provider.put', id, create: false, account: { ...account, mail: { ...account.mail!, folders: { sent: 'Sent Items' } } } });
+    }
+    const seen = { narrow: 0, widen: 0 };
+    for (const d of DEPLOYMENTS) {
+      const base = parseConfig(d.env);
+      for (const edit of edits) {
+        const p = await planChange(panelSnapshot(rich, 5), edit, d.env, base);
+        if ('refused' in p) continue;
+        seen[p.direction]++;
+        const why = `${d.name} ${JSON.stringify(edit)}`;
+        // Removing the sign-in account wakes the provider account that waits for its id.
+        if (edit.kind === 'account.remove') expect(p.direction, why).toBe('widen');
+        if (p.direction === 'narrow') judgeNarrower(d.env, base, rich, p.next, why);
+        // And back: the undo is judged by the same rule.
+        const back = await planChange(panelSnapshot(p.next, 6), { kind: 'undo', rev: 6 }, d.env, base, { rev: 5, at: 1, doc: canonicalJson(rich), summary: 's', undoOf: null });
+        if (!('refused' in back) && back.direction === 'narrow') judgeNarrower(d.env, base, p.next, rich, `${why} (undone)`);
+      }
+    }
+    expect(seen.narrow).toBeGreaterThan(60);
+    expect(seen.widen).toBeGreaterThan(60);
   }, TIMEOUT_MS);
 });
 

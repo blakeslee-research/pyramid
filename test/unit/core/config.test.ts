@@ -2,12 +2,19 @@
 // capability flags default off; only problem codes (never values) are reported.
 import { describe, expect, it } from 'vitest';
 import {
-  DAILY_CAP_SETTINGS, FAMILIES, getConfig, isBridgeDisabled, isValidCidrSyntax, isValidTimeZone, parseBridgeDisabled, parseConfig, setupTokenStrength,
+  accountConfig, DAILY_CAP_SETTINGS, FAMILIES, getConfig, isBridgeDisabled, isValidCidrSyntax, isValidTimeZone, modelConfigOf, parseBridgeDisabled,
+  parseConfig, passwordLoginOf, setupTokenStrength, withSettings,
   type ConfigProblem, type Family,
 } from '../../../src/core/config';
 import type { Env } from '../../../src/core/env';
 import { encodePathId } from '../../../src/core/ids';
+import { getGatewayConfigFor } from '../../../src/config/load';
+import { endpointsText, ICLOUD_PANEL_LOGIN, ICLOUD_SERVERS } from '../../../src/core/provider-endpoints';
+import { ALL_FAIL_CLOSED_VIEW } from '../../../src/settings/doc';
+import { providerOwner, type ProviderAccountDef } from '../../../src/settings/provider-doc';
+import { PROVIDER_DAV, providerDef } from '../../fakes/fake-providers';
 import { fakeRateLimit, TEST_PASSWORD, testEnv } from '../../fakes/test-deps';
+import { panelAccount, panelApps, panelDoc, panelSnapshot, STRONG_KEY } from '../config/helpers';
 
 const ALL_PROBLEMS: readonly ConfigProblem[] = [
   'hostname_invalid', 'mail_address_invalid', 'imap_user_invalid', 'dav_user_missing', 'password_missing', 'timezone_invalid',
@@ -59,9 +66,9 @@ describe('defaults (nothing configured)', () => {
     expect(c.problems).toEqual([]);
   });
 
-  it('FAMILIES lists the seven iCloud families, then the two linked work-account read families, in order', () => {
+  it('FAMILIES lists the seven iCloud families, then the panel\'s: the two REST mail families and the three of other providers, in order', () => {
     expect([...FAMILIES]).toEqual(['mail.read', 'mail.write', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read', 'contacts.write',
-      'm365.mail.read', 'gmail.mail.read']);
+      'm365.mail.read', 'gmail.mail.read', 'other.mail.read', 'other.calendar.read', 'other.contacts.read']);
   });
 
   it('the whole config is frozen', () => {
@@ -116,7 +123,9 @@ describe('capability flags and effective families (SEC-16)', () => {
   const VARS: Record<Family, string> = {
     'mail.read': 'CAP_MAIL_READ', 'mail.write': 'CAP_MAIL_WRITE', 'mail.send': 'CAP_MAIL_SEND', 'calendar.read': 'CAP_CALENDAR_READ',
     'calendar.write': 'CAP_CALENDAR_WRITE', 'contacts.read': 'CAP_CONTACTS_READ', 'contacts.write': 'CAP_CONTACTS_WRITE',
+    // No deployment variable exists for the panel's families: these names configure nothing.
     'm365.mail.read': 'CAP_M365_MAIL_READ', 'gmail.mail.read': 'CAP_GMAIL_MAIL_READ',
+    'other.mail.read': 'CAP_OTHER_MAIL_READ', 'other.calendar.read': 'CAP_OTHER_CALENDAR_READ', 'other.contacts.read': 'CAP_OTHER_CONTACTS_READ',
   };
 
   it('all 128 flag combinations: effective = flag && prerequisites; write never needs read', () => {
@@ -607,5 +616,166 @@ describe('unreplaced REPLACE_ME placeholders fail closed (shipped wrangler.jsonc
     const c = cfgOf({ PUBLIC_HOSTNAME: 'REPLACE_ME' });
     expect(c.problems).toContain('hostname_invalid');
     expect(c.origin).toBe('');
+  });
+});
+
+// =====================================================================================================================
+// S5a: the panel's accounts at other providers and the panel's iCloud password (withSettings), and one Config per account
+
+const provSnapshot = (accounts: Record<string, ProviderAccountDef>, icloudPassword: { ref: string } | null = null, extra: Record<string, unknown> = {}) =>
+  panelSnapshot(panelDoc({ extra: { providers: { minReader: 1, items: { accounts, icloudPassword } }, ...extra } }));
+const refOf = (id: string): string => `acct:${id}:0123456789ab`;
+const full = (id: string, over: Partial<ProviderAccountDef> = {}): ProviderAccountDef => providerDef({ passwordRef: refOf(id), ...PROVIDER_DAV, ...over });
+const KEYED = { LINKED_TOKEN_KEY: STRONG_KEY } as const;
+const OTHERS: readonly Family[] = ['other.mail.read', 'other.calendar.read', 'other.contacts.read'];
+
+describe('S5a: withSettings and the `providers` section', () => {
+  it('parseConfig knows neither: no login, no account, the three families off', () => {
+    const c = cfgOf(KEYED);
+    expect(c.icloudLogin).toBeNull();
+    expect(c.account).toBeNull();
+    for (const f of OTHERS) expect([c.flags[f], c.effective[f]]).toEqual([false, false]);
+  });
+
+  it('each family is on while an enabled account has that service; the category\'s CAP_*_READ and the sealing key are ceilings', () => {
+    const on = (env: Record<string, unknown>, accounts: Record<string, ProviderAccountDef>): boolean[] => {
+      const c = withSettings(cfgOf(env), provSnapshot(accounts));
+      return OTHERS.map((f) => c.effective[f]);
+    };
+    expect(on(KEYED, { aa: full('aa') })).toEqual([true, true, true]);
+    expect(on(KEYED, { aa: full('aa', { calendar: null, contacts: null }) })).toEqual([true, false, false]);
+    expect(on(KEYED, { aa: full('aa', { mail: null }) })).toEqual([false, true, true]);
+    expect(on(KEYED, { aa: full('aa', { enabled: false }) })).toEqual([false, false, false]);
+    expect(on({ ...KEYED, CAP_MAIL_READ: 'false' }, { aa: full('aa') })).toEqual([false, true, true]);
+    expect(on({ ...KEYED, CAP_CALENDAR_READ: 'false', CAP_CONTACTS_READ: 'false' }, { aa: full('aa') })).toEqual([true, false, false]);
+    expect(on({ LINKED_TOKEN_KEY: 'short' }, { aa: full('aa') })).toEqual([false, false, false]);
+    expect(withSettings(cfgOf({ LINKED_TOKEN_KEY: 'short' }), provSnapshot({ aa: full('aa') })).problems).toContain('linked_token_key_missing');
+  });
+
+  it('iCloud\'s own families, identity and lists do not move with provider accounts', () => {
+    const base = cfgOf(KEYED);
+    const c = withSettings(base, provSnapshot({ aa: full('aa') }));
+    for (const f of FAMILIES) if (!OTHERS.includes(f)) expect([c.flags[f], c.effective[f]], f).toEqual([base.flags[f], base.effective[f]]);
+    for (const k of ['mail', 'dav', 'selfAddresses', 'allowlist', 'calendarWriteShared', 'mailboxOverrides', 'hasApplePassword', 'icloudLogin'] as const) expect(c[k], k).toBe(base[k]);
+  });
+
+  it('the iCloud password on the panel: it is the login, and iCloud works without the Worker secret', () => {
+    const none = cfgOf({ ...KEYED, APPLE_APP_PASSWORD: undefined });
+    expect(none.problems).toContain('password_missing');
+    const c = withSettings(none, provSnapshot({}, { ref: refOf('icloud') }));
+    expect(c.icloudLogin).toBe(ICLOUD_PANEL_LOGIN);
+    expect(c.hasApplePassword).toBe(true);
+    expect(c.problems).not.toContain('password_missing');
+    for (const f of FAMILIES) expect(c.effective[f], f).toBe(c.flags[f]);
+    const noMail = withSettings(cfgOf({ ...KEYED, APPLE_APP_PASSWORD: undefined, MAIL_ADDRESS: 'not-an-address' }), provSnapshot({}, { ref: refOf('icloud') }));
+    expect([noMail.effective['mail.read'], noMail.effective['calendar.read']]).toEqual([false, true]);
+    // With both set, the panel's is the login all the same (never the Worker secret beside it).
+    expect(passwordLoginOf(withSettings(cfgOf(KEYED), provSnapshot({}, { ref: refOf('icloud') })))).toBe(ICLOUD_PANEL_LOGIN);
+  });
+
+  it('PANEL_SETTINGS off, an unreadable section and an unavailable store: the Worker secret, no provider account', () => {
+    const base = cfgOf(KEYED);
+    const stored = provSnapshot({ aa: full('aa') }, { ref: refOf('icloud') });
+    expect(withSettings(base, { ...stored, source: 'off' })).toBe(base);
+    const unreadable = withSettings(base, panelSnapshot(panelDoc({ extra: { providers: { minReader: 2, items: {} } } })));
+    const unavailable = withSettings(base, { rev: -1, doc: null, problems: [{ code: 'settings_unavailable' }], source: 'unavailable', view: ALL_FAIL_CLOSED_VIEW, at: 0 });
+    for (const c of [unreadable, unavailable]) {
+      expect(c.icloudLogin).toBeNull();
+      expect(c.hasApplePassword).toBe(true);
+      expect(passwordLoginOf(c)).toBeUndefined();
+      expect(accountConfig(c, 'aa')).toBeNull();
+      for (const f of OTHERS) expect(c.effective[f]).toBe(false);
+    }
+  });
+});
+
+describe('S5a: accountConfig, modelConfigOf, passwordLoginOf', () => {
+  const env = { ...KEYED, CALENDAR_WRITE_SHARED: 'k1.L3NoYXJlZC8', MAILBOX_OVERRIDES: '{"sent":"Sent Messages"}' };
+  const def = full('aa', { aliases: ['al@example.org'], user: 'alice-login@example.org', smtpUser: 'alice-smtp',
+    calendar: { root: 'https://dav.example.net/', hosts: ['dav2.example.net'], ops: { read: true, write: true }, shared: ['k1.L2FsaWNlL3RlYW0v'] },
+    mail: { ...providerDef().mail!, folders: { archive: 'Old' }, serverSavesSent: true } });
+
+  it('icloud is the request\'s Config itself, with and without provider accounts', () => {
+    const base = cfgOf(env);
+    expect(accountConfig(base, 'icloud')).toBe(base);
+    const c = withSettings(base, provSnapshot({ aa: def }));
+    expect(accountConfig(c, 'icloud')).toBe(c);
+    expect(modelConfigOf(c)).toBe(c);
+    expect(accountConfig(accountConfig(c, 'aa')!, 'icloud')).toBe(c);
+  });
+
+  it('a provider account: its own identity, lists, folders and families, and nothing of iCloud\'s', () => {
+    const c = withSettings(cfgOf(env), provSnapshot({ aa: def }));
+    const a = accountConfig(c, 'aa')!;
+    expect(a.mail).toEqual({ address: 'alice@example.org', imapUser: 'alice-login@example.org', smtpUser: 'alice-smtp', domain: 'example.org' });
+    expect(a.dav).toEqual({ user: 'alice-login@example.org' });
+    expect([...a.selfAddresses]).toEqual(['alice@example.org', 'al@example.org', 'alice-login@example.org']);
+    expect([...a.calendarWriteShared]).toEqual(['k1.L2FsaWNlL3RlYW0v']);
+    expect(a.mailboxOverrides).toEqual({ archive: 'Old' });
+    expect(a.imapMaxConnections).toBe(2);
+    expect(a.account).toMatchObject({ id: 'aa', serverSavesSent: true, login: { account: 'aa' } });
+    expect(a.icloudLogin).toBeNull();
+    expect(a.hasApplePassword).toBe(false);
+    expect(FAMILIES.filter((f) => a.effective[f])).toEqual(['mail.read', 'mail.write', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read', 'contacts.write']);
+    // Of the deployment, not of an account.
+    expect([a.hostname, a.timeZone, a.oauth, a.panel]).toEqual([c.hostname, c.timeZone, c.oauth, c.panel]);
+    // Nothing of iCloud's identity is left anywhere a category reads it.
+    const own = JSON.stringify([a.mail, a.dav, [...a.selfAddresses], [...a.calendarWriteShared], a.mailboxOverrides, a.account]);
+    expect(own).not.toMatch(/icloud|owner@|Sent Messages|L3NoYXJlZC8/);
+  });
+
+  it('is one object per request Config and account, leads back to the request\'s Config, and reads the same gateway model', () => {
+    const e = testEnv(env as Partial<Env>);
+    const c = withSettings(parseConfig(e), provSnapshot({ aa: def }));
+    const a = accountConfig(c, 'aa')!;
+    expect(accountConfig(c, 'aa')).toBe(a);
+    expect(accountConfig(a, 'aa')).toBe(a);
+    expect(modelConfigOf(a)).toBe(c);
+    expect(getGatewayConfigFor(e, a)).toBe(getGatewayConfigFor(e, c));
+    expect(Object.isFrozen(a)).toBe(true);
+  });
+
+  it('families: the account\'s switches under the deployment\'s; a switched-off account has none', () => {
+    const eff = (over: Partial<ProviderAccountDef>, e: Record<string, unknown> = KEYED): Family[] => {
+      const a = accountConfig(withSettings(cfgOf(e), provSnapshot({ aa: full('aa', over), bb: full('bb', { user: 'b@example.org', address: 'b@example.org' }) })), 'aa')!;
+      return FAMILIES.filter((f) => a.effective[f]);
+    };
+    expect(eff({ mail: { ...providerDef().mail!, ops: { read: true, write: false, send: false } }, calendar: null, contacts: null })).toEqual(['mail.read']);
+    expect(eff({ calendar: null, contacts: null }, { ...KEYED, CAP_MAIL_WRITE: 'false' })).toEqual(['mail.read', 'mail.send']);
+    expect(eff({ mail: null, contacts: null }, { ...KEYED, CAP_CALENDAR_WRITE: 'false' })).toEqual(['calendar.read']);
+    expect(eff({ enabled: false })).toEqual([]);
+  });
+
+  it('an address without a mail service still names the calendar\'s organizer; no address: no mail identity', () => {
+    const cfg = (over: Partial<ProviderAccountDef>) => accountConfig(withSettings(cfgOf(KEYED), provSnapshot({ aa: full('aa', { mail: null, ...over }) })), 'aa')!;
+    expect(cfg({}).mail).toMatchObject({ address: 'alice@example.org' });
+    expect(cfg({}).effective['mail.read']).toBe(false);
+    expect(cfg({ address: null, user: 'alice' }).mail).toBeNull();
+    expect([...cfg({ address: null, user: 'alice' }).selfAddresses]).toEqual([]);
+  });
+
+  it('unknown accounts, and a Google or Microsoft account, have none', async () => {
+    const c = withSettings(cfgOf(KEYED), panelSnapshot(panelDoc({ apps: await panelApps(), accounts: [panelAccount('work', 'ms')],
+      extra: { providers: { minReader: 1, items: { accounts: { aa: def }, icloudPassword: null } } } })));
+    for (const id of ['work', 'nobody', '', '__proto__', 'constructor']) expect(accountConfig(c, id), id).toBeNull();
+    expect(accountConfig(cfgOf(KEYED), 'aa')).toBeNull();
+  });
+
+  it('passwordLoginOf: the account\'s own login, never iCloud\'s', () => {
+    const c = withSettings(cfgOf(KEYED), provSnapshot({ aa: def }, { ref: refOf('icloud') }));
+    expect(passwordLoginOf(cfgOf(KEYED))).toBeUndefined();
+    expect(passwordLoginOf(c)).toBe(ICLOUD_PANEL_LOGIN);
+    expect(passwordLoginOf(accountConfig(c, 'aa')!)).toBe(accountConfig(c, 'aa')!.account!.login);
+  });
+
+  it('the login object is exactly providerOwner\'s (the one the password was sealed for), for both kinds', () => {
+    const apple = full('bb', { kind: 'icloud', address: 'b@icloud.com', user: 'b@icloud.com', mail: { ...providerDef().mail!, ...ICLOUD_SERVERS.mail },
+      calendar: { ...PROVIDER_DAV.calendar!, root: ICLOUD_SERVERS.calendar.root }, contacts: { ...PROVIDER_DAV.contacts!, root: ICLOUD_SERVERS.contacts.root } });
+    const c = withSettings(cfgOf(KEYED), provSnapshot({ aa: def, bb: apple }));
+    for (const [id, d] of [['aa', def], ['bb', apple]] as const) {
+      const login = accountConfig(c, id)!.account!.login;
+      expect(login, id).toEqual(providerOwner(id, d));
+      expect(endpointsText(login.endpoints), id).toBe(endpointsText(providerOwner(id, d).endpoints));
+    }
   });
 });

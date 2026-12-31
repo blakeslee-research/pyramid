@@ -10,8 +10,8 @@
 import { BridgeError } from '../../core/errors';
 import { strongEtag, strongEtagOrNull } from '../../core/etag';
 import type { DavHome } from './connector-io';
-import { pathFromHref, resolveResourcePath } from './href';
-import { hasResourceType, propOk, type DavResponse } from './multistatus';
+import { pathFromHref, resolveResourcePath, splitAbsoluteHref } from './href';
+import { hasResourceType, propHref, propOk, type DavResponse } from './multistatus';
 import { childrenNamed, el, NS, renderXml, type XmlNode } from './xml';
 
 export const CALENDAR_CONTENT_TYPE = 'text/calendar; charset=utf-8';
@@ -27,6 +27,14 @@ export const CALENDAR_PROPFIND_BODY: string = renderXml(el(NS.DAV, 'propfind', [
   el(NS.DAV, 'resourcetype'), el(NS.DAV, 'displayname'), el(NS.CS, 'getctag'), el(NS.CALDAV, 'supported-calendar-component-set'),
   el(NS.DAV, 'current-user-privilege-set'), el(NS.ICAL, 'calendar-color'), el(NS.ICAL, 'calendar-order'),
   el(NS.CS, 'invite'), el(NS.CS, 'publish-url'), el(NS.CS, 'shared-url'), el(NS.CS, 'source'),
+])]), PREFIXES);
+
+/** S5a: the same body asking {DAV:}owner as well, for a generic server (DavPreset.ownerMarksShared). iCloud keeps the body
+ *  above, byte for byte. */
+export const CALENDAR_OWNER_PROPFIND_BODY: string = renderXml(el(NS.DAV, 'propfind', [el(NS.DAV, 'prop', [
+  el(NS.DAV, 'resourcetype'), el(NS.DAV, 'displayname'), el(NS.CS, 'getctag'), el(NS.CALDAV, 'supported-calendar-component-set'),
+  el(NS.DAV, 'current-user-privilege-set'), el(NS.ICAL, 'calendar-color'), el(NS.ICAL, 'calendar-order'),
+  el(NS.CS, 'invite'), el(NS.CS, 'publish-url'), el(NS.CS, 'shared-url'), el(NS.CS, 'source'), el(NS.DAV, 'owner'),
 ])]), PREFIXES);
 
 /** Depth 0 PROPFIND body for one resource's {DAV:}getetag (event-etag, after a PUT answered without an ETag). */
@@ -105,10 +113,24 @@ function hrefInside(n: XmlNode | null, depth = 0): boolean {
 
 const COLOR_RE = /^#[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?$/;
 
+/** An href (or path) as two principals are compared: its path, percent-decoded where it decodes (so `%40` is `@`), with
+ *  no trailing slash. Only for the comparison; nothing is requested with it. */
+function principalKey(href: string): string {
+  const path = href.startsWith('/') ? href : splitAbsoluteHref(href)?.path ?? href;
+  let decoded = path;
+  try {
+    decoded = decodeURIComponent(path);
+  } catch {
+    decoded = path;
+  }
+  return decoded.endsWith('/') ? decoded.slice(0, -1) : decoded;
+}
+
 /** One multistatus response → a calendar entry, or null when it is not an event calendar (§9.4 "Keep a collection only
  *  if": a valid href inside the home, the calendar resource type, not a scheduling inbox or outbox or a notification
- *  collection, VEVENT among the supported components when they are listed). */
-export function toCalendarEntry(home: DavHome, r: DavResponse): CalendarEntry | null {
+ *  collection, VEVENT among the supported components when they are listed). `ownerMarks` (S5a, generic servers): a calendar
+ *  whose {DAV:}owner is answered and is not the account's own principal is shared too. */
+export function toCalendarEntry(home: DavHome, r: DavResponse, ownerMarks = false): CalendarEntry | null {
   let path: string;
   try {
     path = pathFromHref(home, r.href);
@@ -135,6 +157,10 @@ export function toCalendarEntry(home: DavHome, r: DavResponse): CalendarEntry | 
   // collection (plain calendars, inbox, outbox, Reminders). It is the address the calendar would have if it were
   // published, not evidence that it is. Treating it as sharing made every calendar look shared (no default, all refused).
   for (const p of [CS('publish-url'), CS('shared-url'), CS('source')]) if (hrefInside(propOk(r, p))) sharedByProps = true;
+  if (ownerMarks) {
+    const owner = propHref(propOk(r, D('owner')));
+    if (owner !== null && principalKey(owner) !== principalKey(home.principalPath)) sharedByProps = true;
+  }
 
   const dn = propOk(r, D('displayname'))?.text.trim() ?? '';
   const seg = path.slice(0, -1).split('/').pop() ?? '';

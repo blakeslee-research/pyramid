@@ -56,11 +56,11 @@ export interface LinkedAccountView {
 }
 
 /**
- * The sections of the owner panel (nine). Adding a page: a new id here, one entry in OWNER_SECTIONS (layout.ts), a page
+ * The sections of the owner panel (eleven). Adding a page: a new id here, one entry in OWNER_SECTIONS (layout.ts), a page
  * module. The account editor (/owner/account), the tool and preset editors (/owner/tool, /owner/preset) and the confirm page
  * of a change are shown under the section they belong to.
  */
-export type OwnerSection = 'overview' | 'accounts' | 'apps' | 'policy' | 'tools' | 'mail-filter' | 'changes' | 'activity' | 'security';
+export type OwnerSection = 'overview' | 'accounts' | 'apps' | 'policy' | 'tools' | 'web-tools' | 'mail-filter' | 'settings' | 'changes' | 'activity' | 'security';
 
 /**
  * Whether the mail filter hides anything of one account's mail: 'on' (it does), 'off' (no filter applies), 'unreadable' (the
@@ -369,6 +369,8 @@ export interface AccountsManageView {
    * account that exists): which account, what kind, and whether the sign-in allows more than the switches asked for.
    */
   signedIn?: { account: string; kind: 'personal' | 'organisation' | null; extra: boolean } | null;
+  /** S5a: the accounts at other providers; absent: not shown. */
+  providers?: ProviderManageView;
 }
 
 export interface AccountEditView extends OwnerFrame {
@@ -379,6 +381,11 @@ export interface AccountEditView extends OwnerFrame {
   apps: readonly { id: string; label: string; provider: ProviderKind; secretStored: boolean | null }[] | null;
   /** icloud mode: the iCloud switches. */
   icloud?: ICloudSwitchesView | null;
+  /** S5a, icloud mode: which app-specific password is in use; null: the settings could not be read; absent: not shown. */
+  icloudPassword?: ICloudPasswordView | null;
+  /** S5b, icloud mode: the address, sign-in names, folders and connection count; null: the settings could not be read;
+   *  absent: not shown. */
+  icloudBasics?: ICloudBasicsView | null;
   /** The quota actions a daily limit can be set for, in display order. */
   capActions: readonly string[];
   /** The deployment secret LINKED_TOKEN_KEY is missing or too weak (no sign-in can be stored): the page says so. */
@@ -471,9 +478,19 @@ export interface PlanView extends OwnerFrame {
    */
   unlisted?: number;
   /** The change removes an account: the page says the clean-up step that follows and what it deletes. Absent or null: not one. */
-  removal?: { provider: ProviderKind | null } | null;
+  removal?: { provider: ProviderKind | null; password?: boolean } | null;
   /** S3: a tool or preset change: what Claude will see afterwards (the planned state). Absent or null: not a tools change. */
   preview?: ToolPlanPreview | null;
+  /** S4: a web tool change: what will be sent where and what Claude will read (the planned state). Absent or null: not one. */
+  web?: WebPlanPreview | null;
+  /** S4: the label of the field that asks for a secret again (absent: 'Client secret'). */
+  secretLabel?: string;
+  /** S5a: a change to a password account or the iCloud password: where the password goes and what Claude may do. */
+  provider?: ProviderPlanPreview | null;
+  /** S5b: the change restores a settings file: the page is the restore check page (./restore), always with the passkey. */
+  restore?: RestorePlanView;
+  /** S5b: the file's canonical text, posted again on confirm (then the form is multipart, to the restore apply route). */
+  file?: string;
 }
 
 /** A change that cannot be made: the reasons in plain words. */
@@ -487,6 +504,8 @@ export interface RemoveCleanupView extends OwnerFrame {
   provider: ProviderKind | null;
   /** The app the account signed in through (posted with the clean-up so a Google sign-in can be withdrawn); null: unknown. */
   app: string | null;
+  /** S5a: the account signed in with a password (an account at another provider), not through an app. */
+  password?: boolean;
   /** null: the clean-up has not run yet (the page offers it). */
   result: null | {
     /** Rows deleted per kind. */
@@ -741,6 +760,8 @@ export interface MailFilterTestView {
 }
 
 export interface MailFilterPageView extends OwnerFrame {
+  /** S5a: the mail accounts at other providers (labels), and those among them no filter applies to. Absent: none exists. */
+  providerMail?: { accounts: readonly string[]; unfiltered: readonly string[] };
   /**
    * The state of the mail filter itself: 'none': no filter is stored (Claude sees all mail it may read); 'stored': a readable
    * filter is stored; 'unreadable': one is stored but cannot be applied (Claude reads no mail); 'unavailable': the settings
@@ -804,3 +825,402 @@ export interface MailFilterPageView extends OwnerFrame {
 // and the answer of POST /owner/mail-filter/test (fields account, from, subject, text). Its changes are settings forms
 // (edits mf-rule-add, mf-rule-remove, mf-mode, mf-category, mf-ai, mf-own, mf-defaults, mf-global, mf-off; fields in
 // src/auth/mail-filter-form.ts).
+
+// ---------------------------------------------------------------------------------------------
+// S4: web tools (the Web tools page, the editor, the test box, the confirm page's preview)
+//
+// Every string the owner typed (a name, a description, an address, a header) and everything a web service answered is
+// untrusted text to the renderer. A stored key is in NO view: only whether one is stored.
+
+/** Whether the key a web tool sends is stored: 'none' = the tool sends no key. */
+export type WebKeyState = 'none' | 'stored' | 'missing' | 'unavailable';
+
+export interface WebToolRowView {
+  id: string;
+  name: string;
+  description: string;
+  host: string;
+  method: string;
+  effect: 'read' | 'change';
+  enabled: boolean;
+  /** Calls charged today (null: the counters could not be read). */
+  used: number | null;
+  /** The tool's own daily limit (null: none). */
+  limit: number | null;
+  key: WebKeyState;
+}
+
+export interface WebToolsPageView extends OwnerFrame {
+  /** null: the settings could not be read. */
+  tools: readonly WebToolRowView[] | null;
+  /** The stored web tool settings cannot be read: no web tool is listed to Claude. */
+  failClosed: boolean;
+  problems: readonly string[];
+  settingsOff: boolean;
+  /** Stored tools this version switched off (they can be removed here). */
+  dropped: readonly { id: string; name: string }[];
+  /** Today's calls of all web tools together and the limit on them (null: unknown / no limit). */
+  totalUsed: number | null;
+  totalLimit: number | null;
+  /** LINKED_TOKEN_KEY is missing or too weak, so no key can be stored. */
+  tokenKeyMissing?: boolean;
+}
+
+/** One row of the editor: what Claude may put at one placeholder. Text fields as typed. */
+export interface WebArgRowView {
+  key: string;
+  type: 'text' | 'choice' | 'integer' | 'number' | 'boolean';
+  required: boolean;
+  /** A placeholder in the address path is always required. */
+  requiredFixed: boolean;
+  description: string;
+  maxLength: string;
+  format: string;
+  /** One per line. */
+  choices: string;
+  min: string;
+  max: string;
+}
+
+/** The editor's fields, as strings exactly as the form holds them. */
+export interface WebToolFormView {
+  id: string;
+  isNew: boolean;
+  name: string;
+  description: string;
+  method: string;
+  /** 'read' | 'change'; '' = the method's usual choice. */
+  effect: string;
+  url: string;
+  body: string;
+  headers: readonly { name: string; value: string }[];
+  args: readonly WebArgRowView[];
+  authKind: string;
+  authUsername: string;
+  authHeader: string;
+  authQuery: string;
+  dailyLimit: string;
+  perMinute: string;
+  maxChars: string;
+  enabled: boolean;
+}
+
+/** The answer of one test run, for the owner only. */
+export interface WebTestResultView {
+  /** 'answer': the service answered; 'refused': the call was not made or got no usable answer. */
+  outcome: 'answer' | 'refused';
+  /** The HTTP status (null when there is none). */
+  status: number | null;
+  ms: number;
+  /** A plain sentence (what happened). */
+  headline: string;
+  /** The answer as Claude would get it (the result's JSON text), or ''. */
+  answer: string;
+}
+
+export interface WebToolEditView extends OwnerFrame {
+  /** null: the tool is unknown or the settings could not be read. */
+  form: WebToolFormView | null;
+  key: WebKeyState;
+  /** Problems by form field (see src/auth/web-tools-form.ts WEB_FIELDS); shown beside the field. */
+  errors: Readonly<Record<string, readonly string[]>>;
+  /** Reasons that belong to no one field; shown above the form. */
+  reasons: readonly string[];
+  /** A refused or incomplete form shown again with what was typed. */
+  refused: boolean;
+  failClosed: boolean;
+  problems: readonly string[];
+  settingsOff: boolean;
+  /** The SAVED tool as the test box runs it; null for a new tool (nothing to test yet). */
+  test: WebTestView | null;
+  /** LINKED_TOKEN_KEY is missing or too weak, so no key can be stored. */
+  tokenKeyMissing?: boolean;
+}
+
+export interface WebTestView {
+  id: string;
+  name: string;
+  host: string;
+  enabled: boolean;
+  effect: 'read' | 'change';
+  args: readonly { key: string; type: WebArgRowView['type']; required: boolean; description: string; choices: readonly string[]; value: string }[];
+  result: WebTestResultView | null;
+  reasons: readonly string[];
+}
+
+/** What the confirm page of a web tool change shows beside the lines. */
+export interface WebPlanPreview {
+  heading: string;
+  note: string;
+  /** null: the change removes the tool or cannot be previewed. */
+  request: null | {
+    host: string;
+    method: string;
+    /** The whole address as a template, with {placeholders}; never a key. */
+    address: string;
+    /** 'Name: value' lines of the fixed headers. */
+    headers: readonly string[];
+    body: string | null;
+    /** How the key is sent, in words. */
+    auth: string;
+    /** What happens to the key with this change, in words ('' = nothing to say). */
+    keyNote: string;
+    enabled: boolean;
+    limits: string;
+  };
+  claude: ToolPreviewView | null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// S5a: accounts at other providers (GET /owner/provider-account) and the iCloud password. A password is in no view: only
+// whether one is stored and since when.
+
+/** The ready-made choices of the first step (src/auth/provider-form.ts PROVIDER_CHOICES). */
+export type ProviderChoiceKey = 'fastmail' | 'mailbox' | 'yahoo' | 'icloud' | 'other';
+
+/** What the account form holds: what the owner typed or what is stored. Never a password. */
+export interface ProviderFormView {
+  /** '' while the account is new. */
+  id: string;
+  isNew: boolean;
+  choice: ProviderChoiceKey;
+  /** 'icloud': the servers are Apple's and are not offered as fields. */
+  kind: 'standard' | 'icloud';
+  label: string;
+  tag: 'personal' | 'work';
+  address: string;
+  /** Further own addresses, separated by spaces. */
+  aliases: string;
+  user: string;
+  smtpUser: string;
+  mail: boolean;
+  calendar: boolean;
+  contacts: boolean;
+  imapHost: string;
+  smtpHost: string;
+  smtpPort: '465' | '587';
+  serverSavesSent: boolean;
+  calendarRoot: string;
+  calendarHosts: string;
+  contactsRoot: string;
+  contactsHosts: string;
+}
+
+/** One server a password goes to. */
+export interface ProviderServerView { what: string; host: string }
+
+/** The switches of a password account; null: the account does not have that service. */
+export interface ProviderSwitchesView {
+  enabled: boolean;
+  readOnly: boolean;
+  draftOnly: boolean;
+  mail: { read: boolean; write: boolean; send: boolean } | null;
+  calendar: { read: boolean; write: boolean } | null;
+  contacts: { read: boolean; write: boolean } | null;
+}
+
+/** One account at another provider as the Accounts page shows it. */
+export interface ProviderAccountSummaryView {
+  id: string;
+  label: string;
+  kind: 'standard' | 'icloud';
+  switches: ProviderSwitchesView;
+  /** Whether its password is stored. */
+  password: SecretStateView;
+  servers: readonly ProviderServerView[];
+}
+
+/** The same with everything its own page shows. */
+export interface ProviderAccountView extends ProviderAccountSummaryView {
+  /** The account's own send allowlist; null: none of its own. */
+  allowlist: readonly string[] | null;
+  caps: Readonly<Record<string, number>>;
+  /** Calendar ids, shared by others, that Claude may change. */
+  shared: readonly string[];
+  /** The folders the owner chose, by role. */
+  folders: Readonly<Record<string, string>>;
+  /** The address book the owner chose; null: found by itself. */
+  book: string | null;
+  /** Whether the mail filter applies to it; null: it has no mail. */
+  mailFilter: MailFilterStateView | null;
+}
+
+/** The Accounts page's part about accounts at other providers. */
+export interface ProviderManageView {
+  /** null: the settings could not be read. */
+  accounts: readonly ProviderAccountSummaryView[] | null;
+  /** Stored accounts this version cannot apply (they can be removed). */
+  dropped: readonly string[];
+  /** Account ids that are no longer in the settings but still have a stored password; null: unknown. */
+  passwordLeftovers: readonly string[] | null;
+  /** Problems of the stored accounts in plain words. */
+  problems: readonly string[];
+}
+
+/** Which password iCloud uses now. */
+export interface ICloudPasswordView {
+  /** 'panel': the one stored here; 'deployment': the Worker secret; 'none': neither. */
+  source: 'panel' | 'deployment' | 'none';
+  /** The stored panel password; only with source 'panel'. */
+  stored: SecretStateView | null;
+  /** The deployment also has its own secret (so taking the panel's back leaves iCloud working). */
+  deploymentHasOne: boolean;
+}
+
+export type ProviderServiceName = 'imap' | 'smtp' | 'caldav' | 'carddav';
+
+/** What the connection check found for one service. */
+export interface ProviderServiceCheckView {
+  service: ProviderServiceName;
+  ok: boolean;
+  ms: number;
+  folders: readonly { name: string; role: string | null; view: boolean }[] | null;
+  calendars: readonly { name: string; id: string; shared: boolean; readOnly: boolean }[] | null;
+  books: readonly { path: string; name: string; chosen: boolean }[] | null;
+  /** Why it failed, in plain words; null when it worked. */
+  problem: string | null;
+}
+
+export interface ProviderCheckView {
+  services: readonly ProviderServiceCheckView[];
+  /** Why the check could not be run at all. */
+  reasons: readonly string[];
+}
+
+export interface ProviderPageView extends OwnerFrame {
+  /** 'choose': the ready-made choices; 'new': the form of a new account; 'edit': one stored account. */
+  mode: 'choose' | 'new' | 'edit';
+  /** null in mode 'choose', and when the account could not be read or does not exist. */
+  form: ProviderFormView | null;
+  account: ProviderAccountView | null;
+  check: ProviderCheckView | null;
+  /** Why the form that was just sent is refused; empty: nothing was refused. */
+  reasons: readonly string[];
+  capActions: readonly string[];
+  problems: readonly string[];
+  settingsOff: boolean;
+  tokenKeyMissing?: boolean;
+}
+
+/** The confirm page's part about a password: where it goes, what Claude may do, which mail filter applies. */
+export interface ProviderPlanPreview {
+  heading: string;
+  note: string;
+  /** null: this change sends no password anywhere new (nothing to say). */
+  servers: readonly ProviderServerView[] | null;
+  /** The sentence above the servers. */
+  serversLead: string;
+  /** What Claude may do with the account, one sentence each. */
+  may: readonly string[];
+  /** The mail filter of this account; null: no mail. */
+  filter: 'on' | 'off' | 'unreadable' | 'unavailable' | null;
+  /** The account has mail filter settings of its own (else those for all accounts apply). */
+  filterOwn?: boolean;
+  /** Further plain warnings. */
+  warnings: readonly string[];
+}
+
+// ---------------------------------------------------------------------------------------------
+// S5b: the Settings page (GET /owner/settings), the iCloud page's addresses, folders and connections, and the restore check
+// page. No password, key, sign-in or secret name is in any of these views.
+
+/** Something that has no password, key or sign-in: the sentence, and the panel page where it is typed. */
+export interface NeedView { text: string; href: string }
+
+/** One of the seven switches for every account. */
+export interface SettingsSwitchView {
+  /** 'mail.read', 'mail.write', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read' or 'contacts.write'. */
+  key: string;
+  label: string;
+  /** What applies now. */
+  on: boolean;
+  /** The config file holds it off (its CAP_ variable is there and is not "true"): the panel cannot switch it on. */
+  held: boolean;
+  /** What the panel has stored; null: nothing, the config file's value applies. */
+  onPanel: boolean | null;
+  /** The config file's variable: "true", anything else, or not there. */
+  file: 'on' | 'off' | 'absent';
+}
+
+/** One variable of the config file, its value beside the panel's. */
+export interface SettingsFileRowView {
+  variable: string;
+  /** What it is, in the owner's words. */
+  what: string;
+  /** The value in the config file; null: the file does not set it. */
+  file: string | null;
+  /** The value the panel has; null: the panel has none. */
+  panel: string | null;
+  differs: boolean;
+  /** 'copy': the panel's value counts instead; 'limit': a limit on top of the panel's; 'file': only the file can set it. */
+  fate: 'copy' | 'limit' | 'file';
+  /** One line: why it stays, or which of the two wins. */
+  why: string;
+}
+
+export interface SettingsPageView extends OwnerFrame {
+  /** 'off': panel settings are switched off (PANEL_SETTINGS=off); 'unavailable': the stored settings cannot be read. */
+  state: 'ok' | 'off' | 'unavailable';
+  /** Settings problems in plain words. */
+  problems: readonly string[];
+  /** Why an uploaded file (or a form of this page) was refused; absent or empty: nothing was refused. */
+  reasons?: readonly string[];
+  timeZone: { value: string; onPanel: boolean; file: string; choices: readonly string[] };
+  switches: readonly SettingsSwitchView[];
+  /** How much of what the config file supplies is on the panel already. */
+  moved: 'none' | 'some' | 'all';
+  fileRows: readonly SettingsFileRowView[];
+  /** null: it could not be worked out. */
+  needs: readonly NeedView[] | null;
+  /** notInFile: what a download does not hold because it still comes from the config file; leftOut: stored entries this
+   *  version could not use and therefore leaves out. */
+  download: { notInFile: readonly string[]; leftOut: readonly string[] };
+}
+
+/** The address Claude sends from, the sign-in names (null: the address) and further own addresses of iCloud. */
+export interface ICloudIdentityView {
+  address: string;
+  mailUser: string | null;
+  calendarUser: string | null;
+  aliases: readonly string[];
+}
+
+/** The iCloud page's three boxes: what applies (`value`), whether the panel has it, and the config file's value. */
+export interface ICloudBasicsView {
+  identity: { value: ICloudIdentityView | null; onPanel: boolean; file: ICloudIdentityView | null };
+  /** Folder names by role; a role that is absent is found by itself. */
+  folders: { value: Readonly<Record<string, string>>; onPanel: boolean; file: Readonly<Record<string, string>> };
+  connections: { value: number; onPanel: boolean; file: number };
+  /** What the last connection check found; null: none was run. */
+  check: ProviderCheckView | null;
+  /** Why the form that was just sent is refused; empty: nothing was refused. */
+  reasons: readonly string[];
+  /** A refused form: what was typed, by form field name (address, mailUser, calendarUser, aliases, folder.<role>,
+   *  connections), shown again instead of what applies. Absent: nothing was refused. */
+  typed?: Readonly<Record<string, string>>;
+}
+
+/** One part (settings section) of a restore, with every line it changes. */
+export interface RestorePartView {
+  name: string;
+  title: string;
+  /** The passkey classifier's own verdict on this part alone. */
+  verdict: 'widen' | 'narrow';
+  lines: readonly ChangeLineView[];
+}
+
+/** What the restore check page shows (src/auth/restore-view.ts). */
+export interface RestorePlanView {
+  /** As the file says it: when it was made, where, and at which change. */
+  made: { at: number | null; hostname: string | null; revision: number | null };
+  /** 'own': made by this Pyramid and not changed since; 'other': not; 'unknown': it cannot be told here. */
+  mark: 'own' | 'other' | 'unknown';
+  looser: readonly PlanWarning[];
+  tighter: readonly PlanWarning[];
+  needs: readonly NeedView[];
+  /** Stored secrets and sign-ins that entries of the file will use. */
+  usesStored: readonly string[];
+  /** What the file does not speak for, which stays as it is. */
+  kept: readonly string[];
+  parts: readonly RestorePartView[];
+}

@@ -237,8 +237,11 @@ export async function mailDraft(ctx: MailCallContext, conn: CheckedMailConnector
  * yes and the daily send cap's; it is then re-checked against the policy, recorded as this call's outbound decision and
  * submitted; a confirmed send gets a best-effort Sent copy. Otherwise the message is saved as a draft (the Bcc header kept,
  * the same Message-ID and Date as the send form, because the call context composes both with one uuid and clock).
+ * `o.serverSavesSent` (S5a, an IMAP account the owner says files its own Sent copy): no second copy is saved, and the result
+ * says the copy is there. It is read only after a confirmed send, so nothing else of the call differs.
  */
-export async function mailSend(ctx: MailCallContext, conn: CheckedMailConnector, req: MailComposeArgs, rest?: MailRestBinding): Promise<SendResult> {
+export async function mailSend(ctx: MailCallContext, conn: CheckedMailConnector, req: MailComposeArgs, rest?: MailRestBinding,
+  o: { readonly serverSavesSent?: boolean } = {}): Promise<SendResult> {
   const policy = ctx.policy;
   // iCloud: the session's folder view. A REST account has no session view to load (S2).
   if (rest === undefined) await conn.listContainers({ counts: false });
@@ -268,7 +271,8 @@ export async function mailSend(ctx: MailCallContext, conn: CheckedMailConnector,
     ctx.log.line({ level: 'info', event: 'upstream', upstream: rest === undefined ? 'smtp' : rest.upstream, reason: 'sent', count: recipients.length });
     // The provider files a server-side Sent copy itself: true when its answer confirmed the sent message (Gmail), null
     // when it only accepted it (Graph's 202).
-    const sentCopySaved = rest !== undefined && rest.sentCopy === 'server' ? (confirmed ? true : null) : await saveSentCopy(ctx, conn, sendForm);
+    const sentCopySaved = rest !== undefined && rest.sentCopy === 'server' ? (confirmed ? true : null)
+      : rest === undefined && o.serverSavesSent === true ? true : await saveSentCopy(ctx, conn, sendForm);
     return { disposition: 'sent', gate: { decision: 'send', recipients }, messageIdHeader: sendForm.messageIdHeader, draftId: null, sentCopySaved };
   }
   // Saved as a draft instead of sent (the Bcc header is kept so the owner sees every intended recipient).

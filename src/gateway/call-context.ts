@@ -166,7 +166,7 @@ import {
 } from '../categories/mail/dto';
 import { composeMessage } from '../protocols/mime/compose';
 import { cacheDeleteFor, cacheGetFor, cachePutFor, LEGACY_ACCOUNT } from './account-state';
-import { icloudSessionAccount, type SessionAccount } from './accounts';
+import { sessionAccountOf, type SessionAccount } from './accounts';
 import { chargeQuota, quotaAllows as quotaAllowsFor } from './quotas';
 import { type AccountCachePort, createConnectorHandles, type ConnectorInstance } from './handles';
 import { endMailFilter, mailConnectorFor } from './mail-filter/enforce';
@@ -189,6 +189,9 @@ export interface MailCallSpec {
   /** The binding's effective policy the facade resolved (writePolicy()); required for a write call, absent for a read
    *  call (reads never consult policy). */
   readonly policy?: CallPolicy;
+  /** S5a: the IMAP account the call acts in; absent = `icloud`. The deps must be that account's own (accountDeps in
+   *  ./accounts): a call whose account is not the one its Config stands for is refused before any I/O. */
+  readonly account?: string;
 }
 
 /** A category operation: it receives the call context and the checked connector and returns the tool's result. */
@@ -204,6 +207,9 @@ const gateMismatch = (): BridgeError => internal('gate_mismatch');
  * Runs one mail tool call: `fn` with the call context and the checked connector, inside the call's one IMAP session (see
  * the header). Errors of the session layer, of the context and of `fn` propagate unchanged; what a connector throws is
  * sanitized first.
+ *
+ * S5a: the same call for an account at another provider (`spec.account`, with that account's deps): its session, its binding,
+ * its connector, its own address, its quotas and breaker, and the owner's mail filter for ITS id, applied at the same one place.
  */
 export async function runMailCall<T>(deps: AppDeps, sctx: ServiceContext, spec: MailCallSpec, fn: MailOperation<T>): Promise<T> {
   const tool = spec.tool;
@@ -211,13 +217,20 @@ export async function runMailCall<T>(deps: AppDeps, sctx: ServiceContext, spec: 
   if (typeof tool !== 'string' || (kind !== 'read' && kind !== 'write') || typeof fn !== 'function') throw new BridgeError('internal');
   const policy = spec.policy;
   if (kind === 'write' && (typeof policy !== 'object' || policy === null)) throw internal('policy_unavailable');
-  const account = icloudSessionAccount(deps);
+  const id = spec.account ?? LEGACY_ACCOUNT;
+  // One Config is one account: acting in one with another's identity or credential must be impossible, so it is checked here,
+  // at the one door, and not left to the callers.
+  if ((deps.cfg.account?.id ?? LEGACY_ACCOUNT) !== id) {
+    sctx.log.error('internal_error', { cid: sctx.correlationId, tool, reason: 'account_mismatch' });
+    throw new BridgeError('internal');
+  }
+  const account = sessionAccountOf(deps, id);
   if (account === null) {
     // The old service's answer at its point: the session refuses a missing account with a bare `disabled` (a read session
     // checks its deadline first) before any network or storage call; the callback is never reached.
     return withImapSession(deps, sctx, null, kind, async (): Promise<T> => { throw new BridgeError('internal'); });
   }
-  const w = wiring(deps, sctx, tool);
+  const w = wiring(deps, sctx, tool, id);
   return withImapSession(deps, sctx, account, kind, (s) => runAttempt(deps, sctx, { tool, kind, policy, account, w, fn }, s.imap));
 }
 
@@ -266,7 +279,7 @@ function ownData(o: object, key: string): unknown {
   return d === undefined || !hasOwn(d, 'value') ? ABSENT : (d.value as unknown);
 }
 
-function wiring(deps: AppDeps, sctx: ServiceContext, tool: string): Wiring {
+function wiring(deps: AppDeps, sctx: ServiceContext, tool: string, account: string): Wiring {
   const fail = (reason: string, f: LogFields = {}): never => {
     sctx.log.error('internal_error', { cid: sctx.correlationId, tool, reason, ...f });
     throw new BridgeError('internal');
@@ -274,7 +287,7 @@ function wiring(deps: AppDeps, sctx: ServiceContext, tool: string): Wiring {
   let gwAccount: GatewayAccount | undefined;
   let binding: GatewayBinding | undefined;
   try {
-    gwAccount = getGatewayConfigFor(deps.env, deps.cfg).accounts.find((a) => a.id === LEGACY_ACCOUNT);
+    gwAccount = getGatewayConfigFor(deps.env, deps.cfg).accounts.find((a) => a.id === account);
     binding = gwAccount?.services.mail;
   } catch {
     gwAccount = undefined;
@@ -434,7 +447,8 @@ async function runAttempt<T>(deps: AppDeps, sctx: ServiceContext, a: AttemptInpu
   }
 }
 
-/** The requireFamily address: the configured mail address, normalized (null when mail is not configured). */
+/** The requireFamily address: the mail address of the call's Config (S5a: the account's own), normalized (null when there is
+ *  none). */
 function mailAddress(deps: AppDeps): string | null {
   const mail = deps.cfg.mail;
   return mail === null ? null : normalizeAddress(mail.address);

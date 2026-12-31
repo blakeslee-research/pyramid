@@ -252,8 +252,9 @@ describe('wrangler.jsonc (SEC-40, SEC-31, U-10)', () => {
     } as unknown as Env;
     const cfg = parseConfig(env);
     expect(cfg.problems).toEqual([]);
-    // Every iCloud family; the Google and Microsoft families stay off (only panel accounts turn them on, withSettings).
-    for (const f of FAMILIES) expect(cfg.effective[f], f).toBe(!f.startsWith('m365.') && !f.startsWith('gmail.'));
+    // Every iCloud family; the Google, Microsoft and other-provider families stay off (only panel accounts turn them on,
+    // withSettings).
+    for (const f of FAMILIES) expect(cfg.effective[f], f).toBe(!f.startsWith('m365.') && !f.startsWith('gmail.') && !f.startsWith('other.'));
     expect([...cfg.allowlist]).toEqual([]);
     expect(decideRecipients(cfg, ['owner@icloud.com']).decision).toBe('draft');
     expect(decideRecipients(cfg, ['someone@icloud.com']).decision).toBe('draft');

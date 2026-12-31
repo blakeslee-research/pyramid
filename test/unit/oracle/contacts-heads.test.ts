@@ -253,15 +253,25 @@ const CONTACTS_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   // withSettings, ids.ts the mail account kinds list, secrets.ts the panel app secrets: all additions, the copies call none of them and
   // every environment-only answer they use is unchanged (the calendar and contacts comparison suites run on the same tree and pass).
   'src/config/binding-policy.ts': '2bdee0e8d3da1d828eadb97b7359d6f2d34e51b605ae1de5b4083d5bf8840553',
-  'src/config/connectors.ts': '48c709cd2c75896f2c6bdc65b281aa802817f3c32de6904892c2e465d2d6883c',
-  'src/config/load.ts': '25cab9c1d4e938c434e359172b801b42f9a5dde504fafa46bd6bbb00db7574cb',
+  // S5a (2026-12-31): one optional settings key of `carddav` (book); the copies bind no generic connector.
+  'src/config/connectors.ts': '61c93b1d098477954309ce0a3c4ab6e7f081a9a2d35f0791ee967750128f4c83',
+  // S4 (2026-12-31): the owner-host rule (checkOwnerHost, checkOwnerUrl) moved verbatim to src/core/owner-host.ts, which load.ts
+  // imports and re-exports (web tools use the rule too); no behaviour the copies call changed.
+  // S5a (2026-12-31): the overlay of accounts at other providers, and getGatewayConfigFor reads a scoped Config's model (an unscoped
+  // Config, as the copies hold, is itself); without stored providers the model is built as before.
+  'src/config/load.ts': '1812c3bc0fea7dcb961cea94ca846f7fbdd8fc0b335b42e35b9a878d4ba6eb6c',
   'src/config/pyramid.config.ts': '34e9eeb3b98f8ffbf4d047e6c3cd362c1a815878152400be61e31c93ce24882b',
   'src/config/schema.ts': 'b4e60f7e830969d35623c084a2b04457bd89d736d92af3239416630ba73225aa',
   'src/core/address.ts': 'a6d9c4dd952c4395fc52692422b5115b09a53e344c862fc51e5668ad37873cea',
   // S2 fix pass (A-3): a CALENDAR_WRITE_SHARED that is present but blank is now a legacy ceiling of nobody (legacyCeilings only);
   // calendarWriteShared, which the copies' world reads, is built exactly as before.
   // F1: changed in one comment only (what PANEL_SETTINGS=off keeps); every line of code is the same.
-  'src/core/config.ts': 'c4582d3784e274f479993a38d185fed1af1e6f54c1530d812bcec1a1b23ab106',
+  // S5a (2026-12-31): three more families (off without a stored `providers` section), two new fields (null from parseConfig) and the
+  // per-account scoped Config, which the copies never ask for; every value they read is built as before.
+  // S5b (2026-12-31): two new Config members (icloudIdentity null from parseConfig, switchVars), applyBasics, fileBasicsOf,
+  // icloudUserOf and configVarsOf; parseConfig's identity and effective derivation moved into two helpers it shares with
+  // applyBasics. Every value the copies read is built as before (config equivalence and the equivalence golden).
+  'src/core/config.ts': '1ebe6a238a309b5bffbde52f1394842209fa432cfcdc9e79a72085363e584d2c',
   'src/core/content.ts': 'c520ced6e58ec853a64882e0b9d27789a21104f03d295d103a53677703b1ede7',
   'src/core/crypto.ts': '2938e15652e87d3a89756388fab42aa4574144f18676cf2eaf68a46198699224',
   'src/core/errors.ts': '2f0f5a04c72e78cb5e5ccd08af27d1594b1dceebb42e60bbf580271484cc3388',
@@ -272,9 +282,20 @@ const CONTACTS_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   'src/core/intrinsics.ts': 'eeeae89224b3f81eeed8a0a41e3f3390606d15450e17d5ac9188f1b0e5d255b7',
   'src/core/limits.ts': 'd952165218db3b536fa348b480ecc38a3ad517c3f3e2d3e1872253f1b1854d6b',
   'src/core/link-render.ts': '1f98b6a83e824cdd914e92bfae6a79480c897fe1702965c69aaf021cfc0da716',
+  // S4: new in the closure (through load.ts): the moved owner-host rule, plus the web tools' own host and header checks, which
+  // the copies never call.
+  // S5a (2026-12-31): the provider host and address rules added at the end; git diff showed only additions.
+  // S5a review fixes (2026-12-31): inside the S5a additions only (git diff against HEAD still shows only additions here).
+  'src/core/owner-host.ts': '3ac3b7c2ba1ac09e4de2d69a9fe8eadb0a7d83180cacc29e6743b3294dd5471e',
   'src/core/policy.ts': '36b96758868593cc2579bf98cea60de15fa3e5acc61961a0c5a539cb3c16c972',
+  // S5a: new in the closure (through config.ts and secrets.ts): the types and pure rules of an account's servers; no I/O.
+  'src/core/provider-endpoints.ts': '27f09d4c90376d29a536eed52a59da6b480c099b9a7c223e518cf603982198b3',
   'src/core/retry.ts': '99da63362201bbab36fdc2e0685d6cbd3bc8e39e369bdcba21b349b7965c9c73',
-  'src/core/secrets.ts': '77872a8aaed52b4a7429e1b0eec1721cd2d715458a4411e1d6881266a3a8e626',
+  // S4: the web tool key functions (webKeyRefOf, sealWebToolKey, webToolKey) added at the end; git diff showed only additions.
+  // S5a (2026-12-31): the account password functions added at the end; git diff showed only additions.
+  // S5a review fixes (2026-12-31): inside the S5a additions only (git diff against HEAD still shows only additions here).
+  // S5b (2026-12-31): settingsFileMark added at the end; git diff shows only additions.
+  'src/core/secrets.ts': 'f344e1053bdad4d268a1247122496d114d8d1033417c38446f4bb1942d3b3708',
   // D6a: the two new cursor method types on the state interface (cursorPut, cursorTake); nothing the copies call changed.
   // D6b: the two grant-view method types on the state interface (grantViewGet, grantViewPut; no caller); nothing the copies call changed.
   // S1a: the ten schema-v6 method types and their result types on the state interface, and accountQuotaKeys / accountCachePrefix in
@@ -290,8 +311,11 @@ const CONTACTS_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   // mf-classify@m:<account>, mf-withheld@m:<account>; UTC day only) in ScopedDailyQuotaKey, isQuotaKey and isDailyQuotaKey, OR-ed after the
   // existing forms, and auditQuery's comment now says it reads its window once; git diff showed only additions, so every key the copies use
   // is accepted and refused exactly as before.
-  'src/core/state.ts': '4b5661ce3ae2e83916fd1d757841114b555622db5c71ef134aeaff09c4cd32b8',
-  'src/gateway/account-state.ts': '1f037d14a25aa37e8585c2d61c648f8f81aacdf2f4ccac7acd6493fa3fd61774',
+  // S4: one comment (the web quota keys now have a writer); no code changed.
+  'src/core/state.ts': 'd0bbed491afa385ae8dd7246a074bc064dc1867a95cdbd4608551dc05fd57da3',
+  // S5a (2026-12-31): davCircuitPort passes a `disabled` from the fingerprint on instead of `internal`. The Worker secret's
+  // fingerprint (the copies' and iCloud's) hashes '' for a missing secret and never throws that, so their answers are unchanged.
+  'src/gateway/account-state.ts': '73f451abac7aa321e51f0015b0f70a84966c419fdeafac37869e66da2d837a9f',
   // D6c: the DavHome type import re-rooted (src/protocols/dav/discovery.ts deleted; the type comes from ./connector-io); no code changed.
   'src/protocols/dav/href.ts': 'c57684414035e7c715a849459cc352cf937cb0301ce4e9fadb8e7453feb3806f',
   'src/protocols/dav/multistatus.ts': '8c40bfaa7d23f36361685b42719bbbacb538dbf992e35bb05ae7a8df497d1a2b',
@@ -300,7 +324,8 @@ const CONTACTS_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   // and D-FIX-MARKER (a created card carries X-PYRAMID-CREATED:1).
   'src/protocols/vcard/vcard-map.ts': 'dfeddfb2bbf40ac6b6d94a76bfb2a587a01bfed96cea1f21a19898a5a1538346',
   'src/protocols/vcard/vcard.ts': 'b7bbebbf27a6110a07354dc627b62e2f30b4b0a9be13d93f0088815beb058dd2',
-  'src/state/state-keys.ts': '3073a1d95814d6b1d777cede9d9dac32b7e41d2301b889efa7b6334bd061b0d3',
+  // S4: one comment (the web quota keys now have a writer); no code changed.
+  'src/state/state-keys.ts': '33cba25758ea2d6c965f2c8eb972801494e2419e84e0992caab5465f8525407e',
 });
 
 /**

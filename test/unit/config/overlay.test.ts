@@ -14,6 +14,9 @@ import { capFor, policyForBinding } from '../../../src/core/policy';
 import { visibleBindings } from '../../../src/gateway/accounts';
 import { EMPTY_VIEW, type SettingsSnapshot } from '../../../src/settings/doc';
 import { failClosedFor } from '../../../src/settings/validate';
+import { ICLOUD_SERVERS } from '../../../src/core/provider-endpoints';
+import type { ProviderAccountDef } from '../../../src/settings/provider-doc';
+import { PROVIDER_DAV, providerDef } from '../../fakes/fake-providers';
 import { testEnv } from '../../fakes/test-deps';
 import { panelAccount, panelApps, panelDoc, panelSnapshot, STRONG_KEY } from './helpers';
 
@@ -248,5 +251,85 @@ describe('fail closed per section', () => {
     expect(m.accounts.map((a) => a.id)).toEqual(['icloud']);
     expect(m.accounts[0]!.services.mail!.ops.write).toBe(false);
     expect(m.issues).toEqual([{ code: 'settings_unavailable' }]);
+  });
+});
+
+// =====================================================================================================================
+// S5a: accounts at other providers in the gateway model (overlayPanel)
+
+describe('S5a: provider accounts', () => {
+  const REF = (id: string): string => `acct:${id}:0123456789ab`;
+  const def = (id: string, over: Partial<ProviderAccountDef> = {}): ProviderAccountDef => providerDef({ passwordRef: REF(id), ...over });
+  const section = (accounts: Record<string, ProviderAccountDef>, icloudPassword: { ref: string } | null = null) =>
+    ({ providers: { minReader: 1, items: { accounts, icloudPassword } } });
+  const modelOf = (accounts: Record<string, ProviderAccountDef>, env = envWith()): GatewayConfig =>
+    model(env, withSettings(parseConfig(env), panelSnapshot(panelDoc({ extra: section(accounts) }))));
+
+  it('a standard account: the generic connectors on its own servers, the password\'s NAME as the secret, its own tag and addresses', () => {
+    const m = modelOf({ fastmail: def('fastmail', {
+      ...PROVIDER_DAV, tag: 'work', aliases: ['al@example.org'], smtpUser: 'alice-smtp', outboundAllowlist: ['boss@example.org'], dailyCaps: { send: 3 }, draftOnly: true,
+      calendar: { root: 'https://dav.example.net/cal/', hosts: ['dav2.example.net'], ops: { read: true, write: false }, shared: ['k1.L2FsaWNlL3RlYW0v'] },
+      mail: { ...providerDef().mail!, folders: { sent: 'Gesendet' } },
+    }) });
+    expect(m.issues).toEqual([]);
+    const a = m.accounts[1]!;
+    expect(a).toMatchObject({ id: 'fastmail', source: 'panel', label: 'Fastmail', tags: ['work'], address: 'alice@example.org', selfAliases: ['al@example.org'],
+      auth: { kind: 'password', username: 'alice@example.org', secret: REF('fastmail') } });
+    expect(a.services.mail).toEqual({ category: 'mail', connector: 'imap', tags: ['work'], ops: { read: true, write: true, send: true }, username: 'alice@example.org',
+      smtpUsername: 'alice-smtp', secret: REF('fastmail'),
+      settings: { imapHost: 'mail.example.org', smtpHost: 'smtp.example.org', smtpPort: 465, mailboxOverrides: { sent: 'Gesendet' } } });
+    expect(a.services.calendar).toEqual({ category: 'calendar', connector: 'caldav', tags: ['work'], ops: { read: true, write: false, send: false },
+      username: 'alice@example.org', smtpUsername: null, secret: REF('fastmail'),
+      settings: { root: 'https://dav.example.net/cal/', extraHosts: ['dav2.example.net'], writableShared: ['k2.fastmail.L2FsaWNlL3RlYW0v'] } });
+    expect(a.services.contacts).toMatchObject({ connector: 'carddav', settings: { root: 'https://dav.example.net/', extraHosts: [] } });
+    const p = policyForBinding(m, 'fastmail', 'mail')!;
+    expect([p.draftOnly, capFor(p, 'send')]).toEqual([true, 3]);
+    expect(Object.keys(m.tags)).toEqual(expect.arrayContaining(['personal', 'work']));
+  });
+
+  it('a further Apple Account: the iCloud connectors, no host in any setting', () => {
+    const m = modelOf({ second: def('second', { kind: 'icloud', address: 'b@icloud.com', user: 'b@icloud.com', mail: { ...providerDef().mail!, ...ICLOUD_SERVERS.mail },
+      calendar: { ...PROVIDER_DAV.calendar!, root: ICLOUD_SERVERS.calendar.root }, contacts: { ...PROVIDER_DAV.contacts!, root: ICLOUD_SERVERS.contacts.root } }) });
+    const s = m.accounts.find((x) => x.id === 'second')!.services;
+    expect([s.mail!.connector, s.calendar!.connector, s.contacts!.connector]).toEqual(['icloud-mail', 'icloud-calendar', 'icloud-contacts']);
+    expect([s.mail!.settings, s.calendar!.settings, s.contacts!.settings]).toEqual([{ mailboxOverrides: {} }, { writableShared: [] }, {}]);
+  });
+
+  it('switched off: the account without a binding; a chosen address book reaches the binding', () => {
+    expect(modelOf({ fastmail: def('fastmail', { enabled: false }) }).accounts[1]!.services).toEqual({});
+    const m = modelOf({ fastmail: def('fastmail', { mail: null, contacts: { ...PROVIDER_DAV.contacts!, book: '/alice/friends/' } }) });
+    expect(m.accounts[1]!.services.contacts!.settings).toMatchObject({ book: '/alice/friends/' });
+    expect(m.accounts[1]!.services.mail).toBeUndefined();
+  });
+
+  it('a server that is this deployment\'s own host name leaves that service out (only the deployment knows its name)', () => {
+    const m = modelOf({ fastmail: def('fastmail', { mail: { ...providerDef().mail!, smtpHost: 'mail.bridge.test' }, calendar: { ...PROVIDER_DAV.calendar!, hosts: ['bridge.test'] },
+      contacts: PROVIDER_DAV.contacts }) });
+    expect(Object.keys(m.accounts[1]!.services)).toEqual(['contacts']);
+    expect(m.issues).toEqual([{ code: 'host_forbidden', account: 'fastmail', category: 'mail' }, { code: 'host_forbidden', account: 'fastmail', category: 'calendar' }]);
+  });
+
+  it('an id a deployment account has stays the deployment\'s', () => {
+    __setGatewayConfigForTest({
+      version: 1, tags: { personal: {} },
+      accounts: [{ id: 'fastmail', label: 'Declared', tags: ['personal'], auth: { kind: 'password', username: 'me@example.com', secret: 'APPLE_APP_PASSWORD' },
+        services: { mail: { connector: 'icloud-mail' } } }],
+    });
+    const env = envWith();
+    const m = getGatewayConfigFor(env, withSettings(parseConfig(env), panelSnapshot(panelDoc({ extra: section({ fastmail: def('fastmail'), other: def('other', { user: 'o@example.org', address: 'o@example.org' }) }) }))));
+    expect(m.accounts.map((a) => [a.id, a.source])).toEqual([['fastmail', 'env'], ['other', 'panel']]);
+    expect(m.issues).toEqual(expect.arrayContaining([{ code: 'panel_id_conflict', account: 'fastmail' }]));
+  });
+
+  it('the panel\'s iCloud password: the synthesized account has its bindings without the Worker secret, a declared one is not secret_missing', () => {
+    const env = envWith({ APPLE_APP_PASSWORD: undefined });
+    const cfg = withSettings(parseConfig(env), panelSnapshot(panelDoc({ extra: section({}, { ref: REF('icloud') }) })));
+    expect(Object.keys(model(env, cfg).accounts[0]!.services)).toEqual(['mail', 'calendar', 'contacts']);
+    const literal = { version: 1, tags: { personal: {} }, accounts: ['icloud', 'other'].map((id) => ({ id, label: id, tags: ['personal'],
+      auth: { kind: 'password', username: 'me@example.com', secret: 'APPLE_APP_PASSWORD' }, services: { mail: { connector: 'icloud-mail' } } })) };
+    const m = buildGatewayConfig(literal, env, cfg);
+    expect(m.accounts.map((a) => [a.id, Object.keys(a.services)])).toEqual([['icloud', ['mail']], ['other', []]]);
+    expect(m.issues.filter((i) => i.code === 'secret_missing')).toEqual([{ code: 'secret_missing', account: 'other', category: 'mail' }]);
+    expect(buildGatewayConfig(literal, env, parseConfig(env)).accounts[0]!.services).toEqual({});
   });
 });

@@ -9,7 +9,7 @@ Starting the Worker under `wrangler dev` is itself a check: workerd refuses work
 (for example generating random values at module load), which the unit-test runtime tolerates. If the Worker does not
 come up, `start-worker.sh` exits and the log in `/tmp/wrangler.log` shows why.
 
-What it covers, in order (213 checks in the script; it prints each as PASS or FAIL; the numbering below groups them by topic, and the script's own step numbers differ slightly in order):
+What it covers, in order (269 checks in a run with `LINKED_TOKEN_KEY` set, as `start-worker.sh` sets it; it prints each as PASS or FAIL; the numbering below groups them by topic, and the script's own step numbers differ slightly in order):
 
 1. **First-time setup.**
    - The throwaway `SETUP_TOKEN` is strong (random, 48 characters).
@@ -24,9 +24,32 @@ What it covers, in order (213 checks in the script; it prints each as PASS or FA
    passkey: the sign-in options carry an **empty `allowCredentials`**, so the browser must find the passkey as a
    discoverable credential. A credential imported **without** discoverability cannot sign in (the page ends on "The
    passkey prompt was cancelled or failed."); the same passkey as a discoverable credential can.
-3. **Owner panel** (nine pages: `/owner` Overview, `/owner/accounts`, `/owner/apps` Provider apps, `/owner/policy`,
-   `/owner/tools` Tools, `/owner/mail-filter` Mail filter, `/owner/changes`, `/owner/activity`, `/owner/security`, each
-   reached through the navigation).
+3. **Owner panel** (eleven pages: `/owner` Overview, `/owner/accounts`, `/owner/apps` Provider apps, `/owner/policy`,
+   `/owner/tools` Tools, `/owner/web-tools` Web tools, `/owner/mail-filter` Mail filter, `/owner/settings` Settings, `/owner/changes`,
+   `/owner/activity`, `/owner/security`, each reached through the navigation).
+   - **Web tools (S4, step 9c in the script).** Define one tool with a `{placeholder}` (the editor comes back with a row
+     for it), confirm with the passkey, and see that the key is shown nowhere. The tool is in Claude's tool list; the
+     test button answers "refused" because the `.invalid` host cannot be reached; Activity names the call with no account
+     and no typed value. Switching it off and removing it need no passkey.
+   - **Accounts at other providers (S5a, step 9d in the script).** Accounts offers five ready-made choices. An account is
+     added under "Other" with server names under `.invalid`, which never resolve: a refused form keeps what was typed but
+     not the password, the confirm page names the servers, what Claude may do and the mail filter and asks for the passkey,
+     and the password appears in no page. "Check the connection" then says per service that it did not work (a real server
+     is needed to see folders and calendars: unit tests and the live test cover that). Switching sending off needs no
+     passkey, a new password does, removing needs none and the clean-up deletes the stored password. The iCloud
+     app-specific password is set with the passkey and taken back again. In a run without `LINKED_TOKEN_KEY` the step only
+     checks that a client secret, an account password and the iCloud password are each refused in words.
+   - **Settings page, download and restore (S5b, step 9e in the script).** The page shows the time zone, seven switches
+     and the two rules (a config-file "off" wins; an older version follows the config file). A new time zone needs no
+     passkey. "Change contacts" goes off without the passkey and Claude's tool list loses the contact-changing tool; on
+     again needs the passkey. "Move these settings to the panel" needs the passkey and leaves the tool list as it was. On
+     the iCloud page the address is changed and typed back, and the connections are handed back to the config file, each
+     with the passkey (the iCloud connection check is offered but **not pressed**: it would contact Apple). "Download
+     settings" gives a dated JSON file that holds no password, key or secret name. After three changes, uploading that
+     file shows the check page: who made it, that it replaces everything, and a red list with the removed mail filter
+     rule first; confirming needs the passkey, a new download then holds the same settings, the change log shows one line
+     with Undo, and Undo brings the three changes back. A file with one bad web tool is refused in words and changes
+     nothing; a file naming another host shows the warning (neither is confirmed).
    - **Mail filter (F1).** The page renders with no filter and says what a caught message means. A value that is not a
      domain is refused (422). Adding a block rule and ticking the Financial category need no passkey. The test box
      answers with the rule, with the category, and "Would be shown". With the rule in place, tool calls through the

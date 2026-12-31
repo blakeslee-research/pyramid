@@ -37,12 +37,22 @@ import { encodeGmailMessageId, encodeM365MessageId } from '../../../src/core/ids
 import { panelAccount, panelApps, panelDoc, panelSnapshot, STRONG_KEY } from '../config/helpers';
 import { resetSettingsCache } from '../../../src/settings/store';
 import { callTool, enveloped, errorOf, harness, readRpc, resetSeam, type Harness } from '../mcp/helpers';
+import { encodePathId } from '../../../src/core/ids';
+import { encodeGlobalId } from '../../../src/gateway/ids';
+import { ICLOUD_PASSWORD_HINT, PASSWORD_MISSING_HINT, PROVIDER_HINT } from '../../../src/gateway/tools';
+import type { ProviderAccountDef } from '../../../src/settings/provider-doc';
+import { FakeDav } from '../../fakes/fake-dav';
+import {
+  createProviderWorld, DAV_HOST, MAIL_HOST, PANEL_ICLOUD_PASSWORD, PROVIDER_ADDRESS, PROVIDER_DAV, PROVIDER_PASSWORD, providerDef, providerSeed, SMTP_HOST,
+  type ProviderWorld,
+} from '../../fakes/fake-providers';
+import { TEST_PASSWORD } from '../../fakes/test-deps';
 
 afterEach(resetSeam);
 
-const READS: readonly Family[] = ['mail.read', 'm365.mail.read', 'gmail.mail.read'];
-const WRITES: readonly Family[] = ['mail.write', 'm365.mail.read', 'gmail.mail.read'];
-const SENDS: readonly Family[] = ['mail.send', 'm365.mail.read', 'gmail.mail.read'];
+const READS: readonly Family[] = ['mail.read', 'm365.mail.read', 'gmail.mail.read', 'other.mail.read'];
+const WRITES: readonly Family[] = ['mail.write', 'm365.mail.read', 'gmail.mail.read', 'other.mail.read'];
+const SENDS: readonly Family[] = ['mail.send', 'm365.mail.read', 'gmail.mail.read', 'other.mail.read'];
 
 /** tool → [category, op, targeting, legacy families]. */
 const MAPPING: Readonly<Record<string, readonly [string, string, string, readonly Family[]]>> = {
@@ -53,17 +63,17 @@ const MAPPING: Readonly<Record<string, readonly [string, string, string, readonl
   mail_update: ['mail', 'write', 'account', WRITES],
   mail_draft: ['mail', 'write', 'account', WRITES],
   mail_send: ['mail', 'send', 'account', SENDS],
-  calendar_list_calendars: ['calendar', 'read', 'fanout', ['calendar.read']],
-  calendar_list_events: ['calendar', 'read', 'fanout', ['calendar.read']],
-  calendar_get_event: ['calendar', 'read', 'byId', ['calendar.read']],
-  calendar_create_event: ['calendar', 'write', 'account', ['calendar.write']],
-  calendar_update_event: ['calendar', 'write', 'account', ['calendar.write']],
-  calendar_delete_event: ['calendar', 'write', 'account', ['calendar.write']],
-  calendar_respond: ['calendar', 'write', 'account', ['calendar.write']],
-  contacts_search: ['contacts', 'read', 'fanout', ['contacts.read']],
-  contacts_get: ['contacts', 'read', 'byId', ['contacts.read']],
-  contacts_upsert: ['contacts', 'write', 'account', ['contacts.write']],
-  contacts_delete: ['contacts', 'write', 'account', ['contacts.write']],
+  calendar_list_calendars: ['calendar', 'read', 'fanout', ['calendar.read', 'other.calendar.read']],
+  calendar_list_events: ['calendar', 'read', 'fanout', ['calendar.read', 'other.calendar.read']],
+  calendar_get_event: ['calendar', 'read', 'byId', ['calendar.read', 'other.calendar.read']],
+  calendar_create_event: ['calendar', 'write', 'account', ['calendar.write', 'other.calendar.read']],
+  calendar_update_event: ['calendar', 'write', 'account', ['calendar.write', 'other.calendar.read']],
+  calendar_delete_event: ['calendar', 'write', 'account', ['calendar.write', 'other.calendar.read']],
+  calendar_respond: ['calendar', 'write', 'account', ['calendar.write', 'other.calendar.read']],
+  contacts_search: ['contacts', 'read', 'fanout', ['contacts.read', 'other.contacts.read']],
+  contacts_get: ['contacts', 'read', 'byId', ['contacts.read', 'other.contacts.read']],
+  contacts_upsert: ['contacts', 'write', 'account', ['contacts.write', 'other.contacts.read']],
+  contacts_delete: ['contacts', 'write', 'account', ['contacts.write', 'other.contacts.read']],
 };
 
 /** The 20 tools in registration order. */
@@ -442,5 +452,269 @@ describe('Run 2 S2: Google and Microsoft accounts, one entry per account', () =>
     const ro = await restHarness({ readOnly: true });
     expect(errorOf(await callTool(ro, 'mail_update', { account: 'work', ids: [v2Graph('work')], markRead: true }))).toMatchObject({ code: 'disabled', reason: 'read_only' });
     expect(ro.fake.callsTo('m365', 'update')).toEqual([]);
+  });
+});
+
+// =====================================================================================================================
+// S5a: accounts at other providers
+
+describe('S5a: what a provider account changes in the listing', () => {
+  const ALONE: Partial<Env> = { APPLE_APP_PASSWORD: undefined };
+
+  it('none stored: the listing, texts and schemas are what they were; with one they are the very same, whatever it offers', async () => {
+    const before = await listed(toolDepsOf(createTestDeps()));
+    const w = await createProviderWorld({ accounts: [{ id: 'fastmail', def: PROVIDER_DAV }] });
+    expect(await listed({ deps: w.deps, scope: w.scope, nonce: 'abcdEFGH' })).toEqual(before);
+  });
+
+  it('without iCloud the tools of the services it has are listed, and no others', async () => {
+    const names = async (def: Partial<ProviderAccountDef>): Promise<string[]> => {
+      const w = await createProviderWorld({ accounts: [{ id: 'fastmail', def }], env: ALONE });
+      return (await listed({ deps: w.deps, scope: w.scope, nonce: 'abcdEFGH' })).map((t) => t.name).slice(2);
+    };
+    expect(await names({})).toEqual(Object.keys(MAPPING).filter((n) => MAPPING[n]![0] === 'mail'));
+    expect(await names({ mail: null, calendar: PROVIDER_DAV.calendar })).toEqual(Object.keys(MAPPING).filter((n) => MAPPING[n]![0] === 'calendar'));
+    expect(await names({ mail: null, contacts: { ...PROVIDER_DAV.contacts!, ops: { read: true, write: false } } })).toEqual(['contacts_search', 'contacts_get']);
+    expect(await names({ enabled: false })).toEqual([]);
+  });
+});
+
+/**
+ * THE CANARY (the main risk of S5a): the category code takes identity and credential from ONE Config, and a call site that read
+ * the request's instead of the account's would act as iCloud with another account's data. iCloud is configured here with an
+ * address, user names, folder names, a shared calendar and TWO passwords no provider account has; then EVERY category tool runs
+ * for a provider account through the real layers down to the last I/O call, and none of them may be found in anything sent,
+ * answered, logged or used as a storage key.
+ */
+describe('S5a canary: every category tool for a provider account, and nothing of iCloud in any of them', () => {
+  const ICLOUD: Partial<Env> = {
+    MAIL_ADDRESS: 'canary-mail@icloud.com', IMAP_USERNAME: 'canary-imap', DAV_USERNAME: 'canary-dav@icloud.com', APPLE_APP_PASSWORD: 'canary-worker-secret',
+    MAILBOX_OVERRIDES: '{"sent":"Canary Sent","drafts":"Canary Drafts","archive":"Canary Archive"}', CALENDAR_WRITE_SHARED: 'k1.Y2FuYXJ5LWNhbA',
+    OUTBOUND_ALLOWLIST: 'friend@example.org',
+  };
+  const PANEL_PW = 'canary-panel-password';
+  const CANARY = /canary|icloud\.com|mail\.me\.com/i;
+  const CAL = '/remote.php/dav/calendars/owner/work/';
+  const invite = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//x//EN', 'BEGIN:VEVENT', 'UID:inv-1', 'DTSTAMP:20270101T000000Z', 'DTSTART:20270110T090000Z',
+    'DTEND:20270110T100000Z', 'SUMMARY:Planning', 'ORGANIZER:mailto:friend@example.org', `ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:${PROVIDER_ADDRESS}`,
+    'END:VEVENT', 'END:VCALENDAR', ''].join('\r\n');
+
+  it('all 18 tools', async () => {
+    const dav = FakeDav.generic('nextcloud', { user: PROVIDER_ADDRESS, password: PROVIDER_PASSWORD });
+    dav.addCalendar(CAL, { displayname: 'Work' });
+    dav.putResource(`${CAL}inv-1.ics`, invite);
+    const w = await createProviderWorld({ accounts: [{ id: 'fastmail', def: PROVIDER_DAV }], env: ICLOUD, icloudPassword: PANEL_PW, dav: { [DAV_HOST]: dav.fetch } });
+    const td: ToolDeps = { deps: w.deps, scope: w.scope, nonce: 'abcdEFGH' };
+    const seen: unknown[] = [];
+    const ran = new Set<string>();
+    const run = async (name: string, args: Record<string, unknown>): Promise<Record<string, never>> => {
+      ran.add(name);
+      const spec = specs.find((s) => s.name === name)!;
+      const selector = spec.targeting === 'fanout' ? { accounts: ['fastmail'] } : spec.targeting === 'account' ? { account: 'fastmail' } : {};
+      const r = await runToolCore(name, { ...args, ...selector }, td, { sctx: w.sctx });
+      seen.push([name, r]);
+      return r as Record<string, never>;
+    };
+    const itemsOf = (r: Record<string, unknown>): Record<string, string>[] => r.items as Record<string, string>[];
+
+    // Mail.
+    const folders = itemsOf(await run('mail_list_folders', {}));
+    expect(folders.map((f) => [f.name, f.role]).slice(0, 3)).toEqual([['INBOX', 'inbox'], ['Sent', 'sent'], ['Drafts', 'drafts']]);
+    const mail = itemsOf(await run('mail_search', { includeSnippets: true }));
+    expect(mail).toHaveLength(2);
+    expect((await run('mail_get', { id: mail[0]!.id })).account).toBe('fastmail');
+    const noAttachment = await refusal(run('mail_get_attachment', { id: mail[0]!.id, index: 0 }));
+    seen.push(noAttachment);
+    expect(noAttachment.code).toBe('not_found');
+    await run('mail_update', { ids: [mail[1]!.id], markRead: true, remove: true });
+    await run('mail_draft', { to: ['someone@example.net'], subject: 'Draft', body: 'x', replyToId: mail[0]!.id });
+    const sent = await run('mail_send', { to: ['friend@example.org'], subject: 'Hello', body: 'x' });
+    expect(sent).toMatchObject({ disposition: 'sent', sentCopySaved: true, outcome: 'Sent from Fastmail.' });
+    const { smtp, imap } = w.at('fastmail');
+    expect(smtp.mails).toMatchObject([{ user: PROVIDER_ADDRESS, from: PROVIDER_ADDRESS, recipients: ['friend@example.org'] }]);
+    seen.push(smtp.mails, imap.commands(), imap.messages('Sent'), imap.messages('Drafts'), imap.messages('Archive'));
+    expect([imap.messages('Sent')!.length, imap.messages('Drafts')!.length, imap.messages('Archive')!.length]).toEqual([1, 1, 1]);
+
+    // Calendar.
+    const cals = itemsOf(await run('calendar_list_calendars', {}));
+    expect(cals.map((c) => c.id)).toEqual([encodeGlobalId('calendar', 'fastmail', encodePathId('k1', CAL))]);
+    await run('calendar_list_events', { start: { date: '2027-01-01' }, end: { date: '2027-01-31' } });
+    const made = await run('calendar_create_event', { calendarId: cals[0]!.id, summary: 'Review', start: { dateTime: '2027-01-20T10:00:00Z' }, end: { dateTime: '2027-01-20T11:00:00Z' },
+      attendees: [{ email: 'friend@example.org' }] });
+    const event = await run('calendar_get_event', { eventId: made.eventId });
+    const changed = await run('calendar_update_event', { eventId: made.eventId, etag: event.etag, scope: 'all', changes: { summary: 'Review 2' } });
+    await run('calendar_delete_event', { eventId: made.eventId, etag: changed.etag, scope: 'all' });
+    const inv = encodeGlobalId('event', 'fastmail', encodePathId('e1', `${CAL}inv-1.ics`));
+    const asked = await run('calendar_get_event', { eventId: inv });
+    const answered = await run('calendar_respond', { eventId: inv, etag: asked.etag, response: 'accepted' });
+    // Another provider's account is promised nothing that only iCloud is known to do, and no Apple program is named.
+    expect(made.outcome).toBe('Created in Fastmail. Whether the 1 allowlisted attendee(s) are emailed invitations or updates depends on the calendar server of this account.');
+    expect(answered.outcome).toBe('Response saved in Fastmail. Whether the organizer is notified depends on the calendar server of this account.');
+    expect(JSON.stringify(seen)).not.toContain('Apple');
+
+    // Contacts.
+    const card = await run('contacts_upsert', { fields: { fullName: 'Pat Example', emails: [{ value: 'pat@example.org' }] } });
+    await run('contacts_search', { query: 'pat' });
+    const got = await run('contacts_get', { id: card.id });
+    await run('contacts_delete', { id: card.id, etag: got.etag });
+
+    expect([...ran].sort()).toEqual(specs.map((s) => s.name).sort());
+
+    // Where it went and as whom.
+    const smtpUp = { hostname: SMTP_HOST, port: 465, secureTransport: 'on' };
+    for (const c of w.connects) expect([{ hostname: MAIL_HOST, port: 993, secureTransport: 'on' }, smtpUp]).toContainEqual(c);
+    expect(imap.logins.every((l) => l.ok && l.user === PROVIDER_ADDRESS)).toBe(true);
+    expect(smtp.logins).toEqual([{ user: PROVIDER_ADDRESS, ok: true }]);
+    expect(w.fetches.length).toBeGreaterThan(10);
+    for (const f of w.fetches) expect([f.host, f.authorization]).toEqual([DAV_HOST, `Basic ${btoa(`${PROVIDER_ADDRESS}:${PROVIDER_PASSWORD}`)}`]);
+    // The organizer and the answer are this account's.
+    const puts = w.fetches.filter((f) => f.method === 'PUT').map((f) => f.body.replace(/\r\n[ \t]/g, ''));
+    expect(puts.some((b) => /ORGANIZER[^\r\n]*mailto:alice@example\.org/i.test(b))).toBe(true);
+    expect(puts.some((b) => /ATTENDEE[^\r\n]*PARTSTAT=ACCEPTED[^\r\n]*mailto:alice@example\.org/i.test(b))).toBe(true);
+
+    // Nothing of iCloud, anywhere.
+    const all = JSON.stringify([seen, w.fetches.map((f) => [f.url, f.body]), w.connects, w.logs, w.state.calls.filter((c) => c.method !== 'secretGet').map((c) => [c.method, c.args])],
+      (_k, v: unknown) => (v instanceof Uint8Array ? new TextDecoder().decode(v) : v));
+    expect(all.match(CANARY)?.[0] ?? null).toBeNull();
+    // Nor either account's password, sealed names aside; and no storage key of iCloud's was touched.
+    for (const pw of [PROVIDER_PASSWORD, btoa(`\0${PROVIDER_ADDRESS}\0${PROVIDER_PASSWORD}`)]) expect(all).not.toContain(pw);
+    const keys = w.state.calls.map((c) => String(c.args[0]));
+    for (const k of ['imap', 'smtp', 'imap-logins', 'mail:folders', 'dav:caldav', 'dav:carddav', 'send', 'drafts', 'mail-updates', 'calendar-writes', 'contact-writes', 'deletes', 'icloud']) {
+      expect(keys, k).not.toContain(k);
+    }
+    const secrets = w.state.calls.filter((c) => c.method === 'secretGet').map((c) => String(c.args[0]));
+    expect([...new Set(secrets)]).toEqual([w.at('fastmail').def.passwordRef]);
+  });
+});
+
+/**
+ * THE CANARY THE OTHER WAY: a provider account is stored, with marked server names, user name, addresses, folder names, shared
+ * calendar and password, and EVERY category tool runs for iCloud. Nothing of the provider account may be found in anything sent,
+ * answered, logged or used as a storage key: the iCloud calls are what they are without it.
+ */
+describe('S5a canary: every category tool for iCloud beside a stored provider account, and nothing of that account in any of them', () => {
+  const PROVIDER_PW = 'provmark-password-do-not-log';
+  const SHARED = encodePathId('k1', '/provmark-shared/');
+  const STORED: Partial<ProviderAccountDef> = {
+    label: 'Provmark', address: 'provmark@provmark.example', aliases: ['provmark-alias@provmark.example'], user: 'provmark-user',
+    mail: { imapHost: 'imap.provmark.example', smtpHost: 'smtp.provmark.example', smtpPort: 465, ops: { read: true, write: true, send: true },
+      folders: { sent: 'Provmark Sent', drafts: 'Provmark Drafts', archive: 'Provmark Archive' }, serverSavesSent: false },
+    calendar: { root: 'https://dav.provmark.example/', hosts: ['p1.provmark.example'], ops: { read: true, write: true }, shared: [SHARED] },
+    contacts: { root: 'https://dav.provmark.example/', hosts: [], ops: { read: true, write: true }, book: '/provmark-book/' },
+    outboundAllowlist: ['provmark-friend@provmark.example'],
+  };
+
+  it('all 18 tools', async () => {
+    const dav = FakeDav.icloud();
+    const CAL = `${dav.calendarHomePath}work/`;
+    dav.addCalendar(CAL, { displayname: 'Work' });
+    dav.putResource(`${CAL}inv-1.ics`, ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//x//EN', 'BEGIN:VEVENT', 'UID:inv-1', 'DTSTAMP:20270101T000000Z',
+      'DTSTART:20270110T090000Z', 'DTEND:20270110T100000Z', 'SUMMARY:Planning', 'ORGANIZER:mailto:friend@example.org',
+      'ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:owner@icloud.com', 'END:VEVENT', 'END:VCALENDAR', ''].join('\r\n'));
+    const w = await createProviderWorld({
+      accounts: [{ id: 'provmark', def: STORED, password: PROVIDER_PW }], icloud: { seed: providerSeed(), password: TEST_PASSWORD },
+      dav: Object.fromEntries(['caldav.icloud.com', 'contacts.icloud.com', dav.calHost, dav.cardHost].map((h) => [h, dav.fetch])),
+    });
+    expect(w.cfg.panel?.view.providers?.accounts.map((a) => a.id)).toEqual(['provmark']);
+    const td: ToolDeps = { deps: w.deps, scope: w.scope, nonce: 'abcdEFGH' };
+    const seen: unknown[] = [];
+    const ran = new Set<string>();
+    const run = async (name: string, args: Record<string, unknown>): Promise<Record<string, never>> => {
+      ran.add(name);
+      const spec = specs.find((s) => s.name === name)!;
+      const selector = spec.targeting === 'fanout' ? { accounts: ['icloud'] } : spec.targeting === 'account' ? { account: 'icloud' } : {};
+      const r = await runToolCore(name, { ...args, ...selector }, td, { sctx: w.sctx });
+      seen.push([name, r]);
+      return r as Record<string, never>;
+    };
+    const itemsOf = (r: Record<string, unknown>): Record<string, string>[] => r.items as Record<string, string>[];
+
+    // Mail.
+    await run('mail_list_folders', {});
+    const mail = itemsOf(await run('mail_search', { includeSnippets: true }));
+    expect(mail).toHaveLength(2);
+    await run('mail_get', { id: mail[0]!.id });
+    const noAttachment = await refusal(run('mail_get_attachment', { id: mail[0]!.id, index: 0 }));
+    seen.push(noAttachment);
+    expect(noAttachment.code).toBe('not_found');
+    await run('mail_update', { ids: [mail[1]!.id], markRead: true, remove: true });
+    await run('mail_draft', { to: ['someone@example.net'], subject: 'Draft', body: 'x', replyToId: mail[0]!.id });
+    expect(await run('mail_send', { to: ['friend@example.org'], subject: 'Hello', body: 'x' })).toMatchObject({ disposition: 'sent' });
+
+    // Calendar.
+    const cals = itemsOf(await run('calendar_list_calendars', {}));
+    const work = cals.find((c) => c.name === 'Work')!;
+    await run('calendar_list_events', { start: { date: '2027-01-01' }, end: { date: '2027-01-31' } });
+    const made = await run('calendar_create_event', { calendarId: work.id, summary: 'Review', start: { dateTime: '2027-01-20T10:00:00Z' },
+      end: { dateTime: '2027-01-20T11:00:00Z' }, attendees: [{ email: 'friend@example.org' }] });
+    expect(made.outcome).toBe('Created in iCloud. iCloud will email invitations or updates to 1 allowlisted attendee(s).');
+    const event = await run('calendar_get_event', { eventId: made.eventId });
+    const changed = await run('calendar_update_event', { eventId: made.eventId, etag: event.etag, scope: 'all', changes: { summary: 'Review 2' } });
+    await run('calendar_delete_event', { eventId: made.eventId, etag: changed.etag, scope: 'all' });
+    const inv = encodeGlobalId('event', 'icloud', encodePathId('e1', `${CAL}inv-1.ics`));
+    const asked = await run('calendar_get_event', { eventId: inv });
+    await run('calendar_respond', { eventId: inv, etag: asked.etag, response: 'accepted' });
+
+    // Contacts.
+    const card = await run('contacts_upsert', { fields: { fullName: 'Pat Example', emails: [{ value: 'pat@example.org' }] } });
+    await run('contacts_search', { query: 'pat' });
+    const got = await run('contacts_get', { id: card.id });
+    await run('contacts_delete', { id: card.id, etag: got.etag });
+
+    expect([...ran].sort()).toEqual(specs.map((s) => s.name).sort());
+
+    // iCloud's servers only, as iCloud's users.
+    for (const c of w.connects) {
+      expect([{ hostname: 'imap.mail.me.com', port: 993, secureTransport: 'on' }, { hostname: 'smtp.mail.me.com', port: 587, secureTransport: 'starttls' }]).toContainEqual(c);
+    }
+    expect(w.fetches.length).toBeGreaterThan(10);
+    for (const f of w.fetches) {
+      expect(f.host).toMatch(/(^|-)(caldav|contacts)\.icloud\.com$/);
+      expect(f.authorization).toBe(`Basic ${btoa(`owner@example.com:${TEST_PASSWORD}`)}`);
+    }
+    const { smtp: theirSmtp, imap: theirImap } = w.at('provmark');
+    expect([theirSmtp.connections, theirSmtp.logins, theirImap.logins]).toEqual([0, [], []]);
+
+    // Nothing of the provider account, anywhere.
+    const all = JSON.stringify([seen, w.fetches.map((f) => [f.url, f.body]), w.connects, w.logs, w.state.calls.map((c) => [c.method, c.args]),
+      w.icloud!.logins, w.icloudSmtp!.logins, w.icloudSmtp!.mails, w.icloud!.commands()],
+    (_k, v: unknown) => (v instanceof Uint8Array ? new TextDecoder().decode(v) : v));
+    expect(all.match(/provmark/i)?.[0] ?? null).toBeNull();
+    for (const v of [SHARED, btoa(PROVIDER_PW), btoa(`\0provmark-user\0${PROVIDER_PW}`), btoa(`provmark-user:${PROVIDER_PW}`)]) expect(all).not.toContain(v);
+  });
+});
+
+describe('S5a: the hints of a provider account\'s errors, and of iCloud with a panel password', () => {
+  const search = (w: ProviderWorld, accounts: string[]): Promise<unknown> => runToolCore('mail_search', { accounts }, { deps: w.deps, scope: w.scope, nonce: 'abcdEFGH' }, { sctx: w.sctx });
+
+  it('a refused password, an open breaker, a server that is down and a missing password each say where to look; a single write too', async () => {
+    const w = await createProviderWorld({ accounts: [{ id: 'fastmail', serverPassword: 'something else' }, { id: 'keyless', password: null, def: { address: 'k@example.org', user: 'k@example.org' } }] });
+    expect(await refusal(search(w, ['fastmail']))).toEqual({ code: 'upstream_auth_failed', hint: PROVIDER_HINT });
+    for (let i = 0; i < 2; i++) await refusal(search(w, ['fastmail']));
+    expect(await refusal(search(w, ['fastmail']))).toEqual({ code: 'circuit_open', hint: PROVIDER_HINT });
+    expect(await refusal(search(w, ['keyless']))).toEqual({ code: 'disabled', reason: 'account_password_missing', hint: PASSWORD_MISSING_HINT });
+    expect(await refusal(runToolCore('mail_draft', { account: 'keyless', to: ['x@example.net'], subject: 's', body: 'b' }, { deps: w.deps, scope: w.scope, nonce: 'abcdEFGH' }, { sctx: w.sctx })))
+      .toEqual({ code: 'disabled', reason: 'account_password_missing', hint: PASSWORD_MISSING_HINT });
+    // The account's own errors, not other ones: an input error carries no such hint.
+    expect(await refusal(runToolCore('mail_search', { accounts: ['fastmail'], folder: 'x', since: '2026-13-40' }, { deps: w.deps, scope: w.scope, nonce: 'abcdEFGH' }, { sctx: w.sctx }))).not.toHaveProperty('hint');
+  });
+
+  it('in a fan-out the hint stands in that account\'s source', async () => {
+    const w = await createProviderWorld({ accounts: [{ id: 'fastmail' }, { id: 'other', serverPassword: 'something else', def: { address: 'o@example.org', user: 'o@example.org',
+      mail: { ...providerDef().mail!, imapHost: 'imap.other.example', smtpHost: 'smtp.other.example' } } }] });
+    const r = await search(w, ['fastmail', 'other']) as { items: unknown[]; sources: Record<string, unknown>[] };
+    expect(r.items).toHaveLength(2);
+    expect(r.sources.map((s) => [s.account, s.status, s.code, s.hint])).toEqual([['fastmail', 'ok', undefined, undefined], ['other', 'error', 'upstream_auth_failed', PROVIDER_HINT]]);
+  });
+
+  it('iCloud: with a panel password the hint names the page; with the Worker secret its errors are exactly what they were', async () => {
+    const seed = providerSeed();
+    const panel = await createProviderWorld({ accounts: [], icloudPassword: PANEL_ICLOUD_PASSWORD, icloud: { seed, password: 'another one' } });
+    expect(await refusal(search(panel, ['icloud']))).toEqual({ code: 'upstream_auth_failed', hint: ICLOUD_PASSWORD_HINT });
+    const gone = await createProviderWorld({ accounts: [], icloudPassword: null, icloud: { seed, password: TEST_PASSWORD } });
+    expect(await refusal(search(gone, ['icloud']))).toEqual({ code: 'disabled', reason: 'account_password_missing', hint: PASSWORD_MISSING_HINT });
+    expect(gone.connects).toEqual([]);   // the Worker secret would have worked: it is never tried instead
+    const worker = await createProviderWorld({ accounts: [{ id: 'fastmail' }], icloud: { seed, password: 'another one' } });
+    expect(await refusal(search(worker, ['icloud']))).toEqual({ code: 'upstream_auth_failed' });
   });
 });

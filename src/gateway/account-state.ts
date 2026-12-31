@@ -186,6 +186,8 @@ export function davCircuitPort(state: BridgeStateApi, account: AccountId, finger
         open = (await checkCircuitFor(state, account, fp)).open;
       } catch (e) {
         if (isStateMethodMissing(e)) throw e;
+        // S5a: the fingerprint of an account whose stored password cannot be opened is refused as `disabled`, said as that.
+        if (e instanceof BridgeError && e.code === 'disabled') throw e;
         throw new BridgeError('internal');
       }
       if (open) throw new BridgeError('circuit_open');

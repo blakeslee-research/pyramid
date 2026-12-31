@@ -171,3 +171,60 @@ export function auditRecord(
     ...acct,
   };
 }
+
+/** What `webAuditRecord` reads of a web tool's stored definition (a WebTool fits it). */
+export interface AuditedWebTool {
+  readonly name: string;
+  readonly host: string;
+  readonly args: readonly { readonly key: string }[];
+}
+
+/**
+ * `<name>:<length>` for each declared argument the call passed, never the value (R11, SEC-48). The length is that of the
+ * value as text; a boolean has its name only, since the length of "true" or "false" would be the value. A key the
+ * definition does not declare (the idempotencyKey) is not listed.
+ */
+function webArgTargets(tool: AuditedWebTool, input: unknown): string[] {
+  const o = obj(input);
+  if (o === null) return [];
+  const out: string[] = [];
+  for (const { key } of tool.args) {
+    if (!Object.prototype.hasOwnProperty.call(o, key)) continue;
+    const v = o[key];
+    if (typeof v === 'boolean') out.push(key);
+    else if (typeof v === 'string' || typeof v === 'number') out.push(`${key}:${String(v).length}`);
+  }
+  return out;
+}
+
+/** The entry of `targets` that marks a run from the panel's test button: no host (no dot) and no argument name (the dash). */
+const WEB_PANEL_MARK = 'owner-test';
+
+/** `http_<status>` when the service answered (a 4xx or 5xx is a result too), else null. */
+function webDecision(outcome: { result?: unknown; error?: unknown }): string | null {
+  if (outcome.error !== undefined) return null;
+  const status = obj(outcome.result)?.status;
+  return typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? `http_${status}` : null;
+}
+
+/**
+ * S4: the audit row for one call of a web tool, reads included (R11): tool `web/<name>`, targets the host and each
+ * argument's name and length, decision `http_<status>`. Never an argument value, the key or anything of the answer. `input`
+ * must be the VALIDATED input, or undefined when validation failed (the row then names the host only). No account: a web
+ * tool takes none. A run from the panel (`source`) is marked, so Activity does not show it as a call of Claude's.
+ */
+export function webAuditRecord(
+  tool: AuditedWebTool,
+  input: unknown,
+  outcome: { result?: unknown; error?: unknown },
+  cid: string,
+  source: 'mcp' | 'panel',
+): Omit<AuditEntry, 'at'> {
+  return {
+    cid,
+    tool: `web/${tool.name}`,
+    outcome: outcome.error === undefined ? 'ok' : errorCode(outcome.error),
+    targets: boundTargets([tool.host, ...webArgTargets(tool, input), ...(source === 'panel' ? [WEB_PANEL_MARK] : [])]),
+    decision: webDecision(outcome),
+  };
+}

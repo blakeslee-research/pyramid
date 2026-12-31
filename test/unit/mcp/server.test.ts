@@ -29,7 +29,7 @@ afterEach(() => {
   __setGatewayConfigForTest(null);
 });
 
-type IcloudFamily = Exclude<Family, 'm365.mail.read' | 'gmail.mail.read'>;
+type IcloudFamily = Exclude<Family, 'm365.mail.read' | 'gmail.mail.read' | 'other.mail.read' | 'other.calendar.read' | 'other.contacts.read'>;
 const FAMILY_TOOLS: Record<IcloudFamily, string[]> = {
   'mail.read': ['mail_list_folders', 'mail_search', 'mail_get', 'mail_get_attachment'],
   'mail.write': ['mail_update', 'mail_draft'],

@@ -19,8 +19,8 @@ import type { GatewayConfig } from '../../config/schema';
 import { policyForBinding, type CapScope } from '../../core/policy';
 import type { AccountHealth, DailyQuotaKey, ScopedDailyQuotaKey } from '../../core/state';
 import {
-  bindingDetailsWith, restKindOfConnector, stateStatusReads, visibleBindings, type BindingDetail, type GrantView, type StatusReads,
-  type VisibleBinding,
+  bindingDetailsWith, isProviderBinding, restKindOfConnector, stateStatusReads, visibleBindings, type BindingDetail, type GrantView,
+  type StatusReads, type VisibleBinding,
 } from '../../gateway/accounts';
 import type { AccountId } from '../../gateway/contract';
 import { encodeGlobalId } from '../../gateway/ids';
@@ -78,11 +78,10 @@ function emptyLimits(): Record<string, number | null> {
 }
 
 /**
- * The daily limits per scope ("account:<id>", and "global" / "tag:<t>" only where a policy caps an action on two or
- * more scopes for an account). An action capped on at most one scope is charged on the account's own counter
- * (src/gateway/quotas.ts chargeQuota), so its limit is shown on the account's scope: in synthesized mode that is
- * today's LIMIT_*_PER_DAY values under "account:icloud". Global scopes are dropped for a grant that does not see
- * everything (SEC-103).
+ * The daily limits per scope: "account:<id>" for every account, and "global" / "tag:<t>" where a policy caps an action
+ * there (S5a: even when it is the only cap, since a shared cap is counted once for all accounts, src/gateway/quotas.ts
+ * chargeQuota). In synthesized mode that is today's LIMIT_*_PER_DAY values under "account:icloud". Global scopes are
+ * dropped for a grant that does not see everything (SEC-103).
  */
 function limitsByScope(model: GatewayConfig | null, accounts: readonly AccountId[], bindings: readonly VisibleBinding[],
   grant: GrantView): Record<string, Record<string, number | null>> {
@@ -104,9 +103,7 @@ function limitsByScope(model: GatewayConfig | null, accounts: readonly AccountId
       }
     });
     for (const u of USAGE) {
-      const mine = caps.filter((c) => c.action === u.action);
-      const scopes = new Set<CapScope>(mine.map((c) => c.scope));
-      for (const c of mine) setMin(scopes.size <= 1 ? `account:${a}` : c.scope, u.limit, c.limit);
+      for (const c of caps) if (c.action === u.action) setMin(c.scope, u.limit, c.limit);
     }
   }
   return out;
@@ -141,7 +138,8 @@ async function accountInfo(t: ToolDeps, grant: GrantView): Promise<unknown> {
   }
   const limits = limitsByScope(model, accounts, bindings, grant);
 
-  // Today's usage of every per-day action on every scope shown, capped or not (a read of the counter; null = it failed).
+  // Today's usage, a read of the counter (null = it failed). An account's own counters are written by every call, capped
+  // or not. A shared scope's counter is written only for the actions capped there (S5a: the others are null, not 0).
   const usageToday: Record<string, Record<string, number | null>> = {};
   const reads: Promise<void>[] = [];
   for (const scope of Object.keys(limits)) {
@@ -149,6 +147,7 @@ async function accountInfo(t: ToolDeps, grant: GrantView): Promise<unknown> {
     for (const u of USAGE) row[u.field] = null;
     usageToday[scope] = row;
     for (const u of USAGE) {
+      if (!scope.startsWith('account:') && limits[scope]![u.limit] === null) continue;
       reads.push((async () => {
         try {
           row[u.field] = (await state.countQuota(usageKey(scope, u.action), 0)).used;
@@ -189,6 +188,8 @@ async function accountInfo(t: ToolDeps, grant: GrantView): Promise<unknown> {
   const statusReads: StatusReads = {
     circuitOpen: () => base.circuitOpen(),
     links: () => base.links(),
+    // S5a: whether the stored passwords are there (names only; asked only for an account that has one).
+    secretNames: async () => (await base.secretNames?.()) ?? new Set<string>(),
     health: async (list) => {
       const shared = healthCall;
       if (shared !== null && list.every((a) => healthAccounts.includes(a))) return (await shared).filter((h) => list.includes(h.account));
@@ -215,6 +216,9 @@ async function accountInfo(t: ToolDeps, grant: GrantView): Promise<unknown> {
       status: d === null ? null : d.status,
       health: health.get(a) ?? { circuitOpen: null, lastOkAt: null, lastErrorCode: null },
     };
+    // S5a: a password account whose status has something to say (a password to type again, or one that was refused; an
+    // iCloud row has a hint only for the password stored on the owner page).
+    if (!mine.some((b) => restKindOfConnector(b.binding.connector) !== null) && d !== null && d.hint !== null) row.hint = d.hint;
     // Google and Microsoft accounts only (an iCloud row is unchanged).
     if (mine.some((b) => restKindOfConnector(b.binding.connector) !== null)) {
       const rest = d === null ? null : d;
@@ -227,8 +231,8 @@ async function accountInfo(t: ToolDeps, grant: GrantView): Promise<unknown> {
     return row;
   });
 
-  // The shared iCloud calendars writes may change (owner config), as second-format calendar ids; only when the grant
-  // sees the iCloud calendar.
+  // The shared calendars writes may change (owner settings), as second-format calendar ids: iCloud's, only when the grant
+  // sees the iCloud calendar, and (S5a) those of each account at another provider whose calendar it sees.
   const sharedVisible = bindings.some((b) => b.account === LEGACY_ACCOUNT && b.category === 'calendar');
   const writableSharedCalendars: string[] = [];
   if (sharedVisible) {
@@ -239,8 +243,15 @@ async function accountInfo(t: ToolDeps, grant: GrantView): Promise<unknown> {
         // an id the encoder cannot map is left out (config validated it as a calendar id)
       }
     }
-    writableSharedCalendars.sort();
   }
+  // S5a: a provider account's list is its calendar binding's `writableShared` setting, already second-format ids.
+  for (const b of bindings) {
+    if (b.category !== 'calendar' || !isProviderBinding(b)) continue;
+    const shared = (b.binding.settings as { readonly writableShared?: unknown }).writableShared;
+    if (!Array.isArray(shared)) continue;
+    for (const id of shared) if (typeof id === 'string') writableSharedCalendars.push(id);
+  }
+  writableSharedCalendars.sort();
 
   return {
     now: new Date(now).toISOString(),

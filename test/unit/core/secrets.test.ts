@@ -7,8 +7,9 @@ import { parseConfig, setupTokenStrength } from '../../../src/core/config';
 import { b64urlDecode, b64urlEncode, sha256Hex } from '../../../src/core/crypto';
 import type { Env } from '../../../src/core/env';
 import { BridgeError } from '../../../src/core/errors';
+import { ICLOUD_PANEL_LOGIN, endpointsHash, type PasswordOwner, type ProviderEndpoints } from '../../../src/core/provider-endpoints';
 import {
-  appClientSecret, appSecretAad, basicAuthorization, linkedTokenKey, loginPassword, PANEL_SECRET_RE, SECRET_NAMES, sealPanelSecret, secretFingerprint,
+  ACCOUNT_PASSWORD_RE, accountBasic, accountFingerprint, accountLogin, accountPasswordRefOf, appClientSecret, appSecretAad, basicAuthorization, linkedTokenKey, loginPassword, PANEL_SECRET_RE, SECRET_NAMES, sealPanelSecret, sealAccountPassword, secretFingerprint,
   secretPresent, secretRefOf, secretStrength, setupToken, type PasswordSecretName, type StrengthSecretName,
 } from '../../../src/core/secrets';
 import { PANEL_SECRET_RE as DOC_PANEL_SECRET_RE, secretRefOf as docSecretRefOf } from '../../../src/settings/doc';
@@ -356,6 +357,134 @@ describe('sealPanelSecret / appClientSecret', () => {
     await appClientSecret(env, APP);
     const err = await sealPanelSecret(env, `${APP_SECRET} x`, appSecretAad(APP)).then(() => undefined, (e: unknown) => e);
     expect(JSON.stringify(err)).not.toContain(APP_SECRET);
+    for (const s of spies) expect(s).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+  });
+});
+
+describe('account passwords (S5a): sealAccountPassword / accountLogin / accountBasic', () => {
+  const E: ProviderEndpoints = {
+    kind: 'standard', user: 'me@example.org', smtpUser: null, mail: { imapHost: 'imap.example.org', smtpHost: 'smtp.example.org', smtpPort: 465 },
+    calendar: { root: 'https://dav.example.net/', hosts: [] }, contacts: null,
+  };
+  const OWNER: PasswordOwner = { account: 'box', endpoints: E };
+  const other = (over: Partial<ProviderEndpoints>, account = 'box'): PasswordOwner => ({ account, endpoints: { ...E, ...over } });
+  /** Obviously no real password: a canary with a space and a character outside ASCII. */
+  const PW = 'fake canary p\u{e4}ss 61';
+  const err = (p: Promise<unknown>): Promise<unknown> => p.then(() => undefined, (e: unknown) => e);
+
+  it('the constants: acct:<account>:<12 hex>, additional data acct1:<account>:<64 hex>, the panel-secret key', async () => {
+    const env = panelEnv(new FakeState());
+    const hash = await endpointsHash(E);
+    expect(await accountPasswordRefOf(OWNER)).toBe(`acct:box:${hash.slice(0, 12)}`);
+    const sealed = await sealAccountPassword(env, PW, OWNER);
+    expect(await openIndependently(sealed, `acct1:box:${hash}`)).toBe(PW);
+    expect(await openIndependently(sealed, `acct1:box:${hash.slice(0, 12)}`)).toBeNull();
+    expect(await openIndependently(sealed, `acct1:box:${hash}`, 'seal-v1')).toBeNull();
+    expect(await sealAccountPassword(env, PW, OWNER)).not.toBe(sealed);   // a fresh nonce every time
+  });
+
+  it('accountLogin: one secretGet, the password and its circuit-breaker fingerprint; accountBasic: the account\'s own user name, UTF-8', async () => {
+    const state = new FakeState();
+    const env = panelEnv(state);
+    const ref = await accountPasswordRefOf(OWNER);
+    await state.secretPut(ref, await sealAccountPassword(env, PW, OWNER));
+    const sealed = (await state.secretGet(ref))!.sealed;
+    state.calls.length = 0;
+    expect(await accountLogin(env, OWNER)).toEqual({ password: PW, fingerprint: (await sha256Hex(`fp2:${sealed}`)).slice(0, 16) });
+    expect(state.calls.filter((c) => c.method === 'secretGet').map((c) => c.args)).toEqual([[ref]]);
+    // The breaker's row is stored unsealed: nothing in it can be computed from the password alone.
+    const first = (await accountLogin(env, OWNER))!.fingerprint;
+    for (const tag of ['fp1:', 'fp2:', '']) expect(first).not.toBe((await sha256Hex(`${tag}${PW}`)).slice(0, 16));
+    // The same password saved again is a new sealed text, so it closes the breaker.
+    await state.secretPut(ref, await sealAccountPassword(env, PW, OWNER));
+    expect((await accountLogin(env, OWNER))!.fingerprint).not.toBe(first);
+    const basic = await accountBasic(env, OWNER, 'me@example.org');
+    expect(new TextDecoder().decode(Uint8Array.from(atob(basic!.slice('Basic '.length)), (c) => c.charCodeAt(0)))).toBe(`me@example.org:${PW}`);
+    for (const user of ['you@example.org', '', 'me@example.org\r\nX: y', 'a:b']) expectInternalWithoutDetail(await err(accountBasic(env, OWNER, user)));
+  });
+
+  it('nothing opens for another server, port, user or account, even under the name of the stored one', async () => {
+    const state = new FakeState();
+    const env = panelEnv(state);
+    const sealed = await sealAccountPassword(env, PW, OWNER);
+    for (const o of [
+      other({ user: 'you@example.org' }), other({ smtpUser: 'sender' }), other({ mail: { ...E.mail!, imapHost: 'imap.example.com' } }), other({ mail: { ...E.mail!, smtpHost: 'smtp.example.com' } }),
+      other({ mail: { ...E.mail!, smtpPort: 587 } }), other({ calendar: { root: 'https://dav.example.net/x/', hosts: [] } }), other({ calendar: { root: 'https://dav.example.net/', hosts: ['p1.example.net'] } }),
+      other({ contacts: { root: 'https://dav.example.net/', hosts: [] } }), other({ mail: null }), other({}, 'box2'),
+    ]) {
+      // The copied value sits where this owner's password would be: the additional data still refuses it.
+      await state.secretPut(await accountPasswordRefOf(o), sealed);
+      expect(await accountLogin(env, o), JSON.stringify(o)).toBeNull();
+      expect(await accountBasic(env, o, o.endpoints.user)).toBeNull();
+    }
+  });
+
+  it('null when missing, under another deployment key, tampered, or not sealed as an account password', async () => {
+    const state = new FakeState();
+    const env = panelEnv(state);
+    const ref = await accountPasswordRefOf(OWNER);
+    expect(await accountLogin(env, OWNER)).toBeNull();
+    await state.secretPut(ref, await sealAccountPassword(env, PW, OWNER));
+    expect(await accountLogin(panelEnv(state, `${STRONG}-rotated`), OWNER)).toBeNull();
+    expect(await accountLogin(panelEnv(state, WEAK), OWNER)).toBeNull();
+    const good = (await state.secretGet(ref))!.sealed;
+    await state.secretPut(ref, `${good.slice(0, -2)}${good.endsWith('AA') ? 'BA' : 'AA'}`);
+    expect(await accountLogin(env, OWNER)).toBeNull();
+    const aad = `acct1:box:${await endpointsHash(E)}`;
+    for (const [plain, a] of [[PW, appSecretAad(APP)], ['abc', aad], ['with\nnewline', aad]] as const) {
+      await state.secretPut(ref, await sealIndependently(plain, a));
+      expect(await accountLogin(env, OWNER), a).toBeNull();
+    }
+  });
+
+  it('iCloud\'s panel password: its own name, the deployment\'s user name; the id icloud opens nothing else', async () => {
+    const state = new FakeState();
+    const env = panelEnv(state);
+    const ref = await accountPasswordRefOf(ICLOUD_PANEL_LOGIN);
+    expect(ref).toMatch(/^acct:icloud:[0-9a-f]{12}$/);
+    await state.secretPut(ref, await sealAccountPassword(env, 'fake-fake-fake-fake', ICLOUD_PANEL_LOGIN));
+    expect((await accountLogin(env, ICLOUD_PANEL_LOGIN))!.password).toBe('fake-fake-fake-fake');
+    expect(await accountBasic(env, ICLOUD_PANEL_LOGIN, 'owner@icloud.com')).toBe(`Basic ${btoa('owner@icloud.com:fake-fake-fake-fake')}`);
+    // The id `icloud` with other servers, and an account without a user name, are programming errors.
+    for (const o of [other({}, 'icloud'), { ...ICLOUD_PANEL_LOGIN, account: 'box' }]) {
+      expectInternalWithoutDetail(await err(accountPasswordRefOf(o)));
+      expectInternalWithoutDetail(await err(accountLogin(env, o)));
+    }
+  });
+
+  it('refuses a password outside 4..256 plain characters, a malformed owner, or no strong key, with a bare internal', async () => {
+    for (const v of ['abcd', 'fake-fake-fake-fake', 'spaces in side', '\u{e4}\u{f6}\u{fc}\u{df}', 'x'.repeat(256)]) expect(ACCOUNT_PASSWORD_RE.test(v), v).toBe(true);
+    const env = panelEnv(new FakeState());
+    for (const v of ['abc', ' abcd', 'abcd ', 'x'.repeat(257), 'ab\tcd', 'ab\ncd', 'ab\u0000cd', 'ab\u202Ecd', 'ab\uD800cd', '']) {
+      expect(ACCOUNT_PASSWORD_RE.test(v), JSON.stringify(v)).toBe(false);
+      expectInternalWithoutDetail(await err(sealAccountPassword(env, v, OWNER)));
+    }
+    expectInternalWithoutDetail(await err(sealAccountPassword(panelEnv(new FakeState(), WEAK), PW, OWNER)));
+    for (const o of [null, {}, other({}, 'Bad Id'), other({ user: '' }), other({ kind: 'other' as never }), other({ mail: null, calendar: null })]) {
+      expectInternalWithoutDetail(await err(sealAccountPassword(env, PW, o as PasswordOwner)));
+    }
+  });
+
+  it('accountFingerprint: what category code gets instead of the password: accountLogin\'s fingerprint, or null when there is none', async () => {
+    const state = new FakeState();
+    const env = panelEnv(state);
+    expect(await accountFingerprint(env, OWNER)).toBeNull();
+    const sealed = await sealAccountPassword(env, PW, OWNER);
+    await state.secretPut(await accountPasswordRefOf(OWNER), sealed);
+    expect(await accountFingerprint(env, OWNER)).toBe((await sha256Hex(`fp2:${sealed}`)).slice(0, 16));
+    expect(await accountFingerprint(env, other({ user: 'you@example.org' }))).toBeNull();
+    state.failNext('secretGet', 1, () => new Error(`boom ${PW}`));
+    expect((await err(accountFingerprint(env, OWNER)) as BridgeError).detail).toEqual({ reason: 'state_unavailable' });
+  });
+
+  it('a state failure is internal{state_unavailable}; no error and no console line holds the password', async () => {
+    const spies = (['log', 'info', 'warn', 'error', 'debug', 'trace'] as const).map((m) => vi.spyOn(console, m).mockImplementation(() => undefined));
+    const state = new FakeState();
+    state.failNext('secretGet', 1, () => new Error(`boom ${PW}`));
+    const e = await err(accountLogin(panelEnv(state), OWNER));
+    expect((e as BridgeError).detail).toEqual({ reason: 'state_unavailable' });
+    expect(JSON.stringify([e, await err(sealAccountPassword(panelEnv(state), `${PW}\n`, OWNER))])).not.toContain(PW);
     for (const s of spies) expect(s).not.toHaveBeenCalled();
     vi.restoreAllMocks();
   });
